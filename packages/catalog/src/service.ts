@@ -216,11 +216,11 @@ export class SqliteCatalogService implements CatalogService {
       current?.name ??
       '';
     const description =
-      readOptionalString(record, 'description', { maximum: 4_000, allowEmpty: true }) ??
+      readOptionalString(record, 'description', { maximum: 4_000, allowEmpty: true, multiline: true }) ??
       current?.description ??
       '';
     const instructions =
-      readOptionalString(record, 'instructions', { maximum: 100_000, allowEmpty: true }) ??
+      readOptionalString(record, 'instructions', { maximum: 100_000, allowEmpty: true, multiline: true }) ??
       current?.instructions ??
       '';
 
@@ -497,7 +497,7 @@ export class SqliteCatalogService implements CatalogService {
       current?.name ??
       '';
     const description =
-      readOptionalString(record, 'description', { maximum: 4_000, allowEmpty: true }) ??
+      readOptionalString(record, 'description', { maximum: 4_000, allowEmpty: true, multiline: true }) ??
       current?.description ??
       '';
 
@@ -640,7 +640,7 @@ export class SqliteCatalogService implements CatalogService {
       current?.name ??
       '';
     const description =
-      readOptionalString(record, 'description', { maximum: 4_000, allowEmpty: true }) ??
+      readOptionalString(record, 'description', { maximum: 4_000, allowEmpty: true, multiline: true }) ??
       current?.description ??
       '';
     const configuration = has(record, 'configuration')
@@ -723,7 +723,10 @@ export class SqliteCatalogService implements CatalogService {
       ...(effective.thinking === undefined ? {} : { thinking: effective.thinking }),
       instructions: role.instructions.trim() === '' ? [] : [role.instructions],
       skills: effective.skills,
-      mcp: effective.mcp
+      mcp: effective.mcp,
+      ...(effective.runtimeConfig === undefined
+        ? {}
+        : { credentialIds: effective.runtimeConfig.credentialIds })
     };
     const runtimeConfig = effective.runtimeConfig;
     const configHash = hashJson({

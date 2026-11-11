@@ -30,7 +30,7 @@ export function readObject(
 export function readOptionalString(
   record: Record<string, unknown>,
   field: string,
-  options: { readonly maximum?: number; readonly allowEmpty?: boolean } = {}
+  options: { readonly maximum?: number; readonly allowEmpty?: boolean; readonly multiline?: boolean } = {}
 ): string | undefined {
   const value = record[field];
   if (value === undefined) return undefined;
@@ -41,7 +41,10 @@ export function readOptionalString(
   if (options.maximum !== undefined && value.length > options.maximum) {
     invalid(`'${field}' is longer than ${options.maximum} characters.`, { field });
   }
-  if (/[\u0000-\u001f\u007f]/.test(value)) {
+  const controls = options.multiline
+    ? /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/
+    : /[\u0000-\u001f\u007f]/;
+  if (controls.test(value)) {
     invalid(`'${field}' contains control characters.`, { field });
   }
   return value;

@@ -78,6 +78,8 @@ export interface ResolvedExecutionSettings {
   readonly instructions: readonly string[];
   readonly skills: readonly SkillPin[];
   readonly mcp: readonly McpPin[];
+  /** Credential refs the executor may read through an injected SecretReader. */
+  readonly credentialIds?: readonly Uuid[];
 }
 
 export interface RuntimeExecutionRequest {

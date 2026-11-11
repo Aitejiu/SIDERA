@@ -139,7 +139,7 @@ describe('catalog persistence and revisions', () => {
     const role = await service.createRole({
       name: 'Developer',
       description: 'first',
-      instructions: 'do the work',
+      instructions: 'line one\nline two',
       runtimeConfigId: config.runtimeConfigId,
       model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash', variant: 'high' },
       thinking: { variant: 'high' },
@@ -353,6 +353,22 @@ describe('catalog credentials', () => {
     expect(credential.status).toBe('active');
     expect(JSON.stringify(credential)).not.toContain('sk-w03-secret-value');
     expect(store.values.get(credential.credentialId)).toBe('sk-w03-secret-value');
+
+    const credentialConfig = await module.service.createRuntimeConfig({
+      name: 'Credential config',
+      runtimeId: RUNTIME_ID,
+      model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash' },
+      credentialIds: [credential.credentialId]
+    });
+    const credentialRole = await module.service.createRole({
+      name: 'Credential role',
+      instructions: 'use credential',
+      runtimeConfigId: credentialConfig.runtimeConfigId
+    });
+    const assignment = await module.service.resolveExecution({
+      roleRef: { roleId: credentialRole.roleId, revision: 1 }
+    });
+    expect(assignment.settings.credentialIds).toEqual([credential.credentialId]);
 
     const tables = db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
