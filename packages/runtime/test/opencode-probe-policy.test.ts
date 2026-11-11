@@ -116,7 +116,7 @@ describe('W02-F1 model and ownership guards', () => {
         {
           providerID: 'opencode-go',
           id: 'deepseek-v4.1-flash',
-          variants: [{ id: 'max' }],
+          variants: [{ id: 'max', settings: { reasoningEffort: 'max' } }],
           status: 'active',
           enabled: true
         }
@@ -124,6 +124,26 @@ describe('W02-F1 model and ownership guards', () => {
     ).toMatchObject({ ready: true, variants: ['max'] });
 
     expect(evaluateModelReadiness([])).toMatchObject({ ready: false, reason: 'go-route-not-listed' });
+    expect(
+      evaluateModelReadiness([
+        {
+          providerID: 'opencode-go',
+          id: 'deepseek-v4.1-flash',
+          variants: [{ id: 'max' }],
+          status: 'active',
+          enabled: true
+        }
+      ])
+    ).toMatchObject({ ready: false, reason: 'go-max-reasoning-mismatch' });
+    expect(
+      evaluateModelReadiness([
+        {
+          providerID: 'opencode-go',
+          id: 'deepseek-v4.1-flash',
+          variants: [{ id: 'max', settings: { reasoningEffort: 'max' } }]
+        } as never
+      ])
+    ).toMatchObject({ ready: false, reason: 'go-route-not-enabled' });
     expect(
       evaluateModelReadiness([
         {

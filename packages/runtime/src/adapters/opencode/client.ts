@@ -149,6 +149,7 @@ export class OpenCodeHttpClient {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: 'error',
       signal: signal ?? AbortSignal.timeout(this.#timeoutMs)
     });
     const text = await response.text();
@@ -179,8 +180,12 @@ export class OpenCodeHttpClient {
     return { directory: value.directory };
   }
 
-  async listModels(): Promise<readonly NativeModelInfo[]> {
-    return parseModelList(await this.#json('GET', '/api/model'));
+  async listModels(directory?: string): Promise<readonly NativeModelInfo[]> {
+    return parseModelList(
+      await this.#json('GET', '/api/model', undefined, {
+        'location[directory]': directory
+      })
+    );
   }
 
   async createSession(input: OpenCodeCreateSessionInput): Promise<NativeSessionInfo> {
@@ -288,6 +293,7 @@ export class OpenCodeHttpClient {
         accept: 'text/event-stream',
         authorization: this.#authorization
       },
+      redirect: 'error',
       signal: options.signal
     });
     if (!response.ok) {

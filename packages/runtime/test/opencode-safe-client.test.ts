@@ -14,6 +14,7 @@ const BETA = '/tmp/workbench-f1-beta';
 
 interface FakeState {
   readonly requests: string[];
+  readonly urls: string[];
   session: Record<string, unknown> | undefined;
   messages: unknown[];
   modelReady: boolean;
@@ -33,7 +34,7 @@ function modelList(ready: boolean): unknown {
           {
             providerID: 'opencode-go',
             id: 'deepseek-v4.1-flash',
-            variants: [{ id: 'max' }],
+            variants: [{ id: 'max', settings: { reasoningEffort: 'max' } }],
             status: 'active',
             enabled: true
           }
@@ -42,9 +43,12 @@ function modelList(ready: boolean): unknown {
   };
 }
 
-function fakeServer(): { state: FakeState; fetchImpl: FetchLike } {
+function fakeServer(
+  tamper?: (session: Record<string, unknown>) => Record<string, unknown>
+): { state: FakeState; fetchImpl: FetchLike } {
   const state: FakeState = {
     requests: [],
+    urls: [],
     session: undefined,
     messages: [],
     modelReady: true
@@ -53,6 +57,7 @@ function fakeServer(): { state: FakeState; fetchImpl: FetchLike } {
     const url = new URL(String(input));
     const method = (init.method ?? 'GET').toUpperCase();
     state.requests.push(`${method} ${url.pathname}`);
+    state.urls.push(url.href);
 
     if (method === 'GET' && url.pathname === '/api/model') return json(modelList(state.modelReady));
     if (method === 'POST' && url.pathname === '/api/session') {
@@ -69,7 +74,8 @@ function fakeServer(): { state: FakeState; fetchImpl: FetchLike } {
       return json({ data: state.session });
     }
     if (method === 'GET' && url.pathname === '/api/session/ses_owned') {
-      return json({ data: state.session });
+      const session = tamper ? tamper(state.session as Record<string, unknown>) : state.session;
+      return json({ data: session });
     }
     if (method === 'GET' && url.pathname === '/api/session/ses_owned/message') {
       return json({ data: state.messages, cursor: {} });
@@ -129,8 +135,26 @@ describe('SafeProbeClient', () => {
     expect(created.model).toEqual(W02_PROBE_MODEL);
     expect(created.metadata).toMatchObject({ probeRunId: 'run-1', owner: 'workbench-w02-f1' });
     expect(client.manifest.sessions).toEqual(['ses_owned']);
-    expect(state.requests).toEqual(['GET /api/model', 'POST /api/session']);
-    expect((state.session?.model as unknown)).toEqual(W02_PROBE_MODEL);
+    expect(state.requests).toEqual([
+      'GET /api/model',
+      'POST /api/session',
+      'GET /api/session/ses_owned'
+    ]);
+    expect(new URL(state.urls[0]!).searchParams.get('location[directory]')).toBe(ALPHA);
+    expect(state.session?.model).toEqual(W02_PROBE_MODEL);
+  });
+
+  it('does not mark a session verified when GET read-back contradicts identity', async () => {
+    const { fetchImpl } = fakeServer((session) => ({ ...session, title: 'outside-title' }));
+    const client = safeClient(fetchImpl);
+    await expect(client.createOwnedSession({ directory: ALPHA })).rejects.toMatchObject({
+      code: 'probe_title_mismatch'
+    });
+    expect(client.manifest.sessions).toEqual([]);
+    expect(client.manifest.sessionRecords).toEqual([
+      expect.objectContaining({ sessionId: 'ses_owned', status: 'unverified' })
+    ]);
+    expect(client.manifest.sessionRecords[0]?.title.startsWith('w02-f1-run-1')).toBe(true);
   });
 
   it('refuses missing/wrong model references before creating a session', () => {
@@ -163,6 +187,29 @@ describe('SafeProbeClient', () => {
       code: 'probe_model_not_ready'
     });
     expect(state.requests).toEqual(['GET /api/model']);
+    expect(client.manifest.sessions).toEqual([]);
+  });
+
+  it('treats malformed model metadata as not ready without creating', async () => {
+    const requests: string[] = [];
+    const fetchImpl: FetchLike = async (input) => {
+      const url = new URL(String(input));
+      requests.push(url.pathname);
+      return json({
+        data: [
+          {
+            providerID: 'opencode-go',
+            id: 'deepseek-v4.1-flash',
+            variants: []
+          }
+        ]
+      });
+    };
+    const client = safeClient(fetchImpl);
+    await expect(client.createOwnedSession({ directory: ALPHA })).rejects.toMatchObject({
+      code: 'probe_model_not_ready'
+    });
+    expect(requests).toEqual(['/api/model']);
     expect(client.manifest.sessions).toEqual([]);
   });
 
@@ -206,6 +253,20 @@ describe('SafeProbeClient', () => {
       code: 'probe_session_not_empty'
     });
     expect(state.requests.some((request) => request.endsWith('/move'))).toBe(false);
+
+    state.requests.length = 0;
+    await expect(client.switchOwnedModel('ses_owned')).rejects.toMatchObject({
+      code: 'probe_session_not_empty'
+    });
+    await expect(client.switchOwnedAgent('ses_owned', 'probe-alpha')).rejects.toMatchObject({
+      code: 'probe_session_not_empty'
+    });
+    await expect(client.interruptOwnedIdleSession('ses_owned')).rejects.toMatchObject({
+      code: 'probe_session_not_empty'
+    });
+    expect(state.requests.some((request) => request.endsWith('/model'))).toBe(false);
+    expect(state.requests.some((request) => request.endsWith('/agent'))).toBe(false);
+    expect(state.requests.some((request) => request.endsWith('/interrupt'))).toBe(false);
 
     state.session = {
       ...(state.session as Record<string, unknown>),

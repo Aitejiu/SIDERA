@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { runOpenCodeProbe } from '../src/adapters/opencode/probe.js';
+import { runOpenCodeProbe, readScopeInventory } from '../src/adapters/opencode/probe.js';
 import type { SafeProbeClient } from '../src/adapters/opencode/safe-client.js';
 import { createProbeOwnershipManifest } from '../src/adapters/opencode/probe-policy.js';
 
@@ -68,6 +68,35 @@ function fakeClient(ready: boolean): {
 }
 
 describe('W02-F1 probe modes', () => {
+  it('waits for named fixtures instead of stopping at the first global Skill', async () => {
+    let skillCalls = 0;
+    const client = {
+      async listAgents() {
+        return [{ id: 'scope-alpha-agent', name: 'a', mode: 'primary' }];
+      },
+      async listSkills() {
+        skillCalls += 1;
+        return skillCalls === 1
+          ? [{ id: 'global', name: 'global-skill', path: '/global/SKILL.md' }]
+          : [{ id: 'alpha', name: 'unique-alpha-skill', path: `${ALPHA}/SKILL.md` }];
+      },
+      async listMcp() {
+        return [{ name: 'unique-alpha-mcp', status: { status: 'disabled' } }];
+      },
+      async listConfig() {
+        return [{ type: 'document', path: `${ALPHA}/opencode.json` }];
+      }
+    } as unknown as SafeProbeClient;
+
+    const inventory = await readScopeInventory(client, ALPHA, {
+      expected: { skills: ['unique-alpha-skill'], mcp: ['unique-alpha-mcp'] },
+      waitMs: 1_500
+    });
+    expect(skillCalls).toBeGreaterThan(1);
+    expect(inventory.ready).toBe(true);
+    expect(inventory.missing.skills).toEqual([]);
+  });
+
   it('does not create or move any session in metadata-only mode', async () => {
     const { client, calls } = fakeClient(false);
     const report = await runOpenCodeProbe({

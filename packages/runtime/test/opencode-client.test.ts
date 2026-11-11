@@ -93,6 +93,21 @@ describe('OpenCodeHttpClient', () => {
     } satisfies Partial<OpenCodeApiError>);
   });
 
+  it('forces redirect:error on guarded fetches', async () => {
+    let redirectOption: RequestRedirect | undefined;
+    const client = new OpenCodeHttpClient({
+      baseUrl: 'http://127.0.0.1:4664',
+      password: 'test-password',
+      fetchImpl: async (_input, init) => {
+        redirectOption = init?.redirect;
+        return jsonResponse({ version: '2.2.7', pid: 1 });
+      }
+    });
+
+    await client.info();
+    expect(redirectOption).toBe('error');
+  });
+
   it('parses a finite SSE stream without treating comments as events', async () => {
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {

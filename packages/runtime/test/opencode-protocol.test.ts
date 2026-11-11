@@ -65,6 +65,8 @@ describe('OpenCode catalog parsing', () => {
           providerID: 'opencode-go',
           id: 'deepseek-v4.1-flash',
           name: 'DeepSeek V4.1 Flash 1017',
+          status: 'active',
+          enabled: true,
           variants: [
             { id: 'low', settings: { reasoningEffort: 'low' } },
             { id: 'max', settings: { reasoningEffort: 'max' } }
@@ -73,6 +75,11 @@ describe('OpenCode catalog parsing', () => {
       ]
     });
     expect(models[0]?.variants.map((variant) => variant.id)).toEqual(['low', 'max']);
+    expect(() =>
+      parseModelList({
+        data: [{ providerID: 'opencode-go', id: 'deepseek-v4.1-flash', variants: [] }]
+      })
+    ).toThrow(/model.status/);
   });
 
   it('parses agents, skills, MCP and config sources', () => {

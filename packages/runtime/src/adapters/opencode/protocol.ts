@@ -36,8 +36,8 @@ export interface NativeModelInfo {
   readonly id: string;
   readonly name?: string;
   readonly variants: readonly NativeModelVariant[];
-  readonly status?: string;
-  readonly enabled?: boolean;
+  readonly status: 'alpha' | 'beta' | 'deprecated' | 'active';
+  readonly enabled: boolean;
 }
 
 export interface NativeSessionInfo {
@@ -304,14 +304,27 @@ export function parseModelList(value: unknown): readonly NativeModelInfo[] {
             ...(isRecord(record.settings) ? { settings: record.settings } : {})
           };
         })
-      : [];
+      : (() => {
+          throw new OpenCodeProtocolError('model.variants', 'expected an array');
+        })();
+    if (
+      model.status !== 'alpha' &&
+      model.status !== 'beta' &&
+      model.status !== 'deprecated' &&
+      model.status !== 'active'
+    ) {
+      throw new OpenCodeProtocolError('model.status', 'expected a known model status');
+    }
+    if (typeof model.enabled !== 'boolean') {
+      throw new OpenCodeProtocolError('model.enabled', 'expected a boolean');
+    }
     return {
       providerID: requireString(model.providerID, 'model.providerID'),
       id: requireString(model.id, 'model.id'),
       name: optionalString(model.name),
       variants,
-      ...(optionalString(model.status) === undefined ? {} : { status: optionalString(model.status) }),
-      ...(typeof model.enabled === 'boolean' ? { enabled: model.enabled } : {})
+      status: model.status,
+      enabled: model.enabled
     } as NativeModelInfo;
   });
 }

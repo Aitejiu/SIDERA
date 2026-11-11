@@ -8,11 +8,12 @@ import {
   assertExplicitProbeModel,
   assertIdleSession,
   assertOwnedSession,
-  assertSessionMetadata,
+  assertSessionReadback,
   createProbeRequestPolicy,
   evaluateModelReadiness,
   type ModelReadiness,
-  type ProbeOwnershipManifest
+  type ProbeOwnershipManifest,
+  type ProbeSessionRecord
 } from './probe-policy.js';
 import type {
   NativeAgentInfo,
@@ -36,14 +37,6 @@ export interface SafeProbeClientOptions {
 export interface CreateOwnedSessionInput {
   readonly directory: string;
   readonly title?: string;
-}
-
-function sameModel(actual: NativeModelRef | undefined, expected: NativeModelRef): boolean {
-  return (
-    actual?.providerID === expected.providerID &&
-    actual.id === expected.id &&
-    actual.variant === expected.variant
-  );
 }
 
 /**
@@ -75,12 +68,17 @@ export class SafeProbeClient {
     return this.#client.info();
   }
 
-  async listModels(): Promise<readonly NativeModelInfo[]> {
-    return this.#client.listModels();
+  async listModels(directory: string): Promise<readonly NativeModelInfo[]> {
+    return this.#client.listModels(assertAllowedDirectory(this.#manifest, directory));
   }
 
-  async modelReadiness(): Promise<ModelReadiness> {
-    return evaluateModelReadiness(await this.#client.listModels());
+  async modelReadiness(directory: string): Promise<ModelReadiness> {
+    const allowed = assertAllowedDirectory(this.#manifest, directory);
+    try {
+      return evaluateModelReadiness(await this.#client.listModels(allowed));
+    } catch {
+      return { ready: false, reason: 'model-catalog-unreadable', variants: [] };
+    }
   }
 
   async listAgents(directory: string): Promise<readonly NativeAgentInfo[]> {
@@ -101,11 +99,11 @@ export class SafeProbeClient {
 
   async createOwnedSession(input: CreateOwnedSessionInput): Promise<NativeSessionInfo> {
     const directory = assertAllowedDirectory(this.#manifest, input.directory);
-    const readiness = await this.modelReadiness();
+    const readiness = await this.modelReadiness(directory);
     if (!readiness.ready) {
       throw new ProbePolicyError(
         'probe_model_not_ready',
-        `The explicit Go route is not ready (${readiness.reason ?? 'unknown'}); refusing to create a session.`
+        `The explicit Go route is not ready at '${directory}' (${readiness.reason ?? 'unknown'}); refusing to create a session.`
       );
     }
     const title = input.title ?? `${this.#manifest.titlePrefix}-${Date.now()}`;
@@ -125,21 +123,58 @@ export class SafeProbeClient {
         purpose: 'safe-empty-session'
       }
     });
-    if (!sameModel(created.model, this.#model)) {
+
+    // Preserve the native id even when read-back fails, so ownership cleanup is
+    // not lost. Only a fully verified session enters the actionable set.
+    const record: ProbeSessionRecord = {
+      sessionId: created.id,
+      title,
+      status: 'unverified'
+    };
+    this.#manifest.sessionRecords.push(record);
+
+    let readBack: NativeSessionInfo;
+    try {
+      readBack = await this.#client.getSession(created.id);
+    } catch (error) {
+      record.failure = `read-back unavailable: ${error instanceof Error ? error.message : String(error)}`;
       throw new ProbePolicyError(
-        'probe_model_mismatch',
-        `Created session '${created.id}' did not read back the requested Go model reference.`
+        'probe_readback_unavailable',
+        `Created session '${created.id}' but GET read-back failed; the unverified id is retained for cleanup.`
       );
     }
-    assertSessionMetadata(this.#manifest, created);
+
+    try {
+      assertSessionReadback(this.#manifest, readBack, {
+        sessionId: created.id,
+        title,
+        directory
+      });
+    } catch (error) {
+      record.failure = error instanceof Error ? error.message : String(error);
+      throw error;
+    }
+
+    record.status = 'verified';
+    record.failure = undefined;
     this.#manifest.sessions.push(created.id);
-    return created;
+    return readBack;
   }
 
   async getOwnedSession(sessionId: string): Promise<NativeSessionInfo> {
     assertOwnedSession(this.#manifest, sessionId);
+    const record = this.#manifest.sessionRecords.find((item) => item.sessionId === sessionId);
+    if (!record || record.status !== 'verified') {
+      throw new ProbePolicyError(
+        'probe_session_unverified',
+        `Session '${sessionId}' is not a fully verified member of this probe run.`
+      );
+    }
     const session = await this.#client.getSession(sessionId);
-    assertSessionMetadata(this.#manifest, session);
+    assertSessionReadback(this.#manifest, session, {
+      sessionId,
+      title: record.title
+    });
     return session;
   }
 
@@ -148,39 +183,36 @@ export class SafeProbeClient {
     return this.#client.listMessages(sessionId, 'asc');
   }
 
-  async moveOwnedEmptySession(sessionId: string, directory: string): Promise<void> {
-    const target = assertAllowedDirectory(this.#manifest, directory);
+  async #assertEmptyIdleOwnedSession(sessionId: string): Promise<NativeSessionInfo> {
     const session = await this.getOwnedSession(sessionId);
     assertIdleSession(session);
     const messages = await this.listOwnedMessages(sessionId);
     if (messages.length !== 0) {
       throw new ProbePolicyError(
         'probe_session_not_empty',
-        `Session '${sessionId}' contains messages; only a safe-empty session may be moved by this probe.`
+        `Session '${sessionId}' contains messages; only a safe-empty session may be mutated by this probe.`
       );
     }
+    return session;
+  }
+
+  async moveOwnedEmptySession(sessionId: string, directory: string): Promise<void> {
+    const target = assertAllowedDirectory(this.#manifest, directory);
+    await this.#assertEmptyIdleOwnedSession(sessionId);
     await this.#client.moveSession(sessionId, target);
   }
 
   async switchOwnedModel(sessionId: string): Promise<NativeSessionInfo> {
-    const current = await this.getOwnedSession(sessionId);
-    assertIdleSession(current);
-    const readiness = await this.modelReadiness();
+    const current = await this.#assertEmptyIdleOwnedSession(sessionId);
+    const readiness = await this.modelReadiness(current.location.directory);
     if (!readiness.ready) {
       throw new ProbePolicyError(
         'probe_model_not_ready',
-        `The explicit Go route is not ready (${readiness.reason ?? 'unknown'}); refusing model switch.`
+        `The explicit Go route is not ready at '${current.location.directory}' (${readiness.reason ?? 'unknown'}); refusing model switch.`
       );
     }
     await this.#client.switchModel(sessionId, this.#model);
-    const session = await this.getOwnedSession(sessionId);
-    if (!sameModel(session.model, this.#model)) {
-      throw new ProbePolicyError(
-        'probe_model_mismatch',
-        `Session '${sessionId}' did not read back the requested Go model reference.`
-      );
-    }
-    return session;
+    return this.getOwnedSession(sessionId);
   }
 
   async switchOwnedAgent(sessionId: string, agent: string): Promise<NativeSessionInfo> {
@@ -190,8 +222,7 @@ export class SafeProbeClient {
         `Agent '${agent}' is not in this probe run's allowed list.`
       );
     }
-    const current = await this.getOwnedSession(sessionId);
-    assertIdleSession(current);
+    await this.#assertEmptyIdleOwnedSession(sessionId);
     await this.#client.switchAgent(sessionId, agent);
     const session = await this.getOwnedSession(sessionId);
     if (session.agent !== agent) {
@@ -204,8 +235,7 @@ export class SafeProbeClient {
   }
 
   async interruptOwnedIdleSession(sessionId: string): Promise<{ interrupted: boolean }> {
-    const session = await this.getOwnedSession(sessionId);
-    assertIdleSession(session);
+    await this.#assertEmptyIdleOwnedSession(sessionId);
     return this.#client.interrupt(sessionId);
   }
 }

@@ -45,8 +45,10 @@ W02 的 OpenCode 协议探针位于 `src/adapters/opencode`。探针代码和证
 ### W02-F1 安全探针边界
 
 - `probe-policy.ts` 提供方法/路径 allowlist：仅 GET 元数据与 POST create/move/model/agent/interrupt；prompt、command、synthetic、shell、审批、inbox/resume、fork、compact、revert、event 等在 fetch 前拒绝。探针没有任意 URL/原生操作入口。
-- 新 Session 必须在 create 时携带显式 `opencode-go/deepseek-v4.1-flash#max`，读回核对；模型目录未 ready 时只做 metadata-only，不用免费默认模型替代。
-- `probe-safe-client.ts` 只暴露 named safe-empty 操作，校验 owned manifest（probeRunId/metadata/title/allowed dirs）、idle 和 empty；旧 W02 Session 只读。
-- 初始 location 的 Skill/MCP 列表可能短暂为空；`readScopeInventory` 重试，空列表标 unconfirmed，不能算隔离通过。
+- 新 Session 必须在 create 时携带显式 `opencode-go/deepseek-v4.1-flash#max`，且 POST 后必须 GET 复核 id/title/location/owner metadata/model；失败保留已获得的 native id 和 unverified 记录，不进入可操作集合。每次 owned read 都复核 id、精确 title、allowed location、metadata 和 Go/max。
+- move/model/agent/idle interrupt 四种 mutation 共用同一 guard：owned、idle、messages 为空，缺一即拒绝；不通过放宽 empty 定义复用旧历史。
+- 模型 readiness 必须有 `status=active`、`enabled=true`、max variant 且 `reasoningEffort=max`；缺字段/格式错误为 unconfirmed，不用默认模型替代。`/api/model` 按目标 `location[directory]` 查询；create 用目标目录，switch 用当前读回目录。
+- 所有受 policy 保护的 fetch 使用 `redirect: error`；重定向不能绕过 allowlist。
+- `readScopeInventory` 等待指定的 agent/Skill/MCP 标识，而非任意非空全局列表；超时返回 missing/unconfirmed，不把启动未就绪分类成隔离失败或成功。
 - F1 仅做元数据检查；真实 Skill/MCP、活动中断、审批和跨 Git 根迁移留 W04/W08/W11。
 

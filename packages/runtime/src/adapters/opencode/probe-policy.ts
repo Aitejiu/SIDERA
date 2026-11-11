@@ -124,6 +124,14 @@ export interface ProbeOwnershipManifest {
   readonly allowedDirectories: readonly string[];
   readonly allowedAgents: readonly string[];
   readonly sessions: string[];
+  readonly sessionRecords: ProbeSessionRecord[];
+}
+
+export interface ProbeSessionRecord {
+  readonly sessionId: string;
+  readonly title: string;
+  status: 'verified' | 'unverified';
+  failure?: string;
 }
 
 export interface CreateProbeManifestInput {
@@ -149,7 +157,8 @@ export function createProbeOwnershipManifest(input: CreateProbeManifestInput): P
     titlePrefix: input.titlePrefix ?? `w02-f1-${input.probeRunId}`,
     allowedDirectories,
     allowedAgents: input.allowedAgents ?? ['probe-alpha'],
-    sessions: []
+    sessions: [],
+    sessionRecords: []
   };
 }
 
@@ -181,6 +190,56 @@ export function assertSessionMetadata(manifest: ProbeOwnershipManifest, session:
     throw new ProbePolicyError(
       'probe_metadata_mismatch',
       `Session '${session.id}' does not carry this probe run's ownership metadata.`
+    );
+  }
+}
+
+export function isExactProbeModel(model: NativeModelRef | undefined): boolean {
+  return (
+    model?.providerID === W02_PROBE_MODEL.providerID &&
+    model.id === W02_PROBE_MODEL.id &&
+    model.variant === W02_PROBE_MODEL.variant
+  );
+}
+
+export function assertSessionReadback(
+  manifest: ProbeOwnershipManifest,
+  session: NativeSessionInfo,
+  expected: {
+    readonly sessionId: string;
+    readonly title: string;
+    readonly directory?: string;
+  }
+): void {
+  if (session.id !== expected.sessionId) {
+    throw new ProbePolicyError(
+      'probe_session_id_mismatch',
+      `Requested session '${expected.sessionId}' but native read-back returned '${session.id}'.`
+    );
+  }
+  if (session.title !== expected.title) {
+    throw new ProbePolicyError(
+      'probe_title_mismatch',
+      `Session '${session.id}' did not read back the probe-owned title '${expected.title}'.`
+    );
+  }
+  if (!manifest.allowedDirectories.includes(path.resolve(session.location.directory))) {
+    throw new ProbePolicyError(
+      'probe_location_not_allowed',
+      `Session '${session.id}' is outside this probe run's allowed directories.`
+    );
+  }
+  if (expected.directory !== undefined && session.location.directory !== expected.directory) {
+    throw new ProbePolicyError(
+      'probe_location_mismatch',
+      `Session '${session.id}' did not read back the requested directory '${expected.directory}'.`
+    );
+  }
+  assertSessionMetadata(manifest, session);
+  if (!isExactProbeModel(session.model)) {
+    throw new ProbePolicyError(
+      'probe_model_mismatch',
+      `Session '${session.id}' did not read back the explicit Go/max model.`
     );
   }
 }
@@ -226,11 +285,15 @@ export function evaluateModelReadiness(models: readonly NativeModelInfo[]): Mode
     return { ready: false, reason: 'go-route-not-listed', variants: [] };
   }
   const variants = model.variants.map((variant) => variant.id);
-  if (model.enabled === false || (model.status !== undefined && model.status !== 'active')) {
+  if (model.status !== 'active' || model.enabled !== true) {
     return { ready: false, reason: 'go-route-not-enabled', variants };
   }
   if (!variants.includes(W02_PROBE_MODEL.variant ?? '')) {
     return { ready: false, reason: 'go-max-variant-missing', variants };
+  }
+  const maxVariant = model.variants.find((variant) => variant.id === W02_PROBE_MODEL.variant);
+  if (maxVariant?.settings?.reasoningEffort !== 'max') {
+    return { ready: false, reason: 'go-max-reasoning-mismatch', variants };
   }
   return { ready: true, variants };
 }

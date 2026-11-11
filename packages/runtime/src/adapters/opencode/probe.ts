@@ -45,6 +45,21 @@ export interface ScopeInventory {
   readonly skills: readonly NativeSkillInfo[];
   readonly mcp: readonly NativeMcpServer[];
   readonly config: readonly NativeConfigEntry[];
+  readonly missing: {
+    readonly agents: readonly string[];
+    readonly skills: readonly string[];
+    readonly mcp: readonly string[];
+  };
+  readonly ready: boolean;
+}
+
+export interface ReadScopeOptions {
+  readonly waitMs?: number;
+  readonly expected?: {
+    readonly agents?: readonly string[];
+    readonly skills?: readonly string[];
+    readonly mcp?: readonly string[];
+  };
 }
 
 const DEFAULT_ALPHA_SKILL = 'unique-alpha-skill';
@@ -96,15 +111,24 @@ async function waitForLocation(
 export async function readScopeInventory(
   client: SafeProbeClient,
   directory: string,
-  options: { readonly waitMs?: number } = {}
+  options: ReadScopeOptions = {}
 ): Promise<ScopeInventory> {
+  const expected = options.expected ?? {};
+  const expectedAgents = expected.agents ?? [];
+  const expectedSkills = expected.skills ?? [];
+  const expectedMcp = expected.mcp ?? [];
+  const hasExpectations =
+    expectedAgents.length > 0 || expectedSkills.length > 0 || expectedMcp.length > 0;
   const deadline = Date.now() + (options.waitMs ?? 5_000);
+
   let last: ScopeInventory = {
     directory,
     agents: [],
     skills: [],
     mcp: [],
-    config: []
+    config: [],
+    missing: { agents: expectedAgents, skills: expectedSkills, mcp: expectedMcp },
+    ready: false
   };
 
   for (;;) {
@@ -114,10 +138,23 @@ export async function readScopeInventory(
       client.listMcp(directory),
       client.listConfig(directory)
     ]);
-    last = { directory, agents, skills, mcp, config };
-    // A fresh location can report empty Skill/MCP lists before its config is
-    // loaded. Do not treat the first empty observation as isolation success.
-    if (skills.length > 0 || mcp.length > 0) return last;
+    const agentNames = agents.map((agent) => agent.id);
+    const skillNames = skills.map((skill) => skill.name);
+    const mcpNames = mcp.map((server) => server.name);
+    const missing = {
+      agents: expectedAgents.filter((name) => !agentNames.includes(name)),
+      skills: expectedSkills.filter((name) => !skillNames.includes(name)),
+      mcp: expectedMcp.filter((name) => !mcpNames.includes(name))
+    };
+    const ready =
+      hasExpectations &&
+      missing.agents.length === 0 &&
+      missing.skills.length === 0 &&
+      missing.mcp.length === 0;
+    last = { directory, agents, skills, mcp, config, missing, ready };
+
+    // Wait for the named fixture, not merely any nonempty global inventory.
+    if (!hasExpectations || ready) return last;
     if (Date.now() >= deadline) return last;
     await sleep(250);
   }
@@ -145,24 +182,33 @@ function scopeChecks(
   const alphaOnlyMcp = alphaMcp.filter((name) => !betaMcp.includes(name));
   const betaOnlyMcp = betaMcp.filter((name) => !alphaMcp.includes(name));
 
-  const skillReady = alphaSkills.length > 0 || betaSkills.length > 0;
+  const alphaMissing = alpha.missing;
+  const betaMissing = beta.missing;
+  const crossSkill = alphaSkills.includes(names.betaSkill) || betaSkills.includes(names.alphaSkill);
+  const crossMcp = alphaMcp.includes(names.betaMcp) || betaMcp.includes(names.alphaMcp);
+  const skillReady = alpha.ready && beta.ready;
+  const mcpReady = alpha.ready && beta.ready;
   const checks: ProbeCheck[] = [
     {
       id: 'scope.skills',
-      status:
-        !skillReady
-          ? 'unconfirmed'
-          : alphaSkills.includes(names.alphaSkill) &&
-              betaSkills.includes(names.betaSkill) &&
-              !alphaSkills.includes(names.betaSkill) &&
-              !betaSkills.includes(names.alphaSkill)
-            ? 'pass'
-            : 'fail',
-      detail:
-        alphaSkills.length === 0 && betaSkills.length === 0
-          ? 'Skill discovery returned empty lists; not treated as isolation success.'
-          : 'Alpha/Beta configured Skills must stay out of the other scope while common discovery is listed separately.',
+      status: crossSkill
+        ? 'fail'
+        : skillReady
+          ? 'pass'
+          : 'unconfirmed',
+      detail: crossSkill
+        ? 'A configured Skill appeared in the other scope.'
+        : skillReady
+          ? 'Alpha/Beta configured Skills are present only in their own scope.'
+          : `Named Skill fixtures are not ready; missing ${JSON.stringify({
+              alpha: alphaMissing.skills,
+              beta: betaMissing.skills
+            })}.`,
       evidence: {
+        alphaReady: alpha.ready,
+        betaReady: beta.ready,
+        alphaMissingSkills: alphaMissing.skills,
+        betaMissingSkills: betaMissing.skills,
         alphaProbeSkills: alphaSkills.filter((name) => name.startsWith('unique-')),
         betaProbeSkills: betaSkills.filter((name) => name.startsWith('unique-')),
         alphaOnlySkills: alphaOnlySkills.slice(0, 20),
@@ -171,20 +217,25 @@ function scopeChecks(
     },
     {
       id: 'scope.mcp',
-      status:
-        alphaMcp.length === 0 && betaMcp.length === 0
-          ? 'unconfirmed'
-          : alphaMcp.includes(names.alphaMcp) &&
-              betaMcp.includes(names.betaMcp) &&
-              !alphaMcp.includes(names.betaMcp) &&
-              !betaMcp.includes(names.alphaMcp)
-            ? 'pass'
-            : 'fail',
-      detail:
-        alphaMcp.length === 0 && betaMcp.length === 0
-          ? 'MCP discovery returned empty lists; not treated as isolation success.'
-          : 'Alpha/Beta configured disabled MCP servers must stay out of the other scope.',
-      evidence: { alphaMcp, betaMcp, alphaOnlyMcp, betaOnlyMcp }
+      status: crossMcp ? 'fail' : mcpReady ? 'pass' : 'unconfirmed',
+      detail: crossMcp
+        ? 'A configured MCP server appeared in the other scope.'
+        : mcpReady
+          ? 'Alpha/Beta configured MCP servers are present only in their own scope.'
+          : `Named MCP fixtures are not ready; missing ${JSON.stringify({
+              alpha: alphaMissing.mcp,
+              beta: betaMissing.mcp
+            })}.`,
+      evidence: {
+        alphaReady: alpha.ready,
+        betaReady: beta.ready,
+        alphaMissingMcp: alphaMissing.mcp,
+        betaMissingMcp: betaMissing.mcp,
+        alphaMcp,
+        betaMcp,
+        alphaOnlyMcp,
+        betaOnlyMcp
+      }
     },
     {
       id: 'scope.agents',
@@ -220,6 +271,10 @@ function scopeChecks(
       betaOnlySkills,
       alphaOnlyMcp,
       betaOnlyMcp,
+      alphaReady: alpha.ready,
+      betaReady: beta.ready,
+      alphaMissing,
+      betaMissing,
       commonSkills: alphaSkills.filter((name) => betaSkills.includes(name)).slice(0, 30),
       commonMcp: alphaMcp.filter((name) => betaMcp.includes(name))
     }
@@ -257,15 +312,16 @@ export async function runOpenCodeProbe(options: OpenCodeProbeOptions): Promise<P
     evidence: { version: info.version }
   });
 
-  const readiness = await options.client.modelReadiness();
+  const readiness = await options.client.modelReadiness(options.alphaDirectory);
   facts.modelReadiness = readiness;
   checks.push({
     id: 'model.catalog',
     status: readiness.ready ? 'pass' : 'unconfirmed',
     detail: readiness.ready
-      ? 'Explicit opencode-go/deepseek-v4.1-flash#max is active/enabled in the native catalog.'
-      : `Explicit Go route is not ready (${readiness.reason ?? 'unknown'}); no default/free model will be substituted.`,
+      ? 'Explicit opencode-go/deepseek-v4.1-flash#max is active/enabled at the target location.'
+      : `Explicit Go route is not ready at the target location (${readiness.reason ?? 'unknown'}); no default/free model will be substituted.`,
     evidence: {
+      directory: options.alphaDirectory,
       ready: readiness.ready,
       reason: readiness.reason,
       variants: readiness.variants
@@ -273,8 +329,12 @@ export async function runOpenCodeProbe(options: OpenCodeProbeOptions): Promise<P
   });
 
   const [alphaScope, betaScope] = await Promise.all([
-    readScopeInventory(options.client, options.alphaDirectory),
-    readScopeInventory(options.client, options.betaDirectory)
+    readScopeInventory(options.client, options.alphaDirectory, {
+      expected: { skills: [names.alphaSkill], mcp: [names.alphaMcp] }
+    }),
+    readScopeInventory(options.client, options.betaDirectory, {
+      expected: { skills: [names.betaSkill], mcp: [names.betaMcp] }
+    })
   ]);
   const scope = scopeChecks(alphaScope, betaScope, names);
   checks.push(...scope.checks);
