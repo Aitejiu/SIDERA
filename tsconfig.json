@@ -1,0 +1,9 @@
+{
+  "files": [],
+  "references": [
+    { "path": "packages/runtime" },
+    { "path": "packages/catalog" },
+    { "path": "packages/chat" },
+    { "path": "apps/server" }
+  ]
+}

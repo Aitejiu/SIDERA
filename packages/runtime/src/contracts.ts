@@ -1,0 +1,166 @@
+/**
+ * Public Runtime contracts, contract version `workbench.v1`.
+ *
+ * These types are the serializable boundary between a host (the workbench
+ * server, chat, or a future headless consumer) and the Runtime module. Native
+ * ids stay opaque strings; product ids are UUID strings.
+ *
+ * Semantic mapping to the SIDERA agent contracts is documented in
+ * packages/runtime/ARCHITECTURE.md.
+ */
+export const WORKBENCH_CONTRACT_VERSION = 'workbench.v1';
+export type WorkbenchContractVersion = typeof WORKBENCH_CONTRACT_VERSION;
+
+/** Stable product identifier. The product generates and owns these UUIDs. */
+export type Uuid = string;
+/** ISO-8601 timestamp with timezone. */
+export type IsoDateTime = string;
+
+export type SupportStatus = 'supported' | 'unsupported' | 'unconfirmed';
+
+export interface CapabilitySupport {
+  readonly status: SupportStatus;
+  readonly reasonCode: string;
+  readonly constraints: Readonly<Record<string, unknown>>;
+}
+
+export interface RuntimeDescriptor {
+  readonly runtimeId: Uuid;
+  readonly kind: string;
+  readonly displayName: string;
+  readonly executablePath?: string;
+  readonly version?: string;
+  readonly capabilities: Readonly<Record<string, CapabilitySupport>>;
+}
+
+/** Explicit provider/model/variant. No implicit fallback is represented. */
+export interface ModelSelection {
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly variant?: string;
+}
+
+/** Opaque native session reference; never parsed or synthesized by callers. */
+export interface NativeSessionRef {
+  readonly runtimeId: Uuid;
+  readonly sessionId: string;
+}
+
+export interface SkillPin {
+  readonly name: string;
+  readonly path: string;
+  readonly packageHash: string;
+}
+
+export interface McpPin {
+  readonly name: string;
+  readonly transport: 'stdio' | 'http';
+  readonly configurationHash: string;
+}
+
+/**
+ * Settings resolved once by the catalog immediately before an execution starts.
+ * A running execution keeps this snapshot even when role/revision changes.
+ */
+export interface ResolvedExecutionSettings {
+  readonly roleRevision: number;
+  readonly runtimeConfigRevision?: number;
+  readonly model: ModelSelection;
+  readonly instructions: readonly string[];
+  readonly skills: readonly SkillPin[];
+  readonly mcp: readonly McpPin[];
+}
+
+export interface RuntimeExecutionRequest {
+  /** Caller-stable idempotency key for this execution attempt. */
+  readonly operationId: Uuid;
+  readonly runtimeId: Uuid;
+  readonly workspaceDirectory: string;
+  readonly input: {
+    readonly text: string;
+  };
+  readonly settings: ResolvedExecutionSettings;
+  /** Resume this native session when present; the adapter must not invent one. */
+  readonly nativeSessionRef?: NativeSessionRef;
+}
+
+export type OperationStatus = 'accepted' | 'busy' | 'rejected' | 'unknown';
+
+export interface ExecutionStartReceipt {
+  readonly contractVersion: WorkbenchContractVersion;
+  readonly operationId: Uuid;
+  readonly status: OperationStatus;
+  readonly executionId?: Uuid;
+  readonly nativeSessionRef?: NativeSessionRef;
+  readonly reasonCode?: string;
+}
+
+export type ExecutionState =
+  | 'preparing'
+  | 'running'
+  | 'waiting'
+  | 'succeeded'
+  | 'failed'
+  | 'interrupted'
+  | 'unknown';
+
+export interface ExecutionSnapshot {
+  readonly contractVersion: WorkbenchContractVersion;
+  readonly executionId: Uuid;
+  readonly runtimeId: Uuid;
+  readonly state: ExecutionState;
+  readonly effectiveModel: ModelSelection;
+  readonly nativeSessionRef?: NativeSessionRef;
+  readonly lastEventSequence: number;
+  readonly reasonCode?: string;
+}
+
+export type ExecutionEventKind =
+  | 'status'
+  | 'reply.delta'
+  | 'reasoning.delta'
+  | 'tool.start'
+  | 'tool.update'
+  | 'tool.result'
+  | 'approval'
+  | 'usage'
+  | 'terminal'
+  | 'unknown';
+
+export interface ExecutionEvent {
+  readonly contractVersion: WorkbenchContractVersion;
+  readonly executionId: Uuid;
+  /** Positive, gap-free per execution. */
+  readonly sequence: number;
+  readonly kind: ExecutionEventKind;
+  readonly occurredAt: IsoDateTime;
+  readonly operationId?: Uuid;
+  readonly nativeSessionRef?: NativeSessionRef;
+  readonly data: Readonly<Record<string, unknown>>;
+}
+
+export interface ExecutionEventPage {
+  readonly events: readonly ExecutionEvent[];
+  readonly nextSequence: number;
+  readonly hasMore: boolean;
+}
+
+export type StopStatus = 'accepted' | 'stopped' | 'failed' | 'unknown';
+
+export interface StopReceipt {
+  readonly operationId: Uuid;
+  readonly status: StopStatus;
+  readonly reasonCode?: string;
+}
+
+export interface ApprovalReply {
+  readonly requestId: string;
+  readonly decision: 'once' | 'always' | 'reject';
+  readonly message?: string;
+}
+
+export interface RuntimeCapabilityReport {
+  readonly runtimeId: Uuid;
+  readonly observedAt: IsoDateTime;
+  readonly capabilities: Readonly<Record<string, CapabilitySupport>>;
+}

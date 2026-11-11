@@ -14,11 +14,11 @@
 
 | 模块 | 就近说明 | 所有权 | 状态 |
 | --- | --- | --- | --- |
-| 配置目录 packages/catalog | packages/catalog/ARCHITECTURE.md | 角色、运行配置、资源和凭据引用、有效设置解析 | 待建立 |
-| Runtime 接入 packages/runtime | packages/runtime/ARCHITECTURE.md | 安装/能力、原生适配、执行/Session/进程及事件 | 待建立 |
-| 聊天管理 packages/chat | packages/chat/ARCHITECTURE.md | 聊天、输入、附件、队列、控制、记录和原生关联 | 待建立 |
-| 产品入口 apps/server | apps/server/ARCHITECTURE.md | 启动注入、本机管理连接、HTTP/SSE | 待建立 |
-| 产品界面 apps/web | apps/web/ARCHITECTURE.md | 页面、交互、导航和客户端草稿 | 待建立 |
+| 配置目录 packages/catalog | packages/catalog/ARCHITECTURE.md | 角色、运行配置、资源和凭据引用、有效设置解析 | W01 骨架 |
+| Runtime 接入 packages/runtime | packages/runtime/ARCHITECTURE.md | 安装/能力、原生适配、执行/Session/进程及事件 | W01 骨架 |
+| 聊天管理 packages/chat | packages/chat/ARCHITECTURE.md | 聊天、输入、附件、队列、控制、记录和原生关联 | W01 骨架 |
+| 产品入口 apps/server | apps/server/ARCHITECTURE.md | 启动注入、本机管理连接、HTTP/SSE | W01 骨架 |
+| 产品界面 apps/web | apps/web/ARCHITECTURE.md | 页面、交互、导航和客户端草稿 | W01 骨架 |
 
 产品入口消费各模块公开接口；chat 可调用 catalog/runtime；catalog 可读取 runtime 的公开能力描述；runtime 不依赖 catalog/chat 的内部对象或存储。Web 只消费公开 API，不导入后端或厂商协议。server/web 属于同一产品层，不是新增两块业务内核。
 
