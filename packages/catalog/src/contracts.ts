@@ -148,8 +148,16 @@ export interface SecretAuthorizer {
   authorize(context: CredentialReadContext, ref: CredentialRef): void | Promise<void>;
 }
 
+export interface VersionedSecret {
+  readonly credentialId: Uuid;
+  readonly version: number;
+  readonly value: string;
+}
+
 export interface SecretReader {
   read(context: CredentialReadContext, ref: CredentialRef): Promise<string>;
+  /** Controlled internal read for a runtime preparation; never exposed as a normal DTO. */
+  readWithVersion(context: CredentialReadContext, ref: CredentialRef): Promise<VersionedSecret>;
 }
 
 export interface ResolvedExecutionAssignment {

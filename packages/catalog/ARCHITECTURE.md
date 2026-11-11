@@ -17,7 +17,7 @@
   - 资源：`listResources`、`getResource`、`createResource`、`updateResource`、`archiveResource`。
   - 解析：`resolveExecution` 输出 `roleRef`、`runtimeConfig` 修订、`scopeId`（v1 为 roleId）、可序列化 settings、`configHash`、`fieldSources`、`runnable`、`missing`。
   - 凭据元数据：`listCredentials`、`getCredential`、`createCredential`、`setCredentialSecret`、`revokeCredential`。
-- `CatalogModule.secrets: SecretReader`：先授权、再读元数据与 Keychain；只供受控执行/测试调用，不暴露 HTTP 路由。未显式注入 authorizer 时默认 `DenyAll`；只有产品 composition 显式注入 `LocalOwnerSecretAuthorizer`。
+- `CatalogModule.secrets: SecretReader`：先授权、再读元数据与 Keychain；`read` 返回字符串，`readWithVersion` 返回受控内部 `{credentialId, version, value}`，不开放 HTTP。未显式注入 authorizer 时默认 `DenyAll`；只有产品 composition 显式注入 `LocalOwnerSecretAuthorizer`。
 - `catalogMigrations`：catalog 自有表的迁移语句；SQL 只在 catalog 内。
 
 角色 `RoleSummary.model/thinking` 是角色修订自身保存的 override；继承后的有效值只在 `resolveExecution` 中给出。`updateRole`/`updateRuntimeConfig` 对可继承字段支持显式 `null` 清除，省略表示保留；资源列表清空仍用 `[]`。凭据 version 是单调元数据修订，写入可能经过 pending/active 两步而 +2。

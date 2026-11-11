@@ -383,6 +383,15 @@ describe('catalog credentials', () => {
       { credentialId: credential.credentialId }
     );
     expect(secret).toBe('sk-w03-secret-value');
+    const versioned = await module.secrets.readWithVersion(
+      { actor: 'local-owner', purpose: 'execution', scopeId: '33333333-3333-4333-8333-333333333333' },
+      { credentialId: credential.credentialId }
+    );
+    expect(versioned).toEqual({
+      credentialId: credential.credentialId,
+      version: credential.version,
+      value: 'sk-w03-secret-value'
+    });
 
     const rotated = await module.service.setCredentialSecret(
       credential.credentialId,

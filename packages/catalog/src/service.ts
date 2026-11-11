@@ -1073,6 +1073,13 @@ export class SqliteCatalogService implements CatalogService {
   }
 
   async readSecret(context: CredentialReadContext, ref: CredentialRef): Promise<string> {
+    return (await this.readSecretWithVersion(context, ref)).value;
+  }
+
+  async readSecretWithVersion(
+    context: CredentialReadContext,
+    ref: CredentialRef
+  ): Promise<{ credentialId: string; version: number; value: string }> {
     const credentialId = readUuid(ref?.credentialId, 'credentialId');
     await this.#authorizer.authorize(context, { credentialId });
     return withCredentialLock(this.#database, credentialId, async () => {
@@ -1085,7 +1092,8 @@ export class SqliteCatalogService implements CatalogService {
           'credential_not_active'
         );
       }
-      return this.#secretStore.read({ credentialId });
+      const value = await this.#secretStore.read({ credentialId });
+      return { credentialId, version: credential.version, value };
     });
   }
 }
@@ -1093,6 +1101,7 @@ export class SqliteCatalogService implements CatalogService {
 /** Public SecretReader facade. Authorization runs before metadata or vault reads. */
 export function createSecretReader(service: SqliteCatalogService): SecretReader {
   return {
-    read: (context, ref) => service.readSecret(context, ref)
+    read: (context, ref) => service.readSecret(context, ref),
+    readWithVersion: (context, ref) => service.readSecretWithVersion(context, ref)
   };
 }

@@ -128,6 +128,16 @@ const unavailableSecretReader: SecretReader = {
       'No credential reader is configured in this process.',
       'secret_reader_unavailable'
     );
+  },
+  async readWithVersion(
+    _context: CredentialReadContext,
+    _ref: CredentialRef
+  ): Promise<never> {
+    throw new CatalogModuleError(
+      'credential_store_unavailable',
+      'No credential reader is configured in this process.',
+      'secret_reader_unavailable'
+    );
   }
 };
 
