@@ -182,6 +182,7 @@ describe('catalog HTTP API', () => {
     expect(resolvedResponse.statusCode).toBe(200);
     const resolved = resolvedResponse.json().data;
     expect(resolved.role.revision).toBe(2);
+    expect(resolved.runtimeId).toBe(config.runtimeId);
     expect(resolved.fieldSources.model).toBe('role');
     expect(resolved.settings.skills).toHaveLength(1);
     expect(resolved.scopeId).toBe(role.roleId);

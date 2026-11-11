@@ -39,7 +39,6 @@ export interface CreateWorkbenchAppOptions {
   readonly logger?: FastifyServerOptions['logger'];
   readonly modules?: WorkbenchModules;
   readonly runtimeAdapters?: readonly RuntimeAdapter[];
-  readonly runtimeId?: string;
   readonly runtimeProbeVersion?: (executablePath: string) => Promise<string>;
   readonly catalogSecretStore?: SecretStore;
   readonly catalogAuthorizer?: SecretAuthorizer;
@@ -201,7 +200,6 @@ export async function createWorkbenchApp(
         runtimeAdapters: options.runtimeAdapters,
         runtimeDatabase: openedDatabase.db as unknown as RuntimeDatabase,
         runtimeDataRoot: path.join(options.dataDir, 'runtime'),
-        ...(options.runtimeId === undefined ? {} : { runtimeId: options.runtimeId }),
         ...(options.runtimeProbeVersion === undefined
           ? {}
           : { runtimeProbeVersion: options.runtimeProbeVersion }),

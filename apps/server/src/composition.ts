@@ -33,7 +33,6 @@ export interface CreateWorkbenchModulesOptions {
   readonly runtimeDataRoot?: string;
   readonly runtimeSecretReader?: RuntimeSecretReader;
   readonly runtimeAuthorizer?: RuntimeAuthorizer;
-  readonly runtimeId?: string;
   readonly runtimeProbeVersion?: (executablePath: string) => Promise<string>;
   readonly catalogService?: CatalogService;
   readonly catalogDatabase?: CatalogDatabase;
@@ -80,7 +79,6 @@ export function createWorkbenchModules(
       ? {}
       : { database: options.runtimeDatabase }),
     ...(options.runtimeDataRoot === undefined ? {} : { dataRoot: options.runtimeDataRoot }),
-    ...(options.runtimeId === undefined ? {} : { runtimeId: options.runtimeId }),
     ...(options.runtimeProbeVersion === undefined
       ? {}
       : { probeVersion: options.runtimeProbeVersion }),

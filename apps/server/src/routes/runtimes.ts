@@ -38,7 +38,7 @@ export function registerRuntimeRoutes(app: FastifyInstance, runtime: RuntimeModu
     }
     const installation = await runtime.installations.register({
       executablePath: body.executablePath,
-      ...(body.kind === undefined ? {} : { kind: body.kind as 'opencode' })
+      ...(body.kind === undefined ? {} : { kind: String(body.kind) })
     });
     reply.code(201);
     return { data: installation };
