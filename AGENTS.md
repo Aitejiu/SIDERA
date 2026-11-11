@@ -6,13 +6,13 @@
 
 - Main：需求、架构、设计、实施/修复计划、源码检查、诊断、调度和最终验收。Main 不写产品实现代码或测试。
 - Executor：代码和测试，严格按 Main 当前有界计划。用户最新指定本机 OpenCode，`opencode-go/deepseek-v4.1-flash#max`；实际模型名 DeepSeek V4.1 Flash 1017，reasoningEffort=max。先 READY、核对真实 Session/消息元数据再 GO；无匹配路由则停止派发，不能自行换模型或 Provider。
-- Reviewer：只读独立代码/UI 审查，显式 `gpt-6.1-sol`、reasoning effort=max、`--no-daemon`，Main 核对实际元数据后 GO。每轮 UI 使用新的审查模型上下文；执行者不能审自己的改动。
+- Reviewer：只读独立代码/UI 审查，显式 `gpt-6.1-sol`、reasoning effort=max、`--no-daemon`，Main 核对实际元数据后 GO。每轮先读 [REVIEW.md](REVIEW.md)，按风险深度、证据筛选和增量复核流程执行；执行者不能审自己的改动。
 
 所有开发角色在可见 Herdr/hc 终端中运行。启动参数/原生会话设置选模型，提示词不算模型选择。不改全局配置，不复用不同模型的旧执行上下文。终端身份和模型证据写 docs/private/development。任一角色均不得派生额外 Agent。
 
 执行者持续使用 registry 中同一个原生 Session；换任务、修复或上下文变长均沿原会话继续，需要时压缩或用原 Session ID 恢复，不自行新建替代会话。原会话确实无法恢复或模型路由不匹配时，保留现场并向用户报告，再决定替换。
 
-Reviewer 可每轮使用新的独立会话，UI 审查仍必须每轮新上下文。每种角色只保留一个当前终端；替换 reviewer 时保留回执并关闭本项目旧的空闲 reviewer 终端。
+新的 review 轮次默认使用独立新会话，UI 审查必须每轮新上下文；已在进行的轮次不因此重开。每种角色只保留一个当前终端；替换 reviewer 时保留回执并关闭本项目旧的空闲 reviewer 终端。
 
 角色结束写回执后，向已核实身份的 Main 终端发送完成通知。不持续轮询或阻塞等待；遇到实际异常或收到进度问题时才定点检查。终端/Session ID 和通知去向记录在本项目 registry，不改全局配置。
 
