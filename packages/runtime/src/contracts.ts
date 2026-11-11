@@ -40,6 +40,11 @@ export interface ModelSelection {
   readonly variant?: string;
 }
 
+/** Explicit reasoning/thinking variant; native mapping happens in the adapter. */
+export interface ThinkingSelection {
+  readonly variant?: string;
+}
+
 /** Opaque native session reference; never parsed or synthesized by callers. */
 export interface NativeSessionRef {
   readonly runtimeId: Uuid;
@@ -65,7 +70,11 @@ export interface McpPin {
 export interface ResolvedExecutionSettings {
   readonly roleRevision: number;
   readonly runtimeConfigRevision?: number;
-  readonly model: ModelSelection;
+  /** Stable opaque configuration scope; W04 uses it to keep role resources apart. */
+  readonly scopeId?: Uuid;
+  /** Absent means the configuration is not runnable yet. */
+  readonly model?: ModelSelection;
+  readonly thinking?: ThinkingSelection;
   readonly instructions: readonly string[];
   readonly skills: readonly SkillPin[];
   readonly mcp: readonly McpPin[];

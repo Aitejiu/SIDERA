@@ -1,34 +1,114 @@
 import {
   CatalogModuleError,
   type CatalogService,
+  type CredentialDraft,
+  type CredentialReadContext,
+  type CredentialRef,
+  type CredentialSummary,
   type ModuleMigration,
-  type ResolveExecutionRequest,
   type ResolvedExecutionAssignment,
+  type ResolveExecutionRequest,
+  type ResourceDraft,
+  type ResourceSummary,
   type RoleDraft,
-  type RoleSummary
+  type RoleSummary,
+  type RuntimeConfigDraft,
+  type RuntimeConfigSummary,
+  type RuntimeDescriptionProvider,
+  type SecretAuthorizer,
+  type SecretReader,
+  type SecretStore
 } from './contracts.js';
-import type { RuntimeDescriptor, Uuid } from '@workbench/runtime';
+import {
+  LocalOwnerSecretAuthorizer,
+  createUnavailableSecretStore
+} from './credentials.js';
+import { catalogMigrations } from './migrations.js';
+import { createSecretReader, SqliteCatalogService } from './service.js';
+import type { CatalogDatabase } from './store.js';
 
 class UnavailableCatalogService implements CatalogService {
   async listRoles(): Promise<readonly RoleSummary[]> {
     throw this.#unavailable();
   }
 
-  async getRole(_reference: { roleId: Uuid; revision?: number }): Promise<RoleSummary> {
+  async getRole(): Promise<RoleSummary> {
     throw this.#unavailable();
   }
 
-  async saveRole(_draft: RoleDraft): Promise<RoleSummary> {
+  async createRole(_draft: RoleDraft): Promise<RoleSummary> {
     throw this.#unavailable();
   }
 
-  async listRuntimeDescriptions(): Promise<readonly RuntimeDescriptor[]> {
+  async updateRole(): Promise<RoleSummary> {
     throw this.#unavailable();
   }
 
-  async resolveExecution(
-    _request: ResolveExecutionRequest
-  ): Promise<ResolvedExecutionAssignment> {
+  async archiveRole(): Promise<RoleSummary> {
+    throw this.#unavailable();
+  }
+
+  async listRuntimeConfigs(): Promise<readonly RuntimeConfigSummary[]> {
+    throw this.#unavailable();
+  }
+
+  async getRuntimeConfig(): Promise<RuntimeConfigSummary> {
+    throw this.#unavailable();
+  }
+
+  async createRuntimeConfig(_draft: RuntimeConfigDraft): Promise<RuntimeConfigSummary> {
+    throw this.#unavailable();
+  }
+
+  async updateRuntimeConfig(): Promise<RuntimeConfigSummary> {
+    throw this.#unavailable();
+  }
+
+  async archiveRuntimeConfig(): Promise<RuntimeConfigSummary> {
+    throw this.#unavailable();
+  }
+
+  async listResources(): Promise<readonly ResourceSummary[]> {
+    throw this.#unavailable();
+  }
+
+  async getResource(): Promise<ResourceSummary> {
+    throw this.#unavailable();
+  }
+
+  async createResource(_draft: ResourceDraft): Promise<ResourceSummary> {
+    throw this.#unavailable();
+  }
+
+  async updateResource(): Promise<ResourceSummary> {
+    throw this.#unavailable();
+  }
+
+  async archiveResource(): Promise<ResourceSummary> {
+    throw this.#unavailable();
+  }
+
+  async resolveExecution(_request: ResolveExecutionRequest): Promise<ResolvedExecutionAssignment> {
+    throw this.#unavailable();
+  }
+
+  async listCredentials(): Promise<readonly CredentialSummary[]> {
+    throw this.#unavailable();
+  }
+
+  async getCredential(): Promise<CredentialSummary> {
+    throw this.#unavailable();
+  }
+
+  async createCredential(_draft: CredentialDraft): Promise<CredentialSummary> {
+    throw this.#unavailable();
+  }
+
+  async setCredentialSecret(): Promise<CredentialSummary> {
+    throw this.#unavailable();
+  }
+
+  async revokeCredential(): Promise<CredentialSummary> {
     throw this.#unavailable();
   }
 
@@ -41,8 +121,19 @@ class UnavailableCatalogService implements CatalogService {
   }
 }
 
+const unavailableSecretReader: SecretReader = {
+  async read(_context: CredentialReadContext, _ref: CredentialRef): Promise<string> {
+    throw new CatalogModuleError(
+      'credential_store_unavailable',
+      'No credential reader is configured in this process.',
+      'secret_reader_unavailable'
+    );
+  }
+};
+
 export interface CatalogModule {
   readonly service: CatalogService;
+  readonly secrets: SecretReader;
   readonly migrations: readonly ModuleMigration[];
   readonly availability: 'available' | 'not_implemented';
 }
@@ -50,6 +141,14 @@ export interface CatalogModule {
 export interface CatalogModuleOptions {
   /** Injected by the product composition or a headless host. */
   readonly service?: CatalogService;
+  readonly secrets?: SecretReader;
+  /** Explicit storage factory: the server injects its existing SQLite handle. */
+  readonly database?: CatalogDatabase;
+  readonly secretStore?: SecretStore;
+  readonly authorizer?: SecretAuthorizer;
+  readonly runtimeDescriptions?: RuntimeDescriptionProvider;
+  readonly clock?: () => string;
+  readonly idFactory?: () => string;
 }
 
 /**
@@ -58,9 +157,38 @@ export interface CatalogModuleOptions {
  * than returning invented roles.
  */
 export function createCatalogModule(options: CatalogModuleOptions = {}): CatalogModule {
+  if (options.service) {
+    return Object.freeze({
+      service: options.service,
+      secrets: options.secrets ?? unavailableSecretReader,
+      migrations: catalogMigrations,
+      availability: 'available' as const
+    });
+  }
+
+  if (options.database) {
+    const service = new SqliteCatalogService({
+      database: options.database,
+      secretStore: options.secretStore ?? createUnavailableSecretStore(),
+      authorizer: options.authorizer ?? new LocalOwnerSecretAuthorizer(),
+      ...(options.runtimeDescriptions === undefined
+        ? {}
+        : { runtimeDescriptions: options.runtimeDescriptions }),
+      ...(options.clock === undefined ? {} : { clock: options.clock }),
+      ...(options.idFactory === undefined ? {} : { idFactory: options.idFactory })
+    });
+    return Object.freeze({
+      service,
+      secrets: options.secrets ?? createSecretReader(service),
+      migrations: catalogMigrations,
+      availability: 'available' as const
+    });
+  }
+
   return Object.freeze({
-    service: options.service ?? new UnavailableCatalogService(),
-    migrations: Object.freeze([]) satisfies readonly ModuleMigration[],
-    availability: options.service ? ('available' as const) : ('not_implemented' as const)
+    service: new UnavailableCatalogService(),
+    secrets: options.secrets ?? unavailableSecretReader,
+    migrations: catalogMigrations,
+    availability: 'not_implemented' as const
   });
 }

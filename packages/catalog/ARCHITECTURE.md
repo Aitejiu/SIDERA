@@ -1,40 +1,72 @@
 # 配置目录模块
 
-更新：2026-11-11（W01）。公共包 `@workbench/catalog`。
+更新：2026-11-11（W01 + W03）。公共包 `@workbench/catalog`。
 
 ## 所有权
 
-运行配置、角色及其修订、资源与绑定、凭据引用，以及一次执行的有效设置解析。角色是可共享更新的配置：每轮真正开始时读取当前修订；已启动执行保留其设置快照。
+运行配置、角色及其修订、资源绑定、凭据元数据，以及一次执行的有效设置解析。角色是可共享更新的配置：每轮真正开始时读取当前修订；已启动执行保留其设置快照。凭据正文归系统 Keychain，Catalog 只保存引用、来源和状态。
 
 ## 公开入口
 
 `packages/catalog/src/index.ts` 导出：
 
-- `createCatalogModule(options)`：不打开数据库、不读秘密、不启动模型。
-- `CatalogService`：`listRoles`、`getRole`、`saveRole`、`listRuntimeDescriptions`、`resolveExecution`。
-- `RoleRef`（roleId + revision）、`ResourceRef`、`CredentialRef`、`ResolvedExecutionAssignment`、`RoleSummary`、`RoleDraft`。
-- `catalogMigrations`：本模块表的迁移账本；W01 为空。
+- `createCatalogModule(options)`：无 database/service 时明确 `not_implemented`；有显式 database 时创建 SQLite 服务。公共导入不打开数据库、不读 Keychain、不调用模型。
+- `CatalogService`：
+  - 角色：`listRoles`、`getRole`（当前/指定 revision）、`createRole`、`updateRole`（`expectedRevision`）、`archiveRole`。
+  - 运行配置：`listRuntimeConfigs`、`getRuntimeConfig`、`createRuntimeConfig`、`updateRuntimeConfig`、`archiveRuntimeConfig`。
+  - 资源：`listResources`、`getResource`、`createResource`、`updateResource`、`archiveResource`。
+  - 解析：`resolveExecution` 输出 `roleRef`、`runtimeConfig` 修订、`scopeId`（v1 为 roleId）、可序列化 settings、`configHash`、`fieldSources`、`runnable`、`missing`。
+  - 凭据元数据：`listCredentials`、`getCredential`、`createCredential`、`setCredentialSecret`、`revokeCredential`。
+- `CatalogModule.secrets: SecretReader`：先授权、再读元数据与 Keychain；只供受控执行/测试调用，不暴露 HTTP 路由。
+- `catalogMigrations`：catalog 自有表的迁移语句；SQL 只在 catalog 内。
 
-W01 默认 service 明确返回 `catalog_unavailable` / `not_implemented`，不返回虚构角色。持久化、修订和凭据端口在 W03 实现。
+稳定产品 ID 使用 UUID；原生 ID 不进入 catalog。历史修订只追加，不覆盖；归档只改 head 状态，旧修订仍可读。
+
+## 存储
+
+`catalog` 模块自己的表（通过 server 注入的现有 SQLite 连接）：
+
+- `catalog_roles` / `catalog_role_revisions`
+- `catalog_runtime_configs` / `catalog_runtime_config_revisions`
+- `catalog_resources` / `catalog_resource_revisions`
+- `catalog_credentials` / `catalog_credential_revisions`
+
+server 只应用迁移和注入连接，不直接查询这些表。草稿允许缺少名称、指令、运行配置或模型，`missing` 明确列出；资源/运行配置引用在保存时校验存在性，避免悬挂引用。保存不探测安装、不读秘密、不启动模型。
+
+## 有效配置
+
+优先级：本轮 `control` → 聊天 `overrides`（仅模型/思考）→ 角色 → 运行配置 → 运行配置的显式 `nativeDefaults`。`fieldSources` 分别记录 `control`、`chat-override`、`role`、`runtime-config`、`native-default` 或 `unresolved`。模型/思考都只是数据选择；未解析时 `runnable=false`，不以隐式 fallback 冒充可用。
+
+`scopeId` 使用 roleId 作为不透明配置作用域；不引入 chatId、Task、WorkerItem 依赖。`configHash` 覆盖角色/运行配置 revision、settings 与字段来源，供回溯。
+
+## 资源
+
+资源保存 kind/name/description/configuration 元数据和显式 revision。W03 只把 skill（path/packageHash）与 mcp（transport/configurationHash）映射为运行 pins；完整 Skill 文件、MCP 启动和记忆引擎在 W08。资源不内联全部文本，不默认启用共享 MCP。
+
+## 凭据
+
+- 新秘密使用 `@napi-rs/keyring` 的 macOS Keychain，服务固定 `agent-workbench.credentials`，account 为 `workbench.v1:<credentialId>`；只操作本产品命名项。
+- 原生模块在首次 `put/replace/read/delete` 时动态加载；导入 catalog、保存角色或读普通 DTO 不接触 Keychain。
+- `SecretStore`：`putNew`、`replaceOwned`、`read`、`deleteOwned`；`SecretReader.read(context, ref)` 先经过 `SecretAuthorizer`，拒绝时零 Keychain 读取。
+- 普通存储只保存 alias/source/status/version/replacesId/failureCode，不保存明文。轮换保持同一 credentialId、version 递增并追加元数据历史。
+- 已知失败映射为 `credential_store_locked`、`credential_unavailable`、`credential_unresolved`、`credential_already_exists`、`credential_write_unknown`；不做环境变量/其他账号 fallback。`native_account` 当前明确 `credential_source_unavailable`，W04 后再接原生账号端口。
 
 ## 依赖与副作用
 
-- 允许依赖：`@workbench/runtime` 的公开能力描述和可序列化设置类型。
-- 禁止依赖：chat、server、web；不导入 Runtime 的内部对象或存储。
-- 公共导入不得读 Keychain/环境秘密、打开数据库或调用模型。未来凭据读取只经注入端口，并在读取前核对授权。
-
-## 解析语义
-
-`resolveExecution` 的优先级固定为：本轮已确认控制参数 → 聊天显式覆盖（仅模型/思考）→ 当前角色默认 → 绑定运行配置 → 明确显示的原生默认。返回实际设置、来源字段和配置摘要；运行中的执行不被后续编辑改写。
+- 允许依赖：`@workbench/runtime` 的公开描述/设置类型、Node 标准库、`@napi-rs/keyring`（仅动态）。
+- 禁止依赖：chat、server、web；不导入 Runtime 内部对象或存储。
+- 公共入口图不打开数据库、不读秘密、不探测原生安装。
 
 ## 与 SIDERA 合同的语义映射
 
 | SIDERA | 工作台 | 说明 |
 | --- | --- | --- |
-| `ProfileRef(workspace_id, profile_id, revision)` | `RoleRef(roleId, revision)` | 稳定 UUID + 内部修订；工作台用户无需版本 pin |
-| `ResourceRef(workspace_id, resource_id, revision)` | `ResourceRef(resourceId, revision)` | 宿主 workspace_id 是授权范围，不是项目 cwd |
-| `CredentialRef` / `SecretBinding` | `CredentialRef` + 注入读取端口（W03） | 秘密不进普通 DTO、日志或 URL |
-| `EffectiveConfig(profile_ref, config_hash, inherited/applied fields, ...)` | `ResolvedExecutionAssignment(configHash, fieldSources, settings)` | 保留实际字段来源；不复制到 SIDERA 产品表形成第二真源 |
-| `AgentCatalog` | `CatalogService` | 查询/保存能力按新规范命名，未来由宿主适配层映射 |
+| `ProfileRef` / `ProfileRevision` | `RoleRef` + UUID + revision | 稳定 UUID；旧 workspace_id 是宿主授权范围，不是 cwd |
+| `ResourceRef` | `ResourceRef(resourceId, revision)` | 绑定显式 revision；历史可读 |
+| `AgentCatalog` / `AgentRuntimes` | `CatalogService` + `runtimeDescriptions` 注入 | 不复制配置成第二真源 |
+| `EffectiveConfig` | `ResolvedExecutionAssignment` | 保留 configHash、字段来源和实际设置 |
+| `CredentialRef` / `CredentialMetadata` | `CredentialRef` + `CredentialSummary` | 来源/状态/版本可见，秘密只经 SecretReader |
+| `SecretReader` / `SecretStore` | 同名端口 | 授权在读取前；Keychain namespace + credential UUID |
+| `RunStart` / `StartReceipt` | Runtime 模块，非 catalog | catalog 只解析设置，不启动执行 |
 
-W03 实现持久化后再补具体 storage schema 与凭据端口说明。
+字段命名按工作台规范，不宣称与 SIDERA v1 wire 兼容；未来由宿主适配层映射。

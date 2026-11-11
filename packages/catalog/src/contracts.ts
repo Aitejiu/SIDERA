@@ -2,6 +2,7 @@ import type {
   ModelSelection,
   ResolvedExecutionSettings,
   RuntimeDescriptor,
+  ThinkingSelection,
   Uuid
 } from '@workbench/runtime';
 
@@ -25,67 +26,249 @@ export interface CredentialRef {
   readonly credentialId: Uuid;
 }
 
+export type ResourceKind = 'skill' | 'mcp' | 'integration' | 'memory';
+
 export interface RoleSummary {
   readonly roleId: Uuid;
   readonly name: string;
   readonly description: string;
+  readonly instructions: string;
   readonly revision: number;
+  readonly createdAt: string;
   readonly updatedAt: string;
-  readonly runtimeConfigId: Uuid;
+  readonly archived: boolean;
+  readonly runtimeConfigId?: Uuid;
   readonly model?: ModelSelection;
+  readonly thinking?: ThinkingSelection;
+  readonly resources: readonly ResourceRef[];
+  readonly missing: readonly string[];
+  readonly runnable: boolean;
 }
 
+/** Draft fields may be absent; saving does not probe a model or read secrets. */
 export interface RoleDraft {
+  readonly name?: string;
+  readonly description?: string;
+  readonly instructions?: string;
+  readonly runtimeConfigId?: Uuid;
+  readonly model?: ModelSelection;
+  readonly thinking?: ThinkingSelection;
+  readonly resources?: readonly ResourceRef[];
+}
+
+export interface RuntimeDefaults {
+  readonly model?: ModelSelection;
+  readonly thinking?: ThinkingSelection;
+}
+
+export interface RuntimeConfigSummary {
+  readonly runtimeConfigId: Uuid;
   readonly name: string;
   readonly description: string;
-  readonly instructions: string;
-  readonly runtimeConfigId: Uuid;
+  readonly runtimeId?: Uuid;
+  readonly revision: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly archived: boolean;
   readonly model?: ModelSelection;
-  readonly resourceIds?: readonly Uuid[];
+  readonly thinking?: ThinkingSelection;
+  readonly credentialIds: readonly Uuid[];
+  readonly nativeDefaults?: RuntimeDefaults;
+  readonly missing: readonly string[];
+  readonly runnable: boolean;
+}
+
+export interface RuntimeConfigDraft {
+  readonly name?: string;
+  readonly description?: string;
+  readonly runtimeId?: Uuid;
+  readonly model?: ModelSelection;
+  readonly thinking?: ThinkingSelection;
+  readonly credentialIds?: readonly Uuid[];
+  readonly nativeDefaults?: RuntimeDefaults;
+}
+
+export interface ResourceSummary {
+  readonly resourceId: Uuid;
+  readonly kind?: ResourceKind;
+  readonly name: string;
+  readonly description: string;
+  readonly revision: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly archived: boolean;
+  readonly configuration: Readonly<Record<string, unknown>>;
+  readonly missing: readonly string[];
+  readonly runnable: boolean;
+}
+
+export interface ResourceDraft {
+  readonly kind?: ResourceKind;
+  readonly name?: string;
+  readonly description?: string;
+  readonly configuration?: Readonly<Record<string, unknown>>;
+}
+
+export type CredentialSource = 'macos_keychain' | 'native_account';
+export type CredentialStatus = 'pending' | 'active' | 'revoked' | 'failed';
+
+export interface CredentialSummary {
+  readonly credentialId: Uuid;
+  readonly alias: string;
+  readonly source: CredentialSource;
+  readonly status: CredentialStatus;
+  readonly version: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly replacesId?: Uuid;
+  readonly failureCode?: string;
+}
+
+export interface CredentialDraft {
+  readonly alias?: string;
+  readonly source?: CredentialSource;
+  /** Accepted on create/rotate only; never stored in SQLite or returned in DTOs. */
+  readonly secret?: string;
+}
+
+export interface CredentialReadContext {
+  readonly actor: 'local-owner';
+  readonly purpose: 'execution' | 'credential-check';
+  readonly scopeId?: Uuid;
+}
+
+export interface SecretStore {
+  putNew(ref: CredentialRef, secret: string): Promise<void>;
+  replaceOwned(ref: CredentialRef, secret: string): Promise<void>;
+  read(ref: CredentialRef): Promise<string>;
+  deleteOwned(ref: CredentialRef): Promise<void>;
+}
+
+export interface SecretAuthorizer {
+  authorize(context: CredentialReadContext, ref: CredentialRef): void | Promise<void>;
+}
+
+export interface SecretReader {
+  read(context: CredentialReadContext, ref: CredentialRef): Promise<string>;
 }
 
 export interface ResolvedExecutionAssignment {
   readonly role: RoleRef;
+  readonly runtimeConfig?: RuntimeConfigRef;
+  /** Stable opaque configuration scope; the role id in v1. */
+  readonly scopeId: Uuid;
   readonly settings: ResolvedExecutionSettings;
   readonly configHash: string;
-  /** Where each effective field came from: chat override, role, runtime config or native default. */
+  /** Where each effective field came from: control, chat override, role, runtime config or native default. */
   readonly fieldSources: Readonly<Record<string, string>>;
+  readonly runnable: boolean;
+  readonly missing: readonly string[];
 }
 
 export interface ResolveExecutionRequest {
   readonly roleRef: RoleRef;
+  /** Current confirmed control values, e.g. an explicit test request. */
+  readonly control?: {
+    readonly model?: ModelSelection;
+    readonly thinking?: ThinkingSelection;
+  };
   /** Chat-level overrides. Only model/thinking fields are overridable in v1. */
   readonly overrides?: {
     readonly model?: ModelSelection;
+    readonly thinking?: ThinkingSelection;
   };
 }
 
 /**
- * Catalog public entry. It owns role/resource/config persistence and resolves
- * one execution snapshot; it must not start a model or a native process.
+ * Catalog public entry. It owns role/runtime-config/resource/credential
+ * metadata persistence and resolves one execution snapshot; it must not start
+ * a model, read a secret or touch a native process.
  */
 export interface CatalogService {
-  listRoles(): Promise<readonly RoleSummary[]>;
+  listRoles(options?: { readonly includeArchived?: boolean }): Promise<readonly RoleSummary[]>;
   getRole(reference: { readonly roleId: Uuid; readonly revision?: number }): Promise<RoleSummary>;
-  saveRole(draft: RoleDraft): Promise<RoleSummary>;
-  listRuntimeDescriptions(): Promise<readonly RuntimeDescriptor[]>;
+  createRole(draft: RoleDraft): Promise<RoleSummary>;
+  updateRole(roleId: Uuid, expectedRevision: number, draft: RoleDraft): Promise<RoleSummary>;
+  archiveRole(roleId: Uuid, expectedRevision: number): Promise<RoleSummary>;
+
+  listRuntimeConfigs(options?: {
+    readonly includeArchived?: boolean;
+  }): Promise<readonly RuntimeConfigSummary[]>;
+  getRuntimeConfig(reference: {
+    readonly runtimeConfigId: Uuid;
+    readonly revision?: number;
+  }): Promise<RuntimeConfigSummary>;
+  createRuntimeConfig(draft: RuntimeConfigDraft): Promise<RuntimeConfigSummary>;
+  updateRuntimeConfig(
+    runtimeConfigId: Uuid,
+    expectedRevision: number,
+    draft: RuntimeConfigDraft
+  ): Promise<RuntimeConfigSummary>;
+  archiveRuntimeConfig(
+    runtimeConfigId: Uuid,
+    expectedRevision: number
+  ): Promise<RuntimeConfigSummary>;
+
+  listResources(options?: {
+    readonly includeArchived?: boolean;
+  }): Promise<readonly ResourceSummary[]>;
+  getResource(reference: {
+    readonly resourceId: Uuid;
+    readonly revision?: number;
+  }): Promise<ResourceSummary>;
+  createResource(draft: ResourceDraft): Promise<ResourceSummary>;
+  updateResource(
+    resourceId: Uuid,
+    expectedRevision: number,
+    draft: ResourceDraft
+  ): Promise<ResourceSummary>;
+  archiveResource(resourceId: Uuid, expectedRevision: number): Promise<ResourceSummary>;
+
   resolveExecution(request: ResolveExecutionRequest): Promise<ResolvedExecutionAssignment>;
+
+  listCredentials(options?: { readonly includeRevoked?: boolean }): Promise<readonly CredentialSummary[]>;
+  getCredential(credentialId: Uuid): Promise<CredentialSummary>;
+  createCredential(draft: CredentialDraft): Promise<CredentialSummary>;
+  setCredentialSecret(
+    credentialId: Uuid,
+    expectedVersion: number,
+    secret: string
+  ): Promise<CredentialSummary>;
+  revokeCredential(credentialId: Uuid, expectedVersion: number): Promise<CredentialSummary>;
 }
 
 export type CatalogModuleErrorCode =
   | 'catalog_unavailable'
+  | 'invalid_request'
   | 'role_not_found'
-  | 'invalid_request';
+  | 'runtime_config_not_found'
+  | 'resource_not_found'
+  | 'credential_not_found'
+  | 'revision_conflict'
+  | 'credential_source_unavailable'
+  | 'credential_already_exists'
+  | 'credential_unresolved'
+  | 'credential_store_locked'
+  | 'credential_store_unavailable'
+  | 'credential_write_unknown'
+  | 'forbidden';
 
 export class CatalogModuleError extends Error {
   readonly code: CatalogModuleErrorCode;
   readonly reasonCode?: string;
+  readonly details?: Readonly<Record<string, unknown>>;
 
-  constructor(code: CatalogModuleErrorCode, message: string, reasonCode?: string) {
+  constructor(
+    code: CatalogModuleErrorCode,
+    message: string,
+    reasonCode?: string,
+    details?: Readonly<Record<string, unknown>>
+  ) {
     super(message);
     this.name = 'CatalogModuleError';
     this.code = code;
     this.reasonCode = reasonCode;
+    this.details = details;
   }
 }
 
@@ -94,4 +277,4 @@ export interface ModuleMigration {
   readonly statements: readonly string[];
 }
 
-export const catalogMigrations: readonly ModuleMigration[] = [];
+export type RuntimeDescriptionProvider = () => readonly RuntimeDescriptor[];
