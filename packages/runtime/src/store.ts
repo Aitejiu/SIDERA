@@ -1,0 +1,294 @@
+import type { ModelSelection, RuntimeInstallation } from './contracts.js';
+
+export interface RuntimeStatement {
+  run(...params: unknown[]): { changes: number };
+  get(...params: unknown[]): unknown;
+  all(...params: unknown[]): unknown[];
+}
+
+export interface RuntimeDatabase {
+  prepare(sql: string): RuntimeStatement;
+  exec(sql: string): void;
+  transaction<T>(fn: () => T): () => T;
+}
+
+export interface RuntimeProcessRow {
+  readonly processId: string;
+  readonly runtimeId: string;
+  readonly scopeId: string;
+  readonly snapshotHash: string;
+  readonly pid: number;
+  readonly port: number;
+  readonly configDir: string;
+  readonly dataDir: string;
+  readonly stateDir: string;
+  readonly cacheDir: string;
+  readonly state: string;
+  readonly createdAt: string;
+  readonly lastUsedAt: string;
+}
+
+export interface RuntimePreparationRow {
+  readonly preparationId: string;
+  readonly runtimeId: string;
+  readonly scopeId: string;
+  readonly snapshotHash: string;
+  readonly processId: string;
+  readonly agentId: string;
+  readonly model: ModelSelection;
+  readonly workspaceDirectory: string;
+  readonly configPath: string;
+  readonly createdAt: string;
+}
+
+export interface RuntimeSessionRow {
+  readonly nativeSessionId: string;
+  readonly runtimeId: string;
+  readonly scopeId: string;
+  readonly snapshotHash: string;
+  readonly preparationId: string;
+  readonly directory: string;
+  readonly model: ModelSelection;
+  readonly agentId: string;
+  readonly title: string;
+  readonly state: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return value as Record<string, unknown>;
+}
+
+function number(value: unknown): number {
+  return typeof value === 'number' ? value : Number(value);
+}
+
+function string(value: unknown): string {
+  return String(value);
+}
+
+export class RuntimeStore {
+  readonly #db: RuntimeDatabase;
+
+  constructor(db: RuntimeDatabase) {
+    this.#db = db;
+  }
+
+  findInstallationByPath(executablePath: string): RuntimeInstallation | undefined {
+    const row = this.#db
+      .prepare('SELECT * FROM runtime_installations WHERE executable_path = ?')
+      .get(executablePath);
+    return row ? this.#installation(record(row)) : undefined;
+  }
+
+  createInstallation(installation: RuntimeInstallation): RuntimeInstallation {
+    this.#db
+      .prepare(
+        `INSERT INTO runtime_installations
+         (runtime_id, kind, executable_path, version, capabilities_json, registered_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        installation.runtimeId,
+        installation.kind,
+        installation.executablePath,
+        installation.version,
+        JSON.stringify(installation.capabilities),
+        installation.registeredAt
+      );
+    return installation;
+  }
+
+  getInstallation(runtimeId: string): RuntimeInstallation | undefined {
+    const row = this.#db
+      .prepare('SELECT * FROM runtime_installations WHERE runtime_id = ?')
+      .get(runtimeId);
+    return row ? this.#installation(record(row)) : undefined;
+  }
+
+  listInstallations(): readonly RuntimeInstallation[] {
+    return this.#db
+      .prepare('SELECT * FROM runtime_installations ORDER BY registered_at')
+      .all()
+      .map((row) => this.#installation(record(row)));
+  }
+
+  #installation(row: Record<string, unknown>): RuntimeInstallation {
+    return {
+      runtimeId: string(row.runtime_id),
+      kind: string(row.kind),
+      executablePath: string(row.executable_path),
+      version: string(row.version),
+      capabilities: JSON.parse(string(row.capabilities_json)) as RuntimeInstallation['capabilities'],
+      registeredAt: string(row.registered_at)
+    };
+  }
+
+  addProcess(process: RuntimeProcessRow): void {
+    this.#db
+      .prepare(
+        `INSERT INTO runtime_processes
+         (process_id, runtime_id, scope_id, snapshot_hash, pid, port, config_dir, data_dir,
+          state_dir, cache_dir, state, created_at, last_used_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        process.processId,
+        process.runtimeId,
+        process.scopeId,
+        process.snapshotHash,
+        process.pid,
+        process.port,
+        process.configDir,
+        process.dataDir,
+        process.stateDir,
+        process.cacheDir,
+        process.state,
+        process.createdAt,
+        process.lastUsedAt
+      );
+  }
+
+  getProcess(processId: string): RuntimeProcessRow | undefined {
+    const row = this.#db
+      .prepare('SELECT * FROM runtime_processes WHERE process_id = ?')
+      .get(processId);
+    return row ? this.#process(record(row)) : undefined;
+  }
+
+  findProcess(scopeId: string, snapshotHash: string): RuntimeProcessRow | undefined {
+    const row = this.#db
+      .prepare(
+        `SELECT * FROM runtime_processes
+         WHERE scope_id = ? AND snapshot_hash = ? AND state = 'ready'
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(scopeId, snapshotHash);
+    return row ? this.#process(record(row)) : undefined;
+  }
+
+  updateProcessState(processId: string, state: string): void {
+    this.#db
+      .prepare('UPDATE runtime_processes SET state = ?, last_used_at = ? WHERE process_id = ?')
+      .run(state, new Date().toISOString(), processId);
+  }
+
+  #process(row: Record<string, unknown>): RuntimeProcessRow {
+    return {
+      processId: string(row.process_id),
+      runtimeId: string(row.runtime_id),
+      scopeId: string(row.scope_id),
+      snapshotHash: string(row.snapshot_hash),
+      pid: number(row.pid),
+      port: number(row.port),
+      configDir: string(row.config_dir),
+      dataDir: string(row.data_dir),
+      stateDir: string(row.state_dir),
+      cacheDir: string(row.cache_dir),
+      state: string(row.state),
+      createdAt: string(row.created_at),
+      lastUsedAt: string(row.last_used_at)
+    };
+  }
+
+  addPreparation(preparation: RuntimePreparationRow): void {
+    this.#db
+      .prepare(
+        `INSERT INTO runtime_preparations
+         (preparation_id, runtime_id, scope_id, snapshot_hash, process_id, agent_id,
+          model_json, workspace_directory, config_path, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        preparation.preparationId,
+        preparation.runtimeId,
+        preparation.scopeId,
+        preparation.snapshotHash,
+        preparation.processId,
+        preparation.agentId,
+        JSON.stringify(preparation.model),
+        preparation.workspaceDirectory,
+        preparation.configPath,
+        preparation.createdAt
+      );
+  }
+
+  getPreparation(preparationId: string): RuntimePreparationRow | undefined {
+    const row = this.#db
+      .prepare('SELECT * FROM runtime_preparations WHERE preparation_id = ?')
+      .get(preparationId);
+    if (!row) return undefined;
+    const value = record(row);
+    return {
+      preparationId: string(value.preparation_id),
+      runtimeId: string(value.runtime_id),
+      scopeId: string(value.scope_id),
+      snapshotHash: string(value.snapshot_hash),
+      processId: string(value.process_id),
+      agentId: string(value.agent_id),
+      model: JSON.parse(string(value.model_json)) as ModelSelection,
+      workspaceDirectory: string(value.workspace_directory),
+      configPath: string(value.config_path),
+      createdAt: string(value.created_at)
+    };
+  }
+
+  addSession(session: RuntimeSessionRow): void {
+    this.#db
+      .prepare(
+        `INSERT INTO runtime_sessions
+         (native_session_id, runtime_id, scope_id, snapshot_hash, preparation_id, directory,
+          model_json, agent_id, title, state, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        session.nativeSessionId,
+        session.runtimeId,
+        session.scopeId,
+        session.snapshotHash,
+        session.preparationId,
+        session.directory,
+        JSON.stringify(session.model),
+        session.agentId,
+        session.title,
+        session.state,
+        session.createdAt,
+        session.updatedAt
+      );
+  }
+
+  getSession(nativeSessionId: string): RuntimeSessionRow | undefined {
+    const row = this.#db
+      .prepare('SELECT * FROM runtime_sessions WHERE native_session_id = ?')
+      .get(nativeSessionId);
+    if (!row) return undefined;
+    const value = record(row);
+    return {
+      nativeSessionId: string(value.native_session_id),
+      runtimeId: string(value.runtime_id),
+      scopeId: string(value.scope_id),
+      snapshotHash: string(value.snapshot_hash),
+      preparationId: string(value.preparation_id),
+      directory: string(value.directory),
+      model: JSON.parse(string(value.model_json)) as ModelSelection,
+      agentId: string(value.agent_id),
+      title: string(value.title),
+      state: string(value.state),
+      createdAt: string(value.created_at),
+      updatedAt: string(value.updated_at)
+    };
+  }
+
+  updateSessionState(nativeSessionId: string, state: string): void {
+    this.#db
+      .prepare('UPDATE runtime_sessions SET state = ?, updated_at = ? WHERE native_session_id = ?')
+      .run(state, new Date().toISOString(), nativeSessionId);
+  }
+
+  updateSessionDirectory(nativeSessionId: string, directory: string): void {
+    this.#db
+      .prepare('UPDATE runtime_sessions SET directory = ?, updated_at = ? WHERE native_session_id = ?')
+      .run(directory, new Date().toISOString(), nativeSessionId);
+  }
+}

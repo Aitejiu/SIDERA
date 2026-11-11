@@ -57,9 +57,11 @@ export interface OpenCodeServerInfo {
 }
 
 export interface OpenCodeCreateSessionInput {
+  readonly id?: string;
   readonly title?: string;
   readonly directory: string;
   readonly model?: NativeModelRef;
+  readonly agent?: string;
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
@@ -190,8 +192,10 @@ export class OpenCodeHttpClient {
 
   async createSession(input: OpenCodeCreateSessionInput): Promise<NativeSessionInfo> {
     const body = {
+      ...(input.id === undefined ? {} : { id: input.id }),
       title: input.title ?? null,
       location: { directory: input.directory },
+      ...(input.agent === undefined ? {} : { agent: input.agent }),
       ...(input.model ? { model: input.model } : {}),
       ...(input.metadata === undefined ? {} : { metadata: input.metadata })
     };

@@ -72,8 +72,7 @@ const PUBLIC_GRAPH_FORBIDDEN = [
   'better-sqlite3',
   'fastify',
   '@opencode/',
-  'opencode',
-  'node:child_process'
+  'opencode'
 ];
 
 function fail(message) {

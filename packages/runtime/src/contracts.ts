@@ -175,3 +175,92 @@ export interface RuntimeCapabilityReport {
   readonly observedAt: IsoDateTime;
   readonly capabilities: Readonly<Record<string, CapabilitySupport>>;
 }
+
+export interface RuntimeInstallation {
+  readonly runtimeId: Uuid;
+  readonly kind: string;
+  readonly executablePath: string;
+  readonly version: string;
+  readonly capabilities: Readonly<Record<string, CapabilitySupport>>;
+  readonly registeredAt: IsoDateTime;
+}
+
+export interface RegisterInstallationRequest {
+  readonly executablePath: string;
+  readonly kind?: 'opencode';
+}
+
+export interface RuntimeInstallationRegistry {
+  list(): Promise<readonly RuntimeInstallation[]>;
+  register(request: RegisterInstallationRequest): Promise<RuntimeInstallation>;
+  describe(runtimeId: Uuid): Promise<RuntimeInstallation>;
+}
+
+export interface RuntimeSecretReadContext {
+  readonly actor: 'local-owner';
+  readonly purpose: 'model-provider';
+  readonly scopeId: Uuid;
+}
+
+export interface RuntimeSecretReadResult {
+  readonly credentialId: Uuid;
+  readonly version: number;
+  /** Internal only: never included in a public DTO, event or log. */
+  readonly value: string;
+}
+
+/** Injected by the composition; runtime never imports the catalog package. */
+export interface RuntimeSecretReader {
+  read(context: RuntimeSecretReadContext, credentialId: Uuid): Promise<RuntimeSecretReadResult>;
+}
+
+export type RuntimeAuthorizedAction = 'prepare' | 'session.create' | 'session.get' | 'session.move';
+
+export interface RuntimeAuthorizer {
+  authorize(action: RuntimeAuthorizedAction, context: { readonly actor: 'local-owner'; readonly scopeId: Uuid }): void;
+}
+
+export interface RuntimePreparationRequest {
+  readonly scopeId: Uuid;
+  readonly workspaceDirectory: string;
+  readonly settings: ResolvedExecutionSettings;
+  readonly title?: string;
+}
+
+export interface RuntimePreparation {
+  readonly preparationId: Uuid;
+  readonly runtimeId: Uuid;
+  readonly scopeId: Uuid;
+  readonly snapshotHash: string;
+  readonly model: ModelSelection;
+  readonly agentId: string;
+  readonly workspaceDirectory: string;
+  readonly configPath: string;
+  readonly dataDirectory: string;
+  readonly processId: string;
+  readonly port: number;
+  readonly status: 'ready';
+}
+
+export interface RuntimeNativeSession {
+  readonly nativeSessionId: string;
+  readonly runtimeId: Uuid;
+  readonly scopeId: Uuid;
+  readonly snapshotHash: string;
+  readonly directory: string;
+  readonly model: ModelSelection;
+  readonly agentId: string;
+  readonly title: string;
+  readonly createdAt: IsoDateTime;
+}
+
+export interface RuntimeNativeSessionService {
+  prepare(request: RuntimePreparationRequest): Promise<RuntimePreparation>;
+  createSession(input: {
+    readonly preparationId: Uuid;
+    readonly title?: string;
+  }): Promise<RuntimeNativeSession>;
+  getSession(nativeSessionId: string): Promise<RuntimeNativeSession>;
+  moveSession(nativeSessionId: string, directory: string): Promise<RuntimeNativeSession>;
+  dispose(): Promise<void>;
+}

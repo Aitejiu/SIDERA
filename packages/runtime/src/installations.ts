@@ -1,0 +1,114 @@
+import { randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import path from 'node:path';
+import { promisify } from 'node:util';
+
+import type {
+  CapabilitySupport,
+  RegisterInstallationRequest,
+  RuntimeInstallation,
+  RuntimeInstallationRegistry
+} from './contracts.js';
+import { RuntimeModuleError } from './errors.js';
+import { RuntimeStore } from './store.js';
+
+const execFileAsync = promisify(execFile);
+
+function capability(status: CapabilitySupport['status'], reasonCode: string): CapabilitySupport {
+  return { status, reasonCode, constraints: {} };
+}
+
+export interface InstallationRegistryOptions {
+  readonly store: RuntimeStore;
+  readonly probeVersion?: (executablePath: string) => Promise<string>;
+  readonly idFactory?: () => string;
+  readonly now?: () => string;
+}
+
+async function runVersion(executablePath: string): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync(executablePath, ['--version'], {
+      timeout: 10_000,
+      windowsHide: true
+    });
+    const match = stdout.match(/(\d+\.\d+\.\d+)/);
+    if (!match) throw new Error('version not reported');
+    return `v${match[1]}`;
+  } catch (error) {
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      `Could not read the OpenCode version at '${executablePath}': ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+      'installation_probe_failed'
+    );
+  }
+}
+
+export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry {
+  readonly #store: RuntimeStore;
+  readonly #probeVersion: (executablePath: string) => Promise<string>;
+  readonly #idFactory: () => string;
+  readonly #now: () => string;
+
+  constructor(options: InstallationRegistryOptions) {
+    this.#store = options.store;
+    this.#probeVersion = options.probeVersion ?? runVersion;
+    this.#idFactory = options.idFactory ?? randomUUID;
+    this.#now = options.now ?? (() => new Date().toISOString());
+  }
+
+  async list(): Promise<readonly RuntimeInstallation[]> {
+    return this.#store.listInstallations();
+  }
+
+  async register(request: RegisterInstallationRequest): Promise<RuntimeInstallation> {
+    if (!path.isAbsolute(request.executablePath)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'An explicit absolute executable path is required.',
+        'invalid_executable_path'
+      );
+    }
+    const executablePath = path.resolve(request.executablePath);
+    const existing = this.#store.findInstallationByPath(executablePath);
+    if (existing) return existing;
+    const version = await this.#probeVersion(executablePath);
+    if (!/^v\d+\.\d+\.\d+/.test(version)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The executable did not report a usable version.',
+        'installation_version_invalid'
+      );
+    }
+    const installation: RuntimeInstallation = {
+      runtimeId: this.#idFactory(),
+      kind: request.kind ?? 'opencode',
+      executablePath,
+      version,
+      capabilities: {
+        version: capability('supported', 'version-probed'),
+        metadata: capability('supported', 'w04a'),
+        session: capability('supported', 'w04a'),
+        move: capability('supported', 'w04a'),
+        execution: capability('unconfirmed', 'w04b-pending'),
+        approvals: capability('unconfirmed', 'w04b-pending')
+      },
+      registeredAt: this.#now()
+    };
+    return this.#store.createInstallation(installation);
+  }
+
+  async describe(runtimeId: string): Promise<RuntimeInstallation> {
+    const installation = this.#store.getInstallation(runtimeId);
+    if (!installation) {
+      throw new RuntimeModuleError(
+        'runtime_not_found',
+        `Runtime installation '${runtimeId}' is not registered.`,
+        'runtime_not_registered'
+      );
+    }
+    return installation;
+  }
+}
+
