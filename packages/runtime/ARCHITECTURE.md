@@ -17,7 +17,7 @@
 - `RuntimeModule.close()`：释放本模块 owned 的 native 进程；并发/重复调用共享同一结果，未配置 Native 时是无副作用 no-op。
 - `ResolvedExecutionSettings`、`RuntimeExecutionRequest`、`ExecutionStartReceipt`、`ExecutionSnapshot`、`ExecutionEvent`、`StopReceipt` 等。
 
-W01 默认 gateway 明确返回 `runtime_unavailable` / `not_implemented`，不显示成功假数据；真实 OpenCode 适配在 W04 接入。`runtimeMigrations` 拥有安装、进程、preparation、Session 与 operation 表；server 只应用迁移并注入 SQLite 连接，不直接查询这些表。
+W01 默认 gateway 明确返回 `runtime_unavailable` / `not_implemented`，不显示成功假数据；真实 OpenCode 适配在 W04 接入。`runtimeMigrations` 拥有安装、进程、preparation、Session、pending move 与 operation 表；server 只应用迁移并注入 SQLite 连接，不直接查询这些表。
 
 ## 依赖与副作用
 
