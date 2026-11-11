@@ -6,8 +6,10 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
+import { createWorkbenchModules, type WorkbenchModules } from '../src/composition.js';
 import { launchWorkbench } from '../src/main.js';
 import { acquireServiceLock, ServiceLockError } from '../src/storage/lock.js';
+import { runtimeMigrations } from '@workbench/runtime';
 
 const temporaryDirectories: string[] = [];
 const openApps: WorkbenchApp[] = [];
@@ -16,6 +18,43 @@ function temporaryDirectory(): string {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'workbench-app-'));
   temporaryDirectories.push(directory);
   return directory;
+}
+
+function modulesWithRuntime(close: () => Promise<void>): WorkbenchModules {
+  const base = createWorkbenchModules();
+  const unavailable = async (): Promise<never> => {
+    throw new Error('not used in this test');
+  };
+  const runtime = {
+    registry: { list: () => [], describe: unavailable },
+    installations: { list: async () => [], register: unavailable, describe: unavailable },
+    executions: {
+      start: unavailable,
+      observe: unavailable,
+      events: unavailable,
+      interrupt: unavailable,
+      replyApproval: unavailable,
+      reconcile: unavailable,
+      moveSession: unavailable
+    },
+    nativeSessions: {
+      prepare: unavailable,
+      createSession: unavailable,
+      getSession: unavailable,
+      reconcileSession: unavailable,
+      moveSession: unavailable,
+      dispose: async () => undefined
+    },
+    migrations: runtimeMigrations,
+    availability: {
+      registry: 'available' as const,
+      installations: 'not_implemented' as const,
+      execution: 'not_implemented' as const,
+      nativeSessions: 'not_implemented' as const
+    },
+    close
+  };
+  return { ...base, runtime: runtime as unknown as WorkbenchModules['runtime'] };
 }
 
 afterEach(async () => {
@@ -151,6 +190,81 @@ describe('workbench app', () => {
     const restarted = await createWorkbenchApp({ dataDir });
     openApps.push(restarted);
     expect(restarted.database.schemaVersion).toBe(1);
+  });
+
+  it('closes HTTP handlers first, then native runtime, then the database and lock', async () => {
+    const dataDir = temporaryDirectory();
+    const order: string[] = [];
+    let runtimeSawOpenDatabase: boolean | undefined;
+    let workbench: WorkbenchApp;
+    let releaseHttp: () => void = () => undefined;
+    const httpGate = new Promise<void>((resolve) => {
+      releaseHttp = resolve;
+    });
+    workbench = await createWorkbenchApp({
+      dataDir,
+      modules: modulesWithRuntime(async () => {
+        order.push('runtime');
+        runtimeSawOpenDatabase = workbench.database.db.open;
+      })
+    });
+    workbench.app.addHook('onClose', async () => {
+      await httpGate;
+      order.push('http');
+    });
+
+    const closing = workbench.close();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(order).toEqual([]);
+    releaseHttp();
+    await closing;
+
+    expect(order).toEqual(['http', 'runtime']);
+    expect(runtimeSawOpenDatabase).toBe(true);
+    expect(workbench.database.db.open).toBe(false);
+    const relock = acquireServiceLock(dataDir);
+    relock.release();
+  });
+
+  it('continues database and lock cleanup when runtime close fails', async () => {
+    const dataDir = temporaryDirectory();
+    const workbench = await createWorkbenchApp({
+      dataDir,
+      modules: modulesWithRuntime(async () => {
+        throw new Error('runtime close failure');
+      })
+    });
+
+    await expect(workbench.close()).rejects.toThrow('runtime close failure');
+    expect(workbench.database.db.open).toBe(false);
+    const relock = acquireServiceLock(dataDir);
+    relock.release();
+  });
+
+  it('waits for pending runtime disposal before closing the database', async () => {
+    const dataDir = temporaryDirectory();
+    let releaseRuntime: () => void = () => undefined;
+    let disposalStarted = false;
+    const runtimeGate = new Promise<void>((resolve) => {
+      releaseRuntime = resolve;
+    });
+    const workbench = await createWorkbenchApp({
+      dataDir,
+      modules: modulesWithRuntime(async () => {
+        disposalStarted = true;
+        await runtimeGate;
+      })
+    });
+
+    const closing = workbench.close();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(disposalStarted).toBe(true);
+    expect(workbench.database.db.open).toBe(true);
+    releaseRuntime();
+    await closing;
+    expect(workbench.database.db.open).toBe(false);
+    const relock = acquireServiceLock(dataDir);
+    relock.release();
   });
 
   it('returns JSON 404 for unknown API routes', async () => {

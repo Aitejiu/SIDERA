@@ -70,6 +70,11 @@ export interface RuntimeModule {
     readonly execution: 'available' | 'not_implemented';
     readonly nativeSessions: 'available' | 'not_implemented';
   };
+  /**
+   * Release this module's owned native resources. Concurrent and repeated calls
+   * share one result. An unavailable Native module closes as a no-op.
+   */
+  close(): Promise<void>;
 }
 
 export interface RuntimeModuleOptions {
@@ -85,6 +90,13 @@ export interface RuntimeModuleOptions {
   readonly idFactory?: () => string;
   readonly findFreePort?: () => Promise<number>;
   readonly fetchImpl?: FetchLike;
+  readonly startupTimeoutMs?: number;
+  readonly terminationGraceMs?: number;
+  readonly terminationTimeoutMs?: number;
+  readonly metadataTimeoutMs?: number;
+  readonly metadataPollIntervalMs?: number;
+  readonly moveConfirmTimeoutMs?: number;
+  readonly moveConfirmIntervalMs?: number;
 }
 
 class DescriptorRegistry implements RuntimeRegistry {
@@ -202,12 +214,16 @@ class UnavailableNativeSessionService implements RuntimeNativeSessionService {
     throw this.#unavailable();
   }
 
+  async reconcileSession(): Promise<RuntimeNativeSession> {
+    throw this.#unavailable();
+  }
+
   async moveSession(): Promise<RuntimeNativeSession> {
     throw this.#unavailable();
   }
 
   async dispose(): Promise<void> {
-    throw this.#unavailable();
+    // A module without configured Native resources owns nothing to release.
   }
 
   #unavailable(): RuntimeModuleError {
@@ -251,10 +267,32 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
       ...(options.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl }),
       ...(options.clock === undefined ? {} : { now: options.clock }),
       ...(options.idFactory === undefined ? {} : { idFactory: options.idFactory }),
-      ...(options.findFreePort === undefined ? {} : { findFreePort: options.findFreePort })
+      ...(options.findFreePort === undefined ? {} : { findFreePort: options.findFreePort }),
+      ...(options.startupTimeoutMs === undefined
+        ? {}
+        : { startupTimeoutMs: options.startupTimeoutMs }),
+      ...(options.terminationGraceMs === undefined
+        ? {}
+        : { terminationGraceMs: options.terminationGraceMs }),
+      ...(options.terminationTimeoutMs === undefined
+        ? {}
+        : { terminationTimeoutMs: options.terminationTimeoutMs }),
+      ...(options.metadataTimeoutMs === undefined
+        ? {}
+        : { metadataTimeoutMs: options.metadataTimeoutMs }),
+      ...(options.metadataPollIntervalMs === undefined
+        ? {}
+        : { metadataPollIntervalMs: options.metadataPollIntervalMs }),
+      ...(options.moveConfirmTimeoutMs === undefined
+        ? {}
+        : { moveConfirmTimeoutMs: options.moveConfirmTimeoutMs }),
+      ...(options.moveConfirmIntervalMs === undefined
+        ? {}
+        : { moveConfirmIntervalMs: options.moveConfirmIntervalMs })
     });
   }
 
+  let closePromise: Promise<void> | undefined;
   return Object.freeze({
     registry,
     installations,
@@ -269,7 +307,11 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
         nativeSessions instanceof UnavailableNativeSessionService
           ? ('not_implemented' as const)
           : ('available' as const)
-    })
+    }),
+    close(): Promise<void> {
+      closePromise ??= nativeSessions.dispose();
+      return closePromise;
+    }
   });
 }
 

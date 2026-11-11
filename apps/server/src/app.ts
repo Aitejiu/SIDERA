@@ -134,16 +134,27 @@ function registerLocalWriteGuard(app: FastifyInstance): void {
 
 async function closeResources(
   app: FastifyInstance | undefined,
+  modules: WorkbenchModules | undefined,
   database: DatabaseHandle | undefined,
   lock: ServiceLock
 ): Promise<void> {
   let primaryError: unknown;
 
+  // Stop HTTP ingress and wait for in-flight handlers before native resources.
   if (app) {
     try {
       await app.close();
     } catch (error) {
       primaryError = error;
+    }
+  }
+
+  // Runtime owns children/SSE/process state and must finish before the DB closes.
+  if (modules) {
+    try {
+      await modules.runtime.close();
+    } catch (error) {
+      primaryError ??= error;
     }
   }
 
@@ -174,6 +185,8 @@ export async function createWorkbenchApp(
   const lock: ServiceLock = acquireServiceLock(options.dataDir);
   let database: DatabaseHandle | undefined;
   let app: FastifyInstance | undefined;
+  // Once the lock is held, this app owns the injected or composed modules too.
+  let modules: WorkbenchModules | undefined = options.modules;
 
   try {
     const migrations = options.modules
@@ -194,7 +207,7 @@ export async function createWorkbenchApp(
     });
     const openedDatabase = database;
 
-    const modules =
+    modules =
       options.modules ??
       createWorkbenchModules({
         runtimeAdapters: options.runtimeAdapters,
@@ -211,13 +224,14 @@ export async function createWorkbenchApp(
           ? {}
           : { catalogAuthorizer: options.catalogAuthorizer })
       });
+    const openedModules = modules;
 
     app = Fastify({ logger: options.logger ?? false });
     registerLocalWriteGuard(app);
-    registerCatalogRoutes(app, modules.catalog);
-    registerRuntimeRoutes(app, modules.runtime);
+    registerCatalogRoutes(app, openedModules.catalog);
+    registerRuntimeRoutes(app, openedModules.runtime);
     const startedAt = new Date().toISOString();
-    const healthModules = moduleStates(modules);
+    const healthModules = moduleStates(openedModules);
 
     app.setErrorHandler((error, request, reply) => {
       if (error instanceof CatalogModuleError) {
@@ -293,18 +307,18 @@ export async function createWorkbenchApp(
     let closePromise: Promise<void> | undefined;
     const handle: WorkbenchApp = {
       app,
-      modules,
+      modules: openedModules,
       database: openedDatabase,
       startedAt,
       close(): Promise<void> {
-        closePromise ??= closeResources(app, openedDatabase, lock);
+        closePromise ??= closeResources(app, openedModules, openedDatabase, lock);
         return closePromise;
       }
     };
     return handle;
   } catch (error) {
     try {
-      await closeResources(app, database, lock);
+      await closeResources(app, modules, database, lock);
     } catch (cleanupError) {
       if (typeof error === 'object' && error !== null) {
         (error as { cleanupError?: unknown }).cleanupError = cleanupError;
