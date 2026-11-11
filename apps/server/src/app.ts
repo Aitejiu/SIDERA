@@ -17,13 +17,16 @@ import {
 import { chatMigrations } from '@workbench/chat';
 import {
   runtimeMigrations,
+  RuntimeModuleError,
   WORKBENCH_CONTRACT_VERSION,
-  type RuntimeAdapter
+  type RuntimeAdapter,
+  type RuntimeDatabase
 } from '@workbench/runtime';
 
 import { createWorkbenchModules, type WorkbenchModules } from './composition.js';
 import { isLoopbackHost, isLoopbackPeer } from './config.js';
 import { catalogErrorStatus, registerCatalogRoutes, sendCatalogError } from './routes/catalog.js';
+import { registerRuntimeRoutes, runtimeErrorStatus } from './routes/runtimes.js';
 import { acquireServiceLock, type ServiceLock } from './storage/lock.js';
 import { openDatabase, type DatabaseHandle } from './storage/database.js';
 
@@ -36,6 +39,8 @@ export interface CreateWorkbenchAppOptions {
   readonly logger?: FastifyServerOptions['logger'];
   readonly modules?: WorkbenchModules;
   readonly runtimeAdapters?: readonly RuntimeAdapter[];
+  readonly runtimeId?: string;
+  readonly runtimeProbeVersion?: (executablePath: string) => Promise<string>;
   readonly catalogSecretStore?: SecretStore;
   readonly catalogAuthorizer?: SecretAuthorizer;
 }
@@ -194,6 +199,12 @@ export async function createWorkbenchApp(
       options.modules ??
       createWorkbenchModules({
         runtimeAdapters: options.runtimeAdapters,
+        runtimeDatabase: openedDatabase.db as unknown as RuntimeDatabase,
+        runtimeDataRoot: path.join(options.dataDir, 'runtime'),
+        ...(options.runtimeId === undefined ? {} : { runtimeId: options.runtimeId }),
+        ...(options.runtimeProbeVersion === undefined
+          ? {}
+          : { runtimeProbeVersion: options.runtimeProbeVersion }),
         catalogDatabase: openedDatabase.db as unknown as CatalogDatabase,
         ...(options.catalogSecretStore === undefined
           ? {}
@@ -206,12 +217,20 @@ export async function createWorkbenchApp(
     app = Fastify({ logger: options.logger ?? false });
     registerLocalWriteGuard(app);
     registerCatalogRoutes(app, modules.catalog);
+    registerRuntimeRoutes(app, modules.runtime);
     const startedAt = new Date().toISOString();
     const healthModules = moduleStates(modules);
 
     app.setErrorHandler((error, request, reply) => {
       if (error instanceof CatalogModuleError) {
         return sendCatalogError(reply, error);
+      }
+      if (error instanceof RuntimeModuleError) {
+        reply.code(runtimeErrorStatus(error));
+        return {
+          error: error.reasonCode ?? 'runtime_error',
+          message: error.message
+        };
       }
       const code = (error as { code?: string }).code;
       const statusCode = (error as { statusCode?: number }).statusCode;

@@ -11,9 +11,13 @@ import {
 import { createChatModule, type ChatModule, type ChatService } from '@workbench/chat';
 import {
   createRuntimeModule,
+  LocalOwnerRuntimeAuthorizer,
   type RuntimeAdapter,
+  type RuntimeAuthorizer,
+  type RuntimeDatabase,
   type RuntimeExecutionGateway,
-  type RuntimeModule
+  type RuntimeModule,
+  type RuntimeSecretReader
 } from '@workbench/runtime';
 
 export interface WorkbenchModules {
@@ -25,6 +29,12 @@ export interface WorkbenchModules {
 export interface CreateWorkbenchModulesOptions {
   readonly runtimeAdapters?: readonly RuntimeAdapter[];
   readonly runtimeExecutionGateway?: RuntimeExecutionGateway;
+  readonly runtimeDatabase?: RuntimeDatabase;
+  readonly runtimeDataRoot?: string;
+  readonly runtimeSecretReader?: RuntimeSecretReader;
+  readonly runtimeAuthorizer?: RuntimeAuthorizer;
+  readonly runtimeId?: string;
+  readonly runtimeProbeVersion?: (executablePath: string) => Promise<string>;
   readonly catalogService?: CatalogService;
   readonly catalogDatabase?: CatalogDatabase;
   readonly catalogSecretStore?: SecretStore;
@@ -39,9 +49,43 @@ export interface CreateWorkbenchModulesOptions {
 export function createWorkbenchModules(
   options: CreateWorkbenchModulesOptions = {}
 ): WorkbenchModules {
+  let catalogModule: CatalogModule | undefined;
+  const secretReader: RuntimeSecretReader =
+    options.runtimeSecretReader ??
+    ({
+      async read(context, credentialId) {
+        if (!catalogModule) {
+          throw new Error('Catalog secret reader is not composed yet.');
+        }
+        const result = await catalogModule.secrets.readWithVersion(
+          {
+            actor: 'local-owner',
+            purpose: 'execution',
+            ...(context.scopeId === undefined ? {} : { scopeId: context.scopeId })
+          },
+          { credentialId }
+        );
+        return {
+          credentialId: result.credentialId,
+          version: result.version,
+          value: result.value
+        };
+      }
+    } satisfies RuntimeSecretReader);
+
   const runtime = createRuntimeModule({
     adapters: options.runtimeAdapters,
-    executionGateway: options.runtimeExecutionGateway
+    executionGateway: options.runtimeExecutionGateway,
+    ...(options.runtimeDatabase === undefined
+      ? {}
+      : { database: options.runtimeDatabase }),
+    ...(options.runtimeDataRoot === undefined ? {} : { dataRoot: options.runtimeDataRoot }),
+    ...(options.runtimeId === undefined ? {} : { runtimeId: options.runtimeId }),
+    ...(options.runtimeProbeVersion === undefined
+      ? {}
+      : { probeVersion: options.runtimeProbeVersion }),
+    secretReader,
+    authorizer: options.runtimeAuthorizer ?? new LocalOwnerRuntimeAuthorizer()
   });
 
   const catalog = options.catalogService
@@ -54,6 +98,7 @@ export function createWorkbenchModules(
           runtimeDescriptions: () => runtime.registry.list()
         })
       : createCatalogModule();
+  catalogModule = catalog;
 
   return {
     runtime,
