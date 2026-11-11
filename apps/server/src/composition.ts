@@ -1,7 +1,12 @@
 import {
   createCatalogModule,
+  LocalOwnerSecretAuthorizer,
+  MacOSKeychainSecretStore,
+  type CatalogDatabase,
   type CatalogModule,
-  type CatalogService
+  type CatalogService,
+  type SecretAuthorizer,
+  type SecretStore
 } from '@workbench/catalog';
 import { createChatModule, type ChatModule, type ChatService } from '@workbench/chat';
 import {
@@ -21,6 +26,9 @@ export interface CreateWorkbenchModulesOptions {
   readonly runtimeAdapters?: readonly RuntimeAdapter[];
   readonly runtimeExecutionGateway?: RuntimeExecutionGateway;
   readonly catalogService?: CatalogService;
+  readonly catalogDatabase?: CatalogDatabase;
+  readonly catalogSecretStore?: SecretStore;
+  readonly catalogAuthorizer?: SecretAuthorizer;
   readonly chatService?: ChatService;
 }
 
@@ -31,12 +39,25 @@ export interface CreateWorkbenchModulesOptions {
 export function createWorkbenchModules(
   options: CreateWorkbenchModulesOptions = {}
 ): WorkbenchModules {
+  const runtime = createRuntimeModule({
+    adapters: options.runtimeAdapters,
+    executionGateway: options.runtimeExecutionGateway
+  });
+
+  const catalog = options.catalogService
+    ? createCatalogModule({ service: options.catalogService })
+    : options.catalogDatabase
+      ? createCatalogModule({
+          database: options.catalogDatabase,
+          secretStore: options.catalogSecretStore ?? new MacOSKeychainSecretStore(),
+          authorizer: options.catalogAuthorizer ?? new LocalOwnerSecretAuthorizer(),
+          runtimeDescriptions: () => runtime.registry.list()
+        })
+      : createCatalogModule();
+
   return {
-    runtime: createRuntimeModule({
-      adapters: options.runtimeAdapters,
-      executionGateway: options.runtimeExecutionGateway
-    }),
-    catalog: createCatalogModule({ service: options.catalogService }),
+    runtime,
+    catalog,
     chat: createChatModule({ service: options.chatService })
   };
 }

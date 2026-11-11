@@ -30,35 +30,108 @@ const executionId = '33333333-3333-4333-8333-333333333333';
 class FakeCatalog implements CatalogService {
   readonly settings: ResolvedExecutionAssignment = {
     role: { roleId, revision: 3 },
+    runtimeConfig: { runtimeConfigId: '55555555-5555-4555-8555-555555555555', revision: 1 },
+    scopeId: roleId,
     settings: {
       roleRevision: 3,
+      scopeId: roleId,
       model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash', variant: 'max' },
       instructions: ['headless test role'],
       skills: [],
       mcp: []
     },
     configHash: 'sha256:test',
-    fieldSources: { model: 'role' }
+    fieldSources: { model: 'role' },
+    runnable: true,
+    missing: []
   };
+
+  #notUsed(): never {
+    throw new CatalogModuleError('invalid_request', 'not used');
+  }
 
   async listRoles(): Promise<readonly RoleSummary[]> {
     return [];
   }
 
   async getRole(): Promise<RoleSummary> {
-    throw new CatalogModuleError('role_not_found', 'not used');
+    return this.#notUsed();
   }
 
-  async saveRole(): Promise<RoleSummary> {
-    throw new CatalogModuleError('invalid_request', 'not used');
+  async createRole(): Promise<RoleSummary> {
+    return this.#notUsed();
   }
 
-  async listRuntimeDescriptions() {
-    return [];
+  async updateRole(): Promise<RoleSummary> {
+    return this.#notUsed();
+  }
+
+  async archiveRole(): Promise<RoleSummary> {
+    return this.#notUsed();
+  }
+
+  async listRuntimeConfigs(): Promise<never> {
+    return this.#notUsed();
+  }
+
+  async getRuntimeConfig(): Promise<never> {
+    return this.#notUsed();
+  }
+
+  async createRuntimeConfig(): Promise<never> {
+    return this.#notUsed();
+  }
+
+  async updateRuntimeConfig(): Promise<never> {
+    return this.#notUsed();
+  }
+
+  async archiveRuntimeConfig(): Promise<never> {
+    return this.#notUsed();
+  }
+
+  async listResources(): Promise<never> {
+    return this.#notUsed();
+  }
+
+  async getResource(): Promise<never> {
+    return this.#notUsed();
+  }
+
+  async createResource(): Promise<never> {
+    return this.#notUsed();
+  }
+
+  async updateResource(): Promise<never> {
+    return this.#notUsed();
+  }
+
+  async archiveResource(): Promise<never> {
+    return this.#notUsed();
   }
 
   async resolveExecution(): Promise<ResolvedExecutionAssignment> {
     return this.settings;
+  }
+
+  async listCredentials(): Promise<never> {
+    return this.#notUsed();
+  }
+
+  async getCredential(): Promise<never> {
+    return this.#notUsed();
+  }
+
+  async createCredential(): Promise<never> {
+    return this.#notUsed();
+  }
+
+  async setCredentialSecret(): Promise<never> {
+    return this.#notUsed();
+  }
+
+  async revokeCredential(): Promise<never> {
+    return this.#notUsed();
   }
 }
 
@@ -128,7 +201,7 @@ describe('headless composition', () => {
     expect(receipt.status).toBe('accepted');
     expect(receipt.executionId).toBe(executionId);
     expect(gateway.lastRequest?.settings.roleRevision).toBe(3);
-    expect(gateway.lastRequest?.settings.model.variant).toBe('max');
+    expect(gateway.lastRequest?.settings.model?.variant).toBe('max');
   });
 
   it('reports unavailable capabilities instead of inventing success', async () => {

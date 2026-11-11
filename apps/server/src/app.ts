@@ -7,9 +7,22 @@ import Fastify, {
   type FastifyServerOptions
 } from 'fastify';
 
-import { WORKBENCH_CONTRACT_VERSION } from '@workbench/runtime';
+import {
+  CatalogModuleError,
+  catalogMigrations,
+  type CatalogDatabase,
+  type SecretAuthorizer,
+  type SecretStore
+} from '@workbench/catalog';
+import { chatMigrations } from '@workbench/chat';
+import {
+  runtimeMigrations,
+  WORKBENCH_CONTRACT_VERSION,
+  type RuntimeAdapter
+} from '@workbench/runtime';
 
 import { createWorkbenchModules, type WorkbenchModules } from './composition.js';
+import { catalogErrorStatus, registerCatalogRoutes, sendCatalogError } from './routes/catalog.js';
 import { acquireServiceLock, type ServiceLock } from './storage/lock.js';
 import { openDatabase, type DatabaseHandle } from './storage/database.js';
 
@@ -21,6 +34,9 @@ export interface CreateWorkbenchAppOptions {
   readonly webDistDir?: string;
   readonly logger?: FastifyServerOptions['logger'];
   readonly modules?: WorkbenchModules;
+  readonly runtimeAdapters?: readonly RuntimeAdapter[];
+  readonly catalogSecretStore?: SecretStore;
+  readonly catalogAuthorizer?: SecretAuthorizer;
 }
 
 export interface HealthModuleState {
@@ -66,6 +82,54 @@ function databaseHealthy(database: DatabaseHandle): boolean {
   }
 }
 
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+function normalizedHostname(value: string): string {
+  return value.trim().toLowerCase().replace(/^\[|\]$/g, '');
+}
+
+function isLoopbackHost(value: string): boolean {
+  const host = normalizedHostname(value);
+  return host === 'localhost' || host === '::1' || host === '127.0.0.1' || host.startsWith('127.');
+}
+
+function registerLocalWriteGuard(app: FastifyInstance): void {
+  app.addHook('onRequest', async (request, reply) => {
+    if (!MUTATING_METHODS.has(request.method.toUpperCase())) return;
+    if (!isLoopbackHost(request.hostname)) {
+      return reply.code(403).send({
+        error: 'forbidden_host',
+        message: 'Writes are limited to the local loopback host.'
+      });
+    }
+    const origin = request.headers.origin;
+    if (origin !== undefined) {
+      try {
+        if (!isLoopbackHost(new URL(origin).hostname)) {
+          return reply.code(403).send({
+            error: 'forbidden_origin',
+            message: 'Cross-site writes are rejected.'
+          });
+        }
+      } catch {
+        return reply.code(403).send({
+          error: 'forbidden_origin',
+          message: 'The Origin header is not a valid local origin.'
+        });
+      }
+    }
+    if (request.method.toUpperCase() !== 'DELETE') {
+      const contentType = String(request.headers['content-type'] ?? '').toLowerCase();
+      if (!contentType.includes('application/json')) {
+        return reply.code(415).send({
+          error: 'json_required',
+          message: 'Writes must use application/json.'
+        });
+      }
+    }
+  });
+}
+
 async function closeResources(
   app: FastifyInstance | undefined,
   database: DatabaseHandle | undefined,
@@ -105,25 +169,70 @@ async function closeResources(
 export async function createWorkbenchApp(
   options: CreateWorkbenchAppOptions
 ): Promise<WorkbenchApp> {
-  const modules = options.modules ?? createWorkbenchModules();
   const lock: ServiceLock = acquireServiceLock(options.dataDir);
   let database: DatabaseHandle | undefined;
   let app: FastifyInstance | undefined;
 
   try {
+    const migrations = options.modules
+      ? [
+          { module: 'runtime', migrations: options.modules.runtime.migrations },
+          { module: 'catalog', migrations: options.modules.catalog.migrations },
+          { module: 'chat', migrations: options.modules.chat.migrations }
+        ]
+      : [
+          { module: 'runtime', migrations: runtimeMigrations },
+          { module: 'catalog', migrations: catalogMigrations },
+          { module: 'chat', migrations: chatMigrations }
+        ];
+
     database = openDatabase({
       dataDir: options.dataDir,
-      migrations: [
-        { module: 'runtime', migrations: modules.runtime.migrations },
-        { module: 'catalog', migrations: modules.catalog.migrations },
-        { module: 'chat', migrations: modules.chat.migrations }
-      ]
+      migrations
     });
     const openedDatabase = database;
 
+    const modules =
+      options.modules ??
+      createWorkbenchModules({
+        runtimeAdapters: options.runtimeAdapters,
+        catalogDatabase: openedDatabase.db as unknown as CatalogDatabase,
+        ...(options.catalogSecretStore === undefined
+          ? {}
+          : { catalogSecretStore: options.catalogSecretStore }),
+        ...(options.catalogAuthorizer === undefined
+          ? {}
+          : { catalogAuthorizer: options.catalogAuthorizer })
+      });
+
     app = Fastify({ logger: options.logger ?? false });
+    registerLocalWriteGuard(app);
+    registerCatalogRoutes(app, modules.catalog);
     const startedAt = new Date().toISOString();
     const healthModules = moduleStates(modules);
+
+    app.setErrorHandler((error, request, reply) => {
+      if (error instanceof CatalogModuleError) {
+        return sendCatalogError(reply, error);
+      }
+      const code = (error as { code?: string }).code;
+      const statusCode = (error as { statusCode?: number }).statusCode;
+      if (code === 'FST_ERR_CTP_INVALID_JSON_BODY' || statusCode === 400) {
+        reply.code(400);
+        return { error: 'invalid_json', message: 'Request body is not valid JSON.' };
+      }
+      if (code === 'FST_ERR_CTP_INVALID_MEDIA_TYPE' || statusCode === 415) {
+        reply.code(415);
+        return { error: 'json_required', message: 'Writes must use application/json.' };
+      }
+      if (code === 'FST_ERR_CTP_BODY_TOO_LARGE' || statusCode === 413) {
+        reply.code(413);
+        return { error: 'payload_too_large', message: 'The request body is too large.' };
+      }
+      request.log.error({ code: code ?? 'internal_error' }, 'request failed');
+      reply.code(500);
+      return { error: 'internal_error', message: 'The request failed.' };
+    });
 
     app.get('/api/health', async (_request, reply) => {
       const ok = databaseHealthy(openedDatabase);

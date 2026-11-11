@@ -26,6 +26,16 @@
 - `resolveDataDir`、`resolveServerConfig`。
 - `openDatabase`、`DatabaseVersionError`、`DatabaseMigrationError`、`acquireServiceLock`、`ServiceLockError`。
 
+## 配置/角色/凭据 HTTP
+
+同源 `/api` 路由只映射 catalog 公开入口：
+
+- `/api/runtime-configs`、`/api/roles`、`/api/resources` 的列表、创建、读取、修改（`expectedRevision`）和归档。
+- `/api/roles/:id/resolve` 返回有效设置、来源、scopeId、配置修订与 missing。
+- `/api/credentials` 元数据列表/创建；`PUT /api/credentials/:id/secret` 轮换；`POST /api/credentials/:id/revoke`。响应和日志不含秘密原文。
+- 所有写请求要求 loopback Host、若带 Origin 必须是本机 loopback，且使用 `application/json`；跨站/非 JSON 写入在解析前拒绝。读请求不受此限制。
+- 请求体未知字段、非法 UUID/revision/reference 交由 catalog 校验，返回可操作的 400/404/409/503；不返回堆栈或秘密。
+
 ## 健康接口的真实语义
 
 `GET /api/health` 只报告本服务与数据库存活、合同版本、schema 版本和各模块装配状态。未实现的模块标 `not_implemented`，不返回虚构角色/聊天/Runtime。数据库探测失败时 HTTP 503。
