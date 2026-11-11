@@ -66,6 +66,38 @@ function databaseHealthy(database: DatabaseHandle): boolean {
   }
 }
 
+async function closeResources(
+  app: FastifyInstance | undefined,
+  database: DatabaseHandle | undefined,
+  lock: ServiceLock
+): Promise<void> {
+  let primaryError: unknown;
+
+  if (app) {
+    try {
+      await app.close();
+    } catch (error) {
+      primaryError = error;
+    }
+  }
+
+  if (database) {
+    try {
+      database.close();
+    } catch (error) {
+      primaryError ??= error;
+    }
+  }
+
+  try {
+    lock.release();
+  } catch (error) {
+    primaryError ??= error;
+  }
+
+  if (primaryError !== undefined) throw primaryError;
+}
+
 /**
  * Build the local product server. The caller supplies the data directory; no
  * global CLI configuration is read or written.
@@ -134,22 +166,27 @@ export async function createWorkbenchApp(
     });
 
     await app.ready();
+    let closed = false;
     const handle: WorkbenchApp = {
       app,
       modules,
       database: openedDatabase,
       startedAt,
       async close(): Promise<void> {
-        await app?.close();
-        openedDatabase.close();
-        lock.release();
+        if (closed) return;
+        closed = true;
+        await closeResources(app, openedDatabase, lock);
       }
     };
     return handle;
   } catch (error) {
-    if (app) await app.close().catch(() => undefined);
-    database?.close();
-    lock.release();
+    try {
+      await closeResources(app, database, lock);
+    } catch (cleanupError) {
+      if (typeof error === 'object' && error !== null) {
+        (error as { cleanupError?: unknown }).cleanupError = cleanupError;
+      }
+    }
     throw error;
   }
 }

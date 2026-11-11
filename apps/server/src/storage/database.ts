@@ -155,6 +155,13 @@ export function openDatabase(options: OpenDatabaseOptions): DatabaseHandle {
   const db = new Database(filePath, { timeout: 5_000 });
 
   try {
+    // Version preflight must happen before any pragma, WAL switch, metadata
+    // write or migration: a database from a newer build is returned untouched.
+    const foundVersion = readUserVersion(db);
+    if (foundVersion > STORAGE_SCHEMA_VERSION) {
+      throw new DatabaseVersionError(foundVersion, STORAGE_SCHEMA_VERSION);
+    }
+
     db.pragma('busy_timeout = 5000');
     const journalMode = db.pragma('journal_mode = WAL', { simple: true });
     if (journalMode !== 'wal') {

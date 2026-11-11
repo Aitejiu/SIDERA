@@ -10,11 +10,13 @@
 
 `createWorkbenchModules()` 创建 runtime/catalog/chat 三个公开模块；`createWorkbenchApp({ dataDir, webDistDir })`：
 
-1. 取得数据目录锁（`workbench.lock`，拒绝第二个写入服务；陈旧锁按 PID 判断回收）。
-2. 打开 `workbench.sqlite3`，启用 WAL、外键和 `busy_timeout`。
-3. 校验 `PRAGMA user_version`：高于本构建支持版本时关闭并报错，不修改原库。
+1. 在独立 `workbench.service-lock.sqlite3` 上持有 SQLite EXCLUSIVE 事务作为单服务写入锁；忙即拒绝，进程退出由 SQLite/OS 释放，不做 PID 租约或陈旧文件抢占。
+2. 打开 `workbench.sqlite3`，先读取 `PRAGMA user_version` 做版本预检；较新版本直接拒绝，不改 journal 模式、schema、版本或数据。
+3. 兼容库启用 WAL、外键和 `busy_timeout`。
 4. 按模块注册顺序在事务中应用各自迁移，失败回滚并保留原库。
 5. 注册 `GET /api/health` 和静态 Web；默认只监听 `127.0.0.1`。
+
+关闭时先尝试 Fastify close，再无论其成败关闭本次 DB、释放锁；多个清理失败保留主要原因。启动 bind 失败同样关闭本次资源。
 
 数据目录默认 macOS `~/Library/Application Support/Agent Workbench`，可用 `WORKBENCH_DATA_DIR` 显式覆盖；不读取或改写 OpenCode 全局配置。端口默认 `4519`（`WORKBENCH_PORT`），Web 构建目录可用 `WORKBENCH_WEB_DIST` 覆盖。
 

@@ -1,10 +1,51 @@
-import { createWorkbenchApp, SERVICE_NAME, SERVICE_VERSION } from './app.js';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+import type { FastifyServerOptions } from 'fastify';
+
+import { createWorkbenchApp, SERVICE_NAME, SERVICE_VERSION, type WorkbenchApp } from './app.js';
 import { resolveServerConfig } from './config.js';
 
-async function main(): Promise<void> {
-  const config = resolveServerConfig();
+export interface LaunchWorkbenchOptions {
+  readonly dataDir: string;
+  readonly host: string;
+  readonly port: number;
+  readonly webDistDir?: string;
+  readonly logger?: FastifyServerOptions['logger'];
+}
+
+/**
+ * Create and bind the product server. If binding fails, the already acquired
+ * database and service lock are released before the listen error is rethrown.
+ */
+export async function launchWorkbench(options: LaunchWorkbenchOptions): Promise<WorkbenchApp> {
   const workbench = await createWorkbenchApp({
+    dataDir: options.dataDir,
+    ...(options.webDistDir === undefined ? {} : { webDistDir: options.webDistDir }),
+    logger: options.logger ?? false
+  });
+
+  try {
+    await workbench.app.listen({ host: options.host, port: options.port });
+    return workbench;
+  } catch (error) {
+    try {
+      await workbench.close();
+    } catch (cleanupError) {
+      if (typeof error === 'object' && error !== null) {
+        (error as { cleanupError?: unknown }).cleanupError = cleanupError;
+      }
+    }
+    throw error;
+  }
+}
+
+async function runCli(): Promise<void> {
+  const config = resolveServerConfig();
+  const workbench = await launchWorkbench({
     dataDir: config.dataDir,
+    host: config.host,
+    port: config.port,
     webDistDir: config.webDistDir,
     logger: { level: process.env.WORKBENCH_LOG_LEVEL ?? 'info' }
   });
@@ -13,15 +54,22 @@ async function main(): Promise<void> {
   const shutdown = async (signal: string): Promise<void> => {
     if (closing) return;
     closing = true;
-    workbench.app.log.info({ signal }, 'shutting down');
-    await workbench.close();
-    process.exit(0);
+    try {
+      workbench.app.log.info({ signal }, 'shutting down');
+      await workbench.close();
+    } catch (error) {
+      workbench.app.log.error(
+        { signal, error: error instanceof Error ? error.message : String(error) },
+        'shutdown failed'
+      );
+      process.exitCode = 1;
+    }
+    process.exit(process.exitCode ?? 0);
   };
 
   process.once('SIGINT', () => void shutdown('SIGINT'));
   process.once('SIGTERM', () => void shutdown('SIGTERM'));
 
-  await workbench.app.listen({ host: config.host, port: config.port });
   workbench.app.log.info(
     {
       service: SERVICE_NAME,
@@ -33,7 +81,10 @@ async function main(): Promise<void> {
   );
 }
 
-main().catch((error: unknown) => {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = 1;
-});
+const entry = process.argv[1] ? pathToFileURL(path.resolve(process.argv[1])).href : '';
+if (entry === import.meta.url) {
+  runCli().catch((error: unknown) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  });
+}

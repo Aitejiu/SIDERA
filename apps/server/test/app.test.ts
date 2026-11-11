@@ -1,11 +1,13 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
-import { ServiceLockError } from '../src/storage/lock.js';
+import { launchWorkbench } from '../src/main.js';
+import { acquireServiceLock, ServiceLockError } from '../src/storage/lock.js';
 
 const temporaryDirectories: string[] = [];
 const openApps: WorkbenchApp[] = [];
@@ -26,7 +28,7 @@ afterEach(async () => {
 });
 
 describe('workbench app', () => {
-  it('serves an honest health response and releases its lock', async () => {
+  it('serves an honest health response and can reacquire its lock after close', async () => {
     const dataDir = temporaryDirectory();
     const workbench = await createWorkbenchApp({ dataDir });
     openApps.push(workbench);
@@ -45,11 +47,12 @@ describe('workbench app', () => {
         expect.objectContaining({ id: 'chat', status: 'not_implemented' })
       ])
     );
-    expect(existsSync(path.join(dataDir, 'workbench.lock'))).toBe(true);
 
     await workbench.close();
     openApps.splice(openApps.indexOf(workbench), 1);
-    expect(existsSync(path.join(dataDir, 'workbench.lock'))).toBe(false);
+
+    const relock = acquireServiceLock(dataDir);
+    relock.release();
   });
 
   it('refuses a second server on the same data directory', async () => {
@@ -58,6 +61,48 @@ describe('workbench app', () => {
     openApps.push(first);
 
     await expect(createWorkbenchApp({ dataDir })).rejects.toBeInstanceOf(ServiceLockError);
+  });
+
+  it('closes the database and releases the lock even when an onClose hook rejects', async () => {
+    const dataDir = temporaryDirectory();
+    const workbench = await createWorkbenchApp({ dataDir });
+    openApps.push(workbench);
+
+    workbench.app.addHook('onClose', async () => {
+      throw new Error('injected close failure');
+    });
+
+    await expect(workbench.close()).rejects.toThrow('injected close failure');
+    expect(workbench.database.db.open).toBe(false);
+    await expect(workbench.close()).resolves.toBeUndefined();
+
+    const relock = acquireServiceLock(dataDir);
+    relock.release();
+  });
+
+  it('releases resources when listen fails, so the same data directory can start again', async () => {
+    const dataDir = temporaryDirectory();
+    const blocker = net.createServer();
+    await new Promise<void>((resolve, reject) => {
+      blocker.once('error', reject);
+      blocker.listen(0, '127.0.0.1', resolve);
+    });
+    const address = blocker.address();
+    if (address === null || typeof address === 'string') throw new Error('no test port');
+
+    try {
+      await expect(
+        launchWorkbench({ dataDir, host: '127.0.0.1', port: address.port })
+      ).rejects.toThrow();
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        blocker.close((error) => (error ? reject(error) : resolve()));
+      });
+    }
+
+    const restarted = await createWorkbenchApp({ dataDir });
+    openApps.push(restarted);
+    expect(restarted.database.schemaVersion).toBe(1);
   });
 
   it('returns JSON 404 for unknown API routes', async () => {

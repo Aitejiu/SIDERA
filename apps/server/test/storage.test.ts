@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -45,7 +46,7 @@ describe('database bootstrap', () => {
     handle.close();
   });
 
-  it('refuses a database from a newer build without modifying it', () => {
+  it('refuses a newer database from a newer build without modifying it', () => {
     const dataDir = temporaryDirectory();
     const first = openDatabase({ dataDir, migrations: [] });
     const filePath = first.filePath;
@@ -57,6 +58,33 @@ describe('database bootstrap', () => {
     const raw = new Database(filePath, { readonly: true });
     expect(raw.pragma('user_version', { simple: true })).toBe(99);
     raw.close();
+  });
+
+  it('leaves a newer DELETE-journal database byte-for-byte unchanged', () => {
+    const dataDir = temporaryDirectory();
+    const filePath = path.join(dataDir, 'workbench.sqlite3');
+    const raw = new Database(filePath);
+    raw.pragma('journal_mode = DELETE');
+    raw.exec('CREATE TABLE future_marker (id INTEGER PRIMARY KEY, value TEXT NOT NULL);');
+    raw.prepare('INSERT INTO future_marker (value) VALUES (?)').run('keep-me');
+    raw.pragma('user_version = 99');
+    raw.close();
+
+    const before = readFileSync(filePath);
+    const beforeHash = createHash('sha256').update(before).digest('hex');
+
+    expect(() => openDatabase({ dataDir, migrations: [] })).toThrow(DatabaseVersionError);
+
+    const after = readFileSync(filePath);
+    expect(createHash('sha256').update(after).digest('hex')).toBe(beforeHash);
+    expect(after.equals(before)).toBe(true);
+    expect(existsSync(`${filePath}-wal`)).toBe(false);
+
+    const check = new Database(filePath, { readonly: true });
+    expect(check.pragma('user_version', { simple: true })).toBe(99);
+    expect(check.pragma('journal_mode', { simple: true })).toBe('delete');
+    expect(check.prepare('SELECT value FROM future_marker').get()).toEqual({ value: 'keep-me' });
+    check.close();
   });
 });
 
