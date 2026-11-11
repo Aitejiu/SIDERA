@@ -68,7 +68,7 @@ export class FakeChild extends EventEmitter implements RuntimeChildProcess {
 
   banner(
     port: number,
-    chunks: readonly string[] = [
+    chunks: readonly (string | Buffer)[] = [
       `server listening on http://127.0.0.1:${port}\nserver password ${this.#password}\n`
     ]
   ): void {
@@ -99,6 +99,7 @@ export class FakeChild extends EventEmitter implements RuntimeChildProcess {
 export interface FakeSpawnerOptions {
   readonly autoBanner?: boolean;
   readonly chunkBanner?: boolean;
+  readonly splitAnsiBytes?: boolean;
   readonly ignoreKill?: boolean;
   readonly throwOnSpawn?: boolean;
 }
@@ -141,7 +142,26 @@ export class FakeSpawner implements RuntimeProcessSpawner {
     this.children.push(child);
     if (this.options.autoBanner !== false) {
       const chunk = `server listening on http://127.0.0.1:${port}\nserver password ${PASSWORD}\n`;
-      if (this.options.chunkBanner) {
+      if (this.options.splitAnsiBytes) {
+        const banner = Buffer.from(
+          `note: h\u00e9llo\r\nserver listening on http://127.0.0.1:${port}\r\n` +
+            `\x1b[32mserver password ${PASSWORD}\x1b[0m\r\n`
+        );
+        const bytes = [...banner];
+        const splitPoints = new Set<number>();
+        for (let index = 0; index < bytes.length - 1; index += 1) {
+          if (bytes[index] === 0xc3 && bytes[index + 1] === 0xa9) splitPoints.add(index + 1);
+          if (bytes[index] === 0x1b) splitPoints.add(index + 1);
+        }
+        const chunks: Buffer[] = [];
+        let start = 0;
+        for (const point of [...splitPoints].sort((a, b) => a - b)) {
+          chunks.push(banner.subarray(start, point));
+          start = point;
+        }
+        chunks.push(banner.subarray(start));
+        child.banner(port, chunks);
+      } else if (this.options.chunkBanner) {
         child.banner(port, [
           `server listening on http://127.0.0.1:${port}\r`,
           `\n\x1b[32mserver password `,
@@ -176,6 +196,7 @@ export interface FakeNativeServer {
   readonly requests: string[];
   readonly requestsWithQuery: URL[];
   readonly sessions: Map<string, Record<string, any>>;
+  readonly authorizations: string[];
   posts: number;
   moves: number;
 }
@@ -188,6 +209,7 @@ export function createFakeNativeServer(
   const sessions = new Map<string, Record<string, any>>();
   const requests: string[] = [];
   const requestsWithQuery: URL[] = [];
+  const authorizations: string[] = [];
   let posts = 0;
   let moves = 0;
 
@@ -257,6 +279,8 @@ export function createFakeNativeServer(
     const method = (init.method ?? 'GET').toUpperCase();
     requests.push(`${method} ${url.pathname}`);
     requestsWithQuery.push(url);
+    const authorization = (init.headers as Record<string, string> | undefined)?.authorization;
+    if (typeof authorization === 'string') authorizations.push(authorization);
     const entry = configFor(url);
     const config = entry?.config ?? {};
     const alias = String(Object.keys(config.providers ?? {})[0] ?? '');
@@ -349,6 +373,7 @@ export function createFakeNativeServer(
     requests,
     requestsWithQuery,
     sessions,
+    authorizations,
     get posts() {
       return posts;
     },

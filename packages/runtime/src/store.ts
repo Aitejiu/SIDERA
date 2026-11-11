@@ -303,6 +303,40 @@ export class RuntimeStore {
       .run(directory, new Date().toISOString(), nativeSessionId);
   }
 
+  /**
+   * Atomically reserve a Session move. An existing `pending` reservation is
+   * never overwritten; a recorded `rejected` row may become pending again.
+   * Returns false when another accepted move already owns the Session.
+   */
+  tryReserveMove(move: RuntimePendingMoveRow): boolean {
+    const result = this.#db
+      .prepare(
+        `INSERT INTO runtime_session_moves
+         (native_session_id, runtime_id, scope_id, from_directory, target_directory, state,
+          requested_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+         ON CONFLICT(native_session_id) DO UPDATE SET
+           runtime_id = excluded.runtime_id,
+           scope_id = excluded.scope_id,
+           from_directory = excluded.from_directory,
+           target_directory = excluded.target_directory,
+           state = 'pending',
+           requested_at = excluded.requested_at,
+           updated_at = excluded.updated_at
+         WHERE runtime_session_moves.state <> 'pending'`
+      )
+      .run(
+        move.nativeSessionId,
+        move.runtimeId,
+        move.scopeId,
+        move.fromDirectory,
+        move.targetDirectory,
+        move.requestedAt,
+        move.updatedAt
+      );
+    return result.changes > 0;
+  }
+
   setPendingMove(move: RuntimePendingMoveRow): void {
     this.#db
       .prepare(

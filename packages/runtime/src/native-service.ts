@@ -163,6 +163,9 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
   readonly #metadataPollIntervalMs: number;
   readonly #moveConfirmTimeoutMs: number;
   readonly #moveConfirmIntervalMs: number;
+  readonly #inFlight = new Set<{ readonly promise: Promise<void>; readonly resolve: () => void }>();
+  readonly #ownedMoveReservations = new Set<string>();
+  #closing = false;
   #disposePromise: Promise<void> | undefined;
 
   constructor(options: NativeServiceOptions) {
@@ -181,7 +184,68 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     this.#moveConfirmIntervalMs = Math.max(1, options.moveConfirmIntervalMs ?? 100);
   }
 
+  #closedError(): RuntimeModuleError {
+    return new RuntimeModuleError(
+      'runtime_unavailable',
+      'The native runtime facade is closing and does not accept new calls.',
+      'runtime_closed'
+    );
+  }
+
+  #assertOpen(): void {
+    if (this.#closing) throw this.#closedError();
+  }
+
+  #enter(): () => void {
+    this.#assertOpen();
+    let resolve: () => void = () => undefined;
+    const promise = new Promise<void>((done) => {
+      resolve = done;
+    });
+    const entry = { promise, resolve };
+    this.#inFlight.add(entry);
+    let left = false;
+    return () => {
+      if (left) return;
+      left = true;
+      this.#inFlight.delete(entry);
+      resolve();
+    };
+  }
+
+  async #track<T>(call: () => Promise<T>): Promise<T> {
+    const leave = this.#enter();
+    try {
+      return await call();
+    } finally {
+      leave();
+    }
+  }
+
   async prepare(request: RuntimePreparationRequest): Promise<RuntimePreparation> {
+    return this.#track(() => this.#prepare(request));
+  }
+
+  async createSession(input: {
+    readonly preparationId: string;
+    readonly title?: string;
+  }): Promise<RuntimeNativeSession> {
+    return this.#track(() => this.#createSession(input));
+  }
+
+  async getSession(reference: string | NativeSessionRef): Promise<RuntimeNativeSession> {
+    return this.#track(() => this.#getSession(reference));
+  }
+
+  async reconcileSession(reference: string | NativeSessionRef): Promise<RuntimeNativeSession> {
+    return this.#track(() => this.#reconcileSession(reference));
+  }
+
+  async moveSession(nativeSessionId: string, directory: string): Promise<RuntimeNativeSession> {
+    return this.#track(() => this.#moveSession(nativeSessionId, directory));
+  }
+
+  async #prepare(request: RuntimePreparationRequest): Promise<RuntimePreparation> {
     assertUuid(request.runtimeId, 'runtimeId');
     assertUuid(request.scopeId, 'scopeId');
     if (request.runtimeId !== this.#runtimeId) {
@@ -233,6 +297,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       { actor: 'local-owner', purpose: 'model-provider', scopeId: request.scopeId },
       credentialIds[0]!
     );
+    this.#assertOpen();
     const finalVariant = request.settings.thinking?.variant ?? model.variant;
     const runtime = this.#store.getInstallation(this.#runtimeId);
     if (!runtime) {
@@ -308,6 +373,10 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       cacheDir,
       secretEnv: { [SECRET_ENV_NAME]: secret.value }
     });
+    if (this.#closing) {
+      await this.#releaseFailedLease(lease);
+      throw this.#closedError();
+    }
     try {
       await this.#verifyMetadata(lease.process, {
         alias,
@@ -318,7 +387,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         system,
         directory: workspaceDirectory
       });
-      if (this.#processManager.isClosing()) {
+      if (this.#closing || this.#processManager.isClosing()) {
         throw new RuntimeModuleError(
           'runtime_unavailable',
           'Native preparation was cancelled because the runtime is closing.',
@@ -784,7 +853,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     }
   }
 
-  async createSession(input: {
+  async #createSession(input: {
     readonly preparationId: string;
     readonly title?: string;
   }): Promise<RuntimeNativeSession> {
@@ -890,11 +959,11 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     return this.#publicSession(row.nativeSessionId);
   }
 
-  async getSession(reference: string | NativeSessionRef): Promise<RuntimeNativeSession> {
+  async #getSession(reference: string | NativeSessionRef): Promise<RuntimeNativeSession> {
     return this.#readOwnedSession(this.#sessionId(reference));
   }
 
-  async reconcileSession(reference: string | NativeSessionRef): Promise<RuntimeNativeSession> {
+  async #reconcileSession(reference: string | NativeSessionRef): Promise<RuntimeNativeSession> {
     return this.#readOwnedSession(this.#sessionId(reference));
   }
 
@@ -989,7 +1058,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     return this.#publicSession(row.nativeSessionId);
   }
 
-  async moveSession(nativeSessionId: string, directory: string): Promise<RuntimeNativeSession> {
+  async #moveSession(nativeSessionId: string, directory: string): Promise<RuntimeNativeSession> {
     const target = accessibleWorkspace(directory);
     const row = this.#store.getSession(nativeSessionId);
     if (!row) {
@@ -1034,58 +1103,20 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       workspaceDirectory: target,
       targetDirectory: pendingMove?.targetDirectory ?? target
     });
-    const preparation = this.#store.getPreparation(row.preparationId);
-    const process = preparation && this.#processManager.getManaged(preparation.processId);
-    if (!preparation || !process) {
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        'The owned native process is no longer available.',
-        'process_not_available'
-      );
-    }
-    const client = this.#client(process);
 
     if (pendingMove !== undefined) {
       // Never post another move while one is unconfirmed. Only read the
       // original owned id and wait for its target location.
-      return this.#confirmMoveTarget(row, client, target, 'unconfirmed');
-    }
-
-    let before: NativeSessionInfo;
-    try {
-      before = await client.getSession(row.nativeSessionId);
-    } catch {
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        `Move for native Session '${row.nativeSessionId}' was not attempted because its identity could not be read.`,
-        'session_move_precheck_failed',
-        { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
-      );
-    }
-    if (!this.#sessionIdentityMatches(row, before)) {
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        `Move for native Session '${row.nativeSessionId}' was rejected because its identity did not match.`,
-        'session_move_identity_mismatch',
-        { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
-      );
-    }
-    if (before.location.directory === target) {
-      this.#store.updateSessionDirectory(row.nativeSessionId, target);
-      this.#store.clearPendingMove(row.nativeSessionId);
-      return this.#publicSession(row.nativeSessionId);
-    }
-    if (before.location.directory !== row.directory) {
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        `Move for native Session '${row.nativeSessionId}' found an unexpected recorded location.`,
-        'session_move_location_mismatch',
-        { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+      return this.#confirmMoveTarget(
+        row,
+        this.#sessionClient(row),
+        target,
+        'unconfirmed'
       );
     }
 
     const now = this.#now();
-    this.#store.setPendingMove({
+    const reserved = this.#store.tryReserveMove({
       nativeSessionId: row.nativeSessionId,
       runtimeId: row.runtimeId,
       scopeId: row.scopeId,
@@ -1095,25 +1126,133 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       requestedAt: now,
       updatedAt: now
     });
-
-    try {
-      await client.moveSession(row.nativeSessionId, target);
-    } catch (error) {
-      if (error instanceof OpenCodeApiError && error.status >= 400 && error.status < 500) {
-        this.#store.updatePendingMoveState(row.nativeSessionId, 'rejected');
+    if (!reserved) {
+      const current = this.#store.getPendingMove(row.nativeSessionId);
+      if (current?.state === 'pending' && target !== current.targetDirectory) {
         throw new RuntimeModuleError(
           'runtime_unavailable',
-          `Move for native Session '${row.nativeSessionId}' was rejected. The recorded directory was kept.`,
-          'session_move_rejected',
+          `Native Session '${row.nativeSessionId}' already has an unconfirmed move to another target.`,
+          'session_move_pending_conflict',
           { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
         );
       }
-      // The request may have been accepted before its response was lost. The
-      // persisted pending move ensures a retry only reads the original id.
-      return this.#confirmMoveTarget(row, client, target, 'unconfirmed');
+      if (current?.state === 'pending') {
+        return this.#confirmMoveTarget(
+          row,
+          this.#sessionClient(row),
+          target,
+          'unconfirmed'
+        );
+      }
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Native Session '${row.nativeSessionId}' could not acquire its move reservation.`,
+        'session_move_reservation_conflict',
+        { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+      );
     }
+    this.#ownedMoveReservations.add(row.nativeSessionId);
 
-    return this.#confirmMoveTarget(row, client, target, 'accepted');
+    let mutationSent = false;
+    try {
+      const client = this.#sessionClient(row);
+      let before: NativeSessionInfo;
+      try {
+        before = await client.getSession(row.nativeSessionId);
+      } catch {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          `Move for native Session '${row.nativeSessionId}' was not attempted because its identity could not be read.`,
+          'session_move_precheck_failed',
+          { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+        );
+      }
+      if (!this.#sessionIdentityMatches(row, before)) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          `Move for native Session '${row.nativeSessionId}' was rejected because its identity did not match.`,
+          'session_move_identity_mismatch',
+          { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+        );
+      }
+      if (before.location.directory === target) {
+        this.#store.updateSessionDirectory(row.nativeSessionId, target);
+        this.#clearMoveReservation(row.nativeSessionId);
+        return this.#publicSession(row.nativeSessionId);
+      }
+      if (before.location.directory !== row.directory) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          `Move for native Session '${row.nativeSessionId}' found an unexpected recorded location.`,
+          'session_move_location_mismatch',
+          { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+        );
+      }
+      const reservation = this.#store.getPendingMove(row.nativeSessionId);
+      if (
+        reservation?.state !== 'pending' ||
+        reservation.targetDirectory !== target
+      ) {
+        // Another caller confirmed this same target while our precheck was in
+        // flight. Do not turn that confirmation into a second POST.
+        return this.#confirmMoveTarget(row, client, target, 'unconfirmed');
+      }
+      if (this.#closing) throw this.#closedError();
+
+      mutationSent = true;
+      try {
+        await client.moveSession(row.nativeSessionId, target);
+      } catch (error) {
+        if (error instanceof OpenCodeApiError && error.status >= 400 && error.status < 500) {
+          this.#store.updatePendingMoveState(row.nativeSessionId, 'rejected');
+          this.#ownedMoveReservations.delete(row.nativeSessionId);
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            `Move for native Session '${row.nativeSessionId}' was rejected. The recorded directory was kept.`,
+            'session_move_rejected',
+            { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+          );
+        }
+        // The request may have been accepted before its response was lost. The
+        // persisted reservation ensures a retry only reads the original id.
+        this.#ownedMoveReservations.delete(row.nativeSessionId);
+        return this.#confirmMoveTarget(row, client, target, 'unconfirmed');
+      }
+
+      this.#ownedMoveReservations.delete(row.nativeSessionId);
+      return this.#confirmMoveTarget(row, client, target, 'accepted');
+    } catch (error) {
+      if (!mutationSent) this.#abandonMoveReservation(row.nativeSessionId);
+      throw error;
+    }
+  }
+
+  #sessionClient(row: SessionExpectation): OpenCodeHttpClient {
+    const preparation = this.#store.getPreparation(row.preparationId);
+    const process = preparation && this.#processManager.getManaged(preparation.processId);
+    if (!preparation || !process) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The owned native process is no longer available.',
+        'process_not_available',
+        { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+      );
+    }
+    return this.#client(process);
+  }
+
+  #abandonMoveReservation(nativeSessionId: string): void {
+    if (!this.#ownedMoveReservations.delete(nativeSessionId)) return;
+    try {
+      this.#store.clearPendingMove(nativeSessionId);
+    } catch {
+      // Keeping the reservation is safer than clearing another caller's move.
+    }
+  }
+
+  #clearMoveReservation(nativeSessionId: string): void {
+    this.#ownedMoveReservations.delete(nativeSessionId);
+    this.#store.clearPendingMove(nativeSessionId);
   }
 
   async #confirmMoveTarget(
@@ -1207,8 +1346,18 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
   }
 
   dispose(): Promise<void> {
-    this.#disposePromise ??= this.#processManager.dispose();
+    if (this.#disposePromise !== undefined) return this.#disposePromise;
+    this.#closing = true;
+    this.#disposePromise = this.#dispose();
     return this.#disposePromise;
+  }
+
+  async #dispose(): Promise<void> {
+    const calls = [...this.#inFlight].map((entry) => entry.promise);
+    const managerDisposal = this.#processManager.dispose();
+    const results = await Promise.allSettled([managerDisposal, ...calls]);
+    const managerResult = results[0];
+    if (managerResult?.status === 'rejected') throw managerResult.reason;
   }
 }
 

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { realpathSync, rmSync } from 'node:fs';
 
 import Database from 'better-sqlite3';
@@ -5,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import {
   LocalOwnerRuntimeAuthorizer,
+  OpenCodeProcessManager,
   RuntimeStore,
   createRuntimeModule,
   runtimeMigrations,
@@ -15,6 +17,7 @@ import {
   type RuntimeSecretReader,
   type RuntimeSessionRow
 } from '../src/index.js';
+import { RuntimeNativeService } from '../src/native-service.js';
 import {
   CREDENTIAL_ID,
   FakeSpawner,
@@ -42,6 +45,18 @@ function database(): Database.Database {
     for (const statement of migration.statements) db.exec(statement);
   }
   return db;
+}
+
+function deferred<T>(): { readonly promise: Promise<T>; resolve(value: T): void } {
+  let resolve: (value: T) => void = () => undefined;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+async function flushMicrotasks(): Promise<void> {
+  for (let index = 0; index < 20; index += 1) await Promise.resolve();
 }
 
 function settings() {
@@ -921,6 +936,634 @@ describe('W04A native preparation', () => {
     await run.runtime.close();
     run.db.close();
   });
+
+  it('waits for an in-flight prepare and rejects new calls after close starts', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const spawner = new FakeSpawner();
+    const server = createFakeNativeServer(root, spawner);
+    const secretStarted = deferred<void>();
+    const secretRelease = deferred<void>();
+    let reads = 0;
+    const reader: RuntimeSecretReader = {
+      async read(_context, credentialId) {
+        reads += 1;
+        secretStarted.resolve(undefined);
+        await secretRelease.promise;
+        return { credentialId, version: 1, value: SECRET };
+      }
+    };
+    const run = harnessWithRoot(root, spawner, { server, secretReader: reader });
+    const runtimeId = await registered(run);
+    const preparing = run.runtime.nativeSessions.prepare({
+      runtimeId,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: root,
+      settings: settings()
+    });
+    const outcome = preparing.catch((error: unknown) => error);
+    await secretStarted.promise;
+
+    let closeSettled = false;
+    const closing = run.runtime.close();
+    void closing.then(
+      () => {
+        closeSettled = true;
+      },
+      () => {
+        closeSettled = true;
+      }
+    );
+    await flushMicrotasks();
+    expect(closeSettled).toBe(false);
+
+    secretRelease.resolve(undefined);
+    await expect(outcome).resolves.toMatchObject({ reasonCode: 'runtime_closed' });
+    await closing;
+    expect(spawner.count).toBe(0);
+    expect(run.db.prepare('SELECT * FROM runtime_processes').all()).toEqual([]);
+    expect(run.db.open).toBe(true);
+
+    const secretReads = reads;
+    await expect(
+      run.runtime.nativeSessions.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: root,
+        settings: settings()
+      })
+    ).rejects.toMatchObject({ reasonCode: 'runtime_module_closed' });
+    expect(reads).toBe(secretReads);
+    expect(spawner.count).toBe(0);
+    expect(server.posts).toBe(0);
+    run.db.close();
+  });
+
+  it('keeps close pending through deferred create POST/GET and persists the original ref', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const spawner = new FakeSpawner();
+    const server = createFakeNativeServer(root, spawner);
+    const postStarted = deferred<void>();
+    const postRelease = deferred<Response>();
+    const getStarted = deferred<void>();
+    const getRelease = deferred<Response>();
+    let holdPost = false;
+    let holdGet = false;
+    const fetchImpl = async (input: string | URL, init: RequestInit = {}): Promise<Response> => {
+      const url = new URL(String(input));
+      const method = (init.method ?? 'GET').toUpperCase();
+      if (holdPost && method === 'POST' && url.pathname === '/api/session') {
+        postStarted.resolve(undefined);
+        return postRelease.promise;
+      }
+      if (holdGet && method === 'GET' && url.pathname.startsWith('/api/session/')) {
+        getStarted.resolve(undefined);
+        return getRelease.promise;
+      }
+      return server.fetchImpl(input, init);
+    };
+    const run = harnessWithRoot(root, spawner, { server, fetchImpl });
+    const runtimeId = await registered(run);
+    const preparation = await run.runtime.nativeSessions.prepare({
+      runtimeId,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: root,
+      settings: settings()
+    });
+    holdPost = true;
+    const creating = run.runtime.nativeSessions.createSession({
+      preparationId: preparation.preparationId,
+      title: 'workbench-close-create'
+    });
+    const outcome = creating.catch((error: unknown) => error);
+    await postStarted.promise;
+
+    let closeSettled = false;
+    const closing = run.runtime.close();
+    void closing.then(
+      () => {
+        closeSettled = true;
+      },
+      () => {
+        closeSettled = true;
+      }
+    );
+    await flushMicrotasks();
+    expect(closeSettled).toBe(false);
+
+    holdPost = false;
+    holdGet = true;
+    postRelease.resolve(Response.json({ data: { id: 'ignored' } }));
+    await getStarted.promise;
+    await flushMicrotasks();
+    expect(closeSettled).toBe(false);
+    holdGet = false;
+    getRelease.resolve(Response.json({ _tag: 'NotFound' }, { status: 404 }));
+
+    const failure = await outcome;
+    expect(failure).toMatchObject({
+      reasonCode: 'session_create_unconfirmed',
+      nativeSessionRef: { runtimeId, sessionId: expect.stringMatching(/^ses_/) }
+    });
+    await closing;
+    const row = run.db
+      .prepare('SELECT native_session_id, state FROM runtime_sessions')
+      .get() as { native_session_id: string; state: string };
+    expect(row).toEqual({
+      native_session_id: (failure as RuntimeModuleError).nativeSessionRef!.sessionId,
+      state: 'unverified'
+    });
+    expect(run.db.open).toBe(true);
+    expect(server.posts).toBe(0);
+    await expect(
+      run.runtime.nativeSessions.createSession({
+        preparationId: preparation.preparationId,
+        title: 'workbench-close-create-late'
+      })
+    ).rejects.toMatchObject({ reasonCode: 'runtime_module_closed' });
+    expect(server.posts).toBe(0);
+    run.db.close();
+  });
+
+  it('keeps close pending through a deferred move POST and preserves the pending target', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const spawner = new FakeSpawner();
+    const server = createFakeNativeServer(root, spawner, {
+      beforeSessionMove: () => new Response(null, { status: 204 })
+    });
+    const moveStarted = deferred<void>();
+    const moveRelease = deferred<Response>();
+    let holdMove = false;
+    const fetchImpl = async (input: string | URL, init: RequestInit = {}): Promise<Response> => {
+      const url = new URL(String(input));
+      const method = (init.method ?? 'GET').toUpperCase();
+      if (holdMove && method === 'POST' && url.pathname.endsWith('/move')) {
+        moveStarted.resolve(undefined);
+        return moveRelease.promise;
+      }
+      return server.fetchImpl(input, init);
+    };
+    const run = harnessWithRoot(root, spawner, {
+      server,
+      fetchImpl,
+      moveConfirmTimeoutMs: 30,
+      moveConfirmIntervalMs: 10
+    });
+    const runtimeId = await registered(run);
+    const preparation = await run.runtime.nativeSessions.prepare({
+      runtimeId,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: root,
+      settings: settings()
+    });
+    const session = await run.runtime.nativeSessions.createSession({
+      preparationId: preparation.preparationId,
+      title: 'workbench-close-move'
+    });
+    const target = realpathSync(workspace(root, 'close-move-target'));
+    holdMove = true;
+    const moving = run.runtime.nativeSessions.moveSession(session.nativeSessionId, target);
+    const outcome = moving.catch((error: unknown) => error);
+    await moveStarted.promise;
+    const pending = run.db
+      .prepare('SELECT target_directory, state FROM runtime_session_moves')
+      .get() as { target_directory: string; state: string };
+    expect(pending).toEqual({ target_directory: target, state: 'pending' });
+
+    let closeSettled = false;
+    const closing = run.runtime.close();
+    void closing.then(
+      () => {
+        closeSettled = true;
+      },
+      () => {
+        closeSettled = true;
+      }
+    );
+    await flushMicrotasks();
+    expect(closeSettled).toBe(false);
+    holdMove = false;
+    moveRelease.resolve(new Response(null, { status: 204 }));
+
+    const failure = await outcome;
+    expect(failure).toMatchObject({
+      reasonCode: 'session_move_unconfirmed',
+      nativeSessionRef: { runtimeId, sessionId: session.nativeSessionId }
+    });
+    await closing;
+    const after = run.db
+      .prepare('SELECT target_directory, state FROM runtime_session_moves')
+      .get() as { target_directory: string; state: string };
+    expect(after).toEqual({ target_directory: target, state: 'pending' });
+    const sessionRow = run.db
+      .prepare('SELECT directory FROM runtime_sessions WHERE native_session_id = ?')
+      .get(session.nativeSessionId) as { directory: string };
+    expect(sessionRow.directory).toBe(realpathSync(root));
+    expect(run.db.open).toBe(true);
+    run.db.close();
+  });
+
+  it('atomically reserves a move before precheck and issues one POST under concurrency', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const spawner = new FakeSpawner();
+    const server = createFakeNativeServer(root, spawner, {
+      beforeSessionMove: () => new Response(null, { status: 204 })
+    });
+    let holdGets = false;
+    const held: { url: string; init: RequestInit; resolve: (response: Response) => void }[] = [];
+    const firstHeld = deferred<void>();
+    const secondHeld = deferred<void>();
+    const fetchImpl = async (input: string | URL, init: RequestInit = {}): Promise<Response> => {
+      const url = new URL(String(input));
+      const method = (init.method ?? 'GET').toUpperCase();
+      if (holdGets && method === 'GET' && url.pathname.startsWith('/api/session/')) {
+        return new Promise<Response>((resolve) => {
+          held.push({ url: url.toString(), init, resolve });
+          if (held.length === 1) firstHeld.resolve(undefined);
+          if (held.length === 2) secondHeld.resolve(undefined);
+        });
+      }
+      return server.fetchImpl(input, init);
+    };
+    const run = harnessWithRoot(root, spawner, {
+      server,
+      fetchImpl,
+      moveConfirmTimeoutMs: 40,
+      moveConfirmIntervalMs: 10
+    });
+    const runtimeId = await registered(run);
+    const preparation = await run.runtime.nativeSessions.prepare({
+      runtimeId,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: root,
+      settings: settings()
+    });
+    const session = await run.runtime.nativeSessions.createSession({
+      preparationId: preparation.preparationId,
+      title: 'workbench-concurrent-move'
+    });
+    const targetA = realpathSync(workspace(root, 'concurrent-target-a'));
+    const targetB = realpathSync(workspace(root, 'concurrent-target-b'));
+
+    holdGets = true;
+    const moveA = run.runtime.nativeSessions.moveSession(session.nativeSessionId, targetA);
+    const outcomeA = moveA.catch((error: unknown) => error);
+    await firstHeld.promise;
+    const pending = run.db
+      .prepare('SELECT target_directory, state FROM runtime_session_moves')
+      .get() as { target_directory: string; state: string };
+    expect(pending).toEqual({ target_directory: targetA, state: 'pending' });
+
+    const moveB = run.runtime.nativeSessions.moveSession(session.nativeSessionId, targetA);
+    const outcomeB = moveB.catch((error: unknown) => error);
+    await secondHeld.promise;
+
+    await expect(
+      run.runtime.nativeSessions.moveSession(session.nativeSessionId, targetB)
+    ).rejects.toMatchObject({ reasonCode: 'session_move_pending_conflict' });
+    expect(server.moves).toBe(0);
+
+    const otherStore = new RuntimeStore(run.db as unknown as RuntimeDatabase);
+    const now = new Date().toISOString();
+    expect(
+      otherStore.tryReserveMove({
+        nativeSessionId: session.nativeSessionId,
+        runtimeId,
+        scopeId: SCOPE_ID,
+        fromDirectory: realpathSync(root),
+        targetDirectory: targetB,
+        state: 'pending',
+        requestedAt: now,
+        updatedAt: now
+      })
+    ).toBe(false);
+    expect(otherStore.getPendingMove(session.nativeSessionId)).toMatchObject({
+      targetDirectory: targetA,
+      state: 'pending'
+    });
+
+    holdGets = false;
+    for (const item of held.splice(0)) {
+      const response = await server.fetchImpl(item.url, item.init);
+      item.resolve(response);
+    }
+
+    await expect(outcomeA).resolves.toMatchObject({ reasonCode: 'session_move_unconfirmed' });
+    await expect(outcomeB).resolves.toMatchObject({ reasonCode: 'session_move_unconfirmed' });
+    expect(server.moves).toBe(1);
+    const preserved = run.db
+      .prepare('SELECT target_directory, state FROM runtime_session_moves')
+      .get() as { target_directory: string; state: string };
+    expect(preserved).toEqual({ target_directory: targetA, state: 'pending' });
+
+    const native = server.sessions.get(session.nativeSessionId)!;
+    server.sessions.set(session.nativeSessionId, {
+      ...native,
+      location: { directory: targetA }
+    });
+    const confirmed = await run.runtime.nativeSessions.reconcileSession({
+      runtimeId,
+      sessionId: session.nativeSessionId
+    });
+    expect(confirmed).toMatchObject({ directory: targetA, status: 'ready' });
+    expect(otherStore.getPendingMove(session.nativeSessionId)).toBeUndefined();
+    await run.runtime.close();
+    run.db.close();
+  });
+
+  it('keeps the same pending move visible to a rebuilt facade and only reads the original id', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const db = database();
+    const store = new RuntimeStore(db as unknown as RuntimeDatabase);
+    const spawner = new FakeSpawner();
+    const server = createFakeNativeServer(root, spawner, {
+      beforeSessionMove: () => new Response(null, { status: 204 })
+    });
+    const runtimeId = randomUUID();
+    store.createInstallation({
+      runtimeId,
+      kind: 'opencode',
+      executablePath: '/tmp/opencode-rebuilt-facade',
+      version: 'v2.2.7',
+      capabilities: {},
+      registeredAt: new Date().toISOString()
+    });
+    const manager = new OpenCodeProcessManager({
+      store,
+      runtimeId,
+      dataRoot: root,
+      spawner,
+      findFreePort: async () => spawner.nextPort(),
+      fetchImpl: server.fetchImpl,
+      idFactory: () => randomUUID()
+    });
+    const options = {
+      store,
+      processManager: manager,
+      runtimeId,
+      dataRoot: root,
+      secretReader: secretReader(),
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      fetchImpl: server.fetchImpl,
+      moveConfirmTimeoutMs: 40,
+      moveConfirmIntervalMs: 10
+    };
+    const facadeA = new RuntimeNativeService(options);
+    const preparation = await facadeA.prepare({
+      runtimeId,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: root,
+      settings: settings()
+    });
+    const session = await facadeA.createSession({
+      preparationId: preparation.preparationId,
+      title: 'workbench-rebuilt-facade'
+    });
+    const target = realpathSync(workspace(root, 'rebuilt-target'));
+    await expect(facadeA.moveSession(session.nativeSessionId, target)).rejects.toMatchObject({
+      reasonCode: 'session_move_unconfirmed'
+    });
+    expect(server.moves).toBe(1);
+
+    const facadeB = new RuntimeNativeService(options);
+    await expect(facadeB.moveSession(session.nativeSessionId, target)).rejects.toMatchObject({
+      reasonCode: 'session_move_unconfirmed'
+    });
+    expect(server.moves).toBe(1);
+    await expect(
+      facadeB.getSession({ runtimeId, sessionId: session.nativeSessionId })
+    ).rejects.toMatchObject({ reasonCode: 'session_move_unconfirmed' });
+    expect(server.moves).toBe(1);
+
+    const native = server.sessions.get(session.nativeSessionId)!;
+    server.sessions.set(session.nativeSessionId, {
+      ...native,
+      location: { directory: target }
+    });
+    const confirmed = await facadeB.getSession({
+      runtimeId,
+      sessionId: session.nativeSessionId
+    });
+    expect(confirmed).toMatchObject({ directory: target, status: 'ready' });
+    expect(store.getPendingMove(session.nativeSessionId)).toBeUndefined();
+    expect(server.moves).toBe(1);
+    await facadeA.dispose();
+    await facadeB.dispose();
+    await expect(
+      facadeA.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: root,
+        settings: settings()
+      })
+    ).rejects.toMatchObject({ reasonCode: 'runtime_closed' });
+    db.close();
+  });
+
+  it('keeps close pending while a pending-move read settles', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const spawner = new FakeSpawner();
+    const server = createFakeNativeServer(root, spawner, {
+      beforeSessionMove: () => new Response(null, { status: 204 })
+    });
+    const getStarted = deferred<void>();
+    const getRelease = deferred<void>();
+    let holdGet = false;
+    const fetchImpl = async (input: string | URL, init: RequestInit = {}): Promise<Response> => {
+      const url = new URL(String(input));
+      if (holdGet && (init.method ?? 'GET').toUpperCase() === 'GET' && url.pathname.startsWith('/api/session/')) {
+        getStarted.resolve(undefined);
+        await getRelease.promise;
+      }
+      return server.fetchImpl(input, init);
+    };
+    const run = harnessWithRoot(root, spawner, {
+      server,
+      fetchImpl,
+      moveConfirmTimeoutMs: 30,
+      moveConfirmIntervalMs: 10
+    });
+    const runtimeId = await registered(run);
+    const preparation = await run.runtime.nativeSessions.prepare({
+      runtimeId,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: root,
+      settings: settings()
+    });
+    const session = await run.runtime.nativeSessions.createSession({
+      preparationId: preparation.preparationId,
+      title: 'workbench-close-read'
+    });
+    const target = realpathSync(workspace(root, 'close-read-target'));
+    await expect(run.runtime.nativeSessions.moveSession(session.nativeSessionId, target)).rejects.toMatchObject({
+      reasonCode: 'session_move_unconfirmed'
+    });
+
+    holdGet = true;
+    const reading = run.runtime.nativeSessions.getSession({
+      runtimeId,
+      sessionId: session.nativeSessionId
+    });
+    const outcome = reading.catch((error: unknown) => error);
+    await getStarted.promise;
+    let closeSettled = false;
+    const closing = run.runtime.close();
+    void closing.then(
+      () => {
+        closeSettled = true;
+      },
+      () => {
+        closeSettled = true;
+      }
+    );
+    await flushMicrotasks();
+    expect(closeSettled).toBe(false);
+    holdGet = false;
+    getRelease.resolve(undefined);
+
+    await expect(outcome).resolves.toMatchObject({ reasonCode: 'session_move_unconfirmed' });
+    await closing;
+    expect(
+      run.db.prepare('SELECT state FROM runtime_session_moves').get()
+    ).toEqual({ state: 'pending' });
+    expect(run.db.open).toBe(true);
+    run.db.close();
+  });
+
+  it('does not POST after another confirmation clears the reservation during precheck', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const spawner = new FakeSpawner();
+    const server = createFakeNativeServer(root, spawner);
+    let store: RuntimeStore;
+    let clearOnGet = false;
+    let cleared = false;
+    const fetchImpl = async (input: string | URL, init: RequestInit = {}): Promise<Response> => {
+      const response = await server.fetchImpl(input, init);
+      const url = new URL(String(input));
+      if (
+        clearOnGet &&
+        !cleared &&
+        (init.method ?? 'GET').toUpperCase() === 'GET' &&
+        url.pathname.startsWith('/api/session/')
+      ) {
+        cleared = true;
+        store.clearPendingMove(url.pathname.split('/')[3] ?? '');
+      }
+      return response;
+    };
+    const run = harnessWithRoot(root, spawner, {
+      server,
+      fetchImpl,
+      moveConfirmTimeoutMs: 30,
+      moveConfirmIntervalMs: 10
+    });
+    store = new RuntimeStore(run.db as unknown as RuntimeDatabase);
+    const runtimeId = await registered(run);
+    const preparation = await run.runtime.nativeSessions.prepare({
+      runtimeId,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: root,
+      settings: settings()
+    });
+    const session = await run.runtime.nativeSessions.createSession({
+      preparationId: preparation.preparationId,
+      title: 'workbench-cleared-reservation'
+    });
+    const target = realpathSync(workspace(root, 'cleared-target'));
+    clearOnGet = true;
+    await expect(
+      run.runtime.nativeSessions.moveSession(session.nativeSessionId, target)
+    ).rejects.toMatchObject({ reasonCode: 'session_move_unconfirmed' });
+    expect(cleared).toBe(true);
+    expect(server.moves).toBe(0);
+    expect(run.db.prepare('SELECT * FROM runtime_session_moves').all()).toEqual([]);
+    await run.runtime.close();
+    run.db.close();
+  });
+
+  it('applies the in-flight close gate to a directly constructed facade', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const db = database();
+    const store = new RuntimeStore(db as unknown as RuntimeDatabase);
+    const spawner = new FakeSpawner();
+    const server = createFakeNativeServer(root, spawner);
+    const runtimeId = randomUUID();
+    store.createInstallation({
+      runtimeId,
+      kind: 'opencode',
+      executablePath: '/tmp/opencode-direct-facade',
+      version: 'v2.2.7',
+      capabilities: {},
+      registeredAt: new Date().toISOString()
+    });
+    const manager = new OpenCodeProcessManager({
+      store,
+      runtimeId,
+      dataRoot: root,
+      spawner,
+      findFreePort: async () => spawner.nextPort(),
+      fetchImpl: server.fetchImpl,
+      idFactory: () => randomUUID()
+    });
+    const secretStarted = deferred<void>();
+    const secretRelease = deferred<void>();
+    const facade = new RuntimeNativeService({
+      store,
+      processManager: manager,
+      runtimeId,
+      dataRoot: root,
+      secretReader: {
+        async read(_context, credentialId) {
+          secretStarted.resolve(undefined);
+          await secretRelease.promise;
+          return { credentialId, version: 1, value: SECRET };
+        }
+      },
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      fetchImpl: server.fetchImpl
+    });
+    const preparing = facade.prepare({
+      runtimeId,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: root,
+      settings: settings()
+    });
+    const outcome = preparing.catch((error: unknown) => error);
+    await secretStarted.promise;
+    let settled = false;
+    const disposing = facade.dispose();
+    void disposing.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      }
+    );
+    await flushMicrotasks();
+    expect(settled).toBe(false);
+    secretRelease.resolve(undefined);
+    await expect(outcome).resolves.toMatchObject({ reasonCode: 'runtime_closed' });
+    await disposing;
+    expect(spawner.count).toBe(0);
+    expect(db.prepare('SELECT * FROM runtime_processes').all()).toEqual([]);
+    await expect(
+      facade.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: root,
+        settings: settings()
+      })
+    ).rejects.toMatchObject({ reasonCode: 'runtime_closed' });
+    db.close();
+  });
 });
 
 function harnessWithRoot(
@@ -934,6 +1577,8 @@ function harnessWithRoot(
     readonly moveConfirmTimeoutMs?: number;
     readonly moveConfirmIntervalMs?: number;
     readonly authorizer?: RuntimeAuthorizer;
+    readonly secretReader?: RuntimeSecretReader;
+    readonly fetchImpl?: (input: string | URL, init?: RequestInit) => Promise<Response>;
   } = {}
 ): Harness {
   const db = database();
@@ -943,11 +1588,11 @@ function harnessWithRoot(
     database: db as unknown as RuntimeDatabase,
     dataRoot: root,
     probeVersion: async () => 'v2.2.7',
-    secretReader: secretReader(),
+    secretReader: options.secretReader ?? secretReader(),
     authorizer: options.authorizer ?? new LocalOwnerRuntimeAuthorizer(),
     processSpawner: spawner,
     findFreePort: async () => spawner.nextPort(),
-    fetchImpl: server.fetchImpl,
+    fetchImpl: options.fetchImpl ?? server.fetchImpl,
     ...(options.metadataTimeoutMs === undefined
       ? {}
       : { metadataTimeoutMs: options.metadataTimeoutMs }),
