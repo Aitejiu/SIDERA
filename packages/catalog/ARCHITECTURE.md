@@ -17,8 +17,10 @@
   - 资源：`listResources`、`getResource`、`createResource`、`updateResource`、`archiveResource`。
   - 解析：`resolveExecution` 输出 `roleRef`、`runtimeConfig` 修订、`scopeId`（v1 为 roleId）、可序列化 settings、`configHash`、`fieldSources`、`runnable`、`missing`。
   - 凭据元数据：`listCredentials`、`getCredential`、`createCredential`、`setCredentialSecret`、`revokeCredential`。
-- `CatalogModule.secrets: SecretReader`：先授权、再读元数据与 Keychain；只供受控执行/测试调用，不暴露 HTTP 路由。
+- `CatalogModule.secrets: SecretReader`：先授权、再读元数据与 Keychain；只供受控执行/测试调用，不暴露 HTTP 路由。未显式注入 authorizer 时默认 `DenyAll`；只有产品 composition 显式注入 `LocalOwnerSecretAuthorizer`。
 - `catalogMigrations`：catalog 自有表的迁移语句；SQL 只在 catalog 内。
+
+角色 `RoleSummary.model/thinking` 是角色修订自身保存的 override；继承后的有效值只在 `resolveExecution` 中给出。`updateRole`/`updateRuntimeConfig` 对可继承字段支持显式 `null` 清除，省略表示保留；资源列表清空仍用 `[]`。凭据 version 是单调元数据修订，写入可能经过 pending/active 两步而 +2。
 
 稳定产品 ID 使用 UUID；原生 ID 不进入 catalog。历史修订只追加，不覆盖；归档只改 head 状态，旧修订仍可读。
 
@@ -37,6 +39,8 @@ server 只应用迁移和注入连接，不直接查询这些表。草稿允许�
 
 优先级：本轮 `control` → 聊天 `overrides`（仅模型/思考）→ 角色 → 运行配置 → 运行配置的显式 `nativeDefaults`。`fieldSources` 分别记录 `control`、`chat-override`、`role`、`runtime-config`、`native-default` 或 `unresolved`。模型/思考都只是数据选择；未解析时 `runnable=false`，不以隐式 fallback 冒充可用。
 
+Readiness 只读元数据：绑定的 credential 缺失、pending/failed/revoked 或 source 不支持时列入 missing；runtime description provider 未注入/抛错标 `runtime-unverified`，没有实际描述标 `runtime-not-registered`。不读 Keychain、不探测安装、不触发模型。角色保存字段与 `resolveExecution` 有效值分开；显式 `null` 清除 override，省略保留。
+
 `scopeId` 使用 roleId 作为不透明配置作用域；不引入 chatId、Task、WorkerItem 依赖。`configHash` 覆盖角色/运行配置 revision、settings 与字段来源，供回溯。
 
 ## 资源
@@ -47,8 +51,8 @@ server 只应用迁移和注入连接，不直接查询这些表。草稿允许�
 
 - 新秘密使用 `@napi-rs/keyring` 的 macOS Keychain，服务固定 `agent-workbench.credentials`，account 为 `workbench.v1:<credentialId>`；只操作本产品命名项。
 - 原生模块在首次 `put/replace/read/delete` 时动态加载；导入 catalog、保存角色或读普通 DTO 不接触 Keychain。
-- `SecretStore`：`putNew`、`replaceOwned`、`read`、`deleteOwned`；`SecretReader.read(context, ref)` 先经过 `SecretAuthorizer`，拒绝时零 Keychain 读取。
-- 普通存储只保存 alias/source/status/version/replacesId/failureCode，不保存明文。轮换保持同一 credentialId、version 递增并追加元数据历史。
+- `SecretStore`：`putNew`、`replaceOwned`、`read`、`deleteOwned`；`SecretReader.read(context, ref)` 先经过 `SecretAuthorizer`，拒绝时零 Keychain 读取。未注入 authorizer 时默认拒绝。
+- 普通存储只保存 alias/source/status/version/replacesId/failureCode，不保存明文。轮换/撤销按 credentialId 在共享 database handle 内串行：先追加 pending 元数据，再调用 vault，成功追加 active/revoked；失败保留 failed/pending 和 failureCode，不静默删除引用。version 可一次操作 +2。
 - 已知失败映射为 `credential_store_locked`、`credential_unavailable`、`credential_unresolved`、`credential_already_exists`、`credential_write_unknown`；不做环境变量/其他账号 fallback。`native_account` 当前明确 `credential_source_unavailable`，W04 后再接原生账号端口。
 
 ## 依赖与副作用

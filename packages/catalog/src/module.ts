@@ -20,7 +20,7 @@ import {
   type SecretStore
 } from './contracts.js';
 import {
-  LocalOwnerSecretAuthorizer,
+  DenyAllSecretAuthorizer,
   createUnavailableSecretStore
 } from './credentials.js';
 import { catalogMigrations } from './migrations.js';
@@ -170,7 +170,7 @@ export function createCatalogModule(options: CatalogModuleOptions = {}): Catalog
     const service = new SqliteCatalogService({
       database: options.database,
       secretStore: options.secretStore ?? createUnavailableSecretStore(),
-      authorizer: options.authorizer ?? new LocalOwnerSecretAuthorizer(),
+      authorizer: options.authorizer ?? new DenyAllSecretAuthorizer(),
       ...(options.runtimeDescriptions === undefined
         ? {}
         : { runtimeDescriptions: options.runtimeDescriptions }),

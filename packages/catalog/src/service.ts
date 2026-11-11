@@ -27,6 +27,7 @@ import {
   type SecretReader,
   type SecretStore
 } from './contracts.js';
+import { withCredentialLock } from './credential-lock.js';
 import {
   CatalogStore,
   type CatalogDatabase,
@@ -44,7 +45,6 @@ import {
   readModel,
   readObject,
   readOptionalString,
-  readOptionalUuid,
   readPositiveInt,
   readResourceRefs,
   readRuntimeDefaults,
@@ -137,6 +137,7 @@ export interface SqliteCatalogServiceOptions {
 }
 
 export class SqliteCatalogService implements CatalogService {
+  readonly #database: CatalogDatabase;
   readonly #store: CatalogStore;
   readonly #secretStore: SecretStore;
   readonly #authorizer: SecretAuthorizer;
@@ -144,6 +145,7 @@ export class SqliteCatalogService implements CatalogService {
   readonly #idFactory: () => string;
 
   constructor(options: SqliteCatalogServiceOptions) {
+    this.#database = options.database;
     this.#store = new CatalogStore(options.database, options.clock);
     this.#secretStore = options.secretStore;
     this.#authorizer = options.authorizer;
@@ -226,8 +228,10 @@ export class SqliteCatalogService implements CatalogService {
 
     let runtimeConfigId = current?.runtimeConfigId;
     if (has(record, 'runtimeConfigId')) {
-      runtimeConfigId = readOptionalUuid(record, 'runtimeConfigId');
-      if (runtimeConfigId !== undefined) {
+      if (record.runtimeConfigId === null) {
+        runtimeConfigId = undefined;
+      } else {
+        runtimeConfigId = readUuid(record.runtimeConfigId, 'runtimeConfigId');
         const config = this.#store.getRuntimeConfig(runtimeConfigId);
         if (!config) {
           throw new CatalogModuleError(
@@ -241,10 +245,14 @@ export class SqliteCatalogService implements CatalogService {
     }
 
     const model = has(record, 'model')
-      ? readModel(record.model, 'model')
+      ? record.model === null
+        ? undefined
+        : readModel(record.model, 'model')
       : current?.model;
     const thinking = has(record, 'thinking')
-      ? readThinking(record.thinking, 'thinking')
+      ? record.thinking === null
+        ? undefined
+        : readThinking(record.thinking, 'thinking')
       : current?.thinking;
 
     let resources = current?.resources ?? [];
@@ -285,8 +293,8 @@ export class SqliteCatalogService implements CatalogService {
       updatedAt: role.updatedAt,
       archived: role.archived,
       ...(role.runtimeConfigId === undefined ? {} : { runtimeConfigId: role.runtimeConfigId }),
-      ...(effective.model === undefined ? {} : { model: effective.model }),
-      ...(effective.thinking === undefined ? {} : { thinking: effective.thinking }),
+      ...(role.model === undefined ? {} : { model: role.model }),
+      ...(role.thinking === undefined ? {} : { thinking: role.thinking }),
       resources: role.resources,
       missing: effective.missing,
       runnable: effective.missing.length === 0
@@ -334,6 +342,9 @@ export class SqliteCatalogService implements CatalogService {
       if (runtimeConfig) missing.push('runtime');
     } else {
       missing.push(...this.#runtimeRegistrationMissing(runtimeConfig.runtimeId));
+    }
+    if (runtimeConfig) {
+      missing.push(...this.#credentialReadinessMissing(runtimeConfig.credentialIds));
     }
 
     const skills: { name: string; path: string; packageHash: string }[] = [];
@@ -402,7 +413,7 @@ export class SqliteCatalogService implements CatalogService {
   }
 
   #runtimeRegistrationMissing(runtimeId: string): readonly string[] {
-    if (!this.#runtimeDescriptions) return [];
+    if (!this.#runtimeDescriptions) return ['runtime-unverified'];
     try {
       const descriptions = this.#runtimeDescriptions();
       if (descriptions.length === 0) return ['runtime-not-registered'];
@@ -410,8 +421,23 @@ export class SqliteCatalogService implements CatalogService {
         ? []
         : ['runtime-not-registered'];
     } catch {
-      return [];
+      return ['runtime-unverified'];
     }
+  }
+
+  #credentialReadinessMissing(credentialIds: readonly string[]): readonly string[] {
+    const missing: string[] = [];
+    for (const credentialId of credentialIds) {
+      const credential = this.#store.getCredential(credentialId);
+      if (!credential) {
+        missing.push(`credential:${credentialId}:missing`);
+      } else if (credential.status !== 'active') {
+        missing.push(`credential:${credentialId}:${credential.status}`);
+      } else if (credential.source === 'native_account') {
+        missing.push(`credential:${credentialId}:source-unavailable`);
+      }
+    }
+    return missing;
   }
 
   // ---- runtime configs ----
@@ -502,10 +528,19 @@ export class SqliteCatalogService implements CatalogService {
       '';
 
     let runtimeId = current?.runtimeId;
-    if (has(record, 'runtimeId')) runtimeId = readOptionalUuid(record, 'runtimeId');
-    const model = has(record, 'model') ? readModel(record.model, 'model') : current?.model;
+    if (has(record, 'runtimeId')) {
+      runtimeId =
+        record.runtimeId === null ? undefined : readUuid(record.runtimeId, 'runtimeId');
+    }
+    const model = has(record, 'model')
+      ? record.model === null
+        ? undefined
+        : readModel(record.model, 'model')
+      : current?.model;
     const thinking = has(record, 'thinking')
-      ? readThinking(record.thinking, 'thinking')
+      ? record.thinking === null
+        ? undefined
+        : readThinking(record.thinking, 'thinking')
       : current?.thinking;
 
     let credentialIds = current?.credentialIds ?? [];
@@ -524,7 +559,9 @@ export class SqliteCatalogService implements CatalogService {
     }
 
     const nativeDefaults = has(record, 'nativeDefaults')
-      ? readRuntimeDefaults(record.nativeDefaults, 'nativeDefaults')
+      ? record.nativeDefaults === null
+        ? undefined
+        : readRuntimeDefaults(record.nativeDefaults, 'nativeDefaults')
       : current?.nativeDefaults;
 
     return {
@@ -547,6 +584,7 @@ export class SqliteCatalogService implements CatalogService {
       missing.push(...this.#runtimeRegistrationMissing(config.runtimeId));
     }
     if ((config.model ?? config.nativeDefaults?.model) === undefined) missing.push('model');
+    missing.push(...this.#credentialReadinessMissing(config.credentialIds));
     return {
       runtimeConfigId: config.runtimeConfigId,
       name: config.name,
@@ -819,23 +857,33 @@ export class SqliteCatalogService implements CatalogService {
     const secret = record.secret === undefined ? undefined : readSecret(record.secret, 'secret');
     const credentialId = this.#idFactory();
     const ref: CredentialRef = { credentialId };
-    if (secret !== undefined) {
-      await this.#secretStore.putNew(ref, secret);
-    }
-    try {
-      return this.#credentialSummary(
-        this.#store.createCredential(credentialId, {
-          alias,
-          source,
-          status: secret === undefined ? 'pending' : 'active'
-        })
-      );
-    } catch (error) {
-      if (secret !== undefined) {
-        await this.#secretStore.deleteOwned(ref).catch(() => undefined);
+
+    return withCredentialLock(this.#database, credentialId, async () => {
+      // The generated reference is persisted before any vault write so a failed
+      // or uncertain write remains discoverable as pending/failed.
+      const pending = this.#store.createCredential(credentialId, {
+        alias,
+        source,
+        status: 'pending'
+      });
+      if (secret === undefined) return this.#credentialSummary(pending);
+
+      try {
+        await this.#secretStore.putNew(ref, secret);
+      } catch (error) {
+        const version = this.#persistCredentialFailure(pending, this.#errorCode(error));
+        throw this.#credentialVaultError(error, credentialId, version);
       }
-      throw error;
-    }
+
+      const result = this.#applyCredentialState(
+        credentialId,
+        pending.version,
+        { alias, source, status: 'active' },
+        pending.version,
+        true
+      );
+      return this.#credentialSummary(result);
+    });
   }
 
   async setCredentialSecret(
@@ -846,53 +894,168 @@ export class SqliteCatalogService implements CatalogService {
     const id = readUuid(credentialId, 'credentialId');
     const expected = readPositiveInt(expectedVersion, 'expectedVersion');
     const secret = readSecret(secretValue, 'secret');
-    const current = this.#store.getCredential(id);
-    if (!current) throw notFoundWithCode('credential_not_found', 'Credential', id);
-    if (current.version !== expected) {
-      throw conflict('Credential', id, expected, current.version);
-    }
-    await this.#secretStore.replaceOwned({ credentialId: id }, secret);
-    const result = this.#store.updateCredential(id, expected, {
-      alias: current.alias,
-      source: current.source,
-      status: 'active',
-      ...(current.replacesId === undefined ? {} : { replacesId: current.replacesId })
-    });
-    if (result.status !== 'updated') {
-      throw new CatalogModuleError(
-        'credential_write_unknown',
-        'The Keychain value changed but credential metadata could not be updated. Check the credential before retrying.',
-        'credential_metadata_conflict',
-        { credentialId: id }
+    const ref: CredentialRef = { credentialId: id };
+
+    return withCredentialLock(this.#database, id, async () => {
+      const current = this.#store.getCredential(id);
+      if (!current) throw notFoundWithCode('credential_not_found', 'Credential', id);
+      if (current.version !== expected) {
+        throw conflict('Credential', id, expected, current.version);
+      }
+
+      const pendingResult = this.#store.updateCredential(id, expected, {
+        alias: current.alias,
+        source: current.source,
+        status: 'pending',
+        ...(current.replacesId === undefined ? {} : { replacesId: current.replacesId })
+      });
+      if (pendingResult.status === 'conflict') {
+        throw conflict('Credential', id, expected, pendingResult.currentRevision);
+      }
+      if (pendingResult.status === 'not_found') {
+        throw notFoundWithCode('credential_not_found', 'Credential', id);
+      }
+      const pending = pendingResult.value;
+
+      try {
+        await this.#secretStore.replaceOwned(ref, secret);
+      } catch (error) {
+        const version = this.#persistCredentialFailure(pending, this.#errorCode(error));
+        throw this.#credentialVaultError(error, id, version);
+      }
+
+      const result = this.#applyCredentialState(
+        id,
+        pending.version,
+        {
+          alias: current.alias,
+          source: current.source,
+          status: 'active',
+          ...(current.replacesId === undefined ? {} : { replacesId: current.replacesId })
+        },
+        pending.version,
+        true
       );
-    }
-    return this.#credentialSummary(result.value);
+      return this.#credentialSummary(result);
+    });
   }
 
   async revokeCredential(credentialId: string, expectedVersion: number): Promise<CredentialSummary> {
     const id = readUuid(credentialId, 'credentialId');
     const expected = readPositiveInt(expectedVersion, 'expectedVersion');
-    const current = this.#store.getCredential(id);
-    if (!current) throw notFoundWithCode('credential_not_found', 'Credential', id);
-    if (current.version !== expected) {
-      throw conflict('Credential', id, expected, current.version);
-    }
-    await this.#secretStore.deleteOwned({ credentialId: id });
-    const result = this.#store.updateCredential(id, expected, {
-      alias: current.alias,
-      source: current.source,
-      status: 'revoked',
-      ...(current.replacesId === undefined ? {} : { replacesId: current.replacesId })
-    });
-    if (result.status !== 'updated') {
-      throw new CatalogModuleError(
-        'credential_write_unknown',
-        'The Keychain value was removed but metadata could not be updated. Check the credential before retrying.',
-        'credential_metadata_conflict',
-        { credentialId: id }
+    const ref: CredentialRef = { credentialId: id };
+
+    return withCredentialLock(this.#database, id, async () => {
+      const current = this.#store.getCredential(id);
+      if (!current) throw notFoundWithCode('credential_not_found', 'Credential', id);
+      if (current.version !== expected) {
+        throw conflict('Credential', id, expected, current.version);
+      }
+
+      const pendingResult = this.#store.updateCredential(id, expected, {
+        alias: current.alias,
+        source: current.source,
+        status: 'pending',
+        ...(current.replacesId === undefined ? {} : { replacesId: current.replacesId })
+      });
+      if (pendingResult.status === 'conflict') {
+        throw conflict('Credential', id, expected, pendingResult.currentRevision);
+      }
+      if (pendingResult.status === 'not_found') {
+        throw notFoundWithCode('credential_not_found', 'Credential', id);
+      }
+      const pending = pendingResult.value;
+
+      try {
+        await this.#secretStore.deleteOwned(ref);
+      } catch (error) {
+        const version = this.#persistCredentialFailure(pending, this.#errorCode(error));
+        throw this.#credentialVaultError(error, id, version);
+      }
+
+      const result = this.#applyCredentialState(
+        id,
+        pending.version,
+        {
+          alias: current.alias,
+          source: current.source,
+          status: 'revoked',
+          ...(current.replacesId === undefined ? {} : { replacesId: current.replacesId })
+        },
+        pending.version,
+        true
       );
+      return this.#credentialSummary(result);
+    });
+  }
+
+  #errorCode(error: unknown): string {
+    return error instanceof CatalogModuleError ? error.code : 'credential_store_unavailable';
+  }
+
+  #applyCredentialState(
+    credentialId: string,
+    expectedVersion: number,
+    fields: {
+      alias: string;
+      source: CredentialRecord['source'];
+      status: CredentialRecord['status'];
+      replacesId?: string;
+      failureCode?: string;
+    },
+    pendingVersion: number,
+    vaultChanged: boolean
+  ): CredentialRecord {
+    try {
+      const result = this.#store.updateCredential(credentialId, expectedVersion, fields);
+      if (result.status === 'updated') return result.value;
+      throw this.#credentialMetadataError(credentialId, pendingVersion, vaultChanged);
+    } catch (error) {
+      if (error instanceof CatalogModuleError) throw error;
+      throw this.#credentialMetadataError(credentialId, pendingVersion, vaultChanged);
     }
-    return this.#credentialSummary(result.value);
+  }
+
+  #persistCredentialFailure(current: CredentialRecord, failureCode: string): number {
+    try {
+      const result = this.#store.updateCredential(current.credentialId, current.version, {
+        alias: current.alias,
+        source: current.source,
+        status: 'failed',
+        failureCode,
+        ...(current.replacesId === undefined ? {} : { replacesId: current.replacesId })
+      });
+      return result.status === 'updated' ? result.value.version : current.version;
+    } catch {
+      return current.version;
+    }
+  }
+
+  #credentialVaultError(error: unknown, credentialId: string, version: number): CatalogModuleError {
+    const code = this.#errorCode(error);
+    return new CatalogModuleError(
+      code as CatalogModuleError['code'],
+      error instanceof CatalogModuleError
+        ? error.message
+        : 'The credential store operation failed. Check the credential status before retrying.',
+      error instanceof CatalogModuleError ? error.reasonCode : 'credential_vault_failure',
+      { credentialId, version, failureCode: code }
+    );
+  }
+
+  #credentialMetadataError(
+    credentialId: string,
+    version: number,
+    vaultChanged: boolean
+  ): CatalogModuleError {
+    return new CatalogModuleError(
+      'credential_write_unknown',
+      vaultChanged
+        ? 'The credential material may have changed but the final metadata revision was not persisted. The pending reference is not usable; check it before retrying.'
+        : 'The credential metadata could not be updated before the vault operation; the previous state remains.',
+      'credential_metadata_not_persisted',
+      { credentialId, version, metadataPersisted: true, vaultChanged }
+    );
   }
 
   #credentialSummary(credential: CredentialRecord): CredentialSummary {
@@ -912,16 +1075,18 @@ export class SqliteCatalogService implements CatalogService {
   async readSecret(context: CredentialReadContext, ref: CredentialRef): Promise<string> {
     const credentialId = readUuid(ref?.credentialId, 'credentialId');
     await this.#authorizer.authorize(context, { credentialId });
-    const credential = this.#store.getCredential(credentialId);
-    if (!credential) throw notFoundWithCode('credential_not_found', 'Credential', credentialId);
-    if (credential.status !== 'active') {
-      throw new CatalogModuleError(
-        'credential_unresolved',
-        'The credential is not active. Set its secret or create a new reference.',
-        'credential_not_active'
-      );
-    }
-    return this.#secretStore.read({ credentialId });
+    return withCredentialLock(this.#database, credentialId, async () => {
+      const credential = this.#store.getCredential(credentialId);
+      if (!credential) throw notFoundWithCode('credential_not_found', 'Credential', credentialId);
+      if (credential.status !== 'active') {
+        throw new CatalogModuleError(
+          'credential_unresolved',
+          'The credential is not active. Set its secret or create a new reference.',
+          'credential_not_active'
+        );
+      }
+      return this.#secretStore.read({ credentialId });
+    });
   }
 }
 

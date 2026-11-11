@@ -389,7 +389,7 @@ describe('catalog credentials', () => {
       credential.version,
       'sk-w03-rotated'
     );
-    expect(rotated.version).toBe(2);
+    expect(rotated.version).toBe(4);
     expect(JSON.stringify(rotated)).not.toContain('sk-w03-rotated');
     expect(store.values.get(credential.credentialId)).toBe('sk-w03-rotated');
     expect(store.replaceCount).toBe(1);
@@ -399,7 +399,7 @@ describe('catalog credentials', () => {
           'SELECT version FROM catalog_credential_revisions WHERE credential_id = ? ORDER BY version'
         )
         .all(credential.credentialId)
-    ).toEqual([{ version: 1 }, { version: 2 }]);
+    ).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }]);
 
     const revoked = await module.service.revokeCredential(credential.credentialId, rotated.version);
     expect(revoked.status).toBe('revoked');
@@ -451,7 +451,15 @@ describe('catalog credentials', () => {
     await expect(
       failingModule.service.createCredential({ alias: 'Locked', secret: 'sk-locked' })
     ).rejects.toMatchObject({ code: 'credential_store_locked' });
-    expect(await failingModule.service.listCredentials()).toHaveLength(0);
+    const failed = await failingModule.service.listCredentials();
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toMatchObject({ status: 'failed', failureCode: 'credential_store_locked' });
+    await expect(
+      failingModule.secrets.read(
+        { actor: 'local-owner', purpose: 'credential-check' },
+        { credentialId: failed[0]!.credentialId }
+      )
+    ).rejects.toMatchObject({ code: 'credential_unresolved' });
 
     await expect(
       failingModule.service.createCredential({ alias: 'Native', source: 'native_account' })

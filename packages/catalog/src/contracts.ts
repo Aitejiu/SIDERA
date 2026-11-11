@@ -50,9 +50,9 @@ export interface RoleDraft {
   readonly name?: string;
   readonly description?: string;
   readonly instructions?: string;
-  readonly runtimeConfigId?: Uuid;
-  readonly model?: ModelSelection;
-  readonly thinking?: ThinkingSelection;
+  readonly runtimeConfigId?: Uuid | null;
+  readonly model?: ModelSelection | null;
+  readonly thinking?: ThinkingSelection | null;
   readonly resources?: readonly ResourceRef[];
 }
 
@@ -81,11 +81,11 @@ export interface RuntimeConfigSummary {
 export interface RuntimeConfigDraft {
   readonly name?: string;
   readonly description?: string;
-  readonly runtimeId?: Uuid;
-  readonly model?: ModelSelection;
-  readonly thinking?: ThinkingSelection;
+  readonly runtimeId?: Uuid | null;
+  readonly model?: ModelSelection | null;
+  readonly thinking?: ThinkingSelection | null;
   readonly credentialIds?: readonly Uuid[];
-  readonly nativeDefaults?: RuntimeDefaults;
+  readonly nativeDefaults?: RuntimeDefaults | null;
 }
 
 export interface ResourceSummary {
