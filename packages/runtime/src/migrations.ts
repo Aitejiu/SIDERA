@@ -3,7 +3,7 @@ export interface ModuleMigration {
   readonly statements: readonly string[];
 }
 
-export const RUNTIME_SCHEMA_VERSION = 1;
+export const RUNTIME_SCHEMA_VERSION = 2;
 
 export const runtimeMigrations: readonly ModuleMigration[] = [
   {
@@ -64,6 +64,21 @@ export const runtimeMigrations: readonly ModuleMigration[] = [
         status TEXT NOT NULL,
         receipt_json TEXT,
         created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );`
+    ]
+  },
+  {
+    id: '0002-runtime-session-moves',
+    statements: [
+      `CREATE TABLE runtime_session_moves (
+        native_session_id TEXT PRIMARY KEY,
+        runtime_id TEXT NOT NULL,
+        scope_id TEXT NOT NULL,
+        from_directory TEXT NOT NULL,
+        target_directory TEXT NOT NULL,
+        state TEXT NOT NULL,
+        requested_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );`
     ]

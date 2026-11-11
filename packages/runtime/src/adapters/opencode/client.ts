@@ -3,7 +3,9 @@ import {
   OpenCodeProtocolError,
   parseAgentList,
   parseConfigEntries,
+  parseDefaultModelEnvelope,
   parseEventFrame,
+  parseIntegrationEnvelope,
   parseInterruptResponse,
   parseMcpList,
   parseMessagesEnvelope,
@@ -14,6 +16,7 @@ import {
   type NativeAgentInfo,
   type NativeConfigEntry,
   type NativeEvent,
+  type NativeIntegrationInfo,
   type NativeMcpServer,
   type NativeModelInfo,
   type NativeModelRef,
@@ -187,6 +190,25 @@ export class OpenCodeHttpClient {
       await this.#json('GET', '/api/model', undefined, {
         'location[directory]': directory
       })
+    );
+  }
+
+  async getDefaultModel(directory?: string): Promise<NativeModelInfo | null> {
+    return parseDefaultModelEnvelope(
+      await this.#json('GET', '/api/model/default', undefined, {
+        'location[directory]': directory
+      })
+    );
+  }
+
+  async getIntegration(integrationId: string, directory?: string): Promise<NativeIntegrationInfo> {
+    return parseIntegrationEnvelope(
+      await this.#json(
+        'GET',
+        `/api/integration/${encodeURIComponent(integrationId)}`,
+        undefined,
+        { 'location[directory]': directory }
+      )
     );
   }
 

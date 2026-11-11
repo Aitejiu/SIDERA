@@ -56,6 +56,17 @@ export interface RuntimeSessionRow {
   readonly updatedAt: string;
 }
 
+export interface RuntimePendingMoveRow {
+  readonly nativeSessionId: string;
+  readonly runtimeId: string;
+  readonly scopeId: string;
+  readonly fromDirectory: string;
+  readonly targetDirectory: string;
+  readonly state: 'pending' | 'rejected';
+  readonly requestedAt: string;
+  readonly updatedAt: string;
+}
+
 function record(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
@@ -290,5 +301,65 @@ export class RuntimeStore {
     this.#db
       .prepare('UPDATE runtime_sessions SET directory = ?, updated_at = ? WHERE native_session_id = ?')
       .run(directory, new Date().toISOString(), nativeSessionId);
+  }
+
+  setPendingMove(move: RuntimePendingMoveRow): void {
+    this.#db
+      .prepare(
+        `INSERT INTO runtime_session_moves
+         (native_session_id, runtime_id, scope_id, from_directory, target_directory, state,
+          requested_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(native_session_id) DO UPDATE SET
+           runtime_id = excluded.runtime_id,
+           scope_id = excluded.scope_id,
+           from_directory = excluded.from_directory,
+           target_directory = excluded.target_directory,
+           state = excluded.state,
+           requested_at = excluded.requested_at,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        move.nativeSessionId,
+        move.runtimeId,
+        move.scopeId,
+        move.fromDirectory,
+        move.targetDirectory,
+        move.state,
+        move.requestedAt,
+        move.updatedAt
+      );
+  }
+
+  getPendingMove(nativeSessionId: string): RuntimePendingMoveRow | undefined {
+    const row = this.#db
+      .prepare('SELECT * FROM runtime_session_moves WHERE native_session_id = ?')
+      .get(nativeSessionId);
+    if (!row) return undefined;
+    const value = record(row);
+    return {
+      nativeSessionId: string(value.native_session_id),
+      runtimeId: string(value.runtime_id),
+      scopeId: string(value.scope_id),
+      fromDirectory: string(value.from_directory),
+      targetDirectory: string(value.target_directory),
+      state: value.state === 'rejected' ? 'rejected' : 'pending',
+      requestedAt: string(value.requested_at),
+      updatedAt: string(value.updated_at)
+    };
+  }
+
+  updatePendingMoveState(nativeSessionId: string, state: 'pending' | 'rejected'): void {
+    this.#db
+      .prepare(
+        'UPDATE runtime_session_moves SET state = ?, updated_at = ? WHERE native_session_id = ?'
+      )
+      .run(state, new Date().toISOString(), nativeSessionId);
+  }
+
+  clearPendingMove(nativeSessionId: string): void {
+    this.#db
+      .prepare('DELETE FROM runtime_session_moves WHERE native_session_id = ?')
+      .run(nativeSessionId);
   }
 }

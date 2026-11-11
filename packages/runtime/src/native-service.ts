@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 
 import type {
+  NativeSessionRef,
   RuntimeAuthorizer,
   RuntimeNativeSession,
   RuntimeNativeSessionService,
@@ -11,14 +12,27 @@ import type {
   RuntimeSecretReader
 } from './contracts.js';
 import { RuntimeModuleError } from './errors.js';
-import { OpenCodeHttpClient, type FetchLike } from './adapters/opencode/client.js';
-import type { NativeModelInfo, NativeSessionInfo } from './adapters/opencode/protocol.js';
-import type { ManagedProcess } from './process.js';
+import {
+  OpenCodeApiError,
+  OpenCodeHttpClient,
+  type FetchLike
+} from './adapters/opencode/client.js';
+import { OpenCodeProtocolError } from './adapters/opencode/protocol.js';
+import type {
+  NativeAgentInfo,
+  NativeConfigEntry,
+  NativeIntegrationInfo,
+  NativeModelInfo,
+  NativeModelRef,
+  NativeSessionInfo
+} from './adapters/opencode/protocol.js';
+import type { ManagedProcess, ManagedProcessLease } from './process.js';
 import { OpenCodeProcessManager, type RuntimeProcessSpawner } from './process.js';
-import { RuntimeStore } from './store.js';
+import { RuntimeStore, type RuntimeSessionRow } from './store.js';
 
 const SECRET_ENV_NAME = 'WORKBENCH_OPENCODE_MODEL_KEY';
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const AUXILIARY_AGENT_IDS = ['title', 'summary', 'compaction'] as const;
 
 function assertUuid(value: string, field: string): void {
   if (!UUID_PATTERN.test(value)) {
@@ -66,12 +80,57 @@ function hash(value: unknown): string {
   return createHash('sha256').update(canonical(value)).digest('hex');
 }
 
+function delay(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
 export function providerAliasFor(snapshotHash: string): string {
   return `owned-${snapshotHash.slice(0, 12)}`;
 }
 
 export function agentIdFor(scopeId: string): string {
   return `owned-${scopeId.slice(0, 8)}`;
+}
+
+/** Internal retry signal for a cold location that has not materialized yet. */
+class MetadataNotReady extends Error {
+  readonly reasonCode: string;
+
+  constructor(reasonCode: string) {
+    super(reasonCode);
+    this.name = 'MetadataNotReady';
+    this.reasonCode = reasonCode;
+  }
+}
+
+interface MetadataExpectation {
+  readonly alias: string;
+  readonly canonicalProviderId: string;
+  readonly modelId: string;
+  readonly variant: string | undefined;
+  readonly agentId: string;
+  readonly system: string;
+  readonly directory: string;
+}
+
+interface SessionExpectation {
+  readonly nativeSessionId: string;
+  readonly runtimeId: string;
+  readonly scopeId: string;
+  readonly snapshotHash: string;
+  readonly preparationId: string;
+  readonly directory: string;
+  readonly model: { readonly modelId: string; readonly variant?: string };
+  readonly agentId: string;
+  readonly title: string;
 }
 
 export interface NativeServiceOptions {
@@ -84,6 +143,10 @@ export interface NativeServiceOptions {
   readonly now?: () => string;
   readonly idFactory?: () => string;
   readonly fetchImpl?: FetchLike;
+  readonly metadataTimeoutMs?: number;
+  readonly metadataPollIntervalMs?: number;
+  readonly moveConfirmTimeoutMs?: number;
+  readonly moveConfirmIntervalMs?: number;
 }
 
 export class RuntimeNativeService implements RuntimeNativeSessionService {
@@ -96,6 +159,11 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
   readonly #now: () => string;
   readonly #idFactory: () => string;
   readonly #fetchImpl: FetchLike | undefined;
+  readonly #metadataTimeoutMs: number;
+  readonly #metadataPollIntervalMs: number;
+  readonly #moveConfirmTimeoutMs: number;
+  readonly #moveConfirmIntervalMs: number;
+  #disposePromise: Promise<void> | undefined;
 
   constructor(options: NativeServiceOptions) {
     this.#store = options.store;
@@ -107,6 +175,10 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     this.#now = options.now ?? (() => new Date().toISOString());
     this.#idFactory = options.idFactory ?? randomUUID;
     this.#fetchImpl = options.fetchImpl;
+    this.#metadataTimeoutMs = options.metadataTimeoutMs ?? 10_000;
+    this.#metadataPollIntervalMs = Math.max(1, options.metadataPollIntervalMs ?? 100);
+    this.#moveConfirmTimeoutMs = options.moveConfirmTimeoutMs ?? 10_000;
+    this.#moveConfirmIntervalMs = Math.max(1, options.moveConfirmIntervalMs ?? 100);
   }
 
   async prepare(request: RuntimePreparationRequest): Promise<RuntimePreparation> {
@@ -181,6 +253,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     });
     const alias = providerAliasFor(snapshotHash);
     const agentId = agentIdFor(request.scopeId);
+    const system = request.settings.instructions.join('\n');
     const root = path.join(this.#dataRoot, 'runtime', this.#runtimeId);
     const configDir = path.join(root, 'scopes', request.scopeId, snapshotHash, 'config');
     const stateDir = path.join(root, 'scopes', request.scopeId, snapshotHash, 'state');
@@ -209,7 +282,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       agents: {
         [agentId]: {
           mode: 'primary',
-          system: request.settings.instructions.join('\n'),
+          system,
           model: {
             providerID: alias,
             model: model.modelId,
@@ -226,7 +299,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     };
     writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
 
-    const process = await this.#processManager.prepare({
+    const lease = await this.#processManager.acquire({
       scopeId: request.scopeId,
       snapshotHash,
       configDir,
@@ -236,18 +309,34 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       secretEnv: { [SECRET_ENV_NAME]: secret.value }
     });
     try {
-      await this.#verifyMetadata(
-        process,
+      await this.#verifyMetadata(lease.process, {
         alias,
-        model.modelId,
-        finalVariant,
+        canonicalProviderId: model.providerId,
+        modelId: model.modelId,
+        variant: finalVariant,
         agentId,
-        workspaceDirectory
-      );
+        system,
+        directory: workspaceDirectory
+      });
+      if (this.#processManager.isClosing()) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'Native preparation was cancelled because the runtime is closing.',
+          'manager_closing'
+        );
+      }
+      if (!this.#processManager.getManaged(lease.process.processId)) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The owned native process exited before preparation became ready.',
+          'process_not_available'
+        );
+      }
     } catch (error) {
-      await this.#processManager.closeProcess(process.processId).catch(() => undefined);
+      await this.#releaseFailedLease(lease);
       throw error;
     }
+
     const preparationId = this.#idFactory();
     const createdAt = this.#now();
     const preparation: RuntimePreparation = {
@@ -260,52 +349,95 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       workspaceDirectory,
       status: 'ready'
     };
-    this.#store.addPreparation({
-      preparationId,
-      runtimeId: this.#runtimeId,
-      scopeId: request.scopeId,
-      snapshotHash,
-      processId: process.processId,
-      agentId,
-      model: preparation.model,
-      workspaceDirectory,
-      configPath,
-      createdAt
-    });
+    try {
+      this.#store.addPreparation({
+        preparationId,
+        runtimeId: this.#runtimeId,
+        scopeId: request.scopeId,
+        snapshotHash,
+        processId: lease.process.processId,
+        agentId,
+        model: preparation.model,
+        workspaceDirectory,
+        configPath,
+        createdAt
+      });
+    } catch {
+      await this.#releaseFailedLease(lease);
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The owned native preparation state could not be stored.',
+        'preparation_state_store_failed'
+      );
+    }
     return preparation;
   }
 
-  async #verifyMetadata(
-    process: ManagedProcess,
-    alias: string,
-    modelId: string,
-    variant: string | undefined,
-    agentId: string,
-    directory: string
-  ): Promise<void> {
-    const client = new OpenCodeHttpClient({
-      baseUrl: `http://127.0.0.1:${process.port}`,
-      password: process.password,
-      timeoutMs: 5_000,
-      ...(this.#fetchImpl === undefined ? {} : { fetchImpl: this.#fetchImpl })
-    });
-    let models: readonly NativeModelInfo[];
+  async #releaseFailedLease(lease: ManagedProcessLease): Promise<void> {
     try {
-      models = await client.listModels(directory);
-    } catch (error) {
-      throw this.#metadataError(error);
-    }
-    const model = models.find((candidate) => candidate.providerID === alias && candidate.id === modelId);
-    if (!model || model.status !== 'active' || model.enabled !== true) {
+      await lease.release();
+    } catch {
       throw new RuntimeModuleError(
         'runtime_unavailable',
-        'The owned provider/model did not appear active at the target location.',
-        'preparation_model_mismatch'
+        'The failed preparation could not confirm that its owned native process was released.',
+        'preparation_release_unknown'
       );
     }
-    if (variant !== undefined) {
-      const variantInfo = model.variants.find((item) => item.id === variant);
-      if (!variantInfo || variantInfo.settings?.reasoningEffort !== variant) {
+  }
+
+  async #verifyMetadata(process: ManagedProcess, expected: MetadataExpectation): Promise<void> {
+    const deadline = Date.now() + this.#metadataTimeoutMs;
+    let lastReason = 'preparation_metadata_unconfirmed';
+    for (;;) {
+      if (!this.#processManager.getManaged(process.processId)) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The owned native process exited during metadata verification.',
+          'process_not_available'
+        );
+      }
+      try {
+        await this.#verifyMetadataOnce(process, expected);
+        return;
+      } catch (error) {
+        if (!(error instanceof MetadataNotReady)) throw error;
+        lastReason = error.reasonCode;
+      }
+      if (Date.now() >= deadline) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The owned native metadata did not become confirmable before the deadline.',
+          lastReason
+        );
+      }
+      await delay(this.#metadataPollIntervalMs);
+    }
+  }
+
+  async #verifyMetadataOnce(process: ManagedProcess, expected: MetadataExpectation): Promise<void> {
+    const client = this.#client(process);
+    const directory = expected.directory;
+
+    const models = await this.#metadataRequest(
+      () => client.listModels(directory),
+      'preparation_model_catalog_unavailable'
+    );
+    const model = models.find(
+      (candidate) => candidate.providerID === expected.alias && candidate.id === expected.modelId
+    );
+    if (!model) {
+      throw new MetadataNotReady('preparation_model_missing');
+    }
+    if (model.status !== 'active' || model.enabled !== true) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The owned provider/model did not appear active and enabled at the target location.',
+        'preparation_model_unavailable'
+      );
+    }
+    if (expected.variant !== undefined) {
+      const variantInfo = model.variants.find((item) => item.id === expected.variant);
+      if (!variantInfo || variantInfo.settings?.reasoningEffort !== expected.variant) {
         throw new RuntimeModuleError(
           'runtime_unavailable',
           'The requested model variant was not present with the expected reasoning setting.',
@@ -313,24 +445,343 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         );
       }
     }
-    const agents = await client.listAgents(directory);
-    if (!agents.some((agent) => agent.id === agentId)) {
+    const unexpectedModels = models.filter(
+      (candidate) =>
+        candidate.enabled === true &&
+        !(candidate.providerID === expected.alias && candidate.id === expected.modelId)
+    );
+    if (unexpectedModels.length > 0) {
       throw new RuntimeModuleError(
         'runtime_unavailable',
-        'The owned agent did not appear in the prepared location.',
-        'preparation_agent_mismatch'
+        'The target location exposes another enabled model outside the owned provider/model.',
+        'preparation_unexpected_model'
+      );
+    }
+
+    const defaultModel = await this.#metadataRequest(
+      () => client.getDefaultModel(directory),
+      'preparation_default_model_unavailable'
+    );
+    if (defaultModel === null) {
+      throw new MetadataNotReady('preparation_default_model_missing');
+    }
+    if (defaultModel.providerID !== expected.alias || defaultModel.id !== expected.modelId) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The effective default model does not match the owned route.',
+        'preparation_default_model_mismatch'
+      );
+    }
+
+    const agents = await this.#metadataRequest(
+      () => client.listAgents(directory),
+      'preparation_agents_unavailable'
+    );
+    const ownedAgent = agents.find((agent) => agent.id === expected.agentId);
+    if (!ownedAgent) {
+      throw new MetadataNotReady('preparation_agent_missing');
+    }
+    this.#verifyAgent(ownedAgent, expected, true);
+    for (const auxiliaryId of AUXILIARY_AGENT_IDS) {
+      const auxiliary = agents.find((agent) => agent.id === auxiliaryId);
+      if (auxiliary?.model !== undefined) this.#verifyAgent(auxiliary, expected, false);
+    }
+
+    const config = await this.#metadataRequest(
+      () => client.listConfig(directory),
+      'preparation_config_unavailable'
+    );
+    this.#verifyConfig(config, expected);
+
+    const integration = await this.#metadataRequest(
+      () => client.getIntegration(expected.alias, directory),
+      'preparation_integration_unavailable'
+    );
+    this.#verifyIntegration(integration, expected);
+  }
+
+  async #metadataRequest<T>(request: () => Promise<T>, reasonCode: string): Promise<T> {
+    try {
+      return await request();
+    } catch (error) {
+      if (error instanceof OpenCodeApiError) {
+        if (error.status === 401) {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            'The native server rejected the owned credentials.',
+            'preparation_native_auth_failed'
+          );
+        }
+        throw new MetadataNotReady(`${reasonCode}_http_${error.status}`);
+      }
+      if (error instanceof OpenCodeProtocolError) {
+        throw new MetadataNotReady(`${reasonCode}_protocol_invalid`);
+      }
+      throw new MetadataNotReady(reasonCode);
+    }
+  }
+
+  #verifyAgent(agent: NativeAgentInfo, expected: MetadataExpectation, ownedPrimary: boolean): void {
+    if (ownedPrimary) {
+      if (agent.mode !== 'primary') {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The owned agent is not a primary agent at the target location.',
+          'preparation_agent_mode_mismatch'
+        );
+      }
+      if (agent.hidden === true) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The owned agent is hidden at the target location.',
+          'preparation_agent_hidden'
+        );
+      }
+      if (agent.system !== expected.system) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The owned agent did not receive the current role instructions.',
+          'preparation_agent_system_mismatch'
+        );
+      }
+    }
+    // Auxiliary agents may be hidden/subagent; only their explicit route must match.
+    if (agent.model !== undefined && !this.#routeMatches(agent.model, expected)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'An owned agent explicit model does not match the selected route.',
+        'preparation_agent_model_mismatch'
       );
     }
   }
 
-  #metadataError(error: unknown): RuntimeModuleError {
-    return new RuntimeModuleError(
-      'runtime_unavailable',
-      `Native metadata verification failed: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-      'preparation_metadata_failed'
+  #routeMatches(model: NativeModelRef, expected: MetadataExpectation): boolean {
+    return (
+      model.providerID === expected.alias &&
+      model.id === expected.modelId &&
+      model.variant === expected.variant
     );
+  }
+
+  #verifyConfig(entries: readonly NativeConfigEntry[], expected: MetadataExpectation): void {
+    let rootModel: unknown;
+    let rootModelFound = false;
+    let defaultAgent: string | undefined;
+    let provider: Record<string, unknown> | undefined;
+    let policies: readonly unknown[] | undefined;
+    let agentConfig: Record<string, unknown> | undefined;
+    let agentConfigFound = false;
+
+    for (const document of entries) {
+      if (document.type !== 'document' || !isRecord(document.info)) continue;
+      const info = document.info;
+      if ('model' in info) {
+        // Configuration documents are returned lowest to highest priority.
+        rootModel = info.model;
+        rootModelFound = true;
+      }
+      if (typeof info.default_agent === 'string') defaultAgent = info.default_agent;
+      const providers = isRecord(info.providers) ? info.providers : undefined;
+      const ownedProvider = providers?.[expected.alias];
+      if (isRecord(ownedProvider)) provider = ownedProvider;
+      if (Array.isArray(info.policies)) {
+        // Reject widening even in a lower-priority document. The effective
+        // (last) policy list is validated again below.
+        this.#verifyPolicies(info.policies, expected.alias, false);
+        policies = info.policies;
+      }
+      const agents = isRecord(info.agents) ? info.agents : undefined;
+      const ownedAgentConfig = agents?.[expected.agentId];
+      if (isRecord(ownedAgentConfig)) {
+        agentConfigFound = true;
+        // The latest document that defines this agent owns its projection;
+        // lower-priority old system/model/disabled values must not leak in.
+        agentConfig = ownedAgentConfig;
+      }
+    }
+
+    if (!rootModelFound) throw new MetadataNotReady('preparation_config_model_missing');
+    if (!this.#rootModelMatches(rootModel, expected)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The effective configuration root model does not match the owned route.',
+        'preparation_config_model_mismatch'
+      );
+    }
+    if (defaultAgent === undefined) throw new MetadataNotReady('preparation_config_agent_missing');
+    if (defaultAgent !== expected.agentId) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The effective default agent does not match the owned agent.',
+        'preparation_config_agent_mismatch'
+      );
+    }
+    if (provider === undefined) throw new MetadataNotReady('preparation_config_provider_missing');
+    if (provider.canonical !== expected.canonicalProviderId) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The owned provider canonical id does not match the selected provider.',
+        'preparation_config_provider_mismatch'
+      );
+    }
+    if (!Array.isArray(provider.env) || !provider.env.includes(SECRET_ENV_NAME)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The owned provider does not deliver the dedicated model key variable.',
+        'preparation_config_env_mismatch'
+      );
+    }
+    const providerModels = provider.models;
+    const providerModel = isRecord(providerModels) ? providerModels[expected.modelId] : undefined;
+    if (!isRecord(providerModel)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The owned provider does not expose the selected model.',
+        'preparation_config_model_mismatch'
+      );
+    }
+    if (providerModel.disabled === true) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The owned provider model is disabled in the effective configuration.',
+        'preparation_config_model_unavailable'
+      );
+    }
+
+    if (policies === undefined) throw new MetadataNotReady('preparation_config_policy_missing');
+    this.#verifyPolicies(policies, expected.alias, true);
+
+    if (!agentConfigFound || agentConfig === undefined) {
+      throw new MetadataNotReady('preparation_config_agent_definition_missing');
+    }
+    if (agentConfig.disabled === true) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The owned agent is disabled in the effective configuration.',
+        'preparation_config_agent_disabled'
+      );
+    }
+    if (agentConfig.mode !== 'primary') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The owned agent configuration is not primary.',
+        'preparation_config_agent_mode_mismatch'
+      );
+    }
+    if (agentConfig.system !== expected.system) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The owned agent configuration does not carry the current role instructions.',
+        'preparation_config_agent_system_mismatch'
+      );
+    }
+    if (agentConfig.model === undefined || !this.#rootModelMatches(agentConfig.model, expected)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The owned agent configuration model does not match the owned route.',
+        'preparation_config_agent_model_mismatch'
+      );
+    }
+  }
+
+  #rootModelMatches(value: unknown, expected: MetadataExpectation): boolean {
+    if (typeof value === 'string') {
+      const [route, variant] = value.split('#');
+      const [providerId, modelId] = (route ?? '').split('/');
+      return (
+        providerId === expected.alias &&
+        modelId === expected.modelId &&
+        (expected.variant === undefined ? variant === undefined : variant === expected.variant)
+      );
+    }
+    if (!isRecord(value)) return false;
+    return (
+      value.providerID === expected.alias &&
+      value.model === expected.modelId &&
+      value.variant === expected.variant
+    );
+  }
+
+  #verifyPolicies(
+    policies: readonly unknown[],
+    alias: string,
+    requireDenials: boolean
+  ): void {
+    let providerDenyAll = false;
+    let providerAllowOwned = false;
+    let skillDenyAll = false;
+    let mcpDenyAll = false;
+    let widened = false;
+    for (const item of policies) {
+      if (!isRecord(item) || typeof item.action !== 'string' || typeof item.resource !== 'string') {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The effective configuration contains an unreadable policy entry.',
+          'preparation_config_policy_mismatch'
+        );
+      }
+      const effect = item.effect;
+      if (item.action === 'provider.use') {
+        if (effect === 'deny' && item.resource === '*') providerDenyAll = true;
+        if (effect === 'allow' && item.resource === alias) providerAllowOwned = true;
+        if (effect === 'allow' && item.resource !== alias) widened = true;
+      }
+      if (item.action === 'skill.use') {
+        if (effect === 'deny' && item.resource === '*') skillDenyAll = true;
+        if (effect === 'allow') widened = true;
+      }
+      if (item.action === 'mcp.use') {
+        if (effect === 'deny' && item.resource === '*') mcpDenyAll = true;
+        if (effect === 'allow') widened = true;
+      }
+    }
+    if (
+      widened ||
+      (requireDenials && (!providerDenyAll || !providerAllowOwned || !skillDenyAll || !mcpDenyAll))
+    ) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The effective configuration policies do not contain the expected owned-only denials.',
+        'preparation_config_policy_mismatch'
+      );
+    }
+  }
+
+  #verifyIntegration(integration: NativeIntegrationInfo, expected: MetadataExpectation): void {
+    if (integration.id !== expected.alias) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The owned integration id does not match the selected alias.',
+        'preparation_integration_mismatch'
+      );
+    }
+    const envMethod = integration.methods.some(
+      (method) => method.type === 'env' && method.names?.includes(SECRET_ENV_NAME) === true
+    );
+    if (!envMethod) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The owned integration does not expose the dedicated environment method.',
+        'preparation_integration_method_mismatch'
+      );
+    }
+    const envConnection = integration.connections.find(
+      (connection) => connection.type === 'env' && connection.name === SECRET_ENV_NAME
+    );
+    if (!envConnection) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The owned integration does not bind the dedicated environment variable.',
+        'preparation_integration_connection_mismatch'
+      );
+    }
+    if (envConnection.status?.status === 'needs_auth') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The owned integration reporting source still needs authentication.',
+        'preparation_integration_needs_auth'
+      );
+    }
   }
 
   async createSession(input: {
@@ -365,7 +816,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     const title = input.title ?? `workbench-${preparation.scopeId.slice(0, 8)}`;
     const createdAt = this.#now();
     const model = preparation.model;
-    this.#store.addSession({
+    const row: RuntimeSessionRow = {
       nativeSessionId,
       runtimeId: this.#runtimeId,
       scopeId: preparation.scopeId,
@@ -378,7 +829,8 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       state: 'provisioning',
       createdAt,
       updatedAt: createdAt
-    });
+    };
+    this.#store.addSession(row);
 
     const client = this.#client(process);
     try {
@@ -399,35 +851,66 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
           preparationId: preparation.preparationId
         }
       });
-    } catch (error) {
+    } catch {
+      const recovered = await this.#tryConfirmSession(row, client);
+      if (recovered) return recovered;
       this.#store.updateSessionState(nativeSessionId, 'unverified');
       throw new RuntimeModuleError(
         'runtime_unavailable',
-        `Native Session create failed for owned id '${nativeSessionId}': ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-        'session_create_unknown'
+        `Native Session create outcome is unconfirmed for owned id '${nativeSessionId}'.`,
+        'session_create_unconfirmed',
+        { runtimeId: this.#runtimeId, sessionId: nativeSessionId }
       );
     }
 
-    try {
-      const readBack = await client.getSession(nativeSessionId);
-      this.#assertSession(preparation, readBack, nativeSessionId, title);
-      this.#store.updateSessionState(nativeSessionId, 'ready');
-    } catch (error) {
-      this.#store.updateSessionState(nativeSessionId, 'unverified');
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        `Native Session '${nativeSessionId}' did not read back the owned identity: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-        'session_readback_mismatch'
-      );
-    }
-    return this.#publicSession(nativeSessionId)!;
+    const confirmed = await this.#tryConfirmSession(row, client);
+    if (confirmed) return confirmed;
+    this.#store.updateSessionState(nativeSessionId, 'unverified');
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      `Native Session '${nativeSessionId}' did not read back the owned identity. Query the same id to reconcile it.`,
+      'session_readback_unconfirmed',
+      { runtimeId: this.#runtimeId, sessionId: nativeSessionId }
+    );
   }
 
-  async getSession(nativeSessionId: string): Promise<RuntimeNativeSession> {
+  async #tryConfirmSession(
+    row: RuntimeSessionRow,
+    client: OpenCodeHttpClient
+  ): Promise<RuntimeNativeSession | undefined> {
+    let native: NativeSessionInfo;
+    try {
+      native = await client.getSession(row.nativeSessionId);
+    } catch {
+      return undefined;
+    }
+    if (!this.#sessionIdentityMatches(row, native)) return undefined;
+    if (native.location.directory !== row.directory) return undefined;
+    this.#store.updateSessionState(row.nativeSessionId, 'ready');
+    return this.#publicSession(row.nativeSessionId);
+  }
+
+  async getSession(reference: string | NativeSessionRef): Promise<RuntimeNativeSession> {
+    return this.#readOwnedSession(this.#sessionId(reference));
+  }
+
+  async reconcileSession(reference: string | NativeSessionRef): Promise<RuntimeNativeSession> {
+    return this.#readOwnedSession(this.#sessionId(reference));
+  }
+
+  #sessionId(reference: string | NativeSessionRef): string {
+    if (typeof reference === 'string') return reference;
+    if (reference.runtimeId !== this.#runtimeId) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native Session reference belongs to a different runtime installation.',
+        'session_runtime_mismatch'
+      );
+    }
+    return reference.sessionId;
+  }
+
+  async #readOwnedSession(nativeSessionId: string): Promise<RuntimeNativeSession> {
     const row = this.#store.getSession(nativeSessionId);
     if (!row) {
       throw new RuntimeModuleError(
@@ -436,19 +919,22 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         'session_not_found'
       );
     }
-    if (row.state !== 'ready') {
+    if (row.state !== 'ready' && row.state !== 'unverified') {
       throw new RuntimeModuleError(
         'runtime_unavailable',
-        'The owned native Session is not confirmed ready.',
+        'The owned native Session is not ready for confirmation.',
         'session_not_ready'
       );
     }
+    const storedMove = this.#store.getPendingMove(row.nativeSessionId);
+    const pendingMove = storedMove?.state === 'pending' ? storedMove : undefined;
     this.#authorizer.authorize('session.get', {
       actor: 'local-owner',
       scopeId: row.scopeId,
       runtimeId: row.runtimeId,
-      nativeSessionId: nativeSessionId,
-      workspaceDirectory: row.directory
+      nativeSessionId: row.nativeSessionId,
+      workspaceDirectory: row.directory,
+      ...(pendingMove === undefined ? {} : { targetDirectory: pendingMove.targetDirectory })
     });
     const preparation = this.#store.getPreparation(row.preparationId);
     const process = preparation && this.#processManager.getManaged(preparation.processId);
@@ -460,9 +946,47 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       );
     }
     const client = this.#client(process);
-    const native = await client.getSession(nativeSessionId);
-    this.#assertSession(preparation, native, nativeSessionId, row.title);
-    return this.#publicSession(nativeSessionId)!;
+    let native: NativeSessionInfo;
+    try {
+      native = await client.getSession(row.nativeSessionId);
+    } catch (error) {
+      const notFound = error instanceof OpenCodeApiError && error.status === 404;
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `The owned native Session '${row.nativeSessionId}' could not be confirmed.`,
+        notFound ? 'session_reconcile_not_found' : 'session_reconcile_failed',
+        { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+      );
+    }
+    if (!this.#sessionIdentityMatches(row, native)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `The owned native Session '${row.nativeSessionId}' did not match its recorded identity.`,
+        'session_identity_mismatch',
+        { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+      );
+    }
+    if (pendingMove !== undefined) {
+      if (native.location.directory !== pendingMove.targetDirectory) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          `Move for native Session '${row.nativeSessionId}' is still awaiting its target location.`,
+          'session_move_unconfirmed',
+          { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+        );
+      }
+      this.#store.updateSessionDirectory(row.nativeSessionId, pendingMove.targetDirectory);
+      this.#store.clearPendingMove(row.nativeSessionId);
+    } else if (native.location.directory !== row.directory) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `The owned native Session '${row.nativeSessionId}' did not match its recorded location.`,
+        'session_identity_mismatch',
+        { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+      );
+    }
+    if (row.state !== 'ready') this.#store.updateSessionState(row.nativeSessionId, 'ready');
+    return this.#publicSession(row.nativeSessionId);
   }
 
   async moveSession(nativeSessionId: string, directory: string): Promise<RuntimeNativeSession> {
@@ -482,12 +1006,33 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         'session_not_ready'
       );
     }
+    const storedMove = this.#store.getPendingMove(row.nativeSessionId);
+    const pendingMove = storedMove?.state === 'pending' ? storedMove : undefined;
+
+    if (pendingMove !== undefined && target !== pendingMove.targetDirectory) {
+      this.#authorizer.authorize('session.move', {
+        actor: 'local-owner',
+        scopeId: row.scopeId,
+        runtimeId: row.runtimeId,
+        nativeSessionId: row.nativeSessionId,
+        workspaceDirectory: target,
+        targetDirectory: pendingMove.targetDirectory
+      });
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Native Session '${row.nativeSessionId}' already has an unconfirmed move to another target.`,
+        'session_move_pending_conflict',
+        { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+      );
+    }
+
     this.#authorizer.authorize('session.move', {
       actor: 'local-owner',
       scopeId: row.scopeId,
       runtimeId: row.runtimeId,
-      nativeSessionId: nativeSessionId,
-      workspaceDirectory: target
+      nativeSessionId: row.nativeSessionId,
+      workspaceDirectory: target,
+      targetDirectory: pendingMove?.targetDirectory ?? target
     });
     const preparation = this.#store.getPreparation(row.preparationId);
     const process = preparation && this.#processManager.getManaged(preparation.processId);
@@ -499,23 +1044,134 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       );
     }
     const client = this.#client(process);
-    await client.moveSession(nativeSessionId, target);
-    const deadline = Date.now() + 10_000;
-    for (;;) {
-      const native = await client.getSession(nativeSessionId);
-      if (native.location.directory === target) {
-        this.#store.updateSessionDirectory(nativeSessionId, target);
-        return this.#publicSession(nativeSessionId)!;
-      }
-      if (Date.now() > deadline) {
+
+    if (pendingMove !== undefined) {
+      // Never post another move while one is unconfirmed. Only read the
+      // original owned id and wait for its target location.
+      return this.#confirmMoveTarget(row, client, target, 'unconfirmed');
+    }
+
+    let before: NativeSessionInfo;
+    try {
+      before = await client.getSession(row.nativeSessionId);
+    } catch {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Move for native Session '${row.nativeSessionId}' was not attempted because its identity could not be read.`,
+        'session_move_precheck_failed',
+        { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+      );
+    }
+    if (!this.#sessionIdentityMatches(row, before)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Move for native Session '${row.nativeSessionId}' was rejected because its identity did not match.`,
+        'session_move_identity_mismatch',
+        { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+      );
+    }
+    if (before.location.directory === target) {
+      this.#store.updateSessionDirectory(row.nativeSessionId, target);
+      this.#store.clearPendingMove(row.nativeSessionId);
+      return this.#publicSession(row.nativeSessionId);
+    }
+    if (before.location.directory !== row.directory) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Move for native Session '${row.nativeSessionId}' found an unexpected recorded location.`,
+        'session_move_location_mismatch',
+        { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+      );
+    }
+
+    const now = this.#now();
+    this.#store.setPendingMove({
+      nativeSessionId: row.nativeSessionId,
+      runtimeId: row.runtimeId,
+      scopeId: row.scopeId,
+      fromDirectory: row.directory,
+      targetDirectory: target,
+      state: 'pending',
+      requestedAt: now,
+      updatedAt: now
+    });
+
+    try {
+      await client.moveSession(row.nativeSessionId, target);
+    } catch (error) {
+      if (error instanceof OpenCodeApiError && error.status >= 400 && error.status < 500) {
+        this.#store.updatePendingMoveState(row.nativeSessionId, 'rejected');
         throw new RuntimeModuleError(
           'runtime_unavailable',
-          `Move for native Session '${nativeSessionId}' was accepted but the target location was not confirmed.`,
-          'session_move_unconfirmed'
+          `Move for native Session '${row.nativeSessionId}' was rejected. The recorded directory was kept.`,
+          'session_move_rejected',
+          { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
         );
       }
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      // The request may have been accepted before its response was lost. The
+      // persisted pending move ensures a retry only reads the original id.
+      return this.#confirmMoveTarget(row, client, target, 'unconfirmed');
     }
+
+    return this.#confirmMoveTarget(row, client, target, 'accepted');
+  }
+
+  async #confirmMoveTarget(
+    row: SessionExpectation,
+    client: OpenCodeHttpClient,
+    target: string,
+    outcome: 'accepted' | 'unconfirmed'
+  ): Promise<RuntimeNativeSession> {
+    const deadline = Date.now() + this.#moveConfirmTimeoutMs;
+    for (;;) {
+      let native: NativeSessionInfo | undefined;
+      try {
+        native = await client.getSession(row.nativeSessionId);
+      } catch {
+        native = undefined;
+      }
+      if (native !== undefined) {
+        if (!this.#sessionIdentityMatches(row, native)) {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            `Move for native Session '${row.nativeSessionId}' read back a different identity. The pending move was kept.`,
+            'session_move_identity_mismatch',
+            { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+          );
+        }
+        if (native.location.directory === target) {
+          this.#store.updateSessionDirectory(row.nativeSessionId, target);
+          this.#store.clearPendingMove(row.nativeSessionId);
+          return this.#publicSession(row.nativeSessionId);
+        }
+      }
+      if (Date.now() >= deadline) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          outcome === 'accepted'
+            ? `Move for native Session '${row.nativeSessionId}' was accepted but the target location was not confirmed. The pending move was kept.`
+            : `Native Session move outcome is unconfirmed for owned id '${row.nativeSessionId}'. The pending move was kept.`,
+          'session_move_unconfirmed',
+          { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+        );
+      }
+      await delay(this.#moveConfirmIntervalMs);
+    }
+  }
+
+  #sessionIdentityMatches(row: SessionExpectation, native: NativeSessionInfo): boolean {
+    return (
+      native.id === row.nativeSessionId &&
+      native.title === row.title &&
+      native.agent === row.agentId &&
+      native.model?.providerID === providerAliasFor(row.snapshotHash) &&
+      native.model?.id === row.model.modelId &&
+      native.model?.variant === row.model.variant &&
+      native.metadata?.owner === 'workbench' &&
+      native.metadata?.scopeId === row.scopeId &&
+      native.metadata?.snapshotHash === row.snapshotHash &&
+      native.metadata?.preparationId === row.preparationId
+    );
   }
 
   #client(process: ManagedProcess): OpenCodeHttpClient {
@@ -527,31 +1183,15 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     });
   }
 
-  #assertSession(
-    preparation: { scopeId: string; snapshotHash: string; preparationId: string; workspaceDirectory: string; model: { modelId: string; variant?: string }; agentId: string },
-    native: NativeSessionInfo,
-    expectedSessionId: string,
-    title: string
-  ): void {
-    const alias = providerAliasFor(preparation.snapshotHash);
-    if (
-      native.id !== expectedSessionId ||
-      native.title !== title ||
-      native.agent !== preparation.agentId ||
-      native.model?.providerID !== alias ||
-      native.model?.id !== preparation.model.modelId ||
-      native.model?.variant !== preparation.model.variant ||
-      native.metadata?.owner !== 'workbench' ||
-      native.metadata?.scopeId !== preparation.scopeId ||
-      native.metadata?.preparationId !== preparation.preparationId
-    ) {
-      throw new Error('native Session identity/configuration mismatch');
-    }
-  }
-
-  #publicSession(nativeSessionId: string): RuntimeNativeSession | undefined {
+  #publicSession(nativeSessionId: string): RuntimeNativeSession {
     const row = this.#store.getSession(nativeSessionId);
-    if (!row) return undefined;
+    if (!row) {
+      throw new RuntimeModuleError(
+        'runtime_not_found',
+        'The owned native Session was not found.',
+        'session_not_found'
+      );
+    }
     return {
       nativeSessionId: row.nativeSessionId,
       runtimeId: row.runtimeId,
@@ -561,12 +1201,14 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       model: row.model,
       agentId: row.agentId,
       title: row.title,
-      createdAt: row.createdAt
+      createdAt: row.createdAt,
+      status: row.state === 'ready' ? 'ready' : 'unverified'
     };
   }
 
-  async dispose(): Promise<void> {
-    await this.#processManager.dispose();
+  dispose(): Promise<void> {
+    this.#disposePromise ??= this.#processManager.dispose();
+    return this.#disposePromise;
   }
 }
 
@@ -580,6 +1222,13 @@ export interface NativeDispatcherOptions {
   readonly now?: () => string;
   readonly idFactory?: () => string;
   readonly findFreePort?: () => Promise<number>;
+  readonly metadataTimeoutMs?: number;
+  readonly metadataPollIntervalMs?: number;
+  readonly moveConfirmTimeoutMs?: number;
+  readonly moveConfirmIntervalMs?: number;
+  readonly startupTimeoutMs?: number;
+  readonly terminationGraceMs?: number;
+  readonly terminationTimeoutMs?: number;
 }
 
 /**
@@ -590,12 +1239,21 @@ export interface NativeDispatcherOptions {
 export class RuntimeNativeSessionDispatcher implements RuntimeNativeSessionService {
   readonly #options: NativeDispatcherOptions;
   readonly #facades = new Map<string, RuntimeNativeService>();
+  #closing = false;
+  #disposePromise: Promise<void> | undefined;
 
   constructor(options: NativeDispatcherOptions) {
     this.#options = options;
   }
 
   #facade(runtimeId: string): RuntimeNativeService {
+    if (this.#closing) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native runtime module is closing.',
+        'runtime_module_closed'
+      );
+    }
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(runtimeId)) {
       throw new RuntimeModuleError(
         'runtime_unavailable',
@@ -634,7 +1292,16 @@ export class RuntimeNativeSessionDispatcher implements RuntimeNativeSessionServi
         : { idFactory: this.#options.idFactory }),
       ...(this.#options.findFreePort === undefined
         ? {}
-        : { findFreePort: this.#options.findFreePort })
+        : { findFreePort: this.#options.findFreePort }),
+      ...(this.#options.startupTimeoutMs === undefined
+        ? {}
+        : { startupTimeoutMs: this.#options.startupTimeoutMs }),
+      ...(this.#options.terminationGraceMs === undefined
+        ? {}
+        : { terminationGraceMs: this.#options.terminationGraceMs }),
+      ...(this.#options.terminationTimeoutMs === undefined
+        ? {}
+        : { terminationTimeoutMs: this.#options.terminationTimeoutMs })
     });
     const facade = new RuntimeNativeService({
       store: this.#options.store,
@@ -647,13 +1314,36 @@ export class RuntimeNativeSessionDispatcher implements RuntimeNativeSessionServi
       ...(this.#options.now === undefined ? {} : { now: this.#options.now }),
       ...(this.#options.idFactory === undefined
         ? {}
-        : { idFactory: this.#options.idFactory })
+        : { idFactory: this.#options.idFactory }),
+      ...(this.#options.metadataTimeoutMs === undefined
+        ? {}
+        : { metadataTimeoutMs: this.#options.metadataTimeoutMs }),
+      ...(this.#options.metadataPollIntervalMs === undefined
+        ? {}
+        : { metadataPollIntervalMs: this.#options.metadataPollIntervalMs }),
+      ...(this.#options.moveConfirmTimeoutMs === undefined
+        ? {}
+        : { moveConfirmTimeoutMs: this.#options.moveConfirmTimeoutMs }),
+      ...(this.#options.moveConfirmIntervalMs === undefined
+        ? {}
+        : { moveConfirmIntervalMs: this.#options.moveConfirmIntervalMs })
     });
     this.#facades.set(runtimeId, facade);
     return facade;
   }
 
+  #assertOpen(): void {
+    if (this.#closing) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native runtime module is closing.',
+        'runtime_module_closed'
+      );
+    }
+  }
+
   async prepare(request: RuntimePreparationRequest): Promise<RuntimePreparation> {
+    this.#assertOpen();
     return this.#facade(request.runtimeId).prepare(request);
   }
 
@@ -661,6 +1351,7 @@ export class RuntimeNativeSessionDispatcher implements RuntimeNativeSessionServi
     readonly preparationId: string;
     readonly title?: string;
   }): Promise<RuntimeNativeSession> {
+    this.#assertOpen();
     const preparation = this.#options.store.getPreparation(input.preparationId);
     if (!preparation) {
       throw new RuntimeModuleError(
@@ -672,7 +1363,9 @@ export class RuntimeNativeSessionDispatcher implements RuntimeNativeSessionServi
     return this.#facade(preparation.runtimeId).createSession(input);
   }
 
-  async getSession(nativeSessionId: string): Promise<RuntimeNativeSession> {
+  async getSession(reference: string | NativeSessionRef): Promise<RuntimeNativeSession> {
+    this.#assertOpen();
+    const nativeSessionId = this.#referenceSessionId(reference);
     const row = this.#options.store.getSession(nativeSessionId);
     if (!row) {
       throw new RuntimeModuleError(
@@ -681,10 +1374,43 @@ export class RuntimeNativeSessionDispatcher implements RuntimeNativeSessionServi
         'session_not_found'
       );
     }
+    if (typeof reference !== 'string' && reference.runtimeId !== row.runtimeId) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native Session reference belongs to a different runtime installation.',
+        'session_runtime_mismatch'
+      );
+    }
     return this.#facade(row.runtimeId).getSession(nativeSessionId);
   }
 
+  async reconcileSession(reference: string | NativeSessionRef): Promise<RuntimeNativeSession> {
+    this.#assertOpen();
+    const nativeSessionId = this.#referenceSessionId(reference);
+    const row = this.#options.store.getSession(nativeSessionId);
+    if (!row) {
+      throw new RuntimeModuleError(
+        'runtime_not_found',
+        'The owned native Session was not found.',
+        'session_not_found'
+      );
+    }
+    if (typeof reference !== 'string' && reference.runtimeId !== row.runtimeId) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native Session reference belongs to a different runtime installation.',
+        'session_runtime_mismatch'
+      );
+    }
+    return this.#facade(row.runtimeId).reconcileSession(nativeSessionId);
+  }
+
+  #referenceSessionId(reference: string | NativeSessionRef): string {
+    return typeof reference === 'string' ? reference : reference.sessionId;
+  }
+
   async moveSession(nativeSessionId: string, directory: string): Promise<RuntimeNativeSession> {
+    this.#assertOpen();
     const row = this.#options.store.getSession(nativeSessionId);
     if (!row) {
       throw new RuntimeModuleError(
@@ -696,10 +1422,23 @@ export class RuntimeNativeSessionDispatcher implements RuntimeNativeSessionServi
     return this.#facade(row.runtimeId).moveSession(nativeSessionId, directory);
   }
 
-  async dispose(): Promise<void> {
-    for (const facade of this.#facades.values()) {
-      await facade.dispose();
-    }
+  dispose(): Promise<void> {
+    this.#disposePromise ??= this.#dispose();
+    return this.#disposePromise;
+  }
+
+  async #dispose(): Promise<void> {
+    this.#closing = true;
+    const facades = [...this.#facades.values()];
+    const results = await Promise.allSettled(facades.map((facade) => facade.dispose()));
     this.#facades.clear();
+    const failures = results.filter((result) => result.status === 'rejected');
+    if (failures.length > 0) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Failed to release ${failures.length} native runtime installation(s).`,
+        'runtime_release_incomplete'
+      );
+    }
   }
 }

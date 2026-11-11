@@ -74,6 +74,9 @@ export interface NativeAgentInfo {
   readonly name: string;
   readonly mode: string;
   readonly description?: string;
+  readonly model?: NativeModelRef;
+  readonly system?: string;
+  readonly hidden?: boolean;
   readonly permissions?: readonly Readonly<Record<string, unknown>>[];
 }
 
@@ -93,6 +96,24 @@ export interface NativeConfigEntry {
   readonly type: 'document' | 'directory';
   readonly path: string;
   readonly info?: Readonly<Record<string, unknown>>;
+}
+
+export interface NativeIntegrationMethod {
+  readonly type: string;
+  readonly names?: readonly string[];
+}
+
+export interface NativeConnectionInfo {
+  readonly type: string;
+  readonly name?: string;
+  readonly status?: Readonly<Record<string, unknown>>;
+}
+
+export interface NativeIntegrationInfo {
+  readonly id: string;
+  readonly name: string;
+  readonly methods: readonly NativeIntegrationMethod[];
+  readonly connections: readonly NativeConnectionInfo[];
 }
 
 export interface NativeEvent {
@@ -283,6 +304,40 @@ export function parseMessagesEnvelope(value: unknown): readonly NativeSessionMes
   });
 }
 
+export function parseModelInfo(value: unknown): NativeModelInfo {
+  const model = requireRecord(value, 'model');
+  const variants = Array.isArray(model.variants)
+    ? model.variants.map((variant, index) => {
+        const record = requireRecord(variant, `model.variants[${index}]`);
+        return {
+          id: requireString(record.id, `model.variants[${index}].id`),
+          ...(isRecord(record.settings) ? { settings: record.settings } : {})
+        };
+      })
+    : (() => {
+        throw new OpenCodeProtocolError('model.variants', 'expected an array');
+      })();
+  if (
+    model.status !== 'alpha' &&
+    model.status !== 'beta' &&
+    model.status !== 'deprecated' &&
+    model.status !== 'active'
+  ) {
+    throw new OpenCodeProtocolError('model.status', 'expected a known model status');
+  }
+  if (typeof model.enabled !== 'boolean') {
+    throw new OpenCodeProtocolError('model.enabled', 'expected a boolean');
+  }
+  return {
+    providerID: requireString(model.providerID, 'model.providerID'),
+    id: requireString(model.id, 'model.id'),
+    name: optionalString(model.name),
+    variants,
+    status: model.status,
+    enabled: model.enabled
+  };
+}
+
 export function parseModelList(value: unknown): readonly NativeModelInfo[] {
   const data = Array.isArray(value)
     ? value
@@ -294,39 +349,54 @@ export function parseModelList(value: unknown): readonly NativeModelInfo[] {
         return record.data;
       })();
 
-  return data.map((item) => {
-    const model = requireRecord(item, 'model');
-    const variants = Array.isArray(model.variants)
-      ? model.variants.map((variant, index) => {
-          const record = requireRecord(variant, `model.variants[${index}]`);
-          return {
-            id: requireString(record.id, `model.variants[${index}].id`),
-            ...(isRecord(record.settings) ? { settings: record.settings } : {})
-          };
-        })
-      : (() => {
-          throw new OpenCodeProtocolError('model.variants', 'expected an array');
-        })();
-    if (
-      model.status !== 'alpha' &&
-      model.status !== 'beta' &&
-      model.status !== 'deprecated' &&
-      model.status !== 'active'
-    ) {
-      throw new OpenCodeProtocolError('model.status', 'expected a known model status');
-    }
-    if (typeof model.enabled !== 'boolean') {
-      throw new OpenCodeProtocolError('model.enabled', 'expected a boolean');
-    }
+  return data.map(parseModelInfo);
+}
+
+export function parseDefaultModelEnvelope(value: unknown): NativeModelInfo | null {
+  const record = requireRecord(value, 'response');
+  if (!('data' in record)) {
+    throw new OpenCodeProtocolError('response.data', 'expected a model or null');
+  }
+  return record.data === null ? null : parseModelInfo(record.data);
+}
+
+export function parseIntegrationEnvelope(value: unknown): NativeIntegrationInfo {
+  const response = requireRecord(value, 'response');
+  const data = requireRecord(response.data, 'integration');
+  if (!Array.isArray(data.methods)) {
+    throw new OpenCodeProtocolError('integration.methods', 'expected an array');
+  }
+  if (!Array.isArray(data.connections)) {
+    throw new OpenCodeProtocolError('integration.connections', 'expected an array');
+  }
+  const methods = data.methods.map((item, index) => {
+    const method = requireRecord(item, `integration.methods[${index}]`);
+    const names = Array.isArray(method.names)
+      ? method.names.map((name, nameIndex) =>
+          requireString(name, `integration.methods[${index}].names[${nameIndex}]`)
+        )
+      : undefined;
     return {
-      providerID: requireString(model.providerID, 'model.providerID'),
-      id: requireString(model.id, 'model.id'),
-      name: optionalString(model.name),
-      variants,
-      status: model.status,
-      enabled: model.enabled
-    } as NativeModelInfo;
+      type: requireString(method.type, `integration.methods[${index}].type`),
+      ...(names === undefined ? {} : { names })
+    };
   });
+  const connections = data.connections.map((item, index) => {
+    const connection = requireRecord(item, `integration.connections[${index}]`);
+    const name = optionalString(connection.name);
+    const status = isRecord(connection.status) ? connection.status : undefined;
+    return {
+      type: requireString(connection.type, `integration.connections[${index}].type`),
+      ...(name === undefined ? {} : { name }),
+      ...(status === undefined ? {} : { status })
+    };
+  });
+  return {
+    id: requireString(data.id, 'integration.id'),
+    name: requireString(data.name, 'integration.name'),
+    methods,
+    connections
+  };
 }
 
 export function parseAgentList(value: unknown): readonly NativeAgentInfo[] {
@@ -334,13 +404,17 @@ export function parseAgentList(value: unknown): readonly NativeAgentInfo[] {
   if (!Array.isArray(record.data)) throw new OpenCodeProtocolError('response.data', 'expected an array');
   return record.data.map((item, index) => {
     const agent = requireRecord(item, `agent[${index}]`);
+    const description = optionalString(agent.description);
+    const system = optionalString(agent.system);
+    const model = agent.model === undefined ? undefined : parseModelRef(agent.model, `agent[${index}].model`);
     return {
       id: requireString(agent.id, `agent[${index}].id`),
       name: requireString(agent.name, `agent[${index}].name`),
       mode: requireString(agent.mode, `agent[${index}].mode`),
-      ...(optionalString(agent.description) === undefined
-        ? {}
-        : { description: optionalString(agent.description) }),
+      ...(description === undefined ? {} : { description }),
+      ...(system === undefined ? {} : { system }),
+      ...(model === undefined ? {} : { model }),
+      ...(typeof agent.hidden === 'boolean' ? { hidden: agent.hidden } : {}),
       ...(Array.isArray(agent.permissions)
         ? { permissions: agent.permissions.filter(isRecord) }
         : {})

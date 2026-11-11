@@ -222,8 +222,11 @@ export interface RuntimeAuthorizeContext {
   readonly scopeId: Uuid;
   readonly runtimeId?: Uuid;
   readonly workspaceDirectory?: string;
+  /** Present when reconciling an incomplete move: the recorded source and target. */
+  readonly targetDirectory?: string;
   readonly preparationId?: Uuid;
   readonly nativeSessionId?: string;
+  readonly nativeSessionRef?: NativeSessionRef;
 }
 
 export interface RuntimeAuthorizer {
@@ -259,6 +262,8 @@ export interface RuntimeNativeSession {
   readonly agentId: string;
   readonly title: string;
   readonly createdAt: IsoDateTime;
+  /** `unverified` keeps the original native id so the caller can reconcile it. */
+  readonly status: 'ready' | 'unverified';
 }
 
 export interface RuntimeNativeSessionService {
@@ -267,7 +272,10 @@ export interface RuntimeNativeSessionService {
     readonly preparationId: Uuid;
     readonly title?: string;
   }): Promise<RuntimeNativeSession>;
-  getSession(nativeSessionId: string): Promise<RuntimeNativeSession>;
+  /** Reads the original owned native id; may promote an unverified row to ready. */
+  getSession(reference: string | NativeSessionRef): Promise<RuntimeNativeSession>;
+  /** Explicit alias for reconciling an unverified owned native id. */
+  reconcileSession(reference: string | NativeSessionRef): Promise<RuntimeNativeSession>;
   moveSession(nativeSessionId: string, directory: string): Promise<RuntimeNativeSession>;
   dispose(): Promise<void>;
 }

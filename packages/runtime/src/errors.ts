@@ -1,3 +1,5 @@
+import type { NativeSessionRef } from './contracts.js';
+
 export type RuntimeModuleErrorCode =
   | 'runtime_not_found'
   | 'runtime_unavailable'
@@ -6,11 +8,19 @@ export type RuntimeModuleErrorCode =
 export class RuntimeModuleError extends Error {
   readonly code: RuntimeModuleErrorCode;
   readonly reasonCode?: string;
+  /** Stable owned native reference for an operation that still needs reconciliation. */
+  readonly nativeSessionRef?: NativeSessionRef;
 
-  constructor(code: RuntimeModuleErrorCode, message: string, reasonCode?: string) {
+  constructor(
+    code: RuntimeModuleErrorCode,
+    message: string,
+    reasonCode?: string,
+    nativeSessionRef?: NativeSessionRef
+  ) {
     super(message);
     this.name = 'RuntimeModuleError';
     this.code = code;
     this.reasonCode = reasonCode;
+    if (nativeSessionRef !== undefined) this.nativeSessionRef = nativeSessionRef;
   }
 }
