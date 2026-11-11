@@ -17,7 +17,7 @@
 - `RuntimeModule.close()`：释放本模块 owned 的 native 进程；并发/重复调用共享同一结果，未配置 Native 时是无副作用 no-op。
 - `ResolvedExecutionSettings`、`RuntimeExecutionRequest`、`ExecutionStartReceipt`、`ExecutionSnapshot`、`ExecutionEvent`、`StopReceipt` 等。
 
-W01 默认 gateway 明确返回 `runtime_unavailable` / `not_implemented`，不显示成功假数据；真实 OpenCode 适配在 W04 接入。`runtimeMigrations` 拥有安装、进程、preparation、Session、pending move 与 operation 表；server 只应用迁移并注入 SQLite 连接，不直接查询这些表。
+W01 默认 gateway 明确返回 `runtime_unavailable` / `not_implemented`，不显示成功假数据；真实 OpenCode 适配在 W04 接入。`runtimeMigrations` 拥有安装、进程、preparation、Session、pending move（含内部 reservationId）与 operation 表；server 只应用迁移并注入 SQLite 连接，不直接查询这些表。
 
 ## 依赖与副作用
 
@@ -54,7 +54,7 @@ W02 的 OpenCode 协议探针位于 `src/adapters/opencode`。探针代码和证
 - 进程生命周期由单个 child 句柄持有：spawn 后立即观察 `error`/`exit`；启动用流式 UTF-8 decoder 收原始字节、按完整行解析后才清 ANSI（支持分块、CRLF、跨 chunk 转义/多字节），只接受与本次请求一致的 port，并用 `/api/info` 核对真实 pid 与规范化版本。早退不会等满 timeout；ready 后意外退出会移出复用池并记录失败事实。任何 spawn 后失败都尝试终止并等待本次 child 的真实 exit；`closeProcess` 与 `dispose` 先给 SIGTERM，有限宽限后才 SIGKILL，未收到 exit 不标 closed。
 - `RuntimeNativeSessionService` 的 prepare/create/get/reconcile/move 在 facade 自身登记在途调用；`dispose` 先关闭新准入并与 process manager 并行收敛，等全部已受理调用（含挂起 SecretReader/HTTP 与本地 DB 记录）结束后才 resolve，调用错误仍回原 caller。公共 `RuntimeModule.close()` 保持同一 Promise。
 - 进程池按 runtime/scope/snapshot 复用，并以内部 lease 计数区分共享使用者。一次 metadata 失败只释放本次获取；只有无其他 preparation/执行持有者时才回收本次失败创建的进程。显式 module/app dispose 仍关闭全部 owned 进程，不因历史 Session 引用阻止退出。W04B 在同一机制上按 execution 持有/释放。
-- `createSession/getSession/reconcileSession/moveSession` 使用显式 owned id 与统一读回校验：id/title/agent/alias/model/variant/owner/scope/snapshot/preparationId 及当前期望目录。create 先持久记录原 id；POST/GET 异常保留 `unverified`，错误携带 `RuntimeModuleError.nativeSessionRef`（runtimeId + native id），`getSession`/`reconcileSession` 可直接沿该引用只读核对原 id，不另建 Session。move 在首个异步 precheck 前用条件 INSERT/UPDATE 原子预留 `runtime_session_moves`（原目录、目标、状态/时间），已有 pending 不可覆盖；未确认时同目标调用与 get/reconcile 只 GET 原 id，其他目标拒绝且不再次 POST。只有完整身份与目标 location 都确认后才更新 Session 目录并清 pending；4xx 明确拒绝记录 rejected 并保留旧目录。
+- `createSession/getSession/reconcileSession/moveSession` 使用显式 owned id 与统一读回校验：id/title/agent/alias/model/variant/owner/scope/snapshot/preparationId 及当前期望目录。create 先持久记录原 id；POST/GET 异常保留 `unverified`，错误携带 `RuntimeModuleError.nativeSessionRef`（runtimeId + native id），`getSession`/`reconcileSession` 可直接沿该引用只读核对原 id，不另建 Session。move 在首个异步 precheck 前用条件 INSERT/UPDATE 原子预留 `runtime_session_moves`（原目录、目标、状态/时间及内部不可复用 `reservationId`），已有 pending 不可覆盖；未确认时同目标调用与 get/reconcile 只 GET 原 id，其他目标拒绝且不再次 POST。complete/reject/abandon/POST 准入都按同一 reservationId 做条件转换；旧响应不能完成、删除或回写较新预留，目录更新与清 pending 在同一同步事务内。只有完整身份与目标 location 都确认后才更新 Session 目录并清 pending；4xx 明确拒绝记录 rejected 并保留旧目录。迁移 0003 为旧 pending 回填身份，不丢弃原目标/UNKNOWN。
 - metadata 预检使用同 location 的 `/api/model`、`/api/model/default`、`/api/agent`、`/api/config`、`/api/integration/{alias}`：拒绝其他 enabled 模型、默认模型/owned primary agent/辅助 title/summary/compaction 显式路由错配、有效 config 的 root model/default_agent/provider canonical+env+model/policy 错配，以及 integration env 绑定缺失或 `needs_auth`。冷 location 在期限内轮询命名目标；公开错误不含原始 Native 响应、stderr 或秘密。
 - 真实 2.2.7 fake-key metadata check 已通过，并在 close 后核对 pid 已退出；真实 API Key、prompt/事件/执行仍属 W04B。
 

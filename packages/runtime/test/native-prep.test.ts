@@ -1235,6 +1235,7 @@ describe('W04A native preparation', () => {
         scopeId: SCOPE_ID,
         fromDirectory: realpathSync(root),
         targetDirectory: targetB,
+        reservationId: randomUUID(),
         state: 'pending',
         requestedAt: now,
         updatedAt: now
@@ -1453,7 +1454,8 @@ describe('W04A native preparation', () => {
         url.pathname.startsWith('/api/session/')
       ) {
         cleared = true;
-        store.clearPendingMove(url.pathname.split('/')[3] ?? '');
+        const reserved = store.getPendingMove(url.pathname.split('/')[3] ?? '');
+        if (reserved) store.clearPendingMove(reserved.nativeSessionId, reserved.reservationId);
       }
       return response;
     };
@@ -1562,6 +1564,500 @@ describe('W04A native preparation', () => {
         settings: settings()
       })
     ).rejects.toMatchObject({ reasonCode: 'runtime_closed' });
+    db.close();
+  });
+
+  it('does not let an old no-op move precheck clear a newer pending move', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const spawner = new FakeSpawner();
+    const server = createFakeNativeServer(root, spawner, {
+      beforeSessionMove: () => new Response(null, { status: 204 })
+    });
+    let holdSessionGet = false;
+    let holdMovePost = false;
+    const heldGets: { url: string; init: RequestInit; resolve: (response: Response) => void }[] = [];
+    const heldPosts: { resolve: (response: Response) => void }[] = [];
+    const firstGetHeld = deferred<void>();
+    const movePostHeld = deferred<void>();
+    const fetchImpl = async (input: string | URL, init: RequestInit = {}): Promise<Response> => {
+      const url = new URL(String(input));
+      const method = (init.method ?? 'GET').toUpperCase();
+      if (holdSessionGet && method === 'GET' && url.pathname.startsWith('/api/session/')) {
+        return new Promise<Response>((resolve) => {
+          heldGets.push({ url: url.toString(), init, resolve });
+          firstGetHeld.resolve(undefined);
+        });
+      }
+      if (holdMovePost && method === 'POST' && url.pathname.endsWith('/move')) {
+        return new Promise<Response>((resolve) => {
+          heldPosts.push({ resolve });
+          movePostHeld.resolve(undefined);
+        });
+      }
+      return server.fetchImpl(input, init);
+    };
+    const run = harnessWithRoot(root, spawner, {
+      server,
+      fetchImpl,
+      moveConfirmTimeoutMs: 120,
+      moveConfirmIntervalMs: 10
+    });
+    const runtimeId = await registered(run);
+    const preparation = await run.runtime.nativeSessions.prepare({
+      runtimeId,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: root,
+      settings: settings()
+    });
+    const session = await run.runtime.nativeSessions.createSession({
+      preparationId: preparation.preparationId,
+      title: 'workbench-old-reservation'
+    });
+    const d0 = realpathSync(root);
+    const d1 = realpathSync(workspace(root, 'old-reservation-d1'));
+    const d2 = realpathSync(workspace(root, 'old-reservation-d2'));
+
+    holdSessionGet = true;
+    const oldMove = run.runtime.nativeSessions.moveSession(session.nativeSessionId, d0);
+    const oldOutcome = oldMove.catch((error: unknown) => error);
+    await firstGetHeld.promise;
+    holdSessionGet = false;
+
+    await expect(
+      run.runtime.nativeSessions.getSession({
+        runtimeId,
+        sessionId: session.nativeSessionId
+      })
+    ).resolves.toMatchObject({ directory: d0, status: 'ready' });
+    expect(run.db.prepare('SELECT * FROM runtime_session_moves').all()).toEqual([]);
+
+    holdMovePost = true;
+    const newerMove = run.runtime.nativeSessions.moveSession(session.nativeSessionId, d1);
+    const newerOutcome = newerMove.catch((error: unknown) => error);
+    await movePostHeld.promise;
+    const newerPending = run.db
+      .prepare('SELECT target_directory, state FROM runtime_session_moves')
+      .get() as { target_directory: string; state: string };
+    expect(newerPending).toEqual({ target_directory: d1, state: 'pending' });
+    expect(server.moves).toBe(0);
+
+    for (const held of heldGets.splice(0)) {
+      held.resolve(await server.fetchImpl(held.url, held.init));
+    }
+    const oldResult = await oldOutcome;
+    expect(oldResult).toMatchObject({ reasonCode: 'session_move_unconfirmed' });
+
+    const pendingAfterOld = run.db
+      .prepare('SELECT target_directory, state FROM runtime_session_moves')
+      .get() as { target_directory: string; state: string };
+    expect(pendingAfterOld).toEqual({ target_directory: d1, state: 'pending' });
+    const directoryAfterOld = run.db
+      .prepare('SELECT directory FROM runtime_sessions WHERE native_session_id = ?')
+      .get(session.nativeSessionId) as { directory: string };
+    expect(directoryAfterOld.directory).toBe(d0);
+
+    await expect(
+      run.runtime.nativeSessions.moveSession(session.nativeSessionId, d2)
+    ).rejects.toMatchObject({ reasonCode: 'session_move_pending_conflict' });
+    expect(server.moves).toBe(0);
+
+    holdMovePost = false;
+    for (const held of heldPosts.splice(0)) {
+      held.resolve(new Response(null, { status: 204 }));
+    }
+    await expect(newerOutcome).resolves.toMatchObject({ reasonCode: 'session_move_unconfirmed' });
+    await run.runtime.close();
+    run.db.close();
+  });
+
+  it('does not let an old move confirmation clear a newer pending move', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const spawner = new FakeSpawner();
+    const server = createFakeNativeServer(root, spawner);
+    let movePosts = 0;
+    let holdConfirmGet = false;
+    const confirmHeld = deferred<void>();
+    const heldGets: { url: string; init: RequestInit; resolve: (response: Response) => void }[] = [];
+    const secondPostHeld = deferred<void>();
+    const secondPostRelease = deferred<Response>();
+    const fetchImpl = async (input: string | URL, init: RequestInit = {}): Promise<Response> => {
+      const url = new URL(String(input));
+      const method = (init.method ?? 'GET').toUpperCase();
+      if (holdConfirmGet && method === 'GET' && url.pathname.startsWith('/api/session/')) {
+        holdConfirmGet = false;
+        return new Promise<Response>((resolve) => {
+          heldGets.push({ url: url.toString(), init, resolve });
+          confirmHeld.resolve(undefined);
+        });
+      }
+      if (method === 'POST' && url.pathname.endsWith('/move')) {
+        movePosts += 1;
+        if (movePosts === 1) {
+          holdConfirmGet = true;
+          return new Response(null, { status: 204 });
+        }
+        if (movePosts === 2) {
+          secondPostHeld.resolve(undefined);
+          return secondPostRelease.promise;
+        }
+      }
+      return server.fetchImpl(input, init);
+    };
+    const run = harnessWithRoot(root, spawner, {
+      server,
+      fetchImpl,
+      moveConfirmTimeoutMs: 120,
+      moveConfirmIntervalMs: 10
+    });
+    const runtimeId = await registered(run);
+    const preparation = await run.runtime.nativeSessions.prepare({
+      runtimeId,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: root,
+      settings: settings()
+    });
+    const session = await run.runtime.nativeSessions.createSession({
+      preparationId: preparation.preparationId,
+      title: 'workbench-old-confirm'
+    });
+    const d0 = realpathSync(root);
+    const d1 = realpathSync(workspace(root, 'old-confirm-d1'));
+    const d2 = realpathSync(workspace(root, 'old-confirm-d2'));
+    const d3 = realpathSync(workspace(root, 'old-confirm-d3'));
+
+    const oldMove = run.runtime.nativeSessions.moveSession(session.nativeSessionId, d1);
+    const oldOutcome = oldMove.catch((error: unknown) => error);
+    await confirmHeld.promise;
+    const native = server.sessions.get(session.nativeSessionId)!;
+    server.sessions.set(session.nativeSessionId, { ...native, location: { directory: d1 } });
+    await expect(
+      run.runtime.nativeSessions.getSession({ runtimeId, sessionId: session.nativeSessionId })
+    ).resolves.toMatchObject({ directory: d1 });
+    expect(run.db.prepare('SELECT * FROM runtime_session_moves').all()).toEqual([]);
+
+    const newerMove = run.runtime.nativeSessions.moveSession(session.nativeSessionId, d2);
+    const newerOutcome = newerMove.catch((error: unknown) => error);
+    await secondPostHeld.promise;
+    expect(
+      run.db.prepare('SELECT target_directory FROM runtime_session_moves').get()
+    ).toEqual({ target_directory: d2 });
+
+    for (const held of heldGets.splice(0)) {
+      held.resolve(await server.fetchImpl(held.url, held.init));
+    }
+    await expect(oldOutcome).resolves.toMatchObject({ reasonCode: 'session_move_unconfirmed' });
+    expect(
+      run.db.prepare('SELECT target_directory, state FROM runtime_session_moves').get()
+    ).toEqual({ target_directory: d2, state: 'pending' });
+    expect(
+      run.db.prepare('SELECT directory FROM runtime_sessions WHERE native_session_id = ?').get(session.nativeSessionId)
+    ).toEqual({ directory: d1 });
+    await expect(
+      run.runtime.nativeSessions.moveSession(session.nativeSessionId, d3)
+    ).rejects.toMatchObject({ reasonCode: 'session_move_pending_conflict' });
+    expect(movePosts).toBe(2);
+
+    secondPostRelease.resolve(new Response(null, { status: 204 }));
+    await expect(newerOutcome).resolves.toMatchObject({ reasonCode: 'session_move_unconfirmed' });
+    expect(
+      run.db.prepare('SELECT target_directory FROM runtime_session_moves').get()
+    ).toEqual({ target_directory: d2 });
+    await run.runtime.close();
+    run.db.close();
+    void d0;
+  });
+
+  it('does not let an old 4xx reject mark a newer pending move rejected', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const spawner = new FakeSpawner();
+    const server = createFakeNativeServer(root, spawner);
+    let movePosts = 0;
+    const firstPostHeld = deferred<void>();
+    const firstPostRelease = deferred<Response>();
+    const secondPostHeld = deferred<void>();
+    const secondPostRelease = deferred<Response>();
+    const fetchImpl = async (input: string | URL, init: RequestInit = {}): Promise<Response> => {
+      const url = new URL(String(input));
+      if ((init.method ?? 'GET').toUpperCase() === 'POST' && url.pathname.endsWith('/move')) {
+        movePosts += 1;
+        if (movePosts === 1) {
+          firstPostHeld.resolve(undefined);
+          return firstPostRelease.promise;
+        }
+        if (movePosts === 2) {
+          secondPostHeld.resolve(undefined);
+          return secondPostRelease.promise;
+        }
+      }
+      return server.fetchImpl(input, init);
+    };
+    const run = harnessWithRoot(root, spawner, {
+      server,
+      fetchImpl,
+      moveConfirmTimeoutMs: 120,
+      moveConfirmIntervalMs: 10
+    });
+    const runtimeId = await registered(run);
+    const preparation = await run.runtime.nativeSessions.prepare({
+      runtimeId,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: root,
+      settings: settings()
+    });
+    const session = await run.runtime.nativeSessions.createSession({
+      preparationId: preparation.preparationId,
+      title: 'workbench-old-reject'
+    });
+    const d1 = realpathSync(workspace(root, 'old-reject-d1'));
+    const d2 = realpathSync(workspace(root, 'old-reject-d2'));
+    const d3 = realpathSync(workspace(root, 'old-reject-d3'));
+
+    const oldMove = run.runtime.nativeSessions.moveSession(session.nativeSessionId, d1);
+    const oldOutcome = oldMove.catch((error: unknown) => error);
+    await firstPostHeld.promise;
+    const native = server.sessions.get(session.nativeSessionId)!;
+    server.sessions.set(session.nativeSessionId, { ...native, location: { directory: d1 } });
+    await expect(
+      run.runtime.nativeSessions.getSession({ runtimeId, sessionId: session.nativeSessionId })
+    ).resolves.toMatchObject({ directory: d1 });
+
+    const newerMove = run.runtime.nativeSessions.moveSession(session.nativeSessionId, d2);
+    const newerOutcome = newerMove.catch((error: unknown) => error);
+    await secondPostHeld.promise;
+    firstPostRelease.resolve(Response.json({ _tag: 'Rejected' }, { status: 400 }));
+
+    await expect(oldOutcome).resolves.toMatchObject({ reasonCode: 'session_move_unconfirmed' });
+    expect(
+      run.db.prepare('SELECT target_directory, state FROM runtime_session_moves').get()
+    ).toEqual({ target_directory: d2, state: 'pending' });
+    expect(
+      run.db.prepare('SELECT directory FROM runtime_sessions WHERE native_session_id = ?').get(session.nativeSessionId)
+    ).toEqual({ directory: d1 });
+    await expect(
+      run.runtime.nativeSessions.moveSession(session.nativeSessionId, d3)
+    ).rejects.toMatchObject({ reasonCode: 'session_move_pending_conflict' });
+    expect(movePosts).toBe(2);
+
+    secondPostRelease.resolve(new Response(null, { status: 204 }));
+    await expect(newerOutcome).resolves.toMatchObject({ reasonCode: 'session_move_unconfirmed' });
+    await run.runtime.close();
+    run.db.close();
+  });
+
+  it('does not let an old precheck failure abandon a newer pending move', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const spawner = new FakeSpawner();
+    const server = createFakeNativeServer(root, spawner);
+    let holdPrecheck = false;
+    const precheckHeld = deferred<void>();
+    let held: { url: string; init: RequestInit; resolve: (response: Response) => void } | undefined;
+    const secondPostHeld = deferred<void>();
+    const secondPostRelease = deferred<Response>();
+    let movePosts = 0;
+    const fetchImpl = async (input: string | URL, init: RequestInit = {}): Promise<Response> => {
+      const url = new URL(String(input));
+      const method = (init.method ?? 'GET').toUpperCase();
+      if (holdPrecheck && method === 'GET' && url.pathname.startsWith('/api/session/')) {
+        holdPrecheck = false;
+        return new Promise<Response>((resolve) => {
+          held = { url: url.toString(), init, resolve };
+          precheckHeld.resolve(undefined);
+        });
+      }
+      if (method === 'POST' && url.pathname.endsWith('/move')) {
+        movePosts += 1;
+        if (movePosts === 1) {
+          secondPostHeld.resolve(undefined);
+          return secondPostRelease.promise;
+        }
+        return new Response(null, { status: 204 });
+      }
+      return server.fetchImpl(input, init);
+    };
+    const run = harnessWithRoot(root, spawner, {
+      server,
+      fetchImpl,
+      moveConfirmTimeoutMs: 120,
+      moveConfirmIntervalMs: 10
+    });
+    const runtimeId = await registered(run);
+    const preparation = await run.runtime.nativeSessions.prepare({
+      runtimeId,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: root,
+      settings: settings()
+    });
+    const session = await run.runtime.nativeSessions.createSession({
+      preparationId: preparation.preparationId,
+      title: 'workbench-old-abandon'
+    });
+    const d1 = realpathSync(workspace(root, 'old-abandon-d1'));
+    const d2 = realpathSync(workspace(root, 'old-abandon-d2'));
+    const d3 = realpathSync(workspace(root, 'old-abandon-d3'));
+
+    holdPrecheck = true;
+    const oldMove = run.runtime.nativeSessions.moveSession(session.nativeSessionId, d1);
+    const oldOutcome = oldMove.catch((error: unknown) => error);
+    await precheckHeld.promise;
+    const native = server.sessions.get(session.nativeSessionId)!;
+    server.sessions.set(session.nativeSessionId, { ...native, location: { directory: d1 } });
+    await expect(
+      run.runtime.nativeSessions.getSession({ runtimeId, sessionId: session.nativeSessionId })
+    ).resolves.toMatchObject({ directory: d1 });
+
+    const newerMove = run.runtime.nativeSessions.moveSession(session.nativeSessionId, d2);
+    const newerOutcome = newerMove.catch((error: unknown) => error);
+    await secondPostHeld.promise;
+    expect(
+      run.db.prepare('SELECT target_directory, state FROM runtime_session_moves').get()
+    ).toEqual({ target_directory: d2, state: 'pending' });
+
+    const current = server.sessions.get(session.nativeSessionId)!;
+    held!.resolve(
+      Response.json({
+        data: {
+          ...current,
+          metadata: { ...current.metadata, owner: 'other-owner' },
+          location: { directory: d1 }
+        }
+      })
+    );
+    await expect(oldOutcome).resolves.toMatchObject({ reasonCode: 'session_move_unconfirmed' });
+    expect(
+      run.db.prepare('SELECT target_directory, state FROM runtime_session_moves').get()
+    ).toEqual({ target_directory: d2, state: 'pending' });
+    expect(
+      run.db.prepare('SELECT directory FROM runtime_sessions WHERE native_session_id = ?').get(session.nativeSessionId)
+    ).toEqual({ directory: d1 });
+    await expect(
+      run.runtime.nativeSessions.moveSession(session.nativeSessionId, d3)
+    ).rejects.toMatchObject({ reasonCode: 'session_move_pending_conflict' });
+    expect(movePosts).toBe(1);
+
+    secondPostRelease.resolve(new Response(null, { status: 204 }));
+    await expect(newerOutcome).resolves.toMatchObject({ reasonCode: 'session_move_unconfirmed' });
+    await run.runtime.close();
+    run.db.close();
+  });
+
+  it('keeps a newer reservation across facades when an old response returns', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const db = database();
+    const store = new RuntimeStore(db as unknown as RuntimeDatabase);
+    const spawner = new FakeSpawner();
+    const server = createFakeNativeServer(root, spawner);
+    const runtimeId = randomUUID();
+    store.createInstallation({
+      runtimeId,
+      kind: 'opencode',
+      executablePath: '/tmp/opencode-cross-facade-aba',
+      version: 'v2.2.7',
+      capabilities: {},
+      registeredAt: new Date().toISOString()
+    });
+    let holdPrecheck = false;
+    let held: { url: string; init: RequestInit; resolve: (response: Response) => void } | undefined;
+    const precheckHeld = deferred<void>();
+    const newerPostHeld = deferred<void>();
+    const newerPostRelease = deferred<Response>();
+    let movePosts = 0;
+    const fetchImpl = async (input: string | URL, init: RequestInit = {}): Promise<Response> => {
+      const url = new URL(String(input));
+      const method = (init.method ?? 'GET').toUpperCase();
+      if (holdPrecheck && method === 'GET' && url.pathname.startsWith('/api/session/')) {
+        holdPrecheck = false;
+        return new Promise<Response>((resolve) => {
+          held = { url: url.toString(), init, resolve };
+          precheckHeld.resolve(undefined);
+        });
+      }
+      if (method === 'POST' && url.pathname.endsWith('/move')) {
+        movePosts += 1;
+        if (movePosts === 1) {
+          newerPostHeld.resolve(undefined);
+          return newerPostRelease.promise;
+        }
+        return new Response(null, { status: 204 });
+      }
+      return server.fetchImpl(input, init);
+    };
+    const manager = new OpenCodeProcessManager({
+      store,
+      runtimeId,
+      dataRoot: root,
+      spawner,
+      findFreePort: async () => spawner.nextPort(),
+      fetchImpl,
+      idFactory: () => randomUUID()
+    });
+    const options = {
+      store,
+      processManager: manager,
+      runtimeId,
+      dataRoot: root,
+      secretReader: secretReader(),
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      fetchImpl,
+      moveConfirmTimeoutMs: 120,
+      moveConfirmIntervalMs: 10
+    };
+    const facadeA = new RuntimeNativeService(options);
+    const facadeB = new RuntimeNativeService(options);
+    const preparation = await facadeA.prepare({
+      runtimeId,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: root,
+      settings: settings()
+    });
+    const session = await facadeA.createSession({
+      preparationId: preparation.preparationId,
+      title: 'workbench-cross-facade-aba'
+    });
+    const d0 = realpathSync(root);
+    const d1 = realpathSync(workspace(root, 'cross-facade-d1'));
+    const d2 = realpathSync(workspace(root, 'cross-facade-d2'));
+
+    holdPrecheck = true;
+    const oldMove = facadeA.moveSession(session.nativeSessionId, d0);
+    const oldOutcome = oldMove.catch((error: unknown) => error);
+    await precheckHeld.promise;
+    await expect(
+      facadeB.getSession({ runtimeId, sessionId: session.nativeSessionId })
+    ).resolves.toMatchObject({ directory: d0 });
+    expect(store.getPendingMove(session.nativeSessionId)).toBeUndefined();
+
+    const newerMove = facadeB.moveSession(session.nativeSessionId, d1);
+    const newerOutcome = newerMove.catch((error: unknown) => error);
+    await newerPostHeld.promise;
+    expect(store.getPendingMove(session.nativeSessionId)).toMatchObject({
+      targetDirectory: d1,
+      state: 'pending'
+    });
+
+    held!.resolve(await server.fetchImpl(held!.url, held!.init));
+    await expect(oldOutcome).resolves.toMatchObject({ reasonCode: 'session_move_unconfirmed' });
+    expect(store.getPendingMove(session.nativeSessionId)).toMatchObject({
+      targetDirectory: d1,
+      state: 'pending'
+    });
+    await expect(facadeA.moveSession(session.nativeSessionId, d2)).rejects.toMatchObject({
+      reasonCode: 'session_move_pending_conflict'
+    });
+    expect(movePosts).toBe(1);
+
+    newerPostRelease.resolve(new Response(null, { status: 204 }));
+    await expect(newerOutcome).resolves.toMatchObject({ reasonCode: 'session_move_unconfirmed' });
+    expect(store.getPendingMove(session.nativeSessionId)).toMatchObject({
+      targetDirectory: d1,
+      state: 'pending'
+    });
+    await facadeA.dispose();
+    await facadeB.dispose();
     db.close();
   });
 });

@@ -1,0 +1,154 @@
+import { randomUUID } from 'node:crypto';
+
+import Database from 'better-sqlite3';
+import { describe, expect, it } from 'vitest';
+
+import { RUNTIME_SCHEMA_VERSION, RuntimeStore, runtimeMigrations } from '../src/index.js';
+import type { RuntimeDatabase } from '../src/index.js';
+
+const SESSION_ID = 'ses_store_move_test';
+
+function databaseThrough(count = runtimeMigrations.length): Database.Database {
+  const db = new Database(':memory:');
+  for (const migration of runtimeMigrations.slice(0, count)) {
+    for (const statement of migration.statements) db.exec(statement);
+  }
+  return db;
+}
+
+function insertSession(db: Database.Database, directory: string): void {
+  db.prepare(
+    `INSERT INTO runtime_sessions
+     (native_session_id, runtime_id, scope_id, snapshot_hash, preparation_id, directory,
+      model_json, agent_id, title, state, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?)`
+  ).run(
+    SESSION_ID,
+    '11111111-1111-4111-8111-111111111111',
+    '22222222-2222-4222-8222-222222222222',
+    'snapshot',
+    '33333333-3333-4333-8333-333333333333',
+    directory,
+    JSON.stringify({ providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash', variant: 'max' }),
+    'owned-test',
+    'store move test',
+    '2026-11-12T00:00:00.000Z',
+    '2026-11-12T00:00:00.000Z'
+  );
+}
+
+function move(
+  store: RuntimeStore,
+  reservationId: string,
+  fromDirectory: string,
+  targetDirectory: string,
+  requestedAt = '2026-11-12T00:00:00.000Z'
+): boolean {
+  return store.tryReserveMove({
+    nativeSessionId: SESSION_ID,
+    runtimeId: '11111111-1111-4111-8111-111111111111',
+    scopeId: '22222222-2222-4222-8222-222222222222',
+    fromDirectory,
+    targetDirectory,
+    reservationId,
+    state: 'pending',
+    requestedAt,
+    updatedAt: requestedAt
+  });
+}
+
+describe('runtime move reservation store transitions', () => {
+  it('uses non-overlapping reservation identities and conditional transitions', () => {
+    const db = databaseThrough();
+    insertSession(db, '/d0');
+    const store = new RuntimeStore(db as unknown as RuntimeDatabase);
+    const first = randomUUID();
+    const second = randomUUID();
+
+    expect(move(store, first, '/d0', '/d1')).toBe(true);
+    expect(move(store, second, '/d0', '/d1')).toBe(false);
+    expect(store.getPendingMove(SESSION_ID)).toMatchObject({
+      reservationId: first,
+      targetDirectory: '/d1',
+      state: 'pending'
+    });
+
+    expect(store.updatePendingMoveState(SESSION_ID, second, 'rejected')).toBe(false);
+    expect(store.clearPendingMove(SESSION_ID, second)).toBe(false);
+    expect(store.getPendingMove(SESSION_ID)).toMatchObject({
+      reservationId: first,
+      state: 'pending'
+    });
+
+    expect(store.completeMove(SESSION_ID, first, '/wrong', '/d1')).toBe(false);
+    expect(store.getPendingMove(SESSION_ID)?.reservationId).toBe(first);
+    const unchanged = db
+      .prepare('SELECT directory FROM runtime_sessions WHERE native_session_id = ?')
+      .get(SESSION_ID) as { directory: string };
+    expect(unchanged.directory).toBe('/d0');
+
+    expect(store.completeMove(SESSION_ID, first, '/d0', '/d1')).toBe(true);
+    expect(store.getPendingMove(SESSION_ID)).toBeUndefined();
+    const updated = db
+      .prepare('SELECT directory FROM runtime_sessions WHERE native_session_id = ?')
+      .get(SESSION_ID) as { directory: string };
+    expect(updated.directory).toBe('/d1');
+  });
+
+  it('rolls back the directory update when the reservation delete fails', () => {
+    const db = databaseThrough();
+    insertSession(db, '/d0');
+    const store = new RuntimeStore(db as unknown as RuntimeDatabase);
+    const reservation = randomUUID();
+    expect(move(store, reservation, '/d0', '/d1')).toBe(true);
+    db.exec(
+      `CREATE TRIGGER block_move_delete BEFORE DELETE ON runtime_session_moves
+       WHEN OLD.reservation_id = '${reservation}'
+       BEGIN SELECT RAISE(ABORT, 'blocked delete'); END;`
+    );
+
+    expect(() => store.completeMove(SESSION_ID, reservation, '/d0', '/d1')).toThrow(
+      'blocked delete'
+    );
+    const session = db
+      .prepare('SELECT directory FROM runtime_sessions WHERE native_session_id = ?')
+      .get(SESSION_ID) as { directory: string };
+    expect(session.directory).toBe('/d0');
+    expect(store.getPendingMove(SESSION_ID)?.reservationId).toBe(reservation);
+    db.exec('DROP TRIGGER block_move_delete');
+    expect(store.completeMove(SESSION_ID, reservation, '/d0', '/d1')).toBe(true);
+  });
+
+  it('backfills reservation identity for a pre-0003 pending move without losing it', () => {
+    expect(RUNTIME_SCHEMA_VERSION).toBe(3);
+    const db = databaseThrough(2);
+    insertSession(db, '/d0');
+    db.prepare(
+      `INSERT INTO runtime_session_moves
+       (native_session_id, runtime_id, scope_id, from_directory, target_directory, state,
+        requested_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`
+    ).run(
+      SESSION_ID,
+      '11111111-1111-4111-8111-111111111111',
+      '22222222-2222-4222-8222-222222222222',
+      '/d0',
+      '/d1',
+      '2026-11-12T00:00:00.000Z',
+      '2026-11-12T00:00:00.000Z'
+    );
+
+    for (const statement of runtimeMigrations[2]!.statements) db.exec(statement);
+    const store = new RuntimeStore(db as unknown as RuntimeDatabase);
+    const upgraded = store.getPendingMove(SESSION_ID);
+    expect(upgraded).toMatchObject({
+      targetDirectory: '/d1',
+      state: 'pending'
+    });
+    expect(upgraded?.reservationId).toMatch(/^[0-9a-f]{32}$/);
+    expect(move(store, randomUUID(), '/d0', '/d1')).toBe(false);
+    expect(store.getPendingMove(SESSION_ID)?.reservationId).toBe(upgraded?.reservationId);
+    expect(store.completeMove(SESSION_ID, upgraded!.reservationId, '/d0', '/d1')).toBe(true);
+    expect(store.getPendingMove(SESSION_ID)).toBeUndefined();
+  });
+});

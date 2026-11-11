@@ -62,6 +62,7 @@ export interface RuntimePendingMoveRow {
   readonly scopeId: string;
   readonly fromDirectory: string;
   readonly targetDirectory: string;
+  readonly reservationId: string;
   readonly state: 'pending' | 'rejected';
   readonly requestedAt: string;
   readonly updatedAt: string;
@@ -312,14 +313,15 @@ export class RuntimeStore {
     const result = this.#db
       .prepare(
         `INSERT INTO runtime_session_moves
-         (native_session_id, runtime_id, scope_id, from_directory, target_directory, state,
-          requested_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+         (native_session_id, runtime_id, scope_id, from_directory, target_directory,
+          reservation_id, state, requested_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
          ON CONFLICT(native_session_id) DO UPDATE SET
            runtime_id = excluded.runtime_id,
            scope_id = excluded.scope_id,
            from_directory = excluded.from_directory,
            target_directory = excluded.target_directory,
+           reservation_id = excluded.reservation_id,
            state = 'pending',
            requested_at = excluded.requested_at,
            updated_at = excluded.updated_at
@@ -331,6 +333,7 @@ export class RuntimeStore {
         move.scopeId,
         move.fromDirectory,
         move.targetDirectory,
+        move.reservationId,
         move.requestedAt,
         move.updatedAt
       );
@@ -341,14 +344,15 @@ export class RuntimeStore {
     this.#db
       .prepare(
         `INSERT INTO runtime_session_moves
-         (native_session_id, runtime_id, scope_id, from_directory, target_directory, state,
-          requested_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         (native_session_id, runtime_id, scope_id, from_directory, target_directory,
+          reservation_id, state, requested_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(native_session_id) DO UPDATE SET
            runtime_id = excluded.runtime_id,
            scope_id = excluded.scope_id,
            from_directory = excluded.from_directory,
            target_directory = excluded.target_directory,
+           reservation_id = excluded.reservation_id,
            state = excluded.state,
            requested_at = excluded.requested_at,
            updated_at = excluded.updated_at`
@@ -359,6 +363,7 @@ export class RuntimeStore {
         move.scopeId,
         move.fromDirectory,
         move.targetDirectory,
+        move.reservationId,
         move.state,
         move.requestedAt,
         move.updatedAt
@@ -377,23 +382,103 @@ export class RuntimeStore {
       scopeId: string(value.scope_id),
       fromDirectory: string(value.from_directory),
       targetDirectory: string(value.target_directory),
+      reservationId: string(value.reservation_id),
       state: value.state === 'rejected' ? 'rejected' : 'pending',
       requestedAt: string(value.requested_at),
       updatedAt: string(value.updated_at)
     };
   }
 
-  updatePendingMoveState(nativeSessionId: string, state: 'pending' | 'rejected'): void {
-    this.#db
+  updatePendingMoveState(
+    nativeSessionId: string,
+    reservationId: string,
+    state: 'pending' | 'rejected'
+  ): boolean {
+    const result = this.#db
       .prepare(
-        'UPDATE runtime_session_moves SET state = ?, updated_at = ? WHERE native_session_id = ?'
+        `UPDATE runtime_session_moves
+         SET state = ?, updated_at = ?
+         WHERE native_session_id = ? AND reservation_id = ? AND state = 'pending'`
       )
-      .run(state, new Date().toISOString(), nativeSessionId);
+      .run(state, new Date().toISOString(), nativeSessionId, reservationId);
+    return result.changes === 1;
   }
 
-  clearPendingMove(nativeSessionId: string): void {
-    this.#db
-      .prepare('DELETE FROM runtime_session_moves WHERE native_session_id = ?')
-      .run(nativeSessionId);
+  clearPendingMove(nativeSessionId: string, reservationId: string): boolean {
+    const result = this.#db
+      .prepare(
+        `DELETE FROM runtime_session_moves
+         WHERE native_session_id = ? AND reservation_id = ? AND state = 'pending'`
+      )
+      .run(nativeSessionId, reservationId);
+    return result.changes === 1;
+  }
+
+  /**
+   * Atomically confirm a move: verify the reservation generation and the
+   * Session's recorded source directory, update the directory and remove only
+   * that reservation. Any mismatch leaves both records untouched.
+   */
+  completeMove(
+    nativeSessionId: string,
+    reservationId: string,
+    expectedDirectory: string,
+    targetDirectory: string
+  ): boolean {
+    const now = new Date().toISOString();
+    try {
+      return this.#db.transaction(() => {
+        const move = this.#db
+          .prepare(
+            `SELECT from_directory, target_directory FROM runtime_session_moves
+             WHERE native_session_id = ? AND reservation_id = ? AND state = 'pending'`
+          )
+          .get(nativeSessionId, reservationId);
+        if (!move) throw new MoveTransitionConflict();
+        const moveRecord = record(move);
+        if (
+          string(moveRecord.from_directory) !== expectedDirectory ||
+          string(moveRecord.target_directory) !== targetDirectory
+        ) {
+          throw new MoveTransitionConflict();
+        }
+
+        const session = this.#db
+          .prepare('SELECT directory FROM runtime_sessions WHERE native_session_id = ?')
+          .get(nativeSessionId);
+        if (!session || string(record(session).directory) !== expectedDirectory) {
+          throw new MoveTransitionConflict();
+        }
+
+        const updated = this.#db
+          .prepare(
+            `UPDATE runtime_sessions
+             SET directory = ?, updated_at = ?
+             WHERE native_session_id = ? AND directory = ?`
+          )
+          .run(targetDirectory, now, nativeSessionId, expectedDirectory);
+        if (updated.changes !== 1) throw new MoveTransitionConflict();
+
+        const cleared = this.#db
+          .prepare(
+            `DELETE FROM runtime_session_moves
+             WHERE native_session_id = ? AND reservation_id = ? AND state = 'pending'
+               AND from_directory = ? AND target_directory = ?`
+          )
+          .run(nativeSessionId, reservationId, expectedDirectory, targetDirectory);
+        if (cleared.changes !== 1) throw new MoveTransitionConflict();
+        return true;
+      })();
+    } catch (error) {
+      if (error instanceof MoveTransitionConflict) return false;
+      throw error;
+    }
+  }
+}
+
+class MoveTransitionConflict extends Error {
+  constructor() {
+    super('move transition conflict');
+    this.name = 'MoveTransitionConflict';
   }
 }

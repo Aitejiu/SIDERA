@@ -3,7 +3,7 @@ export interface ModuleMigration {
   readonly statements: readonly string[];
 }
 
-export const RUNTIME_SCHEMA_VERSION = 2;
+export const RUNTIME_SCHEMA_VERSION = 3;
 
 export const runtimeMigrations: readonly ModuleMigration[] = [
   {
@@ -81,6 +81,15 @@ export const runtimeMigrations: readonly ModuleMigration[] = [
         requested_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );`
+    ]
+  },
+  {
+    id: '0003-runtime-move-reservation-id',
+    statements: [
+      `ALTER TABLE runtime_session_moves ADD COLUMN reservation_id TEXT;`,
+      `UPDATE runtime_session_moves
+       SET reservation_id = lower(hex(randomblob(16)))
+       WHERE reservation_id IS NULL;`
     ]
   }
 ];
