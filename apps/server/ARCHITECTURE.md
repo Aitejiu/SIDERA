@@ -33,8 +33,9 @@
 - `/api/runtime-configs`、`/api/roles`、`/api/resources` 的列表、创建、读取、修改（`expectedRevision`）和归档。
 - `/api/roles/:id/resolve` 返回有效设置、来源、scopeId、配置修订与 missing。
 - `/api/credentials` 元数据列表/创建；`PUT /api/credentials/:id/secret` 轮换；`POST /api/credentials/:id/revoke`。响应和日志不含秘密原文。
-- 所有写请求要求 loopback Host、若带 Origin 必须是本机 loopback，且使用 `application/json`；跨站/非 JSON 写入在解析前拒绝。读请求不受此限制。
-- 请求体未知字段、非法 UUID/revision/reference 交由 catalog 校验，返回可操作的 400/404/409/503；不返回堆栈或秘密。
+- 所有写请求要求真实的 loopback socket peer、精确 loopback Host；若带 Origin 必须是本机 loopback，且使用 `application/json`；跨站/非 JSON 写入在解析前拒绝。`X-Forwarded-For` 不参与判断；读取请求不受写入限制。
+- `WORKBENCH_HOST` 只接受 `localhost`、严格 127/8 IPv4 或 `::1`，拒绝 wildcard、DNS 和非 loopback 地址。Vite 开发代理仍按同一端口/主机约定工作。
+- 请求体未知字段、非法 UUID/revision/reference 交由 catalog 校验，返回可操作的 400/404/409/503；archive 只接受 `expectedRevision`，其他字段 400 且不改变状态；不返回堆栈或秘密。
 
 ## 健康接口的真实语义
 

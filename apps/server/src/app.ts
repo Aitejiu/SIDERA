@@ -22,6 +22,7 @@ import {
 } from '@workbench/runtime';
 
 import { createWorkbenchModules, type WorkbenchModules } from './composition.js';
+import { isLoopbackHost, isLoopbackPeer } from './config.js';
 import { catalogErrorStatus, registerCatalogRoutes, sendCatalogError } from './routes/catalog.js';
 import { acquireServiceLock, type ServiceLock } from './storage/lock.js';
 import { openDatabase, type DatabaseHandle } from './storage/database.js';
@@ -84,22 +85,19 @@ function databaseHealthy(database: DatabaseHandle): boolean {
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
-function normalizedHostname(value: string): string {
-  return value.trim().toLowerCase().replace(/^\[|\]$/g, '');
-}
-
-function isLoopbackHost(value: string): boolean {
-  const host = normalizedHostname(value);
-  return host === 'localhost' || host === '::1' || host === '127.0.0.1' || host.startsWith('127.');
-}
-
 function registerLocalWriteGuard(app: FastifyInstance): void {
   app.addHook('onRequest', async (request, reply) => {
     if (!MUTATING_METHODS.has(request.method.toUpperCase())) return;
+    if (!isLoopbackPeer(request.raw.socket.remoteAddress)) {
+      return reply.code(403).send({
+        error: 'forbidden_peer',
+        message: 'Writes are limited to a loopback socket peer.'
+      });
+    }
     if (!isLoopbackHost(request.hostname)) {
       return reply.code(403).send({
         error: 'forbidden_host',
-        message: 'Writes are limited to the local loopback host.'
+        message: 'Writes are limited to a loopback Host header.'
       });
     }
     const origin = request.headers.origin;

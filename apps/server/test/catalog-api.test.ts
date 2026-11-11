@@ -205,6 +205,37 @@ describe('catalog HTTP API', () => {
       thinking: 'chat-override'
     });
 
+    const unknownArchive = await inject(workbench, 'POST', `/api/roles/${role.roleId}/archive`, {
+      payload: { expectedRevision: 2, unexpected: true }
+    });
+    expect(unknownArchive.statusCode).toBe(400);
+    expect((await inject(workbench, 'GET', `/api/roles/${role.roleId}`)).json().data.archived).toBe(
+      false
+    );
+
+    const unknownConfigArchive = await inject(
+      workbench,
+      'POST',
+      `/api/runtime-configs/${config.runtimeConfigId}/archive`,
+      { payload: { expectedRevision: 1, unexpected: true } }
+    );
+    expect(unknownConfigArchive.statusCode).toBe(400);
+    expect(
+      (await inject(workbench, 'GET', `/api/runtime-configs/${config.runtimeConfigId}`)).json().data
+        .archived
+    ).toBe(false);
+
+    const unknownResourceArchive = await inject(
+      workbench,
+      'POST',
+      `/api/resources/${skill.resourceId}/archive`,
+      { payload: { expectedRevision: 1, unexpected: true } }
+    );
+    expect(unknownResourceArchive.statusCode).toBe(400);
+    expect(
+      (await inject(workbench, 'GET', `/api/resources/${skill.resourceId}`)).json().data.archived
+    ).toBe(false);
+
     const archiveResponse = await inject(workbench, 'POST', `/api/roles/${role.roleId}/archive`, {
       payload: { expectedRevision: 2 }
     });
@@ -226,6 +257,57 @@ describe('catalog HTTP API', () => {
     const restored = await inject(restarted, 'GET', `/api/roles/${secondRoleResponse.json().data.roleId}`);
     expect(restored.statusCode).toBe(200);
     expect(restored.json().data.name).toBe('Researcher');
+  });
+
+  it('clears optional overrides with explicit null over HTTP', async () => {
+    const workbench = await createApp(temporaryDirectory(), new FakeSecretStore());
+    const configResponse = await inject(workbench, 'POST', '/api/runtime-configs', {
+      payload: {
+        name: 'Config',
+        runtimeId: RUNTIME_ID,
+        model: { providerId: 'p', modelId: 'config-model' },
+        nativeDefaults: { model: { providerId: 'p', modelId: 'native-model' } }
+      }
+    });
+    const config = configResponse.json().data;
+    const roleResponse = await inject(workbench, 'POST', '/api/roles', {
+      payload: {
+        name: 'Role',
+        instructions: 'keep instructions',
+        runtimeConfigId: config.runtimeConfigId,
+        model: { providerId: 'p', modelId: 'role-model' },
+        thinking: { variant: 'high' }
+      }
+    });
+    const role = roleResponse.json().data;
+
+    const clearedModel = await inject(workbench, 'PATCH', `/api/roles/${role.roleId}`, {
+      payload: { expectedRevision: 1, model: null }
+    });
+    expect(clearedModel.statusCode).toBe(200);
+    expect(clearedModel.json().data.model).toBeUndefined();
+    expect(clearedModel.json().data.thinking).toEqual({ variant: 'high' });
+    expect(clearedModel.json().data.instructions).toBe('keep instructions');
+
+    const clearedAll = await inject(workbench, 'PATCH', `/api/roles/${role.roleId}`, {
+      payload: { expectedRevision: 2, thinking: null, runtimeConfigId: null }
+    });
+    expect(clearedAll.statusCode).toBe(200);
+    expect(clearedAll.json().data.runtimeConfigId).toBeUndefined();
+    expect(clearedAll.json().data.thinking).toBeUndefined();
+    expect(clearedAll.json().data.model).toBeUndefined();
+    expect(clearedAll.json().data.missing).toEqual(expect.arrayContaining(['runtime-config']));
+
+    const clearedConfig = await inject(
+      workbench,
+      'PATCH',
+      `/api/runtime-configs/${config.runtimeConfigId}`,
+      { payload: { expectedRevision: 1, model: null, nativeDefaults: null, runtimeId: null } }
+    );
+    expect(clearedConfig.statusCode).toBe(200);
+    expect(clearedConfig.json().data.model).toBeUndefined();
+    expect(clearedConfig.json().data.nativeDefaults).toBeUndefined();
+    expect(clearedConfig.json().data.runtimeId).toBeUndefined();
   });
 
   it('keeps raw secrets out of HTTP responses and SQLite', async () => {
@@ -255,7 +337,7 @@ describe('catalog HTTP API', () => {
       { payload: { expectedVersion: credential.version, secret: 'sk-w03-api-rotated' } }
     );
     expect(rotateResponse.statusCode).toBe(200);
-    expect(rotateResponse.json().data.version).toBe(2);
+    expect(rotateResponse.json().data.version).toBe(4);
     expect(JSON.stringify(rotateResponse.json())).not.toContain('sk-w03-api-rotated');
 
     const tables = workbench.database.db
@@ -271,7 +353,7 @@ describe('catalog HTTP API', () => {
       workbench,
       'POST',
       `/api/credentials/${credential.credentialId}/revoke`,
-      { payload: { expectedVersion: 2 } }
+      { payload: { expectedVersion: 4 } }
     );
     expect(revokeResponse.statusCode).toBe(200);
     expect(revokeResponse.json().data.status).toBe('revoked');

@@ -120,6 +120,7 @@ export function registerCatalogRoutes(app: FastifyInstance, catalog: CatalogModu
   });
   app.post('/api/roles/:roleId/archive', async (request) => {
     const body = bodyObject(request.body);
+    checkKeys(body, ['expectedRevision']);
     return {
       data: await service.archiveRole(params(request).roleId ?? '', expectedRevision(body))
     };
@@ -176,6 +177,7 @@ export function registerCatalogRoutes(app: FastifyInstance, catalog: CatalogModu
   });
   app.post('/api/runtime-configs/:runtimeConfigId/archive', async (request) => {
     const body = bodyObject(request.body);
+    checkKeys(body, ['expectedRevision']);
     return {
       data: await service.archiveRuntimeConfig(
         params(request).runtimeConfigId ?? '',
@@ -213,6 +215,7 @@ export function registerCatalogRoutes(app: FastifyInstance, catalog: CatalogModu
   });
   app.post('/api/resources/:resourceId/archive', async (request) => {
     const body = bodyObject(request.body);
+    checkKeys(body, ['expectedRevision']);
     return {
       data: await service.archiveResource(
         params(request).resourceId ?? '',

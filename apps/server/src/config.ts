@@ -5,6 +5,36 @@ import { fileURLToPath } from 'node:url';
 export const DEFAULT_HOST = '127.0.0.1';
 export const DEFAULT_PORT = 4519;
 
+function stripBrackets(value: string): string {
+  return value.startsWith('[') && value.endsWith(']') ? value.slice(1, -1) : value;
+}
+
+function isIpv4Loopback(value: string): boolean {
+  const parts = value.split('.');
+  if (parts.length !== 4 || parts[0] !== '127') return false;
+  return parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) >= 0 && Number(part) <= 255);
+}
+
+/**
+ * Strict local host check for configuration and request headers. A DNS name
+ * such as 127.attacker.example is not loopback; wildcard binds are excluded.
+ */
+export function isLoopbackHost(value: string): boolean {
+  const host = stripBrackets(value.trim().toLowerCase());
+  return host === 'localhost' || host === '::1' || isIpv4Loopback(host);
+}
+
+export function normalizePeerAddress(value: string | undefined): string {
+  const address = value?.trim().toLowerCase() ?? '';
+  if (address.startsWith('::ffff:')) return address.slice('::ffff:'.length);
+  return stripBrackets(address);
+}
+
+export function isLoopbackPeer(value: string | undefined): boolean {
+  const address = normalizePeerAddress(value);
+  return address === '::1' || isIpv4Loopback(address);
+}
+
 export class WorkbenchConfigError extends Error {
   constructor(message: string) {
     super(message);
@@ -55,7 +85,13 @@ export function resolveServerConfig(
   env: NodeJS.ProcessEnv = process.env,
   options: ResolveDataDirOptions = {}
 ): ServerConfig {
-  const host = env.WORKBENCH_HOST?.trim() || DEFAULT_HOST;
+  const rawHost = env.WORKBENCH_HOST?.trim() || DEFAULT_HOST;
+  const host = stripBrackets(rawHost);
+  if (!isLoopbackHost(host)) {
+    throw new WorkbenchConfigError(
+      "WORKBENCH_HOST must be 'localhost', a 127/8 loopback IPv4 address, or '::1'; wildcard, DNS and non-loopback addresses are not supported."
+    );
+  }
   const rawPort = env.WORKBENCH_PORT?.trim();
   const port = rawPort === undefined || rawPort === '' ? DEFAULT_PORT : Number(rawPort);
 
