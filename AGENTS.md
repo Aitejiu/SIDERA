@@ -1,30 +1,30 @@
 # Agent Workbench 开发规则
 
-本规则仅适用于此独立项目。开始项目工作前先读 ARCHITECTURE.md，再读当前计划及受影响模块说明。零工具 READY 先于任何项目读取；Main 发 GO 后才开始。
+本规则仅适用于此独立项目。开始项目工作前先读 ARCHITECTURE.md，再读当前计划及受影响模块说明。零工具 READY 先于任何项目读取；模块启动取得 Main 的 GO，模块内后续轮次按已授权闭环由原 Executor 派发，不重复等待 Main。
 
 ## 三角色与最新模型决定（2026-11-11）
 
-- Main：需求、架构、设计、实施/修复计划、源码检查、诊断、调度和最终验收。Main 不写产品实现代码或测试。
-- Executor：代码和测试，严格按 Main 当前有界计划。用户最新指定本机 OpenCode，`opencode-go/deepseek-v4.1-flash#max`；实际模型名 DeepSeek V4.1 Flash 1017，reasoningEffort=max。先 READY、核对真实 Session/消息元数据再 GO；无匹配路由则停止派发，不能自行换模型或 Provider。
-- Reviewer：只读独立代码/UI 审查，显式 `gpt-6.1-sol`、reasoning effort=max、`--no-daemon`，Main 核对实际元数据后 GO。每轮先读 [REVIEW.md](REVIEW.md)，按风险深度、证据筛选和增量复核流程执行；执行者不能审自己的改动。
+- Main：需求、架构、设计、模块实施计划、争议诊断和模块最终验收。Main 不写产品实现代码或测试。用户最新授权模块内普通修复由 Executor/Reviewer 直接闭环，不再每轮交回 Main。
+- Executor：按 Main 有界模块计划写代码/测试，核实普通review发现、记录范围内修复小计划和轮次改进，并组织同一审查岗位复核。用户指定本机 OpenCode，`opencode-go/deepseek-v4.1-flash#max`；实际模型名 DeepSeek V4.1 Flash 1017，reasoningEffort=max。先 READY、核对真实 Session/消息元数据再 GO；无匹配路由则停止派发，不能自行换模型或 Provider。
+- Reviewer：只读独立代码/UI 审查，显式 `gpt-6.1-sol`、reasoning effort=max、`--no-daemon`。模块启动由 Main 核对实际元数据并授权；模块内后续新上下文由原 Executor 按同一规则核验后 GO，不逐轮等待 Main。每轮先读 [REVIEW.md](REVIEW.md)，按风险深度、证据筛选和增量复核流程执行；执行者不能审自己的改动。
 
-所有开发角色在可见 Herdr/hc 终端中运行。启动参数/原生会话设置选模型，提示词不算模型选择。不改全局配置，不复用不同模型的旧执行上下文。终端身份和模型证据写 docs/private/development。任一角色均不得派生额外 Agent。
+所有开发角色在可见 Herdr/hc 终端中运行。启动参数/原生会话设置选模型，提示词不算模型选择。不改全局配置，不复用不同模型的旧执行上下文。终端身份和模型证据写 docs/private/development。任一角色均不得派生额外 Agent。模块内 Executor 可按 Main 预置规则刷新既有 Reviewer 终端的原生聊天上下文（如已核实的 `/new`），不创建额外角色/进程；新上下文仍须零工具 READY 和实际模型/max核验后再 GO。
 
 执行者持续使用 registry 中同一个原生 Session；换任务、修复或上下文变长均沿原会话继续，需要时压缩或用原 Session ID 恢复，不自行新建替代会话。原会话确实无法恢复或模型路由不匹配时，保留现场并向用户报告，再决定替换。
 
 新的 review 轮次默认使用独立新会话，UI 审查必须每轮新上下文；已在进行的轮次不因此重开。每种角色只保留一个当前终端；替换 reviewer 时保留回执并关闭本项目旧的空闲 reviewer 终端。
 
-角色结束写回执后，向已核实身份的 Main 终端发送完成通知。不持续轮询或阻塞等待；遇到实际异常或收到进度问题时才定点检查。终端/Session ID 和通知去向记录在本项目 registry，不改全局配置。
+模块内 Executor 完成一轮后通知已核实的 Reviewer；普通 REPAIR/补证结果由 Reviewer 直接通知原 Executor。只有模块完成、双方无法解决的争议/阻塞或越过批准边界时交 Main。按消息接续，不持续轮询或阻塞等待。终端/Session ID 和通知路由记录在本项目 registry，不改全局配置。
 
-## 每轮复盘后再派发（用户 2026-11-11 明确）
+## 模块内闭环与交付（用户 2026-11-11 最新决定）
 
-每轮 review 结束后，Main 必须先检查该轮执行和审查本身：交付是否匹配计划/模块边界，验证是否有效，审查是否有证据、误报或漏项，沟通是否造成重复工作。按 [迭代规则](docs/private/development/iteration-rules.md) 记录结论。
+Main 先定义模块目标、可写路径、公开接口、保留行为、验证/完成条件和争议边界。模块内每轮 review 后由 Executor 核实发现并记录执行/审查反馈，Reviewer 独立复核；需要改进时先沉淀本模块的迭代措辞、规则和修复小计划，再开始下一轮。按 [迭代规则](docs/private/development/iteration-rules.md) 保留记录。
 
-有改进时，先沉淀适用范围、触发条件、具体动作和完成证据，更新派发措辞/规则及修复计划；下一轮 GO 必须引用适用规则并写明如何执行，再交给原执行者会话。没有新增规则也记录“无新增”及检查依据。review 完成不等于允许立刻派发下一轮；复盘和规则沉淀完成后才 GO。普通轮次由 Main 自行推进，不增加用户逐轮批准。
+普通修复/补证无需 Main 逐轮确认。涉及新产品行为、模块职责/接口/权限改变，双方有无法用既有依据解决的争议，或达到既定三轮上限仍不能收敛时，保留证据和双方意见交 Main。模块完成提交固定commit、证据、全部发现处理/迭代记录与未验项，Main再汇总检查两方表现和接受模块；独立审查仍不代替人工体验。
 
 ## 推进与回执
 
-按 docs/private/progress.md 的顺序推进。用户已经授权普通开发、真实模型验证和局部修复，无需反复申请批次/prompt上限。执行者遇到 bug 返回事实给 Main，由 Main 诊断、写修复计划后再执行；不能为跑通而改模块职责、缩减已确认能力或绕过权限。
+按 docs/private/progress.md 的顺序推进。用户已经授权普通开发、真实模型验证和局部修复，无需反复申请批次/prompt上限。范围内的确定性bug由执行/审查闭环；争议和超范围事项交 Main。不能为跑通而改模块职责、缩减已确认能力或绕过权限。
 
 任务必须写清目标、公开接口、精确写路径、基线、保留行为、验证和停点。超出边界或真正产品决策交 Main；普通实现选择和计划内修复不用问用户。暂停时停止 owned 角色工作并保留编辑；超时先检查同一终端，不重复派发。
 
