@@ -20,6 +20,8 @@ Reviewer 报 ACCEPT、REPAIR、INCOMPLETE、STOP_SCOPE 或 NEEDS_USER，并给�
 
 本机已有 SIDERA、Multica 是只读参照，不修改其源码/数据库，不恢复其暂停任务。产品使用与开发角色的模型配置是两回事。
 
+用户要求现有代码/数据合同可复用则复用，并能后续逐模块拼回 SIDERA。按 docs/private/references/sidera-reuse-and-composition.md 的清单迁入/抽取并记录来源；基础运行能力必须可被无 chat/Web 的宿主使用。不能因独立仓库而全量重写，也不能依靠运行时 import兄弟仓库来假装独立。
+
 ## 私有资料
 
 docs/private 保存设计、计划、运行/模型/审查证据和进度，保持本地。秘密使用受控来源，不贴回执。README 面向用户，公开 API 文档面向消费者。本轮仅个人本地使用，不创建远端或推送。
