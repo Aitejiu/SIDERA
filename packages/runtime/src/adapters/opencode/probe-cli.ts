@@ -1,17 +1,23 @@
 /**
- * W02 probe runner. It connects to an already running isolated OpenCode server;
- * it never starts a model turn. The password is read from the environment so it
- * does not appear in process arguments.
- *
- * Required environment:
+ * W02-F1 probe runner. Required environment:
  *   OPENCODE_BASE_URL, OPENCODE_PASSWORD, W02_ALPHA_DIR, W02_BETA_DIR
  * Optional:
- *   W02_REPORT_PATH, W02_HISTORY_SESSION_ID, W02_MODEL_AGENT
+ *   W02_PROBE_MODE=metadata-only|safe-empty-session (default metadata-only)
+ *   W02_PROBE_RUN_ID, W02_PROBE_AGENT_ID, W02_REPORT_PATH
+ *
+ * This runner never calls prompt/command/synthetic/shell/approval/inbox/event
+ * endpoints. The password is read from the environment, never argv or logs.
  */
+import { randomUUID } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 
-import { OpenCodeHttpClient } from './client.js';
-import { runOpenCodeProbe } from './probe.js';
+import { SafeProbeClient } from './safe-client.js';
+import {
+  W02_PROBE_MODEL,
+  createProbeOwnershipManifest,
+  isLoopbackBaseUrl
+} from './probe-policy.js';
+import { runOpenCodeProbe, type ProbeMode } from './probe.js';
 
 function required(name: string): string {
   const value = process.env[name]?.trim();
@@ -19,28 +25,52 @@ function required(name: string): string {
   return value;
 }
 
+function parseMode(): ProbeMode {
+  const raw = process.env.W02_PROBE_MODE?.trim() || 'metadata-only';
+  if (raw !== 'metadata-only' && raw !== 'safe-empty-session') {
+    throw new Error("W02_PROBE_MODE must be 'metadata-only' or 'safe-empty-session'.");
+  }
+  return raw;
+}
+
 async function main(): Promise<void> {
-  const client = new OpenCodeHttpClient({
-    baseUrl: required('OPENCODE_BASE_URL'),
-    password: required('OPENCODE_PASSWORD')
+  const baseUrl = required('OPENCODE_BASE_URL');
+  if (!isLoopbackBaseUrl(baseUrl)) {
+    throw new Error('OPENCODE_BASE_URL must be a loopback HTTP server.');
+  }
+  const alphaDirectory = required('W02_ALPHA_DIR');
+  const betaDirectory = required('W02_BETA_DIR');
+  const probeRunId = process.env.W02_PROBE_RUN_ID?.trim() || randomUUID();
+  const agentId = process.env.W02_PROBE_AGENT_ID?.trim() || 'probe-alpha';
+
+  const manifest = createProbeOwnershipManifest({
+    probeRunId,
+    allowedDirectories: [alphaDirectory, betaDirectory],
+    allowedAgents: [agentId]
+  });
+  const client = new SafeProbeClient({
+    baseUrl,
+    password: required('OPENCODE_PASSWORD'),
+    model: W02_PROBE_MODEL,
+    manifest
   });
 
   const report = await runOpenCodeProbe({
     client,
-    alphaDirectory: required('W02_ALPHA_DIR'),
-    betaDirectory: required('W02_BETA_DIR'),
-    ...(process.env.W02_HISTORY_SESSION_ID
-      ? { historySessionId: process.env.W02_HISTORY_SESSION_ID }
-      : {}),
-    ...(process.env.W02_AGENT_ID ? { agentId: process.env.W02_AGENT_ID } : {})
+    alphaDirectory,
+    betaDirectory,
+    mode: parseMode(),
+    agentId
   });
 
-  const path = process.env.W02_REPORT_PATH;
-  if (path) writeFileSync(path, `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600 });
+  const reportPath = process.env.W02_REPORT_PATH;
+  if (reportPath) writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600 });
 
   console.log(
     JSON.stringify(
       {
+        mode: report.mode,
+        probeRunId,
         runtimeVersion: report.runtimeVersion,
         checks: report.checks.map((check) => ({
           id: check.id,

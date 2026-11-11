@@ -24,12 +24,18 @@ import {
 
 export type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
 
+export interface RequestPolicy {
+  assertRequest(method: string, url: URL): void;
+}
+
 export interface OpenCodeHttpClientOptions {
   readonly baseUrl: string;
   /** The per-process password printed by `opencode serve`; never logged. */
   readonly password: string;
   readonly fetchImpl?: FetchLike;
   readonly timeoutMs?: number;
+  /** Optional hard allowlist applied before every network call. */
+  readonly requestPolicy?: RequestPolicy;
 }
 
 export class OpenCodeApiError extends Error {
@@ -54,6 +60,7 @@ export interface OpenCodeCreateSessionInput {
   readonly title?: string;
   readonly directory: string;
   readonly model?: NativeModelRef;
+  readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
 function parseErrorBody(text: string): { tag?: string; message: string } {
@@ -101,6 +108,7 @@ export class OpenCodeHttpClient {
   readonly #authorization: string;
   readonly #fetch: FetchLike;
   readonly #timeoutMs: number;
+  readonly #requestPolicy: RequestPolicy | undefined;
 
   constructor(options: OpenCodeHttpClientOptions) {
     if (options.password.trim() === '') {
@@ -112,6 +120,7 @@ export class OpenCodeHttpClient {
     this.#authorization = `Basic ${Buffer.from(`opencode:${options.password}`, 'utf8').toString('base64')}`;
     this.#fetch = options.fetchImpl ?? fetch;
     this.#timeoutMs = options.timeoutMs ?? 15_000;
+    this.#requestPolicy = options.requestPolicy;
   }
 
   #url(path: string, query?: Readonly<Record<string, string | undefined>>): URL {
@@ -135,6 +144,7 @@ export class OpenCodeHttpClient {
     };
     if (body !== undefined) headers['content-type'] = 'application/json';
 
+    this.#requestPolicy?.assertRequest(method, url);
     const response = await this.#fetch(url, {
       method,
       headers,
@@ -177,7 +187,8 @@ export class OpenCodeHttpClient {
     const body = {
       title: input.title ?? null,
       location: { directory: input.directory },
-      ...(input.model ? { model: input.model } : {})
+      ...(input.model ? { model: input.model } : {}),
+      ...(input.metadata === undefined ? {} : { metadata: input.metadata })
     };
     return parseSessionEnvelope(await this.#json('POST', '/api/session', body));
   }
@@ -271,6 +282,7 @@ export class OpenCodeHttpClient {
     const url = this.#url('/api/event');
     for (const type of options.types ?? []) url.searchParams.append('types', type);
 
+    this.#requestPolicy?.assertRequest('GET', url);
     const response = await this.#fetch(url, {
       headers: {
         accept: 'text/event-stream',

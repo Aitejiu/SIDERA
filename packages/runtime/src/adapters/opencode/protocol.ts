@@ -49,6 +49,7 @@ export interface NativeSessionInfo {
   readonly location: NativeLocation;
   readonly subpath?: string;
   readonly outcome?: 'succeeded' | 'failed' | 'interrupted';
+  readonly metadata?: Readonly<Record<string, unknown>>;
   readonly time: {
     readonly created: number;
     readonly updated: number;
@@ -241,6 +242,7 @@ export function parseSessionInfo(value: unknown): NativeSessionInfo {
   const agent = optionalString(record.agent);
   const subpath = optionalString(record.subpath);
   const model = record.model === undefined ? undefined : parseModelRef(record.model, 'session.model');
+  const metadata = isRecord(record.metadata) ? record.metadata : undefined;
   const outcome =
     record.outcome === 'succeeded' || record.outcome === 'failed' || record.outcome === 'interrupted'
       ? record.outcome
@@ -252,6 +254,7 @@ export function parseSessionInfo(value: unknown): NativeSessionInfo {
     ...(agent === undefined ? {} : { agent }),
     ...(model === undefined ? {} : { model }),
     ...(subpath === undefined ? {} : { subpath }),
+    ...(metadata === undefined ? {} : { metadata }),
     ...(outcome === undefined ? {} : { outcome })
   };
 }

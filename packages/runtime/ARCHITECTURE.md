@@ -41,3 +41,12 @@ W01 默认 gateway 明确返回 `runtime_unavailable` / `not_implemented`，不�
 ## 原生适配
 
 W02 的 OpenCode 协议探针位于 `src/adapters/opencode`。探针代码和证据不放公共入口的默认导入路径，避免导入模块即探测安装。
+
+### W02-F1 安全探针边界
+
+- `probe-policy.ts` 提供方法/路径 allowlist：仅 GET 元数据与 POST create/move/model/agent/interrupt；prompt、command、synthetic、shell、审批、inbox/resume、fork、compact、revert、event 等在 fetch 前拒绝。探针没有任意 URL/原生操作入口。
+- 新 Session 必须在 create 时携带显式 `opencode-go/deepseek-v4.1-flash#max`，读回核对；模型目录未 ready 时只做 metadata-only，不用免费默认模型替代。
+- `probe-safe-client.ts` 只暴露 named safe-empty 操作，校验 owned manifest（probeRunId/metadata/title/allowed dirs）、idle 和 empty；旧 W02 Session 只读。
+- 初始 location 的 Skill/MCP 列表可能短暂为空；`readScopeInventory` 重试，空列表标 unconfirmed，不能算隔离通过。
+- F1 仅做元数据检查；真实 Skill/MCP、活动中断、审批和跨 Git 根迁移留 W04/W08/W11。
+
