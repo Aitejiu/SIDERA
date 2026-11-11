@@ -454,6 +454,31 @@ describe('W04A owned process lifecycle', () => {
     spawner.children[0]?.exit(0, 'SIGKILL');
     run.db.close();
   });
+
+  it('reports a startup child whose first termination did not confirm exit', async () => {
+    const spawner = new FakeSpawner({ autoBanner: false, ignoreKill: true });
+    const run = managerHarness({
+      spawner,
+      fetchImpl: async () => Response.json({ version: '2.2.7', pid: 4301 }),
+      startupTimeoutMs: 10,
+      terminationGraceMs: 5,
+      terminationTimeoutMs: 5
+    });
+    await expect(run.manager.acquire(run.acquireInput())).rejects.toMatchObject({
+      reasonCode: 'startup_timeout_release_unknown'
+    });
+    await expect(run.manager.dispose()).rejects.toMatchObject({
+      reasonCode: 'resource_release_incomplete'
+    });
+    expect(spawner.children[0]?.killSignals).toEqual([
+      'SIGTERM',
+      'SIGKILL',
+      'SIGTERM',
+      'SIGKILL'
+    ]);
+    spawner.children[0]?.exit(0, 'SIGKILL');
+    run.db.close();
+  });
 });
 
 class SecondIgnoresKillSpawner extends FakeSpawner {

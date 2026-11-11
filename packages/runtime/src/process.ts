@@ -232,6 +232,7 @@ export class OpenCodeProcessManager {
   readonly #pooled = new Map<string, PooledProcess>();
   readonly #byProcessId = new Map<string, PooledProcess>();
   readonly #pending = new Map<string, PendingStart>();
+  readonly #starting = new Set<OwnedChild>();
   readonly #cleanup = new Map<string, Promise<RuntimeProcessExit>>();
   #closing = false;
   #resolveClosing: () => void = () => undefined;
@@ -373,6 +374,7 @@ export class OpenCodeProcessManager {
 
     const childPid = child.pid;
     const owned = ownedChild(child);
+    this.#starting.add(owned);
     let stdoutBuffer = '';
     let stderrTail = '';
     let password: string | undefined;
@@ -553,6 +555,7 @@ export class OpenCodeProcessManager {
     }
 
     const pooled: PooledProcess = { managed, owned, holders: 0, state: 'ready' };
+    this.#starting.delete(owned);
     this.#byProcessId.set(processId, pooled);
     owned.setExitObserver(() => this.#observeUnexpectedExit(pooled));
     return pooled;
@@ -591,6 +594,7 @@ export class OpenCodeProcessManager {
     const alreadyExited = owned.exited() !== undefined;
     const noProcess = owned.child.pid === undefined && owned.error() !== undefined;
     const released = alreadyExited || noProcess ? true : await this.#terminate(owned);
+    if (released) this.#starting.delete(owned);
     throw new RuntimeModuleError(
       'runtime_unavailable',
       message,
@@ -764,6 +768,15 @@ export class OpenCodeProcessManager {
     ];
     await Promise.all(pending.map((promise) => promise.catch(() => undefined)));
 
+    const startingResults = await Promise.allSettled(
+      [...this.#starting].map(async (owned) => {
+        if (!(await this.#terminate(owned))) {
+          throw new Error('startup child did not confirm exit');
+        }
+        this.#starting.delete(owned);
+      })
+    );
+
     // The reusable cache is not the ownership set. A process removed from it by
     // an in-progress or failed close still belongs to this manager.
     const processIds = new Set<string>([
@@ -774,7 +787,10 @@ export class OpenCodeProcessManager {
     const results = await Promise.allSettled(
       [...processIds].map((processId) => this.closeProcess(processId))
     );
-    const failures = results.filter((result) => result.status === 'rejected');
+    const failures = [
+      ...startingResults.filter((result) => result.status === 'rejected'),
+      ...results.filter((result) => result.status === 'rejected')
+    ];
     if (failures.length > 0) {
       throw new RuntimeModuleError(
         'runtime_unavailable',
