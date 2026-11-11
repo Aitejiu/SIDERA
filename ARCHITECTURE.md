@@ -55,4 +55,6 @@ catalog/runtime 提供不依赖 chat/Web/浏览器身份的公开能力和显式
 
 详细私有设计和顺序计划见 docs/private/specs/2026-11-11-agent-workbench-design.md 与 docs/private/plans/2026-11-11-agent-workbench-implementation.md；进度唯一入口 docs/private/progress.md。缺少私有文档的消费者仍可从本架构及未来公开 API 文档理解模块边界。
 
+已实现接口说明见 [公开模块 API](docs/api/README.md)。文档只描述已接受的接口，不把配置记录或接口预留当成真实模型/页面验收。
+
 首版尚在建立阶段，设计不是完成声明。独立审查、真实使用与用户人工体验分别记录。
