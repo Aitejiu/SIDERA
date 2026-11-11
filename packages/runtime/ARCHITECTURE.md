@@ -44,9 +44,11 @@ W02 的 OpenCode 协议探针位于 `src/adapters/opencode`。探针代码和证
 
 ### W04A 安装、准备与 owned Session
 
-- `RuntimeInstallationRegistry` 显式登记绝对可执行路径并只调用 `--version`；不扫盘、不复制 binary、不隐式拉起 server。`RuntimeRegistry` 会列出静态 adapter 与已登记安装。
+- `RuntimeInstallationRegistry` 显式登记绝对可执行路径并只调用 `--version`；不扫盘、不复制 binary、不隐式拉起 server。`kind` 为通用字符串，当前仅 `opencode`，其他 kind 在 probe/进程前拒绝。`RuntimeRegistry` 会列出静态 adapter 与已登记安装。
+- Native module 不绑定固定安装；`RuntimePreparationRequest.runtimeId` 显式选择，内部按 runtimeId 懒建/复用 process manager/facade；同一 module 可分别使用多个安装。Catalog `resolveExecution` 返回 runtimeConfig 快照中的 runtimeId。
+- `RuntimeAuthorizer` 接收 runtimeId、workspaceDirectory、preparationId/nativeSessionId；UUID 和真实可访问 workspace 在 secret/路径/spawn 前校验。未注入 authorizer/secret reader 时 native 操作不可用。
 - `runtimeMigrations` 拥有安装、进程、preparation、Session 与 operation 表；server 只应用迁移并注入 SQLite，不直接查表。
-- `RuntimeNativeSessionService.prepare` 使用 catalog 注入的 versioned SecretReader（runtime 不 import catalog），生成 alias/provider/env/policy/agent 配置；scope config 与安装级 native data 分离。默认 authorizer 未注入时无 native preparation。
+- `RuntimeNativeSessionService.prepare` 使用 catalog 注入的 versioned SecretReader（runtime 不 import catalog），生成 alias/provider/env/policy/agent 配置；scope config 与安装级 native data 分离。公开 `RuntimePreparation` 只含 preparationId/runtimeId/scope/model/agent/workspace/status，不含 port、config/data 路径或原生 client。默认 authorizer 未注入时无 native preparation。
 - `OpenCodeProcessManager` 只向子进程交付 PATH/HOME/TMPDIR/语言/XDG/OPENCODE_CONFIG_DIR 及本次 model key；password 仅内存；`/api/info` 核对 pid；并发同 scope+snapshot 只 spawn 一次；close 只操作 owned child。
 - `createSession/getSession/moveSession` 使用显式 owned id、model/agent/location/metadata 读回；外部 sessionId 不接管；无 prompt/command/synthetic/shell/审批。
 - 真实 2.2.7 fake-key metadata check 已通过；真实 API Key、prompt/事件/执行仍属 W04B。

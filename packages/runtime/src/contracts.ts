@@ -187,7 +187,8 @@ export interface RuntimeInstallation {
 
 export interface RegisterInstallationRequest {
   readonly executablePath: string;
-  readonly kind?: 'opencode';
+  /** Generic runtime kind; the current adapter only supports opencode. */
+  readonly kind?: string;
 }
 
 export interface RuntimeInstallationRegistry {
@@ -216,11 +217,21 @@ export interface RuntimeSecretReader {
 
 export type RuntimeAuthorizedAction = 'prepare' | 'session.create' | 'session.get' | 'session.move';
 
+export interface RuntimeAuthorizeContext {
+  readonly actor: 'local-owner';
+  readonly scopeId: Uuid;
+  readonly runtimeId?: Uuid;
+  readonly workspaceDirectory?: string;
+  readonly preparationId?: Uuid;
+  readonly nativeSessionId?: string;
+}
+
 export interface RuntimeAuthorizer {
-  authorize(action: RuntimeAuthorizedAction, context: { readonly actor: 'local-owner'; readonly scopeId: Uuid }): void;
+  authorize(action: RuntimeAuthorizedAction, context: RuntimeAuthorizeContext): void;
 }
 
 export interface RuntimePreparationRequest {
+  readonly runtimeId: Uuid;
   readonly scopeId: Uuid;
   readonly workspaceDirectory: string;
   readonly settings: ResolvedExecutionSettings;
@@ -235,10 +246,6 @@ export interface RuntimePreparation {
   readonly model: ModelSelection;
   readonly agentId: string;
   readonly workspaceDirectory: string;
-  readonly configPath: string;
-  readonly dataDirectory: string;
-  readonly processId: string;
-  readonly port: number;
   readonly status: 'ready';
 }
 

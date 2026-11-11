@@ -8,6 +8,7 @@ import {
   type RegisterInstallationRequest,
   type RuntimeAuthorizer,
   type RuntimeAuthorizedAction,
+  type RuntimeAuthorizeContext,
   type RuntimeDescriptor,
   type RuntimeExecutionRequest,
   type RuntimeInstallation,
@@ -23,8 +24,8 @@ import {
 import { RuntimeModuleError, type RuntimeModuleErrorCode } from './errors.js';
 import { OpenCodeInstallationRegistry } from './installations.js';
 import { runtimeMigrations, type ModuleMigration } from './migrations.js';
-import { RuntimeNativeService } from './native-service.js';
-import { OpenCodeProcessManager, type RuntimeProcessSpawner } from './process.js';
+import { RuntimeNativeSessionDispatcher } from './native-service.js';
+import type { RuntimeProcessSpawner } from './process.js';
 import { RuntimeStore, type RuntimeDatabase } from './store.js';
 import type { FetchLike } from './adapters/opencode/client.js';
 
@@ -78,7 +79,6 @@ export interface RuntimeModuleOptions {
   readonly dataRoot?: string;
   readonly secretReader?: RuntimeSecretReader;
   readonly authorizer?: RuntimeAuthorizer;
-  readonly runtimeId?: Uuid;
   readonly processSpawner?: RuntimeProcessSpawner;
   readonly probeVersion?: (executablePath: string) => Promise<string>;
   readonly clock?: () => string;
@@ -241,33 +241,17 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
     : new UnavailableInstallationRegistry();
 
   let nativeSessions: RuntimeNativeSessionService = new UnavailableNativeSessionService();
-  if (
-    store &&
-    options.dataRoot &&
-    options.secretReader &&
-    options.authorizer &&
-    options.runtimeId
-  ) {
-    const processManager = new OpenCodeProcessManager({
+  if (store && options.dataRoot && options.secretReader && options.authorizer) {
+    nativeSessions = new RuntimeNativeSessionDispatcher({
       store,
-      runtimeId: options.runtimeId,
-      dataRoot: options.dataRoot,
-      ...(options.processSpawner === undefined ? {} : { spawner: options.processSpawner }),
-      ...(options.clock === undefined ? {} : { now: options.clock }),
-      ...(options.idFactory === undefined ? {} : { idFactory: options.idFactory }),
-      ...(options.findFreePort === undefined ? {} : { findFreePort: options.findFreePort }),
-      ...(options.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl })
-    });
-    nativeSessions = new RuntimeNativeService({
-      store,
-      processManager,
-      runtimeId: options.runtimeId,
       dataRoot: options.dataRoot,
       secretReader: options.secretReader,
       authorizer: options.authorizer,
+      ...(options.processSpawner === undefined ? {} : { processSpawner: options.processSpawner }),
+      ...(options.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl }),
       ...(options.clock === undefined ? {} : { now: options.clock }),
       ...(options.idFactory === undefined ? {} : { idFactory: options.idFactory }),
-      ...(options.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl })
+      ...(options.findFreePort === undefined ? {} : { findFreePort: options.findFreePort })
     });
   }
 
@@ -290,7 +274,7 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
 }
 
 export class DenyAllRuntimeAuthorizer implements RuntimeAuthorizer {
-  authorize(_action: RuntimeAuthorizedAction, _context: { actor: 'local-owner'; scopeId: Uuid }): void {
+  authorize(_action: RuntimeAuthorizedAction, _context: RuntimeAuthorizeContext): void {
     throw new RuntimeModuleError(
       'runtime_unavailable',
       'Native preparation is not authorized for this caller.',
@@ -300,7 +284,7 @@ export class DenyAllRuntimeAuthorizer implements RuntimeAuthorizer {
 }
 
 export class LocalOwnerRuntimeAuthorizer implements RuntimeAuthorizer {
-  authorize(_action: RuntimeAuthorizedAction, context: { actor: 'local-owner'; scopeId: Uuid }): void {
+  authorize(_action: RuntimeAuthorizedAction, context: RuntimeAuthorizeContext): void {
     if (context.actor !== 'local-owner') {
       throw new RuntimeModuleError(
         'runtime_unavailable',

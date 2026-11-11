@@ -71,6 +71,21 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
       );
     }
     const executablePath = path.resolve(request.executablePath);
+    const kind = request.kind?.trim() || 'opencode';
+    if (kind.trim() === '') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Runtime kind must be a non-empty string.',
+        'invalid_runtime_kind'
+      );
+    }
+    if (kind !== 'opencode') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Runtime kind '${kind}' is not supported by this build.`,
+        'unsupported_runtime_kind'
+      );
+    }
     const existing = this.#store.findInstallationByPath(executablePath);
     if (existing) return existing;
     const version = await this.#probeVersion(executablePath);
@@ -83,7 +98,7 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
     }
     const installation: RuntimeInstallation = {
       runtimeId: this.#idFactory(),
-      kind: request.kind ?? 'opencode',
+      kind,
       executablePath,
       version,
       capabilities: {

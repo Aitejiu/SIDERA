@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -18,7 +18,6 @@ import {
   type RuntimeSessionRow
 } from '../src/index.js';
 
-const RUNTIME_ID = '00000000-0000-4000-8000-0000000000a1';
 const SCOPE_ID = '11111111-1111-4111-8111-111111111111';
 const CREDENTIAL_ID = '22222222-2222-4222-8222-222222222222';
 const PORT = 45678;
@@ -40,20 +39,17 @@ function database(): Database.Database {
   return db;
 }
 
-function findConfig(root: string): Record<string, any> {
+function findConfigs(root: string): Record<string, any>[] {
+  const configs: Record<string, any>[] = [];
   for (const entry of readdirSync(root)) {
     const full = path.join(root, entry);
     if (statSync(full).isDirectory()) {
-      try {
-        return findConfig(full);
-      } catch {
-        // continue
-      }
+      configs.push(...findConfigs(full));
     } else if (entry === 'opencode.jsonc') {
-      return JSON.parse(readFileSync(full, 'utf8')) as Record<string, any>;
+      configs.push(JSON.parse(readFileSync(full, 'utf8')) as Record<string, any>);
     }
   }
-  throw new Error('config not found');
+  return configs;
 }
 
 class FakeChild extends EventEmitter implements RuntimeChildProcess {
@@ -72,13 +68,17 @@ class FakeChild extends EventEmitter implements RuntimeChildProcess {
 class FakeSpawner implements RuntimeProcessSpawner {
   count = 0;
   child: FakeChild | undefined;
+  readonly children: FakeChild[] = [];
+  readonly commands: string[] = [];
   env: Record<string, string> | undefined;
 
-  spawn(_command: string, _args: readonly string[], options: { env: Record<string, string> }): RuntimeChildProcess {
+  spawn(command: string, _args: readonly string[], options: { env: Record<string, string> }): RuntimeChildProcess {
     this.count += 1;
+    this.commands.push(command);
     this.env = options.env;
     const child = new FakeChild();
     this.child = child;
+    this.children.push(child);
     setImmediate(() => {
       child.stdout.write(`server listening on http://127.0.0.1:${PORT}\nserver password fake-password\n`);
     });
@@ -92,33 +92,28 @@ function fakeFetch(root: string, requests: string[]) {
     const url = new URL(String(input));
     const method = (init.method ?? 'GET').toUpperCase();
     requests.push(`${method} ${url.pathname}`);
-    const config = findConfig(root);
-    const alias = Object.keys(config.providers)[0]!;
-    const agent = Object.keys(config.agents)[0]!;
-    const modelId = config.model.model as string;
+    const configs = findConfigs(root);
+    const models = configs.map((config) => ({
+      providerID: Object.keys(config.providers)[0]!,
+      id: config.model.model as string,
+      status: 'active',
+      enabled: true,
+      variants: [{ id: 'max', settings: { reasoningEffort: 'max' } }]
+    }));
+    const agents = configs.map((config) => {
+      const agent = Object.keys(config.agents)[0]!;
+      return { id: agent, name: agent, mode: 'primary' };
+    });
 
     if (method === 'GET' && url.pathname === '/api/info') {
       return new Response(JSON.stringify({ version: '2.2.7', pid: 4321 }), { status: 200 });
     }
     if (method === 'GET' && url.pathname === '/api/model') {
-      return new Response(
-        JSON.stringify({
-          data: [
-            {
-              providerID: alias,
-              id: modelId,
-              status: 'active',
-              enabled: true,
-              variants: [{ id: 'max', settings: { reasoningEffort: 'max' } }]
-            }
-          ]
-        }),
-        { status: 200 }
-      );
+      return new Response(JSON.stringify({ data: models }), { status: 200 });
     }
     if (method === 'GET' && url.pathname === '/api/agent') {
       return new Response(
-        JSON.stringify({ location: { directory: '/tmp' }, data: [{ id: agent, name: agent, mode: 'primary' }] }),
+        JSON.stringify({ location: { directory: '/tmp' }, data: agents }),
         { status: 200 }
       );
     }
@@ -167,19 +162,6 @@ describe('W04A native preparation', () => {
     const root = temporaryDirectory();
     const db = database();
     const dbPort = db as unknown as RuntimeDatabase;
-    const installer = createRuntimeModule({
-      database: dbPort,
-      probeVersion: async () => 'v2.2.7',
-      idFactory: () => RUNTIME_ID
-    });
-    const installation = await installer.installations.register({
-      executablePath: '/tmp/opencode'
-    });
-    expect(installation.version).toBe('v2.2.7');
-    expect((await installer.installations.list()).map((item) => item.runtimeId)).toEqual([
-      RUNTIME_ID
-    ]);
-
     const spawner = new FakeSpawner();
     const requests: string[] = [];
     const secretReader: RuntimeSecretReader = {
@@ -193,7 +175,7 @@ describe('W04A native preparation', () => {
     const runtime = createRuntimeModule({
       database: dbPort,
       dataRoot: root,
-      runtimeId: RUNTIME_ID,
+      probeVersion: async () => 'v2.2.7',
       secretReader,
       authorizer: new LocalOwnerRuntimeAuthorizer(),
       processSpawner: spawner,
@@ -202,6 +184,17 @@ describe('W04A native preparation', () => {
       idFactory: () => `00000000-0000-4000-8000-${String(++next).padStart(12, '0')}`
     });
     expect(runtime.availability.nativeSessions).toBe('available');
+
+    const installationA = await runtime.installations.register({
+      executablePath: '/tmp/opencode-a'
+    });
+    const installationB = await runtime.installations.register({
+      executablePath: '/tmp/opencode-b'
+    });
+    expect((await runtime.installations.list()).map((item) => item.runtimeId)).toEqual([
+      installationA.runtimeId,
+      installationB.runtimeId
+    ]);
 
     const settings = {
       roleRevision: 1,
@@ -213,17 +206,43 @@ describe('W04A native preparation', () => {
       credentialIds: [CREDENTIAL_ID]
     };
     const [first, second] = await Promise.all([
-      runtime.nativeSessions.prepare({ scopeId: SCOPE_ID, workspaceDirectory: root, settings }),
-      runtime.nativeSessions.prepare({ scopeId: SCOPE_ID, workspaceDirectory: root, settings })
+      runtime.nativeSessions.prepare({
+        runtimeId: installationA.runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: root,
+        settings
+      }),
+      runtime.nativeSessions.prepare({
+        runtimeId: installationA.runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: root,
+        settings
+      })
     ]);
     expect(spawner.count).toBe(1);
     expect(first.snapshotHash).toBe(second.snapshotHash);
     expect(first.agentId).toContain('owned-');
     expect(first.model.variant).toBe('max');
+    expect(first.runtimeId).toBe(installationA.runtimeId);
+    expect('port' in first).toBe(false);
+    expect('configPath' in first).toBe(false);
+    expect('dataDirectory' in first).toBe(false);
 
-    const config = findConfig(root);
-    expect(config.providers).toBeDefined();
-    expect(JSON.stringify(config)).not.toContain(SECRET);
+    const otherInstallation = await runtime.nativeSessions.prepare({
+      runtimeId: installationB.runtimeId,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: root,
+      settings
+    });
+    expect(spawner.count).toBe(2);
+    expect(otherInstallation.runtimeId).toBe(installationB.runtimeId);
+    expect(otherInstallation.snapshotHash).not.toBe(first.snapshotHash);
+    expect(spawner.commands).toEqual(['/tmp/opencode-a', '/tmp/opencode-b']);
+
+    const configs = findConfigs(root);
+    expect(configs).toHaveLength(2);
+    expect(configs.every((config) => config.providers)).toBe(true);
+    expect(JSON.stringify(configs)).not.toContain(SECRET);
     expect(spawner.env?.WORKBENCH_OPENCODE_MODEL_KEY).toBe(SECRET);
     expect(spawner.env?.UNRELATED_W04A_SECRET).toBeUndefined();
 
@@ -232,7 +251,7 @@ describe('W04A native preparation', () => {
       title: 'workbench-w04a-session'
     });
     const secondSession = await runtime.nativeSessions.createSession({
-      preparationId: second.preparationId,
+      preparationId: otherInstallation.preparationId,
       title: 'workbench-w04a-session-2'
     });
     expect(secondSession.nativeSessionId).not.toBe(session.nativeSessionId);
@@ -246,11 +265,13 @@ describe('W04A native preparation', () => {
       scopeId: SCOPE_ID
     });
 
+    const movedDirectory = path.join(root, 'moved');
+    mkdirSync(movedDirectory, { recursive: true });
     const moved = await runtime.nativeSessions.moveSession(
       session.nativeSessionId,
-      path.join(root, 'moved')
+      movedDirectory
     );
-    expect(moved.directory).toBe(path.join(root, 'moved'));
+    expect(moved.directory).toBe(realpathSync(movedDirectory));
     await expect(runtime.nativeSessions.getSession('ses_external')).rejects.toMatchObject({
       reasonCode: 'session_not_found'
     });
@@ -269,7 +290,7 @@ describe('W04A native preparation', () => {
     }
 
     await runtime.nativeSessions.dispose();
-    expect(spawner.child?.killed).toBe(true);
+    expect(spawner.children.every((child) => child.killed)).toBe(true);
     db.close();
   });
 });

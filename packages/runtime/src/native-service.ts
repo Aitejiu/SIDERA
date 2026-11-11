@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 
@@ -14,10 +14,41 @@ import { RuntimeModuleError } from './errors.js';
 import { OpenCodeHttpClient, type FetchLike } from './adapters/opencode/client.js';
 import type { NativeModelInfo, NativeSessionInfo } from './adapters/opencode/protocol.js';
 import type { ManagedProcess } from './process.js';
-import { OpenCodeProcessManager } from './process.js';
+import { OpenCodeProcessManager, type RuntimeProcessSpawner } from './process.js';
 import { RuntimeStore } from './store.js';
 
 const SECRET_ENV_NAME = 'WORKBENCH_OPENCODE_MODEL_KEY';
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function assertUuid(value: string, field: string): void {
+  if (!UUID_PATTERN.test(value)) {
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      `'${field}' must be a UUID.`,
+      'invalid_runtime_id'
+    );
+  }
+}
+
+function accessibleWorkspace(value: string): string {
+  if (!path.isAbsolute(value)) {
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      'The workspace directory must be absolute.',
+      'workspace_not_absolute'
+    );
+  }
+  try {
+    if (!statSync(value).isDirectory()) throw new Error('not a directory');
+    return realpathSync(value);
+  } catch {
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      'The workspace directory must exist and be accessible.',
+      'workspace_unavailable'
+    );
+  }
+}
 
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
@@ -79,14 +110,22 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
   }
 
   async prepare(request: RuntimePreparationRequest): Promise<RuntimePreparation> {
-    this.#authorizer.authorize('prepare', { actor: 'local-owner', scopeId: request.scopeId });
-    if (!path.isAbsolute(request.workspaceDirectory)) {
+    assertUuid(request.runtimeId, 'runtimeId');
+    assertUuid(request.scopeId, 'scopeId');
+    if (request.runtimeId !== this.#runtimeId) {
       throw new RuntimeModuleError(
-        'runtime_unavailable',
-        'The workspace directory must be absolute.',
-        'workspace_not_absolute'
+        'runtime_not_found',
+        'The preparation request selected a different runtime installation.',
+        'runtime_id_mismatch'
       );
     }
+    const workspaceDirectory = accessibleWorkspace(request.workspaceDirectory);
+    this.#authorizer.authorize('prepare', {
+      actor: 'local-owner',
+      scopeId: request.scopeId,
+      runtimeId: request.runtimeId,
+      workspaceDirectory
+    });
     const model = request.settings.model;
     if (!model) {
       throw new RuntimeModuleError(
@@ -117,6 +156,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         'credential_ambiguous'
       );
     }
+    assertUuid(credentialIds[0]!, 'credentialId');
     const secret = await this.#secretReader.read(
       { actor: 'local-owner', purpose: 'model-provider', scopeId: request.scopeId },
       credentialIds[0]!
@@ -202,7 +242,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         model.modelId,
         finalVariant,
         agentId,
-        request.workspaceDirectory
+        workspaceDirectory
       );
     } catch (error) {
       await this.#processManager.closeProcess(process.processId).catch(() => undefined);
@@ -217,11 +257,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       snapshotHash,
       model: { ...model, ...(finalVariant === undefined ? {} : { variant: finalVariant }) },
       agentId,
-      workspaceDirectory: request.workspaceDirectory,
-      configPath,
-      dataDirectory: dataDir,
-      processId: process.processId,
-      port: process.port,
+      workspaceDirectory,
       status: 'ready'
     };
     this.#store.addPreparation({
@@ -232,7 +268,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       processId: process.processId,
       agentId,
       model: preparation.model,
-      workspaceDirectory: request.workspaceDirectory,
+      workspaceDirectory,
       configPath,
       createdAt
     });
@@ -301,6 +337,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     readonly preparationId: string;
     readonly title?: string;
   }): Promise<RuntimeNativeSession> {
+    assertUuid(input.preparationId, 'preparationId');
     const preparation = this.#store.getPreparation(input.preparationId);
     if (!preparation) {
       throw new RuntimeModuleError(
@@ -311,7 +348,10 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     }
     this.#authorizer.authorize('session.create', {
       actor: 'local-owner',
-      scopeId: preparation.scopeId
+      scopeId: preparation.scopeId,
+      runtimeId: this.#runtimeId,
+      preparationId: preparation.preparationId,
+      workspaceDirectory: preparation.workspaceDirectory
     });
     const process = this.#processManager.getManaged(preparation.processId);
     if (!process) {
@@ -403,7 +443,13 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         'session_not_ready'
       );
     }
-    this.#authorizer.authorize('session.get', { actor: 'local-owner', scopeId: row.scopeId });
+    this.#authorizer.authorize('session.get', {
+      actor: 'local-owner',
+      scopeId: row.scopeId,
+      runtimeId: row.runtimeId,
+      nativeSessionId: nativeSessionId,
+      workspaceDirectory: row.directory
+    });
     const preparation = this.#store.getPreparation(row.preparationId);
     const process = preparation && this.#processManager.getManaged(preparation.processId);
     if (!preparation || !process) {
@@ -420,6 +466,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
   }
 
   async moveSession(nativeSessionId: string, directory: string): Promise<RuntimeNativeSession> {
+    const target = accessibleWorkspace(directory);
     const row = this.#store.getSession(nativeSessionId);
     if (!row) {
       throw new RuntimeModuleError(
@@ -435,7 +482,13 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         'session_not_ready'
       );
     }
-    this.#authorizer.authorize('session.move', { actor: 'local-owner', scopeId: row.scopeId });
+    this.#authorizer.authorize('session.move', {
+      actor: 'local-owner',
+      scopeId: row.scopeId,
+      runtimeId: row.runtimeId,
+      nativeSessionId: nativeSessionId,
+      workspaceDirectory: target
+    });
     const preparation = this.#store.getPreparation(row.preparationId);
     const process = preparation && this.#processManager.getManaged(preparation.processId);
     if (!preparation || !process) {
@@ -446,12 +499,12 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       );
     }
     const client = this.#client(process);
-    await client.moveSession(nativeSessionId, directory);
+    await client.moveSession(nativeSessionId, target);
     const deadline = Date.now() + 10_000;
     for (;;) {
       const native = await client.getSession(nativeSessionId);
-      if (native.location.directory === directory) {
-        this.#store.updateSessionDirectory(nativeSessionId, directory);
+      if (native.location.directory === target) {
+        this.#store.updateSessionDirectory(nativeSessionId, target);
         return this.#publicSession(nativeSessionId)!;
       }
       if (Date.now() > deadline) {
@@ -514,5 +567,139 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
 
   async dispose(): Promise<void> {
     await this.#processManager.dispose();
+  }
+}
+
+export interface NativeDispatcherOptions {
+  readonly store: RuntimeStore;
+  readonly dataRoot: string;
+  readonly secretReader: RuntimeSecretReader;
+  readonly authorizer: RuntimeAuthorizer;
+  readonly processSpawner?: RuntimeProcessSpawner;
+  readonly fetchImpl?: FetchLike;
+  readonly now?: () => string;
+  readonly idFactory?: () => string;
+  readonly findFreePort?: () => Promise<number>;
+}
+
+/**
+ * Lazily creates one native facade per registered installation. A module is not
+ * pinned to a single runtime id; preparation and Session lookup use the owned
+ * persisted runtime binding.
+ */
+export class RuntimeNativeSessionDispatcher implements RuntimeNativeSessionService {
+  readonly #options: NativeDispatcherOptions;
+  readonly #facades = new Map<string, RuntimeNativeService>();
+
+  constructor(options: NativeDispatcherOptions) {
+    this.#options = options;
+  }
+
+  #facade(runtimeId: string): RuntimeNativeService {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(runtimeId)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        "'runtimeId' must be a UUID.",
+        'invalid_runtime_id'
+      );
+    }
+    const existing = this.#facades.get(runtimeId);
+    if (existing) return existing;
+    const installation = this.#options.store.getInstallation(runtimeId);
+    if (!installation) {
+      throw new RuntimeModuleError(
+        'runtime_not_found',
+        'The selected runtime installation is not registered.',
+        'runtime_not_registered'
+      );
+    }
+    if (installation.kind !== 'opencode') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Runtime kind '${installation.kind}' is not supported by this build.`,
+        'unsupported_runtime_kind'
+      );
+    }
+    const processManager = new OpenCodeProcessManager({
+      store: this.#options.store,
+      runtimeId,
+      dataRoot: this.#options.dataRoot,
+      ...(this.#options.processSpawner === undefined
+        ? {}
+        : { spawner: this.#options.processSpawner }),
+      ...(this.#options.fetchImpl === undefined ? {} : { fetchImpl: this.#options.fetchImpl }),
+      ...(this.#options.now === undefined ? {} : { now: this.#options.now }),
+      ...(this.#options.idFactory === undefined
+        ? {}
+        : { idFactory: this.#options.idFactory }),
+      ...(this.#options.findFreePort === undefined
+        ? {}
+        : { findFreePort: this.#options.findFreePort })
+    });
+    const facade = new RuntimeNativeService({
+      store: this.#options.store,
+      processManager,
+      runtimeId,
+      dataRoot: this.#options.dataRoot,
+      secretReader: this.#options.secretReader,
+      authorizer: this.#options.authorizer,
+      ...(this.#options.fetchImpl === undefined ? {} : { fetchImpl: this.#options.fetchImpl }),
+      ...(this.#options.now === undefined ? {} : { now: this.#options.now }),
+      ...(this.#options.idFactory === undefined
+        ? {}
+        : { idFactory: this.#options.idFactory })
+    });
+    this.#facades.set(runtimeId, facade);
+    return facade;
+  }
+
+  async prepare(request: RuntimePreparationRequest): Promise<RuntimePreparation> {
+    return this.#facade(request.runtimeId).prepare(request);
+  }
+
+  async createSession(input: {
+    readonly preparationId: string;
+    readonly title?: string;
+  }): Promise<RuntimeNativeSession> {
+    const preparation = this.#options.store.getPreparation(input.preparationId);
+    if (!preparation) {
+      throw new RuntimeModuleError(
+        'runtime_not_found',
+        'The preparation was not found.',
+        'preparation_not_found'
+      );
+    }
+    return this.#facade(preparation.runtimeId).createSession(input);
+  }
+
+  async getSession(nativeSessionId: string): Promise<RuntimeNativeSession> {
+    const row = this.#options.store.getSession(nativeSessionId);
+    if (!row) {
+      throw new RuntimeModuleError(
+        'runtime_not_found',
+        'The owned native Session was not found.',
+        'session_not_found'
+      );
+    }
+    return this.#facade(row.runtimeId).getSession(nativeSessionId);
+  }
+
+  async moveSession(nativeSessionId: string, directory: string): Promise<RuntimeNativeSession> {
+    const row = this.#options.store.getSession(nativeSessionId);
+    if (!row) {
+      throw new RuntimeModuleError(
+        'runtime_not_found',
+        'The owned native Session was not found.',
+        'session_not_found'
+      );
+    }
+    return this.#facade(row.runtimeId).moveSession(nativeSessionId, directory);
+  }
+
+  async dispose(): Promise<void> {
+    for (const facade of this.#facades.values()) {
+      await facade.dispose();
+    }
+    this.#facades.clear();
   }
 }
