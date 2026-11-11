@@ -19,6 +19,7 @@ import {
   CREDENTIAL_ID,
   FakeChild,
   FakeSpawner,
+  PASSWORD,
   SCOPE_ID,
   SECRET,
   createFakeNativeServer,
@@ -262,6 +263,29 @@ describe('W04A owned process lifecycle', () => {
     });
     expect(preparation.status).toBe('ready');
     await run.runtime.close();
+    run.db.close();
+  });
+
+  it('parses ANSI sequences split across byte chunks and authenticates with the exact password', async () => {
+    const root = trackedTemporaryDirectory();
+    const spawner = new FakeSpawner({ splitAnsiBytes: true });
+    const server = createFakeNativeServer(root, spawner);
+    const run = managerHarness({
+      spawner,
+      fetchImpl: async (input, init) => {
+        const response = await server.fetchImpl(input, init);
+        if (new URL(String(input)).pathname === '/api/info') {
+          return Response.json({ version: '2.2.7', pid: 4301 });
+        }
+        return response;
+      }
+    });
+    const lease = await run.manager.acquire(run.acquireInput());
+    const expected = `Basic ${Buffer.from(`opencode:${PASSWORD}`, 'utf8').toString('base64')}`;
+    expect(lease.process.password).toBe(PASSWORD);
+    expect(server.authorizations.length).toBeGreaterThan(0);
+    expect(new Set(server.authorizations)).toEqual(new Set([expected]));
+    await run.manager.closeProcess(lease.process.processId);
     run.db.close();
   });
 

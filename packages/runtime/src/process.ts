@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
 import net from 'node:net';
 
 import type { RuntimeProcessRow } from './store.js';
@@ -377,6 +378,8 @@ export class OpenCodeProcessManager {
     this.#starting.add(owned);
     let stdoutBuffer = '';
     let stderrTail = '';
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
     let password: string | undefined;
     let reportedPort: number | undefined;
     let bannerStarted = false;
@@ -395,14 +398,16 @@ export class OpenCodeProcessManager {
 
     const consume = (chunk: string): void => {
       if (bannerStarted) return;
-      stdoutBuffer += stripAnsi(chunk).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      stdoutBuffer += chunk;
       if (Buffer.byteLength(stdoutBuffer, 'utf8') > this.#startupOutputLimitBytes) {
         owned.reportFailure('output_overflow');
         return;
       }
       let boundary = stdoutBuffer.indexOf('\n');
       while (boundary >= 0) {
-        const line = stdoutBuffer.slice(0, boundary);
+        // Strip ANSI only after a complete line is buffered, so an escape
+        // sequence split across chunks cannot leak into the password token.
+        const line = stripAnsi(stdoutBuffer.slice(0, boundary)).replace(/\r$/, '');
         stdoutBuffer = stdoutBuffer.slice(boundary + 1);
         const passwordMatch = line.match(/server password ([^\s]+)/);
         if (passwordMatch && password === undefined) password = passwordMatch[1];
@@ -427,10 +432,14 @@ export class OpenCodeProcessManager {
       }
     };
 
-    child.stdout.on('data', (chunk: Buffer | string) => consume(String(chunk)));
+    child.stdout.on('data', (chunk: Buffer | string) =>
+      consume(stdoutDecoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8')))
+    );
     child.stderr.on('data', (chunk: Buffer | string) => {
       if (bannerStarted) return;
-      stderrTail += stripAnsi(String(chunk));
+      stderrTail += stripAnsi(
+        stderrDecoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8'))
+      );
       if (stderrTail.length > 8 * 1024) stderrTail = stderrTail.slice(-8 * 1024);
     });
 
