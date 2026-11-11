@@ -186,6 +186,16 @@ describe('SafeProbeClient', () => {
     });
     expect(state.requests.some((request) => request.endsWith('/move'))).toBe(false);
 
+    state.requests.length = 0;
+    await expect(client.switchOwnedModel('ses_owned')).rejects.toMatchObject({
+      code: 'probe_session_not_idle'
+    });
+    await expect(client.switchOwnedAgent('ses_owned', 'probe-alpha')).rejects.toMatchObject({
+      code: 'probe_session_not_idle'
+    });
+    expect(state.requests.some((request) => request.endsWith('/model'))).toBe(false);
+    expect(state.requests.some((request) => request.endsWith('/agent'))).toBe(false);
+
     state.session = {
       ...(state.session as Record<string, unknown>),
       time: { created: 1, updated: 1 }

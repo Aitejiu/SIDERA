@@ -163,7 +163,8 @@ export class SafeProbeClient {
   }
 
   async switchOwnedModel(sessionId: string): Promise<NativeSessionInfo> {
-    await this.getOwnedSession(sessionId);
+    const current = await this.getOwnedSession(sessionId);
+    assertIdleSession(current);
     const readiness = await this.modelReadiness();
     if (!readiness.ready) {
       throw new ProbePolicyError(
@@ -189,7 +190,8 @@ export class SafeProbeClient {
         `Agent '${agent}' is not in this probe run's allowed list.`
       );
     }
-    await this.getOwnedSession(sessionId);
+    const current = await this.getOwnedSession(sessionId);
+    assertIdleSession(current);
     await this.#client.switchAgent(sessionId, agent);
     const session = await this.getOwnedSession(sessionId);
     if (session.agent !== agent) {
