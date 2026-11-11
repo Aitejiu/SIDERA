@@ -74,7 +74,55 @@ describe('workbench app', () => {
 
     await expect(workbench.close()).rejects.toThrow('injected close failure');
     expect(workbench.database.db.open).toBe(false);
-    await expect(workbench.close()).resolves.toBeUndefined();
+    await expect(workbench.close()).rejects.toThrow('injected close failure');
+    openApps.splice(openApps.indexOf(workbench), 1);
+
+    const relock = acquireServiceLock(dataDir);
+    relock.release();
+  });
+
+  it('shares one cleanup promise across concurrent close calls', async () => {
+    const dataDir = temporaryDirectory();
+    const workbench = await createWorkbenchApp({ dataDir });
+    openApps.push(workbench);
+
+    let releaseGate: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    let hookCalls = 0;
+    workbench.app.addHook('onClose', async () => {
+      hookCalls += 1;
+      await gate;
+    });
+
+    let firstSettled = false;
+    let secondSettled = false;
+    const first = workbench.close();
+    const second = workbench.close();
+    void first.then(() => {
+      firstSettled = true;
+    });
+    void second.then(() => {
+      secondSettled = true;
+    });
+
+    expect(second).toBe(first);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(firstSettled).toBe(false);
+    expect(secondSettled).toBe(false);
+
+    releaseGate();
+    await Promise.all([first, second]);
+    expect(firstSettled).toBe(true);
+    expect(secondSettled).toBe(true);
+    expect(workbench.database.db.open).toBe(false);
+    expect(hookCalls).toBe(1);
+
+    const third = workbench.close();
+    expect(third).toBe(first);
+    await third;
+    expect(hookCalls).toBe(1);
 
     const relock = acquireServiceLock(dataDir);
     relock.release();

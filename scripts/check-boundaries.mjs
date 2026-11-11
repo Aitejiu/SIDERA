@@ -6,7 +6,7 @@
  * no-sibling-repository rule from docs/private/references/sidera-reuse-and-composition.md.
  * The check is intentionally source-based: it must work without a build.
  */
-import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -134,9 +134,16 @@ function moduleForPath(filePath) {
   return null;
 }
 
+function isFile(candidate) {
+  try {
+    return statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function resolveRelative(fromFile, specifier) {
   const base = path.resolve(path.dirname(fromFile), specifier);
-  const candidates = [base];
   const extension = path.extname(base);
   const scriptAliases = new Map([
     ['.js', ['.ts', '.tsx']],
@@ -144,6 +151,9 @@ function resolveRelative(fromFile, specifier) {
     ['.mjs', ['.mts']],
     ['.cjs', ['.cts']]
   ]);
+
+  const candidates = [];
+  if (isFile(base)) candidates.push(base);
 
   if (scriptAliases.has(extension)) {
     const stem = base.slice(0, -extension.length);
@@ -156,7 +166,7 @@ function resolveRelative(fromFile, specifier) {
     candidates.push(path.join(base, `index${alias}`));
   }
 
-  return candidates.find((candidate) => existsSync(candidate)) ?? null;
+  return candidates.find((candidate) => isFile(candidate)) ?? null;
 }
 
 function display(filePath) {

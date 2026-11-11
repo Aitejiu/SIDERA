@@ -4,10 +4,21 @@ import react from '@vitejs/plugin-react';
 const DEFAULT_BACKEND_PORT = 4519;
 const DEFAULT_BACKEND_HOST = '127.0.0.1';
 
+function normalizeProxyHost(rawHost: string | undefined): string {
+  const host = rawHost?.trim() || DEFAULT_BACKEND_HOST;
+  if (host === '0.0.0.0') return '127.0.0.1';
+  if (host === '::' || host === '[::]') return '[::1]';
+
+  const withoutBrackets = host.startsWith('[') && host.endsWith(']')
+    ? host.slice(1, -1)
+    : host;
+  return withoutBrackets.includes(':') ? `[${withoutBrackets}]` : withoutBrackets;
+}
+
 /**
  * The dev proxy must follow the same WORKBENCH_PORT/WORKBENCH_HOST values as
- * the server. A wildcard bind address is not a usable client target, so it is
- * mapped back to loopback for the proxy.
+ * the server. Wildcard binds are normalized to loopback and IPv6 literals are
+ * bracketed exactly once for use in a URL.
  */
 export function resolveDevProxyTarget(env: NodeJS.ProcessEnv = process.env): string {
   const rawPort = env.WORKBENCH_PORT?.trim();
@@ -18,9 +29,7 @@ export function resolveDevProxyTarget(env: NodeJS.ProcessEnv = process.env): str
     );
   }
 
-  const rawHost = env.WORKBENCH_HOST?.trim() || DEFAULT_BACKEND_HOST;
-  const host = rawHost === '0.0.0.0' ? '127.0.0.1' : rawHost === '::' ? '[::1]' : rawHost;
-  return `http://${host}:${port}`;
+  return `http://${normalizeProxyHost(env.WORKBENCH_HOST)}:${port}`;
 }
 
 export default defineConfig(() => ({

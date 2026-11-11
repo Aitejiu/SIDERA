@@ -12,6 +12,7 @@ const temporaryDirectories: string[] = [];
 interface FixtureOptions {
   readonly runtimeIndex?: string;
   readonly runtimeModule?: string;
+  readonly runtimeHelpers?: string;
   readonly catalogIndex?: string;
   readonly runtimeDependencies?: Record<string, string>;
 }
@@ -65,6 +66,9 @@ function createFixture(options: FixtureOptions = {}): string {
     'packages/runtime/src/module.ts',
     options.runtimeModule ?? 'export const runtimeValue = 1;\n'
   );
+  if (options.runtimeHelpers !== undefined) {
+    writeFixtureFile(root, 'packages/runtime/src/helpers/index.ts', options.runtimeHelpers);
+  }
   writeFixtureFile(
     root,
     'packages/catalog/src/index.ts',
@@ -95,6 +99,28 @@ describe('boundary checker', () => {
     const result = runBoundaryCheck(createFixture());
     expect(result.status, String(result.stderr)).toBe(0);
     expect(result.stdout).toContain('Boundary check passed');
+  });
+
+  it('resolves a directory entry only through its index file', () => {
+    const result = runBoundaryCheck(
+      createFixture({
+        runtimeIndex: "export * from './helpers';\n",
+        runtimeHelpers: 'export const helperValue = 1;\n'
+      })
+    );
+    expect(result.status, String(result.stderr)).toBe(0);
+    expect(result.stdout).toContain('Boundary check passed');
+  });
+
+  it('rejects a forbidden import inside a directory entry implementation', () => {
+    const result = runBoundaryCheck(
+      createFixture({
+        runtimeIndex: "export * from './helpers';\n",
+        runtimeHelpers: "import 'fastify';\nexport const helperValue = 1;\n"
+      })
+    );
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('public runtime entry graph may not import');
   });
 
   it('rejects a forbidden import inside a public graph implementation', () => {

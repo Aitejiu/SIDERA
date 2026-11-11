@@ -16,7 +16,7 @@
 4. 按模块注册顺序在事务中应用各自迁移，失败回滚并保留原库。
 5. 注册 `GET /api/health` 和静态 Web；默认只监听 `127.0.0.1`。
 
-关闭时先尝试 Fastify close，再无论其成败关闭本次 DB、释放锁；多个清理失败保留主要原因。启动 bind 失败同样关闭本次资源。
+关闭时缓存同一个清理 Promise：第一个调用开始 Fastify close，随后无论成败关闭本次 DB、释放锁；并发和重复调用等待同一结果，失败也一致传回。启动 bind 失败同样关闭本次资源。
 
 数据目录默认 macOS `~/Library/Application Support/Agent Workbench`，可用 `WORKBENCH_DATA_DIR` 显式覆盖；不读取或改写 OpenCode 全局配置。端口默认 `4519`（`WORKBENCH_PORT`），Web 构建目录可用 `WORKBENCH_WEB_DIST` 覆盖。
 

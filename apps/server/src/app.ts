@@ -166,16 +166,15 @@ export async function createWorkbenchApp(
     });
 
     await app.ready();
-    let closed = false;
+    let closePromise: Promise<void> | undefined;
     const handle: WorkbenchApp = {
       app,
       modules,
       database: openedDatabase,
       startedAt,
-      async close(): Promise<void> {
-        if (closed) return;
-        closed = true;
-        await closeResources(app, openedDatabase, lock);
+      close(): Promise<void> {
+        closePromise ??= closeResources(app, openedDatabase, lock);
+        return closePromise;
       }
     };
     return handle;
