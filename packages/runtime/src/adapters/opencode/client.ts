@@ -1,0 +1,308 @@
+import {
+  SseDecoder,
+  OpenCodeProtocolError,
+  parseAgentList,
+  parseConfigEntries,
+  parseEventFrame,
+  parseInterruptResponse,
+  parseMcpList,
+  parseMessagesEnvelope,
+  parseModelList,
+  parseSessionEnvelope,
+  parseSessionList,
+  parseSkillList,
+  type NativeAgentInfo,
+  type NativeConfigEntry,
+  type NativeEvent,
+  type NativeMcpServer,
+  type NativeModelInfo,
+  type NativeModelRef,
+  type NativeSessionInfo,
+  type NativeSessionMessage,
+  type NativeSkillInfo
+} from './protocol.js';
+
+export type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
+
+export interface OpenCodeHttpClientOptions {
+  readonly baseUrl: string;
+  /** The per-process password printed by `opencode serve`; never logged. */
+  readonly password: string;
+  readonly fetchImpl?: FetchLike;
+  readonly timeoutMs?: number;
+}
+
+export class OpenCodeApiError extends Error {
+  readonly status: number;
+  readonly tag?: string;
+
+  constructor(status: number, tag: string | undefined, message: string) {
+    super(`OpenCode HTTP ${status}${tag ? ` (${tag})` : ''}: ${message}`);
+    this.name = 'OpenCodeApiError';
+    this.status = status;
+    this.tag = tag;
+  }
+}
+
+export interface OpenCodeServerInfo {
+  readonly version: string;
+  readonly pid: number;
+  readonly capabilities?: Readonly<Record<string, unknown>>;
+}
+
+export interface OpenCodeCreateSessionInput {
+  readonly title?: string;
+  readonly directory: string;
+  readonly model?: NativeModelRef;
+}
+
+function parseErrorBody(text: string): { tag?: string; message: string } {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (typeof parsed === 'object' && parsed !== null) {
+      const record = parsed as Record<string, unknown>;
+      return {
+        ...(typeof record._tag === 'string' ? { tag: record._tag } : {}),
+        message: typeof record.message === 'string' ? record.message : 'request failed'
+      };
+    }
+  } catch {
+    // fall through to the non-JSON message
+  }
+  return { message: text.slice(0, 300) || 'request failed' };
+}
+
+function parseServerInfo(value: unknown): OpenCodeServerInfo {
+  if (typeof value !== 'object' || value === null) {
+    throw new OpenCodeProtocolError('info', 'expected an object');
+  }
+  const record = value as Record<string, unknown>;
+  if (typeof record.version !== 'string' || typeof record.pid !== 'number') {
+    throw new OpenCodeProtocolError('info', 'missing version or pid');
+  }
+  return {
+    version: record.version,
+    pid: record.pid,
+    ...(typeof record.capabilities === 'object' && record.capabilities !== null
+      ? { capabilities: record.capabilities as Readonly<Record<string, unknown>> }
+      : {})
+  };
+}
+
+/**
+ * Minimal typed client for the OpenCode 2.2.7 HTTP API.
+ *
+ * It deliberately exposes only the operations verified by the W02 probe. It
+ * has no prompt/chat helper, so a caller cannot accidentally start a model turn
+ * through this class.
+ */
+export class OpenCodeHttpClient {
+  readonly #baseUrl: URL;
+  readonly #authorization: string;
+  readonly #fetch: FetchLike;
+  readonly #timeoutMs: number;
+
+  constructor(options: OpenCodeHttpClientOptions) {
+    if (options.password.trim() === '') {
+      throw new OpenCodeApiError(0, 'configuration', 'server password is required');
+    }
+    const baseUrl = new URL(options.baseUrl);
+    if (!baseUrl.pathname.endsWith('/')) baseUrl.pathname = `${baseUrl.pathname}/`;
+    this.#baseUrl = baseUrl;
+    this.#authorization = `Basic ${Buffer.from(`opencode:${options.password}`, 'utf8').toString('base64')}`;
+    this.#fetch = options.fetchImpl ?? fetch;
+    this.#timeoutMs = options.timeoutMs ?? 15_000;
+  }
+
+  #url(path: string, query?: Readonly<Record<string, string | undefined>>): URL {
+    const relative = path.startsWith('/') ? path.slice(1) : path;
+    const url = new URL(relative, this.#baseUrl);
+    for (const [key, value] of Object.entries(query ?? {})) {
+      if (value !== undefined) url.searchParams.set(key, value);
+    }
+    return url;
+  }
+
+  async #request(
+    method: string,
+    url: URL,
+    body?: unknown,
+    signal?: AbortSignal
+  ): Promise<{ status: number; text: string }> {
+    const headers: Record<string, string> = {
+      accept: 'application/json',
+      authorization: this.#authorization
+    };
+    if (body !== undefined) headers['content-type'] = 'application/json';
+
+    const response = await this.#fetch(url, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: signal ?? AbortSignal.timeout(this.#timeoutMs)
+    });
+    const text = await response.text();
+    if (!response.ok) {
+      const error = parseErrorBody(text);
+      throw new OpenCodeApiError(response.status, error.tag, error.message);
+    }
+    return { status: response.status, text };
+  }
+
+  async #json<T>(method: string, path: string, body?: unknown, query?: Readonly<Record<string, string | undefined>>): Promise<T> {
+    const { text } = await this.#request(method, this.#url(path, query), body);
+    if (text.trim() === '') return undefined as T;
+    return JSON.parse(text) as T;
+  }
+
+  async info(): Promise<OpenCodeServerInfo> {
+    return parseServerInfo(await this.#json('GET', '/api/info'));
+  }
+
+  async location(directory?: string): Promise<{ directory: string }> {
+    const value = await this.#json<Record<string, unknown>>('GET', '/api/location', undefined, {
+      'location[directory]': directory
+    });
+    if (typeof value.directory !== 'string') {
+      throw new OpenCodeProtocolError('location.directory', 'expected a string');
+    }
+    return { directory: value.directory };
+  }
+
+  async listModels(): Promise<readonly NativeModelInfo[]> {
+    return parseModelList(await this.#json('GET', '/api/model'));
+  }
+
+  async createSession(input: OpenCodeCreateSessionInput): Promise<NativeSessionInfo> {
+    const body = {
+      title: input.title ?? null,
+      location: { directory: input.directory },
+      ...(input.model ? { model: input.model } : {})
+    };
+    return parseSessionEnvelope(await this.#json('POST', '/api/session', body));
+  }
+
+  async getSession(sessionId: string): Promise<NativeSessionInfo> {
+    return parseSessionEnvelope(
+      await this.#json('GET', `/api/session/${encodeURIComponent(sessionId)}`)
+    );
+  }
+
+  async listSessions(): Promise<readonly NativeSessionInfo[]> {
+    return parseSessionList(await this.#json('GET', '/api/session'));
+  }
+
+  async moveSession(sessionId: string, directory: string): Promise<void> {
+    await this.#request('POST', this.#url(`/api/session/${encodeURIComponent(sessionId)}/move`), {
+      directory
+    });
+  }
+
+  async listMessages(sessionId: string, order: 'asc' | 'desc' = 'asc'): Promise<readonly NativeSessionMessage[]> {
+    return parseMessagesEnvelope(
+      await this.#json('GET', `/api/session/${encodeURIComponent(sessionId)}/message`, undefined, { order })
+    );
+  }
+
+  async switchModel(sessionId: string, model: NativeModelRef): Promise<void> {
+    await this.#request('POST', this.#url(`/api/session/${encodeURIComponent(sessionId)}/model`), {
+      model
+    });
+  }
+
+  async switchAgent(sessionId: string, agent: string): Promise<void> {
+    await this.#request('POST', this.#url(`/api/session/${encodeURIComponent(sessionId)}/agent`), {
+      agent
+    });
+  }
+
+  async interrupt(sessionId: string): Promise<{ interrupted: boolean }> {
+    return parseInterruptResponse(
+      await this.#json('POST', `/api/session/${encodeURIComponent(sessionId)}/interrupt`)
+    );
+  }
+
+  async listPermissions(sessionId: string): Promise<readonly Readonly<Record<string, unknown>>[]> {
+    const response = await this.#json<{ data?: unknown }>(
+      'GET',
+      `/api/session/${encodeURIComponent(sessionId)}/permission`
+    );
+    if (!Array.isArray(response.data)) {
+      throw new OpenCodeProtocolError('permission.data', 'expected an array');
+    }
+    return response.data.filter(
+      (item): item is Readonly<Record<string, unknown>> =>
+        typeof item === 'object' && item !== null && !Array.isArray(item)
+    );
+  }
+
+  async listAgents(directory?: string): Promise<readonly NativeAgentInfo[]> {
+    return parseAgentList(
+      await this.#json('GET', '/api/agent', undefined, { 'location[directory]': directory })
+    );
+  }
+
+  async listSkills(directory?: string): Promise<readonly NativeSkillInfo[]> {
+    return parseSkillList(
+      await this.#json('GET', '/api/skill', undefined, { 'location[directory]': directory })
+    );
+  }
+
+  async listMcp(directory?: string): Promise<readonly NativeMcpServer[]> {
+    return parseMcpList(
+      await this.#json('GET', '/api/mcp', undefined, { 'location[directory]': directory })
+    );
+  }
+
+  async listConfig(directory?: string): Promise<readonly NativeConfigEntry[]> {
+    return parseConfigEntries(
+      await this.#json('GET', '/api/config', undefined, { 'location[directory]': directory })
+    );
+  }
+
+  async reloadLocation(): Promise<void> {
+    await this.#request('POST', this.#url('/api/location/reload'));
+  }
+
+  async *subscribeEvents(options: {
+    readonly types?: readonly string[];
+    readonly signal?: AbortSignal;
+  } = {}): AsyncGenerator<NativeEvent> {
+    const url = this.#url('/api/event');
+    for (const type of options.types ?? []) url.searchParams.append('types', type);
+
+    const response = await this.#fetch(url, {
+      headers: {
+        accept: 'text/event-stream',
+        authorization: this.#authorization
+      },
+      signal: options.signal
+    });
+    if (!response.ok) {
+      const text = await response.text();
+      const error = parseErrorBody(text);
+      throw new OpenCodeApiError(response.status, error.tag, error.message);
+    }
+    if (!response.body) throw new OpenCodeProtocolError('event', 'response has no body');
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    const sse = new SseDecoder();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        for (const frame of sse.push(decoder.decode(value, { stream: true }))) {
+          try {
+            yield parseEventFrame(frame);
+          } catch (error) {
+            if (error instanceof OpenCodeProtocolError) continue;
+            throw error;
+          }
+        }
+      }
+    } finally {
+      await reader.cancel().catch(() => undefined);
+    }
+  }
+}
