@@ -25,7 +25,7 @@
   "scripts": {
     "build": "tsc -b",
     "typecheck": "tsc -b",
-    "dev": "tsx watch src/main.ts",
+    "dev": "node --watch dist/main.js",
     "start": "node dist/main.js"
   }
 }

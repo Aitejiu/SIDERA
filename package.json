@@ -19,7 +19,7 @@
     "test:watch": "vitest",
     "check:boundaries": "node scripts/check-boundaries.mjs",
     "check": "npm run typecheck && npm run check:boundaries && npm run test",
-    "dev": "npm run build:backend && concurrently -k -n server,web -c blue,magenta \"npm run dev -w @workbench/server\" \"npm run dev -w @workbench/web\"",
+    "dev": "npm run build:backend && concurrently -k -n build,server,web -c yellow,blue,magenta \"tsc -b --watch --preserveWatchOutput\" \"node --watch apps/server/dist/main.js\" \"npm run dev -w @workbench/web\"",
     "start": "node apps/server/dist/main.js"
   },
   "devDependencies": {

@@ -12,7 +12,9 @@ import { fileURLToPath } from 'node:url';
 
 import ts from 'typescript';
 
-const root = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
+const root = path.resolve(
+  process.argv[2] ? path.resolve(process.argv[2]) : fileURLToPath(new URL('..', import.meta.url))
+);
 const problems = [];
 const notes = [];
 
@@ -134,8 +136,27 @@ function moduleForPath(filePath) {
 
 function resolveRelative(fromFile, specifier) {
   const base = path.resolve(path.dirname(fromFile), specifier);
-  const candidates = [base, `${base}.ts`, `${base}.tsx`, `${base}.mts`, `${base}.cts`, path.join(base, 'index.ts')];
-  return candidates.find((candidate) => existsSync(candidate)) ?? base;
+  const candidates = [base];
+  const extension = path.extname(base);
+  const scriptAliases = new Map([
+    ['.js', ['.ts', '.tsx']],
+    ['.jsx', ['.tsx']],
+    ['.mjs', ['.mts']],
+    ['.cjs', ['.cts']]
+  ]);
+
+  if (scriptAliases.has(extension)) {
+    const stem = base.slice(0, -extension.length);
+    for (const alias of scriptAliases.get(extension)) candidates.push(`${stem}${alias}`);
+  } else if (extension === '') {
+    for (const alias of ['.ts', '.tsx', '.mts', '.cts']) candidates.push(`${base}${alias}`);
+  }
+
+  for (const alias of ['.ts', '.tsx', '.mts', '.cts']) {
+    candidates.push(path.join(base, `index${alias}`));
+  }
+
+  return candidates.find((candidate) => existsSync(candidate)) ?? null;
 }
 
 function display(filePath) {
@@ -227,6 +248,7 @@ function checkSpecifier(moduleName, filePath, specifier) {
     }
   } else if (RELATIVE_IMPORT.test(specifier)) {
     const resolved = resolveRelative(filePath, specifier);
+    if (resolved === null) return;
     if (!resolved.startsWith(`${root}${path.sep}`)) {
       fail(`${display(filePath)} imports outside the repository '${specifier}'.`);
       return;
@@ -263,7 +285,14 @@ function publicGraphSpecifiers(moduleName) {
     const { specifiers } = importsOf(filePath);
     for (const specifier of specifiers) {
       result.push({ filePath, specifier });
-      if (RELATIVE_IMPORT.test(specifier)) visit(resolveRelative(filePath, specifier));
+      if (RELATIVE_IMPORT.test(specifier)) {
+        const resolved = resolveRelative(filePath, specifier);
+        if (resolved === null) {
+          fail(`${display(filePath)}: public ${moduleName} entry graph cannot resolve '${specifier}'.`);
+          continue;
+        }
+        visit(resolved);
+      }
     }
   };
   visit(entry);
