@@ -163,6 +163,8 @@ export interface SecretReader {
 export interface ResolvedExecutionAssignment {
   readonly role: RoleRef;
   readonly runtimeConfig?: RuntimeConfigRef;
+  /** Selected installation from the resolved runtime-config snapshot. */
+  readonly runtimeId?: Uuid;
   /** Stable opaque configuration scope; the role id in v1. */
   readonly scopeId: Uuid;
   readonly settings: ResolvedExecutionSettings;

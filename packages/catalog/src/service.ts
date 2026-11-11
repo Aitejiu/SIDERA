@@ -788,7 +788,10 @@ export class SqliteCatalogService implements CatalogService {
             runtimeConfig: {
               runtimeConfigId: runtimeConfig.runtimeConfigId,
               revision: runtimeConfig.revision
-            }
+            },
+            ...(runtimeConfig.runtimeId === undefined
+              ? {}
+              : { runtimeId: runtimeConfig.runtimeId })
           }),
       scopeId: roleId,
       settings,

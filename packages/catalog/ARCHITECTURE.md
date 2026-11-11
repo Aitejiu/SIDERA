@@ -15,7 +15,7 @@
   - 角色：`listRoles`、`getRole`（当前/指定 revision）、`createRole`、`updateRole`（`expectedRevision`）、`archiveRole`。
   - 运行配置：`listRuntimeConfigs`、`getRuntimeConfig`、`createRuntimeConfig`、`updateRuntimeConfig`、`archiveRuntimeConfig`。
   - 资源：`listResources`、`getResource`、`createResource`、`updateResource`、`archiveResource`。
-  - 解析：`resolveExecution` 输出 `roleRef`、`runtimeConfig` 修订、`scopeId`（v1 为 roleId）、可序列化 settings、`configHash`、`fieldSources`、`runnable`、`missing`。
+  - 解析：`resolveExecution` 输出 `roleRef`、`runtimeConfig` 修订、解析快照的 `runtimeId`、`scopeId`（v1 为 roleId）、可序列化 settings、`configHash`、`fieldSources`、`runnable`、`missing`。
   - 凭据元数据：`listCredentials`、`getCredential`、`createCredential`、`setCredentialSecret`、`revokeCredential`。
 - `CatalogModule.secrets: SecretReader`：先授权、再读元数据与 Keychain；`read` 返回字符串，`readWithVersion` 返回受控内部 `{credentialId, version, value}`，不开放 HTTP。未显式注入 authorizer 时默认 `DenyAll`；只有产品 composition 显式注入 `LocalOwnerSecretAuthorizer`。
 - `catalogMigrations`：catalog 自有表的迁移语句；SQL 只在 catalog 内。

@@ -103,6 +103,7 @@ describe('W03-R01 saved vs effective and clearing', () => {
     });
     expect(resolved.settings.model?.modelId).toBe('config-model');
     expect(resolved.fieldSources.model).toBe('runtime-config');
+    expect(resolved.runtimeId).toBe(config.runtimeId);
 
     const editedConfig = await catalog.updateRuntimeConfig(
       config.runtimeConfigId,
