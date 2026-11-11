@@ -1195,6 +1195,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       ) {
         // Another caller confirmed this same target while our precheck was in
         // flight. Do not turn that confirmation into a second POST.
+        this.#ownedMoveReservations.delete(row.nativeSessionId);
         return this.#confirmMoveTarget(row, client, target, 'unconfirmed');
       }
       if (this.#closing) throw this.#closedError();
@@ -1242,17 +1243,18 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
   }
 
   #abandonMoveReservation(nativeSessionId: string): void {
-    if (!this.#ownedMoveReservations.delete(nativeSessionId)) return;
+    if (!this.#ownedMoveReservations.has(nativeSessionId)) return;
     try {
       this.#store.clearPendingMove(nativeSessionId);
+      this.#ownedMoveReservations.delete(nativeSessionId);
     } catch {
-      // Keeping the reservation is safer than clearing another caller's move.
+      // Keep ownership and the reservation; never clear another caller's move.
     }
   }
 
   #clearMoveReservation(nativeSessionId: string): void {
-    this.#ownedMoveReservations.delete(nativeSessionId);
     this.#store.clearPendingMove(nativeSessionId);
+    this.#ownedMoveReservations.delete(nativeSessionId);
   }
 
   async #confirmMoveTarget(
