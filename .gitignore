@@ -3,6 +3,12 @@ dist/
 .vite/
 coverage/
 docs/private/
+/PRODUCT.md
+/DESIGN.md
+/.impeccable/
+/apps/web/PRODUCT.md
+/apps/web/DESIGN.md
+/apps/web/.impeccable/
 .workbench/
 .opencode/
 .env
