@@ -39,15 +39,18 @@ function keyringMessage(error: unknown): string {
   return error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
 }
 
-function mapLinuxKeyringError(
-  error: unknown,
-  operation: 'read' | 'write' | 'delete'
-): CatalogModuleError {
+function containsWord(message: string, word: string): boolean {
+  return new RegExp(`(^|[^a-z])${word}([^a-z]|$)`, 'i').test(message);
+}
+
+type LinuxOperation = 'open' | 'preflight' | 'read' | 'write' | 'delete';
+
+function mapLinuxKeyringError(error: unknown, operation: LinuxOperation): CatalogModuleError {
   const message = keyringMessage(error);
   if (
-    message.includes('locked') ||
+    containsWord(message, 'locked') ||
     message.includes('interaction is not allowed') ||
-    message.includes('denied')
+    containsWord(message, 'denied')
   ) {
     return new CatalogModuleError(
       'credential_store_locked',
@@ -62,33 +65,31 @@ function mapLinuxKeyringError(
       'credential_missing'
     );
   }
-  if (
+
+  const serviceUnavailable =
     message.includes('secret service') ||
-    message.includes('dbus') ||
-    message.includes('no such interface') ||
     message.includes('service unknown') ||
+    message.includes('serviceunknown') ||
+    message.includes('no such interface') ||
+    message.includes('no such name') ||
     message.includes('not available') ||
     message.includes('unavailable') ||
     message.includes('failed to connect') ||
-    message.includes('could not connect')
-  ) {
+    message.includes('could not connect');
+  if (operation === 'open' || operation === 'preflight' || operation === 'read' || serviceUnavailable) {
     return new CatalogModuleError(
       'credential_store_unavailable',
       'The Linux Secret Service is unavailable on this host. Install or start the Secret Service, then retry.',
       'secret_service_unavailable'
     );
   }
-  if (operation === 'write') {
-    return new CatalogModuleError(
-      'credential_write_unknown',
-      'The Linux Secret Service write result is unknown. Check the credential before retrying.',
-      'secret_service_write_unknown'
-    );
-  }
+
+  // The backend was already asked to mutate the item and no definitive reply
+  // was received. The item may exist/change; keep the UNKNOWN semantics.
   return new CatalogModuleError(
-    'credential_store_unavailable',
-    'The Linux Secret Service is unavailable. Check the host service and permissions, then retry.',
-    'secret_service_unavailable'
+    'credential_write_unknown',
+    'The Linux Secret Service write result is unknown. Check the credential before retrying.',
+    'secret_service_write_unknown'
   );
 }
 
@@ -197,73 +198,81 @@ export class MacOSKeychainSecretStore implements SecretStore {
  * the Secret Service backend explicitly; it never falls back to keyutils or an
  * in-memory kernel keyring. The native module is loaded only on first use.
  */
+interface LinuxEntry {
+  getPassword(): Promise<string | null>;
+  setPassword(value: string): Promise<void>;
+  deletePassword(): Promise<boolean>;
+}
+
 export class LinuxSecretServiceSecretStore implements SecretStore {
-  async putNew(ref: CredentialRef, secret: string): Promise<void> {
+  async #entry(ref: CredentialRef): Promise<LinuxEntry> {
     assertPlatform('linux', 'The Linux Secret Service store');
     try {
       const { AsyncEntry } = await loadKeyring();
-      const entry = new AsyncEntry(KEYCHAIN_SERVICE, accountFor(ref), LINUX_SECRET_SERVICE_OPTIONS);
-      const existing = await entry.getPassword();
-      if (existing !== null) {
-        throw new CatalogModuleError(
-          'credential_already_exists',
-          'A Secret Service item already exists for this credential reference.',
-          'credential_already_exists'
-        );
-      }
+      return new AsyncEntry(
+        KEYCHAIN_SERVICE,
+        accountFor(ref),
+        LINUX_SECRET_SERVICE_OPTIONS
+      ) as LinuxEntry;
+    } catch (error) {
+      throw mapLinuxKeyringError(error, 'open');
+    }
+  }
+
+  async putNew(ref: CredentialRef, secret: string): Promise<void> {
+    const entry = await this.#entry(ref);
+    let existing: string | null;
+    try {
+      existing = await entry.getPassword();
+    } catch (error) {
+      // No write has been attempted yet; the service is unavailable.
+      throw mapLinuxKeyringError(error, 'preflight');
+    }
+    if (existing !== null) {
+      throw new CatalogModuleError(
+        'credential_already_exists',
+        'A Secret Service item already exists for this credential reference.',
+        'credential_already_exists'
+      );
+    }
+    try {
       await entry.setPassword(secret);
     } catch (error) {
-      if (error instanceof CatalogModuleError) throw error;
       throw mapLinuxKeyringError(error, 'write');
     }
   }
 
   async replaceOwned(ref: CredentialRef, secret: string): Promise<void> {
-    assertPlatform('linux', 'The Linux Secret Service store');
+    const entry = await this.#entry(ref);
     try {
-      const { AsyncEntry } = await loadKeyring();
-      await new AsyncEntry(
-        KEYCHAIN_SERVICE,
-        accountFor(ref),
-        LINUX_SECRET_SERVICE_OPTIONS
-      ).setPassword(secret);
+      await entry.setPassword(secret);
     } catch (error) {
       throw mapLinuxKeyringError(error, 'write');
     }
   }
 
   async read(ref: CredentialRef): Promise<string> {
-    assertPlatform('linux', 'The Linux Secret Service store');
+    const entry = await this.#entry(ref);
+    let value: string | null;
     try {
-      const { AsyncEntry } = await loadKeyring();
-      const value = await new AsyncEntry(
-        KEYCHAIN_SERVICE,
-        accountFor(ref),
-        LINUX_SECRET_SERVICE_OPTIONS
-      ).getPassword();
-      if (value === null) {
-        throw new CatalogModuleError(
-          'credential_unresolved',
-          'The credential is missing from the Linux Secret Service. Set it again or create a new reference.',
-          'credential_missing'
-        );
-      }
-      return value;
+      value = await entry.getPassword();
     } catch (error) {
-      if (error instanceof CatalogModuleError) throw error;
       throw mapLinuxKeyringError(error, 'read');
     }
+    if (value === null) {
+      throw new CatalogModuleError(
+        'credential_unresolved',
+        'The credential is missing from the Linux Secret Service. Set it again or create a new reference.',
+        'credential_missing'
+      );
+    }
+    return value;
   }
 
   async deleteOwned(ref: CredentialRef): Promise<void> {
-    assertPlatform('linux', 'The Linux Secret Service store');
+    const entry = await this.#entry(ref);
     try {
-      const { AsyncEntry } = await loadKeyring();
-      await new AsyncEntry(
-        KEYCHAIN_SERVICE,
-        accountFor(ref),
-        LINUX_SECRET_SERVICE_OPTIONS
-      ).deletePassword();
+      await entry.deletePassword();
     } catch (error) {
       throw mapLinuxKeyringError(error, 'delete');
     }
