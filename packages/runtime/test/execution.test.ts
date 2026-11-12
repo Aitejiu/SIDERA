@@ -2000,6 +2000,64 @@ describe('W04B persistent execution gateway', () => {
     await run.runtime.close();
   });
 
+  it('reconciles an unknown execution through a matching live context without prompting again', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    let losePrompt = false;
+    const firstRun = harness(root, {
+      hooks: {
+        beforePrompt() {
+          return losePrompt ? 'throw' : undefined;
+        }
+      }
+    });
+    const runtimeId = await registered(firstRun);
+    const first = await start(firstRun, runtimeId, { text: 'fallback base' });
+    await waitFor(async () => {
+      const value = await firstRun.runtime.executions.observe(first.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    losePrompt = true;
+    const second = await start(firstRun, runtimeId, { text: 'fallback unknown' }, {
+      nativeSessionRef: first.nativeSessionRef!
+    });
+    expect(second.status).toBe('unknown');
+    expect(firstRun.server.prompts).toHaveLength(2);
+    await firstRun.runtime.close();
+
+    let next = 0;
+    const secondRun = createRuntimeModule({
+      database: firstRun.db as unknown as RuntimeDatabase,
+      dataRoot: root,
+      probeVersion: async () => 'v2.2.7',
+      secretReader: {
+        async read(_context, credentialId) {
+          return { credentialId, version: 7, value: SECRET };
+        }
+      } satisfies RuntimeSecretReader,
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      processSpawner: firstRun.spawner,
+      findFreePort: async () => firstRun.spawner.nextPort(),
+      fetchImpl: firstRun.server.fetchImpl,
+      metadataPollIntervalMs: 1,
+      moveConfirmIntervalMs: 1,
+      idFactory: () => `00000000-0000-4000-a000-${String(++next).padStart(12, '0')}`
+    });
+    try {
+      await secondRun.nativeSessions.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: root,
+        settings: settings()
+      });
+      const reconciled = await secondRun.executions.reconcile(second.executionId!);
+      expect(reconciled.state).toBe('unknown');
+      expect(firstRun.server.prompts).toHaveLength(2);
+    } finally {
+      await secondRun.close();
+    }
+  });
+
   it('reads a persisted operation from a fresh module without dispatching again', async () => {
     const root = temporaryDirectory();
     temporaryDirectories.push(root);

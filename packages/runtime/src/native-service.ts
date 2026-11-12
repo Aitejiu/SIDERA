@@ -1028,15 +1028,17 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       );
     }
     const process = this.#processManager.getManaged(preparation.processId);
-    if (!process) {
+    const fallback = process === undefined;
+    const client = process === undefined ? this.#clientForOwnedContext(row) : this.#client(process);
+    const requireOriginalProcess = (): void => {
+      if (!fallback) return;
       throw new RuntimeModuleError(
         'runtime_unavailable',
-        'The owned native process is no longer available.',
+        'The original native process for this execution is no longer available.',
         'process_not_available',
         { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
       );
-    }
-    const client = this.#client(process);
+    };
     const alias = providerAliasFor(preparation.snapshotHash);
     return {
       nativeSessionId,
@@ -1049,15 +1051,17 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         this.#track(() => client.listMessagesPage(nativeSessionId, options)),
       getMessage: (messageId: string) =>
         this.#track(() => client.getSessionMessage(nativeSessionId, messageId)),
-      prompt: (input) =>
-        this.#track(() =>
+      prompt: (input) => {
+        requireOriginalProcess();
+        return this.#track(() =>
           client.promptSession(nativeSessionId, {
             id: input.messageId,
             text: input.text,
             ...(input.delivery === undefined ? {} : { delivery: input.delivery }),
             ...(input.signal === undefined ? {} : { signal: input.signal })
           })
-        ),
+        );
+      },
       listInbox: () => this.#track(() => client.listInbox(nativeSessionId)),
       listPermissionRequests: () =>
         this.#track(() => client.listPermissionRequests(nativeSessionId)),
@@ -1094,8 +1098,9 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
           ...(options.onOpen === undefined ? {} : { onOpen: options.onOpen }),
           ...(options.onConnected === undefined ? {} : { onConnected: options.onConnected })
         }),
-      rebind: (input) =>
-        this.#track(async () => {
+      rebind: (input) => {
+        requireOriginalProcess();
+        return this.#track(async () => {
           await client.switchModel(nativeSessionId, {
             providerID: alias,
             id: input.model.modelId,
@@ -1110,7 +1115,8 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
               preparationId: input.preparationId
             }
           });
-        })
+        });
+      }
     };
   }
 
