@@ -3,7 +3,7 @@ export interface ModuleMigration {
   readonly statements: readonly string[];
 }
 
-export const RUNTIME_SCHEMA_VERSION = 6;
+export const RUNTIME_SCHEMA_VERSION = 7;
 
 export const runtimeMigrations: readonly ModuleMigration[] = [
   {
@@ -188,6 +188,67 @@ export const runtimeMigrations: readonly ModuleMigration[] = [
       );`,
       `CREATE INDEX runtime_permission_operations_session
        ON runtime_permission_operations(native_session_id, created_at);`
+    ]
+  },
+  {
+    id: '0007-runtime-permission-phase-execution-recovery',
+    statements: [
+      `ALTER TABLE runtime_permission_operations ADD COLUMN phase TEXT;`,
+      `ALTER TABLE runtime_permission_operations ADD COLUMN sender_process_id TEXT;`,
+      `ALTER TABLE runtime_permission_operations ADD COLUMN target_rules_json TEXT;`,
+      `UPDATE runtime_permission_operations
+       SET phase = CASE
+         WHEN status IN ('applied','rejected','busy') THEN 'done'
+         WHEN status = 'unknown'
+              AND receipt_json LIKE '%permission_readback_mismatch%' THEN 'acknowledged'
+         WHEN status = 'unknown' THEN 'dispatching'
+         ELSE 'preparing'
+       END;`,
+      `CREATE TABLE runtime_execution_recoveries (
+        recovery_operation_id TEXT PRIMARY KEY,
+        execution_id TEXT NOT NULL UNIQUE,
+        runtime_id TEXT NOT NULL,
+        scope_id TEXT NOT NULL,
+        native_session_id TEXT NOT NULL,
+        native_input_id TEXT NOT NULL,
+        request_hash TEXT NOT NULL,
+        intent TEXT NOT NULL,
+        status TEXT NOT NULL,
+        phase TEXT NOT NULL,
+        baseline_aggregate_id TEXT,
+        baseline_durable_seq INTEGER,
+        receipt_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );`,
+      `CREATE INDEX runtime_execution_recoveries_session
+       ON runtime_execution_recoveries(native_session_id, created_at);`,
+      `UPDATE runtime_executions
+       SET claim_active = 1
+       WHERE state = 'unknown' AND reason_code = 'runtime_closed'
+         AND native_session_id IS NOT NULL AND native_input_id IS NOT NULL
+         AND claim_active = 0
+         AND (
+           SELECT COUNT(*) FROM runtime_executions AS unresolved
+           WHERE unresolved.native_session_id = runtime_executions.native_session_id
+             AND unresolved.state = 'unknown'
+             AND unresolved.reason_code = 'runtime_closed'
+         ) = 1;`,
+      `INSERT INTO runtime_session_claims
+         (native_session_id, claim_id, kind, created_at)
+       SELECT runtime_executions.native_session_id,
+              runtime_executions.execution_id,
+              'recovery',
+              runtime_executions.updated_at
+       FROM runtime_executions
+       WHERE runtime_executions.claim_active = 1
+         AND runtime_executions.state = 'unknown'
+         AND runtime_executions.reason_code = 'runtime_closed'
+         AND runtime_executions.native_session_id IS NOT NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM runtime_session_claims AS existing
+           WHERE existing.native_session_id = runtime_executions.native_session_id
+         );`
     ]
   }
 ];

@@ -30,6 +30,8 @@ export interface NativeExecutionPort {
     readonly text: string;
     readonly delivery?: 'queue' | 'steer';
     readonly signal?: AbortSignal;
+    /** Only the explicit recovery control may request a Native resume. */
+    readonly resume?: boolean;
   }): Promise<{ readonly id: string; readonly sessionID: string }>;
   listInbox(): Promise<readonly NativeInboxItem[]>;
   listPermissionRequests(): Promise<readonly NativePermissionRequest[]>;
@@ -43,7 +45,7 @@ export interface NativeExecutionPort {
     readonly onOpen?: () => void;
     readonly onConnected?: () => void;
   }): AsyncGenerator<NativeEvent>;
-  interrupt(): Promise<{ readonly interrupted: boolean }>;
+  interrupt(options?: { readonly resume?: boolean }): Promise<{ readonly interrupted: boolean }>;
   /**
    * Switch the owned Session to the new preparation's route and metadata. The
    * caller must confirm the readback before updating local ownership.
@@ -57,6 +59,20 @@ export interface NativeExecutionPort {
   }): Promise<void>;
 }
 
+export interface NativeRecoveryPort extends NativeExecutionPort {
+  /** True only while the execution's original preparation process is managed. */
+  readonly originalProcessAvailable: boolean;
+}
+
 export interface NativeExecutionPortProvider {
   openExecutionPort(nativeSessionId: string, preparationId: string): Promise<NativeExecutionPort>;
+  /**
+   * Open a transport to the original owned Session through a verified matching
+   * live context. Prompt remains available only for the explicit recovery
+   * control after the caller has confirmed the original accepted input.
+   */
+  openRecoveryPort(
+    nativeSessionId: string,
+    preparationId: string
+  ): Promise<NativeRecoveryPort>;
 }

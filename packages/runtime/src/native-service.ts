@@ -33,7 +33,11 @@ import type {
   NativeSessionMessage
 } from './adapters/opencode/protocol.js';
 import { descendingId } from './adapters/opencode/identifier.js';
-import type { NativeExecutionPort, NativeExecutionPortProvider } from './execution-port.js';
+import type {
+  NativeExecutionPort,
+  NativeExecutionPortProvider,
+  NativeRecoveryPort
+} from './execution-port.js';
 import type { ManagedProcess, ManagedProcessLease } from './process.js';
 import { OpenCodeProcessManager, type RuntimeProcessSpawner } from './process.js';
 import { RuntimeStore, type RuntimeSessionRow } from './store.js';
@@ -990,13 +994,21 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     nativeSessionId: string,
     preparationId: string
   ): Promise<NativeExecutionPort> {
-    return this.#track(() => this.#openExecutionPort(nativeSessionId, preparationId));
+    return this.#track(() => this.#openExecutionPort(nativeSessionId, preparationId, false));
+  }
+
+  async openRecoveryPort(
+    nativeSessionId: string,
+    preparationId: string
+  ): Promise<NativeRecoveryPort> {
+    return this.#track(() => this.#openExecutionPort(nativeSessionId, preparationId, true));
   }
 
   async #openExecutionPort(
     nativeSessionId: string,
-    preparationId: string
-  ): Promise<NativeExecutionPort> {
+    preparationId: string,
+    recovery: boolean
+  ): Promise<NativeRecoveryPort> {
     const row = this.#store.getSession(nativeSessionId);
     if (!row) {
       throw new RuntimeModuleError(
@@ -1044,6 +1056,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       nativeSessionId,
       runtimeId: row.runtimeId,
       scopeId: row.scopeId,
+      originalProcessAvailable: !fallback,
       readSession: () => this.#track(() => client.getSession(nativeSessionId)),
       listMessages: (order: 'asc' | 'desc' = 'asc') =>
         this.#track(() => client.listMessages(nativeSessionId, order)),
@@ -1052,13 +1065,14 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       getMessage: (messageId: string) =>
         this.#track(() => client.getSessionMessage(nativeSessionId, messageId)),
       prompt: (input) => {
-        requireOriginalProcess();
+        if (!recovery) requireOriginalProcess();
         return this.#track(() =>
           client.promptSession(nativeSessionId, {
             id: input.messageId,
             text: input.text,
             ...(input.delivery === undefined ? {} : { delivery: input.delivery }),
-            ...(input.signal === undefined ? {} : { signal: input.signal })
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+            ...(input.resume === undefined ? {} : { resume: input.resume })
           })
         );
       },
@@ -1071,7 +1085,12 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
             ? client.replyPermission(nativeSessionId, requestId, decision)
             : client.replyPermission(nativeSessionId, requestId, decision, message)
         ),
-      interrupt: () => this.#track(() => client.interrupt(nativeSessionId)),
+      interrupt: (options) =>
+        this.#track(() =>
+          options?.resume === undefined
+            ? client.interrupt(nativeSessionId)
+            : client.interrupt(nativeSessionId, { resume: options.resume })
+        ),
       subscribe: (options = {}) =>
         client.subscribeEvents({
           types: [
@@ -1284,6 +1303,59 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     return this.#storedPermissionReceipt(request.operationId) ?? receipt;
   }
 
+  async #legacyNullNoopConvergence(
+    row: RuntimeSessionRow,
+    request: RuntimeSessionPermissionUpdate,
+    rules: readonly RuntimePermissionRule[] | null,
+    operation: import('./store.js').RuntimePermissionOperationRow,
+    stored: RuntimeSessionPermissionReceipt | undefined
+  ): Promise<RuntimeSessionPermissionReceipt | undefined> {
+    if (
+      rules !== null ||
+      stored?.status !== 'unknown' ||
+      stored.reasonCode !== 'permission_readback_mismatch' ||
+      operation.phase !== 'acknowledged' ||
+      operation.expectedRevision === undefined
+    ) {
+      return undefined;
+    }
+    // The old implementation only wrote permission_readback_mismatch after the
+    // PATCH promise resolved successfully. This branch is therefore limited to
+    // that acknowledged legacy shape, not a generic stable-read release.
+    const legacyProcesses = this.#store
+      .listProcessesForContext(row.runtimeId, row.scopeId, row.snapshotHash)
+      .filter((process) => process.createdAt <= operation.createdAt);
+    if (legacyProcesses.length === 0) return undefined;
+    for (const process of legacyProcesses) {
+      if (process.state !== 'closed') return undefined;
+      if (this.#processManager.getManaged(process.processId) !== undefined) return undefined;
+    }
+    let client: OpenCodeHttpClient;
+    let native: NativeSessionInfo;
+    try {
+      client = this.#clientForOwnedContext(row);
+      native = await this.#readPermissionsNative(row, client);
+    } catch {
+      return undefined;
+    }
+    const observed = this.#permissionRules(native);
+    if (permissionRevision(row.nativeSessionId, observed) !== operation.expectedRevision) {
+      return undefined;
+    }
+    const receipt = this.#permissionReceipt(request.operationId, row, 'rejected', {
+      reasonCode: 'permission_clear_unsupported'
+    });
+    const updated = this.#store.setPermissionOperationReceipt(
+      request.operationId,
+      'rejected',
+      JSON.stringify(receipt),
+      this.#now()
+    );
+    if (!updated) return this.#storedPermissionReceipt(request.operationId);
+    this.#store.releasePermissionClaim(row.nativeSessionId, request.operationId);
+    return receipt;
+  }
+
   async #updatePermissions(
     reference: string | NativeSessionRef,
     request: RuntimeSessionPermissionUpdate
@@ -1315,12 +1387,63 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     const requestHash = createHash('sha256')
       .update(canonical({ session: row.nativeSessionId, expectedRevision: request.expectedRevision, rules }))
       .digest('hex');
+
+    // Existing operations are queried before the new-null compatibility check
+    // so an old acknowledged null operation can still be inspected.
+    const existing = this.#store.getPermissionOperation(request.operationId);
+    if (existing !== undefined) {
+      if (
+        existing.requestHash !== requestHash ||
+        existing.nativeSessionId !== row.nativeSessionId ||
+        existing.expectedRevision !== request.expectedRevision
+      ) {
+        return this.#permissionReceipt(request.operationId, row, 'rejected', {
+          reasonCode: 'operation_conflict'
+        });
+      }
+      const stored = this.#storedPermissionReceipt(request.operationId);
+      if (stored !== undefined && stored.status !== 'unknown') return stored;
+      const legacy = await this.#legacyNullNoopConvergence(
+        row,
+        request,
+        rules,
+        existing,
+        stored
+      );
+      if (legacy !== undefined) return legacy;
+      if (existing.phase === 'acknowledged' && stored?.status === 'unknown') {
+        const converged = await this.#replayPermissionOperation(row, request, rules, stored);
+        if (converged !== undefined) return converged;
+      }
+      return (
+        stored ??
+        this.#permissionReceipt(request.operationId, row, 'unknown', {
+          reasonCode: 'permission_operation_in_progress'
+        })
+      );
+    }
+
+    if (rules === null) {
+      return this.#permissionReceipt(request.operationId, row, 'rejected', {
+        reasonCode: 'permission_clear_unsupported'
+      });
+    }
+
+    let context: { readonly client: OpenCodeHttpClient; readonly processId: string; readonly process: ManagedProcess };
+    try {
+      context = this.#ownedContext(row);
+    } catch {
+      return this.#permissionReceipt(request.operationId, row, 'rejected', {
+        reasonCode: 'session_permissions_unavailable'
+      });
+    }
     const begun = this.#store.tryBeginPermissionOperation({
       operationId: request.operationId,
       requestHash,
       nativeSessionId: row.nativeSessionId,
       runtimeId: row.runtimeId,
       expectedRevision: request.expectedRevision,
+      targetRules: rules,
       now: this.#now()
     });
     if (begun.status === 'session_busy') {
@@ -1344,33 +1467,13 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       return receipt;
     }
     if (begun.status === 'operation_exists') {
-      if (
-        begun.operation.requestHash !== requestHash ||
-        begun.operation.nativeSessionId !== row.nativeSessionId ||
-        begun.operation.expectedRevision !== request.expectedRevision
-      ) {
-        return this.#permissionReceipt(request.operationId, row, 'rejected', {
-          reasonCode: 'operation_conflict'
-        });
-      }
       const stored = this.#storedPermissionReceipt(request.operationId);
-      if (stored === undefined || stored.status === 'unknown') {
-        // A retry of an unknown/submitting operation only observes the original
-        // Session. It never sends a second PATCH. If the target policy is now
-        // observed, the original result can converge to applied; observing the
-        // old policy does not prove an in-flight write will never land.
-        const converged = await this.#replayPermissionOperation(
-          row,
-          request,
-          rules,
-          stored
-        );
-        if (converged !== undefined) return converged;
-      }
-      if (stored !== undefined) return stored;
-      return this.#permissionReceipt(request.operationId, row, 'unknown', {
-        reasonCode: 'permission_operation_in_progress'
-      });
+      return (
+        stored ??
+        this.#permissionReceipt(request.operationId, row, 'unknown', {
+          reasonCode: 'permission_operation_in_progress'
+        })
+      );
     }
 
     const finish = (
@@ -1397,11 +1500,9 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       return receipt;
     };
 
-    let client: OpenCodeHttpClient;
     let native: NativeSessionInfo;
     try {
-      client = this.#clientForOwnedContext(row);
-      native = await this.#readPermissionsNative(row, client);
+      native = await this.#readPermissionsNative(row, context.client);
     } catch {
       return finish('rejected', 'session_permissions_unavailable');
     }
@@ -1412,13 +1513,13 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       return finish('busy', 'session_busy');
     }
     try {
-      const inbox = await client.listInbox(row.nativeSessionId);
+      const inbox = await context.client.listInbox(row.nativeSessionId);
       if (inbox.length > 0) return finish('busy', 'session_inbox_pending');
     } catch {
       return finish('rejected', 'session_permissions_precondition_unconfirmed');
     }
     try {
-      const approvals = await client.listPermissionRequests(row.nativeSessionId);
+      const approvals = await context.client.listPermissionRequests(row.nativeSessionId);
       if (approvals.length > 0) return finish('busy', 'session_approval_pending');
     } catch {
       return finish('rejected', 'session_permissions_precondition_unconfirmed');
@@ -1430,8 +1531,30 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       return finish('rejected', 'permission_revision_conflict');
     }
 
+    // Fence the single dispatch after all preconditions. A late/failed dispatch
+    // can never inherit a newer claim or target.
+    if (
+      !this.#store.beginPermissionDispatch({
+        operationId: request.operationId,
+        nativeSessionId: row.nativeSessionId,
+        senderProcessId: context.processId,
+        targetRulesJson: JSON.stringify(rules),
+        now: this.#now()
+      })
+    ) {
+      return (
+        this.#storedPermissionReceipt(request.operationId) ??
+        this.#permissionReceipt(request.operationId, row, 'unknown', {
+          reasonCode: 'permission_dispatch_fenced'
+        })
+      );
+    }
+
     try {
-      await client.patchSession(row.nativeSessionId, { permissions: publicToNativeRules(rules) });
+      await context.client.patchSession(row.nativeSessionId, {
+        permissions: publicToNativeRules(rules)
+      });
+      this.#store.markPermissionAcknowledged(request.operationId, this.#now());
     } catch (error) {
       const explicitRejection =
         error instanceof OpenCodeApiError &&
@@ -1446,7 +1569,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
 
     let readback: NativeSessionInfo;
     try {
-      readback = await this.#readPermissionsNative(row, client);
+      readback = await this.#readPermissionsNative(row, context.client);
     } catch {
       return finish('unknown', 'permission_readback_unconfirmed');
     }
@@ -1771,10 +1894,16 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
    * accepted only when its process is actually alive; old PIDs are never
    * treated as running and no new process is spawned here.
    */
-  #clientForOwnedContext(row: RuntimeSessionRow | SessionExpectation): OpenCodeHttpClient {
+  #ownedContext(row: RuntimeSessionRow | SessionExpectation): {
+    readonly client: OpenCodeHttpClient;
+    readonly processId: string;
+    readonly process: ManagedProcess;
+  } {
     const preparation = this.#store.getPreparation(row.preparationId);
     const primary = preparation && this.#processManager.getManaged(preparation.processId);
-    if (primary) return this.#client(primary);
+    if (primary && preparation) {
+      return { client: this.#client(primary), processId: preparation.processId, process: primary };
+    }
     const candidates = this.#store.listPreparationsForContext({
       runtimeId: row.runtimeId,
       scopeId: row.scopeId,
@@ -1790,7 +1919,9 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         continue;
       }
       const process = this.#processManager.getManaged(candidate.processId);
-      if (process) return this.#client(process);
+      if (process) {
+        return { client: this.#client(process), processId: candidate.processId, process };
+      }
     }
     throw new RuntimeModuleError(
       'runtime_unavailable',
@@ -1798,6 +1929,10 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       'process_not_available',
       { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
     );
+  }
+
+  #clientForOwnedContext(row: RuntimeSessionRow | SessionExpectation): OpenCodeHttpClient {
+    return this.#ownedContext(row).client;
   }
 
   #sessionClient(row: SessionExpectation): OpenCodeHttpClient {
@@ -2199,6 +2334,37 @@ export class RuntimeNativeSessionDispatcher
       );
     }
     return this.#facade(row.runtimeId).openExecutionPort(nativeSessionId, preparationId);
+  }
+
+  async openRecoveryPort(
+    nativeSessionId: string,
+    preparationId: string
+  ): Promise<NativeRecoveryPort> {
+    this.#assertOpen();
+    const row = this.#options.store.getSession(nativeSessionId);
+    if (!row) {
+      throw new RuntimeModuleError(
+        'runtime_not_found',
+        'The owned native Session was not found.',
+        'session_not_found'
+      );
+    }
+    const preparation = this.#options.store.getPreparation(preparationId);
+    if (!preparation) {
+      throw new RuntimeModuleError(
+        'runtime_not_found',
+        'The preparation was not found.',
+        'preparation_not_found'
+      );
+    }
+    if (row.runtimeId !== preparation.runtimeId || row.scopeId !== preparation.scopeId) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The preparation does not belong to the owned Session scope.',
+        'preparation_scope_mismatch'
+      );
+    }
+    return this.#facade(row.runtimeId).openRecoveryPort(nativeSessionId, preparationId);
   }
 
   async moveSession(nativeSessionId: string, directory: string): Promise<RuntimeNativeSession> {

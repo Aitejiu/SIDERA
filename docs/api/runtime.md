@@ -4,7 +4,7 @@ The `@workbench/runtime` module owns native installation registration, preparati
 
 ## Composition
 
-Call `createRuntimeModule` with a SQLite-compatible `RuntimeDatabase`, a `dataRoot`, a versioned `RuntimeSecretReader`, and a `RuntimeAuthorizer`. Apply `runtimeMigrations` (schema version 6) through the host's migration runner. Importing the module does not open a database, read a secret, probe an installation, spawn a process, or call a provider.
+Call `createRuntimeModule` with a SQLite-compatible `RuntimeDatabase`, a `dataRoot`, a versioned `RuntimeSecretReader`, and a `RuntimeAuthorizer`. Apply `runtimeMigrations` (schema version 7) through the host's migration runner. Importing the module does not open a database, read a secret, probe an installation, spawn a process, or call a provider.
 
 When persistence, `dataRoot`, a secret reader, and an authorizer are present, the module exposes a real `RuntimeExecutionGateway`. Without them, execution methods return `runtime_unavailable` / `not_implemented` instead of fabricated success. An injected gateway replaces the built-in one; the module does not wrap or reinterpret it.
 
@@ -21,6 +21,7 @@ All native operations are authorized by the injected `RuntimeAuthorizer`. The bu
 | `interrupt(executionId, operationId)` | Persist a stop intent and ask the owned native Session to interrupt. |
 | `replyApproval(executionId, reply)` | Reply to one pending native permission request idempotently. |
 | `reconcile(executionId)` | Re-read the owned native Session/messages to resolve an unknown outcome. Never re-prompts. |
+| `recoverExecution(executionId, { operationId, intent: 'cancel' })` | Explicit, authorized recovery of one confirmed unresolved input; at most one same-ID Native wake, then a real interrupt/terminal. |
 | `moveSession(reference, directory)` | Move an owned, idle native Session to a real accessible directory. |
 | `getPermissions(reference)` | Read the owned Session's ordered Native permission policy and content revision. |
 | `updatePermissions(reference, request)` | Persist intent, claim the Session, update only `permissions`, read back, and report applied/busy/rejected/unknown. |
@@ -89,13 +90,25 @@ The service waits for a parsed `server.connected` event, not merely HTTP headers
 
 Pending approvals are also persisted from `permission.asked` events and exposed as `approval` events. An execution waiting for permission is in `waiting` and still occupies its Session and capacity.
 
+### Explicit execution recovery
+
+`recoverExecution` is separate from `reconcile` and ordinary `start`. It is the only path allowed to issue a Native prompt for an already accepted input. It authorizes `execution.recover`, requires the execution to be unresolved with an owned input, and refuses a missing/404 input, a newer user input, a non-empty Inbox, a pending approval, a changed Session/route/directory, or a missing matching live context.
+
+Before any side effect it persists one recovery operation and claims the original execution's Session and capacity. It subscribes to the production stream and waits for a parsed `server.connected`, fixes the durable baseline, then:
+
+- If the original execution process is still the active actor, it sends one interrupt and waits for a real terminal/idle.
+- Otherwise it calls the Native prompt endpoint once with the **original input id, original accepted text, `delivery: 'queue'` and `resume: true`**. This is a deliberate, logged recovery control, not a new input: Native admission must echo the same user id/Session and must not create another user message. The real additional HTTP POST is recorded as recovery evidence.
+- On the first real new `session.execution.started`, it immediately requests a Native user interrupt (`resume: false`) and waits for the new terminal and idle. A shutdown interruption or a single `aborted` step is not treated as the end of the turn.
+
+The same recovery operation is query-only on repeat; a different operation while one is unresolved is rejected. A lost wake response does not permit another wake. An unknown recovery keeps the original ownership/claim; only a real terminal writer can release it. A resolved receipt reports the actual `succeeded`/`failed`/`interrupted` snapshot, never a fabricated success.
+
 ### Owned-Session permission policy
 
 `getPermissions` and `updatePermissions` operate only on a Session recorded as owned by this runtime. A policy has ordered `{ action, resource, effect }` rules where `effect` is `allow`, `deny`, or `ask`; `rules: null` means no Session-level override and is distinct from an explicit empty array. `revision` is an opaque SHA-256 content fingerprint of the Session identity plus the ordered rules. It is not a catalog revision and does not claim Native cross-writer CAS.
 
-`updatePermissions` requires a caller-stable `operationId`, the `expectedRevision` that was read, and the complete ordered `rules`. Before any Native call it validates bounds (at most 64 rules, 16 KiB serialized, 128-byte action, 2048-byte resource, no control characters, no unknown fields), authorizes `session.permissions.update`, persists the operation intent, and claims the Session in the same transaction as start/move. The shared claim makes execution start, move, and another permission update mutually exclusive.
+`updatePermissions` requires a caller-stable `operationId`, the `expectedRevision` that was read, and the complete ordered `rules`. `rules: []` is the supported way to clear Session-level rules on this Native version and only becomes `applied` after an actual `[]` readback. A new `rules: null` write is rejected with `permission_clear_unsupported` before any Native access; `null` remains the honest initial "no override" representation read from Native. Before any Native call it validates bounds (at most 64 rules, 16 KiB serialized, 128-byte action, 2048-byte resource, no control characters, no unknown fields), authorizes `session.permissions.update`, persists the operation intent, and claims the Session in the same transaction as start/move. The shared claim makes execution start, move, and another permission update mutually exclusive.
 
-The runtime then reads the full owned identity and current policy, requires an idle Session with no pending Inbox or approval, recomputes the revision, and rejects a stale `expectedRevision` without patching. It sends only the `permissions` field, reads the Session back, and requires the exact identity and target revision before reporting `applied`. A 2xx alone is never `applied`. A lost response or readback mismatch remains `unknown` and keeps the claim; the same operation only replays the stored result and never PATCHes twice. A different payload on the same operation, or a concurrent Session claim, returns `rejected`/`busy` with no Native write. Native errors are exposed only as safe reason classes.
+The runtime then reads the full owned identity and current policy, requires an idle Session with no pending Inbox or approval, recomputes the revision, and rejects a stale `expectedRevision` without patching. It sends only the `permissions` field, reads the Session back, and requires the exact identity and target revision before reporting `applied`. A 2xx alone is never `applied`. A lost response or readback mismatch remains `unknown` and keeps the claim; the same operation only replays the stored result and never PATCHes twice. A different payload on the same operation, or a concurrent Session claim, returns `rejected`/`busy` with no Native write. Dispatch is fenced by a persisted phase/sender/target record; an operation whose original sender may still be in flight is never released merely because its target policy is observed. `applied`, `rejected`, and `busy` receipts are terminal and cannot be overwritten by a late transport error. Native errors are exposed only as safe reason classes.
 
 Changing the policy does not alter a running execution's request snapshot. Always reply to a real pending request with `replyApproval`; do not synthesize approvals or use allow-all rules.
 
@@ -126,7 +139,7 @@ The product runtime is loopback-only. Writes require a loopback socket peer, a l
 
 ## Persistence and closed behavior
 
-Migration `0004` adds `runtime_executions`, `runtime_execution_events`, `runtime_execution_approvals`, an active-Session unique index, and an active-runtime index. Migration `0005` adds the persistent active-claim flag, current-turn durable baseline aggregate, and exclusive Session claims shared by execution and move admission. Migration `0006` adds permission-operation intents/receipts; permission updates use the same Session claim namespace with kind `permission`. `runtime_operations` remains the stable start-receipt identity. The server applies migrations and injects the database; it does not query these tables.
+Migration `0004` adds `runtime_executions`, `runtime_execution_events`, `runtime_execution_approvals`, an active-Session unique index, and an active-runtime index. Migration `0005` adds the persistent active-claim flag, current-turn durable baseline aggregate, and exclusive Session claims shared by execution and move admission. Migration `0006` adds permission-operation intents/receipts; permission updates use the same Session claim namespace with kind `permission`. Migration `0007` adds permission dispatch phases/sender/target evidence and execution-recovery operations, and conservatively restores ownership for a single unresolved `unknown/runtime_closed` execution per Session. `runtime_operations` remains the stable start-receipt identity. The server applies migrations and injects the database; it does not query these tables.
 
 `RuntimeModule.close()` aborts in-memory stream loops, marks still-active executions `unknown` with `runtime_closed`, then releases owned native processes through the existing facade/process manager. It does not invent a terminal outcome. A later read/reconcile/permissions call may select a live managed process whose runtime, scope, snapshot, agent, model and workspace exactly match the owned Session; it still verifies the original Session id and recorded identity and never spawns implicitly from the read path. If no matching live context exists, the call reports structured unavailable rather than inventing a Session or outcome. Concurrent and repeated close calls share one result.
 

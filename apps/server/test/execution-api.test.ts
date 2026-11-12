@@ -8,6 +8,8 @@ import {
   WORKBENCH_CONTRACT_VERSION,
   type ApprovalReply,
   type ExecutionEventPage,
+  type ExecutionRecoveryReceipt,
+  type ExecutionRecoveryRequest,
   type ExecutionSnapshot,
   type ExecutionStartReceipt,
   type NativeSessionRef,
@@ -90,6 +92,20 @@ class FakeGateway implements RuntimeExecutionGateway {
   async reconcile(id: Uuid): Promise<ExecutionSnapshot> {
     this.calls.push(`reconcile:${id}`);
     return this.snapshot();
+  }
+
+  async recoverExecution(
+    id: Uuid,
+    request: ExecutionRecoveryRequest
+  ): Promise<ExecutionRecoveryReceipt> {
+    this.calls.push(`recover:${id}:${request.operationId}:${request.intent}`);
+    return {
+      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      operationId: request.operationId,
+      executionId: id,
+      status: 'resolved',
+      snapshot: this.snapshot()
+    };
   }
 
   async moveSession(reference: NativeSessionRef, directory: string): Promise<NativeSessionRef> {
@@ -220,6 +236,21 @@ describe('W04B thin execution API', () => {
     expect(reconciled.statusCode).toBe(200);
     expect(reconciled.json().data).toMatchObject({ executionId, state: 'running' });
 
+    const recoverOperation = '88888888-8888-4888-8888-888888888888';
+    const recovered = await inject(
+      workbench,
+      'POST',
+      `/api/executions/${executionId}/recover`,
+      { operationId: recoverOperation, intent: 'cancel' }
+    );
+    expect(recovered.statusCode).toBe(200);
+    expect(recovered.json().data).toMatchObject({
+      status: 'resolved',
+      executionId,
+      operationId: recoverOperation
+    });
+    expect(gateway.calls).toContain(`recover:${executionId}:${recoverOperation}:cancel`);
+
     const moved = await inject(
       workbench,
       'POST',
@@ -272,6 +303,13 @@ describe('W04B thin execution API', () => {
       { operationId: '77777777-7777-4777-8777-777777777777', decision: 'sometimes' }
     );
     expect(badDecision.statusCode).toBe(400);
+    const badIntent = await inject(
+      workbench,
+      'POST',
+      `/api/executions/${executionId}/recover`,
+      { operationId: '88888888-8888-4888-8888-888888888888', intent: 'resume' }
+    );
+    expect(badIntent.statusCode).toBe(400);
     expect(gateway.calls).toHaveLength(0);
   });
 });

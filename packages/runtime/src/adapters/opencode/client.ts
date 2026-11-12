@@ -268,9 +268,16 @@ export class OpenCodeHttpClient {
     });
   }
 
-  async interrupt(sessionId: string): Promise<{ interrupted: boolean }> {
+  async interrupt(
+    sessionId: string,
+    options: { readonly resume?: boolean } = {}
+  ): Promise<{ interrupted: boolean }> {
     return parseInterruptResponse(
-      await this.#json('POST', `/api/session/${encodeURIComponent(sessionId)}/interrupt`)
+      await this.#json(
+        'POST',
+        `/api/session/${encodeURIComponent(sessionId)}/interrupt`,
+        options.resume === undefined ? undefined : { resume: options.resume }
+      )
     );
   }
 
@@ -323,6 +330,7 @@ export class OpenCodeHttpClient {
       readonly text: string;
       readonly delivery?: 'queue' | 'steer';
       readonly signal?: AbortSignal;
+      readonly resume?: boolean;
     }
   ): Promise<{ readonly id: string; readonly sessionID: string }> {
     return parseInboxUserEnvelope(
@@ -332,7 +340,8 @@ export class OpenCodeHttpClient {
         {
           ...(input.id === undefined ? {} : { id: input.id }),
           text: input.text,
-          ...(input.delivery === undefined ? {} : { delivery: input.delivery })
+          ...(input.delivery === undefined ? {} : { delivery: input.delivery }),
+          ...(input.resume === undefined ? {} : { resume: input.resume })
         },
         undefined,
         input.signal

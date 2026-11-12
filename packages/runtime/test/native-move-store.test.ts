@@ -157,7 +157,7 @@ describe('runtime move reservation store transitions', () => {
   });
 
   it('backfills reservation identity for a pre-0003 pending move without losing it', () => {
-    expect(RUNTIME_SCHEMA_VERSION).toBe(6);
+    expect(RUNTIME_SCHEMA_VERSION).toBe(7);
     const db = databaseThrough(2);
     insertSession(db, '/d0');
     db.prepare(
@@ -191,41 +191,117 @@ describe('runtime move reservation store transitions', () => {
 });
 
 describe('runtime session claims and terminal immutability', () => {
-  it('upgrades an applied 0005 store to 0006 without losing executions or claims', () => {
+  it('upgrades through 0006 to 0007 without losing executions or claims', () => {
     const db = databaseThrough(4);
     insertSession(db, '/d0');
-    const executionId = randomUUID();
-    const operationId = randomUUID();
-    db.prepare(
-      `INSERT INTO runtime_operations
-       (operation_id, request_hash, status, receipt_json, created_at, updated_at)
-       VALUES (?, 'hash', 'accepted', NULL, ?, ?)`
-    ).run(operationId, '2026-11-13T00:00:00.000Z', '2026-11-13T00:00:00.000Z');
+    const succeededId = randomUUID();
+    const unknownId = randomUUID();
+    const succeededOperation = randomUUID();
+    const unknownOperation = randomUUID();
+    const insertOperation = (operationId: string) => {
+      db.prepare(
+        `INSERT INTO runtime_operations
+         (operation_id, request_hash, status, receipt_json, created_at, updated_at)
+         VALUES (?, 'hash', 'accepted', NULL, ?, ?)`
+      ).run(operationId, '2026-11-13T00:00:00.000Z', '2026-11-13T00:00:00.000Z');
+    };
+    insertOperation(succeededOperation);
+    insertOperation(unknownOperation);
     db.prepare(
       `INSERT INTO runtime_executions
        (execution_id, operation_id, runtime_id, scope_id, native_session_id, preparation_id,
-        state, reason_code, requested_model_json, created_at, updated_at)
+        state, reason_code, requested_model_json, native_input_id, created_at, updated_at)
        VALUES (?, ?, '11111111-1111-4111-8111-111111111111',
         '22222222-2222-4222-8222-222222222222', ?, NULL, 'succeeded',
-        'native_succeeded', '{}', ?, ?)`
-    ).run(executionId, operationId, SESSION_ID, '2026-11-13T00:00:00.000Z', '2026-11-13T00:00:00.000Z');
+        'native_succeeded', '{}', NULL, ?, ?)`
+    ).run(succeededId, succeededOperation, SESSION_ID, '2026-11-13T00:00:00.000Z', '2026-11-13T00:00:00.000Z');
+    db.prepare(
+      `INSERT INTO runtime_executions
+       (execution_id, operation_id, runtime_id, scope_id, native_session_id, preparation_id,
+        state, reason_code, requested_model_json, native_input_id, created_at, updated_at)
+       VALUES (?, ?, '11111111-1111-4111-8111-111111111111',
+        '22222222-2222-4222-8222-222222222222', ?, NULL, 'unknown',
+        'runtime_closed', '{}', 'msg_recovery', ?, ?)`
+    ).run(unknownId, unknownOperation, SESSION_ID, '2026-11-13T00:00:01.000Z', '2026-11-13T00:00:01.000Z');
     for (const statement of runtimeMigrations[4]!.statements) db.exec(statement);
     for (const statement of runtimeMigrations[5]!.statements) db.exec(statement);
+    db.prepare(
+      `INSERT INTO runtime_permission_operations
+       (operation_id, native_session_id, runtime_id, expected_revision, request_hash,
+        status, receipt_json, created_at, updated_at)
+       VALUES (?, ?, '11111111-1111-4111-8111-111111111111', 'perm_sha256:old',
+               'legacy-hash', 'unknown', ?, ?, ?)`
+    ).run(
+      'legacy-permission-operation',
+      SESSION_ID,
+      JSON.stringify({ status: 'unknown', reasonCode: 'permission_readback_mismatch' }),
+      '2026-11-13T00:00:02.000Z',
+      '2026-11-13T00:00:02.000Z'
+    );
+    for (const statement of runtimeMigrations[6]!.statements) db.exec(statement);
     const store = new RuntimeStore(db as unknown as RuntimeDatabase);
-    expect(store.getExecution(executionId)).toMatchObject({
+    expect(store.getExecution(succeededId)).toMatchObject({
       state: 'succeeded',
       claimActive: false
     });
+    expect(store.getExecution(unknownId)).toMatchObject({
+      state: 'unknown',
+      claimActive: true
+    });
+    expect(db.prepare('SELECT * FROM runtime_session_claims').all()).toEqual([
+      expect.objectContaining({
+        native_session_id: SESSION_ID,
+        claim_id: unknownId,
+        kind: 'recovery'
+      })
+    ]);
+    expect(
+      db.prepare('SELECT status, phase FROM runtime_permission_operations WHERE operation_id = ?')
+        .get('legacy-permission-operation')
+    ).toMatchObject({ status: 'unknown', phase: 'acknowledged' });
+  });
+
+  it('never regresses an applied permission receipt and fences one dispatch', () => {
+    const db = databaseThrough();
+    insertSession(db, '/d0');
+    const store = new RuntimeStore(db as unknown as RuntimeDatabase);
+    const now = '2026-11-13T00:00:00.000Z';
+    const operationId = randomUUID();
     expect(
       store.tryBeginPermissionOperation({
-        operationId: randomUUID(),
+        operationId,
         requestHash: 'permission-hash',
         nativeSessionId: SESSION_ID,
         runtimeId: '11111111-1111-4111-8111-111111111111',
         expectedRevision: 'perm_sha256:old',
-        now: '2026-11-13T00:00:00.000Z'
+        targetRules: [],
+        now
       })
-    ).toEqual({ status: 'accepted' });
+    ).toMatchObject({ status: 'accepted' });
+    expect(
+      store.beginPermissionDispatch({
+        operationId,
+        nativeSessionId: SESSION_ID,
+        senderProcessId: 'sender',
+        targetRulesJson: '[]',
+        now
+      })
+    ).toBe(true);
+    expect(
+      store.beginPermissionDispatch({
+        operationId,
+        nativeSessionId: SESSION_ID,
+        senderProcessId: 'sender-2',
+        targetRulesJson: '[]',
+        now
+      })
+    ).toBe(false);
+    expect(store.setPermissionOperationReceipt(operationId, 'applied', '{"status":"applied"}', now)).toBe(true);
+    expect(store.setPermissionOperationReceipt(operationId, 'unknown', '{"status":"unknown"}', now)).toBe(false);
+    expect(store.getPermissionOperation(operationId)).toMatchObject({
+      status: 'applied',
+      phase: 'done'
+    });
   });
 
   it('holds exclusive session claims and never rewrites a terminal execution', () => {

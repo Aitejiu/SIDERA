@@ -30,6 +30,16 @@ export interface ExecutionFakeHooks {
     readonly session: Record<string, any>;
     readonly emit: (event: Omit<NativeEvent, 'created'> & { created?: number }) => void;
   }) => boolean | undefined;
+  /** Called after the Native admission returns the original resumed user. */
+  readonly onRecoveryWake?: (context: {
+    readonly session: Record<string, any>;
+    readonly body: { readonly id: string; readonly text: string };
+    readonly emit: (event: Omit<NativeEvent, 'created'> & { created?: number }) => void;
+    readonly started: () => void;
+    readonly complete: (outcome?: 'succeeded' | 'failed' | 'interrupted') => void;
+  }) => void;
+  /** Lose the HTTP response after an idempotent recovery admission. */
+  readonly recoveryPromptResponse?: 'throw';
   /** Override a Session PATCH, or 'throw' for a lost transport response. */
   readonly beforeSessionPatch?: (
     session: Record<string, any>,
@@ -256,6 +266,32 @@ export function createExecutionFake(
       if (typeof body.id !== 'string' || !MESSAGE_ID.test(body.id)) {
         promptRejections.push(`invalid_message_id:${String(body.id)}`);
         return invalidRequest('message id must be msg_ + 26 native characters');
+      }
+      const existingUser = list(messages, sessionID).find(
+        (message) => message.id === body.id && message.type === 'user'
+      );
+      if (existingUser !== undefined && body.resume === true) {
+        prompts.push({ sessionID, body: { ...body } });
+        let startedEmitted = false;
+        hooks.onRecoveryWake?.({
+          session,
+          body: { id: body.id, text: body.text ?? '' },
+          emit: (event) => emit(sessionID, event),
+          started: () => {
+            if (startedEmitted) return;
+            startedEmitted = true;
+            emitStarted(sessionID);
+          },
+          complete: (outcome = 'interrupted') => {
+            const emitStart = !startedEmitted;
+            startedEmitted = true;
+            complete(sessionID, outcome, emitStart);
+          }
+        });
+        if (hooks.recoveryPromptResponse === 'throw') {
+          return Promise.reject(new TypeError('fixture lost recovery admission response'));
+        }
+        return Response.json({ data: existingUser });
       }
       if (lastMessageId.has(sessionID) && body.id <= lastMessageId.get(sessionID)!) {
         promptRejections.push(`non_ascending:${body.id}`);

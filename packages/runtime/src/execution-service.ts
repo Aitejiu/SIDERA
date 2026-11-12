@@ -7,6 +7,8 @@ import {
   type ExecutionEventKind,
   type ExecutionEventPage,
   type ExecutionSnapshot,
+  type ExecutionRecoveryReceipt,
+  type ExecutionRecoveryRequest,
   type ExecutionStartReceipt,
   type ExecutionState,
   type ModelSelection,
@@ -33,11 +35,17 @@ import {
   hash as stableHash,
   providerAliasFor
 } from './native-service.js';
-import type { NativeExecutionPort, NativeExecutionPortProvider } from './execution-port.js';
+import type {
+  NativeExecutionPort,
+  NativeExecutionPortProvider,
+  NativeRecoveryPort
+} from './execution-port.js';
 import {
   RuntimeStore,
   type RuntimeExecutionRow,
-  type RuntimeOperationRow
+  type RuntimeOperationRow,
+  type RuntimeRecoveryRow,
+  type RuntimeSessionRow
 } from './store.js';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -131,6 +139,12 @@ function messageCreated(message: NativeSessionMessage): number | undefined {
     : undefined;
 }
 
+function recoveryMessageText(message: NativeSessionMessage): string | undefined {
+  if (typeof message.text === 'string') return message.text;
+  const payload = record(message.payload);
+  return typeof payload?.text === 'string' ? payload.text : undefined;
+}
+
 function sessionIsBusy(native: NativeSessionInfo): boolean {
   if (native.time.busy === undefined) return false;
   return native.time.idle === undefined || native.time.busy > native.time.idle;
@@ -160,7 +174,18 @@ export interface RuntimeExecutionServiceOptions {
   readonly maxActiveExecutions?: number;
   /** Bound on waiting for a parsed server.connected event before prompting. */
   readonly streamReadyTimeoutMs?: number;
+  /** Bound on an explicit recovery turn reaching its real terminal/idle. */
+  readonly recoveryTimeoutMs?: number;
 }
+
+type RecoveryOutcome =
+  | {
+      readonly kind: 'resolved';
+      readonly state: 'succeeded' | 'failed' | 'interrupted';
+      readonly reasonCode: string;
+      readonly assistantMessageId?: string;
+    }
+  | { readonly kind: 'unknown'; readonly reasonCode: string };
 
 interface RunState {
   streamEnded: boolean;
@@ -183,8 +208,11 @@ export class RuntimeExecutionService {
   readonly #idFactory: () => string;
   readonly #maxActiveExecutions: number;
   readonly #streamReadyTimeoutMs: number;
+  readonly #recoveryTimeoutMs: number;
   readonly #controllers = new Map<string, AbortController>();
   readonly #turns = new Map<string, Promise<void>>();
+  readonly #recoveries = new Map<string, Promise<void>>();
+  readonly #recoveryControllers = new Map<string, AbortController>();
   readonly #prompting = new Set<string>();
   #closing = false;
 
@@ -197,6 +225,7 @@ export class RuntimeExecutionService {
     this.#idFactory = options.idFactory ?? (() => randomUUID());
     this.#maxActiveExecutions = Math.max(1, options.maxActiveExecutions ?? 4);
     this.#streamReadyTimeoutMs = Math.max(1, options.streamReadyTimeoutMs ?? 10_000);
+    this.#recoveryTimeoutMs = Math.max(1, options.recoveryTimeoutMs ?? 30_000);
   }
 
   /**
@@ -210,7 +239,9 @@ export class RuntimeExecutionService {
     this.#controllers.clear();
     // Wait for every accepted turn and tracked native port call to observe the
     // close/abort and finish its DB writes before the host closes the DB.
-    const turns = [...this.#turns.values()];
+    for (const controller of this.#recoveryControllers.values()) controller.abort();
+    this.#recoveryControllers.clear();
+    const turns = [...this.#turns.values(), ...this.#recoveries.values()];
     if (turns.length > 0) await Promise.allSettled(turns);
     for (const execution of this.#store.listActiveExecutions()) {
       this.#store.updateExecutionState(
@@ -974,6 +1005,520 @@ export class RuntimeExecutionService {
       );
     }
     return this.#snapshot(this.#execution(executionId));
+  }
+
+  async recoverExecution(
+    executionId: Uuid,
+    request: ExecutionRecoveryRequest
+  ): Promise<ExecutionRecoveryReceipt> {
+    assertUuid(executionId, 'executionId');
+    assertUuid(request.operationId, 'recovery.operationId');
+    if (request.intent !== 'cancel') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        "Only the 'cancel' recovery intent is supported.",
+        'invalid_request'
+      );
+    }
+    const execution = this.#execution(executionId);
+    this.#authorizeExecution('execution.recover', execution, request.operationId);
+    const requestHash = stableHash({
+      executionId,
+      nativeSessionId: execution.nativeSessionId ?? null,
+      nativeInputId: execution.nativeInputId ?? null,
+      intent: 'cancel'
+    });
+    const existing = this.#store.getRecoveryByOperation(request.operationId);
+    if (existing !== undefined) {
+      if (
+        existing.executionId !== executionId ||
+        existing.requestHash !== requestHash ||
+        existing.intent !== 'cancel'
+      ) {
+        return this.#recoveryReceipt(request.operationId, executionId, 'rejected', {
+          reasonCode: 'recovery_operation_conflict'
+        });
+      }
+      return this.#storedRecoveryReceipt(existing) ??
+        this.#recoveryReceipt(request.operationId, executionId, 'unknown', {
+          reasonCode: 'recovery_in_progress'
+        });
+    }
+    const byExecution = this.#store.getRecoveryByExecution(executionId);
+    if (byExecution !== undefined) {
+      return this.#recoveryReceipt(request.operationId, executionId, 'rejected', {
+        reasonCode: 'recovery_operation_conflict'
+      });
+    }
+    if (isTerminal(execution.state)) {
+      return this.#recoveryReceipt(request.operationId, executionId, 'resolved', {
+        reasonCode: 'already_terminal',
+        snapshot: this.#snapshot(execution)
+      });
+    }
+    if (
+      execution.state !== 'unknown' ||
+      execution.nativeSessionId === undefined ||
+      execution.nativeInputId === undefined ||
+      execution.preparationId === undefined
+    ) {
+      return this.#recoveryReceipt(request.operationId, executionId, 'rejected', {
+        reasonCode: 'execution_not_recoverable'
+      });
+    }
+
+    let port: NativeRecoveryPort;
+    try {
+      await this.#nativeSessions.getSession(execution.nativeSessionId);
+      port = await this.#recoveryPort(execution);
+    } catch {
+      return this.#recoveryReceipt(request.operationId, executionId, 'rejected', {
+        reasonCode: 'recovery_native_unavailable'
+      });
+    }
+
+    const admission = await this.#recoveryAdmission(execution, port);
+    if (admission.kind === 'rejected') {
+      return this.#recoveryReceipt(request.operationId, executionId, 'rejected', {
+        reasonCode: admission.reasonCode
+      });
+    }
+    if (admission.kind === 'resolved') {
+      const finished = this.#finish(
+        executionId,
+        admission.state,
+        admission.reasonCode,
+        {
+          outcome: admission.state,
+          recovery: true,
+          recoveryOperationId: request.operationId,
+          ...(admission.assistantMessageId === undefined
+            ? {}
+            : { assistantMessageId: admission.assistantMessageId })
+        }
+      );
+      const snapshot = finished
+        ? this.#snapshot(this.#execution(executionId))
+        : this.#snapshot(this.#execution(executionId));
+      return this.#recoveryReceipt(request.operationId, executionId, 'resolved', {
+        reasonCode: admission.reasonCode,
+        snapshot
+      });
+    }
+
+    const begun = this.#store.tryBeginRecovery({
+      operationId: request.operationId,
+      executionId,
+      runtimeId: execution.runtimeId,
+      requestHash,
+      intent: 'cancel',
+      maxActivePerRuntime: this.#maxActiveExecutions,
+      now: this.#now()
+    });
+    if (begun.status === 'busy') {
+      return this.#recoveryReceipt(request.operationId, executionId, 'busy', {
+        reasonCode: begun.reasonCode
+      });
+    }
+    if (begun.status === 'execution_conflict' || begun.status === 'not_recoverable') {
+      return this.#recoveryReceipt(request.operationId, executionId, 'rejected', {
+        reasonCode:
+          begun.status === 'not_recoverable'
+            ? begun.reasonCode
+            : 'recovery_operation_conflict'
+      });
+    }
+    const recovery = begun.recovery;
+    const controller = new AbortController();
+    this.#recoveryControllers.set(executionId, controller);
+    const control = this.#performRecovery(
+      execution,
+      recovery,
+      port,
+      admission.input,
+      admission.inputText,
+      controller
+    );
+    this.#recoveries.set(executionId, control.then(() => undefined));
+    let outcome: RecoveryOutcome;
+    try {
+      outcome = await control;
+    } finally {
+      this.#recoveryControllers.delete(executionId);
+      this.#recoveries.delete(executionId);
+    }
+    if (outcome.kind === 'unknown') {
+      const receipt = this.#recoveryReceipt(request.operationId, executionId, 'unknown', {
+        reasonCode: outcome.reasonCode
+      });
+      this.#store.setRecoveryReceipt(
+        request.operationId,
+        'unknown',
+        JSON.stringify(receipt),
+        this.#now()
+      );
+      return receipt;
+    }
+    const finished = this.#finish(
+      executionId,
+      outcome.state,
+      outcome.reasonCode,
+      {
+        outcome: outcome.state,
+        recovery: true,
+        recoveryOperationId: request.operationId,
+        ...(outcome.assistantMessageId === undefined
+          ? {}
+          : { assistantMessageId: outcome.assistantMessageId })
+      }
+    );
+    const snapshot = this.#snapshot(this.#execution(executionId));
+    const receipt = this.#recoveryReceipt(request.operationId, executionId, 'resolved', {
+      reasonCode: outcome.reasonCode,
+      snapshot
+    });
+    this.#store.setRecoveryReceipt(
+      request.operationId,
+      'resolved',
+      JSON.stringify(receipt),
+      this.#now()
+    );
+    this.#store.releaseRecoveryClaim(execution.nativeSessionId, executionId);
+    return (
+      this.#storedRecoveryReceipt(recovery) ??
+      receipt
+    );
+  }
+
+  #recoveryReceipt(
+    operationId: string,
+    executionId: string,
+    status: ExecutionRecoveryReceipt['status'],
+    extra: {
+      readonly snapshot?: ExecutionSnapshot;
+      readonly reasonCode?: string;
+    } = {}
+  ): ExecutionRecoveryReceipt {
+    return {
+      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      operationId,
+      executionId,
+      status,
+      ...(extra.snapshot === undefined ? {} : { snapshot: extra.snapshot }),
+      ...(extra.reasonCode === undefined ? {} : { reasonCode: extra.reasonCode })
+    };
+  }
+
+  #storedRecoveryReceipt(row: RuntimeRecoveryRow): ExecutionRecoveryReceipt | undefined {
+    if (row.receiptJson === undefined) return undefined;
+    try {
+      const parsed = JSON.parse(row.receiptJson) as ExecutionRecoveryReceipt;
+      return parsed?.operationId === row.recoveryOperationId ? parsed : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async #recoveryPort(execution: RuntimeExecutionRow): Promise<NativeRecoveryPort> {
+    if (execution.nativeSessionId === undefined || execution.preparationId === undefined) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The execution has no owned native Session.',
+        'session_not_bound'
+      );
+    }
+    return this.#ports.openRecoveryPort(
+      execution.nativeSessionId,
+      execution.preparationId
+    );
+  }
+
+  async #recoveryAdmission(
+    execution: RuntimeExecutionRow,
+    port: NativeRecoveryPort
+  ):
+    Promise<
+      | {
+          readonly kind: 'ready';
+          readonly input: NativeSessionMessage;
+          readonly inputText: string;
+        }
+      | {
+          readonly kind: 'resolved';
+          readonly state: 'succeeded' | 'failed' | 'interrupted';
+          readonly reasonCode: string;
+          readonly assistantMessageId?: string;
+        }
+      | { readonly kind: 'rejected'; readonly reasonCode: string }
+    > {
+    const sessionId = execution.nativeSessionId!;
+    const inputId = execution.nativeInputId!;
+    let native: NativeSessionInfo;
+    let input: NativeSessionMessage;
+    let messages: readonly NativeSessionMessage[];
+    let inbox: readonly import('./adapters/opencode/protocol.js').NativeInboxItem[];
+    let approvals: readonly import('./adapters/opencode/protocol.js').NativePermissionRequest[];
+    try {
+      native = await port.readSession();
+      input = await port.getMessage(inputId);
+      messages = await port.listMessages('asc');
+      inbox = await port.listInbox();
+      approvals = await port.listPermissionRequests();
+    } catch {
+      return { kind: 'rejected', reasonCode: 'recovery_input_unverified' };
+    }
+    if (native.id !== sessionId) {
+      return { kind: 'rejected', reasonCode: 'recovery_session_mismatch' };
+    }
+    const preparation = execution.preparationId === undefined
+      ? undefined
+      : this.#store.getPreparation(execution.preparationId);
+    const row = this.#store.getSession(sessionId);
+    if (!row || !preparation) {
+      return { kind: 'rejected', reasonCode: 'recovery_identity_unverified' };
+    }
+    if (native.location.directory !== row.directory) {
+      return { kind: 'rejected', reasonCode: 'recovery_directory_mismatch' };
+    }
+    if (
+      !nativeModelMatches(
+        native.model,
+        providerAliasFor(preparation.snapshotHash),
+        execution.requestedModel
+      ) ||
+      native.agent !== preparation.agentId
+    ) {
+      return { kind: 'rejected', reasonCode: 'recovery_route_mismatch' };
+    }
+    if (input.type !== 'user') {
+      return { kind: 'rejected', reasonCode: 'recovery_input_not_user' };
+    }
+    const inputText = recoveryMessageText(input);
+    if (inputText === undefined || inputText.trim() === '') {
+      return { kind: 'rejected', reasonCode: 'recovery_input_text_unverified' };
+    }
+    const users = messages.filter((message) => message.type === 'user');
+    const latestUser = users[users.length - 1];
+    if (latestUser?.id !== input.id) {
+      return { kind: 'rejected', reasonCode: 'recovery_newer_input' };
+    }
+    if (inbox.length > 0) {
+      return { kind: 'rejected', reasonCode: 'recovery_inbox_pending' };
+    }
+    if (approvals.length > 0) {
+      return { kind: 'rejected', reasonCode: 'recovery_approval_pending' };
+    }
+
+    if (!sessionIsBusy(native)) {
+      const assistants = messages.filter(
+        (message) =>
+          message.type === 'assistant' &&
+          (messageCreated(message) ?? 0) >= (messageCreated(input) ?? 0)
+      );
+      const latest = assistants[assistants.length - 1];
+      if (latest !== undefined && this.#completed(latest)) {
+        const failed = this.#failed(latest);
+        return {
+          kind: 'resolved',
+          state: failed ? 'failed' : 'succeeded',
+          reasonCode: failed ? 'recovery_native_failed' : 'recovery_native_succeeded',
+          assistantMessageId: latest.id
+        };
+      }
+      return { kind: 'rejected', reasonCode: 'recovery_native_outcome_unverified' };
+    }
+    return { kind: 'ready', input, inputText };
+  }
+
+  async #performRecovery(
+    execution: RuntimeExecutionRow,
+    recovery: RuntimeRecoveryRow,
+    port: NativeRecoveryPort,
+    input: NativeSessionMessage,
+    inputText: string,
+    controller: AbortController
+  ): Promise<RecoveryOutcome> {
+    const sessionId = execution.nativeSessionId!;
+    let baseline = this.#store.latestDurableEventForSession(sessionId);
+    let boundaryAggregate = baseline?.aggregateId;
+    let boundarySeq = baseline?.seq;
+    let connectedResolve: () => void = () => undefined;
+    const connected = new Promise<void>((resolve) => {
+      connectedResolve = resolve;
+    });
+    let sawStarted = false;
+    let interrupted = false;
+    let interruptAcknowledged = false;
+    let terminal:
+      | {
+          readonly state: 'succeeded' | 'failed' | 'interrupted';
+          readonly event: import('./adapters/opencode/protocol.js').NativeEvent;
+        }
+      | undefined;
+    let idle = false;
+    let wakeAck: { readonly id: string; readonly sessionID: string } | undefined;
+    let wakeFailure: string | undefined;
+
+    const pump = (async (): Promise<void> => {
+      for await (const event of port.subscribe({
+        signal: controller.signal,
+        onConnected: () => connectedResolve()
+      })) {
+        if (event.type === 'session.execution.started') {
+          if (
+            boundaryAggregate !== undefined &&
+            event.durable?.aggregateID !== undefined &&
+            event.durable.aggregateID !== boundaryAggregate
+          ) {
+            continue;
+          }
+          if (
+            boundarySeq !== undefined &&
+            event.durable?.seq !== undefined &&
+            event.durable.seq <= boundarySeq
+          ) {
+            continue;
+          }
+          if (event.durable?.seq !== undefined) {
+            boundarySeq = event.durable.seq;
+            boundaryAggregate = event.durable.aggregateID ?? boundaryAggregate;
+          }
+          if (!sawStarted) {
+            sawStarted = true;
+            if (!interrupted) {
+              interrupted = true;
+              try {
+                const stop = await port.interrupt({ resume: false });
+                interruptAcknowledged = stop.interrupted;
+              } catch {
+                interruptAcknowledged = false;
+              }
+            }
+          }
+        }
+        const terminalState =
+          event.type === 'session.execution.succeeded'
+            ? 'succeeded'
+            : event.type === 'session.execution.failed'
+              ? 'failed'
+              : event.type === 'session.execution.interrupted'
+                ? 'interrupted'
+                : undefined;
+        if (terminalState !== undefined) {
+          if (
+            boundaryAggregate === undefined ||
+            event.durable?.aggregateID !== boundaryAggregate ||
+            event.durable?.seq === undefined ||
+            (boundarySeq !== undefined && event.durable.seq <= boundarySeq)
+          ) {
+            continue;
+          }
+          boundarySeq = event.durable.seq;
+          terminal = { state: terminalState, event };
+        }
+        if (event.type === 'session.idle') idle = true;
+        if (terminal !== undefined && idle) break;
+      }
+    })();
+    const connectedResult = await Promise.race([
+      connected.then(() => true),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), this.#recoveryTimeoutMs))
+    ]);
+    if (!connectedResult) {
+      controller.abort();
+      await pump.catch(() => undefined);
+      return { kind: 'unknown', reasonCode: 'recovery_stream_unavailable' };
+    }
+    this.#store.setRecoveryBaseline(
+      recovery.recoveryOperationId,
+      boundaryAggregate,
+      boundarySeq,
+      this.#now()
+    );
+    this.#store.setRecoveryPhase(
+      recovery.recoveryOperationId,
+      'waking',
+      port.originalProcessAvailable ? 'interrupting_original' : 'waking_native',
+      this.#now()
+    );
+
+    let wake: Promise<void>;
+    if (port.originalProcessAvailable) {
+      interrupted = true;
+      wake = port
+        .interrupt({ resume: false })
+        .then((result) => {
+          interruptAcknowledged = result.interrupted;
+          this.#store.setRecoveryPhase(
+            recovery.recoveryOperationId,
+            'awake',
+            'original_actor_interrupted',
+            this.#now()
+          );
+        })
+        .catch(() => {
+          interruptAcknowledged = false;
+        });
+    } else {
+      wake = port
+        .prompt({
+          messageId: input.id,
+          text: inputText,
+          delivery: 'queue',
+          resume: true,
+          signal: controller.signal
+        })
+        .then((ack) => {
+          wakeAck = ack;
+          this.#store.setRecoveryPhase(
+            recovery.recoveryOperationId,
+            'awake',
+            'native_admitted',
+            this.#now()
+          );
+        })
+        .catch(() => {
+          wakeFailure = 'recovery_wake_unknown';
+        });
+    }
+    const finished = await Promise.race([
+      pump.then(() => true),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), this.#recoveryTimeoutMs))
+    ]);
+    controller.abort();
+    if (!finished) {
+      await pump.catch(() => undefined);
+    }
+    await wake.catch(() => undefined);
+    if (wakeAck !== undefined && (wakeAck.id !== input.id || wakeAck.sessionID !== sessionId)) {
+      return { kind: 'unknown', reasonCode: 'recovery_wake_identity_mismatch' };
+    }
+    if (terminal !== undefined) {
+      if (terminal.state === 'interrupted') {
+        if (!interrupted || !interruptAcknowledged) {
+          return { kind: 'unknown', reasonCode: 'recovery_interrupt_unverified' };
+        }
+        return {
+          kind: 'resolved',
+          state: 'interrupted',
+          reasonCode: 'recovery_cancelled'
+        };
+      }
+      if (terminal.state === 'succeeded' || terminal.state === 'failed') {
+        return {
+          kind: 'resolved',
+          state: terminal.state,
+          reasonCode:
+            terminal.state === 'succeeded'
+              ? 'recovery_native_succeeded'
+              : 'recovery_native_failed'
+        };
+      }
+    }
+    if (wakeFailure !== undefined) {
+      return { kind: 'unknown', reasonCode: wakeFailure };
+    }
+    return { kind: 'unknown', reasonCode: 'recovery_terminal_not_observed' };
   }
 
   async #assistantMessagesAfter(
@@ -2296,7 +2841,13 @@ export class RuntimeExecutionService {
   }
 
   #authorizeExecution(
-    action: 'execution.get' | 'execution.events' | 'execution.interrupt' | 'execution.approval' | 'execution.reconcile',
+    action:
+      | 'execution.get'
+      | 'execution.events'
+      | 'execution.interrupt'
+      | 'execution.approval'
+      | 'execution.reconcile'
+      | 'execution.recover',
     execution: RuntimeExecutionRow,
     operationId?: string
   ): void {

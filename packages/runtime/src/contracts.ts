@@ -232,6 +232,7 @@ export type RuntimeAuthorizedAction =
   | 'execution.approval'
   | 'execution.reconcile'
   | 'execution.move'
+  | 'execution.recover'
   | 'session.permissions.get'
   | 'session.permissions.update';
 
@@ -272,6 +273,22 @@ export interface RuntimeSessionPermissionPolicy {
   /** Opaque content fingerprint of the Session identity and ordered rules. */
   readonly revision: string;
   readonly observedAt: IsoDateTime;
+}
+
+export type ExecutionRecoveryIntent = 'cancel';
+
+export interface ExecutionRecoveryRequest {
+  readonly operationId: Uuid;
+  readonly intent: ExecutionRecoveryIntent;
+}
+
+export interface ExecutionRecoveryReceipt {
+  readonly contractVersion: WorkbenchContractVersion;
+  readonly operationId: Uuid;
+  readonly executionId: Uuid;
+  readonly status: 'resolved' | 'busy' | 'rejected' | 'unknown';
+  readonly snapshot?: import('./contracts.js').ExecutionSnapshot;
+  readonly reasonCode?: string;
 }
 
 export interface RuntimeSessionPermissionUpdate {

@@ -242,6 +242,36 @@ export function registerExecutionRoutes(app: FastifyInstance, runtime: RuntimeMo
     reply.code(204);
   });
 
+  app.post('/api/executions/:executionId/recover', async (request) => {
+    const executionId = requireString(
+      (request.params as { executionId?: string }).executionId,
+      'executionId'
+    );
+    const body = bodyObject(request.body);
+    for (const key of Object.keys(body)) {
+      if (key !== 'operationId' && key !== 'intent') {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          `Request contains unknown field '${key}'.`,
+          'invalid_request'
+        );
+      }
+    }
+    if (body.intent !== 'cancel') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        "Only the 'cancel' recovery intent is supported.",
+        'invalid_intent'
+      );
+    }
+    return {
+      data: await runtime.executions.recoverExecution(executionId, {
+        operationId: requireString(body.operationId, 'operationId'),
+        intent: 'cancel'
+      })
+    };
+  });
+
   app.post('/api/executions/:executionId/reconcile', async (request) => ({
     data: await runtime.executions.reconcile(
       requireString((request.params as { executionId?: string }).executionId, 'executionId')

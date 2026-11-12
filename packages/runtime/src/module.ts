@@ -3,6 +3,8 @@ import {
   type ApprovalReply,
   type ExecutionEventPage,
   type ExecutionSnapshot,
+  type ExecutionRecoveryReceipt,
+  type ExecutionRecoveryRequest,
   type ExecutionStartReceipt,
   type NativeSessionRef,
   type RegisterInstallationRequest,
@@ -61,6 +63,10 @@ export interface RuntimeExecutionGateway {
   interrupt(executionId: Uuid, operationId: Uuid): Promise<StopReceipt>;
   replyApproval(executionId: Uuid, reply: ApprovalReply): Promise<void>;
   reconcile(executionId: Uuid): Promise<ExecutionSnapshot>;
+  recoverExecution(
+    executionId: Uuid,
+    request: ExecutionRecoveryRequest
+  ): Promise<ExecutionRecoveryReceipt>;
   moveSession(reference: NativeSessionRef, directory: string): Promise<NativeSessionRef>;
 }
 
@@ -105,6 +111,7 @@ export interface RuntimeModuleOptions {
   readonly moveConfirmIntervalMs?: number;
   readonly maxActiveExecutions?: number;
   readonly streamReadyTimeoutMs?: number;
+  readonly recoveryTimeoutMs?: number;
 }
 
 class DescriptorRegistry implements RuntimeRegistry {
@@ -172,6 +179,13 @@ class UnavailableExecutionGateway implements RuntimeExecutionGateway {
   }
 
   async reconcile(_executionId: Uuid): Promise<ExecutionSnapshot> {
+    throw this.#unavailable();
+  }
+
+  async recoverExecution(
+    _executionId: Uuid,
+    _request: ExecutionRecoveryRequest
+  ): Promise<ExecutionRecoveryReceipt> {
     throw this.#unavailable();
   }
 
@@ -331,7 +345,10 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
         : { maxActiveExecutions: options.maxActiveExecutions }),
       ...(options.streamReadyTimeoutMs === undefined
         ? {}
-        : { streamReadyTimeoutMs: options.streamReadyTimeoutMs })
+        : { streamReadyTimeoutMs: options.streamReadyTimeoutMs }),
+      ...(options.recoveryTimeoutMs === undefined
+        ? {}
+        : { recoveryTimeoutMs: options.recoveryTimeoutMs })
     });
     executions = executionService;
   }

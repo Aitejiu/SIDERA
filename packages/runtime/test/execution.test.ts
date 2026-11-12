@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   LocalOwnerRuntimeAuthorizer,
   RuntimeModuleError,
+  WORKBENCH_CONTRACT_VERSION,
   createRuntimeModule,
   runtimeMigrations,
   type RuntimeAuthorizer,
@@ -26,6 +27,7 @@ import {
   createExecutionNativeServer,
   type ExecutionFakeHooks
 } from './execution-fixtures.js';
+import { hash as nativeHash } from '../src/native-service.js';
 
 const temporaryDirectories: string[] = [];
 
@@ -74,6 +76,7 @@ function harness(
     readonly authorizer?: RuntimeAuthorizer;
     readonly maxActiveExecutions?: number;
     readonly streamReadyTimeoutMs?: number;
+    readonly recoveryTimeoutMs?: number;
   } = {}
 ): Harness {
   const db = database();
@@ -104,7 +107,10 @@ function harness(
       : { maxActiveExecutions: options.maxActiveExecutions }),
     ...(options.streamReadyTimeoutMs === undefined
       ? {}
-      : { streamReadyTimeoutMs: options.streamReadyTimeoutMs })
+      : { streamReadyTimeoutMs: options.streamReadyTimeoutMs }),
+    ...(options.recoveryTimeoutMs === undefined
+      ? {}
+      : { recoveryTimeoutMs: options.recoveryTimeoutMs })
   });
   return { root, db, spawner, server, runtime, secretReads };
 }
@@ -131,6 +137,32 @@ async function waitFor<T>(
 
 function operationId(): string {
   return randomUUID();
+}
+
+function secondRuntime(
+  firstRun: Harness,
+  root: string,
+  options: { readonly recoveryTimeoutMs?: number; readonly authorizer?: RuntimeAuthorizer } = {}
+) {
+  let next = 0;
+  return createRuntimeModule({
+    database: firstRun.db as unknown as RuntimeDatabase,
+    dataRoot: root,
+    probeVersion: async () => 'v2.2.7',
+    secretReader: {
+      async read(_context, credentialId) {
+        return { credentialId, version: 7, value: SECRET };
+      }
+    } satisfies RuntimeSecretReader,
+    authorizer: options.authorizer ?? new LocalOwnerRuntimeAuthorizer(),
+    processSpawner: firstRun.spawner,
+    findFreePort: async () => firstRun.spawner.nextPort(),
+    fetchImpl: firstRun.server.fetchImpl,
+    metadataPollIntervalMs: 1,
+    moveConfirmIntervalMs: 1,
+    recoveryTimeoutMs: options.recoveryTimeoutMs ?? 2000,
+    idFactory: () => `00000000-0000-4000-a000-${String(++next).padStart(12, '0')}`
+  });
 }
 
 async function start(
@@ -1647,7 +1679,7 @@ describe('W04B persistent execution gateway', () => {
     await run.runtime.close();
   });
 
-  it('keeps null and an explicit empty ruleset distinct and rejects a stale revision', async () => {
+  it('rejects a new null clear but applies and reads back an explicit empty ruleset', async () => {
     const root = temporaryDirectory();
     temporaryDirectories.push(root);
     const run = harness(root);
@@ -1672,23 +1704,23 @@ describe('W04B persistent execution gateway', () => {
     const stale = await run.runtime.nativeSessions.updatePermissions(reference, {
       operationId: operationId(),
       expectedRevision: initial.revision,
-      rules: null
+      rules: []
     });
     expect(stale.status).toBe('rejected');
     expect(stale.reasonCode).toBe('permission_revision_conflict');
     expect(run.server.sessionPatches).toHaveLength(1);
 
-    const cleared = await run.runtime.nativeSessions.updatePermissions(reference, {
+    const nullClear = await run.runtime.nativeSessions.updatePermissions(reference, {
       operationId: operationId(),
       expectedRevision: emptyRead.revision,
       rules: null
     });
-    expect(cleared.status).toBe('applied');
-    expect(cleared.policy?.rules).toBeNull();
-    const clearedRead = await run.runtime.nativeSessions.getPermissions(reference);
-    expect(clearedRead.rules).toBeNull();
-    expect(clearedRead.revision).not.toBe(emptyRead.revision);
-    expect(run.server.sessionPatches).toHaveLength(2);
+    expect(nullClear.status).toBe('rejected');
+    expect(nullClear.reasonCode).toBe('permission_clear_unsupported');
+    expect(run.server.sessionPatches).toHaveLength(1);
+    const stillEmpty = await run.runtime.nativeSessions.getPermissions(reference);
+    expect(stillEmpty.rules).toEqual([]);
+    expect(stillEmpty.revision).toBe(emptyRead.revision);
     await run.runtime.close();
   });
 
@@ -1775,7 +1807,7 @@ describe('W04B persistent execution gateway', () => {
     const blocked = await run.runtime.nativeSessions.updatePermissions(reference, {
       operationId: operationId(),
       expectedRevision: initial.revision,
-      rules: null
+      rules: []
     });
     expect(blocked.status).toBe('busy');
     expect(blocked.reasonCode).toBe('session_busy');
@@ -1843,7 +1875,7 @@ describe('W04B persistent execution gateway', () => {
     const busy = await run.runtime.nativeSessions.updatePermissions(active.nativeSessionRef!, {
       operationId: operationId(),
       expectedRevision: activePermissions.revision,
-      rules: null
+      rules: []
     });
     expect(busy.status).toBe('busy');
     expect(busy.reasonCode).toBe('session_busy');
@@ -1947,7 +1979,7 @@ describe('W04B persistent execution gateway', () => {
     }
   });
 
-  it('converges an unknown permission operation from the observed target policy only', async () => {
+  it('does not release a dispatch-unknown permission operation even when the target is observed', async () => {
     const root = temporaryDirectory();
     temporaryDirectories.push(root);
     let patches = 0;
@@ -1981,22 +2013,23 @@ describe('W04B persistent execution gateway', () => {
     expect(lost.status).toBe('unknown');
     expect(run.server.sessionPatches).toHaveLength(1);
 
-    const converged = await run.runtime.nativeSessions.updatePermissions(reference, {
+    const replayed = await run.runtime.nativeSessions.updatePermissions(reference, {
       operationId: operation,
       expectedRevision: initial.revision,
       rules: target
     });
-    expect(converged.status).toBe('applied');
-    expect(converged.policy?.rules).toEqual(target);
+    expect(replayed.status).toBe('unknown');
+    expect(replayed.reasonCode).toBe('permission_update_unknown');
     expect(run.server.sessionPatches).toHaveLength(1);
 
-    const next = await run.runtime.nativeSessions.updatePermissions(reference, {
+    const blocked = await run.runtime.nativeSessions.updatePermissions(reference, {
       operationId: operationId(),
-      expectedRevision: converged.policy!.revision,
-      rules: null
+      expectedRevision: initial.revision,
+      rules: []
     });
-    expect(next.status).toBe('applied');
-    expect(run.server.sessionPatches).toHaveLength(2);
+    expect(blocked.status).toBe('busy');
+    expect(blocked.reasonCode).toBe('session_busy');
+    expect(run.server.sessionPatches).toHaveLength(1);
     await run.runtime.close();
   });
 
@@ -2055,6 +2088,505 @@ describe('W04B persistent execution gateway', () => {
       expect(firstRun.server.prompts).toHaveLength(2);
     } finally {
       await secondRun.close();
+    }
+  });
+
+  it('converges an acknowledged permission readback mismatch when the target appears', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    let patches = 0;
+    const run = harness(root, {
+      hooks: {
+        beforeSessionPatch() {
+          patches += 1;
+          // First response is 2xx but does not apply. The later observation is
+          // used only for the same operation's acknowledged query.
+          return patches === 1 ? new Response(null, { status: 204 }) : undefined;
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const first = await start(run, runtimeId, { text: 'permission acknowledged convergence' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(first.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    const reference = first.nativeSessionRef!;
+    const initial = await run.runtime.nativeSessions.getPermissions(reference);
+    const target = [{ action: 'read', resource: 'acknowledged.txt', effect: 'ask' }];
+    const operation = operationId();
+    const mismatch = await run.runtime.nativeSessions.updatePermissions(reference, {
+      operationId: operation,
+      expectedRevision: initial.revision,
+      rules: target
+    });
+    expect(mismatch.status).toBe('unknown');
+    expect(mismatch.reasonCode).toBe('permission_readback_mismatch');
+    expect(run.server.sessionPatches).toHaveLength(1);
+
+    const session = run.server.sessions.get(reference.sessionId)!;
+    session.permissions = target;
+    const converged = await run.runtime.nativeSessions.updatePermissions(reference, {
+      operationId: operation,
+      expectedRevision: initial.revision,
+      rules: target
+    });
+    expect(converged.status).toBe('applied');
+    expect(converged.policy?.rules).toEqual(target);
+    expect(run.server.sessionPatches).toHaveLength(1);
+
+    const next = await run.runtime.nativeSessions.updatePermissions(reference, {
+      operationId: operationId(),
+      expectedRevision: converged.policy!.revision,
+      rules: []
+    });
+    expect(next.status).toBe('applied');
+    expect(run.server.sessionPatches).toHaveLength(2);
+    expect(patches).toBe(2);
+    await run.runtime.close();
+  });
+
+  it('converges only an acknowledged legacy null no-op with closed old senders', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root);
+    const runtimeId = await registered(run);
+    const first = await start(run, runtimeId, { text: 'legacy null base' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(first.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    const reference = first.nativeSessionRef!;
+    const initial = await run.runtime.nativeSessions.getPermissions(reference);
+    const applied = await run.runtime.nativeSessions.updatePermissions(reference, {
+      operationId: operationId(),
+      expectedRevision: initial.revision,
+      rules: [{ action: 'read', resource: 'legacy-null.txt', effect: 'ask' }]
+    });
+    expect(applied.status).toBe('applied');
+    const policy = await run.runtime.nativeSessions.getPermissions(reference);
+
+    const insertLegacy = (operation: string, createdAt: string) => {
+      const requestHash = nativeHash({
+        session: reference.sessionId,
+        expectedRevision: policy.revision,
+        rules: null
+      });
+      const receipt = JSON.stringify({
+        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        operationId: operation,
+        nativeSessionRef: reference,
+        status: 'unknown',
+        reasonCode: 'permission_readback_mismatch'
+      });
+      run.db.prepare(
+        `INSERT INTO runtime_permission_operations
+         (operation_id, native_session_id, runtime_id, expected_revision, request_hash,
+          status, receipt_json, phase, sender_process_id, target_rules_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'unknown', ?, 'acknowledged', NULL, 'null', ?, ?)`
+      ).run(operation, reference.sessionId, reference.runtimeId, policy.revision, requestHash, receipt, createdAt, createdAt);
+      run.db.prepare(
+        `INSERT INTO runtime_session_claims
+         (native_session_id, claim_id, kind, created_at) VALUES (?, ?, 'permission', ?)`
+      ).run(reference.sessionId, operation, createdAt);
+    };
+
+    run.db.prepare(
+      `INSERT INTO runtime_processes
+       (process_id, runtime_id, scope_id, snapshot_hash, pid, port, config_dir, data_dir,
+        state_dir, cache_dir, state, created_at, last_used_at)
+       VALUES ('legacy-closed-process', ?, ?, ?, 99999, 1, '/c', '/d', '/s', '/k',
+               'closed', '2000-01-01T00:00:00.000Z', '2000-01-01T00:00:00.000Z')`
+    ).run(
+      reference.runtimeId,
+      (run.db.prepare('SELECT scope_id FROM runtime_sessions WHERE native_session_id = ?').get(reference.sessionId) as { scope_id: string }).scope_id,
+      (run.db.prepare('SELECT snapshot_hash FROM runtime_sessions WHERE native_session_id = ?').get(reference.sessionId) as { snapshot_hash: string }).snapshot_hash
+    );
+
+    const legacyOperation = operationId();
+    insertLegacy(legacyOperation, '2001-01-01T00:00:00.000Z');
+    const converged = await run.runtime.nativeSessions.updatePermissions(reference, {
+      operationId: legacyOperation,
+      expectedRevision: policy.revision,
+      rules: null
+    });
+    expect(converged.status).toBe('rejected');
+    expect(converged.reasonCode).toBe('permission_clear_unsupported');
+    expect(
+      run.db.prepare('SELECT status FROM runtime_permission_operations WHERE operation_id = ?').get(legacyOperation)
+    ).toMatchObject({ status: 'rejected' });
+    expect(
+      run.db.prepare('SELECT COUNT(*) AS count FROM runtime_session_claims WHERE claim_id = ?').get(legacyOperation)
+    ).toMatchObject({ count: 0 });
+
+    const unprovenOperation = operationId();
+    insertLegacy(unprovenOperation, '1900-01-01T00:00:00.000Z');
+    const unproven = await run.runtime.nativeSessions.updatePermissions(reference, {
+      operationId: unprovenOperation,
+      expectedRevision: policy.revision,
+      rules: null
+    });
+    expect(unproven.status).toBe('unknown');
+    expect(
+      run.db.prepare('SELECT COUNT(*) AS count FROM runtime_session_claims WHERE claim_id = ?').get(unprovenOperation)
+    ).toMatchObject({ count: 1 });
+    expect(run.server.sessionPatches).toHaveLength(1);
+    await run.runtime.close();
+  });
+
+  it('recovers a confirmed original input once and records a real interrupted terminal', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const firstRun = harness(root, {
+      hooks: {
+        beforePrompt() {
+          return 'throw';
+        },
+        onRecoveryWake(context) {
+          setTimeout(() => context.started(), 5);
+        }
+      }
+    });
+    const runtimeId = await registered(firstRun);
+    const first = await start(firstRun, runtimeId, { text: 'original accepted recovery input' });
+    expect(first.status).toBe('unknown');
+    const executionId = first.executionId!;
+    const inputId = firstRun.server.prompts[0]!.body.id as string;
+    const sessionId = first.nativeSessionRef!.sessionId;
+    const usersBefore = firstRun.server.messages
+      .get(sessionId)!
+      .filter((message) => message.type === 'user').length;
+    await firstRun.runtime.close();
+
+    const second = secondRuntime(firstRun, root);
+    try {
+      await second.nativeSessions.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: root,
+        settings: settings()
+      });
+      const recoveryOperation = operationId();
+      const receipt = await second.executions.recoverExecution(executionId, {
+        operationId: recoveryOperation,
+        intent: 'cancel'
+      });
+      expect(receipt.status).toBe('resolved');
+      expect(receipt.snapshot).toMatchObject({
+        state: 'interrupted',
+        reasonCode: 'recovery_cancelled'
+      });
+      const recoveryPrompts = firstRun.server.prompts.filter(
+        (prompt) => prompt.body.resume === true
+      );
+      expect(recoveryPrompts).toHaveLength(1);
+      expect(recoveryPrompts[0]!.body).toMatchObject({
+        id: inputId,
+        delivery: 'queue',
+        resume: true
+      });
+      const usersAfter = firstRun.server.messages
+        .get(sessionId)!
+        .filter((message) => message.type === 'user');
+      expect(usersAfter).toHaveLength(usersBefore);
+      expect(usersAfter.filter((message) => message.id === inputId)).toHaveLength(1);
+      expect(firstRun.server.sessions.size).toBe(1);
+
+      const replay = await second.executions.recoverExecution(executionId, {
+        operationId: recoveryOperation,
+        intent: 'cancel'
+      });
+      expect(replay).toEqual(receipt);
+      expect(
+        firstRun.server.prompts.filter((prompt) => prompt.body.resume === true)
+      ).toHaveLength(1);
+      const conflict = await second.executions.recoverExecution(executionId, {
+        operationId: operationId(),
+        intent: 'cancel'
+      });
+      expect(conflict.status).toBe('rejected');
+      expect(conflict.reasonCode).toBe('recovery_operation_conflict');
+
+      const events = await second.executions.events(executionId, 0, 200);
+      expect(
+        events.events.some(
+          (event) =>
+            event.kind === 'terminal' &&
+            event.data.outcome === 'interrupted' &&
+            event.data.recovery === true
+        )
+      ).toBe(true);
+    } finally {
+      await second.close();
+    }
+  });
+
+  it('recovers even when the wake response is lost after admission and started', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const firstRun = harness(root, {
+      hooks: {
+        beforePrompt() {
+          return 'throw';
+        },
+        recoveryPromptResponse: 'throw',
+        onRecoveryWake(context) {
+          setTimeout(() => context.started(), 5);
+        }
+      }
+    });
+    const runtimeId = await registered(firstRun);
+    const first = await start(firstRun, runtimeId, { text: 'lost recovery ack base' });
+    const executionId = first.executionId!;
+    await firstRun.runtime.close();
+    const second = secondRuntime(firstRun, root);
+    try {
+      await second.nativeSessions.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: root,
+        settings: settings()
+      });
+      const receipt = await second.executions.recoverExecution(executionId, {
+        operationId: operationId(),
+        intent: 'cancel'
+      });
+      expect(receipt.status).toBe('resolved');
+      expect(receipt.snapshot?.state).toBe('interrupted');
+      expect(
+        firstRun.server.prompts.filter((prompt) => prompt.body.resume === true)
+      ).toHaveLength(1);
+    } finally {
+      await second.close();
+    }
+  });
+
+  it('denies recovery before any Native read or wake', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const authorizer: RuntimeAuthorizer = {
+      authorize(action) {
+        if (action === 'execution.recover') {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            'recovery denied',
+            'runtime_preparation_denied'
+          );
+        }
+      }
+    };
+    const run = harness(root, { authorizer });
+    const runtimeId = await registered(run);
+    const first = await start(run, runtimeId, { text: 'deny recovery' });
+    await run.runtime.close();
+    const second = secondRuntime(run, root, { authorizer });
+    try {
+      await expect(
+        second.executions.recoverExecution(first.executionId!, {
+          operationId: operationId(),
+          intent: 'cancel'
+        })
+      ).rejects.toMatchObject({ reasonCode: 'runtime_preparation_denied' });
+      expect(run.server.prompts).toHaveLength(1);
+    } finally {
+      await second.close();
+    }
+  });
+
+  it('rejects recovery with a newer user input, pending inbox or pending approval', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const firstRun = harness(root, {
+      hooks: {
+        beforePrompt() {
+          return 'throw';
+        }
+      }
+    });
+    const runtimeId = await registered(firstRun);
+    const first = await start(firstRun, runtimeId, { text: 'strict recovery base' });
+    const executionId = first.executionId!;
+    const sessionId = first.nativeSessionRef!.sessionId;
+    const inputId = firstRun.server.prompts[0]!.body.id as string;
+    await firstRun.runtime.close();
+    const second = secondRuntime(firstRun, root);
+    try {
+      await second.nativeSessions.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: root,
+        settings: settings()
+      });
+      const promptsBefore = firstRun.server.prompts.length;
+      firstRun.server.messages.get(sessionId)!.push({
+        id: 'msg_newer_user_recovery',
+        sessionID: sessionId,
+        type: 'user',
+        time: { created: Date.now() + 1000 },
+        payload: { text: 'newer input' },
+        delivery: 'queue'
+      });
+      const newer = await second.executions.recoverExecution(executionId, {
+        operationId: operationId(),
+        intent: 'cancel'
+      });
+      expect(newer).toMatchObject({ status: 'rejected', reasonCode: 'recovery_newer_input' });
+      expect(firstRun.server.prompts).toHaveLength(promptsBefore);
+
+      firstRun.server.messages.set(
+        sessionId,
+        firstRun.server.messages.get(sessionId)!.filter((message) => message.id !== 'msg_newer_user_recovery')
+      );
+      firstRun.server.seedInbox(sessionId, {
+        id: inputId,
+        sessionID: sessionId,
+        type: 'user',
+        timeCreated: Date.now()
+      });
+      const inbox = await second.executions.recoverExecution(executionId, {
+        operationId: operationId(),
+        intent: 'cancel'
+      });
+      expect(inbox).toMatchObject({ status: 'rejected', reasonCode: 'recovery_inbox_pending' });
+      firstRun.server.inbox.get(sessionId)!.splice(0);
+
+      firstRun.server.seedPermission(sessionId, {
+        id: 'perm_recovery_pending',
+        sessionID: sessionId,
+        action: 'read',
+        resources: ['pending.txt']
+      });
+      const approval = await second.executions.recoverExecution(executionId, {
+        operationId: operationId(),
+        intent: 'cancel'
+      });
+      expect(approval).toMatchObject({
+        status: 'rejected',
+        reasonCode: 'recovery_approval_pending'
+      });
+      expect(firstRun.server.prompts).toHaveLength(promptsBefore);
+    } finally {
+      await second.close();
+    }
+  });
+
+  it('keeps one wake and an unknown claim when no real terminal arrives', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const firstRun = harness(root, {
+      hooks: {
+        beforePrompt() {
+          return 'throw';
+        },
+        onRecoveryWake() {
+          // Admission returns the original user but no started/terminal.
+        }
+      }
+    });
+    const runtimeId = await registered(firstRun);
+    const first = await start(firstRun, runtimeId, { text: 'recovery timeout base' });
+    const executionId = first.executionId!;
+    await firstRun.runtime.close();
+    const second = secondRuntime(firstRun, root, { recoveryTimeoutMs: 100 });
+    try {
+      await second.nativeSessions.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: root,
+        settings: settings()
+      });
+      const operation = operationId();
+      const unknown = await second.executions.recoverExecution(executionId, {
+        operationId: operation,
+        intent: 'cancel'
+      });
+      expect(unknown.status).toBe('unknown');
+      expect(unknown.reasonCode).toBe('recovery_terminal_not_observed');
+      expect(
+        firstRun.server.prompts.filter((prompt) => prompt.body.resume === true)
+      ).toHaveLength(1);
+      const replay = await second.executions.recoverExecution(executionId, {
+        operationId: operation,
+        intent: 'cancel'
+      });
+      expect(replay.status).toBe('unknown');
+      expect(
+        firstRun.server.prompts.filter((prompt) => prompt.body.resume === true)
+      ).toHaveLength(1);
+      const blocked = await second.executions.recoverExecution(executionId, {
+        operationId: operationId(),
+        intent: 'cancel'
+      });
+      expect(blocked).toMatchObject({
+        status: 'rejected',
+        reasonCode: 'recovery_operation_conflict'
+      });
+      const snapshot = await second.executions.observe(executionId);
+      expect(snapshot.state).toBe('unknown');
+      expect(
+        firstRun.db
+          .prepare('SELECT claim_active FROM runtime_executions WHERE execution_id = ?')
+          .get(executionId)
+      ).toMatchObject({ claim_active: 1 });
+    } finally {
+      await second.close();
+    }
+  });
+
+  it('classifies an already-ended recovered input from real messages without a wake', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const firstRun = harness(root, {
+      hooks: {
+        beforePrompt() {
+          return 'throw';
+        }
+      }
+    });
+    const runtimeId = await registered(firstRun);
+    const first = await start(firstRun, runtimeId, { text: 'already ended recovery' });
+    const executionId = first.executionId!;
+    const sessionId = first.nativeSessionRef!.sessionId;
+    const session = firstRun.server.sessions.get(sessionId)!;
+    firstRun.server.messages.get(sessionId)!.push({
+      id: 'msg_already_ended_assistant',
+      sessionID: sessionId,
+      type: 'assistant',
+      time: { created: Date.now(), completed: Date.now() },
+      agent: session.agent,
+      model: session.model,
+      content: [{ type: 'text', text: 'already finished' }],
+      finish: 'stop'
+    });
+    session.time = {
+      created: session.time?.created ?? 1,
+      updated: Date.now(),
+      busy: Date.now() - 100,
+      idle: Date.now()
+    };
+    await firstRun.runtime.close();
+    const second = secondRuntime(firstRun, root);
+    try {
+      await second.nativeSessions.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: root,
+        settings: settings()
+      });
+      const receipt = await second.executions.recoverExecution(executionId, {
+        operationId: operationId(),
+        intent: 'cancel'
+      });
+      expect(receipt).toMatchObject({
+        status: 'resolved',
+        reasonCode: 'recovery_native_succeeded',
+        snapshot: { state: 'succeeded' }
+      });
+      expect(
+        firstRun.server.prompts.filter((prompt) => prompt.body.resume === true)
+      ).toHaveLength(0);
+    } finally {
+      await second.close();
     }
   });
 

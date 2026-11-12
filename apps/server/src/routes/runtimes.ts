@@ -142,6 +142,7 @@ export function runtimeErrorStatus(error: RuntimeModuleError): number {
     case 'session_scope_mismatch':
     case 'session_directory_mismatch':
     case 'invalid_permissions':
+    case 'invalid_intent':
       return 400;
     case 'operation_conflict':
     case 'approval_reply_conflict':

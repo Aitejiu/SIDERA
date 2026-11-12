@@ -73,6 +73,27 @@ export interface RuntimePermissionOperationRow {
   readonly requestHash: string;
   readonly status: string;
   readonly receiptJson?: string;
+  readonly phase?: string;
+  readonly senderProcessId?: string;
+  readonly targetRulesJson?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface RuntimeRecoveryRow {
+  readonly recoveryOperationId: string;
+  readonly executionId: string;
+  readonly runtimeId: string;
+  readonly scopeId: string;
+  readonly nativeSessionId: string;
+  readonly nativeInputId: string;
+  readonly requestHash: string;
+  readonly intent: string;
+  readonly status: string;
+  readonly phase: string;
+  readonly baselineAggregateId?: string;
+  readonly baselineDurableSeq?: number;
+  readonly receiptJson?: string;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -1219,6 +1240,15 @@ export class RuntimeStore {
       ...(value.receipt_json === null || value.receipt_json === undefined
         ? {}
         : { receiptJson: string(value.receipt_json) }),
+      ...(value.phase === null || value.phase === undefined
+        ? {}
+        : { phase: string(value.phase) }),
+      ...(value.sender_process_id === null || value.sender_process_id === undefined
+        ? {}
+        : { senderProcessId: string(value.sender_process_id) }),
+      ...(value.target_rules_json === null || value.target_rules_json === undefined
+        ? {}
+        : { targetRulesJson: string(value.target_rules_json) }),
       createdAt: string(value.created_at),
       updatedAt: string(value.updated_at)
     };
@@ -1234,6 +1264,7 @@ export class RuntimeStore {
     readonly nativeSessionId: string;
     readonly runtimeId: string;
     readonly expectedRevision: string;
+    readonly targetRules?: readonly import('./contracts.js').RuntimePermissionRule[] | null;
     readonly now: string;
   }):
     | { readonly status: 'accepted' }
@@ -1250,8 +1281,9 @@ export class RuntimeStore {
         .prepare(
           `INSERT INTO runtime_permission_operations
            (operation_id, native_session_id, runtime_id, expected_revision, request_hash,
-            status, receipt_json, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, 'preparing', NULL, ?, ?)`
+            status, receipt_json, phase, sender_process_id, target_rules_json,
+            created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'preparing', NULL, 'preparing', NULL, ?, ?, ?)`
         )
         .run(
           input.operationId,
@@ -1259,6 +1291,7 @@ export class RuntimeStore {
           input.runtimeId,
           input.expectedRevision,
           input.requestHash,
+          JSON.stringify(input.targetRules ?? null),
           input.now,
           input.now
         );
@@ -1285,8 +1318,9 @@ export class RuntimeStore {
       .prepare(
         `INSERT INTO runtime_permission_operations
          (operation_id, native_session_id, runtime_id, expected_revision, request_hash,
-          status, receipt_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'busy', NULL, ?, ?)
+          status, receipt_json, phase, sender_process_id, target_rules_json,
+          created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'busy', NULL, 'done', NULL, NULL, ?, ?)
          ON CONFLICT(operation_id) DO NOTHING`
       )
       .run(
@@ -1313,11 +1347,76 @@ export class RuntimeStore {
     const result = this.#db
       .prepare(
         `UPDATE runtime_permission_operations
-         SET status = ?, receipt_json = ?, updated_at = ?
-         WHERE operation_id = ? AND status <> 'applied'`
+         SET status = ?, receipt_json = ?, updated_at = ?,
+             phase = CASE WHEN ? IN ('applied','rejected','busy') THEN 'done' ELSE phase END
+         WHERE operation_id = ? AND status NOT IN ('applied','rejected','busy')`
       )
-      .run(status, receiptJson, now, operationId);
+      .run(status, receiptJson, now, status, operationId);
     return result.changes === 1;
+  }
+
+  /**
+   * Atomically fence the single Native dispatch for this operation. The
+   * operation must still own its Session claim and must not be terminal.
+   */
+  beginPermissionDispatch(input: {
+    readonly operationId: string;
+    readonly nativeSessionId: string;
+    readonly senderProcessId: string;
+    readonly targetRulesJson: string;
+    readonly now: string;
+  }): boolean {
+    return this.#db.transaction(() => {
+      const claim = this.#db
+        .prepare(
+          `SELECT 1 AS present FROM runtime_session_claims
+           WHERE native_session_id = ? AND claim_id = ? AND kind = 'permission'`
+        )
+        .get(input.nativeSessionId, input.operationId);
+      if (!claim) return false;
+      const result = this.#db
+        .prepare(
+          `UPDATE runtime_permission_operations
+           SET phase = 'dispatching', sender_process_id = ?, target_rules_json = ?,
+               updated_at = ?
+           WHERE operation_id = ? AND phase = 'preparing'
+             AND status NOT IN ('applied','rejected','busy')`
+        )
+        .run(
+          input.senderProcessId,
+          input.targetRulesJson,
+          input.now,
+          input.operationId
+        );
+      return result.changes === 1;
+    })();
+  }
+
+  markPermissionAcknowledged(operationId: string, now: string): boolean {
+    const result = this.#db
+      .prepare(
+        `UPDATE runtime_permission_operations
+         SET phase = 'acknowledged', updated_at = ?
+         WHERE operation_id = ? AND phase = 'dispatching'
+           AND status NOT IN ('applied','rejected','busy')`
+      )
+      .run(now, operationId);
+    return result.changes === 1;
+  }
+
+  listProcessesForContext(
+    runtimeId: string,
+    scopeId: string,
+    snapshotHash: string
+  ): readonly RuntimeProcessRow[] {
+    return this.#db
+      .prepare(
+        `SELECT * FROM runtime_processes
+         WHERE runtime_id = ? AND scope_id = ? AND snapshot_hash = ?
+         ORDER BY created_at ASC`
+      )
+      .all(runtimeId, scopeId, snapshotHash)
+      .map((row) => this.#process(record(row)));
   }
 
   releasePermissionClaim(nativeSessionId: string, operationId: string): boolean {
@@ -1351,6 +1450,179 @@ export class RuntimeStore {
         input.workspaceDirectory
       )
       .map((row) => this.#preparationRow(record(row)));
+  }
+
+  getRecoveryByOperation(operationId: string): RuntimeRecoveryRow | undefined {
+    const row = this.#db
+      .prepare('SELECT * FROM runtime_execution_recoveries WHERE recovery_operation_id = ?')
+      .get(operationId);
+    return row === undefined ? undefined : this.#recovery(record(row));
+  }
+
+  getRecoveryByExecution(executionId: string): RuntimeRecoveryRow | undefined {
+    const row = this.#db
+      .prepare('SELECT * FROM runtime_execution_recoveries WHERE execution_id = ?')
+      .get(executionId);
+    return row === undefined ? undefined : this.#recovery(record(row));
+  }
+
+  tryBeginRecovery(input: {
+    readonly operationId: string;
+    readonly executionId: string;
+    readonly runtimeId: string;
+    readonly requestHash: string;
+    readonly intent: string;
+    readonly maxActivePerRuntime: number;
+    readonly now: string;
+  }):
+    | { readonly status: 'accepted'; readonly recovery: RuntimeRecoveryRow }
+    | { readonly status: 'operation_exists'; readonly recovery: RuntimeRecoveryRow }
+    | { readonly status: 'execution_conflict'; readonly recovery: RuntimeRecoveryRow }
+    | { readonly status: 'busy'; readonly reasonCode: 'session_busy' | 'runtime_capacity' }
+    | { readonly status: 'not_recoverable'; readonly reasonCode: string } {
+    return this.#db.transaction(() => {
+      const byOperation = this.getRecoveryByOperation(input.operationId);
+      if (byOperation) {
+        if (
+          byOperation.executionId !== input.executionId ||
+          byOperation.requestHash !== input.requestHash ||
+          byOperation.intent !== input.intent
+        ) {
+          return { status: 'execution_conflict', recovery: byOperation } as const;
+        }
+        return { status: 'operation_exists', recovery: byOperation } as const;
+      }
+      const existing = this.getRecoveryByExecution(input.executionId);
+      if (existing) {
+        return { status: 'execution_conflict', recovery: existing } as const;
+      }
+      const row = this.#db
+        .prepare('SELECT * FROM runtime_executions WHERE execution_id = ?')
+        .get(input.executionId);
+      if (!row) return { status: 'not_recoverable', reasonCode: 'execution_not_found' } as const;
+      const execution = this.#execution(record(row));
+      if (
+        execution.state !== 'unknown' ||
+        execution.nativeSessionId === undefined ||
+        execution.nativeInputId === undefined
+      ) {
+        return { status: 'not_recoverable', reasonCode: 'execution_not_recoverable' } as const;
+      }
+      const otherActive = this.#db
+        .prepare(
+          `SELECT 1 AS present FROM runtime_executions
+           WHERE native_session_id = ? AND claim_active = 1 AND execution_id <> ?`
+        )
+        .get(execution.nativeSessionId, input.executionId);
+      if (otherActive) return { status: 'busy', reasonCode: 'session_busy' } as const;
+      if (
+        this.#activeExecutionCount(execution.runtimeId, input.executionId) >=
+        input.maxActivePerRuntime
+      ) {
+        return { status: 'busy', reasonCode: 'runtime_capacity' } as const;
+      }
+      const claim = this.#db
+        .prepare('SELECT claim_id FROM runtime_session_claims WHERE native_session_id = ?')
+        .get(execution.nativeSessionId);
+      if (claim !== undefined && string(record(claim).claim_id) !== input.executionId) {
+        return { status: 'busy', reasonCode: 'session_busy' } as const;
+      }
+      this.#db
+        .prepare(
+          `UPDATE runtime_executions SET claim_active = 1, updated_at = ?
+           WHERE execution_id = ? AND state = 'unknown'`
+        )
+        .run(input.now, input.executionId);
+      this.#db
+        .prepare(
+          `INSERT INTO runtime_session_claims
+           (native_session_id, claim_id, kind, created_at) VALUES (?, ?, 'recovery', ?)
+           ON CONFLICT(native_session_id) DO NOTHING`
+        )
+        .run(execution.nativeSessionId, input.executionId, input.now);
+      this.#db
+        .prepare(
+          `INSERT INTO runtime_execution_recoveries
+           (recovery_operation_id, execution_id, runtime_id, scope_id, native_session_id,
+            native_input_id, request_hash, intent, status, phase, baseline_aggregate_id,
+            baseline_durable_seq, receipt_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'preparing', 'prepared', NULL, NULL, NULL, ?, ?)`
+        )
+        .run(
+          input.operationId,
+          input.executionId,
+          execution.runtimeId,
+          execution.scopeId,
+          execution.nativeSessionId,
+          execution.nativeInputId,
+          input.requestHash,
+          input.intent,
+          input.now,
+          input.now
+        );
+      return {
+        status: 'accepted',
+        recovery: this.getRecoveryByOperation(input.operationId)!
+      } as const;
+    })();
+  }
+
+  setRecoveryPhase(
+    operationId: string,
+    status: 'preparing' | 'waking' | 'awake' | 'unknown' | 'resolved' | 'rejected',
+    phase: string,
+    now: string
+  ): boolean {
+    const result = this.#db
+      .prepare(
+        `UPDATE runtime_execution_recoveries
+         SET status = ?, phase = ?, updated_at = ?
+         WHERE recovery_operation_id = ? AND status NOT IN ('resolved','rejected')`
+      )
+      .run(status, phase, now, operationId);
+    return result.changes === 1;
+  }
+
+  setRecoveryBaseline(
+    operationId: string,
+    aggregateId: string | undefined,
+    seq: number | undefined,
+    now: string
+  ): boolean {
+    const result = this.#db
+      .prepare(
+        `UPDATE runtime_execution_recoveries
+         SET baseline_aggregate_id = ?, baseline_durable_seq = ?, updated_at = ?
+         WHERE recovery_operation_id = ? AND status NOT IN ('resolved','rejected')`
+      )
+      .run(aggregateId ?? null, seq ?? null, now, operationId);
+    return result.changes === 1;
+  }
+
+  setRecoveryReceipt(
+    operationId: string,
+    status: 'resolved' | 'rejected' | 'unknown',
+    receiptJson: string,
+    now: string
+  ): boolean {
+    const result = this.#db
+      .prepare(
+        `UPDATE runtime_execution_recoveries
+         SET status = ?, receipt_json = ?, updated_at = ?
+         WHERE recovery_operation_id = ? AND status NOT IN ('resolved','rejected')`
+      )
+      .run(status, receiptJson, now, operationId);
+    return result.changes === 1;
+  }
+
+  releaseRecoveryClaim(nativeSessionId: string, executionId: string): boolean {
+    const result = this.#db
+      .prepare(
+        `DELETE FROM runtime_session_claims
+         WHERE native_session_id = ? AND claim_id = ? AND kind = 'recovery'`
+      )
+      .run(nativeSessionId, executionId);
+    return result.changes === 1;
   }
 
   tryClaimSession(
@@ -1500,6 +1772,32 @@ export class RuntimeStore {
         ? {}
         : { durableAggregateId: string(row.durable_aggregate_id) }),
       ...(row.durable_seq === null ? {} : { durableSeq: number(row.durable_seq) })
+    };
+  }
+
+  #recovery(row: Record<string, unknown>): RuntimeRecoveryRow {
+    return {
+      recoveryOperationId: string(row.recovery_operation_id),
+      executionId: string(row.execution_id),
+      runtimeId: string(row.runtime_id),
+      scopeId: string(row.scope_id),
+      nativeSessionId: string(row.native_session_id),
+      nativeInputId: string(row.native_input_id),
+      requestHash: string(row.request_hash),
+      intent: string(row.intent),
+      status: string(row.status),
+      phase: string(row.phase),
+      ...(row.baseline_aggregate_id === null || row.baseline_aggregate_id === undefined
+        ? {}
+        : { baselineAggregateId: string(row.baseline_aggregate_id) }),
+      ...(row.baseline_durable_seq === null || row.baseline_durable_seq === undefined
+        ? {}
+        : { baselineDurableSeq: number(row.baseline_durable_seq) }),
+      ...(row.receipt_json === null || row.receipt_json === undefined
+        ? {}
+        : { receiptJson: string(row.receipt_json) }),
+      createdAt: string(row.created_at),
+      updatedAt: string(row.updated_at)
     };
   }
 
