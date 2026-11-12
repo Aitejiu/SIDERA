@@ -1728,16 +1728,28 @@ export class RuntimeExecutionService {
         reasonCode: 'operation_receipt_missing'
       });
     }
+    if (execution.nativeInputId === undefined) {
+      // The claim may exist without a receipt after a process failure. Do not
+      // claim acceptance: the prompt was never persisted as dispatched.
+      return this.#receipt(operation.operationId, 'unknown', {
+        executionId: execution.executionId,
+        reasonCode: 'operation_receipt_missing',
+        ...(execution.nativeSessionId === undefined
+          ? {}
+          : {
+              nativeSessionRef: {
+                runtimeId: execution.runtimeId,
+                sessionId: execution.nativeSessionId
+              }
+            })
+      });
+    }
     return this.#receipt(operation.operationId, 'accepted', {
       executionId: execution.executionId,
-      ...(execution.nativeSessionId === undefined
-        ? {}
-        : {
-            nativeSessionRef: {
-              runtimeId: execution.runtimeId,
-              sessionId: execution.nativeSessionId
-            }
-          })
+      nativeSessionRef: {
+        runtimeId: execution.runtimeId,
+        sessionId: execution.nativeSessionId!
+      }
     });
   }
 
