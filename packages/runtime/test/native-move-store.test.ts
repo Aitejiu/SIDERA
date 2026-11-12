@@ -119,6 +119,43 @@ describe('runtime move reservation store transitions', () => {
     expect(store.completeMove(SESSION_ID, reservation, '/d0', '/d1')).toBe(true);
   });
 
+  it('converges a pre-0003 partial move whose target directory is already recorded', () => {
+    const db = databaseThrough(2);
+    insertSession(db, '/D1');
+    db.prepare(
+      `INSERT INTO runtime_session_moves
+       (native_session_id, runtime_id, scope_id, from_directory, target_directory, state,
+        requested_at, updated_at)
+       VALUES (?, ?, ?, '/D0', '/D1', 'pending', ?, ?)`
+    ).run(
+      SESSION_ID,
+      '11111111-1111-4111-8111-111111111111',
+      '22222222-2222-4222-8222-222222222222',
+      '2026-11-12T00:00:00.000Z',
+      '2026-11-12T00:00:00.000Z'
+    );
+    for (const statement of runtimeMigrations[2]!.statements) db.exec(statement);
+    const store = new RuntimeStore(db as unknown as RuntimeDatabase);
+    const pending = store.getPendingMove(SESSION_ID)!;
+
+    expect(store.completeMove(SESSION_ID, pending.reservationId, '/D1', '/D2')).toBe(false);
+    expect(store.getPendingMove(SESSION_ID)?.reservationId).toBe(pending.reservationId);
+    expect(store.completeMove(SESSION_ID, randomUUID(), '/D1', '/D1')).toBe(false);
+    expect(store.completeMove(SESSION_ID, pending.reservationId, '/D2', '/D1')).toBe(false);
+    const before = db
+      .prepare('SELECT directory FROM runtime_sessions WHERE native_session_id = ?')
+      .get(SESSION_ID) as { directory: string };
+    expect(before.directory).toBe('/D1');
+    expect(store.getPendingMove(SESSION_ID)?.reservationId).toBe(pending.reservationId);
+
+    expect(store.completeMove(SESSION_ID, pending.reservationId, '/D1', '/D1')).toBe(true);
+    expect(store.getPendingMove(SESSION_ID)).toBeUndefined();
+    const after = db
+      .prepare('SELECT directory FROM runtime_sessions WHERE native_session_id = ?')
+      .get(SESSION_ID) as { directory: string };
+    expect(after.directory).toBe('/D1');
+  });
+
   it('backfills reservation identity for a pre-0003 pending move without losing it', () => {
     expect(RUNTIME_SCHEMA_VERSION).toBe(3);
     const db = databaseThrough(2);

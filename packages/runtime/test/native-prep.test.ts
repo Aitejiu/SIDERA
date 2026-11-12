@@ -2060,6 +2060,112 @@ describe('W04A native preparation', () => {
     await facadeB.dispose();
     db.close();
   });
+
+  it('converges a pre-0003 partial move through get without writing on identity mismatch', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const spawner = new FakeSpawner();
+    const server = createFakeNativeServer(root, spawner);
+    const run = harnessWithRoot(root, spawner, { server });
+    const runtimeId = await registered(run);
+    const preparation = await run.runtime.nativeSessions.prepare({
+      runtimeId,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: root,
+      settings: settings()
+    });
+    const session = await run.runtime.nativeSessions.createSession({
+      preparationId: preparation.preparationId,
+      title: 'workbench-legacy-partial-get'
+    });
+    const d0 = realpathSync(root);
+    const d1 = realpathSync(workspace(root, 'legacy-partial-d1'));
+    const store = new RuntimeStore(run.db as unknown as RuntimeDatabase);
+    store.updateSessionDirectory(session.nativeSessionId, d1);
+    store.tryReserveMove({
+      nativeSessionId: session.nativeSessionId,
+      runtimeId,
+      scopeId: SCOPE_ID,
+      fromDirectory: d0,
+      targetDirectory: d1,
+      reservationId: randomUUID(),
+      state: 'pending',
+      requestedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    });
+    const native = server.sessions.get(session.nativeSessionId)!;
+    server.sessions.set(session.nativeSessionId, {
+      ...native,
+      location: { directory: d1 },
+      metadata: { ...native.metadata, owner: 'other-owner' }
+    });
+
+    await expect(
+      run.runtime.nativeSessions.getSession({ runtimeId, sessionId: session.nativeSessionId })
+    ).rejects.toMatchObject({ reasonCode: 'session_identity_mismatch' });
+    expect(store.getPendingMove(session.nativeSessionId)).toBeDefined();
+    expect(
+      run.db.prepare('SELECT directory FROM runtime_sessions WHERE native_session_id = ?').get(session.nativeSessionId)
+    ).toEqual({ directory: d1 });
+    expect(server.moves).toBe(0);
+
+    server.sessions.set(session.nativeSessionId, { ...native, location: { directory: d1 } });
+    const confirmed = await run.runtime.nativeSessions.getSession({
+      runtimeId,
+      sessionId: session.nativeSessionId
+    });
+    expect(confirmed).toMatchObject({ directory: d1, status: 'ready' });
+    expect(store.getPendingMove(session.nativeSessionId)).toBeUndefined();
+    expect(server.moves).toBe(0);
+    await run.runtime.close();
+    run.db.close();
+  });
+
+  it('converges a pre-0003 partial move through same-target move without a second POST', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const spawner = new FakeSpawner();
+    const server = createFakeNativeServer(root, spawner);
+    const run = harnessWithRoot(root, spawner, { server });
+    const runtimeId = await registered(run);
+    const preparation = await run.runtime.nativeSessions.prepare({
+      runtimeId,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: root,
+      settings: settings()
+    });
+    const session = await run.runtime.nativeSessions.createSession({
+      preparationId: preparation.preparationId,
+      title: 'workbench-legacy-partial-move'
+    });
+    const d0 = realpathSync(root);
+    const d1 = realpathSync(workspace(root, 'legacy-partial-move-d1'));
+    const store = new RuntimeStore(run.db as unknown as RuntimeDatabase);
+    store.updateSessionDirectory(session.nativeSessionId, d1);
+    store.tryReserveMove({
+      nativeSessionId: session.nativeSessionId,
+      runtimeId,
+      scopeId: SCOPE_ID,
+      fromDirectory: d0,
+      targetDirectory: d1,
+      reservationId: randomUUID(),
+      state: 'pending',
+      requestedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    });
+    const native = server.sessions.get(session.nativeSessionId)!;
+    server.sessions.set(session.nativeSessionId, { ...native, location: { directory: d1 } });
+
+    const moved = await run.runtime.nativeSessions.moveSession(session.nativeSessionId, d1);
+    expect(moved).toMatchObject({ directory: d1, status: 'ready' });
+    expect(store.getPendingMove(session.nativeSessionId)).toBeUndefined();
+    expect(server.moves).toBe(0);
+    expect(
+      run.db.prepare('SELECT directory FROM runtime_sessions WHERE native_session_id = ?').get(session.nativeSessionId)
+    ).toEqual({ directory: d1 });
+    await run.runtime.close();
+    run.db.close();
+  });
 });
 
 function harnessWithRoot(

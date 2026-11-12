@@ -436,10 +436,13 @@ export class RuntimeStore {
           .get(nativeSessionId, reservationId);
         if (!move) throw new MoveTransitionConflict();
         const moveRecord = record(move);
-        if (
-          string(moveRecord.from_directory) !== expectedDirectory ||
-          string(moveRecord.target_directory) !== targetDirectory
-        ) {
+        const moveFrom = string(moveRecord.from_directory);
+        const moveTarget = string(moveRecord.target_directory);
+        if (moveTarget !== targetDirectory) throw new MoveTransitionConflict();
+        // A normal completion starts from the recorded source directory. An
+        // older implementation could commit the target directory and then fail
+        // to remove the pending row; that legacy state must converge too.
+        if (expectedDirectory !== moveFrom && expectedDirectory !== moveTarget) {
           throw new MoveTransitionConflict();
         }
 
@@ -450,22 +453,25 @@ export class RuntimeStore {
           throw new MoveTransitionConflict();
         }
 
-        const updated = this.#db
-          .prepare(
-            `UPDATE runtime_sessions
-             SET directory = ?, updated_at = ?
-             WHERE native_session_id = ? AND directory = ?`
-          )
-          .run(targetDirectory, now, nativeSessionId, expectedDirectory);
-        if (updated.changes !== 1) throw new MoveTransitionConflict();
+        if (expectedDirectory !== moveTarget) {
+          const updated = this.#db
+            .prepare(
+              `UPDATE runtime_sessions
+               SET directory = ?, updated_at = ?
+               WHERE native_session_id = ? AND directory = ?`
+            )
+            .run(targetDirectory, now, nativeSessionId, expectedDirectory);
+          if (updated.changes !== 1) throw new MoveTransitionConflict();
+        }
 
+        // Always bind cleanup to the reservation's real source and target.
         const cleared = this.#db
           .prepare(
             `DELETE FROM runtime_session_moves
              WHERE native_session_id = ? AND reservation_id = ? AND state = 'pending'
                AND from_directory = ? AND target_directory = ?`
           )
-          .run(nativeSessionId, reservationId, expectedDirectory, targetDirectory);
+          .run(nativeSessionId, reservationId, moveFrom, moveTarget);
         if (cleared.changes !== 1) throw new MoveTransitionConflict();
         return true;
       })();
