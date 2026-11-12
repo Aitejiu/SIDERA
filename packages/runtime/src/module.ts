@@ -102,6 +102,7 @@ export interface RuntimeModuleOptions {
   readonly moveConfirmTimeoutMs?: number;
   readonly moveConfirmIntervalMs?: number;
   readonly maxActiveExecutions?: number;
+  readonly streamReadyTimeoutMs?: number;
 }
 
 class DescriptorRegistry implements RuntimeRegistry {
@@ -317,7 +318,10 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
       ...(options.idFactory === undefined ? {} : { idFactory: options.idFactory }),
       ...(options.maxActiveExecutions === undefined
         ? {}
-        : { maxActiveExecutions: options.maxActiveExecutions })
+        : { maxActiveExecutions: options.maxActiveExecutions }),
+      ...(options.streamReadyTimeoutMs === undefined
+        ? {}
+        : { streamReadyTimeoutMs: options.streamReadyTimeoutMs })
     });
     executions = executionService;
   }

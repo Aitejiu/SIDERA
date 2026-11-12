@@ -73,6 +73,7 @@ function harness(
     readonly hooks?: FakeNativeHooks & ExecutionFakeHooks;
     readonly authorizer?: RuntimeAuthorizer;
     readonly maxActiveExecutions?: number;
+    readonly streamReadyTimeoutMs?: number;
   } = {}
 ): Harness {
   const db = database();
@@ -100,7 +101,10 @@ function harness(
     idFactory: () => `00000000-0000-4000-8000-${String(++next).padStart(12, '0')}`,
     ...(options.maxActiveExecutions === undefined
       ? {}
-      : { maxActiveExecutions: options.maxActiveExecutions })
+      : { maxActiveExecutions: options.maxActiveExecutions }),
+    ...(options.streamReadyTimeoutMs === undefined
+      ? {}
+      : { streamReadyTimeoutMs: options.streamReadyTimeoutMs })
   });
   return { root, db, spawner, server, runtime, secretReads };
 }
@@ -157,6 +161,569 @@ async function allEvents(run: Harness, executionId: string) {
 }
 
 describe('W04B persistent execution gateway', () => {
+  it('uses ascending msg_ input ids, queue delivery and verifies Inbox identity', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root);
+    const runtimeId = await registered(run);
+    const first = await start(run, runtimeId, { text: 'first ordered turn' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(first.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    const second = await start(run, runtimeId, { text: 'second ordered turn' }, {
+      nativeSessionRef: first.nativeSessionRef!
+    });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(second.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    expect(run.server.prompts).toHaveLength(2);
+    expect(run.server.prompts[0]?.body.id).toMatch(/^msg_[0-9A-Za-z]{26}$/);
+    expect(run.server.prompts[1]?.body.id).toMatch(/^msg_[0-9A-Za-z]{26}$/);
+    expect(String(run.server.prompts[1]?.body.id) > String(run.server.prompts[0]?.body.id)).toBe(true);
+    expect(run.server.prompts.every((prompt) => prompt.body.delivery === 'queue')).toBe(true);
+    expect(run.server.promptRejections).toEqual([]);
+    await run.runtime.close();
+  });
+
+  it('keeps the original input intent when the Inbox response id differs', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root, {
+      hooks: {
+        promptResponseId: () => `msg_${'Z'.repeat(26)}`
+      }
+    });
+    const runtimeId = await registered(run);
+    const receipt = await start(run, runtimeId, { text: 'identity conflict' });
+    expect(receipt.status).toBe('unknown');
+    expect(receipt.reasonCode).toBe('prompt_identity_mismatch');
+    const snapshot = await run.runtime.executions.observe(receipt.executionId!);
+    expect(snapshot.state).toBe('unknown');
+    expect(run.server.prompts).toHaveLength(1);
+    const stored = run.db
+      .prepare('SELECT native_input_id FROM runtime_executions WHERE execution_id = ?')
+      .get(receipt.executionId!) as { native_input_id: string };
+    expect(stored.native_input_id).toBe(run.server.prompts[0]?.body.id);
+    expect(stored.native_input_id).not.toBe(`msg_${'Z'.repeat(26)}`);
+    await run.runtime.close();
+  });
+
+  it('does not treat a completed tool-calls response as the turn terminal', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root, {
+      hooks: {
+        onPrompt(context) {
+          const message = context.assistantMessage({ finish: 'tool-calls' });
+          context.addMessage(message);
+          context.started();
+          context.emit({
+            type: 'session.text.started',
+            data: { assistantMessageID: message.id, ordinal: 0 }
+          });
+          context.emit({
+            type: 'session.text.ended',
+            data: { assistantMessageID: message.id, ordinal: 0, text: 'intermediate' }
+          });
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const receipt = await start(run, runtimeId, { text: 'tool calls in flight' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(receipt.executionId!);
+      return value.state === 'running' ? value : undefined;
+    });
+    const reconciled = await run.runtime.executions.reconcile(receipt.executionId!);
+    expect(reconciled.state).toBe('running');
+    expect(reconciled.reasonCode).toBe('tool_calls_in_progress');
+    const sessionId = receipt.nativeSessionRef!.sessionId;
+    run.server.emit(sessionId, {
+      type: 'session.execution.succeeded',
+      data: {},
+      durable: { aggregateID: `session:${sessionId}`, seq: 2, version: 1 }
+    });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(receipt.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    await run.runtime.close();
+  });
+
+  it('finds the original input beyond the first page and validates the latest assistant', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root, {
+      hooks: {
+        beforePrompt() {
+          return 'throw';
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const receipt = await start(run, runtimeId, { text: 'pagination input' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(receipt.executionId!);
+      return value.state === 'unknown' ? value : undefined;
+    });
+    const sessionId = receipt.nativeSessionRef!.sessionId;
+    const session = run.server.sessions.get(sessionId)!;
+    const base = Date.now() + 1;
+    for (let index = 0; index < 120; index += 1) {
+      const wrong = index === 119;
+      run.server.seedMessage(sessionId, {
+        id: `msg_paged_${index}`,
+        type: 'assistant',
+        time: { created: base + index, completed: base + index },
+        agent: session.agent,
+        model: wrong
+          ? { ...session.model, variant: 'wrong-variant' }
+          : session.model,
+        content: [{ type: 'text', text: `page ${index}` }],
+        finish: 'stop'
+      });
+    }
+    session.time = { created: session.time?.created ?? 1, updated: Date.now(), idle: Date.now() };
+    const reconciled = await run.runtime.executions.reconcile(receipt.executionId!);
+    expect(reconciled.state).toBe('failed');
+    expect(reconciled.reasonCode).toBe('route_mismatch');
+    expect(run.server.prompts).toHaveLength(1);
+    await run.runtime.close();
+  });
+
+  it('uses the verified idle interrupted outcome instead of a tool-calls response', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root, {
+      hooks: {
+        beforePrompt() {
+          return 'throw';
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const receipt = await start(run, runtimeId, { text: 'interrupted later' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(receipt.executionId!);
+      return value.state === 'unknown' ? value : undefined;
+    });
+    const sessionId = receipt.nativeSessionRef!.sessionId;
+    const session = run.server.sessions.get(sessionId)!;
+    run.server.seedMessage(sessionId, {
+      id: 'msg_tool_calls_interrupted',
+      type: 'assistant',
+      time: { created: Date.now() + 1, completed: Date.now() + 1 },
+      agent: session.agent,
+      model: session.model,
+      content: [{ type: 'tool', id: 'tc_interrupted' }],
+      finish: 'tool-calls'
+    });
+    session.time = { created: session.time?.created ?? 1, updated: Date.now(), idle: Date.now() };
+    session.outcome = 'interrupted';
+    const reconciled = await run.runtime.executions.reconcile(receipt.executionId!);
+    expect(reconciled.state).toBe('interrupted');
+    expect(reconciled.reasonCode).toBe('reconciled_interrupted');
+    await run.runtime.close();
+  });
+
+  it('rejects a later assistant route deviation without a second prompt', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root, {
+      hooks: {
+        onPrompt(context) {
+          const first = context.assistantMessage();
+          context.addMessage(first);
+          context.started();
+          context.emit({
+            type: 'session.text.started',
+            data: { assistantMessageID: first.id, ordinal: 0 }
+          });
+          const second = context.assistantMessage({
+            id: 'msg_wrong_second',
+            model: { ...context.session.model, variant: 'wrong-variant' }
+          });
+          context.addMessage(second);
+          context.emit({
+            type: 'session.text.started',
+            data: { assistantMessageID: second.id, ordinal: 0 }
+          });
+          context.complete('succeeded');
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const receipt = await start(run, runtimeId, { text: 'route deviation' });
+    const snapshot = await waitFor(async () => {
+      const value = await run.runtime.executions.observe(receipt.executionId!);
+      return value.state === 'failed' ? value : undefined;
+    });
+    expect(snapshot.reasonCode).toBe('route_mismatch');
+    expect(run.server.prompts).toHaveLength(1);
+    await run.runtime.close();
+  });
+
+  it('rejects a wrong variant in reconcile after a matching assistant', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root, {
+      hooks: {
+        beforePrompt() {
+          return 'throw';
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const receipt = await start(run, runtimeId, { text: 'reconcile routes' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(receipt.executionId!);
+      return value.state === 'unknown' ? value : undefined;
+    });
+    const sessionId = receipt.nativeSessionRef!.sessionId;
+    const session = run.server.sessions.get(sessionId)!;
+    run.server.seedMessage(sessionId, {
+      id: 'msg_route_ok',
+      type: 'assistant',
+      time: { created: Date.now() + 1, completed: Date.now() + 1 },
+      agent: session.agent,
+      model: session.model,
+      content: [{ type: 'text', text: 'ok' }],
+      finish: 'stop'
+    });
+    run.server.seedMessage(sessionId, {
+      id: 'msg_route_bad',
+      type: 'assistant',
+      time: { created: Date.now() + 2, completed: Date.now() + 2 },
+      agent: session.agent,
+      model: { ...session.model, variant: 'wrong-variant' },
+      content: [{ type: 'text', text: 'bad' }],
+      finish: 'stop'
+    });
+    session.time = { created: session.time?.created ?? 1, updated: Date.now(), idle: Date.now() };
+    const reconciled = await run.runtime.executions.reconcile(receipt.executionId!);
+    expect(reconciled.state).toBe('failed');
+    expect(reconciled.reasonCode).toBe('route_mismatch');
+    await run.runtime.close();
+  });
+
+  it('rejects a first assistant with the wrong provider or model before any success', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root, {
+      hooks: {
+        onPrompt(context) {
+          const message = context.assistantMessage({
+            model: {
+              ...context.session.model,
+              id: 'not-the-requested-model'
+            }
+          });
+          context.addMessage(message);
+          context.started();
+          context.emit({
+            type: 'session.text.started',
+            data: { assistantMessageID: message.id, ordinal: 0 }
+          });
+          context.complete('succeeded');
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const receipt = await start(run, runtimeId, { text: 'wrong first route' });
+    const snapshot = await waitFor(async () => {
+      const value = await run.runtime.executions.observe(receipt.executionId!);
+      return value.state === 'failed' ? value : undefined;
+    });
+    expect(snapshot.reasonCode).toBe('route_mismatch');
+    expect(snapshot.reportedModel).toBeUndefined();
+    expect(run.server.prompts).toHaveLength(1);
+    await run.runtime.close();
+  });
+
+  it('treats a verified idle failed outcome as failed even with a tool-calls response', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root, {
+      hooks: {
+        beforePrompt() {
+          return 'throw';
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const receipt = await start(run, runtimeId, { text: 'failed later' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(receipt.executionId!);
+      return value.state === 'unknown' ? value : undefined;
+    });
+    const sessionId = receipt.nativeSessionRef!.sessionId;
+    const session = run.server.sessions.get(sessionId)!;
+    run.server.seedMessage(sessionId, {
+      id: 'msg_tool_calls_failed',
+      type: 'assistant',
+      time: { created: Date.now() + 1, completed: Date.now() + 1 },
+      agent: session.agent,
+      model: session.model,
+      content: [{ type: 'tool', id: 'tc_failed' }],
+      finish: 'tool-calls'
+    });
+    session.time = { created: session.time?.created ?? 1, updated: Date.now(), idle: Date.now() };
+    session.outcome = 'failed';
+    const reconciled = await run.runtime.executions.reconcile(receipt.executionId!);
+    expect(reconciled.state).toBe('failed');
+    expect(reconciled.reasonCode).toBe('reconciled_failed');
+    await run.runtime.close();
+  });
+
+
+  it('projects nested tool and approval secrets while preserving safe identity and status', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root, {
+      hooks: {
+        onPrompt(context) {
+          const message = context.assistantMessage();
+          context.addMessage(message);
+          context.started();
+          context.emit({
+            type: 'session.tool.called',
+            data: {
+              assistantMessageID: message.id,
+              id: 'tc_redaction_1',
+              input: {
+                apiKey: 'sk-test-SENTINEL123456',
+                nested: { authorization: 'Bearer SENTINEL_TOKEN' },
+                safe: 'visible'
+              },
+              executed: true
+            }
+          });
+          context.emit({
+            type: 'session.tool.progress',
+            data: {
+              assistantMessageID: message.id,
+              id: 'tc_redaction_1',
+              metadata: { password: 'SENTINEL_PASSWORD', safe: 'visible' }
+            }
+          });
+          context.emit({
+            type: 'session.tool.success',
+            data: {
+              assistantMessageID: message.id,
+              id: 'tc_redaction_1',
+              content: [{ type: 'text', text: 'token=SENTINEL_TOKEN' }],
+              metadata: { headers: { authorization: 'Bearer SENTINEL_TOKEN' } }
+            }
+          });
+          const permission = {
+            id: 'perm_redaction_1',
+            sessionID: context.session.id,
+            action: 'file.write',
+            resources: ['notes.txt', 'token=SENTINEL_TOKEN'],
+            message: 'password=SENTINEL_PASSWORD'
+          };
+          context.addPermission(permission);
+          context.emit({ type: 'permission.asked', data: permission });
+          context.complete('succeeded');
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const receipt = await start(run, runtimeId, { text: 'redaction test' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(receipt.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    const events = await allEvents(run, receipt.executionId!);
+    const serialized = JSON.stringify(events);
+    for (const sentinel of [
+      'sk-test-SENTINEL123456',
+      'SENTINEL_TOKEN',
+      'SENTINEL_PASSWORD'
+    ]) {
+      expect(serialized).not.toContain(sentinel);
+    }
+    expect(serialized).toContain('tc_redaction_1');
+    expect(serialized).toContain('"ok":true');
+    expect(serialized).toContain('visible');
+    expect(serialized).toContain('perm_redaction_1');
+    const stored = run.db
+      .prepare('SELECT data_json FROM runtime_execution_events WHERE execution_id = ?')
+      .all(receipt.executionId!) as Array<{ data_json: string }>;
+    for (const row of stored) {
+      for (const sentinel of [
+        'sk-test-SENTINEL123456',
+        'SENTINEL_TOKEN',
+        'SENTINEL_PASSWORD'
+      ]) {
+        expect(row.data_json).not.toContain(sentinel);
+      }
+    }
+    await run.runtime.close();
+  });
+
+  it('does not prompt until a parsed server.connected event arrives', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root, {
+      streamReadyTimeoutMs: 50,
+      hooks: { suppressConnected: true }
+    });
+    const runtimeId = await registered(run);
+    const receipt = await start(run, runtimeId, { text: 'no connected' });
+    expect(receipt.status).toBe('unknown');
+    expect(receipt.reasonCode).toBe('event_stream_not_ready');
+    expect(run.server.prompts).toHaveLength(0);
+    const snapshot = await run.runtime.executions.observe(receipt.executionId!);
+    expect(snapshot.state).toBe('unknown');
+    expect(snapshot.reasonCode).toBe('event_stream_not_ready');
+    await run.runtime.close();
+  });
+
+  it('ignores a same-millisecond old terminal and keeps the current turn event', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root, {
+      hooks: {
+        onPrompt(context) {
+          context.emit({
+            type: 'session.execution.succeeded',
+            created: Date.now(),
+            data: {},
+            durable: {
+              aggregateID: `session:${context.session.id}`,
+              seq: 1,
+              version: 1
+            }
+          });
+          context.started();
+          context.emit({
+            id: 'evt_current_delta',
+            type: 'session.text.delta',
+            data: { assistantMessageID: 'msg_current', ordinal: 0, delta: 'current' }
+          });
+          context.complete('succeeded');
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const receipt = await start(run, runtimeId, { text: 'old terminal' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(receipt.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    const events = await allEvents(run, receipt.executionId!);
+    expect(events.filter((event) => event.kind === 'terminal')).toHaveLength(1);
+    expect(events.some((event) => event.data.delta === 'current')).toBe(true);
+    await run.runtime.close();
+  });
+
+  it('rejects terminal events without the current session identity or durable boundary', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root, {
+      hooks: {
+        onPrompt(context) {
+          context.started();
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const receipt = await start(run, runtimeId, { text: 'foreign terminal' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(receipt.executionId!);
+      return value.state === 'running' ? value : undefined;
+    });
+    run.server.emitRaw({
+      type: 'session.execution.succeeded',
+      data: {},
+      durable: { aggregateID: `session:${receipt.nativeSessionRef!.sessionId}`, seq: 2, version: 1 }
+    });
+    run.server.emit('another-session', {
+      type: 'session.execution.succeeded',
+      data: {},
+      durable: { aggregateID: 'session:another', seq: 2, version: 1 }
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect((await run.runtime.executions.observe(receipt.executionId!)).state).toBe('running');
+    run.server.emit(receipt.nativeSessionRef!.sessionId, {
+      type: 'session.execution.succeeded',
+      data: {},
+      durable: {
+        aggregateID: `session:${receipt.nativeSessionRef!.sessionId}`,
+        seq: 2,
+        version: 1
+      }
+    });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(receipt.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    await run.runtime.close();
+  });
+
+  it('keeps start pending until Inbox acceptance and only starts running on native started', async () => {
+    let releasePrompt: (() => void) | undefined;
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root, {
+      hooks: {
+        beforePrompt(session, body) {
+          return new Promise((resolve) => {
+            releasePrompt = () =>
+              resolve(
+                Response.json({
+                  data: {
+                    id: body.id,
+                    sessionID: session.id,
+                    time: { created: Date.now() },
+                    type: 'user',
+                    payload: { text: body.text },
+                    delivery: 'queue'
+                  }
+                })
+              );
+          });
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const operation = operationId();
+    const starting = run.runtime.executions.start({
+      operationId: operation,
+      runtimeId,
+      workspaceDirectory: root,
+      input: { text: 'accepted then started' },
+      settings: settings()
+    });
+    await waitFor(async () => (run.server.prompts.length === 1 ? true : undefined));
+    const pending = await run.runtime.executions.getOperation(operation);
+    expect(pending.status).toBe('unknown');
+    const executionId = pending.executionId!;
+    releasePrompt?.();
+    const receipt = await starting;
+    expect(receipt.status).toBe('accepted');
+    const waiting = await run.runtime.executions.observe(executionId);
+    expect(waiting.state).toBe('waiting');
+    expect(waiting.reasonCode).toBe('native_inbox_accepted');
+    run.server.emit(receipt.nativeSessionRef!.sessionId, {
+      type: 'session.execution.started',
+      data: {},
+      durable: {
+        aggregateID: `session:${receipt.nativeSessionRef!.sessionId}`,
+        seq: 1,
+        version: 1
+      }
+    });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(executionId);
+      return value.state === 'running' ? value : undefined;
+    });
+    await run.runtime.close();
+  });
+
   it('persists the operation, native input and events, then reports the real model', async () => {
     const root = temporaryDirectory();
     temporaryDirectories.push(root);
@@ -291,12 +858,15 @@ describe('W04B persistent execution gateway', () => {
     });
     const runtimeId = await registered(run);
     const receipt = await start(run, runtimeId, { text: 'lost response' });
+    expect(receipt.status).toBe('unknown');
+    expect(receipt.nativeSessionRef).toBeDefined();
     const unknown = await waitFor(async () => {
       const value = await run.runtime.executions.observe(receipt.executionId!);
       return value.state === 'unknown' ? value : undefined;
     });
     expect(unknown.reasonCode).toBe('prompt_dispatch_unknown');
     expect(run.server.prompts).toHaveLength(1);
+    expect(await run.runtime.executions.getOperation(receipt.operationId)).toEqual(receipt);
 
     const sessionId = receipt.nativeSessionRef!.sessionId;
     const session = run.server.sessions.get(sessionId)!;
@@ -309,6 +879,7 @@ describe('W04B persistent execution gateway', () => {
       content: [{ type: 'text', text: 'observed later' }],
       finish: 'stop'
     });
+    session.time = { created: session.time?.created ?? 1, updated: Date.now(), idle: Date.now() };
     const reconciled = await run.runtime.executions.reconcile(receipt.executionId!);
     expect(reconciled.state).toBe('succeeded');
     expect(reconciled.reportedModel).toEqual(MODEL);
@@ -564,15 +1135,26 @@ describe('W04B persistent execution gateway', () => {
       }
     });
     const runtimeId = await registered(run);
-    const starting = start(run, runtimeId, { text: 'stop race' });
+    const operation = operationId();
+    const starting = run.runtime.executions.start({
+      operationId: operation,
+      runtimeId,
+      workspaceDirectory: root,
+      input: { text: 'stop race' },
+      settings: settings()
+    });
     await waitFor(async () => (run.server.prompts.length === 1 ? true : undefined));
-    const receipt = await starting;
-    const stop = await run.runtime.executions.interrupt(receipt.executionId!, operationId());
+    const pending = await run.runtime.executions.getOperation(operation);
+    expect(pending.status).toBe('unknown');
+    const executionId = pending.executionId!;
+    const stop = await run.runtime.executions.interrupt(executionId, operationId());
     expect(stop.status).toBe('accepted');
     expect(stop.reasonCode).toBe('interrupt_pending_dispatch');
     releasePrompt?.();
+    const receipt = await starting;
+    expect(receipt.status).toBe('accepted');
     const snapshot = await waitFor(async () => {
-      const value = await run.runtime.executions.observe(receipt.executionId!);
+      const value = await run.runtime.executions.observe(executionId);
       return value.state === 'interrupted' ? value : undefined;
     });
     expect(snapshot.reasonCode).toBe('native_interrupted');

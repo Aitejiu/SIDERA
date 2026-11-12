@@ -837,6 +837,24 @@ export class RuntimeStore {
     })();
   }
 
+  latestDurableEvent(
+    executionId: string
+  ): { readonly aggregateId: string; readonly seq: number } | undefined {
+    const row = this.#db
+      .prepare(
+        `SELECT durable_aggregate_id, durable_seq FROM runtime_execution_events
+         WHERE execution_id = ? AND durable_aggregate_id IS NOT NULL AND durable_seq IS NOT NULL
+         ORDER BY sequence DESC LIMIT 1`
+      )
+      .get(executionId);
+    if (!row) return undefined;
+    const value = record(row);
+    return {
+      aggregateId: string(value.durable_aggregate_id),
+      seq: number(value.durable_seq)
+    };
+  }
+
   listExecutionEvents(
     executionId: string,
     afterSequence: number,

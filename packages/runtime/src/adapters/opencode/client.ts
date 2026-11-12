@@ -12,6 +12,7 @@ import {
   parseMessageEnvelope,
   parseMessagesEnvelope,
   parseModelList,
+  parseMessagesPageEnvelope,
   parsePermissionEnvelope,
   parsePermissionList,
   parseSessionEnvelope,
@@ -313,12 +314,30 @@ export class OpenCodeHttpClient {
 
   async promptSession(
     sessionId: string,
-    input: { readonly id?: string; readonly text: string }
+    input: { readonly id?: string; readonly text: string; readonly delivery?: 'queue' | 'steer' }
   ): Promise<{ readonly id: string; readonly sessionID: string }> {
     return parseInboxUserEnvelope(
       await this.#json('POST', `/api/session/${encodeURIComponent(sessionId)}/prompt`, {
         ...(input.id === undefined ? {} : { id: input.id }),
-        text: input.text
+        text: input.text,
+        ...(input.delivery === undefined ? {} : { delivery: input.delivery })
+      })
+    );
+  }
+
+  async listMessagesPage(
+    sessionId: string,
+    options: {
+      readonly order?: 'asc' | 'desc';
+      readonly limit?: number;
+      readonly cursor?: string;
+    } = {}
+  ): Promise<{ readonly messages: readonly NativeSessionMessage[]; readonly cursor: { readonly previous?: string | null; readonly next?: string | null } }> {
+    return parseMessagesPageEnvelope(
+      await this.#json('GET', `/api/session/${encodeURIComponent(sessionId)}/message`, undefined, {
+        order: options.cursor === undefined ? options.order : undefined,
+        limit: options.limit === undefined ? undefined : String(options.limit),
+        cursor: options.cursor
       })
     );
   }
@@ -381,6 +400,7 @@ export class OpenCodeHttpClient {
     readonly types?: readonly string[];
     readonly signal?: AbortSignal;
     readonly onOpen?: () => void;
+    readonly onConnected?: () => void;
   } = {}): AsyncGenerator<NativeEvent> {
     const url = this.#url('/api/event');
     for (const type of options.types ?? []) url.searchParams.append('types', type);
@@ -405,13 +425,19 @@ export class OpenCodeHttpClient {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     const sse = new SseDecoder();
+    let connected = false;
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
         for (const frame of sse.push(decoder.decode(value, { stream: true }))) {
           try {
-            yield parseEventFrame(frame);
+            const event = parseEventFrame(frame);
+            if (!connected && event.type === 'server.connected') {
+              connected = true;
+              options.onConnected?.();
+            }
+            yield event;
           } catch (error) {
             if (error instanceof OpenCodeProtocolError) continue;
             throw error;

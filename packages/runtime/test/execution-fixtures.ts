@@ -8,8 +8,9 @@ import {
 
 export interface PromptContext {
   readonly session: Record<string, any>;
-  readonly body: { readonly id?: string; readonly text: string };
+  readonly body: { readonly id?: string; readonly text: string; readonly delivery?: string };
   readonly emit: (event: Omit<NativeEvent, 'created'> & { created?: number }) => void;
+  readonly started: () => void;
   readonly addMessage: (message: Record<string, any>) => void;
   readonly addPermission: (permission: Record<string, any>) => void;
   readonly assistantMessage: (overrides?: Record<string, any>) => Record<string, any>;
@@ -32,8 +33,12 @@ export interface ExecutionFakeHooks {
   /** Return a Response to override prompt dispatch, or 'throw' for a lost response. */
   readonly beforePrompt?: (
     session: Record<string, any>,
-    body: { readonly id?: string; readonly text: string }
+    body: { readonly id?: string; readonly text: string; readonly delivery?: string }
   ) => Response | Promise<Response> | 'throw' | undefined;
+  /** Simulate an Inbox response that does not echo the requested input/session. */
+  readonly promptResponseId?: (inputId: string) => string;
+  /** Keep headers open but do not emit server.connected. */
+  readonly suppressConnected?: boolean;
 }
 
 interface Subscriber {
@@ -44,6 +49,7 @@ interface Subscriber {
 export interface ExecutionFake {
   readonly fetchImpl: (input: string | URL, init?: RequestInit) => Promise<Response>;
   readonly prompts: Array<{ readonly sessionID: string; readonly body: Record<string, any> }>;
+  readonly promptRejections: string[];
   readonly replies: Array<{ readonly sessionID: string; readonly requestId: string; readonly body: Record<string, any> }>;
   readonly messages: Map<string, Record<string, any>[]>;
   readonly permissions: Map<string, Record<string, any>[]>;
@@ -52,13 +58,17 @@ export interface ExecutionFake {
   seedMessage(sessionID: string, message: Record<string, any>): void;
   seedPermission(sessionID: string, permission: Record<string, any>): void;
   emit(sessionID: string, event: Omit<NativeEvent, 'created'> & { created?: number }): void;
+  emitRaw(event: Record<string, unknown>): void;
   closeSubscribers(): void;
 }
 
+const MESSAGE_ID = /^msg_[0-9A-Za-z]{26}$/;
+
 /**
- * Execution-specific fake on top of the W04A native fixture. It models the
- * persisted inbox, message list, pending permissions, SSE fan-out and the
- * session route/metadata mutation endpoints. No model is called.
+ * Execution-specific fake on top of the W04A native fixture. It validates the
+ * installed message schema/queue delivery, models paginated messages, pending
+ * permissions, durable execution events and SSE server.connected. No model is
+ * called.
  */
 export function createExecutionFake(
   base: FakeNativeServer,
@@ -69,7 +79,10 @@ export function createExecutionFake(
   const messages = new Map<string, Record<string, any>[]>();
   const permissions = new Map<string, Record<string, any>[]>();
   const prompts: Array<{ sessionID: string; body: Record<string, any> }> = [];
+  const promptRejections: string[] = [];
   const replies: Array<{ sessionID: string; requestId: string; body: Record<string, any> }> = [];
+  const durableSeq = new Map<string, number>();
+  const lastMessageId = new Map<string, string>();
   let emitted = 0;
 
   const delegate = base.fetchImpl.bind(base);
@@ -80,6 +93,18 @@ export function createExecutionFake(
     map.set(sessionID, created);
     return created;
   };
+
+  const nextSeq = (sessionID: string): number => {
+    const next = (durableSeq.get(sessionID) ?? 0) + 1;
+    durableSeq.set(sessionID, next);
+    return next;
+  };
+
+  const durable = (sessionID: string) => ({
+    aggregateID: `session:${sessionID}`,
+    seq: nextSeq(sessionID),
+    version: 1
+  });
 
   const emit = (
     sessionID: string,
@@ -93,6 +118,40 @@ export function createExecutionFake(
     });
     for (const subscriber of subscribers) {
       subscriber.enqueue(`data: ${payload}\n\n`);
+    }
+  };
+
+  const emitStarted = (sessionID: string): void => {
+    emit(sessionID, {
+      type: 'session.execution.started',
+      data: {},
+      durable: durable(sessionID)
+    });
+  };
+
+  const emitTerminal = (
+    sessionID: string,
+    outcome: 'succeeded' | 'failed' | 'interrupted'
+  ): void => {
+    emit(sessionID, {
+      type: `session.execution.${outcome}`,
+      data: outcome === 'failed' ? { error: { message: 'fixture failure' } } : {},
+      durable: durable(sessionID)
+    });
+  };
+
+  const complete = (
+    sessionID: string,
+    outcome: 'succeeded' | 'failed' | 'interrupted' = 'succeeded',
+    emitStart = true
+  ): void => {
+    if (emitStart) emitStarted(sessionID);
+    emitTerminal(sessionID, outcome);
+    emit(sessionID, { type: 'session.idle', data: {} });
+    const session = base.sessions.get(sessionID);
+    if (session) {
+      const created = session.time?.created ?? Date.now();
+      session.time = { created, updated: Date.now(), idle: Date.now() };
     }
   };
 
@@ -112,18 +171,7 @@ export function createExecutionFake(
     ...overrides
   });
 
-  const complete = (
-    sessionID: string,
-    outcome: 'succeeded' | 'failed' | 'interrupted' = 'succeeded'
-  ): void => {
-    emit(sessionID, {
-      type: `session.execution.${outcome}`,
-      data: outcome === 'failed' ? { error: { message: 'fixture failure' } } : {}
-    });
-    emit(sessionID, { type: 'session.idle', data: {} });
-  };
-
-  const handleEventStream = (_url: URL): Response => {
+  const handleEventStream = (): Response => {
     let active: Subscriber | undefined;
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -152,6 +200,16 @@ export function createExecutionFake(
         };
         active = subscriber;
         subscribers.add(subscriber);
+        if (hooks.suppressConnected !== true) {
+          subscriber.enqueue(
+            `data: ${JSON.stringify({
+              id: 'evt_connected',
+              type: 'server.connected',
+              created: Date.now(),
+              data: {}
+            })}\n\n`
+          );
+        }
       },
       cancel() {
         if (active !== undefined) {
@@ -175,48 +233,75 @@ export function createExecutionFake(
     const session = sessionID === '' ? undefined : sessionFor(sessionID);
 
     if (method === 'GET' && url.pathname === '/api/event') {
-      return handleEventStream(url);
+      return handleEventStream();
     }
 
     if (isSessionPath && parts[3] === 'prompt' && method === 'POST') {
       if (!session) return notFound();
-      const body = JSON.parse(String(init.body ?? '{}')) as { id?: string; text: string };
-      const inputId = body.id ?? `msg_user_${Math.random().toString(36).slice(2, 10)}`;
+      const body = JSON.parse(String(init.body ?? '{}')) as {
+        id?: string;
+        text?: string;
+        delivery?: string;
+      };
+      if (typeof body.id !== 'string' || !MESSAGE_ID.test(body.id)) {
+        promptRejections.push(`invalid_message_id:${String(body.id)}`);
+        return invalidRequest('message id must be msg_ + 26 native characters');
+      }
+      if (lastMessageId.has(sessionID) && body.id <= lastMessageId.get(sessionID)!) {
+        promptRejections.push(`non_ascending:${body.id}`);
+        return invalidRequest('message id must be ascending');
+      }
+      if (body.delivery !== 'queue') {
+        promptRejections.push(`delivery:${String(body.delivery)}`);
+        return invalidRequest("delivery must be 'queue'");
+      }
+      if (typeof body.text !== 'string' || body.text.trim() === '') {
+        promptRejections.push('text');
+        return invalidRequest('text is required');
+      }
+      lastMessageId.set(sessionID, body.id);
       const now = Date.now();
       const userMessage = {
-        id: inputId,
+        id: body.id,
         sessionID,
         time: { created: now },
         type: 'user',
         payload: { text: body.text },
         delivery: 'queue'
       };
-      prompts.push({ sessionID, body: { id: inputId, text: body.text } });
+      prompts.push({ sessionID, body: { ...body } });
+      list(messages, sessionID).push(userMessage);
+      session.time = { created: session.time?.created ?? now, updated: now, busy: now };
       const override = await hooks.beforePrompt?.(session, body);
       if (override === 'throw') {
-        list(messages, sessionID).push(userMessage);
         return Promise.reject(new TypeError('fixture lost prompt response'));
       }
       if (override !== undefined) return override;
-      list(messages, sessionID).push(userMessage);
+      let startedEmitted = false;
       const context: PromptContext = {
         session,
-        body,
+        body: { ...body, id: body.id, text: body.text },
         emit: (event) => emit(sessionID, event),
+        started: () => {
+          if (startedEmitted) return;
+          startedEmitted = true;
+          emitStarted(sessionID);
+        },
         addMessage: (message) => list(messages, sessionID).push(message),
         addPermission: (permission) => list(permissions, sessionID).push(permission),
         assistantMessage: (overrides = {}) => assistantMessage(session, overrides),
-        complete: (outcome = 'succeeded') => complete(sessionID, outcome)
+        complete: (outcome = 'succeeded') => {
+          const emitStart = !startedEmitted;
+          startedEmitted = true;
+          complete(sessionID, outcome, emitStart);
+        }
       };
       if (hooks.onPrompt) {
         hooks.onPrompt(context);
       } else {
         const message = context.assistantMessage();
         context.addMessage(message);
-        context.emit({
-          type: 'session.execution.started',
-          data: {}
-        });
+        context.started();
         context.emit({
           type: 'session.text.started',
           data: { assistantMessageID: message.id, ordinal: 0 }
@@ -235,11 +320,9 @@ export function createExecutionFake(
         });
         context.complete('succeeded');
       }
+      const responseId = hooks.promptResponseId?.(body.id) ?? body.id;
       return Response.json({
-        data: {
-          ...userMessage,
-          payload: { text: body.text }
-        }
+        data: { ...userMessage, id: responseId, payload: { text: body.text } }
       });
     }
 
@@ -247,12 +330,30 @@ export function createExecutionFake(
       if (!session) return notFound();
       const all = list(messages, sessionID);
       if (parts[4] === undefined) {
-        const order = url.searchParams.get('order') ?? 'asc';
+        const order = url.searchParams.get('order') === 'desc' ? 'desc' : 'asc';
+        const limitRaw = Number(url.searchParams.get('limit') ?? '100');
+        const limit = Number.isInteger(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 500) : 100;
+        const cursor = url.searchParams.get('cursor') ?? '';
+        const [offsetPart, cursorOrder] = cursor.startsWith('offset:')
+          ? cursor.slice(7).split(':')
+          : ['0', undefined];
+        const effectiveOrder = cursorOrder === 'desc' || cursorOrder === 'asc'
+          ? cursorOrder
+          : order;
+        const offset = Number(offsetPart);
         const sorted = [...all].sort((left, right) => {
           const delta = (left.time?.created ?? 0) - (right.time?.created ?? 0);
-          return order === 'desc' ? -delta : delta;
+          return effectiveOrder === 'desc' ? -delta : delta;
         });
-        return Response.json({ data: sorted });
+        const start = Number.isInteger(offset) && offset >= 0 ? offset : 0;
+        const page = sorted.slice(start, start + limit);
+        const next =
+          start + page.length < sorted.length
+            ? `offset:${start + page.length}:${effectiveOrder}`
+            : null;
+        const previous =
+          start > 0 ? `offset:${Math.max(0, start - limit)}:${effectiveOrder}` : null;
+        return Response.json({ data: page, cursor: { previous, next } });
       }
       const message = all.find((item) => item.id === decodeURIComponent(parts[4]!));
       return message ? Response.json({ data: message }) : notFound();
@@ -283,7 +384,7 @@ export function createExecutionFake(
       all.splice(index, 1);
       emit(sessionID, {
         type: 'permission.replied',
-        data: { id: requestId, decision: body.decision }
+        data: { requestID: requestId, reply: body.decision }
       });
       hooks.onPermissionReply?.({
         session,
@@ -303,8 +404,11 @@ export function createExecutionFake(
             emit: (event) => emit(sessionID, event)
           }) ?? true)
         : (() => {
-            emit(sessionID, { type: 'session.execution.interrupted', data: { reason: 'user' } });
+            emitStarted(sessionID);
+            emitTerminal(sessionID, 'interrupted');
             emit(sessionID, { type: 'session.idle', data: {} });
+            const now = Date.now();
+            session.time = { created: session.time?.created ?? now, updated: now, idle: now };
             return true;
           })();
       return Response.json({ interrupted });
@@ -334,6 +438,7 @@ export function createExecutionFake(
   return {
     fetchImpl,
     prompts,
+    promptRejections,
     replies,
     messages,
     permissions,
@@ -350,6 +455,11 @@ export function createExecutionFake(
       list(permissions, sessionID).push(permission);
     },
     emit,
+    emitRaw(event) {
+      emitted += 1;
+      const payload = JSON.stringify({ created: Date.now(), ...event });
+      for (const subscriber of subscribers) subscriber.enqueue(`data: ${payload}\n\n`);
+    },
     closeSubscribers() {
       for (const subscriber of [...subscribers]) subscriber.close();
     }
@@ -358,6 +468,10 @@ export function createExecutionFake(
 
 function notFound(): Response {
   return Response.json({ _tag: 'NotFound', message: 'not found' }, { status: 404 });
+}
+
+function invalidRequest(message: string): Response {
+  return Response.json({ _tag: 'InvalidRequest', message }, { status: 400 });
 }
 
 export function createExecutionNativeServer(

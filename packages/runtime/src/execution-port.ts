@@ -1,6 +1,7 @@
 import type { ModelSelection } from './contracts.js';
 import type {
   NativeEvent,
+  NativeMessagesPage,
   NativePermissionRequest,
   NativeSessionInfo,
   NativeSessionMessage
@@ -17,10 +18,16 @@ export interface NativeExecutionPort {
   readonly scopeId: string;
   readSession(): Promise<NativeSessionInfo>;
   listMessages(order?: 'asc' | 'desc'): Promise<readonly NativeSessionMessage[]>;
+  listMessagesPage(options?: {
+    readonly order?: 'asc' | 'desc';
+    readonly limit?: number;
+    readonly cursor?: string;
+  }): Promise<NativeMessagesPage>;
   getMessage(messageId: string): Promise<NativeSessionMessage>;
   prompt(input: {
     readonly messageId: string;
     readonly text: string;
+    readonly delivery?: 'queue' | 'steer';
   }): Promise<{ readonly id: string; readonly sessionID: string }>;
   listPermissionRequests(): Promise<readonly NativePermissionRequest[]>;
   replyPermission(
@@ -31,6 +38,7 @@ export interface NativeExecutionPort {
   subscribe(options?: {
     readonly signal?: AbortSignal;
     readonly onOpen?: () => void;
+    readonly onConnected?: () => void;
   }): AsyncGenerator<NativeEvent>;
   interrupt(): Promise<{ readonly interrupted: boolean }>;
   /**

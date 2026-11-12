@@ -29,13 +29,15 @@ All native operations are authorized by the injected `RuntimeAuthorizer`. The bu
 
 `start` first authorizes `execution.start`, validates the UUIDs, workspace, text, scope, and explicit model, and computes a canonical request hash. One SQLite transaction then checks the operation and active capacity and inserts the operation plus execution rows. The transaction does not span an `await`.
 
+The native input id is generated as `msg_` plus the ascending native-compatible form; owned Session ids keep the descending form. The prompt explicitly uses `delivery: 'queue'`.
+
 - Same `operationId` and same request hash: the original receipt is returned. Native preparation is not repeated and the prompt is not re-sent, even if the credential or role later changed.
 - Same `operationId` and a different request: `rejected` with `operation_conflict`; nothing is overwritten.
 - Active execution already owns the same native Session: `busy` with `session_busy`; no native input is accepted.
 - Installation-wide concurrency is full: `busy` with `runtime_capacity`. The default ceiling is 4 and is configurable through `maxActiveExecutions`.
 - Runtime never keeps a queue. A busy caller decides whether/when to retry.
 
-`ExecutionStartReceipt.status` is `accepted`, `busy`, `rejected`, or `unknown`. `accepted` includes an `executionId`; a Session may also be present. `unknown` is used when a native operation may have happened but its outcome is not yet verified; it always carries the owned `nativeSessionRef` when one exists. Receipts are persisted before the prompt is dispatched.
+`ExecutionStartReceipt.status` is `accepted`, `busy`, `rejected`, or `unknown`. A local claim and native input intent are persisted before dispatch, but `accepted` is written only after the Native Inbox response exactly echoes the original input and Session ids. A response with a different id is `unknown` / `prompt_identity_mismatch`; the original intent is never silently replaced. `start` waits for that Inbox acceptance point. `unknown` is used when a native operation may have happened but its outcome is not yet verified; it carries the owned `nativeSessionRef` when one exists.
 
 ### Session identity and rebinding
 
@@ -49,16 +51,20 @@ Only one active execution may own a Session. `moveSession` also requires the Ses
 
 Events are persisted per execution with positive, gap-free sequence numbers. A native event id is unique per execution, and a durable aggregate/sequence pair is also unique; duplicate or replayed frames are ignored. Events older than the dispatch baseline are ignored so a delayed terminal from a previous turn cannot complete the new one. The baseline is the last owned message and the wall clock recorded before dispatch.
 
-Public kinds are `status`, `reply.delta`, `reasoning.delta`, `tool.start`, `tool.update`, `tool.result`, `approval`, `usage`, `terminal`, and `unknown`. Event `data` contains only the fields needed by the public mapping; raw native responses and secret material are not included. `nextSequence` is the last returned sequence; `hasMore` reports truncation. The page limit defaults to 100 and is capped at 500.
+Public kinds are `status`, `reply.delta`, `reasoning.delta`, `tool.start`, `tool.update`, `tool.result`, `approval`, `usage`, `terminal`, and `unknown`. Event `data` contains only the fields needed by the public mapping; raw native responses and secret material are not included. Tool/approval/error fields pass through the runtime projection: recursive sensitive keys and values are redacted, depth/node counts and text/JSON size are bounded, and truncation/omission is explicit. Real tool ids, names, status and safe text are retained. The projection semantics are reused from SIDERA's verified public tool-trace rules (recursive redaction, bounded preview, no raw provider payload), with no Python business class copied. `nextSequence` is the last returned sequence; `hasMore` reports truncation. The page limit defaults to 100 and is capped at 500.
 
 Terminal states are `succeeded`, `failed`, and `interrupted`. Only the first terminal writer wins. The terminal event records the outcome; `observe` returns the persisted state and reason code. `unknown` means the outcome is not verified and must be resolved with `reconcile`; it is not a success.
 
+The service waits for a parsed `server.connected` event, not merely HTTP headers, before prompting. It persists a local connected boundary before dispatch. Native `execution.started` durable aggregate/sequence is persisted, and a terminal event must share that aggregate and carry a strictly greater sequence; old, same-millisecond, foreign-Session, or missing-identity terminal events cannot end the new turn. `running` is set only by the current turn's native `execution.started`; after Inbox acceptance but before started, the state is `waiting` with `native_inbox_accepted`.
+
 `reconcile` reads the owned Session and its message list:
 
-- If the persisted native input id is present and an assistant message completed, the execution becomes `succeeded` or `failed` from the message finish/error.
-- If the native Session reports an outcome and no message-level terminal is available, that verified outcome is used.
+- The original input is checked by exact id, not by whether it appears on the first message page; message pages use the native cursor.
+- Every real assistant/helper message after the input is checked against the owned provider alias, model id, and variant. Any mismatch fails the execution with `route_mismatch`; a missing model remains unverified and does not fill `reportedModel`.
+- A completed provider response with `finish: 'tool-calls'` is not a turn terminal. While the Session is busy, or tools may still run, the execution stays active.
+- `succeeded`/`failed`/`interrupted` from a verified idle/outcome fact, or a message-level completed non-tool-calls response with an idle Session, can close the execution. A tool-calls response does not become success merely because `time.completed` exists.
 - If the input is absent while the Session is idle, the execution becomes `failed` with `native_input_not_observed`.
-- If the Session is still busy or the input cannot yet be confirmed, the state stays `unknown`.
+- If the Session is still busy or the input cannot yet be confirmed, the state stays active/`unknown`.
 - Reconcile never sends another prompt.
 
 ### Interrupt
@@ -83,7 +89,7 @@ Pending approvals are also persisted from `permission.asked` events and exposed 
 
 ### Requested and reported model
 
-`ExecutionSnapshot.requestedModel` is always the explicit resolved model sent for this execution. `reportedModel` is filled only after a real assistant/message observation. The runtime verifies that the native message reports the owned preparation alias and the requested model id/variant before translating it back to the canonical provider/model. If no such observation exists, `reportedModel` is omitted. It is never copied from the request as a pretend observation.
+`ExecutionSnapshot.requestedModel` is always the explicit resolved model sent for this execution. `reportedModel` is filled only after a real assistant/message observation. The runtime verifies every observed assistant/helper message against the owned preparation alias and the requested model id/variant before translating it back to the canonical provider/model. Any mismatch fails with `route_mismatch`; a missing observation leaves `reportedModel` absent. It is never copied from the request as a pretend observation.
 
 ## Local HTTP mapping
 
@@ -108,7 +114,7 @@ The product runtime is loopback-only. Writes require a loopback socket peer, a l
 
 Migration `0004` adds `runtime_executions`, `runtime_execution_events`, `runtime_execution_approvals`, an active-Session unique index, and an active-runtime index. `runtime_operations` remains the stable start-receipt identity. The server applies migrations and injects the database; it does not query these tables.
 
-`RuntimeModule.close()` aborts in-memory stream loops, marks still-active executions `unknown` with `runtime_closed`, then releases owned native processes through the existing facade/process manager. It does not invent a terminal outcome; a later `reconcile` reads the native Session. Concurrent and repeated close calls share one result.
+`RuntimeModule.close()` aborts in-memory stream loops, marks still-active executions `unknown` with `runtime_closed`, then releases owned native processes through the existing facade/process manager. It does not invent a terminal outcome. A later `reconcile` reads the native Session only while the owned process is still available; otherwise the execution remains explicitly unknown rather than becoming success. Cross-process native reattachment is not included in W04B. Concurrent and repeated close calls share one result.
 
 ## Limits and non-goals
 

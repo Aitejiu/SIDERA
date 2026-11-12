@@ -1020,9 +1020,14 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       scopeId: row.scopeId,
       readSession: () => client.getSession(nativeSessionId),
       listMessages: (order: 'asc' | 'desc' = 'asc') => client.listMessages(nativeSessionId, order),
+      listMessagesPage: (options = {}) => client.listMessagesPage(nativeSessionId, options),
       getMessage: (messageId: string) => client.getSessionMessage(nativeSessionId, messageId),
       prompt: (input) =>
-        client.promptSession(nativeSessionId, { id: input.messageId, text: input.text }),
+        client.promptSession(nativeSessionId, {
+          id: input.messageId,
+          text: input.text,
+          ...(input.delivery === undefined ? {} : { delivery: input.delivery })
+        }),
       listPermissionRequests: () => client.listPermissionRequests(nativeSessionId),
       replyPermission: (requestId, decision, message) =>
         message === undefined
@@ -1051,7 +1056,8 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
             'permission.replied'
           ],
           ...(options.signal === undefined ? {} : { signal: options.signal }),
-          ...(options.onOpen === undefined ? {} : { onOpen: options.onOpen })
+          ...(options.onOpen === undefined ? {} : { onOpen: options.onOpen }),
+          ...(options.onConnected === undefined ? {} : { onConnected: options.onConnected })
         }),
       rebind: async (input) => {
         await client.switchModel(nativeSessionId, {

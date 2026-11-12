@@ -304,6 +304,44 @@ export function parseMessagesEnvelope(value: unknown): readonly NativeSessionMes
   });
 }
 
+export interface NativeMessagesPage {
+  readonly messages: readonly NativeSessionMessage[];
+  readonly cursor: {
+    readonly previous?: string | null;
+    readonly next?: string | null;
+  };
+}
+
+export function parseMessagesPageEnvelope(value: unknown): NativeMessagesPage {
+  const response = requireRecord(value, 'response');
+  if (!Array.isArray(response.data)) {
+    throw new OpenCodeProtocolError('response.data', 'expected an array');
+  }
+  const messages = response.data.map((item) => {
+    const message = requireRecord(item, 'message');
+    return {
+      ...message,
+      id: requireString(message.id, 'message.id'),
+      type: requireString(message.type, 'message.type')
+    } as NativeSessionMessage;
+  });
+  const cursorRecord = requireRecord(response.cursor, 'response.cursor');
+  const cursor: { previous?: string | null; next?: string | null } = {};
+  if ('previous' in cursorRecord) {
+    if (cursorRecord.previous !== null && typeof cursorRecord.previous !== 'string') {
+      throw new OpenCodeProtocolError('response.cursor.previous', 'expected a string or null');
+    }
+    cursor.previous = cursorRecord.previous as string | null;
+  }
+  if ('next' in cursorRecord) {
+    if (cursorRecord.next !== null && typeof cursorRecord.next !== 'string') {
+      throw new OpenCodeProtocolError('response.cursor.next', 'expected a string or null');
+    }
+    cursor.next = cursorRecord.next as string | null;
+  }
+  return { messages, cursor };
+}
+
 export function parseModelInfo(value: unknown): NativeModelInfo {
   const model = requireRecord(value, 'model');
   const variants = Array.isArray(model.variants)

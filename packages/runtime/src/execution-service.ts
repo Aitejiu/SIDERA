@@ -20,13 +20,14 @@ import {
   type Uuid
 } from './contracts.js';
 import { RuntimeModuleError } from './errors.js';
-import { descendingId } from './adapters/opencode/identifier.js';
+import { ascendingId } from './adapters/opencode/identifier.js';
 import { OpenCodeApiError } from './adapters/opencode/client.js';
 import type {
   NativeModelRef,
   NativeSessionInfo,
   NativeSessionMessage
 } from './adapters/opencode/protocol.js';
+import { projectStringList, projectText, projectValue } from './event-projection.js';
 import {
   accessibleWorkspace,
   hash as stableHash,
@@ -116,6 +117,13 @@ function record(value: unknown): Readonly<Record<string, unknown>> | undefined {
     : undefined;
 }
 
+function messageCreated(message: NativeSessionMessage): number | undefined {
+  const time = record(message.time);
+  return typeof time?.created === 'number' && Number.isFinite(time.created)
+    ? time.created
+    : undefined;
+}
+
 function sessionIsBusy(native: NativeSessionInfo): boolean {
   if (native.time.busy === undefined) return false;
   return native.time.idle === undefined || native.time.busy > native.time.idle;
@@ -143,10 +151,13 @@ export interface RuntimeExecutionServiceOptions {
   readonly idFactory?: () => string;
   /** Installation-wide concurrent execution ceiling. */
   readonly maxActiveExecutions?: number;
+  /** Bound on waiting for a parsed server.connected event before prompting. */
+  readonly streamReadyTimeoutMs?: number;
 }
 
 interface RunState {
   streamEnded: boolean;
+  readonly validatedAssistantIds: Set<string>;
 }
 
 /**
@@ -162,6 +173,7 @@ export class RuntimeExecutionService {
   readonly #now: () => string;
   readonly #idFactory: () => string;
   readonly #maxActiveExecutions: number;
+  readonly #streamReadyTimeoutMs: number;
   readonly #controllers = new Map<string, AbortController>();
   readonly #prompting = new Set<string>();
   #closing = false;
@@ -174,6 +186,7 @@ export class RuntimeExecutionService {
     this.#now = options.now ?? (() => new Date().toISOString());
     this.#idFactory = options.idFactory ?? (() => randomUUID());
     this.#maxActiveExecutions = Math.max(1, options.maxActiveExecutions ?? 4);
+    this.#streamReadyTimeoutMs = Math.max(1, options.streamReadyTimeoutMs ?? 10_000);
   }
 
   /**
@@ -312,8 +325,9 @@ export class RuntimeExecutionService {
         existingExecution !== undefined &&
         this.#store.reopenExecution(existingExecution.executionId, this.#now())
       ) {
-        const provisional = this.#receipt(request.operationId, 'accepted', {
+        const provisional = this.#receipt(request.operationId, 'unknown', {
           executionId: existingExecution.executionId,
+          reasonCode: 'operation_retry_pending',
           ...(existingExecution.nativeSessionId === undefined
             ? {}
             : {
@@ -325,7 +339,7 @@ export class RuntimeExecutionService {
         });
         this.#store.setOperationReceipt(
           request.operationId,
-          'accepted',
+          'unknown',
           JSON.stringify(provisional),
           this.#now()
         );
@@ -566,13 +580,14 @@ export class RuntimeExecutionService {
     }
     const execution = this.#execution(executionId);
     this.#authorizeExecution('execution.approval', execution, reply.operationId);
+    const safeMessage = projectText(reply.message);
 
     const existing = this.#store.getApproval(executionId, reply.requestId);
     if (existing !== undefined && existing.operationId !== '') {
       if (
         existing.operationId !== reply.operationId ||
         existing.decision !== reply.decision ||
-        (existing.message ?? '') !== (reply.message ?? '')
+        (existing.message ?? '') !== (safeMessage ?? '')
       ) {
         throw new RuntimeModuleError(
           'runtime_unavailable',
@@ -634,7 +649,7 @@ export class RuntimeExecutionService {
       requestId: reply.requestId,
       operationId: reply.operationId,
       decision: reply.decision,
-      ...(reply.message === undefined ? {} : { message: reply.message }),
+      ...(safeMessage === undefined ? {} : { message: safeMessage }),
       status: 'submitting',
       now: this.#now()
     });
@@ -726,13 +741,9 @@ export class RuntimeExecutionService {
       return this.#snapshot(this.#execution(executionId));
     }
 
-    let messages: readonly NativeSessionMessage[];
     let native: NativeSessionInfo;
     try {
-      [messages, native] = await Promise.all([
-        port.listMessages('asc'),
-        port.readSession()
-      ]);
+      native = await port.readSession();
     } catch {
       this.#store.updateExecutionState(
         executionId,
@@ -743,69 +754,176 @@ export class RuntimeExecutionService {
       return this.#snapshot(this.#execution(executionId));
     }
 
-    const inputIndex = messages.findIndex((message) => message.id === execution.nativeInputId);
-    if (inputIndex < 0) {
-      if (sessionIsBusy(native)) {
-        this.#store.updateExecutionState(
-          executionId,
-          'unknown',
-          'native_input_unverified',
-          this.#now()
-        );
+    let inputMessage: NativeSessionMessage;
+    try {
+      inputMessage = await port.getMessage(execution.nativeInputId);
+    } catch (error) {
+      const notFound = error instanceof OpenCodeApiError && error.status === 404;
+      if (notFound) {
+        if (sessionIsBusy(native)) {
+          this.#store.updateExecutionState(
+            executionId,
+            'unknown',
+            'native_input_unverified',
+            this.#now()
+          );
+          return this.#snapshot(this.#execution(executionId));
+        }
+        this.#finish(executionId, 'failed', 'native_input_not_observed', {
+          outcome: 'failed',
+          reason: 'native_input_not_observed'
+        });
         return this.#snapshot(this.#execution(executionId));
       }
-      this.#finish(executionId, 'failed', 'native_input_not_observed', {
-        outcome: 'failed',
-        reason: 'native_input_not_observed'
-      });
-      return this.#snapshot(this.#execution(executionId));
-    }
-
-    const assistants = messages.filter(
-      (message, index) => index > inputIndex && message.type === 'assistant'
-    );
-    const latest = assistants[assistants.length - 1];
-    if (latest !== undefined) {
-      await this.#captureReportedModel(executionId, port, latest);
-      const now = this.#now();
-      this.#store.appendExecutionEvent({
+      this.#store.updateExecutionState(
         executionId,
-        kind: 'status',
-        data: {
-          reconciled: true,
-          assistantMessageId: latest.id,
-          observedMessages: assistants.length
-        },
-        occurredAt: now,
-        nativeEventId: `local:reconcile:${execution.nativeInputId}:${latest.id}`
-      });
-    }
-
-    if (latest !== undefined && this.#completed(latest)) {
-      const failed = this.#failed(latest);
-      this.#finish(executionId, failed ? 'failed' : 'succeeded', 'reconciled_message_terminal', {
-        outcome: failed ? 'failed' : 'succeeded',
-        assistantMessageId: latest.id
-      });
+        'unknown',
+        'reconcile_read_failed',
+        this.#now()
+      );
       return this.#snapshot(this.#execution(executionId));
     }
+
+    let assistants: readonly NativeSessionMessage[];
+    try {
+      assistants = await this.#assistantMessagesAfter(port, inputMessage);
+    } catch {
+      this.#store.updateExecutionState(
+        executionId,
+        'unknown',
+        'reconcile_read_failed',
+        this.#now()
+      );
+      return this.#snapshot(this.#execution(executionId));
+    }
+
+    for (const message of assistants) {
+      const route = await this.#validateAssistantRoute(executionId, port, message);
+      if (route === 'mismatch') return this.#snapshot(this.#execution(executionId));
+    }
+
+    const latest = assistants[assistants.length - 1];
+    const busy = sessionIsBusy(native);
+    const inputTime = messageCreated(inputMessage);
+    const idleAfterInput =
+      native.time.idle !== undefined &&
+      (inputTime === undefined || native.time.idle >= inputTime);
+    const now = this.#now();
+    this.#store.appendExecutionEvent({
+      executionId,
+      kind: 'status',
+      data: {
+        reconciled: true,
+        assistantMessageId: latest?.id ?? null,
+        observedMessages: assistants.length,
+        nativeBusy: busy,
+        nativeOutcome: native.outcome ?? null
+      },
+      occurredAt: now,
+      nativeEventId: `local:reconcile:${execution.nativeInputId}:${latest?.id ?? 'none'}:${busy ? 'busy' : 'idle'}`
+    });
+
     if (
-      latest === undefined &&
-      execution.state !== 'waiting' &&
-      !sessionIsBusy(native) &&
-      (native.outcome === 'succeeded' ||
-        native.outcome === 'failed' ||
-        native.outcome === 'interrupted')
+      !busy &&
+      (native.outcome === 'failed' || native.outcome === 'interrupted') &&
+      (latest === undefined || latest.finish === 'tool-calls' || idleAfterInput)
     ) {
       this.#finish(executionId, native.outcome, `reconciled_${native.outcome}`, {
         outcome: native.outcome
       });
       return this.#snapshot(this.#execution(executionId));
     }
-    if (latest !== undefined && execution.state !== 'waiting') {
-      this.#store.updateExecutionState(executionId, 'running', undefined, this.#now());
+
+    if (latest?.finish === 'tool-calls') {
+      if (this.#isActive(executionId) && this.#execution(executionId).state !== 'waiting') {
+        this.#store.updateExecutionState(
+          executionId,
+          'running',
+          'tool_calls_in_progress',
+          now
+        );
+      }
+      return this.#snapshot(this.#execution(executionId));
+    }
+
+    if (latest !== undefined && this.#completed(latest)) {
+      if (!busy) {
+        const failed = this.#failed(latest);
+        this.#finish(executionId, failed ? 'failed' : 'succeeded', 'reconciled_message_terminal', {
+          outcome: failed ? 'failed' : 'succeeded',
+          assistantMessageId: latest.id
+        });
+        return this.#snapshot(this.#execution(executionId));
+      }
+      if (this.#isActive(executionId) && this.#execution(executionId).state !== 'waiting') {
+        this.#store.updateExecutionState(executionId, 'running', 'native_busy', now);
+      }
+      return this.#snapshot(this.#execution(executionId));
+    }
+
+    if (
+      !busy &&
+      native.outcome === 'succeeded' &&
+      (latest !== undefined || idleAfterInput)
+    ) {
+      this.#finish(executionId, 'succeeded', 'reconciled_succeeded', {
+        outcome: 'succeeded',
+        ...(latest === undefined ? {} : { assistantMessageId: latest.id })
+      });
+      return this.#snapshot(this.#execution(executionId));
+    }
+
+    if (latest !== undefined) {
+      if (this.#isActive(executionId) && this.#execution(executionId).state !== 'waiting') {
+        this.#store.updateExecutionState(executionId, 'running', undefined, now);
+      }
+    } else if (!busy) {
+      this.#store.updateExecutionState(
+        executionId,
+        'unknown',
+        'native_turn_not_started',
+        now
+      );
     }
     return this.#snapshot(this.#execution(executionId));
+  }
+
+  async #assistantMessagesAfter(
+    port: NativeExecutionPort,
+    input: NativeSessionMessage
+  ): Promise<readonly NativeSessionMessage[]> {
+    const inputTime = messageCreated(input);
+    const assistants: NativeSessionMessage[] = [];
+    let cursor: string | undefined;
+    for (let pageCount = 0; pageCount < 20; pageCount += 1) {
+      const page = await port.listMessagesPage({
+        order: 'desc',
+        limit: 100,
+        ...(cursor === undefined ? {} : { cursor })
+      });
+      let reachedOlder = false;
+      for (const message of page.messages) {
+        const created = messageCreated(message);
+        if (
+          message.id !== input.id &&
+          inputTime !== undefined &&
+          created !== undefined &&
+          created < inputTime
+        ) {
+          reachedOlder = true;
+          break;
+        }
+        if (message.id !== input.id && message.type === 'assistant') {
+          assistants.push(message);
+        }
+      }
+      const next = page.cursor.next;
+      if (reachedOlder || next === undefined || next === null) break;
+      cursor = next;
+    }
+    return assistants.sort(
+      (left, right) => (messageCreated(left) ?? 0) - (messageCreated(right) ?? 0)
+    );
   }
 
   async moveSession(reference: NativeSessionRef, directory: string): Promise<NativeSessionRef> {
@@ -848,26 +966,38 @@ export class RuntimeExecutionService {
     return { runtimeId: moved.runtimeId, sessionId: moved.nativeSessionId };
   }
 
-  #rejectDispatch(
+  #recordReceipt(
     operationId: string,
     executionId: string,
-    reasonCode: string,
+    status: 'accepted' | 'busy' | 'rejected' | 'unknown',
+    reasonCode?: string,
     nativeSessionId?: string
-  ): void {
-    const receipt = this.#receipt(operationId, 'rejected', {
+  ): ExecutionStartReceipt {
+    const execution = this.#execution(executionId);
+    const receipt = this.#receipt(operationId, status, {
       executionId,
-      reasonCode,
+      ...(reasonCode === undefined ? {} : { reasonCode }),
       ...(nativeSessionId === undefined
         ? {}
-        : { nativeSessionRef: { runtimeId: this.#execution(executionId).runtimeId, sessionId: nativeSessionId } })
+        : {
+            nativeSessionRef: {
+              runtimeId: execution.runtimeId,
+              sessionId: nativeSessionId
+            }
+          })
     });
     this.#store.setOperationReceipt(
       operationId,
-      'rejected',
+      status,
       JSON.stringify(receipt),
       this.#now()
     );
-    this.#store.setOperationStatus(operationId, 'rejected', this.#now());
+    this.#store.setOperationStatus(
+      operationId,
+      isTerminal(execution.state) ? execution.state : status,
+      this.#now()
+    );
+    return receipt;
   }
 
   async #dispatch(
@@ -885,12 +1015,17 @@ export class RuntimeExecutionService {
     });
     let execution = this.#execution(executionId);
     if (this.#closing) {
-      this.#rejectDispatch(request.operationId, executionId, 'runtime_closed');
+      this.#recordReceipt(request.operationId, executionId, 'rejected', 'runtime_closed');
       return;
     }
     if (isTerminal(execution.state) || execution.interruptStatus === 'requested') {
       this.#finishIfActive(executionId, 'interrupted', 'interrupted_before_dispatch');
-      this.#rejectDispatch(request.operationId, executionId, 'interrupted_before_dispatch');
+      this.#recordReceipt(
+        request.operationId,
+        executionId,
+        'rejected',
+        'interrupted_before_dispatch'
+      );
       return;
     }
 
@@ -907,9 +1042,10 @@ export class RuntimeExecutionService {
 
     execution = this.#execution(executionId);
     if (this.#closing) {
-      this.#rejectDispatch(
+      this.#recordReceipt(
         request.operationId,
         executionId,
+        'rejected',
         'runtime_closed',
         session.nativeSessionId
       );
@@ -917,9 +1053,10 @@ export class RuntimeExecutionService {
     }
     if (isTerminal(execution.state) || execution.interruptStatus === 'requested') {
       this.#finishIfActive(executionId, 'interrupted', 'interrupted_before_dispatch');
-      this.#rejectDispatch(
+      this.#recordReceipt(
         request.operationId,
         executionId,
+        'rejected',
         'interrupted_before_dispatch',
         session.nativeSessionId
       );
@@ -943,35 +1080,51 @@ export class RuntimeExecutionService {
       session.nativeSessionId,
       preparation.preparationId
     );
-    const messages = await port.listMessages('desc');
-    const baselineMessageId = messages[0]?.id;
+    const firstPage = await port.listMessagesPage({ order: 'desc', limit: 1 });
+    const baselineMessageId = firstPage.messages[0]?.id;
     const now = this.#now();
     this.#store.setExecutionBaseline(executionId, baselineMessageId, undefined, now);
-    const nativeInputId = descendingId();
+    const nativeInputId = `msg_${ascendingId()}`;
     this.#store.updateExecutionInput(executionId, nativeInputId, baselineMessageId, now);
-    const receipt = this.#receipt(request.operationId, 'accepted', {
-      executionId,
-      nativeSessionRef: { runtimeId: request.runtimeId, sessionId: session.nativeSessionId }
-    });
-    this.#store.setOperationReceipt(
-      request.operationId,
-      'accepted',
-      JSON.stringify(receipt),
-      this.#now()
-    );
-    const final = this.#execution(executionId);
-    if (isTerminal(final.state) || final.interruptStatus === 'requested' || this.#closing) {
-      this.#finishIfActive(executionId, 'interrupted', 'interrupted_before_dispatch');
-      this.#rejectDispatch(
-        request.operationId,
-        executionId,
-        this.#closing ? 'runtime_closed' : 'interrupted_before_dispatch',
-        session.nativeSessionId
-      );
-      return;
-    }
 
-    void this.#run(executionId, port, text, nativeInputId, Date.parse(now));
+    let settleResolve: (receipt: ExecutionStartReceipt) => void = () => undefined;
+    const accepted = new Promise<ExecutionStartReceipt>((resolve) => {
+      settleResolve = resolve;
+    });
+    let settled = false;
+    const settle = (receipt: ExecutionStartReceipt): void => {
+      if (settled) return;
+      settled = true;
+      settleResolve(receipt);
+    };
+    void this.#run(
+      executionId,
+      request.operationId,
+      port,
+      text,
+      nativeInputId,
+      Date.parse(now),
+      settle
+    ).catch(() => {
+      if (!settled) {
+        this.#store.updateExecutionState(
+          executionId,
+          'unknown',
+          'event_stream_failed',
+          this.#now()
+        );
+        settle(
+          this.#recordReceipt(
+            request.operationId,
+            executionId,
+            'unknown',
+            'event_stream_failed',
+            port.nativeSessionId
+          )
+        );
+      }
+    });
+    await accepted;
   }
 
   async #rebindOwnedSession(
@@ -1027,6 +1180,7 @@ export class RuntimeExecutionService {
         'session_busy'
       );
     }
+    if (owned.state !== 'ready') this.#store.updateSessionState(sessionId, 'ready');
     const needsRebind =
       owned.snapshotHash !== preparation.snapshotHash ||
       owned.model.providerId !== preparation.model.providerId ||
@@ -1106,80 +1260,188 @@ export class RuntimeExecutionService {
 
   async #run(
     executionId: string,
+    operationId: string,
     port: NativeExecutionPort,
     text: string,
     nativeInputId: string,
-    baselineMs: number
+    baselineMs: number,
+    settle: (receipt: ExecutionStartReceipt) => void
   ): Promise<void> {
     const controller = new AbortController();
     this.#controllers.set(executionId, controller);
-    const run: RunState = { streamEnded: false };
+    const run: RunState = {
+      streamEnded: false,
+      validatedAssistantIds: new Set()
+    };
+    let settled = false;
+    const settleOnce = (receipt: ExecutionStartReceipt): void => {
+      if (settled) return;
+      settled = true;
+      settle(receipt);
+    };
+    const rejectOrUnknown = (
+      status: 'rejected' | 'unknown',
+      reasonCode: string
+    ): ExecutionStartReceipt => {
+      const receipt = this.#recordReceipt(
+        operationId,
+        executionId,
+        status,
+        reasonCode,
+        port.nativeSessionId
+      );
+      settleOnce(receipt);
+      return receipt;
+    };
+
     try {
       let execution = this.#execution(executionId);
-      if (
-        this.#closing ||
-        isTerminal(execution.state) ||
-        execution.interruptStatus === 'requested'
-      ) {
-        this.#finishIfActive(executionId, 'interrupted', 'interrupted_before_dispatch');
+      if (this.#closing) {
+        rejectOrUnknown('rejected', 'runtime_closed');
         return;
       }
-      let openResolve: () => void = () => undefined;
-      const opened = new Promise<void>((resolve) => {
-        openResolve = resolve;
+      if (isTerminal(execution.state) || execution.interruptStatus === 'requested') {
+        this.#finishIfActive(executionId, 'interrupted', 'interrupted_before_dispatch');
+        rejectOrUnknown('rejected', 'interrupted_before_dispatch');
+        return;
+      }
+
+      let connectedResolve: () => void = () => undefined;
+      const connected = new Promise<void>((resolve) => {
+        connectedResolve = resolve;
       });
       const iterator = port.subscribe({
         signal: controller.signal,
-        onOpen: openResolve
+        onConnected: connectedResolve
       });
       const pump = this.#pump(executionId, port, iterator, baselineMs, run, controller);
-      await Promise.race([opened, pump]);
-      if (run.streamEnded) {
+      const readiness = await Promise.race([
+        connected.then(() => 'connected' as const),
+        pump.then(() => 'ended' as const),
+        new Promise<'timeout'>((resolve) => {
+          setTimeout(() => resolve('timeout'), this.#streamReadyTimeoutMs);
+        })
+      ]);
+      if (readiness !== 'connected') {
         if (!isTerminal(this.#execution(executionId).state)) {
           this.#store.updateExecutionState(
             executionId,
             'unknown',
-            'event_stream_unavailable',
+            readiness === 'timeout' ? 'event_stream_not_ready' : 'event_stream_unavailable',
             this.#now()
           );
         }
-        controller.abort();
-        await pump.catch(() => undefined);
-        return;
-      }
-      if (controller.signal.aborted || isTerminal(this.#execution(executionId).state)) {
+        rejectOrUnknown(
+          'unknown',
+          readiness === 'timeout' ? 'event_stream_not_ready' : 'event_stream_unavailable'
+        );
         controller.abort();
         await pump.catch(() => undefined);
         return;
       }
 
       execution = this.#execution(executionId);
-      if (
-        this.#closing ||
-        execution.interruptStatus === 'requested' ||
-        isTerminal(execution.state)
-      ) {
+      if (this.#closing) {
+        rejectOrUnknown('rejected', 'runtime_closed');
+        controller.abort();
+        await pump.catch(() => undefined);
+        return;
+      }
+      if (run.streamEnded) {
+        rejectOrUnknown('unknown', 'event_stream_ended');
+        controller.abort();
+        await pump.catch(() => undefined);
+        return;
+      }
+      if (isTerminal(execution.state) || execution.interruptStatus === 'requested') {
         this.#finishIfActive(executionId, 'interrupted', 'interrupted_before_dispatch');
+        rejectOrUnknown('rejected', 'interrupted_before_dispatch');
         controller.abort();
         await pump.catch(() => undefined);
         return;
       }
 
+      this.#store.appendExecutionEvent({
+        executionId,
+        kind: 'status',
+        data: {
+          phase: 'connected',
+          inputMessageId: nativeInputId,
+          sessionID: port.nativeSessionId
+        },
+        occurredAt: this.#now(),
+        nativeEventId: `local:connected:${nativeInputId}`
+      });
+
       this.#prompting.add(executionId);
+      let promptStatus: 'accepted' | 'rejected' | 'unknown' = 'unknown';
       try {
-        const result = await port.prompt({ messageId: nativeInputId, text });
-        if (result.id !== nativeInputId) {
-          this.#store.updateExecutionInput(executionId, result.id, execution.baselineMessageId, this.#now());
+        const result = await port.prompt({
+          messageId: nativeInputId,
+          text,
+          delivery: 'queue'
+        });
+        if (result.id !== nativeInputId || result.sessionID !== port.nativeSessionId) {
+          this.#store.updateExecutionState(
+            executionId,
+            'unknown',
+            'prompt_identity_mismatch',
+            this.#now()
+          );
+          rejectOrUnknown('unknown', 'prompt_identity_mismatch');
+          controller.abort();
+          await pump.catch(() => undefined);
+          return;
         }
+        const current = this.#execution(executionId);
+        if (this.#isActive(executionId) && current.state !== 'running') {
+          this.#store.updateExecutionState(
+            executionId,
+            'waiting',
+            'native_inbox_accepted',
+            this.#now()
+          );
+        }
+        if (this.#isActive(executionId)) {
+          this.#store.appendExecutionEvent({
+            executionId,
+            kind: 'status',
+            data: {
+              phase: 'prompt.accepted',
+              inputMessageId: nativeInputId,
+              sessionID: port.nativeSessionId,
+              delivery: 'queue'
+            },
+            occurredAt: this.#now(),
+            nativeEventId: `local:prompt-accepted:${nativeInputId}`
+          });
+        }
+        const receipt = this.#recordReceipt(
+          operationId,
+          executionId,
+          'accepted',
+          undefined,
+          port.nativeSessionId
+        );
+        promptStatus = 'accepted';
+        settleOnce(receipt);
       } catch (error) {
         const current = this.#execution(executionId);
-        if (current.interruptStatus === 'requested') {
+        const definiteRejection =
+          error instanceof OpenCodeApiError &&
+          error.status >= 400 &&
+          error.status < 500;
+        if (current.interruptStatus === 'requested' && definiteRejection) {
           this.#finishIfActive(executionId, 'interrupted', 'interrupted_before_dispatch');
-        } else if (error instanceof OpenCodeApiError && error.status >= 400 && error.status < 500) {
+          promptStatus = 'rejected';
+          rejectOrUnknown('rejected', 'interrupted_before_dispatch');
+        } else if (definiteRejection) {
           this.#finishIfActive(executionId, 'failed', `prompt_rejected_${error.status}`, {
             outcome: 'failed',
             reason: `prompt_rejected_${error.status}`
           });
+          promptStatus = 'rejected';
+          rejectOrUnknown('rejected', `prompt_rejected_${error.status}`);
         } else {
           this.#store.updateExecutionState(
             executionId,
@@ -1187,6 +1449,8 @@ export class RuntimeExecutionService {
             'prompt_dispatch_unknown',
             this.#now()
           );
+          promptStatus = 'unknown';
+          rejectOrUnknown('unknown', 'prompt_dispatch_unknown');
         }
         controller.abort();
         await pump.catch(() => undefined);
@@ -1195,23 +1459,11 @@ export class RuntimeExecutionService {
         this.#prompting.delete(executionId);
       }
 
-      const now = this.#now();
-      if (this.#isActive(executionId)) {
-        if (this.#execution(executionId).state !== 'waiting') {
-          this.#store.updateExecutionState(executionId, 'running', undefined, now);
+      if (promptStatus === 'accepted') {
+        const current = this.#execution(executionId);
+        if (current.interruptStatus === 'requested' && this.#isActive(executionId)) {
+          await this.#issueInterrupt(executionId, port);
         }
-        this.#store.appendExecutionEvent({
-          executionId,
-          kind: 'status',
-          data: { prompt: 'dispatched', inputMessageId: nativeInputId },
-          occurredAt: now,
-          nativeEventId: `local:prompt:${nativeInputId}`
-        });
-      }
-
-      const current = this.#execution(executionId);
-      if (current.interruptStatus === 'requested' && this.#isActive(executionId)) {
-        await this.#issueInterrupt(executionId, port);
       }
       await pump.catch(() => undefined);
     } catch {
@@ -1223,8 +1475,10 @@ export class RuntimeExecutionService {
           this.#now()
         );
       }
+      rejectOrUnknown('unknown', 'event_stream_failed');
     } finally {
       controller.abort();
+      this.#prompting.delete(executionId);
       this.#controllers.delete(executionId);
     }
   }
@@ -1240,7 +1494,13 @@ export class RuntimeExecutionService {
     try {
       for await (const event of iterator) {
         if (controller.signal.aborted) break;
-        const terminal = await this.#handleEvent(executionId, port, event, baselineMs);
+        const terminal = await this.#handleEvent(
+          executionId,
+          port,
+          event,
+          baselineMs,
+          run
+        );
         if (terminal) break;
       }
       if (!controller.signal.aborted) {
@@ -1269,21 +1529,106 @@ export class RuntimeExecutionService {
     }
   }
 
+  #terminalBoundaryValid(
+    executionId: string,
+    event: import('./adapters/opencode/protocol.js').NativeEvent
+  ): boolean {
+    const durable = event.durable;
+    if (
+      durable === undefined ||
+      typeof durable.aggregateID !== 'string' ||
+      typeof durable.seq !== 'number'
+    ) {
+      return false;
+    }
+    const boundary = this.#store.latestDurableEvent(executionId);
+    return (
+      boundary !== undefined &&
+      boundary.aggregateId === durable.aggregateID &&
+      durable.seq > boundary.seq
+    );
+  }
+
   async #handleEvent(
     executionId: string,
     port: NativeExecutionPort,
     event: import('./adapters/opencode/protocol.js').NativeEvent,
-    baselineMs: number
+    baselineMs: number,
+    run: RunState
   ): Promise<boolean> {
+    const type = event.type;
+    if (type === 'server.connected' || type === 'server.heartbeat') return false;
     const data = event.data ?? {};
     const sessionID = data.sessionID;
-    if (typeof sessionID === 'string' && sessionID !== port.nativeSessionId) return false;
+    if (type.startsWith('session.') || type.startsWith('permission.')) {
+      if (typeof sessionID !== 'string' || sessionID !== port.nativeSessionId) return false;
+    }
     const created = typeof event.created === 'number' ? event.created : Date.now();
     if (Number.isFinite(baselineMs) && created < baselineMs) return false;
     if (isTerminal(this.#execution(executionId).state)) return true;
-
-    const type = event.type;
     const now = new Date(created).toISOString();
+
+    if (type === 'session.execution.succeeded') {
+      if (!this.#terminalBoundaryValid(executionId, event)) return false;
+      const safe = projectValue({ outcome: 'succeeded' });
+      this.#finish(
+        executionId,
+        'succeeded',
+        'native_succeeded',
+        record(safe) ?? { outcome: 'succeeded' },
+        event
+      );
+      return true;
+    }
+    if (type === 'session.execution.failed') {
+      if (!this.#terminalBoundaryValid(executionId, event)) return false;
+      const safe = projectValue({
+        outcome: 'failed',
+        ...(data.error === undefined ? {} : { error: data.error })
+      });
+      this.#finish(
+        executionId,
+        'failed',
+        'native_failed',
+        record(safe) ?? { outcome: 'failed' },
+        event
+      );
+      return true;
+    }
+    if (type === 'session.execution.interrupted') {
+      if (!this.#terminalBoundaryValid(executionId, event)) return false;
+      const safe = projectValue({
+        outcome: 'interrupted',
+        ...(typeof data.reason === 'string' ? { reason: data.reason } : {})
+      });
+      this.#finish(
+        executionId,
+        'interrupted',
+        'native_interrupted',
+        record(safe) ?? { outcome: 'interrupted' },
+        event
+      );
+      return true;
+    }
+
+    if (type === 'session.execution.started') {
+      const appended = this.#store.appendExecutionEvent({
+        executionId,
+        kind: 'status',
+        data: { phase: 'running' },
+        occurredAt: now,
+        ...(event.id === undefined ? {} : { nativeEventId: event.id }),
+        ...(event.durable?.aggregateID === undefined
+          ? {}
+          : { durableAggregateId: event.durable.aggregateID }),
+        ...(event.durable?.seq === undefined ? {} : { durableSeq: event.durable.seq })
+      });
+      if (appended !== undefined && this.#isActive(executionId)) {
+        this.#store.updateExecutionState(executionId, 'running', undefined, now);
+      }
+      return false;
+    }
+
     if (type === 'permission.asked') {
       const requestId = nonEmptyString(data.id);
       if (requestId !== undefined) {
@@ -1311,8 +1656,28 @@ export class RuntimeExecutionService {
       }
     }
 
+    const assistantMessageId = nonEmptyString(data.assistantMessageID);
+    if (
+      assistantMessageId !== undefined &&
+      (type === 'session.text.started' ||
+        type === 'session.text.delta' ||
+        type === 'session.text.ended' ||
+        type === 'session.reasoning.started' ||
+        type === 'session.reasoning.delta' ||
+        type === 'session.reasoning.ended' ||
+        type.startsWith('session.tool.'))
+    ) {
+      const route = await this.#validateAssistantRoute(
+        executionId,
+        port,
+        assistantMessageId,
+        run
+      );
+      if (route === 'mismatch') return true;
+    }
+
     const mapped = this.#mapEvent(type, data);
-    const appended = this.#store.appendExecutionEvent({
+    this.#store.appendExecutionEvent({
       executionId,
       kind: mapped.kind,
       data: mapped.data,
@@ -1323,34 +1688,6 @@ export class RuntimeExecutionService {
         : { durableAggregateId: event.durable.aggregateID }),
       ...(event.durable?.seq === undefined ? {} : { durableSeq: event.durable.seq })
     });
-    if (appended === undefined) return false;
-
-    if (type === 'session.text.started' || type === 'session.text.ended') {
-      const assistantMessageId = nonEmptyString(data.assistantMessageID);
-      if (assistantMessageId !== undefined) {
-        await this.#captureReportedModel(executionId, port, assistantMessageId);
-      }
-    }
-    if (type === 'session.execution.succeeded') {
-      this.#finish(executionId, 'succeeded', 'native_succeeded', {
-        outcome: 'succeeded'
-      });
-      return true;
-    }
-    if (type === 'session.execution.failed') {
-      this.#finish(executionId, 'failed', 'native_failed', {
-        outcome: 'failed',
-        ...(data.error === undefined ? {} : { error: data.error })
-      });
-      return true;
-    }
-    if (type === 'session.execution.interrupted') {
-      this.#finish(executionId, 'interrupted', 'native_interrupted', {
-        outcome: 'interrupted',
-        ...(typeof data.reason === 'string' ? { reason: data.reason } : {})
-      });
-      return true;
-    }
     return false;
   }
 
@@ -1377,7 +1714,7 @@ export class RuntimeExecutionService {
           data: {
             ...(assistantMessageId === undefined ? {} : { assistantMessageId }),
             ...(typeof data.ordinal === 'number' ? { ordinal: data.ordinal } : {}),
-            ...(typeof data.delta === 'string' ? { delta: data.delta } : {})
+            ...(typeof data.delta === 'string' ? { delta: projectText(data.delta) } : {})
           }
         };
       case 'session.reasoning.ended':
@@ -1403,7 +1740,7 @@ export class RuntimeExecutionService {
           data: {
             ...(assistantMessageId === undefined ? {} : { assistantMessageId }),
             ...(typeof data.ordinal === 'number' ? { ordinal: data.ordinal } : {}),
-            ...(typeof data.delta === 'string' ? { delta: data.delta } : {})
+            ...(typeof data.delta === 'string' ? { delta: projectText(data.delta) } : {})
           }
         };
       case 'session.text.ended':
@@ -1421,7 +1758,7 @@ export class RuntimeExecutionService {
           data: {
             ...(assistantMessageId === undefined ? {} : { assistantMessageId }),
             ...(nonEmptyString(data.id) === undefined ? {} : { toolCallId: nonEmptyString(data.id) }),
-            ...(record(data.input) === undefined ? {} : { input: record(data.input) }),
+            ...(data.input === undefined ? {} : { input: projectValue(data.input) }),
             ...(typeof data.executed === 'boolean' ? { executed: data.executed } : {})
           }
         };
@@ -1431,7 +1768,7 @@ export class RuntimeExecutionService {
           data: {
             ...(assistantMessageId === undefined ? {} : { assistantMessageId }),
             ...(nonEmptyString(data.id) === undefined ? {} : { toolCallId: nonEmptyString(data.id) }),
-            ...(record(data.metadata) === undefined ? {} : { metadata: record(data.metadata) })
+            ...(data.metadata === undefined ? {} : { metadata: projectValue(data.metadata) })
           }
         };
       case 'session.tool.success':
@@ -1442,8 +1779,8 @@ export class RuntimeExecutionService {
             ...(assistantMessageId === undefined ? {} : { assistantMessageId }),
             ...(nonEmptyString(data.id) === undefined ? {} : { toolCallId: nonEmptyString(data.id) }),
             ok: type === 'session.tool.success',
-            ...(data.content === undefined ? {} : { content: data.content }),
-            ...(data.error === undefined ? {} : { error: data.error })
+            ...(data.content === undefined ? {} : { content: projectValue(data.content) }),
+            ...(data.error === undefined ? {} : { error: projectValue(data.error) })
           }
         };
       case 'permission.asked':
@@ -1451,9 +1788,11 @@ export class RuntimeExecutionService {
           kind: 'approval',
           data: {
             ...(permissionRequestId === undefined ? {} : { requestId: permissionRequestId }),
-            ...(typeof data.action === 'string' ? { action: data.action } : {}),
-            ...(Array.isArray(data.resources) ? { resources: data.resources } : {}),
-            ...(typeof data.message === 'string' ? { message: data.message } : {}),
+            ...(typeof data.action === 'string' ? { action: projectText(data.action) } : {}),
+            ...(projectStringList(data.resources) === undefined
+              ? {}
+              : { resources: projectStringList(data.resources) }),
+            ...(typeof data.message === 'string' ? { message: projectText(data.message) } : {}),
             status: 'pending'
           }
         };
@@ -1474,45 +1813,88 @@ export class RuntimeExecutionService {
         return { kind: 'status', data: { phase: 'idle' } };
       case 'session.permissions':
         return { kind: 'status', data: { phase: 'permissions' } };
+      case 'session.execution.succeeded':
+        return { kind: 'status', data: { phase: 'succeeded' } };
+      case 'session.execution.failed':
+        return { kind: 'status', data: { phase: 'failed' } };
+      case 'session.execution.interrupted':
+        return { kind: 'status', data: { phase: 'interrupted' } };
       default:
         return { kind: 'unknown', data: { type } };
     }
   }
 
-  async #captureReportedModel(
+  async #validateAssistantRoute(
     executionId: string,
     port: NativeExecutionPort,
-    messageOrId: NativeSessionMessage | string
-  ): Promise<void> {
-    const execution = this.#store.getExecution(executionId);
-    if (!execution || execution.reportedModel !== undefined) return;
+    messageOrId: NativeSessionMessage | string,
+    run?: RunState
+  ): Promise<'matched' | 'unverified' | 'mismatch'> {
     let message: NativeSessionMessage;
     if (typeof messageOrId === 'string') {
+      if (run?.validatedAssistantIds.has(messageOrId) === true) return 'matched';
       try {
         message = await port.getMessage(messageOrId);
       } catch {
-        return;
+        return 'unverified';
       }
     } else {
       message = messageOrId;
     }
-    const model = message.model;
+    const execution = this.#store.getExecution(executionId);
+    if (!execution) return 'unverified';
     const preparation =
       execution.preparationId === undefined
         ? undefined
         : this.#store.getPreparation(execution.preparationId);
-    if (!model || !preparation) return;
+    const model = message.model;
+    if (!preparation || !model) return 'unverified';
     const alias = providerAliasFor(preparation.snapshotHash);
-    if (model.providerID !== alias || model.id !== execution.requestedModel.modelId) return;
-    this.#store.updateExecutionReportedModel(
-      executionId,
-      {
-        providerId: execution.requestedModel.providerId,
-        modelId: model.id,
-        ...(model.variant === undefined ? {} : { variant: model.variant })
-      },
-      this.#now()
-    );
+    if (model.providerID !== alias || model.id !== execution.requestedModel.modelId) {
+      this.#finish(executionId, 'failed', 'route_mismatch', {
+        outcome: 'failed',
+        reason: 'route_mismatch',
+        assistantMessageId: message.id,
+        observedModel: {
+          providerMatched: model.providerID === alias,
+          modelId: model.id,
+          ...(model.variant === undefined ? {} : { variant: model.variant })
+        }
+      });
+      return 'mismatch';
+    }
+    if (
+      execution.requestedModel.variant !== undefined &&
+      model.variant === undefined
+    ) {
+      return 'unverified';
+    }
+    if (model.variant !== execution.requestedModel.variant) {
+      this.#finish(executionId, 'failed', 'route_mismatch', {
+        outcome: 'failed',
+        reason: 'route_mismatch',
+        assistantMessageId: message.id,
+        observedModel: {
+          providerMatched: model.providerID === alias,
+          modelId: model.id,
+          ...(model.variant === undefined ? {} : { variant: model.variant })
+        }
+      });
+      return 'mismatch';
+    }
+    run?.validatedAssistantIds.add(message.id);
+    if (execution.reportedModel === undefined) {
+      this.#store.updateExecutionReportedModel(
+        executionId,
+        {
+          providerId: execution.requestedModel.providerId,
+          modelId: model.id,
+          ...(model.variant === undefined ? {} : { variant: model.variant })
+        },
+        this.#now()
+      );
+    }
+    return 'matched';
   }
 
   async #issueInterrupt(executionId: string, port: NativeExecutionPort): Promise<void> {
@@ -1568,16 +1950,25 @@ export class RuntimeExecutionService {
     executionId: string,
     state: 'succeeded' | 'failed' | 'interrupted',
     reasonCode: string,
-    data: Readonly<Record<string, unknown>>
+    data: Readonly<Record<string, unknown>>,
+    nativeEvent?: { readonly id?: string; readonly durable?: { readonly aggregateID?: string; readonly seq?: number } }
   ): boolean {
     const now = this.#now();
     const changed = this.#store.finishExecution(executionId, state, reasonCode, now);
     if (!changed) return false;
+    const projected = record(projectValue(data)) ?? { outcome: state };
     this.#store.appendExecutionEvent({
       executionId,
       kind: 'terminal',
-      data,
-      occurredAt: now
+      data: projected,
+      occurredAt: now,
+      ...(nativeEvent?.id === undefined ? {} : { nativeEventId: nativeEvent.id }),
+      ...(nativeEvent?.durable?.aggregateID === undefined
+        ? {}
+        : { durableAggregateId: nativeEvent.durable.aggregateID }),
+      ...(nativeEvent?.durable?.seq === undefined
+        ? {}
+        : { durableSeq: nativeEvent.durable.seq })
     });
     const execution = this.#store.getExecution(executionId);
     if (execution !== undefined) {
@@ -1728,28 +2119,20 @@ export class RuntimeExecutionService {
         reasonCode: 'operation_receipt_missing'
       });
     }
-    if (execution.nativeInputId === undefined) {
-      // The claim may exist without a receipt after a process failure. Do not
-      // claim acceptance: the prompt was never persisted as dispatched.
-      return this.#receipt(operation.operationId, 'unknown', {
-        executionId: execution.executionId,
-        reasonCode: 'operation_receipt_missing',
-        ...(execution.nativeSessionId === undefined
-          ? {}
-          : {
-              nativeSessionRef: {
-                runtimeId: execution.runtimeId,
-                sessionId: execution.nativeSessionId
-              }
-            })
-      });
-    }
-    return this.#receipt(operation.operationId, 'accepted', {
+    // A local input intent is not Native Inbox acceptance. Without the
+    // persisted receipt the only honest answer is unknown, even when a native
+    // input id was generated before the prompt request returned.
+    return this.#receipt(operation.operationId, 'unknown', {
       executionId: execution.executionId,
-      nativeSessionRef: {
-        runtimeId: execution.runtimeId,
-        sessionId: execution.nativeSessionId!
-      }
+      reasonCode: 'operation_receipt_missing',
+      ...(execution.nativeSessionId === undefined
+        ? {}
+        : {
+            nativeSessionRef: {
+              runtimeId: execution.runtimeId,
+              sessionId: execution.nativeSessionId
+            }
+          })
     });
   }
 
