@@ -1591,6 +1591,415 @@ describe('W04B persistent execution gateway', () => {
     await run.runtime.close();
   });
 
+  it('reads, applies and reads back an ordered owned-Session permission policy', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root);
+    const runtimeId = await registered(run);
+    const first = await start(run, runtimeId, { text: 'permission base' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(first.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    const reference = first.nativeSessionRef!;
+    const initial = await run.runtime.nativeSessions.getPermissions(reference);
+    expect(initial.rules).toBeNull();
+    expect(initial.nativeSessionRef).toEqual(reference);
+    expect(initial.revision).toMatch(/^perm_sha256:/);
+
+    const rules = [
+      { action: 'read', resource: 'w04b-approval-nonce.txt', effect: 'ask' },
+      { action: 'read', resource: 'other.txt', effect: 'deny' }
+    ] as const;
+    const operation = operationId();
+    const applied = await run.runtime.nativeSessions.updatePermissions(reference, {
+      operationId: operation,
+      expectedRevision: initial.revision,
+      rules
+    });
+    expect(applied.status).toBe('applied');
+    expect(applied.policy?.rules).toEqual(rules);
+    expect(run.server.sessionPatches).toHaveLength(1);
+    expect(run.server.sessionPatches[0]!.body).toEqual({ permissions: rules });
+
+    const readback = await run.runtime.nativeSessions.getPermissions(reference);
+    expect(readback.rules).toEqual(rules);
+    expect(readback.revision).toBe(applied.policy?.revision);
+    expect(readback.revision).not.toBe(initial.revision);
+
+    expect(
+      await run.runtime.nativeSessions.updatePermissions(reference, {
+        operationId: operation,
+        expectedRevision: initial.revision,
+        rules
+      })
+    ).toEqual(applied);
+    expect(run.server.sessionPatches).toHaveLength(1);
+
+    const conflict = await run.runtime.nativeSessions.updatePermissions(reference, {
+      operationId: operation,
+      expectedRevision: initial.revision,
+      rules: [{ action: 'read', resource: 'changed.txt', effect: 'ask' }]
+    });
+    expect(conflict.status).toBe('rejected');
+    expect(conflict.reasonCode).toBe('operation_conflict');
+    expect(run.server.sessionPatches).toHaveLength(1);
+    await run.runtime.close();
+  });
+
+  it('keeps null and an explicit empty ruleset distinct and rejects a stale revision', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root);
+    const runtimeId = await registered(run);
+    const first = await start(run, runtimeId, { text: 'permission empty' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(first.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    const reference = first.nativeSessionRef!;
+    const initial = await run.runtime.nativeSessions.getPermissions(reference);
+    const empty = await run.runtime.nativeSessions.updatePermissions(reference, {
+      operationId: operationId(),
+      expectedRevision: initial.revision,
+      rules: []
+    });
+    expect(empty.status).toBe('applied');
+    expect(empty.policy?.rules).toEqual([]);
+    const emptyRead = await run.runtime.nativeSessions.getPermissions(reference);
+    expect(emptyRead.rules).toEqual([]);
+
+    const stale = await run.runtime.nativeSessions.updatePermissions(reference, {
+      operationId: operationId(),
+      expectedRevision: initial.revision,
+      rules: null
+    });
+    expect(stale.status).toBe('rejected');
+    expect(stale.reasonCode).toBe('permission_revision_conflict');
+    expect(run.server.sessionPatches).toHaveLength(1);
+
+    const cleared = await run.runtime.nativeSessions.updatePermissions(reference, {
+      operationId: operationId(),
+      expectedRevision: emptyRead.revision,
+      rules: null
+    });
+    expect(cleared.status).toBe('applied');
+    expect(cleared.policy?.rules).toBeNull();
+    const clearedRead = await run.runtime.nativeSessions.getPermissions(reference);
+    expect(clearedRead.rules).toBeNull();
+    expect(clearedRead.revision).not.toBe(emptyRead.revision);
+    expect(run.server.sessionPatches).toHaveLength(2);
+    await run.runtime.close();
+  });
+
+  it('serializes concurrent permission updates and validates bounded rules', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root);
+    const runtimeId = await registered(run);
+    const first = await start(run, runtimeId, { text: 'permission concurrency' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(first.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    const reference = first.nativeSessionRef!;
+    const initial = await run.runtime.nativeSessions.getPermissions(reference);
+    const operation = operationId();
+    const request = {
+      operationId: operation,
+      expectedRevision: initial.revision,
+      rules: [{ action: 'read', resource: 'concurrent.txt', effect: 'ask' }] as const
+    };
+    const receipts = await Promise.all([
+      run.runtime.nativeSessions.updatePermissions(reference, request),
+      run.runtime.nativeSessions.updatePermissions(reference, request)
+    ]);
+    expect(receipts.some((receipt) => receipt.status === 'applied')).toBe(true);
+    expect(run.server.sessionPatches).toHaveLength(1);
+
+    const invalid = [
+      { rules: [{ action: 'read', resource: 'x', effect: 'always' }] },
+      { rules: [{ action: 'read', resource: 'x', effect: 'ask', extra: true }] },
+      { rules: [{ action: 'read', resource: 'x\u0000y', effect: 'ask' }] },
+      { rules: Array.from({ length: 65 }, (_, index) => ({ action: 'read', resource: `r${index}`, effect: 'ask' })) }
+    ];
+    for (const candidate of invalid) {
+      await expect(
+        run.runtime.nativeSessions.updatePermissions(reference, {
+          operationId: operationId(),
+          expectedRevision: (await run.runtime.nativeSessions.getPermissions(reference)).revision,
+          rules: candidate.rules as never
+        })
+      ).rejects.toMatchObject({ reasonCode: 'invalid_permissions' });
+    }
+    expect(run.server.sessionPatches).toHaveLength(1);
+    await run.runtime.close();
+  });
+
+  it('does not treat a 2xx without matching readback as applied and keeps the claim', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root, {
+      hooks: {
+        beforeSessionPatch() {
+          return new Response(null, { status: 204 });
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const first = await start(run, runtimeId, { text: 'permission readback' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(first.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    const reference = first.nativeSessionRef!;
+    const initial = await run.runtime.nativeSessions.getPermissions(reference);
+    const operation = operationId();
+    const receipt = await run.runtime.nativeSessions.updatePermissions(reference, {
+      operationId: operation,
+      expectedRevision: initial.revision,
+      rules: [{ action: 'read', resource: 'never-applied.txt', effect: 'ask' }]
+    });
+    expect(receipt.status).toBe('unknown');
+    expect(receipt.reasonCode).toBe('permission_readback_mismatch');
+    expect(run.server.sessionPatches).toHaveLength(1);
+
+    const replay = await run.runtime.nativeSessions.updatePermissions(reference, {
+      operationId: operation,
+      expectedRevision: initial.revision,
+      rules: [{ action: 'read', resource: 'never-applied.txt', effect: 'ask' }]
+    });
+    expect(replay.status).toBe('unknown');
+    expect(run.server.sessionPatches).toHaveLength(1);
+
+    const blocked = await run.runtime.nativeSessions.updatePermissions(reference, {
+      operationId: operationId(),
+      expectedRevision: initial.revision,
+      rules: null
+    });
+    expect(blocked.status).toBe('busy');
+    expect(blocked.reasonCode).toBe('session_busy');
+    expect(run.server.sessionPatches).toHaveLength(1);
+    await run.runtime.close();
+  });
+
+  it('keeps an unknown lost permission response and refuses a Session already in use', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    let calls = 0;
+    const run = harness(root, {
+      hooks: {
+        beforeSessionPatch() {
+          return 'throw';
+        },
+        onPrompt(context) {
+          calls += 1;
+          if (calls > 1) {
+            const permission = {
+              id: 'perm_permission_busy',
+              sessionID: context.session.id,
+              action: 'file.write',
+              resources: ['notes.txt']
+            };
+            context.addPermission(permission);
+            context.emit({ type: 'permission.asked', data: permission });
+            return;
+          }
+          context.started();
+          context.complete('succeeded');
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const first = await start(run, runtimeId, { text: 'permission lost' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(first.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    const reference = first.nativeSessionRef!;
+    const initial = await run.runtime.nativeSessions.getPermissions(reference);
+    const lost = await run.runtime.nativeSessions.updatePermissions(reference, {
+      operationId: operationId(),
+      expectedRevision: initial.revision,
+      rules: [{ action: 'read', resource: 'lost.txt', effect: 'ask' }]
+    });
+    expect(lost.status).toBe('unknown');
+    expect(lost.reasonCode).toBe('permission_update_unknown');
+
+    const sameSession = await start(run, runtimeId, { text: 'blocked by unknown claim' }, {
+      nativeSessionRef: reference
+    });
+    expect(sameSession.status).toBe('busy');
+    expect(sameSession.reasonCode).toBe('session_busy');
+
+    const active = await start(run, runtimeId, { text: 'occupy a second Session' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(active.executionId!);
+      return value.state === 'waiting' ? value : undefined;
+    });
+    const activePermissions = await run.runtime.nativeSessions.getPermissions(
+      active.nativeSessionRef!
+    );
+    const busy = await run.runtime.nativeSessions.updatePermissions(active.nativeSessionRef!, {
+      operationId: operationId(),
+      expectedRevision: activePermissions.revision,
+      rules: null
+    });
+    expect(busy.status).toBe('busy');
+    expect(busy.reasonCode).toBe('session_busy');
+    expect(run.server.sessionPatches).toHaveLength(1);
+    await run.runtime.close();
+  });
+
+  it('denies permission access before any native read or write', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const authorizer: RuntimeAuthorizer = {
+      authorize(action) {
+        if (action === 'session.permissions.get' || action === 'session.permissions.update') {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            'permission policy denied',
+            'runtime_preparation_denied'
+          );
+        }
+      }
+    };
+    const run = harness(root, { authorizer });
+    const runtimeId = await registered(run);
+    const first = await start(run, runtimeId, { text: 'permission denied' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(first.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    const reference = first.nativeSessionRef!;
+    await expect(run.runtime.nativeSessions.getPermissions(reference)).rejects.toMatchObject({
+      reasonCode: 'runtime_preparation_denied'
+    });
+    await expect(
+      run.runtime.nativeSessions.updatePermissions(reference, {
+        operationId: operationId(),
+        expectedRevision: 'perm_sha256:unknown',
+        rules: [{ action: 'read', resource: 'denied.txt', effect: 'ask' }]
+      })
+    ).rejects.toMatchObject({ reasonCode: 'runtime_preparation_denied' });
+    expect(run.server.sessionPatches).toHaveLength(0);
+    expect(
+      run.db.prepare('SELECT COUNT(*) AS count FROM runtime_permission_operations').get()
+    ).toMatchObject({ count: 0 });
+    await run.runtime.close();
+  });
+
+  it('uses a matching live managed context to read the original owned Session', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const firstRun = harness(root);
+    const runtimeId = await registered(firstRun);
+    const first = await start(firstRun, runtimeId, { text: 'context fallback' });
+    await waitFor(async () => {
+      const value = await firstRun.runtime.executions.observe(first.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    const reference = first.nativeSessionRef!;
+    await firstRun.runtime.close();
+
+    let next = 0;
+    const secondSpawner = firstRun.spawner;
+    const second = createRuntimeModule({
+      database: firstRun.db as unknown as RuntimeDatabase,
+      dataRoot: root,
+      probeVersion: async () => 'v2.2.7',
+      secretReader: {
+        async read(_context, credentialId) {
+          return { credentialId, version: 7, value: SECRET };
+        }
+      } satisfies RuntimeSecretReader,
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      processSpawner: secondSpawner,
+      findFreePort: async () => secondSpawner.nextPort(),
+      fetchImpl: firstRun.server.fetchImpl,
+      metadataPollIntervalMs: 1,
+      moveConfirmIntervalMs: 1,
+      idFactory: () => `00000000-0000-4000-9000-${String(++next).padStart(12, '0')}`
+    });
+    try {
+      const preparation = await second.nativeSessions.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: root,
+        settings: settings()
+      });
+      expect(preparation.runtimeId).toBe(runtimeId);
+      const policy = await second.nativeSessions.getPermissions(reference);
+      expect(policy.nativeSessionRef).toEqual(reference);
+      expect(policy.rules).toBeNull();
+      const applied = await second.nativeSessions.updatePermissions(reference, {
+        operationId: operationId(),
+        expectedRevision: policy.revision,
+        rules: [{ action: 'read', resource: 'fallback.txt', effect: 'ask' }]
+      });
+      expect(applied.status).toBe('applied');
+      expect(applied.policy?.rules).toEqual([
+        { action: 'read', resource: 'fallback.txt', effect: 'ask' }
+      ]);
+    } finally {
+      await second.close();
+    }
+  });
+
+  it('converges an unknown permission operation from the observed target policy only', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    let patches = 0;
+    const run = harness(root, {
+      hooks: {
+        beforeSessionPatch(session, body) {
+          patches += 1;
+          if (patches === 1) {
+            session.permissions = body.permissions;
+            return 'throw';
+          }
+          return undefined;
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const first = await start(run, runtimeId, { text: 'permission converge' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(first.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    const reference = first.nativeSessionRef!;
+    const initial = await run.runtime.nativeSessions.getPermissions(reference);
+    const operation = operationId();
+    const target = [{ action: 'read', resource: 'converge.txt', effect: 'ask' }];
+    const lost = await run.runtime.nativeSessions.updatePermissions(reference, {
+      operationId: operation,
+      expectedRevision: initial.revision,
+      rules: target
+    });
+    expect(lost.status).toBe('unknown');
+    expect(run.server.sessionPatches).toHaveLength(1);
+
+    const converged = await run.runtime.nativeSessions.updatePermissions(reference, {
+      operationId: operation,
+      expectedRevision: initial.revision,
+      rules: target
+    });
+    expect(converged.status).toBe('applied');
+    expect(converged.policy?.rules).toEqual(target);
+    expect(run.server.sessionPatches).toHaveLength(1);
+
+    const next = await run.runtime.nativeSessions.updatePermissions(reference, {
+      operationId: operationId(),
+      expectedRevision: converged.policy!.revision,
+      rules: null
+    });
+    expect(next.status).toBe('applied');
+    expect(run.server.sessionPatches).toHaveLength(2);
+    await run.runtime.close();
+  });
+
   it('reads a persisted operation from a fresh module without dispatching again', async () => {
     const root = temporaryDirectory();
     temporaryDirectories.push(root);

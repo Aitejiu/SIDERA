@@ -8,6 +8,7 @@ import {
   parseIntegrationEnvelope,
   parseInterruptResponse,
   parseInboxList,
+  parsePermissionRules,
   parseInboxUserEnvelope,
   parseMcpList,
   parseMessageEnvelope,
@@ -23,6 +24,7 @@ import {
   type NativeConfigEntry,
   type NativeEvent,
   type NativeInboxItem,
+  type NativePermissionRule,
   type NativeIntegrationInfo,
   type NativeMcpServer,
   type NativeModelInfo,
@@ -406,6 +408,7 @@ export class OpenCodeHttpClient {
       readonly title?: string | null;
       readonly metadata?: Readonly<Record<string, unknown>> | null;
       readonly archived?: boolean;
+      readonly permissions?: readonly NativePermissionRule[] | null;
     }
   ): Promise<void> {
     await this.#request(

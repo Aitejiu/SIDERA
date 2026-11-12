@@ -231,7 +231,9 @@ export type RuntimeAuthorizedAction =
   | 'execution.interrupt'
   | 'execution.approval'
   | 'execution.reconcile'
-  | 'execution.move';
+  | 'execution.move'
+  | 'session.permissions.get'
+  | 'session.permissions.update';
 
 export interface RuntimeAuthorizeContext {
   readonly actor: 'local-owner';
@@ -245,10 +247,46 @@ export interface RuntimeAuthorizeContext {
   readonly nativeSessionRef?: NativeSessionRef;
   readonly operationId?: Uuid;
   readonly executionId?: Uuid;
+  readonly expectedRevision?: string;
+  readonly permissionRules?: readonly RuntimePermissionRule[] | null;
 }
 
 export interface RuntimeAuthorizer {
   authorize(action: RuntimeAuthorizedAction, context: RuntimeAuthorizeContext): void;
+}
+
+export type RuntimePermissionEffect = 'allow' | 'deny' | 'ask';
+
+/** Ordered Native Session permission rule. Order is semantic. */
+export interface RuntimePermissionRule {
+  readonly action: string;
+  readonly resource: string;
+  readonly effect: RuntimePermissionEffect;
+}
+
+/** Null means no Session-level override; [] is an explicit empty ruleset. */
+export interface RuntimeSessionPermissionPolicy {
+  readonly contractVersion: WorkbenchContractVersion;
+  readonly nativeSessionRef: NativeSessionRef;
+  readonly rules: readonly RuntimePermissionRule[] | null;
+  /** Opaque content fingerprint of the Session identity and ordered rules. */
+  readonly revision: string;
+  readonly observedAt: IsoDateTime;
+}
+
+export interface RuntimeSessionPermissionUpdate {
+  readonly operationId: Uuid;
+  readonly expectedRevision: string;
+  readonly rules: readonly RuntimePermissionRule[] | null;
+}
+
+export interface RuntimeSessionPermissionReceipt {
+  readonly contractVersion: WorkbenchContractVersion;
+  readonly operationId: Uuid;
+  readonly nativeSessionRef: NativeSessionRef;
+  readonly status: 'applied' | 'busy' | 'rejected' | 'unknown';
+  readonly policy?: RuntimeSessionPermissionPolicy;
+  readonly reasonCode?: string;
 }
 
 export interface RuntimePreparationRequest {
@@ -295,5 +333,10 @@ export interface RuntimeNativeSessionService {
   /** Explicit alias for reconciling an unverified owned native id. */
   reconcileSession(reference: string | NativeSessionRef): Promise<RuntimeNativeSession>;
   moveSession(nativeSessionId: string, directory: string): Promise<RuntimeNativeSession>;
+  getPermissions(reference: string | NativeSessionRef): Promise<RuntimeSessionPermissionPolicy>;
+  updatePermissions(
+    reference: string | NativeSessionRef,
+    request: RuntimeSessionPermissionUpdate
+  ): Promise<RuntimeSessionPermissionReceipt>;
   dispose(): Promise<void>;
 }

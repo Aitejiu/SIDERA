@@ -65,6 +65,18 @@ export interface RuntimeOperationRow {
   readonly updatedAt: string;
 }
 
+export interface RuntimePermissionOperationRow {
+  readonly operationId: string;
+  readonly nativeSessionId: string;
+  readonly runtimeId: string;
+  readonly expectedRevision: string;
+  readonly requestHash: string;
+  readonly status: string;
+  readonly receiptJson?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
 export interface RuntimeExecutionRow {
   readonly executionId: string;
   readonly operationId: string;
@@ -291,6 +303,21 @@ export class RuntimeStore {
       .get(preparationId);
     if (!row) return undefined;
     const value = record(row);
+    return {
+      preparationId: string(value.preparation_id),
+      runtimeId: string(value.runtime_id),
+      scopeId: string(value.scope_id),
+      snapshotHash: string(value.snapshot_hash),
+      processId: string(value.process_id),
+      agentId: string(value.agent_id),
+      model: JSON.parse(string(value.model_json)) as ModelSelection,
+      workspaceDirectory: string(value.workspace_directory),
+      configPath: string(value.config_path),
+      createdAt: string(value.created_at)
+    };
+  }
+
+  #preparationRow(value: Readonly<Record<string, unknown>>): RuntimePreparationRow {
     return {
       preparationId: string(value.preparation_id),
       runtimeId: string(value.runtime_id),
@@ -1176,10 +1203,160 @@ export class RuntimeStore {
       .run(now, executionId);
   }
 
+  getPermissionOperation(operationId: string): RuntimePermissionOperationRow | undefined {
+    const row = this.#db
+      .prepare('SELECT * FROM runtime_permission_operations WHERE operation_id = ?')
+      .get(operationId);
+    if (!row) return undefined;
+    const value = record(row);
+    return {
+      operationId: string(value.operation_id),
+      nativeSessionId: string(value.native_session_id),
+      runtimeId: string(value.runtime_id),
+      expectedRevision: string(value.expected_revision),
+      requestHash: string(value.request_hash),
+      status: string(value.status),
+      ...(value.receipt_json === null || value.receipt_json === undefined
+        ? {}
+        : { receiptJson: string(value.receipt_json) }),
+      createdAt: string(value.created_at),
+      updatedAt: string(value.updated_at)
+    };
+  }
+
+  /**
+   * Fix the permission operation identity and claim the Session in one
+   * transaction. Certificate updates share the execution/move claim namespace.
+   */
+  tryBeginPermissionOperation(input: {
+    readonly operationId: string;
+    readonly requestHash: string;
+    readonly nativeSessionId: string;
+    readonly runtimeId: string;
+    readonly expectedRevision: string;
+    readonly now: string;
+  }):
+    | { readonly status: 'accepted' }
+    | { readonly status: 'operation_exists'; readonly operation: RuntimePermissionOperationRow }
+    | { readonly status: 'session_busy' } {
+    return this.#db.transaction(() => {
+      const existing = this.getPermissionOperation(input.operationId);
+      if (existing) return { status: 'operation_exists', operation: existing } as const;
+      const claim = this.#db
+        .prepare('SELECT claim_id FROM runtime_session_claims WHERE native_session_id = ?')
+        .get(input.nativeSessionId);
+      if (claim !== undefined) return { status: 'session_busy' } as const;
+      this.#db
+        .prepare(
+          `INSERT INTO runtime_permission_operations
+           (operation_id, native_session_id, runtime_id, expected_revision, request_hash,
+            status, receipt_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'preparing', NULL, ?, ?)`
+        )
+        .run(
+          input.operationId,
+          input.nativeSessionId,
+          input.runtimeId,
+          input.expectedRevision,
+          input.requestHash,
+          input.now,
+          input.now
+        );
+      this.#db
+        .prepare(
+          `INSERT INTO runtime_session_claims
+           (native_session_id, claim_id, kind, created_at) VALUES (?, ?, 'permission', ?)`
+        )
+        .run(input.nativeSessionId, input.operationId, input.now);
+      return { status: 'accepted' } as const;
+    })();
+  }
+
+  /** Persist a definite busy outcome without taking a Session claim. */
+  recordPermissionOperation(input: {
+    readonly operationId: string;
+    readonly requestHash: string;
+    readonly nativeSessionId: string;
+    readonly runtimeId: string;
+    readonly expectedRevision: string;
+    readonly now: string;
+  }): void {
+    this.#db
+      .prepare(
+        `INSERT INTO runtime_permission_operations
+         (operation_id, native_session_id, runtime_id, expected_revision, request_hash,
+          status, receipt_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'busy', NULL, ?, ?)
+         ON CONFLICT(operation_id) DO NOTHING`
+      )
+      .run(
+        input.operationId,
+        input.nativeSessionId,
+        input.runtimeId,
+        input.expectedRevision,
+        input.requestHash,
+        input.now,
+        input.now
+      );
+  }
+
+  /**
+   * Persist a permission receipt. `applied` is terminal evidence and cannot be
+   * regressed by a late transport failure from the same operation.
+   */
+  setPermissionOperationReceipt(
+    operationId: string,
+    status: 'applied' | 'busy' | 'rejected' | 'unknown' | 'submitting',
+    receiptJson: string,
+    now: string
+  ): boolean {
+    const result = this.#db
+      .prepare(
+        `UPDATE runtime_permission_operations
+         SET status = ?, receipt_json = ?, updated_at = ?
+         WHERE operation_id = ? AND status <> 'applied'`
+      )
+      .run(status, receiptJson, now, operationId);
+    return result.changes === 1;
+  }
+
+  releasePermissionClaim(nativeSessionId: string, operationId: string): boolean {
+    const result = this.#db
+      .prepare(
+        'DELETE FROM runtime_session_claims WHERE native_session_id = ? AND claim_id = ? AND kind = ?'
+      )
+      .run(nativeSessionId, operationId, 'permission');
+    return result.changes === 1;
+  }
+
+  listPreparationsForContext(input: {
+    readonly runtimeId: string;
+    readonly scopeId: string;
+    readonly snapshotHash: string;
+    readonly agentId: string;
+    readonly workspaceDirectory: string;
+  }): readonly RuntimePreparationRow[] {
+    return this.#db
+      .prepare(
+        `SELECT * FROM runtime_preparations
+         WHERE runtime_id = ? AND scope_id = ? AND snapshot_hash = ? AND agent_id = ?
+           AND workspace_directory = ?
+         ORDER BY created_at DESC`
+      )
+      .all(
+        input.runtimeId,
+        input.scopeId,
+        input.snapshotHash,
+        input.agentId,
+        input.workspaceDirectory
+      )
+      .map((row) => this.#preparationRow(record(row)));
+  }
+
   tryClaimSession(
     nativeSessionId: string,
     claimId: string,
-    kind: 'execution' | 'move',
+    kind: 'execution' | 'move' | 'permission',
     now: string
   ): boolean {
     const result = this.#db

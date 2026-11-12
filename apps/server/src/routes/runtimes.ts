@@ -1,6 +1,10 @@
 import type { FastifyInstance } from 'fastify';
 
-import { RuntimeModuleError, type RuntimeModule } from '@workbench/runtime';
+import {
+  RuntimeModuleError,
+  type RuntimeModule,
+  type RuntimePermissionRule
+} from '@workbench/runtime';
 
 function bodyObject(body: unknown): Record<string, unknown> {
   if (typeof body !== 'object' || body === null || Array.isArray(body)) {
@@ -47,6 +51,74 @@ export function registerRuntimeRoutes(app: FastifyInstance, runtime: RuntimeModu
   app.get('/api/runtimes/:runtimeId', async (request) => ({
     data: await runtime.installations.describe((request.params as { runtimeId: string }).runtimeId)
   }));
+
+  app.get('/api/runtimes/:runtimeId/sessions/:sessionId/permissions', async (request) => {
+    const runtimeId = (request.params as { runtimeId?: string }).runtimeId;
+    const sessionId = (request.params as { sessionId?: string }).sessionId;
+    if (typeof runtimeId !== 'string' || typeof sessionId !== 'string') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'A runtime and Session id are required.',
+        'invalid_request'
+      );
+    }
+    return {
+      data: await runtime.nativeSessions.getPermissions({ runtimeId, sessionId })
+    };
+  });
+
+  app.put('/api/runtimes/:runtimeId/sessions/:sessionId/permissions', async (request) => {
+    const runtimeId = (request.params as { runtimeId?: string }).runtimeId;
+    const sessionId = (request.params as { sessionId?: string }).sessionId;
+    if (typeof runtimeId !== 'string' || typeof sessionId !== 'string') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'A runtime and Session id are required.',
+        'invalid_request'
+      );
+    }
+    const body = bodyObject(request.body);
+    for (const key of Object.keys(body)) {
+      if (key !== 'operationId' && key !== 'expectedRevision' && key !== 'rules') {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          `Request contains unknown field '${key}'.`,
+          'invalid_request'
+        );
+      }
+    }
+    if (!('rules' in body)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        "'rules' is required; use null to restore Session inheritance.",
+        'invalid_request'
+      );
+    }
+    if (typeof body.operationId !== 'string' || body.operationId.trim() === '') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        "'operationId' must be a non-empty string.",
+        'invalid_request'
+      );
+    }
+    if (typeof body.expectedRevision !== 'string' || body.expectedRevision === '') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        "'expectedRevision' must be a non-empty string.",
+        'invalid_request'
+      );
+    }
+    return {
+      data: await runtime.nativeSessions.updatePermissions(
+        { runtimeId, sessionId },
+        {
+          operationId: body.operationId,
+          expectedRevision: body.expectedRevision,
+          rules: body.rules as readonly RuntimePermissionRule[] | null
+        }
+      )
+    };
+  });
 }
 
 export function runtimeErrorStatus(error: RuntimeModuleError): number {
@@ -69,6 +141,7 @@ export function runtimeErrorStatus(error: RuntimeModuleError): number {
     case 'workspace_unavailable':
     case 'session_scope_mismatch':
     case 'session_directory_mismatch':
+    case 'invalid_permissions':
       return 400;
     case 'operation_conflict':
     case 'approval_reply_conflict':

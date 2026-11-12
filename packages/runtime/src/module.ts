@@ -18,6 +18,8 @@ import {
   type RuntimePreparation,
   type RuntimePreparationRequest,
   type RuntimeSecretReader,
+  type RuntimeSessionPermissionPolicy,
+  type RuntimeSessionPermissionReceipt,
   type StopReceipt,
   type Uuid
 } from './contracts.js';
@@ -229,6 +231,14 @@ class UnavailableNativeSessionService implements RuntimeNativeSessionService {
   }
 
   async moveSession(): Promise<RuntimeNativeSession> {
+    throw this.#unavailable();
+  }
+
+  async getPermissions(): Promise<RuntimeSessionPermissionPolicy> {
+    throw this.#unavailable();
+  }
+
+  async updatePermissions(): Promise<RuntimeSessionPermissionReceipt> {
     throw this.#unavailable();
   }
 

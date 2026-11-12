@@ -30,6 +30,11 @@ export interface ExecutionFakeHooks {
     readonly session: Record<string, any>;
     readonly emit: (event: Omit<NativeEvent, 'created'> & { created?: number }) => void;
   }) => boolean | undefined;
+  /** Override a Session PATCH, or 'throw' for a lost transport response. */
+  readonly beforeSessionPatch?: (
+    session: Record<string, any>,
+    body: Record<string, any>
+  ) => Response | 'throw' | undefined;
   /** Return a Response to override prompt dispatch, or 'throw' for a lost response. */
   readonly beforePrompt?: (
     session: Record<string, any>,
@@ -53,10 +58,13 @@ export interface ExecutionFake {
   readonly replies: Array<{ readonly sessionID: string; readonly requestId: string; readonly body: Record<string, any> }>;
   readonly messages: Map<string, Record<string, any>[]>;
   readonly permissions: Map<string, Record<string, any>[]>;
+  readonly inbox: Map<string, Record<string, any>[]>;
+  readonly sessionPatches: Array<{ readonly sessionID: string; readonly body: Record<string, any> }>;
   readonly eventCount: number;
   readonly openSubscribers: number;
   seedMessage(sessionID: string, message: Record<string, any>): void;
   seedPermission(sessionID: string, permission: Record<string, any>): void;
+  seedInbox(sessionID: string, item: Record<string, any>): void;
   emit(sessionID: string, event: Omit<NativeEvent, 'created'> & { created?: number }): void;
   emitRaw(event: Record<string, unknown>): void;
   closeSubscribers(): void;
@@ -78,6 +86,8 @@ export function createExecutionFake(
   const subscribers = new Set<Subscriber>();
   const messages = new Map<string, Record<string, any>[]>();
   const permissions = new Map<string, Record<string, any>[]>();
+  const inbox = new Map<string, Record<string, any>[]>();
+  const sessionPatches: Array<{ sessionID: string; body: Record<string, any> }> = [];
   const prompts: Array<{ sessionID: string; body: Record<string, any> }> = [];
   const promptRejections: string[] = [];
   const replies: Array<{ sessionID: string; requestId: string; body: Record<string, any> }> = [];
@@ -359,6 +369,11 @@ export function createExecutionFake(
       return message ? Response.json({ data: message }) : notFound();
     }
 
+    if (isSessionPath && parts[3] === 'inbox' && method === 'GET') {
+      if (!session) return notFound();
+      return Response.json({ data: list(inbox, sessionID) });
+    }
+
     if (isSessionPath && parts[3] === 'permission' && method === 'GET') {
       if (!session) return notFound();
       const all = list(permissions, sessionID);
@@ -426,8 +441,13 @@ export function createExecutionFake(
     if (isSessionPath && parts.length === 3 && method === 'PATCH') {
       if (!session) return notFound();
       const body = JSON.parse(String(init.body ?? '{}')) as Record<string, any>;
+      sessionPatches.push({ sessionID, body });
+      const hooked = hooks.beforeSessionPatch?.(session, body);
+      if (hooked === 'throw') throw new TypeError('fixture lost session patch response');
+      if (hooked !== undefined) return hooked;
       if ('metadata' in body) session.metadata = body.metadata;
       if ('title' in body) session.title = body.title;
+      if ('permissions' in body) session.permissions = body.permissions;
       session.time = { ...(session.time ?? {}), updated: Date.now() };
       return new Response(null, { status: 204 });
     }
@@ -442,6 +462,8 @@ export function createExecutionFake(
     replies,
     messages,
     permissions,
+    inbox,
+    sessionPatches,
     get eventCount() {
       return emitted;
     },
@@ -453,6 +475,9 @@ export function createExecutionFake(
     },
     seedPermission(sessionID, permission) {
       list(permissions, sessionID).push(permission);
+    },
+    seedInbox(sessionID, item) {
+      list(inbox, sessionID).push(item);
     },
     emit,
     emitRaw(event) {

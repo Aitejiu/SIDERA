@@ -3,7 +3,7 @@ export interface ModuleMigration {
   readonly statements: readonly string[];
 }
 
-export const RUNTIME_SCHEMA_VERSION = 5;
+export const RUNTIME_SCHEMA_VERSION = 6;
 
 export const runtimeMigrations: readonly ModuleMigration[] = [
   {
@@ -170,6 +170,24 @@ export const runtimeMigrations: readonly ModuleMigration[] = [
         kind TEXT NOT NULL,
         created_at TEXT NOT NULL
       );`
+    ]
+  },
+  {
+    id: '0006-runtime-session-permission-operations',
+    statements: [
+      `CREATE TABLE runtime_permission_operations (
+        operation_id TEXT PRIMARY KEY,
+        native_session_id TEXT NOT NULL,
+        runtime_id TEXT NOT NULL,
+        expected_revision TEXT NOT NULL,
+        request_hash TEXT NOT NULL,
+        status TEXT NOT NULL,
+        receipt_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );`,
+      `CREATE INDEX runtime_permission_operations_session
+       ON runtime_permission_operations(native_session_id, created_at);`
     ]
   }
 ];

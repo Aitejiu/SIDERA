@@ -40,6 +40,14 @@ export interface NativeModelInfo {
   readonly enabled: boolean;
 }
 
+export type NativePermissionEffect = 'allow' | 'deny' | 'ask';
+
+export interface NativePermissionRule {
+  readonly action: string;
+  readonly resource: string;
+  readonly effect: NativePermissionEffect;
+}
+
 export interface NativeSessionInfo {
   readonly id: string;
   readonly projectID: string;
@@ -50,6 +58,8 @@ export interface NativeSessionInfo {
   readonly subpath?: string;
   readonly outcome?: 'succeeded' | 'failed' | 'interrupted';
   readonly metadata?: Readonly<Record<string, unknown>>;
+  /** undefined = field absent, null = explicit Session-level inheritance. */
+  readonly permissions?: readonly NativePermissionRule[] | null;
   readonly time: {
     readonly created: number;
     readonly updated: number;
@@ -264,6 +274,12 @@ export function parseSessionInfo(value: unknown): NativeSessionInfo {
   const subpath = optionalString(record.subpath);
   const model = record.model === undefined ? undefined : parseModelRef(record.model, 'session.model');
   const metadata = isRecord(record.metadata) ? record.metadata : undefined;
+  const permissions =
+    record.permissions === undefined
+      ? undefined
+      : record.permissions === null
+        ? null
+        : parsePermissionRules(record.permissions);
   const outcome =
     record.outcome === 'succeeded' || record.outcome === 'failed' || record.outcome === 'interrupted'
       ? record.outcome
@@ -276,8 +292,27 @@ export function parseSessionInfo(value: unknown): NativeSessionInfo {
     ...(model === undefined ? {} : { model }),
     ...(subpath === undefined ? {} : { subpath }),
     ...(metadata === undefined ? {} : { metadata }),
+    ...(permissions === undefined ? {} : { permissions }),
     ...(outcome === undefined ? {} : { outcome })
   };
+}
+
+export function parsePermissionRules(value: unknown): readonly NativePermissionRule[] {
+  if (!Array.isArray(value)) {
+    throw new OpenCodeProtocolError('session.permissions', 'expected an array');
+  }
+  return value.map((item, index) => {
+    const rule = requireRecord(item, `session.permissions[${index}]`);
+    const action = requireString(rule.action, `session.permissions[${index}].action`);
+    const resource = requireString(rule.resource, `session.permissions[${index}].resource`);
+    if (rule.effect !== 'allow' && rule.effect !== 'deny' && rule.effect !== 'ask') {
+      throw new OpenCodeProtocolError(
+        `session.permissions[${index}].effect`,
+        'expected allow, deny or ask'
+      );
+    }
+    return { action, resource, effect: rule.effect };
+  });
 }
 
 export function parseSessionEnvelope(value: unknown): NativeSessionInfo {

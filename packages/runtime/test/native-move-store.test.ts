@@ -157,7 +157,7 @@ describe('runtime move reservation store transitions', () => {
   });
 
   it('backfills reservation identity for a pre-0003 pending move without losing it', () => {
-    expect(RUNTIME_SCHEMA_VERSION).toBe(5);
+    expect(RUNTIME_SCHEMA_VERSION).toBe(6);
     const db = databaseThrough(2);
     insertSession(db, '/d0');
     db.prepare(
@@ -191,6 +191,43 @@ describe('runtime move reservation store transitions', () => {
 });
 
 describe('runtime session claims and terminal immutability', () => {
+  it('upgrades an applied 0005 store to 0006 without losing executions or claims', () => {
+    const db = databaseThrough(4);
+    insertSession(db, '/d0');
+    const executionId = randomUUID();
+    const operationId = randomUUID();
+    db.prepare(
+      `INSERT INTO runtime_operations
+       (operation_id, request_hash, status, receipt_json, created_at, updated_at)
+       VALUES (?, 'hash', 'accepted', NULL, ?, ?)`
+    ).run(operationId, '2026-11-13T00:00:00.000Z', '2026-11-13T00:00:00.000Z');
+    db.prepare(
+      `INSERT INTO runtime_executions
+       (execution_id, operation_id, runtime_id, scope_id, native_session_id, preparation_id,
+        state, reason_code, requested_model_json, created_at, updated_at)
+       VALUES (?, ?, '11111111-1111-4111-8111-111111111111',
+        '22222222-2222-4222-8222-222222222222', ?, NULL, 'succeeded',
+        'native_succeeded', '{}', ?, ?)`
+    ).run(executionId, operationId, SESSION_ID, '2026-11-13T00:00:00.000Z', '2026-11-13T00:00:00.000Z');
+    for (const statement of runtimeMigrations[4]!.statements) db.exec(statement);
+    for (const statement of runtimeMigrations[5]!.statements) db.exec(statement);
+    const store = new RuntimeStore(db as unknown as RuntimeDatabase);
+    expect(store.getExecution(executionId)).toMatchObject({
+      state: 'succeeded',
+      claimActive: false
+    });
+    expect(
+      store.tryBeginPermissionOperation({
+        operationId: randomUUID(),
+        requestHash: 'permission-hash',
+        nativeSessionId: SESSION_ID,
+        runtimeId: '11111111-1111-4111-8111-111111111111',
+        expectedRevision: 'perm_sha256:old',
+        now: '2026-11-13T00:00:00.000Z'
+      })
+    ).toEqual({ status: 'accepted' });
+  });
+
   it('holds exclusive session claims and never rewrites a terminal execution', () => {
     const db = databaseThrough();
     const store = new RuntimeStore(db as unknown as RuntimeDatabase);

@@ -67,8 +67,9 @@ W02 的 OpenCode 协议探针位于 `src/adapters/opencode`。探针代码和证
 - reconcile 按原 input 精确 GET，再 cursor 分页收集本轮 assistant/helper；逐条核验 owned alias/model/variant。每条都验证，任一条偏差为 `route_mismatch`；`time.completed`+`finish=tool-calls` 或 Native busy 不结束，只有真实 terminal 或已验证 idle outcome 才终态。输入缺失且空闲才判 `native_input_not_observed`，从不重发 prompt。
 - interrupt 先持久 intent；prompt/Inbox 在途时保持 requested，Inbox 返回后才调用 native interrupt，避免 stop/accept 竞态。`replyApproval` 用 operationId 幂等，先确认 request 属于本 Session，再持久回复身份并调用 native；unknown 重试只读原 pending 列表，不换账号或新建 session。
 - `requestedModel` 来自请求快照；`reportedModel` 只在真实消息的 alias/model/variant 与 owned preparation 匹配后回填 canonical 值，否则保持缺失。首条匹配后仍继续核验后续 assistant/helper；偏差直接 `route_mismatch`，不复制请求值。
-- `moveSession` 是 gateway 的 owned/idle 入口，仍复用 0003 reservation 的条件转换；活动执行占用 Session 时拒绝。`RuntimeModule.close()` 先终止内存 stream、把活动 execution 记为 `unknown/runtime_closed`，再释放进程；不伪造 terminal。
-- 迁移 0004 增加 executions、execution events、approvals、活动 Session 唯一索引和安装活动索引；0005 增加 claim_active、当前轮 durable baseline aggregate 与 execution/move 共用的 Session claim。server 只做薄 HTTP 映射（`/api/runtimes/:runtimeId/executions`、`/api/operations/:id`、`/api/executions/:id[/events|/interrupt|/reconcile|/approvals/:requestId/reply]`、Session move）。
+- `moveSession` 是 gateway 的 owned/idle 入口，仍复用 0003 reservation 的条件转换；活动执行占用 Session 时拒绝。
+- `getPermissions/updatePermissions` 只操作 owned Session；有序规则/null 与 [] 区分，revision 是内容指纹。update 先校验/授权/持久 intent/取得共享 claim，再核对 idle/Inbox/approval/expectedRevision，只 PATCH permissions 并读回；2xx 不等于 applied，unknown 保留 claim 且不重复 PATCH。`RuntimeModule.close()` 先终止内存 stream、把活动 execution 记为 `unknown/runtime_closed`，再释放进程；不伪造 terminal。
+- 迁移 0004 增加 executions、execution events、approvals、活动 Session 唯一索引和安装活动索引；0005 增加 claim_active、当前轮 durable baseline aggregate 与 execution/move 共用的 Session claim；0006 增加 owned Session 权限操作 intent/receipt，并将 permission update 纳入同一 Session claim。server 只做薄 HTTP 映射（`/api/runtimes/:runtimeId/executions`、`/api/operations/:id`、`/api/executions/:id[/events|/interrupt|/reconcile|/approvals/:requestId/reply]`、Session move）。
 - W04B 工程验收只使用 provider-free fake：真实 Provider Key、真实 Native prompt/SSE/审批、UI 与人工体验仍未验证，等独立 LIVE GO。
 
 

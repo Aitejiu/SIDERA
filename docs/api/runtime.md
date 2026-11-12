@@ -4,7 +4,7 @@ The `@workbench/runtime` module owns native installation registration, preparati
 
 ## Composition
 
-Call `createRuntimeModule` with a SQLite-compatible `RuntimeDatabase`, a `dataRoot`, a versioned `RuntimeSecretReader`, and a `RuntimeAuthorizer`. Apply `runtimeMigrations` (schema version 4) through the host's migration runner. Importing the module does not open a database, read a secret, probe an installation, spawn a process, or call a provider.
+Call `createRuntimeModule` with a SQLite-compatible `RuntimeDatabase`, a `dataRoot`, a versioned `RuntimeSecretReader`, and a `RuntimeAuthorizer`. Apply `runtimeMigrations` (schema version 6) through the host's migration runner. Importing the module does not open a database, read a secret, probe an installation, spawn a process, or call a provider.
 
 When persistence, `dataRoot`, a secret reader, and an authorizer are present, the module exposes a real `RuntimeExecutionGateway`. Without them, execution methods return `runtime_unavailable` / `not_implemented` instead of fabricated success. An injected gateway replaces the built-in one; the module does not wrap or reinterpret it.
 
@@ -22,6 +22,8 @@ All native operations are authorized by the injected `RuntimeAuthorizer`. The bu
 | `replyApproval(executionId, reply)` | Reply to one pending native permission request idempotently. |
 | `reconcile(executionId)` | Re-read the owned native Session/messages to resolve an unknown outcome. Never re-prompts. |
 | `moveSession(reference, directory)` | Move an owned, idle native Session to a real accessible directory. |
+| `getPermissions(reference)` | Read the owned Session's ordered Native permission policy and content revision. |
+| `updatePermissions(reference, request)` | Persist intent, claim the Session, update only `permissions`, read back, and report applied/busy/rejected/unknown. |
 
 `RuntimeExecutionRequest` carries a caller-stable `operationId`, `runtimeId`, absolute `workspaceDirectory`, `input.text`, resolved settings (including `scopeId` and an explicit model), and an optional owned `nativeSessionRef`. Settings are a snapshot; later role edits do not change a running execution.
 
@@ -87,6 +89,16 @@ The service waits for a parsed `server.connected` event, not merely HTTP headers
 
 Pending approvals are also persisted from `permission.asked` events and exposed as `approval` events. An execution waiting for permission is in `waiting` and still occupies its Session and capacity.
 
+### Owned-Session permission policy
+
+`getPermissions` and `updatePermissions` operate only on a Session recorded as owned by this runtime. A policy has ordered `{ action, resource, effect }` rules where `effect` is `allow`, `deny`, or `ask`; `rules: null` means no Session-level override and is distinct from an explicit empty array. `revision` is an opaque SHA-256 content fingerprint of the Session identity plus the ordered rules. It is not a catalog revision and does not claim Native cross-writer CAS.
+
+`updatePermissions` requires a caller-stable `operationId`, the `expectedRevision` that was read, and the complete ordered `rules`. Before any Native call it validates bounds (at most 64 rules, 16 KiB serialized, 128-byte action, 2048-byte resource, no control characters, no unknown fields), authorizes `session.permissions.update`, persists the operation intent, and claims the Session in the same transaction as start/move. The shared claim makes execution start, move, and another permission update mutually exclusive.
+
+The runtime then reads the full owned identity and current policy, requires an idle Session with no pending Inbox or approval, recomputes the revision, and rejects a stale `expectedRevision` without patching. It sends only the `permissions` field, reads the Session back, and requires the exact identity and target revision before reporting `applied`. A 2xx alone is never `applied`. A lost response or readback mismatch remains `unknown` and keeps the claim; the same operation only replays the stored result and never PATCHes twice. A different payload on the same operation, or a concurrent Session claim, returns `rejected`/`busy` with no Native write. Native errors are exposed only as safe reason classes.
+
+Changing the policy does not alter a running execution's request snapshot. Always reply to a real pending request with `replyApproval`; do not synthesize approvals or use allow-all rules.
+
 ### Requested and reported model
 
 `ExecutionSnapshot.requestedModel` is the effective explicit model, including `thinking.variant ?? model.variant`. `reportedModel` is filled only after a real assistant/message observation. The runtime verifies every observed assistant/helper message against the owned preparation alias and the requested model id/variant before translating it back to the canonical provider/model. Any mismatch fails with `route_mismatch`; a missing observation leaves `reportedModel` absent. It is never copied from the request as a pretend observation.
@@ -98,6 +110,8 @@ The product maps the gateway to thin same-origin routes. The server validates re
 | Operation | Route |
 | --- | --- |
 | start | `POST /api/runtimes/:runtimeId/executions` |
+| permissions read | `GET /api/runtimes/:runtimeId/sessions/:sessionId/permissions` |
+| permissions update | `PUT /api/runtimes/:runtimeId/sessions/:sessionId/permissions` |
 | getOperation | `GET /api/operations/:operationId` |
 | observe | `GET /api/executions/:executionId` |
 | events | `GET /api/executions/:executionId/events?afterSequence=N&limit=N` |
@@ -112,9 +126,9 @@ The product runtime is loopback-only. Writes require a loopback socket peer, a l
 
 ## Persistence and closed behavior
 
-Migration `0004` adds `runtime_executions`, `runtime_execution_events`, `runtime_execution_approvals`, an active-Session unique index, and an active-runtime index. Migration `0005` adds the persistent active-claim flag, current-turn durable baseline aggregate, and exclusive Session claims shared by execution and move admission. `runtime_operations` remains the stable start-receipt identity. The server applies migrations and injects the database; it does not query these tables.
+Migration `0004` adds `runtime_executions`, `runtime_execution_events`, `runtime_execution_approvals`, an active-Session unique index, and an active-runtime index. Migration `0005` adds the persistent active-claim flag, current-turn durable baseline aggregate, and exclusive Session claims shared by execution and move admission. Migration `0006` adds permission-operation intents/receipts; permission updates use the same Session claim namespace with kind `permission`. `runtime_operations` remains the stable start-receipt identity. The server applies migrations and injects the database; it does not query these tables.
 
-`RuntimeModule.close()` aborts in-memory stream loops, marks still-active executions `unknown` with `runtime_closed`, then releases owned native processes through the existing facade/process manager. It does not invent a terminal outcome. A later `reconcile` reads the native Session only while the owned process is still available; otherwise the execution remains explicitly unknown rather than becoming success. Cross-process native reattachment is not included in W04B. Concurrent and repeated close calls share one result.
+`RuntimeModule.close()` aborts in-memory stream loops, marks still-active executions `unknown` with `runtime_closed`, then releases owned native processes through the existing facade/process manager. It does not invent a terminal outcome. A later read/reconcile/permissions call may select a live managed process whose runtime, scope, snapshot, agent, model and workspace exactly match the owned Session; it still verifies the original Session id and recorded identity and never spawns implicitly from the read path. If no matching live context exists, the call reports structured unavailable rather than inventing a Session or outcome. Concurrent and repeated close calls share one result.
 
 ## Limits and non-goals
 
