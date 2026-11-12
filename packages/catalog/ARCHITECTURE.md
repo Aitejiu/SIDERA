@@ -4,7 +4,7 @@
 
 ## 所有权
 
-运行配置、角色及其修订、资源绑定、凭据元数据，以及一次执行的有效设置解析。角色是可共享更新的配置：每轮真正开始时读取当前修订；已启动执行保留其设置快照。凭据正文归系统 Keychain，Catalog 只保存引用、来源和状态。
+运行配置、角色及其修订、资源绑定、凭据元数据，以及一次执行的有效设置解析。角色是可共享更新的配置：每轮真正开始时读取当前修订；已启动执行保留其设置快照。凭据正文归宿主系统凭据后端，Catalog 只保存引用、来源和状态。
 
 ## 公开入口
 
@@ -19,6 +19,7 @@
   - 凭据元数据：`listCredentials`、`getCredential`、`createCredential`、`setCredentialSecret`、`revokeCredential`。
 - `CatalogModule.secrets: SecretReader`：先授权、再读元数据与 Keychain；`read` 返回字符串，`readWithVersion` 返回受控内部 `{credentialId, version, value}`，不开放 HTTP。未显式注入 authorizer 时默认 `DenyAll`；只有产品 composition 显式注入 `LocalOwnerSecretAuthorizer`。
 - `catalogMigrations`：catalog 自有表的迁移语句；SQL 只在 catalog 内。
+- `CatalogModuleOptions.localCredentialSource`：宿主显式选择的本地来源 `macos_keychain` 或 `linux_secret_service`；省略保持旧 `macos_keychain` 默认。基础工厂不探测 OS/秘密。
 
 角色 `RoleSummary.model/thinking` 是角色修订自身保存的 override；继承后的有效值只在 `resolveExecution` 中给出。`updateRole`/`updateRuntimeConfig` 对可继承字段支持显式 `null` 清除，省略表示保留；资源列表清空仍用 `[]`。凭据 version 是单调元数据修订，写入可能经过 pending/active 两步而 +2。
 
@@ -39,7 +40,7 @@ server 只应用迁移和注入连接，不直接查询这些表。草稿允许�
 
 优先级：本轮 `control` → 聊天 `overrides`（仅模型/思考）→ 角色 → 运行配置 → 运行配置的显式 `nativeDefaults`。`fieldSources` 分别记录 `control`、`chat-override`、`role`、`runtime-config`、`native-default` 或 `unresolved`。模型/思考都只是数据选择；未解析时 `runnable=false`，不以隐式 fallback 冒充可用。
 
-Readiness 只读元数据：绑定的 credential 缺失、pending/failed/revoked 或 source 不支持时列入 missing；runtime description provider 未注入/抛错标 `runtime-unverified`，没有实际描述标 `runtime-not-registered`。不读 Keychain、不探测安装、不触发模型。角色保存字段与 `resolveExecution` 有效值分开；显式 `null` 清除 override，省略保留。
+Readiness 只读元数据：绑定的 credential 缺失、pending/failed/revoked、`native_account` 或 source 与本宿主选择不一致时列入 missing（`source-unavailable`/`source-mismatch`）；runtime description provider 未注入/抛错标 `runtime-unverified`，没有实际描述标 `runtime-not-registered`。不读 Keychain、不探测安装、不触发模型。角色保存字段与 `resolveExecution` 有效值分开；显式 `null` 清除 override，省略保留。
 
 `scopeId` 使用 roleId 作为不透明配置作用域；不引入 chatId、Task、WorkerItem 依赖。`configHash` 覆盖角色/运行配置 revision、settings 与字段来源，供回溯。
 
@@ -49,11 +50,13 @@ Readiness 只读元数据：绑定的 credential 缺失、pending/failed/revoked
 
 ## 凭据
 
-- 新秘密使用 `@napi-rs/keyring` 的 macOS Keychain，服务固定 `agent-workbench.credentials`，account 为 `workbench.v1:<credentialId>`；只操作本产品命名项。
-- 原生模块在首次 `put/replace/read/delete` 时动态加载；导入 catalog、保存角色或读普通 DTO 不接触 Keychain。
-- `SecretStore`：`putNew`、`replaceOwned`、`read`、`deleteOwned`；`SecretReader.read(context, ref)` 先经过 `SecretAuthorizer`，拒绝时零 Keychain 读取。未注入 authorizer 时默认拒绝。
+- 来源为 `macos_keychain`、`linux_secret_service` 或尚未接入的 `native_account`。macOS 使用 `@napi-rs/keyring` 的 macOS Keychain；Linux 使用同一 owned service/account 命名，但每次操作显式 pin `{linux:{store:'secret-service'}}`，绝不 auto/keyutils，也不把内存 keyutils 当持久化。
+- 两个本地适配器在首次真实 `put/replace/read/delete` 前核对宿主平台；在错误平台构造/导入无副作用，但真实操作明确拒绝 `credential_store_platform_mismatch`。原生模块只在首次操作时动态加载；导入 catalog、保存角色或读普通 DTO 不接触系统凭据后端。
+- `SecretStore`：`putNew`、`replaceOwned`、`read`、`deleteOwned`；`SecretReader.read(context, ref)` 先经过 `SecretAuthorizer`，拒绝时零后端读取。未注入 authorizer 时默认拒绝。
+- create 省略 source 时使用宿主 `localCredentialSource`；显式不同 source 或 `native_account` 在元数据/秘密操作前拒绝，不自动迁移旧 Mac 数据。readiness、read、rotate、revoke 都核对保存的真实 source；错 source 不可执行、零后端访问且保留旧引用/version。
 - 普通存储只保存 alias/source/status/version/replacesId/failureCode，不保存明文。轮换/撤销按 credentialId 在共享 database handle 内串行：先追加 pending 元数据，再调用 vault，成功追加 active/revoked；失败保留 failed/pending 和 failureCode，不静默删除引用。version 可一次操作 +2。
-- 已知失败映射为 `credential_store_locked`、`credential_unavailable`、`credential_unresolved`、`credential_already_exists`、`credential_write_unknown`；不做环境变量/其他账号 fallback。`native_account` 当前明确 `credential_source_unavailable`，W04 后再接原生账号端口。
+- 已知失败映射为 `credential_store_locked`、`credential_store_unavailable`、`credential_unresolved`、`credential_already_exists`、`credential_write_unknown`；Linux 使用 `secret_service_locked`/`secret_service_unavailable`/`secret_service_write_unknown` 等 reason。不做环境变量/其他账号/其他后端 fallback。`native_account` 当前明确 `credential_source_unavailable`，W04 后再接原生账号端口。
+- 阶段 A 只证明来源/固定后端/准确失败；宿主安装/解锁、真实写后读、跨进程/重启持久化仍属阶段 B 未验。
 
 ## 依赖与副作用
 

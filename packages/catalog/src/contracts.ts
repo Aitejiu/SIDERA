@@ -109,7 +109,8 @@ export interface ResourceDraft {
   readonly configuration?: Readonly<Record<string, unknown>>;
 }
 
-export type CredentialSource = 'macos_keychain' | 'native_account';
+export type LocalCredentialSource = 'macos_keychain' | 'linux_secret_service';
+export type CredentialSource = LocalCredentialSource | 'native_account';
 export type CredentialStatus = 'pending' | 'active' | 'revoked' | 'failed';
 
 export interface CredentialSummary {

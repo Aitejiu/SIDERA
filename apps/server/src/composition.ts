@@ -1,10 +1,12 @@
 import {
   createCatalogModule,
+  LinuxSecretServiceSecretStore,
   LocalOwnerSecretAuthorizer,
   MacOSKeychainSecretStore,
   type CatalogDatabase,
   type CatalogModule,
   type CatalogService,
+  type LocalCredentialSource,
   type SecretAuthorizer,
   type SecretStore
 } from '@workbench/catalog';
@@ -37,6 +39,8 @@ export interface CreateWorkbenchModulesOptions {
   readonly catalogService?: CatalogService;
   readonly catalogDatabase?: CatalogDatabase;
   readonly catalogSecretStore?: SecretStore;
+  /** Explicit local source; omitted keeps legacy macos for injected stores. */
+  readonly catalogLocalCredentialSource?: LocalCredentialSource;
   readonly catalogAuthorizer?: SecretAuthorizer;
   readonly chatService?: ChatService;
 }
@@ -86,12 +90,24 @@ export function createWorkbenchModules(
     authorizer: options.runtimeAuthorizer ?? new LocalOwnerRuntimeAuthorizer()
   });
 
+  const platformLocalSource: LocalCredentialSource =
+    process.platform === 'linux' ? 'linux_secret_service' : 'macos_keychain';
+  const localCredentialSource =
+    options.catalogLocalCredentialSource ??
+    (options.catalogSecretStore === undefined ? platformLocalSource : 'macos_keychain');
+  const catalogSecretStore =
+    options.catalogSecretStore ??
+    (localCredentialSource === 'linux_secret_service'
+      ? new LinuxSecretServiceSecretStore()
+      : new MacOSKeychainSecretStore());
+
   const catalog = options.catalogService
     ? createCatalogModule({ service: options.catalogService })
     : options.catalogDatabase
       ? createCatalogModule({
           database: options.catalogDatabase,
-          secretStore: options.catalogSecretStore ?? new MacOSKeychainSecretStore(),
+          secretStore: catalogSecretStore,
+          localCredentialSource,
           authorizer: options.catalogAuthorizer ?? new LocalOwnerSecretAuthorizer(),
           runtimeDescriptions: () => runtime.registry.list()
         })

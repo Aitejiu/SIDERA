@@ -364,6 +364,25 @@ describe('catalog HTTP API', () => {
     expect(includeRevoked.json().data).toHaveLength(1);
   });
 
+  it('rejects a credential source the host did not select without touching the vault', async () => {
+    const secretStore = new FakeSecretStore();
+    const workbench = await createApp(temporaryDirectory(), secretStore);
+    const response = await inject(workbench, 'POST', '/api/credentials', {
+      payload: {
+        alias: 'Wrong source',
+        source: 'linux_secret_service',
+        secret: 'fake-wrong-source'
+      }
+    });
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toMatchObject({
+      error: 'credential_source_unavailable',
+      reasonCode: 'credential_source_mismatch'
+    });
+    expect(secretStore.values.size).toBe(0);
+    expect((await inject(workbench, 'GET', '/api/credentials')).json().data).toHaveLength(0);
+  });
+
   it('does not write raw secrets into request logs', async () => {
     const logs: string[] = [];
     const store = new FakeSecretStore();

@@ -5,6 +5,7 @@ import {
   type CredentialReadContext,
   type CredentialRef,
   type CredentialSummary,
+  type LocalCredentialSource,
   type ModuleMigration,
   type ResolvedExecutionAssignment,
   type ResolveExecutionRequest,
@@ -155,6 +156,8 @@ export interface CatalogModuleOptions {
   /** Explicit storage factory: the server injects its existing SQLite handle. */
   readonly database?: CatalogDatabase;
   readonly secretStore?: SecretStore;
+  /** Host-selected local source; omitted keeps the legacy macos_keychain default. */
+  readonly localCredentialSource?: LocalCredentialSource;
   readonly authorizer?: SecretAuthorizer;
   readonly runtimeDescriptions?: RuntimeDescriptionProvider;
   readonly clock?: () => string;
@@ -180,6 +183,9 @@ export function createCatalogModule(options: CatalogModuleOptions = {}): Catalog
     const service = new SqliteCatalogService({
       database: options.database,
       secretStore: options.secretStore ?? createUnavailableSecretStore(),
+      ...(options.localCredentialSource === undefined
+        ? {}
+        : { localCredentialSource: options.localCredentialSource }),
       authorizer: options.authorizer ?? new DenyAllSecretAuthorizer(),
       ...(options.runtimeDescriptions === undefined
         ? {}

@@ -4,7 +4,7 @@ The `@workbench/catalog` module owns roles, runtime configurations, resource ref
 
 ## Composition
 
-Import the public entry point and call `createCatalogModule`. A host supplies a SQLite-compatible `CatalogDatabase`, applies `catalogMigrations`, and injects a `SecretStore`, `SecretAuthorizer`, and `runtimeDescriptions` provider. The product server provides this composition for local browser use.
+Import the public entry point and call `createCatalogModule`. A host supplies a SQLite-compatible `CatalogDatabase`, applies `catalogMigrations`, and injects a `SecretStore`, `SecretAuthorizer`, and `runtimeDescriptions` provider. It may also set `localCredentialSource` to `macos_keychain` or `linux_secret_service`; omitting it preserves the legacy `macos_keychain` default. The product server selects a production default by platform and keeps the legacy default when a `SecretStore` is explicitly injected.
 
 Importing the module does not open a database, read a credential, discover an installation, or spawn a native process. A factory without persistence returns an explicit unavailable service. A host can also inject an implementation of the public `CatalogService` directly.
 
@@ -33,15 +33,19 @@ The result includes `role`, optional `runtimeConfig`, opaque configuration `scop
 
 The caller stores this assignment for the execution it starts. Editing a role afterward does not alter that saved assignment. Normal chat resolves again when the next queued input actually starts; another host can request an explicit role revision.
 
-Readiness checks available metadata. Pending, failed, revoked, missing, or unsupported bound credential references prevent readiness. Missing or unavailable runtime-registration evidence is reported explicitly. `runnable` does not mean that a Keychain read, native preparation, or provider authentication has been verified.
+Readiness checks available metadata. Pending, failed, revoked, missing, or unsupported bound credential references prevent readiness. An active reference whose source does not match the host-selected local source is reported as `source-mismatch` and is not executable. Missing or unavailable runtime-registration evidence is reported explicitly. `runnable` does not mean that a system credential read, native preparation, or provider authentication has been verified.
 
 ## Credential references
 
-`createCredential`, `setCredentialSecret`, and `revokeCredential` manage stable references. Ordinary reads return alias, source, status, version, timestamps, and an optional non-secret failure code. New API keys use the product's own macOS Keychain namespace; SQLite, ordinary HTTP responses, and exports contain references rather than the key.
+`createCredential`, `setCredentialSecret`, and `revokeCredential` manage stable references. Ordinary reads return alias, source, status, version, timestamps, and an optional non-secret failure code. New API keys use the product's own credential service/account namespace. macOS uses Keychain; Linux uses a Secret Service backend pinned explicitly in the adapter. SQLite, ordinary HTTP responses, and exports contain references rather than the key.
 
-Creation persists a discoverable pending reference before touching Keychain. Rotation and revocation also persist pending state first. Operations on the same reference and reads serialize through the shared database handle. Completion appends active/revoked state; failure remains discoverable and blocks use. Versions are monotonic metadata revisions and may increase by two during one user action. Use the returned version for subsequent mutations.
+Creation persists a discoverable pending reference before touching the system backend. Rotation and revocation also persist pending state first. Operations on the same reference and reads serialize through the shared database handle. Completion appends active/revoked state; failure remains discoverable and blocks use. Versions are monotonic metadata revisions and may increase by two during one user action. Use the returned version for subsequent mutations.
 
 An uncertain write is not a reason to submit another replacement automatically. Read the original reference and reconcile its state. A pending reference surviving a process failure does not establish that the secret was written or removed.
+
+Credential source is part of the saved reference. Creation with an omitted source uses the host-selected local source; an explicit source that differs from it is rejected before any metadata or vault mutation. Reads, rotations, and revocations of an active reference with a mismatched source fail without touching the backend and preserve the old reference, version, and source. Old macOS references on Linux are therefore not silently migrated or read through a same-UUID Linux entry.
+
+The Linux adapter never auto-falls back to keyutils or another backend: it pins Secret Service per operation. A missing or locked host service is an explicit failure. Stage A verifies source selection, platform guards, authorization ordering, and exact negative behavior; host installation/unlock, real write-then-read, cross-process restart persistence, and real provider credentials remain environment-dependent and are not claimed here.
 
 `CatalogModule.secrets` is a controlled host port, not an HTTP endpoint. Authorization runs before metadata and vault access. Native-account sources must be explicitly implemented and selected; unsupported sources return an error and do not fall back to environment variables or another account.
 

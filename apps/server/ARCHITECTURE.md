@@ -8,7 +8,7 @@
 
 ## 装配
 
-`createWorkbenchModules()` 创建 runtime/catalog/chat 三个公开模块；`createWorkbenchApp({ dataDir, webDistDir })`：
+`createWorkbenchModules()` 创建 runtime/catalog/chat 三个公开模块。Catalog 生产默认按宿主平台选择本地凭据来源与适配器：Linux 使用显式 `linux_secret_service`/Secret Service，macOS 使用 `macos_keychain`；显式注入 `catalogSecretStore` 时保持旧 `macos_keychain` 默认，可用 `catalogLocalCredentialSource` 明确覆盖。基础 catalog 工厂本身不探测 OS 或打开后端。`createWorkbenchApp({ dataDir, webDistDir })`：
 
 1. 在独立 `workbench.service-lock.sqlite3` 上持有 SQLite EXCLUSIVE 事务作为单服务写入锁；忙即拒绝，进程退出由 SQLite/OS 释放，不做 PID 租约或陈旧文件抢占。
 2. 打开 `workbench.sqlite3`，先读取 `PRAGMA user_version` 做版本预检；较新版本直接拒绝，不改 journal 模式、schema、版本或数据。
@@ -32,7 +32,7 @@
 
 - `/api/runtime-configs`、`/api/roles`、`/api/resources` 的列表、创建、读取、修改（`expectedRevision`）和归档。
 - `/api/roles/:id/resolve` 返回有效设置、来源、scopeId、配置修订与 missing。
-- `/api/credentials` 元数据列表/创建；`PUT /api/credentials/:id/secret` 轮换；`POST /api/credentials/:id/revoke`。响应和日志不含秘密原文。
+- `/api/credentials` 元数据列表/创建；`PUT /api/credentials/:id/secret` 轮换；`POST /api/credentials/:id/revoke`。来源与宿主支持的本地来源不符时在元数据/后端操作前拒绝；响应和日志不含秘密原文。Linux 固定 Secret Service，不回退 keyutils/auto；真实宿主安装/解锁/持久读写在阶段 B 验证。
 - `/api/runtimes` 显式登记/列出/读取本机 OpenCode 安装；只探测版本，不拉起 server。Native preparation/Session 的 headless 入口在 runtime 包，产品执行路由留 W04B。
 - 所有写请求要求真实的 loopback socket peer、精确 loopback Host；若带 Origin 必须是本机 loopback，且使用 `application/json`；跨站/非 JSON 写入在解析前拒绝。`X-Forwarded-For` 不参与判断；读取请求不受写入限制。
 - `WORKBENCH_HOST` 只接受 `localhost`、严格 127/8 IPv4 或 `::1`，拒绝 wildcard、DNS 和非 loopback 地址。Vite 开发代理仍按同一端口/主机约定工作。

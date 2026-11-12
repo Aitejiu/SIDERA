@@ -12,7 +12,9 @@ import {
   type CredentialDraft,
   type CredentialReadContext,
   type CredentialRef,
+  type CredentialSource,
   type CredentialSummary,
+  type LocalCredentialSource,
   type ResolvedExecutionAssignment,
   type ResolveExecutionRequest,
   type ResourceDraft,
@@ -130,6 +132,8 @@ function optionalBoolean(value: unknown, field: string): boolean | undefined {
 export interface SqliteCatalogServiceOptions {
   readonly database: CatalogDatabase;
   readonly secretStore: SecretStore;
+  /** Host-selected local source; omitted keeps the legacy macos_keychain default. */
+  readonly localCredentialSource?: LocalCredentialSource;
   readonly authorizer: SecretAuthorizer;
   readonly runtimeDescriptions?: () => readonly RuntimeDescriptor[];
   readonly clock?: () => string;
@@ -140,6 +144,7 @@ export class SqliteCatalogService implements CatalogService {
   readonly #database: CatalogDatabase;
   readonly #store: CatalogStore;
   readonly #secretStore: SecretStore;
+  readonly #localCredentialSource: LocalCredentialSource;
   readonly #authorizer: SecretAuthorizer;
   readonly #runtimeDescriptions?: () => readonly RuntimeDescriptor[];
   readonly #idFactory: () => string;
@@ -148,6 +153,18 @@ export class SqliteCatalogService implements CatalogService {
     this.#database = options.database;
     this.#store = new CatalogStore(options.database, options.clock);
     this.#secretStore = options.secretStore;
+    const localCredentialSource = options.localCredentialSource ?? 'macos_keychain';
+    if (
+      localCredentialSource !== 'macos_keychain' &&
+      localCredentialSource !== 'linux_secret_service'
+    ) {
+      throw new CatalogModuleError(
+        'invalid_request',
+        "localCredentialSource must be 'macos_keychain' or 'linux_secret_service'.",
+        'invalid_local_credential_source'
+      );
+    }
+    this.#localCredentialSource = localCredentialSource;
     this.#authorizer = options.authorizer;
     this.#runtimeDescriptions = options.runtimeDescriptions;
     this.#idFactory = options.idFactory ?? randomUUID;
@@ -435,6 +452,8 @@ export class SqliteCatalogService implements CatalogService {
         missing.push(`credential:${credentialId}:${credential.status}`);
       } else if (credential.source === 'native_account') {
         missing.push(`credential:${credentialId}:source-unavailable`);
+      } else if (credential.source !== this.#localCredentialSource) {
+        missing.push(`credential:${credentialId}:source-mismatch`);
       }
     }
     return missing;
@@ -846,15 +865,32 @@ export class SqliteCatalogService implements CatalogService {
     const record = readObject(draft, 'credential', CREDENTIAL_DRAFT_KEYS);
     const alias = readOptionalString(record, 'alias', { maximum: 200 });
     if (alias === undefined) invalid("'alias' is required.", { field: 'alias' });
-    const source = record.source ?? 'macos_keychain';
-    if (source !== 'macos_keychain' && source !== 'native_account') {
-      invalid("'source' must be macos_keychain or native_account.", { field: 'source' });
+    const requestedSource = record.source;
+    if (
+      requestedSource !== undefined &&
+      requestedSource !== 'macos_keychain' &&
+      requestedSource !== 'linux_secret_service' &&
+      requestedSource !== 'native_account'
+    ) {
+      invalid(
+        "'source' must be macos_keychain, linux_secret_service or native_account.",
+        { field: 'source' }
+      );
     }
-    if (source === 'native_account') {
+    if (requestedSource === 'native_account') {
       throw new CatalogModuleError(
         'credential_source_unavailable',
-        'Reusing a native account is not connected yet. Create a macOS Keychain credential instead.',
+        'Reusing a native account is not connected yet. Create a local credential reference instead.',
         'native_account_unavailable'
+      );
+    }
+    const source = requestedSource ?? this.#localCredentialSource;
+    if (source !== this.#localCredentialSource) {
+      throw new CatalogModuleError(
+        'credential_source_unavailable',
+        `Credential source '${source}' is not available on this host.`,
+        'credential_source_mismatch',
+        { source, localSource: this.#localCredentialSource }
       );
     }
     const secret = record.secret === undefined ? undefined : readSecret(record.secret, 'secret');
@@ -905,6 +941,7 @@ export class SqliteCatalogService implements CatalogService {
       if (current.version !== expected) {
         throw conflict('Credential', id, expected, current.version);
       }
+      this.#assertCredentialSource(current.source, id);
 
       const pendingResult = this.#store.updateCredential(id, expected, {
         alias: current.alias,
@@ -954,6 +991,7 @@ export class SqliteCatalogService implements CatalogService {
       if (current.version !== expected) {
         throw conflict('Credential', id, expected, current.version);
       }
+      this.#assertCredentialSource(current.source, id);
 
       const pendingResult = this.#store.updateCredential(id, expected, {
         alias: current.alias,
@@ -990,6 +1028,25 @@ export class SqliteCatalogService implements CatalogService {
       );
       return this.#credentialSummary(result);
     });
+  }
+
+  #assertCredentialSource(source: CredentialSource, credentialId: string): void {
+    if (source === 'native_account') {
+      throw new CatalogModuleError(
+        'credential_source_unavailable',
+        'Reusing a native account is not connected yet.',
+        'native_account_unavailable',
+        { credentialId }
+      );
+    }
+    if (source !== this.#localCredentialSource) {
+      throw new CatalogModuleError(
+        'credential_source_unavailable',
+        `Credential source '${source}' is not available on this host.`,
+        'credential_source_mismatch',
+        { credentialId, source, localSource: this.#localCredentialSource }
+      );
+    }
   }
 
   #errorCode(error: unknown): string {
@@ -1095,6 +1152,7 @@ export class SqliteCatalogService implements CatalogService {
           'credential_not_active'
         );
       }
+      this.#assertCredentialSource(credential.source, credentialId);
       const value = await this.#secretStore.read({ credentialId });
       return { credentialId, version: credential.version, value };
     });
