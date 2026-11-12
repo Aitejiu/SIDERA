@@ -16,8 +16,30 @@ const MAX_BYTES = 8192;
 const OMITTED = '[OMITTED]';
 const REDACTED = '[REDACTED]';
 
-const SENSITIVE_KEY =
-  /(?:^|[_-])(authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?key|private[_-]?key|headers?|environment|env)$/i;
+const SENSITIVE_EXACT = new Set([
+  'authorization',
+  'cookie',
+  'password',
+  'passwd',
+  'secret',
+  'credential',
+  'headers',
+  'header',
+  'environment',
+  'env'
+]);
+
+function isSensitiveKey(key: string): boolean {
+  const normalized = key.replace(/[_-]/g, '').toLowerCase();
+  if (SENSITIVE_EXACT.has(normalized)) return true;
+  return (
+    normalized.endsWith('token') ||
+    normalized.endsWith('apikey') ||
+    normalized.endsWith('accesskey') ||
+    normalized.endsWith('privatekey') ||
+    normalized.endsWith('secret')
+  );
+}
 
 const TEXT_SECRET_PATTERNS: readonly RegExp[] = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
@@ -74,7 +96,7 @@ function project(
   if (typeof value === 'object') {
     const output: Record<string, unknown> = {};
     for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-      if (SENSITIVE_KEY.test(key)) {
+      if (isSensitiveKey(key)) {
         output[key] = REDACTED;
       } else {
         output[key] = project(item, state, depth + 1);

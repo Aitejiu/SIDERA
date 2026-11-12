@@ -72,6 +72,13 @@ function assertText(value: unknown): string {
   return value;
 }
 
+function effectiveModel(settings: RuntimeExecutionRequest['settings']): ModelSelection | undefined {
+  const model = settings.model;
+  if (!model) return undefined;
+  const variant = settings.thinking?.variant ?? model.variant;
+  return { ...model, ...(variant === undefined ? {} : { variant }) };
+}
+
 function isTerminal(state: string): boolean {
   return TERMINAL_STATES.has(state);
 }
@@ -158,6 +165,8 @@ export interface RuntimeExecutionServiceOptions {
 interface RunState {
   streamEnded: boolean;
   readonly validatedAssistantIds: Set<string>;
+  readonly toolNames: Map<string, string>;
+  readonly toolStarted: Set<string>;
 }
 
 /**
@@ -175,6 +184,7 @@ export class RuntimeExecutionService {
   readonly #maxActiveExecutions: number;
   readonly #streamReadyTimeoutMs: number;
   readonly #controllers = new Map<string, AbortController>();
+  readonly #turns = new Map<string, Promise<void>>();
   readonly #prompting = new Set<string>();
   #closing = false;
 
@@ -198,6 +208,10 @@ export class RuntimeExecutionService {
     this.#closing = true;
     for (const controller of this.#controllers.values()) controller.abort();
     this.#controllers.clear();
+    // Wait for every accepted turn and tracked native port call to observe the
+    // close/abort and finish its DB writes before the host closes the DB.
+    const turns = [...this.#turns.values()];
+    if (turns.length > 0) await Promise.allSettled(turns);
     for (const execution of this.#store.listActiveExecutions()) {
       this.#store.updateExecutionState(
         execution.executionId,
@@ -205,6 +219,7 @@ export class RuntimeExecutionService {
         'runtime_closed',
         this.#now()
       );
+      this.#store.releaseExecutionClaim(execution.executionId, this.#now());
       this.#store.setOperationStatus(execution.operationId, 'unknown', this.#now());
     }
   }
@@ -247,6 +262,14 @@ export class RuntimeExecutionService {
       );
     }
     const text = assertText(request.input?.text);
+    const requestedModel = effectiveModel(request.settings);
+    if (!requestedModel) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'An explicit model is required before execution.',
+        'missing_model'
+      );
+    }
     const nativeSessionId = request.nativeSessionRef?.sessionId;
     if (nativeSessionId !== undefined) {
       if (typeof nativeSessionId !== 'string' || nativeSessionId.trim() === '') {
@@ -269,6 +292,13 @@ export class RuntimeExecutionService {
           'runtime_unavailable',
           'The requested native Session belongs to a different scope.',
           'session_scope_mismatch'
+        );
+      }
+      if (owned.state === 'route_mismatch') {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The native Session is blocked after a route mismatch.',
+          'session_route_mismatch'
         );
       }
     }
@@ -300,7 +330,7 @@ export class RuntimeExecutionService {
       runtimeId: request.runtimeId,
       scopeId,
       ...(nativeSessionId === undefined ? {} : { nativeSessionId }),
-      requestedModel: request.settings.model,
+      requestedModel,
       maxActivePerRuntime: this.#maxActiveExecutions,
       now: this.#now()
     });
@@ -320,31 +350,44 @@ export class RuntimeExecutionService {
         return this.#storedReceipt(claim.operation);
       }
       const existingExecution = this.#store.getExecutionByOperation(request.operationId);
-      if (
-        existingReceipt.status === 'busy' &&
-        existingExecution !== undefined &&
-        this.#store.reopenExecution(existingExecution.executionId, this.#now())
-      ) {
-        const provisional = this.#receipt(request.operationId, 'unknown', {
+      if (existingReceipt.status === 'busy' && existingExecution !== undefined) {
+        const reopened = this.#store.tryReopenExecution({
           executionId: existingExecution.executionId,
-          reasonCode: 'operation_retry_pending',
+          runtimeId: existingExecution.runtimeId,
           ...(existingExecution.nativeSessionId === undefined
             ? {}
-            : {
-                nativeSessionRef: {
-                  runtimeId: existingExecution.runtimeId,
-                  sessionId: existingExecution.nativeSessionId
-                }
-              })
+            : { nativeSessionId: existingExecution.nativeSessionId }),
+          maxActivePerRuntime: this.#maxActiveExecutions,
+          now: this.#now()
         });
-        this.#store.setOperationReceipt(
-          request.operationId,
-          'unknown',
-          JSON.stringify(provisional),
-          this.#now()
-        );
-        this.#store.setOperationStatus(request.operationId, 'preparing', this.#now());
-        return this.#dispatchClaimed(existingExecution.executionId, canonicalRequest, text);
+        if (reopened.status === 'runtime_busy') {
+          return this.#receipt(request.operationId, 'busy', { reasonCode: 'runtime_capacity' });
+        }
+        if (reopened.status === 'session_busy') {
+          return this.#receipt(request.operationId, 'busy', { reasonCode: 'session_busy' });
+        }
+        if (reopened.status === 'reopened') {
+          const provisional = this.#receipt(request.operationId, 'unknown', {
+            executionId: existingExecution.executionId,
+            reasonCode: 'operation_retry_pending',
+            ...(existingExecution.nativeSessionId === undefined
+              ? {}
+              : {
+                  nativeSessionRef: {
+                    runtimeId: existingExecution.runtimeId,
+                    sessionId: existingExecution.nativeSessionId
+                  }
+                })
+          });
+          this.#store.setOperationReceipt(
+            request.operationId,
+            'unknown',
+            JSON.stringify(provisional),
+            this.#now()
+          );
+          this.#store.setOperationStatus(request.operationId, 'preparing', this.#now());
+          return this.#dispatchClaimed(existingExecution.executionId, canonicalRequest, text);
+        }
       }
       return this.#storedReceipt(claim.operation);
     }
@@ -387,6 +430,9 @@ export class RuntimeExecutionService {
       } else {
         this.#store.updateExecutionState(executionId, 'failed', reasonCode, this.#now());
         this.#store.setOperationStatus(request.operationId, 'failed', this.#now());
+      }
+      if (status !== 'unknown') {
+        this.#store.releaseExecutionClaim(executionId, this.#now());
       }
       const receipt = this.#receipt(request.operationId, status, {
         reasonCode,
@@ -604,11 +650,34 @@ export class RuntimeExecutionService {
         'execution_terminal'
       );
     }
+    const begun = this.#store.beginApprovalReply({
+      executionId,
+      requestId: reply.requestId,
+      operationId: reply.operationId,
+      decision: reply.decision,
+      ...(safeMessage === undefined ? {} : { message: safeMessage }),
+      now: this.#now()
+    });
+    if (begun.status === 'conflict') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'This approval request already has a different reply.',
+        'approval_reply_conflict'
+      );
+    }
+    if (begun.status === 'replied' || begun.status === 'in_progress') return;
 
     let port: NativeExecutionPort;
     try {
       port = await this.#port(execution);
     } catch {
+      this.#store.updateApprovalStatus(
+        executionId,
+        reply.requestId,
+        'unknown',
+        'approval_session_unavailable',
+        this.#now()
+      );
       throw new RuntimeModuleError(
         'runtime_unavailable',
         'The owned native Session is not available for this approval.',
@@ -620,6 +689,13 @@ export class RuntimeExecutionService {
       const permissions = await port.listPermissionRequests();
       requestPresent = permissions.some((permission) => permission.id === reply.requestId);
     } catch {
+      this.#store.updateApprovalStatus(
+        executionId,
+        reply.requestId,
+        'unknown',
+        'approval_state_unavailable',
+        this.#now()
+      );
       throw new RuntimeModuleError(
         'runtime_unavailable',
         'Pending approvals could not be read from the owned native Session.',
@@ -627,7 +703,7 @@ export class RuntimeExecutionService {
       );
     }
     if (!requestPresent) {
-      if (existing?.status === 'unknown') {
+      if (begun.status === 'retry') {
         this.#store.updateApprovalStatus(
           executionId,
           reply.requestId,
@@ -637,30 +713,17 @@ export class RuntimeExecutionService {
         );
         return;
       }
+      this.#store.updateApprovalStatus(
+        executionId,
+        reply.requestId,
+        'not_pending',
+        'approval_not_found',
+        this.#now()
+      );
       throw new RuntimeModuleError(
         'runtime_not_found',
         'The approval request is not pending on the owned native Session.',
         'approval_not_found'
-      );
-    }
-
-    const submitted = this.#store.insertApproval({
-      executionId,
-      requestId: reply.requestId,
-      operationId: reply.operationId,
-      decision: reply.decision,
-      ...(safeMessage === undefined ? {} : { message: safeMessage }),
-      status: 'submitting',
-      now: this.#now()
-    });
-    if (
-      submitted.operationId !== reply.operationId ||
-      submitted.decision !== reply.decision
-    ) {
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        'This approval request already has a different reply.',
-        'approval_reply_conflict'
       );
     }
     try {
@@ -717,6 +780,7 @@ export class RuntimeExecutionService {
 
     if (
       execution.interruptStatus === 'requested' &&
+      !this.#prompting.has(executionId) &&
       (execution.nativeInputId === undefined || execution.state === 'preparing')
     ) {
       this.#finish(executionId, 'interrupted', 'interrupted_before_dispatch', {
@@ -760,19 +824,23 @@ export class RuntimeExecutionService {
     } catch (error) {
       const notFound = error instanceof OpenCodeApiError && error.status === 404;
       if (notFound) {
-        if (sessionIsBusy(native)) {
-          this.#store.updateExecutionState(
-            executionId,
-            'unknown',
-            'native_input_unverified',
-            this.#now()
-          );
-          return this.#snapshot(this.#execution(executionId));
+        // The installed Native Inbox is a separate persistent queue. A missing
+        // message is not proof that the input was never accepted; keep the
+        // claim and report pending/unknown until the original Inbox identity is
+        // observed or the Session reaches a verified idle outcome.
+        let inboxPending = false;
+        try {
+          const inbox = await port.listInbox();
+          inboxPending = inbox.some((item) => item.id === execution.nativeInputId);
+        } catch {
+          // An unreadable Inbox is itself unverified, not a failure.
         }
-        this.#finish(executionId, 'failed', 'native_input_not_observed', {
-          outcome: 'failed',
-          reason: 'native_input_not_observed'
-        });
+        this.#store.updateExecutionState(
+          executionId,
+          'unknown',
+          inboxPending ? 'native_input_inbox_pending' : 'native_input_unverified',
+          this.#now()
+        );
         return this.#snapshot(this.#execution(executionId));
       }
       this.#store.updateExecutionState(
@@ -786,7 +854,11 @@ export class RuntimeExecutionService {
 
     let assistants: readonly NativeSessionMessage[];
     try {
-      assistants = await this.#assistantMessagesAfter(port, inputMessage);
+      assistants = await this.#assistantMessagesAfter(
+        port,
+        inputMessage,
+        execution.baselineMessageId
+      );
     } catch {
       this.#store.updateExecutionState(
         executionId,
@@ -795,6 +867,22 @@ export class RuntimeExecutionService {
         this.#now()
       );
       return this.#snapshot(this.#execution(executionId));
+    }
+
+    if (assistants.length > 0) {
+      const latestForSnapshot = assistants[assistants.length - 1]!;
+      const finalSnapshot = this.#finalAssistantSnapshot(latestForSnapshot);
+      this.#store.appendExecutionEvent({
+        executionId,
+        kind: 'status',
+        data: {
+          reconciled: true,
+          gap: 'stream_gap',
+          ...finalSnapshot
+        },
+        occurredAt: this.#now(),
+        nativeEventId: `local:reconcile-final:${execution.nativeInputId}:${latestForSnapshot.id}`
+      });
     }
 
     for (const message of assistants) {
@@ -890,7 +978,8 @@ export class RuntimeExecutionService {
 
   async #assistantMessagesAfter(
     port: NativeExecutionPort,
-    input: NativeSessionMessage
+    input: NativeSessionMessage,
+    baselineMessageId?: string
   ): Promise<readonly NativeSessionMessage[]> {
     const inputTime = messageCreated(input);
     const assistants: NativeSessionMessage[] = [];
@@ -903,6 +992,10 @@ export class RuntimeExecutionService {
       });
       let reachedOlder = false;
       for (const message of page.messages) {
+        if (baselineMessageId !== undefined && message.id === baselineMessageId) {
+          reachedOlder = true;
+          break;
+        }
         const created = messageCreated(message);
         if (
           message.id !== input.id &&
@@ -962,8 +1055,27 @@ export class RuntimeExecutionService {
         'session_busy'
       );
     }
-    const moved = await this.#nativeSessions.moveSession(reference.sessionId, target);
-    return { runtimeId: moved.runtimeId, sessionId: moved.nativeSessionId };
+    const moveClaimId = randomUUID();
+    if (!this.#store.tryClaimSession(reference.sessionId, moveClaimId, 'move', this.#now())) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native Session is held by another execution or move.',
+        'session_busy'
+      );
+    }
+    try {
+      const moved = await this.#nativeSessions.moveSession(reference.sessionId, target);
+      this.#store.releaseSessionClaim(reference.sessionId, moveClaimId);
+      return { runtimeId: moved.runtimeId, sessionId: moved.nativeSessionId };
+    } catch (error) {
+      const reasonCode = error instanceof RuntimeModuleError ? (error.reasonCode ?? '') : '';
+      // An unconfirmed move must keep the claim until the reservation is
+      // reconciled; a definite failure can release it.
+      if (!reasonCode.includes('unconfirmed') && !reasonCode.includes('pending_conflict')) {
+        this.#store.releaseSessionClaim(reference.sessionId, moveClaimId);
+      }
+      throw error;
+    }
   }
 
   #recordReceipt(
@@ -1016,6 +1128,7 @@ export class RuntimeExecutionService {
     let execution = this.#execution(executionId);
     if (this.#closing) {
       this.#recordReceipt(request.operationId, executionId, 'rejected', 'runtime_closed');
+      this.#store.releaseExecutionClaim(executionId, this.#now());
       return;
     }
     if (isTerminal(execution.state) || execution.interruptStatus === 'requested') {
@@ -1026,6 +1139,7 @@ export class RuntimeExecutionService {
         'rejected',
         'interrupted_before_dispatch'
       );
+      this.#store.releaseExecutionClaim(executionId, this.#now());
       return;
     }
 
@@ -1049,6 +1163,7 @@ export class RuntimeExecutionService {
         'runtime_closed',
         session.nativeSessionId
       );
+      this.#store.releaseExecutionClaim(executionId, this.#now());
       return;
     }
     if (isTerminal(execution.state) || execution.interruptStatus === 'requested') {
@@ -1060,6 +1175,7 @@ export class RuntimeExecutionService {
         'interrupted_before_dispatch',
         session.nativeSessionId
       );
+      this.#store.releaseExecutionClaim(executionId, this.#now());
       return;
     }
     const bound = this.#store.bindExecutionSession(
@@ -1083,7 +1199,14 @@ export class RuntimeExecutionService {
     const firstPage = await port.listMessagesPage({ order: 'desc', limit: 1 });
     const baselineMessageId = firstPage.messages[0]?.id;
     const now = this.#now();
-    this.#store.setExecutionBaseline(executionId, baselineMessageId, undefined, now);
+    const priorBoundary = this.#store.latestDurableEventForSession(session.nativeSessionId);
+    this.#store.setExecutionBaseline(
+      executionId,
+      baselineMessageId,
+      priorBoundary?.aggregateId,
+      priorBoundary?.seq,
+      now
+    );
     const nativeInputId = `msg_${ascendingId()}`;
     this.#store.updateExecutionInput(executionId, nativeInputId, baselineMessageId, now);
 
@@ -1097,7 +1220,7 @@ export class RuntimeExecutionService {
       settled = true;
       settleResolve(receipt);
     };
-    void this.#run(
+    const turn = this.#run(
       executionId,
       request.operationId,
       port,
@@ -1105,25 +1228,31 @@ export class RuntimeExecutionService {
       nativeInputId,
       Date.parse(now),
       settle
-    ).catch(() => {
-      if (!settled) {
-        this.#store.updateExecutionState(
-          executionId,
-          'unknown',
-          'event_stream_failed',
-          this.#now()
-        );
-        settle(
-          this.#recordReceipt(
-            request.operationId,
+    );
+    this.#turns.set(executionId, turn);
+    void turn
+      .catch(() => {
+        if (!settled) {
+          this.#store.updateExecutionState(
             executionId,
             'unknown',
             'event_stream_failed',
-            port.nativeSessionId
-          )
-        );
-      }
-    });
+            this.#now()
+          );
+          settle(
+            this.#recordReceipt(
+              request.operationId,
+              executionId,
+              'unknown',
+              'event_stream_failed',
+              port.nativeSessionId
+            )
+          );
+        }
+      })
+      .finally(() => {
+        if (this.#turns.get(executionId) === turn) this.#turns.delete(executionId);
+      });
     await accepted;
   }
 
@@ -1271,7 +1400,9 @@ export class RuntimeExecutionService {
     this.#controllers.set(executionId, controller);
     const run: RunState = {
       streamEnded: false,
-      validatedAssistantIds: new Set()
+      validatedAssistantIds: new Set(),
+      toolNames: new Map(),
+      toolStarted: new Set()
     };
     let settled = false;
     const settleOnce = (receipt: ExecutionStartReceipt): void => {
@@ -1290,6 +1421,9 @@ export class RuntimeExecutionService {
         reasonCode,
         port.nativeSessionId
       );
+      if (status === 'rejected') {
+        this.#store.releaseExecutionClaim(executionId, this.#now());
+      }
       settleOnce(receipt);
       return receipt;
     };
@@ -1372,6 +1506,14 @@ export class RuntimeExecutionService {
         occurredAt: this.#now(),
         nativeEventId: `local:connected:${nativeInputId}`
       });
+      const sessionBoundary = this.#store.latestDurableEventForSession(port.nativeSessionId);
+      this.#store.setExecutionBaseline(
+        executionId,
+        this.#execution(executionId).baselineMessageId,
+        sessionBoundary?.aggregateId,
+        sessionBoundary?.seq,
+        this.#now()
+      );
 
       this.#prompting.add(executionId);
       let promptStatus: 'accepted' | 'rejected' | 'unknown' = 'unknown';
@@ -1379,8 +1521,15 @@ export class RuntimeExecutionService {
         const result = await port.prompt({
           messageId: nativeInputId,
           text,
-          delivery: 'queue'
+          delivery: 'queue',
+          signal: controller.signal
         });
+        if (this.#closing) {
+          rejectOrUnknown('rejected', 'runtime_closed');
+          controller.abort();
+          await pump.catch(() => undefined);
+          return;
+        }
         if (result.id !== nativeInputId || result.sessionID !== port.nativeSessionId) {
           this.#store.updateExecutionState(
             executionId,
@@ -1529,6 +1678,39 @@ export class RuntimeExecutionService {
     }
   }
 
+  #startedBoundaryValid(
+    executionId: string,
+    event: import('./adapters/opencode/protocol.js').NativeEvent
+  ): boolean {
+    const durable = event.durable;
+    if (
+      durable === undefined ||
+      typeof durable.aggregateID !== 'string' ||
+      typeof durable.seq !== 'number'
+    ) {
+      return false;
+    }
+    const execution = this.#execution(executionId);
+    if (
+      execution.baselineDurableAggregateId !== undefined &&
+      execution.baselineDurableAggregateId !== durable.aggregateID
+    ) {
+      return false;
+    }
+    if (
+      execution.baselineDurableSeq !== undefined &&
+      durable.seq <= execution.baselineDurableSeq
+    ) {
+      return false;
+    }
+    const latest = this.#store.latestDurableEvent(executionId);
+    return !(
+      latest !== undefined &&
+      latest.aggregateId === durable.aggregateID &&
+      durable.seq <= latest.seq
+    );
+  }
+
   #terminalBoundaryValid(
     executionId: string,
     event: import('./adapters/opencode/protocol.js').NativeEvent
@@ -1541,11 +1723,23 @@ export class RuntimeExecutionService {
     ) {
       return false;
     }
-    const boundary = this.#store.latestDurableEvent(executionId);
+    const execution = this.#execution(executionId);
+    let boundaryAggregate = execution.baselineDurableAggregateId;
+    let boundarySeq = execution.baselineDurableSeq;
+    const latest = this.#store.latestDurableEvent(executionId);
+    if (latest !== undefined) {
+      if (boundaryAggregate === undefined) boundaryAggregate = latest.aggregateId;
+      if (latest.aggregateId === boundaryAggregate) {
+        boundarySeq = Math.max(boundarySeq ?? Number.NEGATIVE_INFINITY, latest.seq);
+      } else if (boundaryAggregate === undefined) {
+        boundaryAggregate = latest.aggregateId;
+        boundarySeq = latest.seq;
+      }
+    }
     return (
-      boundary !== undefined &&
-      boundary.aggregateId === durable.aggregateID &&
-      durable.seq > boundary.seq
+      boundaryAggregate !== undefined &&
+      boundaryAggregate === durable.aggregateID &&
+      (boundarySeq === undefined || durable.seq > boundarySeq)
     );
   }
 
@@ -1558,7 +1752,7 @@ export class RuntimeExecutionService {
   ): Promise<boolean> {
     const type = event.type;
     if (type === 'server.connected' || type === 'server.heartbeat') return false;
-    const data = event.data ?? {};
+    let data = event.data ?? {};
     const sessionID = data.sessionID;
     if (type.startsWith('session.') || type.startsWith('permission.')) {
       if (typeof sessionID !== 'string' || sessionID !== port.nativeSessionId) return false;
@@ -1570,6 +1764,7 @@ export class RuntimeExecutionService {
 
     if (type === 'session.execution.succeeded') {
       if (!this.#terminalBoundaryValid(executionId, event)) return false;
+      if (!(await this.#finalRouteCheck(executionId, port))) return true;
       const safe = projectValue({ outcome: 'succeeded' });
       this.#finish(
         executionId,
@@ -1582,6 +1777,7 @@ export class RuntimeExecutionService {
     }
     if (type === 'session.execution.failed') {
       if (!this.#terminalBoundaryValid(executionId, event)) return false;
+      if (!(await this.#finalRouteCheck(executionId, port))) return true;
       const safe = projectValue({
         outcome: 'failed',
         ...(data.error === undefined ? {} : { error: data.error })
@@ -1597,6 +1793,7 @@ export class RuntimeExecutionService {
     }
     if (type === 'session.execution.interrupted') {
       if (!this.#terminalBoundaryValid(executionId, event)) return false;
+      if (!(await this.#finalRouteCheck(executionId, port))) return true;
       const safe = projectValue({
         outcome: 'interrupted',
         ...(typeof data.reason === 'string' ? { reason: data.reason } : {})
@@ -1612,6 +1809,7 @@ export class RuntimeExecutionService {
     }
 
     if (type === 'session.execution.started') {
+      if (!this.#startedBoundaryValid(executionId, event)) return false;
       const appended = this.#store.appendExecutionEvent({
         executionId,
         kind: 'status',
@@ -1657,6 +1855,17 @@ export class RuntimeExecutionService {
     }
 
     const assistantMessageId = nonEmptyString(data.assistantMessageID);
+    const toolCallIdForName = nonEmptyString(data.id);
+    if (type === 'session.tool.input.started' && toolCallIdForName !== undefined) {
+      const name = nonEmptyString(data.name);
+      if (name !== undefined) run.toolNames.set(toolCallIdForName, name);
+      run.toolStarted.add(toolCallIdForName);
+    } else if (type === 'session.tool.called' && toolCallIdForName !== undefined) {
+      const knownName = run.toolNames.get(toolCallIdForName);
+      if (nonEmptyString(data.name) === undefined && knownName !== undefined) {
+        data = { ...data, name: knownName };
+      }
+    }
     if (
       assistantMessageId !== undefined &&
       (type === 'session.text.started' ||
@@ -1676,7 +1885,7 @@ export class RuntimeExecutionService {
       if (route === 'mismatch') return true;
     }
 
-    const mapped = this.#mapEvent(type, data);
+    const mapped = this.#mapEvent(type, data, run);
     this.#store.appendExecutionEvent({
       executionId,
       kind: mapped.kind,
@@ -1693,7 +1902,8 @@ export class RuntimeExecutionService {
 
   #mapEvent(
     type: string,
-    data: Readonly<Record<string, unknown>>
+    data: Readonly<Record<string, unknown>>,
+    run: RunState
   ): { readonly kind: string; readonly data: Readonly<Record<string, unknown>> } {
     const assistantMessageId = nonEmptyString(data.assistantMessageID);
     const permissionRequestId = nonEmptyString(data.id) ?? nonEmptyString(data.requestID);
@@ -1752,12 +1962,25 @@ export class RuntimeExecutionService {
             ...(typeof data.ordinal === 'number' ? { ordinal: data.ordinal } : {})
           }
         };
-      case 'session.tool.called':
+      case 'session.tool.input.started':
         return {
           kind: 'tool.start',
           data: {
             ...(assistantMessageId === undefined ? {} : { assistantMessageId }),
             ...(nonEmptyString(data.id) === undefined ? {} : { toolCallId: nonEmptyString(data.id) }),
+            ...(typeof data.name === 'string' ? { name: projectText(data.name) } : {})
+          }
+        };
+      case 'session.tool.called':
+        return {
+          kind:
+            nonEmptyString(data.id) !== undefined && run.toolStarted.has(nonEmptyString(data.id)!)
+              ? 'tool.update'
+              : 'tool.start',
+          data: {
+            ...(assistantMessageId === undefined ? {} : { assistantMessageId }),
+            ...(nonEmptyString(data.id) === undefined ? {} : { toolCallId: nonEmptyString(data.id) }),
+            ...(typeof data.name === 'string' ? { name: projectText(data.name) } : {}),
             ...(data.input === undefined ? {} : { input: projectValue(data.input) }),
             ...(typeof data.executed === 'boolean' ? { executed: data.executed } : {})
           }
@@ -1824,6 +2047,62 @@ export class RuntimeExecutionService {
     }
   }
 
+  #finalAssistantSnapshot(message: NativeSessionMessage): Readonly<Record<string, unknown>> {
+    const content = Array.isArray(message.content) ? message.content : [];
+    const text = content
+      .filter((item) => record(item)?.type === 'text' && typeof record(item)?.text === 'string')
+      .map((item) => String(record(item)!.text))
+      .join('');
+    const tools = content
+      .filter((item) => record(item)?.type === 'tool')
+      .map((item) => {
+        const value = record(item) ?? {};
+        const state = record(value.state);
+        return {
+          id: typeof value.id === 'string' ? value.id : null,
+          name: typeof value.name === 'string' ? value.name : null,
+          executed: typeof value.executed === 'boolean' ? value.executed : null,
+          state: state === undefined ? null : projectValue(state)
+        };
+      });
+    return {
+      assistantMessageId: message.id,
+      finalText: projectText(text),
+      toolCalls: projectValue(tools),
+      usage: projectValue({
+        tokens: message.tokens ?? null,
+        cost: message.cost ?? null,
+        time: message.time ?? null
+      })
+    };
+  }
+
+  async #finalRouteCheck(executionId: string, port: NativeExecutionPort): Promise<boolean> {
+    const execution = this.#store.getExecution(executionId);
+    if (!execution || execution.nativeInputId === undefined) return true;
+    let input: NativeSessionMessage;
+    try {
+      input = await port.getMessage(execution.nativeInputId);
+    } catch {
+      return true;
+    }
+    let assistants: readonly NativeSessionMessage[];
+    try {
+      assistants = await this.#assistantMessagesAfter(
+        port,
+        input,
+        execution.baselineMessageId
+      );
+    } catch {
+      return true;
+    }
+    for (const message of assistants) {
+      const route = await this.#validateAssistantRoute(executionId, port, message);
+      if (route === 'mismatch') return false;
+    }
+    return true;
+  }
+
   async #validateAssistantRoute(
     executionId: string,
     port: NativeExecutionPort,
@@ -1851,6 +2130,10 @@ export class RuntimeExecutionService {
     if (!preparation || !model) return 'unverified';
     const alias = providerAliasFor(preparation.snapshotHash);
     if (model.providerID !== alias || model.id !== execution.requestedModel.modelId) {
+      const failedExecution = this.#store.getExecution(executionId);
+      if (failedExecution?.nativeSessionId !== undefined) {
+        this.#store.updateSessionState(failedExecution.nativeSessionId, 'route_mismatch');
+      }
       this.#finish(executionId, 'failed', 'route_mismatch', {
         outcome: 'failed',
         reason: 'route_mismatch',
@@ -1870,6 +2153,10 @@ export class RuntimeExecutionService {
       return 'unverified';
     }
     if (model.variant !== execution.requestedModel.variant) {
+      const failedExecution = this.#store.getExecution(executionId);
+      if (failedExecution?.nativeSessionId !== undefined) {
+        this.#store.updateSessionState(failedExecution.nativeSessionId, 'route_mismatch');
+      }
       this.#finish(executionId, 'failed', 'route_mismatch', {
         outcome: 'failed',
         reason: 'route_mismatch',

@@ -348,12 +348,18 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
     }),
     close(): Promise<void> {
       closePromise ??= (async () => {
-        const results = await Promise.allSettled([
-          executionService?.dispose() ?? Promise.resolve(),
-          nativeSessions.dispose()
-        ]);
-        const failure = results.find((result) => result.status === 'rejected');
-        if (failure?.status === 'rejected') throw failure.reason;
+        let failure: unknown;
+        try {
+          await (executionService?.dispose() ?? Promise.resolve());
+        } catch (error) {
+          failure = error;
+        }
+        try {
+          await nativeSessions.dispose();
+        } catch (error) {
+          failure ??= error;
+        }
+        if (failure !== undefined) throw failure;
       })();
       return closePromise;
     }

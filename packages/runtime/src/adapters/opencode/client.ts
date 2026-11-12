@@ -7,6 +7,7 @@ import {
   parseEventFrame,
   parseIntegrationEnvelope,
   parseInterruptResponse,
+  parseInboxList,
   parseInboxUserEnvelope,
   parseMcpList,
   parseMessageEnvelope,
@@ -21,6 +22,7 @@ import {
   type NativeAgentInfo,
   type NativeConfigEntry,
   type NativeEvent,
+  type NativeInboxItem,
   type NativeIntegrationInfo,
   type NativeMcpServer,
   type NativeModelInfo,
@@ -171,8 +173,8 @@ export class OpenCodeHttpClient {
     return { status: response.status, text };
   }
 
-  async #json<T>(method: string, path: string, body?: unknown, query?: Readonly<Record<string, string | undefined>>): Promise<T> {
-    const { text } = await this.#request(method, this.#url(path, query), body);
+  async #json<T>(method: string, path: string, body?: unknown, query?: Readonly<Record<string, string | undefined>>, signal?: AbortSignal): Promise<T> {
+    const { text } = await this.#request(method, this.#url(path, query), body, signal);
     if (text.trim() === '') return undefined as T;
     return JSON.parse(text) as T;
   }
@@ -314,14 +316,25 @@ export class OpenCodeHttpClient {
 
   async promptSession(
     sessionId: string,
-    input: { readonly id?: string; readonly text: string; readonly delivery?: 'queue' | 'steer' }
+    input: {
+      readonly id?: string;
+      readonly text: string;
+      readonly delivery?: 'queue' | 'steer';
+      readonly signal?: AbortSignal;
+    }
   ): Promise<{ readonly id: string; readonly sessionID: string }> {
     return parseInboxUserEnvelope(
-      await this.#json('POST', `/api/session/${encodeURIComponent(sessionId)}/prompt`, {
-        ...(input.id === undefined ? {} : { id: input.id }),
-        text: input.text,
-        ...(input.delivery === undefined ? {} : { delivery: input.delivery })
-      })
+      await this.#json(
+        'POST',
+        `/api/session/${encodeURIComponent(sessionId)}/prompt`,
+        {
+          ...(input.id === undefined ? {} : { id: input.id }),
+          text: input.text,
+          ...(input.delivery === undefined ? {} : { delivery: input.delivery })
+        },
+        undefined,
+        input.signal
+      )
     );
   }
 
@@ -348,6 +361,12 @@ export class OpenCodeHttpClient {
         'GET',
         `/api/session/${encodeURIComponent(sessionId)}/message/${encodeURIComponent(messageId)}`
       )
+    );
+  }
+
+  async listInbox(sessionId: string): Promise<readonly NativeInboxItem[]> {
+    return parseInboxList(
+      await this.#json('GET', `/api/session/${encodeURIComponent(sessionId)}/inbox`)
     );
   }
 
@@ -426,6 +445,10 @@ export class OpenCodeHttpClient {
     const decoder = new TextDecoder();
     const sse = new SseDecoder();
     let connected = false;
+    const abort = (): void => {
+      void reader.cancel().catch(() => undefined);
+    };
+    options.signal?.addEventListener('abort', abort, { once: true });
     try {
       for (;;) {
         const { done, value } = await reader.read();
@@ -445,6 +468,7 @@ export class OpenCodeHttpClient {
         }
       }
     } finally {
+      options.signal?.removeEventListener('abort', abort);
       await reader.cancel().catch(() => undefined);
     }
   }

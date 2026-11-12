@@ -3,7 +3,7 @@ export interface ModuleMigration {
   readonly statements: readonly string[];
 }
 
-export const RUNTIME_SCHEMA_VERSION = 4;
+export const RUNTIME_SCHEMA_VERSION = 5;
 
 export const runtimeMigrations: readonly ModuleMigration[] = [
   {
@@ -149,6 +149,26 @@ export const runtimeMigrations: readonly ModuleMigration[] = [
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         PRIMARY KEY (execution_id, request_id)
+      );`
+    ]
+  },
+  {
+    id: '0005-runtime-execution-claims-baseline',
+    statements: [
+      `ALTER TABLE runtime_executions ADD COLUMN claim_active INTEGER NOT NULL DEFAULT 1;`,
+      `ALTER TABLE runtime_executions ADD COLUMN baseline_durable_aggregate_id TEXT;`,
+      `UPDATE runtime_executions
+       SET claim_active = 0
+       WHERE state IN ('succeeded','failed','interrupted') OR reason_code = 'runtime_closed';`,
+      `DROP INDEX runtime_executions_active_session;`,
+      `CREATE UNIQUE INDEX runtime_executions_active_session
+       ON runtime_executions(native_session_id)
+       WHERE native_session_id IS NOT NULL AND claim_active = 1;`,
+      `CREATE TABLE runtime_session_claims (
+        native_session_id TEXT PRIMARY KEY,
+        claim_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        created_at TEXT NOT NULL
       );`
     ]
   }

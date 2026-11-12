@@ -577,3 +577,27 @@ export function parseMessageEnvelope(value: unknown): NativeSessionMessage {
     type: requireString(message.type, 'message.type')
   } as NativeSessionMessage;
 }
+
+export interface NativeInboxItem {
+  readonly id: string;
+  readonly sessionID: string;
+  readonly type: string;
+  readonly timeCreated?: number;
+}
+
+export function parseInboxList(value: unknown): readonly NativeInboxItem[] {
+  const response = requireRecord(value, 'response');
+  if (!Array.isArray(response.data)) {
+    throw new OpenCodeProtocolError('response.data', 'expected an array');
+  }
+  return response.data.map((item, index) => {
+    const entry = requireRecord(item, `inbox[${index}]`);
+    const time = isRecord(entry.time) ? entry.time : undefined;
+    return {
+      id: requireString(entry.id, `inbox[${index}].id`),
+      sessionID: requireString(entry.sessionID, `inbox[${index}].sessionID`),
+      type: requireString(entry.type, `inbox[${index}].type`),
+      ...(typeof time?.created === 'number' ? { timeCreated: time.created } : {})
+    };
+  });
+}

@@ -1018,22 +1018,32 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       nativeSessionId,
       runtimeId: row.runtimeId,
       scopeId: row.scopeId,
-      readSession: () => client.getSession(nativeSessionId),
-      listMessages: (order: 'asc' | 'desc' = 'asc') => client.listMessages(nativeSessionId, order),
-      listMessagesPage: (options = {}) => client.listMessagesPage(nativeSessionId, options),
-      getMessage: (messageId: string) => client.getSessionMessage(nativeSessionId, messageId),
+      readSession: () => this.#track(() => client.getSession(nativeSessionId)),
+      listMessages: (order: 'asc' | 'desc' = 'asc') =>
+        this.#track(() => client.listMessages(nativeSessionId, order)),
+      listMessagesPage: (options = {}) =>
+        this.#track(() => client.listMessagesPage(nativeSessionId, options)),
+      getMessage: (messageId: string) =>
+        this.#track(() => client.getSessionMessage(nativeSessionId, messageId)),
       prompt: (input) =>
-        client.promptSession(nativeSessionId, {
-          id: input.messageId,
-          text: input.text,
-          ...(input.delivery === undefined ? {} : { delivery: input.delivery })
-        }),
-      listPermissionRequests: () => client.listPermissionRequests(nativeSessionId),
+        this.#track(() =>
+          client.promptSession(nativeSessionId, {
+            id: input.messageId,
+            text: input.text,
+            ...(input.delivery === undefined ? {} : { delivery: input.delivery }),
+            ...(input.signal === undefined ? {} : { signal: input.signal })
+          })
+        ),
+      listInbox: () => this.#track(() => client.listInbox(nativeSessionId)),
+      listPermissionRequests: () =>
+        this.#track(() => client.listPermissionRequests(nativeSessionId)),
       replyPermission: (requestId, decision, message) =>
-        message === undefined
-          ? client.replyPermission(nativeSessionId, requestId, decision)
-          : client.replyPermission(nativeSessionId, requestId, decision, message),
-      interrupt: () => client.interrupt(nativeSessionId),
+        this.#track(() =>
+          message === undefined
+            ? client.replyPermission(nativeSessionId, requestId, decision)
+            : client.replyPermission(nativeSessionId, requestId, decision, message)
+        ),
+      interrupt: () => this.#track(() => client.interrupt(nativeSessionId)),
       subscribe: (options = {}) =>
         client.subscribeEvents({
           types: [
@@ -1047,6 +1057,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
             'session.reasoning.started',
             'session.reasoning.delta',
             'session.reasoning.ended',
+            'session.tool.input.started',
             'session.tool.called',
             'session.tool.progress',
             'session.tool.success',
@@ -1059,22 +1070,23 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
           ...(options.onOpen === undefined ? {} : { onOpen: options.onOpen }),
           ...(options.onConnected === undefined ? {} : { onConnected: options.onConnected })
         }),
-      rebind: async (input) => {
-        await client.switchModel(nativeSessionId, {
-          providerID: alias,
-          id: input.model.modelId,
-          ...(input.model.variant === undefined ? {} : { variant: input.model.variant })
-        });
-        await client.switchAgent(nativeSessionId, input.agentId);
-        await client.patchSession(nativeSessionId, {
-          metadata: {
-            owner: 'workbench',
-            scopeId: row.scopeId,
-            snapshotHash: input.snapshotHash,
-            preparationId: input.preparationId
-          }
-        });
-      }
+      rebind: (input) =>
+        this.#track(async () => {
+          await client.switchModel(nativeSessionId, {
+            providerID: alias,
+            id: input.model.modelId,
+            ...(input.model.variant === undefined ? {} : { variant: input.model.variant })
+          });
+          await client.switchAgent(nativeSessionId, input.agentId);
+          await client.patchSession(nativeSessionId, {
+            metadata: {
+              owner: 'workbench',
+              scopeId: row.scopeId,
+              snapshotHash: input.snapshotHash,
+              preparationId: input.preparationId
+            }
+          });
+        })
     };
   }
 

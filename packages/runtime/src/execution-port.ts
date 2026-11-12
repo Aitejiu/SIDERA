@@ -1,6 +1,7 @@
 import type { ModelSelection } from './contracts.js';
 import type {
   NativeEvent,
+  NativeInboxItem,
   NativeMessagesPage,
   NativePermissionRequest,
   NativeSessionInfo,
@@ -28,7 +29,9 @@ export interface NativeExecutionPort {
     readonly messageId: string;
     readonly text: string;
     readonly delivery?: 'queue' | 'steer';
+    readonly signal?: AbortSignal;
   }): Promise<{ readonly id: string; readonly sessionID: string }>;
+  listInbox(): Promise<readonly NativeInboxItem[]>;
   listPermissionRequests(): Promise<readonly NativePermissionRequest[]>;
   replyPermission(
     requestId: string,

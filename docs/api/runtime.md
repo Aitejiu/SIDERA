@@ -51,7 +51,7 @@ Only one active execution may own a Session. `moveSession` also requires the Ses
 
 Events are persisted per execution with positive, gap-free sequence numbers. A native event id is unique per execution, and a durable aggregate/sequence pair is also unique; duplicate or replayed frames are ignored. Events older than the dispatch baseline are ignored so a delayed terminal from a previous turn cannot complete the new one. The baseline is the last owned message and the wall clock recorded before dispatch.
 
-Public kinds are `status`, `reply.delta`, `reasoning.delta`, `tool.start`, `tool.update`, `tool.result`, `approval`, `usage`, `terminal`, and `unknown`. Event `data` contains only the fields needed by the public mapping; raw native responses and secret material are not included. Tool/approval/error fields pass through the runtime projection: recursive sensitive keys and values are redacted, depth/node counts and text/JSON size are bounded, and truncation/omission is explicit. Real tool ids, names, status and safe text are retained. The projection semantics are reused from SIDERA's verified public tool-trace rules (recursive redaction, bounded preview, no raw provider payload), with no Python business class copied. `nextSequence` is the last returned sequence; `hasMore` reports truncation. The page limit defaults to 100 and is capped at 500.
+Public kinds are `status`, `reply.delta`, `reasoning.delta`, `tool.start`, `tool.update`, `tool.result`, `approval`, `usage`, `terminal`, and `unknown`. Event `data` contains only the fields needed by the public mapping; raw native responses and secret material are not included. Tool/approval/error fields pass through the runtime projection: recursive sensitive keys and values are redacted, depth/node counts and text/JSON size are bounded, and truncation/omission is explicit. Real tool ids, names, status and safe text are retained; `tool.start`/`tool.update` carry the native call name when the installed stream provides it, never a guessed name. The projection semantics are reused from SIDERA's verified public tool-trace rules (recursive redaction, bounded preview, no raw provider payload), with no Python business class copied. `nextSequence` is the last returned sequence; `hasMore` reports truncation. The page limit defaults to 100 and is capped at 500.
 
 Terminal states are `succeeded`, `failed`, and `interrupted`. Only the first terminal writer wins. The terminal event records the outcome; `observe` returns the persisted state and reason code. `unknown` means the outcome is not verified and must be resolved with `reconcile`; it is not a success.
 
@@ -89,7 +89,7 @@ Pending approvals are also persisted from `permission.asked` events and exposed 
 
 ### Requested and reported model
 
-`ExecutionSnapshot.requestedModel` is always the explicit resolved model sent for this execution. `reportedModel` is filled only after a real assistant/message observation. The runtime verifies every observed assistant/helper message against the owned preparation alias and the requested model id/variant before translating it back to the canonical provider/model. Any mismatch fails with `route_mismatch`; a missing observation leaves `reportedModel` absent. It is never copied from the request as a pretend observation.
+`ExecutionSnapshot.requestedModel` is the effective explicit model, including `thinking.variant ?? model.variant`. `reportedModel` is filled only after a real assistant/message observation. The runtime verifies every observed assistant/helper message against the owned preparation alias and the requested model id/variant before translating it back to the canonical provider/model. Any mismatch fails with `route_mismatch`; a missing observation leaves `reportedModel` absent. It is never copied from the request as a pretend observation.
 
 ## Local HTTP mapping
 
@@ -112,7 +112,7 @@ The product runtime is loopback-only. Writes require a loopback socket peer, a l
 
 ## Persistence and closed behavior
 
-Migration `0004` adds `runtime_executions`, `runtime_execution_events`, `runtime_execution_approvals`, an active-Session unique index, and an active-runtime index. `runtime_operations` remains the stable start-receipt identity. The server applies migrations and injects the database; it does not query these tables.
+Migration `0004` adds `runtime_executions`, `runtime_execution_events`, `runtime_execution_approvals`, an active-Session unique index, and an active-runtime index. Migration `0005` adds the persistent active-claim flag, current-turn durable baseline aggregate, and exclusive Session claims shared by execution and move admission. `runtime_operations` remains the stable start-receipt identity. The server applies migrations and injects the database; it does not query these tables.
 
 `RuntimeModule.close()` aborts in-memory stream loops, marks still-active executions `unknown` with `runtime_closed`, then releases owned native processes through the existing facade/process manager. It does not invent a terminal outcome. A later `reconcile` reads the native Session only while the owned process is still available; otherwise the execution remains explicitly unknown rather than becoming success. Cross-process native reattachment is not included in W04B. Concurrent and repeated close calls share one result.
 

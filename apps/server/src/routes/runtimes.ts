@@ -76,6 +76,7 @@ export function runtimeErrorStatus(error: RuntimeModuleError): number {
     case 'runtime_capacity':
     case 'interrupt_pending':
     case 'execution_terminal':
+    case 'session_route_mismatch':
       return 409;
     default:
       return 503;

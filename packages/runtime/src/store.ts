@@ -77,7 +77,9 @@ export interface RuntimeExecutionRow {
   readonly reportedModel?: ModelSelection;
   readonly nativeInputId?: string;
   readonly baselineMessageId?: string;
+  readonly baselineDurableAggregateId?: string;
   readonly baselineDurableSeq?: number;
+  readonly claimActive?: boolean;
   readonly lastEventSequence: number;
   readonly interruptOperationId?: string;
   readonly interruptStatus?: string;
@@ -578,10 +580,13 @@ export class RuntimeStore {
         const active = this.#db
           .prepare(
             `SELECT 1 AS present FROM runtime_executions
-             WHERE native_session_id = ? AND state IN ('preparing','running','waiting')`
+             WHERE native_session_id = ? AND claim_active = 1`
           )
           .get(input.nativeSessionId);
-        if (active) return { status: 'session_busy' } as const;
+        const claimConflict = this.#db
+          .prepare('SELECT 1 AS present FROM runtime_session_claims WHERE native_session_id = ?')
+          .get(input.nativeSessionId);
+        if (active || claimConflict) return { status: 'session_busy' } as const;
       }
       const activeCount = this.#activeExecutionCount(input.runtimeId);
       if (activeCount >= input.maxActivePerRuntime) {
@@ -614,6 +619,14 @@ export class RuntimeStore {
           input.now,
           input.now
         );
+      if (input.nativeSessionId !== undefined) {
+        this.#db
+          .prepare(
+            `INSERT INTO runtime_session_claims
+             (native_session_id, claim_id, kind, created_at) VALUES (?, ?, 'execution', ?)`
+          )
+          .run(input.nativeSessionId, input.executionId, input.now);
+      }
       return { status: 'accepted' } as const;
     });
     try {
@@ -628,25 +641,38 @@ export class RuntimeStore {
         const active = this.#db
           .prepare(
             `SELECT 1 AS present FROM runtime_executions
-             WHERE native_session_id = ? AND state IN ('preparing','running','waiting')`
+             WHERE native_session_id = ? AND claim_active = 1`
           )
           .get(input.nativeSessionId);
-        if (active) return { status: 'session_busy' } as const;
+        const claimConflict = this.#db
+          .prepare('SELECT 1 AS present FROM runtime_session_claims WHERE native_session_id = ?')
+          .get(input.nativeSessionId);
+        if (active || claimConflict) return { status: 'session_busy' } as const;
       }
-      if (this.#activeExecutionCount(input.runtimeId) >= input.maxActivePerRuntime) {
+      if (
+        this.#activeExecutionCount(input.runtimeId, input.executionId) >=
+        input.maxActivePerRuntime
+      ) {
         return { status: 'runtime_busy' } as const;
       }
       throw error;
     }
   }
 
-  #activeExecutionCount(runtimeId: string): number {
-    const row = this.#db
-      .prepare(
-        `SELECT COUNT(*) AS count FROM runtime_executions
-         WHERE runtime_id = ? AND state IN ('preparing','running','waiting')`
-      )
-      .get(runtimeId) as { count?: number } | undefined;
+  #activeExecutionCount(runtimeId: string, excludeExecutionId?: string): number {
+    const row = (excludeExecutionId === undefined
+      ? this.#db
+          .prepare(
+            `SELECT COUNT(*) AS count FROM runtime_executions
+             WHERE runtime_id = ? AND claim_active = 1`
+          )
+          .get(runtimeId)
+      : this.#db
+          .prepare(
+            `SELECT COUNT(*) AS count FROM runtime_executions
+             WHERE runtime_id = ? AND claim_active = 1 AND execution_id <> ?`
+          )
+          .get(runtimeId, excludeExecutionId)) as { count?: number } | undefined;
     return numberValueFrom(row?.count);
   }
 
@@ -669,7 +695,7 @@ export class RuntimeStore {
     return this.#db
       .prepare(
         `SELECT * FROM runtime_executions
-         WHERE state IN ('preparing','running','waiting')
+         WHERE claim_active = 1
          ORDER BY created_at ASC`
       )
       .all()
@@ -694,7 +720,7 @@ export class RuntimeStore {
     const row = this.#db
       .prepare(
         `SELECT * FROM runtime_executions
-         WHERE native_session_id = ? AND state IN ('preparing','running','waiting')
+         WHERE native_session_id = ? AND claim_active = 1
          ORDER BY created_at DESC LIMIT 1`
       )
       .get(nativeSessionId);
@@ -708,14 +734,27 @@ export class RuntimeStore {
     now: string
   ): boolean {
     try {
-      const result = this.#db
-        .prepare(
-          `UPDATE runtime_executions
-           SET native_session_id = ?, preparation_id = ?, updated_at = ?
-           WHERE execution_id = ?`
-        )
-        .run(nativeSessionId, preparationId, now, executionId);
-      return result.changes === 1;
+      return this.#db.transaction(() => {
+        const result = this.#db
+          .prepare(
+            `UPDATE runtime_executions
+             SET native_session_id = ?, preparation_id = ?, updated_at = ?
+             WHERE execution_id = ?`
+          )
+          .run(nativeSessionId, preparationId, now, executionId);
+        if (result.changes !== 1) return false;
+        this.#db
+          .prepare(
+            `INSERT INTO runtime_session_claims
+             (native_session_id, claim_id, kind, created_at) VALUES (?, ?, 'execution', ?)
+             ON CONFLICT(native_session_id) DO NOTHING`
+          )
+          .run(nativeSessionId, executionId, now);
+        const claim = this.#db
+          .prepare('SELECT claim_id FROM runtime_session_claims WHERE native_session_id = ?')
+          .get(nativeSessionId);
+        return claim !== undefined && string(record(claim).claim_id) === executionId;
+      })();
     } catch {
       return false;
     }
@@ -726,7 +765,8 @@ export class RuntimeStore {
       .prepare(
         `UPDATE runtime_executions
          SET state = ?, reason_code = ?, updated_at = ?
-         WHERE execution_id = ?`
+         WHERE execution_id = ?
+           AND state NOT IN ('succeeded','failed','interrupted')`
       )
       .run(state, reasonCode ?? null, now, executionId);
   }
@@ -855,6 +895,24 @@ export class RuntimeStore {
     };
   }
 
+  latestDurableEventForSession(
+    nativeSessionId: string
+  ): { readonly aggregateId: string; readonly seq: number } | undefined {
+    const row = this.#db
+      .prepare(
+        `SELECT e.durable_aggregate_id, e.durable_seq
+         FROM runtime_execution_events e
+         JOIN runtime_executions x ON x.execution_id = e.execution_id
+         WHERE x.native_session_id = ?
+           AND e.durable_aggregate_id IS NOT NULL AND e.durable_seq IS NOT NULL
+         ORDER BY e.durable_seq DESC LIMIT 1`
+      )
+      .get(nativeSessionId);
+    if (!row) return undefined;
+    const value = record(row);
+    return { aggregateId: string(value.durable_aggregate_id), seq: number(value.durable_seq) };
+  }
+
   listExecutionEvents(
     executionId: string,
     afterSequence: number,
@@ -878,6 +936,77 @@ export class RuntimeStore {
       .get(executionId, requestId);
     if (!row) return undefined;
     return this.#approval(record(row));
+  }
+
+  /**
+   * Atomically fix the reply identity before any await/native side effect.
+   * A duplicate in-flight reply returns in_progress; a terminal reply is
+   * reusable; a different operation/decision/message is a conflict.
+   */
+  beginApprovalReply(input: {
+    readonly executionId: string;
+    readonly requestId: string;
+    readonly operationId: string;
+    readonly decision: string;
+    readonly message?: string;
+    readonly now: string;
+  }):
+    | { readonly status: 'new' | 'retry' }
+    | { readonly status: 'replied' | 'in_progress' }
+    | { readonly status: 'conflict'; readonly approval: RuntimeApprovalRow } {
+    return this.#db.transaction(() => {
+      const existing = this.getApproval(input.executionId, input.requestId);
+      if (existing !== undefined && existing.operationId !== '') {
+        if (
+          existing.operationId !== input.operationId ||
+          existing.decision !== input.decision ||
+          (existing.message ?? '') !== (input.message ?? '')
+        ) {
+          return { status: 'conflict', approval: existing } as const;
+        }
+        if (existing.status === 'replied' || existing.status === 'observed') {
+          return { status: 'replied' } as const;
+        }
+        if (existing.status === 'submitting') return { status: 'in_progress' } as const;
+        if (existing.status === 'unknown') {
+          const result = this.#db
+            .prepare(
+              `UPDATE runtime_execution_approvals
+               SET status = 'submitting', reason_code = NULL, updated_at = ?
+               WHERE execution_id = ? AND request_id = ? AND status = 'unknown'`
+            )
+            .run(input.now, input.executionId, input.requestId);
+          return result.changes === 1
+            ? ({ status: 'retry' } as const)
+            : ({ status: 'in_progress' } as const);
+        }
+      }
+      this.#db
+        .prepare(
+          `INSERT INTO runtime_execution_approvals
+           (execution_id, request_id, operation_id, decision, message, status, reason_code,
+            created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'submitting', NULL, ?, ?)
+           ON CONFLICT(execution_id, request_id) DO UPDATE SET
+             operation_id = excluded.operation_id,
+             decision = excluded.decision,
+             message = excluded.message,
+             status = 'submitting',
+             reason_code = NULL,
+             updated_at = excluded.updated_at
+           WHERE runtime_execution_approvals.operation_id = ''`
+        )
+        .run(
+          input.executionId,
+          input.requestId,
+          input.operationId,
+          input.decision,
+          input.message ?? null,
+          input.now,
+          input.now
+        );
+      return { status: existing === undefined ? 'new' : 'retry' } as const;
+    })();
   }
 
   insertApproval(input: {
@@ -965,17 +1094,110 @@ export class RuntimeStore {
   }
 
   /**
-   * Re-open a claimed execution that never obtained a native input (for
-   * example an idle Session was still busy). Operation identity is preserved.
+   * Re-open a failed claim that never obtained a native input. Capacity and
+   * Session claim are re-checked in the same transaction; no await may occur
+   * between admission and the claim row.
    */
-  reopenExecution(executionId: string, now: string): boolean {
-    const result = this.#db
+  tryReopenExecution(input: {
+    readonly executionId: string;
+    readonly runtimeId: string;
+    readonly nativeSessionId?: string;
+    readonly maxActivePerRuntime: number;
+    readonly now: string;
+  }):
+    | { readonly status: 'reopened' }
+    | { readonly status: 'runtime_busy' }
+    | { readonly status: 'session_busy' }
+    | { readonly status: 'not_reopenable' } {
+    return this.#db.transaction(() => {
+      const row = this.#db
+        .prepare('SELECT * FROM runtime_executions WHERE execution_id = ?')
+        .get(input.executionId);
+      if (!row) return { status: 'not_reopenable' } as const;
+      const execution = this.#execution(record(row));
+      if (execution.state !== 'failed' || execution.nativeInputId !== undefined) {
+        return { status: 'not_reopenable' } as const;
+      }
+      if (
+        this.#activeExecutionCount(input.runtimeId, input.executionId) >=
+        input.maxActivePerRuntime
+      ) {
+        return { status: 'runtime_busy' } as const;
+      }
+      if (input.nativeSessionId !== undefined) {
+        const claim = this.#db
+          .prepare('SELECT claim_id FROM runtime_session_claims WHERE native_session_id = ?')
+          .get(input.nativeSessionId);
+        if (claim !== undefined && string(record(claim).claim_id) !== input.executionId) {
+          return { status: 'session_busy' } as const;
+        }
+      }
+      const result = this.#db
+        .prepare(
+          `UPDATE runtime_executions
+           SET state = 'preparing', reason_code = NULL, claim_active = 1, updated_at = ?
+           WHERE execution_id = ? AND state = 'failed' AND native_input_id IS NULL`
+        )
+        .run(input.now, input.executionId);
+      if (result.changes !== 1) return { status: 'not_reopenable' } as const;
+      if (input.nativeSessionId !== undefined) {
+        this.#db
+          .prepare(
+            `INSERT INTO runtime_session_claims
+             (native_session_id, claim_id, kind, created_at) VALUES (?, ?, 'execution', ?)
+             ON CONFLICT(native_session_id) DO UPDATE SET
+               claim_id = excluded.claim_id, kind = excluded.kind, created_at = excluded.created_at
+             WHERE runtime_session_claims.claim_id = excluded.claim_id`
+          )
+          .run(input.nativeSessionId, input.executionId, input.now);
+      }
+      return { status: 'reopened' } as const;
+    })();
+  }
+
+  releaseExecutionClaim(executionId: string, now: string): void {
+    const row = this.#db
+      .prepare('SELECT native_session_id FROM runtime_executions WHERE execution_id = ?')
+      .get(executionId);
+    if (!row) return;
+    const nativeSessionId = record(row).native_session_id;
+    if (nativeSessionId !== null && nativeSessionId !== undefined) {
+      this.#db
+        .prepare(
+          'DELETE FROM runtime_session_claims WHERE native_session_id = ? AND claim_id = ?'
+        )
+        .run(string(nativeSessionId), executionId);
+    }
+    this.#db
       .prepare(
-        `UPDATE runtime_executions
-         SET state = 'preparing', reason_code = NULL, updated_at = ?
-         WHERE execution_id = ? AND state = 'failed' AND native_input_id IS NULL`
+        `UPDATE runtime_executions SET claim_active = 0, updated_at = ?
+         WHERE execution_id = ?`
       )
       .run(now, executionId);
+  }
+
+  tryClaimSession(
+    nativeSessionId: string,
+    claimId: string,
+    kind: 'execution' | 'move',
+    now: string
+  ): boolean {
+    const result = this.#db
+      .prepare(
+        `INSERT INTO runtime_session_claims
+         (native_session_id, claim_id, kind, created_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(native_session_id) DO NOTHING`
+      )
+      .run(nativeSessionId, claimId, kind, now);
+    return result.changes === 1;
+  }
+
+  releaseSessionClaim(nativeSessionId: string, claimId: string): boolean {
+    const result = this.#db
+      .prepare(
+        'DELETE FROM runtime_session_claims WHERE native_session_id = ? AND claim_id = ?'
+      )
+      .run(nativeSessionId, claimId);
     return result.changes === 1;
   }
 
@@ -986,30 +1208,44 @@ export class RuntimeStore {
     reasonCode: string,
     now: string
   ): boolean {
-    const result = this.#db
-      .prepare(
-        `UPDATE runtime_executions
-         SET state = ?, reason_code = ?, updated_at = ?
-         WHERE execution_id = ?
-           AND state NOT IN ('succeeded','failed','interrupted')`
-      )
-      .run(state, reasonCode, now, executionId);
-    return result.changes === 1;
+    return this.#db.transaction(() => {
+      const result = this.#db
+        .prepare(
+          `UPDATE runtime_executions
+           SET state = ?, reason_code = ?, claim_active = 0, updated_at = ?
+           WHERE execution_id = ?
+             AND state NOT IN ('succeeded','failed','interrupted')`
+        )
+        .run(state, reasonCode, now, executionId);
+      if (result.changes !== 1) return false;
+      this.#db
+        .prepare('DELETE FROM runtime_session_claims WHERE claim_id = ?')
+        .run(executionId);
+      return true;
+    })();
   }
 
   setExecutionBaseline(
     executionId: string,
     baselineMessageId: string | undefined,
+    baselineDurableAggregateId: string | undefined,
     baselineDurableSeq: number | undefined,
     now: string
   ): void {
     this.#db
       .prepare(
         `UPDATE runtime_executions
-         SET baseline_message_id = ?, baseline_durable_seq = ?, updated_at = ?
+         SET baseline_message_id = ?, baseline_durable_aggregate_id = ?,
+             baseline_durable_seq = ?, updated_at = ?
          WHERE execution_id = ?`
       )
-      .run(baselineMessageId ?? null, baselineDurableSeq ?? null, now, executionId);
+      .run(
+        baselineMessageId ?? null,
+        baselineDurableAggregateId ?? null,
+        baselineDurableSeq ?? null,
+        now,
+        executionId
+      );
   }
 
   markApprovalObserved(
@@ -1055,9 +1291,13 @@ export class RuntimeStore {
       ...(row.baseline_message_id === null
         ? {}
         : { baselineMessageId: string(row.baseline_message_id) }),
+      ...(row.baseline_durable_aggregate_id === null
+        ? {}
+        : { baselineDurableAggregateId: string(row.baseline_durable_aggregate_id) }),
       ...(row.baseline_durable_seq === null
         ? {}
         : { baselineDurableSeq: number(row.baseline_durable_seq) }),
+      claimActive: number(row.claim_active) === 1,
       lastEventSequence: number(row.last_event_sequence),
       ...(row.interrupt_operation_id === null
         ? {}

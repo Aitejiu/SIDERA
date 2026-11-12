@@ -157,7 +157,7 @@ describe('runtime move reservation store transitions', () => {
   });
 
   it('backfills reservation identity for a pre-0003 pending move without losing it', () => {
-    expect(RUNTIME_SCHEMA_VERSION).toBe(4);
+    expect(RUNTIME_SCHEMA_VERSION).toBe(5);
     const db = databaseThrough(2);
     insertSession(db, '/d0');
     db.prepare(
@@ -187,5 +187,37 @@ describe('runtime move reservation store transitions', () => {
     expect(store.getPendingMove(SESSION_ID)?.reservationId).toBe(upgraded?.reservationId);
     expect(store.completeMove(SESSION_ID, upgraded!.reservationId, '/d0', '/d1')).toBe(true);
     expect(store.getPendingMove(SESSION_ID)).toBeUndefined();
+  });
+});
+
+describe('runtime session claims and terminal immutability', () => {
+  it('holds exclusive session claims and never rewrites a terminal execution', () => {
+    const db = databaseThrough();
+    const store = new RuntimeStore(db as unknown as RuntimeDatabase);
+    const now = '2026-11-13T00:00:00.000Z';
+    expect(store.tryClaimSession(SESSION_ID, 'move-1', 'move', now)).toBe(true);
+    expect(store.tryClaimSession(SESSION_ID, 'move-2', 'move', now)).toBe(false);
+    expect(store.releaseSessionClaim(SESSION_ID, 'move-1')).toBe(true);
+    expect(store.tryClaimSession(SESSION_ID, 'move-2', 'move', now)).toBe(true);
+
+    const executionId = randomUUID();
+    const operationId = randomUUID();
+    const claim = store.tryClaimExecution({
+      operationId,
+      requestHash: 'hash',
+      executionId,
+      runtimeId: '11111111-1111-4111-8111-111111111111',
+      scopeId: '22222222-2222-4222-8222-222222222222',
+      requestedModel: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash', variant: 'max' },
+      maxActivePerRuntime: 1,
+      now
+    });
+    expect(claim.status).toBe('accepted');
+    expect(store.finishExecution(executionId, 'succeeded', 'test', now)).toBe(true);
+    store.updateExecutionState(executionId, 'unknown', 'late_error', now);
+    expect(store.getExecution(executionId)).toMatchObject({
+      state: 'succeeded',
+      claimActive: false
+    });
   });
 });
