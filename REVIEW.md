@@ -55,7 +55,7 @@ Main 启动模块时明确任务、批准目标、所属模块/公开接口、�
 
 | 判定 | 含义 |
 | --- | --- |
-| ACCEPT | 指定范围的要求和必要证据满足，没有未解决阻断；列出本轮接受边界 |
+| ACCEPT | 指定范围的要求和必要证据满足，没有未解决阻断；列出接受边界，直接通知Main并同步Executor，由Main最终验收 |
 | REPAIR | 有确定的范围内缺陷，直接发原Executor核实、记修复小计划并修改 |
 | INCOMPLETE | 缺必要实现或证据，列准确缺口；不猜失败、不要求重跑全部 |
 | STOP_SCOPE | 实现偏离批准范围/职责/接口/权限，给证据并HOLD受影响部分 |
@@ -79,7 +79,9 @@ Multica对齐仍逐轮使用原始初始化消息全文及有界brief、对应�
 
 ## 5. Main 接手与持续改进
 
-每轮结果发送给brief指定的原Executor，消息包含完整判定/发现/commit及证据位置；Executor提交模块交付包时才通知Main。仅争议、超范围或无法收敛时提前通知Main。内部角色通知是授权协作，不能外发。只读Reviewer在最终回复完整输出，由本次CLI参数预置的原生完成回调保存并转发，见[通知说明](docs/private/development/reviewer-notifications.md)；不在沙箱内运行hc、不放宽权限、不新增模型角色或长期等待进程。通道预检或等待GO不算代码审查结果；以真实投递回执为准，失败不假称已交接或无声停住。
+模块ACCEPT由Reviewer直接通知Main并同步原Executor；普通REPAIR/补证只回原Executor；STOP_SCOPE、NEEDS_USER和已到停点仍未闭合的阻断直接通知Main并同步Executor。结果包含完整判定/发现/固定commit与证据。Executor提交实现交付包是补充材料，不能成为Main获知模块审查完成的唯一通道。
+
+只读Reviewer在最终回复完整输出，由本次CLI参数预置的原生完成回调按上述结果保存/路由，见[通知说明](docs/private/development/reviewer-notifications.md)。Main按registry中的稳定原生会话ID收件，不依赖旧终端地址。内部角色通知不外发；不在沙箱内运行hc、不放宽权限、不新增模型角色或长期等待进程。通道预检不算代码审查；以各收件人的真实回执为准，失败不假称已交接。
 
 按 [轮次规则](docs/private/development/iteration-rules.md)，模块内每轮先核实发现并记录复盘/改进再继续；Main在模块交付时整体检查执行和review表现、决定通用规则的正式沉淀。角色可记录模块工作规则，不得自行改根规范、产品决定或整个项目的权限边界。
 

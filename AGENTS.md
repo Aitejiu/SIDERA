@@ -14,9 +14,9 @@
 
 新的 review 轮次默认使用独立新会话，UI 审查必须每轮新上下文；已在进行的轮次不因此重开。每种角色只保留一个当前终端；替换 reviewer 时保留回执并关闭本项目旧的空闲 reviewer 终端。
 
-模块内 Executor 完成一轮后通知已核实的 Reviewer；普通 REPAIR/补证结果由 Reviewer 直接通知原 Executor。只有模块完成、双方无法解决的争议/阻塞或越过批准边界时交 Main。按消息接续，不持续轮询或阻塞等待。终端/Session ID 和通知路由记录在本项目 registry，不改全局配置。
+模块内 Executor 完成一轮后通知已核实的 Reviewer；普通 REPAIR/补证直接回原 Executor。模块 ACCEPT 由 Reviewer 完成回调直接通知 Main，并同步 Executor；范围/产品争议和已到停点的阻断也直接通知 Main。Executor另交实现与验证材料，Main最终验收。地址从本项目 registry 读取：Main使用稳定原生会话ID，Executor使用原终端；按消息接续，不持续轮询/阻塞等待，不改全局配置。
 
-## 模块内闭环与交付（用户 2026-11-11 最新决定）
+## 模块内闭环与交付（用户 2026-11-12 确认）
 
 Main 先定义模块目标、可写路径、公开接口、保留行为、验证/完成条件和争议边界。模块内每轮 review 后由 Executor 核实发现并记录执行/审查反馈，Reviewer 独立复核；需要改进时先沉淀本模块的迭代措辞、规则和修复小计划，再开始下一轮。按 [迭代规则](docs/private/development/iteration-rules.md) 保留记录。
 
