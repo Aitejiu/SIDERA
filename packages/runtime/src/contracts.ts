@@ -120,7 +120,10 @@ export interface ExecutionSnapshot {
   readonly executionId: Uuid;
   readonly runtimeId: Uuid;
   readonly state: ExecutionState;
-  readonly effectiveModel: ModelSelection;
+  /** The model explicitly requested for this execution. */
+  readonly requestedModel: ModelSelection;
+  /** Filled only from a real assistant/model observation; never copied from the request. */
+  readonly reportedModel?: ModelSelection;
   readonly nativeSessionRef?: NativeSessionRef;
   readonly lastEventSequence: number;
   readonly reasonCode?: string;
@@ -165,6 +168,8 @@ export interface StopReceipt {
 }
 
 export interface ApprovalReply {
+  /** Caller-stable idempotency key for this reply attempt. */
+  readonly operationId: Uuid;
   readonly requestId: string;
   readonly decision: 'once' | 'always' | 'reject';
   readonly message?: string;
@@ -215,7 +220,18 @@ export interface RuntimeSecretReader {
   read(context: RuntimeSecretReadContext, credentialId: Uuid): Promise<RuntimeSecretReadResult>;
 }
 
-export type RuntimeAuthorizedAction = 'prepare' | 'session.create' | 'session.get' | 'session.move';
+export type RuntimeAuthorizedAction =
+  | 'prepare'
+  | 'session.create'
+  | 'session.get'
+  | 'session.move'
+  | 'execution.start'
+  | 'execution.get'
+  | 'execution.events'
+  | 'execution.interrupt'
+  | 'execution.approval'
+  | 'execution.reconcile'
+  | 'execution.move';
 
 export interface RuntimeAuthorizeContext {
   readonly actor: 'local-owner';
@@ -227,6 +243,8 @@ export interface RuntimeAuthorizeContext {
   readonly preparationId?: Uuid;
   readonly nativeSessionId?: string;
   readonly nativeSessionRef?: NativeSessionRef;
+  readonly operationId?: Uuid;
+  readonly executionId?: Uuid;
 }
 
 export interface RuntimeAuthorizer {

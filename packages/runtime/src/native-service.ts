@@ -21,11 +21,15 @@ import { OpenCodeProtocolError } from './adapters/opencode/protocol.js';
 import type {
   NativeAgentInfo,
   NativeConfigEntry,
+  NativeEvent,
   NativeIntegrationInfo,
   NativeModelInfo,
   NativeModelRef,
-  NativeSessionInfo
+  NativeSessionInfo,
+  NativeSessionMessage
 } from './adapters/opencode/protocol.js';
+import { descendingId } from './adapters/opencode/identifier.js';
+import type { NativeExecutionPort, NativeExecutionPortProvider } from './execution-port.js';
 import type { ManagedProcess, ManagedProcessLease } from './process.js';
 import { OpenCodeProcessManager, type RuntimeProcessSpawner } from './process.js';
 import { RuntimeStore, type RuntimeSessionRow } from './store.js';
@@ -44,7 +48,7 @@ function assertUuid(value: string, field: string): void {
   }
 }
 
-function accessibleWorkspace(value: string): string {
+export function accessibleWorkspace(value: string): string {
   if (!path.isAbsolute(value)) {
     throw new RuntimeModuleError(
       'runtime_unavailable',
@@ -76,7 +80,7 @@ function canonical(value: unknown): string {
   return JSON.stringify(value);
 }
 
-function hash(value: unknown): string {
+export function hash(value: unknown): string {
   return createHash('sha256').update(canonical(value)).digest('hex');
 }
 
@@ -880,7 +884,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         'process_not_available'
       );
     }
-    const nativeSessionId = `ses_${Date.now().toString(36)}${randomUUID().replace(/-/g, '').slice(0, 10)}`;
+    const nativeSessionId = `ses_${descendingId()}`;
     const title = input.title ?? `workbench-${preparation.scopeId.slice(0, 8)}`;
     const createdAt = this.#now();
     const model = preparation.model;
@@ -956,6 +960,116 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     if (native.location.directory !== row.directory) return undefined;
     this.#store.updateSessionState(row.nativeSessionId, 'ready');
     return this.#publicSession(row.nativeSessionId);
+  }
+
+  async openExecutionPort(
+    nativeSessionId: string,
+    preparationId: string
+  ): Promise<NativeExecutionPort> {
+    return this.#track(() => this.#openExecutionPort(nativeSessionId, preparationId));
+  }
+
+  async #openExecutionPort(
+    nativeSessionId: string,
+    preparationId: string
+  ): Promise<NativeExecutionPort> {
+    const row = this.#store.getSession(nativeSessionId);
+    if (!row) {
+      throw new RuntimeModuleError(
+        'runtime_not_found',
+        'The owned native Session was not found.',
+        'session_not_found'
+      );
+    }
+    if (row.runtimeId !== this.#runtimeId) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native Session belongs to a different runtime installation.',
+        'session_runtime_mismatch'
+      );
+    }
+    const preparation = this.#store.getPreparation(preparationId);
+    if (!preparation) {
+      throw new RuntimeModuleError(
+        'runtime_not_found',
+        'The preparation was not found.',
+        'preparation_not_found'
+      );
+    }
+    if (preparation.runtimeId !== row.runtimeId || preparation.scopeId !== row.scopeId) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The preparation does not belong to the owned Session scope.',
+        'preparation_scope_mismatch'
+      );
+    }
+    const process = this.#processManager.getManaged(preparation.processId);
+    if (!process) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The owned native process is no longer available.',
+        'process_not_available',
+        { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+      );
+    }
+    const client = this.#client(process);
+    const alias = providerAliasFor(preparation.snapshotHash);
+    return {
+      nativeSessionId,
+      runtimeId: row.runtimeId,
+      scopeId: row.scopeId,
+      readSession: () => client.getSession(nativeSessionId),
+      listMessages: (order: 'asc' | 'desc' = 'asc') => client.listMessages(nativeSessionId, order),
+      getMessage: (messageId: string) => client.getSessionMessage(nativeSessionId, messageId),
+      prompt: (input) =>
+        client.promptSession(nativeSessionId, { id: input.messageId, text: input.text }),
+      listPermissionRequests: () => client.listPermissionRequests(nativeSessionId),
+      replyPermission: (requestId, decision, message) =>
+        message === undefined
+          ? client.replyPermission(nativeSessionId, requestId, decision)
+          : client.replyPermission(nativeSessionId, requestId, decision, message),
+      interrupt: () => client.interrupt(nativeSessionId),
+      subscribe: (options = {}) =>
+        client.subscribeEvents({
+          types: [
+            'session.execution.started',
+            'session.execution.succeeded',
+            'session.execution.failed',
+            'session.execution.interrupted',
+            'session.text.started',
+            'session.text.delta',
+            'session.text.ended',
+            'session.reasoning.started',
+            'session.reasoning.delta',
+            'session.reasoning.ended',
+            'session.tool.called',
+            'session.tool.progress',
+            'session.tool.success',
+            'session.tool.failed',
+            'session.idle',
+            'permission.asked',
+            'permission.replied'
+          ],
+          ...(options.signal === undefined ? {} : { signal: options.signal }),
+          ...(options.onOpen === undefined ? {} : { onOpen: options.onOpen })
+        }),
+      rebind: async (input) => {
+        await client.switchModel(nativeSessionId, {
+          providerID: alias,
+          id: input.model.modelId,
+          ...(input.model.variant === undefined ? {} : { variant: input.model.variant })
+        });
+        await client.switchAgent(nativeSessionId, input.agentId);
+        await client.patchSession(nativeSessionId, {
+          metadata: {
+            owner: 'workbench',
+            scopeId: row.scopeId,
+            snapshotHash: input.snapshotHash,
+            preparationId: input.preparationId
+          }
+        });
+      }
+    };
   }
 
   async #getSession(reference: string | NativeSessionRef): Promise<RuntimeNativeSession> {
@@ -1453,7 +1567,9 @@ export interface NativeDispatcherOptions {
  * pinned to a single runtime id; preparation and Session lookup use the owned
  * persisted runtime binding.
  */
-export class RuntimeNativeSessionDispatcher implements RuntimeNativeSessionService {
+export class RuntimeNativeSessionDispatcher
+  implements RuntimeNativeSessionService, NativeExecutionPortProvider
+{
   readonly #options: NativeDispatcherOptions;
   readonly #facades = new Map<string, RuntimeNativeService>();
   #closing = false;
@@ -1624,6 +1740,37 @@ export class RuntimeNativeSessionDispatcher implements RuntimeNativeSessionServi
 
   #referenceSessionId(reference: string | NativeSessionRef): string {
     return typeof reference === 'string' ? reference : reference.sessionId;
+  }
+
+  async openExecutionPort(
+    nativeSessionId: string,
+    preparationId: string
+  ): Promise<NativeExecutionPort> {
+    this.#assertOpen();
+    const row = this.#options.store.getSession(nativeSessionId);
+    if (!row) {
+      throw new RuntimeModuleError(
+        'runtime_not_found',
+        'The owned native Session was not found.',
+        'session_not_found'
+      );
+    }
+    const preparation = this.#options.store.getPreparation(preparationId);
+    if (!preparation) {
+      throw new RuntimeModuleError(
+        'runtime_not_found',
+        'The preparation was not found.',
+        'preparation_not_found'
+      );
+    }
+    if (row.runtimeId !== preparation.runtimeId || row.scopeId !== preparation.scopeId) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The preparation does not belong to the owned Session scope.',
+        'preparation_scope_mismatch'
+      );
+    }
+    return this.#facade(row.runtimeId).openExecutionPort(nativeSessionId, preparationId);
   }
 
   async moveSession(nativeSessionId: string, directory: string): Promise<RuntimeNativeSession> {

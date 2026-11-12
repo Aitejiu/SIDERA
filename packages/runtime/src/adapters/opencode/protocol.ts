@@ -473,3 +473,69 @@ export function parseInterruptResponse(value: unknown): { readonly interrupted: 
   }
   return { interrupted: record.interrupted };
 }
+
+export interface NativePermissionRequest {
+  readonly id: string;
+  readonly sessionID: string;
+  readonly action: string;
+  readonly resources: readonly string[];
+  readonly save?: readonly string[];
+  readonly metadata?: Readonly<Record<string, unknown>>;
+  readonly message?: string;
+}
+
+export function parsePermissionRequest(value: unknown, field = 'permission'): NativePermissionRequest {
+  const record = requireRecord(value, field);
+  if (!Array.isArray(record.resources)) {
+    throw new OpenCodeProtocolError(`${field}.resources`, 'expected an array');
+  }
+  const save = Array.isArray(record.save)
+    ? record.save.map((item, index) => requireString(item, `${field}.save[${index}]`))
+    : undefined;
+  const metadata = isRecord(record.metadata) ? record.metadata : undefined;
+  const message = optionalString(record.message);
+  return {
+    id: requireString(record.id, `${field}.id`),
+    sessionID: requireString(record.sessionID, `${field}.sessionID`),
+    action: requireString(record.action, `${field}.action`),
+    resources: record.resources.map((item, index) =>
+      requireString(item, `${field}.resources[${index}]`)
+    ),
+    ...(save === undefined ? {} : { save }),
+    ...(metadata === undefined ? {} : { metadata }),
+    ...(message === undefined ? {} : { message })
+  };
+}
+
+export function parsePermissionEnvelope(value: unknown): NativePermissionRequest {
+  const response = requireRecord(value, 'response');
+  return parsePermissionRequest(response.data);
+}
+
+export function parsePermissionList(value: unknown): readonly NativePermissionRequest[] {
+  const response = requireRecord(value, 'response');
+  if (!Array.isArray(response.data)) {
+    throw new OpenCodeProtocolError('response.data', 'expected an array');
+  }
+  return response.data.map((item, index) => parsePermissionRequest(item, `permission[${index}]`));
+}
+
+/** Prompt response is the persisted user inbox item for the submitted input. */
+export function parseInboxUserEnvelope(value: unknown): { readonly id: string; readonly sessionID: string } {
+  const response = requireRecord(value, 'response');
+  const item = requireRecord(response.data, 'inbox');
+  return {
+    id: requireString(item.id, 'inbox.id'),
+    sessionID: requireString(item.sessionID, 'inbox.sessionID')
+  };
+}
+
+export function parseMessageEnvelope(value: unknown): NativeSessionMessage {
+  const response = requireRecord(value, 'response');
+  const message = requireRecord(response.data, 'message');
+  return {
+    ...message,
+    id: requireString(message.id, 'message.id'),
+    type: requireString(message.type, 'message.type')
+  } as NativeSessionMessage;
+}

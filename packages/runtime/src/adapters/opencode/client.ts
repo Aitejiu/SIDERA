@@ -7,9 +7,13 @@ import {
   parseEventFrame,
   parseIntegrationEnvelope,
   parseInterruptResponse,
+  parseInboxUserEnvelope,
   parseMcpList,
+  parseMessageEnvelope,
   parseMessagesEnvelope,
   parseModelList,
+  parsePermissionEnvelope,
+  parsePermissionList,
   parseSessionEnvelope,
   parseSessionList,
   parseSkillList,
@@ -20,6 +24,7 @@ import {
   type NativeMcpServer,
   type NativeModelInfo,
   type NativeModelRef,
+  type NativePermissionRequest,
   type NativeSessionInfo,
   type NativeSessionMessage,
   type NativeSkillInfo
@@ -104,9 +109,9 @@ function parseServerInfo(value: unknown): OpenCodeServerInfo {
 /**
  * Minimal typed client for the OpenCode 2.2.7 HTTP API.
  *
- * It deliberately exposes only the operations verified by the W02 probe. It
- * has no prompt/chat helper, so a caller cannot accidentally start a model turn
- * through this class.
+ * Read-only probe helpers and the W04 execution path share this class. The
+ * execution methods are only reachable through an owned Session/process in the
+ * Runtime module; the probe policy never allows them.
  */
 export class OpenCodeHttpClient {
   readonly #baseUrl: URL;
@@ -306,9 +311,76 @@ export class OpenCodeHttpClient {
     await this.#request('POST', this.#url('/api/location/reload'));
   }
 
+  async promptSession(
+    sessionId: string,
+    input: { readonly id?: string; readonly text: string }
+  ): Promise<{ readonly id: string; readonly sessionID: string }> {
+    return parseInboxUserEnvelope(
+      await this.#json('POST', `/api/session/${encodeURIComponent(sessionId)}/prompt`, {
+        ...(input.id === undefined ? {} : { id: input.id }),
+        text: input.text
+      })
+    );
+  }
+
+  async getSessionMessage(sessionId: string, messageId: string): Promise<NativeSessionMessage> {
+    return parseMessageEnvelope(
+      await this.#json(
+        'GET',
+        `/api/session/${encodeURIComponent(sessionId)}/message/${encodeURIComponent(messageId)}`
+      )
+    );
+  }
+
+  async listPermissionRequests(sessionId: string): Promise<readonly NativePermissionRequest[]> {
+    return parsePermissionList(
+      await this.#json('GET', `/api/session/${encodeURIComponent(sessionId)}/permission`)
+    );
+  }
+
+  async getPermission(sessionId: string, requestId: string): Promise<NativePermissionRequest> {
+    return parsePermissionEnvelope(
+      await this.#json(
+        'GET',
+        `/api/session/${encodeURIComponent(sessionId)}/permission/${encodeURIComponent(requestId)}`
+      )
+    );
+  }
+
+  async replyPermission(
+    sessionId: string,
+    requestId: string,
+    decision: 'once' | 'always' | 'reject',
+    message?: string
+  ): Promise<void> {
+    await this.#request(
+      'POST',
+      this.#url(
+        `/api/session/${encodeURIComponent(sessionId)}/permission/${encodeURIComponent(requestId)}/reply`
+      ),
+      { decision, ...(message === undefined ? {} : { message }) }
+    );
+  }
+
+  async patchSession(
+    sessionId: string,
+    patch: {
+      readonly title?: string | null;
+      readonly metadata?: Readonly<Record<string, unknown>> | null;
+      readonly archived?: boolean;
+    }
+  ): Promise<void> {
+    await this.#request(
+      'PATCH',
+      this.#url(`/api/session/${encodeURIComponent(sessionId)}`),
+      patch
+    );
+  }
+
   async *subscribeEvents(options: {
     readonly types?: readonly string[];
     readonly signal?: AbortSignal;
+    readonly onOpen?: () => void;
   } = {}): AsyncGenerator<NativeEvent> {
     const url = this.#url('/api/event');
     for (const type of options.types ?? []) url.searchParams.append('types', type);
@@ -328,6 +400,7 @@ export class OpenCodeHttpClient {
       throw new OpenCodeApiError(response.status, error.tag, error.message);
     }
     if (!response.body) throw new OpenCodeProtocolError('event', 'response has no body');
+    options.onOpen?.();
 
     const reader = response.body.getReader();
     const decoder = new TextDecoder();

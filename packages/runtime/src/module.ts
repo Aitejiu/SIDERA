@@ -25,6 +25,8 @@ import { RuntimeModuleError, type RuntimeModuleErrorCode } from './errors.js';
 import { OpenCodeInstallationRegistry } from './installations.js';
 import { runtimeMigrations, type ModuleMigration } from './migrations.js';
 import { RuntimeNativeSessionDispatcher } from './native-service.js';
+import { RuntimeExecutionService } from './execution-service.js';
+import type { NativeExecutionPortProvider } from './execution-port.js';
 import type { RuntimeProcessSpawner } from './process.js';
 import { RuntimeStore, type RuntimeDatabase } from './store.js';
 import type { FetchLike } from './adapters/opencode/client.js';
@@ -50,6 +52,8 @@ export interface RuntimeRegistry {
  */
 export interface RuntimeExecutionGateway {
   start(request: RuntimeExecutionRequest): Promise<ExecutionStartReceipt>;
+  /** Read the persisted original receipt, never dispatch a turn. */
+  getOperation(operationId: Uuid): Promise<ExecutionStartReceipt>;
   observe(executionId: Uuid): Promise<ExecutionSnapshot>;
   events(executionId: Uuid, afterSequence: number, limit?: number): Promise<ExecutionEventPage>;
   interrupt(executionId: Uuid, operationId: Uuid): Promise<StopReceipt>;
@@ -97,6 +101,7 @@ export interface RuntimeModuleOptions {
   readonly metadataPollIntervalMs?: number;
   readonly moveConfirmTimeoutMs?: number;
   readonly moveConfirmIntervalMs?: number;
+  readonly maxActiveExecutions?: number;
 }
 
 class DescriptorRegistry implements RuntimeRegistry {
@@ -136,6 +141,10 @@ class DescriptorRegistry implements RuntimeRegistry {
 
 class UnavailableExecutionGateway implements RuntimeExecutionGateway {
   async start(_request: RuntimeExecutionRequest): Promise<ExecutionStartReceipt> {
+    throw this.#unavailable();
+  }
+
+  async getOperation(_operationId: Uuid): Promise<ExecutionStartReceipt> {
     throw this.#unavailable();
   }
 
@@ -292,24 +301,56 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
     });
   }
 
+  let executions: RuntimeExecutionGateway = new UnavailableExecutionGateway();
+  let executionService: RuntimeExecutionService | undefined;
+  const portProvider =
+    nativeSessions instanceof RuntimeNativeSessionDispatcher
+      ? (nativeSessions as NativeExecutionPortProvider)
+      : undefined;
+  if (!options.executionGateway && store && portProvider) {
+    executionService = new RuntimeExecutionService({
+      store,
+      nativeSessions,
+      ports: portProvider,
+      authorizer: options.authorizer!,
+      ...(options.clock === undefined ? {} : { now: options.clock }),
+      ...(options.idFactory === undefined ? {} : { idFactory: options.idFactory }),
+      ...(options.maxActiveExecutions === undefined
+        ? {}
+        : { maxActiveExecutions: options.maxActiveExecutions })
+    });
+    executions = executionService;
+  }
+  if (options.executionGateway) executions = options.executionGateway;
+
   let closePromise: Promise<void> | undefined;
   return Object.freeze({
     registry,
     installations,
-    executions: options.executionGateway ?? new UnavailableExecutionGateway(),
+    executions,
     nativeSessions,
     migrations: runtimeMigrations,
     availability: Object.freeze({
       registry: 'available' as const,
       installations: store ? ('available' as const) : ('not_implemented' as const),
-      execution: options.executionGateway ? ('available' as const) : ('not_implemented' as const),
+      execution:
+        executions instanceof UnavailableExecutionGateway
+          ? ('not_implemented' as const)
+          : ('available' as const),
       nativeSessions:
         nativeSessions instanceof UnavailableNativeSessionService
           ? ('not_implemented' as const)
           : ('available' as const)
     }),
     close(): Promise<void> {
-      closePromise ??= nativeSessions.dispose();
+      closePromise ??= (async () => {
+        const results = await Promise.allSettled([
+          executionService?.dispose() ?? Promise.resolve(),
+          nativeSessions.dispose()
+        ]);
+        const failure = results.find((result) => result.status === 'rejected');
+        if (failure?.status === 'rejected') throw failure.reason;
+      })();
       return closePromise;
     }
   });

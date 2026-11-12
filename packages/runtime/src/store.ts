@@ -56,6 +56,59 @@ export interface RuntimeSessionRow {
   readonly updatedAt: string;
 }
 
+export interface RuntimeOperationRow {
+  readonly operationId: string;
+  readonly requestHash: string;
+  readonly status: string;
+  readonly receiptJson?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface RuntimeExecutionRow {
+  readonly executionId: string;
+  readonly operationId: string;
+  readonly runtimeId: string;
+  readonly scopeId: string;
+  readonly nativeSessionId?: string;
+  readonly preparationId?: string;
+  readonly state: string;
+  readonly requestedModel: ModelSelection;
+  readonly reportedModel?: ModelSelection;
+  readonly nativeInputId?: string;
+  readonly baselineMessageId?: string;
+  readonly baselineDurableSeq?: number;
+  readonly lastEventSequence: number;
+  readonly interruptOperationId?: string;
+  readonly interruptStatus?: string;
+  readonly reasonCode?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface RuntimeExecutionEventRow {
+  readonly executionId: string;
+  readonly sequence: number;
+  readonly kind: string;
+  readonly data: Readonly<Record<string, unknown>>;
+  readonly occurredAt: string;
+  readonly nativeEventId?: string;
+  readonly durableAggregateId?: string;
+  readonly durableSeq?: number;
+}
+
+export interface RuntimeApprovalRow {
+  readonly executionId: string;
+  readonly requestId: string;
+  readonly operationId: string;
+  readonly decision: string;
+  readonly message?: string;
+  readonly status: string;
+  readonly reasonCode?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
 export interface RuntimePendingMoveRow {
   readonly nativeSessionId: string;
   readonly runtimeId: string;
@@ -74,6 +127,10 @@ function record(value: unknown): Record<string, unknown> {
 
 function number(value: unknown): number {
   return typeof value === 'number' ? value : Number(value);
+}
+
+function numberValueFrom(value: unknown): number {
+  return typeof value === 'number' ? value : Number(value ?? 0);
 }
 
 function string(value: unknown): string {
@@ -479,6 +536,550 @@ export class RuntimeStore {
       if (error instanceof MoveTransitionConflict) return false;
       throw error;
     }
+  }
+
+  getOperation(operationId: string): RuntimeOperationRow | undefined {
+    const row = this.#db
+      .prepare('SELECT * FROM runtime_operations WHERE operation_id = ?')
+      .get(operationId);
+    if (!row) return undefined;
+    const value = record(row);
+    return {
+      operationId: string(value.operation_id),
+      requestHash: string(value.request_hash),
+      status: string(value.status),
+      ...(value.receipt_json === null || value.receipt_json === undefined
+        ? {}
+        : { receiptJson: string(value.receipt_json) }),
+      createdAt: string(value.created_at),
+      updatedAt: string(value.updated_at)
+    };
+  }
+
+  tryClaimExecution(input: {
+    readonly operationId: string;
+    readonly requestHash: string;
+    readonly executionId: string;
+    readonly runtimeId: string;
+    readonly scopeId: string;
+    readonly nativeSessionId?: string;
+    readonly requestedModel: ModelSelection;
+    readonly maxActivePerRuntime: number;
+    readonly now: string;
+  }):
+    | { readonly status: 'accepted' }
+    | { readonly status: 'operation_exists'; readonly operation: RuntimeOperationRow }
+    | { readonly status: 'session_busy' }
+    | { readonly status: 'runtime_busy' } {
+    const claim = this.#db.transaction(() => {
+      const existing = this.getOperation(input.operationId);
+      if (existing) return { status: 'operation_exists', operation: existing } as const;
+      if (input.nativeSessionId !== undefined) {
+        const active = this.#db
+          .prepare(
+            `SELECT 1 AS present FROM runtime_executions
+             WHERE native_session_id = ? AND state IN ('preparing','running','waiting')`
+          )
+          .get(input.nativeSessionId);
+        if (active) return { status: 'session_busy' } as const;
+      }
+      const activeCount = this.#activeExecutionCount(input.runtimeId);
+      if (activeCount >= input.maxActivePerRuntime) {
+        return { status: 'runtime_busy' } as const;
+      }
+      this.#db
+        .prepare(
+          `INSERT INTO runtime_operations
+           (operation_id, request_hash, status, receipt_json, created_at, updated_at)
+           VALUES (?, ?, 'preparing', NULL, ?, ?)`
+        )
+        .run(input.operationId, input.requestHash, input.now, input.now);
+      this.#db
+        .prepare(
+          `INSERT INTO runtime_executions
+           (execution_id, operation_id, runtime_id, scope_id, native_session_id, preparation_id,
+            state, requested_model_json, reported_model_json, native_input_id, baseline_message_id,
+            baseline_durable_seq, last_event_sequence, interrupt_operation_id, interrupt_status,
+            reason_code, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, NULL, 'preparing', ?, NULL, NULL, NULL, NULL, 0, NULL, NULL,
+                   NULL, ?, ?)`
+        )
+        .run(
+          input.executionId,
+          input.operationId,
+          input.runtimeId,
+          input.scopeId,
+          input.nativeSessionId ?? null,
+          JSON.stringify(input.requestedModel),
+          input.now,
+          input.now
+        );
+      return { status: 'accepted' } as const;
+    });
+    try {
+      return claim();
+    } catch (error) {
+      // Two concurrent starts can race past the pre-checks; the unique
+      // operation/session indexes resolve the winner and we report the actual
+      // persisted state instead of surfacing a raw constraint error.
+      const existing = this.getOperation(input.operationId);
+      if (existing) return { status: 'operation_exists', operation: existing } as const;
+      if (input.nativeSessionId !== undefined) {
+        const active = this.#db
+          .prepare(
+            `SELECT 1 AS present FROM runtime_executions
+             WHERE native_session_id = ? AND state IN ('preparing','running','waiting')`
+          )
+          .get(input.nativeSessionId);
+        if (active) return { status: 'session_busy' } as const;
+      }
+      if (this.#activeExecutionCount(input.runtimeId) >= input.maxActivePerRuntime) {
+        return { status: 'runtime_busy' } as const;
+      }
+      throw error;
+    }
+  }
+
+  #activeExecutionCount(runtimeId: string): number {
+    const row = this.#db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM runtime_executions
+         WHERE runtime_id = ? AND state IN ('preparing','running','waiting')`
+      )
+      .get(runtimeId) as { count?: number } | undefined;
+    return numberValueFrom(row?.count);
+  }
+
+  setOperationReceipt(
+    operationId: string,
+    status: string,
+    receiptJson: string,
+    now: string
+  ): void {
+    this.#db
+      .prepare(
+        `UPDATE runtime_operations
+         SET status = ?, receipt_json = ?, updated_at = ?
+         WHERE operation_id = ?`
+      )
+      .run(status, receiptJson, now, operationId);
+  }
+
+  listActiveExecutions(): readonly RuntimeExecutionRow[] {
+    return this.#db
+      .prepare(
+        `SELECT * FROM runtime_executions
+         WHERE state IN ('preparing','running','waiting')
+         ORDER BY created_at ASC`
+      )
+      .all()
+      .map((row) => this.#execution(record(row)));
+  }
+
+  getExecution(executionId: string): RuntimeExecutionRow | undefined {
+    const row = this.#db
+      .prepare('SELECT * FROM runtime_executions WHERE execution_id = ?')
+      .get(executionId);
+    return row ? this.#execution(record(row)) : undefined;
+  }
+
+  getExecutionByOperation(operationId: string): RuntimeExecutionRow | undefined {
+    const row = this.#db
+      .prepare('SELECT * FROM runtime_executions WHERE operation_id = ?')
+      .get(operationId);
+    return row ? this.#execution(record(row)) : undefined;
+  }
+
+  getActiveExecutionBySession(nativeSessionId: string): RuntimeExecutionRow | undefined {
+    const row = this.#db
+      .prepare(
+        `SELECT * FROM runtime_executions
+         WHERE native_session_id = ? AND state IN ('preparing','running','waiting')
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(nativeSessionId);
+    return row ? this.#execution(record(row)) : undefined;
+  }
+
+  bindExecutionSession(
+    executionId: string,
+    nativeSessionId: string,
+    preparationId: string,
+    now: string
+  ): boolean {
+    try {
+      const result = this.#db
+        .prepare(
+          `UPDATE runtime_executions
+           SET native_session_id = ?, preparation_id = ?, updated_at = ?
+           WHERE execution_id = ?`
+        )
+        .run(nativeSessionId, preparationId, now, executionId);
+      return result.changes === 1;
+    } catch {
+      return false;
+    }
+  }
+
+  updateExecutionState(executionId: string, state: string, reasonCode: string | undefined, now: string): void {
+    this.#db
+      .prepare(
+        `UPDATE runtime_executions
+         SET state = ?, reason_code = ?, updated_at = ?
+         WHERE execution_id = ?`
+      )
+      .run(state, reasonCode ?? null, now, executionId);
+  }
+
+  updateExecutionInput(
+    executionId: string,
+    nativeInputId: string,
+    baselineMessageId: string | undefined,
+    now: string
+  ): void {
+    this.#db
+      .prepare(
+        `UPDATE runtime_executions
+         SET native_input_id = ?, baseline_message_id = ?, updated_at = ?
+         WHERE execution_id = ?`
+      )
+      .run(nativeInputId, baselineMessageId ?? null, now, executionId);
+  }
+
+  updateExecutionReportedModel(
+    executionId: string,
+    reportedModel: ModelSelection,
+    now: string
+  ): void {
+    this.#db
+      .prepare(
+        `UPDATE runtime_executions
+         SET reported_model_json = ?, updated_at = ?
+         WHERE execution_id = ?`
+      )
+      .run(JSON.stringify(reportedModel), now, executionId);
+  }
+
+  setInterruptIntent(executionId: string, operationId: string, status: string, now: string): void {
+    this.#db
+      .prepare(
+        `UPDATE runtime_executions
+         SET interrupt_operation_id = ?, interrupt_status = ?, updated_at = ?
+         WHERE execution_id = ?`
+      )
+      .run(operationId, status, now, executionId);
+  }
+
+  appendExecutionEvent(input: {
+    readonly executionId: string;
+    readonly kind: string;
+    readonly data: Readonly<Record<string, unknown>>;
+    readonly occurredAt: string;
+    readonly nativeEventId?: string;
+    readonly durableAggregateId?: string;
+    readonly durableSeq?: number;
+  }): RuntimeExecutionEventRow | undefined {
+    return this.#db.transaction((): RuntimeExecutionEventRow | undefined => {
+      if (input.nativeEventId !== undefined) {
+        const duplicate = this.#db
+          .prepare(
+            'SELECT 1 AS present FROM runtime_execution_events WHERE execution_id = ? AND native_event_id = ?'
+          )
+          .get(input.executionId, input.nativeEventId);
+        if (duplicate) return undefined;
+      }
+      if (input.durableAggregateId !== undefined && input.durableSeq !== undefined) {
+        const duplicate = this.#db
+          .prepare(
+            `SELECT 1 AS present FROM runtime_execution_events
+             WHERE execution_id = ? AND durable_aggregate_id = ? AND durable_seq = ?`
+          )
+          .get(input.executionId, input.durableAggregateId, input.durableSeq);
+        if (duplicate) return undefined;
+      }
+      const execution = this.getExecution(input.executionId);
+      if (!execution) return undefined;
+      const sequence = execution.lastEventSequence + 1;
+      this.#db
+        .prepare(
+          `INSERT INTO runtime_execution_events
+           (execution_id, sequence, kind, data_json, occurred_at, native_event_id,
+            durable_aggregate_id, durable_seq)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          input.executionId,
+          sequence,
+          input.kind,
+          JSON.stringify(input.data),
+          input.occurredAt,
+          input.nativeEventId ?? null,
+          input.durableAggregateId ?? null,
+          input.durableSeq ?? null
+        );
+      this.#db
+        .prepare(
+          'UPDATE runtime_executions SET last_event_sequence = ?, updated_at = ? WHERE execution_id = ?'
+        )
+        .run(sequence, input.occurredAt, input.executionId);
+      return {
+        executionId: input.executionId,
+        sequence,
+        kind: input.kind,
+        data: input.data,
+        occurredAt: input.occurredAt,
+        ...(input.nativeEventId === undefined ? {} : { nativeEventId: input.nativeEventId }),
+        ...(input.durableAggregateId === undefined
+          ? {}
+          : { durableAggregateId: input.durableAggregateId }),
+        ...(input.durableSeq === undefined ? {} : { durableSeq: input.durableSeq })
+      };
+    })();
+  }
+
+  listExecutionEvents(
+    executionId: string,
+    afterSequence: number,
+    limit: number
+  ): readonly RuntimeExecutionEventRow[] {
+    return this.#db
+      .prepare(
+        `SELECT * FROM runtime_execution_events
+         WHERE execution_id = ? AND sequence > ?
+         ORDER BY sequence ASC LIMIT ?`
+      )
+      .all(executionId, afterSequence, limit)
+      .map((row) => this.#executionEvent(record(row)));
+  }
+
+  getApproval(executionId: string, requestId: string): RuntimeApprovalRow | undefined {
+    const row = this.#db
+      .prepare(
+        'SELECT * FROM runtime_execution_approvals WHERE execution_id = ? AND request_id = ?'
+      )
+      .get(executionId, requestId);
+    if (!row) return undefined;
+    return this.#approval(record(row));
+  }
+
+  insertApproval(input: {
+    readonly executionId: string;
+    readonly requestId: string;
+    readonly operationId: string;
+    readonly decision: string;
+    readonly message?: string;
+    readonly status: string;
+    readonly now: string;
+  }): RuntimeApprovalRow {
+    this.#db
+      .prepare(
+        `INSERT INTO runtime_execution_approvals
+         (execution_id, request_id, operation_id, decision, message, status, reason_code,
+          created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
+         ON CONFLICT(execution_id, request_id) DO UPDATE SET
+           operation_id = excluded.operation_id,
+           decision = excluded.decision,
+           message = excluded.message,
+           status = excluded.status,
+           reason_code = NULL,
+           updated_at = excluded.updated_at
+         WHERE runtime_execution_approvals.operation_id = ''
+            OR runtime_execution_approvals.operation_id = excluded.operation_id`
+      )
+      .run(
+        input.executionId,
+        input.requestId,
+        input.operationId,
+        input.decision,
+        input.message ?? null,
+        input.status,
+        input.now,
+        input.now
+      );
+    return this.getApproval(input.executionId, input.requestId)!;
+  }
+
+  updateApprovalStatus(
+    executionId: string,
+    requestId: string,
+    status: string,
+    reasonCode: string | undefined,
+    now: string
+  ): void {
+    this.#db
+      .prepare(
+        `UPDATE runtime_execution_approvals
+         SET status = ?, reason_code = ?, updated_at = ?
+         WHERE execution_id = ? AND request_id = ?`
+      )
+      .run(status, reasonCode ?? null, now, executionId, requestId);
+  }
+
+  updateSessionBinding(
+    nativeSessionId: string,
+    input: {
+      readonly preparationId: string;
+      readonly snapshotHash: string;
+      readonly directory: string;
+      readonly model: ModelSelection;
+      readonly agentId: string;
+      readonly now: string;
+    }
+  ): boolean {
+    const result = this.#db
+      .prepare(
+        `UPDATE runtime_sessions
+         SET preparation_id = ?, snapshot_hash = ?, directory = ?, model_json = ?, agent_id = ?,
+             updated_at = ?
+         WHERE native_session_id = ?`
+      )
+      .run(
+        input.preparationId,
+        input.snapshotHash,
+        input.directory,
+        JSON.stringify(input.model),
+        input.agentId,
+        input.now,
+        nativeSessionId
+      );
+    return result.changes === 1;
+  }
+
+  /**
+   * Re-open a claimed execution that never obtained a native input (for
+   * example an idle Session was still busy). Operation identity is preserved.
+   */
+  reopenExecution(executionId: string, now: string): boolean {
+    const result = this.#db
+      .prepare(
+        `UPDATE runtime_executions
+         SET state = 'preparing', reason_code = NULL, updated_at = ?
+         WHERE execution_id = ? AND state = 'failed' AND native_input_id IS NULL`
+      )
+      .run(now, executionId);
+    return result.changes === 1;
+  }
+
+  /** Conditional terminal transition: only the first terminal writer wins. */
+  finishExecution(
+    executionId: string,
+    state: 'succeeded' | 'failed' | 'interrupted',
+    reasonCode: string,
+    now: string
+  ): boolean {
+    const result = this.#db
+      .prepare(
+        `UPDATE runtime_executions
+         SET state = ?, reason_code = ?, updated_at = ?
+         WHERE execution_id = ?
+           AND state NOT IN ('succeeded','failed','interrupted')`
+      )
+      .run(state, reasonCode, now, executionId);
+    return result.changes === 1;
+  }
+
+  setExecutionBaseline(
+    executionId: string,
+    baselineMessageId: string | undefined,
+    baselineDurableSeq: number | undefined,
+    now: string
+  ): void {
+    this.#db
+      .prepare(
+        `UPDATE runtime_executions
+         SET baseline_message_id = ?, baseline_durable_seq = ?, updated_at = ?
+         WHERE execution_id = ?`
+      )
+      .run(baselineMessageId ?? null, baselineDurableSeq ?? null, now, executionId);
+  }
+
+  markApprovalObserved(
+    executionId: string,
+    requestId: string,
+    decision: string,
+    now: string
+  ): void {
+    this.#db
+      .prepare(
+        `INSERT INTO runtime_execution_approvals
+         (execution_id, request_id, operation_id, decision, message, status, reason_code,
+          created_at, updated_at)
+         VALUES (?, ?, '', ?, NULL, 'observed', NULL, ?, ?)
+         ON CONFLICT(execution_id, request_id) DO UPDATE SET
+           decision = excluded.decision,
+           status = 'observed',
+           updated_at = excluded.updated_at`
+      )
+      .run(executionId, requestId, decision, now, now);
+  }
+
+  setOperationStatus(operationId: string, status: string, now: string): void {
+    this.#db
+      .prepare('UPDATE runtime_operations SET status = ?, updated_at = ? WHERE operation_id = ?')
+      .run(status, now, operationId);
+  }
+
+  #execution(row: Record<string, unknown>): RuntimeExecutionRow {
+    return {
+      executionId: string(row.execution_id),
+      operationId: string(row.operation_id),
+      runtimeId: string(row.runtime_id),
+      scopeId: string(row.scope_id),
+      ...(row.native_session_id === null ? {} : { nativeSessionId: string(row.native_session_id) }),
+      ...(row.preparation_id === null ? {} : { preparationId: string(row.preparation_id) }),
+      state: string(row.state),
+      requestedModel: JSON.parse(string(row.requested_model_json)) as ModelSelection,
+      ...(row.reported_model_json === null
+        ? {}
+        : { reportedModel: JSON.parse(string(row.reported_model_json)) as ModelSelection }),
+      ...(row.native_input_id === null ? {} : { nativeInputId: string(row.native_input_id) }),
+      ...(row.baseline_message_id === null
+        ? {}
+        : { baselineMessageId: string(row.baseline_message_id) }),
+      ...(row.baseline_durable_seq === null
+        ? {}
+        : { baselineDurableSeq: number(row.baseline_durable_seq) }),
+      lastEventSequence: number(row.last_event_sequence),
+      ...(row.interrupt_operation_id === null
+        ? {}
+        : { interruptOperationId: string(row.interrupt_operation_id) }),
+      ...(row.interrupt_status === null ? {} : { interruptStatus: string(row.interrupt_status) }),
+      ...(row.reason_code === null ? {} : { reasonCode: string(row.reason_code) }),
+      createdAt: string(row.created_at),
+      updatedAt: string(row.updated_at)
+    };
+  }
+
+  #executionEvent(row: Record<string, unknown>): RuntimeExecutionEventRow {
+    return {
+      executionId: string(row.execution_id),
+      sequence: number(row.sequence),
+      kind: string(row.kind),
+      data: JSON.parse(string(row.data_json)) as Readonly<Record<string, unknown>>,
+      occurredAt: string(row.occurred_at),
+      ...(row.native_event_id === null
+        ? {}
+        : { nativeEventId: string(row.native_event_id) }),
+      ...(row.durable_aggregate_id === null
+        ? {}
+        : { durableAggregateId: string(row.durable_aggregate_id) }),
+      ...(row.durable_seq === null ? {} : { durableSeq: number(row.durable_seq) })
+    };
+  }
+
+  #approval(row: Record<string, unknown>): RuntimeApprovalRow {
+    return {
+      executionId: string(row.execution_id),
+      requestId: string(row.request_id),
+      operationId: string(row.operation_id),
+      decision: string(row.decision),
+      ...(row.message === null ? {} : { message: string(row.message) }),
+      status: string(row.status),
+      ...(row.reason_code === null ? {} : { reasonCode: string(row.reason_code) }),
+      createdAt: string(row.created_at),
+      updatedAt: string(row.updated_at)
+    };
   }
 }
 

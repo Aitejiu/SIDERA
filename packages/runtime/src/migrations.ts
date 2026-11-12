@@ -3,7 +3,7 @@ export interface ModuleMigration {
   readonly statements: readonly string[];
 }
 
-export const RUNTIME_SCHEMA_VERSION = 3;
+export const RUNTIME_SCHEMA_VERSION = 4;
 
 export const runtimeMigrations: readonly ModuleMigration[] = [
   {
@@ -90,6 +90,66 @@ export const runtimeMigrations: readonly ModuleMigration[] = [
       `UPDATE runtime_session_moves
        SET reservation_id = lower(hex(randomblob(16)))
        WHERE reservation_id IS NULL;`
+    ]
+  },
+  {
+    id: '0004-runtime-executions-events-approvals',
+    statements: [
+      `CREATE TABLE runtime_executions (
+        execution_id TEXT PRIMARY KEY,
+        operation_id TEXT NOT NULL UNIQUE,
+        runtime_id TEXT NOT NULL,
+        scope_id TEXT NOT NULL,
+        native_session_id TEXT,
+        preparation_id TEXT,
+        state TEXT NOT NULL,
+        requested_model_json TEXT NOT NULL,
+        reported_model_json TEXT,
+        native_input_id TEXT,
+        baseline_message_id TEXT,
+        baseline_durable_seq INTEGER,
+        last_event_sequence INTEGER NOT NULL DEFAULT 0,
+        interrupt_operation_id TEXT,
+        interrupt_status TEXT,
+        reason_code TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );`,
+      `CREATE UNIQUE INDEX runtime_executions_active_session
+       ON runtime_executions(native_session_id)
+       WHERE native_session_id IS NOT NULL
+         AND state IN ('preparing','running','waiting');`,
+      `CREATE INDEX runtime_executions_active_runtime
+       ON runtime_executions(runtime_id, state);`,
+      `CREATE TABLE runtime_execution_events (
+        execution_id TEXT NOT NULL,
+        sequence INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        data_json TEXT NOT NULL,
+        occurred_at TEXT NOT NULL,
+        native_event_id TEXT,
+        durable_aggregate_id TEXT,
+        durable_seq INTEGER,
+        PRIMARY KEY (execution_id, sequence)
+      );`,
+      `CREATE UNIQUE INDEX runtime_execution_events_native_id
+       ON runtime_execution_events(execution_id, native_event_id)
+       WHERE native_event_id IS NOT NULL;`,
+      `CREATE UNIQUE INDEX runtime_execution_events_durable
+       ON runtime_execution_events(execution_id, durable_aggregate_id, durable_seq)
+       WHERE durable_aggregate_id IS NOT NULL AND durable_seq IS NOT NULL;`,
+      `CREATE TABLE runtime_execution_approvals (
+        execution_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        operation_id TEXT NOT NULL,
+        decision TEXT NOT NULL,
+        message TEXT,
+        status TEXT NOT NULL,
+        reason_code TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (execution_id, request_id)
+      );`
     ]
   }
 ];

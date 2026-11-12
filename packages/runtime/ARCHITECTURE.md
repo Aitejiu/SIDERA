@@ -12,12 +12,12 @@
 
 - `createRuntimeModule(options)`：不打开数据库、不读凭据、不探测原生安装、不启动进程。
 - `RuntimeRegistry.list()` / `describe(runtimeId)`：静态注册的 Runtime 描述和能力。
-- `RuntimeExecutionGateway`：`start`、`observe`、`events`、`interrupt`、`replyApproval`、`reconcile`、`moveSession`。聊天与无聊天宿主共用这一个入口。
+- `RuntimeExecutionGateway`：`start`、`getOperation`、`observe`、`events`、`interrupt`、`replyApproval`、`reconcile`、`moveSession`。聊天与无聊天宿主共用这一个入口。
 - `RuntimeNativeSessionService`：`prepare`、`createSession`、`getSession`、`reconcileSession`、`moveSession`、`dispose`。
 - `RuntimeModule.close()`：释放本模块 owned 的 native 进程；并发/重复调用共享同一结果，未配置 Native 时是无副作用 no-op。
 - `ResolvedExecutionSettings`、`RuntimeExecutionRequest`、`ExecutionStartReceipt`、`ExecutionSnapshot`、`ExecutionEvent`、`StopReceipt` 等。
 
-W01 默认 gateway 明确返回 `runtime_unavailable` / `not_implemented`，不显示成功假数据；真实 OpenCode 适配在 W04 接入。`runtimeMigrations` 拥有安装、进程、preparation、Session、pending move（含内部 reservationId）与 operation 表；server 只应用迁移并注入 SQLite 连接，不直接查询这些表。
+W01 默认 gateway 明确返回 `runtime_unavailable` / `not_implemented`，不显示成功假数据；真实 OpenCode 适配在 W04 接入。`runtimeMigrations` 拥有安装、进程、preparation、Session、pending move（含内部 reservationId）、operation、execution、execution event 与 approval 表；server 只应用迁移并注入 SQLite 连接，不直接查询这些表。
 
 ## 依赖与副作用
 
@@ -56,7 +56,19 @@ W02 的 OpenCode 协议探针位于 `src/adapters/opencode`。探针代码和证
 - 进程池按 runtime/scope/snapshot 复用，并以内部 lease 计数区分共享使用者。一次 metadata 失败只释放本次获取；只有无其他 preparation/执行持有者时才回收本次失败创建的进程。显式 module/app dispose 仍关闭全部 owned 进程，不因历史 Session 引用阻止退出。W04B 在同一机制上按 execution 持有/释放。
 - `createSession/getSession/reconcileSession/moveSession` 使用显式 owned id 与统一读回校验：id/title/agent/alias/model/variant/owner/scope/snapshot/preparationId 及当前期望目录。create 先持久记录原 id；POST/GET 异常保留 `unverified`，错误携带 `RuntimeModuleError.nativeSessionRef`（runtimeId + native id），`getSession`/`reconcileSession` 可直接沿该引用只读核对原 id，不另建 Session。move 在首个异步 precheck 前用条件 INSERT/UPDATE 原子预留 `runtime_session_moves`（原目录、目标、状态/时间及内部不可复用 `reservationId`），已有 pending 不可覆盖；未确认时同目标调用与 get/reconcile 只 GET 原 id，其他目标拒绝且不再次 POST。complete/reject/abandon/POST 准入都按同一 reservationId 做条件转换；旧响应不能完成、删除或回写较新预留，目录更新与清 pending 在同一同步事务内。completeMove 允许 expectedDirectory 为该预留真实 from（正常源目录）或 target（旧实现已写目标目录、pending 未清的兼容态）；第三个目录、错 target、旧身份均 false，DELETE 绑定预留真实 from/target。只有完整身份与目标 location 都确认后才更新 Session 目录并清 pending；4xx 明确拒绝记录 rejected 并保留旧目录。迁移 0003 为旧 pending 回填身份，不丢弃原目标/UNKNOWN。
 - metadata 预检使用同 location 的 `/api/model`、`/api/model/default`、`/api/agent`、`/api/config`、`/api/integration/{alias}`：拒绝其他 enabled 模型、默认模型/owned primary agent/辅助 title/summary/compaction 显式路由错配、有效 config 的 root model/default_agent/provider canonical+env+model/policy 错配，以及 integration env 绑定缺失或 `needs_auth`。冷 location 在期限内轮询命名目标；公开错误不含原始 Native 响应、stderr 或秘密。
+
 - 真实 2.2.7 fake-key metadata check 已通过，并在 close 后核对 pid 已退出；真实 API Key、prompt/事件/执行仍属 W04B。
+
+### W04B 持久执行入口
+
+- `RuntimeExecutionService` 把 `RuntimeExecutionGateway` 接到同一 owned process/client：start 先授权并本地原子 claim operation/execution，再 await prepare、创建/续接 Session、持久 baseline/native input id 与 receipt，最后才异步投递 prompt。SQLite 事务不跨 await；runtime 不排队。
+- `start` 以 operationId + 规范化请求 hash 幂等。同 payload 只返回原 receipt，不重新 prepare、不重发 prompt；不同 payload 为 `operation_conflict`。同 Session 的活动执行唯一索引和安装级容量在 claim 事务内检查，busy 明确表示没有 native 受理。新 Session 先持久 descending id 再 POST；续接完整核对 owned runtime/scope/directory/owner，空闲时切 agent/model、PATCH metadata、读回后才更新本地绑定。
+- 事件由 SSE 持久化：native event id 与 durable aggregate/seq 去重，dispatch baseline 之前的旧 terminal/事件忽略；`session.text`、tool、execution、permission、idle 映射到公开 kind，raw native 响应与秘密不进入事件。terminal 由条件更新首个写入者获胜；`unknown` 不是成功。reconcile 只读 Session/messages/outcome，输入缺失且空闲才判 `native_input_not_observed`，从不重发 prompt。
+- interrupt 先持久 intent；prompt 在途时保持 requested，prompt 返回后才调用 native interrupt，避免 stop/accept 竞态。`replyApproval` 用 operationId 幂等，先确认 request 属于本 Session，再持久回复身份并调用 native；unknown 重试只读原 pending 列表，不换账号或新建 session。
+- `requestedModel` 来自请求快照；`reportedModel` 只在真实消息的 alias/model/variant 与 owned preparation 匹配后回填 canonical 值，否则保持缺失。
+- `moveSession` 是 gateway 的 owned/idle 入口，仍复用 0003 reservation 的条件转换；活动执行占用 Session 时拒绝。`RuntimeModule.close()` 先终止内存 stream、把活动 execution 记为 `unknown/runtime_closed`，再释放进程；不伪造 terminal。
+- 迁移 0004 增加 executions、execution events、approvals、活动 Session 唯一索引和安装活动索引。server 只做薄 HTTP 映射（`/api/runtimes/:runtimeId/executions`、`/api/operations/:id`、`/api/executions/:id[/events|/interrupt|/reconcile|/approvals/:requestId/reply]`、Session move）。
+- W04B 工程验收只使用 provider-free fake：真实 Provider Key、真实 Native prompt/SSE/审批、UI 与人工体验仍未验证，等独立 LIVE GO。
 
 
 ### W02-F1 安全探针边界
