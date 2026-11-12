@@ -53,10 +53,30 @@ export function runtimeErrorStatus(error: RuntimeModuleError): number {
   switch (error.reasonCode) {
     case 'runtime_not_registered':
     case 'runtime_not_found':
+    case 'execution_not_found':
+    case 'operation_not_found':
+    case 'session_not_found':
+    case 'approval_not_found':
       return 404;
     case 'invalid_executable_path':
     case 'invalid_request':
+    case 'invalid_runtime_id':
+    case 'invalid_input':
+    case 'invalid_sequence':
+    case 'missing_scope':
+    case 'missing_model':
+    case 'workspace_not_absolute':
+    case 'workspace_unavailable':
+    case 'session_scope_mismatch':
+    case 'session_directory_mismatch':
       return 400;
+    case 'operation_conflict':
+    case 'approval_reply_conflict':
+    case 'session_busy':
+    case 'runtime_capacity':
+    case 'interrupt_pending':
+    case 'execution_terminal':
+      return 409;
     default:
       return 503;
   }

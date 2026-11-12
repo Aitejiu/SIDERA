@@ -149,13 +149,23 @@ class FakeGateway implements RuntimeExecutionGateway {
     };
   }
 
+  async getOperation(operationId: Uuid): Promise<ExecutionStartReceipt> {
+    return {
+      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      operationId,
+      status: 'accepted',
+      executionId,
+      nativeSessionRef: { runtimeId, sessionId: 'opaque-native-session' }
+    };
+  }
+
   async observe(): Promise<ExecutionSnapshot> {
     return {
       contractVersion: WORKBENCH_CONTRACT_VERSION,
       executionId,
       runtimeId,
       state: 'running',
-      effectiveModel: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash', variant: 'max' },
+      requestedModel: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash', variant: 'max' },
       nativeSessionRef: { runtimeId, sessionId: 'opaque-native-session' },
       lastEventSequence: 2
     };

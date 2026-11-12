@@ -81,7 +81,7 @@ describe('workbench app', () => {
     expect(body.database).toEqual({ ok: true, schemaVersion: 1 });
     expect(body.modules).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ id: 'runtime', status: 'not_implemented' }),
+        expect.objectContaining({ id: 'runtime', status: 'available' }),
         expect.objectContaining({ id: 'catalog', status: 'available' }),
         expect.objectContaining({ id: 'chat', status: 'not_implemented' })
       ])

@@ -27,6 +27,7 @@ import { createWorkbenchModules, type WorkbenchModules } from './composition.js'
 import { isLoopbackHost, isLoopbackPeer } from './config.js';
 import { catalogErrorStatus, registerCatalogRoutes, sendCatalogError } from './routes/catalog.js';
 import { registerRuntimeRoutes, runtimeErrorStatus } from './routes/runtimes.js';
+import { registerExecutionRoutes } from './routes/executions.js';
 import { acquireServiceLock, type ServiceLock } from './storage/lock.js';
 import { openDatabase, type DatabaseHandle } from './storage/database.js';
 
@@ -230,6 +231,7 @@ export async function createWorkbenchApp(
     registerLocalWriteGuard(app);
     registerCatalogRoutes(app, openedModules.catalog);
     registerRuntimeRoutes(app, openedModules.runtime);
+    registerExecutionRoutes(app, openedModules.runtime);
     const startedAt = new Date().toISOString();
     const healthModules = moduleStates(openedModules);
 
