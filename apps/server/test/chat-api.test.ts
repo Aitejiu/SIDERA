@@ -5,7 +5,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import type { CatalogService } from '@workbench/catalog';
-import { chatMigrations, type ChatDatabase } from '@workbench/chat';
+import { chatMigrations, createChatModule, type ChatDatabase } from '@workbench/chat';
 import {
   WORKBENCH_CONTRACT_VERSION,
   type ApprovalReply,
@@ -75,8 +75,11 @@ class FakeGateway implements RuntimeExecutionGateway {
   readonly getOperationCalls: string[] = [];
   readonly observeCalls: string[] = [];
   readonly eventLog = new Map<string, ExecutionEventPage['events']>();
-  holdStart: Promise<void> | undefined;
-  releaseStart: (() => void) | undefined;
+  readonly #startGates: Promise<void>[] = [];
+  readonly #startGateReleases: Array<() => void> = [];
+  holdGetOperation = false;
+  getOperationGate: Promise<void> | undefined;
+  releaseGetOperationGate: (() => void) | undefined;
   holdInterrupts = false;
   interruptReturnsStopped = false;
   releaseInterruptGate: (() => void) | undefined;
@@ -89,15 +92,31 @@ class FakeGateway implements RuntimeExecutionGateway {
   #next = 0;
 
   holdNextStart(): void {
-    this.holdStart = new Promise<void>((resolve) => {
-      this.releaseStart = resolve;
-    });
+    let release: () => void = () => undefined;
+    this.#startGates.push(
+      new Promise<void>((resolve) => {
+        release = resolve;
+      })
+    );
+    this.#startGateReleases.push(release);
   }
 
   releaseNextStart(): void {
-    this.releaseStart?.();
-    this.releaseStart = undefined;
-    this.holdStart = undefined;
+    this.#startGateReleases.shift()?.();
+  }
+
+  holdNextGetOperation(): void {
+    this.holdGetOperation = true;
+    this.getOperationGate = new Promise<void>((resolve) => {
+      this.releaseGetOperationGate = resolve;
+    });
+  }
+
+  releaseNextGetOperation(): void {
+    this.releaseGetOperationGate?.();
+    this.releaseGetOperationGate = undefined;
+    this.holdGetOperation = false;
+    this.getOperationGate = undefined;
   }
 
   holdNextInterrupt(): void {
@@ -121,7 +140,8 @@ class FakeGateway implements RuntimeExecutionGateway {
 
   async start(request: RuntimeExecutionRequest): Promise<ExecutionStartReceipt> {
     this.starts.push(request);
-    if (this.holdStart) await this.holdStart;
+    const gate = this.#startGates.shift();
+    if (gate) await gate;
     const outcome = this.outcomes.shift() ?? 'accepted';
     if (outcome === 'busy') {
       return {
@@ -174,6 +194,7 @@ class FakeGateway implements RuntimeExecutionGateway {
 
   async getOperation(operationId: Uuid): Promise<ExecutionStartReceipt> {
     this.getOperationCalls.push(operationId);
+    if (this.holdGetOperation && this.getOperationGate) await this.getOperationGate;
     return (
       this.operationReceipts.get(operationId) ?? {
         contractVersion: WORKBENCH_CONTRACT_VERSION,
@@ -402,6 +423,126 @@ function readControl(
         target_execution_id?: string;
       }
     | undefined;
+}
+
+async function runStaleAdmissionCase(status: 'busy' | 'rejected'): Promise<void> {
+  const dataDir = temporaryDirectory();
+  const chatHandle = openDatabase({
+    dataDir: path.join(dataDir, 'stale-chat-db'),
+    migrations: [{ module: 'chat', migrations: chatMigrations }]
+  });
+  const gateway = new FakeGateway();
+  gateway.outcomes.push('busy');
+  gateway.holdNextStart();
+  gateway.holdNextStart();
+  gateway.holdNextGetOperation();
+  let clock = Date.parse('2026-11-13T00:00:00.000Z');
+  const makeFacade = () =>
+    createChatModule({
+      database: chatHandle.db as unknown as ChatDatabase,
+      catalog: fakeCatalog,
+      runtime: gateway,
+      defaultWorkspaceDirectory: dataDir,
+      pollIntervalMs: 60_000,
+      now: () => new Date(clock).toISOString()
+    });
+  const a = makeFacade();
+  const b = makeFacade();
+  let aReconcile: Promise<unknown> | undefined;
+  let bReconcile: Promise<unknown> | undefined;
+  try {
+    const chat = await a.service.create({ roleId: ROLE_ID, title: `Stale ${status}` });
+    const inputId =
+      status === 'busy'
+        ? '86868686-8686-4686-8686-868686868686'
+        : '89898989-8989-4989-8989-898989898989';
+    const stopOperationId =
+      status === 'busy'
+        ? '87878787-8787-4787-8787-878787878787'
+        : '8a8a8a8a-8a8a-4a8a-8a8a-8a8a8a8a8a8a';
+    await a.service.submit(chat.chatId, {
+      inputId,
+      kind: 'message',
+      text: `stale ${status} admission`
+    });
+    await waitFor(async () => (gateway.starts.length === 1 ? true : undefined));
+    const firstOperation = gateway.starts[0]!.operationId;
+
+    bReconcile = b.service.reconcile(chat.chatId);
+    await waitFor(async () => (gateway.getOperationCalls.length === 1 ? true : undefined));
+    expect(gateway.getOperationCalls[0]).toBe(firstOperation);
+
+    gateway.releaseNextStart();
+    await waitFor(async () => {
+      const summary = await a.service.read(chat.chatId);
+      return summary.currentInputId === undefined ? true : undefined;
+    });
+    const pending = await a.service.readInput(chat.chatId, inputId);
+    expect(pending.status).toBe('pending');
+    clock += 200_000;
+    aReconcile = a.service.reconcile(chat.chatId);
+    await waitFor(async () => (gateway.starts.length === 2 ? true : undefined));
+    const secondOperation = gateway.starts[1]!.operationId;
+    expect(secondOperation).not.toBe(firstOperation);
+
+    const stop = await a.service.stop(chat.chatId, { operationId: stopOperationId });
+    expect(stop.status).toBe('accepted');
+    const controlBefore = chatHandle.db
+      .prepare('SELECT status, target_input_id, target_execution_id FROM chat_controls WHERE operation_id = ?')
+      .get(stopOperationId) as {
+      status: string;
+      target_input_id: string;
+      target_execution_id: string | null;
+    };
+    expect(controlBefore).toMatchObject({
+      status: 'accepted',
+      target_input_id: inputId,
+      target_execution_id: null
+    });
+    const recordsBefore = await a.service.records(chat.chatId, 0, 500);
+
+    gateway.operationReceipts.set(firstOperation, {
+      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      operationId: firstOperation,
+      status,
+      reasonCode: `runtime_${status}`
+    });
+    gateway.releaseNextGetOperation();
+    await bReconcile;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const summary = await a.service.read(chat.chatId);
+    expect(summary.currentInputId).toBe(inputId);
+    expect(summary.currentExecutionId).toBeUndefined();
+    expect(summary.queuePaused).toBe(true);
+    const input = await a.service.readInput(chat.chatId, inputId);
+    expect(input.status).toBe('preparing');
+    expect(input.operationId).toBe(secondOperation);
+    const control = chatHandle.db
+      .prepare('SELECT status, receipt_json FROM chat_controls WHERE operation_id = ?')
+      .get(stopOperationId) as { status: string; receipt_json: string };
+    expect(control.status).toBe('accepted');
+    expect(JSON.parse(control.receipt_json).status).toBe('accepted');
+    const recordsAfter = await a.service.records(chat.chatId, 0, 500);
+    expect(recordsAfter.records).toHaveLength(recordsBefore.records.length);
+
+    gateway.releaseNextStart();
+    await aReconcile;
+    await waitFor(async () => (gateway.interrupts.length === 1 ? true : undefined));
+    expect(gateway.interrupts[0]).toMatchObject({
+      executionId: '00000000-0000-4000-8000-000000000001',
+      operationId: stopOperationId
+    });
+  } finally {
+    gateway.releaseNextStart();
+    gateway.releaseNextStart();
+    gateway.releaseNextGetOperation();
+    await aReconcile?.catch(() => undefined);
+    await bReconcile?.catch(() => undefined);
+    await a.close();
+    await b.close();
+    chatHandle.close();
+  }
 }
 
 afterEach(async () => {
@@ -1832,6 +1973,14 @@ describe('W05 chat HTTP API', () => {
     expect(records).toEqual({ count: 3, min: 1, max: 3, distinctCount: 3 });
   });
 
+  it('rejects a stale busy result from another facade for an older admission', async () => {
+    await runStaleAdmissionCase('busy');
+  });
+
+  it('rejects a stale rejected result from another facade for an older admission', async () => {
+    await runStaleAdmissionCase('rejected');
+  });
+
   it('continues a paused tail drain across pagination budgets', async () => {
     const gateway = new FakeGateway();
     gateway.pageLimit = 2;
@@ -2175,6 +2324,121 @@ describe('W05 chat HTTP API', () => {
     expect(callsAtClose).toBeDefined();
     await new Promise((resolve) => setTimeout(resolve, 40));
     expect(dbCalls).toBe(callsAtClose);
+  });
+
+  it('reschedules a bounded unknown target after a real stopped receipt', async () => {
+    const dataDir = temporaryDirectory();
+    const firstGateway = new FakeGateway();
+    const first = await createWorkbenchApp({
+      dataDir,
+      catalogService: fakeCatalog,
+      runtimeExecutionGateway: firstGateway,
+      chatPollIntervalMs: 10
+    });
+    const chat = (
+      await first.app.inject({
+        method: 'POST',
+        url: '/api/chats',
+        headers: { host: '127.0.0.1', 'content-type': 'application/json' },
+        payload: JSON.stringify({ roleId: ROLE_ID, title: 'Bounded unknown stop' })
+      })
+    ).json().data;
+    const inputId = '8b8b8b8b-8b8b-4b8b-8b8b-8b8b8b8b8b8b';
+    await first.app.inject({
+      method: 'POST',
+      url: `/api/chats/${chat.chatId}/inputs`,
+      headers: { host: '127.0.0.1', 'content-type': 'application/json' },
+      payload: JSON.stringify({ inputId, kind: 'message', text: 'bounded unknown stop' })
+    });
+    const executionId = '00000000-0000-4000-8000-000000000001';
+    await waitFor(async () => {
+      const response = await first.app.inject({
+        method: 'GET',
+        url: `/api/chats/${chat.chatId}`,
+        headers: { host: '127.0.0.1' }
+      });
+      return response.json().data.currentExecutionId === executionId ? true : undefined;
+    });
+    firstGateway.states.set(executionId, 'unknown');
+    await waitFor(async () => {
+      const response = await first.app.inject({
+        method: 'GET',
+        url: `/api/chats/${chat.chatId}`,
+        headers: { host: '127.0.0.1' }
+      });
+      return response.json().data.currentExecutionState === 'unknown' &&
+        response.json().data.queuePaused === true
+        ? true
+        : undefined;
+    });
+    await first.close();
+
+    const secondGateway = new FakeGateway();
+    secondGateway.states.set(executionId, 'unknown');
+    secondGateway.interruptReturnsStopped = true;
+    const second = await createWorkbenchApp({
+      dataDir,
+      catalogService: fakeCatalog,
+      runtimeExecutionGateway: secondGateway,
+      chatPollIntervalMs: 10
+    });
+    openApps.push(second);
+    await waitFor(async () => (secondGateway.observeCalls.length === 1 ? true : undefined));
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(secondGateway.observeCalls).toHaveLength(1);
+
+    secondGateway.eventLog.set(
+      executionId,
+      Array.from({ length: 2 }, (_, index) => ({
+        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        executionId,
+        sequence: index + 1,
+        kind: 'reply.delta',
+        occurredAt: '2026-11-13T00:00:00.000Z',
+        data: { assistantMessageID: 'msg_bounded_stop', ordinal: index, delta: 'x' }
+      }))
+    );
+    secondGateway.lastSequenceOverride.set(executionId, 2);
+    const targetEventsCall = secondGateway.eventsCalls + 1;
+    secondGateway.holdEventsAtCalls.add(targetEventsCall);
+    const stopOperationId = '8c8c8c8c-8c8c-4c8c-8c8c-8c8c8c8c8c8c';
+    const stop = await inject(second, 'POST', `/api/chats/${chat.chatId}/stop`, {
+      operationId: stopOperationId
+    });
+    expect(stop.json().data.status).toBe('accepted');
+    await waitFor(async () => (secondGateway.eventsCalls === targetEventsCall ? true : undefined));
+    expect(readControl(second, stopOperationId)?.status).toBe('accepted');
+    const paused = await inject(second, 'GET', `/api/chats/${chat.chatId}`);
+    expect(paused.json().data.currentInputId).toBe(inputId);
+    expect(paused.json().data.queuePaused).toBe(true);
+    const replay = await inject(second, 'POST', `/api/chats/${chat.chatId}/stop`, {
+      operationId: stopOperationId
+    });
+    expect(replay.json().data.status).toBe('accepted');
+    expect(secondGateway.interrupts).toHaveLength(1);
+    secondGateway.releaseEvents();
+    await waitFor(async () =>
+      readControl(second, stopOperationId)?.status === 'stopped' ? true : undefined
+    );
+    await waitFor(async () => {
+      const response = await inject(second, 'GET', `/api/chats/${chat.chatId}`);
+      return response.json().data.currentInputId === undefined ? true : undefined;
+    });
+    expect(secondGateway.interrupts).toHaveLength(1);
+    expect(secondGateway.observeCalls).toHaveLength(2);
+    const records = second.database.db
+      .prepare(
+        `SELECT COUNT(*) AS count, MIN(runtime_sequence) AS min, MAX(runtime_sequence) AS max,
+                COUNT(DISTINCT runtime_sequence) AS distinctCount
+         FROM chat_records WHERE execution_id = ?`
+      )
+      .get(executionId) as {
+      count: number;
+      min: number;
+      max: number;
+      distinctCount: number;
+    };
+    expect(records).toEqual({ count: 2, min: 1, max: 2, distinctCount: 2 });
   });
 
   it('projects runtime event tails and deduplicates them on repeated reconcile', async () => {

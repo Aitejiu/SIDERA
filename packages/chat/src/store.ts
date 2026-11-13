@@ -450,36 +450,57 @@ export class ChatStore {
     })();
   }
 
+  #admissionMatches(chatId: string, inputId: string, operationId: string | null): boolean {
+    const row = this.#db
+      .prepare(
+        `SELECT 1 AS present FROM chat_inputs i
+         JOIN chat_chats c ON c.chat_id = i.chat_id
+         WHERE i.chat_id = ? AND i.input_id = ? AND c.current_input_id = ?
+           AND ((? IS NULL AND i.operation_id IS NULL) OR i.operation_id = ?)`
+      )
+      .get(chatId, inputId, inputId, operationId, operationId);
+    return row !== undefined;
+  }
+
+  matchesStartAdmission(chatId: string, inputId: string, operationId: string): boolean {
+    return this.#admissionMatches(chatId, inputId, operationId);
+  }
+
   markStartAccepted(
     chatId: string,
     inputId: string,
+    operationId: string,
     executionId: string,
     nativeSessionRef?: { runtimeId: string; sessionId: string }
   ): ChatInputRow | undefined {
     const now = this.#now();
-    this.#db
-      .prepare(
-        `UPDATE chat_inputs
-         SET status = 'accepted', execution_id = ?, revision = revision + 1, updated_at = ?
-         WHERE input_id = ? AND chat_id = ?`
-      )
-      .run(executionId, now, inputId, chatId);
-    this.#db
-      .prepare(
-        `UPDATE chat_chats
-         SET current_execution_id = ?, current_execution_state = 'preparing',
-             native_session_ref_json = COALESCE(?, native_session_ref_json),
-             runtime_cursor = 0, dispatch_after = NULL, busy_attempts = 0,
-             updated_at = ?
-         WHERE chat_id = ?`
-      )
-      .run(
-        executionId,
-        nativeSessionRef === undefined ? null : JSON.stringify(nativeSessionRef),
-        now,
-        chatId
-      );
-    return this.getInput(inputId);
+    const applied = this.#db.transaction(() => {
+      if (!this.#admissionMatches(chatId, inputId, operationId)) return false;
+      this.#db
+        .prepare(
+          `UPDATE chat_inputs
+           SET status = 'accepted', execution_id = ?, revision = revision + 1, updated_at = ?
+           WHERE input_id = ? AND chat_id = ?`
+        )
+        .run(executionId, now, inputId, chatId);
+      this.#db
+        .prepare(
+          `UPDATE chat_chats
+           SET current_execution_id = ?, current_execution_state = 'preparing',
+               native_session_ref_json = COALESCE(?, native_session_ref_json),
+               runtime_cursor = 0, dispatch_after = NULL, busy_attempts = 0,
+               updated_at = ?
+           WHERE chat_id = ?`
+        )
+        .run(
+          executionId,
+          nativeSessionRef === undefined ? null : JSON.stringify(nativeSessionRef),
+          now,
+          chatId
+        );
+      return true;
+    })();
+    return applied ? this.getInput(inputId) : undefined;
   }
 
   #convergeStopForInput(
@@ -517,9 +538,10 @@ export class ChatStore {
     operationId: string,
     at: string,
     options: { convergeStopReason?: string } = {}
-  ): void {
+  ): boolean {
     const now = this.#now();
-    this.#db.transaction(() => {
+    return this.#db.transaction(() => {
+      if (!this.#admissionMatches(chatId, inputId, operationId)) return false;
       this.#db
         .prepare(
           `UPDATE chat_inputs
@@ -540,19 +562,22 @@ export class ChatStore {
       if (options.convergeStopReason !== undefined) {
         this.#convergeStopForInput(chatId, inputId, options.convergeStopReason, now);
       }
+      return true;
     })();
   }
 
   markStartFailure(
     chatId: string,
     inputId: string,
+    operationId: string | null,
     status: 'rejected' | 'unknown',
     reasonCode: string,
     executionId?: string,
     options: { convergeStopReason?: string } = {}
-  ): void {
+  ): boolean {
     const now = this.#now();
-    this.#db.transaction(() => {
+    return this.#db.transaction(() => {
+      if (!this.#admissionMatches(chatId, inputId, operationId)) return false;
       this.#db
         .prepare(
           `UPDATE chat_inputs
@@ -587,6 +612,7 @@ export class ChatStore {
       if (options.convergeStopReason !== undefined) {
         this.#convergeStopForInput(chatId, inputId, options.convergeStopReason, now);
       }
+      return true;
     })();
   }
 
@@ -925,6 +951,20 @@ export class ChatStore {
     this.#db
       .prepare('UPDATE chat_inputs SET recovery_attempted = ? WHERE input_id = ?')
       .run(attempted ? 1 : 0, inputId);
+  }
+
+  allowNextRecoveryObservation(chatId: string, inputId: string, executionId: string): boolean {
+    const result = this.#db
+      .prepare(
+        `UPDATE chat_inputs SET recovery_attempted = 0
+         WHERE chat_id = ? AND input_id = ? AND status = 'unknown' AND execution_id = ?
+           AND EXISTS (
+             SELECT 1 FROM chat_chats
+             WHERE chat_id = ? AND current_input_id = ? AND current_execution_id = ?
+           )`
+      )
+      .run(chatId, inputId, executionId, chatId, inputId, executionId);
+    return result.changes === 1;
   }
 
   setResumeCurrentExecution(chatId: string, resume: boolean): void {

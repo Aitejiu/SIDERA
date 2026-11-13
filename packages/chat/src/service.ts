@@ -487,8 +487,23 @@ export class ChatServiceImpl implements ChatService {
       if (this.#closed) return;
       this.#store.markControlInterruptSent(control.operationId);
       if (receipt.status === 'stopped') {
-        // Runtime is terminal, but Chat must first persist the event tail. The
-        // observer converges this control after cursor reaches lastEventSequence.
+        // Runtime is terminal, but Chat must first persist the event tail. Give
+        // this exact target one new bounded observation chance even if a
+        // previous unknown result had stopped scheduling it.
+        const current = this.#store.getChat(chat.chatId);
+        if (
+          current?.currentExecutionId === targetExecutionId &&
+          current.currentInputId !== undefined &&
+          (control.targetInputId === undefined ||
+            control.targetInputId === current.currentInputId)
+        ) {
+          this.#store.allowNextRecoveryObservation(
+            chat.chatId,
+            current.currentInputId,
+            targetExecutionId
+          );
+          this.#ensureLoop();
+        }
         return;
       }
       this.#store.updateControlUnlessTerminal(control.operationId, receipt.status, { ...receipt });
@@ -702,12 +717,14 @@ export class ChatServiceImpl implements ChatService {
       return;
     }
     if (input.operationId === undefined) {
-      this.#store.markStartFailure(
+      const applied = this.#store.markStartFailure(
         chat.chatId,
         input.inputId,
+        null,
         'unknown',
         'recovery_operation_unavailable'
       );
+      if (!applied) return;
       await this.#appendRecord(chat.chatId, 'runtime.unknown', {
         inputId: input.inputId,
         reasonCode: 'recovery_operation_unavailable'
@@ -720,6 +737,9 @@ export class ChatServiceImpl implements ChatService {
       receipt = await this.#runtime.getOperation(input.operationId);
     } catch (error) {
       if (this.#closed) return;
+      if (!this.#store.matchesStartAdmission(chat.chatId, input.inputId, input.operationId)) {
+        return;
+      }
       this.#store.setQueuePaused(chat.chatId, true);
       await this.#appendRecord(chat.chatId, 'runtime.unknown', {
         inputId: input.inputId,
@@ -730,12 +750,14 @@ export class ChatServiceImpl implements ChatService {
     }
     if (this.#closed) return;
     if (receipt.status === 'accepted' && receipt.executionId !== undefined) {
-      this.#store.markStartAccepted(
+      const applied = this.#store.markStartAccepted(
         chat.chatId,
         input.inputId,
+        input.operationId,
         receipt.executionId,
         receipt.nativeSessionRef
       );
+      if (!applied) return;
       await this.#appendRecord(chat.chatId, 'input.recovered', {
         inputId: input.inputId,
         operationId: input.operationId,
@@ -751,7 +773,8 @@ export class ChatServiceImpl implements ChatService {
     const fact = this.#applyStartFailure(chat, input, receipt, {
       rejected: 'recovery_operation_unavailable',
       unknown: 'recovery_operation_unavailable'
-    });
+    }, input.operationId);
+    if (fact === undefined) return;
     if (fact.kind === 'busy') {
       await this.#appendRecord(chat.chatId, 'input.busy', {
         inputId: input.inputId,
@@ -990,7 +1013,14 @@ export class ChatServiceImpl implements ChatService {
       });
       if (this.#closed) return;
       if (receipt.status === 'accepted' && receipt.executionId !== undefined) {
-        this.#store.markStartAccepted(chat.chatId, input.inputId, receipt.executionId, receipt.nativeSessionRef);
+        const applied = this.#store.markStartAccepted(
+          chat.chatId,
+          input.inputId,
+          operationId,
+          receipt.executionId,
+          receipt.nativeSessionRef
+        );
+        if (!applied) return;
         await this.#appendRecord(chat.chatId, 'input.accepted', {
           inputId: input.inputId,
           operationId,
@@ -1005,7 +1035,8 @@ export class ChatServiceImpl implements ChatService {
         const fact = this.#applyStartFailure(chat, input, receipt, {
           rejected: 'start_rejected',
           unknown: 'start_unknown'
-        });
+        }, operationId);
+        if (fact === undefined) return;
         if (fact.kind === 'busy') {
           await this.#appendRecord(chat.chatId, 'input.busy', {
             inputId: input.inputId,
@@ -1029,12 +1060,14 @@ export class ChatServiceImpl implements ChatService {
       }
     } catch (error) {
       if (this.#closed) return;
-      this.#store.markStartFailure(
+      const applied = this.#store.markStartFailure(
         chat.chatId,
         input.inputId,
+        operationId,
         'unknown',
         errorReason(error, 'start_unknown')
       );
+      if (!applied) return;
       await this.#appendRecord(chat.chatId, 'input.unknown', {
         inputId: input.inputId,
         operationId,
@@ -1048,18 +1081,20 @@ export class ChatServiceImpl implements ChatService {
     chat: ChatRow,
     input: ChatInputRow,
     receipt: import('@workbench/runtime').ExecutionStartReceipt,
-    fallback: { readonly rejected: string; readonly unknown: string }
-  ): StartFailureFact {
+    fallback: { readonly rejected: string; readonly unknown: string },
+    operationId: string
+  ): StartFailureFact | undefined {
     if (receipt.status === 'busy') {
       const attempt = chat.busyAttempts + 1;
       const delay = Math.min(30_000, this.#pollIntervalMs * 2 ** Math.min(attempt, 7));
-      this.#store.markStartBusy(
+      const applied = this.#store.markStartBusy(
         chat.chatId,
         input.inputId,
-        input.operationId!,
+        operationId,
         new Date(Date.parse(this.#now()) + delay).toISOString(),
         { convergeStopReason: 'target_not_started' }
       );
+      if (!applied) return undefined;
       return {
         kind: 'busy',
         attempt,
@@ -1068,24 +1103,28 @@ export class ChatServiceImpl implements ChatService {
     }
     if (receipt.status === 'rejected') {
       const reasonCode = receipt.reasonCode ?? fallback.rejected;
-      this.#store.markStartFailure(
+      const applied = this.#store.markStartFailure(
         chat.chatId,
         input.inputId,
+        operationId,
         'rejected',
         reasonCode,
         receipt.executionId,
         { convergeStopReason: 'target_not_started' }
       );
+      if (!applied) return undefined;
       return { kind: 'rejected', reasonCode };
     }
     const reasonCode = receipt.reasonCode ?? fallback.unknown;
-    this.#store.markStartFailure(
+    const applied = this.#store.markStartFailure(
       chat.chatId,
       input.inputId,
+      operationId,
       'unknown',
       reasonCode,
       receipt.executionId
     );
+    if (!applied) return undefined;
     return { kind: 'unknown', reasonCode };
   }
 
