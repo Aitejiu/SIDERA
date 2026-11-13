@@ -9,8 +9,8 @@ UUIDs are stable. Inputs use a caller-stable `inputId`; the same id and payload 
 - `create({roleId, title?, directory?})` validates the role through Catalog and does not start Runtime. `directory` is optional, absolute and accessible.
 - `read`, `list({includeArchived?})`, `rename`, `archive`. Archiving an active chat requires no current input; pending inputs are preserved and the queue is paused.
 - `submit`, `inputs`, `readInput`, `editPending`, `withdraw`, `retry`. Editing/withdrawal use `expectedRevision` and only work before a pending input is claimed. `retry` creates a new input associated with the failed original; it does not reset the old receipt.
-- `stop` first pauses the queue, then interrupts only the current execution. A start already in flight is held and interrupted after its accepted execution is known.
-- `resumeQueue` only clears the pause flag; it does not create a second execution while one is running.
+- `stop` first pauses the queue, then interrupts only the execution associated with the stop's original target input/execution. A start already in flight is held and interrupted after its accepted execution is known; the target is never rebound to a later input. Replaying a terminal stop returns its saved receipt without pausing anything; replaying a non-terminal one only continues the original target.
+- `resumeQueue` clears the pause flag and records permission to continue after the current input reaches its real terminal state, including while that input is still preparing. It does not cancel an already persisted stop, create a second execution, or fabricate a stopped receipt.
 - `updateSettings({expectedRevision, model?, thinking?})` stores chat overrides. Omitted fields keep their value; `null` follows the role again.
 - `records(chatId, afterSequence?, limit?)` reads persisted records with a stable per-chat cursor. Runtime events are projected from public Runtime event pages and deduplicated by `(executionId, sequence)`.
 - `reconcile` asks Runtime for the current execution snapshot and advances Chat state.
@@ -41,4 +41,4 @@ All write routes use the existing loopback peer/Host/Origin/JSON guard and map e
 | POST | `/api/chats/:chatId/reconcile` | reconcile current execution |
 | GET | `/api/chats/:chatId/events` | SSE records, supports `after`/`Last-Event-ID` |
 
-SSE reads the persisted history first and subscribes without a gap; disconnect only removes the observer. Chat close cancels observers before Runtime/DB shutdown.
+SSE subscribes before reading history, buffers records that arrive while history pages are being read, then flushes them in sequence order with dedupe; disconnect only removes the observer. Chat close cancels observers and releases Chat-owned HTTP waits before Runtime/DB shutdown, and late callbacks perform no Chat DB access.

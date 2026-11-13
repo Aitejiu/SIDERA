@@ -20,7 +20,7 @@
 - `chat_records` 按 chat 递增 cursor 保存控制事实和 Runtime 公开事件投影；`(executionId, runtimeSequence)` 唯一。
 - `chat_controls` 保存 stop operation 的幂等 receipt。
 
-同一聊天事务内只 claim 一个队首；解析 Catalog 当前 role revision 与 chat overrides 后才调用 Runtime。accepted/unknown 不复用旧 operation；只有明确 busy（零 Native 受理）保留原输入并在后续容量 tick 用新 operation。accepted 后由唯一可关闭 module 观察循环按 Runtime.events 分页增量读取并更新记录；不运行第二个 Native kernel。`ChatService.close()` 先停止 timer/新派发、取消 records observers、等待本模块已创建任务；server 再按既有顺序关闭 Runtime 和 DB。
+同一聊天事务内只 claim 一个队首；解析 Catalog 当前 role revision 与 chat overrides 后才调用 Runtime。accepted/unknown 不复用旧 operation；只有明确 busy（零 Native 受理）保留原输入并在后续容量 tick 用新 operation。accepted 后由唯一可关闭 module 观察循环按 Runtime.events 分页增量读取并更新记录；不运行第二个 Native kernel。`queuePaused` 只阻止下一输入派发，当前执行的恢复、记录尾部补页和 stop 收尾继续调度；`runtime_cursor < lastEventSequence` 时保留 current claim。stop 控制保存原 target input/execution，held start 迟到 execution 后接续原目标，终态重放只返回原 receipt。startup 对带 executionId 的 unknown 关联做每实例一次的有界核对。`ChatService.close()` 先停止 timer/新派发、取消 records observers、释放 Chat 自有 HTTP 等待，但不阻塞在可能依赖 Runtime.close 的外部调用上；tracked task 都观察 rejection，并在任何后续 DB 访问前检查 closed。server 再按既有顺序关闭 Runtime 和 DB。
 
 ## 依赖
 

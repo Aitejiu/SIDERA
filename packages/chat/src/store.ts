@@ -470,7 +470,7 @@ export class ChatStore {
          SET current_execution_id = ?, current_execution_state = 'preparing',
              native_session_ref_json = COALESCE(?, native_session_ref_json),
              runtime_cursor = 0, dispatch_after = NULL, busy_attempts = 0,
-             resume_current_execution = 0, updated_at = ?
+             updated_at = ?
          WHERE chat_id = ?`
       )
       .run(
@@ -526,10 +526,21 @@ export class ChatStore {
              current_execution_id = CASE WHEN ? = 'rejected' THEN NULL ELSE COALESCE(?, current_execution_id) END,
              current_execution_state = CASE WHEN ? = 'unknown' AND ? IS NOT NULL
                THEN 'unknown' ELSE NULL END,
+             resume_current_execution = CASE WHEN ? = 'rejected' THEN 0
+               ELSE resume_current_execution END,
              updated_at = ?
          WHERE chat_id = ?`
       )
-      .run(status, status, executionId ?? null, status, executionId ?? null, now, chatId);
+      .run(
+        status,
+        status,
+        executionId ?? null,
+        status,
+        executionId ?? null,
+        status,
+        now,
+        chatId
+      );
   }
 
   markPreDispatchFailure(chatId: string, inputId: string, reasonCode: string): void {
@@ -545,7 +556,7 @@ export class ChatStore {
       .prepare(
         `UPDATE chat_chats
          SET queue_paused = 1, current_input_id = NULL, current_execution_id = NULL,
-             current_execution_state = NULL, updated_at = ?
+             current_execution_state = NULL, resume_current_execution = 0, updated_at = ?
          WHERE chat_id = ?`
       )
       .run(now, chatId);
@@ -607,8 +618,18 @@ export class ChatStore {
          WHERE c.status = 'active'
            AND (
              (c.current_execution_id IS NOT NULL
-              AND (c.queue_paused = 0 OR c.current_execution_state NOT IN
-                ('unknown','succeeded','failed','interrupted')))
+              AND (c.queue_paused = 0
+                   OR c.current_execution_state NOT IN
+                     ('unknown','succeeded','failed','interrupted')
+                   OR EXISTS (
+                     SELECT 1 FROM chat_inputs i
+                     WHERE i.chat_id = c.chat_id AND i.input_id = c.current_input_id
+                       AND (i.status IN ('preparing','accepted','running','waiting')
+                            OR (i.status = 'unknown'
+                                AND (i.recovery_attempted = 0
+                                     OR c.current_execution_state IN
+                                       ('succeeded','failed','interrupted'))))
+                   )))
              OR (c.current_execution_id IS NULL AND c.current_input_id IS NOT NULL
                  AND EXISTS (
                    SELECT 1 FROM chat_inputs i
@@ -867,6 +888,14 @@ export class ChatStore {
         .run(chatId);
       return value;
     })();
+  }
+
+  setControlTargetExecution(operationId: string, executionId: string): void {
+    this.#db
+      .prepare(
+        'UPDATE chat_controls SET target_execution_id = ?, updated_at = ? WHERE operation_id = ?'
+      )
+      .run(executionId, this.#now(), operationId);
   }
 
   markControlInterruptSent(operationId: string): void {
