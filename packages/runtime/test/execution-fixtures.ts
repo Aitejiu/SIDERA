@@ -155,7 +155,12 @@ export function createExecutionFake(
   ): void => {
     emit(sessionID, {
       type: `session.execution.${outcome}`,
-      data: outcome === 'failed' ? { error: { message: 'fixture failure' } } : {},
+      data:
+        outcome === 'failed'
+          ? { error: { message: 'fixture failure' } }
+          : outcome === 'interrupted'
+            ? { reason: 'user' }
+            : {},
       durable: durable(sessionID)
     });
   };

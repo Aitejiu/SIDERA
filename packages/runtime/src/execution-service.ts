@@ -615,6 +615,10 @@ export class RuntimeExecutionService {
       return { operationId, status: 'stopped' };
     }
 
+    if (!this.#ownsExecutionClaim(executionId)) {
+      this.#store.setInterruptIntent(executionId, operationId, 'unknown', now);
+      return { operationId, status: 'unknown', reasonCode: 'execution_not_owned' };
+    }
     if (this.#prompting.has(executionId)) {
       // The prompt request is in flight. Calling interrupt now could race the
       // native accept; the run loop issues the stop immediately afterwards.
@@ -633,7 +637,9 @@ export class RuntimeExecutionService {
     if (
       !ownership ||
       ownership.nativeInputId !== execution.nativeInputId ||
-      isTerminal(ownership.state)
+      ownership.nativeSessionId !== execution.nativeSessionId ||
+      isTerminal(ownership.state) ||
+      !this.#ownsExecutionClaim(executionId)
     ) {
       this.#store.setInterruptIntent(executionId, operationId, 'unknown', now);
       return { operationId, status: 'unknown', reasonCode: 'interrupt_ownership_changed' };
@@ -705,6 +711,13 @@ export class RuntimeExecutionService {
         'runtime_unavailable',
         'The execution is already terminal.',
         'execution_terminal'
+      );
+    }
+    if (!this.#ownsExecutionClaim(executionId)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The execution does not own the current native Session claim.',
+        'approval_ownership_changed'
       );
     }
     const begun = this.#store.beginApprovalReply({
@@ -794,7 +807,9 @@ export class RuntimeExecutionService {
     if (
       !ownership ||
       ownership.nativeInputId !== execution.nativeInputId ||
-      isTerminal(ownership.state)
+      ownership.nativeSessionId !== execution.nativeSessionId ||
+      isTerminal(ownership.state) ||
+      !this.#ownsExecutionClaim(executionId)
     ) {
       throw new RuntimeModuleError(
         'runtime_unavailable',
@@ -964,6 +979,15 @@ export class RuntimeExecutionService {
     for (const message of assistants) {
       const route = await this.#validateAssistantRoute(executionId, port, message);
       if (route === 'mismatch') return this.#snapshot(this.#execution(executionId));
+      if (route === 'unverified') {
+        this.#store.updateExecutionState(
+          executionId,
+          'unknown',
+          'route_unverified',
+          this.#now()
+        );
+        return this.#snapshot(this.#execution(executionId));
+      }
     }
 
     const latest = assistants[assistants.length - 1];
@@ -1481,6 +1505,7 @@ export class RuntimeExecutionService {
         }
       | undefined;
     let idle = false;
+    let epochAt: number | undefined;
     let wakeAck: { readonly id: string; readonly sessionID: string } | undefined;
     let wakeFailure: string | undefined;
 
@@ -1507,8 +1532,12 @@ export class RuntimeExecutionService {
           if (boundarySeq !== undefined && event.durable.seq <= boundarySeq) {
             continue;
           }
+          if (typeof event.created !== 'number') continue;
           boundarySeq = event.durable.seq;
           boundaryAggregate = event.durable.aggregateID;
+          epochAt = event.created;
+          idle = false;
+          terminal = undefined;
           if (!sawStarted) {
             sawStarted = true;
             if (!interrupted) {
@@ -1533,6 +1562,9 @@ export class RuntimeExecutionService {
         if (terminalState !== undefined) {
           if (
             !sawStarted ||
+            epochAt === undefined ||
+            typeof event.created !== 'number' ||
+            event.created < epochAt ||
             boundaryAggregate === undefined ||
             event.durable?.aggregateID !== boundaryAggregate ||
             event.durable?.seq === undefined ||
@@ -1541,9 +1573,18 @@ export class RuntimeExecutionService {
             continue;
           }
           boundarySeq = event.durable.seq;
+          idle = false;
           terminal = { state: terminalState, event };
         }
-        if (event.type === 'session.idle' && sawStarted) idle = true;
+        if (
+          event.type === 'session.idle' &&
+          sawStarted &&
+          epochAt !== undefined &&
+          typeof event.created === 'number' &&
+          event.created >= epochAt
+        ) {
+          idle = true;
+        }
         if (terminal !== undefined && idle) break;
       }
     })();
@@ -1630,8 +1671,42 @@ export class RuntimeExecutionService {
     }
     if (terminal !== undefined) {
       if (terminal.state === 'interrupted') {
-        if (!interrupted || !interruptAcknowledged) {
+        const reason = record(terminal.event.data)?.reason;
+        if (reason === 'shutdown') {
+          return { kind: 'unknown', reasonCode: 'recovery_shutdown_interrupted' };
+        }
+        if (reason !== 'user' || !interrupted || !interruptAcknowledged) {
           return { kind: 'unknown', reasonCode: 'recovery_interrupt_unverified' };
+        }
+        let interruptedAssistants: readonly NativeSessionMessage[];
+        try {
+          interruptedAssistants = (await port.listMessages('asc')).filter(
+            (message) =>
+              message.type === 'assistant' &&
+              (messageCreated(message) ?? 0) >= (messageCreated(input) ?? 0)
+          );
+        } catch {
+          return { kind: 'unknown', reasonCode: 'recovery_final_unverified' };
+        }
+        const interruptedRoute = this.#recoveryRouteStatus(
+          execution,
+          interruptedAssistants
+        );
+        if (interruptedRoute === 'mismatch') {
+          if (execution.nativeSessionId !== undefined) {
+            this.#store.updateSessionState(execution.nativeSessionId, 'route_mismatch');
+          }
+          return {
+            kind: 'resolved',
+            state: 'failed',
+            reasonCode: 'route_mismatch',
+            ...(interruptedAssistants.length === 0
+              ? {}
+              : { assistantMessageId: interruptedAssistants[interruptedAssistants.length - 1]!.id })
+          };
+        }
+        if (interruptedRoute === 'unverified') {
+          return { kind: 'unknown', reasonCode: 'recovery_route_unverified' };
         }
         return {
           kind: 'resolved',
@@ -2014,6 +2089,7 @@ export class RuntimeExecutionService {
       metadata.owner !== 'workbench' ||
       metadata.scopeId !== owned.scopeId ||
       metadata.preparationId !== owned.preparationId ||
+      metadata.snapshotHash !== owned.snapshotHash ||
       native.location.directory !== workspaceDirectory ||
       native.title !== owned.title ||
       native.agent !== owned.agentId ||
@@ -2517,6 +2593,15 @@ export class RuntimeExecutionService {
     }
     if (type === 'session.execution.interrupted') {
       if (!this.#terminalBoundaryValid(executionId, event)) return false;
+      if (data.reason === 'shutdown') {
+        this.#store.updateExecutionState(
+          executionId,
+          'unknown',
+          'native_shutdown_interrupted',
+          this.#now()
+        );
+        return true;
+      }
       if (!(await this.#finalRouteCheck(executionId, port))) return true;
       const safe = projectValue({
         outcome: 'interrupted',
@@ -2811,15 +2896,12 @@ export class RuntimeExecutionService {
   ): Readonly<Record<string, unknown>> {
     const last = messages[messages.length - 1];
     const tools: Array<Readonly<Record<string, unknown>>> = [];
+    let costObserved = false;
     let totalCost = 0;
-    const totalTokens: Record<string, number> = {
-      input: 0,
-      output: 0,
-      reasoning: 0,
-      cacheRead: 0,
-      cacheWrite: 0
-    };
-    let usageMessages = 0;
+    const observedTokens = new Set<string>();
+    const totalTokens: Record<string, number> = {};
+    const observedCache = new Set<string>();
+    const totalCache: Record<string, number> = {};
     for (const message of messages) {
       const content = Array.isArray(message.content) ? message.content : [];
       for (const item of content) {
@@ -2835,25 +2917,28 @@ export class RuntimeExecutionService {
           });
         }
       }
+      if (typeof message.cost === 'number' && Number.isFinite(message.cost)) {
+        costObserved = true;
+        totalCost += message.cost;
+      }
       const tokens = record(message.tokens);
-      if (tokens !== undefined || typeof message.cost === 'number') usageMessages += 1;
-      if (typeof message.cost === 'number' && Number.isFinite(message.cost)) totalCost += message.cost;
       if (tokens !== undefined) {
-        const cache = record(tokens.cache);
-        for (const [key, target] of [
-          ['input', 'input'],
-          ['output', 'output'],
-          ['reasoning', 'reasoning']
-        ] as const) {
+        for (const key of ['input', 'output', 'reasoning'] as const) {
           const value = tokens[key];
-          if (typeof value === 'number' && Number.isFinite(value)) totalTokens[target] = (totalTokens[target] ?? 0) + value;
+          if (typeof value === 'number' && Number.isFinite(value)) {
+            observedTokens.add(key);
+            totalTokens[key] = (totalTokens[key] ?? 0) + value;
+          }
         }
-        for (const [key, target] of [
-          ['read', 'cacheRead'],
-          ['write', 'cacheWrite']
-        ] as const) {
-          const value = cache?.[key];
-          if (typeof value === 'number' && Number.isFinite(value)) totalTokens[target] = (totalTokens[target] ?? 0) + value;
+        const cache = record(tokens.cache);
+        if (cache !== undefined) {
+          for (const key of ['read', 'write'] as const) {
+            const value = cache[key];
+            if (typeof value === 'number' && Number.isFinite(value)) {
+              observedCache.add(key);
+              totalCache[key] = (totalCache[key] ?? 0) + value;
+            }
+          }
         }
       }
     }
@@ -2862,14 +2947,23 @@ export class RuntimeExecutionService {
       .filter((item) => record(item)?.type === 'text' && typeof record(item)?.text === 'string')
       .map((item) => String(record(item)!.text))
       .join('');
+    const tokens = observedTokens.size === 0
+      ? undefined
+      : {
+          ...(observedTokens.has('input') ? { input: totalTokens.input } : {}),
+          ...(observedTokens.has('output') ? { output: totalTokens.output } : {}),
+          ...(observedTokens.has('reasoning') ? { reasoning: totalTokens.reasoning } : {}),
+          ...(observedCache.has('read') ? { cacheRead: totalCache.read } : {}),
+          ...(observedCache.has('write') ? { cacheWrite: totalCache.write } : {})
+        };
     return {
       assistantMessageId: last?.id ?? null,
       assistantMessageIds: projectValue(messages.map((message) => message.id)),
       finalText: projectText(text),
       toolCalls: projectValue(tools),
       usage: projectValue({
-        tokens: usageMessages === 0 ? null : totalTokens,
-        cost: usageMessages === 0 ? null : totalCost,
+        ...(tokens === undefined ? {} : { tokens }),
+        ...(costObserved ? { cost: totalCost } : {}),
         time: last?.time ?? null
       })
     };
@@ -2997,6 +3091,7 @@ export class RuntimeExecutionService {
   async #issueInterrupt(executionId: string, port: NativeExecutionPort): Promise<void> {
     const execution = this.#execution(executionId);
     if (isTerminal(execution.state) || execution.interruptOperationId === undefined) return;
+    if (!this.#ownsExecutionClaim(executionId)) return;
     const now = this.#now();
     try {
       const result = await port.interrupt();
@@ -3104,6 +3199,19 @@ export class RuntimeExecutionService {
       execution.nativeSessionId,
       execution.preparationId
     );
+  }
+
+  #ownsExecutionClaim(executionId: string): boolean {
+    const execution = this.#store.getExecution(executionId);
+    if (
+      !execution ||
+      execution.claimActive !== true ||
+      execution.nativeSessionId === undefined
+    ) {
+      return false;
+    }
+    const claim = this.#store.getSessionClaim(execution.nativeSessionId);
+    return claim?.claimId === executionId && claim.kind === 'execution';
   }
 
   #authorizeExecution(

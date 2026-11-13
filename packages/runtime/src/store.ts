@@ -582,6 +582,23 @@ export class RuntimeStore {
           )
           .run(nativeSessionId, reservationId, moveFrom, moveTarget);
         if (cleared.changes !== 1) throw new MoveTransitionConflict();
+        // Release only the claim that belongs to this exact reservation. A
+        // newer generation or a different claim kind must remain untouched.
+        // Pre-0005 databases have no claim table; legacy completion remains
+        // supported without inventing one.
+        const claimTable = this.#db
+          .prepare(
+            "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'runtime_session_claims'"
+          )
+          .get();
+        if (claimTable) {
+          this.#db
+            .prepare(
+              `DELETE FROM runtime_session_claims
+               WHERE native_session_id = ? AND claim_id = ? AND kind = 'move'`
+            )
+            .run(nativeSessionId, reservationId);
+        }
         return true;
       })();
     } catch (error) {
