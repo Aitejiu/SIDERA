@@ -364,6 +364,72 @@ describe('runtime session claims and terminal immutability', () => {
     ).toEqual({ status: 'not_pending' });
   });
 
+  it('rejects completeMove under any conflicting claim category without changing rows', () => {
+    for (const claim of [
+      { claimId: 'other-owner', kind: 'execution' },
+      { claimId: 'other-move', kind: 'move' },
+      { claimId: 'same-id-wrong-kind', kind: 'execution' }
+    ]) {
+      const db = databaseThrough();
+      insertSession(db, '/d0');
+      const store = new RuntimeStore(db as unknown as RuntimeDatabase);
+      const reservation = randomUUID();
+      expect(move(store, reservation, '/d0', '/d1')).toBe(true);
+      const claimId =
+        claim.claimId === 'same-id-wrong-kind' ? reservation : claim.claimId;
+      db.prepare(
+        `INSERT INTO runtime_session_claims (native_session_id, claim_id, kind, created_at)
+         VALUES (?, ?, ?, ?)`
+      ).run(SESSION_ID, claimId, claim.kind, '2026-11-13T00:00:00.000Z');
+      expect(store.completeMove(SESSION_ID, reservation, '/d0', '/d1')).toBe(false);
+      expect(
+        db.prepare('SELECT directory FROM runtime_sessions WHERE native_session_id = ?').get(SESSION_ID)
+      ).toMatchObject({ directory: '/d0' });
+      expect(store.getPendingMove(SESSION_ID)).toMatchObject({
+        reservationId: reservation,
+        targetDirectory: '/d1'
+      });
+      expect(
+        db.prepare('SELECT claim_id, kind FROM runtime_session_claims WHERE native_session_id = ?').get(SESSION_ID)
+      ).toEqual({ claim_id: claimId, kind: claim.kind });
+    }
+  });
+
+  it('completes a move with its own move claim and without a claim/claim table', () => {
+    {
+      const db = databaseThrough();
+      insertSession(db, '/d0');
+      const store = new RuntimeStore(db as unknown as RuntimeDatabase);
+      const reservation = randomUUID();
+      expect(move(store, reservation, '/d0', '/d1')).toBe(true);
+      db.prepare(
+        `INSERT INTO runtime_session_claims (native_session_id, claim_id, kind, created_at)
+         VALUES (?, ?, 'move', ?)`
+      ).run(SESSION_ID, reservation, '2026-11-13T00:00:00.000Z');
+      expect(store.completeMove(SESSION_ID, reservation, '/d0', '/d1')).toBe(true);
+      expect(store.getPendingMove(SESSION_ID)).toBeUndefined();
+      expect(
+        db.prepare('SELECT COUNT(*) AS count FROM runtime_session_claims WHERE native_session_id = ?').get(SESSION_ID)
+      ).toMatchObject({ count: 0 });
+    }
+    {
+      const db = databaseThrough();
+      insertSession(db, '/d0');
+      const store = new RuntimeStore(db as unknown as RuntimeDatabase);
+      const reservation = randomUUID();
+      expect(move(store, reservation, '/d0', '/d1')).toBe(true);
+      expect(store.completeMove(SESSION_ID, reservation, '/d0', '/d1')).toBe(true);
+    }
+    {
+      const db = databaseThrough(4);
+      insertSession(db, '/d0');
+      const store = new RuntimeStore(db as unknown as RuntimeDatabase);
+      const reservation = randomUUID();
+      expect(move(store, reservation, '/d0', '/d1')).toBe(true);
+      expect(store.completeMove(SESSION_ID, reservation, '/d0', '/d1')).toBe(true);
+    }
+  });
+
   it('never regresses an applied permission receipt and fences one dispatch', () => {
     const db = databaseThrough();
     insertSession(db, '/d0');

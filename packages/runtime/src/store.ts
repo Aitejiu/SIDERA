@@ -562,6 +562,28 @@ export class RuntimeStore {
           throw new MoveTransitionConflict();
         }
 
+        // Validate the current claim before the first write. A completion may
+        // only proceed when the Session has no claim (legacy) or the claim is
+        // exactly this reservation's move claim.
+        const claimTable = this.#db
+          .prepare(
+            "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'runtime_session_claims'"
+          )
+          .get();
+        const claim = claimTable
+          ? this.#db
+              .prepare(
+                'SELECT claim_id, kind FROM runtime_session_claims WHERE native_session_id = ?'
+              )
+              .get(nativeSessionId)
+          : undefined;
+        if (claim !== undefined) {
+          const value = record(claim);
+          if (string(value.claim_id) !== reservationId || string(value.kind) !== 'move') {
+            throw new MoveTransitionConflict();
+          }
+        }
+
         if (expectedDirectory !== moveTarget) {
           const updated = this.#db
             .prepare(
@@ -586,18 +608,14 @@ export class RuntimeStore {
         // newer generation or a different claim kind must remain untouched.
         // Pre-0005 databases have no claim table; legacy completion remains
         // supported without inventing one.
-        const claimTable = this.#db
-          .prepare(
-            "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'runtime_session_claims'"
-          )
-          .get();
-        if (claimTable) {
-          this.#db
+        if (claimTable && claim !== undefined) {
+          const released = this.#db
             .prepare(
               `DELETE FROM runtime_session_claims
                WHERE native_session_id = ? AND claim_id = ? AND kind = 'move'`
             )
             .run(nativeSessionId, reservationId);
+          if (released.changes !== 1) throw new MoveTransitionConflict();
         }
         return true;
       })();

@@ -3567,6 +3567,71 @@ describe('W04B persistent execution gateway', () => {
     await run.runtime.close();
   });
 
+  it('rechecks approval ownership after an entered permission-read barrier', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    let runRef: Harness;
+    let enteredResolve: (() => void) | undefined;
+    let releaseResolve: (() => void) | undefined;
+    const entered = new Promise<void>((resolve) => {
+      enteredResolve = resolve;
+    });
+    const fetchImpl = async (input: string | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/permission') && init?.method !== 'POST') {
+        enteredResolve?.();
+        await new Promise<void>((resolve) => {
+          releaseResolve = resolve;
+        });
+      }
+      return runRef.server.fetchImpl(input, init);
+    };
+    const run = harness(root, {
+      fetchImpl,
+      hooks: {
+        onPrompt(context) {
+          const permission = {
+            id: 'perm_step_a_approval_barrier',
+            sessionID: context.session.id,
+            action: 'file.write',
+            resources: ['barrier.txt']
+          };
+          context.addPermission(permission);
+          context.emit({ type: 'permission.asked', data: permission });
+        }
+      }
+    });
+    runRef = run;
+    const runtimeId = await registered(run);
+    try {
+      const receipt = await start(run, runtimeId, { text: 'step-a approval barrier' });
+      await waitFor(async () => {
+        const value = await run.runtime.executions.observe(receipt.executionId!);
+        return value.state === 'waiting' ? value : undefined;
+      });
+      const approval = run.runtime.executions.replyApproval(receipt.executionId!, {
+        operationId: operationId(),
+        requestId: 'perm_step_a_approval_barrier',
+        decision: 'once'
+      });
+      await entered;
+      const sessionId = receipt.nativeSessionRef!.sessionId;
+      run.db.prepare('DELETE FROM runtime_session_claims WHERE native_session_id = ?').run(sessionId);
+      run.db.prepare(
+        `INSERT INTO runtime_session_claims (native_session_id, claim_id, kind, created_at)
+         VALUES (?, 'approval-barrier-owner', 'execution', ?)`
+      ).run(sessionId, new Date().toISOString());
+      releaseResolve?.();
+      await expect(approval).rejects.toMatchObject({ reasonCode: 'approval_ownership_changed' });
+      expect(run.server.replies).toHaveLength(0);
+      expect(
+        run.db.prepare('SELECT claim_id, kind FROM runtime_session_claims WHERE native_session_id = ?').get(sessionId)
+      ).toMatchObject({ claim_id: 'approval-barrier-owner', kind: 'execution' });
+    } finally {
+      await run.runtime.close();
+    }
+  });
+
   it('reads a persisted operation from a fresh module without dispatching again', async () => {
     const root = temporaryDirectory();
     temporaryDirectories.push(root);
@@ -3597,5 +3662,277 @@ describe('W04B persistent execution gateway', () => {
     expect(run.server.prompts).toHaveLength(prompts);
     await restarted.close();
     await run.runtime.close();
+  });
+});
+
+function exactInputCreated(run: Harness, executionId: string, sessionId: string): number {
+  const row = run.db
+    .prepare('SELECT native_input_id FROM runtime_executions WHERE execution_id = ?')
+    .get(executionId) as { native_input_id?: string } | undefined;
+  if (!row?.native_input_id) throw new Error('diagnostic native input id missing');
+  const message = (run.server.messages.get(sessionId) ?? []).find(
+    (item) => item.id === row.native_input_id
+  );
+  if (!message || typeof message.time?.created !== 'number') {
+    throw new Error('diagnostic input created time missing');
+  }
+  return message.time.created;
+}
+
+async function lostExecution(
+  run: Harness,
+  runtimeId: string
+): Promise<{ executionId: string; sessionId: string }> {
+  const receipt = await start(run, runtimeId, { text: `step-a diagnostic ${randomUUID()}` });
+  const executionId = receipt.executionId!;
+  await waitFor(async () => {
+    const value = await run.runtime.executions.observe(executionId);
+    return value.state === 'unknown' ? value : undefined;
+  });
+  return { executionId, sessionId: receipt.nativeSessionRef!.sessionId };
+}
+
+async function seedReconcileMessage(
+  run: Harness,
+  executionId: string,
+  sessionId: string,
+  message: Record<string, unknown>
+): Promise<void> {
+  const session = run.server.sessions.get(sessionId)!;
+  run.server.seedMessage(sessionId, {
+    ...message,
+    agent: session.agent,
+    model: session.model
+  });
+  session.time = { created: 1, updated: Date.now(), idle: Date.now() };
+  await run.runtime.executions.reconcile(executionId);
+}
+
+async function finalUsage(run: Harness, executionId: string): Promise<Record<string, any>> {
+  const events = await allEvents(run, executionId);
+  const final = events.find(
+    (event) => event.data.reconciled === true && typeof event.data.finalText === 'string'
+  );
+  if (!final) throw new Error('reconcile final snapshot missing');
+  return final.data.usage as Record<string, any>;
+}
+
+describe('W04B controlled step A diagnostics', () => {
+  it('preserves cache-only and explicit-zero usage observations', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root, { hooks: { beforePrompt() { return 'throw'; } } });
+    const runtimeId = await registered(run);
+    try {
+      const cases: Array<[string, Record<string, unknown>]> = [
+        ['cache-read-seven', { tokens: { cache: { read: 7, write: 0 } } }],
+        ['cache-read-zero', { tokens: { cache: { read: 0 } } }],
+        ['cache-write-only', { tokens: { cache: { write: 5 } } }],
+        ['no-usage', {}],
+        ['mixed-missing', { tokens: { input: 2, cache: { write: 0 } }, cost: 0 }]
+      ];
+      for (const [label, extra] of cases) {
+        const { executionId, sessionId } = await lostExecution(run, runtimeId);
+        const base = exactInputCreated(run, executionId, sessionId);
+        await seedReconcileMessage(run, executionId, sessionId, {
+          id: `msg_step_a_${label}`,
+          type: 'assistant',
+          time: { created: base + 1, completed: base + 1 },
+          content: [{ type: 'text', text: label }],
+          finish: 'stop',
+          ...extra
+        });
+        const usage = await finalUsage(run, executionId);
+        console.log('STEP-A-USAGE', label, JSON.stringify(usage));
+        if (label === 'cache-read-seven') {
+          expect(usage.tokens).toEqual({ cacheRead: 7, cacheWrite: 0 });
+          expect(usage).not.toHaveProperty('cost');
+        } else if (label === 'cache-read-zero') {
+          expect(usage.tokens).toEqual({ cacheRead: 0 });
+          expect(usage).not.toHaveProperty('cost');
+        } else if (label === 'cache-write-only') {
+          expect(usage.tokens).toEqual({ cacheWrite: 5 });
+          expect(usage).not.toHaveProperty('cost');
+        } else if (label === 'no-usage') {
+          expect(usage).not.toHaveProperty('tokens');
+          expect(usage).not.toHaveProperty('cost');
+        } else if (label === 'mixed-missing') {
+          expect(usage.tokens).toEqual({ input: 2, cacheWrite: 0 });
+          expect(usage.cost).toBe(0);
+        }
+      }
+    } finally {
+      await run.runtime.close();
+    }
+  });
+
+  it('rejects a move completion when the current claim belongs to another owner or generation', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const target = temporaryDirectory();
+    temporaryDirectories.push(target);
+    const run = harness(root);
+    const runtimeId = await registered(run);
+    try {
+      const receipt = await start(run, runtimeId, { text: 'step-a move conflict' });
+      const executionId = receipt.executionId!;
+      await waitFor(async () => {
+        const value = await run.runtime.executions.observe(executionId);
+        return value.state === 'succeeded' ? value : undefined;
+      });
+      const reference = receipt.nativeSessionRef!;
+      const sessionId = reference.sessionId;
+      const reservation = randomUUID();
+      const now = new Date().toISOString();
+      for (const claim of [
+        { claimId: 'other-owner', kind: 'execution' },
+        { claimId: 'other-move', kind: 'move' },
+        { claimId: reservation, kind: 'execution' }
+      ]) {
+        run.db.prepare('DELETE FROM runtime_session_moves WHERE native_session_id = ?').run(sessionId);
+        run.db.prepare('DELETE FROM runtime_session_claims WHERE native_session_id = ?').run(sessionId);
+        run.db.prepare(
+          `INSERT INTO runtime_session_moves
+           (native_session_id, runtime_id, scope_id, from_directory, target_directory, state,
+            reservation_id, requested_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)`
+        ).run(sessionId, reference.runtimeId, SCOPE_ID, root, target, reservation, now, now);
+        run.db.prepare(
+          `INSERT INTO runtime_session_claims (native_session_id, claim_id, kind, created_at)
+           VALUES (?, ?, ?, ?)`
+        ).run(sessionId, claim.claimId, claim.kind, now);
+        run.server.sessions.get(sessionId)!.location = { directory: target };
+        const before = {
+          directory: run.db.prepare('SELECT directory FROM runtime_sessions WHERE native_session_id = ?').get(sessionId),
+          move: run.db.prepare('SELECT * FROM runtime_session_moves WHERE native_session_id = ?').get(sessionId),
+          claim: run.db.prepare('SELECT * FROM runtime_session_claims WHERE native_session_id = ?').get(sessionId)
+        };
+        const moves = run.server.moves;
+        for (const call of [
+          () => run.runtime.nativeSessions.getSession(reference),
+          () => run.runtime.nativeSessions.reconcileSession(reference)
+        ]) {
+          await expect(call()).rejects.toMatchObject({ reasonCode: 'session_move_unconfirmed' });
+        }
+        expect(run.server.moves).toBe(moves);
+        expect(run.db.prepare('SELECT directory FROM runtime_sessions WHERE native_session_id = ?').get(sessionId)).toEqual(before.directory);
+        expect(run.db.prepare('SELECT * FROM runtime_session_moves WHERE native_session_id = ?').get(sessionId)).toEqual(before.move);
+        expect(run.db.prepare('SELECT * FROM runtime_session_claims WHERE native_session_id = ?').get(sessionId)).toEqual(before.claim);
+      }
+    } finally {
+      await run.runtime.close();
+    }
+  });
+
+  it('completes a move with the same reservation claim and without a claim', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root);
+    const runtimeId = await registered(run);
+    try {
+      for (const withClaim of [true, false]) {
+        const target = temporaryDirectory();
+        temporaryDirectories.push(target);
+        const receipt = await start(run, runtimeId, { text: `step-a move positive ${withClaim}` });
+        const executionId = receipt.executionId!;
+        await waitFor(async () => {
+          const value = await run.runtime.executions.observe(executionId);
+          return value.state === 'succeeded' ? value : undefined;
+        });
+        const reference = receipt.nativeSessionRef!;
+        const reservation = randomUUID();
+        const now = new Date().toISOString();
+        run.db.prepare(
+          `INSERT OR REPLACE INTO runtime_session_moves
+           (native_session_id, runtime_id, scope_id, from_directory, target_directory, state,
+            reservation_id, requested_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)`
+        ).run(reference.sessionId, reference.runtimeId, SCOPE_ID, root, target, reservation, now, now);
+        if (withClaim) {
+          run.db.prepare(
+            `INSERT OR REPLACE INTO runtime_session_claims (native_session_id, claim_id, kind, created_at)
+             VALUES (?, ?, 'move', ?)`
+          ).run(reference.sessionId, reservation, now);
+        } else {
+          run.db.prepare('DELETE FROM runtime_session_claims WHERE native_session_id = ?').run(reference.sessionId);
+        }
+        run.server.sessions.get(reference.sessionId)!.location = { directory: target };
+        const moved = await run.runtime.nativeSessions.getSession(reference);
+        expect(moved.status).toBe('ready');
+        expect(
+          run.db.prepare('SELECT directory FROM runtime_sessions WHERE native_session_id = ?').get(reference.sessionId)
+        ).toMatchObject({ directory: target });
+        if (withClaim) {
+          expect(
+            run.db.prepare('SELECT * FROM runtime_session_claims WHERE native_session_id = ?').get(reference.sessionId)
+          ).toBeUndefined();
+        }
+      }
+    } finally {
+      await run.runtime.close();
+    }
+  });
+
+  it('checks interrupt ownership after the public authorizer microtask changes the claim', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    let run: Harness;
+    let scheduled = false;
+    let interrupts = 0;
+    const base = new LocalOwnerRuntimeAuthorizer();
+    const authorizer: RuntimeAuthorizer = {
+      authorize(action, context) {
+        base.authorize(action, context);
+        if (action === 'execution.interrupt' && !scheduled) {
+          scheduled = true;
+          queueMicrotask(() => {
+            const sessionId = context.nativeSessionId;
+            if (sessionId === undefined) return;
+            run.db.prepare('DELETE FROM runtime_session_claims WHERE native_session_id = ?').run(sessionId);
+            run.db.prepare(
+              `INSERT INTO runtime_session_claims (native_session_id, claim_id, kind, created_at)
+               VALUES (?, 'microtask-owner', 'execution', ?)`
+            ).run(sessionId, new Date().toISOString());
+          });
+        }
+      }
+    };
+    run = harness(root, {
+      authorizer,
+      hooks: {
+        onInterrupt() {
+          interrupts += 1;
+          return true;
+        },
+        onPrompt(context) {
+          const permission = {
+            id: 'perm_step_a_interrupt',
+            sessionID: context.session.id,
+            action: 'file.write',
+            resources: ['interrupt.txt']
+          };
+          context.addPermission(permission);
+          context.emit({ type: 'permission.asked', data: permission });
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    try {
+      const receipt = await start(run, runtimeId, { text: 'step-a interrupt ownership' });
+      await waitFor(async () => {
+        const value = await run.runtime.executions.observe(receipt.executionId!);
+        return value.state === 'waiting' ? value : undefined;
+      });
+      const result = await run.runtime.executions.interrupt(receipt.executionId!, operationId());
+      const claim = run.db
+        .prepare('SELECT claim_id, kind FROM runtime_session_claims WHERE native_session_id = ?')
+        .get(receipt.nativeSessionRef!.sessionId);
+      console.log('STEP-A-INTERRUPT', JSON.stringify({ result, interrupts, claim }));
+      expect(result).toMatchObject({ status: 'unknown', reasonCode: 'interrupt_ownership_changed' });
+      expect(interrupts).toBe(0);
+      expect(claim).toMatchObject({ claim_id: 'microtask-owner', kind: 'execution' });
+    } finally {
+      await run.runtime.close();
+    }
   });
 });

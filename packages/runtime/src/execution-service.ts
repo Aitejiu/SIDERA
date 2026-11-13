@@ -2947,7 +2947,7 @@ export class RuntimeExecutionService {
       .filter((item) => record(item)?.type === 'text' && typeof record(item)?.text === 'string')
       .map((item) => String(record(item)!.text))
       .join('');
-    const tokens = observedTokens.size === 0
+    const tokens = observedTokens.size === 0 && observedCache.size === 0
       ? undefined
       : {
           ...(observedTokens.has('input') ? { input: totalTokens.input } : {}),
