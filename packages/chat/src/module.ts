@@ -1,26 +1,75 @@
-import type { Uuid } from '@workbench/runtime';
-
 import {
   ChatModuleError,
   type ChatCreateRequest,
   type ChatInputReceipt,
   type ChatInputRequest,
+  type ChatModuleOptions,
+  type ChatRecordsPage,
   type ChatService,
   type ChatSummary,
   type ModuleMigration
 } from './contracts.js';
+import { chatMigrations } from './migrations.js';
+import { ChatServiceImpl } from './service.js';
 
 class UnavailableChatService implements ChatService {
   async create(_request: ChatCreateRequest): Promise<ChatSummary> {
     throw this.#unavailable();
   }
-
-  async read(_chatId: Uuid): Promise<ChatSummary> {
+  async read(_chatId: string): Promise<ChatSummary> {
     throw this.#unavailable();
   }
-
-  async submit(_chatId: Uuid, _input: ChatInputRequest): Promise<ChatInputReceipt> {
+  async list(): Promise<readonly ChatSummary[]> {
     throw this.#unavailable();
+  }
+  async rename(): Promise<ChatSummary> {
+    throw this.#unavailable();
+  }
+  async archive(): Promise<ChatSummary> {
+    throw this.#unavailable();
+  }
+  async submit(_chatId: string, _input: ChatInputRequest): Promise<ChatInputReceipt> {
+    throw this.#unavailable();
+  }
+  async inputs(): Promise<readonly import('./contracts.js').ChatInputView[]> {
+    throw this.#unavailable();
+  }
+  async readInput(): Promise<import('./contracts.js').ChatInputView> {
+    throw this.#unavailable();
+  }
+  async editPending(): Promise<import('./contracts.js').ChatInputView> {
+    throw this.#unavailable();
+  }
+  async withdraw(): Promise<import('./contracts.js').ChatInputView> {
+    throw this.#unavailable();
+  }
+  async retry(): Promise<ChatInputReceipt> {
+    throw this.#unavailable();
+  }
+  async stop(): Promise<import('./contracts.js').ChatStopReceipt> {
+    throw this.#unavailable();
+  }
+  async resumeQueue(): Promise<import('./contracts.js').ChatResumeReceipt> {
+    throw this.#unavailable();
+  }
+  async updateSettings(): Promise<ChatSummary> {
+    throw this.#unavailable();
+  }
+  async records(): Promise<ChatRecordsPage> {
+    throw this.#unavailable();
+  }
+  subscribeRecords(
+    _chatId: string,
+    _listener: (record: import('./contracts.js').ChatRecord) => void,
+    _onClose?: () => void
+  ): () => void {
+    throw this.#unavailable();
+  }
+  async reconcile(): Promise<ChatSummary> {
+    throw this.#unavailable();
+  }
+  async close(): Promise<void> {
+    return;
   }
 
   #unavailable(): ChatModuleError {
@@ -36,16 +85,32 @@ export interface ChatModule {
   readonly service: ChatService;
   readonly migrations: readonly ModuleMigration[];
   readonly availability: 'available' | 'not_implemented';
+  close(): Promise<void>;
 }
 
-export interface ChatModuleOptions {
-  readonly service?: ChatService;
-}
+export type { ChatModuleOptions };
 
 export function createChatModule(options: ChatModuleOptions = {}): ChatModule {
+  const service =
+    options.service ??
+    (options.database && options.catalog && options.runtime && options.defaultWorkspaceDirectory
+      ? new ChatServiceImpl({
+          database: options.database,
+          catalog: options.catalog,
+          runtime: options.runtime,
+          defaultWorkspaceDirectory: options.defaultWorkspaceDirectory,
+          ...(options.pollIntervalMs === undefined
+            ? {}
+            : { pollIntervalMs: options.pollIntervalMs }),
+          ...(options.now === undefined ? {} : { now: options.now }),
+          ...(options.idFactory === undefined ? {} : { idFactory: options.idFactory })
+        })
+      : undefined);
+  const resolved = service ?? new UnavailableChatService();
   return Object.freeze({
-    service: options.service ?? new UnavailableChatService(),
-    migrations: Object.freeze([]) satisfies readonly ModuleMigration[],
-    availability: options.service ? ('available' as const) : ('not_implemented' as const)
+    service: resolved,
+    migrations: Object.freeze(chatMigrations),
+    availability: service ? ('available' as const) : ('not_implemented' as const),
+    close: () => resolved.close()
   });
 }

@@ -1,0 +1,44 @@
+# Chat queue API
+
+`@workbench/chat` owns persistent chats, ordered inputs, queue pause/resume, chat-level model/thinking overrides, and user-visible records. It consumes public Catalog and Runtime interfaces; it never imports their stores, starts a native process, or exposes a second execution kernel.
+
+## Public service
+
+UUIDs are stable. Inputs use a caller-stable `inputId`; the same id and payload returns `duplicate`, while the same id with different content is a conflict. `submit` persists an accepted input and returns before a model reply.
+
+- `create({roleId, title?, directory?})` validates the role through Catalog and does not start Runtime. `directory` is optional, absolute and accessible.
+- `read`, `list({includeArchived?})`, `rename`, `archive`. Archiving an active chat requires no current input; pending inputs are preserved and the queue is paused.
+- `submit`, `inputs`, `readInput`, `editPending`, `withdraw`, `retry`. Editing/withdrawal use `expectedRevision` and only work before a pending input is claimed. `retry` creates a new input associated with the failed original; it does not reset the old receipt.
+- `stop` first pauses the queue, then interrupts only the current execution. A start already in flight is held and interrupted after its accepted execution is known.
+- `resumeQueue` only clears the pause flag; it does not create a second execution while one is running.
+- `updateSettings({expectedRevision, model?, thinking?})` stores chat overrides. Omitted fields keep their value; `null` follows the role again.
+- `records(chatId, afterSequence?, limit?)` reads persisted records with a stable per-chat cursor. Runtime events are projected from public Runtime event pages and deduplicated by `(executionId, sequence)`.
+- `reconcile` asks Runtime for the current execution snapshot and advances Chat state.
+
+`directory_command` inputs are persisted with their kind and order, but return `feature_unavailable` until W11 implements `/cd`.
+
+## HTTP
+
+All write routes use the existing loopback peer/Host/Origin/JSON guard and map errors to structured 400/404/409/501/503 responses.
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/api/chats` | create |
+| GET | `/api/chats?includeArchived=1` | list |
+| GET | `/api/chats/:chatId` | read |
+| PATCH | `/api/chats/:chatId` | rename with `expectedRevision` |
+| POST | `/api/chats/:chatId/archive` | archive with `expectedRevision` |
+| POST | `/api/chats/:chatId/inputs` | submit `{inputId,kind,text}` |
+| GET | `/api/chats/:chatId/inputs` | input list |
+| GET | `/api/chats/:chatId/inputs/:inputId` | read input |
+| PATCH | `/api/chats/:chatId/inputs/:inputId` | edit pending |
+| POST | `/api/chats/:chatId/inputs/:inputId/withdraw` | withdraw pending |
+| POST | `/api/chats/:chatId/inputs/:inputId/retry` | new retry attempt |
+| POST | `/api/chats/:chatId/stop` | pause and stop current |
+| POST | `/api/chats/:chatId/resume` | allow queue dispatch again |
+| GET/PUT | `/api/chats/:chatId/settings` | read/update overrides |
+| GET | `/api/chats/:chatId/records` | cursor history |
+| POST | `/api/chats/:chatId/reconcile` | reconcile current execution |
+| GET | `/api/chats/:chatId/events` | SSE records, supports `after`/`Last-Event-ID` |
+
+SSE reads the persisted history first and subscribes without a gap; disconnect only removes the observer. Chat close cancels observers before Runtime/DB shutdown.

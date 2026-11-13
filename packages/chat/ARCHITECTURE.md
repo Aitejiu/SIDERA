@@ -1,27 +1,29 @@
 # 聊天管理模块
 
-更新：2026-11-11（W01）。公共包 `@workbench/chat`。
+更新：2026-11-13（W05 工程）。公共包 `@workbench/chat`。
 
 ## 所有权
 
-聊天、消息、附件、输入队列、聊天级覆盖设置、目录命令、执行与原生引用关联，以及用户可见记录。聊天只是 catalog/runtime 能力的消费者；同一聊天最多一个活动执行。
+聊天、有序输入队列、暂停/继续、聊天级 model/thinking 覆盖、用户可见记录，以及输入与 Runtime operation/execution/native ref 的关联。聊天只是 catalog/runtime 的公开消费者；同一聊天最多一个当前输入/执行，不同聊天的容量由 Runtime 决定。
 
 ## 公开入口
 
-`packages/chat/src/index.ts` 导出：
+- `createChatModule(options)`：无 database/service 时明确 `not_implemented`；注入 `database + catalog + runtime + defaultWorkspaceDirectory` 时启用持久 service。无数据库打开、Native 启动或秘密读取副作用。
+- `ChatService`：create/read/list/rename/archive；submit/inputs/readInput/editPending/withdraw/retry；stop/resumeQueue/settings；records/reconcile/subscribeRecords/close。
+- `chatMigrations`：chat 自有 chats/inputs/records/controls 表和游标/唯一索引。
+- `ChatDatabase`/SQL 只在 chat 内；server 只注入连接、迁移账本和公开服务。
 
-- `createChatModule(options)`：不打开数据库、不启动模型、不建立原生 Session。
-- `ChatService`：W01 固定 `create`、`read`、`submit` 三个入口；队列编辑、停止/继续、设置和核对在 W05 补齐。
-- `ChatSummary`、`ChatInputRequest`、`ChatInputReceipt`（稳定 inputId 幂等）、`chatMigrations`。
+## 持久队列
 
-W01 默认 service 明确返回 `chat_unavailable` / `not_implemented`，不伪造聊天或队列状态。
+- `chat_chats` 保存角色、可选目录、状态、queuePaused、设置、revision、当前输入/执行/native ref、Runtime 记录游标和停点。
+- `chat_inputs` 保存稳定 inputId、kind/text、queueOrder、status、revision、operation/execution、原 retry 关联和 disabled submit 的 request hash。
+- `chat_records` 按 chat 递增 cursor 保存控制事实和 Runtime 公开事件投影；`(executionId, runtimeSequence)` 唯一。
+- `chat_controls` 保存 stop operation 的幂等 receipt。
+
+同一聊天事务内只 claim 一个队首；解析 Catalog 当前 role revision 与 chat overrides 后才调用 Runtime。accepted/unknown 不复用旧 operation；只有明确 busy（零 Native 受理）保留原输入并在后续容量 tick 用新 operation。accepted 后由唯一可关闭 module 观察循环按 Runtime.events 分页增量读取并更新记录；不运行第二个 Native kernel。`ChatService.close()` 先停止 timer/新派发、取消 records observers、等待本模块已创建任务；server 再按既有顺序关闭 Runtime 和 DB。
 
 ## 依赖
 
-- 允许依赖：catalog、runtime 的公开入口。
-- 禁止依赖：server、web；不直接导入 SQLite 驱动、原生协议或厂商 SDK。
-- 表与迁移归本模块所有；server 只注入连接和迁移账本。
-
-## 与 SIDERA 的边界
-
-SIDERA 的 Task/WorkerItem/控制面不是本模块依赖。未来 SIDERA 通过宿主适配层消费 catalog/runtime，不把任务阶段塞进聊天记录。旧 Run 与单轮 execution 的映射由宿主适配层保存，聊天不宣称二者是同一对象。
+- 允许依赖：`@workbench/catalog`、`@workbench/runtime` 的公开入口和 Node 标准库。
+- 禁止依赖：server/web；不直接导入 SQLite 驱动、Runtime/Catalog store、原生协议或秘密后端。
+- 基础无 Web 宿主可只装配 Catalog/Runtime，不创建 chat。

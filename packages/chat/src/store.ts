@@ -1,0 +1,739 @@
+import type {
+  ChatDatabase,
+  ChatInputStatus,
+  ChatRecord,
+  ChatRecordsPage,
+  ChatSettingsOverrides,
+  ChatStatus,
+  ChatSummary,
+  ChatInputView
+} from './contracts.js';
+
+export interface ChatRow {
+  readonly chatId: string;
+  readonly roleId: string;
+  readonly title: string;
+  readonly directory?: string;
+  readonly status: ChatStatus;
+  readonly queuePaused: boolean;
+  readonly settings: ChatSettingsOverrides;
+  readonly revision: number;
+  readonly currentInputId?: string;
+  readonly currentExecutionId?: string;
+  readonly currentExecutionState?: string;
+  readonly nativeSessionRef?: { readonly runtimeId: string; readonly sessionId: string };
+  readonly runtimeCursor: number;
+  readonly dispatchAfter?: string;
+  readonly stopOperationId?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface ChatInputRow {
+  readonly inputId: string;
+  readonly chatId: string;
+  readonly kind: 'message' | 'directory_command';
+  readonly text: string;
+  readonly status: ChatInputStatus;
+  readonly queueOrder: number;
+  readonly revision: number;
+  readonly operationId?: string;
+  readonly executionId?: string;
+  readonly attemptOfInputId?: string;
+  readonly requestHash: string;
+  readonly reasonCode?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface ChatControlRow {
+  readonly operationId: string;
+  readonly chatId: string;
+  readonly kind: string;
+  readonly requestHash: string;
+  readonly status: string;
+  readonly receiptJson?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {};
+}
+function string(value: unknown): string {
+  return String(value);
+}
+function optionalString(value: unknown): string | undefined {
+  return value === null || value === undefined ? undefined : String(value);
+}
+function number(value: unknown): number {
+  return Number(value);
+}
+function bool(value: unknown): boolean {
+  return Number(value) === 1;
+}
+function parseJson(value: unknown): unknown {
+  if (typeof value !== 'string' || value === '') return undefined;
+  return JSON.parse(value);
+}
+
+function chatRow(value: unknown): ChatRow {
+  const row = record(value);
+  return {
+    chatId: string(row.chat_id),
+    roleId: string(row.role_id),
+    title: string(row.title),
+    directory: optionalString(row.directory),
+    status: string(row.status) as ChatStatus,
+    queuePaused: bool(row.queue_paused),
+    settings: (parseJson(row.settings_json) as ChatSettingsOverrides | undefined) ?? {},
+    revision: number(row.revision),
+    currentInputId: optionalString(row.current_input_id),
+    currentExecutionId: optionalString(row.current_execution_id),
+    currentExecutionState: optionalString(row.current_execution_state),
+    nativeSessionRef: parseJson(row.native_session_ref_json) as
+      | { runtimeId: string; sessionId: string }
+      | undefined,
+    runtimeCursor: number(row.runtime_cursor),
+    dispatchAfter: optionalString(row.dispatch_after),
+    stopOperationId: optionalString(row.stop_operation_id),
+    createdAt: string(row.created_at),
+    updatedAt: string(row.updated_at)
+  };
+}
+
+function inputRow(value: unknown): ChatInputRow {
+  const row = record(value);
+  return {
+    inputId: string(row.input_id),
+    chatId: string(row.chat_id),
+    kind: string(row.kind) as 'message' | 'directory_command',
+    text: string(row.text),
+    status: string(row.status) as ChatInputStatus,
+    queueOrder: number(row.queue_order),
+    revision: number(row.revision),
+    operationId: optionalString(row.operation_id),
+    executionId: optionalString(row.execution_id),
+    attemptOfInputId: optionalString(row.attempt_of_input_id),
+    requestHash: string(row.request_hash),
+    reasonCode: optionalString(row.reason_code),
+    createdAt: string(row.created_at),
+    updatedAt: string(row.updated_at)
+  };
+}
+
+function recordRow(value: unknown): ChatRecord {
+  const row = record(value);
+  return {
+    chatId: string(row.chat_id),
+    sequence: number(row.sequence),
+    kind: string(row.kind),
+    data: (parseJson(row.data_json) as Readonly<Record<string, unknown>> | undefined) ?? {},
+    executionId: optionalString(row.execution_id),
+    runtimeSequence:
+      row.runtime_sequence === null || row.runtime_sequence === undefined
+        ? undefined
+        : number(row.runtime_sequence),
+    createdAt: string(row.created_at)
+  };
+}
+
+function controlRow(value: unknown): ChatControlRow {
+  const row = record(value);
+  return {
+    operationId: string(row.operation_id),
+    chatId: string(row.chat_id),
+    kind: string(row.kind),
+    requestHash: string(row.request_hash),
+    status: string(row.status),
+    receiptJson: optionalString(row.receipt_json),
+    createdAt: string(row.created_at),
+    updatedAt: string(row.updated_at)
+  };
+}
+
+export function toChatSummary(row: ChatRow): ChatSummary {
+  return {
+    chatId: row.chatId,
+    roleId: row.roleId,
+    title: row.title,
+    ...(row.directory === undefined ? {} : { directory: row.directory }),
+    status: row.status,
+    queuePaused: row.queuePaused,
+    settings: row.settings,
+    revision: row.revision,
+    ...(row.currentInputId === undefined ? {} : { currentInputId: row.currentInputId }),
+    ...(row.currentExecutionId === undefined
+      ? {}
+      : { currentExecutionId: row.currentExecutionId }),
+    ...(row.currentExecutionState === undefined
+      ? {}
+      : { currentExecutionState: row.currentExecutionState as ChatSummary['currentExecutionState'] }),
+    ...(row.nativeSessionRef === undefined ? {} : { nativeSessionRef: row.nativeSessionRef }),
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt
+  };
+}
+
+export function toInputView(row: ChatInputRow): ChatInputView {
+  return {
+    inputId: row.inputId,
+    chatId: row.chatId,
+    kind: row.kind,
+    text: row.text,
+    status: row.status,
+    queueOrder: row.queueOrder,
+    revision: row.revision,
+    ...(row.operationId === undefined ? {} : { operationId: row.operationId }),
+    ...(row.executionId === undefined ? {} : { executionId: row.executionId }),
+    ...(row.attemptOfInputId === undefined
+      ? {}
+      : { attemptOfInputId: row.attemptOfInputId }),
+    ...(row.reasonCode === undefined ? {} : { reasonCode: row.reasonCode }),
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt
+  };
+}
+
+export class ChatStore {
+  readonly #db: ChatDatabase;
+  readonly #now: () => string;
+
+  constructor(db: ChatDatabase, now: () => string) {
+    this.#db = db;
+    this.#now = now;
+  }
+
+  createChat(input: {
+    chatId: string;
+    roleId: string;
+    title: string;
+    directory?: string;
+    settings: ChatSettingsOverrides;
+    now: string;
+  }): ChatRow {
+    this.#db
+      .prepare(
+        `INSERT INTO chat_chats
+         (chat_id, role_id, title, directory, status, queue_paused, settings_json,
+          revision, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'active', 0, ?, 1, ?, ?)`
+      )
+      .run(
+        input.chatId,
+        input.roleId,
+        input.title,
+        input.directory ?? null,
+        JSON.stringify(input.settings),
+        input.now,
+        input.now
+      );
+    return this.getChat(input.chatId)!;
+  }
+
+  getChat(chatId: string): ChatRow | undefined {
+    const row = this.#db.prepare('SELECT * FROM chat_chats WHERE chat_id = ?').get(chatId);
+    return row === undefined ? undefined : chatRow(row);
+  }
+
+  listChats(includeArchived: boolean): ChatRow[] {
+    const rows = includeArchived
+      ? this.#db.prepare('SELECT * FROM chat_chats ORDER BY created_at ASC, chat_id ASC').all()
+      : this.#db
+          .prepare("SELECT * FROM chat_chats WHERE status = 'active' ORDER BY created_at ASC, chat_id ASC")
+          .all();
+    return rows.map(chatRow);
+  }
+
+  renameChat(chatId: string, expectedRevision: number, title: string): ChatRow | undefined {
+    const now = this.#now();
+    const result = this.#db
+      .prepare(
+        `UPDATE chat_chats SET title = ?, revision = revision + 1, updated_at = ?
+         WHERE chat_id = ? AND revision = ?`
+      )
+      .run(title, now, chatId, expectedRevision);
+    return result.changes === 1 ? this.getChat(chatId) : undefined;
+  }
+
+  archiveChat(chatId: string, expectedRevision: number): ChatRow | undefined {
+    const now = this.#now();
+    const result = this.#db
+      .prepare(
+        `UPDATE chat_chats
+         SET status = 'archived', queue_paused = 1, revision = revision + 1, updated_at = ?
+         WHERE chat_id = ? AND revision = ? AND current_input_id IS NULL`
+      )
+      .run(now, chatId, expectedRevision);
+    return result.changes === 1 ? this.getChat(chatId) : undefined;
+  }
+
+  updateSettings(
+    chatId: string,
+    expectedRevision: number,
+    settings: ChatSettingsOverrides
+  ): ChatRow | undefined {
+    const now = this.#now();
+    const result = this.#db
+      .prepare(
+        `UPDATE chat_chats SET settings_json = ?, revision = revision + 1, updated_at = ?
+         WHERE chat_id = ? AND revision = ? AND status = 'active'`
+      )
+      .run(JSON.stringify(settings), now, chatId, expectedRevision);
+    return result.changes === 1 ? this.getChat(chatId) : undefined;
+  }
+
+  setQueuePaused(chatId: string, paused: boolean, stopOperationId?: string): ChatRow | undefined {
+    const now = this.#now();
+    const result = this.#db
+      .prepare(
+        `UPDATE chat_chats
+         SET queue_paused = ?, stop_operation_id = COALESCE(?, stop_operation_id),
+             revision = revision + 1, updated_at = ?
+         WHERE chat_id = ?`
+      )
+      .run(paused ? 1 : 0, stopOperationId ?? null, now, chatId);
+    return result.changes === 1 ? this.getChat(chatId) : undefined;
+  }
+
+  clearStopOperation(chatId: string): void {
+    this.#db
+      .prepare('UPDATE chat_chats SET stop_operation_id = NULL, updated_at = ? WHERE chat_id = ?')
+      .run(this.#now(), chatId);
+  }
+
+  setDispatchAfter(chatId: string, at: string | undefined): void {
+    this.#db
+      .prepare('UPDATE chat_chats SET dispatch_after = ?, updated_at = ? WHERE chat_id = ?')
+      .run(at ?? null, this.#now(), chatId);
+  }
+
+  getInput(inputId: string): ChatInputRow | undefined {
+    const row = this.#db.prepare('SELECT * FROM chat_inputs WHERE input_id = ?').get(inputId);
+    return row === undefined ? undefined : inputRow(row);
+  }
+
+  getInputInChat(chatId: string, inputId: string): ChatInputRow | undefined {
+    const row = this.#db
+      .prepare('SELECT * FROM chat_inputs WHERE input_id = ? AND chat_id = ?')
+      .get(inputId, chatId);
+    return row === undefined ? undefined : inputRow(row);
+  }
+
+  listInputs(chatId: string, afterOrder: number, limit: number): ChatInputRow[] {
+    return this.#db
+      .prepare(
+        `SELECT * FROM chat_inputs
+         WHERE chat_id = ? AND queue_order > ?
+         ORDER BY queue_order ASC LIMIT ?`
+      )
+      .all(chatId, afterOrder, limit)
+      .map(inputRow);
+  }
+
+  insertInput(input: {
+    inputId: string;
+    chatId: string;
+    kind: 'message' | 'directory_command';
+    text: string;
+    attemptOfInputId?: string;
+    requestHash: string;
+    now: string;
+  }): ChatInputRow {
+    const next = this.#db
+      .prepare('SELECT COALESCE(MAX(queue_order), 0) + 1 AS next FROM chat_inputs WHERE chat_id = ?')
+      .get(input.chatId);
+    const queueOrder = number(record(next).next);
+    this.#db
+      .prepare(
+        `INSERT INTO chat_inputs
+         (input_id, chat_id, kind, text, status, queue_order, revision,
+          attempt_of_input_id, request_hash, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'pending', ?, 1, ?, ?, ?, ?)`
+      )
+      .run(
+        input.inputId,
+        input.chatId,
+        input.kind,
+        input.text,
+        queueOrder,
+        input.attemptOfInputId ?? null,
+        input.requestHash,
+        input.now,
+        input.now
+      );
+    return this.getInput(input.inputId)!;
+  }
+
+  editInput(
+    chatId: string,
+    inputId: string,
+    expectedRevision: number,
+    text: string
+  ): ChatInputRow | undefined {
+    const now = this.#now();
+    const result = this.#db
+      .prepare(
+        `UPDATE chat_inputs SET text = ?, revision = revision + 1, updated_at = ?
+         WHERE input_id = ? AND chat_id = ? AND revision = ? AND status = 'pending'`
+      )
+      .run(text, now, inputId, chatId, expectedRevision);
+    return result.changes === 1 ? this.getInput(inputId) : undefined;
+  }
+
+  withdrawInput(
+    chatId: string,
+    inputId: string,
+    expectedRevision: number
+  ): ChatInputRow | undefined {
+    const now = this.#now();
+    const result = this.#db
+      .prepare(
+        `UPDATE chat_inputs SET status = 'withdrawn', revision = revision + 1, updated_at = ?
+         WHERE input_id = ? AND chat_id = ? AND revision = ? AND status = 'pending'`
+      )
+      .run(now, inputId, chatId, expectedRevision);
+    return result.changes === 1 ? this.getInput(inputId) : undefined;
+  }
+
+  claimHead(chatId: string, operationId: string): ChatInputRow | undefined {
+    return this.#db.transaction(() => {
+      const chat = this.getChat(chatId);
+      if (
+        !chat ||
+        chat.status !== 'active' ||
+        chat.queuePaused ||
+        chat.currentInputId !== undefined
+      ) {
+        return undefined;
+      }
+      const row = this.#db
+        .prepare(
+          `SELECT * FROM chat_inputs
+           WHERE chat_id = ? AND status = 'pending'
+           ORDER BY queue_order ASC LIMIT 1`
+        )
+        .get(chatId);
+      if (row === undefined) return undefined;
+      const input = inputRow(row);
+      const now = this.#now();
+      const updated = this.#db
+        .prepare(
+          `UPDATE chat_inputs
+           SET status = 'preparing', operation_id = ?, revision = revision + 1, updated_at = ?
+           WHERE input_id = ? AND status = 'pending'`
+        )
+        .run(operationId, now, input.inputId);
+      if (updated.changes !== 1) return undefined;
+      this.#db
+        .prepare(
+          `UPDATE chat_chats
+           SET current_input_id = ?, current_execution_id = NULL,
+               current_execution_state = NULL, runtime_cursor = 0, updated_at = ?
+           WHERE chat_id = ?`
+        )
+        .run(input.inputId, now, chatId);
+      return this.getInput(input.inputId);
+    })();
+  }
+
+  markStartAccepted(
+    chatId: string,
+    inputId: string,
+    executionId: string,
+    nativeSessionRef?: { runtimeId: string; sessionId: string }
+  ): ChatInputRow | undefined {
+    const now = this.#now();
+    this.#db
+      .prepare(
+        `UPDATE chat_inputs
+         SET status = 'accepted', execution_id = ?, revision = revision + 1, updated_at = ?
+         WHERE input_id = ? AND chat_id = ?`
+      )
+      .run(executionId, now, inputId, chatId);
+    this.#db
+      .prepare(
+        `UPDATE chat_chats
+         SET current_execution_id = ?, current_execution_state = 'preparing',
+             native_session_ref_json = COALESCE(?, native_session_ref_json),
+             runtime_cursor = 0, dispatch_after = NULL, updated_at = ?
+         WHERE chat_id = ?`
+      )
+      .run(
+        executionId,
+        nativeSessionRef === undefined ? null : JSON.stringify(nativeSessionRef),
+        now,
+        chatId
+      );
+    return this.getInput(inputId);
+  }
+
+  markStartBusy(chatId: string, inputId: string, operationId: string, at: string): void {
+    const now = this.#now();
+    this.#db
+      .prepare(
+        `UPDATE chat_inputs
+         SET status = 'pending', operation_id = ?, revision = revision + 1, updated_at = ?
+         WHERE input_id = ? AND chat_id = ?`
+      )
+      .run(operationId, now, inputId, chatId);
+    this.#db
+      .prepare(
+        `UPDATE chat_chats
+         SET current_input_id = NULL, current_execution_id = NULL,
+             current_execution_state = NULL, dispatch_after = ?, updated_at = ?
+         WHERE chat_id = ?`
+      )
+      .run(at, now, chatId);
+  }
+
+  markStartFailure(
+    chatId: string,
+    inputId: string,
+    status: 'rejected' | 'unknown',
+    reasonCode: string,
+    executionId?: string
+  ): void {
+    const now = this.#now();
+    this.#db
+      .prepare(
+        `UPDATE chat_inputs
+         SET status = ?, reason_code = ?, execution_id = COALESCE(?, execution_id),
+             revision = revision + 1, updated_at = ?
+         WHERE input_id = ? AND chat_id = ?`
+      )
+      .run(status, reasonCode, executionId ?? null, now, inputId, chatId);
+    this.#db
+      .prepare(
+        `UPDATE chat_chats
+         SET queue_paused = 1,
+             current_input_id = CASE WHEN ? = 'rejected' THEN NULL ELSE current_input_id END,
+             current_execution_id = CASE WHEN ? = 'rejected' THEN NULL ELSE COALESCE(?, current_execution_id) END,
+             current_execution_state = ?, updated_at = ?
+         WHERE chat_id = ?`
+      )
+      .run(status, status, executionId ?? null, status, now, chatId);
+  }
+
+  setCurrentExecutionState(chatId: string, state: string): void {
+    this.#db
+      .prepare(
+        'UPDATE chat_chats SET current_execution_state = ?, updated_at = ? WHERE chat_id = ?'
+      )
+      .run(state, this.#now(), chatId);
+  }
+
+  setRuntimeCursor(chatId: string, executionId: string, cursor: number): void {
+    this.#db
+      .prepare(
+        `UPDATE chat_chats SET runtime_cursor = ?, updated_at = ?
+         WHERE chat_id = ? AND current_execution_id = ?`
+      )
+      .run(cursor, this.#now(), chatId, executionId);
+  }
+
+  finishInput(
+    chatId: string,
+    inputId: string,
+    status: 'succeeded' | 'failed' | 'interrupted' | 'unknown',
+    reasonCode?: string,
+    nativeSessionRef?: { runtimeId: string; sessionId: string }
+  ): void {
+    const now = this.#now();
+    this.#db
+      .prepare(
+        `UPDATE chat_inputs
+         SET status = ?, reason_code = COALESCE(?, reason_code), revision = revision + 1,
+             updated_at = ?
+         WHERE input_id = ? AND chat_id = ?`
+      )
+      .run(status, reasonCode ?? null, now, inputId, chatId);
+    this.#db
+      .prepare(
+        `UPDATE chat_chats
+         SET current_input_id = NULL, current_execution_id = NULL,
+             current_execution_state = NULL,
+             native_session_ref_json = COALESCE(?, native_session_ref_json),
+             runtime_cursor = 0, updated_at = ?
+         WHERE chat_id = ?`
+      )
+      .run(
+        nativeSessionRef === undefined ? null : JSON.stringify(nativeSessionRef),
+        now,
+        chatId
+      );
+  }
+
+  activeChatIds(): string[] {
+    return this.#db
+      .prepare(
+        `SELECT c.chat_id FROM chat_chats c
+         WHERE c.status = 'active'
+           AND (
+             (c.current_execution_id IS NOT NULL
+              AND (c.queue_paused = 0 OR c.current_execution_state NOT IN
+                ('unknown','succeeded','failed','interrupted')))
+             OR (c.current_execution_id IS NULL AND c.queue_paused = 0
+                 AND EXISTS (
+                   SELECT 1 FROM chat_inputs i
+                   WHERE i.chat_id = c.chat_id AND i.status = 'pending'
+                 ))
+           )
+         ORDER BY c.created_at ASC`
+      )
+      .all()
+      .map((row) => string(record(row).chat_id));
+  }
+
+  setInputStatus(
+    chatId: string,
+    inputId: string,
+    status: ChatInputStatus,
+    reasonCode?: string
+  ): void {
+    this.#db
+      .prepare(
+        `UPDATE chat_inputs
+         SET status = ?, reason_code = COALESCE(?, reason_code), revision = revision + 1,
+             updated_at = ?
+         WHERE input_id = ? AND chat_id = ?`
+      )
+      .run(status, reasonCode ?? null, this.#now(), inputId, chatId);
+  }
+
+  appendRecord(input: {
+    chatId: string;
+    kind: string;
+    data: Readonly<Record<string, unknown>>;
+    executionId?: string;
+    runtimeSequence?: number;
+    dedupe?: boolean;
+  }): ChatRecord | undefined {
+    return this.#db.transaction(() => {
+      if (
+        input.dedupe === true &&
+        input.executionId !== undefined &&
+        input.runtimeSequence !== undefined
+      ) {
+        const existing = this.#db
+          .prepare(
+            `SELECT sequence FROM chat_records
+             WHERE chat_id = ? AND execution_id = ? AND runtime_sequence = ?`
+          )
+          .get(input.chatId, input.executionId, input.runtimeSequence);
+        if (existing !== undefined) return undefined;
+      }
+      const next = this.#db
+        .prepare('SELECT COALESCE(MAX(sequence), 0) + 1 AS next FROM chat_records WHERE chat_id = ?')
+        .get(input.chatId);
+      const sequence = number(record(next).next);
+      const now = this.#now();
+      this.#db
+        .prepare(
+          `INSERT INTO chat_records
+           (chat_id, sequence, kind, data_json, execution_id, runtime_sequence, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          input.chatId,
+          sequence,
+          input.kind,
+          JSON.stringify(input.data),
+          input.executionId ?? null,
+          input.runtimeSequence ?? null,
+          now
+        );
+      return {
+        chatId: input.chatId,
+        sequence,
+        kind: input.kind,
+        data: input.data,
+        ...(input.executionId === undefined ? {} : { executionId: input.executionId }),
+        ...(input.runtimeSequence === undefined
+          ? {}
+          : { runtimeSequence: input.runtimeSequence }),
+        createdAt: now
+      };
+    })();
+  }
+
+  records(chatId: string, afterSequence: number, limit: number): ChatRecordsPage {
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM chat_records
+         WHERE chat_id = ? AND sequence > ?
+         ORDER BY sequence ASC LIMIT ?`
+      )
+      .all(chatId, afterSequence, limit)
+      .map(recordRow);
+    const last = rows[rows.length - 1]?.sequence ?? afterSequence;
+    const more = this.#db
+      .prepare('SELECT 1 AS present FROM chat_records WHERE chat_id = ? AND sequence > ? LIMIT 1')
+      .get(chatId, last);
+    return {
+      records: rows,
+      nextSequence: last,
+      hasMore: more !== undefined
+    };
+  }
+
+  getControl(operationId: string): ChatControlRow | undefined {
+    const row = this.#db.prepare('SELECT * FROM chat_controls WHERE operation_id = ?').get(operationId);
+    return row === undefined ? undefined : controlRow(row);
+  }
+
+  findControl(chatId: string, kind: string, status?: string): ChatControlRow | undefined {
+    const row = status
+      ? this.#db
+          .prepare(
+            'SELECT * FROM chat_controls WHERE chat_id = ? AND kind = ? AND status = ? ORDER BY created_at DESC LIMIT 1'
+          )
+          .get(chatId, kind, status)
+      : this.#db
+          .prepare(
+            'SELECT * FROM chat_controls WHERE chat_id = ? AND kind = ? ORDER BY created_at DESC LIMIT 1'
+          )
+          .get(chatId, kind);
+    return row === undefined ? undefined : controlRow(row);
+  }
+
+  insertControl(input: {
+    operationId: string;
+    chatId: string;
+    kind: string;
+    requestHash: string;
+    status: string;
+    receipt?: Readonly<Record<string, unknown>>;
+  }): void {
+    const now = this.#now();
+    this.#db
+      .prepare(
+        `INSERT INTO chat_controls
+         (operation_id, chat_id, kind, request_hash, status, receipt_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.operationId,
+        input.chatId,
+        input.kind,
+        input.requestHash,
+        input.status,
+        input.receipt === undefined ? null : JSON.stringify(input.receipt),
+        now,
+        now
+      );
+  }
+
+  updateControl(
+    operationId: string,
+    status: string,
+    receipt?: Readonly<Record<string, unknown>>
+  ): void {
+    this.#db
+      .prepare(
+        `UPDATE chat_controls SET status = ?, receipt_json = ?, updated_at = ?
+         WHERE operation_id = ?`
+      )
+      .run(status, receipt === undefined ? null : JSON.stringify(receipt), this.#now(), operationId);
+  }
+}

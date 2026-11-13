@@ -1,0 +1,75 @@
+import type { ModuleMigration } from './contracts.js';
+
+export const CHAT_SCHEMA_VERSION = 1;
+
+export const chatMigrations: readonly ModuleMigration[] = [
+  {
+    id: '0001-chat-queue-records',
+    statements: [
+      `CREATE TABLE chat_chats (
+        chat_id TEXT PRIMARY KEY,
+        role_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        directory TEXT,
+        status TEXT NOT NULL,
+        queue_paused INTEGER NOT NULL DEFAULT 0,
+        settings_json TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        current_input_id TEXT,
+        current_execution_id TEXT,
+        current_execution_state TEXT,
+        native_session_ref_json TEXT,
+        runtime_cursor INTEGER NOT NULL DEFAULT 0,
+        dispatch_after TEXT,
+        stop_operation_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );`,
+      `CREATE TABLE chat_inputs (
+        input_id TEXT PRIMARY KEY,
+        chat_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        text TEXT NOT NULL,
+        status TEXT NOT NULL,
+        queue_order INTEGER NOT NULL,
+        revision INTEGER NOT NULL,
+        operation_id TEXT,
+        execution_id TEXT,
+        attempt_of_input_id TEXT,
+        request_hash TEXT NOT NULL,
+        reason_code TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (chat_id) REFERENCES chat_chats(chat_id),
+        UNIQUE (chat_id, queue_order)
+      );`,
+      `CREATE INDEX chat_inputs_pending_idx ON chat_inputs(chat_id, status, queue_order);`,
+      `CREATE TABLE chat_records (
+        chat_id TEXT NOT NULL,
+        sequence INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        data_json TEXT NOT NULL,
+        execution_id TEXT,
+        runtime_sequence INTEGER,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (chat_id, sequence),
+        FOREIGN KEY (chat_id) REFERENCES chat_chats(chat_id)
+      );`,
+      `CREATE UNIQUE INDEX chat_records_runtime_unique
+       ON chat_records(chat_id, execution_id, runtime_sequence)
+       WHERE execution_id IS NOT NULL AND runtime_sequence IS NOT NULL;`,
+      `CREATE TABLE chat_controls (
+        operation_id TEXT PRIMARY KEY,
+        chat_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        request_hash TEXT NOT NULL,
+        status TEXT NOT NULL,
+        receipt_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (chat_id) REFERENCES chat_chats(chat_id)
+      );`,
+      `CREATE INDEX chat_controls_chat_idx ON chat_controls(chat_id, kind);`
+    ]
+  }
+];

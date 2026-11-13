@@ -1,8 +1,40 @@
-import type { Uuid } from '@workbench/runtime';
+import type { CatalogService } from '@workbench/catalog';
+import type {
+  ExecutionState,
+  ModelSelection,
+  NativeSessionRef,
+  RuntimeExecutionGateway,
+  ThinkingSelection,
+  Uuid
+} from '@workbench/runtime';
 
 export type ChatStatus = 'active' | 'archived';
 export type ChatInputKind = 'message' | 'directory_command';
-export type ChatInputStatus = 'accepted' | 'rejected' | 'duplicate';
+export type ChatInputStatus =
+  | 'pending'
+  | 'preparing'
+  | 'accepted'
+  | 'waiting'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'interrupted'
+  | 'unknown'
+  | 'withdrawn'
+  | 'rejected';
+
+export interface ChatSettingsOverrides {
+  readonly model?: ModelSelection;
+  readonly thinking?: ThinkingSelection;
+}
+
+export interface ChatSettingsUpdate {
+  readonly expectedRevision: number;
+  /** Omit to preserve, null to follow the role again. */
+  readonly model?: ModelSelection | null;
+  /** Omit to preserve, null to follow the role again. */
+  readonly thinking?: ThinkingSelection | null;
+}
 
 export interface ChatSummary {
   readonly chatId: Uuid;
@@ -10,6 +42,13 @@ export interface ChatSummary {
   readonly title: string;
   readonly directory?: string;
   readonly status: ChatStatus;
+  readonly queuePaused: boolean;
+  readonly settings: ChatSettingsOverrides;
+  readonly revision: number;
+  readonly currentInputId?: Uuid;
+  readonly currentExecutionId?: Uuid;
+  readonly currentExecutionState?: ExecutionState;
+  readonly nativeSessionRef?: NativeSessionRef;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -20,6 +59,15 @@ export interface ChatCreateRequest {
   readonly title?: string;
 }
 
+export interface ChatRenameRequest {
+  readonly expectedRevision: number;
+  readonly title: string;
+}
+
+export interface ChatArchiveRequest {
+  readonly expectedRevision: number;
+}
+
 export interface ChatInputRequest {
   /** Caller-stable idempotency id; a retry with the same id returns the original receipt. */
   readonly inputId: Uuid;
@@ -27,24 +75,128 @@ export interface ChatInputRequest {
   readonly text: string;
 }
 
+export interface ChatInputView {
+  readonly inputId: Uuid;
+  readonly chatId: Uuid;
+  readonly kind: ChatInputKind;
+  readonly text: string;
+  readonly status: ChatInputStatus;
+  readonly queueOrder: number;
+  readonly revision: number;
+  readonly operationId?: Uuid;
+  readonly executionId?: Uuid;
+  readonly attemptOfInputId?: Uuid;
+  readonly reasonCode?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
 export interface ChatInputReceipt {
   readonly inputId: Uuid;
   readonly chatId: Uuid;
-  readonly status: ChatInputStatus;
+  readonly status: 'accepted' | 'duplicate' | 'rejected';
+  readonly reasonCode?: string;
+  readonly input?: ChatInputView;
+}
+
+export interface ChatInputListOptions {
+  readonly afterOrder?: number;
+  readonly limit?: number;
+}
+
+export interface ChatEditInputRequest {
+  readonly expectedRevision: number;
+  readonly text: string;
+}
+
+export interface ChatWithdrawInputRequest {
+  readonly expectedRevision: number;
+}
+
+export interface ChatRetryInputRequest {
+  readonly inputId: Uuid;
+}
+
+export interface ChatStopRequest {
+  readonly operationId: Uuid;
+}
+
+export type ChatStopStatus = 'accepted' | 'stopped' | 'failed' | 'unknown';
+
+export interface ChatStopReceipt {
+  readonly operationId: Uuid;
+  readonly chatId: Uuid;
+  readonly status: ChatStopStatus;
   readonly reasonCode?: string;
 }
 
-/**
- * Chat public entry. W01 only fixes the composition seam; queueing, execution
- * association and event records arrive in W05.
- */
+export interface ChatResumeReceipt {
+  readonly chatId: Uuid;
+  readonly queuePaused: false;
+  readonly revision: number;
+}
+
+export interface ChatRecord {
+  readonly chatId: Uuid;
+  readonly sequence: number;
+  readonly kind: string;
+  readonly data: Readonly<Record<string, unknown>>;
+  readonly executionId?: Uuid;
+  readonly runtimeSequence?: number;
+  readonly createdAt: string;
+}
+
+export interface ChatRecordsPage {
+  readonly records: readonly ChatRecord[];
+  readonly nextSequence: number;
+  readonly hasMore: boolean;
+}
+
 export interface ChatService {
   create(request: ChatCreateRequest): Promise<ChatSummary>;
   read(chatId: Uuid): Promise<ChatSummary>;
+  list(options?: { readonly includeArchived?: boolean }): Promise<readonly ChatSummary[]>;
+  rename(chatId: Uuid, request: ChatRenameRequest): Promise<ChatSummary>;
+  archive(chatId: Uuid, request: ChatArchiveRequest): Promise<ChatSummary>;
+
   submit(chatId: Uuid, input: ChatInputRequest): Promise<ChatInputReceipt>;
+  inputs(chatId: Uuid, options?: ChatInputListOptions): Promise<readonly ChatInputView[]>;
+  readInput(chatId: Uuid, inputId: Uuid): Promise<ChatInputView>;
+  editPending(chatId: Uuid, inputId: Uuid, request: ChatEditInputRequest): Promise<ChatInputView>;
+  withdraw(chatId: Uuid, inputId: Uuid, request: ChatWithdrawInputRequest): Promise<ChatInputView>;
+  retry(chatId: Uuid, inputId: Uuid, request: ChatRetryInputRequest): Promise<ChatInputReceipt>;
+
+  stop(chatId: Uuid, request: ChatStopRequest): Promise<ChatStopReceipt>;
+  resumeQueue(chatId: Uuid): Promise<ChatResumeReceipt>;
+  updateSettings(chatId: Uuid, request: ChatSettingsUpdate): Promise<ChatSummary>;
+
+  records(chatId: Uuid, afterSequence?: number, limit?: number): Promise<ChatRecordsPage>;
+  reconcile(chatId: Uuid): Promise<ChatSummary>;
+
+  /** Called by the HTTP layer; listener receives persisted records after the call. */
+  subscribeRecords(
+    chatId: Uuid,
+    listener: (record: ChatRecord) => void,
+    onClose?: () => void
+  ): () => void;
+
+  close(): Promise<void>;
 }
 
-export type ChatModuleErrorCode = 'chat_unavailable' | 'chat_not_found' | 'invalid_request';
+export type ChatModuleErrorCode =
+  | 'chat_unavailable'
+  | 'chat_not_found'
+  | 'invalid_request'
+  | 'input_not_found'
+  | 'input_conflict'
+  | 'input_not_editable'
+  | 'revision_conflict'
+  | 'chat_busy'
+  | 'chat_archived'
+  | 'chat_not_runnable'
+  | 'operation_conflict'
+  | 'feature_unavailable'
+  | 'chat_closed';
 
 export class ChatModuleError extends Error {
   readonly code: ChatModuleErrorCode;
@@ -63,4 +215,31 @@ export interface ModuleMigration {
   readonly statements: readonly string[];
 }
 
-export const chatMigrations: readonly ModuleMigration[] = [];
+export interface ChatStatement {
+  run(...params: unknown[]): { changes: number };
+  get(...params: unknown[]): unknown;
+  all(...params: unknown[]): unknown[];
+}
+
+export interface ChatDatabase {
+  prepare(sql: string): ChatStatement;
+  exec(sql: string): void;
+  transaction<T>(fn: () => T): () => T;
+}
+
+export type ChatCatalogPort = Pick<CatalogService, 'getRole' | 'resolveExecution'>;
+export type ChatRuntimePort = Pick<
+  RuntimeExecutionGateway,
+  'start' | 'getOperation' | 'observe' | 'events' | 'interrupt' | 'reconcile'
+>;
+
+export interface ChatModuleOptions {
+  readonly service?: ChatService;
+  readonly database?: ChatDatabase;
+  readonly catalog?: ChatCatalogPort;
+  readonly runtime?: ChatRuntimePort;
+  readonly defaultWorkspaceDirectory?: string;
+  readonly pollIntervalMs?: number;
+  readonly now?: () => string;
+  readonly idFactory?: () => string;
+}
