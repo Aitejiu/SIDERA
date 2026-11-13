@@ -10,7 +10,12 @@ import {
   type SecretAuthorizer,
   type SecretStore
 } from '@workbench/catalog';
-import { createChatModule, type ChatModule, type ChatService } from '@workbench/chat';
+import {
+  createChatModule,
+  type ChatDatabase,
+  type ChatModule,
+  type ChatService
+} from '@workbench/chat';
 import {
   createRuntimeModule,
   LocalOwnerRuntimeAuthorizer,
@@ -43,6 +48,9 @@ export interface CreateWorkbenchModulesOptions {
   readonly catalogLocalCredentialSource?: LocalCredentialSource;
   readonly catalogAuthorizer?: SecretAuthorizer;
   readonly chatService?: ChatService;
+  readonly chatDatabase?: ChatDatabase;
+  readonly chatDefaultWorkspaceDirectory?: string;
+  readonly chatPollIntervalMs?: number;
 }
 
 /**
@@ -117,6 +125,18 @@ export function createWorkbenchModules(
   return {
     runtime,
     catalog,
-    chat: createChatModule({ service: options.chatService })
+    chat: createChatModule({
+      ...(options.chatService === undefined ? {} : { service: options.chatService }),
+      ...(options.chatDatabase === undefined ? {} : { database: options.chatDatabase }),
+      ...(options.chatDatabase === undefined
+        ? {}
+        : { catalog: catalog.service, runtime: runtime.executions }),
+      ...(options.chatDefaultWorkspaceDirectory === undefined
+        ? {}
+        : { defaultWorkspaceDirectory: options.chatDefaultWorkspaceDirectory }),
+      ...(options.chatPollIntervalMs === undefined
+        ? {}
+        : { pollIntervalMs: options.chatPollIntervalMs })
+    })
   };
 }

@@ -1,0 +1,349 @@
+import type { FastifyInstance, FastifyReply } from 'fastify';
+
+import {
+  ChatModuleError,
+  type ChatInputKind,
+  type ChatModule,
+  type ChatRecord,
+  type ChatSettingsUpdate
+} from '@workbench/chat';
+import type { ModelSelection, ThinkingSelection } from '@workbench/runtime';
+
+function bodyObject(body: unknown): Record<string, unknown> {
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    throw new ChatModuleError('invalid_request', 'Request body must be a JSON object.');
+  }
+  return body as Record<string, unknown>;
+}
+function string(value: unknown, field: string): string {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new ChatModuleError('invalid_request', `'${field}' must be a non-empty string.`);
+  }
+  return value;
+}
+function optionalString(value: unknown, field: string): string | undefined {
+  return value === undefined ? undefined : string(value, field);
+}
+function integer(value: unknown, field: string, fallback?: number): number | undefined {
+  if (value === undefined) return fallback;
+  if (typeof value !== 'string' || !/^[0-9]+$/.test(value)) {
+    throw new ChatModuleError('invalid_request', `'${field}' must be a non-negative integer.`);
+  }
+  return Number(value);
+}
+function revision(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+    throw new ChatModuleError('invalid_request', "'expectedRevision' must be a positive integer.");
+  }
+  return value;
+}
+function assertKeys(body: Record<string, unknown>, allowed: readonly string[]): void {
+  const set = new Set(allowed);
+  for (const key of Object.keys(body)) {
+    if (!set.has(key)) {
+      throw new ChatModuleError('invalid_request', `Request contains unknown field '${key}'.`);
+    }
+  }
+}
+function model(value: unknown): ModelSelection | null | undefined {
+  if (value === undefined || value === null) return value;
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    throw new ChatModuleError('invalid_request', "'model' must be an object or null.");
+  }
+  const raw = value as Record<string, unknown>;
+  return {
+    providerId: string(raw.providerId, 'model.providerId'),
+    modelId: string(raw.modelId, 'model.modelId'),
+    ...(raw.variant === undefined ? {} : { variant: string(raw.variant, 'model.variant') })
+  };
+}
+function thinking(value: unknown): ThinkingSelection | null | undefined {
+  if (value === undefined || value === null) return value;
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    throw new ChatModuleError('invalid_request', "'thinking' must be an object or null.");
+  }
+  return { variant: string((value as Record<string, unknown>).variant, 'thinking.variant') };
+}
+
+export function chatErrorStatus(error: ChatModuleError): number {
+  switch (error.code) {
+    case 'chat_not_found':
+    case 'input_not_found':
+      return 404;
+    case 'input_conflict':
+    case 'revision_conflict':
+    case 'operation_conflict':
+    case 'chat_busy':
+    case 'chat_archived':
+    case 'chat_not_runnable':
+    case 'input_not_editable':
+      return 409;
+    case 'feature_unavailable':
+      return 501;
+    case 'chat_unavailable':
+    case 'chat_closed':
+      return 503;
+    default:
+      return 400;
+  }
+}
+
+export function sendChatError(reply: FastifyReply, error: ChatModuleError): FastifyReply {
+  reply.code(chatErrorStatus(error));
+  return reply.send({
+    error: error.reasonCode ?? error.code,
+    message: error.message
+  });
+}
+
+function sendEvent(raw: NodeJS.WritableStream, record: ChatRecord): void {
+  raw.write(`id: ${record.sequence}\ndata: ${JSON.stringify(record)}\n\n`);
+}
+
+export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void {
+  const service = chat.service;
+
+  app.post('/api/chats', async (request, reply) => {
+    const body = bodyObject(request.body);
+    assertKeys(body, ['roleId', 'directory', 'title']);
+    const created = await service.create({
+      roleId: string(body.roleId, 'roleId'),
+      ...(body.directory === undefined
+        ? {}
+        : { directory: string(body.directory, 'directory') }),
+      ...(body.title === undefined ? {} : { title: string(body.title, 'title') })
+    });
+    reply.code(201);
+    return { data: created };
+  });
+
+  app.get('/api/chats', async (request) => {
+    const query = request.query as Record<string, unknown>;
+    return {
+      data: await service.list({ includeArchived: query.includeArchived === '1' })
+    };
+  });
+
+  app.get('/api/chats/:chatId', async (request) => ({
+    data: await service.read(string((request.params as { chatId?: string }).chatId, 'chatId'))
+  }));
+
+  app.patch('/api/chats/:chatId', async (request) => {
+    const body = bodyObject(request.body);
+    assertKeys(body, ['expectedRevision', 'title']);
+    return {
+      data: await service.rename(
+        string((request.params as { chatId?: string }).chatId, 'chatId'),
+        {
+          expectedRevision: revision(body.expectedRevision),
+          title: string(body.title, 'title')
+        }
+      )
+    };
+  });
+
+  app.post('/api/chats/:chatId/archive', async (request) => {
+    const body = bodyObject(request.body);
+    assertKeys(body, ['expectedRevision']);
+    return {
+      data: await service.archive(
+        string((request.params as { chatId?: string }).chatId, 'chatId'),
+        { expectedRevision: revision(body.expectedRevision) }
+      )
+    };
+  });
+
+  app.post('/api/chats/:chatId/inputs', async (request, reply) => {
+    const body = bodyObject(request.body);
+    assertKeys(body, ['inputId', 'kind', 'text']);
+    const kind = string(body.kind, 'kind') as ChatInputKind;
+    const receipt = await service.submit(
+      string((request.params as { chatId?: string }).chatId, 'chatId'),
+      { inputId: string(body.inputId, 'inputId'), kind, text: string(body.text, 'text') }
+    );
+    reply.code(202);
+    return { data: receipt };
+  });
+
+  app.get('/api/chats/:chatId/inputs', async (request) => {
+    const query = request.query as Record<string, unknown>;
+    return {
+      data: await service.inputs(
+        string((request.params as { chatId?: string }).chatId, 'chatId'),
+        {
+          ...(query.afterOrder === undefined
+            ? {}
+            : { afterOrder: integer(query.afterOrder, 'afterOrder')! }),
+          ...(query.limit === undefined ? {} : { limit: integer(query.limit, 'limit')! })
+        }
+      )
+    };
+  });
+
+  app.get('/api/chats/:chatId/inputs/:inputId', async (request) => ({
+    data: await service.readInput(
+      string((request.params as { chatId?: string }).chatId, 'chatId'),
+      string((request.params as { inputId?: string }).inputId, 'inputId')
+    )
+  }));
+
+  app.patch('/api/chats/:chatId/inputs/:inputId', async (request) => {
+    const body = bodyObject(request.body);
+    assertKeys(body, ['expectedRevision', 'text']);
+    return {
+      data: await service.editPending(
+        string((request.params as { chatId?: string }).chatId, 'chatId'),
+        string((request.params as { inputId?: string }).inputId, 'inputId'),
+        { expectedRevision: revision(body.expectedRevision), text: string(body.text, 'text') }
+      )
+    };
+  });
+
+  app.post('/api/chats/:chatId/inputs/:inputId/withdraw', async (request) => {
+    const body = bodyObject(request.body);
+    assertKeys(body, ['expectedRevision']);
+    return {
+      data: await service.withdraw(
+        string((request.params as { chatId?: string }).chatId, 'chatId'),
+        string((request.params as { inputId?: string }).inputId, 'inputId'),
+        { expectedRevision: revision(body.expectedRevision) }
+      )
+    };
+  });
+
+  app.post('/api/chats/:chatId/inputs/:inputId/retry', async (request, reply) => {
+    const body = bodyObject(request.body);
+    assertKeys(body, ['inputId']);
+    const receipt = await service.retry(
+      string((request.params as { chatId?: string }).chatId, 'chatId'),
+      string((request.params as { inputId?: string }).inputId, 'inputId'),
+      { inputId: string(body.inputId, 'inputId') }
+    );
+    reply.code(202);
+    return { data: receipt };
+  });
+
+  app.post('/api/chats/:chatId/stop', async (request, reply) => {
+    const body = bodyObject(request.body);
+    assertKeys(body, ['operationId']);
+    const receipt = await service.stop(
+      string((request.params as { chatId?: string }).chatId, 'chatId'),
+      { operationId: string(body.operationId, 'operationId') }
+    );
+    reply.code(202);
+    return { data: receipt };
+  });
+
+  app.post('/api/chats/:chatId/resume', async (request) => {
+    bodyObject(request.body);
+    return {
+      data: await service.resumeQueue(
+        string((request.params as { chatId?: string }).chatId, 'chatId')
+      )
+    };
+  });
+
+  app.get('/api/chats/:chatId/settings', async (request) => {
+    const summary = await service.read(
+      string((request.params as { chatId?: string }).chatId, 'chatId')
+    );
+    return { data: { settings: summary.settings, revision: summary.revision } };
+  });
+
+  app.put('/api/chats/:chatId/settings', async (request) => {
+    const body = bodyObject(request.body);
+    assertKeys(body, ['expectedRevision', 'model', 'thinking']);
+    const update: ChatSettingsUpdate = {
+      expectedRevision: revision(body.expectedRevision),
+      ...(body.model === undefined ? {} : { model: model(body.model) }),
+      ...(body.thinking === undefined ? {} : { thinking: thinking(body.thinking) })
+    };
+    return {
+      data: await service.updateSettings(
+        string((request.params as { chatId?: string }).chatId, 'chatId'),
+        update
+      )
+    };
+  });
+
+  app.get('/api/chats/:chatId/records', async (request) => {
+    const query = request.query as Record<string, unknown>;
+    return {
+      data: await service.records(
+        string((request.params as { chatId?: string }).chatId, 'chatId'),
+        integer(query.after, 'after', 0)!,
+        integer(query.limit, 'limit', 200)!
+      )
+    };
+  });
+
+  app.post('/api/chats/:chatId/reconcile', async (request) => ({
+    data: await service.reconcile(
+      string((request.params as { chatId?: string }).chatId, 'chatId')
+    )
+  }));
+
+  app.get('/api/chats/:chatId/events', async (request, reply) => {
+    const chatId = string((request.params as { chatId?: string }).chatId, 'chatId');
+    const query = request.query as Record<string, unknown>;
+    const lastEventId = request.headers['last-event-id'];
+    const after = Math.max(
+      integer(query.after, 'after', 0)!,
+      typeof lastEventId === 'string' && /^[0-9]+$/.test(lastEventId)
+        ? Number(lastEventId)
+        : 0
+    );
+    // Read once before hijacking so a missing chat still maps to normal HTTP 404.
+    await service.read(chatId);
+    reply.hijack();
+    const raw = reply.raw;
+    raw.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive'
+    });
+    let last = after;
+    let closed = false;
+    let unsubscribe: () => void = () => undefined;
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    let resolveDone: () => void = () => undefined;
+    const done = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+    const finish = (): void => {
+      if (closed) return;
+      closed = true;
+      if (heartbeat !== undefined) clearInterval(heartbeat);
+      unsubscribe();
+      try {
+        raw.end();
+      } catch {
+        // already closed
+      }
+      resolveDone();
+    };
+    const send = (record: ChatRecord): void => {
+      if (closed || record.sequence <= last) return;
+      last = record.sequence;
+      sendEvent(raw, record);
+    };
+    unsubscribe = service.subscribeRecords(chatId, send, finish);
+    request.raw.on('close', finish);
+    heartbeat = setInterval(() => {
+      if (!closed) raw.write(': keep-alive\n\n');
+    }, 15_000);
+    heartbeat.unref?.();
+    try {
+      let cursor = after;
+      for (;;) {
+        const page = await service.records(chatId, cursor, 200);
+        for (const record of page.records) send(record);
+        cursor = page.nextSequence;
+        if (!page.hasMore) break;
+      }
+    } catch {
+      finish();
+    }
+    await done;
+  });
+}

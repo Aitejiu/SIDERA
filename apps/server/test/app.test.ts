@@ -83,7 +83,7 @@ describe('workbench app', () => {
       expect.arrayContaining([
         expect.objectContaining({ id: 'runtime', status: 'available' }),
         expect.objectContaining({ id: 'catalog', status: 'available' }),
-        expect.objectContaining({ id: 'chat', status: 'not_implemented' })
+        expect.objectContaining({ id: 'chat', status: 'available' })
       ])
     );
 

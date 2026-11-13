@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 
 import fastifyStatic from '@fastify/static';
@@ -11,16 +11,18 @@ import {
   CatalogModuleError,
   catalogMigrations,
   type CatalogDatabase,
+  type CatalogService,
   type SecretAuthorizer,
   type SecretStore
 } from '@workbench/catalog';
-import { chatMigrations } from '@workbench/chat';
+import { ChatModuleError, chatMigrations, type ChatDatabase } from '@workbench/chat';
 import {
   runtimeMigrations,
   RuntimeModuleError,
   WORKBENCH_CONTRACT_VERSION,
   type RuntimeAdapter,
-  type RuntimeDatabase
+  type RuntimeDatabase,
+  type RuntimeExecutionGateway
 } from '@workbench/runtime';
 
 import { createWorkbenchModules, type WorkbenchModules } from './composition.js';
@@ -28,6 +30,7 @@ import { isLoopbackHost, isLoopbackPeer } from './config.js';
 import { catalogErrorStatus, registerCatalogRoutes, sendCatalogError } from './routes/catalog.js';
 import { registerRuntimeRoutes, runtimeErrorStatus } from './routes/runtimes.js';
 import { registerExecutionRoutes } from './routes/executions.js';
+import { registerChatRoutes, sendChatError } from './routes/chats.js';
 import { acquireServiceLock, type ServiceLock } from './storage/lock.js';
 import { openDatabase, type DatabaseHandle } from './storage/database.js';
 
@@ -40,9 +43,12 @@ export interface CreateWorkbenchAppOptions {
   readonly logger?: FastifyServerOptions['logger'];
   readonly modules?: WorkbenchModules;
   readonly runtimeAdapters?: readonly RuntimeAdapter[];
+  readonly runtimeExecutionGateway?: RuntimeExecutionGateway;
   readonly runtimeProbeVersion?: (executablePath: string) => Promise<string>;
+  readonly catalogService?: CatalogService;
   readonly catalogSecretStore?: SecretStore;
   readonly catalogAuthorizer?: SecretAuthorizer;
+  readonly chatPollIntervalMs?: number;
 }
 
 export interface HealthModuleState {
@@ -141,6 +147,16 @@ async function closeResources(
 ): Promise<void> {
   let primaryError: unknown;
 
+  // Stop chat dispatch and cancel its SSE observers; this lets app.close drain
+  // the HTTP handlers that would otherwise wait on an open event stream.
+  if (modules) {
+    try {
+      await modules.chat.close();
+    } catch (error) {
+      primaryError = error;
+    }
+  }
+
   // Stop HTTP ingress and wait for in-flight handlers before native resources.
   if (app) {
     try {
@@ -212,26 +228,41 @@ export async function createWorkbenchApp(
       options.modules ??
       createWorkbenchModules({
         runtimeAdapters: options.runtimeAdapters,
+        ...(options.runtimeExecutionGateway === undefined
+          ? {}
+          : { runtimeExecutionGateway: options.runtimeExecutionGateway }),
         runtimeDatabase: openedDatabase.db as unknown as RuntimeDatabase,
         runtimeDataRoot: path.join(options.dataDir, 'runtime'),
         ...(options.runtimeProbeVersion === undefined
           ? {}
           : { runtimeProbeVersion: options.runtimeProbeVersion }),
-        catalogDatabase: openedDatabase.db as unknown as CatalogDatabase,
+        ...(options.catalogService === undefined
+          ? { catalogDatabase: openedDatabase.db as unknown as CatalogDatabase }
+          : { catalogService: options.catalogService }),
         ...(options.catalogSecretStore === undefined
           ? {}
           : { catalogSecretStore: options.catalogSecretStore }),
         ...(options.catalogAuthorizer === undefined
           ? {}
-          : { catalogAuthorizer: options.catalogAuthorizer })
+          : { catalogAuthorizer: options.catalogAuthorizer }),
+        chatDatabase: openedDatabase.db as unknown as ChatDatabase,
+        chatDefaultWorkspaceDirectory: path.join(options.dataDir, 'chat-workspace'),
+        ...(options.chatPollIntervalMs === undefined
+          ? {}
+          : { chatPollIntervalMs: options.chatPollIntervalMs })
       });
     const openedModules = modules;
+    mkdirSync(path.join(options.dataDir, 'chat-workspace'), {
+      recursive: true,
+      mode: 0o700
+    });
 
     app = Fastify({ logger: options.logger ?? false });
     registerLocalWriteGuard(app);
     registerCatalogRoutes(app, openedModules.catalog);
     registerRuntimeRoutes(app, openedModules.runtime);
     registerExecutionRoutes(app, openedModules.runtime);
+    registerChatRoutes(app, openedModules.chat);
     const startedAt = new Date().toISOString();
     const healthModules = moduleStates(openedModules);
 
@@ -245,6 +276,9 @@ export async function createWorkbenchApp(
           error: error.reasonCode ?? 'runtime_error',
           message: error.message
         };
+      }
+      if (error instanceof ChatModuleError) {
+        return sendChatError(reply, error);
       }
       const code = (error as { code?: string }).code;
       const statusCode = (error as { statusCode?: number }).statusCode;
