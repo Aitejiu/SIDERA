@@ -26,6 +26,11 @@ import { ChatStore, type ChatInputRow, type ChatRow, toChatSummary, toInputView 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const TERMINAL: ReadonlySet<string> = new Set(['succeeded', 'failed', 'interrupted']);
 
+type StartFailureFact =
+  | { readonly kind: 'busy'; readonly attempt: number; readonly reasonCode?: string }
+  | { readonly kind: 'rejected'; readonly reasonCode: string }
+  | { readonly kind: 'unknown'; readonly reasonCode: string };
+
 function assertUuid(value: string, field: string): void {
   if (!UUID.test(value)) throw new ChatModuleError('invalid_request', `'${field}' must be a UUID.`);
 }
@@ -481,6 +486,11 @@ export class ChatServiceImpl implements ChatService {
       const receipt = await this.#interrupt(chat, control.operationId);
       if (this.#closed) return;
       this.#store.markControlInterruptSent(control.operationId);
+      if (receipt.status === 'stopped') {
+        // Runtime is terminal, but Chat must first persist the event tail. The
+        // observer converges this control after cursor reaches lastEventSequence.
+        return;
+      }
       this.#store.updateControlUnlessTerminal(control.operationId, receipt.status, { ...receipt });
       await this.#appendRecord(chat.chatId, 'stop.result', { ...receipt });
     } finally {
@@ -738,37 +748,23 @@ export class ChatServiceImpl implements ChatService {
       this.#ensureLoop();
       return;
     }
-    if (receipt.status === 'busy') {
-      const attempts = chat.busyAttempts + 1;
-      const delay = Math.min(
-        30_000,
-        this.#pollIntervalMs * 2 ** Math.min(attempts, 7)
-      );
-      this.#store.markStartBusy(
-        chat.chatId,
-        input.inputId,
-        input.operationId,
-        new Date(Date.parse(this.#now()) + delay).toISOString()
-      );
+    const fact = this.#applyStartFailure(chat, input, receipt, {
+      rejected: 'recovery_operation_unavailable',
+      unknown: 'recovery_operation_unavailable'
+    });
+    if (fact.kind === 'busy') {
       await this.#appendRecord(chat.chatId, 'input.busy', {
         inputId: input.inputId,
         operationId: input.operationId,
-        attempt: attempts,
-        reasonCode: receipt.reasonCode
+        attempt: fact.attempt,
+        reasonCode: fact.reasonCode
       });
       return;
     }
-    this.#store.markStartFailure(
-      chat.chatId,
-      input.inputId,
-      receipt.status === 'rejected' ? 'rejected' : 'unknown',
-      receipt.reasonCode ?? 'recovery_operation_unavailable',
-      receipt.executionId
-    );
     await this.#appendRecord(chat.chatId, 'runtime.unknown', {
       inputId: input.inputId,
       operationId: input.operationId,
-      reasonCode: receipt.reasonCode ?? 'recovery_operation_unavailable'
+      reasonCode: fact.reasonCode
     });
   }
 
@@ -1005,46 +1001,31 @@ export class ChatServiceImpl implements ChatService {
           await this.#ensureStopControl(control);
         }
         this.#ensureLoop();
-      } else if (receipt.status === 'busy') {
-        const attempts = chat.busyAttempts + 1;
-        const delay = Math.min(30_000, this.#pollIntervalMs * 2 ** Math.min(attempts, 7));
-        this.#store.markStartBusy(
-          chat.chatId,
-          input.inputId,
-          operationId,
-          new Date(Date.parse(this.#now()) + delay).toISOString()
-        );
-        await this.#appendRecord(chat.chatId, 'input.busy', {
-          inputId: input.inputId,
-          operationId,
-          attempt: attempts,
-          reasonCode: receipt.reasonCode
-        });
-      } else if (receipt.status === 'unknown') {
-        this.#store.markStartFailure(
-          chat.chatId,
-          input.inputId,
-          'unknown',
-          receipt.reasonCode ?? 'start_unknown',
-          receipt.executionId
-        );
-        await this.#appendRecord(chat.chatId, 'input.unknown', {
-          inputId: input.inputId,
-          operationId,
-          reasonCode: receipt.reasonCode ?? 'start_unknown'
-        });
       } else {
-        this.#store.markStartFailure(
-          chat.chatId,
-          input.inputId,
-          'rejected',
-          receipt.reasonCode ?? 'start_rejected'
-        );
-        await this.#appendRecord(chat.chatId, 'input.rejected', {
-          inputId: input.inputId,
-          operationId,
-          reasonCode: receipt.reasonCode ?? 'start_rejected'
+        const fact = this.#applyStartFailure(chat, input, receipt, {
+          rejected: 'start_rejected',
+          unknown: 'start_unknown'
         });
+        if (fact.kind === 'busy') {
+          await this.#appendRecord(chat.chatId, 'input.busy', {
+            inputId: input.inputId,
+            operationId,
+            attempt: fact.attempt,
+            reasonCode: fact.reasonCode
+          });
+        } else if (fact.kind === 'rejected') {
+          await this.#appendRecord(chat.chatId, 'input.rejected', {
+            inputId: input.inputId,
+            operationId,
+            reasonCode: fact.reasonCode
+          });
+        } else {
+          await this.#appendRecord(chat.chatId, 'input.unknown', {
+            inputId: input.inputId,
+            operationId,
+            reasonCode: fact.reasonCode
+          });
+        }
       }
     } catch (error) {
       if (this.#closed) return;
@@ -1062,6 +1043,51 @@ export class ChatServiceImpl implements ChatService {
     }
   }
 
+
+  #applyStartFailure(
+    chat: ChatRow,
+    input: ChatInputRow,
+    receipt: import('@workbench/runtime').ExecutionStartReceipt,
+    fallback: { readonly rejected: string; readonly unknown: string }
+  ): StartFailureFact {
+    if (receipt.status === 'busy') {
+      const attempt = chat.busyAttempts + 1;
+      const delay = Math.min(30_000, this.#pollIntervalMs * 2 ** Math.min(attempt, 7));
+      this.#store.markStartBusy(
+        chat.chatId,
+        input.inputId,
+        input.operationId!,
+        new Date(Date.parse(this.#now()) + delay).toISOString(),
+        { convergeStopReason: 'target_not_started' }
+      );
+      return {
+        kind: 'busy',
+        attempt,
+        ...(receipt.reasonCode === undefined ? {} : { reasonCode: receipt.reasonCode })
+      };
+    }
+    if (receipt.status === 'rejected') {
+      const reasonCode = receipt.reasonCode ?? fallback.rejected;
+      this.#store.markStartFailure(
+        chat.chatId,
+        input.inputId,
+        'rejected',
+        reasonCode,
+        receipt.executionId,
+        { convergeStopReason: 'target_not_started' }
+      );
+      return { kind: 'rejected', reasonCode };
+    }
+    const reasonCode = receipt.reasonCode ?? fallback.unknown;
+    this.#store.markStartFailure(
+      chat.chatId,
+      input.inputId,
+      'unknown',
+      reasonCode,
+      receipt.executionId
+    );
+    return { kind: 'unknown', reasonCode };
+  }
 
   async #interrupt(chat: ChatRow, operationId: string): Promise<ChatStopReceipt> {
     try {

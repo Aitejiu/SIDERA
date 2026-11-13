@@ -482,24 +482,65 @@ export class ChatStore {
     return this.getInput(inputId);
   }
 
-  markStartBusy(chatId: string, inputId: string, operationId: string, at: string): void {
+  #convergeStopForInput(
+    chatId: string,
+    inputId: string,
+    reasonCode: string,
+    now: string
+  ): void {
+    const rows = this.#db
+      .prepare(
+        `SELECT operation_id FROM chat_controls
+         WHERE chat_id = ? AND kind = 'stop' AND status = 'accepted'
+           AND target_input_id = ? AND target_execution_id IS NULL`
+      )
+      .all(chatId, inputId);
+    const update = this.#db.prepare(
+      `UPDATE chat_controls SET status = 'stopped', receipt_json = ?, updated_at = ?
+       WHERE operation_id = ? AND status = 'accepted'`
+    );
+    for (const row of rows) {
+      const operationId = string(record(row).operation_id);
+      const receipt = {
+        operationId,
+        chatId,
+        status: 'stopped',
+        reasonCode
+      };
+      update.run(JSON.stringify(receipt), now, operationId);
+    }
+  }
+
+  markStartBusy(
+    chatId: string,
+    inputId: string,
+    operationId: string,
+    at: string,
+    options: { convergeStopReason?: string } = {}
+  ): void {
     const now = this.#now();
-    this.#db
-      .prepare(
-        `UPDATE chat_inputs
-         SET status = 'pending', operation_id = ?, revision = revision + 1, updated_at = ?
-         WHERE input_id = ? AND chat_id = ?`
-      )
-      .run(operationId, now, inputId, chatId);
-    this.#db
-      .prepare(
-        `UPDATE chat_chats
-         SET current_input_id = NULL, current_execution_id = NULL,
-             current_execution_state = NULL, dispatch_after = ?,
-             busy_attempts = busy_attempts + 1, updated_at = ?
-         WHERE chat_id = ?`
-      )
-      .run(at, now, chatId);
+    this.#db.transaction(() => {
+      this.#db
+        .prepare(
+          `UPDATE chat_inputs
+           SET status = 'pending', operation_id = ?, revision = revision + 1, updated_at = ?
+           WHERE input_id = ? AND chat_id = ?`
+        )
+        .run(operationId, now, inputId, chatId);
+      this.#db
+        .prepare(
+          `UPDATE chat_chats
+           SET current_input_id = NULL, current_execution_id = NULL,
+               current_execution_state = NULL, dispatch_after = ?,
+               busy_attempts = busy_attempts + 1, resume_current_execution = 0,
+               updated_at = ?
+           WHERE chat_id = ?`
+        )
+        .run(at, now, chatId);
+      if (options.convergeStopReason !== undefined) {
+        this.#convergeStopForInput(chatId, inputId, options.convergeStopReason, now);
+      }
+    })();
   }
 
   markStartFailure(
@@ -507,40 +548,46 @@ export class ChatStore {
     inputId: string,
     status: 'rejected' | 'unknown',
     reasonCode: string,
-    executionId?: string
+    executionId?: string,
+    options: { convergeStopReason?: string } = {}
   ): void {
     const now = this.#now();
-    this.#db
-      .prepare(
-        `UPDATE chat_inputs
-         SET status = ?, reason_code = ?, execution_id = COALESCE(?, execution_id),
-             revision = revision + 1, updated_at = ?
-         WHERE input_id = ? AND chat_id = ?`
-      )
-      .run(status, reasonCode, executionId ?? null, now, inputId, chatId);
-    this.#db
-      .prepare(
-        `UPDATE chat_chats
-         SET queue_paused = 1,
-             current_input_id = CASE WHEN ? = 'rejected' THEN NULL ELSE current_input_id END,
-             current_execution_id = CASE WHEN ? = 'rejected' THEN NULL ELSE COALESCE(?, current_execution_id) END,
-             current_execution_state = CASE WHEN ? = 'unknown' AND ? IS NOT NULL
-               THEN 'unknown' ELSE NULL END,
-             resume_current_execution = CASE WHEN ? = 'rejected' THEN 0
-               ELSE resume_current_execution END,
-             updated_at = ?
-         WHERE chat_id = ?`
-      )
-      .run(
-        status,
-        status,
-        executionId ?? null,
-        status,
-        executionId ?? null,
-        status,
-        now,
-        chatId
-      );
+    this.#db.transaction(() => {
+      this.#db
+        .prepare(
+          `UPDATE chat_inputs
+           SET status = ?, reason_code = ?, execution_id = COALESCE(?, execution_id),
+               revision = revision + 1, updated_at = ?
+           WHERE input_id = ? AND chat_id = ?`
+        )
+        .run(status, reasonCode, executionId ?? null, now, inputId, chatId);
+      this.#db
+        .prepare(
+          `UPDATE chat_chats
+           SET queue_paused = 1,
+               current_input_id = CASE WHEN ? = 'rejected' THEN NULL ELSE current_input_id END,
+               current_execution_id = CASE WHEN ? = 'rejected' THEN NULL ELSE COALESCE(?, current_execution_id) END,
+               current_execution_state = CASE WHEN ? = 'unknown' AND ? IS NOT NULL
+                 THEN 'unknown' ELSE NULL END,
+               resume_current_execution = CASE WHEN ? = 'rejected' THEN 0
+                 ELSE resume_current_execution END,
+               updated_at = ?
+           WHERE chat_id = ?`
+        )
+        .run(
+          status,
+          status,
+          executionId ?? null,
+          status,
+          executionId ?? null,
+          status,
+          now,
+          chatId
+        );
+      if (options.convergeStopReason !== undefined) {
+        this.#convergeStopForInput(chatId, inputId, options.convergeStopReason, now);
+      }
+    })();
   }
 
   markPreDispatchFailure(chatId: string, inputId: string, reasonCode: string): void {
