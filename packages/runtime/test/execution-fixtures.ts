@@ -40,6 +40,8 @@ export interface ExecutionFakeHooks {
   }) => void;
   /** Lose the HTTP response after an idempotent recovery admission. */
   readonly recoveryPromptResponse?: 'throw' | 'hang';
+  /** Hold the interrupt HTTP response after its terminal was observed. */
+  readonly interruptResponse?: 'hang';
   /** Override a Session PATCH, or 'throw' for a lost transport response. */
   readonly beforeSessionPatch?: (
     session: Record<string, any>,
@@ -75,6 +77,8 @@ export interface ExecutionFake {
   readonly events: ReadonlyArray<{ readonly type: string; readonly created: number }>;
   readonly openSubscribers: number;
   readonly hangingRecoveryPrompts: number;
+  readonly hangingInterrupts: number;
+  releaseInterruptResponses(): void;
   seedMessage(sessionID: string, message: Record<string, any>): void;
   seedPermission(sessionID: string, permission: Record<string, any>): void;
   seedInbox(sessionID: string, item: Record<string, any>): void;
@@ -109,6 +113,11 @@ export function createExecutionFake(
   const lastMessageId = new Map<string, string>();
   const emittedEvents: Array<{ type: string; created: number }> = [];
   let hangingRecoveryPrompts = 0;
+  let hangingInterrupts = 0;
+  let releaseInterruptsResolve: () => void = () => undefined;
+  const interruptRelease = new Promise<void>((resolve) => {
+    releaseInterruptsResolve = resolve;
+  });
   let emitted = 0;
 
   const delegate = base.fetchImpl.bind(base);
@@ -518,6 +527,11 @@ export function createExecutionFake(
             emitTerminal(sessionID, 'interrupted');
             return true;
           })();
+      if (hooks.interruptResponse === 'hang') {
+        hangingInterrupts += 1;
+        await interruptRelease;
+        hangingInterrupts -= 1;
+      }
       return Response.json({ interrupted });
     }
 
@@ -568,6 +582,12 @@ export function createExecutionFake(
     get hangingRecoveryPrompts() {
       return hangingRecoveryPrompts;
     },
+    get hangingInterrupts() {
+      return hangingInterrupts;
+    },
+    releaseInterruptResponses() {
+      releaseInterruptsResolve();
+    },
     seedMessage(sessionID, message) {
       list(messages, sessionID).push(message);
     },
@@ -607,5 +627,8 @@ export function createExecutionNativeServer(
 ): FakeNativeServer & ExecutionFake {
   const base = createFakeNativeServer(root, spawner, hooks);
   const fake = createExecutionFake(base, spawner, hooks);
-  return Object.assign(Object.create(base) as FakeNativeServer & ExecutionFake, fake);
+  return Object.defineProperties(
+    Object.create(base) as FakeNativeServer & ExecutionFake,
+    Object.getOwnPropertyDescriptors(fake)
+  );
 }

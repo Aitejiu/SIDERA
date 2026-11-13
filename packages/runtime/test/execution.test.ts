@@ -5790,6 +5790,254 @@ describe('W04B recovery lifecycle', () => {
     });
   }
 
+  it('does not write awake for a late managed interrupt ACK after unknown receipt', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    let terminalResolve: () => void = () => undefined;
+    const terminalSeen = new Promise<void>((resolve) => {
+      terminalResolve = resolve;
+    });
+    const run = harness(root, {
+      hooks: {
+        interruptResponse: 'hang',
+        onInterrupt(context) {
+          const aggregate = `session:${context.session.id}`;
+          context.emit({
+            type: 'session.execution.interrupted',
+            created: Date.now(),
+            data: { reason: 'user' },
+            durable: {
+              aggregateID: aggregate,
+              seq: 990,
+              version: 1
+            }
+          });
+          terminalResolve();
+          return true;
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    try {
+      const first = await start(run, runtimeId, { text: 'B2 late managed ACK' });
+      const executionId = first.executionId!;
+      const sessionId = first.nativeSessionRef!.sessionId;
+      await waitFor(async () => {
+        const value = await run.runtime.executions.observe(executionId);
+        return value.state === 'succeeded' ? true : undefined;
+      });
+      const saved = run.db
+        .prepare(
+          `SELECT e.occurred_at AS occurredAt,
+                  e.durable_aggregate_id AS aggregateId,
+                  e.durable_seq AS seq
+           FROM runtime_executions x
+           JOIN runtime_execution_events e
+             ON e.execution_id = x.execution_id
+            AND e.durable_aggregate_id = x.started_durable_aggregate_id
+            AND e.durable_seq = x.started_durable_seq
+           WHERE x.execution_id = ?
+           ORDER BY e.sequence DESC LIMIT 1`
+        )
+        .get(executionId) as
+        | { occurredAt: string; aggregateId: string; seq: number }
+        | undefined;
+      expect(saved).toBeDefined();
+      const startedAt = Date.parse(saved!.occurredAt);
+      expect(Number.isFinite(startedAt)).toBe(true);
+      const prompts = run.server.prompts.length;
+      run.db.prepare(
+        `UPDATE runtime_executions
+         SET state='unknown', reason_code='runtime_closed', claim_active=1
+         WHERE execution_id=?`
+      ).run(executionId);
+      run.db.prepare(
+        `INSERT OR REPLACE INTO runtime_session_claims
+         (native_session_id, claim_id, kind, created_at)
+         VALUES (?, ?, 'execution', ?)`
+      ).run(sessionId, executionId, new Date().toISOString());
+      const session = run.server.sessions.get(sessionId)!;
+      session.time = {
+        created: 1,
+        updated: Date.now(),
+        busy: startedAt,
+        idle: startedAt - 1
+      };
+      const operation = operationId();
+      const recovery = run.runtime.executions.recoverExecution(executionId, {
+        operationId: operation,
+        intent: 'cancel'
+      });
+      await terminalSeen;
+      console.log('B2-LATE-MANAGED-AFTER-TERMINAL', JSON.stringify({ hangingInterrupts: run.server.hangingInterrupts, prompts: run.server.prompts.length, openSubscribers: run.server.openSubscribers }));
+      run.server.closeSubscribers();
+      const receipt = await recovery;
+      const rowBefore = run.db
+        .prepare(
+          `SELECT status, phase, receipt_json
+           FROM runtime_execution_recoveries WHERE recovery_operation_id = ?`
+        )
+        .get(operation) as
+        | { status: string; phase: string; receipt_json: string }
+        | undefined;
+      expect(rowBefore).toBeDefined();
+      expect(receipt.status).toBe('unknown');
+      expect(rowBefore!.status).toBe('unknown');
+      expect(rowBefore!.phase).not.toBe('awake');
+      expect(run.server.hangingInterrupts).toBe(1);
+      run.server.releaseInterruptResponses();
+      await waitFor(() => (run.server.hangingInterrupts === 0 ? true : undefined));
+      const rowAfter = run.db
+        .prepare(
+          `SELECT status, phase, receipt_json
+           FROM runtime_execution_recoveries WHERE recovery_operation_id = ?`
+        )
+        .get(operation) as
+        | { status: string; phase: string; receipt_json: string }
+        | undefined;
+      console.log(
+        'B2-LATE-MANAGED-ACK',
+        JSON.stringify({
+          receipt,
+          rowBefore,
+          rowAfter,
+          prompts: run.server.prompts.length,
+          hangingInterrupts: run.server.hangingInterrupts,
+          openSubscribers: run.server.openSubscribers
+        })
+      );
+      expect(rowAfter).toEqual(rowBefore);
+      expect(run.server.prompts).toHaveLength(prompts);
+      expect(run.server.hangingInterrupts).toBe(0);
+      expect(run.server.openSubscribers).toBe(0);
+      expect(
+        run.db
+          .prepare('SELECT claim_active FROM runtime_executions WHERE execution_id = ?')
+          .get(executionId)
+      ).toMatchObject({ claim_active: 1 });
+    } finally {
+      run.server.releaseInterruptResponses();
+      await run.runtime.close();
+    }
+  });
+
+  it('keeps a window-value recovery unknown when the stream ends before final commit', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    let interrupts = 0;
+    const firstRun = harness(root, {
+      hooks: {
+        beforePrompt() {
+          return 'throw';
+        },
+        onInterrupt(context) {
+          interrupts += 1;
+          const aggregate = `session:${context.session.id}`;
+          context.emit({
+            type: 'session.execution.interrupted',
+            created: 100,
+            data: { reason: 'user' },
+            durable: { aggregateID: aggregate, seq: 992, version: 1 }
+          });
+          return true;
+        },
+        onRecoveryWake(context) {
+          const aggregate = `session:${context.session.id}`;
+          context.emit({
+            type: 'session.execution.started',
+            created: 100,
+            data: {},
+            durable: { aggregateID: aggregate, seq: 991, version: 1 }
+          });
+        }
+      }
+    });
+    const runtimeId = await registered(firstRun);
+    const first = await start(firstRun, runtimeId, { text: 'B2 late window end' });
+    const executionId = first.executionId!;
+    await firstRun.runtime.close();
+    let messageLists = 0;
+    const baseFetch = firstRun.server.fetchImpl;
+    const fetchImpl = async (input: string | URL, init: RequestInit = {}) => {
+      const url = new URL(String(input));
+      const parts = url.pathname.split('/').filter(Boolean);
+      const method = (init.method ?? 'GET').toUpperCase();
+      if (
+        method === 'GET' &&
+        parts.length === 4 &&
+        parts[0] === 'api' &&
+        parts[1] === 'session' &&
+        parts[3] === 'message'
+      ) {
+        messageLists += 1;
+        if (messageLists === 2) {
+          const response = await baseFetch(input, init);
+          const text = await response.text();
+          const transform = new TransformStream<Uint8Array, Uint8Array>({
+            flush() {
+              // Let the window response value win its race, then end the stream
+              // before the gateway reaches the final candidate classification.
+              let end = (): void => {
+                firstRun.server.errorSubscribers(new Error('late pump error'));
+              };
+              for (let index = 0; index < 4; index += 1) {
+                const next = end;
+                end = () => queueMicrotask(next);
+              }
+              end();
+            }
+          });
+          const writer = transform.writable.getWriter();
+          void writer.write(new TextEncoder().encode(text));
+          void writer.close();
+          return new Response(transform.readable, {
+            status: response.status,
+            headers: response.headers
+          });
+        }
+      }
+      return baseFetch(input, init);
+    };
+    const second = secondRuntime(firstRun, root, {
+      recoveryTimeoutMs: 500,
+      fetchImpl
+    });
+    try {
+      await second.nativeSessions.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: root,
+        settings: settings()
+      });
+      const receipt = await second.executions.recoverExecution(executionId, {
+        operationId: operationId(),
+        intent: 'cancel'
+      });
+      console.log(
+        'B2-WINDOW-LATE-END',
+        JSON.stringify({
+          receipt,
+          interrupts,
+          messageLists,
+          claimActive: firstRun.db
+            .prepare('SELECT claim_active FROM runtime_executions WHERE execution_id = ?')
+            .get(executionId),
+          openSubscribers: firstRun.server.openSubscribers
+        })
+      );
+      expect(receipt.status).toBe('unknown');
+      expect(receipt.reasonCode).toBe('recovery_stream_failed');
+      expect(
+        firstRun.db
+          .prepare('SELECT claim_active FROM runtime_executions WHERE execution_id = ?')
+          .get(executionId)
+      ).toMatchObject({ claim_active: 1 });
+      expect(firstRun.server.openSubscribers).toBe(0);
+    } finally {
+      await second.close();
+    }
+  });
+
   it('ends promptly when the stream reaches EOF before any terminal', async () => {
     const root = temporaryDirectory();
     temporaryDirectories.push(root);

@@ -1671,17 +1671,19 @@ export class RuntimeExecutionService {
     const pumpEnd = new Promise<PumpEnd>((resolve) => {
       pumpEndResolve = resolve;
     });
-    let pumpEnded = false;
+    let pumpEndResult: PumpEnd | undefined;
     let pumpStopped = false;
     const endPump = (end: PumpEnd): void => {
-      if (pumpEnded) return;
-      pumpEnded = true;
+      if (pumpEndResult !== undefined) return;
+      pumpEndResult = end;
       pumpEndResolve?.(end);
       pumpEndResolve = undefined;
     };
     const stillOwned = (): boolean =>
       !this.#closing &&
       this.#ownsActiveRecovery(execution.executionId, recovery.recoveryOperationId);
+    const live = (): boolean =>
+      !cleanupStarted && !controller.signal.aborted && stillOwned();
     const unknown = (reasonCode: string): RecoveryOutcome => ({
       kind: 'unknown',
       reasonCode
@@ -1873,12 +1875,15 @@ export class RuntimeExecutionService {
       }
 
       const wakeTask = (async (): Promise<
-        { readonly kind: 'value' } | { readonly kind: 'error'; readonly error: unknown }
+        | { readonly kind: 'value' }
+        | { readonly kind: 'stale' }
+        | { readonly kind: 'error'; readonly error: unknown }
       > => {
         try {
           if (port.originalProcessAvailable) {
             interrupted = true;
             const result = await port.interrupt({ resume: false });
+            if (!live()) return { kind: 'stale' };
             interruptAcknowledged = result.interrupted;
             this.#store.setRecoveryPhase(
               recovery.recoveryOperationId,
@@ -1895,6 +1900,7 @@ export class RuntimeExecutionService {
             resume: true,
             signal: controller.signal
           });
+          if (!live()) return { kind: 'stale' };
           wakeAck = ack;
           this.#store.setRecoveryPhase(
             recovery.recoveryOperationId,
@@ -1925,6 +1931,9 @@ export class RuntimeExecutionService {
       const wakeOutcome = await awaitTask(wakeTask);
       if (wakeOutcome.kind === 'lifecycle') return lifecycleFailure();
       if (wakeOutcome.kind === 'pump') return streamFailure(wakeOutcome.end);
+      if (wakeOutcome.kind === 'value' && wakeOutcome.value.kind === 'stale') {
+        return lifecycleFailure();
+      }
       if (!stillOwned()) {
         return unknown(this.#closing ? 'runtime_closed' : 'recovery_ownership_changed');
       }
@@ -2020,6 +2029,9 @@ export class RuntimeExecutionService {
       }
       if (terminal !== candidate || epochAt !== candidateEpoch) {
         return unknown('recovery_epoch_changed');
+      }
+      if (pumpEndResult !== undefined) {
+        return streamFailure(pumpEndResult);
       }
       const recoveryRoute = this.#classifyWindowRoutes(execution, recoveryAssistants);
       if (recoveryRoute.status === 'mismatch' && recoveryRoute.mismatch !== undefined) {
