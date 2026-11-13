@@ -45,9 +45,14 @@ class FakeGateway implements RuntimeExecutionGateway {
   readonly waitingStates = new Map<string, ExecutionState>();
   readonly nativeRefs = new Map<string, NativeSessionRef>();
   readonly operationReceipts = new Map<string, ExecutionStartReceipt>();
+  readonly getOperationCalls: string[] = [];
   readonly eventLog = new Map<string, ExecutionEventPage['events']>();
   holdStart: Promise<void> | undefined;
   releaseStart: (() => void) | undefined;
+  holdInterrupts = false;
+  releaseInterruptGate: (() => void) | undefined;
+  interruptGate: Promise<void> | undefined;
+  readonly lastSequenceOverride = new Map<string, number>();
   #next = 0;
 
   holdNextStart(): void {
@@ -60,6 +65,20 @@ class FakeGateway implements RuntimeExecutionGateway {
     this.releaseStart?.();
     this.releaseStart = undefined;
     this.holdStart = undefined;
+  }
+
+  holdNextInterrupt(): void {
+    this.holdInterrupts = true;
+    this.interruptGate = new Promise<void>((resolve) => {
+      this.releaseInterruptGate = resolve;
+    });
+  }
+
+  releaseNextInterrupt(): void {
+    this.releaseInterruptGate?.();
+    this.releaseInterruptGate = undefined;
+    this.holdInterrupts = false;
+    this.interruptGate = undefined;
   }
 
   async start(request: RuntimeExecutionRequest): Promise<ExecutionStartReceipt> {
@@ -108,6 +127,7 @@ class FakeGateway implements RuntimeExecutionGateway {
   }
 
   async getOperation(operationId: Uuid): Promise<ExecutionStartReceipt> {
+    this.getOperationCalls.push(operationId);
     return (
       this.operationReceipts.get(operationId) ?? {
         contractVersion: WORKBENCH_CONTRACT_VERSION,
@@ -132,7 +152,8 @@ class FakeGateway implements RuntimeExecutionGateway {
           runtimeId: RUNTIME_ID,
           sessionId: `ses_chat_${this.#next}`
         },
-      lastEventSequence: this.eventLog.get(executionId)?.length ?? 0,
+      lastEventSequence:
+        this.lastSequenceOverride.get(executionId) ?? this.eventLog.get(executionId)?.length ?? 0,
       ...(state === 'failed' ? { reasonCode: 'fake_failed' } : {})
     };
   }
@@ -149,6 +170,7 @@ class FakeGateway implements RuntimeExecutionGateway {
 
   async interrupt(executionId: Uuid, operationId: Uuid): Promise<StopReceipt> {
     this.interrupts.push({ executionId, operationId });
+    if (this.holdInterrupts && this.interruptGate) await this.interruptGate;
     this.states.set(executionId, 'interrupted');
     return { operationId, status: 'accepted' };
   }
@@ -688,6 +710,7 @@ describe('W05 chat HTTP API', () => {
     const blocked = await inject(workbench, 'GET', `/api/chats/${chat.chatId}`);
     expect(blocked.json().data.queuePaused).toBe(true);
     expect(blocked.json().data.currentInputId).toBeUndefined();
+    expect(blocked.json().data.currentExecutionState).toBeUndefined();
 
     catalogRunnable = true;
     const retryId = '20202020-2020-4202-8202-202020202020';
@@ -776,6 +799,264 @@ describe('W05 chat HTTP API', () => {
     expect(gateway.interrupts).toHaveLength(2);
   });
 
+  it('preserves an explicit resume while the stop terminal is still pending', async () => {
+    const gateway = new FakeGateway();
+    gateway.holdNextInterrupt();
+    const workbench = await app(gateway);
+    const chat = (
+      await inject(workbench, 'POST', '/api/chats', { roleId: ROLE_ID, title: 'Resume during stop' })
+    ).json().data;
+    await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+      inputId: '34343434-3434-4343-8343-343434343434',
+      kind: 'message',
+      text: 'stop then resume'
+    });
+    await waitFor(async () => (gateway.starts.length === 1 ? true : undefined));
+    const stop = inject(workbench, 'POST', `/api/chats/${chat.chatId}/stop`, {
+      operationId: '35353535-3535-4353-8353-353535353535'
+    });
+    await waitFor(async () => (gateway.interrupts.length === 1 ? true : undefined));
+    await inject(workbench, 'POST', `/api/chats/${chat.chatId}/resume`, {});
+    gateway.releaseNextInterrupt();
+    await stop;
+    await waitFor(async () => {
+      const response = await inject(workbench, 'GET', `/api/chats/${chat.chatId}`);
+      return response.json().data.currentInputId === undefined ? true : undefined;
+    });
+    const after = await inject(workbench, 'GET', `/api/chats/${chat.chatId}`);
+    expect(after.json().data.queuePaused).toBe(false);
+    await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+      inputId: '36363636-3636-4363-8363-363636363636',
+      kind: 'message',
+      text: 'after explicit resume'
+    });
+    await waitFor(async () => (gateway.starts.length === 2 ? true : undefined));
+    expect(gateway.starts[1]!.input.text).toBe('after explicit resume');
+  });
+
+  it('does not release a terminal claim until the tail event sequence is drained', async () => {
+    const gateway = new FakeGateway();
+    const workbench = await app(gateway);
+    const chat = (
+      await inject(workbench, 'POST', '/api/chats', { roleId: ROLE_ID, title: 'Drain tail' })
+    ).json().data;
+    await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+      inputId: '37373737-3737-4373-8373-373737373737',
+      kind: 'message',
+      text: 'tail wait'
+    });
+    await waitFor(async () => (gateway.starts.length === 1 ? true : undefined));
+    const executionId = '00000000-0000-4000-8000-000000000001';
+    gateway.eventLog.set(executionId, [
+      {
+        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        executionId,
+        sequence: 1,
+        kind: 'reply.delta',
+        occurredAt: '2026-11-13T00:00:00.000Z',
+        data: { assistantMessageID: 'msg_tail_wait', ordinal: 0, delta: 'one' }
+      }
+    ]);
+    gateway.lastSequenceOverride.set(executionId, 2);
+    gateway.states.set(executionId, 'succeeded');
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(
+      (await inject(workbench, 'GET', `/api/chats/${chat.chatId}`)).json().data.currentInputId
+    ).toBe('37373737-3737-4373-8373-373737373737');
+    gateway.eventLog.get(executionId)!.push({
+      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      executionId,
+      sequence: 2,
+      kind: 'usage',
+      occurredAt: '2026-11-13T00:00:00.001Z',
+      data: { tokens: { input: 1, output: 1 } }
+    });
+    await waitFor(async () => {
+      const response = await inject(workbench, 'GET', `/api/chats/${chat.chatId}`);
+      return response.json().data.currentInputId === undefined ? true : undefined;
+    });
+    const records = await inject(workbench, 'GET', `/api/chats/${chat.chatId}/records?after=0&limit=100`);
+    expect(
+      records
+        .json()
+        .data.records.filter((record: { executionId?: string }) => record.executionId === executionId)
+        .map((record: { runtimeSequence: number }) => record.runtimeSequence)
+    ).toEqual([1, 2]);
+  });
+
+  it('resumes an unknown start claim on a new service instance', async () => {
+    const dataDir = temporaryDirectory();
+    const firstGateway = new FakeGateway();
+    firstGateway.outcomes.push('unknown');
+    const first = await createWorkbenchApp({
+      dataDir,
+      catalogService: fakeCatalog,
+      runtimeExecutionGateway: firstGateway,
+      chatPollIntervalMs: 10
+    });
+    const chat = (
+      await first.app.inject({
+        method: 'POST',
+        url: '/api/chats',
+        headers: { host: '127.0.0.1', 'content-type': 'application/json' },
+        payload: JSON.stringify({ roleId: ROLE_ID, title: 'Startup recovery' })
+      })
+    ).json().data;
+    const inputId = '38383838-3838-4383-8383-383838383838';
+    await first.app.inject({
+      method: 'POST',
+      url: `/api/chats/${chat.chatId}/inputs`,
+      headers: { host: '127.0.0.1', 'content-type': 'application/json' },
+      payload: JSON.stringify({ inputId, kind: 'message', text: 'unknown startup' })
+    });
+    const unknownInput = await waitFor(async () => {
+      const response = await first.app.inject({
+        method: 'GET',
+        url: `/api/chats/${chat.chatId}/inputs/${inputId}`,
+        headers: { host: '127.0.0.1' }
+      });
+      return response.json().data.status === 'unknown' ? response.json().data : undefined;
+    });
+    await first.close();
+
+    const secondGateway = new FakeGateway();
+    const executionId = '00000000-0000-4000-8000-000000000001';
+    secondGateway.states.set(executionId, 'running');
+    secondGateway.nativeRefs.set(executionId, { runtimeId: RUNTIME_ID, sessionId: 'ses_recovered' });
+    secondGateway.operationReceipts.set(unknownInput.operationId, {
+      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      operationId: unknownInput.operationId,
+      status: 'accepted',
+      executionId,
+      nativeSessionRef: { runtimeId: RUNTIME_ID, sessionId: 'ses_recovered' }
+    });
+    const second = await createWorkbenchApp({
+      dataDir,
+      catalogService: fakeCatalog,
+      runtimeExecutionGateway: secondGateway,
+      chatPollIntervalMs: 10
+    });
+    openApps.push(second);
+    await waitFor(async () => {
+      const response = await second.app.inject({
+        method: 'GET',
+        url: `/api/chats/${chat.chatId}`,
+        headers: { host: '127.0.0.1' }
+      });
+      return response.json().data.currentExecutionId === executionId ? true : undefined;
+    });
+    expect(secondGateway.starts).toHaveLength(0);
+    expect(secondGateway.getOperationCalls).toContain(unknownInput.operationId);
+  });
+
+  it('keeps concurrent submit identity single and rejects directory retry', async () => {
+    const gateway = new FakeGateway();
+    const workbench = await app(gateway);
+    const chat = (
+      await inject(workbench, 'POST', '/api/chats', { roleId: ROLE_ID, title: 'Concurrent submit' })
+    ).json().data;
+    const inputId = '39393939-3939-4393-8393-393939393939';
+    const [left, right] = await Promise.all([
+      inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+        inputId,
+        kind: 'message',
+        text: 'same input'
+      }),
+      inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+        inputId,
+        kind: 'message',
+        text: 'same input'
+      })
+    ]);
+    expect([left.statusCode, right.statusCode]).toEqual([202, 202]);
+    const statuses = [left.json().data.status, right.json().data.status].sort();
+    expect(statuses).toEqual(['accepted', 'duplicate']);
+    await waitFor(async () => (gateway.starts.length === 1 ? true : undefined));
+    expect(gateway.starts).toHaveLength(1);
+    const parallel = await Promise.all([
+      inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+        inputId: '46464646-4646-4464-8464-464646464646',
+        kind: 'message',
+        text: 'parallel one'
+      }),
+      inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+        inputId: '47474747-4747-4474-8474-474747474747',
+        kind: 'message',
+        text: 'parallel two'
+      })
+    ]);
+    expect(parallel.every((response) => response.statusCode === 202)).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(gateway.starts).toHaveLength(1);
+
+    const directory = await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+      inputId: '40404040-4040-4404-8404-404040404040',
+      kind: 'directory_command',
+      text: '/cd /tmp'
+    });
+    expect(directory.json().data.reasonCode).toBe('feature_unavailable');
+    const retry = await inject(
+      workbench,
+      'POST',
+      `/api/chats/${chat.chatId}/inputs/40404040-4040-4404-8404-404040404040/retry`,
+      { inputId: '41414141-4141-4414-8414-414141414141' }
+    );
+    expect(retry.statusCode).toBe(501);
+  });
+
+  it('does not let a late accepted interrupt overwrite a stopped control', async () => {
+    const gateway = new FakeGateway();
+    gateway.holdNextInterrupt();
+    const workbench = await app(gateway);
+    const chat = (
+      await inject(workbench, 'POST', '/api/chats', { roleId: ROLE_ID, title: 'Late stop ack' })
+    ).json().data;
+    await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+      inputId: '42424242-4242-4424-8424-424242424242',
+      kind: 'message',
+      text: 'late ack'
+    });
+    await waitFor(async () => (gateway.starts.length === 1 ? true : undefined));
+    const stop = inject(workbench, 'POST', `/api/chats/${chat.chatId}/stop`, {
+      operationId: '43434343-4343-4434-8434-434343434343'
+    });
+    await waitFor(async () => (gateway.interrupts.length === 1 ? true : undefined));
+    const duplicate = await inject(workbench, 'POST', `/api/chats/${chat.chatId}/stop`, {
+      operationId: '43434343-4343-4434-8434-434343434343'
+    });
+    expect(duplicate.statusCode).toBe(202);
+    expect(gateway.interrupts).toHaveLength(1);
+    gateway.states.set('00000000-0000-4000-8000-000000000001', 'interrupted');
+    await waitFor(async () => {
+      const response = await inject(workbench, 'GET', `/api/chats/${chat.chatId}`);
+      return response.json().data.currentInputId === undefined ? true : undefined;
+    });
+    gateway.releaseNextInterrupt();
+    const result = await stop;
+    expect(result.json().data.status).toBe('stopped');
+    const control = workbench.database.db
+      .prepare('SELECT status, target_execution_id FROM chat_controls WHERE operation_id = ?')
+      .get('43434343-4343-4434-8434-434343434343') as
+      | { status: string; target_execution_id: string }
+      | undefined;
+    expect(control).toMatchObject({
+      status: 'stopped',
+      target_execution_id: '00000000-0000-4000-8000-000000000001'
+    });
+    await inject(workbench, 'POST', `/api/chats/${chat.chatId}/resume`, {});
+    await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+      inputId: '44444444-4444-4444-8444-444444444444',
+      kind: 'message',
+      text: 'next after late ack'
+    });
+    await waitFor(async () => (gateway.starts.length === 2 ? true : undefined));
+    const nextStop = await inject(workbench, 'POST', `/api/chats/${chat.chatId}/stop`, {
+      operationId: '45454545-4545-4454-8454-454545454545'
+    });
+    expect(nextStop.statusCode).toBe(202);
+    expect(gateway.interrupts.length).toBeGreaterThanOrEqual(2);
+  });
+
   it('projects runtime event tails and deduplicates them on repeated reconcile', async () => {
     const gateway = new FakeGateway();
     const workbench = await app(gateway);
@@ -859,6 +1140,23 @@ describe('W05 chat HTTP API', () => {
     expect(text).toContain('id:');
     controller.abort();
     await reader.cancel().catch(() => undefined);
+
+    const resumedController = new AbortController();
+    const resumed = await fetch(`${address}/api/chats/${chat.chatId}/events`, {
+      headers: { 'last-event-id': '1' },
+      signal: resumedController.signal
+    });
+    const resumedReader = resumed.body!.getReader();
+    let resumedText = '';
+    while (!resumedText.includes('input.submitted')) {
+      const step = await resumedReader.read();
+      if (step.done) break;
+      resumedText += decoder.decode(step.value, { stream: true });
+    }
+    expect(resumedText).toContain('id: 2');
+    expect(resumedText).not.toContain('chat.created');
+    resumedController.abort();
+    await resumedReader.cancel().catch(() => undefined);
     await new Promise((resolve) => setTimeout(resolve, 20));
   });
 

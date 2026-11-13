@@ -75,5 +75,15 @@ export const chatMigrations: readonly ModuleMigration[] = [
   {
     id: '0002-chat-busy-backoff',
     statements: [`ALTER TABLE chat_chats ADD COLUMN busy_attempts INTEGER NOT NULL DEFAULT 0;`]
+  },
+  {
+    id: '0003-chat-recovery-stop-intent',
+    statements: [
+      `ALTER TABLE chat_chats ADD COLUMN resume_current_execution INTEGER NOT NULL DEFAULT 0;`,
+      `ALTER TABLE chat_inputs ADD COLUMN recovery_attempted INTEGER NOT NULL DEFAULT 0;`,
+      `ALTER TABLE chat_controls ADD COLUMN target_input_id TEXT;`,
+      `ALTER TABLE chat_controls ADD COLUMN target_execution_id TEXT;`,
+      `ALTER TABLE chat_controls ADD COLUMN interrupt_sent INTEGER NOT NULL DEFAULT 0;`
+    ]
   }
 ];

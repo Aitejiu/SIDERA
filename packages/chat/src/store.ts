@@ -24,6 +24,7 @@ export interface ChatRow {
   readonly nativeSessionRef?: { readonly runtimeId: string; readonly sessionId: string };
   readonly runtimeCursor: number;
   readonly busyAttempts: number;
+  readonly resumeCurrentExecution: boolean;
   readonly dispatchAfter?: string;
   readonly stopOperationId?: string;
   readonly createdAt: string;
@@ -43,6 +44,7 @@ export interface ChatInputRow {
   readonly attemptOfInputId?: string;
   readonly requestHash: string;
   readonly reasonCode?: string;
+  readonly recoveryAttempted: boolean;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -54,6 +56,9 @@ export interface ChatControlRow {
   readonly requestHash: string;
   readonly status: string;
   readonly receiptJson?: string;
+  readonly targetInputId?: string;
+  readonly targetExecutionId?: string;
+  readonly interruptSent: boolean;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -97,6 +102,7 @@ function chatRow(value: unknown): ChatRow {
       | undefined,
     runtimeCursor: number(row.runtime_cursor),
     busyAttempts: number(row.busy_attempts ?? 0),
+    resumeCurrentExecution: bool(row.resume_current_execution ?? 0),
     dispatchAfter: optionalString(row.dispatch_after),
     stopOperationId: optionalString(row.stop_operation_id),
     createdAt: string(row.created_at),
@@ -119,6 +125,7 @@ function inputRow(value: unknown): ChatInputRow {
     attemptOfInputId: optionalString(row.attempt_of_input_id),
     requestHash: string(row.request_hash),
     reasonCode: optionalString(row.reason_code),
+    recoveryAttempted: bool(row.recovery_attempted ?? 0),
     createdAt: string(row.created_at),
     updatedAt: string(row.updated_at)
   };
@@ -149,6 +156,9 @@ function controlRow(value: unknown): ChatControlRow {
     requestHash: string(row.request_hash),
     status: string(row.status),
     receiptJson: optionalString(row.receipt_json),
+    targetInputId: optionalString(row.target_input_id),
+    targetExecutionId: optionalString(row.target_execution_id),
+    interruptSent: bool(row.interrupt_sent ?? 0),
     createdAt: string(row.created_at),
     updatedAt: string(row.updated_at)
   };
@@ -422,7 +432,8 @@ export class ChatStore {
       const updated = this.#db
         .prepare(
           `UPDATE chat_inputs
-           SET status = 'preparing', operation_id = ?, revision = revision + 1, updated_at = ?
+           SET status = 'preparing', operation_id = ?, recovery_attempted = 0,
+               revision = revision + 1, updated_at = ?
            WHERE input_id = ? AND status = 'pending'`
         )
         .run(operationId, now, input.inputId);
@@ -458,7 +469,8 @@ export class ChatStore {
         `UPDATE chat_chats
          SET current_execution_id = ?, current_execution_state = 'preparing',
              native_session_ref_json = COALESCE(?, native_session_ref_json),
-             runtime_cursor = 0, dispatch_after = NULL, busy_attempts = 0, updated_at = ?
+             runtime_cursor = 0, dispatch_after = NULL, busy_attempts = 0,
+             resume_current_execution = 0, updated_at = ?
          WHERE chat_id = ?`
       )
       .run(
@@ -512,10 +524,12 @@ export class ChatStore {
          SET queue_paused = 1,
              current_input_id = CASE WHEN ? = 'rejected' THEN NULL ELSE current_input_id END,
              current_execution_id = CASE WHEN ? = 'rejected' THEN NULL ELSE COALESCE(?, current_execution_id) END,
-             current_execution_state = ?, updated_at = ?
+             current_execution_state = CASE WHEN ? = 'unknown' AND ? IS NOT NULL
+               THEN 'unknown' ELSE NULL END,
+             updated_at = ?
          WHERE chat_id = ?`
       )
-      .run(status, status, executionId ?? null, status, now, chatId);
+      .run(status, status, executionId ?? null, status, executionId ?? null, now, chatId);
   }
 
   markPreDispatchFailure(chatId: string, inputId: string, reasonCode: string): void {
@@ -531,7 +545,7 @@ export class ChatStore {
       .prepare(
         `UPDATE chat_chats
          SET queue_paused = 1, current_input_id = NULL, current_execution_id = NULL,
-             current_execution_state = 'rejected', updated_at = ?
+             current_execution_state = NULL, updated_at = ?
          WHERE chat_id = ?`
       )
       .run(now, chatId);
@@ -599,7 +613,8 @@ export class ChatStore {
                  AND EXISTS (
                    SELECT 1 FROM chat_inputs i
                    WHERE i.chat_id = c.chat_id AND i.input_id = c.current_input_id
-                     AND i.status IN ('preparing', 'accepted')
+                     AND (i.status IN ('preparing', 'accepted')
+                          OR (i.status = 'unknown' AND i.recovery_attempted = 0))
                  ))
              OR (c.current_execution_id IS NULL AND c.queue_paused = 0
                  AND EXISTS (
@@ -759,13 +774,16 @@ export class ChatStore {
     requestHash: string;
     status: string;
     receipt?: Readonly<Record<string, unknown>>;
+    targetInputId?: string;
+    targetExecutionId?: string;
   }): boolean {
     const now = this.#now();
     const result = this.#db
       .prepare(
         `INSERT OR IGNORE INTO chat_controls
-         (operation_id, chat_id, kind, request_hash, status, receipt_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+         (operation_id, chat_id, kind, request_hash, status, receipt_json,
+          target_input_id, target_execution_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         input.operationId,
@@ -774,10 +792,89 @@ export class ChatStore {
         input.requestHash,
         input.status,
         input.receipt === undefined ? null : JSON.stringify(input.receipt),
+        input.targetInputId ?? null,
+        input.targetExecutionId ?? null,
         now,
         now
       );
     return result.changes === 1;
+  }
+
+  beginStop(input: {
+    operationId: string;
+    chatId: string;
+    requestHash: string;
+    receipt: Readonly<Record<string, unknown>>;
+    targetInputId?: string;
+    targetExecutionId?: string;
+  }): boolean {
+    return this.#db.transaction(() => {
+      const inserted = this.insertControlIfAbsent({
+        operationId: input.operationId,
+        chatId: input.chatId,
+        kind: 'stop',
+        requestHash: input.requestHash,
+        status: 'accepted',
+        receipt: input.receipt,
+        ...(input.targetInputId === undefined ? {} : { targetInputId: input.targetInputId }),
+        ...(input.targetExecutionId === undefined
+          ? {}
+          : { targetExecutionId: input.targetExecutionId })
+      });
+      if (!inserted) return false;
+      this.#db
+        .prepare(
+          `UPDATE chat_chats
+           SET queue_paused = 1, stop_operation_id = ?, revision = revision + 1, updated_at = ?
+           WHERE chat_id = ?`
+        )
+        .run(input.operationId, this.#now(), input.chatId);
+      return true;
+    })();
+  }
+
+  resetRecoveryAttempts(): void {
+    this.#db
+      .prepare(
+        `UPDATE chat_inputs SET recovery_attempted = 0
+         WHERE status = 'unknown' AND input_id IN (
+           SELECT current_input_id FROM chat_chats WHERE current_input_id IS NOT NULL
+         )`
+      )
+      .run();
+  }
+
+  markRecoveryAttempted(inputId: string, attempted: boolean): void {
+    this.#db
+      .prepare('UPDATE chat_inputs SET recovery_attempted = ? WHERE input_id = ?')
+      .run(attempted ? 1 : 0, inputId);
+  }
+
+  setResumeCurrentExecution(chatId: string, resume: boolean): void {
+    this.#db
+      .prepare('UPDATE chat_chats SET resume_current_execution = ? WHERE chat_id = ?')
+      .run(resume ? 1 : 0, chatId);
+  }
+
+  consumeResumeCurrentExecution(chatId: string): boolean {
+    return this.#db.transaction(() => {
+      const row = this.#db
+        .prepare('SELECT resume_current_execution FROM chat_chats WHERE chat_id = ?')
+        .get(chatId);
+      const value = bool(record(row).resume_current_execution ?? 0);
+      this.#db
+        .prepare('UPDATE chat_chats SET resume_current_execution = 0 WHERE chat_id = ?')
+        .run(chatId);
+      return value;
+    })();
+  }
+
+  markControlInterruptSent(operationId: string): void {
+    this.#db
+      .prepare(
+        'UPDATE chat_controls SET interrupt_sent = 1, updated_at = ? WHERE operation_id = ?'
+      )
+      .run(this.#now(), operationId);
   }
 
   acceptedStopControls(chatId: string): ChatControlRow[] {
@@ -794,6 +891,19 @@ export class ChatStore {
     this.#db
       .prepare('UPDATE chat_chats SET busy_attempts = 0 WHERE chat_id = ?')
       .run(chatId);
+  }
+
+  updateControlUnlessTerminal(
+    operationId: string,
+    status: string,
+    receipt?: Readonly<Record<string, unknown>>
+  ): void {
+    this.#db
+      .prepare(
+        `UPDATE chat_controls SET status = ?, receipt_json = ?, updated_at = ?
+         WHERE operation_id = ? AND status NOT IN ('stopped','failed')`
+      )
+      .run(status, receipt === undefined ? null : JSON.stringify(receipt), this.#now(), operationId);
   }
 
   updateControl(

@@ -94,6 +94,7 @@ export class ChatServiceImpl implements ChatService {
   readonly #closeListeners = new Set<() => void>();
   readonly #tasks = new Set<Promise<unknown>>();
   readonly #advancing = new Set<string>();
+  readonly #interrupting = new Set<string>();
   #timer: ReturnType<typeof setTimeout> | undefined;
   #closed = false;
   #closePromise: Promise<void> | undefined;
@@ -106,6 +107,7 @@ export class ChatServiceImpl implements ChatService {
     this.#pollIntervalMs = Math.max(20, options.pollIntervalMs ?? 250);
     this.#now = options.now ?? (() => new Date().toISOString());
     this.#idFactory = options.idFactory ?? randomUUID;
+    this.#store.resetRecoveryAttempts();
     queueMicrotask(() => {
       if (!this.#closed && this.#store.activeChatIds().length > 0) this.#ensureLoop();
     });
@@ -132,6 +134,7 @@ export class ChatServiceImpl implements ChatService {
       revision: row.revision,
       ...(directory === undefined ? {} : { directory })
     });
+    if (this.#closed) return toChatSummary(row);
     return toChatSummary(this.#store.getChat(chatId)!);
   }
 
@@ -314,6 +317,13 @@ export class ChatServiceImpl implements ChatService {
     if (!['failed', 'rejected'].includes(original.status)) {
       throw new ChatModuleError('input_conflict', 'Only a definitively failed input can be retried.', 'input_not_retryable');
     }
+    if (original.kind === 'directory_command') {
+      throw new ChatModuleError(
+        'feature_unavailable',
+        'Directory commands are not available before W11.',
+        'feature_unavailable'
+      );
+    }
     assertUuid(request.inputId, 'inputId');
     if (this.#store.getInput(request.inputId)) {
       throw new ChatModuleError('input_conflict', 'The retry input id was already used.', 'input_conflict');
@@ -347,7 +357,10 @@ export class ChatServiceImpl implements ChatService {
       if (existing.chatId !== chatId || existing.kind !== 'stop') {
         throw new ChatModuleError('operation_conflict', 'The stop operation id was already used.', 'operation_conflict');
       }
-      return this.#stopReceipt(existing);
+      this.#store.setQueuePaused(chatId, true, request.operationId);
+      await this.#ensureStopControl(existing);
+      const current = this.#store.getChat(chatId);
+      return current ? this.#stopReceipt(this.#store.getControl(request.operationId)!) : this.#stopReceipt(existing);
     }
     if (this.#store.findControl(chatId, 'stop', 'accepted')) {
       throw new ChatModuleError('operation_conflict', 'A stop is already being processed.', 'operation_conflict');
@@ -358,43 +371,66 @@ export class ChatServiceImpl implements ChatService {
       status: 'accepted',
       reasonCode: 'stop_requested'
     };
-    if (
-      !this.#store.insertControlIfAbsent({
-        operationId: request.operationId,
-        chatId,
-        kind: 'stop',
-        requestHash: 'stop',
-        status: 'accepted',
-        receipt: { ...initial }
-      })
-    ) {
+    const began = this.#store.beginStop({
+      operationId: request.operationId,
+      chatId,
+      requestHash: 'stop',
+      receipt: { ...initial },
+      ...(chat.currentInputId === undefined ? {} : { targetInputId: chat.currentInputId }),
+      ...(chat.currentExecutionId === undefined
+        ? {}
+        : { targetExecutionId: chat.currentExecutionId })
+    });
+    if (!began) {
       const raced = this.#store.getControl(request.operationId);
-      if (raced) return this.#stopReceipt(raced);
+      if (raced) {
+        await this.#ensureStopControl(raced);
+        return this.#stopReceipt(this.#store.getControl(request.operationId) ?? raced);
+      }
       throw new ChatModuleError('operation_conflict', 'The stop operation could not be persisted.', 'operation_conflict');
     }
-    const paused = this.#store.setQueuePaused(chatId, true, request.operationId);
-    if (!paused) throw new ChatModuleError('chat_not_found', 'The chat was not found.');
+    const control = this.#store.getControl(request.operationId)!;
     await this.#appendRecord(chatId, 'queue.paused', {
       operationId: request.operationId,
       reasonCode: 'user_stop'
     });
-    const current = this.#store.getChat(chatId)!;
-    if (current.currentExecutionId !== undefined) {
-      const receipt = await this.#interrupt(current, request.operationId);
-      if (!this.#closed) {
-        this.#store.updateControl(request.operationId, receipt.status, { ...receipt });
-        await this.#appendRecord(chatId, 'stop.result', { ...receipt });
+    if (this.#closed) return this.#stopReceipt(control);
+    await this.#ensureStopControl(control);
+    const finalControl = this.#store.getControl(request.operationId)!;
+    return this.#stopReceipt(finalControl);
+  }
+
+  async #ensureStopControl(control: import('./store.js').ChatControlRow): Promise<void> {
+    if (control.status !== 'accepted') return;
+    const chat = this.#store.getChat(control.chatId);
+    if (!chat) return;
+    if (
+      control.targetExecutionId !== undefined &&
+      chat.currentExecutionId === control.targetExecutionId &&
+      !control.interruptSent
+    ) {
+      if (this.#interrupting.has(control.operationId)) return;
+      this.#interrupting.add(control.operationId);
+      try {
+        const receipt = await this.#interrupt(chat, control.operationId);
+        if (this.#closed) return;
+        this.#store.markControlInterruptSent(control.operationId);
+        this.#store.updateControlUnlessTerminal(control.operationId, receipt.status, { ...receipt });
+        await this.#appendRecord(chat.chatId, 'stop.result', { ...receipt });
+      } finally {
+        this.#interrupting.delete(control.operationId);
       }
-      return receipt;
+      return;
     }
-    const receipt: ChatStopReceipt = {
-      operationId: request.operationId,
-      chatId,
-      status: current.currentInputId === undefined ? 'stopped' : 'accepted',
-      reasonCode: current.currentInputId === undefined ? 'queue_paused' : 'stop_pending_dispatch'
-    };
-    this.#store.updateControl(request.operationId, receipt.status, { ...receipt });
-    return receipt;
+    if (control.targetExecutionId === undefined && chat.currentExecutionId === undefined) {
+      const receipt: ChatStopReceipt = {
+        operationId: control.operationId,
+        chatId: control.chatId,
+        status: chat.currentInputId === undefined ? 'stopped' : 'accepted',
+        reasonCode: chat.currentInputId === undefined ? 'queue_paused' : 'stop_pending_dispatch'
+      };
+      this.#store.updateControlUnlessTerminal(control.operationId, receipt.status, { ...receipt });
+    }
   }
 
   async resumeQueue(chatId: string): Promise<{ chatId: string; queuePaused: false; revision: number }> {
@@ -405,9 +441,11 @@ export class ChatServiceImpl implements ChatService {
     }
     const row = this.#store.setQueuePaused(chatId, false);
     if (!row) throw new ChatModuleError('chat_not_found', 'The chat was not found.');
+    if (chat.currentExecutionId !== undefined) this.#store.setResumeCurrentExecution(chatId, true);
     this.#store.clearStopOperation(chatId);
     this.#store.resetBusyAttempts(chatId);
     await this.#appendRecord(chatId, 'queue.resumed', { revision: row.revision });
+    if (this.#closed) return { chatId, queuePaused: false, revision: row.revision };
     this.#kick(chatId);
     return { chatId, queuePaused: false, revision: this.#store.getChat(chatId)!.revision };
   }
@@ -549,15 +587,30 @@ export class ChatServiceImpl implements ChatService {
       if (!chat || chat.status === 'archived') return;
       if (chat.currentExecutionId !== undefined) {
         await this.#observe(chat);
+        if (this.#closed) return;
+        for (const control of this.#store.acceptedStopControls(chatId)) {
+          await this.#ensureStopControl(control);
+          if (this.#closed) return;
+        }
         return;
       }
       if (chat.currentInputId !== undefined) {
         await this.#recoverStart(chat);
+        if (this.#closed) return;
+        for (const control of this.#store.acceptedStopControls(chatId)) {
+          await this.#ensureStopControl(control);
+          if (this.#closed) return;
+        }
         return;
       }
-      if (chat.queuePaused) return;
-      if (chat.dispatchAfter !== undefined && chat.dispatchAfter > this.#now()) return;
-      await this.#dispatch(chat);
+      for (const control of this.#store.acceptedStopControls(chatId)) {
+        await this.#ensureStopControl(control);
+        if (this.#closed) return;
+      }
+      const refreshed = this.#store.getChat(chatId);
+      if (!refreshed || refreshed.status === 'archived' || refreshed.queuePaused) return;
+      if (refreshed.dispatchAfter !== undefined && refreshed.dispatchAfter > this.#now()) return;
+      await this.#dispatch(refreshed);
     } finally {
       this.#advancing.delete(chatId);
     }
@@ -583,6 +636,7 @@ export class ChatServiceImpl implements ChatService {
       });
       return;
     }
+    this.#store.markRecoveryAttempted(input.inputId, true);
     let receipt: import('@workbench/runtime').ExecutionStartReceipt;
     try {
       receipt = await this.#runtime.getOperation(input.operationId);
@@ -609,6 +663,7 @@ export class ChatServiceImpl implements ChatService {
         operationId: input.operationId,
         executionId: receipt.executionId
       });
+      if (this.#closed) return;
       const current = this.#store.getChat(chat.chatId)!;
       if (current.queuePaused && current.stopOperationId !== undefined) {
         await this.#applyHeldStop(current, current.stopOperationId);
@@ -666,6 +721,7 @@ export class ChatServiceImpl implements ChatService {
           runtimeSequence: event.sequence,
           dedupe: true
         });
+        if (this.#closed) return current;
         current = Math.max(current, event.sequence);
       }
       if (current !== chat.runtimeCursor) {
@@ -699,8 +755,19 @@ export class ChatServiceImpl implements ChatService {
         if (this.#closed) return;
       }
       this.#store.setCurrentExecutionState(chat.chatId, snapshot.state);
+      if (
+        (snapshot.state === 'succeeded' ||
+          snapshot.state === 'failed' ||
+          snapshot.state === 'interrupted') &&
+        cursor < snapshot.lastEventSequence
+      ) {
+        return;
+      }
       if (snapshot.state === 'succeeded' || snapshot.state === 'failed' || snapshot.state === 'interrupted') {
-        if (snapshot.state !== 'succeeded') this.#store.setQueuePaused(chat.chatId, true);
+        const resumed = this.#store.consumeResumeCurrentExecution(chat.chatId);
+        if (snapshot.state === 'failed' || (snapshot.state === 'interrupted' && !resumed)) {
+          this.#store.setQueuePaused(chat.chatId, true);
+        }
         for (const control of this.#store.acceptedStopControls(chat.chatId)) {
           const receipt: ChatStopReceipt = {
             operationId: control.operationId,
@@ -726,6 +793,7 @@ export class ChatServiceImpl implements ChatService {
             state: snapshot.state,
             reasonCode: snapshot.reasonCode
           });
+          if (this.#closed) return;
         }
         const current = this.#store.getChat(chat.chatId);
         if (current && snapshot.state === 'succeeded' && !current.queuePaused) {
@@ -781,6 +849,15 @@ export class ChatServiceImpl implements ChatService {
     const operationId = this.#idFactory();
     const input = this.#store.claimHead(chat.chatId, operationId);
     if (!input) return;
+    if (input.kind === 'directory_command') {
+      this.#store.markPreDispatchFailure(chat.chatId, input.inputId, 'feature_unavailable');
+      await this.#appendRecord(chat.chatId, 'input.rejected', {
+        inputId: input.inputId,
+        operationId,
+        reasonCode: 'feature_unavailable'
+      });
+      return;
+    }
 
     let assignment: import('@workbench/catalog').ResolvedExecutionAssignment;
     try {
@@ -841,6 +918,7 @@ export class ChatServiceImpl implements ChatService {
           operationId,
           executionId: receipt.executionId
         });
+        if (this.#closed) return;
         const current = this.#store.getChat(chat.chatId)!;
         if (current.queuePaused && current.stopOperationId !== undefined) {
           await this.#applyHeldStop(current, current.stopOperationId);
@@ -910,7 +988,7 @@ export class ChatServiceImpl implements ChatService {
     const receipt = await this.#interrupt(chat, operationId);
     if (this.#closed) return;
     if (existing) {
-      this.#store.updateControl(operationId, receipt.status, { ...receipt });
+      this.#store.updateControlUnlessTerminal(operationId, receipt.status, { ...receipt });
     } else {
       this.#store.insertControl({
         operationId,
