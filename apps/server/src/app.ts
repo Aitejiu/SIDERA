@@ -162,7 +162,7 @@ async function closeResources(
     try {
       await app.close();
     } catch (error) {
-      primaryError = error;
+      primaryError ??= error;
     }
   }
 

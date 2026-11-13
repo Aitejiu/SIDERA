@@ -71,5 +71,9 @@ export const chatMigrations: readonly ModuleMigration[] = [
       );`,
       `CREATE INDEX chat_controls_chat_idx ON chat_controls(chat_id, kind);`
     ]
+  },
+  {
+    id: '0002-chat-busy-backoff',
+    statements: [`ALTER TABLE chat_chats ADD COLUMN busy_attempts INTEGER NOT NULL DEFAULT 0;`]
   }
 ];

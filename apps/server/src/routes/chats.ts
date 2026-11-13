@@ -51,6 +51,7 @@ function model(value: unknown): ModelSelection | null | undefined {
     throw new ChatModuleError('invalid_request', "'model' must be an object or null.");
   }
   const raw = value as Record<string, unknown>;
+  assertKeys(raw, ['providerId', 'modelId', 'variant']);
   return {
     providerId: string(raw.providerId, 'model.providerId'),
     modelId: string(raw.modelId, 'model.modelId'),
@@ -62,7 +63,9 @@ function thinking(value: unknown): ThinkingSelection | null | undefined {
   if (typeof value !== 'object' || Array.isArray(value)) {
     throw new ChatModuleError('invalid_request', "'thinking' must be an object or null.");
   }
-  return { variant: string((value as Record<string, unknown>).variant, 'thinking.variant') };
+  const raw = value as Record<string, unknown>;
+  assertKeys(raw, ['variant']);
+  return { variant: string(raw.variant, 'thinking.variant') };
 }
 
 export function chatErrorStatus(error: ChatModuleError): number {
@@ -235,7 +238,8 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
   });
 
   app.post('/api/chats/:chatId/resume', async (request) => {
-    bodyObject(request.body);
+    const body = bodyObject(request.body);
+    assertKeys(body, []);
     return {
       data: await service.resumeQueue(
         string((request.params as { chatId?: string }).chatId, 'chatId')
@@ -277,11 +281,17 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
     };
   });
 
-  app.post('/api/chats/:chatId/reconcile', async (request) => ({
-    data: await service.reconcile(
-      string((request.params as { chatId?: string }).chatId, 'chatId')
-    )
-  }));
+  app.post('/api/chats/:chatId/reconcile', async (request) => {
+    if (request.body !== undefined) {
+      const body = bodyObject(request.body);
+      assertKeys(body, []);
+    }
+    return {
+      data: await service.reconcile(
+        string((request.params as { chatId?: string }).chatId, 'chatId')
+      )
+    };
+  });
 
   app.get('/api/chats/:chatId/events', async (request, reply) => {
     const chatId = string((request.params as { chatId?: string }).chatId, 'chatId');
@@ -304,12 +314,23 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
     });
     let last = after;
     let closed = false;
+    let replaying = true;
+    const pending: ChatRecord[] = [];
     let unsubscribe: () => void = () => undefined;
     let heartbeat: ReturnType<typeof setInterval> | undefined;
     let resolveDone: () => void = () => undefined;
     const done = new Promise<void>((resolve) => {
       resolveDone = resolve;
     });
+    const send = (record: ChatRecord): void => {
+      if (closed || record.sequence <= last) return;
+      last = record.sequence;
+      sendEvent(raw, record);
+    };
+    const emit = (record: ChatRecord): void => {
+      if (replaying) pending.push(record);
+      else send(record);
+    };
     const finish = (): void => {
       if (closed) return;
       closed = true;
@@ -322,12 +343,7 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
       }
       resolveDone();
     };
-    const send = (record: ChatRecord): void => {
-      if (closed || record.sequence <= last) return;
-      last = record.sequence;
-      sendEvent(raw, record);
-    };
-    unsubscribe = service.subscribeRecords(chatId, send, finish);
+    unsubscribe = service.subscribeRecords(chatId, emit, finish);
     request.raw.on('close', finish);
     heartbeat = setInterval(() => {
       if (!closed) raw.write(': keep-alive\n\n');
@@ -337,12 +353,16 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
       let cursor = after;
       for (;;) {
         const page = await service.records(chatId, cursor, 200);
-        for (const record of page.records) send(record);
+        for (const record of page.records) emit(record);
         cursor = page.nextSequence;
         if (!page.hasMore) break;
       }
     } catch {
       finish();
+    }
+    replaying = false;
+    for (const record of pending.sort((left, right) => left.sequence - right.sequence)) {
+      send(record);
     }
     await done;
   });

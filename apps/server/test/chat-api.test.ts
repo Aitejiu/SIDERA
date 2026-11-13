@@ -34,14 +34,17 @@ const MODEL = {
 const temporaryDirectories: string[] = [];
 const openApps: WorkbenchApp[] = [];
 let catalogRevision = 1;
+let catalogRunnable = true;
 
 class FakeGateway implements RuntimeExecutionGateway {
   readonly starts: RuntimeExecutionRequest[] = [];
   readonly interrupts: Array<{ executionId: string; operationId: string }> = [];
   readonly reconciles: string[] = [];
-  readonly outcomes: Array<'accepted' | 'busy' | 'unknown'> = [];
+  readonly outcomes: Array<'accepted' | 'busy' | 'unknown' | 'lostAccepted'> = [];
   readonly states = new Map<string, ExecutionState>();
   readonly waitingStates = new Map<string, ExecutionState>();
+  readonly nativeRefs = new Map<string, NativeSessionRef>();
+  readonly operationReceipts = new Map<string, ExecutionStartReceipt>();
   readonly eventLog = new Map<string, ExecutionEventPage['events']>();
   holdStart: Promise<void> | undefined;
   releaseStart: (() => void) | undefined;
@@ -83,22 +86,36 @@ class FakeGateway implements RuntimeExecutionGateway {
     const executionId = `00000000-0000-4000-8000-${String(this.#next).padStart(12, '0')}`;
     this.states.set(executionId, 'running');
     this.waitingStates.set(executionId, 'running');
-    return {
+    const nativeSessionRef = { runtimeId: RUNTIME_ID, sessionId: `ses_chat_${this.#next}` };
+    this.nativeRefs.set(executionId, nativeSessionRef);
+    const accepted: ExecutionStartReceipt = {
       contractVersion: WORKBENCH_CONTRACT_VERSION,
       operationId: request.operationId,
       status: 'accepted',
       executionId,
-      nativeSessionRef: { runtimeId: RUNTIME_ID, sessionId: `ses_chat_${this.#next}` }
+      nativeSessionRef
     };
+    this.operationReceipts.set(request.operationId, accepted);
+    if (outcome === 'lostAccepted') {
+      return {
+        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        operationId: request.operationId,
+        status: 'unknown',
+        reasonCode: 'start_response_lost'
+      };
+    }
+    return accepted;
   }
 
   async getOperation(operationId: Uuid): Promise<ExecutionStartReceipt> {
-    return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
-      operationId,
-      status: 'unknown',
-      reasonCode: 'not_implemented_in_fake'
-    };
+    return (
+      this.operationReceipts.get(operationId) ?? {
+        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        operationId,
+        status: 'unknown',
+        reasonCode: 'not_implemented_in_fake'
+      }
+    );
   }
 
   async observe(executionId: Uuid): Promise<ExecutionSnapshot> {
@@ -110,7 +127,11 @@ class FakeGateway implements RuntimeExecutionGateway {
       runtimeId: RUNTIME_ID,
       state,
       requestedModel: MODEL,
-      nativeSessionRef: { runtimeId: RUNTIME_ID, sessionId: `ses_chat_${this.#next}` },
+      nativeSessionRef:
+        this.nativeRefs.get(executionId) ?? {
+          runtimeId: RUNTIME_ID,
+          sessionId: `ses_chat_${this.#next}`
+        },
       lastEventSequence: this.eventLog.get(executionId)?.length ?? 0,
       ...(state === 'failed' ? { reasonCode: 'fake_failed' } : {})
     };
@@ -169,8 +190,8 @@ const fakeCatalog = {
       updatedAt: '2026-11-13T00:00:00.000Z',
       archived: false,
       resources: [],
-      missing: [],
-      runnable: true
+      missing: catalogRunnable ? [] : ['model'],
+      runnable: catalogRunnable
     };
   },
   async resolveExecution(request: { roleRef: { roleId: string; revision: number } }) {
@@ -181,15 +202,22 @@ const fakeCatalog = {
       settings: {
         roleRevision: request.roleRef.revision,
         scopeId: SCOPE_ID,
-        model: MODEL,
+        model: (request as { overrides?: { model?: typeof MODEL } }).overrides?.model ?? MODEL,
+        ...((request as { overrides?: { thinking?: { variant: string } } }).overrides?.thinking ===
+        undefined
+          ? {}
+          : {
+              thinking: (request as { overrides?: { thinking?: { variant: string } } })
+                .overrides!.thinking
+            }),
         instructions: ['do the work'],
         skills: [],
         mcp: []
       },
       configHash: 'fake-config',
       fieldSources: {},
-      runnable: true,
-      missing: []
+      runnable: catalogRunnable,
+      missing: catalogRunnable ? [] : ['model']
     };
   }
 } as unknown as CatalogService;
@@ -239,6 +267,7 @@ async function waitFor<T>(read: () => Promise<T | undefined>, timeoutMs = 3000):
 
 afterEach(async () => {
   catalogRevision = 1;
+  catalogRunnable = true;
   for (const workbench of openApps.splice(0)) await workbench.close();
   for (const directory of temporaryDirectories.splice(0)) {
     rmSync(directory, { recursive: true, force: true });
@@ -477,6 +506,13 @@ describe('W05 chat HTTP API', () => {
     expect(state.json().data.queuePaused).toBe(true);
     const input = await inject(workbench, 'GET', `/api/chats/${chat.chatId}/inputs/${unknownId}`);
     expect(input.json().data.status).toBe('unknown');
+    const retry = await inject(
+      workbench,
+      'POST',
+      `/api/chats/${chat.chatId}/inputs/${unknownId}/retry`,
+      { inputId: 'abababab-abab-4bab-8bab-abababababab' }
+    );
+    expect(retry.statusCode).toBe(409);
   });
 
   it('runs different chats in parallel with separate execution refs', async () => {
@@ -544,6 +580,251 @@ describe('W05 chat HTTP API', () => {
     expect(secondGateway.starts).toHaveLength(0);
   });
 
+  it('recovers a lost start receipt through the original operation without restarting', async () => {
+    const gateway = new FakeGateway();
+    gateway.outcomes.push('lostAccepted');
+    const workbench = await app(gateway);
+    const chat = (
+      await inject(workbench, 'POST', '/api/chats', { roleId: ROLE_ID, title: 'Lost receipt' })
+    ).json().data;
+    const inputId = '17171717-1717-4171-8171-171717171717';
+    await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+      inputId,
+      kind: 'message',
+      text: 'lost start'
+    });
+    await waitFor(async () => (gateway.starts.length === 1 ? true : undefined));
+    await waitFor(async () => {
+      const input = await inject(workbench, 'GET', `/api/chats/${chat.chatId}/inputs/${inputId}`);
+      return input.json().data.status === 'unknown' ? true : undefined;
+    });
+    await inject(workbench, 'POST', `/api/chats/${chat.chatId}/reconcile`, {});
+    await waitFor(async () => {
+      const response = await inject(workbench, 'GET', `/api/chats/${chat.chatId}`);
+      return response.json().data.currentExecutionId !== undefined ? true : undefined;
+    });
+    expect(gateway.starts).toHaveLength(1);
+    gateway.states.set('00000000-0000-4000-8000-000000000001', 'succeeded');
+    await waitFor(async () => {
+      const response = await inject(workbench, 'GET', `/api/chats/${chat.chatId}`);
+      return response.json().data.currentInputId === undefined ? true : undefined;
+    });
+    const records = await inject(workbench, 'GET', `/api/chats/${chat.chatId}/records?after=0&limit=100`);
+    expect(records.json().data.records.some((record: { kind: string }) => record.kind === 'input.recovered')).toBe(true);
+  });
+
+  it('resumes active observation after a service restart', async () => {
+    const dataDir = temporaryDirectory();
+    const firstGateway = new FakeGateway();
+    const first = await createWorkbenchApp({
+      dataDir,
+      catalogService: fakeCatalog,
+      runtimeExecutionGateway: firstGateway,
+      chatPollIntervalMs: 10
+    });
+    const chat = (
+      await first.app.inject({
+        method: 'POST',
+        url: '/api/chats',
+        headers: { host: '127.0.0.1', 'content-type': 'application/json' },
+        payload: JSON.stringify({ roleId: ROLE_ID, title: 'Restart observation' })
+      })
+    ).json().data;
+    await first.app.inject({
+      method: 'POST',
+      url: `/api/chats/${chat.chatId}/inputs`,
+      headers: { host: '127.0.0.1', 'content-type': 'application/json' },
+      payload: JSON.stringify({
+        inputId: '18181818-1818-4181-8181-181818181818',
+        kind: 'message',
+        text: 'continue after restart'
+      })
+    });
+    await waitFor(async () => (firstGateway.starts.length === 1 ? true : undefined));
+    await first.close();
+
+    const secondGateway = new FakeGateway();
+    secondGateway.states.set('00000000-0000-4000-8000-000000000001', 'succeeded');
+    secondGateway.nativeRefs.set('00000000-0000-4000-8000-000000000001', {
+      runtimeId: RUNTIME_ID,
+      sessionId: 'ses_chat_1'
+    });
+    const second = await createWorkbenchApp({
+      dataDir,
+      catalogService: fakeCatalog,
+      runtimeExecutionGateway: secondGateway,
+      chatPollIntervalMs: 10
+    });
+    openApps.push(second);
+    await waitFor(async () => {
+      const response = await second.app.inject({
+        method: 'GET',
+        url: `/api/chats/${chat.chatId}`,
+        headers: { host: '127.0.0.1' }
+      });
+      return response.json().data.currentInputId === undefined ? true : undefined;
+    });
+    expect(secondGateway.starts).toHaveLength(0);
+  });
+
+  it('treats a pre-dispatch configuration failure as explicit and retryable after repair', async () => {
+    catalogRunnable = false;
+    const gateway = new FakeGateway();
+    const workbench = await app(gateway);
+    const chat = (
+      await inject(workbench, 'POST', '/api/chats', { roleId: ROLE_ID, title: 'Not runnable' })
+    ).json().data;
+    const inputId = '19191919-1919-4191-8191-191919191919';
+    await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+      inputId,
+      kind: 'message',
+      text: 'configure me'
+    });
+    await waitFor(async () => {
+      const input = await inject(workbench, 'GET', `/api/chats/${chat.chatId}/inputs/${inputId}`);
+      return input.json().data.status === 'rejected' ? true : undefined;
+    });
+    expect(gateway.starts).toHaveLength(0);
+    const blocked = await inject(workbench, 'GET', `/api/chats/${chat.chatId}`);
+    expect(blocked.json().data.queuePaused).toBe(true);
+    expect(blocked.json().data.currentInputId).toBeUndefined();
+
+    catalogRunnable = true;
+    const retryId = '20202020-2020-4202-8202-202020202020';
+    const retry = await inject(
+      workbench,
+      'POST',
+      `/api/chats/${chat.chatId}/inputs/${inputId}/retry`,
+      { inputId: retryId }
+    );
+    expect(retry.statusCode).toBe(202);
+    await inject(workbench, 'POST', `/api/chats/${chat.chatId}/resume`, {});
+    await waitFor(async () => (gateway.starts.length === 1 ? true : undefined));
+    expect(gateway.starts[0]!.input.text).toBe('configure me');
+  });
+
+  it('pauses after failed execution and does not auto-start the next input', async () => {
+    const gateway = new FakeGateway();
+    const workbench = await app(gateway);
+    const chat = (
+      await inject(workbench, 'POST', '/api/chats', { roleId: ROLE_ID, title: 'Failed terminal' })
+    ).json().data;
+    const firstId = '21212121-2121-4121-8121-212121212121';
+    await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+      inputId: firstId,
+      kind: 'message',
+      text: 'will fail'
+    });
+    await waitFor(async () => (gateway.starts.length === 1 ? true : undefined));
+    gateway.states.set('00000000-0000-4000-8000-000000000001', 'failed');
+    await waitFor(async () => {
+      const response = await inject(workbench, 'GET', `/api/chats/${chat.chatId}`);
+      return response.json().data.currentInputId === undefined ? true : undefined;
+    });
+    expect((await inject(workbench, 'GET', `/api/chats/${chat.chatId}`)).json().data.queuePaused).toBe(true);
+    await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+      inputId: '22222222-2222-4222-8222-222222222222',
+      kind: 'message',
+      text: 'must not auto-run'
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(gateway.starts).toHaveLength(1);
+    const retry = await inject(
+      workbench,
+      'POST',
+      `/api/chats/${chat.chatId}/inputs/${firstId}/retry`,
+      { inputId: '23232323-2323-4232-8232-232323232323' }
+    );
+    expect(retry.statusCode).toBe(202);
+  });
+
+  it('serializes concurrent duplicate stop requests and converges the stop receipt', async () => {
+    const gateway = new FakeGateway();
+    const workbench = await app(gateway);
+    const chat = (
+      await inject(workbench, 'POST', '/api/chats', { roleId: ROLE_ID, title: 'Concurrent stop' })
+    ).json().data;
+    await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+      inputId: '24242424-2424-4242-8242-242424242424',
+      kind: 'message',
+      text: 'stop me'
+    });
+    await waitFor(async () => (gateway.starts.length === 1 ? true : undefined));
+    const operationId = '25252525-2525-4252-8252-252525252525';
+    const [left, right] = await Promise.all([
+      inject(workbench, 'POST', `/api/chats/${chat.chatId}/stop`, { operationId }),
+      inject(workbench, 'POST', `/api/chats/${chat.chatId}/stop`, { operationId })
+    ]);
+    expect(left.statusCode).toBe(202);
+    expect(right.statusCode).toBe(202);
+    expect(gateway.interrupts).toHaveLength(1);
+    await waitFor(async () => {
+      const response = await inject(workbench, 'GET', `/api/chats/${chat.chatId}`);
+      return response.json().data.currentInputId === undefined ? true : undefined;
+    });
+    await inject(workbench, 'POST', `/api/chats/${chat.chatId}/resume`, {});
+    await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+      inputId: '26262626-2626-4262-8262-262626262626',
+      kind: 'message',
+      text: 'second execution'
+    });
+    await waitFor(async () => (gateway.starts.length === 2 ? true : undefined));
+    const nextStop = await inject(workbench, 'POST', `/api/chats/${chat.chatId}/stop`, {
+      operationId: '27272727-2727-4272-8272-272727272727'
+    });
+    expect(nextStop.statusCode).toBe(202);
+    expect(gateway.interrupts).toHaveLength(2);
+  });
+
+  it('projects runtime event tails and deduplicates them on repeated reconcile', async () => {
+    const gateway = new FakeGateway();
+    const workbench = await app(gateway);
+    const chat = (
+      await inject(workbench, 'POST', '/api/chats', { roleId: ROLE_ID, title: 'Event tail' })
+    ).json().data;
+    await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+      inputId: '28282828-2828-4282-8282-282828282828',
+      kind: 'message',
+      text: 'tail events'
+    });
+    await waitFor(async () => (gateway.starts.length === 1 ? true : undefined));
+    const executionId = '00000000-0000-4000-8000-000000000001';
+    gateway.eventLog.set(executionId, [
+      {
+        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        executionId,
+        sequence: 1,
+        kind: 'reply.delta',
+        occurredAt: '2026-11-13T00:00:00.000Z',
+        data: { assistantMessageID: 'msg_tail', ordinal: 0, delta: 'tail' }
+      },
+      {
+        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        executionId,
+        sequence: 2,
+        kind: 'usage',
+        occurredAt: '2026-11-13T00:00:00.000Z',
+        data: { tokens: { input: 1, output: 1 } }
+      }
+    ]);
+    gateway.states.set(executionId, 'succeeded');
+    await waitFor(async () => {
+      const response = await inject(workbench, 'GET', `/api/chats/${chat.chatId}`);
+      return response.json().data.currentInputId === undefined ? true : undefined;
+    });
+    const before = await inject(workbench, 'GET', `/api/chats/${chat.chatId}/records?after=0&limit=100`);
+    const runtimeRecords = before
+      .json()
+      .data.records.filter((record: { executionId?: string }) => record.executionId === executionId);
+    expect(runtimeRecords.map((record: { runtimeSequence: number }) => record.runtimeSequence)).toEqual([
+      1,
+      2
+    ]);
+    await inject(workbench, 'POST', `/api/chats/${chat.chatId}/reconcile`, {});
+    const after = await inject(workbench, 'GET', `/api/chats/${chat.chatId}/records?after=0&limit=100`);
+    expect(after.json().data.records).toHaveLength(before.json().data.records.length);
+  });
+
   it('streams persisted records and releases the observer on disconnect', async () => {
     const gateway = new FakeGateway();
     const workbench = await app(gateway);
@@ -579,6 +860,142 @@ describe('W05 chat HTTP API', () => {
     controller.abort();
     await reader.cancel().catch(() => undefined);
     await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+
+  it('passes current chat overrides to Runtime without changing a running snapshot', async () => {
+    const gateway = new FakeGateway();
+    const workbench = await app(gateway);
+    const chat = (
+      await inject(workbench, 'POST', '/api/chats', { roleId: ROLE_ID, title: 'Settings chat' })
+    ).json().data;
+    const override = {
+      providerId: 'opencode-go',
+      modelId: 'deepseek-v4.2-pro',
+      variant: 'max'
+    };
+    const updated = await inject(workbench, 'PUT', `/api/chats/${chat.chatId}/settings`, {
+      expectedRevision: 1,
+      model: override
+    });
+    expect(updated.statusCode).toBe(200);
+    await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+      inputId: '29292929-2929-4292-8292-292929292929',
+      kind: 'message',
+      text: 'use override'
+    });
+    await waitFor(async () => (gateway.starts.length === 1 ? true : undefined));
+    expect(gateway.starts[0]!.settings.model).toEqual(override);
+
+    const next = {
+      providerId: 'opencode-go',
+      modelId: 'deepseek-v4.1-flash',
+      variant: 'max'
+    };
+    await inject(workbench, 'PUT', `/api/chats/${chat.chatId}/settings`, {
+      expectedRevision: updated.json().data.revision,
+      model: next
+    });
+    expect(gateway.starts[0]!.settings.model).toEqual(override);
+    gateway.states.set('00000000-0000-4000-8000-000000000001', 'succeeded');
+    await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+      inputId: '30303030-3030-4303-8303-303030303030',
+      kind: 'message',
+      text: 'use next override'
+    });
+    await waitFor(async () => (gateway.starts.length === 2 ? true : undefined));
+    expect(gateway.starts[1]!.settings.model).toEqual(next);
+  });
+
+  it('keeps archived chats read-only and maps missing inputs and unknown fields', async () => {
+    const gateway = new FakeGateway();
+    const workbench = await app(gateway);
+    const chat = (
+      await inject(workbench, 'POST', '/api/chats', { roleId: ROLE_ID, title: 'Read only' })
+    ).json().data;
+    const missing = '31313131-3131-4131-8131-313131313131';
+    expect(
+      (
+        await inject(
+          workbench,
+          'PATCH',
+          `/api/chats/${chat.chatId}/inputs/${missing}`,
+          { expectedRevision: 1, text: 'x' }
+        )
+      ).statusCode
+    ).toBe(404);
+    expect(
+      (
+        await inject(
+          workbench,
+          'POST',
+          `/api/chats/${chat.chatId}/inputs/${missing}/withdraw`,
+          { expectedRevision: 1 }
+        )
+      ).statusCode
+    ).toBe(404);
+    expect(
+      (
+        await inject(workbench, 'POST', `/api/chats/${chat.chatId}/resume`, { extra: true })
+      ).statusCode
+    ).toBe(400);
+    expect(
+      (
+        await inject(workbench, 'POST', `/api/chats/${chat.chatId}/reconcile`, { extra: true })
+      ).statusCode
+    ).toBe(400);
+    expect(
+      (
+        await inject(workbench, 'PUT', `/api/chats/${chat.chatId}/settings`, {
+          expectedRevision: 1,
+          model: { ...MODEL, extra: true }
+        })
+      ).statusCode
+    ).toBe(400);
+
+    const archived = await inject(workbench, 'POST', `/api/chats/${chat.chatId}/archive`, {
+      expectedRevision: 1
+    });
+    expect(archived.statusCode).toBe(200);
+    expect(
+      (
+        await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+          inputId: '32323232-3232-4232-8232-323232323232',
+          kind: 'message',
+          text: 'blocked'
+        })
+      ).statusCode
+    ).toBe(409);
+    expect(
+      (await inject(workbench, 'POST', `/api/chats/${chat.chatId}/resume`, {})).statusCode
+    ).toBe(409);
+    expect(
+      (
+        await inject(workbench, 'PUT', `/api/chats/${chat.chatId}/settings`, {
+          expectedRevision: archived.json().data.revision,
+          model: null
+        })
+      ).statusCode
+    ).toBe(409);
+  });
+
+  it('does not block close on a held start and prevents late writes', async () => {
+    const gateway = new FakeGateway();
+    gateway.holdNextStart();
+    const workbench = await app(gateway);
+    const chat = (
+      await inject(workbench, 'POST', '/api/chats', { roleId: ROLE_ID, title: 'Close held start' })
+    ).json().data;
+    await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+      inputId: '33333333-3333-4333-8333-333333333333',
+      kind: 'message',
+      text: 'held at close'
+    });
+    await waitFor(async () => (gateway.starts.length === 1 ? true : undefined));
+    const started = Date.now();
+    await workbench.close();
+    expect(Date.now() - started).toBeLessThan(1000);
+    gateway.releaseNextStart();
+    await new Promise((resolve) => setTimeout(resolve, 30));
   });
 
   it('maps invalid fields, directory commands and revision conflicts', async () => {

@@ -23,6 +23,7 @@ export interface ChatRow {
   readonly currentExecutionState?: string;
   readonly nativeSessionRef?: { readonly runtimeId: string; readonly sessionId: string };
   readonly runtimeCursor: number;
+  readonly busyAttempts: number;
   readonly dispatchAfter?: string;
   readonly stopOperationId?: string;
   readonly createdAt: string;
@@ -95,6 +96,7 @@ function chatRow(value: unknown): ChatRow {
       | { runtimeId: string; sessionId: string }
       | undefined,
     runtimeCursor: number(row.runtime_cursor),
+    busyAttempts: number(row.busy_attempts ?? 0),
     dispatchAfter: optionalString(row.dispatch_after),
     stopOperationId: optionalString(row.stop_operation_id),
     createdAt: string(row.created_at),
@@ -456,7 +458,7 @@ export class ChatStore {
         `UPDATE chat_chats
          SET current_execution_id = ?, current_execution_state = 'preparing',
              native_session_ref_json = COALESCE(?, native_session_ref_json),
-             runtime_cursor = 0, dispatch_after = NULL, updated_at = ?
+             runtime_cursor = 0, dispatch_after = NULL, busy_attempts = 0, updated_at = ?
          WHERE chat_id = ?`
       )
       .run(
@@ -481,7 +483,8 @@ export class ChatStore {
       .prepare(
         `UPDATE chat_chats
          SET current_input_id = NULL, current_execution_id = NULL,
-             current_execution_state = NULL, dispatch_after = ?, updated_at = ?
+             current_execution_state = NULL, dispatch_after = ?,
+             busy_attempts = busy_attempts + 1, updated_at = ?
          WHERE chat_id = ?`
       )
       .run(at, now, chatId);
@@ -513,6 +516,25 @@ export class ChatStore {
          WHERE chat_id = ?`
       )
       .run(status, status, executionId ?? null, status, now, chatId);
+  }
+
+  markPreDispatchFailure(chatId: string, inputId: string, reasonCode: string): void {
+    const now = this.#now();
+    this.#db
+      .prepare(
+        `UPDATE chat_inputs
+         SET status = 'rejected', reason_code = ?, revision = revision + 1, updated_at = ?
+         WHERE input_id = ? AND chat_id = ?`
+      )
+      .run(reasonCode, now, inputId, chatId);
+    this.#db
+      .prepare(
+        `UPDATE chat_chats
+         SET queue_paused = 1, current_input_id = NULL, current_execution_id = NULL,
+             current_execution_state = 'rejected', updated_at = ?
+         WHERE chat_id = ?`
+      )
+      .run(now, chatId);
   }
 
   setCurrentExecutionState(chatId: string, state: string): void {
@@ -573,6 +595,12 @@ export class ChatStore {
              (c.current_execution_id IS NOT NULL
               AND (c.queue_paused = 0 OR c.current_execution_state NOT IN
                 ('unknown','succeeded','failed','interrupted')))
+             OR (c.current_execution_id IS NULL AND c.current_input_id IS NOT NULL
+                 AND EXISTS (
+                   SELECT 1 FROM chat_inputs i
+                   WHERE i.chat_id = c.chat_id AND i.input_id = c.current_input_id
+                     AND i.status IN ('preparing', 'accepted')
+                 ))
              OR (c.current_execution_id IS NULL AND c.queue_paused = 0
                  AND EXISTS (
                    SELECT 1 FROM chat_inputs i
@@ -722,6 +750,50 @@ export class ChatStore {
         now,
         now
       );
+  }
+
+  insertControlIfAbsent(input: {
+    operationId: string;
+    chatId: string;
+    kind: string;
+    requestHash: string;
+    status: string;
+    receipt?: Readonly<Record<string, unknown>>;
+  }): boolean {
+    const now = this.#now();
+    const result = this.#db
+      .prepare(
+        `INSERT OR IGNORE INTO chat_controls
+         (operation_id, chat_id, kind, request_hash, status, receipt_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.operationId,
+        input.chatId,
+        input.kind,
+        input.requestHash,
+        input.status,
+        input.receipt === undefined ? null : JSON.stringify(input.receipt),
+        now,
+        now
+      );
+    return result.changes === 1;
+  }
+
+  acceptedStopControls(chatId: string): ChatControlRow[] {
+    return this.#db
+      .prepare(
+        `SELECT * FROM chat_controls
+         WHERE chat_id = ? AND kind = 'stop' AND status = 'accepted'`
+      )
+      .all(chatId)
+      .map(controlRow);
+  }
+
+  resetBusyAttempts(chatId: string): void {
+    this.#db
+      .prepare('UPDATE chat_chats SET busy_attempts = 0 WHERE chat_id = ?')
+      .run(chatId);
   }
 
   updateControl(
