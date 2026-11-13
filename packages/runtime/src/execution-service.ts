@@ -1565,14 +1565,30 @@ export class RuntimeExecutionService {
     controller: AbortController
   ): Promise<RecoveryOutcome> {
     const sessionId = execution.nativeSessionId!;
+    const originalActor = port.originalProcessAvailable;
     let baseline = this.#store.latestDurableEventForSession(sessionId);
     let boundaryAggregate = baseline?.aggregateId;
     let boundarySeq = baseline?.seq;
+    let epochAt: number | undefined;
+    let sawStarted = false;
+    if (originalActor) {
+      // A still-managed original actor already persisted its started boundary
+      // before this recovery subscription. Reuse that exact boundary; no new
+      // prompt/started is required, but it must be an execution-owned event.
+      const saved = this.#store.getExecutionStartedBoundary(execution.executionId);
+      if (!saved) {
+        return { kind: 'unknown', reasonCode: 'recovery_original_boundary_unavailable' };
+      }
+      boundaryAggregate = saved.aggregateId;
+      boundarySeq = saved.seq;
+      const savedAt = Date.parse(saved.occurredAt);
+      if (Number.isFinite(savedAt)) epochAt = savedAt;
+      sawStarted = true;
+    }
     let connectedResolve: () => void = () => undefined;
     const connected = new Promise<void>((resolve) => {
       connectedResolve = resolve;
     });
-    let sawStarted = false;
     let interrupted = false;
     let interruptAcknowledged = false;
     let terminal:
@@ -1581,8 +1597,6 @@ export class RuntimeExecutionService {
           readonly event: import('./adapters/opencode/protocol.js').NativeEvent;
         }
       | undefined;
-    let idle = false;
-    let epochAt: number | undefined;
     let wakeAck: { readonly id: string; readonly sessionID: string } | undefined;
     let wakeFailure: string | undefined;
 
@@ -1612,8 +1626,7 @@ export class RuntimeExecutionService {
           if (typeof event.created !== 'number') continue;
           boundarySeq = event.durable.seq;
           boundaryAggregate = event.durable.aggregateID;
-          epochAt = event.created;
-          idle = false;
+          if (!originalActor) epochAt = event.created;
           terminal = undefined;
           if (!sawStarted) {
             sawStarted = true;
@@ -1639,9 +1652,8 @@ export class RuntimeExecutionService {
         if (terminalState !== undefined) {
           if (
             !sawStarted ||
-            epochAt === undefined ||
             typeof event.created !== 'number' ||
-            event.created < epochAt ||
+            (epochAt !== undefined && event.created < epochAt) ||
             boundaryAggregate === undefined ||
             event.durable?.aggregateID !== boundaryAggregate ||
             event.durable?.seq === undefined ||
@@ -1650,19 +1662,9 @@ export class RuntimeExecutionService {
             continue;
           }
           boundarySeq = event.durable.seq;
-          idle = false;
           terminal = { state: terminalState, event };
         }
-        if (
-          event.type === 'session.idle' &&
-          sawStarted &&
-          epochAt !== undefined &&
-          typeof event.created === 'number' &&
-          event.created >= epochAt
-        ) {
-          idle = true;
-        }
-        if (terminal !== undefined && idle) break;
+        if (terminal !== undefined) break;
       }
     })();
     const connectedResult = await Promise.race([
@@ -1678,6 +1680,14 @@ export class RuntimeExecutionService {
       controller.abort();
       await pump.catch(() => undefined);
       return { kind: 'unknown', reasonCode: 'runtime_closed' };
+    }
+    let beforeIdle: number | undefined;
+    try {
+      beforeIdle = (await port.readSession()).time.idle;
+    } catch {
+      controller.abort();
+      await pump.catch(() => undefined);
+      return { kind: 'unknown', reasonCode: 'recovery_projection_unverified' };
     }
     this.#store.setRecoveryBaseline(
       recovery.recoveryOperationId,
@@ -1743,8 +1753,37 @@ export class RuntimeExecutionService {
     if (wakeAck !== undefined && (wakeAck.id !== input.id || wakeAck.sessionID !== sessionId)) {
       return { kind: 'unknown', reasonCode: 'recovery_wake_identity_mismatch' };
     }
-    if (terminal !== undefined && !idle) {
+    if (terminal === undefined) {
+      return { kind: 'unknown', reasonCode: wakeFailure ?? 'recovery_terminal_not_observed' };
+    }
+    if (
+      terminal.state === 'interrupted' &&
+      record(terminal.event.data)?.reason === 'shutdown'
+    ) {
+      return { kind: 'unknown', reasonCode: 'recovery_shutdown_interrupted' };
+    }
+    let projected: NativeSessionInfo;
+    try {
+      projected = await port.readSession();
+    } catch {
+      return { kind: 'unknown', reasonCode: 'recovery_projection_unverified' };
+    }
+    if (sessionIsBusy(projected)) {
+      return { kind: 'unknown', reasonCode: 'recovery_busy' };
+    }
+    if (projected.outcome !== terminal.state) {
+      return { kind: 'unknown', reasonCode: 'recovery_outcome_unverified' };
+    }
+    const terminalCreated = terminal.event.created;
+    if (
+      typeof terminalCreated !== 'number' ||
+      typeof projected.time.idle !== 'number' ||
+      projected.time.idle < terminalCreated
+    ) {
       return { kind: 'unknown', reasonCode: 'recovery_idle_not_observed' };
+    }
+    if (beforeIdle !== undefined && projected.time.idle <= beforeIdle) {
+      return { kind: 'unknown', reasonCode: 'recovery_idle_not_advanced' };
     }
     let recoveryWindow: InputWindowResult | undefined;
     let recoveryAssistants: readonly NativeSessionMessage[] = [];
@@ -1787,9 +1826,6 @@ export class RuntimeExecutionService {
     if (terminal !== undefined) {
       if (terminal.state === 'interrupted') {
         const reason = record(terminal.event.data)?.reason;
-        if (reason === 'shutdown') {
-          return { kind: 'unknown', reasonCode: 'recovery_shutdown_interrupted' };
-        }
         if (reason !== 'user' || !interrupted || !interruptAcknowledged) {
           return { kind: 'unknown', reasonCode: 'recovery_interrupt_unverified' };
         }

@@ -1062,7 +1062,29 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         : this.#store.getProcess(preparation.processId)?.state === 'closed'
           ? 'closed'
           : 'unknown',
-      readSession: () => this.#track(() => client.getSession(nativeSessionId)),
+      readSession: () =>
+        this.#track(async () => {
+          const native = await client.getSession(nativeSessionId);
+          const metadata = native.metadata ?? {};
+          // This read is also used immediately before and after a legitimate
+          // route rebind. Keep this ownership check independent of the route;
+          // ExecutionService verifies the old binding and the rebound route.
+          if (
+            native.id !== row.nativeSessionId ||
+            native.title !== row.title ||
+            metadata.owner !== 'workbench' ||
+            metadata.scopeId !== row.scopeId ||
+            native.location.directory !== row.directory
+          ) {
+            throw new RuntimeModuleError(
+              'runtime_unavailable',
+              'The owned native Session did not match its recorded identity or directory.',
+              'session_identity_mismatch',
+              { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+            );
+          }
+          return native;
+        }),
       listMessages: (order: 'asc' | 'desc' = 'asc') =>
         this.#track(() => client.listMessages(nativeSessionId, order)),
       listMessagesPage: (options = {}) =>

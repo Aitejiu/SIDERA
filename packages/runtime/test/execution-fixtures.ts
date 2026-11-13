@@ -131,9 +131,39 @@ export function createExecutionFake(
     event: Omit<NativeEvent, 'created'> & { created?: number }
   ): void => {
     emitted += 1;
+    const created = event.created ?? Date.now();
+    const session = base.sessions.get(sessionID);
+    // v2.2.7 projects the durable session state in the event transaction,
+    // before notifying subscribers. There is no required independent idle frame.
+    if (session && event.type === 'session.execution.started') {
+      session.time = {
+        ...(session.time ?? { created }),
+        updated: created,
+        busy: created
+      };
+    } else if (session && event.type.startsWith('session.execution.')) {
+      const outcome =
+        event.type === 'session.execution.succeeded'
+          ? 'succeeded'
+          : event.type === 'session.execution.failed'
+            ? 'failed'
+            : event.type === 'session.execution.interrupted'
+              ? 'interrupted'
+              : undefined;
+      const reason = (event.data as Record<string, unknown> | undefined)?.reason;
+      if (outcome && !(outcome === 'interrupted' && reason === 'shutdown')) {
+        const previousIdle = session.time?.idle ?? 0;
+        session.time = {
+          ...(session.time ?? { created }),
+          updated: created,
+          idle: Math.max(created, previousIdle + 1)
+        };
+        session.outcome = outcome;
+      }
+    }
     const payload = JSON.stringify({
       ...event,
-      created: event.created ?? Date.now(),
+      created,
       data: { ...(event.data ?? {}), sessionID }
     });
     for (const subscriber of subscribers) {
@@ -172,12 +202,6 @@ export function createExecutionFake(
   ): void => {
     if (emitStart) emitStarted(sessionID);
     emitTerminal(sessionID, outcome);
-    emit(sessionID, { type: 'session.idle', data: {} });
-    const session = base.sessions.get(sessionID);
-    if (session) {
-      const created = session.time?.created ?? Date.now();
-      session.time = { created, updated: Date.now(), idle: Date.now() };
-    }
   };
 
   const sessionFor = (id: string): Record<string, any> | undefined => base.sessions.get(id);
@@ -461,9 +485,6 @@ export function createExecutionFake(
         : (() => {
             emitStarted(sessionID);
             emitTerminal(sessionID, 'interrupted');
-            emit(sessionID, { type: 'session.idle', data: {} });
-            const now = Date.now();
-            session.time = { created: session.time?.created ?? now, updated: now, idle: now };
             return true;
           })();
       return Response.json({ interrupted });

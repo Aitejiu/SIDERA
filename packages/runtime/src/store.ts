@@ -1744,6 +1744,34 @@ export class RuntimeStore {
     })();
   }
 
+  getExecutionStartedBoundary(executionId: string): {
+    readonly aggregateId: string;
+    readonly seq: number;
+    readonly occurredAt: string;
+  } | undefined {
+    const execution = this.getExecution(executionId);
+    if (execution?.startedDurableAggregateId === undefined || execution.startedDurableSeq === undefined) {
+      return undefined;
+    }
+    const event = this.#db
+      .prepare(
+        `SELECT occurred_at FROM runtime_execution_events
+         WHERE execution_id = ? AND durable_aggregate_id = ? AND durable_seq = ?
+         ORDER BY sequence DESC LIMIT 1`
+      )
+      .get(
+        executionId,
+        execution.startedDurableAggregateId,
+        execution.startedDurableSeq
+      );
+    if (!event) return undefined;
+    return {
+      aggregateId: execution.startedDurableAggregateId,
+      seq: execution.startedDurableSeq,
+      occurredAt: string(record(event).occurred_at)
+    };
+  }
+
   setExecutionStarted(
     executionId: string,
     aggregateId: string,
