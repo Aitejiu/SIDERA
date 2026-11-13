@@ -77,6 +77,7 @@ function harness(
     readonly maxActiveExecutions?: number;
     readonly streamReadyTimeoutMs?: number;
     readonly recoveryTimeoutMs?: number;
+    readonly fetchImpl?: (input: string | URL, init?: RequestInit) => Promise<Response>;
   } = {}
 ): Harness {
   const db = database();
@@ -98,7 +99,7 @@ function harness(
     authorizer: options.authorizer ?? new LocalOwnerRuntimeAuthorizer(),
     processSpawner: spawner,
     findFreePort: async () => spawner.nextPort(),
-    fetchImpl: server.fetchImpl,
+    fetchImpl: options.fetchImpl ?? server.fetchImpl,
     metadataPollIntervalMs: 1,
     moveConfirmIntervalMs: 1,
     idFactory: () => `00000000-0000-4000-8000-${String(++next).padStart(12, '0')}`,
@@ -142,7 +143,11 @@ function operationId(): string {
 function secondRuntime(
   firstRun: Harness,
   root: string,
-  options: { readonly recoveryTimeoutMs?: number; readonly authorizer?: RuntimeAuthorizer } = {}
+  options: {
+    readonly recoveryTimeoutMs?: number;
+    readonly authorizer?: RuntimeAuthorizer;
+    readonly fetchImpl?: (input: string | URL, init?: RequestInit) => Promise<Response>;
+  } = {}
 ) {
   let next = 0;
   return createRuntimeModule({
@@ -157,7 +162,7 @@ function secondRuntime(
     authorizer: options.authorizer ?? new LocalOwnerRuntimeAuthorizer(),
     processSpawner: firstRun.spawner,
     findFreePort: async () => firstRun.spawner.nextPort(),
-    fetchImpl: firstRun.server.fetchImpl,
+    fetchImpl: options.fetchImpl ?? firstRun.server.fetchImpl,
     metadataPollIntervalMs: 1,
     moveConfirmIntervalMs: 1,
     recoveryTimeoutMs: options.recoveryTimeoutMs ?? 2000,
@@ -538,6 +543,8 @@ describe('W04B persistent execution gateway', () => {
                 apiKey: 'sk-test-SENTINEL123456',
                 accessToken: 'SENTINEL_ACCESS_TOKEN',
                 refreshToken: 'SENTINEL_REFRESH_TOKEN',
+                db_password: 'SENTINEL_DB_PASSWORD',
+                request_headers: 'SENTINEL_REQUEST_HEADERS',
                 nested: { authorization: 'Bearer SENTINEL_TOKEN' },
                 safe: 'visible'
               },
@@ -586,6 +593,8 @@ describe('W04B persistent execution gateway', () => {
       'sk-test-SENTINEL123456',
       'SENTINEL_ACCESS_TOKEN',
       'SENTINEL_REFRESH_TOKEN',
+      'SENTINEL_DB_PASSWORD',
+      'SENTINEL_REQUEST_HEADERS',
       'SENTINEL_TOKEN',
       'SENTINEL_PASSWORD'
     ]) {
@@ -603,6 +612,8 @@ describe('W04B persistent execution gateway', () => {
         'sk-test-SENTINEL123456',
         'SENTINEL_ACCESS_TOKEN',
         'SENTINEL_REFRESH_TOKEN',
+        'SENTINEL_DB_PASSWORD',
+        'SENTINEL_REQUEST_HEADERS',
         'SENTINEL_TOKEN',
         'SENTINEL_PASSWORD'
       ]) {
@@ -2647,6 +2658,554 @@ describe('W04B persistent execution gateway', () => {
     } finally {
       await second.close();
     }
+  });
+
+  it('does not end a turn from a late terminal before the current started boundary', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    let turn = 0;
+    const run = harness(root, {
+      hooks: {
+        onPrompt(context) {
+          turn += 1;
+          if (turn === 1) {
+            context.started();
+            context.complete('succeeded');
+            return;
+          }
+          const aggregate = `session:${context.session.id}`;
+          context.emit({
+            type: 'session.execution.interrupted',
+            data: {},
+            durable: { aggregateID: aggregate, seq: 10, version: 1 }
+          });
+          context.started();
+          context.emit({
+            type: 'session.text.delta',
+            data: { assistantMessageID: 'msg_current_started_turn', ordinal: 0, delta: 'current' }
+          });
+          context.complete('succeeded');
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const first = await start(run, runtimeId, { text: 'first started boundary' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(first.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    const second = await start(run, runtimeId, { text: 'second started boundary' }, {
+      nativeSessionRef: first.nativeSessionRef!
+    });
+    const snapshot = await waitFor(async () => {
+      const value = await run.runtime.executions.observe(second.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    expect(snapshot.state).toBe('succeeded');
+    const events = await allEvents(run, second.executionId!);
+    expect(events.filter((event) => event.kind === 'terminal')).toHaveLength(1);
+    expect(events.some((event) => event.data.delta === 'current')).toBe(true);
+    await run.runtime.close();
+  });
+
+  it('issues a deferred interrupt after an ACK when reconcile already marked the input unknown', async () => {
+    let release: (() => void) | undefined;
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root, {
+      hooks: {
+        beforePrompt(session, body) {
+          return new Promise((resolve) => {
+            release = () =>
+              resolve(
+                Response.json({
+                  data: {
+                    id: body.id,
+                    sessionID: session.id,
+                    time: { created: Date.now() },
+                    type: 'user',
+                    payload: { text: body.text },
+                    delivery: 'queue'
+                  }
+                })
+              );
+          });
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const operation = operationId();
+    const starting = run.runtime.executions.start({
+      operationId: operation,
+      runtimeId,
+      workspaceDirectory: root,
+      input: { text: 'deferred interrupt after ack' },
+      settings: settings()
+    });
+    await waitFor(async () => (run.server.prompts.length === 1 ? true : undefined));
+    const pending = await run.runtime.executions.getOperation(operation);
+    const executionId = pending.executionId!;
+    await run.runtime.executions.interrupt(executionId, operationId());
+    run.db.prepare(
+      `UPDATE runtime_executions SET state = 'unknown', reason_code = 'native_input_unverified'
+       WHERE execution_id = ?`
+    ).run(executionId);
+    release?.();
+    await starting;
+    const terminal = await waitFor(async () => {
+      const value = await run.runtime.executions.observe(executionId);
+      return value.state === 'interrupted' ? value : undefined;
+    });
+    expect(terminal.state).toBe('interrupted');
+    await run.runtime.close();
+  });
+
+  it('does not finish a turn when the final route is unverified', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root, {
+      hooks: {
+        onPrompt(context) {
+          const message = context.assistantMessage({ model: undefined });
+          context.addMessage(message);
+          context.started();
+          context.emit({
+            type: 'session.text.delta',
+            data: { assistantMessageID: message.id, ordinal: 0, delta: 'unverified route' }
+          });
+          context.complete('succeeded');
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const receipt = await start(run, runtimeId, { text: 'unverified final route' });
+    const snapshot = await waitFor(async () => {
+      const value = await run.runtime.executions.observe(receipt.executionId!);
+      return value.state === 'unknown' ? value : undefined;
+    });
+    expect(snapshot.reasonCode).toBe('route_unverified');
+    expect(
+      run.db
+        .prepare('SELECT claim_active FROM runtime_executions WHERE execution_id = ?')
+        .get(receipt.executionId!)
+    ).toMatchObject({ claim_active: 1 });
+    await run.runtime.close();
+  });
+
+  it('delivers earlier tool calls and usage in a reconcile final snapshot', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root, {
+      hooks: {
+        beforePrompt() {
+          return 'throw';
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const receipt = await start(run, runtimeId, { text: 'multi-assistant reconcile snapshot' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(receipt.executionId!);
+      return value.state === 'unknown' ? value : undefined;
+    });
+    const sessionId = receipt.nativeSessionRef!.sessionId;
+    const session = run.server.sessions.get(sessionId)!;
+    run.server.seedMessage(sessionId, {
+      id: 'msg_tool_snapshot_earlier',
+      type: 'assistant',
+      time: { created: Date.now() + 1, completed: Date.now() + 1 },
+      agent: session.agent,
+      model: session.model,
+      content: [
+        { type: 'tool', id: 'tc_snapshot_tool', name: 'read', executed: true, state: { status: 'completed' } }
+      ],
+      tokens: { input: 3, output: 1, reasoning: 0, cache: { read: 2, write: 0 } },
+      cost: 0.01,
+      finish: 'tool-calls'
+    });
+    run.server.seedMessage(sessionId, {
+      id: 'msg_text_snapshot_final',
+      type: 'assistant',
+      time: { created: Date.now() + 2, completed: Date.now() + 2 },
+      agent: session.agent,
+      model: session.model,
+      content: [{ type: 'text', text: 'final text after tool' }],
+      tokens: { input: 4, output: 2, reasoning: 1, cache: { read: 0, write: 1 } },
+      cost: 0.02,
+      finish: 'stop'
+    });
+    session.time = { created: session.time?.created ?? 1, updated: Date.now(), idle: Date.now() };
+    const reconciled = await run.runtime.executions.reconcile(receipt.executionId!);
+    expect(reconciled.state).toBe('succeeded');
+    const events = await allEvents(run, receipt.executionId!);
+    const final = events.find(
+      (event) => event.data.reconciled === true && typeof event.data.finalText === 'string'
+    );
+    expect(final?.data.assistantMessageIds).toEqual([
+      'msg_tool_snapshot_earlier',
+      'msg_text_snapshot_final'
+    ]);
+    expect((final?.data.toolCalls as Array<Record<string, unknown>>)[0]?.name).toBe('read');
+    expect((final?.data.usage as Record<string, unknown>).tokens).toMatchObject({
+      input: 7,
+      output: 3,
+      reasoning: 1,
+      cacheRead: 2,
+      cacheWrite: 1
+    });
+    await run.runtime.close();
+  });
+
+  it('runs only one control for concurrent repeats of the same recovery operation', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const firstRun = harness(root, {
+      hooks: {
+        beforePrompt() {
+          return 'throw';
+        },
+        onRecoveryWake(context) {
+          setTimeout(() => context.started(), 5);
+        }
+      }
+    });
+    const runtimeId = await registered(firstRun);
+    const first = await start(firstRun, runtimeId, { text: 'concurrent recovery base' });
+    const executionId = first.executionId!;
+    await firstRun.runtime.close();
+    const second = secondRuntime(firstRun, root);
+    try {
+      await second.nativeSessions.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: root,
+        settings: settings()
+      });
+      const operation = operationId();
+      const receipts = await Promise.all([
+        second.executions.recoverExecution(executionId, { operationId: operation, intent: 'cancel' }),
+        second.executions.recoverExecution(executionId, { operationId: operation, intent: 'cancel' })
+      ]);
+      expect(receipts.filter((receipt) => receipt.status === 'resolved')).toHaveLength(1);
+      expect(
+        firstRun.server.prompts.filter((prompt) => prompt.body.resume === true)
+      ).toHaveLength(1);
+    } finally {
+      await second.close();
+    }
+  });
+
+  it('keeps recovery unknown when a terminal arrives without a new idle', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const firstRun = harness(root, {
+      hooks: {
+        beforePrompt() {
+          return 'throw';
+        },
+        onInterrupt() {
+          return false;
+        },
+        onRecoveryWake(context) {
+          context.started();
+          context.emit({
+            type: 'session.execution.succeeded',
+            data: {},
+            durable: {
+              aggregateID: `session:${context.session.id}`,
+              seq: 999,
+              version: 1
+            }
+          });
+        }
+      }
+    });
+    const runtimeId = await registered(firstRun);
+    const first = await start(firstRun, runtimeId, { text: 'no idle recovery base' });
+    const executionId = first.executionId!;
+    await firstRun.runtime.close();
+    const second = secondRuntime(firstRun, root, { recoveryTimeoutMs: 100 });
+    try {
+      await second.nativeSessions.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: root,
+        settings: settings()
+      });
+      const receipt = await second.executions.recoverExecution(executionId, {
+        operationId: operationId(),
+        intent: 'cancel'
+      });
+      expect(receipt.status).toBe('unknown');
+      expect(receipt.reasonCode).toBe('recovery_idle_not_observed');
+    } finally {
+      await second.close();
+    }
+  });
+
+  it('does not treat a completed tool-calls assistant as an already-ended success', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const firstRun = harness(root, {
+      hooks: {
+        beforePrompt() {
+          return 'throw';
+        }
+      }
+    });
+    const runtimeId = await registered(firstRun);
+    const first = await start(firstRun, runtimeId, { text: 'tool calls already ended base' });
+    const executionId = first.executionId!;
+    const sessionId = first.nativeSessionRef!.sessionId;
+    const session = firstRun.server.sessions.get(sessionId)!;
+    firstRun.server.messages.get(sessionId)!.push({
+      id: 'msg_tool_calls_already_ended',
+      sessionID: sessionId,
+      type: 'assistant',
+      time: { created: Date.now(), completed: Date.now() },
+      agent: session.agent,
+      model: session.model,
+      content: [{ type: 'tool', id: 'tc_already', name: 'read', executed: true }],
+      finish: 'tool-calls'
+    });
+    session.time = { created: 1, updated: Date.now(), busy: 1, idle: Date.now() };
+    await firstRun.runtime.close();
+    const second = secondRuntime(firstRun, root);
+    try {
+      await second.nativeSessions.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: root,
+        settings: settings()
+      });
+      const receipt = await second.executions.recoverExecution(executionId, {
+        operationId: operationId(),
+        intent: 'cancel'
+      });
+      expect(receipt).toMatchObject({
+        status: 'rejected',
+        reasonCode: 'recovery_native_outcome_unverified'
+      });
+      expect(
+        firstRun.server.prompts.filter((prompt) => prompt.body.resume === true)
+      ).toHaveLength(0);
+    } finally {
+      await second.close();
+    }
+  });
+
+  it('registers and closes recovery admission before any wake or recovery write', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    let runRef: Harness;
+    let releaseInbox: (() => void) | undefined;
+    let inboxStarted = false;
+    const fetchImpl = async (input: string | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/inbox') && init?.method !== 'POST') {
+        inboxStarted = true;
+        await new Promise<void>((resolve) => { releaseInbox = resolve; });
+      }
+      return runRef.server.fetchImpl(input, init);
+    };
+    const firstRun = harness(root, {
+      fetchImpl,
+      hooks: {
+        beforePrompt() {
+          return 'throw';
+        },
+        onRecoveryWake(context) {
+          setTimeout(() => context.started(), 5);
+        }
+      }
+    });
+    runRef = firstRun;
+    const runtimeId = await registered(firstRun);
+    const first = await start(firstRun, runtimeId, { text: 'close admission recovery base' });
+    const executionId = first.executionId!;
+    await firstRun.runtime.close();
+    const second = secondRuntime(firstRun, root, { fetchImpl });
+    try {
+      await second.nativeSessions.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: root,
+        settings: settings()
+      });
+      const operation = operationId();
+      const recovery = second.executions.recoverExecution(executionId, {
+        operationId: operation,
+        intent: 'cancel'
+      });
+      while (!inboxStarted) await new Promise((resolve) => setTimeout(resolve, 5));
+      const closing = second.close();
+      releaseInbox?.();
+      const receipt = await recovery;
+      await closing;
+      expect(receipt.status).toBe('rejected');
+      expect(receipt.reasonCode).toBe('runtime_closed');
+      expect(
+        firstRun.db.prepare('SELECT COUNT(*) AS count FROM runtime_execution_recoveries WHERE recovery_operation_id = ?').get(operation)
+      ).toMatchObject({ count: 0 });
+      expect(
+        firstRun.server.prompts.filter((prompt) => prompt.body.resume === true)
+      ).toHaveLength(0);
+    } finally {
+      await second.close();
+    }
+  });
+
+  it('retains unresolved execution ownership and Session claim on close', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root, {
+      hooks: {
+        onPrompt(context) {
+          const permission = {
+            id: 'perm_close_owner',
+            sessionID: context.session.id,
+            action: 'file.write',
+            resources: ['close.txt']
+          };
+          context.addPermission(permission);
+          context.emit({ type: 'permission.asked', data: permission });
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const receipt = await start(run, runtimeId, { text: 'close ownership' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(receipt.executionId!);
+      return value.state === 'waiting' ? value : undefined;
+    });
+    await run.runtime.close();
+    expect(
+      run.db
+        .prepare('SELECT state, reason_code, claim_active FROM runtime_executions WHERE execution_id = ?')
+        .get(receipt.executionId!)
+    ).toMatchObject({
+      state: 'unknown',
+      reason_code: 'runtime_closed',
+      claim_active: 1
+    });
+    expect(
+      run.db
+        .prepare('SELECT native_session_id, claim_id, kind FROM runtime_session_claims')
+        .get()
+    ).toMatchObject({
+      native_session_id: receipt.nativeSessionRef!.sessionId,
+      claim_id: receipt.executionId,
+      kind: 'execution'
+    });
+  });
+
+  it('replays approval_not_found instead of turning a missing request into success', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root, {
+      hooks: {
+        onPrompt(context) {
+          const permission = {
+            id: 'perm_present_for_missing_test',
+            sessionID: context.session.id,
+            action: 'file.write',
+            resources: ['present.txt']
+          };
+          context.addPermission(permission);
+          context.emit({ type: 'permission.asked', data: permission });
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const receipt = await start(run, runtimeId, { text: 'missing approval replay' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(receipt.executionId!);
+      return value.state === 'waiting' ? value : undefined;
+    });
+    const reply = {
+      operationId: operationId(),
+      requestId: 'perm_does_not_exist',
+      decision: 'once' as const
+    };
+    await expect(
+      run.runtime.executions.replyApproval(receipt.executionId!, reply)
+    ).rejects.toMatchObject({ reasonCode: 'approval_not_found' });
+    await expect(
+      run.runtime.executions.replyApproval(receipt.executionId!, reply)
+    ).rejects.toMatchObject({ reasonCode: 'approval_not_found' });
+    const pending = run.server.permissions.get(receipt.nativeSessionRef!.sessionId)!;
+    expect(pending.some((permission) => permission.id === 'perm_present_for_missing_test')).toBe(true);
+    await run.runtime.close();
+  });
+
+  it('does not allow a direct native move while an execution owns the Session', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const target = temporaryDirectory();
+    temporaryDirectories.push(target);
+    const run = harness(root, {
+      hooks: {
+        onPrompt(context) {
+          const permission = {
+            id: 'perm_move_owner',
+            sessionID: context.session.id,
+            action: 'file.write',
+            resources: ['move.txt']
+          };
+          context.addPermission(permission);
+          context.emit({ type: 'permission.asked', data: permission });
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const receipt = await start(run, runtimeId, { text: 'direct move ownership' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(receipt.executionId!);
+      return value.state === 'waiting' ? value : undefined;
+    });
+    await expect(
+      run.runtime.nativeSessions.moveSession(receipt.nativeSessionRef!.sessionId, target)
+    ).rejects.toMatchObject({ reasonCode: 'session_busy' });
+    await run.runtime.close();
+  });
+
+  it('replays the original busy permission receipt for the same operation', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root, {
+      hooks: {
+        onPrompt(context) {
+          const permission = {
+            id: 'perm_busy_replay',
+            sessionID: context.session.id,
+            action: 'file.write',
+            resources: ['busy.txt']
+          };
+          context.addPermission(permission);
+          context.emit({ type: 'permission.asked', data: permission });
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const receipt = await start(run, runtimeId, { text: 'busy permission replay' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(receipt.executionId!);
+      return value.state === 'waiting' ? value : undefined;
+    });
+    const reference = receipt.nativeSessionRef!;
+    const policy = await run.runtime.nativeSessions.getPermissions(reference);
+    const operation = operationId();
+    const request = {
+      operationId: operation,
+      expectedRevision: policy.revision,
+      rules: [{ action: 'read', resource: 'busy.txt', effect: 'ask' }] as const
+    };
+    const first = await run.runtime.nativeSessions.updatePermissions(reference, request);
+    expect(first).toMatchObject({ status: 'busy', reasonCode: 'session_busy' });
+    const replay = await run.runtime.nativeSessions.updatePermissions(reference, request);
+    expect(replay).toEqual(first);
+    expect(run.server.sessionPatches).toHaveLength(0);
+    await run.runtime.close();
   });
 
   it('reads a persisted operation from a fresh module without dispatching again', async () => {

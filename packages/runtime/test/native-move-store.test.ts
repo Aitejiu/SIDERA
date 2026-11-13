@@ -157,7 +157,7 @@ describe('runtime move reservation store transitions', () => {
   });
 
   it('backfills reservation identity for a pre-0003 pending move without losing it', () => {
-    expect(RUNTIME_SCHEMA_VERSION).toBe(7);
+    expect(RUNTIME_SCHEMA_VERSION).toBe(8);
     const db = databaseThrough(2);
     insertSession(db, '/d0');
     db.prepare(
@@ -239,6 +239,7 @@ describe('runtime session claims and terminal immutability', () => {
       '2026-11-13T00:00:02.000Z'
     );
     for (const statement of runtimeMigrations[6]!.statements) db.exec(statement);
+    for (const statement of runtimeMigrations[7]!.statements) db.exec(statement);
     const store = new RuntimeStore(db as unknown as RuntimeDatabase);
     expect(store.getExecution(succeededId)).toMatchObject({
       state: 'succeeded',
@@ -259,6 +260,108 @@ describe('runtime session claims and terminal immutability', () => {
       db.prepare('SELECT status, phase FROM runtime_permission_operations WHERE operation_id = ?')
         .get('legacy-permission-operation')
     ).toMatchObject({ status: 'unknown', phase: 'acknowledged' });
+  });
+
+  it('returns busy on reopen when another execution still owns the Session', () => {
+    const db = databaseThrough();
+    insertSession(db, '/d0');
+    const store = new RuntimeStore(db as unknown as RuntimeDatabase);
+    const now = '2026-11-13T00:00:00.000Z';
+    const other = randomUUID();
+    db.prepare(
+      `INSERT INTO runtime_executions
+       (execution_id, operation_id, runtime_id, scope_id, native_session_id, preparation_id,
+        state, reason_code, requested_model_json, claim_active, created_at, updated_at)
+       VALUES (?, ?, '11111111-1111-4111-8111-111111111111',
+        '22222222-2222-4222-8222-222222222222', ?, NULL, 'running',
+        NULL, '{}', 1, ?, ?)`
+    ).run(other, randomUUID(), SESSION_ID, now, now);
+    expect(
+      store.tryReopenExecution({
+        executionId: other,
+        runtimeId: '11111111-1111-4111-8111-111111111111',
+        nativeSessionId: SESSION_ID,
+        maxActivePerRuntime: 4,
+        now
+      })
+    ).toMatchObject({ status: 'not_reopenable' });
+    // A failed claim that never got a native input is reopenable only when the
+    // Session has no other active execution.
+    const failed = randomUUID();
+    db.prepare(
+      `INSERT INTO runtime_executions
+       (execution_id, operation_id, runtime_id, scope_id, native_session_id, preparation_id,
+        state, reason_code, requested_model_json, claim_active, created_at, updated_at)
+       VALUES (?, ?, '11111111-1111-4111-8111-111111111111',
+        '22222222-2222-4222-8222-222222222222', ?, NULL, 'failed',
+        'session_busy', '{}', 0, ?, ?)`
+    ).run(failed, randomUUID(), SESSION_ID, now, now);
+    expect(
+      store.tryReopenExecution({
+        executionId: failed,
+        runtimeId: '11111111-1111-4111-8111-111111111111',
+        nativeSessionId: SESSION_ID,
+        maxActivePerRuntime: 4,
+        now
+      })
+    ).toEqual({ status: 'session_busy' });
+  });
+
+  it('records a busy permission receipt atomically for replay', () => {
+    const db = databaseThrough();
+    insertSession(db, '/d0');
+    const store = new RuntimeStore(db as unknown as RuntimeDatabase);
+    const now = '2026-11-13T00:00:00.000Z';
+    const operation = randomUUID();
+    store.recordPermissionOperation({
+      operationId: operation,
+      requestHash: 'hash',
+      nativeSessionId: SESSION_ID,
+      runtimeId: '11111111-1111-4111-8111-111111111111',
+      expectedRevision: 'perm_sha256:old',
+      receiptJson: '{"status":"busy","reasonCode":"session_busy"}',
+      now
+    });
+    expect(store.getPermissionOperation(operation)).toMatchObject({
+      status: 'busy',
+      receiptJson: '{"status":"busy","reasonCode":"session_busy"}',
+      phase: 'done'
+    });
+    expect(
+      store.setPermissionOperationReceipt(operation, 'unknown', '{"status":"unknown"}', now)
+    ).toBe(false);
+  });
+
+  it('replays a persisted approval not_pending rejection', () => {
+    const db = databaseThrough();
+    insertSession(db, '/d0');
+    const store = new RuntimeStore(db as unknown as RuntimeDatabase);
+    const now = '2026-11-13T00:00:00.000Z';
+    const executionId = randomUUID();
+    const operationId = randomUUID();
+    db.prepare(
+      `INSERT INTO runtime_executions
+       (execution_id, operation_id, runtime_id, scope_id, native_session_id, preparation_id,
+        state, reason_code, requested_model_json, claim_active, created_at, updated_at)
+       VALUES (?, ?, '11111111-1111-4111-8111-111111111111',
+        '22222222-2222-4222-8222-222222222222', ?, NULL, 'unknown', 'runtime_closed',
+        '{}', 1, ?, ?)`
+    ).run(executionId, operationId, SESSION_ID, now, now);
+    db.prepare(
+      `INSERT INTO runtime_execution_approvals
+       (execution_id, request_id, operation_id, decision, message, status, reason_code,
+        created_at, updated_at)
+       VALUES (?, 'perm_missing', ?, 'once', NULL, 'not_pending', 'approval_not_found', ?, ?)`
+    ).run(executionId, operationId, now, now);
+    expect(
+      store.beginApprovalReply({
+        executionId,
+        requestId: 'perm_missing',
+        operationId,
+        decision: 'once',
+        now
+      })
+    ).toEqual({ status: 'not_pending' });
   });
 
   it('never regresses an applied permission receipt and fences one dispatch', () => {

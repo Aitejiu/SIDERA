@@ -29,7 +29,13 @@ const SENSITIVE_EXACT = new Set([
   'env'
 ]);
 
+const SENSITIVE_SEGMENT =
+  /(?:^|[_-])(authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?key|private[_-]?key|headers?|environment|env)(?:$|[_-])/i;
+
 function isSensitiveKey(key: string): boolean {
+  // Preserve the original delimiter-separated semantics (db_password,
+  // request_headers) while also covering camelCase/concatenated forms.
+  if (SENSITIVE_SEGMENT.test(key)) return true;
   const normalized = key.replace(/[_-]/g, '').toLowerCase();
   if (SENSITIVE_EXACT.has(normalized)) return true;
   return (

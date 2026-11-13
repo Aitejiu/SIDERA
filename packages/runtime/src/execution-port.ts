@@ -62,6 +62,8 @@ export interface NativeExecutionPort {
 export interface NativeRecoveryPort extends NativeExecutionPort {
   /** True only while the execution's original preparation process is managed. */
   readonly originalProcessAvailable: boolean;
+  /** Managed, definitively closed, or not provable from another facade. */
+  readonly originalProcessState: 'managed' | 'closed' | 'unknown';
 }
 
 export interface NativeExecutionPortProvider {

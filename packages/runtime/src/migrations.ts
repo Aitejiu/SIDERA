@@ -3,7 +3,7 @@ export interface ModuleMigration {
   readonly statements: readonly string[];
 }
 
-export const RUNTIME_SCHEMA_VERSION = 7;
+export const RUNTIME_SCHEMA_VERSION = 8;
 
 export const runtimeMigrations: readonly ModuleMigration[] = [
   {
@@ -249,6 +249,13 @@ export const runtimeMigrations: readonly ModuleMigration[] = [
            SELECT 1 FROM runtime_session_claims AS existing
            WHERE existing.native_session_id = runtime_executions.native_session_id
          );`
+    ]
+  },
+  {
+    id: '0008-runtime-current-turn-started-boundary',
+    statements: [
+      `ALTER TABLE runtime_executions ADD COLUMN started_durable_aggregate_id TEXT;`,
+      `ALTER TABLE runtime_executions ADD COLUMN started_durable_seq INTEGER;`
     ]
   }
 ];
