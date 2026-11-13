@@ -178,6 +178,20 @@ export interface RuntimeExecutionServiceOptions {
   readonly recoveryTimeoutMs?: number;
 }
 
+const WINDOW_MAX_PAGES = 20;
+const WINDOW_MAX_MESSAGES = 2000;
+
+type RouteStatus = 'matched' | 'unverified' | 'mismatch';
+
+type InputWindowResult =
+  | {
+      readonly complete: true;
+      readonly input: NativeSessionMessage;
+      readonly assistants: readonly NativeSessionMessage[];
+      readonly hasNextUser: boolean;
+    }
+  | { readonly complete: false; readonly reasonCode: string };
+
 type RecoveryOutcome =
   | {
       readonly kind: 'resolved';
@@ -943,22 +957,28 @@ export class RuntimeExecutionService {
       return this.#snapshot(this.#execution(executionId));
     }
 
-    let assistants: readonly NativeSessionMessage[];
+    let window: InputWindowResult;
     try {
-      assistants = await this.#assistantMessagesAfter(
-        port,
-        inputMessage,
-        execution.baselineMessageId
-      );
+      window = await this.#readInputWindow(port, execution.nativeInputId);
     } catch {
       this.#store.updateExecutionState(
         executionId,
         'unknown',
-        'reconcile_read_failed',
+        'reconcile_window_unverified',
         this.#now()
       );
       return this.#snapshot(this.#execution(executionId));
     }
+    if (!window.complete) {
+      this.#store.updateExecutionState(
+        executionId,
+        'unknown',
+        'reconcile_window_unverified',
+        this.#now()
+      );
+      return this.#snapshot(this.#execution(executionId));
+    }
+    const assistants = window.assistants;
 
     if (assistants.length > 0) {
       const latestForSnapshot = assistants[assistants.length - 1]!;
@@ -976,19 +996,21 @@ export class RuntimeExecutionService {
       });
     }
 
-    for (const message of assistants) {
-      const route = await this.#validateAssistantRoute(executionId, port, message);
-      if (route === 'mismatch') return this.#snapshot(this.#execution(executionId));
-      if (route === 'unverified') {
-        this.#store.updateExecutionState(
-          executionId,
-          'unknown',
-          'route_unverified',
-          this.#now()
-        );
-        return this.#snapshot(this.#execution(executionId));
-      }
+    const windowRoute = this.#classifyWindowRoutes(execution, assistants);
+    if (windowRoute.status === 'mismatch' && windowRoute.mismatch !== undefined) {
+      this.#failRouteMismatch(executionId, windowRoute.mismatch);
+      return this.#snapshot(this.#execution(executionId));
     }
+    if (windowRoute.status === 'unverified') {
+      this.#store.updateExecutionState(
+        executionId,
+        'unknown',
+        'route_unverified',
+        this.#now()
+      );
+      return this.#snapshot(this.#execution(executionId));
+    }
+    this.#recordReportedModel(executionId, windowRoute.matched);
 
     const latest = assistants[assistants.length - 1];
     const busy = sessionIsBusy(native);
@@ -1005,11 +1027,55 @@ export class RuntimeExecutionService {
         assistantMessageId: latest?.id ?? null,
         observedMessages: assistants.length,
         nativeBusy: busy,
-        nativeOutcome: native.outcome ?? null
+        nativeOutcome: window.hasNextUser ? null : (native.outcome ?? null),
+        hasNextUser: window.hasNextUser
       },
       occurredAt: now,
       nativeEventId: `local:reconcile:${execution.nativeInputId}:${latest?.id ?? 'none'}:${busy ? 'busy' : 'idle'}`
     });
+
+    // Once a newer user exists, current Session outcome/idle belongs to that
+    // turn. Only the already-bounded old window may determine the old result.
+    if (window.hasNextUser) {
+      if (latest === undefined) {
+        this.#store.updateExecutionState(
+          executionId,
+          'unknown',
+          'window_superseded_by_next_user',
+          now
+        );
+        return this.#snapshot(this.#execution(executionId));
+      }
+      if (latest.finish === 'tool-calls') {
+        this.#store.updateExecutionState(
+          executionId,
+          'unknown',
+          'tool_calls_in_progress',
+          now
+        );
+        return this.#snapshot(this.#execution(executionId));
+      }
+      if (this.#completed(latest)) {
+        const failed = this.#failed(latest);
+        this.#finish(
+          executionId,
+          failed ? 'failed' : 'succeeded',
+          'reconciled_message_terminal',
+          {
+            outcome: failed ? 'failed' : 'succeeded',
+            assistantMessageId: latest.id
+          }
+        );
+      } else {
+        this.#store.updateExecutionState(
+          executionId,
+          'unknown',
+          'window_terminal_unverified',
+          now
+        );
+      }
+      return this.#snapshot(this.#execution(executionId));
+    }
 
     if (
       !busy &&
@@ -1390,19 +1456,21 @@ export class RuntimeExecutionService {
     const sessionId = execution.nativeSessionId!;
     const inputId = execution.nativeInputId!;
     let native: NativeSessionInfo;
-    let input: NativeSessionMessage;
-    let messages: readonly NativeSessionMessage[];
+    let window: InputWindowResult;
     let inbox: readonly import('./adapters/opencode/protocol.js').NativeInboxItem[];
     let approvals: readonly import('./adapters/opencode/protocol.js').NativePermissionRequest[];
     try {
       native = await port.readSession();
-      input = await port.getMessage(inputId);
-      messages = await port.listMessages('asc');
+      window = await this.#readInputWindow(port, inputId);
       inbox = await port.listInbox();
       approvals = await port.listPermissionRequests();
     } catch {
       return { kind: 'rejected', reasonCode: 'recovery_input_unverified' };
     }
+    if (!window.complete) {
+      return { kind: 'rejected', reasonCode: `recovery_${window.reasonCode}` };
+    }
+    const input = window.input;
     if (native.id !== sessionId) {
       return { kind: 'rejected', reasonCode: 'recovery_session_mismatch' };
     }
@@ -1436,9 +1504,7 @@ export class RuntimeExecutionService {
     if (inputText === undefined || inputText.trim() === '') {
       return { kind: 'rejected', reasonCode: 'recovery_input_text_unverified' };
     }
-    const users = messages.filter((message) => message.type === 'user');
-    const latestUser = users[users.length - 1];
-    if (latestUser?.id !== input.id) {
+    if (window.hasNextUser) {
       return { kind: 'rejected', reasonCode: 'recovery_newer_input' };
     }
     if (inbox.length > 0) {
@@ -1449,23 +1515,34 @@ export class RuntimeExecutionService {
     }
 
     if (!sessionIsBusy(native)) {
-      const assistants = messages.filter(
-        (message) =>
-          message.type === 'assistant' &&
-          (messageCreated(message) ?? 0) >= (messageCreated(input) ?? 0)
-      );
+      const assistants = window.assistants;
       const latest = assistants[assistants.length - 1];
       if (latest?.finish === 'tool-calls') {
         return { kind: 'rejected', reasonCode: 'recovery_native_outcome_unverified' };
       }
       if (latest !== undefined && this.#completed(latest)) {
-        const route = this.#recoveryRouteStatus(execution, assistants);
-        if (route === 'mismatch') {
-          return { kind: 'rejected', reasonCode: 'recovery_route_mismatch' };
+        const route = this.#classifyWindowRoutes(execution, assistants);
+        if (route.status === 'mismatch' && route.mismatch !== undefined) {
+          if (execution.nativeSessionId !== undefined) {
+            this.#store.updateSessionState(execution.nativeSessionId, 'route_mismatch');
+          }
+          return {
+            kind: 'resolved',
+            state: 'failed',
+            reasonCode: 'route_mismatch',
+            assistantMessageId: route.mismatch.id
+          };
         }
-        if (route === 'unverified') {
+        if (route.status === 'unverified') {
+          this.#store.updateExecutionState(
+            execution.executionId,
+            'unknown',
+            'route_unverified',
+            this.#now()
+          );
           return { kind: 'rejected', reasonCode: 'recovery_route_unverified' };
         }
+        this.#recordReportedModel(execution.executionId, route.matched);
         const failed = this.#failed(latest);
         return {
           kind: 'resolved',
@@ -1669,6 +1746,44 @@ export class RuntimeExecutionService {
     if (terminal !== undefined && !idle) {
       return { kind: 'unknown', reasonCode: 'recovery_idle_not_observed' };
     }
+    let recoveryWindow: InputWindowResult | undefined;
+    let recoveryAssistants: readonly NativeSessionMessage[] = [];
+    if (terminal !== undefined) {
+      try {
+        recoveryWindow = await this.#readInputWindow(port, input.id);
+      } catch {
+        return { kind: 'unknown', reasonCode: 'recovery_window_unverified' };
+      }
+      if (!recoveryWindow.complete) {
+        return { kind: 'unknown', reasonCode: 'recovery_window_unverified' };
+      }
+      if (recoveryWindow.hasNextUser) {
+        return { kind: 'unknown', reasonCode: 'recovery_newer_input' };
+      }
+      recoveryAssistants = recoveryWindow.assistants;
+      const recoveryRoute = this.#classifyWindowRoutes(execution, recoveryAssistants);
+      if (recoveryRoute.status === 'mismatch' && recoveryRoute.mismatch !== undefined) {
+        if (execution.nativeSessionId !== undefined) {
+          this.#store.updateSessionState(execution.nativeSessionId, 'route_mismatch');
+        }
+        return {
+          kind: 'resolved',
+          state: 'failed',
+          reasonCode: 'route_mismatch',
+          assistantMessageId: recoveryRoute.mismatch.id
+        };
+      }
+      if (recoveryRoute.status === 'unverified') {
+        this.#store.updateExecutionState(
+          execution.executionId,
+          'unknown',
+          'route_unverified',
+          this.#now()
+        );
+        return { kind: 'unknown', reasonCode: 'recovery_route_unverified' };
+      }
+      this.#recordReportedModel(execution.executionId, recoveryRoute.matched);
+    }
     if (terminal !== undefined) {
       if (terminal.state === 'interrupted') {
         const reason = record(terminal.event.data)?.reason;
@@ -1677,36 +1792,6 @@ export class RuntimeExecutionService {
         }
         if (reason !== 'user' || !interrupted || !interruptAcknowledged) {
           return { kind: 'unknown', reasonCode: 'recovery_interrupt_unverified' };
-        }
-        let interruptedAssistants: readonly NativeSessionMessage[];
-        try {
-          interruptedAssistants = (await port.listMessages('asc')).filter(
-            (message) =>
-              message.type === 'assistant' &&
-              (messageCreated(message) ?? 0) >= (messageCreated(input) ?? 0)
-          );
-        } catch {
-          return { kind: 'unknown', reasonCode: 'recovery_final_unverified' };
-        }
-        const interruptedRoute = this.#recoveryRouteStatus(
-          execution,
-          interruptedAssistants
-        );
-        if (interruptedRoute === 'mismatch') {
-          if (execution.nativeSessionId !== undefined) {
-            this.#store.updateSessionState(execution.nativeSessionId, 'route_mismatch');
-          }
-          return {
-            kind: 'resolved',
-            state: 'failed',
-            reasonCode: 'route_mismatch',
-            ...(interruptedAssistants.length === 0
-              ? {}
-              : { assistantMessageId: interruptedAssistants[interruptedAssistants.length - 1]!.id })
-          };
-        }
-        if (interruptedRoute === 'unverified') {
-          return { kind: 'unknown', reasonCode: 'recovery_route_unverified' };
         }
         return {
           kind: 'resolved',
@@ -1721,33 +1806,7 @@ export class RuntimeExecutionService {
       // A terminal is not enough on its own. The persisted assistant message
       // must agree; an aborted final step cannot become a normal success from
       // an empty drain/terminal.
-      let finalAssistant: NativeSessionMessage | undefined;
-      try {
-        const inputMessage = await port.getMessage(input.id);
-        const assistants = (await port.listMessages('asc')).filter(
-          (message) =>
-            message.type === 'assistant' &&
-            (messageCreated(message) ?? 0) >= (messageCreated(inputMessage) ?? 0)
-        );
-        finalAssistant = assistants[assistants.length - 1];
-        const route = this.#recoveryRouteStatus(execution, assistants);
-        if (route === 'mismatch') {
-          if (execution.nativeSessionId !== undefined) {
-            this.#store.updateSessionState(execution.nativeSessionId, 'route_mismatch');
-          }
-          return {
-            kind: 'resolved',
-            state: 'failed',
-            reasonCode: 'route_mismatch',
-            ...(finalAssistant === undefined ? {} : { assistantMessageId: finalAssistant.id })
-          };
-        }
-        if (route === 'unverified') {
-          return { kind: 'unknown', reasonCode: 'recovery_route_unverified' };
-        }
-      } catch {
-        return { kind: 'unknown', reasonCode: 'recovery_final_unverified' };
-      }
+      const finalAssistant = recoveryAssistants[recoveryAssistants.length - 1];
       const terminalFacts = {
         interruptRequested: interrupted,
         interruptAcknowledged,
@@ -1789,47 +1848,173 @@ export class RuntimeExecutionService {
     return { kind: 'unknown', reasonCode: 'recovery_terminal_not_observed' };
   }
 
-  async #assistantMessagesAfter(
+  async #readInputWindow(
     port: NativeExecutionPort,
-    input: NativeSessionMessage,
-    baselineMessageId?: string
-  ): Promise<readonly NativeSessionMessage[]> {
-    const inputTime = messageCreated(input);
-    const assistants: NativeSessionMessage[] = [];
+    inputId: string
+  ): Promise<InputWindowResult> {
+    let input: NativeSessionMessage;
+    try {
+      input = await port.getMessage(inputId);
+    } catch {
+      return { complete: false, reasonCode: 'window_input_unavailable' };
+    }
+    if (input.id !== inputId || input.type !== 'user') {
+      return { complete: false, reasonCode: 'window_input_unverified' };
+    }
+    const candidates: NativeSessionMessage[] = [];
+    const seenCursors = new Set<string>();
     let cursor: string | undefined;
-    for (let pageCount = 0; pageCount < 20; pageCount += 1) {
-      const page = await port.listMessagesPage({
-        order: 'desc',
-        limit: 100,
-        ...(cursor === undefined ? {} : { cursor })
-      });
-      let reachedOlder = false;
-      for (const message of page.messages) {
-        if (baselineMessageId !== undefined && message.id === baselineMessageId) {
-          reachedOlder = true;
-          break;
-        }
-        const created = messageCreated(message);
-        if (
-          message.id !== input.id &&
-          inputTime !== undefined &&
-          created !== undefined &&
-          created < inputTime
-        ) {
-          reachedOlder = true;
-          break;
-        }
-        if (message.id !== input.id && message.type === 'assistant') {
-          assistants.push(message);
-        }
+    let found = false;
+    let hasNextUser = false;
+    let seenMessages = 0;
+    for (let pageCount = 0; pageCount < WINDOW_MAX_PAGES; pageCount += 1) {
+      let page: import('./adapters/opencode/protocol.js').NativeMessagesPage;
+      try {
+        page = await port.listMessagesPage({
+          order: 'desc',
+          limit: 100,
+          ...(cursor === undefined ? {} : { cursor })
+        });
+      } catch {
+        return { complete: false, reasonCode: 'window_read_failed' };
       }
+      if (page.messages.length === 0) break;
+      for (const message of page.messages) {
+        seenMessages += 1;
+        if (seenMessages > WINDOW_MAX_MESSAGES) {
+          return { complete: false, reasonCode: 'window_limit_reached' };
+        }
+        if (message.id === input.id) {
+          found = true;
+          break;
+        }
+        if (message.type === 'user') {
+          // A newer user starts the next turn. Drop all candidates seen after
+          // it; only assistants between that user and the original input
+          // belong to this turn.
+          hasNextUser = true;
+          candidates.length = 0;
+          continue;
+        }
+        if (message.type === 'assistant') candidates.push(message);
+      }
+      if (found) break;
       const next = page.cursor.next;
-      if (reachedOlder || next === undefined || next === null) break;
+      if (next === undefined || next === null) break;
+      if (next === cursor || seenCursors.has(next)) {
+        return { complete: false, reasonCode: 'window_cursor_stalled' };
+      }
+      seenCursors.add(next);
       cursor = next;
     }
-    return assistants.sort(
-      (left, right) => (messageCreated(left) ?? 0) - (messageCreated(right) ?? 0)
+    if (!found) return { complete: false, reasonCode: 'window_input_not_found' };
+    // candidates were collected newest-to-oldest; restore Native order.
+    return {
+      complete: true,
+      input,
+      assistants: candidates.reverse(),
+      hasNextUser
+    };
+  }
+
+  #classifyAssistantRoute(
+    execution: RuntimeExecutionRow,
+    message: NativeSessionMessage
+  ): RouteStatus {
+    const preparation =
+      execution.preparationId === undefined
+        ? undefined
+        : this.#store.getPreparation(execution.preparationId);
+    const model = message.model;
+    if (!preparation || !model) return 'unverified';
+    const alias = providerAliasFor(preparation.snapshotHash);
+    if (model.providerID !== alias || model.id !== execution.requestedModel.modelId) {
+      return 'mismatch';
+    }
+    if (
+      execution.requestedModel.variant !== undefined &&
+      model.variant === undefined
+    ) {
+      return 'unverified';
+    }
+    if (model.variant !== execution.requestedModel.variant) return 'mismatch';
+    return 'matched';
+  }
+
+  #classifyWindowRoutes(
+    execution: RuntimeExecutionRow,
+    assistants: readonly NativeSessionMessage[]
+  ): {
+    readonly status: RouteStatus;
+    readonly matched: readonly NativeSessionMessage[];
+    readonly mismatch?: NativeSessionMessage;
+    readonly unverified: boolean;
+  } {
+    const matched: NativeSessionMessage[] = [];
+    let unverified = false;
+    for (const message of assistants) {
+      const status = this.#classifyAssistantRoute(execution, message);
+      if (status === 'mismatch') {
+        return { status: 'mismatch', matched, mismatch: message, unverified };
+      }
+      if (status === 'unverified') {
+        unverified = true;
+      } else {
+        matched.push(message);
+      }
+    }
+    return {
+      status: unverified ? 'unverified' : 'matched',
+      matched,
+      unverified
+    };
+  }
+
+  #recordReportedModel(executionId: string, matched: readonly NativeSessionMessage[]): void {
+    const execution = this.#store.getExecution(executionId);
+    if (!execution || execution.reportedModel !== undefined) return;
+    const message = matched[0];
+    if (!message?.model) return;
+    this.#store.updateExecutionReportedModel(
+      executionId,
+      {
+        providerId: execution.requestedModel.providerId,
+        modelId: message.model.id,
+        ...(message.model.variant === undefined
+          ? {}
+          : { variant: message.model.variant })
+      },
+      this.#now()
     );
+  }
+
+  #failRouteMismatch(executionId: string, message: NativeSessionMessage): void {
+    const execution = this.#store.getExecution(executionId);
+    const preparation =
+      execution?.preparationId === undefined
+        ? undefined
+        : this.#store.getPreparation(execution.preparationId);
+    const alias = preparation === undefined
+      ? undefined
+      : providerAliasFor(preparation.snapshotHash);
+    if (execution?.nativeSessionId !== undefined) {
+      this.#store.updateSessionState(execution.nativeSessionId, 'route_mismatch');
+    }
+    this.#finish(executionId, 'failed', 'route_mismatch', {
+      outcome: 'failed',
+      reason: 'route_mismatch',
+      assistantMessageId: message.id,
+      observedModel: {
+        providerMatched:
+          alias === undefined || message.model === undefined
+            ? null
+            : message.model.providerID === alias,
+        modelId: message.model?.id ?? null,
+        ...(message.model?.variant === undefined
+          ? {}
+          : { variant: message.model.variant })
+      }
+    });
   }
 
   async moveSession(reference: NativeSessionRef, directory: string): Promise<NativeSessionRef> {
@@ -2867,30 +3052,6 @@ export class RuntimeExecutionService {
     }
   }
 
-  #recoveryRouteStatus(
-    execution: RuntimeExecutionRow,
-    assistants: readonly NativeSessionMessage[]
-  ): 'matched' | 'unverified' | 'mismatch' {
-    const preparation = execution.preparationId === undefined
-      ? undefined
-      : this.#store.getPreparation(execution.preparationId);
-    if (!preparation) return 'unverified';
-    const alias = providerAliasFor(preparation.snapshotHash);
-    let unverified = false;
-    for (const message of assistants) {
-      if (message.model === undefined) {
-        unverified = true;
-        continue;
-      }
-      if (
-        !nativeModelMatches(message.model, alias, execution.requestedModel)
-      ) {
-        return 'mismatch';
-      }
-    }
-    return unverified ? 'unverified' : 'matched';
-  }
-
   #finalAssistantSnapshot(
     messages: readonly NativeSessionMessage[]
   ): Readonly<Record<string, unknown>> {
@@ -2972,38 +3133,34 @@ export class RuntimeExecutionService {
   async #finalRouteCheck(executionId: string, port: NativeExecutionPort): Promise<boolean> {
     const execution = this.#store.getExecution(executionId);
     if (!execution || execution.nativeInputId === undefined) return true;
-    const unverified = (): false => {
+    const unknown = (reasonCode: string): false => {
       if (!isTerminal(this.#execution(executionId).state)) {
         this.#store.updateExecutionState(
           executionId,
           'unknown',
-          'route_unverified',
+          reasonCode,
           this.#now()
         );
       }
       return false;
     };
-    let input: NativeSessionMessage;
+    let window: InputWindowResult;
     try {
-      input = await port.getMessage(execution.nativeInputId);
+      window = await this.#readInputWindow(port, execution.nativeInputId);
     } catch {
-      return unverified();
+      return unknown('window_unverified');
     }
-    let assistants: readonly NativeSessionMessage[];
-    try {
-      assistants = await this.#assistantMessagesAfter(
-        port,
-        input,
-        execution.baselineMessageId
-      );
-    } catch {
-      return unverified();
+    if (!window.complete) return unknown('window_unverified');
+    if (window.hasNextUser && window.assistants.length === 0) {
+      return unknown('window_superseded_by_next_user');
     }
-    for (const message of assistants) {
-      const route = await this.#validateAssistantRoute(executionId, port, message);
-      if (route === 'mismatch') return false;
-      if (route === 'unverified') return unverified();
+    const route = this.#classifyWindowRoutes(execution, window.assistants);
+    if (route.status === 'mismatch' && route.mismatch !== undefined) {
+      this.#failRouteMismatch(executionId, route.mismatch);
+      return false;
     }
+    if (route.status === 'unverified') return unknown('route_unverified');
+    this.#recordReportedModel(executionId, route.matched);
     return true;
   }
 
@@ -3026,65 +3183,14 @@ export class RuntimeExecutionService {
     }
     const execution = this.#store.getExecution(executionId);
     if (!execution) return 'unverified';
-    const preparation =
-      execution.preparationId === undefined
-        ? undefined
-        : this.#store.getPreparation(execution.preparationId);
-    const model = message.model;
-    if (!preparation || !model) return 'unverified';
-    const alias = providerAliasFor(preparation.snapshotHash);
-    if (model.providerID !== alias || model.id !== execution.requestedModel.modelId) {
-      const failedExecution = this.#store.getExecution(executionId);
-      if (failedExecution?.nativeSessionId !== undefined) {
-        this.#store.updateSessionState(failedExecution.nativeSessionId, 'route_mismatch');
-      }
-      this.#finish(executionId, 'failed', 'route_mismatch', {
-        outcome: 'failed',
-        reason: 'route_mismatch',
-        assistantMessageId: message.id,
-        observedModel: {
-          providerMatched: model.providerID === alias,
-          modelId: model.id,
-          ...(model.variant === undefined ? {} : { variant: model.variant })
-        }
-      });
+    const status = this.#classifyAssistantRoute(execution, message);
+    if (status === 'mismatch') {
+      this.#failRouteMismatch(executionId, message);
       return 'mismatch';
     }
-    if (
-      execution.requestedModel.variant !== undefined &&
-      model.variant === undefined
-    ) {
-      return 'unverified';
-    }
-    if (model.variant !== execution.requestedModel.variant) {
-      const failedExecution = this.#store.getExecution(executionId);
-      if (failedExecution?.nativeSessionId !== undefined) {
-        this.#store.updateSessionState(failedExecution.nativeSessionId, 'route_mismatch');
-      }
-      this.#finish(executionId, 'failed', 'route_mismatch', {
-        outcome: 'failed',
-        reason: 'route_mismatch',
-        assistantMessageId: message.id,
-        observedModel: {
-          providerMatched: model.providerID === alias,
-          modelId: model.id,
-          ...(model.variant === undefined ? {} : { variant: model.variant })
-        }
-      });
-      return 'mismatch';
-    }
+    if (status === 'unverified') return 'unverified';
     run?.validatedAssistantIds.add(message.id);
-    if (execution.reportedModel === undefined) {
-      this.#store.updateExecutionReportedModel(
-        executionId,
-        {
-          providerId: execution.requestedModel.providerId,
-          modelId: model.id,
-          ...(model.variant === undefined ? {} : { variant: model.variant })
-        },
-        this.#now()
-      );
-    }
+    this.#recordReportedModel(executionId, [message]);
     return 'matched';
   }
 

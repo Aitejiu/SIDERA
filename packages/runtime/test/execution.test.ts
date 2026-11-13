@@ -3936,3 +3936,235 @@ describe('W04B controlled step A diagnostics', () => {
     }
   });
 });
+
+describe('W04B controlled step B1 window and route', () => {
+  it('classifies missing variant in a recovery interrupted window as unverified/unknown', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const firstRun = harness(root, {
+      hooks: {
+        beforePrompt() { return 'throw'; },
+        onInterrupt() { return true; },
+        onRecoveryWake(context) {
+          const aggregate = `session:${context.session.id}`;
+          context.emit({ type: 'session.execution.started', created: 100, data: {}, durable: { aggregateID: aggregate, seq: 940, version: 1 } });
+          context.emit({ type: 'session.execution.interrupted', created: 120, data: { reason: 'user' }, durable: { aggregateID: aggregate, seq: 941, version: 1 } });
+          context.emit({ type: 'session.idle', created: 130, data: {} });
+        }
+      }
+    });
+    const runtimeId = await registered(firstRun);
+    const first = await start(firstRun, runtimeId, { text: 'B1 recovery variant' });
+    const executionId = first.executionId!;
+    const sessionId = first.nativeSessionRef!.sessionId;
+    const session = firstRun.server.sessions.get(sessionId)!;
+    const base = exactInputCreated(firstRun, executionId, sessionId);
+    firstRun.server.messages.get(sessionId)!.push({
+      id: 'msg_b1_variant_assistant', sessionID: sessionId, type: 'assistant',
+      time: { created: base + 1, completed: base + 1 }, agent: session.agent,
+      model: { providerID: session.model.providerID, id: session.model.id },
+      content: [{ type: 'text', text: 'variant missing' }], finish: 'stop'
+    });
+    await firstRun.runtime.close();
+    const second = secondRuntime(firstRun, root, { recoveryTimeoutMs: 200 });
+    try {
+      await second.nativeSessions.prepare({ runtimeId, scopeId: SCOPE_ID, workspaceDirectory: root, settings: settings() });
+      const receipt = await second.executions.recoverExecution(executionId, { operationId: operationId(), intent: 'cancel' });
+      console.log('B1-RECOVERY-VARIANT', JSON.stringify(receipt));
+      expect(receipt.status).toBe('unknown');
+      expect(receipt.reasonCode).toBe('recovery_route_unverified');
+      expect((await second.executions.observe(executionId)).reasonCode).toBe('route_unverified');
+    } finally { await second.close(); }
+  });
+
+  it('prioritizes a later mismatch over the first unverified assistant in ordinary final', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root, {
+      hooks: {
+        onPrompt(context) {
+          const session = context.session;
+          context.addMessage({
+            id: 'msg_b1_final_unverified', sessionID: session.id, type: 'assistant',
+            time: { created: Date.now(), completed: Date.now() }, agent: session.agent,
+            content: [{ type: 'text', text: 'missing model' }], finish: 'stop'
+          });
+          context.addMessage({
+            id: 'msg_b1_final_mismatch', sessionID: session.id, type: 'assistant',
+            time: { created: Date.now() + 1, completed: Date.now() + 1 }, agent: session.agent,
+            model: { providerID: 'wrong-provider', id: 'wrong-model', variant: 'max' },
+            content: [{ type: 'text', text: 'wrong route' }], finish: 'stop'
+          });
+          context.started();
+          context.complete('succeeded');
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    try {
+      const receipt = await start(run, runtimeId, { text: 'B1 final tri-state' });
+      const snapshot = await waitFor(async () => {
+        const value = await run.runtime.executions.observe(receipt.executionId!);
+        return ['failed', 'unknown'].includes(value.state) ? value : undefined;
+      });
+      console.log('B1-FINAL-ROUTE', JSON.stringify(snapshot));
+      expect(snapshot.state).toBe('failed');
+      expect(snapshot.reasonCode).toBe('route_mismatch');
+      expect(run.db.prepare('SELECT state FROM runtime_sessions WHERE native_session_id = ?').get(receipt.nativeSessionRef!.sessionId)).toMatchObject({ state: 'route_mismatch' });
+    } finally { await run.runtime.close(); }
+  });
+
+  it('reconcile prioritizes later mismatch and excludes assistants after the next user', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root, { hooks: { beforePrompt() { return 'throw'; } } });
+    const runtimeId = await registered(run);
+    try {
+      const first = await lostExecution(run, runtimeId);
+      const base = exactInputCreated(run, first.executionId, first.sessionId);
+      const session = run.server.sessions.get(first.sessionId)!;
+      run.server.seedMessage(first.sessionId, { id: 'msg_b1_rec_unverified', type: 'assistant', time: { created: base + 1, completed: base + 1 }, agent: session.agent, content: [{ type: 'text', text: 'missing' }], finish: 'stop' });
+      run.server.seedMessage(first.sessionId, { id: 'msg_b1_rec_mismatch', type: 'assistant', time: { created: base + 2, completed: base + 2 }, agent: session.agent, model: { providerID: 'wrong-provider', id: 'wrong-model', variant: 'max' }, content: [{ type: 'text', text: 'wrong' }], finish: 'stop' });
+      run.server.seedMessage(first.sessionId, { id: 'msg_b1_next_user', type: 'user', time: { created: base + 3 }, text: 'next turn', payload: { text: 'next turn' } });
+      run.server.seedMessage(first.sessionId, { id: 'msg_b1_next_assistant', type: 'assistant', time: { created: base + 4, completed: base + 4 }, agent: session.agent, model: { providerID: 'wrong-provider', id: 'wrong-model', variant: 'max' }, content: [{ type: 'text', text: 'next wrong' }], finish: 'stop' });
+      session.time = { created: 1, updated: Date.now(), idle: Date.now() };
+      const snapshot = await run.runtime.executions.reconcile(first.executionId);
+      console.log('B1-RECONCILE-WINDOW', JSON.stringify(snapshot));
+      expect(snapshot.state).toBe('failed');
+      expect(snapshot.reasonCode).toBe('route_mismatch');
+      const events = await allEvents(run, first.executionId);
+      const final = events.find((event) => event.data.reconciled === true && typeof event.data.finalText === 'string');
+      expect(final?.data.finalText).not.toContain('next wrong');
+    } finally { await run.runtime.close(); }
+  });
+
+  it('finds a newer user across message pages before recovery wake', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const firstRun = harness(root, { hooks: { beforePrompt() { return 'throw'; } } });
+    const runtimeId = await registered(firstRun);
+    try {
+      const first = await lostExecution(firstRun, runtimeId);
+      const base = exactInputCreated(firstRun, first.executionId, first.sessionId);
+      const session = firstRun.server.sessions.get(first.sessionId)!;
+      // More than one 100-message page; the newer user is only on the older page
+      // for an asc-first-page reader but is visible when scanning desc.
+      for (let index = 0; index < 105; index += 1) {
+        firstRun.server.seedMessage(first.sessionId, {
+          id: `msg_b1_filler_${String(index).padStart(3, '0')}`,
+          type: 'assistant',
+          time: { created: base + 1 + index, completed: base + 1 + index },
+          agent: session.agent,
+          model: session.model,
+          content: [{ type: 'text', text: `filler ${index}` }],
+          finish: 'stop'
+        });
+      }
+      firstRun.server.seedMessage(first.sessionId, {
+        id: 'msg_b1_page_next_user', type: 'user', time: { created: base + 200 },
+        text: 'new turn on another page', payload: { text: 'new turn on another page' }
+      });
+      session.time = { created: 1, updated: Date.now(), busy: 1, idle: 2 };
+      await firstRun.runtime.close();
+      const second = secondRuntime(firstRun, root, { recoveryTimeoutMs: 200 });
+      try {
+        await second.nativeSessions.prepare({ runtimeId, scopeId: SCOPE_ID, workspaceDirectory: root, settings: settings() });
+        const receipt = await second.executions.recoverExecution(first.executionId, { operationId: operationId(), intent: 'cancel' });
+        console.log('B1-RECOVERY-NEXT-PAGE', JSON.stringify(receipt));
+        expect(receipt.status).toBe('rejected');
+        expect(receipt.reasonCode).toBe('recovery_newer_input');
+        expect(firstRun.server.prompts.filter((prompt) => prompt.body.resume === true)).toHaveLength(0);
+      } finally { await second.close(); }
+    } finally {
+      // firstRun already closed above; avoid double close side effects.
+    }
+  });
+});
+
+describe('W04B controlled step B1 additional route/window coverage', () => {
+  it('keeps ordinary final and reconcile missing-variant observations unknown', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root, {
+      hooks: {
+        onPrompt(context) {
+          const session = context.session;
+          context.addMessage({
+            id: 'msg_b1_final_variant_missing', sessionID: session.id, type: 'assistant',
+            time: { created: Date.now(), completed: Date.now() }, agent: session.agent,
+            model: { providerID: session.model.providerID, id: session.model.id },
+            content: [{ type: 'text', text: 'variant missing final' }], finish: 'stop'
+          });
+          context.started();
+          context.complete('succeeded');
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    try {
+      const final = await start(run, runtimeId, { text: 'B1 final variant missing' });
+      const finalSnapshot = await waitFor(async () => {
+        const value = await run.runtime.executions.observe(final.executionId!);
+        return ['unknown', 'failed'].includes(value.state) ? value : undefined;
+      });
+      expect(finalSnapshot.state).toBe('unknown');
+      expect(finalSnapshot.reasonCode).toBe('route_unverified');
+      const lost = await lostExecution(run, runtimeId);
+      const base = exactInputCreated(run, lost.executionId, lost.sessionId);
+      const session = run.server.sessions.get(lost.sessionId)!;
+      run.server.seedMessage(lost.sessionId, {
+        id: 'msg_b1_reconcile_variant_missing', type: 'assistant',
+        time: { created: base + 1, completed: base + 1 }, agent: session.agent,
+        model: { providerID: session.model.providerID, id: session.model.id },
+        content: [{ type: 'text', text: 'variant missing reconcile' }], finish: 'stop'
+      });
+      session.time = { created: 1, updated: Date.now(), idle: Date.now() };
+      const reconciled = await run.runtime.executions.reconcile(lost.executionId);
+      expect(reconciled.state).toBe('unknown');
+      expect(reconciled.reasonCode).toBe('route_unverified');
+    } finally { await run.runtime.close(); }
+  });
+
+  it('does not absorb an assistant from a public new turn into an older reconcile window', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    let promptCalls = 0;
+    const run = harness(root, {
+      hooks: {
+        onPrompt(context) {
+          promptCalls += 1;
+          if (promptCalls === 1) return 'throw';
+          const session = context.session;
+          context.addMessage({
+            id: 'msg_b1_public_next_assistant', sessionID: session.id, type: 'assistant',
+            time: { created: Date.now(), completed: Date.now() }, agent: session.agent,
+            model: session.model,
+            content: [{ type: 'text', text: 'new turn correct route' }], finish: 'stop'
+          });
+          context.started();
+          context.complete('succeeded');
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    try {
+      const old = await start(run, runtimeId, { text: 'B1 old unknown' });
+      const oldId = old.executionId!;
+      const sessionId = old.nativeSessionRef!.sessionId;
+      run.db.prepare('UPDATE runtime_executions SET claim_active = 0 WHERE execution_id = ?').run(oldId);
+      run.db.prepare('DELETE FROM runtime_session_claims WHERE native_session_id = ?').run(sessionId);
+      run.server.sessions.get(sessionId)!.time = { created: 1, updated: 2, busy: 1, idle: 2 };
+      const next = await start(run, runtimeId, { text: 'B1 public next turn' }, { nativeSessionRef: old.nativeSessionRef! });
+      expect(next.status).toBe('accepted');
+      await waitFor(async () => {
+        const value = await run.runtime.executions.observe(next.executionId!);
+        return value.state === 'succeeded' ? value : undefined;
+      });
+      const reconciled = await run.runtime.executions.reconcile(oldId);
+      const sessionRow = run.db.prepare('SELECT state FROM runtime_sessions WHERE native_session_id = ?').get(sessionId);
+      console.log('B1-PUBLIC-NEXT-WINDOW', JSON.stringify({ reconciled, sessionRow }));
+      expect(reconciled.state).toBe('unknown');
+      expect(sessionRow).toMatchObject({ state: 'ready' });
+    } finally { await run.runtime.close(); }
+  });
+});

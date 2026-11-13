@@ -392,10 +392,9 @@ export function createExecutionFake(
           ? cursorOrder
           : order;
         const offset = Number(offsetPart);
-        const sorted = [...all].sort((left, right) => {
-          const delta = (left.time?.created ?? 0) - (right.time?.created ?? 0);
-          return effectiveOrder === 'desc' ? -delta : delta;
-        });
+        // Native pagination follows stored message seq, not time.created.
+        // The fake's list order is its insertion/storage order.
+        const sorted = effectiveOrder === 'desc' ? [...all].reverse() : [...all];
         const start = Number.isInteger(offset) && offset >= 0 ? offset : 0;
         const page = sorted.slice(start, start + limit);
         const next =
