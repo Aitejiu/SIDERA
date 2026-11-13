@@ -5136,6 +5136,7 @@ describe('W04B controlled step B2 recovery projection', () => {
           .prepare('SELECT claim_active FROM runtime_executions WHERE execution_id = ?')
           .get(executionId)
       ).toMatchObject({ claim_active: 1 });
+      expect(firstRun.server.openSubscribers).toBe(0);
     } finally {
       await second.close();
     }
@@ -5483,6 +5484,386 @@ describe('W04B controlled step B2 recovery projection', () => {
       ).toBeUndefined();
     } finally {
       await run.runtime.close();
+    }
+  });
+});
+
+describe('W04B recovery lifecycle', () => {
+  it('uses the captured terminal when a same-millisecond new started arrives during Session readback', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    let interrupts = 0;
+    const firstRun = harness(root, {
+      hooks: {
+        beforePrompt() {
+          return 'throw';
+        },
+        onInterrupt(context) {
+          interrupts += 1;
+          const aggregate = `session:${context.session.id}`;
+          context.emit({
+            type: 'session.execution.interrupted',
+            created: 100,
+            data: { reason: 'user' },
+            durable: { aggregateID: aggregate, seq: 981, version: 1 }
+          });
+          return true;
+        },
+        onRecoveryWake(context) {
+          const aggregate = `session:${context.session.id}`;
+          context.emit({
+            type: 'session.execution.started',
+            created: 100,
+            data: {},
+            durable: { aggregateID: aggregate, seq: 980, version: 1 }
+          });
+        }
+      }
+    });
+    const runtimeId = await registered(firstRun);
+    const first = await start(firstRun, runtimeId, { text: 'B2 lifecycle candidate' });
+    const executionId = first.executionId!;
+    const sessionId = first.nativeSessionRef!.sessionId;
+    await firstRun.runtime.close();
+    const barrier = sessionReadBarrier(firstRun.server.fetchImpl, 4);
+    const second = secondRuntime(firstRun, root, {
+      recoveryTimeoutMs: 500,
+      fetchImpl: barrier.fetchImpl
+    });
+    try {
+      await second.nativeSessions.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: root,
+        settings: settings()
+      });
+      const recovery = second.executions.recoverExecution(executionId, {
+        operationId: operationId(),
+        intent: 'cancel'
+      });
+      await barrier.reached;
+      firstRun.server.emit(sessionId, {
+        type: 'session.execution.started',
+        created: 100,
+        data: {},
+        durable: {
+          aggregateID: `session:${sessionId}`,
+          seq: 982,
+          version: 1
+        }
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      barrier.release();
+      let receipt;
+      try {
+        receipt = await recovery;
+      } catch (error) {
+        console.log('B2-LIFECYCLE-CANDIDATE-ERROR', String(error));
+        throw error;
+      }
+      console.log(
+        'B2-LIFECYCLE-CANDIDATE',
+        JSON.stringify({
+          receipt,
+          interrupts,
+          claimActive: firstRun.db
+            .prepare('SELECT claim_active FROM runtime_executions WHERE execution_id = ?')
+            .get(executionId)
+        })
+      );
+      expect(receipt.status).toBe('unknown');
+      expect(receipt.reasonCode).toBe('recovery_epoch_changed');
+      expect(
+        firstRun.db
+          .prepare('SELECT claim_active FROM runtime_executions WHERE execution_id = ?')
+          .get(executionId)
+      ).toMatchObject({ claim_active: 1 });
+    } finally {
+      barrier.release();
+      await second.close();
+    }
+  });
+
+  for (const mode of ['deadline', 'close'] as const) {
+    it(`settles a hung recovery wake ACK by ${mode}`, async () => {
+      const root = temporaryDirectory();
+      temporaryDirectories.push(root);
+      let terminalResolve: () => void = () => undefined;
+      const terminalSeen = new Promise<void>((resolve) => {
+        terminalResolve = resolve;
+      });
+      const firstRun = harness(root, {
+        hooks: {
+          beforePrompt() {
+            return 'throw';
+          },
+          recoveryPromptResponse: 'hang',
+          onInterrupt(context) {
+            const aggregate = `session:${context.session.id}`;
+            context.emit({
+              type: 'session.execution.interrupted',
+              created: 100,
+              data: { reason: 'user' },
+              durable: { aggregateID: aggregate, seq: 984, version: 1 }
+            });
+            terminalResolve();
+            return true;
+          },
+          onRecoveryWake(context) {
+            const aggregate = `session:${context.session.id}`;
+            context.emit({
+              type: 'session.execution.started',
+              created: 100,
+              data: {},
+              durable: { aggregateID: aggregate, seq: 983, version: 1 }
+            });
+          }
+        }
+      });
+      const runtimeId = await registered(firstRun);
+      const first = await start(firstRun, runtimeId, { text: `B2 hang ${mode}` });
+      const executionId = first.executionId!;
+      await firstRun.runtime.close();
+      const second = secondRuntime(firstRun, root, {
+        recoveryTimeoutMs: mode === 'deadline' ? 100 : 5000
+      });
+      try {
+        await second.nativeSessions.prepare({
+          runtimeId,
+          scopeId: SCOPE_ID,
+          workspaceDirectory: root,
+          settings: settings()
+        });
+        const recovery = second.executions.recoverExecution(executionId, {
+          operationId: operationId(),
+          intent: 'cancel'
+        });
+        let receipt;
+        if (mode === 'close') {
+          await terminalSeen;
+          const closing = second.close();
+          receipt = await recovery;
+          await closing;
+        } else {
+          const outcome = await Promise.race([
+            recovery.then((value) => ({ receipt: value })),
+            new Promise<{ pending: true }>((resolve) =>
+              setTimeout(() => resolve({ pending: true }), 1000)
+            )
+          ]);
+          if ('pending' in outcome) {
+            await second.close();
+            await recovery.catch(() => undefined);
+            throw new Error('recovery remained pending past the configured deadline');
+          }
+          receipt = outcome.receipt;
+        }
+        const resumePrompts = firstRun.server.prompts.filter(
+          (prompt) => prompt.body.resume === true
+        ).length;
+        console.log(
+          'B2-LIFECYCLE-HANG',
+          mode,
+          JSON.stringify({
+            receipt,
+            resumePrompts,
+            claimActive: firstRun.db
+              .prepare('SELECT claim_active FROM runtime_executions WHERE execution_id = ?')
+              .get(executionId)
+          })
+        );
+        expect(resumePrompts).toBe(1);
+        expect(receipt.status).toBe('unknown');
+        if (mode === 'deadline') expect(receipt.reasonCode).toBe('recovery_timeout');
+        else expect(receipt.reasonCode).toBe('runtime_closed');
+        expect(
+          firstRun.db
+            .prepare('SELECT claim_active FROM runtime_executions WHERE execution_id = ?')
+            .get(executionId)
+        ).toMatchObject({ claim_active: 1 });
+        expect(firstRun.server.hangingRecoveryPrompts).toBe(0);
+        expect(firstRun.server.openSubscribers).toBe(0);
+      } finally {
+        await second.close();
+      }
+    });
+  }
+
+  for (const mode of ['error', 'eof'] as const) {
+    it(`takes over pump ${mode} during terminal readback`, async () => {
+      const root = temporaryDirectory();
+      temporaryDirectories.push(root);
+      let interrupts = 0;
+      const firstRun = harness(root, {
+        hooks: {
+          beforePrompt() {
+            return 'throw';
+          },
+          onInterrupt(context) {
+            interrupts += 1;
+            const aggregate = `session:${context.session.id}`;
+            context.emit({
+              type: 'session.execution.interrupted',
+              created: 100,
+              data: { reason: 'user' },
+              durable: { aggregateID: aggregate, seq: 986, version: 1 }
+            });
+            return true;
+          },
+          onRecoveryWake(context) {
+            const aggregate = `session:${context.session.id}`;
+            context.emit({
+              type: 'session.execution.started',
+              created: 100,
+              data: {},
+              durable: { aggregateID: aggregate, seq: 985, version: 1 }
+            });
+          }
+        }
+      });
+      const runtimeId = await registered(firstRun);
+      const first = await start(firstRun, runtimeId, { text: `B2 pump ${mode}` });
+      const executionId = first.executionId!;
+      await firstRun.runtime.close();
+      const barrier = sessionReadBarrier(firstRun.server.fetchImpl, 4);
+      const second = secondRuntime(firstRun, root, {
+        recoveryTimeoutMs: 5000,
+        fetchImpl: barrier.fetchImpl
+      });
+      try {
+        await second.nativeSessions.prepare({
+          runtimeId,
+          scopeId: SCOPE_ID,
+          workspaceDirectory: root,
+          settings: settings()
+        });
+        const recovery = second.executions.recoverExecution(executionId, {
+          operationId: operationId(),
+          intent: 'cancel'
+        });
+        await barrier.reached;
+        if (mode === 'error') {
+          firstRun.server.errorSubscribers(new Error('fixture SSE failure'));
+        } else {
+          firstRun.server.closeSubscribers();
+        }
+        const outcome = await Promise.race([
+          recovery.then((value) => ({ receipt: value })),
+          new Promise<{ pending: true }>((resolve) =>
+            setTimeout(() => resolve({ pending: true }), 1000)
+          )
+        ]);
+        if ('pending' in outcome) {
+          barrier.release();
+          await second.close();
+          await recovery.catch(() => undefined);
+          throw new Error(`recovery remained pending after pump ${mode}`);
+        }
+        const receipt = outcome.receipt;
+        barrier.release();
+        console.log(
+          'B2-LIFECYCLE-PUMP',
+          mode,
+          JSON.stringify({
+            receipt,
+            interrupts,
+            claimActive: firstRun.db
+              .prepare('SELECT claim_active FROM runtime_executions WHERE execution_id = ?')
+              .get(executionId)
+          })
+        );
+        expect(interrupts).toBe(1);
+        expect(receipt.status).toBe('unknown');
+        expect(receipt.reasonCode).toBe(
+          mode === 'error' ? 'recovery_stream_failed' : 'recovery_stream_ended'
+        );
+        expect(
+          firstRun.db
+            .prepare('SELECT claim_active FROM runtime_executions WHERE execution_id = ?')
+            .get(executionId)
+        ).toMatchObject({ claim_active: 1 });
+        expect(firstRun.server.openSubscribers).toBe(0);
+      } finally {
+        barrier.release();
+        await second.close();
+      }
+    });
+  }
+
+  it('ends promptly when the stream reaches EOF before any terminal', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    let interrupts = 0;
+    const firstRun = harness(root, {
+      hooks: {
+        beforePrompt() {
+          return 'throw';
+        },
+        onInterrupt() {
+          interrupts += 1;
+          return true;
+        },
+        onRecoveryWake() {
+          // Deliberately no started/terminal.
+        }
+      }
+    });
+    const runtimeId = await registered(firstRun);
+    const first = await start(firstRun, runtimeId, { text: 'B2 EOF before terminal' });
+    const executionId = first.executionId!;
+    await firstRun.runtime.close();
+    const second = secondRuntime(firstRun, root, { recoveryTimeoutMs: 5000 });
+    try {
+      await second.nativeSessions.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: root,
+        settings: settings()
+      });
+      const recovery = second.executions.recoverExecution(executionId, {
+        operationId: operationId(),
+        intent: 'cancel'
+      });
+      await waitFor(async () => {
+        const count = firstRun.server.prompts.filter(
+          (prompt) => prompt.body.resume === true
+        ).length;
+        return count === 1 ? true : undefined;
+      });
+      firstRun.server.closeSubscribers();
+      const outcome = await Promise.race([
+        recovery.then((value) => ({ receipt: value })),
+        new Promise<{ pending: true }>((resolve) =>
+          setTimeout(() => resolve({ pending: true }), 1000)
+        )
+      ]);
+      if ('pending' in outcome) {
+        await second.close();
+        await recovery.catch(() => undefined);
+        throw new Error('recovery remained pending after pre-terminal EOF');
+      }
+      const receipt = outcome.receipt;
+      console.log(
+        'B2-LIFECYCLE-EOF',
+        JSON.stringify({
+          receipt,
+          interrupts,
+          claimActive: firstRun.db
+            .prepare('SELECT claim_active FROM runtime_executions WHERE execution_id = ?')
+            .get(executionId)
+        })
+      );
+      expect(interrupts).toBe(0);
+      expect(receipt.status).toBe('unknown');
+      expect(receipt.reasonCode).toBe('recovery_stream_ended');
+      expect(
+        firstRun.db
+          .prepare('SELECT claim_active FROM runtime_executions WHERE execution_id = ?')
+          .get(executionId)
+      ).toMatchObject({ claim_active: 1 });
+      expect(firstRun.server.openSubscribers).toBe(0);
+    } finally {
+      await second.close();
     }
   });
 });

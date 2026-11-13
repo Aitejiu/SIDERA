@@ -39,7 +39,7 @@ export interface ExecutionFakeHooks {
     readonly complete: (outcome?: 'succeeded' | 'failed' | 'interrupted') => void;
   }) => void;
   /** Lose the HTTP response after an idempotent recovery admission. */
-  readonly recoveryPromptResponse?: 'throw';
+  readonly recoveryPromptResponse?: 'throw' | 'hang';
   /** Override a Session PATCH, or 'throw' for a lost transport response. */
   readonly beforeSessionPatch?: (
     session: Record<string, any>,
@@ -59,6 +59,7 @@ export interface ExecutionFakeHooks {
 interface Subscriber {
   readonly enqueue: (chunk: string) => void;
   readonly close: () => void;
+  readonly error: (reason?: unknown) => void;
 }
 
 export interface ExecutionFake {
@@ -73,12 +74,14 @@ export interface ExecutionFake {
   readonly eventCount: number;
   readonly events: ReadonlyArray<{ readonly type: string; readonly created: number }>;
   readonly openSubscribers: number;
+  readonly hangingRecoveryPrompts: number;
   seedMessage(sessionID: string, message: Record<string, any>): void;
   seedPermission(sessionID: string, permission: Record<string, any>): void;
   seedInbox(sessionID: string, item: Record<string, any>): void;
   emit(sessionID: string, event: Omit<NativeEvent, 'created'> & { created?: number }): void;
   emitRaw(event: Record<string, unknown>): void;
   closeSubscribers(): void;
+  errorSubscribers(reason?: unknown): void;
 }
 
 const MESSAGE_ID = /^msg_[0-9A-Za-z]{26}$/;
@@ -105,6 +108,7 @@ export function createExecutionFake(
   const durableSeq = new Map<string, number>();
   const lastMessageId = new Map<string, string>();
   const emittedEvents: Array<{ type: string; created: number }> = [];
+  let hangingRecoveryPrompts = 0;
   let emitted = 0;
 
   const delegate = base.fetchImpl.bind(base);
@@ -248,6 +252,16 @@ export function createExecutionFake(
             } catch {
               // already cancelled
             }
+          },
+          error(reason) {
+            if (closed) return;
+            closed = true;
+            subscribers.delete(subscriber);
+            try {
+              controller.error(reason ?? new Error('fixture SSE failure'));
+            } catch {
+              // already cancelled
+            }
           }
         };
         active = subscriber;
@@ -322,6 +336,20 @@ export function createExecutionFake(
         });
         if (hooks.recoveryPromptResponse === 'throw') {
           return Promise.reject(new TypeError('fixture lost recovery admission response'));
+        }
+        if (hooks.recoveryPromptResponse === 'hang') {
+          hangingRecoveryPrompts += 1;
+          await new Promise<never>((_resolve, reject) => {
+            const abort = (): void => {
+              hangingRecoveryPrompts -= 1;
+              reject(new DOMException('The operation was aborted.', 'AbortError'));
+            };
+            if (init.signal?.aborted) {
+              abort();
+              return;
+            }
+            init.signal?.addEventListener('abort', abort, { once: true });
+          });
         }
         return Response.json({ data: existingUser });
       }
@@ -537,6 +565,9 @@ export function createExecutionFake(
     get openSubscribers() {
       return subscribers.size;
     },
+    get hangingRecoveryPrompts() {
+      return hangingRecoveryPrompts;
+    },
     seedMessage(sessionID, message) {
       list(messages, sessionID).push(message);
     },
@@ -554,6 +585,9 @@ export function createExecutionFake(
     },
     closeSubscribers() {
       for (const subscriber of [...subscribers]) subscriber.close();
+    },
+    errorSubscribers(reason) {
+      for (const subscriber of [...subscribers]) subscriber.error(reason);
     }
   };
 }
