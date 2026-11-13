@@ -15,9 +15,9 @@
 | 模块 | 就近说明 | 所有权 | 状态 |
 | --- | --- | --- | --- |
 | 配置目录 packages/catalog | packages/catalog/ARCHITECTURE.md | 角色、运行配置、资源和凭据引用、有效设置解析 | W03 持久 API |
-| Runtime 接入 packages/runtime | packages/runtime/ARCHITECTURE.md | 安装/能力、原生适配、执行/Session/进程及事件 | W04A 原生准备；执行待 W04B |
+| Runtime 接入 packages/runtime | packages/runtime/ARCHITECTURE.md | 安装/能力、原生适配、执行/Session/进程及事件 | W04A/W04B 已接受；持久执行与 owned Session 控制 |
 | 聊天管理 packages/chat | packages/chat/ARCHITECTURE.md | 聊天、输入、附件、队列、控制、记录和原生关联 | W01 骨架 |
-| 产品入口 apps/server | apps/server/ARCHITECTURE.md | 启动注入、本机管理连接、HTTP/SSE | W04A 安装/配置 API |
+| 产品入口 apps/server | apps/server/ARCHITECTURE.md | 启动注入、本机管理连接、HTTP/SSE | 安装/配置及 W04B 执行 API |
 | 产品界面 apps/web | apps/web/ARCHITECTURE.md | 页面、交互、导航和客户端草稿 | W01 骨架 |
 
 产品入口消费各模块公开接口；chat 可调用 catalog/runtime；catalog 可读取 runtime 的公开能力描述；runtime 不依赖 catalog/chat 的内部对象或存储。Web 只消费公开 API，不导入后端或厂商协议。server/web 属于同一产品层，不是新增两块业务内核。
