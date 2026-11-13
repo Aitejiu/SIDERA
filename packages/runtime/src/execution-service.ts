@@ -1339,6 +1339,16 @@ export class RuntimeExecutionService {
       this.#recoveryControllers.delete(executionId);
       this.#recoveries.delete(executionId);
     }
+    if (
+      outcome.kind === 'resolved' &&
+      (this.#closing ||
+        !this.#ownsActiveRecovery(executionId, recovery.recoveryOperationId))
+    ) {
+      outcome = {
+        kind: 'unknown',
+        reasonCode: this.#closing ? 'runtime_closed' : 'recovery_ownership_changed'
+      };
+    }
     if (outcome.kind === 'unknown') {
       const receipt = this.#recoveryReceipt(request.operationId, executionId, 'unknown', {
         reasonCode: outcome.reasonCode
@@ -1514,7 +1524,21 @@ export class RuntimeExecutionService {
       return { kind: 'rejected', reasonCode: 'recovery_approval_pending' };
     }
 
-    if (!sessionIsBusy(native)) {
+    const busy = native.time.busy;
+    const idle = native.time.idle;
+    const busyKnown = typeof busy === 'number' && Number.isFinite(busy);
+    const idleKnown = typeof idle === 'number' && Number.isFinite(idle);
+    if (!busyKnown) {
+      return { kind: 'rejected', reasonCode: 'recovery_idle_unverified' };
+    }
+    if (idleKnown && busy <= idle) {
+      const inputTime = messageCreated(window.input);
+      if (
+        inputTime !== undefined &&
+        (!Number.isFinite(inputTime) || idle < inputTime)
+      ) {
+        return { kind: 'rejected', reasonCode: 'recovery_idle_unverified' };
+      }
       const assistants = window.assistants;
       const latest = assistants[assistants.length - 1];
       if (latest?.finish === 'tool-calls') {
@@ -1582,7 +1606,10 @@ export class RuntimeExecutionService {
       boundaryAggregate = saved.aggregateId;
       boundarySeq = saved.seq;
       const savedAt = Date.parse(saved.occurredAt);
-      if (Number.isFinite(savedAt)) epochAt = savedAt;
+      if (!Number.isFinite(savedAt)) {
+        return { kind: 'unknown', reasonCode: 'recovery_original_boundary_unavailable' };
+      }
+      epochAt = savedAt;
       sawStarted = true;
     }
     let connectedResolve: () => void = () => undefined;
@@ -1599,6 +1626,9 @@ export class RuntimeExecutionService {
       | undefined;
     let wakeAck: { readonly id: string; readonly sessionID: string } | undefined;
     let wakeFailure: string | undefined;
+    const stillOwned = (): boolean =>
+      !this.#closing &&
+      this.#ownsActiveRecovery(execution.executionId, recovery.recoveryOperationId);
 
     const pump = (async (): Promise<void> => {
       for await (const event of port.subscribe({
@@ -1626,7 +1656,7 @@ export class RuntimeExecutionService {
           if (typeof event.created !== 'number') continue;
           boundarySeq = event.durable.seq;
           boundaryAggregate = event.durable.aggregateID;
-          if (!originalActor) epochAt = event.created;
+          epochAt = event.created;
           terminal = undefined;
           if (!sawStarted) {
             sawStarted = true;
@@ -1683,11 +1713,26 @@ export class RuntimeExecutionService {
     }
     let beforeIdle: number | undefined;
     try {
-      beforeIdle = (await port.readSession()).time.idle;
+      const observedIdle = (await port.readSession()).time.idle;
+      if (!stillOwned()) {
+        controller.abort();
+        await pump.catch(() => undefined);
+        return {
+          kind: 'unknown',
+          reasonCode: this.#closing ? 'runtime_closed' : 'recovery_ownership_changed'
+        };
+      }
+      beforeIdle =
+        typeof observedIdle === 'number' && Number.isFinite(observedIdle)
+          ? observedIdle
+          : undefined;
     } catch {
       controller.abort();
       await pump.catch(() => undefined);
-      return { kind: 'unknown', reasonCode: 'recovery_projection_unverified' };
+      return {
+        kind: 'unknown',
+        reasonCode: this.#closing ? 'runtime_closed' : 'recovery_projection_unverified'
+      };
     }
     this.#store.setRecoveryBaseline(
       recovery.recoveryOperationId,
@@ -1701,6 +1746,14 @@ export class RuntimeExecutionService {
       port.originalProcessAvailable ? 'interrupting_original' : 'waking_native',
       this.#now()
     );
+    if (!stillOwned()) {
+      controller.abort();
+      await pump.catch(() => undefined);
+      return {
+        kind: 'unknown',
+        reasonCode: this.#closing ? 'runtime_closed' : 'recovery_ownership_changed'
+      };
+    }
 
     let wake: Promise<void>;
     if (port.originalProcessAvailable) {
@@ -1750,6 +1803,12 @@ export class RuntimeExecutionService {
       await pump.catch(() => undefined);
     }
     await wake.catch(() => undefined);
+    if (!stillOwned()) {
+      return {
+        kind: 'unknown',
+        reasonCode: this.#closing ? 'runtime_closed' : 'recovery_ownership_changed'
+      };
+    }
     if (wakeAck !== undefined && (wakeAck.id !== input.id || wakeAck.sessionID !== sessionId)) {
       return { kind: 'unknown', reasonCode: 'recovery_wake_identity_mismatch' };
     }
@@ -1766,7 +1825,31 @@ export class RuntimeExecutionService {
     try {
       projected = await port.readSession();
     } catch {
-      return { kind: 'unknown', reasonCode: 'recovery_projection_unverified' };
+      return {
+        kind: 'unknown',
+        reasonCode: this.#closing ? 'runtime_closed' : 'recovery_projection_unverified'
+      };
+    }
+    if (!stillOwned()) {
+      return {
+        kind: 'unknown',
+        reasonCode: this.#closing ? 'runtime_closed' : 'recovery_ownership_changed'
+      };
+    }
+    if (
+      epochAt === undefined ||
+      !Number.isFinite(epochAt) ||
+      typeof projected.time.busy !== 'number' ||
+      !Number.isFinite(projected.time.busy) ||
+      projected.time.busy !== epochAt
+    ) {
+      return { kind: 'unknown', reasonCode: 'recovery_started_unverified' };
+    }
+    if (
+      typeof projected.time.idle !== 'number' ||
+      !Number.isFinite(projected.time.idle)
+    ) {
+      return { kind: 'unknown', reasonCode: 'recovery_idle_not_observed' };
     }
     if (sessionIsBusy(projected)) {
       return { kind: 'unknown', reasonCode: 'recovery_busy' };
@@ -1777,7 +1860,7 @@ export class RuntimeExecutionService {
     const terminalCreated = terminal.event.created;
     if (
       typeof terminalCreated !== 'number' ||
-      typeof projected.time.idle !== 'number' ||
+      !Number.isFinite(terminalCreated) ||
       projected.time.idle < terminalCreated
     ) {
       return { kind: 'unknown', reasonCode: 'recovery_idle_not_observed' };
@@ -1791,7 +1874,16 @@ export class RuntimeExecutionService {
       try {
         recoveryWindow = await this.#readInputWindow(port, input.id);
       } catch {
-        return { kind: 'unknown', reasonCode: 'recovery_window_unverified' };
+        return {
+          kind: 'unknown',
+          reasonCode: this.#closing ? 'runtime_closed' : 'recovery_window_unverified'
+        };
+      }
+      if (!stillOwned()) {
+        return {
+          kind: 'unknown',
+          reasonCode: this.#closing ? 'runtime_closed' : 'recovery_ownership_changed'
+        };
       }
       if (!recoveryWindow.complete) {
         return { kind: 'unknown', reasonCode: 'recovery_window_unverified' };
@@ -3354,6 +3446,33 @@ export class RuntimeExecutionService {
     }
     const claim = this.#store.getSessionClaim(execution.nativeSessionId);
     return claim?.claimId === executionId && claim.kind === 'execution';
+  }
+
+  #ownsActiveRecovery(executionId: string, operationId: string): boolean {
+    const execution = this.#store.getExecution(executionId);
+    if (
+      !execution ||
+      execution.state !== 'unknown' ||
+      execution.claimActive !== true ||
+      execution.nativeSessionId === undefined
+    ) {
+      return false;
+    }
+    const claim = this.#store.getSessionClaim(execution.nativeSessionId);
+    if (
+      claim?.claimId !== executionId ||
+      (claim.kind !== 'execution' && claim.kind !== 'recovery')
+    ) {
+      return false;
+    }
+    const recovery = this.#store.getRecoveryByOperation(operationId);
+    return (
+      recovery !== undefined &&
+      recovery.executionId === executionId &&
+      (recovery.status === 'preparing' ||
+        recovery.status === 'waking' ||
+        recovery.status === 'awake')
+    );
   }
 
   #authorizeExecution(

@@ -71,6 +71,7 @@ export interface ExecutionFake {
   readonly inbox: Map<string, Record<string, any>[]>;
   readonly sessionPatches: Array<{ readonly sessionID: string; readonly body: Record<string, any> }>;
   readonly eventCount: number;
+  readonly events: ReadonlyArray<{ readonly type: string; readonly created: number }>;
   readonly openSubscribers: number;
   seedMessage(sessionID: string, message: Record<string, any>): void;
   seedPermission(sessionID: string, permission: Record<string, any>): void;
@@ -103,6 +104,7 @@ export function createExecutionFake(
   const replies: Array<{ sessionID: string; requestId: string; body: Record<string, any> }> = [];
   const durableSeq = new Map<string, number>();
   const lastMessageId = new Map<string, string>();
+  const emittedEvents: Array<{ type: string; created: number }> = [];
   let emitted = 0;
 
   const delegate = base.fetchImpl.bind(base);
@@ -132,6 +134,7 @@ export function createExecutionFake(
   ): void => {
     emitted += 1;
     const created = event.created ?? Date.now();
+    emittedEvents.push({ type: event.type, created });
     const session = base.sessions.get(sessionID);
     // v2.2.7 projects the durable session state in the event transaction,
     // before notifying subscribers. There is no required independent idle frame.
@@ -527,6 +530,9 @@ export function createExecutionFake(
     sessionPatches,
     get eventCount() {
       return emitted;
+    },
+    get events() {
+      return emittedEvents;
     },
     get openSubscribers() {
       return subscribers.size;

@@ -170,6 +170,49 @@ function secondRuntime(
   });
 }
 
+function sessionReadBarrier(
+  baseFetch: (input: string | URL, init?: RequestInit) => Promise<Response>,
+  targetRead: number,
+  failure?: Response
+): {
+  readonly fetchImpl: (input: string | URL, init?: RequestInit) => Promise<Response>;
+  readonly reached: Promise<void>;
+  readonly release: () => void;
+} {
+  let reads = 0;
+  let reachedResolve: () => void = () => undefined;
+  let releaseResolve: () => void = () => undefined;
+  const reached = new Promise<void>((resolve) => {
+    reachedResolve = resolve;
+  });
+  const released = new Promise<void>((resolve) => {
+    releaseResolve = resolve;
+  });
+  return {
+    fetchImpl: async (input, init = {}) => {
+      const url = new URL(String(input));
+      const parts = url.pathname.split('/').filter(Boolean);
+      const method = (init.method ?? 'GET').toUpperCase();
+      if (
+        method === 'GET' &&
+        parts.length === 3 &&
+        parts[0] === 'api' &&
+        parts[1] === 'session'
+      ) {
+        reads += 1;
+        if (reads === targetRead) {
+          reachedResolve();
+          await released;
+          if (failure !== undefined) return failure;
+        }
+      }
+      return baseFetch(input, init);
+    },
+    reached,
+    release: releaseResolve
+  };
+}
+
 async function start(
   run: Harness,
   runtimeId: string,
@@ -2913,20 +2956,28 @@ describe('W04B persistent execution gateway', () => {
           return false;
         },
         onRecoveryWake(context) {
-          context.started();
+          const aggregate = `session:${context.session.id}`;
+          context.emit({
+            type: 'session.execution.started',
+            created: 100,
+            data: {},
+            durable: { aggregateID: aggregate, seq: 998, version: 1 }
+          });
           context.emit({
             type: 'session.execution.succeeded',
+            created: 120,
             data: {},
-            durable: {
-              aggregateID: `session:${context.session.id}`,
-              seq: 999,
-              version: 1
-            }
+            durable: { aggregateID: aggregate, seq: 999, version: 1 }
           });
-          // Simulate a missing public projection: keep outcome but omit idle.
+          // Simulate a missing public projection: keep the current started busy,
+          // but omit the terminal idle.
           const session = context.session;
           session.outcome = 'succeeded';
-          session.time = { created: session.time?.created ?? 1, updated: Date.now() };
+          session.time = {
+            created: session.time?.created ?? 1,
+            updated: Date.now(),
+            busy: 100
+          };
         }
       }
     });
@@ -3370,17 +3421,20 @@ describe('W04B persistent execution gateway', () => {
           const aggregate = `session:${context.session.id}`;
           context.emit({
             type: 'session.execution.started',
+            created: 100,
             data: {},
             durable: { aggregateID: aggregate, seq: 901, version: 1 }
           });
-          context.emit({ type: 'session.idle', data: {} });
+          context.emit({ type: 'session.idle', created: 105, data: {} });
           context.emit({
             type: 'session.execution.started',
+            created: 110,
             data: {},
             durable: { aggregateID: aggregate, seq: 902, version: 1 }
           });
           context.emit({
             type: 'session.execution.interrupted',
+            created: 120,
             data: { reason: 'user' },
             durable: { aggregateID: aggregate, seq: 903, version: 1 }
           });
@@ -3388,7 +3442,8 @@ describe('W04B persistent execution gateway', () => {
           context.session.outcome = 'interrupted';
           context.session.time = {
             created: context.session.time?.created ?? 1,
-            updated: Date.now()
+            updated: Date.now(),
+            busy: 110
           };
         }
       }
@@ -4186,12 +4241,21 @@ describe('W04B controlled step B2 recovery projection', () => {
   it('resolves on durable started/terminal plus a fresh public projection without an idle frame', async () => {
     const root = temporaryDirectory();
     temporaryDirectories.push(root);
+    let interrupts = 0;
     const firstRun = harness(root, {
       hooks: {
         beforePrompt() {
           return 'throw';
         },
-        onInterrupt() {
+        onInterrupt(context) {
+          interrupts += 1;
+          const aggregate = `session:${context.session.id}`;
+          context.emit({
+            type: 'session.execution.interrupted',
+            created: 120,
+            data: { reason: 'user' },
+            durable: { aggregateID: aggregate, seq: 951, version: 1 }
+          });
           return true;
         },
         onRecoveryWake(context) {
@@ -4201,12 +4265,6 @@ describe('W04B controlled step B2 recovery projection', () => {
             created: 100,
             data: {},
             durable: { aggregateID: aggregate, seq: 950, version: 1 }
-          });
-          context.emit({
-            type: 'session.execution.interrupted',
-            created: 100,
-            data: { reason: 'user' },
-            durable: { aggregateID: aggregate, seq: 951, version: 1 }
           });
         }
       }
@@ -4228,7 +4286,8 @@ describe('W04B controlled step B2 recovery projection', () => {
         operationId: operationId(),
         intent: 'cancel'
       });
-      console.log('B2-PROJECTION-POSITIVE', JSON.stringify(receipt));
+      console.log('B2-PROJECTION-POSITIVE', JSON.stringify({ receipt, interrupts }));
+      expect(interrupts).toBe(1);
       expect(receipt.status).toBe('resolved');
       expect(receipt.snapshot?.state).toBe('interrupted');
       expect(
@@ -4252,6 +4311,507 @@ describe('W04B controlled step B2 recovery projection', () => {
           .prepare('SELECT claim_id FROM runtime_session_claims WHERE native_session_id = ?')
           .get(sessionId)
       ).toBeUndefined();
+    } finally {
+      await second.close();
+    }
+  });
+
+  it('keeps a terminal unknown when public busy is missing or not the current started', async () => {
+    for (const variant of [
+      { label: 'missing', time: { idle: 120 } },
+      { label: 'mismatched', time: { busy: 90, idle: 120 } }
+    ] as const) {
+      const root = temporaryDirectory();
+      temporaryDirectories.push(root);
+      const firstRun = harness(root, {
+        hooks: {
+          beforePrompt() {
+            return 'throw';
+          },
+          onInterrupt(context) {
+            const aggregate = `session:${context.session.id}`;
+            context.emit({
+              type: 'session.execution.interrupted',
+              created: 120,
+              data: { reason: 'user' },
+              durable: { aggregateID: aggregate, seq: 961, version: 1 }
+            });
+            const session = context.session;
+            session.outcome = 'interrupted';
+            session.time = { created: 1, updated: Date.now(), ...variant.time };
+            return true;
+          },
+          onRecoveryWake(context) {
+            const aggregate = `session:${context.session.id}`;
+            context.emit({
+              type: 'session.execution.started',
+              created: 100,
+              data: {},
+              durable: { aggregateID: aggregate, seq: 960, version: 1 }
+            });
+          }
+        }
+      });
+      const runtimeId = await registered(firstRun);
+      const first = await start(firstRun, runtimeId, { text: `B2 bad busy ${variant.label}` });
+      const executionId = first.executionId!;
+      await firstRun.runtime.close();
+      const second = secondRuntime(firstRun, root, { recoveryTimeoutMs: 200 });
+      try {
+        await second.nativeSessions.prepare({
+          runtimeId,
+          scopeId: SCOPE_ID,
+          workspaceDirectory: root,
+          settings: settings()
+        });
+        const receipt = await second.executions.recoverExecution(executionId, {
+          operationId: operationId(),
+          intent: 'cancel'
+        });
+        console.log('B2-BAD-BUSY', variant.label, JSON.stringify(receipt));
+        expect(receipt.status).toBe('unknown');
+        expect(receipt.reasonCode).toBe('recovery_started_unverified');
+        expect(
+          firstRun.db
+            .prepare('SELECT claim_active FROM runtime_executions WHERE execution_id = ?')
+            .get(executionId)
+        ).toMatchObject({ claim_active: 1 });
+      } finally {
+        await second.close();
+      }
+    }
+  });
+
+  it('keeps a recovery unknown when the terminal readback loses owned identity', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const firstRun = harness(root, {
+      hooks: {
+        beforePrompt() {
+          return 'throw';
+        },
+        onInterrupt(context) {
+          const aggregate = `session:${context.session.id}`;
+          context.emit({
+            type: 'session.execution.interrupted',
+            created: 120,
+            data: { reason: 'user' },
+            durable: { aggregateID: aggregate, seq: 963, version: 1 }
+          });
+          context.session.metadata = {
+            ...(context.session.metadata ?? {}),
+            snapshotHash: 'foreign-snapshot'
+          };
+          return true;
+        },
+        onRecoveryWake(context) {
+          const aggregate = `session:${context.session.id}`;
+          context.emit({
+            type: 'session.execution.started',
+            created: 100,
+            data: {},
+            durable: { aggregateID: aggregate, seq: 962, version: 1 }
+          });
+        }
+      }
+    });
+    const runtimeId = await registered(firstRun);
+    const first = await start(firstRun, runtimeId, { text: 'B2 identity readback' });
+    const executionId = first.executionId!;
+    await firstRun.runtime.close();
+    const second = secondRuntime(firstRun, root, { recoveryTimeoutMs: 200 });
+    try {
+      await second.nativeSessions.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: root,
+        settings: settings()
+      });
+      const receipt = await second.executions.recoverExecution(executionId, {
+        operationId: operationId(),
+        intent: 'cancel'
+      });
+      console.log('B2-IDENTITY-READBACK', JSON.stringify(receipt));
+      expect(receipt.status).toBe('unknown');
+      expect(receipt.reasonCode).toBe('recovery_projection_unverified');
+      expect(
+        firstRun.db
+          .prepare('SELECT claim_active FROM runtime_executions WHERE execution_id = ?')
+          .get(executionId)
+      ).toMatchObject({ claim_active: 1 });
+    } finally {
+      await second.close();
+    }
+  });
+
+  it('keeps an already-ended recovery unverified when the public busy fact is missing', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    let interrupts = 0;
+    const firstRun = harness(root, {
+      hooks: {
+        beforePrompt() {
+          return 'throw';
+        },
+        onInterrupt() {
+          interrupts += 1;
+          return true;
+        }
+      }
+    });
+    const runtimeId = await registered(firstRun);
+    const first = await start(firstRun, runtimeId, { text: 'B2 read-only missing busy' });
+    const executionId = first.executionId!;
+    const sessionId = first.nativeSessionRef!.sessionId;
+    const session = firstRun.server.sessions.get(sessionId)!;
+    firstRun.server.messages.get(sessionId)!.push({
+      id: 'msg_b2_read_only_assistant',
+      sessionID: sessionId,
+      type: 'assistant',
+      time: { created: Date.now(), completed: Date.now() },
+      agent: session.agent,
+      model: session.model,
+      content: [{ type: 'text', text: 'already finished' }],
+      finish: 'stop'
+    });
+    session.time = {
+      created: session.time?.created ?? 1,
+      updated: Date.now(),
+      idle: Date.now()
+    };
+    await firstRun.runtime.close();
+    const second = secondRuntime(firstRun, root, { recoveryTimeoutMs: 200 });
+    try {
+      await second.nativeSessions.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: root,
+        settings: settings()
+      });
+      const receipt = await second.executions.recoverExecution(executionId, {
+        operationId: operationId(),
+        intent: 'cancel'
+      });
+      console.log('B2-READ-ONLY-MISSING-BUSY', JSON.stringify({ receipt, interrupts }));
+      expect(interrupts).toBe(0);
+      expect(receipt.status).toBe('rejected');
+      expect(receipt.reasonCode).toBe('recovery_idle_unverified');
+      expect(
+        firstRun.server.prompts.filter((prompt) => prompt.body.resume === true)
+      ).toHaveLength(0);
+      expect(
+        firstRun.db
+          .prepare('SELECT claim_active FROM runtime_executions WHERE execution_id = ?')
+          .get(executionId)
+      ).toMatchObject({ claim_active: 1 });
+    } finally {
+      await second.close();
+    }
+  });
+
+  it('keeps a terminal unknown when the post-terminal public read fails and retains the claim', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const firstRun = harness(root, {
+      hooks: {
+        beforePrompt() {
+          return 'throw';
+        },
+        onInterrupt(context) {
+          const aggregate = `session:${context.session.id}`;
+          context.emit({
+            type: 'session.execution.interrupted',
+            created: 120,
+            data: { reason: 'user' },
+            durable: { aggregateID: aggregate, seq: 965, version: 1 }
+          });
+          return true;
+        },
+        onRecoveryWake(context) {
+          const aggregate = `session:${context.session.id}`;
+          context.emit({
+            type: 'session.execution.started',
+            created: 100,
+            data: {},
+            durable: { aggregateID: aggregate, seq: 964, version: 1 }
+          });
+        }
+      }
+    });
+    const runtimeId = await registered(firstRun);
+    const first = await start(firstRun, runtimeId, { text: 'B2 GET failure' });
+    const executionId = first.executionId!;
+    await firstRun.runtime.close();
+    const barrier = sessionReadBarrier(
+      firstRun.server.fetchImpl,
+      4,
+      new Response('unavailable', { status: 503 })
+    );
+    const second = secondRuntime(firstRun, root, {
+      recoveryTimeoutMs: 500,
+      fetchImpl: barrier.fetchImpl
+    });
+    try {
+      await second.nativeSessions.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: root,
+        settings: settings()
+      });
+      const recovery = second.executions.recoverExecution(executionId, {
+        operationId: operationId(),
+        intent: 'cancel'
+      });
+      await barrier.reached;
+      barrier.release();
+      const receipt = await recovery;
+      console.log('B2-GET-FAILURE', JSON.stringify(receipt));
+      expect(receipt.status).toBe('unknown');
+      expect(receipt.reasonCode).toBe('recovery_projection_unverified');
+      expect(
+        firstRun.db
+          .prepare('SELECT claim_active FROM runtime_executions WHERE execution_id = ?')
+          .get(executionId)
+      ).toMatchObject({ claim_active: 1 });
+    } finally {
+      await second.close();
+    }
+  });
+
+  it('does not wake when the recovery claim changes during the pre-wake read', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    let interrupts = 0;
+    const firstRun = harness(root, {
+      hooks: {
+        beforePrompt() {
+          return 'throw';
+        },
+        onInterrupt() {
+          interrupts += 1;
+          return true;
+        }
+      }
+    });
+    const runtimeId = await registered(firstRun);
+    const first = await start(firstRun, runtimeId, { text: 'B2 claim change barrier' });
+    const executionId = first.executionId!;
+    const sessionId = first.nativeSessionRef!.sessionId;
+    await firstRun.runtime.close();
+    const barrier = sessionReadBarrier(firstRun.server.fetchImpl, 3);
+    const second = secondRuntime(firstRun, root, {
+      recoveryTimeoutMs: 500,
+      fetchImpl: barrier.fetchImpl
+    });
+    try {
+      await second.nativeSessions.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: root,
+        settings: settings()
+      });
+      const recovery = second.executions.recoverExecution(executionId, {
+        operationId: operationId(),
+        intent: 'cancel'
+      });
+      await barrier.reached;
+      firstRun.db
+        .prepare(
+          `UPDATE runtime_session_claims
+           SET claim_id='other-owner', kind='execution'
+           WHERE native_session_id = ?`
+        )
+        .run(sessionId);
+      barrier.release();
+      const receipt = await recovery;
+      const resumePrompts = firstRun.server.prompts.filter(
+        (prompt) => prompt.body.resume === true
+      ).length;
+      console.log(
+        'B2-CLAIM-CHANGE',
+        JSON.stringify({
+          receipt,
+          interrupts,
+          resumePrompts,
+          claim: firstRun.db
+            .prepare('SELECT claim_id, kind FROM runtime_session_claims WHERE native_session_id = ?')
+            .get(sessionId)
+        })
+      );
+      expect(interrupts).toBe(0);
+      expect(resumePrompts).toBe(0);
+      expect(receipt.status).toBe('unknown');
+      expect(receipt.reasonCode).toBe('recovery_ownership_changed');
+      expect(
+        firstRun.db
+          .prepare('SELECT claim_id, kind FROM runtime_session_claims WHERE native_session_id = ?')
+          .get(sessionId)
+      ).toMatchObject({ claim_id: 'other-owner', kind: 'execution' });
+    } finally {
+      await second.close();
+    }
+  });
+
+  it('does not wake when close races the pre-wake read', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    let interrupts = 0;
+    const firstRun = harness(root, {
+      hooks: {
+        beforePrompt() {
+          return 'throw';
+        },
+        onInterrupt() {
+          interrupts += 1;
+          return true;
+        }
+      }
+    });
+    const runtimeId = await registered(firstRun);
+    const first = await start(firstRun, runtimeId, { text: 'B2 close pre-wake barrier' });
+    const executionId = first.executionId!;
+    const sessionId = first.nativeSessionRef!.sessionId;
+    await firstRun.runtime.close();
+    const barrier = sessionReadBarrier(firstRun.server.fetchImpl, 3);
+    const second = secondRuntime(firstRun, root, {
+      recoveryTimeoutMs: 500,
+      fetchImpl: barrier.fetchImpl
+    });
+    try {
+      await second.nativeSessions.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: root,
+        settings: settings()
+      });
+      const recovery = second.executions.recoverExecution(executionId, {
+        operationId: operationId(),
+        intent: 'cancel'
+      });
+      await barrier.reached;
+      const closing = second.close();
+      barrier.release();
+      await closing;
+      const receipt = await recovery;
+      const resumePrompts = firstRun.server.prompts.filter(
+        (prompt) => prompt.body.resume === true
+      ).length;
+      console.log(
+        'B2-CLOSE-PRE-WAKE',
+        JSON.stringify({
+          receipt,
+          interrupts,
+          resumePrompts,
+          claimActive: firstRun.db
+            .prepare('SELECT claim_active FROM runtime_executions WHERE execution_id = ?')
+            .get(executionId),
+          claim: firstRun.db
+            .prepare('SELECT claim_id, kind FROM runtime_session_claims WHERE native_session_id = ?')
+            .get(sessionId)
+        })
+      );
+      expect(interrupts).toBe(0);
+      expect(resumePrompts).toBe(0);
+      expect(receipt.status).toBe('unknown');
+      expect(receipt.reasonCode).toBe('runtime_closed');
+      expect(
+        firstRun.db
+          .prepare('SELECT claim_active FROM runtime_executions WHERE execution_id = ?')
+          .get(executionId)
+      ).toMatchObject({ claim_active: 1 });
+      expect(
+        firstRun.db
+          .prepare('SELECT claim_id, kind FROM runtime_session_claims WHERE native_session_id = ?')
+          .get(sessionId)
+      ).toMatchObject({ claim_id: executionId, kind: 'execution' });
+    } finally {
+      await second.close();
+    }
+  });
+
+  it('does not finish or release the claim when close races the post-terminal read', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    let interrupts = 0;
+    const firstRun = harness(root, {
+      hooks: {
+        beforePrompt() {
+          return 'throw';
+        },
+        onInterrupt(context) {
+          interrupts += 1;
+          const aggregate = `session:${context.session.id}`;
+          context.emit({
+            type: 'session.execution.interrupted',
+            created: 120,
+            data: { reason: 'user' },
+            durable: { aggregateID: aggregate, seq: 967, version: 1 }
+          });
+          return true;
+        },
+        onRecoveryWake(context) {
+          const aggregate = `session:${context.session.id}`;
+          context.emit({
+            type: 'session.execution.started',
+            created: 100,
+            data: {},
+            durable: { aggregateID: aggregate, seq: 966, version: 1 }
+          });
+        }
+      }
+    });
+    const runtimeId = await registered(firstRun);
+    const first = await start(firstRun, runtimeId, { text: 'B2 close read barrier' });
+    const executionId = first.executionId!;
+    const sessionId = first.nativeSessionRef!.sessionId;
+    await firstRun.runtime.close();
+    const barrier = sessionReadBarrier(firstRun.server.fetchImpl, 4);
+    const second = secondRuntime(firstRun, root, {
+      recoveryTimeoutMs: 500,
+      fetchImpl: barrier.fetchImpl
+    });
+    try {
+      await second.nativeSessions.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: root,
+        settings: settings()
+      });
+      const recovery = second.executions.recoverExecution(executionId, {
+        operationId: operationId(),
+        intent: 'cancel'
+      });
+      await barrier.reached;
+      const closing = second.close();
+      barrier.release();
+      await closing;
+      const receipt = await recovery;
+      console.log(
+        'B2-CLOSE-BARRIER',
+        JSON.stringify({
+          receipt,
+          interrupts,
+          claimActive: firstRun.db
+            .prepare('SELECT claim_active FROM runtime_executions WHERE execution_id = ?')
+            .get(executionId),
+          claim: firstRun.db
+            .prepare('SELECT claim_id, kind FROM runtime_session_claims WHERE native_session_id = ?')
+            .get(sessionId)
+        })
+      );
+      expect(interrupts).toBe(1);
+      expect(receipt.status).toBe('unknown');
+      expect(receipt.reasonCode).toBe('runtime_closed');
+      expect(
+        firstRun.db
+          .prepare('SELECT claim_active FROM runtime_executions WHERE execution_id = ?')
+          .get(executionId)
+      ).toMatchObject({ claim_active: 1 });
+      expect(
+        firstRun.db
+          .prepare('SELECT claim_id, kind FROM runtime_session_claims WHERE native_session_id = ?')
+          .get(sessionId)
+      ).toMatchObject({ claim_id: executionId, kind: 'execution' });
     } finally {
       await second.close();
     }
@@ -4286,7 +4846,7 @@ describe('W04B controlled step B2 recovery projection', () => {
           // The late idle frame is not the terminal's public projection.
           const session = context.session;
           session.outcome = 'interrupted';
-          session.time = { created: 1, updated: Date.now() };
+          session.time = { created: 1, updated: Date.now(), busy: 100, idle: 100 };
         }
       }
     });
@@ -4346,7 +4906,7 @@ describe('W04B controlled step B2 recovery projection', () => {
           });
           const session = context.session;
           session.outcome = 'interrupted';
-          session.time = { created: 1, updated: Date.now(), idle: 110 };
+          session.time = { created: 1, updated: Date.now(), busy: 100, idle: 110 };
         }
       }
     });
@@ -4451,7 +5011,7 @@ describe('W04B controlled step B2 recovery projection', () => {
           });
           const session = context.session;
           session.outcome = 'interrupted';
-          session.time = { created: 1, updated: Date.now(), busy: Date.now(), idle: 1 };
+          session.time = { created: 1, updated: Date.now(), busy: 100, idle: 90 };
         }
       }
     });
@@ -4488,7 +5048,29 @@ describe('W04B controlled step B2 recovery projection', () => {
   it('reuses the saved started boundary for a managed original actor without a new prompt', async () => {
     const root = temporaryDirectory();
     temporaryDirectories.push(root);
-    const run = harness(root);
+    let interrupts = 0;
+    let startedBoundary:
+      | { readonly aggregateId: string; readonly seq: number; readonly occurredAt: string }
+      | undefined;
+    const run = harness(root, {
+      hooks: {
+        onInterrupt(context) {
+          interrupts += 1;
+          expect(startedBoundary).toBeDefined();
+          context.emit({
+            type: 'session.execution.interrupted',
+            created: Date.now(),
+            data: { reason: 'user' },
+            durable: {
+              aggregateID: startedBoundary!.aggregateId,
+              seq: startedBoundary!.seq + 1,
+              version: 1
+            }
+          });
+          return true;
+        }
+      }
+    });
     const runtimeId = await registered(run);
     try {
       const first = await start(run, runtimeId, { text: 'B2 managed actor' });
@@ -4498,7 +5080,34 @@ describe('W04B controlled step B2 recovery projection', () => {
         const value = await run.runtime.executions.observe(executionId);
         return value.state === 'succeeded' ? true : undefined;
       });
+      const saved = run.db
+        .prepare(
+          `SELECT e.occurred_at AS occurredAt,
+                  e.durable_aggregate_id AS aggregateId,
+                  e.durable_seq AS seq
+           FROM runtime_executions x
+           JOIN runtime_execution_events e
+             ON e.execution_id = x.execution_id
+            AND e.durable_aggregate_id = x.started_durable_aggregate_id
+            AND e.durable_seq = x.started_durable_seq
+           WHERE x.execution_id = ?
+           ORDER BY e.sequence DESC LIMIT 1`
+        )
+        .get(executionId) as
+        | { occurredAt: string; aggregateId: string; seq: number }
+        | undefined;
+      expect(saved).toBeDefined();
+      startedBoundary = {
+        aggregateId: saved!.aggregateId,
+        seq: saved!.seq,
+        occurredAt: saved!.occurredAt
+      };
+      const startedAt = Date.parse(startedBoundary.occurredAt);
+      expect(Number.isFinite(startedAt)).toBe(true);
       const prompts = run.server.prompts.length;
+      const startedBefore = run.server.events.filter(
+        (event) => event.type === 'session.execution.started'
+      ).length;
       run.db.prepare(
         `UPDATE runtime_executions
          SET state='unknown', reason_code='runtime_closed', claim_active=1
@@ -4510,12 +5119,31 @@ describe('W04B controlled step B2 recovery projection', () => {
          VALUES (?, ?, 'execution', ?)`
       ).run(sessionId, executionId, new Date().toISOString());
       const session = run.server.sessions.get(sessionId)!;
-      session.time = { created: 1, updated: Date.now(), busy: Date.now(), idle: 1 };
+      session.time = {
+        created: 1,
+        updated: Date.now(),
+        busy: startedAt,
+        idle: startedAt - 1
+      };
       const receipt = await run.runtime.executions.recoverExecution(executionId, {
         operationId: operationId(),
         intent: 'cancel'
       });
-      console.log('B2-MANAGED-ACTOR', JSON.stringify({ receipt, prompts }));
+      const startedAfter = run.server.events.filter(
+        (event) => event.type === 'session.execution.started'
+      ).length;
+      console.log(
+        'B2-MANAGED-ACTOR',
+        JSON.stringify({
+          receipt,
+          prompts,
+          interrupts,
+          startedBefore,
+          startedAfter
+        })
+      );
+      expect(interrupts).toBe(1);
+      expect(startedAfter).toBe(startedBefore);
       expect(receipt.status).toBe('resolved');
       expect(receipt.snapshot?.state).toBe('interrupted');
       expect(run.server.prompts).toHaveLength(prompts);

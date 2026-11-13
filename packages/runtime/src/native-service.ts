@@ -1064,23 +1064,48 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
           : 'unknown',
       readSession: () =>
         this.#track(async () => {
+          const current = this.#store.getSession(nativeSessionId);
+          if (!current) {
+            throw new RuntimeModuleError(
+              'runtime_not_found',
+              'The owned native Session was not found.',
+              'session_not_found',
+              { runtimeId: row.runtimeId, sessionId: nativeSessionId }
+            );
+          }
           const native = await client.getSession(nativeSessionId);
+          if (recovery) {
+            // Recovery never rebinds the route. It can therefore require the
+            // complete currently recorded identity, not only stable fields.
+            if (
+              !this.#sessionIdentityMatches(current, native) ||
+              native.location.directory !== current.directory
+            ) {
+              throw new RuntimeModuleError(
+                'runtime_unavailable',
+                'The owned native Session did not match its recorded identity or directory.',
+                'session_identity_mismatch',
+                { runtimeId: current.runtimeId, sessionId: nativeSessionId }
+              );
+            }
+            return native;
+          }
           const metadata = native.metadata ?? {};
           // This read is also used immediately before and after a legitimate
-          // route rebind. Keep this ownership check independent of the route;
+          // route rebind. Keep the execution read independent of the route;
           // ExecutionService verifies the old binding and the rebound route.
           if (
-            native.id !== row.nativeSessionId ||
-            native.title !== row.title ||
+            native.id !== current.nativeSessionId ||
+            native.title !== current.title ||
             metadata.owner !== 'workbench' ||
-            metadata.scopeId !== row.scopeId ||
-            native.location.directory !== row.directory
+            metadata.scopeId !== current.scopeId ||
+            native.location.directory !== current.directory
           ) {
             throw new RuntimeModuleError(
               'runtime_unavailable',
               'The owned native Session did not match its recorded identity or directory.',
               'session_identity_mismatch',
-              { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+              { runtimeId: current.runtimeId, sessionId: nativeSessionId }
             );
           }
           return native;
