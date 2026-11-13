@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import type { CatalogService } from '@workbench/catalog';
+import { chatMigrations, type ChatDatabase } from '@workbench/chat';
 import {
   WORKBENCH_CONTRACT_VERSION,
   type ApprovalReply,
@@ -22,6 +23,9 @@ import {
 } from '@workbench/runtime';
 
 import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
+import { createWorkbenchModules, type WorkbenchModules } from '../src/composition.js';
+import { openDatabase } from '../src/storage/database.js';
+import { acquireServiceLock } from '../src/storage/lock.js';
 
 const ROLE_ID = '11111111-1111-4111-8111-111111111111';
 const RUNTIME_ID = '22222222-2222-4222-8222-222222222222';
@@ -35,6 +39,29 @@ const temporaryDirectories: string[] = [];
 const openApps: WorkbenchApp[] = [];
 let catalogRevision = 1;
 let catalogRunnable = true;
+let catalogGate: Promise<void> | undefined;
+let catalogGateEntered: (() => void) | undefined;
+
+function holdCatalogResolution(): { entered: Promise<void>; release: () => void } {
+  let enteredResolve: () => void = () => undefined;
+  let gateResolve: () => void = () => undefined;
+  const entered = new Promise<void>((resolve) => {
+    enteredResolve = resolve;
+  });
+  catalogGate = new Promise<void>((resolve) => {
+    gateResolve = resolve;
+  });
+  catalogGateEntered = () => {
+    enteredResolve();
+  };
+  return {
+    entered,
+    release: () => {
+      catalogGate = undefined;
+      gateResolve();
+    }
+  };
+}
 
 class FakeGateway implements RuntimeExecutionGateway {
   readonly starts: RuntimeExecutionRequest[] = [];
@@ -237,6 +264,10 @@ const fakeCatalog = {
     };
   },
   async resolveExecution(request: { roleRef: { roleId: string; revision: number } }) {
+    if (catalogGate !== undefined) {
+      catalogGateEntered?.();
+      await catalogGate;
+    }
     return {
       role: request.roleRef,
       runtimeId: RUNTIME_ID,
@@ -281,6 +312,37 @@ async function app(gateway: FakeGateway): Promise<WorkbenchApp> {
   return workbench;
 }
 
+async function appWithRuntimeClose(
+  gateway: FakeGateway,
+  onRuntimeClose: () => void
+): Promise<{ workbench: WorkbenchApp; chatHandle: ReturnType<typeof openDatabase>; dataDir: string }> {
+  const dataDir = temporaryDirectory();
+  const chatHandle = openDatabase({
+    dataDir: path.join(dataDir, 'chat-db'),
+    migrations: [{ module: 'chat', migrations: chatMigrations }]
+  });
+  const base = createWorkbenchModules({
+    runtimeExecutionGateway: gateway,
+    catalogService: fakeCatalog,
+    chatDatabase: chatHandle.db as unknown as ChatDatabase,
+    chatDefaultWorkspaceDirectory: path.join(dataDir, 'chat-workspace'),
+    chatPollIntervalMs: 60_000
+  });
+  const modules: WorkbenchModules = {
+    ...base,
+    runtime: {
+      ...base.runtime,
+      close: async () => {
+        onRuntimeClose();
+        await base.runtime.close();
+      }
+    }
+  };
+  const workbench = await createWorkbenchApp({ dataDir, modules });
+  openApps.push(workbench);
+  return { workbench, chatHandle, dataDir };
+}
+
 function inject(
   workbench: WorkbenchApp,
   method: 'GET' | 'POST' | 'PATCH' | 'PUT',
@@ -310,6 +372,8 @@ async function waitFor<T>(read: () => Promise<T | undefined>, timeoutMs = 3000):
 afterEach(async () => {
   catalogRevision = 1;
   catalogRunnable = true;
+  catalogGate = undefined;
+  catalogGateEntered = undefined;
   for (const workbench of openApps.splice(0)) await workbench.close();
   for (const directory of temporaryDirectories.splice(0)) {
     rmSync(directory, { recursive: true, force: true });
@@ -1293,6 +1357,136 @@ describe('W05 chat HTTP API', () => {
     expect(summary.json().data.currentInputId).toBeUndefined();
   });
 
+  it('converges a stop whose target was rejected before Runtime.start', async () => {
+    catalogRunnable = false;
+    const gateway = new FakeGateway();
+    const workbench = await app(gateway);
+    const chat = (
+      await inject(workbench, 'POST', '/api/chats', { roleId: ROLE_ID, title: 'Pre-start stop' })
+    ).json().data;
+    const inputId = '71717171-7171-4171-8171-717171717171';
+    const gate = holdCatalogResolution();
+    try {
+      await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+        inputId,
+        kind: 'message',
+        text: 'never starts'
+      });
+      await gate.entered;
+      const preparing = await inject(workbench, 'GET', `/api/chats/${chat.chatId}`);
+      expect(preparing.json().data.currentInputId).toBe(inputId);
+      const stopOperationId = '72727272-7272-4272-8272-727272727272';
+      const stop = await inject(workbench, 'POST', `/api/chats/${chat.chatId}/stop`, {
+        operationId: stopOperationId
+      });
+      expect(stop.json().data.status).toBe('accepted');
+      gate.release();
+      await waitFor(async () => {
+        const control = workbench.database.db
+          .prepare('SELECT status FROM chat_controls WHERE operation_id = ?')
+          .get(stopOperationId) as { status: string } | undefined;
+        return control?.status === 'stopped' ? true : undefined;
+      });
+      expect(gateway.starts).toHaveLength(0);
+      const control = workbench.database.db
+        .prepare('SELECT status, receipt_json FROM chat_controls WHERE operation_id = ?')
+        .get(stopOperationId) as { status: string; receipt_json: string };
+      expect(control.status).toBe('stopped');
+      expect(JSON.parse(control.receipt_json)).toMatchObject({
+        operationId: stopOperationId,
+        status: 'stopped',
+        reasonCode: 'target_not_started'
+      });
+      const failedInput = await inject(
+        workbench,
+        'GET',
+        `/api/chats/${chat.chatId}/inputs/${inputId}`
+      );
+      expect(failedInput.json().data.status).toBe('rejected');
+      expect(failedInput.json().data.operationId).toBeUndefined();
+      const paused = await inject(workbench, 'GET', `/api/chats/${chat.chatId}`);
+      expect(paused.json().data.queuePaused).toBe(true);
+      expect(paused.json().data.currentInputId).toBeUndefined();
+      const revision = paused.json().data.revision;
+      const replay = await inject(workbench, 'POST', `/api/chats/${chat.chatId}/stop`, {
+        operationId: stopOperationId
+      });
+      expect(replay.statusCode).toBe(202);
+      expect(replay.json().data).toMatchObject({
+        status: 'stopped',
+        reasonCode: 'target_not_started'
+      });
+      const afterReplay = await inject(workbench, 'GET', `/api/chats/${chat.chatId}`);
+      expect(afterReplay.json().data.revision).toBe(revision);
+      expect(afterReplay.json().data.queuePaused).toBe(true);
+      expect(gateway.interrupts).toHaveLength(0);
+
+      await inject(workbench, 'POST', `/api/chats/${chat.chatId}/resume`, {});
+      catalogRunnable = true;
+      await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+        inputId: '73737373-7373-4373-8373-737373737373',
+        kind: 'message',
+        text: 'start after old stop'
+      });
+      await waitFor(async () => (gateway.starts.length === 1 ? true : undefined));
+      expect(gateway.interrupts).toHaveLength(0);
+      const newStop = await inject(workbench, 'POST', `/api/chats/${chat.chatId}/stop`, {
+        operationId: '74747474-7474-4474-8474-747474747474'
+      });
+      expect(newStop.statusCode).toBe(202);
+      expect(newStop.json().data.status).toBe('accepted');
+      await waitFor(async () => (gateway.interrupts.length === 1 ? true : undefined));
+      expect(gateway.interrupts[0]).toMatchObject({
+        executionId: '00000000-0000-4000-8000-000000000001'
+      });
+    } finally {
+      gate.release();
+      catalogRunnable = true;
+    }
+  });
+
+  it('keeps a stop unresolved when the target operation may have been accepted', async () => {
+    const gateway = new FakeGateway();
+    gateway.outcomes.push('unknown');
+    gateway.holdNextStart();
+    const workbench = await app(gateway);
+    const chat = (
+      await inject(workbench, 'POST', '/api/chats', { roleId: ROLE_ID, title: 'Unresolved stop' })
+    ).json().data;
+    const inputId = '75757575-7575-4575-8575-757575757575';
+    await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+      inputId,
+      kind: 'message',
+      text: 'unknown start'
+    });
+    await waitFor(async () => (gateway.starts.length === 1 ? true : undefined));
+    const stopOperationId = '76767676-7676-4676-8676-767676767676';
+    const stop = await inject(workbench, 'POST', `/api/chats/${chat.chatId}/stop`, {
+      operationId: stopOperationId
+    });
+    expect(stop.json().data.status).toBe('accepted');
+    gateway.releaseNextStart();
+    await waitFor(async () => {
+      const input = await inject(workbench, 'GET', `/api/chats/${chat.chatId}/inputs/${inputId}`);
+      return input.json().data.status === 'unknown' ? true : undefined;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const control = await workbench.database.db
+      .prepare('SELECT status, receipt_json FROM chat_controls WHERE operation_id = ?')
+      .get(stopOperationId) as { status: string; receipt_json: string };
+    expect(control.status).toBe('accepted');
+    expect(JSON.parse(control.receipt_json).status).toBe('accepted');
+    const summary = await inject(workbench, 'GET', `/api/chats/${chat.chatId}`);
+    expect(summary.json().data.currentInputId).toBe(inputId);
+    expect(gateway.interrupts).toHaveLength(0);
+    const replay = await inject(workbench, 'POST', `/api/chats/${chat.chatId}/stop`, {
+      operationId: stopOperationId
+    });
+    expect(replay.statusCode).toBe(202);
+    expect(replay.json().data.status).toBe('accepted');
+    expect(gateway.interrupts).toHaveLength(0);
+  });
+
   it('continues a paused tail drain across pagination budgets', async () => {
     const gateway = new FakeGateway();
     gateway.pageLimit = 2;
@@ -1485,6 +1679,106 @@ describe('W05 chat HTTP API', () => {
     await new Promise((resolve) => setTimeout(resolve, 60));
     expect(afterClose).toBe(0);
     expect(gateway.interrupts).toHaveLength(1);
+  });
+
+  it('releases a reconcile HTTP wait held in advance and closes DB last', async () => {
+    const gateway = new FakeGateway();
+    let runtimeClosed = false;
+    let eventsHeldAtRuntimeClose = false;
+    let releasedAtRuntimeClose = false;
+    const onRuntimeClose = () => {
+      runtimeClosed = true;
+      eventsHeldAtRuntimeClose = gateway.releaseEventsGate !== undefined;
+      gateway.releaseEvents();
+      releasedAtRuntimeClose = true;
+    };
+    const { workbench, chatHandle, dataDir } = await appWithRuntimeClose(gateway, onRuntimeClose);
+    const chat = (
+      await inject(workbench, 'POST', '/api/chats', { roleId: ROLE_ID, title: 'Reconcile close' })
+    ).json().data;
+    await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+      inputId: '77777777-7777-4777-8777-777777777777',
+      kind: 'message',
+      text: 'reconcile while held'
+    });
+    await waitFor(async () => (gateway.starts.length === 1 ? true : undefined));
+    const normal = await inject(workbench, 'POST', `/api/chats/${chat.chatId}/reconcile`, {});
+    expect(normal.statusCode).toBe(200);
+    const address = await workbench.app.listen({ port: 0, host: '127.0.0.1' });
+
+    const targetCall = gateway.eventsCalls + 1;
+    gateway.holdEventsAtCalls.add(targetCall);
+    let reconcileSettled = false;
+    const reconcilePromise = fetch(`${address}/api/chats/${chat.chatId}/reconcile`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}'
+    }).then((response) => {
+      reconcileSettled = true;
+      return response;
+    });
+    await waitFor(async () => (gateway.eventsCalls === targetCall ? true : undefined));
+    expect(reconcileSettled).toBe(false);
+    expect(gateway.reconciles).toHaveLength(2);
+
+    const db = chatHandle.db;
+    let dbCalls = 0;
+    const prepare = db.prepare.bind(db);
+    db.prepare = ((sql: string) => {
+      dbCalls += 1;
+      const statement = prepare(sql);
+      return new Proxy(statement, {
+        get(target, property, receiver) {
+          const value = Reflect.get(target, property, receiver);
+          if (
+            typeof value === 'function' &&
+            (property === 'run' || property === 'get' || property === 'all')
+          ) {
+            return (...args: unknown[]) => {
+              dbCalls += 1;
+              return Reflect.apply(value, target, args);
+            };
+          }
+          return typeof value === 'function' ? value.bind(target) : value;
+        }
+      });
+    }) as typeof db.prepare;
+    const exec = db.exec.bind(db);
+    db.exec = ((sql: string) => {
+      dbCalls += 1;
+      return exec(sql);
+    }) as typeof db.exec;
+    const transaction = db.transaction.bind(db);
+    db.transaction = ((fn: () => unknown) => {
+      dbCalls += 1;
+      const wrapped = transaction(fn);
+      return () => {
+        dbCalls += 1;
+        return wrapped();
+      };
+    }) as typeof db.transaction;
+    let hostDbClosed = false;
+    const hostClose = workbench.database.close.bind(workbench.database);
+    workbench.database.close = () => {
+      hostDbClosed = true;
+      hostClose();
+    };
+
+    const callsAtClose = dbCalls;
+    const closePromise = workbench.close();
+    const response = await reconcilePromise;
+    expect(response.status).toBe(503);
+    await closePromise;
+    expect(runtimeClosed).toBe(true);
+    expect(eventsHeldAtRuntimeClose).toBe(true);
+    expect(releasedAtRuntimeClose).toBe(true);
+    expect(hostDbClosed).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(dbCalls).toBe(callsAtClose);
+    const lock = acquireServiceLock(dataDir);
+    lock.release();
+    chatHandle.close();
+    expect(dbCalls).toBe(callsAtClose);
   });
 
   it('performs no DB calls when an unknown notification closes the module', async () => {

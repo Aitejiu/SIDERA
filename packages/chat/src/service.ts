@@ -386,10 +386,7 @@ export class ChatServiceImpl implements ChatService {
         return this.#stopReceipt(existing);
       }
       const wait = this.#ensureStopControl(existing);
-      const closed = await Promise.race([
-        wait.then(() => false),
-        this.#closeSignal.then(() => true)
-      ]);
+      const closed = await this.#closedFirst(wait);
       return this.#stopReceipt(
         closed || this.#closed ? existing : this.#store.getControl(request.operationId) ?? existing
       );
@@ -417,10 +414,7 @@ export class ChatServiceImpl implements ChatService {
       const raced = this.#store.getControl(request.operationId);
       if (raced) {
         const wait = this.#ensureStopControl(raced);
-        const closed = await Promise.race([
-          wait.then(() => false),
-          this.#closeSignal.then(() => true)
-        ]);
+        const closed = await this.#closedFirst(wait);
         return this.#stopReceipt(
           closed || this.#closed ? raced : this.#store.getControl(request.operationId) ?? raced
         );
@@ -434,10 +428,7 @@ export class ChatServiceImpl implements ChatService {
     });
     if (this.#closed) return this.#stopReceipt(control);
     const wait = this.#ensureStopControl(control);
-    const closed = await Promise.race([
-      wait.then(() => false),
-      this.#closeSignal.then(() => true)
-    ]);
+    const closed = await this.#closedFirst(wait);
     return this.#stopReceipt(
       closed || this.#closed ? control : this.#store.getControl(request.operationId) ?? control
     );
@@ -449,7 +440,23 @@ export class ChatServiceImpl implements ChatService {
     if (!chat) return;
     let targetExecutionId = control.targetExecutionId;
     if (control.targetInputId !== undefined) {
-      if (chat.currentInputId !== control.targetInputId) return;
+      if (chat.currentInputId !== control.targetInputId) {
+        const target = this.#store.getInputInChat(control.chatId, control.targetInputId);
+        if (
+          target?.status === 'rejected' &&
+          target.operationId === undefined &&
+          target.executionId === undefined
+        ) {
+          const receipt: ChatStopReceipt = {
+            operationId: control.operationId,
+            chatId: control.chatId,
+            status: 'stopped',
+            reasonCode: 'target_not_started'
+          };
+          this.#store.updateControlUnlessTerminal(control.operationId, 'stopped', { ...receipt });
+        }
+        return;
+      }
       if (targetExecutionId === undefined && chat.currentExecutionId !== undefined) {
         this.#store.setControlTargetExecution(control.operationId, chat.currentExecutionId);
         targetExecutionId = chat.currentExecutionId;
@@ -542,20 +549,25 @@ export class ChatServiceImpl implements ChatService {
   async reconcile(chatId: string): Promise<ChatSummary> {
     this.#assertOpen();
     const chat = this.#chat(chatId);
-    if (chat.currentExecutionId !== undefined) {
-      let wait: Promise<void>;
-      try {
-        wait = this.#runtime.reconcile(chat.currentExecutionId).then(
-          () => undefined,
-          () => undefined
-        );
-      } catch {
-        wait = Promise.resolve();
+    let failure: unknown;
+    const wait = (async () => {
+      if (chat.currentExecutionId !== undefined) {
+        try {
+          await this.#runtime.reconcile(chat.currentExecutionId);
+        } catch {
+          // Keep the unresolved execution; advance reads the public snapshot again.
+        }
+        if (this.#closed) return;
       }
-      await Promise.race([wait, this.#closeSignal]);
-      this.#assertOpen();
+      await this.#advance(chatId);
+    })().catch((error) => {
+      failure = error;
+    });
+    const closed = await this.#closedFirst(wait);
+    if (closed || this.#closed) {
+      throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
     }
-    await this.#advance(chatId);
+    if (failure !== undefined) throw failure;
     return this.read(chatId);
   }
 
@@ -827,6 +839,17 @@ export class ChatServiceImpl implements ChatService {
           this.#store.setQueuePaused(chat.chatId, true);
         }
         for (const control of this.#store.acceptedStopControls(chat.chatId)) {
+          if (
+            control.targetInputId !== undefined &&
+            control.targetInputId !== chat.currentInputId
+          ) {
+            continue;
+          }
+          if (control.targetExecutionId !== undefined) {
+            if (control.targetExecutionId !== chat.currentExecutionId) continue;
+          } else if (control.targetInputId === undefined) {
+            continue;
+          }
           const receipt: ChatStopReceipt = {
             operationId: control.operationId,
             chatId: chat.chatId,
@@ -1057,6 +1080,10 @@ export class ChatServiceImpl implements ChatService {
         reasonCode: errorReason(error, 'stop_unknown')
       };
     }
+  }
+
+  async #closedFirst(wait: Promise<void>): Promise<boolean> {
+    return Promise.race([wait.then(() => false), this.#closeSignal.then(() => true)]);
   }
 
   #stopReceipt(control: { receiptJson?: string }): ChatStopReceipt {

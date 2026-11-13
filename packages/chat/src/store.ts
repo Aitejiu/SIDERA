@@ -548,7 +548,8 @@ export class ChatStore {
     this.#db
       .prepare(
         `UPDATE chat_inputs
-         SET status = 'rejected', reason_code = ?, revision = revision + 1, updated_at = ?
+         SET status = 'rejected', reason_code = ?, operation_id = NULL,
+             revision = revision + 1, updated_at = ?
          WHERE input_id = ? AND chat_id = ?`
       )
       .run(reasonCode, now, inputId, chatId);
@@ -642,6 +643,14 @@ export class ChatStore {
                    SELECT 1 FROM chat_inputs i
                    WHERE i.chat_id = c.chat_id AND i.status = 'pending'
                  ))
+             OR EXISTS (
+               SELECT 1 FROM chat_controls ctl
+               JOIN chat_inputs i
+                 ON i.chat_id = ctl.chat_id AND i.input_id = ctl.target_input_id
+               WHERE ctl.chat_id = c.chat_id AND ctl.kind = 'stop'
+                 AND ctl.status = 'accepted' AND i.status = 'rejected'
+                 AND i.operation_id IS NULL
+             )
            )
          ORDER BY c.created_at ASC`
       )
