@@ -184,6 +184,10 @@ type RecoveryOutcome =
       readonly state: 'succeeded' | 'failed' | 'interrupted';
       readonly reasonCode: string;
       readonly assistantMessageId?: string;
+      readonly interruptRequested?: boolean;
+      readonly interruptAcknowledged?: boolean;
+      readonly nativeTerminal?: string;
+      readonly wakeUsed?: boolean;
     }
   | { readonly kind: 'unknown'; readonly reasonCode: string };
 
@@ -1169,7 +1173,17 @@ export class RuntimeExecutionService {
         recoveryOperationId: request.operationId,
         ...(outcome.assistantMessageId === undefined
           ? {}
-          : { assistantMessageId: outcome.assistantMessageId })
+          : { assistantMessageId: outcome.assistantMessageId }),
+        ...(outcome.interruptRequested === undefined
+          ? {}
+          : { interruptRequested: outcome.interruptRequested }),
+        ...(outcome.interruptAcknowledged === undefined
+          ? {}
+          : { interruptAcknowledged: outcome.interruptAcknowledged }),
+        ...(outcome.nativeTerminal === undefined
+          ? {}
+          : { nativeTerminal: outcome.nativeTerminal }),
+        ...(outcome.wakeUsed === undefined ? {} : { wakeUsed: outcome.wakeUsed })
       }
     );
     const snapshot = this.#snapshot(this.#execution(executionId));
@@ -1501,17 +1515,60 @@ export class RuntimeExecutionService {
         return {
           kind: 'resolved',
           state: 'interrupted',
-          reasonCode: 'recovery_cancelled'
+          reasonCode: 'recovery_cancelled',
+          interruptRequested: true,
+          interruptAcknowledged: true,
+          nativeTerminal: 'interrupted',
+          wakeUsed: !port.originalProcessAvailable
         };
       }
-      if (terminal.state === 'succeeded' || terminal.state === 'failed') {
+      // A terminal is not enough on its own. The persisted assistant message
+      // must agree; an aborted final step cannot become a normal success from
+      // an empty drain/terminal.
+      let finalAssistant: NativeSessionMessage | undefined;
+      try {
+        const inputMessage = await port.getMessage(input.id);
+        const assistants = (await port.listMessages('asc')).filter(
+          (message) =>
+            message.type === 'assistant' &&
+            (messageCreated(message) ?? 0) >= (messageCreated(inputMessage) ?? 0)
+        );
+        finalAssistant = assistants[assistants.length - 1];
+      } catch {
+        return { kind: 'unknown', reasonCode: 'recovery_final_unverified' };
+      }
+      const terminalFacts = {
+        interruptRequested: interrupted,
+        interruptAcknowledged,
+        nativeTerminal: terminal.state,
+        wakeUsed: !port.originalProcessAvailable,
+        ...(finalAssistant === undefined ? {} : { assistantMessageId: finalAssistant.id })
+      };
+      if (terminal.state === 'succeeded') {
+        if (finalAssistant === undefined) {
+          return { kind: 'unknown', reasonCode: 'recovery_terminal_without_assistant' };
+        }
+        if (this.#failed(finalAssistant)) {
+          return {
+            kind: 'resolved',
+            state: 'failed',
+            reasonCode: 'recovery_native_aborted',
+            ...terminalFacts
+          };
+        }
         return {
           kind: 'resolved',
-          state: terminal.state,
-          reasonCode:
-            terminal.state === 'succeeded'
-              ? 'recovery_native_succeeded'
-              : 'recovery_native_failed'
+          state: 'succeeded',
+          reasonCode: 'recovery_native_succeeded',
+          ...terminalFacts
+        };
+      }
+      if (terminal.state === 'failed') {
+        return {
+          kind: 'resolved',
+          state: 'failed',
+          reasonCode: 'recovery_native_failed',
+          ...terminalFacts
         };
       }
     }

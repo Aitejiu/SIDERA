@@ -2590,6 +2590,65 @@ describe('W04B persistent execution gateway', () => {
     }
   });
 
+  it('classifies an aborted final assistant as failed even after a native success terminal', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const firstRun = harness(root, {
+      hooks: {
+        beforePrompt() {
+          return 'throw';
+        },
+        onRecoveryWake(context) {
+          setTimeout(() => context.complete('succeeded'), 5);
+        }
+      }
+    });
+    const runtimeId = await registered(firstRun);
+    const first = await start(firstRun, runtimeId, { text: 'aborted recovery base' });
+    const executionId = first.executionId!;
+    const sessionId = first.nativeSessionRef!.sessionId;
+    const session = firstRun.server.sessions.get(sessionId)!;
+    firstRun.server.messages.get(sessionId)!.push({
+      id: 'msg_aborted_recovery_assistant',
+      sessionID: sessionId,
+      type: 'assistant',
+      time: { created: Date.now(), completed: Date.now() },
+      agent: session.agent,
+      model: session.model,
+      content: [],
+      finish: 'error',
+      error: { type: 'aborted', message: 'Step interrupted' }
+    });
+    await firstRun.runtime.close();
+    const second = secondRuntime(firstRun, root);
+    try {
+      await second.nativeSessions.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: root,
+        settings: settings()
+      });
+      const receipt = await second.executions.recoverExecution(executionId, {
+        operationId: operationId(),
+        intent: 'cancel'
+      });
+      expect(receipt).toMatchObject({
+        status: 'resolved',
+        reasonCode: 'recovery_native_aborted',
+        snapshot: { state: 'failed' }
+      });
+      const events = await second.executions.events(executionId, 0, 200);
+      const terminal = events.events.find((event) => event.kind === 'terminal');
+      expect(terminal?.data).toMatchObject({
+        outcome: 'failed',
+        recovery: true,
+        nativeTerminal: 'succeeded'
+      });
+    } finally {
+      await second.close();
+    }
+  });
+
   it('reads a persisted operation from a fresh module without dispatching again', async () => {
     const root = temporaryDirectory();
     temporaryDirectories.push(root);
