@@ -1243,6 +1243,17 @@ export class RuntimeExecutionService {
       });
     }
     if (admission.kind === 'resolved') {
+      const current = this.#store.getExecution(executionId);
+      if (
+        this.#closing ||
+        !current ||
+        current.state !== 'unknown' ||
+        !this.#ownsExecutionClaim(executionId)
+      ) {
+        return this.#recoveryReceipt(request.operationId, executionId, 'unknown', {
+          reasonCode: this.#closing ? 'runtime_closed' : 'recovery_ownership_changed'
+        });
+      }
       const finished = this.#finish(
         executionId,
         admission.state,
@@ -1626,6 +1637,10 @@ export class RuntimeExecutionService {
       | undefined;
     let wakeAck: { readonly id: string; readonly sessionID: string } | undefined;
     let wakeFailure: string | undefined;
+    let terminalResolve: (() => void) | undefined;
+    const terminalSeen = new Promise<void>((resolve) => {
+      terminalResolve = resolve;
+    });
     const stillOwned = (): boolean =>
       !this.#closing &&
       this.#ownsActiveRecovery(execution.executionId, recovery.recoveryOperationId);
@@ -1661,6 +1676,10 @@ export class RuntimeExecutionService {
           if (!sawStarted) {
             sawStarted = true;
             if (!interrupted) {
+              if (!stillOwned()) {
+                controller.abort();
+                return;
+              }
               interrupted = true;
               try {
                 const stop = await port.interrupt({ resume: false });
@@ -1693,8 +1712,9 @@ export class RuntimeExecutionService {
           }
           boundarySeq = event.durable.seq;
           terminal = { state: terminalState, event };
+          terminalResolve?.();
+          terminalResolve = undefined;
         }
-        if (terminal !== undefined) break;
       }
     })();
     const connectedResult = await Promise.race([
@@ -1794,89 +1814,58 @@ export class RuntimeExecutionService {
           wakeFailure = 'recovery_wake_unknown';
         });
     }
-    const finished = await Promise.race([
-      pump.then(() => true),
+    const terminalResult = await Promise.race([
+      terminalSeen.then(() => true),
       new Promise<boolean>((resolve) => setTimeout(() => resolve(false), this.#recoveryTimeoutMs))
     ]);
-    controller.abort();
-    if (!finished) {
+    if (!terminalResult) {
+      controller.abort();
       await pump.catch(() => undefined);
-    }
-    await wake.catch(() => undefined);
-    if (!stillOwned()) {
-      return {
-        kind: 'unknown',
-        reasonCode: this.#closing ? 'runtime_closed' : 'recovery_ownership_changed'
-      };
-    }
-    if (wakeAck !== undefined && (wakeAck.id !== input.id || wakeAck.sessionID !== sessionId)) {
-      return { kind: 'unknown', reasonCode: 'recovery_wake_identity_mismatch' };
-    }
-    if (terminal === undefined) {
+      await wake.catch(() => undefined);
+      if (!stillOwned()) {
+        return {
+          kind: 'unknown',
+          reasonCode: this.#closing ? 'runtime_closed' : 'recovery_ownership_changed'
+        };
+      }
       return { kind: 'unknown', reasonCode: wakeFailure ?? 'recovery_terminal_not_observed' };
     }
-    if (
-      terminal.state === 'interrupted' &&
-      record(terminal.event.data)?.reason === 'shutdown'
-    ) {
-      return { kind: 'unknown', reasonCode: 'recovery_shutdown_interrupted' };
-    }
-    let projected: NativeSessionInfo;
+    await wake.catch(() => undefined);
+    let pumpStopped = false;
+    const stopPump = async (): Promise<void> => {
+      if (pumpStopped) return;
+      pumpStopped = true;
+      controller.abort();
+      await pump.catch(() => undefined);
+    };
     try {
-      projected = await port.readSession();
-    } catch {
-      return {
-        kind: 'unknown',
-        reasonCode: this.#closing ? 'runtime_closed' : 'recovery_projection_unverified'
-      };
-    }
-    if (!stillOwned()) {
-      return {
-        kind: 'unknown',
-        reasonCode: this.#closing ? 'runtime_closed' : 'recovery_ownership_changed'
-      };
-    }
-    if (
-      epochAt === undefined ||
-      !Number.isFinite(epochAt) ||
-      typeof projected.time.busy !== 'number' ||
-      !Number.isFinite(projected.time.busy) ||
-      projected.time.busy !== epochAt
-    ) {
-      return { kind: 'unknown', reasonCode: 'recovery_started_unverified' };
-    }
-    if (
-      typeof projected.time.idle !== 'number' ||
-      !Number.isFinite(projected.time.idle)
-    ) {
-      return { kind: 'unknown', reasonCode: 'recovery_idle_not_observed' };
-    }
-    if (sessionIsBusy(projected)) {
-      return { kind: 'unknown', reasonCode: 'recovery_busy' };
-    }
-    if (projected.outcome !== terminal.state) {
-      return { kind: 'unknown', reasonCode: 'recovery_outcome_unverified' };
-    }
-    const terminalCreated = terminal.event.created;
-    if (
-      typeof terminalCreated !== 'number' ||
-      !Number.isFinite(terminalCreated) ||
-      projected.time.idle < terminalCreated
-    ) {
-      return { kind: 'unknown', reasonCode: 'recovery_idle_not_observed' };
-    }
-    if (beforeIdle !== undefined && projected.time.idle <= beforeIdle) {
-      return { kind: 'unknown', reasonCode: 'recovery_idle_not_advanced' };
-    }
-    let recoveryWindow: InputWindowResult | undefined;
-    let recoveryAssistants: readonly NativeSessionMessage[] = [];
-    if (terminal !== undefined) {
+      if (!stillOwned()) {
+        return {
+          kind: 'unknown',
+          reasonCode: this.#closing ? 'runtime_closed' : 'recovery_ownership_changed'
+        };
+      }
+      if (wakeAck !== undefined && (wakeAck.id !== input.id || wakeAck.sessionID !== sessionId)) {
+        return { kind: 'unknown', reasonCode: 'recovery_wake_identity_mismatch' };
+      }
+      if (terminal === undefined) {
+        return { kind: 'unknown', reasonCode: wakeFailure ?? 'recovery_terminal_not_observed' };
+      }
+      const candidateTerminal = terminal;
+      const candidateEpoch = epochAt;
+      if (
+        terminal.state === 'interrupted' &&
+        record(terminal.event.data)?.reason === 'shutdown'
+      ) {
+        return { kind: 'unknown', reasonCode: 'recovery_shutdown_interrupted' };
+      }
+      let projected: NativeSessionInfo;
       try {
-        recoveryWindow = await this.#readInputWindow(port, input.id);
+        projected = await port.readSession();
       } catch {
         return {
           kind: 'unknown',
-          reasonCode: this.#closing ? 'runtime_closed' : 'recovery_window_unverified'
+          reasonCode: this.#closing ? 'runtime_closed' : 'recovery_projection_unverified'
         };
       }
       if (!stillOwned()) {
@@ -1885,95 +1874,157 @@ export class RuntimeExecutionService {
           reasonCode: this.#closing ? 'runtime_closed' : 'recovery_ownership_changed'
         };
       }
-      if (!recoveryWindow.complete) {
-        return { kind: 'unknown', reasonCode: 'recovery_window_unverified' };
+      if (
+        epochAt === undefined ||
+        !Number.isFinite(epochAt) ||
+        typeof projected.time.busy !== 'number' ||
+        !Number.isFinite(projected.time.busy) ||
+        projected.time.busy !== epochAt
+      ) {
+        return { kind: 'unknown', reasonCode: 'recovery_started_unverified' };
       }
-      if (recoveryWindow.hasNextUser) {
-        return { kind: 'unknown', reasonCode: 'recovery_newer_input' };
+      if (
+        typeof projected.time.idle !== 'number' ||
+        !Number.isFinite(projected.time.idle)
+      ) {
+        return { kind: 'unknown', reasonCode: 'recovery_idle_not_observed' };
       }
-      recoveryAssistants = recoveryWindow.assistants;
-      const recoveryRoute = this.#classifyWindowRoutes(execution, recoveryAssistants);
-      if (recoveryRoute.status === 'mismatch' && recoveryRoute.mismatch !== undefined) {
-        if (execution.nativeSessionId !== undefined) {
-          this.#store.updateSessionState(execution.nativeSessionId, 'route_mismatch');
+      if (sessionIsBusy(projected)) {
+        return { kind: 'unknown', reasonCode: 'recovery_busy' };
+      }
+      if (projected.outcome !== terminal.state) {
+        return { kind: 'unknown', reasonCode: 'recovery_outcome_unverified' };
+      }
+      const terminalCreated = terminal.event.created;
+      if (
+        typeof terminalCreated !== 'number' ||
+        !Number.isFinite(terminalCreated) ||
+        projected.time.idle < terminalCreated
+      ) {
+        return { kind: 'unknown', reasonCode: 'recovery_idle_not_observed' };
+      }
+      if (beforeIdle !== undefined && projected.time.idle <= beforeIdle) {
+        return { kind: 'unknown', reasonCode: 'recovery_idle_not_advanced' };
+      }
+      let recoveryWindow: InputWindowResult | undefined;
+      let recoveryAssistants: readonly NativeSessionMessage[] = [];
+      if (terminal !== undefined) {
+        try {
+          recoveryWindow = await this.#readInputWindow(port, input.id);
+        } catch {
+          return {
+            kind: 'unknown',
+            reasonCode: this.#closing ? 'runtime_closed' : 'recovery_window_unverified'
+          };
         }
-        return {
-          kind: 'resolved',
-          state: 'failed',
-          reasonCode: 'route_mismatch',
-          assistantMessageId: recoveryRoute.mismatch.id
-        };
-      }
-      if (recoveryRoute.status === 'unverified') {
-        this.#store.updateExecutionState(
-          execution.executionId,
-          'unknown',
-          'route_unverified',
-          this.#now()
-        );
-        return { kind: 'unknown', reasonCode: 'recovery_route_unverified' };
-      }
-      this.#recordReportedModel(execution.executionId, recoveryRoute.matched);
-    }
-    if (terminal !== undefined) {
-      if (terminal.state === 'interrupted') {
-        const reason = record(terminal.event.data)?.reason;
-        if (reason !== 'user' || !interrupted || !interruptAcknowledged) {
-          return { kind: 'unknown', reasonCode: 'recovery_interrupt_unverified' };
+        if (!stillOwned()) {
+          return {
+            kind: 'unknown',
+            reasonCode: this.#closing ? 'runtime_closed' : 'recovery_ownership_changed'
+          };
         }
-        return {
-          kind: 'resolved',
-          state: 'interrupted',
-          reasonCode: 'recovery_cancelled',
-          interruptRequested: true,
-          interruptAcknowledged: true,
-          nativeTerminal: 'interrupted',
-          wakeUsed: !port.originalProcessAvailable
-        };
-      }
-      // A terminal is not enough on its own. The persisted assistant message
-      // must agree; an aborted final step cannot become a normal success from
-      // an empty drain/terminal.
-      const finalAssistant = recoveryAssistants[recoveryAssistants.length - 1];
-      const terminalFacts = {
-        interruptRequested: interrupted,
-        interruptAcknowledged,
-        nativeTerminal: terminal.state,
-        wakeUsed: !port.originalProcessAvailable,
-        ...(finalAssistant === undefined ? {} : { assistantMessageId: finalAssistant.id })
-      };
-      if (terminal.state === 'succeeded') {
-        if (finalAssistant === undefined) {
-          return { kind: 'unknown', reasonCode: 'recovery_terminal_without_assistant' };
+        await stopPump();
+        if (!stillOwned()) {
+          return {
+            kind: 'unknown',
+            reasonCode: this.#closing ? 'runtime_closed' : 'recovery_ownership_changed'
+          };
         }
-        if (this.#failed(finalAssistant)) {
+        if (terminal !== candidateTerminal || epochAt !== candidateEpoch) {
+          return { kind: 'unknown', reasonCode: 'recovery_epoch_changed' };
+        }
+        if (!recoveryWindow.complete) {
+          return { kind: 'unknown', reasonCode: 'recovery_window_unverified' };
+        }
+        if (recoveryWindow.hasNextUser) {
+          return { kind: 'unknown', reasonCode: 'recovery_newer_input' };
+        }
+        recoveryAssistants = recoveryWindow.assistants;
+        const recoveryRoute = this.#classifyWindowRoutes(execution, recoveryAssistants);
+        if (recoveryRoute.status === 'mismatch' && recoveryRoute.mismatch !== undefined) {
+          if (execution.nativeSessionId !== undefined) {
+            this.#store.updateSessionState(execution.nativeSessionId, 'route_mismatch');
+          }
           return {
             kind: 'resolved',
             state: 'failed',
-            reasonCode: 'recovery_native_aborted',
+            reasonCode: 'route_mismatch',
+            assistantMessageId: recoveryRoute.mismatch.id
+          };
+        }
+        if (recoveryRoute.status === 'unverified') {
+          this.#store.updateExecutionState(
+            execution.executionId,
+            'unknown',
+            'route_unverified',
+            this.#now()
+          );
+          return { kind: 'unknown', reasonCode: 'recovery_route_unverified' };
+        }
+        this.#recordReportedModel(execution.executionId, recoveryRoute.matched);
+      }
+      if (terminal !== undefined) {
+        if (terminal.state === 'interrupted') {
+          const reason = record(terminal.event.data)?.reason;
+          if (reason !== 'user' || !interrupted || !interruptAcknowledged) {
+            return { kind: 'unknown', reasonCode: 'recovery_interrupt_unverified' };
+          }
+          return {
+            kind: 'resolved',
+            state: 'interrupted',
+            reasonCode: 'recovery_cancelled',
+            interruptRequested: true,
+            interruptAcknowledged: true,
+            nativeTerminal: 'interrupted',
+            wakeUsed: !port.originalProcessAvailable
+          };
+        }
+        // A terminal is not enough on its own. The persisted assistant message
+        // must agree; an aborted final step cannot become a normal success from
+        // an empty drain/terminal.
+        const finalAssistant = recoveryAssistants[recoveryAssistants.length - 1];
+        const terminalFacts = {
+          interruptRequested: interrupted,
+          interruptAcknowledged,
+          nativeTerminal: terminal.state,
+          wakeUsed: !port.originalProcessAvailable,
+          ...(finalAssistant === undefined ? {} : { assistantMessageId: finalAssistant.id })
+        };
+        if (terminal.state === 'succeeded') {
+          if (finalAssistant === undefined) {
+            return { kind: 'unknown', reasonCode: 'recovery_terminal_without_assistant' };
+          }
+          if (this.#failed(finalAssistant)) {
+            return {
+              kind: 'resolved',
+              state: 'failed',
+              reasonCode: 'recovery_native_aborted',
+              ...terminalFacts
+            };
+          }
+          return {
+            kind: 'resolved',
+            state: 'succeeded',
+            reasonCode: 'recovery_native_succeeded',
             ...terminalFacts
           };
         }
-        return {
-          kind: 'resolved',
-          state: 'succeeded',
-          reasonCode: 'recovery_native_succeeded',
-          ...terminalFacts
-        };
+        if (terminal.state === 'failed') {
+          return {
+            kind: 'resolved',
+            state: 'failed',
+            reasonCode: 'recovery_native_failed',
+            ...terminalFacts
+          };
+        }
       }
-      if (terminal.state === 'failed') {
-        return {
-          kind: 'resolved',
-          state: 'failed',
-          reasonCode: 'recovery_native_failed',
-          ...terminalFacts
-        };
+      if (wakeFailure !== undefined) {
+        return { kind: 'unknown', reasonCode: wakeFailure };
       }
+      return { kind: 'unknown', reasonCode: 'recovery_terminal_not_observed' };
+    } finally {
+      await stopPump();
     }
-    if (wakeFailure !== undefined) {
-      return { kind: 'unknown', reasonCode: wakeFailure };
-    }
-    return { kind: 'unknown', reasonCode: 'recovery_terminal_not_observed' };
   }
 
   async #readInputWindow(
