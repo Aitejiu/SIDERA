@@ -2050,3 +2050,18 @@
   font-size: 12px;
   line-height: 16px;
 }
+
+/* Main closure completion: real directory row geometry and primary table fields.
+   Keep metadata, W06 chat, instructions, summary and work metrics unchanged. */
+.config-table .config-truncate:not(.config-mono) {
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.roles-directory__table td {
+  height: 64px;
+}
+
+.roles-directory__table th {
+  height: 36px;
+}
