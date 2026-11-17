@@ -209,6 +209,9 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       secretReader: this.#secretReader,
       authorizer: this.#authorizer,
       now: this.#now,
+      metadataTimeoutMs: this.#metadataTimeoutMs,
+      metadataPollIntervalMs: this.#metadataPollIntervalMs,
+      isClosing: () => this.#closing || this.#processManager.isClosing(),
       ...(this.#fetchImpl === undefined ? {} : { fetchImpl: this.#fetchImpl })
     });
   }

@@ -64,7 +64,7 @@ W02 的 OpenCode 协议探针位于 `src/adapters/opencode`。探针代码和证
 
 - `RuntimeModelInspectionRequest` 的 `runtimeId`、绝对 `workspaceDirectory`、`scopeId` 显式；`providerId`/`modelId`/`variant` 是真实依赖，`credentialId` 必须与 `providerId` 同时出现。没有 provider 时返回隔离上下文的 provider/model snapshot，不读凭据。
 - `RuntimeModule.models.inspect` 返回非秘密 `RuntimeModelInspection`：`status` 只表示 metadata snapshot `observed/unconfirmed/unsupported`，不是执行或认证成功；provider/model 只投影公开标识、名称、activation、variants、enabled、nativeStatus；请求 model 时给 `matched/mismatch/unverified` selection。生成 inspection alias 不投影为可保存 canonical。
-- 授权动作 `model.inspect` 先于 secret read/spawn；`RuntimeSecretReadContext.purpose` 新增 `credential-check`，装配映射到 Catalog 同名 purpose。进程使用 isolated inspection config/XDG、现有 lease/close 责任，不新增 migration/检查结果表；`module.close()` 等待已受理检查并关闭 owned child。
+- 授权动作 `model.inspect` 先于 secret read/spawn；`RuntimeSecretReadContext.purpose` 新增 `credential-check`，装配映射到 Catalog 同名 purpose。进程使用 isolated inspection config/XDG、现有 lease/close 责任，不新增 migration/检查结果表；`module.close()` 等待已受理检查并关闭 owned child。inspection identity 含 credentialId+version；同一 ref/version 可共享，不同 ref 即使 version 相同也不得共享 child/env。选中模型在既有 metadata timeout/poll 内重读冷空缺项；到期 unverified，canonical 缺失 unverified、冲突 mismatch，不用请求值补 Native 事实。
 
 ### W04B 持久执行入口
 

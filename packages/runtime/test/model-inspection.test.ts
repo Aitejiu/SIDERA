@@ -55,9 +55,12 @@ function runtime(
   options: {
     readonly authorizer?: RuntimeAuthorizer;
     readonly reader?: RuntimeSecretReader;
+    readonly metadataTimeoutMs?: number;
+    readonly metadataPollIntervalMs?: number;
   } = {}
 ) {
   const db = database();
+  let nextPort = spawner.portBase;
   const module = createRuntimeModule({
     database: db as unknown as RuntimeDatabase,
     dataRoot: root,
@@ -65,8 +68,12 @@ function runtime(
     secretReader: options.reader ?? secretReader(),
     authorizer: options.authorizer ?? new LocalOwnerRuntimeAuthorizer(),
     processSpawner: spawner,
-    findFreePort: async () => spawner.nextPort(),
-    fetchImpl: server.fetchImpl
+    findFreePort: async () => nextPort++,
+    fetchImpl: server.fetchImpl,
+    ...(options.metadataTimeoutMs === undefined ? {} : { metadataTimeoutMs: options.metadataTimeoutMs }),
+    ...(options.metadataPollIntervalMs === undefined
+      ? {}
+      : { metadataPollIntervalMs: options.metadataPollIntervalMs })
   });
   return { module, db };
 }
@@ -322,7 +329,7 @@ describe('W07 A1 model inspection', () => {
         throw new Error('model unavailable');
       }
     });
-    const run = runtime(root, spawner, server);
+    const run = runtime(root, spawner, server, { metadataTimeoutMs: 80, metadataPollIntervalMs: 5 });
     const runtimeId = await register(run.module);
     const result = await run.module.models.inspect({
       runtimeId,
@@ -433,6 +440,242 @@ describe('W07 A1 model inspection', () => {
     expect(result.providers.map((provider) => provider.providerId)).toEqual(['opencode-go']);
     expect(result.models.map((model) => model.providerId)).toEqual(['opencode-go']);
     expect(JSON.stringify(result)).not.toContain('inspect-');
+    await run.module.close();
+    run.db.close();
+  });
+
+  it('M01 red: different credential refs with the same version must not share a child or env', async () => {
+    const root = temporaryDirectory('workbench-w07-inspect-');
+    roots.push(root);
+    const spawner = new FakeSpawner();
+    const server = createFakeNativeServer(root, spawner, {
+      providers: (base) => base,
+      models: (base, { config }) => {
+        const alias = String(Object.keys(config.providers ?? {})[0] ?? '');
+        return [
+          ...base,
+          {
+            providerID: alias,
+            id: 'deepseek-v4.1-flash',
+            variants: [{ id: 'max' }],
+            status: 'active',
+            enabled: true
+          }
+        ];
+      }
+    });
+    const calls: Array<{ id: string; value: string }> = [];
+    const reader: RuntimeSecretReader = {
+      async read(_context, credentialId) {
+        const value = credentialId === '44444444-4444-4444-8444-444444444444'
+          ? 'synthetic-secret-a'
+          : 'synthetic-secret-b';
+        calls.push({ id: credentialId, value });
+        return { credentialId, version: 2, value };
+      }
+    };
+    const run = runtime(root, spawner, server, { reader });
+    const runtimeId = await register(run.module);
+    const base = {
+      runtimeId,
+      workspaceDirectory: root,
+      scopeId: SCOPE_ID,
+      providerId: 'opencode-go',
+      modelId: 'deepseek-v4.1-flash',
+      variant: 'max'
+    };
+    const [first, second] = await Promise.all([
+      run.module.models.inspect({ ...base, credentialId: '44444444-4444-4444-8444-444444444444' }),
+      run.module.models.inspect({ ...base, credentialId: '55555555-5555-4555-8555-555555555555' })
+    ]);
+    expect(first.selection?.status).toBe('matched');
+    expect(second.selection?.status).toBe('matched');
+    expect(calls).toHaveLength(2);
+    expect(spawner.count).toBe(2);
+    expect(spawner.envs.map((env) => env[SECRET_ENV_NAME]).sort()).toEqual([
+      'synthetic-secret-a',
+      'synthetic-secret-b'
+    ]);
+    expect(JSON.stringify(first)).not.toContain('synthetic-secret-a');
+    expect(JSON.stringify(second)).not.toContain('synthetic-secret-b');
+    await run.module.close();
+    run.db.close();
+  });
+
+  it('M02 red: a Native canonical conflict is never matched from the request', async () => {
+    const root = temporaryDirectory('workbench-w07-inspect-');
+    roots.push(root);
+    const spawner = new FakeSpawner();
+    const server = createFakeNativeServer(root, spawner, {
+      providers: (base) =>
+        base.map((provider) => ({
+          ...provider,
+          canonical: 'other-provider',
+          name: 'Other',
+          activation: 'enabled'
+        })),
+      models: (base, { config }) => [
+        ...base,
+        {
+          providerID: String(Object.keys(config.providers ?? {})[0] ?? ''),
+          id: 'deepseek-v4.1-flash',
+          variants: [{ id: 'max' }],
+          status: 'active',
+          enabled: true
+        }
+      ]
+    });
+    const run = runtime(root, spawner, server);
+    const runtimeId = await register(run.module);
+    const result = await run.module.models.inspect({
+      runtimeId,
+      workspaceDirectory: root,
+      scopeId: SCOPE_ID,
+      providerId: 'opencode-go',
+      modelId: 'deepseek-v4.1-flash',
+      variant: 'max'
+    });
+    expect(result.selection?.status).toBe('mismatch');
+    expect(result.selection?.reasonCode).toBe('canonical_mismatch');
+    await run.module.close();
+    run.db.close();
+  });
+
+  it('M02 red: missing canonical evidence is unverified, not matched or filled from the request', async () => {
+    const root = temporaryDirectory('workbench-w07-inspect-');
+    roots.push(root);
+    const spawner = new FakeSpawner();
+    const server = createFakeNativeServer(root, spawner, {
+      providers: (base) => base.map(({ canonical: _canonical, ...provider }) => provider),
+      models: (base, { config }) => [
+        {
+          providerID: String(Object.keys(config.providers ?? {})[0] ?? ''),
+          id: 'deepseek-v4.1-flash',
+          variants: [{ id: 'max' }],
+          status: 'active',
+          enabled: true
+        }
+      ]
+    });
+    const run = runtime(root, spawner, server);
+    const runtimeId = await register(run.module);
+    const result = await run.module.models.inspect({
+      runtimeId,
+      workspaceDirectory: root,
+      scopeId: SCOPE_ID,
+      providerId: 'opencode-go',
+      modelId: 'deepseek-v4.1-flash',
+      variant: 'max'
+    });
+    expect(result.selection?.status).toBe('unverified');
+    expect(result.selection?.reasonCode).toBe('canonical_unverified');
+    await run.module.close();
+    run.db.close();
+  });
+
+  it('M03 red: a cold empty snapshot waits bounded and converges to matched', async () => {
+    const root = temporaryDirectory('workbench-w07-inspect-');
+    roots.push(root);
+    const spawner = new FakeSpawner();
+    let modelCalls = 0;
+    const server = createFakeNativeServer(root, spawner, {
+      providers: () => [
+        { id: 'opencode-go', canonical: 'opencode-go', name: 'Go', activation: 'enabled' }
+      ],
+      models: () => {
+        modelCalls += 1;
+        return modelCalls === 1
+          ? []
+          : [
+              {
+                providerID: 'opencode-go',
+                id: 'deepseek-v4.1-flash',
+                variants: [{ id: 'max' }],
+                status: 'active',
+                enabled: true
+              }
+            ];
+      }
+    });
+    const run = runtime(root, spawner, server, { metadataTimeoutMs: 500, metadataPollIntervalMs: 10 });
+    const runtimeId = await register(run.module);
+    const result = await run.module.models.inspect({
+      runtimeId,
+      workspaceDirectory: root,
+      scopeId: SCOPE_ID,
+      providerId: 'opencode-go',
+      modelId: 'deepseek-v4.1-flash',
+      variant: 'max'
+    });
+    expect(result.selection?.status).toBe('matched');
+    expect(modelCalls).toBeGreaterThanOrEqual(2);
+    await run.module.close();
+    run.db.close();
+  });
+
+  it('M03 red: an expired cold snapshot is unverified, not mismatch', async () => {
+    const root = temporaryDirectory('workbench-w07-inspect-');
+    roots.push(root);
+    const spawner = new FakeSpawner();
+    const server = createFakeNativeServer(root, spawner, {
+      providers: () => [
+        { id: 'opencode-go', canonical: 'opencode-go', name: 'Go', activation: 'enabled' }
+      ],
+      models: () => []
+    });
+    const run = runtime(root, spawner, server, { metadataTimeoutMs: 80, metadataPollIntervalMs: 5 });
+    const runtimeId = await register(run.module);
+    const result = await run.module.models.inspect({
+      runtimeId,
+      workspaceDirectory: root,
+      scopeId: SCOPE_ID,
+      providerId: 'opencode-go',
+      modelId: 'deepseek-v4.1-flash'
+    });
+    expect(result.selection?.status).toBe('unverified');
+    expect(result.selection?.reasonCode).toBe('metadata_unconfirmed');
+    await run.module.close();
+    run.db.close();
+  });
+
+  it('shares a selected credential ref/version for concurrent identical inspections', async () => {
+    const root = temporaryDirectory('workbench-w07-inspect-');
+    roots.push(root);
+    const spawner = new FakeSpawner();
+    const server = createFakeNativeServer(root, spawner, {
+      providers: (base) => base,
+      models: (base, { config }) => [
+        ...base,
+        {
+          providerID: String(Object.keys(config.providers ?? {})[0] ?? ''),
+          id: 'deepseek-v4.1-flash',
+          variants: [{ id: 'max' }],
+          status: 'active',
+          enabled: true
+        }
+      ]
+    });
+    const reader = secretReader();
+    const run = runtime(root, spawner, server, { reader });
+    const runtimeId = await register(run.module);
+    const request = {
+      runtimeId,
+      workspaceDirectory: root,
+      scopeId: SCOPE_ID,
+      providerId: 'opencode-go',
+      credentialId: CREDENTIAL_ID,
+      modelId: 'deepseek-v4.1-flash',
+      variant: 'max'
+    };
+    const [first, second] = await Promise.all([
+      run.module.models.inspect(request),
+      run.module.models.inspect(request)
+    ]);
+    expect(first.selection?.status).toBe('matched');
+    expect(second.selection?.status).toBe('matched');
+    expect(spawner.count).toBe(1);
+    expect(reader.calls).toHaveBeenCalledTimes(2);
+    expect(spawner.envs[0]?.[SECRET_ENV_NAME]).toBe(SECRET);
     await run.module.close();
     run.db.close();
   });

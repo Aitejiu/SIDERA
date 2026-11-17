@@ -33,6 +33,9 @@ export interface ModelInspectionOptions {
   readonly authorizer: RuntimeAuthorizer;
   readonly now?: () => string;
   readonly fetchImpl?: FetchLike;
+  readonly metadataTimeoutMs?: number;
+  readonly metadataPollIntervalMs?: number;
+  readonly isClosing?: () => boolean;
 }
 
 function stableHash(value: unknown): string {
@@ -93,19 +96,24 @@ function providerSummary(
   provider: NativeProviderInfo,
   requestedProviderId: string | undefined,
   alias: string | undefined
-): RuntimeProviderSummary {
+): RuntimeProviderSummary | null {
   const isSelectedAlias = alias !== undefined && provider.id === alias;
+  if (isSelectedAlias) {
+    if (provider.canonical === undefined) return null;
+    return {
+      providerId: provider.canonical,
+      canonicalProviderId: provider.canonical,
+      name:
+        provider.name === provider.id || provider.name.trim() === ''
+          ? requestedProviderId ?? provider.canonical
+          : provider.name,
+      activation: provider.activation
+    };
+  }
   return {
-    providerId: isSelectedAlias ? requestedProviderId ?? provider.id : provider.id,
-    ...(provider.canonical === undefined
-      ? isSelectedAlias && requestedProviderId !== undefined
-        ? { canonicalProviderId: requestedProviderId }
-        : {}
-      : { canonicalProviderId: provider.canonical }),
-    name:
-      isSelectedAlias && (provider.name === provider.id || provider.name.trim() === '')
-        ? requestedProviderId ?? provider.name
-        : provider.name,
+    providerId: provider.id,
+    ...(provider.canonical === undefined ? {} : { canonicalProviderId: provider.canonical }),
+    name: provider.name,
     activation: provider.activation
   };
 }
@@ -113,11 +121,23 @@ function providerSummary(
 function modelSummary(
   model: NativeModelInfo,
   requestedProviderId: string | undefined,
-  alias: string | undefined
-): RuntimeModelSummary {
-  const isSelectedAlias = alias !== undefined && model.providerID === alias;
+  alias: string | undefined,
+  aliasCanonical: string | undefined
+): RuntimeModelSummary | null {
+  if (alias !== undefined && model.providerID === alias) {
+    if (aliasCanonical === undefined) return null;
+    return {
+      providerId: aliasCanonical,
+      modelId: model.id,
+      name: model.name ?? model.id,
+      variants: model.variants.map((variant) => variant.id),
+      enabled: model.enabled,
+      nativeStatus: model.status
+    };
+  }
+  void requestedProviderId;
   return {
-    providerId: isSelectedAlias ? requestedProviderId ?? model.providerID : model.providerID,
+    providerId: model.providerID,
     modelId: model.id,
     name: model.name ?? model.id,
     variants: model.variants.map((variant) => variant.id),
@@ -126,46 +146,92 @@ function modelSummary(
   };
 }
 
-function projectSelection(
+interface SelectionEvaluation {
+  readonly selection: RuntimeModelSelection;
+  /** A cold/missing observation may still settle within the bounded metadata window. */
+  readonly wait: boolean;
+}
+
+function evaluateSelection(
   requested: { providerId: string; modelId: string; variant?: string },
-  models: readonly RuntimeModelSummary[],
-  metadataStatus: 'observed' | 'unconfirmed' | 'unsupported'
-): RuntimeModelSelection {
+  providers: readonly NativeProviderInfo[],
+  models: readonly NativeModelInfo[],
+  alias: string | undefined,
+  metadataComplete: boolean
+): SelectionEvaluation {
   const requestedModel: ModelSelection = {
     providerId: requested.providerId,
     modelId: requested.modelId,
     ...(requested.variant === undefined ? {} : { variant: requested.variant })
   };
-  if (metadataStatus !== 'observed') {
-    return { requestedModel, status: 'unverified', reasonCode: 'metadata_unconfirmed' };
-  }
-  const matchingProvider = models.filter((model) => model.providerId === requested.providerId);
-  const matchingModel = matchingProvider.find((model) => model.modelId === requested.modelId);
-  if (matchingModel === undefined) {
+  if (!metadataComplete) {
     return {
-      requestedModel,
-      status: metadataStatus === 'observed' ? 'mismatch' : 'unverified',
-      reasonCode: metadataStatus === 'observed' ? 'model_not_observed' : 'metadata_unconfirmed'
+      selection: { requestedModel, status: 'unverified', reasonCode: 'metadata_unconfirmed' },
+      wait: true
     };
   }
-  if (matchingModel.enabled !== true) {
-    return { requestedModel, status: 'mismatch', reasonCode: 'model_disabled' };
+  const provider =
+    (alias === undefined ? undefined : providers.find((item) => item.id === alias)) ??
+    providers.find((item) => item.id === requested.providerId) ??
+    providers.find((item) => item.canonical === requested.providerId);
+  if (provider === undefined) {
+    return {
+      selection: { requestedModel, status: 'mismatch', reasonCode: 'provider_not_observed' },
+      wait: true
+    };
+  }
+  if (provider.canonical === undefined) {
+    return {
+      selection: { requestedModel, status: 'unverified', reasonCode: 'canonical_unverified' },
+      wait: false
+    };
+  }
+  if (provider.canonical !== requested.providerId) {
+    return {
+      selection: { requestedModel, status: 'mismatch', reasonCode: 'canonical_mismatch' },
+      wait: false
+    };
+  }
+  const model = models.find(
+    (item) =>
+      (item.providerID === provider.id ||
+        item.providerID === requested.providerId ||
+        (alias !== undefined && item.providerID === alias)) &&
+      item.id === requested.modelId
+  );
+  if (model === undefined) {
+    return {
+      selection: { requestedModel, status: 'mismatch', reasonCode: 'model_not_observed' },
+      wait: true
+    };
+  }
+  if (!model.enabled) {
+    return {
+      selection: { requestedModel, status: 'mismatch', reasonCode: 'model_disabled' },
+      wait: false
+    };
   }
   if (requested.variant !== undefined) {
-    if (matchingModel.variants.length === 0) {
-      return { requestedModel, status: 'unverified', reasonCode: 'variant_unverified' };
+    if (model.variants.length === 0) {
+      return {
+        selection: { requestedModel, status: 'unverified', reasonCode: 'variant_unverified' },
+        wait: true
+      };
     }
-    if (!matchingModel.variants.includes(requested.variant)) {
-      return { requestedModel, status: 'mismatch', reasonCode: 'variant_not_observed' };
+    if (!model.variants.some((variant) => variant.id === requested.variant)) {
+      return {
+        selection: { requestedModel, status: 'mismatch', reasonCode: 'variant_not_observed' },
+        wait: false
+      };
     }
   }
-  return { requestedModel, status: 'matched' };
+  return { selection: { requestedModel, status: 'matched' }, wait: false };
 }
 
-/**
- * Metadata-only inspection in the same owned Native process family as
- * preparation/execution. It never creates a Session, agent, or prompt.
- */
+function wait(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
 export class ModelInspectionService implements RuntimeModelInspectionService {
   readonly #processManager: OpenCodeProcessManager;
   readonly #runtimeId: string;
@@ -174,6 +240,9 @@ export class ModelInspectionService implements RuntimeModelInspectionService {
   readonly #authorizer: RuntimeAuthorizer;
   readonly #now: () => string;
   readonly #fetchImpl: FetchLike | undefined;
+  readonly #metadataTimeoutMs: number;
+  readonly #metadataPollIntervalMs: number;
+  readonly #isClosing: () => boolean;
 
   constructor(options: ModelInspectionOptions) {
     this.#processManager = options.processManager;
@@ -183,6 +252,9 @@ export class ModelInspectionService implements RuntimeModelInspectionService {
     this.#authorizer = options.authorizer;
     this.#now = options.now ?? (() => new Date().toISOString());
     this.#fetchImpl = options.fetchImpl;
+    this.#metadataTimeoutMs = options.metadataTimeoutMs ?? 10_000;
+    this.#metadataPollIntervalMs = Math.max(1, options.metadataPollIntervalMs ?? 100);
+    this.#isClosing = options.isClosing ?? (() => false);
   }
 
   async inspect(input: RuntimeModelInspectionRequest): Promise<RuntimeModelInspection> {
@@ -264,6 +336,7 @@ export class ModelInspectionService implements RuntimeModelInspectionService {
       providerId: providerId ?? null,
       modelId: modelId ?? null,
       variant: variant ?? null,
+      credentialId: credentialId ?? null,
       credentialVersion: credentialVersion ?? null
     });
     const alias =
@@ -308,63 +381,89 @@ export class ModelInspectionService implements RuntimeModelInspectionService {
         password: lease.process.password,
         ...(this.#fetchImpl === undefined ? {} : { fetchImpl: this.#fetchImpl })
       });
-      const [providersResult, modelsResult] = await Promise.allSettled([
-        client.listProviders(directory),
-        client.listModels(directory)
-      ]);
-      const metadataStatus =
-        providersResult.status === 'fulfilled' && modelsResult.status === 'fulfilled'
-          ? 'observed'
-          : 'unconfirmed';
-      const nativeProviders =
-        providersResult.status === 'fulfilled' ? providersResult.value : [];
-      const nativeModels = modelsResult.status === 'fulfilled' ? modelsResult.value : [];
-      const visibleProviders = nativeProviders
-        .map((provider) => providerSummary(provider, providerId, alias))
-        .filter(
-          (provider) =>
-            providerId === undefined ||
-            provider.providerId === providerId ||
-            provider.canonicalProviderId === providerId
-        )
-        .filter(
-          (provider, index, all) =>
-            all.findIndex((item) => item.providerId === provider.providerId) === index
-        );
-      const visibleModels = nativeModels
-        .map((model) => modelSummary(model, providerId, alias))
-        .filter(
-          (model) => providerId === undefined || model.providerId === providerId
-        )
-        .filter(
-          (model, index, all) =>
-            all.findIndex(
-              (item) => item.providerId === model.providerId && item.modelId === model.modelId
-            ) === index
-        );
-
-      const selection =
+      const requested =
         modelId === undefined
           ? undefined
-          : projectSelection(
-              {
-                providerId: providerId!,
-                modelId,
-                ...(variant === undefined ? {} : { variant })
-              },
-              visibleModels,
-              metadataStatus
-            );
-
-      return {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
-        runtimeId,
-        checkedAt: this.#now(),
-        status: metadataStatus,
-        providers: visibleProviders,
-        models: visibleModels,
-        ...(selection === undefined ? {} : { selection })
-      };
+          : {
+              providerId: providerId!,
+              modelId,
+              ...(variant === undefined ? {} : { variant })
+            };
+      const deadline = Date.now() + this.#metadataTimeoutMs;
+      for (;;) {
+        if (this.#isClosing()) {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            'The native runtime module is closing.',
+            'runtime_module_closed'
+          );
+        }
+        const [providersResult, modelsResult] = await Promise.allSettled([
+          client.listProviders(directory),
+          client.listModels(directory)
+        ]);
+        const metadataComplete =
+          providersResult.status === 'fulfilled' && modelsResult.status === 'fulfilled';
+        const nativeProviders =
+          providersResult.status === 'fulfilled' ? providersResult.value : [];
+        const nativeModels = modelsResult.status === 'fulfilled' ? modelsResult.value : [];
+        const aliasCanonical = nativeProviders.find((provider) => provider.id === alias)?.canonical;
+        const visibleProviders = nativeProviders
+          .map((provider) => providerSummary(provider, providerId, alias))
+          .filter((provider): provider is RuntimeProviderSummary => provider !== null)
+          .filter(
+            (provider) =>
+              providerId === undefined ||
+              provider.providerId === providerId ||
+              provider.canonicalProviderId === providerId
+          )
+          .filter(
+            (provider, index, all) =>
+              all.findIndex((item) => item.providerId === provider.providerId) === index
+          );
+        const visibleModels = nativeModels
+          .map((model) => modelSummary(model, providerId, alias, aliasCanonical))
+          .filter((model): model is RuntimeModelSummary => model !== null)
+          .filter((model) => providerId === undefined || model.providerId === providerId)
+          .filter(
+            (model, index, all) =>
+              all.findIndex(
+                (item) => item.providerId === model.providerId && item.modelId === model.modelId
+              ) === index
+          );
+        let selection: RuntimeModelSelection | undefined;
+        let waitForCold = false;
+        if (requested !== undefined) {
+          const evaluated = evaluateSelection(
+            requested,
+            nativeProviders,
+            nativeModels,
+            alias,
+            metadataComplete
+          );
+          selection = evaluated.selection;
+          waitForCold = evaluated.wait;
+        }
+        if (!waitForCold || Date.now() >= deadline) {
+          if (selection !== undefined && waitForCold && selection.status === 'mismatch') {
+            selection = {
+              requestedModel: selection.requestedModel,
+              status: 'unverified',
+              reasonCode: 'metadata_unconfirmed'
+            };
+          }
+          return {
+            contractVersion: WORKBENCH_CONTRACT_VERSION,
+            runtimeId,
+            checkedAt: this.#now(),
+            status: metadataComplete ? 'observed' : 'unconfirmed',
+            providers: visibleProviders,
+            models: visibleModels,
+            ...(selection === undefined ? {} : { selection })
+          };
+        }
+        await wait(this.#metadataPollIntervalMs);
+      }
     } finally {
       await lease?.release();
     }
