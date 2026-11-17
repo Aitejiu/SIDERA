@@ -1,6 +1,6 @@
 # 产品界面 apps/web
 
-更新：2026-11-18（W07 B 工程实施，待 Main/独立 review）。Vite + React。
+更新：2026-11-18（W07配置维护工程及可核验桌面范围已由Main接受；完整视觉参考与用户人工体验仍未验）。Vite + React。
 
 ## 所有权
 
@@ -12,7 +12,7 @@
 - API 客户端只处理公开 DTO、取消/错误/游标；不复制后端执行状态机、claim、Session 或队列事实。
 - 不显示虚构 Agent、聊天、在线状态或成功状态；服务不可用时展示可操作的错误。`/cd` 输入保留并提示未开放，不作为普通 prompt 提交。
 - 开发模式 Vite 监听 `127.0.0.1:5173`，代理目标读取与 server 相同的 `WORKBENCH_PORT`/`WORKBENCH_HOST`，默认 `127.0.0.1:4519`；非法端口在启动时明确报错。W06 实际联调使用 `WORKBENCH_HOST=127.0.0.1 WORKBENCH_PORT=36557`，不是默认端口，也不启动第二个后端。
-- W07 B 的页面工程证据使用 provider-free、具名 HTTP fixture 和只读 Vite；旧 host 36557 的已加载后端没有 A1 `model-inspection` 路由，因此 B 工程不冒充真实 A1 联调，也不重启 host/Native。模型元数据检查只在用户显式点击时 POST；目录读取、保存、切换配置和打开聊天都不调用模型。
+- W07 B工程初期使用provider-free具名HTTP fixture；当时旧宿主没有A1路由。Main随后受控接续同一组事实数据库，完成真实页面读取、一次显式A1元数据匹配和具名配置/角色保存重开后归档；这不证明真实Provider认证或推理。模型元数据检查只在用户显式点击时 POST；目录读取、保存、切换配置和打开聊天都不调用模型。
 
 ## 当前文件
 
@@ -35,4 +35,4 @@
 
 Web 单测按文件使用 jsdom，不把既有 node tests 改到 DOM 环境。W06 的桌面聊天工程、固定参考覆盖面和一次真实 Web 提交至终态的消费链已接受；W07 B 增加对象 tabs、角色/运行配置 null/省略、409/迟到 ACK、dirty close、工作空阶段、指令保存、凭据 secret 清空/unknown、显式模型检查和 SPA 边界用例，同时保留 W06 回归。
 
-W07 B 的工程证据是 provider-free fixture 和只读 Vite，不是旧 host 36557/A1 的真实联调，也不证明真实凭据、Native 账号导入或 Provider 推理。Main 仍需在 B 固定后安排原 owned host 的受控接续和首批 1440/1280 browser；缺少固定参考的状态、真实 IME、长时/异常网络流、完整恢复和 A2 选中账号导入仍未验。
+W07 B 的工程证据是 provider-free fixture 和只读 Vite，不是旧 host 36557/A1 的真实联调，也不证明真实凭据、Native 账号导入或 Provider 推理。Main已完成同库宿主接续、1440/1280页面与最终局部补证；普通三轮及一次定向确认历史保留，Main最终CSS/精确行为核对后接受工程及可核验范围。完整48项视觉评分仍因固定参考欠缺而INCOMPLETE；缺少固定参考的状态、真实 IME、长时/异常网络流、完整恢复和 A2 选中账号导入仍未验。

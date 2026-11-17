@@ -1,6 +1,6 @@
 # Agent Workbench 架构入口
 
-更新：2026-11-11。Agent Workbench（工作台）是独立的本地 Agent 使用产品，一种 Harness。OpenCode、Codex、Pi 等后端称为 Runtime；“工作区”仅指用户本机项目目录。
+更新：2026-11-18。Agent Workbench（工作台）是独立的本地 Agent 使用产品，一种 Harness。OpenCode、Codex、Pi 等后端称为 Runtime；“工作区”仅指用户本机项目目录。
 
 任何需求、设计、诊断、实现、测试、审查或验收前先读本文，再读受影响模块说明。初次创建模块按下表补充就近文档并保持索引可达。
 
@@ -15,10 +15,10 @@
 | 模块 | 就近说明 | 所有权 | 状态 |
 | --- | --- | --- | --- |
 | 配置目录 packages/catalog | packages/catalog/ARCHITECTURE.md | 角色、运行配置、资源和凭据引用、有效设置解析 | W03 持久 API |
-| Runtime 接入 packages/runtime | packages/runtime/ARCHITECTURE.md | 安装/能力、原生适配、执行/Session/进程及事件 | W04A/W04B 已接受；持久执行与 owned Session 控制 |
+| Runtime 接入 packages/runtime | packages/runtime/ARCHITECTURE.md | 安装/能力、原生适配、执行/Session/进程及事件 | W04A/W04B及W07显式模型元数据检查已接受；认证/推理与元数据分别验证 |
 | 聊天管理 packages/chat | packages/chat/ARCHITECTURE.md | 聊天、输入、附件、队列、控制、记录和原生关联 | W05 工程：持久队列/记录/HTTP/SSE；Web 留 W06 |
 | 产品入口 apps/server | apps/server/ARCHITECTURE.md | 启动注入、本机管理连接、HTTP/SSE | 安装/配置及 W04B 执行 API |
-| 产品界面 apps/web | apps/web/ARCHITECTURE.md | 页面、交互、导航和客户端草稿 | W06 桌面聊天范围已接受；人工体验及后续配置页未验 |
+| 产品界面 apps/web | apps/web/ARCHITECTURE.md | 页面、交互、导航和客户端草稿 | W06聊天及W07配置维护工程/可核验桌面范围已接受；完整视觉与人工体验仍未验 |
 
 产品入口消费各模块公开接口；chat 可调用 catalog/runtime；catalog 可读取 runtime 的公开能力描述；runtime 不依赖 catalog/chat 的内部对象或存储。Web 只消费公开 API，不导入后端或厂商协议。server/web 属于同一产品层，不是新增两块业务内核。
 
