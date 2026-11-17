@@ -14,6 +14,7 @@ import {
   parseMessageEnvelope,
   parseMessagesEnvelope,
   parseModelList,
+  parseProviderList,
   parseMessagesPageEnvelope,
   parsePermissionEnvelope,
   parsePermissionList,
@@ -29,6 +30,7 @@ import {
   type NativeMcpServer,
   type NativeModelInfo,
   type NativeModelRef,
+  type NativeProviderInfo,
   type NativePermissionRequest,
   type NativeSessionInfo,
   type NativeSessionMessage,
@@ -193,6 +195,14 @@ export class OpenCodeHttpClient {
       throw new OpenCodeProtocolError('location.directory', 'expected a string');
     }
     return { directory: value.directory };
+  }
+
+  async listProviders(directory?: string): Promise<readonly NativeProviderInfo[]> {
+    return parseProviderList(
+      await this.#json('GET', '/api/provider', undefined, {
+        'location[directory]': directory
+      })
+    );
   }
 
   async listModels(directory?: string): Promise<readonly NativeModelInfo[]> {

@@ -71,7 +71,8 @@ export function createWorkbenchModules(
         const result = await catalogModule.secrets.readWithVersion(
           {
             actor: 'local-owner',
-            purpose: 'execution',
+            purpose:
+              context.purpose === 'credential-check' ? 'credential-check' : 'execution',
             ...(context.scopeId === undefined ? {} : { scopeId: context.scopeId })
           },
           { credentialId }

@@ -15,6 +15,7 @@
 - `RuntimeExecutionGateway`：`start`、`getOperation`、`observe`、`events`、`interrupt`、`replyApproval`、`reconcile`、`moveSession`。聊天与无聊天宿主共用这一个入口。
 - `RuntimeNativeSessionService`：`prepare`、`createSession`、`getSession`、`reconcileSession`、`moveSession`、`dispose`。
 - `RuntimeModule.close()`：释放本模块 owned 的 native 进程；并发/重复调用共享同一结果，未配置 Native 时是无副作用 no-op。
+- `RuntimeModule.models.inspect(request)`：W07 A1 的显式 metadata inspection。它在同一 owned process manager/lease 上观察指定 Runtime 的 provider/chat model/variant snapshot，可选选定模型三态；不创建 Session、preparation 或 prompt。无 credential 时零 SecretReader；有 credential 时先授权 `model.inspect`，再以 `credential-check` 读取该 ref，秘密只进入 child env。
 - `ResolvedExecutionSettings`、`RuntimeExecutionRequest`、`ExecutionStartReceipt`、`ExecutionSnapshot`、`ExecutionEvent`、`StopReceipt` 等。
 
 W01 默认 gateway 明确返回 `runtime_unavailable` / `not_implemented`，不显示成功假数据；真实 OpenCode 适配在 W04 接入。`runtimeMigrations` 拥有安装、进程、preparation、Session、pending move（含内部 reservationId）、operation、execution、execution event 与 approval 表；server 只应用迁移并注入 SQLite 连接，不直接查询这些表。
@@ -58,6 +59,12 @@ W02 的 OpenCode 协议探针位于 `src/adapters/opencode`。探针代码和证
 - metadata 预检使用同 location 的 `/api/model`、`/api/model/default`、`/api/agent`、`/api/config`、`/api/integration/{alias}`：拒绝其他 enabled 模型、默认模型/owned primary agent/辅助 title/summary/compaction 显式路由错配、有效 config 的 root model/default_agent/provider canonical+env+model/policy 错配，以及 integration env 绑定缺失或 `needs_auth`。冷 location 在期限内轮询命名目标；公开错误不含原始 Native 响应、stderr 或秘密。
 
 - 真实 2.2.7 fake-key metadata check 已通过，并在 close 后核对 pid 已退出；真实 API Key、prompt/事件/执行仍属 W04B。
+
+### W07 A1 模型元数据 inspection
+
+- `RuntimeModelInspectionRequest` 的 `runtimeId`、绝对 `workspaceDirectory`、`scopeId` 显式；`providerId`/`modelId`/`variant` 是真实依赖，`credentialId` 必须与 `providerId` 同时出现。没有 provider 时返回隔离上下文的 provider/model snapshot，不读凭据。
+- `RuntimeModule.models.inspect` 返回非秘密 `RuntimeModelInspection`：`status` 只表示 metadata snapshot `observed/unconfirmed/unsupported`，不是执行或认证成功；provider/model 只投影公开标识、名称、activation、variants、enabled、nativeStatus；请求 model 时给 `matched/mismatch/unverified` selection。生成 inspection alias 不投影为可保存 canonical。
+- 授权动作 `model.inspect` 先于 secret read/spawn；`RuntimeSecretReadContext.purpose` 新增 `credential-check`，装配映射到 Catalog 同名 purpose。进程使用 isolated inspection config/XDG、现有 lease/close 责任，不新增 migration/检查结果表；`module.close()` 等待已受理检查并关闭 owned child。
 
 ### W04B 持久执行入口
 

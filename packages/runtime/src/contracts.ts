@@ -196,6 +196,58 @@ export interface RegisterInstallationRequest {
   readonly kind?: string;
 }
 
+export interface RuntimeModelInspectionRequest {
+  readonly runtimeId: Uuid;
+  /** Explicit absolute location whose isolated metadata context is inspected. */
+  readonly workspaceDirectory: string;
+  /** Authorized settings scope; not a chat/Task id and not persisted by inspection. */
+  readonly scopeId: Uuid;
+  /** Optional provider filter; generated owned aliases are never accepted as canonical input. */
+  readonly providerId?: string;
+  /** Optional credential ref; requires providerId. Only this ref may be read. */
+  readonly credentialId?: Uuid;
+  /** Optional model filter; requires providerId. */
+  readonly modelId?: string;
+  /** Optional variant filter; requires modelId. */
+  readonly variant?: string;
+}
+
+export interface RuntimeProviderSummary {
+  readonly providerId: string;
+  readonly canonicalProviderId?: string;
+  readonly name: string;
+  readonly activation: string;
+}
+
+export interface RuntimeModelSummary {
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly name: string;
+  readonly variants: readonly string[];
+  readonly enabled: boolean;
+  readonly nativeStatus: string;
+}
+
+export interface RuntimeModelSelection {
+  readonly requestedModel: ModelSelection;
+  readonly status: 'matched' | 'mismatch' | 'unverified';
+  readonly reasonCode?: string;
+}
+
+export interface RuntimeModelInspection {
+  readonly contractVersion: WorkbenchContractVersion;
+  readonly runtimeId: Uuid;
+  readonly checkedAt: IsoDateTime;
+  readonly status: 'observed' | 'unconfirmed' | 'unsupported';
+  readonly providers: readonly RuntimeProviderSummary[];
+  readonly models: readonly RuntimeModelSummary[];
+  readonly selection?: RuntimeModelSelection;
+}
+
+export interface RuntimeModelInspectionService {
+  inspect(request: RuntimeModelInspectionRequest): Promise<RuntimeModelInspection>;
+}
+
 export interface RuntimeInstallationRegistry {
   list(): Promise<readonly RuntimeInstallation[]>;
   register(request: RegisterInstallationRequest): Promise<RuntimeInstallation>;
@@ -204,7 +256,7 @@ export interface RuntimeInstallationRegistry {
 
 export interface RuntimeSecretReadContext {
   readonly actor: 'local-owner';
-  readonly purpose: 'model-provider';
+  readonly purpose: 'model-provider' | 'credential-check';
   readonly scopeId: Uuid;
 }
 
@@ -234,7 +286,8 @@ export type RuntimeAuthorizedAction =
   | 'execution.move'
   | 'execution.recover'
   | 'session.permissions.get'
-  | 'session.permissions.update';
+  | 'session.permissions.update'
+  | 'model.inspect';
 
 export interface RuntimeAuthorizeContext {
   readonly actor: 'local-owner';
@@ -250,6 +303,10 @@ export interface RuntimeAuthorizeContext {
   readonly executionId?: Uuid;
   readonly expectedRevision?: string;
   readonly permissionRules?: readonly RuntimePermissionRule[] | null;
+  readonly credentialId?: Uuid;
+  readonly providerId?: string;
+  readonly modelId?: string;
+  readonly variant?: string;
 }
 
 export interface RuntimeAuthorizer {

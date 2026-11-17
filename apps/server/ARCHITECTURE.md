@@ -34,6 +34,7 @@
 - `/api/roles/:id/resolve` 返回有效设置、来源、scopeId、配置修订与 missing。
 - `/api/credentials` 元数据列表/创建；`PUT /api/credentials/:id/secret` 轮换；`POST /api/credentials/:id/revoke`。来源与宿主支持的本地来源不符时在元数据/后端操作前拒绝；响应和日志不含秘密原文。Linux 固定 Secret Service，不回退 keyutils/auto；真实宿主安装/解锁/持久读写在阶段 B 验证。
 - `/api/runtimes` 显式登记/列出/读取本机 OpenCode 安装；登记只探测版本，不拉起 server。Native preparation/Session 的 headless 入口在 runtime 包；W04B 执行、operation、events、停止/审批/核对/恢复及权限路由薄映射已实现，合同见 docs/api/runtime.md。
+- `POST /api/runtimes/:runtimeId/model-inspection` 是 W07 A1 的显式 metadata 检查薄映射；body 只含 workspaceDirectory、scopeId、可选 provider/model/variant/credentialId，调用 Runtime `models.inspect`，不创建 Session/prompt，响应无 secret/原生原始字段。
 - 所有写请求要求真实的 loopback socket peer、精确 loopback Host；若带 Origin 必须是本机 loopback，且使用 `application/json`；跨站/非 JSON 写入在解析前拒绝。`X-Forwarded-For` 不参与判断；读取请求不受写入限制。
 - `WORKBENCH_HOST` 只接受 `localhost`、严格 127/8 IPv4 或 `::1`，拒绝 wildcard、DNS 和非 loopback 地址。Vite 开发代理仍按同一端口/主机约定工作。
 - 请求体未知字段、非法 UUID/revision/reference 交由 catalog 校验，返回可操作的 400/404/409/503；archive 只接受 `expectedRevision`，其他字段 400 且不改变状态；不返回堆栈或秘密。

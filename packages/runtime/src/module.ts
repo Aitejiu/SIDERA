@@ -16,6 +16,7 @@ import {
   type RuntimeInstallation,
   type RuntimeInstallationRegistry,
   type RuntimeNativeSession,
+  type RuntimeModelInspectionService,
   type RuntimeNativeSessionService,
   type RuntimePreparation,
   type RuntimePreparationRequest,
@@ -75,12 +76,14 @@ export interface RuntimeModule {
   readonly installations: RuntimeInstallationRegistry;
   readonly executions: RuntimeExecutionGateway;
   readonly nativeSessions: RuntimeNativeSessionService;
+  readonly models: RuntimeModelInspectionService;
   readonly migrations: readonly ModuleMigration[];
   readonly availability: {
     readonly registry: 'available';
     readonly installations: 'available' | 'not_implemented';
     readonly execution: 'available' | 'not_implemented';
     readonly nativeSessions: 'available' | 'not_implemented';
+    readonly models: 'available' | 'not_implemented';
   };
   /**
    * Release this module's owned native resources. Concurrent and repeated calls
@@ -326,6 +329,19 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
     });
   }
 
+  const models: RuntimeModelInspectionService =
+    nativeSessions instanceof RuntimeNativeSessionDispatcher
+      ? { inspect: (request) => nativeSessions.inspectModels(request) }
+      : {
+          async inspect() {
+            throw new RuntimeModuleError(
+              'runtime_unavailable',
+              'Native model metadata inspection is not configured.',
+              'not_implemented'
+            );
+          }
+        };
+
   let executions: RuntimeExecutionGateway = new UnavailableExecutionGateway();
   let executionService: RuntimeExecutionService | undefined;
   const portProvider =
@@ -360,6 +376,7 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
     installations,
     executions,
     nativeSessions,
+    models,
     migrations: runtimeMigrations,
     availability: Object.freeze({
       registry: 'available' as const,
@@ -371,7 +388,11 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
       nativeSessions:
         nativeSessions instanceof UnavailableNativeSessionService
           ? ('not_implemented' as const)
-          : ('available' as const)
+          : ('available' as const),
+      models:
+        nativeSessions instanceof RuntimeNativeSessionDispatcher
+          ? ('available' as const)
+          : ('not_implemented' as const)
     }),
     close(): Promise<void> {
       closePromise ??= (async () => {

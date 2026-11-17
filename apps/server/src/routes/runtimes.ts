@@ -52,6 +52,61 @@ export function registerRuntimeRoutes(app: FastifyInstance, runtime: RuntimeModu
     data: await runtime.installations.describe((request.params as { runtimeId: string }).runtimeId)
   }));
 
+  app.post('/api/runtimes/:runtimeId/model-inspection', async (request) => {
+    const body = bodyObject(request.body);
+    for (const key of Object.keys(body)) {
+      if (
+        key !== 'workspaceDirectory' &&
+        key !== 'scopeId' &&
+        key !== 'providerId' &&
+        key !== 'credentialId' &&
+        key !== 'modelId' &&
+        key !== 'variant'
+      ) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          `Request contains unknown field '${key}'.`,
+          'invalid_request'
+        );
+      }
+    }
+    const runtimeId = (request.params as { runtimeId?: string }).runtimeId;
+    if (typeof runtimeId !== 'string' || runtimeId === '') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'A runtime id is required.',
+        'invalid_request'
+      );
+    }
+    if (typeof body.workspaceDirectory !== 'string' || typeof body.scopeId !== 'string') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        "'workspaceDirectory' and 'scopeId' are required.",
+        'invalid_request'
+      );
+    }
+    for (const key of ['providerId', 'credentialId', 'modelId', 'variant'] as const) {
+      if (body[key] !== undefined && typeof body[key] !== 'string') {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          `'${key}' must be a string.`,
+          'invalid_request'
+        );
+      }
+    }
+    return {
+      data: await runtime.models.inspect({
+        runtimeId,
+        workspaceDirectory: body.workspaceDirectory,
+        scopeId: body.scopeId,
+        ...(body.providerId === undefined ? {} : { providerId: body.providerId as string }),
+        ...(body.credentialId === undefined ? {} : { credentialId: body.credentialId as string }),
+        ...(body.modelId === undefined ? {} : { modelId: body.modelId as string }),
+        ...(body.variant === undefined ? {} : { variant: body.variant as string })
+      })
+    };
+  });
+
   app.get('/api/runtimes/:runtimeId/sessions/:sessionId/permissions', async (request) => {
     const runtimeId = (request.params as { runtimeId?: string }).runtimeId;
     const sessionId = (request.params as { sessionId?: string }).sessionId;

@@ -116,6 +116,28 @@ Changing the policy does not alter a running execution's request snapshot. Alway
 
 `ExecutionSnapshot.requestedModel` is the effective explicit model, including `thinking.variant ?? model.variant`. `reportedModel` is filled only after a real assistant/message observation. The runtime verifies every observed assistant/helper message against the owned preparation alias and the requested model id/variant before translating it back to the canonical provider/model. Any mismatch fails with `route_mismatch`; a missing observation leaves `reportedModel` absent. It is never copied from the request as a pretend observation.
 
+## Model metadata inspection
+
+`RuntimeModule.models.inspect` is the explicit W07 A1 metadata query. It shares the Runtime's owned process manager, lease, authorizer and close responsibility, but never creates a Session, preparation, agent, prompt, Inbox entry or permission request.
+
+```ts
+models.inspect({
+  runtimeId,
+  workspaceDirectory,
+  scopeId,
+  providerId?, credentialId?, modelId?, variant?
+}): Promise<RuntimeModelInspection>
+```
+
+- `workspaceDirectory` must be an absolute accessible directory; `scopeId` is an authorized settings scope, not a chat/Task.
+- `credentialId` requires `providerId`; `modelId` requires `providerId`; `variant` requires `modelId`.
+- Without provider/model, the isolated metadata context is observed without reading any credential. A selected credential is authorized first (`model.inspect`) and read only through the injected SecretReader with purpose `credential-check`; its value may enter the child environment only.
+- The result is `{contractVersion, runtimeId, checkedAt, status, providers, models, selection?}`. `status` is `observed`, `unconfirmed` or `unsupported` and does not claim provider authentication or inference success. Providers expose `providerId`, optional `canonicalProviderId`, `name`, `activation`; models expose `providerId`, `modelId`, `name`, `variants`, `enabled`, `nativeStatus`. Generated owned aliases are not projected as canonical choices.
+- A requested model yields `selection.status` `matched`, `mismatch` or `unverified` with a safe reason; absent variant evidence is not falsely matched.
+- The implementation uses the existing RuntimeProcessManager/lease and isolated inspection config. It never uses `nativeSessions.prepare` as a substitute, never starts a Session, and never writes a Chat/Role/Runtime-config. `module.close()` waits for accepted inspections and releases owned children.
+
+Product route: `POST /api/runtimes/:runtimeId/model-inspection` with the same non-secret context. No public secret read route exists.
+
 ## Local HTTP mapping
 
 The product maps the gateway to thin same-origin routes. The server validates request shape and forwards; it does not keep execution state or read native internals.
@@ -123,6 +145,7 @@ The product maps the gateway to thin same-origin routes. The server validates re
 | Operation | Route |
 | --- | --- |
 | start | `POST /api/runtimes/:runtimeId/executions` |
+| model metadata inspection | `POST /api/runtimes/:runtimeId/model-inspection` |
 | permissions read | `GET /api/runtimes/:runtimeId/sessions/:sessionId/permissions` |
 | permissions update | `PUT /api/runtimes/:runtimeId/sessions/:sessionId/permissions` |
 | getOperation | `GET /api/operations/:operationId` |

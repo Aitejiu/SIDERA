@@ -178,6 +178,7 @@ export class FakeSpawner implements RuntimeProcessSpawner {
 export type NativeHook<T> = (value: T, context: { config: Record<string, any>; directory: string }) => T;
 
 export interface FakeNativeHooks {
+  readonly providers?: NativeHook<Record<string, any>[]>;
   readonly models?: NativeHook<Record<string, any>[]>;
   readonly defaultModel?: NativeHook<Record<string, any> | null>;
   readonly agents?: NativeHook<Record<string, any>[]>;
@@ -228,6 +229,7 @@ export function createFakeNativeServer(
     if (!alias) return [];
     const modelId = config.model?.model;
     const variant = config.model?.variant;
+    if (modelId === undefined) return [];
     return [
       {
         providerID: alias,
@@ -292,6 +294,32 @@ export function createFakeNativeServer(
       const index = [...spawner.portToRuntimeId.entries()].findIndex(([port]) => port === Number(url.port));
       void runtimeId;
       return Response.json({ version: '2.2.7', pid: 4300 + index + 1 });
+    }
+    if (method === 'GET' && url.pathname === '/api/provider') {
+      const base = [...new Map([
+        ...Object.keys(config.providers ?? {}).map((id) => [
+          id,
+          {
+            id,
+            canonical: config.providers[id]?.canonical ?? id,
+            name: id,
+            activation: 'enabled'
+          }
+        ]),
+        ...modelsFor(config).map((model) => [
+          String(model.providerID),
+          {
+            id: String(model.providerID),
+            canonical: model.canonical,
+            name: String(model.providerID),
+            activation: 'enabled'
+          }
+        ])
+      ]).values()];
+      return Response.json({
+        location: { directory },
+        data: hooks.providers ? hooks.providers(base, { config, directory }) : base
+      });
     }
     if (method === 'GET' && url.pathname === '/api/model') {
       const base = modelsFor(config);

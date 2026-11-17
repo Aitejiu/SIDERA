@@ -33,6 +33,7 @@ export interface NativeModelVariant {
 
 export interface NativeModelInfo {
   readonly providerID: string;
+  readonly canonical?: string;
   readonly id: string;
   readonly name?: string;
   readonly variants: readonly NativeModelVariant[];
@@ -117,6 +118,14 @@ export interface NativeConnectionInfo {
   readonly type: string;
   readonly name?: string;
   readonly status?: Readonly<Record<string, unknown>>;
+}
+
+export interface NativeProviderInfo {
+  readonly id: string;
+  readonly canonical?: string;
+  readonly integrationID?: string;
+  readonly name: string;
+  readonly activation: string;
 }
 
 export interface NativeIntegrationInfo {
@@ -403,12 +412,37 @@ export function parseModelInfo(value: unknown): NativeModelInfo {
   }
   return {
     providerID: requireString(model.providerID, 'model.providerID'),
+    ...(optionalString(model.canonical) === undefined ? {} : { canonical: optionalString(model.canonical) }),
     id: requireString(model.id, 'model.id'),
     name: optionalString(model.name),
     variants,
     status: model.status,
     enabled: model.enabled
   };
+}
+
+export function parseProviderList(value: unknown): readonly NativeProviderInfo[] {
+  const data = Array.isArray(value)
+    ? value
+    : (() => {
+        const record = requireRecord(value, 'response');
+        if (!Array.isArray(record.data)) {
+          throw new OpenCodeProtocolError('response.data', 'expected an array');
+        }
+        return record.data;
+      })();
+  return data.map((item, index) => {
+    const provider = requireRecord(item, `provider[${index}]`);
+    const canonical = optionalString(provider.canonical);
+    const integrationID = optionalString(provider.integrationID);
+    return {
+      id: requireString(provider.id, `provider[${index}].id`),
+      ...(canonical === undefined ? {} : { canonical }),
+      ...(integrationID === undefined ? {} : { integrationID }),
+      name: requireString(provider.name, `provider[${index}].name`),
+      activation: requireString(provider.activation, `provider[${index}].activation`)
+    };
+  });
 }
 
 export function parseModelList(value: unknown): readonly NativeModelInfo[] {

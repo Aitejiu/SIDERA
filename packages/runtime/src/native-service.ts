@@ -41,6 +41,7 @@ import type {
 import type { ManagedProcess, ManagedProcessLease } from './process.js';
 import { OpenCodeProcessManager, type RuntimeProcessSpawner } from './process.js';
 import { RuntimeStore, type RuntimeSessionRow } from './store.js';
+import { ModelInspectionService } from './model-inspection.js';
 import {
   nativeToPublicRules,
   permissionRevision,
@@ -182,6 +183,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
   readonly #metadataPollIntervalMs: number;
   readonly #moveConfirmTimeoutMs: number;
   readonly #moveConfirmIntervalMs: number;
+  readonly #modelInspection: ModelInspectionService;
   readonly #inFlight = new Set<{ readonly promise: Promise<void>; readonly resolve: () => void }>();
   #closing = false;
   #disposePromise: Promise<void> | undefined;
@@ -200,6 +202,15 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     this.#metadataPollIntervalMs = Math.max(1, options.metadataPollIntervalMs ?? 100);
     this.#moveConfirmTimeoutMs = options.moveConfirmTimeoutMs ?? 10_000;
     this.#moveConfirmIntervalMs = Math.max(1, options.moveConfirmIntervalMs ?? 100);
+    this.#modelInspection = new ModelInspectionService({
+      processManager: this.#processManager,
+      runtimeId: this.#runtimeId,
+      dataRoot: this.#dataRoot,
+      secretReader: this.#secretReader,
+      authorizer: this.#authorizer,
+      now: this.#now,
+      ...(this.#fetchImpl === undefined ? {} : { fetchImpl: this.#fetchImpl })
+    });
   }
 
   #closedError(): RuntimeModuleError {
@@ -274,6 +285,10 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
 
   async moveSession(nativeSessionId: string, directory: string): Promise<RuntimeNativeSession> {
     return this.#track(() => this.#moveSession(nativeSessionId, directory));
+  }
+
+  async inspectModels(request: Parameters<ModelInspectionService['inspect']>[0]) {
+    return this.#track(() => this.#modelInspection.inspect(request));
   }
 
   async #prepare(request: RuntimePreparationRequest): Promise<RuntimePreparation> {
@@ -2454,6 +2469,11 @@ export class RuntimeNativeSessionDispatcher
       );
     }
     return this.#facade(row.runtimeId).moveSession(nativeSessionId, directory);
+  }
+
+  async inspectModels(request: Parameters<ModelInspectionService['inspect']>[0]) {
+    this.#assertOpen();
+    return this.#facade(request.runtimeId).inspectModels(request);
   }
 
   dispose(): Promise<void> {
