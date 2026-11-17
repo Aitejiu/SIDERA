@@ -976,8 +976,8 @@
 }
 
 .composer:focus-within {
-  border-color: color-mix(in srgb, var(--focus) 55%, var(--control-border));
-  box-shadow: 0 0 0 2px rgb(37 99 235 / 12%);
+  border-color: var(--focus);
+  box-shadow: 0 0 0 2px rgb(139 139 148 / 20%);
 }
 
 .composer textarea {
@@ -1511,4 +1511,9 @@
   .composer-region {
     padding-inline: 20px;
   }
+}
+
+.settings-dialog:focus,
+.settings-dialog:focus-visible {
+  outline: none;
 }

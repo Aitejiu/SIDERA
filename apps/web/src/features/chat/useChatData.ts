@@ -117,9 +117,10 @@ export function useChatData(
   useEffect(() => {
     let closed = false;
     let controller: AbortController | null = null;
+    const lifecycle = new AbortController();
 
     const append = (incoming: readonly ChatRecord[]) => {
-      if (incoming.length === 0) return;
+      if (closed || incoming.length === 0) return;
       const nextCursor = Math.max(cursorRef.current, ...incoming.map((record) => record.sequence));
       cursorRef.current = nextCursor;
       setRecords((current) => mergeRecords(current, incoming));
@@ -129,7 +130,9 @@ export function useChatData(
     const fill = async (after: number) => {
       let cursor = after;
       for (;;) {
-        const result = await chatApi.getRecords(chatId, cursor, 200);
+        if (closed) return cursor;
+        const result = await chatApi.getRecords(chatId, cursor, 200, lifecycle.signal);
+        if (closed) return cursor;
         append(result.records);
         const next = Math.max(cursor, result.nextSequence);
         if (!result.hasMore) return next;
@@ -148,6 +151,7 @@ export function useChatData(
           if (closed) return;
           const step = await reader.read();
           if (step.done) return;
+          if (closed) return;
           buffer += decoder.decode(step.value, { stream: true });
           const parsed = parseSseFrames(buffer);
           buffer = parsed.rest;
@@ -156,6 +160,7 @@ export function useChatData(
             if (frame.data.sequence <= cursorRef.current) continue;
             if (frame.data.sequence > cursorRef.current + 1) {
               await fill(cursorRef.current);
+              if (closed) return;
               if (frame.data.sequence > cursorRef.current + 1) {
                 throw new Error('SSE 记录仍有缺项。');
               }
@@ -173,8 +178,8 @@ export function useChatData(
       try {
         const loaded = await Promise.all([
           chatApi.getChat(chatId),
-          listAllInputs(chatId),
-          listAllRecords(chatId)
+          listAllInputs(chatId, lifecycle.signal),
+          listAllRecords(chatId, lifecycle.signal)
         ]);
         if (closed) return;
         const [nextChat, nextInputs, nextRecords] = loaded;
@@ -235,6 +240,7 @@ export function useChatData(
     return () => {
       closed = true;
       controller?.abort();
+      lifecycle.abort();
       if (refreshTimerRef.current !== null) {
         clearTimeout(refreshTimerRef.current);
         refreshTimerRef.current = null;

@@ -70,9 +70,10 @@ export const chatApi = {
     request<ChatSummary>(`/api/chats/${chatId}`, { method: 'PATCH' }, input),
   archiveChat: (chatId: string, expectedRevision: number) =>
     request<ChatSummary>(`/api/chats/${chatId}/archive`, { method: 'POST' }, { expectedRevision }),
-  listInputs: (chatId: string, afterOrder = 0, limit = 200) =>
+  listInputs: (chatId: string, afterOrder = 0, limit = 200, signal?: AbortSignal) =>
     request<readonly ChatInput[]>(
-      `/api/chats/${chatId}/inputs?afterOrder=${afterOrder}&limit=${limit}`
+      `/api/chats/${chatId}/inputs?afterOrder=${afterOrder}&limit=${limit}`,
+      { signal }
     ),
   getInput: (chatId: string, inputId: string) =>
     request<ChatInput>(`/api/chats/${chatId}/inputs/${inputId}`),
@@ -92,9 +93,10 @@ export const chatApi = {
     ),
   getExecution: (executionId: string) =>
     request<ExecutionSnapshot>(`/api/executions/${executionId}`),
-  getRecords: (chatId: string, afterSequence = 0, limit = 200) =>
+  getRecords: (chatId: string, afterSequence = 0, limit = 200, signal?: AbortSignal) =>
     request<ChatRecordsPage>(
-      `/api/chats/${chatId}/records?after=${afterSequence}&limit=${limit}`
+      `/api/chats/${chatId}/records?after=${afterSequence}&limit=${limit}`,
+      { signal }
     ),
   stop: (chatId: string, operationId: string) =>
     request<{ operationId: string; status: string; reasonCode?: string }>(
@@ -133,11 +135,14 @@ export const chatApi = {
     )
 };
 
-export async function listAllInputs(chatId: string): Promise<readonly ChatInput[]> {
+export async function listAllInputs(
+  chatId: string,
+  signal?: AbortSignal
+): Promise<readonly ChatInput[]> {
   const all: ChatInput[] = [];
   let cursor = 0;
   for (;;) {
-    const rows = await chatApi.listInputs(chatId, cursor, 200);
+    const rows = await chatApi.listInputs(chatId, cursor, 200, signal);
     all.push(...rows);
     if (rows.length < 200) return all;
     const next = Math.max(...rows.map((row) => row.queueOrder));
@@ -146,11 +151,14 @@ export async function listAllInputs(chatId: string): Promise<readonly ChatInput[
   }
 }
 
-export async function listAllRecords(chatId: string): Promise<readonly ChatRecord[]> {
+export async function listAllRecords(
+  chatId: string,
+  signal?: AbortSignal
+): Promise<readonly ChatRecord[]> {
   const all: ChatRecord[] = [];
   let cursor = 0;
   for (;;) {
-    const result = await chatApi.getRecords(chatId, cursor, 200);
+    const result = await chatApi.getRecords(chatId, cursor, 200, signal);
     all.push(...result.records);
     if (!result.hasMore) return all;
     if (!Number.isInteger(result.nextSequence) || result.nextSequence <= cursor) {

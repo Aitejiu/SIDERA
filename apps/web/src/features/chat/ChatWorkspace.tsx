@@ -4,7 +4,8 @@ import {
   useLayoutEffect,
   useMemo,
   useRef,
-  useState
+  useState,
+  useSyncExternalStore
 } from 'react';
 import {
   AlertCircle,
@@ -26,9 +27,11 @@ import { ChatMarkdown, ChatCopyButton } from './ChatMarkdown.js';
 import { ChatSettingsDialog } from './ChatSettingsDialog.js';
 import { draftAfterAck } from './draft.js';
 import {
-  clearPendingSubmission,
   getPendingSubmission,
+  markPendingSubmissionUnknown,
   setPendingSubmission,
+  settlePendingSubmission,
+  subscribePendingSubmissions,
   type PendingSubmission
 } from './pendingSubmissions.js';
 import { buildChatTimeline, type AssistantTurn, type ChatTurn } from './chatRecords.js';
@@ -551,9 +554,12 @@ export function ChatWorkspace({
   const [draft, setDraft] = useState(() => drafts.get(chat.chatId) ?? '');
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
-  const [pendingSubmission, setPendingSubmissionState] = useState<PendingSubmission | null>(
-    () => getPendingSubmission(chat.chatId)
+  const pendingSubmission = useSyncExternalStore(
+    subscribePendingSubmissions,
+    () => getPendingSubmission(chat.chatId),
+    () => null
   );
+  const previousPendingRef = useRef<PendingSubmission | null>(pendingSubmission);
   const [checkingPending, setCheckingPending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [stopNotice, setStopNotice] = useState<string | null>(null);
@@ -681,11 +687,18 @@ export function ChatWorkspace({
 
   useEffect(() => {
     setDraft(drafts.get(chat.chatId) ?? '');
-    setPendingSubmissionState(getPendingSubmission(chat.chatId));
     setSendError(null);
     setStopNotice(null);
     setActionError(null);
   }, [chat.chatId]);
+
+  useEffect(() => {
+    const previous = previousPendingRef.current;
+    previousPendingRef.current = pendingSubmission;
+    if (previous === null || pendingSubmission !== null) return;
+    setDraft(drafts.get(chat.chatId) ?? '');
+    void data.refresh().catch(() => undefined);
+  }, [chat.chatId, data.refresh, pendingSubmission]);
 
   const updateDraft = (value: string) => {
     drafts.set(chat.chatId, value);
@@ -695,14 +708,16 @@ export function ChatWorkspace({
 
   const send = async (text: string) => {
     if (pendingSubmission) {
-      setSendError('上次发送结果未确认，请先核对原提交，不会自动生成新的 inputId。');
+      setSendError(
+        pendingSubmission.phase === 'submitting'
+          ? '原提交仍在处理中，请等待结果，不会生成新的 inputId。'
+          : '上次发送结果未确认，请先核对原提交，不会自动生成新的 inputId。'
+      );
       return;
     }
     const snapshot = text;
     const inputId = crypto.randomUUID();
-    const pending = { inputId, snapshot };
-    setPendingSubmission(chat.chatId, pending);
-    setPendingSubmissionState(pending);
+    setPendingSubmission(chat.chatId, { inputId, snapshot, phase: 'submitting' });
     setSending(true);
     setSendError(null);
     setStopNotice(null);
@@ -713,24 +728,20 @@ export function ChatWorkspace({
         kind: 'message',
         text: snapshot
       });
+      if (!settlePendingSubmission(chat.chatId, inputId)) return;
       if (receipt.status === 'accepted' || receipt.status === 'duplicate') {
-        clearPendingSubmission(chat.chatId);
-        setPendingSubmissionState(null);
         const nextDraft = draftAfterAck(drafts.get(chat.chatId) ?? '', snapshot);
         if (nextDraft === '') drafts.delete(chat.chatId);
         else drafts.set(chat.chatId, nextDraft);
-        setDraft(nextDraft);
-        await data.refresh();
       } else {
-        clearPendingSubmission(chat.chatId);
-        setPendingSubmissionState(null);
         setSendError(
           receipt.reasonCode
             ? `消息未受理：${reasonLabel(receipt.reasonCode)}`
             : '消息未受理，输入已保留。'
         );
       }
-    } catch (error) {
+    } catch {
+      markPendingSubmissionUnknown(chat.chatId, inputId);
       setSendError('发送结果未确认：已保留原 input 身份和文本，请先核对原提交。');
       await data.refresh().catch(() => undefined);
     } finally {
@@ -741,22 +752,22 @@ export function ChatWorkspace({
   const checkPending = async () => {
     const pending = getPendingSubmission(chat.chatId);
     if (!pending || checkingPending) return;
+    if (pending.phase === 'submitting') {
+      setSendError('原提交仍在处理中；请等待结果，不会以新 ID 重发。');
+      return;
+    }
     setCheckingPending(true);
     setSendError(null);
     try {
       const input = await chatApi.getInput(chat.chatId, pending.inputId);
-      clearPendingSubmission(chat.chatId);
-      setPendingSubmissionState(null);
+      if (!settlePendingSubmission(chat.chatId, pending.inputId)) return;
       const nextDraft = draftAfterAck(drafts.get(chat.chatId) ?? '', pending.snapshot);
       if (nextDraft === '') drafts.delete(chat.chatId);
       else drafts.set(chat.chatId, nextDraft);
-      setDraft(nextDraft);
       setSendError(`原提交已核对：${statusLabel(input)}。`);
-      await data.refresh();
     } catch (error) {
       if (error instanceof ApiError && error.status === 404) {
-        clearPendingSubmission(chat.chatId);
-        setPendingSubmissionState(null);
+        if (!settlePendingSubmission(chat.chatId, pending.inputId)) return;
         setSendError('原提交未找到；已核对未受理，可重新发送当前文本。');
       } else {
         setSendError(`核对原提交失败：${errorMessage(error)}。未自动重发。`);
@@ -1065,15 +1076,21 @@ export function ChatWorkspace({
         {pendingSubmission ? (
           <div className="notice notice-warn" role="status">
             <AlertCircle size={15} aria-hidden="true" />
-            <span>上次发送结果未确认；已保留原 input 身份和文本。</span>
-            <button
-              type="button"
-              className="quiet-button"
-              onClick={() => void checkPending()}
-              disabled={checkingPending}
-            >
-              {checkingPending ? '核对中…' : '核对原提交'}
-            </button>
+            <span>
+              {pendingSubmission.phase === 'submitting'
+                ? '原提交仍在处理中；请等待结果，不会生成新的 inputId。'
+                : '上次发送结果未确认；已保留原 input 身份和文本。'}
+            </span>
+            {pendingSubmission.phase === 'unknown' ? (
+              <button
+                type="button"
+                className="quiet-button"
+                onClick={() => void checkPending()}
+                disabled={checkingPending}
+              >
+                {checkingPending ? '核对中…' : '核对原提交'}
+              </button>
+            ) : null}
           </div>
         ) : null}
         {stopNotice ? (
@@ -1111,7 +1128,11 @@ export function ChatWorkspace({
         disabled={archived}
         error={sendError}
         blockedReason={
-          pendingSubmission ? '上次发送结果未确认，请先核对原提交' : null
+          pendingSubmission
+            ? pendingSubmission.phase === 'submitting'
+              ? '原提交仍在处理中，请等待结果'
+              : '上次发送结果未确认，请先核对原提交'
+            : null
         }
         roleName={role?.name ?? '这个角色'}
       />

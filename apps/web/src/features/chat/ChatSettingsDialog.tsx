@@ -64,12 +64,21 @@ export function ChatSettingsDialog({
       if (event.key !== 'Tab') return;
       const dialog = dialogRef.current;
       if (!dialog) return;
+      if (!dialog.contains(document.activeElement)) {
+        event.preventDefault();
+        dialog.focus();
+        return;
+      }
       const focusable = [
         ...dialog.querySelectorAll<HTMLElement>(
           'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href]'
         )
       ];
-      if (focusable.length === 0) return;
+      if (focusable.length === 0) {
+        event.preventDefault();
+        dialog.focus();
+        return;
+      }
       const first = focusable[0]!;
       const last = focusable[focusable.length - 1]!;
       if (event.shiftKey && document.activeElement === first) {
@@ -91,6 +100,10 @@ export function ChatSettingsDialog({
       target?.focus();
     };
   }, [returnFocusRef]);
+
+  useEffect(() => {
+    if (busy) dialogRef.current?.focus();
+  }, [busy]);
 
   const modelChanged =
     modelFollow !== (initialModel === undefined) ||
@@ -163,7 +176,9 @@ export function ChatSettingsDialog({
         className="settings-dialog"
         role="dialog"
         aria-modal="true"
+        aria-busy={busy}
         aria-labelledby="settings-heading"
+        tabIndex={-1}
       >
         <header className="settings-dialog__heading">
           <div>

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ChatSettingsDialog } from '../src/features/chat/ChatSettingsDialog.js';
@@ -165,6 +165,50 @@ describe('independent model and thinking settings', () => {
     const payload = update.mock.calls[0]?.[1];
     expect(payload).toMatchObject({ expectedRevision: 2, thinking: { variant: 'high' } });
     expect(payload).not.toHaveProperty('model');
+  });
+
+  it('keeps focus in the dialog while saving and blocks Escape until the save settles', async () => {
+    const current = chat({});
+    let resolveUpdate!: (value: ChatSummary) => void;
+    const update = vi.spyOn(chatApi, 'updateSettings').mockReturnValue(
+      new Promise<ChatSummary>((resolve) => {
+        resolveUpdate = resolve;
+      })
+    );
+    const onClose = vi.fn();
+    render(
+      <ChatSettingsDialog
+        chat={current}
+        role={role}
+        configs={[config]}
+        onClose={onClose}
+        onSaved={() => undefined}
+      />
+    );
+    fireEvent.click(screen.getAllByRole('checkbox')[0]!);
+    fireEvent.click(screen.getByRole('button', { name: '保存设置' }));
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    const busySave = screen.getByRole('button', { name: '保存中…' });
+    expect(busySave).toBeDisabled();
+    const dialog = screen.getByRole('dialog');
+    await waitFor(() => expect(dialog).toHaveFocus());
+    fireEvent.keyDown(document, { key: 'Tab' });
+    expect(dialog).toHaveFocus();
+    fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
+    expect(dialog).toHaveFocus();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onClose).not.toHaveBeenCalled();
+    await act(async () => {
+      resolveUpdate({
+        ...current,
+        settings: {
+          model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash', variant: 'max' }
+        },
+        revision: 3
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
   });
 
   it('clears both fields independently when both are returned to follow', async () => {
