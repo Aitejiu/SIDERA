@@ -33,13 +33,57 @@ describe('new chat role states', () => {
       description: '',
       instructions: '',
       revision: 1,
+      createdAt: '2026-11-18T00:00:00.000Z',
+      updatedAt: '2026-11-18T00:00:00.000Z',
       archived: false,
       runtimeConfigId: 'missing-config',
+      resources: [],
       missing: ['runtimeConfig'],
       runnable: false
     };
     render(<NewChat {...props} roles={[incomplete]} loading={false} error={null} />);
     expect(screen.getByText('没有可用角色。')).toBeVisible();
+    expect(screen.getByRole('button', { name: '创建聊天' })).toBeDisabled();
+  });
+
+  it('does not silently select another role when the explicitly requested role is not ready', () => {
+    const available: RoleSummary = {
+      roleId: 'role-ready',
+      name: '可用角色',
+      description: '',
+      instructions: '',
+      revision: 1,
+      createdAt: '2026-11-18T00:00:00.000Z',
+      updatedAt: '2026-11-18T00:00:00.000Z',
+      archived: false,
+      resources: [],
+      missing: [],
+      runnable: true
+    };
+    const blocked: RoleSummary = {
+      roleId: 'role-blocked',
+      name: '待补角色',
+      description: '',
+      instructions: '',
+      revision: 1,
+      createdAt: '2026-11-18T00:00:00.000Z',
+      updatedAt: '2026-11-18T00:00:00.000Z',
+      archived: false,
+      resources: [],
+      missing: ['runtimeConfig'],
+      runnable: false
+    };
+    render(
+      <NewChat
+        {...props}
+        roles={[available, blocked]}
+        initialRoleId={blocked.roleId}
+        loading={false}
+        error={null}
+      />
+    );
+    expect(screen.getByText(/暂时不能开始聊天/)).toBeVisible();
+    expect(screen.getByRole('radio', { name: /可用角色/ })).toHaveAttribute('aria-checked', 'false');
     expect(screen.getByRole('button', { name: '创建聊天' })).toBeDisabled();
   });
 

@@ -1,0 +1,96 @@
+// @vitest-environment jsdom
+import '@testing-library/jest-dom/vitest';
+
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { RoleSummary } from '../src/features/chat/types.js';
+import { clearAllDrafts } from '../src/app/objectDrafts.js';
+
+const api = vi.hoisted(() => ({
+  updateRole: vi.fn()
+}));
+
+vi.mock('../src/shared/api/client.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/shared/api/client.js')>();
+  return {
+    ...actual,
+    chatApi: { ...actual.chatApi, updateRole: api.updateRole }
+  };
+});
+
+const { RoleCapabilities } = await import('../src/features/roles/RoleCapabilities.js');
+
+const role: RoleSummary = {
+  roleId: '11111111-1111-4111-8111-111111111111',
+  name: '指令角色',
+  description: '',
+  instructions: '# 原始指令\n\n第一段',
+  revision: 1,
+  createdAt: '2026-11-18T00:00:00.000Z',
+  updatedAt: '2026-11-18T00:00:00.000Z',
+  archived: false,
+  resources: [],
+  missing: [],
+  runnable: true
+};
+
+afterEach(() => {
+  cleanup();
+  clearAllDrafts();
+  vi.clearAllMocks();
+});
+
+beforeEach(() => {
+  api.updateRole.mockResolvedValue({ ...role, instructions: '# 新指令\n\n第二段', revision: 2 });
+});
+
+describe('role instructions', () => {
+  it('renders the single instructions field and preview, then saves only instructions explicitly', async () => {
+    const user = userEvent.setup();
+    const onChanged = vi.fn();
+    render(
+      <RoleCapabilities
+        role={role}
+        resources={[]}
+        resourcesError={null}
+        onChanged={onChanged}
+        onReload={() => undefined}
+      />
+    );
+    expect(screen.getByRole('heading', { name: '原始指令' })).toBeVisible();
+    const editor = screen.getByLabelText('角色指令');
+    await user.clear(editor);
+    await user.type(editor, '# 新指令\n\n第二段');
+    expect(screen.getByText(/10 \/ 100,000 字符/)).toBeVisible();
+    expect(screen.getByRole('heading', { name: '新指令' })).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '保存指令' }));
+    await waitFor(() =>
+      expect(api.updateRole).toHaveBeenCalledWith(role.roleId, 1, {
+        instructions: '# 新指令\n\n第二段'
+      })
+    );
+    expect(onChanged).toHaveBeenCalledWith(
+      expect.objectContaining({ revision: 2, instructions: '# 新指令\n\n第二段' })
+    );
+    expect(screen.getByText('已保存修订 2。')).toBeVisible();
+  });
+
+  it('keeps the Skill/MCP state read-only with an explicit W08 note', async () => {
+    const user = userEvent.setup();
+    render(
+      <RoleCapabilities
+        role={role}
+        resources={[]}
+        resourcesError={null}
+        onChanged={() => undefined}
+        onReload={() => undefined}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: /Skills/ }));
+    expect(screen.getByText('还没有已绑定的 Skill。此页不会创建绑定或打开可保存的开关。')).toBeVisible();
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+    expect(screen.getByText(/编辑、安装与交付留在 W08/)).toBeVisible();
+  });
+});

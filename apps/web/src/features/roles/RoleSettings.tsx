@@ -1,0 +1,615 @@
+import { useEffect, useRef, useState } from 'react';
+import { AlertTriangle, RefreshCw } from 'lucide-react';
+
+import type {
+  CredentialSummary,
+  ModelSelection,
+  ResolvedExecutionAssignment,
+  RoleSummary,
+  RuntimeConfigSummary,
+  RuntimeInstallation,
+  ThinkingSelection
+} from '../chat/types.js';
+import { chatApi } from '../../shared/api/client.js';
+import { clearDraft, draftKey, readDraft, writeDraft } from '../../app/objectDrafts.js';
+import { missingLabel, modelLabel } from '../config/format.js';
+import { ErrorNotice, SettingsCard, SettingsRow, StatusBadge } from '../config/layout.js';
+import { ModelInspectionCard } from '../config/ModelInspectionCard.js';
+
+type Field = 'name' | 'description' | 'runtimeConfigId' | 'model' | 'thinking';
+
+interface RoleSettingsDraft {
+  readonly name: string;
+  readonly description: string;
+  readonly configSelection: string;
+  readonly modelOverride: boolean;
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly variant: string;
+  readonly thinkingOverride: boolean;
+  readonly thinkingVariant: string;
+  readonly dirty: readonly Field[];
+}
+
+interface RoleSettingsProps {
+  readonly role: RoleSummary;
+  readonly configs: readonly RuntimeConfigSummary[];
+  readonly runtimes: readonly RuntimeInstallation[];
+  readonly credentials: readonly CredentialSummary[];
+  readonly onChanged: (role: RoleSummary) => void;
+}
+
+function formFromRole(role: RoleSummary) {
+  return {
+    name: role.name,
+    description: role.description,
+    configSelection: role.runtimeConfigId ?? '',
+    modelOverride: role.model !== undefined,
+    providerId: role.model?.providerId ?? '',
+    modelId: role.model?.modelId ?? '',
+    variant: role.model?.variant ?? '',
+    thinkingOverride: role.thinking !== undefined,
+    thinkingVariant: role.thinking?.variant ?? ''
+  };
+}
+
+function modelOf(form: {
+  readonly modelOverride: boolean;
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly variant: string;
+}): ModelSelection | undefined {
+  if (!form.modelOverride) return undefined;
+  const providerId = form.providerId.trim();
+  const modelId = form.modelId.trim();
+  if (providerId === '' || modelId === '') return undefined;
+  const variant = form.variant.trim();
+  return { providerId, modelId, ...(variant === '' ? {} : { variant }) };
+}
+
+function thinkingOf(form: {
+  readonly thinkingOverride: boolean;
+  readonly thinkingVariant: string;
+}): ThinkingSelection | undefined {
+  if (!form.thinkingOverride) return undefined;
+  const variant = form.thinkingVariant.trim();
+  return variant === '' ? undefined : { variant };
+}
+
+export function RoleSettings({
+  role,
+  configs,
+  runtimes,
+  credentials,
+  onChanged
+}: RoleSettingsProps) {
+  const key = draftKey('role', role.roleId, 'settings');
+  const stored = readDraft<RoleSettingsDraft>(key);
+  const initial = stored ?? { ...formFromRole(role), dirty: [] };
+  const [name, setName] = useState(initial.name);
+  const [description, setDescription] = useState(initial.description);
+  const [configSelection, setConfigSelection] = useState(initial.configSelection);
+  const [modelOverride, setModelOverride] = useState(initial.modelOverride);
+  const [providerId, setProviderId] = useState(initial.providerId);
+  const [modelId, setModelId] = useState(initial.modelId);
+  const [variant, setVariant] = useState(initial.variant);
+  const [thinkingOverride, setThinkingOverride] = useState(initial.thinkingOverride);
+  const [thinkingVariant, setThinkingVariant] = useState(initial.thinkingVariant);
+  const [dirty, setDirty] = useState<ReadonlySet<Field>>(new Set(initial.dirty));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [configNoticeFor, setConfigNoticeFor] = useState<string | null>(null);
+  const [resolution, setResolution] = useState<ResolvedExecutionAssignment | null>(null);
+  const [resolveError, setResolveError] = useState<string | null>(null);
+  const [resolveLoading, setResolveLoading] = useState(false);
+  const editVersion = useRef(0);
+
+  const form = {
+    name,
+    description,
+    configSelection,
+    modelOverride,
+    providerId,
+    modelId,
+    variant,
+    thinkingOverride,
+    thinkingVariant
+  };
+  const latest = useRef(form);
+  latest.current = form;
+  const dirtyList = Array.from(dirty);
+
+  const saveDraft = (nextDirty: ReadonlySet<Field>, values = form) => {
+    const list = Array.from(nextDirty);
+    if (list.length === 0) clearDraft(key);
+    else
+      writeDraft(key, {
+        ...values,
+        dirty: list
+      } satisfies RoleSettingsDraft);
+  };
+
+  useEffect(() => {
+    if (readDraft<RoleSettingsDraft>(key) !== undefined || dirty.size > 0) return;
+    const next = formFromRole(role);
+    setName(next.name);
+    setDescription(next.description);
+    setConfigSelection(next.configSelection);
+    setModelOverride(next.modelOverride);
+    setProviderId(next.providerId);
+    setModelId(next.modelId);
+    setVariant(next.variant);
+    setThinkingOverride(next.thinkingOverride);
+    setThinkingVariant(next.thinkingVariant);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key, role.revision]);
+
+  const resolve = async (revision: number) => {
+    setResolveLoading(true);
+    try {
+      const next = await chatApi.resolveRole(role.roleId, revision);
+      setResolution(next);
+      setResolveError(null);
+    } catch (resolveFailure) {
+      setResolution(null);
+      setResolveError(resolveFailure instanceof Error ? resolveFailure.message : String(resolveFailure));
+    } finally {
+      setResolveLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void resolve(role.revision);
+    // Resolution is a public read of the saved revision, not a model call.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [role.roleId, role.revision]);
+
+  const value = {
+    name,
+    description,
+    configSelection,
+    modelOverride,
+    providerId,
+    modelId,
+    variant,
+    thinkingOverride,
+    thinkingVariant
+  };
+
+  const changeConfig = (next: string) => {
+    editVersion.current += 1;
+    setConfigSelection(next);
+    setConfigNoticeFor(null);
+    const nextDirty = new Set(dirty).add('runtimeConfigId');
+    setDirty(nextDirty);
+    saveDraft(nextDirty, { ...value, configSelection: next });
+  };
+
+  const save = async () => {
+    if (busy || dirty.size === 0) return;
+    const model = modelOverride ? modelOf(form) : null;
+    const thinking = thinkingOverride ? thinkingOf(form) : null;
+    if (modelOverride && model === undefined) {
+      setError('模型覆盖需要同时填写 providerId 与 modelId；或取消覆盖让角色跟随运行配置。');
+      return;
+    }
+    if (thinkingOverride && thinking === undefined) {
+      setError('思考覆盖需要填写 variant；或取消覆盖让角色跟随运行配置。');
+      return;
+    }
+    const patch: Record<string, unknown> = {};
+    if (dirty.has('name')) patch.name = name;
+    if (dirty.has('description')) patch.description = description;
+    if (dirty.has('runtimeConfigId')) {
+      patch.runtimeConfigId = configSelection === '' ? null : configSelection;
+    }
+    if (dirty.has('model')) patch.model = model ?? null;
+    if (dirty.has('thinking')) patch.thinking = thinking ?? null;
+    if (Object.keys(patch).length === 0) return;
+
+    const version = editVersion.current;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const next = await chatApi.updateRole(role.roleId, role.revision, patch as never);
+      onChanged(next);
+      if (editVersion.current === version) {
+        const synced = formFromRole(next);
+        setName(synced.name);
+        setDescription(synced.description);
+        setConfigSelection(synced.configSelection);
+        setModelOverride(synced.modelOverride);
+        setProviderId(synced.providerId);
+        setModelId(synced.modelId);
+        setVariant(synced.variant);
+        setThinkingOverride(synced.thinkingOverride);
+        setThinkingVariant(synced.thinkingVariant);
+        setDirty(new Set());
+        clearDraft(key);
+        setNotice(`已保存修订 ${next.revision}。`);
+      } else {
+        const current = formFromRole(next);
+        const now = latest.current;
+        const nextDirty = new Set<Field>();
+        if (now.name !== current.name) nextDirty.add('name');
+        if (now.description !== current.description) nextDirty.add('description');
+        if (now.configSelection !== current.configSelection) nextDirty.add('runtimeConfigId');
+        const currentModel = modelOf(current);
+        const draftModel = modelOf(now);
+        if ((currentModel === undefined) !== (draftModel === undefined) ||
+          (currentModel && draftModel &&
+            (currentModel.providerId !== draftModel.providerId ||
+              currentModel.modelId !== draftModel.modelId ||
+              currentModel.variant !== draftModel.variant))) {
+          nextDirty.add('model');
+        }
+        if (current.thinkingOverride !== now.thinkingOverride ||
+          current.thinkingVariant !== now.thinkingVariant) {
+          nextDirty.add('thinking');
+        }
+        setDirty(nextDirty);
+        saveDraft(nextDirty, now);
+        setNotice(`已保存提交时的修订 ${next.revision}；你之后的编辑仍保留，未提交。`);
+      }
+      void resolve(next.revision);
+    } catch (saveError) {
+      setError(saveError instanceof Error ? saveError.message : String(saveError));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const reload = async () => {
+    try {
+      const next = await chatApi.getRole(role.roleId);
+      onChanged(next);
+      setNotice(`已读取当前修订 ${next.revision}；你的未保存输入仍保留，请核对后再保存。`);
+    } catch (reloadError) {
+      setError(reloadError instanceof Error ? reloadError.message : String(reloadError));
+    }
+  };
+
+  const selectedConfig = configs.find((config) => config.runtimeConfigId === configSelection);
+  const configChanged = configSelection !== (role.runtimeConfigId ?? '');
+  const showOverrideNotice =
+    configChanged && modelOverride && configNoticeFor !== configSelection;
+  const inspectionModel = modelOf({ modelOverride, providerId, modelId, variant });
+  const inspectionThinking = thinkingOf({ thinkingOverride, thinkingVariant });
+  const inspectionKey = [
+    selectedConfig?.runtimeId ?? '',
+    inspectionModel?.providerId ?? '',
+    inspectionModel?.modelId ?? '',
+    inspectionModel?.variant ?? '',
+    inspectionThinking?.variant ?? ''
+  ].join('|');
+
+  return (
+    <div className="settings-layout">
+      <div className="settings-layout__main">
+        {error ? <ErrorNotice message={error} /> : null}
+        {notice ? <p className="config-success" role="status">{notice}</p> : null}
+
+        <SettingsCard title="身份" description="角色名称与说明只影响本角色，不改共用运行配置。">
+          <SettingsRow label="名称" hint="最多 200 字符">
+            <input
+              aria-label="名称"
+              value={name}
+              maxLength={200}
+              onChange={(event) => {
+                editVersion.current += 1;
+                setName(event.target.value);
+                const nextDirty = new Set(dirty).add('name');
+                setDirty(nextDirty);
+                saveDraft(nextDirty, { ...value, name: event.target.value });
+              }}
+            />
+          </SettingsRow>
+          <SettingsRow label="说明" hint="最多 4,000 字符">
+            <textarea
+              aria-label="说明"
+              value={description}
+              maxLength={4000}
+              rows={3}
+              onChange={(event) => {
+                editVersion.current += 1;
+                setDescription(event.target.value);
+                const nextDirty = new Set(dirty).add('description');
+                setDirty(nextDirty);
+                saveDraft(nextDirty, { ...value, description: event.target.value });
+              }}
+            />
+          </SettingsRow>
+        </SettingsCard>
+
+        <SettingsCard
+          title="运行配置"
+          description="角色可以跟随运行配置，也可以保留自己的模型/思考覆盖。字段各自独立。"
+        >
+          <SettingsRow label="运行配置" hint="切换不会自动改写模型或思考覆盖">
+            <select
+              aria-label="角色运行配置"
+              value={configSelection}
+              onChange={(event) => changeConfig(event.target.value)}
+            >
+              <option value="">不关联（缺少运行配置）</option>
+              {configs.map((config) => (
+                <option key={config.runtimeConfigId} value={config.runtimeConfigId}>
+                  {config.name || config.runtimeConfigId}
+                  {config.archived ? '（已归档）' : ''}
+                </option>
+              ))}
+            </select>
+          </SettingsRow>
+          {selectedConfig ? (
+            <SettingsRow label="关联 Runtime">
+              <span className="config-readonly">
+                {runtimes.find((runtime) => runtime.runtimeId === selectedConfig.runtimeId)
+                  ? `${selectedConfig.runtimeId?.slice(0, 8)}… · ${selectedConfig.missing.length === 0 ? '配置完整' : '待补配置'}`
+                  : '运行配置引用的 Runtime 未找到'}
+              </span>
+            </SettingsRow>
+          ) : null}
+          {showOverrideNotice ? (
+            <div className="config-notice config-notice--attention" role="status">
+              <AlertTriangle size={15} aria-hidden="true" />
+              <span>
+                已切换到另一个运行配置；当前模型覆盖仍保留。新配置下是否兼容尚未核验。
+              </span>
+              <button
+                type="button"
+                className="quiet-button"
+                onClick={() => setConfigNoticeFor(configSelection)}
+              >
+                保留覆盖
+              </button>
+              <button
+                type="button"
+                className="quiet-button"
+                onClick={() => {
+                  editVersion.current += 1;
+                  setModelOverride(false);
+                  const nextDirty = new Set(dirty).add('model');
+                  setDirty(nextDirty);
+                  saveDraft(nextDirty, { ...value, modelOverride: false, configSelection });
+                  setConfigNoticeFor(configSelection);
+                }}
+              >
+                清除覆盖
+              </button>
+            </div>
+          ) : null}
+        </SettingsCard>
+
+        <SettingsCard
+          title="模型与思考"
+          description="显式覆盖会写入角色修订；取消覆盖会清除该字段，让保存后的角色跟随运行配置。"
+        >
+          <SettingsRow label="模型覆盖">
+            <label className="config-check">
+              <input
+                type="checkbox"
+                checked={modelOverride}
+                onChange={(event) => {
+                  editVersion.current += 1;
+                  setModelOverride(event.target.checked);
+                  const nextDirty = new Set(dirty).add('model');
+                  setDirty(nextDirty);
+                  saveDraft(nextDirty, { ...value, modelOverride: event.target.checked });
+                }}
+              />
+              <span>显式覆盖模型（不使用运行配置的模型）</span>
+            </label>
+          </SettingsRow>
+          {modelOverride ? (
+            <div className="config-form config-form--grid">
+              <label className="field">
+                <span>Provider</span>
+                <input
+                  value={providerId}
+                  onChange={(event) => {
+                    editVersion.current += 1;
+                    setProviderId(event.target.value);
+                    const nextDirty = new Set(dirty).add('model');
+                    setDirty(nextDirty);
+                    saveDraft(nextDirty, { ...value, providerId: event.target.value });
+                  }}
+                  placeholder="例如 opencode-go"
+                  spellCheck={false}
+                />
+              </label>
+              <label className="field">
+                <span>Model</span>
+                <input
+                  value={modelId}
+                  onChange={(event) => {
+                    editVersion.current += 1;
+                    setModelId(event.target.value);
+                    const nextDirty = new Set(dirty).add('model');
+                    setDirty(nextDirty);
+                    saveDraft(nextDirty, { ...value, modelId: event.target.value });
+                  }}
+                  placeholder="例如 deepseek-v4.1-flash"
+                  spellCheck={false}
+                />
+              </label>
+              <label className="field">
+                <span>Variant（可选）</span>
+                <input
+                  value={variant}
+                  onChange={(event) => {
+                    editVersion.current += 1;
+                    setVariant(event.target.value);
+                    const nextDirty = new Set(dirty).add('model');
+                    setDirty(nextDirty);
+                    saveDraft(nextDirty, { ...value, variant: event.target.value });
+                  }}
+                  placeholder="例如 max"
+                  spellCheck={false}
+                />
+              </label>
+            </div>
+          ) : (
+            <SettingsRow label="保存行为">
+              <span className="config-readonly">模型字段将保持跟随运行配置（不在本角色写 override）。</span>
+            </SettingsRow>
+          )}
+
+          <SettingsRow label="思考覆盖">
+            <label className="config-check">
+              <input
+                type="checkbox"
+                checked={thinkingOverride}
+                onChange={(event) => {
+                  editVersion.current += 1;
+                  setThinkingOverride(event.target.checked);
+                  const nextDirty = new Set(dirty).add('thinking');
+                  setDirty(nextDirty);
+                  saveDraft(nextDirty, { ...value, thinkingOverride: event.target.checked });
+                }}
+              />
+              <span>显式覆盖思考 variant</span>
+            </label>
+          </SettingsRow>
+          {thinkingOverride ? (
+            <div className="config-form config-form--grid">
+              <label className="field">
+                <span>Thinking variant</span>
+                <input
+                  value={thinkingVariant}
+                  onChange={(event) => {
+                    editVersion.current += 1;
+                    setThinkingVariant(event.target.value);
+                    const nextDirty = new Set(dirty).add('thinking');
+                    setDirty(nextDirty);
+                    saveDraft(nextDirty, { ...value, thinkingVariant: event.target.value });
+                  }}
+                  placeholder="例如 max"
+                  spellCheck={false}
+                />
+              </label>
+            </div>
+          ) : null}
+        </SettingsCard>
+
+        <ModelInspectionCard
+          key={inspectionKey}
+          runtimeId={selectedConfig?.runtimeId}
+          scopeId={role.roleId}
+          credentials={credentials}
+          initialModel={inspectionModel}
+          initialThinking={inspectionThinking?.variant}
+        />
+
+        <div className="config-actions config-actions--sticky">
+          <span className="config-dirty-note" role="status">
+            {dirty.size === 0 ? '没有未保存修改' : `未保存字段：${dirtyList.map(fieldLabel).join('、')}`}
+          </span>
+          <button
+            type="button"
+            className="quiet-button"
+            onClick={() => {
+              const next = formFromRole(role);
+              setName(next.name);
+              setDescription(next.description);
+              setConfigSelection(next.configSelection);
+              setModelOverride(next.modelOverride);
+              setProviderId(next.providerId);
+              setModelId(next.modelId);
+              setVariant(next.variant);
+              setThinkingOverride(next.thinkingOverride);
+              setThinkingVariant(next.thinkingVariant);
+              setDirty(new Set());
+              clearDraft(key);
+              setError(null);
+            }}
+            disabled={busy || dirty.size === 0}
+          >
+            放弃未保存修改
+          </button>
+          <button type="button" className="primary-button" onClick={() => void save()} disabled={busy || dirty.size === 0}>
+            {busy ? '正在保存…' : '保存角色设置'}
+          </button>
+        </div>
+      </div>
+
+      <aside className="settings-layout__aside" aria-label="有效设置">
+        <h2 className="config-section__title">有效设置</h2>
+        <p className="config-section__hint">来自已保存修订的公开 resolve；未保存表单不算有效运行值。</p>
+        {resolveLoading ? (
+          <p role="status">正在读取有效设置…</p>
+        ) : resolveError ? (
+          <ErrorNotice message={`有效设置未核验：${resolveError}`} onRetry={() => void resolve(role.revision)} />
+        ) : resolution ? (
+          <dl className="config-facts">
+            <div>
+              <dt>模型</dt>
+              <dd>{modelLabel(resolution.settings.model)}</dd>
+            </div>
+            <div>
+              <dt>模型来源</dt>
+              <dd>{sourceLabel(resolution.fieldSources.model)}</dd>
+            </div>
+            <div>
+              <dt>思考</dt>
+              <dd>{resolution.settings.thinking?.variant ?? '未提供'}</dd>
+            </div>
+            <div>
+              <dt>思考来源</dt>
+              <dd>{sourceLabel(resolution.fieldSources.thinking)}</dd>
+            </div>
+            <div>
+              <dt>凭据引用</dt>
+              <dd>{resolution.settings.credentialIds?.length ?? 0} 个</dd>
+            </div>
+            <div>
+              <dt>可运行</dt>
+              <dd>
+                <StatusBadge tone={resolution.runnable ? 'complete' : 'attention'}>
+                  {resolution.runnable ? '配置完整' : '待补配置'}
+                </StatusBadge>
+              </dd>
+            </div>
+          </dl>
+        ) : null}
+        {role.missing.length > 0 ? (
+          <div className="config-missing" role="status">
+            <strong>当前修订缺少</strong>
+            <span>{role.missing.map(missingLabel).join('、')}</span>
+          </div>
+        ) : null}
+        <button type="button" className="quiet-button" onClick={() => void reload()}>
+          <RefreshCw size={13} aria-hidden="true" />
+          重新读取当前修订
+        </button>
+        <p className="config-footnote">
+          保存与选择配置不会调用模型或读取凭据。模型检查只在下方卡片显式点击后发生。
+        </p>
+      </aside>
+    </div>
+  );
+}
+
+function fieldLabel(field: Field): string {
+  const labels: Record<Field, string> = {
+    name: '名称',
+    description: '说明',
+    runtimeConfigId: '运行配置',
+    model: '模型',
+    thinking: '思考'
+  };
+  return labels[field];
+}
+
+function sourceLabel(source: string | undefined): string {
+  const labels: Record<string, string> = {
+    control: '显式控制值',
+    'chat-override': '聊天覆盖',
+    role: '角色覆盖',
+    'runtime-config': '运行配置',
+    'native-default': '原生默认值',
+    unresolved: '未解析'
+  };
+  return source === undefined ? '未提供' : labels[source] ?? source;
+}

@@ -2,9 +2,11 @@ import { useEffect, useMemo, useState } from 'react';
 import { AlertCircle } from 'lucide-react';
 
 import type { RoleSummary } from './types.js';
+import { missingLabel } from '../config/format.js';
 
 interface NewChatProps {
   readonly roles: readonly RoleSummary[];
+  readonly initialRoleId?: string;
   readonly loading: boolean;
   readonly error: string | null;
   readonly busy: boolean;
@@ -15,6 +17,7 @@ interface NewChatProps {
 
 export function NewChat({
   roles,
+  initialRoleId,
   loading,
   error,
   busy,
@@ -26,13 +29,31 @@ export function NewChat({
     () => roles.filter((role) => !role.archived && role.runnable),
     [roles]
   );
-  const [roleId, setRoleId] = useState(available[0]?.roleId ?? '');
+  const requestedRole = initialRoleId === undefined
+    ? undefined
+    : roles.find((role) => role.roleId === initialRoleId);
+  const initialAvailable =
+    initialRoleId !== undefined && available.some((role) => role.roleId === initialRoleId);
+  const initialBlocked = initialRoleId !== undefined && !initialAvailable;
+  const [roleId, setRoleId] = useState(
+    initialBlocked ? '' : available[0]?.roleId ?? ''
+  );
   const [directory, setDirectory] = useState('');
 
   useEffect(() => {
+    if (initialRoleId !== undefined && available.some((role) => role.roleId === initialRoleId)) {
+      setRoleId(initialRoleId);
+      return;
+    }
     if (available.some((role) => role.roleId === roleId)) return;
+    if (initialBlocked && roleId === '') return;
     setRoleId(available[0]?.roleId ?? '');
-  }, [available, roleId]);
+  }, [available, initialBlocked, initialRoleId, roleId]);
+
+  const blockedRole =
+    requestedRole !== undefined && (requestedRole.archived || !requestedRole.runnable)
+      ? requestedRole
+      : undefined;
 
   return (
     <section className="new-chat" aria-labelledby="new-chat-heading">
@@ -54,7 +75,18 @@ export function NewChat({
         {!loading && !error && available.length === 0 ? (
           <div className="notice">
             <strong>没有可用角色。</strong>
-            <p>角色尚未配置、被归档或缺少运行时配置。角色配置页将在后续版本开放。</p>
+            <p>角色尚未配置、被归档或缺少运行时配置。可先到“智能体”目录补齐运行配置。</p>
+          </div>
+        ) : null}
+
+        {blockedRole ? (
+          <div className="notice notice-warn" role="status">
+            <strong>「{blockedRole.name || blockedRole.roleId}」暂时不能开始聊天。</strong>
+            <p>
+              {blockedRole.archived
+                ? '该角色已归档。'
+                : `配置不完整：${blockedRole.missing.map(missingLabel).join('、') || '未提供原因'}。请先在角色设置中补齐并保存。`}
+            </p>
           </div>
         ) : null}
 

@@ -1,0 +1,261 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Archive,
+  ArrowLeft,
+  Bot,
+  MessageSquare,
+  RefreshCw,
+  SlidersHorizontal
+} from 'lucide-react';
+
+import type {
+  ChatSummary,
+  CredentialSummary,
+  ResourceSummary,
+  RoleSummary,
+  RuntimeConfigSummary,
+  RuntimeInstallation
+} from '../chat/types.js';
+import { chatApi } from '../../shared/api/client.js';
+import { ErrorNotice, LoadingState, StatusBadge } from '../config/layout.js';
+import { RoleOverview } from './RoleOverview.js';
+import { RoleWork } from './RoleWork.js';
+import { RoleCapabilities } from './RoleCapabilities.js';
+import { RoleSettings } from './RoleSettings.js';
+
+type RoleView = 'overview' | 'work' | 'capabilities' | 'settings';
+const VIEWS: readonly { readonly key: RoleView; readonly label: string }[] = [
+  { key: 'overview', label: '概览' },
+  { key: 'work', label: '工作' },
+  { key: 'capabilities', label: '能力' },
+  { key: 'settings', label: '设置' }
+];
+
+function readView(): RoleView {
+  const raw = new URLSearchParams(window.location.search).get('view');
+  return raw === 'work' || raw === 'capabilities' || raw === 'settings' ? raw : 'overview';
+}
+
+interface RoleDetailPageProps {
+  readonly roleId: string;
+  readonly configs: readonly RuntimeConfigSummary[];
+  readonly runtimes: readonly RuntimeInstallation[];
+  readonly credentials: readonly CredentialSummary[];
+  readonly resources: readonly ResourceSummary[];
+  readonly resourcesError: string | null;
+  readonly onReloadResources?: () => void;
+  readonly chats: readonly ChatSummary[];
+  readonly onBack: () => void;
+  readonly onOpenChat: (chatId: string) => void;
+  readonly onChatWithRole: (roleId: string) => void;
+  readonly onRoleChanged: (role: RoleSummary) => void;
+  readonly onObjectTitle: (title: string) => void;
+}
+
+export function RoleDetailPage({
+  roleId,
+  configs,
+  runtimes,
+  credentials,
+  resources,
+  resourcesError,
+  onReloadResources,
+  chats,
+  onBack,
+  onOpenChat,
+  onChatWithRole,
+  onRoleChanged,
+  onObjectTitle
+}: RoleDetailPageProps) {
+  const [role, setRole] = useState<RoleSummary | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [view, setView] = useState<RoleView>(readView);
+  const [archiveBusy, setArchiveBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const next = await chatApi.getRole(roleId);
+      setRole(next);
+      onObjectTitle(next.name || '未命名角色');
+    } catch (loadError) {
+      setRole(null);
+      setError(loadError instanceof Error ? loadError.message : String(loadError));
+    } finally {
+      setLoading(false);
+    }
+  }, [onObjectTitle, roleId]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  useEffect(() => {
+    const onPopState = () => setView(readView());
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const selectView = (next: RoleView) => {
+    setView(next);
+    const url = new URL(window.location.href);
+    if (next === 'overview') url.searchParams.delete('view');
+    else url.searchParams.set('view', next);
+    window.history.pushState({}, '', `${url.pathname}${url.search}${url.hash}`);
+  };
+
+  const roleChats = useMemo(
+    () =>
+      chats
+        .filter((chat) => chat.roleId === roleId)
+        .slice()
+        .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)),
+    [chats, roleId]
+  );
+
+  const changed = useCallback(
+    (next: RoleSummary) => {
+      setRole(next);
+      onRoleChanged(next);
+      onObjectTitle(next.name || '未命名角色');
+    },
+    [onObjectTitle, onRoleChanged]
+  );
+
+  const archive = async () => {
+    if (!role || archiveBusy) return;
+    if (!window.confirm(`归档「${role.name || role.roleId}」？已有聊天和记录会保留，目录默认不再显示。`)) return;
+    setArchiveBusy(true);
+    setActionError(null);
+    try {
+      const next = await chatApi.archiveRole(role.roleId, role.revision);
+      changed(next);
+    } catch (archiveError) {
+      setActionError(archiveError instanceof Error ? archiveError.message : String(archiveError));
+    } finally {
+      setArchiveBusy(false);
+    }
+  };
+
+  if (loading) {
+    return (
+      <section className="config-page">
+        <LoadingState label="正在读取角色…" />
+      </section>
+    );
+  }
+
+  if (error || role === null) {
+    return (
+      <section className="config-page">
+        <button type="button" className="config-back" onClick={onBack}>
+          <ArrowLeft size={14} aria-hidden="true" />
+          返回角色目录
+        </button>
+        <ErrorNotice message={error ?? '找不到这个角色。'} onRetry={() => void load()} retryLabel="重新读取" />
+      </section>
+    );
+  }
+
+  return (
+    <section className="config-page role-detail" aria-labelledby="role-title">
+      <div className="config-breadcrumb">
+        <button type="button" className="config-link" onClick={onBack}>
+          智能体
+        </button>
+        <span aria-hidden="true">/</span>
+        <span title={role.name}>{role.name || '未命名角色'}</span>
+      </div>
+
+      <header className="config-detail-header">
+        <span className="config-detail-avatar" aria-hidden="true">
+          {role.name.trim().charAt(0) || '?'}
+        </span>
+        <div className="config-detail-identity">
+          <div className="config-detail-titleline">
+            <h1 id="role-title">{role.name || '未命名角色'}</h1>
+            <StatusBadge tone={role.archived ? 'neutral' : role.runnable ? 'complete' : 'attention'}>
+              {role.archived ? '已归档' : role.runnable ? '配置完整' : '待补配置'}
+            </StatusBadge>
+          </div>
+          <p>{role.description || '未提供角色说明'}</p>
+          <div className="config-detail-meta">
+            <span>
+              <Bot size={13} aria-hidden="true" />
+              {role.model ? `${role.model.providerId} / ${role.model.modelId}` : '模型跟随运行配置'}
+            </span>
+            <span>
+              <SlidersHorizontal size={13} aria-hidden="true" />
+              {configs.find((config) => config.runtimeConfigId === role.runtimeConfigId)?.name ||
+                '未关联运行配置'}
+            </span>
+            <span>修订 {role.revision}</span>
+            <span>更新 {new Date(role.updatedAt).toLocaleString()}</span>
+          </div>
+        </div>
+        <div className="config-detail-actions">
+          <button type="button" className="quiet-button" onClick={() => void load()} disabled={loading}>
+            <RefreshCw size={14} aria-hidden="true" />
+            刷新
+          </button>
+          <button type="button" className="primary-button" onClick={() => onChatWithRole(role.roleId)}>
+            <MessageSquare size={14} aria-hidden="true" />
+            与它聊天
+          </button>
+          {!role.archived ? (
+            <button
+              type="button"
+              className="quiet-button"
+              onClick={() => void archive()}
+              disabled={archiveBusy}
+            >
+              <Archive size={14} aria-hidden="true" />
+              {archiveBusy ? '正在归档…' : '归档'}
+            </button>
+          ) : null}
+        </div>
+      </header>
+
+      <nav className="config-subtabs" aria-label="角色视图">
+        {VIEWS.map((item) => (
+          <button
+            key={item.key}
+            type="button"
+            aria-current={view === item.key ? 'page' : undefined}
+            onClick={() => selectView(item.key)}
+          >
+            {item.label}
+          </button>
+        ))}
+      </nav>
+
+      {actionError ? <ErrorNotice message={actionError} /> : null}
+
+      {view === 'overview' ? (
+        <RoleOverview role={role} configs={configs} runtimes={runtimes} chats={roleChats} onOpenChat={onOpenChat} />
+      ) : view === 'work' ? (
+        <RoleWork role={role} chats={roleChats} onOpenChat={onOpenChat} />
+      ) : view === 'capabilities' ? (
+        <RoleCapabilities
+          role={role}
+          resources={resources}
+          resourcesError={resourcesError}
+          {...(onReloadResources === undefined ? {} : { onReloadResources })}
+          onChanged={changed}
+          onReload={() => void load()}
+        />
+      ) : (
+        <RoleSettings
+          role={role}
+          configs={configs}
+          runtimes={runtimes}
+          credentials={credentials}
+          onChanged={changed}
+        />
+      )}
+    </section>
+  );
+}

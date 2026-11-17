@@ -5,60 +5,149 @@ import { chatApi } from './shared/api/client.js';
 import { ChatList } from './features/chat/ChatList.js';
 import { ChatWorkspace } from './features/chat/ChatWorkspace.js';
 import { NewChat } from './features/chat/NewChat.js';
+import { ObjectTabs } from './app/ObjectTabs.js';
+import { Sidebar, type SidebarSection } from './app/Sidebar.js';
 import {
-  activateChat,
-  closeChat,
-  emptyTabs,
-  hydrateTabs,
-  openChat,
-  renameChat,
-  serializeTabs,
-  type ChatTabsState
-} from './app/workspaceTabsState.js';
+  activateObjectTab,
+  closeObjectTab,
+  emptyObjectTabs,
+  hydrateObjectTabs,
+  objectNeutralPath,
+  objectPath,
+  objectTabKey,
+  openObjectTab,
+  renameObjectTab,
+  serializeObjectTabs,
+  type ObjectKind,
+  type ObjectTab,
+  type ObjectTabsState
+} from './app/workspaceObjectTabs.js';
+import { clearObjectDrafts, hasAnyDrafts, hasObjectDrafts } from './app/objectDrafts.js';
 import type {
   ChatSummary,
+  CredentialSummary,
+  ResourceSummary,
   RoleSummary,
-  RuntimeConfigSummary
+  RuntimeConfigSummary,
+  RuntimeInstallation
 } from './features/chat/types.js';
-import { Sidebar } from './app/Sidebar.js';
+import { RolesPage } from './features/roles/RolesPage.js';
+import { RoleDetailPage } from './features/roles/RoleDetailPage.js';
+import { RuntimesPage } from './features/runtimes/RuntimesPage.js';
+import { RuntimeDetailPage } from './features/runtimes/RuntimeDetailPage.js';
+import { RuntimeConfigsPage } from './features/runtimes/RuntimeConfigsPage.js';
+import { RuntimeConfigDetailPage } from './features/runtimes/RuntimeConfigDetailPage.js';
+import { ConnectionsPage } from './features/connections/ConnectionsPage.js';
+import { Dialog } from './shared/ui/Dialog.js';
+import { ErrorNotice } from './features/config/layout.js';
 
-const TAB_STORAGE_KEY = 'workbench.chat-tabs.v1';
+const TAB_STORAGE_KEY = 'workbench.workspace-tabs.v2';
+const LEGACY_TAB_STORAGE_KEY = 'workbench.chat-tabs.v1';
 
-type Route = { readonly kind: 'neutral' } | { readonly kind: 'chat'; readonly chatId: string };
+type Route =
+  | { readonly kind: 'chat-list' }
+  | { readonly kind: 'chat'; readonly id: string }
+  | { readonly kind: 'roles' }
+  | { readonly kind: 'role'; readonly id: string }
+  | { readonly kind: 'runtimes' }
+  | { readonly kind: 'runtime'; readonly id: string }
+  | { readonly kind: 'runtime-configs' }
+  | { readonly kind: 'runtime-config'; readonly id: string }
+  | { readonly kind: 'connections' }
+  | { readonly kind: 'unknown'; readonly path: string };
 
-function readRoute(): Route {
-  const match = window.location.pathname.match(/^\/chats\/([^/]+)\/?$/);
-  if (match?.[1]) {
-    try {
-      return { kind: 'chat', chatId: decodeURIComponent(match[1]) };
-    } catch {
-      return { kind: 'neutral' };
-    }
+function decodeId(raw: string | undefined): string | null {
+  if (raw === undefined) return null;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
   }
-  return { kind: 'neutral' };
 }
 
+function readRoute(): Route {
+  const pathname = window.location.pathname;
+  if (pathname === '/' || pathname === '/chats' || pathname === '/chats/') {
+    return { kind: 'chat-list' };
+  }
+  const chat = pathname.match(/^\/chats\/([^/]+)\/?$/);
+  if (chat) {
+    const id = decodeId(chat[1]);
+    return id === null ? { kind: 'unknown', path: pathname } : { kind: 'chat', id };
+  }
+  if (pathname === '/roles' || pathname === '/roles/') return { kind: 'roles' };
+  const role = pathname.match(/^\/roles\/([^/]+)\/?$/);
+  if (role) {
+    const id = decodeId(role[1]);
+    return id === null ? { kind: 'unknown', path: pathname } : { kind: 'role', id };
+  }
+  if (pathname === '/runtimes' || pathname === '/runtimes/') return { kind: 'runtimes' };
+  const runtime = pathname.match(/^\/runtimes\/([^/]+)\/?$/);
+  if (runtime) {
+    const id = decodeId(runtime[1]);
+    return id === null ? { kind: 'unknown', path: pathname } : { kind: 'runtime', id };
+  }
+  if (pathname === '/runtime-configs' || pathname === '/runtime-configs/') {
+    return { kind: 'runtime-configs' };
+  }
+  const config = pathname.match(/^\/runtime-configs\/([^/]+)\/?$/);
+  if (config) {
+    const id = decodeId(config[1]);
+    return id === null ? { kind: 'unknown', path: pathname } : { kind: 'runtime-config', id };
+  }
+  if (pathname === '/connections' || pathname === '/connections/') return { kind: 'connections' };
+  return { kind: 'unknown', path: pathname };
+}
+
+function routeObject(route: Route): { readonly kind: ObjectKind; readonly id: string } | null {
+  if (route.kind === 'chat') return { kind: 'chat', id: route.id };
+  if (route.kind === 'role') return { kind: 'role', id: route.id };
+  if (route.kind === 'runtime') return { kind: 'runtime', id: route.id };
+  if (route.kind === 'runtime-config') return { kind: 'runtime-config', id: route.id };
+  return null;
+}
+
+function routeForObject(kind: ObjectKind, id: string): Route {
+  if (kind === 'chat') return { kind: 'chat', id };
+  if (kind === 'role') return { kind: 'role', id };
+  if (kind === 'runtime') return { kind: 'runtime', id };
+  return { kind: 'runtime-config', id };
+}
+
+function routeForNeutral(kind: ObjectKind): Route {
+  if (kind === 'chat') return { kind: 'chat-list' };
+  if (kind === 'role') return { kind: 'roles' };
+  if (kind === 'runtime') return { kind: 'runtimes' };
+  return { kind: 'runtime-configs' };
+}
+
+const PLACEHOLDER_TITLES: Readonly<Record<ObjectKind, string>> = {
+  chat: '聊天',
+  role: '角色',
+  runtime: '运行时',
+  'runtime-config': '运行配置'
+};
+
 function navigate(path: string): void {
-  if (window.location.pathname !== path) {
+  if (window.location.pathname !== path || window.location.search !== '') {
     window.history.pushState({}, '', path);
   }
 }
 
-function chatPath(chatId: string): string {
-  return `/chats/${encodeURIComponent(chatId)}`;
-}
-
-function loadTabs(): ChatTabsState {
+function loadTabs(): ObjectTabsState {
   try {
-    return hydrateTabs(window.sessionStorage.getItem(TAB_STORAGE_KEY));
+    return hydrateObjectTabs(
+      window.sessionStorage.getItem(TAB_STORAGE_KEY),
+      window.sessionStorage.getItem(LEGACY_TAB_STORAGE_KEY)
+    );
   } catch {
-    return emptyTabs();
+    return emptyObjectTabs();
   }
 }
 
-function saveTabs(tabs: ChatTabsState): void {
+function saveTabs(tabs: ObjectTabsState): void {
   try {
-    window.sessionStorage.setItem(TAB_STORAGE_KEY, serializeTabs(tabs));
+    window.sessionStorage.setItem(TAB_STORAGE_KEY, serializeObjectTabs(tabs));
   } catch {
     // Session storage can be unavailable in hardened browser profiles.
   }
@@ -68,13 +157,28 @@ export function App() {
   const [chats, setChats] = useState<readonly ChatSummary[]>([]);
   const [roles, setRoles] = useState<readonly RoleSummary[]>([]);
   const [configs, setConfigs] = useState<readonly RuntimeConfigSummary[]>([]);
-  const [tabs, setTabs] = useState<ChatTabsState>(loadTabs);
+  const [runtimes, setRuntimes] = useState<readonly RuntimeInstallation[]>([]);
+  const [credentials, setCredentials] = useState<readonly CredentialSummary[]>([]);
+  const [resources, setResources] = useState<readonly ResourceSummary[]>([]);
+  const [resourcesError, setResourcesError] = useState<string | null>(null);
+
+  const [tabs, setTabs] = useState<ObjectTabsState>(loadTabs);
   const [route, setRoute] = useState<Route>(readRoute);
   const [newChatOpen, setNewChatOpen] = useState(false);
+  const [newChatRoleId, setNewChatRoleId] = useState<string | undefined>(undefined);
+  const [closePrompt, setClosePrompt] = useState<ObjectTab | null>(null);
+
   const [loadingChats, setLoadingChats] = useState(true);
   const [chatError, setChatError] = useState<string | null>(null);
   const [roleError, setRoleError] = useState<string | null>(null);
   const [rolesLoaded, setRolesLoaded] = useState(false);
+  const [configsError, setConfigsError] = useState<string | null>(null);
+  const [runtimesError, setRuntimesError] = useState<string | null>(null);
+  const [credentialsError, setCredentialsError] = useState<string | null>(null);
+  const [loadingRoles, setLoadingRoles] = useState(true);
+  const [loadingConfigs, setLoadingConfigs] = useState(true);
+  const [loadingRuntimes, setLoadingRuntimes] = useState(true);
+  const [loadingCredentials, setLoadingCredentials] = useState(true);
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
@@ -90,20 +194,78 @@ export function App() {
     }
   }, []);
 
+  const refreshRoles = useCallback(async () => {
+    setLoadingRoles(true);
+    try {
+      const next = await chatApi.listRoles(true);
+      setRoles(next);
+      setRoleError(null);
+    } catch (error) {
+      setRoleError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setLoadingRoles(false);
+      setRolesLoaded(true);
+    }
+  }, []);
+
+  const refreshConfigs = useCallback(async () => {
+    setLoadingConfigs(true);
+    try {
+      const next = await chatApi.listRuntimeConfigs(true);
+      setConfigs(next);
+      setConfigsError(null);
+    } catch (error) {
+      setConfigsError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setLoadingConfigs(false);
+    }
+  }, []);
+
+  const refreshRuntimes = useCallback(async () => {
+    setLoadingRuntimes(true);
+    try {
+      const next = await chatApi.listRuntimes();
+      setRuntimes(next);
+      setRuntimesError(null);
+    } catch (error) {
+      setRuntimesError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setLoadingRuntimes(false);
+    }
+  }, []);
+
+  const refreshCredentials = useCallback(async () => {
+    setLoadingCredentials(true);
+    try {
+      const next = await chatApi.listCredentials(true);
+      setCredentials(next);
+      setCredentialsError(null);
+    } catch (error) {
+      setCredentialsError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setLoadingCredentials(false);
+    }
+  }, []);
+
+  const refreshResources = useCallback(async () => {
+    try {
+      const next = await chatApi.listResources(true);
+      setResources(next);
+      setResourcesError(null);
+    } catch (error) {
+      setResources([]);
+      setResourcesError(error instanceof Error ? error.message : String(error));
+    }
+  }, []);
+
   useEffect(() => {
     void refreshChats();
-    void chatApi
-      .listRoles()
-      .then((next) => {
-        setRoles(next);
-        setRoleError(null);
-      })
-      .catch((error: unknown) => {
-        setRoleError(error instanceof Error ? error.message : String(error));
-      })
-      .finally(() => setRolesLoaded(true));
-    void chatApi.listRuntimeConfigs().then(setConfigs).catch(() => setConfigs([]));
-  }, [refreshChats]);
+    void refreshRoles();
+    void refreshConfigs();
+    void refreshRuntimes();
+    void refreshCredentials();
+    void refreshResources();
+  }, [refreshChats, refreshConfigs, refreshCredentials, refreshResources, refreshRoles, refreshRuntimes]);
 
   useEffect(() => {
     saveTabs(tabs);
@@ -111,102 +273,219 @@ export function App() {
 
   useEffect(() => {
     const onPopState = () => {
-      const next = readRoute();
-      setRoute(next);
+      setRoute(readRoute());
       setNewChatOpen(false);
-      if (next.kind === 'chat') {
-        const chat = chats.find((item) => item.chatId === next.chatId);
-        if (chat) {
-          setTabs((current) => openChat(current, { chatId: chat.chatId, title: chat.title }));
-        }
-      } else {
-        setTabs((current) => ({ ...current, activeChatId: null }));
-      }
+      setNewChatRoleId(undefined);
+      setClosePrompt(null);
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, [chats]);
+  }, []);
 
   useEffect(() => {
-    if (route.kind === 'neutral') {
-      setTabs((current) => (current.activeChatId === null ? current : { ...current, activeChatId: null }));
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (!hasAnyDrafts()) return;
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, []);
+
+  useEffect(() => {
+    const object = routeObject(route);
+    if (object === null) {
+      setTabs((current) => (current.activeKey === null ? current : { ...current, activeKey: null }));
       return;
     }
-    const chat = chats.find((item) => item.chatId === route.chatId);
-    if (chat) {
-      setTabs((current) => {
-        const existing = current.tabs.find((tab) => tab.chatId === chat.chatId);
-        if (existing?.title === chat.title && current.activeChatId === chat.chatId) return current;
-        return openChat(current, { chatId: chat.chatId, title: chat.title });
+    const key = objectTabKey(object.kind, object.id);
+    const known = chats.find((chat) => object.kind === 'chat' && chat.chatId === object.id);
+    setTabs((current) => {
+      const existing = current.tabs.find((tab) => objectTabKey(tab.kind, tab.id) === key);
+      if (existing) return activateObjectTab(current, key);
+      return openObjectTab(current, {
+        kind: object.kind,
+        id: object.id,
+        title: known?.title ?? PLACEHOLDER_TITLES[object.kind]
       });
-    }
+    });
+  }, [chats, route]);
+
+  useEffect(() => {
+    if (route.kind !== 'chat') return;
+    const chat = chats.find((item) => item.chatId === route.id);
+    if (!chat) return;
+    setTabs((current) => renameObjectTab(current, 'chat', chat.chatId, chat.title));
   }, [chats, route]);
 
   useEffect(() => {
     if (loadingChats) return;
     setTabs((current) => {
       const known = new Set(chats.map((chat) => chat.chatId));
-      const nextTabs = current.tabs.filter((tab) => known.has(tab.chatId));
-      const activeChatId =
-        current.activeChatId !== null && known.has(current.activeChatId)
-          ? current.activeChatId
+      const nextTabs = current.tabs.filter(
+        (tab) => tab.kind !== 'chat' || known.has(tab.id)
+      );
+      if (nextTabs.length === current.tabs.length) return current;
+      const activeKey =
+        current.activeKey !== null &&
+        nextTabs.some((tab) => objectTabKey(tab.kind, tab.id) === current.activeKey)
+          ? current.activeKey
           : null;
-      if (nextTabs.length === current.tabs.length && activeChatId === current.activeChatId) {
-        return current;
-      }
-      return { tabs: nextTabs, activeChatId };
+      return { tabs: nextTabs, activeKey };
     });
   }, [chats, loadingChats]);
 
   const activeChat = useMemo(
-    () => (route.kind === 'chat' ? chats.find((chat) => chat.chatId === route.chatId) : undefined),
+    () => (route.kind === 'chat' ? chats.find((chat) => chat.chatId === route.id) : undefined),
     [chats, route]
   );
+  const activeRole = activeChat
+    ? roles.find((role) => role.roleId === activeChat.roleId)
+    : undefined;
+  const activeKey = (() => {
+    const object = routeObject(route);
+    return object === null ? null : objectTabKey(object.kind, object.id);
+  })();
 
-  const handleOpenChats = useCallback(() => {
+  const go = useCallback((path: string, next: Route) => {
+    navigate(path);
+    setRoute(next);
     setNewChatOpen(false);
-    setTabs((current) => ({ ...current, activeChatId: null }));
-    navigate('/chats');
-    setRoute({ kind: 'neutral' });
+    setNewChatRoleId(undefined);
+    setClosePrompt(null);
+    setCreateError(null);
   }, []);
 
-  const handleSelectChat = useCallback((chat: ChatSummary) => {
-    setNewChatOpen(false);
-    setTabs((current) => openChat(current, { chatId: chat.chatId, title: chat.title }));
-    navigate(chatPath(chat.chatId));
-    setRoute({ kind: 'chat', chatId: chat.chatId });
-  }, []);
+  const handleOpenChats = useCallback(() => go('/chats', { kind: 'chat-list' }), [go]);
+  const handleOpenRoles = useCallback(() => go('/roles', { kind: 'roles' }), [go]);
+  const handleOpenRuntimes = useCallback(() => go('/runtimes', { kind: 'runtimes' }), [go]);
+  const handleOpenRuntimeConfigs = useCallback(
+    () => go('/runtime-configs', { kind: 'runtime-configs' }),
+    [go]
+  );
+  const handleOpenConnections = useCallback(() => go('/connections', { kind: 'connections' }), [go]);
 
-  const handleNewChat = useCallback(() => {
-    setNewChatOpen(true);
-    setTabs((current) => ({ ...current, activeChatId: null }));
-    navigate('/chats');
-    setRoute({ kind: 'neutral' });
-  }, []);
-
-  const handleCloseTab = useCallback(
-    (chatId: string) => {
-      const next = closeChat(tabs, chatId);
-      setTabs(next);
-      if (next.activeChatId !== tabs.activeChatId) {
-        if (next.activeChatId) {
-          navigate(chatPath(next.activeChatId));
-          setRoute({ kind: 'chat', chatId: next.activeChatId });
-        } else {
-          navigate('/chats');
-          setRoute({ kind: 'neutral' });
+  const openObject = useCallback(
+    (kind: ObjectKind, id: string, title?: string) => {
+      setTabs((current) => {
+        if (title === undefined) {
+          const key = objectTabKey(kind, id);
+          if (current.tabs.some((tab) => objectTabKey(tab.kind, tab.id) === key)) {
+            return activateObjectTab(current, key);
+          }
+          return openObjectTab(current, { kind, id, title: PLACEHOLDER_TITLES[kind] });
         }
-      }
+        return openObjectTab(current, { kind, id, title });
+      });
+      go(objectPath(kind, id), routeForObject(kind, id));
     },
-    [tabs]
+    [go]
   );
 
-  const handleActivateTab = useCallback((chatId: string) => {
-    setNewChatOpen(false);
-    setTabs((current) => activateChat(current, chatId));
-    navigate(chatPath(chatId));
-    setRoute({ kind: 'chat', chatId });
+  const handleSelectChat = useCallback(
+    (chat: ChatSummary) => {
+      openObject('chat', chat.chatId, chat.title);
+    },
+    [openObject]
+  );
+
+  const handleOpenChat = useCallback(
+    (chatId: string) => {
+      const chat = chats.find((item) => item.chatId === chatId);
+      if (chat) openObject('chat', chat.chatId, chat.title);
+      else {
+        void refreshChats();
+        go(`/chats/${encodeURIComponent(chatId)}`, { kind: 'chat', id: chatId });
+      }
+    },
+    [chats, go, openObject, refreshChats]
+  );
+
+  const handleNewChat = useCallback(() => {
+    setCreateError(null);
+    go('/chats', { kind: 'chat-list' });
+    setTabs((current) => ({ ...current, activeKey: null }));
+    setNewChatRoleId(undefined);
+    setNewChatOpen(true);
+  }, [go]);
+
+  const handleChatWithRole = useCallback(
+    (roleId: string) => {
+      setCreateError(null);
+      setNewChatRoleId(roleId);
+      go('/chats', { kind: 'chat-list' });
+      setNewChatOpen(true);
+    },
+    [go]
+  );
+
+  const renameObject = useCallback((kind: ObjectKind, id: string, title: string) => {
+    setTabs((current) => renameObjectTab(current, kind, id, title));
   }, []);
+
+  const roleRouteId = route.kind === 'role' ? route.id : null;
+  const runtimeRouteId = route.kind === 'runtime' ? route.id : null;
+  const configRouteId = route.kind === 'runtime-config' ? route.id : null;
+  const renameRoleTitle = useCallback(
+    (title: string) => {
+      if (roleRouteId !== null) renameObject('role', roleRouteId, title);
+    },
+    [renameObject, roleRouteId]
+  );
+  const renameRuntimeTitle = useCallback(
+    (title: string) => {
+      if (runtimeRouteId !== null) renameObject('runtime', runtimeRouteId, title);
+    },
+    [renameObject, runtimeRouteId]
+  );
+  const renameConfigTitle = useCallback(
+    (title: string) => {
+      if (configRouteId !== null) renameObject('runtime-config', configRouteId, title);
+    },
+    [configRouteId, renameObject]
+  );
+
+  const handleCloseTabNow = useCallback(
+    (tab: ObjectTab) => {
+      const key = objectTabKey(tab.kind, tab.id);
+      const next = closeObjectTab(tabs, key);
+      setTabs(next);
+      if (activeKey !== key) return;
+      if (next.activeKey === null) {
+        go(objectNeutralPath(tab.kind), routeForNeutral(tab.kind));
+        return;
+      }
+      const neighbour = next.tabs.find(
+        (item) => objectTabKey(item.kind, item.id) === next.activeKey
+      );
+      if (neighbour) {
+        go(
+          objectPath(neighbour.kind, neighbour.id),
+          routeForObject(neighbour.kind, neighbour.id)
+        );
+      }
+    },
+    [activeKey, go, tabs]
+  );
+
+  const handleCloseTab = useCallback(
+    (tab: ObjectTab) => {
+      if (hasObjectDrafts(tab.kind, tab.id)) {
+        setClosePrompt(tab);
+        return;
+      }
+      handleCloseTabNow(tab);
+    },
+    [handleCloseTabNow]
+  );
+
+  const handleActivateTab = useCallback(
+    (tab: ObjectTab) => {
+      setTabs((current) => activateObjectTab(current, objectTabKey(tab.kind, tab.id)));
+      go(objectPath(tab.kind, tab.id), routeForObject(tab.kind, tab.id));
+    },
+    [go]
+  );
 
   const handleChatChanged = useCallback((chat: ChatSummary) => {
     setChats((current) => {
@@ -216,7 +495,7 @@ export function App() {
         : [chat, ...current];
       return [...next].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
     });
-    setTabs((current) => renameChat(current, chat.chatId, chat.title));
+    setTabs((current) => renameObjectTab(current, 'chat', chat.chatId, chat.title));
   }, []);
 
   const handleCreate = useCallback(
@@ -225,18 +504,23 @@ export function App() {
       setCreateError(null);
       try {
         const chat = await chatApi.createChat({ roleId, ...(directory ? { directory } : {}) });
-        setChats((current) => [chat, ...current.filter((item) => item.chatId !== chat.chatId)]);
+        setChats((current) => [
+          chat,
+          ...current.filter((item) => item.chatId !== chat.chatId)
+        ]);
         setNewChatOpen(false);
-        setTabs((current) => openChat(current, { chatId: chat.chatId, title: chat.title }));
-        navigate(chatPath(chat.chatId));
-        setRoute({ kind: 'chat', chatId: chat.chatId });
+        setNewChatRoleId(undefined);
+        setTabs((current) =>
+          openObjectTab(current, { kind: 'chat', id: chat.chatId, title: chat.title })
+        );
+        go(`/chats/${encodeURIComponent(chat.chatId)}`, { kind: 'chat', id: chat.chatId });
       } catch (error) {
         setCreateError(error instanceof Error ? error.message : String(error));
       } finally {
         setCreateBusy(false);
       }
     },
-    []
+    [go]
   );
 
   const handleArchive = useCallback(
@@ -245,120 +529,340 @@ export function App() {
       try {
         await chatApi.archiveChat(chat.chatId, chat.revision);
         setChats((current) => current.filter((item) => item.chatId !== chat.chatId));
-        const next = closeChat(tabs, chat.chatId);
-        setTabs(next);
-        if (route.kind === 'chat' && route.chatId === chat.chatId) {
-          if (next.activeChatId) {
-            navigate(chatPath(next.activeChatId));
-            setRoute({ kind: 'chat', chatId: next.activeChatId });
-          } else {
-            navigate('/chats');
-            setRoute({ kind: 'neutral' });
-          }
-        }
+        const tab: ObjectTab = { kind: 'chat', id: chat.chatId, title: chat.title };
+        handleCloseTabNow(tab);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         setChatError(message);
         throw error;
       }
     },
-    [route, tabs]
+    [handleCloseTabNow]
   );
 
-  const activeRole = activeChat
-    ? roles.find((role) => role.roleId === activeChat.roleId)
-    : undefined;
+  const handleRolesChanged = useCallback(() => {
+    void refreshRoles();
+    void refreshChats();
+  }, [refreshChats, refreshRoles]);
+
+  const handleRoleChanged = useCallback(
+    (role: RoleSummary) => {
+      setRoles((current) =>
+        current.some((item) => item.roleId === role.roleId)
+          ? current.map((item) => (item.roleId === role.roleId ? role : item))
+          : [role, ...current]
+      );
+      setTabs((current) => renameObjectTab(current, 'role', role.roleId, role.name || '未命名角色'));
+      void refreshChats();
+      void refreshConfigs();
+    },
+    [refreshChats, refreshConfigs]
+  );
+
+  const handleConfigsChanged = useCallback(() => {
+    void refreshConfigs();
+    void refreshCredentials();
+    void refreshRoles();
+  }, [refreshConfigs, refreshCredentials, refreshRoles]);
+
+  const handleConfigChanged = useCallback((config: RuntimeConfigSummary) => {
+    setConfigs((current) =>
+      current.some((item) => item.runtimeConfigId === config.runtimeConfigId)
+        ? current.map((item) =>
+            item.runtimeConfigId === config.runtimeConfigId ? config : item
+          )
+        : [config, ...current]
+    );
+    setTabs((current) =>
+      renameObjectTab(
+        current,
+        'runtime-config',
+        config.runtimeConfigId,
+        config.name || '未命名运行配置'
+      )
+    );
+    void refreshRoles();
+  }, [refreshRoles]);
+
+  const handleCredentialsChanged = useCallback(() => {
+    void refreshCredentials();
+    void refreshConfigs();
+    void refreshRoles();
+  }, [refreshConfigs, refreshCredentials, refreshRoles]);
+
+  const sidebarActive: SidebarSection =
+    route.kind === 'chat-list' || route.kind === 'chat'
+      ? 'chats'
+      : route.kind === 'roles' || route.kind === 'role'
+        ? 'roles'
+        : route.kind === 'runtimes' || route.kind === 'runtime'
+          ? 'runtimes'
+          : route.kind === 'runtime-configs' || route.kind === 'runtime-config'
+            ? 'runtime-configs'
+            : route.kind === 'connections'
+              ? 'connections'
+              : 'none';
+
+  const isChatSection = route.kind === 'chat-list' || route.kind === 'chat';
+
+  const chatPanel = (
+    <>
+      <ObjectTabs
+        state={tabs}
+        activeKey={activeKey}
+        onActivate={handleActivateTab}
+        onClose={handleCloseTab}
+      />
+      {newChatOpen ? (
+        <NewChat
+          roles={roles}
+          initialRoleId={newChatRoleId}
+          loading={!rolesLoaded}
+          error={roleError}
+          busy={createBusy}
+          submitError={createError}
+          onCreate={handleCreate}
+          onCancel={() => {
+            setNewChatOpen(false);
+            setNewChatRoleId(undefined);
+            go('/chats', { kind: 'chat-list' });
+          }}
+        />
+      ) : activeChat ? (
+        <ChatWorkspace
+          key={activeChat.chatId}
+          chat={activeChat}
+          role={activeRole}
+          configs={configs}
+          onChatChanged={handleChatChanged}
+          onArchive={handleArchive}
+        />
+      ) : route.kind === 'chat' && !loadingChats ? (
+        <div className="chat-neutral" role="status">
+          <strong>找不到这个聊天</strong>
+          <p>它可能已被归档，或链接中的聊天 ID 不属于当前本机工作台。</p>
+          <button type="button" className="quiet-button" onClick={handleNewChat}>
+            新建聊天
+          </button>
+        </div>
+      ) : (
+        <div className="chat-neutral" role="status">
+          <MessageSquare
+            className="chat-neutral__icon"
+            size={40}
+            strokeWidth={1.4}
+            aria-hidden="true"
+          />
+          <strong>选择一个对话，或点 + 新建</strong>
+          <p>聊天记录、执行状态和草稿都只在本机工作台中保存。</p>
+        </div>
+      )}
+    </>
+  );
+
+  const configContent = (() => {
+    switch (route.kind) {
+      case 'roles':
+        return (
+          <RolesPage
+            roles={roles}
+            configs={configs}
+            chats={chats}
+            chatsLoading={loadingChats}
+            chatsError={chatError}
+            loading={loadingRoles}
+            error={roleError}
+            onRetry={() => void refreshRoles()}
+            onOpenRole={(roleId) => openObject('role', roleId)}
+            onRolesChanged={handleRolesChanged}
+          />
+        );
+      case 'role': {
+        const roleId = route.id;
+        return (
+          <RoleDetailPage
+            roleId={roleId}
+            configs={configs}
+            runtimes={runtimes}
+            credentials={credentials}
+            resources={resources}
+            resourcesError={resourcesError}
+            onReloadResources={() => void refreshResources()}
+            chats={chats}
+            onBack={handleOpenRoles}
+            onOpenChat={handleOpenChat}
+            onChatWithRole={handleChatWithRole}
+            onRoleChanged={handleRoleChanged}
+            onObjectTitle={renameRoleTitle}
+          />
+        );
+      }
+      case 'runtimes':
+        return (
+          <RuntimesPage
+            runtimes={runtimes}
+            configs={configs}
+            loading={loadingRuntimes}
+            error={runtimesError}
+            onRetry={() => void refreshRuntimes()}
+            onOpenRuntime={(runtimeId) => openObject('runtime', runtimeId)}
+            onChanged={() => void refreshRuntimes()}
+          />
+        );
+      case 'runtime': {
+        const runtimeId = route.id;
+        return (
+          <RuntimeDetailPage
+            runtimeId={runtimeId}
+            configs={configs}
+            credentials={credentials}
+            onBack={handleOpenRuntimes}
+            onOpenRuntimeConfig={(configId) => openObject('runtime-config', configId)}
+            onObjectTitle={renameRuntimeTitle}
+          />
+        );
+      }
+      case 'runtime-configs':
+        return (
+          <RuntimeConfigsPage
+            configs={configs}
+            runtimes={runtimes}
+            credentials={credentials}
+            credentialsLoading={loadingCredentials}
+            credentialsError={credentialsError}
+            onReloadCredentials={() => void refreshCredentials()}
+            loading={loadingConfigs}
+            error={configsError}
+            onRetry={() => void refreshConfigs()}
+            onOpenConfig={(configId) => openObject('runtime-config', configId)}
+            onChanged={handleConfigsChanged}
+          />
+        );
+      case 'runtime-config': {
+        const configId = route.id;
+        return (
+          <RuntimeConfigDetailPage
+            key={configId}
+            runtimeConfigId={configId}
+            runtimes={runtimes}
+            credentials={credentials}
+            credentialsLoading={loadingCredentials}
+            credentialsError={credentialsError}
+            onReloadCredentials={() => void refreshCredentials()}
+            onBack={handleOpenRuntimeConfigs}
+            onOpenRuntime={(runtimeId) => openObject('runtime', runtimeId)}
+            onOpenConnection={handleOpenConnections}
+            onChanged={handleConfigChanged}
+            onObjectTitle={renameConfigTitle}
+          />
+        );
+      }
+      case 'connections':
+        return (
+          <ConnectionsPage
+            credentials={credentials}
+            configs={configs}
+            configsError={configsError}
+            loading={loadingCredentials}
+            error={credentialsError}
+            onRetry={() => void refreshCredentials()}
+            onChanged={handleCredentialsChanged}
+          />
+        );
+      case 'unknown':
+        return (
+          <section className="config-page">
+            <ErrorNotice
+              message={`当前路径 ${route.path} 不属于工作台页面；不会自动猜测对象。`}
+              onRetry={handleOpenChats}
+              retryLabel="返回聊天"
+            />
+          </section>
+        );
+      default:
+        return null;
+    }
+  })();
+
+  const closePromptDialog = closePrompt ? (
+    <Dialog
+      title="有未保存修改"
+      description={`「${closePrompt.title}」有内存草稿。关闭后可以在本会话内保留，或放弃。`}
+      onClose={() => setClosePrompt(null)}
+      footer={
+        <>
+          <button type="button" className="quiet-button" onClick={() => setClosePrompt(null)}>
+            取消
+          </button>
+          <button
+            type="button"
+            className="quiet-button"
+            onClick={() => {
+              setClosePrompt(null);
+              handleCloseTabNow(closePrompt);
+            }}
+          >
+            保留并关闭
+          </button>
+          <button
+            type="button"
+            className="primary-button"
+            onClick={() => {
+              clearObjectDrafts(closePrompt.kind, closePrompt.id);
+              setClosePrompt(null);
+              handleCloseTabNow(closePrompt);
+            }}
+          >
+            放弃并关闭
+          </button>
+        </>
+      }
+    >
+      <p>
+        保留会在当前页面会话中记住非秘密输入，重新打开同一对象时恢复；放弃会清除这些草稿。
+        浏览器刷新持久草稿不在 W07 范围。
+      </p>
+    </Dialog>
+  ) : null;
 
   return (
     <div className="app-shell">
-      <Sidebar onOpenChats={handleOpenChats} />
-      <div className="workspace-shell">
-        <ChatList
-          chats={chats}
-          activeChatId={route.kind === 'chat' ? route.chatId : null}
-          roles={roles}
-          loading={loadingChats}
-          error={chatError}
-          onRetry={() => void refreshChats()}
-          onSelect={handleSelectChat}
-          onNew={handleNewChat}
-        />
-        <main className="chat-panel">
-          {tabs.tabs.length > 0 ? (
-            <div className="object-tabs" role="tablist" aria-label="打开的聊天">
-              {tabs.tabs.map((tab) => (
-                <div
-                  className={`object-tab${tabs.activeChatId === tab.chatId ? ' is-active' : ''}`}
-                  key={tab.chatId}
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={tabs.activeChatId === tab.chatId}
-                    className="object-tab__label"
-                    onClick={() => handleActivateTab(tab.chatId)}
-                    title={tab.title}
-                  >
-                    {tab.title}
-                  </button>
-                  <button
-                    type="button"
-                    className="object-tab__close"
-                    aria-label={`关闭 ${tab.title}`}
-                    title={`关闭 ${tab.title}`}
-                    onClick={() => handleCloseTab(tab.chatId)}
-                  >
-                    ×
-                  </button>
-                </div>
-              ))}
-            </div>
-          ) : null}
-          {newChatOpen ? (
-            <NewChat
-              roles={roles}
-              loading={!rolesLoaded}
-              error={roleError}
-              busy={createBusy}
-              submitError={createError}
-              onCreate={handleCreate}
-              onCancel={() => {
-                setNewChatOpen(false);
-                navigate('/chats');
-                setRoute({ kind: 'neutral' });
-              }}
+      <Sidebar
+        active={sidebarActive}
+        onOpenChats={handleOpenChats}
+        onOpenRoles={handleOpenRoles}
+        onOpenRuntimes={handleOpenRuntimes}
+        onOpenRuntimeConfigs={handleOpenRuntimeConfigs}
+        onOpenConnections={handleOpenConnections}
+      />
+      {isChatSection ? (
+        <div className="workspace-shell">
+          <ChatList
+            chats={chats}
+            activeChatId={route.kind === 'chat' ? route.id : null}
+            roles={roles}
+            loading={loadingChats}
+            error={chatError}
+            onRetry={() => void refreshChats()}
+            onSelect={handleSelectChat}
+            onNew={handleNewChat}
+          />
+          <main className="chat-panel">{chatPanel}</main>
+        </div>
+      ) : (
+        <div className="workspace-shell workspace-shell--config">
+          <main className="config-main">
+            <ObjectTabs
+              state={tabs}
+              activeKey={activeKey}
+              onActivate={handleActivateTab}
+              onClose={handleCloseTab}
             />
-          ) : activeChat ? (
-            <ChatWorkspace
-              key={activeChat.chatId}
-              chat={activeChat}
-              role={activeRole}
-              configs={configs}
-              onChatChanged={handleChatChanged}
-              onArchive={handleArchive}
-            />
-          ) : route.kind === 'chat' && !loadingChats ? (
-            <div className="chat-neutral" role="status">
-              <strong>找不到这个聊天</strong>
-              <p>它可能已被归档，或链接中的聊天 ID 不属于当前本机工作台。</p>
-              <button type="button" className="quiet-button" onClick={handleNewChat}>
-                新建聊天
-              </button>
-            </div>
-          ) : (
-            <div className="chat-neutral" role="status">
-              <MessageSquare
-                className="chat-neutral__icon"
-                size={40}
-                strokeWidth={1.4}
-                aria-hidden="true"
-              />
-              <strong>选择一个对话，或点 + 新建</strong>
-              <p>聊天记录、执行状态和草稿都只在本机工作台中保存。</p>
-            </div>
-          )}
-        </main>
-      </div>
+            {configContent}
+          </main>
+        </div>
+      )}
+      {closePromptDialog}
     </div>
   );
 }

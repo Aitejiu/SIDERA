@@ -196,6 +196,20 @@ async function closeResources(
  * Build the local product server. The caller supplies the data directory; no
  * global CLI configuration is read or written.
  */
+function isWebPagePath(pathname: string): boolean {
+  return (
+    pathname === '/chats' ||
+    /^\/chats\/[^/]+$/.test(pathname) ||
+    pathname === '/roles' ||
+    /^\/roles\/[^/]+$/.test(pathname) ||
+    pathname === '/runtimes' ||
+    /^\/runtimes\/[^/]+$/.test(pathname) ||
+    pathname === '/runtime-configs' ||
+    /^\/runtime-configs\/[^/]+$/.test(pathname) ||
+    pathname === '/connections'
+  );
+}
+
 export async function createWorkbenchApp(
   options: CreateWorkbenchAppOptions
 ): Promise<WorkbenchApp> {
@@ -341,7 +355,7 @@ export async function createWorkbenchApp(
       }
       if (request.method === 'GET' && webIndexPath) {
         const pathname = new URL(request.url, 'http://localhost').pathname;
-        if (pathname === '/chats' || /^\/chats\/[^/]+$/.test(pathname)) {
+        if (isWebPagePath(pathname)) {
           reply.type('text/html; charset=utf-8');
           return readFileSync(webIndexPath);
         }

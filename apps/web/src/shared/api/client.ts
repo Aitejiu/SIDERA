@@ -3,22 +3,37 @@ import type {
   ChatRecord,
   ChatRecordsPage,
   ChatSummary,
+  CredentialSummary,
   ExecutionSnapshot,
+  ModelInspectionRequest,
   ModelSelection,
+  ResolvedExecutionAssignment,
+  ResourceSummary,
+  RoleDraft,
   RoleSummary,
+  RuntimeConfigDraft,
   RuntimeConfigSummary,
+  RuntimeInstallation,
+  RuntimeModelInspection,
   ThinkingSelection
 } from '../../features/chat/types.js';
 
 export class ApiError extends Error {
   readonly status: number;
   readonly reasonCode: string;
+  readonly details: Record<string, unknown> | undefined;
 
-  constructor(status: number, reasonCode: string, message: string) {
+  constructor(
+    status: number,
+    reasonCode: string,
+    message: string,
+    details?: Record<string, unknown>
+  ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.reasonCode = reasonCode;
+    this.details = details;
   }
 }
 
@@ -52,7 +67,11 @@ async function request<T>(
       typeof record.message === 'string' && record.message !== ''
         ? record.message
         : `请求失败（${response.status}）。`;
-    throw new ApiError(response.status, reasonCode, message);
+    const details =
+      record.details && typeof record.details === 'object' && !Array.isArray(record.details)
+        ? (record.details as Record<string, unknown>)
+        : undefined;
+    throw new ApiError(response.status, reasonCode, message, details);
   }
   if (parsed && typeof parsed === 'object' && 'data' in parsed) {
     return (parsed as { data: T }).data;
@@ -120,9 +139,92 @@ export const chatApi = {
   ) => request<ChatSummary>(`/api/chats/${chatId}/settings`, { method: 'PUT' }, input),
   reconcile: (chatId: string) =>
     request<ChatSummary>(`/api/chats/${chatId}/reconcile`, { method: 'POST' }, {}),
-  listRoles: () => request<readonly RoleSummary[]>('/api/roles'),
-  listRuntimeConfigs: () =>
-    request<readonly RuntimeConfigSummary[]>('/api/runtime-configs'),
+  listRoles: (includeArchived = false) =>
+    request<readonly RoleSummary[]>(`/api/roles${includeArchived ? '?includeArchived=1' : ''}`),
+  getRole: (roleId: string, revision?: number) =>
+    request<RoleSummary>(
+      `/api/roles/${encodeURIComponent(roleId)}${revision === undefined ? '' : `?revision=${revision}`}`
+    ),
+  createRole: (draft: RoleDraft) =>
+    request<RoleSummary>('/api/roles', { method: 'POST' }, draft),
+  updateRole: (roleId: string, expectedRevision: number, draft: RoleDraft) =>
+    request<RoleSummary>(`/api/roles/${encodeURIComponent(roleId)}`, { method: 'PATCH' }, {
+      expectedRevision,
+      ...draft
+    }),
+  archiveRole: (roleId: string, expectedRevision: number) =>
+    request<RoleSummary>(`/api/roles/${encodeURIComponent(roleId)}/archive`, { method: 'POST' }, {
+      expectedRevision
+    }),
+  resolveRole: (roleId: string, revision: number) =>
+    request<ResolvedExecutionAssignment>(`/api/roles/${encodeURIComponent(roleId)}/resolve`, {
+      method: 'POST'
+    }, { revision }),
+  listRuntimeConfigs: (includeArchived = false) =>
+    request<readonly RuntimeConfigSummary[]>(
+      `/api/runtime-configs${includeArchived ? '?includeArchived=1' : ''}`
+    ),
+  getRuntimeConfig: (runtimeConfigId: string, revision?: number) =>
+    request<RuntimeConfigSummary>(
+      `/api/runtime-configs/${encodeURIComponent(runtimeConfigId)}${revision === undefined ? '' : `?revision=${revision}`}`
+    ),
+  createRuntimeConfig: (draft: RuntimeConfigDraft) =>
+    request<RuntimeConfigSummary>('/api/runtime-configs', { method: 'POST' }, draft),
+  updateRuntimeConfig: (
+    runtimeConfigId: string,
+    expectedRevision: number,
+    draft: RuntimeConfigDraft
+  ) =>
+    request<RuntimeConfigSummary>(
+      `/api/runtime-configs/${encodeURIComponent(runtimeConfigId)}`,
+      { method: 'PATCH' },
+      { expectedRevision, ...draft }
+    ),
+  archiveRuntimeConfig: (runtimeConfigId: string, expectedRevision: number) =>
+    request<RuntimeConfigSummary>(
+      `/api/runtime-configs/${encodeURIComponent(runtimeConfigId)}/archive`,
+      { method: 'POST' },
+      { expectedRevision }
+    ),
+  listCredentials: (includeRevoked = false) =>
+    request<readonly CredentialSummary[]>(
+      `/api/credentials${includeRevoked ? '?includeRevoked=1' : ''}`
+    ),
+  createCredential: (draft: { alias: string; source?: string; secret?: string }) =>
+    request<CredentialSummary>('/api/credentials', { method: 'POST' }, draft),
+  rotateCredential: (credentialId: string, expectedVersion: number, secret: string) =>
+    request<CredentialSummary>(
+      `/api/credentials/${encodeURIComponent(credentialId)}/secret`,
+      { method: 'PUT' },
+      { expectedVersion, secret }
+    ),
+  revokeCredential: (credentialId: string, expectedVersion: number) =>
+    request<CredentialSummary>(
+      `/api/credentials/${encodeURIComponent(credentialId)}/revoke`,
+      { method: 'POST' },
+      { expectedVersion }
+    ),
+  listResources: (includeArchived = false) =>
+    request<readonly ResourceSummary[]>(
+      `/api/resources${includeArchived ? '?includeArchived=1' : ''}`
+    ),
+  listRuntimes: () => request<readonly RuntimeInstallation[]>('/api/runtimes'),
+  registerRuntime: (executablePath: string, kind?: string) =>
+    request<RuntimeInstallation>(
+      '/api/runtimes',
+      { method: 'POST' },
+      kind === undefined || kind.trim() === ''
+        ? { executablePath }
+        : { executablePath, kind: kind.trim() }
+    ),
+  getRuntime: (runtimeId: string) =>
+    request<RuntimeInstallation>(`/api/runtimes/${encodeURIComponent(runtimeId)}`),
+  inspectModel: (runtimeId: string, input: ModelInspectionRequest) =>
+    request<RuntimeModelInspection>(
+      `/api/runtimes/${encodeURIComponent(runtimeId)}/model-inspection`,
+      { method: 'POST' },
+      input
+    ),
   replyApproval: (
     executionId: string,
     requestId: string,

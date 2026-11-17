@@ -1,0 +1,107 @@
+// @vitest-environment jsdom
+import '@testing-library/jest-dom/vitest';
+
+import { cleanup, render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import type { CredentialSummary, RuntimeConfigSummary } from '../src/features/chat/types.js';
+
+const api = vi.hoisted(() => ({
+  rotateCredential: vi.fn(),
+  createCredential: vi.fn()
+}));
+
+vi.mock('../src/shared/api/client.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/shared/api/client.js')>();
+  return {
+    ...actual,
+    chatApi: { ...actual.chatApi, rotateCredential: api.rotateCredential, createCredential: api.createCredential }
+  };
+});
+
+const { ConnectionsPage } = await import('../src/features/connections/ConnectionsPage.js');
+
+const credential: CredentialSummary = {
+  credentialId: '44444444-4444-4444-8444-444444444444',
+  alias: 'fixture-key',
+  source: 'linux_secret_service',
+  status: 'active',
+  version: 2,
+  createdAt: '2026-11-18T00:00:00.000Z',
+  updatedAt: '2026-11-18T00:00:00.000Z'
+};
+
+const config: RuntimeConfigSummary = {
+  runtimeConfigId: '55555555-5555-4555-8555-555555555555',
+  name: '引用此凭据的配置',
+  description: '',
+  revision: 1,
+  createdAt: '2026-11-18T00:00:00.000Z',
+  updatedAt: '2026-11-18T00:00:00.000Z',
+  archived: false,
+  credentialIds: [credential.credentialId],
+  missing: [],
+  runnable: true
+};
+
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+});
+
+function renderPage() {
+  return render(
+    <ConnectionsPage
+      credentials={[credential]}
+      configs={[config]}
+      loading={false}
+      error={null}
+      onRetry={() => undefined}
+      onChanged={() => undefined}
+    />
+  );
+}
+
+describe('connections secret lifecycle', () => {
+  it('shows only metadata, real usage, and the unsupported Native import explanation', () => {
+    renderPage();
+    expect(screen.getByText('fixture-key')).toBeVisible();
+    expect(screen.getByText('Linux Secret Service')).toBeVisible();
+    expect(screen.getByText('1 个运行配置')).toBeVisible();
+    expect(screen.getByText(/当前 Runtime 2.2.7 只提供 integration 级/)).toBeVisible();
+    expect(screen.getByText('当前版本不支持选中账号导入')).toBeVisible();
+    expect(screen.queryByRole('button', { name: /Native.*导入/ })).not.toBeInTheDocument();
+    expect(screen.queryByDisplayValue(/secret/i)).not.toBeInTheDocument();
+  });
+
+  it('clears the secret after an unknown rotate result and does not retry or guess another reference', async () => {
+    const user = userEvent.setup();
+    api.rotateCredential.mockRejectedValue(new Error('连接在写入后中断'));
+    renderPage();
+    await user.click(screen.getByRole('button', { name: '轮换' }));
+    const secret = screen.getByLabelText(/^新 Secret/);
+    await user.type(secret, 'synthetic-secret-value');
+    await user.click(screen.getByRole('button', { name: '轮换到 V3' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('写入结果未知');
+    expect(screen.getByLabelText(/^新 Secret/)).toHaveValue('');
+    expect(api.rotateCredential).toHaveBeenCalledTimes(1);
+    expect(api.rotateCredential).toHaveBeenCalledWith(credential.credentialId, 2, 'synthetic-secret-value');
+    expect(screen.getAllByText(/fixture-key/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(credential.credentialId).length).toBeGreaterThan(0);
+  });
+
+  it('keeps the alias but clears the secret after a failed create', async () => {
+    const user = userEvent.setup();
+    api.createCredential.mockRejectedValue(new Error('密钥存储不可用'));
+    renderPage();
+    await user.click(screen.getByRole('button', { name: '新建凭据' }));
+    await user.type(screen.getByLabelText(/^Alias/), 'manual-key');
+    await user.type(screen.getByLabelText(/^Secret/), 'synthetic-secret-value');
+    await user.click(screen.getByRole('button', { name: '保存凭据' }));
+    const alerts = await screen.findAllByRole('alert');
+    expect(alerts.some((alert) => alert.textContent?.includes('Secret 已清空'))).toBe(true);
+    expect(screen.getByLabelText(/^Alias/)).toHaveValue('manual-key');
+    expect(screen.getByLabelText(/^Secret/)).toHaveValue('');
+  });
+});

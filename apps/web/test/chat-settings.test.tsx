@@ -18,10 +18,13 @@ const role: RoleSummary = {
   description: '测试',
   instructions: '',
   revision: 5,
+  createdAt: '2026-11-18T00:00:00.000Z',
+  updatedAt: '2026-11-18T00:00:00.000Z',
   archived: false,
   runtimeConfigId: 'config-1',
   model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash', variant: 'max' },
   thinking: { variant: 'max' },
+  resources: [],
   missing: [],
   runnable: true
 };
@@ -31,6 +34,8 @@ const config: RuntimeConfigSummary = {
   name: '配置',
   runtimeId: 'runtime-1',
   revision: 1,
+  createdAt: '2026-11-18T00:00:00.000Z',
+  updatedAt: '2026-11-18T00:00:00.000Z',
   archived: false,
   model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash', variant: 'max' },
   thinking: { variant: 'max' },

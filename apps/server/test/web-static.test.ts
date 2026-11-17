@@ -30,34 +30,59 @@ afterEach(async () => {
   }
 });
 
-describe('W06 web static fallback', () => {
-  it('serves the built index for approved chat deep links only', async () => {
+describe('W07 web static fallback', () => {
+  it('serves the built index for approved page deep links only', async () => {
     const { dataDir, webDistDir } = setup();
     const app = await createWorkbenchApp({ dataDir, webDistDir });
     apps.push(app);
 
-    for (const url of ['/chats', '/chats/7863af96-bafc-488d-bc65-384c9a73e58e']) {
+    const approved = [
+      '/chats',
+      '/chats/7863af96-bafc-488d-bc65-384c9a73e58e',
+      '/roles',
+      '/roles/7863af96-bafc-488d-bc65-384c9a73e58e',
+      '/runtimes',
+      '/runtimes/7863af96-bafc-488d-bc65-384c9a73e58e',
+      '/runtime-configs',
+      '/runtime-configs/7863af96-bafc-488d-bc65-384c9a73e58e',
+      '/connections'
+    ];
+    for (const url of approved) {
       const response = await app.app.inject({ method: 'GET', url });
       expect(response.statusCode).toBe(200);
       expect(response.headers['content-type']).toContain('text/html');
       expect(response.body).toContain('web-shell');
     }
 
-    const apiMissing = await app.app.inject({ method: 'GET', url: '/api/not-a-route' });
-    expect(apiMissing.statusCode).toBe(404);
-    expect(apiMissing.headers['content-type']).toContain('application/json');
+    for (const url of [
+      '/roles/a/b',
+      '/runtimes/a/b',
+      '/runtime-configs/a/b',
+      '/chats/a/b',
+      '/tasks',
+      '/connections/extra',
+      '/api/not-a-route'
+    ]) {
+      const response = await app.app.inject({ method: 'GET', url });
+      expect(response.statusCode).toBe(404);
+      if (url.startsWith('/api/')) {
+        expect(response.headers['content-type']).toContain('application/json');
+      }
+    }
 
     const resourceMissing = await app.app.inject({ method: 'GET', url: '/assets/missing.js' });
     expect(resourceMissing.statusCode).toBe(404);
 
-    const nonGet = await app.app.inject({
-      method: 'POST',
-      url: '/chats',
-      headers: { 'content-type': 'application/json' },
-      payload: {}
-    });
-    expect(nonGet.statusCode).toBe(404);
-    expect(nonGet.headers['content-type']).toContain('application/json');
+    for (const url of ['/chats', '/roles', '/runtimes', '/runtime-configs', '/connections']) {
+      const nonGet = await app.app.inject({
+        method: 'POST',
+        url,
+        headers: { 'content-type': 'application/json' },
+        payload: {}
+      });
+      expect(nonGet.statusCode).toBe(404);
+      expect(nonGet.headers['content-type']).toContain('application/json');
+    }
   });
 
   it('keeps the JSON health route and the no-web fallback honest', async () => {
@@ -69,8 +94,10 @@ describe('W06 web static fallback', () => {
     expect(health.statusCode).toBe(200);
     expect(health.json().service).toBe('agent-workbench');
 
-    const chats = await app.app.inject({ method: 'GET', url: '/chats' });
-    expect(chats.statusCode).toBe(404);
-    expect(chats.json()).toEqual({ error: 'not_found' });
+    for (const url of ['/chats', '/roles', '/runtimes', '/runtime-configs', '/connections']) {
+      const page = await app.app.inject({ method: 'GET', url });
+      expect(page.statusCode).toBe(404);
+      expect(page.json()).toEqual({ error: 'not_found' });
+    }
   });
 });

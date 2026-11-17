@@ -2,16 +2,36 @@ import {
   Bot,
   Boxes,
   ChevronDown,
+  KeyRound,
   MessageSquare,
   Settings,
+  SlidersHorizontal,
   Terminal
 } from 'lucide-react';
 
+export type SidebarSection = 'chats' | 'roles' | 'runtimes' | 'runtime-configs' | 'connections' | 'none';
+
 interface SidebarProps {
+  readonly active: SidebarSection;
   readonly onOpenChats: () => void;
+  readonly onOpenRoles: () => void;
+  readonly onOpenRuntimes: () => void;
+  readonly onOpenRuntimeConfigs: () => void;
+  readonly onOpenConnections: () => void;
 }
 
-export function Sidebar({ onOpenChats }: SidebarProps) {
+function rowClass(active: boolean): string {
+  return `nav-row${active ? ' is-active' : ''}`;
+}
+
+export function Sidebar({
+  active,
+  onOpenChats,
+  onOpenRoles,
+  onOpenRuntimes,
+  onOpenRuntimeConfigs,
+  onOpenConnections
+}: SidebarProps) {
   return (
     <aside className="app-sidebar" aria-label="主导航">
       <div className="brand-block">
@@ -24,33 +44,67 @@ export function Sidebar({ onOpenChats }: SidebarProps) {
       </div>
 
       <nav className="sidebar-nav" aria-label="工作台导航">
-        <button type="button" className="nav-row is-active" onClick={onOpenChats}>
+        <button
+          type="button"
+          className={rowClass(active === 'chats')}
+          aria-current={active === 'chats' ? 'page' : undefined}
+          onClick={onOpenChats}
+        >
           <MessageSquare size={17} aria-hidden="true" />
           <span>聊天</span>
         </button>
 
         <p className="nav-group-label">AI 团队</p>
-        <button type="button" className="nav-row" disabled title="智能体配置将在 W07 开放" aria-label="智能体，尚未开放">
+        <button
+          type="button"
+          className={rowClass(active === 'roles')}
+          aria-current={active === 'roles' ? 'page' : undefined}
+          onClick={onOpenRoles}
+        >
           <Bot size={17} aria-hidden="true" />
           <span>智能体</span>
-          <span className="nav-soon">即将</span>
         </button>
-        <button type="button" className="nav-row" disabled title="Skills 管理尚未开放" aria-label="Skills，尚未开放">
+        <button type="button" className="nav-row" disabled title="Skills 管理将在 W08 开放" aria-label="Skills，尚未开放">
           <Boxes size={17} aria-hidden="true" />
           <span>Skills</span>
-          <span className="nav-soon">即将</span>
+          <span className="nav-soon">W08</span>
         </button>
-        <button type="button" className="nav-row" disabled title="运行时页面尚未开放；当前聊天已连接本机 Runtime" aria-label="运行时，尚未开放">
+        <button
+          type="button"
+          className={rowClass(active === 'runtimes')}
+          aria-current={active === 'runtimes' ? 'page' : undefined}
+          onClick={onOpenRuntimes}
+        >
           <Terminal size={17} aria-hidden="true" />
           <span>运行时</span>
-          <span className="nav-soon">即将</span>
+        </button>
+
+        <p className="nav-group-label">设置</p>
+        <button
+          type="button"
+          className={rowClass(active === 'connections')}
+          aria-current={active === 'connections' ? 'page' : undefined}
+          onClick={onOpenConnections}
+        >
+          <KeyRound size={17} aria-hidden="true" />
+          <span>连接</span>
+        </button>
+        <button
+          type="button"
+          className={rowClass(active === 'runtime-configs')}
+          aria-current={active === 'runtime-configs' ? 'page' : undefined}
+          onClick={onOpenRuntimeConfigs}
+        >
+          <SlidersHorizontal size={17} aria-hidden="true" />
+          <span>运行配置</span>
         </button>
       </nav>
 
       <div className="sidebar-footer">
-        <button type="button" className="nav-row" disabled title="设置页将在 W07 开放" aria-label="设置，尚未开放">
+        <button type="button" className="nav-row" disabled title="全局设置尚未开放" aria-label="全局设置，尚未开放">
           <Settings size={17} aria-hidden="true" />
-          <span>设置</span>
+          <span>全局设置</span>
+          <span className="nav-soon">即将</span>
         </button>
         <p className="sidebar-note">仅监听本机回环地址</p>
       </div>
