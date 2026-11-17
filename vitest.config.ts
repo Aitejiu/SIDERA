@@ -17,7 +17,8 @@ export default defineConfig({
     include: [
       'packages/**/test/**/*.test.ts',
       'apps/server/test/**/*.test.ts',
-      'apps/web/test/**/*.test.ts'
+      'apps/web/test/**/*.test.ts',
+      'apps/web/test/**/*.test.tsx'
     ],
     testTimeout: 20_000,
     hookTimeout: 20_000

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import fastifyStatic from '@fastify/static';
@@ -317,9 +317,13 @@ export async function createWorkbenchApp(
     });
 
     const webDistDir = options.webDistDir;
-    if (webDistDir && existsSync(path.join(webDistDir, 'index.html'))) {
+    const webIndexPath =
+      webDistDir && existsSync(path.join(webDistDir, 'index.html'))
+        ? path.join(webDistDir, 'index.html')
+        : undefined;
+    if (webIndexPath) {
       await app.register(fastifyStatic, {
-        root: webDistDir,
+        root: webDistDir!,
         prefix: '/'
       });
     } else {
@@ -334,6 +338,13 @@ export async function createWorkbenchApp(
       if (request.url.startsWith('/api/')) {
         reply.code(404);
         return { error: 'not_found', message: `No route for ${request.method} ${request.url}` };
+      }
+      if (request.method === 'GET' && webIndexPath) {
+        const pathname = new URL(request.url, 'http://localhost').pathname;
+        if (pathname === '/chats' || /^\/chats\/[^/]+$/.test(pathname)) {
+          reply.type('text/html; charset=utf-8');
+          return readFileSync(webIndexPath);
+        }
       }
       reply.code(404);
       return { error: 'not_found' };

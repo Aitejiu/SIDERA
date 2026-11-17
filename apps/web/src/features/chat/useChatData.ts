@@ -1,0 +1,229 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+
+import { chatApi, listAllInputs, listAllRecords } from '../../shared/api/client.js';
+import { mergeRecords, parseSseFrames } from './chatRecords.js';
+import type { ChatInput, ChatRecord, ChatSummary } from './types.js';
+
+export type StreamState = 'loading' | 'live' | 'reconnecting' | 'error';
+
+interface ChatData {
+  readonly chat: ChatSummary;
+  readonly inputs: readonly ChatInput[];
+  readonly records: readonly ChatRecord[];
+  readonly loading: boolean;
+  readonly error: string | null;
+  readonly streamState: StreamState;
+  refresh: () => Promise<void>;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function useChatData(
+  chatId: string,
+  initialChat: ChatSummary,
+  onChatChanged: (chat: ChatSummary) => void
+): ChatData {
+  const [chat, setChat] = useState<ChatSummary>(initialChat);
+  const [inputs, setInputs] = useState<readonly ChatInput[]>([]);
+  const [records, setRecords] = useState<readonly ChatRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [streamState, setStreamState] = useState<StreamState>('loading');
+  const cursorRef = useRef(0);
+  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const refreshInputs = useCallback(async () => {
+    const next = await listAllInputs(chatId);
+    setInputs(next);
+  }, [chatId]);
+
+  const refreshChat = useCallback(async () => {
+    const next = await chatApi.getChat(chatId);
+    setChat(next);
+    onChatChanged(next);
+  }, [chatId, onChatChanged]);
+
+  const refresh = useCallback(async () => {
+    try {
+      const [nextChat, nextInputs, nextRecords] = await Promise.all([
+        chatApi.getChat(chatId),
+        listAllInputs(chatId),
+        listAllRecords(chatId)
+      ]);
+      setChat(nextChat);
+      onChatChanged(nextChat);
+      setInputs(nextInputs);
+      setRecords(nextRecords);
+      cursorRef.current = nextRecords.at(-1)?.sequence ?? 0;
+      setError(null);
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : String(loadError));
+    }
+  }, [chatId, onChatChanged]);
+
+  const scheduleRefresh = useCallback(
+    (record: ChatRecord) => {
+      if (
+        record.kind === 'chat.renamed' ||
+        record.kind === 'queue.paused' ||
+        record.kind === 'queue.resumed' ||
+        record.kind === 'stop.result' ||
+        record.kind === 'terminal' ||
+        record.kind.startsWith('input.') ||
+        record.kind === 'approval'
+      ) {
+        if (refreshTimerRef.current !== null) clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = setTimeout(() => {
+          refreshTimerRef.current = null;
+          void refreshChat().catch(() => undefined);
+          void refreshInputs().catch(() => undefined);
+        }, 100);
+      }
+    },
+    [refreshChat, refreshInputs]
+  );
+
+  useEffect(() => {
+    setChat(initialChat);
+    setInputs([]);
+    setRecords([]);
+    setLoading(true);
+    setError(null);
+    setStreamState('loading');
+    cursorRef.current = 0;
+  }, [chatId]);
+
+  useEffect(() => {
+    if (initialChat.chatId === chatId) setChat(initialChat);
+  }, [chatId, initialChat]);
+
+  useEffect(() => {
+    let closed = false;
+    let controller: AbortController | null = null;
+
+    const append = (incoming: readonly ChatRecord[]) => {
+      if (incoming.length === 0) return;
+      const nextCursor = Math.max(cursorRef.current, ...incoming.map((record) => record.sequence));
+      cursorRef.current = nextCursor;
+      setRecords((current) => mergeRecords(current, incoming));
+      for (const record of incoming) scheduleRefresh(record);
+    };
+
+    const fill = async (after: number) => {
+      let cursor = after;
+      for (let page = 0; page < 200; page += 1) {
+        const result = await chatApi.getRecords(chatId, cursor, 200);
+        append(result.records);
+        cursor = Math.max(cursor, result.nextSequence);
+        if (!result.hasMore) return cursor;
+      }
+      throw new Error('记录补缺分页超过限制。');
+    };
+
+    const read = async (response: Response) => {
+      if (!response.body) throw new Error('SSE 没有可读流。');
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      for (;;) {
+        if (closed) {
+          await reader.cancel().catch(() => undefined);
+          return;
+        }
+        const step = await reader.read();
+        if (step.done) {
+          await reader.cancel().catch(() => undefined);
+          return;
+        }
+        buffer += decoder.decode(step.value, { stream: true });
+        const parsed = parseSseFrames(buffer);
+        buffer = parsed.rest;
+        for (const frame of parsed.frames) {
+          if (!frame.data) continue;
+          if (frame.data.sequence <= cursorRef.current) continue;
+          if (frame.data.sequence > cursorRef.current + 1) {
+            await fill(cursorRef.current);
+            if (frame.data.sequence > cursorRef.current + 1) {
+              throw new Error('SSE 记录仍有缺项。');
+            }
+            if (frame.data.sequence <= cursorRef.current) continue;
+          }
+          append([frame.data]);
+        }
+      }
+    };
+
+    const connect = async () => {
+      try {
+        const loaded = await Promise.all([
+          chatApi.getChat(chatId),
+          listAllInputs(chatId),
+          listAllRecords(chatId)
+        ]);
+        if (closed) return;
+        const [nextChat, nextInputs, nextRecords] = loaded;
+        setChat(nextChat);
+        onChatChanged(nextChat);
+        setInputs(nextInputs);
+        setRecords(nextRecords);
+        cursorRef.current = nextRecords.at(-1)?.sequence ?? 0;
+        setLoading(false);
+        setError(null);
+        setStreamState('live');
+
+        while (!closed) {
+          controller = new AbortController();
+          try {
+            const cursor = cursorRef.current;
+            const response = await fetch(
+              `/api/chats/${chatId}/events?after=${cursor}`,
+              {
+                headers: cursor > 0 ? { 'last-event-id': String(cursor) } : undefined,
+                signal: controller.signal
+              }
+            );
+            if (!response.ok) throw new Error(`SSE 连接失败（${response.status}）。`);
+            setStreamState('live');
+            await read(response);
+            if (closed) return;
+            setStreamState('reconnecting');
+          } catch (streamError) {
+            if (closed) return;
+            if ((streamError as { name?: string }).name === 'AbortError') return;
+            setStreamState('reconnecting');
+          } finally {
+            controller = null;
+          }
+          if (closed) return;
+          await delay(800);
+          if (closed) return;
+          try {
+            await fill(cursorRef.current);
+            setStreamState('live');
+          } catch {
+            setStreamState('reconnecting');
+          }
+        }
+      } catch (loadError) {
+        if (closed) return;
+        setLoading(false);
+        setStreamState('error');
+        setError(loadError instanceof Error ? loadError.message : String(loadError));
+      }
+    };
+
+    void connect();
+    return () => {
+      closed = true;
+      controller?.abort();
+      if (refreshTimerRef.current !== null) {
+        clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
+    };
+  }, [chatId, onChatChanged, scheduleRefresh]);
+
+  return { chat, inputs, records, loading, error, streamState, refresh };
+}
