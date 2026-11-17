@@ -23,6 +23,7 @@ function renderComposer(overrides: Partial<Parameters<typeof ChatComposer>[0]> =
     running: false,
     disabled: false,
     error: null,
+    blockedReason: null,
     roleName: '测试角色',
     ...overrides
   };
@@ -59,6 +60,12 @@ describe('chat composer', () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
+
+  it('blocks only sending while an unconfirmed submission is owned', () => {
+    renderComposer({ value: '待核对文本', blockedReason: '上次发送结果未确认，请先核对原提交' });
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+    expect(screen.getByText('上次发送结果未确认，请先核对原提交')).toBeVisible();
+  });
   it('disables empty sends and exposes a real stop action only while running', () => {
     const { onStop } = renderComposer({ value: '  ' });
     expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
@@ -74,6 +81,7 @@ describe('chat composer', () => {
         running
         disabled={false}
         error={null}
+        blockedReason={null}
         roleName="测试角色"
       />
     );

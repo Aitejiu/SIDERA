@@ -4,11 +4,15 @@ export interface ToolActivity {
   readonly id: string;
   readonly name: string;
   readonly status: string;
+  readonly ok: boolean | null;
 }
 
 export interface ApprovalPrompt {
   readonly requestId: string;
   readonly status: string;
+  readonly action: string | null;
+  readonly resources: readonly string[];
+  readonly message: string | null;
 }
 
 export interface AssistantTurn {
@@ -55,10 +59,14 @@ function buildAssistant(input: ChatInput, records: readonly ChatRecord[]): Assis
     .sort(byRuntimeOrder);
   if (executionRecords.length === 0) return null;
 
-  const reply = executionRecords
-    .filter((record) => record.kind === 'reply.delta')
-    .map((record) => text(recordData(record).delta))
-    .join('');
+  const replySegments: string[] = [];
+  const replyById = new Map<string, string>();
+  for (const record of executionRecords) {
+    if (record.kind !== 'reply.delta') continue;
+    const messageId = text(recordData(record).assistantMessageId) || '__reply__';
+    if (!replyById.has(messageId)) replySegments.push(messageId);
+    replyById.set(messageId, (replyById.get(messageId) ?? '') + text(recordData(record).delta));
+  }
   const reasoning = executionRecords
     .filter((record) => record.kind === 'reasoning.delta')
     .map((record) => text(recordData(record).delta))
@@ -73,25 +81,80 @@ function buildAssistant(input: ChatInput, records: readonly ChatRecord[]): Assis
           recordData(record).gap === 'stream_gap')
     );
   const finalText = finalStatus ? text(recordData(finalStatus).finalText) : '';
-  const fromStreamGap = finalText !== '' && reply === '';
+  const fromStreamGap =
+    finalStatus !== undefined &&
+    recordData(finalStatus).gap === 'stream_gap' &&
+    finalText !== '';
+  if (fromStreamGap) {
+    const finalMessageId = finalStatus ? text(recordData(finalStatus).assistantMessageId) : '';
+    if (finalMessageId !== '') {
+      if (!replyById.has(finalMessageId)) {
+        if (replySegments.length === 1 && replySegments[0] === '__reply__') {
+          replyById.set('__reply__', finalText);
+        } else {
+          replySegments.push(finalMessageId);
+          replyById.set(finalMessageId, finalText);
+        }
+      } else {
+        replyById.set(finalMessageId, finalText);
+      }
+    } else if (replySegments.length > 1) {
+      replyById.set(replySegments[replySegments.length - 1]!, finalText);
+    } else {
+      const key = replySegments[0] ?? '__reply_gap__';
+      if (replySegments.length === 0) replySegments.push(key);
+      replyById.set(key, finalText);
+    }
+  }
+  const reply = replySegments.map((key) => replyById.get(key) ?? '').join('');
 
   const tools = new Map<string, ToolActivity>();
   for (const record of executionRecords) {
     if (!record.kind.startsWith('tool.')) continue;
     const data = recordData(record);
-    const name = text(data.name) || text(data.tool) || '工具';
-    const id = text(data.callId) || text(data.id) || `${record.kind}:${record.sequence}`;
-    const status = text(data.status) || (record.kind === 'tool.result' ? 'result' : 'running');
-    tools.set(id, { id, name, status });
+    const id =
+      text(data.toolCallId) ||
+      text(data.callId) ||
+      text(data.id) ||
+      `${record.kind}:${record.sequence}`;
+    const existing = tools.get(id);
+    const name = text(data.name) || text(data.tool) || existing?.name || '工具';
+    if (record.kind === 'tool.result') {
+      const ok = data.ok === true ? true : data.ok === false ? false : null;
+      tools.set(id, {
+        id,
+        name,
+        status: ok === true ? 'ok' : ok === false ? 'failed' : 'result',
+        ok
+      });
+    } else {
+      tools.set(id, {
+        id,
+        name,
+        status: existing?.status === 'ok' || existing?.status === 'failed'
+          ? existing.status
+          : 'running',
+        ok: existing?.ok ?? null
+      });
+    }
   }
 
   const approvalRecord = [...executionRecords]
     .reverse()
     .find((record) => record.kind === 'approval' && typeof recordData(record).requestId === 'string');
   const approvalData = approvalRecord ? recordData(approvalRecord) : null;
+  const approvalResources = Array.isArray(approvalData?.resources)
+    ? approvalData.resources.filter((item): item is string => typeof item === 'string')
+    : [];
   const approval =
     approvalData && text(approvalData.status) !== 'replied' && text(approvalData.status) !== 'rejected'
-      ? { requestId: text(approvalData.requestId), status: text(approvalData.status) || 'pending' }
+      ? {
+          requestId: text(approvalData.requestId),
+          status: text(approvalData.status) || 'pending',
+          action: text(approvalData.action) || null,
+          resources: approvalResources,
+          message: text(approvalData.message) || null
+        }
       : null;
 
   const terminal = [...executionRecords]
@@ -118,7 +181,7 @@ function buildAssistant(input: ChatInput, records: readonly ChatRecord[]): Assis
 
   return {
     executionId: input.executionId,
-    text: fromStreamGap ? finalText : reply || finalText,
+    text: reply || finalText,
     fromStreamGap,
     reasoning,
     tools: [...tools.values()],
@@ -145,6 +208,18 @@ export function buildChatTimeline(
   const hasUnknown = inputs.some((input) => input.status === 'unknown');
 
   return { turns, pausedReason, hasUnknown };
+}
+
+export function mergeInputs(
+  existing: readonly ChatInput[],
+  incoming: readonly ChatInput[]
+): readonly ChatInput[] {
+  const byId = new Map<string, ChatInput>();
+  for (const row of [...existing, ...incoming]) {
+    const current = byId.get(row.inputId);
+    if (current === undefined || row.revision >= current.revision) byId.set(row.inputId, row);
+  }
+  return [...byId.values()].sort((left, right) => left.queueOrder - right.queueOrder);
 }
 
 export function mergeRecords(

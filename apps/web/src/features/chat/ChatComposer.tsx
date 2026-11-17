@@ -13,6 +13,7 @@ interface ChatComposerProps {
   readonly running: boolean;
   readonly disabled: boolean;
   readonly error: string | null;
+  readonly blockedReason: string | null;
   readonly roleName: string;
 }
 
@@ -26,12 +27,14 @@ export function ChatComposer({
   running,
   disabled,
   error,
+  blockedReason,
   roleName
 }: ChatComposerProps) {
   const composingRef = useRef(false);
   const trimmed = value.trim();
   const directoryCommand = isDirectoryCommand(value);
-  const canSend = !disabled && !sending && !directoryCommand && trimmed !== '';
+  const canSend =
+    !disabled && !sending && !directoryCommand && blockedReason === null && trimmed !== '';
 
   const submit = async () => {
     if (!canSend) return;
@@ -51,6 +54,11 @@ export function ChatComposer({
       {error ? (
         <p className="composer-error" role="alert">
           {error}
+        </p>
+      ) : null}
+      {blockedReason ? (
+        <p className="composer-hint" role="status">
+          {blockedReason}
         </p>
       ) : null}
       {directoryCommand ? (
@@ -99,7 +107,11 @@ export function ChatComposer({
               type="button"
               className="composer__send"
               aria-label="发送消息"
-              title={disabled ? '聊天已归档' : directoryCommand ? '目录切换尚未开放' : '发送消息'}
+              title={
+                disabled
+                  ? '聊天已归档'
+                  : blockedReason ?? (directoryCommand ? '目录切换尚未开放' : '发送消息')
+              }
               disabled={!canSend}
               onClick={() => void submit()}
             >

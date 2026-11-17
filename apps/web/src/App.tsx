@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { MessageSquare } from 'lucide-react';
 
 import { chatApi } from './shared/api/client.js';
 import { ChatList } from './features/chat/ChatList.js';
@@ -73,6 +74,7 @@ export function App() {
   const [loadingChats, setLoadingChats] = useState(true);
   const [chatError, setChatError] = useState<string | null>(null);
   const [roleError, setRoleError] = useState<string | null>(null);
+  const [rolesLoaded, setRolesLoaded] = useState(false);
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
@@ -98,7 +100,8 @@ export function App() {
       })
       .catch((error: unknown) => {
         setRoleError(error instanceof Error ? error.message : String(error));
-      });
+      })
+      .finally(() => setRolesLoaded(true));
     void chatApi.listRuntimeConfigs().then(setConfigs).catch(() => setConfigs([]));
   }, [refreshChats]);
 
@@ -314,7 +317,7 @@ export function App() {
           {newChatOpen ? (
             <NewChat
               roles={roles}
-              loading={roles.length === 0 && roleError === null}
+              loading={!rolesLoaded}
               error={roleError}
               busy={createBusy}
               submitError={createError}
@@ -344,7 +347,12 @@ export function App() {
             </div>
           ) : (
             <div className="chat-neutral" role="status">
-              <div className="chat-neutral__icon" aria-hidden="true">◌</div>
+              <MessageSquare
+                className="chat-neutral__icon"
+                size={40}
+                strokeWidth={1.4}
+                aria-hidden="true"
+              />
               <strong>选择一个对话，或点 + 新建</strong>
               <p>聊天记录、执行状态和草稿都只在本机工作台中保存。</p>
             </div>

@@ -136,7 +136,7 @@ export const chatApi = {
 export async function listAllInputs(chatId: string): Promise<readonly ChatInput[]> {
   const all: ChatInput[] = [];
   let cursor = 0;
-  for (let page = 0; page < 100; page += 1) {
+  for (;;) {
     const rows = await chatApi.listInputs(chatId, cursor, 200);
     all.push(...rows);
     if (rows.length < 200) return all;
@@ -144,13 +144,12 @@ export async function listAllInputs(chatId: string): Promise<readonly ChatInput[
     if (!Number.isInteger(next) || next <= cursor) throw new Error('输入分页没有前进。');
     cursor = next;
   }
-  throw new Error('输入分页超过限制。');
 }
 
 export async function listAllRecords(chatId: string): Promise<readonly ChatRecord[]> {
   const all: ChatRecord[] = [];
   let cursor = 0;
-  for (let page = 0; page < 200; page += 1) {
+  for (;;) {
     const result = await chatApi.getRecords(chatId, cursor, 200);
     all.push(...result.records);
     if (!result.hasMore) return all;
@@ -159,5 +158,4 @@ export async function listAllRecords(chatId: string): Promise<readonly ChatRecor
     }
     cursor = result.nextSequence;
   }
-  throw new Error('记录分页超过限制。');
 }

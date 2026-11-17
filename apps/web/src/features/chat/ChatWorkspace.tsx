@@ -20,11 +20,17 @@ import {
   Wrench
 } from 'lucide-react';
 
-import { chatApi } from '../../shared/api/client.js';
+import { ApiError, chatApi } from '../../shared/api/client.js';
 import { ChatComposer } from './ChatComposer.js';
 import { ChatMarkdown, ChatCopyButton } from './ChatMarkdown.js';
 import { ChatSettingsDialog } from './ChatSettingsDialog.js';
 import { draftAfterAck } from './draft.js';
+import {
+  clearPendingSubmission,
+  getPendingSubmission,
+  setPendingSubmission,
+  type PendingSubmission
+} from './pendingSubmissions.js';
 import { buildChatTimeline, type AssistantTurn, type ChatTurn } from './chatRecords.js';
 import { useChatData } from './useChatData.js';
 import type {
@@ -36,6 +42,11 @@ import type {
 } from './types.js';
 
 const drafts = new Map<string, string>();
+
+const approvalOperations = new Map<
+  string,
+  { readonly operationId: string; readonly decision: 'once' | 'always' | 'reject' }
+>();
 
 interface ChatWorkspaceProps {
   readonly chat: ChatSummary;
@@ -49,11 +60,30 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function modelLabel(chat: ChatSummary, role: RoleSummary | undefined): string {
-  const model = chat.settings.model ?? role?.model;
+function modelLabel(
+  chat: ChatSummary,
+  role: RoleSummary | undefined,
+  configs: readonly RuntimeConfigSummary[]
+): string {
+  const inherited = configs.find(
+    (item) => item.runtimeConfigId === role?.runtimeConfigId
+  );
+  const model = chat.settings.model ?? role?.model ?? inherited?.model;
   return model
     ? `${model.providerId} / ${model.modelId}${model.variant ? ` · ${model.variant}` : ''}`
     : '模型未核验';
+}
+
+function thinkingLabel(
+  chat: ChatSummary,
+  role: RoleSummary | undefined,
+  configs: readonly RuntimeConfigSummary[]
+): string {
+  const inherited = configs.find(
+    (item) => item.runtimeConfigId === role?.runtimeConfigId
+  );
+  const thinking = chat.settings.thinking ?? role?.thinking ?? inherited?.thinking;
+  return thinking?.variant ? `思考 ${thinking.variant}` : '思考未核验';
 }
 
 function statusLabel(input: ChatInput): string {
@@ -98,9 +128,18 @@ function reasonLabel(reason: string | undefined): string | null {
     feature_unavailable: '该能力尚未开放',
     target_not_started: '停止发生在模型启动前',
     input_not_admitted: '输入未获原生受理',
+    route_mismatch: '实际模型或路由与请求不一致',
+    execution_unknown: '执行结果未确认',
+    reconcile_native_unavailable: '当前无法读取原生执行',
+    reconcile_read_failed: '读取原执行失败',
+    native_input_unverified: '原生输入尚未确认',
+    approval_reply_unknown: '审批结果未确认',
+    approval_reply_conflict: '审批决定与原操作冲突',
+    revision_conflict: '聊天已变化，请重新加载后再试',
+    input_not_found: '未找到原输入',
     user_stop: '用户停止'
   };
-  return map[reason] ?? reason;
+  return map[reason] ?? '执行未完成（原因未分类）';
 }
 
 function formatTime(value: string): string {
@@ -147,6 +186,8 @@ function ExecutionFacts({ snapshot }: { readonly snapshot: ExecutionSnapshot | u
   );
 }
 
+const readingPositions = new Map<string, { top: number; stick: boolean }>();
+
 function ChatMessages({
   chatId,
   turns,
@@ -170,7 +211,8 @@ function ChatMessages({
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
-  const memoryRef = useRef(new Map<string, { top: number; stick: boolean }>());
+  const restoredRef = useRef(false);
+  const pendingRestoreRef = useRef<{ top: number; stick: boolean } | null>(null);
   const [showJump, setShowJump] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editText, setEditText] = useState('');
@@ -179,27 +221,43 @@ function ChatMessages({
   const updateJump = useCallback(() => {
     const element = scrollRef.current;
     if (!element) return;
+    if (element.scrollHeight <= element.clientHeight + 1) {
+      setShowJump(false);
+      return;
+    }
     const distance = element.scrollHeight - element.scrollTop - element.clientHeight;
     stickRef.current = distance < 48;
+    readingPositions.set(chatId, {
+      top: element.scrollTop,
+      stick: stickRef.current
+    });
     setShowJump(!stickRef.current);
-  }, []);
+  }, [chatId]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const element = scrollRef.current;
     if (!element) return;
-    const saved = memoryRef.current.get(chatId);
+    const saved = readingPositions.get(chatId);
     if (saved) {
+      pendingRestoreRef.current = saved;
       element.scrollTop = saved.top;
       stickRef.current = saved.stick;
+      restoredRef.current = false;
     } else {
+      pendingRestoreRef.current = null;
       element.scrollTop = element.scrollHeight;
       stickRef.current = true;
+      restoredRef.current = true;
     }
     updateJump();
     return () => {
-      memoryRef.current.set(chatId, {
+      // StrictMode/unmount can run before history is laid out. Never replace
+      // a real saved reading position with the empty pre-history viewport.
+      if (element.scrollHeight <= element.clientHeight + 1) return;
+      const distance = element.scrollHeight - element.scrollTop - element.clientHeight;
+      readingPositions.set(chatId, {
         top: element.scrollTop,
-        stick: stickRef.current
+        stick: distance < 48
       });
     };
   }, [chatId, updateJump]);
@@ -207,6 +265,13 @@ function ChatMessages({
   useLayoutEffect(() => {
     const element = scrollRef.current;
     if (!element) return;
+    const pending = pendingRestoreRef.current;
+    if (!restoredRef.current && turns.length > 0 && pending) {
+      element.scrollTop = pending.top;
+      stickRef.current = pending.stick;
+      restoredRef.current = true;
+      pendingRestoreRef.current = null;
+    }
     if (stickRef.current) {
       element.scrollTop = element.scrollHeight;
     }
@@ -218,6 +283,7 @@ function ChatMessages({
     if (!element) return;
     element.scrollTo({ top: element.scrollHeight, behavior: 'smooth' });
     stickRef.current = true;
+    restoredRef.current = true;
     setShowJump(false);
   };
 
@@ -365,7 +431,9 @@ function ChatMessages({
                           {assistant.tools.map((tool) => (
                             <li key={tool.id}>
                               <span>{tool.name}</span>
-                              <small>{tool.status}</small>
+                              <small>
+                                {tool.ok === true ? '成功' : tool.ok === false ? '失败' : '进行中'}
+                              </small>
                             </li>
                           ))}
                         </ul>
@@ -375,7 +443,19 @@ function ChatMessages({
                     {assistant.approval ? (
                       <div className="approval-card" role="group" aria-label="权限请求">
                         <strong>需要你的授权</strong>
-                        <p>当前执行请求权限。请选择如何处理这一条原生请求。</p>
+                        {assistant.approval.action ? (
+                          <p>动作：{assistant.approval.action}</p>
+                        ) : (
+                          <p>当前执行请求权限，但未提供可显示的动作名称。</p>
+                        )}
+                        {assistant.approval.resources.length > 0 ? (
+                          <p>范围：{assistant.approval.resources.join('、')}</p>
+                        ) : (
+                          <p>范围未提供；请谨慎选择“始终允许”。</p>
+                        )}
+                        {assistant.approval.message ? (
+                          <p>{assistant.approval.message}</p>
+                        ) : null}
                         <div className="approval-card__actions">
                           <button
                             type="button"
@@ -471,6 +551,10 @@ export function ChatWorkspace({
   const [draft, setDraft] = useState(() => drafts.get(chat.chatId) ?? '');
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [pendingSubmission, setPendingSubmissionState] = useState<PendingSubmission | null>(
+    () => getPendingSubmission(chat.chatId)
+  );
+  const [checkingPending, setCheckingPending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [stopNotice, setStopNotice] = useState<string | null>(null);
   const [resuming, setResuming] = useState(false);
@@ -484,6 +568,7 @@ export function ChatWorkspace({
   const [pendingBusy, setPendingBusy] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const menuTriggerRef = useRef<HTMLButtonElement>(null);
   const renameRef = useRef<HTMLInputElement>(null);
   const renameCancelRef = useRef(false);
 
@@ -549,7 +634,10 @@ export function ChatWorkspace({
       if (menuRef.current && !menuRef.current.contains(event.target as Node)) setMenuOpen(false);
     };
     const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key === 'Escape') setMenuOpen(false);
+      if (event.key === 'Escape' && menuOpen) {
+        setMenuOpen(false);
+        menuTriggerRef.current?.focus();
+      }
     };
     window.addEventListener('mousedown', onPointer);
     window.addEventListener('keydown', onKey);
@@ -557,10 +645,43 @@ export function ChatWorkspace({
       window.removeEventListener('mousedown', onPointer);
       window.removeEventListener('keydown', onKey);
     };
-  }, []);
+  }, [menuOpen]);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+  }, [menuOpen]);
+
+  const onMenuKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const items = [
+      ...(menuRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [])
+    ];
+    if (items.length === 0) return;
+    const current = items.indexOf(document.activeElement as HTMLElement);
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      setMenuOpen(false);
+      menuTriggerRef.current?.focus();
+    } else if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      items[(current + 1 + items.length) % items.length]?.focus();
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      items[(current - 1 + items.length) % items.length]?.focus();
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      items[0]?.focus();
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      items[items.length - 1]?.focus();
+    } else if (event.key === 'Tab') {
+      setMenuOpen(false);
+    }
+  };
 
   useEffect(() => {
     setDraft(drafts.get(chat.chatId) ?? '');
+    setPendingSubmissionState(getPendingSubmission(chat.chatId));
     setSendError(null);
     setStopNotice(null);
     setActionError(null);
@@ -573,8 +694,15 @@ export function ChatWorkspace({
   };
 
   const send = async (text: string) => {
+    if (pendingSubmission) {
+      setSendError('上次发送结果未确认，请先核对原提交，不会自动生成新的 inputId。');
+      return;
+    }
     const snapshot = text;
     const inputId = crypto.randomUUID();
+    const pending = { inputId, snapshot };
+    setPendingSubmission(chat.chatId, pending);
+    setPendingSubmissionState(pending);
     setSending(true);
     setSendError(null);
     setStopNotice(null);
@@ -586,23 +714,55 @@ export function ChatWorkspace({
         text: snapshot
       });
       if (receipt.status === 'accepted' || receipt.status === 'duplicate') {
+        clearPendingSubmission(chat.chatId);
+        setPendingSubmissionState(null);
         const nextDraft = draftAfterAck(drafts.get(chat.chatId) ?? '', snapshot);
         if (nextDraft === '') drafts.delete(chat.chatId);
         else drafts.set(chat.chatId, nextDraft);
         setDraft(nextDraft);
         await data.refresh();
       } else {
+        clearPendingSubmission(chat.chatId);
+        setPendingSubmissionState(null);
         setSendError(
           receipt.reasonCode
-            ? `消息未受理：${reasonLabel(receipt.reasonCode) ?? receipt.reasonCode}`
+            ? `消息未受理：${reasonLabel(receipt.reasonCode)}`
             : '消息未受理，输入已保留。'
         );
       }
     } catch (error) {
-      setSendError(`发送结果未确认：${errorMessage(error)}。输入已保留，请先核对原聊天。`);
+      setSendError('发送结果未确认：已保留原 input 身份和文本，请先核对原提交。');
       await data.refresh().catch(() => undefined);
     } finally {
       setSending(false);
+    }
+  };
+
+  const checkPending = async () => {
+    const pending = getPendingSubmission(chat.chatId);
+    if (!pending || checkingPending) return;
+    setCheckingPending(true);
+    setSendError(null);
+    try {
+      const input = await chatApi.getInput(chat.chatId, pending.inputId);
+      clearPendingSubmission(chat.chatId);
+      setPendingSubmissionState(null);
+      const nextDraft = draftAfterAck(drafts.get(chat.chatId) ?? '', pending.snapshot);
+      if (nextDraft === '') drafts.delete(chat.chatId);
+      else drafts.set(chat.chatId, nextDraft);
+      setDraft(nextDraft);
+      setSendError(`原提交已核对：${statusLabel(input)}。`);
+      await data.refresh();
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) {
+        clearPendingSubmission(chat.chatId);
+        setPendingSubmissionState(null);
+        setSendError('原提交未找到；已核对未受理，可重新发送当前文本。');
+      } else {
+        setSendError(`核对原提交失败：${errorMessage(error)}。未自动重发。`);
+      }
+    } finally {
+      setCheckingPending(false);
     }
   };
 
@@ -675,16 +835,28 @@ export function ChatWorkspace({
     decision: 'once' | 'always' | 'reject'
   ) => {
     if (!assistant.approval) return;
+    const key = `${assistant.executionId}:${assistant.approval.requestId}`;
+    const existing = approvalOperations.get(key);
+    if (existing && existing.decision !== decision) {
+      setActionError('该审批已有原决定和 operation；请先核对原审批，不会用新 operation 切换决定。');
+      return;
+    }
+    const operationId = existing?.operationId ?? crypto.randomUUID();
+    approvalOperations.set(key, { operationId, decision });
     setApprovalBusy(true);
     setActionError(null);
     try {
       await chatApi.replyApproval(assistant.executionId, assistant.approval.requestId, {
-        operationId: crypto.randomUUID(),
+        operationId,
         decision
       });
       await data.refresh();
     } catch (error) {
-      setActionError(`审批回复失败：${errorMessage(error)}`);
+      setActionError(
+        error instanceof ApiError && error.reasonCode === 'approval_reply_conflict'
+          ? '审批结果与原决定冲突；请核对原审批。'
+          : `审批回复失败：${errorMessage(error)}。原 operation 已保留，可核对后重试同一决定。`
+      );
     } finally {
       setApprovalBusy(false);
     }
@@ -770,7 +942,8 @@ export function ChatWorkspace({
           )}
           <p className="chat-header__meta">
             <span>{role?.name ?? '未识别角色'}</span>
-            <span>{modelLabel(data.chat, role)}</span>
+            <span>{modelLabel(data.chat, role, configs)}</span>
+            <span>{thinkingLabel(data.chat, role, configs)}</span>
             <span>{data.chat.directory ?? '未关联项目目录'}</span>
           </p>
           {renameError ? (
@@ -781,6 +954,7 @@ export function ChatWorkspace({
         </div>
         <div className="chat-header__menu" ref={menuRef}>
           <button
+            ref={menuTriggerRef}
             type="button"
             className="icon-button"
             aria-label="聊天菜单"
@@ -792,7 +966,7 @@ export function ChatWorkspace({
             <MoreHorizontal size={18} aria-hidden="true" />
           </button>
           {menuOpen ? (
-            <div className="chat-menu" role="menu">
+            <div className="chat-menu" role="menu" onKeyDown={onMenuKeyDown}>
               <button
                 type="button"
                 role="menuitem"
@@ -852,7 +1026,7 @@ export function ChatWorkspace({
           <div className="notice notice-error" role="alert">
             <AlertCircle size={15} aria-hidden="true" />
             <span>{data.error}</span>
-            <button type="button" className="quiet-button" onClick={() => void data.refresh()}>
+            <button type="button" className="quiet-button" onClick={data.retry}>
               重试
             </button>
           </div>
@@ -885,6 +1059,20 @@ export function ChatWorkspace({
               disabled={reconciling}
             >
               {reconciling ? '核对中…' : '核对原执行'}
+            </button>
+          </div>
+        ) : null}
+        {pendingSubmission ? (
+          <div className="notice notice-warn" role="status">
+            <AlertCircle size={15} aria-hidden="true" />
+            <span>上次发送结果未确认；已保留原 input 身份和文本。</span>
+            <button
+              type="button"
+              className="quiet-button"
+              onClick={() => void checkPending()}
+              disabled={checkingPending}
+            >
+              {checkingPending ? '核对中…' : '核对原提交'}
             </button>
           </div>
         ) : null}
@@ -922,6 +1110,9 @@ export function ChatWorkspace({
         running={running}
         disabled={archived}
         error={sendError}
+        blockedReason={
+          pendingSubmission ? '上次发送结果未确认，请先核对原提交' : null
+        }
         roleName={role?.name ?? '这个角色'}
       />
 
@@ -932,6 +1123,7 @@ export function ChatWorkspace({
           configs={configs}
           onClose={() => setSettingsOpen(false)}
           onSaved={onChatChanged}
+          returnFocusRef={menuTriggerRef}
         />
       ) : null}
     </section>

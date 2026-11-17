@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   buildChatTimeline,
+  mergeInputs,
   mergeRecords,
   parseSseFrames
 } from '../src/features/chat/chatRecords.js';
@@ -78,12 +79,103 @@ describe('chat timeline projection', () => {
     expect(timeline.hasUnknown).toBe(true);
   });
 
+
+  it('replaces a partial streamed body with the reconciled final text exactly once', () => {
+    const timeline = buildChatTimeline(
+      [input('partial', 1, 'exec-partial')],
+      [
+        record(1, 'reply.delta', { delta: 'Hel' }, 'exec-partial'),
+        record(2, 'status', { gap: 'stream_gap', finalText: 'Hello', reconciled: true }, 'exec-partial'),
+        record(3, 'terminal', { outcome: 'succeeded' }, 'exec-partial')
+      ]
+    );
+    expect(timeline.turns[0]?.assistant?.text).toBe('Hello');
+    expect(timeline.turns[0]?.assistant?.fromStreamGap).toBe(true);
+  });
+
+
+  it('replaces only the matching assistant segment and keeps earlier normal output', () => {
+    const timeline = buildChatTimeline(
+      [input('multiseg', 1, 'exec-multiseg')],
+      [
+        record(1, 'reply.delta', { delta: '第一段。', assistantMessageId: 'msg-1' }, 'exec-multiseg'),
+        record(2, 'reply.delta', { delta: '第二段开始', assistantMessageId: 'msg-2' }, 'exec-multiseg'),
+        record(3, 'status', {
+          gap: 'stream_gap',
+          finalText: '第二段补全。',
+          assistantMessageId: 'msg-2',
+          reconciled: true
+        }, 'exec-multiseg'),
+        record(4, 'terminal', { outcome: 'succeeded' }, 'exec-multiseg')
+      ]
+    );
+    expect(timeline.turns[0]?.assistant?.text).toBe('第一段。第二段补全。');
+    expect(timeline.turns[0]?.assistant?.fromStreamGap).toBe(true);
+  });
+  it('aggregates public toolCallId activity and retains the real terminal status', () => {
+    const timeline = buildChatTimeline(
+      [input('tools', 1, 'exec-tools')],
+      [
+        record(1, 'tool.start', { toolCallId: 'call-1', name: 'read' }, 'exec-tools'),
+        record(2, 'tool.update', { toolCallId: 'call-1', status: 'running' }, 'exec-tools'),
+        record(3, 'tool.result', { toolCallId: 'call-1', ok: false }, 'exec-tools'),
+        record(4, 'terminal', { outcome: 'failed' }, 'exec-tools')
+      ]
+    );
+    const tools = timeline.turns[0]?.assistant?.tools ?? [];
+    expect(tools).toEqual([{ id: 'call-1', name: 'read', status: 'failed', ok: false }]);
+  });
+
+  it('exposes safe approval action, resources and message while pending', () => {
+    const timeline = buildChatTimeline(
+      [input('approval', 1, 'exec-approval')],
+      [
+        record(
+          1,
+          'approval',
+          {
+            requestId: 'request-1',
+            action: 'write',
+            resources: ['src/example.ts'],
+            message: 'Allow writing this file?',
+            status: 'pending'
+          },
+          'exec-approval'
+        )
+      ]
+    );
+    expect(timeline.turns[0]?.assistant?.approval).toEqual({
+      requestId: 'request-1',
+      status: 'pending',
+      action: 'write',
+      resources: ['src/example.ts'],
+      message: 'Allow writing this file?'
+    });
+  });
   it('deduplicates and orders records by sequence', () => {
     const merged = mergeRecords(
       [record(2, 'status', { phase: 'running' })],
       [record(1, 'status', { phase: 'connected' }), record(2, 'status', { phase: 'running' }), record(2, 'status', { phase: 'running' })]
     );
     expect(merged.map((item) => item.sequence)).toEqual([1, 2]);
+  });
+
+  it('merges inputs by identity and keeps the newest revision from stale refresh snapshots', () => {
+    const current = [
+      { ...input('first', 1, 'exec-1', 'running'), revision: 4 },
+      { ...input('second', 2, 'exec-2', 'pending'), revision: 1 }
+    ];
+    const stale = [
+      { ...input('first', 1, 'exec-1', 'accepted'), revision: 2 },
+      { ...input('second', 2, 'exec-2', 'pending'), revision: 1 }
+    ];
+    const merged = mergeInputs(current, stale);
+    expect(merged.map((row) => [row.inputId, row.status, row.revision])).toEqual([
+      ['first', 'running', 4],
+      ['second', 'pending', 1]
+    ]);
+    const newer = mergeInputs(merged, [{ ...input('first', 1, 'exec-1', 'succeeded'), revision: 5 }]);
+    expect(newer[0]).toMatchObject({ inputId: 'first', status: 'succeeded', revision: 5 });
   });
 
   it('parses SSE id/data frames and leaves an incomplete tail buffered', () => {
