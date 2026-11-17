@@ -1,6 +1,6 @@
 # 产品入口 apps/server
 
-更新：2026-11-11（W01）。公共包 `@workbench/server`。
+更新：2026-11-18（W08 A1 资源包装配）。公共包 `@workbench/server`。
 
 ## 所有权
 
@@ -8,7 +8,7 @@
 
 ## 装配
 
-`createWorkbenchModules()` 创建 runtime/catalog/chat 三个公开模块。Catalog 生产默认按宿主平台选择本地凭据来源与适配器：Linux 使用显式 `linux_secret_service`/Secret Service，macOS 使用 `macos_keychain`；显式注入 `catalogSecretStore` 时保持旧 `macos_keychain` 默认，可用 `catalogLocalCredentialSource` 明确覆盖。基础 catalog 工厂本身不探测 OS 或打开后端。`createWorkbenchApp({ dataDir, webDistDir })`：
+`createWorkbenchModules()` 创建 runtime/catalog/chat 三个公开模块。Catalog 生产默认注入 `LocalOwnerResourceAuthorizer`，并把 `dataDir/catalog-resources` 作为 catalog-owned resourceRoot；未注入 root 的 headless 宿主仍可读元数据，正文操作明确 `resource_store_unavailable`。Catalog 生产默认按宿主平台选择本地凭据来源与适配器：Linux 使用显式 `linux_secret_service`/Secret Service，macOS 使用 `macos_keychain`；显式注入 `catalogSecretStore` 时保持旧 `macos_keychain` 默认，可用 `catalogLocalCredentialSource` 明确覆盖。基础 catalog 工厂本身不探测 OS 或打开后端。`createWorkbenchApp({ dataDir, webDistDir })`：
 
 1. 在独立 `workbench.service-lock.sqlite3` 上持有 SQLite EXCLUSIVE 事务作为单服务写入锁；忙即拒绝，进程退出由 SQLite/OS 释放，不做 PID 租约或陈旧文件抢占。
 2. 打开 `workbench.sqlite3`，先读取 `PRAGMA user_version` 做版本预检；较新版本直接拒绝，不改 journal 模式、schema、版本或数据。
@@ -32,7 +32,7 @@
 
 - `/api/runtime-configs`、`/api/roles`、`/api/resources` 的列表、创建、读取、修改（`expectedRevision`）和归档。
 - `/api/roles/:id/resolve` 返回有效设置、来源、scopeId、配置修订与 missing。
-- `/api/credentials` 元数据列表/创建；`PUT /api/credentials/:id/secret` 轮换；`POST /api/credentials/:id/revoke`。来源与宿主支持的本地来源不符时在元数据/后端操作前拒绝；响应和日志不含秘密原文。Linux 固定 Secret Service，不回退 keyutils/auto；真实宿主安装/解锁/持久读写在阶段 B 验证。
+- `/api/credentials` 元数据列表/创建（含 immutable `usage: model-provider|mcp`）；`PUT /api/credentials/:id/secret` 轮换；`POST /api/credentials/:id/revoke`。Runtime secret-read 目的 `mcp` 先核对捕获 roleRevision、精确 resourceRef 和定义中的 credentialId，再读 vault。来源与宿主支持的本地来源不符时在元数据/后端操作前拒绝；响应和日志不含秘密原文。Linux 固定 Secret Service，不回退 keyutils/auto；真实宿主安装/解锁/持久读写在阶段 B 验证。
 - `/api/runtimes` 显式登记/列出/读取本机 OpenCode 安装；登记只探测版本，不拉起 server。Native preparation/Session 的 headless 入口在 runtime 包；W04B 执行、operation、events、停止/审批/核对/恢复及权限路由薄映射已实现，合同见 docs/api/runtime.md。
 - `POST /api/runtimes/:runtimeId/model-inspection` 是 W07 A1 的显式 metadata 检查薄映射；body 只含 workspaceDirectory、scopeId、可选 provider/model/variant/credentialId，调用 Runtime `models.inspect`，不创建 Session/prompt，响应无 secret/原生原始字段。
 - 所有写请求要求真实的 loopback socket peer、精确 loopback Host；若带 Origin 必须是本机 loopback，且使用 `application/json`；跨站/非 JSON 写入在解析前拒绝。`X-Forwarded-For` 不参与判断；读取请求不受写入限制。

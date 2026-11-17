@@ -7,4 +7,4 @@ The workbench exposes serializable `workbench.v1` contracts. The browser is one 
 - [Chat queue and records](chat.md)
 - [Module ownership and dependency rules](../../ARCHITECTURE.md)
 
-This index describes implemented interfaces. An available configuration record or accepted execution receipt does not establish that a model call has succeeded.
+This index describes implemented interfaces. An available configuration record, a stored resource package, or an accepted execution receipt does not establish that a model call or native resource delivery has succeeded.

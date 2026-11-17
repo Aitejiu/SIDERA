@@ -17,5 +17,8 @@
   "scripts": {
     "build": "tsc -b",
     "typecheck": "tsc -b"
+  },
+  "dependencies": {
+    "yaml": "2.9.1"
   }
 }

@@ -1,0 +1,194 @@
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs';
+import path from 'node:path';
+
+import {
+  validateMcpDefinition,
+  validateSkillPackage,
+  type McpDefinitionRead,
+  type SkillPackageManifest,
+  type SkillPackageRead,
+  type ValidatedMcpDefinition,
+  type ValidatedSkillPackage
+} from '@workbench/runtime';
+
+import { CatalogModuleError } from './contracts.js';
+import type { ResourceBodyFields } from './store.js';
+
+const COMMIT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function storeError(reason: string, message: string): CatalogModuleError {
+  return new CatalogModuleError('resource_store_unavailable', message, reason);
+}
+function packageMissing(message = 'The resource package is not available.'): CatalogModuleError {
+  return new CatalogModuleError('resource_package_missing', message, 'resource_package_missing');
+}
+function packageDamaged(message = 'The resource package failed its integrity check.'): CatalogModuleError {
+  return new CatalogModuleError('resource_package_damaged', message, 'resource_package_damaged');
+}
+
+function safeChild(root: string, relative: string): string {
+  const target = path.resolve(root, relative);
+  const base = path.resolve(root);
+  if (target !== base && !target.startsWith(`${base}${path.sep}`)) {
+    throw packageDamaged('Package path escaped its owned root.');
+  }
+  return target;
+}
+
+export class ResourcePackageStore {
+  readonly #root: string;
+
+  constructor(root: string) {
+    if (typeof root !== 'string' || !path.isAbsolute(root)) {
+      throw storeError('resource_root_invalid', 'resourceRoot must be an absolute path.');
+    }
+    this.#root = path.resolve(root);
+  }
+
+  get root(): string {
+    return this.#root;
+  }
+
+  saveSkillPackage(validated: ValidatedSkillPackage): ResourceBodyFields {
+    const commitId = randomUUID();
+    const staging = path.join(this.#root, '.staging', commitId);
+    const final = path.join(this.#root, 'commits', commitId);
+    try {
+      mkdirSync(path.join(staging, 'files'), { recursive: true, mode: 0o700 });
+      for (const file of validated.files) {
+        const target = safeChild(path.join(staging, 'files'), file.path);
+        mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+        writeFileSync(target, file.bytes, { mode: 0o600 });
+      }
+      writeFileSync(
+        path.join(staging, 'manifest.json'),
+        `${JSON.stringify(validated.manifest, null, 2)}\n`,
+        { mode: 0o600 }
+      );
+      mkdirSync(path.join(this.#root, 'commits'), { recursive: true, mode: 0o700 });
+      if (existsSync(final)) throw storeError('commit_exists', 'The package commit already exists.');
+      renameSync(staging, final);
+      return {
+        bodyKind: 'skill',
+        bodyJson: JSON.stringify(validated.manifest),
+        bodyDigest: validated.manifest.packageHash,
+        commitId,
+        totalBytes: validated.manifest.totalBytes,
+        fileCount: validated.manifest.files.length
+      };
+    } catch (error) {
+      rmSync(staging, { recursive: true, force: true });
+      rmSync(final, { recursive: true, force: true });
+      if (error instanceof CatalogModuleError) throw error;
+      throw storeError('resource_package_write_failed', 'The resource package could not be written.');
+    }
+  }
+
+  saveMcpDefinition(validated: ValidatedMcpDefinition): ResourceBodyFields {
+    return {
+      bodyKind: 'mcp',
+      bodyJson: JSON.stringify(validated.definition),
+      bodyDigest: validated.digest
+    };
+  }
+
+  discard(body: ResourceBodyFields | undefined): void {
+    if (!body?.commitId || !COMMIT_ID.test(body.commitId)) return;
+    rmSync(path.join(this.#root, 'commits', body.commitId), { recursive: true, force: true });
+  }
+
+  readSkill(body: ResourceBodyFields): SkillPackageRead {
+    if (!body.commitId || !COMMIT_ID.test(body.commitId)) throw packageMissing();
+    const commit = path.join(this.#root, 'commits', body.commitId);
+    if (!existsSync(commit)) throw packageMissing();
+    let manifest: SkillPackageManifest;
+    try {
+      const raw = readFileSync(path.join(commit, 'manifest.json'), 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      if (
+        typeof parsed !== 'object' ||
+        parsed === null ||
+        !Array.isArray((parsed as { files?: unknown }).files)
+      ) {
+        throw packageDamaged();
+      }
+      manifest = parsed as SkillPackageManifest;
+    } catch (error) {
+      if (error instanceof CatalogModuleError) throw error;
+      throw packageDamaged();
+    }
+    if (manifest.format !== 'workbench-skill-v1' || manifest.root !== 'SKILL.md') {
+      throw packageDamaged();
+    }
+    const files: { path: string; encoding: 'utf8' | 'base64'; content: string }[] = [];
+    try {
+      for (const entry of manifest.files) {
+        if (
+          typeof entry.path !== 'string' ||
+          (entry.encoding !== 'utf8' && entry.encoding !== 'base64') ||
+          typeof entry.size !== 'number' ||
+          typeof entry.sha256 !== 'string'
+        ) {
+          throw packageDamaged();
+        }
+        const target = safeChild(path.join(commit, 'files'), entry.path);
+        const stat = lstatSync(target);
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== entry.size) throw packageDamaged();
+        const bytes = readFileSync(target);
+        const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+        if (digest !== entry.sha256) throw packageDamaged();
+        const content = entry.encoding === 'utf8' ? bytes.toString('utf8') : bytes.toString('base64');
+        files.push({ path: entry.path, encoding: entry.encoding, content });
+      }
+      const validated = validateSkillPackage({ format: 'workbench-skill-v1', files });
+      if (
+        validated.manifest.packageHash !== body.bodyDigest ||
+        validated.manifest.packageHash !== manifest.packageHash ||
+        validated.manifest.totalBytes !== body.totalBytes
+      ) {
+        throw packageDamaged();
+      }
+      return {
+        manifest: validated.manifest,
+        files: validated.files.map((file) => ({
+          path: file.path,
+          encoding: file.encoding,
+          content: file.content
+        }))
+      };
+    } catch (error) {
+      if (error instanceof CatalogModuleError) throw error;
+      throw packageDamaged();
+    }
+  }
+
+  readMcp(body: ResourceBodyFields): McpDefinitionRead {
+    try {
+      const parsed = JSON.parse(body.bodyJson) as unknown;
+      const validated = validateMcpDefinition(parsed);
+      if (validated.digest !== body.bodyDigest) throw packageDamaged();
+      return {
+        definition: validated.definition,
+        digest: validated.digest,
+        credentialIds: validated.credentialIds
+      };
+    } catch (error) {
+      if (error instanceof CatalogModuleError) throw error;
+      throw packageDamaged();
+    }
+  }
+
+  read(body: ResourceBodyFields): SkillPackageRead | McpDefinitionRead {
+    if (body.bodyKind === 'skill') return this.readSkill(body);
+    return this.readMcp(body);
+  }
+}

@@ -1,6 +1,6 @@
 import type { ModuleMigration } from './contracts.js';
 
-export const CATALOG_SCHEMA_VERSION = 1;
+export const CATALOG_SCHEMA_VERSION = 2;
 
 export const catalogMigrations: readonly ModuleMigration[] = [
   {
@@ -89,6 +89,21 @@ export const catalogMigrations: readonly ModuleMigration[] = [
         PRIMARY KEY (credential_id, version),
         FOREIGN KEY (credential_id) REFERENCES catalog_credentials(credential_id)
       );`
+    ]
+  },
+  {
+    id: '0002-resource-packages-and-credential-usage',
+    statements: [
+      `ALTER TABLE catalog_resources ADD COLUMN owner_kind TEXT NOT NULL DEFAULT 'shared';`,
+      `ALTER TABLE catalog_resources ADD COLUMN owner_role_id TEXT;`,
+      `ALTER TABLE catalog_resource_revisions ADD COLUMN body_kind TEXT;`,
+      `ALTER TABLE catalog_resource_revisions ADD COLUMN body_json TEXT;`,
+      `ALTER TABLE catalog_resource_revisions ADD COLUMN body_digest TEXT;`,
+      `ALTER TABLE catalog_resource_revisions ADD COLUMN commit_id TEXT;`,
+      `ALTER TABLE catalog_resource_revisions ADD COLUMN total_bytes INTEGER;`,
+      `ALTER TABLE catalog_resource_revisions ADD COLUMN file_count INTEGER;`,
+      `ALTER TABLE catalog_credentials ADD COLUMN usage TEXT NOT NULL DEFAULT 'model-provider';`,
+      `ALTER TABLE catalog_credential_revisions ADD COLUMN usage TEXT NOT NULL DEFAULT 'model-provider';`
     ]
   }
 ];

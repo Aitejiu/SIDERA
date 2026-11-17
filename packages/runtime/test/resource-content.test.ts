@@ -1,0 +1,203 @@
+import { describe, expect, it } from 'vitest';
+
+import {
+  MCP_DEFINITION_FORMAT,
+  SKILL_PACKAGE_FORMAT,
+  validateMcpDefinition,
+  validateSkillPackage
+} from '../src/resource-content.js';
+
+const SKILL = '---\nname: review-skill\ndescription: Review a synthetic release.\n---\n\nRead references/checklist.md when needed.\n';
+
+function skill(files = []) {
+  return {
+    format: SKILL_PACKAGE_FORMAT,
+    files: [{ path: 'SKILL.md', encoding: 'utf8', content: SKILL }, ...files]
+  };
+}
+
+describe('Skill package ABI', () => {
+  it('preserves text and binary files with one canonical manifest hash', () => {
+    const input = skill([
+      { path: 'references/checklist.md', encoding: 'utf8', content: 'Check tests.\n' },
+      { path: 'scripts/box.bin', encoding: 'base64', content: Buffer.from([0, 1, 2, 255]).toString('base64') }
+    ]);
+    const first = validateSkillPackage(input);
+    const second = validateSkillPackage({
+      ...input,
+      files: [...input.files].reverse()
+    });
+    expect(first.manifest).toEqual(second.manifest);
+    expect(first.manifest.root).toBe('SKILL.md');
+    expect(first.manifest.files.map((file) => file.path)).toEqual([
+      'SKILL.md',
+      'references/checklist.md',
+      'scripts/box.bin'
+    ]);
+    expect(Array.from(first.files.find((file) => file.path === 'scripts/box.bin')?.bytes ?? [])).toEqual([
+      0, 1, 2, 255
+    ]);
+    expect(first.manifest.packageHash).toMatch(/^sha256:[0-9a-f]{64}$/);
+  });
+
+  it('rejects missing root, invalid frontmatter, unsafe paths and aliases', () => {
+    expect(() => validateSkillPackage({ format: SKILL_PACKAGE_FORMAT, files: [] })).toThrow();
+    expect(() =>
+      validateSkillPackage({
+        format: SKILL_PACKAGE_FORMAT,
+        files: [{ path: 'SKILL.md', encoding: 'utf8', content: 'no frontmatter' }]
+      })
+    ).toThrow();
+    expect(() =>
+      validateSkillPackage({
+        format: SKILL_PACKAGE_FORMAT,
+        files: [{ path: '../SKILL.md', encoding: 'utf8', content: SKILL }]
+      })
+    ).toThrow();
+    expect(() =>
+      validateSkillPackage(
+        skill([{ path: 'references/checklist.md', encoding: 'utf8', content: 'x' }])
+      )
+    ).not.toThrow();
+    expect(() =>
+      validateSkillPackage(
+        skill([{ path: 'References/a.md', encoding: 'utf8', content: 'x' }])
+      )
+    ).not.toThrow();
+    expect(() =>
+      validateSkillPackage(
+        skill([
+          { path: 'Refs/a.md', encoding: 'utf8', content: 'x' },
+          { path: 'refs/b.md', encoding: 'utf8', content: 'x' }
+        ])
+      )
+    ).toThrow();
+    expect(() =>
+      validateSkillPackage({
+        format: SKILL_PACKAGE_FORMAT,
+        files: [
+          {
+            path: 'SKILL.md',
+            encoding: 'utf8',
+            content: '---\nname: review-skill\ndescription: &d test\nother: *d\n---\n'
+          }
+        ]
+      })
+    ).toThrow();
+    expect(() =>
+      validateSkillPackage({
+        format: SKILL_PACKAGE_FORMAT,
+        files: [
+          {
+            path: 'SKILL.md',
+            encoding: 'utf8',
+            content: '---\nname: review-skill\nname: duplicate\ndescription: test\n---\n'
+          }
+        ]
+      })
+    ).toThrow();
+  });
+
+  it('rejects invalid base64 and reserved content formats', () => {
+    expect(() =>
+      validateSkillPackage(
+        skill([{ path: 'scripts/a.bin', encoding: 'base64', content: '***=' }])
+      )
+    ).toThrow();
+    expect(() =>
+      validateSkillPackage({
+        format: 'native-skill-v1',
+        files: [{ path: 'SKILL.md', encoding: 'utf8', content: SKILL }]
+      })
+    ).toThrow();
+  });
+});
+
+describe('MCP definition ABI', () => {
+  it('accepts strict stdio and http unions and derives credentials', () => {
+    const stdio = validateMcpDefinition({
+      format: MCP_DEFINITION_FORMAT,
+      transport: 'stdio',
+      enabled: true,
+      command: ['/usr/bin/node', 'server.mjs'],
+      cwd: '/tmp',
+      environment: {
+        PLAIN: { kind: 'literal', value: 'value' },
+        TOKEN: { kind: 'secret', credentialId: '11111111-1111-4111-8111-111111111111' }
+      }
+    });
+    expect(stdio.definition.transport).toBe('stdio');
+    expect(stdio.credentialIds).toEqual(['11111111-1111-4111-8111-111111111111']);
+    expect(stdio.digest).toMatch(/^sha256:[0-9a-f]{64}$/);
+
+    const http = validateMcpDefinition({
+      format: MCP_DEFINITION_FORMAT,
+      transport: 'http',
+      enabled: false,
+      url: 'http://127.0.0.1:9999/mcp',
+      headers: {
+        Authorization: {
+          kind: 'secret',
+          credentialId: '22222222-2222-4222-8222-222222222222'
+        }
+      }
+    });
+    expect(http.definition.transport).toBe('http');
+    expect(http.credentialIds).toEqual(['22222222-2222-4222-8222-222222222222']);
+  });
+
+  it('rejects unknown fields, injection literals, unsafe env/url and invalid credentials', () => {
+    expect(() =>
+      validateMcpDefinition({
+        format: MCP_DEFINITION_FORMAT,
+        transport: 'stdio',
+        enabled: true,
+        command: ['/usr/bin/node'],
+        timeout: 1
+      })
+    ).toThrow();
+    expect(() =>
+      validateMcpDefinition({
+        format: MCP_DEFINITION_FORMAT,
+        transport: 'stdio',
+        enabled: true,
+        command: ['/usr/bin/node'],
+        environment: { NODE_OPTIONS: { kind: 'literal', value: '--require=x' } }
+      })
+    ).toThrow();
+    expect(() =>
+      validateMcpDefinition({
+        format: MCP_DEFINITION_FORMAT,
+        transport: 'http',
+        enabled: true,
+        url: 'http://user:pass@127.0.0.1/mcp'
+      })
+    ).toThrow();
+    expect(() =>
+      validateMcpDefinition({
+        format: MCP_DEFINITION_FORMAT,
+        transport: 'http',
+        enabled: true,
+        url: 'http://127.0.0.1/mcp',
+        headers: { Authorization: { kind: 'literal', value: '{env:PARENT}' } }
+      })
+    ).toThrow();
+    expect(() =>
+      validateMcpDefinition({
+        format: MCP_DEFINITION_FORMAT,
+        transport: 'stdio',
+        enabled: true,
+        command: ['node', 'server.mjs']
+      })
+    ).toThrow();
+    expect(() =>
+      validateMcpDefinition({
+        format: MCP_DEFINITION_FORMAT,
+        transport: 'stdio',
+        enabled: true,
+        command: ['/usr/bin/node'],
+        environment: { TOKEN: { kind: 'secret', credentialId: 'not-a-uuid' } }
+      })
+    ).toThrow();
+  });
+});

@@ -1,7 +1,12 @@
 import type {
+  McpDefinition,
+  McpDefinitionRead,
   ModelSelection,
   ResolvedExecutionSettings,
   RuntimeDescriptor,
+  SkillPackageInput,
+  SkillPackageManifest,
+  SkillPackageRead,
   ThinkingSelection,
   Uuid
 } from '@workbench/runtime';
@@ -27,6 +32,14 @@ export interface CredentialRef {
 }
 
 export type ResourceKind = 'skill' | 'mcp' | 'integration' | 'memory';
+export type CredentialUsage = 'model-provider' | 'mcp';
+
+export type ResourceOwnership =
+  | { readonly kind: 'shared' }
+  | { readonly kind: 'role'; readonly roleId: Uuid };
+
+export type ResourcePackageInput = SkillPackageInput | McpDefinition;
+export type ResourcePackageBody = SkillPackageRead | McpDefinitionRead;
 
 export interface RoleSummary {
   readonly roleId: Uuid;
@@ -88,6 +101,14 @@ export interface RuntimeConfigDraft {
   readonly nativeDefaults?: RuntimeDefaults | null;
 }
 
+export interface McpPackageSummary {
+  readonly format: 'workbench-mcp-v1';
+  readonly transport: 'stdio' | 'http';
+  readonly enabled: boolean;
+  readonly digest: string;
+  readonly credentialIds: readonly Uuid[];
+}
+
 export interface ResourceSummary {
   readonly resourceId: Uuid;
   readonly kind?: ResourceKind;
@@ -97,7 +118,9 @@ export interface ResourceSummary {
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly archived: boolean;
+  readonly ownership?: ResourceOwnership;
   readonly configuration: Readonly<Record<string, unknown>>;
+  readonly package?: SkillPackageManifest | McpPackageSummary;
   readonly missing: readonly string[];
   readonly runnable: boolean;
 }
@@ -106,6 +129,7 @@ export interface ResourceDraft {
   readonly kind?: ResourceKind;
   readonly name?: string;
   readonly description?: string;
+  readonly ownership?: ResourceOwnership;
   readonly configuration?: Readonly<Record<string, unknown>>;
 }
 
@@ -116,6 +140,7 @@ export type CredentialStatus = 'pending' | 'active' | 'revoked' | 'failed';
 export interface CredentialSummary {
   readonly credentialId: Uuid;
   readonly alias: string;
+  readonly usage?: CredentialUsage;
   readonly source: CredentialSource;
   readonly status: CredentialStatus;
   readonly version: number;
@@ -127,6 +152,7 @@ export interface CredentialSummary {
 
 export interface CredentialDraft {
   readonly alias?: string;
+  readonly usage?: CredentialUsage;
   readonly source?: CredentialSource;
   /** Accepted on create/rotate only; never stored in SQLite or returned in DTOs. */
   readonly secret?: string;
@@ -134,8 +160,29 @@ export interface CredentialDraft {
 
 export interface CredentialReadContext {
   readonly actor: 'local-owner';
-  readonly purpose: 'execution' | 'credential-check';
+  readonly purpose: 'execution' | 'credential-check' | 'mcp';
   readonly scopeId?: Uuid;
+  readonly roleRevision?: number;
+  readonly resourceRef?: ResourceRef;
+}
+
+export type ResourceAuthorizeAction = 'read' | 'manage' | 'execute';
+
+export interface ResourceAuthorizeContext {
+  readonly actor: 'local-owner';
+  readonly action: ResourceAuthorizeAction;
+  readonly resourceId: Uuid;
+  readonly revision: number;
+  readonly kind: ResourceKind;
+  readonly ownership: ResourceOwnership;
+  readonly roleId?: Uuid;
+  readonly runtimeId?: Uuid;
+  readonly scopeId?: Uuid;
+  readonly roleRevision?: number;
+}
+
+export interface ResourceAuthorizer {
+  authorize(context: ResourceAuthorizeContext): void | Promise<void>;
 }
 
 export interface SecretStore {
@@ -175,6 +222,24 @@ export interface ResolvedExecutionAssignment {
   readonly runnable: boolean;
   readonly missing: readonly string[];
 }
+
+export interface ResourceManageContext {
+  readonly actor: 'local-owner';
+  readonly action: 'manage';
+  readonly roleId?: Uuid;
+}
+
+export interface ResourceExecutionContext {
+  readonly actor: 'local-owner';
+  readonly action: 'execute';
+  readonly runtimeId: Uuid;
+  readonly scopeId: Uuid;
+  readonly roleId: Uuid;
+  readonly roleRevision: number;
+  readonly resourceRef: ResourceRef;
+}
+
+export type ResourceReadContext = ResourceManageContext | ResourceExecutionContext;
 
 export interface ResolveExecutionRequest {
   readonly roleRef: RoleRef;
@@ -234,6 +299,16 @@ export interface CatalogService {
     draft: ResourceDraft
   ): Promise<ResourceSummary>;
   archiveResource(resourceId: Uuid, expectedRevision: number): Promise<ResourceSummary>;
+  saveResourcePackage(
+    resourceId: Uuid,
+    expectedRevision: number,
+    context: ResourceManageContext,
+    data: ResourcePackageInput
+  ): Promise<ResourceSummary>;
+  readResourcePackage(
+    ref: ResourceRef,
+    context: ResourceReadContext
+  ): Promise<ResourcePackageBody>;
 
   resolveExecution(request: ResolveExecutionRequest): Promise<ResolvedExecutionAssignment>;
 
@@ -254,7 +329,13 @@ export type CatalogModuleErrorCode =
   | 'role_not_found'
   | 'runtime_config_not_found'
   | 'resource_not_found'
+  | 'resource_store_unavailable'
+  | 'resource_package_missing'
+  | 'resource_package_damaged'
+  | 'resource_ownership_denied'
+  | 'resource_body_unsupported'
   | 'credential_not_found'
+  | 'credential_usage_mismatch'
   | 'revision_conflict'
   | 'credential_source_unavailable'
   | 'credential_already_exists'

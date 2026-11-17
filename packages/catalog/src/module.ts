@@ -10,12 +10,16 @@ import {
   type ResolvedExecutionAssignment,
   type ResolveExecutionRequest,
   type ResourceDraft,
+  type ResourcePackageBody,
+  type ResourceReadContext,
+  type ResourceRef,
   type ResourceSummary,
   type RoleDraft,
   type RoleSummary,
   type RuntimeConfigDraft,
   type RuntimeConfigSummary,
   type RuntimeDescriptionProvider,
+  type ResourceAuthorizer,
   type SecretAuthorizer,
   type SecretReader,
   type SecretStore
@@ -89,6 +93,17 @@ class UnavailableCatalogService implements CatalogService {
     throw this.#unavailable();
   }
 
+  async saveResourcePackage(): Promise<ResourceSummary> {
+    throw this.#unavailable();
+  }
+
+  async readResourcePackage(
+    _ref: ResourceRef,
+    _context: ResourceReadContext
+  ): Promise<ResourcePackageBody> {
+    throw this.#unavailable();
+  }
+
   async resolveExecution(_request: ResolveExecutionRequest): Promise<ResolvedExecutionAssignment> {
     throw this.#unavailable();
   }
@@ -159,6 +174,9 @@ export interface CatalogModuleOptions {
   /** Host-selected local source; omitted keeps the legacy macos_keychain default. */
   readonly localCredentialSource?: LocalCredentialSource;
   readonly authorizer?: SecretAuthorizer;
+  readonly resourceAuthorizer?: ResourceAuthorizer;
+  /** Catalog-owned package root; omitted keeps metadata-only operation. */
+  readonly resourceRoot?: string;
   readonly runtimeDescriptions?: RuntimeDescriptionProvider;
   readonly clock?: () => string;
   readonly idFactory?: () => string;
@@ -187,6 +205,10 @@ export function createCatalogModule(options: CatalogModuleOptions = {}): Catalog
         ? {}
         : { localCredentialSource: options.localCredentialSource }),
       authorizer: options.authorizer ?? new DenyAllSecretAuthorizer(),
+      ...(options.resourceRoot === undefined ? {} : { resourceRoot: options.resourceRoot }),
+      ...(options.resourceAuthorizer === undefined
+        ? {}
+        : { resourceAuthorizer: options.resourceAuthorizer }),
       ...(options.runtimeDescriptions === undefined
         ? {}
         : { runtimeDescriptions: options.runtimeDescriptions }),

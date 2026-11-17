@@ -6,7 +6,9 @@ import type {
 import type {
   CredentialSource,
   CredentialStatus,
+  CredentialUsage,
   ResourceKind,
+  ResourceOwnership,
   ResourceRef,
   RuntimeDefaults
 } from './contracts.js';
@@ -59,16 +61,28 @@ export interface RuntimeConfigRecord extends RuntimeConfigFields {
   readonly archived: boolean;
 }
 
+export interface ResourceBodyFields {
+  readonly bodyKind: 'skill' | 'mcp';
+  readonly bodyJson: string;
+  readonly bodyDigest: string;
+  readonly commitId?: string;
+  readonly totalBytes?: number;
+  readonly fileCount?: number;
+}
+
 export interface ResourceFields {
   readonly kind?: ResourceKind;
   readonly name: string;
   readonly description: string;
+  readonly ownership?: ResourceOwnership;
   readonly configuration: Readonly<Record<string, unknown>>;
+  readonly body?: ResourceBodyFields;
 }
 
 export interface ResourceRecord extends ResourceFields {
   readonly resourceId: string;
   readonly revision: number;
+  readonly ownership: ResourceOwnership;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly archived: boolean;
@@ -76,6 +90,7 @@ export interface ResourceRecord extends ResourceFields {
 
 export interface CredentialFields {
   readonly alias: string;
+  readonly usage?: CredentialUsage;
   readonly source: CredentialSource;
   readonly status: CredentialStatus;
   readonly replacesId?: string;
@@ -84,6 +99,7 @@ export interface CredentialFields {
 
 export interface CredentialRecord extends CredentialFields {
   readonly credentialId: string;
+  readonly usage: CredentialUsage;
   readonly version: number;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -164,13 +180,45 @@ function runtimeConfigFromRow(row: JoinedRow): RuntimeConfigRecord {
 }
 
 function resourceFromRow(row: JoinedRow): ResourceRecord {
+  const ownerKind = optionalString(row.owner_kind) === 'role' ? 'role' : 'shared';
+  const ownerRoleId = optionalString(row.owner_role_id);
+  const ownership: ResourceOwnership =
+    ownerKind === 'role' && ownerRoleId !== undefined
+      ? { kind: 'role', roleId: ownerRoleId }
+      : { kind: 'shared' };
+  const bodyKind = optionalString(row.body_kind);
+  const bodyJson = optionalString(row.body_json);
+  const bodyDigest = optionalString(row.body_digest);
+  const body =
+    (bodyKind === 'skill' || bodyKind === 'mcp') && bodyJson !== undefined && bodyDigest !== undefined
+      ? {
+          bodyKind: bodyKind as 'skill' | 'mcp',
+          bodyJson,
+          bodyDigest,
+          ...(optionalString(row.commit_id) === undefined
+            ? {}
+            : { commitId: optionalString(row.commit_id) }),
+          ...(typeof row.total_bytes === 'number' || row.total_bytes === null
+            ? row.total_bytes === null
+              ? {}
+              : { totalBytes: numberValue(row.total_bytes) }
+            : {}),
+          ...(typeof row.file_count === 'number' || row.file_count === null
+            ? row.file_count === null
+              ? {}
+              : { fileCount: numberValue(row.file_count) }
+            : {})
+        }
+      : undefined;
   return {
     resourceId: String(row.resource_id),
     revision: numberValue(row.revision),
     ...(optionalString(row.kind) === undefined ? {} : { kind: row.kind as ResourceKind }),
     name: String(row.name),
     description: String(row.description),
+    ownership,
     configuration: parseJson<Record<string, unknown>>(row.configuration_json, {}),
+    ...(body === undefined ? {} : { body }),
     createdAt: String(row.head_created_at),
     updatedAt: String(row.head_updated_at),
     archived: booleanValue(row.archived)
@@ -182,6 +230,7 @@ function credentialFromRow(row: JoinedRow): CredentialRecord {
     credentialId: String(row.credential_id),
     version: numberValue(row.version),
     alias: String(row.alias),
+    usage: (optionalString(row.usage) === 'mcp' ? 'mcp' : 'model-provider') as CredentialUsage,
     source: row.source as CredentialSource,
     status: row.status as CredentialStatus,
     createdAt: String(row.created_at),
@@ -211,7 +260,8 @@ const RUNTIME_CONFIG_SELECT = `
 
 const RESOURCE_SELECT = `
   SELECT r.*, h.created_at AS head_created_at, h.updated_at AS head_updated_at,
-         h.archived AS archived, h.current_revision AS current_revision
+         h.archived AS archived, h.current_revision AS current_revision,
+         h.owner_kind AS owner_kind, h.owner_role_id AS owner_role_id
   FROM catalog_resource_revisions r
   JOIN catalog_resources h ON h.resource_id = r.resource_id
 `;
@@ -461,13 +511,20 @@ export class CatalogStore {
   createResource(resourceId: string, fields: ResourceFields): ResourceRecord {
     const now = this.#now();
     const insert = this.#db.transaction(() => {
+      const ownership = fields.ownership ?? { kind: 'shared' as const };
       this.#db
         .prepare(
           `INSERT INTO catalog_resources
-           (resource_id, current_revision, archived, created_at, updated_at)
-           VALUES (?, 1, 0, ?, ?)`
+           (resource_id, current_revision, archived, created_at, updated_at, owner_kind, owner_role_id)
+           VALUES (?, 1, 0, ?, ?, ?, ?)`
         )
-        .run(resourceId, now, now);
+        .run(
+          resourceId,
+          now,
+          now,
+          ownership.kind,
+          ownership.kind === 'role' ? ownership.roleId : null
+        );
       this.#insertResourceRevision(resourceId, 1, fields, now);
     });
     insert();
@@ -521,8 +578,9 @@ export class CatalogStore {
     this.#db
       .prepare(
         `INSERT INTO catalog_resource_revisions
-         (resource_id, revision, kind, name, description, configuration_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
+         (resource_id, revision, kind, name, description, configuration_json, created_at,
+          body_kind, body_json, body_digest, commit_id, total_bytes, file_count)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         resourceId,
@@ -531,7 +589,13 @@ export class CatalogStore {
         fields.name,
         fields.description,
         JSON.stringify(fields.configuration),
-        now
+        now,
+        fields.body?.bodyKind ?? null,
+        fields.body?.bodyJson ?? null,
+        fields.body?.bodyDigest ?? null,
+        fields.body?.commitId ?? null,
+        fields.body?.totalBytes ?? null,
+        fields.body?.fileCount ?? null
       );
   }
 
@@ -559,12 +623,13 @@ export class CatalogStore {
       this.#db
         .prepare(
           `INSERT INTO catalog_credentials
-           (credential_id, version, alias, source, status, created_at, updated_at, replaces_id, failure_code)
-           VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?)`
+           (credential_id, version, alias, usage, source, status, created_at, updated_at, replaces_id, failure_code)
+           VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           credentialId,
           fields.alias,
+          fields.usage ?? 'model-provider',
           fields.source,
           fields.status,
           now,
@@ -595,13 +660,14 @@ export class CatalogStore {
       this.#db
         .prepare(
           `UPDATE catalog_credentials
-           SET version = ?, alias = ?, source = ?, status = ?, updated_at = ?,
+           SET version = ?, alias = ?, usage = ?, source = ?, status = ?, updated_at = ?,
                replaces_id = ?, failure_code = ?
            WHERE credential_id = ?`
         )
         .run(
           next,
           fields.alias,
+          fields.usage ?? 'model-provider',
           fields.source,
           fields.status,
           now,
@@ -623,13 +689,14 @@ export class CatalogStore {
     this.#db
       .prepare(
         `INSERT INTO catalog_credential_revisions
-         (credential_id, version, alias, source, status, created_at, replaces_id, failure_code)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+         (credential_id, version, alias, usage, source, status, created_at, replaces_id, failure_code)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         credentialId,
         version,
         fields.alias,
+        fields.usage ?? 'model-provider',
         fields.source,
         fields.status,
         now,

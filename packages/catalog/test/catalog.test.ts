@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import {
   CatalogModuleError,
+  LocalOwnerResourceAuthorizer,
   LocalOwnerSecretAuthorizer,
   SqliteCatalogService,
   catalogMigrations,
@@ -78,13 +79,15 @@ function databasePort(db: Database.Database): CatalogDatabase {
 function makeService(
   db: Database.Database,
   secretStore: SecretStore = new FakeSecretStore(),
-  options: { runtimeDescriptions?: () => never[]; clock?: () => string } = {}
+  options: { runtimeDescriptions?: () => never[]; clock?: () => string; resourceRoot?: string } = {}
 ): SqliteCatalogService {
   let next = 0;
   return new SqliteCatalogService({
     database: databasePort(db),
     secretStore,
     authorizer: new LocalOwnerSecretAuthorizer(),
+    resourceAuthorizer: new LocalOwnerResourceAuthorizer(),
+    ...(options.resourceRoot === undefined ? {} : { resourceRoot: options.resourceRoot }),
     runtimeDescriptions:
       options.runtimeDescriptions ??
       (() => [
@@ -115,7 +118,7 @@ afterEach(() => {
 describe('catalog persistence and revisions', () => {
   it('creates runtime configs, resources and roles, then keeps revisions immutable', async () => {
     const db = createDatabase();
-    const service = makeService(db);
+    const service = makeService(db, new FakeSecretStore(), { resourceRoot: path.join(temporaryDirectory(), 'catalog-resources') });
 
     const config = await service.createRuntimeConfig({
       name: 'OpenCode Go',
@@ -127,14 +130,38 @@ describe('catalog persistence and revisions', () => {
 
     const skill = await service.createResource({
       kind: 'skill',
-      name: 'probe-skill',
-      configuration: { path: '/tmp/probe-skill', packageHash: 'sha256:skill' }
+      name: 'probe-skill'
     });
+    const savedSkill = await service.saveResourcePackage(
+      skill.resourceId,
+      skill.revision,
+      { actor: 'local-owner', action: 'manage' },
+      {
+        format: 'workbench-skill-v1',
+        files: [
+          {
+            path: 'SKILL.md',
+            encoding: 'utf8',
+            content: '---\nname: probe-skill\ndescription: Probe skill.\n---\n'
+          }
+        ]
+      }
+    );
     const mcp = await service.createResource({
       kind: 'mcp',
-      name: 'probe-mcp',
-      configuration: { transport: 'stdio', configurationHash: 'sha256:mcp' }
+      name: 'probe-mcp'
     });
+    const savedMcp = await service.saveResourcePackage(
+      mcp.resourceId,
+      mcp.revision,
+      { actor: 'local-owner', action: 'manage' },
+      {
+        format: 'workbench-mcp-v1',
+        transport: 'stdio',
+        enabled: true,
+        command: ['/usr/bin/true']
+      }
+    );
 
     const role = await service.createRole({
       name: 'Developer',
@@ -144,8 +171,8 @@ describe('catalog persistence and revisions', () => {
       model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash', variant: 'high' },
       thinking: { variant: 'high' },
       resources: [
-        { resourceId: skill.resourceId, revision: skill.revision },
-        { resourceId: mcp.resourceId, revision: mcp.revision }
+        { resourceId: skill.resourceId, revision: savedSkill.revision },
+        { resourceId: mcp.resourceId, revision: savedMcp.revision }
       ]
     });
     expect(role.revision).toBe(1);

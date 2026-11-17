@@ -1,6 +1,6 @@
 # Runtime 接入模块
 
-更新：2026-11-11（W01）。公共包 `@workbench/runtime`。
+更新：2026-11-18（W08 A1 共享资源 ABI）。公共包 `@workbench/runtime`。
 
 ## 所有权
 
@@ -17,14 +17,24 @@
 - `RuntimeModule.close()`：释放本模块 owned 的 native 进程；并发/重复调用共享同一结果，未配置 Native 时是无副作用 no-op。
 - `RuntimeModule.models.inspect(request)`：W07 A1 的显式 metadata inspection。它在同一 owned process manager/lease 上观察指定 Runtime 的 provider/chat model/variant snapshot，可选选定模型三态；不创建 Session、preparation 或 prompt。无 credential 时零 SecretReader；有 credential 时先授权 `model.inspect`，再以 `credential-check` 读取该 ref，秘密只进入 child env。
 - `ResolvedExecutionSettings`、`RuntimeExecutionRequest`、`ExecutionStartReceipt`、`ExecutionSnapshot`、`ExecutionEvent`、`StopReceipt` 等。
+- `resource-content` 公开纯 ABI：`validateSkillPackage`、`validateMcpDefinition`、Skill manifest/read 类型与 MCP definition/read 类型；Catalog 复用同一实现，不安装第二个 frontmatter 解析器。
+- `RuntimeResourceReader`、`RuntimeResourceReadContext`、`RuntimeResourceSelection`：宿主注入的版本化正文读取端口。本次只固定合同，不接 `native-service` 交付；生产 prepare 仍返回 `resources_unsupported`。
 
 W01 默认 gateway 明确返回 `runtime_unavailable` / `not_implemented`，不显示成功假数据；真实 OpenCode 适配在 W04 接入。`runtimeMigrations` 拥有安装、进程、preparation、Session、pending move（含内部 reservationId）、operation、execution、execution event 与 approval 表；server 只应用迁移并注入 SQLite 连接，不直接查询这些表。
 
 ## 依赖与副作用
 
-- 允许依赖：无（只使用 Node 标准库和下层的原生适配器）。
+- 允许依赖：Node 标准库、下层原生适配器、精确 `yaml: 2.9.1`（仅共享 Skill frontmatter 解析）。
 - 禁止依赖：catalog、chat、server、web。
 - 公共导入不得读取秘密、启动原生进程或访问数据库。headless 宿主测试覆盖导入和组合。
+
+## W08 A1 共享资源 ABI
+
+- `SkillPin`/`McpPin` 新增 `resourceId`、`revision`、`digest`；MCP pin 另带非秘密 `credentialIds`/`enabled`。旧 `path`/`packageHash`/`configurationHash` 只作兼容，不作为新可信身份。
+- Skill ABI 固定 `workbench-skill-v1`、根 `SKILL.md`、128 files/256KiB/2MiB/路径与 frontmatter 限额；支持 utf8 与严格 base64 辅助资产，manifest 按规范路径排序并由实际 bytes 计算 sha256/packageHash。
+- MCP ABI 固定 `workbench-mcp-v1` 严格 stdio/http union；literal/secret refs 显式，拒绝未知字段、Native `{env:...}`/`{file:...}` 插值和保留环境名。digest 由服务器对定义计算。
+- `RuntimeResourceReader` 接收 runtimeId/scopeId/roleRevision 与精确 pins；Catalog composition 可注入闭包 adapter。Runtime 不 import Catalog 表或文件布局。
+- 本次不改 `native-service`/`process`/adapter/execution/store/migrations；真实 Native 资源交付在 A2 固定。已实际观察的 stdio launcher 候选见 `docs/private/evidence/w08/stdio-launcher/`，不属于本生产入口。
 
 ## 与 SIDERA 合同的语义映射
 

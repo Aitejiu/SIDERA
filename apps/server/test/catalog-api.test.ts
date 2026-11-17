@@ -111,12 +111,43 @@ describe('catalog HTTP API', () => {
     const skillResponse = await inject(workbench, 'POST', '/api/resources', {
       payload: {
         kind: 'skill',
-        name: 'probe-skill',
-        configuration: { path: '/tmp/probe-skill', packageHash: 'sha256:skill' }
+        name: 'probe-skill'
       }
     });
     expect(skillResponse.statusCode).toBe(201);
     const skill = skillResponse.json().data;
+    const packageResponse = await inject(
+      workbench,
+      'PUT',
+      `/api/resources/${skill.resourceId}/package`,
+      {
+        payload: {
+          expectedRevision: skill.revision,
+          package: {
+            format: 'workbench-skill-v1',
+            files: [
+              {
+                path: 'SKILL.md',
+                encoding: 'utf8',
+                content: '---\nname: probe-skill\ndescription: Probe skill.\n---\n'
+              }
+            ]
+          }
+        }
+      }
+    );
+    expect(packageResponse.statusCode).toBe(200);
+    const savedSkill = packageResponse.json().data;
+    expect(savedSkill.runnable).toBe(true);
+    expect(savedSkill.package.format).toBe('workbench-skill-v1');
+    expect(JSON.stringify(savedSkill)).not.toContain('Probe skill.');
+    const readPackage = await inject(
+      workbench,
+      'GET',
+      `/api/resources/${skill.resourceId}/package?revision=${savedSkill.revision}`
+    );
+    expect(readPackage.statusCode).toBe(200);
+    expect(readPackage.json().data.files[0].path).toBe('SKILL.md');
 
     const roleResponse = await inject(workbench, 'POST', '/api/roles', {
       payload: {
@@ -126,7 +157,7 @@ describe('catalog HTTP API', () => {
         runtimeConfigId: config.runtimeConfigId,
         model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash', variant: 'high' },
         thinking: { variant: 'high' },
-        resources: [{ resourceId: skill.resourceId, revision: skill.revision }]
+        resources: [{ resourceId: skill.resourceId, revision: savedSkill.revision }]
       }
     });
     expect(roleResponse.statusCode).toBe(201);
@@ -441,4 +472,83 @@ describe('catalog HTTP API', () => {
     });
     expect(getWithBadHost.statusCode).toBe(200);
   });
+
+  it('serves authorized role-owned packages and isolates the 4MiB package body limit', async () => {
+    const dataDir = temporaryDirectory();
+    const workbench = await createApp(dataDir, new FakeSecretStore());
+    const owner = await inject(workbench, 'POST', '/api/roles', {
+      payload: { name: 'Owner role', instructions: 'owner' }
+    });
+    const other = await inject(workbench, 'POST', '/api/roles', {
+      payload: { name: 'Other role', instructions: 'other' }
+    });
+    const skill = await inject(workbench, 'POST', '/api/resources', {
+      payload: {
+        kind: 'skill',
+        name: 'owned-skill',
+        ownership: { kind: 'role', roleId: owner.json().data.roleId }
+      }
+    });
+    const saved = await inject(workbench, 'PUT', `/api/resources/${skill.json().data.resourceId}/package`, {
+      payload: {
+        expectedRevision: 1,
+        roleId: owner.json().data.roleId,
+        package: {
+          format: 'workbench-skill-v1',
+          files: [
+            {
+              path: 'SKILL.md',
+              encoding: 'utf8',
+              content: '---\nname: owned-skill\ndescription: Owned package.\n---\n'
+            }
+          ]
+        }
+      }
+    });
+    expect(saved.statusCode).toBe(200);
+    const read = await inject(
+      workbench,
+      'GET',
+      `/api/resources/${skill.json().data.resourceId}/package?revision=2&roleId=${owner.json().data.roleId}`
+    );
+    expect(read.statusCode).toBe(200);
+    const denied = await inject(
+      workbench,
+      'GET',
+      `/api/resources/${skill.json().data.resourceId}/package?revision=2&roleId=${other.json().data.roleId}`
+    );
+    expect(denied.statusCode).toBe(403);
+
+    const large = await inject(workbench, 'POST', '/api/resources', {
+      payload: { kind: 'skill', name: 'large-skill' }
+    });
+    const largeFiles = Array.from({ length: 5 }, (_, index) => ({
+      path: `references/large-${index}.md`,
+      encoding: 'utf8',
+      content: 'x'.repeat(220_000)
+    }));
+    const largeSaved = await inject(
+      workbench,
+      'PUT',
+      `/api/resources/${large.json().data.resourceId}/package`,
+      {
+        payload: {
+          expectedRevision: 1,
+          package: {
+            format: 'workbench-skill-v1',
+            files: [
+              {
+                path: 'SKILL.md',
+                encoding: 'utf8',
+                content: '---\nname: large-skill\ndescription: Large package.\n---\n'
+              },
+              ...largeFiles
+            ]
+          }
+        }
+      }
+    );
+    expect(largeSaved.statusCode).toBe(200);
+  });
+
 });

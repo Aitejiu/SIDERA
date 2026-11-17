@@ -139,6 +139,17 @@ models.inspect({
 
 Product route: `POST /api/runtimes/:runtimeId/model-inspection` with the same non-secret context. No public secret read route exists.
 
+## W08 A1 shared resource ABI
+
+`@workbench/runtime` exports the pure `resource-content` ABI used by Catalog and future headless hosts:
+
+- `validateSkillPackage(input)` accepts `workbench-skill-v1` snapshots, enforces the 128-file/256KiB/2MiB/path/frontmatter limits, supports utf8 and strict base64 auxiliary files, preserves bytes, and returns a deterministic manifest plus `packageHash`.
+- `validateMcpDefinition(input)` accepts strict `workbench-mcp-v1` stdio or http definitions, literal/secret values, absolute command arrays, safe URLs/headers and non-reserved environment names; it rejects unknown fields and Native interpolation syntax, and returns a server-computed digest plus referenced credential IDs.
+- `SkillPin`/`McpPin` carry `resourceId`, `revision` and `digest`; MCP also carries non-secret `credentialIds`/`enabled`. Legacy `path`/`packageHash`/`configurationHash` fields are compatibility hints, not trusted identities.
+- `RuntimeResourceReader` is the host-injected versioned reader contract. It receives `runtimeId`, `scopeId`, `roleRevision` and exact pins; the Catalog composition adapter can read exact packages without Runtime importing Catalog tables. This release does not wire the reader into `native-service`; production preparation intentionally still returns `resources_unsupported` until A2.
+
+The stdio launcher candidate is private evidence under `docs/private/evidence/w08/stdio-launcher/` and is not a production Runtime export. It does not change process/adapter/execution/migrations.
+
 ## Local HTTP mapping
 
 The product maps the gateway to thin same-origin routes. The server validates request shape and forwards; it does not keep execution state or read native internals.

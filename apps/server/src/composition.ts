@@ -1,12 +1,14 @@
 import {
   createCatalogModule,
   LinuxSecretServiceSecretStore,
+  LocalOwnerResourceAuthorizer,
   LocalOwnerSecretAuthorizer,
   MacOSKeychainSecretStore,
   type CatalogDatabase,
   type CatalogModule,
   type CatalogService,
   type LocalCredentialSource,
+  type ResourceAuthorizer,
   type SecretAuthorizer,
   type SecretStore
 } from '@workbench/catalog';
@@ -47,6 +49,8 @@ export interface CreateWorkbenchModulesOptions {
   /** Explicit local source; omitted keeps legacy macos for injected stores. */
   readonly catalogLocalCredentialSource?: LocalCredentialSource;
   readonly catalogAuthorizer?: SecretAuthorizer;
+  readonly catalogResourceRoot?: string;
+  readonly catalogResourceAuthorizer?: ResourceAuthorizer;
   readonly chatService?: ChatService;
   readonly chatDatabase?: ChatDatabase;
   readonly chatDefaultWorkspaceDirectory?: string;
@@ -72,8 +76,14 @@ export function createWorkbenchModules(
           {
             actor: 'local-owner',
             purpose:
-              context.purpose === 'credential-check' ? 'credential-check' : 'execution',
-            ...(context.scopeId === undefined ? {} : { scopeId: context.scopeId })
+              context.purpose === 'mcp'
+                ? 'mcp'
+                : context.purpose === 'credential-check'
+                  ? 'credential-check'
+                  : 'execution',
+            ...(context.scopeId === undefined ? {} : { scopeId: context.scopeId }),
+            ...(context.roleRevision === undefined ? {} : { roleRevision: context.roleRevision }),
+            ...(context.resourceRef === undefined ? {} : { resourceRef: context.resourceRef })
           },
           { credentialId }
         );
@@ -118,6 +128,11 @@ export function createWorkbenchModules(
           secretStore: catalogSecretStore,
           localCredentialSource,
           authorizer: options.catalogAuthorizer ?? new LocalOwnerSecretAuthorizer(),
+          resourceAuthorizer:
+            options.catalogResourceAuthorizer ?? new LocalOwnerResourceAuthorizer(),
+          ...(options.catalogResourceRoot === undefined
+            ? {}
+            : { resourceRoot: options.catalogResourceRoot }),
           runtimeDescriptions: () => runtime.registry.list()
         })
       : createCatalogModule();

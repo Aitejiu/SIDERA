@@ -49,6 +49,18 @@ The Linux adapter never auto-falls back to keyutils or another backend: it pins 
 
 `CatalogModule.secrets` is a controlled host port, not an HTTP endpoint. Authorization runs before metadata and vault access. Native-account sources must be explicitly implemented and selected; unsupported sources return an error and do not fall back to environment variables or another account.
 
+## Resource packages (W08 A1)
+
+Resources keep the existing UUID and explicit append-only revision. `ResourceDraft.ownership` fixes `{kind:'shared'}` or `{kind:'role',roleId}` at creation; it cannot be changed by metadata PATCH. Role bindings remain `RoleDraft.resources: ResourceRef[]` and are not auto-upgraded when a package changes.
+
+`saveResourcePackage(resourceId, expectedRevision, context, data)` appends one resource revision. `data` is either a `workbench-skill-v1` file snapshot with `files:[{path,encoding:'utf8'|'base64',content}]` or a strict `workbench-mcp-v1` stdio/http definition. The server validates paths, limits, frontmatter and MCP fields, computes the manifest/digest, writes an immutable commit directory under the catalog-owned `resourceRoot`, then commits the revision in one synchronous SQLite transaction. A stale revision or write failure does not replace the old package.
+
+`readResourcePackage(ref, context)` returns the exact revision's full authorized Skill manifest/files or MCP definition. Management context is `{actor:'local-owner', action:'manage', roleId?}`; execution context also carries `runtimeId`, `scopeId`, `roleRevision` and exact `resourceRef`. Role-owned access requires the owner role; execution access requires the captured historical role revision to bind the exact ref. Both pass the injected `ResourceAuthorizer` before any package bytes; the default is deny.
+
+Ordinary `listResources`/`getResource`/`resolveExecution` only expose ownership, readiness and a Skill manifest summary or MCP transport/enabled/digest/credentialIds. They do not return Skill content, MCP command/environment/headers or host package paths. Legacy `configuration.path/packageHash/configurationHash` remains readable for compatibility but is not a trusted body and does not make a Skill/MCP runnable.
+
+`createCredential` accepts optional `usage: 'model-provider'|'mcp'` (default `model-provider`). Usage is immutable across rotation/revocation. Model execution/credential-check reads require `model-provider`; MCP-purpose reads require `mcp` and, before the vault, verify the captured role revision, exact resource ref, enabled definition and the credential reference inside that definition.
+
 ## Local HTTP mapping
 
 The product maps the public catalog service to same-origin routes:
@@ -57,10 +69,10 @@ The product maps the public catalog service to same-origin routes:
 | --- | --- |
 | Roles | `GET/POST /api/roles`; `GET/PATCH /api/roles/:id`; `POST /api/roles/:id/archive`; `POST /api/roles/:id/resolve` |
 | Runtime configurations | `GET/POST /api/runtime-configs`; `GET/PATCH /api/runtime-configs/:id`; `POST /api/runtime-configs/:id/archive` |
-| Resources | `GET/POST /api/resources`; `GET/PATCH /api/resources/:id`; `POST /api/resources/:id/archive` |
+| Resources | `GET/POST /api/resources`; `GET/PATCH /api/resources/:id`; `POST /api/resources/:id/archive`; `PUT /api/resources/:id/package`; `GET /api/resources/:id/package?revision=N[&roleId=...]` |
 | Credential metadata | `GET/POST /api/credentials`; `GET /api/credentials/:id`; `PUT /api/credentials/:id/secret`; `POST /api/credentials/:id/revoke` |
 
-Reads of versioned configuration accept `?revision=N`. Lists can explicitly include archived or revoked records. PATCH and archive requests carry `expectedRevision`; secret replacement and revocation carry `expectedVersion`. Unknown request fields are rejected.
+The package PUT is the only route with a 4MiB body limit; ordinary routes keep the default limit. Reads of versioned configuration accept `?revision=N`. Lists can explicitly include archived or revoked records. PATCH and archive requests carry `expectedRevision`; secret replacement and revocation carry `expectedVersion`. Unknown request fields are rejected.
 
 The initial product is loopback-only. Mutations require an actual loopback socket peer, a valid loopback Host, a permitted local Origin if present, and JSON content. Forwarded headers do not establish ownership. This does not provide remote pairing or multi-user access control.
 

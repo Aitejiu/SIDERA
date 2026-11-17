@@ -1,10 +1,15 @@
 import { randomUUID } from 'node:crypto';
 
 import type {
+  McpDefinitionRead,
+  McpPin,
   ModelSelection,
   RuntimeDescriptor,
+  SkillPin,
+  SkillPackageManifest,
   ThinkingSelection
 } from '@workbench/runtime';
+import { validateMcpDefinition, validateSkillPackage } from '@workbench/runtime';
 
 import {
   CatalogModuleError,
@@ -14,7 +19,16 @@ import {
   type CredentialRef,
   type CredentialSource,
   type CredentialSummary,
+  type CredentialUsage,
   type LocalCredentialSource,
+  type McpPackageSummary,
+  type ResourceAuthorizeContext,
+  type ResourceAuthorizer,
+  type ResourceManageContext,
+  type ResourceOwnership,
+  type ResourcePackageBody,
+  type ResourcePackageInput,
+  type ResourceReadContext,
   type ResolvedExecutionAssignment,
   type ResolveExecutionRequest,
   type ResourceDraft,
@@ -30,11 +44,14 @@ import {
   type SecretStore
 } from './contracts.js';
 import { withCredentialLock } from './credential-lock.js';
+import { DenyAllResourceAuthorizer } from './resource-access.js';
+import { ResourcePackageStore } from './resource-packages.js';
 import {
   CatalogStore,
   type CatalogDatabase,
   type CredentialRecord,
   type ResourceRecord,
+  type ResourceBodyFields,
   type RoleRecord,
   type RuntimeConfigRecord,
   type UpdateResult
@@ -74,8 +91,8 @@ const RUNTIME_CONFIG_DRAFT_KEYS = [
   'credentialIds',
   'nativeDefaults'
 ] as const;
-const RESOURCE_DRAFT_KEYS = ['kind', 'name', 'description', 'configuration'] as const;
-const CREDENTIAL_DRAFT_KEYS = ['alias', 'source', 'secret'] as const;
+const RESOURCE_DRAFT_KEYS = ['kind', 'name', 'description', 'ownership', 'configuration'] as const;
+const CREDENTIAL_DRAFT_KEYS = ['alias', 'usage', 'source', 'secret'] as const;
 
 const RESOURCE_KINDS = new Set<ResourceKind>(['skill', 'mcp', 'integration', 'memory']);
 
@@ -85,16 +102,8 @@ interface EffectiveRole {
   readonly thinking?: ThinkingSelection;
   readonly modelSource: string;
   readonly thinkingSource: string;
-  readonly skills: readonly {
-    readonly name: string;
-    readonly path: string;
-    readonly packageHash: string;
-  }[];
-  readonly mcp: readonly {
-    readonly name: string;
-    readonly transport: 'stdio' | 'http';
-    readonly configurationHash: string;
-  }[];
+  readonly skills: readonly SkillPin[];
+  readonly mcp: readonly McpPin[];
   readonly missing: readonly string[];
 }
 
@@ -129,12 +138,21 @@ function optionalBoolean(value: unknown, field: string): boolean | undefined {
   return value;
 }
 
+function sameOwnership(left: ResourceOwnership, right: ResourceOwnership): boolean {
+  return (
+    (left.kind === 'shared' && right.kind === 'shared') ||
+    (left.kind === 'role' && right.kind === 'role' && left.roleId === right.roleId)
+  );
+}
+
 export interface SqliteCatalogServiceOptions {
   readonly database: CatalogDatabase;
   readonly secretStore: SecretStore;
   /** Host-selected local source; omitted keeps the legacy macos_keychain default. */
   readonly localCredentialSource?: LocalCredentialSource;
   readonly authorizer: SecretAuthorizer;
+  readonly resourceAuthorizer?: ResourceAuthorizer;
+  readonly resourceRoot?: string;
   readonly runtimeDescriptions?: () => readonly RuntimeDescriptor[];
   readonly clock?: () => string;
   readonly idFactory?: () => string;
@@ -146,6 +164,8 @@ export class SqliteCatalogService implements CatalogService {
   readonly #secretStore: SecretStore;
   readonly #localCredentialSource: LocalCredentialSource;
   readonly #authorizer: SecretAuthorizer;
+  readonly #resourceAuthorizer: ResourceAuthorizer;
+  readonly #resourceStore?: ResourcePackageStore;
   readonly #runtimeDescriptions?: () => readonly RuntimeDescriptor[];
   readonly #idFactory: () => string;
 
@@ -166,6 +186,8 @@ export class SqliteCatalogService implements CatalogService {
     }
     this.#localCredentialSource = localCredentialSource;
     this.#authorizer = options.authorizer;
+    this.#resourceAuthorizer = options.resourceAuthorizer ?? new DenyAllResourceAuthorizer();
+    this.#resourceStore = options.resourceRoot === undefined ? undefined : new ResourcePackageStore(options.resourceRoot);
     this.#runtimeDescriptions = options.runtimeDescriptions;
     this.#idFactory = options.idFactory ?? randomUUID;
   }
@@ -188,8 +210,8 @@ export class SqliteCatalogService implements CatalogService {
   }
 
   async createRole(draft: RoleDraft): Promise<RoleSummary> {
-    const fields = this.#roleFields(draft);
     const roleId = this.#idFactory();
+    const fields = this.#roleFields(draft, undefined, roleId);
     return this.#roleSummary(this.#store.createRole(roleId, fields));
   }
 
@@ -202,7 +224,7 @@ export class SqliteCatalogService implements CatalogService {
     const expected = readPositiveInt(expectedRevision, 'expectedRevision');
     const current = this.#store.getRole(id);
     if (!current) throw notFoundWithCode('role_not_found', 'Role', id);
-    const merged = this.#roleFields(draft, current);
+    const merged = this.#roleFields(draft, current, id);
     const result = this.#store.updateRole(id, expected, merged);
     return this.#updatedRole(result, id, expected);
   }
@@ -220,7 +242,7 @@ export class SqliteCatalogService implements CatalogService {
     return this.#roleSummary(result.value);
   }
 
-  #roleFields(draft: RoleDraft, current?: RoleRecord): {
+  #roleFields(draft: RoleDraft, current?: RoleRecord, roleId?: string): {
     name: string;
     description: string;
     instructions: string;
@@ -276,12 +298,24 @@ export class SqliteCatalogService implements CatalogService {
     if (has(record, 'resources')) {
       resources = readResourceRefs(record.resources, 'resources');
       for (const ref of resources) {
-        if (!this.#store.getResource(ref.resourceId, ref.revision)) {
+        const resource = this.#store.getResource(ref.resourceId, ref.revision);
+        if (!resource) {
           throw new CatalogModuleError(
             'invalid_request',
             `Resource '${ref.resourceId}' revision ${ref.revision} does not exist.`,
             'resource_missing',
             { resourceId: ref.resourceId, revision: ref.revision }
+          );
+        }
+        if (
+          resource.ownership.kind === 'role' &&
+          (roleId === undefined || resource.ownership.roleId !== roleId)
+        ) {
+          throw new CatalogModuleError(
+            'forbidden',
+            `Resource '${ref.resourceId}' belongs to another role.`,
+            'resource_ownership_denied',
+            { resourceId: ref.resourceId, roleId: resource.ownership.roleId }
           );
         }
       }
@@ -364,41 +398,53 @@ export class SqliteCatalogService implements CatalogService {
       missing.push(...this.#credentialReadinessMissing(runtimeConfig.credentialIds));
     }
 
-    const skills: { name: string; path: string; packageHash: string }[] = [];
-    const mcp: { name: string; transport: 'stdio' | 'http'; configurationHash: string }[] = [];
+    const skills: SkillPin[] = [];
+    const mcp: McpPin[] = [];
     for (const reference of role.resources) {
       const resource = this.#store.getResource(reference.resourceId, reference.revision);
       if (!resource) {
         missing.push(`resource:${reference.resourceId}@${reference.revision}`);
         continue;
       }
+      if (
+        resource.ownership.kind === 'role' &&
+        resource.ownership.roleId !== role.roleId
+      ) {
+        missing.push(`resource:${reference.resourceId}:ownership`);
+        continue;
+      }
       if (resource.name.trim() === '') missing.push(`resource:${reference.resourceId}:name`);
-      if (resource.kind === 'skill') {
-        const path = resource.configuration.path;
-        const packageHash = resource.configuration.packageHash;
-        if (typeof path !== 'string' || path.trim() === '') {
-          missing.push(`resource:${reference.resourceId}:path`);
-        }
-        if (typeof packageHash !== 'string' || packageHash.trim() === '') {
-          missing.push(`resource:${reference.resourceId}:packageHash`);
-        }
-        if (typeof path === 'string' && typeof packageHash === 'string') {
-          skills.push({ name: resource.name, path, packageHash });
-        }
-      } else if (resource.kind === 'mcp') {
-        const transport = resource.configuration.transport;
-        const configurationHash = resource.configuration.configurationHash;
-        if (transport !== 'stdio' && transport !== 'http') {
-          missing.push(`resource:${reference.resourceId}:transport`);
-        }
-        if (typeof configurationHash !== 'string' || configurationHash.trim() === '') {
-          missing.push(`resource:${reference.resourceId}:configurationHash`);
-        }
-        if ((transport === 'stdio' || transport === 'http') && typeof configurationHash === 'string') {
-          mcp.push({ name: resource.name, transport, configurationHash });
-        }
-      } else if (resource.kind === undefined) {
+      if (resource.kind === undefined) {
         missing.push(`resource:${reference.resourceId}:kind`);
+        continue;
+      }
+      if (resource.kind !== 'skill' && resource.kind !== 'mcp') continue;
+      const view = this.#resourcePackageView(resource);
+      if (view.missing.length > 0) {
+        for (const item of view.missing) missing.push(`resource:${reference.resourceId}:${item}`);
+        continue;
+      }
+      if (resource.kind === 'skill') {
+        const manifest = view.package as SkillPackageManifest;
+        skills.push({
+          name: resource.name,
+          resourceId: reference.resourceId,
+          revision: reference.revision,
+          digest: manifest.packageHash,
+          packageHash: manifest.packageHash
+        });
+      } else {
+        const definition = view.package as McpPackageSummary;
+        mcp.push({
+          name: resource.name,
+          resourceId: reference.resourceId,
+          revision: reference.revision,
+          transport: definition.transport,
+          configurationHash: definition.digest,
+          digest: definition.digest,
+          credentialIds: definition.credentialIds,
+          enabled: definition.enabled
+        });
       }
     }
 
@@ -454,6 +500,8 @@ export class SqliteCatalogService implements CatalogService {
         missing.push(`credential:${credentialId}:source-unavailable`);
       } else if (credential.source !== this.#localCredentialSource) {
         missing.push(`credential:${credentialId}:source-mismatch`);
+      } else if (credential.usage !== 'model-provider') {
+        missing.push(`credential:${credentialId}:usage-mismatch`);
       }
     }
     return missing;
@@ -671,6 +719,216 @@ export class SqliteCatalogService implements CatalogService {
     return this.#resourceSummary(result.value);
   }
 
+  async saveResourcePackage(
+    resourceId: string,
+    expectedRevision: number,
+    context: ResourceManageContext,
+    data: ResourcePackageInput
+  ): Promise<ResourceSummary> {
+    const id = readUuid(resourceId, 'resourceId');
+    const expected = readPositiveInt(expectedRevision, 'expectedRevision');
+    const manage = this.#readManageContext(context);
+    const current = this.#store.getResource(id);
+    if (!current) throw notFoundWithCode('resource_not_found', 'Resource', id);
+    if (current.kind !== 'skill' && current.kind !== 'mcp') {
+      throw new CatalogModuleError(
+        'resource_body_unsupported',
+        'Only skill and MCP resources can have package bodies.',
+        'resource_body_unsupported'
+      );
+    }
+    if (
+      current.ownership.kind === 'role' &&
+      (manage.roleId === undefined || manage.roleId !== current.ownership.roleId)
+    ) {
+      throw new CatalogModuleError(
+        'forbidden',
+        'Role-owned resource access requires its owner role.',
+        'resource_ownership_denied',
+        { resourceId: id }
+      );
+    }
+    await this.#authorizeResource(current, 'manage', manage.roleId);
+    const store = this.#resourceStore;
+    if (!store) {
+      throw new CatalogModuleError(
+        'resource_store_unavailable',
+        'No resource package store is configured for this host.',
+        'resource_store_unavailable'
+      );
+    }
+    let body: ResourceBodyFields;
+    try {
+      if (current.kind === 'skill') {
+        body = store.saveSkillPackage(validateSkillPackage(data));
+      } else {
+        body = store.saveMcpDefinition(validateMcpDefinition(data));
+      }
+    } catch (error) {
+      if (error instanceof CatalogModuleError) throw error;
+      throw new CatalogModuleError(
+        'invalid_request',
+        'The resource package is invalid.',
+        'resource_package_invalid',
+        { resourceId: id }
+      );
+    }
+    try {
+      const result = this.#store.updateResource(id, expected, {
+        ...(current.kind === undefined ? {} : { kind: current.kind }),
+        name: current.name,
+        description: current.description,
+        ownership: current.ownership,
+        configuration: current.configuration,
+        body
+      });
+      if (result.status === 'not_found') {
+        store.discard(body);
+        throw notFoundWithCode('resource_not_found', 'Resource', id);
+      }
+      if (result.status === 'conflict') {
+        store.discard(body);
+        throw conflict('Resource', id, expected, result.currentRevision);
+      }
+      return this.#resourceSummary(result.value);
+    } catch (error) {
+      if (!(error instanceof CatalogModuleError)) store.discard(body);
+      throw error;
+    }
+  }
+
+  async readResourcePackage(
+    ref: ResourceRef,
+    context: ResourceReadContext
+  ): Promise<ResourcePackageBody> {
+    const resourceId = readUuid(ref?.resourceId, 'resourceId');
+    const revision = readPositiveInt(ref?.revision, 'revision');
+    const resource = this.#store.getResource(resourceId, revision);
+    if (!resource) throw notFoundWithCode('resource_not_found', 'Resource', resourceId);
+    if (resource.kind !== 'skill' && resource.kind !== 'mcp') {
+      throw new CatalogModuleError(
+        'resource_body_unsupported',
+        'Only skill and MCP resources have package bodies.',
+        'resource_body_unsupported'
+      );
+    }
+    await this.#assertReadContext(resource, { resourceId, revision }, context);
+    if (!this.#resourceStore) {
+      throw new CatalogModuleError(
+        'resource_store_unavailable',
+        'No resource package store is configured for this host.',
+        'resource_store_unavailable'
+      );
+    }
+    if (!resource.body || resource.body.bodyKind !== resource.kind) {
+      throw new CatalogModuleError(
+        'resource_package_missing',
+        'This resource revision has no trusted package body.',
+        'resource_package_missing'
+      );
+    }
+    return this.#resourceStore.read(resource.body);
+  }
+
+  #readManageContext(context: ResourceManageContext): ResourceManageContext {
+    if (!isRecord(context)) invalid('resource manage context must be an object.');
+    if (context.actor !== 'local-owner') invalid('resource manage actor must be local-owner.');
+    if (context.action !== 'manage') invalid('resource manage action must be manage.');
+    return {
+      actor: 'local-owner',
+      action: 'manage',
+      ...(context.roleId === undefined ? {} : { roleId: readUuid(context.roleId, 'roleId') })
+    };
+  }
+
+  async #assertReadContext(
+    resource: ResourceRecord,
+    ref: ResourceRef,
+    context: ResourceReadContext
+  ): Promise<void> {
+    if (!isRecord(context)) invalid('resource read context must be an object.');
+    if (context.actor !== 'local-owner') invalid('resource read actor must be local-owner.');
+    if (context.action === 'manage') {
+      const manageRoleId = context.roleId === undefined ? undefined : readUuid(context.roleId, 'roleId');
+      if (resource.ownership.kind === 'role') {
+        if (manageRoleId === undefined || manageRoleId !== resource.ownership.roleId) {
+          throw new CatalogModuleError(
+            'forbidden',
+            'Role-owned resource access requires its owner role.',
+            'resource_ownership_denied',
+            { resourceId: ref.resourceId }
+          );
+        }
+      }
+      await this.#authorizeResource(resource, 'manage', manageRoleId);
+      return;
+    }
+    if (context.action !== 'execute') invalid('resource read action must be manage or execute.');
+    const roleId = readUuid(context.roleId, 'roleId');
+    const scopeId = readUuid(context.scopeId, 'scopeId');
+    const runtimeId = readUuid(context.runtimeId, 'runtimeId');
+    const roleRevision = readPositiveInt(context.roleRevision, 'roleRevision');
+    if (scopeId !== roleId) {
+      throw new CatalogModuleError('forbidden', 'Execution scope does not match the role.', 'scope_mismatch');
+    }
+    const contextRef = isRecord(context.resourceRef)
+      ? {
+          resourceId: readUuid(context.resourceRef.resourceId, 'resourceRef.resourceId'),
+          revision: readPositiveInt(context.resourceRef.revision, 'resourceRef.revision')
+        }
+      : undefined;
+    if (
+      contextRef === undefined ||
+      contextRef.resourceId !== ref.resourceId ||
+      contextRef.revision !== ref.revision
+    ) {
+      throw new CatalogModuleError('forbidden', 'Resource reference does not match.', 'resource_ref_mismatch');
+    }
+    const role = this.#store.getRole(roleId, roleRevision);
+    if (!role) {
+      throw new CatalogModuleError('forbidden', 'Captured role revision is unavailable.', 'role_revision_missing');
+    }
+    if (!role.resources.some((item) => item.resourceId === ref.resourceId && item.revision === ref.revision)) {
+      throw new CatalogModuleError('forbidden', 'Resource is not bound at the captured role revision.', 'resource_not_bound');
+    }
+    if (resource.ownership.kind === 'role' && resource.ownership.roleId !== roleId) {
+      throw new CatalogModuleError('forbidden', 'Resource belongs to another role.', 'resource_ownership_denied');
+    }
+    await this.#authorizeResource(resource, 'execute', roleId, {
+      runtimeId,
+      scopeId,
+      roleRevision
+    });
+  }
+
+  async #authorizeResource(
+    resource: ResourceRecord,
+    action: 'manage' | 'execute',
+    roleId?: string,
+    execution?: { runtimeId: string; scopeId: string; roleRevision: number }
+  ): Promise<void> {
+    if (resource.kind === undefined) {
+      throw new CatalogModuleError('resource_body_unsupported', 'Resource kind is unavailable.', 'resource_kind_missing');
+    }
+    const context: ResourceAuthorizeContext = {
+      actor: 'local-owner',
+      action,
+      resourceId: resource.resourceId,
+      revision: resource.revision,
+      kind: resource.kind,
+      ownership: resource.ownership,
+      ...(roleId === undefined ? {} : { roleId }),
+      ...(execution === undefined
+        ? {}
+        : {
+            runtimeId: execution.runtimeId,
+            scopeId: execution.scopeId,
+            roleRevision: execution.roleRevision
+          })
+    };
+    await this.#resourceAuthorizer.authorize(context);
+  }
+
   #resourceFields(
     draft: ResourceDraft,
     current?: ResourceRecord
@@ -678,7 +936,9 @@ export class SqliteCatalogService implements CatalogService {
     kind?: ResourceKind;
     name: string;
     description: string;
+    ownership: ResourceOwnership;
     configuration: Readonly<Record<string, unknown>>;
+    body?: ResourceBodyFields;
   } {
     const record = readObject(draft, 'resource', RESOURCE_DRAFT_KEYS);
     let kind = current?.kind;
@@ -703,34 +963,100 @@ export class SqliteCatalogService implements CatalogService {
     const configuration = has(record, 'configuration')
       ? readConfiguration(record.configuration, 'configuration')
       : current?.configuration ?? {};
-    return { ...(kind === undefined ? {} : { kind }), name, description, configuration };
+    const ownership = has(record, 'ownership')
+      ? this.#readOwnership(record.ownership)
+      : current?.ownership ?? { kind: 'shared' };
+    if (current && !sameOwnership(current.ownership, ownership)) {
+      invalid('ownership is immutable after resource creation.', { field: 'ownership' });
+    }
+    return {
+      ...(kind === undefined ? {} : { kind }),
+      name,
+      description,
+      ownership,
+      configuration,
+      ...(current?.body === undefined ? {} : { body: current.body })
+    };
+  }
+
+  #readOwnership(value: unknown): ResourceOwnership {
+    if (!isRecord(value)) invalid("'ownership' must be an object.", { field: 'ownership' });
+    if (value.kind === 'shared') {
+      for (const key of Object.keys(value)) {
+        if (key !== 'kind') invalid("'ownership' contains unknown field.", { field: 'ownership' });
+      }
+      return { kind: 'shared' };
+    }
+    if (value.kind === 'role') {
+      for (const key of Object.keys(value)) {
+        if (key !== 'kind' && key !== 'roleId') {
+          invalid("'ownership' contains unknown field.", { field: 'ownership' });
+        }
+      }
+      const roleId = readUuid(value.roleId, 'ownership.roleId');
+      if (!this.#store.getRole(roleId)) {
+        throw new CatalogModuleError(
+          'invalid_request',
+          `Role '${roleId}' does not exist.`,
+          'role_missing',
+          { roleId }
+        );
+      }
+      return { kind: 'role', roleId };
+    }
+    invalid("'ownership.kind' must be 'shared' or 'role'.", { field: 'ownership' });
+  }
+
+  #resourcePackageView(resource: ResourceRecord): {
+    package?: SkillPackageManifest | McpPackageSummary;
+    missing: string[];
+  } {
+    if (resource.kind !== 'skill' && resource.kind !== 'mcp') return { missing: [] };
+    if (!resource.body || resource.body.bodyKind !== resource.kind) {
+      return { missing: ['body'] };
+    }
+    try {
+      if (resource.kind === 'skill') {
+        const parsed = JSON.parse(resource.body.bodyJson) as unknown;
+        if (
+          !isRecord(parsed) ||
+          parsed.format !== 'workbench-skill-v1' ||
+          parsed.root !== 'SKILL.md' ||
+          !Array.isArray(parsed.files) ||
+          typeof parsed.packageHash !== 'string' ||
+          parsed.packageHash !== resource.body.bodyDigest
+        ) {
+          return { missing: ['body'] };
+        }
+        return { package: parsed as unknown as SkillPackageManifest, missing: [] };
+      }
+      const parsed = JSON.parse(resource.body.bodyJson) as unknown;
+      const validated = validateMcpDefinition(parsed);
+      if (validated.digest !== resource.body.bodyDigest) return { missing: ['body'] };
+      return {
+        package: {
+          format: 'workbench-mcp-v1',
+          transport: validated.definition.transport,
+          enabled: validated.definition.enabled,
+          digest: validated.digest,
+          credentialIds: validated.credentialIds
+        },
+        missing: []
+      };
+    } catch {
+      return { missing: ['body'] };
+    }
   }
 
   #resourceSummary(resource: ResourceRecord): ResourceSummary {
     const missing: string[] = [];
     if (resource.name.trim() === '') missing.push('name');
     if (resource.kind === undefined) missing.push('kind');
-    if (resource.kind === 'skill') {
-      if (typeof resource.configuration.path !== 'string' || resource.configuration.path.trim() === '') {
-        missing.push('path');
-      }
-      if (
-        typeof resource.configuration.packageHash !== 'string' ||
-        resource.configuration.packageHash.trim() === ''
-      ) {
-        missing.push('packageHash');
-      }
-    }
-    if (resource.kind === 'mcp') {
-      const transport = resource.configuration.transport;
-      if (transport !== 'stdio' && transport !== 'http') missing.push('transport');
-      if (
-        typeof resource.configuration.configurationHash !== 'string' ||
-        resource.configuration.configurationHash.trim() === ''
-      ) {
-        missing.push('configurationHash');
-      }
-    }
+    const view =
+      resource.kind === 'skill' || resource.kind === 'mcp'
+        ? this.#resourcePackageView(resource)
+        : { missing: [] as string[] };
+    missing.push(...view.missing);
     return {
       resourceId: resource.resourceId,
       ...(resource.kind === undefined ? {} : { kind: resource.kind }),
@@ -740,7 +1066,9 @@ export class SqliteCatalogService implements CatalogService {
       createdAt: resource.createdAt,
       updatedAt: resource.updatedAt,
       archived: resource.archived,
+      ownership: resource.ownership,
       configuration: resource.configuration,
+      ...(view.package === undefined ? {} : { package: view.package }),
       missing: unique(missing),
       runnable: missing.length === 0
     };
@@ -893,6 +1221,7 @@ export class SqliteCatalogService implements CatalogService {
         { source, localSource: this.#localCredentialSource }
       );
     }
+    const usage = this.#readUsage(record.usage);
     const secret = record.secret === undefined ? undefined : readSecret(record.secret, 'secret');
     const credentialId = this.#idFactory();
     const ref: CredentialRef = { credentialId };
@@ -902,6 +1231,7 @@ export class SqliteCatalogService implements CatalogService {
       // or uncertain write remains discoverable as pending/failed.
       const pending = this.#store.createCredential(credentialId, {
         alias,
+        usage,
         source,
         status: 'pending'
       });
@@ -917,7 +1247,7 @@ export class SqliteCatalogService implements CatalogService {
       const result = this.#applyCredentialState(
         credentialId,
         pending.version,
-        { alias, source, status: 'active' },
+        { alias, usage, source, status: 'active' },
         pending.version,
         true
       );
@@ -945,6 +1275,7 @@ export class SqliteCatalogService implements CatalogService {
 
       const pendingResult = this.#store.updateCredential(id, expected, {
         alias: current.alias,
+        usage: current.usage,
         source: current.source,
         status: 'pending',
         ...(current.replacesId === undefined ? {} : { replacesId: current.replacesId })
@@ -969,6 +1300,7 @@ export class SqliteCatalogService implements CatalogService {
         pending.version,
         {
           alias: current.alias,
+          usage: current.usage,
           source: current.source,
           status: 'active',
           ...(current.replacesId === undefined ? {} : { replacesId: current.replacesId })
@@ -995,6 +1327,7 @@ export class SqliteCatalogService implements CatalogService {
 
       const pendingResult = this.#store.updateCredential(id, expected, {
         alias: current.alias,
+        usage: current.usage,
         source: current.source,
         status: 'pending',
         ...(current.replacesId === undefined ? {} : { replacesId: current.replacesId })
@@ -1019,6 +1352,7 @@ export class SqliteCatalogService implements CatalogService {
         pending.version,
         {
           alias: current.alias,
+          usage: current.usage,
           source: current.source,
           status: 'revoked',
           ...(current.replacesId === undefined ? {} : { replacesId: current.replacesId })
@@ -1058,6 +1392,7 @@ export class SqliteCatalogService implements CatalogService {
     expectedVersion: number,
     fields: {
       alias: string;
+      usage?: CredentialUsage;
       source: CredentialRecord['source'];
       status: CredentialRecord['status'];
       replacesId?: string;
@@ -1080,6 +1415,7 @@ export class SqliteCatalogService implements CatalogService {
     try {
       const result = this.#store.updateCredential(current.credentialId, current.version, {
         alias: current.alias,
+        usage: current.usage,
         source: current.source,
         status: 'failed',
         failureCode,
@@ -1118,10 +1454,69 @@ export class SqliteCatalogService implements CatalogService {
     );
   }
 
+  #readUsage(value: unknown): CredentialUsage {
+    if (value === undefined) return 'model-provider';
+    if (value === 'model-provider' || value === 'mcp') return value;
+    invalid("'usage' must be 'model-provider' or 'mcp'.", { field: 'usage' });
+  }
+
+  async #assertMcpCredentialBinding(
+    context: CredentialReadContext,
+    credentialId: string
+  ): Promise<void> {
+    if (
+      context.scopeId === undefined ||
+      context.roleRevision === undefined ||
+      context.resourceRef === undefined
+    ) {
+      throw new CatalogModuleError(
+        'forbidden',
+        'MCP credential reads require the captured role revision and resource reference.',
+        'mcp_binding_missing'
+      );
+    }
+    const roleId = readUuid(context.scopeId, 'scopeId');
+    const roleRevision = readPositiveInt(context.roleRevision, 'roleRevision');
+    const resourceRef = {
+      resourceId: readUuid(context.resourceRef.resourceId, 'resourceRef.resourceId'),
+      revision: readPositiveInt(context.resourceRef.revision, 'resourceRef.revision')
+    };
+    const role = this.#store.getRole(roleId, roleRevision);
+    if (!role) {
+      throw new CatalogModuleError('forbidden', 'Captured role revision is unavailable.', 'role_revision_missing');
+    }
+    if (
+      !role.resources.some(
+        (item) => item.resourceId === resourceRef.resourceId && item.revision === resourceRef.revision
+      )
+    ) {
+      throw new CatalogModuleError('forbidden', 'Resource is not bound at the captured role revision.', 'resource_not_bound');
+    }
+    const resource = this.#store.getResource(resourceRef.resourceId, resourceRef.revision);
+    if (!resource || resource.kind !== 'mcp') {
+      throw new CatalogModuleError('forbidden', 'MCP resource is unavailable.', 'mcp_resource_unavailable');
+    }
+    if (resource.ownership.kind === 'role' && resource.ownership.roleId !== roleId) {
+      throw new CatalogModuleError('forbidden', 'MCP resource belongs to another role.', 'resource_ownership_denied');
+    }
+    const view = this.#resourcePackageView(resource);
+    if (view.missing.length > 0) {
+      throw new CatalogModuleError('forbidden', 'MCP definition is not available.', 'mcp_definition_missing');
+    }
+    const definition = view.package as McpPackageSummary;
+    if (!definition.enabled) {
+      throw new CatalogModuleError('forbidden', 'MCP definition is disabled.', 'mcp_disabled');
+    }
+    if (!definition.credentialIds.includes(credentialId)) {
+      throw new CatalogModuleError('forbidden', 'MCP definition does not reference this credential.', 'mcp_secret_not_bound');
+    }
+  }
+
   #credentialSummary(credential: CredentialRecord): CredentialSummary {
     return {
       credentialId: credential.credentialId,
       alias: credential.alias,
+      usage: credential.usage,
       source: credential.source,
       status: credential.status,
       version: credential.version,
@@ -1145,6 +1540,19 @@ export class SqliteCatalogService implements CatalogService {
     return withCredentialLock(this.#database, credentialId, async () => {
       const credential = this.#store.getCredential(credentialId);
       if (!credential) throw notFoundWithCode('credential_not_found', 'Credential', credentialId);
+      const expectedUsage: CredentialUsage =
+        context.purpose === 'mcp' ? 'mcp' : 'model-provider';
+      if (credential.usage !== expectedUsage) {
+        throw new CatalogModuleError(
+          'credential_usage_mismatch',
+          'The credential usage does not match this read purpose.',
+          'credential_usage_mismatch',
+          { credentialId, usage: credential.usage, purpose: context.purpose }
+        );
+      }
+      if (context.purpose === 'mcp') {
+        await this.#assertMcpCredentialBinding(context, credentialId);
+      }
       if (credential.status !== 'active') {
         throw new CatalogModuleError(
           'credential_unresolved',

@@ -53,14 +53,26 @@ export interface NativeSessionRef {
 
 export interface SkillPin {
   readonly name: string;
-  readonly path: string;
-  readonly packageHash: string;
+  /** Stable resource identity for new trusted pins. */
+  readonly resourceId?: Uuid;
+  readonly revision?: number;
+  readonly digest?: string;
+  /** Legacy display/path hint; never a trusted identity. */
+  readonly path?: string;
+  /** Legacy digest field retained for existing consumers. */
+  readonly packageHash?: string;
 }
 
 export interface McpPin {
   readonly name: string;
   readonly transport: 'stdio' | 'http';
-  readonly configurationHash: string;
+  /** Legacy digest field retained for existing consumers. */
+  readonly configurationHash?: string;
+  readonly resourceId?: Uuid;
+  readonly revision?: number;
+  readonly digest?: string;
+  readonly credentialIds?: readonly Uuid[];
+  readonly enabled?: boolean;
 }
 
 /**
@@ -256,8 +268,10 @@ export interface RuntimeInstallationRegistry {
 
 export interface RuntimeSecretReadContext {
   readonly actor: 'local-owner';
-  readonly purpose: 'model-provider' | 'credential-check';
+  readonly purpose: 'model-provider' | 'credential-check' | 'mcp';
   readonly scopeId: Uuid;
+  readonly roleRevision?: number;
+  readonly resourceRef?: { readonly resourceId: Uuid; readonly revision: number };
 }
 
 export interface RuntimeSecretReadResult {
@@ -270,6 +284,37 @@ export interface RuntimeSecretReadResult {
 /** Injected by the composition; runtime never imports the catalog package. */
 export interface RuntimeSecretReader {
   read(context: RuntimeSecretReadContext, credentialId: Uuid): Promise<RuntimeSecretReadResult>;
+}
+
+export interface RuntimeResourceReadContext {
+  readonly actor: 'local-owner';
+  readonly runtimeId: Uuid;
+  readonly scopeId: Uuid;
+  readonly roleRevision: number;
+}
+
+export interface RuntimeResourceSelection {
+  readonly skills: readonly SkillPin[];
+  readonly mcp: readonly McpPin[];
+}
+
+export interface RuntimeResourceSelectionResult {
+  readonly skills: readonly {
+    readonly pin: SkillPin;
+    readonly package: import('./resource-content.js').SkillPackageRead;
+  }[];
+  readonly mcp: readonly {
+    readonly pin: McpPin;
+    readonly definition: import('./resource-content.js').McpDefinitionRead;
+  }[];
+}
+
+/** Host-injected versioned resource reader; Runtime never imports Catalog. */
+export interface RuntimeResourceReader {
+  read(
+    context: RuntimeResourceReadContext,
+    selection: RuntimeResourceSelection
+  ): Promise<RuntimeResourceSelectionResult>;
 }
 
 export type RuntimeAuthorizedAction =

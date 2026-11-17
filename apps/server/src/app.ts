@@ -259,6 +259,7 @@ export async function createWorkbenchApp(
         ...(options.catalogAuthorizer === undefined
           ? {}
           : { catalogAuthorizer: options.catalogAuthorizer }),
+        catalogResourceRoot: path.join(options.dataDir, 'catalog-resources'),
         chatDatabase: openedDatabase.db as unknown as ChatDatabase,
         chatDefaultWorkspaceDirectory: path.join(options.dataDir, 'chat-workspace'),
         ...(options.chatPollIntervalMs === undefined

@@ -5,6 +5,8 @@ import {
   type CatalogModule,
   type CredentialDraft,
   type ResourceDraft,
+  type ResourceManageContext,
+  type ResourcePackageInput,
   type RoleDraft,
   type RuntimeConfigDraft
 } from '@workbench/catalog';
@@ -77,6 +79,12 @@ export const CATALOG_ERROR_STATUS: Readonly<Record<string, number>> = {
   role_not_found: 404,
   runtime_config_not_found: 404,
   resource_not_found: 404,
+  resource_store_unavailable: 503,
+  resource_package_missing: 404,
+  resource_package_damaged: 409,
+  resource_ownership_denied: 403,
+  resource_body_unsupported: 400,
+  credential_usage_mismatch: 403,
   credential_not_found: 404,
   revision_conflict: 409,
   credential_source_unavailable: 409,
@@ -220,6 +228,63 @@ export function registerCatalogRoutes(app: FastifyInstance, catalog: CatalogModu
       data: await service.archiveResource(
         params(request).resourceId ?? '',
         expectedRevision(body)
+      )
+    };
+  });
+
+  app.put(
+    '/api/resources/:resourceId/package',
+    { bodyLimit: 4 * 1024 * 1024 },
+    async (request) => {
+      const body = bodyObject(request.body);
+      checkKeys(body, ['expectedRevision', 'roleId', 'package']);
+      const roleId = body.roleId;
+      if (roleId !== undefined && typeof roleId !== 'string') {
+        throw new CatalogModuleError('invalid_request', "'roleId' must be a UUID string.", 'invalid_input', {
+          field: 'roleId'
+        });
+      }
+      const context: ResourceManageContext = {
+        actor: 'local-owner',
+        action: 'manage',
+        ...(roleId === undefined ? {} : { roleId })
+      };
+      return {
+        data: await service.saveResourcePackage(
+          params(request).resourceId ?? '',
+          expectedRevision(body),
+          context,
+          body.package as ResourcePackageInput
+        )
+      };
+    }
+  );
+
+  app.get('/api/resources/:resourceId/package', async (request) => {
+    const revision = queryRevision(request.query);
+    if (revision === undefined) {
+      throw new CatalogModuleError('invalid_request', "'revision' is required.", 'invalid_input', {
+        field: 'revision'
+      });
+    }
+    const query = request.query;
+    const rawRoleId =
+      typeof query === 'object' && query !== null
+        ? (query as Record<string, unknown>).roleId
+        : undefined;
+    if (rawRoleId !== undefined && typeof rawRoleId !== 'string') {
+      throw new CatalogModuleError('invalid_request', "'roleId' must be a UUID string.", 'invalid_input', {
+        field: 'roleId'
+      });
+    }
+    return {
+      data: await service.readResourcePackage(
+        { resourceId: params(request).resourceId ?? '', revision },
+        {
+          actor: 'local-owner',
+          action: 'manage',
+          ...(rawRoleId === undefined ? {} : { roleId: rawRoleId })
+        }
       )
     };
   });
