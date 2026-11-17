@@ -140,7 +140,7 @@ export const chatApi = {
   reconcile: (chatId: string) =>
     request<ChatSummary>(`/api/chats/${chatId}/reconcile`, { method: 'POST' }, {}),
   listRoles: (includeArchived = false) =>
-    request<readonly RoleSummary[]>(`/api/roles${includeArchived ? '?includeArchived=1' : ''}`),
+    request<readonly RoleSummary[]>(`/api/roles${includeArchived ? '?includeArchived=true' : ''}`),
   getRole: (roleId: string, revision?: number) =>
     request<RoleSummary>(
       `/api/roles/${encodeURIComponent(roleId)}${revision === undefined ? '' : `?revision=${revision}`}`
@@ -162,7 +162,7 @@ export const chatApi = {
     }, { revision }),
   listRuntimeConfigs: (includeArchived = false) =>
     request<readonly RuntimeConfigSummary[]>(
-      `/api/runtime-configs${includeArchived ? '?includeArchived=1' : ''}`
+      `/api/runtime-configs${includeArchived ? '?includeArchived=true' : ''}`
     ),
   getRuntimeConfig: (runtimeConfigId: string, revision?: number) =>
     request<RuntimeConfigSummary>(
@@ -188,7 +188,7 @@ export const chatApi = {
     ),
   listCredentials: (includeRevoked = false) =>
     request<readonly CredentialSummary[]>(
-      `/api/credentials${includeRevoked ? '?includeRevoked=1' : ''}`
+      `/api/credentials${includeRevoked ? '?includeRevoked=true' : ''}`
     ),
   createCredential: (draft: { alias: string; source?: string; secret?: string }) =>
     request<CredentialSummary>('/api/credentials', { method: 'POST' }, draft),
@@ -206,7 +206,7 @@ export const chatApi = {
     ),
   listResources: (includeArchived = false) =>
     request<readonly ResourceSummary[]>(
-      `/api/resources${includeArchived ? '?includeArchived=1' : ''}`
+      `/api/resources${includeArchived ? '?includeArchived=true' : ''}`
     ),
   listRuntimes: () => request<readonly RuntimeInstallation[]>('/api/runtimes'),
   registerRuntime: (executablePath: string, kind?: string) =>
