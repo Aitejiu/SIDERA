@@ -211,6 +211,44 @@ describe('independent model and thinking settings', () => {
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
   });
 
+  it('keeps the failed save editable and traps both Tab directions from the dialog container', async () => {
+    const current = chat({});
+    let rejectUpdate!: (error: Error) => void;
+    const update = vi.spyOn(chatApi, 'updateSettings').mockReturnValue(
+      new Promise<ChatSummary>((_resolve, reject) => {
+        rejectUpdate = reject;
+      })
+    );
+    const onClose = vi.fn();
+    render(
+      <ChatSettingsDialog
+        chat={current}
+        role={role}
+        configs={[config]}
+        onClose={onClose}
+        onSaved={() => undefined}
+      />
+    );
+    fireEvent.click(screen.getAllByRole('checkbox')[0]!);
+    fireEvent.click(screen.getByRole('button', { name: '保存设置' }));
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByRole('button', { name: '保存中…' })).toBeDisabled());
+    await act(async () => {
+      rejectUpdate(new Error('样例保存失败'));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('样例保存失败'));
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toHaveFocus();
+    expect(screen.getByDisplayValue('opencode-go')).toBeEnabled();
+    fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(document, { key: 'Tab' });
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it('clears both fields independently when both are returned to follow', async () => {
     const current = chat({
       model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash', variant: 'max' },
