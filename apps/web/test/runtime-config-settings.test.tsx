@@ -75,6 +75,7 @@ function renderPage() {
   return render(
     <RuntimeConfigDetailPage
       runtimeConfigId="dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+      configs={[]}
       runtimes={[runtimeA, runtimeB]}
       credentials={[credential]}
       onBack={() => undefined}
@@ -130,6 +131,44 @@ describe('runtime config null/omit semantics', () => {
     );
   });
 
+  it('adopts a newer config revision published after a settled save before the next save', async () => {
+    const user = userEvent.setup();
+    api.updateRuntimeConfig.mockResolvedValue(config({ description: '提交说明', revision: 3 }));
+    const view = render(
+      <RuntimeConfigDetailPage
+        runtimeConfigId="dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        configs={[]}
+        runtimes={[runtimeA, runtimeB]}
+        credentials={[credential]}
+        onBack={() => undefined}
+        onOpenRuntime={() => undefined}
+        onOpenConnection={() => undefined}
+        onChanged={() => undefined}
+        onObjectTitle={() => undefined}
+      />
+    );
+    const description = await screen.findByLabelText('说明');
+    await user.clear(description);
+    await user.type(description, '提交说明');
+    view.rerender(
+      <RuntimeConfigDetailPage
+        runtimeConfigId="dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        configs={[config({ description: '服务端修订', revision: 2 })]}
+        runtimes={[runtimeA, runtimeB]}
+        credentials={[credential]}
+        onBack={() => undefined}
+        onOpenRuntime={() => undefined}
+        onOpenConnection={() => undefined}
+        onChanged={() => undefined}
+        onObjectTitle={() => undefined}
+      />
+    );
+    await waitFor(() => expect(screen.getByRole('button', { name: '保存运行配置' })).toBeInTheDocument());
+    await user.click(screen.getByRole('button', { name: '保存运行配置' }));
+    await waitFor(() => expect(api.updateRuntimeConfig).toHaveBeenCalled());
+    expect(api.updateRuntimeConfig.mock.calls.at(-1)?.[1]).toBe(2);
+  });
+
   it('preserves a newer edit and busy ownership across remount while an older save settles', async () => {
     const user = userEvent.setup();
     let resolveUpdate: (value: RuntimeConfigSummary) => void = () => undefined;
@@ -139,6 +178,7 @@ describe('runtime config null/omit semantics', () => {
     const first = render(
       <RuntimeConfigDetailPage
         runtimeConfigId="dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        configs={[]}
         runtimes={[runtimeA, runtimeB]}
         credentials={[credential]}
         onBack={() => undefined}
@@ -158,6 +198,7 @@ describe('runtime config null/omit semantics', () => {
     render(
       <RuntimeConfigDetailPage
         runtimeConfigId="dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        configs={[]}
         runtimes={[runtimeA, runtimeB]}
         credentials={[credential]}
         onBack={() => undefined}

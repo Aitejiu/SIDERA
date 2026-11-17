@@ -685,6 +685,7 @@ export function App() {
             key={roleId}
             roleId={roleId}
             configs={configs}
+            roles={roles}
             runtimes={runtimes}
             credentials={credentials}
             resources={resources}
@@ -747,6 +748,7 @@ export function App() {
           <RuntimeConfigDetailPage
             key={configId}
             runtimeConfigId={configId}
+            configs={configs}
             runtimes={runtimes}
             credentials={credentials}
             credentialsLoading={loadingCredentials}

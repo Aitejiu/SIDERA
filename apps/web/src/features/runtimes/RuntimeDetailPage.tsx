@@ -35,12 +35,17 @@ function statusText(status: string): string {
 
 function capabilityLabel(key: string): string {
   const labels: Record<string, string> = {
+    version: '版本探测',
+    metadata: '元数据',
+    session: 'Session',
+    move: '目录切换',
+    execution: '执行',
+    approvals: '审批',
     model_metadata: '模型元数据',
     managed_permissions: '受管权限',
     skills: 'Skills',
     mcp: 'MCP',
     memory: '记忆',
-    sessions: 'Session',
     attachments: '附件'
   };
   return labels[key] ?? '能力项';
@@ -48,6 +53,9 @@ function capabilityLabel(key: string): string {
 
 function capabilityReason(reason: string): string {
   const labels: Record<string, string> = {
+    'version-probed': '版本已探测',
+    w04a: '已接入',
+    'w04b-pending': '待完成核验',
     native_metadata: '原生公开元数据',
     native_permission: '原生权限接口',
     not_probed: '尚未探测',

@@ -11,7 +11,7 @@ import {
   readDraft,
   writeDraft
 } from '../../app/objectDrafts.js';
-import { beginObjectSave, completeObjectSave, useObjectSaving } from '../../app/objectSave.js';
+import { beginObjectSave, completeObjectSave, isObjectSaving, useObjectSaving } from '../../app/objectSave.js';
 import { ErrorNotice, StatusBadge } from '../config/layout.js';
 
 type CapabilityView = 'instructions' | 'skills' | 'mcp' | 'memory';
@@ -72,7 +72,9 @@ export function RoleCapabilities({
 
   const update = (next: string) => {
     bumpObjectEditVersion(key);
-    const nextDirty = next !== role.instructions;
+    // While a save is in flight the parent baseline may change on ACK; an edit
+    // back to the old value is still a user intent and must keep its draft.
+    const nextDirty = next !== role.instructions || isObjectSaving(key);
     setInstructions(next);
     setDirty(nextDirty);
     if (nextDirty) writeDraft(key, { instructions: next, dirty: true } satisfies InstructionDraft);
@@ -108,8 +110,11 @@ export function RoleCapabilities({
         const latestText = draft?.instructions ?? latest.current;
         const stillDirty = latestText !== next.instructions;
         setDirty(stillDirty);
-        // The later edit already wrote its draft. Do not overwrite or clear it
-        // from this (possibly unmounted) instance.
+        // Preserve an edit-back-to-old-value intent when the draft was not
+        // present; never overwrite a draft owned by a newer instance.
+        if (stillDirty && draft === undefined) {
+          writeDraft(key, { instructions: latestText, dirty: true } satisfies InstructionDraft);
+        }
         setNotice(`已保存提交时的指令（修订 ${next.revision}）；之后的编辑仍保留，未提交。`);
       }
     } catch (saveError) {

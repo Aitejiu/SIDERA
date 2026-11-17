@@ -128,6 +128,38 @@ describe('role instructions', () => {
     expect(screen.getByRole('button', { name: '保存指令' })).toBeEnabled();
   });
 
+  it('keeps an edit back to the original value when the earlier save settles', async () => {
+    const user = userEvent.setup();
+    let resolveUpdate: (value: RoleSummary) => void = () => undefined;
+    api.updateRole.mockImplementation(() => new Promise<RoleSummary>((resolve) => {
+      resolveUpdate = resolve;
+    }));
+    render(
+      <RoleCapabilities
+        role={role}
+        resources={[]}
+        resourcesError={null}
+        onChanged={() => undefined}
+        onReload={() => undefined}
+      />
+    );
+    const editor = screen.getByLabelText('角色指令');
+    await user.clear(editor);
+    await user.type(editor, '提交稿');
+    await user.click(screen.getByRole('button', { name: '保存指令' }));
+    await user.clear(editor);
+    await user.type(editor, '# 原始指令\n\n第一段');
+    await act(async () => {
+      resolveUpdate({ ...role, instructions: '提交稿', revision: 2 });
+    });
+    expect(screen.getByLabelText('角色指令')).toHaveValue('# 原始指令\n\n第一段');
+    expect(readDraft<{ instructions: string; dirty: boolean }>(draftKey('role', role.roleId, 'capabilities'))).toMatchObject({
+      instructions: '# 原始指令\n\n第一段',
+      dirty: true
+    });
+    expect(screen.getByRole('button', { name: '保存指令' })).toBeEnabled();
+  });
+
   it('keeps the Skill/MCP state read-only with an explicit W08 note', async () => {
     const user = userEvent.setup();
     render(

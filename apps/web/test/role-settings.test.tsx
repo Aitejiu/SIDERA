@@ -202,7 +202,7 @@ describe('role settings field independence', () => {
     expect(screen.getByRole('button', { name: '正在保存…' })).toBeDisabled();
     first.unmount();
 
-    render(
+    const second = render(
       <RoleSettings
         role={current}
         configs={configs}
@@ -228,6 +228,25 @@ describe('role settings field independence', () => {
     );
     expect(draft?.description).toBe('后来编辑的说明');
     expect(draft?.dirty).toContain('description');
+
+    second.rerender(
+      <RoleSettings
+        role={{ ...current, name: '提交时的名称', revision: 2 }}
+        configs={configs}
+        runtimes={[]}
+        credentials={[]}
+        onChanged={() => undefined}
+      />
+    );
+    api.updateRole.mockResolvedValue({
+      ...current,
+      name: '提交时的名称',
+      description: '后来编辑的说明',
+      revision: 3
+    });
+    await user.click(screen.getByRole('button', { name: '保存角色设置' }));
+    await waitFor(() => expect(api.updateRole).toHaveBeenCalledTimes(2));
+    expect(api.updateRole.mock.calls[1]?.[1]).toBe(2);
   });
 
   it('does not let a late submit ACK overwrite an edit made after the submission snapshot', async () => {

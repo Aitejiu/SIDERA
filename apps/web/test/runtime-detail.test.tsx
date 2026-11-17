@@ -26,16 +26,12 @@ const runtime: RuntimeInstallation = {
   executablePath: '/usr/local/bin/opencode',
   version: 'v2.2.7',
   capabilities: {
-    managed_permissions: {
-      status: 'supported',
-      reasonCode: 'native_permission',
-      constraints: { internal: true }
-    },
-    mcp: {
-      status: 'unsupported',
-      reasonCode: 'not_wired',
-      constraints: { reason: 'internal-note' }
-    }
+    version: { status: 'supported', reasonCode: 'version-probed', constraints: {} },
+    metadata: { status: 'supported', reasonCode: 'w04a', constraints: {} },
+    session: { status: 'supported', reasonCode: 'w04a', constraints: {} },
+    move: { status: 'supported', reasonCode: 'w04a', constraints: {} },
+    execution: { status: 'unconfirmed', reasonCode: 'w04b-pending', constraints: {} },
+    approvals: { status: 'unconfirmed', reasonCode: 'w04b-pending', constraints: {} }
   },
   registeredAt: '2026-11-18T00:00:00.000Z'
 };
@@ -62,12 +58,16 @@ describe('runtime detail information boundary', () => {
       />
     );
     expect(await screen.findByRole('heading', { name: /opencode · v2\.2\.7/ })).toBeVisible();
-    expect(screen.getByText('受管权限')).toBeVisible();
-    expect(screen.getByText('原生权限接口')).toBeVisible();
-    expect(screen.getByText('尚未接入')).toBeVisible();
-    expect(screen.queryByText('managed_permissions')).not.toBeInTheDocument();
-    expect(screen.queryByText('native_permission')).not.toBeInTheDocument();
-    expect(screen.queryByText(/internal-note/)).not.toBeInTheDocument();
+    expect(screen.getByText('版本探测')).toBeVisible();
+    expect(screen.getByText('元数据')).toBeVisible();
+    expect(screen.getByText('目录切换')).toBeVisible();
+    expect(screen.getByText('执行')).toBeVisible();
+    expect(screen.getByText('审批')).toBeVisible();
+    expect(screen.getByText('版本已探测')).toBeVisible();
+    expect(screen.getAllByText('待完成核验')).toHaveLength(2);
+    expect(screen.queryByText('version-probed')).not.toBeInTheDocument();
+    expect(screen.queryByText('w04a')).not.toBeInTheDocument();
+    expect(screen.queryByText('w04b-pending')).not.toBeInTheDocument();
     expect(screen.queryByText(runtime.runtimeId)).not.toBeInTheDocument();
     await waitFor(() => expect(screen.getByText('健康/在线')).toBeVisible());
     expect(screen.getByText('实际负载')).toBeVisible();

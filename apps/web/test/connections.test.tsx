@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { CredentialSummary, RuntimeConfigSummary } from '../src/features/chat/types.js';
@@ -81,7 +82,7 @@ describe('connections secret lifecycle', () => {
     const user = userEvent.setup();
     api.rotateCredential.mockRejectedValue(new Error('连接在写入后中断'));
     renderPage();
-    await user.click(screen.getByRole('button', { name: '轮换' }));
+    await user.click(screen.getByRole('button', { name: '轮换 fixture-key' }));
     const secret = screen.getByLabelText(/^新 Secret/);
     await user.type(secret, 'synthetic-secret-value');
     await user.click(screen.getByRole('button', { name: '轮换到 V3' }));
@@ -119,6 +120,41 @@ describe('connections secret lifecycle', () => {
     expect(screen.getByRole('button', { name: '关闭并去列表核对' })).toBeVisible();
   });
 
+  it('restores focus to the same credential action after a failure refresh rebuilds the table', async () => {
+    const user = userEvent.setup();
+    function RefreshingPage() {
+      const [loading, setLoading] = useState(false);
+      return (
+        <ConnectionsPage
+          credentials={[credential]}
+          configs={[config]}
+          loading={loading}
+          error={null}
+          onRetry={() => {
+            setLoading(true);
+            window.setTimeout(() => setLoading(false), 0);
+          }}
+          onChanged={() => undefined}
+        />
+      );
+    }
+    api.rotateCredential.mockRejectedValue(
+      new ApiError(502, 'credential_write_unknown', '密钥存储写入失败。', {
+        credentialId: credential.credentialId,
+        version: 3
+      })
+    );
+    render(<RefreshingPage />);
+    await user.click(screen.getByRole('button', { name: '轮换 fixture-key' }));
+    await user.type(screen.getByLabelText(/^新 Secret/), 'synthetic-secret-value');
+    await user.click(screen.getByRole('button', { name: /轮换到 V/ }));
+    await screen.findByRole('alert');
+    const rebuilt = await screen.findByRole('button', { name: '轮换 fixture-key' });
+    await waitFor(() => expect(rebuilt).toBeVisible());
+    await user.click(screen.getByRole('button', { name: '关闭并去列表核对' }));
+    await waitFor(() => expect(document.activeElement).toBe(rebuilt));
+  });
+
   it('keeps a known rotate failure on the original reference and clears the secret', async () => {
     const user = userEvent.setup();
     const onRetry = vi.fn();
@@ -130,7 +166,7 @@ describe('connections secret lifecycle', () => {
       })
     );
     renderPage(onRetry);
-    await user.click(screen.getByRole('button', { name: '轮换' }));
+    await user.click(screen.getByRole('button', { name: '轮换 fixture-key' }));
     await user.type(screen.getByLabelText(/^新 Secret/), 'synthetic-secret-value');
     await user.click(screen.getByRole('button', { name: /轮换到 V/ }));
     expect(await screen.findByRole('alert')).toHaveTextContent('原引用');

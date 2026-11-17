@@ -1088,7 +1088,7 @@
 
 .capabilities-layout {
   display: grid;
-  grid-template-columns: 208px minmax(0, 800px);
+  grid-template-columns: 208px minmax(0, 768px);
   align-items: start;
   gap: 28px;
 }
@@ -1146,7 +1146,9 @@
 }
 
 .instruction-card {
+  box-sizing: border-box;
   max-width: 768px;
+  padding-inline: 32px;
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
   background: var(--surface);
@@ -1180,8 +1182,8 @@
   background: var(--surface);
   color: var(--ink);
   font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 20px;
+  font-size: 13px;
+  line-height: 24px;
   resize: vertical;
 }
 

@@ -40,6 +40,7 @@ interface ConfigDraft {
 
 interface RuntimeConfigDetailPageProps {
   readonly runtimeConfigId: string;
+  readonly configs: readonly RuntimeConfigSummary[];
   readonly runtimes: readonly RuntimeInstallation[];
   readonly credentials: readonly CredentialSummary[];
   readonly credentialsLoading?: boolean;
@@ -92,6 +93,7 @@ function thinkingOf(form: {
 
 export function RuntimeConfigDetailPage({
   runtimeConfigId,
+  configs,
   runtimes,
   credentials,
   credentialsLoading = false,
@@ -168,6 +170,26 @@ export function RuntimeConfigDetailPage({
       request.current += 1;
     };
   }, [load]);
+  useEffect(() => {
+    const latest = configs.find((candidate) => candidate.runtimeConfigId === runtimeConfigId);
+    if (!latest || (config !== null && latest.revision <= config.revision)) return;
+    setConfig(latest);
+    if (readDraft<ConfigDraft>(key) === undefined) {
+      const form = formFromConfig(latest);
+      setName(form.name);
+      setDescription(form.description);
+      setRuntimeSelection(form.runtimeSelection);
+      setModelOverride(form.modelOverride);
+      setProviderId(form.providerId);
+      setModelId(form.modelId);
+      setVariant(form.variant);
+      setThinkingOverride(form.thinkingOverride);
+      setThinkingVariant(form.thinkingVariant);
+      setCredentialIds(form.credentialIds);
+      setDirty(new Set());
+    }
+  }, [config?.revision, configs, key, runtimeConfigId]);
+
 
   const saveDraft = (nextDirty: ReadonlySet<Field>, values: Omit<ConfigDraft, 'dirty'>) => {
     if (nextDirty.size === 0) clearDraft(key);

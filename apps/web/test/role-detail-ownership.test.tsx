@@ -50,6 +50,7 @@ const roleB = role('role-b', '角色 B');
 
 const props = {
   configs: [],
+  roles: [],
   runtimes: [],
   credentials: [],
   resources: [],
@@ -101,6 +102,22 @@ describe('role route object ownership', () => {
     });
     expect(screen.getByRole('heading', { name: '角色 B' })).toBeVisible();
     expect(screen.queryByRole('heading', { name: '角色 A' })).not.toBeInTheDocument();
+  });
+
+  it('adopts a newer role revision published by a settled save while mounted', async () => {
+    window.history.replaceState({}, '', '/roles/role-b');
+    api.getRole.mockResolvedValue(roleB);
+    const view = render(<RoleDetailPage roleId={roleB.roleId} {...props} />);
+    expect(await screen.findByRole('heading', { name: '角色 B' })).toBeVisible();
+    view.rerender(
+      <RoleDetailPage
+        roleId={roleB.roleId}
+        {...props}
+        roles={[{ ...roleB, name: '角色 B 新修订', revision: 2 }]}
+      />
+    );
+    expect(await screen.findByRole('heading', { name: '角色 B 新修订' })).toBeVisible();
+    expect(screen.getByText('修订 2')).toBeVisible();
   });
 
   it('syncs the visible role subview back to the URL when navigation clears the query', async () => {

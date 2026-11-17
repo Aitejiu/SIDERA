@@ -39,6 +39,7 @@ function readView(): RoleView {
 interface RoleDetailPageProps {
   readonly roleId: string;
   readonly configs: readonly RuntimeConfigSummary[];
+  readonly roles: readonly RoleSummary[];
   readonly runtimes: readonly RuntimeInstallation[];
   readonly credentials: readonly CredentialSummary[];
   readonly resources: readonly ResourceSummary[];
@@ -55,6 +56,7 @@ interface RoleDetailPageProps {
 export function RoleDetailPage({
   roleId,
   configs,
+  roles,
   runtimes,
   credentials,
   resources,
@@ -102,6 +104,13 @@ export function RoleDetailPage({
       request.current += 1;
     };
   }, [load]);
+
+  useEffect(() => {
+    const latest = roles.find((candidate) => candidate.roleId === roleId);
+    if (!latest || (role !== null && latest.revision <= role.revision)) return;
+    setRole(latest);
+    onObjectTitle(latest.name || '未命名角色');
+  }, [onObjectTitle, role?.revision, roleId, roles]);
 
   useEffect(() => {
     const sync = () => setView(readView());

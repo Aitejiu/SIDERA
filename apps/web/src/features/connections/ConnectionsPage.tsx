@@ -143,7 +143,12 @@ export function ConnectionsPage({
               <RefreshCw size={14} aria-hidden="true" />
               刷新
             </button>
-            <button type="button" className="primary-button" onClick={() => setDialog({ kind: 'create' })}>
+            <button
+              type="button"
+              className="primary-button"
+              data-credential-action="create"
+              onClick={() => setDialog({ kind: 'create' })}
+            >
               <Plus size={14} aria-hidden="true" />
               新建凭据
             </button>
@@ -267,6 +272,9 @@ export function ConnectionsPage({
                           <button
                             type="button"
                             className="quiet-button"
+                            aria-label={`轮换 ${credential.alias}`}
+                            data-credential-action="rotate"
+                            data-credential-id={credential.credentialId}
                             onClick={() => setDialog({ kind: 'rotate', credential })}
                           >
                             <RotateCcw size={13} aria-hidden="true" />
@@ -277,6 +285,8 @@ export function ConnectionsPage({
                             className="icon-button"
                             title="撤销凭据"
                             aria-label={`撤销 ${credential.alias}`}
+                            data-credential-action="revoke"
+                            data-credential-id={credential.credentialId}
                             onClick={() => setDialog({ kind: 'revoke', credential })}
                           >
                             <ShieldOff size={14} aria-hidden="true" />
@@ -315,6 +325,7 @@ export function ConnectionsPage({
         <CreateCredentialDialog
           onClose={() => setDialog(null)}
           onRefresh={onRetry}
+          fallbackFocus={() => credentialActionTarget('create', '')}
           onCreated={() => {
             setDialog(null);
             onChanged();
@@ -326,6 +337,7 @@ export function ConnectionsPage({
           credential={dialog.credential}
           onClose={() => setDialog(null)}
           onRefresh={onRetry}
+          fallbackFocus={() => credentialActionTarget('rotate', dialog.credential.credentialId)}
           onDone={() => {
             setDialog(null);
             onChanged();
@@ -336,6 +348,7 @@ export function ConnectionsPage({
           credential={dialog.credential}
           onClose={() => setDialog(null)}
           onRefresh={onRetry}
+          fallbackFocus={() => credentialActionTarget('revoke', dialog.credential.credentialId)}
           onDone={() => {
             setDialog(null);
             onChanged();
@@ -370,16 +383,28 @@ function SecretField({
   );
 }
 
+function credentialActionTarget(action: string, credentialId: string): HTMLElement | null {
+  const selector = credentialId === ''
+    ? `[data-credential-action="${action}"]`
+    : `[data-credential-action="${action}"][data-credential-id="${credentialId}"]`;
+  return (
+    document.querySelector<HTMLElement>(selector) ??
+    document.querySelector<HTMLElement>('.config-page__header h1')
+  );
+}
+
 function CreateCredentialDialog({
   onClose,
   onRefresh,
   onCreated,
-  onError
+  onError,
+  fallbackFocus
 }: {
   readonly onClose: () => void;
   readonly onRefresh: () => void;
   readonly onCreated: () => void;
   readonly onError: (message: string) => void;
+  readonly fallbackFocus: () => HTMLElement | null;
 }) {
   const [alias, setAlias] = useState('');
   const [secret, setSecret] = useState('');
@@ -425,6 +450,7 @@ function CreateCredentialDialog({
       description="手工录入。不会读取 Native 账号、现有 auth 文件或全局环境变量。"
       onClose={close}
       busy={busy}
+      fallbackFocus={fallbackFocus}
       footer={
         failed ? (
           <button type="button" className="primary-button" onClick={close} disabled={busy}>
@@ -475,12 +501,14 @@ function RotateCredentialDialog({
   credential,
   onClose,
   onRefresh,
-  onDone
+  onDone,
+  fallbackFocus
 }: {
   readonly credential: CredentialSummary;
   readonly onClose: () => void;
   readonly onRefresh: () => void;
   readonly onDone: () => void;
+  readonly fallbackFocus: () => HTMLElement | null;
 }) {
   const [secret, setSecret] = useState('');
   const [busy, setBusy] = useState(false);
@@ -528,6 +556,7 @@ function RotateCredentialDialog({
       description="只替换这个凭据引用的 Secret，不改变 alias、来源或运行配置引用。"
       onClose={close}
       busy={busy}
+      fallbackFocus={fallbackFocus}
       footer={
         failed ? (
           <button type="button" className="primary-button" onClick={close} disabled={busy}>
@@ -567,12 +596,14 @@ function RevokeCredentialDialog({
   credential,
   onClose,
   onRefresh,
-  onDone
+  onDone,
+  fallbackFocus
 }: {
   readonly credential: CredentialSummary;
   readonly onClose: () => void;
   readonly onRefresh: () => void;
   readonly onDone: () => void;
+  readonly fallbackFocus: () => HTMLElement | null;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -605,6 +636,7 @@ function RevokeCredentialDialog({
       description="撤销会从本机凭据存储删除该引用的 Secret；角色/运行配置中的引用不会被自动替换。"
       onClose={onClose}
       busy={busy}
+      fallbackFocus={fallbackFocus}
       footer={
         failed ? (
           <button type="button" className="primary-button" onClick={onClose} disabled={busy}>

@@ -9,6 +9,7 @@ interface DialogProps {
   readonly onClose: () => void;
   readonly busy?: boolean;
   readonly className?: string;
+  readonly fallbackFocus?: () => HTMLElement | null;
 }
 
 function focusable(root: HTMLElement): HTMLElement[] {
@@ -26,11 +27,14 @@ export function Dialog({
   footer,
   onClose,
   busy = false,
-  className
+  className,
+  fallbackFocus
 }: DialogProps) {
   const titleId = useId();
   const descriptionId = useId();
   const panel = useRef<HTMLDivElement>(null);
+  const fallbackRef = useRef(fallbackFocus);
+  fallbackRef.current = fallbackFocus;
   // Capture before autoFocus moves focus into the dialog during commit.
   const returnFocus = useRef<HTMLElement | null>(
     document.activeElement instanceof HTMLElement ? document.activeElement : null
@@ -41,6 +45,7 @@ export function Dialog({
     (first ?? panel.current)?.focus();
     return () => {
       if (returnFocus.current?.isConnected) returnFocus.current.focus();
+      else fallbackRef.current?.()?.focus();
     };
   }, []);
 
