@@ -103,6 +103,36 @@ describe('role work stages', () => {
     await waitFor(() => expect(screen.getAllByText('还没有工作记录').length).toBeGreaterThan(0));
   });
 
+  it('collapses and expands a stage while preserving its real empty/list content', async () => {
+    const user = userEvent.setup();
+    render(<RoleWork role={role} chats={[chat()]} onOpenChat={() => undefined} />);
+    await screen.findByText(/排队中的输入/);
+    const toggle = screen.getByRole('button', { name: '折叠待处理' });
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(toggle).toHaveAccessibleName('展开待处理');
+    expect(screen.queryByText(/排队中的输入/)).not.toBeInTheDocument();
+    await user.click(toggle);
+    expect(screen.getByText(/排队中的输入/)).toBeVisible();
+  });
+
+  it('reads all input pages before deciding the latest/pending stage', async () => {
+    const all = Array.from({ length: 201 }, (_, index) => ({
+      ...input(index === 200 ? 'pending' : 'succeeded', `第 ${index + 1} 条输入`),
+      inputId: `input-${index + 1}`,
+      queueOrder: index + 1
+    }));
+    api.listInputs.mockImplementation(async (_chatId, afterOrder = 0, limit = 200) =>
+      all.filter((item) => item.queueOrder > afterOrder).slice(0, limit)
+    );
+    render(<RoleWork role={role} chats={[chat()]} onOpenChat={() => undefined} />);
+    expect(await screen.findByText(/第 201 条输入/)).toBeVisible();
+    expect(screen.getByText(/待处理 1/)).toBeVisible();
+    expect(api.listInputs).toHaveBeenCalledWith('22222222-2222-4222-8222-222222222222', 0, 200);
+    expect(api.listInputs).toHaveBeenCalledWith('22222222-2222-4222-8222-222222222222', 200, 200);
+  });
+
   it('keeps readable stages when one chat input read fails', async () => {
     api.listInputs.mockRejectedValue(new Error('输入服务不可用'));
     render(<RoleWork role={role} chats={[chat()]} onOpenChat={() => undefined} />);

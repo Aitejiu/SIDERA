@@ -123,9 +123,53 @@ export function ModelInspectionCard({
       {result ? (
         <div className="config-inspection__result" role="status">
           <p>观察状态：{statusText(result.status)} · Provider {result.providers.length} · Model {result.models.length}</p>
-          {result.providers.length > 0 ? <p>Provider：{result.providers.map((item) => item.providerId).join('、')}</p> : null}
-          {result.models.length > 0 ? <p>Model：{result.models.slice(0, 6).map((item) => `${item.modelId}${item.variants.length ? ` (${item.variants.join('/')})` : ''}`).join('、')}{result.models.length > 6 ? '…' : ''}</p> : null}
-          {result.selection ? <p>选定模型：{selectionText(result.selection.status, result.selection.reasonCode)}</p> : null}
+          <section className="inspection-section" aria-labelledby="inspection-providers">
+            <h4 id="inspection-providers">Providers</h4>
+            {result.providers.length === 0 ? (
+              <p className="config-muted">未观察到 Provider。</p>
+            ) : (
+              <ul className="inspection-list">
+                {result.providers.map((provider) => (
+                  <li key={provider.providerId}>
+                    <strong>{provider.name}</strong>
+                    <span>{provider.providerId}</span>
+                    <span className={provider.canonicalProviderId === undefined ? 'config-warning' : 'config-muted'}>
+                      {provider.canonicalProviderId === undefined
+                        ? 'canonical 未核验'
+                        : `canonical ${provider.canonicalProviderId}`}
+                    </span>
+                    <span>{activationText(provider.activation)}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+          <section className="inspection-section" aria-labelledby="inspection-models">
+            <h4 id="inspection-models">Models</h4>
+            {result.models.length === 0 ? (
+              <p className="config-muted">未观察到 Model。</p>
+            ) : (
+              <ul className="inspection-list">
+                {result.models.map((model) => (
+                  <li key={`${model.providerId}:${model.modelId}`}>
+                    <strong>{model.modelId}</strong>
+                    <span>{model.providerId} · {model.name}</span>
+                    <span>
+                      variants {model.variants.length === 0 ? '未提供' : model.variants.join(' / ')}
+                    </span>
+                    <span>{model.enabled ? '可用' : '已禁用'}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+          {result.selection ? (
+            <p>
+              选定模型：{result.selection.requestedModel.providerId} / {result.selection.requestedModel.modelId}
+              {result.selection.requestedModel.variant ? ` · ${result.selection.requestedModel.variant}` : ''} ·{' '}
+              {selectionText(result.selection.status, result.selection.reasonCode)}
+            </p>
+          ) : null}
           <p className="config-card__note">目录是实际观察快照，不代表完整模型市场或真实 Provider 推理通过。</p>
         </div>
       ) : null}
@@ -134,10 +178,27 @@ export function ModelInspectionCard({
 }
 
 function statusText(status: string): string {
-  return status === 'observed' ? '已观察' : status === 'unconfirmed' ? '未确认' : status === 'unsupported' ? '不支持' : status;
+  return status === 'observed' ? '已观察' : status === 'unconfirmed' ? '未确认' : status === 'unsupported' ? '不支持' : '状态未确认';
+}
+function activationText(activation: string): string {
+  return activation === 'enabled' ? '已启用' : '启用状态未核验';
 }
 function selectionText(status: string, reason: string | undefined): string {
   if (status === 'matched') return '元数据匹配（未验证认证/推理）';
-  if (status === 'mismatch') return `不匹配${reason ? ` · ${reason}` : ''}`;
-  return `未核验${reason ? ` · ${reason}` : ''}`;
+  const reasonText = selectionReason(reason);
+  if (status === 'mismatch') return `不匹配：${reasonText}`;
+  return `未核验：${reasonText}`;
+}
+function selectionReason(reason: string | undefined): string {
+  const labels: Record<string, string> = {
+    canonical_mismatch: 'Provider canonical 与请求不一致',
+    canonical_unverified: 'Provider canonical 未核验',
+    provider_not_observed: '未观察到所选 Provider',
+    model_not_observed: '未观察到所选模型',
+    model_disabled: '所选模型已禁用',
+    variant_unverified: 'variant 未核验',
+    variant_not_observed: '未观察到所选 variant',
+    metadata_unconfirmed: 'metadata 未确认'
+  };
+  return reason === undefined ? '原因未确认' : labels[reason] ?? '原因未确认';
 }

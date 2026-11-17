@@ -37,6 +37,52 @@ type DialogState =
   | { readonly kind: 'rotate'; readonly credential: CredentialSummary }
   | { readonly kind: 'revoke'; readonly credential: CredentialSummary };
 
+interface CredentialFailureRef {
+  readonly credentialId: string;
+  readonly version: number;
+  readonly currentVersion?: number;
+  readonly failureCode?: string;
+}
+
+function credentialFailureRef(
+  error: unknown,
+  expectedId?: string
+): CredentialFailureRef | null {
+  if (!(error instanceof ApiError)) return null;
+  const details = error.details;
+  const rawId = details?.credentialId;
+  const id =
+    typeof rawId === 'string'
+      ? rawId
+      : details?.kind === 'Credential' && typeof details?.id === 'string'
+        ? details.id
+        : undefined;
+  const version =
+    typeof details?.version === 'number'
+      ? details.version
+      : typeof details?.currentRevision === 'number'
+        ? details.currentRevision
+        : undefined;
+  if (id === undefined || version === undefined) return null;
+  if (expectedId !== undefined && id !== expectedId) return null;
+  return {
+    credentialId: id,
+    version,
+    ...(typeof details?.currentRevision === 'number'
+      ? { currentVersion: details.currentRevision }
+      : {}),
+    ...(typeof details?.failureCode === 'string' ? { failureCode: details.failureCode } : {})
+  };
+}
+
+function credentialFailureText(code: string | undefined): string {
+  if (code === undefined) return '原因未确认';
+  if (code.includes('locked')) return '本机密钥存储已锁定';
+  if (code.includes('unavailable')) return '本机密钥存储不可用';
+  if (code.includes('unknown')) return '写入结果未知';
+  return '凭据写入失败，请核对或轮换';
+}
+
 function credentialTone(status: CredentialSummary['status']): StatusTone {
   if (status === 'active') return 'complete';
   if (status === 'failed') return 'blocked';
@@ -187,7 +233,7 @@ export function ConnectionsPage({
                         </span>
                         <div>
                           <strong className="config-strong" title={credential.alias}>{credential.alias}</strong>
-                          <span className="config-subline config-mono">{credential.credentialId}</span>
+                          <span className="config-subline">本机凭据引用</span>
                         </div>
                       </div>
                     </td>
@@ -197,7 +243,9 @@ export function ConnectionsPage({
                         {statusLabel(credential.status)}
                       </StatusBadge>
                       {credential.failureCode ? (
-                        <span className="config-subline config-subline--warn">{credential.failureCode}</span>
+                        <span className="config-subline config-subline--warn">
+                          {credentialFailureText(credential.failureCode)}
+                        </span>
                       ) : null}
                     </td>
                     <td>V{credential.version}</td>
@@ -266,6 +314,7 @@ export function ConnectionsPage({
       {dialog?.kind === 'create' ? (
         <CreateCredentialDialog
           onClose={() => setDialog(null)}
+          onRefresh={onRetry}
           onCreated={() => {
             setDialog(null);
             onChanged();
@@ -323,10 +372,12 @@ function SecretField({
 
 function CreateCredentialDialog({
   onClose,
+  onRefresh,
   onCreated,
   onError
 }: {
   readonly onClose: () => void;
+  readonly onRefresh: () => void;
   readonly onCreated: () => void;
   readonly onError: (message: string) => void;
 }) {
@@ -334,6 +385,8 @@ function CreateCredentialDialog({
   const [secret, setSecret] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [failedRef, setFailedRef] = useState<CredentialFailureRef | null>(null);
+  const [failed, setFailed] = useState(false);
 
   const close = () => {
     setSecret('');
@@ -341,7 +394,7 @@ function CreateCredentialDialog({
   };
 
   const submit = async () => {
-    if (busy) return;
+    if (busy || failed) return;
     setBusy(true);
     setError(null);
     try {
@@ -350,8 +403,16 @@ function CreateCredentialDialog({
       onCreated();
     } catch (createError) {
       setSecret('');
+      setFailed(true);
+      onRefresh();
+      const ref = credentialFailureRef(createError);
+      setFailedRef(ref);
       const message = createError instanceof Error ? createError.message : String(createError);
-      setError(`${message}（Secret 已清空；alias 保留，可核对后重新提交。）`);
+      setError(
+        ref === null
+          ? `${message}（Secret 已清空；alias 保留。结果没有可核对的响应引用，请关闭后核对列表，不会自动新建替代引用。）`
+          : `${message}（Secret 已清空；alias 保留。凭据引用 ${ref.credentialId} 已创建，请核对后再沿原引用轮换或撤销，不要重新新建。）`
+      );
       onError(message);
     } finally {
       setBusy(false);
@@ -365,25 +426,44 @@ function CreateCredentialDialog({
       onClose={close}
       busy={busy}
       footer={
-        <>
-          <button type="button" className="quiet-button" onClick={close} disabled={busy}>取消</button>
-          <button
-            type="button"
-            className="primary-button"
-            onClick={() => void submit()}
-            disabled={busy || alias.trim() === '' || secret === ''}
-          >
-            {busy ? '正在写入…' : '保存凭据'}
+        failed ? (
+          <button type="button" className="primary-button" onClick={close} disabled={busy}>
+            关闭并去列表核对
           </button>
-        </>
+        ) : (
+          <>
+            <button type="button" className="quiet-button" onClick={close} disabled={busy}>取消</button>
+            <button
+              type="button"
+              className="primary-button"
+              onClick={() => void submit()}
+              disabled={busy || alias.trim() === '' || secret === ''}
+            >
+              {busy ? '正在写入…' : '保存凭据'}
+            </button>
+          </>
+        )
       }
     >
       <div className="config-form">
         <label className="field">
           <span>Alias</span>
-          <input value={alias} onChange={(event) => setAlias(event.target.value)} maxLength={200} autoFocus />
+          <input
+            value={alias}
+            onChange={(event) => setAlias(event.target.value)}
+            maxLength={200}
+            disabled={failed || busy}
+            autoFocus
+          />
           <small>只用于本机识别，不能包含 Secret。</small>
         </label>
+        {failedRef ? (
+          <dl className="config-facts config-facts--inline">
+            <div><dt>已创建引用</dt><dd className="config-mono">{failedRef.credentialId}</dd></div>
+            <div><dt>版本</dt><dd>V{failedRef.version}</dd></div>
+            <div><dt>失败</dt><dd>{credentialFailureText(failedRef.failureCode)}</dd></div>
+          </dl>
+        ) : null}
         <SecretField value={secret} onChange={setSecret} />
         {error ? <p className="form-error" role="alert">{error}</p> : null}
       </div>
@@ -406,6 +486,7 @@ function RotateCredentialDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [unknown, setUnknown] = useState(false);
+  const [failed, setFailed] = useState(false);
 
   const close = () => {
     setSecret('');
@@ -413,7 +494,7 @@ function RotateCredentialDialog({
   };
 
   const submit = async () => {
-    if (busy) return;
+    if (busy || failed) return;
     setBusy(true);
     setError(null);
     setUnknown(false);
@@ -423,22 +504,17 @@ function RotateCredentialDialog({
       onDone();
     } catch (rotateError) {
       setSecret('');
-      const conflict =
-        rotateError instanceof ApiError &&
-        rotateError.details?.kind === 'Credential' &&
-        rotateError.details?.id === credential.credentialId;
-      if (conflict) {
-        const currentVersion = rotateError.details?.currentRevision;
-        setError(
-          `${rotateError.message} 原引用已变化（提交 V${credential.version}${
-            typeof currentVersion === 'number' ? `，当前 V${currentVersion}` : ''
-          }）；Secret 已清空，请回到列表核对最新版本后再操作。`
-        );
-      } else {
+      setFailed(true);
+      onRefresh();
+      const ref = credentialFailureRef(rotateError, credential.credentialId);
+      if (ref === null) {
         setUnknown(true);
-        onRefresh();
         setError(
           `${rotateError instanceof Error ? rotateError.message : String(rotateError)} 写入结果未知：没有可核对的响应引用，Secret 已清空。请刷新列表核对，不会自动重试或改投其他引用。`
+        );
+      } else {
+        setError(
+          `${rotateError instanceof Error ? rotateError.message : String(rotateError)} 原引用 ${ref.credentialId} 已核对（提交 V${credential.version}，当前 V${ref.version}）；Secret 已清空，请回到列表核对后再操作。`
         );
       }
     } finally {
@@ -453,19 +529,25 @@ function RotateCredentialDialog({
       onClose={close}
       busy={busy}
       footer={
-        <>
-          <button type="button" className="quiet-button" onClick={close} disabled={busy}>
-            {unknown ? '关闭并去列表核对' : '取消'}
+        failed ? (
+          <button type="button" className="primary-button" onClick={close} disabled={busy}>
+            关闭并去列表核对
           </button>
-          <button
-            type="button"
-            className="primary-button"
-            onClick={() => void submit()}
-            disabled={busy || secret === ''}
-          >
-            {busy ? '正在写入…' : `轮换到 V${credential.version + 1}`}
-          </button>
-        </>
+        ) : (
+          <>
+            <button type="button" className="quiet-button" onClick={close} disabled={busy}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="primary-button"
+              onClick={() => void submit()}
+              disabled={busy || secret === ''}
+            >
+              {busy ? '正在写入…' : `轮换到 V${credential.version + 1}`}
+            </button>
+          </>
+        )
       }
     >
       <div className="config-form">
@@ -494,33 +576,24 @@ function RevokeCredentialDialog({
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [unknown, setUnknown] = useState(false);
+  const [failed, setFailed] = useState(false);
 
   const submit = async () => {
-    if (busy) return;
+    if (busy || failed) return;
     setBusy(true);
     setError(null);
-    setUnknown(false);
     try {
       await chatApi.revokeCredential(credential.credentialId, credential.version);
       onDone();
     } catch (revokeError) {
-      const conflict =
-        revokeError instanceof ApiError &&
-        revokeError.details?.kind === 'Credential' &&
-        revokeError.details?.id === credential.credentialId;
-      const currentVersion = conflict ? revokeError.details?.currentRevision : undefined;
+      setFailed(true);
+      onRefresh();
+      const ref = credentialFailureRef(revokeError, credential.credentialId);
       setError(
-        conflict
-          ? `${revokeError.message} 原引用已变化（提交 V${credential.version}${
-              typeof currentVersion === 'number' ? `，当前 V${currentVersion}` : ''
-            }）；请回到列表核对后再操作。`
-          : `${revokeError instanceof Error ? revokeError.message : String(revokeError)} 撤销结果未知；请刷新列表核对，不会自动重试。`
+        ref === null
+          ? `${revokeError instanceof Error ? revokeError.message : String(revokeError)} 撤销结果未知；请刷新列表核对，不会自动重试。`
+          : `${revokeError instanceof Error ? revokeError.message : String(revokeError)} 原引用 ${ref.credentialId} 已核对（提交 V${credential.version}，当前 V${ref.version}）；请回到列表核对后再操作。`
       );
-      if (!conflict) {
-        setUnknown(true);
-        onRefresh();
-      }
     } finally {
       setBusy(false);
     }
@@ -533,14 +606,20 @@ function RevokeCredentialDialog({
       onClose={onClose}
       busy={busy}
       footer={
-        <>
-          <button type="button" className="quiet-button" onClick={onClose} disabled={busy}>
-            {unknown ? '关闭并去列表核对' : '取消'}
+        failed ? (
+          <button type="button" className="primary-button" onClick={onClose} disabled={busy}>
+            关闭并去列表核对
           </button>
-          <button type="button" className="primary-button" onClick={() => void submit()} disabled={busy}>
-            {busy ? '正在撤销…' : `撤销 ${credential.alias}`}
-          </button>
-        </>
+        ) : (
+          <>
+            <button type="button" className="quiet-button" onClick={onClose} disabled={busy}>
+              取消
+            </button>
+            <button type="button" className="primary-button" onClick={() => void submit()} disabled={busy}>
+              {busy ? '正在撤销…' : `撤销 ${credential.alias}`}
+            </button>
+          </>
+        )
       }
     >
       <div className="config-form">

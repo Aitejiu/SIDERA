@@ -4,7 +4,14 @@ import { BookOpen, Boxes, Brain, FileText, PlugZap } from 'lucide-react';
 import type { ResourceKind, ResourceSummary, RoleSummary } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
 import { ChatMarkdown } from '../chat/ChatMarkdown.js';
-import { clearDraft, draftKey, readDraft, writeDraft } from '../../app/objectDrafts.js';
+import {
+  bumpObjectEditVersion,
+  clearDraft,
+  draftKey,
+  readDraft,
+  writeDraft
+} from '../../app/objectDrafts.js';
+import { beginObjectSave, completeObjectSave, useObjectSaving } from '../../app/objectSave.js';
 import { ErrorNotice, StatusBadge } from '../config/layout.js';
 
 type CapabilityView = 'instructions' | 'skills' | 'mcp' | 'memory';
@@ -39,14 +46,18 @@ export function RoleCapabilities({
   onReload
 }: RoleCapabilitiesProps) {
   const [view, setView] = useState<CapabilityView>('instructions');
+  const [instructionMode, setInstructionMode] = useState<'edit' | 'preview'>('edit');
   const key = draftKey('role', role.roleId, 'capabilities');
   const stored = readDraft<InstructionDraft>(key);
   const [instructions, setInstructions] = useState(stored?.instructions ?? role.instructions);
   const [dirty, setDirty] = useState(stored?.dirty ?? false);
-  const [busy, setBusy] = useState(false);
+  const [localBusy, setLocalBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const editVersion = useRef(0);
+  const latest = useRef(instructions);
+  latest.current = instructions;
+  const saving = useObjectSaving(key);
+  const busy = localBusy || saving;
 
   useEffect(() => {
     const draft = readDraft<InstructionDraft>(key);
@@ -60,7 +71,7 @@ export function RoleCapabilities({
   }, [key, role.instructions, role.revision]);
 
   const update = (next: string) => {
-    editVersion.current += 1;
+    bumpObjectEditVersion(key);
     const nextDirty = next !== role.instructions;
     setInstructions(next);
     setDirty(nextDirty);
@@ -70,9 +81,14 @@ export function RoleCapabilities({
 
   const save = async () => {
     if (busy || !dirty) return;
+    const token = beginObjectSave(key);
+    if (token === null) {
+      setError('保存正在进行中，请稍候。');
+      return;
+    }
     const submitted = instructions;
-    const version = editVersion.current;
-    setBusy(true);
+    let settled = false;
+    setLocalBusy(true);
     setError(null);
     setNotice(null);
     try {
@@ -80,22 +96,27 @@ export function RoleCapabilities({
         instructions: submitted
       });
       onChanged(next);
-      if (editVersion.current === version) {
+      const settlement = completeObjectSave(token);
+      settled = true;
+      if (!settlement.editedSince) {
         setInstructions(next.instructions);
         setDirty(false);
         clearDraft(key);
         setNotice(`已保存修订 ${next.revision}。`);
       } else {
-        const stillDirty = instructions !== next.instructions;
+        const draft = readDraft<InstructionDraft>(key);
+        const latestText = draft?.instructions ?? latest.current;
+        const stillDirty = latestText !== next.instructions;
         setDirty(stillDirty);
-        if (stillDirty) writeDraft(key, { instructions, dirty: true } satisfies InstructionDraft);
-        else clearDraft(key);
+        // The later edit already wrote its draft. Do not overwrite or clear it
+        // from this (possibly unmounted) instance.
         setNotice(`已保存提交时的指令（修订 ${next.revision}）；之后的编辑仍保留，未提交。`);
       }
     } catch (saveError) {
+      if (!settled) completeObjectSave(token);
       setError(saveError instanceof Error ? saveError.message : String(saveError));
     } finally {
-      setBusy(false);
+      setLocalBusy(false);
     }
   };
 
@@ -134,9 +155,6 @@ export function RoleCapabilities({
                 <h2>角色指令</h2>
                 <p>一个完整的 Catalog instructions 字段；保存会写入新修订，不影响共用运行配置。</p>
               </div>
-              <span className="config-char-count" role="status">
-                {instructions.length.toLocaleString()} / 100,000 字符
-              </span>
             </header>
             {error ? (
               <ErrorNotice
@@ -146,28 +164,48 @@ export function RoleCapabilities({
               />
             ) : null}
             {notice ? <p className="config-success" role="status">{notice}</p> : null}
-            <div className="instruction-editor">
-              <label className="instruction-editor__field">
-                <span className="sr-only">角色指令</span>
-                <textarea
-                  value={instructions}
-                  onChange={(event) => update(event.target.value)}
-                  maxLength={100000}
-                  spellCheck={false}
-                  aria-label="角色指令"
-                />
-              </label>
-              <div className="instruction-editor__preview" aria-label="指令预览">
-                <div className="config-section__header">
-                  <h3>预览</h3>
-                  <span className="config-section__hint">Markdown</span>
+            <div className="instruction-card">
+              <div className="instruction-card__toolbar">
+                <div className="segmented" role="group" aria-label="指令显示">
+                  <button
+                    type="button"
+                    aria-pressed={instructionMode === 'edit'}
+                    onClick={() => setInstructionMode('edit')}
+                  >
+                    编辑
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={instructionMode === 'preview'}
+                    onClick={() => setInstructionMode('preview')}
+                  >
+                    预览
+                  </button>
                 </div>
-                {instructions.trim() === '' ? (
-                  <p className="config-muted-block">还没有指令。保存空值会保留空指令，不会套用隐藏默认文案。</p>
-                ) : (
-                  <ChatMarkdown source={instructions} />
-                )}
+                <span className="config-char-count" role="status">
+                  {instructions.length.toLocaleString()} / 100,000 字符
+                </span>
               </div>
+              {instructionMode === 'edit' ? (
+                <label className="instruction-card__field">
+                  <span className="sr-only">角色指令</span>
+                  <textarea
+                    value={instructions}
+                    onChange={(event) => update(event.target.value)}
+                    maxLength={100000}
+                    spellCheck={false}
+                    aria-label="角色指令"
+                  />
+                </label>
+              ) : (
+                <div className="instruction-card__preview" aria-label="指令预览">
+                  {instructions.trim() === '' ? (
+                    <p className="config-muted-block">还没有指令。保存空值会保留空指令，不会套用隐藏默认文案。</p>
+                  ) : (
+                    <ChatMarkdown source={instructions} />
+                  )}
+                </div>
+              )}
             </div>
             <div className="config-actions">
               <button type="button" className="quiet-button" disabled={!dirty || busy} onClick={() => update(role.instructions)}>
@@ -196,6 +234,14 @@ export function RoleCapabilities({
       </div>
     </div>
   );
+}
+
+function resourceKindLabel(kind: ResourceKind | undefined): string {
+  if (kind === 'skill') return 'Skill';
+  if (kind === 'mcp') return 'MCP';
+  if (kind === 'memory') return '记忆';
+  if (kind === 'integration') return '集成';
+  return '类型未确认';
 }
 
 function kindMatches(view: CapabilityView, kind: ResourceKind | undefined): boolean {
@@ -256,7 +302,7 @@ function ResourceList({
                   {entry.resource?.archived ? '已归档' : entry.resource?.runnable ? '可用' : '待补配置'}
                 </StatusBadge>
                 <span>修订 {entry.ref.revision}</span>
-                <span>{entry.resource?.kind ?? 'kind 未确认'}</span>
+                <span>{resourceKindLabel(entry.resource?.kind)}</span>
               </div>
             </li>
           ))}

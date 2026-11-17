@@ -241,6 +241,10 @@
   background: #fbfbfc;
 }
 
+.config-table td.config-nowrap {
+  white-space: nowrap;
+}
+
 .config-table td:last-child {
   text-align: right;
 }
@@ -336,6 +340,59 @@
   line-height: 18px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.config-row-clickable {
+  cursor: pointer;
+}
+
+.config-row-clickable:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.row-menu {
+  position: relative;
+  display: inline-flex;
+}
+
+.row-menu__panel {
+  position: fixed;
+  z-index: 90;
+  display: grid;
+  width: 168px;
+  padding: 4px;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: 0 8px 24px rgb(15 23 42 / 8%), 0 2px 6px rgb(15 23 42 / 5%);
+}
+
+.row-menu__item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--ink);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.row-menu__item:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.row-menu__item--danger {
+  color: var(--blocked);
+}
+
+.row-menu__item:disabled {
+  opacity: 0.5;
 }
 
 .config-row-actions {
@@ -841,6 +898,27 @@
   border-radius: var(--radius-md);
 }
 
+.config-usage {
+  margin: 16px 0 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.config-usage h3 {
+  margin: 0 0 6px;
+  color: var(--secondary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+}
+
+.config-usage > p {
+  margin: 0;
+  color: var(--faint);
+  font-size: 10px;
+  line-height: 15px;
+}
+
 .config-missing {
   display: grid;
   gap: 2px;
@@ -889,6 +967,33 @@
   padding: 10px 12px;
   border-bottom: 1px solid var(--line);
   background: #fafafa;
+}
+
+.work-stage__toggle {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.work-stage__toggle > svg {
+  align-self: center;
+  color: var(--muted);
+}
+
+.work-stage__toggle:hover h2 {
+  color: var(--ink);
+}
+
+.work-stage__toggle > span {
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 
 .work-stage__header h2 {
@@ -983,31 +1088,31 @@
 
 .capabilities-layout {
   display: grid;
-  grid-template-columns: 190px minmax(0, 1fr);
+  grid-template-columns: 208px minmax(0, 800px);
   align-items: start;
-  gap: 24px;
+  gap: 28px;
 }
 
 .capabilities-nav {
   display: grid;
   gap: 2px;
-  padding: 4px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
 }
 
 .capabilities-nav > button {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 32px;
-  padding: 0 8px;
+  min-height: 36px;
+  padding: 0 12px;
   border: 0;
   border-radius: var(--radius-md);
   background: transparent;
   color: var(--secondary);
-  font-size: 12px;
+  font-size: 13px;
   text-align: left;
   cursor: pointer;
 }
@@ -1040,26 +1145,38 @@
   font-variant-numeric: tabular-nums;
 }
 
-.instruction-editor {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  align-items: stretch;
-  gap: 16px;
-  min-height: 420px;
+.instruction-card {
+  max-width: 768px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  overflow: hidden;
 }
 
-.instruction-editor__field {
+.instruction-card__toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.instruction-card__toolbar .segmented > button {
+  min-height: 24px;
+  padding: 0 8px;
+}
+
+.instruction-card__field {
   display: flex;
   min-width: 0;
-  min-height: 0;
 }
 
-.instruction-editor__field textarea {
+.instruction-card__field textarea {
   width: 100%;
   min-height: 420px;
-  padding: 12px;
-  border: 1px solid var(--control-border);
-  border-radius: var(--radius-lg);
+  padding: 14px;
+  border: 0;
   background: var(--surface);
   color: var(--ink);
   font-family: var(--font-mono);
@@ -1068,13 +1185,14 @@
   resize: vertical;
 }
 
-.instruction-editor__preview {
-  min-width: 0;
-  min-height: 0;
-  padding: 12px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
+.instruction-card__field textarea:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.instruction-card__preview {
+  min-height: 420px;
+  padding: 14px;
   overflow-y: auto;
 }
 
@@ -1088,13 +1206,9 @@
 }
 
 .config-actions--sticky {
-  position: sticky;
-  bottom: -1px;
-  z-index: 5;
   margin-top: 20px;
   padding: 10px 0;
   border-top: 1px solid var(--line);
-  background: var(--canvas);
 }
 
 .config-dirty-note {
@@ -1614,16 +1728,6 @@
   font-size: 10px;
 }
 
-.capability-list__constraints {
-  grid-column: 1 / -1;
-  padding: 4px 6px;
-  border-radius: var(--radius-sm);
-  background: var(--inset);
-  color: var(--muted);
-  font-family: var(--font-mono);
-  font-size: 10px;
-  overflow-wrap: anywhere;
-}
 
 .simple-link-list {
   display: grid;
@@ -1653,6 +1757,67 @@
 
 .simple-link-list > li > .config-link {
   flex: 1 1 auto;
+}
+
+.inspection-section {
+  display: grid;
+  gap: 4px;
+  margin-top: 10px;
+}
+
+.inspection-section h4 {
+  margin: 0;
+  color: var(--secondary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+}
+
+.inspection-list {
+  display: grid;
+  gap: 0;
+  max-height: 260px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  list-style: none;
+  scrollbar-width: thin;
+}
+
+.inspection-list > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--line);
+  color: var(--secondary);
+  font-size: 10px;
+  line-height: 15px;
+}
+
+.inspection-list > li:last-child {
+  border-bottom: 0;
+}
+
+.inspection-list > li > strong {
+  overflow: hidden;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inspection-list > li > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .object-tab__label {
@@ -1696,11 +1861,12 @@
     order: -1;
   }
 
-  .instruction-editor {
+  .capabilities-layout {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .instruction-editor__field textarea {
+  .instruction-card__field textarea,
+  .instruction-card__preview {
     min-height: 280px;
   }
 }

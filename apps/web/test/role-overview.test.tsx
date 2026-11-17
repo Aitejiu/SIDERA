@@ -52,6 +52,8 @@ describe('role overview', () => {
     expect(screen.getByText('指令长度')).toBeVisible();
     expect(screen.getByText('5 字符')).toBeVisible();
     expect(screen.getByText('仍需补齐')).toBeVisible();
+    expect(screen.getByRole('heading', { name: '近 30 天' })).toBeVisible();
+    expect(screen.getAllByText('未提供').length).toBeGreaterThanOrEqual(3);
     expect(screen.queryByText('成本')).not.toBeInTheDocument();
   });
 

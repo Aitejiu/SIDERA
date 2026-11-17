@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { RoleSummary } from '../src/features/chat/types.js';
-import { clearAllDrafts } from '../src/app/objectDrafts.js';
+import { clearAllDrafts, draftKey, readDraft } from '../src/app/objectDrafts.js';
+import { clearAllObjectSaves } from '../src/app/objectSave.js';
 
 const api = vi.hoisted(() => ({
   updateRole: vi.fn()
@@ -39,6 +40,7 @@ const role: RoleSummary = {
 afterEach(() => {
   cleanup();
   clearAllDrafts();
+  clearAllObjectSaves();
   vi.clearAllMocks();
 });
 
@@ -59,11 +61,14 @@ describe('role instructions', () => {
         onReload={() => undefined}
       />
     );
+    await user.click(screen.getByRole('button', { name: '预览' }));
     expect(screen.getByRole('heading', { name: '原始指令' })).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '编辑' }));
     const editor = screen.getByLabelText('角色指令');
     await user.clear(editor);
     await user.type(editor, '# 新指令\n\n第二段');
     expect(screen.getByText(/10 \/ 100,000 字符/)).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '预览' }));
     expect(screen.getByRole('heading', { name: '新指令' })).toBeVisible();
     await user.click(screen.getByRole('button', { name: '保存指令' }));
     await waitFor(() =>
@@ -75,6 +80,52 @@ describe('role instructions', () => {
       expect.objectContaining({ revision: 2, instructions: '# 新指令\n\n第二段' })
     );
     expect(screen.getByText('已保存修订 2。')).toBeVisible();
+  });
+
+  it('preserves a later edit and its draft when an older instance settles after remount', async () => {
+    const user = userEvent.setup();
+    let resolveUpdate: (value: RoleSummary) => void = () => undefined;
+    api.updateRole.mockImplementation(() => new Promise<RoleSummary>((resolve) => {
+      resolveUpdate = resolve;
+    }));
+    const first = render(
+      <RoleCapabilities
+        role={role}
+        resources={[]}
+        resourcesError={null}
+        onChanged={() => undefined}
+        onReload={() => undefined}
+      />
+    );
+    const editor = screen.getByLabelText('角色指令');
+    await user.clear(editor);
+    await user.type(editor, '提交稿');
+    await user.click(screen.getByRole('button', { name: '保存指令' }));
+    expect(screen.getByRole('button', { name: '正在保存…' })).toBeDisabled();
+    first.unmount();
+
+    render(
+      <RoleCapabilities
+        role={role}
+        resources={[]}
+        resourcesError={null}
+        onChanged={() => undefined}
+        onReload={() => undefined}
+      />
+    );
+    const remounted = screen.getByLabelText('角色指令');
+    expect(remounted).toHaveValue('提交稿');
+    await user.clear(remounted);
+    await user.type(remounted, '之后的编辑');
+    await act(async () => {
+      resolveUpdate({ ...role, instructions: '提交稿', revision: 2 });
+    });
+    expect(screen.getByLabelText('角色指令')).toHaveValue('之后的编辑');
+    expect(readDraft<{ instructions: string; dirty: boolean }>(draftKey('role', role.roleId, 'capabilities'))).toMatchObject({
+      instructions: '之后的编辑',
+      dirty: true
+    });
+    expect(screen.getByRole('button', { name: '保存指令' })).toBeEnabled();
   });
 
   it('keeps the Skill/MCP state read-only with an explicit W08 note', async () => {

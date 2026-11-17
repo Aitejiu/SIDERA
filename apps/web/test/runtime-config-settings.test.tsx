@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -11,6 +11,7 @@ import type {
   RuntimeInstallation
 } from '../src/features/chat/types.js';
 import { clearAllDrafts } from '../src/app/objectDrafts.js';
+import { clearAllObjectSaves } from '../src/app/objectSave.js';
 
 const api = vi.hoisted(() => ({
   getRuntimeConfig: vi.fn(),
@@ -88,6 +89,7 @@ function renderPage() {
 afterEach(() => {
   cleanup();
   clearAllDrafts();
+  clearAllObjectSaves();
   vi.clearAllMocks();
 });
 
@@ -126,6 +128,56 @@ describe('runtime config null/omit semantics', () => {
         model: null
       })
     );
+  });
+
+  it('preserves a newer edit and busy ownership across remount while an older save settles', async () => {
+    const user = userEvent.setup();
+    let resolveUpdate: (value: RuntimeConfigSummary) => void = () => undefined;
+    api.updateRuntimeConfig.mockImplementation(() => new Promise<RuntimeConfigSummary>((resolve) => {
+      resolveUpdate = resolve;
+    }));
+    const first = render(
+      <RuntimeConfigDetailPage
+        runtimeConfigId="dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        runtimes={[runtimeA, runtimeB]}
+        credentials={[credential]}
+        onBack={() => undefined}
+        onOpenRuntime={() => undefined}
+        onOpenConnection={() => undefined}
+        onChanged={() => undefined}
+        onObjectTitle={() => undefined}
+      />
+    );
+    const description = await screen.findByLabelText('说明');
+    await user.clear(description);
+    await user.type(description, '提交说明');
+    await user.click(screen.getByRole('button', { name: '保存运行配置' }));
+    expect(screen.getByRole('button', { name: '正在保存…' })).toBeDisabled();
+    first.unmount();
+
+    render(
+      <RuntimeConfigDetailPage
+        runtimeConfigId="dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        runtimes={[runtimeA, runtimeB]}
+        credentials={[credential]}
+        onBack={() => undefined}
+        onOpenRuntime={() => undefined}
+        onOpenConnection={() => undefined}
+        onChanged={() => undefined}
+        onObjectTitle={() => undefined}
+      />
+    );
+    expect(await screen.findByLabelText('说明')).toHaveValue('提交说明');
+    expect(screen.getByRole('button', { name: '正在保存…' })).toBeDisabled();
+    const name = screen.getByLabelText('名称');
+    await user.clear(name);
+    await user.type(name, '后来的名称');
+    await act(async () => {
+      resolveUpdate(config({ description: '提交说明', revision: 2 }));
+    });
+    expect(screen.getByLabelText('说明')).toHaveValue('提交说明');
+    expect(screen.getByLabelText('名称')).toHaveValue('后来的名称');
+    expect(screen.getByRole('button', { name: '保存运行配置' })).toBeEnabled();
   });
 
   it('does not read model metadata when the page only loads and the user has not clicked', async () => {

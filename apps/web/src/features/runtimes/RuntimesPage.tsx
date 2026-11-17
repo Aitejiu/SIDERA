@@ -134,6 +134,9 @@ export function RuntimesPage({
                 <th scope="col">路径</th>
                 <th scope="col">能力</th>
                 <th scope="col">关联运行配置</th>
+                <th scope="col">健康</th>
+                <th scope="col">实际负载</th>
+                <th scope="col">费用</th>
                 <th scope="col">登记时间</th>
                 <th scope="col"><span className="sr-only">操作</span></th>
               </tr>
@@ -177,6 +180,9 @@ export function RuntimesPage({
                       </span>
                     </td>
                     <td>{linked.length === 0 ? '未关联' : `${linked.length} 个`}</td>
+                    <td className="config-nowrap"><span className="config-muted">未提供</span></td>
+                    <td className="config-nowrap"><span className="config-muted">未提供</span></td>
+                    <td className="config-nowrap"><span className="config-muted">未提供</span></td>
                     <td><time dateTime={runtime.registeredAt}>{new Date(runtime.registeredAt).toLocaleString()}</time></td>
                     <td className="config-row-actions">
                       <button type="button" className="quiet-button" onClick={() => onOpenRuntime(runtime.runtimeId)}>
@@ -193,7 +199,7 @@ export function RuntimesPage({
 
       <p className="config-footnote">
         <Wrench size={13} aria-hidden="true" />
-        不显示容量、费用、CPU 健康或在线状态；这些事实当前没有可核验来源。
+        健康、实际负载、费用和容量没有可核验来源，页面保留缺值位置，不推测动态指标。
       </p>
 
       {registerOpen ? (

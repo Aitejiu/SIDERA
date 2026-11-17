@@ -4,6 +4,7 @@
  * browser reload draft persistence is explicitly out of scope for W07.
  */
 const drafts = new Map<string, unknown>();
+const editVersions = new Map<string, number>();
 
 export function draftKey(kind: string, id: string, surface: string): string {
   return `${kind}:${id}:${surface}`;
@@ -46,4 +47,15 @@ export function hasAnyDrafts(): boolean {
 
 export function clearAllDrafts(): void {
   drafts.clear();
+  editVersions.clear();
+}
+
+export function objectEditVersion(key: string): number {
+  return editVersions.get(key) ?? 0;
+}
+
+export function bumpObjectEditVersion(key: string): number {
+  const next = objectEditVersion(key) + 1;
+  editVersions.set(key, next);
+  return next;
 }

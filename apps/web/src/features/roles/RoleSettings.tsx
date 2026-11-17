@@ -11,7 +11,14 @@ import type {
   ThinkingSelection
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
-import { clearDraft, draftKey, readDraft, writeDraft } from '../../app/objectDrafts.js';
+import {
+  bumpObjectEditVersion,
+  clearDraft,
+  draftKey,
+  readDraft,
+  writeDraft
+} from '../../app/objectDrafts.js';
+import { beginObjectSave, completeObjectSave, useObjectSaving } from '../../app/objectSave.js';
 import { missingLabel, modelLabel } from '../config/format.js';
 import { ErrorNotice, SettingsCard, SettingsRow, StatusBadge } from '../config/layout.js';
 import { ModelInspectionCard } from '../config/ModelInspectionCard.js';
@@ -96,14 +103,15 @@ export function RoleSettings({
   const [thinkingOverride, setThinkingOverride] = useState(initial.thinkingOverride);
   const [thinkingVariant, setThinkingVariant] = useState(initial.thinkingVariant);
   const [dirty, setDirty] = useState<ReadonlySet<Field>>(new Set(initial.dirty));
-  const [busy, setBusy] = useState(false);
+  const [localBusy, setLocalBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [configNoticeFor, setConfigNoticeFor] = useState<string | null>(null);
   const [resolution, setResolution] = useState<ResolvedExecutionAssignment | null>(null);
   const [resolveError, setResolveError] = useState<string | null>(null);
   const [resolveLoading, setResolveLoading] = useState(false);
-  const editVersion = useRef(0);
+  const saving = useObjectSaving(key);
+  const busy = localBusy || saving;
 
   const form = {
     name,
@@ -178,7 +186,7 @@ export function RoleSettings({
   };
 
   const changeConfig = (next: string) => {
-    editVersion.current += 1;
+    bumpObjectEditVersion(key);
     setConfigSelection(next);
     setConfigNoticeFor(null);
     const nextDirty = new Set(dirty).add('runtimeConfigId');
@@ -208,14 +216,21 @@ export function RoleSettings({
     if (dirty.has('thinking')) patch.thinking = thinking ?? null;
     if (Object.keys(patch).length === 0) return;
 
-    const version = editVersion.current;
-    setBusy(true);
+    const token = beginObjectSave(key);
+    if (token === null) {
+      setError('保存正在进行中，请稍候。');
+      return;
+    }
+    let settled = false;
+    setLocalBusy(true);
     setError(null);
     setNotice(null);
     try {
       const next = await chatApi.updateRole(role.roleId, role.revision, patch as never);
       onChanged(next);
-      if (editVersion.current === version) {
+      const settlement = completeObjectSave(token);
+      settled = true;
+      if (!settlement.editedSince) {
         const synced = formFromRole(next);
         setName(synced.name);
         setDescription(synced.description);
@@ -250,14 +265,16 @@ export function RoleSettings({
           nextDirty.add('thinking');
         }
         setDirty(nextDirty);
-        saveDraft(nextDirty, now);
+        // Later edits already own the shared draft; never overwrite or clear it
+        // from this submit's stale instance.
         setNotice(`已保存提交时的修订 ${next.revision}；你之后的编辑仍保留，未提交。`);
       }
       void resolve(next.revision);
     } catch (saveError) {
+      if (!settled) completeObjectSave(token);
       setError(saveError instanceof Error ? saveError.message : String(saveError));
     } finally {
-      setBusy(false);
+      setLocalBusy(false);
     }
   };
 
@@ -272,6 +289,9 @@ export function RoleSettings({
   };
 
   const selectedConfig = configs.find((config) => config.runtimeConfigId === configSelection);
+  const linkedRuntime = selectedConfig === undefined
+    ? undefined
+    : runtimes.find((runtime) => runtime.runtimeId === selectedConfig.runtimeId);
   const configChanged = configSelection !== (role.runtimeConfigId ?? '');
   const showOverrideNotice =
     configChanged && modelOverride && configNoticeFor !== configSelection;
@@ -298,7 +318,7 @@ export function RoleSettings({
               value={name}
               maxLength={200}
               onChange={(event) => {
-                editVersion.current += 1;
+                bumpObjectEditVersion(key);
                 setName(event.target.value);
                 const nextDirty = new Set(dirty).add('name');
                 setDirty(nextDirty);
@@ -313,7 +333,7 @@ export function RoleSettings({
               maxLength={4000}
               rows={3}
               onChange={(event) => {
-                editVersion.current += 1;
+                bumpObjectEditVersion(key);
                 setDescription(event.target.value);
                 const nextDirty = new Set(dirty).add('description');
                 setDirty(nextDirty);
@@ -345,8 +365,8 @@ export function RoleSettings({
           {selectedConfig ? (
             <SettingsRow label="关联 Runtime">
               <span className="config-readonly">
-                {runtimes.find((runtime) => runtime.runtimeId === selectedConfig.runtimeId)
-                  ? `${selectedConfig.runtimeId?.slice(0, 8)}… · ${selectedConfig.missing.length === 0 ? '配置完整' : '待补配置'}`
+                {linkedRuntime
+                  ? `${linkedRuntime.kind} · ${linkedRuntime.version || '版本未确认'} · ${selectedConfig.missing.length === 0 ? '配置完整' : '待补配置'}`
                   : '运行配置引用的 Runtime 未找到'}
               </span>
             </SettingsRow>
@@ -368,7 +388,7 @@ export function RoleSettings({
                 type="button"
                 className="quiet-button"
                 onClick={() => {
-                  editVersion.current += 1;
+                  bumpObjectEditVersion(key);
                   setModelOverride(false);
                   const nextDirty = new Set(dirty).add('model');
                   setDirty(nextDirty);
@@ -392,7 +412,7 @@ export function RoleSettings({
                 type="checkbox"
                 checked={modelOverride}
                 onChange={(event) => {
-                  editVersion.current += 1;
+                  bumpObjectEditVersion(key);
                   setModelOverride(event.target.checked);
                   const nextDirty = new Set(dirty).add('model');
                   setDirty(nextDirty);
@@ -409,7 +429,7 @@ export function RoleSettings({
                 <input
                   value={providerId}
                   onChange={(event) => {
-                    editVersion.current += 1;
+                    bumpObjectEditVersion(key);
                     setProviderId(event.target.value);
                     const nextDirty = new Set(dirty).add('model');
                     setDirty(nextDirty);
@@ -424,7 +444,7 @@ export function RoleSettings({
                 <input
                   value={modelId}
                   onChange={(event) => {
-                    editVersion.current += 1;
+                    bumpObjectEditVersion(key);
                     setModelId(event.target.value);
                     const nextDirty = new Set(dirty).add('model');
                     setDirty(nextDirty);
@@ -439,7 +459,7 @@ export function RoleSettings({
                 <input
                   value={variant}
                   onChange={(event) => {
-                    editVersion.current += 1;
+                    bumpObjectEditVersion(key);
                     setVariant(event.target.value);
                     const nextDirty = new Set(dirty).add('model');
                     setDirty(nextDirty);
@@ -462,7 +482,7 @@ export function RoleSettings({
                 type="checkbox"
                 checked={thinkingOverride}
                 onChange={(event) => {
-                  editVersion.current += 1;
+                  bumpObjectEditVersion(key);
                   setThinkingOverride(event.target.checked);
                   const nextDirty = new Set(dirty).add('thinking');
                   setDirty(nextDirty);
@@ -479,7 +499,7 @@ export function RoleSettings({
                 <input
                   value={thinkingVariant}
                   onChange={(event) => {
-                    editVersion.current += 1;
+                    bumpObjectEditVersion(key);
                     setThinkingVariant(event.target.value);
                     const nextDirty = new Set(dirty).add('thinking');
                     setDirty(nextDirty);

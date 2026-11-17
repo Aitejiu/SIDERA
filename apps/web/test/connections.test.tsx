@@ -6,6 +6,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { CredentialSummary, RuntimeConfigSummary } from '../src/features/chat/types.js';
+import { ApiError } from '../src/shared/api/client.js';
 
 const api = vi.hoisted(() => ({
   rotateCredential: vi.fn(),
@@ -50,14 +51,14 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-function renderPage() {
+function renderPage(onRetry: () => void = () => undefined) {
   return render(
     <ConnectionsPage
       credentials={[credential]}
       configs={[config]}
       loading={false}
       error={null}
-      onRetry={() => undefined}
+      onRetry={onRetry}
       onChanged={() => undefined}
     />
   );
@@ -69,6 +70,7 @@ describe('connections secret lifecycle', () => {
     expect(screen.getByText('fixture-key')).toBeVisible();
     expect(screen.getByText('Linux Secret Service')).toBeVisible();
     expect(screen.getByText('1 个运行配置')).toBeVisible();
+    expect(screen.queryByText(credential.credentialId)).not.toBeInTheDocument();
     expect(screen.getByText(/当前 Runtime 2.2.7 只提供 integration 级/)).toBeVisible();
     expect(screen.getByText('当前版本不支持选中账号导入')).toBeVisible();
     expect(screen.queryByRole('button', { name: /Native.*导入/ })).not.toBeInTheDocument();
@@ -89,6 +91,53 @@ describe('connections secret lifecycle', () => {
     expect(api.rotateCredential).toHaveBeenCalledWith(credential.credentialId, 2, 'synthetic-secret-value');
     expect(screen.getAllByText(/fixture-key/).length).toBeGreaterThan(0);
     expect(screen.getAllByText(credential.credentialId).length).toBeGreaterThan(0);
+  });
+
+  it('surfaces the created credential reference after a known create failure and refuses a duplicate create', async () => {
+    const user = userEvent.setup();
+    const onRetry = vi.fn();
+    api.createCredential.mockRejectedValue(
+      new ApiError(502, 'credential_write_unknown', '密钥存储写入失败。', {
+        credentialId: 'new-credential-id',
+        version: 1,
+        failureCode: 'secret_store_unavailable'
+      })
+    );
+    renderPage(onRetry);
+    await user.click(screen.getByRole('button', { name: '新建凭据' }));
+    await user.type(screen.getByLabelText(/^Alias/), 'manual-key');
+    await user.type(screen.getByLabelText(/^Secret/), 'synthetic-secret-value');
+    await user.click(screen.getByRole('button', { name: '保存凭据' }));
+    const alerts = await screen.findAllByRole('alert');
+    expect(alerts.some((alert) => alert.textContent?.includes('凭据引用 new-credential-id 已创建'))).toBe(true);
+    expect(screen.getByText('已创建引用')).toBeVisible();
+    expect(screen.getByText('new-credential-id')).toBeVisible();
+    expect(screen.getByLabelText(/^Secret/)).toHaveValue('');
+    expect(screen.getByLabelText(/^Alias/)).toHaveValue('manual-key');
+    expect(onRetry).toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: '保存凭据' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '关闭并去列表核对' })).toBeVisible();
+  });
+
+  it('keeps a known rotate failure on the original reference and clears the secret', async () => {
+    const user = userEvent.setup();
+    const onRetry = vi.fn();
+    api.rotateCredential.mockRejectedValue(
+      new ApiError(502, 'credential_write_unknown', '密钥存储写入失败。', {
+        credentialId: credential.credentialId,
+        version: 3,
+        failureCode: 'secret_store_unavailable'
+      })
+    );
+    renderPage(onRetry);
+    await user.click(screen.getByRole('button', { name: '轮换' }));
+    await user.type(screen.getByLabelText(/^新 Secret/), 'synthetic-secret-value');
+    await user.click(screen.getByRole('button', { name: /轮换到 V/ }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('原引用');
+    expect(screen.getByLabelText(/^新 Secret/)).toHaveValue('');
+    expect(onRetry).toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: /轮换到 V/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '关闭并去列表核对' })).toBeVisible();
   });
 
   it('keeps the alias but clears the secret after a failed create', async () => {

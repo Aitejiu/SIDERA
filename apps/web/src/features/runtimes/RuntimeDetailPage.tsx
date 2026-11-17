@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, Cpu, RefreshCw, ServerCog, Terminal } from 'lucide-react';
 
 import type {
@@ -33,6 +33,30 @@ function statusText(status: string): string {
   return '未核验';
 }
 
+function capabilityLabel(key: string): string {
+  const labels: Record<string, string> = {
+    model_metadata: '模型元数据',
+    managed_permissions: '受管权限',
+    skills: 'Skills',
+    mcp: 'MCP',
+    memory: '记忆',
+    sessions: 'Session',
+    attachments: '附件'
+  };
+  return labels[key] ?? '能力项';
+}
+
+function capabilityReason(reason: string): string {
+  const labels: Record<string, string> = {
+    native_metadata: '原生公开元数据',
+    native_permission: '原生权限接口',
+    not_probed: '尚未探测',
+    not_wired: '尚未接入',
+    pending: '待核对'
+  };
+  return labels[reason] ?? '原因未确认';
+}
+
 export function RuntimeDetailPage({
   runtimeId,
   configs,
@@ -45,24 +69,33 @@ export function RuntimeDetailPage({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [scopeId] = useState(() => crypto.randomUUID());
+  const request = useRef(0);
 
   const load = useCallback(async () => {
+    const requestId = ++request.current;
     setLoading(true);
     setError(null);
     try {
       const next = await chatApi.getRuntime(runtimeId);
+      if (requestId !== request.current || next.runtimeId !== runtimeId) return;
       setRuntime(next);
       onObjectTitle(runtimeTitle(next));
     } catch (loadError) {
+      if (requestId !== request.current) return;
       setRuntime(null);
       setError(loadError instanceof Error ? loadError.message : String(loadError));
     } finally {
-      setLoading(false);
+      if (requestId === request.current) setLoading(false);
     }
   }, [onObjectTitle, runtimeId]);
 
   useEffect(() => {
+    setRuntime(null);
+    setError(null);
     void load();
+    return () => {
+      request.current += 1;
+    };
   }, [load]);
 
   const linked = useMemo(
@@ -117,7 +150,6 @@ export function RuntimeDetailPage({
           <div className="config-detail-meta">
             <span><ServerCog size={13} aria-hidden="true" />版本 {runtime.version || '未确认'}</span>
             <span>登记 {new Date(runtime.registeredAt).toLocaleString()}</span>
-            <span>ID {runtime.runtimeId}</span>
           </div>
         </div>
         <div className="config-detail-actions">
@@ -138,15 +170,10 @@ export function RuntimeDetailPage({
                 {capabilityEntries.map(([key, capability]) => (
                   <li key={key}>
                     <div className="capability-list__identity">
-                      <strong>{key}</strong>
-                      <span>{capability.reasonCode}</span>
+                      <strong>{capabilityLabel(key)}</strong>
+                      <span>{capabilityReason(capability.reasonCode)}</span>
                     </div>
                     <StatusBadge tone={tone(capability.status)}>{statusText(capability.status)}</StatusBadge>
-                    {Object.keys(capability.constraints).length > 0 ? (
-                      <code className="capability-list__constraints">
-                        {JSON.stringify(capability.constraints)}
-                      </code>
-                    ) : null}
                   </li>
                 ))}
               </ul>
@@ -188,6 +215,7 @@ export function RuntimeDetailPage({
             <div><dt>登记方式</dt><dd>显式 POST 版本探测</dd></div>
             <div><dt>读取/刷新</dt><dd>仅 GET，不探测、不启动</dd></div>
             <div><dt>容量</dt><dd>未提供</dd></div>
+            <div><dt>实际负载</dt><dd>未提供</dd></div>
             <div><dt>费用</dt><dd>未提供</dd></div>
             <div><dt>健康/在线</dt><dd>未验证</dd></div>
             <div><dt>支持能力</dt><dd>{counts.supported} 项</dd></div>

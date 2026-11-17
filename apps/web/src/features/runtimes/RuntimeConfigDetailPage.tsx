@@ -9,7 +9,14 @@ import type {
   ThinkingSelection
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
-import { clearDraft, draftKey, readDraft, writeDraft } from '../../app/objectDrafts.js';
+import {
+  bumpObjectEditVersion,
+  clearDraft,
+  draftKey,
+  readDraft,
+  writeDraft
+} from '../../app/objectDrafts.js';
+import { beginObjectSave, completeObjectSave, useObjectSaving } from '../../app/objectSave.js';
 import { missingLabel, modelLabel, sourceLabel, statusLabel } from '../config/format.js';
 import { ErrorNotice, LoadingState, SettingsCard, SettingsRow, StatusBadge } from '../config/layout.js';
 import { ModelInspectionCard } from '../config/ModelInspectionCard.js';
@@ -112,17 +119,21 @@ export function RuntimeConfigDetailPage({
   const [thinkingVariant, setThinkingVariant] = useState(stored?.thinkingVariant ?? '');
   const [credentialIds, setCredentialIds] = useState<readonly string[]>(stored?.credentialIds ?? []);
   const [dirty, setDirty] = useState<ReadonlySet<Field>>(new Set(stored?.dirty ?? []));
-  const [busy, setBusy] = useState(false);
+  const [localBusy, setLocalBusy] = useState(false);
+  const request = useRef(0);
   const [archiveBusy, setArchiveBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const editVersion = useRef(0);
+  const saving = useObjectSaving(key);
+  const busy = localBusy || saving;
 
   const load = useCallback(async () => {
+    const requestId = ++request.current;
     setLoading(true);
     setLoadError(null);
     try {
       const next = await chatApi.getRuntimeConfig(runtimeConfigId);
+      if (requestId !== request.current || next.runtimeConfigId !== runtimeConfigId) return;
       setConfig(next);
       onObjectTitle(next.name || '未命名运行配置');
       const draft = readDraft<ConfigDraft>(key);
@@ -141,15 +152,21 @@ export function RuntimeConfigDetailPage({
         setDirty(new Set());
       }
     } catch (loadFailure) {
+      if (requestId !== request.current) return;
       setConfig(null);
       setLoadError(loadFailure instanceof Error ? loadFailure.message : String(loadFailure));
     } finally {
-      setLoading(false);
+      if (requestId === request.current) setLoading(false);
     }
   }, [key, onObjectTitle, runtimeConfigId]);
 
   useEffect(() => {
+    setConfig(null);
+    setLoadError(null);
     void load();
+    return () => {
+      request.current += 1;
+    };
   }, [load]);
 
   const saveDraft = (nextDirty: ReadonlySet<Field>, values: Omit<ConfigDraft, 'dirty'>) => {
@@ -177,7 +194,7 @@ export function RuntimeConfigDetailPage({
     apply: () => void,
     patch: Partial<Omit<ConfigDraft, 'dirty'>>
   ) => {
-    editVersion.current += 1;
+    bumpObjectEditVersion(key);
     apply();
     const nextDirty = new Set(dirty).add(field);
     setDirty(nextDirty);
@@ -214,8 +231,13 @@ export function RuntimeConfigDetailPage({
     if (dirty.has('credentialIds')) patch.credentialIds = credentialIds;
     if (Object.keys(patch).length === 0) return;
 
-    const version = editVersion.current;
-    setBusy(true);
+    const token = beginObjectSave(key);
+    if (token === null) {
+      setError('保存正在进行中，请稍候。');
+      return;
+    }
+    let settled = false;
+    setLocalBusy(true);
     setError(null);
     setNotice(null);
     try {
@@ -224,10 +246,13 @@ export function RuntimeConfigDetailPage({
         config.revision,
         patch as never
       );
+      if (next.runtimeConfigId !== runtimeConfigId) return;
       setConfig(next);
       onChanged(next);
       onObjectTitle(next.name || '未命名运行配置');
-      if (editVersion.current === version) {
+      const settlement = completeObjectSave(token);
+      settled = true;
+      if (!settlement.editedSince) {
         const form = formFromConfig(next);
         setName(form.name);
         setDescription(form.description);
@@ -259,13 +284,13 @@ export function RuntimeConfigDetailPage({
           nextDirty.add('credentialIds');
         }
         setDirty(nextDirty);
-        saveDraft(nextDirty, now);
         setNotice(`已保存提交时的修订 ${next.revision}；你之后的编辑仍保留，未提交。`);
       }
     } catch (saveError) {
+      if (!settled) completeObjectSave(token);
       setError(saveError instanceof Error ? saveError.message : String(saveError));
     } finally {
-      setBusy(false);
+      setLocalBusy(false);
     }
   };
 

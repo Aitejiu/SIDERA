@@ -84,6 +84,47 @@ describe('explicit model metadata inspection', () => {
     expect(screen.getByText(/元数据匹配（未验证认证\/推理）/)).toBeVisible();
   });
 
+  it('shows every observed model/variant and marks missing canonical evidence without raw reason codes', async () => {
+    const user = userEvent.setup();
+    const models = Array.from({ length: 12 }, (_, index) => ({
+      providerId: 'opencode-go',
+      modelId: index === 11 ? 'twelfth-model' : `model-${index + 1}`,
+      name: `模型 ${index + 1}`,
+      variants: index === 11 ? ['low', 'max'] : ['max'],
+      enabled: true,
+      nativeStatus: 'active'
+    }));
+    api.inspectModel.mockResolvedValue({
+      ...observed,
+      providers: [
+        {
+          providerId: 'opencode-go',
+          name: 'Fixture Go',
+          activation: 'enabled'
+        }
+      ],
+      models,
+      selection: {
+        requestedModel: { providerId: 'opencode-go', modelId: 'twelfth-model', variant: 'max' },
+        status: 'mismatch',
+        reasonCode: 'canonical_unverified'
+      }
+    });
+    render(
+      <ModelInspectionCard
+        runtimeId="66666666-6666-4666-8666-666666666666"
+        scopeId="77777777-7777-4777-8777-777777777777"
+        credentials={[]}
+      />
+    );
+    await user.type(screen.getByLabelText('检查上下文目录'), '/tmp/opencode/project');
+    await user.click(screen.getByRole('button', { name: '检查元数据' }));
+    expect(await screen.findByText('twelfth-model')).toBeVisible();
+    expect(screen.getByText('canonical 未核验')).toBeVisible();
+    expect(screen.getByText(/不匹配：Provider canonical 未核验/)).toBeVisible();
+    expect(screen.queryByText(/canonical_unverified/)).not.toBeInTheDocument();
+  });
+
   it('keeps a later model edit when an earlier inspection response arrives', async () => {
     const user = userEvent.setup();
     let resolveInspection: (value: RuntimeModelInspection) => void = () => undefined;

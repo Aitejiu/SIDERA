@@ -5,8 +5,7 @@ import {
   Plus,
   RefreshCw,
   Search,
-  SlidersHorizontal,
-  UserRound
+  SlidersHorizontal
 } from 'lucide-react';
 
 import type {
@@ -17,6 +16,7 @@ import type {
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
+import { RowMenu } from '../config/RowMenu.js';
 import { missingLabel, modelLabel } from '../config/format.js';
 import {
   EmptyState,
@@ -127,7 +127,9 @@ export function RolesPage({
   }, [visible]);
 
   const configName = (id: string | undefined): string =>
-    id === undefined ? '未关联' : configs.find((config) => config.runtimeConfigId === id)?.name || id;
+    id === undefined
+      ? '未关联'
+      : configs.find((config) => config.runtimeConfigId === id)?.name || '运行配置未找到';
 
   const archive = async (role: RoleSummary) => {
     if (!window.confirm(`归档「${role.name || role.roleId}」？已有聊天和记录会保留，目录默认不再显示。`)) return;
@@ -236,6 +238,8 @@ export function RolesPage({
                 <th scope="col">配置状态</th>
                 <th scope="col">运行配置</th>
                 <th scope="col">有效模型</th>
+                <th scope="col">运行</th>
+                <th scope="col">使用量</th>
                 <th scope="col">最近聊天</th>
                 <th scope="col"><span className="sr-only">操作</span></th>
               </tr>
@@ -251,7 +255,33 @@ export function RolesPage({
                       ? modelLabel(role.model)
                       : '未核验';
                 return (
-                  <tr key={role.roleId}>
+                  <tr
+                    key={role.roleId}
+                    className="config-row-clickable"
+                    tabIndex={0}
+                    aria-label={`打开 ${role.name || role.roleId}`}
+                    onClick={(event) => {
+                      if (
+                        event.button !== 0 ||
+                        event.metaKey ||
+                        event.ctrlKey ||
+                        event.shiftKey ||
+                        event.altKey ||
+                        window.getSelection()?.toString() ||
+                        (event.target instanceof Element &&
+                          event.target.closest('button, a, input, select, textarea, [role="menu"]'))
+                      ) {
+                        return;
+                      }
+                      onOpenRole(role.roleId);
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.target !== event.currentTarget) return;
+                      if (event.key !== 'Enter' && event.key !== ' ') return;
+                      event.preventDefault();
+                      onOpenRole(role.roleId);
+                    }}
+                  >
                     <td>
                       <div className="config-identity">
                         <span className="config-avatar" aria-hidden="true">
@@ -295,6 +325,8 @@ export function RolesPage({
                         <span className="config-subline config-subline--warn">有效值未核验</span>
                       ) : null}
                     </td>
+                    <td className="config-nowrap"><span className="config-muted">未提供</span></td>
+                    <td className="config-nowrap"><span className="config-muted">未提供</span></td>
                     <td>
                       {latestChats.get(role.roleId) ? (
                         <span className="config-truncate" title={latestChats.get(role.roleId)?.title}>
@@ -309,26 +341,26 @@ export function RolesPage({
                       )}
                     </td>
                     <td className="config-row-actions">
-                      <button
-                        type="button"
-                        className="quiet-button"
-                        onClick={() => onOpenRole(role.roleId)}
-                      >
-                        <UserRound size={13} aria-hidden="true" />
-                        打开
-                      </button>
-                      {!role.archived ? (
-                        <button
-                          type="button"
-                          className="icon-button"
-                          aria-label={`归档 ${role.name || role.roleId}`}
-                          title="归档角色"
-                          disabled={busyId === role.roleId}
-                          onClick={() => void archive(role)}
-                        >
-                          <Archive size={14} aria-hidden="true" />
-                        </button>
-                      ) : null}
+                      <RowMenu
+                        label={role.name || role.roleId}
+                        items={[
+                          {
+                            label: '打开',
+                            onSelect: () => onOpenRole(role.roleId)
+                          },
+                          ...(role.archived
+                            ? []
+                            : [
+                                {
+                                  label: '归档',
+                                  icon: <Archive size={13} aria-hidden="true" />,
+                                  danger: true,
+                                  disabled: busyId === role.roleId,
+                                  onSelect: () => void archive(role)
+                                }
+                              ])
+                        ]}
+                      />
                     </td>
                   </tr>
                 );

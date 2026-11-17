@@ -16,7 +16,7 @@ function focusable(root: HTMLElement): HTMLElement[] {
     root.querySelectorAll<HTMLElement>(
       'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])'
     )
-  ).filter((element) => element.getClientRects().length > 0 || element.matches('input, select, textarea'));
+  );
 }
 
 export function Dialog({
@@ -31,16 +31,25 @@ export function Dialog({
   const titleId = useId();
   const descriptionId = useId();
   const panel = useRef<HTMLDivElement>(null);
-  const returnFocus = useRef<HTMLElement | null>(null);
+  // Capture before autoFocus moves focus into the dialog during commit.
+  const returnFocus = useRef<HTMLElement | null>(
+    document.activeElement instanceof HTMLElement ? document.activeElement : null
+  );
 
   useEffect(() => {
-    returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const first = panel.current ? focusable(panel.current)[0] : undefined;
     (first ?? panel.current)?.focus();
     return () => {
       if (returnFocus.current?.isConnected) returnFocus.current.focus();
     };
   }, []);
+
+  useEffect(() => {
+    if (!panel.current) return;
+    if (busy || !panel.current.contains(document.activeElement)) {
+      panel.current.focus();
+    }
+  }, [busy]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -59,6 +68,11 @@ export function Dialog({
       const first = elements[0]!;
       const last = elements[elements.length - 1]!;
       const active = document.activeElement;
+      if (!panel.current.contains(active)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+        return;
+      }
       if (!event.shiftKey && active === last) {
         event.preventDefault();
         first.focus();
@@ -80,6 +94,7 @@ export function Dialog({
         tabIndex={-1}
         role="dialog"
         aria-modal="true"
+        aria-busy={busy || undefined}
         aria-labelledby={titleId}
         aria-describedby={description === undefined ? undefined : descriptionId}
         className={`config-dialog${className ? ` ${className}` : ''}`}

@@ -132,6 +132,7 @@ function navigate(path: string): void {
   if (window.location.pathname !== path || window.location.search !== '') {
     window.history.pushState({}, '', path);
   }
+  window.dispatchEvent(new Event('workbench:navigate'));
 }
 
 function loadTabs(): ObjectTabsState {
@@ -412,8 +413,8 @@ export function App() {
   const handleChatWithRole = useCallback(
     (roleId: string) => {
       setCreateError(null);
-      setNewChatRoleId(roleId);
       go('/chats', { kind: 'chat-list' });
+      setNewChatRoleId(roleId);
       setNewChatOpen(true);
     },
     [go]
@@ -681,6 +682,7 @@ export function App() {
         const roleId = route.id;
         return (
           <RoleDetailPage
+            key={roleId}
             roleId={roleId}
             configs={configs}
             runtimes={runtimes}
@@ -713,6 +715,7 @@ export function App() {
         const runtimeId = route.id;
         return (
           <RuntimeDetailPage
+            key={runtimeId}
             runtimeId={runtimeId}
             configs={configs}
             credentials={credentials}

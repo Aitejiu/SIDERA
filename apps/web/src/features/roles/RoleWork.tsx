@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ChevronRight, RefreshCw, Search } from 'lucide-react';
+import { ChevronDown, ChevronRight, RefreshCw, Search } from 'lucide-react';
 
 import type { ChatInput, ChatSummary, RoleSummary } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
@@ -28,6 +28,27 @@ const STAGES: readonly { readonly key: WorkStage; readonly label: string; readon
   { key: 'idle', label: '空闲', hint: '已读取但没有进行中的输入或执行' }
 ];
 
+const INPUT_PAGE_SIZE = 200;
+
+async function readAllInputs(chatId: string): Promise<readonly ChatInput[]> {
+  const all: ChatInput[] = [];
+  const seen = new Set<string>();
+  let afterOrder = 0;
+  for (;;) {
+    const page = await chatApi.listInputs(chatId, afterOrder, INPUT_PAGE_SIZE);
+    for (const input of page) {
+      if (seen.has(input.inputId)) continue;
+      seen.add(input.inputId);
+      all.push(input);
+    }
+    if (page.length < INPUT_PAGE_SIZE) break;
+    const last = page[page.length - 1];
+    if (last === undefined || last.queueOrder <= afterOrder) break;
+    afterOrder = last.queueOrder;
+  }
+  return all;
+}
+
 function stageOf(
   chat: ChatSummary,
   inputs: readonly ChatInput[] | undefined,
@@ -53,6 +74,7 @@ export function RoleWork({ role, chats, onOpenChat }: RoleWorkProps) {
   const [byChat, setByChat] = useState<Readonly<Record<string, ChatInputs>>>({});
   const [loading, setLoading] = useState(false);
   const [search, setSearch] = useState('');
+  const [collapsed, setCollapsed] = useState<ReadonlySet<WorkStage>>(new Set());
 
   useEffect(() => {
     if (chats.length === 0) return;
@@ -61,7 +83,7 @@ export function RoleWork({ role, chats, onOpenChat }: RoleWorkProps) {
     void Promise.all(
       chats.map(async (chat) => {
         try {
-          const inputs = await chatApi.listInputs(chat.chatId, 0, 50);
+          const inputs = await readAllInputs(chat.chatId);
           return [chat.chatId, { inputs }] as const;
         } catch (inputError) {
           return [
@@ -159,51 +181,77 @@ export function RoleWork({ role, chats, onOpenChat }: RoleWorkProps) {
         <div className="role-work__stages">
           {STAGES.map((stage) => {
             const entries = visible.filter((row) => row.stage === stage.key);
+            const isCollapsed = collapsed.has(stage.key);
             return (
               <section className="work-stage" key={stage.key} aria-labelledby={`work-${stage.key}`}>
                 <header className="work-stage__header">
-                  <h2 id={`work-${stage.key}`}>{stage.label}</h2>
-                  <span>{entries.length}</span>
+                  <button
+                    type="button"
+                    className="work-stage__toggle"
+                    aria-label={`${isCollapsed ? '展开' : '折叠'}${stage.label}`}
+                    aria-expanded={!isCollapsed}
+                    aria-controls={`work-${stage.key}-content`}
+                    onClick={() => {
+                      setCollapsed((current) => {
+                        const next = new Set(current);
+                        if (next.has(stage.key)) next.delete(stage.key);
+                        else next.add(stage.key);
+                        return next;
+                      });
+                    }}
+                  >
+                    {isCollapsed ? (
+                      <ChevronRight size={14} aria-hidden="true" />
+                    ) : (
+                      <ChevronDown size={14} aria-hidden="true" />
+                    )}
+                    <h2 id={`work-${stage.key}`}>{stage.label}</h2>
+                    <span>{entries.length}</span>
+                  </button>
                   <small>{stage.hint}</small>
                 </header>
-                {entries.length === 0 ? (
-                  <p className="work-stage__empty" role="status">
-                    暂无{stage.label}的工作
-                  </p>
-                ) : (
-                  <ul className="work-stage__list">
-                    {entries.map((row) => (
-                      <li key={row.chat.chatId}>
-                        <button
-                          type="button"
-                          className="work-row"
-                          onClick={() => onOpenChat(row.chat.chatId)}
-                        >
-                          <span className="work-row__body">
-                            <strong>{row.chat.title}</strong>
-                            <span>
-                              {row.entry?.error
-                                ? '输入读取失败，状态以聊天为准'
-                                : row.latest
-                                  ? `${statusLabel(row.latest.status)} · ${row.latest.text.slice(0, 96)}${row.latest.text.length > 96 ? '…' : ''}`
-                                  : '没有已读取的输入'}
-                            </span>
-                          </span>
-                          <span className="work-row__meta">
-                            {row.pending > 0 ? <span>待处理 {row.pending}</span> : null}
-                            {row.chat.currentExecutionState ? (
-                              <span>{statusLabel(row.chat.currentExecutionState)}</span>
-                            ) : null}
-                            <time dateTime={row.chat.updatedAt}>
-                              {new Date(row.chat.updatedAt).toLocaleDateString()}
-                            </time>
-                            <ChevronRight size={14} aria-hidden="true" />
-                          </span>
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                )}
+                {!isCollapsed ? (
+                  <div id={`work-${stage.key}-content`}>
+                    {entries.length === 0 ? (
+                      <p className="work-stage__empty" role="status">
+                        暂无{stage.label}的工作
+                      </p>
+                    ) : (
+                      <ul className="work-stage__list">
+                        {entries.map((row) => (
+                          <li key={row.chat.chatId}>
+                            <button
+                              type="button"
+                              className="work-row"
+                              onClick={() => onOpenChat(row.chat.chatId)}
+                            >
+                              <span className="work-row__body">
+                                <strong>{row.chat.title}</strong>
+                                <span>
+                                  {row.entry?.error
+                                    ? '输入读取失败，状态以聊天为准'
+                                    : row.latest
+                                      ? `${statusLabel(row.latest.status)} · ${row.latest.text.slice(0, 96)}${row.latest.text.length > 96 ? '…' : ''}`
+                                      : '没有已读取的输入'}
+                                </span>
+                              </span>
+                              <span className="work-row__meta">
+                                {row.pending > 0 ? <span>待处理 {row.pending}</span> : null}
+                                {row.chat.currentExecutionState ? (
+                                  <span>{statusLabel(row.chat.currentExecutionState)}</span>
+                                ) : null}
+                                <time dateTime={row.chat.updatedAt}>
+                                  {new Date(row.chat.updatedAt).toLocaleDateString()}
+                                </time>
+                                <ChevronRight size={14} aria-hidden="true" />
+                              </span>
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                ) : null}
               </section>
             );
           })}

@@ -138,6 +138,15 @@ export function RoleOverview({ role, configs, runtimes, chats, onOpenChat }: Rol
             <dd>{new Date(role.updatedAt).toLocaleString()}</dd>
           </div>
         </dl>
+        <section className="config-usage" aria-labelledby="role-usage-heading">
+          <h3 id="role-usage-heading">近 30 天</h3>
+          <dl className="config-facts">
+            <div><dt>执行次数</dt><dd>未提供</dd></div>
+            <div><dt>使用量</dt><dd>未提供</dd></div>
+            <div><dt>费用</dt><dd>未提供</dd></div>
+          </dl>
+          <p>没有可核验的本机聚合来源；保留缺值位置，不生成伪统计。</p>
+        </section>
         {role.missing.length > 0 ? (
           <div className="config-missing" role="status">
             <strong>仍需补齐</strong>

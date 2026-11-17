@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArrowLeft,
@@ -73,30 +73,44 @@ export function RoleDetailPage({
   const [view, setView] = useState<RoleView>(readView);
   const [archiveBusy, setArchiveBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const request = useRef(0);
 
   const load = useCallback(async () => {
+    const requestId = ++request.current;
     setLoading(true);
     setError(null);
     try {
       const next = await chatApi.getRole(roleId);
+      if (requestId !== request.current || next.roleId !== roleId) return;
       setRole(next);
       onObjectTitle(next.name || '未命名角色');
     } catch (loadError) {
+      if (requestId !== request.current) return;
       setRole(null);
       setError(loadError instanceof Error ? loadError.message : String(loadError));
     } finally {
-      setLoading(false);
+      if (requestId === request.current) setLoading(false);
     }
   }, [onObjectTitle, roleId]);
 
   useEffect(() => {
+    setRole(null);
+    setError(null);
+    setView(readView());
     void load();
+    return () => {
+      request.current += 1;
+    };
   }, [load]);
 
   useEffect(() => {
-    const onPopState = () => setView(readView());
-    window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
+    const sync = () => setView(readView());
+    window.addEventListener('popstate', sync);
+    window.addEventListener('workbench:navigate', sync);
+    return () => {
+      window.removeEventListener('popstate', sync);
+      window.removeEventListener('workbench:navigate', sync);
+    };
   }, []);
 
   const selectView = (next: RoleView) => {

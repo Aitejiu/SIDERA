@@ -7,7 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { RoleSummary, RuntimeConfigSummary } from '../src/features/chat/types.js';
 import { ApiError } from '../src/shared/api/client.js';
-import { clearAllDrafts } from '../src/app/objectDrafts.js';
+import { clearAllDrafts, draftKey, readDraft } from '../src/app/objectDrafts.js';
+import { clearAllObjectSaves } from '../src/app/objectSave.js';
 
 const api = vi.hoisted(() => ({
   resolveRole: vi.fn(),
@@ -74,6 +75,7 @@ const configs = [
 afterEach(() => {
   cleanup();
   clearAllDrafts();
+  clearAllObjectSaves();
   vi.clearAllMocks();
 });
 
@@ -174,6 +176,58 @@ describe('role settings field independence', () => {
     await waitFor(() => expect(api.getRole).toHaveBeenCalledWith(current.roleId));
     expect(await screen.findByText(/你的未保存输入仍保留/)).toBeVisible();
     expect(screen.getByDisplayValue('未保存的新名称')).toBeVisible();
+  });
+
+  it('preserves the remounted instance draft and busy ownership after the old instance settles', async () => {
+    const user = userEvent.setup();
+    const current = role();
+    let resolveUpdate: (value: RoleSummary) => void = () => undefined;
+    api.updateRole.mockImplementation(() => new Promise<RoleSummary>((resolve) => {
+      resolveUpdate = resolve;
+    }));
+    const first = render(
+      <RoleSettings
+        role={current}
+        configs={configs}
+        runtimes={[]}
+        credentials={[]}
+        onChanged={() => undefined}
+      />
+    );
+    await waitFor(() => expect(api.resolveRole).toHaveBeenCalled());
+    const name = screen.getByLabelText('名称');
+    await user.clear(name);
+    await user.type(name, '提交时的名称');
+    await user.click(screen.getByRole('button', { name: '保存角色设置' }));
+    expect(screen.getByRole('button', { name: '正在保存…' })).toBeDisabled();
+    first.unmount();
+
+    render(
+      <RoleSettings
+        role={current}
+        configs={configs}
+        runtimes={[]}
+        credentials={[]}
+        onChanged={() => undefined}
+      />
+    );
+    expect(screen.getByLabelText('名称')).toHaveValue('提交时的名称');
+    expect(screen.getByRole('button', { name: '正在保存…' })).toBeDisabled();
+    const description = screen.getByLabelText('说明');
+    await user.clear(description);
+    await user.type(description, '后来编辑的说明');
+    await act(async () => {
+      resolveUpdate({ ...current, name: '提交时的名称', revision: 2 });
+    });
+    expect(screen.getByLabelText('名称')).toHaveValue('提交时的名称');
+    expect(screen.getByLabelText('说明')).toHaveValue('后来编辑的说明');
+    expect(screen.getByText(/未保存字段：.*说明/)).toBeVisible();
+    expect(screen.getByRole('button', { name: '保存角色设置' })).toBeEnabled();
+    const draft = readDraft<{ dirty: string[]; description: string }>(
+      draftKey('role', current.roleId, 'settings')
+    );
+    expect(draft?.description).toBe('后来编辑的说明');
+    expect(draft?.dirty).toContain('description');
   });
 
   it('does not let a late submit ACK overwrite an edit made after the submission snapshot', async () => {
