@@ -15,7 +15,7 @@ export function PageHeader({
   return (
     <header className="config-page__header">
       <div className="config-page__title">
-        <h1>{title}</h1>
+        <h1 tabIndex={-1}>{title}</h1>
         {count !== undefined ? <span aria-label={`共 ${count} 项`}>{count}</span> : null}
         {description ? <p>{description}</p> : null}
       </div>

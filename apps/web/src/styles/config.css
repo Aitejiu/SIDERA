@@ -1149,6 +1149,9 @@
   box-sizing: border-box;
   max-width: 768px;
   padding-inline: 32px;
+}
+
+.instruction-tool {
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
   background: var(--surface);
@@ -1920,4 +1923,130 @@
   .native-import-note {
     flex-direction: column;
   }
+}
+
+/* Main targeted closure: align existing config surfaces to the fixed styleguide
+   without changing W06 chat typography or inventing new reference states. */
+.config-page__title h1 {
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.config-page__title p {
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.config-search input,
+.segmented > button {
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.config-table th {
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.config-table td {
+  height: auto;
+  min-height: 52px;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.config-link,
+.config-strong {
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.config-subline,
+.config-footnote,
+.config-muted-block,
+.config-muted {
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.config-detail-identity > p {
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.config-detail-meta,
+.config-facts dt,
+.config-facts dd,
+.config-usage h3,
+.config-missing {
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.config-section__header h2,
+.config-section__header h3 {
+  font-size: 16px;
+  line-height: 24px;
+}
+
+.config-section__title,
+.settings-card__header h2,
+.work-stage__header h2 {
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.settings-card__header p,
+.settings-row__label > small {
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.settings-row__label > span,
+.settings-row__value input,
+.settings-row__value textarea,
+.settings-row__value select,
+.config-form .field input,
+.config-form .field textarea,
+.config-form .field select {
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.role-overview__aside,
+.settings-layout__aside,
+.runtime-detail__aside {
+  padding: 20px;
+}
+
+.role-work__stages {
+  gap: 4px;
+}
+
+.work-stage__header {
+  min-height: 40px;
+  padding: 8px 12px;
+}
+
+.work-stage__empty {
+  display: flex;
+  align-items: center;
+  min-height: 64px;
+  padding: 16px 12px;
+}
+
+.work-row {
+  min-height: 36px;
+  padding: 8px 12px;
+}
+
+.work-row__body strong {
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.work-row__body span,
+.work-row__meta {
+  font-size: 12px;
+  line-height: 16px;
 }

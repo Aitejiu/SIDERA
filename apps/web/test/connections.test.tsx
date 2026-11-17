@@ -155,6 +155,46 @@ describe('connections secret lifecycle', () => {
     await waitFor(() => expect(document.activeElement).toBe(rebuilt));
   });
 
+  it('focuses the page heading when the original action disappears after a failed refresh', async () => {
+    const user = userEvent.setup();
+    function RemovedPage() {
+      const [credentials, setCredentials] = useState([credential]);
+      const [loading, setLoading] = useState(false);
+      return (
+        <ConnectionsPage
+          credentials={credentials}
+          configs={[config]}
+          loading={loading}
+          error={null}
+          onRetry={() => {
+            setLoading(true);
+            window.setTimeout(() => {
+              setCredentials([]);
+              setLoading(false);
+            }, 0);
+          }}
+          onChanged={() => undefined}
+        />
+      );
+    }
+    api.rotateCredential.mockRejectedValue(
+      new ApiError(502, 'credential_write_unknown', '密钥存储写入失败。', {
+        credentialId: credential.credentialId,
+        version: 3
+      })
+    );
+    render(<RemovedPage />);
+    await user.click(screen.getByRole('button', { name: '轮换 fixture-key' }));
+    await user.type(screen.getByLabelText(/^新 Secret/), 'synthetic-secret-value');
+    await user.click(screen.getByRole('button', { name: /轮换到 V/ }));
+    await screen.findByText('还没有凭据');
+    await user.click(screen.getByRole('button', { name: '关闭并去列表核对' }));
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByRole('heading', { name: '连接' }));
+    });
+    expect(screen.getByRole('heading', { name: '连接' })).toHaveAttribute('tabindex', '-1');
+  });
+
   it('keeps a known rotate failure on the original reference and clears the secret', async () => {
     const user = userEvent.setup();
     const onRetry = vi.fn();

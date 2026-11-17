@@ -155,62 +155,64 @@ export function RoleCapabilities({
       <div className="capabilities-pane">
         {view === 'instructions' ? (
           <>
-            <header className="config-section__header">
-              <div>
-                <h2>角色指令</h2>
-                <p>一个完整的 Catalog instructions 字段；保存会写入新修订，不影响共用运行配置。</p>
-              </div>
-            </header>
-            {error ? (
-              <ErrorNotice
-                message={error}
-                onRetry={onReload}
-                retryLabel="重新读取当前修订"
-              />
-            ) : null}
-            {notice ? <p className="config-success" role="status">{notice}</p> : null}
             <div className="instruction-card">
-              <div className="instruction-card__toolbar">
-                <div className="segmented" role="group" aria-label="指令显示">
-                  <button
-                    type="button"
-                    aria-pressed={instructionMode === 'edit'}
-                    onClick={() => setInstructionMode('edit')}
-                  >
-                    编辑
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={instructionMode === 'preview'}
-                    onClick={() => setInstructionMode('preview')}
-                  >
-                    预览
-                  </button>
+              <header className="config-section__header">
+                <div>
+                  <h2>角色指令</h2>
+                  <p>一个完整的 Catalog instructions 字段；保存会写入新修订，不影响共用运行配置。</p>
                 </div>
-                <span className="config-char-count" role="status">
-                  {instructions.length.toLocaleString()} / 100,000 字符
-                </span>
+              </header>
+              {error ? (
+                <ErrorNotice
+                  message={error}
+                  onRetry={onReload}
+                  retryLabel="重新读取当前修订"
+                />
+              ) : null}
+              {notice ? <p className="config-success" role="status">{notice}</p> : null}
+              <div className="instruction-tool">
+                <div className="instruction-card__toolbar">
+                  <div className="segmented" role="group" aria-label="指令显示">
+                    <button
+                      type="button"
+                      aria-pressed={instructionMode === 'edit'}
+                      onClick={() => setInstructionMode('edit')}
+                    >
+                      编辑
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={instructionMode === 'preview'}
+                      onClick={() => setInstructionMode('preview')}
+                    >
+                      预览
+                    </button>
+                  </div>
+                  <span className="config-char-count" role="status">
+                    {instructions.length.toLocaleString()} / 100,000 字符
+                  </span>
+                </div>
+                {instructionMode === 'edit' ? (
+                  <label className="instruction-card__field">
+                    <span className="sr-only">角色指令</span>
+                    <textarea
+                      value={instructions}
+                      onChange={(event) => update(event.target.value)}
+                      maxLength={100000}
+                      spellCheck={false}
+                      aria-label="角色指令"
+                    />
+                  </label>
+                ) : (
+                  <div className="instruction-card__preview" aria-label="指令预览">
+                    {instructions.trim() === '' ? (
+                      <p className="config-muted-block">还没有指令。保存空值会保留空指令，不会套用隐藏默认文案。</p>
+                    ) : (
+                      <ChatMarkdown source={instructions} />
+                    )}
+                  </div>
+                )}
               </div>
-              {instructionMode === 'edit' ? (
-                <label className="instruction-card__field">
-                  <span className="sr-only">角色指令</span>
-                  <textarea
-                    value={instructions}
-                    onChange={(event) => update(event.target.value)}
-                    maxLength={100000}
-                    spellCheck={false}
-                    aria-label="角色指令"
-                  />
-                </label>
-              ) : (
-                <div className="instruction-card__preview" aria-label="指令预览">
-                  {instructions.trim() === '' ? (
-                    <p className="config-muted-block">还没有指令。保存空值会保留空指令，不会套用隐藏默认文案。</p>
-                  ) : (
-                    <ChatMarkdown source={instructions} />
-                  )}
-                </div>
-              )}
             </div>
             <div className="config-actions">
               <button type="button" className="quiet-button" disabled={!dirty || busy} onClick={() => update(role.instructions)}>
