@@ -153,6 +153,40 @@ describe('explicit model metadata inspection', () => {
     expect(screen.queryByText(/元数据匹配（未验证认证\/推理）/)).not.toBeInTheDocument();
   });
 
+  it('does not mix MCP-only credentials into model inspection candidates', () => {
+    render(
+      <ModelInspectionCard
+        runtimeId="66666666-6666-4666-8666-666666666666"
+        scopeId="77777777-7777-4777-8777-777777777777"
+        credentials={[
+          {
+            credentialId: '88888888-8888-4888-8888-888888888888',
+            alias: 'model-key',
+            usage: 'model-provider',
+            source: 'linux_secret_service',
+            status: 'active',
+            version: 1,
+            createdAt: '2026-11-18T00:00:00.000Z',
+            updatedAt: '2026-11-18T00:00:00.000Z'
+          },
+          {
+            credentialId: '99999999-9999-4999-8999-999999999999',
+            alias: 'mcp-key',
+            usage: 'mcp',
+            source: 'linux_secret_service',
+            status: 'active',
+            version: 1,
+            createdAt: '2026-11-18T00:00:00.000Z',
+            updatedAt: '2026-11-18T00:00:00.000Z'
+          }
+        ]}
+      />
+    );
+    const select = screen.getByLabelText('凭据（可选）');
+    expect(select).toHaveTextContent('model-key');
+    expect(select).not.toHaveTextContent('mcp-key');
+  });
+
   it('never sends a credentialId when the user has not selected a credential ref', async () => {
     const user = userEvent.setup();
     api.inspectModel.mockResolvedValue({ ...observed, providers: [], models: [], selection: undefined });

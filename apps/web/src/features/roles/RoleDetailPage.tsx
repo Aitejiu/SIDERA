@@ -42,6 +42,8 @@ interface RoleDetailPageProps {
   readonly roles: readonly RoleSummary[];
   readonly runtimes: readonly RuntimeInstallation[];
   readonly credentials: readonly CredentialSummary[];
+  readonly credentialsLoading?: boolean;
+  readonly credentialsError?: string | null;
   readonly resources: readonly ResourceSummary[];
   readonly resourcesError: string | null;
   readonly onReloadResources?: () => void;
@@ -59,6 +61,8 @@ export function RoleDetailPage({
   roles,
   runtimes,
   credentials,
+  credentialsLoading = false,
+  credentialsError = null,
   resources,
   resourcesError,
   onReloadResources,
@@ -267,6 +271,9 @@ export function RoleDetailPage({
           resources={resources}
           resourcesError={resourcesError}
           {...(onReloadResources === undefined ? {} : { onReloadResources })}
+          credentials={credentials}
+          credentialsLoading={credentialsLoading}
+          credentialsError={credentialsError}
           onChanged={changed}
           onReload={() => void load()}
         />

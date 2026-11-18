@@ -99,6 +99,30 @@ beforeEach(() => {
 });
 
 describe('runtime config null/omit semantics', () => {
+  it('does not offer MCP-purpose credentials as model-provider candidates', async () => {
+    const mcpCredential: CredentialSummary = {
+      ...credential,
+      credentialId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+      alias: 'mcp-only-key',
+      usage: 'mcp'
+    };
+    render(
+      <RuntimeConfigDetailPage
+        runtimeConfigId="dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        configs={[]}
+        runtimes={[runtimeA]}
+        credentials={[credential, mcpCredential]}
+        onBack={() => undefined}
+        onOpenRuntime={() => undefined}
+        onOpenConnection={() => undefined}
+        onChanged={() => undefined}
+        onObjectTitle={() => undefined}
+      />
+    );
+    expect(await screen.findByText('config-key')).toBeVisible();
+    expect(screen.queryByText('mcp-only-key')).not.toBeInTheDocument();
+  });
+
   it('sends null to clear Runtime while omitting name, model and credentials', async () => {
     const user = userEvent.setup();
     api.updateRuntimeConfig.mockResolvedValue(config({ runtimeId: undefined, revision: 2 }));

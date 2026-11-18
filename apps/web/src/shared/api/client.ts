@@ -4,10 +4,14 @@ import type {
   ChatRecordsPage,
   ChatSummary,
   CredentialSummary,
+  CredentialUsage,
   ExecutionSnapshot,
+  McpDefinition,
+  McpDefinitionRead,
   ModelInspectionRequest,
   ModelSelection,
   ResolvedExecutionAssignment,
+  PreparationResources,
   ResourceDraftInput,
   ResourceSummary,
   RoleDraft,
@@ -193,8 +197,12 @@ export const chatApi = {
     request<readonly CredentialSummary[]>(
       `/api/credentials${includeRevoked ? '?includeRevoked=true' : ''}`
     ),
-  createCredential: (draft: { alias: string; source?: string; secret?: string }) =>
-    request<CredentialSummary>('/api/credentials', { method: 'POST' }, draft),
+  createCredential: (draft: {
+    alias: string;
+    source?: string;
+    secret?: string;
+    usage?: CredentialUsage;
+  }) => request<CredentialSummary>('/api/credentials', { method: 'POST' }, draft),
   rotateCredential: (credentialId: string, expectedVersion: number, secret: string) =>
     request<CredentialSummary>(
       `/api/credentials/${encodeURIComponent(credentialId)}/secret`,
@@ -243,6 +251,31 @@ export const chatApi = {
         ...(input.roleId === undefined ? {} : { roleId: input.roleId }),
         package: input.package
       }
+    ),
+  getMcpDefinition: (resourceId: string, revision: number, roleId?: string) => {
+    const query = new URLSearchParams({ revision: String(revision) });
+    if (roleId !== undefined) query.set('roleId', roleId);
+    return request<McpDefinitionRead>(
+      `/api/resources/${encodeURIComponent(resourceId)}/package?${query.toString()}`
+    );
+  },
+  saveMcpDefinition: (
+    resourceId: string,
+    expectedRevision: number,
+    input: { readonly roleId?: string; readonly definition: McpDefinition }
+  ) =>
+    request<ResourceSummary>(
+      `/api/resources/${encodeURIComponent(resourceId)}/package`,
+      { method: 'PUT' },
+      {
+        expectedRevision,
+        ...(input.roleId === undefined ? {} : { roleId: input.roleId }),
+        package: input.definition
+      }
+    ),
+  getPreparationResources: (preparationId: string) =>
+    request<PreparationResources>(
+      `/api/preparations/${encodeURIComponent(preparationId)}/resources`
     ),
   listRuntimes: () => request<readonly RuntimeInstallation[]>('/api/runtimes'),
   registerRuntime: (executablePath: string, kind?: string) =>

@@ -160,7 +160,7 @@ describe('role instructions', () => {
     expect(screen.getByRole('button', { name: '保存指令' })).toBeEnabled();
   });
 
-  it('keeps the Skill/MCP state read-only with an explicit W08 note', async () => {
+  it('offers B2 Skill binding controls instead of the old read-only W08 note', async () => {
     const user = userEvent.setup();
     render(
       <RoleCapabilities
@@ -172,8 +172,9 @@ describe('role instructions', () => {
       />
     );
     await user.click(screen.getByRole('button', { name: /Skills/ }));
-    expect(screen.getByText('还没有已绑定的 Skill。此页不会创建绑定或打开可保存的开关。')).toBeVisible();
-    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
-    expect(screen.getByText(/编辑、安装与交付留在 W08/)).toBeVisible();
+    expect(screen.getByText('还没有绑定 Skill。')).toBeVisible();
+    expect(screen.getByRole('combobox', { name: '添加Skill候选' })).toBeVisible();
+    expect(screen.getByRole('button', { name: '保存资源绑定' })).toBeDisabled();
+    expect(screen.queryByText(/编辑、安装与交付留在 W08/)).not.toBeInTheDocument();
   });
 });

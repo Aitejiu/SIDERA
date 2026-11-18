@@ -108,7 +108,7 @@ export function ModelInspectionCard({
             update(() => setCredentialId(next));
           }}>
             <option value="">不读取凭据</option>
-            {credentials.filter((item) => item.status === 'active').map((item) => (
+            {credentials.filter((item) => item.status === 'active' && item.usage !== 'mcp').map((item) => (
               <option key={item.credentialId} value={item.credentialId}>{item.alias} · V{item.version}</option>
             ))}
           </select>

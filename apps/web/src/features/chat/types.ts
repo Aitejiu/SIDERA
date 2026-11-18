@@ -250,11 +250,71 @@ export interface SkillPackageRead {
   readonly files: readonly ResourceSourceFile[];
 }
 
+export type McpTransport = 'stdio' | 'http';
+export type McpValue =
+  | { readonly kind: 'literal'; readonly value: string }
+  | { readonly kind: 'secret'; readonly credentialId: string };
+
+export interface McpStdioDefinition {
+  readonly format: 'workbench-mcp-v1';
+  readonly transport: 'stdio';
+  readonly enabled: boolean;
+  readonly command: readonly string[];
+  readonly cwd?: string;
+  readonly environment?: Readonly<Record<string, McpValue>>;
+}
+
+export interface McpHttpDefinition {
+  readonly format: 'workbench-mcp-v1';
+  readonly transport: 'http';
+  readonly enabled: boolean;
+  readonly url: string;
+  readonly headers?: Readonly<Record<string, McpValue>>;
+}
+
+export type McpDefinition = McpStdioDefinition | McpHttpDefinition;
+
+export interface McpDefinitionRead {
+  readonly definition: McpDefinition;
+  readonly digest: string;
+  readonly credentialIds: readonly string[];
+}
+
+export interface PreparationResource {
+  readonly resourceId: string;
+  readonly revision: number;
+  readonly kind: 'skill' | 'mcp';
+  readonly name: string;
+  readonly nativeName: string;
+  readonly sourceDigest: string;
+  readonly deliveryDigest?: string;
+  readonly transport?: McpTransport;
+  readonly enabled?: boolean;
+  readonly status: string;
+  readonly observed: boolean;
+  readonly verified: boolean;
+  readonly observedAt: string;
+  readonly reasonCode?: string;
+}
+
+export interface PreparationResources {
+  readonly preparationId: string;
+  readonly runtimeId: string;
+  readonly scopeId: string;
+  readonly snapshotHash: string;
+  readonly status: 'ready' | 'unverified' | 'unavailable';
+  readonly verified: boolean;
+  readonly observedAt: string;
+  readonly resources: readonly PreparationResource[];
+}
+
 export type CredentialSource = 'macos_keychain' | 'linux_secret_service' | 'native_account';
+export type CredentialUsage = 'model-provider' | 'mcp';
 export type CredentialStatus = 'pending' | 'active' | 'revoked' | 'failed';
 export interface CredentialSummary {
   readonly credentialId: string;
   readonly alias: string;
+  readonly usage?: CredentialUsage;
   readonly source: CredentialSource;
   readonly status: CredentialStatus;
   readonly version: number;

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { BookOpen, Boxes, Brain, FileText, PlugZap } from 'lucide-react';
 
-import type { ResourceKind, ResourceSummary, RoleSummary } from '../chat/types.js';
+import type { CredentialSummary, ResourceKind, ResourceSummary, RoleSummary } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
 import { ChatMarkdown } from '../chat/ChatMarkdown.js';
 import {
@@ -13,6 +13,7 @@ import {
 } from '../../app/objectDrafts.js';
 import { beginObjectSave, completeObjectSave, isObjectSaving, useObjectSaving } from '../../app/objectSave.js';
 import { ErrorNotice, StatusBadge } from '../config/layout.js';
+import { RoleResourcesPanel } from './resources/RoleResourcesPanel.js';
 
 type CapabilityView = 'instructions' | 'skills' | 'mcp' | 'memory';
 
@@ -33,6 +34,9 @@ interface RoleCapabilitiesProps {
   readonly resources: readonly ResourceSummary[];
   readonly resourcesError: string | null;
   readonly onReloadResources?: () => void;
+  readonly credentials: readonly CredentialSummary[];
+  readonly credentialsLoading?: boolean;
+  readonly credentialsError?: string | null;
   readonly onChanged: (role: RoleSummary) => void;
   readonly onReload: () => void;
 }
@@ -42,6 +46,9 @@ export function RoleCapabilities({
   resources,
   resourcesError,
   onReloadResources,
+  credentials = [],
+  credentialsLoading = false,
+  credentialsError = null,
   onChanged,
   onReload
 }: RoleCapabilitiesProps) {
@@ -223,19 +230,34 @@ export function RoleCapabilities({
               </button>
             </div>
           </>
-        ) : (
+        ) : view === 'memory' ? (
           <ResourceList
             view={view}
             references={references}
             resourcesError={resourcesError}
             {...(onReloadResources === undefined ? {} : { onReloadResources })}
           />
+        ) : (
+          <RoleResourcesPanel
+            view={view}
+            role={role}
+            resources={resources}
+            resourcesError={resourcesError}
+            {...(onReloadResources === undefined ? {} : { onReloadResources })}
+            credentials={credentials}
+            credentialsLoading={credentialsLoading}
+            credentialsError={credentialsError}
+            onRoleChanged={onChanged}
+            onReloadRole={onReload}
+          />
         )}
 
         {view !== 'instructions' ? (
           <p className="config-footnote">
             <BookOpen size={13} aria-hidden="true" />
-            这里只读取已有绑定元数据；Skill/MCP 的编辑、安装与交付留在 W08，不显示可保存的假开关。
+            {view === 'memory'
+              ? '记忆正文与检索属于后续 W09；这里只保留已有绑定元数据。'
+              : 'Skill/MCP 绑定固定精确修订；定义正文只在明确编辑时读取，保存不会启动或测试 Native。'}
           </p>
         ) : null}
       </div>

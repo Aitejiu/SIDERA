@@ -9,7 +9,7 @@ import {
   Search
 } from 'lucide-react';
 
-import type { CredentialSummary, RuntimeConfigSummary } from '../chat/types.js';
+import type { CredentialSummary, CredentialUsage, RuntimeConfigSummary } from '../chat/types.js';
 import { ApiError, chatApi } from '../../shared/api/client.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
 import { sourceLabel, statusLabel } from '../config/format.js';
@@ -97,6 +97,11 @@ function usageLabel(
   return {
     used: configs.filter((config) => config.credentialIds.includes(credential.credentialId))
   };
+}
+
+function credentialUsageLabel(usage: CredentialUsage | undefined): string {
+  if (usage === 'mcp') return 'MCP';
+  return usage === 'model-provider' ? '模型提供方' : '模型提供方（旧记录）';
 }
 
 export function ConnectionsPage({
@@ -219,6 +224,7 @@ export function ConnectionsPage({
               <tr>
                 <th scope="col">Alias</th>
                 <th scope="col">来源</th>
+                <th scope="col">用途</th>
                 <th scope="col">状态</th>
                 <th scope="col">版本</th>
                 <th scope="col">使用关系</th>
@@ -243,6 +249,7 @@ export function ConnectionsPage({
                       </div>
                     </td>
                     <td>{sourceLabel(credential.source)}</td>
+                    <td>{credentialUsageLabel(credential.usage)}</td>
                     <td>
                       <StatusBadge tone={credentialTone(credential.status)}>
                         {statusLabel(credential.status)}
@@ -408,6 +415,7 @@ function CreateCredentialDialog({
 }) {
   const [alias, setAlias] = useState('');
   const [secret, setSecret] = useState('');
+  const [usage, setUsage] = useState<CredentialUsage>('model-provider');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [failedRef, setFailedRef] = useState<CredentialFailureRef | null>(null);
@@ -423,7 +431,7 @@ function CreateCredentialDialog({
     setBusy(true);
     setError(null);
     try {
-      await chatApi.createCredential({ alias: alias.trim(), secret });
+      await chatApi.createCredential({ alias: alias.trim(), secret, usage });
       setSecret('');
       onCreated();
     } catch (createError) {
@@ -482,6 +490,19 @@ function CreateCredentialDialog({
             autoFocus
           />
           <small>只用于本机识别，不能包含 Secret。</small>
+        </label>
+        <label className="field">
+          <span>用途</span>
+          <select
+            value={usage}
+            onChange={(event) => setUsage(event.target.value as CredentialUsage)}
+            disabled={failed || busy}
+            aria-label="凭据用途"
+          >
+            <option value="model-provider">模型提供方</option>
+            <option value="mcp">MCP</option>
+          </select>
+          <small>用途创建后固定；轮换/撤销不会改变用途。</small>
         </label>
         {failedRef ? (
           <dl className="config-facts config-facts--inline">

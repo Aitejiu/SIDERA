@@ -78,6 +78,44 @@ describe('connections secret lifecycle', () => {
     expect(screen.queryByDisplayValue(/secret/i)).not.toBeInTheDocument();
   });
 
+  it('shows credential usage and creates an explicit MCP-purpose credential', async () => {
+    const user = userEvent.setup();
+    const mcpCredential: CredentialSummary = {
+      ...credential,
+      credentialId: '66666666-6666-4666-8666-666666666666',
+      alias: 'mcp-fixture-key',
+      usage: 'mcp',
+      version: 1
+    };
+    api.createCredential.mockResolvedValue({
+      ...mcpCredential,
+      credentialId: '77777777-7777-4777-8777-777777777777',
+      alias: 'new-mcp-key'
+    });
+    render(
+      <ConnectionsPage
+        credentials={[credential, mcpCredential]}
+        configs={[config]}
+        loading={false}
+        error={null}
+        onRetry={() => undefined}
+        onChanged={() => undefined}
+      />
+    );
+    expect(screen.getByText('模型提供方（旧记录）')).toBeVisible();
+    expect(screen.getByText('MCP')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '新建凭据' }));
+    await user.type(screen.getByLabelText(/^Alias/), 'new-mcp-key');
+    await user.type(screen.getByLabelText(/^Secret/), 'synthetic-mcp-secret');
+    await user.selectOptions(screen.getByLabelText('凭据用途'), 'mcp');
+    await user.click(screen.getByRole('button', { name: '保存凭据' }));
+    await waitFor(() => expect(api.createCredential).toHaveBeenCalledWith({
+      alias: 'new-mcp-key',
+      secret: 'synthetic-mcp-secret',
+      usage: 'mcp'
+    }));
+  });
+
   it('clears the secret after an unknown rotate result and does not retry or guess another reference', async () => {
     const user = userEvent.setup();
     api.rotateCredential.mockRejectedValue(new Error('连接在写入后中断'));

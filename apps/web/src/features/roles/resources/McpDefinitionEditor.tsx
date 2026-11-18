@@ -1,0 +1,559 @@
+import { useEffect, useRef, useState } from 'react';
+import { Plus, Save, Trash2 } from 'lucide-react';
+
+import type {
+  CredentialSummary,
+  McpDefinition,
+  McpTransport,
+  McpValue,
+  ResourceOwnership,
+  ResourceSummary,
+  RoleSummary
+} from '../../chat/types.js';
+import { ApiError, chatApi } from '../../../shared/api/client.js';
+import { Dialog } from '../../../shared/ui/Dialog.js';
+
+export interface McpValueRow {
+  readonly key: string;
+  readonly kind: 'literal' | 'secret';
+  readonly value: string;
+  readonly credentialId: string;
+}
+
+interface EditorState {
+  readonly transport: McpTransport;
+  readonly enabled: boolean;
+  readonly command: readonly string[];
+  readonly cwd: string;
+  readonly url: string;
+  readonly environment: readonly McpValueRow[];
+  readonly headers: readonly McpValueRow[];
+}
+
+const blank: EditorState = {
+  transport: 'stdio',
+  enabled: true,
+  command: [''],
+  cwd: '',
+  url: '',
+  environment: [],
+  headers: []
+};
+
+function rowsFromValues(values: Readonly<Record<string, McpValue>> | undefined): McpValueRow[] {
+  return Object.entries(values ?? {}).map(([key, value]) =>
+    value.kind === 'secret'
+      ? { key, kind: 'secret', value: '', credentialId: value.credentialId }
+      : { key, kind: 'literal', value: value.value, credentialId: '' }
+  );
+}
+
+function stateFromDefinition(definition: McpDefinition): EditorState {
+  if (definition.transport === 'stdio') {
+    return {
+      transport: 'stdio',
+      enabled: definition.enabled,
+      command: [...definition.command],
+      cwd: definition.cwd ?? '',
+      url: '',
+      environment: rowsFromValues(definition.environment),
+      headers: []
+    };
+  }
+  return {
+    transport: 'http',
+    enabled: definition.enabled,
+    command: [''],
+    cwd: '',
+    url: definition.url,
+    environment: [],
+    headers: rowsFromValues(definition.headers)
+  };
+}
+
+function valueMap(
+  rows: readonly McpValueRow[]
+): { readonly values?: Readonly<Record<string, McpValue>>; readonly error?: string } {
+  const values: Record<string, McpValue> = {};
+  for (const row of rows) {
+    const key = row.key.trim();
+    if (key === '') {
+      if (row.value !== '' || row.credentialId !== '') {
+        return { error: '环境变量/Header 名称不能为空。' };
+      }
+      continue;
+    }
+    if (values[key] !== undefined) return { error: `重复的名称：${key}` };
+    if (row.kind === 'secret') {
+      if (row.credentialId === '') return { error: `${key} 需要选择一个 MCP 凭据。` };
+      values[key] = { kind: 'secret', credentialId: row.credentialId };
+    } else {
+      values[key] = { kind: 'literal', value: row.value };
+    }
+  }
+  return Object.keys(values).length === 0 ? {} : { values };
+}
+
+export function definitionFromEditor(state: EditorState): { definition?: McpDefinition; error?: string } {
+  if (state.transport === 'stdio') {
+    if (state.command.length === 0 || state.command.some((arg) => arg === '')) {
+      return { error: '命令参数不能为空；每个参数单独一行，不拼接 shell。' };
+    }
+    const environment = valueMap(state.environment);
+    if (environment.error !== undefined) return { error: environment.error };
+    return {
+      definition: {
+        format: 'workbench-mcp-v1',
+        transport: 'stdio',
+        enabled: state.enabled,
+        command: [...state.command],
+        ...(state.cwd.trim() === '' ? {} : { cwd: state.cwd }),
+        ...(environment.values === undefined || Object.keys(environment.values).length === 0
+          ? {}
+          : { environment: environment.values })
+      }
+    };
+  }
+  if (state.url.trim() === '') return { error: 'HTTP URL 不能为空。' };
+  const headers = valueMap(state.headers);
+  if (headers.error !== undefined) return { error: headers.error };
+  return {
+    definition: {
+      format: 'workbench-mcp-v1',
+      transport: 'http',
+      enabled: state.enabled,
+      url: state.url,
+      ...(headers.values === undefined || Object.keys(headers.values).length === 0
+        ? {}
+        : { headers: headers.values })
+    }
+  };
+}
+
+function credentialLabel(credential: CredentialSummary): string {
+  return `${credential.alias} · V${credential.version}`;
+}
+
+function ValueRows({
+  label,
+  rows,
+  credentials,
+  onChange
+}: {
+  readonly label: string;
+  readonly rows: readonly McpValueRow[];
+  readonly credentials: readonly CredentialSummary[];
+  readonly onChange: (rows: readonly McpValueRow[]) => void;
+}) {
+  const usable = credentials.filter(
+    (credential) => credential.usage === 'mcp' && credential.status === 'active'
+  );
+  const update = (index: number, patch: Partial<McpValueRow>) => {
+    onChange(rows.map((row, rowIndex) => (rowIndex === index ? { ...row, ...patch } : row)));
+  };
+  return (
+    <div className="mcp-value-rows">
+      <div className="mcp-value-rows__header">
+        <span>{label}</span>
+        <button
+          type="button"
+          className="quiet-button"
+          onClick={() =>
+            onChange([...rows, { key: '', kind: 'literal', value: '', credentialId: '' }])
+          }
+        >
+          <Plus size={13} aria-hidden="true" />
+          添加
+        </button>
+      </div>
+      {rows.length === 0 ? (
+        <p className="config-muted-block">没有 {label}。</p>
+      ) : (
+        rows.map((row, index) => {
+          const invalidCredential =
+            row.kind === 'secret' &&
+            row.credentialId !== '' &&
+            !usable.some((credential) => credential.credentialId === row.credentialId);
+          return (
+            <div className="mcp-value-row" key={`${label}:${index}`}>
+              <input
+                aria-label={`${label}名称 ${index + 1}`}
+                placeholder="名称"
+                value={row.key}
+                onChange={(event) => update(index, { key: event.target.value })}
+              />
+              <select
+                aria-label={`${label}类型 ${index + 1}`}
+                value={row.kind}
+                onChange={(event) =>
+                  update(index, { kind: event.target.value as 'literal' | 'secret' })
+                }
+              >
+                <option value="literal">Literal</option>
+                <option value="secret">MCP 凭据</option>
+              </select>
+              {row.kind === 'literal' ? (
+                <input
+                  aria-label={`${label}值 ${index + 1}`}
+                  placeholder="值"
+                  value={row.value}
+                  onChange={(event) => update(index, { value: event.target.value })}
+                />
+              ) : (
+                <select
+                  aria-label={`${label}凭据 ${index + 1}`}
+                  value={row.credentialId}
+                  onChange={(event) => update(index, { credentialId: event.target.value })}
+                >
+                  <option value="">选择 MCP 凭据</option>
+                  {usable.map((credential) => (
+                    <option key={credential.credentialId} value={credential.credentialId}>
+                      {credentialLabel(credential)}
+                    </option>
+                  ))}
+                  {invalidCredential ? (
+                    <option value={row.credentialId}>
+                      原引用不可用 · {row.credentialId}
+                    </option>
+                  ) : null}
+                </select>
+              )}
+              <button
+                type="button"
+                className="icon-button"
+                aria-label={`移除 ${label} ${index + 1}`}
+                onClick={() => onChange(rows.filter((_, rowIndex) => rowIndex !== index))}
+              >
+                <Trash2 size={14} aria-hidden="true" />
+              </button>
+            </div>
+          );
+        })
+      )}
+      <p className="config-footnote">
+        只有明确 <code>usage=mcp</code> 且 active 的现有凭据可选；失效原引用保留显示，不猜替代。
+      </p>
+    </div>
+  );
+}
+
+export function McpDefinitionEditor({
+  role,
+  resource,
+  credentials,
+  onClose,
+  onSaved
+}: {
+  readonly role: RoleSummary;
+  readonly resource?: ResourceSummary;
+  readonly credentials: readonly CredentialSummary[];
+  readonly onClose: () => void;
+  readonly onSaved: (resource: ResourceSummary) => void;
+}) {
+  const [base, setBase] = useState<ResourceSummary | undefined>(resource);
+  const [name, setName] = useState(resource?.name ?? '');
+  const [description, setDescription] = useState(resource?.description ?? '');
+  const [ownership, setOwnership] = useState<'shared' | 'role'>(
+    resource?.ownership?.kind === 'role' ? 'role' : 'shared'
+  );
+  const [state, setState] = useState<EditorState>(blank);
+  const [loading, setLoading] = useState(resource !== undefined && !resource.missing.includes('body'));
+  const [busy, setBusy] = useState(false);
+  const [dirty, setDirty] = useState(resource === undefined || resource.missing.includes('body'));
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [conflict, setConflict] = useState(false);
+  const request = useRef(0);
+
+  useEffect(() => {
+    if (resource === undefined) return;
+    const roleId = resource.ownership?.kind === 'role' ? resource.ownership.roleId : undefined;
+    if (resource.missing.includes('body') || resource.package === undefined) {
+      setBase(resource);
+      setLoading(false);
+      return;
+    }
+    const requestId = ++request.current;
+    setLoading(true);
+    setError(null);
+    void chatApi
+      .getMcpDefinition(resource.resourceId, resource.revision, roleId)
+      .then((read) => {
+        if (requestId !== request.current) return;
+        setBase(resource);
+        setState(stateFromDefinition(read.definition));
+        setDirty(false);
+      })
+      .catch((readError: unknown) => {
+        if (requestId !== request.current) return;
+        if (readError instanceof ApiError && readError.reasonCode === 'resource_package_missing') {
+          setBase(resource);
+          return;
+        }
+        setError(readError instanceof Error ? readError.message : String(readError));
+      })
+      .finally(() => {
+        if (requestId === request.current) setLoading(false);
+      });
+    return () => {
+      request.current += 1;
+    };
+  }, [resource]);
+
+  const update = (patch: Partial<EditorState>) => {
+    setState((current) => ({ ...current, ...patch }));
+    setDirty(true);
+    setError(null);
+    setNotice(null);
+  };
+
+  const refreshBase = async () => {
+    if (base === undefined || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const latest = await chatApi.getResource(base.resourceId);
+      setBase(latest);
+      setConflict(false);
+      setNotice(`已核对最新修订 ${latest.revision}；当前定义草稿保留。`);
+    } catch (refreshError) {
+      setError(refreshError instanceof Error ? refreshError.message : String(refreshError));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const save = async () => {
+    if (busy) return;
+    const built = definitionFromEditor(state);
+    if (built.definition === undefined) {
+      setError(built.error ?? 'MCP 定义不完整。');
+      return;
+    }
+    if (base === undefined && name.trim() === '') {
+      setError('请填写 MCP 显示名称。');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    let target = base;
+    try {
+      if (target === undefined) {
+        const createdOwnership: ResourceOwnership =
+          ownership === 'role' ? { kind: 'role', roleId: role.roleId } : { kind: 'shared' };
+        target = await chatApi.createResource({
+          kind: 'mcp',
+          name: name.trim(),
+          description: description.trim(),
+          ownership: createdOwnership
+        });
+        setBase(target);
+      }
+      const updated = await chatApi.saveMcpDefinition(target.resourceId, target.revision, {
+        ...(target.ownership?.kind === 'role'
+          ? { roleId: target.ownership.roleId }
+          : {}),
+        definition: built.definition
+      });
+      onSaved(updated);
+    } catch (saveError) {
+      const message = saveError instanceof Error ? saveError.message : String(saveError);
+      setError(message);
+      setDirty(true);
+      if (saveError instanceof ApiError && saveError.reasonCode === 'revision_conflict') {
+        setConflict(true);
+      }
+      if (target !== undefined) setBase(target);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const setRows = (key: 'environment' | 'headers', rows: readonly McpValueRow[]) =>
+    update({ [key]: rows } as Partial<EditorState>);
+
+  return (
+    <Dialog
+      title={base === undefined ? '新建 MCP' : '编辑 MCP 定义'}
+      description="定义只在打开编辑时读取；保存完整定义不会改变角色绑定，也不会启动、连接或测试 MCP。"
+      onClose={busy ? () => undefined : onClose}
+      busy={busy}
+      className="mcp-definition-dialog"
+      footer={
+        <>
+          <button type="button" className="quiet-button" onClick={onClose} disabled={busy}>
+            取消
+          </button>
+          {conflict ? (
+            <button type="button" className="quiet-button" onClick={() => void refreshBase()} disabled={busy}>
+              核对最新修订
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="primary-button"
+            onClick={() => void save()}
+            disabled={busy || loading || (base === undefined && name.trim() === '') || !dirty}
+          >
+            <Save size={14} aria-hidden="true" />
+            {busy ? '正在保存…' : '保存定义'}
+          </button>
+        </>
+      }
+    >
+      <div className="config-form">
+        {base === undefined ? (
+          <>
+            <label className="field">
+              <span>显示名称</span>
+              <input
+                value={name}
+                onChange={(event) => {
+                  setName(event.target.value);
+                  setDirty(true);
+                }}
+                maxLength={200}
+                autoFocus
+              />
+            </label>
+            <label className="field">
+              <span>说明（可选）</span>
+              <textarea
+                value={description}
+                onChange={(event) => {
+                  setDescription(event.target.value);
+                  setDirty(true);
+                }}
+                rows={2}
+                maxLength={4000}
+              />
+            </label>
+            <label className="field">
+              <span>归属</span>
+              <select
+                value={ownership}
+                aria-label="MCP 归属"
+                onChange={(event) => {
+                  setOwnership(event.target.value as 'shared' | 'role');
+                  setDirty(true);
+                }}
+              >
+                <option value="shared">共享库</option>
+                <option value="role">当前角色专属</option>
+              </select>
+            </label>
+          </>
+        ) : (
+          <div className="skills-created-summary">
+            <strong>{base.name || '未命名 MCP'}</strong>
+            <span>{base.ownership?.kind === 'role' ? '角色专属' : '共享库'}</span>
+            <span>修订 {base.revision}</span>
+          </div>
+        )}
+        {loading ? <p className="config-loading" role="status">正在读取 MCP 定义…</p> : null}
+        <div className="segmented" role="group" aria-label="MCP 传输">
+          <button
+            type="button"
+            aria-pressed={state.transport === 'stdio'}
+            onClick={() => update({ transport: 'stdio' })}
+          >
+            stdio
+          </button>
+          <button
+            type="button"
+            aria-pressed={state.transport === 'http'}
+            onClick={() => update({ transport: 'http' })}
+          >
+            http
+          </button>
+        </div>
+        <label className="field mcp-enabled">
+          <input
+            type="checkbox"
+            checked={state.enabled}
+            onChange={(event) => update({ enabled: event.target.checked })}
+          />
+          <span>启用这个 MCP（不启动或测试）</span>
+        </label>
+        {state.transport === 'stdio' ? (
+          <>
+            <div className="mcp-command-rows">
+              <div className="mcp-value-rows__header">
+                <span>命令参数（独立参数，不拼 shell）</span>
+                <button
+                  type="button"
+                  className="quiet-button"
+                  onClick={() => update({ command: [...state.command, ''] })}
+                >
+                  <Plus size={13} aria-hidden="true" />
+                  添加参数
+                </button>
+              </div>
+              {state.command.map((arg, index) => (
+                <div className="mcp-command-row" key={index}>
+                  <input
+                    aria-label={`命令参数 ${index + 1}`}
+                    value={arg}
+                    onChange={(event) =>
+                      update({
+                        command: state.command.map((value, commandIndex) =>
+                          commandIndex === index ? event.target.value : value
+                        )
+                      })
+                    }
+                  />
+                  <button
+                    type="button"
+                    className="icon-button"
+                    aria-label={`移除命令参数 ${index + 1}`}
+                    onClick={() =>
+                      update({
+                        command: state.command.filter((_, commandIndex) => commandIndex !== index)
+                      })
+                    }
+                    disabled={state.command.length === 1}
+                  >
+                    <Trash2 size={14} aria-hidden="true" />
+                  </button>
+                </div>
+              ))}
+            </div>
+            <label className="field">
+              <span>cwd（可选，绝对路径）</span>
+              <input value={state.cwd} onChange={(event) => update({ cwd: event.target.value })} />
+            </label>
+            <ValueRows
+              label="环境变量"
+              rows={state.environment}
+              credentials={credentials}
+              onChange={(rows) => setRows('environment', rows)}
+            />
+          </>
+        ) : (
+          <>
+            <label className="field">
+              <span>URL</span>
+              <input
+                value={state.url}
+                onChange={(event) => update({ url: event.target.value })}
+                placeholder="http(s)://…"
+              />
+            </label>
+            <ValueRows
+              label="Headers"
+              rows={state.headers}
+              credentials={credentials}
+              onChange={(rows) => setRows('headers', rows)}
+            />
+          </>
+        )}
+        <p className="config-footnote">
+          ABI 当前不支持自定义 timeout、OAuth 或工具清单；这里没有这些入口。秘密只以凭据引用保存，不进入普通配置或页面回显。
+        </p>
+        {error ? <p className="form-error" role="alert">{error}</p> : null}
+        {notice ? <p className="config-success" role="status">{notice}</p> : null}
+      </div>
+    </Dialog>
+  );
+}

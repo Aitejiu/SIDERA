@@ -584,7 +584,7 @@ export function RuntimeConfigDetailPage({
               <p className="config-muted-block" role="status">还没有可引用的凭据。连接页可手工新建；Native 账号导入当前不支持。</p>
             ) : (
               <ul className="credential-choice-list">
-                {credentials.map((credential) => {
+                {credentials.filter((credential) => credential.usage !== 'mcp').map((credential) => {
                   const checked = credentialIds.includes(credential.credentialId);
                   const unavailable = credential.status !== 'active' || credential.source === 'native_account';
                   return (

@@ -721,6 +721,8 @@ export function App() {
             roles={roles}
             runtimes={runtimes}
             credentials={credentials}
+            credentialsLoading={loadingCredentials}
+            credentialsError={credentialsError}
             resources={resources}
             resourcesError={resourcesError}
             onReloadResources={() => void refreshResources()}

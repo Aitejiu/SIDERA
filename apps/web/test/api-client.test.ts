@@ -42,6 +42,89 @@ describe('central Web API query serialization', () => {
     expect(calls).toEqual(['/api/chats?includeArchived=1']);
   });
 
+  it('serializes MCP definition, preparation status and credential usage contract fields', async () => {
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({
+        url: String(input),
+        method: init?.method ?? 'GET',
+        ...(init?.body === undefined ? {} : { body: String(init.body) })
+      });
+      const data = String(input).includes('/preparations/')
+        ? {
+            preparationId: 'prep',
+            runtimeId: 'runtime',
+            scopeId: 'role',
+            snapshotHash: 'hash',
+            status: 'unverified',
+            verified: false,
+            observedAt: '2026-11-18T00:00:00.000Z',
+            resources: []
+          }
+        : String(input).includes('/package')
+          ? {
+              definition: {
+                format: 'workbench-mcp-v1',
+                transport: 'stdio',
+                enabled: true,
+                command: ['node', 'server.mjs']
+              },
+              digest: 'sha256:digest',
+              credentialIds: []
+            }
+          : {};
+      return new Response(JSON.stringify({ data }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }) as typeof fetch;
+
+    await chatApi.getMcpDefinition('mcp id', 7, 'role-id');
+    await chatApi.saveMcpDefinition('mcp id', 7, {
+      roleId: 'role-id',
+      definition: {
+        format: 'workbench-mcp-v1',
+        transport: 'stdio',
+        enabled: true,
+        command: ['node', 'server.mjs']
+      }
+    });
+    await chatApi.getPreparationResources('prep id');
+    await chatApi.createCredential({
+      alias: 'mcp-key',
+      secret: 'synthetic',
+      usage: 'mcp'
+    });
+
+    expect(calls[0]).toEqual({
+      url: '/api/resources/mcp%20id/package?revision=7&roleId=role-id',
+      method: 'GET'
+    });
+    expect(calls[1]).toMatchObject({
+      url: '/api/resources/mcp%20id/package',
+      method: 'PUT'
+    });
+    expect(JSON.parse(calls[1]!.body!)).toEqual({
+      expectedRevision: 7,
+      roleId: 'role-id',
+      package: {
+        format: 'workbench-mcp-v1',
+        transport: 'stdio',
+        enabled: true,
+        command: ['node', 'server.mjs']
+      }
+    });
+    expect(calls[2]).toEqual({
+      url: '/api/preparations/prep%20id/resources',
+      method: 'GET'
+    });
+    expect(JSON.parse(calls[3]!.body!)).toEqual({
+      alias: 'mcp-key',
+      secret: 'synthetic',
+      usage: 'mcp'
+    });
+  });
+
   it('serializes Skill package revision and role ownership without adding fields', async () => {
     const calls: Array<{ url: string; method: string; body?: string }> = [];
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
