@@ -15,7 +15,7 @@
 | 模块 | 就近说明 | 所有权 | 状态 |
 | --- | --- | --- | --- |
 | 配置目录 packages/catalog | packages/catalog/ARCHITECTURE.md | 角色、运行配置、完整资源包/绑定/凭据引用、有效设置解析 | W03 + W08 A1 资源持久基础 |
-| Runtime 接入 packages/runtime | packages/runtime/ARCHITECTURE.md | 安装/能力、原生适配、执行/Session/进程及事件；共享资源 ABI/reader 合同 | W04A/W04B及W07显式模型元数据检查已接受；W08 A1 共享 ABI 已固定，A2 工程 headless 资源交付已接，待 Main checkpoint/首次独立审查 |
+| Runtime 接入 packages/runtime | packages/runtime/ARCHITECTURE.md | 安装/能力、原生适配、执行/Session/进程及事件；共享资源 ABI/reader 合同 | W04A/W04B 及 W07 显式模型元数据检查已接受；W08 A1/A2 无界面工程范围已接受（`1a4c108`），不含 Web 或真实模型工具调用 |
 | 聊天管理 packages/chat | packages/chat/ARCHITECTURE.md | 聊天、输入、附件、队列、控制、记录和原生关联 | W05 工程：持久队列/记录/HTTP/SSE；Web 留 W06 |
 | 产品入口 apps/server | apps/server/ARCHITECTURE.md | 启动注入、本机管理连接、HTTP/SSE | 安装/配置、W04B 执行、A1 资源包路由及 A2 preparation 资源只读状态路由 |
 | 产品界面 apps/web | apps/web/ARCHITECTURE.md | 页面、交互、导航和客户端草稿 | W06聊天及W07配置维护工程/可核验桌面范围已接受；完整视觉与人工体验仍未验 |
