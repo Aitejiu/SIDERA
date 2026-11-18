@@ -9,12 +9,13 @@ import {
   Terminal
 } from 'lucide-react';
 
-export type SidebarSection = 'chats' | 'roles' | 'runtimes' | 'runtime-configs' | 'connections' | 'none';
+export type SidebarSection = 'chats' | 'roles' | 'skills' | 'runtimes' | 'runtime-configs' | 'connections' | 'none';
 
 interface SidebarProps {
   readonly active: SidebarSection;
   readonly onOpenChats: () => void;
   readonly onOpenRoles: () => void;
+  readonly onOpenSkills: () => void;
   readonly onOpenRuntimes: () => void;
   readonly onOpenRuntimeConfigs: () => void;
   readonly onOpenConnections: () => void;
@@ -28,6 +29,7 @@ export function Sidebar({
   active,
   onOpenChats,
   onOpenRoles,
+  onOpenSkills,
   onOpenRuntimes,
   onOpenRuntimeConfigs,
   onOpenConnections
@@ -64,10 +66,14 @@ export function Sidebar({
           <Bot size={17} aria-hidden="true" />
           <span>智能体</span>
         </button>
-        <button type="button" className="nav-row" disabled title="Skills 管理将在 W08 开放" aria-label="Skills，尚未开放">
+        <button
+          type="button"
+          className={rowClass(active === 'skills')}
+          aria-current={active === 'skills' ? 'page' : undefined}
+          onClick={onOpenSkills}
+        >
           <Boxes size={17} aria-hidden="true" />
           <span>Skills</span>
-          <span className="nav-soon">W08</span>
         </button>
         <button
           type="button"

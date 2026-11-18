@@ -180,6 +180,36 @@ export interface ResourceRef {
   readonly revision: number;
 }
 
+export type ResourceOwnership =
+  | { readonly kind: 'shared' }
+  | { readonly kind: 'role'; readonly roleId: string };
+
+export type ResourceEncoding = 'utf8' | 'base64';
+
+export interface SkillPackageFileManifest {
+  readonly path: string;
+  readonly encoding: ResourceEncoding;
+  readonly mediaType: string;
+  readonly size: number;
+  readonly sha256: string;
+}
+
+export interface SkillPackageManifest {
+  readonly format: 'workbench-skill-v1';
+  readonly root: 'SKILL.md';
+  readonly files: readonly SkillPackageFileManifest[];
+  readonly totalBytes: number;
+  readonly packageHash: string;
+}
+
+export interface McpPackageSummary {
+  readonly format: 'workbench-mcp-v1';
+  readonly transport: 'stdio' | 'http';
+  readonly enabled: boolean;
+  readonly digest: string;
+  readonly credentialIds: readonly string[];
+}
+
 export interface ResourceSummary {
   readonly resourceId: string;
   readonly kind?: ResourceKind;
@@ -189,9 +219,35 @@ export interface ResourceSummary {
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly archived: boolean;
+  readonly ownership?: ResourceOwnership;
   readonly configuration: Readonly<Record<string, unknown>>;
+  readonly package?: SkillPackageManifest | McpPackageSummary;
   readonly missing: readonly string[];
   readonly runnable: boolean;
+}
+
+export interface ResourceDraftInput {
+  readonly kind?: ResourceKind;
+  readonly name?: string;
+  readonly description?: string;
+  readonly ownership?: ResourceOwnership;
+  readonly configuration?: Readonly<Record<string, unknown>>;
+}
+
+export interface ResourceSourceFile {
+  readonly path: string;
+  readonly encoding: ResourceEncoding;
+  readonly content: string;
+}
+
+export interface SkillPackageInput {
+  readonly format: 'workbench-skill-v1';
+  readonly files: readonly ResourceSourceFile[];
+}
+
+export interface SkillPackageRead {
+  readonly manifest: SkillPackageManifest;
+  readonly files: readonly ResourceSourceFile[];
 }
 
 export type CredentialSource = 'macos_keychain' | 'linux_secret_service' | 'native_account';

@@ -38,6 +38,8 @@ import { RuntimeDetailPage } from './features/runtimes/RuntimeDetailPage.js';
 import { RuntimeConfigsPage } from './features/runtimes/RuntimeConfigsPage.js';
 import { RuntimeConfigDetailPage } from './features/runtimes/RuntimeConfigDetailPage.js';
 import { ConnectionsPage } from './features/connections/ConnectionsPage.js';
+import { SkillsPage } from './features/skills/SkillsPage.js';
+import { SkillDetailPage } from './features/skills/SkillDetailPage.js';
 import { Dialog } from './shared/ui/Dialog.js';
 import { ErrorNotice } from './features/config/layout.js';
 
@@ -53,6 +55,8 @@ type Route =
   | { readonly kind: 'runtime'; readonly id: string }
   | { readonly kind: 'runtime-configs' }
   | { readonly kind: 'runtime-config'; readonly id: string }
+  | { readonly kind: 'skills' }
+  | { readonly kind: 'skill'; readonly id: string }
   | { readonly kind: 'connections' }
   | { readonly kind: 'unknown'; readonly path: string };
 
@@ -95,6 +99,12 @@ function readRoute(): Route {
     const id = decodeId(config[1]);
     return id === null ? { kind: 'unknown', path: pathname } : { kind: 'runtime-config', id };
   }
+  if (pathname === '/skills' || pathname === '/skills/') return { kind: 'skills' };
+  const skill = pathname.match(/^\/skills\/([^/]+)\/?$/);
+  if (skill) {
+    const id = decodeId(skill[1]);
+    return id === null ? { kind: 'unknown', path: pathname } : { kind: 'skill', id };
+  }
   if (pathname === '/connections' || pathname === '/connections/') return { kind: 'connections' };
   return { kind: 'unknown', path: pathname };
 }
@@ -104,6 +114,7 @@ function routeObject(route: Route): { readonly kind: ObjectKind; readonly id: st
   if (route.kind === 'role') return { kind: 'role', id: route.id };
   if (route.kind === 'runtime') return { kind: 'runtime', id: route.id };
   if (route.kind === 'runtime-config') return { kind: 'runtime-config', id: route.id };
+  if (route.kind === 'skill') return { kind: 'skill', id: route.id };
   return null;
 }
 
@@ -111,6 +122,7 @@ function routeForObject(kind: ObjectKind, id: string): Route {
   if (kind === 'chat') return { kind: 'chat', id };
   if (kind === 'role') return { kind: 'role', id };
   if (kind === 'runtime') return { kind: 'runtime', id };
+  if (kind === 'skill') return { kind: 'skill', id };
   return { kind: 'runtime-config', id };
 }
 
@@ -118,6 +130,7 @@ function routeForNeutral(kind: ObjectKind): Route {
   if (kind === 'chat') return { kind: 'chat-list' };
   if (kind === 'role') return { kind: 'roles' };
   if (kind === 'runtime') return { kind: 'runtimes' };
+  if (kind === 'skill') return { kind: 'skills' };
   return { kind: 'runtime-configs' };
 }
 
@@ -125,7 +138,8 @@ const PLACEHOLDER_TITLES: Readonly<Record<ObjectKind, string>> = {
   chat: '聊天',
   role: '角色',
   runtime: '运行时',
-  'runtime-config': '运行配置'
+  'runtime-config': '运行配置',
+  skill: 'Skill'
 };
 
 function navigate(path: string): void {
@@ -180,6 +194,7 @@ export function App() {
   const [loadingConfigs, setLoadingConfigs] = useState(true);
   const [loadingRuntimes, setLoadingRuntimes] = useState(true);
   const [loadingCredentials, setLoadingCredentials] = useState(true);
+  const [loadingResources, setLoadingResources] = useState(true);
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
@@ -249,6 +264,7 @@ export function App() {
   }, []);
 
   const refreshResources = useCallback(async () => {
+    setLoadingResources(true);
     try {
       const next = await chatApi.listResources(true);
       setResources(next);
@@ -256,6 +272,8 @@ export function App() {
     } catch (error) {
       setResources([]);
       setResourcesError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setLoadingResources(false);
     }
   }, []);
 
@@ -364,6 +382,7 @@ export function App() {
     () => go('/runtime-configs', { kind: 'runtime-configs' }),
     [go]
   );
+  const handleOpenSkills = useCallback(() => go('/skills', { kind: 'skills' }), [go]);
   const handleOpenConnections = useCallback(() => go('/connections', { kind: 'connections' }), [go]);
 
   const openObject = useCallback(
@@ -444,6 +463,13 @@ export function App() {
       if (configRouteId !== null) renameObject('runtime-config', configRouteId, title);
     },
     [configRouteId, renameObject]
+  );
+  const skillRouteId = route.kind === 'skill' ? route.id : null;
+  const renameSkillTitle = useCallback(
+    (title: string) => {
+      if (skillRouteId !== null) renameObject('skill', skillRouteId, title);
+    },
+    [renameObject, skillRouteId]
   );
 
   const handleCloseTabNow = useCallback(
@@ -591,6 +617,11 @@ export function App() {
     void refreshRoles();
   }, [refreshConfigs, refreshCredentials, refreshRoles]);
 
+  const handleResourcesChanged = useCallback(() => {
+    void refreshResources();
+    void refreshRoles();
+  }, [refreshResources, refreshRoles]);
+
   const sidebarActive: SidebarSection =
     route.kind === 'chat-list' || route.kind === 'chat'
       ? 'chats'
@@ -600,9 +631,11 @@ export function App() {
           ? 'runtimes'
           : route.kind === 'runtime-configs' || route.kind === 'runtime-config'
             ? 'runtime-configs'
-            : route.kind === 'connections'
-              ? 'connections'
-              : 'none';
+            : route.kind === 'skills' || route.kind === 'skill'
+              ? 'skills'
+              : route.kind === 'connections'
+                ? 'connections'
+                : 'none';
 
   const isChatSection = route.kind === 'chat-list' || route.kind === 'chat';
 
@@ -762,6 +795,31 @@ export function App() {
           />
         );
       }
+      case 'skills':
+        return (
+          <SkillsPage
+            resources={resources}
+            roles={roles}
+            loading={loadingResources}
+            error={resourcesError}
+            onRetry={() => void refreshResources()}
+            onOpenSkill={(resourceId) => openObject('skill', resourceId)}
+            onChanged={handleResourcesChanged}
+          />
+        );
+      case 'skill': {
+        const skillId = route.id;
+        return (
+          <SkillDetailPage
+            key={skillId}
+            skillId={skillId}
+            roles={roles}
+            onBack={handleOpenSkills}
+            onChanged={handleResourcesChanged}
+            onObjectTitle={renameSkillTitle}
+          />
+        );
+      }
       case 'connections':
         return (
           <ConnectionsPage
@@ -836,6 +894,7 @@ export function App() {
         active={sidebarActive}
         onOpenChats={handleOpenChats}
         onOpenRoles={handleOpenRoles}
+        onOpenSkills={handleOpenSkills}
         onOpenRuntimes={handleOpenRuntimes}
         onOpenRuntimeConfigs={handleOpenRuntimeConfigs}
         onOpenConnections={handleOpenConnections}

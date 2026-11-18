@@ -206,6 +206,8 @@ function isWebPagePath(pathname: string): boolean {
     /^\/runtimes\/[^/]+$/.test(pathname) ||
     pathname === '/runtime-configs' ||
     /^\/runtime-configs\/[^/]+$/.test(pathname) ||
+    pathname === '/skills' ||
+    /^\/skills\/[^/]+$/.test(pathname) ||
     pathname === '/connections'
   );
 }

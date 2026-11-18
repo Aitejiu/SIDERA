@@ -17,7 +17,9 @@ const api = vi.hoisted(() => ({
   listCredentials: vi.fn(),
   listResources: vi.fn(),
   getRole: vi.fn(),
-  resolveRole: vi.fn()
+  resolveRole: vi.fn(),
+  getResource: vi.fn(),
+  getSkillPackage: vi.fn()
 }));
 
 vi.mock('../src/shared/api/client.js', async (importOriginal) => {
@@ -73,6 +75,8 @@ beforeEach(() => {
   api.listRuntimes.mockResolvedValue([]);
   api.listCredentials.mockResolvedValue([]);
   api.listResources.mockResolvedValue([]);
+  api.getResource.mockReset();
+  api.getSkillPackage.mockReset();
   api.getRole.mockResolvedValue(role);
   api.resolveRole.mockResolvedValue({
     role: { roleId: role.roleId, revision: 1 },
@@ -111,4 +115,81 @@ describe('dirty object tab close', () => {
     expect(hasObjectDrafts('role', role.roleId)).toBe(false);
     await waitFor(() => expect(window.location.pathname).toBe('/roles'));
   });
+
+  it('offers keep/discard for a Skill package draft and returns to the Skills directory', async () => {
+    const user = userEvent.setup();
+    const skillId = '99999999-9999-4999-8999-999999999999';
+    const skill = {
+      resourceId: skillId,
+      kind: 'skill' as const,
+      name: '合成技能',
+      description: '关闭确认用',
+      revision: 1,
+      createdAt: '2026-11-18T00:00:00.000Z',
+      updatedAt: '2026-11-18T00:00:00.000Z',
+      archived: false,
+      ownership: { kind: 'shared' as const },
+      configuration: {},
+      package: {
+        format: 'workbench-skill-v1' as const,
+        root: 'SKILL.md' as const,
+        files: [
+          {
+            path: 'SKILL.md',
+            encoding: 'utf8' as const,
+            mediaType: 'text/markdown',
+            size: 5,
+            sha256: 'sha256:root'
+          }
+        ],
+        totalBytes: 5,
+        packageHash: 'sha256:package'
+      },
+      missing: [],
+      runnable: true
+    };
+    window.history.replaceState({}, '', `/skills/${skillId}`);
+    window.sessionStorage.setItem(
+      'workbench.workspace-tabs.v2',
+      serializeObjectTabs({
+        tabs: [{ kind: 'skill', id: skillId, title: '合成技能' }],
+        activeKey: `skill:${skillId}`
+      })
+    );
+    api.listResources.mockResolvedValue([skill]);
+    api.getResource.mockResolvedValue(skill);
+    api.getSkillPackage.mockResolvedValue({
+      manifest: skill.package,
+      files: [{ path: 'SKILL.md', encoding: 'utf8', content: 'draft' }]
+    });
+    writeDraft(`skill:${skillId}:package`, {
+      files: [
+        {
+          path: 'SKILL.md',
+          encoding: 'utf8',
+          content: 'draft',
+          size: 5,
+          editable: true
+        }
+      ],
+      activePath: 'SKILL.md',
+      baseRevision: 1,
+      dirty: true
+    });
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '关闭 合成技能' })).toBeInTheDocument()
+    );
+    await user.click(screen.getByRole('button', { name: '关闭 合成技能' }));
+    await screen.findByRole('dialog', { name: '有未保存修改' });
+    await user.click(screen.getByRole('button', { name: '取消' }));
+    expect(hasObjectDrafts('skill', skillId)).toBe(true);
+
+    await user.click(screen.getByRole('button', { name: '关闭 合成技能' }));
+    await user.click(await screen.findByRole('button', { name: '放弃并关闭' }));
+    expect(hasObjectDrafts('skill', skillId)).toBe(false);
+    await waitFor(() => expect(window.location.pathname).toBe('/skills'));
+  });
+
 });

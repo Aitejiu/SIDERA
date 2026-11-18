@@ -59,6 +59,13 @@ describe('generic workspace object tabs', () => {
     expect(objectPath('runtime-config', 'x y')).toBe('/runtime-configs/x%20y');
   });
 
+  it('round-trips a skill object tab and maps its neutral path', () => {
+    const state = stateWith({ kind: 'skill', id: 'skill a', title: '技能 A' });
+    expect(objectPath('skill', 'skill a')).toBe('/skills/skill%20a');
+    expect(objectNeutralPath('skill')).toBe('/skills');
+    expect(hydrateObjectTabs(serializeObjectTabs(state))).toEqual(state);
+  });
+
   it('does not change the active object when closing another tab or renaming a closed object', () => {
     let state = stateWith(
       { kind: 'chat', id: 'a', title: 'A' },

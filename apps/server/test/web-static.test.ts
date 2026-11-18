@@ -45,6 +45,8 @@ describe('W07 web static fallback', () => {
       '/runtimes/7863af96-bafc-488d-bc65-384c9a73e58e',
       '/runtime-configs',
       '/runtime-configs/7863af96-bafc-488d-bc65-384c9a73e58e',
+      '/skills',
+      '/skills/7863af96-bafc-488d-bc65-384c9a73e58e',
       '/connections'
     ];
     for (const url of approved) {
@@ -58,6 +60,7 @@ describe('W07 web static fallback', () => {
       '/roles/a/b',
       '/runtimes/a/b',
       '/runtime-configs/a/b',
+      '/skills/a/b',
       '/chats/a/b',
       '/tasks',
       '/connections/extra',
@@ -73,7 +76,7 @@ describe('W07 web static fallback', () => {
     const resourceMissing = await app.app.inject({ method: 'GET', url: '/assets/missing.js' });
     expect(resourceMissing.statusCode).toBe(404);
 
-    for (const url of ['/chats', '/roles', '/runtimes', '/runtime-configs', '/connections']) {
+    for (const url of ['/chats', '/roles', '/runtimes', '/runtime-configs', '/skills', '/connections']) {
       const nonGet = await app.app.inject({
         method: 'POST',
         url,
@@ -94,7 +97,7 @@ describe('W07 web static fallback', () => {
     expect(health.statusCode).toBe(200);
     expect(health.json().service).toBe('agent-workbench');
 
-    for (const url of ['/chats', '/roles', '/runtimes', '/runtime-configs', '/connections']) {
+    for (const url of ['/chats', '/roles', '/runtimes', '/runtime-configs', '/skills', '/connections']) {
       const page = await app.app.inject({ method: 'GET', url });
       expect(page.statusCode).toBe(404);
       expect(page.json()).toEqual({ error: 'not_found' });

@@ -8,6 +8,7 @@ import type {
   ModelInspectionRequest,
   ModelSelection,
   ResolvedExecutionAssignment,
+  ResourceDraftInput,
   ResourceSummary,
   RoleDraft,
   RoleSummary,
@@ -15,6 +16,8 @@ import type {
   RuntimeConfigSummary,
   RuntimeInstallation,
   RuntimeModelInspection,
+  SkillPackageInput,
+  SkillPackageRead,
   ThinkingSelection
 } from '../../features/chat/types.js';
 
@@ -207,6 +210,39 @@ export const chatApi = {
   listResources: (includeArchived = false) =>
     request<readonly ResourceSummary[]>(
       `/api/resources${includeArchived ? '?includeArchived=true' : ''}`
+    ),
+  createResource: (draft: ResourceDraftInput) =>
+    request<ResourceSummary>('/api/resources', { method: 'POST' }, draft),
+  getResource: (resourceId: string, revision?: number) =>
+    request<ResourceSummary>(
+      `/api/resources/${encodeURIComponent(resourceId)}${revision === undefined ? '' : `?revision=${revision}`}`
+    ),
+  archiveResource: (resourceId: string, expectedRevision: number) =>
+    request<ResourceSummary>(
+      `/api/resources/${encodeURIComponent(resourceId)}/archive`,
+      { method: 'POST' },
+      { expectedRevision }
+    ),
+  getSkillPackage: (resourceId: string, revision: number, roleId?: string) => {
+    const query = new URLSearchParams({ revision: String(revision) });
+    if (roleId !== undefined) query.set('roleId', roleId);
+    return request<SkillPackageRead>(
+      `/api/resources/${encodeURIComponent(resourceId)}/package?${query.toString()}`
+    );
+  },
+  saveSkillPackage: (
+    resourceId: string,
+    expectedRevision: number,
+    input: { readonly roleId?: string; readonly package: SkillPackageInput }
+  ) =>
+    request<ResourceSummary>(
+      `/api/resources/${encodeURIComponent(resourceId)}/package`,
+      { method: 'PUT' },
+      {
+        expectedRevision,
+        ...(input.roleId === undefined ? {} : { roleId: input.roleId }),
+        package: input.package
+      }
     ),
   listRuntimes: () => request<readonly RuntimeInstallation[]>('/api/runtimes'),
   registerRuntime: (executablePath: string, kind?: string) =>
