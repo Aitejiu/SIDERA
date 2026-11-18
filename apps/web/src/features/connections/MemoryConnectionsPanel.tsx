@@ -1,0 +1,460 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Archive, Brain, Plus, RefreshCw, Search } from 'lucide-react';
+
+import type {
+  MemoryConnectionDraft,
+  MemoryConnectionSummary,
+  RoleSummary
+} from '../chat/types.js';
+import { ApiError, chatApi } from '../../shared/api/client.js';
+import { Dialog } from '../../shared/ui/Dialog.js';
+import {
+  EmptyState,
+  ErrorNotice,
+  LoadingState,
+  StatusBadge,
+  type StatusTone
+} from '../config/layout.js';
+
+interface MemoryConnectionsPanelProps {
+  readonly roles?: readonly RoleSummary[];
+  readonly rolesLoading?: boolean;
+  readonly rolesError?: string | null;
+  readonly onChanged?: () => void;
+}
+
+type MemoryDialog =
+  | { readonly kind: 'create' }
+  | { readonly kind: 'archive'; readonly connection: MemoryConnectionSummary };
+
+function statusTone(status: MemoryConnectionSummary['status']): StatusTone {
+  if (status === 'ready') return 'complete';
+  if (status === 'incomplete') return 'attention';
+  if (status === 'data-unavailable') return 'blocked';
+  return 'neutral';
+}
+function statusLabel(status: MemoryConnectionSummary['status']): string {
+  if (status === 'ready') return '可用';
+  if (status === 'incomplete') return '待补';
+  if (status === 'data-unavailable') return '数据不可用';
+  if (status === 'archived') return '已归档';
+  return '状态未知';
+}
+function missingLabel(items: readonly string[]): string {
+  const labels: Record<string, string> = {
+    definition: '定义',
+    engine: '引擎',
+    data: '数据文件'
+  };
+  return items.map((item) => labels[item] ?? item).join('、');
+}
+function ownershipLabel(connection: MemoryConnectionSummary, roles: readonly RoleSummary[]): string {
+  const ownership = connection.ownership;
+  if (ownership.kind !== 'role') return '共享';
+  const role = roles.find((item) => item.roleId === ownership.roleId);
+  return `角色：${role?.name ?? ownership.roleId.slice(0, 8)}`;
+}
+function roleBindings(
+  connection: MemoryConnectionSummary,
+  roles: readonly RoleSummary[] | undefined,
+  rolesLoading: boolean,
+  rolesError: string | null | undefined
+): string {
+  if (rolesError) return '角色绑定未核验';
+  if (rolesLoading) return '角色绑定读取中';
+  if (roles === undefined) return '角色绑定未核验';
+  const count = roles.filter((role) => role.resources.some((ref) => ref.resourceId === connection.connectionId)).length;
+  return count === 0 ? '未被角色绑定' : `${count} 个角色绑定`;
+}
+function memoryLocation(connection: MemoryConnectionSummary): string {
+  return `${connection.location.relativeDirectory}/${connection.location.fileName}`;
+}
+function failureText(error: unknown): string {
+  if (error instanceof ApiError && error.status === 409) return '连接已变化，请刷新后核对再重试。';
+  if (error instanceof ApiError) return error.message;
+  const message = error instanceof Error ? error.message : String(error);
+  return `${message} 结果未知；请刷新列表核对实际状态，不会自动重试。`;
+}
+
+export function MemoryConnectionsPanel({
+  roles,
+  rolesLoading = false,
+  rolesError = null,
+  onChanged
+}: MemoryConnectionsPanelProps) {
+  const roleList = roles ?? [];
+  const [scope, setScope] = useState<'current' | 'archived'>('current');
+  const [search, setSearch] = useState('');
+  const [connections, setConnections] = useState<readonly MemoryConnectionSummary[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [dialog, setDialog] = useState<MemoryDialog | null>(null);
+  const [reloadToken, setReloadToken] = useState(0);
+  const loadRequest = useRef(0);
+
+  const load = useCallback(async () => {
+    const requestId = ++loadRequest.current;
+    setLoading(true);
+    setError(null);
+    try {
+      const rows = await chatApi.listMemoryConnections(true);
+      if (requestId === loadRequest.current) setConnections(rows);
+    } catch (loadError) {
+      if (requestId === loadRequest.current) setError(failureText(loadError));
+    } finally {
+      if (requestId === loadRequest.current) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load, reloadToken]);
+
+  const current = useMemo(() => connections.filter((item) => !item.archived), [connections]);
+  const archived = useMemo(() => connections.filter((item) => item.archived), [connections]);
+  const scoped = scope === 'archived' ? archived : current;
+  const query = search.trim().toLocaleLowerCase();
+  const visible = useMemo(
+    () =>
+      query === ''
+        ? scoped
+        : scoped.filter((item) =>
+            [item.name, item.description, item.engine.name, item.location.relativeDirectory].some((value) =>
+              value.toLocaleLowerCase().includes(query)
+            )
+          ),
+    [query, scoped]
+  );
+
+  const refresh = () => setReloadToken((value) => value + 1);
+  const closeDialog = () => setDialog(null);
+
+  return (
+    <section className="memory-connections" aria-labelledby="memory-connections-heading">
+      <header className="config-section__header">
+        <div>
+          <h2 id="memory-connections-heading">记忆连接</h2>
+          <p>普通 MCP 引擎的托管连接；创建和归档只走本页。打开页面不会启动引擎或读取记忆正文。</p>
+        </div>
+        <div className="config-page__actions">
+          <button type="button" className="quiet-button" onClick={refresh} disabled={loading}>
+            <RefreshCw size={14} aria-hidden="true" />
+            刷新
+          </button>
+          <button type="button" className="primary-button" data-memory-action="create" onClick={() => setDialog({ kind: 'create' })}>
+            <Plus size={14} aria-hidden="true" />
+            新建记忆连接
+          </button>
+        </div>
+      </header>
+
+      <div className="config-toolbar">
+        <label className="config-search">
+          <Search size={14} aria-hidden="true" />
+          <input
+            type="search"
+            aria-label="搜索记忆连接"
+            placeholder="搜索名称、引擎或位置…"
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+          />
+        </label>
+        <div className="segmented" role="group" aria-label="记忆连接范围">
+          <button type="button" aria-pressed={scope === 'current'} onClick={() => setScope('current')}>
+            当前 <span>{loading ? '…' : error ? '—' : current.length}</span>
+          </button>
+          <button type="button" aria-pressed={scope === 'archived'} onClick={() => setScope('archived')}>
+            已归档 <span>{loading ? '…' : error ? '—' : archived.length}</span>
+          </button>
+        </div>
+      </div>
+
+      {loading ? (
+        <LoadingState label="正在读取记忆连接…" />
+      ) : error ? (
+        <ErrorNotice message={error} onRetry={refresh} />
+      ) : visible.length === 0 ? (
+        query !== '' ? (
+          <EmptyState
+            title="没有匹配的记忆连接"
+            description={`没有连接匹配 “${search.trim()}”。`}
+            action={<button type="button" className="quiet-button" onClick={() => setSearch('')}>清除搜索</button>}
+          />
+        ) : scope === 'archived' ? (
+          <EmptyState title="还没有已归档记忆连接" description="归档只保留索引，数据文件不会被删除。" />
+        ) : (
+          <EmptyState
+            title="还没有记忆连接"
+            description="创建后它是一个普通 MCP 连接；角色仍需显式绑定，保存不会启动引擎。"
+            action={
+              <button type="button" className="primary-button" onClick={() => setDialog({ kind: 'create' })}>
+                <Plus size={14} aria-hidden="true" />
+                新建记忆连接
+              </button>
+            }
+          />
+        )
+      ) : (
+        <div className="config-table-wrap">
+          <table className="config-table memory-connection-table">
+            <thead>
+              <tr>
+                <th scope="col">名称</th>
+                <th scope="col">引擎</th>
+                <th scope="col">位置</th>
+                <th scope="col">所有权</th>
+                <th scope="col">状态</th>
+                <th scope="col">角色绑定</th>
+                <th scope="col"><span className="sr-only">操作</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              {visible.map((connection) => (
+                <tr key={connection.connectionId}>
+                  <td>
+                    <div className="config-identity">
+                      <span className="config-avatar config-avatar--square" aria-hidden="true">
+                        <Brain size={15} />
+                      </span>
+                      <div>
+                        <strong className="config-strong" title={connection.name}>{connection.name}</strong>
+                        <span className="config-subline">{connection.description || '未提供说明'}</span>
+                      </div>
+                    </div>
+                  </td>
+                  <td><span className="config-mono">{connection.engine.name} {connection.engine.version}</span></td>
+                  <td><span className="config-mono memory-connection-location" title={memoryLocation(connection)}>{memoryLocation(connection)}</span></td>
+                  <td>{ownershipLabel(connection, roleList)}</td>
+                  <td>
+                    <StatusBadge tone={statusTone(connection.status)}>{statusLabel(connection.status)}</StatusBadge>
+                    {connection.missing.length > 0 ? (
+                      <span className="config-subline config-subline--warn">缺少：{missingLabel(connection.missing)}</span>
+                    ) : null}
+                  </td>
+                  <td>{roleBindings(connection, roles, rolesLoading, rolesError)}</td>
+                  <td className="config-row-actions">
+                    {connection.archived ? (
+                      <span className="config-muted">已归档</span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="quiet-button"
+                        data-memory-action="archive"
+                        data-memory-id={connection.connectionId}
+                        onClick={() => setDialog({ kind: 'archive', connection })}
+                      >
+                        <Archive size={13} aria-hidden="true" />
+                        归档
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      <p className="config-footnote">
+        <Brain size={13} aria-hidden="true" />
+        「可用」只表示本机引擎、定义和数据文件已就绪，不代表进程已连接或正文已核验。归档与解除角色绑定不会删除数据文件。
+      </p>
+
+      {dialog?.kind === 'create' ? (
+        <CreateMemoryDialog
+          roles={roles}
+          rolesLoading={rolesLoading}
+          rolesError={rolesError}
+          onClose={closeDialog}
+          onCreated={() => {
+            closeDialog();
+            refresh();
+            onChanged?.();
+          }}
+          fallbackFocus={() => document.querySelector<HTMLElement>('[data-memory-action="create"]')}
+        />
+      ) : dialog?.kind === 'archive' ? (
+        <ArchiveMemoryDialog
+          connection={dialog.connection}
+          onClose={closeDialog}
+          onArchived={() => {
+            closeDialog();
+            refresh();
+            onChanged?.();
+          }}
+          onReconcile={refresh}
+          fallbackFocus={() => document.querySelector<HTMLElement>(`[data-memory-action="archive"][data-memory-id="${dialog.connection.connectionId}"]`)}
+        />
+      ) : null}
+    </section>
+  );
+}
+
+function CreateMemoryDialog({
+  roles,
+  rolesLoading,
+  rolesError,
+  onClose,
+  onCreated,
+  fallbackFocus
+}: {
+  readonly roles: readonly RoleSummary[] | undefined;
+  readonly rolesLoading: boolean;
+  readonly rolesError: string | null | undefined;
+  readonly onClose: () => void;
+  readonly onCreated: () => void;
+  readonly fallbackFocus: () => HTMLElement | null;
+}) {
+  const rolesUnverified = rolesLoading || rolesError !== null || roles === undefined;
+  const roleOptions = (roles ?? []).filter((role) => !role.archived);
+  const [name, setName] = useState('');
+  const [description, setDescription] = useState('');
+  const [owner, setOwner] = useState('shared');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const submit = async () => {
+    if (busy || name.trim() === '') return;
+    setBusy(true);
+    setError(null);
+    const ownership = owner === 'shared'
+      ? { kind: 'shared' as const }
+      : { kind: 'role' as const, roleId: owner };
+    const draft: MemoryConnectionDraft = {
+      name: name.trim(),
+      ...(description.trim() === '' ? {} : { description: description.trim() }),
+      ownership
+    };
+    try {
+      await chatApi.createMemoryConnection(draft);
+      onCreated();
+    } catch (createError) {
+      setError(failureText(createError));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Dialog
+      title="新建记忆连接"
+      description="固定使用 server-memory 2.1.1；位置由本机数据目录分配，不能在此编辑命令、环境或凭据。"
+      onClose={onClose}
+      busy={busy}
+      fallbackFocus={fallbackFocus}
+      footer={
+        <>
+          <button type="button" className="quiet-button" onClick={onClose} disabled={busy}>取消</button>
+          <button type="button" className="primary-button" onClick={() => void submit()} disabled={busy || name.trim() === ''}>
+            {busy ? '正在创建…' : '创建连接'}
+          </button>
+        </>
+      }
+    >
+      <div className="config-form">
+        <label className="field">
+          <span>名称</span>
+          <input value={name} onChange={(event) => setName(event.target.value)} maxLength={200} autoFocus disabled={busy} />
+        </label>
+        <label className="field">
+          <span>说明</span>
+          <input value={description} onChange={(event) => setDescription(event.target.value)} maxLength={4000} disabled={busy} />
+        </label>
+        <label className="field">
+          <span>所有权</span>
+          <select
+            value={owner}
+            onChange={(event) => setOwner(event.target.value)}
+            aria-label="记忆连接所有权"
+            disabled={busy || rolesUnverified}
+          >
+            <option value="shared">共享</option>
+            {roleOptions.map((role) => (
+              <option key={role.roleId} value={role.roleId}>{role.name || role.roleId.slice(0, 8)}</option>
+            ))}
+          </select>
+          <small>
+            {rolesLoading
+              ? '正在读取角色列表，暂只能创建共享连接。'
+              : rolesError
+                ? '角色列表未核验，暂只能创建共享连接。'
+                : roles === undefined
+                  ? '角色列表未提供，暂只能创建共享连接。'
+                  : '共享表示可由多个角色显式绑定；角色专属只允许该角色绑定。'}
+          </small>
+        </label>
+        <div className="config-facts config-facts--inline config-facts--pair">
+          <div><dt>引擎</dt><dd className="config-mono">server-memory 2.1.1</dd></div>
+          <div><dt>位置</dt><dd>创建后显示产品数据目录相对摘要</dd></div>
+        </div>
+        {error ? <p className="form-error" role="alert">{error}</p> : null}
+      </div>
+    </Dialog>
+  );
+}
+
+function ArchiveMemoryDialog({
+  connection,
+  onClose,
+  onArchived,
+  onReconcile,
+  fallbackFocus
+}: {
+  readonly connection: MemoryConnectionSummary;
+  readonly onClose: () => void;
+  readonly onArchived: () => void;
+  readonly onReconcile: () => void;
+  readonly fallbackFocus: () => HTMLElement | null;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const submit = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await chatApi.archiveMemoryConnection(connection.connectionId, connection.resourceRef.revision);
+      onArchived();
+    } catch (archiveError) {
+      setError(failureText(archiveError));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Dialog
+      title="归档记忆连接"
+      description={`将归档「${connection.name}」。数据文件和已有角色绑定历史不会删除；本版本不提供恢复或永久删除。`}
+      onClose={onClose}
+      busy={busy}
+      fallbackFocus={fallbackFocus}
+      footer={
+        <>
+          <button type="button" className="quiet-button" onClick={onClose} disabled={busy}>取消</button>
+          <button type="button" className="primary-button" onClick={() => void submit()} disabled={busy}>
+            {busy ? '正在归档…' : '归档并保留数据'}
+          </button>
+        </>
+      }
+    >
+      <div className="config-form">
+        <dl className="config-facts">
+          <div><dt>修订</dt><dd>R{connection.resourceRef.revision}</dd></div>
+          <div><dt>位置</dt><dd className="config-mono">{memoryLocation(connection)}</dd></div>
+        </dl>
+        <p className="config-muted-block">归档只改变索引状态；不会启动引擎，也不会读取或改写图谱正文。</p>
+        {error ? <p className="form-error" role="alert">{error}</p> : null}
+        {error ? (
+          <button
+            type="button"
+            className="quiet-button"
+            onClick={() => {
+              onClose();
+              onReconcile();
+            }}
+          >
+            关闭并刷新列表核对
+          </button>
+        ) : null}
+      </div>
+    </Dialog>
+  );
+}

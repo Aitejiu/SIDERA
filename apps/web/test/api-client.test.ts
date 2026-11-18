@@ -36,6 +36,36 @@ describe('central Web API query serialization', () => {
     ]);
   });
 
+  it('uses the memory connection HTTP contract without generic package reads', async () => {
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({
+        url: String(input), method: init?.method ?? 'GET',
+        ...(init?.body === undefined ? {} : { body: String(init.body) })
+      });
+      return new Response(JSON.stringify({ data: [] }), {
+        status: 200, headers: { 'content-type': 'application/json' }
+      });
+    }) as typeof fetch;
+    await chatApi.listMemoryConnections(true);
+    await chatApi.createMemoryConnection({
+      name: 'Memory', description: 'Synthetic',
+      ownership: { kind: 'role', roleId: '11111111-1111-4111-8111-111111111111' }
+    });
+    await chatApi.getMemoryConnection('memory id');
+    await chatApi.archiveMemoryConnection('memory id', 4);
+    expect(calls[0]).toEqual({ url: '/api/memory-connections?includeArchived=true', method: 'GET' });
+    expect(calls[1]).toMatchObject({ url: '/api/memory-connections', method: 'POST' });
+    expect(JSON.parse(calls[1]!.body!)).toEqual({
+      name: 'Memory', description: 'Synthetic',
+      ownership: { kind: 'role', roleId: '11111111-1111-4111-8111-111111111111' }
+    });
+    expect(calls[2]).toEqual({ url: '/api/memory-connections/memory%20id', method: 'GET' });
+    expect(calls[3]).toMatchObject({ url: '/api/memory-connections/memory%20id/archive', method: 'POST' });
+    expect(JSON.parse(calls[3]!.body!)).toEqual({ expectedRevision: 4 });
+    expect(calls.some((call) => call.url.includes('/package'))).toBe(false);
+  });
+
   it('keeps the existing Chat includeArchived=1 contract untouched', async () => {
     const calls = recordFetch();
     await chatApi.listChats(true);

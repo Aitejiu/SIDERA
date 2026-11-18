@@ -384,6 +384,10 @@ export function App() {
   );
   const handleOpenSkills = useCallback(() => go('/skills', { kind: 'skills' }), [go]);
   const handleOpenConnections = useCallback(() => go('/connections', { kind: 'connections' }), [go]);
+  const handleOpenMemoryConnections = useCallback(
+    () => go('/connections?view=memory', { kind: 'connections' }),
+    [go]
+  );
 
   const openObject = useCallback(
     (kind: ObjectKind, id: string, title?: string) => {
@@ -731,6 +735,7 @@ export function App() {
             onOpenChat={handleOpenChat}
             onChatWithRole={handleChatWithRole}
             onRoleChanged={handleRoleChanged}
+            onOpenMemoryConnections={handleOpenMemoryConnections}
             onObjectTitle={renameRoleTitle}
           />
         );
@@ -832,6 +837,9 @@ export function App() {
             error={credentialsError}
             onRetry={() => void refreshCredentials()}
             onChanged={handleCredentialsChanged}
+            roles={roles}
+            rolesLoading={loadingRoles}
+            rolesError={roleError}
           />
         );
       case 'unknown':

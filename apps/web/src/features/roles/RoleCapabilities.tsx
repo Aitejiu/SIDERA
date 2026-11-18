@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { BookOpen, Boxes, Brain, FileText, PlugZap } from 'lucide-react';
 
-import type { CredentialSummary, ResourceKind, ResourceSummary, RoleSummary } from '../chat/types.js';
+import type { CredentialSummary, ResourceSummary, RoleSummary } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
 import { ChatMarkdown } from '../chat/ChatMarkdown.js';
 import {
@@ -12,7 +12,8 @@ import {
   writeDraft
 } from '../../app/objectDrafts.js';
 import { beginObjectSave, completeObjectSave, isObjectSaving, useObjectSaving } from '../../app/objectSave.js';
-import { ErrorNotice, StatusBadge } from '../config/layout.js';
+import { ErrorNotice } from '../config/layout.js';
+import { isManagedMemoryResource } from './resources/resourceRefs.js';
 import { RoleResourcesPanel } from './resources/RoleResourcesPanel.js';
 
 type CapabilityView = 'instructions' | 'skills' | 'mcp' | 'memory';
@@ -39,6 +40,7 @@ interface RoleCapabilitiesProps {
   readonly credentialsError?: string | null;
   readonly onChanged: (role: RoleSummary) => void;
   readonly onReload: () => void | Promise<RoleSummary | null>;
+  readonly onOpenMemoryConnections?: () => void;
 }
 
 export function RoleCapabilities({
@@ -50,7 +52,8 @@ export function RoleCapabilities({
   credentialsLoading = false,
   credentialsError = null,
   onChanged,
-  onReload
+  onReload,
+  onOpenMemoryConnections
 }: RoleCapabilitiesProps) {
   const [view, setView] = useState<CapabilityView>('instructions');
   const [instructionMode, setInstructionMode] = useState<'edit' | 'preview'>('edit');
@@ -152,7 +155,7 @@ export function RoleCapabilities({
               <Icon size={15} aria-hidden="true" />
               <span>{item.label}</span>
               {item.key === 'skills' || item.key === 'mcp' || item.key === 'memory' ? (
-                <small>{references.filter((entry) => kindMatches(item.key, entry.resource?.kind)).length}</small>
+                <small>{references.filter((entry) => kindMatches(item.key, entry.resource)).length}</small>
               ) : null}
             </button>
           );
@@ -230,13 +233,6 @@ export function RoleCapabilities({
               </button>
             </div>
           </>
-        ) : view === 'memory' ? (
-          <ResourceList
-            view={view}
-            references={references}
-            resourcesError={resourcesError}
-            {...(onReloadResources === undefined ? {} : { onReloadResources })}
-          />
         ) : (
           <RoleResourcesPanel
             view={view}
@@ -249,15 +245,14 @@ export function RoleCapabilities({
             credentialsError={credentialsError}
             onRoleChanged={onChanged}
             onReloadRole={onReload}
+            {...(onOpenMemoryConnections === undefined ? {} : { onOpenMemoryConnections })}
           />
         )}
 
         {view !== 'instructions' ? (
           <p className="config-footnote">
             <BookOpen size={13} aria-hidden="true" />
-            {view === 'memory'
-              ? '记忆正文与检索属于后续 W09；这里只保留已有绑定元数据。'
-              : 'Skill/MCP 绑定固定精确修订；定义正文只在明确编辑时读取，保存不会启动或测试 Native。'}
+            {'Skill/MCP/记忆绑定固定精确修订；定义正文只在明确编辑时读取，保存不会启动或测试 Native。'}
           </p>
         ) : null}
       </div>
@@ -265,83 +260,9 @@ export function RoleCapabilities({
   );
 }
 
-function resourceKindLabel(kind: ResourceKind | undefined): string {
-  if (kind === 'skill') return 'Skill';
-  if (kind === 'mcp') return 'MCP';
-  if (kind === 'memory') return '记忆';
-  if (kind === 'integration') return '集成';
-  return '类型未确认';
-}
-
-function kindMatches(view: CapabilityView, kind: ResourceKind | undefined): boolean {
-  if (view === 'skills') return kind === 'skill';
-  if (view === 'mcp') return kind === 'mcp';
-  if (view === 'memory') return kind === 'memory';
+function kindMatches(view: CapabilityView, resource: ResourceSummary | undefined): boolean {
+  if (view === 'skills') return resource?.kind === 'skill';
+  if (view === 'mcp') return resource?.kind === 'mcp' && !isManagedMemoryResource(resource);
+  if (view === 'memory') return resource !== undefined && isManagedMemoryResource(resource);
   return false;
-}
-
-function ResourceList({
-  view,
-  references,
-  resourcesError,
-  onReloadResources
-}: {
-  readonly view: CapabilityView;
-  readonly references: readonly {
-    readonly ref: { readonly resourceId: string; readonly revision: number };
-    readonly resource: ResourceSummary | undefined;
-  }[];
-  readonly resourcesError: string | null;
-  readonly onReloadResources?: () => void;
-}) {
-  const label = view === 'skills' ? 'Skill' : view === 'mcp' ? 'MCP' : '记忆';
-  const entries = references.filter((entry) => kindMatches(view, entry.resource?.kind));
-  const missing = references.filter(
-    (entry) => entry.resource === undefined || entry.resource.revision < entry.ref.revision
-  );
-
-  return (
-    <section aria-labelledby="resource-list-heading">
-      <header className="config-section__header">
-        <div>
-          <h2 id="resource-list-heading">{label} 绑定</h2>
-          <p>只显示角色已绑定的引用与公开元数据，不读取资源正文或秘密。</p>
-        </div>
-      </header>
-      {resourcesError ? (
-        <ErrorNotice
-          message={`资源元数据不可用：${resourcesError}`}
-          {...(onReloadResources === undefined ? {} : { onRetry: onReloadResources })}
-        />
-      ) : null}
-      {entries.length === 0 ? (
-        <p className="config-muted-block" role="status">
-          还没有已绑定的 {label}。此页不会创建绑定或打开可保存的开关。
-        </p>
-      ) : (
-        <ul className="resource-list">
-          {entries.map((entry) => (
-            <li key={`${entry.ref.resourceId}:${entry.ref.revision}`}>
-              <div className="resource-list__identity">
-                <strong>{entry.resource?.name ?? '资源名称未确认'}</strong>
-                <span>{entry.resource?.description || '未提供说明'}</span>
-              </div>
-              <div className="resource-list__meta">
-                <StatusBadge tone={entry.resource?.archived ? 'neutral' : entry.resource?.runnable ? 'complete' : 'attention'}>
-                  {entry.resource?.archived ? '已归档' : entry.resource?.runnable ? '可用' : '待补配置'}
-                </StatusBadge>
-                <span>修订 {entry.ref.revision}</span>
-                <span>{resourceKindLabel(entry.resource?.kind)}</span>
-              </div>
-            </li>
-          ))}
-        </ul>
-      )}
-      {missing.length > 0 ? (
-        <p className="config-warning" role="status">
-          {missing.length} 个引用缺少对应修订，已按不可用显示：{missing.map((entry) => entry.ref.resourceId.slice(0, 8)).join('、')}
-        </p>
-      ) : null}
-    </section>
-  );
 }

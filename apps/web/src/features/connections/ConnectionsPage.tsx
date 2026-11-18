@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   KeyRound,
   LockKeyhole,
@@ -9,10 +9,11 @@ import {
   Search
 } from 'lucide-react';
 
-import type { CredentialSummary, CredentialUsage, RuntimeConfigSummary } from '../chat/types.js';
+import type { CredentialSummary, CredentialUsage, RoleSummary, RuntimeConfigSummary } from '../chat/types.js';
 import { ApiError, chatApi } from '../../shared/api/client.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
 import { sourceLabel, statusLabel } from '../config/format.js';
+import { MemoryConnectionsPanel } from './MemoryConnectionsPanel.js';
 import {
   EmptyState,
   ErrorNotice,
@@ -30,6 +31,9 @@ interface ConnectionsPageProps {
   readonly error: string | null;
   readonly onRetry: () => void;
   readonly onChanged: () => void;
+  readonly roles?: readonly RoleSummary[];
+  readonly rolesLoading?: boolean;
+  readonly rolesError?: string | null;
 }
 
 type DialogState =
@@ -104,6 +108,10 @@ function credentialUsageLabel(usage: CredentialUsage | undefined): string {
   return usage === 'model-provider' ? '模型提供方' : '模型提供方（旧记录）';
 }
 
+function connectionView(): 'credentials' | 'memory' {
+  return new URLSearchParams(window.location.search).get('view') === 'memory' ? 'memory' : 'credentials';
+}
+
 export function ConnectionsPage({
   credentials,
   configs,
@@ -111,12 +119,34 @@ export function ConnectionsPage({
   loading,
   error,
   onRetry,
-  onChanged
+  onChanged,
+  roles,
+  rolesLoading = false,
+  rolesError = null
 }: ConnectionsPageProps) {
+  const [view, setView] = useState<'credentials' | 'memory'>(connectionView);
   const [scope, setScope] = useState<'current' | 'revoked'>('current');
   const [search, setSearch] = useState('');
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const sync = () => setView(connectionView());
+    window.addEventListener('popstate', sync);
+    window.addEventListener('workbench:navigate', sync);
+    return () => {
+      window.removeEventListener('popstate', sync);
+      window.removeEventListener('workbench:navigate', sync);
+    };
+  }, []);
+
+  const selectView = (next: 'credentials' | 'memory') => {
+    setView(next);
+    const target = next === 'memory' ? '/connections?view=memory' : '/connections';
+    if (`${window.location.pathname}${window.location.search}` !== target) {
+      window.history.pushState({}, '', target);
+    }
+  };
 
   const current = useMemo(() => credentials.filter((item) => item.status !== 'revoked'), [credentials]);
   const revoked = useMemo(() => credentials.filter((item) => item.status === 'revoked'), [credentials]);
@@ -140,9 +170,11 @@ export function ConnectionsPage({
     <section className="config-page" aria-labelledby="connections-title">
       <PageHeader
         title="连接"
-        count={credentials.length}
-        description="本机凭据引用与运行配置的使用关系。页面不会显示 Secret、可恢复 Key 片段或假 Native 账号。"
-        actions={
+        {...(view === 'credentials' ? { count: credentials.length } : {})}
+        description={view === 'memory'
+          ? '托管记忆连接与角色绑定入口；本批次只读取/创建/归档连接，不启动引擎或读取正文。'
+          : '本机凭据引用与运行配置的使用关系。页面不会显示 Secret、可恢复 Key 片段或假 Native 账号。'}
+        actions={view === 'credentials' ? (
           <>
             <button type="button" className="quiet-button" onClick={onRetry} disabled={loading}>
               <RefreshCw size={14} aria-hidden="true" />
@@ -158,177 +190,207 @@ export function ConnectionsPage({
               新建凭据
             </button>
           </>
-        }
+        ) : undefined}
       />
 
-      <div className="connection-summary">
-        <span><KeyRound size={14} aria-hidden="true" />可用 {activeCount}</span>
-        <span>待处理/失败 {current.length - activeCount}</span>
-        <span>已撤销 {revoked.length}</span>
-        <span>失败记录 {failedCount}</span>
+      <div className="segmented connections-view-tabs" role="group" aria-label="连接类型">
+        <button
+          type="button"
+          aria-pressed={view === 'credentials'}
+          data-connections-view="credentials"
+          onClick={() => selectView('credentials')}
+        >
+          凭据
+        </button>
+        <button
+          type="button"
+          aria-pressed={view === 'memory'}
+          data-connections-view="memory"
+          onClick={() => selectView('memory')}
+        >
+          记忆连接
+        </button>
       </div>
 
-      <div className="config-toolbar">
-        <label className="config-search">
-          <Search size={14} aria-hidden="true" />
-          <input
-            type="search"
-            aria-label="搜索连接"
-            placeholder="搜索 alias、来源或状态…"
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-          />
-        </label>
-        <div className="segmented" role="group" aria-label="凭据范围">
-          <button type="button" aria-pressed={scope === 'current'} onClick={() => setScope('current')}>
-            当前 <span>{current.length}</span>
-          </button>
-          <button type="button" aria-pressed={scope === 'revoked'} onClick={() => setScope('revoked')}>
-            已撤销 <span>{revoked.length}</span>
-          </button>
-        </div>
-      </div>
-
-      {actionError ? <ErrorNotice message={actionError} /> : null}
-      {loading ? (
-        <LoadingState label="正在读取凭据 metadata…" />
-      ) : error ? (
-        <ErrorNotice message={error} onRetry={onRetry} />
-      ) : visible.length === 0 ? (
-        query !== '' ? (
-          <EmptyState
-            title="没有匹配的连接"
-            description={`没有凭据匹配 “${search.trim()}”。`}
-            action={
-              <button type="button" className="quiet-button" onClick={() => setSearch('')}>清除搜索</button>
-            }
-          />
-        ) : scope === 'revoked' ? (
-          <EmptyState title="还没有已撤销凭据" description="撤销后的凭据引用会出现在这里。" />
-        ) : (
-          <EmptyState
-            title="还没有凭据"
-            description="手工录入一个本机凭据；这不会读取 Native 账号，也不会调用模型。"
-            action={
-              <button type="button" className="primary-button" onClick={() => setDialog({ kind: 'create' })}>
-                <Plus size={14} aria-hidden="true" />
-                新建凭据
-              </button>
-            }
-          />
-        )
+      {view === 'memory' ? (
+        <MemoryConnectionsPanel
+          roles={roles}
+          rolesLoading={rolesLoading}
+          rolesError={rolesError}
+          onChanged={onChanged}
+        />
       ) : (
-        <div className="config-table-wrap">
-          <table className="config-table">
-            <thead>
-              <tr>
-                <th scope="col">Alias</th>
-                <th scope="col">来源</th>
-                <th scope="col">用途</th>
-                <th scope="col">状态</th>
-                <th scope="col">版本</th>
-                <th scope="col">使用关系</th>
-                <th scope="col">最近更新</th>
-                <th scope="col"><span className="sr-only">操作</span></th>
-              </tr>
-            </thead>
-            <tbody>
-              {visible.map((credential) => {
-                const usage = usageLabel(credential, configs);
-                return (
-                  <tr key={credential.credentialId}>
-                    <td>
-                      <div className="config-identity">
-                        <span className="config-avatar config-avatar--square" aria-hidden="true">
-                          <LockKeyhole size={15} />
-                        </span>
-                        <div>
-                          <strong className="config-strong" title={credential.alias}>{credential.alias}</strong>
-                          <span className="config-subline">本机凭据引用</span>
-                        </div>
-                      </div>
-                    </td>
-                    <td>{sourceLabel(credential.source)}</td>
-                    <td>{credentialUsageLabel(credential.usage)}</td>
-                    <td>
-                      <StatusBadge tone={credentialTone(credential.status)}>
-                        {statusLabel(credential.status)}
-                      </StatusBadge>
-                      {credential.failureCode ? (
-                        <span className="config-subline config-subline--warn">
-                          {credentialFailureText(credential.failureCode)}
-                        </span>
-                      ) : null}
-                    </td>
-                    <td>V{credential.version}</td>
-                    <td>
-                      {configsError ? (
-                        <span className="config-muted">使用关系未核验</span>
-                      ) : usage.used.length === 0 ? (
-                        <span className="config-muted">未被运行配置引用</span>
-                      ) : (
-                        <span title={usage.used.map((config) => config.name).join('、')}>
-                          {usage.used.length} 个运行配置
-                        </span>
-                      )}
-                    </td>
-                    <td><time dateTime={credential.updatedAt}>{new Date(credential.updatedAt).toLocaleString()}</time></td>
-                    <td className="config-row-actions">
-                      {credential.status !== 'revoked' ? (
-                        <>
-                          <button
-                            type="button"
-                            className="quiet-button"
-                            aria-label={`轮换 ${credential.alias}`}
-                            data-credential-action="rotate"
-                            data-credential-id={credential.credentialId}
-                            onClick={() => setDialog({ kind: 'rotate', credential })}
-                          >
-                            <RotateCcw size={13} aria-hidden="true" />
-                            轮换
-                          </button>
-                          <button
-                            type="button"
-                            className="icon-button"
-                            title="撤销凭据"
-                            aria-label={`撤销 ${credential.alias}`}
-                            data-credential-action="revoke"
-                            data-credential-id={credential.credentialId}
-                            onClick={() => setDialog({ kind: 'revoke', credential })}
-                          >
-                            <ShieldOff size={14} aria-hidden="true" />
-                          </button>
-                        </>
-                      ) : (
-                        <span className="config-muted">已撤销</span>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+        <>
+        <div className="connection-summary">
+          <span><KeyRound size={14} aria-hidden="true" />可用 {activeCount}</span>
+          <span>待处理/失败 {current.length - activeCount}</span>
+          <span>已撤销 {revoked.length}</span>
+          <span>失败记录 {failedCount}</span>
         </div>
+
+        <div className="config-toolbar">
+          <label className="config-search">
+            <Search size={14} aria-hidden="true" />
+            <input
+              type="search"
+              aria-label="搜索连接"
+              placeholder="搜索 alias、来源或状态…"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+            />
+          </label>
+          <div className="segmented" role="group" aria-label="凭据范围">
+            <button type="button" aria-pressed={scope === 'current'} onClick={() => setScope('current')}>
+              当前 <span>{current.length}</span>
+            </button>
+            <button type="button" aria-pressed={scope === 'revoked'} onClick={() => setScope('revoked')}>
+              已撤销 <span>{revoked.length}</span>
+            </button>
+          </div>
+        </div>
+
+        {actionError ? <ErrorNotice message={actionError} /> : null}
+        {loading ? (
+          <LoadingState label="正在读取凭据 metadata…" />
+        ) : error ? (
+          <ErrorNotice message={error} onRetry={onRetry} />
+        ) : visible.length === 0 ? (
+          query !== '' ? (
+            <EmptyState
+              title="没有匹配的连接"
+              description={`没有凭据匹配 “${search.trim()}”。`}
+              action={
+                <button type="button" className="quiet-button" onClick={() => setSearch('')}>清除搜索</button>
+              }
+            />
+          ) : scope === 'revoked' ? (
+            <EmptyState title="还没有已撤销凭据" description="撤销后的凭据引用会出现在这里。" />
+          ) : (
+            <EmptyState
+              title="还没有凭据"
+              description="手工录入一个本机凭据；这不会读取 Native 账号，也不会调用模型。"
+              action={
+                <button type="button" className="primary-button" onClick={() => setDialog({ kind: 'create' })}>
+                  <Plus size={14} aria-hidden="true" />
+                  新建凭据
+                </button>
+              }
+            />
+          )
+        ) : (
+          <div className="config-table-wrap">
+            <table className="config-table">
+              <thead>
+                <tr>
+                  <th scope="col">Alias</th>
+                  <th scope="col">来源</th>
+                  <th scope="col">用途</th>
+                  <th scope="col">状态</th>
+                  <th scope="col">版本</th>
+                  <th scope="col">使用关系</th>
+                  <th scope="col">最近更新</th>
+                  <th scope="col"><span className="sr-only">操作</span></th>
+                </tr>
+              </thead>
+              <tbody>
+                {visible.map((credential) => {
+                  const usage = usageLabel(credential, configs);
+                  return (
+                    <tr key={credential.credentialId}>
+                      <td>
+                        <div className="config-identity">
+                          <span className="config-avatar config-avatar--square" aria-hidden="true">
+                            <LockKeyhole size={15} />
+                          </span>
+                          <div>
+                            <strong className="config-strong" title={credential.alias}>{credential.alias}</strong>
+                            <span className="config-subline">本机凭据引用</span>
+                          </div>
+                        </div>
+                      </td>
+                      <td>{sourceLabel(credential.source)}</td>
+                      <td>{credentialUsageLabel(credential.usage)}</td>
+                      <td>
+                        <StatusBadge tone={credentialTone(credential.status)}>
+                          {statusLabel(credential.status)}
+                        </StatusBadge>
+                        {credential.failureCode ? (
+                          <span className="config-subline config-subline--warn">
+                            {credentialFailureText(credential.failureCode)}
+                          </span>
+                        ) : null}
+                      </td>
+                      <td>V{credential.version}</td>
+                      <td>
+                        {configsError ? (
+                          <span className="config-muted">使用关系未核验</span>
+                        ) : usage.used.length === 0 ? (
+                          <span className="config-muted">未被运行配置引用</span>
+                        ) : (
+                          <span title={usage.used.map((config) => config.name).join('、')}>
+                            {usage.used.length} 个运行配置
+                          </span>
+                        )}
+                      </td>
+                      <td><time dateTime={credential.updatedAt}>{new Date(credential.updatedAt).toLocaleString()}</time></td>
+                      <td className="config-row-actions">
+                        {credential.status !== 'revoked' ? (
+                          <>
+                            <button
+                              type="button"
+                              className="quiet-button"
+                              aria-label={`轮换 ${credential.alias}`}
+                              data-credential-action="rotate"
+                              data-credential-id={credential.credentialId}
+                              onClick={() => setDialog({ kind: 'rotate', credential })}
+                            >
+                              <RotateCcw size={13} aria-hidden="true" />
+                              轮换
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-button"
+                              title="撤销凭据"
+                              aria-label={`撤销 ${credential.alias}`}
+                              data-credential-action="revoke"
+                              data-credential-id={credential.credentialId}
+                              onClick={() => setDialog({ kind: 'revoke', credential })}
+                            >
+                              <ShieldOff size={14} aria-hidden="true" />
+                            </button>
+                          </>
+                        ) : (
+                          <span className="config-muted">已撤销</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        <section className="native-import-note" aria-labelledby="native-import-title">
+          <div>
+            <h2 id="native-import-title">Native 账号导入</h2>
+            <p>
+              当前 Runtime 2.2.7 只提供 integration 级的 standalone list/export，无法只读取选中的
+              Native 账号，也不能把整个 integration 秘密当作单个凭据。因此这里不提供导入按钮，
+              也不会列出虚构的 Native 账号；请使用“新建凭据”手工录入。
+            </p>
+          </div>
+          <StatusBadge tone="attention">当前版本不支持选中账号导入</StatusBadge>
+        </section>
+
+        <p className="config-footnote">
+          <KeyRound size={13} aria-hidden="true" />
+          Secret 只存在于当前新建/轮换提交的生命周期；成功、失败或关闭后清空，不进入会话存储、草稿缓存或列表。
+        </p>
+        </>
       )}
 
-      <section className="native-import-note" aria-labelledby="native-import-title">
-        <div>
-          <h2 id="native-import-title">Native 账号导入</h2>
-          <p>
-            当前 Runtime 2.2.7 只提供 integration 级的 standalone list/export，无法只读取选中的
-            Native 账号，也不能把整个 integration 秘密当作单个凭据。因此这里不提供导入按钮，
-            也不会列出虚构的 Native 账号；请使用“新建凭据”手工录入。
-          </p>
-        </div>
-        <StatusBadge tone="attention">当前版本不支持选中账号导入</StatusBadge>
-      </section>
-
-      <p className="config-footnote">
-        <KeyRound size={13} aria-hidden="true" />
-        Secret 只存在于当前新建/轮换提交的生命周期；成功、失败或关闭后清空，不进入会话存储、草稿缓存或列表。
-      </p>
-
-      {dialog?.kind === 'create' ? (
+      {view === 'credentials' && dialog?.kind === 'create' ? (
         <CreateCredentialDialog
           onClose={() => setDialog(null)}
           onRefresh={onRetry}
@@ -339,7 +401,7 @@ export function ConnectionsPage({
           }}
           onError={(message) => setActionError(message)}
         />
-      ) : dialog?.kind === 'rotate' ? (
+      ) : view === 'credentials' && dialog?.kind === 'rotate' ? (
         <RotateCredentialDialog
           credential={dialog.credential}
           onClose={() => setDialog(null)}
@@ -350,7 +412,7 @@ export function ConnectionsPage({
             onChanged();
           }}
         />
-      ) : dialog?.kind === 'revoke' ? (
+      ) : view === 'credentials' && dialog?.kind === 'revoke' ? (
         <RevokeCredentialDialog
           credential={dialog.credential}
           onClose={() => setDialog(null)}

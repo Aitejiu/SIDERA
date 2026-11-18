@@ -210,6 +210,35 @@ export interface McpPackageSummary {
   readonly credentialIds: readonly string[];
 }
 
+export type MemoryConnectionStatus = 'ready' | 'incomplete' | 'data-unavailable' | 'archived';
+
+export interface MemoryConnectionSummary {
+  readonly connectionId: string;
+  readonly resourceRef: ResourceRef;
+  readonly name: string;
+  readonly description: string;
+  readonly ownership: ResourceOwnership;
+  readonly archived: boolean;
+  readonly engine: {
+    readonly name: 'server-memory';
+    readonly version: '2.1.1';
+    readonly transport: 'stdio';
+  };
+  readonly location: {
+    readonly scope: 'product-data';
+    readonly relativeDirectory: string;
+    readonly fileName: 'memory.jsonl';
+  };
+  readonly status: MemoryConnectionStatus;
+  readonly missing: readonly string[];
+}
+
+export interface MemoryConnectionDraft {
+  readonly name: string;
+  readonly description?: string;
+  readonly ownership?: ResourceOwnership;
+}
+
 export interface ResourceSummary {
   readonly resourceId: string;
   readonly kind?: ResourceKind;

@@ -8,6 +8,8 @@ import type {
   ExecutionSnapshot,
   McpDefinition,
   McpDefinitionRead,
+  MemoryConnectionDraft,
+  MemoryConnectionSummary,
   ModelInspectionRequest,
   ModelSelection,
   ResolvedExecutionAssignment,
@@ -214,6 +216,22 @@ export const chatApi = {
       `/api/credentials/${encodeURIComponent(credentialId)}/revoke`,
       { method: 'POST' },
       { expectedVersion }
+    ),
+  listMemoryConnections: (includeArchived = false) =>
+    request<readonly MemoryConnectionSummary[]>(
+      `/api/memory-connections${includeArchived ? '?includeArchived=true' : ''}`
+    ),
+  createMemoryConnection: (draft: MemoryConnectionDraft) =>
+    request<MemoryConnectionSummary>('/api/memory-connections', { method: 'POST' }, draft),
+  getMemoryConnection: (resourceId: string) =>
+    request<MemoryConnectionSummary>(
+      `/api/memory-connections/${encodeURIComponent(resourceId)}`
+    ),
+  archiveMemoryConnection: (resourceId: string, expectedRevision: number) =>
+    request<MemoryConnectionSummary>(
+      `/api/memory-connections/${encodeURIComponent(resourceId)}/archive`,
+      { method: 'POST' },
+      { expectedRevision }
     ),
   listResources: (includeArchived = false) =>
     request<readonly ResourceSummary[]>(

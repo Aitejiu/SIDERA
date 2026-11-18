@@ -3,6 +3,7 @@ import { ArrowUpRight, Edit3, Plus, RefreshCw, Save, Trash2 } from 'lucide-react
 
 import type {
   CredentialSummary,
+  MemoryConnectionSummary,
   ResourceRef,
   ResourceSummary,
   RoleSummary
@@ -25,6 +26,8 @@ import { McpDefinitionEditor } from './McpDefinitionEditor.js';
 import { PreparationStatusCard } from './PreparationStatusCard.js';
 import {
   isBindableCandidate,
+  isBindableMemoryConnection,
+  isManagedMemoryResource,
   isManageable,
   mergeRoleResources,
   ownershipLabel,
@@ -34,7 +37,30 @@ import {
   type RoleRefConflict
 } from './resourceRefs.js';
 
-type ResourceView = 'skills' | 'mcp';
+type ResourceView = 'skills' | 'mcp' | 'memory';
+
+function memoryStatusTone(
+  status: MemoryConnectionSummary['status'] | undefined,
+  loading: boolean,
+  error: boolean
+): 'complete' | 'attention' | 'blocked' | 'neutral' {
+  if (error) return 'attention';
+  if (loading) return 'neutral';
+  if (status === 'ready') return 'complete';
+  if (status === 'incomplete') return 'attention';
+  if (status === 'data-unavailable') return 'blocked';
+  if (status === 'archived') return 'neutral';
+  return 'attention';
+}
+function memoryStatusLabel(status: MemoryConnectionSummary['status'] | undefined, loading: boolean, error: boolean): string {
+  if (error) return '状态不可用';
+  if (loading) return '状态读取中';
+  if (status === 'ready') return '可用';
+  if (status === 'incomplete') return '待补';
+  if (status === 'data-unavailable') return '数据不可用';
+  if (status === 'archived') return '已归档';
+  return '未解析';
+}
 
 interface RoleResourcesProps {
   readonly view: ResourceView;
@@ -47,6 +73,7 @@ interface RoleResourcesProps {
   readonly credentialsError?: string | null;
   readonly onRoleChanged: (role: RoleSummary) => void;
   readonly onReloadRole: () => void | Promise<RoleSummary | null>;
+  readonly onOpenMemoryConnections?: () => void;
 }
 
 interface RoleResourcesDraft {
@@ -67,9 +94,15 @@ export function RoleResourcesPanel({
   credentialsLoading = false,
   credentialsError = null,
   onRoleChanged,
-  onReloadRole
+  onReloadRole,
+  onOpenMemoryConnections
 }: RoleResourcesProps) {
   const kind = view === 'skills' ? 'skill' : 'mcp';
+  const memoryView = view === 'memory';
+  const matchesView = (resource: ResourceSummary | undefined): boolean =>
+    memoryView
+      ? resource !== undefined && isManagedMemoryResource(resource)
+      : resource?.kind === kind && (kind !== 'mcp' || !isManagedMemoryResource(resource));
   const key = draftKey('role', role.roleId, 'resources');
   const stored = readDraft<RoleResourcesDraft>(key);
   const [refs, setRefs] = useState<readonly ResourceRef[]>(stored?.refs ?? role.resources);
@@ -84,6 +117,10 @@ export function RoleResourcesPanel({
   const [notice, setNotice] = useState<string | null>(null);
   const [conflict, setConflict] = useState(false);
   const [mcpEditor, setMcpEditor] = useState<{ readonly resource?: ResourceSummary } | null>(null);
+  const [memoryConnections, setMemoryConnections] = useState<readonly MemoryConnectionSummary[]>([]);
+  const [memoryStatusLoading, setMemoryStatusLoading] = useState(false);
+  const [memoryStatusError, setMemoryStatusError] = useState<string | null>(null);
+  const [memoryReloadToken, setMemoryReloadToken] = useState(0);
   const latestRefs = useRef(refs);
   latestRefs.current = refs;
   const detailRequest = useRef(0);
@@ -290,15 +327,35 @@ export function RoleResourcesPanel({
     }
   };
 
-  const boundForView = refs.filter(
-    (ref) => details.get(refKey(ref))?.summary?.kind === kind
+  useEffect(() => {
+    if (!memoryView) return;
+    let active = true;
+    setMemoryStatusLoading(true);
+    setMemoryStatusError(null);
+    void chatApi.listMemoryConnections(true)
+      .then((rows) => { if (active) setMemoryConnections(rows); })
+      .catch((error) => { if (active) setMemoryStatusError(error instanceof Error ? error.message : String(error)); })
+      .finally(() => { if (active) setMemoryStatusLoading(false); });
+    return () => { active = false; };
+  }, [memoryView, memoryReloadToken]);
+
+  const readyMemoryIds = new Set(
+    memoryStatusError === null && !memoryStatusLoading
+      ? memoryConnections
+          .filter((connection) => !connection.archived && connection.status === 'ready')
+          .map((connection) => connection.connectionId)
+      : []
   );
-  const otherRefs = refs.filter(
-    (ref) => details.get(refKey(ref))?.summary?.kind !== kind
-  );
+  const boundForView = refs.filter((ref) => matchesView(details.get(refKey(ref))?.summary));
+  const otherRefs = refs.filter((ref) => !matchesView(details.get(refKey(ref))?.summary));
   const candidates = useMemo(
-    () => resources.filter((resource) => isBindableCandidate(resource, kind, role.roleId)),
-    [kind, resources, role.roleId]
+    () => resources.filter((resource) =>
+      memoryView
+        ? isBindableMemoryConnection(resource, role.roleId) && readyMemoryIds.has(resource.resourceId)
+        : isBindableCandidate(resource, kind, role.roleId) &&
+          (kind !== 'mcp' || !isManagedMemoryResource(resource))
+    ),
+    [kind, memoryConnections, memoryStatusError, memoryStatusLoading, memoryView, resources, role.roleId]
   );
   const selectedCandidate = candidates.find(
     (resource) => resource.resourceId === candidateId
@@ -307,12 +364,18 @@ export function RoleResourcesPanel({
     selectedCandidate !== undefined &&
     !refs.some((ref) => ref.resourceId === selectedCandidate.resourceId);
   const manageableMcps = useMemo(
-    () => resources.filter((resource) => isManageable(resource, 'mcp', role.roleId)),
+    () => resources.filter((resource) =>
+      isManageable(resource, 'mcp', role.roleId) && !isManagedMemoryResource(resource)
+    ),
     [resources, role.roleId]
   );
-  const boundMcps = boundForView
-    .map((ref) => details.get(refKey(ref))?.summary)
-    .filter((resource): resource is ResourceSummary => resource?.kind === 'mcp');
+  const boundMcps = memoryView
+    ? []
+    : boundForView
+        .map((ref) => details.get(refKey(ref))?.summary)
+        .filter((resource): resource is ResourceSummary =>
+          resource?.kind === 'mcp' && !isManagedMemoryResource(resource)
+        );
 
   const add = () => {
     if (!canAdd || selectedCandidate === undefined) return;
@@ -357,11 +420,12 @@ export function RoleResourcesPanel({
       <header className="config-section__header">
         <div>
           <h2 id="role-resources-heading">
-            {kind === 'skill' ? 'Skill 绑定' : 'MCP 绑定'}
+            {memoryView ? '记忆绑定' : kind === 'skill' ? 'Skill 绑定' : 'MCP 绑定'}
           </h2>
           <p>
-            角色绑定固定到精确修订；添加/移除/升级只通过角色 PATCH 保存，不会因为目录出现新版本而自动升级。
-            资源定义与角色绑定是两个显式动作。
+            {memoryView
+              ? '只显示可绑定的托管记忆 kind:mcp；绑定仍通过现有角色 PATCH 保存，不会启动引擎或读取记忆正文。'
+              : '角色绑定固定到精确修订；添加/移除/升级只通过角色 PATCH 保存，不会因为目录出现新版本而自动升级。资源定义与角色绑定是两个显式动作。'}
           </p>
         </div>
       </header>
@@ -370,6 +434,11 @@ export function RoleResourcesPanel({
           message={`资源元数据不可用：${resourcesError}`}
           {...(onReloadResources === undefined ? {} : { onRetry: onReloadResources })}
         />
+      ) : null}
+      {memoryView && memoryStatusError ? (
+        <ErrorNotice message={`记忆连接状态不可用：${memoryStatusError}；已有绑定仍可移除，但不能新增。`} />
+      ) : memoryView && memoryStatusLoading ? (
+        <p className="config-loading" role="status">正在核对记忆连接可用状态…</p>
       ) : null}
       {conflict ? (
         <ErrorNotice
@@ -395,11 +464,11 @@ export function RoleResourcesPanel({
 
       <div className="resource-binding-toolbar">
         <label className="field">
-          <span>添加{kind === 'skill' ? ' Skill' : ' MCP'}候选</span>
+          <span>添加{memoryView ? '记忆' : kind === 'skill' ? ' Skill' : ' MCP'}候选</span>
           <select
             value={candidateId}
             onChange={(event) => setCandidateId(event.target.value)}
-            aria-label={`添加${kind === 'skill' ? 'Skill' : 'MCP'}候选`}
+            aria-label={`添加${memoryView ? '记忆' : kind === 'skill' ? 'Skill' : 'MCP'}候选`}
           >
             <option value="">选择共享或当前角色专属资源</option>
             {candidates
@@ -415,21 +484,31 @@ export function RoleResourcesPanel({
           <Plus size={14} aria-hidden="true" />
           添加绑定
         </button>
-        <button type="button" className="quiet-button" onClick={() => void onReloadResources?.()}>
+        <button
+          type="button"
+          className="quiet-button"
+          onClick={() => {
+            void onReloadResources?.();
+            if (memoryView) setMemoryReloadToken((value) => value + 1);
+          }}
+        >
           <RefreshCw size={14} aria-hidden="true" />
-          刷新目录
+          {memoryView ? '刷新目录与状态' : '刷新目录'}
         </button>
       </div>
 
       {boundForView.length === 0 ? (
         <p className="config-muted-block" role="status">
-          还没有绑定 {kind === 'skill' ? 'Skill' : 'MCP'}。
+          还没有绑定{memoryView ? '记忆连接' : kind === 'skill' ? ' Skill' : ' MCP'}。
         </p>
       ) : (
         <ul className="resource-binding-list">
           {boundForView.map((ref) => {
             const detail = details.get(refKey(ref));
             const resource = detail?.summary;
+            const memory = memoryView
+              ? memoryConnections.find((item) => item.connectionId === ref.resourceId)
+              : undefined;
             const candidate = candidates
               .filter((item) => item.resourceId === ref.resourceId)
               .sort((left, right) => right.revision - left.revision)[0];
@@ -445,9 +524,13 @@ export function RoleResourcesPanel({
                 </div>
                 <div className="resource-list__meta">
                   <StatusBadge
-                    tone={resource?.archived ? 'neutral' : resource?.runnable ? 'complete' : 'attention'}
+                    tone={memoryView
+                      ? memoryStatusTone(memory?.status, memoryStatusLoading, memoryStatusError !== null)
+                      : resource?.archived ? 'neutral' : resource?.runnable ? 'complete' : 'attention'}
                   >
-                    {resource?.archived ? '已归档' : resource?.runnable ? '可用' : '待补'}
+                    {memoryView
+                      ? memoryStatusLabel(memory?.status, memoryStatusLoading, memoryStatusError !== null)
+                      : resource?.archived ? '已归档' : resource?.runnable ? '可用' : '待补'}
                   </StatusBadge>
                   {resource?.missing.includes('body') ? <span className="config-warning">缺包</span> : null}
                   {canUpgrade ? (
@@ -456,7 +539,8 @@ export function RoleResourcesPanel({
                       升级到 R{candidate.revision}
                     </button>
                   ) : null}
-                  {kind === 'mcp' && resource !== undefined && isManageable(resource, 'mcp', role.roleId) ? (
+                  {kind === 'mcp' && !memoryView && resource !== undefined &&
+                  isManageable(resource, 'mcp', role.roleId) && !isManagedMemoryResource(resource) ? (
                     <button type="button" className="quiet-button" onClick={() => setMcpEditor({ resource })}>
                       <Edit3 size={13} aria-hidden="true" />
                       编辑定义
@@ -483,22 +567,37 @@ export function RoleResourcesPanel({
           <ul className="resource-list">
             {otherRefs.map((ref) => {
               const detail = details.get(refKey(ref));
+              const label = detail?.summary?.name ?? ref.resourceId;
               return (
                 <li key={refKey(ref)}>
-                  <span>{detail?.summary?.name ?? ref.resourceId}</span>
-                  <span>R{ref.revision}</span>
-                  <span>
-                    {detail?.summary
-                      ? `${detail.summary.kind} · ${ownershipLabel(detail.summary, role.roleId)}${
-                          detail.summary.archived ? ' · 已归档' : ''
-                        }${detail.summary.missing.includes('body') ? ' · 缺包' : ''}`
-                      : detail?.error ?? '读取中…'}
-                  </span>
+                  <div className="resource-list__identity">
+                    <strong>{label}</strong>
+                    <span>
+                      {detail?.summary
+                        ? `${
+                            detail.summary.kind === 'memory' ? '旧 memory 元数据' : detail.summary.kind
+                          }${isManagedMemoryResource(detail.summary) ? ' · 托管记忆' : ''} · ${ownershipLabel(detail.summary, role.roleId)}${
+                            detail.summary.archived ? ' · 已归档' : ''
+                          }${detail.summary.missing.includes('body') ? ' · 缺包' : ''}`
+                        : detail?.error ?? '读取中…'}
+                    </span>
+                  </div>
+                  <div className="resource-list__meta">
+                    <span>R{ref.revision}</span>
+                    <button
+                      type="button"
+                      className="icon-button"
+                      aria-label={`移除 ${label}`}
+                      onClick={() => remove(ref)}
+                    >
+                      <Trash2 size={14} aria-hidden="true" />
+                    </button>
+                  </div>
                 </li>
               );
             })}
           </ul>
-          <p className="config-muted-block">这些引用不在本区编辑，保存时会原样保留。</p>
+          <p className="config-muted-block">失效或未知引用可显式移除；其余引用保存时原样保留。</p>
         </div>
       ) : null}
 
@@ -560,6 +659,17 @@ export function RoleResourcesPanel({
             </ul>
           )}
         </section>
+      ) : null}
+
+      {memoryView ? (
+        <div className="memory-management-link">
+          <span>记忆连接的新建、归档和可用状态在「连接」页管理。</span>
+          {onOpenMemoryConnections ? (
+            <button type="button" className="quiet-button" onClick={onOpenMemoryConnections}>
+              打开记忆连接
+            </button>
+          ) : null}
+        </div>
       ) : null}
 
       <PreparationStatusCard role={role} />

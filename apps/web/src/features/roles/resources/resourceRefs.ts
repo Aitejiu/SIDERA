@@ -37,6 +37,23 @@ export function isCurrentOwnership(
   );
 }
 
+export function isManagedMemoryResource(resource: ResourceSummary): boolean {
+  return resource.kind === 'mcp' && resource.configuration?.workbenchPreset === 'memory-connection-v1';
+}
+
+export function isBindableMemoryConnection(
+  resource: ResourceSummary,
+  roleId: string
+): boolean {
+  return (
+    isManagedMemoryResource(resource) &&
+    !resource.archived &&
+    !resource.missing.includes('body') &&
+    resource.runnable &&
+    isCurrentOwnership(resource, roleId)
+  );
+}
+
 export function isBindableCandidate(
   resource: ResourceSummary,
   kind: ResourceKind,

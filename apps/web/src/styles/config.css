@@ -2065,3 +2065,50 @@
 .roles-directory__table th {
   height: 36px;
 }
+
+.connections-view-tabs {
+  margin: 0 0 16px;
+  width: max-content;
+}
+
+.memory-connection-location {
+  display: inline-block;
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+  white-space: nowrap;
+}
+
+.memory-management-link {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 16px 0;
+  padding: 12px 0 0;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 13px;
+}
+
+@media (max-width: 900px) {
+  .memory-connection-location {
+    max-width: 190px;
+  }
+}
+
+.config-facts--inline.config-facts--pair {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.memory-connection-table td:nth-child(2),
+.memory-connection-table td:nth-child(6) {
+  white-space: nowrap;
+}
+
+@media (max-width: 1320px) {
+  .memory-connection-location {
+    max-width: 210px;
+  }
+}

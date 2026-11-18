@@ -52,6 +52,7 @@ interface RoleDetailPageProps {
   readonly onOpenChat: (chatId: string) => void;
   readonly onChatWithRole: (roleId: string) => void;
   readonly onRoleChanged: (role: RoleSummary) => void;
+  readonly onOpenMemoryConnections?: () => void;
   readonly onObjectTitle: (title: string) => void;
 }
 
@@ -71,6 +72,7 @@ export function RoleDetailPage({
   onOpenChat,
   onChatWithRole,
   onRoleChanged,
+  onOpenMemoryConnections,
   onObjectTitle
 }: RoleDetailPageProps) {
   const [role, setRole] = useState<RoleSummary | null>(null);
@@ -278,6 +280,7 @@ export function RoleDetailPage({
           credentialsError={credentialsError}
           onChanged={changed}
           onReload={load}
+          {...(onOpenMemoryConnections === undefined ? {} : { onOpenMemoryConnections })}
         />
       ) : (
         <RoleSettings
