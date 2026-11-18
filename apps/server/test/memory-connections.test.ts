@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -53,7 +53,7 @@ const engine: MemoryEngine = {
   name: 'server-memory', version: '2.1.1', transport: 'stdio',
   nodePath: '/usr/bin/node', entryPath: '/opt/memory/dist/index.js', entrySha256: 'a'.repeat(64)
 };
-function makeService(options: { readonly idFactory?: () => string; readonly resolveEngine?: () => MemoryEngine } = {}) {
+function makeService(options: { readonly idFactory?: () => string; readonly resolveEngine?: () => MemoryEngine; readonly access?: (path: string, mode: number) => void } = {}) {
   const db = database();
   const catalogRoot = path.join(temporaryDirectory(), 'catalog-resources');
   const dataRoot = path.join(temporaryDirectory(), 'memory-connections');
@@ -68,7 +68,8 @@ function makeService(options: { readonly idFactory?: () => string; readonly reso
   const service = new MemoryConnectionService({
     catalog,
     root: dataRoot,
-    resolveEngine: options.resolveEngine ?? (() => engine)
+    resolveEngine: options.resolveEngine ?? (() => engine),
+    ...(options.access === undefined ? {} : { access: options.access })
   });
   return { db, catalog, service, dataRoot };
 }
@@ -165,6 +166,59 @@ describe('MemoryConnectionService', () => {
         environment: { MEMORY_FILE_PATH: { kind: 'literal', value: file } }
       }
     })).rejects.toMatchObject({ code: 'memory_data_unavailable' });
+    db.close();
+  });
+
+  it('marks a pinned definition drift incomplete without changing data', async () => {
+    const { db, catalog, service, dataRoot } = makeService();
+    const created = await service.create({ name: 'Drift' });
+    const file = path.join(dataRoot, created.connectionId, 'memory.jsonl');
+    const changedEngine: MemoryEngine = { ...engine, entryPath: '/opt/memory-other/dist/index.js' };
+    const restarted = new MemoryConnectionService({ catalog, root: dataRoot, resolveEngine: () => changedEngine });
+    const changed = await restarted.get(created.connectionId);
+    expect(changed.status).toBe('incomplete');
+    expect(changed.missing).toContain('definition');
+    const listed = (await restarted.list()).find((item) => item.connectionId === created.connectionId);
+    expect(listed?.status).toBe('incomplete');
+    expect(listed?.missing).toContain('definition');
+    await expect(restarted.assertRuntimeDefinition({
+      summary: changed,
+      definition: {
+        format: 'workbench-mcp-v1', transport: 'stdio', enabled: true,
+        command: [engine.nodePath, engine.entryPath],
+        environment: { MEMORY_FILE_PATH: { kind: 'literal', value: file } }
+      }
+    })).rejects.toMatchObject({ code: 'memory_connection_incomplete' });
+    expect(existsSync(file)).toBe(true);
+    expect((await service.get(created.connectionId)).status).toBe('ready');
+    db.close();
+  });
+
+  it('marks a non-writable connection directory data-unavailable without recreating', async () => {
+    let denied: string | undefined;
+    const { db, service, dataRoot } = makeService({
+      access: (target, mode) => {
+        if (target === denied) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+        return accessSync(target, mode);
+      }
+    });
+    const created = await service.create({ name: 'Permissions' });
+    const directory = path.join(dataRoot, created.connectionId);
+    const file = path.join(directory, 'memory.jsonl');
+    denied = directory;
+    const deniedSummary = await service.get(created.connectionId);
+    expect(deniedSummary.status).toBe('data-unavailable');
+    await expect(service.assertRuntimeDefinition({
+      summary: deniedSummary,
+      definition: {
+        format: 'workbench-mcp-v1', transport: 'stdio', enabled: true,
+        command: [engine.nodePath, engine.entryPath],
+        environment: { MEMORY_FILE_PATH: { kind: 'literal', value: file } }
+      }
+    })).rejects.toMatchObject({ code: 'memory_data_unavailable' });
+    expect(existsSync(file)).toBe(true);
+    denied = undefined;
+    expect((await service.get(created.connectionId)).status).toBe('ready');
     db.close();
   });
 

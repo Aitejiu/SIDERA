@@ -31,6 +31,7 @@ import {
 } from '@workbench/runtime';
 
 import { MemoryConnectionService, isManagedMemorySummary } from './memory/connections.js';
+import { MemoryConnectionError } from './memory/errors.js';
 import type { MemoryEngine } from './memory/engine.js';
 
 export interface WorkbenchModules {
@@ -144,14 +145,18 @@ export function createWorkbenchModules(
           if (!('definition' in body)) {
             throw new Error('Catalog returned a non-MCP body for an MCP pin.');
           }
-          if (memoryConnections !== undefined && catalogModule !== undefined) {
-            const summary = await catalogModule.service.getResource({
-              resourceId: pin.resourceId!,
-              revision: pin.revision!
-            });
-            if (isManagedMemorySummary(summary)) {
-              await memoryConnections.assertRuntimeDefinition({ summary, definition: body });
+          if (catalogModule === undefined) {
+            throw new MemoryConnectionError('memory_host_unavailable', 'Catalog is unavailable for a managed memory pin.');
+          }
+          const summary = await catalogModule.service.getResource({
+            resourceId: pin.resourceId!,
+            revision: pin.revision!
+          });
+          if (isManagedMemorySummary(summary)) {
+            if (memoryConnections === undefined) {
+              throw new MemoryConnectionError('memory_host_unavailable', 'Managed memory is unavailable on this host.');
             }
+            await memoryConnections.assertRuntimeDefinition({ summary, definition: body });
           }
           mcp.push({ pin, definition: body });
         }

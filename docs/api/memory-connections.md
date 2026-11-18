@@ -44,7 +44,7 @@ The POST body never accepts a path, command, environment, or secret. Role bindin
 
 `status` is one of:
 
-- `ready`: the fixed engine is installed, the managed definition is present, and the owned data file is a regular readable/writable file.
+- `ready`: the fixed engine is installed, the managed definition is present, the owned connection directory is writable/traversable, and `memory.jsonl` is a regular readable/writable file.
 - `incomplete`: the definition or installed engine is unavailable.
 - `data-unavailable`: the existing data path is missing or unsafe; no replacement path/file is created.
 - `archived`: the resource is archived; data is retained.

@@ -42,6 +42,8 @@ export interface MemoryConnectionServiceOptions {
   readonly catalog: CatalogModule;
   readonly root: string;
   readonly resolveEngine?: () => MemoryEngine;
+  /** Test seam for the same read-only access checks; production defaults to fs. */
+  readonly access?: (path: string, mode: number) => void;
 }
 
 export interface RuntimeDefinition {
@@ -79,6 +81,7 @@ export class MemoryConnectionService {
   readonly #catalog: CatalogModule;
   readonly #root: string;
   readonly #resolveEngine: () => MemoryEngine;
+  readonly #access: (path: string, mode: number) => void;
 
   constructor(options: MemoryConnectionServiceOptions) {
     if (typeof options.root !== 'string' || !path.isAbsolute(options.root)) {
@@ -87,6 +90,7 @@ export class MemoryConnectionService {
     this.#catalog = options.catalog;
     this.#root = path.resolve(options.root);
     this.#resolveEngine = options.resolveEngine ?? resolveMemoryEngine;
+    this.#access = options.access ?? accessSync;
   }
 
   #engine(): MemoryEngine {
@@ -160,7 +164,8 @@ export class MemoryConnectionService {
       if (!fileInfo.isFile() || fileInfo.isSymbolicLink()) return 'unsafe';
       const fileReal = realpathSync(file);
       if (!fileReal.startsWith(`${rootReal}${path.sep}`)) return 'unsafe';
-      accessSync(file, fsConstants.R_OK | fsConstants.W_OK);
+      this.#access(directory, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK);
+      this.#access(file, fsConstants.R_OK | fsConstants.W_OK);
       return 'ok';
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'missing';
@@ -196,6 +201,11 @@ export class MemoryConnectionService {
     let engine: MemoryEngine | undefined;
     try { engine = this.#engine(); }
     catch { missing.push('engine'); }
+    if (definition && engine !== undefined) {
+      const expected = expectedDefinition(engine, fileFor(this.#root, summary.resourceId));
+      const expectedDigest = validateMcpDefinition(expected).digest;
+      if (summary.package?.digest !== expectedDigest) missing.push('definition');
+    }
     const data = this.#dataStatus(summary.resourceId);
     if (data !== 'ok') missing.push('data');
     const status = missing.includes('data') ? 'data-unavailable' : missing.length > 0 ? 'incomplete' : 'ready';

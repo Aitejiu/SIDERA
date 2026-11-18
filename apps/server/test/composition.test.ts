@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -11,6 +11,8 @@ import {
   type CredentialRef,
   type SecretStore
 } from '@workbench/catalog';
+
+import { runtimeMigrations, type RuntimeDatabase, type RuntimeSecretReader } from '@workbench/runtime';
 
 import { createWorkbenchModules } from '../src/composition.js';
 import type { MemoryEngine } from '../src/memory/engine.js';
@@ -52,6 +54,9 @@ function database(): Database.Database {
   for (const migration of catalogMigrations) {
     for (const statement of migration.statements) db.exec(statement);
   }
+  for (const migration of runtimeMigrations) {
+    for (const statement of migration.statements) db.exec(statement);
+  }
   return db;
 }
 
@@ -76,6 +81,106 @@ describe('server memory composition', () => {
     expect(created.status).toBe('ready');
     expect(existsSync(path.join(dataDir, 'memory-connections', created.connectionId, 'memory.jsonl'))).toBe(true);
     db.close();
+  });
+
+  it('fails closed for a managed pin without a root before the secret port, while ordinary MCP reaches it', async () => {
+    const db = database();
+    const dataDir = path.join(requireTemporary(), 'data');
+    const workspace = path.join(dataDir, 'workspace');
+    const resourceRoot = path.join(dataDir, 'catalog-resources');
+    const memoryRoot = path.join(dataDir, 'memory-connections');
+    mkdirSync(workspace, { recursive: true, mode: 0o700 });
+    let rootSecretReads = 0;
+    let noRootSecretReads = 0;
+    const rootSecret: RuntimeSecretReader = {
+      async read() { rootSecretReads += 1; throw new Error('synthetic root secret'); }
+    };
+    const noRootSecret: RuntimeSecretReader = {
+      async read() { noRootSecretReads += 1; throw new Error('synthetic no-root secret'); }
+    };
+    const rootModules = createWorkbenchModules({
+      catalogDatabase: db as unknown as CatalogDatabase,
+      runtimeDatabase: db as unknown as RuntimeDatabase,
+      runtimeDataRoot: path.join(dataDir, 'runtime'),
+      runtimeProbeVersion: async () => 'v2.2.7',
+      runtimeSecretReader: rootSecret,
+      catalogSecretStore: new FakeSecretStore(),
+      catalogResourceRoot: resourceRoot,
+      memoryConnectionsRoot: memoryRoot,
+      memoryEngine: () => MEMORY_ENGINE
+    });
+    const noRootModules = createWorkbenchModules({
+      catalogDatabase: db as unknown as CatalogDatabase,
+      runtimeDatabase: db as unknown as RuntimeDatabase,
+      runtimeDataRoot: path.join(dataDir, 'runtime'),
+      runtimeProbeVersion: async () => 'v2.2.7',
+      runtimeSecretReader: noRootSecret,
+      catalogSecretStore: new FakeSecretStore(),
+      catalogResourceRoot: resourceRoot
+      // deliberately no memoryConnectionsRoot: managed pins must fail closed
+    });
+    try {
+      const installation = await rootModules.runtime.installations.register({ executablePath: '/tmp/workbench-fake-opencode' });
+      const credential = await rootModules.catalog.service.createCredential({ alias: 'Model', secret: 'fake' });
+      const config = await rootModules.catalog.service.createRuntimeConfig({
+        name: 'Config', runtimeId: installation.runtimeId,
+        model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash', variant: 'max' },
+        credentialIds: [credential.credentialId]
+      });
+      const managed = await rootModules.memoryConnections!.create({ name: 'Managed' });
+      const managedFile = path.join(memoryRoot, managed.connectionId, 'memory.jsonl');
+      rmSync(managedFile);
+      const managedRole = await rootModules.catalog.service.createRole({
+        name: 'Managed role', instructions: 'Use managed memory.',
+        runtimeConfigId: config.runtimeConfigId, resources: [managed.resourceRef]
+      });
+      const managedSettings = (await rootModules.catalog.service.resolveExecution({
+        roleRef: { roleId: managedRole.roleId, revision: managedRole.revision }
+      })).settings;
+      rootSecretReads = 0;
+      await expect(rootModules.runtime.nativeSessions.prepare({
+        runtimeId: installation.runtimeId, scopeId: managedRole.roleId,
+        workspaceDirectory: workspace, settings: managedSettings
+      })).rejects.toMatchObject({ reasonCode: 'resource_read_failed' });
+      expect(rootSecretReads).toBe(0);
+      expect(existsSync(managedFile)).toBe(false);
+
+      noRootSecretReads = 0;
+      await expect(noRootModules.runtime.nativeSessions.prepare({
+        runtimeId: installation.runtimeId, scopeId: managedRole.roleId,
+        workspaceDirectory: workspace, settings: managedSettings
+      })).rejects.toMatchObject({ reasonCode: 'resource_read_failed' });
+      expect(noRootSecretReads).toBe(0);
+      expect(existsSync(managedFile)).toBe(false);
+
+      const ordinary = await rootModules.catalog.service.createResource({ kind: 'mcp', name: 'Ordinary control' });
+      const ordinarySaved = await rootModules.catalog.service.saveResourcePackage(
+        ordinary.resourceId, ordinary.revision,
+        { actor: 'local-owner', action: 'manage' },
+        {
+          format: 'workbench-mcp-v1', transport: 'stdio', enabled: true,
+          command: ['/usr/bin/node', '/opt/ordinary/server.mjs']
+        }
+      );
+      const ordinaryRole = await rootModules.catalog.service.createRole({
+        name: 'Ordinary role', instructions: 'Use ordinary MCP.',
+        runtimeConfigId: config.runtimeConfigId,
+        resources: [{ resourceId: ordinary.resourceId, revision: ordinarySaved.revision }]
+      });
+      const ordinarySettings = (await rootModules.catalog.service.resolveExecution({
+        roleRef: { roleId: ordinaryRole.roleId, revision: ordinaryRole.revision }
+      })).settings;
+      noRootSecretReads = 0;
+      await expect(noRootModules.runtime.nativeSessions.prepare({
+        runtimeId: installation.runtimeId, scopeId: ordinaryRole.roleId,
+        workspaceDirectory: workspace, settings: ordinarySettings
+      })).rejects.toMatchObject({ reasonCode: 'model_credential_unavailable' });
+      expect(noRootSecretReads).toBe(1);
+    } finally {
+      await rootModules.runtime.close();
+      await noRootModules.runtime.close();
+      db.close();
+    }
   });
 });
 
