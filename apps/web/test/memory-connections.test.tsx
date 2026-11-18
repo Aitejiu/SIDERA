@@ -210,6 +210,71 @@ describe('memory connection Web surface', () => {
     expect(within(reviewed).getByRole('button', { name: '创建连接' })).toBeVisible();
   });
 
+  it('treats a generic 502 after submission as unknown, not a precommit failure', async () => {
+    const user = userEvent.setup();
+    api.createMemoryConnection.mockRejectedValue(new ApiError(502, 'bad_gateway', 'Bad Gateway'));
+    renderPage();
+    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(await screen.findByRole('button', { name: '新建记忆连接' }));
+    await user.type(screen.getByLabelText('名称'), 'Generic 502');
+    const listBefore = api.listMemoryConnections.mock.calls.length;
+    await user.click(screen.getByRole('button', { name: '创建连接' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('结果未知');
+    expect(api.createMemoryConnection).toHaveBeenCalledTimes(1);
+    expect(api.listMemoryConnections).toHaveBeenCalledTimes(listBefore);
+    expect(screen.queryByRole('button', { name: '创建连接' })).not.toBeInTheDocument();
+    expect(screen.getByLabelText('名称')).toHaveValue('Generic 502');
+  });
+
+  it('keeps an invalid 201 data:null receipt pending with the submitted draft', async () => {
+    const user = userEvent.setup();
+    api.createMemoryConnection.mockResolvedValue(null);
+    renderPage();
+    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(await screen.findByRole('button', { name: '新建记忆连接' }));
+    await user.type(screen.getByLabelText('名称'), 'Invalid 201');
+    await user.type(screen.getByLabelText('说明'), 'missing receipt');
+    const listBefore = api.listMemoryConnections.mock.calls.length;
+    await user.click(screen.getByRole('button', { name: '创建连接' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('创建回执缺少有效身份字段');
+    expect(api.createMemoryConnection).toHaveBeenCalledTimes(1);
+    expect(api.listMemoryConnections).toHaveBeenCalledTimes(listBefore);
+    expect(screen.queryByRole('button', { name: '创建连接' })).not.toBeInTheDocument();
+    expect(screen.getByLabelText('名称')).toHaveValue('Invalid 201');
+    expect(screen.getByLabelText('说明')).toHaveValue('missing receipt');
+  });
+
+  it('keeps an identity-mismatched 201 receipt pending', async () => {
+    const user = userEvent.setup();
+    api.createMemoryConnection.mockResolvedValue(
+      connection({ resourceRef: { resourceId: archivedId, revision: 1 } })
+    );
+    renderPage();
+    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(await screen.findByRole('button', { name: '新建记忆连接' }));
+    await user.type(screen.getByLabelText('名称'), 'Mismatched receipt');
+    await user.click(screen.getByRole('button', { name: '创建连接' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('创建回执缺少有效身份字段');
+    expect(api.createMemoryConnection).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('button', { name: '创建连接' })).not.toBeInTheDocument();
+  });
+
+  it('keeps named precommit input rejection recoverable', async () => {
+    const user = userEvent.setup();
+    api.createMemoryConnection.mockRejectedValue(
+      new ApiError(400, 'memory_connection_invalid', '名称未通过校验')
+    );
+    renderPage();
+    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(await screen.findByRole('button', { name: '新建记忆连接' }));
+    await user.type(screen.getByLabelText('名称'), 'Rejected input');
+    await user.click(screen.getByRole('button', { name: '创建连接' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('名称未通过校验');
+    expect(api.createMemoryConnection).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: '创建连接' })).toBeVisible();
+    expect(screen.getByLabelText('名称')).toHaveValue('Rejected input');
+  });
+
   it('keeps an in-flight create pending across a subview remount and never resubmits', async () => {
     const user = userEvent.setup();
     let resolveCreate: (value: MemoryConnectionSummary) => void = () => undefined;

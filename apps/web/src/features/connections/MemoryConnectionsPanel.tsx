@@ -123,6 +123,44 @@ function focusMemoryStableTarget(): void {
   memoryStableFocusTarget()?.focus();
 }
 
+const CREATE_RECEIPT_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const PRECOMMIT_CREATE_FAILURE_STATUS: Readonly<Record<string, number>> = {
+  memory_connection_invalid: 400,
+  memory_engine_unavailable: 503,
+  memory_host_unavailable: 503,
+  memory_path_unavailable: 503,
+  memory_path_collision: 409,
+  invalid_request: 400,
+  resource_ownership_denied: 403,
+  forbidden: 403
+};
+const INVALID_CREATE_RECEIPT_TEXT =
+  '创建回执缺少有效身份字段；结果未确认，输入已保留。请读取列表核对，不会自动重试。';
+
+function isPrecommitCreateFailure(error: unknown): error is ApiError {
+  return error instanceof ApiError &&
+    PRECOMMIT_CREATE_FAILURE_STATUS[error.reasonCode] === error.status;
+}
+function unknownCreateFailureText(error: unknown): string {
+  const detail = error instanceof Error && error.message.trim() !== ''
+    ? `${error.message.trim()} `
+    : '';
+  return `${detail}结果未知；输入已保留，请读取列表核对，不会自动重试。`;
+}
+function isValidCreateReceipt(value: unknown): value is MemoryConnectionSummary {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const candidate = value as Record<string, unknown>;
+  const connectionId = candidate.connectionId;
+  if (typeof connectionId !== 'string' || !CREATE_RECEIPT_UUID.test(connectionId)) return false;
+  const resourceRef = candidate.resourceRef;
+  if (typeof resourceRef !== 'object' || resourceRef === null || Array.isArray(resourceRef)) return false;
+  const reference = resourceRef as Record<string, unknown>;
+  return reference.resourceId === connectionId &&
+    typeof reference.revision === 'number' &&
+    Number.isInteger(reference.revision) &&
+    reference.revision >= 1;
+}
+
 function statusTone(status: MemoryConnectionSummary['status']): StatusTone {
   if (status === 'ready') return 'complete';
   if (status === 'incomplete') return 'attention';
@@ -508,15 +546,18 @@ function CreateMemoryDialog({
     setBusy(true);
     setError(null);
     try {
-      await chatApi.createMemoryConnection(memoryCreateDraft(draft));
-      settlePendingMemoryCreate(started.requestId);
+      const receipt: unknown = await chatApi.createMemoryConnection(memoryCreateDraft(draft));
+      if (!isValidCreateReceipt(receipt)) {
+        markPendingMemoryCreateUnknown(started.requestId, INVALID_CREATE_RECEIPT_TEXT);
+        return;
+      }
+      if (!settlePendingMemoryCreate(started.requestId)) return;
       onCreated();
     } catch (createError) {
-      if (createError instanceof ApiError) {
-        settlePendingMemoryCreate(started.requestId);
-        setError(failureText(createError));
+      if (isPrecommitCreateFailure(createError)) {
+        if (settlePendingMemoryCreate(started.requestId)) setError(createError.message);
       } else {
-        markPendingMemoryCreateUnknown(started.requestId, failureText(createError));
+        markPendingMemoryCreateUnknown(started.requestId, unknownCreateFailureText(createError));
       }
     } finally {
       setBusy(false);
