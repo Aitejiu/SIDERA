@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -102,9 +102,10 @@ async function run(mode: 'normal' | 'ignore-term') {
   const targetSummary = existsSync(summary)
     ? JSON.parse(readFileSync(summary, 'utf8'))
     : null;
-  const state = existsSync(path.join(stateDir, 'owned-mcp-launcher-test.json'))
-    ? JSON.parse(readFileSync(path.join(stateDir, 'owned-mcp-launcher-test.json'), 'utf8'))
-    : null;
+  const stateFile = existsSync(stateDir)
+    ? readdirSync(stateDir).filter((name) => name.endsWith('.json')).map((name) => path.join(stateDir, name))[0]
+    : undefined;
+  const state = stateFile === undefined ? null : JSON.parse(readFileSync(stateFile, 'utf8'));
   return { stdout, stderr, exit, targetSummary, state, root };
 }
 
@@ -125,6 +126,99 @@ describe('production MCP stdio launcher', () => {
     expect(result.state.phase).toBe('target_exit');
     expect(result.state.targetPid).toBe(result.targetSummary.pid);
   });
+
+  it('enters bounded shutdown when the wrapper stdout read end disappears', async () => {
+    const root = temp();
+    const summary = path.join(root, 'target.json');
+    const stateDir = path.join(root, 'state');
+    const descriptorPath = path.join(root, 'descriptor.json');
+    const descriptor = {
+      schema: 'workbench.runtime-mcp-descriptor-v1',
+      command: [process.execPath, target, '--summary', summary, '--mode', 'ignore-term'],
+      cwd: root,
+      baseEnv: ['PATH', 'HOME'],
+      literalEnv: {},
+      secretSlots: {}
+    };
+    const bytes = Buffer.from(`${JSON.stringify(descriptor)}\n`);
+    writeFileSync(descriptorPath, bytes);
+    const child = spawn(
+      process.execPath,
+      [
+        launcher,
+        '--descriptor',
+        descriptorPath,
+        '--digest',
+        createHash('sha256').update(bytes).digest('hex'),
+        '--state-dir',
+        stateDir,
+        '--name',
+        'owned-mcp-stdout-error'
+      ],
+      {
+        env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? '/tmp' },
+        stdio: ['pipe', 'pipe', 'ignore']
+      }
+    );
+    const deadline = Date.now() + 2000;
+    while (!existsSync(summary) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const targetSummary = JSON.parse(readFileSync(summary, 'utf8'));
+    child.stdout.destroy();
+    child.stdin.write('trigger-output\n');
+    const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child.once('exit', (code, signal) => resolve({ code, signal }));
+    });
+    expect(exit.code).toBe(1);
+    expect(alive(targetSummary.pid)).toBe(false);
+  }, 10_000);
+
+  it('accepts a descriptor larger than the old 64KiB limit but within the shared ABI budget', async () => {
+    const root = temp();
+    const summary = path.join(root, 'target.json');
+    const descriptorPath = path.join(root, 'descriptor.json');
+    const literalEnv = {};
+    for (let index = 0; index < 5; index += 1) {
+      literalEnv[`LARGE_${index}`] = 'x'.repeat(16 * 1024);
+    }
+    const descriptor = {
+      schema: 'workbench.runtime-mcp-descriptor-v1',
+      command: [process.execPath, target, '--summary', summary],
+      cwd: root,
+      baseEnv: ['PATH'],
+      literalEnv,
+      secretSlots: {}
+    };
+    const bytes = Buffer.from(`${JSON.stringify(descriptor)}\n`);
+    expect(bytes.length).toBeGreaterThan(64 * 1024);
+    writeFileSync(descriptorPath, bytes);
+    const child = spawn(
+      process.execPath,
+      [
+        launcher,
+        '--descriptor',
+        descriptorPath,
+        '--digest',
+        createHash('sha256').update(bytes).digest('hex'),
+        '--state-dir',
+        path.join(root, 'state'),
+        '--name',
+        'owned-mcp-large'
+      ],
+      { env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? '/tmp' }, stdio: ['pipe', 'pipe', 'ignore'] }
+    );
+    const deadline = Date.now() + 2000;
+    while (!existsSync(summary) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect(existsSync(summary)).toBe(true);
+    child.stdin.end();
+    const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child.once('exit', (code, signal) => resolve({ code, signal }));
+    });
+    expect(exit.code).toBe(0);
+  }, 10_000);
 
   it('escalates to SIGKILL for a target that ignores SIGTERM and stdin EOF', async () => {
     const result = await run('ignore-term');

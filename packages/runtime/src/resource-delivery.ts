@@ -1,8 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   renameSync,
   rmSync,
   writeFileSync
@@ -392,6 +395,36 @@ function frontmatterEdited(content: string, nativeName: string): string {
   return `---\n${frontmatter}\n---${match[3]}${content.slice(match[0].length)}`;
 }
 
+function makeReadOnly(tree: string): void {
+  for (const entry of readdirSync(tree)) {
+    const full = path.join(tree, entry);
+    const stat = lstatSync(full);
+    if (stat.isDirectory()) {
+      makeReadOnly(full);
+      chmodSync(full, 0o500);
+    } else {
+      chmodSync(full, 0o400);
+    }
+  }
+  chmodSync(tree, 0o500);
+}
+
+function verifyReadOnly(tree: string): void {
+  const root = lstatSync(tree);
+  if (!root.isDirectory() || (root.mode & 0o777) !== 0o500) {
+    throw invalid('skill_delivery_permissions');
+  }
+  for (const entry of readdirSync(tree)) {
+    const full = path.join(tree, entry);
+    const stat = lstatSync(full);
+    if (stat.isDirectory()) {
+      verifyReadOnly(full);
+    } else if (!stat.isFile() || (stat.mode & 0o777) !== 0o400) {
+      throw invalid('skill_delivery_permissions');
+    }
+  }
+}
+
 function sha256(bytes: Uint8Array): string {
   return `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 }
@@ -466,6 +499,7 @@ function writeSkillDirectory(
         throw invalid('skill_delivery_corrupt');
       }
     }
+    verifyReadOnly(final);
     return true;
   };
   if (!existing()) {
@@ -478,6 +512,7 @@ function writeSkillDirectory(
         writeFileSync(target, Buffer.from(file.content, file.encoding), { mode: 0o600 });
       }
       writeFileAtomic(metadataPath, Buffer.from(`${JSON.stringify(expected, null, 2)}\n`));
+      makeReadOnly(staging);
       try {
         renameSync(staging, final);
       } catch (error) {
@@ -620,7 +655,7 @@ export function writeResourceDelivery(input: {
         ...(definition.enabled ? {} : { disabled: true })
       };
     } else {
-      const headers: Record<string, string> = {};
+      const headers: Record<string, string> = Object.create(null) as Record<string, string>;
       const secretByName = new Map(secrets.map((item) => [item.key, item]));
       for (const [key, value] of Object.entries(definition.headers ?? {})) {
         if (value.kind === 'literal') headers[key] = value.value;

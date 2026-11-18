@@ -449,6 +449,8 @@ export interface RuntimePreparationResource {
   readonly transport?: 'stdio' | 'http';
   readonly enabled?: boolean;
   readonly status: string;
+  /** True only when the Native inventory actually reported this resource. */
+  readonly observed: boolean;
   readonly verified: boolean;
   readonly observedAt: IsoDateTime;
   readonly reasonCode?: string;

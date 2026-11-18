@@ -191,6 +191,8 @@ function normalizeVersion(value: string): string | undefined {
 
 interface McpLaunchState {
   readonly name?: string;
+  readonly ownerPid?: number;
+  readonly ownerIdentity?: { readonly startTicks?: string; readonly cmdlineHash?: string } | null;
   readonly targetPid?: number;
   readonly wrapperPid?: number;
   readonly targetIdentity?: { readonly startTicks?: string; readonly cmdlineHash?: string } | null;
@@ -231,25 +233,59 @@ function pidAlive(pid: number): boolean {
   }
 }
 
+function identityComplete(
+  expected: { readonly startTicks?: string; readonly cmdlineHash?: string } | null | undefined
+): expected is { readonly startTicks: string; readonly cmdlineHash: string } {
+  return expected !== null && expected !== undefined &&
+    typeof expected.startTicks === 'string' && expected.startTicks.length > 0 &&
+    typeof expected.cmdlineHash === 'string' && expected.cmdlineHash.length > 0;
+}
+
+function sameIdentity(
+  left: { readonly startTicks?: string; readonly cmdlineHash?: string } | null | undefined,
+  right: { readonly startTicks?: string; readonly cmdlineHash?: string } | null | undefined
+): boolean {
+  return identityComplete(left) && identityComplete(right) &&
+    left.startTicks === right.startTicks && left.cmdlineHash === right.cmdlineHash;
+}
+
 function identityMatches(
   pid: number,
   expected: { readonly startTicks?: string; readonly cmdlineHash?: string } | null | undefined
 ): boolean {
-  if (!expected) return true;
+  if (!identityComplete(expected)) return false;
   const actual = processIdentity(pid);
   if (!actual) return false;
-  if (expected.startTicks !== undefined && actual.startTicks !== expected.startTicks) return false;
-  if (expected.cmdlineHash !== undefined && actual.cmdlineHash !== expected.cmdlineHash) return false;
-  return true;
+  return actual.startTicks === expected.startTicks && actual.cmdlineHash === expected.cmdlineHash;
 }
 
-async function waitPidExit(pid: number, milliseconds: number): Promise<boolean> {
+function startIdentityState(
+  pid: number,
+  expected: { readonly startTicks?: string; readonly cmdlineHash?: string } | null | undefined
+): 'match' | 'mismatch' | 'unknown' {
+  if (!identityComplete(expected)) return 'unknown';
+  const actual = processIdentity(pid);
+  if (!actual) return 'unknown';
+  return actual.startTicks === expected.startTicks ? 'match' : 'mismatch';
+}
+
+async function waitOwnedPidExit(
+  pid: number,
+  expected: { readonly startTicks?: string; readonly cmdlineHash?: string } | null | undefined,
+  milliseconds: number
+): Promise<'exited' | 'identity_changed' | 'timeout' | 'unknown'> {
+  if (!identityComplete(expected)) return 'identity_changed';
   const deadline = Date.now() + milliseconds;
   while (Date.now() < deadline) {
-    if (!pidAlive(pid)) return true;
+    if (!pidAlive(pid)) return 'exited';
+    const state = startIdentityState(pid, expected);
+    if (state === 'mismatch') return 'identity_changed';
+    if (state === 'unknown') return 'unknown';
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
-  return !pidAlive(pid);
+  if (!pidAlive(pid)) return 'exited';
+  const state = startIdentityState(pid, expected);
+  return state === 'match' ? 'timeout' : state === 'mismatch' ? 'identity_changed' : 'unknown';
 }
 
 
@@ -263,6 +299,7 @@ interface PendingStart {
 interface PooledProcess {
   readonly managed: ManagedProcess;
   readonly owned: OwnedChild;
+  readonly nativeIdentity?: { readonly startTicks?: string; readonly cmdlineHash?: string };
   holders: number;
   state: 'ready' | 'closing' | 'failed' | 'closed';
 }
@@ -636,7 +673,15 @@ export class OpenCodeProcessManager {
       );
     }
 
-    const pooled: PooledProcess = { managed, owned, holders: 0, state: 'ready' };
+    const pooled: PooledProcess = {
+      managed,
+      owned,
+      ...(processIdentity(managed.pid) === undefined
+        ? {}
+        : { nativeIdentity: processIdentity(managed.pid) }),
+      holders: 0,
+      state: 'ready'
+    };
     this.#starting.delete(owned);
     this.#byProcessId.set(processId, pooled);
     owned.setExitObserver(() => this.#observeUnexpectedExit(pooled));
@@ -838,6 +883,16 @@ export class OpenCodeProcessManager {
       } catch {
         throw new Error('mcp_launch_state_unreadable');
       }
+      if (state.ownerPid !== pooled.managed.pid) continue;
+      if (state.ownerIdentity !== null && state.ownerIdentity !== undefined) {
+        if (
+          !identityComplete(state.ownerIdentity) ||
+          !identityComplete(pooled.nativeIdentity)
+        ) {
+          throw new Error('mcp_owner_identity_unknown');
+        }
+        if (state.ownerIdentity.startTicks !== pooled.nativeIdentity.startTicks) continue;
+      }
       const pids = [
         { pid: state.targetPid, identity: state.targetIdentity, label: 'target' },
         { pid: state.wrapperPid, identity: state.wrapperIdentity, label: 'wrapper' }
@@ -853,21 +908,27 @@ export class OpenCodeProcessManager {
           continue;
         }
         if (!pidAlive(item.pid)) continue;
+        if (!identityComplete(item.identity)) throw new Error(`mcp_${item.label}_identity_unknown`);
+        const actualIdentity = processIdentity(item.pid);
+        if (!actualIdentity) throw new Error(`mcp_${item.label}_identity_unknown`);
         if (!identityMatches(item.pid, item.identity)) continue;
         try {
           process.kill(item.pid, 'SIGTERM');
         } catch {
           if (!pidAlive(item.pid)) continue;
         }
-        if (await waitPidExit(item.pid, this.#terminationGraceMs)) continue;
+        const term = await waitOwnedPidExit(item.pid, item.identity, this.#terminationGraceMs);
+        if (term === 'unknown') throw new Error(`mcp_${item.label}_identity_unknown`);
+        if (term !== 'timeout') continue;
+        if (!identityMatches(item.pid, item.identity)) continue;
         try {
           process.kill(item.pid, 'SIGKILL');
         } catch {
           // The final identity-aware liveness check below decides.
         }
-        if (!(await waitPidExit(item.pid, this.#terminationTimeoutMs))) {
-          throw new Error(`mcp_${item.label}_unreaped`);
-        }
+        const final = await waitOwnedPidExit(item.pid, item.identity, this.#terminationTimeoutMs);
+        if (final === 'unknown') throw new Error(`mcp_${item.label}_identity_unknown`);
+        if (final === 'timeout') throw new Error(`mcp_${item.label}_unreaped`);
       }
     }
   }

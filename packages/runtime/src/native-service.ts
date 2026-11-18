@@ -1,4 +1,4 @@
-import { mkdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -168,6 +168,47 @@ interface MetadataExpectation {
     readonly nativeName: string;
     readonly enabled: boolean;
   }[];
+  readonly mcpConfig?: Readonly<Record<string, unknown>>;
+  readonly mcpSecretEnv?: Readonly<Record<string, string>>;
+}
+
+function mcpConfigMatches(
+  expected: Record<string, unknown>,
+  actual: Record<string, unknown>,
+  secretEnv: Readonly<Record<string, string>> | undefined
+): boolean {
+  if (expected.type !== 'remote') return canonical(expected) === canonical(actual);
+  if (actual.type !== 'remote' || actual.url !== expected.url || actual.oauth !== expected.oauth) {
+    return false;
+  }
+  if ((actual.disabled === true) !== (expected.disabled === true)) return false;
+  const expectedKeys = Object.keys(expected).sort();
+  const actualKeys = Object.keys(actual).sort();
+  if (expectedKeys.length !== actualKeys.length || expectedKeys.some((key, index) => key !== actualKeys[index])) {
+    return false;
+  }
+  const expectedHeaders = isRecord(expected.headers) ? expected.headers : {};
+  const actualHeaders = isRecord(actual.headers) ? actual.headers : {};
+  const headerNames = Object.keys(expectedHeaders).sort();
+  if (headerNames.length !== Object.keys(actualHeaders).length) return false;
+  for (const name of headerNames) {
+    const expectedValue = expectedHeaders[name];
+    const actualValue = actualHeaders[name];
+    if (typeof expectedValue !== 'string' || typeof actualValue !== 'string') return false;
+    const placeholder = /^\{env:([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(expectedValue);
+    if (placeholder) {
+      const slot = placeholder[1]!;
+      if (actualValue !== expectedValue && secretEnv?.[slot] !== actualValue) return false;
+    } else if (actualValue !== expectedValue) {
+      return false;
+    }
+  }
+  return true;
+}
+
+interface ResourceObservation {
+  readonly skillNames: Set<string>;
+  readonly mcpStatuses: Map<string, string>;
 }
 
 interface SessionExpectation {
@@ -593,7 +634,20 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         : { mcp: { servers: delivery.configMcp } }),
       policies
     };
-    writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+    const configBytes = Buffer.from(`${JSON.stringify(config, null, 2)}\n`, 'utf8');
+    if (existsSync(configPath)) {
+      if (!readFileSync(configPath).equals(configBytes)) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The same preparation snapshot has a different live Native config.',
+          'preparation_config_conflict'
+        );
+      }
+    } else {
+      const temporary = `${configPath}.${randomUUID()}.tmp`;
+      writeFileSync(temporary, configBytes, { mode: 0o600 });
+      renameSync(temporary, configPath);
+    }
 
     const lease = await this.#processManager.acquire({
       scopeId: request.scopeId,
@@ -608,8 +662,12 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       await this.#releaseFailedLease(lease);
       throw this.#closedError();
     }
+    let resourceObservation: ResourceObservation = {
+      skillNames: new Set<string>(),
+      mcpStatuses: new Map<string, string>()
+    };
     try {
-      await this.#verifyMetadata(lease.process, {
+      resourceObservation = await this.#verifyMetadata(lease.process, {
         alias,
         canonicalProviderId: model.providerId,
         modelId: model.modelId,
@@ -625,7 +683,9 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         mcp: delivery?.mcpExpectations.map((item) => ({
           nativeName: item.nativeName,
           enabled: item.enabled
-        })) ?? []
+        })) ?? [],
+        ...(delivery?.configMcp === undefined ? {} : { mcpConfig: delivery.configMcp }),
+        ...(delivery?.sourceEnv === undefined ? {} : { mcpSecretEnv: delivery.sourceEnv })
       });
       if (this.#closing || this.#processManager.isClosing()) {
         throw new RuntimeModuleError(
@@ -662,7 +722,8 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
             sourceDigest: item.sourceDigest,
             deliveryDigest: item.deliveryDigest,
             status: 'available',
-            verified: true,
+            observed: resourceObservation.skillNames.has(item.nativeName),
+            verified: resourceObservation.skillNames.has(item.nativeName),
             observedAt
           })),
           ...delivery.mcpExpectations.map((item) => ({
@@ -678,9 +739,19 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
                 ?.pin.digest ?? '',
             transport: item.transport,
             enabled: item.enabled,
-            status: item.enabled ? 'connected' : 'disabled',
-            verified: true,
-            observedAt
+            status: item.enabled
+              ? 'connected'
+              : resourceObservation.mcpStatuses.has(item.nativeName)
+                ? 'disabled'
+                : 'not_reported',
+            observed: resourceObservation.mcpStatuses.has(item.nativeName),
+            verified: item.enabled
+              ? resourceObservation.mcpStatuses.get(item.nativeName) === 'connected'
+              : resourceObservation.mcpStatuses.get(item.nativeName) === 'disabled',
+            observedAt,
+            ...(item.enabled || resourceObservation.mcpStatuses.has(item.nativeName)
+              ? {}
+              : { reasonCode: 'native_inventory_omitted' })
           }))
         ]
       : undefined;
@@ -745,7 +816,10 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     }
   }
 
-  async #verifyMetadata(process: ManagedProcess, expected: MetadataExpectation): Promise<void> {
+  async #verifyMetadata(
+    process: ManagedProcess,
+    expected: MetadataExpectation
+  ): Promise<ResourceObservation> {
     const deadline = Date.now() + this.#metadataTimeoutMs;
     let lastReason = 'preparation_metadata_unconfirmed';
     for (;;) {
@@ -757,8 +831,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         );
       }
       try {
-        await this.#verifyMetadataOnce(process, expected);
-        return;
+        return await this.#verifyMetadataOnce(process, expected);
       } catch (error) {
         if (!(error instanceof MetadataNotReady)) throw error;
         lastReason = error.reasonCode;
@@ -774,7 +847,10 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     }
   }
 
-  async #verifyMetadataOnce(process: ManagedProcess, expected: MetadataExpectation): Promise<void> {
+  async #verifyMetadataOnce(
+    process: ManagedProcess,
+    expected: MetadataExpectation
+  ): Promise<ResourceObservation> {
     const client = this.#client(process);
     const directory = expected.directory;
 
@@ -860,14 +936,19 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     this.#verifyIntegration(integration, expected);
 
     if (expected.skillNames.length > 0 || expected.mcp.length > 0) {
-      await this.#verifyResources(client, expected);
+      return await this.#verifyResources(client, expected);
     }
+    return { skillNames: new Set(), mcpStatuses: new Map() };
   }
 
   async #verifyResources(
     client: OpenCodeHttpClient,
     expected: MetadataExpectation
-  ): Promise<void> {
+  ): Promise<ResourceObservation> {
+    const observation: ResourceObservation = {
+      skillNames: new Set<string>(),
+      mcpStatuses: new Map<string, string>()
+    };
     if (expected.skillNames.length > 0) {
       const skills = await this.#metadataRequest(
         () => client.listSkills(expected.directory),
@@ -876,6 +957,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       for (const name of expected.skillNames) {
         const skill = skills.find((item) => item.name === name);
         if (!skill) throw new MetadataNotReady('preparation_skill_missing');
+        observation.skillNames.add(name);
         const expectedPath = expected.skillPaths[expected.skillNames.indexOf(name)];
         if (expectedPath !== undefined && path.resolve(skill.path) !== path.resolve(expectedPath)) {
           throw new RuntimeModuleError(
@@ -891,6 +973,15 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         () => client.listMcp(expected.directory),
         'preparation_mcp_catalog_unavailable'
       );
+      const expectedNames = new Set(expected.mcp.map((item) => item.nativeName));
+      const foreign = servers.filter((item) => !expectedNames.has(item.name));
+      if (foreign.length > 0) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The Native inventory contains an MCP server outside the selected delivery.',
+          'preparation_mcp_foreign_inventory'
+        );
+      }
       for (const item of expected.mcp) {
         const server = servers.find((candidate) => candidate.name === item.nativeName);
         if (!server) {
@@ -899,6 +990,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         }
         const status =
           typeof server.status.status === 'string' ? server.status.status : 'unknown';
+        observation.mcpStatuses.set(item.nativeName, status);
         if (item.enabled) {
           if (status === 'connected') continue;
           if (status === 'pending') throw new MetadataNotReady('preparation_mcp_pending');
@@ -936,6 +1028,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         throw new MetadataNotReady('preparation_mcp_disabled_unconfirmed');
       }
     }
+    return observation;
   }
 
   async #metadataRequest<T>(request: () => Promise<T>, reasonCode: string): Promise<T> {
@@ -1207,6 +1300,21 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
             'preparation_config_mcp_state_mismatch'
           );
         }
+        const expectedConfig = expected.mcpConfig?.[item.nativeName];
+        if (!isRecord(expectedConfig)) {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            'The selected MCP server has no expected delivery mapping.',
+            'preparation_config_mcp_missing'
+          );
+        }
+        if (!mcpConfigMatches(expectedConfig, server, expected.mcpSecretEnv)) {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            'The effective MCP server mapping does not match the selected delivery.',
+            'preparation_config_mcp_mapping_mismatch'
+          );
+        }
       }
     }
   }
@@ -1344,34 +1452,34 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         resources: []
       };
     }
-    if (!process) {
-      return {
-        preparationId: preparation.preparationId,
-        runtimeId: preparation.runtimeId,
-        scopeId: preparation.scopeId,
-        snapshotHash: preparation.snapshotHash,
+    const unavailable = (reasonCode: string): RuntimePreparationResources => ({
+      preparationId: preparation.preparationId,
+      runtimeId: preparation.runtimeId,
+      scopeId: preparation.scopeId,
+      snapshotHash: preparation.snapshotHash,
+      status: 'unavailable',
+      verified: false,
+      observedAt,
+      resources: snapshot.resources.map((resource) => ({
+        resourceId: resource.resourceId,
+        revision: resource.revision,
+        kind: resource.kind,
+        name: resource.name,
+        nativeName: resource.nativeName,
+        sourceDigest: resource.sourceDigest,
+        ...(resource.deliveryDigest === undefined
+          ? {}
+          : { deliveryDigest: resource.deliveryDigest }),
+        ...(resource.transport === undefined ? {} : { transport: resource.transport }),
+        ...(resource.enabled === undefined ? {} : { enabled: resource.enabled }),
         status: 'unavailable',
+        observed: false,
         verified: false,
         observedAt,
-        resources: snapshot.resources.map((resource) => ({
-          resourceId: resource.resourceId,
-          revision: resource.revision,
-          kind: resource.kind,
-          name: resource.name,
-          nativeName: resource.nativeName,
-          sourceDigest: resource.sourceDigest,
-          ...(resource.deliveryDigest === undefined
-            ? {}
-            : { deliveryDigest: resource.deliveryDigest }),
-          ...(resource.transport === undefined ? {} : { transport: resource.transport }),
-          ...(resource.enabled === undefined ? {} : { enabled: resource.enabled }),
-          status: 'unavailable',
-          verified: false,
-          observedAt,
-          reasonCode: 'preparation_process_unavailable'
-        }))
-      };
-    }
+        reasonCode
+      }))
+    });
+    if (!process) return unavailable('preparation_process_unavailable');
     const client = this.#client(process);
     let skills: readonly { readonly name: string; readonly path: string }[];
     let servers: readonly { readonly name: string; readonly status: Readonly<Record<string, unknown>> }[];
@@ -1400,11 +1508,15 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
           ...(resource.transport === undefined ? {} : { transport: resource.transport }),
           ...(resource.enabled === undefined ? {} : { enabled: resource.enabled }),
           status: 'unverified',
+          observed: false,
           verified: false,
           observedAt,
           reasonCode: 'preparation_resources_unconfirmed'
         }))
       };
+    }
+    if (this.#closing || !this.#processManager.getManaged(preparation.processId)) {
+      return unavailable('preparation_process_unavailable');
     }
     const skillRoot = path.join(
       this.#dataRoot,
@@ -1433,6 +1545,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
             ? {}
             : { deliveryDigest: resource.deliveryDigest }),
           status: verified ? 'available' : skill === undefined ? 'missing' : 'path_mismatch',
+          observed: skill !== undefined,
           verified,
           observedAt,
           ...(verified ? {} : { reasonCode: 'preparation_skill_unconfirmed' })
@@ -1442,15 +1555,16 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       const status =
         server === undefined
           ? resource.enabled === false
-            ? 'disabled'
+            ? 'not_reported'
             : 'missing'
           : typeof server.status.status === 'string'
             ? server.status.status
             : 'unknown';
+      const observed = server !== undefined;
       const verified =
         resource.enabled === true
-          ? server !== undefined && status === 'connected'
-          : status === 'disabled';
+          ? observed && status === 'connected'
+          : observed && status === 'disabled';
       return {
         resourceId: resource.resourceId,
         revision: resource.revision,
@@ -1461,9 +1575,17 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         ...(resource.transport === undefined ? {} : { transport: resource.transport }),
         ...(resource.enabled === undefined ? {} : { enabled: resource.enabled }),
         status,
+        observed,
         verified,
         observedAt,
-        ...(verified ? {} : { reasonCode: 'preparation_mcp_unconfirmed' })
+        ...(verified
+          ? {}
+          : {
+              reasonCode:
+                !observed && resource.enabled === false
+                  ? 'native_inventory_omitted'
+                  : 'preparation_mcp_unconfirmed'
+            })
       };
     });
     const verified = resources.every((resource) => resource.verified);

@@ -19,7 +19,8 @@ const STATE_SCHEMA = 'workbench.runtime-mcp-launch-state-v1';
 const BASE_ENV = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'SHELL'];
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const INTERNAL_TARGET_ENV = /^(?:WORKBENCH_MCP_SECRET_|WORKBENCH_MCP_SLOT_)/;
-const MAX_DESCRIPTOR_BYTES = 64 * 1024;
+// ABI permits 64 target env names of up to 16 KiB each plus descriptor overhead.
+const MAX_DESCRIPTOR_BYTES = 2 * 1024 * 1024;
 const MAX_ENV = 64;
 
 function invalid(reason: string): Error {
@@ -173,7 +174,12 @@ function parseArgs(argv: readonly string[]): {
 }
 
 const args = parseArgs(process.argv.slice(2));
-const stateFile = path.join(args.stateDir, `${args.name}.json`);
+const ownerPid = process.ppid;
+const ownerIdentity = linuxIdentity(ownerPid) ?? null;
+const stateFile = path.join(
+  args.stateDir,
+  `${args.name}.${ownerPid}.${ownerIdentity?.startTicks ?? 'unknown'}.json`
+);
 mkdirSync(args.stateDir, { recursive: true, mode: 0o700 });
 
 let target: ChildProcessByStdio<Writable, Readable, null> | null = null;
@@ -198,6 +204,8 @@ function writeState(extra: Record<string, unknown> = {}) {
     schema: STATE_SCHEMA,
     name: args.name,
     descriptorDigest,
+    ownerPid,
+    ownerIdentity,
     wrapperPid: process.pid,
     targetPid,
     phase: shutdownReason,
@@ -369,6 +377,7 @@ try {
   process.stdin.on('end', () => shutdown('stdin_eof'));
   process.stdin.on('close', () => shutdown('stdin_eof'));
   process.stdin.on('error', () => shutdown('stdin_eof'));
+  process.stdout.on('error', () => shutdown('wrapper_stdout_error'));
   child.stdin.on('error', () => shutdown('target_stdin_error'));
   process.on('SIGTERM', () => shutdown('wrapper_SIGTERM'));
   process.on('SIGINT', () => shutdown('wrapper_SIGINT'));
