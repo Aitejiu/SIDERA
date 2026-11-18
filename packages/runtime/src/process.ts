@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync, readdirSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
 import net from 'node:net';
+import path from 'node:path';
 
 import type { RuntimeProcessRow } from './store.js';
 import type { RuntimeStore } from './store.js';
@@ -187,6 +189,70 @@ function normalizeVersion(value: string): string | undefined {
   return match ? `v${match[1]}` : undefined;
 }
 
+interface McpLaunchState {
+  readonly name?: string;
+  readonly targetPid?: number;
+  readonly wrapperPid?: number;
+  readonly targetIdentity?: { readonly startTicks?: string; readonly cmdlineHash?: string } | null;
+  readonly wrapperIdentity?: { readonly startTicks?: string; readonly cmdlineHash?: string } | null;
+}
+
+function processIdentity(pid: number): { startTicks?: string; cmdlineHash?: string } | undefined {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const end = stat.lastIndexOf(')');
+    if (end < 0) return undefined;
+    const fields = stat.slice(end + 2).trim().split(/\s+/);
+    return {
+      startTicks: fields[19],
+      cmdlineHash: createHash('sha256').update(readFileSync(`/proc/${pid}/cmdline`)).digest('hex')
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const end = stat.lastIndexOf(')');
+    if (end >= 0) {
+      const state = stat.slice(end + 2).trim().split(/\s+/)[0];
+      if (state === 'Z' || state === 'X') return false;
+    }
+    return true;
+  } catch {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function identityMatches(
+  pid: number,
+  expected: { readonly startTicks?: string; readonly cmdlineHash?: string } | null | undefined
+): boolean {
+  if (!expected) return true;
+  const actual = processIdentity(pid);
+  if (!actual) return false;
+  if (expected.startTicks !== undefined && actual.startTicks !== expected.startTicks) return false;
+  if (expected.cmdlineHash !== undefined && actual.cmdlineHash !== expected.cmdlineHash) return false;
+  return true;
+}
+
+async function waitPidExit(pid: number, milliseconds: number): Promise<boolean> {
+  const deadline = Date.now() + milliseconds;
+  while (Date.now() < deadline) {
+    if (!pidAlive(pid)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return !pidAlive(pid);
+}
+
+
 interface PendingStart {
   promise?: Promise<PooledProcess>;
   reservations: number;
@@ -235,6 +301,7 @@ export class OpenCodeProcessManager {
   readonly #pending = new Map<string, PendingStart>();
   readonly #starting = new Set<OwnedChild>();
   readonly #cleanup = new Map<string, Promise<RuntimeProcessExit>>();
+  readonly #descendantCleanups = new Map<string, Promise<void>>();
   #closing = false;
   #resolveClosing: () => void = () => undefined;
   readonly #closingSignal = new Promise<'closing'>((resolve) => {
@@ -356,6 +423,12 @@ export class OpenCodeProcessManager {
       XDG_STATE_HOME: input.stateDir,
       XDG_CACHE_HOME: input.cacheDir,
       OPENCODE_CONFIG_DIR: `${input.configDir}/opencode`,
+      // Proven by the private I0 probe: project config is not a resource source.
+      OPENCODE_CONFIG_PROJECT_DISABLE: '1',
+      // Prevent inherited loader/bootstrap switches from entering the wrapper.
+      NODE_OPTIONS: '',
+      LD_PRELOAD: '',
+      LD_LIBRARY_PATH: '',
       ...(input.secretEnv ?? {})
     };
     let child: RuntimeChildProcess;
@@ -648,6 +721,8 @@ export class OpenCodeProcessManager {
     } catch {
       // The exit fact still prevents reuse; a failed audit write must not crash the host.
     }
+    const cleanup = this.#descendantCleanup(pooled);
+    void cleanup.catch(() => undefined);
   }
 
   #removePooled(pooled: PooledProcess): void {
@@ -697,34 +772,40 @@ export class OpenCodeProcessManager {
     pooled.state = 'closing';
     this.#updateState(processId, 'closing');
 
-    const existing = pooled.owned.exited();
-    if (existing) {
-      pooled.state = 'closed';
-      this.#updateState(processId, 'closed');
-      this.#byProcessId.delete(processId);
-      return existing;
-    }
-
-    try {
-      pooled.owned.child.kill('SIGTERM');
-    } catch {
-      // Still wait for the real exit fact below.
-    }
-    let exit = await this.#exitOrTimeout(pooled, this.#terminationGraceMs);
+    let exit = pooled.owned.exited();
     if (!exit) {
       try {
-        pooled.owned.child.kill('SIGKILL');
+        pooled.owned.child.kill('SIGTERM');
       } catch {
-        // Report unknown below if no exit follows.
+        // Still wait for the real exit fact below.
       }
-      exit = await this.#exitOrTimeout(pooled, this.#terminationTimeoutMs);
+      exit = await this.#exitOrTimeout(pooled, this.#terminationGraceMs);
+      if (!exit) {
+        try {
+          pooled.owned.child.kill('SIGKILL');
+        } catch {
+          // Report unknown below if no exit follows.
+        }
+        exit = await this.#exitOrTimeout(pooled, this.#terminationTimeoutMs);
+      }
+      if (!exit) {
+        pooled.state = 'failed';
+        this.#updateState(processId, 'release_unknown');
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The owned native process did not confirm exit after termination.',
+          'resource_release_unknown'
+        );
+      }
     }
-    if (!exit) {
+    try {
+      await this.#descendantCleanup(pooled);
+    } catch {
       pooled.state = 'failed';
       this.#updateState(processId, 'release_unknown');
       throw new RuntimeModuleError(
         'runtime_unavailable',
-        'The owned native process did not confirm exit after termination.',
+        'An owned MCP descendant did not confirm exit after Native shutdown.',
         'resource_release_unknown'
       );
     }
@@ -732,6 +813,63 @@ export class OpenCodeProcessManager {
     this.#updateState(processId, 'closed');
     this.#byProcessId.delete(processId);
     return exit;
+  }
+
+  #descendantCleanup(pooled: PooledProcess): Promise<void> {
+    const existing = this.#descendantCleanups.get(pooled.managed.processId);
+    if (existing) return existing;
+    const promise = this.#cleanupDescendants(pooled);
+    this.#descendantCleanups.set(pooled.managed.processId, promise);
+    return promise;
+  }
+
+  async #cleanupDescendants(pooled: PooledProcess): Promise<void> {
+    const directory = path.join(pooled.managed.stateDir, 'mcp');
+    let names: string[];
+    try {
+      names = readdirSync(directory).filter((name) => name.endsWith('.json')).sort();
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      let state: McpLaunchState;
+      try {
+        state = JSON.parse(readFileSync(path.join(directory, name), 'utf8')) as McpLaunchState;
+      } catch {
+        throw new Error('mcp_launch_state_unreadable');
+      }
+      const pids = [
+        { pid: state.targetPid, identity: state.targetIdentity, label: 'target' },
+        { pid: state.wrapperPid, identity: state.wrapperIdentity, label: 'wrapper' }
+      ];
+      for (const item of pids) {
+        if (
+          typeof item.pid !== 'number' ||
+          !Number.isInteger(item.pid) ||
+          item.pid < 1 ||
+          item.pid === process.pid ||
+          item.pid === pooled.managed.pid
+        ) {
+          continue;
+        }
+        if (!pidAlive(item.pid)) continue;
+        if (!identityMatches(item.pid, item.identity)) continue;
+        try {
+          process.kill(item.pid, 'SIGTERM');
+        } catch {
+          if (!pidAlive(item.pid)) continue;
+        }
+        if (await waitPidExit(item.pid, this.#terminationGraceMs)) continue;
+        try {
+          process.kill(item.pid, 'SIGKILL');
+        } catch {
+          // The final identity-aware liveness check below decides.
+        }
+        if (!(await waitPidExit(item.pid, this.#terminationTimeoutMs))) {
+          throw new Error(`mcp_${item.label}_unreaped`);
+        }
+      }
+    }
   }
 
   async #exitOrTimeout(
@@ -796,9 +934,13 @@ export class OpenCodeProcessManager {
     const results = await Promise.allSettled(
       [...processIds].map((processId) => this.closeProcess(processId))
     );
+    const descendantResults = await Promise.allSettled([
+      ...this.#descendantCleanups.values()
+    ]);
     const failures = [
       ...startingResults.filter((result) => result.status === 'rejected'),
-      ...results.filter((result) => result.status === 'rejected')
+      ...results.filter((result) => result.status === 'rejected'),
+      ...descendantResults.filter((result) => result.status === 'rejected')
     ];
     if (failures.length > 0) {
       throw new RuntimeModuleError(

@@ -1,0 +1,379 @@
+#!/usr/bin/env node
+/**
+ * Production MCP stdio launcher.
+ *
+ * Source of the runtime logic: docs/private/evidence/w08/stdio-launcher/repair-1
+ * (private proof only). This file is self-contained Node builtins so it can be
+ * compiled to a sibling JS entry and spawned without a bundler.
+ *
+ * It does not parse JSON-RPC, does not proxy MCP, and never prints target env.
+ */
+import { spawn, type ChildProcessByStdio } from 'node:child_process';
+import type { Readable, Writable } from 'node:stream';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+
+const SCHEMA = 'workbench.runtime-mcp-descriptor-v1';
+const STATE_SCHEMA = 'workbench.runtime-mcp-launch-state-v1';
+const BASE_ENV = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'SHELL'];
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const INTERNAL_TARGET_ENV = /^(?:WORKBENCH_MCP_SECRET_|WORKBENCH_MCP_SLOT_)/;
+const MAX_DESCRIPTOR_BYTES = 64 * 1024;
+const MAX_ENV = 64;
+
+function invalid(reason: string): Error {
+  return new Error(`launcher_invalid:${reason}`);
+}
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+function digest(bytes: Uint8Array): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+function safeName(value: unknown): string {
+  if (typeof value !== 'string' || !/^[a-z0-9][a-z0-9-]{0,80}$/.test(value)) {
+    throw invalid('name');
+  }
+  return value;
+}
+function safeCommand(value: unknown): string[] {
+  if (
+    !Array.isArray(value) ||
+    value.length < 1 ||
+    value.length > 128 ||
+    value.some((part) => typeof part !== 'string' || part.length === 0 || part.includes('\u0000'))
+  ) {
+    throw invalid('command');
+  }
+  return [...value];
+}
+function safeEnvName(value: unknown): string {
+  if (typeof value !== 'string' || !ENV_NAME.test(value)) throw invalid('env_name');
+  if (value === 'WORKBENCH_OPENCODE_MODEL_KEY' || INTERNAL_TARGET_ENV.test(value)) {
+    throw invalid('internal_env');
+  }
+  return value;
+}
+function safeLiteral(value: unknown): string {
+  if (typeof value !== 'string' || value.length > 16 * 1024 || value.includes('\u0000')) {
+    throw invalid('literal');
+  }
+  return value;
+}
+function validateDescriptor(value: unknown): {
+  command: string[];
+  cwd: string;
+  baseEnv: string[];
+  literalEnv: Record<string, string>;
+  secretSlots: Record<string, string>;
+} {
+  if (!isRecord(value)) throw invalid('descriptor_shape');
+  const keys = Object.keys(value).sort().join(',');
+  if (keys !== 'baseEnv,command,cwd,literalEnv,schema,secretSlots') throw invalid('descriptor_keys');
+  if (value.schema !== SCHEMA) throw invalid('descriptor_schema');
+  const command = safeCommand(value.command);
+  if (typeof value.cwd !== 'string' || !path.isAbsolute(value.cwd) || value.cwd.includes('\u0000')) {
+    throw invalid('cwd');
+  }
+  if (!Array.isArray(value.baseEnv) || value.baseEnv.length > BASE_ENV.length) {
+    throw invalid('base_env');
+  }
+  const seenBase = new Set();
+  for (const name of value.baseEnv as unknown[]) {
+    if (typeof name !== 'string' || !BASE_ENV.includes(name) || seenBase.has(name)) {
+      throw invalid('base_env');
+    }
+    seenBase.add(name);
+  }
+  if (!isRecord(value.literalEnv) || Object.keys(value.literalEnv).length > MAX_ENV) {
+    throw invalid('literal_env');
+  }
+  const literalEnv = Object.create(null);
+  for (const [name, literal] of Object.entries(value.literalEnv as Record<string, unknown>)) {
+    safeEnvName(name);
+    literalEnv[name] = safeLiteral(literal);
+  }
+  if (!isRecord(value.secretSlots) || Object.keys(value.secretSlots).length > MAX_ENV) {
+    throw invalid('secret_slots');
+  }
+  const secretSlots = Object.create(null);
+  for (const [name, slot] of Object.entries(value.secretSlots as Record<string, unknown>)) {
+    safeEnvName(name);
+    if (typeof slot !== 'string' || !ENV_NAME.test(slot)) throw invalid('secret_slot');
+    if (Object.prototype.hasOwnProperty.call(literalEnv, name)) throw invalid('secret_overlap');
+    secretSlots[name] = slot;
+  }
+  if (Object.keys(literalEnv).length + Object.keys(secretSlots).length > MAX_ENV) {
+    throw invalid('env_limit');
+  }
+  return { command, cwd: value.cwd, baseEnv: [...value.baseEnv], literalEnv, secretSlots };
+}
+
+function targetEnvironment(
+  descriptor: ReturnType<typeof validateDescriptor>,
+  source: NodeJS.ProcessEnv
+): Record<string, string> {
+  const target = Object.create(null);
+  for (const name of descriptor.baseEnv) {
+    if (typeof source[name] === 'string') target[name] = source[name];
+  }
+  for (const [name, value] of Object.entries(descriptor.literalEnv)) target[name] = value;
+  for (const [name, slot] of Object.entries(descriptor.secretSlots)) {
+    const value = source[slot];
+    if (typeof value !== 'string' || value.length === 0) {
+      throw invalid('secret_slot_missing');
+    }
+    target[name] = value;
+  }
+  return target;
+}
+
+function linuxIdentity(pid: number): { startTicks: string; cmdlineHash: string } | undefined {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const end = stat.lastIndexOf(')');
+    if (end < 0) return undefined;
+    const fields = stat.slice(end + 2).trim().split(/\s+/);
+    const startTicks = fields[19];
+    if (startTicks === undefined) return undefined;
+    const cmdlineHash = createHash('sha256').update(readFileSync(`/proc/${pid}/cmdline`)).digest('hex');
+    return { startTicks, cmdlineHash };
+  } catch {
+    return undefined;
+  }
+}
+
+function parseArgs(argv: readonly string[]): {
+  descriptorPath: string;
+  expectedDigest: string;
+  stateDir: string;
+  name: string;
+} {
+  function arg(name: string): string | undefined {
+    const index = argv.indexOf(name);
+    return index >= 0 ? argv[index + 1] : undefined;
+  }
+  const descriptorPath = arg('--descriptor');
+  const expectedDigest = arg('--digest');
+  const stateDir = arg('--state-dir');
+  const name = arg('--name');
+  if (
+    typeof descriptorPath !== 'string' ||
+    !path.isAbsolute(descriptorPath) ||
+    typeof expectedDigest !== 'string' ||
+    !/^[0-9a-f]{64}$/.test(expectedDigest) ||
+    typeof stateDir !== 'string' ||
+    !path.isAbsolute(stateDir) ||
+    typeof name !== 'string'
+  ) {
+    throw invalid('arguments');
+  }
+  return { descriptorPath, expectedDigest, stateDir, name: safeName(name) };
+}
+
+const args = parseArgs(process.argv.slice(2));
+const stateFile = path.join(args.stateDir, `${args.name}.json`);
+mkdirSync(args.stateDir, { recursive: true, mode: 0o700 });
+
+let target: ChildProcessByStdio<Writable, Readable, null> | null = null;
+let targetPid: number | null = null;
+let targetExit: number | null = null;
+let targetSignal: NodeJS.Signals | null = null;
+let targetClosed = false;
+let targetStdoutEnded = false;
+let finished = false;
+let shuttingDown = false;
+let shutdownReason = 'running';
+let eofTimer: NodeJS.Timeout | null = null;
+let termTimer: NodeJS.Timeout | null = null;
+let forceTimer: NodeJS.Timeout | null = null;
+let closeFlushTimer: NodeJS.Timeout | null = null;
+let identity: Record<string, unknown> = {};
+let descriptorDigest = args.expectedDigest;
+
+function writeState(extra: Record<string, unknown> = {}) {
+  if (finished && extra.force !== true) return;
+  const body: Record<string, unknown> = {
+    schema: STATE_SCHEMA,
+    name: args.name,
+    descriptorDigest,
+    wrapperPid: process.pid,
+    targetPid,
+    phase: shutdownReason,
+    targetExit,
+    targetSignal,
+    ...identity,
+    updatedAt: new Date().toISOString(),
+    ...extra
+  };
+  delete body.force;
+  try {
+    const temporary = `${stateFile}.${randomUUID()}.tmp`;
+    writeFileSync(temporary, `${JSON.stringify(body, null, 2)}\n`, { mode: 0o600 });
+    renameSync(temporary, stateFile);
+  } catch {
+    // State is an audit/cleanup fact; never print target data.
+  }
+}
+
+function clearTimers() {
+  if (eofTimer) clearTimeout(eofTimer);
+  if (termTimer) clearTimeout(termTimer);
+  if (forceTimer) clearTimeout(forceTimer);
+  if (closeFlushTimer) clearTimeout(closeFlushTimer);
+  eofTimer = null;
+  termTimer = null;
+  forceTimer = null;
+  closeFlushTimer = null;
+}
+
+function finish(phase: string, code: number | null, signal: NodeJS.Signals | null) {
+  if (finished) return;
+  finished = true;
+  clearTimers();
+  shutdownReason = phase;
+  targetExit = code ?? targetExit;
+  targetSignal = signal ?? targetSignal;
+  writeState({ phase, force: true });
+  process.exit(signal ? 1 : code ?? 1);
+}
+
+function fail(reason: string, exitCode = 78) {
+  if (finished) return;
+  finished = true;
+  clearTimers();
+  shutdownReason = reason;
+  writeState({ phase: reason, error: reason, force: true });
+  process.stderr.write(`mcp launcher error: ${reason}\n`);
+  process.exit(exitCode);
+}
+
+function maybeFinishAfterClose() {
+  if (!targetClosed) return;
+  if (targetStdoutEnded) {
+    if (!closeFlushTimer) {
+      closeFlushTimer = setTimeout(() => {
+        closeFlushTimer = null;
+        if (!finished) {
+          process.stdout.write('', () => finish('target_exit', targetExit, targetSignal));
+        }
+      }, 20);
+    }
+    return;
+  }
+  if (!closeFlushTimer) {
+    closeFlushTimer = setTimeout(() => {
+      closeFlushTimer = null;
+      if (!finished) {
+        process.stdout.write('', () => finish('target_exit', targetExit, targetSignal));
+      }
+    }, 250);
+  }
+}
+
+function forceKill(): void {
+  if (finished || targetClosed || !target) return;
+  try {
+    target.kill('SIGKILL');
+  } catch {
+    // Wait for the actual close fact.
+  }
+  forceTimer = setTimeout(() => {
+    forceTimer = null;
+    if (!finished && !targetClosed) finish('target_unreaped', null, 'SIGKILL');
+  }, 1000);
+}
+
+function escalate(reason: string): void {
+  if (finished || targetClosed || !target) return;
+  shutdownReason = reason;
+  writeState({ phase: reason });
+  try {
+    target.stdin?.end();
+  } catch {
+    // ignore
+  }
+  try {
+    target.kill('SIGTERM');
+  } catch {
+    // Wait for the actual close fact.
+  }
+  termTimer = setTimeout(() => {
+    termTimer = null;
+    forceKill();
+  }, 2000);
+}
+
+function shutdown(reason: string): void {
+  if (finished || targetClosed || shuttingDown) return;
+  shuttingDown = true;
+  shutdownReason = reason;
+  writeState({ phase: reason });
+  try {
+    target?.stdin?.end();
+  } catch {
+    // ignore
+  }
+  if (reason === 'stdin_eof' || reason === 'target_stdin_error') {
+    eofTimer = setTimeout(() => {
+      eofTimer = null;
+      if (!finished && !targetClosed) escalate(reason);
+    }, 250);
+  } else {
+    escalate(reason);
+  }
+}
+
+try {
+  const bytes = readFileSync(args.descriptorPath);
+  if (bytes.length > MAX_DESCRIPTOR_BYTES) throw invalid('descriptor_too_large');
+  if (digest(bytes) !== args.expectedDigest) throw invalid('descriptor_digest_mismatch');
+  descriptorDigest = args.expectedDigest;
+  const descriptor = validateDescriptor(JSON.parse(bytes.toString('utf8')));
+  const env = targetEnvironment(descriptor, process.env);
+  identity = {
+    wrapperIdentity: linuxIdentity(process.pid) ?? null
+  };
+  writeState({ phase: 'starting' });
+  const child = spawn(descriptor.command[0]!, descriptor.command.slice(1), {
+    cwd: descriptor.cwd,
+    env,
+    stdio: ['pipe', 'pipe', 'ignore']
+  });
+  target = child;
+  targetPid = child.pid ?? null;
+  if (child.pid !== undefined) {
+    const targetIdentity = linuxIdentity(child.pid);
+    if (targetIdentity) identity.targetIdentity = targetIdentity;
+  }
+  writeState({ phase: 'running' });
+  child.once('error', () => finish('target_spawn_error', 127, null));
+  child.once('close', (code, signal) => {
+    targetClosed = true;
+    targetExit = code ?? null;
+    targetSignal = signal ?? null;
+    writeState({ phase: signal ? 'target_signal' : 'target_exit' });
+    maybeFinishAfterClose();
+  });
+  child.stdout.once('end', () => {
+    targetStdoutEnded = true;
+    maybeFinishAfterClose();
+  });
+  child.stdout.once('error', () => {
+    targetStdoutEnded = true;
+    maybeFinishAfterClose();
+  });
+  process.stdin.pipe(child.stdin);
+  child.stdout.pipe(process.stdout, { end: false });
+  process.stdin.on('end', () => shutdown('stdin_eof'));
+  process.stdin.on('close', () => shutdown('stdin_eof'));
+  process.stdin.on('error', () => shutdown('stdin_eof'));
+  child.stdin.on('error', () => shutdown('target_stdin_error'));
+  process.on('SIGTERM', () => shutdown('wrapper_SIGTERM'));
+  process.on('SIGINT', () => shutdown('wrapper_SIGINT'));
+} catch (error) {
+  fail(error instanceof Error && error.message.startsWith('launcher_invalid:')
+    ? error.message.slice('launcher_invalid:'.length)
+    : 'descriptor_error');
+}

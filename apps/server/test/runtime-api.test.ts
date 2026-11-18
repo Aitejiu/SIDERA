@@ -5,6 +5,8 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
+import { createWorkbenchModules } from '../src/composition.js';
+import { RuntimeModuleError } from '@workbench/runtime';
 
 const temporaryDirectories: string[] = [];
 const openApps: WorkbenchApp[] = [];
@@ -48,6 +50,77 @@ afterEach(async () => {
 });
 
 describe('W04A runtime installation API', () => {
+  it('exposes preparation resource status through a thin authorized GET', async () => {
+    const base = createWorkbenchModules();
+    const preparationId = '11111111-1111-4111-8111-111111111111';
+    const modules = {
+      ...base,
+      runtime: {
+        ...base.runtime,
+        nativeSessions: {
+          ...base.runtime.nativeSessions,
+          async getPreparationResources(id: string) {
+            return {
+              preparationId: id,
+              runtimeId: '22222222-2222-4222-8222-222222222222',
+              scopeId: '33333333-3333-4333-8333-333333333333',
+              snapshotHash: 'snapshot',
+              status: 'ready' as const,
+              verified: true,
+              observedAt: '2026-11-18T00:00:00.000Z',
+              resources: []
+            };
+          }
+        }
+      }
+    };
+    const workbench = await createWorkbenchApp({
+      dataDir: temporaryDirectory(),
+      modules
+    });
+    openApps.push(workbench);
+    const response = await inject(
+      workbench,
+      'GET',
+      `/api/preparations/${preparationId}/resources`
+    );
+    expect(response.statusCode).toBe(200);
+    expect(response.json().data).toMatchObject({
+      preparationId,
+      status: 'ready',
+      resources: []
+    });
+
+    const missingModules = {
+      ...base,
+      runtime: {
+        ...base.runtime,
+        nativeSessions: {
+          ...base.runtime.nativeSessions,
+          async getPreparationResources(): Promise<never> {
+            throw new RuntimeModuleError(
+              'runtime_not_found',
+              'The preparation was not found.',
+              'preparation_not_found'
+            );
+          }
+        }
+      }
+    };
+    const missing = await createWorkbenchApp({
+      dataDir: temporaryDirectory(),
+      modules: missingModules
+    });
+    openApps.push(missing);
+    const notFound = await inject(
+      missing,
+      'GET',
+      '/api/preparations/44444444-4444-4444-8444-444444444444/resources'
+    );
+    expect(notFound.statusCode).toBe(404);
+  });
+
+
   it('registers and lists an explicit local installation without spawning a server', async () => {
     const workbench = await app();
     const register = await inject(workbench, 'POST', '/api/runtimes', {

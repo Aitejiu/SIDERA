@@ -20,6 +20,8 @@ import {
   type RuntimeNativeSessionService,
   type RuntimePreparation,
   type RuntimePreparationRequest,
+  type RuntimePreparationResources,
+  type RuntimeResourceReader,
   type RuntimeSecretReader,
   type RuntimeSessionPermissionPolicy,
   type RuntimeSessionPermissionReceipt,
@@ -98,6 +100,7 @@ export interface RuntimeModuleOptions {
   readonly database?: RuntimeDatabase;
   readonly dataRoot?: string;
   readonly secretReader?: RuntimeSecretReader;
+  readonly resourceReader?: RuntimeResourceReader;
   readonly authorizer?: RuntimeAuthorizer;
   readonly processSpawner?: RuntimeProcessSpawner;
   readonly probeVersion?: (executablePath: string) => Promise<string>;
@@ -259,6 +262,10 @@ class UnavailableNativeSessionService implements RuntimeNativeSessionService {
     throw this.#unavailable();
   }
 
+  async getPreparationResources(): Promise<RuntimePreparationResources> {
+    throw this.#unavailable();
+  }
+
   async dispose(): Promise<void> {
     // A module without configured Native resources owns nothing to release.
   }
@@ -299,6 +306,9 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
       store,
       dataRoot: options.dataRoot,
       secretReader: options.secretReader,
+      ...(options.resourceReader === undefined
+        ? {}
+        : { resourceReader: options.resourceReader }),
       authorizer: options.authorizer,
       ...(options.processSpawner === undefined ? {} : { processSpawner: options.processSpawner }),
       ...(options.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl }),

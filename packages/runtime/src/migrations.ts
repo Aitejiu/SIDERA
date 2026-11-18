@@ -3,7 +3,7 @@ export interface ModuleMigration {
   readonly statements: readonly string[];
 }
 
-export const RUNTIME_SCHEMA_VERSION = 8;
+export const RUNTIME_SCHEMA_VERSION = 9;
 
 export const runtimeMigrations: readonly ModuleMigration[] = [
   {
@@ -256,6 +256,12 @@ export const runtimeMigrations: readonly ModuleMigration[] = [
     statements: [
       `ALTER TABLE runtime_executions ADD COLUMN started_durable_aggregate_id TEXT;`,
       `ALTER TABLE runtime_executions ADD COLUMN started_durable_seq INTEGER;`
+    ]
+  },
+  {
+    id: '0009-runtime-preparation-resources',
+    statements: [
+      `ALTER TABLE runtime_preparations ADD COLUMN resource_snapshot_json TEXT;`
     ]
   }
 ];

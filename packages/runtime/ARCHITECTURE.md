@@ -28,13 +28,17 @@ W01 默认 gateway 明确返回 `runtime_unavailable` / `not_implemented`，不�
 - 禁止依赖：catalog、chat、server、web。
 - 公共导入不得读取秘密、启动原生进程或访问数据库。headless 宿主测试覆盖导入和组合。
 
-## W08 A1 共享资源 ABI
+## W08 A1/A2 共享资源 ABI 与原生交付
 
 - `SkillPin`/`McpPin` 新增 `resourceId`、`revision`、`digest`；MCP pin 另带非秘密 `credentialIds`/`enabled`。旧 `path`/`packageHash`/`configurationHash` 只作兼容，不作为新可信身份。
 - Skill ABI 固定 `workbench-skill-v1`、根 `SKILL.md`、128 files/256KiB/2MiB/路径与 frontmatter 限额；支持 utf8 与严格 base64 辅助资产，manifest 按规范路径排序并由实际 bytes 计算 sha256/packageHash。
 - MCP ABI 固定 `workbench-mcp-v1` 严格 stdio/http union；literal/secret refs 显式，拒绝未知字段和 Runtime source/模型环境名（`WORKBENCH_MCP_SECRET_*`、`WORKBENCH_MCP_SLOT_*`、`WORKBENCH_OPENCODE_MODEL_KEY`）。stdio `command[0]` 可为 PATH 名或显式路径（`shell=false`）；target 可显式声明自己的 PATH/HOME/XDG/NODE_OPTIONS/LD_PRELOAD 等 literal/secret，只进入 descriptor→target env，不继承未声明父变量。stdio literal 原样传递（含 `{env:...}`）；只有 HTTP URL/header 等由 Native 解释的 literal 继续拒绝插值。digest 由服务器对定义计算。
-- `RuntimeResourceReader` 接收 runtimeId/scopeId/roleRevision 与精确 pins；Catalog composition 可注入闭包 adapter。Runtime 不 import Catalog 表或文件布局。
-- 本次不改 `native-service`/`process`/adapter/execution/store/migrations；真实 Native 资源交付在 A2 固定。已实际观察的 stdio launcher 候选见 `docs/private/evidence/w08/stdio-launcher/`，不属于本生产入口。
+- `RuntimeResourceReader` 接收 runtimeId/scopeId/roleRevision 与精确 pins；Catalog composition 注入闭包 adapter，Runtime 不 import Catalog 表或文件布局。
+- A2 的 prepare 在资源 pin 非空时先一次 authorize（captured roleRevision/refs），再经 reader 精确读取并按同一 ABI 重算 digest；模型/MCP secret 只为实际启用且选中的项读取，actual version 进入 snapshot。非空 snapshot 还含 workspaceDirectory、delivery ABI、refs/digests；空资源保持旧 identity，无 reader 也可 prepare。
+- owned delivery 目录写完整 Skill 副本（仅改交付 `SKILL.md` 的 name）和 MCP descriptor/config；Skill/MCP alias 由 scope/resource/revision 稳定派生，policy 为 deny* + 精确 owned allow。disabled MCP 保留 `disabled:true`、零 secret、零 allow。
+- stdio MCP 由生产 `mcp-stdio-launcher`（仅 Node builtins、编译到相邻 JS）执行透明 stdio、尾帧排空和实际 close 驱动的 EOF/signal 有界收尾；target env 只由六项 base + 显式 literal + 自身 secret 构造。`process.ts` 的 wrapper env 固定 `OPENCODE_CONFIG_PROJECT_DISABLE=1` 并空覆盖 NODE_OPTIONS/LD_PRELOAD/LD_LIBRARY_PATH。
+- 进程 manager 复用同一 lease/close 责任，读取 snapshot 内 launcher state 记录并对身份仍匹配的 owned target/wrapper 做有限收尾；Native 退出不等于 target 退出，无法确认时明确 `resource_release_unknown`。
+- `RuntimePreparation.resources` 与 `nativeSessions.getPreparationResources` 只结合持久非秘密 snapshot 和当前 managed process 的 Native metadata；不 reader/vault/spawn/reconnect。migration `0009` 只加 nullable `resource_snapshot_json`；旧 preparation 为空/不可用，不伪造 connected。
 
 ## 与 SIDERA 合同的语义映射
 

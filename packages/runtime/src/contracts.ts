@@ -332,7 +332,8 @@ export type RuntimeAuthorizedAction =
   | 'execution.recover'
   | 'session.permissions.get'
   | 'session.permissions.update'
-  | 'model.inspect';
+  | 'model.inspect'
+  | 'preparation.resources.get';
 
 export interface RuntimeAuthorizeContext {
   readonly actor: 'local-owner';
@@ -342,6 +343,14 @@ export interface RuntimeAuthorizeContext {
   /** Present when reconciling an incomplete move: the recorded source and target. */
   readonly targetDirectory?: string;
   readonly preparationId?: Uuid;
+  readonly roleRevision?: number;
+  /** Exact captured resource references for prepare/get-resources authorization. */
+  readonly resourceRefs?: readonly {
+    readonly resourceId: Uuid;
+    readonly revision: number;
+    readonly digest: string;
+    readonly kind: 'skill' | 'mcp';
+  }[];
   readonly nativeSessionId?: string;
   readonly nativeSessionRef?: NativeSessionRef;
   readonly operationId?: Uuid;
@@ -425,6 +434,64 @@ export interface RuntimePreparation {
   readonly agentId: string;
   readonly workspaceDirectory: string;
   readonly status: 'ready';
+  /** Non-secret summary; omitted for a legacy empty-resource preparation. */
+  readonly resources?: readonly RuntimePreparationResource[];
+}
+
+export interface RuntimePreparationResource {
+  readonly resourceId: Uuid;
+  readonly revision: number;
+  readonly kind: 'skill' | 'mcp';
+  readonly name: string;
+  readonly nativeName: string;
+  readonly sourceDigest: string;
+  readonly deliveryDigest?: string;
+  readonly transport?: 'stdio' | 'http';
+  readonly enabled?: boolean;
+  readonly status: string;
+  readonly verified: boolean;
+  readonly observedAt: IsoDateTime;
+  readonly reasonCode?: string;
+}
+
+export interface RuntimePreparationResources {
+  readonly preparationId: Uuid;
+  readonly runtimeId: Uuid;
+  readonly scopeId: Uuid;
+  readonly snapshotHash: string;
+  readonly status: 'ready' | 'unverified' | 'unavailable';
+  readonly verified: boolean;
+  readonly observedAt: IsoDateTime;
+  readonly resources: readonly RuntimePreparationResource[];
+}
+
+/** Non-secret persisted delivery facts; live connection state is never stored. */
+export interface RuntimePreparationResourceSnapshot {
+  readonly schema: 'workbench.runtime-preparation-resources-v1';
+  readonly deliveryVersion: string;
+  readonly workspaceDirectory?: string;
+  readonly modelCredential: {
+    readonly credentialId: Uuid;
+    readonly version: number;
+  };
+  readonly mcpCredentials: readonly {
+    readonly resourceId: Uuid;
+    readonly revision: number;
+    readonly credentialId: Uuid;
+    readonly version: number;
+    readonly field: string;
+  }[];
+  readonly resources: readonly {
+    readonly resourceId: Uuid;
+    readonly revision: number;
+    readonly kind: 'skill' | 'mcp';
+    readonly name: string;
+    readonly nativeName: string;
+    readonly sourceDigest: string;
+    readonly deliveryDigest?: string;
+    readonly transport?: 'stdio' | 'http';
+    readonly enabled?: boolean;
+  }[];
 }
 
 export interface RuntimeNativeSession {
@@ -457,5 +524,6 @@ export interface RuntimeNativeSessionService {
     reference: string | NativeSessionRef,
     request: RuntimeSessionPermissionUpdate
   ): Promise<RuntimeSessionPermissionReceipt>;
+  getPreparationResources(preparationId: Uuid): Promise<RuntimePreparationResources>;
   dispose(): Promise<void>;
 }

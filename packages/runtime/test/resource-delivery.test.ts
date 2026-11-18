@@ -1,0 +1,640 @@
+import { randomUUID } from 'node:crypto';
+import { readFileSync, rmSync } from 'node:fs';
+import path from 'node:path';
+
+import Database from 'better-sqlite3';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import {
+  LocalOwnerRuntimeAuthorizer,
+  createRuntimeModule,
+  runtimeMigrations,
+  validateMcpDefinition,
+  validateSkillPackage,
+  type RuntimeAuthorizer,
+  type RuntimeDatabase,
+  type RuntimePreparationRequest,
+  type RuntimeResourceReader,
+  type RuntimeSecretReader
+} from '../src/index.js';
+import {
+  FakeSpawner,
+  SCOPE_ID,
+  createFakeNativeServer,
+  findConfigEntries,
+  temporaryDirectory
+} from './native-fixtures.js';
+
+const MODEL_CREDENTIAL_ID = '22222222-2222-4222-8222-222222222222';
+const MCP_SKILL_ID = '33333333-3333-4333-8333-333333333333';
+const MCP_ENABLED_ID = '44444444-4444-4444-8444-444444444444';
+const MCP_DISABLED_ID = '55555555-5555-4555-8555-555555555555';
+const MCP_SECRET_ID = '66666666-6666-4666-8666-666666666666';
+
+const temporaryDirectories: string[] = [];
+afterEach(() => {
+  for (const directory of temporaryDirectories.splice(0)) {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+function database(): Database.Database {
+  const db = new Database(':memory:');
+  for (const migration of runtimeMigrations) {
+    for (const statement of migration.statements) db.exec(statement);
+  }
+  return db;
+}
+
+function skillPackage(name: string) {
+  const value = validateSkillPackage({
+    format: 'workbench-skill-v1',
+    files: [
+      {
+        path: 'SKILL.md',
+        encoding: 'utf8',
+        content: `---\nname: ${name}\ndescription: Synthetic ${name}.\n---\nBody for ${name}.\n`
+      },
+      { path: 'references/guide.md', encoding: 'utf8', content: 'Guide bytes.\n' },
+      { path: 'assets/raw.bin', encoding: 'base64', content: Buffer.from([0, 1, 2, 255]).toString('base64') }
+    ]
+  });
+  return {
+    value,
+    read: {
+      manifest: value.manifest,
+      files: value.files.map((file) => ({
+        path: file.path,
+        encoding: file.encoding,
+        content: file.content
+      }))
+    }
+  };
+}
+
+function mcpDefinition(name: string, enabled: boolean) {
+  const value = validateMcpDefinition({
+    format: 'workbench-mcp-v1',
+    transport: 'stdio',
+    enabled,
+    command: ['node', '-e', 'process.stdin.resume()'],
+    cwd: '/tmp',
+    environment: {
+      MCP_LITERAL: { kind: 'literal', value: '{env:SHOULD_NOT_EXPAND}' },
+      MCP_TOKEN: { kind: 'secret', credentialId: MCP_SECRET_ID }
+    }
+  });
+  return { name, value };
+}
+
+function settings(input: {
+  readonly skill: ReturnType<typeof skillPackage>;
+  readonly mcpEnabled: ReturnType<typeof mcpDefinition>;
+  readonly mcpDisabled: ReturnType<typeof mcpDefinition>;
+}) {
+  return {
+    roleRevision: 3,
+    scopeId: SCOPE_ID,
+    model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash', variant: 'max' },
+    instructions: ['Synthetic resource test.'],
+    skills: [
+      {
+        name: 'selected-skill',
+        resourceId: MCP_SKILL_ID,
+        revision: 1,
+        digest: input.skill.value.manifest.packageHash
+      }
+    ],
+    mcp: [
+      {
+        name: 'selected-mcp',
+        transport: 'stdio' as const,
+        resourceId: MCP_ENABLED_ID,
+        revision: 1,
+        digest: input.mcpEnabled.value.digest,
+        credentialIds: [MCP_SECRET_ID],
+        enabled: true
+      },
+      {
+        name: 'selected-disabled',
+        transport: 'stdio' as const,
+        resourceId: MCP_DISABLED_ID,
+        revision: 1,
+        digest: input.mcpDisabled.value.digest,
+        credentialIds: [MCP_SECRET_ID],
+        enabled: false
+      }
+    ],
+    credentialIds: [MODEL_CREDENTIAL_ID]
+  };
+}
+
+function harness(input: {
+  readonly reader?: RuntimeResourceReader;
+  readonly secretReader?: RuntimeSecretReader;
+  readonly hooks?: Parameters<typeof createFakeNativeServer>[2];
+  readonly authorizer?: RuntimeAuthorizer;
+} = {}) {
+  const root = temporaryDirectory('workbench-w08-a2-');
+  temporaryDirectories.push(root);
+  const db = database();
+  const spawner = new FakeSpawner();
+  const server = createFakeNativeServer(root, spawner, input.hooks);
+  const runtime = createRuntimeModule({
+    database: db as unknown as RuntimeDatabase,
+    dataRoot: root,
+    probeVersion: async () => 'v2.2.7',
+    secretReader:
+      input.secretReader ??
+      ({
+        async read(_context, credentialId) {
+          return { credentialId, version: 7, value: `secret-${credentialId}` };
+        }
+      } satisfies RuntimeSecretReader),
+    ...(input.reader === undefined ? {} : { resourceReader: input.reader }),
+    authorizer: input.authorizer ?? new LocalOwnerRuntimeAuthorizer(),
+    processSpawner: spawner,
+    findFreePort: async () => spawner.nextPort(),
+    fetchImpl: server.fetchImpl,
+    idFactory: () => randomUUID()
+  });
+  return { root, db, spawner, server, runtime };
+}
+
+async function registered(run: ReturnType<typeof harness>): Promise<string> {
+  const installation = await run.runtime.installations.register({
+    executablePath: '/tmp/opencode-w08-a2'
+  });
+  return installation.runtimeId;
+}
+
+describe('W08 A2 resource delivery', () => {
+  it('denies before reader, vault, files or spawn', async () => {
+    const skill = skillPackage('selected-skill');
+    const enabled = mcpDefinition('selected-mcp', true);
+    const disabled = mcpDefinition('selected-disabled', false);
+    let readerCalls = 0;
+    let secretCalls = 0;
+    const reader: RuntimeResourceReader = {
+      async read() {
+        readerCalls += 1;
+        throw new Error('reader should not run');
+      }
+    };
+    const run = harness({
+      reader,
+      authorizer: {
+        authorize() {
+          throw new Error('denied');
+        }
+      },
+      secretReader: {
+        async read(_context, credentialId) {
+          secretCalls += 1;
+          return { credentialId, version: 1, value: 'secret' };
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    await expect(
+      run.runtime.nativeSessions.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: run.root,
+        settings: settings({ skill, mcpEnabled: enabled, mcpDisabled: disabled })
+      })
+    ).rejects.toThrow('denied');
+    expect(readerCalls).toBe(0);
+    expect(secretCalls).toBe(0);
+    expect(run.spawner.count).toBe(0);
+  });
+
+  it('requires an injected reader with exact pins before secret or spawn', async () => {
+    const skill = skillPackage('selected-skill');
+    const enabled = mcpDefinition('selected-mcp', true);
+    const disabled = mcpDefinition('selected-disabled', false);
+    const calls: string[] = [];
+    const run = harness({
+      secretReader: {
+        async read(_context, credentialId) {
+          calls.push(`secret:${credentialId}`);
+          return { credentialId, version: 7, value: 'secret' };
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const request: RuntimePreparationRequest = {
+      runtimeId,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: run.root,
+      settings: settings({ skill, mcpEnabled: enabled, mcpDisabled: disabled })
+    };
+    await expect(run.runtime.nativeSessions.prepare(request)).rejects.toMatchObject({
+      reasonCode: 'resource_reader_unavailable'
+    });
+    expect(run.spawner.count).toBe(0);
+    expect(calls).toEqual([]);
+  });
+
+  it('reads only enabled MCP secrets, delivers owned aliases, and keeps disabled zero-read', async () => {
+    const skill = skillPackage('selected-skill');
+    const enabled = mcpDefinition('selected-mcp', true);
+    const disabled = mcpDefinition('selected-disabled', false);
+    const secretCalls: { purpose: string; resourceId?: string; credentialId: string }[] = [];
+    const readerCalls: unknown[] = [];
+    const selection = settings({ skill, mcpEnabled: enabled, mcpDisabled: disabled });
+    const reader: RuntimeResourceReader = {
+      async read(context, pins) {
+        readerCalls.push({ context, pins });
+        return {
+          skills: pins.skills.map((pin) => ({ pin, package: skill.read })),
+          mcp: pins.mcp.map((pin) => ({
+            pin,
+            definition:
+              pin.resourceId === MCP_ENABLED_ID ? enabled.value : disabled.value
+          }))
+        };
+      }
+    };
+    const run = harness({
+      reader,
+      secretReader: {
+        async read(context, credentialId) {
+          secretCalls.push({
+            purpose: context.purpose,
+            ...(context.resourceRef === undefined
+              ? {}
+              : { resourceId: context.resourceRef.resourceId }),
+            credentialId
+          });
+          return {
+            credentialId,
+            version: context.purpose === 'mcp' ? 11 : 7,
+            value: `secret-${context.purpose}-${credentialId}`
+          };
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const preparation = await run.runtime.nativeSessions.prepare({
+      runtimeId,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: run.root,
+      settings: selection
+    });
+    expect(preparation.resources?.map((item) => item.kind)).toEqual(['skill', 'mcp', 'mcp']);
+    expect(preparation.resources?.find((item) => item.kind === 'skill')?.deliveryDigest).toMatch(
+      /^sha256:/
+    );
+    expect(readerCalls).toHaveLength(1);
+    expect(secretCalls).toEqual([
+      { purpose: 'model-provider', credentialId: MODEL_CREDENTIAL_ID },
+      { purpose: 'mcp', resourceId: MCP_ENABLED_ID, credentialId: MCP_SECRET_ID }
+    ]);
+    expect(run.spawner.count).toBe(1);
+    const config = findConfigEntries(run.root).find((entry) =>
+      entry.path.includes('/runtime/')
+    )?.config;
+    expect(config).toBeDefined();
+    const enabledName = preparation.resources?.find((item) => item.enabled === true)?.nativeName;
+    const disabledName = preparation.resources?.find((item) => item.enabled === false)?.nativeName;
+    expect(enabledName).toMatch(/^owned-mcp-/);
+    expect(disabledName).toMatch(/^owned-mcp-/);
+    const servers = Object.keys(config.mcp.servers).sort();
+    expect(servers).toEqual([enabledName, disabledName].sort());
+    expect(config.mcp.servers[enabledName!].disabled).toBeUndefined();
+    expect(config.mcp.servers[disabledName!].disabled).toBe(true);
+    expect(config.policies).toContainEqual({
+      action: 'mcp.use',
+      resource: enabledName,
+      effect: 'allow'
+    });
+    expect(config.policies).not.toContainEqual({
+      action: 'mcp.use',
+      resource: disabledName,
+      effect: 'allow'
+    });
+    expect(JSON.stringify(config)).not.toContain('secret-mcp-');
+    const secretEnv = run.spawner.envs[0]!;
+    const slots = Object.keys(secretEnv).filter((name) => name.startsWith('WORKBENCH_MCP_SLOT_'));
+    expect(slots).toHaveLength(1);
+    expect(secretEnv[slots[0]!]).toBe(`secret-mcp-${MCP_SECRET_ID}`);
+    const descriptorPath = config.mcp.servers[enabledName!].command[3] as string;
+    const descriptor = JSON.parse(readFileSync(descriptorPath, 'utf8'));
+    expect(descriptor.literalEnv.MCP_LITERAL).toBe('{env:SHOULD_NOT_EXPAND}');
+    expect(descriptor.secretSlots.MCP_TOKEN).toBe(slots[0]);
+    expect(descriptor.secretSlots.MCP_TOKEN).not.toBe('secret-mcp-' + MCP_SECRET_ID);
+    const skillRoot = config.skills[0] as string;
+    const delivered = readFileSync(
+      path.join(skillRoot, preparation.resources![0]!.nativeName, 'SKILL.md'),
+      'utf8'
+    );
+    expect(delivered).toContain(`name: ${preparation.resources![0]!.nativeName}`);
+    expect(delivered).toContain('Body for selected-skill.');
+    const deliveredBinary = readFileSync(
+      path.join(skillRoot, preparation.resources![0]!.nativeName, 'assets/raw.bin')
+    );
+    expect([...deliveredBinary]).toEqual([0, 1, 2, 255]);
+    const live = await run.runtime.nativeSessions.getPreparationResources(
+      preparation.preparationId
+    );
+    expect(live.status).toBe('ready');
+    expect(live.verified).toBe(true);
+    expect(live.resources.find((item) => item.enabled === false)?.status).toBe('disabled');
+  });
+
+  it('rejects a reader result that does not match the requested exact revision', async () => {
+    const skill = skillPackage('selected-skill');
+    const enabled = mcpDefinition('selected-mcp', true);
+    const disabled = mcpDefinition('selected-disabled', false);
+    const reader: RuntimeResourceReader = {
+      async read(_context, pins) {
+        return {
+          skills: pins.skills.map((pin) => ({ pin, package: skill.read })),
+          mcp: pins.mcp.map((pin) => ({
+            pin: { ...pin, revision: pin.revision! + 1 },
+            definition: pin.resourceId === MCP_ENABLED_ID ? enabled.value : disabled.value
+          }))
+        };
+      }
+    };
+    const run = harness({ reader });
+    const runtimeId = await registered(run);
+    await expect(
+      run.runtime.nativeSessions.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: run.root,
+        settings: settings({ skill, mcpEnabled: enabled, mcpDisabled: disabled })
+      })
+    ).rejects.toMatchObject({ reasonCode: 'resource_read_failed' });
+    expect(run.spawner.count).toBe(0);
+  });
+
+  it('rejects a wrong digest, wrong revision, legacy path-only pin and scope mismatch', async () => {
+    const skill = skillPackage('selected-skill');
+    const enabled = mcpDefinition('selected-mcp', true);
+    const disabled = mcpDefinition('selected-disabled', false);
+    const reader: RuntimeResourceReader = {
+      async read(_context, pins) {
+        return {
+          skills: pins.skills.map((pin) => ({ pin, package: skill.read })),
+          mcp: pins.mcp.map((pin) => ({
+            pin,
+            definition: pin.resourceId === MCP_ENABLED_ID ? enabled.value : disabled.value
+          }))
+        };
+      }
+    };
+    const run = harness({ reader });
+    const runtimeId = await registered(run);
+    const base = settings({ skill, mcpEnabled: enabled, mcpDisabled: disabled });
+    const request = (next: unknown): RuntimePreparationRequest => ({
+      runtimeId,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: run.root,
+      settings: next as RuntimePreparationRequest['settings']
+    });
+    const digest = request({
+      ...base,
+      skills: [{ ...base.skills[0], digest: `sha256:${'0'.repeat(64)}` }]
+    });
+    await expect(run.runtime.nativeSessions.prepare(digest)).rejects.toMatchObject({
+      reasonCode: 'resource_read_failed'
+    });
+    const legacy = request({
+      ...base,
+      skills: [{ name: 'legacy', path: '/tmp/legacy-skill' }]
+    });
+    await expect(run.runtime.nativeSessions.prepare(legacy)).rejects.toMatchObject({
+      reasonCode: 'resource_pin_invalid'
+    });
+    const scope = request({ ...base, scopeId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' });
+    await expect(run.runtime.nativeSessions.prepare(scope)).rejects.toMatchObject({
+      reasonCode: 'scope_mismatch'
+    });
+    expect(run.spawner.count).toBe(0);
+  });
+
+  it('rejects a selected enabled MCP that is failed or needs auth', async () => {
+    const skill = skillPackage('selected-skill');
+    const enabled = mcpDefinition('selected-mcp', true);
+    const disabled = mcpDefinition('selected-disabled', false);
+    const reader: RuntimeResourceReader = {
+      async read(_context, pins) {
+        return {
+          skills: pins.skills.map((pin) => ({ pin, package: skill.read })),
+          mcp: pins.mcp.map((pin) => ({
+            pin,
+            definition: pin.resourceId === MCP_ENABLED_ID ? enabled.value : disabled.value
+          }))
+        };
+      }
+    };
+    for (const [status, reasonCode] of [
+      ['failed', 'preparation_mcp_failed'],
+      ['needs_auth', 'preparation_mcp_needs_auth']
+    ] as const) {
+      const run = harness({
+        reader,
+        hooks: {
+          mcp(base) {
+            return base.map((server) =>
+              server.name.startsWith('owned-mcp-') && server.status.status === 'connected'
+                ? { ...server, status: { status } }
+                : server
+            );
+          }
+        }
+      });
+      const runtimeId = await registered(run);
+      await expect(
+        run.runtime.nativeSessions.prepare({
+          runtimeId,
+          scopeId: SCOPE_ID,
+          workspaceDirectory: run.root,
+          settings: settings({ skill, mcpEnabled: enabled, mcpDisabled: disabled })
+        })
+      ).rejects.toMatchObject({ reasonCode });
+      expect(run.spawner.children[0]!.exited).toBe(true);
+    }
+  });
+
+  it('rejects foreign policy allows and foreign MCP config entries', async () => {
+    const skill = skillPackage('selected-skill');
+    const enabled = mcpDefinition('selected-mcp', true);
+    const disabled = mcpDefinition('selected-disabled', false);
+    const reader: RuntimeResourceReader = {
+      async read(_context, pins) {
+        return {
+          skills: pins.skills.map((pin) => ({ pin, package: skill.read })),
+          mcp: pins.mcp.map((pin) => ({
+            pin,
+            definition: pin.resourceId === MCP_ENABLED_ID ? enabled.value : disabled.value
+          }))
+        };
+      }
+    };
+    const baseSettings = settings({ skill, mcpEnabled: enabled, mcpDisabled: disabled });
+    const policyRun = harness({
+      reader,
+      hooks: {
+        configs(base) {
+          const config = base[0]!.info as Record<string, any>;
+          config.policies = [...config.policies, { action: 'skill.use', resource: 'foreign', effect: 'allow' }];
+          return base;
+        }
+      }
+    });
+    const policyRuntimeId = await registered(policyRun);
+    await expect(
+      policyRun.runtime.nativeSessions.prepare({
+        runtimeId: policyRuntimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: policyRun.root,
+        settings: baseSettings
+      })
+    ).rejects.toMatchObject({ reasonCode: 'preparation_config_policy_mismatch' });
+    expect(policyRun.spawner.count).toBe(1);
+    expect(policyRun.spawner.children[0]!.exited).toBe(true);
+    const mcpRun = harness({
+      reader,
+      hooks: {
+        configs(base) {
+          const config = base[0]!.info as Record<string, any>;
+          config.mcp.servers['foreign-server'] = {
+            type: 'local',
+            command: [process.execPath, '-e', 'process.stdin.resume()']
+          };
+          return base;
+        }
+      }
+    });
+    const mcpRuntimeId = await registered(mcpRun);
+    await expect(
+      mcpRun.runtime.nativeSessions.prepare({
+        runtimeId: mcpRuntimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: mcpRun.root,
+        settings: baseSettings
+      })
+    ).rejects.toMatchObject({ reasonCode: 'preparation_config_mcp_foreign' });
+    expect(mcpRun.spawner.count).toBe(1);
+    expect(mcpRun.spawner.children[0]!.exited).toBe(true);
+  });
+
+  it('keeps live preparation resources uncached when the owned process disappears', async () => {
+    const skill = skillPackage('selected-skill');
+    const enabled = mcpDefinition('selected-mcp', true);
+    const disabled = mcpDefinition('selected-disabled', false);
+    const reader: RuntimeResourceReader = {
+      async read(_context, pins) {
+        return {
+          skills: pins.skills.map((pin) => ({ pin, package: skill.read })),
+          mcp: pins.mcp.map((pin) => ({
+            pin,
+            definition: pin.resourceId === MCP_ENABLED_ID ? enabled.value : disabled.value
+          }))
+        };
+      }
+    };
+    const run = harness({ reader });
+    const runtimeId = await registered(run);
+    const preparation = await run.runtime.nativeSessions.prepare({
+      runtimeId,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: run.root,
+      settings: settings({ skill, mcpEnabled: enabled, mcpDisabled: disabled })
+    });
+    const before = await run.runtime.nativeSessions.getPreparationResources(
+      preparation.preparationId
+    );
+    expect(before.status).toBe('ready');
+    run.spawner.children[0]!.exit(1, null);
+    const after = await run.runtime.nativeSessions.getPreparationResources(
+      preparation.preparationId
+    );
+    expect(after.status).toBe('unavailable');
+    expect(after.resources.every((item) => item.status === 'unavailable')).toBe(true);
+  });
+
+  it('reuses one deterministic snapshot for concurrent identical preparations', async () => {
+    const skill = skillPackage('selected-skill');
+    const enabled = mcpDefinition('selected-mcp', true);
+    const disabled = mcpDefinition('selected-disabled', false);
+    const reader: RuntimeResourceReader = {
+      async read(_context, pins) {
+        return {
+          skills: pins.skills.map((pin) => ({ pin, package: skill.read })),
+          mcp: pins.mcp.map((pin) => ({
+            pin,
+            definition: pin.resourceId === MCP_ENABLED_ID ? enabled.value : disabled.value
+          }))
+        };
+      }
+    };
+    const run = harness({ reader });
+    const runtimeId = await registered(run);
+    const request = {
+      runtimeId,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: run.root,
+      settings: settings({ skill, mcpEnabled: enabled, mcpDisabled: disabled })
+    };
+    const [first, second] = await Promise.all([
+      run.runtime.nativeSessions.prepare(request),
+      run.runtime.nativeSessions.prepare(request)
+    ]);
+    expect(first.snapshotHash).toBe(second.snapshotHash);
+    expect(run.spawner.count).toBe(1);
+    expect(run.spawner.children[0]!.killSignals).toEqual([]);
+  });
+
+  it('preserves the empty-resource preparation path and reports it unavailable after process exit', async () => {
+    const run = harness();
+    const runtimeId = await registered(run);
+    const preparation = await run.runtime.nativeSessions.prepare({
+      runtimeId,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: run.root,
+      settings: {
+        roleRevision: 1,
+        scopeId: SCOPE_ID,
+        model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash', variant: 'max' },
+        instructions: ['empty resources'],
+        skills: [],
+        mcp: [],
+        credentialIds: [MODEL_CREDENTIAL_ID]
+      }
+    });
+    expect(preparation.resources).toBeUndefined();
+    const ready = await run.runtime.nativeSessions.getPreparationResources(
+      preparation.preparationId
+    );
+    expect(ready).toMatchObject({ status: 'ready', verified: true, resources: [] });
+    run.spawner.children[0]!.exit(1, null);
+    const dead = await run.runtime.nativeSessions.getPreparationResources(
+      preparation.preparationId
+    );
+    expect(dead).toMatchObject({ status: 'unavailable', verified: false, resources: [] });
+  });
+
+  it('writes migration 0009 as nullable for old preparations', () => {
+    const db = database();
+    const table = db
+      .prepare("SELECT name FROM pragma_table_info('runtime_preparations')")
+      .all() as { name: string }[];
+    expect(table.map((item) => item.name)).toContain('resource_snapshot_json');
+    db.prepare(
+      `INSERT INTO runtime_preparations
+       (preparation_id, runtime_id, scope_id, snapshot_hash, process_id, agent_id,
+        model_json, workspace_directory, config_path, created_at)
+       VALUES ('p','r','s','h','x','a','{}','/tmp','/tmp/c','now')`
+    ).run();
+    const row = db
+      .prepare('SELECT resource_snapshot_json FROM runtime_preparations WHERE preparation_id = ?')
+      .get('p') as { resource_snapshot_json: string | null };
+    expect(row.resource_snapshot_json).toBeNull();
+    db.close();
+  });
+});

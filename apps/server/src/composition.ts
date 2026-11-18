@@ -26,6 +26,7 @@ import {
   type RuntimeDatabase,
   type RuntimeExecutionGateway,
   type RuntimeModule,
+  type RuntimeResourceReader,
   type RuntimeSecretReader
 } from '@workbench/runtime';
 
@@ -41,6 +42,7 @@ export interface CreateWorkbenchModulesOptions {
   readonly runtimeDatabase?: RuntimeDatabase;
   readonly runtimeDataRoot?: string;
   readonly runtimeSecretReader?: RuntimeSecretReader;
+  readonly runtimeResourceReader?: RuntimeResourceReader;
   readonly runtimeAuthorizer?: RuntimeAuthorizer;
   readonly runtimeProbeVersion?: (executablePath: string) => Promise<string>;
   readonly catalogService?: CatalogService;
@@ -95,6 +97,51 @@ export function createWorkbenchModules(
       }
     } satisfies RuntimeSecretReader);
 
+  const resourceReader: RuntimeResourceReader =
+    options.runtimeResourceReader ??
+    ({
+      async read(context, selection) {
+        if (!catalogModule) {
+          throw new Error('Catalog resource reader is not composed yet.');
+        }
+        const skills = [];
+        for (const pin of selection.skills) {
+          const resourceRef = { resourceId: pin.resourceId!, revision: pin.revision! };
+          const body = await catalogModule.service.readResourcePackage(resourceRef, {
+            actor: 'local-owner',
+            action: 'execute',
+            runtimeId: context.runtimeId,
+            scopeId: context.scopeId,
+            roleId: context.scopeId,
+            roleRevision: context.roleRevision,
+            resourceRef
+          });
+          if (!('files' in body)) {
+            throw new Error('Catalog returned a non-Skill body for a Skill pin.');
+          }
+          skills.push({ pin, package: body });
+        }
+        const mcp = [];
+        for (const pin of selection.mcp) {
+          const resourceRef = { resourceId: pin.resourceId!, revision: pin.revision! };
+          const body = await catalogModule.service.readResourcePackage(resourceRef, {
+            actor: 'local-owner',
+            action: 'execute',
+            runtimeId: context.runtimeId,
+            scopeId: context.scopeId,
+            roleId: context.scopeId,
+            roleRevision: context.roleRevision,
+            resourceRef
+          });
+          if (!('definition' in body)) {
+            throw new Error('Catalog returned a non-MCP body for an MCP pin.');
+          }
+          mcp.push({ pin, definition: body });
+        }
+        return { skills, mcp };
+      }
+    } satisfies RuntimeResourceReader);
+
   const runtime = createRuntimeModule({
     adapters: options.runtimeAdapters,
     executionGateway: options.runtimeExecutionGateway,
@@ -106,6 +153,7 @@ export function createWorkbenchModules(
       ? {}
       : { probeVersion: options.runtimeProbeVersion }),
     secretReader,
+    resourceReader,
     authorizer: options.runtimeAuthorizer ?? new LocalOwnerRuntimeAuthorizer()
   });
 

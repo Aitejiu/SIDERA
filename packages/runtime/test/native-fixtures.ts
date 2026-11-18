@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -184,6 +184,8 @@ export interface FakeNativeHooks {
   readonly agents?: NativeHook<Record<string, any>[]>;
   readonly configs?: NativeHook<Record<string, any>[]>;
   readonly integration?: NativeHook<Record<string, any>>;
+  readonly skills?: NativeHook<Record<string, any>[]>;
+  readonly mcp?: NativeHook<Record<string, any>[]>;
   readonly beforeSessionCreate?: (body: Record<string, any>) => Response | undefined;
   readonly beforeSessionGet?: (session: Record<string, any> | undefined) => Response | undefined;
   readonly beforeSessionMove?: (
@@ -276,6 +278,56 @@ export function createFakeNativeServer(
     ];
   };
 
+  const skillsFor = (config: Record<string, any>): Record<string, any>[] => {
+    const roots = Array.isArray(config.skills) ? config.skills : [];
+    const result: Record<string, any>[] = [];
+    const walk = (directory: string): void => {
+      if (!existsSync(directory)) return;
+      for (const name of readdirSync(directory)) {
+        const full = path.join(directory, name);
+        let info;
+        try {
+          info = statSync(full);
+        } catch {
+          continue;
+        }
+        if (info.isDirectory()) {
+          walk(full);
+          continue;
+        }
+        if (name !== 'SKILL.md' || !info.isFile()) continue;
+        const content = readFileSync(full, 'utf8');
+        const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content)?.[1] ?? '';
+        const skillName = /^name:\s*(.+)$/m.exec(frontmatter)?.[1]?.trim();
+        const description = /^description:\s*(.+)$/m.exec(frontmatter)?.[1]?.trim();
+        result.push({
+          id: skillName ?? name,
+          name: skillName ?? name,
+          path: full,
+          ...(description === undefined ? {} : { description })
+        });
+      }
+    };
+    for (const root of roots) if (typeof root === 'string') walk(root);
+    return result;
+  };
+
+  const mcpFor = (config: Record<string, any>): Record<string, any>[] => {
+    const servers =
+      config.mcp && typeof config.mcp === 'object' && config.mcp.servers
+        ? config.mcp.servers
+        : {};
+    return Object.entries(servers).map(([name, value]) => ({
+      name,
+      status: {
+        status:
+          value && typeof value === 'object' && value.disabled === true
+            ? 'disabled'
+            : 'connected'
+      }
+    }));
+  };
+
   const fetchImpl = async (input: string | URL, init: RequestInit = {}): Promise<Response> => {
     const url = new URL(String(input));
     const method = (init.method ?? 'GET').toUpperCase();
@@ -354,6 +406,20 @@ export function createFakeNativeServer(
       return Response.json({
         location: { directory },
         data: hooks.integration ? hooks.integration(base, { config, directory }) : base
+      });
+    }
+    if (method === 'GET' && url.pathname === '/api/skill') {
+      const base = skillsFor(config);
+      return Response.json({
+        location: { directory },
+        data: hooks.skills ? hooks.skills(base, { config, directory }) : base
+      });
+    }
+    if (method === 'GET' && url.pathname === '/api/mcp') {
+      const base = mcpFor(config);
+      return Response.json({
+        location: { directory },
+        data: hooks.mcp ? hooks.mcp(base, { config, directory }) : base
       });
     }
     if (method === 'POST' && url.pathname === '/api/session') {

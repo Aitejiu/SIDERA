@@ -1,4 +1,8 @@
-import type { ModelSelection, RuntimeInstallation } from './contracts.js';
+import type {
+  ModelSelection,
+  RuntimeInstallation,
+  RuntimePreparationResourceSnapshot
+} from './contracts.js';
 
 export interface RuntimeStatement {
   run(...params: unknown[]): { changes: number };
@@ -39,6 +43,7 @@ export interface RuntimePreparationRow {
   readonly workspaceDirectory: string;
   readonly configPath: string;
   readonly createdAt: string;
+  readonly resourceSnapshot?: RuntimePreparationResourceSnapshot;
 }
 
 export interface RuntimeSessionRow {
@@ -174,6 +179,11 @@ function string(value: unknown): string {
   return String(value);
 }
 
+function parseResourceSnapshot(value: unknown): RuntimePreparationResourceSnapshot | undefined {
+  if (value === null || value === undefined || value === '') return undefined;
+  return JSON.parse(string(value)) as RuntimePreparationResourceSnapshot;
+}
+
 export class RuntimeStore {
   readonly #db: RuntimeDatabase;
 
@@ -303,8 +313,8 @@ export class RuntimeStore {
       .prepare(
         `INSERT INTO runtime_preparations
          (preparation_id, runtime_id, scope_id, snapshot_hash, process_id, agent_id,
-          model_json, workspace_directory, config_path, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          model_json, workspace_directory, config_path, created_at, resource_snapshot_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         preparation.preparationId,
@@ -316,7 +326,10 @@ export class RuntimeStore {
         JSON.stringify(preparation.model),
         preparation.workspaceDirectory,
         preparation.configPath,
-        preparation.createdAt
+        preparation.createdAt,
+        preparation.resourceSnapshot === undefined
+          ? null
+          : JSON.stringify(preparation.resourceSnapshot)
       );
   }
 
@@ -336,7 +349,10 @@ export class RuntimeStore {
       model: JSON.parse(string(value.model_json)) as ModelSelection,
       workspaceDirectory: string(value.workspace_directory),
       configPath: string(value.config_path),
-      createdAt: string(value.created_at)
+      createdAt: string(value.created_at),
+      ...(parseResourceSnapshot(value.resource_snapshot_json) === undefined
+        ? {}
+        : { resourceSnapshot: parseResourceSnapshot(value.resource_snapshot_json)! })
     };
   }
 
@@ -351,7 +367,10 @@ export class RuntimeStore {
       model: JSON.parse(string(value.model_json)) as ModelSelection,
       workspaceDirectory: string(value.workspace_directory),
       configPath: string(value.config_path),
-      createdAt: string(value.created_at)
+      createdAt: string(value.created_at),
+      ...(parseResourceSnapshot(value.resource_snapshot_json) === undefined
+        ? {}
+        : { resourceSnapshot: parseResourceSnapshot(value.resource_snapshot_json)! })
     };
   }
 

@@ -107,6 +107,20 @@ export function registerRuntimeRoutes(app: FastifyInstance, runtime: RuntimeModu
     };
   });
 
+  app.get('/api/preparations/:preparationId/resources', async (request) => {
+    const preparationId = (request.params as { preparationId?: string }).preparationId;
+    if (typeof preparationId !== 'string' || preparationId === '') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'A preparation id is required.',
+        'invalid_request'
+      );
+    }
+    return {
+      data: await runtime.nativeSessions.getPreparationResources(preparationId)
+    };
+  });
+
   app.get('/api/runtimes/:runtimeId/sessions/:sessionId/permissions', async (request) => {
     const runtimeId = (request.params as { runtimeId?: string }).runtimeId;
     const sessionId = (request.params as { sessionId?: string }).sessionId;
@@ -183,6 +197,7 @@ export function runtimeErrorStatus(error: RuntimeModuleError): number {
     case 'execution_not_found':
     case 'operation_not_found':
     case 'session_not_found':
+    case 'preparation_not_found':
     case 'approval_not_found':
       return 404;
     case 'invalid_executable_path':
