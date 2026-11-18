@@ -172,7 +172,7 @@ export function ConnectionsPage({
         title="连接"
         {...(view === 'credentials' ? { count: credentials.length } : {})}
         description={view === 'memory'
-          ? '托管记忆连接与角色绑定入口；本批次只读取/创建/归档连接，不启动引擎或读取正文。'
+          ? '托管记忆连接与角色绑定入口；此页只读取/创建/归档连接，不启动引擎或读取正文。'
           : '本机凭据引用与运行配置的使用关系。页面不会显示 Secret、可恢复 Key 片段或假 Native 账号。'}
         actions={view === 'credentials' ? (
           <>

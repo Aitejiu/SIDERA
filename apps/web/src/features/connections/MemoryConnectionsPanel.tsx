@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Archive, Brain, Plus, RefreshCw, Search } from 'lucide-react';
 
 import type {
@@ -6,6 +6,7 @@ import type {
   MemoryConnectionSummary,
   RoleSummary
 } from '../chat/types.js';
+import { clearDraft, draftKey, readDraft, writeDraft } from '../../app/objectDrafts.js';
 import { ApiError, chatApi } from '../../shared/api/client.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
 import {
@@ -26,6 +27,101 @@ interface MemoryConnectionsPanelProps {
 type MemoryDialog =
   | { readonly kind: 'create' }
   | { readonly kind: 'archive'; readonly connection: MemoryConnectionSummary };
+
+interface MemoryCreateDraftState {
+  readonly name: string;
+  readonly description: string;
+  readonly owner: string;
+}
+type MemoryCreatePhase = 'submitting' | 'unknown';
+interface PendingMemoryCreate {
+  readonly requestId: string;
+  readonly phase: MemoryCreatePhase;
+  readonly draft: MemoryCreateDraftState;
+  readonly error: string;
+}
+const MEMORY_CREATE_KEY = draftKey('memory-connection', 'create', 'pending');
+const memoryCreateListeners = new Set<() => void>();
+let memoryCreateSequence = 0;
+
+function readPendingMemoryCreate(): PendingMemoryCreate | null {
+  return readDraft<PendingMemoryCreate>(MEMORY_CREATE_KEY) ?? null;
+}
+function emitMemoryCreate(): void {
+  for (const listener of memoryCreateListeners) listener();
+}
+function writePendingMemoryCreate(pending: PendingMemoryCreate): void {
+  writeDraft(MEMORY_CREATE_KEY, pending);
+  emitMemoryCreate();
+}
+function clearPendingMemoryCreate(): void {
+  clearDraft(MEMORY_CREATE_KEY);
+  emitMemoryCreate();
+}
+function subscribeMemoryCreate(listener: () => void): () => void {
+  memoryCreateListeners.add(listener);
+  return () => {
+    memoryCreateListeners.delete(listener);
+  };
+}
+function usePendingMemoryCreate(): PendingMemoryCreate | null {
+  return useSyncExternalStore(
+    subscribeMemoryCreate,
+    readPendingMemoryCreate,
+    readPendingMemoryCreate
+  );
+}
+function nextMemoryCreateRequestId(): string {
+  memoryCreateSequence += 1;
+  return `memory-create-${Date.now()}-${memoryCreateSequence}`;
+}
+function memoryCreateDraft(draft: MemoryCreateDraftState): MemoryConnectionDraft {
+  const ownership = draft.owner === 'shared'
+    ? { kind: 'shared' as const }
+    : { kind: 'role' as const, roleId: draft.owner };
+  return {
+    name: draft.name,
+    ...(draft.description === '' ? {} : { description: draft.description }),
+    ownership
+  };
+}
+function beginPendingMemoryCreate(draft: MemoryCreateDraftState): PendingMemoryCreate | null {
+  if (readPendingMemoryCreate() !== null) return null;
+  const pending: PendingMemoryCreate = {
+    requestId: nextMemoryCreateRequestId(),
+    phase: 'submitting',
+    draft,
+    error: ''
+  };
+  writePendingMemoryCreate(pending);
+  return pending;
+}
+function markPendingMemoryCreateUnknown(requestId: string, error: string): PendingMemoryCreate | null {
+  const current = readPendingMemoryCreate();
+  if (current === null || current.requestId !== requestId) return current;
+  const next: PendingMemoryCreate = { ...current, phase: 'unknown', error };
+  writePendingMemoryCreate(next);
+  return next;
+}
+function settlePendingMemoryCreate(requestId: string): boolean {
+  const current = readPendingMemoryCreate();
+  if (current === null || current.requestId !== requestId) return false;
+  clearPendingMemoryCreate();
+  return true;
+}
+function memoryStableFocusTarget(): HTMLElement | null {
+  const active = document.activeElement;
+  if (
+    active instanceof HTMLElement &&
+    active.isConnected &&
+    active !== document.body &&
+    active !== document.documentElement
+  ) return active;
+  return document.querySelector<HTMLElement>('[data-memory-action="create"]');
+}
+function focusMemoryStableTarget(): void {
+  memoryStableFocusTarget()?.focus();
+}
 
 function statusTone(status: MemoryConnectionSummary['status']): StatusTone {
   if (status === 'ready') return 'complete';
@@ -90,21 +186,39 @@ export function MemoryConnectionsPanel({
   const [error, setError] = useState<string | null>(null);
   const [dialog, setDialog] = useState<MemoryDialog | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
+  const [createReconciled, setCreateReconciled] = useState(false);
+  const [createReconciling, setCreateReconciling] = useState(false);
+  const [focusAfterLoad, setFocusAfterLoad] = useState(false);
   const loadRequest = useRef(0);
+  const pendingCreate = usePendingMemoryCreate();
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (): Promise<boolean> => {
     const requestId = ++loadRequest.current;
     setLoading(true);
     setError(null);
     try {
       const rows = await chatApi.listMemoryConnections(true);
-      if (requestId === loadRequest.current) setConnections(rows);
+      if (requestId !== loadRequest.current) return false;
+      setConnections(rows);
+      return true;
     } catch (loadError) {
       if (requestId === loadRequest.current) setError(failureText(loadError));
+      return false;
     } finally {
       if (requestId === loadRequest.current) setLoading(false);
     }
   }, []);
+
+  useEffect(() => {
+    setCreateReconciled(false);
+  }, [pendingCreate?.requestId, pendingCreate?.phase]);
+
+  useEffect(() => {
+    if (!focusAfterLoad || loading) return;
+    setFocusAfterLoad(false);
+    const timer = window.setTimeout(() => focusMemoryStableTarget(), 0);
+    return () => window.clearTimeout(timer);
+  }, [focusAfterLoad, loading]);
 
   useEffect(() => {
     void load();
@@ -128,6 +242,14 @@ export function MemoryConnectionsPanel({
 
   const refresh = () => setReloadToken((value) => value + 1);
   const closeDialog = () => setDialog(null);
+  const reconcileCreate = async () => {
+    if (pendingCreate?.phase !== 'unknown' || createReconciling) return;
+    closeDialog();
+    setCreateReconciling(true);
+    const ok = await load();
+    setCreateReconciling(false);
+    if (ok) setCreateReconciled(true);
+  };
 
   return (
     <section className="memory-connections" aria-labelledby="memory-connections-heading">
@@ -168,6 +290,38 @@ export function MemoryConnectionsPanel({
           </button>
         </div>
       </div>
+
+      {pendingCreate && dialog?.kind !== 'create' ? (
+        <div className="config-notice config-notice--attention" role="status">
+          <span>
+            {pendingCreate.phase === 'submitting'
+              ? '上次创建仍在提交；不会自动重发，请等待结果。'
+              : createReconciled
+                ? '已读取最新列表；不能按名称推断原创建结果。请人工核对后再决定是否开始新的创建。'
+                : '上次创建结果未确认；已保留输入，不会自动重发。请先读取列表核对。'}
+          </span>
+          {pendingCreate.phase === 'unknown' ? (
+            <div className="config-page__actions">
+              <button
+                type="button"
+                className="quiet-button"
+                onClick={() => void reconcileCreate()}
+                disabled={createReconciling || loading}
+              >
+                <RefreshCw size={13} aria-hidden="true" />
+                {createReconciling ? '核对中…' : createReconciled ? '重新读取列表' : '读取列表核对'}
+              </button>
+              <button
+                type="button"
+                className="quiet-button"
+                onClick={() => setDialog({ kind: 'create' })}
+              >
+                查看原创建
+              </button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {loading ? (
         <LoadingState label="正在读取记忆连接…" />
@@ -265,6 +419,10 @@ export function MemoryConnectionsPanel({
           roles={roles}
           rolesLoading={rolesLoading}
           rolesError={rolesError}
+          pending={pendingCreate}
+          reconciled={createReconciled}
+          reconciling={createReconciling}
+          onReconcile={() => void reconcileCreate()}
           onClose={closeDialog}
           onCreated={() => {
             closeDialog();
@@ -278,12 +436,18 @@ export function MemoryConnectionsPanel({
           connection={dialog.connection}
           onClose={closeDialog}
           onArchived={() => {
+            setLoading(true);
+            setFocusAfterLoad(true);
             closeDialog();
             refresh();
             onChanged?.();
           }}
-          onReconcile={refresh}
-          fallbackFocus={() => document.querySelector<HTMLElement>(`[data-memory-action="archive"][data-memory-id="${dialog.connection.connectionId}"]`)}
+          onReconcile={() => {
+            setLoading(true);
+            setFocusAfterLoad(true);
+            refresh();
+          }}
+          fallbackFocus={memoryStableFocusTarget}
         />
       ) : null}
     </section>
@@ -294,6 +458,10 @@ function CreateMemoryDialog({
   roles,
   rolesLoading,
   rolesError,
+  pending,
+  reconciled,
+  reconciling,
+  onReconcile,
   onClose,
   onCreated,
   fallbackFocus
@@ -301,38 +469,66 @@ function CreateMemoryDialog({
   readonly roles: readonly RoleSummary[] | undefined;
   readonly rolesLoading: boolean;
   readonly rolesError: string | null | undefined;
+  readonly pending: PendingMemoryCreate | null;
+  readonly reconciled: boolean;
+  readonly reconciling: boolean;
+  readonly onReconcile: () => void;
   readonly onClose: () => void;
   readonly onCreated: () => void;
   readonly fallbackFocus: () => HTMLElement | null;
 }) {
   const rolesUnverified = rolesLoading || rolesError !== null || roles === undefined;
   const roleOptions = (roles ?? []).filter((role) => !role.archived);
-  const [name, setName] = useState('');
-  const [description, setDescription] = useState('');
-  const [owner, setOwner] = useState('shared');
+  const initial = pending?.draft;
+  const [name, setName] = useState(initial?.name ?? '');
+  const [description, setDescription] = useState(initial?.description ?? '');
+  const [owner, setOwner] = useState(initial?.owner ?? 'shared');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const submitting = busy || pending?.phase === 'submitting';
+  const unknown = pending?.phase === 'unknown';
+  const displayError = unknown ? (reconciled ? null : pending?.error ?? null) : error;
+
+  useEffect(() => {
+    if (pending === null) return;
+    setName(pending.draft.name);
+    setDescription(pending.draft.description);
+    setOwner(pending.draft.owner);
+  }, [pending?.requestId]);
+
   const submit = async () => {
-    if (busy || name.trim() === '') return;
+    if (submitting || unknown || name.trim() === '' || readPendingMemoryCreate() !== null) return;
+    const draft: MemoryCreateDraftState = {
+      name: name.trim(),
+      description: description.trim(),
+      owner
+    };
+    const started = beginPendingMemoryCreate(draft);
+    if (started === null) return;
     setBusy(true);
     setError(null);
-    const ownership = owner === 'shared'
-      ? { kind: 'shared' as const }
-      : { kind: 'role' as const, roleId: owner };
-    const draft: MemoryConnectionDraft = {
-      name: name.trim(),
-      ...(description.trim() === '' ? {} : { description: description.trim() }),
-      ownership
-    };
     try {
-      await chatApi.createMemoryConnection(draft);
+      await chatApi.createMemoryConnection(memoryCreateDraft(draft));
+      settlePendingMemoryCreate(started.requestId);
       onCreated();
     } catch (createError) {
-      setError(failureText(createError));
+      if (createError instanceof ApiError) {
+        settlePendingMemoryCreate(started.requestId);
+        setError(failureText(createError));
+      } else {
+        markPendingMemoryCreateUnknown(started.requestId, failureText(createError));
+      }
     } finally {
       setBusy(false);
     }
   };
+
+  const startNew = () => {
+    if (pending === null) return;
+    clearPendingMemoryCreate();
+    setError(null);
+  };
+
   return (
     <Dialog
       title="新建记忆连接"
@@ -341,22 +537,63 @@ function CreateMemoryDialog({
       busy={busy}
       fallbackFocus={fallbackFocus}
       footer={
-        <>
-          <button type="button" className="quiet-button" onClick={onClose} disabled={busy}>取消</button>
-          <button type="button" className="primary-button" onClick={() => void submit()} disabled={busy || name.trim() === ''}>
-            {busy ? '正在创建…' : '创建连接'}
-          </button>
-        </>
+        submitting ? (
+          <>
+            <button type="button" className="quiet-button" onClick={onClose} disabled={busy}>取消</button>
+            <button type="button" className="primary-button" disabled>正在创建…</button>
+          </>
+        ) : unknown ? (
+          <>
+            <button type="button" className="quiet-button" onClick={onClose}>取消</button>
+            {reconciled ? (
+              <button type="button" className="primary-button" onClick={startNew}>
+                开始新的创建
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="quiet-button"
+                onClick={onReconcile}
+                disabled={reconciling}
+              >
+                {reconciling ? '核对中…' : '读取列表核对'}
+              </button>
+            )}
+          </>
+        ) : (
+          <>
+            <button type="button" className="quiet-button" onClick={onClose} disabled={busy}>取消</button>
+            <button
+              type="button"
+              className="primary-button"
+              onClick={() => void submit()}
+              disabled={busy || name.trim() === ''}
+            >
+              创建连接
+            </button>
+          </>
+        )
       }
     >
       <div className="config-form">
         <label className="field">
           <span>名称</span>
-          <input value={name} onChange={(event) => setName(event.target.value)} maxLength={200} autoFocus disabled={busy} />
+          <input
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            maxLength={200}
+            autoFocus
+            disabled={submitting}
+          />
         </label>
         <label className="field">
           <span>说明</span>
-          <input value={description} onChange={(event) => setDescription(event.target.value)} maxLength={4000} disabled={busy} />
+          <input
+            value={description}
+            onChange={(event) => setDescription(event.target.value)}
+            maxLength={4000}
+            disabled={submitting}
+          />
         </label>
         <label className="field">
           <span>所有权</span>
@@ -364,7 +601,7 @@ function CreateMemoryDialog({
             value={owner}
             onChange={(event) => setOwner(event.target.value)}
             aria-label="记忆连接所有权"
-            disabled={busy || rolesUnverified}
+            disabled={submitting || rolesUnverified}
           >
             <option value="shared">共享</option>
             {roleOptions.map((role) => (
@@ -385,7 +622,17 @@ function CreateMemoryDialog({
           <div><dt>引擎</dt><dd className="config-mono">server-memory 2.1.1</dd></div>
           <div><dt>位置</dt><dd>创建后显示产品数据目录相对摘要</dd></div>
         </div>
-        {error ? <p className="form-error" role="alert">{error}</p> : null}
+        {unknown ? (
+          <p className="config-muted-block">
+            原提交结果未确认；输入已保留，不存在自动重发。
+            {reconciled
+              ? '已读取最新列表，但不能按名称推断原结果；确认后可显式开始新的创建。'
+              : '请先读取列表核对，核对失败时仍保持未决。'}
+          </p>
+        ) : submitting ? (
+          <p className="config-muted-block">原创建仍在提交；不会自动重发。</p>
+        ) : null}
+        {displayError ? <p className="form-error" role="alert">{displayError}</p> : null}
       </div>
     </Dialog>
   );

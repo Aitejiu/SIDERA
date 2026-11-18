@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -10,6 +10,7 @@ import type {
   RoleSummary
 } from '../src/features/chat/types.js';
 import { ApiError } from '../src/shared/api/client.js';
+import { clearAllDrafts } from '../src/app/objectDrafts.js';
 
 const api = vi.hoisted(() => ({
   listMemoryConnections: vi.fn(),
@@ -62,6 +63,7 @@ function renderPage() {
   );
 }
 beforeEach(() => {
+  clearAllDrafts();
   window.history.replaceState({}, '', '/connections');
   api.listMemoryConnections.mockReset();
   api.createMemoryConnection.mockReset();
@@ -70,6 +72,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  clearAllDrafts();
   window.history.replaceState({}, '', '/');
   vi.clearAllMocks();
 });
@@ -90,7 +93,7 @@ describe('memory connection Web surface', () => {
     expect(window.location.search).toBe('?view=memory');
   });
 
-  it('creates once with only the accepted fields and preserves the dialog on failure', async () => {
+  it('preserves the dialog on a known failure and allows a corrected retry', async () => {
     const user = userEvent.setup();
     api.createMemoryConnection.mockRejectedValue(new ApiError(503, 'memory_engine_unavailable', '引擎不可用'));
     renderPage();
@@ -108,6 +111,10 @@ describe('memory connection Web surface', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('引擎不可用');
     expect(screen.getByLabelText('名称')).toHaveValue('Team memory');
     expect(api.createMemoryConnection).toHaveBeenCalledTimes(1);
+    api.createMemoryConnection.mockResolvedValue(connection({ name: 'Team memory' }));
+    await user.click(screen.getByRole('button', { name: '创建连接' }));
+    await waitFor(() => expect(api.createMemoryConnection).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
   });
 
   it('archives with the original revision and keeps the 409 state visible for reconciliation', async () => {
@@ -152,16 +159,170 @@ describe('memory connection Web surface', () => {
     expect(screen.queryByText('Local memory')).not.toBeInTheDocument();
   });
 
-  it('labels an unconfirmed transport failure as unknown and never retries it', async () => {
+  it('blocks replay after a lost create response and only reconciles through an explicit list read', async () => {
     const user = userEvent.setup();
-    api.createMemoryConnection.mockRejectedValue(new Error('network down'));
+    const created = connection({
+      connectionId: '99999999-9999-4999-8999-999999999999',
+      resourceRef: { resourceId: '99999999-9999-4999-8999-999999999999', revision: 1 },
+      name: 'Team memory'
+    });
+    api.createMemoryConnection.mockRejectedValueOnce(new Error('network down'));
     renderPage();
     await user.click(screen.getByRole('button', { name: '记忆连接' }));
-    await user.click(await screen.findByRole('button', { name: '新建记忆连接' }));
-    await user.type(screen.getByLabelText('名称'), 'unknown outcome');
+    await screen.findByText('Local memory');
+    const initialListCalls = api.listMemoryConnections.mock.calls.length;
+    await user.click(screen.getByRole('button', { name: '新建记忆连接' }));
+    await user.type(screen.getByLabelText('名称'), 'Team memory');
+    await user.type(screen.getByLabelText('说明'), 'kept local input');
     await user.click(screen.getByRole('button', { name: '创建连接' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('结果未知');
     expect(api.createMemoryConnection).toHaveBeenCalledTimes(1);
+    expect(api.listMemoryConnections).toHaveBeenCalledTimes(initialListCalls);
+    const pendingDialog = screen.getByRole('dialog');
+    expect(within(pendingDialog).queryByRole('button', { name: '创建连接' })).not.toBeInTheDocument();
+    expect(within(pendingDialog).getByLabelText('名称')).toHaveValue('Team memory');
+    expect(within(pendingDialog).getByLabelText('说明')).toHaveValue('kept local input');
+
+    await user.click(screen.getByRole('button', { name: '凭据' }));
+    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await screen.findByText('Local memory');
+    expect(await screen.findByText(/上次创建结果未确认/)).toBeVisible();
+    expect(api.createMemoryConnection).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole('button', { name: '查看原创建' }));
+    const reopened = screen.getByRole('dialog');
+    expect(within(reopened).getByLabelText('名称')).toHaveValue('Team memory');
+    expect(within(reopened).queryByRole('button', { name: '创建连接' })).not.toBeInTheDocument();
+
+    const beforeReconcile = api.listMemoryConnections.mock.calls.length;
+    api.listMemoryConnections.mockResolvedValueOnce([created]);
+    await user.click(within(reopened).getByRole('button', { name: '读取列表核对' }));
+    await waitFor(() => expect(api.listMemoryConnections.mock.calls.length).toBe(beforeReconcile + 1));
+    expect(await screen.findByText('Team memory')).toBeVisible();
+    expect(await screen.findByText(/已读取最新列表/)).toBeVisible();
+    expect(api.createMemoryConnection).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole('button', { name: '查看原创建' }));
+    const reviewed = screen.getByRole('dialog');
+    expect(within(reviewed).getByLabelText('名称')).toHaveValue('Team memory');
+    await user.click(within(reviewed).getByRole('button', { name: '开始新的创建' }));
+    expect(api.createMemoryConnection).toHaveBeenCalledTimes(1);
+    expect(within(reviewed).getByRole('button', { name: '创建连接' })).toBeVisible();
+  });
+
+  it('keeps an in-flight create pending across a subview remount and never resubmits', async () => {
+    const user = userEvent.setup();
+    let resolveCreate: (value: MemoryConnectionSummary) => void = () => undefined;
+    api.createMemoryConnection.mockImplementation(
+      () => new Promise((done) => { resolveCreate = done; })
+    );
+    renderPage();
+    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(await screen.findByRole('button', { name: '新建记忆连接' }));
+    await user.type(screen.getByLabelText('名称'), 'Remount pending');
+    await user.click(screen.getByRole('button', { name: '创建连接' }));
+    await waitFor(() => expect(api.createMemoryConnection).toHaveBeenCalledTimes(1));
+
+    await user.click(screen.getByRole('button', { name: '凭据' }));
+    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    expect(await screen.findByText(/上次创建仍在提交/)).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '新建记忆连接' }));
+    const pendingDialog = screen.getByRole('dialog');
+    expect(within(pendingDialog).queryByRole('button', { name: '创建连接' })).not.toBeInTheDocument();
+    expect(within(pendingDialog).getByText('原创建仍在提交；不会自动重发。')).toBeVisible();
+    expect(api.createMemoryConnection).toHaveBeenCalledTimes(1);
+
+    resolveCreate(connection({ name: 'Remount pending' }));
+    await waitFor(() => expect(screen.queryByText(/上次创建仍在提交/)).not.toBeInTheDocument());
+    expect(api.createMemoryConnection).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not issue a second create POST for an in-flight double activation', async () => {
+    const user = userEvent.setup();
+    const created = connection({ name: 'Single submit' });
+    let resolveCreate: (value: MemoryConnectionSummary) => void = () => undefined;
+    api.createMemoryConnection.mockImplementation(
+      () => new Promise((done) => { resolveCreate = done; })
+    );
+    renderPage();
+    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(await screen.findByRole('button', { name: '新建记忆连接' }));
+    await user.type(screen.getByLabelText('名称'), 'Single submit');
+    const submit = screen.getByRole('button', { name: '创建连接' });
+    fireEvent.click(submit);
+    fireEvent.click(submit);
+    await waitFor(() => expect(api.createMemoryConnection).toHaveBeenCalledTimes(1));
+    resolveCreate(created);
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(api.createMemoryConnection).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the original create pending when list reconciliation fails', async () => {
+    const user = userEvent.setup();
+    api.createMemoryConnection.mockRejectedValueOnce(new Error('network down'));
+    renderPage();
+    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(await screen.findByRole('button', { name: '新建记忆连接' }));
+    await user.type(screen.getByLabelText('名称'), 'Pending after failed read');
+    await user.click(screen.getByRole('button', { name: '创建连接' }));
+    await screen.findByRole('alert');
+    const pendingDialog = screen.getByRole('dialog');
+    const beforeReconcile = api.listMemoryConnections.mock.calls.length;
+    api.listMemoryConnections.mockRejectedValueOnce(
+      new ApiError(503, 'memory_host_unavailable', '列表不可用')
+    );
+    await user.click(within(pendingDialog).getByRole('button', { name: '读取列表核对' }));
+    await waitFor(() => expect(api.listMemoryConnections.mock.calls.length).toBe(beforeReconcile + 1));
+    expect(await screen.findByRole('alert')).toHaveTextContent('列表不可用');
+    expect(screen.getByText(/上次创建结果未确认/)).toBeVisible();
+    expect(screen.queryByRole('button', { name: '开始新的创建' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '查看原创建' }));
+    const reopened = screen.getByRole('dialog');
+    expect(within(reopened).queryByRole('button', { name: '创建连接' })).not.toBeInTheDocument();
+    expect(within(reopened).getByRole('button', { name: '读取列表核对' })).toBeVisible();
+    expect(api.createMemoryConnection).toHaveBeenCalledTimes(1);
+  });
+
+  it('focuses the stable create action after archive success removes the trigger', async () => {
+    const user = userEvent.setup();
+    api.archiveMemoryConnection.mockResolvedValue(connection({ archived: true, status: 'archived' }));
+    renderPage();
+    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(await screen.findByRole('button', { name: '归档' }));
+    api.listMemoryConnections.mockResolvedValueOnce([connection({ archived: true, status: 'archived' })]);
+    await user.click(screen.getByRole('button', { name: '归档并保留数据' }));
+    await waitFor(() => expect(api.archiveMemoryConnection).toHaveBeenCalledWith(connectionId, 1));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    await waitFor(() => expect(document.activeElement).toBe(document.querySelector('[data-memory-action="create"]')));
+    expect(screen.getByText('还没有记忆连接')).toBeVisible();
+  });
+
+  it('keeps cancel returning focus to the original archive trigger', async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    const archiveButton = await screen.findByRole('button', { name: '归档' });
+    await user.click(archiveButton);
+    await user.click(screen.getByRole('button', { name: '取消' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(document.activeElement).toBe(archiveButton);
+  });
+
+  it('focuses the stable create action after a 409 archive refresh', async () => {
+    const user = userEvent.setup();
+    api.archiveMemoryConnection.mockRejectedValue(
+      new ApiError(409, 'memory_connection_revision_conflict', '已变化')
+    );
+    api.listMemoryConnections.mockResolvedValueOnce([connection()]);
+    renderPage();
+    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(await screen.findByRole('button', { name: '归档' }));
+    await user.click(screen.getByRole('button', { name: '归档并保留数据' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('连接已变化');
+    await user.click(screen.getByRole('button', { name: '关闭并刷新列表核对' }));
+    await waitFor(() => expect(api.listMemoryConnections).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    await waitFor(() => expect(document.activeElement).toBe(document.querySelector('[data-memory-action="create"]')));
   });
 
   it('does not claim zero role bindings when role metadata was not supplied', async () => {
