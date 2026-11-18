@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUpRight, Boxes, Edit3, Plus, PlugZap, RefreshCw, Save, Trash2 } from 'lucide-react';
+import { ArrowUpRight, Edit3, Plus, RefreshCw, Save, Trash2 } from 'lucide-react';
 
 import type {
   CredentialSummary,
@@ -26,10 +26,12 @@ import { PreparationStatusCard } from './PreparationStatusCard.js';
 import {
   isBindableCandidate,
   isManageable,
+  mergeRoleResources,
   ownershipLabel,
   refKey,
   refsEqual,
-  type ResourceDetail
+  type ResourceDetail,
+  type RoleRefConflict
 } from './resourceRefs.js';
 
 type ResourceView = 'skills' | 'mcp';
@@ -44,12 +46,15 @@ interface RoleResourcesProps {
   readonly credentialsLoading?: boolean;
   readonly credentialsError?: string | null;
   readonly onRoleChanged: (role: RoleSummary) => void;
-  readonly onReloadRole: () => void;
+  readonly onReloadRole: () => void | Promise<RoleSummary | null>;
 }
 
 interface RoleResourcesDraft {
   readonly refs: readonly ResourceRef[];
   readonly dirty: boolean;
+  readonly baseRefs?: readonly ResourceRef[];
+  readonly baseRevision?: number;
+  readonly conflicts?: readonly RoleRefConflict[];
 }
 
 export function RoleResourcesPanel({
@@ -68,6 +73,9 @@ export function RoleResourcesPanel({
   const key = draftKey('role', role.roleId, 'resources');
   const stored = readDraft<RoleResourcesDraft>(key);
   const [refs, setRefs] = useState<readonly ResourceRef[]>(stored?.refs ?? role.resources);
+  const [baseline, setBaseline] = useState<readonly ResourceRef[]>(stored?.baseRefs ?? role.resources);
+  const [baseRevision, setBaseRevision] = useState(stored?.baseRevision ?? role.revision);
+  const [conflicts, setConflicts] = useState<readonly RoleRefConflict[]>(stored?.conflicts ?? []);
   const [dirty, setDirty] = useState(stored?.dirty ?? false);
   const [details, setDetails] = useState<ReadonlyMap<string, ResourceDetail>>(new Map());
   const [candidateId, setCandidateId] = useState('');
@@ -88,6 +96,9 @@ export function RoleResourcesPanel({
   useEffect(() => {
     if (readDraft(key) !== undefined) return;
     setRefs(role.resources);
+    setBaseline(role.resources);
+    setBaseRevision(role.revision);
+    setConflicts([]);
     setDirty(false);
   }, [key, role.revision]);
 
@@ -121,17 +132,30 @@ export function RoleResourcesPanel({
 
   const updateRefs = (next: readonly ResourceRef[]) => {
     bumpObjectEditVersion(key);
-    const nextDirty = !refsEqual(next, role.resources) || saving;
+    const nextDirty = !refsEqual(next, baseline) || conflicts.length > 0 || saving;
     setRefs(next);
     setDirty(nextDirty);
     setError(null);
     setNotice(null);
-    if (nextDirty) writeDraft(key, { refs: next, dirty: true } satisfies RoleResourcesDraft);
-    else clearDraft(key);
+    if (nextDirty) {
+      writeDraft(key, {
+        refs: next,
+        dirty: true,
+        baseRefs: baseline,
+        baseRevision,
+        ...(conflicts.length === 0 ? {} : { conflicts })
+      } satisfies RoleResourcesDraft);
+    } else {
+      clearDraft(key);
+    }
   };
 
   const save = async () => {
     if (busy || !dirty) return;
+    if (conflicts.length > 0) {
+      setError('存在同一资源的外部修订冲突；请先放弃冲突项并采用最新角色事实，保存已暂停。');
+      return;
+    }
     const token = beginObjectSave(key);
     if (token === null) {
       setError('资源绑定保存正在进行中，请稍候。');
@@ -143,11 +167,14 @@ export function RoleResourcesPanel({
     setNotice(null);
     setConflict(false);
     try {
-      const next = await chatApi.updateRole(role.roleId, role.revision, {
+      const next = await chatApi.updateRole(role.roleId, baseRevision, {
         resources: submitted
       });
       const settlement = completeObjectSave(token);
       if (!settlement.current) return;
+      setBaseline(next.resources);
+      setBaseRevision(next.revision);
+      setConflicts([]);
       onRoleChanged(next);
       if (!settlement.editedSince) {
         setRefs(next.resources);
@@ -161,7 +188,9 @@ export function RoleResourcesPanel({
         const currentDraft = readDraft<RoleResourcesDraft>(key);
         writeDraft(key, {
           refs: currentDraft?.refs ?? latestRefs.current,
-          dirty: true
+          dirty: true,
+          baseRefs: next.resources,
+          baseRevision: next.revision
         } satisfies RoleResourcesDraft);
         setNotice(`已保存提交时的资源绑定（角色修订 ${next.revision}）；之后的修改仍保留。`);
       }
@@ -180,11 +209,84 @@ export function RoleResourcesPanel({
         // Keep a newer shared draft; only attach the local error.
         const currentDraft = readDraft<RoleResourcesDraft>(key);
         if (currentDraft === undefined) {
-          writeDraft(key, { refs: latestRefs.current, dirty: true } satisfies RoleResourcesDraft);
+          writeDraft(key, {
+            refs: latestRefs.current,
+            dirty: true,
+            baseRefs: baseline,
+            baseRevision
+          } satisfies RoleResourcesDraft);
         }
       }
     } finally {
       setLocalBusy(false);
+    }
+  };
+
+  const reloadLatest = async () => {
+    if (busy) return;
+    setLocalBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const latest = await onReloadRole();
+      if (!latest || latest.roleId !== role.roleId) {
+        setError('未能读取同一角色的最新修订；保留当前草稿，未自动写入。');
+        return;
+      }
+      const merged = mergeRoleResources(baseline, refs, latest.resources);
+      const nextDirty =
+        merged.conflicts.length > 0 || !refsEqual(merged.refs, latest.resources);
+      setBaseline(latest.resources);
+      setBaseRevision(latest.revision);
+      setConflicts(merged.conflicts);
+      setRefs(merged.refs);
+      setDirty(nextDirty);
+      setConflict(false);
+      if (nextDirty) {
+        writeDraft(key, {
+          refs: merged.refs,
+          dirty: true,
+          baseRefs: latest.resources,
+          baseRevision: latest.revision,
+          ...(merged.conflicts.length === 0 ? {} : { conflicts: merged.conflicts })
+        } satisfies RoleResourcesDraft);
+      } else {
+        clearDraft(key);
+      }
+      if (merged.conflicts.length > 0) {
+        setError(`资源冲突：${merged.conflicts.map((item) => item.resourceId.slice(0, 8)).join('、')}；已保留本地冲突意图，未自动写入。`);
+      } else {
+        setNotice(`已核对最新角色修订 ${latest.revision}；未触碰的绑定保留最新事实。`);
+      }
+    } catch (readError) {
+      setError(readError instanceof Error ? readError.message : String(readError));
+    } finally {
+      setLocalBusy(false);
+    }
+  };
+
+  const adoptLatest = () => {
+    const ids = new Set(conflicts.map((item) => item.resourceId));
+    const next = [
+      ...refs.filter((ref) => !ids.has(ref.resourceId)),
+      ...baseline.filter((ref) => ids.has(ref.resourceId))
+    ];
+    setRefs(next);
+    setConflicts([]);
+    setConflict(false);
+    const nextDirty = !refsEqual(next, baseline);
+    setDirty(nextDirty);
+    setError(null);
+    setNotice('已放弃冲突项并采用最新角色绑定；其它本地修改仍保留。');
+    if (nextDirty) {
+      writeDraft(key, {
+        refs: next,
+        dirty: true,
+        baseRefs: baseline,
+        baseRevision
+      } satisfies RoleResourcesDraft);
+    } else {
+      clearDraft(key);
     }
   };
 
@@ -269,11 +371,25 @@ export function RoleResourcesPanel({
           {...(onReloadResources === undefined ? {} : { onRetry: onReloadResources })}
         />
       ) : null}
-      {error ? (
+      {conflict ? (
         <ErrorNotice
-          message={error}
-          {...(conflict ? { onRetry: onReloadRole, retryLabel: '读取最新角色' } : {})}
+          message={error ?? '角色修订冲突。'}
+          onRetry={() => void reloadLatest()}
+          retryLabel="读取最新角色"
         />
+      ) : null}
+      {conflicts.length > 0 ? (
+        <div className="resource-conflict">
+          <ErrorNotice
+            message={`资源冲突：${conflicts.map((item) => item.resourceId.slice(0, 8)).join('、')}；同一资源在外部已有不同修订，当前草稿未自动写入。`}
+          />
+          <button type="button" className="quiet-button" onClick={adoptLatest}>
+            放弃冲突项并采用最新
+          </button>
+        </div>
+      ) : null}
+      {error !== null && !conflict && conflicts.length === 0 ? (
+        <ErrorNotice message={error} />
       ) : null}
       {notice ? <p className="config-success" role="status">{notice}</p> : null}
 
@@ -390,10 +506,10 @@ export function RoleResourcesPanel({
         <span className="config-char-count" role="status">
           {dirty ? '有未保存资源绑定' : '没有未保存资源绑定'}
         </span>
-        <button type="button" className="quiet-button" onClick={reset} disabled={!dirty || busy}>
+        <button type="button" className="quiet-button" onClick={reset} disabled={!dirty || busy || conflicts.length > 0}>
           还原未保存修改
         </button>
-        <button type="button" className="primary-button" onClick={() => void save()} disabled={!dirty || busy}>
+        <button type="button" className="primary-button" onClick={() => void save()} disabled={!dirty || busy || conflicts.length > 0}>
           <Save size={14} aria-hidden="true" />
           {busy ? '正在保存…' : '保存资源绑定'}
         </button>

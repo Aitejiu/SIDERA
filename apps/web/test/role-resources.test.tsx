@@ -6,7 +6,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ResourceSummary, RoleSummary, SkillPackageManifest } from '../src/features/chat/types.js';
-import { clearAllDrafts, draftKey, readDraft } from '../src/app/objectDrafts.js';
+import { clearAllDrafts, draftKey, readDraft, writeDraft } from '../src/app/objectDrafts.js';
 import { ApiError } from '../src/shared/api/client.js';
 
 const api = vi.hoisted(() => ({
@@ -126,8 +126,13 @@ beforeEach(() => {
   api.updateRole.mockReset();
   api.getResource.mockReset();
   api.getResource.mockImplementation(async (resourceId: string, revision: number) => {
-    if (resourceId === skillId) return revision === 1 ? historical : latest;
+    if (resourceId === skillId) {
+      if (revision === 1) return historical;
+      if (revision === 2) return latest;
+      return resource(skillId, '并发 Skill R3', { revision: 3 });
+    }
     if (resourceId === integrationId) return integration;
+    if (resourceId === latestSkillId) return resource(latestSkillId, '共享候选', { revision: 1 });
     throw new ApiError(404, 'resource_not_found', '找不到这个修订。');
   });
   api.updateRole.mockImplementation(async (_roleId: string, _revision: number, draft: { resources: RoleSummary['resources'] }) => ({
@@ -202,6 +207,118 @@ describe('role resource bindings', () => {
     });
     await user.click(screen.getByRole('button', { name: '读取最新角色' }));
     expect(onReloadRole).toHaveBeenCalled();
+  });
+
+  it('merges an explicit latest read into a 409 draft and preserves new unrelated bindings', async () => {
+    const user = userEvent.setup();
+    api.updateRole.mockRejectedValueOnce(
+      new ApiError(409, 'revision_conflict', '角色修订冲突', { currentRevision: 5 })
+    );
+    const latestRole = {
+      ...role,
+      revision: 5,
+      resources: [
+        { resourceId: skillId, revision: 1 },
+        { resourceId: integrationId, revision: 3 },
+        { resourceId: latestSkillId, revision: 1 }
+      ]
+    };
+    const onReloadRole = vi.fn(async () => latestRole);
+    renderPanel({ onReloadRole });
+    await screen.findByText('已绑定历史 Skill');
+    await user.click(screen.getByRole('button', { name: '升级到 R2' }));
+    await user.click(screen.getByRole('button', { name: '保存资源绑定' }));
+    expect(await screen.findByText('角色修订冲突')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '读取最新角色' }));
+    await screen.findByText('已核对最新角色修订 5；未触碰的绑定保留最新事实。');
+    expect(api.updateRole).toHaveBeenCalledTimes(1);
+    const draft = readDraft<{ refs: RoleSummary['resources']; baseRefs: RoleSummary['resources']; baseRevision: number }>(
+      draftKey('role', roleId, 'resources')
+    );
+    expect(draft?.baseRevision).toBe(5);
+    expect(draft?.refs).toEqual([
+      { resourceId: skillId, revision: 2 },
+      { resourceId: integrationId, revision: 3 },
+      { resourceId: latestSkillId, revision: 1 }
+    ]);
+    expect(draft?.baseRefs).toEqual(latestRole.resources);
+    await user.click(screen.getByRole('button', { name: '保存资源绑定' }));
+    await waitFor(() => expect(api.updateRole).toHaveBeenCalledTimes(2));
+    expect(api.updateRole.mock.calls[1]?.[1]).toBe(5);
+    expect(api.updateRole.mock.calls[1]?.[2]).toEqual({
+      resources: [
+        { resourceId: skillId, revision: 2 },
+        { resourceId: integrationId, revision: 3 },
+        { resourceId: latestSkillId, revision: 1 }
+      ]
+    });
+  });
+
+  it('keeps a same-id conflict visible, pauses save, and adopts latest only on explicit action', async () => {
+    const user = userEvent.setup();
+    api.updateRole.mockRejectedValueOnce(
+      new ApiError(409, 'revision_conflict', '角色修订冲突', { currentRevision: 5 })
+    );
+    const latestRole = {
+      ...role,
+      revision: 5,
+      resources: [
+        { resourceId: skillId, revision: 3 },
+        { resourceId: integrationId, revision: 3 },
+        { resourceId: latestSkillId, revision: 1 }
+      ]
+    };
+    const onReloadRole = vi.fn(async () => latestRole);
+    renderPanel({ onReloadRole });
+    await screen.findByText('已绑定历史 Skill');
+    await user.click(screen.getByRole('button', { name: '升级到 R2' }));
+    await user.click(screen.getByRole('button', { name: '保存资源绑定' }));
+    await screen.findByText('角色修订冲突');
+    await user.click(screen.getByRole('button', { name: '读取最新角色' }));
+    expect(await screen.findByText(/资源冲突：/)).toBeVisible();
+    expect(screen.getByRole('button', { name: '保存资源绑定' })).toBeDisabled();
+    expect(api.updateRole).toHaveBeenCalledTimes(1);
+    const draft = readDraft<{ refs: RoleSummary['resources']; conflicts: readonly unknown[]; baseRevision: number }>(
+      draftKey('role', roleId, 'resources')
+    );
+    expect(draft?.baseRevision).toBe(5);
+    expect(draft?.conflicts.length).toBeGreaterThan(0);
+    expect(draft?.refs.find((ref) => ref.resourceId === skillId)?.revision).toBe(2);
+    await user.click(screen.getByRole('button', { name: '放弃冲突项并采用最新' }));
+    expect(screen.getByRole('button', { name: '保存资源绑定' })).toBeDisabled();
+    expect(api.updateRole).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a stored draft base revision when the role summary is newer without an explicit check', async () => {
+    const user = userEvent.setup();
+    writeDraft(draftKey('role', roleId, 'resources'), {
+      refs: [
+        { resourceId: skillId, revision: 2 },
+        { resourceId: integrationId, revision: 3 }
+      ],
+      dirty: true,
+      baseRefs: [
+        { resourceId: skillId, revision: 1 },
+        { resourceId: integrationId, revision: 3 }
+      ],
+      baseRevision: 4,
+      conflicts: []
+    });
+    api.updateRole.mockResolvedValueOnce({
+      ...role,
+      revision: 5,
+      resources: [
+        { resourceId: skillId, revision: 2 },
+        { resourceId: integrationId, revision: 3 }
+      ]
+    });
+    renderPanel({
+      role: { ...role, revision: 5, resources: [{ resourceId: skillId, revision: 2 }, { resourceId: integrationId, revision: 3 }, { resourceId: latestSkillId, revision: 1 }] }
+    });
+    await screen.findByText('目录最新 Skill');
+    await user.click(screen.getByRole('button', { name: '保存资源绑定' }));
+    await waitFor(() => expect(api.updateRole).toHaveBeenCalledTimes(1));
+    expect(api.updateRole.mock.calls[0]?.[1]).toBe(4);
   });
 
   it('does not let a remounted prior ACK overwrite a newer resource selection draft', async () => {

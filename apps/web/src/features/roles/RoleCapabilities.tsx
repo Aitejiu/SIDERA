@@ -38,7 +38,7 @@ interface RoleCapabilitiesProps {
   readonly credentialsLoading?: boolean;
   readonly credentialsError?: string | null;
   readonly onChanged: (role: RoleSummary) => void;
-  readonly onReload: () => void;
+  readonly onReload: () => void | Promise<RoleSummary | null>;
 }
 
 export function RoleCapabilities({

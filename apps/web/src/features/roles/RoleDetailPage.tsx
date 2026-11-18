@@ -87,13 +87,15 @@ export function RoleDetailPage({
     setError(null);
     try {
       const next = await chatApi.getRole(roleId);
-      if (requestId !== request.current || next.roleId !== roleId) return;
+      if (requestId !== request.current || next.roleId !== roleId) return null;
       setRole(next);
       onObjectTitle(next.name || '未命名角色');
+      return next;
     } catch (loadError) {
-      if (requestId !== request.current) return;
+      if (requestId !== request.current) return null;
       setRole(null);
       setError(loadError instanceof Error ? loadError.message : String(loadError));
+      return null;
     } finally {
       if (requestId === request.current) setLoading(false);
     }
@@ -275,7 +277,7 @@ export function RoleDetailPage({
           credentialsLoading={credentialsLoading}
           credentialsError={credentialsError}
           onChanged={changed}
-          onReload={() => void load()}
+          onReload={load}
         />
       ) : (
         <RoleSettings
