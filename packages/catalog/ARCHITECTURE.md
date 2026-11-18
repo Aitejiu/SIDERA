@@ -43,7 +43,7 @@ server 只应用迁移和注入连接，不直接查询这些表。草稿允许�
 
 优先级：本轮 `control` → 聊天 `overrides`（仅模型/思考）→ 角色 → 运行配置 → 运行配置的显式 `nativeDefaults`。`fieldSources` 分别记录 `control`、`chat-override`、`role`、`runtime-config`、`native-default` 或 `unresolved`。模型/思考都只是数据选择；未解析时 `runnable=false`，不以隐式 fallback 冒充可用。
 
-Readiness 只读元数据：绑定的 credential 缺失、pending/failed/revoked、`native_account` 或 source 与本宿主选择不一致时列入 missing（`source-unavailable`/`source-mismatch`）；runtime description provider 未注入/抛错标 `runtime-unverified`，没有实际描述标 `runtime-not-registered`。不读 Keychain、不探测安装、不触发模型。角色保存字段与 `resolveExecution` 有效值分开；显式 `null` 清除 override，省略保留。
+Readiness 只读元数据：绑定的 credential 缺失、pending/failed/revoked、`native_account` 或 source 与本宿主选择不一致时列入 missing（`source-unavailable`/`source-mismatch`）；runtime description provider 未注入/抛错标 `runtime-unverified`，没有实际描述标 `runtime-not-registered`。已归档资源在新解析中列入 `resource:<id>:archived`，不生成有效 pin；历史包与既有运行副本保持可读。不读 Keychain、不探测安装、不触发模型。角色保存字段与 `resolveExecution` 有效值分开；显式 `null` 清除 override，省略保留。
 
 `scopeId` 使用 roleId 作为不透明配置作用域；不引入 chatId、Task、WorkerItem 依赖。`configHash` 覆盖角色/运行配置 revision、settings 与字段来源，供回溯。
 
@@ -51,9 +51,9 @@ Readiness 只读元数据：绑定的 credential 缺失、pending/failed/revoked
 
 资源身份/修订仍复用 UUID + append-only revision；`ownership` 在创建时固定为 shared 或 role，metadata PATCH 不能改变。角色绑定仍只写 `RoleDraft.resources: ResourceRef[]`，显式修订；保存新包不会自动升级角色。
 
-Skill body 为 `workbench-skill-v1`：最多 128 files、单文件 256KiB、总 2MiB；路径/大小/UTF-8/base64/frontmatter 由 Runtime 公开纯 ABI helper 校验。包写在 `resourceRoot` 的独占 staging，完整文件加 manifest 后 rename 到唯一 commit 目录，再由一个同步 SQLite 事务追加 revision/head；冲突/失败只清理本次独占 staging/final。读取校验 manifest、每项 byte/hash、受控路径与 symlink；损坏整体拒绝，不返回部分正文。
+Skill body 为 `workbench-skill-v1`：最多 128 files、单文件 256KiB、总 2MiB；路径/大小/UTF-8/base64/frontmatter 由 Runtime 公开纯 ABI helper 校验。包写在 `resourceRoot` 的独占 staging，完整文件加 manifest 后 rename 到唯一 commit 目录，再由一个同步 SQLite 事务追加 revision/head；冲突/失败只清理本次独占 staging/final。读取先核对持久化 manifest 的 ABI/预算/摘要，再以 owned `resourceRoot` 为锚检查 `commits`、commit、`manifest.json`、`files` 及每层相对路径均为真实目录/文件且无符号链接；磁盘 manifest 必须在读取预算内并与持久化 JSON 完全一致。每项 byte/hash 与整体 packageHash 校验失败时整体 `resource_package_damaged`，不读取 commit 外正文，不返回部分内容。
 
-MCP body 为 `workbench-mcp-v1`：严格 stdio（绝对 command 数组、cwd、literal/secret env）或 http（URL、headers）定义，`enabled` 显式；不接受 timeout/OAuth/pool/codemode 或未知字段。服务器计算 digest；普通 DTO 不返回 command/env/headers。旧 `configuration` 路径/hash/transport 仅为兼容查看，不能冒充可信 body。
+MCP body 为 `workbench-mcp-v1`：严格 stdio（bounded command 数组、`shell=false`、cwd、literal/secret env）或 http（URL、headers）定义，`enabled` 显式；不接受 timeout/OAuth/pool/codemode 或未知字段。`command[0]` 可为 PATH 名或显式路径；target 可显式声明自己的 PATH/HOME/XDG/NODE_OPTIONS/LD_PRELOAD 等，但只写入 descriptor→target env，不继承未声明父变量，也不能借用 Runtime 内部 source/模型命名空间。stdio literal 原样传递（含 `{env:...}`），HTTP 解释的 URL/header literal 仍拒绝插值。服务器计算 digest；普通 DTO 不返回 command/env/headers。旧 `configuration` 路径/hash/transport 仅为兼容查看，不能冒充可信 body。
 
 `readResourcePackage` 的 manage 上下文可读 shared 或匹配 owner 的 role 资源；execute 上下文必须带 runtimeId、scopeId、captured roleRevision 与精确 ResourceRef，并核对历史角色修订确实绑定该 ref。管理/执行正文读取都先过 `ResourceAuthorizer`，默认 deny。metadata/list/resolve 不读包文件、不读 vault。
 

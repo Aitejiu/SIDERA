@@ -108,24 +108,8 @@ const UUID_PATTERN =
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-const RESERVED_ENV = new Set([
-  'PATH',
-  'HOME',
-  'TMPDIR',
-  'LANG',
-  'LC_ALL',
-  'SHELL',
-  'NODE_OPTIONS',
-  'LD_PRELOAD',
-  'LD_LIBRARY_PATH',
-  'DBUS_SESSION_BUS_ADDRESS',
-  'XDG_CONFIG_HOME',
-  'XDG_DATA_HOME',
-  'XDG_STATE_HOME',
-  'XDG_CACHE_HOME',
-  'OPENCODE_CONFIG_DIR',
-  'WORKBENCH_OPENCODE_MODEL_KEY'
-]);
+const INTERNAL_ENV = /^(?:WORKBENCH_MCP_SECRET_|WORKBENCH_MCP_SLOT_)/;
+
 const INTERPOLATION = /\{(?:env|file):/i;
 
 function invalid(message: string, field?: string): never {
@@ -415,12 +399,14 @@ export function validateSkillPackage(input: unknown): ValidatedSkillPackage {
   };
 }
 
-function readMcpValue(value: unknown, field: string): McpValue {
+function readMcpValue(value: unknown, field: string, nativeInterpreted: boolean): McpValue {
   if (!isRecord(value)) invalid('value must be an object', field);
   if (value.kind === 'literal') {
     exactKeys(value, ['kind', 'value'], field);
     const literal = requiredString(value, 'value', { maxBytes: 16 * 1024, nonBlank: false });
-    if (INTERPOLATION.test(literal)) invalid('literal must not use native interpolation', field);
+    if (nativeInterpreted && INTERPOLATION.test(literal)) {
+      invalid('literal must not use native interpolation', field);
+    }
     return { kind: 'literal', value: literal };
   }
   if (value.kind === 'secret') {
@@ -440,20 +426,25 @@ function readMcpMap(
 ): Readonly<Record<string, McpValue>> {
   if (value === undefined) return {};
   if (!isRecord(value) || Object.keys(value).length > 64) invalid('map is invalid', field);
-  const result: Record<string, McpValue> = {};
+  const result: Record<string, McpValue> = Object.create(null) as Record<string, McpValue>;
+  const nativeInterpreted = kind === 'headers';
   const seen = new Set<string>();
   for (const [key, raw] of Object.entries(value)) {
     const normalized = kind === 'headers' ? key.toLowerCase() : key;
     if (seen.has(normalized)) invalid('duplicate key', `${field}.${key}`);
     seen.add(normalized);
     if (kind === 'environment') {
-      if (!ENV_NAME.test(key) || RESERVED_ENV.has(key.toUpperCase())) {
+      if (
+        !ENV_NAME.test(key) ||
+        key === 'WORKBENCH_OPENCODE_MODEL_KEY' ||
+        INTERNAL_ENV.test(key)
+      ) {
         invalid('unsafe environment name', `${field}.${key}`);
       }
     } else if (!HEADER_NAME.test(key)) {
       invalid('unsafe header name', `${field}.${key}`);
     }
-    result[key] = readMcpValue(raw, `${field}.${key}`);
+    result[key] = readMcpValue(raw, `${field}.${key}`, nativeInterpreted);
   }
   return result;
 }
@@ -475,7 +466,6 @@ export function validateMcpDefinition(input: unknown): ValidatedMcpDefinition {
     ) {
       invalid('command must be a bounded string array', 'command');
     }
-    if (!input.command[0].startsWith('/')) invalid('command executable must be absolute', 'command');
     const cwd = optionalString(input, 'cwd', { maxBytes: 4096 });
     if (cwd !== undefined && !cwd.startsWith('/')) invalid('cwd must be absolute', 'cwd');
     const environment = readMcpMap(input.environment, 'environment', 'environment');

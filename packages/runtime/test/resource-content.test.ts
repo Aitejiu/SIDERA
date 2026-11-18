@@ -146,6 +146,68 @@ describe('MCP definition ABI', () => {
     expect(http.credentialIds).toEqual(['22222222-2222-4222-8222-222222222222']);
   });
 
+  it('preserves JSON header/env keys such as __proto__ as own data', () => {
+    const credentialId = '33333333-3333-4333-8333-333333333333';
+    const input = JSON.parse(
+      `{"format":"workbench-mcp-v1","transport":"http","enabled":true,"url":"http://127.0.0.1:1/mcp",` +
+      `"headers":{"__proto__":{"kind":"secret","credentialId":"${credentialId}"}}}` 
+    );
+    const value = validateMcpDefinition(input);
+    expect(Object.prototype.hasOwnProperty.call(value.definition.headers, '__proto__')).toBe(true);
+    expect(value.credentialIds).toEqual([credentialId]);
+    const env = JSON.parse(
+      `{"format":"workbench-mcp-v1","transport":"stdio","enabled":true,"command":["node"],` +
+      `"environment":{"__proto__":{"kind":"literal","value":"kept"}}}` 
+    );
+    const envValue = validateMcpDefinition(env);
+    expect(Object.prototype.hasOwnProperty.call(envValue.definition.environment, '__proto__')).toBe(true);
+  });
+
+  it('allows target PATH/XDG/NODE_OPTIONS and PATH-resolved command names', () => {
+    const value = validateMcpDefinition({
+      format: MCP_DEFINITION_FORMAT,
+      transport: 'stdio',
+      enabled: true,
+      command: ['node', '--version'],
+      environment: {
+        PATH: { kind: 'literal', value: '/usr/bin:/bin' },
+        XDG_CONFIG_HOME: { kind: 'literal', value: '/tmp/owned-target-config' },
+        NODE_OPTIONS: { kind: 'literal', value: '--no-warnings' },
+        LD_PRELOAD: { kind: 'literal', value: '' }
+      }
+    });
+    expect(value.definition.command[0]).toBe('node');
+    expect(value.definition.environment?.XDG_CONFIG_HOME).toEqual({
+      kind: 'literal',
+      value: '/tmp/owned-target-config'
+    });
+    expect(() =>
+      validateMcpDefinition({
+        format: MCP_DEFINITION_FORMAT,
+        transport: 'stdio',
+        enabled: true,
+        command: ['node'],
+        environment: {
+          WORKBENCH_OPENCODE_MODEL_KEY: { kind: 'literal', value: 'borrowed' }
+        }
+      })
+    ).toThrow();
+  });
+
+  it('passes stdio target literals through without Native interpolation', () => {
+    const value = validateMcpDefinition({
+      format: MCP_DEFINITION_FORMAT,
+      transport: 'stdio',
+      enabled: true,
+      command: ['node'],
+      environment: { MCP_LITERAL: { kind: 'literal', value: '{env:SHOULD_NOT_EXPAND}' } }
+    });
+    expect(value.definition.environment?.MCP_LITERAL).toEqual({
+      kind: 'literal',
+      value: '{env:SHOULD_NOT_EXPAND}'
+    });
+  });
+
   it('rejects unknown fields, injection literals, unsafe env/url and invalid credentials', () => {
     expect(() =>
       validateMcpDefinition({
@@ -162,7 +224,7 @@ describe('MCP definition ABI', () => {
         transport: 'stdio',
         enabled: true,
         command: ['/usr/bin/node'],
-        environment: { NODE_OPTIONS: { kind: 'literal', value: '--require=x' } }
+        environment: { WORKBENCH_MCP_SECRET_X: { kind: 'literal', value: 'borrowed' } }
       })
     ).toThrow();
     expect(() =>
@@ -171,6 +233,14 @@ describe('MCP definition ABI', () => {
         transport: 'http',
         enabled: true,
         url: 'http://user:pass@127.0.0.1/mcp'
+      })
+    ).toThrow();
+    expect(() =>
+      validateMcpDefinition({
+        format: MCP_DEFINITION_FORMAT,
+        transport: 'http',
+        enabled: true,
+        url: 'http://127.0.0.1/{env:PARENT}'
       })
     ).toThrow();
     expect(() =>
@@ -187,7 +257,7 @@ describe('MCP definition ABI', () => {
         format: MCP_DEFINITION_FORMAT,
         transport: 'stdio',
         enabled: true,
-        command: ['node', 'server.mjs']
+        command: ['node', 1] as never
       })
     ).toThrow();
     expect(() =>

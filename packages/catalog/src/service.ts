@@ -413,6 +413,10 @@ export class SqliteCatalogService implements CatalogService {
         missing.push(`resource:${reference.resourceId}:ownership`);
         continue;
       }
+      if (resource.archived) {
+        missing.push(`resource:${reference.resourceId}:archived`);
+        continue;
+      }
       if (resource.name.trim() === '') missing.push(`resource:${reference.resourceId}:name`);
       if (resource.kind === undefined) {
         missing.push(`resource:${reference.resourceId}:kind`);

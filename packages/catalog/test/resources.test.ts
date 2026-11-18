@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, unlinkSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -271,6 +271,33 @@ describe('resource packages', () => {
     db.close();
   });
 
+  it('rejects a parent-directory symlink that preserves file bytes', async () => {
+    const db = createDatabase();
+    const root = path.join(temporaryDirectory(), 'catalog-resources');
+    const service = makeService(db, { root });
+    const skill = await service.createResource({ kind: 'skill', name: 'parent-symlink' });
+    const saved = await service.saveResourcePackage(
+      skill.resourceId,
+      skill.revision,
+      { actor: 'local-owner', action: 'manage' },
+      skillPackage('parent-symlink')
+    );
+    const row = db
+      .prepare('SELECT commit_id FROM catalog_resource_revisions WHERE resource_id = ? AND revision = ?')
+      .get(skill.resourceId, saved.revision) as { commit_id: string };
+    const inside = path.join(root, 'commits', row.commit_id, 'files', 'references');
+    const outside = path.join(temporaryDirectory(), 'outside-references');
+    renameSync(inside, outside);
+    symlinkSync(outside, inside, 'dir');
+    await expect(
+      service.readResourcePackage(
+        { resourceId: skill.resourceId, revision: saved.revision },
+        { actor: 'local-owner', action: 'manage' }
+      )
+    ).rejects.toMatchObject({ code: 'resource_package_damaged' });
+    db.close();
+  });
+
   it('default-deny authorizes before writing or reading package bytes', async () => {
     const db = createDatabase();
     const root = path.join(temporaryDirectory(), 'catalog-resources');
@@ -500,6 +527,37 @@ describe('MCP definitions and credential usage', () => {
     expect((await service.listCredentials()).find((item) => item.credentialId === model.credentialId)?.usage).toBe(
       'model-provider'
     );
+    db.close();
+  });
+});
+
+describe('resource archive resolution', () => {
+  it('does not emit a new execution pin for an archived bound resource', async () => {
+    const db = createDatabase();
+    const root = path.join(temporaryDirectory(), 'catalog-resources');
+    const service = makeService(db, { root });
+    const mcp = await service.createResource({ kind: 'mcp', name: 'archived-mcp' });
+    const saved = await service.saveResourcePackage(
+      mcp.resourceId,
+      mcp.revision,
+      { actor: 'local-owner', action: 'manage' },
+      mcpDefinition()
+    );
+    const role = await configuredRole(service, [
+      { resourceId: mcp.resourceId, revision: saved.revision }
+    ]);
+    const before = await service.resolveExecution({
+      roleRef: { roleId: role.roleId, revision: role.revision }
+    });
+    expect(before.runnable).toBe(true);
+    expect(before.settings.mcp).toHaveLength(1);
+    await service.archiveResource(mcp.resourceId, saved.revision);
+    const after = await service.resolveExecution({
+      roleRef: { roleId: role.roleId, revision: role.revision }
+    });
+    expect(after.runnable).toBe(false);
+    expect(after.settings.mcp).toEqual([]);
+    expect(after.missing).toContain(`resource:${mcp.resourceId}:archived`);
     db.close();
   });
 });
