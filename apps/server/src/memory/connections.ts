@@ -44,6 +44,8 @@ export interface MemoryConnectionServiceOptions {
   readonly resolveEngine?: () => MemoryEngine;
   /** Test seam for the same read-only access checks; production defaults to fs. */
   readonly access?: (path: string, mode: number) => void;
+  /** Test seam for the same mkdir errno classification; production defaults to fs. */
+  readonly mkdir?: (path: string, mode: number) => void;
 }
 
 export interface RuntimeDefinition {
@@ -82,6 +84,7 @@ export class MemoryConnectionService {
   readonly #root: string;
   readonly #resolveEngine: () => MemoryEngine;
   readonly #access: (path: string, mode: number) => void;
+  readonly #mkdir: (path: string, mode: number) => void;
 
   constructor(options: MemoryConnectionServiceOptions) {
     if (typeof options.root !== 'string' || !path.isAbsolute(options.root)) {
@@ -91,6 +94,7 @@ export class MemoryConnectionService {
     this.#root = path.resolve(options.root);
     this.#resolveEngine = options.resolveEngine ?? resolveMemoryEngine;
     this.#access = options.access ?? accessSync;
+    this.#mkdir = options.mkdir ?? ((target, mode) => mkdirSync(target, { mode }));
   }
 
   #engine(): MemoryEngine {
@@ -136,8 +140,13 @@ export class MemoryConnectionService {
         throw new MemoryConnectionError('memory_path_unavailable', 'The memory connection path cannot be inspected.');
       }
     }
-    try { mkdirSync(directory, { mode: 0o700 }); }
-    catch { throw new MemoryConnectionError('memory_path_collision', 'The memory connection path already exists or cannot be created.'); }
+    try { this.#mkdir(directory, 0o700); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+        throw new MemoryConnectionError('memory_path_collision', 'The memory connection path already exists.');
+      }
+      throw new MemoryConnectionError('memory_path_unavailable', 'The memory connection path cannot be created.');
+    }
     const file = path.join(directory, 'memory.jsonl');
     try {
       const fd = openSync(file, 'wx', 0o600);

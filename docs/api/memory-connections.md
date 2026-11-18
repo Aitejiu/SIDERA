@@ -81,4 +81,4 @@ Stable host reason codes:
 | `memory_connection_revision_conflict` | 409 | archive expectedRevision is stale |
 | `memory_data_unavailable` | 503 | existing data file is missing, symlinked, or not usable |
 
-No error or summary exposes MCP command/environment/headers, a secret, or an absolute data path.
+Only an actual existing target (`EEXIST`) is `memory_path_collision` (409); permission, read-only filesystem, symlink, and other creation failures are `memory_path_unavailable` (503). No error or summary exposes MCP command/environment/headers, a secret, or an absolute data path.

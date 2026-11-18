@@ -1,4 +1,4 @@
-import { accessSync, existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -53,7 +53,7 @@ const engine: MemoryEngine = {
   name: 'server-memory', version: '2.1.1', transport: 'stdio',
   nodePath: '/usr/bin/node', entryPath: '/opt/memory/dist/index.js', entrySha256: 'a'.repeat(64)
 };
-function makeService(options: { readonly idFactory?: () => string; readonly resolveEngine?: () => MemoryEngine; readonly access?: (path: string, mode: number) => void } = {}) {
+function makeService(options: { readonly idFactory?: () => string; readonly resolveEngine?: () => MemoryEngine; readonly access?: (path: string, mode: number) => void; readonly mkdir?: (path: string, mode: number) => void } = {}) {
   const db = database();
   const catalogRoot = path.join(temporaryDirectory(), 'catalog-resources');
   const dataRoot = path.join(temporaryDirectory(), 'memory-connections');
@@ -69,7 +69,8 @@ function makeService(options: { readonly idFactory?: () => string; readonly reso
     catalog,
     root: dataRoot,
     resolveEngine: options.resolveEngine ?? (() => engine),
-    ...(options.access === undefined ? {} : { access: options.access })
+    ...(options.access === undefined ? {} : { access: options.access }),
+    ...(options.mkdir === undefined ? {} : { mkdir: options.mkdir })
   });
   return { db, catalog, service, dataRoot };
 }
@@ -219,6 +220,20 @@ describe('MemoryConnectionService', () => {
     expect(existsSync(file)).toBe(true);
     denied = undefined;
     expect((await service.get(created.connectionId)).status).toBe('ready');
+    db.close();
+  });
+
+  it('classifies connection mkdir EACCES as unavailable, not collision', async () => {
+    const id = '00000000-0000-4000-8000-000000000001';
+    const { db, service } = makeService({
+      idFactory: () => id,
+      mkdir: (target, mode) => {
+        if (path.basename(target) === id) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+        mkdirSync(target, { mode });
+      }
+    });
+    await expect(service.create({ name: 'Permission denied' })).rejects.toMatchObject({ code: 'memory_path_unavailable' });
+    expect((await service.list()).length).toBe(0);
     db.close();
   });
 
