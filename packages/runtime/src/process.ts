@@ -224,15 +224,15 @@ function identityComplete(
 
 /**
  * One observation decides whether a recorded child is still the owned process.
- * A readable stat with a different start generation proves the recorded process
- * is gone. The same generation needs both startTicks and cmdlineHash; any
- * unreadable or incomplete identity is unknown, never exited.
+ * Independent exit evidence is checked first: a Z/X state or stat-unreadable
+ * with signal 0 ESRCH confirms the process is gone even when the recorded
+ * identity is incomplete. A live pid then needs both startTicks and
+ * cmdlineHash; incomplete or unreadable identity is unknown, never exited.
  */
 function classifyOwnedPid(
   pid: number,
   expected: { readonly startTicks?: string; readonly cmdlineHash?: string } | null | undefined
 ): 'exited' | 'generation_changed' | 'owned' | 'unknown' {
-  if (!identityComplete(expected)) return 'unknown';
   let stat: string;
   try {
     stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
@@ -248,6 +248,7 @@ function classifyOwnedPid(
   if (end < 0) return 'unknown';
   const fields = stat.slice(end + 2).trim().split(/\s+/);
   if (fields[0] === 'Z' || fields[0] === 'X') return 'exited';
+  if (!identityComplete(expected)) return 'unknown';
   const startTicks = fields[19];
   if (startTicks === undefined || !/^\d+$/.test(startTicks)) return 'unknown';
   if (startTicks !== expected.startTicks) return 'generation_changed';

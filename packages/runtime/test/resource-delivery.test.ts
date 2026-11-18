@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { readFileSync, rmSync, statSync } from 'node:fs';
@@ -47,6 +47,25 @@ function statSyncSafe(file: string): boolean {
   } catch {
     return false;
   }
+}
+
+function evidenceDigest(values: readonly string[]): string {
+  const hash = createHash('sha256');
+  for (const value of values) {
+    const bytes = Buffer.from(value, 'utf8');
+    hash.update(String(bytes.length)).update('\0').update(bytes);
+  }
+  return hash.digest('hex');
+}
+
+function envEvidenceDigest(keys: readonly string[], values: Record<string, string>): string {
+  const hash = createHash('sha256');
+  for (const key of keys) {
+    const value = values[key] ?? '';
+    const bytes = Buffer.from(value, 'utf8');
+    hash.update(key).update('\0').update(String(bytes.length)).update('\0').update(bytes);
+  }
+  return hash.digest('hex');
 }
 
 function database(): Database.Database {
@@ -877,10 +896,8 @@ describe('W08 A2 resource delivery', () => {
     for (let index = 0; index < 64; index += 1) {
       literalEnv[`WIDE_ENV_${index}`] = '\u0001'.repeat(16 * 1024);
     }
-    const command = [process.execPath, target, '--summary', summary];
-    for (let index = 0; index < 32; index += 1) {
-      command.push('\u0001'.repeat(16 * 1024));
-    }
+    const wideArgs = Array.from({ length: 32 }, () => '\u0001'.repeat(16 * 1024));
+    const command = [process.execPath, target, '--summary', summary, '--wide-args', ...wideArgs];
     const definition = validateMcpDefinition({
       format: 'workbench-mcp-v1',
       transport: 'stdio',
@@ -932,7 +949,25 @@ describe('W08 A2 resource delivery', () => {
     });
     expect(exit.code).toBe(0);
     const targetSummary = JSON.parse(readFileSync(summary, 'utf8'));
+    const envKeys = Object.keys(literalEnv).sort();
+    const envValues = envKeys.map((key) => literalEnv[key] ?? '');
+    const argLengths = wideArgs.map((value) => Buffer.byteLength(value, 'utf8'));
+    const envLengths = envValues.map((value) => Buffer.byteLength(value, 'utf8'));
     expect(targetSummary.envNames).toEqual(expect.arrayContaining(['WIDE_ENV_0', 'WIDE_ENV_63']));
+    expect(targetSummary.argvEvidence).toEqual({
+      count: 32,
+      lengths: argLengths,
+      totalBytes: argLengths.reduce((sum, value) => sum + value, 0),
+      sha256: evidenceDigest(wideArgs)
+    });
+    expect(targetSummary.envEvidence).toEqual({
+      count: 64,
+      lengths: envLengths,
+      totalBytes: envLengths.reduce((sum, value) => sum + value, 0),
+      sha256: envEvidenceDigest(envKeys, literalEnv)
+    });
+    expect(targetSummary.argvEvidence.totalBytes).toBe(32 * 16 * 1024);
+    expect(targetSummary.envEvidence.totalBytes).toBe(64 * 16 * 1024);
   }, 20_000);
 
   it('preserves the empty-resource preparation path and reports it unavailable after process exit', async () => {

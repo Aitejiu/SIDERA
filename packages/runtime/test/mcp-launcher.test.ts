@@ -144,11 +144,13 @@ describe('production MCP stdio launcher', () => {
     const bytes = Buffer.from(`${JSON.stringify(descriptor)}\n`);
     writeFileSync(descriptorPath, bytes);
     const digest = createHash('sha256').update(bytes).digest('hex');
-    for (const [size, expectedDigest] of [
-      [bytes.length - 1, digest],
-      [bytes.length + 1, digest],
-      [bytes.length, '0'.repeat(64)]
-    ] as const) {
+    const cases = [
+      { size: bytes.length - 1, digest, phase: 'descriptor_size_mismatch' },
+      { size: bytes.length + 1, digest, phase: 'descriptor_size_mismatch' },
+      { size: bytes.length, digest: '0'.repeat(64), phase: 'descriptor_digest_mismatch' }
+    ];
+    for (const [index, item] of cases.entries()) {
+      const stateDir = path.join(root, `state-${index}`);
       const child = spawn(
         process.execPath,
         [
@@ -156,11 +158,11 @@ describe('production MCP stdio launcher', () => {
           '--descriptor',
           descriptorPath,
           '--digest',
-          expectedDigest,
+          item.digest,
           '--size',
-          String(size),
+          String(item.size),
           '--state-dir',
-          path.join(root, 'state'),
+          stateDir,
           '--name',
           'owned-mcp-invalid'
         ],
@@ -171,7 +173,72 @@ describe('production MCP stdio launcher', () => {
       });
       expect(exit.code).toBe(78);
       expect(existsSync(summary)).toBe(false);
+      const stateFile = readdirSync(stateDir).filter((name) => name.endsWith('.json'))
+        .map((name) => path.join(stateDir, name))[0];
+      expect(stateFile).toBeDefined();
+      const state = JSON.parse(readFileSync(stateFile!, 'utf8'));
+      expect(state.phase).toBe(item.phase);
+      expect(state.phase).not.toBe('target_spawn_error');
     }
+  }, 10_000);
+
+  it('reports a synchronous spawn E2BIG as target_spawn_error, not a descriptor error', async () => {
+    const root = temp();
+    const stateDir = path.join(root, 'state');
+    const descriptorPath = path.join(root, 'descriptor.json');
+    const summary = path.join(root, 'target.json');
+    const marker = 'W08_E2BIG_MARKER';
+    const huge = `${marker}_${'x'.repeat(512 * 1024)}`;
+    const descriptor = {
+      schema: 'workbench.runtime-mcp-descriptor-v1',
+      command: [process.execPath, target, huge],
+      cwd: root,
+      baseEnv: ['PATH'],
+      literalEnv: { W08_E2BIG_ENV: 'W08_E2BIG_ENV_VALUE' },
+      secretSlots: {}
+    };
+    const bytes = Buffer.from(`${JSON.stringify(descriptor)}\n`);
+    writeFileSync(descriptorPath, bytes);
+    const child = spawn(
+      process.execPath,
+      [
+        launcher,
+        '--descriptor',
+        descriptorPath,
+        '--digest',
+        createHash('sha256').update(bytes).digest('hex'),
+        '--size',
+        String(bytes.length),
+        '--state-dir',
+        stateDir,
+        '--name',
+        'owned-mcp-e2big'
+      ],
+      {
+        env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? '/tmp' },
+        stdio: ['ignore', 'ignore', 'pipe']
+      }
+    );
+    let stderr = '';
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString('utf8');
+    });
+    const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child.once('exit', (code, signal) => resolve({ code, signal }));
+    });
+    expect(exit).toEqual({ code: 127, signal: null });
+    expect(existsSync(summary)).toBe(false);
+    const stateFile = readdirSync(stateDir).filter((name) => name.endsWith('.json'))
+      .map((name) => path.join(stateDir, name))[0];
+    expect(stateFile).toBeDefined();
+    const state = JSON.parse(readFileSync(stateFile!, 'utf8'));
+    expect(state.phase).toBe('target_spawn_error');
+    expect(state.targetPid).toBeNull();
+    expect(state.targetExit).toBe(127);
+    expect(JSON.stringify(state)).not.toContain(marker);
+    expect(JSON.stringify(state)).not.toContain('W08_E2BIG_ENV_VALUE');
+    expect(stderr).not.toContain(marker);
+    expect(stderr).not.toContain('W08_E2BIG_ENV_VALUE');
   }, 10_000);
 
   it('enters bounded shutdown when the wrapper stdout read end disappears', async () => {

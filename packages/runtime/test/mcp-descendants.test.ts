@@ -530,4 +530,34 @@ describe('owned MCP descendant cleanup', () => {
     harness.db.close();
   }, 10_000);
 
+  it('closes when an owned launcher wrapper has already exited without identity', async () => {
+    const harness = await realOwnerHarness();
+    const wrapper = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
+    await new Promise<void>((resolve) => wrapper.once('exit', () => resolve()));
+    const wrapperPid = wrapper.pid!;
+    const deadline = Date.now() + 1000;
+    while (alive(wrapperPid) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(alive(wrapperPid)).toBe(false);
+    writeFileSync(path.join(harness.stateDirectory, 'exited-wrapper.json'), `${JSON.stringify({
+      schema: 'workbench.runtime-mcp-launch-state-v1',
+      name: 'exited-wrapper',
+      ownerPid: harness.ownerPid,
+      ownerIdentity: harness.ownerIdentity,
+      targetPid: null,
+      targetIdentity: null,
+      wrapperPid,
+      wrapperIdentity: null
+    })}\n`);
+    installKillFault();
+
+    await expect(harness.manager.closeProcess(harness.lease.process.processId)).resolves.toBeDefined();
+
+    expect(fsFault.signals.filter((entry) => entry.pid === wrapperPid)).toEqual([]);
+    expect(harness.store.getProcess(harness.lease.process.processId)?.state).toBe('closed');
+    await harness.manager.dispose().catch(() => undefined);
+    harness.db.close();
+  }, 10_000);
+
 });

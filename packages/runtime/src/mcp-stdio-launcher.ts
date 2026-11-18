@@ -353,6 +353,7 @@ function shutdown(reason: string): void {
   }
 }
 
+let spawnFailed = false;
 try {
   const fd = openSync(args.descriptorPath, 'r');
   let bytes: Buffer;
@@ -377,11 +378,17 @@ try {
     wrapperIdentity: linuxIdentity(process.pid) ?? null
   };
   writeState({ phase: 'starting' });
-  const child = spawn(descriptor.command[0]!, descriptor.command.slice(1), {
-    cwd: descriptor.cwd,
-    env,
-    stdio: ['pipe', 'pipe', 'ignore']
-  });
+  let child: ChildProcessByStdio<Writable, Readable, null>;
+  try {
+    child = spawn(descriptor.command[0]!, descriptor.command.slice(1), {
+      cwd: descriptor.cwd,
+      env,
+      stdio: ['pipe', 'pipe', 'ignore']
+    });
+  } catch {
+    spawnFailed = true;
+    throw new Error('launcher_spawn_failed');
+  }
   target = child;
   targetPid = child.pid ?? null;
   if (child.pid !== undefined) {
@@ -415,7 +422,11 @@ try {
   process.on('SIGTERM', () => shutdown('wrapper_SIGTERM'));
   process.on('SIGINT', () => shutdown('wrapper_SIGINT'));
 } catch (error) {
-  fail(error instanceof Error && error.message.startsWith('launcher_invalid:')
-    ? error.message.slice('launcher_invalid:'.length)
-    : 'descriptor_error');
+  if (spawnFailed) {
+    finish('target_spawn_error', 127, null);
+  } else {
+    fail(error instanceof Error && error.message.startsWith('launcher_invalid:')
+      ? error.message.slice('launcher_invalid:'.length)
+      : 'descriptor_error');
+  }
 }
