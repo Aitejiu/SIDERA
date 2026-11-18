@@ -86,3 +86,9 @@ MCP body 为 `workbench-mcp-v1`：严格 stdio（bounded command 数组、`shell
 | `RunStart` / `StartReceipt` | Runtime 模块，非 catalog | catalog 只解析设置，不启动执行 |
 
 字段命名按工作台规范，不宣称与 SIDERA v1 wire 兼容；未来由宿主适配层映射。
+
+## Managed memory preset (W09 A1)
+
+`CatalogModule.managedMemory` is an optional host-only capability exposed only when a real Catalog database and `resourceRoot` package store are configured; it is not on the injectable HTTP `CatalogService` interface. `managedMemory.create(draft, prepareDefinition)` validates `name/description/ownership`, generates the resource UUID, and passes the existing manage `ResourceAuthorizer` before invoking the host callback that may create a private memory data path. The callback returns an ordinary `workbench-mcp-v1` definition; Catalog validates it, stores the MCP body, and publishes the first resource revision in the existing single SQLite transaction. A failure never publishes an empty resource or returns a bindable success.
+
+Managed resources use `kind:'mcp'` and the fixed host marker `configuration.workbenchPreset: 'memory-connection-v1'`. Generic `createResource`/`updateResource` must not set or remove the marker; generic update and package PUT on a managed resource are rejected. Generic manage package GET does not return managed command/environment; execute-context reads remain available for W08 Runtime delivery under the existing exact execute authorization. The fixed `kind:'memory'` metadata kind remains non-publishable and non-resolving; it is not a second connection type. Archive uses the existing resource rules and never deletes engine data.

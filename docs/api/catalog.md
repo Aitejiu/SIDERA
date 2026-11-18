@@ -79,3 +79,11 @@ The initial product is loopback-only. Mutations require an actual loopback socke
 ## Composition with another product
 
 A host such as SIDERA can map its Profile/Resource references to these explicit role/resource references and consume the runtime's separate execution API. The catalog does not need that host's task database or browser session. Keep one configuration source of truth; do not maintain writable mirrored Profile tables. Legacy Run, single-round workbench execution, and native Session are separate identities and require an explicit host mapping.
+
+## Managed memory presets (W09 A1)
+
+`CatalogModule.managedMemory` is a host-only, optional publication port; it is not part of the injectable `CatalogService` HTTP contract. When the host provides both a Catalog database and a package root, `managedMemory.create({name, description?, ownership?}, prepareDefinition)` validates the draft, allocates the resource UUID, runs the existing manage `ResourceAuthorizer`, then asks the host to prepare the private data path and return a `workbench-mcp-v1` definition. The returned MCP body is validated and the resource's first revision is committed in the same transaction. The callback is never called after a denied authorization, and a failed callback does not create a public resource or bindable success.
+
+Managed rows have `kind: 'mcp'` and the fixed marker `configuration.workbenchPreset: 'memory-connection-v1'`. The marker is reserved for this host-only path: generic resource create/update cannot set or remove it, generic update and package PUT on a managed row are rejected, and generic manage package GET does not return its command/environment. Execute-context package reads remain available under the existing exact role/resource/authorization checks. `resolveExecution` emits an ordinary `McpPin`, so ordinary W08 Runtime delivery is reused; there is no memory-specific Runtime branch.
+
+The legacy `kind: 'memory'` remains metadata-only: it has no supported package body and is omitted from effective Skill/MCP pins. It is not the managed memory connection type. Archive follows the existing resource rules and never deletes the host data directory.

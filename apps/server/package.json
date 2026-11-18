@@ -16,6 +16,7 @@
   ],
   "dependencies": {
     "@fastify/static": "8.3.0",
+    "@modelcontextprotocol/server-memory": "2.1.1",
     "@workbench/catalog": "0.1.0",
     "@workbench/chat": "0.1.0",
     "@workbench/runtime": "0.1.0",

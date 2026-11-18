@@ -30,10 +30,14 @@ import {
   type RuntimeSecretReader
 } from '@workbench/runtime';
 
+import { MemoryConnectionService, isManagedMemorySummary } from './memory/connections.js';
+import type { MemoryEngine } from './memory/engine.js';
+
 export interface WorkbenchModules {
   readonly runtime: RuntimeModule;
   readonly catalog: CatalogModule;
   readonly chat: ChatModule;
+  readonly memoryConnections?: MemoryConnectionService;
 }
 
 export interface CreateWorkbenchModulesOptions {
@@ -57,6 +61,9 @@ export interface CreateWorkbenchModulesOptions {
   readonly chatDatabase?: ChatDatabase;
   readonly chatDefaultWorkspaceDirectory?: string;
   readonly chatPollIntervalMs?: number;
+  /** Product-owned mutable memory root; omitted leaves managed memory unavailable. */
+  readonly memoryConnectionsRoot?: string;
+  readonly memoryEngine?: () => MemoryEngine;
 }
 
 /**
@@ -67,6 +74,7 @@ export function createWorkbenchModules(
   options: CreateWorkbenchModulesOptions = {}
 ): WorkbenchModules {
   let catalogModule: CatalogModule | undefined;
+  let memoryConnections: MemoryConnectionService | undefined;
   const secretReader: RuntimeSecretReader =
     options.runtimeSecretReader ??
     ({
@@ -136,6 +144,15 @@ export function createWorkbenchModules(
           if (!('definition' in body)) {
             throw new Error('Catalog returned a non-MCP body for an MCP pin.');
           }
+          if (memoryConnections !== undefined && catalogModule !== undefined) {
+            const summary = await catalogModule.service.getResource({
+              resourceId: pin.resourceId!,
+              revision: pin.revision!
+            });
+            if (isManagedMemorySummary(summary)) {
+              await memoryConnections.assertRuntimeDefinition({ summary, definition: body });
+            }
+          }
           mcp.push({ pin, definition: body });
         }
         return { skills, mcp };
@@ -185,10 +202,18 @@ export function createWorkbenchModules(
         })
       : createCatalogModule();
   catalogModule = catalog;
+  if (options.memoryConnectionsRoot !== undefined) {
+    memoryConnections = new MemoryConnectionService({
+      catalog,
+      root: options.memoryConnectionsRoot,
+      ...(options.memoryEngine === undefined ? {} : { resolveEngine: options.memoryEngine })
+    });
+  }
 
   return {
     runtime,
     catalog,
+    ...(memoryConnections === undefined ? {} : { memoryConnections }),
     chat: createChatModule({
       ...(options.chatService === undefined ? {} : { service: options.chatService }),
       ...(options.chatDatabase === undefined ? {} : { database: options.chatDatabase }),

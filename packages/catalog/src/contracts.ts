@@ -32,6 +32,22 @@ export interface CredentialRef {
 }
 
 export type ResourceKind = 'skill' | 'mcp' | 'integration' | 'memory';
+export const MANAGED_MEMORY_PRESET = 'memory-connection-v1' as const;
+export type ManagedMemoryPreset = typeof MANAGED_MEMORY_PRESET;
+export interface ManagedMemoryDraft {
+  readonly name: string;
+  readonly description?: string;
+  readonly ownership?: ResourceOwnership;
+}
+export type ManagedMemoryPrepareDefinition = (resourceId: Uuid) => Promise<McpDefinition> | McpDefinition;
+export interface ManagedMemoryService {
+  create(draft: ManagedMemoryDraft, prepareDefinition: ManagedMemoryPrepareDefinition): Promise<ResourceSummary>;
+}
+export function isManagedMemoryPreset(
+  configuration: Readonly<Record<string, unknown>> | undefined
+): boolean {
+  return configuration?.workbenchPreset === MANAGED_MEMORY_PRESET;
+}
 export type CredentialUsage = 'model-provider' | 'mcp';
 
 export type ResourceOwnership =

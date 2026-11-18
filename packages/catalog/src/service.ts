@@ -13,6 +13,8 @@ import { validateMcpDefinition, validateSkillPackage } from '@workbench/runtime'
 
 import {
   CatalogModuleError,
+  MANAGED_MEMORY_PRESET,
+  isManagedMemoryPreset,
   type CatalogService,
   type CredentialDraft,
   type CredentialReadContext,
@@ -21,6 +23,8 @@ import {
   type CredentialSummary,
   type CredentialUsage,
   type LocalCredentialSource,
+  type ManagedMemoryDraft,
+  type ManagedMemoryPrepareDefinition,
   type McpPackageSummary,
   type ResourceAuthorizeContext,
   type ResourceAuthorizer,
@@ -695,7 +699,89 @@ export class SqliteCatalogService implements CatalogService {
 
   async createResource(draft: ResourceDraft): Promise<ResourceSummary> {
     const fields = this.#resourceFields(draft);
+    if (isManagedMemoryPreset(fields.configuration)) {
+      throw new CatalogModuleError(
+        'invalid_request',
+        'The managed memory preset marker is reserved for the host-only publication path.',
+        'managed_memory_preset_forbidden'
+      );
+    }
     return this.#resourceSummary(this.#store.createResource(this.#idFactory(), fields));
+  }
+
+  async createManagedMemory(
+    draft: ManagedMemoryDraft,
+    prepareDefinition: ManagedMemoryPrepareDefinition
+  ): Promise<ResourceSummary> {
+    if (typeof prepareDefinition !== 'function') invalid("'prepareDefinition' must be a function.");
+    const record = readObject(draft, 'managedMemory', ['name', 'description', 'ownership']);
+    const name = readOptionalString(record, 'name', { maximum: 200 });
+    if (name === undefined || name.trim() === '') {
+      invalid("'name' is required.", { field: 'name' });
+    }
+    const description =
+      readOptionalString(record, 'description', { maximum: 4_000, allowEmpty: true, multiline: true }) ?? '';
+    const ownership = this.#readOwnership(record.ownership ?? { kind: 'shared' });
+    const store = this.#resourceStore;
+    if (!store) {
+      throw new CatalogModuleError(
+        'resource_store_unavailable',
+        'No resource package store is configured for this host.',
+        'resource_store_unavailable'
+      );
+    }
+    const resourceId = this.#idFactory();
+    const preview: ResourceRecord = {
+      resourceId,
+      revision: 1,
+      kind: 'mcp',
+      name,
+      description,
+      ownership,
+      configuration: { workbenchPreset: MANAGED_MEMORY_PRESET },
+      createdAt: '',
+      updatedAt: '',
+      archived: false
+    };
+    // Authorization precedes any host callback that may create a private path.
+    await this.#authorizeResource(
+      preview,
+      'manage',
+      ownership.kind === 'role' ? ownership.roleId : undefined
+    );
+    const definition = await prepareDefinition(resourceId);
+    let validated;
+    try {
+      validated = validateMcpDefinition(definition);
+    } catch {
+      throw new CatalogModuleError(
+        'invalid_request',
+        'The managed memory definition is invalid.',
+        'managed_memory_definition_invalid',
+        { resourceId }
+      );
+    }
+    const body = store.saveMcpDefinition(validated);
+    try {
+      const created = this.#store.createResource(resourceId, {
+        kind: 'mcp',
+        name,
+        description,
+        ownership,
+        configuration: { workbenchPreset: MANAGED_MEMORY_PRESET },
+        body
+      });
+      return this.#resourceSummary(created);
+    } catch (error) {
+      store.discard(body);
+      if (error instanceof CatalogModuleError) throw error;
+      throw new CatalogModuleError(
+        'catalog_unavailable',
+        'Managed memory publication failed.',
+        'managed_memory_publish_failed',
+        { resourceId }
+      );
+    }
   }
 
   async updateResource(
@@ -707,7 +793,22 @@ export class SqliteCatalogService implements CatalogService {
     const expected = readPositiveInt(expectedRevision, 'expectedRevision');
     const current = this.#store.getResource(id);
     if (!current) throw notFoundWithCode('resource_not_found', 'Resource', id);
+    if (isManagedMemoryPreset(current.configuration)) {
+      throw new CatalogModuleError(
+        'forbidden',
+        'Managed memory resources cannot be changed through the generic resource API.',
+        'managed_memory_update_denied',
+        { resourceId: id }
+      );
+    }
     const fields = this.#resourceFields(draft, current);
+    if (isManagedMemoryPreset(fields.configuration)) {
+      throw new CatalogModuleError(
+        'invalid_request',
+        'The managed memory preset marker is reserved for the host-only publication path.',
+        'managed_memory_preset_forbidden'
+      );
+    }
     const result = this.#store.updateResource(id, expected, fields);
     if (result.status === 'not_found') throw notFoundWithCode('resource_not_found', 'Resource', id);
     if (result.status === 'conflict') throw conflict('Resource', id, expected, result.currentRevision);
@@ -739,6 +840,14 @@ export class SqliteCatalogService implements CatalogService {
         'resource_body_unsupported',
         'Only skill and MCP resources can have package bodies.',
         'resource_body_unsupported'
+      );
+    }
+    if (isManagedMemoryPreset(current.configuration)) {
+      throw new CatalogModuleError(
+        'forbidden',
+        'Managed memory package bodies are host-only.',
+        'managed_memory_package_denied',
+        { resourceId: id }
       );
     }
     if (
@@ -814,6 +923,14 @@ export class SqliteCatalogService implements CatalogService {
         'resource_body_unsupported',
         'Only skill and MCP resources have package bodies.',
         'resource_body_unsupported'
+      );
+    }
+    if (isManagedMemoryPreset(resource.configuration) && context?.action !== 'execute') {
+      throw new CatalogModuleError(
+        'forbidden',
+        'Managed memory package bodies are not exposed through the generic manage read.',
+        'managed_memory_package_redacted',
+        { resourceId }
       );
     }
     await this.#assertReadContext(resource, { resourceId, revision }, context);

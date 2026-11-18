@@ -47,3 +47,9 @@
 ## 依赖
 
 允许依赖 catalog/chat/runtime 的公开入口、Fastify、better-sqlite3 和 Node 标准库。Web 只消费 HTTP，server 不把存储或原生实现暴露给 Web 构建。
+
+## Managed memory connections (W09 A1)
+
+The product server owns mutable memory data under `dataDir/memory-connections/<resourceId>/memory.jsonl` (new directory `0700`, empty file `0600`), separate from `catalog-resources`, `runtime`, and the project workspace. `MemoryConnectionService` wraps `CatalogModule.managedMemory` and exposes `GET/POST /api/memory-connections`, `GET /api/memory-connections/:resourceId`, and `POST /api/memory-connections/:resourceId/archive`. POST accepts only `name`, optional `description`, and optional ownership; it never accepts a path or command. The service uses the fixed `@modelcontextprotocol/server-memory@2.1.1` entry as an absolute `[node, entry]` array with the only environment field `MEMORY_FILE_PATH` pointing at that connection's file. It does not import or start the engine.
+
+The production `RuntimeResourceReader` checks managed presets after the exact Catalog execute authorization and before Runtime reads MCP secrets or starts/reuses a Native process. It verifies the installed engine, the exact expected definition, and the owned regular data file/read-write access; missing or unsafe state rejects the reader without creating a directory, empty graph, or alternate path. Archive does not inspect or delete data. The response summary exposes no command/environment/header/secret/absolute path. Ordinary MCP delivery remains unchanged; non-product headless hosts that replace the reader do not automatically gain this guard.

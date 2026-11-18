@@ -1,5 +1,9 @@
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
 import Database from 'better-sqlite3';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import {
   catalogMigrations,
@@ -9,6 +13,7 @@ import {
 } from '@workbench/catalog';
 
 import { createWorkbenchModules } from '../src/composition.js';
+import type { MemoryEngine } from '../src/memory/engine.js';
 
 class FakeSecretStore implements SecretStore {
   readonly values = new Map<string, string>();
@@ -32,6 +37,16 @@ class FakeSecretStore implements SecretStore {
   }
 }
 
+const temporaryDirectories: string[] = [];
+function requireTemporary(): string {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'workbench-memory-composition-'));
+  temporaryDirectories.push(directory);
+  return directory;
+}
+afterEach(() => {
+  for (const directory of temporaryDirectories.splice(0)) rmSync(directory, { recursive: true, force: true });
+});
+
 function database(): Database.Database {
   const db = new Database(':memory:');
   for (const migration of catalogMigrations) {
@@ -39,6 +54,30 @@ function database(): Database.Database {
   }
   return db;
 }
+
+const MEMORY_ENGINE: MemoryEngine = {
+  name: 'server-memory', version: '2.1.1', transport: 'stdio',
+  nodePath: '/usr/bin/node', entryPath: '/opt/memory/dist/index.js', entrySha256: 'a'.repeat(64)
+};
+
+describe('server memory composition', () => {
+  it('wires the managed memory root and preserves a private data path', async () => {
+    const db = database();
+    const dataDir = path.join(requireTemporary(), 'data');
+    const modules = createWorkbenchModules({
+      catalogDatabase: db as unknown as CatalogDatabase,
+      catalogSecretStore: new FakeSecretStore(),
+      catalogResourceRoot: path.join(dataDir, 'catalog-resources'),
+      memoryConnectionsRoot: path.join(dataDir, 'memory-connections'),
+      memoryEngine: () => MEMORY_ENGINE
+    });
+    expect(modules.memoryConnections).toBeDefined();
+    const created = await modules.memoryConnections!.create({ name: 'Composition memory' });
+    expect(created.status).toBe('ready');
+    expect(existsSync(path.join(dataDir, 'memory-connections', created.connectionId, 'memory.jsonl'))).toBe(true);
+    db.close();
+  });
+});
 
 describe('server catalog credential composition', () => {
   it('selects the host source for production defaults without touching a vault', async () => {

@@ -31,6 +31,8 @@ import { catalogErrorStatus, registerCatalogRoutes, sendCatalogError } from './r
 import { registerRuntimeRoutes, runtimeErrorStatus } from './routes/runtimes.js';
 import { registerExecutionRoutes } from './routes/executions.js';
 import { registerChatRoutes, sendChatError } from './routes/chats.js';
+import { registerMemoryConnectionRoutes } from './routes/memory-connections.js';
+import { MemoryConnectionError } from './memory/errors.js';
 import { acquireServiceLock, type ServiceLock } from './storage/lock.js';
 import { openDatabase, type DatabaseHandle } from './storage/database.js';
 
@@ -264,6 +266,7 @@ export async function createWorkbenchApp(
         catalogResourceRoot: path.join(options.dataDir, 'catalog-resources'),
         chatDatabase: openedDatabase.db as unknown as ChatDatabase,
         chatDefaultWorkspaceDirectory: path.join(options.dataDir, 'chat-workspace'),
+        memoryConnectionsRoot: path.join(options.dataDir, 'memory-connections'),
         ...(options.chatPollIntervalMs === undefined
           ? {}
           : { chatPollIntervalMs: options.chatPollIntervalMs })
@@ -280,6 +283,7 @@ export async function createWorkbenchApp(
     registerRuntimeRoutes(app, openedModules.runtime);
     registerExecutionRoutes(app, openedModules.runtime);
     registerChatRoutes(app, openedModules.chat);
+    registerMemoryConnectionRoutes(app, openedModules.memoryConnections);
     const startedAt = new Date().toISOString();
     const healthModules = moduleStates(openedModules);
 
@@ -296,6 +300,13 @@ export async function createWorkbenchApp(
       }
       if (error instanceof ChatModuleError) {
         return sendChatError(reply, error);
+      }
+      if (error instanceof MemoryConnectionError) {
+        reply.code(error.status);
+        return {
+          error: error.code,
+          message: error.message
+        };
       }
       const code = (error as { code?: string }).code;
       const statusCode = (error as { statusCode?: number }).statusCode;

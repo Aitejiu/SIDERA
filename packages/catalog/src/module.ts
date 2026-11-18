@@ -6,6 +6,9 @@ import {
   type CredentialRef,
   type CredentialSummary,
   type LocalCredentialSource,
+  type ManagedMemoryDraft,
+  type ManagedMemoryPrepareDefinition,
+  type ManagedMemoryService,
   type ModuleMigration,
   type ResolvedExecutionAssignment,
   type ResolveExecutionRequest,
@@ -160,6 +163,8 @@ const unavailableSecretReader: SecretReader = {
 export interface CatalogModule {
   readonly service: CatalogService;
   readonly secrets: SecretReader;
+  /** Host-only managed preset publication; absent when no package store is configured. */
+  readonly managedMemory?: ManagedMemoryService;
   readonly migrations: readonly ModuleMigration[];
   readonly availability: 'available' | 'not_implemented';
 }
@@ -218,6 +223,14 @@ export function createCatalogModule(options: CatalogModuleOptions = {}): Catalog
     return Object.freeze({
       service,
       secrets: options.secrets ?? createSecretReader(service),
+      ...(options.resourceRoot === undefined
+        ? {}
+        : {
+            managedMemory: Object.freeze({
+              create: (draft: ManagedMemoryDraft, prepareDefinition: ManagedMemoryPrepareDefinition) =>
+                service.createManagedMemory(draft, prepareDefinition)
+            })
+          }),
       migrations: catalogMigrations,
       availability: 'available' as const
     });
