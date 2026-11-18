@@ -35,7 +35,7 @@ export type PackageTreeNode =
 
 function decodeUtf8(bytes: Uint8Array): string | null {
   try {
-    const value = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    const value = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
     if (value.includes('\u0000')) return null;
     return value;
   } catch {

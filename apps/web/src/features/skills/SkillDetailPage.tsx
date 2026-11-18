@@ -240,6 +240,13 @@ export function SkillDetailPage({
   }, [load]);
 
   useEffect(() => {
+    if (objectSaving) return;
+    const draft = readDraft<SkillPackageDraft>(key);
+    if (draft === undefined) return;
+    setBaseRevision((current) => (draft.baseRevision > current ? draft.baseRevision : current));
+  }, [key, objectSaving]);
+
+  useEffect(() => {
     const sync = () => setView(readView());
     window.addEventListener('popstate', sync);
     window.addEventListener('workbench:navigate', sync);
@@ -361,7 +368,9 @@ export function SkillDetailPage({
       return;
     }
     const submitted = files;
-    const submittedRevision = baseRevision;
+    const sharedDraft = readDraft<SkillPackageDraft>(key);
+    const submittedRevision = Math.max(baseRevision, sharedDraft?.baseRevision ?? 0);
+    if (submittedRevision !== baseRevision) setBaseRevision(submittedRevision);
     setSaving(true);
     setSaveError(null);
     setNotice(null);
@@ -371,31 +380,59 @@ export function SkillDetailPage({
         ...(roleIdOf(skill) === undefined ? {} : { roleId: roleIdOf(skill) }),
         package: { format: 'workbench-skill-v1', files: packageFiles(submitted) }
       });
+      const settlement = completeObjectSave(token);
+      if (!settlement.current) return;
+      const currentDraft = settlement.editedSince ? readDraft<SkillPackageDraft>(key) : undefined;
+      const advancedRevision = Math.max(next.revision, currentDraft?.baseRevision ?? 0);
       setSkill(next);
-      setBaseRevision(next.revision);
+      setBaseRevision(advancedRevision);
       setOriginalFiles(submitted);
       setPackageState('ready');
       setPackageError(null);
       onObjectTitle(next.name || '未命名 Skill');
       onChanged();
-      const settlement = completeObjectSave(token);
       if (!settlement.editedSince) {
         setFiles(submitted);
         setDirty(false);
         clearDraft(key);
         setNotice(`已保存完整包，修订 ${next.revision}。`);
       } else {
-        const latest = filesRef.current;
         setDirty(true);
-        writeCurrentDraft(latest, activePath, next.revision);
+        if (currentDraft !== undefined) {
+          // The shared draft belongs to the current mounted/remounted editor.
+          // Advance only its base revision; never replace its newer files with
+          // the snapshot that this ACK submitted.
+          writeDraft(key, {
+            files: currentDraft.files,
+            activePath: currentDraft.activePath,
+            baseRevision: advancedRevision,
+            dirty: true
+          } satisfies SkillPackageDraft);
+        }
         setNotice(`已保存提交时的完整包（修订 ${next.revision}）；之后的编辑仍保留，未提交。`);
       }
     } catch (error) {
-      completeObjectSave(token);
+      const settlement = completeObjectSave(token);
       const message = error instanceof Error ? error.message : String(error);
-      setSaveError(message);
-      writeCurrentDraft(filesRef.current, activePath, submittedRevision, message);
-      if (error instanceof ApiError && error.reasonCode === 'revision_conflict') setConflict(true);
+      if (settlement.current) {
+        setSaveError(message);
+        if (settlement.editedSince) {
+          const currentDraft = readDraft<SkillPackageDraft>(key);
+          if (currentDraft !== undefined) {
+            // Keep the newer shared draft; attach the failure only.
+            writeDraft(key, {
+              files: currentDraft.files,
+              activePath: currentDraft.activePath,
+              baseRevision: currentDraft.baseRevision,
+              dirty: true,
+              lastError: message
+            } satisfies SkillPackageDraft);
+          }
+        } else {
+          writeCurrentDraft(filesRef.current, activePath, submittedRevision, message);
+        }
+        if (error instanceof ApiError && error.reasonCode === 'revision_conflict') setConflict(true);
+      }
     } finally {
       setSaving(false);
     }

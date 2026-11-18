@@ -38,6 +38,18 @@ describe('Skill package file preparation', () => {
     );
   });
 
+  it('preserves the original bytes of an untouched UTF-8 BOM auxiliary file', () => {
+    const bomBytes = new Uint8Array([0xef, 0xbb, 0xbf, 0x61, 0x0a]);
+    const files = normalizePackageFiles([
+      { path: 'demo/SKILL.md', bytes: encoder.encode('---\nname: demo\ndescription: Demo\n---\n') },
+      { path: 'demo/assets/notes.txt', bytes: bomBytes }
+    ]);
+    const note = files.find((file) => file.path === 'assets/notes.txt');
+    expect(note).toMatchObject({ encoding: 'utf8', editable: true });
+    expect(note?.content).toBe('\uFEFFa\n');
+    expect(Array.from(encoder.encode(note?.content ?? ''))).toEqual(Array.from(bomBytes));
+  });
+
   it('keeps explicit root-level paths when no common directory was selected', () => {
     const files = normalizePackageFiles([
       { path: 'SKILL.md', bytes: encoder.encode('---\nname: one\ndescription: One\n---\n') },
