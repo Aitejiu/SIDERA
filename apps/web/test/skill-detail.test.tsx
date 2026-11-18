@@ -14,6 +14,7 @@ import type {
 import { clearAllDrafts, draftKey, readDraft, writeDraft } from '../src/app/objectDrafts.js';
 import { ApiError } from '../src/shared/api/client.js';
 import type { SkillPackageDraft } from '../src/features/skills/packageFiles.js';
+import { clearSkillSaveAck } from '../src/features/skills/saveAcks.js';
 
 const api = vi.hoisted(() => ({
   getResource: vi.fn(),
@@ -132,6 +133,7 @@ function renderPage(overrides: Partial<Parameters<typeof SkillDetailPage>[0]> = 
 
 beforeEach(() => {
   clearAllDrafts();
+  clearSkillSaveAck(skillId);
   window.history.replaceState({}, '', `/skills/${skillId}`);
   api.getResource.mockReset();
   api.getSkillPackage.mockReset();
@@ -145,6 +147,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   clearAllDrafts();
+  clearSkillSaveAck(skillId);
   window.history.replaceState({}, '', '/');
   vi.clearAllMocks();
 });
@@ -326,6 +329,164 @@ describe('Skill detail package editor', () => {
     await screen.findByRole('heading', { name: '合成技能' });
     await userEvent.setup().click(screen.getByRole('button', { name: /^文件/ }));
     expect(screen.getByText('没有权限读取这个 Skill 包。')).toBeVisible();
+  });
+
+  it('delivers an accepted ACK to the remounted editor as a clean saved baseline when there is no later edit', async () => {
+    const user = userEvent.setup();
+    let releaseSave: ((value: ResourceSummary) => void) | undefined;
+    api.saveSkillPackage.mockImplementationOnce(
+      () =>
+        new Promise<ResourceSummary>((resolve) => {
+          releaseSave = resolve;
+        })
+    );
+    const stable = () => undefined;
+    const first = render(
+      <SkillDetailPage skillId={skillId} roles={[role]} onBack={stable} onChanged={stable} onObjectTitle={stable} />
+    );
+    await screen.findByRole('heading', { name: '合成技能' });
+    await user.click(screen.getByRole('button', { name: /^文件/ }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'SKILL.md 内容' }), {
+      target: { value: `${skillText}Accepted without later edit
+` }
+    });
+    await user.click(screen.getByRole('button', { name: '保存完整快照' }));
+    await waitFor(() => expect(api.saveSkillPackage).toHaveBeenCalledTimes(1));
+    first.unmount();
+
+    render(
+      <SkillDetailPage skillId={skillId} roles={[role]} onBack={stable} onChanged={stable} onObjectTitle={stable} />
+    );
+    await screen.findByRole('heading', { name: '合成技能' });
+    await user.click(screen.getByRole('button', { name: /^文件/ }));
+    expect(screen.getByRole('textbox', { name: 'SKILL.md 内容' })).toHaveValue(
+      `${skillText}Accepted without later edit
+`
+    );
+
+    releaseSave?.(summary({ revision: 4 }));
+    expect(screen.getByRole('textbox', { name: 'SKILL.md 内容' })).toHaveValue(
+      `${skillText}Accepted without later edit
+`
+    );
+    await waitFor(() => expect(screen.getByText('没有未保存修改')).toBeVisible());
+    expect(api.saveSkillPackage).toHaveBeenCalledTimes(1);
+    expect(readDraft(draftKey('skill', skillId, 'package'))).toBeUndefined();
+    expect(screen.getByText('已保存完整包，修订 4。')).toBeVisible();
+  });
+
+  it('rebases a later edit onto the accepted snapshot and resets to the actual saved files', async () => {
+    const user = userEvent.setup();
+    let releaseSave: ((value: ResourceSummary) => void) | undefined;
+    api.saveSkillPackage.mockImplementationOnce(
+      () =>
+        new Promise<ResourceSummary>((resolve) => {
+          releaseSave = resolve;
+        })
+    );
+    const stable = () => undefined;
+    const first = render(
+      <SkillDetailPage skillId={skillId} roles={[role]} onBack={stable} onChanged={stable} onObjectTitle={stable} />
+    );
+    await screen.findByRole('heading', { name: '合成技能' });
+    await user.click(screen.getByRole('button', { name: /^文件/ }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'SKILL.md 内容' }), {
+      target: { value: `${skillText}Saved root
+` }
+    });
+    await user.click(screen.getByRole('button', { name: '保存完整快照' }));
+    await waitFor(() => expect(api.saveSkillPackage).toHaveBeenCalledTimes(1));
+    first.unmount();
+
+    const second = render(
+      <SkillDetailPage skillId={skillId} roles={[role]} onBack={stable} onChanged={stable} onObjectTitle={stable} />
+    );
+    await screen.findByRole('heading', { name: '合成技能' });
+    await user.click(screen.getByRole('button', { name: /^文件/ }));
+    await user.click(screen.getByRole('button', { name: 'run.sh' }));
+    const laterRun = '#!/bin/sh\necho later edit\n';
+    fireEvent.change(screen.getByRole('textbox', { name: 'scripts/run.sh 内容' }), {
+      target: { value: laterRun }
+    });
+
+    releaseSave?.(summary({ revision: 4 }));
+    await waitFor(() => {
+      expect(readDraft<SkillPackageDraft>(draftKey('skill', skillId, 'package'))?.baseRevision).toBe(4);
+    });
+    const draft = readDraft<SkillPackageDraft>(draftKey('skill', skillId, 'package'));
+    expect(draft?.baseRevision).toBe(4);
+    expect(draft?.files.find((file) => file.path === 'SKILL.md')?.content).toBe(`${skillText}Saved root
+`);
+    expect(draft?.files.find((file) => file.path === 'scripts/run.sh')?.content).toBe(laterRun);
+    expect(draft?.files.find((file) => file.path === 'assets/logo.bin')?.content).toBe(binaryBase64);
+    expect(api.saveSkillPackage).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole('button', { name: '还原未保存修改' }));
+    await waitFor(() => expect(screen.getByText('没有未保存修改')).toBeVisible());
+    expect(readDraft(draftKey('skill', skillId, 'package'))).toBeUndefined();
+    await user.click(screen.getByRole('button', { name: 'run.sh' }));
+    expect(screen.getByRole('textbox', { name: 'scripts/run.sh 内容' })).toHaveValue(runText);
+    await user.click(screen.getByRole('button', { name: /SKILL\.md/ }));
+    expect(screen.getByRole('textbox', { name: 'SKILL.md 内容' })).toHaveValue(`${skillText}Saved root
+`);
+
+    await user.click(screen.getByRole('button', { name: 'run.sh' }));
+    const afterResetRun = '#!/bin/sh\necho after reset\n';
+    fireEvent.change(screen.getByRole('textbox', { name: 'scripts/run.sh 内容' }), {
+      target: { value: afterResetRun }
+    });
+    api.saveSkillPackage.mockResolvedValueOnce(summary({ revision: 5 }));
+    await user.click(screen.getByRole('button', { name: '保存完整快照' }));
+    await waitFor(() => expect(api.saveSkillPackage).toHaveBeenCalledTimes(2));
+    expect(api.saveSkillPackage.mock.calls[1]?.[1]).toBe(4);
+    const files = api.saveSkillPackage.mock.calls[1]?.[2].package.files as readonly ResourceSourceFile[];
+    expect(files.find((file) => file.path === 'SKILL.md')?.content).toBe(`${skillText}Saved root
+`);
+    expect(files.find((file) => file.path === 'scripts/run.sh')?.content).toBe(afterResetRun);
+    expect(files.find((file) => file.path === 'assets/logo.bin')).toMatchObject({
+      encoding: 'base64',
+      content: binaryBase64
+    });
+    second.unmount();
+  });
+
+  it('ignores a delayed pre-ACK revision load after the saved ACK is applied', async () => {
+    const user = userEvent.setup();
+    let releaseSave: ((value: ResourceSummary) => void) | undefined;
+    api.saveSkillPackage.mockImplementationOnce(
+      () =>
+        new Promise<ResourceSummary>((resolve) => {
+          releaseSave = resolve;
+        })
+    );
+    const stable = () => undefined;
+    const first = render(
+      <SkillDetailPage skillId={skillId} roles={[role]} onBack={stable} onChanged={stable} onObjectTitle={stable} />
+    );
+    await screen.findByRole('heading', { name: '合成技能' });
+    await user.click(screen.getByRole('button', { name: /^文件/ }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'SKILL.md 内容' }), {
+      target: { value: `${skillText}Saved before stale load
+` }
+    });
+    await user.click(screen.getByRole('button', { name: '保存完整快照' }));
+    await waitFor(() => expect(api.saveSkillPackage).toHaveBeenCalledTimes(1));
+    first.unmount();
+    render(
+      <SkillDetailPage skillId={skillId} roles={[role]} onBack={stable} onChanged={stable} onObjectTitle={stable} />
+    );
+    await screen.findByRole('heading', { name: '合成技能' });
+    releaseSave?.(summary({ revision: 4 }));
+    await screen.findByText('已保存完整包，修订 4。');
+    const before = api.getSkillPackage.mock.calls.length;
+    api.getResource.mockResolvedValueOnce(summary({ revision: 3 }));
+    await user.click(screen.getByRole('button', { name: '刷新' }));
+    await waitFor(() => expect(screen.getByText('修订 4')).toBeVisible());
+    expect(screen.getByRole('textbox', { name: 'SKILL.md 内容' })).toHaveValue(
+      `${skillText}Saved before stale load\n`
+    );
+    expect(screen.getByText('没有未保存修改')).toBeVisible();
+    expect(api.getSkillPackage.mock.calls.length).toBe(before);
   });
 
   it('does not let a previous mount ACK overwrite a newer remounted draft and advances its revision', async () => {

@@ -24,6 +24,7 @@ import {
   bumpObjectEditVersion,
   clearDraft,
   draftKey,
+  objectEditVersion,
   readDraft,
   writeDraft
 } from '../../app/objectDrafts.js';
@@ -37,6 +38,13 @@ import {
   type PackageTreeNode,
   type SkillPackageDraft
 } from './packageFiles.js';
+import {
+  clearSkillSaveAck,
+  publishSkillSaveAck,
+  readSkillSaveAck,
+  subscribeSkillSaveAck,
+  type SkillSaveAck
+} from './saveAcks.js';
 
 type SkillView = 'overview' | 'files';
 type PackageState = 'loading' | 'ready' | 'missing' | 'corrupt' | 'forbidden' | 'error';
@@ -109,6 +117,40 @@ function firstPath(files: readonly DraftPackageFile[]): string {
   return files.find((file) => file.path === 'SKILL.md')?.path ?? files[0]?.path ?? '';
 }
 
+function changedSince(file: DraftPackageFile, base: DraftPackageFile | undefined): boolean {
+  return base === undefined || file.encoding !== base.encoding || file.content !== base.content;
+}
+
+/**
+ * Rebase later local edits onto the completed save. Paths the user did not
+ * touch after the save take the saved bytes; paths edited afterwards keep the
+ * local edit. Files changed by the save at other paths are therefore not lost.
+ */
+function mergeSavedFiles(
+  ours: readonly DraftPackageFile[],
+  base: readonly DraftPackageFile[],
+  saved: readonly DraftPackageFile[]
+): DraftPackageFile[] {
+  const baseByPath = new Map(base.map((file) => [file.path, file]));
+  const oursByPath = new Map(ours.map((file) => [file.path, file]));
+  const savedPaths = new Set(saved.map((file) => file.path));
+  const merged: DraftPackageFile[] = [];
+  for (const savedFile of saved) {
+    const local = oursByPath.get(savedFile.path);
+    merged.push(
+      local !== undefined && changedSince(local, baseByPath.get(savedFile.path))
+        ? local
+        : savedFile
+    );
+  }
+  for (const local of ours) {
+    if (savedPaths.has(local.path)) continue;
+    if (changedSince(local, baseByPath.get(local.path))) merged.push(local);
+  }
+  merged.sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
+  return merged;
+}
+
 function packageStatus(skill: ResourceSummary): { readonly label: string; readonly tone: 'neutral' | 'complete' | 'attention' | 'blocked' } {
   if (skill.archived) return { label: '已归档', tone: 'neutral' };
   if (skill.missing.includes('body')) return { label: '缺包', tone: 'blocked' };
@@ -143,8 +185,19 @@ export function SkillDetailPage({
   const [conflict, setConflict] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const request = useRef(0);
+
   const filesRef = useRef(files);
   filesRef.current = files;
+  const originalFilesRef = useRef(originalFiles);
+  originalFilesRef.current = originalFiles;
+  const baseRevisionRef = useRef(baseRevision);
+  baseRevisionRef.current = baseRevision;
+  const activePathRef = useRef(activePath);
+  activePathRef.current = activePath;
+  const loadingRef = useRef(loading);
+  loadingRef.current = loading;
+  const pendingAckRef = useRef<SkillSaveAck | null>(null);
+  const consumedAckRef = useRef<string | null>(null);
   const importInput = useRef<HTMLInputElement>(null);
   const key = draftKey('skill', skillId, 'package');
   const objectSaving = useObjectSaving(key);
@@ -162,6 +215,22 @@ export function SkillDetailPage({
     try {
       const summary = await chatApi.getResource(skillId);
       if (requestId !== request.current || summary.resourceId !== skillId) return;
+      const pendingAck = readSkillSaveAck(skillId);
+      if (pendingAck !== undefined && pendingAck.revision > summary.revision) {
+        pendingAckRef.current = pendingAck;
+        skillRef.current = pendingAck.summary;
+        setSkill(pendingAck.summary);
+        onObjectTitle(pendingAck.summary.name || '未命名 Skill');
+        setLoading(false);
+        return;
+      }
+      if (pendingAck !== undefined && pendingAck.revision < summary.revision) {
+        clearSkillSaveAck(skillId, pendingAck.tokenId);
+      }
+      if (summary.revision < baseRevisionRef.current) {
+        setLoading(false);
+        return;
+      }
       skillRef.current = summary;
       setSkill(summary);
       onObjectTitle(summary.name || '未命名 Skill');
@@ -184,6 +253,16 @@ export function SkillDetailPage({
       setPackageState('loading');
       const pkg = await chatApi.getSkillPackage(skillId, summary.revision, roleIdOf(summary));
       if (requestId !== request.current || summary.resourceId !== skillId) return;
+      const ackAfterPackage = readSkillSaveAck(skillId);
+      if (ackAfterPackage !== undefined && ackAfterPackage.revision > summary.revision) {
+        pendingAckRef.current = ackAfterPackage;
+        skillRef.current = ackAfterPackage.summary;
+        setSkill(ackAfterPackage.summary);
+        onObjectTitle(ackAfterPackage.summary.name || '未命名 Skill');
+        setLoading(false);
+        return;
+      }
+      if (summary.revision < baseRevisionRef.current) return;
       const loaded = pkg.files
         .map((file) => fileFromPackage(file, pkg.manifest))
         .sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
@@ -279,6 +358,74 @@ export function SkillDetailPage({
     } satisfies SkillPackageDraft);
   };
 
+  const applyAck = useCallback((ack: SkillSaveAck) => {
+    const ackId = `${ack.tokenId}:${ack.revision}`;
+    if (consumedAckRef.current === ackId) return;
+    if (loadingRef.current || skillRef.current === null) {
+      pendingAckRef.current = ack;
+      return;
+    }
+    if (ack.revision < baseRevisionRef.current) {
+      consumedAckRef.current = ackId;
+      clearSkillSaveAck(skillId, ack.tokenId);
+      return;
+    }
+    consumedAckRef.current = ackId;
+    pendingAckRef.current = null;
+    const editedAfterSave = objectEditVersion(key) > ack.editVersion;
+    const nextFiles = editedAfterSave
+      ? mergeSavedFiles(filesRef.current, originalFilesRef.current, ack.files)
+      : ack.files;
+    const nextActive = nextFiles.some((file) => file.path === activePathRef.current)
+      ? activePathRef.current
+      : firstPath(nextFiles);
+    skillRef.current = ack.summary;
+    setSkill(ack.summary);
+    onObjectTitle(ack.summary.name || '未命名 Skill');
+    setBaseRevision(ack.revision);
+    setOriginalFiles(ack.files);
+    setPackageState('ready');
+    setPackageError(null);
+    setSaveError(null);
+    setConflict(false);
+    setFiles(nextFiles);
+    setActivePath(nextActive);
+    setDirty(editedAfterSave);
+    if (editedAfterSave) {
+      writeDraft(key, {
+        files: nextFiles,
+        activePath: nextActive,
+        baseRevision: ack.revision,
+        dirty: true
+      } satisfies SkillPackageDraft);
+      setNotice(`已保存提交时的完整包（修订 ${ack.revision}）；后续编辑已保留。`);
+    } else {
+      clearDraft(key);
+      setNotice(`已保存完整包，修订 ${ack.revision}。`);
+    }
+    clearSkillSaveAck(skillId, ack.tokenId);
+  }, [key, onObjectTitle, skillId]);
+
+  useEffect(() => {
+    const check = () => {
+      const ack = readSkillSaveAck(skillId);
+      if (ack === undefined) return;
+      if (loadingRef.current || skillRef.current === null) {
+        pendingAckRef.current = ack;
+        return;
+      }
+      applyAck(ack);
+    };
+    check();
+    return subscribeSkillSaveAck(skillId, check);
+  }, [applyAck, skillId]);
+
+  useEffect(() => {
+    if (loading) return;
+    const ack = pendingAckRef.current ?? readSkillSaveAck(skillId);
+    if (ack !== undefined) applyAck(ack);
+  }, [applyAck, loading, skillId]);
+
   const updateFile = (index: number, content: string) => {
     const nextFiles = files.map((file, fileIndex) =>
       fileIndex === index
@@ -322,6 +469,12 @@ export function SkillDetailPage({
     try {
       const summary = await chatApi.getResource(skillId);
       if (requestId !== request.current || summary.resourceId !== skillId) return;
+      const pendingAck = readSkillSaveAck(skillId);
+      if (pendingAck !== undefined && pendingAck.revision > summary.revision) {
+        pendingAckRef.current = pendingAck;
+        return;
+      }
+      if (summary.revision < baseRevisionRef.current) return;
       skillRef.current = summary;
       setSkill(summary);
       onObjectTitle(summary.name || '未命名 Skill');
@@ -335,6 +488,7 @@ export function SkillDetailPage({
       }
       const pkg = await chatApi.getSkillPackage(skillId, summary.revision, roleIdOf(summary));
       if (requestId !== request.current || summary.resourceId !== skillId) return;
+      if (summary.revision < baseRevisionRef.current) return;
       const loaded = pkg.files
         .map((file) => fileFromPackage(file, pkg.manifest))
         .sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
@@ -411,6 +565,18 @@ export function SkillDetailPage({
         }
         setNotice(`已保存提交时的完整包（修订 ${next.revision}）；之后的编辑仍保留，未提交。`);
       }
+      // Hand the same successful ACK and exact submitted snapshot to a
+      // remounted editor for this resource. This publisher instance consumes
+      // its own copy through consumedAckRef.
+      consumedAckRef.current = `${token.id}:${next.revision}`;
+      publishSkillSaveAck({
+        resourceId: skill.resourceId,
+        revision: next.revision,
+        files: submitted,
+        summary: next,
+        editVersion: token.editVersion,
+        tokenId: token.id
+      });
     } catch (error) {
       const settlement = completeObjectSave(token);
       const message = error instanceof Error ? error.message : String(error);
