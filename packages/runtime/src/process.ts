@@ -214,25 +214,6 @@ function processIdentity(pid: number): { startTicks?: string; cmdlineHash?: stri
   }
 }
 
-function observePid(pid: number): 'alive' | 'exited' | 'unknown' {
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-    const end = stat.lastIndexOf(')');
-    if (end >= 0) {
-      const state = stat.slice(end + 2).trim().split(/\s+/)[0];
-      if (state === 'Z' || state === 'X') return 'exited';
-    }
-    return 'alive';
-  } catch {
-    try {
-      process.kill(pid, 0);
-      return 'alive';
-    } catch (error) {
-      return (error as { code?: string }).code === 'ESRCH' ? 'exited' : 'unknown';
-    }
-  }
-}
-
 function identityComplete(
   expected: { readonly startTicks?: string; readonly cmdlineHash?: string } | null | undefined
 ): expected is { readonly startTicks: string; readonly cmdlineHash: string } {
@@ -241,37 +222,57 @@ function identityComplete(
     typeof expected.cmdlineHash === 'string' && expected.cmdlineHash.length > 0;
 }
 
-function startIdentityState(
+/**
+ * One observation decides whether a recorded child is still the owned process.
+ * A readable stat with a different start generation proves the recorded process
+ * is gone. The same generation needs both startTicks and cmdlineHash; any
+ * unreadable or incomplete identity is unknown, never exited.
+ */
+function classifyOwnedPid(
   pid: number,
   expected: { readonly startTicks?: string; readonly cmdlineHash?: string } | null | undefined
-): 'match' | 'mismatch' | 'unknown' {
+): 'exited' | 'generation_changed' | 'owned' | 'unknown' {
   if (!identityComplete(expected)) return 'unknown';
-  const actual = processIdentity(pid);
-  if (!actual) return 'unknown';
-  return actual.startTicks === expected.startTicks ? 'match' : 'mismatch';
+  let stat: string;
+  try {
+    stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+  } catch {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      return (error as { code?: string }).code === 'ESRCH' ? 'exited' : 'unknown';
+    }
+    return 'unknown';
+  }
+  const end = stat.lastIndexOf(')');
+  if (end < 0) return 'unknown';
+  const fields = stat.slice(end + 2).trim().split(/\s+/);
+  if (fields[0] === 'Z' || fields[0] === 'X') return 'exited';
+  const startTicks = fields[19];
+  if (startTicks === undefined || !/^\d+$/.test(startTicks)) return 'unknown';
+  if (startTicks !== expected.startTicks) return 'generation_changed';
+  let cmdlineHash: string;
+  try {
+    cmdlineHash = createHash('sha256').update(readFileSync(`/proc/${pid}/cmdline`)).digest('hex');
+  } catch {
+    return 'unknown';
+  }
+  return cmdlineHash === expected.cmdlineHash ? 'owned' : 'unknown';
 }
 
 async function waitOwnedPidExit(
   pid: number,
   expected: { readonly startTicks?: string; readonly cmdlineHash?: string } | null | undefined,
   milliseconds: number
-): Promise<'exited' | 'identity_changed' | 'timeout' | 'unknown'> {
-  if (!identityComplete(expected)) return 'identity_changed';
+): Promise<'gone' | 'timeout' | 'unknown'> {
   const deadline = Date.now() + milliseconds;
-  while (Date.now() < deadline) {
-    const observation = observePid(pid);
-    if (observation === 'exited') return 'exited';
-    if (observation === 'unknown') return 'unknown';
-    const state = startIdentityState(pid, expected);
-    if (state === 'mismatch') return 'identity_changed';
+  for (;;) {
+    const state = classifyOwnedPid(pid, expected);
+    if (state === 'exited' || state === 'generation_changed') return 'gone';
     if (state === 'unknown') return 'unknown';
+    if (Date.now() >= deadline) return 'timeout';
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
-  const observation = observePid(pid);
-  if (observation === 'exited') return 'exited';
-  if (observation === 'unknown') return 'unknown';
-  const state = startIdentityState(pid, expected);
-  return state === 'match' ? 'timeout' : state === 'mismatch' ? 'identity_changed' : 'unknown';
 }
 
 
@@ -894,33 +895,22 @@ export class OpenCodeProcessManager {
         ) {
           continue;
         }
-        const observation = observePid(item.pid);
-        if (observation === 'exited') continue;
+        const observation = classifyOwnedPid(item.pid, item.identity);
+        if (observation === 'exited' || observation === 'generation_changed') continue;
         if (observation === 'unknown') throw new Error(`mcp_${item.label}_identity_unknown`);
-        if (!identityComplete(item.identity)) throw new Error(`mcp_${item.label}_identity_unknown`);
-        const actualIdentity = processIdentity(item.pid);
-        if (!actualIdentity) throw new Error(`mcp_${item.label}_identity_unknown`);
-        if (actualIdentity.startTicks !== item.identity.startTicks) continue;
-        if (actualIdentity.cmdlineHash !== item.identity.cmdlineHash) {
-          throw new Error(`mcp_${item.label}_identity_unknown`);
-        }
         try {
           process.kill(item.pid, 'SIGTERM');
         } catch {
-          const afterSignal = observePid(item.pid);
-          if (afterSignal === 'exited') continue;
+          const afterSignal = classifyOwnedPid(item.pid, item.identity);
+          if (afterSignal === 'exited' || afterSignal === 'generation_changed') continue;
           if (afterSignal === 'unknown') throw new Error(`mcp_${item.label}_identity_unknown`);
         }
         const term = await waitOwnedPidExit(item.pid, item.identity, this.#terminationGraceMs);
         if (term === 'unknown') throw new Error(`mcp_${item.label}_identity_unknown`);
-        if (term === 'identity_changed') continue;
-        if (term !== 'timeout') continue;
-        const afterTerm = processIdentity(item.pid);
-        if (!afterTerm) throw new Error(`mcp_${item.label}_identity_unknown`);
-        if (afterTerm.startTicks !== item.identity.startTicks) continue;
-        if (afterTerm.cmdlineHash !== item.identity.cmdlineHash) {
-          throw new Error(`mcp_${item.label}_identity_unknown`);
-        }
+        if (term === 'gone') continue;
+        const beforeUpgrade = classifyOwnedPid(item.pid, item.identity);
+        if (beforeUpgrade === 'exited' || beforeUpgrade === 'generation_changed') continue;
+        if (beforeUpgrade === 'unknown') throw new Error(`mcp_${item.label}_identity_unknown`);
         try {
           process.kill(item.pid, 'SIGKILL');
         } catch {

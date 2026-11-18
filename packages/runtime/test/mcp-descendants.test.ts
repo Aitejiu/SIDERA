@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   OpenCodeProcessManager,
@@ -18,9 +18,74 @@ import {
   temporaryDirectory
 } from './native-fixtures.js';
 
+const fsFault = vi.hoisted(() => {
+  const actual = (process as unknown as {
+    getBuiltinModule(id: 'node:fs'): typeof import('node:fs');
+  }).getBuiltinModule('node:fs');
+  return {
+    realReadFileSync: actual.readFileSync,
+    targetPid: 0,
+    mode: 'none' as 'none' | 'read-error' | 'incomplete-stat',
+    active: false,
+    afterTerm: false,
+    signalZeroEperm: false,
+    signals: [] as { pid: number; signal: NodeJS.Signals }[]
+  };
+});
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    readFileSync: ((...args: unknown[]) => {
+      const [file] = args;
+      if (
+        fsFault.active &&
+        fsFault.mode !== 'none' &&
+        typeof file === 'string' &&
+        file === `/proc/${fsFault.targetPid}/stat`
+      ) {
+        if (fsFault.mode === 'read-error') {
+          const error = new Error('injected /proc stat read failure') as NodeJS.ErrnoException;
+          error.code = 'EACCES';
+          throw error;
+        }
+        return '1 (injected) R 1 2 3\n';
+      }
+      return (actual.readFileSync as (...inner: unknown[]) => unknown)(...args);
+    }) as typeof actual.readFileSync
+  };
+});
+
+function installKillFault(): void {
+  const realKill = process.kill;
+  vi.spyOn(process, 'kill').mockImplementation(((pid: number, signal?: number | NodeJS.Signals) => {
+    if (typeof signal !== 'number' || signal !== 0) {
+      fsFault.signals.push({ pid, signal: (signal ?? 'SIGTERM') as NodeJS.Signals });
+    }
+    if (fsFault.active && fsFault.signalZeroEperm && pid === fsFault.targetPid && signal === 0) {
+      const error = new Error('injected signal 0 EPERM') as NodeJS.ErrnoException;
+      error.code = 'EPERM';
+      throw error;
+    }
+    const result = signal === undefined ? realKill(pid) : realKill(pid, signal as NodeJS.Signals);
+    if (fsFault.afterTerm && pid === fsFault.targetPid && signal === 'SIGTERM') {
+      fsFault.active = true;
+    }
+    return result;
+  }) as typeof process.kill);
+}
+
 const dirs: string[] = [];
 const children: ReturnType<typeof spawn>[] = [];
 afterEach(() => {
+  vi.restoreAllMocks();
+  fsFault.targetPid = 0;
+  fsFault.mode = 'none';
+  fsFault.active = false;
+  fsFault.afterTerm = false;
+  fsFault.signalZeroEperm = false;
+  fsFault.signals.length = 0;
   for (const child of children.splice(0)) {
     try {
       child.kill('SIGKILL');
@@ -31,18 +96,39 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
+const ignoreTermTarget = [
+  "process.on('SIGTERM', () => undefined);",
+  "console.log('ready');",
+  'setInterval(() => undefined, 1000);'
+].join(' ');
+
+async function spawnIgnoreTerm(): Promise<ReturnType<typeof spawn>> {
+  const child = spawn(process.execPath, ['-e', ignoreTermTarget], {
+    stdio: ['ignore', 'pipe', 'ignore']
+  });
+  children.push(child);
+  await new Promise<void>((resolve, reject) => {
+    child.stdout!.once('data', () => resolve());
+    child.once('error', reject);
+    child.once('exit', () => reject(new Error('target exited before ready')));
+  });
+  return child;
+}
+
 function identity(pid: number) {
-  const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+  const stat = fsFault.realReadFileSync(`/proc/${pid}/stat`, 'utf8');
   const end = stat.lastIndexOf(')');
   const fields = stat.slice(end + 2).trim().split(/\s+/);
   return {
     startTicks: fields[19],
-    cmdlineHash: createHash('sha256').update(readFileSync(`/proc/${pid}/cmdline`)).digest('hex')
+    cmdlineHash: createHash('sha256')
+      .update(fsFault.realReadFileSync(`/proc/${pid}/cmdline`))
+      .digest('hex')
   };
 }
 function alive(pid: number): boolean {
   try {
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const stat = fsFault.realReadFileSync(`/proc/${pid}/stat`, 'utf8');
     const end = stat.lastIndexOf(')');
     const state = stat.slice(end + 2).trim().split(/\s+/)[0];
     return state !== 'Z' && state !== 'X';
@@ -225,7 +311,24 @@ async function realOwnerHarness() {
   const ownerIdentity = identity(ownerPid);
   const stateDirectory = path.join(stateDir, 'mcp');
   mkdirSync(stateDirectory, { recursive: true });
-  return { root, db, manager, lease, ownerPid, ownerIdentity, stateDirectory };
+  return { root, db, store, manager, lease, ownerPid, ownerIdentity, stateDirectory };
+}
+
+function writeTargetState(
+  harness: Awaited<ReturnType<typeof realOwnerHarness>>,
+  name: string,
+  targetPid: number
+): void {
+  writeFileSync(path.join(harness.stateDirectory, `${name}.json`), `${JSON.stringify({
+    schema: 'workbench.runtime-mcp-launch-state-v1',
+    name,
+    ownerPid: harness.ownerPid,
+    ownerIdentity: harness.ownerIdentity,
+    targetPid,
+    targetIdentity: identity(targetPid),
+    wrapperPid: null,
+    wrapperIdentity: null
+  })}\n`);
 }
 
 describe('owned MCP descendant cleanup', () => {
@@ -309,17 +412,18 @@ describe('owned MCP descendant cleanup', () => {
   }, 10_000);
   it('requires the full owner cmdline identity for same owner start generation', async () => {
     const harness = await realOwnerHarness();
-    const target = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => undefined); setInterval(() => undefined, 1000);"], { stdio: 'ignore' });
-    children.push(target);
+    const target = await spawnIgnoreTerm();
     writeFileSync(path.join(harness.stateDirectory, 'owner-hash.json'), `${JSON.stringify({
       name: 'owner-hash', ownerPid: harness.ownerPid,
       ownerIdentity: { startTicks: harness.ownerIdentity.startTicks, cmdlineHash: '0'.repeat(64) },
       targetPid: target.pid!, targetIdentity: identity(target.pid!),
       wrapperPid: null, wrapperIdentity: null
     })}\n`);
+    installKillFault();
     await expect(harness.manager.closeProcess(harness.lease.process.processId)).rejects.toMatchObject({
       reasonCode: 'resource_release_unknown'
     });
+    expect(fsFault.signals.filter((entry) => entry.pid === target.pid)).toEqual([]);
     expect(alive(target.pid!)).toBe(true);
     target.kill('SIGKILL');
     await harness.manager.dispose().catch(() => undefined);
@@ -328,8 +432,7 @@ describe('owned MCP descendant cleanup', () => {
 
   it('rejects a target cmdline identity change before sending a signal', async () => {
     const harness = await realOwnerHarness();
-    const target = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => undefined); setInterval(() => undefined, 1000);"], { stdio: 'ignore' });
-    children.push(target);
+    const target = await spawnIgnoreTerm();
     const actual = identity(target.pid!);
     writeFileSync(path.join(harness.stateDirectory, 'target-hash.json'), `${JSON.stringify({
       name: 'target-hash', ownerPid: harness.ownerPid, ownerIdentity: harness.ownerIdentity,
@@ -346,5 +449,85 @@ describe('owned MCP descendant cleanup', () => {
     harness.db.close();
   }, 10_000);
 
+  it('keeps zero target signals when the first observation reads no stat and signal 0 is EPERM', async () => {
+    const harness = await realOwnerHarness();
+    const target = await spawnIgnoreTerm();
+    const targetPid = target.pid!;
+    writeTargetState(harness, 'target-initial-eperm', targetPid);
+    fsFault.targetPid = targetPid;
+    fsFault.mode = 'read-error';
+    fsFault.signalZeroEperm = true;
+    fsFault.active = true;
+    installKillFault();
+
+    await expect(harness.manager.closeProcess(harness.lease.process.processId)).rejects.toMatchObject({
+      reasonCode: 'resource_release_unknown'
+    });
+
+    expect(fsFault.signals.filter((entry) => entry.pid === targetPid)).toEqual([]);
+    expect(harness.store.getProcess(harness.lease.process.processId)?.state).toBe('release_unknown');
+    expect(harness.store.getProcess(harness.lease.process.processId)?.state).not.toBe('closed');
+    expect(alive(targetPid)).toBe(true);
+
+    fsFault.active = false;
+    target.kill('SIGKILL');
+    await harness.manager.dispose().catch(() => undefined);
+    harness.db.close();
+  }, 10_000);
+
+  it('sends exactly one TERM and no KILL when observation fails with EPERM after TERM', async () => {
+    const harness = await realOwnerHarness();
+    const target = await spawnIgnoreTerm();
+    const targetPid = target.pid!;
+    writeTargetState(harness, 'target-term-eperm', targetPid);
+    fsFault.targetPid = targetPid;
+    fsFault.mode = 'read-error';
+    fsFault.signalZeroEperm = true;
+    fsFault.afterTerm = true;
+    installKillFault();
+
+    await expect(harness.manager.closeProcess(harness.lease.process.processId)).rejects.toMatchObject({
+      reasonCode: 'resource_release_unknown'
+    });
+
+    expect(fsFault.signals.filter((entry) => entry.pid === targetPid)).toEqual([
+      { pid: targetPid, signal: 'SIGTERM' }
+    ]);
+    expect(harness.store.getProcess(harness.lease.process.processId)?.state).toBe('release_unknown');
+    expect(harness.store.getProcess(harness.lease.process.processId)?.state).not.toBe('closed');
+    expect(alive(targetPid)).toBe(true);
+
+    fsFault.active = false;
+    target.kill('SIGKILL');
+    await harness.manager.dispose().catch(() => undefined);
+    harness.db.close();
+  }, 10_000);
+
+  it('treats an incomplete target stat after TERM as unknown without upgrading', async () => {
+    const harness = await realOwnerHarness();
+    const target = await spawnIgnoreTerm();
+    const targetPid = target.pid!;
+    writeTargetState(harness, 'target-incomplete-stat', targetPid);
+    fsFault.targetPid = targetPid;
+    fsFault.mode = 'incomplete-stat';
+    fsFault.afterTerm = true;
+    installKillFault();
+
+    await expect(harness.manager.closeProcess(harness.lease.process.processId)).rejects.toMatchObject({
+      reasonCode: 'resource_release_unknown'
+    });
+
+    expect(fsFault.signals.filter((entry) => entry.pid === targetPid)).toEqual([
+      { pid: targetPid, signal: 'SIGTERM' }
+    ]);
+    expect(harness.store.getProcess(harness.lease.process.processId)?.state).toBe('release_unknown');
+    expect(harness.store.getProcess(harness.lease.process.processId)?.state).not.toBe('closed');
+    expect(alive(targetPid)).toBe(true);
+
+    fsFault.active = false;
+    target.kill('SIGKILL');
+    await harness.manager.dispose().catch(() => undefined);
+    harness.db.close();
+  }, 10_000);
 
 });
