@@ -61,6 +61,8 @@ async function run(mode: 'normal' | 'ignore-term') {
       descriptorPath,
       '--digest',
       createHash('sha256').update(bytes).digest('hex'),
+      '--size',
+      String(bytes.length),
       '--state-dir',
       stateDir,
       '--name',
@@ -127,6 +129,51 @@ describe('production MCP stdio launcher', () => {
     expect(result.state.targetPid).toBe(result.targetSummary.pid);
   });
 
+  it('rejects a descriptor whose declared size or digest does not match before spawning', async () => {
+    const root = temp();
+    const summary = path.join(root, 'target.json');
+    const descriptorPath = path.join(root, 'descriptor.json');
+    const descriptor = {
+      schema: 'workbench.runtime-mcp-descriptor-v1',
+      command: [process.execPath, target, '--summary', summary],
+      cwd: root,
+      baseEnv: ['PATH'],
+      literalEnv: {},
+      secretSlots: {}
+    };
+    const bytes = Buffer.from(`${JSON.stringify(descriptor)}\n`);
+    writeFileSync(descriptorPath, bytes);
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    for (const [size, expectedDigest] of [
+      [bytes.length - 1, digest],
+      [bytes.length + 1, digest],
+      [bytes.length, '0'.repeat(64)]
+    ] as const) {
+      const child = spawn(
+        process.execPath,
+        [
+          launcher,
+          '--descriptor',
+          descriptorPath,
+          '--digest',
+          expectedDigest,
+          '--size',
+          String(size),
+          '--state-dir',
+          path.join(root, 'state'),
+          '--name',
+          'owned-mcp-invalid'
+        ],
+        { env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? '/tmp' }, stdio: ['ignore', 'ignore', 'ignore'] }
+      );
+      const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+        child.once('exit', (code, signal) => resolve({ code, signal }));
+      });
+      expect(exit.code).toBe(78);
+      expect(existsSync(summary)).toBe(false);
+    }
+  }, 10_000);
+
   it('enters bounded shutdown when the wrapper stdout read end disappears', async () => {
     const root = temp();
     const summary = path.join(root, 'target.json');
@@ -150,6 +197,8 @@ describe('production MCP stdio launcher', () => {
         descriptorPath,
         '--digest',
         createHash('sha256').update(bytes).digest('hex'),
+        '--size',
+        String(bytes.length),
         '--state-dir',
         stateDir,
         '--name',
@@ -179,19 +228,23 @@ describe('production MCP stdio launcher', () => {
     const summary = path.join(root, 'target.json');
     const descriptorPath = path.join(root, 'descriptor.json');
     const literalEnv = {};
-    for (let index = 0; index < 22; index += 1) {
+    for (let index = 0; index < 64; index += 1) {
       literalEnv[`LARGE_${index}`] = '\u0001'.repeat(16 * 1024);
+    }
+    const command = [process.execPath, target, '--summary', summary];
+    for (let index = 0; index < 32; index += 1) {
+      command.push('\u0001'.repeat(16 * 1024));
     }
     const descriptor = {
       schema: 'workbench.runtime-mcp-descriptor-v1',
-      command: [process.execPath, target, '--summary', summary],
+      command,
       cwd: root,
       baseEnv: ['PATH'],
       literalEnv,
       secretSlots: {}
     };
     const bytes = Buffer.from(`${JSON.stringify(descriptor)}\n`);
-    expect(bytes.length).toBeGreaterThan(2 * 1024 * 1024);
+    expect(bytes.length).toBeGreaterThan(8 * 1024 * 1024);
     writeFileSync(descriptorPath, bytes);
     const child = spawn(
       process.execPath,
@@ -201,6 +254,8 @@ describe('production MCP stdio launcher', () => {
         descriptorPath,
         '--digest',
         createHash('sha256').update(bytes).digest('hex'),
+        '--size',
+        String(bytes.length),
         '--state-dir',
         path.join(root, 'state'),
         '--name',

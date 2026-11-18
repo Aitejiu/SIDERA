@@ -158,6 +158,76 @@ function alive(pid: number): boolean {
     db.close();
   }, 10_000);
 
+async function realOwnerHarness() {
+  const root = temporaryDirectory('workbench-w08-a2-real-owner-');
+  dirs.push(root);
+  const db = new Database(':memory:');
+  for (const migration of runtimeMigrations) {
+    for (const statement of migration.statements) db.exec(statement);
+  }
+  const runtimeId = randomUUID();
+  const store = new RuntimeStore(db as unknown as RuntimeDatabase);
+  store.createInstallation({
+    runtimeId,
+    kind: 'opencode',
+    executablePath: '/tmp/opencode-real-owner-test',
+    version: 'v2.2.7',
+    capabilities: {},
+    registeredAt: new Date().toISOString()
+  });
+  let nativeChild: ReturnType<typeof spawn> | undefined;
+  const spawner = {
+    spawn(_command: string, args: readonly string[], options: { env: Record<string, string>; cwd: string }) {
+      const portIndex = args.indexOf('--port');
+      const port = Number(args[portIndex + 1]);
+      const script = [
+        `console.log('server listening on http://127.0.0.1:${port}');`,
+        "console.log('server password real-owner-password');",
+        'setInterval(() => undefined, 1000);'
+      ].join('\n');
+      nativeChild = spawn(process.execPath, ['-e', script], {
+        env: options.env,
+        cwd: options.cwd,
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+      children.push(nativeChild);
+      return nativeChild;
+    }
+  };
+  const manager = new OpenCodeProcessManager({
+    store,
+    runtimeId,
+    dataRoot: root,
+    spawner,
+    fetchImpl: async () =>
+      Response.json({ version: '2.2.7', pid: nativeChild?.pid }),
+    findFreePort: async () => 45679,
+    terminationGraceMs: 50,
+    terminationTimeoutMs: 1000,
+    idFactory: () => randomUUID()
+  });
+  const scopeId = '11111111-1111-4111-8111-111111111111';
+  const base = path.join(root, 'runtime', runtimeId, 'scope');
+  const configDir = path.join(base, 'config');
+  const dataDir = path.join(base, 'data');
+  const stateDir = path.join(base, 'state');
+  const cacheDir = path.join(base, 'cache');
+  for (const dir of [configDir, dataDir, stateDir, cacheDir]) mkdirSync(dir, { recursive: true });
+  const lease = await manager.acquire({
+    scopeId,
+    snapshotHash: 'snapshot',
+    configDir,
+    dataDir,
+    stateDir,
+    cacheDir
+  });
+  const ownerPid = lease.process.pid;
+  const ownerIdentity = identity(ownerPid);
+  const stateDirectory = path.join(stateDir, 'mcp');
+  mkdirSync(stateDirectory, { recursive: true });
+  return { root, db, manager, lease, ownerPid, ownerIdentity, stateDirectory };
+}
+
 describe('owned MCP descendant cleanup', () => {
   it('fails cleanup when owner identity is missing instead of controlling a descendant', async () => {
     const root = temporaryDirectory('workbench-w08-a2-desc-');
@@ -237,4 +307,44 @@ describe('owned MCP descendant cleanup', () => {
     await manager.dispose().catch(() => undefined);
     db.close();
   }, 10_000);
+  it('requires the full owner cmdline identity for same owner start generation', async () => {
+    const harness = await realOwnerHarness();
+    const target = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => undefined); setInterval(() => undefined, 1000);"], { stdio: 'ignore' });
+    children.push(target);
+    writeFileSync(path.join(harness.stateDirectory, 'owner-hash.json'), `${JSON.stringify({
+      name: 'owner-hash', ownerPid: harness.ownerPid,
+      ownerIdentity: { startTicks: harness.ownerIdentity.startTicks, cmdlineHash: '0'.repeat(64) },
+      targetPid: target.pid!, targetIdentity: identity(target.pid!),
+      wrapperPid: null, wrapperIdentity: null
+    })}\n`);
+    await expect(harness.manager.closeProcess(harness.lease.process.processId)).rejects.toMatchObject({
+      reasonCode: 'resource_release_unknown'
+    });
+    expect(alive(target.pid!)).toBe(true);
+    target.kill('SIGKILL');
+    await harness.manager.dispose().catch(() => undefined);
+    harness.db.close();
+  }, 10_000);
+
+  it('rejects a target cmdline identity change before sending a signal', async () => {
+    const harness = await realOwnerHarness();
+    const target = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => undefined); setInterval(() => undefined, 1000);"], { stdio: 'ignore' });
+    children.push(target);
+    const actual = identity(target.pid!);
+    writeFileSync(path.join(harness.stateDirectory, 'target-hash.json'), `${JSON.stringify({
+      name: 'target-hash', ownerPid: harness.ownerPid, ownerIdentity: harness.ownerIdentity,
+      targetPid: target.pid!,
+      targetIdentity: { startTicks: actual.startTicks, cmdlineHash: '0'.repeat(64) },
+      wrapperPid: null, wrapperIdentity: null
+    })}\n`);
+    await expect(harness.manager.closeProcess(harness.lease.process.processId)).rejects.toMatchObject({
+      reasonCode: 'resource_release_unknown'
+    });
+    expect(alive(target.pid!)).toBe(true);
+    target.kill('SIGKILL');
+    await harness.manager.dispose().catch(() => undefined);
+    harness.db.close();
+  }, 10_000);
+
+
 });

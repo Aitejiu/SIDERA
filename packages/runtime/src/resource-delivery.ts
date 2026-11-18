@@ -29,7 +29,7 @@ import {
   type ValidatedSkillPackage
 } from './resource-content.js';
 
-export const RESOURCE_DELIVERY_VERSION = 'workbench-runtime-resource-delivery-v1';
+export const RESOURCE_DELIVERY_VERSION = 'workbench-runtime-resource-delivery-v2';
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
 const BASE_ENV = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'SHELL'] as const;
@@ -646,6 +646,8 @@ export function writeResourceDelivery(input: {
           descriptorPath,
           '--digest',
           descriptorDigest(bytes),
+          '--size',
+          String(bytes.length),
           '--state-dir',
           mcpStateDir,
           '--name',

@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { readFileSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
 
@@ -17,6 +19,7 @@ import {
   type RuntimeResourceReader,
   type RuntimeSecretReader
 } from '../src/index.js';
+import { ownedName, writeResourceDelivery } from '../src/resource-delivery.js';
 import {
   FakeSpawner,
   SCOPE_ID,
@@ -37,6 +40,14 @@ afterEach(() => {
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+function statSyncSafe(file: string): boolean {
+  try {
+    return statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
 
 function database(): Database.Database {
   const db = new Database(':memory:');
@@ -855,6 +866,74 @@ describe('W08 A2 resource delivery', () => {
       reasonCode: 'native_inventory_omitted'
     });
   });
+
+  it('lets the generated runtime descriptor exceed 8MiB through the real launcher and target', async () => {
+    const root = temporaryDirectory('workbench-w08-a2-wide-descriptor-');
+    temporaryDirectories.push(root);
+    const summary = path.join(root, 'wide-target.json');
+    const target = fileURLToPath(new URL('./fixtures/mcp-launcher-target.mjs', import.meta.url));
+    const launcher = fileURLToPath(new URL('../src/mcp-stdio-launcher.ts', import.meta.url));
+    const literalEnv: Record<string, string> = {};
+    for (let index = 0; index < 64; index += 1) {
+      literalEnv[`WIDE_ENV_${index}`] = '\u0001'.repeat(16 * 1024);
+    }
+    const command = [process.execPath, target, '--summary', summary];
+    for (let index = 0; index < 32; index += 1) {
+      command.push('\u0001'.repeat(16 * 1024));
+    }
+    const definition = validateMcpDefinition({
+      format: 'workbench-mcp-v1',
+      transport: 'stdio',
+      enabled: true,
+      command,
+      cwd: root,
+      environment: Object.fromEntries(
+        Object.entries(literalEnv).map(([key, value]) => [key, { kind: 'literal', value }])
+      )
+    });
+    const pin = {
+      name: 'wide-mcp',
+      transport: 'stdio' as const,
+      resourceId: '99999999-9999-4999-8999-999999999999',
+      revision: 1,
+      digest: definition.digest,
+      credentialIds: [],
+      enabled: true
+    };
+    const nativeName = ownedName('mcp', SCOPE_ID, pin.resourceId, pin.revision);
+    const artifacts = writeResourceDelivery({
+      runtimeRoot: root,
+      scopeId: SCOPE_ID,
+      snapshotHash: 'wide-snapshot',
+      workspaceDirectory: root,
+      stateDir: path.join(root, 'state'),
+      nodePath: process.execPath,
+      launcherPath: launcher,
+      skills: [],
+      mcp: [{ pin, definition, nativeName }],
+      mcpSecrets: { byResource: new Map(), facts: [], sourceEnv: {} }
+    });
+    const server = artifacts.configMcp?.[nativeName] as { command: readonly string[] } | undefined;
+    expect(server?.command).toBeDefined();
+    const descriptorPath = server!.command[3]!;
+    expect(statSync(descriptorPath).size).toBeGreaterThan(8 * 1024 * 1024);
+    const child = spawn(server!.command[0]!, server!.command.slice(1), {
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? '/tmp' },
+      stdio: ['pipe', 'pipe', 'ignore']
+    });
+    const deadline = Date.now() + 5000;
+    while (!statSyncSafe(summary) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect(statSyncSafe(summary)).toBe(true);
+    child.stdin.end();
+    const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child.once('exit', (code, signal) => resolve({ code, signal }));
+    });
+    expect(exit.code).toBe(0);
+    const targetSummary = JSON.parse(readFileSync(summary, 'utf8'));
+    expect(targetSummary.envNames).toEqual(expect.arrayContaining(['WIDE_ENV_0', 'WIDE_ENV_63']));
+  }, 20_000);
 
   it('preserves the empty-resource preparation path and reports it unavailable after process exit', async () => {
     const run = harness();

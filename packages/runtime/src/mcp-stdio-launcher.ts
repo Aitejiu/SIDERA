@@ -11,7 +11,16 @@
 import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import type { Readable, Writable } from 'node:stream';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  writeFileSync
+} from 'node:fs';
 import path from 'node:path';
 
 const SCHEMA = 'workbench.runtime-mcp-descriptor-v1';
@@ -21,7 +30,6 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const INTERNAL_TARGET_ENV = /^(?:WORKBENCH_MCP_SECRET_|WORKBENCH_MCP_SLOT_)/;
 // ABI permits 64 target env names of up to 16 KiB each; JSON escaping can
 // expand control characters up to six bytes per input byte, plus overhead.
-const MAX_DESCRIPTOR_BYTES = 8 * 1024 * 1024;
 const MAX_ENV = 64;
 
 function invalid(reason: string): Error {
@@ -149,6 +157,7 @@ function linuxIdentity(pid: number): { startTicks: string; cmdlineHash: string }
 function parseArgs(argv: readonly string[]): {
   descriptorPath: string;
   expectedDigest: string;
+  descriptorSize: number;
   stateDir: string;
   name: string;
 } {
@@ -158,6 +167,7 @@ function parseArgs(argv: readonly string[]): {
   }
   const descriptorPath = arg('--descriptor');
   const expectedDigest = arg('--digest');
+  const sizeValue = arg('--size');
   const stateDir = arg('--state-dir');
   const name = arg('--name');
   if (
@@ -165,13 +175,22 @@ function parseArgs(argv: readonly string[]): {
     !path.isAbsolute(descriptorPath) ||
     typeof expectedDigest !== 'string' ||
     !/^[0-9a-f]{64}$/.test(expectedDigest) ||
+    typeof sizeValue !== 'string' ||
+    !/^[1-9][0-9]*$/.test(sizeValue) ||
+    !Number.isSafeInteger(Number(sizeValue)) ||
     typeof stateDir !== 'string' ||
     !path.isAbsolute(stateDir) ||
     typeof name !== 'string'
   ) {
     throw invalid('arguments');
   }
-  return { descriptorPath, expectedDigest, stateDir, name: safeName(name) };
+  return {
+    descriptorPath,
+    expectedDigest,
+    descriptorSize: Number(sizeValue),
+    stateDir,
+    name: safeName(name)
+  };
 }
 
 const args = parseArgs(process.argv.slice(2));
@@ -335,8 +354,21 @@ function shutdown(reason: string): void {
 }
 
 try {
-  const bytes = readFileSync(args.descriptorPath);
-  if (bytes.length > MAX_DESCRIPTOR_BYTES) throw invalid('descriptor_too_large');
+  const fd = openSync(args.descriptorPath, 'r');
+  let bytes: Buffer;
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size !== args.descriptorSize) throw invalid('descriptor_size_mismatch');
+    bytes = Buffer.alloc(args.descriptorSize);
+    let offset = 0;
+    while (offset < args.descriptorSize) {
+      const read = readSync(fd, bytes, offset, args.descriptorSize - offset, offset);
+      if (read <= 0) throw invalid('descriptor_read_incomplete');
+      offset += read;
+    }
+  } finally {
+    closeSync(fd);
+  }
   if (digest(bytes) !== args.expectedDigest) throw invalid('descriptor_digest_mismatch');
   descriptorDigest = args.expectedDigest;
   const descriptor = validateDescriptor(JSON.parse(bytes.toString('utf8')));

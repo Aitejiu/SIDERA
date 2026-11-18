@@ -214,21 +214,21 @@ function processIdentity(pid: number): { startTicks?: string; cmdlineHash?: stri
   }
 }
 
-function pidAlive(pid: number): boolean {
+function observePid(pid: number): 'alive' | 'exited' | 'unknown' {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
     const end = stat.lastIndexOf(')');
     if (end >= 0) {
       const state = stat.slice(end + 2).trim().split(/\s+/)[0];
-      if (state === 'Z' || state === 'X') return false;
+      if (state === 'Z' || state === 'X') return 'exited';
     }
-    return true;
+    return 'alive';
   } catch {
     try {
       process.kill(pid, 0);
-      return true;
-    } catch {
-      return false;
+      return 'alive';
+    } catch (error) {
+      return (error as { code?: string }).code === 'ESRCH' ? 'exited' : 'unknown';
     }
   }
 }
@@ -259,13 +259,17 @@ async function waitOwnedPidExit(
   if (!identityComplete(expected)) return 'identity_changed';
   const deadline = Date.now() + milliseconds;
   while (Date.now() < deadline) {
-    if (!pidAlive(pid)) return 'exited';
+    const observation = observePid(pid);
+    if (observation === 'exited') return 'exited';
+    if (observation === 'unknown') return 'unknown';
     const state = startIdentityState(pid, expected);
     if (state === 'mismatch') return 'identity_changed';
     if (state === 'unknown') return 'unknown';
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
-  if (!pidAlive(pid)) return 'exited';
+  const observation = observePid(pid);
+  if (observation === 'exited') return 'exited';
+  if (observation === 'unknown') return 'unknown';
   const state = startIdentityState(pid, expected);
   return state === 'match' ? 'timeout' : state === 'mismatch' ? 'identity_changed' : 'unknown';
 }
@@ -873,6 +877,9 @@ export class OpenCodeProcessManager {
         throw new Error('mcp_owner_identity_unknown');
       }
       if (state.ownerIdentity.startTicks !== pooled.nativeIdentity.startTicks) continue;
+      if (state.ownerIdentity.cmdlineHash !== pooled.nativeIdentity.cmdlineHash) {
+        throw new Error('mcp_owner_identity_unknown');
+      }
       const pids = [
         { pid: state.targetPid, identity: state.targetIdentity, label: 'target' },
         { pid: state.wrapperPid, identity: state.wrapperIdentity, label: 'wrapper' }
@@ -887,7 +894,9 @@ export class OpenCodeProcessManager {
         ) {
           continue;
         }
-        if (!pidAlive(item.pid)) continue;
+        const observation = observePid(item.pid);
+        if (observation === 'exited') continue;
+        if (observation === 'unknown') throw new Error(`mcp_${item.label}_identity_unknown`);
         if (!identityComplete(item.identity)) throw new Error(`mcp_${item.label}_identity_unknown`);
         const actualIdentity = processIdentity(item.pid);
         if (!actualIdentity) throw new Error(`mcp_${item.label}_identity_unknown`);
@@ -898,7 +907,9 @@ export class OpenCodeProcessManager {
         try {
           process.kill(item.pid, 'SIGTERM');
         } catch {
-          if (!pidAlive(item.pid)) continue;
+          const afterSignal = observePid(item.pid);
+          if (afterSignal === 'exited') continue;
+          if (afterSignal === 'unknown') throw new Error(`mcp_${item.label}_identity_unknown`);
         }
         const term = await waitOwnedPidExit(item.pid, item.identity, this.#terminationGraceMs);
         if (term === 'unknown') throw new Error(`mcp_${item.label}_identity_unknown`);
