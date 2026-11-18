@@ -179,8 +179,8 @@ describe('production MCP stdio launcher', () => {
     const summary = path.join(root, 'target.json');
     const descriptorPath = path.join(root, 'descriptor.json');
     const literalEnv = {};
-    for (let index = 0; index < 5; index += 1) {
-      literalEnv[`LARGE_${index}`] = 'x'.repeat(16 * 1024);
+    for (let index = 0; index < 22; index += 1) {
+      literalEnv[`LARGE_${index}`] = '\u0001'.repeat(16 * 1024);
     }
     const descriptor = {
       schema: 'workbench.runtime-mcp-descriptor-v1',
@@ -191,7 +191,7 @@ describe('production MCP stdio launcher', () => {
       secretSlots: {}
     };
     const bytes = Buffer.from(`${JSON.stringify(descriptor)}\n`);
-    expect(bytes.length).toBeGreaterThan(64 * 1024);
+    expect(bytes.length).toBeGreaterThan(2 * 1024 * 1024);
     writeFileSync(descriptorPath, bytes);
     const child = spawn(
       process.execPath,

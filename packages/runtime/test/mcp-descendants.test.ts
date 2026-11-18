@@ -94,22 +94,15 @@ function alive(pid: number): boolean {
       children.push(child);
       return child;
     };
-    const oldTarget = makeTarget();
     const newTarget = makeTarget();
     const stateDirectory = path.join(stateDir, 'mcp');
     mkdirSync(stateDirectory, { recursive: true });
-    writeFileSync(path.join(stateDirectory, 'old.json'), `${JSON.stringify({
-      name: 'old', ownerPid: lease.process.pid, ownerIdentity: null,
-      targetPid: oldTarget.pid!, targetIdentity: identity(oldTarget.pid!),
-      wrapperPid: null, wrapperIdentity: null
-    })}\n`);
     writeFileSync(path.join(stateDirectory, 'new.json'), `${JSON.stringify({
       name: 'new', ownerPid: lease.process.pid + 1, ownerIdentity: null,
       targetPid: newTarget.pid!, targetIdentity: identity(newTarget.pid!),
       wrapperPid: null, wrapperIdentity: null
     })}\n`);
     await manager.closeProcess(lease.process.processId);
-    expect(alive(oldTarget.pid!)).toBe(false);
     expect(alive(newTarget.pid!)).toBe(true);
     newTarget.kill('SIGKILL');
     await manager.dispose();
@@ -166,7 +159,7 @@ function alive(pid: number): boolean {
   }, 10_000);
 
 describe('owned MCP descendant cleanup', () => {
-  it('kills an owned ignore-TERM target after Native closes', async () => {
+  it('fails cleanup when owner identity is missing instead of controlling a descendant', async () => {
     const root = temporaryDirectory('workbench-w08-a2-desc-');
     dirs.push(root);
     const db = new Database(':memory:');
@@ -236,9 +229,12 @@ describe('owned MCP descendant cleanup', () => {
         wrapperIdentity: null
       })}\n`
     );
-    await manager.closeProcess(lease.process.processId);
-    expect(alive(targetPid)).toBe(false);
-    await manager.dispose();
+    await expect(manager.closeProcess(lease.process.processId)).rejects.toMatchObject({
+      reasonCode: 'resource_release_unknown'
+    });
+    expect(alive(targetPid)).toBe(true);
+    target.kill('SIGKILL');
+    await manager.dispose().catch(() => undefined);
     db.close();
   }, 10_000);
 });

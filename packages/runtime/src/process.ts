@@ -241,24 +241,6 @@ function identityComplete(
     typeof expected.cmdlineHash === 'string' && expected.cmdlineHash.length > 0;
 }
 
-function sameIdentity(
-  left: { readonly startTicks?: string; readonly cmdlineHash?: string } | null | undefined,
-  right: { readonly startTicks?: string; readonly cmdlineHash?: string } | null | undefined
-): boolean {
-  return identityComplete(left) && identityComplete(right) &&
-    left.startTicks === right.startTicks && left.cmdlineHash === right.cmdlineHash;
-}
-
-function identityMatches(
-  pid: number,
-  expected: { readonly startTicks?: string; readonly cmdlineHash?: string } | null | undefined
-): boolean {
-  if (!identityComplete(expected)) return false;
-  const actual = processIdentity(pid);
-  if (!actual) return false;
-  return actual.startTicks === expected.startTicks && actual.cmdlineHash === expected.cmdlineHash;
-}
-
 function startIdentityState(
   pid: number,
   expected: { readonly startTicks?: string; readonly cmdlineHash?: string } | null | undefined
@@ -884,15 +866,13 @@ export class OpenCodeProcessManager {
         throw new Error('mcp_launch_state_unreadable');
       }
       if (state.ownerPid !== pooled.managed.pid) continue;
-      if (state.ownerIdentity !== null && state.ownerIdentity !== undefined) {
-        if (
-          !identityComplete(state.ownerIdentity) ||
-          !identityComplete(pooled.nativeIdentity)
-        ) {
-          throw new Error('mcp_owner_identity_unknown');
-        }
-        if (state.ownerIdentity.startTicks !== pooled.nativeIdentity.startTicks) continue;
+      if (
+        !identityComplete(state.ownerIdentity) ||
+        !identityComplete(pooled.nativeIdentity)
+      ) {
+        throw new Error('mcp_owner_identity_unknown');
       }
+      if (state.ownerIdentity.startTicks !== pooled.nativeIdentity.startTicks) continue;
       const pids = [
         { pid: state.targetPid, identity: state.targetIdentity, label: 'target' },
         { pid: state.wrapperPid, identity: state.wrapperIdentity, label: 'wrapper' }
@@ -911,7 +891,10 @@ export class OpenCodeProcessManager {
         if (!identityComplete(item.identity)) throw new Error(`mcp_${item.label}_identity_unknown`);
         const actualIdentity = processIdentity(item.pid);
         if (!actualIdentity) throw new Error(`mcp_${item.label}_identity_unknown`);
-        if (!identityMatches(item.pid, item.identity)) continue;
+        if (actualIdentity.startTicks !== item.identity.startTicks) continue;
+        if (actualIdentity.cmdlineHash !== item.identity.cmdlineHash) {
+          throw new Error(`mcp_${item.label}_identity_unknown`);
+        }
         try {
           process.kill(item.pid, 'SIGTERM');
         } catch {
@@ -919,8 +902,14 @@ export class OpenCodeProcessManager {
         }
         const term = await waitOwnedPidExit(item.pid, item.identity, this.#terminationGraceMs);
         if (term === 'unknown') throw new Error(`mcp_${item.label}_identity_unknown`);
+        if (term === 'identity_changed') continue;
         if (term !== 'timeout') continue;
-        if (!identityMatches(item.pid, item.identity)) continue;
+        const afterTerm = processIdentity(item.pid);
+        if (!afterTerm) throw new Error(`mcp_${item.label}_identity_unknown`);
+        if (afterTerm.startTicks !== item.identity.startTicks) continue;
+        if (afterTerm.cmdlineHash !== item.identity.cmdlineHash) {
+          throw new Error(`mcp_${item.label}_identity_unknown`);
+        }
         try {
           process.kill(item.pid, 'SIGKILL');
         } catch {

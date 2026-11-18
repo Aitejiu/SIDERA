@@ -19,8 +19,9 @@ const STATE_SCHEMA = 'workbench.runtime-mcp-launch-state-v1';
 const BASE_ENV = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'SHELL'];
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const INTERNAL_TARGET_ENV = /^(?:WORKBENCH_MCP_SECRET_|WORKBENCH_MCP_SLOT_)/;
-// ABI permits 64 target env names of up to 16 KiB each plus descriptor overhead.
-const MAX_DESCRIPTOR_BYTES = 2 * 1024 * 1024;
+// ABI permits 64 target env names of up to 16 KiB each; JSON escaping can
+// expand control characters up to six bytes per input byte, plus overhead.
+const MAX_DESCRIPTOR_BYTES = 8 * 1024 * 1024;
 const MAX_ENV = 64;
 
 function invalid(reason: string): Error {
