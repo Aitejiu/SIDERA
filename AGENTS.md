@@ -2,13 +2,13 @@
 
 本规则仅适用于此独立项目。开始项目工作前先读 ARCHITECTURE.md，再读当前计划及受影响模块说明。零工具 READY 先于任何项目读取；模块启动取得 Main 的 GO，模块内后续轮次按已授权闭环由原 Executor 派发，不重复等待 Main。
 
-## 三角色与最新模型决定（2026-11-13）
+## 三角色与最新模型决定（2026-11-18）
 
 - Main：需求、架构、设计、模块实施计划、争议诊断和模块最终验收。Main 不写产品实现代码或测试。用户最新授权模块内普通修复由 Executor/Reviewer 直接闭环，不再每轮交回 Main。
 - Executor：按 Main 有界模块计划写代码/测试，核实普通review发现、记录范围内修复小计划和轮次改进，并组织同一审查岗位复核。用户指定本机 OpenCode，`opencode-go/deepseek-v4.1-flash#max`；实际模型名 DeepSeek V4.1 Flash 1017，reasoningEffort=max。先 READY、核对真实 Session/消息元数据再 GO；无匹配路由则停止派发，不能自行换模型或 Provider。
-- Reviewer：只读独立代码/UI 审查，显式 `gpt-6.1-sol`、reasoning effort=xhigh、`--no-daemon`。模块启动由 Main 核对实际元数据并授权；模块内后续新上下文由原 Executor 按同一规则核验后 GO，不逐轮等待 Main。每轮先读 [REVIEW.md](REVIEW.md)，检查功能/合同、代码模块与 guard 消融、过度防御；执行者不能审自己的改动。旧 max 审查保留历史，后续启动参数与原生元数据必须实际为 xhigh，不能仅靠提示词声明。
+- Reviewer：只读独立代码/UI 审查，显式 `gpt-6.2-sol`、reasoning effort=xhigh、`--no-daemon`。模块启动由 Main 核对实际元数据并授权；模块内后续新上下文由原 Executor 按同一规则核验后 GO，不逐轮等待 Main。每轮先读 [REVIEW.md](REVIEW.md)，检查功能/合同、代码模块与 guard 消融、过度防御；执行者不能审自己的改动。既有审查按实际模型保留历史；模型与思考强度以启动参数和原生元数据为准。
 
-所有开发角色在可见 Herdr/hc 终端中运行。启动参数/原生会话设置选模型，提示词不算模型选择。不改全局配置，不复用不同模型的旧执行上下文。终端身份和模型证据写 docs/private/development。任一角色均不得派生额外 Agent。模块内 Executor 可按 Main 预置规则刷新既有 Reviewer 终端的原生聊天上下文（如已核实的 `/new`），不创建额外角色/进程；新上下文仍须零工具 READY 和实际模型/max核验后再 GO。
+所有开发角色在可见 Herdr/hc 终端中运行。启动参数/原生会话设置选模型，提示词不算模型选择。不改全局配置，不复用不同模型的旧执行上下文。终端身份和模型证据写 docs/private/development。任一角色均不得派生额外 Agent。模块内 Executor 可按 Main 预置规则刷新既有 Reviewer 终端的原生聊天上下文（如已核实的 `/new`），不创建额外角色/进程；新上下文须核对零工具 READY、实际 `gpt-6.2-sol/xhigh` 与回调后再 GO。
 
 执行者持续使用 registry 中同一个原生 Session；换任务、修复或上下文变长均沿原会话继续，需要时压缩或用原 Session ID 恢复，不自行新建替代会话。原会话确实无法恢复或模型路由不匹配时，保留现场并向用户报告，再决定替换。
 

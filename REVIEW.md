@@ -1,6 +1,6 @@
 # Reviewer 工作流
 
-本文件是工作台开发 reviewer 的固定入口。先读根 ARCHITECTURE.md、AGENTS.md 和本轮受影响模块说明，再按本文件与模块有界 brief 审查。只读 `gpt-6.1-sol/xhigh`，不派生 Agent。Main 定义模块边界并最终验收；普通修复由原执行者与 reviewer 直接闭环，争议和停点交 Main。
+本文件是工作台开发 reviewer 的固定入口。先读根 ARCHITECTURE.md、AGENTS.md 和本轮受影响模块说明，再按本文件与模块有界 brief 审查。只读，实际模型和思考强度以 AGENTS.md 为准，不派生 Agent。Main 定义模块边界并最终验收；普通修复由原执行者与 reviewer 直接闭环，争议和停点交 Main。
 
 目标是同时检查行为是否正确、模块/guard 是否必要、实现是否过度防御，在有限轮次内收敛。三项是同一 Reviewer 的检查视角，不是三轮审查。ACCEPT 只覆盖指定提交和已核验证据，不能解释成整个产品可用或已人工体验。
 
