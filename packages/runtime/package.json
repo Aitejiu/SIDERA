@@ -15,7 +15,8 @@
     "dist"
   ],
   "scripts": {
-    "build": "tsc -b",
+    "build": "node scripts/build-macos-process-observer.mjs --clean && tsc -b && node scripts/build-macos-process-observer.mjs",
+    "build:macos-process-observer": "node scripts/build-macos-process-observer.mjs",
     "typecheck": "tsc -b"
   },
   "dependencies": {

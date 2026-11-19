@@ -13,7 +13,7 @@
   ],
   "scripts": {
     "build": "npm run build:backend && npm run build -w @workbench/web",
-    "build:backend": "tsc -b",
+    "build:backend": "node packages/runtime/scripts/build-macos-process-observer.mjs --clean && tsc -b && node packages/runtime/scripts/build-macos-process-observer.mjs",
     "typecheck": "tsc -b && tsc -p apps/web/tsconfig.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",

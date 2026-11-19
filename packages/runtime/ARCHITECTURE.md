@@ -40,6 +40,12 @@ W01 默认 gateway 明确返回 `runtime_unavailable` / `not_implemented`，不�
 - 进程 manager 复用同一 lease/close 责任，处理子进程前核对记录的 owner PID、start generation 及 cmdlineHash。`Z`/`X` 或 `/proc` 不可读且 signal 0 明确返回 `ESRCH` 可独立证明退出；仍存活时，发信号和跨等待复核使用完整身份，`EPERM` 或无法确认身份保留 `resource_release_unknown`，不误记为关闭。Native 退出不等于 target 退出。Skill 交付树提交为目录 0500/文件 0400；同 snapshot 已相同的 live config 直接复用，不同内容拒绝。
 - `RuntimePreparation.resources` 与 `nativeSessions.getPreparationResources` 只结合持久非秘密 snapshot 和当前 managed process 的 Native metadata；不 reader/vault/spawn/reconnect。每个资源用 `observed` 区分实际 inventory 与 config 事实；deny* 省略的 disabled 只能是 `not_reported`/`observed:false`，不伪称 Native disabled/connected。GET await 后重核 managed/closing；有效 config 精确核对 MCP transport/command/descriptor digest/cwd/URL/header key，拒绝 foreign inventory。migration `0009` 只加 nullable `resource_snapshot_json`；旧 preparation 为空/不可用，不伪造 connected。
 
+## Darwin 进程身份观察与构建
+
+- 官方 `build:backend`（含 `dev` 初始构建）与 Runtime workspace `build` 在 Darwin 上用本机 Command Line Tools 把 `native/macos-process-observer.c` 编译为与 dist 模块同目录的固定只读 helper `dist/macos-process-observer`；Linux 构建跳过并不保留 Darwin 产物。运行时不调用 clang/SDK，helper 从模块路径定位，不使用 cwd、PATH、descriptor 或环境重定向；失败构建会移除旧产物。
+- `process-observer.ts` 是 manager/launcher 共用的内部观察入口：Linux 读取 `/proc`；Darwin 调用 helper，使用 `PROC_PIDTBSDINFO` 的微秒启动字段和 `KERN_PROCARGS2` 的 argv SHA-256。helper 只观察自有 PID，不发送信号，不读取/输出环境或原始 argv；权限、短读、畸形、超时和跨采样不一致均为 `unknown`。
+- 同代 argv 变化、活进程身份不完整或 helper 不可用不能作为释放或发信号依据；不同启动代次只说明旧进程退出。Mac 启用 stdio MCP 前校验 helper；launcher 在 spawn 前取得 owner/wrapper 身份，spawn 后活 target 身份不明时走既有有界关闭路径，不进入正常 stdio 服务。Linux 的既有 `/proc`、持久记录和 descriptor 语义不变。
+
 ## 与 SIDERA 合同的语义映射
 
 | SIDERA（Python 公开合同） | 工作台 | 说明 |

@@ -16,12 +16,18 @@ import {
   fstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
   readSync,
   renameSync,
   writeFileSync
 } from 'node:fs';
 import path from 'node:path';
+
+const observerModule = await import(
+  new URL(
+    import.meta.url.endsWith('.ts') ? './process-observer.ts' : './process-observer.js',
+    import.meta.url
+  ).href
+) as typeof import('./process-observer.js');
 
 const SCHEMA = 'workbench.runtime-mcp-descriptor-v1';
 const STATE_SCHEMA = 'workbench.runtime-mcp-launch-state-v1';
@@ -139,19 +145,11 @@ function targetEnvironment(
   return target;
 }
 
-function linuxIdentity(pid: number): { startTicks: string; cmdlineHash: string } | undefined {
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-    const end = stat.lastIndexOf(')');
-    if (end < 0) return undefined;
-    const fields = stat.slice(end + 2).trim().split(/\s+/);
-    const startTicks = fields[19];
-    if (startTicks === undefined) return undefined;
-    const cmdlineHash = createHash('sha256').update(readFileSync(`/proc/${pid}/cmdline`)).digest('hex');
-    return { startTicks, cmdlineHash };
-  } catch {
-    return undefined;
-  }
+function recordedIdentity(pid: number): { startTicks: string; cmdlineHash: string } | null {
+  const observation = observerModule.observeProcessSync(pid);
+  return observation.status === 'alive'
+    ? { startTicks: observation.identity.start, cmdlineHash: observation.identity.fingerprint }
+    : null;
 }
 
 function parseArgs(argv: readonly string[]): {
@@ -195,12 +193,37 @@ function parseArgs(argv: readonly string[]): {
 
 const args = parseArgs(process.argv.slice(2));
 const ownerPid = process.ppid;
-const ownerIdentity = linuxIdentity(ownerPid) ?? null;
+const ownerIdentity = recordedIdentity(ownerPid);
+const wrapperIdentity = recordedIdentity(process.pid);
 const stateFile = path.join(
   args.stateDir,
   `${args.name}.${ownerPid}.${ownerIdentity?.startTicks ?? 'unknown'}.json`
 );
 mkdirSync(args.stateDir, { recursive: true, mode: 0o700 });
+if (process.platform === 'darwin' && (ownerIdentity === null || wrapperIdentity === null)) {
+  const state = {
+    schema: STATE_SCHEMA,
+    name: args.name,
+    descriptorDigest: args.expectedDigest,
+    ownerPid,
+    ownerIdentity,
+    wrapperPid: process.pid,
+    wrapperIdentity,
+    targetPid: null,
+    phase: 'macos_identity_unavailable',
+    targetExit: null,
+    targetSignal: null,
+    error: 'macos_process_observer_unavailable',
+    updatedAt: new Date().toISOString()
+  };
+  try {
+    writeFileSync(stateFile, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+  } catch {
+    // The exit code and stderr still report the unavailable identity gate.
+  }
+  process.stderr.write('mcp launcher error: macos_process_observer_unavailable\n');
+  process.exit(78);
+}
 
 let target: ChildProcessByStdio<Writable, Readable, null> | null = null;
 let targetPid: number | null = null;
@@ -374,9 +397,7 @@ try {
   descriptorDigest = args.expectedDigest;
   const descriptor = validateDescriptor(JSON.parse(bytes.toString('utf8')));
   const env = targetEnvironment(descriptor, process.env);
-  identity = {
-    wrapperIdentity: linuxIdentity(process.pid) ?? null
-  };
+  identity = { wrapperIdentity };
   writeState({ phase: 'starting' });
   let child: ChildProcessByStdio<Writable, Readable, null>;
   try {
@@ -391,11 +412,20 @@ try {
   }
   target = child;
   targetPid = child.pid ?? null;
+  let targetIdentityUnknown = false;
   if (child.pid !== undefined) {
-    const targetIdentity = linuxIdentity(child.pid);
-    if (targetIdentity) identity.targetIdentity = targetIdentity;
+    const targetObservation = observerModule.observeProcessSync(child.pid);
+    if (targetObservation.status === 'alive') {
+      identity.targetIdentity = {
+        startTicks: targetObservation.identity.start,
+        cmdlineHash: targetObservation.identity.fingerprint
+      };
+    } else if (process.platform === 'darwin' && targetObservation.status === 'unknown') {
+      targetIdentityUnknown = true;
+      identity.identityError = 'macos_target_identity_unknown';
+    }
   }
-  writeState({ phase: 'running' });
+  writeState({ phase: targetIdentityUnknown ? 'target_identity_unavailable' : 'running' });
   child.once('error', () => finish('target_spawn_error', 127, null));
   child.once('close', (code, signal) => {
     targetClosed = true;
@@ -412,15 +442,20 @@ try {
     targetStdoutEnded = true;
     maybeFinishAfterClose();
   });
-  process.stdin.pipe(child.stdin);
-  child.stdout.pipe(process.stdout, { end: false });
-  process.stdin.on('end', () => shutdown('stdin_eof'));
-  process.stdin.on('close', () => shutdown('stdin_eof'));
-  process.stdin.on('error', () => shutdown('stdin_eof'));
-  process.stdout.on('error', () => shutdown('wrapper_stdout_error'));
-  child.stdin.on('error', () => shutdown('target_stdin_error'));
-  process.on('SIGTERM', () => shutdown('wrapper_SIGTERM'));
-  process.on('SIGINT', () => shutdown('wrapper_SIGINT'));
+  if (targetIdentityUnknown) {
+    child.stdout.resume();
+    escalate('target_identity_unavailable');
+  } else {
+    process.stdin.pipe(child.stdin);
+    child.stdout.pipe(process.stdout, { end: false });
+    process.stdin.on('end', () => shutdown('stdin_eof'));
+    process.stdin.on('close', () => shutdown('stdin_eof'));
+    process.stdin.on('error', () => shutdown('stdin_eof'));
+    process.stdout.on('error', () => shutdown('wrapper_stdout_error'));
+    child.stdin.on('error', () => shutdown('target_stdin_error'));
+    process.on('SIGTERM', () => shutdown('wrapper_SIGTERM'));
+    process.on('SIGINT', () => shutdown('wrapper_SIGINT'));
+  }
 } catch (error) {
   if (spawnFailed) {
     finish('target_spawn_error', 127, null);

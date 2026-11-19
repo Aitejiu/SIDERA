@@ -1,9 +1,12 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+
+import { observeProcessSync } from '../src/process-observer.js';
 
 const launcher = fileURLToPath(new URL('../src/mcp-stdio-launcher.ts', import.meta.url));
 const target = fileURLToPath(new URL('./fixtures/mcp-launcher-target.mjs', import.meta.url));
@@ -12,18 +15,12 @@ afterEach(() => {
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 function temp(): string {
-  const dir = mkdtempSync('/tmp/opencode/workbench-launcher-');
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'workbench-launcher-'));
   tempDirs.push(dir);
   return dir;
 }
 function alive(pid: number): boolean {
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-    const state = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/)[0];
-    return state !== 'Z' && state !== 'X';
-  } catch {
-    return false;
-  }
+  return observeProcessSync(pid).status === 'alive';
 }
 function sha(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
@@ -124,9 +121,23 @@ describe('production MCP stdio launcher', () => {
     );
     expect(result.targetSummary.envNames).not.toContain('W08_PARENT_TOKEN');
     expect(result.targetSummary.envNames).not.toContain('WORKBENCH_OPENCODE_MODEL_KEY');
-    expect(result.targetSummary.cwd).toBe(result.root);
+    expect(result.targetSummary.cwd).toBe(realpathSync(result.root));
     expect(result.state.phase).toBe('target_exit');
     expect(result.state.targetPid).toBe(result.targetSummary.pid);
+    if (process.platform === 'darwin') {
+      expect(result.state.ownerIdentity).toMatchObject({
+        startTicks: expect.any(String),
+        cmdlineHash: expect.any(String)
+      });
+      expect(result.state.wrapperIdentity).toMatchObject({
+        startTicks: expect.any(String),
+        cmdlineHash: expect.any(String)
+      });
+      expect(result.state.targetIdentity).toMatchObject({
+        startTicks: expect.any(String),
+        cmdlineHash: expect.any(String)
+      });
+    }
   });
 
   it('rejects a descriptor whose declared size or digest does not match before spawning', async () => {
@@ -182,7 +193,9 @@ describe('production MCP stdio launcher', () => {
     }
   }, 10_000);
 
-  it('reports a synchronous spawn E2BIG as target_spawn_error, not a descriptor error', async () => {
+  (process.platform === 'darwin' ? it.skip : it)(
+    'reports a synchronous spawn E2BIG as target_spawn_error, not a descriptor error (Linux ARG_MAX fixture)',
+    async () => {
     const root = temp();
     const stateDir = path.join(root, 'state');
     const descriptorPath = path.join(root, 'descriptor.json');
@@ -290,7 +303,9 @@ describe('production MCP stdio launcher', () => {
     expect(alive(targetSummary.pid)).toBe(false);
   }, 10_000);
 
-  it('accepts a descriptor larger than the old 64KiB limit but within the shared ABI budget', async () => {
+  (process.platform === 'darwin' ? it.skip : it)(
+    'accepts a descriptor larger than the old 64KiB limit but within the shared ABI budget (Linux ARG_MAX fixture)',
+    async () => {
     const root = temp();
     const summary = path.join(root, 'target.json');
     const descriptorPath = path.join(root, 'descriptor.json');

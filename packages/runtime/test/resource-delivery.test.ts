@@ -5,7 +5,7 @@ import { readFileSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   LocalOwnerRuntimeAuthorizer,
@@ -997,6 +997,96 @@ describe('W08 A2 resource delivery', () => {
       preparation.preparationId
     );
     expect(dead).toMatchObject({ status: 'unavailable', verified: false, resources: [] });
+  });
+
+  it.skipIf(process.platform !== 'darwin')('refuses enabled stdio delivery when the Darwin observer is unavailable', async () => {
+    vi.resetModules();
+    vi.doMock('../src/process-observer.js', () => ({
+      checkMacosObserver: () => ({ available: false, path: '/missing', error: 'missing' })
+    }));
+    const { writeResourceDelivery: gated } = await import('../src/resource-delivery.js');
+    const root = temporaryDirectory('workbench-w09-observer-gate-');
+    temporaryDirectories.push(root);
+    const definition = validateMcpDefinition({
+      format: 'workbench-mcp-v1',
+      transport: 'stdio',
+      enabled: true,
+      command: [process.execPath, '-e', 'process.stdin.resume()'],
+      cwd: root,
+      environment: {}
+    });
+    const pin = {
+      name: 'gated-mcp',
+      transport: 'stdio' as const,
+      resourceId: '99999999-9999-4999-8999-999999999998',
+      revision: 1,
+      digest: definition.digest,
+      credentialIds: [],
+      enabled: true
+    };
+    const nativeName = ownedName('mcp', SCOPE_ID, pin.resourceId, pin.revision);
+    const snapshotHash = 'observer-gate-snapshot';
+    expect(() => gated({
+      runtimeRoot: root,
+      scopeId: SCOPE_ID,
+      snapshotHash,
+      workspaceDirectory: root,
+      stateDir: path.join(root, 'state'),
+      nodePath: process.execPath,
+      launcherPath: '/tmp/not-used-launcher',
+      skills: [],
+      mcp: [{ pin, definition, nativeName }],
+      mcpSecrets: { byResource: new Map(), facts: [], sourceEnv: {} }
+    })).toThrow(/macos_process_observer_unavailable/);
+    expect(statSyncSafe(path.join(root, 'scopes', SCOPE_ID, snapshotHash, 'resources', 'mcp', `${nativeName}.descriptor.json`))).toBe(false);
+
+    const empty = gated({
+      runtimeRoot: root,
+      scopeId: SCOPE_ID,
+      snapshotHash: 'observer-gate-empty',
+      workspaceDirectory: root,
+      stateDir: path.join(root, 'state'),
+      nodePath: process.execPath,
+      launcherPath: '/tmp/not-used-launcher',
+      skills: [],
+      mcp: [],
+      mcpSecrets: { byResource: new Map(), facts: [], sourceEnv: {} }
+    });
+    expect(empty.configMcp).toBeUndefined();
+
+    const disabledDefinition = validateMcpDefinition({
+      format: 'workbench-mcp-v1',
+      transport: 'stdio',
+      enabled: false,
+      command: [process.execPath, '-e', 'process.stdin.resume()'],
+      cwd: root,
+      environment: {}
+    });
+    const disabledPin = {
+      name: 'gated-disabled',
+      transport: 'stdio' as const,
+      resourceId: '99999999-9999-4999-8999-999999999997',
+      revision: 1,
+      digest: disabledDefinition.digest,
+      credentialIds: [],
+      enabled: false
+    };
+    const disabledName = ownedName('mcp', SCOPE_ID, disabledPin.resourceId, disabledPin.revision);
+    const disabled = gated({
+      runtimeRoot: root,
+      scopeId: SCOPE_ID,
+      snapshotHash: 'observer-gate-disabled',
+      workspaceDirectory: root,
+      stateDir: path.join(root, 'state'),
+      nodePath: process.execPath,
+      launcherPath: '/tmp/not-used-launcher',
+      skills: [],
+      mcp: [{ pin: disabledPin, definition: disabledDefinition, nativeName: disabledName }],
+      mcpSecrets: { byResource: new Map(), facts: [], sourceEnv: {} }
+    });
+    expect(disabled.configMcp?.[disabledName]).toMatchObject({ disabled: true });
+    vi.doUnmock('../src/process-observer.js');
+    vi.resetModules();
   });
 
   it('writes migration 0009 as nullable for old preparations', () => {

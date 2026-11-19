@@ -28,6 +28,7 @@ import {
   type ValidatedMcpDefinition,
   type ValidatedSkillPackage
 } from './resource-content.js';
+import { checkMacosObserver } from './process-observer.js';
 
 export const RESOURCE_DELIVERY_VERSION = 'workbench-runtime-resource-delivery-v2';
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -628,6 +629,10 @@ export function writeResourceDelivery(input: {
       transport: definition.transport
     });
     if (definition.enabled) allowMcp.push(resource.nativeName);
+    if (process.platform === 'darwin' && definition.enabled && definition.transport === 'stdio') {
+      const observer = checkMacosObserver();
+      if (!observer.available) throw invalid('macos_process_observer_unavailable');
+    }
     if (definition.transport === 'stdio') {
       const descriptor = descriptorFor(input.scopeId, resource, input.workspaceDirectory, secrets);
       const bytes = Buffer.from(`${JSON.stringify(descriptor, null, 2)}\n`, 'utf8');

@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
 import net from 'node:net';
@@ -8,6 +8,13 @@ import path from 'node:path';
 import type { RuntimeProcessRow } from './store.js';
 import type { RuntimeStore } from './store.js';
 import { RuntimeModuleError } from './errors.js';
+import {
+  classifyOwnedObservation,
+  identityComplete,
+  observeProcess,
+  recordedIdentity,
+  type OwnedObservation
+} from './process-observer.js';
 import {
   OpenCodeHttpClient,
   type FetchLike,
@@ -199,66 +206,11 @@ interface McpLaunchState {
   readonly wrapperIdentity?: { readonly startTicks?: string; readonly cmdlineHash?: string } | null;
 }
 
-function processIdentity(pid: number): { startTicks?: string; cmdlineHash?: string } | undefined {
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-    const end = stat.lastIndexOf(')');
-    if (end < 0) return undefined;
-    const fields = stat.slice(end + 2).trim().split(/\s+/);
-    return {
-      startTicks: fields[19],
-      cmdlineHash: createHash('sha256').update(readFileSync(`/proc/${pid}/cmdline`)).digest('hex')
-    };
-  } catch {
-    return undefined;
-  }
-}
-
-function identityComplete(
-  expected: { readonly startTicks?: string; readonly cmdlineHash?: string } | null | undefined
-): expected is { readonly startTicks: string; readonly cmdlineHash: string } {
-  return expected !== null && expected !== undefined &&
-    typeof expected.startTicks === 'string' && expected.startTicks.length > 0 &&
-    typeof expected.cmdlineHash === 'string' && expected.cmdlineHash.length > 0;
-}
-
-/**
- * One observation decides whether a recorded child is still the owned process.
- * Independent exit evidence is checked first: a Z/X state or stat-unreadable
- * with signal 0 ESRCH confirms the process is gone even when the recorded
- * identity is incomplete. A live pid then needs both startTicks and
- * cmdlineHash; incomplete or unreadable identity is unknown, never exited.
- */
-function classifyOwnedPid(
+async function classifyOwnedPid(
   pid: number,
   expected: { readonly startTicks?: string; readonly cmdlineHash?: string } | null | undefined
-): 'exited' | 'generation_changed' | 'owned' | 'unknown' {
-  let stat: string;
-  try {
-    stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-  } catch {
-    try {
-      process.kill(pid, 0);
-    } catch (error) {
-      return (error as { code?: string }).code === 'ESRCH' ? 'exited' : 'unknown';
-    }
-    return 'unknown';
-  }
-  const end = stat.lastIndexOf(')');
-  if (end < 0) return 'unknown';
-  const fields = stat.slice(end + 2).trim().split(/\s+/);
-  if (fields[0] === 'Z' || fields[0] === 'X') return 'exited';
-  if (!identityComplete(expected)) return 'unknown';
-  const startTicks = fields[19];
-  if (startTicks === undefined || !/^\d+$/.test(startTicks)) return 'unknown';
-  if (startTicks !== expected.startTicks) return 'generation_changed';
-  let cmdlineHash: string;
-  try {
-    cmdlineHash = createHash('sha256').update(readFileSync(`/proc/${pid}/cmdline`)).digest('hex');
-  } catch {
-    return 'unknown';
-  }
-  return cmdlineHash === expected.cmdlineHash ? 'owned' : 'unknown';
+): Promise<OwnedObservation> {
+  return classifyOwnedObservation(await observeProcess(pid), expected);
 }
 
 async function waitOwnedPidExit(
@@ -268,7 +220,7 @@ async function waitOwnedPidExit(
 ): Promise<'gone' | 'timeout' | 'unknown'> {
   const deadline = Date.now() + milliseconds;
   for (;;) {
-    const state = classifyOwnedPid(pid, expected);
+    const state = await classifyOwnedPid(pid, expected);
     if (state === 'exited' || state === 'generation_changed') return 'gone';
     if (state === 'unknown') return 'unknown';
     if (Date.now() >= deadline) return 'timeout';
@@ -661,12 +613,11 @@ export class OpenCodeProcessManager {
       );
     }
 
+    const nativeIdentity = recordedIdentity(await observeProcess(managed.pid));
     const pooled: PooledProcess = {
       managed,
       owned,
-      ...(processIdentity(managed.pid) === undefined
-        ? {}
-        : { nativeIdentity: processIdentity(managed.pid) }),
+      ...(nativeIdentity === undefined ? {} : { nativeIdentity }),
       holders: 0,
       state: 'ready'
     };
@@ -896,20 +847,20 @@ export class OpenCodeProcessManager {
         ) {
           continue;
         }
-        const observation = classifyOwnedPid(item.pid, item.identity);
+        const observation = await classifyOwnedPid(item.pid, item.identity);
         if (observation === 'exited' || observation === 'generation_changed') continue;
         if (observation === 'unknown') throw new Error(`mcp_${item.label}_identity_unknown`);
         try {
           process.kill(item.pid, 'SIGTERM');
         } catch {
-          const afterSignal = classifyOwnedPid(item.pid, item.identity);
+          const afterSignal = await classifyOwnedPid(item.pid, item.identity);
           if (afterSignal === 'exited' || afterSignal === 'generation_changed') continue;
           if (afterSignal === 'unknown') throw new Error(`mcp_${item.label}_identity_unknown`);
         }
         const term = await waitOwnedPidExit(item.pid, item.identity, this.#terminationGraceMs);
         if (term === 'unknown') throw new Error(`mcp_${item.label}_identity_unknown`);
         if (term === 'gone') continue;
-        const beforeUpgrade = classifyOwnedPid(item.pid, item.identity);
+        const beforeUpgrade = await classifyOwnedPid(item.pid, item.identity);
         if (beforeUpgrade === 'exited' || beforeUpgrade === 'generation_changed') continue;
         if (beforeUpgrade === 'unknown') throw new Error(`mcp_${item.label}_identity_unknown`);
         try {
