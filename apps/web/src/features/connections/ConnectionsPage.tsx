@@ -31,6 +31,7 @@ interface ConnectionsPageProps {
   readonly error: string | null;
   readonly onRetry: () => void;
   readonly onChanged: () => void;
+  readonly onMemoryChanged?: () => void;
   readonly roles?: readonly RoleSummary[];
   readonly rolesLoading?: boolean;
   readonly rolesError?: string | null;
@@ -120,6 +121,7 @@ export function ConnectionsPage({
   error,
   onRetry,
   onChanged,
+  onMemoryChanged,
   roles,
   rolesLoading = false,
   rolesError = null
@@ -217,7 +219,7 @@ export function ConnectionsPage({
           roles={roles}
           rolesLoading={rolesLoading}
           rolesError={rolesError}
-          onChanged={onChanged}
+          onChanged={onMemoryChanged}
         />
       ) : (
         <>

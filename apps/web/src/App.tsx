@@ -837,6 +837,7 @@ export function App() {
             error={credentialsError}
             onRetry={() => void refreshCredentials()}
             onChanged={handleCredentialsChanged}
+            onMemoryChanged={handleResourcesChanged}
             roles={roles}
             rolesLoading={loadingRoles}
             rolesError={roleError}

@@ -39,6 +39,10 @@ import {
 
 type ResourceView = 'skills' | 'mcp' | 'memory';
 
+interface RoleResourceDetail extends ResourceDetail {
+  readonly errorStatus?: number;
+}
+
 function memoryStatusTone(
   status: MemoryConnectionSummary['status'] | undefined,
   loading: boolean,
@@ -110,7 +114,7 @@ export function RoleResourcesPanel({
   const [baseRevision, setBaseRevision] = useState(stored?.baseRevision ?? role.revision);
   const [conflicts, setConflicts] = useState<readonly RoleRefConflict[]>(stored?.conflicts ?? []);
   const [dirty, setDirty] = useState(stored?.dirty ?? false);
-  const [details, setDetails] = useState<ReadonlyMap<string, ResourceDetail>>(new Map());
+  const [details, setDetails] = useState<ReadonlyMap<string, RoleResourceDetail>>(new Map());
   const [candidateId, setCandidateId] = useState('');
   const [localBusy, setLocalBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -155,13 +159,16 @@ export function RoleResourcesPanel({
         } catch (readError) {
           return [
             refKey(ref),
-            { error: readError instanceof Error ? readError.message : String(readError) }
+            {
+              error: readError instanceof Error ? readError.message : String(readError),
+              ...(readError instanceof ApiError ? { errorStatus: readError.status } : {})
+            }
           ] as const;
         }
       })
     ).then((entries) => {
       if (requestId !== detailRequest.current || roleRef.current.roleId !== expectedRole) return;
-      const next = new Map<string, ResourceDetail>();
+      const next = new Map<string, RoleResourceDetail>();
       for (const [key, value] of entries) next.set(key, value);
       setDetails(next);
     });
@@ -568,6 +575,10 @@ export function RoleResourcesPanel({
             {otherRefs.map((ref) => {
               const detail = details.get(refKey(ref));
               const label = detail?.summary?.name ?? ref.resourceId;
+              const removable = detail !== undefined && (
+                (detail.summary !== undefined && detail.summary.missing.includes('body')) ||
+                (detail.summary === undefined && detail.errorStatus === 404)
+              );
               return (
                 <li key={refKey(ref)}>
                   <div className="resource-list__identity">
@@ -584,20 +595,22 @@ export function RoleResourcesPanel({
                   </div>
                   <div className="resource-list__meta">
                     <span>R{ref.revision}</span>
-                    <button
-                      type="button"
-                      className="icon-button"
-                      aria-label={`移除 ${label}`}
-                      onClick={() => remove(ref)}
-                    >
-                      <Trash2 size={14} aria-hidden="true" />
-                    </button>
+                    {removable ? (
+                      <button
+                        type="button"
+                        className="icon-button"
+                        aria-label={`移除 ${label}`}
+                        onClick={() => remove(ref)}
+                      >
+                        <Trash2 size={14} aria-hidden="true" />
+                      </button>
+                    ) : null}
                   </div>
                 </li>
               );
             })}
           </ul>
-          <p className="config-muted-block">失效或未知引用可显式移除；其余引用保存时原样保留。</p>
+          <p className="config-muted-block">已解析引用只读；已确认失效/未解析的引用可显式移除；其余保存时原样保留。</p>
         </div>
       ) : null}
 

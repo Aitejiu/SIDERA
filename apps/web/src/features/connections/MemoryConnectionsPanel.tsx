@@ -33,14 +33,19 @@ interface MemoryCreateDraftState {
   readonly description: string;
   readonly owner: string;
 }
-type MemoryCreatePhase = 'submitting' | 'unknown';
+type MemoryCreatePhase = 'submitting' | 'unknown' | 'failed';
 interface PendingMemoryCreate {
   readonly requestId: string;
   readonly phase: MemoryCreatePhase;
   readonly draft: MemoryCreateDraftState;
   readonly error: string;
 }
+interface MemoryCreateTerminal {
+  readonly requestId: string;
+  readonly summary: MemoryConnectionSummary;
+}
 const MEMORY_CREATE_KEY = draftKey('memory-connection', 'create', 'pending');
+const MEMORY_CREATE_TERMINAL_KEY = draftKey('memory-connection', 'create', 'terminal');
 const memoryCreateListeners = new Set<() => void>();
 let memoryCreateSequence = 0;
 
@@ -71,6 +76,26 @@ function usePendingMemoryCreate(): PendingMemoryCreate | null {
     readPendingMemoryCreate
   );
 }
+function readMemoryCreateTerminal(): MemoryCreateTerminal | null {
+  return readDraft<MemoryCreateTerminal>(MEMORY_CREATE_TERMINAL_KEY) ?? null;
+}
+function writeMemoryCreateTerminal(terminal: MemoryCreateTerminal): void {
+  writeDraft(MEMORY_CREATE_TERMINAL_KEY, terminal);
+  emitMemoryCreate();
+}
+function clearMemoryCreateTerminal(requestId: string): void {
+  const current = readMemoryCreateTerminal();
+  if (current === null || current.requestId !== requestId) return;
+  clearDraft(MEMORY_CREATE_TERMINAL_KEY);
+  emitMemoryCreate();
+}
+function useMemoryCreateTerminal(): MemoryCreateTerminal | null {
+  return useSyncExternalStore(
+    subscribeMemoryCreate,
+    readMemoryCreateTerminal,
+    readMemoryCreateTerminal
+  );
+}
 function nextMemoryCreateRequestId(): string {
   memoryCreateSequence += 1;
   return `memory-create-${Date.now()}-${memoryCreateSequence}`;
@@ -86,7 +111,8 @@ function memoryCreateDraft(draft: MemoryCreateDraftState): MemoryConnectionDraft
   };
 }
 function beginPendingMemoryCreate(draft: MemoryCreateDraftState): PendingMemoryCreate | null {
-  if (readPendingMemoryCreate() !== null) return null;
+  const current = readPendingMemoryCreate();
+  if (current !== null && current.phase !== 'failed') return null;
   const pending: PendingMemoryCreate = {
     requestId: nextMemoryCreateRequestId(),
     phase: 'submitting',
@@ -100,6 +126,13 @@ function markPendingMemoryCreateUnknown(requestId: string, error: string): Pendi
   const current = readPendingMemoryCreate();
   if (current === null || current.requestId !== requestId) return current;
   const next: PendingMemoryCreate = { ...current, phase: 'unknown', error };
+  writePendingMemoryCreate(next);
+  return next;
+}
+function markPendingMemoryCreateFailed(requestId: string, error: string): PendingMemoryCreate | null {
+  const current = readPendingMemoryCreate();
+  if (current === null || current.requestId !== requestId) return current;
+  const next: PendingMemoryCreate = { ...current, phase: 'failed', error };
   writePendingMemoryCreate(next);
   return next;
 }
@@ -121,6 +154,60 @@ function memoryStableFocusTarget(): HTMLElement | null {
 }
 function focusMemoryStableTarget(): void {
   memoryStableFocusTarget()?.focus();
+}
+
+interface PendingArchive {
+  readonly connectionId: string;
+  readonly expectedRevision: number;
+  readonly name: string;
+  readonly error: string;
+}
+type PendingArchiveMap = Readonly<Record<string, PendingArchive>>;
+const MEMORY_ARCHIVE_KEY = draftKey('memory-connection', 'archive', 'pending');
+const EMPTY_PENDING_ARCHIVES: PendingArchiveMap = Object.freeze({});
+const memoryArchiveListeners = new Set<() => void>();
+
+function readPendingArchives(): PendingArchiveMap {
+  return readDraft<PendingArchiveMap>(MEMORY_ARCHIVE_KEY) ?? EMPTY_PENDING_ARCHIVES;
+}
+function emitMemoryArchive(): void {
+  for (const listener of memoryArchiveListeners) listener();
+}
+function writePendingArchives(pending: PendingArchiveMap): void {
+  if (Object.keys(pending).length === 0) clearDraft(MEMORY_ARCHIVE_KEY);
+  else writeDraft(MEMORY_ARCHIVE_KEY, pending);
+  emitMemoryArchive();
+}
+function subscribeMemoryArchive(listener: () => void): () => void {
+  memoryArchiveListeners.add(listener);
+  return () => {
+    memoryArchiveListeners.delete(listener);
+  };
+}
+function usePendingArchives(): PendingArchiveMap {
+  return useSyncExternalStore(
+    subscribeMemoryArchive,
+    readPendingArchives,
+    readPendingArchives
+  );
+}
+function markPendingArchiveUnknown(connection: MemoryConnectionSummary, expectedRevision: number, error: string): void {
+  writePendingArchives({
+    ...readPendingArchives(),
+    [connection.connectionId]: {
+      connectionId: connection.connectionId,
+      expectedRevision,
+      name: connection.name,
+      error
+    }
+  });
+}
+function clearPendingArchive(connectionId: string): void {
+  const current = readPendingArchives();
+  if (current[connectionId] === undefined) return;
+  const next = { ...current };
+  delete next[connectionId];
+  writePendingArchives(next);
 }
 
 const CREATE_RECEIPT_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -146,6 +233,12 @@ function unknownCreateFailureText(error: unknown): string {
     ? `${error.message.trim()} `
     : '';
   return `${detail}结果未知；输入已保留，请读取列表核对，不会自动重试。`;
+}
+function unknownArchiveFailureText(error: unknown): string {
+  const detail = error instanceof Error && error.message.trim() !== ''
+    ? `${error.message.trim()} `
+    : '';
+  return `${detail}归档结果未确认；不会自动重发。请读取列表核对。`;
 }
 function isValidCreateReceipt(value: unknown): value is MemoryConnectionSummary {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
@@ -227,21 +320,25 @@ export function MemoryConnectionsPanel({
   const [createReconciled, setCreateReconciled] = useState(false);
   const [createReconciling, setCreateReconciling] = useState(false);
   const [focusAfterLoad, setFocusAfterLoad] = useState(false);
+  const [archiveReconciling, setArchiveReconciling] = useState(false);
+  const [archiveNotice, setArchiveNotice] = useState<string | null>(null);
   const loadRequest = useRef(0);
   const pendingCreate = usePendingMemoryCreate();
+  const createTerminal = useMemoryCreateTerminal();
+  const pendingArchives = usePendingArchives();
 
-  const load = useCallback(async (): Promise<boolean> => {
+  const load = useCallback(async (): Promise<readonly MemoryConnectionSummary[] | null> => {
     const requestId = ++loadRequest.current;
     setLoading(true);
     setError(null);
     try {
       const rows = await chatApi.listMemoryConnections(true);
-      if (requestId !== loadRequest.current) return false;
+      if (requestId !== loadRequest.current) return null;
       setConnections(rows);
-      return true;
+      return rows;
     } catch (loadError) {
       if (requestId === loadRequest.current) setError(failureText(loadError));
-      return false;
+      return null;
     } finally {
       if (requestId === loadRequest.current) setLoading(false);
     }
@@ -250,6 +347,16 @@ export function MemoryConnectionsPanel({
   useEffect(() => {
     setCreateReconciled(false);
   }, [pendingCreate?.requestId, pendingCreate?.phase]);
+
+  useEffect(() => {
+    if (createTerminal === null) return;
+    const active = readPendingMemoryCreate();
+    if (active === null || active.requestId === createTerminal.requestId) {
+      setDialog((current) => (current?.kind === 'create' ? null : current));
+    }
+    setReloadToken((value) => value + 1);
+    clearMemoryCreateTerminal(createTerminal.requestId);
+  }, [createTerminal?.requestId]);
 
   useEffect(() => {
     if (!focusAfterLoad || loading) return;
@@ -284,9 +391,43 @@ export function MemoryConnectionsPanel({
     if (pendingCreate?.phase !== 'unknown' || createReconciling) return;
     closeDialog();
     setCreateReconciling(true);
-    const ok = await load();
+    const rows = await load();
     setCreateReconciling(false);
-    if (ok) setCreateReconciled(true);
+    if (rows !== null) setCreateReconciled(true);
+  };
+  const pendingArchiveEntries = Object.values(pendingArchives);
+  const reconcileArchives = async () => {
+    if (archiveReconciling) return;
+    const entries = Object.values(readPendingArchives());
+    if (entries.length === 0) return;
+    setArchiveReconciling(true);
+    setLoading(true);
+    setFocusAfterLoad(true);
+    const rows = await load();
+    setArchiveReconciling(false);
+    if (rows === null) {
+      setArchiveNotice('列表读取失败；归档结果仍未确认，不会自动重发。');
+      return;
+    }
+    let archived = 0;
+    let selectable = 0;
+    let missing = 0;
+    for (const entry of entries) {
+      const row = rows.find((item) => item.connectionId === entry.connectionId);
+      if (row === undefined) {
+        missing += 1;
+        continue;
+      }
+      clearPendingArchive(entry.connectionId);
+      if (row.archived) archived += 1;
+      else selectable += 1;
+    }
+    const parts: string[] = [];
+    if (archived > 0) parts.push(`${archived} 个已归档`);
+    if (selectable > 0) parts.push(`${selectable} 个尚未归档，可用当前修订重新选择`);
+    if (missing > 0) parts.push(`${missing} 个未在列表中找到，仍未确认`);
+    setArchiveNotice(parts.join('；'));
+    if (archived + selectable > 0) onChanged?.();
   };
 
   return (
@@ -334,9 +475,11 @@ export function MemoryConnectionsPanel({
           <span>
             {pendingCreate.phase === 'submitting'
               ? '上次创建仍在提交；不会自动重发，请等待结果。'
-              : createReconciled
-                ? '已读取最新列表；不能按名称推断原创建结果。请人工核对后再决定是否开始新的创建。'
-                : '上次创建结果未确认；已保留输入，不会自动重发。请先读取列表核对。'}
+              : pendingCreate.phase === 'failed'
+                ? '上次创建未通过校验；原输入已保留，可打开修改后重试。'
+                : createReconciled
+                  ? '已读取最新列表；不能按名称推断原创建结果。请人工核对后再决定是否开始新的创建。'
+                  : '上次创建结果未确认；已保留输入，不会自动重发。请先读取列表核对。'}
           </span>
           {pendingCreate.phase === 'unknown' ? (
             <div className="config-page__actions">
@@ -357,8 +500,42 @@ export function MemoryConnectionsPanel({
                 查看原创建
               </button>
             </div>
+          ) : pendingCreate.phase === 'failed' ? (
+            <div className="config-page__actions">
+              <button
+                type="button"
+                className="quiet-button"
+                onClick={() => setDialog({ kind: 'create' })}
+              >
+                查看原创建
+              </button>
+            </div>
           ) : null}
         </div>
+      ) : null}
+
+      {pendingArchiveEntries.length > 0 && dialog?.kind !== 'archive' ? (
+        <div className="config-notice config-notice--attention" role="status">
+          <span>
+            上次归档结果未确认：{pendingArchiveEntries[0]?.name}
+            {pendingArchiveEntries.length > 1 ? ` 等 ${pendingArchiveEntries.length} 个` : ''}。
+            请读取列表核对；不会自动重发。
+          </span>
+          <div className="config-page__actions">
+            <button
+              type="button"
+              className="quiet-button"
+              onClick={() => void reconcileArchives()}
+              disabled={archiveReconciling || loading}
+            >
+              <RefreshCw size={13} aria-hidden="true" />
+              {archiveReconciling ? '核对中…' : '读取列表核对'}
+            </button>
+          </div>
+        </div>
+      ) : null}
+      {archiveNotice ? (
+        <p className="config-muted-block" role="status">{archiveNotice}</p>
       ) : null}
 
       {loading ? (
@@ -427,6 +604,17 @@ export function MemoryConnectionsPanel({
                   <td className="config-row-actions">
                     {connection.archived ? (
                       <span className="config-muted">已归档</span>
+                    ) : pendingArchives[connection.connectionId] !== undefined ? (
+                      <button
+                        type="button"
+                        className="quiet-button"
+                        data-memory-action="archive-reconcile"
+                        data-memory-id={connection.connectionId}
+                        onClick={() => setDialog({ kind: 'archive', connection })}
+                      >
+                        <RefreshCw size={13} aria-hidden="true" />
+                        核对归档
+                      </button>
                     ) : (
                       <button
                         type="button"
@@ -462,18 +650,16 @@ export function MemoryConnectionsPanel({
           reconciling={createReconciling}
           onReconcile={() => void reconcileCreate()}
           onClose={closeDialog}
-          onCreated={() => {
-            closeDialog();
-            refresh();
-            onChanged?.();
-          }}
+          onCreated={() => onChanged?.()}
           fallbackFocus={() => document.querySelector<HTMLElement>('[data-memory-action="create"]')}
         />
       ) : dialog?.kind === 'archive' ? (
         <ArchiveMemoryDialog
           connection={dialog.connection}
+          pending={pendingArchives[dialog.connection.connectionId]}
           onClose={closeDialog}
           onArchived={() => {
+            clearPendingArchive(dialog.connection.connectionId);
             setLoading(true);
             setFocusAfterLoad(true);
             closeDialog();
@@ -484,6 +670,10 @@ export function MemoryConnectionsPanel({
             setLoading(true);
             setFocusAfterLoad(true);
             refresh();
+          }}
+          onReconcileUnknown={() => {
+            closeDialog();
+            void reconcileArchives();
           }}
           fallbackFocus={memoryStableFocusTarget}
         />
@@ -522,10 +712,14 @@ function CreateMemoryDialog({
   const [description, setDescription] = useState(initial?.description ?? '');
   const [owner, setOwner] = useState(initial?.owner ?? 'shared');
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const submitting = busy || pending?.phase === 'submitting';
   const unknown = pending?.phase === 'unknown';
-  const displayError = unknown ? (reconciled ? null : pending?.error ?? null) : error;
+  const failed = pending?.phase === 'failed';
+  const displayError = unknown
+    ? (reconciled ? null : pending?.error ?? null)
+    : failed
+      ? pending?.error ?? null
+      : null;
 
   useEffect(() => {
     if (pending === null) return;
@@ -535,7 +729,13 @@ function CreateMemoryDialog({
   }, [pending?.requestId]);
 
   const submit = async () => {
-    if (submitting || unknown || name.trim() === '' || readPendingMemoryCreate() !== null) return;
+    const currentPending = readPendingMemoryCreate();
+    if (
+      submitting ||
+      unknown ||
+      name.trim() === '' ||
+      (currentPending !== null && currentPending.phase !== 'failed')
+    ) return;
     const draft: MemoryCreateDraftState = {
       name: name.trim(),
       description: description.trim(),
@@ -544,18 +744,18 @@ function CreateMemoryDialog({
     const started = beginPendingMemoryCreate(draft);
     if (started === null) return;
     setBusy(true);
-    setError(null);
     try {
       const receipt: unknown = await chatApi.createMemoryConnection(memoryCreateDraft(draft));
       if (!isValidCreateReceipt(receipt)) {
         markPendingMemoryCreateUnknown(started.requestId, INVALID_CREATE_RECEIPT_TEXT);
         return;
       }
-      if (!settlePendingMemoryCreate(started.requestId)) return;
+      writeMemoryCreateTerminal({ requestId: started.requestId, summary: receipt });
+      settlePendingMemoryCreate(started.requestId);
       onCreated();
     } catch (createError) {
       if (isPrecommitCreateFailure(createError)) {
-        if (settlePendingMemoryCreate(started.requestId)) setError(createError.message);
+        markPendingMemoryCreateFailed(started.requestId, createError.message);
       } else {
         markPendingMemoryCreateUnknown(started.requestId, unknownCreateFailureText(createError));
       }
@@ -567,7 +767,6 @@ function CreateMemoryDialog({
   const startNew = () => {
     if (pending === null) return;
     clearPendingMemoryCreate();
-    setError(null);
   };
 
   return (
@@ -672,6 +871,8 @@ function CreateMemoryDialog({
           </p>
         ) : submitting ? (
           <p className="config-muted-block">原创建仍在提交；不会自动重发。</p>
+        ) : failed ? (
+          <p className="config-muted-block">上次提交未通过校验；原输入已保留，可修改后重试。</p>
         ) : null}
         {displayError ? <p className="form-error" role="alert">{displayError}</p> : null}
       </div>
@@ -681,56 +882,89 @@ function CreateMemoryDialog({
 
 function ArchiveMemoryDialog({
   connection,
+  pending,
   onClose,
   onArchived,
   onReconcile,
+  onReconcileUnknown,
   fallbackFocus
 }: {
   readonly connection: MemoryConnectionSummary;
+  readonly pending: PendingArchive | undefined;
   readonly onClose: () => void;
   readonly onArchived: () => void;
   readonly onReconcile: () => void;
+  readonly onReconcileUnknown: () => void;
   readonly fallbackFocus: () => HTMLElement | null;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const unknown = pending !== undefined;
+  const expectedRevision = pending?.expectedRevision ?? connection.resourceRef.revision;
+  const displayError = unknown ? pending?.error ?? null : error;
   const submit = async () => {
-    if (busy) return;
+    if (busy || unknown) return;
     setBusy(true);
     setError(null);
     try {
-      await chatApi.archiveMemoryConnection(connection.connectionId, connection.resourceRef.revision);
+      await chatApi.archiveMemoryConnection(connection.connectionId, expectedRevision);
       onArchived();
     } catch (archiveError) {
-      setError(failureText(archiveError));
+      if (archiveError instanceof ApiError && archiveError.status === 409) {
+        setError(failureText(archiveError));
+      } else {
+        markPendingArchiveUnknown(connection, expectedRevision, unknownArchiveFailureText(archiveError));
+        setError(null);
+      }
     } finally {
       setBusy(false);
     }
   };
   return (
     <Dialog
-      title="归档记忆连接"
-      description={`将归档「${connection.name}」。数据文件和已有角色绑定历史不会删除；本版本不提供恢复或永久删除。`}
+      title={unknown ? '核对归档结果' : '归档记忆连接'}
+      description={unknown
+        ? `「${connection.name}」的上次归档结果未确认；连接已锁定，不会自动重发。`
+        : `将归档「${connection.name}」。数据文件和已有角色绑定历史不会删除；本版本不提供恢复或永久删除。`}
       onClose={onClose}
       busy={busy}
       fallbackFocus={fallbackFocus}
       footer={
-        <>
-          <button type="button" className="quiet-button" onClick={onClose} disabled={busy}>取消</button>
-          <button type="button" className="primary-button" onClick={() => void submit()} disabled={busy}>
-            {busy ? '正在归档…' : '归档并保留数据'}
-          </button>
-        </>
+        unknown ? (
+          <>
+            <button type="button" className="quiet-button" onClick={onClose}>关闭</button>
+            <button
+              type="button"
+              className="quiet-button"
+              onClick={onReconcileUnknown}
+              disabled={busy}
+            >
+              <RefreshCw size={13} aria-hidden="true" />
+              读取列表核对
+            </button>
+          </>
+        ) : (
+          <>
+            <button type="button" className="quiet-button" onClick={onClose} disabled={busy}>取消</button>
+            <button type="button" className="primary-button" onClick={() => void submit()} disabled={busy}>
+              {busy ? '正在归档…' : '归档并保留数据'}
+            </button>
+          </>
+        )
       }
     >
       <div className="config-form">
         <dl className="config-facts">
-          <div><dt>修订</dt><dd>R{connection.resourceRef.revision}</dd></div>
+          <div><dt>修订</dt><dd>R{expectedRevision}</dd></div>
           <div><dt>位置</dt><dd className="config-mono">{memoryLocation(connection)}</dd></div>
         </dl>
-        <p className="config-muted-block">归档只改变索引状态；不会启动引擎，也不会读取或改写图谱正文。</p>
-        {error ? <p className="form-error" role="alert">{error}</p> : null}
-        {error ? (
+        <p className="config-muted-block">
+          {unknown
+            ? '归档结果未确认；该连接不会在核对前再次归档。请先读取列表核对。'
+            : '归档只改变索引状态；不会启动引擎，也不会读取或改写图谱正文。'}
+        </p>
+        {displayError ? <p className="form-error" role="alert">{displayError}</p> : null}
+        {!unknown && error ? (
           <button
             type="button"
             className="quiet-button"

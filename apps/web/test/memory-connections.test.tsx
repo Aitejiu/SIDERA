@@ -226,6 +226,167 @@ describe('memory connection Web surface', () => {
     expect(screen.getByLabelText('名称')).toHaveValue('Generic 502');
   });
 
+  it('consumes a delayed valid 201 in the current mounted create dialog by request identity', async () => {
+    const user = userEvent.setup();
+    const created = connection({
+      connectionId: '99999999-9999-4999-8999-999999999998',
+      resourceRef: { resourceId: '99999999-9999-4999-8999-999999999998', revision: 1 },
+      name: 'Delayed 201'
+    });
+    let resolveCreate: (value: MemoryConnectionSummary) => void = () => undefined;
+    api.createMemoryConnection.mockImplementation(
+      () => new Promise((done) => { resolveCreate = done; })
+    );
+    api.listMemoryConnections.mockResolvedValueOnce([connection()]);
+    api.listMemoryConnections.mockResolvedValueOnce([connection()]);
+    api.listMemoryConnections.mockResolvedValue([created, connection()]);
+    renderPage();
+    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await screen.findByText('Local memory');
+    await user.click(screen.getByRole('button', { name: '新建记忆连接' }));
+    await user.type(screen.getByLabelText('名称'), 'Delayed 201');
+    await user.click(screen.getByRole('button', { name: '创建连接' }));
+    await waitFor(() => expect(api.createMemoryConnection).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByRole('button', { name: '凭据' }));
+    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await screen.findByText('Local memory');
+    await user.click(screen.getByRole('button', { name: '新建记忆连接' }));
+    const reopened = screen.getByRole('dialog', { name: '新建记忆连接' });
+    expect(within(reopened).getByLabelText('名称')).toHaveValue('Delayed 201');
+    resolveCreate(created);
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(await screen.findByText('Delayed 201')).toBeVisible();
+    expect(api.createMemoryConnection).toHaveBeenCalledTimes(1);
+  });
+
+  it('consumes a delayed known rejection in the current mounted create dialog and keeps the draft editable', async () => {
+    const user = userEvent.setup();
+    let rejectCreate: (reason?: unknown) => void = () => undefined;
+    api.createMemoryConnection.mockImplementation(
+      () => new Promise((_done, reject) => { rejectCreate = reject; })
+    );
+    api.listMemoryConnections.mockResolvedValueOnce([connection()]);
+    api.listMemoryConnections.mockResolvedValueOnce([connection()]);
+    renderPage();
+    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await screen.findByText('Local memory');
+    await user.click(screen.getByRole('button', { name: '新建记忆连接' }));
+    await user.type(screen.getByLabelText('名称'), 'Delayed reject');
+    await user.type(screen.getByLabelText('说明'), 'kept description');
+    await user.click(screen.getByRole('button', { name: '创建连接' }));
+    await waitFor(() => expect(api.createMemoryConnection).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByRole('button', { name: '凭据' }));
+    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await screen.findByText('Local memory');
+    await user.click(screen.getByRole('button', { name: '新建记忆连接' }));
+    const reopened = screen.getByRole('dialog', { name: '新建记忆连接' });
+    rejectCreate(new ApiError(400, 'memory_connection_invalid', '名称未通过校验'));
+    expect(await within(reopened).findByRole('alert')).toHaveTextContent('名称未通过校验');
+    expect(within(reopened).getByLabelText('名称')).toHaveValue('Delayed reject');
+    expect(within(reopened).getByLabelText('说明')).toHaveValue('kept description');
+    const input = within(reopened).getByLabelText('名称');
+    expect(input).toBeEnabled();
+    await user.clear(input);
+    await user.type(input, 'Corrected');
+    expect(within(reopened).getByRole('button', { name: '创建连接' })).toBeEnabled();
+    expect(api.createMemoryConnection).toHaveBeenCalledTimes(1);
+  });
+
+  it('locks an archive after a lost response and requires a list reconciliation', async () => {
+    const user = userEvent.setup();
+    let rejectArchive: (reason?: unknown) => void = () => undefined;
+    api.archiveMemoryConnection.mockImplementation(
+      () => new Promise((_done, reject) => { rejectArchive = reject; })
+    );
+    renderPage();
+    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(await screen.findByRole('button', { name: '归档' }));
+    await user.click(screen.getByRole('button', { name: '归档并保留数据' }));
+    await waitFor(() => expect(api.archiveMemoryConnection).toHaveBeenCalledTimes(1));
+    const listBefore = api.listMemoryConnections.mock.calls.length;
+    rejectArchive(new Error('network down'));
+    const unknownDialog = await screen.findByRole('dialog', { name: '核对归档结果' });
+    expect(within(unknownDialog).queryByRole('button', { name: '归档并保留数据' })).not.toBeInTheDocument();
+    expect(api.archiveMemoryConnection).toHaveBeenCalledTimes(1);
+    expect(api.listMemoryConnections).toHaveBeenCalledTimes(listBefore);
+    await user.click(within(unknownDialog).getByRole('button', { name: '关闭' }));
+    const rowReconcile = await screen.findByRole('button', { name: '核对归档' });
+    expect(rowReconcile).toBeVisible();
+    api.listMemoryConnections.mockResolvedValueOnce([connection({ archived: true, status: 'archived' })]);
+    await user.click(rowReconcile);
+    const reconcileDialog = screen.getByRole('dialog', { name: '核对归档结果' });
+    await user.click(within(reconcileDialog).getByRole('button', { name: '读取列表核对' }));
+    await waitFor(() => expect(api.listMemoryConnections.mock.calls.length).toBe(listBefore + 1));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(api.archiveMemoryConnection).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole('button', { name: /已归档/ }));
+    expect(await screen.findByText('Local memory')).toBeVisible();
+  });
+
+  it('keeps an unknown archive locked across a memory subview remount', async () => {
+    const user = userEvent.setup();
+    api.archiveMemoryConnection.mockRejectedValueOnce(new Error('network down'));
+    renderPage();
+    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(await screen.findByRole('button', { name: '归档' }));
+    await user.click(screen.getByRole('button', { name: '归档并保留数据' }));
+    await screen.findByRole('dialog', { name: '核对归档结果' });
+    await user.click(screen.getByRole('button', { name: '关闭' }));
+    await user.click(screen.getByRole('button', { name: '凭据' }));
+    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    expect(await screen.findByText('Local memory')).toBeVisible();
+    expect(await screen.findByRole('button', { name: '核对归档' })).toBeVisible();
+    expect(api.archiveMemoryConnection).toHaveBeenCalledTimes(1);
+  });
+
+  it('unlocks a still-unarchived row only after list reconciliation and uses its current revision', async () => {
+    const user = userEvent.setup();
+    let rejectArchive: (reason?: unknown) => void = () => undefined;
+    api.archiveMemoryConnection
+      .mockImplementationOnce(() => new Promise((_done, reject) => { rejectArchive = reject; }))
+      .mockResolvedValueOnce(connection({ archived: true, status: 'archived' }));
+    renderPage();
+    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(await screen.findByRole('button', { name: '归档' }));
+    await user.click(screen.getByRole('button', { name: '归档并保留数据' }));
+    rejectArchive(new Error('network down'));
+    await screen.findByRole('dialog', { name: '核对归档结果' });
+    await user.click(screen.getByRole('button', { name: '关闭' }));
+    const rowReconcile = await screen.findByRole('button', { name: '核对归档' });
+    api.listMemoryConnections.mockResolvedValueOnce([
+      connection({ resourceRef: { resourceId: connectionId, revision: 2 } })
+    ]);
+    await user.click(rowReconcile);
+    const reconcileDialog = screen.getByRole('dialog', { name: '核对归档结果' });
+    await user.click(within(reconcileDialog).getByRole('button', { name: '读取列表核对' }));
+    expect(await screen.findByText(/1 个尚未归档/)).toBeVisible();
+    await user.click(await screen.findByRole('button', { name: '归档' }));
+    await user.click(screen.getByRole('button', { name: '归档并保留数据' }));
+    await waitFor(() => expect(api.archiveMemoryConnection).toHaveBeenCalledTimes(2));
+    expect(api.archiveMemoryConnection.mock.calls[1]).toEqual([connectionId, 2]);
+  });
+
+  it('keeps an unknown archive locked when list reconciliation fails', async () => {
+    const user = userEvent.setup();
+    api.archiveMemoryConnection.mockRejectedValueOnce(new Error('network down'));
+    renderPage();
+    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(await screen.findByRole('button', { name: '归档' }));
+    await user.click(screen.getByRole('button', { name: '归档并保留数据' }));
+    const unknownDialog = await screen.findByRole('dialog', { name: '核对归档结果' });
+    await user.click(within(unknownDialog).getByRole('button', { name: '关闭' }));
+    const rowReconcile = await screen.findByRole('button', { name: '核对归档' });
+    api.listMemoryConnections.mockRejectedValueOnce(
+      new ApiError(503, 'memory_host_unavailable', '列表不可用')
+    );
+    await user.click(rowReconcile);
+    const reconcileDialog = screen.getByRole('dialog', { name: '核对归档结果' });
+    await user.click(within(reconcileDialog).getByRole('button', { name: '读取列表核对' }));
+    expect(await screen.findByText(/列表读取失败；归档结果仍未确认/)).toBeVisible();
+    expect(screen.getByText(/上次归档结果未确认/)).toBeVisible();
+    expect(api.archiveMemoryConnection).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps an invalid 201 data:null receipt pending with the submitted draft', async () => {
     const user = userEvent.setup();
     api.createMemoryConnection.mockResolvedValue(null);

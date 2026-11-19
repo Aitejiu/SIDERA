@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { MemoryConnectionError } from './errors.js';
 
@@ -26,15 +27,37 @@ function unavailable(): MemoryConnectionError {
   );
 }
 
+export interface MemoryEngineResolveOptions {
+  /** Test seam: resolve the package.json without importing the package. */
+  readonly resolvePackage?: () => string;
+  readonly serverRoot?: string;
+  readonly workspaceRoot?: string;
+}
+
+function realPathOrNull(target: string): string | null {
+  try { return realpathSync(target); }
+  catch { return null; }
+}
+
 /**
  * Resolve the exact installed engine without importing or starting it. The
- * package is a server production dependency; no npx/global/cache path is used.
+ * package must live under the Workbench workspace root or this server's own
+ * node_modules; a bare global/NODE_PATH hit is not a product installation.
  */
-export function resolveMemoryEngine(): MemoryEngine {
+export function resolveMemoryEngine(options: MemoryEngineResolveOptions = {}): MemoryEngine {
   try {
-    const require = createRequire(import.meta.url);
-    const packageFile = require.resolve(`${MEMORY_PACKAGE_NAME}/package.json`);
-    const packageRoot = path.dirname(packageFile);
+    const moduleDirectory = path.dirname(fileURLToPath(import.meta.url));
+    const serverRoot = path.resolve(options.serverRoot ?? path.resolve(moduleDirectory, '..', '..'));
+    const workspaceRoot = path.resolve(options.workspaceRoot ?? path.resolve(serverRoot, '..', '..'));
+    const resolvePackage = options.resolvePackage
+      ?? (() => createRequire(import.meta.url).resolve(`${MEMORY_PACKAGE_NAME}/package.json`));
+    const packageFile = realpathSync(resolvePackage());
+    const packageRoot = realpathSync(path.dirname(packageFile));
+    const allowedRoots = [
+      realPathOrNull(path.join(workspaceRoot, 'node_modules', MEMORY_PACKAGE_NAME)),
+      realPathOrNull(path.join(serverRoot, 'node_modules', MEMORY_PACKAGE_NAME))
+    ].filter((value): value is string => value !== null);
+    if (!allowedRoots.includes(packageRoot)) throw unavailable();
     const manifest = JSON.parse(readFileSync(packageFile, 'utf8')) as {
       version?: unknown;
       bin?: Record<string, unknown>;
@@ -52,6 +75,7 @@ export function resolveMemoryEngine(): MemoryEngine {
     const nodeMajor = Number(process.versions.node.split('.')[0]);
     if (!Number.isInteger(nodeMajor) || nodeMajor < 24) throw unavailable();
     const entryPath = realpathSync(path.join(packageRoot, 'dist', 'index.js'));
+    if (!entryPath.startsWith(`${packageRoot}${path.sep}`)) throw unavailable();
     const info = statSync(entryPath);
     if (!info.isFile()) throw unavailable();
     const entrySha256 = createHash('sha256').update(readFileSync(entryPath)).digest('hex');

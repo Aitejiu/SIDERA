@@ -165,6 +165,18 @@ describe('role resource bindings', () => {
     expect(api.updateRole).not.toHaveBeenCalled();
   });
 
+  it('keeps a resolved other-kind ref read-only in the Skills view', async () => {
+    renderPanel();
+    await screen.findByText('集成引用');
+    expect(screen.queryByRole('button', { name: '移除 集成引用' })).not.toBeInTheDocument();
+  });
+
+  it('keeps a resolved other-kind ref read-only in the MCP view', async () => {
+    renderPanel({ view: 'mcp' });
+    await screen.findByText('集成引用');
+    expect(screen.queryByRole('button', { name: '移除 集成引用' })).not.toBeInTheDocument();
+  });
+
   it('saves the selected refs only through the role PATCH and preserves the other-kind ref', async () => {
     const user = userEvent.setup();
     const { onRoleChanged } = renderPanel();

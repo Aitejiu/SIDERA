@@ -253,6 +253,21 @@ describe('MemoryConnectionService', () => {
 });
 
 describe('memory connection HTTP surface', () => {
+  it('rejects explicit null ownership at the public POST before publication', async () => {
+    const dataDir = temporaryDirectory();
+    const workbench = await createWorkbenchApp({ dataDir, catalogSecretStore: new FakeSecretStore() });
+    apps.push(workbench);
+    const response = await workbench.app.inject({
+      method: 'POST', url: '/api/memory-connections',
+      headers: { 'content-type': 'application/json' },
+      payload: JSON.stringify({ name: 'Null ownership', ownership: null })
+    });
+    expect(response.statusCode).toBe(400);
+    const list = await workbench.app.inject({ method: 'GET', url: '/api/memory-connections?includeArchived=true' });
+    expect(list.json().data).toEqual([]);
+    expect(existsSync(path.join(dataDir, 'memory-connections'))).toBe(false);
+  });
+
   it('creates, lists, reads, archives and rejects generic managed edits', async () => {
     const dataDir = temporaryDirectory();
     const workbench = await createWorkbenchApp({ dataDir, catalogSecretStore: new FakeSecretStore() });

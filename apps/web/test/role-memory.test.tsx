@@ -31,6 +31,9 @@ const missingId = '66666666-6666-4666-8666-666666666666';
 const legacyId = '77777777-7777-4777-8777-777777777777';
 const unavailableId = '88888888-8888-4888-8888-888888888888';
 const unknownId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const transientId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const loadingId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+const brokenId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
 const packageValue: McpPackageSummary = {
   format: 'workbench-mcp-v1', transport: 'stdio', enabled: true, digest: 'sha256:digest', credentialIds: []
 };
@@ -86,6 +89,9 @@ beforeEach(() => {
     if (id === ordinaryId && revision === 1) return ordinary;
     if (id === archivedId && revision === 1) return archived;
     if (id === legacyId && revision === 1) return legacy;
+    if (id === transientId) throw new ApiError(503, 'memory_host_unavailable', '暂时不可用');
+    if (id === loadingId) return new Promise(() => undefined);
+    if (id === brokenId) return resource(brokenId, '缺包外部引用', { package: undefined, missing: ['body'], runnable: false });
     throw new ApiError(404, 'resource_not_found', '找不到。');
   });
   api.updateRole.mockImplementation(async (_id: string, _revision: number, draft: { resources: RoleSummary['resources'] }) => ({
@@ -189,6 +195,70 @@ describe('role memory bindings', () => {
     expect(screen.getByText('已归档')).toBeVisible();
     expect(screen.getByRole('button', { name: '移除 归档记忆' })).toBeVisible();
     expect(screen.queryByRole('option', { name: /归档记忆/ })).not.toBeInTheDocument();
+  });
+
+  it('keeps a resolved non-memory ref read-only in the memory view', async () => {
+    render(
+      <RoleResourcesPanel
+        view="memory"
+        role={{ ...role, resources: [{ resourceId: ordinaryId, revision: 1 }] }}
+        resources={[ordinary]}
+        resourcesError={null}
+        credentials={[]}
+        onRoleChanged={() => undefined}
+        onReloadRole={() => undefined}
+      />
+    );
+    expect(await screen.findByText('普通 MCP')).toBeVisible();
+    expect(screen.queryByRole('button', { name: '移除 普通 MCP' })).not.toBeInTheDocument();
+  });
+
+  it('allows removing a confirmed missing-package external ref', async () => {
+    render(
+      <RoleResourcesPanel
+        view="memory"
+        role={{ ...role, resources: [{ resourceId: brokenId, revision: 1 }] }}
+        resources={[]}
+        resourcesError={null}
+        credentials={[]}
+        onRoleChanged={() => undefined}
+        onReloadRole={() => undefined}
+      />
+    );
+    expect(await screen.findByText('缺包外部引用')).toBeVisible();
+    expect(screen.getByRole('button', { name: '移除 缺包外部引用' })).toBeVisible();
+  });
+
+  it('does not treat a transient read failure as a removable invalid ref', async () => {
+    render(
+      <RoleResourcesPanel
+        view="memory"
+        role={{ ...role, resources: [{ resourceId: transientId, revision: 1 }] }}
+        resources={[]}
+        resourcesError={null}
+        credentials={[]}
+        onRoleChanged={() => undefined}
+        onReloadRole={() => undefined}
+      />
+    );
+    expect(await screen.findByText('暂时不可用')).toBeVisible();
+    expect(screen.queryByRole('button', { name: `移除 ${transientId}` })).not.toBeInTheDocument();
+  });
+
+  it('does not offer removal while a non-area ref is still loading', async () => {
+    render(
+      <RoleResourcesPanel
+        view="memory"
+        role={{ ...role, resources: [{ resourceId: loadingId, revision: 1 }] }}
+        resources={[]}
+        resourcesError={null}
+        credentials={[]}
+        onRoleChanged={() => undefined}
+        onReloadRole={() => undefined}
+      />
+    );
+    expect(await screen.findByText('读取中…')).toBeVisible();
+    expect(screen.queryByRole('button', { name: `移除 ${loadingId}` })).not.toBeInTheDocument();
   });
 
   it('shows a legacy kind:memory ref as preserved metadata, not a runnable candidate', async () => {

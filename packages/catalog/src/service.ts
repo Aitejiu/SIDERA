@@ -721,7 +721,7 @@ export class SqliteCatalogService implements CatalogService {
     }
     const description =
       readOptionalString(record, 'description', { maximum: 4_000, allowEmpty: true, multiline: true }) ?? '';
-    const ownership = this.#readOwnership(record.ownership ?? { kind: 'shared' });
+    const ownership = this.#readOwnership(has(record, 'ownership') ? record.ownership : { kind: 'shared' });
     const store = this.#resourceStore;
     if (!store) {
       throw new CatalogModuleError(

@@ -176,6 +176,43 @@ describe('managed memory preset publication', () => {
     db.close();
   });
 
+  it('rejects explicit null ownership before authorization, preparation or publication', async () => {
+    const root = path.join(temporaryDirectory(), 'catalog-resources');
+    const db = createDatabase();
+    const service = makeService(db, { root });
+    let prepared = 0;
+    await expect(
+      service.createManagedMemory(
+        { name: 'Null ownership', ownership: null } as never,
+        () => {
+          prepared += 1;
+          return mcpDefinition();
+        }
+      )
+    ).rejects.toMatchObject({ code: 'invalid_request' });
+    expect(prepared).toBe(0);
+    expect(await service.listResources()).toHaveLength(0);
+    db.close();
+  });
+
+  it('defaults only omitted ownership to shared and keeps explicit role ownership', async () => {
+    const root = path.join(temporaryDirectory(), 'catalog-resources');
+    const db = createDatabase();
+    const service = makeService(db, { root });
+    const omitted = await service.createManagedMemory(
+      { name: 'Omitted ownership' },
+      () => mcpDefinition('/tmp/workbench-memory/omitted/memory.jsonl')
+    );
+    expect(omitted.ownership).toEqual({ kind: 'shared' });
+    const owner = await service.createRole({ name: 'Memory owner' });
+    const roleOwned = await service.createManagedMemory(
+      { name: 'Role ownership', ownership: { kind: 'role', roleId: owner.roleId } },
+      () => mcpDefinition('/tmp/workbench-memory/role/memory.jsonl')
+    );
+    expect(roleOwned.ownership).toEqual({ kind: 'role', roleId: owner.roleId });
+    db.close();
+  });
+
   it('keeps ordinary MCP and legacy memory metadata outside the managed preset', async () => {
     const root = path.join(temporaryDirectory(), 'catalog-resources');
     const db = createDatabase();
