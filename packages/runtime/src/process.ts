@@ -210,7 +210,7 @@ async function classifyOwnedPid(
   pid: number,
   expected: { readonly startTicks?: string; readonly cmdlineHash?: string } | null | undefined
 ): Promise<OwnedObservation> {
-  return classifyOwnedObservation(await observeProcess(pid), expected);
+  return classifyOwnedObservation(await observeProcess(pid, expected?.startTicks), expected);
 }
 
 async function waitOwnedPidExit(
@@ -319,6 +319,7 @@ export class OpenCodeProcessManager {
       const key = `${input.scopeId}:${input.snapshotHash}`;
       const existing = this.#pooled.get(key);
       if (existing?.state === 'ready') {
+        if (this.#closing) throw this.#closingError();
         existing.holders += 1;
         return this.#lease(existing);
       }
@@ -326,11 +327,13 @@ export class OpenCodeProcessManager {
       const pending = this.#pending.get(key);
       if (pending) {
         if (pending.settled && pending.pooled !== undefined && pending.pooled.state === 'ready') {
+          if (this.#closing) throw this.#closingError();
           pending.pooled.holders += 1;
           return this.#lease(pending.pooled);
         }
         pending.reservations += 1;
         const pooled = await pending.promise!;
+        if (this.#closing) throw this.#closingError();
         if (pooled.state === 'ready') return this.#lease(pooled);
         await this.#lease(pooled).release();
         continue;
@@ -353,6 +356,7 @@ export class OpenCodeProcessManager {
         slot.settled = true;
         if (this.#pending.get(key) === slot) this.#pending.delete(key);
       }
+      if (this.#closing) throw this.#closingError();
       if (pooled.state === 'ready') return this.#lease(pooled);
       await this.#lease(pooled).release();
     }
@@ -614,6 +618,22 @@ export class OpenCodeProcessManager {
     }
 
     const nativeIdentity = recordedIdentity(await observeProcess(managed.pid));
+    if (this.#closing) {
+      return this.#discardStarted(
+        owned,
+        processId,
+        'manager_closing',
+        'Native preparation was cancelled because the runtime is closing.'
+      );
+    }
+    if (owned.exited() !== undefined) {
+      return this.#discardStarted(
+        owned,
+        processId,
+        'startup_exited',
+        this.#startupMessage('startup_exited')
+      );
+    }
     const pooled: PooledProcess = {
       managed,
       owned,
@@ -661,6 +681,26 @@ export class OpenCodeProcessManager {
     const noProcess = owned.child.pid === undefined && owned.error() !== undefined;
     const released = alreadyExited || noProcess ? true : await this.#terminate(owned);
     if (released) this.#starting.delete(owned);
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      message,
+      released ? reasonCode : `${reasonCode}_release_unknown`
+    );
+  }
+
+  async #discardStarted(
+    owned: OwnedChild,
+    processId: string,
+    reasonCode: string,
+    message: string
+  ): Promise<never> {
+    const released = owned.exited() !== undefined ? true : await this.#terminate(owned);
+    if (released) this.#starting.delete(owned);
+    try {
+      this.#store.updateProcessState(processId, released ? 'closed' : 'release_unknown');
+    } catch {
+      // The release fact still governs; an audit write must not hide it.
+    }
     throw new RuntimeModuleError(
       'runtime_unavailable',
       message,

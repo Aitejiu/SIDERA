@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -9,6 +9,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { observeProcessSync } from '../src/process-observer.js';
 
 const launcher = fileURLToPath(new URL('../src/mcp-stdio-launcher.ts', import.meta.url));
+const observerSource = fileURLToPath(new URL('../src/process-observer.ts', import.meta.url));
+const realMacosObserver = fileURLToPath(new URL('../dist/macos-process-observer', import.meta.url));
 const target = fileURLToPath(new URL('./fixtures/mcp-launcher-target.mjs', import.meta.url));
 const tempDirs: string[] = [];
 afterEach(() => {
@@ -364,4 +366,106 @@ describe('production MCP stdio launcher', () => {
     expect(result.state.targetPid).toBe(result.targetSummary.pid);
     expect(alive(result.state.targetPid)).toBe(false);
   }, 10_000);
+
+  (process.platform === 'darwin' && existsSync(realMacosObserver) ? it : it.skip)(
+    'keeps wrapper signal handling while an unknown target is bounded-closed',
+    async () => {
+      const root = temp();
+      const src = path.join(root, 'src');
+      const dist = path.join(root, 'dist');
+      mkdirSync(src, { recursive: true });
+      mkdirSync(dist, { recursive: true });
+      const copiedLauncher = path.join(src, 'mcp-stdio-launcher.ts');
+      const copiedObserver = path.join(src, 'process-observer.ts');
+      const wrapper = path.join(dist, 'macos-process-observer');
+      const real = `${wrapper}.real`;
+      copyFileSync(launcher, copiedLauncher);
+      copyFileSync(observerSource, copiedObserver);
+      copyFileSync(realMacosObserver, real);
+      chmodSync(real, 0o755);
+      writeFileSync(wrapper, `#!/bin/sh
+real='${real}'
+if [ "$1" = "--self-test" ]; then
+  out=$("$real" "$@")
+  status=$?
+  printf '%s\n' "$out"
+  exit $status
+fi
+if [ "$1" = "--pid" ]; then
+  out=$("$real" "$@")
+  case "$out" in
+    *'"argvCount":101'*)
+      i=0
+      while [ "$i" -lt 200000 ]; do i=$((i+1)); done
+      printf '{"schema":"workbench.macos-process-observer/1","mode":"sample","pid":%s,"status":"unknown","verdict":"unknown","error":"synthetic_unknown"}\n' "$2";;
+    *) printf '%s\n' "$out";;
+  esac
+  exit 0
+fi
+exit 64
+`);
+      chmodSync(wrapper, 0o755);
+      const stateDir = path.join(root, 'state');
+      const customTarget = path.join(root, 'target.sh');
+      writeFileSync(customTarget, "#!/bin/sh\ntrap '' TERM\nwhile :; do :; done\n");
+      chmodSync(customTarget, 0o755);
+      const descriptorPath = path.join(root, 'descriptor.json');
+      const descriptor = {
+        schema: 'workbench.runtime-mcp-descriptor-v1',
+        command: [
+          customTarget,
+          ...Array.from({ length: 99 }, () => 'x')
+        ],
+        cwd: root,
+        baseEnv: ['PATH', 'HOME'],
+        literalEnv: {},
+        secretSlots: {}
+      };
+      const bytes = Buffer.from(`${JSON.stringify(descriptor)}\n`);
+      writeFileSync(descriptorPath, bytes);
+      const child = spawn(
+        process.execPath,
+        [
+          copiedLauncher,
+          '--descriptor',
+          descriptorPath,
+          '--digest',
+          createHash('sha256').update(bytes).digest('hex'),
+          '--size',
+          String(bytes.length),
+          '--state-dir',
+          stateDir,
+          '--name',
+          'w09-unknown-target'
+        ],
+        { env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? '/tmp' }, stdio: ['pipe', 'pipe', 'pipe'] }
+      );
+      let state: any = null;
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        if (existsSync(stateDir)) {
+          for (const name of readdirSync(stateDir).filter((item) => item.endsWith('.json'))) {
+            try {
+              const candidate = JSON.parse(readFileSync(path.join(stateDir, name), 'utf8'));
+              if (candidate.phase === 'target_identity_unavailable') state = candidate;
+            } catch {
+              // atomic state replacement
+            }
+          }
+        }
+        if (state !== null) break;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(state, 'unknown target state').not.toBeNull();
+      expect(state.targetPid).toBeDefined();
+      process.kill(child.pid!, 'SIGTERM');
+      const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+        child.once('exit', (code, signal) => resolve({ code, signal }));
+      });
+      expect(exit.signal).toBeNull();
+      expect(observeProcessSync(state.targetPid).status).toBe('exited');
+      expect(alive(child.pid!)).toBe(false);
+    },
+    10_000
+  );
 });

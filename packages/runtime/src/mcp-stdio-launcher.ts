@@ -442,9 +442,11 @@ try {
     targetStdoutEnded = true;
     maybeFinishAfterClose();
   });
+  process.on('SIGTERM', () => shutdown('wrapper_SIGTERM'));
+  process.on('SIGINT', () => shutdown('wrapper_SIGINT'));
   if (targetIdentityUnknown) {
     child.stdout.resume();
-    escalate('target_identity_unavailable');
+    if (!shuttingDown) escalate('target_identity_unavailable');
   } else {
     process.stdin.pipe(child.stdin);
     child.stdout.pipe(process.stdout, { end: false });
@@ -453,8 +455,6 @@ try {
     process.stdin.on('error', () => shutdown('stdin_eof'));
     process.stdout.on('error', () => shutdown('wrapper_stdout_error'));
     child.stdin.on('error', () => shutdown('target_stdin_error'));
-    process.on('SIGTERM', () => shutdown('wrapper_SIGTERM'));
-    process.on('SIGINT', () => shutdown('wrapper_SIGINT'));
   }
 } catch (error) {
   if (spawnFailed) {

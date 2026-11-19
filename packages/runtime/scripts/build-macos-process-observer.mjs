@@ -71,7 +71,8 @@ for (let attempt = 0; attempt < 2 && !selfTestPassed; attempt += 1) {
   const selfTest = spawnSync(temporary, ['--self-test'], {
     encoding: 'utf8',
     timeout: 10_000,
-    maxBuffer: 4 * 1024
+    maxBuffer: 4 * 1024,
+    env: {}
   });
   if (selfTest.error !== undefined || selfTest.status !== 0) {
     selfTestError = selfTest.error?.message ?? selfTest.stderr?.trim() ?? `exit ${selfTest.status}`;

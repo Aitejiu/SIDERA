@@ -143,6 +143,23 @@ static int classify_stat(size_t received, int error) {
   return 2;
 }
 
+static int classify_second(
+  size_t received,
+  int error,
+  int pid_matches,
+  int terminal,
+  int start_matches
+) {
+  if (received == sizeof(struct proc_bsdinfo)) {
+    if (!pid_matches) return 2;
+    if (terminal) return 1;
+    if (!start_matches) return 2;
+    return 0;
+  }
+  if (received == 0 && error == ESRCH) return 1;
+  return 2;
+}
+
 static int self_test(void) {
   struct {
     const char *name;
@@ -159,6 +176,23 @@ static int self_test(void) {
     {"short_read", sizeof(struct proc_bsdinfo) - 1, 0, 2, 0},
     {"zero_without_errno", 0, 0, 2, 0}
   };
+  struct {
+    const char *name;
+    size_t received;
+    int error;
+    int pid_matches;
+    int terminal;
+    int start_matches;
+    int expected;
+    int actual;
+  } second_cases[] = {
+    {"second_ok", sizeof(struct proc_bsdinfo), 0, 1, 0, 1, 0, 0},
+    {"second_terminal", sizeof(struct proc_bsdinfo), 0, 1, 1, 1, 1, 0},
+    {"second_pid_mismatch", sizeof(struct proc_bsdinfo), 0, 0, 0, 1, 2, 0},
+    {"second_start_changed", sizeof(struct proc_bsdinfo), 0, 1, 0, 0, 2, 0},
+    {"second_esrch", 0, ESRCH, 0, 0, 0, 1, 0},
+    {"second_eperm", 0, EPERM, 0, 0, 0, 2, 0}
+  };
   int failed = 0;
   printf("{\"schema\":\"%s\",\"mode\":\"self-test\",\"cases\":[", SCHEMA);
   for (size_t index = 0; index < sizeof(cases) / sizeof(cases[0]); index += 1) {
@@ -172,6 +206,23 @@ static int self_test(void) {
       errno_name(cases[index].error),
       cases[index].expected,
       cases[index].actual,
+      pass ? "true" : "false");
+  }
+  for (size_t index = 0; index < sizeof(second_cases) / sizeof(second_cases[0]); index += 1) {
+    second_cases[index].actual = classify_second(
+      second_cases[index].received,
+      second_cases[index].error,
+      second_cases[index].pid_matches,
+      second_cases[index].terminal,
+      second_cases[index].start_matches
+    );
+    int pass = second_cases[index].actual == second_cases[index].expected;
+    if (!pass) failed = 1;
+    printf(",%s{\"name\":\"%s\",\"expected\":%d,\"actual\":%d,\"pass\":%s}",
+      index == 0 ? "" : "",
+      second_cases[index].name,
+      second_cases[index].expected,
+      second_cases[index].actual,
       pass ? "true" : "false");
   }
   printf("],\"pass\":%s}\n", failed ? "false" : "true");
@@ -281,13 +332,23 @@ int main(int argc, char **argv) {
   memset(&again, 0, sizeof(again));
   errno = 0;
   size_t received_again = (size_t)proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &again, sizeof(again));
-  int again_status = classify_stat(received_again, errno);
-  if (again_status == 1) {
-    printf("{\"schema\":\"%s\",\"mode\":\"sample\",\"pid\":%d,\"status\":\"gone\",\"verdict\":\"gone\",\"error\":\"ESRCH\"}\n", SCHEMA, pid);
+  int second = classify_second(
+    received_again,
+    errno,
+    again.pbi_pid == (uint32_t)pid,
+    again.pbi_status == SZOMB,
+    again.pbi_start_tvsec == info.pbi_start_tvsec && again.pbi_start_tvusec == info.pbi_start_tvusec
+  );
+  if (second == 1) {
+    if (received_again == sizeof(struct proc_bsdinfo) && again.pbi_status == SZOMB) {
+      printf("{\"schema\":\"%s\",\"mode\":\"sample\",\"pid\":%d,\"status\":\"gone\",\"verdict\":\"gone\",\"zombie\":true,\"error\":\"zombie\"}\n", SCHEMA, pid);
+    } else {
+      printf("{\"schema\":\"%s\",\"mode\":\"sample\",\"pid\":%d,\"status\":\"gone\",\"verdict\":\"gone\",\"error\":\"ESRCH\"}\n", SCHEMA, pid);
+    }
     return 0;
   }
-  if (again_status == 2 || again.pbi_start_tvsec != info.pbi_start_tvsec || again.pbi_start_tvusec != info.pbi_start_tvusec) {
-    printf("{\"schema\":\"%s\",\"mode\":\"sample\",\"pid\":%d,\"status\":\"unknown\",\"verdict\":\"unknown\",\"error\":\"start_changed_between_reads\"}\n", SCHEMA, pid);
+  if (second == 2) {
+    printf("{\"schema\":\"%s\",\"mode\":\"sample\",\"pid\":%d,\"status\":\"unknown\",\"verdict\":\"unknown\",\"error\":\"second_observation_mismatch\"}\n", SCHEMA, pid);
     return 0;
   }
 

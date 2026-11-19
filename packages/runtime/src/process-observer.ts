@@ -18,7 +18,7 @@ export interface ProcessIdentity {
 export type ProcessObservation =
   | { readonly status: 'alive'; readonly identity: ProcessIdentity }
   | { readonly status: 'exited' }
-  | { readonly status: 'unknown'; readonly error: string };
+  | { readonly status: 'unknown'; readonly error: string; readonly start?: string };
 
 export type OwnedObservation = 'owned' | 'generation_changed' | 'exited' | 'unknown';
 
@@ -55,14 +55,23 @@ export function classifyOwnedObservation(
   expected: { readonly startTicks?: string; readonly cmdlineHash?: string } | null | undefined
 ): OwnedObservation {
   if (observation.status === 'exited') return 'exited';
-  if (observation.status === 'unknown') return 'unknown';
+  if (observation.status === 'unknown') {
+    if (
+      identityComplete(expected) &&
+      observation.start !== undefined &&
+      observation.start !== expected.startTicks
+    ) {
+      return 'generation_changed';
+    }
+    return 'unknown';
+  }
   if (!identityComplete(expected)) return 'unknown';
   if (observation.identity.start !== expected.startTicks) return 'generation_changed';
   if (observation.identity.fingerprint !== expected.cmdlineHash) return 'unknown';
   return 'owned';
 }
 
-export function observeLinuxProcess(pid: number): ProcessObservation {
+export function observeLinuxProcess(pid: number, expectedStart?: string): ProcessObservation {
   if (!Number.isInteger(pid) || pid < 2) {
     return { status: 'unknown', error: 'invalid_pid' };
   }
@@ -88,11 +97,14 @@ export function observeLinuxProcess(pid: number): ProcessObservation {
   if (startTicks === undefined || !/^\d+$/.test(startTicks)) {
     return { status: 'unknown', error: 'start_unreadable' };
   }
+  if (expectedStart !== undefined && startTicks !== expectedStart) {
+    return { status: 'unknown', error: 'generation_changed', start: startTicks };
+  }
   let cmdlineHash: string;
   try {
     cmdlineHash = createHash('sha256').update(readFileSync(`/proc/${pid}/cmdline`)).digest('hex');
   } catch {
-    return { status: 'unknown', error: 'cmdline_unreadable' };
+    return { status: 'unknown', error: 'cmdline_unreadable', start: startTicks };
   }
   return { status: 'alive', identity: { start: startTicks, fingerprint: cmdlineHash } };
 }
@@ -115,7 +127,8 @@ export function checkMacosObserver(): MacosObserverStatus {
     const result = spawnSync(helper, ['--self-test'], {
       encoding: 'utf8',
       timeout: OBSERVER_TIMEOUT_MS,
-      maxBuffer: OBSERVER_MAX_OUTPUT
+      maxBuffer: OBSERVER_MAX_OUTPUT,
+      env: {}
     });
     if (result.error !== undefined || result.status !== 0) {
       throw new Error(result.error?.message ?? `observer exit ${result.status}`);
@@ -152,7 +165,10 @@ export function parseMacosObserverOutput(
   if (record.status === 'unknown') {
     return {
       status: 'unknown',
-      error: typeof record.error === 'string' ? record.error : 'observer_unknown'
+      error: typeof record.error === 'string' ? record.error : 'observer_unknown',
+      ...(typeof record.startMicros === 'string' && START_PATTERN.test(record.startMicros)
+        ? { start: record.startMicros }
+        : {})
     };
   }
   if (
@@ -180,7 +196,8 @@ export function observeDarwinWithHelper(
   const result = spawnSync(helper, ['--pid', String(pid)], {
     encoding: 'utf8',
     timeout: OBSERVER_TIMEOUT_MS,
-    maxBuffer: OBSERVER_MAX_OUTPUT
+    maxBuffer: OBSERVER_MAX_OUTPUT,
+    env: {}
   });
   if (result.error !== undefined || result.status !== 0) {
     return {
@@ -198,8 +215,8 @@ export function observeProcessSync(pid: number): ProcessObservation {
   return observeDarwinWithHelper(status.path, pid);
 }
 
-export function observeProcess(pid: number): Promise<ProcessObservation> {
-  if (process.platform !== 'darwin') return Promise.resolve(observeLinuxProcess(pid));
+export function observeProcess(pid: number, expectedStart?: string): Promise<ProcessObservation> {
+  if (process.platform !== 'darwin') return Promise.resolve(observeLinuxProcess(pid, expectedStart));
   const status = checkMacosObserver();
   if (!status.available) {
     return Promise.resolve({ status: 'unknown', error: 'observer_unavailable' });
@@ -208,7 +225,7 @@ export function observeProcess(pid: number): Promise<ProcessObservation> {
     execFile(
       status.path,
       ['--pid', String(pid)],
-      { encoding: 'utf8', timeout: OBSERVER_TIMEOUT_MS, maxBuffer: OBSERVER_MAX_OUTPUT },
+      { encoding: 'utf8', timeout: OBSERVER_TIMEOUT_MS, maxBuffer: OBSERVER_MAX_OUTPUT, env: {} },
       (error, stdout) => {
         if (error !== null) {
           resolve({ status: 'unknown', error: error.message });
