@@ -606,22 +606,13 @@ export class OpenCodeProcessManager {
       createdAt: now,
       lastUsedAt: now
     };
-    try {
-      this.#store.addProcess(row);
-    } catch {
-      const released = await this.#terminate(owned);
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        'The owned native process state could not be stored.',
-        released ? 'process_state_store_failed' : 'process_state_store_failed_release_unknown'
-      );
-    }
-
     const nativeIdentity = recordedIdentity(await observeProcess(managed.pid));
     if (this.#closing) {
       return this.#discardStarted(
         owned,
-        processId,
+        managed,
+        row,
+        nativeIdentity,
         'manager_closing',
         'Native preparation was cancelled because the runtime is closing.'
       );
@@ -629,9 +620,23 @@ export class OpenCodeProcessManager {
     if (owned.exited() !== undefined) {
       return this.#discardStarted(
         owned,
-        processId,
+        managed,
+        row,
+        nativeIdentity,
         'startup_exited',
         this.#startupMessage('startup_exited')
+      );
+    }
+    try {
+      this.#store.addProcess(row);
+    } catch {
+      return this.#discardStarted(
+        owned,
+        managed,
+        row,
+        nativeIdentity,
+        'process_state_store_failed',
+        'The owned native process state could not be stored.'
       );
     }
     const pooled: PooledProcess = {
@@ -690,22 +695,29 @@ export class OpenCodeProcessManager {
 
   async #discardStarted(
     owned: OwnedChild,
-    processId: string,
+    managed: ManagedProcess,
+    row: RuntimeProcessRow,
+    nativeIdentity: { readonly startTicks: string; readonly cmdlineHash: string } | undefined,
     reasonCode: string,
     message: string
   ): Promise<never> {
-    const released = owned.exited() !== undefined ? true : await this.#terminate(owned);
-    if (released) this.#starting.delete(owned);
+    const closingRow: RuntimeProcessRow = { ...row, state: 'closing' };
     try {
-      this.#store.updateProcessState(processId, released ? 'closed' : 'release_unknown');
+      this.#store.addProcess(closingRow);
     } catch {
-      // The release fact still governs; an audit write must not hide it.
+      // The close path still owns the child/descendant and reports its own state.
     }
-    throw new RuntimeModuleError(
-      'runtime_unavailable',
-      message,
-      released ? reasonCode : `${reasonCode}_release_unknown`
-    );
+    const pooled: PooledProcess = {
+      managed,
+      owned,
+      ...(nativeIdentity === undefined ? {} : { nativeIdentity }),
+      holders: 0,
+      state: 'closing'
+    };
+    this.#starting.delete(owned);
+    this.#byProcessId.set(row.processId, pooled);
+    await this.closeProcess(row.processId);
+    throw new RuntimeModuleError('runtime_unavailable', message, reasonCode);
   }
 
   async #terminate(owned: OwnedChild): Promise<boolean> {

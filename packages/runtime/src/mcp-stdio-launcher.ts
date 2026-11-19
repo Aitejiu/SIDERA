@@ -446,7 +446,7 @@ try {
   process.on('SIGINT', () => shutdown('wrapper_SIGINT'));
   if (targetIdentityUnknown) {
     child.stdout.resume();
-    if (!shuttingDown) escalate('target_identity_unavailable');
+    if (!shuttingDown) shutdown('target_identity_unavailable');
   } else {
     process.stdin.pipe(child.stdin);
     child.stdout.pipe(process.stdout, { end: false });

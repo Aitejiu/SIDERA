@@ -407,7 +407,11 @@ exit 64
       chmodSync(wrapper, 0o755);
       const stateDir = path.join(root, 'state');
       const customTarget = path.join(root, 'target.sh');
-      writeFileSync(customTarget, "#!/bin/sh\ntrap '' TERM\nwhile :; do :; done\n");
+      const termLog = path.join(root, 'term.log');
+      writeFileSync(customTarget, `#!/bin/sh
+trap 'echo term >> "${termLog}"' TERM
+while :; do :; done
+`);
       chmodSync(customTarget, 0o755);
       const descriptorPath = path.join(root, 'descriptor.json');
       const descriptor = {
@@ -465,6 +469,10 @@ exit 64
       expect(exit.signal).toBeNull();
       expect(observeProcessSync(state.targetPid).status).toBe('exited');
       expect(alive(child.pid!)).toBe(false);
+      const termLines = existsSync(termLog)
+        ? readFileSync(termLog, 'utf8').trim().split('\n').filter(Boolean).length
+        : 0;
+      expect(termLines).toBe(1);
     },
     10_000
   );
