@@ -65,6 +65,13 @@ function memoryStatusLabel(status: MemoryConnectionSummary['status'] | undefined
   if (status === 'archived') return '已归档';
   return '未解析';
 }
+function resourceKindLabel(kind: ResourceSummary['kind']): string {
+  if (kind === 'mcp') return 'MCP';
+  if (kind === 'skill') return 'Skill';
+  if (kind === 'integration') return '集成';
+  if (kind === 'memory') return '旧 memory 元数据';
+  return '资源';
+}
 
 interface RoleResourcesProps {
   readonly view: ResourceView;
@@ -355,6 +362,12 @@ export function RoleResourcesPanel({
   );
   const boundForView = refs.filter((ref) => matchesView(details.get(refKey(ref))?.summary));
   const otherRefs = refs.filter((ref) => !matchesView(details.get(refKey(ref))?.summary));
+  const unresolvedOrdinal = new Map<string, number>();
+  for (const ref of otherRefs) {
+    if (details.get(refKey(ref))?.summary === undefined) {
+      unresolvedOrdinal.set(refKey(ref), unresolvedOrdinal.size + 1);
+    }
+  }
   const candidates = useMemo(
     () => resources.filter((resource) =>
       memoryView
@@ -431,8 +444,8 @@ export function RoleResourcesPanel({
           </h2>
           <p>
             {memoryView
-              ? '只显示可绑定的托管记忆 kind:mcp；绑定仍通过现有角色 PATCH 保存，不会启动引擎或读取记忆正文。'
-              : '角色绑定固定到精确修订；添加/移除/升级只通过角色 PATCH 保存，不会因为目录出现新版本而自动升级。资源定义与角色绑定是两个显式动作。'}
+              ? '只显示可绑定的托管记忆；绑定只在你保存时写入，不会启动引擎或读取记忆正文。'
+              : '角色绑定固定到精确修订；添加、移除或升级只在你保存时写入，不会因为目录出现新版本而自动升级。资源定义与角色绑定是两个显式动作。'}
           </p>
         </div>
       </header>
@@ -574,7 +587,9 @@ export function RoleResourcesPanel({
           <ul className="resource-list">
             {otherRefs.map((ref) => {
               const detail = details.get(refKey(ref));
-              const label = detail?.summary?.name ?? ref.resourceId;
+              const ordinal = unresolvedOrdinal.get(refKey(ref)) ?? 0;
+              const label = detail?.summary?.name
+                ?? (detail === undefined ? `读取中的引用 ${ordinal}` : `未解析引用 ${ordinal}`);
               const removable = detail !== undefined && (
                 (detail.summary !== undefined && detail.summary.missing.includes('body')) ||
                 (detail.summary === undefined && detail.errorStatus === 404)
@@ -585,9 +600,9 @@ export function RoleResourcesPanel({
                     <strong>{label}</strong>
                     <span>
                       {detail?.summary
-                        ? `${
-                            detail.summary.kind === 'memory' ? '旧 memory 元数据' : detail.summary.kind
-                          }${isManagedMemoryResource(detail.summary) ? ' · 托管记忆' : ''} · ${ownershipLabel(detail.summary, role.roleId)}${
+                        ? `${resourceKindLabel(detail.summary.kind)}${
+                            isManagedMemoryResource(detail.summary) ? ' · 托管记忆' : ''
+                          } · ${ownershipLabel(detail.summary, role.roleId)}${
                             detail.summary.archived ? ' · 已归档' : ''
                           }${detail.summary.missing.includes('body') ? ' · 缺包' : ''}`
                         : detail?.error ?? '读取中…'}

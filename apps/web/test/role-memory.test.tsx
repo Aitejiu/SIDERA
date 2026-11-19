@@ -31,6 +31,7 @@ const missingId = '66666666-6666-4666-8666-666666666666';
 const legacyId = '77777777-7777-4777-8777-777777777777';
 const unavailableId = '88888888-8888-4888-8888-888888888888';
 const unknownId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const unknownTwoId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
 const transientId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const loadingId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
 const brokenId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
@@ -105,10 +106,13 @@ afterEach(() => {
 });
 
 describe('role memory bindings', () => {
-  it('uses the shared role-resource draft and only offers ready managed kind:mcp candidates', async () => {
+  it('uses the shared role-resource draft and only offers ready managed memory candidates', async () => {
     const user = userEvent.setup();
     const open = renderPanel();
     expect(await screen.findByText('共享记忆')).toBeVisible();
+    expect(screen.getByText(/只显示可绑定的托管记忆/)).toBeVisible();
+    expect(screen.queryByText(/kind:mcp/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/PATCH/)).not.toBeInTheDocument();
     const select = screen.getByRole('combobox', { name: '添加记忆候选' });
     await waitFor(() => expect(select).toHaveTextContent('可绑定记忆'));
     expect(select).not.toHaveTextContent('普通 MCP');
@@ -166,9 +170,10 @@ describe('role memory bindings', () => {
         onReloadRole={() => undefined}
       />
     );
-    expect(await screen.findByText(unknownId)).toBeVisible();
+    expect(await screen.findByText('未解析引用 1')).toBeVisible();
+    expect(screen.queryByText(unknownId)).not.toBeInTheDocument();
     expect(screen.getByText('保留其它/未解析引用 2 个')).toBeVisible();
-    await user.click(screen.getByRole('button', { name: `移除 ${unknownId}` }));
+    await user.click(screen.getByRole('button', { name: '移除 未解析引用 1' }));
     await user.click(screen.getByRole('button', { name: '保存资源绑定' }));
     await waitFor(() => expect(api.updateRole).toHaveBeenCalledTimes(1));
     expect(api.updateRole.mock.calls[0]?.[2]).toEqual({
@@ -177,6 +182,32 @@ describe('role memory bindings', () => {
         { resourceId: ordinaryId, revision: 1 }
       ]
     });
+  });
+
+  it('keeps multiple unresolved refs distinguishable without raw ids', async () => {
+    render(
+      <RoleResourcesPanel
+        view="memory"
+        role={{
+          ...role,
+          resources: [
+            { resourceId: unknownId, revision: 3 },
+            { resourceId: unknownTwoId, revision: 2 }
+          ]
+        }}
+        resources={[]}
+        resourcesError={null}
+        credentials={[]}
+        onRoleChanged={() => undefined}
+        onReloadRole={() => undefined}
+      />
+    );
+    expect(await screen.findByText('未解析引用 1')).toBeVisible();
+    expect(await screen.findByText('未解析引用 2')).toBeVisible();
+    expect(screen.queryByText(unknownId)).not.toBeInTheDocument();
+    expect(screen.queryByText(unknownTwoId)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '移除 未解析引用 1' })).toBeVisible();
+    expect(screen.getByRole('button', { name: '移除 未解析引用 2' })).toBeVisible();
   });
 
   it('keeps an archived bound memory visible with archived status and a remove action', async () => {
@@ -210,6 +241,7 @@ describe('role memory bindings', () => {
       />
     );
     expect(await screen.findByText('普通 MCP')).toBeVisible();
+    expect(screen.getByText('MCP · 共享库')).toBeVisible();
     expect(screen.queryByRole('button', { name: '移除 普通 MCP' })).not.toBeInTheDocument();
   });
 
@@ -242,7 +274,7 @@ describe('role memory bindings', () => {
       />
     );
     expect(await screen.findByText('暂时不可用')).toBeVisible();
-    expect(screen.queryByRole('button', { name: `移除 ${transientId}` })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '移除 未解析引用 1' })).not.toBeInTheDocument();
   });
 
   it('does not offer removal while a non-area ref is still loading', async () => {
@@ -258,7 +290,7 @@ describe('role memory bindings', () => {
       />
     );
     expect(await screen.findByText('读取中…')).toBeVisible();
-    expect(screen.queryByRole('button', { name: `移除 ${loadingId}` })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '移除 读取中的引用 1' })).not.toBeInTheDocument();
   });
 
   it('shows a legacy kind:memory ref as preserved metadata, not a runnable candidate', async () => {
@@ -294,7 +326,7 @@ describe('role memory bindings', () => {
     await screen.findByText('普通 MCP');
     const select = screen.getByRole('combobox', { name: '添加MCP候选' });
     expect(select).not.toHaveTextContent('共享记忆');
-    expect(screen.getByText(/mcp · 托管记忆 · 共享库/)).toBeVisible();
+    expect(screen.getByText(/MCP · 托管记忆 · 共享库/)).toBeVisible();
   });
 
   it('renders the memory capability rail through RoleResourcesPanel and retains the management link', async () => {

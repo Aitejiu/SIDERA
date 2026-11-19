@@ -165,6 +165,13 @@ describe('role resource bindings', () => {
     expect(api.updateRole).not.toHaveBeenCalled();
   });
 
+  it('explains explicit role-resource saving without transport jargon', async () => {
+    renderPanel();
+    await screen.findByText('已绑定历史 Skill');
+    expect(screen.getByText(/只在你保存时写入/)).toBeVisible();
+    expect(screen.queryByText(/PATCH/)).not.toBeInTheDocument();
+  });
+
   it('keeps a resolved other-kind ref read-only in the Skills view', async () => {
     renderPanel();
     await screen.findByText('集成引用');
