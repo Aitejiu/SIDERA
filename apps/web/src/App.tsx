@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MessageSquare } from 'lucide-react';
 
 import { chatApi } from './shared/api/client.js';
@@ -197,6 +197,7 @@ export function App() {
   const [loadingResources, setLoadingResources] = useState(true);
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  const resourceRequest = useRef(0);
 
   const refreshChats = useCallback(async () => {
     try {
@@ -264,16 +265,19 @@ export function App() {
   }, []);
 
   const refreshResources = useCallback(async () => {
+    const requestId = ++resourceRequest.current;
     setLoadingResources(true);
     try {
       const next = await chatApi.listResources(true);
+      if (requestId !== resourceRequest.current) return;
       setResources(next);
       setResourcesError(null);
     } catch (error) {
+      if (requestId !== resourceRequest.current) return;
       setResources([]);
       setResourcesError(error instanceof Error ? error.message : String(error));
     } finally {
-      setLoadingResources(false);
+      if (requestId === resourceRequest.current) setLoadingResources(false);
     }
   }, []);
 

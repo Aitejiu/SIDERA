@@ -27,16 +27,16 @@ function unavailable(): MemoryConnectionError {
   );
 }
 
+function realRootOrNull(target: string): string | null {
+  try { return realpathSync(target); }
+  catch { return null; }
+}
+
 export interface MemoryEngineResolveOptions {
   /** Test seam: resolve the package.json without importing the package. */
   readonly resolvePackage?: () => string;
   readonly serverRoot?: string;
   readonly workspaceRoot?: string;
-}
-
-function realPathOrNull(target: string): string | null {
-  try { return realpathSync(target); }
-  catch { return null; }
 }
 
 /**
@@ -53,11 +53,15 @@ export function resolveMemoryEngine(options: MemoryEngineResolveOptions = {}): M
       ?? (() => createRequire(import.meta.url).resolve(`${MEMORY_PACKAGE_NAME}/package.json`));
     const packageFile = realpathSync(resolvePackage());
     const packageRoot = realpathSync(path.dirname(packageFile));
-    const allowedRoots = [
-      realPathOrNull(path.join(workspaceRoot, 'node_modules', MEMORY_PACKAGE_NAME)),
-      realPathOrNull(path.join(serverRoot, 'node_modules', MEMORY_PACKAGE_NAME))
-    ].filter((value): value is string => value !== null);
-    if (!allowedRoots.includes(packageRoot)) throw unavailable();
+    const workspaceReal = realRootOrNull(workspaceRoot);
+    const serverReal = realRootOrNull(serverRoot);
+    const workspaceInstall = workspaceReal === null
+      ? null
+      : path.join(workspaceReal, 'node_modules', MEMORY_PACKAGE_NAME);
+    const serverInstall = serverReal === null
+      ? null
+      : path.join(serverReal, 'node_modules', MEMORY_PACKAGE_NAME);
+    if (packageRoot !== workspaceInstall && packageRoot !== serverInstall) throw unavailable();
     const manifest = JSON.parse(readFileSync(packageFile, 'utf8')) as {
       version?: unknown;
       bin?: Record<string, unknown>;

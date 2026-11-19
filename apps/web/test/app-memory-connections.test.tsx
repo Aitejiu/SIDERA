@@ -86,6 +86,8 @@ const resource: ResourceSummary = {
   missing: [],
   runnable: true
 };
+let resolveInitialResources: (value: readonly ResourceSummary[]) => void = () => undefined;
+let resolveCreatedResources: (value: readonly ResourceSummary[]) => void = () => undefined;
 const updatedRole: RoleSummary = {
   ...role,
   revision: 2,
@@ -101,7 +103,12 @@ beforeEach(() => {
   api.listRuntimeConfigs.mockResolvedValue([]);
   api.listRuntimes.mockResolvedValue([]);
   api.listCredentials.mockResolvedValue([]);
-  api.listResources.mockResolvedValueOnce([]);
+  api.listResources.mockImplementationOnce(
+    () => new Promise((done) => { resolveInitialResources = done; })
+  );
+  api.listResources.mockImplementationOnce(
+    () => new Promise((done) => { resolveCreatedResources = done; })
+  );
   api.listResources.mockResolvedValue([resource]);
   api.listMemoryConnections.mockResolvedValueOnce([]);
   api.listMemoryConnections.mockResolvedValue([summary]);
@@ -130,6 +137,7 @@ describe('memory creation to role binding journey', () => {
     expect(await screen.findByText('Created memory')).toBeVisible();
     await waitFor(() => expect(api.listResources.mock.calls.length).toBeGreaterThanOrEqual(2));
     expect(api.updateRole).not.toHaveBeenCalled();
+    resolveCreatedResources([resource]);
 
     window.history.pushState({}, '', `/roles/${roleId}?view=capabilities`);
     window.dispatchEvent(new PopStateEvent('popstate'));
@@ -138,6 +146,9 @@ describe('memory creation to role binding journey', () => {
     await screen.findByRole('heading', { name: '记忆绑定' });
     const select = await screen.findByRole('combobox', { name: '添加记忆候选' });
     await waitFor(() => expect(select).toHaveTextContent('Created memory'));
+    resolveInitialResources([]);
+    await new Promise((done) => setTimeout(done, 20));
+    expect(select).toHaveTextContent('Created memory');
     expect(api.updateRole).not.toHaveBeenCalled();
     await user.selectOptions(select, createdId);
     await user.click(screen.getByRole('button', { name: '添加绑定' }));

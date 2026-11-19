@@ -158,6 +158,7 @@ function focusMemoryStableTarget(): void {
 
 interface PendingArchive {
   readonly connectionId: string;
+  readonly attemptId: string;
   readonly expectedRevision: number;
   readonly name: string;
   readonly error: string;
@@ -166,6 +167,7 @@ type PendingArchiveMap = Readonly<Record<string, PendingArchive>>;
 const MEMORY_ARCHIVE_KEY = draftKey('memory-connection', 'archive', 'pending');
 const EMPTY_PENDING_ARCHIVES: PendingArchiveMap = Object.freeze({});
 const memoryArchiveListeners = new Set<() => void>();
+let archiveAttemptSequence = 0;
 
 function readPendingArchives(): PendingArchiveMap {
   return readDraft<PendingArchiveMap>(MEMORY_ARCHIVE_KEY) ?? EMPTY_PENDING_ARCHIVES;
@@ -191,23 +193,31 @@ function usePendingArchives(): PendingArchiveMap {
     readPendingArchives
   );
 }
-function markPendingArchiveUnknown(connection: MemoryConnectionSummary, expectedRevision: number, error: string): void {
+function nextArchiveAttemptId(): string {
+  archiveAttemptSequence += 1;
+  return `archive-attempt-${Date.now()}-${archiveAttemptSequence}`;
+}
+function markPendingArchiveUnknown(connection: MemoryConnectionSummary, attemptId: string, expectedRevision: number, error: string): void {
   writePendingArchives({
     ...readPendingArchives(),
     [connection.connectionId]: {
       connectionId: connection.connectionId,
+      attemptId,
       expectedRevision,
       name: connection.name,
       error
     }
   });
 }
-function clearPendingArchive(connectionId: string): void {
+function clearPendingArchive(connectionId: string, attemptId?: string): boolean {
   const current = readPendingArchives();
-  if (current[connectionId] === undefined) return;
+  const entry = current[connectionId];
+  if (entry === undefined) return false;
+  if (attemptId !== undefined && entry.attemptId !== attemptId) return false;
   const next = { ...current };
   delete next[connectionId];
   writePendingArchives(next);
+  return true;
 }
 
 const CREATE_RECEIPT_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -413,12 +423,14 @@ export function MemoryConnectionsPanel({
     let selectable = 0;
     let missing = 0;
     for (const entry of entries) {
+      const current = readPendingArchives()[entry.connectionId];
+      if (current === undefined || current.attemptId !== entry.attemptId) continue;
       const row = rows.find((item) => item.connectionId === entry.connectionId);
       if (row === undefined) {
         missing += 1;
         continue;
       }
-      clearPendingArchive(entry.connectionId);
+      clearPendingArchive(entry.connectionId, entry.attemptId);
       if (row.archived) archived += 1;
       else selectable += 1;
     }
@@ -658,8 +670,8 @@ export function MemoryConnectionsPanel({
           connection={dialog.connection}
           pending={pendingArchives[dialog.connection.connectionId]}
           onClose={closeDialog}
-          onArchived={() => {
-            clearPendingArchive(dialog.connection.connectionId);
+          onArchived={(attemptId) => {
+            clearPendingArchive(dialog.connection.connectionId, attemptId);
             setLoading(true);
             setFocusAfterLoad(true);
             closeDialog();
@@ -892,13 +904,14 @@ function ArchiveMemoryDialog({
   readonly connection: MemoryConnectionSummary;
   readonly pending: PendingArchive | undefined;
   readonly onClose: () => void;
-  readonly onArchived: () => void;
+  readonly onArchived: (attemptId: string) => void;
   readonly onReconcile: () => void;
   readonly onReconcileUnknown: () => void;
   readonly fallbackFocus: () => HTMLElement | null;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [attemptId] = useState(nextArchiveAttemptId);
   const unknown = pending !== undefined;
   const expectedRevision = pending?.expectedRevision ?? connection.resourceRef.revision;
   const displayError = unknown ? pending?.error ?? null : error;
@@ -908,12 +921,12 @@ function ArchiveMemoryDialog({
     setError(null);
     try {
       await chatApi.archiveMemoryConnection(connection.connectionId, expectedRevision);
-      onArchived();
+      onArchived(attemptId);
     } catch (archiveError) {
       if (archiveError instanceof ApiError && archiveError.status === 409) {
         setError(failureText(archiveError));
       } else {
-        markPendingArchiveUnknown(connection, expectedRevision, unknownArchiveFailureText(archiveError));
+        markPendingArchiveUnknown(connection, attemptId, expectedRevision, unknownArchiveFailureText(archiveError));
         setError(null);
       }
     } finally {

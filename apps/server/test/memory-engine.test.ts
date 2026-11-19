@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -56,6 +56,27 @@ describe('workspace-local pinned memory engine resolution', () => {
     });
     expect(resolved.entrySha256).toBe(MEMORY_ENTRY_SHA256);
     expect(resolved.entryPath.startsWith(realpathSync(path.join(serverRoot, 'node_modules')))).toBe(true);
+  });
+
+  it('rejects a workspace installation symlink that points to an external package', () => {
+    const base = temporaryDirectory();
+    const workspaceRoot = path.join(base, 'workspace');
+    const serverRoot = path.join(workspaceRoot, 'apps', 'server');
+    const externalPackageFile = copyInstalledPackage(path.join(base, 'external'));
+    const externalRoot = path.dirname(externalPackageFile);
+    const installRoot = path.join(workspaceRoot, 'node_modules', '@modelcontextprotocol', 'server-memory');
+    mkdirSync(path.dirname(installRoot), { recursive: true });
+    symlinkSync(externalRoot, installRoot, 'dir');
+    try {
+      resolveMemoryEngine({
+        resolvePackage: () => path.join(installRoot, 'package.json'),
+        serverRoot,
+        workspaceRoot
+      });
+      throw new Error('expected linked external package rejection');
+    } catch (error) {
+      expect(error).toMatchObject({ code: 'memory_engine_unavailable' });
+    }
   });
 
   it('rejects an external-only package even with the same version and entry bytes', () => {
