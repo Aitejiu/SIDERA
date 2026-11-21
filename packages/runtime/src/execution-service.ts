@@ -48,6 +48,16 @@ import {
   type RuntimeSessionRow
 } from './store.js';
 
+function preparationProviderId(preparation: {
+  readonly authSource?: string;
+  readonly snapshotHash: string;
+  readonly model: ModelSelection;
+}): string {
+  return preparation.authSource === 'native_current'
+    ? preparation.model.providerId
+    : providerAliasFor(preparation.snapshotHash);
+}
+
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const TERMINAL_STATES: ReadonlySet<string> = new Set(['succeeded', 'failed', 'interrupted']);
 const ACTIVE_STATES = new Set(['preparing', 'running', 'waiting']);
@@ -150,6 +160,11 @@ function sessionIsBusy(native: NativeSessionInfo): boolean {
   return native.time.idle === undefined || native.time.busy > native.time.idle;
 }
 
+function nativeVariantMatches(actual: string | undefined, expected: string | undefined): boolean {
+  if (expected === undefined) return actual === undefined || actual === 'default';
+  return actual === expected;
+}
+
 function nativeModelMatches(
   model: NativeModelRef | undefined,
   alias: string,
@@ -159,7 +174,7 @@ function nativeModelMatches(
     model !== undefined &&
     model.providerID === alias &&
     model.id === selection.modelId &&
-    model.variant === selection.variant
+    nativeVariantMatches(model.variant, selection.variant)
   );
 }
 
@@ -1511,7 +1526,7 @@ export class RuntimeExecutionService {
     if (
       !nativeModelMatches(
         native.model,
-        providerAliasFor(preparation.snapshotHash),
+        preparationProviderId(preparation),
         execution.requestedModel
       ) ||
       native.agent !== preparation.agentId
@@ -2199,7 +2214,7 @@ export class RuntimeExecutionService {
         : this.#store.getPreparation(execution.preparationId);
     const model = message.model;
     if (!preparation || !model) return 'unverified';
-    const alias = providerAliasFor(preparation.snapshotHash);
+    const alias = preparationProviderId(preparation);
     if (model.providerID !== alias || model.id !== execution.requestedModel.modelId) {
       return 'mismatch';
     }
@@ -2209,7 +2224,7 @@ export class RuntimeExecutionService {
     ) {
       return 'unverified';
     }
-    if (model.variant !== execution.requestedModel.variant) return 'mismatch';
+    if (!nativeVariantMatches(model.variant, execution.requestedModel.variant)) return 'mismatch';
     return 'matched';
   }
 
@@ -2268,7 +2283,7 @@ export class RuntimeExecutionService {
         : this.#store.getPreparation(execution.preparationId);
     const alias = preparation === undefined
       ? undefined
-      : providerAliasFor(preparation.snapshotHash);
+      : preparationProviderId(preparation);
     if (execution?.nativeSessionId !== undefined) {
       this.#store.updateSessionState(execution.nativeSessionId, 'route_mismatch');
     }
@@ -2550,9 +2565,12 @@ export class RuntimeExecutionService {
       native.location.directory !== workspaceDirectory ||
       native.title !== owned.title ||
       native.agent !== owned.agentId ||
-      native.model?.providerID !== providerAliasFor(owned.snapshotHash) ||
+      native.model?.providerID !==
+        (owned.authSource === 'native_current'
+          ? owned.model.providerId
+          : providerAliasFor(owned.snapshotHash)) ||
       native.model?.id !== owned.model.modelId ||
-      native.model?.variant !== owned.model.variant
+      !nativeVariantMatches(native.model?.variant, owned.model.variant)
     ) {
       throw new RuntimeModuleError(
         'runtime_unavailable',
@@ -2600,7 +2618,7 @@ export class RuntimeExecutionService {
           'session_rebind_unconfirmed'
         );
       }
-      const alias = providerAliasFor(preparation.snapshotHash);
+      const alias = preparationProviderId(preparation);
       const readbackMetadata = readback.metadata ?? {};
       if (
         readback.agent !== preparation.agentId ||
@@ -2633,6 +2651,10 @@ export class RuntimeExecutionService {
     }
     return {
       nativeSessionId: owned.nativeSessionId,
+      authSource:
+        preparation.authSource === 'native_current'
+          ? 'native_current'
+          : 'workbench_credential',
       runtimeId: owned.runtimeId,
       scopeId: owned.scopeId,
       snapshotHash: preparation.snapshotHash,
@@ -3658,6 +3680,19 @@ export class RuntimeExecutionService {
       runtimeId: execution.runtimeId,
       state: executionState(execution.state),
       requestedModel: execution.requestedModel,
+      ...(execution.preparationId === undefined
+        ? {}
+        : (() => {
+            const preparation = this.#store.getPreparation(execution.preparationId!);
+            return preparation?.authSource === undefined
+              ? {}
+              : {
+                  authSource:
+                    preparation.authSource === 'native_current'
+                      ? ('native_current' as const)
+                      : ('workbench_credential' as const)
+                };
+          })()),
       ...(execution.reportedModel === undefined
         ? {}
         : { reportedModel: execution.reportedModel }),

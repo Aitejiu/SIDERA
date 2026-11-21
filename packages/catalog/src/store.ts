@@ -1,4 +1,5 @@
 import type {
+  RuntimeAuthSource,
   ModelSelection,
   ThinkingSelection
 } from '@workbench/runtime';
@@ -49,6 +50,7 @@ export interface RuntimeConfigFields {
   readonly runtimeId?: string;
   readonly model?: ModelSelection;
   readonly thinking?: ThinkingSelection;
+  readonly authSource?: RuntimeAuthSource;
   readonly credentialIds: readonly string[];
   readonly nativeDefaults?: RuntimeDefaults;
 }
@@ -169,6 +171,9 @@ function runtimeConfigFromRow(row: JoinedRow): RuntimeConfigRecord {
     ...(row.thinking_json === null || row.thinking_json === undefined
       ? {}
       : { thinking: parseJson<ThinkingSelection | undefined>(row.thinking_json, undefined) }),
+    ...(optionalString(row.auth_source) === undefined
+      ? {}
+      : { authSource: optionalString(row.auth_source) as RuntimeAuthSource }),
     credentialIds: parseJson<string[]>(row.credential_ids_json, []),
     ...(row.native_defaults_json === null || row.native_defaults_json === undefined
       ? {}
@@ -470,8 +475,8 @@ export class CatalogStore {
       .prepare(
         `INSERT INTO catalog_runtime_config_revisions
          (runtime_config_id, revision, name, description, runtime_id, model_json,
-          thinking_json, credential_ids_json, native_defaults_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          thinking_json, auth_source, credential_ids_json, native_defaults_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         runtimeConfigId,
@@ -481,6 +486,7 @@ export class CatalogStore {
         fields.runtimeId ?? null,
         fields.model === undefined ? null : JSON.stringify(fields.model),
         fields.thinking === undefined ? null : JSON.stringify(fields.thinking),
+        fields.authSource ?? null,
         JSON.stringify(fields.credentialIds),
         fields.nativeDefaults === undefined ? null : JSON.stringify(fields.nativeDefaults),
         now

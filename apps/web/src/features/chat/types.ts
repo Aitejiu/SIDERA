@@ -142,6 +142,7 @@ export interface RuntimeConfigSummary {
   readonly archived: boolean;
   readonly model?: ModelSelection;
   readonly thinking?: ThinkingSelection;
+  readonly authSource?: 'native_current' | 'workbench_credential';
   readonly credentialIds: readonly string[];
   readonly nativeDefaults?: RuntimeDefaults;
   readonly missing: readonly string[];
@@ -154,6 +155,7 @@ export interface RuntimeConfigDraft {
   readonly runtimeId?: string | null;
   readonly model?: ModelSelection | null;
   readonly thinking?: ThinkingSelection | null;
+  readonly authSource?: 'native_current' | 'workbench_credential' | null;
   readonly credentialIds?: readonly string[];
   readonly nativeDefaults?: RuntimeDefaults | null;
 }
@@ -166,6 +168,7 @@ export interface ResolvedExecutionAssignment {
   readonly settings: {
     readonly model?: ModelSelection;
     readonly thinking?: ThinkingSelection;
+    readonly authSource?: 'native_current' | 'workbench_credential';
     readonly credentialIds?: readonly string[];
   };
   readonly fieldSources: Readonly<Record<string, string>>;
@@ -387,6 +390,37 @@ export interface RuntimeDiscoveryCandidate {
   readonly version: string | null;
   readonly adapter: RuntimeDiscoveryAdapter;
   readonly linkedRuntimeId?: string;
+}
+
+export type RuntimeNativeAuthStatus =
+  | 'present'
+  | 'absent'
+  | 'ambiguous'
+  | 'invalid'
+  | 'unknown'
+  | 'unsupported';
+
+export interface RuntimeNativeStatus {
+  readonly runtimeId: string;
+  readonly nativeStore?: {
+    readonly status: 'ready' | 'missing' | 'unreadable' | 'unknown';
+    readonly reasonCode?: string;
+  };
+  readonly executablePath: string;
+  readonly executableVersion: string;
+  readonly checkedAt: string;
+  readonly models: readonly { readonly providerId: string; readonly modelId: string }[];
+  readonly auth?: {
+    readonly providerId: string;
+    readonly status: RuntimeNativeAuthStatus;
+    readonly reasonCode?: string;
+    readonly connectionCount?: number;
+  };
+  readonly login?: {
+    readonly executablePath: string;
+    readonly argv: readonly string[];
+    readonly display: string;
+  };
 }
 
 export interface RuntimeDiscoveryResult {

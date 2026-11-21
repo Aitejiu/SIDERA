@@ -39,6 +39,12 @@ interface RuntimeDiscoveryResult {
 - An explicit `POST /api/runtimes` still requires an absolute path and the supported `opencode` adapter. Repeating it re-probes the same path; a same-path upgrade updates the version on the existing runtime id, while a failed probe leaves the old registration intact. Other discovered kinds expose `adapter.status: 'not_implemented'` and must not be submitted as registrations.
 - Discovery does not query login status. Installed/present, adapter availability, login, and execution capability remain independent facts.
 
+## Native account metadata
+
+`GET /api/runtimes/:runtimeId/auth-status?providerId=...` is a bounded, selected-install status read. `providerId` is optional; when present, the response includes an auth state. It accepts no executable, shell command, search path, environment, remote URL, credential id or account value. The Runtime checks only the registered installation, a bounded `opencode models --standalone` catalog, and `opencode auth list --standalone`; it never starts a login or model request.
+
+The response carries `runtimeId`, executable path/version, `checkedAt`, `nativeStore` (`ready`/`missing`/`unreadable`/`unknown`), model refs, optional `auth` (`present`/`absent`/`ambiguous`/`invalid`/`unknown`/`unsupported`, with at most a connection count), and fixed `login` guidance for a missing/invalid account. `present` with a count greater than one means native credentials exist; Workbench must not guess one entry or label it as missing. A missing or unreadable native store is not the same as an absent login, and the status operation never creates another database. The execution path uses the same XDG data-root semantics: with `XDG_DATA_HOME` set it is the root passed to OpenCode, and with HOME only it is `$HOME/.local/share`; the database is `<root>/opencode/opencode.db` on the verified 2.3.2 shape. A non-empty `OPENCODE_DB` override is not supported by this build and is refused as `native_db_override_unsupported` for both status and preparation, including absolute paths, relative paths, and `:memory:`. Status then reports an unknown store/auth state without login guidance and launches no native command; preparation refuses before reading role resources or MCP secrets and before spawning. It never falls back to the default ledger or reads a personal database. A host-injected `nativeDataDirectory` is the XDG data root, takes precedence over ambient `XDG_DATA_HOME`/HOME, and is used as-is; it does not override or reinterpret `OPENCODE_DB`.
+
 ## Gateway operations
 
 | Method | Meaning |
@@ -194,6 +200,7 @@ The product maps the gateway to thin same-origin routes. The server validates re
 | Operation | Route |
 | --- | --- |
 | local discovery | `GET /api/runtime-discovery` |
+| native account status | `GET /api/runtimes/:runtimeId/auth-status?providerId=...` |
 | start | `POST /api/runtimes/:runtimeId/executions` |
 | model metadata inspection | `POST /api/runtimes/:runtimeId/model-inspection` |
 | preparation resources | `GET /api/preparations/:preparationId/resources` |
@@ -207,7 +214,7 @@ The product maps the gateway to thin same-origin routes. The server validates re
 | reconcile | `POST /api/executions/:executionId/reconcile` |
 | move | `POST /api/runtimes/:runtimeId/sessions/:sessionId/move` |
 
-Start accepts `operationId`, `workspaceDirectory`, `input.text`, resolved `settings`, and optional `nativeSessionRef`. Interrupt and approval carry a caller-stable `operationId`. Reconciliation and move are POST bodies as well; a JSON content type is required by the product's local write guard even when the body is `{}`.
+Start accepts `operationId`, `workspaceDirectory`, `input.text`, resolved `settings` (including optional `authSource: 'native_current'`), and optional `nativeSessionRef`. For native-current preparation, the Runtime authorizes the exact resources/model, skips the model SecretReader, uses the native canonical provider in `model` and `agents[agentId].model`, and still reads only the separately scoped MCP secrets. Legacy `credentialIds` preparation retains the provider alias + SecretReader path. Interrupt and approval carry a caller-stable `operationId`. Reconciliation and move are POST bodies as well; a JSON content type is required by the product's local write guard even when the body is `{}`.
 
 The product runtime is loopback-only. Writes require a loopback socket peer, a loopback Host, a same-origin loopback Origin when provided, and JSON content. This is not a multi-user authorization system.
 

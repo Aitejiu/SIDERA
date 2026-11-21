@@ -3,7 +3,7 @@ export interface ModuleMigration {
   readonly statements: readonly string[];
 }
 
-export const RUNTIME_SCHEMA_VERSION = 9;
+export const RUNTIME_SCHEMA_VERSION = 10;
 
 export const runtimeMigrations: readonly ModuleMigration[] = [
   {
@@ -262,6 +262,13 @@ export const runtimeMigrations: readonly ModuleMigration[] = [
     id: '0009-runtime-preparation-resources',
     statements: [
       `ALTER TABLE runtime_preparations ADD COLUMN resource_snapshot_json TEXT;`
+    ]
+  },
+  {
+    id: '0010-runtime-auth-source',
+    statements: [
+      `ALTER TABLE runtime_preparations ADD COLUMN auth_source TEXT;`,
+      `ALTER TABLE runtime_sessions ADD COLUMN auth_source TEXT;`
     ]
   }
 ];

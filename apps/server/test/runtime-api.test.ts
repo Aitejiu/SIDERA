@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import os from 'node:os';
 import path from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
 import { createWorkbenchModules } from '../src/composition.js';
@@ -50,6 +50,46 @@ afterEach(async () => {
 });
 
 describe('W04A runtime installation API', () => {
+  it('exposes bounded native account status through the selected runtime route', async () => {
+    const base = createWorkbenchModules();
+    const inspect = vi.fn(async ({ runtimeId, providerId }) => ({
+      runtimeId,
+      executablePath: '/opt/opencode',
+      executableVersion: 'v2.3.2',
+      checkedAt: '2026-11-21T00:00:00.000Z',
+      models: [{ providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash' }],
+      ...(providerId === undefined
+        ? {}
+        : {
+            auth: {
+              providerId,
+              status: 'present' as const,
+              reasonCode: 'multiple_native_connections',
+              connectionCount: 2
+            }
+          })
+    }));
+    const runtimeId = '11111111-1111-4111-8111-111111111111';
+    const modules = {
+      ...base,
+      runtime: { ...base.runtime, nativeStatus: { inspect } }
+    };
+    const workbench = await createWorkbenchApp({ dataDir: temporaryDirectory(), modules });
+    openApps.push(workbench);
+    const response = await inject(
+      workbench,
+      'GET',
+      `/api/runtimes/${runtimeId}/auth-status?providerId=opencode-go`
+    );
+    expect(response.statusCode).toBe(200);
+    expect(response.json().data.auth).toMatchObject({
+      status: 'present',
+      connectionCount: 2
+    });
+    expect(inspect).toHaveBeenCalledWith({ runtimeId, providerId: 'opencode-go' });
+    expect(JSON.stringify(response.json())).not.toContain('secret');
+  });
+
   it('exposes preparation resource status through a thin authorized GET', async () => {
     const base = createWorkbenchModules();
     const preparationId = '11111111-1111-4111-8111-111111111111';

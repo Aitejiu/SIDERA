@@ -34,6 +34,7 @@ export interface RuntimeProcessRow {
 
 export interface RuntimePreparationRow {
   readonly preparationId: string;
+  readonly authSource?: string;
   readonly runtimeId: string;
   readonly scopeId: string;
   readonly snapshotHash: string;
@@ -48,6 +49,7 @@ export interface RuntimePreparationRow {
 
 export interface RuntimeSessionRow {
   readonly nativeSessionId: string;
+  readonly authSource?: string;
   readonly runtimeId: string;
   readonly scopeId: string;
   readonly snapshotHash: string;
@@ -319,12 +321,13 @@ export class RuntimeStore {
     this.#db
       .prepare(
         `INSERT INTO runtime_preparations
-         (preparation_id, runtime_id, scope_id, snapshot_hash, process_id, agent_id,
+         (preparation_id, auth_source, runtime_id, scope_id, snapshot_hash, process_id, agent_id,
           model_json, workspace_directory, config_path, created_at, resource_snapshot_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         preparation.preparationId,
+        preparation.authSource ?? null,
         preparation.runtimeId,
         preparation.scopeId,
         preparation.snapshotHash,
@@ -348,6 +351,9 @@ export class RuntimeStore {
     const value = record(row);
     return {
       preparationId: string(value.preparation_id),
+      ...(value.auth_source === null || value.auth_source === undefined
+        ? {}
+        : { authSource: string(value.auth_source) }),
       runtimeId: string(value.runtime_id),
       scopeId: string(value.scope_id),
       snapshotHash: string(value.snapshot_hash),
@@ -366,6 +372,9 @@ export class RuntimeStore {
   #preparationRow(value: Readonly<Record<string, unknown>>): RuntimePreparationRow {
     return {
       preparationId: string(value.preparation_id),
+      ...(value.auth_source === null || value.auth_source === undefined
+        ? {}
+        : { authSource: string(value.auth_source) }),
       runtimeId: string(value.runtime_id),
       scopeId: string(value.scope_id),
       snapshotHash: string(value.snapshot_hash),
@@ -385,12 +394,13 @@ export class RuntimeStore {
     this.#db
       .prepare(
         `INSERT INTO runtime_sessions
-         (native_session_id, runtime_id, scope_id, snapshot_hash, preparation_id, directory,
+         (native_session_id, auth_source, runtime_id, scope_id, snapshot_hash, preparation_id, directory,
           model_json, agent_id, title, state, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         session.nativeSessionId,
+        session.authSource ?? null,
         session.runtimeId,
         session.scopeId,
         session.snapshotHash,
@@ -413,6 +423,9 @@ export class RuntimeStore {
     const value = record(row);
     return {
       nativeSessionId: string(value.native_session_id),
+      ...(value.auth_source === null || value.auth_source === undefined
+        ? {}
+        : { authSource: string(value.auth_source) }),
       runtimeId: string(value.runtime_id),
       scopeId: string(value.scope_id),
       snapshotHash: string(value.snapshot_hash),

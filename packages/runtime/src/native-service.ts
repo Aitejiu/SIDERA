@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 import type {
   NativeSessionRef,
+  RuntimeAuthSource,
   RuntimeAuthorizer,
   RuntimeNativeSession,
   RuntimeNativeSessionService,
@@ -46,6 +47,7 @@ import type {
 } from './execution-port.js';
 import type { ManagedProcess, ManagedProcessLease } from './process.js';
 import { OpenCodeProcessManager, type RuntimeProcessSpawner } from './process.js';
+import { defaultNativeDataDirectory, nativeDatabasePath } from './native-status.js';
 import { RuntimeStore, type RuntimeSessionRow } from './store.js';
 import { ModelInspectionService } from './model-inspection.js';
 import {
@@ -154,6 +156,7 @@ class MetadataNotReady extends Error {
 }
 
 interface MetadataExpectation {
+  readonly authSource: RuntimeAuthSource;
   readonly alias: string;
   readonly canonicalProviderId: string;
   readonly modelId: string;
@@ -170,6 +173,11 @@ interface MetadataExpectation {
   }[];
   readonly mcpConfig?: Readonly<Record<string, unknown>>;
   readonly mcpSecretEnv?: Readonly<Record<string, string>>;
+}
+
+function nativeVariantMatches(actual: string | undefined, expected: string | undefined): boolean {
+  if (expected === undefined) return actual === undefined || actual === 'default';
+  return actual === expected;
 }
 
 function mcpConfigMatches(
@@ -213,12 +221,13 @@ interface ResourceObservation {
 
 interface SessionExpectation {
   readonly nativeSessionId: string;
+  readonly authSource?: string;
   readonly runtimeId: string;
   readonly scopeId: string;
   readonly snapshotHash: string;
   readonly preparationId: string;
   readonly directory: string;
-  readonly model: { readonly modelId: string; readonly variant?: string };
+  readonly model: { readonly modelId: string; readonly providerId?: string; readonly variant?: string };
   readonly agentId: string;
   readonly title: string;
 }
@@ -228,6 +237,8 @@ export interface NativeServiceOptions {
   readonly processManager: OpenCodeProcessManager;
   readonly runtimeId: string;
   readonly dataRoot: string;
+  readonly nativeDataDirectory?: string;
+  readonly nativeProviderDefinitions?: Readonly<Record<string, unknown>>;
   readonly secretReader: RuntimeSecretReader;
   readonly resourceReader?: RuntimeResourceReader;
   readonly authorizer: RuntimeAuthorizer;
@@ -245,6 +256,8 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
   readonly #processManager: OpenCodeProcessManager;
   readonly #runtimeId: string;
   readonly #dataRoot: string;
+  readonly #nativeDataDirectory: string | undefined;
+  readonly #nativeProviderDefinitions: Readonly<Record<string, unknown>> | undefined;
   readonly #secretReader: RuntimeSecretReader;
   readonly #resourceReader: RuntimeResourceReader | undefined;
   readonly #authorizer: RuntimeAuthorizer;
@@ -265,6 +278,8 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     this.#processManager = options.processManager;
     this.#runtimeId = options.runtimeId;
     this.#dataRoot = options.dataRoot;
+    this.#nativeDataDirectory = options.nativeDataDirectory;
+    this.#nativeProviderDefinitions = options.nativeProviderDefinitions;
     this.#secretReader = options.secretReader;
     this.#resourceReader = options.resourceReader;
     this.#authorizer = options.authorizer;
@@ -427,22 +442,58 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         'missing_model'
       );
     }
+    const authSource: RuntimeAuthSource =
+      request.settings.authSource === 'native_current'
+        ? 'native_current'
+        : 'workbench_credential';
+    const nativeAuth = authSource === 'native_current';
     const credentialIds = request.settings.credentialIds ?? [];
-    if (credentialIds.length === 0) {
+    if (nativeAuth) {
+      if (credentialIds.length > 0) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'Native-current preparation cannot be combined with a Workbench model credential.',
+          'auth_source_conflict'
+        );
+      }
+    } else {
+      if (credentialIds.length === 0) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'A model credential binding is required for this provider.',
+          'credential_required'
+        );
+      }
+      if (credentialIds.length > 1) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'A W04A provider accepts exactly one credential binding.',
+          'credential_ambiguous'
+        );
+      }
+      assertUuid(credentialIds[0]!, 'credentialId');
+    }
+    const selectedNativeDataRoot = nativeAuth
+      ? this.#nativeDataDirectory ?? defaultNativeDataDirectory()
+      : undefined;
+    const selectedNativeDatabase =
+      selectedNativeDataRoot === undefined
+        ? undefined
+        : nativeDatabasePath(selectedNativeDataRoot);
+    if (nativeAuth && selectedNativeDatabase === undefined) {
       throw new RuntimeModuleError(
         'runtime_unavailable',
-        'A model credential binding is required for this provider.',
-        'credential_required'
+        'OPENCODE_DB overrides are not supported for native-current execution; refusing to use a different account store.',
+        'native_db_override_unsupported'
       );
     }
-    if (credentialIds.length > 1) {
+    if (nativeAuth && !existsSync(selectedNativeDatabase!)) {
       throw new RuntimeModuleError(
         'runtime_unavailable',
-        'A W04A provider accepts exactly one credential binding.',
-        'credential_ambiguous'
+        'The native account store selected for this runtime is unavailable; refusing to use a different database.',
+        'native_account_unavailable'
       );
     }
-    assertUuid(credentialIds[0]!, 'credentialId');
 
     let selection: {
       readonly skills: readonly ValidatedSkillResource[];
@@ -474,20 +525,22 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       }
     }
 
-    let secret: RuntimeSecretReadResult;
-    try {
-      secret = await this.#secretReader.read(
-        { actor: 'local-owner', purpose: 'model-provider', scopeId: request.scopeId },
-        credentialIds[0]!
-      );
-    } catch {
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        'The selected model credential could not be read.',
-        'model_credential_unavailable'
-      );
+    let secret: RuntimeSecretReadResult | undefined;
+    if (!nativeAuth) {
+      try {
+        secret = await this.#secretReader.read(
+          { actor: 'local-owner', purpose: 'model-provider', scopeId: request.scopeId },
+          credentialIds[0]!
+        );
+      } catch {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The selected model credential could not be read.',
+          'model_credential_unavailable'
+        );
+      }
+      this.#assertOpen();
     }
-    this.#assertOpen();
     let mcpSecrets: McpSecretRead = {
       byResource: new Map(),
       facts: [],
@@ -545,19 +598,26 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       runtimeVersion: runtime.version,
       scopeId: request.scopeId,
       settings: request.settings,
-      credential: { credentialId: secret.credentialId, version: secret.version },
+      authSource,
+      ...(selectedNativeDatabase === undefined ? {} : { nativeDatabase: selectedNativeDatabase }),
+      ...(secret === undefined
+        ? {}
+        : { credential: { credentialId: secret.credentialId, version: secret.version } }),
       variant: finalVariant ?? null,
       agentId: agentIdFor(request.scopeId),
       ...(resourceHash === undefined ? {} : { resourceDelivery: resourceHash })
     });
     const alias = providerAliasFor(snapshotHash);
+    const providerAccessId = nativeAuth ? model.providerId : alias;
     const agentId = agentIdFor(request.scopeId);
     const system = request.settings.instructions.join('\n');
     const root = path.join(this.#dataRoot, 'runtime', this.#runtimeId);
     const configDir = path.join(root, 'scopes', request.scopeId, snapshotHash, 'config');
     const stateDir = path.join(root, 'scopes', request.scopeId, snapshotHash, 'state');
     const cacheDir = path.join(root, 'scopes', request.scopeId, snapshotHash, 'cache');
-    const dataDir = path.join(root, 'native-data');
+    const dataDir = nativeAuth
+      ? selectedNativeDataRoot!
+      : path.join(root, 'native-data');
     for (const dir of [configDir, stateDir, cacheDir, dataDir]) {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
     }
@@ -588,7 +648,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     mkdirSync(path.dirname(configPath), { recursive: true, mode: 0o700 });
     const policies = [
       { action: 'provider.use', resource: '*', effect: 'deny' },
-      { action: 'provider.use', resource: alias, effect: 'allow' },
+      { action: 'provider.use', resource: providerAccessId, effect: 'allow' },
       { action: 'skill.use', resource: '*', effect: 'deny' },
       ...(delivery?.allowSkills ?? []).map((name) => ({
         action: 'skill.use',
@@ -604,15 +664,22 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     ];
     const config = {
       $schema: 'https://opencode.ai/config.json',
-      providers: {
-        [alias]: {
-          canonical: model.providerId,
-          env: [SECRET_ENV_NAME],
-          models: { [model.modelId]: {} }
-        }
-      },
+      ...(nativeAuth && this.#nativeProviderDefinitions !== undefined
+        ? { provider: this.#nativeProviderDefinitions }
+        : {}),
+      ...(nativeAuth
+        ? {}
+        : {
+            providers: {
+              [alias]: {
+                canonical: model.providerId,
+                env: [SECRET_ENV_NAME],
+                models: { [model.modelId]: {} }
+              }
+            }
+          }),
       model: {
-        providerID: alias,
+        providerID: providerAccessId,
         model: model.modelId,
         ...(finalVariant === undefined ? {} : { variant: finalVariant })
       },
@@ -621,8 +688,11 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         [agentId]: {
           mode: 'primary',
           system,
+          ...(nativeAuth
+            ? { permissions: [{ action: 'execute', resource: '*', effect: 'deny' }] }
+            : {}),
           model: {
-            providerID: alias,
+            providerID: providerAccessId,
             model: model.modelId,
             ...(finalVariant === undefined ? {} : { variant: finalVariant })
           }
@@ -656,7 +726,11 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       dataDir,
       stateDir,
       cacheDir,
-      secretEnv: { [SECRET_ENV_NAME]: secret.value, ...(delivery?.sourceEnv ?? {}) }
+      ...(!nativeAuth && secret !== undefined
+        ? { secretEnv: { [SECRET_ENV_NAME]: secret.value, ...(delivery?.sourceEnv ?? {}) } }
+        : delivery?.sourceEnv === undefined
+          ? {}
+          : { secretEnv: delivery.sourceEnv })
     });
     if (this.#closing) {
       await this.#releaseFailedLease(lease);
@@ -668,7 +742,8 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     };
     try {
       resourceObservation = await this.#verifyMetadata(lease.process, {
-        alias,
+        authSource,
+        alias: providerAccessId,
         canonicalProviderId: model.providerId,
         modelId: model.modelId,
         variant: finalVariant,
@@ -760,16 +835,22 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
           schema: 'workbench.runtime-preparation-resources-v1',
           deliveryVersion: RESOURCE_DELIVERY_VERSION,
           workspaceDirectory,
-          modelCredential: {
-            credentialId: secret.credentialId,
-            version: secret.version
-          },
+          authSource,
+          ...(secret === undefined
+            ? {}
+            : {
+                modelCredential: {
+                  credentialId: secret.credentialId,
+                  version: secret.version
+                }
+              }),
           mcpCredentials: mcpSecrets.facts,
           resources: delivery.snapshotResources
         }
       : undefined;
     const preparation: RuntimePreparation = {
       preparationId,
+      authSource,
       runtimeId: this.#runtimeId,
       scopeId: request.scopeId,
       snapshotHash,
@@ -782,6 +863,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     try {
       this.#store.addPreparation({
         preparationId,
+        authSource,
         runtimeId: this.#runtimeId,
         scopeId: request.scopeId,
         snapshotHash,
@@ -881,11 +963,14 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         );
       }
     }
-    const unexpectedModels = models.filter(
-      (candidate) =>
-        candidate.enabled === true &&
-        !(candidate.providerID === expected.alias && candidate.id === expected.modelId)
-    );
+    const unexpectedModels =
+      expected.authSource === 'native_current'
+        ? []
+        : models.filter(
+            (candidate) =>
+              candidate.enabled === true &&
+              !(candidate.providerID === expected.alias && candidate.id === expected.modelId)
+          );
     if (unexpectedModels.length > 0) {
       throw new RuntimeModuleError(
         'runtime_unavailable',
@@ -929,11 +1014,13 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     );
     this.#verifyConfig(config, expected);
 
-    const integration = await this.#metadataRequest(
-      () => client.getIntegration(expected.alias, directory),
-      'preparation_integration_unavailable'
-    );
-    this.#verifyIntegration(integration, expected);
+    if (expected.authSource !== 'native_current') {
+      const integration = await this.#metadataRequest(
+        () => client.getIntegration(expected.alias, directory),
+        'preparation_integration_unavailable'
+      );
+      this.#verifyIntegration(integration, expected);
+    }
 
     if (expected.skillNames.length > 0 || expected.mcp.length > 0) {
       return await this.#verifyResources(client, expected);
@@ -1157,36 +1244,38 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         'preparation_config_agent_mismatch'
       );
     }
-    if (provider === undefined) throw new MetadataNotReady('preparation_config_provider_missing');
-    if (provider.canonical !== expected.canonicalProviderId) {
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        'The owned provider canonical id does not match the selected provider.',
-        'preparation_config_provider_mismatch'
-      );
-    }
-    if (!Array.isArray(provider.env) || !provider.env.includes(SECRET_ENV_NAME)) {
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        'The owned provider does not deliver the dedicated model key variable.',
-        'preparation_config_env_mismatch'
-      );
-    }
-    const providerModels = provider.models;
-    const providerModel = isRecord(providerModels) ? providerModels[expected.modelId] : undefined;
-    if (!isRecord(providerModel)) {
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        'The owned provider does not expose the selected model.',
-        'preparation_config_model_mismatch'
-      );
-    }
-    if (providerModel.disabled === true) {
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        'The owned provider model is disabled in the effective configuration.',
-        'preparation_config_model_unavailable'
-      );
+    if (expected.authSource !== 'native_current') {
+      if (provider === undefined) throw new MetadataNotReady('preparation_config_provider_missing');
+      if (provider.canonical !== expected.canonicalProviderId) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The owned provider canonical id does not match the selected provider.',
+          'preparation_config_provider_mismatch'
+        );
+      }
+      if (!Array.isArray(provider.env) || !provider.env.includes(SECRET_ENV_NAME)) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The owned provider does not deliver the dedicated model key variable.',
+          'preparation_config_env_mismatch'
+        );
+      }
+      const providerModels = provider.models;
+      const providerModel = isRecord(providerModels) ? providerModels[expected.modelId] : undefined;
+      if (!isRecord(providerModel)) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The owned provider does not expose the selected model.',
+          'preparation_config_model_mismatch'
+        );
+      }
+      if (providerModel.disabled === true) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The owned provider model is disabled in the effective configuration.',
+          'preparation_config_model_unavailable'
+        );
+      }
     }
 
     if (policies === undefined) throw new MetadataNotReady('preparation_config_policy_missing');
@@ -1635,6 +1724,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     const model = preparation.model;
     const row: RuntimeSessionRow = {
       nativeSessionId,
+      authSource: preparation.authSource,
       runtimeId: this.#runtimeId,
       scopeId: preparation.scopeId,
       snapshotHash: preparation.snapshotHash,
@@ -1656,7 +1746,10 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         title,
         directory: preparation.workspaceDirectory,
         model: {
-          providerID: providerAliasFor(preparation.snapshotHash),
+          providerID:
+            preparation.authSource === 'native_current'
+              ? model.providerId
+              : providerAliasFor(preparation.snapshotHash),
           id: model.modelId,
           ...(model.variant === undefined ? {} : { variant: model.variant })
         },
@@ -2801,9 +2894,12 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       native.id === row.nativeSessionId &&
       native.title === row.title &&
       native.agent === row.agentId &&
-      native.model?.providerID === providerAliasFor(row.snapshotHash) &&
+      native.model?.providerID ===
+        (row.authSource === 'native_current'
+          ? row.model.providerId
+          : providerAliasFor(row.snapshotHash)) &&
       native.model?.id === row.model.modelId &&
-      native.model?.variant === row.model.variant &&
+      nativeVariantMatches(native.model?.variant, row.model.variant) &&
       native.metadata?.owner === 'workbench' &&
       native.metadata?.scopeId === row.scopeId &&
       native.metadata?.snapshotHash === row.snapshotHash &&
@@ -2831,6 +2927,8 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     }
     return {
       nativeSessionId: row.nativeSessionId,
+      authSource:
+        row.authSource === 'native_current' ? 'native_current' : 'workbench_credential',
       runtimeId: row.runtimeId,
       scopeId: row.scopeId,
       snapshotHash: row.snapshotHash,
@@ -2862,6 +2960,8 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
 export interface NativeDispatcherOptions {
   readonly store: RuntimeStore;
   readonly dataRoot: string;
+  readonly nativeDataDirectory?: string;
+  readonly nativeProviderDefinitions?: Readonly<Record<string, unknown>>;
   readonly secretReader: RuntimeSecretReader;
   readonly resourceReader?: RuntimeResourceReader;
   readonly authorizer: RuntimeAuthorizer;
@@ -2958,6 +3058,12 @@ export class RuntimeNativeSessionDispatcher
       processManager,
       runtimeId,
       dataRoot: this.#options.dataRoot,
+      ...(this.#options.nativeDataDirectory === undefined
+        ? {}
+        : { nativeDataDirectory: this.#options.nativeDataDirectory }),
+      ...(this.#options.nativeProviderDefinitions === undefined
+        ? {}
+        : { nativeProviderDefinitions: this.#options.nativeProviderDefinitions }),
       secretReader: this.#options.secretReader,
       ...(this.#options.resourceReader === undefined
         ? {}

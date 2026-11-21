@@ -10,12 +10,15 @@ import {
 
 import type {
   ChatSummary,
+  CredentialSummary,
   ResolvedExecutionAssignment,
   RoleSummary,
-  RuntimeConfigSummary
+  RuntimeConfigSummary,
+  RuntimeDiscoveryResult,
+  RuntimeInstallation
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
-import { Dialog } from '../../shared/ui/Dialog.js';
+import { NewAgentDialog } from './NewAgentDialog.js';
 import { RowMenu } from '../config/RowMenu.js';
 import { missingLabel, modelLabel } from '../config/format.js';
 import {
@@ -33,11 +36,21 @@ interface RolesPageProps {
   readonly chats: readonly ChatSummary[];
   readonly chatsLoading?: boolean;
   readonly chatsError?: string | null;
+  readonly runtimes: readonly RuntimeInstallation[];
+  readonly discovery: RuntimeDiscoveryResult | null;
+  readonly discoveryLoading: boolean;
+  readonly discoveryError: string | null;
+  readonly credentials: readonly CredentialSummary[];
   readonly loading: boolean;
   readonly error: string | null;
   readonly onRetry: () => void;
   readonly onOpenRole: (roleId: string) => void;
   readonly onRolesChanged: () => void;
+  readonly onRefreshDiscovery: () => void;
+  readonly onRuntimeRegistered: (runtime: RuntimeInstallation) => void;
+  readonly onOpenConnections: () => void;
+  readonly onOpenRuntimes: () => void;
+  readonly onOpenRuntimeConfigs: () => void;
 }
 
 type Resolution = { readonly value?: ResolvedExecutionAssignment; readonly error?: string };
@@ -54,11 +67,21 @@ export function RolesPage({
   chats,
   chatsLoading = false,
   chatsError = null,
+  runtimes,
+  discovery,
+  discoveryLoading,
+  discoveryError,
+  credentials,
   loading,
   error,
   onRetry,
   onOpenRole,
-  onRolesChanged
+  onRolesChanged,
+  onRefreshDiscovery,
+  onRuntimeRegistered,
+  onOpenConnections,
+  onOpenRuntimes,
+  onOpenRuntimeConfigs
 }: RolesPageProps) {
   const [search, setSearch] = useState('');
   const [scope, setScope] = useState<'current' | 'archived'>('current');
@@ -377,81 +400,25 @@ export function RolesPage({
       </p>
 
       {createOpen ? (
-        <CreateRoleDialog
+        <NewAgentDialog
+          runtimes={runtimes}
+          discovery={discovery}
+          discoveryLoading={discoveryLoading}
+          discoveryError={discoveryError}
+          credentials={credentials}
           onClose={() => setCreateOpen(false)}
           onCreated={(role) => {
             setCreateOpen(false);
             onRolesChanged();
             onOpenRole(role.roleId);
           }}
+          onRefreshDiscovery={onRefreshDiscovery}
+          onRuntimeRegistered={onRuntimeRegistered}
+          onOpenConnections={onOpenConnections}
+          onOpenRuntimes={onOpenRuntimes}
+          onOpenRuntimeConfigs={onOpenRuntimeConfigs}
         />
       ) : null}
     </section>
-  );
-}
-
-function CreateRoleDialog({
-  onClose,
-  onCreated
-}: {
-  readonly onClose: () => void;
-  readonly onCreated: (role: RoleSummary) => void;
-}) {
-  const [name, setName] = useState('');
-  const [description, setDescription] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const submit = async () => {
-    if (busy) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const role = await chatApi.createRole({
-        name: name.trim(),
-        description: description.trim()
-      });
-      onCreated(role);
-    } catch (createError) {
-      setError(createError instanceof Error ? createError.message : String(createError));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Dialog
-      title="新建角色"
-      description="先建立角色身份。保存后再补运行配置、模型和指令；这一步不会启动 Native 或模型。"
-      onClose={onClose}
-      busy={busy}
-      footer={
-        <>
-          <button type="button" className="quiet-button" onClick={onClose} disabled={busy}>
-            取消
-          </button>
-          <button type="button" className="primary-button" onClick={() => void submit()} disabled={busy || name.trim() === ''}>
-            {busy ? '正在创建…' : '创建角色'}
-          </button>
-        </>
-      }
-    >
-      <div className="config-form">
-        <label className="field">
-          <span>角色名称</span>
-          <input value={name} onChange={(event) => setName(event.target.value)} maxLength={200} autoFocus />
-        </label>
-        <label className="field">
-          <span>说明（可选）</span>
-          <textarea
-            value={description}
-            onChange={(event) => setDescription(event.target.value)}
-            rows={3}
-            maxLength={4000}
-          />
-        </label>
-        {error ? <p className="form-error" role="alert">{error}</p> : null}
-      </div>
-    </Dialog>
   );
 }

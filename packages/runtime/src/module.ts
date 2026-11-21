@@ -17,6 +17,7 @@ import {
   type RuntimeInstallation,
   type RuntimeInstallationRegistry,
   type RuntimeNativeSession,
+  type RuntimeNativeStatusService,
   type RuntimeModelInspectionService,
   type RuntimeNativeSessionService,
   type RuntimePreparation,
@@ -31,6 +32,7 @@ import {
 } from './contracts.js';
 import { RuntimeModuleError, type RuntimeModuleErrorCode } from './errors.js';
 import { LocalRuntimeDiscovery } from './discovery.js';
+import { OpenCodeNativeStatusService } from './native-status.js';
 import { OpenCodeInstallationRegistry } from './installations.js';
 import { runtimeMigrations, type ModuleMigration } from './migrations.js';
 import { RuntimeNativeSessionDispatcher } from './native-service.js';
@@ -81,6 +83,7 @@ export interface RuntimeModule {
   readonly discovery: RuntimeDiscoveryService;
   readonly executions: RuntimeExecutionGateway;
   readonly nativeSessions: RuntimeNativeSessionService;
+  readonly nativeStatus: RuntimeNativeStatusService;
   readonly models: RuntimeModelInspectionService;
   readonly migrations: readonly ModuleMigration[];
   readonly availability: {
@@ -89,6 +92,7 @@ export interface RuntimeModule {
     readonly discovery: 'available';
     readonly execution: 'available' | 'not_implemented';
     readonly nativeSessions: 'available' | 'not_implemented';
+    readonly nativeStatus: 'available' | 'not_implemented';
     readonly models: 'available' | 'not_implemented';
   };
   /**
@@ -104,6 +108,8 @@ export interface RuntimeModuleOptions {
   readonly discovery?: RuntimeDiscoveryService;
   readonly database?: RuntimeDatabase;
   readonly dataRoot?: string;
+  readonly nativeDataDirectory?: string;
+  readonly nativeProviderDefinitions?: Readonly<Record<string, unknown>>;
   readonly secretReader?: RuntimeSecretReader;
   readonly resourceReader?: RuntimeResourceReader;
   readonly authorizer?: RuntimeAuthorizer;
@@ -316,6 +322,12 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
     nativeSessions = new RuntimeNativeSessionDispatcher({
       store,
       dataRoot: options.dataRoot,
+      ...(options.nativeDataDirectory === undefined
+        ? {}
+        : { nativeDataDirectory: options.nativeDataDirectory }),
+      ...(options.nativeProviderDefinitions === undefined
+        ? {}
+        : { nativeProviderDefinitions: options.nativeProviderDefinitions }),
       secretReader: options.secretReader,
       ...(options.resourceReader === undefined
         ? {}
@@ -363,6 +375,30 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
           }
         };
 
+  const nativeStatus: RuntimeNativeStatusService =
+    store && options.dataRoot && options.authorizer
+      ? new OpenCodeNativeStatusService({
+          store,
+          dataRoot: options.dataRoot,
+          authorizer: options.authorizer,
+          ...(options.nativeDataDirectory === undefined
+            ? {}
+            : { nativeDataDirectory: options.nativeDataDirectory }),
+          ...(options.nativeProviderDefinitions === undefined
+            ? {}
+            : { providerDefinitions: options.nativeProviderDefinitions }),
+          ...(options.clock === undefined ? {} : { now: options.clock })
+        })
+      : {
+          async inspect() {
+            throw new RuntimeModuleError(
+              'runtime_unavailable',
+              'Native account metadata is not configured.',
+              'not_implemented'
+            );
+          }
+        };
+
   let executions: RuntimeExecutionGateway = new UnavailableExecutionGateway();
   let executionService: RuntimeExecutionService | undefined;
   const portProvider =
@@ -398,6 +434,7 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
     discovery,
     executions,
     nativeSessions,
+    nativeStatus,
     models,
     migrations: runtimeMigrations,
     availability: Object.freeze({
@@ -412,6 +449,10 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
         nativeSessions instanceof UnavailableNativeSessionService
           ? ('not_implemented' as const)
           : ('available' as const),
+      nativeStatus:
+        store && options.dataRoot && options.authorizer
+          ? ('available' as const)
+          : ('not_implemented' as const),
       models:
         nativeSessions instanceof RuntimeNativeSessionDispatcher
           ? ('available' as const)

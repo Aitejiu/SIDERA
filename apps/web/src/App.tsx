@@ -309,7 +309,7 @@ export function App() {
   }, [refreshChats, refreshConfigs, refreshCredentials, refreshResources, refreshRoles, refreshRuntimes]);
 
   useEffect(() => {
-    if (route.kind !== 'runtimes' || runtimeDiscoveryLoaded.current) return;
+    if ((route.kind !== 'runtimes' && route.kind !== 'roles') || runtimeDiscoveryLoaded.current) return;
     runtimeDiscoveryLoaded.current = true;
     void refreshRuntimeDiscovery();
   }, [refreshRuntimeDiscovery, route.kind]);
@@ -602,7 +602,8 @@ export function App() {
   const handleRolesChanged = useCallback(() => {
     void refreshRoles();
     void refreshChats();
-  }, [refreshChats, refreshRoles]);
+    void refreshConfigs();
+  }, [refreshChats, refreshConfigs, refreshRoles]);
 
   const handleRoleChanged = useCallback(
     (role: RoleSummary) => {
@@ -736,11 +737,30 @@ export function App() {
             chats={chats}
             chatsLoading={loadingChats}
             chatsError={chatError}
+            runtimes={runtimes}
+            discovery={runtimeDiscovery}
+            discoveryLoading={loadingRuntimeDiscovery}
+            discoveryError={runtimeDiscoveryError}
+            credentials={credentials}
             loading={loadingRoles}
             error={roleError}
             onRetry={() => void refreshRoles()}
             onOpenRole={(roleId) => openObject('role', roleId)}
             onRolesChanged={handleRolesChanged}
+            onRefreshDiscovery={() => void refreshRuntimeDiscovery()}
+            onRuntimeRegistered={(runtime) => {
+              setRuntimes((current) =>
+                current.some((item) => item.runtimeId === runtime.runtimeId)
+                  ? current.map((item) =>
+                      item.runtimeId === runtime.runtimeId ? runtime : item
+                    )
+                  : [runtime, ...current]
+              );
+              void refreshRuntimeDiscovery();
+            }}
+            onOpenConnections={handleOpenConnections}
+            onOpenRuntimes={handleOpenRuntimes}
+            onOpenRuntimeConfigs={handleOpenRuntimeConfigs}
           />
         );
       case 'role': {

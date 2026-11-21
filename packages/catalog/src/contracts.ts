@@ -3,6 +3,7 @@ import type {
   McpDefinitionRead,
   ModelSelection,
   ResolvedExecutionSettings,
+  RuntimeAuthSource,
   RuntimeDescriptor,
   SkillPackageInput,
   SkillPackageManifest,
@@ -101,6 +102,8 @@ export interface RuntimeConfigSummary {
   readonly archived: boolean;
   readonly model?: ModelSelection;
   readonly thinking?: ThinkingSelection;
+  /** Omitted keeps legacy credentialIds semantics. */
+  readonly authSource?: RuntimeAuthSource;
   readonly credentialIds: readonly Uuid[];
   readonly nativeDefaults?: RuntimeDefaults;
   readonly missing: readonly string[];
@@ -113,6 +116,8 @@ export interface RuntimeConfigDraft {
   readonly runtimeId?: Uuid | null;
   readonly model?: ModelSelection | null;
   readonly thinking?: ThinkingSelection | null;
+  /** Explicit native-current vs Workbench credential choice; null clears to legacy. */
+  readonly authSource?: RuntimeAuthSource | null;
   readonly credentialIds?: readonly Uuid[];
   readonly nativeDefaults?: RuntimeDefaults | null;
 }

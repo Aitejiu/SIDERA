@@ -47,6 +47,8 @@ export interface CreateWorkbenchAppOptions {
   readonly runtimeAdapters?: readonly RuntimeAdapter[];
   readonly runtimeExecutionGateway?: RuntimeExecutionGateway;
   readonly runtimeProbeVersion?: (executablePath: string) => Promise<string>;
+  readonly runtimeNativeDataDirectory?: string;
+  readonly runtimeNativeProviderDefinitions?: Readonly<Record<string, unknown>>;
   readonly catalogService?: CatalogService;
   readonly catalogSecretStore?: SecretStore;
   readonly catalogAuthorizer?: SecretAuthorizer;
@@ -254,6 +256,12 @@ export async function createWorkbenchApp(
         ...(options.runtimeProbeVersion === undefined
           ? {}
           : { runtimeProbeVersion: options.runtimeProbeVersion }),
+        ...(options.runtimeNativeDataDirectory === undefined
+          ? {}
+          : { runtimeNativeDataDirectory: options.runtimeNativeDataDirectory }),
+        ...(options.runtimeNativeProviderDefinitions === undefined
+          ? {}
+          : { runtimeNativeProviderDefinitions: options.runtimeNativeProviderDefinitions }),
         ...(options.catalogService === undefined
           ? { catalogDatabase: openedDatabase.db as unknown as CatalogDatabase }
           : { catalogService: options.catalogService }),

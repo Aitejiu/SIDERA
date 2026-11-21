@@ -92,6 +92,7 @@ const RUNTIME_CONFIG_DRAFT_KEYS = [
   'runtimeId',
   'model',
   'thinking',
+  'authSource',
   'credentialIds',
   'nativeDefaults'
 ] as const;
@@ -618,6 +619,19 @@ export class SqliteCatalogService implements CatalogService {
         : readThinking(record.thinking, 'thinking')
       : current?.thinking;
 
+    let authSource = current?.authSource;
+    if (has(record, 'authSource')) {
+      if (record.authSource === null) {
+        authSource = undefined;
+      } else if (record.authSource === 'native_current' || record.authSource === 'workbench_credential') {
+        authSource = record.authSource;
+      } else {
+        invalid("'authSource' must be native_current, workbench_credential or null.", {
+          field: 'authSource'
+        });
+      }
+    }
+
     let credentialIds = current?.credentialIds ?? [];
     if (has(record, 'credentialIds')) {
       credentialIds = readUuidList(record.credentialIds, 'credentialIds');
@@ -632,6 +646,17 @@ export class SqliteCatalogService implements CatalogService {
         }
       }
     }
+    if (authSource === 'native_current') {
+      if (credentialIds.length > 0) {
+        throw new CatalogModuleError(
+          'invalid_request',
+          'native_current cannot be combined with model credentialIds.',
+          'auth_source_conflict',
+          { authSource, credentialIds }
+        );
+      }
+      credentialIds = [];
+    }
 
     const nativeDefaults = has(record, 'nativeDefaults')
       ? record.nativeDefaults === null
@@ -645,6 +670,7 @@ export class SqliteCatalogService implements CatalogService {
       ...(runtimeId === undefined ? {} : { runtimeId }),
       ...(model === undefined ? {} : { model }),
       ...(thinking === undefined ? {} : { thinking }),
+      ...(authSource === undefined ? {} : { authSource }),
       credentialIds,
       ...(nativeDefaults === undefined ? {} : { nativeDefaults })
     };
@@ -659,7 +685,9 @@ export class SqliteCatalogService implements CatalogService {
       missing.push(...this.#runtimeRegistrationMissing(config.runtimeId));
     }
     if ((config.model ?? config.nativeDefaults?.model) === undefined) missing.push('model');
-    missing.push(...this.#credentialReadinessMissing(config.credentialIds));
+    if (config.authSource !== 'native_current') {
+      missing.push(...this.#credentialReadinessMissing(config.credentialIds));
+    }
     return {
       runtimeConfigId: config.runtimeConfigId,
       name: config.name,
@@ -671,6 +699,7 @@ export class SqliteCatalogService implements CatalogService {
       archived: config.archived,
       ...(config.model === undefined ? {} : { model: config.model }),
       ...(config.thinking === undefined ? {} : { thinking: config.thinking }),
+      ...(config.authSource === undefined ? {} : { authSource: config.authSource }),
       credentialIds: config.credentialIds,
       ...(config.nativeDefaults === undefined ? {} : { nativeDefaults: config.nativeDefaults }),
       missing: unique(missing),
@@ -1230,7 +1259,11 @@ export class SqliteCatalogService implements CatalogService {
       instructions: role.instructions.trim() === '' ? [] : [role.instructions],
       skills: effective.skills,
       mcp: effective.mcp,
-      ...(effective.runtimeConfig === undefined
+      ...(effective.runtimeConfig?.authSource === undefined
+        ? {}
+        : { authSource: effective.runtimeConfig.authSource }),
+      ...(effective.runtimeConfig === undefined ||
+      effective.runtimeConfig.authSource === 'native_current'
         ? {}
         : { credentialIds: effective.runtimeConfig.credentialIds })
     };

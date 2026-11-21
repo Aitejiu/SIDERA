@@ -505,3 +505,55 @@ describe('catalog credentials', () => {
     db.close();
   });
 });
+
+describe('runtime config auth source', () => {
+  it('stores native-current explicitly, rejects a fake credential mix, and resolves without a credential read', async () => {
+    const db = createDatabase();
+    const secrets = new FakeSecretStore();
+    const service = makeService(db, secrets);
+
+    const nativeConfig = await service.createRuntimeConfig({
+      name: 'Native current',
+      runtimeId: RUNTIME_ID,
+      model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash', variant: 'max' },
+      authSource: 'native_current'
+    });
+    expect(nativeConfig).toMatchObject({
+      authSource: 'native_current',
+      credentialIds: [],
+      runnable: true,
+      revision: 1
+    });
+
+    const credential = await service.createCredential({
+      alias: 'Legacy key',
+      source: 'macos_keychain',
+      secret: 'synthetic-legacy'
+    });
+    await expect(
+      service.createRuntimeConfig({
+        name: 'Conflicting',
+        runtimeId: RUNTIME_ID,
+        model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash' },
+        authSource: 'native_current',
+        credentialIds: [credential.credentialId]
+      })
+    ).rejects.toMatchObject({ reasonCode: 'auth_source_conflict' });
+
+    const role = await service.createRole({
+      name: 'Native role',
+      instructions: 'Use the selected native account.',
+      runtimeConfigId: nativeConfig.runtimeConfigId
+    });
+    const resolved = await service.resolveExecution({
+      roleRef: { roleId: role.roleId, revision: role.revision }
+    });
+    expect(resolved.settings).toMatchObject({
+      authSource: 'native_current',
+      model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash', variant: 'max' }
+    });
+    expect(resolved.settings.credentialIds).toBeUndefined();
+    expect(resolved.runnable).toBe(true);
+    expect(secrets.readCount).toBe(0);
+  });
+});

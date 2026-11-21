@@ -79,8 +79,12 @@ export interface McpPin {
  * Settings resolved once by the catalog immediately before an execution starts.
  * A running execution keeps this snapshot even when role/revision changes.
  */
+export type RuntimeAuthSource = 'native_current' | 'workbench_credential';
+
 export interface ResolvedExecutionSettings {
   readonly roleRevision: number;
+  /** New explicit discriminator; omitted keeps legacy credentialIds semantics. */
+  readonly authSource?: RuntimeAuthSource;
   readonly runtimeConfigRevision?: number;
   /** Stable opaque configuration scope; W04 uses it to keep role resources apart. */
   readonly scopeId?: Uuid;
@@ -134,6 +138,7 @@ export interface ExecutionSnapshot {
   readonly state: ExecutionState;
   /** The model explicitly requested for this execution. */
   readonly requestedModel: ModelSelection;
+  readonly authSource?: RuntimeAuthSource;
   /** Filled only from a real assistant/model observation; never copied from the request. */
   readonly reportedModel?: ModelSelection;
   readonly nativeSessionRef?: NativeSessionRef;
@@ -245,6 +250,59 @@ export interface RuntimeDiscoveryResult {
 
 export interface RuntimeDiscoveryService {
   discover(): Promise<RuntimeDiscoveryResult>;
+}
+
+export type RuntimeNativeAuthStatus =
+  | 'present'
+  | 'absent'
+  | 'ambiguous'
+  | 'invalid'
+  | 'unknown'
+  | 'unsupported';
+
+export interface RuntimeNativeAuthState {
+  readonly providerId: string;
+  readonly status: RuntimeNativeAuthStatus;
+  readonly reasonCode?: string;
+  /** Count only; no credential ids, values, labels or full DTOs. */
+  readonly connectionCount?: number;
+}
+
+export interface RuntimeNativeModel {
+  readonly providerId: string;
+  readonly modelId: string;
+}
+
+export interface RuntimeLoginGuidance {
+  readonly executablePath: string;
+  readonly argv: readonly string[];
+  /** Fixed, shell-quoted guidance for display; never executed by this call. */
+  readonly display: string;
+}
+
+export interface RuntimeNativeStoreState {
+  readonly status: 'ready' | 'missing' | 'unreadable' | 'unknown';
+  readonly reasonCode?: string;
+}
+
+export interface RuntimeNativeStatus {
+  readonly runtimeId: Uuid;
+  readonly executablePath: string;
+  readonly executableVersion: string;
+  readonly checkedAt: IsoDateTime;
+  readonly nativeStore?: RuntimeNativeStoreState;
+  readonly models: readonly RuntimeNativeModel[];
+  readonly auth?: RuntimeNativeAuthState;
+  readonly login?: RuntimeLoginGuidance;
+}
+
+export interface RuntimeNativeStatusRequest {
+  readonly runtimeId: Uuid;
+  readonly providerId?: string;
+}
+
+export interface RuntimeNativeStatusService {
+  inspect(request: RuntimeNativeStatusRequest): Promise<RuntimeNativeStatus>;
 }
 
 export interface RuntimeModelInspectionRequest {
@@ -372,6 +430,7 @@ export type RuntimeAuthorizedAction =
   | 'session.permissions.get'
   | 'session.permissions.update'
   | 'model.inspect'
+  | 'native.status'
   | 'preparation.resources.get';
 
 export interface RuntimeAuthorizeContext {
@@ -466,6 +525,7 @@ export interface RuntimePreparationRequest {
 
 export interface RuntimePreparation {
   readonly preparationId: Uuid;
+  readonly authSource: RuntimeAuthSource;
   readonly runtimeId: Uuid;
   readonly scopeId: Uuid;
   readonly snapshotHash: string;
@@ -511,7 +571,8 @@ export interface RuntimePreparationResourceSnapshot {
   readonly schema: 'workbench.runtime-preparation-resources-v1';
   readonly deliveryVersion: string;
   readonly workspaceDirectory?: string;
-  readonly modelCredential: {
+  readonly authSource?: RuntimeAuthSource;
+  readonly modelCredential?: {
     readonly credentialId: Uuid;
     readonly version: number;
   };
@@ -537,6 +598,7 @@ export interface RuntimePreparationResourceSnapshot {
 
 export interface RuntimeNativeSession {
   readonly nativeSessionId: string;
+  readonly authSource: RuntimeAuthSource;
   readonly runtimeId: Uuid;
   readonly scopeId: Uuid;
   readonly snapshotHash: string;

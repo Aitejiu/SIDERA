@@ -580,6 +580,16 @@ export function RoleSettings({
               <dd>{sourceLabel(resolution.fieldSources.thinking)}</dd>
             </div>
             <div>
+              <dt>认证来源</dt>
+              <dd>
+                {resolution.settings.authSource === 'native_current'
+                  ? 'Runtime 本机当前账号'
+                  : resolution.settings.authSource === 'workbench_credential'
+                    ? '工作台凭据'
+                    : '旧版配置（未声明）'}
+              </dd>
+            </div>
+            <div>
               <dt>凭据引用</dt>
               <dd>{resolution.settings.credentialIds?.length ?? 0} 个</dd>
             </div>

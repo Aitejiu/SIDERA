@@ -5,7 +5,11 @@ import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { ChatSummary, RoleSummary } from '../src/features/chat/types.js';
+import type {
+  ChatSummary,
+  RoleSummary,
+  RuntimeDiscoveryResult
+} from '../src/features/chat/types.js';
 
 const api = vi.hoisted(() => ({
   resolveRole: vi.fn()
@@ -33,6 +37,12 @@ const role: RoleSummary = {
   resources: [],
   missing: [],
   runnable: true
+};
+
+const discovery: RuntimeDiscoveryResult = {
+  observedAt: '2026-11-21T00:00:00.000Z',
+  status: 'complete',
+  candidates: []
 };
 
 const chat: ChatSummary = {
@@ -69,11 +79,21 @@ function renderPage(onOpenRole = vi.fn()) {
       roles={[role]}
       configs={[]}
       chats={[chat]}
+      runtimes={[]}
+      discovery={discovery}
+      discoveryLoading={false}
+      discoveryError={null}
+      credentials={[]}
       loading={false}
       error={null}
       onRetry={() => undefined}
       onOpenRole={onOpenRole}
       onRolesChanged={() => undefined}
+      onRefreshDiscovery={() => undefined}
+      onRuntimeRegistered={() => undefined}
+      onOpenConnections={() => undefined}
+      onOpenRuntimes={() => undefined}
+      onOpenRuntimeConfigs={() => undefined}
     />
   );
   return onOpenRole;

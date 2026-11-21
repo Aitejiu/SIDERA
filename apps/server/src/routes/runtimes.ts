@@ -54,6 +54,25 @@ export function registerRuntimeRoutes(app: FastifyInstance, runtime: RuntimeModu
     return { data: installation };
   });
 
+  app.get('/api/runtimes/:runtimeId/auth-status', async (request) => {
+    const runtimeId = (request.params as { runtimeId?: string }).runtimeId;
+    if (typeof runtimeId !== 'string' || runtimeId === '') {
+      throw new RuntimeModuleError('runtime_unavailable', 'A runtime id is required.', 'invalid_request');
+    }
+    const rawProvider = (request.query as { providerId?: unknown } | undefined)?.providerId;
+    if (rawProvider !== undefined && typeof rawProvider !== 'string') {
+      throw new RuntimeModuleError('runtime_unavailable', "'providerId' must be a string.", 'invalid_request');
+    }
+    return {
+      data: await runtime.nativeStatus.inspect({
+        runtimeId,
+        ...(typeof rawProvider === 'string' && rawProvider.trim() !== ''
+          ? { providerId: rawProvider.trim() }
+          : {})
+      })
+    };
+  });
+
   app.get('/api/runtimes/:runtimeId', async (request) => ({
     data: await runtime.installations.describe((request.params as { runtimeId: string }).runtimeId)
   }));

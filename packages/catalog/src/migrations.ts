@@ -1,6 +1,6 @@
 import type { ModuleMigration } from './contracts.js';
 
-export const CATALOG_SCHEMA_VERSION = 2;
+export const CATALOG_SCHEMA_VERSION = 3;
 
 export const catalogMigrations: readonly ModuleMigration[] = [
   {
@@ -104,6 +104,12 @@ export const catalogMigrations: readonly ModuleMigration[] = [
       `ALTER TABLE catalog_resource_revisions ADD COLUMN file_count INTEGER;`,
       `ALTER TABLE catalog_credentials ADD COLUMN usage TEXT NOT NULL DEFAULT 'model-provider';`,
       `ALTER TABLE catalog_credential_revisions ADD COLUMN usage TEXT NOT NULL DEFAULT 'model-provider';`
+    ]
+  },
+  {
+    id: '0003-runtime-config-auth-source',
+    statements: [
+      `ALTER TABLE catalog_runtime_config_revisions ADD COLUMN auth_source TEXT;`
     ]
   }
 ];

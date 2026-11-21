@@ -21,9 +21,9 @@ For supported optional fields, an omitted field preserves its saved value and ex
 | Record | Clearable fields |
 | --- | --- |
 | Role | `runtimeConfigId`, `model`, `thinking` |
-| Runtime configuration | `runtimeId`, `model`, `thinking`, `nativeDefaults` |
+| Runtime configuration | `runtimeId`, `model`, `thinking`, `authSource`, `nativeDefaults` |
 
-Use `[]` to clear a resource or credential-reference list. A role's `model` and `thinking` fields represent its own saved overrides. Inherited values appear in the resolved execution assignment, so reading and saving a role does not accidentally pin an inherited model.
+Use `[]` to clear a resource or credential-reference list. Runtime configurations may set `authSource: 'native_current'` to use the selected runtime's own current account without manufacturing a credential row; this is mutually exclusive with model `credentialIds`. Omitting `authSource` preserves legacy credential-reference semantics, including an incomplete old configuration. A role's `model` and `thinking` fields represent its own saved overrides. Inherited values appear in the resolved execution assignment, so reading and saving a role does not accidentally pin an inherited model.
 
 ## Resolving one execution
 
@@ -33,7 +33,7 @@ The result includes `role`, optional `runtimeConfig`, opaque configuration `scop
 
 The caller stores this assignment for the execution it starts. Editing a role afterward does not alter that saved assignment. Normal chat resolves again when the next queued input actually starts; another host can request an explicit role revision.
 
-Readiness checks available metadata. A bound resource that is archived is reported as `resource:<id>:archived` and does not produce a new execution pin. Pending, failed, revoked, missing, or unsupported bound credential references prevent readiness. An active reference whose source does not match the host-selected local source is reported as `source-mismatch` and is not executable. Missing or unavailable runtime-registration evidence is reported explicitly. `runnable` does not mean that a system credential read, native preparation, or provider authentication has been verified.
+Readiness checks available metadata. A bound resource that is archived is reported as `resource:<id>:archived` and does not produce a new execution pin. Pending, failed, revoked, missing, or unsupported bound credential references prevent readiness for legacy credential configurations; native-current configurations do not read or require a Workbench model credential. An active reference whose source does not match the host-selected local source is reported as `source-mismatch` and is not executable. Missing or unavailable runtime-registration evidence is reported explicitly. `runnable` does not mean that a system credential read, native preparation, or provider authentication has been verified.
 
 ## Credential references
 
