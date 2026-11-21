@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { clearAllDrafts } from '../src/app/objectDrafts.js';
 import { clearAllObjectSaves } from '../src/app/objectSave.js';
+import { readCreateAgentForm } from '../src/features/roles/createAgentSession.js';
 import type {
   ChatSummary,
   RoleSummary,
@@ -216,6 +217,43 @@ describe('create flow lifetime', () => {
     expect(await screen.findByText(/已创建角色：跨页角色/)).toBeVisible();
     await user.click(screen.getByRole('button', { name: '打开角色' }));
     expect(second.onOpenRole).toHaveBeenCalledWith(role.roleId);
+  });
+
+  it('blocks every create entry while the original save is unsettled and starts fresh after completion', async () => {
+    let resolveRole: (value: RoleSummary) => void = () => undefined;
+    api.createRole.mockReturnValueOnce(
+      new Promise<RoleSummary>((resolve) => {
+        resolveRole = resolve;
+      })
+    );
+    const user = userEvent.setup();
+    const first = renderCreatePage();
+    await user.click(screen.getAllByRole('button', { name: '新建角色' })[0]!);
+    await user.click(screen.getByRole('button', { name: '继续' }));
+    await waitFor(() => expect(screen.getByText('步骤 2 / 2 · 账号、模型与角色内容')).toBeVisible());
+    await user.type(screen.getByRole('textbox', { name: '名称' }), '待结算角色');
+    await user.click(screen.getByRole('button', { name: '创建智能体' }));
+    await waitFor(() => expect(api.createRole).toHaveBeenCalledTimes(1));
+    first.unmount();
+
+    const second = renderCreatePage();
+    expect(await screen.findByText(/上次创建仍在保存/)).toBeVisible();
+    for (const trigger of screen.getAllByRole('button', { name: '新建角色' })) {
+      expect(trigger).toBeDisabled();
+    }
+    expect(screen.getByRole('button', { name: '继续未完成创建' })).toBeDisabled();
+    expect(screen.queryByRole('heading', { name: '新建智能体' })).not.toBeInTheDocument();
+
+    resolveRole({ ...role, name: '待结算角色' });
+    expect(await screen.findByText(/已创建角色：待结算角色/)).toBeVisible();
+    expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1);
+    expect(api.createRole).toHaveBeenCalledTimes(1);
+    expect(second.onOpenRole).not.toHaveBeenCalled();
+
+    await user.click(screen.getAllByRole('button', { name: '新建角色' })[0]!);
+    expect(await screen.findByRole('heading', { name: '新建智能体' })).toBeVisible();
+    expect(readCreateAgentForm()?.name ?? '').toBe('');
+    expect(screen.queryByRole('textbox', { name: '名称' })).not.toBeInTheDocument();
   });
 
   it('keeps an unknown config write locked across leaving and returning without retrying', async () => {

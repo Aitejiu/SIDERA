@@ -103,6 +103,7 @@ export function RolesPage({
     if (createSave?.roleId !== null && createSave?.roleId !== undefined) onRolesChanged();
   }, [createSave?.roleId, onRolesChanged]);
   const openCreate = (event: MouseEvent<HTMLButtonElement>) => {
+    if (savingCreate) return;
     createTriggerRef.current = event.currentTarget;
     if (createSave?.roleId !== null && createSave?.roleId !== undefined) clearCreateAgentSession();
     setCreateOpen(true);
@@ -257,7 +258,12 @@ export function RolesPage({
               <RefreshCw size={14} aria-hidden="true" />
               刷新目录
             </button>
-            <button type="button" className="primary-button" onClick={openCreate}>
+            <button
+              type="button"
+              className="primary-button"
+              onClick={openCreate}
+              disabled={savingCreate}
+            >
               <Plus size={14} aria-hidden="true" />
               新建角色
             </button>
@@ -322,7 +328,12 @@ export function RolesPage({
             title="还没有角色"
             description="先创建一个角色，再为它选择运行配置。创建不会启动模型。"
             action={
-              <button type="button" className="primary-button" onClick={openCreate}>
+              <button
+                type="button"
+                className="primary-button"
+                onClick={openCreate}
+                disabled={savingCreate}
+              >
                 <Plus size={14} aria-hidden="true" />
                 新建角色
               </button>
