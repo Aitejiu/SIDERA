@@ -61,6 +61,8 @@ export interface CreateWorkbenchAppOptions {
   readonly catalogSecretStore?: SecretStore;
   readonly catalogAuthorizer?: SecretAuthorizer;
   readonly chatPollIntervalMs?: number;
+  /** Host-approved roots for chat project text references. */
+  readonly projectRoots?: readonly string[];
 }
 
 export interface HealthModuleState {
@@ -310,6 +312,9 @@ export async function createWorkbenchApp(
         catalogResourceRoot: path.join(options.dataDir, 'catalog-resources'),
         chatDatabase: openedDatabase.db as unknown as ChatDatabase,
         chatDefaultWorkspaceDirectory: path.join(options.dataDir, 'chat-workspace'),
+        ...(options.projectRoots === undefined
+          ? {}
+          : { chatProjectRoots: options.projectRoots }),
         memoryConnectionsRoot: path.join(options.dataDir, 'memory-connections'),
         ...(options.chatPollIntervalMs === undefined
           ? {}

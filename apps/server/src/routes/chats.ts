@@ -4,6 +4,7 @@ import {
   ChatModuleError,
   type ChatInputKind,
   type ChatModule,
+  type ChatProjectRefRequest,
   type ChatRecord,
   type ChatSettingsUpdate
 } from '@workbench/chat';
@@ -158,11 +159,16 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
 
   app.post('/api/chats/:chatId/inputs', async (request, reply) => {
     const body = bodyObject(request.body);
-    assertKeys(body, ['inputId', 'kind', 'text']);
+    assertKeys(body, ['inputId', 'kind', 'text', 'projectRefs']);
     const kind = string(body.kind, 'kind') as ChatInputKind;
     const receipt = await service.submit(
       string((request.params as { chatId?: string }).chatId, 'chatId'),
-      { inputId: string(body.inputId, 'inputId'), kind, text: string(body.text, 'text') }
+      {
+        inputId: string(body.inputId, 'inputId'),
+        kind,
+        text: typeof body.text === 'string' ? body.text : '',
+        ...(body.projectRefs === undefined ? {} : { projectRefs: body.projectRefs as readonly ChatProjectRefRequest[] })
+      }
     );
     reply.code(202);
     return { data: receipt };
@@ -183,6 +189,12 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
     };
   });
 
+  app.get('/api/chats/:chatId/project-context', async (request) => ({
+    data: await service.projectContext(
+      string((request.params as { chatId?: string }).chatId, 'chatId')
+    )
+  }));
+
   app.get('/api/chats/:chatId/inputs/:inputId', async (request) => ({
     data: await service.readInput(
       string((request.params as { chatId?: string }).chatId, 'chatId'),
@@ -192,12 +204,16 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
 
   app.patch('/api/chats/:chatId/inputs/:inputId', async (request) => {
     const body = bodyObject(request.body);
-    assertKeys(body, ['expectedRevision', 'text']);
+    assertKeys(body, ['expectedRevision', 'text', 'projectRefs']);
     return {
       data: await service.editPending(
         string((request.params as { chatId?: string }).chatId, 'chatId'),
         string((request.params as { inputId?: string }).inputId, 'inputId'),
-        { expectedRevision: revision(body.expectedRevision), text: string(body.text, 'text') }
+        {
+          expectedRevision: revision(body.expectedRevision),
+          text: typeof body.text === 'string' ? body.text : '',
+          ...(body.projectRefs === undefined ? {} : { projectRefs: body.projectRefs as readonly ChatProjectRefRequest[] })
+        }
       )
     };
   });

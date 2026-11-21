@@ -1,5 +1,7 @@
 import type {
   ChatInput,
+  ChatProjectContext,
+  ChatProjectRef,
   ChatRecord,
   ChatRecordsPage,
   ChatSummary,
@@ -108,7 +110,17 @@ export const chatApi = {
     ),
   getInput: (chatId: string, inputId: string) =>
     request<ChatInput>(`/api/chats/${chatId}/inputs/${inputId}`),
-  submitInput: (chatId: string, input: { inputId: string; kind: 'message'; text: string }) =>
+  getProjectContext: (chatId: string) =>
+    request<ChatProjectContext>(`/api/chats/${chatId}/project-context`),
+  submitInput: (
+    chatId: string,
+    input: {
+      inputId: string;
+      kind: 'message';
+      text: string;
+      projectRefs?: readonly ChatProjectRef[];
+    }
+  ) =>
     request<{
       inputId: string;
       chatId: string;
@@ -116,7 +128,15 @@ export const chatApi = {
       input?: ChatInput;
       reasonCode?: string;
     }>(`/api/chats/${chatId}/inputs`, { method: 'POST' }, input),
-  editInput: (chatId: string, inputId: string, input: { expectedRevision: number; text: string }) =>
+  editInput: (
+    chatId: string,
+    inputId: string,
+    input: {
+      expectedRevision: number;
+      text: string;
+      projectRefs?: readonly ChatProjectRef[];
+    }
+  ) =>
     request<ChatInput>(`/api/chats/${chatId}/inputs/${inputId}`, { method: 'PATCH' }, input),
   withdrawInput: (chatId: string, inputId: string, expectedRevision: number) =>
     request<ChatInput>(

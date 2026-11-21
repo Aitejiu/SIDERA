@@ -4,17 +4,19 @@
 
 ## Public service
 
-UUIDs are stable. Inputs use a caller-stable `inputId`; the same id and payload returns `duplicate`, while the same id with different content is a conflict. `submit` persists an accepted input and returns before a model reply.
+UUIDs are stable. Inputs use a caller-stable `inputId`; the same id and payload returns `duplicate`, while the same id with different content is a conflict. `submit` persists an accepted input and returns before a model reply. A message may include an ordered `projectRefs` selection in addition to (or instead of) text; the selection itself is part of the replay identity, while the pure-text hash remains `{kind,text}`.
 
 - `create({roleId, title?, directory?})` validates the role through Catalog and does not start Runtime. `directory` is optional, absolute and accessible.
 - `read`, `list({includeArchived?})`, `rename`, `archive`. Archiving an active chat requires no current input; pending inputs are preserved and the queue is paused.
-- `submit`, `inputs`, `readInput`, `editPending`, `withdraw`, `retry`. Editing/withdrawal use `expectedRevision` and only work before a pending input is claimed. `retry` creates a new input associated with the failed original; it does not reset the old receipt.
+- `submit`, `inputs`, `readInput`, `projectContext`, `editPending`, `withdraw`, `retry`. Editing/withdrawal use `expectedRevision` and only work before a pending input is claimed. An edit without `projectRefs` preserves the accepted selection; an explicit `[]` removes it. `retry` creates a new input with the original immutable snapshots and does not reset the old receipt or re-read the current files.
 - `stop` first pauses the queue, then interrupts only the execution associated with the stop's original target input/execution. A start already in flight is held and interrupted after its accepted execution is known; the target is never rebound to a later input. If the original target was rejected before Runtime was called (it has no operation id), or its original start/getOperation returns a definitive `busy` (zero Native acceptance) or `rejected`, the stop converges as `stopped` with `reasonCode: target_not_started` without claiming a Native interrupt. A busy input returns to pending with its real operation retained; a fresh admission does not inherit the old resume permission. Start/getOperation facts are applied only while the persisted current chat/input and captured operation still match that admission; a stale result from another facade cannot alter a newer claim. Replaying a terminal stop returns its saved receipt without pausing anything; replaying a non-terminal one only continues the original target.
 - `resumeQueue` clears the pause flag and records permission to continue after the current input reaches its real terminal state, including while that input is still preparing. It does not cancel an already persisted stop, create a second execution, or fabricate a stopped receipt.
 - `updateSettings({expectedRevision, model?, thinking?})` stores chat overrides. Omitted fields keep their value; `null` follows the role again.
 - `records(chatId, afterSequence?, limit?)` reads persisted records with a stable per-chat cursor. Runtime events are projected from public Runtime event pages and deduplicated by `(executionId, sequence)`.
 - `reconcile` asks Runtime for the current execution snapshot and advances Chat state while the module is open. If Chat closes during either segment, the public wait ends with the existing structured `chat_closed` result; late Runtime work still performs no Chat DB access.
 - A Runtime `interrupt` that returns `stopped` is a real execution terminal, but the Chat stop control stays non-terminal until the projected event tail reaches the observed `lastEventSequence`. Replay during that window returns the still-accepted receipt and does not interrupt again; the observer then finishes the input and converges the control. If a previous bounded-unknown check had stopped scheduling that same original target, the real `stopped` fact grants it one new bounded observation chance without requiring resume/reconcile.
+
+`projectRefs` entries are `{relativePath, lineStart?, lineEnd?}`. Line numbers are 1-based and inclusive; provide both or neither for the whole file. Each input allows at most 20 refs, each source file at most 2 MiB, and selected text at most 256 KiB in total; the final prompt (message, markers, and selections) must stay within Runtime's 100000 UTF-16-unit limit. Over-limit, out-of-range, non-UTF-8, non-regular, symlinked, or unauthorized selections reject before an input is created. Resolution is limited to the intersection of the host-authorized project root and the chat directory; `projectContext(chatId)` reports only whether that chat is authorized. The stored view exposes path, lines, selected byte count, and SHA-256, never the source file or host root.
 
 `directory_command` inputs are persisted with their kind and order, but return `feature_unavailable` until W11 implements `/cd`. Pre-dispatch rejections clear the unused Runtime operation id; an operation id on an input means Runtime was actually called.
 
@@ -29,10 +31,11 @@ All write routes use the existing loopback peer/Host/Origin/JSON guard and map e
 | GET | `/api/chats/:chatId` | read |
 | PATCH | `/api/chats/:chatId` | rename with `expectedRevision` |
 | POST | `/api/chats/:chatId/archive` | archive with `expectedRevision` |
-| POST | `/api/chats/:chatId/inputs` | submit `{inputId,kind,text}` |
+| POST | `/api/chats/:chatId/inputs` | submit `{inputId,kind,text,projectRefs?}` |
 | GET | `/api/chats/:chatId/inputs` | input list |
 | GET | `/api/chats/:chatId/inputs/:inputId` | read input |
-| PATCH | `/api/chats/:chatId/inputs/:inputId` | edit pending |
+| GET | `/api/chats/:chatId/project-context` | whether this chat has project read authorization |
+| PATCH | `/api/chats/:chatId/inputs/:inputId` | edit pending `{expectedRevision,text,projectRefs?}` |
 | POST | `/api/chats/:chatId/inputs/:inputId/withdraw` | withdraw pending |
 | POST | `/api/chats/:chatId/inputs/:inputId/retry` | new retry attempt |
 | POST | `/api/chats/:chatId/stop` | pause and stop current |

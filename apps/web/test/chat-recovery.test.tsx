@@ -9,7 +9,8 @@ import type { ChatSummary, RoleSummary } from '../src/features/chat/types.js';
 
 const api = vi.hoisted(() => ({
   submitInput: vi.fn(),
-  getInput: vi.fn()
+  getInput: vi.fn(),
+  getProjectContext: vi.fn()
 }));
 
 vi.mock('../src/shared/api/client.js', async (importOriginal) => {
@@ -19,19 +20,21 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
     chatApi: {
       ...actual.chatApi,
       submitInput: api.submitInput,
-      getInput: api.getInput
+      getInput: api.getInput,
+      getProjectContext: api.getProjectContext
     }
   };
 });
 
 const data = vi.hoisted(() => ({
-  refresh: vi.fn(async () => undefined)
+  refresh: vi.fn(async () => undefined),
+  inputs: [] as import('../src/features/chat/types.js').ChatInput[]
 }));
 
 vi.mock('../src/features/chat/useChatData.js', () => ({
   useChatData: () => ({
     chat: chatValue,
-    inputs: [],
+    inputs: data.inputs,
     records: [],
     loading: false,
     error: null,
@@ -78,8 +81,10 @@ beforeEach(() => {
   clearPendingSubmissions();
   clearChatDraft(chatValue.chatId);
   data.refresh.mockClear();
+  data.inputs = [];
   api.submitInput.mockReset();
   api.getInput.mockReset();
+  api.getProjectContext.mockReset().mockResolvedValue({ authorized: true });
 });
 
 afterEach(() => {
@@ -196,5 +201,79 @@ describe('W10 D1 draft recovery boundaries', () => {
       inputId: 'pending-input',
       phase: 'unknown'
     });
+  });
+
+  it('sends the ordered project selection with the current draft generation', async () => {
+    api.submitInput.mockImplementation(async (_chatId: string, input: {
+      inputId: string;
+      text: string;
+      projectRefs?: readonly unknown[];
+    }) => ({
+      inputId: input.inputId,
+      chatId: chatValue.chatId,
+      status: 'accepted'
+    }));
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: '引用项目文件' }));
+    await user.type(screen.getByLabelText('项目相对路径'), 'src/app.ts');
+    await user.type(screen.getByLabelText('起始行（可选）'), '2');
+    await user.type(screen.getByLabelText('结束行（可选）'), '4');
+    await user.click(screen.getByRole('button', { name: '添加引用' }));
+    await user.type(screen.getByLabelText('给 恢复角色 发消息'), '解释选段');
+    await user.click(screen.getByRole('button', { name: '发送消息' }));
+    await waitFor(() => expect(api.submitInput).toHaveBeenCalledTimes(1));
+    expect(api.submitInput).toHaveBeenCalledWith(
+      chatValue.chatId,
+      expect.objectContaining({
+        text: '解释选段',
+        projectRefs: [{ relativePath: 'src/app.ts', lineStart: 2, lineEnd: 4 }]
+      })
+    );
+    await waitFor(() => expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue(''));
+    expect(loadChatDraft(chatValue.chatId).projectRefs).toEqual([]);
+  });
+
+  it('treats a definitive validation rejection as not sent and keeps the draft editable', async () => {
+    const { ApiError } = await import('../src/shared/api/client.js');
+    api.submitInput.mockRejectedValue(
+      new ApiError(400, 'prompt_too_large', 'The message plus selected project text is too large.')
+    );
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.type(screen.getByLabelText('给 恢复角色 发消息'), '需要缩短的正文');
+    await user.click(screen.getByRole('button', { name: '发送消息' }));
+    await waitFor(() => expect(screen.getByText(/未发送：正文加所选项目文本超过模型输入上限/)).toBeVisible());
+    expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('需要缩短的正文');
+    expect(getPendingSubmission(chatValue.chatId)).toBeNull();
+    expect(screen.queryByText(/上次发送结果未确认/)).toBeNull();
+  });
+
+  it('shows stored project references on the user turn', () => {
+    data.inputs = [
+      {
+        inputId: 'history-input',
+        chatId: chatValue.chatId,
+        kind: 'message',
+        text: '看这里',
+        status: 'succeeded',
+        queueOrder: 1,
+        revision: 2,
+        projectRefs: [
+          {
+            relativePath: 'src/app.ts',
+            lineStart: 2,
+            lineEnd: 4,
+            bytes: 32,
+            sha256: 'a'.repeat(64)
+          }
+        ],
+        createdAt: '2026-11-21T00:00:00.000Z',
+        updatedAt: '2026-11-21T00:00:00.000Z'
+      }
+    ];
+    renderWorkspace();
+    expect(screen.getByText('src/app.ts:2-4')).toBeVisible();
+    expect(screen.getByText(/提交时选段/)).toBeVisible();
   });
 });

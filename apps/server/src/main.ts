@@ -12,6 +12,7 @@ export interface LaunchWorkbenchOptions {
   readonly host: string;
   readonly port: number;
   readonly webDistDir?: string;
+  readonly projectRoots?: readonly string[];
   readonly logger?: FastifyServerOptions['logger'];
   readonly loginHost?: LoginHostLauncher;
 }
@@ -24,6 +25,7 @@ export async function launchWorkbench(options: LaunchWorkbenchOptions): Promise<
   const workbench = await createWorkbenchApp({
     dataDir: options.dataDir,
     ...(options.webDistDir === undefined ? {} : { webDistDir: options.webDistDir }),
+    ...(options.projectRoots === undefined ? {} : { projectRoots: options.projectRoots }),
     ...(options.loginHost === undefined ? {} : { runtimeLoginHost: options.loginHost }),
     logger: options.logger ?? false
   });
@@ -51,6 +53,7 @@ async function runCli(): Promise<void> {
     host: config.host,
     port: config.port,
     webDistDir: config.webDistDir,
+    projectRoots: config.projectRoots,
     loginHost,
     logger: { level: process.env.WORKBENCH_LOG_LEVEL ?? 'info' }
   });

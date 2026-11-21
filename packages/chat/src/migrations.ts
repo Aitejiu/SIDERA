@@ -85,5 +85,26 @@ export const chatMigrations: readonly ModuleMigration[] = [
       `ALTER TABLE chat_controls ADD COLUMN target_execution_id TEXT;`,
       `ALTER TABLE chat_controls ADD COLUMN interrupt_sent INTEGER NOT NULL DEFAULT 0;`
     ]
+  },
+  {
+    id: '0004-chat-project-refs',
+    statements: [
+      `CREATE TABLE chat_input_project_refs (
+        input_id TEXT NOT NULL,
+        ordinal INTEGER NOT NULL,
+        relative_path TEXT NOT NULL,
+        line_start INTEGER,
+        line_end INTEGER,
+        root_directory TEXT NOT NULL,
+        snapshot_text TEXT NOT NULL,
+        snapshot_bytes INTEGER NOT NULL,
+        snapshot_sha256 TEXT NOT NULL,
+        observed_at TEXT NOT NULL,
+        PRIMARY KEY (input_id, ordinal),
+        FOREIGN KEY (input_id) REFERENCES chat_inputs(input_id)
+      );`,
+      `CREATE INDEX chat_input_project_refs_input_idx
+       ON chat_input_project_refs(input_id, ordinal);`
+    ]
   }
 ];

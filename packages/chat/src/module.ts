@@ -37,6 +37,9 @@ class UnavailableChatService implements ChatService {
   async readInput(): Promise<import('./contracts.js').ChatInputView> {
     throw this.#unavailable();
   }
+  async projectContext(): Promise<import('./contracts.js').ChatProjectContext> {
+    throw this.#unavailable();
+  }
   async editPending(): Promise<import('./contracts.js').ChatInputView> {
     throw this.#unavailable();
   }
@@ -99,6 +102,7 @@ export function createChatModule(options: ChatModuleOptions = {}): ChatModule {
           catalog: options.catalog,
           runtime: options.runtime,
           defaultWorkspaceDirectory: options.defaultWorkspaceDirectory,
+          ...(options.projectRoots === undefined ? {} : { projectRoots: options.projectRoots }),
           ...(options.pollIntervalMs === undefined
             ? {}
             : { pollIntervalMs: options.pollIntervalMs }),

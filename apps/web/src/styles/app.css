@@ -1517,3 +1517,146 @@
 .settings-dialog:focus-visible {
   outline: none;
 }
+
+.composer__left {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+}
+
+.composer__ref-toggle {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+  padding: 0 7px;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.composer__ref-toggle:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.composer__ref-toggle:disabled {
+  color: var(--faint);
+  cursor: not-allowed;
+}
+
+.composer-refs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin: 0 0 5px;
+  padding: 0;
+  list-style: none;
+}
+
+.composer-ref {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 22px;
+  padding: 0 4px 0 6px;
+  border: 1px solid var(--control-border);
+  border-radius: 999px;
+  background: var(--surface-raised, var(--surface));
+  color: var(--secondary);
+  font-size: 11px;
+}
+
+.composer-ref__tag {
+  color: var(--faint);
+  font-size: 10px;
+}
+
+.composer-ref__remove {
+  display: grid;
+  place-items: center;
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--faint);
+  cursor: pointer;
+}
+
+.composer-ref__remove:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.composer-refs-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin: 0 0 6px;
+  padding: 6px;
+  border: 1px dashed var(--control-border);
+  border-radius: var(--radius-md);
+}
+
+.composer-refs-form input {
+  min-width: 0;
+  height: 26px;
+  padding: 0 7px;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.composer-refs-form input:first-child {
+  flex: 1 1 220px;
+}
+
+.composer-refs-form input:nth-child(2),
+.composer-refs-form input:nth-child(3) {
+  flex: 0 0 70px;
+}
+
+.composer-error--inline {
+  margin: 0 0 5px;
+}
+
+.turn-refs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin: 5px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.turn-ref {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 5px;
+  padding: 3px 7px;
+  border: 1px solid var(--control-border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--secondary);
+  font-size: 11px;
+}
+
+.turn-ref__path {
+  font-family: var(--font-mono, ui-monospace, monospace);
+}
+
+.turn-ref__source {
+  color: var(--faint);
+  font-size: 10px;
+}

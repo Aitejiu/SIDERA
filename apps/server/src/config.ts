@@ -1,3 +1,4 @@
+import { realpathSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -75,6 +76,30 @@ export interface ServerConfig {
   readonly host: string;
   readonly port: number;
   readonly webDistDir: string;
+  /** Explicit host-approved roots whose project text may be referenced. */
+  readonly projectRoots: readonly string[];
+}
+
+function projectRoot(value: string): string {
+  if (!path.isAbsolute(value)) {
+    throw new WorkbenchConfigError(
+      `WORKBENCH_PROJECT_ROOT must be an absolute directory, received '${value}'.`
+    );
+  }
+  try {
+    const resolved = realpathSync(value);
+    if (!statSync(resolved).isDirectory()) {
+      throw new WorkbenchConfigError(
+        `WORKBENCH_PROJECT_ROOT must be a directory, received '${value}'.`
+      );
+    }
+    return resolved;
+  } catch (error) {
+    if (error instanceof WorkbenchConfigError) throw error;
+    throw new WorkbenchConfigError(
+      `WORKBENCH_PROJECT_ROOT must be an existing directory, received '${value}'.`
+    );
+  }
 }
 
 export function resolveWebDistDir(): string {
@@ -104,11 +129,13 @@ export function resolveServerConfig(
   const webDistDir = env.WORKBENCH_WEB_DIST?.trim()
     ? path.resolve(env.WORKBENCH_WEB_DIST)
     : resolveWebDistDir();
+  const rawProjectRoot = env.WORKBENCH_PROJECT_ROOT?.trim();
 
   return {
     dataDir: resolveDataDir(env, options),
     host,
     port,
-    webDistDir
+    webDistDir,
+    projectRoots: rawProjectRoot ? [projectRoot(rawProjectRoot)] : []
   };
 }

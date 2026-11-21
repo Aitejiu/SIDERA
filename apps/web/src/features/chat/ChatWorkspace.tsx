@@ -27,7 +27,7 @@ import { ChatMarkdown, ChatCopyButton } from './ChatMarkdown.js';
 import { ChatSettingsDialog } from './ChatSettingsDialog.js';
 import {
   clearChatDraft,
-  draftAfterAck,
+  draftIsSubmittedSnapshot,
   loadChatDraft,
   updateChatDraft
 } from './draft.js';
@@ -43,6 +43,8 @@ import { buildChatTimeline, type AssistantTurn, type ChatTurn } from './chatReco
 import { useChatData } from './useChatData.js';
 import type {
   ChatInput,
+  ChatProjectContext,
+  ChatProjectRef,
   ChatSummary,
   ExecutionSnapshot,
   RoleSummary,
@@ -144,6 +146,15 @@ function reasonLabel(reason: string | undefined): string | null {
     approval_reply_conflict: '审批决定与原操作冲突',
     revision_conflict: '聊天已变化，请重新加载后再试',
     input_not_found: '未找到原输入',
+    project_not_authorized: '此聊天未获项目读取授权',
+    project_ref_invalid: '项目引用格式不正确',
+    project_ref_unavailable: '项目文件不可读取',
+    project_ref_too_large: '项目文件超过大小上限',
+    project_ref_total_too_large: '所选项目文本超过总容量',
+    project_ref_line_out_of_range: '所选行号超出文件范围',
+    project_ref_binary: '项目文件不是 UTF-8 文本',
+    project_ref_changed: '项目文件在读取时发生变化',
+    prompt_too_large: '正文加所选项目文本超过模型输入上限',
     user_stop: '用户停止'
   };
   return map[reason] ?? '执行未完成（原因未分类）';
@@ -361,6 +372,24 @@ function ChatMessages({
                   ) : (
                     <p className="user-text">{turn.input.text}</p>
                   )}
+                  {turn.input.projectRefs && turn.input.projectRefs.length > 0 ? (
+                    <ul className="turn-refs" aria-label="本次输入的项目引用">
+                      {turn.input.projectRefs.map((ref) => (
+                        <li
+                          className="turn-ref"
+                          key={`${ref.relativePath}:${ref.lineStart ?? 'all'}-${ref.lineEnd ?? 'all'}`}
+                        >
+                          <span className="turn-ref__path">
+                            {ref.relativePath}
+                            {ref.lineStart === undefined
+                              ? '（整个文件）'
+                              : `:${ref.lineStart}-${ref.lineEnd}`}
+                          </span>
+                          <span className="turn-ref__source">提交时选段 · {ref.bytes} B</span>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
                   <div className="turn__meta">
                     <span className={`status-pill status-${turn.input.status}`}>
                       {turn.input.kind === 'directory_command' ? '目录命令' : statusLabel(turn.input)}
@@ -556,6 +585,10 @@ export function ChatWorkspace({
   );
   const data = useChatData(chat.chatId, chat, handleChatChanged);
   const [draft, setDraft] = useState(() => loadChatDraft(chat.chatId).text);
+  const [draftRefs, setDraftRefs] = useState<readonly ChatProjectRef[]>(
+    () => loadChatDraft(chat.chatId).projectRefs
+  );
+  const [projectContext, setProjectContext] = useState<ChatProjectContext | null>(null);
   const draftRevisionRef = useRef(loadChatDraft(chat.chatId).revision);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
@@ -694,9 +727,26 @@ export function ChatWorkspace({
     const stored = loadChatDraft(chat.chatId);
     draftRevisionRef.current = stored.revision;
     setDraft(stored.text);
+    setDraftRefs(stored.projectRefs);
     setSendError(null);
     setStopNotice(null);
     setActionError(null);
+  }, [chat.chatId]);
+
+  useEffect(() => {
+    let alive = true;
+    setProjectContext(null);
+    void chatApi
+      .getProjectContext(chat.chatId)
+      .then((context) => {
+        if (alive) setProjectContext(context);
+      })
+      .catch(() => {
+        if (alive) setProjectContext(null);
+      });
+    return () => {
+      alive = false;
+    };
   }, [chat.chatId]);
 
   useEffect(() => {
@@ -706,6 +756,7 @@ export function ChatWorkspace({
     const stored = loadChatDraft(chat.chatId);
     draftRevisionRef.current = stored.revision;
     setDraft(stored.text);
+    setDraftRefs(stored.projectRefs);
     void data.refresh().catch(() => undefined);
   }, [chat.chatId, data.refresh, pendingSubmission]);
 
@@ -716,7 +767,14 @@ export function ChatWorkspace({
     if (sendError) setSendError(null);
   };
 
-  const send = async (text: string) => {
+  const updateProjectRefs = (refs: readonly ChatProjectRef[]) => {
+    const stored = updateChatDraft(chat.chatId, draft, refs);
+    draftRevisionRef.current = stored.revision;
+    setDraftRefs(refs);
+    if (sendError) setSendError(null);
+  };
+
+  const send = async (text: string, refs: readonly ChatProjectRef[]) => {
     if (pendingSubmission) {
       setSendError(
         pendingSubmission.phase === 'submitting'
@@ -747,7 +805,8 @@ export function ChatWorkspace({
       const receipt = await chatApi.submitInput(chat.chatId, {
         inputId,
         kind: 'message',
-        text: snapshot
+        text: snapshot,
+        ...(refs.length === 0 ? {} : { projectRefs: refs })
       });
       const receiptChatId = (receipt as { chatId?: unknown }).chatId;
       const receiptStatus = (receipt as { status?: unknown }).status;
@@ -767,16 +826,18 @@ export function ChatWorkspace({
       if (!settlePendingSubmission(chat.chatId, inputId)) return;
       if (receipt.status === 'accepted' || receipt.status === 'duplicate') {
         const current = loadChatDraft(chat.chatId);
-        const nextDraft = draftAfterAck(
-          current.text,
-          snapshot,
-          current.revision,
-          submittedRevision
-        );
-        if (nextDraft === '') {
+        if (
+          draftIsSubmittedSnapshot(
+            current.text,
+            snapshot,
+            current.revision,
+            submittedRevision
+          )
+        ) {
           clearChatDraft(chat.chatId);
           draftRevisionRef.current = loadChatDraft(chat.chatId).revision;
           setDraft('');
+          setDraftRefs([]);
         }
       } else {
         setSendError(
@@ -785,7 +846,14 @@ export function ChatWorkspace({
             : '消息未受理，输入已保留。'
         );
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 400) {
+        settlePendingSubmission(chat.chatId, inputId);
+        setSendError(
+          `未发送：${reasonLabel(error.reasonCode) ?? '项目引用或输入未通过校验'}。草稿已保留。`
+        );
+        return;
+      }
       markPendingSubmissionUnknown(chat.chatId, inputId);
       setSendError('发送结果未确认：已保留原 input 身份和文本，请先核对原提交。');
       await data.refresh().catch(() => undefined);
@@ -811,16 +879,18 @@ export function ChatWorkspace({
       }
       if (!settlePendingSubmission(chat.chatId, pending.inputId)) return;
       const current = loadChatDraft(chat.chatId);
-      const nextDraft = draftAfterAck(
-        current.text,
-        pending.snapshot,
-        current.revision,
-        pending.draftRevision
-      );
-      if (nextDraft === '') {
+      if (
+        draftIsSubmittedSnapshot(
+          current.text,
+          pending.snapshot,
+          current.revision,
+          pending.draftRevision
+        )
+      ) {
         clearChatDraft(chat.chatId);
         draftRevisionRef.current = loadChatDraft(chat.chatId).revision;
         setDraft('');
+        setDraftRefs([]);
       }
       setSendError(`原提交已核对：${statusLabel(input)}。`);
     } catch (error) {
@@ -1178,6 +1248,9 @@ export function ChatWorkspace({
       <ChatComposer
         value={draft}
         onChange={updateDraft}
+        projectRefs={draftRefs}
+        onProjectRefsChange={updateProjectRefs}
+        projectContext={projectContext}
         onSend={send}
         onStop={stop}
         sending={sending}

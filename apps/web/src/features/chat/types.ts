@@ -55,6 +55,22 @@ export type ChatInputStatus =
   | 'withdrawn'
   | 'rejected';
 
+export interface ChatProjectRef {
+  readonly relativePath: string;
+  readonly lineStart?: number;
+  readonly lineEnd?: number;
+}
+
+export interface ChatProjectRefView extends ChatProjectRef {
+  readonly bytes: number;
+  readonly sha256: string;
+}
+
+export interface ChatProjectContext {
+  readonly authorized: boolean;
+  readonly reasonCode?: string;
+}
+
 export interface ChatInput {
   readonly inputId: string;
   readonly chatId: string;
@@ -67,6 +83,7 @@ export interface ChatInput {
   readonly executionId?: string;
   readonly attemptOfInputId?: string;
   readonly reasonCode?: string;
+  readonly projectRefs?: readonly ChatProjectRefView[];
   readonly createdAt: string;
   readonly updatedAt: string;
 }

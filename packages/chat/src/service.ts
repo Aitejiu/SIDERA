@@ -5,9 +5,11 @@ import path from 'node:path';
 import type {
   ChatCatalogPort,
   ChatCreateRequest,
+  ChatEditInputRequest,
   ChatInputReceipt,
   ChatInputRequest,
   ChatInputView,
+  ChatProjectContext,
   ChatModuleErrorCode,
   ChatRecord,
   ChatRecordsPage,
@@ -21,6 +23,14 @@ import type {
   ChatSummary
 } from './contracts.js';
 import { ChatModuleError } from './contracts.js';
+import {
+  assertPromptBudget,
+  authorizedProjectDirectory,
+  composePrompt,
+  normalizeProjectRefs,
+  resolveProjectRefs,
+  selectionOf
+} from './projectRefs.js';
 import { ChatStore, type ChatInputRow, type ChatRow, toChatSummary, toInputView } from './store.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -82,6 +92,7 @@ export interface ChatServiceImplOptions {
   readonly catalog: ChatCatalogPort;
   readonly runtime: ChatRuntimePort;
   readonly defaultWorkspaceDirectory: string;
+  readonly projectRoots?: readonly string[];
   readonly pollIntervalMs?: number;
   readonly now?: () => string;
   readonly idFactory?: () => string;
@@ -92,6 +103,7 @@ export class ChatServiceImpl implements ChatService {
   readonly #catalog: ChatCatalogPort;
   readonly #runtime: ChatRuntimePort;
   readonly #defaultWorkspaceDirectory: string;
+  readonly #projectRoots: readonly string[];
   readonly #pollIntervalMs: number;
   readonly #now: () => string;
   readonly #idFactory: () => string;
@@ -111,6 +123,7 @@ export class ChatServiceImpl implements ChatService {
     this.#catalog = options.catalog;
     this.#runtime = options.runtime;
     this.#defaultWorkspaceDirectory = options.defaultWorkspaceDirectory;
+    this.#projectRoots = options.projectRoots ?? [];
     this.#pollIntervalMs = Math.max(20, options.pollIntervalMs ?? 250);
     this.#now = options.now ?? (() => new Date().toISOString());
     this.#idFactory = options.idFactory ?? randomUUID;
@@ -198,8 +211,27 @@ export class ChatServiceImpl implements ChatService {
     if (input.kind !== 'message' && input.kind !== 'directory_command') {
       throw new ChatModuleError('invalid_request', "'kind' is not supported.", 'invalid_request');
     }
-    const text = assertText(input.text, 'text');
-    const requestHash = hash({ kind: input.kind, text });
+    const selections = normalizeProjectRefs(input.projectRefs);
+    if (input.kind === 'directory_command' && selections.length > 0) {
+      throw new ChatModuleError(
+        'invalid_request',
+        'Directory commands cannot reference project files.',
+        'project_ref_invalid'
+      );
+    }
+    if (typeof input.text !== 'string') {
+      throw new ChatModuleError('invalid_request', "'text' must be a string.", 'invalid_request');
+    }
+    const hasRefs = selections.length > 0;
+    const text = hasRefs ? input.text : assertText(input.text, 'text');
+    // Pure text keeps the pre-A1 idempotency identity. A request that explicitly
+    // carries projectRefs includes the ordered selection (even an explicit [])
+    // in its identity, so it is never silently collapsed into the legacy
+    // pure-text request. A replay still never re-reads or reinterprets files.
+    const requestHash =
+      input.projectRefs === undefined
+        ? hash({ kind: input.kind, text })
+        : hash({ kind: input.kind, text, projectRefs: selections });
     const existing = this.#store.getInput(input.inputId);
     if (existing) {
       if (existing.chatId !== chatId || existing.requestHash !== requestHash) {
@@ -212,14 +244,54 @@ export class ChatServiceImpl implements ChatService {
         input: toInputView(existing)
       };
     }
-    const row = this.#store.insertInput({
-      inputId: input.inputId,
-      chatId,
-      kind: input.kind,
-      text,
-      requestHash,
-      now: this.#now()
-    });
+    let refs: Awaited<ReturnType<typeof resolveProjectRefs>> = [];
+    if (hasRefs) {
+      const authorized = authorizedProjectDirectory(
+        chat.directory,
+        this.#defaultWorkspaceDirectory,
+        this.#projectRoots
+      );
+      if (!authorized) {
+        throw new ChatModuleError(
+          'invalid_request',
+          'This chat cannot read project files; no authorized project root contains its directory.',
+          'project_not_authorized'
+        );
+      }
+      refs = await resolveProjectRefs(
+        authorized.directory,
+        authorized.rootDirectory,
+        selections,
+        this.#now()
+      );
+      assertPromptBudget(text, refs);
+    }
+    // File resolution yields; a concurrent submit may have persisted this
+    // caller-stable id while the reads were in flight. Recheck synchronously
+    // before insert so the loser still returns the normal duplicate/conflict.
+    const raced = this.#store.getInput(input.inputId);
+    if (raced) {
+      if (raced.chatId !== chatId || raced.requestHash !== requestHash) {
+        throw new ChatModuleError('input_conflict', 'The input id was already used.', 'input_conflict');
+      }
+      return {
+        inputId: raced.inputId,
+        chatId,
+        status: 'duplicate',
+        input: toInputView(raced)
+      };
+    }
+    const row = this.#store.insertInput(
+      {
+        inputId: input.inputId,
+        chatId,
+        kind: input.kind,
+        text,
+        requestHash,
+        now: this.#now()
+      },
+      refs
+    );
     if (input.kind === 'directory_command') {
       this.#store.setInputStatus(chatId, row.inputId, 'rejected', 'feature_unavailable');
     }
@@ -279,10 +351,23 @@ export class ChatServiceImpl implements ChatService {
     return toInputView(row);
   }
 
+  async projectContext(chatId: string): Promise<ChatProjectContext> {
+    this.#assertOpen();
+    const chat = this.#chat(chatId);
+    const authorized = authorizedProjectDirectory(
+      chat.directory,
+      this.#defaultWorkspaceDirectory,
+      this.#projectRoots
+    );
+    return authorized === undefined
+      ? { authorized: false, reasonCode: 'project_not_authorized' }
+      : { authorized: true };
+  }
+
   async editPending(
     chatId: string,
     inputId: string,
-    request: { expectedRevision: number; text: string }
+    request: ChatEditInputRequest
   ): Promise<ChatInputView> {
     this.#assertOpen();
     const chat = this.#chat(chatId);
@@ -297,7 +382,36 @@ export class ChatServiceImpl implements ChatService {
     if (existing.revision !== request.expectedRevision) {
       throw new ChatModuleError('revision_conflict', 'Input revision changed.', 'revision_conflict');
     }
-    const row = this.#store.editInput(chatId, inputId, request.expectedRevision, assertText(request.text, 'text'));
+    const selections =
+      request.projectRefs === undefined ? undefined : normalizeProjectRefs(request.projectRefs);
+    let refs: Awaited<ReturnType<typeof resolveProjectRefs>> | undefined;
+    if (selections !== undefined && selections.length > 0) {
+      const authorized = authorizedProjectDirectory(
+        chat.directory,
+        this.#defaultWorkspaceDirectory,
+        this.#projectRoots
+      );
+      if (!authorized) {
+        throw new ChatModuleError(
+          'invalid_request',
+          'This chat cannot read project files; no authorized project root contains its directory.',
+          'project_not_authorized'
+        );
+      }
+      refs = await resolveProjectRefs(
+        authorized.directory,
+        authorized.rootDirectory,
+        selections,
+        this.#now()
+      );
+    } else if (selections !== undefined) {
+      refs = [];
+    }
+    const effectiveRefs = refs ?? existing.projectRefs;
+    const text =
+      effectiveRefs.length > 0 ? request.text : assertText(request.text, 'text');
+    assertPromptBudget(text, effectiveRefs);
+    const row = this.#store.editInput(chatId, inputId, request.expectedRevision, text, refs);
     if (!row) throw new ChatModuleError('input_not_editable', 'Only a pending input can be edited.', 'input_not_editable');
     await this.#appendRecord(chatId, 'input.edited', {
       inputId,
@@ -358,15 +472,26 @@ export class ChatServiceImpl implements ChatService {
     if (this.#store.getInput(request.inputId)) {
       throw new ChatModuleError('input_conflict', 'The retry input id was already used.', 'input_conflict');
     }
-    const row = this.#store.insertInput({
-      inputId: request.inputId,
-      chatId,
-      kind: original.kind,
-      text: original.text,
-      attemptOfInputId: original.inputId,
-      requestHash: hash({ kind: original.kind, text: original.text, retryOf: original.inputId }),
-      now: this.#now()
-    });
+    assertPromptBudget(original.text, original.projectRefs);
+    const row = this.#store.insertInput(
+      {
+        inputId: request.inputId,
+        chatId,
+        kind: original.kind,
+        text: original.text,
+        attemptOfInputId: original.inputId,
+        requestHash: hash({
+          kind: original.kind,
+          text: original.text,
+          retryOf: original.inputId,
+          ...(original.projectRefs.length === 0
+            ? {}
+            : { projectRefs: original.projectRefs.map(selectionOf) })
+        }),
+        now: this.#now()
+      },
+      original.projectRefs
+    );
     await this.#appendRecord(chatId, 'input.retry', {
       inputId: row.inputId,
       attemptOfInputId: original.inputId
@@ -1005,7 +1130,7 @@ export class ChatServiceImpl implements ChatService {
         operationId,
         runtimeId: assignment.runtimeId!,
         workspaceDirectory,
-        input: { text: input.text },
+        input: { text: composePrompt(input.text, input.projectRefs) },
         settings: assignment.settings,
         ...(chat.nativeSessionRef === undefined
           ? {}

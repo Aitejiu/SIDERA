@@ -6,7 +6,8 @@ import type {
   ChatSettingsOverrides,
   ChatStatus,
   ChatSummary,
-  ChatInputView
+  ChatInputView,
+  ChatProjectRefView
 } from './contracts.js';
 
 export interface ChatRow {
@@ -31,6 +32,17 @@ export interface ChatRow {
   readonly updatedAt: string;
 }
 
+export interface ChatProjectRefRow {
+  readonly relativePath: string;
+  readonly lineStart?: number;
+  readonly lineEnd?: number;
+  readonly rootDirectory: string;
+  readonly snapshotText: string;
+  readonly snapshotBytes: number;
+  readonly snapshotSha256: string;
+  readonly observedAt: string;
+}
+
 export interface ChatInputRow {
   readonly inputId: string;
   readonly chatId: string;
@@ -45,6 +57,7 @@ export interface ChatInputRow {
   readonly requestHash: string;
   readonly reasonCode?: string;
   readonly recoveryAttempted: boolean;
+  readonly projectRefs: readonly ChatProjectRefRow[];
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -126,6 +139,7 @@ function inputRow(value: unknown): ChatInputRow {
     requestHash: string(row.request_hash),
     reasonCode: optionalString(row.reason_code),
     recoveryAttempted: bool(row.recovery_attempted ?? 0),
+    projectRefs: [],
     createdAt: string(row.created_at),
     updatedAt: string(row.updated_at)
   };
@@ -196,6 +210,17 @@ export function toInputView(row: ChatInputRow): ChatInputView {
     status: row.status,
     queueOrder: row.queueOrder,
     revision: row.revision,
+    ...(row.projectRefs.length === 0
+      ? {}
+      : {
+          projectRefs: row.projectRefs.map((ref): ChatProjectRefView => ({
+            relativePath: ref.relativePath,
+            ...(ref.lineStart === undefined ? {} : { lineStart: ref.lineStart }),
+            ...(ref.lineEnd === undefined ? {} : { lineEnd: ref.lineEnd }),
+            bytes: ref.snapshotBytes,
+            sha256: ref.snapshotSha256
+          }))
+        }),
     ...(row.operationId === undefined ? {} : { operationId: row.operationId }),
     ...(row.executionId === undefined ? {} : { executionId: row.executionId }),
     ...(row.attemptOfInputId === undefined
@@ -320,16 +345,43 @@ export class ChatStore {
       .run(at ?? null, this.#now(), chatId);
   }
 
+  #withRefs(row: ChatInputRow | undefined): ChatInputRow | undefined {
+    if (row === undefined) return undefined;
+    return { ...row, projectRefs: this.projectRefs(row.inputId) };
+  }
+
+  projectRefs(inputId: string): ChatProjectRefRow[] {
+    return this.#db
+      .prepare(
+        `SELECT * FROM chat_input_project_refs
+         WHERE input_id = ? ORDER BY ordinal ASC`
+      )
+      .all(inputId)
+      .map((value) => {
+        const row = record(value);
+        return {
+          relativePath: string(row.relative_path),
+          ...(row.line_start === null ? {} : { lineStart: number(row.line_start) }),
+          ...(row.line_end === null ? {} : { lineEnd: number(row.line_end) }),
+          rootDirectory: string(row.root_directory),
+          snapshotText: string(row.snapshot_text),
+          snapshotBytes: number(row.snapshot_bytes),
+          snapshotSha256: string(row.snapshot_sha256),
+          observedAt: string(row.observed_at)
+        } satisfies ChatProjectRefRow;
+      });
+  }
+
   getInput(inputId: string): ChatInputRow | undefined {
     const row = this.#db.prepare('SELECT * FROM chat_inputs WHERE input_id = ?').get(inputId);
-    return row === undefined ? undefined : inputRow(row);
+    return row === undefined ? undefined : this.#withRefs(inputRow(row));
   }
 
   getInputInChat(chatId: string, inputId: string): ChatInputRow | undefined {
     const row = this.#db
       .prepare('SELECT * FROM chat_inputs WHERE input_id = ? AND chat_id = ?')
       .get(inputId, chatId);
-    return row === undefined ? undefined : inputRow(row);
+    return row === undefined ? undefined : this.#withRefs(inputRow(row));
   }
 
   listInputs(chatId: string, afterOrder: number, limit: number): ChatInputRow[] {
@@ -340,57 +392,111 @@ export class ChatStore {
          ORDER BY queue_order ASC LIMIT ?`
       )
       .all(chatId, afterOrder, limit)
-      .map(inputRow);
+      .map((row) => this.#withRefs(inputRow(row))!);
   }
 
-  insertInput(input: {
-    inputId: string;
-    chatId: string;
-    kind: 'message' | 'directory_command';
-    text: string;
-    attemptOfInputId?: string;
-    requestHash: string;
-    now: string;
-  }): ChatInputRow {
-    const next = this.#db
-      .prepare('SELECT COALESCE(MAX(queue_order), 0) + 1 AS next FROM chat_inputs WHERE chat_id = ?')
-      .get(input.chatId);
-    const queueOrder = number(record(next).next);
-    this.#db
-      .prepare(
-        `INSERT INTO chat_inputs
-         (input_id, chat_id, kind, text, status, queue_order, revision,
-          attempt_of_input_id, request_hash, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'pending', ?, 1, ?, ?, ?, ?)`
-      )
-      .run(
-        input.inputId,
-        input.chatId,
-        input.kind,
-        input.text,
-        queueOrder,
-        input.attemptOfInputId ?? null,
-        input.requestHash,
-        input.now,
-        input.now
-      );
-    return this.getInput(input.inputId)!;
+  insertInput(
+    input: {
+      inputId: string;
+      chatId: string;
+      kind: 'message' | 'directory_command';
+      text: string;
+      attemptOfInputId?: string;
+      requestHash: string;
+      now: string;
+    },
+    projectRefs: readonly ChatProjectRefRow[] = []
+  ): ChatInputRow {
+    return this.#db.transaction(() => {
+      const next = this.#db
+        .prepare('SELECT COALESCE(MAX(queue_order), 0) + 1 AS next FROM chat_inputs WHERE chat_id = ?')
+        .get(input.chatId);
+      const queueOrder = number(record(next).next);
+      this.#db
+        .prepare(
+          `INSERT INTO chat_inputs
+           (input_id, chat_id, kind, text, status, queue_order, revision,
+            attempt_of_input_id, request_hash, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'pending', ?, 1, ?, ?, ?, ?)`
+        )
+        .run(
+          input.inputId,
+          input.chatId,
+          input.kind,
+          input.text,
+          queueOrder,
+          input.attemptOfInputId ?? null,
+          input.requestHash,
+          input.now,
+          input.now
+        );
+      projectRefs.forEach((ref, ordinal) => {
+        this.#db
+          .prepare(
+            `INSERT INTO chat_input_project_refs
+             (input_id, ordinal, relative_path, line_start, line_end, root_directory,
+              snapshot_text, snapshot_bytes, snapshot_sha256, observed_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            input.inputId,
+            ordinal,
+            ref.relativePath,
+            ref.lineStart ?? null,
+            ref.lineEnd ?? null,
+            ref.rootDirectory,
+            ref.snapshotText,
+            ref.snapshotBytes,
+            ref.snapshotSha256,
+            ref.observedAt
+          );
+      });
+      return this.getInput(input.inputId)!;
+    })();
   }
 
   editInput(
     chatId: string,
     inputId: string,
     expectedRevision: number,
-    text: string
+    text: string,
+    projectRefs?: readonly ChatProjectRefRow[]
   ): ChatInputRow | undefined {
-    const now = this.#now();
-    const result = this.#db
-      .prepare(
-        `UPDATE chat_inputs SET text = ?, revision = revision + 1, updated_at = ?
-         WHERE input_id = ? AND chat_id = ? AND revision = ? AND status = 'pending'`
-      )
-      .run(text, now, inputId, chatId, expectedRevision);
-    return result.changes === 1 ? this.getInput(inputId) : undefined;
+    return this.#db.transaction(() => {
+      const now = this.#now();
+      const result = this.#db
+        .prepare(
+          `UPDATE chat_inputs SET text = ?, revision = revision + 1, updated_at = ?
+           WHERE input_id = ? AND chat_id = ? AND revision = ? AND status = 'pending'`
+        )
+        .run(text, now, inputId, chatId, expectedRevision);
+      if (result.changes !== 1) return undefined;
+      if (projectRefs !== undefined) {
+        this.#db.prepare('DELETE FROM chat_input_project_refs WHERE input_id = ?').run(inputId);
+        projectRefs.forEach((ref, ordinal) => {
+          this.#db
+            .prepare(
+              `INSERT INTO chat_input_project_refs
+               (input_id, ordinal, relative_path, line_start, line_end, root_directory,
+                snapshot_text, snapshot_bytes, snapshot_sha256, observed_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            )
+            .run(
+              inputId,
+              ordinal,
+              ref.relativePath,
+              ref.lineStart ?? null,
+              ref.lineEnd ?? null,
+              ref.rootDirectory,
+              ref.snapshotText,
+              ref.snapshotBytes,
+              ref.snapshotSha256,
+              ref.observedAt
+            );
+        });
+      }
+      return this.getInput(inputId);
+    })();
   }
 
   withdrawInput(

@@ -68,11 +68,28 @@ export interface ChatArchiveRequest {
   readonly expectedRevision: number;
 }
 
+export interface ChatProjectRefRequest {
+  /** Relative to the chat's authorized project root; never an absolute host path. */
+  readonly relativePath: string;
+  /** 1-based inclusive; provide both or neither. */
+  readonly lineStart?: number;
+  readonly lineEnd?: number;
+}
+
+export interface ChatProjectRefView {
+  readonly relativePath: string;
+  readonly lineStart?: number;
+  readonly lineEnd?: number;
+  readonly bytes: number;
+  readonly sha256: string;
+}
+
 export interface ChatInputRequest {
   /** Caller-stable idempotency id; a retry with the same id returns the original receipt. */
   readonly inputId: Uuid;
   readonly kind: ChatInputKind;
   readonly text: string;
+  readonly projectRefs?: readonly ChatProjectRefRequest[];
 }
 
 export interface ChatInputView {
@@ -87,6 +104,7 @@ export interface ChatInputView {
   readonly executionId?: Uuid;
   readonly attemptOfInputId?: Uuid;
   readonly reasonCode?: string;
+  readonly projectRefs?: readonly ChatProjectRefView[];
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -107,6 +125,13 @@ export interface ChatInputListOptions {
 export interface ChatEditInputRequest {
   readonly expectedRevision: number;
   readonly text: string;
+  /** Omit to preserve existing refs; [] explicitly removes them. */
+  readonly projectRefs?: readonly ChatProjectRefRequest[];
+}
+
+export interface ChatProjectContext {
+  readonly authorized: boolean;
+  readonly reasonCode?: string;
 }
 
 export interface ChatWithdrawInputRequest {
@@ -162,6 +187,7 @@ export interface ChatService {
   submit(chatId: Uuid, input: ChatInputRequest): Promise<ChatInputReceipt>;
   inputs(chatId: Uuid, options?: ChatInputListOptions): Promise<readonly ChatInputView[]>;
   readInput(chatId: Uuid, inputId: Uuid): Promise<ChatInputView>;
+  projectContext(chatId: Uuid): Promise<ChatProjectContext>;
   editPending(chatId: Uuid, inputId: Uuid, request: ChatEditInputRequest): Promise<ChatInputView>;
   withdraw(chatId: Uuid, inputId: Uuid, request: ChatWithdrawInputRequest): Promise<ChatInputView>;
   retry(chatId: Uuid, inputId: Uuid, request: ChatRetryInputRequest): Promise<ChatInputReceipt>;
@@ -239,6 +265,7 @@ export interface ChatModuleOptions {
   readonly catalog?: ChatCatalogPort;
   readonly runtime?: ChatRuntimePort;
   readonly defaultWorkspaceDirectory?: string;
+  readonly projectRoots?: readonly string[];
   readonly pollIntervalMs?: number;
   readonly now?: () => string;
   readonly idFactory?: () => string;
