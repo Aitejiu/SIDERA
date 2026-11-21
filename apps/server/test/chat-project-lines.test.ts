@@ -361,6 +361,104 @@ describe('W10 A1 project text references', () => {
     }
   });
 
+  it('does not turn a replaced authorized root into a new read permission', async () => {
+    const fixture = await readyFixture();
+    const outside = path.join(fixture.root, 'outside-root');
+    mkdirSync(path.join(outside, 'chat'), { recursive: true });
+    writeFileSync(path.join(outside, 'chat', 'sample.txt'), 'OUTSIDE\n');
+    try {
+      rmSync(fixture.project, { recursive: true, force: true });
+      symlinkSync(outside, fixture.project, 'dir');
+      expect(await fixture.service.projectContext(fixture.chatId)).toEqual({
+        authorized: false,
+        reasonCode: 'project_not_authorized'
+      });
+      await expect(
+        fixture.service.submit(fixture.chatId, {
+          inputId: '32323232-3232-4232-8232-323232323232',
+          kind: 'message',
+          text: 'no drift',
+          projectRefs: [{ relativePath: 'sample.txt' }]
+        })
+      ).rejects.toMatchObject({ reasonCode: 'project_not_authorized' });
+      expect(await fixture.service.inputs(fixture.chatId)).toHaveLength(0);
+      expect(fixture.runtime.starts).toHaveLength(0);
+    } finally {
+      await close(fixture);
+    }
+  });
+
+  it('rejects a submit whose files finish reading after the module closes', async () => {
+    const fixture = await readyFixture();
+    writeFileSync(path.join(fixture.chatDirectory, 'close-gate.txt'), 'CLOSED\n');
+    try {
+      const submission = fixture.service.submit(fixture.chatId, {
+        inputId: '33333333-3333-4333-8333-333333333333',
+        kind: 'message',
+        text: 'closed during read',
+        projectRefs: [{ relativePath: 'close-gate.txt' }]
+      });
+      await fixture.service.close();
+      await expect(submission).rejects.toMatchObject({
+        code: 'chat_closed',
+        reasonCode: 'chat_closed'
+      });
+      const count = fixture.database.db
+        .prepare('SELECT COUNT(*) AS n FROM chat_inputs WHERE chat_id = ?')
+        .get(fixture.chatId) as { n: number };
+      expect(count.n).toBe(0);
+      expect(fixture.runtime.starts).toHaveLength(0);
+    } finally {
+      await close(fixture);
+    }
+  });
+
+  it('rejects a pending edit whose files finish reading after the module closes', async () => {
+    const fixture = await readyFixture();
+    writeFileSync(path.join(fixture.chatDirectory, 'first.txt'), 'FIRST\n');
+    writeFileSync(path.join(fixture.chatDirectory, 'edit-close.txt'), 'EDIT\n');
+    try {
+      await fixture.service.submit(fixture.chatId, {
+        inputId: '34343434-3434-4434-8434-343434343434',
+        kind: 'message',
+        text: 'pause'
+      });
+      await waitFor(async () => {
+        const view = await fixture.service.readInput(
+          fixture.chatId,
+          '34343434-3434-4434-8434-343434343434'
+        );
+        return view.status === 'rejected';
+      });
+      await fixture.service.submit(fixture.chatId, {
+        inputId: '35353535-3535-4535-8535-353535353535',
+        kind: 'message',
+        text: 'pending',
+        projectRefs: [{ relativePath: 'first.txt' }]
+      });
+      const pending = await fixture.service.readInput(
+        fixture.chatId,
+        '35353535-3535-4535-8535-353535353535'
+      );
+      const editing = fixture.service.editPending(fixture.chatId, pending.inputId, {
+        expectedRevision: pending.revision,
+        text: 'closed edit',
+        projectRefs: [{ relativePath: 'edit-close.txt' }]
+      });
+      await fixture.service.close();
+      await expect(editing).rejects.toMatchObject({
+        code: 'chat_closed',
+        reasonCode: 'chat_closed'
+      });
+      const row = fixture.database.db
+        .prepare('SELECT text, revision FROM chat_inputs WHERE input_id = ?')
+        .get(pending.inputId) as { text: string; revision: number };
+      expect(row).toEqual({ text: 'pending', revision: pending.revision });
+    } finally {
+      await close(fixture);
+    }
+  });
+
   it('rejects unauthorized chats before reading any project file', async () => {
     const outside = mkdtempSync(path.join(os.tmpdir(), 'workbench-outside-'));
     temporaryDirectories.push(outside);

@@ -7,8 +7,10 @@ export interface ChatDraftRecord {
   readonly projectRefs: readonly ChatProjectRef[];
 }
 
+const EMPTY: ChatDraftRecord = { text: '', revision: 0, projectRefs: [] };
 const STORAGE_PREFIX = 'workbench.chat-draft.v1:';
 const memory = new Map<string, ChatDraftRecord>();
+const persisted = new Map<string, boolean>();
 
 function storage(): Storage | null {
   try {
@@ -65,28 +67,61 @@ function parse(value: string | null): ChatDraftRecord | undefined {
   }
 }
 
+/** Distinguish a successful empty read from a denied/failed storage read. */
+function readStored(chatId: string): { ok: boolean; record?: ChatDraftRecord } {
+  const store = storage();
+  if (store === null) return { ok: false };
+  try {
+    const value = store.getItem(key(chatId));
+    if (value === null) return { ok: true };
+    const record = parse(value);
+    if (record === undefined) {
+      try {
+        store.removeItem(key(chatId));
+      } catch {
+        // Keep the visible empty draft; a later read retries the invalid key.
+      }
+      return { ok: true };
+    }
+    return { ok: true, record };
+  } catch {
+    return { ok: false };
+  }
+}
+
 /**
- * Read the browser-local draft for one chat. This is presentation state only:
- * it is never a server-accepted message and never triggers submission.
+ * Read the browser-local draft for one chat. A denied read is not cached as an
+ * empty draft; the caller may keep showing empty text, but a later call must be
+ * able to recover the stored generation instead of overwriting it.
  */
 export function loadChatDraft(chatId: string): ChatDraftRecord {
   const cached = memory.get(chatId);
   if (cached !== undefined) return cached;
-  const stored = parse(storage()?.getItem(key(chatId)) ?? null);
-  const record = stored ?? { text: '', revision: 0, projectRefs: [] };
+  const stored = readStored(chatId);
+  if (!stored.ok) {
+    persisted.set(chatId, false);
+    return EMPTY;
+  }
+  const record = stored.record ?? EMPTY;
   memory.set(chatId, record);
+  persisted.set(chatId, true);
   return record;
 }
 
 function write(chatId: string, record: ChatDraftRecord): boolean {
   const store = storage();
-  if (store === null) return false;
+  if (store === null) {
+    persisted.set(chatId, false);
+    return false;
+  }
   try {
     // An empty draft still carries its edit generation while a submission is
     // unresolved; removing the key would make a refresh look like revision 0.
     store.setItem(key(chatId), JSON.stringify(record));
+    persisted.set(chatId, true);
     return true;
   } catch {
+    persisted.set(chatId, false);
     return false;
   }
 }
@@ -99,11 +134,25 @@ function store(chatId: string, record: ChatDraftRecord): ChatDraftRecord {
 
 /**
  * Persist the exact visible draft generation before a submission claims a new
- * input id. A false result means the page cannot restore this text/revision
- * after refresh, so the caller must not POST yet.
+ * input id. A denied read is returned as failure rather than being written
+ * over as an empty draft.
  */
 export function persistChatDraft(chatId: string): boolean {
-  return write(chatId, loadChatDraft(chatId));
+  const cached = memory.get(chatId);
+  if (cached !== undefined) return write(chatId, cached);
+  const stored = readStored(chatId);
+  if (!stored.ok) {
+    persisted.set(chatId, false);
+    return false;
+  }
+  const record = stored.record ?? EMPTY;
+  memory.set(chatId, record);
+  persisted.set(chatId, true);
+  return true;
+}
+
+export function isChatDraftPersisted(chatId: string): boolean {
+  return persisted.get(chatId) === true;
 }
 
 /**
@@ -133,6 +182,26 @@ export function clearChatDraft(chatId: string): boolean {
   if (!write(chatId, record)) return false;
   memory.set(chatId, record);
   return true;
+}
+
+/**
+ * Restore a submitted snapshot only when the draft module has no usable newer
+ * generation. The caller decides that condition; a successful write is
+ * required before any pending identity is removed.
+ */
+export function restoreChatDraft(
+  chatId: string,
+  text: string,
+  refs: readonly ChatProjectRef[]
+): ChatDraftRecord | undefined {
+  const record: ChatDraftRecord = {
+    text,
+    revision: loadChatDraft(chatId).revision + 1,
+    projectRefs: refs
+  };
+  if (!write(chatId, record)) return undefined;
+  memory.set(chatId, record);
+  return record;
 }
 
 /** True only while the draft is still the exact submitted text generation. */

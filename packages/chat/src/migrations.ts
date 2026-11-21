@@ -102,9 +102,7 @@ export const chatMigrations: readonly ModuleMigration[] = [
         observed_at TEXT NOT NULL,
         PRIMARY KEY (input_id, ordinal),
         FOREIGN KEY (input_id) REFERENCES chat_inputs(input_id)
-      );`,
-      `CREATE INDEX chat_input_project_refs_input_idx
-       ON chat_input_project_refs(input_id, ordinal);`
+      );`
     ]
   }
 ];

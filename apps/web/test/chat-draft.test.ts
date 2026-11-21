@@ -135,6 +135,59 @@ describe('browser-local chat draft storage', () => {
     });
   });
 
+  it('does not cache a denied getter read as an empty draft', async () => {
+    window.sessionStorage.setItem(
+      'workbench.chat-draft.v1:read-chat',
+      JSON.stringify({
+        text: 'stored text',
+        revision: 4,
+        projectRefs: [{ relativePath: 'src/app.ts', lineStart: 1, lineEnd: 2 }]
+      })
+    );
+    const getter = vi
+      .spyOn(window, 'sessionStorage', 'get')
+      .mockImplementation(() => {
+        throw new DOMException('denied', 'SecurityError');
+      });
+    vi.resetModules();
+    const denied = await import('../src/features/chat/draft.js');
+    expect(denied.loadChatDraft('read-chat')).toEqual({
+      text: '',
+      revision: 0,
+      projectRefs: []
+    });
+    expect(denied.isChatDraftPersisted('read-chat')).toBe(false);
+    getter.mockRestore();
+    expect(denied.loadChatDraft('read-chat')).toEqual({
+      text: 'stored text',
+      revision: 4,
+      projectRefs: [{ relativePath: 'src/app.ts', lineStart: 1, lineEnd: 2 }]
+    });
+    expect(denied.isChatDraftPersisted('read-chat')).toBe(true);
+  });
+
+  it('does not throw or cache when the exact draft getItem is denied', async () => {
+    window.sessionStorage.setItem(
+      'workbench.chat-draft.v1:item-chat',
+      JSON.stringify({ text: 'item text', revision: 2, projectRefs: [] })
+    );
+    const original = Storage.prototype.getItem;
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (
+      this: Storage,
+      key: string
+    ) {
+      if (key.startsWith('workbench.chat-draft.v1:')) {
+        throw new DOMException('denied', 'SecurityError');
+      }
+      return original.call(this, key);
+    });
+    vi.resetModules();
+    const denied = await import('../src/features/chat/draft.js');
+    expect(denied.loadChatDraft('item-chat').text).toBe('');
+    vi.restoreAllMocks();
+    expect(denied.loadChatDraft('item-chat').text).toBe('item text');
+  });
+
   it('keeps the visible draft when browser storage rejects the write', async () => {
     const original = Storage.prototype.setItem;
     vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (

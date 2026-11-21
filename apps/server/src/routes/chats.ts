@@ -22,6 +22,12 @@ function string(value: unknown, field: string): string {
   }
   return value;
 }
+function textValue(value: unknown): string {
+  if (typeof value !== 'string') {
+    throw new ChatModuleError('invalid_request', "'text' must be a string.");
+  }
+  return value;
+}
 function optionalString(value: unknown, field: string): string | undefined {
   return value === undefined ? undefined : string(value, field);
 }
@@ -166,7 +172,7 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
       {
         inputId: string(body.inputId, 'inputId'),
         kind,
-        text: typeof body.text === 'string' ? body.text : '',
+        text: textValue(body.text),
         ...(body.projectRefs === undefined ? {} : { projectRefs: body.projectRefs as readonly ChatProjectRefRequest[] })
       }
     );
@@ -211,7 +217,7 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
         string((request.params as { inputId?: string }).inputId, 'inputId'),
         {
           expectedRevision: revision(body.expectedRevision),
-          text: typeof body.text === 'string' ? body.text : '',
+          text: textValue(body.text),
           ...(body.projectRefs === undefined ? {} : { projectRefs: body.projectRefs as readonly ChatProjectRefRequest[] })
         }
       )

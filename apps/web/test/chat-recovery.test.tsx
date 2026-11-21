@@ -10,7 +10,8 @@ import type { ChatSummary, RoleSummary } from '../src/features/chat/types.js';
 const api = vi.hoisted(() => ({
   submitInput: vi.fn(),
   getInput: vi.fn(),
-  getProjectContext: vi.fn()
+  getProjectContext: vi.fn(),
+  editInput: vi.fn()
 }));
 
 vi.mock('../src/shared/api/client.js', async (importOriginal) => {
@@ -21,7 +22,8 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
       ...actual.chatApi,
       submitInput: api.submitInput,
       getInput: api.getInput,
-      getProjectContext: api.getProjectContext
+      getProjectContext: api.getProjectContext,
+      editInput: api.editInput
     }
   };
 });
@@ -71,7 +73,13 @@ const role: RoleSummary = {
 };
 
 const { ChatWorkspace } = await import('../src/features/chat/ChatWorkspace.js');
-const { clearPendingSubmissions, getPendingSubmission, markPendingSubmissionUnknown, setPendingSubmission } =
+const {
+  clearPendingSubmissions,
+  getPendingSubmission,
+  markPendingSubmissionUnknown,
+  setPendingSubmission,
+  settlePendingSubmission
+} =
   await import('../src/features/chat/pendingSubmissions.js');
 const { clearChatDraft, loadChatDraft, updateChatDraft } = await import(
   '../src/features/chat/draft.js'
@@ -85,6 +93,7 @@ beforeEach(() => {
   data.inputs = [];
   api.submitInput.mockReset();
   api.getInput.mockReset();
+  api.editInput.mockReset();
   api.getProjectContext.mockReset().mockResolvedValue({ authorized: true });
 });
 
@@ -228,6 +237,7 @@ describe('W10 D1 draft recovery boundaries', () => {
     expect(api.submitInput).not.toHaveBeenCalled();
     expect(screen.getByText(/本页未能保存当前草稿/)).toBeVisible();
     expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('不能丢的草稿');
+    expect(screen.getByText(/草稿尚未保存到本页/)).toBeVisible();
     expect(getPendingSubmission(chatValue.chatId)).toBeNull();
 
     vi.restoreAllMocks();
@@ -497,6 +507,189 @@ describe('W10 D1 draft recovery boundaries', () => {
     expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('需要缩短的正文');
     expect(getPendingSubmission(chatValue.chatId)).toBeNull();
     expect(screen.queryByText(/上次发送结果未确认/)).toBeNull();
+  });
+
+  it('keeps a later edit that failed to persist when the original ACK arrives', async () => {
+    let resolveSubmit: (() => void) | undefined;
+    api.submitInput.mockImplementation(
+      async (_chatId: string, input: { inputId: string }) =>
+        await new Promise((resolve) => {
+          resolveSubmit = () =>
+            resolve({ inputId: input.inputId, chatId: chatValue.chatId, status: 'accepted' });
+        })
+    );
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.type(screen.getByLabelText('给 恢复角色 发消息'), 'original text');
+    await user.click(screen.getByRole('button', { name: '发送消息' }));
+    await waitFor(() => expect(resolveSubmit).toBeDefined());
+
+    const original = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string
+    ) {
+      if (key.startsWith('workbench.chat-draft.v1:')) {
+        throw new DOMException('denied', 'SecurityError');
+      }
+      return original.call(this, key, value);
+    });
+    await user.type(screen.getByLabelText('给 恢复角色 发消息'), ' later edit');
+    expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('original text later edit');
+    resolveSubmit!();
+    await waitFor(() => expect(screen.getByText(/未能保存当前草稿/)).toBeVisible());
+    expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('original text later edit');
+    expect(getPendingSubmission(chatValue.chatId)).toMatchObject({ phase: 'unknown' });
+
+    vi.restoreAllMocks();
+    api.getInput.mockResolvedValue({
+      inputId: getPendingSubmission(chatValue.chatId)!.inputId,
+      chatId: chatValue.chatId,
+      kind: 'message',
+      text: 'original text',
+      status: 'succeeded',
+      queueOrder: 1,
+      revision: 2,
+      createdAt: '2026-11-21T00:00:00.000Z',
+      updatedAt: '2026-11-21T00:00:00.000Z'
+    });
+    await user.click(screen.getByRole('button', { name: '核对原提交' }));
+    await waitFor(() => expect(getPendingSubmission(chatValue.chatId)).toBeNull());
+    expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('original text later edit');
+    expect(
+      JSON.parse(
+        window.sessionStorage.getItem(`workbench.chat-draft.v1:${chatValue.chatId}`) ?? '{}'
+      ).text
+    ).toBe('original text later edit');
+  });
+
+  it('restores the submitted snapshot when only the pending copy remains', async () => {
+    const { ApiError } = await import('../src/shared/api/client.js');
+    clearChatDraft(chatValue.chatId);
+    const missingRevision = loadChatDraft(chatValue.chatId).revision + 5;
+    setPendingSubmission(chatValue.chatId, {
+      inputId: 'snapshot-only',
+      snapshot: 'only submitted text',
+      phase: 'unknown',
+      draftRevision: missingRevision,
+      projectRefs: [{ relativePath: 'src/app.ts', lineStart: 1, lineEnd: 2 }]
+    });
+    api.getInput.mockRejectedValue(
+      new ApiError(404, 'input_not_found', 'The input was not found.')
+    );
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: '核对原提交' }));
+    await waitFor(() => expect(screen.getByText(/原提交未找到/)).toBeVisible());
+    expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('only submitted text');
+    expect(screen.getByText('src/app.ts:1-2')).toBeVisible();
+    expect(getPendingSubmission(chatValue.chatId)).toBeNull();
+  });
+
+  it('does not restore the submitted snapshot over a real later empty edit', async () => {
+    const { ApiError } = await import('../src/shared/api/client.js');
+    updateChatDraft(chatValue.chatId, 'old submitted text');
+    const submitted = loadChatDraft(chatValue.chatId);
+    setPendingSubmission(chatValue.chatId, {
+      inputId: 'empty-later',
+      snapshot: 'old submitted text',
+      phase: 'unknown',
+      draftRevision: submitted.revision
+    });
+    updateChatDraft(chatValue.chatId, '');
+    api.getInput.mockRejectedValue(
+      new ApiError(404, 'input_not_found', 'The input was not found.')
+    );
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: '核对原提交' }));
+    await waitFor(() => expect(screen.getByText(/原提交未找到/)).toBeVisible());
+    expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('');
+    expect(getPendingSubmission(chatValue.chatId)).toBeNull();
+  });
+
+  it('ignores a late GET from a remount before it can clear a newer same-text submission', async () => {
+    let resolveOld: ((value: unknown) => void) | undefined;
+    api.getInput.mockImplementation(
+      async () =>
+        await new Promise((resolve) => {
+          resolveOld = resolve;
+        })
+    );
+    updateChatDraft(chatValue.chatId, 'same text version');
+    const draft = loadChatDraft(chatValue.chatId);
+    setPendingSubmission(chatValue.chatId, {
+      inputId: 'old-get',
+      snapshot: 'same text version',
+      phase: 'unknown',
+      draftRevision: draft.revision
+    });
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: '核对原提交' }));
+    await waitFor(() => expect(resolveOld).toBeDefined());
+    cleanup();
+    expect(settlePendingSubmission(chatValue.chatId, 'old-get')).toBe(true);
+    setPendingSubmission(chatValue.chatId, {
+      inputId: 'new-submit',
+      snapshot: 'same text version',
+      phase: 'unknown',
+      draftRevision: draft.revision
+    });
+    resolveOld!({
+      inputId: 'old-get',
+      chatId: chatValue.chatId,
+      kind: 'message',
+      text: 'same text version',
+      status: 'succeeded',
+      queueOrder: 1,
+      revision: 2,
+      createdAt: '2026-11-21T00:00:00.000Z',
+      updatedAt: '2026-11-21T00:00:00.000Z'
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(loadChatDraft(chatValue.chatId).text).toBe('same text version');
+    expect(getPendingSubmission(chatValue.chatId)?.inputId).toBe('new-submit');
+  });
+
+  it('allows saving an empty body when the pending input already has project refs', async () => {
+    data.inputs = [
+      {
+        inputId: 'pending-refs',
+        chatId: chatValue.chatId,
+        kind: 'message',
+        text: 'with refs',
+        status: 'pending',
+        queueOrder: 1,
+        revision: 1,
+        projectRefs: [
+          {
+            relativePath: 'src/app.ts',
+            lineStart: 1,
+            lineEnd: 2,
+            bytes: 12,
+            sha256: 'b'.repeat(64)
+          }
+        ],
+        createdAt: '2026-11-21T00:00:00.000Z',
+        updatedAt: '2026-11-21T00:00:00.000Z'
+      }
+    ];
+    api.editInput.mockResolvedValue({ ...data.inputs[0], text: '', revision: 2 });
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: '编辑' }));
+    await user.clear(screen.getByLabelText('编辑排队中的消息'));
+    const save = screen.getByRole('button', { name: '保存' });
+    expect(save).toBeEnabled();
+    await user.click(save);
+    await waitFor(() =>
+      expect(api.editInput).toHaveBeenCalledWith(chatValue.chatId, 'pending-refs', {
+        expectedRevision: 1,
+        text: ''
+      })
+    );
   });
 
   it('shows stored project references on the user turn', () => {

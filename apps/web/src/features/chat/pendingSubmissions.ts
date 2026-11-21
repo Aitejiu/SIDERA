@@ -1,3 +1,5 @@
+import type { ChatProjectRef } from './types.js';
+
 export type PendingPhase = 'submitting' | 'unknown';
 
 export interface PendingSubmission {
@@ -6,6 +8,8 @@ export interface PendingSubmission {
   readonly phase: PendingPhase;
   /** Revision of the draft snapshot; optional for legacy in-memory callers. */
   readonly draftRevision?: number;
+  /** Fallback copy of the selected refs when the draft key itself is lost. */
+  readonly projectRefs?: readonly ChatProjectRef[];
 }
 
 const STORAGE_PREFIX = 'workbench.chat-pending.v1:';
@@ -25,6 +29,30 @@ function key(chatId: string): string {
   return `${STORAGE_PREFIX}${chatId}`;
 }
 
+function parseProjectRefs(value: unknown): readonly ChatProjectRef[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const refs: ChatProjectRef[] = [];
+  for (const entry of value) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return undefined;
+    const raw = entry as Record<string, unknown>;
+    if (typeof raw.relativePath !== 'string' || raw.relativePath === '') return undefined;
+    const lineStart =
+      typeof raw.lineStart === 'number' && Number.isSafeInteger(raw.lineStart) && raw.lineStart > 0
+        ? raw.lineStart
+        : undefined;
+    const lineEnd =
+      typeof raw.lineEnd === 'number' && Number.isSafeInteger(raw.lineEnd) && raw.lineEnd > 0
+        ? raw.lineEnd
+        : undefined;
+    if ((lineStart === undefined) !== (lineEnd === undefined)) return undefined;
+    refs.push({
+      relativePath: raw.relativePath,
+      ...(lineStart === undefined ? {} : { lineStart, lineEnd })
+    });
+  }
+  return refs;
+}
+
 function parsePending(value: string | null): PendingSubmission | undefined {
   if (value === null) return undefined;
   try {
@@ -37,13 +65,15 @@ function parsePending(value: string | null): PendingSubmission | undefined {
     ) {
       return undefined;
     }
+    const refs = parseProjectRefs(parsed.projectRefs);
     return {
       inputId: parsed.inputId,
       snapshot: parsed.snapshot,
       phase: parsed.phase,
       ...(typeof parsed.draftRevision === 'number'
         ? { draftRevision: parsed.draftRevision }
-        : {})
+        : {}),
+      ...(refs === undefined ? {} : { projectRefs: refs })
     };
   } catch {
     return undefined;
@@ -88,16 +118,15 @@ function ensureHydrated(): boolean {
     for (const storageKey of keys) {
       if (!storageKey.startsWith(STORAGE_PREFIX)) continue;
       const chatId = storageKey.slice(STORAGE_PREFIX.length);
+      // A live identity registered through the exact key while enumeration was
+      // denied must keep its submitting phase; hydration only fills gaps.
+      if (pendingByChat.has(chatId)) continue;
       const pending = parsePending(store.getItem(storageKey));
       if (pending === undefined) {
         store.removeItem(storageKey);
         continue;
       }
-      const next = reloaded(pending);
-      pendingByChat.set(chatId, next);
-      // If this write fails, the stored phase is still safe: reload converts
-      // submitting to unknown again. Keep the in-memory identity blocking.
-      persist(chatId, next);
+      pendingByChat.set(chatId, reloaded(pending));
     }
     hydrated = true;
     return true;
@@ -140,7 +169,6 @@ export function refreshPendingSubmission(chatId: string): PendingSubmission | nu
     }
     const pending = reloaded(parsed);
     pendingByChat.set(chatId, pending);
-    persist(chatId, pending);
     emit();
     return pending;
   } catch {
@@ -187,9 +215,7 @@ export function markPendingSubmissionUnknown(chatId: string, inputId: string): b
   const current = pendingByChat.get(chatId);
   if (current === undefined || current.inputId !== inputId) return false;
   if (current.phase === 'unknown') return true;
-  const next: PendingSubmission = { ...current, phase: 'unknown' };
-  pendingByChat.set(chatId, next);
-  persist(chatId, next);
+  pendingByChat.set(chatId, { ...current, phase: 'unknown' });
   emit();
   return true;
 }

@@ -198,6 +198,30 @@ describe('pending submission identity ownership', () => {
     expect(getPendingSubmission('chat-a')).toBeNull();
   });
 
+  it('does not downgrade a live submitting identity when enumeration recovers', async () => {
+    const keySpy = vi.spyOn(Storage.prototype, 'key').mockImplementation(() => {
+      throw new DOMException('enumeration denied', 'SecurityError');
+    });
+    vi.resetModules();
+    const mod = await import('../src/features/chat/pendingSubmissions.js');
+    expect(
+      mod.setPendingSubmission('chat-live', {
+        inputId: 'live-held',
+        snapshot: 'held',
+        phase: 'submitting',
+        draftRevision: 3
+      })
+    ).toBe(true);
+    keySpy.mockRestore();
+    expect(mod.getPendingSubmission('chat-live')).toMatchObject({
+      inputId: 'live-held',
+      phase: 'submitting'
+    });
+    expect(mod.refreshPendingSubmission('chat-live')?.phase).toBe('submitting');
+    expect(mod.getPendingSubmission('chat-live')?.phase).toBe('submitting');
+    mod.clearPendingSubmissions();
+  });
+
   it('rejects a send when the original input identity cannot be persisted', () => {
     const original = Storage.prototype.setItem;
     vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (

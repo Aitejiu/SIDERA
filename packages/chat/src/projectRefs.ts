@@ -102,7 +102,7 @@ function isWithin(root: string, child: string): boolean {
   return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
 }
 
-function canonicalDirectory(value: string): string | undefined {
+export function canonicalProjectRoot(value: string): string | undefined {
   try {
     const resolved = realpathSync(value);
     return statSync(resolved).isDirectory() ? resolved : undefined;
@@ -117,21 +117,19 @@ export interface AuthorizedProjectDirectory {
 }
 
 /**
- * The chat directory only narrows an explicitly authorized root. A chat that
- * was merely created with an arbitrary absolute directory does not gain read
- * access, and an unreadable or removed directory never becomes a root.
+ * The chat directory only narrows an explicitly authorized root. The caller
+ * passes roots that were fixed at host authorization and are still the same
+ * real directories; this function never turns a later symlink target into a
+ * new authorization.
  */
 export function authorizedProjectDirectory(
-  chatDirectory: string | undefined,
-  defaultWorkspaceDirectory: string,
-  projectRoots: readonly string[]
+  effectiveDirectory: string,
+  roots: readonly string[]
 ): AuthorizedProjectDirectory | undefined {
-  const effective = chatDirectory ?? defaultWorkspaceDirectory;
-  const directory = canonicalDirectory(effective);
+  const directory = canonicalProjectRoot(effectiveDirectory);
   if (directory === undefined) return undefined;
-  for (const candidate of [defaultWorkspaceDirectory, ...projectRoots]) {
-    const root = canonicalDirectory(candidate);
-    if (root !== undefined && isWithin(root, directory)) {
+  for (const root of roots) {
+    if (isWithin(root, directory)) {
       return { directory, rootDirectory: root };
     }
   }

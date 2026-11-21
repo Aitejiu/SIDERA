@@ -22,6 +22,7 @@ function renderComposer(overrides: Partial<Parameters<typeof ChatComposer>[0]> =
     projectRefs: [],
     onProjectRefsChange: vi.fn(),
     projectContext: { authorized: true },
+    draftUnsaved: false,
     onSend,
     onStop,
     sending: false,
@@ -83,6 +84,7 @@ describe('chat composer', () => {
         projectRefs={[]}
         onProjectRefsChange={() => undefined}
         projectContext={{ authorized: true }}
+        draftUnsaved={false}
         onSend={async () => undefined}
         onStop={onStop}
         sending={false}

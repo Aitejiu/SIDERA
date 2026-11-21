@@ -10,6 +10,7 @@ interface ChatComposerProps {
   readonly projectRefs: readonly ChatProjectRef[];
   readonly onProjectRefsChange: (refs: readonly ChatProjectRef[]) => void;
   readonly projectContext: ChatProjectContext | null;
+  readonly draftUnsaved: boolean;
   readonly onSend: (text: string, refs: readonly ChatProjectRef[]) => Promise<void>;
   readonly onStop: () => Promise<void>;
   readonly sending: boolean;
@@ -73,6 +74,7 @@ export function ChatComposer({
   projectRefs,
   onProjectRefsChange,
   projectContext,
+  draftUnsaved,
   onSend,
   onStop,
   sending,
@@ -149,6 +151,11 @@ export function ChatComposer({
       {directoryCommand ? (
         <p className="composer-hint" role="status">
           `/cd` 目录切换将在 W11 开放；当前输入已保留，不会作为普通提示发送。
+        </p>
+      ) : null}
+      {draftUnsaved ? (
+        <p className="composer-hint" role="status">
+          草稿尚未保存到本页；可见文字仍在，恢复浏览器存储后可显式重试。
         </p>
       ) : null}
       <div className={`composer${running ? ' composer--running' : ''}`}>

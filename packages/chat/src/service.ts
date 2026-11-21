@@ -26,6 +26,7 @@ import { ChatModuleError } from './contracts.js';
 import {
   assertPromptBudget,
   authorizedProjectDirectory,
+  canonicalProjectRoot,
   composePrompt,
   normalizeProjectRefs,
   resolveProjectRefs,
@@ -104,6 +105,7 @@ export class ChatServiceImpl implements ChatService {
   readonly #runtime: ChatRuntimePort;
   readonly #defaultWorkspaceDirectory: string;
   readonly #projectRoots: readonly string[];
+  #defaultWorkspaceRoot: string | undefined;
   readonly #pollIntervalMs: number;
   readonly #now: () => string;
   readonly #idFactory: () => string;
@@ -125,7 +127,14 @@ export class ChatServiceImpl implements ChatService {
     this.#catalog = options.catalog;
     this.#runtime = options.runtime;
     this.#defaultWorkspaceDirectory = options.defaultWorkspaceDirectory;
-    this.#projectRoots = options.projectRoots ?? [];
+    this.#defaultWorkspaceRoot = canonicalProjectRoot(options.defaultWorkspaceDirectory);
+    this.#projectRoots = (options.projectRoots ?? []).map((root) => {
+      const canonical = canonicalProjectRoot(root);
+      if (canonical === undefined) {
+        throw new Error(`projectRoots must contain existing directories: '${root}'.`);
+      }
+      return canonical;
+    });
     this.#pollIntervalMs = Math.max(20, options.pollIntervalMs ?? 250);
     this.#now = options.now ?? (() => new Date().toISOString());
     this.#idFactory = options.idFactory ?? randomUUID;
@@ -261,11 +270,7 @@ export class ChatServiceImpl implements ChatService {
     }
     let refs: Awaited<ReturnType<typeof resolveProjectRefs>> = [];
     if (hasRefs) {
-      const authorized = authorizedProjectDirectory(
-        chat.directory,
-        this.#defaultWorkspaceDirectory,
-        this.#projectRoots
-      );
+      const authorized = this.#authorizedProjectDirectory(chat);
       if (!authorized) {
         throw new ChatModuleError(
           'invalid_request',
@@ -289,6 +294,7 @@ export class ChatServiceImpl implements ChatService {
     }
     let row: ChatInputRow;
     try {
+      this.#assertOpen();
       // File resolution yields; the chat may have been archived while the reads
       // were in flight. Recheck synchronously before insert so an archived chat
       // never gains a newly accepted input.
@@ -390,14 +396,31 @@ export class ChatServiceImpl implements ChatService {
     throw new ChatModuleError('input_not_found', 'The input was not found.', 'input_not_found');
   }
 
+  #projectRootsNow(): readonly string[] {
+    const roots: string[] = [];
+    for (const root of this.#projectRoots) {
+      if (canonicalProjectRoot(root) === root) roots.push(root);
+    }
+    if (
+      this.#defaultWorkspaceRoot !== undefined &&
+      canonicalProjectRoot(this.#defaultWorkspaceRoot) === this.#defaultWorkspaceRoot
+    ) {
+      roots.push(this.#defaultWorkspaceRoot);
+    }
+    return roots;
+  }
+
+  #authorizedProjectDirectory(chat: ChatRow): ReturnType<typeof authorizedProjectDirectory> {
+    return authorizedProjectDirectory(
+      chat.directory ?? this.#defaultWorkspaceDirectory,
+      this.#projectRootsNow()
+    );
+  }
+
   async projectContext(chatId: string): Promise<ChatProjectContext> {
     this.#assertOpen();
     const chat = this.#chat(chatId);
-    const authorized = authorizedProjectDirectory(
-      chat.directory,
-      this.#defaultWorkspaceDirectory,
-      this.#projectRoots
-    );
+    const authorized = this.#authorizedProjectDirectory(chat);
     return authorized === undefined
       ? { authorized: false, reasonCode: 'project_not_authorized' }
       : { authorized: true };
@@ -425,11 +448,7 @@ export class ChatServiceImpl implements ChatService {
       request.projectRefs === undefined ? undefined : normalizeProjectRefs(request.projectRefs);
     let refs: Awaited<ReturnType<typeof resolveProjectRefs>> | undefined;
     if (selections !== undefined && selections.length > 0) {
-      const authorized = authorizedProjectDirectory(
-        chat.directory,
-        this.#defaultWorkspaceDirectory,
-        this.#projectRoots
-      );
+      const authorized = this.#authorizedProjectDirectory(chat);
       if (!authorized) {
         throw new ChatModuleError(
           'invalid_request',
@@ -450,6 +469,7 @@ export class ChatServiceImpl implements ChatService {
     const text =
       effectiveRefs.length > 0 ? request.text : assertText(request.text, 'text');
     assertPromptBudget(text, effectiveRefs);
+    this.#assertOpen();
     if (this.#store.getChat(chatId)?.status === 'archived') {
       throw new ChatModuleError('chat_archived', 'Archived chats are read-only.', 'chat_archived');
     }

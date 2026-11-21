@@ -5,10 +5,10 @@ import path from 'node:path';
 import Fastify from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type { ChatModule } from '@workbench/chat';
+import { ChatModuleError, type ChatModule } from '@workbench/chat';
 
 import { resolveServerConfig, WorkbenchConfigError } from '../src/config.js';
-import { registerChatRoutes } from '../src/routes/chats.js';
+import { chatErrorStatus, registerChatRoutes } from '../src/routes/chats.js';
 
 const CHAT_ID = '00000000-0000-4000-8000-000000000001';
 const INPUT_ID = '00000000-0000-4000-8000-000000000002';
@@ -46,6 +46,14 @@ describe('W10 A1 chat project HTTP surface', () => {
     }));
     const projectContext = vi.fn(async () => ({ authorized: true }));
     const app = Fastify();
+    app.setErrorHandler((error, _request, reply) => {
+      if (error instanceof ChatModuleError) {
+        return reply
+          .code(chatErrorStatus(error))
+          .send({ error: error.reasonCode ?? error.code, message: error.message });
+      }
+      throw error;
+    });
     registerChatRoutes(app, {
       service: { submit, editPending, projectContext }
     } as unknown as ChatModule);
@@ -83,6 +91,41 @@ describe('W10 A1 chat project HTTP surface', () => {
       expect(editPending).toHaveBeenCalledWith(CHAT_ID, INPUT_ID, {
         expectedRevision: 1,
         text: 'edited',
+        projectRefs: []
+      });
+
+      submit.mockClear();
+      editPending.mockClear();
+      const badSubmit = await app.inject({
+        method: 'POST',
+        url: `/api/chats/${CHAT_ID}/inputs`,
+        payload: {
+          inputId: INPUT_ID,
+          kind: 'message',
+          text: 7,
+          projectRefs: [{ relativePath: 'README.md' }]
+        }
+      });
+      expect(badSubmit.statusCode).toBe(400);
+      expect(submit).not.toHaveBeenCalled();
+
+      const badEdit = await app.inject({
+        method: 'PATCH',
+        url: `/api/chats/${CHAT_ID}/inputs/${INPUT_ID}`,
+        payload: { expectedRevision: 1, text: null, projectRefs: [] }
+      });
+      expect(badEdit.statusCode).toBe(400);
+      expect(editPending).not.toHaveBeenCalled();
+
+      const emptyEdit = await app.inject({
+        method: 'PATCH',
+        url: `/api/chats/${CHAT_ID}/inputs/${INPUT_ID}`,
+        payload: { expectedRevision: 1, text: '', projectRefs: [] }
+      });
+      expect(emptyEdit.statusCode).toBe(200);
+      expect(editPending).toHaveBeenCalledWith(CHAT_ID, INPUT_ID, {
+        expectedRevision: 1,
+        text: '',
         projectRefs: []
       });
 

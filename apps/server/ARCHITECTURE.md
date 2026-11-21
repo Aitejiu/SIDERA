@@ -18,7 +18,7 @@
 
 关闭时缓存同一个清理 Promise：先关闭 Chat 的本模块接入/观察并释放其自有 HTTP 等待（不阻塞在可能依赖 Runtime 收尾的调用上），再停止 Fastify 接入并等待现有 handler，随后调用本次 `RuntimeModule.close()` 释放 owned native 进程，最后关闭 DB、释放锁。任一步失败仍继续后续清理并保留首个错误；并发和重复调用等待同一结果。启动 bind 或装配失败同样按该顺序关闭本次资源；`createWorkbenchApp` 对显式注入的 modules 承担同一生命周期责任。
 
-数据目录默认 macOS `~/Library/Application Support/Agent Workbench`，可用 `WORKBENCH_DATA_DIR` 显式覆盖；不读取或改写 OpenCode 全局配置。端口默认 `4519`（`WORKBENCH_PORT`），Web 构建目录可用 `WORKBENCH_WEB_DIST` 覆盖。项目文本引用只由启动方通过绝对、存在的 `WORKBENCH_PROJECT_ROOT` 授予一个额外根；HTTP 请求不能扩大该范围，未设置时只有服务自建的聊天工作区可读。W06/W07/W08 B1 的最小静态SPA fallback：构建目录存在时，GET `/chats`、`/roles`、`/runtimes`、`/runtime-configs`、`/skills`及其单ID详情，和GET `/connections`返回现有`index.html`；`/api` 未命中仍 JSON 404，缺失静态资源仍 404，非 GET 不 fallback，其他路由不猜业务对象。Skills 页面只消费现有资源/包 HTTP，不新增服务端业务路由。
+数据目录默认 macOS `~/Library/Application Support/Agent Workbench`，可用 `WORKBENCH_DATA_DIR` 显式覆盖；不读取或改写 OpenCode 全局配置。端口默认 `4519`（`WORKBENCH_PORT`），Web 构建目录可用 `WORKBENCH_WEB_DIST` 覆盖。项目文本引用只由启动方通过绝对、存在的 `WORKBENCH_PROJECT_ROOT` 授予一个额外根；HTTP 请求不能扩大该范围，未设置时只有服务自建的聊天工作区可读。启动装配在创建 Chat 服务前创建 `dataDir/chat-workspace`；授权根在服务构造时固定，运行中链接替换只会导致拒绝，不会扩权。W06/W07/W08 B1 的最小静态SPA fallback：构建目录存在时，GET `/chats`、`/roles`、`/runtimes`、`/runtime-configs`、`/skills`及其单ID详情，和GET `/connections`返回现有`index.html`；`/api` 未命中仍 JSON 404，缺失静态资源仍 404，非 GET 不 fallback，其他路由不猜业务对象。Skills 页面只消费现有资源/包 HTTP，不新增服务端业务路由。
 
 ## 公开入口
 
@@ -28,7 +28,7 @@
 
 ## 配置/角色/凭据 HTTP
 
-聊天输入可带有序 `projectRefs: [{relativePath,lineStart?,lineEnd?}]`（1 起始、包含两端），服务在受理时读取并通过 `GET /api/chats/:chatId/project-context` 暴露该聊天是否有读授权。引用只在授权根与聊天目录的交集内解析，使用同 fd 的常规文件检查、O_NONBLOCK/O_NOFOLLOW_ANY 与字节预算；不接受绝对路径、目录、设备、管道、二进制或越界行号。
+聊天输入可带有序 `projectRefs: [{relativePath,lineStart?,lineEnd?}]`（1 起始、包含两端），服务在受理时读取并通过 `GET /api/chats/:chatId/project-context` 暴露该聊天是否有读授权。POST/PATCH 的 `text` 必须是 JSON 字符串；显式 `''` 只与非空引用一起合法，缺失/null/number/object 在服务前拒绝。引用只在授权根与聊天目录的交集内解析，使用同 fd 的常规文件检查、O_NONBLOCK/O_NOFOLLOW_ANY 与字节预算；不接受绝对路径、目录、设备、管道、二进制或越界行号。
 
 同源 `/api` 路由只映射 catalog 公开入口：
 

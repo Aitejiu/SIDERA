@@ -264,6 +264,10 @@ export async function createWorkbenchApp(
     });
     const openedDatabase = database;
 
+    mkdirSync(path.join(options.dataDir, 'chat-workspace'), {
+      recursive: true,
+      mode: 0o700
+    });
     modules =
       options.modules ??
       createWorkbenchModules({
@@ -321,10 +325,6 @@ export async function createWorkbenchApp(
           : { chatPollIntervalMs: options.chatPollIntervalMs })
       });
     const openedModules = modules;
-    mkdirSync(path.join(options.dataDir, 'chat-workspace'), {
-      recursive: true,
-      mode: 0o700
-    });
 
     app = Fastify({ logger: options.logger ?? false });
     registerLocalWriteGuard(app);

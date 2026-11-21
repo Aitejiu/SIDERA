@@ -28,8 +28,10 @@ import { ChatSettingsDialog } from './ChatSettingsDialog.js';
 import {
   clearChatDraft,
   draftIsSubmittedSnapshot,
+  isChatDraftPersisted,
   loadChatDraft,
   persistChatDraft,
+  restoreChatDraft,
   updateChatDraft
 } from './draft.js';
 import {
@@ -366,7 +368,10 @@ function ChatMessages({
                         <button
                           type="button"
                           className="primary-button"
-                          disabled={pendingBusy === turn.input.inputId || editText.trim() === ''}
+                          disabled={
+                            pendingBusy === turn.input.inputId ||
+                            (editText.trim() === '' && (turn.input.projectRefs?.length ?? 0) === 0)
+                          }
                           onClick={async () => {
                             setEditError(null);
                             try {
@@ -605,6 +610,7 @@ export function ChatWorkspace({
   const [draftRefs, setDraftRefs] = useState<readonly ChatProjectRef[]>(
     () => loadChatDraft(chat.chatId).projectRefs
   );
+  const [draftUnsaved, setDraftUnsaved] = useState(false);
   const [projectContext, setProjectContext] = useState<ChatProjectContext | null>(null);
   const draftRevisionRef = useRef(loadChatDraft(chat.chatId).revision);
   const [sending, setSending] = useState(false);
@@ -745,6 +751,7 @@ export function ChatWorkspace({
     draftRevisionRef.current = stored.revision;
     setDraft(stored.text);
     setDraftRefs(stored.projectRefs);
+    setDraftUnsaved(false);
     setSendError(null);
     setStopNotice(null);
     setActionError(null);
@@ -781,6 +788,7 @@ export function ChatWorkspace({
     const stored = updateChatDraft(chat.chatId, value);
     draftRevisionRef.current = stored.revision;
     setDraft(value);
+    setDraftUnsaved(!isChatDraftPersisted(chat.chatId));
     if (sendError) setSendError(null);
   };
 
@@ -788,19 +796,25 @@ export function ChatWorkspace({
     const stored = updateChatDraft(chat.chatId, draft, refs);
     draftRevisionRef.current = stored.revision;
     setDraftRefs(refs);
+    setDraftUnsaved(!isChatDraftPersisted(chat.chatId));
     if (sendError) setSendError(null);
   };
 
   /**
    * Remove the pending identity only after the draft action it belongs to is
-   * durable. A changed draft is never cleared by an older acknowledgement.
+   * durable. The ownership check happens before any draft write, so a late
+   * GET/ACK from a remounted view cannot clear a newer submission.
    */
   const settleAcknowledgedInput = (
     inputId: string,
     snapshot: string,
     submittedRevision: number,
-    clearDraft: boolean
+    clearDraft: boolean,
+    refs: readonly ChatProjectRef[] = []
   ): boolean => {
+    const owner = getPendingSubmission(chat.chatId);
+    if (owner === null || owner.inputId !== inputId) return false;
+
     const current = loadChatDraft(chat.chatId);
     if (
       clearDraft &&
@@ -813,6 +827,7 @@ export function ChatWorkspace({
     ) {
       if (!clearChatDraft(chat.chatId)) {
         markPendingSubmissionUnknown(chat.chatId, inputId);
+        setDraftUnsaved(true);
         setSendError(
           '服务结果已确认，但本页未能保存清空后的草稿；已保留原身份和可见文字。请恢复浏览器存储后再核对。'
         );
@@ -821,6 +836,40 @@ export function ChatWorkspace({
       draftRevisionRef.current = loadChatDraft(chat.chatId).revision;
       setDraft('');
       setDraftRefs([]);
+      setDraftUnsaved(false);
+    } else {
+      const missingOrOld =
+        submittedRevision >= 0 && current.revision < submittedRevision;
+      const emptyWithoutFallback =
+        submittedRevision >= 0 &&
+        current.revision <= submittedRevision &&
+        current.text === '' &&
+        current.projectRefs.length === 0 &&
+        (snapshot !== '' || refs.length > 0);
+      if (!clearDraft && (missingOrOld || emptyWithoutFallback)) {
+        const restored = restoreChatDraft(chat.chatId, snapshot, refs);
+        if (restored === undefined) {
+          markPendingSubmissionUnknown(chat.chatId, inputId);
+          setDraftUnsaved(true);
+          setSendError(
+            '原提交结果已确认，但本页确认无可用草稿且未能恢复提交快照；已保留原身份，请恢复浏览器存储后再核对。'
+          );
+          return false;
+        }
+        draftRevisionRef.current = restored.revision;
+        setDraft(restored.text);
+        setDraftRefs(restored.projectRefs);
+        setDraftUnsaved(false);
+      } else if (!persistChatDraft(chat.chatId)) {
+        markPendingSubmissionUnknown(chat.chatId, inputId);
+        setDraftUnsaved(true);
+        setSendError(
+          '服务结果已确认，但本页未能保存当前草稿；已保留原身份，请恢复浏览器存储后再核对。'
+        );
+        return false;
+      } else {
+        setDraftUnsaved(false);
+      }
     }
     if (!settlePendingSubmission(chat.chatId, inputId)) {
       markPendingSubmissionUnknown(chat.chatId, inputId);
@@ -849,11 +898,13 @@ export function ChatWorkspace({
       return;
     }
     if (!persistChatDraft(chat.chatId)) {
+      setDraftUnsaved(true);
       setSendError(
         '本页未能保存当前草稿；未发送。请恢复浏览器存储后显式重试。'
       );
       return;
     }
+    setDraftUnsaved(false);
     const snapshot = text;
     const submittedRevision = draftRevisionRef.current;
     const inputId = crypto.randomUUID();
@@ -862,7 +913,8 @@ export function ChatWorkspace({
         inputId,
         snapshot,
         phase: 'submitting',
-        draftRevision: submittedRevision
+        draftRevision: submittedRevision,
+        ...(refs.length === 0 ? {} : { projectRefs: refs })
       })
     ) {
       setSendError('本页未能保存原提交身份；未发送。请恢复浏览器存储后显式重试。');
@@ -895,13 +947,9 @@ export function ChatWorkspace({
         return;
       }
       if (receipt.status === 'accepted' || receipt.status === 'duplicate') {
-        settleAcknowledgedInput(inputId, snapshot, submittedRevision, true);
+        settleAcknowledgedInput(inputId, snapshot, submittedRevision, true, refs);
       } else {
-        if (!settlePendingSubmission(chat.chatId, inputId)) {
-          markPendingSubmissionUnknown(chat.chatId, inputId);
-          setSendError(
-            '消息未受理，但本页未能移除原提交身份；请恢复浏览器存储后再次核对。'
-          );
+        if (!settleAcknowledgedInput(inputId, snapshot, submittedRevision, false, refs)) {
           return;
         }
         setSendError(
@@ -912,11 +960,7 @@ export function ChatWorkspace({
       }
     } catch (error) {
       if (error instanceof ApiError && error.status === 400) {
-        if (!settlePendingSubmission(chat.chatId, inputId)) {
-          markPendingSubmissionUnknown(chat.chatId, inputId);
-          setSendError(
-            '服务明确未受理，但本页未能移除原提交身份；请恢复浏览器存储后再核对。'
-          );
+        if (!settleAcknowledgedInput(inputId, snapshot, submittedRevision, false, refs)) {
           return;
         }
         setSendError(
@@ -963,7 +1007,8 @@ export function ChatWorkspace({
           pending.inputId,
           pending.snapshot,
           pending.draftRevision ?? -1,
-          !notAccepted
+          !notAccepted,
+          pending.projectRefs ?? []
         )
       ) {
         return;
@@ -975,11 +1020,15 @@ export function ChatWorkspace({
         error.status === 404 &&
         error.reasonCode === 'input_not_found'
       ) {
-        if (!settlePendingSubmission(chat.chatId, pending.inputId)) {
-          markPendingSubmissionUnknown(chat.chatId, pending.inputId);
-          setSendError(
-            '原提交未找到，但本页未能移除原提交身份；请恢复浏览器存储后再次核对。'
-          );
+        if (
+          !settleAcknowledgedInput(
+            pending.inputId,
+            pending.snapshot,
+            pending.draftRevision ?? -1,
+            false,
+            pending.projectRefs ?? []
+          )
+        ) {
           return;
         }
         setSendError('原提交未找到；已核对未受理，可重新发送当前文本。');
@@ -1339,6 +1388,7 @@ export function ChatWorkspace({
         projectRefs={draftRefs}
         onProjectRefsChange={updateProjectRefs}
         projectContext={projectContext}
+        draftUnsaved={draftUnsaved}
         onSend={send}
         onStop={stop}
         sending={sending}
