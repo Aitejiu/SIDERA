@@ -26,8 +26,10 @@ import { ChatComposer } from './ChatComposer.js';
 import { ChatMarkdown, ChatCopyButton } from './ChatMarkdown.js';
 import { ChatSettingsDialog } from './ChatSettingsDialog.js';
 import {
+  chatDraftAvailability,
   clearChatDraft,
   draftIsSubmittedSnapshot,
+  isChatDraftEdited,
   isChatDraftPersisted,
   loadChatDraft,
   persistChatDraft,
@@ -751,7 +753,9 @@ export function ChatWorkspace({
     draftRevisionRef.current = stored.revision;
     setDraft(stored.text);
     setDraftRefs(stored.projectRefs);
-    setDraftUnsaved(false);
+    setDraftUnsaved(
+      isChatDraftEdited(chat.chatId) && !isChatDraftPersisted(chat.chatId)
+    );
     setSendError(null);
     setStopNotice(null);
     setActionError(null);
@@ -815,9 +819,20 @@ export function ChatWorkspace({
     const owner = getPendingSubmission(chat.chatId);
     if (owner === null || owner.inputId !== inputId) return false;
 
+    const availability = chatDraftAvailability(chat.chatId);
+    if (availability === 'unreadable') {
+      markPendingSubmissionUnknown(chat.chatId, inputId);
+      setSendError(
+        '无法确认当前草稿是否已保存；已保留原提交身份，请恢复浏览器存储后再核对。'
+      );
+      return false;
+    }
+
     const current = loadChatDraft(chat.chatId);
+    const liveEdit = isChatDraftEdited(chat.chatId);
     if (
       clearDraft &&
+      availability === 'present' &&
       draftIsSubmittedSnapshot(
         current.text,
         snapshot,
@@ -837,39 +852,30 @@ export function ChatWorkspace({
       setDraft('');
       setDraftRefs([]);
       setDraftUnsaved(false);
-    } else {
-      const missingOrOld =
-        submittedRevision >= 0 && current.revision < submittedRevision;
-      const emptyWithoutFallback =
-        submittedRevision >= 0 &&
-        current.revision <= submittedRevision &&
-        current.text === '' &&
-        current.projectRefs.length === 0 &&
-        (snapshot !== '' || refs.length > 0);
-      if (!clearDraft && (missingOrOld || emptyWithoutFallback)) {
-        const restored = restoreChatDraft(chat.chatId, snapshot, refs);
-        if (restored === undefined) {
-          markPendingSubmissionUnknown(chat.chatId, inputId);
-          setDraftUnsaved(true);
-          setSendError(
-            '原提交结果已确认，但本页确认无可用草稿且未能恢复提交快照；已保留原身份，请恢复浏览器存储后再核对。'
-          );
-          return false;
-        }
-        draftRevisionRef.current = restored.revision;
-        setDraft(restored.text);
-        setDraftRefs(restored.projectRefs);
-        setDraftUnsaved(false);
-      } else if (!persistChatDraft(chat.chatId)) {
+    } else if (liveEdit || availability === 'present') {
+      if (!persistChatDraft(chat.chatId)) {
         markPendingSubmissionUnknown(chat.chatId, inputId);
         setDraftUnsaved(true);
         setSendError(
           '服务结果已确认，但本页未能保存当前草稿；已保留原身份，请恢复浏览器存储后再核对。'
         );
         return false;
-      } else {
-        setDraftUnsaved(false);
       }
+      setDraftUnsaved(false);
+    } else {
+      const restored = restoreChatDraft(chat.chatId, snapshot, refs);
+      if (restored === undefined) {
+        markPendingSubmissionUnknown(chat.chatId, inputId);
+        setDraftUnsaved(true);
+        setSendError(
+          '原提交结果已确认，但本页确认无可用草稿且未能恢复提交快照；已保留原身份，请恢复浏览器存储后再核对。'
+        );
+        return false;
+      }
+      draftRevisionRef.current = restored.revision;
+      setDraft(restored.text);
+      setDraftRefs(restored.projectRefs);
+      setDraftUnsaved(false);
     }
     if (!settlePendingSubmission(chat.chatId, inputId)) {
       markPendingSubmissionUnknown(chat.chatId, inputId);

@@ -7,10 +7,14 @@ export interface ChatDraftRecord {
   readonly projectRefs: readonly ChatProjectRef[];
 }
 
+export type ChatDraftAvailability = 'present' | 'missing' | 'unreadable';
+
 const EMPTY: ChatDraftRecord = { text: '', revision: 0, projectRefs: [] };
 const STORAGE_PREFIX = 'workbench.chat-draft.v1:';
 const memory = new Map<string, ChatDraftRecord>();
 const persisted = new Map<string, boolean>();
+const availability = new Map<string, ChatDraftAvailability>();
+const edited = new Map<string, boolean>();
 
 function storage(): Storage | null {
   try {
@@ -67,13 +71,18 @@ function parse(value: string | null): ChatDraftRecord | undefined {
   }
 }
 
-/** Distinguish a successful empty read from a denied/failed storage read. */
-function readStored(chatId: string): { ok: boolean; record?: ChatDraftRecord } {
+type StoredDraft =
+  | { readonly status: 'present'; readonly record: ChatDraftRecord }
+  | { readonly status: 'missing' }
+  | { readonly status: 'unreadable' };
+
+/** Distinguish a confirmed empty/missing key from a denied/failed read. */
+function readStored(chatId: string): StoredDraft {
   const store = storage();
-  if (store === null) return { ok: false };
+  if (store === null) return { status: 'unreadable' };
   try {
     const value = store.getItem(key(chatId));
-    if (value === null) return { ok: true };
+    if (value === null) return { status: 'missing' };
     const record = parse(value);
     if (record === undefined) {
       try {
@@ -81,11 +90,11 @@ function readStored(chatId: string): { ok: boolean; record?: ChatDraftRecord } {
       } catch {
         // Keep the visible empty draft; a later read retries the invalid key.
       }
-      return { ok: true };
+      return { status: 'missing' };
     }
-    return { ok: true, record };
+    return { status: 'present', record };
   } catch {
-    return { ok: false };
+    return { status: 'unreadable' };
   }
 }
 
@@ -98,13 +107,16 @@ export function loadChatDraft(chatId: string): ChatDraftRecord {
   const cached = memory.get(chatId);
   if (cached !== undefined) return cached;
   const stored = readStored(chatId);
-  if (!stored.ok) {
+  if (stored.status === 'unreadable') {
     persisted.set(chatId, false);
+    availability.set(chatId, 'unreadable');
     return EMPTY;
   }
-  const record = stored.record ?? EMPTY;
+  const record = stored.status === 'present' ? stored.record : EMPTY;
   memory.set(chatId, record);
   persisted.set(chatId, true);
+  availability.set(chatId, stored.status);
+  edited.set(chatId, false);
   return record;
 }
 
@@ -128,6 +140,8 @@ function write(chatId: string, record: ChatDraftRecord): boolean {
 
 function store(chatId: string, record: ChatDraftRecord): ChatDraftRecord {
   memory.set(chatId, record);
+  edited.set(chatId, true);
+  availability.set(chatId, 'present');
   write(chatId, record);
   return record;
 }
@@ -141,18 +155,39 @@ export function persistChatDraft(chatId: string): boolean {
   const cached = memory.get(chatId);
   if (cached !== undefined) return write(chatId, cached);
   const stored = readStored(chatId);
-  if (!stored.ok) {
+  if (stored.status === 'unreadable') {
     persisted.set(chatId, false);
+    availability.set(chatId, 'unreadable');
     return false;
   }
-  const record = stored.record ?? EMPTY;
+  const record = stored.status === 'present' ? stored.record : EMPTY;
   memory.set(chatId, record);
   persisted.set(chatId, true);
+  availability.set(chatId, stored.status);
+  edited.set(chatId, false);
   return true;
 }
 
 export function isChatDraftPersisted(chatId: string): boolean {
   return persisted.get(chatId) === true;
+}
+
+export function isChatDraftEdited(chatId: string): boolean {
+  return edited.get(chatId) === true;
+}
+
+/**
+ * 'unreadable' means the UI cannot currently distinguish a missing key from a
+ * stored draft. Settlement must not write or remove the original id in this
+ * state; 'missing' is a confirmed absence and may accept a snapshot fallback.
+ */
+export function chatDraftAvailability(chatId: string): ChatDraftAvailability {
+  if (memory.has(chatId)) {
+    if (edited.get(chatId) === true) return 'present';
+    return availability.get(chatId) ?? 'present';
+  }
+  loadChatDraft(chatId);
+  return availability.get(chatId) ?? 'unreadable';
 }
 
 /**
@@ -181,6 +216,8 @@ export function clearChatDraft(chatId: string): boolean {
   };
   if (!write(chatId, record)) return false;
   memory.set(chatId, record);
+  edited.set(chatId, false);
+  availability.set(chatId, 'present');
   return true;
 }
 
@@ -201,6 +238,8 @@ export function restoreChatDraft(
   };
   if (!write(chatId, record)) return undefined;
   memory.set(chatId, record);
+  edited.set(chatId, false);
+  availability.set(chatId, 'present');
   return record;
 }
 

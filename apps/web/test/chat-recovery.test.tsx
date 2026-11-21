@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -104,10 +104,10 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function renderWorkspace() {
+function renderWorkspace(chatOverride: ChatSummary = chatValue) {
   return render(
     <ChatWorkspace
-      chat={chatValue}
+      chat={chatOverride}
       role={role}
       configs={[]}
       onChatChanged={() => undefined}
@@ -564,27 +564,26 @@ describe('W10 D1 draft recovery boundaries', () => {
     ).toBe('original text later edit');
   });
 
-  it('restores the submitted snapshot when only the pending copy remains', async () => {
+  it('restores the submitted snapshot when the exact draft key is truly absent', async () => {
     const { ApiError } = await import('../src/shared/api/client.js');
-    clearChatDraft(chatValue.chatId);
-    const missingRevision = loadChatDraft(chatValue.chatId).revision + 5;
-    setPendingSubmission(chatValue.chatId, {
+    const chat = { ...chatValue, chatId: 'snapshot-only-missing' } as ChatSummary;
+    setPendingSubmission(chat.chatId, {
       inputId: 'snapshot-only',
       snapshot: 'only submitted text',
       phase: 'unknown',
-      draftRevision: missingRevision,
+      draftRevision: 5,
       projectRefs: [{ relativePath: 'src/app.ts', lineStart: 1, lineEnd: 2 }]
     });
     api.getInput.mockRejectedValue(
       new ApiError(404, 'input_not_found', 'The input was not found.')
     );
     const user = userEvent.setup();
-    renderWorkspace();
+    renderWorkspace(chat);
     await user.click(screen.getByRole('button', { name: '核对原提交' }));
     await waitFor(() => expect(screen.getByText(/原提交未找到/)).toBeVisible());
     expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('only submitted text');
     expect(screen.getByText('src/app.ts:1-2')).toBeVisible();
-    expect(getPendingSubmission(chatValue.chatId)).toBeNull();
+    expect(getPendingSubmission(chat.chatId)).toBeNull();
   });
 
   it('does not restore the submitted snapshot over a real later empty edit', async () => {
@@ -690,6 +689,119 @@ describe('W10 D1 draft recovery boundaries', () => {
         text: ''
       })
     );
+  });
+
+  it('does not overwrite a stored newer draft when only the draft read is denied', async () => {
+    const { ApiError } = await import('../src/shared/api/client.js');
+    const chat = { ...chatValue, chatId: 'read-denied-final' } as ChatSummary;
+    const draftStorageKey = `workbench.chat-draft.v1:${chat.chatId}`;
+    const refs = [{ relativePath: 'new.ts', lineStart: 1, lineEnd: 2 }];
+    window.sessionStorage.setItem(
+      draftStorageKey,
+      JSON.stringify({ text: 'newer stored text', revision: 9, projectRefs: refs })
+    );
+    setPendingSubmission(chat.chatId, {
+      inputId: 'read-denied-id',
+      snapshot: 'old snapshot',
+      phase: 'unknown',
+      draftRevision: 9
+    });
+    api.getInput.mockRejectedValue(
+      new ApiError(404, 'input_not_found', 'The input was not found.')
+    );
+    const original = Storage.prototype.getItem;
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (
+      this: Storage,
+      key: string
+    ) {
+      if (key === draftStorageKey) {
+        throw new DOMException('denied', 'SecurityError');
+      }
+      return original.call(this, key);
+    });
+    const user = userEvent.setup();
+    renderWorkspace(chat);
+    await user.click(screen.getByRole('button', { name: '核对原提交' }));
+    await waitFor(() => expect(screen.getByText(/无法确认.*草稿/)).toBeVisible());
+    expect(getPendingSubmission(chat.chatId)?.inputId).toBe('read-denied-id');
+    vi.restoreAllMocks();
+    expect(JSON.parse(window.sessionStorage.getItem(draftStorageKey) ?? '{}').text).toBe(
+      'newer stored text'
+    );
+    expect(JSON.parse(window.sessionStorage.getItem(draftStorageKey) ?? '{}').projectRefs).toEqual(
+      refs
+    );
+  });
+
+  it('prefers a smaller-revision live edit over restoring a missing-key snapshot', async () => {
+    const { ApiError } = await import('../src/shared/api/client.js');
+    const chat = { ...chatValue, chatId: 'missing-key-edit' } as ChatSummary;
+    setPendingSubmission(chat.chatId, {
+      inputId: 'missing-key-id',
+      snapshot: 'old snapshot',
+      phase: 'unknown',
+      draftRevision: 5
+    });
+    api.getInput.mockRejectedValue(
+      new ApiError(404, 'input_not_found', 'The input was not found.')
+    );
+    const user = userEvent.setup();
+    renderWorkspace(chat);
+    fireEvent.change(screen.getByLabelText('给 恢复角色 发消息'), {
+      target: { value: 'smaller live edit' }
+    });
+    expect(loadChatDraft(chat.chatId).revision).toBe(1);
+    await user.click(screen.getByRole('button', { name: '核对原提交' }));
+    await waitFor(() => expect(getPendingSubmission(chat.chatId)).toBeNull());
+    expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('smaller live edit');
+    expect(loadChatDraft(chat.chatId).text).toBe('smaller live edit');
+  });
+
+  it('restores a snapshot only when the exact draft key is truly absent', async () => {
+    const { ApiError } = await import('../src/shared/api/client.js');
+    const chat = { ...chatValue, chatId: 'true-missing-draft' } as ChatSummary;
+    setPendingSubmission(chat.chatId, {
+      inputId: 'true-missing-id',
+      snapshot: 'only snapshot',
+      phase: 'unknown',
+      draftRevision: 5,
+      projectRefs: [{ relativePath: 'only.ts', lineStart: 2, lineEnd: 3 }]
+    });
+    api.getInput.mockRejectedValue(
+      new ApiError(404, 'input_not_found', 'The input was not found.')
+    );
+    const user = userEvent.setup();
+    renderWorkspace(chat);
+    await user.click(screen.getByRole('button', { name: '核对原提交' }));
+    await waitFor(() => expect(getPendingSubmission(chat.chatId)).toBeNull());
+    expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('only snapshot');
+    expect(screen.getByText('only.ts:2-3')).toBeVisible();
+  });
+
+  it('keeps the unsaved warning after A to B and back to A', async () => {
+    const chatB = { ...chatValue, chatId: 'chat-b-final', title: '草稿恢复 B' } as ChatSummary;
+    const original = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string
+    ) {
+      if (key.startsWith('workbench.chat-draft.v1:')) {
+        throw new DOMException('denied', 'SecurityError');
+      }
+      return original.call(this, key, value);
+    });
+    const user = userEvent.setup();
+    const first = renderWorkspace(chatValue);
+    await user.type(screen.getByLabelText('给 恢复角色 发消息'), 'A unsaved');
+    expect(screen.getByText(/草稿尚未保存到本页/)).toBeVisible();
+    first.unmount();
+    const second = renderWorkspace(chatB);
+    expect(screen.queryByText(/草稿尚未保存到本页/)).toBeNull();
+    second.unmount();
+    renderWorkspace(chatValue);
+    expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('A unsaved');
+    expect(screen.getByText(/草稿尚未保存到本页/)).toBeVisible();
   });
 
   it('shows stored project references on the user turn', () => {
