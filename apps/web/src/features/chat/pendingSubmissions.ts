@@ -25,9 +25,42 @@ function key(chatId: string): string {
   return `${STORAGE_PREFIX}${chatId}`;
 }
 
+function parsePending(value: string | null): PendingSubmission | undefined {
+  if (value === null) return undefined;
+  try {
+    const parsed = JSON.parse(value) as Partial<PendingSubmission> | null;
+    if (
+      parsed === null ||
+      typeof parsed.inputId !== 'string' ||
+      typeof parsed.snapshot !== 'string' ||
+      (parsed.phase !== 'submitting' && parsed.phase !== 'unknown')
+    ) {
+      return undefined;
+    }
+    return {
+      inputId: parsed.inputId,
+      snapshot: parsed.snapshot,
+      phase: parsed.phase,
+      ...(typeof parsed.draftRevision === 'number'
+        ? { draftRevision: parsed.draftRevision }
+        : {})
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/** A reloaded page has no live request; only the original id can be checked. */
+function reloaded(pending: PendingSubmission): PendingSubmission {
+  return pending.phase === 'unknown' ? pending : { ...pending, phase: 'unknown' };
+}
+
 function persist(chatId: string, pending: PendingSubmission | null): boolean {
   const store = storage();
-  if (store === null) return pending === null;
+  if (store === null) {
+    // Memory-only settlement is valid only when there is no browser page.
+    return typeof window === 'undefined' && pending === null;
+  }
   try {
     if (pending === null) store.removeItem(key(chatId));
     else store.setItem(key(chatId), JSON.stringify(pending));
@@ -37,41 +70,39 @@ function persist(chatId: string, pending: PendingSubmission | null): boolean {
   }
 }
 
-function ensureHydrated(): void {
-  if (hydrated) return;
-  hydrated = true;
+/**
+ * Return true only after a complete successful read. A denied getter/getItem
+ * leaves the module unhydrated so a later attempt can still discover the
+ * original pending identity instead of replacing it with a new input id.
+ */
+function ensureHydrated(): boolean {
+  if (hydrated) return true;
   const store = storage();
-  if (!store) return;
-  for (let index = 0; index < store.length; index += 1) {
-    const storageKey = store.key(index);
-    if (storageKey === null || !storageKey.startsWith(STORAGE_PREFIX)) continue;
-    const chatId = storageKey.slice(STORAGE_PREFIX.length);
-    try {
-      const value = JSON.parse(store.getItem(storageKey) ?? 'null') as Partial<PendingSubmission> | null;
-      if (
-        value === null ||
-        typeof value.inputId !== 'string' ||
-        typeof value.snapshot !== 'string' ||
-        (value.phase !== 'submitting' && value.phase !== 'unknown')
-      ) {
+  if (store === null) return false;
+  try {
+    const keys: string[] = [];
+    for (let index = 0; index < store.length; index += 1) {
+      const storageKey = store.key(index);
+      if (storageKey !== null && storageKey.startsWith(STORAGE_PREFIX)) keys.push(storageKey);
+    }
+    for (const storageKey of keys) {
+      if (!storageKey.startsWith(STORAGE_PREFIX)) continue;
+      const chatId = storageKey.slice(STORAGE_PREFIX.length);
+      const pending = parsePending(store.getItem(storageKey));
+      if (pending === undefined) {
         store.removeItem(storageKey);
         continue;
       }
-      // A full page reload has no live request; only the original inputId can
-      // be reconciled from here. Never keep pretending the request is in flight.
-      const pending: PendingSubmission = {
-        inputId: value.inputId,
-        snapshot: value.snapshot,
-        phase: value.phase === 'submitting' ? 'unknown' : value.phase,
-        ...(typeof value.draftRevision === 'number'
-          ? { draftRevision: value.draftRevision }
-          : {})
-      };
-      pendingByChat.set(chatId, pending);
-      persist(chatId, pending);
-    } catch {
-      store.removeItem(storageKey);
+      const next = reloaded(pending);
+      pendingByChat.set(chatId, next);
+      // If this write fails, the stored phase is still safe: reload converts
+      // submitting to unknown again. Keep the in-memory identity blocking.
+      persist(chatId, next);
     }
+    hydrated = true;
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -90,10 +121,55 @@ export function getPendingSubmission(chatId: string): PendingSubmission | null {
   return pendingByChat.get(chatId) ?? null;
 }
 
+/**
+ * Re-read this chat's key before creating a new input id. A pending record
+ * that could not be hydrated earlier must block a replacement send.
+ */
+export function refreshPendingSubmission(chatId: string): PendingSubmission | null {
+  const existing = pendingByChat.get(chatId);
+  if (existing !== undefined) return existing;
+  const store = storage();
+  if (store === null) return null;
+  try {
+    const raw = store.getItem(key(chatId));
+    if (raw === null) return null;
+    const parsed = parsePending(raw);
+    if (parsed === undefined) {
+      store.removeItem(key(chatId));
+      return null;
+    }
+    const pending = reloaded(parsed);
+    pendingByChat.set(chatId, pending);
+    persist(chatId, pending);
+    emit();
+    return pending;
+  } catch {
+    return null;
+  }
+}
+
 export function setPendingSubmission(chatId: string, pending: PendingSubmission): boolean {
   ensureHydrated();
-  const persisted = persist(chatId, pending);
-  if (!persisted) {
+  const current = pendingByChat.get(chatId);
+  if (current !== undefined && current.inputId !== pending.inputId) {
+    emit();
+    return false;
+  }
+  const store = storage();
+  if (store === null) return false;
+  try {
+    // Read the exact key before writing. Even if hydration could not enumerate
+    // storage, a different persisted original id must never be overwritten.
+    const stored = parsePending(store.getItem(key(chatId)));
+    if (stored !== undefined && stored.inputId !== pending.inputId) {
+      pendingByChat.set(chatId, reloaded(stored));
+      emit();
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  if (!persist(chatId, pending)) {
     // The page cannot preserve the original inputId across refresh. Do not
     // leave an in-memory pending that would block the user after storage
     // recovers; the caller must not POST in this state.
@@ -122,8 +198,9 @@ export function settlePendingSubmission(chatId: string, inputId: string): boolea
   ensureHydrated();
   const current = pendingByChat.get(chatId);
   if (current === undefined || current.inputId !== inputId) return false;
+  // Do not claim a durable settlement when the browser still holds the id.
+  if (!persist(chatId, null)) return false;
   pendingByChat.delete(chatId);
-  persist(chatId, null);
   emit();
   return true;
 }
@@ -132,12 +209,16 @@ export function settlePendingSubmission(chatId: string, inputId: string): boolea
 export function clearPendingSubmissions(): void {
   const store = storage();
   if (store) {
-    const keys: string[] = [];
-    for (let index = 0; index < store.length; index += 1) {
-      const storageKey = store.key(index);
-      if (storageKey?.startsWith(STORAGE_PREFIX)) keys.push(storageKey);
+    try {
+      const keys: string[] = [];
+      for (let index = 0; index < store.length; index += 1) {
+        const storageKey = store.key(index);
+        if (storageKey?.startsWith(STORAGE_PREFIX)) keys.push(storageKey);
+      }
+      for (const storageKey of keys) store.removeItem(storageKey);
+    } catch {
+      // Test cleanup only; keep the in-memory clear below.
     }
-    for (const storageKey of keys) store.removeItem(storageKey);
   }
   pendingByChat.clear();
   hydrated = true;

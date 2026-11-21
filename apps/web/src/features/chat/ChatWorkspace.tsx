@@ -29,11 +29,13 @@ import {
   clearChatDraft,
   draftIsSubmittedSnapshot,
   loadChatDraft,
+  persistChatDraft,
   updateChatDraft
 } from './draft.js';
 import {
   getPendingSubmission,
   markPendingSubmissionUnknown,
+  refreshPendingSubmission,
   setPendingSubmission,
   settlePendingSubmission,
   subscribePendingSubmissions,
@@ -51,6 +53,20 @@ import type {
   RuntimeConfigSummary
 } from './types.js';
 
+
+const INPUT_STATUSES: ReadonlySet<string> = new Set([
+  'pending',
+  'preparing',
+  'accepted',
+  'waiting',
+  'running',
+  'succeeded',
+  'failed',
+  'interrupted',
+  'unknown',
+  'withdrawn',
+  'rejected'
+]);
 
 const approvalOperations = new Map<
   string,
@@ -775,12 +791,66 @@ export function ChatWorkspace({
     if (sendError) setSendError(null);
   };
 
+  /**
+   * Remove the pending identity only after the draft action it belongs to is
+   * durable. A changed draft is never cleared by an older acknowledgement.
+   */
+  const settleAcknowledgedInput = (
+    inputId: string,
+    snapshot: string,
+    submittedRevision: number,
+    clearDraft: boolean
+  ): boolean => {
+    const current = loadChatDraft(chat.chatId);
+    if (
+      clearDraft &&
+      draftIsSubmittedSnapshot(
+        current.text,
+        snapshot,
+        current.revision,
+        submittedRevision
+      )
+    ) {
+      if (!clearChatDraft(chat.chatId)) {
+        markPendingSubmissionUnknown(chat.chatId, inputId);
+        setSendError(
+          '服务结果已确认，但本页未能保存清空后的草稿；已保留原身份和可见文字。请恢复浏览器存储后再核对。'
+        );
+        return false;
+      }
+      draftRevisionRef.current = loadChatDraft(chat.chatId).revision;
+      setDraft('');
+      setDraftRefs([]);
+    }
+    if (!settlePendingSubmission(chat.chatId, inputId)) {
+      markPendingSubmissionUnknown(chat.chatId, inputId);
+      setSendError(
+        '服务结果已确认，但本页未能移除原提交身份；请恢复浏览器存储后再次核对。'
+      );
+      return false;
+    }
+    return true;
+  };
+
   const send = async (text: string, refs: readonly ChatProjectRef[]) => {
     if (pendingSubmission) {
       setSendError(
         pendingSubmission.phase === 'submitting'
           ? '原提交仍在处理中，请等待结果，不会生成新的 inputId。'
           : '上次发送结果未确认，请先核对原提交，不会自动生成新的 inputId。'
+      );
+      return;
+    }
+    const stored = refreshPendingSubmission(chat.chatId);
+    if (stored) {
+      setSendError(
+        '发现本标签页仍有未结算的原提交；请先核对原提交，不会用新 inputId 覆盖。'
+      );
+      return;
+    }
+    if (!persistChatDraft(chat.chatId)) {
+      setSendError(
+        '本页未能保存当前草稿；未发送。请恢复浏览器存储后显式重试。'
       );
       return;
     }
@@ -824,23 +894,16 @@ export function ChatWorkspace({
         setSendError('服务回执不属于原提交身份；已保留原 inputId，请核对原提交。');
         return;
       }
-      if (!settlePendingSubmission(chat.chatId, inputId)) return;
       if (receipt.status === 'accepted' || receipt.status === 'duplicate') {
-        const current = loadChatDraft(chat.chatId);
-        if (
-          draftIsSubmittedSnapshot(
-            current.text,
-            snapshot,
-            current.revision,
-            submittedRevision
-          )
-        ) {
-          clearChatDraft(chat.chatId);
-          draftRevisionRef.current = loadChatDraft(chat.chatId).revision;
-          setDraft('');
-          setDraftRefs([]);
-        }
+        settleAcknowledgedInput(inputId, snapshot, submittedRevision, true);
       } else {
+        if (!settlePendingSubmission(chat.chatId, inputId)) {
+          markPendingSubmissionUnknown(chat.chatId, inputId);
+          setSendError(
+            '消息未受理，但本页未能移除原提交身份；请恢复浏览器存储后再次核对。'
+          );
+          return;
+        }
         setSendError(
           receipt.reasonCode
             ? `消息未受理：${reasonLabel(receipt.reasonCode)}`
@@ -849,7 +912,13 @@ export function ChatWorkspace({
       }
     } catch (error) {
       if (error instanceof ApiError && error.status === 400) {
-        settlePendingSubmission(chat.chatId, inputId);
+        if (!settlePendingSubmission(chat.chatId, inputId)) {
+          markPendingSubmissionUnknown(chat.chatId, inputId);
+          setSendError(
+            '服务明确未受理，但本页未能移除原提交身份；请恢复浏览器存储后再核对。'
+          );
+          return;
+        }
         setSendError(
           `未发送：${reasonLabel(error.reasonCode) ?? '项目引用或输入未通过校验'}。草稿已保留。`
         );
@@ -874,29 +943,45 @@ export function ChatWorkspace({
     setSendError(null);
     try {
       const input = await chatApi.getInput(chat.chatId, pending.inputId);
-      if (input.inputId !== pending.inputId || input.chatId !== chat.chatId) {
-        setSendError('核对结果不属于原提交身份；已保留原 inputId，未自动重发。');
+      const status: unknown = (input as { status?: unknown }).status;
+      if (
+        input.inputId !== pending.inputId ||
+        input.chatId !== chat.chatId ||
+        typeof status !== 'string' ||
+        !INPUT_STATUSES.has(status)
+      ) {
+        setSendError('核对结果不属于原提交身份或状态不完整；已保留原 inputId，未自动重发。');
         return;
       }
-      if (!settlePendingSubmission(chat.chatId, pending.inputId)) return;
-      const current = loadChatDraft(chat.chatId);
+      if (status === 'unknown') {
+        setSendError('原提交已找到但结果仍未确认；已保留原 inputId，未自动重发。');
+        return;
+      }
+      const notAccepted = status === 'rejected' || status === 'withdrawn';
       if (
-        draftIsSubmittedSnapshot(
-          current.text,
+        !settleAcknowledgedInput(
+          pending.inputId,
           pending.snapshot,
-          current.revision,
-          pending.draftRevision
+          pending.draftRevision ?? -1,
+          !notAccepted
         )
       ) {
-        clearChatDraft(chat.chatId);
-        draftRevisionRef.current = loadChatDraft(chat.chatId).revision;
-        setDraft('');
-        setDraftRefs([]);
+        return;
       }
       setSendError(`原提交已核对：${statusLabel(input)}。`);
     } catch (error) {
-      if (error instanceof ApiError && error.status === 404) {
-        if (!settlePendingSubmission(chat.chatId, pending.inputId)) return;
+      if (
+        error instanceof ApiError &&
+        error.status === 404 &&
+        error.reasonCode === 'input_not_found'
+      ) {
+        if (!settlePendingSubmission(chat.chatId, pending.inputId)) {
+          markPendingSubmissionUnknown(chat.chatId, pending.inputId);
+          setSendError(
+            '原提交未找到，但本页未能移除原提交身份；请恢复浏览器存储后再次核对。'
+          );
+          return;
+        }
         setSendError('原提交未找到；已核对未受理，可重新发送当前文本。');
       } else if (error instanceof ApiError && error.reasonCode === 'input_in_flight') {
         setSendError('原提交仍在读取项目选段；请稍后再次核对，不会重发。');

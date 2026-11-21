@@ -78,16 +78,32 @@ export function loadChatDraft(chatId: string): ChatDraftRecord {
   return record;
 }
 
-function store(chatId: string, record: ChatDraftRecord): ChatDraftRecord {
-  memory.set(chatId, record);
+function write(chatId: string, record: ChatDraftRecord): boolean {
+  const store = storage();
+  if (store === null) return false;
   try {
     // An empty draft still carries its edit generation while a submission is
     // unresolved; removing the key would make a refresh look like revision 0.
-    storage()?.setItem(key(chatId), JSON.stringify(record));
+    store.setItem(key(chatId), JSON.stringify(record));
+    return true;
   } catch {
-    // Keep the visible in-memory draft; do not claim it was persisted.
+    return false;
   }
+}
+
+function store(chatId: string, record: ChatDraftRecord): ChatDraftRecord {
+  memory.set(chatId, record);
+  write(chatId, record);
   return record;
+}
+
+/**
+ * Persist the exact visible draft generation before a submission claims a new
+ * input id. A false result means the page cannot restore this text/revision
+ * after refresh, so the caller must not POST yet.
+ */
+export function persistChatDraft(chatId: string): boolean {
+  return write(chatId, loadChatDraft(chatId));
 }
 
 /**
@@ -108,12 +124,15 @@ export function updateChatDraft(
   });
 }
 
-export function clearChatDraft(chatId: string): void {
-  store(chatId, {
+export function clearChatDraft(chatId: string): boolean {
+  const record: ChatDraftRecord = {
     text: '',
     revision: loadChatDraft(chatId).revision + 1,
     projectRefs: []
-  });
+  };
+  if (!write(chatId, record)) return false;
+  memory.set(chatId, record);
+  return true;
 }
 
 /** True only while the draft is still the exact submitted text generation. */
@@ -129,27 +148,6 @@ export function draftIsSubmittedSnapshot(
       submittedRevision === undefined ||
       currentRevision === submittedRevision)
   );
-}
-
-/**
- * Consume a submitted draft only when both the text and its edit revision are
- * still the submitted snapshot. Deleting and retyping identical text is a new
- * edit revision and must survive the old acknowledgement.
- */
-export function draftAfterAck(
-  current: string,
-  submittedSnapshot: string,
-  currentRevision?: number,
-  submittedRevision?: number
-): string {
-  return draftIsSubmittedSnapshot(
-    current,
-    submittedSnapshot,
-    currentRevision,
-    submittedRevision
-  )
-    ? ''
-    : current;
 }
 
 export function isDirectoryCommand(text: string): boolean {

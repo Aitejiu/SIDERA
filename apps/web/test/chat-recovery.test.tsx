@@ -71,10 +71,11 @@ const role: RoleSummary = {
 };
 
 const { ChatWorkspace } = await import('../src/features/chat/ChatWorkspace.js');
-const { clearPendingSubmissions, getPendingSubmission } = await import(
-  '../src/features/chat/pendingSubmissions.js'
+const { clearPendingSubmissions, getPendingSubmission, markPendingSubmissionUnknown, setPendingSubmission } =
+  await import('../src/features/chat/pendingSubmissions.js');
+const { clearChatDraft, loadChatDraft, updateChatDraft } = await import(
+  '../src/features/chat/draft.js'
 );
-const { clearChatDraft, loadChatDraft } = await import('../src/features/chat/draft.js');
 
 beforeEach(() => {
   window.sessionStorage.clear();
@@ -201,6 +202,229 @@ describe('W10 D1 draft recovery boundaries', () => {
       inputId: 'pending-input',
       phase: 'unknown'
     });
+  });
+
+  it('does not POST until the exact visible draft generation is persisted', async () => {
+    api.submitInput.mockImplementation(async (_chatId: string, input: { inputId: string }) => ({
+      inputId: input.inputId,
+      chatId: chatValue.chatId,
+      status: 'accepted'
+    }));
+    const original = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string
+    ) {
+      if (key.startsWith('workbench.chat-draft.v1:')) {
+        throw new DOMException('denied', 'SecurityError');
+      }
+      return original.call(this, key, value);
+    });
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.type(screen.getByLabelText('给 恢复角色 发消息'), '不能丢的草稿');
+    await user.click(screen.getByRole('button', { name: '发送消息' }));
+    expect(api.submitInput).not.toHaveBeenCalled();
+    expect(screen.getByText(/本页未能保存当前草稿/)).toBeVisible();
+    expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('不能丢的草稿');
+    expect(getPendingSubmission(chatValue.chatId)).toBeNull();
+
+    vi.restoreAllMocks();
+    await user.click(screen.getByRole('button', { name: '发送消息' }));
+    await waitFor(() => expect(api.submitInput).toHaveBeenCalledTimes(1));
+  });
+
+  it('keeps a persisted draft visible after an explicit rejection', async () => {
+    api.submitInput.mockImplementation(async (_chatId: string, input: { inputId: string }) => ({
+      inputId: input.inputId,
+      chatId: chatValue.chatId,
+      status: 'rejected',
+      reasonCode: 'project_ref_unavailable'
+    }));
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.type(screen.getByLabelText('给 恢复角色 发消息'), '被拒绝但保留');
+    await user.click(screen.getByRole('button', { name: '发送消息' }));
+    await waitFor(() => expect(screen.getByText(/消息未受理/)).toBeVisible());
+    expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('被拒绝但保留');
+    expect(getPendingSubmission(chatValue.chatId)).toBeNull();
+    expect(loadChatDraft(chatValue.chatId).text).toBe('被拒绝但保留');
+    expect(
+      window.sessionStorage.getItem(`workbench.chat-draft.v1:${chatValue.chatId}`)
+    ).toContain('被拒绝但保留');
+  });
+
+  it('keeps the pending identity when the reconciliation DTO has no valid status', async () => {
+    setPendingSubmission(chatValue.chatId, {
+      inputId: 'statusless-input',
+      snapshot: 'text',
+      phase: 'unknown',
+      draftRevision: loadChatDraft(chatValue.chatId).revision
+    });
+    api.getInput.mockResolvedValue({
+      inputId: 'statusless-input',
+      chatId: chatValue.chatId,
+      kind: 'message',
+      text: 'text',
+      queueOrder: 1,
+      revision: 1,
+      createdAt: '2026-11-21T00:00:00.000Z',
+      updatedAt: '2026-11-21T00:00:00.000Z'
+    });
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: '核对原提交' }));
+    await waitFor(() => expect(screen.getByText(/状态不完整/)).toBeVisible());
+    expect(getPendingSubmission(chatValue.chatId)?.inputId).toBe('statusless-input');
+  });
+
+  it('keeps the pending identity when the stored input status is unknown', async () => {
+    setPendingSubmission(chatValue.chatId, {
+      inputId: 'unknown-status-input',
+      snapshot: 'text',
+      phase: 'unknown',
+      draftRevision: loadChatDraft(chatValue.chatId).revision
+    });
+    api.getInput.mockResolvedValue({
+      inputId: 'unknown-status-input',
+      chatId: chatValue.chatId,
+      kind: 'message',
+      text: 'text',
+      status: 'unknown',
+      queueOrder: 1,
+      revision: 1,
+      createdAt: '2026-11-21T00:00:00.000Z',
+      updatedAt: '2026-11-21T00:00:00.000Z'
+    });
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: '核对原提交' }));
+    await waitFor(() => expect(screen.getByText(/结果仍未确认/)).toBeVisible());
+    expect(getPendingSubmission(chatValue.chatId)?.inputId).toBe('unknown-status-input');
+  });
+
+  it('keeps the pending identity for a generic 404 and settles only structured input_not_found', async () => {
+    const { ApiError } = await import('../src/shared/api/client.js');
+    setPendingSubmission(chatValue.chatId, {
+      inputId: 'generic-404',
+      snapshot: 'text',
+      phase: 'unknown',
+      draftRevision: loadChatDraft(chatValue.chatId).revision
+    });
+    api.getInput.mockRejectedValue(new ApiError(404, 'http_404', 'not found'));
+    let user = userEvent.setup();
+    const first = renderWorkspace();
+    await user.click(screen.getByRole('button', { name: '核对原提交' }));
+    await waitFor(() => expect(screen.getByText(/核对原提交失败/)).toBeVisible());
+    expect(getPendingSubmission(chatValue.chatId)?.inputId).toBe('generic-404');
+    cleanup();
+    first.unmount();
+
+    api.getInput.mockRejectedValue(
+      new ApiError(404, 'input_not_found', 'The input was not found.')
+    );
+    user = userEvent.setup();
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: '核对原提交' }));
+    await waitFor(() => expect(screen.getByText(/原提交未找到/)).toBeVisible());
+    expect(getPendingSubmission(chatValue.chatId)).toBeNull();
+  });
+
+  it('clears the submitted draft only for an accepted DTO and keeps it for rejected', async () => {
+    const input = {
+      inputId: 'accepted-input',
+      chatId: chatValue.chatId,
+      kind: 'message',
+      text: 'submitted text',
+      status: 'succeeded',
+      queueOrder: 1,
+      revision: 2,
+      createdAt: '2026-11-21T00:00:00.000Z',
+      updatedAt: '2026-11-21T00:00:00.000Z'
+    };
+    const stored = updateChatDraft(chatValue.chatId, 'submitted text');
+    setPendingSubmission(chatValue.chatId, {
+      inputId: 'accepted-input',
+      snapshot: 'submitted text',
+      phase: 'unknown',
+      draftRevision: stored.revision
+    });
+    api.getInput.mockResolvedValue(input);
+    let user = userEvent.setup();
+    renderWorkspace();
+    expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('submitted text');
+    await user.click(screen.getByRole('button', { name: '核对原提交' }));
+    await waitFor(() => expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue(''));
+    expect(getPendingSubmission(chatValue.chatId)).toBeNull();
+    cleanup();
+
+    const rejectedDraft = updateChatDraft(chatValue.chatId, 'rejected text');
+    setPendingSubmission(chatValue.chatId, {
+      inputId: 'rejected-input',
+      snapshot: 'rejected text',
+      phase: 'unknown',
+      draftRevision: rejectedDraft.revision
+    });
+    api.getInput.mockResolvedValue({
+      ...input,
+      inputId: 'rejected-input',
+      status: 'rejected'
+    });
+    user = userEvent.setup();
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: '核对原提交' }));
+    await waitFor(() => expect(screen.getByText(/原提交已核对/)).toBeVisible());
+    expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('rejected text');
+    expect(getPendingSubmission(chatValue.chatId)).toBeNull();
+  });
+
+  it('keeps identity after a settlement remove failure and can retry by original id', async () => {
+    api.submitInput.mockImplementation(async (_chatId: string, input: { inputId: string }) => ({
+      inputId: input.inputId,
+      chatId: chatValue.chatId,
+      status: 'accepted'
+    }));
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.type(screen.getByLabelText('给 恢复角色 发消息'), 'accepted but not settled');
+    const original = Storage.prototype.removeItem;
+    vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(function (
+      this: Storage,
+      key: string
+    ) {
+      if (key.startsWith('workbench.chat-pending.v1:')) {
+        throw new DOMException('denied', 'SecurityError');
+      }
+      return original.call(this, key);
+    });
+    expect(getPendingSubmission(chatValue.chatId)).toBeNull();
+    expect(screen.queryByText(/原提交仍在处理中/)).toBeNull();
+    await user.click(screen.getByRole('button', { name: '发送消息' }));
+    expect(api.submitInput).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.getByText(/未能移除原提交身份/)).toBeVisible());
+    const pending = getPendingSubmission(chatValue.chatId);
+    expect(pending).not.toBeNull();
+    expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('');
+
+    vi.restoreAllMocks();
+    markPendingSubmissionUnknown(chatValue.chatId, pending!.inputId);
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '核对原提交' })).toBeVisible()
+    );
+    api.getInput.mockResolvedValue({
+      inputId: pending!.inputId,
+      chatId: chatValue.chatId,
+      kind: 'message',
+      text: 'accepted but not settled',
+      status: 'succeeded',
+      queueOrder: 1,
+      revision: 2,
+      createdAt: '2026-11-21T00:00:00.000Z',
+      updatedAt: '2026-11-21T00:00:00.000Z'
+    });
+    await user.click(screen.getByRole('button', { name: '核对原提交' }));
+    await waitFor(() => expect(getPendingSubmission(chatValue.chatId)).toBeNull());
   });
 
   it('sends the ordered project selection with the current draft generation', async () => {
