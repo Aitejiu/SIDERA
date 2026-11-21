@@ -208,6 +208,45 @@ export interface RegisterInstallationRequest {
   readonly kind?: string;
 }
 
+export type RuntimeDiscoverySource =
+  | 'path'
+  | 'known_location'
+  | 'mac_app_bundle'
+  | 'login_shell';
+
+export type RuntimeDiscoveryAdapterStatus = 'available' | 'not_implemented';
+
+export interface RuntimeDiscoveryAdapter {
+  /** Adapter availability is independent from whether this path is registered. */
+  readonly status: RuntimeDiscoveryAdapterStatus;
+  readonly reasonCode: string;
+}
+
+export interface RuntimeDiscoveryCandidate {
+  readonly kind: string;
+  /** Canonical absolute executable path after realpath; never a runtimeId. */
+  readonly executablePath: string;
+  /** The path as observed before canonicalization. */
+  readonly observedPath: string;
+  readonly source: RuntimeDiscoverySource;
+  /** Only a version actually verified by this operation; discovery does not run every binary. */
+  readonly version: string | null;
+  readonly adapter: RuntimeDiscoveryAdapter;
+  /** Set only when exactly one registered installation has this canonical path. */
+  readonly linkedRuntimeId?: Uuid;
+}
+
+export interface RuntimeDiscoveryResult {
+  readonly observedAt: IsoDateTime;
+  readonly status: 'complete' | 'partial' | 'error';
+  readonly reasonCode?: string;
+  readonly candidates: readonly RuntimeDiscoveryCandidate[];
+}
+
+export interface RuntimeDiscoveryService {
+  discover(): Promise<RuntimeDiscoveryResult>;
+}
+
 export interface RuntimeModelInspectionRequest {
   readonly runtimeId: Uuid;
   /** Explicit absolute location whose isolated metadata context is inspected. */

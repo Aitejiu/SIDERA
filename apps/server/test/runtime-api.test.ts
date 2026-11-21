@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -150,6 +150,93 @@ describe('W04A runtime installation API', () => {
     });
     expect(duplicate.statusCode).toBe(201);
     expect(duplicate.json().data.runtimeId).toBe(installation.runtimeId);
+  });
+
+  it('discovers fixtures without registering, then keeps one runtime id across refresh and restart', async () => {
+    const fixtureRoot = temporaryDirectory();
+    const fixtureBin = path.join(fixtureRoot, 'path with spaces');
+    mkdirSync(fixtureBin, { recursive: true });
+    const opencode = path.join(fixtureBin, 'opencode');
+    const codex = path.join(fixtureBin, 'codex');
+    writeFileSync(opencode, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    writeFileSync(codex, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const originalPath = process.env.PATH;
+    process.env.PATH = `${fixtureBin}${path.delimiter}${originalPath ?? ''}`;
+    let probes = 0;
+    try {
+      const dataDir = temporaryDirectory();
+      const first = await createWorkbenchApp({
+        dataDir,
+        runtimeProbeVersion: async () => {
+          probes += 1;
+          return 'v2.2.7';
+        }
+      });
+      openApps.push(first);
+
+      const discovery = await inject(first, 'GET', '/api/runtime-discovery');
+      expect(discovery.statusCode).toBe(200);
+      const candidates = discovery.json().data.candidates as Array<Record<string, unknown>>;
+      const opencodeCandidate = candidates.find(
+        (candidate) =>
+          candidate.kind === 'opencode' &&
+          candidate.executablePath === realpathSync(opencode)
+      );
+      expect(opencodeCandidate).toMatchObject({
+        version: null,
+        source: 'path',
+        adapter: { status: 'available' }
+      });
+      expect(opencodeCandidate?.linkedRuntimeId).toBeUndefined();
+      expect(
+        candidates.find(
+          (candidate) => candidate.kind === 'codex' && candidate.executablePath === realpathSync(codex)
+        )
+      ).toMatchObject({ adapter: { status: 'not_implemented' } });
+      expect(probes).toBe(0);
+      expect((await inject(first, 'GET', '/api/runtimes')).json().data).toEqual([]);
+      for (const table of ['runtime_installations', 'runtime_preparations', 'runtime_sessions', 'runtime_processes', 'runtime_executions']) {
+        expect(
+          (first.database.db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get() as { count: number }).count
+        ).toBe(0);
+      }
+
+      const register = await inject(first, 'POST', '/api/runtimes', {
+        executablePath: opencode
+      });
+      expect(register.statusCode).toBe(201);
+      const runtimeId = register.json().data.runtimeId as string;
+      expect(probes).toBe(1);
+      expect((await inject(first, 'GET', '/api/runtimes')).json().data).toHaveLength(1);
+
+      const linked = await inject(first, 'GET', '/api/runtime-discovery');
+      expect(
+        (linked.json().data.candidates as Array<Record<string, unknown>>).find(
+          (candidate) => candidate.executablePath === realpathSync(opencode)
+        )
+      ).toMatchObject({ linkedRuntimeId: runtimeId });
+
+      const index = openApps.indexOf(first);
+      if (index >= 0) openApps.splice(index, 1);
+      await first.close();
+
+      const restarted = await createWorkbenchApp({
+        dataDir,
+        runtimeProbeVersion: async () => 'v2.2.7'
+      });
+      openApps.push(restarted);
+      const list = await inject(restarted, 'GET', '/api/runtimes');
+      expect(list.json().data).toHaveLength(1);
+      expect(list.json().data[0].runtimeId).toBe(runtimeId);
+      const rediscovered = await inject(restarted, 'GET', '/api/runtime-discovery');
+      expect(
+        (rediscovered.json().data.candidates as Array<Record<string, unknown>>).find(
+          (candidate) => candidate.executablePath === realpathSync(opencode)
+        )
+      ).toMatchObject({ linkedRuntimeId: runtimeId });
+    } finally {
+      process.env.PATH = originalPath;
+    }
   });
 
   it('rejects relative paths and unknown fields', async () => {

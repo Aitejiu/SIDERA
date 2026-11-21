@@ -29,6 +29,7 @@ import type {
   ResourceSummary,
   RoleSummary,
   RuntimeConfigSummary,
+  RuntimeDiscoveryResult,
   RuntimeInstallation
 } from './features/chat/types.js';
 import { RolesPage } from './features/roles/RolesPage.js';
@@ -173,6 +174,7 @@ export function App() {
   const [roles, setRoles] = useState<readonly RoleSummary[]>([]);
   const [configs, setConfigs] = useState<readonly RuntimeConfigSummary[]>([]);
   const [runtimes, setRuntimes] = useState<readonly RuntimeInstallation[]>([]);
+  const [runtimeDiscovery, setRuntimeDiscovery] = useState<RuntimeDiscoveryResult | null>(null);
   const [credentials, setCredentials] = useState<readonly CredentialSummary[]>([]);
   const [resources, setResources] = useState<readonly ResourceSummary[]>([]);
   const [resourcesError, setResourcesError] = useState<string | null>(null);
@@ -189,15 +191,18 @@ export function App() {
   const [rolesLoaded, setRolesLoaded] = useState(false);
   const [configsError, setConfigsError] = useState<string | null>(null);
   const [runtimesError, setRuntimesError] = useState<string | null>(null);
+  const [runtimeDiscoveryError, setRuntimeDiscoveryError] = useState<string | null>(null);
   const [credentialsError, setCredentialsError] = useState<string | null>(null);
   const [loadingRoles, setLoadingRoles] = useState(true);
   const [loadingConfigs, setLoadingConfigs] = useState(true);
   const [loadingRuntimes, setLoadingRuntimes] = useState(true);
+  const [loadingRuntimeDiscovery, setLoadingRuntimeDiscovery] = useState(true);
   const [loadingCredentials, setLoadingCredentials] = useState(true);
   const [loadingResources, setLoadingResources] = useState(true);
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const resourceRequest = useRef(0);
+  const runtimeDiscoveryLoaded = useRef(false);
 
   const refreshChats = useCallback(async () => {
     try {
@@ -251,6 +256,19 @@ export function App() {
     }
   }, []);
 
+  const refreshRuntimeDiscovery = useCallback(async () => {
+    setLoadingRuntimeDiscovery(true);
+    try {
+      const next = await chatApi.discoverRuntimes();
+      setRuntimeDiscovery(next);
+      setRuntimeDiscoveryError(null);
+    } catch (error) {
+      setRuntimeDiscoveryError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setLoadingRuntimeDiscovery(false);
+    }
+  }, []);
+
   const refreshCredentials = useCallback(async () => {
     setLoadingCredentials(true);
     try {
@@ -289,6 +307,12 @@ export function App() {
     void refreshCredentials();
     void refreshResources();
   }, [refreshChats, refreshConfigs, refreshCredentials, refreshResources, refreshRoles, refreshRuntimes]);
+
+  useEffect(() => {
+    if (route.kind !== 'runtimes' || runtimeDiscoveryLoaded.current) return;
+    runtimeDiscoveryLoaded.current = true;
+    void refreshRuntimeDiscovery();
+  }, [refreshRuntimeDiscovery, route.kind]);
 
   useEffect(() => {
     saveTabs(tabs);
@@ -751,9 +775,16 @@ export function App() {
             configs={configs}
             loading={loadingRuntimes}
             error={runtimesError}
+            discovery={runtimeDiscovery}
+            discoveryLoading={loadingRuntimeDiscovery}
+            discoveryError={runtimeDiscoveryError}
             onRetry={() => void refreshRuntimes()}
+            onRefreshDiscovery={() => void refreshRuntimeDiscovery()}
             onOpenRuntime={(runtimeId) => openObject('runtime', runtimeId)}
-            onChanged={() => void refreshRuntimes()}
+            onChanged={() => {
+              void refreshRuntimes();
+              void refreshRuntimeDiscovery();
+            }}
           />
         );
       case 'runtime': {

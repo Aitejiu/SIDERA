@@ -12,6 +12,7 @@ import {
   type RuntimeAuthorizedAction,
   type RuntimeAuthorizeContext,
   type RuntimeDescriptor,
+  type RuntimeDiscoveryService,
   type RuntimeExecutionRequest,
   type RuntimeInstallation,
   type RuntimeInstallationRegistry,
@@ -29,6 +30,7 @@ import {
   type Uuid
 } from './contracts.js';
 import { RuntimeModuleError, type RuntimeModuleErrorCode } from './errors.js';
+import { LocalRuntimeDiscovery } from './discovery.js';
 import { OpenCodeInstallationRegistry } from './installations.js';
 import { runtimeMigrations, type ModuleMigration } from './migrations.js';
 import { RuntimeNativeSessionDispatcher } from './native-service.js';
@@ -76,6 +78,7 @@ export interface RuntimeExecutionGateway {
 export interface RuntimeModule {
   readonly registry: RuntimeRegistry;
   readonly installations: RuntimeInstallationRegistry;
+  readonly discovery: RuntimeDiscoveryService;
   readonly executions: RuntimeExecutionGateway;
   readonly nativeSessions: RuntimeNativeSessionService;
   readonly models: RuntimeModelInspectionService;
@@ -83,6 +86,7 @@ export interface RuntimeModule {
   readonly availability: {
     readonly registry: 'available';
     readonly installations: 'available' | 'not_implemented';
+    readonly discovery: 'available';
     readonly execution: 'available' | 'not_implemented';
     readonly nativeSessions: 'available' | 'not_implemented';
     readonly models: 'available' | 'not_implemented';
@@ -97,6 +101,7 @@ export interface RuntimeModule {
 export interface RuntimeModuleOptions {
   readonly adapters?: readonly RuntimeAdapter[];
   readonly executionGateway?: RuntimeExecutionGateway;
+  readonly discovery?: RuntimeDiscoveryService;
   readonly database?: RuntimeDatabase;
   readonly dataRoot?: string;
   readonly secretReader?: RuntimeSecretReader;
@@ -299,6 +304,12 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
         ...(options.clock === undefined ? {} : { now: options.clock })
       })
     : new UnavailableInstallationRegistry();
+  const discovery =
+    options.discovery ??
+    new LocalRuntimeDiscovery({
+      registeredInstallations: () => store?.listInstallations() ?? [],
+      ...(options.clock === undefined ? {} : { now: options.clock })
+    });
 
   let nativeSessions: RuntimeNativeSessionService = new UnavailableNativeSessionService();
   if (store && options.dataRoot && options.secretReader && options.authorizer) {
@@ -384,6 +395,7 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
   return Object.freeze({
     registry,
     installations,
+    discovery,
     executions,
     nativeSessions,
     models,
@@ -391,6 +403,7 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
     availability: Object.freeze({
       registry: 'available' as const,
       installations: store ? ('available' as const) : ('not_implemented' as const),
+      discovery: 'available' as const,
       execution:
         executions instanceof UnavailableExecutionGateway
           ? ('not_implemented' as const)

@@ -1,7 +1,12 @@
 import { useMemo, useState } from 'react';
 import { Plus, RefreshCw, Search, Terminal, Wrench } from 'lucide-react';
 
-import type { RuntimeConfigSummary, RuntimeInstallation } from '../chat/types.js';
+import type {
+  RuntimeConfigSummary,
+  RuntimeDiscoveryCandidate,
+  RuntimeDiscoveryResult,
+  RuntimeInstallation
+} from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
 import {
@@ -9,8 +14,8 @@ import {
   ErrorNotice,
   LoadingState,
   PageHeader,
-  StatusBadge,
-  type StatusTone
+  SettingsCard,
+  StatusBadge
 } from '../config/layout.js';
 
 export function runtimeTitle(runtime: RuntimeInstallation): string {
@@ -32,9 +37,42 @@ interface RuntimesPageProps {
   readonly configs: readonly RuntimeConfigSummary[];
   readonly loading: boolean;
   readonly error: string | null;
+  readonly discovery: RuntimeDiscoveryResult | null;
+  readonly discoveryLoading: boolean;
+  readonly discoveryError: string | null;
   readonly onRetry: () => void;
+  readonly onRefreshDiscovery: () => void;
   readonly onOpenRuntime: (runtimeId: string) => void;
   readonly onChanged: () => void;
+}
+
+const KIND_LABELS: Readonly<Record<string, string>> = {
+  opencode: 'OpenCode',
+  codex: 'Codex CLI',
+  claude: 'Claude Code',
+  pi: 'Pi'
+};
+
+const SOURCE_LABELS: Readonly<Record<string, string>> = {
+  path: 'PATH',
+  known_location: '常见安装位置',
+  mac_app_bundle: 'macOS 应用包',
+  login_shell: '登录 Shell'
+};
+
+function discoveryLabel(kind: string): string {
+  return KIND_LABELS[kind] ?? kind;
+}
+
+function discoverySourceLabel(source: string): string {
+  return SOURCE_LABELS[source] ?? source;
+}
+
+function discoveryReason(code: string): string {
+  if (code === 'login_shell_unavailable') {
+    return '登录 Shell 路径补全失败，部分仅存在于交互式 Shell 的安装可能未显示。';
+  }
+  return '部分安装未能完成发现。';
 }
 
 export function RuntimesPage({
@@ -42,12 +80,19 @@ export function RuntimesPage({
   configs,
   loading,
   error,
+  discovery,
+  discoveryLoading,
+  discoveryError,
   onRetry,
+  onRefreshDiscovery,
   onOpenRuntime,
   onChanged
 }: RuntimesPageProps) {
   const [search, setSearch] = useState('');
-  const [registerOpen, setRegisterOpen] = useState(false);
+  const [registerDraft, setRegisterDraft] = useState<{
+    readonly executablePath: string;
+    readonly kind: string;
+  } | null>(null);
   const query = search.trim().toLocaleLowerCase();
   const visible = useMemo(
     () =>
@@ -66,16 +111,28 @@ export function RuntimesPage({
       <PageHeader
         title="运行时"
         count={runtimes.length}
-        description="已登记的本机 Runtime 安装。读取页面或刷新只 GET，不探测版本、不启动 Native。"
+        description="发现本机已安装的 OpenCode、Codex CLI、Claude Code 与 Pi；发现只检查文件，不执行版本、不读取登录、不启动 Native。"
         actions={
           <>
-            <button type="button" className="quiet-button" onClick={onRetry} disabled={loading}>
+            <button
+              type="button"
+              className="quiet-button"
+              onClick={() => {
+                onRetry();
+                onRefreshDiscovery();
+              }}
+              disabled={loading || discoveryLoading}
+            >
               <RefreshCw size={14} aria-hidden="true" />
-              刷新列表
+              刷新
             </button>
-            <button type="button" className="primary-button" onClick={() => setRegisterOpen(true)}>
+            <button
+              type="button"
+              className="primary-button"
+              onClick={() => setRegisterDraft({ executablePath: '', kind: '' })}
+            >
               <Plus size={14} aria-hidden="true" />
-              登记运行时
+              手动登记
             </button>
           </>
         }
@@ -98,6 +155,146 @@ export function RuntimesPage({
         ) : null}
       </div>
 
+      <SettingsCard
+        title="发现的本机运行时"
+        description="这里只回答“本机装了什么”。适配器可用性与是否已登记是两件独立事实；发现不会执行版本探测。"
+        actions={
+          <button
+            type="button"
+            className="quiet-button"
+            onClick={onRefreshDiscovery}
+            disabled={discoveryLoading}
+          >
+            <RefreshCw size={14} aria-hidden="true" />
+            刷新发现
+          </button>
+        }
+      >
+        {discoveryLoading ? (
+          <LoadingState label="正在发现本机运行时…" />
+        ) : discoveryError ? (
+          <ErrorNotice
+            message={discoveryError}
+            onRetry={onRefreshDiscovery}
+            retryLabel="重新发现"
+          />
+        ) : discovery === null ? (
+          <LoadingState label="等待首次发现…" />
+        ) : discovery.status === 'error' && discovery.candidates.length === 0 ? (
+          <ErrorNotice
+            message={discoveryReason(discovery.reasonCode ?? '')}
+            onRetry={onRefreshDiscovery}
+            retryLabel="重新发现"
+          />
+        ) : (
+          <>
+            {discovery.status !== 'complete' ? (
+              <p className="config-notice" role="status">
+                {discoveryReason(discovery.reasonCode ?? '')}
+              </p>
+            ) : null}
+            {discovery.candidates.length === 0 ? (
+              <EmptyState
+                title="未发现本机运行时"
+                description="已检查 PATH 和常见安装位置；也可以手动指定可执行文件绝对路径。"
+                action={
+                  <button
+                    type="button"
+                    className="primary-button"
+                    onClick={() => setRegisterDraft({ executablePath: '', kind: '' })}
+                  >
+                    <Plus size={14} aria-hidden="true" />
+                    手动指定路径
+                  </button>
+                }
+              />
+            ) : (
+              <div className="config-table-wrap">
+                <table className="config-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">安装</th>
+                      <th scope="col">路径</th>
+                      <th scope="col">来源</th>
+                      <th scope="col">版本</th>
+                      <th scope="col">适配器</th>
+                      <th scope="col"><span className="sr-only">操作</span></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {discovery.candidates.map((candidate) => {
+                      const adapterAvailable = candidate.adapter.status === 'available';
+                      return (
+                        <tr key={`${candidate.kind}:${candidate.executablePath}`}>
+                          <td>
+                            <div className="config-identity">
+                              <span className="config-avatar config-avatar--square" aria-hidden="true">
+                                <Terminal size={15} />
+                              </span>
+                              <div>
+                                <strong>{discoveryLabel(candidate.kind)}</strong>
+                                <span className="config-subline">{candidate.kind}</span>
+                              </div>
+                            </div>
+                          </td>
+                          <td>
+                            <span className="config-mono config-truncate" title={candidate.executablePath}>
+                              {candidate.executablePath}
+                            </span>
+                          </td>
+                          <td>{discoverySourceLabel(candidate.source)}</td>
+                          <td>
+                            {candidate.version ?? <span className="config-muted">未探测</span>}
+                          </td>
+                          <td>
+                            <StatusBadge tone={adapterAvailable ? 'complete' : 'blocked'}>
+                              {adapterAvailable ? '可登记' : '暂不支持执行'}
+                            </StatusBadge>
+                          </td>
+                          <td className="config-row-actions">
+                            {candidate.linkedRuntimeId !== undefined ? (
+                              <button
+                                type="button"
+                                className="quiet-button"
+                                onClick={() => onOpenRuntime(candidate.linkedRuntimeId!)}
+                              >
+                                已登记 · 打开
+                              </button>
+                            ) : adapterAvailable ? (
+                              <button
+                                type="button"
+                                className="quiet-button"
+                                onClick={() =>
+                                  setRegisterDraft({
+                                    executablePath: candidate.executablePath,
+                                    kind: candidate.kind
+                                  })
+                                }
+                              >
+                                登记此安装
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="quiet-button"
+                                disabled
+                                title="该 Runtime 只被发现，尚未接入执行适配器。"
+                              >
+                                暂不支持执行
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </>
+        )}
+      </SettingsCard>
+
       {loading ? (
         <LoadingState label="正在读取已登记运行时…" />
       ) : error ? (
@@ -118,9 +315,13 @@ export function RuntimesPage({
             title="还没有登记运行时"
             description="登记会显式执行一次版本探测，但不会连接模型或创建 Session。"
             action={
-              <button type="button" className="primary-button" onClick={() => setRegisterOpen(true)}>
+              <button
+                type="button"
+                className="primary-button"
+                onClick={() => setRegisterDraft({ executablePath: '', kind: '' })}
+              >
                 <Plus size={14} aria-hidden="true" />
-                登记运行时
+                手动登记
               </button>
             }
           />
@@ -202,11 +403,13 @@ export function RuntimesPage({
         健康、实际负载、费用和容量没有可核验来源，页面保留缺值位置，不推测动态指标。
       </p>
 
-      {registerOpen ? (
+      {registerDraft !== null ? (
         <RegisterRuntimeDialog
-          onClose={() => setRegisterOpen(false)}
+          initialPath={registerDraft.executablePath}
+          initialKind={registerDraft.kind}
+          onClose={() => setRegisterDraft(null)}
           onRegistered={(runtime) => {
-            setRegisterOpen(false);
+            setRegisterDraft(null);
             onChanged();
             onOpenRuntime(runtime.runtimeId);
           }}
@@ -217,14 +420,18 @@ export function RuntimesPage({
 }
 
 function RegisterRuntimeDialog({
+  initialPath,
+  initialKind,
   onClose,
   onRegistered
 }: {
+  readonly initialPath?: string;
+  readonly initialKind?: string;
   readonly onClose: () => void;
   readonly onRegistered: (runtime: RuntimeInstallation) => void;
 }) {
-  const [executablePath, setExecutablePath] = useState('');
-  const [kind, setKind] = useState('');
+  const [executablePath, setExecutablePath] = useState(initialPath ?? '');
+  const [kind, setKind] = useState(initialKind ?? '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 

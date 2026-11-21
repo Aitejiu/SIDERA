@@ -216,6 +216,13 @@ export class RuntimeStore {
     return installation;
   }
 
+  updateInstallationVersion(runtimeId: string, version: string): RuntimeInstallation | undefined {
+    this.#db
+      .prepare('UPDATE runtime_installations SET version = ? WHERE runtime_id = ?')
+      .run(version, runtimeId);
+    return this.getInstallation(runtimeId);
+  }
+
   getInstallation(runtimeId: string): RuntimeInstallation | undefined {
     const row = this.#db
       .prepare('SELECT * FROM runtime_installations WHERE runtime_id = ?')

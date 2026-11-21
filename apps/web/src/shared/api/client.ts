@@ -20,6 +20,7 @@ import type {
   RoleSummary,
   RuntimeConfigDraft,
   RuntimeConfigSummary,
+  RuntimeDiscoveryResult,
   RuntimeInstallation,
   RuntimeModelInspection,
   SkillPackageInput,
@@ -296,6 +297,7 @@ export const chatApi = {
       `/api/preparations/${encodeURIComponent(preparationId)}/resources`
     ),
   listRuntimes: () => request<readonly RuntimeInstallation[]>('/api/runtimes'),
+  discoverRuntimes: () => request<RuntimeDiscoveryResult>('/api/runtime-discovery'),
   registerRuntime: (executablePath: string, kind?: string) =>
     request<RuntimeInstallation>(
       '/api/runtimes',

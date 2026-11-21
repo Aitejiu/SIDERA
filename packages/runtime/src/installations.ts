@@ -87,14 +87,29 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
       );
     }
     const existing = this.#store.findInstallationByPath(executablePath);
-    if (existing) return existing;
-    const version = await this.#probeVersion(executablePath);
+    // An explicit register is also the re-check point for a same-path upgrade.
+    // Never return a cached version as if it had just been probed.
+    let version: string;
+    try {
+      version = await this.#probeVersion(executablePath);
+    } catch (error) {
+      if (error instanceof RuntimeModuleError) throw error;
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Could not probe the runtime at '${executablePath}'.`,
+        'installation_probe_failed'
+      );
+    }
     if (!/^v\d+\.\d+\.\d+/.test(version)) {
       throw new RuntimeModuleError(
         'runtime_unavailable',
         'The executable did not report a usable version.',
         'installation_version_invalid'
       );
+    }
+    if (existing) {
+      if (existing.version === version) return existing;
+      return this.#store.updateInstallationVersion(existing.runtimeId, version) ?? existing;
     }
     const installation: RuntimeInstallation = {
       runtimeId: this.#idFactory(),

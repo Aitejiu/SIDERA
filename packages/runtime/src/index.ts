@@ -1,5 +1,6 @@
 export * from './contracts.js';
 export * from './errors.js';
+export * from './discovery.js';
 export * from './installations.js';
 export * from './migrations.js';
 export * from './module.js';

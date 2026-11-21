@@ -368,6 +368,34 @@ export interface RuntimeInstallation {
   readonly registeredAt: string;
 }
 
+export type RuntimeDiscoverySource =
+  | 'path'
+  | 'known_location'
+  | 'mac_app_bundle'
+  | 'login_shell';
+
+export interface RuntimeDiscoveryAdapter {
+  readonly status: 'available' | 'not_implemented';
+  readonly reasonCode: string;
+}
+
+export interface RuntimeDiscoveryCandidate {
+  readonly kind: string;
+  readonly executablePath: string;
+  readonly observedPath: string;
+  readonly source: RuntimeDiscoverySource;
+  readonly version: string | null;
+  readonly adapter: RuntimeDiscoveryAdapter;
+  readonly linkedRuntimeId?: string;
+}
+
+export interface RuntimeDiscoveryResult {
+  readonly observedAt: string;
+  readonly status: 'complete' | 'partial' | 'error';
+  readonly reasonCode?: string;
+  readonly candidates: readonly RuntimeDiscoveryCandidate[];
+}
+
 export interface RuntimeProviderSummary {
   readonly providerId: string;
   readonly canonicalProviderId?: string;

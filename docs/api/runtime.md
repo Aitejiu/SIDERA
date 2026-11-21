@@ -10,6 +10,35 @@ When persistence, `dataRoot`, a secret reader, and an authorizer are present, th
 
 All native operations are authorized by the injected `RuntimeAuthorizer`. The built-in `DenyAllRuntimeAuthorizer` denies every action. `LocalOwnerRuntimeAuthorizer` permits only `actor: 'local-owner'`. Authorization runs before secret reads, Session/process access, and approval mutation. The product server installs the local-owner policy for the loopback-only, single-owner application.
 
+## Local runtime discovery
+
+`GET /api/runtime-discovery` is a read-only companion to `GET /api/runtimes`. It accepts no caller-supplied search path, executable, environment, or PATH. `GET /api/runtimes` remains the registered-only list and keeps its existing shape and ids.
+
+```ts
+interface RuntimeDiscoveryResult {
+  observedAt: string;
+  status: 'complete' | 'partial' | 'error';
+  reasonCode?: string;
+  candidates: Array<{
+    kind: string;
+    executablePath: string; // canonical absolute path; never a runtimeId
+    observedPath: string;
+    source: 'path' | 'known_location' | 'mac_app_bundle' | 'login_shell';
+    version: string | null; // null unless separately verified
+    adapter: { status: 'available' | 'not_implemented'; reasonCode: string };
+    linkedRuntimeId?: string; // only when exactly one registration owns this canonical path
+  }>;
+}
+```
+
+- Discovery checks absolute `PATH` entries, bounded platform/user locations, and the known macOS app-bundled Codex paths. It skips empty/relative entries, realpath aliases into a real project, non-regular files, and files the current user cannot execute (`X_OK`). A launch directory is not automatically a project: an explicit project boundary or a bounded marker (`.git`/`package.json`) enables project exclusion, while HOME and the filesystem root never do.
+- It never runs a found binary to paint the list, so candidate `version` is `null`. Registration is the explicit separate action that probes a version.
+- A missing name may be resolved through one bounded, cached login-shell lookup with a fixed four-name list, a short timeout, bounded output, minimal environment, and independent absolute/executable/realpath verification. A failed lookup produces `partial` (or `error` with no candidates) without hiding file observations.
+- Discovery is read-only: it creates no installation, configuration, agent, Session, process, credential read, model request, or provider call. A candidate is not a runtime id.
+- `linkedRuntimeId` is set only when exactly one registered installation has the same kind and canonical executable path. Two distinct legacy registrations of the same path stay distinct and suppress the link; nothing is merged or repointed.
+- An explicit `POST /api/runtimes` still requires an absolute path and the supported `opencode` adapter. Repeating it re-probes the same path; a same-path upgrade updates the version on the existing runtime id, while a failed probe leaves the old registration intact. Other discovered kinds expose `adapter.status: 'not_implemented'` and must not be submitted as registrations.
+- Discovery does not query login status. Installed/present, adapter availability, login, and execution capability remain independent facts.
+
 ## Gateway operations
 
 | Method | Meaning |
@@ -164,6 +193,7 @@ The product maps the gateway to thin same-origin routes. The server validates re
 
 | Operation | Route |
 | --- | --- |
+| local discovery | `GET /api/runtime-discovery` |
 | start | `POST /api/runtimes/:runtimeId/executions` |
 | model metadata inspection | `POST /api/runtimes/:runtimeId/model-inspection` |
 | preparation resources | `GET /api/preparations/:preparationId/resources` |

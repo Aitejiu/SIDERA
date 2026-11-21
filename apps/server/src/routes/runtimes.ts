@@ -30,6 +30,12 @@ export function registerRuntimeRoutes(app: FastifyInstance, runtime: RuntimeModu
     data: await runtime.installations.list()
   }));
 
+  // Companion read-only discovery route. It accepts no caller-supplied search
+  // path or executable, does not probe versions, and never registers anything.
+  app.get('/api/runtime-discovery', async () => ({
+    data: await runtime.discovery.discover()
+  }));
+
   app.post('/api/runtimes', async (request, reply) => {
     const body = bodyObject(request.body);
     assertKeys(body);
