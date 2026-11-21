@@ -12,6 +12,7 @@ import {
   type RuntimeSecretReader
 } from '../src/index.js';
 import { codexEnvironment } from '../src/adapters/codex/client.js';
+import { piEnvironment } from '../src/adapters/pi/client.js';
 
 import {
   trustedNodeProbeEnvironment,
@@ -34,6 +35,7 @@ describe('trusted host Node launch path', () => {
     const root = temporaryDirectory();
     const nodeLauncher = path.join(root, 'codex-node');
     const standaloneLauncher = path.join(root, 'codex-standalone');
+    const piLauncher = path.join(root, 'pi-node');
     writeFileSync(
       nodeLauncher,
       '#!/usr/bin/env node\nconsole.log("codex-cli 0.170.0");\n',
@@ -44,8 +46,14 @@ describe('trusted host Node launch path', () => {
       '#!/bin/sh\nprintf "%s\n" "codex-cli 0.169.0-alpha.11.1"\n',
       { mode: 0o755 }
     );
+    writeFileSync(
+      piLauncher,
+      '#!/usr/bin/env node\nconsole.log("1.5.2");\n',
+      { mode: 0o755 }
+    );
     chmodSync(nodeLauncher, 0o755);
     chmodSync(standaloneLauncher, 0o755);
+    chmodSync(piLauncher, 0o755);
     process.env.PATH = '/usr/bin:/bin';
     const db = new Database(':memory:');
     for (const migration of runtimeMigrations) {
@@ -71,6 +79,12 @@ describe('trusted host Node launch path', () => {
       });
       expect(standalone.version).toBe('v0.169.0-alpha.11.1');
       expect(standalone.runtimeId).not.toBe(node.runtimeId);
+      const pi = await runtime.installations.register({
+        executablePath: piLauncher,
+        kind: 'pi'
+      });
+      expect(pi.version).toBe('v1.5.2');
+      expect(pi.executablePath).toBe(piLauncher);
     } finally {
       if (previousPath === undefined) delete process.env.PATH;
       else process.env.PATH = previousPath;
@@ -106,11 +120,16 @@ describe('trusted host Node launch path', () => {
     });
   });
 
-  it('adds the trusted host Node directory to the actual Codex child environment', () => {
+  it('adds the trusted host Node directory to the actual Codex and Pi child environments', () => {
     const env = codexEnvironment({ codexHome: '/tmp/codex-home', pathEnv: '/usr/bin:/bin' });
     expect(env.PATH.split(':')[0]).toBe(path.dirname(process.execPath));
     expect(env.PATH).toContain('/usr/bin:/bin');
     expect(env).not.toHaveProperty('UNRELATED_SECRET');
+    const pi = piEnvironment({ agentDir: '/tmp/pi-agent', pathEnv: '/usr/bin:/bin' });
+    expect(pi.PATH.split(':')[0]).toBe(path.dirname(process.execPath));
+    expect(pi.PI_CODING_AGENT_DIR).toBe('/tmp/pi-agent');
+    expect(pi.PI_OFFLINE).toBe('1');
+    expect(pi).not.toHaveProperty('UNRELATED_SECRET');
   });
 
   it('keeps a standalone/native executable environment valid when Node is already on PATH', () => {

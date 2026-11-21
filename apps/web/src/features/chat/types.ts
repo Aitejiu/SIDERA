@@ -429,6 +429,7 @@ export interface RuntimeNativeStatus {
     readonly executablePath: string;
     readonly argv: readonly string[];
     readonly display: string;
+    readonly hint?: string;
   };
 }
 

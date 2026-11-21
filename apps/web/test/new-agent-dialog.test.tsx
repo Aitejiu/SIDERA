@@ -504,6 +504,61 @@ describe('new agent local-login flow', () => {
     expect(screen.queryByText('改用一个工作台管理的模型 Key')).not.toBeInTheDocument();
   });
 
+  it('shows Pi as a native-current runtime with model efforts and no Workbench-key mode', async () => {
+    const piRuntime: RuntimeInstallation = {
+      ...runtime,
+      runtimeId: '77777777-1111-4111-8111-111111111111',
+      kind: 'pi',
+      executablePath: '/Users/test/.nvm/versions/node/v24.19.0/bin/pi'
+    };
+    api.nativeStatus.mockImplementation(async (_runtimeId: string, providerId?: string) => ({
+      runtimeId: piRuntime.runtimeId,
+      executablePath: piRuntime.executablePath,
+      executableVersion: 'v1.5.2',
+      checkedAt: '2026-11-21T00:00:00.000Z',
+      nativeStore: { status: 'ready' },
+      models: [{
+        providerId: 'workbench-probe',
+        modelId: 'gpt-5-test',
+        displayName: 'Workbench synthetic',
+        defaultEffort: 'high',
+        efforts: ['off', 'minimal', 'low', 'medium', 'high'],
+        catalogSource: 'live'
+      }],
+      ...(providerId === undefined
+        ? {}
+        : {
+            auth: {
+              providerId,
+              status: 'present' as const,
+              reasonCode: 'native_account_present'
+            }
+          })
+    }));
+    const user = userEvent.setup();
+    render(
+      <NewAgentDialog
+        runtimes={[piRuntime]}
+        discovery={{ observedAt: '2026-11-21T00:00:00.000Z', status: 'complete', candidates: [] }}
+        discoveryLoading={false}
+        discoveryError={null}
+        credentials={[]}
+        onClose={() => undefined}
+        onCreated={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onRuntimeRegistered={() => undefined}
+        onOpenConnections={() => undefined}
+        onOpenRuntimes={() => undefined}
+        onOpenRuntimeConfigs={() => undefined}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: '使用此安装并检查' }));
+    await waitFor(() => expect(document.body.textContent).toContain('使用 Pi 本机当前账号'));
+    expect(document.querySelector('select[aria-label="推理强度"]')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '创建智能体' })).not.toBeDisabled();
+    expect(screen.queryByText('改用一个工作台管理的模型 Key')).not.toBeInTheDocument();
+  });
+
   it('reuses a created config when only the role write fails', async () => {
     api.createRole.mockRejectedValueOnce(new ApiError(400, 'invalid_request', 'role write failed'));
     const user = userEvent.setup();

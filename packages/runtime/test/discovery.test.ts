@@ -113,12 +113,12 @@ describe('local runtime discovery', () => {
     });
     expect(result.candidates.find((candidate) => candidate.kind === 'pi')).toMatchObject({
       source: 'path',
-      adapter: { status: 'not_implemented' }
+      adapter: { status: 'available' }
     });
     expect(result.candidates.find((candidate) => candidate.kind === 'claude')).toBeUndefined();
     for (const candidate of result.candidates) {
       expect(candidate.version).toBeNull();
-      expect(candidate.adapter.status).toBe(['opencode', 'codex', 'claude'].includes(candidate.kind) ? 'available' : 'not_implemented');
+      expect(candidate.adapter.status).toBe(['opencode', 'codex', 'claude', 'pi'].includes(candidate.kind) ? 'available' : 'not_implemented');
     }
   });
 

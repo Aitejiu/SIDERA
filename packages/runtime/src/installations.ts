@@ -31,7 +31,7 @@ async function runVersion(executablePath: string, kind?: string): Promise<string
     const { stdout } = await execFileAsync(executablePath, ['--version'], {
       timeout: 10_000,
       windowsHide: true,
-      ...(kind === 'codex' ? { env: trustedNodeProbeEnvironment() } : {})
+      ...(kind === 'codex' || kind === 'pi' ? { env: trustedNodeProbeEnvironment() } : {})
     });
     const match = stdout.match(/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/);
     if (!match) throw new Error('version not reported');
@@ -48,6 +48,17 @@ async function runVersion(executablePath: string, kind?: string): Promise<string
 }
 
 function capabilitiesFor(kind: string): RuntimeInstallation['capabilities'] {
+  if (kind === 'pi') {
+    return {
+      version: capability('supported', 'version-probed'),
+      metadata: capability('supported', 'pi-native-metadata'),
+      session: capability('supported', 'pi-rpc-session'),
+      move: capability('unsupported', 'pi_session_move_unsupported'),
+      execution: capability('supported', 'pi-rpc-turn'),
+      approvals: capability('unsupported', 'pi_approvals_unsupported'),
+      resources: capability('unsupported', 'pi_resources_unsupported')
+    };
+  }
   if (kind === 'claude') {
     return {
       version: capability('supported', 'version-probed'),
@@ -114,7 +125,7 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
         'invalid_runtime_kind'
       );
     }
-    if (kind !== 'opencode' && kind !== 'codex' && kind !== 'claude') {
+    if (kind !== 'opencode' && kind !== 'codex' && kind !== 'claude' && kind !== 'pi') {
       throw new RuntimeModuleError(
         'runtime_unavailable',
         `Runtime kind '${kind}' is not supported by this build.`,

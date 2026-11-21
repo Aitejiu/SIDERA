@@ -288,6 +288,8 @@ export interface RuntimeLoginGuidance {
   readonly argv: readonly string[];
   /** Fixed, shell-quoted guidance for display; never executed by this call. */
   readonly display: string;
+  /** Non-command guidance that must be shown separately from the command. */
+  readonly hint?: string;
 }
 
 export interface RuntimeNativeStoreState {

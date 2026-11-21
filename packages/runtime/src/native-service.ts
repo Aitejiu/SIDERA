@@ -52,6 +52,7 @@ import { RuntimeStore, type RuntimeSessionRow } from './store.js';
 import type { RuntimeNativeFacade } from './native-facade.js';
 import { CodexNativeService } from './codex-service.js';
 import { ClaudeNativeService } from './claude-service.js';
+import { PiNativeService } from './pi-service.js';
 import { ModelInspectionService } from './model-inspection.js';
 import {
   nativeToPublicRules,
@@ -246,6 +247,8 @@ export interface NativeServiceOptions {
   readonly codexEnvironment?: Readonly<Record<string, string>>;
   readonly claudeConfigDirectory?: string;
   readonly claudeEnvironment?: Readonly<Record<string, string>>;
+  readonly piAgentDirectory?: string;
+  readonly piEnvironment?: Readonly<Record<string, string>>;
   readonly secretReader: RuntimeSecretReader;
   readonly resourceReader?: RuntimeResourceReader;
   readonly authorizer: RuntimeAuthorizer;
@@ -2973,6 +2976,8 @@ export interface NativeDispatcherOptions {
   readonly codexEnvironment?: Readonly<Record<string, string>>;
   readonly claudeConfigDirectory?: string;
   readonly claudeEnvironment?: Readonly<Record<string, string>>;
+  readonly piAgentDirectory?: string;
+  readonly piEnvironment?: Readonly<Record<string, string>>;
   readonly secretReader: RuntimeSecretReader;
   readonly resourceReader?: RuntimeResourceReader;
   readonly authorizer: RuntimeAuthorizer;
@@ -3031,6 +3036,27 @@ export class RuntimeNativeSessionDispatcher
         'The selected runtime installation is not registered.',
         'runtime_not_registered'
       );
+    }
+    if (installation.kind === 'pi') {
+      const pi = new PiNativeService({
+        store: this.#options.store,
+        runtimeId,
+        dataRoot: this.#options.dataRoot,
+        ...(this.#options.piAgentDirectory === undefined
+          ? {}
+          : { piAgentDirectory: this.#options.piAgentDirectory }),
+        ...(this.#options.piEnvironment === undefined
+          ? {}
+          : { piEnvironment: this.#options.piEnvironment }),
+        ...(this.#options.processSpawner === undefined
+          ? {}
+          : { processSpawner: this.#options.processSpawner }),
+        authorizer: this.#options.authorizer,
+        ...(this.#options.now === undefined ? {} : { now: this.#options.now }),
+        ...(this.#options.idFactory === undefined ? {} : { idFactory: this.#options.idFactory })
+      });
+      this.#facades.set(runtimeId, pi);
+      return pi;
     }
     if (installation.kind === 'claude') {
       const claude = new ClaudeNativeService({

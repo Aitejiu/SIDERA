@@ -72,7 +72,7 @@ function choices(
 }
 
 function authLabel(status: RuntimeNativeStatus | null, kind: string | undefined): string {
-  const runtimeName = kind === 'codex' ? 'Codex' : kind === 'claude' ? 'Claude Code' : 'OpenCode';
+  const runtimeName = kind === 'codex' ? 'Codex' : kind === 'claude' ? 'Claude Code' : kind === 'pi' ? 'Pi' : 'OpenCode';
   if (status?.auth === undefined) return '尚未检查';
   switch (status.auth.status) {
     case 'present':
@@ -155,7 +155,7 @@ export function NewAgentDialog({
   );
   const selectedModel = models.find((model) => model.modelId === modelId);
   const efforts = selectedModel?.efforts ?? [];
-  const nativeOnlyRuntime = runtime?.kind === 'codex' || runtime?.kind === 'claude';
+  const nativeOnlyRuntime = runtime?.kind === 'codex' || runtime?.kind === 'claude' || runtime?.kind === 'pi';
   const eligibleCredentials = credentials.filter(
     (credential) =>
       credential.status === 'active' &&
@@ -501,7 +501,10 @@ export function NewAgentDialog({
                             : '无法确认本机账号库；不会猜测账号状态。'}
                       </span>
                       {status.nativeStore.status === 'missing' && login ? (
-                        <code>{login.display}</code>
+                        <>
+                          <code>{login.display}</code>
+                          {login.hint ? <span>{login.hint}</span> : null}
+                        </>
                       ) : null}
                       <button
                         type="button"
@@ -626,6 +629,7 @@ export function NewAgentDialog({
                           <>
                             <span>需要在终端完成官方登录，工作台不会代替你登录或收集密码。</span>
                             {login ? <code>{login.display}</code> : null}
+                            {login?.hint ? <span>{login.hint}</span> : null}
                           </>
                         )}
                         <button
@@ -644,6 +648,7 @@ export function NewAgentDialog({
                         <AlertTriangle size={15} aria-hidden="true" />
                         <span>本机登录需要重新认证；完成官方登录后再检查。</span>
                         {login ? <code>{login.display}</code> : null}
+                        {login?.hint ? <span>{login.hint}</span> : null}
                         <button
                           type="button"
                           className="quiet-button"
@@ -658,7 +663,10 @@ export function NewAgentDialog({
                         <AlertTriangle size={15} aria-hidden="true" />
                         <span>无法确认本机账号状态；不会把它当作“没有登录”并要求新 Key。</span>
                         {login ? (
-                          <span>若尚未登录，可自行在终端运行 <code>{login.display}</code>，然后重新检查。</span>
+                          <span>
+                            若尚未登录，可自行在终端运行 <code>{login.display}</code>，然后重新检查。
+                            {login.hint ? ` ${login.hint}` : ''}
+                          </span>
                         ) : null}
                         <button
                           type="button"

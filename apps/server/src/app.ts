@@ -53,6 +53,8 @@ export interface CreateWorkbenchAppOptions {
   readonly runtimeCodexEnvironment?: Readonly<Record<string, string>>;
   readonly runtimeClaudeConfigDirectory?: string;
   readonly runtimeClaudeEnvironment?: Readonly<Record<string, string>>;
+  readonly runtimePiAgentDirectory?: string;
+  readonly runtimePiEnvironment?: Readonly<Record<string, string>>;
   readonly catalogService?: CatalogService;
   readonly catalogSecretStore?: SecretStore;
   readonly catalogAuthorizer?: SecretAuthorizer;
@@ -278,6 +280,12 @@ export async function createWorkbenchApp(
         ...(options.runtimeClaudeEnvironment === undefined
           ? {}
           : { runtimeClaudeEnvironment: options.runtimeClaudeEnvironment }),
+        ...(options.runtimePiAgentDirectory === undefined
+          ? {}
+          : { runtimePiAgentDirectory: options.runtimePiAgentDirectory }),
+        ...(options.runtimePiEnvironment === undefined
+          ? {}
+          : { runtimePiEnvironment: options.runtimePiEnvironment }),
         ...(options.catalogService === undefined
           ? { catalogDatabase: openedDatabase.db as unknown as CatalogDatabase }
           : { catalogService: options.catalogService }),

@@ -77,7 +77,7 @@ interface CachedLoginShellResult {
 }
 
 function adapterFor(kind: string): RuntimeDiscoveryAdapter {
-  const available = kind === 'opencode' || kind === 'codex' || kind === 'claude';
+  const available = kind === 'opencode' || kind === 'codex' || kind === 'claude' || kind === 'pi';
   const status: RuntimeDiscoveryAdapterStatus = available ? 'available' : 'not_implemented';
   return {
     status,
@@ -127,7 +127,8 @@ function defaultKnownLocations(platform: NodeJS.Platform, home: string): readonl
     path.join(home, '.local', 'bin'),
     path.join(home, '.opencode', 'bin'),
     path.join(home, '.bun', 'bin'),
-    path.join(home, '.npm-global', 'bin')
+    path.join(home, '.npm-global', 'bin'),
+    path.dirname(process.execPath)
   ]);
 }
 

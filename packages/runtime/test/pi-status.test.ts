@@ -1,0 +1,526 @@
+import { EventEmitter } from 'node:events';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import { afterEach, describe, expect, it } from 'vitest';
+import Database from 'better-sqlite3';
+
+import { PiNativeService } from '../src/pi-service.js';
+import {
+  LocalOwnerRuntimeAuthorizer,
+  PiNativeStatusService,
+  RuntimeStore,
+  createRuntimeModule,
+  runtimeMigrations,
+  type RuntimeChildProcess,
+  type RuntimeDatabase,
+  type RuntimeInstallation,
+  type RuntimeProcessSpawner
+} from '../src/index.js';
+import { piLoginGuidance, piSessionDirectory, writePiSessionRecord } from '../src/adapters/pi/client.js';
+
+const directories: string[] = [];
+function temp(): string {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'workbench-pi-status-'));
+  directories.push(directory);
+  return directory;
+}
+afterEach(() => {
+  for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
+});
+
+const RUNTIME_ID = '11111111-1111-4111-8111-111111111111';
+const SCOPE_ID = '22222222-2222-4222-8222-222222222222';
+const PROVIDER = 'workbench-probe';
+const MODEL = 'gpt-5-test';
+const MODELS = [{ id: MODEL, provider: PROVIDER, name: 'Synthetic', reasoning: true }];
+
+function store(kind = 'pi'): RuntimeStore {
+  const db = new Database(':memory:');
+  for (const migration of runtimeMigrations) {
+    for (const statement of migration.statements) db.exec(statement);
+  }
+  const runtimeStore = new RuntimeStore(db as unknown as RuntimeDatabase);
+  const installation: RuntimeInstallation = {
+    runtimeId: RUNTIME_ID,
+    kind,
+    executablePath: '/opt/pi',
+    version: 'v1.5.2',
+    capabilities: {},
+    registeredAt: '2026-11-21T00:00:00.000Z'
+  };
+  runtimeStore.createInstallation(installation);
+  return runtimeStore;
+}
+
+function fakePi(options: {
+  readonly authStatus?: 'ready' | 'not_ready' | 'invalid';
+  readonly models?: readonly unknown[];
+  readonly authOutput?: string;
+} = {}): { readonly spawner: RuntimeProcessSpawner; readonly records: Array<readonly string[]> } {
+  const records: Array<readonly string[]> = [];
+  const spawner: RuntimeProcessSpawner = {
+    spawn(_command, args, spawnOptions) {
+      records.push([...args]);
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const emitter = new EventEmitter();
+      const child: RuntimeChildProcess = {
+        pid: 2468,
+        stdin,
+        stdout,
+        stderr,
+        kill() {
+          setImmediate(() => emitter.emit('exit', 0, null));
+          return true;
+        },
+        on(event, listener) {
+          emitter.on(event, listener);
+          return child;
+        }
+      };
+      const send = (value: unknown): void => { stdout.write(`${JSON.stringify(value)}\n`); };
+      const exit = (code = 0): void => { setImmediate(() => emitter.emit('exit', code, null)); };
+      if (args.includes('auth')) {
+        stdout.write(options.authOutput ?? JSON.stringify({
+          status: options.authStatus ?? 'ready',
+          provider: PROVIDER,
+          ...(options.authStatus === 'ready' ? { authType: 'api_key' } : { reason: 'not logged in' })
+        }));
+        exit(options.authStatus === 'invalid' ? 2 : options.authStatus === 'not_ready' ? 1 : 0);
+        return child;
+      }
+      const models = options.models ?? MODELS;
+      let buffer = '';
+      stdin.on('data', (chunk) => {
+        buffer += chunk.toString('utf8');
+        for (;;) {
+          const newline = buffer.indexOf('\n');
+          if (newline < 0) break;
+          const line = buffer.slice(0, newline);
+          buffer = buffer.slice(newline + 1);
+          if (line.trim() === '') continue;
+          const message = JSON.parse(line) as Record<string, unknown>;
+          const id = message.id;
+          if (typeof id !== 'string') continue;
+          switch (message.type) {
+            case 'get_available_models':
+              send({ id, type: 'response', command: 'get_available_models', success: true, data: { models } });
+              break;
+            case 'set_model':
+              send({
+                id,
+                type: 'response',
+                command: 'set_model',
+                success: true,
+                data: models[0] ?? MODELS[0]
+              });
+              break;
+            case 'get_available_thinking_levels':
+              send({
+                id,
+                type: 'response',
+                command: 'get_available_thinking_levels',
+                success: true,
+                data: { levels: ['off', 'minimal', 'low', 'medium', 'high'] }
+              });
+              break;
+            case 'get_state':
+              send({
+                id,
+                type: 'response',
+                command: 'get_state',
+                success: true,
+                data: {
+                  model: models[0] ?? MODELS[0],
+                  thinkingLevel: 'high',
+                  sessionId: RUNTIME_ID,
+                  sessionFile: spawnOptions.cwd
+                }
+              });
+              break;
+            case 'prompt':
+              send({ id, type: 'response', command: 'prompt', success: true, data: { disposition: 'started' } });
+              break;
+            case 'abort':
+              send({ id, type: 'response', command: 'abort', success: true });
+              break;
+            default:
+              send({ id, type: 'response', command: message.type, success: false, error: 'unsupported' });
+          }
+        }
+      });
+      stdin.on('end', () => exit(0));
+      return child;
+    }
+  };
+  return { spawner, records };
+}
+
+function statusService(
+  root: string,
+  spawner: RuntimeProcessSpawner,
+  configDir: string,
+  environment?: Record<string, string>
+) {
+  return new PiNativeStatusService({
+    store: store(),
+    dataRoot: path.join(root, 'runtime'),
+    authorizer: new LocalOwnerRuntimeAuthorizer(),
+    piAgentDirectory: configDir,
+    ...(environment === undefined ? {} : { piEnvironment: environment }),
+    processSpawner: spawner
+  });
+}
+
+function service(root: string, spawner: RuntimeProcessSpawner) {
+  return new PiNativeService({
+    store: store(),
+    runtimeId: RUNTIME_ID,
+    dataRoot: path.join(root, 'runtime'),
+    piAgentDirectory: path.join(root, 'agent'),
+    piEnvironment: { HOME: path.join(root, 'home') },
+    processSpawner: spawner,
+    authorizer: new LocalOwnerRuntimeAuthorizer()
+  });
+}
+
+describe('Pi installation identity', () => {
+  it('registers Pi with truthful native capabilities and rejects an unknown kind', async () => {
+    const db = new Database(':memory:');
+    for (const migration of runtimeMigrations) {
+      for (const statement of migration.statements) db.exec(statement);
+    }
+    const runtime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot: path.join(temp(), 'runtime'),
+      secretReader: { async read() { throw new Error('unused'); } },
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      probeVersion: async () => 'v1.5.2'
+    });
+    try {
+      const installation = await runtime.installations.register({
+        executablePath: '/opt/pi',
+        kind: 'pi'
+      });
+      expect(installation.kind).toBe('pi');
+      expect(installation.version).toBe('v1.5.2');
+      expect(installation.capabilities).toMatchObject({
+        metadata: { status: 'supported' },
+        session: { status: 'supported' },
+        execution: { status: 'supported' },
+        move: { status: 'unsupported' },
+        approvals: { status: 'unsupported' },
+        resources: { status: 'unsupported' }
+      });
+      await expect(
+        runtime.installations.register({ executablePath: '/opt/other', kind: 'unknown-runtime' })
+      ).rejects.toMatchObject({ reasonCode: 'unsupported_runtime_kind' });
+    } finally {
+      await runtime.close();
+      db.close();
+    }
+  });
+});
+
+describe('Pi native account and catalog metadata', () => {
+  it('reads typed readiness and per-model thinking levels without exposing the model object', async () => {
+    const root = temp();
+    const agent = path.join(root, 'agent');
+    mkdirSync(agent, { recursive: true });
+    const { spawner, records } = fakePi();
+    const status = await statusService(root, spawner, agent).inspect({
+      runtimeId: RUNTIME_ID,
+      providerId: PROVIDER
+    });
+    expect(status.nativeStore).toEqual({ status: 'ready' });
+    expect(status.auth).toEqual({
+      providerId: PROVIDER,
+      status: 'present',
+      reasonCode: 'native_account_present'
+    });
+    expect(status.login).toBeUndefined();
+    expect(status.models).toEqual([{
+      providerId: PROVIDER,
+      modelId: MODEL,
+      displayName: 'Synthetic',
+      defaultEffort: 'high',
+      efforts: ['off', 'minimal', 'low', 'medium', 'high'],
+      catalogSource: 'live'
+    }]);
+    expect(JSON.stringify(status)).not.toContain('baseUrl');
+    expect(records.some((args) => args[0] === 'auth')).toBe(true);
+    expect(records.find((args) => args[0] === 'auth')).toEqual([
+      'auth', 'check', '--provider', PROVIDER, '--json', '--no-refresh'
+    ]);
+    expect(records.some((args) => args.includes('--no-session'))).toBe(true);
+  });
+
+  it('does not invent a login for an unrecognized provider or a malformed auth reply', async () => {
+    const root = temp();
+    const agent = path.join(root, 'agent');
+    mkdirSync(agent, { recursive: true });
+    const unknown = fakePi();
+    const unknownStatus = await statusService(root, unknown.spawner, agent).inspect({
+      runtimeId: RUNTIME_ID,
+      providerId: 'no-such-provider'
+    });
+    expect(unknownStatus.auth).toMatchObject({
+      providerId: 'no-such-provider',
+      status: 'unknown',
+      reasonCode: 'native_provider_unrecognized'
+    });
+    expect(unknownStatus.login).toBeUndefined();
+
+    const malformed = fakePi({ authOutput: 'not json' });
+    const malformedStatus = await statusService(root, malformed.spawner, agent).inspect({
+      runtimeId: RUNTIME_ID,
+      providerId: PROVIDER
+    });
+    expect(malformedStatus.auth).toMatchObject({
+      providerId: PROVIDER,
+      status: 'unknown',
+      reasonCode: 'native_account_unconfirmed'
+    });
+    expect(malformedStatus.login).toBeUndefined();
+  });
+
+  it('keeps every native model identity and still reads the tail model effort levels', async () => {
+    const root = temp();
+    const agent = path.join(root, 'agent');
+    mkdirSync(agent, { recursive: true });
+    const models = Array.from({ length: 70 }, (_, index) => ({
+      id: `model-${String(index).padStart(2, '0')}`,
+      provider: PROVIDER,
+      name: `Model ${index}`,
+      reasoning: true
+    }));
+    const { spawner } = fakePi({ models });
+    const status = await statusService(root, spawner, agent).inspect({
+      runtimeId: RUNTIME_ID,
+      providerId: PROVIDER
+    });
+    expect(status.models).toHaveLength(70);
+    expect(status.models[69]).toMatchObject({
+      providerId: PROVIDER,
+      modelId: 'model-69',
+      efforts: ['off', 'minimal', 'low', 'medium', 'high']
+    });
+  });
+
+  it('keeps a missing agent directory missing and offers the interactive login path', async () => {
+    const root = temp();
+    const agent = path.join(root, 'not-created');
+    const { spawner, records } = fakePi();
+    const status = await statusService(root, spawner, agent).inspect({
+      runtimeId: RUNTIME_ID
+    });
+    expect(status.nativeStore).toEqual({ status: 'missing', reasonCode: 'pi_agent_dir_missing' });
+    expect(status.auth).toMatchObject({ status: 'unknown', reasonCode: 'pi_agent_dir_missing' });
+    expect(status.login?.display).toBe("'/opt/pi'");
+    expect(status.login?.hint).toContain('/login');
+    expect(records).toEqual([]);
+  });
+});
+
+describe('Pi profile resolution', () => {
+  it('resolves a home-prefixed selected profile for status and preparation', async () => {
+    const root = temp();
+    const home = path.join(root, 'home');
+    const selected = path.join(home, '.pi', 'second');
+    mkdirSync(selected, { recursive: true });
+    mkdirSync(path.join(root, 'workspace'), { recursive: true });
+    const { spawner } = fakePi();
+    const status = await new PiNativeStatusService({
+      store: store(),
+      dataRoot: path.join(root, 'runtime-status'),
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      piAgentDirectory: '~/.pi/second',
+      piEnvironment: { HOME: home },
+      processSpawner: spawner
+    }).inspect({ runtimeId: RUNTIME_ID, providerId: PROVIDER });
+    expect(status.nativeStore).toEqual({ status: 'ready' });
+    expect(status.models).toHaveLength(1);
+
+    const native = new PiNativeService({
+      store: store(),
+      runtimeId: RUNTIME_ID,
+      dataRoot: path.join(root, 'runtime'),
+      piAgentDirectory: '~/.pi/second',
+      piEnvironment: { HOME: home },
+      processSpawner: spawner,
+      authorizer: new LocalOwnerRuntimeAuthorizer()
+    });
+    const preparation = await native.prepare({
+      runtimeId: RUNTIME_ID,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: path.join(root, 'workspace'),
+      settings: {
+        roleRevision: 1,
+        scopeId: SCOPE_ID,
+        authSource: 'native_current',
+        model: { providerId: PROVIDER, modelId: MODEL, variant: 'high' },
+        thinking: { variant: 'high' },
+        instructions: ['PI_ROLE_TEST'],
+        skills: [],
+        mcp: []
+      }
+    });
+    expect(preparation.status).toBe('ready');
+  });
+
+  it('uses the environment-selected home profile for preparation and rejects an environment relative path', async () => {
+    const root = temp();
+    const home = path.join(root, 'home');
+    mkdirSync(path.join(home, '.pi', 'second'), { recursive: true });
+    mkdirSync(path.join(root, 'workspace'), { recursive: true });
+    const { spawner } = fakePi();
+    const previous = process.env.PI_CODING_AGENT_DIR;
+    try {
+      process.env.PI_CODING_AGENT_DIR = '~/.pi/second';
+      const native = new PiNativeService({
+        store: store(),
+        runtimeId: RUNTIME_ID,
+        dataRoot: path.join(root, 'runtime'),
+        piEnvironment: { HOME: home },
+        processSpawner: spawner,
+        authorizer: new LocalOwnerRuntimeAuthorizer()
+      });
+      const preparation = await native.prepare({
+        runtimeId: RUNTIME_ID,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: path.join(root, 'workspace'),
+        settings: {
+          roleRevision: 1,
+          scopeId: SCOPE_ID,
+          authSource: 'native_current',
+          model: { providerId: PROVIDER, modelId: MODEL, variant: 'high' },
+          thinking: { variant: 'high' },
+          instructions: [],
+          skills: [],
+          mcp: []
+        }
+      });
+      expect(preparation.status).toBe('ready');
+
+      process.env.PI_CODING_AGENT_DIR = 'relative-profile';
+      const relative = new PiNativeService({
+        store: store(),
+        runtimeId: RUNTIME_ID,
+        dataRoot: path.join(root, 'runtime-relative'),
+        piEnvironment: { HOME: home },
+        processSpawner: spawner,
+        authorizer: new LocalOwnerRuntimeAuthorizer()
+      });
+      await expect(relative.prepare({
+        runtimeId: RUNTIME_ID,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: path.join(root, 'workspace'),
+        settings: {
+          roleRevision: 1,
+          scopeId: SCOPE_ID,
+          authSource: 'native_current',
+          model: { providerId: PROVIDER, modelId: MODEL, variant: 'high' },
+          thinking: { variant: 'high' },
+          instructions: [],
+          skills: [],
+          mcp: []
+        }
+      })).rejects.toMatchObject({ reasonCode: 'pi_agent_dir_relative' });
+    } finally {
+      if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previous;
+    }
+  });
+
+  it('rejects an ordinary relative profile instead of silently using the default profile', async () => {
+    const root = temp();
+    mkdirSync(path.join(root, 'workspace'), { recursive: true });
+    const { spawner, records } = fakePi();
+    await expect(new PiNativeStatusService({
+      store: store(),
+      dataRoot: path.join(root, 'runtime-status'),
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      piAgentDirectory: 'relative-profile',
+      piEnvironment: { HOME: path.join(root, 'home') },
+      processSpawner: spawner
+    }).inspect({ runtimeId: RUNTIME_ID, providerId: PROVIDER })).rejects.toMatchObject({
+      reasonCode: 'pi_agent_dir_relative'
+    });
+    const native = new PiNativeService({
+      store: store(),
+      runtimeId: RUNTIME_ID,
+      dataRoot: path.join(root, 'runtime'),
+      piAgentDirectory: 'relative-profile',
+      piEnvironment: { HOME: path.join(root, 'home') },
+      processSpawner: spawner,
+      authorizer: new LocalOwnerRuntimeAuthorizer()
+    });
+    await expect(native.prepare({
+      runtimeId: RUNTIME_ID,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: path.join(root, 'workspace'),
+      settings: {
+        roleRevision: 1,
+        scopeId: SCOPE_ID,
+        authSource: 'native_current',
+        model: { providerId: PROVIDER, modelId: MODEL, variant: 'high' },
+        thinking: { variant: 'high' },
+        instructions: [],
+        skills: [],
+        mcp: []
+      }
+    })).rejects.toMatchObject({ reasonCode: 'pi_agent_dir_relative' });
+    expect(records).toEqual([]);
+  });
+
+  it('keeps the no-provider login command executable and the /login guidance separate', () => {
+    const guidance = piLoginGuidance('/opt/pi');
+    expect(guidance.display).toBe("'/opt/pi'");
+    expect(guidance.hint).toContain('/login');
+    expect(guidance.display).not.toContain('/login');
+    expect(piLoginGuidance('/opt/pi', PROVIDER).display).toBe("'/opt/pi' auth login 'workbench-probe'");
+  });
+});
+
+describe('Pi transcript identity', () => {
+  it('rejects a recorded transcript that disappeared before sending a prompt', async () => {
+    const root = temp();
+    const agent = path.join(root, 'agent');
+    mkdirSync(agent, { recursive: true });
+    mkdirSync(path.join(root, 'workspace'), { recursive: true });
+    const { spawner, records } = fakePi();
+    const native = service(root, spawner);
+    const preparation = await native.prepare({
+      runtimeId: RUNTIME_ID,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: path.join(root, 'workspace'),
+      settings: {
+        roleRevision: 1,
+        scopeId: SCOPE_ID,
+        authSource: 'native_current',
+        model: { providerId: PROVIDER, modelId: MODEL, variant: 'high' },
+        thinking: { variant: 'high' },
+        instructions: ['PI_ROLE_TEST'],
+        skills: [],
+        mcp: []
+      }
+    });
+    const session = await native.createSession({ preparationId: preparation.preparationId });
+    const directory = piSessionDirectory(path.join(root, 'runtime'), session.nativeSessionId);
+    await writePiSessionRecord(directory, {
+      sessionId: session.nativeSessionId,
+      sessionFile: path.join(directory, 'missing.jsonl')
+    });
+    await expect(native.getSession(session.nativeSessionId)).rejects.toMatchObject({
+      reasonCode: 'session_reconcile_not_found'
+    });
+    const port = await native.openExecutionPort(session.nativeSessionId, preparation.preparationId);
+    await expect(port.prompt({ messageId: 'message-1', text: 'hello' })).rejects.toMatchObject({
+      reasonCode: 'session_reconcile_not_found'
+    });
+    expect(records.some((args) => args.includes('--session'))).toBe(false);
+  });
+});

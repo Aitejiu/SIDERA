@@ -35,6 +35,7 @@ import { LocalRuntimeDiscovery } from './discovery.js';
 import { OpenCodeNativeStatusService } from './native-status.js';
 import { CodexNativeStatusService } from './native-status-codex.js';
 import { ClaudeNativeStatusService } from './native-status-claude.js';
+import { PiNativeStatusService } from './native-status-pi.js';
 import { RuntimeNativeStatusRouter } from './native-status-router.js';
 import { OpenCodeInstallationRegistry } from './installations.js';
 import { runtimeMigrations, type ModuleMigration } from './migrations.js';
@@ -117,6 +118,8 @@ export interface RuntimeModuleOptions {
   readonly codexEnvironment?: Readonly<Record<string, string>>;
   readonly claudeConfigDirectory?: string;
   readonly claudeEnvironment?: Readonly<Record<string, string>>;
+  readonly piAgentDirectory?: string;
+  readonly piEnvironment?: Readonly<Record<string, string>>;
   readonly secretReader?: RuntimeSecretReader;
   readonly resourceReader?: RuntimeResourceReader;
   readonly authorizer?: RuntimeAuthorizer;
@@ -347,6 +350,12 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
       ...(options.claudeEnvironment === undefined
         ? {}
         : { claudeEnvironment: options.claudeEnvironment }),
+      ...(options.piAgentDirectory === undefined
+        ? {}
+        : { piAgentDirectory: options.piAgentDirectory }),
+      ...(options.piEnvironment === undefined
+        ? {}
+        : { piEnvironment: options.piEnvironment }),
       secretReader: options.secretReader,
       ...(options.resourceReader === undefined
         ? {}
@@ -432,6 +441,18 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
             ...(options.claudeEnvironment === undefined
               ? {}
               : { claudeEnvironment: options.claudeEnvironment }),
+            ...(options.clock === undefined ? {} : { now: options.clock })
+          }),
+          pi: new PiNativeStatusService({
+            store,
+            dataRoot: options.dataRoot,
+            authorizer: options.authorizer,
+            ...(options.piAgentDirectory === undefined
+              ? {}
+              : { piAgentDirectory: options.piAgentDirectory }),
+            ...(options.piEnvironment === undefined
+              ? {}
+              : { piEnvironment: options.piEnvironment }),
             ...(options.clock === undefined ? {} : { now: options.clock })
           })
         })

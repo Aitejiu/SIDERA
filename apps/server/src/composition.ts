@@ -56,6 +56,8 @@ export interface CreateWorkbenchModulesOptions {
   readonly runtimeCodexEnvironment?: Readonly<Record<string, string>>;
   readonly runtimeClaudeConfigDirectory?: string;
   readonly runtimeClaudeEnvironment?: Readonly<Record<string, string>>;
+  readonly runtimePiAgentDirectory?: string;
+  readonly runtimePiEnvironment?: Readonly<Record<string, string>>;
   readonly catalogService?: CatalogService;
   readonly catalogDatabase?: CatalogDatabase;
   readonly catalogSecretStore?: SecretStore;
@@ -198,6 +200,12 @@ export function createWorkbenchModules(
     ...(options.runtimeClaudeEnvironment === undefined
       ? {}
       : { claudeEnvironment: options.runtimeClaudeEnvironment }),
+    ...(options.runtimePiAgentDirectory === undefined
+      ? {}
+      : { piAgentDirectory: options.runtimePiAgentDirectory }),
+    ...(options.runtimePiEnvironment === undefined
+      ? {}
+      : { piEnvironment: options.runtimePiEnvironment }),
     secretReader,
     resourceReader,
     authorizer: options.runtimeAuthorizer ?? new LocalOwnerRuntimeAuthorizer()

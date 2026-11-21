@@ -5,6 +5,7 @@ export * from './installations.js';
 export * from './native-status.js';
 export * from './native-status-codex.js';
 export * from './native-status-claude.js';
+export * from './native-status-pi.js';
 export * from './migrations.js';
 export * from './module.js';
 export * from './store.js';
