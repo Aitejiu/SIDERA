@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 
 import type { RuntimeNativeLoginPlan } from '@workbench/runtime';
 
@@ -20,14 +20,31 @@ export interface LoginHostLauncher {
   close(): Promise<void>;
 }
 
+function ownsForegroundTerminal(): boolean {
+  if (process.stdin.isTTY !== true || process.stdout.isTTY !== true) return false;
+  if (process.platform === 'win32') return false;
+  try {
+    const raw = execFileSync(
+      'ps',
+      ['-o', 'tpgid=,pgid=', '-p', String(process.pid)],
+      { encoding: 'utf8', timeout: 1_000 }
+    ).trim();
+    const [tpgid, pgid] = raw.split(/\s+/).map(Number);
+    return Number.isInteger(tpgid) && Number.isInteger(pgid) && tpgid === pgid;
+  } catch {
+    return false;
+  }
+}
+
 export interface ForegroundTerminalLoginHostOptions {
   /** Test/embedded hook; production derives this from the actual stdio. */
   readonly interactive?: boolean;
   readonly spawnImpl?: typeof spawn;
+  readonly spawnTimeoutMs?: number;
+  readonly closeTimeoutMs?: number;
 }
 
 interface ActiveWizard {
-  readonly key: string;
   readonly child: ChildProcess;
 }
 
@@ -40,16 +57,18 @@ interface ActiveWizard {
 export class ForegroundTerminalLoginHost implements LoginHostLauncher {
   readonly #interactive: boolean;
   readonly #spawn: typeof spawn;
+  readonly #spawnTimeoutMs: number;
+  readonly #closeTimeoutMs: number;
   #active: ActiveWizard | undefined;
   #sigintWhileActive = false;
   #closing = false;
   readonly #sigintListener: () => void;
 
   constructor(options: ForegroundTerminalLoginHostOptions = {}) {
-    this.#interactive = options.interactive ?? (
-      process.stdin.isTTY === true && process.stdout.isTTY === true
-    );
+    this.#interactive = options.interactive ?? ownsForegroundTerminal();
     this.#spawn = options.spawnImpl ?? spawn;
+    this.#spawnTimeoutMs = options.spawnTimeoutMs ?? 2_000;
+    this.#closeTimeoutMs = options.closeTimeoutMs ?? 2_000;
     this.#sigintListener = () => {
       if (this.#active !== undefined) this.#sigintWhileActive = true;
     };
@@ -87,8 +106,7 @@ export class ForegroundTerminalLoginHost implements LoginHostLauncher {
     } catch {
       return { status: 'unavailable', reasonCode: 'native_login_launch_failed' };
     }
-    const key = `${plan.runtimeId}\u0000${plan.providerId ?? ''}`;
-    const active: ActiveWizard = { key, child };
+    const active: ActiveWizard = { child };
     this.#active = active;
     const release = (): void => {
       if (this.#active !== active) return;
@@ -97,7 +115,7 @@ export class ForegroundTerminalLoginHost implements LoginHostLauncher {
     child.once('exit', release);
     child.once('error', release);
     const started = await new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => resolve(false), 2_000);
+      const timer = setTimeout(() => resolve(false), this.#spawnTimeoutMs);
       timer.unref?.();
       child.once('spawn', () => {
         clearTimeout(timer);
@@ -109,7 +127,8 @@ export class ForegroundTerminalLoginHost implements LoginHostLauncher {
       });
     });
     if (!started) {
-      release();
+      try { child.kill('SIGKILL'); } catch { /* gone */ }
+      if (await this.#waitExit(active, this.#closeTimeoutMs)) release();
       return { status: 'unavailable', reasonCode: 'native_login_launch_failed' };
     }
     return { status: 'opened' };
@@ -132,23 +151,30 @@ export class ForegroundTerminalLoginHost implements LoginHostLauncher {
     return true;
   }
 
-  async close(): Promise<void> {
-    this.#closing = true;
-    process.off('SIGINT', this.#sigintListener);
-    const active = this.#active;
-    this.#active = undefined;
-    if (active === undefined) return;
-    const exited = new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => resolve(false), 2_000);
+  async #waitExit(active: ActiveWizard, timeoutMs: number): Promise<boolean> {
+    if (active.child.exitCode != null || active.child.signalCode != null) return true;
+    return new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => resolve(false), timeoutMs);
       timer.unref?.();
       active.child.once('exit', () => {
         clearTimeout(timer);
         resolve(true);
       });
     });
+  }
+
+  async close(): Promise<void> {
+    this.#closing = true;
+    process.off('SIGINT', this.#sigintListener);
+    const active = this.#active;
+    this.#active = undefined;
+    if (active === undefined) return;
     try { active.child.kill('SIGTERM'); } catch { /* gone */ }
-    if (await exited) return;
+    if (await this.#waitExit(active, this.#closeTimeoutMs)) return;
     try { active.child.kill('SIGKILL'); } catch { /* gone */ }
+    if (!(await this.#waitExit(active, this.#closeTimeoutMs))) {
+      throw new Error('native_login_close_unconfirmed');
+    }
   }
 }
 

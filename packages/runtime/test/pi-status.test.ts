@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -186,6 +186,45 @@ function service(root: string, spawner: RuntimeProcessSpawner) {
     authorizer: new LocalOwnerRuntimeAuthorizer()
   });
 }
+
+describe('Pi continuation identity', () => {
+  it('rejects a missing transcript after the session was observed ready, without a new Session or prompt', async () => {
+    const root = temp();
+    const agent = path.join(root, 'agent');
+    mkdirSync(agent, { recursive: true });
+    mkdirSync(path.join(root, 'workspace'), { recursive: true });
+    const { spawner, records } = fakePi();
+    const native = service(root, spawner);
+    const preparation = await native.prepare({
+      runtimeId: RUNTIME_ID,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: path.join(root, 'workspace'),
+      settings: {
+        roleRevision: 1,
+        scopeId: SCOPE_ID,
+        authSource: 'native_current',
+        model: { providerId: PROVIDER, modelId: MODEL, variant: 'high' },
+        thinking: { variant: 'high' },
+        instructions: [],
+        skills: [],
+        mcp: []
+      }
+    });
+    const session = await native.createSession({ preparationId: preparation.preparationId });
+    const directory = piSessionDirectory(path.join(root, 'runtime'), session.nativeSessionId);
+    const transcript = path.join(directory, 'transcript.jsonl');
+    writeFileSync(transcript, '\n', { mode: 0o600 });
+    await writePiSessionRecord(directory, { sessionId: session.nativeSessionId, sessionFile: transcript });
+    await expect(native.getSession(session.nativeSessionId)).resolves.toMatchObject({ status: 'ready' });
+    rmSync(path.join(directory, 'session.json'), { force: true });
+    const before = records.length;
+    const port = await native.openExecutionPort(session.nativeSessionId, preparation.preparationId);
+    await expect(port.prompt({ messageId: 'message-1', text: 'hello' })).rejects.toMatchObject({
+      reasonCode: 'session_reconcile_not_found'
+    });
+    expect(records).toHaveLength(before);
+  });
+});
 
 describe('Pi installation identity', () => {
   it('registers Pi with truthful native capabilities and rejects an unknown kind', async () => {

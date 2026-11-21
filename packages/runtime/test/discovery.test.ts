@@ -191,6 +191,89 @@ describe('local runtime discovery', () => {
     expect(empty.candidates).toEqual([]);
   });
 
+  it('keeps a PATH miss eligible for the bounded shell when a known location already matched', async () => {
+    const root = temporaryDirectory();
+    const home = path.join(root, 'home');
+    const empty = path.join(root, 'empty');
+    const common = path.join(root, 'shared-bin');
+    const user = path.join(root, 'toolchain');
+    mkdirSync(empty, { recursive: true });
+    executable(path.join(common, 'opencode'));
+    executable(path.join(user, 'opencode'));
+    const resolver = vi.fn(async () => ({
+      paths: { opencode: path.join(user, 'opencode') },
+      attempted: true
+    }));
+    const result = await discovery({
+      platform: 'darwin',
+      homeDirectory: home,
+      projectDirectory: path.join(root, 'project'),
+      env: { HOME: home, PATH: empty },
+      knownLocations: [common],
+      knownFiles: [],
+      loginShellResolver: resolver
+    }).discover();
+    expect(resolver.mock.calls[0]?.[0]).toContain('opencode');
+    const opencode = result.candidates.filter((candidate) => candidate.kind === 'opencode');
+    expect(opencode).toHaveLength(2);
+    expect(opencode.map((candidate) => candidate.source).sort()).toEqual([
+      'known_location',
+      'login_shell'
+    ]);
+  });
+
+  it('does not query the shell for a command already found on PATH', async () => {
+    const root = temporaryDirectory();
+    const home = path.join(root, 'home');
+    const bin = path.join(root, 'bin');
+    const common = path.join(root, 'shared-bin');
+    for (const command of ['opencode', 'codex', 'claude', 'pi']) {
+      executable(path.join(bin, command));
+      executable(path.join(common, command));
+    }
+    const resolver = vi.fn(async () => ({ paths: {}, attempted: true }));
+    const result = await discovery({
+      platform: 'darwin',
+      homeDirectory: home,
+      projectDirectory: path.join(root, 'project'),
+      env: { HOME: home, PATH: bin },
+      knownLocations: [common],
+      knownFiles: [],
+      loginShellResolver: resolver
+    }).discover();
+    expect(resolver).not.toHaveBeenCalled();
+    expect(result.status).toBe('complete');
+  });
+
+  it('does not let a macOS app-bundle hit suppress the bounded shell lookup', async () => {
+    const root = temporaryDirectory();
+    const home = path.join(root, 'home');
+    const empty = path.join(root, 'empty');
+    const bundle = path.join(root, 'ChatGPT.app', 'Contents', 'Resources', 'codex');
+    const user = path.join(root, 'toolchain');
+    mkdirSync(empty, { recursive: true });
+    executable(bundle);
+    executable(path.join(user, 'codex'));
+    const result = await discovery({
+      platform: 'darwin',
+      homeDirectory: home,
+      projectDirectory: path.join(root, 'project'),
+      env: { HOME: home, PATH: empty },
+      knownLocations: [],
+      knownFiles: [{ path: bundle, kind: 'codex', source: 'mac_app_bundle' }],
+      loginShellResolver: async () => ({
+        paths: { codex: path.join(user, 'codex') },
+        attempted: true
+      })
+    }).discover();
+    const codex = result.candidates.filter((candidate) => candidate.kind === 'codex');
+    expect(codex).toHaveLength(2);
+    expect(codex.map((candidate) => candidate.source).sort()).toEqual([
+      'login_shell',
+      'mac_app_bundle'
+    ]);
+  });
+
   it('links only an unambiguous registered installation and keeps distinct legacy ids separate', async () => {
     const root = temporaryDirectory();
     const home = path.join(root, 'home');

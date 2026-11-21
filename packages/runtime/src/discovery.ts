@@ -324,9 +324,18 @@ export class LocalRuntimeDiscovery implements RuntimeDiscoveryService {
       await addCandidate(file.kind, file.path, file.source);
     }
 
-    const foundKinds = new Set([...found.values()].map((candidate) => candidate.kind));
+    // PATH completeness is about the caller's PATH, not about other bounded
+    // sources. On macOS a GUI server may see only /usr/bin:/bin while the
+    // user's login shell exposes another install; a known-location or app
+    // bundle hit must not suppress that bounded shell lookup. Deduplication
+    // still collapses aliases, and a complete PATH starts no extra shell.
+    const pathKinds = new Set(
+      [...found.values()]
+        .filter((candidate) => candidate.source === 'path')
+        .map((candidate) => candidate.kind)
+    );
     const missingCommands = RUNTIME_COMMANDS.filter(
-      (runtime) => !foundKinds.has(runtime.kind)
+      (runtime) => !pathKinds.has(runtime.kind)
     ).map((runtime) => runtime.command);
     let shellFailed = false;
     if (missingCommands.length > 0) {

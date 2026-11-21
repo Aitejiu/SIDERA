@@ -11,6 +11,7 @@ import type {
 } from '../chat/types.js';
 import { ApiError, chatApi } from '../../shared/api/client.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
+import { RuntimeInstallGuide } from '../runtimes/RuntimeInstallGuide.js';
 import { ErrorNotice, StatusBadge } from '../config/layout.js';
 
 interface NewAgentDialogProps {
@@ -102,7 +103,9 @@ function authLabel(status: RuntimeNativeStatus | null, kind: string | undefined)
     case 'unknown':
       return '本机账号状态无法确认';
     case 'unsupported':
-      return '该 Runtime 不支持本机账号状态';
+      return status.auth.reasonCode?.endsWith('_version_unsupported') === true
+        ? '所选 OpenCode 版本未声明当前适配器所需的 --standalone/--format 参数；请升级或选择另一个安装。'
+        : '该 Runtime 不支持本机账号状态';
     default:
       return '尚未检查';
   }
@@ -145,6 +148,12 @@ export function NewAgentDialog({
   const [createdConfigId, setCreatedConfigId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [loginBusy, setLoginBusy] = useState(false);
+  const [loginFallback, setLoginFallback] = useState<{
+    readonly runtimeId: string;
+    readonly providerId: string;
+    readonly display: string;
+    readonly hint?: string;
+  } | null>(null);
   const [writeUncertain, setWriteUncertain] = useState<'config' | 'role' | null>(null);
   const inspectSequence = useRef(0);
   const currentRuntimeId = useRef<string | null>(null);
@@ -178,6 +187,15 @@ export function NewAgentDialog({
 
   const inspect = async (target: RuntimeInstallation, selectedProvider?: string) => {
     const token = ++inspectSequence.current;
+    const previousStatus = status;
+    const previousRuntimeId = runtime?.runtimeId;
+    const previousProviderId = providerId;
+    const previousModelId = modelId;
+    const previousEffort = effort;
+    const preserveSelection =
+      previousStatus !== null &&
+      previousRuntimeId === target.runtimeId &&
+      (selectedProvider === undefined || selectedProvider === previousProviderId);
     currentRuntimeId.current = target.runtimeId;
     setStatusLoading(true);
     setStatusError(null);
@@ -189,13 +207,35 @@ export function NewAgentDialog({
       const nextProvider =
         selectedProvider !== undefined && nextProviders.includes(selectedProvider)
           ? selectedProvider
-          : nextProviders[0] ?? '';
+          : preserveSelection && nextProviders.includes(previousProviderId)
+            ? previousProviderId
+            : nextProviders[0] ?? '';
       setProviderId(nextProvider);
       const nextModels = next.models.filter((model) => model.providerId === nextProvider);
-      setModelId(nextModels[0]?.modelId ?? '');
+      const preservedModel = preserveSelection
+        ? nextModels.find((model) => model.modelId === previousModelId)
+        : undefined;
+      const nextModel = preservedModel ?? nextModels[0];
+      setModelId(nextModel?.modelId ?? '');
+      const preservedEffort =
+        preservedModel !== undefined &&
+        (previousEffort === '' || preservedModel.efforts?.includes(previousEffort) === true)
+          ? previousEffort
+          : undefined;
+      if (preserveSelection && preservedModel === undefined) {
+        setNotice('之前选择的模型不再受当前安装支持，已重置为该 Provider 的首个模型。');
+      } else if (
+        preserveSelection &&
+        previousEffort !== '' &&
+        preservedModel !== undefined &&
+        preservedModel.efforts?.includes(previousEffort) !== true
+      ) {
+        setNotice('之前选择的推理强度不再受当前模型支持，已重置为默认值。');
+      }
       setEffort(
-        nextModels[0]?.defaultEffort ??
-          nextModels[0]?.efforts?.[0] ??
+        preservedEffort ??
+          nextModel?.defaultEffort ??
+          nextModel?.efforts?.[0] ??
           ''
       );
       if (selectedProvider === undefined && nextProvider !== '') {
@@ -223,22 +263,24 @@ export function NewAgentDialog({
     setBusy(true);
     setError(null);
     setNotice(null);
-    let configReceipt = createdConfigId;
     try {
-      let target = runtime;
-      if (choice.runtimeId !== undefined) {
-        target = runtimes.find((item) => item.runtimeId === choice.runtimeId) ?? null;
-      } else if (target === null || target.executablePath !== choice.path) {
-        const registered = await chatApi.registerRuntime(choice.path, choice.kind);
-        target = registered;
-        onRuntimeRegistered(registered);
+      const registered = await chatApi.registerRuntime(choice.path, choice.kind);
+      if (choice.runtimeId !== undefined && registered.runtimeId !== choice.runtimeId) {
+        throw new Error('所选安装路径已解析为另一个 runtimeId；不会静默重绑。');
+      }
+      if (currentChoiceKey.current !== choice.key) return;
+      onRuntimeRegistered(registered);
+      if (choice.version !== undefined && choice.version !== registered.version) {
+        setNotice(`安装版本已从 ${choice.version} 重新核对为 ${registered.version}；保留原 runtimeId。`);
+      } else if (choice.runtimeId === undefined) {
         setNotice(`已登记 ${choice.kind}，后续只复用这个 runtimeId。`);
       }
-      if (target === null) throw new Error('所选安装未能登记。');
-      if (currentChoiceKey.current !== choice.key) return;
-      setRuntime(target);
-      await inspect(target);
+      setRuntime(registered);
+      await inspect(registered);
     } catch (registrationError) {
+      setRuntime(null);
+      setStatus(null);
+      setStatusLoading(false);
       setError(
         registrationError instanceof Error ? registrationError.message : String(registrationError)
       );
@@ -294,14 +336,35 @@ export function NewAgentDialog({
       } else if (result.status === 'busy') {
         setNotice('当前选择已有一个登录动作在运行；请先完成或关闭该终端，再重新检查。');
       } else if (result.status === 'unavailable') {
-        setNotice('当前宿主无法打开交互式终端；请复制上方命令在终端运行，然后重新检查。');
+        const ownedLogin = capturedProviderId === '' || status?.auth?.providerId === capturedProviderId;
+        setLoginFallback({
+          runtimeId: capturedRuntimeId,
+          providerId: capturedProviderId,
+          display: result.display ?? (ownedLogin ? status?.login?.display : undefined) ?? '',
+          ...(result.hint ?? (ownedLogin ? status?.login?.hint : undefined)
+            ? { hint: result.hint ?? (ownedLogin ? status?.login?.hint : undefined) }
+            : {})
+        });
+        setNotice('当前宿主无法打开交互式终端；已切换为可复制命令，请在你的终端运行后重新检查。');
       } else if (result.status === 'not_needed') {
         setNotice('当前状态已不需要重新登录；请重新检查。');
       } else {
         setNotice('该安装/Provider 没有可用的官方登录动作；请使用上方命令或检查原生配置。');
       }
     } catch (loginError) {
-      if (currentRuntimeId.current !== capturedRuntimeId) return;
+      if (
+        currentRuntimeId.current !== capturedRuntimeId ||
+        currentProviderId.current !== capturedProviderId
+      ) {
+        return;
+      }
+      const ownedLogin = capturedProviderId === '' || status?.auth?.providerId === capturedProviderId;
+      setLoginFallback({
+        runtimeId: capturedRuntimeId,
+        providerId: capturedProviderId,
+        display: (ownedLogin ? status?.login?.display : undefined) ?? '',
+        ...(ownedLogin && status?.login?.hint !== undefined ? { hint: status.login.hint } : {})
+      });
       setNotice(loginError instanceof Error ? loginError.message : String(loginError));
     } finally {
       setLoginBusy(false);
@@ -317,8 +380,20 @@ export function NewAgentDialog({
     }
   };
 
+  const selectedLoginFallback =
+    loginFallback !== null &&
+    runtime !== null &&
+    loginFallback.runtimeId === runtime.runtimeId &&
+    loginFallback.providerId === providerId
+      ? loginFallback
+      : null;
+  const loginOwned = providerId === '' || status?.auth?.providerId === providerId;
   const loginHandoffButton = (selectedProvider: string, allowLaunch: boolean) =>
-    allowLaunch && status?.loginAction?.available ? (
+    allowLaunch &&
+    !statusLoading &&
+    loginOwned &&
+    status?.loginAction?.available === true &&
+    selectedLoginFallback === null ? (
       <button
         type="button"
         className="quiet-button"
@@ -331,8 +406,11 @@ export function NewAgentDialog({
       <button
         type="button"
         className="quiet-button"
-        disabled={loginBusy || !status?.login}
-        onClick={() => status?.login && void copyLoginCommand(status.login.display)}
+        disabled={loginBusy || statusLoading || !loginOwned || (!selectedLoginFallback && !status?.login)}
+        onClick={() => {
+          const command = selectedLoginFallback?.display ?? (loginOwned ? status?.login?.display : undefined);
+          if (command) void copyLoginCommand(command);
+        }}
       >
         复制登录命令
       </button>
@@ -348,8 +426,16 @@ export function NewAgentDialog({
       setError('请填写角色名称。');
       return;
     }
-    if (providerId === '' || modelId === '') {
-      setError('需要选择一个实际可用的 Provider 与模型。');
+    if (providerId === '' || modelId === '' || statusLoading) {
+      setError('需要选择一个实际可用且检查完成的 Provider 与模型。');
+      return;
+    }
+    const statusBound =
+      runtime !== null &&
+      status?.runtimeId === runtime.runtimeId &&
+      (authMode === 'workbench_credential' || status?.auth?.providerId === providerId);
+    if (!statusBound) {
+      setError('账号检查结果不属于当前安装与 Provider；请等待或重新检查。');
       return;
     }
     if (authMode === 'native_current' && status?.auth?.status !== 'present') {
@@ -365,18 +451,11 @@ export function NewAgentDialog({
     setNotice(null);
     let configReceipt = createdConfigId;
     try {
-      let target = runtime;
+      const target = runtime;
       if (target === null) {
-        if (choice.runtimeId !== undefined) {
-          target = runtimes.find((item) => item.runtimeId === choice.runtimeId) ?? null;
-        } else {
-          target = await chatApi.registerRuntime(choice.path, choice.kind);
-          onRuntimeRegistered(target);
-          setRuntime(target);
-        }
+        throw new Error('所选安装尚未检查；不会写入配置。');
       }
-      if (target === null) throw new Error('所选安装未能登记。');
-      if (choice.runtimeId !== undefined && choice.runtimeId !== target.runtimeId) {
+      if (target.executablePath !== choice.path || target.kind !== choice.kind) {
         throw new Error('安装选择已变化；请重新检查当前安装。');
       }
       if (
@@ -438,14 +517,24 @@ export function NewAgentDialog({
   };
 
   const login = status?.login;
+  const loginDisplay = selectedLoginFallback?.display ?? (loginOwned ? login?.display : undefined);
+  const loginHint = selectedLoginFallback?.hint ?? (loginOwned ? login?.hint : undefined);
+  const step = runtime === null ? 1 : 2;
   const authReady = authMode === 'workbench_credential'
     ? selectedCredential !== undefined
-    : status?.auth?.status === 'present';
+    : status?.auth?.status === 'present' &&
+      runtime !== null &&
+      status.runtimeId === runtime.runtimeId &&
+      status.auth?.providerId === providerId;
 
   return (
     <Dialog
       title="新建智能体"
-      description="从本机发现的安装开始；默认使用该工具自己的本机登录。保存角色不会创建 Chat、Session 或模型请求。"
+      description={
+        step === 1
+          ? '第 1 步，共 2 步：选择本机安装。保存角色不会创建 Chat、Session 或模型请求。'
+          : '第 2 步，共 2 步：确认账号与模型，填写角色。'
+      }
       onClose={onClose}
       busy={busy}
       footer={
@@ -453,18 +542,51 @@ export function NewAgentDialog({
           <button type="button" className="quiet-button" onClick={onClose} disabled={busy}>
             取消
           </button>
-          <button
-            type="button"
-            className="primary-button"
-            onClick={() => void submit()}
-            disabled={busy || writeUncertain !== null || choice === undefined || !authReady}
-          >
-            {busy ? '正在保存…' : '创建智能体'}
-          </button>
+          {step === 1 ? (
+            <button
+              type="button"
+              className="primary-button"
+              onClick={() => void chooseRuntime()}
+              disabled={busy || statusLoading || choice === undefined}
+            >
+              继续
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="quiet-button"
+                onClick={() => {
+                  inspectSequence.current += 1;
+                  currentRuntimeId.current = null;
+                  setRuntime(null);
+                  setStatus(null);
+                  setProviderId('');
+                  setModelId('');
+                  setEffort('');
+                  setLoginFallback(null);
+                }}
+                disabled={busy}
+              >
+                返回选择安装
+              </button>
+              <button
+                type="button"
+                className="primary-button"
+                onClick={() => void submit()}
+                disabled={busy || writeUncertain !== null || choice === undefined || !authReady}
+              >
+                {busy ? '正在保存…' : '创建智能体'}
+              </button>
+            </>
+          )}
         </>
       }
     >
       <div className="config-form">
+        <p className="config-step-label" role="status">
+          {step === 1 ? '步骤 1 / 2 · 选择本机安装' : '步骤 2 / 2 · 账号、模型与角色内容'}
+        </p>
         {error ? <ErrorNotice message={error} /> : null}
         {writeUncertain !== null ? (
           <div className="config-notice config-notice--attention" role="status">
@@ -513,6 +635,7 @@ export function NewAgentDialog({
             ) : availableChoices.length === 0 ? (
               <div className="config-notice" role="status">
                 <AlertTriangle size={15} aria-hidden="true" />
+                <RuntimeInstallGuide />
                 <span>没有发现可用安装。可在运行时目录查看检测结果或手动登记。</span>
                 <button type="button" className="quiet-button" onClick={onOpenRuntimes}>
                   打开运行时目录
@@ -542,6 +665,7 @@ export function NewAgentDialog({
                       setModelId('');
                       setEffort('');
                       setCreatedConfigId(null);
+                      setLoginFallback(null);
                     }}
                   >
                     {availableChoices.length !== 1 || choice === undefined ? (
@@ -594,8 +718,8 @@ export function NewAgentDialog({
                       </span>
                       {status.nativeStore.status === 'missing' && login ? (
                         <>
-                          <code>{login.display}</code>
-                          {login.hint ? <span>{login.hint}</span> : null}
+                          <code>{loginDisplay}</code>
+                          {loginHint ? <span>{loginHint}</span> : null}
                           {loginHandoffButton(providerId, true)}
                         </>
                       ) : null}
@@ -625,6 +749,8 @@ export function NewAgentDialog({
                           const nextModel = status?.models.find(
                             (model) => model.providerId === event.target.value
                           );
+                          setStatus(null);
+                          setLoginFallback(null);
                           setProviderId(event.target.value);
                           setModelId(nextModel?.modelId ?? '');
                           setEffort(nextModel?.defaultEffort ?? nextModel?.efforts?.[0] ?? '');
@@ -688,6 +814,7 @@ export function NewAgentDialog({
                       <input
                         type="radio"
                         name="auth-mode"
+                        disabled={busy || writeUncertain !== null}
                         checked={authMode === 'native_current'}
                         onChange={() => {
                           setAuthMode('native_current');
@@ -721,8 +848,8 @@ export function NewAgentDialog({
                         ) : (
                           <>
                             <span>需要在终端完成官方登录，工作台不会代替你登录或收集密码。</span>
-                            {login ? <code>{login.display}</code> : null}
-                            {login?.hint ? <span>{login.hint}</span> : null}
+                            {loginDisplay ? <code>{loginDisplay}</code> : null}
+                            {loginHint ? <span>{loginHint}</span> : null}
                             {login ? loginHandoffButton(providerId, true) : null}
                           </>
                         )}
@@ -741,8 +868,8 @@ export function NewAgentDialog({
                       <div className="config-notice" role="status">
                         <AlertTriangle size={15} aria-hidden="true" />
                         <span>本机登录需要重新认证；完成官方登录后再检查。</span>
-                        {login ? <code>{login.display}</code> : null}
-                        {login?.hint ? <span>{login.hint}</span> : null}
+                        {loginDisplay ? <code>{loginDisplay}</code> : null}
+                        {loginHint ? <span>{loginHint}</span> : null}
                         {login ? loginHandoffButton(providerId, true) : null}
                         <button
                           type="button"
@@ -759,8 +886,8 @@ export function NewAgentDialog({
                         <span>无法确认本机账号状态；不会把它当作“没有登录”并要求新 Key。</span>
                         {login ? (
                           <span>
-                            若尚未登录，可自行在终端运行 <code>{login.display}</code>，然后重新检查。
-                            {login.hint ? ` ${login.hint}` : ''}
+                            若尚未登录，可自行在终端运行 <code>{loginDisplay}</code>，然后重新检查。
+                            {loginHint ? ` ${loginHint}` : ''}
                           </span>
                         ) : null}
                         {login ? loginHandoffButton(providerId, false) : null}
@@ -784,6 +911,7 @@ export function NewAgentDialog({
                       <input
                         type="radio"
                         name="auth-mode"
+                        disabled={busy || writeUncertain !== null}
                         checked={authMode === 'workbench_credential'}
                         onChange={() => {
                           setAuthMode('workbench_credential');
@@ -831,6 +959,7 @@ export function NewAgentDialog({
           </section>
         ) : null}
 
+        {runtime !== null ? (
         <section className="settings-card">
           <header className="settings-card__header">
             <div>
@@ -843,6 +972,7 @@ export function NewAgentDialog({
               <span>名称</span>
               <input
                 value={name}
+                disabled={busy || writeUncertain !== null}
                 maxLength={200}
                 onChange={(event) => {
                   setName(event.target.value);
@@ -855,6 +985,7 @@ export function NewAgentDialog({
               <span>说明（可选）</span>
               <textarea
                 value={description}
+                disabled={busy || writeUncertain !== null}
                 rows={2}
                 maxLength={4000}
                 onChange={(event) => setDescription(event.target.value)}
@@ -864,6 +995,7 @@ export function NewAgentDialog({
               <span>指令（可选）</span>
               <textarea
                 value={instructions}
+                disabled={busy || writeUncertain !== null}
                 rows={4}
                 onChange={(event) => setInstructions(event.target.value)}
               />
@@ -873,6 +1005,7 @@ export function NewAgentDialog({
             </p>
           </div>
         </section>
+        ) : null}
       </div>
     </Dialog>
   );

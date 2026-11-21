@@ -80,9 +80,15 @@ export function registerRuntimeRoutes(
       : undefined;
     let planAvailable = false;
     let planReason: string | undefined;
+    const missingStoreLogin =
+      status.nativeStore?.status === 'missing' &&
+      status.login !== undefined &&
+      (status.auth?.status === 'absent' ||
+        status.auth?.status === 'invalid' ||
+        status.auth?.status === 'unknown');
     if (
       status.login !== undefined &&
-      (status.auth?.status === 'absent' || status.auth?.status === 'invalid')
+      (status.auth?.status === 'absent' || status.auth?.status === 'invalid' || missingStoreLogin)
     ) {
       if (runtime.nativeStatus.planLogin === undefined) {
         planReason = 'native_login_plan_unavailable';
@@ -90,8 +96,10 @@ export function registerRuntimeRoutes(
         try {
           await runtime.nativeStatus.planLogin({ runtimeId, ...(providerId === undefined ? {} : { providerId }) });
           planAvailable = true;
-        } catch {
-          planReason = 'native_login_plan_unavailable';
+        } catch (error) {
+          planReason = error instanceof RuntimeModuleError
+            ? error.reasonCode ?? 'native_login_plan_unavailable'
+            : 'native_login_plan_unavailable';
         }
       }
     }
@@ -140,13 +148,33 @@ export function registerRuntimeRoutes(
       runtimeId,
       ...(providerId === undefined ? {} : { providerId })
     });
-    if (status.auth?.status !== 'absent' && status.auth?.status !== 'invalid') {
+    if (status.auth?.status === 'present') {
       return {
         data: {
           status: 'not_needed',
           runtimeId,
           ...(providerId === undefined ? {} : { providerId }),
-          reasonCode: 'native_account_not_absent'
+          reasonCode: 'native_account_present'
+        }
+      };
+    }
+    const missingStoreLogin =
+      status.nativeStore?.status === 'missing' &&
+      status.login !== undefined &&
+      (status.auth?.status === 'absent' ||
+        status.auth?.status === 'invalid' ||
+        status.auth?.status === 'unknown');
+    if (
+      status.auth?.status !== 'absent' &&
+      status.auth?.status !== 'invalid' &&
+      !missingStoreLogin
+    ) {
+      return {
+        data: {
+          status: 'unsupported',
+          runtimeId,
+          ...(providerId === undefined ? {} : { providerId }),
+          reasonCode: status.auth?.reasonCode ?? 'native_account_unconfirmed'
         }
       };
     }
@@ -182,7 +210,8 @@ export function registerRuntimeRoutes(
         runtimeId,
         ...(providerId === undefined ? {} : { providerId })
       });
-    } catch {
+    } catch (error) {
+      if (error instanceof RuntimeModuleError && error.reasonCode === 'native_login_forbidden') throw error;
       return {
         data: {
           status: 'unsupported',
@@ -192,7 +221,11 @@ export function registerRuntimeRoutes(
         }
       };
     }
-    if (plan.runtimeId !== runtimeId || plan.executablePath !== status.executablePath) {
+    if (
+      plan.runtimeId !== runtimeId ||
+      plan.executablePath !== status.executablePath ||
+      (providerId !== undefined && plan.providerId !== providerId)
+    ) {
       throw new RuntimeModuleError(
         'runtime_unavailable',
         'The native login plan does not match the selected installation.',
@@ -377,6 +410,8 @@ export function runtimeErrorStatus(error: RuntimeModuleError): number {
     case 'invalid_permissions':
     case 'invalid_intent':
       return 400;
+    case 'native_login_forbidden':
+      return 403;
     case 'operation_conflict':
     case 'approval_reply_conflict':
     case 'session_busy':

@@ -232,6 +232,7 @@ function messagesFromTurns(
             id: modelId,
             ...(effort === undefined ? {} : { variant: effort })
           },
+          modelSource: 'configured',
           finish: failed ? 'error' : 'stop',
           ...(error === undefined ? {} : { error: optionalString(error.message) }),
           ...(at === undefined ? {} : { time: { completed: at * 1000 } })
@@ -610,6 +611,7 @@ class CodexExecutionPort implements NativeExecutionPort {
         id: preparation.model.modelId,
         variant: effort
       },
+      modelSource: 'configured',
       ...(completed ? { finish: 'stop', time: { completed: Date.now() } } : {})
     };
   }

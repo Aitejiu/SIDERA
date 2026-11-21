@@ -85,6 +85,7 @@ interface RoleResourcesProps {
   readonly onRoleChanged: (role: RoleSummary) => void;
   readonly onReloadRole: () => void | Promise<RoleSummary | null>;
   readonly onOpenMemoryConnections?: () => void;
+  readonly unavailableReason?: string;
 }
 
 interface RoleResourcesDraft {
@@ -106,7 +107,8 @@ export function RoleResourcesPanel({
   credentialsError = null,
   onRoleChanged,
   onReloadRole,
-  onOpenMemoryConnections
+  onOpenMemoryConnections,
+  unavailableReason
 }: RoleResourcesProps) {
   const kind = view === 'skills' ? 'skill' : 'mcp';
   const memoryView = view === 'memory';
@@ -380,7 +382,11 @@ export function RoleResourcesPanel({
   const selectedCandidate = candidates.find(
     (resource) => resource.resourceId === candidateId
   );
+  const hasAdditions = refs.some(
+    (ref) => !baseline.some((base) => refKey(base) === refKey(ref))
+  );
   const canAdd =
+    unavailableReason === undefined &&
     selectedCandidate !== undefined &&
     !refs.some((ref) => ref.resourceId === selectedCandidate.resourceId);
   const manageableMcps = useMemo(
@@ -398,7 +404,7 @@ export function RoleResourcesPanel({
         );
 
   const add = () => {
-    if (!canAdd || selectedCandidate === undefined) return;
+    if (unavailableReason !== undefined || !canAdd || selectedCandidate === undefined) return;
     updateRefs([...refs, { resourceId: selectedCandidate.resourceId, revision: selectedCandidate.revision }]);
     setCandidateId('');
   };
@@ -481,7 +487,13 @@ export function RoleResourcesPanel({
         <ErrorNotice message={error} />
       ) : null}
       {notice ? <p className="config-success" role="status">{notice}</p> : null}
+      {unavailableReason !== undefined ? (
+        <div className="config-notice config-notice--attention" role="status">
+          <span>{unavailableReason} 既有绑定仍可查看和移除；本页不允许新增或升级。</span>
+        </div>
+      ) : null}
 
+      {unavailableReason === undefined ? (
       <div className="resource-binding-toolbar">
         <label className="field">
           <span>添加{memoryView ? '记忆' : kind === 'skill' ? ' Skill' : ' MCP'}候选</span>
@@ -516,6 +528,7 @@ export function RoleResourcesPanel({
           {memoryView ? '刷新目录与状态' : '刷新目录'}
         </button>
       </div>
+      ) : null}
 
       {boundForView.length === 0 ? (
         <p className="config-muted-block" role="status">
@@ -553,7 +566,7 @@ export function RoleResourcesPanel({
                       : resource?.archived ? '已归档' : resource?.runnable ? '可用' : '待补'}
                   </StatusBadge>
                   {resource?.missing.includes('body') ? <span className="config-warning">缺包</span> : null}
-                  {canUpgrade ? (
+                  {canUpgrade && unavailableReason === undefined ? (
                     <button type="button" className="quiet-button" onClick={() => upgrade(ref)}>
                       <ArrowUpRight size={13} aria-hidden="true" />
                       升级到 R{candidate.revision}
@@ -636,7 +649,13 @@ export function RoleResourcesPanel({
         <button type="button" className="quiet-button" onClick={reset} disabled={!dirty || busy || conflicts.length > 0}>
           还原未保存修改
         </button>
-        <button type="button" className="primary-button" onClick={() => void save()} disabled={!dirty || busy || conflicts.length > 0}>
+        <button
+          type="button"
+          className="primary-button"
+          onClick={() => void save()}
+          disabled={!dirty || busy || conflicts.length > 0 || (unavailableReason !== undefined && hasAdditions)}
+          title={unavailableReason !== undefined && hasAdditions ? unavailableReason : undefined}
+        >
           <Save size={14} aria-hidden="true" />
           {busy ? '正在保存…' : '保存资源绑定'}
         </button>

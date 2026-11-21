@@ -190,6 +190,15 @@ export function RoleDetailPage({
       </section>
     );
   }
+  const roleConfig = configs.find((config) => config.runtimeConfigId === role.runtimeConfigId);
+  const roleRuntime = runtimes.find((runtime) => runtime.runtimeId === roleConfig?.runtimeId);
+  const resourcesCapability = roleRuntime?.capabilities.resources;
+  const resourcesUnavailableReason =
+    resourcesCapability?.status === 'unsupported'
+      ? resourcesCapability.reasonCode?.endsWith('_version_unsupported')
+        ? '所选 Runtime 版本不支持当前适配器的 Skill、MCP 或记忆资源绑定；请升级或选择另一个安装。'
+        : `${roleRuntime?.kind ?? '该'} 适配器未实现 Skill、MCP 或记忆资源绑定。`
+      : undefined;
 
   return (
     <section className="config-page role-detail" aria-labelledby="role-title">
@@ -281,6 +290,9 @@ export function RoleDetailPage({
           onChanged={changed}
           onReload={load}
           {...(onOpenMemoryConnections === undefined ? {} : { onOpenMemoryConnections })}
+          {...(resourcesUnavailableReason === undefined
+            ? {}
+            : { resourcesUnavailableReason })}
         />
       ) : (
         <RoleSettings

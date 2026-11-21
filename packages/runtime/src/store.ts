@@ -218,10 +218,20 @@ export class RuntimeStore {
     return installation;
   }
 
-  updateInstallationVersion(runtimeId: string, version: string): RuntimeInstallation | undefined {
-    this.#db
-      .prepare('UPDATE runtime_installations SET version = ? WHERE runtime_id = ?')
-      .run(version, runtimeId);
+  updateInstallationVersion(
+    runtimeId: string,
+    version: string,
+    capabilities?: RuntimeInstallation['capabilities']
+  ): RuntimeInstallation | undefined {
+    if (capabilities === undefined) {
+      this.#db
+        .prepare('UPDATE runtime_installations SET version = ? WHERE runtime_id = ?')
+        .run(version, runtimeId);
+    } else {
+      this.#db
+        .prepare('UPDATE runtime_installations SET version = ?, capabilities_json = ? WHERE runtime_id = ?')
+        .run(version, JSON.stringify(capabilities), runtimeId);
+    }
     return this.getInstallation(runtimeId);
   }
 

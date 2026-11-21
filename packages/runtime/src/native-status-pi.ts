@@ -69,7 +69,7 @@ export class PiNativeStatusService implements RuntimeNativeStatusService {
     if (!installation || installation.kind !== 'pi') {
       throw new RuntimeModuleError('runtime_not_found', 'The selected Pi installation is not registered.', 'runtime_not_registered');
     }
-    this.#options.authorizer.authorize('native.status', {
+    this.#options.authorizer.authorize('native.login', {
       actor: 'local-owner',
       scopeId: request.runtimeId,
       runtimeId: request.runtimeId,

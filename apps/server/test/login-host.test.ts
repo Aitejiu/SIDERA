@@ -91,6 +91,31 @@ describe('foreground terminal login host', () => {
     expect(host.active).toBe(false);
   });
 
+  it('keeps exclusive ownership when spawn is unresolved and waits for forced close', async () => {
+    const emitter = new EventEmitter();
+    const child = {
+      once: (event: string, listener: (...args: unknown[]) => void) => emitter.once(event, listener),
+      on: (event: string, listener: (...args: unknown[]) => void) => emitter.on(event, listener),
+      kill: vi.fn()
+    };
+    const host = new ForegroundTerminalLoginHost({
+      interactive: true,
+      spawnImpl: vi.fn(() => child) as never,
+      spawnTimeoutMs: 10,
+      closeTimeoutMs: 10
+    });
+    await expect(host.open(plan())).resolves.toMatchObject({ status: 'unavailable' });
+    expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+    expect(host.active).toBe(true);
+    await expect(host.open(plan())).resolves.toEqual({
+      status: 'busy',
+      reasonCode: 'native_login_already_open'
+    });
+    await expect(host.close()).rejects.toThrow('native_login_close_unconfirmed');
+    expect(child.kill).toHaveBeenCalledWith('SIGTERM');
+    expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+  });
+
   it('reports unavailable without spawning when the host has no interactive terminal', async () => {
     const spawn = vi.fn();
     const host = new ForegroundTerminalLoginHost({ interactive: false, spawnImpl: spawn as never });

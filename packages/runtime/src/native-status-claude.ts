@@ -64,7 +64,7 @@ export class ClaudeNativeStatusService implements RuntimeNativeStatusService {
     if (!installation || installation.kind !== 'claude') {
       throw new RuntimeModuleError('runtime_not_found', 'The selected Claude installation is not registered.', 'runtime_not_registered');
     }
-    this.#options.authorizer.authorize('native.status', {
+    this.#options.authorizer.authorize('native.login', {
       actor: 'local-owner',
       scopeId: request.runtimeId,
       runtimeId: request.runtimeId,

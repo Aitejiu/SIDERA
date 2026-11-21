@@ -209,6 +209,14 @@ class ClaudeExecutionPort implements NativeExecutionPort {
     }
     const preparation = this.#options.preparation;
     const found = await findClaudeSession(this.#options.configDir, this.nativeSessionId);
+    const resumeIntent = input.resume === true || this.#resumeIntent();
+    if (resumeIntent && found === undefined) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The recorded Claude transcript is missing; no new session will be created.',
+        'session_reconcile_not_found'
+      );
+    }
     const args = [
       ...claudeTurnArgs.common,
       '--model', preparation.model.modelId,
@@ -216,9 +224,9 @@ class ClaudeExecutionPort implements NativeExecutionPort {
       ...(this.#options.instructions === undefined
         ? []
         : ['--append-system-prompt', this.#options.instructions]),
-      ...(found === undefined
-        ? ['--session-id', this.nativeSessionId]
-        : ['--resume', this.nativeSessionId])
+      ...(resumeIntent
+        ? ['--resume', this.nativeSessionId]
+        : ['--session-id', this.nativeSessionId])
     ];
     const child = (this.#options.spawner ?? defaultSpawner()).spawn(
       this.#options.executablePath,
@@ -355,6 +363,11 @@ class ClaudeExecutionPort implements NativeExecutionPort {
     };
   }
 
+  #resumeIntent(): boolean {
+    return this.#options.row.state === 'ready' ||
+      this.#options.store.latestDurableEventForSession(this.nativeSessionId) !== undefined;
+  }
+
   #ensureStarted(): void {
     if (this.#startedSeq !== undefined) return;
     const previous = this.#options.store.latestDurableEventForSession(this.nativeSessionId);
@@ -447,6 +460,7 @@ class ClaudeExecutionPort implements NativeExecutionPort {
       this.#ensureStarted();
       this.#assistantText.set(id, `${this.#assistantText.get(id) ?? ''}${text}`);
       const model = optionalString(payload.model);
+      const reportedEffort = optionalString(payload.thinkingLevel);
       const assistant: NativeSessionMessage = {
         id,
         type: 'assistant',
@@ -455,10 +469,9 @@ class ClaudeExecutionPort implements NativeExecutionPort {
         model: {
           providerID: 'anthropic',
           id: model ?? this.#options.preparation.model.modelId,
-          ...(exactEffort(this.#options.preparation) === undefined
-            ? {}
-            : { variant: exactEffort(this.#options.preparation)! })
-        }
+          ...(reportedEffort === undefined ? {} : { variant: reportedEffort })
+        },
+        modelSource: model === undefined ? 'configured' : 'reported'
       };
       this.#assistantMessages.set(id, assistant);
       this.#turns.push(assistant);
@@ -493,11 +506,9 @@ class ClaudeExecutionPort implements NativeExecutionPort {
           content: [{ type: 'text', text: resultText }],
           model: {
             providerID: 'anthropic',
-            id: this.#options.preparation.model.modelId,
-            ...(exactEffort(this.#options.preparation) === undefined
-              ? {}
-              : { variant: exactEffort(this.#options.preparation)! })
-          }
+            id: this.#options.preparation.model.modelId
+          },
+          modelSource: 'configured'
         };
         this.#assistantMessages.set(id, assistant);
         this.#turns.push(assistant);

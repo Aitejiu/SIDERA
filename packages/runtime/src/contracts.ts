@@ -467,6 +467,7 @@ export type RuntimeAuthorizedAction =
   | 'session.permissions.update'
   | 'model.inspect'
   | 'native.status'
+  | 'native.login'
   | 'preparation.resources.get';
 
 export interface RuntimeAuthorizeContext {

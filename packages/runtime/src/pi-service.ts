@@ -232,6 +232,14 @@ class PiExecutionPort implements NativeExecutionPort {
       throw new RuntimeModuleError('runtime_unavailable', 'The Pi turn is already running.', 'pi_turn_busy');
     }
     const existing = await readPiSessionRecord(this.#sessionDir);
+    const resumeIntent = input.resume === true || this.#resumeIntent();
+    if (resumeIntent && existing === undefined) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The recorded Pi transcript is missing; no new session will be created.',
+        'session_reconcile_not_found'
+      );
+    }
     if (existing !== undefined && !(await piSessionFileExists(existing))) {
       throw new RuntimeModuleError(
         'runtime_unavailable',
@@ -255,9 +263,9 @@ class PiExecutionPort implements NativeExecutionPort {
         ? []
         : ['--thinking', exactEffort(this.#options.preparation)!]),
       '--system-prompt', this.#options.instructions ?? DEFAULT_SYSTEM_PROMPT,
-      ...(existing === undefined
-        ? ['--session-id', this.nativeSessionId, '--session-dir', this.#sessionDir]
-        : ['--session', existing.sessionFile])
+      ...(resumeIntent
+        ? ['--session', existing!.sessionFile]
+        : ['--session-id', this.nativeSessionId, '--session-dir', this.#sessionDir])
     ];
     const client = new PiRpcClient({
       executablePath: this.#options.executablePath,
@@ -408,6 +416,11 @@ class PiExecutionPort implements NativeExecutionPort {
       workspaceDirectory: input.directory,
       model: input.model
     };
+  }
+
+  #resumeIntent(): boolean {
+    return this.#options.row.state === 'ready' ||
+      this.#options.store.latestDurableEventForSession(this.nativeSessionId) !== undefined;
   }
 
   #ensureStarted(): void {
@@ -574,8 +587,10 @@ class PiExecutionPort implements NativeExecutionPort {
   ): NativeSessionMessage {
     const preparation = this.#options.preparation;
     const model = record(message?.model);
-    const providerId = optionalString(model?.provider) ?? preparation.model.providerId;
-    const modelId = optionalString(model?.model) ?? preparation.model.modelId;
+    const reportedProvider = optionalString(model?.provider);
+    const reportedModel = optionalString(model?.model);
+    const providerId = reportedProvider ?? preparation.model.providerId;
+    const modelId = reportedModel ?? preparation.model.modelId;
     const effort = optionalString(message?.thinkingLevel) ?? exactEffort(preparation);
     return {
       id,
@@ -587,6 +602,7 @@ class PiExecutionPort implements NativeExecutionPort {
         id: modelId,
         ...(effort === undefined ? {} : { variant: effort })
       },
+      modelSource: reportedProvider === undefined || reportedModel === undefined ? 'configured' : 'reported',
       ...(completed ? { finish: 'stop', time: { completed: Date.now() } } : {})
     };
   }

@@ -2262,7 +2262,7 @@ export class RuntimeExecutionService {
     const execution = this.#store.getExecution(executionId);
     if (!execution || execution.reportedModel !== undefined) return;
     const message = matched[0];
-    if (!message?.model) return;
+    if (!message?.model || message.modelSource === 'configured') return;
     this.#store.updateExecutionReportedModel(
       executionId,
       {

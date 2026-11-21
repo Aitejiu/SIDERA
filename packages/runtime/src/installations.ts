@@ -47,7 +47,7 @@ async function runVersion(executablePath: string, kind?: string): Promise<string
   }
 }
 
-function capabilitiesFor(kind: string): RuntimeInstallation['capabilities'] {
+function capabilitiesFor(kind: string, version?: string): RuntimeInstallation['capabilities'] {
   if (kind === 'pi') {
     return {
       version: capability('supported', 'version-probed'),
@@ -80,6 +80,20 @@ function capabilitiesFor(kind: string): RuntimeInstallation['capabilities'] {
       approvals: capability('unsupported', 'codex_approvals_unsupported'),
       resources: capability('unsupported', 'codex_resources_unsupported')
     };
+  }
+  if (kind === 'opencode') {
+    const major = Number.parseInt(/^v?(\d+)/.exec(version ?? '')?.[1] ?? '', 10);
+    if (!Number.isInteger(major) || major < 2) {
+      return {
+        version: capability('supported', 'version-probed'),
+        metadata: capability('unsupported', 'opencode_version_unsupported'),
+        session: capability('unsupported', 'opencode_version_unsupported'),
+        move: capability('unsupported', 'opencode_version_unsupported'),
+        execution: capability('unsupported', 'opencode_version_unsupported'),
+        approvals: capability('unsupported', 'opencode_version_unsupported'),
+        resources: capability('unsupported', 'opencode_version_unsupported')
+      };
+    }
   }
   return {
     version: capability('supported', 'version-probed'),
@@ -118,13 +132,6 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
     }
     const executablePath = path.resolve(request.executablePath);
     const kind = request.kind?.trim() || 'opencode';
-    if (kind.trim() === '') {
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        'Runtime kind must be a non-empty string.',
-        'invalid_runtime_kind'
-      );
-    }
     if (kind !== 'opencode' && kind !== 'codex' && kind !== 'claude' && kind !== 'pi') {
       throw new RuntimeModuleError(
         'runtime_unavailable',
@@ -161,15 +168,26 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
           'runtime_kind_conflict'
         );
       }
-      if (existing.version === version) return existing;
-      return this.#store.updateInstallationVersion(existing.runtimeId, version) ?? existing;
+      const capabilities = capabilitiesFor(kind, version);
+      if (
+        existing.version === version &&
+        JSON.stringify(existing.capabilities) === JSON.stringify(capabilities)
+      ) {
+        return existing;
+      }
+      const updated = this.#store.updateInstallationVersion(
+        existing.runtimeId,
+        version,
+        capabilities
+      );
+      return updated ?? existing;
     }
     const installation: RuntimeInstallation = {
       runtimeId: this.#idFactory(),
       kind,
       executablePath,
       version,
-      capabilities: capabilitiesFor(kind),
+      capabilities: capabilitiesFor(kind, version),
       registeredAt: this.#now()
     };
     return this.#store.createInstallation(installation);

@@ -41,6 +41,7 @@ interface RoleCapabilitiesProps {
   readonly onChanged: (role: RoleSummary) => void;
   readonly onReload: () => void | Promise<RoleSummary | null>;
   readonly onOpenMemoryConnections?: () => void;
+  readonly resourcesUnavailableReason?: string;
 }
 
 export function RoleCapabilities({
@@ -53,7 +54,8 @@ export function RoleCapabilities({
   credentialsError = null,
   onChanged,
   onReload,
-  onOpenMemoryConnections
+  onOpenMemoryConnections,
+  resourcesUnavailableReason
 }: RoleCapabilitiesProps) {
   const [view, setView] = useState<CapabilityView>('instructions');
   const [instructionMode, setInstructionMode] = useState<'edit' | 'preview'>('edit');
@@ -246,6 +248,9 @@ export function RoleCapabilities({
             onRoleChanged={onChanged}
             onReloadRole={onReload}
             {...(onOpenMemoryConnections === undefined ? {} : { onOpenMemoryConnections })}
+            {...(resourcesUnavailableReason === undefined
+              ? {}
+              : { unavailableReason: resourcesUnavailableReason })}
           />
         )}
 

@@ -861,6 +861,34 @@ describe('W04B persistent execution gateway', () => {
     await run.runtime.close();
   });
 
+  it('keeps configured model evidence out of reportedModel when Native reports no model', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root, {
+      hooks: {
+        onPrompt(context) {
+          const message = context.assistantMessage({ modelSource: 'configured' });
+          context.addMessage(message);
+          context.started();
+          context.emit({
+            type: 'session.text.started',
+            data: { assistantMessageID: message.id, ordinal: 0 }
+          });
+          context.complete('succeeded');
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const receipt = await start(run, runtimeId, { text: 'configured evidence only' });
+    const snapshot = await waitFor(async () => {
+      const value = await run.runtime.executions.observe(receipt.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    expect(snapshot.requestedModel).toEqual(MODEL);
+    expect(snapshot.reportedModel).toBeUndefined();
+    await run.runtime.close();
+  });
+
   it('persists the operation, native input and events, then reports the real model', async () => {
     const root = temporaryDirectory();
     temporaryDirectories.push(root);

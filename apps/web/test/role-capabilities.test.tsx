@@ -160,6 +160,24 @@ describe('role instructions', () => {
     expect(screen.getByRole('button', { name: '保存指令' })).toBeEnabled();
   });
 
+  it('keeps existing bindings removable while explaining unsupported adapter resources', async () => {
+    const user = userEvent.setup();
+    render(
+      <RoleCapabilities
+        role={{ ...role, resources: [{ resourceId: '22222222-2222-4222-8222-222222222222', revision: 1 }] }}
+        resources={[]}
+        resourcesError={null}
+        onChanged={() => undefined}
+        onReload={() => undefined}
+        resourcesUnavailableReason="codex 适配器未实现 Skill、MCP 或记忆资源绑定。"
+      />
+    );
+    await user.click(screen.getByRole('button', { name: /Skills/ }));
+    expect(screen.getByText(/codex 适配器未实现/)).toBeVisible();
+    expect(screen.queryByRole('combobox', { name: '添加Skill候选' })).not.toBeInTheDocument();
+    expect(screen.getByText(/保留其它\/未解析引用/)).toBeVisible();
+  });
+
   it('offers B2 Skill binding controls instead of the old read-only W08 note', async () => {
     const user = userEvent.setup();
     render(

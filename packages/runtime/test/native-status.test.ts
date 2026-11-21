@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -35,7 +35,7 @@ function nativeData(root: string): string {
   return data;
 }
 
-function store(root: string): RuntimeStore {
+function store(root: string, version = 'v2.3.2'): RuntimeStore {
   const db = new Database(':memory:');
   for (const migration of runtimeMigrations) {
     for (const statement of migration.statements) db.exec(statement);
@@ -45,7 +45,7 @@ function store(root: string): RuntimeStore {
     runtimeId: '11111111-1111-4111-8111-111111111111',
     kind: 'opencode',
     executablePath: '/opt/test bin/opencode',
-    version: 'v2.3.2',
+    version,
     capabilities: {},
     registeredAt: '2026-11-21T00:00:00.000Z'
   };
@@ -65,6 +65,38 @@ afterEach(() => {
   }
 });
 
+describe('OpenCode version capabilities', () => {
+  it('keeps an unsupported old installation visible but marks its adapter capabilities unsupported', async () => {
+    const db = new Database(':memory:');
+    for (const migration of runtimeMigrations) for (const statement of migration.statements) db.exec(statement);
+    const runtime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot: path.join(temporaryDirectory(), 'runtime'),
+      secretReader: { async read() { throw new Error('unused'); } },
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      probeVersion: async () => 'v1.19.5'
+    });
+    try {
+      const installation = await runtime.installations.register({
+        executablePath: '/opt/opencode-1.19.5',
+        kind: 'opencode'
+      });
+      expect(installation.version).toBe('v1.19.5');
+      expect(installation.capabilities.execution).toMatchObject({
+        status: 'unsupported',
+        reasonCode: 'opencode_version_unsupported'
+      });
+      expect(installation.capabilities.resources).toMatchObject({
+        status: 'unsupported',
+        reasonCode: 'opencode_version_unsupported'
+      });
+    } finally {
+      await runtime.close();
+      db.close();
+    }
+  });
+});
+
 describe('native OpenCode account metadata', () => {
   it('uses the XDG data root OpenCode actually consumes, including HOME-only macOS', () => {
     expect(defaultNativeDataDirectory({ HOME: '/tmp/example-home' }, 'darwin', '/tmp/example-home')).toBe('/tmp/example-home/.local/share');
@@ -73,6 +105,28 @@ describe('native OpenCode account metadata', () => {
     expect(nativeDatabasePath('/tmp/example-xdg', { OPENCODE_DB: '/tmp/selected.db' })).toBeUndefined();
     expect(nativeDatabasePath('/tmp/example-xdg', { OPENCODE_DB: 'relative.db' })).toBeUndefined();
     expect(nativeDatabasePath('/tmp/example-xdg', { OPENCODE_DB: ':memory:' })).toBeUndefined();
+  });
+
+  it('marks an OpenCode version without the adapter protocol as unsupported without offering login', async () => {
+    const root = temporaryDirectory();
+    const service = new OpenCodeNativeStatusService({
+      store: store(root, 'v1.19.5'),
+      dataRoot: path.join(root, 'runtime'),
+      authorizer: authorizer(),
+      nativeDataDirectory: nativeData(root),
+      execFileImpl: vi.fn()
+    });
+    const status = await service.inspect({
+      runtimeId: '11111111-1111-4111-8111-111111111111',
+      providerId: 'opencode-go'
+    });
+    expect(status.auth).toMatchObject({
+      status: 'unsupported',
+      reasonCode: 'opencode_version_unsupported'
+    });
+    expect(status.login).toBeUndefined();
+    expect(status.models).toEqual([]);
+    expect(existsSync(path.join(root, 'runtime'))).toBe(false);
   });
 
   it('returns models and a single native connection as present without secret material', async () => {

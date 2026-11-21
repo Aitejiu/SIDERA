@@ -9,6 +9,7 @@ import type {
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
+import { RuntimeInstallGuide } from './RuntimeInstallGuide.js';
 import {
   EmptyState,
   ErrorNotice,
@@ -155,6 +156,9 @@ export function RuntimesPage({
         ) : null}
       </div>
 
+      {runtimes.length === 0 && !discoveryLoading && (discovery?.candidates.length ?? 0) === 0 ? (
+        <RuntimeInstallGuide />
+      ) : null}
       <SettingsCard
         title="发现的本机运行时"
         description="这里只回答“本机装了什么”。适配器可用性与是否已登记是两件独立事实；发现不会执行版本探测。"

@@ -185,7 +185,7 @@ export class OpenCodeNativeStatusService implements RuntimeNativeStatusService {
     if (!installation || installation.kind !== 'opencode') {
       throw new RuntimeModuleError('runtime_not_found', 'The selected OpenCode installation is not registered.', 'runtime_not_registered');
     }
-    this.#authorizer.authorize('native.status', {
+    this.#authorizer.authorize('native.login', {
       actor: 'local-owner',
       scopeId: request.runtimeId,
       runtimeId: request.runtimeId,
@@ -243,6 +243,25 @@ export class OpenCodeNativeStatusService implements RuntimeNativeStatusService {
       ...(request.providerId === undefined ? {} : { providerId: request.providerId })
     });
 
+    const majorVersion = Number.parseInt(
+      /^v?(\d+)/.exec(installation.version)?.[1] ?? '',
+      10
+    );
+    if (!Number.isInteger(majorVersion) || majorVersion < 2) {
+      return {
+        runtimeId: installation.runtimeId,
+        executablePath: installation.executablePath,
+        executableVersion: installation.version,
+        checkedAt: this.#now(),
+        nativeStore: { status: 'unknown', reasonCode: 'opencode_version_unsupported' },
+        models: [],
+        auth: {
+          providerId: request.providerId?.trim() || 'opencode',
+          status: 'unsupported',
+          reasonCode: 'opencode_version_unsupported'
+        }
+      };
+    }
     await fs.mkdir(this.#dataRoot, { recursive: true, mode: 0o700 });
     const root = await fs.mkdtemp(path.join(this.#dataRoot, 'native-status-'));
     const configDir = path.join(root, 'config');

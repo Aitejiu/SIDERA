@@ -77,6 +77,8 @@ export interface NativeSessionMessage {
   readonly command?: string;
   readonly agent?: string;
   readonly model?: NativeModelRef;
+  /** Distinguishes model values actually reported by Native from projected config facts. */
+  readonly modelSource?: 'reported' | 'configured';
   readonly [key: string]: unknown;
 }
 

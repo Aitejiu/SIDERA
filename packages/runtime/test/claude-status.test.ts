@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -453,12 +453,14 @@ describe('Claude native interruption', () => {
     const configDir = path.join(root, 'claude');
     mkdirSync(workspace, { recursive: true });
     mkdirSync(configDir, { recursive: true });
-    const { spawner } = fakeClaude({
+    const { spawner, records } = fakeClaude({
       auth: JSON.stringify({ loggedIn: true, authMethod: 'api_key' }),
       models: MODELS,
       turn
     });
     return {
+      records,
+      configDir,
       service: new ClaudeNativeService({
         store: store(),
         runtimeId: RUNTIME_ID,
@@ -491,6 +493,39 @@ describe('Claude native interruption', () => {
     const session = await service.createSession({ preparationId: preparation.preparationId, title: 'fixture' });
     return service.openExecutionPort(session.nativeSessionId, preparation.preparationId);
   }
+
+  it('rejects a lost transcript after the session was observed ready instead of starting a new session', async () => {
+    const root = temp();
+    const { service, workspace, configDir, records } = turnService(root, () => undefined);
+    const preparation = await service.prepare({
+      runtimeId: RUNTIME_ID,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: workspace,
+      settings: {
+        roleRevision: 1,
+        scopeId: SCOPE_ID,
+        authSource: 'native_current',
+        model: { providerId: 'anthropic', modelId: 'claude-sonnet-5-5', variant: 'high' },
+        thinking: { variant: 'high' },
+        instructions: [],
+        skills: [],
+        mcp: []
+      }
+    });
+    const session = await service.createSession({ preparationId: preparation.preparationId });
+    const project = path.join(configDir, 'projects', 'fixture');
+    mkdirSync(project, { recursive: true });
+    const transcript = path.join(project, `${session.nativeSessionId}.jsonl`);
+    writeFileSync(transcript, '\n', { mode: 0o600 });
+    await expect(service.getSession(session.nativeSessionId)).resolves.toMatchObject({ status: 'ready' });
+    rmSync(transcript, { force: true });
+    const before = records.length;
+    const port = await service.openExecutionPort(session.nativeSessionId, preparation.preparationId);
+    await expect(port.prompt({ messageId: 'message-1', text: 'hello' })).rejects.toMatchObject({
+      reasonCode: 'session_reconcile_not_found'
+    });
+    expect(records).toHaveLength(before);
+  });
 
   async function terminalEvents(port: Awaited<ReturnType<typeof prepared>>) {
     const events: NativeEvent[] = [];
