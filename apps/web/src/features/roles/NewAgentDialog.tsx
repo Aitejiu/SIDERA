@@ -72,7 +72,7 @@ function choices(
 }
 
 function authLabel(status: RuntimeNativeStatus | null, kind: string | undefined): string {
-  const runtimeName = kind === 'codex' ? 'Codex' : 'OpenCode';
+  const runtimeName = kind === 'codex' ? 'Codex' : kind === 'claude' ? 'Claude Code' : 'OpenCode';
   if (status?.auth === undefined) return '尚未检查';
   switch (status.auth.status) {
     case 'present':
@@ -155,7 +155,7 @@ export function NewAgentDialog({
   );
   const selectedModel = models.find((model) => model.modelId === modelId);
   const efforts = selectedModel?.efforts ?? [];
-  const isCodex = runtime?.kind === 'codex';
+  const nativeOnlyRuntime = runtime?.kind === 'codex' || runtime?.kind === 'claude';
   const eligibleCredentials = credentials.filter(
     (credential) =>
       credential.status === 'active' &&
@@ -238,10 +238,10 @@ export function NewAgentDialog({
   };
 
   useEffect(() => {
-    if (runtime?.kind === 'codex' && authMode !== 'native_current') {
+    if (nativeOnlyRuntime && authMode !== 'native_current') {
       setAuthMode('native_current');
     }
-  }, [authMode, runtime]);
+  }, [authMode, nativeOnlyRuntime, runtime]);
 
   useEffect(() => {
     if (availableChoices.length === 0) return;
@@ -493,7 +493,9 @@ export function NewAgentDialog({
                       <AlertTriangle size={15} aria-hidden="true" />
                       <span>
                         {status.nativeStore.status === 'missing'
-                          ? '本机尚无该 Runtime 的账号库。请由你在终端完成官方登录，然后无需 Provider 直接刷新。'
+                          ? status.auth?.status === 'present'
+                            ? '所选本机 Profile 尚未创建；保存角色不会创建它。首次执行只会在该选定 Profile 初始化会话目录。'
+                            : '本机尚无该 Runtime 的账号库。请由你在终端完成官方登录，然后无需 Provider 直接刷新。'
                           : status.nativeStore.status === 'unreadable'
                             ? '本机账号库不可读；不会把它当作未登录，也不会创建另一份数据库。'
                             : '无法确认本机账号库；不会猜测账号状态。'}
@@ -673,7 +675,7 @@ export function NewAgentDialog({
                       </div>
                     ) : null}
 
-                    {!isCodex ? (
+                    {!nativeOnlyRuntime ? (
                     <label className="config-check">
                       <input
                         type="radio"
@@ -687,7 +689,7 @@ export function NewAgentDialog({
                       <span>改用一个工作台管理的模型 Key</span>
                     </label>
                     ) : null}
-                    {!isCodex && authMode === 'workbench_credential' ? (
+                    {!nativeOnlyRuntime && authMode === 'workbench_credential' ? (
                       <>
                         {eligibleCredentials.length === 0 ? (
                           <div className="config-notice" role="status">

@@ -449,6 +449,61 @@ describe('new agent local-login flow', () => {
     expect(screen.getByRole('button', { name: '创建智能体' })).toBeDisabled();
   });
 
+  it('shows a missing Claude profile without calling it a login when native env auth is present', async () => {
+    const claudeRuntime: RuntimeInstallation = {
+      ...runtime,
+      runtimeId: '66666666-1111-4111-8111-111111111111',
+      kind: 'claude',
+      executablePath: '/Users/test/.local/bin/claude'
+    };
+    api.nativeStatus.mockImplementation(async (_runtimeId: string, providerId?: string) => ({
+      runtimeId: claudeRuntime.runtimeId,
+      executablePath: claudeRuntime.executablePath,
+      executableVersion: 'v2.1.322',
+      checkedAt: '2026-11-21T00:00:00.000Z',
+      nativeStore: { status: 'missing', reasonCode: 'claude_config_missing' },
+      models: [{
+        providerId: 'anthropic',
+        modelId: 'claude-sonnet-5-5',
+        defaultEffort: 'high',
+        efforts: ['low', 'high'],
+        catalogSource: 'live'
+      }],
+      ...(providerId === undefined
+        ? {}
+        : {
+            auth: {
+              providerId,
+              status: 'present' as const,
+              reasonCode: 'native_account_present'
+            }
+          })
+    }));
+    const user = userEvent.setup();
+    render(
+      <NewAgentDialog
+        runtimes={[claudeRuntime]}
+        discovery={{ observedAt: '2026-11-21T00:00:00.000Z', status: 'complete', candidates: [] }}
+        discoveryLoading={false}
+        discoveryError={null}
+        credentials={[]}
+        onClose={() => undefined}
+        onCreated={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onRuntimeRegistered={() => undefined}
+        onOpenConnections={() => undefined}
+        onOpenRuntimes={() => undefined}
+        onOpenRuntimeConfigs={() => undefined}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: '使用此安装并检查' }));
+    await waitFor(() => expect(document.body.textContent).toContain('所选本机 Profile 尚未创建'));
+    expect(document.body.textContent).not.toContain('需要在终端完成官方登录');
+    expect(document.querySelector('select[aria-label="推理强度"]')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '创建智能体' })).not.toBeDisabled();
+    expect(screen.queryByText('改用一个工作台管理的模型 Key')).not.toBeInTheDocument();
+  });
+
   it('reuses a created config when only the role write fails', async () => {
     api.createRole.mockRejectedValueOnce(new ApiError(400, 'invalid_request', 'role write failed'));
     const user = userEvent.setup();

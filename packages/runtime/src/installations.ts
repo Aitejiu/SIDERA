@@ -48,6 +48,17 @@ async function runVersion(executablePath: string, kind?: string): Promise<string
 }
 
 function capabilitiesFor(kind: string): RuntimeInstallation['capabilities'] {
+  if (kind === 'claude') {
+    return {
+      version: capability('supported', 'version-probed'),
+      metadata: capability('supported', 'claude-native-metadata'),
+      session: capability('supported', 'claude-stream-json-session'),
+      move: capability('unsupported', 'claude_session_move_unsupported'),
+      execution: capability('supported', 'claude-stream-json-turn'),
+      approvals: capability('unsupported', 'claude_approvals_unsupported'),
+      resources: capability('unsupported', 'claude_resources_unsupported')
+    };
+  }
   if (kind === 'codex') {
     return {
       version: capability('supported', 'version-probed'),
@@ -103,7 +114,7 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
         'invalid_runtime_kind'
       );
     }
-    if (kind !== 'opencode' && kind !== 'codex') {
+    if (kind !== 'opencode' && kind !== 'codex' && kind !== 'claude') {
       throw new RuntimeModuleError(
         'runtime_unavailable',
         `Runtime kind '${kind}' is not supported by this build.`,

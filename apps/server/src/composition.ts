@@ -54,6 +54,8 @@ export interface CreateWorkbenchModulesOptions {
   readonly runtimeNativeProviderDefinitions?: Readonly<Record<string, unknown>>;
   readonly runtimeCodexHomeDirectory?: string;
   readonly runtimeCodexEnvironment?: Readonly<Record<string, string>>;
+  readonly runtimeClaudeConfigDirectory?: string;
+  readonly runtimeClaudeEnvironment?: Readonly<Record<string, string>>;
   readonly catalogService?: CatalogService;
   readonly catalogDatabase?: CatalogDatabase;
   readonly catalogSecretStore?: SecretStore;
@@ -190,6 +192,12 @@ export function createWorkbenchModules(
     ...(options.runtimeCodexEnvironment === undefined
       ? {}
       : { codexEnvironment: options.runtimeCodexEnvironment }),
+    ...(options.runtimeClaudeConfigDirectory === undefined
+      ? {}
+      : { claudeConfigDirectory: options.runtimeClaudeConfigDirectory }),
+    ...(options.runtimeClaudeEnvironment === undefined
+      ? {}
+      : { claudeEnvironment: options.runtimeClaudeEnvironment }),
     secretReader,
     resourceReader,
     authorizer: options.runtimeAuthorizer ?? new LocalOwnerRuntimeAuthorizer()

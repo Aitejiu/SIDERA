@@ -77,7 +77,7 @@ interface CachedLoginShellResult {
 }
 
 function adapterFor(kind: string): RuntimeDiscoveryAdapter {
-  const available = kind === 'opencode' || kind === 'codex';
+  const available = kind === 'opencode' || kind === 'codex' || kind === 'claude';
   const status: RuntimeDiscoveryAdapterStatus = available ? 'available' : 'not_implemented';
   return {
     status,

@@ -118,7 +118,7 @@ describe('local runtime discovery', () => {
     expect(result.candidates.find((candidate) => candidate.kind === 'claude')).toBeUndefined();
     for (const candidate of result.candidates) {
       expect(candidate.version).toBeNull();
-      expect(candidate.adapter.status).toBe(['opencode', 'codex'].includes(candidate.kind) ? 'available' : 'not_implemented');
+      expect(candidate.adapter.status).toBe(['opencode', 'codex', 'claude'].includes(candidate.kind) ? 'available' : 'not_implemented');
     }
   });
 

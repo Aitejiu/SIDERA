@@ -6,6 +6,7 @@ import type {
 import { RuntimeModuleError } from './errors.js';
 import type { RuntimeStore } from './store.js';
 import type { CodexNativeStatusService } from './native-status-codex.js';
+import type { ClaudeNativeStatusService } from './native-status-claude.js';
 import type { OpenCodeNativeStatusService } from './native-status.js';
 
 /** Selects the selected installation's own bounded metadata reader. */
@@ -13,15 +14,18 @@ export class RuntimeNativeStatusRouter implements RuntimeNativeStatusService {
   readonly #store: RuntimeStore;
   readonly #opencode: OpenCodeNativeStatusService;
   readonly #codex: CodexNativeStatusService;
+  readonly #claude: ClaudeNativeStatusService;
 
   constructor(options: {
     readonly store: RuntimeStore;
     readonly opencode: OpenCodeNativeStatusService;
     readonly codex: CodexNativeStatusService;
+    readonly claude: ClaudeNativeStatusService;
   }) {
     this.#store = options.store;
     this.#opencode = options.opencode;
     this.#codex = options.codex;
+    this.#claude = options.claude;
   }
 
   async inspect(request: { readonly runtimeId: string; readonly providerId?: string }): Promise<RuntimeNativeStatus> {
@@ -31,6 +35,7 @@ export class RuntimeNativeStatusRouter implements RuntimeNativeStatusService {
       return this.#opencode.inspect(request);
     }
     if (installation.kind === 'codex') return this.#codex.inspect(request);
+    if (installation.kind === 'claude') return this.#claude.inspect(request);
     if (installation.kind === 'opencode') return this.#opencode.inspect(request);
     throw new RuntimeModuleError(
       'runtime_unavailable',

@@ -51,6 +51,8 @@ export interface CreateWorkbenchAppOptions {
   readonly runtimeNativeProviderDefinitions?: Readonly<Record<string, unknown>>;
   readonly runtimeCodexHomeDirectory?: string;
   readonly runtimeCodexEnvironment?: Readonly<Record<string, string>>;
+  readonly runtimeClaudeConfigDirectory?: string;
+  readonly runtimeClaudeEnvironment?: Readonly<Record<string, string>>;
   readonly catalogService?: CatalogService;
   readonly catalogSecretStore?: SecretStore;
   readonly catalogAuthorizer?: SecretAuthorizer;
@@ -270,6 +272,12 @@ export async function createWorkbenchApp(
         ...(options.runtimeCodexEnvironment === undefined
           ? {}
           : { runtimeCodexEnvironment: options.runtimeCodexEnvironment }),
+        ...(options.runtimeClaudeConfigDirectory === undefined
+          ? {}
+          : { runtimeClaudeConfigDirectory: options.runtimeClaudeConfigDirectory }),
+        ...(options.runtimeClaudeEnvironment === undefined
+          ? {}
+          : { runtimeClaudeEnvironment: options.runtimeClaudeEnvironment }),
         ...(options.catalogService === undefined
           ? { catalogDatabase: openedDatabase.db as unknown as CatalogDatabase }
           : { catalogService: options.catalogService }),

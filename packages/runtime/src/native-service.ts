@@ -51,6 +51,7 @@ import { defaultNativeDataDirectory, nativeDatabasePath } from './native-status.
 import { RuntimeStore, type RuntimeSessionRow } from './store.js';
 import type { RuntimeNativeFacade } from './native-facade.js';
 import { CodexNativeService } from './codex-service.js';
+import { ClaudeNativeService } from './claude-service.js';
 import { ModelInspectionService } from './model-inspection.js';
 import {
   nativeToPublicRules,
@@ -243,6 +244,8 @@ export interface NativeServiceOptions {
   readonly nativeProviderDefinitions?: Readonly<Record<string, unknown>>;
   readonly codexHomeDirectory?: string;
   readonly codexEnvironment?: Readonly<Record<string, string>>;
+  readonly claudeConfigDirectory?: string;
+  readonly claudeEnvironment?: Readonly<Record<string, string>>;
   readonly secretReader: RuntimeSecretReader;
   readonly resourceReader?: RuntimeResourceReader;
   readonly authorizer: RuntimeAuthorizer;
@@ -2968,6 +2971,8 @@ export interface NativeDispatcherOptions {
   readonly nativeProviderDefinitions?: Readonly<Record<string, unknown>>;
   readonly codexHomeDirectory?: string;
   readonly codexEnvironment?: Readonly<Record<string, string>>;
+  readonly claudeConfigDirectory?: string;
+  readonly claudeEnvironment?: Readonly<Record<string, string>>;
   readonly secretReader: RuntimeSecretReader;
   readonly resourceReader?: RuntimeResourceReader;
   readonly authorizer: RuntimeAuthorizer;
@@ -3026,6 +3031,27 @@ export class RuntimeNativeSessionDispatcher
         'The selected runtime installation is not registered.',
         'runtime_not_registered'
       );
+    }
+    if (installation.kind === 'claude') {
+      const claude = new ClaudeNativeService({
+        store: this.#options.store,
+        runtimeId,
+        dataRoot: this.#options.dataRoot,
+        ...(this.#options.claudeConfigDirectory === undefined
+          ? {}
+          : { claudeConfigDirectory: this.#options.claudeConfigDirectory }),
+        ...(this.#options.claudeEnvironment === undefined
+          ? {}
+          : { claudeEnvironment: this.#options.claudeEnvironment }),
+        ...(this.#options.processSpawner === undefined
+          ? {}
+          : { processSpawner: this.#options.processSpawner }),
+        authorizer: this.#options.authorizer,
+        ...(this.#options.now === undefined ? {} : { now: this.#options.now }),
+        ...(this.#options.idFactory === undefined ? {} : { idFactory: this.#options.idFactory })
+      });
+      this.#facades.set(runtimeId, claude);
+      return claude;
     }
     if (installation.kind === 'codex') {
       const codex = new CodexNativeService({

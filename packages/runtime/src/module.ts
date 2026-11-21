@@ -34,6 +34,7 @@ import { RuntimeModuleError, type RuntimeModuleErrorCode } from './errors.js';
 import { LocalRuntimeDiscovery } from './discovery.js';
 import { OpenCodeNativeStatusService } from './native-status.js';
 import { CodexNativeStatusService } from './native-status-codex.js';
+import { ClaudeNativeStatusService } from './native-status-claude.js';
 import { RuntimeNativeStatusRouter } from './native-status-router.js';
 import { OpenCodeInstallationRegistry } from './installations.js';
 import { runtimeMigrations, type ModuleMigration } from './migrations.js';
@@ -114,6 +115,8 @@ export interface RuntimeModuleOptions {
   readonly nativeProviderDefinitions?: Readonly<Record<string, unknown>>;
   readonly codexHomeDirectory?: string;
   readonly codexEnvironment?: Readonly<Record<string, string>>;
+  readonly claudeConfigDirectory?: string;
+  readonly claudeEnvironment?: Readonly<Record<string, string>>;
   readonly secretReader?: RuntimeSecretReader;
   readonly resourceReader?: RuntimeResourceReader;
   readonly authorizer?: RuntimeAuthorizer;
@@ -338,6 +341,12 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
       ...(options.codexEnvironment === undefined
         ? {}
         : { codexEnvironment: options.codexEnvironment }),
+      ...(options.claudeConfigDirectory === undefined
+        ? {}
+        : { claudeConfigDirectory: options.claudeConfigDirectory }),
+      ...(options.claudeEnvironment === undefined
+        ? {}
+        : { claudeEnvironment: options.claudeEnvironment }),
       secretReader: options.secretReader,
       ...(options.resourceReader === undefined
         ? {}
@@ -411,6 +420,18 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
             ...(options.codexEnvironment === undefined
               ? {}
               : { codexEnvironment: options.codexEnvironment }),
+            ...(options.clock === undefined ? {} : { now: options.clock })
+          }),
+          claude: new ClaudeNativeStatusService({
+            store,
+            dataRoot: options.dataRoot,
+            authorizer: options.authorizer,
+            ...(options.claudeConfigDirectory === undefined
+              ? {}
+              : { claudeConfigDirectory: options.claudeConfigDirectory }),
+            ...(options.claudeEnvironment === undefined
+              ? {}
+              : { claudeEnvironment: options.claudeEnvironment }),
             ...(options.clock === undefined ? {} : { now: options.clock })
           })
         })
