@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import {
   Archive,
   Bot,
@@ -89,6 +89,15 @@ export function RolesPage({
   const [createOpen, setCreateOpen] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const createTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const openCreate = (event: MouseEvent<HTMLButtonElement>) => {
+    createTriggerRef.current = event.currentTarget;
+    setCreateOpen(true);
+  };
+  const closeCreate = () => {
+    setCreateOpen(false);
+    requestAnimationFrame(() => createTriggerRef.current?.focus());
+  };
 
   const current = useMemo(() => roles.filter((role) => !role.archived), [roles]);
   const archived = useMemo(() => roles.filter((role) => role.archived), [roles]);
@@ -169,7 +178,12 @@ export function RolesPage({
   };
 
   return (
-    <section className="config-page roles-directory" aria-labelledby="roles-title">
+    <>
+      <section
+        className="config-page roles-directory"
+        aria-labelledby="roles-title"
+        hidden={createOpen}
+      >
       <PageHeader
         title="智能体"
         count={scoped.length}
@@ -180,7 +194,7 @@ export function RolesPage({
               <RefreshCw size={14} aria-hidden="true" />
               刷新目录
             </button>
-            <button type="button" className="primary-button" onClick={() => setCreateOpen(true)}>
+            <button type="button" className="primary-button" onClick={openCreate}>
               <Plus size={14} aria-hidden="true" />
               新建角色
             </button>
@@ -245,7 +259,7 @@ export function RolesPage({
             title="还没有角色"
             description="先创建一个角色，再为它选择运行配置。创建不会启动模型。"
             action={
-              <button type="button" className="primary-button" onClick={() => setCreateOpen(true)}>
+              <button type="button" className="primary-button" onClick={openCreate}>
                 <Plus size={14} aria-hidden="true" />
                 新建角色
               </button>
@@ -399,6 +413,7 @@ export function RolesPage({
         <SlidersHorizontal size={13} aria-hidden="true" />
       </p>
 
+      </section>
       {createOpen ? (
         <NewAgentDialog
           runtimes={runtimes}
@@ -406,7 +421,7 @@ export function RolesPage({
           discoveryLoading={discoveryLoading}
           discoveryError={discoveryError}
           credentials={credentials}
-          onClose={() => setCreateOpen(false)}
+          onClose={closeCreate}
           onCreated={(role) => {
             setCreateOpen(false);
             onRolesChanged();
@@ -419,6 +434,6 @@ export function RolesPage({
           onOpenRuntimeConfigs={onOpenRuntimeConfigs}
         />
       ) : null}
-    </section>
+    </>
   );
 }

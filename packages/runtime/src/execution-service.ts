@@ -2219,13 +2219,21 @@ export class RuntimeExecutionService {
     if (model.providerID !== alias || model.id !== execution.requestedModel.modelId) {
       return 'mismatch';
     }
+    const adapterKind = this.#store.getInstallation(execution.runtimeId)?.kind;
+    const variantOptional = adapterKind === 'claude' || adapterKind === 'pi';
     if (
       execution.requestedModel.variant !== undefined &&
-      model.variant === undefined
+      model.variant === undefined &&
+      !variantOptional
     ) {
       return 'unverified';
     }
-    if (!nativeVariantMatches(model.variant, execution.requestedModel.variant)) return 'mismatch';
+    if (
+      model.variant !== undefined &&
+      !nativeVariantMatches(model.variant, execution.requestedModel.variant)
+    ) {
+      return 'mismatch';
+    }
     return 'matched';
   }
 

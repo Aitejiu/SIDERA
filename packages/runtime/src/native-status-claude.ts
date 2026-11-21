@@ -9,6 +9,7 @@ import type {
   RuntimeNativeLoginPlan
 } from './contracts.js';
 import { RuntimeModuleError } from './errors.js';
+import { authorizeNativeLogin } from './login-authorization.js';
 import type { RuntimeStore } from './store.js';
 import type { RuntimeProcessSpawner } from './process.js';
 import {
@@ -64,7 +65,7 @@ export class ClaudeNativeStatusService implements RuntimeNativeStatusService {
     if (!installation || installation.kind !== 'claude') {
       throw new RuntimeModuleError('runtime_not_found', 'The selected Claude installation is not registered.', 'runtime_not_registered');
     }
-    this.#options.authorizer.authorize('native.login', {
+    authorizeNativeLogin(this.#options.authorizer, {
       actor: 'local-owner',
       scopeId: request.runtimeId,
       runtimeId: request.runtimeId,

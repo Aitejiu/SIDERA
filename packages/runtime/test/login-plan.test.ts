@@ -14,7 +14,11 @@ import {
   type RuntimeInstallation
 } from '../src/index.js';
 
-function store(kind: string, executablePath = `/opt/${kind} "selected"/bin/${kind}`): RuntimeStore {
+function store(
+  kind: string,
+  executablePath = `/opt/${kind} "selected"/bin/${kind}`,
+  version = kind === 'opencode' ? 'v2.3.2' : 'v1.0.0'
+): RuntimeStore {
   const db = new Database(':memory:');
   for (const migration of runtimeMigrations) {
     for (const statement of migration.statements) db.exec(statement);
@@ -24,7 +28,7 @@ function store(kind: string, executablePath = `/opt/${kind} "selected"/bin/${kin
     runtimeId: '11111111-1111-4111-8111-111111111111',
     kind,
     executablePath,
-    version: 'v1.0.0',
+    version,
     capabilities: {},
     registeredAt: '2026-11-21T00:00:00.000Z'
   };
@@ -97,6 +101,46 @@ describe('native login plans', () => {
     expect(piGeneric.hint).toContain('/login');
     expect(piGeneric.display).not.toContain('/login');
     expect(shellParses(piGeneric.display)).toBe(true);
+  });
+
+  it('refuses to plan a login for an OpenCode version without the adapter protocol', async () => {
+    const service = new OpenCodeNativeStatusService({
+      store: store('opencode', undefined, 'v1.19.5'),
+      dataRoot: '/tmp/runtime-data',
+      authorizer,
+      nativeDataDirectory: `${root}/opencode data`
+    });
+    await expect(
+      service.planLogin({
+        runtimeId: '11111111-1111-4111-8111-111111111111',
+        providerId: 'opencode-go'
+      })
+    ).rejects.toMatchObject({
+      reasonCode: 'opencode_version_unsupported'
+    });
+  });
+
+  it('translates a host policy denial of native.login into the public forbidden contract', async () => {
+    const policy = {
+      authorize(action: string) {
+        if (action !== 'native.status') throw new Error('host policy denied login');
+      }
+    };
+    const service = new CodexNativeStatusService({
+      store: store('codex'),
+      dataRoot: '/tmp/runtime-data',
+      authorizer: policy as never,
+      codexHomeDirectory: `${root}/codex policy`,
+      codexEnvironment: { HOME: '/tmp/codex-home' }
+    });
+    await expect(
+      service.planLogin({
+        runtimeId: '11111111-1111-4111-8111-111111111111',
+        providerId: 'openai'
+      })
+    ).rejects.toMatchObject({
+      reasonCode: 'native_login_forbidden'
+    });
   });
 
   it('binds the selected OpenCode data root', async () => {

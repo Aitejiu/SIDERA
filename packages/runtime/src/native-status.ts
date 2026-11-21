@@ -14,6 +14,8 @@ import type {
   RuntimeLoginGuidance
 } from './contracts.js';
 import { RuntimeModuleError } from './errors.js';
+import { openCodeAdapterVersionSupported } from './installations.js';
+import { authorizeNativeLogin } from './login-authorization.js';
 import type { RuntimeStore } from './store.js';
 
 const execFileAsync = promisify(execFile);
@@ -185,7 +187,14 @@ export class OpenCodeNativeStatusService implements RuntimeNativeStatusService {
     if (!installation || installation.kind !== 'opencode') {
       throw new RuntimeModuleError('runtime_not_found', 'The selected OpenCode installation is not registered.', 'runtime_not_registered');
     }
-    this.#authorizer.authorize('native.login', {
+    if (!openCodeAdapterVersionSupported(installation.version)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'This OpenCode version does not declare the adapter protocol.',
+        'opencode_version_unsupported'
+      );
+    }
+    authorizeNativeLogin(this.#authorizer, {
       actor: 'local-owner',
       scopeId: request.runtimeId,
       runtimeId: request.runtimeId,

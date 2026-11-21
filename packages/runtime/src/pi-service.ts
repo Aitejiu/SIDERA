@@ -587,11 +587,27 @@ class PiExecutionPort implements NativeExecutionPort {
   ): NativeSessionMessage {
     const preparation = this.#options.preparation;
     const model = record(message?.model);
-    const reportedProvider = optionalString(model?.provider);
-    const reportedModel = optionalString(model?.model);
+    // Pi's actual message_end shape has top-level `provider` and a string
+    // `model`; older synthetic events carry the same fields in an object.
+    const reportedProvider =
+      optionalString(message?.provider) ?? optionalString(model?.provider);
+    const reportedModel =
+      optionalString(message?.model) ??
+      optionalString(model?.model) ??
+      optionalString(model?.id);
+    const reportedEffort =
+      optionalString(message?.thinkingLevel) ??
+      optionalString(message?.reasoningEffort) ??
+      optionalString(model?.variant);
+    const modelSource =
+      reportedProvider === undefined || reportedModel === undefined
+        ? 'configured'
+        : 'reported';
     const providerId = reportedProvider ?? preparation.model.providerId;
     const modelId = reportedModel ?? preparation.model.modelId;
-    const effort = optionalString(message?.thinkingLevel) ?? exactEffort(preparation);
+    const effort =
+      reportedEffort ??
+      (modelSource === 'configured' ? exactEffort(preparation) : undefined);
     return {
       id,
       type: 'assistant',
@@ -602,7 +618,7 @@ class PiExecutionPort implements NativeExecutionPort {
         id: modelId,
         ...(effort === undefined ? {} : { variant: effort })
       },
-      modelSource: reportedProvider === undefined || reportedModel === undefined ? 'configured' : 'reported',
+      modelSource,
       ...(completed ? { finish: 'stop', time: { completed: Date.now() } } : {})
     };
   }

@@ -39,6 +39,8 @@ function ownsForegroundTerminal(): boolean {
 export interface ForegroundTerminalLoginHostOptions {
   /** Test/embedded hook; production derives this from the actual stdio. */
   readonly interactive?: boolean;
+  /** Test hook; production re-samples the real foreground process group. */
+  readonly foregroundCheck?: () => boolean;
   readonly spawnImpl?: typeof spawn;
   readonly spawnTimeoutMs?: number;
   readonly closeTimeoutMs?: number;
@@ -56,6 +58,7 @@ interface ActiveWizard {
  */
 export class ForegroundTerminalLoginHost implements LoginHostLauncher {
   readonly #interactive: boolean;
+  readonly #foregroundCheck: () => boolean;
   readonly #spawn: typeof spawn;
   readonly #spawnTimeoutMs: number;
   readonly #closeTimeoutMs: number;
@@ -66,6 +69,11 @@ export class ForegroundTerminalLoginHost implements LoginHostLauncher {
 
   constructor(options: ForegroundTerminalLoginHostOptions = {}) {
     this.#interactive = options.interactive ?? ownsForegroundTerminal();
+    this.#foregroundCheck =
+      options.foregroundCheck ??
+      (options.interactive === undefined
+        ? ownsForegroundTerminal
+        : () => options.interactive === true);
     this.#spawn = options.spawnImpl ?? spawn;
     this.#spawnTimeoutMs = options.spawnTimeoutMs ?? 2_000;
     this.#closeTimeoutMs = options.closeTimeoutMs ?? 2_000;
@@ -76,11 +84,11 @@ export class ForegroundTerminalLoginHost implements LoginHostLauncher {
   }
 
   get available(): boolean {
-    return this.#interactive;
+    return this.#interactive && this.#foregroundCheck();
   }
 
   get label(): string {
-    return this.#interactive ? '打开官方登录（前台终端）' : '复制官方登录命令';
+    return this.available ? '打开官方登录（前台终端）' : '复制官方登录命令';
   }
 
   get active(): boolean {
@@ -88,7 +96,9 @@ export class ForegroundTerminalLoginHost implements LoginHostLauncher {
   }
 
   async open(plan: RuntimeNativeLoginPlan): Promise<LoginHostOpenResult> {
-    if (!this.#interactive || this.#closing) {
+    // A foreground owner can be suspended and resumed in the background while
+    // this host stays alive; re-check at the spawn boundary, not just startup.
+    if (!this.available || this.#closing) {
       return { status: 'unavailable', reasonCode: 'interactive_host_unavailable' };
     }
     if (this.#active !== undefined) {

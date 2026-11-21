@@ -91,6 +91,36 @@ describe('foreground terminal login host', () => {
     expect(host.active).toBe(false);
   });
 
+  it('re-checks foreground ownership when the host is resumed in the background', async () => {
+    const emitter = new EventEmitter();
+    const child = {
+      once: (event: string, listener: (...args: unknown[]) => void) => emitter.once(event, listener),
+      on: (event: string, listener: (...args: unknown[]) => void) => emitter.on(event, listener)
+    };
+    let foreground = false;
+    const spawn = vi.fn(() => child);
+    const host = new ForegroundTerminalLoginHost({
+      interactive: true,
+      foregroundCheck: () => foreground,
+      spawnImpl: spawn as never
+    });
+    expect(host.available).toBe(false);
+    expect(host.label).toBe('复制官方登录命令');
+    await expect(host.open(plan())).resolves.toEqual({
+      status: 'unavailable',
+      reasonCode: 'interactive_host_unavailable'
+    });
+    expect(spawn).not.toHaveBeenCalled();
+    foreground = true;
+    expect(host.available).toBe(true);
+    const opened = host.open(plan());
+    setImmediate(() => emitter.emit('spawn'));
+    await expect(opened).resolves.toEqual({ status: 'opened' });
+    expect(spawn).toHaveBeenCalledTimes(1);
+    emitter.emit('exit', 0);
+    await host.close();
+  });
+
   it('keeps exclusive ownership when spawn is unresolved and waits for forced close', async () => {
     const emitter = new EventEmitter();
     const child = {

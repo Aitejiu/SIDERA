@@ -5,6 +5,7 @@ import type { LoginHostLauncher } from '../login-host.js';
 import {
   RuntimeModuleError,
   type RuntimeModule,
+  type RuntimeNativeStatus,
   type RuntimePermissionRule
 } from '@workbench/runtime';
 
@@ -13,6 +14,19 @@ function bodyObject(body: unknown): Record<string, unknown> {
     throw new RuntimeModuleError('runtime_unavailable', 'Request body must be a JSON object.', 'invalid_request');
   }
   return body as Record<string, unknown>;
+}
+
+function loginEligible(status: RuntimeNativeStatus): boolean {
+  if (status.login === undefined) return false;
+  const auth = status.auth?.status;
+  if (auth === 'absent' || auth === 'invalid') return true;
+  // A supported adapter with no local store yet omits provider-scoped auth
+  // when no provider was requested. That is an initialization state, not an
+  // unknown account; unknown/unreadable stores still never launch.
+  return (
+    status.nativeStore?.status === 'missing' &&
+    (auth === undefined || auth === 'unknown')
+  );
 }
 
 function assertKeys(body: Record<string, unknown>): void {
@@ -80,16 +94,7 @@ export function registerRuntimeRoutes(
       : undefined;
     let planAvailable = false;
     let planReason: string | undefined;
-    const missingStoreLogin =
-      status.nativeStore?.status === 'missing' &&
-      status.login !== undefined &&
-      (status.auth?.status === 'absent' ||
-        status.auth?.status === 'invalid' ||
-        status.auth?.status === 'unknown');
-    if (
-      status.login !== undefined &&
-      (status.auth?.status === 'absent' || status.auth?.status === 'invalid' || missingStoreLogin)
-    ) {
+    if (loginEligible(status)) {
       if (runtime.nativeStatus.planLogin === undefined) {
         planReason = 'native_login_plan_unavailable';
       } else {
@@ -158,39 +163,13 @@ export function registerRuntimeRoutes(
         }
       };
     }
-    const missingStoreLogin =
-      status.nativeStore?.status === 'missing' &&
-      status.login !== undefined &&
-      (status.auth?.status === 'absent' ||
-        status.auth?.status === 'invalid' ||
-        status.auth?.status === 'unknown');
-    if (
-      status.auth?.status !== 'absent' &&
-      status.auth?.status !== 'invalid' &&
-      !missingStoreLogin
-    ) {
+    if (!loginEligible(status)) {
       return {
         data: {
           status: 'unsupported',
           runtimeId,
           ...(providerId === undefined ? {} : { providerId }),
           reasonCode: status.auth?.reasonCode ?? 'native_account_unconfirmed'
-        }
-      };
-    }
-    if (!loginHost.available) {
-      return {
-        data: {
-          status: 'unavailable',
-          runtimeId,
-          ...(providerId === undefined ? {} : { providerId }),
-          reasonCode: 'interactive_host_unavailable',
-          ...(status.login === undefined
-            ? {}
-            : {
-                display: status.login.display,
-                ...(status.login.hint === undefined ? {} : { hint: status.login.hint })
-              })
         }
       };
     }
@@ -204,6 +183,10 @@ export function registerRuntimeRoutes(
         }
       };
     }
+    // Authorize and resolve the exact launch plan before consulting host TTY
+    // availability. A host policy that denies native.login is a 403 even when
+    // this process has no foreground terminal; an authorized no-TTY host is
+    // an unavailable handoff with the same scoped copy command.
     let plan;
     try {
       plan = await runtime.nativeStatus.planLogin({
@@ -231,6 +214,18 @@ export function registerRuntimeRoutes(
         'The native login plan does not match the selected installation.',
         'native_login_plan_mismatch'
       );
+    }
+    if (!loginHost.available) {
+      return {
+        data: {
+          status: 'unavailable',
+          runtimeId,
+          ...(providerId === undefined ? {} : { providerId }),
+          reasonCode: 'interactive_host_unavailable',
+          display: plan.display,
+          ...(plan.hint === undefined ? {} : { hint: plan.hint })
+        }
+      };
     }
     const opened = await loginHost.open(plan);
     return {

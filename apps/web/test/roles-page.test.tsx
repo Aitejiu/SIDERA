@@ -111,6 +111,18 @@ describe('role directory interactions', () => {
     expect(onOpenRole).toHaveBeenCalledWith(role.roleId);
   });
 
+  it('replaces the directory with the create workspace and restores trigger focus on cancel', async () => {
+    const user = userEvent.setup();
+    renderPage();
+    const trigger = screen.getByRole('button', { name: '新建角色' });
+    await user.click(trigger);
+    expect(screen.getByRole('heading', { name: '新建智能体' })).toBeVisible();
+    expect(screen.queryByRole('heading', { name: '智能体', level: 1 })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '取消' }));
+    await waitFor(() => expect(trigger).toHaveFocus());
+    expect(screen.getByRole('heading', { name: '智能体', level: 1 })).toBeVisible();
+  });
+
   it('offers an accessible row menu and returns focus on Escape', async () => {
     const user = userEvent.setup();
     const onOpenRole = renderPage();

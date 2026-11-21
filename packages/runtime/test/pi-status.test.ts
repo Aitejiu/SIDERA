@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -58,11 +58,29 @@ function fakePi(options: {
   readonly authStatus?: 'ready' | 'not_ready' | 'invalid';
   readonly models?: readonly unknown[];
   readonly authOutput?: string;
+  readonly assistant?: {
+    readonly provider?: string;
+    readonly model?: string;
+    readonly thinkingLevel?: string;
+    readonly text?: string;
+    readonly nested?: boolean;
+  };
 } = {}): { readonly spawner: RuntimeProcessSpawner; readonly records: Array<readonly string[]> } {
   const records: Array<readonly string[]> = [];
   const spawner: RuntimeProcessSpawner = {
     spawn(_command, args, spawnOptions) {
       records.push([...args]);
+      const sessionFlag = args.indexOf('--session');
+      const sessionFile = sessionFlag >= 0 ? args[sessionFlag + 1] : spawnOptions.cwd;
+      let sessionId = RUNTIME_ID;
+      try {
+        const record = JSON.parse(
+          readFileSync(path.join(path.dirname(sessionFile), 'session.json'), 'utf8')
+        ) as { sessionId?: unknown };
+        if (typeof record.sessionId === 'string') sessionId = record.sessionId;
+      } catch {
+        // first turn has no saved mapping yet
+      }
       const stdin = new PassThrough();
       const stdout = new PassThrough();
       const stderr = new PassThrough();
@@ -136,14 +154,46 @@ function fakePi(options: {
                 data: {
                   model: models[0] ?? MODELS[0],
                   thinkingLevel: 'high',
-                  sessionId: RUNTIME_ID,
-                  sessionFile: spawnOptions.cwd
+                  sessionId,
+                  sessionFile
                 }
               });
               break;
-            case 'prompt':
+            case 'prompt': {
               send({ id, type: 'response', command: 'prompt', success: true, data: { disposition: 'started' } });
+              if (options.assistant !== undefined) {
+                const text = options.assistant.text ?? 'shape';
+                send({ type: 'message_start', message: { role: 'assistant' } });
+                send({
+                  type: 'message_update',
+                  assistantMessageEvent: { type: 'text_delta', delta: text }
+                });
+                send({
+                  type: 'message_end',
+                  message: {
+                    role: 'assistant',
+                    stopReason: 'stop',
+                    content: [{ type: 'text', text }],
+                    ...(options.assistant.nested === true
+                      ? {
+                          model: {
+                            provider: options.assistant.provider,
+                            model: options.assistant.model
+                          }
+                        }
+                      : {
+                          provider: options.assistant.provider,
+                          model: options.assistant.model
+                        }),
+                    ...(options.assistant.thinkingLevel === undefined
+                      ? {}
+                      : { thinkingLevel: options.assistant.thinkingLevel })
+                  }
+                });
+                send({ type: 'agent_settled', aborted: false });
+              }
               break;
+            }
             case 'abort':
               send({ id, type: 'response', command: 'abort', success: true });
               break;
@@ -223,6 +273,88 @@ describe('Pi continuation identity', () => {
       reasonCode: 'session_reconcile_not_found'
     });
     expect(records).toHaveLength(before);
+  });
+});
+
+describe('Pi native message shape', () => {
+  async function runTurn(assistant: {
+    provider?: string;
+    model?: string;
+    thinkingLevel?: string;
+    text?: string;
+    nested?: boolean;
+  }) {
+    const root = temp();
+    mkdirSync(path.join(root, 'agent'), { recursive: true });
+    mkdirSync(path.join(root, 'workspace'), { recursive: true });
+    const { spawner } = fakePi({ assistant });
+    const native = service(root, spawner);
+    const preparation = await native.prepare({
+      runtimeId: RUNTIME_ID,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: path.join(root, 'workspace'),
+      settings: {
+        roleRevision: 1,
+        scopeId: SCOPE_ID,
+        authSource: 'native_current',
+        model: { providerId: PROVIDER, modelId: MODEL, variant: 'high' },
+        thinking: { variant: 'high' },
+        instructions: [],
+        skills: [],
+        mcp: []
+      }
+    });
+    const session = await native.createSession({ preparationId: preparation.preparationId });
+    const directory = piSessionDirectory(path.join(root, 'runtime'), session.nativeSessionId);
+    const transcript = path.join(directory, 'transcript.jsonl');
+    writeFileSync(transcript, '\n', { mode: 0o600 });
+    await writePiSessionRecord(directory, { sessionId: session.nativeSessionId, sessionFile: transcript });
+    await native.getSession(session.nativeSessionId);
+    const port = await native.openExecutionPort(session.nativeSessionId, preparation.preparationId);
+    await port.prompt({ messageId: 'message-1', text: 'shape' });
+    return port.getMessage('pi-assistant-1');
+  }
+
+  it('reads the actual top-level provider/model and does not claim a missing effort', async () => {
+    const assistant = await runTurn({
+      provider: PROVIDER,
+      model: MODEL,
+      text: 'top level'
+    });
+    expect(assistant?.model).toEqual({ providerID: PROVIDER, id: MODEL });
+    expect(assistant?.modelSource).toBe('reported');
+  });
+
+  it('keeps a reported thinking level and still accepts the older nested model shape', async () => {
+    const reported = await runTurn({
+      provider: PROVIDER,
+      model: MODEL,
+      thinkingLevel: 'high',
+      text: 'with effort'
+    });
+    expect(reported?.model).toEqual({
+      providerID: PROVIDER,
+      id: MODEL,
+      variant: 'high'
+    });
+    const nested = await runTurn({
+      provider: PROVIDER,
+      model: MODEL,
+      text: 'nested',
+      nested: true
+    });
+    expect(nested?.model).toEqual({ providerID: PROVIDER, id: MODEL });
+    expect(nested?.modelSource).toBe('reported');
+  });
+
+  it('keeps configured model and effort as configured evidence when Native reports none', async () => {
+    const assistant = await runTurn({ text: 'configured' });
+    expect(assistant?.model).toEqual({
+      providerID: PROVIDER,
+      id: MODEL,
+      variant: 'high'
+    });
+    expect(assistant?.modelSource).toBe('configured');
   });
 });
 

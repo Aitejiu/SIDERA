@@ -7,6 +7,7 @@ import type {
   NativeSessionRef,
   RuntimeAuthSource,
   RuntimeAuthorizer,
+  RuntimeInstallation,
   RuntimeNativeSession,
   RuntimeNativeSessionService,
   RuntimePermissionRule,
@@ -23,6 +24,7 @@ import type {
   RuntimeSessionPermissionUpdate
 } from './contracts.js';
 import { RuntimeModuleError } from './errors.js';
+import { openCodeAdapterVersionSupported } from './installations.js';
 import {
   OpenCodeApiError,
   OpenCodeHttpClient,
@@ -261,6 +263,27 @@ export interface NativeServiceOptions {
   readonly moveConfirmIntervalMs?: number;
 }
 
+function assertExecutionSupported(installation: RuntimeInstallation): void {
+  if (
+    installation.kind === 'opencode' &&
+    !openCodeAdapterVersionSupported(installation.version)
+  ) {
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      'This OpenCode version does not declare the adapter protocol.',
+      'opencode_version_unsupported'
+    );
+  }
+  const execution = installation.capabilities.execution;
+  if (execution?.status === 'unsupported') {
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      'The selected installation does not support native execution.',
+      execution.reasonCode ?? 'execution_unsupported'
+    );
+  }
+}
+
 export class RuntimeNativeService implements RuntimeNativeSessionService {
   readonly #store: RuntimeStore;
   readonly #processManager: OpenCodeProcessManager;
@@ -444,6 +467,15 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       roleRevision: request.settings.roleRevision,
       resourceRefs: pinned.refs
     });
+    const installation = this.#store.getInstallation(this.#runtimeId);
+    if (!installation) {
+      throw new RuntimeModuleError(
+        'runtime_not_found',
+        'The runtime installation is not registered.',
+        'runtime_not_registered'
+      );
+    }
+    assertExecutionSupported(installation);
     const model = request.settings.model;
     if (!model) {
       throw new RuntimeModuleError(
@@ -574,14 +606,6 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     }
     this.#assertOpen();
     const finalVariant = request.settings.thinking?.variant ?? model.variant;
-    const runtime = this.#store.getInstallation(this.#runtimeId);
-    if (!runtime) {
-      throw new RuntimeModuleError(
-        'runtime_not_found',
-        'The runtime installation is not registered.',
-        'runtime_not_registered'
-      );
-    }
     const resourceHash = hasResources
       ? {
           deliveryVersion: RESOURCE_DELIVERY_VERSION,
@@ -605,7 +629,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       : undefined;
     const snapshotHash = hash({
       runtimeId: this.#runtimeId,
-      runtimeVersion: runtime.version,
+      runtimeVersion: installation.version,
       scopeId: request.scopeId,
       settings: request.settings,
       authSource,
@@ -3377,6 +3401,8 @@ export class RuntimeNativeSessionDispatcher
 
   async inspectModels(request: Parameters<ModelInspectionService['inspect']>[0]) {
     this.#assertOpen();
+    const installation = this.#options.store.getInstallation(request.runtimeId);
+    if (installation !== undefined) assertExecutionSupported(installation);
     return this.#facade(request.runtimeId).inspectModels(request);
   }
 

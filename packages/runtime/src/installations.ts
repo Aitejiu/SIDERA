@@ -47,6 +47,11 @@ async function runVersion(executablePath: string, kind?: string): Promise<string
   }
 }
 
+export function openCodeAdapterVersionSupported(version: string | undefined): boolean {
+  const major = Number.parseInt(/^v?(\d+)/.exec(version ?? '')?.[1] ?? '', 10);
+  return Number.isInteger(major) && major >= 2;
+}
+
 function capabilitiesFor(kind: string, version?: string): RuntimeInstallation['capabilities'] {
   if (kind === 'pi') {
     return {
@@ -82,8 +87,7 @@ function capabilitiesFor(kind: string, version?: string): RuntimeInstallation['c
     };
   }
   if (kind === 'opencode') {
-    const major = Number.parseInt(/^v?(\d+)/.exec(version ?? '')?.[1] ?? '', 10);
-    if (!Number.isInteger(major) || major < 2) {
+    if (!openCodeAdapterVersionSupported(version)) {
       return {
         version: capability('supported', 'version-probed'),
         metadata: capability('unsupported', 'opencode_version_unsupported'),

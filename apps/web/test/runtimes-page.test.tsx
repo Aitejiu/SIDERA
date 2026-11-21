@@ -114,6 +114,27 @@ describe('runtime discovery', () => {
     expect(screen.getByPlaceholderText(/\/usr\/local\/bin\/opencode/)).toHaveValue('');
   });
 
+  it('shows official install guides only for a successful empty discovery', () => {
+    const empty = renderPage({
+      runtimes: [],
+      discovery: { ...discovery, candidates: [] }
+    });
+    expect(screen.getByText('还没有可用的本机运行时')).toBeVisible();
+    expect(screen.getByRole('link', { name: /OpenCode/ })).toBeVisible();
+    empty.unmount();
+    renderPage({
+      runtimes: [],
+      discovery: {
+        ...discovery,
+        status: 'error',
+        candidates: [],
+        reasonCode: 'login_shell_unavailable'
+      }
+    });
+    expect(screen.queryByText('还没有可用的本机运行时')).not.toBeInTheDocument();
+    expect(screen.getByText(/登录 Shell/)).toBeVisible();
+  });
+
   it('surfaces partial discovery without hiding candidates and refreshes on demand', () => {
     const onRefresh = vi.fn();
     renderPage({

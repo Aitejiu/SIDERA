@@ -9,6 +9,7 @@ import type {
   RuntimeNativeLoginPlan
 } from './contracts.js';
 import { RuntimeModuleError } from './errors.js';
+import { authorizeNativeLogin } from './login-authorization.js';
 import type { RuntimeStore } from './store.js';
 import {
   defaultCodexHome,
@@ -68,7 +69,7 @@ export class CodexNativeStatusService implements RuntimeNativeStatusService {
     if (!installation || installation.kind !== 'codex') {
       throw new RuntimeModuleError('runtime_not_found', 'The selected Codex installation is not registered.', 'runtime_not_registered');
     }
-    this.#options.authorizer.authorize('native.login', {
+    authorizeNativeLogin(this.#options.authorizer, {
       actor: 'local-owner',
       scopeId: request.runtimeId,
       runtimeId: request.runtimeId,

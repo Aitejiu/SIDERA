@@ -861,6 +861,51 @@ describe('W04B persistent execution gateway', () => {
     await run.runtime.close();
   });
 
+  it('accepts a matching Claude model report without an echoed effort', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root, {
+      hooks: {
+        onPrompt(context) {
+          const session = context.session;
+          context.addMessage({
+            id: 'msg_claude_effort_missing',
+            sessionID: session.id,
+            type: 'assistant',
+            time: { created: Date.now(), completed: Date.now() },
+            agent: session.agent,
+            model: { providerID: session.model.providerID, id: session.model.id },
+            content: [{ type: 'text', text: 'claude effort omitted' }],
+            finish: 'stop'
+          });
+          context.started();
+          context.complete('succeeded');
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    await run.runtime.nativeSessions.prepare({
+      runtimeId,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: run.root,
+      settings: settings()
+    });
+    run.db
+      .prepare("UPDATE runtime_installations SET kind = 'claude' WHERE runtime_id = ?")
+      .run(runtimeId);
+    const receipt = await start(run, runtimeId, { text: 'claude route' });
+    const snapshot = await waitFor(async () => {
+      const value = await run.runtime.executions.observe(receipt.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    expect(snapshot.reasonCode).toBe('native_succeeded');
+    expect(snapshot.reportedModel).toEqual({
+      providerId: MODEL.providerId,
+      modelId: MODEL.modelId
+    });
+    await run.runtime.close();
+  });
+
   it('keeps configured model evidence out of reportedModel when Native reports no model', async () => {
     const root = temporaryDirectory();
     temporaryDirectories.push(root);

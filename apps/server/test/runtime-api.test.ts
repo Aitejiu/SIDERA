@@ -2,11 +2,18 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import os from 'node:os';
 import path from 'node:path';
 
+import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
 import { createWorkbenchModules } from '../src/composition.js';
-import { RuntimeModuleError } from '@workbench/runtime';
+import {
+  CodexNativeStatusService,
+  RuntimeModuleError,
+  RuntimeStore,
+  runtimeMigrations,
+  type RuntimeDatabase
+} from '@workbench/runtime';
 
 const temporaryDirectories: string[] = [];
 const openApps: WorkbenchApp[] = [];
@@ -272,6 +279,7 @@ describe('W04A runtime installation API', () => {
       reasonCode: 'interactive_host_unavailable',
       display: login.display
     });
+    expect(planLogin).toHaveBeenCalledWith({ runtimeId, providerId: 'opencode-go' });
     expect(open).not.toHaveBeenCalled();
   });
 
@@ -416,6 +424,141 @@ describe('W04A runtime installation API', () => {
     expect(response.statusCode).toBe(503);
     expect(response.json().error).toBe('native_login_plan_mismatch');
     expect(open).not.toHaveBeenCalled();
+  });
+
+  it('turns a real adapter native.login policy denial into GET copy and POST 403', async () => {
+    const db = new Database(':memory:');
+    for (const migration of runtimeMigrations) {
+      for (const statement of migration.statements) db.exec(statement);
+    }
+    const runtimeStore = new RuntimeStore(db as unknown as RuntimeDatabase);
+    const runtimeId = '11111111-1111-4111-8111-111111111111';
+    runtimeStore.createInstallation({
+      runtimeId,
+      kind: 'codex',
+      executablePath: '/opt/codex',
+      version: 'v0.170.0',
+      capabilities: {},
+      registeredAt: '2026-11-21T00:00:00.000Z'
+    });
+    const policy = {
+      authorize(action: string) {
+        if (action !== 'native.status') throw new Error('host policy denied login');
+      }
+    };
+    const service = new CodexNativeStatusService({
+      store: runtimeStore,
+      dataRoot: temporaryDirectory(),
+      authorizer: policy as never,
+      codexHomeDirectory: temporaryDirectory(),
+      codexEnvironment: { HOME: temporaryDirectory() }
+    });
+    const base = createWorkbenchModules();
+    const inspect = vi.fn(async ({ runtimeId: id, providerId }) => ({
+      runtimeId: id,
+      executablePath: '/opt/codex',
+      executableVersion: 'v0.170.0',
+      checkedAt: '2026-11-21T00:00:00.000Z',
+      models: [{ providerId: 'openai', modelId: 'gpt-6.2-sol' }],
+      auth: { providerId: providerId ?? 'openai', status: 'absent' as const, reasonCode: 'no_native_account' },
+      login: { executablePath: '/opt/codex', argv: ['login'], display: "'/opt/codex' login" }
+    }));
+    const modules = {
+      ...base,
+      runtime: {
+        ...base.runtime,
+        nativeStatus: { inspect, planLogin: service.planLogin.bind(service) }
+      }
+    };
+    const open = vi.fn(async () => ({ status: 'opened' as const }));
+    const workbench = await createWorkbenchApp({
+      dataDir: temporaryDirectory(),
+      modules,
+      runtimeLoginHost: {
+        available: false,
+        label: '复制官方登录命令',
+        active: false,
+        open,
+        takeSigintWhileActive: () => false,
+        cancelActive: () => false,
+        close: async () => undefined
+      }
+    });
+    openApps.push(workbench);
+    const status = await inject(
+      workbench,
+      'GET',
+      `/api/runtimes/${runtimeId}/auth-status?providerId=openai`
+    );
+    expect(status.statusCode).toBe(200);
+    expect(status.json().data.loginAction).toMatchObject({
+      available: false,
+      reasonCode: 'native_login_forbidden'
+    });
+    const denied = await inject(workbench, 'POST', `/api/runtimes/${runtimeId}/login`, {
+      providerId: 'openai'
+    });
+    expect(denied.statusCode).toBe(403);
+    expect(denied.json().error).toBe('native_login_forbidden');
+    expect(open).not.toHaveBeenCalled();
+    db.close();
+  });
+
+  it('offers and opens the supported missing-store login when no provider was requested', async () => {
+    const base = createWorkbenchModules();
+    const runtimeId = '11111111-1111-4111-8111-111111111111';
+    const inspect = vi.fn(async ({ runtimeId: id }) => ({
+      runtimeId: id,
+      executablePath: '/opt/opencode',
+      executableVersion: 'v2.3.2',
+      checkedAt: '2026-11-21T00:00:00.000Z',
+      nativeStore: { status: 'missing' as const, reasonCode: 'native_store_missing' },
+      models: [],
+      login: {
+        executablePath: '/opt/opencode',
+        argv: ['auth', 'login'],
+        display: "XDG_DATA_HOME='/tmp/native' '/opt/opencode' auth login"
+      }
+    }));
+    const planLogin = vi.fn(async ({ runtimeId: id }) => ({
+      runtimeId: id,
+      executablePath: '/opt/opencode',
+      argv: ['auth', 'login'],
+      env: { XDG_DATA_HOME: '/tmp/native' },
+      cwd: '/tmp',
+      display: "XDG_DATA_HOME='/tmp/native' '/opt/opencode' auth login"
+    }));
+    const open = vi.fn(async () => ({ status: 'opened' as const }));
+    const modules = { ...base, runtime: { ...base.runtime, nativeStatus: { inspect, planLogin } } };
+    const workbench = await createWorkbenchApp({
+      dataDir: temporaryDirectory(),
+      modules,
+      runtimeLoginHost: {
+        available: true,
+        label: '打开官方登录（前台终端）',
+        active: false,
+        open,
+        takeSigintWhileActive: () => false,
+        cancelActive: () => false,
+        close: async () => undefined
+      }
+    });
+    openApps.push(workbench);
+    const status = await inject(workbench, 'GET', `/api/runtimes/${runtimeId}/auth-status`);
+    expect(status.statusCode).toBe(200);
+    expect(status.json().data.loginAction).toMatchObject({
+      available: true,
+      label: '打开官方登录（前台终端）'
+    });
+    expect(status.json().data.auth).toBeUndefined();
+    const opened = await inject(workbench, 'POST', `/api/runtimes/${runtimeId}/login`, {});
+    expect(opened.statusCode).toBe(200);
+    expect(opened.json().data).toMatchObject({
+      status: 'opened',
+      display: "XDG_DATA_HOME='/tmp/native' '/opt/opencode' auth login"
+    });
+    expect(planLogin).toHaveBeenCalledWith({ runtimeId });
+    expect(open).toHaveBeenCalledTimes(1);
   });
 
   it('exposes preparation resource status through a thin authorized GET', async () => {

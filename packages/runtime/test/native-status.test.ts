@@ -97,6 +97,68 @@ describe('OpenCode version capabilities', () => {
   });
 });
 
+describe('OpenCode unsupported version side effects', () => {
+  it('rejects preparation and model inspection before config, secret or process side effects', async () => {
+    const root = temporaryDirectory();
+    const workspace = path.join(root, 'workspace');
+    mkdirSync(workspace, { recursive: true });
+    const db = new Database(':memory:');
+    for (const migration of runtimeMigrations) for (const statement of migration.statements) db.exec(statement);
+    const secretReads = { count: 0 };
+    const runtime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'runtime'),
+      probeVersion: async () => 'v1.19.5',
+      secretReader: {
+        async read(_context, credentialId) {
+          secretReads.count += 1;
+          return { credentialId, version: 1, value: 'secret' };
+        }
+      },
+      authorizer: new LocalOwnerRuntimeAuthorizer()
+    });
+    try {
+      const installation = await runtime.installations.register({
+        executablePath: path.join(root, 'opencode'),
+        kind: 'opencode'
+      });
+      const request = {
+        runtimeId: installation.runtimeId,
+        scopeId: '22222222-2222-4222-8222-222222222222',
+        workspaceDirectory: workspace,
+        settings: {
+          roleRevision: 1,
+          scopeId: '22222222-2222-4222-8222-222222222222',
+          authSource: 'native_current' as const,
+          model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash' },
+          thinking: { variant: 'high' },
+          instructions: [],
+          skills: [],
+          mcp: []
+        }
+      };
+      await expect(runtime.nativeSessions.prepare(request)).rejects.toMatchObject({
+        reasonCode: 'opencode_version_unsupported'
+      });
+      await expect(
+        runtime.nativeSessions.inspectModels({
+          runtimeId: installation.runtimeId,
+          scopeId: request.scopeId,
+          workspaceDirectory: workspace,
+          providerId: 'opencode-go'
+        })
+      ).rejects.toMatchObject({
+        reasonCode: 'opencode_version_unsupported'
+      });
+      expect(secretReads.count).toBe(0);
+      expect(existsSync(path.join(root, 'runtime', installation.runtimeId))).toBe(false);
+    } finally {
+      await runtime.close();
+      db.close();
+    }
+  });
+});
+
 describe('native OpenCode account metadata', () => {
   it('uses the XDG data root OpenCode actually consumes, including HOME-only macOS', () => {
     expect(defaultNativeDataDirectory({ HOME: '/tmp/example-home' }, 'darwin', '/tmp/example-home')).toBe('/tmp/example-home/.local/share');
@@ -105,6 +167,31 @@ describe('native OpenCode account metadata', () => {
     expect(nativeDatabasePath('/tmp/example-xdg', { OPENCODE_DB: '/tmp/selected.db' })).toBeUndefined();
     expect(nativeDatabasePath('/tmp/example-xdg', { OPENCODE_DB: 'relative.db' })).toBeUndefined();
     expect(nativeDatabasePath('/tmp/example-xdg', { OPENCODE_DB: ':memory:' })).toBeUndefined();
+  });
+
+  it('returns login guidance without inventing auth for a supported missing store and no provider', async () => {
+    const root = temporaryDirectory();
+    const emptyData = path.join(root, 'empty-data');
+    mkdirSync(emptyData, { recursive: true });
+    const execFileImpl = vi.fn();
+    const service = new OpenCodeNativeStatusService({
+      store: store(root),
+      dataRoot: path.join(root, 'runtime'),
+      authorizer: authorizer(),
+      nativeDataDirectory: emptyData,
+      execFileImpl
+    });
+    const status = await service.inspect({
+      runtimeId: '11111111-1111-4111-8111-111111111111'
+    });
+    expect(status.nativeStore).toMatchObject({
+      status: 'missing',
+      reasonCode: 'native_store_missing'
+    });
+    expect(status.auth).toBeUndefined();
+    expect(status.models).toEqual([]);
+    expect(status.login?.display).toContain("'/opt/test bin/opencode' auth login");
+    expect(execFileImpl).not.toHaveBeenCalled();
   });
 
   it('marks an OpenCode version without the adapter protocol as unsupported without offering login', async () => {

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, RefreshCw, Terminal } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, RefreshCw, Terminal } from 'lucide-react';
 
 import type {
   CredentialSummary,
@@ -10,7 +10,6 @@ import type {
   RuntimeNativeStatus
 } from '../chat/types.js';
 import { ApiError, chatApi } from '../../shared/api/client.js';
-import { Dialog } from '../../shared/ui/Dialog.js';
 import { RuntimeInstallGuide } from '../runtimes/RuntimeInstallGuide.js';
 import { ErrorNotice, StatusBadge } from '../config/layout.js';
 
@@ -146,6 +145,7 @@ export function NewAgentDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [createdConfigId, setCreatedConfigId] = useState<string | null>(null);
+  const [createdConfigIntent, setCreatedConfigIntent] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginFallback, setLoginFallback] = useState<{
@@ -266,14 +266,14 @@ export function NewAgentDialog({
     try {
       const registered = await chatApi.registerRuntime(choice.path, choice.kind);
       if (choice.runtimeId !== undefined && registered.runtimeId !== choice.runtimeId) {
-        throw new Error('所选安装路径已解析为另一个 runtimeId；不会静默重绑。');
+        throw new Error('所选安装路径已解析为另一个安装记录；不会静默重绑。');
       }
       if (currentChoiceKey.current !== choice.key) return;
       onRuntimeRegistered(registered);
       if (choice.version !== undefined && choice.version !== registered.version) {
-        setNotice(`安装版本已从 ${choice.version} 重新核对为 ${registered.version}；保留原 runtimeId。`);
+        setNotice(`安装版本已从 ${choice.version} 重新核对为 ${registered.version}；保留原安装登记。`);
       } else if (choice.runtimeId === undefined) {
-        setNotice(`已登记 ${choice.kind}，后续只复用这个 runtimeId。`);
+        setNotice(`已登记 ${choice.kind}，后续只复用这个安装。`);
       }
       setRuntime(registered);
       await inspect(registered);
@@ -449,7 +449,22 @@ export function NewAgentDialog({
     setBusy(true);
     setError(null);
     setNotice(null);
-    let configReceipt = createdConfigId;
+    const submittedIntent = JSON.stringify({
+      runtimeId: choice.runtimeId ?? runtime?.runtimeId ?? '',
+      providerId,
+      modelId,
+      effort: efforts.length > 0 ? effort.trim() : '',
+      name: name.trim(),
+      description: description.trim(),
+      authSource: authMode,
+      credentialId:
+        authMode === 'workbench_credential' ? selectedCredential?.credentialId ?? '' : ''
+    });
+    const reusableConfigId =
+      createdConfigId !== null && createdConfigIntent === submittedIntent
+        ? createdConfigId
+        : null;
+    let configReceipt = reusableConfigId;
     try {
       const target = runtime;
       if (target === null) {
@@ -467,7 +482,7 @@ export function NewAgentDialog({
         throw new Error('账号/模型检查结果已过期；不会把旧观察写入当前安装。');
       }
       const model: ModelSelection = { providerId, modelId };
-      let configId = createdConfigId;
+      let configId = reusableConfigId;
       if (configId === null) {
         const config = await chatApi.createRuntimeConfig({
           name: name.trim(),
@@ -485,7 +500,8 @@ export function NewAgentDialog({
         configId = config.runtimeConfigId;
         configReceipt = config.runtimeConfigId;
         setCreatedConfigId(config.runtimeConfigId);
-        setNotice(`运行配置已创建：${config.runtimeConfigId}。后续保存失败会复用这个配置。`);
+        setCreatedConfigIntent(submittedIntent);
+        setNotice('运行配置已创建，后续保存失败会复用这个配置。');
       }
       const role = await chatApi.createRole({
         name: name.trim(),
@@ -527,17 +543,32 @@ export function NewAgentDialog({
       status.runtimeId === runtime.runtimeId &&
       status.auth?.providerId === providerId;
 
-  return (
-    <Dialog
-      title="新建智能体"
-      description={
-        step === 1
-          ? '第 1 步，共 2 步：选择本机安装。保存角色不会创建 Chat、Session 或模型请求。'
-          : '第 2 步，共 2 步：确认账号与模型，填写角色。'
-      }
-      onClose={onClose}
-      busy={busy}
-      footer={
+  const workspaceRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (step === 1) workspaceRef.current?.focus();
+  }, [step]);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !busy) onClose();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [busy, onClose]);
+
+  const backToSelection = () => {
+    inspectSequence.current += 1;
+    currentRuntimeId.current = null;
+    setRuntime(null);
+    setStatus(null);
+    setStatusLoading(false);
+    setStatusError(null);
+    setProviderId('');
+    setModelId('');
+    setEffort('');
+    setLoginFallback(null);
+  };
+
+  const footer = (
         <>
           <button type="button" className="quiet-button" onClick={onClose} disabled={busy}>
             取消
@@ -552,15 +583,17 @@ export function NewAgentDialog({
               继续
             </button>
           ) : (
-            <>
-              <button
+    <>
+      <button
                 type="button"
                 className="quiet-button"
-                onClick={() => {
+        onClick={() => {
                   inspectSequence.current += 1;
                   currentRuntimeId.current = null;
                   setRuntime(null);
                   setStatus(null);
+                  setStatusLoading(false);
+                  setStatusError(null);
                   setProviderId('');
                   setModelId('');
                   setEffort('');
@@ -570,7 +603,7 @@ export function NewAgentDialog({
               >
                 返回选择安装
               </button>
-              <button
+      <button
                 type="button"
                 className="primary-button"
                 onClick={() => void submit()}
@@ -578,15 +611,40 @@ export function NewAgentDialog({
               >
                 {busy ? '正在保存…' : '创建智能体'}
               </button>
-            </>
+    </>
           )}
         </>
-      }
+  );
+
+  return (
+    <section
+      className="config-page create-workspace"
+      aria-labelledby="create-agent-title"
+      ref={workspaceRef}
+      tabIndex={-1}
     >
-      <div className="config-form">
-        <p className="config-step-label" role="status">
+      <header className="create-workspace__header">
+        <button
+          type="button"
+          className="quiet-button create-workspace__back"
+          onClick={step === 1 ? onClose : backToSelection}
+          disabled={busy}
+          aria-label={step === 1 ? '取消新建智能体' : '返回上一步'}
+        >
+          <ArrowLeft size={16} aria-hidden="true" />
+        </button>
+        <div className="create-workspace__title">
+          <h1 id="create-agent-title">新建智能体</h1>
+        </div>
+        <p className="config-step-label create-workspace__step" role="status">
           {step === 1 ? '步骤 1 / 2 · 选择本机安装' : '步骤 2 / 2 · 账号、模型与角色内容'}
         </p>
+      </header>
+      <div className="create-workspace__body">
+        <div
+          className={`create-workspace__inner${step === 2 ? ' create-workspace__inner--config' : ''}`}
+        >
+      <div className="config-form">
         {error ? <ErrorNotice message={error} /> : null}
         {writeUncertain !== null ? (
           <div className="config-notice config-notice--attention" role="status">
@@ -632,6 +690,14 @@ export function NewAgentDialog({
               <p role="status">正在发现本机运行时…</p>
             ) : discoveryError ? (
               <ErrorNotice message={discoveryError} onRetry={onRefreshDiscovery} />
+            ) : discovery !== null && discovery.status !== 'complete' ? (
+              <div className="config-notice" role="status">
+                <AlertTriangle size={15} aria-hidden="true" />
+                <span>本机运行时发现未完成或部分失败；请重新发现后再判断是否安装。</span>
+                <button type="button" className="quiet-button" onClick={onRefreshDiscovery}>
+                  重新发现
+                </button>
+              </div>
             ) : availableChoices.length === 0 ? (
               <div className="config-notice" role="status">
                 <AlertTriangle size={15} aria-hidden="true" />
@@ -676,14 +742,16 @@ export function NewAgentDialog({
                     ))}
                   </select>
                 </label>
-                <button
-                  type="button"
-                  className="quiet-button"
-                  onClick={() => void chooseRuntime()}
-                  disabled={busy || choice === undefined || statusLoading}
-                >
-                  {runtime === null ? '使用此安装并检查' : '重新检查此安装'}
-                </button>
+                {runtime === null ? null : (
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    onClick={() => void chooseRuntime()}
+                    disabled={busy || choice === undefined || statusLoading}
+                  >
+                    重新检查此安装
+                  </button>
+                )}
               </>
             )}
           </div>
@@ -977,6 +1045,7 @@ export function NewAgentDialog({
                 onChange={(event) => {
                   setName(event.target.value);
                   setCreatedConfigId(null);
+                  setCreatedConfigIntent(null);
                 }}
                 autoFocus
               />
@@ -988,7 +1057,11 @@ export function NewAgentDialog({
                 disabled={busy || writeUncertain !== null}
                 rows={2}
                 maxLength={4000}
-                onChange={(event) => setDescription(event.target.value)}
+                onChange={(event) => {
+                  setDescription(event.target.value);
+                  setCreatedConfigId(null);
+                  setCreatedConfigIntent(null);
+                }}
               />
             </label>
             <label className="field">
@@ -1007,6 +1080,9 @@ export function NewAgentDialog({
         </section>
         ) : null}
       </div>
-    </Dialog>
+        </div>
+      </div>
+      <footer className="create-workspace__footer">{footer}</footer>
+    </section>
   );
 }

@@ -156,7 +156,11 @@ export function RuntimesPage({
         ) : null}
       </div>
 
-      {runtimes.length === 0 && !discoveryLoading && (discovery?.candidates.length ?? 0) === 0 ? (
+      {runtimes.length === 0 &&
+      !discoveryLoading &&
+      discoveryError === null &&
+      discovery?.status === 'complete' &&
+      discovery.candidates.length === 0 ? (
         <RuntimeInstallGuide />
       ) : null}
       <SettingsCard
