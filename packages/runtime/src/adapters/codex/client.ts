@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 
 import type { RuntimeChildProcess, RuntimeProcessSpawner } from '../../process.js';
 import { RuntimeModuleError } from '../../errors.js';
+import { withTrustedNodePath } from '../../host-node-path.js';
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_STARTUP_TIMEOUT_MS = 10_000;
@@ -82,6 +83,7 @@ export function codexEnvironment(options: CodexEnvironmentOptions): Record<strin
   for (const [key, value] of Object.entries(options.extra ?? {})) {
     if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) result[key] = value;
   }
+  result.PATH = withTrustedNodePath(result.PATH);
   return result;
 }
 

@@ -11,6 +11,7 @@ import type {
 } from './contracts.js';
 import { RuntimeModuleError } from './errors.js';
 import { RuntimeStore } from './store.js';
+import { trustedNodeProbeEnvironment } from './host-node-path.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -20,16 +21,17 @@ function capability(status: CapabilitySupport['status'], reasonCode: string): Ca
 
 export interface InstallationRegistryOptions {
   readonly store: RuntimeStore;
-  readonly probeVersion?: (executablePath: string) => Promise<string>;
+  readonly probeVersion?: (executablePath: string, kind?: string) => Promise<string>;
   readonly idFactory?: () => string;
   readonly now?: () => string;
 }
 
-async function runVersion(executablePath: string): Promise<string> {
+async function runVersion(executablePath: string, kind?: string): Promise<string> {
   try {
     const { stdout } = await execFileAsync(executablePath, ['--version'], {
       timeout: 10_000,
-      windowsHide: true
+      windowsHide: true,
+      ...(kind === 'codex' ? { env: trustedNodeProbeEnvironment() } : {})
     });
     const match = stdout.match(/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/);
     if (!match) throw new Error('version not reported');
@@ -69,7 +71,7 @@ function capabilitiesFor(kind: string): RuntimeInstallation['capabilities'] {
 
 export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry {
   readonly #store: RuntimeStore;
-  readonly #probeVersion: (executablePath: string) => Promise<string>;
+  readonly #probeVersion: (executablePath: string, kind?: string) => Promise<string>;
   readonly #idFactory: () => string;
   readonly #now: () => string;
 
@@ -113,7 +115,7 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
     // Never return a cached version as if it had just been probed.
     let version: string;
     try {
-      version = await this.#probeVersion(executablePath);
+      version = await this.#probeVersion(executablePath, kind);
     } catch (error) {
       if (error instanceof RuntimeModuleError) throw error;
       throw new RuntimeModuleError(
