@@ -37,6 +37,10 @@ interface InstallationChoice {
   readonly version?: string;
 }
 
+function choiceKeyFor(kind: string, executablePath: string): string {
+  return `path:${kind}:${executablePath}`;
+}
+
 function choices(
   runtimes: readonly RuntimeInstallation[],
   discovery: RuntimeDiscoveryResult | null
@@ -44,7 +48,7 @@ function choices(
   const result: InstallationChoice[] = [];
   const seen = new Set<string>();
   for (const runtime of runtimes) {
-    const key = runtime.runtimeId;
+    const key = choiceKeyFor(runtime.kind, runtime.executablePath);
     seen.add(key);
     result.push({
       key,
@@ -58,7 +62,7 @@ function choices(
   for (const candidate of discovery?.candidates ?? []) {
     if (candidate.adapter.status !== 'available') continue;
     if (candidate.linkedRuntimeId !== undefined) continue;
-    const key = `discovered:${candidate.executablePath}`;
+    const key = choiceKeyFor(candidate.kind, candidate.executablePath);
     if (seen.has(key)) continue;
     seen.add(key);
     result.push({
@@ -119,7 +123,9 @@ export function NewAgentDialog({
   onOpenRuntimeConfigs
 }: NewAgentDialogProps) {
   const availableChoices = useMemo(() => choices(runtimes, discovery), [discovery, runtimes]);
-  const [choiceKey, setChoiceKey] = useState(availableChoices[0]?.key ?? '');
+  const [choiceKey, setChoiceKey] = useState(() =>
+    availableChoices.length === 1 ? availableChoices[0]!.key : ''
+  );
   const [runtime, setRuntime] = useState<RuntimeInstallation | null>(null);
   const [status, setStatus] = useState<RuntimeNativeStatus | null>(null);
   const [statusLoading, setStatusLoading] = useState(false);
@@ -138,13 +144,17 @@ export function NewAgentDialog({
   const [error, setError] = useState<string | null>(null);
   const [createdConfigId, setCreatedConfigId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [loginBusy, setLoginBusy] = useState(false);
   const [writeUncertain, setWriteUncertain] = useState<'config' | 'role' | null>(null);
   const inspectSequence = useRef(0);
   const currentRuntimeId = useRef<string | null>(null);
   const currentChoiceKey = useRef<string>('');
+  const autoPreselectSuppressed = useRef(false);
+  const currentProviderId = useRef<string>('');
 
-  const choice = availableChoices.find((item) => item.key === choiceKey) ?? availableChoices[0];
+  const choice = availableChoices.find((item) => item.key === choiceKey);
   currentChoiceKey.current = choice?.key ?? '';
+  currentProviderId.current = providerId;
   const providers = useMemo(
     () => [...new Set((status?.models ?? []).map((model) => model.providerId))],
     [status]
@@ -244,12 +254,89 @@ export function NewAgentDialog({
   }, [authMode, nativeOnlyRuntime, runtime]);
 
   useEffect(() => {
-    if (availableChoices.length === 0) return;
-    if (!availableChoices.some((item) => item.key === choiceKey)) {
+    if (choiceKey !== '' && !availableChoices.some((item) => item.key === choiceKey)) {
+      autoPreselectSuppressed.current = true;
+      setChoiceKey('');
+      setRuntime(null);
+      setStatus(null);
+      setProviderId('');
+      setModelId('');
+      setEffort('');
+      setCreatedConfigId(null);
+      return;
+    }
+    if (
+      choiceKey === '' &&
+      !autoPreselectSuppressed.current &&
+      availableChoices.length === 1
+    ) {
       setChoiceKey(availableChoices[0]!.key);
     }
   }, [availableChoices, choiceKey]);
 
+
+  const openNativeLogin = async (target: RuntimeInstallation, selectedProvider: string) => {
+    if (loginBusy) return;
+    const capturedRuntimeId = target.runtimeId;
+    const capturedProviderId = selectedProvider;
+    setLoginBusy(true);
+    setNotice(null);
+    try {
+      const result = await chatApi.openRuntimeLogin(target.runtimeId, selectedProvider);
+      if (
+        currentRuntimeId.current !== capturedRuntimeId ||
+        currentProviderId.current !== capturedProviderId
+      ) {
+        return;
+      }
+      if (result.status === 'opened') {
+        setNotice('已在前台终端打开官方登录；请在该终端完成登录后点击“重新检查”，工作台不会自动把打开动作当成已登录。');
+      } else if (result.status === 'busy') {
+        setNotice('当前选择已有一个登录动作在运行；请先完成或关闭该终端，再重新检查。');
+      } else if (result.status === 'unavailable') {
+        setNotice('当前宿主无法打开交互式终端；请复制上方命令在终端运行，然后重新检查。');
+      } else if (result.status === 'not_needed') {
+        setNotice('当前状态已不需要重新登录；请重新检查。');
+      } else {
+        setNotice('该安装/Provider 没有可用的官方登录动作；请使用上方命令或检查原生配置。');
+      }
+    } catch (loginError) {
+      if (currentRuntimeId.current !== capturedRuntimeId) return;
+      setNotice(loginError instanceof Error ? loginError.message : String(loginError));
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
+  const copyLoginCommand = async (command: string) => {
+    try {
+      await navigator.clipboard.writeText(command);
+      setNotice('登录命令已复制；请在终端运行后重新检查。');
+    } catch {
+      setNotice('复制失败；请手动选择上方命令。');
+    }
+  };
+
+  const loginHandoffButton = (selectedProvider: string, allowLaunch: boolean) =>
+    allowLaunch && status?.loginAction?.available ? (
+      <button
+        type="button"
+        className="quiet-button"
+        disabled={loginBusy || runtime === null}
+        onClick={() => runtime !== null && void openNativeLogin(runtime, selectedProvider)}
+      >
+        {loginBusy ? '正在打开…' : status.loginAction.label ?? '打开官方登录'}
+      </button>
+    ) : (
+      <button
+        type="button"
+        className="quiet-button"
+        disabled={loginBusy || !status?.login}
+        onClick={() => status?.login && void copyLoginCommand(status.login.display)}
+      >
+        复制登录命令
+      </button>
+    );
 
   const submit = async () => {
     if (busy || writeUncertain !== null) return;
@@ -440,21 +527,26 @@ export function NewAgentDialog({
                   <span>选择 Runtime 安装</span>
                   <select
                     aria-label="本机 Runtime 安装"
-                    value={choice?.key ?? ''}
+                    value={choiceKey}
                     disabled={busy || statusLoading}
                     onChange={(event) => {
                       inspectSequence.current += 1;
                       currentRuntimeId.current = null;
+                      autoPreselectSuppressed.current = event.target.value === '';
                       setChoiceKey(event.target.value);
                       setRuntime(null);
                       setStatus(null);
                       setStatusLoading(false);
+                      setStatusError(null);
                       setProviderId('');
                       setModelId('');
                       setEffort('');
                       setCreatedConfigId(null);
                     }}
                   >
+                    {availableChoices.length !== 1 || choice === undefined ? (
+                      <option value="">选择本机安装</option>
+                    ) : null}
                     {availableChoices.map((item) => (
                       <option key={item.key} value={item.key}>{item.label}</option>
                     ))}
@@ -504,6 +596,7 @@ export function NewAgentDialog({
                         <>
                           <code>{login.display}</code>
                           {login.hint ? <span>{login.hint}</span> : null}
+                          {loginHandoffButton(providerId, true)}
                         </>
                       ) : null}
                       <button
@@ -630,6 +723,7 @@ export function NewAgentDialog({
                             <span>需要在终端完成官方登录，工作台不会代替你登录或收集密码。</span>
                             {login ? <code>{login.display}</code> : null}
                             {login?.hint ? <span>{login.hint}</span> : null}
+                            {login ? loginHandoffButton(providerId, true) : null}
                           </>
                         )}
                         <button
@@ -649,6 +743,7 @@ export function NewAgentDialog({
                         <span>本机登录需要重新认证；完成官方登录后再检查。</span>
                         {login ? <code>{login.display}</code> : null}
                         {login?.hint ? <span>{login.hint}</span> : null}
+                        {login ? loginHandoffButton(providerId, true) : null}
                         <button
                           type="button"
                           className="quiet-button"
@@ -668,6 +763,7 @@ export function NewAgentDialog({
                             {login.hint ? ` ${login.hint}` : ''}
                           </span>
                         ) : null}
+                        {login ? loginHandoffButton(providerId, false) : null}
                         <button
                           type="button"
                           className="quiet-button"

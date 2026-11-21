@@ -1,7 +1,8 @@
 import type {
   RuntimeAuthorizer,
   RuntimeNativeStatus,
-  RuntimeNativeStatusService
+  RuntimeNativeStatusService,
+  RuntimeNativeLoginPlan
 } from './contracts.js';
 import { RuntimeModuleError } from './errors.js';
 import type { RuntimeStore } from './store.js';
@@ -30,6 +31,22 @@ export class RuntimeNativeStatusRouter implements RuntimeNativeStatusService {
     this.#codex = options.codex;
     this.#claude = options.claude;
     this.#pi = options.pi;
+  }
+
+  async planLogin(request: { readonly runtimeId: string; readonly providerId?: string }): Promise<RuntimeNativeLoginPlan> {
+    const installation = this.#store.getInstallation(request.runtimeId);
+    if (!installation) {
+      return this.#opencode.planLogin!(request);
+    }
+    if (installation.kind === 'codex') return this.#codex.planLogin!(request);
+    if (installation.kind === 'claude') return this.#claude.planLogin!(request);
+    if (installation.kind === 'pi') return this.#pi.planLogin!(request);
+    if (installation.kind === 'opencode') return this.#opencode.planLogin!(request);
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      `Runtime kind '${installation.kind}' does not expose native login guidance in this build.`,
+      'unsupported_runtime_kind'
+    );
   }
 
   async inspect(request: { readonly runtimeId: string; readonly providerId?: string }): Promise<RuntimeNativeStatus> {

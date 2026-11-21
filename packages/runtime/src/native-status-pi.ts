@@ -6,7 +6,8 @@ import type {
   RuntimeAuthorizer,
   RuntimeNativeModel,
   RuntimeNativeStatus,
-  RuntimeNativeStatusService
+  RuntimeNativeStatusService,
+  RuntimeNativeLoginPlan
 } from './contracts.js';
 import { RuntimeModuleError } from './errors.js';
 import type { RuntimeStore } from './store.js';
@@ -60,6 +61,46 @@ export class PiNativeStatusService implements RuntimeNativeStatusService {
     this.#now = options.now ?? (() => new Date().toISOString());
   }
 
+  async planLogin(request: { readonly runtimeId: string; readonly providerId?: string }): Promise<RuntimeNativeLoginPlan> {
+    if (!UUID_PATTERN.test(request.runtimeId)) {
+      throw new RuntimeModuleError('runtime_unavailable', "'runtimeId' must be a UUID.", 'invalid_runtime_id');
+    }
+    const installation = this.#options.store.getInstallation(request.runtimeId);
+    if (!installation || installation.kind !== 'pi') {
+      throw new RuntimeModuleError('runtime_not_found', 'The selected Pi installation is not registered.', 'runtime_not_registered');
+    }
+    this.#options.authorizer.authorize('native.status', {
+      actor: 'local-owner',
+      scopeId: request.runtimeId,
+      runtimeId: request.runtimeId,
+      ...(request.providerId === undefined ? {} : { providerId: request.providerId })
+    });
+    const home = this.#options.homeDirectory ?? this.#options.piEnvironment?.HOME ?? process.env.HOME ?? os.homedir();
+    const configured = this.#options.piAgentDirectory ?? process.env.PI_CODING_AGENT_DIR;
+    const agentDir = configured === undefined || configured.trim() === ''
+      ? path.join(home, '.pi', 'agent')
+      : resolvePiAgentDirectory(configured, home);
+    const providerId = request.providerId?.trim() || undefined;
+    const guidance = piLoginGuidance(installation.executablePath, providerId, agentDir);
+    return {
+      runtimeId: installation.runtimeId,
+      ...(providerId === undefined ? {} : { providerId }),
+      executablePath: guidance.executablePath,
+      argv: guidance.argv,
+      env: piEnvironment({
+        agentDir,
+        ...(providerId === undefined ? {} : { providerId }),
+        home,
+        ...(this.#options.pathEnvironment === undefined ? {} : { pathEnv: this.#options.pathEnvironment }),
+        ...(this.#options.tmpDirectory === undefined ? {} : { tmpDir: this.#options.tmpDirectory }),
+        ...(this.#options.piEnvironment === undefined ? {} : { extra: this.#options.piEnvironment })
+      }),
+      cwd: home,
+      display: guidance.display,
+      ...(guidance.hint === undefined ? {} : { hint: guidance.hint })
+    };
+  }
+
   async inspect(request: { readonly runtimeId: string; readonly providerId?: string }): Promise<RuntimeNativeStatus> {
     if (!UUID_PATTERN.test(request.runtimeId)) {
       throw new RuntimeModuleError(
@@ -95,7 +136,7 @@ export class PiNativeStatusService implements RuntimeNativeStatusService {
     const agentDir = configuredAgentDir === undefined || configuredAgentDir.trim() === ''
       ? path.join(home, '.pi', 'agent')
       : resolvePiAgentDirectory(configuredAgentDir, home);
-    const genericLogin = piLoginGuidance(installation.executablePath);
+    const genericLogin = piLoginGuidance(installation.executablePath, undefined, agentDir);
     let storeState: RuntimeNativeStatus['nativeStore'] = { status: 'ready' };
     try {
       const info = await fs.stat(agentDir);
@@ -252,7 +293,7 @@ export class PiNativeStatusService implements RuntimeNativeStatusService {
       models,
       auth,
       ...(account.status === 'absent' || account.status === 'invalid'
-        ? { login: piLoginGuidance(installation.executablePath, requestedProvider) }
+        ? { login: piLoginGuidance(installation.executablePath, requestedProvider, agentDir) }
         : {})
     };
   }

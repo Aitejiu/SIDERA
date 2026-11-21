@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import type { FastifyServerOptions } from 'fastify';
 
 import { createWorkbenchApp, SERVICE_NAME, SERVICE_VERSION, type WorkbenchApp } from './app.js';
+import { ForegroundTerminalLoginHost, type LoginHostLauncher } from './login-host.js';
 import { resolveServerConfig } from './config.js';
 
 export interface LaunchWorkbenchOptions {
@@ -12,6 +13,7 @@ export interface LaunchWorkbenchOptions {
   readonly port: number;
   readonly webDistDir?: string;
   readonly logger?: FastifyServerOptions['logger'];
+  readonly loginHost?: LoginHostLauncher;
 }
 
 /**
@@ -22,6 +24,7 @@ export async function launchWorkbench(options: LaunchWorkbenchOptions): Promise<
   const workbench = await createWorkbenchApp({
     dataDir: options.dataDir,
     ...(options.webDistDir === undefined ? {} : { webDistDir: options.webDistDir }),
+    ...(options.loginHost === undefined ? {} : { runtimeLoginHost: options.loginHost }),
     logger: options.logger ?? false
   });
 
@@ -42,11 +45,13 @@ export async function launchWorkbench(options: LaunchWorkbenchOptions): Promise<
 
 async function runCli(): Promise<void> {
   const config = resolveServerConfig();
+  const loginHost = new ForegroundTerminalLoginHost();
   const workbench = await launchWorkbench({
     dataDir: config.dataDir,
     host: config.host,
     port: config.port,
     webDistDir: config.webDistDir,
+    loginHost,
     logger: { level: process.env.WORKBENCH_LOG_LEVEL ?? 'info' }
   });
 
@@ -67,8 +72,14 @@ async function runCli(): Promise<void> {
     process.exit(process.exitCode ?? 0);
   };
 
-  process.once('SIGINT', () => void shutdown('SIGINT'));
-  process.once('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('SIGINT', () => {
+    if (loginHost.takeSigintWhileActive()) {
+      workbench.app.log.info('native login cancelled from foreground terminal; host continues');
+      return;
+    }
+    void shutdown('SIGINT');
+  });
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
 
   workbench.app.log.info(
     {

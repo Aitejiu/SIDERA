@@ -7,6 +7,7 @@ import {
   type RuntimeModule
 } from '@workbench/runtime';
 import { registerRuntimeRoutes, runtimeErrorStatus } from '../src/routes/runtimes.js';
+import { ForegroundTerminalLoginHost } from '../src/login-host.js';
 
 const apps: ReturnType<typeof Fastify>[] = [];
 
@@ -27,7 +28,7 @@ function appWithInspection(inspect: RuntimeModule['models']['inspect']) {
     reply.code(500);
     return { error: 'internal_error', message: 'failed' };
   });
-  registerRuntimeRoutes(app, runtime);
+  registerRuntimeRoutes(app, runtime, new ForegroundTerminalLoginHost({ interactive: false }));
   apps.push(app);
   return app;
 }

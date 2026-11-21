@@ -1,5 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 
+import type { LoginHostLauncher } from '../login-host.js';
+
 import {
   RuntimeModuleError,
   type RuntimeModule,
@@ -25,7 +27,11 @@ function assertKeys(body: Record<string, unknown>): void {
   }
 }
 
-export function registerRuntimeRoutes(app: FastifyInstance, runtime: RuntimeModule): void {
+export function registerRuntimeRoutes(
+  app: FastifyInstance,
+  runtime: RuntimeModule,
+  loginHost: LoginHostLauncher
+): void {
   app.get('/api/runtimes', async () => ({
     data: await runtime.installations.list()
   }));
@@ -63,13 +69,145 @@ export function registerRuntimeRoutes(app: FastifyInstance, runtime: RuntimeModu
     if (rawProvider !== undefined && typeof rawProvider !== 'string') {
       throw new RuntimeModuleError('runtime_unavailable', "'providerId' must be a string.", 'invalid_request');
     }
+    const status = await runtime.nativeStatus.inspect({
+      runtimeId,
+      ...(typeof rawProvider === 'string' && rawProvider.trim() !== ''
+        ? { providerId: rawProvider.trim() }
+        : {})
+    });
+    const providerId = typeof rawProvider === 'string' && rawProvider.trim() !== ''
+      ? rawProvider.trim()
+      : undefined;
+    let planAvailable = false;
+    let planReason: string | undefined;
+    if (
+      status.login !== undefined &&
+      (status.auth?.status === 'absent' || status.auth?.status === 'invalid')
+    ) {
+      if (runtime.nativeStatus.planLogin === undefined) {
+        planReason = 'native_login_plan_unavailable';
+      } else {
+        try {
+          await runtime.nativeStatus.planLogin({ runtimeId, ...(providerId === undefined ? {} : { providerId }) });
+          planAvailable = true;
+        } catch {
+          planReason = 'native_login_plan_unavailable';
+        }
+      }
+    }
     return {
-      data: await runtime.nativeStatus.inspect({
+      data: {
+        ...status,
+        ...(status.login === undefined
+          ? {}
+          : {
+              loginAction: {
+                available: loginHost.available && planAvailable,
+                label: loginHost.label,
+                ...(planReason === undefined
+                  ? loginHost.available
+                    ? {}
+                    : { reasonCode: 'interactive_host_unavailable' }
+                  : { reasonCode: planReason })
+              }
+            })
+      }
+    };
+  });
+
+  app.post('/api/runtimes/:runtimeId/login', async (request) => {
+    const runtimeId = (request.params as { runtimeId?: string }).runtimeId;
+    if (typeof runtimeId !== 'string' || runtimeId === '') {
+      throw new RuntimeModuleError('runtime_unavailable', 'A runtime id is required.', 'invalid_request');
+    }
+    const body = bodyObject(request.body ?? {});
+    for (const key of Object.keys(body)) {
+      if (key !== 'providerId') {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          `Request contains unknown field '${key}'.`,
+          'invalid_request'
+        );
+      }
+    }
+    if (body.providerId !== undefined && typeof body.providerId !== 'string') {
+      throw new RuntimeModuleError('runtime_unavailable', "'providerId' must be a string.", 'invalid_request');
+    }
+    const providerId = typeof body.providerId === 'string' && body.providerId.trim() !== ''
+      ? body.providerId.trim()
+      : undefined;
+    const status = await runtime.nativeStatus.inspect({
+      runtimeId,
+      ...(providerId === undefined ? {} : { providerId })
+    });
+    if (status.auth?.status !== 'absent' && status.auth?.status !== 'invalid') {
+      return {
+        data: {
+          status: 'not_needed',
+          runtimeId,
+          ...(providerId === undefined ? {} : { providerId }),
+          reasonCode: 'native_account_not_absent'
+        }
+      };
+    }
+    if (!loginHost.available) {
+      return {
+        data: {
+          status: 'unavailable',
+          runtimeId,
+          ...(providerId === undefined ? {} : { providerId }),
+          reasonCode: 'interactive_host_unavailable',
+          ...(status.login === undefined
+            ? {}
+            : {
+                display: status.login.display,
+                ...(status.login.hint === undefined ? {} : { hint: status.login.hint })
+              })
+        }
+      };
+    }
+    if (status.login === undefined || runtime.nativeStatus.planLogin === undefined) {
+      return {
+        data: {
+          status: 'unsupported',
+          runtimeId,
+          ...(providerId === undefined ? {} : { providerId }),
+          reasonCode: 'native_login_unsupported'
+        }
+      };
+    }
+    let plan;
+    try {
+      plan = await runtime.nativeStatus.planLogin({
         runtimeId,
-        ...(typeof rawProvider === 'string' && rawProvider.trim() !== ''
-          ? { providerId: rawProvider.trim() }
-          : {})
-      })
+        ...(providerId === undefined ? {} : { providerId })
+      });
+    } catch {
+      return {
+        data: {
+          status: 'unsupported',
+          runtimeId,
+          ...(providerId === undefined ? {} : { providerId }),
+          reasonCode: 'native_login_plan_unavailable'
+        }
+      };
+    }
+    if (plan.runtimeId !== runtimeId || plan.executablePath !== status.executablePath) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native login plan does not match the selected installation.',
+        'native_login_plan_mismatch'
+      );
+    }
+    const opened = await loginHost.open(plan);
+    return {
+      data: {
+        ...opened,
+        runtimeId,
+        ...(providerId === undefined ? {} : { providerId }),
+        display: plan.display,
+        ...(plan.hint === undefined ? {} : { hint: plan.hint })
+      }
     };
   });
 

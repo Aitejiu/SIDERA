@@ -5,7 +5,8 @@ import type {
   RuntimeAuthorizer,
   RuntimeNativeModel,
   RuntimeNativeStatus,
-  RuntimeNativeStatusService
+  RuntimeNativeStatusService,
+  RuntimeNativeLoginPlan
 } from './contracts.js';
 import { RuntimeModuleError } from './errors.js';
 import type { RuntimeStore } from './store.js';
@@ -59,6 +60,33 @@ export class CodexNativeStatusService implements RuntimeNativeStatusService {
     this.#now = options.now ?? (() => new Date().toISOString());
   }
 
+  async planLogin(request: { readonly runtimeId: string; readonly providerId?: string }): Promise<RuntimeNativeLoginPlan> {
+    if (!UUID_PATTERN.test(request.runtimeId)) {
+      throw new RuntimeModuleError('runtime_unavailable', "'runtimeId' must be a UUID.", 'invalid_runtime_id');
+    }
+    const installation = this.#options.store.getInstallation(request.runtimeId);
+    if (!installation || installation.kind !== 'codex') {
+      throw new RuntimeModuleError('runtime_not_found', 'The selected Codex installation is not registered.', 'runtime_not_registered');
+    }
+    this.#options.authorizer.authorize('native.status', {
+      actor: 'local-owner',
+      scopeId: request.runtimeId,
+      runtimeId: request.runtimeId,
+      ...(request.providerId === undefined ? {} : { providerId: request.providerId })
+    });
+    const codexHome = this.#options.codexHomeDirectory ?? defaultCodexHome();
+    const guidance = defaultLoginGuidance(installation.executablePath, codexHome);
+    return {
+      runtimeId: installation.runtimeId,
+      ...(request.providerId?.trim() ? { providerId: request.providerId.trim() } : {}),
+      executablePath: guidance.executablePath,
+      argv: guidance.argv,
+      env: codexEnvironment(envOptions(this.#options, codexHome)),
+      cwd: path.dirname(codexHome),
+      display: guidance.display
+    };
+  }
+
   async inspect(request: { readonly runtimeId: string; readonly providerId?: string }): Promise<RuntimeNativeStatus> {
     if (!UUID_PATTERN.test(request.runtimeId)) {
       throw new RuntimeModuleError(
@@ -98,7 +126,7 @@ export class CodexNativeStatusService implements RuntimeNativeStatusService {
         'codex_home_invalid'
       );
     }
-    const login = defaultLoginGuidance(installation.executablePath);
+    const login = defaultLoginGuidance(installation.executablePath, codexHome);
     let storeState: RuntimeNativeStatus['nativeStore'] = { status: 'ready' };
     try {
       const info = await fs.stat(codexHome);

@@ -23,6 +23,7 @@ import type {
   RuntimeDiscoveryResult,
   RuntimeInstallation,
   RuntimeModelInspection,
+  RuntimeLoginActionResult,
   RuntimeNativeStatus,
   SkillPackageInput,
   SkillPackageRead,
@@ -316,6 +317,14 @@ export const chatApi = {
           ? ''
           : `?providerId=${encodeURIComponent(providerId.trim())}`
       }`
+    ),
+  openRuntimeLogin: (runtimeId: string, providerId?: string) =>
+    request<RuntimeLoginActionResult>(
+      `/api/runtimes/${encodeURIComponent(runtimeId)}/login`,
+      { method: 'POST' },
+      providerId === undefined || providerId.trim() === ''
+        ? {}
+        : { providerId: providerId.trim() }
     ),
   inspectModel: (runtimeId: string, input: ModelInspectionRequest) =>
     request<RuntimeModelInspection>(

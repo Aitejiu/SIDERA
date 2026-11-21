@@ -306,6 +306,12 @@ export interface RuntimeNativeStatus {
   readonly models: readonly RuntimeNativeModel[];
   readonly auth?: RuntimeNativeAuthState;
   readonly login?: RuntimeLoginGuidance;
+  /** Host-level availability; set by the product route, not by an adapter. */
+  readonly loginAction?: {
+    readonly available: boolean;
+    readonly label?: string;
+    readonly reasonCode?: string;
+  };
 }
 
 export interface RuntimeNativeStatusRequest {
@@ -315,6 +321,24 @@ export interface RuntimeNativeStatusRequest {
 
 export interface RuntimeNativeStatusService {
   inspect(request: RuntimeNativeStatusRequest): Promise<RuntimeNativeStatus>;
+  /**
+   * Internal host plan for the official interactive login. The plan is never
+   * returned by the public status DTO; a host may spawn it only after an
+   * explicit user action for this exact installation/provider.
+   */
+  planLogin?(request: RuntimeNativeStatusRequest): Promise<RuntimeNativeLoginPlan>;
+}
+
+export interface RuntimeNativeLoginPlan {
+  readonly runtimeId: Uuid;
+  readonly providerId?: string;
+  readonly executablePath: string;
+  readonly argv: readonly string[];
+  readonly env: Readonly<Record<string, string>>;
+  readonly cwd: string;
+  /** Shell-quoted command for a different terminal; never executed as text. */
+  readonly display: string;
+  readonly hint?: string;
 }
 
 export interface RuntimeModelInspectionRequest {

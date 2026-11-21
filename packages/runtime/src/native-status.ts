@@ -10,6 +10,7 @@ import type {
   RuntimeNativeModel,
   RuntimeNativeStatus,
   RuntimeNativeStatusService,
+  RuntimeNativeLoginPlan,
   RuntimeLoginGuidance
 } from './contracts.js';
 import { RuntimeModuleError } from './errors.js';
@@ -75,11 +76,11 @@ function quoteShellArg(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-function loginGuidance(executablePath: string): RuntimeLoginGuidance {
+function loginGuidance(executablePath: string, dataDir?: string): RuntimeLoginGuidance {
   return {
     executablePath,
     argv: ['auth', 'login'],
-    display: `${quoteShellArg(executablePath)} auth login`
+    display: `${dataDir === undefined ? '' : `XDG_DATA_HOME=${quoteShellArg(dataDir)} `}${quoteShellArg(executablePath)} auth login`
   };
 }
 
@@ -174,6 +175,42 @@ export class OpenCodeNativeStatusService implements RuntimeNativeStatusService {
     this.#providerDefinitions = options.providerDefinitions;
     this.#now = options.now ?? (() => new Date().toISOString());
     this.#execFile = options.execFileImpl ?? execFileAsync;
+  }
+
+  async planLogin(request: { readonly runtimeId: string; readonly providerId?: string }): Promise<RuntimeNativeLoginPlan> {
+    if (!UUID_PATTERN.test(request.runtimeId)) {
+      throw new RuntimeModuleError('runtime_unavailable', "'runtimeId' must be a UUID.", 'invalid_runtime_id');
+    }
+    const installation = this.#store.getInstallation(request.runtimeId);
+    if (!installation || installation.kind !== 'opencode') {
+      throw new RuntimeModuleError('runtime_not_found', 'The selected OpenCode installation is not registered.', 'runtime_not_registered');
+    }
+    this.#authorizer.authorize('native.status', {
+      actor: 'local-owner',
+      scopeId: request.runtimeId,
+      runtimeId: request.runtimeId,
+      ...(request.providerId === undefined ? {} : { providerId: request.providerId })
+    });
+    if (nativeDatabasePath(this.#nativeDataDirectory) === undefined) {
+      throw new RuntimeModuleError('runtime_unavailable', 'OPENCODE_DB overrides cannot be used for login.', 'native_db_override_unsupported');
+    }
+    const guidance = loginGuidance(installation.executablePath, this.#nativeDataDirectory);
+    return {
+      runtimeId: installation.runtimeId,
+      ...(request.providerId?.trim() ? { providerId: request.providerId.trim() } : {}),
+      executablePath: guidance.executablePath,
+      argv: guidance.argv,
+      env: {
+        PATH: process.env.PATH ?? '/usr/bin:/bin',
+        ...(process.env.HOME === undefined ? {} : { HOME: process.env.HOME }),
+        XDG_DATA_HOME: this.#nativeDataDirectory,
+        TMPDIR: process.env.TMPDIR ?? os.tmpdir(),
+        LANG: 'C',
+        LC_ALL: 'C'
+      },
+      cwd: path.dirname(this.#nativeDataDirectory),
+      display: guidance.display
+    };
   }
 
   async inspect(request: { readonly runtimeId: string; readonly providerId?: string }): Promise<RuntimeNativeStatus> {
@@ -298,7 +335,7 @@ export class OpenCodeNativeStatusService implements RuntimeNativeStatusService {
                 }
               }),
           ...(storeStatus === 'missing'
-            ? { login: loginGuidance(installation.executablePath) }
+            ? { login: loginGuidance(installation.executablePath, this.#nativeDataDirectory) }
             : {})
         };
       }
@@ -336,7 +373,7 @@ export class OpenCodeNativeStatusService implements RuntimeNativeStatusService {
           auth = { providerId, status: 'unknown', reasonCode: 'auth_query_failed' };
         }
         if (auth.status === 'absent' || auth.status === 'invalid') {
-          login = loginGuidance(installation.executablePath);
+          login = loginGuidance(installation.executablePath, this.#nativeDataDirectory);
         }
       }
       return {

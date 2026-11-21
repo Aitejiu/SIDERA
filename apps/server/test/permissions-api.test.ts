@@ -12,6 +12,7 @@ import {
 } from '@workbench/runtime';
 
 import { registerRuntimeRoutes, runtimeErrorStatus } from '../src/routes/runtimes.js';
+import { ForegroundTerminalLoginHost } from '../src/login-host.js';
 
 const runtimeId = '11111111-1111-4111-8111-111111111111';
 const sessionId = 'ses_permissions_api';
@@ -73,7 +74,7 @@ async function app(module: RuntimeModule) {
     reply.code(500);
     return { error: 'internal_error' };
   });
-  registerRuntimeRoutes(instance, module);
+  registerRuntimeRoutes(instance, module, new ForegroundTerminalLoginHost({ interactive: false }));
   await instance.ready();
   return instance;
 }

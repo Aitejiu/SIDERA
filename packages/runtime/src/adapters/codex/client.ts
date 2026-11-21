@@ -661,7 +661,7 @@ export async function inspectCodexNative(options: CodexAppServerOptions): Promis
   return { account, catalog: fallback };
 }
 
-export function defaultLoginGuidance(executablePath: string): {
+export function defaultLoginGuidance(executablePath: string, codexHome?: string): {
   readonly executablePath: string;
   readonly argv: readonly string[];
   readonly display: string;
@@ -670,6 +670,6 @@ export function defaultLoginGuidance(executablePath: string): {
   return {
     executablePath,
     argv: ['login'],
-    display: `${quote(executablePath)} login`
+    display: `${codexHome === undefined ? '' : `CODEX_HOME=${quote(codexHome)} `}${quote(executablePath)} login`
   };
 }

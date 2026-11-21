@@ -29,6 +29,7 @@ import { createWorkbenchModules, type WorkbenchModules } from './composition.js'
 import { isLoopbackHost, isLoopbackPeer } from './config.js';
 import { catalogErrorStatus, registerCatalogRoutes, sendCatalogError } from './routes/catalog.js';
 import { registerRuntimeRoutes, runtimeErrorStatus } from './routes/runtimes.js';
+import { UnavailableLoginHost, type LoginHostLauncher } from './login-host.js';
 import { registerExecutionRoutes } from './routes/executions.js';
 import { registerChatRoutes, sendChatError } from './routes/chats.js';
 import { registerMemoryConnectionRoutes } from './routes/memory-connections.js';
@@ -55,6 +56,7 @@ export interface CreateWorkbenchAppOptions {
   readonly runtimeClaudeEnvironment?: Readonly<Record<string, string>>;
   readonly runtimePiAgentDirectory?: string;
   readonly runtimePiEnvironment?: Readonly<Record<string, string>>;
+  readonly runtimeLoginHost?: LoginHostLauncher;
   readonly catalogService?: CatalogService;
   readonly catalogSecretStore?: SecretStore;
   readonly catalogAuthorizer?: SecretAuthorizer;
@@ -153,9 +155,18 @@ async function closeResources(
   app: FastifyInstance | undefined,
   modules: WorkbenchModules | undefined,
   database: DatabaseHandle | undefined,
-  lock: ServiceLock
+  lock: ServiceLock,
+  loginHost: LoginHostLauncher | undefined = undefined
 ): Promise<void> {
   let primaryError: unknown;
+
+  if (loginHost) {
+    try {
+      await loginHost.close();
+    } catch (error) {
+      primaryError = error;
+    }
+  }
 
   // Stop chat dispatch and cancel its SSE observers; this lets app.close drain
   // the HTTP handlers that would otherwise wait on an open event stream.
@@ -230,6 +241,7 @@ export async function createWorkbenchApp(
   let app: FastifyInstance | undefined;
   // Once the lock is held, this app owns the injected or composed modules too.
   let modules: WorkbenchModules | undefined = options.modules;
+  const loginHost = options.runtimeLoginHost ?? new UnavailableLoginHost();
 
   try {
     const migrations = options.modules
@@ -312,7 +324,11 @@ export async function createWorkbenchApp(
     app = Fastify({ logger: options.logger ?? false });
     registerLocalWriteGuard(app);
     registerCatalogRoutes(app, openedModules.catalog);
-    registerRuntimeRoutes(app, openedModules.runtime);
+    registerRuntimeRoutes(
+      app,
+      openedModules.runtime,
+      loginHost
+    );
     registerExecutionRoutes(app, openedModules.runtime);
     registerChatRoutes(app, openedModules.chat);
     registerMemoryConnectionRoutes(app, openedModules.memoryConnections);
@@ -418,14 +434,14 @@ export async function createWorkbenchApp(
       database: openedDatabase,
       startedAt,
       close(): Promise<void> {
-        closePromise ??= closeResources(app, openedModules, openedDatabase, lock);
+        closePromise ??= closeResources(app, openedModules, openedDatabase, lock, loginHost);
         return closePromise;
       }
     };
     return handle;
   } catch (error) {
     try {
-      await closeResources(app, modules, database, lock);
+      await closeResources(app, modules, database, lock, loginHost);
     } catch (cleanupError) {
       if (typeof error === 'object' && error !== null) {
         (error as { cleanupError?: unknown }).cleanupError = cleanupError;

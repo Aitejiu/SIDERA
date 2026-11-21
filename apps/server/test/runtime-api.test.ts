@@ -90,6 +90,188 @@ describe('W04A runtime installation API', () => {
     expect(JSON.stringify(response.json())).not.toContain('secret');
   });
 
+  it('offers an explicit host login action only for an absent/invalid supported account', async () => {
+    const base = createWorkbenchModules();
+    const runtimeId = '11111111-1111-4111-8111-111111111111';
+    const login = {
+      executablePath: '/opt/codex',
+      argv: ['login'],
+      display: "'/opt/codex' login"
+    };
+    const plan = {
+      runtimeId,
+      providerId: 'openai',
+      executablePath: '/opt/codex',
+      argv: ['login'],
+      env: { CODEX_HOME: '/tmp/codex home' },
+      cwd: '/tmp',
+      display: "'/opt/codex' login"
+    };
+    const inspect = vi.fn(async ({ runtimeId: id, providerId }) => ({
+      runtimeId: id,
+      executablePath: '/opt/codex',
+      executableVersion: 'v0.170.0',
+      checkedAt: '2026-11-21T00:00:00.000Z',
+      models: [{ providerId: 'openai', modelId: 'gpt-6.2-sol' }],
+      auth: { providerId: providerId ?? 'openai', status: 'absent' as const, reasonCode: 'no_native_account' },
+      login
+    }));
+    const planLogin = vi.fn(async () => plan);
+    const open = vi.fn(async () => ({ status: 'opened' as const }));
+    const launcher = {
+      available: true,
+      label: '打开官方登录（前台终端）',
+      active: false,
+      open,
+      takeSigintWhileActive: () => false,
+      cancelActive: () => false,
+      close: async () => undefined
+    };
+    const modules = {
+      ...base,
+      runtime: { ...base.runtime, nativeStatus: { inspect, planLogin } }
+    };
+    const workbench = await createWorkbenchApp({
+      dataDir: temporaryDirectory(),
+      modules,
+      runtimeLoginHost: launcher
+    });
+    openApps.push(workbench);
+    const statusResponse = await inject(
+      workbench,
+      'GET',
+      `/api/runtimes/${runtimeId}/auth-status?providerId=openai`
+    );
+    expect(statusResponse.json().data.loginAction).toEqual({
+      available: true,
+      label: '打开官方登录（前台终端）'
+    });
+    const opened = await inject(workbench, 'POST', `/api/runtimes/${runtimeId}/login`, {
+      providerId: 'openai'
+    });
+    expect(opened.statusCode).toBe(200);
+    expect(opened.json().data).toMatchObject({
+      status: 'opened',
+      runtimeId,
+      providerId: 'openai',
+      display: "'/opt/codex' login"
+    });
+    expect(open).toHaveBeenCalledWith(plan);
+    expect(JSON.stringify(opened.json())).not.toContain('/tmp/codex home');
+    const unsupported = await inject(workbench, 'POST', `/api/runtimes/${runtimeId}/login`, {
+      providerId: 'openai',
+      executablePath: '/evil'
+    });
+    expect(unsupported.statusCode).toBe(400);
+  });
+
+  it('keeps the embedded app default unable to occupy the host TTY', async () => {
+    const base = createWorkbenchModules();
+    const runtimeId = '11111111-1111-4111-8111-111111111111';
+    const inspect = vi.fn(async ({ runtimeId: id, providerId }) => ({
+      runtimeId: id,
+      executablePath: '/opt/codex',
+      executableVersion: 'v0.170.0',
+      checkedAt: '2026-11-21T00:00:00.000Z',
+      models: [{ providerId: 'openai', modelId: 'gpt-6.2-sol' }],
+      auth: { providerId: providerId ?? 'openai', status: 'absent' as const, reasonCode: 'no_native_account' },
+      login: { executablePath: '/opt/codex', argv: ['login'], display: "'/opt/codex' login" }
+    }));
+    const planLogin = vi.fn(async () => ({
+      runtimeId,
+      providerId: 'openai',
+      executablePath: '/opt/codex',
+      argv: ['login'],
+      env: { CODEX_HOME: '/tmp/codex' },
+      cwd: '/tmp',
+      display: "'/opt/codex' login"
+    }));
+    const modules = {
+      ...base,
+      runtime: { ...base.runtime, nativeStatus: { inspect, planLogin } }
+    };
+    const workbench = await createWorkbenchApp({ dataDir: temporaryDirectory(), modules });
+    openApps.push(workbench);
+    const statusResponse = await inject(
+      workbench,
+      'GET',
+      `/api/runtimes/${runtimeId}/auth-status?providerId=openai`
+    );
+    expect(statusResponse.json().data.loginAction).toMatchObject({
+      available: false,
+      reasonCode: 'interactive_host_unavailable'
+    });
+    const post = await inject(workbench, 'POST', `/api/runtimes/${runtimeId}/login`, { providerId: 'openai' });
+    expect(post.json().data).toMatchObject({
+      status: 'unavailable',
+      reasonCode: 'interactive_host_unavailable',
+      display: "'/opt/codex' login"
+    });
+  });
+
+  it('does not launch login for a present, unknown, or headless account', async () => {
+    const base = createWorkbenchModules();
+    const runtimeId = '11111111-1111-4111-8111-111111111111';
+    const login = { executablePath: '/opt/opencode', argv: ['auth', 'login'], display: "'/opt/opencode' auth login" };
+    let authStatus: 'present' | 'unknown' | 'absent' = 'present';
+    const inspect = vi.fn(async ({ runtimeId: id, providerId }) => ({
+      runtimeId: id,
+      executablePath: '/opt/opencode',
+      executableVersion: 'v2.3.2',
+      checkedAt: '2026-11-21T00:00:00.000Z',
+      models: [{ providerId: 'opencode-go', modelId: 'model' }],
+      auth: { providerId: providerId ?? 'opencode-go', status: authStatus, reasonCode: 'fixture' },
+      login
+    }));
+    const planLogin = vi.fn(async () => ({
+      runtimeId,
+      providerId: 'opencode-go',
+      executablePath: '/opt/opencode',
+      argv: ['auth', 'login'],
+      env: {},
+      cwd: '/tmp',
+      display: login.display
+    }));
+    const open = vi.fn(async () => ({ status: 'opened' as const }));
+    const modules = {
+      ...base,
+      runtime: { ...base.runtime, nativeStatus: { inspect, planLogin } }
+    };
+    const workbench = await createWorkbenchApp({
+      dataDir: temporaryDirectory(),
+      modules,
+      runtimeLoginHost: {
+        available: false,
+        label: '复制官方登录命令',
+        active: false,
+        open,
+        takeSigintWhileActive: () => false,
+      cancelActive: () => false,
+        close: async () => undefined
+      }
+    });
+    openApps.push(workbench);
+    const present = await inject(workbench, 'POST', `/api/runtimes/${runtimeId}/login`, {
+      providerId: 'opencode-go'
+    });
+    expect(present.json().data.status).toBe('not_needed');
+    authStatus = 'unknown';
+    const unknown = await inject(workbench, 'POST', `/api/runtimes/${runtimeId}/login`, {
+      providerId: 'opencode-go'
+    });
+    expect(unknown.json().data.status).toBe('not_needed');
+    authStatus = 'absent';
+    const headless = await inject(workbench, 'POST', `/api/runtimes/${runtimeId}/login`, {
+      providerId: 'opencode-go'
+    });
+    expect(headless.json().data).toMatchObject({
+      status: 'unavailable',
+      reasonCode: 'interactive_host_unavailable',
+      display: login.display
+    });
+    expect(open).not.toHaveBeenCalled();
+  });
+
   it('exposes preparation resource status through a thin authorized GET', async () => {
     const base = createWorkbenchModules();
     const preparationId = '11111111-1111-4111-8111-111111111111';

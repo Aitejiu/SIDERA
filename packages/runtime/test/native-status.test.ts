@@ -152,7 +152,7 @@ describe('native OpenCode account metadata', () => {
 
     const absent = await run('[]');
     expect(absent.auth?.status).toBe('absent');
-    expect(absent.login?.display).toBe("'/opt/test bin/opencode' auth login");
+    expect(absent.login?.display).toBe(`XDG_DATA_HOME='${nativeData(root)}' '/opt/test bin/opencode' auth login`);
     expect(absent.login?.argv).toEqual(['auth', 'login']);
 
     const ambiguous = await run(

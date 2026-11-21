@@ -16,6 +16,7 @@ import type {
 const api = vi.hoisted(() => ({
   registerRuntime: vi.fn(),
   nativeStatus: vi.fn(),
+  openRuntimeLogin: vi.fn(),
   createRuntimeConfig: vi.fn(),
   createRole: vi.fn()
 }));
@@ -28,6 +29,7 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
       ...actual.chatApi,
       registerRuntime: api.registerRuntime,
       nativeStatus: api.nativeStatus,
+      openRuntimeLogin: api.openRuntimeLogin,
       createRuntimeConfig: api.createRuntimeConfig,
       createRole: api.createRole
     }
@@ -260,10 +262,11 @@ describe('new agent local-login flow', () => {
         onOpenRuntimeConfigs={() => undefined}
       />
     );
-    fireEvent.click(screen.getByRole('button', { name: '使用此安装并检查' }));
     const select = screen.getByRole('combobox', { name: '本机 Runtime 安装' });
+    fireEvent.change(select, { target: { value: `path:${runtime.kind}:${runtime.executablePath}` } });
+    fireEvent.click(screen.getByRole('button', { name: '使用此安装并检查' }));
     expect(select).toBeDisabled();
-    fireEvent.change(select, { target: { value: secondRuntime.runtimeId } });
+    fireEvent.change(select, { target: { value: `path:${secondRuntime.kind}:${secondRuntime.executablePath}` } });
     resolvePending(status('opencode-go'));
     await waitFor(() => expect(screen.queryByRole('combobox', { name: 'Provider' })).not.toBeInTheDocument());
     expect(screen.getByRole('button', { name: '创建智能体' })).toBeDisabled();
@@ -557,6 +560,156 @@ describe('new agent local-login flow', () => {
     expect(document.querySelector('select[aria-label="推理强度"]')).toBeTruthy();
     expect(screen.getByRole('button', { name: '创建智能体' })).not.toBeDisabled();
     expect(screen.queryByText('改用一个工作台管理的模型 Key')).not.toBeInTheDocument();
+  });
+
+  it('requires an explicit choice when several installations are available and never auto-switches after a loss', async () => {
+    const second: RuntimeInstallation = {
+      ...runtime,
+      runtimeId: '99999999-1111-4111-8111-111111111111',
+      kind: 'codex',
+      executablePath: '/Users/test/.codex/bin/codex',
+      version: 'v0.170.0'
+    };
+    const third: RuntimeInstallation = {
+      ...runtime,
+      runtimeId: 'aaaaaaaa-1111-4111-8111-111111111111',
+      kind: 'pi',
+      executablePath: '/Users/test/.pi/bin/pi',
+      version: 'v1.5.2'
+    };
+    const emptyDiscovery = { observedAt: '2026-11-21T00:00:00.000Z', status: 'complete' as const, candidates: [] };
+    const user = userEvent.setup();
+    const rendered = render(
+      <NewAgentDialog
+        runtimes={[runtime, second]}
+        discovery={emptyDiscovery}
+        discoveryLoading={false}
+        discoveryError={null}
+        credentials={[]}
+        onClose={() => undefined}
+        onCreated={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onRuntimeRegistered={() => undefined}
+        onOpenConnections={() => undefined}
+        onOpenRuntimes={() => undefined}
+        onOpenRuntimeConfigs={() => undefined}
+      />
+    );
+    const select = screen.getByLabelText('本机 Runtime 安装') as HTMLSelectElement;
+    expect(select.value).toBe('');
+    expect(screen.getByRole('option', { name: '选择本机安装' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '使用此安装并检查' })).toBeDisabled();
+    expect(api.nativeStatus).not.toHaveBeenCalled();
+
+    await user.selectOptions(select, `path:${runtime.kind}:${runtime.executablePath}`);
+    expect(screen.getByRole('button', { name: '使用此安装并检查' })).not.toBeDisabled();
+    expect(api.nativeStatus).not.toHaveBeenCalled();
+
+    await user.selectOptions(select, `path:${second.kind}:${second.executablePath}`);
+    rendered.rerender(
+      <NewAgentDialog
+        runtimes={[runtime, second, third]}
+        discovery={emptyDiscovery}
+        discoveryLoading={false}
+        discoveryError={null}
+        credentials={[]}
+        onClose={() => undefined}
+        onCreated={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onRuntimeRegistered={() => undefined}
+        onOpenConnections={() => undefined}
+        onOpenRuntimes={() => undefined}
+        onOpenRuntimeConfigs={() => undefined}
+      />
+    );
+    expect((screen.getByLabelText('本机 Runtime 安装') as HTMLSelectElement).value).toBe(`path:${second.kind}:${second.executablePath}`);
+
+    rendered.rerender(
+      <NewAgentDialog
+        runtimes={[runtime, third]}
+        discovery={emptyDiscovery}
+        discoveryLoading={false}
+        discoveryError={null}
+        credentials={[]}
+        onClose={() => undefined}
+        onCreated={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onRuntimeRegistered={() => undefined}
+        onOpenConnections={() => undefined}
+        onOpenRuntimes={() => undefined}
+        onOpenRuntimeConfigs={() => undefined}
+      />
+    );
+    expect((screen.getByLabelText('本机 Runtime 安装') as HTMLSelectElement).value).toBe('');
+    expect(screen.getByRole('option', { name: '选择本机安装' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '使用此安装并检查' })).toBeDisabled();
+    expect(api.nativeStatus).not.toHaveBeenCalled();
+  });
+
+  it('opens the exact selected native login without promoting authentication', async () => {
+    const codexRuntime: RuntimeInstallation = {
+      ...runtime,
+      runtimeId: '88888888-1111-4111-8111-111111111111',
+      kind: 'codex',
+      executablePath: '/Users/test/.codex/bin/codex'
+    };
+    api.nativeStatus.mockImplementation(async (_runtimeId: string, providerId?: string) => ({
+      runtimeId: codexRuntime.runtimeId,
+      executablePath: codexRuntime.executablePath,
+      executableVersion: 'v0.170.0',
+      checkedAt: '2026-11-21T00:00:00.000Z',
+      nativeStore: { status: 'ready' },
+      models: [{
+        providerId: 'openai',
+        modelId: 'gpt-6.2-sol',
+        efforts: ['low', 'high'],
+        catalogSource: 'live'
+      }],
+      auth: {
+        providerId: providerId ?? 'openai',
+        status: 'absent' as const,
+        reasonCode: 'no_native_account'
+      },
+      login: {
+        executablePath: codexRuntime.executablePath,
+        argv: ['login'],
+        display: "'/Users/test/.codex/bin/codex' login"
+      },
+      loginAction: { available: true, label: '打开官方登录（前台终端）' }
+    }));
+    api.openRuntimeLogin.mockResolvedValue({
+      status: 'opened',
+      runtimeId: codexRuntime.runtimeId,
+      providerId: 'openai',
+      display: "'/Users/test/.codex/bin/codex' login"
+    });
+    const user = userEvent.setup();
+    render(
+      <NewAgentDialog
+        runtimes={[codexRuntime]}
+        discovery={{ observedAt: '2026-11-21T00:00:00.000Z', status: 'complete', candidates: [] }}
+        discoveryLoading={false}
+        discoveryError={null}
+        credentials={[]}
+        onClose={() => undefined}
+        onCreated={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onRuntimeRegistered={() => undefined}
+        onOpenConnections={() => undefined}
+        onOpenRuntimes={() => undefined}
+        onOpenRuntimeConfigs={() => undefined}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: '使用此安装并检查' }));
+    const handoff = await screen.findByRole('button', { name: '打开官方登录（前台终端）' });
+    await user.click(handoff);
+    await waitFor(() => expect(api.openRuntimeLogin).toHaveBeenCalledWith(
+      codexRuntime.runtimeId,
+      'openai'
+    ));
+    await waitFor(() => expect(document.body.textContent).toContain('已在前台终端打开官方登录'));
+    expect(screen.getByRole('button', { name: '创建智能体' })).toBeDisabled();
+    expect(api.nativeStatus).toHaveBeenCalledTimes(2);
   });
 
   it('reuses a created config when only the role write fails', async () => {

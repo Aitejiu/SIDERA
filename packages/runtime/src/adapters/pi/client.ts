@@ -134,7 +134,8 @@ export function piEnvironment(options: PiEnvironmentOptions): Record<string, str
 
 export function piLoginGuidance(
   executablePath: string,
-  providerId?: string
+  providerId?: string,
+  agentDir?: string
 ): {
   readonly executablePath: string;
   readonly argv: readonly string[];
@@ -143,17 +144,18 @@ export function piLoginGuidance(
 } {
   const quote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
   const provider = providerId?.trim();
+  const scope = agentDir === undefined ? '' : `PI_CODING_AGENT_DIR=${quote(agentDir)} `;
   if (provider !== undefined && provider !== '') {
     return {
       executablePath,
       argv: ['auth', 'login', provider],
-      display: `${quote(executablePath)} auth login ${quote(provider)}`
+      display: `${scope}${quote(executablePath)} auth login ${quote(provider)}`
     };
   }
   return {
     executablePath,
     argv: [],
-    display: quote(executablePath),
+    display: `${scope}${quote(executablePath)}`,
     hint: 'Pi opens interactively; sign in with /login, then recheck.'
   };
 }

@@ -153,7 +153,7 @@ async function runProcess(options: {
   }
 }
 
-export function claudeLoginGuidance(executablePath: string): {
+export function claudeLoginGuidance(executablePath: string, configDir?: string): {
   readonly executablePath: string;
   readonly argv: readonly string[];
   readonly display: string;
@@ -162,7 +162,7 @@ export function claudeLoginGuidance(executablePath: string): {
   return {
     executablePath,
     argv: ['auth', 'login'],
-    display: `${quote(executablePath)} auth login`
+    display: `${configDir === undefined ? '' : `CLAUDE_CONFIG_DIR=${quote(configDir)} `}${quote(executablePath)} auth login`
   };
 }
 

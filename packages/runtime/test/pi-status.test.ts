@@ -319,7 +319,8 @@ describe('Pi native account and catalog metadata', () => {
     });
     expect(status.nativeStore).toEqual({ status: 'missing', reasonCode: 'pi_agent_dir_missing' });
     expect(status.auth).toMatchObject({ status: 'unknown', reasonCode: 'pi_agent_dir_missing' });
-    expect(status.login?.display).toBe("'/opt/pi'");
+    expect(status.login?.display).toContain("PI_CODING_AGENT_DIR='");
+    expect(status.login?.display).toContain("'/opt/pi'");
     expect(status.login?.hint).toContain('/login');
     expect(records).toEqual([]);
   });
@@ -481,7 +482,7 @@ describe('Pi profile resolution', () => {
     expect(guidance.display).toBe("'/opt/pi'");
     expect(guidance.hint).toContain('/login');
     expect(guidance.display).not.toContain('/login');
-    expect(piLoginGuidance('/opt/pi', PROVIDER).display).toBe("'/opt/pi' auth login 'workbench-probe'");
+    expect(piLoginGuidance('/opt/pi', PROVIDER, '/opt/pi profile').display).toBe("PI_CODING_AGENT_DIR='/opt/pi profile' '/opt/pi' auth login 'workbench-probe'");
   });
 });
 

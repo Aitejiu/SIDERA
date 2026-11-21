@@ -431,6 +431,20 @@ export interface RuntimeNativeStatus {
     readonly display: string;
     readonly hint?: string;
   };
+  readonly loginAction?: {
+    readonly available: boolean;
+    readonly label?: string;
+    readonly reasonCode?: string;
+  };
+}
+
+export interface RuntimeLoginActionResult {
+  readonly status: 'opened' | 'busy' | 'unavailable' | 'not_needed' | 'unsupported';
+  readonly runtimeId: string;
+  readonly providerId?: string;
+  readonly reasonCode?: string;
+  readonly display?: string;
+  readonly hint?: string;
 }
 
 export interface RuntimeDiscoveryResult {
