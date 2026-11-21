@@ -25,7 +25,12 @@ import { ApiError, chatApi } from '../../shared/api/client.js';
 import { ChatComposer } from './ChatComposer.js';
 import { ChatMarkdown, ChatCopyButton } from './ChatMarkdown.js';
 import { ChatSettingsDialog } from './ChatSettingsDialog.js';
-import { draftAfterAck } from './draft.js';
+import {
+  clearChatDraft,
+  draftAfterAck,
+  loadChatDraft,
+  updateChatDraft
+} from './draft.js';
 import {
   getPendingSubmission,
   markPendingSubmissionUnknown,
@@ -44,7 +49,6 @@ import type {
   RuntimeConfigSummary
 } from './types.js';
 
-const drafts = new Map<string, string>();
 
 const approvalOperations = new Map<
   string,
@@ -551,7 +555,8 @@ export function ChatWorkspace({
     [onChatChanged]
   );
   const data = useChatData(chat.chatId, chat, handleChatChanged);
-  const [draft, setDraft] = useState(() => drafts.get(chat.chatId) ?? '');
+  const [draft, setDraft] = useState(() => loadChatDraft(chat.chatId).text);
+  const draftRevisionRef = useRef(loadChatDraft(chat.chatId).revision);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const pendingSubmission = useSyncExternalStore(
@@ -686,7 +691,9 @@ export function ChatWorkspace({
   };
 
   useEffect(() => {
-    setDraft(drafts.get(chat.chatId) ?? '');
+    const stored = loadChatDraft(chat.chatId);
+    draftRevisionRef.current = stored.revision;
+    setDraft(stored.text);
     setSendError(null);
     setStopNotice(null);
     setActionError(null);
@@ -696,12 +703,15 @@ export function ChatWorkspace({
     const previous = previousPendingRef.current;
     previousPendingRef.current = pendingSubmission;
     if (previous === null || pendingSubmission !== null) return;
-    setDraft(drafts.get(chat.chatId) ?? '');
+    const stored = loadChatDraft(chat.chatId);
+    draftRevisionRef.current = stored.revision;
+    setDraft(stored.text);
     void data.refresh().catch(() => undefined);
   }, [chat.chatId, data.refresh, pendingSubmission]);
 
   const updateDraft = (value: string) => {
-    drafts.set(chat.chatId, value);
+    const stored = updateChatDraft(chat.chatId, value);
+    draftRevisionRef.current = stored.revision;
     setDraft(value);
     if (sendError) setSendError(null);
   };
@@ -716,8 +726,19 @@ export function ChatWorkspace({
       return;
     }
     const snapshot = text;
+    const submittedRevision = draftRevisionRef.current;
     const inputId = crypto.randomUUID();
-    setPendingSubmission(chat.chatId, { inputId, snapshot, phase: 'submitting' });
+    if (
+      !setPendingSubmission(chat.chatId, {
+        inputId,
+        snapshot,
+        phase: 'submitting',
+        draftRevision: submittedRevision
+      })
+    ) {
+      setSendError('本页未能保存原提交身份；未发送。请恢复浏览器存储后显式重试。');
+      return;
+    }
     setSending(true);
     setSendError(null);
     setStopNotice(null);
@@ -728,11 +749,35 @@ export function ChatWorkspace({
         kind: 'message',
         text: snapshot
       });
+      const receiptChatId = (receipt as { chatId?: unknown }).chatId;
+      const receiptStatus = (receipt as { status?: unknown }).status;
+      const receiptMatches =
+        receipt.inputId === inputId &&
+        receiptChatId === chat.chatId &&
+        (receiptStatus === 'accepted' ||
+          receiptStatus === 'duplicate' ||
+          receiptStatus === 'rejected') &&
+        (receipt.input === undefined ||
+          (receipt.input.inputId === inputId && receipt.input.chatId === chat.chatId));
+      if (!receiptMatches) {
+        markPendingSubmissionUnknown(chat.chatId, inputId);
+        setSendError('服务回执不属于原提交身份；已保留原 inputId，请核对原提交。');
+        return;
+      }
       if (!settlePendingSubmission(chat.chatId, inputId)) return;
       if (receipt.status === 'accepted' || receipt.status === 'duplicate') {
-        const nextDraft = draftAfterAck(drafts.get(chat.chatId) ?? '', snapshot);
-        if (nextDraft === '') drafts.delete(chat.chatId);
-        else drafts.set(chat.chatId, nextDraft);
+        const current = loadChatDraft(chat.chatId);
+        const nextDraft = draftAfterAck(
+          current.text,
+          snapshot,
+          current.revision,
+          submittedRevision
+        );
+        if (nextDraft === '') {
+          clearChatDraft(chat.chatId);
+          draftRevisionRef.current = loadChatDraft(chat.chatId).revision;
+          setDraft('');
+        }
       } else {
         setSendError(
           receipt.reasonCode
@@ -760,10 +805,23 @@ export function ChatWorkspace({
     setSendError(null);
     try {
       const input = await chatApi.getInput(chat.chatId, pending.inputId);
+      if (input.inputId !== pending.inputId || input.chatId !== chat.chatId) {
+        setSendError('核对结果不属于原提交身份；已保留原 inputId，未自动重发。');
+        return;
+      }
       if (!settlePendingSubmission(chat.chatId, pending.inputId)) return;
-      const nextDraft = draftAfterAck(drafts.get(chat.chatId) ?? '', pending.snapshot);
-      if (nextDraft === '') drafts.delete(chat.chatId);
-      else drafts.set(chat.chatId, nextDraft);
+      const current = loadChatDraft(chat.chatId);
+      const nextDraft = draftAfterAck(
+        current.text,
+        pending.snapshot,
+        current.revision,
+        pending.draftRevision
+      );
+      if (nextDraft === '') {
+        clearChatDraft(chat.chatId);
+        draftRevisionRef.current = loadChatDraft(chat.chatId).revision;
+        setDraft('');
+      }
       setSendError(`原提交已核对：${statusLabel(input)}。`);
     } catch (error) {
       if (error instanceof ApiError && error.status === 404) {

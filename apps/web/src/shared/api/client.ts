@@ -109,11 +109,13 @@ export const chatApi = {
   getInput: (chatId: string, inputId: string) =>
     request<ChatInput>(`/api/chats/${chatId}/inputs/${inputId}`),
   submitInput: (chatId: string, input: { inputId: string; kind: 'message'; text: string }) =>
-    request<{ inputId: string; status: string; input?: ChatInput; reasonCode?: string }>(
-      `/api/chats/${chatId}/inputs`,
-      { method: 'POST' },
-      input
-    ),
+    request<{
+      inputId: string;
+      chatId: string;
+      status: 'accepted' | 'duplicate' | 'rejected';
+      input?: ChatInput;
+      reasonCode?: string;
+    }>(`/api/chats/${chatId}/inputs`, { method: 'POST' }, input),
   editInput: (chatId: string, inputId: string, input: { expectedRevision: number; text: string }) =>
     request<ChatInput>(`/api/chats/${chatId}/inputs/${inputId}`, { method: 'PATCH' }, input),
   withdrawInput: (chatId: string, inputId: string, expectedRevision: number) =>
