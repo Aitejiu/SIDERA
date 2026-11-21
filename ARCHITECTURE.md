@@ -1,24 +1,28 @@
 # Agent Workbench 架构入口
 
-更新：2026-11-18。Agent Workbench（工作台）是独立的本地 Agent 使用产品，一种 Harness。OpenCode、Codex、Pi 等后端称为 Runtime；“工作区”仅指用户本机项目目录。
+更新：2026-11-22。Agent Workbench（工作台）把用户本机已有的 Agent CLI 配置成可复用角色。下文称这些执行后端为 Runtime；“工作区”仅指用户本机项目目录。
 
 任何需求、设计、诊断、实现、测试、审查或验收前先读本文，再读受影响模块说明。初次创建模块按下表补充就近文档并保持索引可达。
 
 ## 目标与职责
 
-用户登记本机 Runtime，配置可复用角色与其指令、Skills、MCP、记忆连接和权限，然后进行持久日常聊天及项目工作。首版 OpenCode、本机桌面 Web；用户项目在原目录工作。SIDERA 的任务控制面、Planner、任务体系和数据库不是依赖。
+Mac 用户从角色页开始：工作台发现本机的 OpenCode、Codex、Claude Code 和 Pi 安装。多份安装由用户选择，不因同名而合并。发现安装不等于检查账号，更不等于启动登录或创建聊天。用户项目仍在原目录工作；SIDERA 的任务控制面和数据库不是依赖。
+
+选定安装后，工作台通过该适配器支持的接口检查账号状态。使用原生账号（`native_current`）时，已可用就沿用，无需再录一份 Key。状态未知不等于未登录；只有确实适用且用户主动选择时，才打开原生登录向导或给出对应配置目录的命令。登录后重新检查，不以向导启动作为登录成功。工作台管理的凭据是单独的可选路径，仅适用于支持它的适配器。见[本机发现](docs/api/runtime.md#local-runtime-discovery)与[原生账号状态](docs/api/runtime.md#native-account-metadata)。
+
+角色决定用哪份运行配置、指令和资源；原生账号不是角色，角色也不是会话。两个角色可复用同一安装和登录，各聊天仍有各自的原生会话。能对话不代表能交付 Skill/MCP、迁移会话或处理审批，每项操作以所选适配器的能力为准。
 
 原生上下文组织、历史、压缩和模型/工具循环归 Runtime。工作台按真实能力交付配置，不建立统一上下文引擎。记忆通过 MCP 引擎提供；正文、组织与检索归引擎，不预设个人/角色/项目三层。
 
 ## 模块索引与允许依赖
 
-| 模块 | 就近说明 | 所有权 | 状态 |
-| --- | --- | --- | --- |
-| 配置目录 packages/catalog | packages/catalog/ARCHITECTURE.md | 角色、运行配置、完整资源包/绑定/凭据引用、有效设置解析 | W03 + W08 A1 资源持久基础 |
-| Runtime 接入 packages/runtime | packages/runtime/ARCHITECTURE.md | 安装/能力、原生适配、执行/Session/进程及事件；共享资源 ABI/reader 合同 | W04A/W04B 及 W07 显式模型元数据检查已接受；W08 A1/A2 无界面工程范围已接受（`1a4c108`），不含 Web 或真实模型工具调用 |
-| 聊天管理 packages/chat | packages/chat/ARCHITECTURE.md | 聊天、输入、附件、队列、控制、记录和原生关联 | W05 工程：持久队列/记录/HTTP/SSE；Web 留 W06 |
-| 产品入口 apps/server | apps/server/ARCHITECTURE.md | 启动注入、本机管理连接、HTTP/SSE | 安装/配置、W04B 执行、A1 资源包路由及 A2 preparation 资源只读状态路由 |
-| 产品界面 apps/web | apps/web/ARCHITECTURE.md | 页面、交互、导航和客户端草稿 | W06聊天及W07配置维护工程/可核验桌面范围已接受；完整视觉与人工体验仍未验 |
+| 模块与就近说明 | 所有权 |
+| --- | --- |
+| [配置目录](packages/catalog/ARCHITECTURE.md) | 角色、运行配置、资源包及其修订、绑定、凭据引用与有效设置解析 |
+| [Runtime 接入](packages/runtime/ARCHITECTURE.md) | 安装发现与能力、原生适配、执行、Session、进程和事件；资源正文读取合同 |
+| [聊天管理](packages/chat/ARCHITECTURE.md) | 聊天、输入与引用、队列、控制、记录和原生会话关联 |
+| [产品入口](apps/server/ARCHITECTURE.md) | 启动时装配、本机连接管理（含[托管记忆](docs/api/memory-connections.md)）、HTTP/SSE |
+| [产品界面](apps/web/ARCHITECTURE.md) | 角色配置、页面与标签导航、聊天交互和客户端草稿 |
 
 产品入口消费各模块公开接口；chat 可调用 catalog/runtime；catalog 可读取 runtime 的公开能力描述；runtime 不依赖 catalog/chat 的内部对象或存储。Web 只消费公开 API，不导入后端或厂商协议。server/web 属于同一产品层，不是新增两块业务内核。
 
@@ -31,6 +35,8 @@
 catalog/runtime 提供不依赖 chat/Web/浏览器身份的公开能力和显式宿主工厂。外部调用可使用稳定角色与指定修订，传入工作目录、输入和授权端口，启动/观察/停止执行；聊天是消费者，不是全部运行能力的必经入口。宿主注入权限，基础包不反向导入 Task、WorkerItem 或 SIDERA 内部数据模型。
 
 未来 SIDERA 在宿主装配/集成边界消费这些能力，沿用或明确映射既有 Profile/Resource/操作/事件合同。旧 Run、新单轮 execution、原生 Session 不机械视为同一对象。控制面管理任务排序与流控，工作台 runtime 管实际运行与容量；不为 Worker 另建原生执行内核。
+
+未来若支持角色 A 委托 B，宿主负责投递和验收，B 按自己的角色修订、项目范围和权限执行。收件、实际执行、结果被接受是三件事；重投同一委托不应生成第二个输入。这个设计不表示当前已有多角色调度器，也不要求共用原生会话。
 
 本轮保留迁入来源清单、合同映射和无聊天的 headless 宿主验证。后续接回时角色/Runtime真源只保留一套；历史与数据迁移另写计划，不现在双写或删除旧数据。细节见 docs/private/references/sidera-reuse-and-composition.md。
 
