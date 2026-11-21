@@ -71,13 +71,25 @@ function fakePi(options: {
     spawn(_command, args, spawnOptions) {
       records.push([...args]);
       const sessionFlag = args.indexOf('--session');
-      const sessionFile = sessionFlag >= 0 ? args[sessionFlag + 1] : spawnOptions.cwd;
-      let sessionId = RUNTIME_ID;
+      const sessionIdFlag = args.indexOf('--session-id');
+      const sessionDirFlag = args.indexOf('--session-dir');
+      const sessionId =
+        sessionIdFlag >= 0 && typeof args[sessionIdFlag + 1] === 'string'
+          ? args[sessionIdFlag + 1]
+          : RUNTIME_ID;
+      let sessionFile =
+        sessionFlag >= 0 && typeof args[sessionFlag + 1] === 'string'
+          ? args[sessionFlag + 1]
+          : sessionDirFlag >= 0 && typeof args[sessionDirFlag + 1] === 'string'
+            ? path.join(args[sessionDirFlag + 1], 'transcript.jsonl')
+            : spawnOptions.cwd;
+      let nativeSessionId = sessionId;
       try {
         const record = JSON.parse(
           readFileSync(path.join(path.dirname(sessionFile), 'session.json'), 'utf8')
-        ) as { sessionId?: unknown };
-        if (typeof record.sessionId === 'string') sessionId = record.sessionId;
+        ) as { sessionId?: unknown; sessionFile?: unknown };
+        if (typeof record.sessionId === 'string') nativeSessionId = record.sessionId;
+        if (typeof record.sessionFile === 'string') sessionFile = record.sessionFile;
       } catch {
         // first turn has no saved mapping yet
       }
@@ -154,7 +166,7 @@ function fakePi(options: {
                 data: {
                   model: models[0] ?? MODELS[0],
                   thinkingLevel: 'high',
-                  sessionId,
+                  sessionId: nativeSessionId,
                   sessionFile
                 }
               });
@@ -162,6 +174,10 @@ function fakePi(options: {
             case 'prompt': {
               send({ id, type: 'response', command: 'prompt', success: true, data: { disposition: 'started' } });
               if (options.assistant !== undefined) {
+                mkdirSync(path.dirname(sessionFile), { recursive: true });
+                writeFileSync(sessionFile, `${JSON.stringify({ role: 'assistant' })}\n`, {
+                  mode: 0o600
+                });
                 const text = options.assistant.text ?? 'shape';
                 send({ type: 'message_start', message: { role: 'assistant' } });
                 send({
@@ -276,6 +292,78 @@ describe('Pi continuation identity', () => {
   });
 });
 
+describe('Pi public execution route', () => {
+  it('preserves the native provider/model in reportedModel without inventing effort', async () => {
+    const root = temp();
+    const agent = path.join(root, 'agent');
+    const home = path.join(root, 'home');
+    const workspace = path.join(root, 'workspace');
+    for (const dir of [agent, home, workspace]) mkdirSync(dir, { recursive: true });
+    const { spawner } = fakePi({
+      assistant: { provider: PROVIDER, model: MODEL, text: 'public route' }
+    });
+    const db = new Database(':memory:');
+    for (const migration of runtimeMigrations) for (const statement of migration.statements) db.exec(statement);
+    const runtime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'runtime'),
+      probeVersion: async () => 'v1.5.2',
+      processSpawner: spawner,
+      piAgentDirectory: agent,
+      piEnvironment: { HOME: home },
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      secretReader: { async read() { throw new Error('unused'); } }
+    });
+    try {
+      const installation = await runtime.installations.register({
+        executablePath: '/opt/pi',
+        kind: 'pi'
+      });
+      const receipt = await runtime.executions.start({
+        operationId: '11111111-1111-4111-8111-111111111111',
+        runtimeId: installation.runtimeId,
+        workspaceDirectory: workspace,
+        input: { text: 'public route' },
+        settings: {
+          roleRevision: 1,
+          scopeId: SCOPE_ID,
+          authSource: 'native_current',
+          model: { providerId: PROVIDER, modelId: MODEL, variant: 'high' },
+          thinking: { variant: 'high' },
+          instructions: [],
+          skills: [],
+          mcp: []
+        }
+      });
+      expect(receipt.status).toBe('accepted');
+      const deadline = Date.now() + 5000;
+      let snapshot = await runtime.executions.observe(receipt.executionId!);
+      while (snapshot.state !== 'succeeded' && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        snapshot = await runtime.executions.observe(receipt.executionId!);
+      }
+      expect(snapshot.state).toBe('succeeded');
+      expect(snapshot.requestedModel).toEqual({
+        providerId: PROVIDER,
+        modelId: MODEL,
+        variant: 'high'
+      });
+      expect(snapshot.reportedModel).toEqual({
+        providerId: PROVIDER,
+        modelId: MODEL
+      });
+      const stored = db
+        .prepare('SELECT reported_model_json FROM runtime_executions WHERE execution_id = ?')
+        .get(receipt.executionId!) as { reported_model_json?: string | null };
+      expect(stored.reported_model_json).toContain(PROVIDER);
+      expect(stored.reported_model_json).toContain(MODEL);
+    } finally {
+      await runtime.close();
+      db.close();
+    }
+  });
+});
+
 describe('Pi native message shape', () => {
   async function runTurn(assistant: {
     provider?: string;
@@ -312,7 +400,8 @@ describe('Pi native message shape', () => {
     await native.getSession(session.nativeSessionId);
     const port = await native.openExecutionPort(session.nativeSessionId, preparation.preparationId);
     await port.prompt({ messageId: 'message-1', text: 'shape' });
-    return port.getMessage('pi-assistant-1');
+    const messages = await port.listMessages();
+    return messages.find((message) => message.type === 'assistant');
   }
 
   it('reads the actual top-level provider/model and does not claim a missing effort', async () => {

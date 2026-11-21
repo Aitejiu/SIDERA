@@ -18,6 +18,12 @@ import type {
   RuntimeInstallation
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
+import { useObjectSaving } from '../../app/objectSave.js';
+import {
+  CREATE_AGENT_TASK_KEY,
+  clearCreateAgentSession,
+  readCreateAgentSave
+} from './createAgentSession.js';
 import { NewAgentDialog } from './NewAgentDialog.js';
 import { RowMenu } from '../config/RowMenu.js';
 import { missingLabel, modelLabel } from '../config/format.js';
@@ -90,8 +96,15 @@ export function RolesPage({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const createTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const savingCreate = useObjectSaving(CREATE_AGENT_TASK_KEY);
+  const [, refreshCreateSession] = useState(0);
+  const createSave = readCreateAgentSave();
+  useEffect(() => {
+    if (createSave?.roleId !== null && createSave?.roleId !== undefined) onRolesChanged();
+  }, [createSave?.roleId, onRolesChanged]);
   const openCreate = (event: MouseEvent<HTMLButtonElement>) => {
     createTriggerRef.current = event.currentTarget;
+    if (createSave?.roleId !== null && createSave?.roleId !== undefined) clearCreateAgentSession();
     setCreateOpen(true);
   };
   const closeCreate = () => {
@@ -184,6 +197,56 @@ export function RolesPage({
         aria-labelledby="roles-title"
         hidden={createOpen}
       >
+      {createSave?.roleId !== null && createSave?.roleId !== undefined ? (
+        <div className="config-notice config-success" role="status">
+          <span>已创建角色：{createSave.roleName ?? '新角色'}。</span>
+          <button
+            type="button"
+            className="quiet-button"
+            onClick={() => {
+              const roleId = createSave.roleId!;
+              clearCreateAgentSession();
+              onOpenRole(roleId);
+            }}
+          >
+            打开角色
+          </button>
+          <button
+            type="button"
+            className="quiet-button"
+            onClick={() => {
+              clearCreateAgentSession();
+              refreshCreateSession((value) => value + 1);
+            }}
+          >
+            清除
+          </button>
+        </div>
+      ) : createSave !== undefined &&
+        (savingCreate ||
+          createSave.writeUncertain !== null ||
+          createSave.createdConfigId !== null ||
+          createSave.error !== null) ? (
+        <div className="config-notice config-notice--attention" role="status">
+          <span>
+            {savingCreate
+              ? '上次创建仍在保存；草稿和回执已保留。'
+              : createSave.writeUncertain !== null
+                ? '上次写入结果未确认；草稿、回执和写入锁已保留。'
+                : createSave.createdConfigId !== null
+                  ? '上次运行配置已创建，角色尚未完成。'
+                  : '上次创建未完成；草稿已保留。'}
+          </span>
+          <button
+            type="button"
+            className="quiet-button"
+            disabled={savingCreate}
+            onClick={() => setCreateOpen(true)}
+          >
+            继续未完成创建
+          </button>
+        </div>
+      ) : null}
       <PageHeader
         title="智能体"
         count={scoped.length}
@@ -423,6 +486,7 @@ export function RolesPage({
           credentials={credentials}
           onClose={closeCreate}
           onCreated={(role) => {
+            clearCreateAgentSession();
             setCreateOpen(false);
             onRolesChanged();
             onOpenRole(role.roleId);

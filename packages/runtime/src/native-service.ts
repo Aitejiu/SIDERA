@@ -605,6 +605,25 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       }
     }
     this.#assertOpen();
+    const currentInstallation = this.#store.getInstallation(this.#runtimeId);
+    if (!currentInstallation) {
+      throw new RuntimeModuleError(
+        'runtime_not_found',
+        'The runtime installation is not registered.',
+        'runtime_not_registered'
+      );
+    }
+    if (
+      currentInstallation.version !== installation.version ||
+      currentInstallation.executablePath !== installation.executablePath
+    ) {
+      assertExecutionSupported(currentInstallation);
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The selected installation changed during preparation.',
+        'runtime_installation_changed'
+      );
+    }
     const finalVariant = request.settings.thinking?.variant ?? model.variant;
     const resourceHash = hasResources
       ? {

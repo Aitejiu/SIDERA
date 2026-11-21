@@ -67,6 +67,7 @@ function managerHarness(options: {
   readonly terminationGraceMs?: number;
   readonly terminationTimeoutMs?: number;
   readonly startupTimeoutMs?: number;
+  readonly findFreePort?: () => Promise<number>;
 }) {
   const root = trackedTemporaryDirectory();
   const db = database();
@@ -95,6 +96,9 @@ function managerHarness(options: {
     ...(options.startupTimeoutMs === undefined
       ? {}
       : { startupTimeoutMs: options.startupTimeoutMs }),
+    ...(options.findFreePort === undefined
+      ? {}
+      : { findFreePort: options.findFreePort }),
     idFactory: () => randomUUID()
   });
   const acquireInput = (name = 'scope') => {
@@ -116,7 +120,7 @@ function managerHarness(options: {
       secretEnv: { WORKBENCH_OPENCODE_MODEL_KEY: SECRET }
     };
   };
-  return { root, db, store, manager, acquireInput };
+  return { root, db, store, runtimeId, manager, acquireInput };
 }
 
 async function preparedModule(options: {
@@ -199,6 +203,55 @@ describe('W04A owned process lifecycle', () => {
     });
     expect(run.db.prepare('SELECT * FROM runtime_processes').all()).toEqual([]);
     run.db.close();
+  });
+
+  it('rejects an OpenCode version replaced after composition before any spawn', async () => {
+    const spawner = new FakeSpawner();
+    const run = managerHarness({ spawner, fetchImpl: async () => new Response('{}') });
+    run.store.updateInstallationVersion(run.runtimeId, 'v1.19.5', {
+      execution: {
+        status: 'unsupported',
+        reasonCode: 'opencode_version_unsupported',
+        constraints: {}
+      }
+    });
+    await expect(run.manager.acquire(run.acquireInput())).rejects.toMatchObject({
+      reasonCode: 'opencode_version_unsupported'
+    });
+    expect(spawner.count).toBe(0);
+  });
+
+  it('rejects a version replaced during port discovery before the spawn boundary', async () => {
+    const spawner = new FakeSpawner();
+    let releasePort: (value: number) => void = () => undefined;
+    let portRequested = false;
+    const run = managerHarness({
+      spawner,
+      fetchImpl: async () => new Response('{}'),
+      findFreePort: () =>
+        new Promise<number>((resolve) => {
+          portRequested = true;
+          releasePort = resolve;
+        })
+    });
+    const acquiring = run.manager.acquire(run.acquireInput());
+    const deadline = Date.now() + 2000;
+    while (!portRequested && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(portRequested).toBe(true);
+    run.store.updateInstallationVersion(run.runtimeId, 'v1.19.5', {
+      execution: {
+        status: 'unsupported',
+        reasonCode: 'opencode_version_unsupported',
+        constraints: {}
+      }
+    });
+    releasePort(45999);
+    await expect(acquiring).rejects.toMatchObject({
+      reasonCode: 'opencode_version_unsupported'
+    });
+    expect(spawner.count).toBe(0);
   });
 
   it('stops waiting immediately when the child exits before its banner', async () => {

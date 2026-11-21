@@ -483,7 +483,11 @@ class PiExecutionPort implements NativeExecutionPort {
           data: { sessionID: this.nativeSessionId, assistantMessageID: id, delta: text, ordinal: 0 }
         });
       }
-      this.#assistantMessages.set(id, this.#message(id, true, message));
+      const assistant = this.#message(id, true, message);
+      this.#assistantMessages.set(id, assistant);
+      const existing = this.#turns.findIndex((turn) => turn.id === id);
+      if (existing >= 0) this.#turns[existing] = assistant;
+      else this.#turns.push(assistant);
       this.#lastAssistant = message;
       this.#activeAssistantId = undefined;
       this.#push({

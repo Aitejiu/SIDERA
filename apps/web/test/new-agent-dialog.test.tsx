@@ -1,11 +1,14 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
+import { StrictMode } from 'react';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiError } from '../src/shared/api/client.js';
+import { clearAllDrafts } from '../src/app/objectDrafts.js';
+import { clearAllObjectSaves } from '../src/app/objectSave.js';
 import type {
   RoleSummary,
   RuntimeDiscoveryResult,
@@ -127,6 +130,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  clearAllDrafts();
+  clearAllObjectSaves();
   vi.clearAllMocks();
 });
 
@@ -202,6 +207,35 @@ describe('new agent local-login flow', () => {
     );
     expect(api.nativeStatus).toHaveBeenCalledWith(runtime.runtimeId, undefined);
     expect(api.nativeStatus).toHaveBeenCalledWith(runtime.runtimeId, 'opencode-go');
+  });
+
+  it('still navigates after a successful create under StrictMode double effects', async () => {
+    const onCreated = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <StrictMode>
+        <NewAgentDialog
+          runtimes={[runtime]}
+          discovery={{ observedAt: '2026-11-21T00:00:00.000Z', status: 'complete', candidates: [] }}
+          discoveryLoading={false}
+          discoveryError={null}
+          credentials={[]}
+          onClose={() => undefined}
+          onCreated={onCreated}
+          onRefreshDiscovery={() => undefined}
+          onRuntimeRegistered={() => undefined}
+          onOpenConnections={() => undefined}
+          onOpenRuntimes={() => undefined}
+          onOpenRuntimeConfigs={() => undefined}
+        />
+      </StrictMode>
+    );
+    await user.click(screen.getByRole('button', { name: '继续' }));
+    await waitFor(() => expect(screen.getByText('步骤 2 / 2 · 账号、模型与角色内容')).toBeVisible());
+    await user.type(screen.getByRole('textbox', { name: '名称' }), 'StrictMode 角色');
+    await user.click(screen.getByRole('button', { name: '创建智能体' }));
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
+    expect(onCreated.mock.calls[0]?.[0]).toMatchObject({ name: '新智能体' });
   });
 
   it('guides a conclusive absence and disables creation until recheck', async () => {
@@ -435,6 +469,22 @@ describe('new agent local-login flow', () => {
     await waitFor(() => expect(api.createRole).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(screen.getByText('角色被拒绝')).toBeVisible());
     expect(screen.getByRole('textbox', { name: '名称' })).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: '创建智能体' }));
+    await waitFor(() => expect(api.createRole).toHaveBeenCalledTimes(2));
+    expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1);
+  });
+
+  it('reuses a config receipt after a whitespace-only edit produces the same normalized request', async () => {
+    api.createRole.mockRejectedValueOnce(new ApiError(422, 'role_invalid', '角色被拒绝'));
+    const user = userEvent.setup();
+    renderDialog();
+    await user.click(screen.getByRole('button', { name: '继续' }));
+    await waitFor(() => expect(screen.getByText(/检测到 2 条本机凭据/)).toBeVisible());
+    await user.type(screen.getByRole('textbox', { name: '名称' }), '新智能体');
+    await user.click(screen.getByRole('button', { name: '创建智能体' }));
+    await waitFor(() => expect(screen.getByText('角色被拒绝')).toBeVisible());
+    const description = screen.getByRole('textbox', { name: '说明（可选）' });
+    await user.type(description, ' ');
     await user.click(screen.getByRole('button', { name: '创建智能体' }));
     await waitFor(() => expect(api.createRole).toHaveBeenCalledTimes(2));
     expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1);
@@ -892,6 +942,56 @@ describe('new agent local-login flow', () => {
     expect(screen.getByText(/本机运行时发现未完成或部分失败/)).toBeVisible();
     expect(screen.queryByText('还没有可用的本机运行时')).not.toBeInTheDocument();
     expect(screen.getAllByRole('button', { name: '重新发现' }).length).toBeGreaterThan(0);
+  });
+
+  it('keeps known installs selectable when discovery is partial', async () => {
+    const candidates = [
+      {
+        kind: 'opencode' as const,
+        executablePath: '/Users/test/.opencode/bin/opencode',
+        observedPath: '/Users/test/.opencode/bin/opencode',
+        source: 'path' as const,
+        version: null,
+        adapter: { status: 'available' as const, reasonCode: 'opencode_adapter' }
+      },
+      {
+        kind: 'codex' as const,
+        executablePath: '/Users/test/.codex/bin/codex',
+        observedPath: '/Users/test/.codex/bin/codex',
+        source: 'path' as const,
+        version: null,
+        adapter: { status: 'available' as const, reasonCode: 'codex_adapter' }
+      }
+    ];
+    const user = userEvent.setup();
+    render(
+      <NewAgentDialog
+        runtimes={[]}
+        discovery={{
+          observedAt: '2026-11-21T00:00:00.000Z',
+          status: 'partial',
+          reasonCode: 'login_shell_unavailable',
+          candidates
+        }}
+        discoveryLoading={false}
+        discoveryError={null}
+        credentials={[]}
+        onClose={() => undefined}
+        onCreated={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onRuntimeRegistered={() => undefined}
+        onOpenConnections={() => undefined}
+        onOpenRuntimes={() => undefined}
+        onOpenRuntimeConfigs={() => undefined}
+      />
+    );
+    expect(screen.getByText(/本机运行时发现未完成或部分失败/)).toBeVisible();
+    const select = screen.getByLabelText('本机 Runtime 安装') as HTMLSelectElement;
+    expect(select).toBeVisible();
+    expect(select.value).toBe('');
+    expect(screen.getByRole('button', { name: '继续' })).toBeDisabled();
+    await user.selectOptions(select, `path:opencode:${candidates[0]!.executablePath}`);
+    expect(screen.getByRole('button', { name: '继续' })).toBeEnabled();
   });
 
   it('requires an explicit choice when several installations are available and never auto-switches after a loss', async () => {

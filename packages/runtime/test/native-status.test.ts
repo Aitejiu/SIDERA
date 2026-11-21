@@ -97,6 +97,76 @@ describe('OpenCode version capabilities', () => {
   });
 });
 
+describe('OpenCode preparation revalidation', () => {
+  it('rejects a same-path downgrade discovered while secret preparation is waiting', async () => {
+    const root = temporaryDirectory();
+    const workspace = path.join(root, 'workspace');
+    mkdirSync(workspace, { recursive: true });
+    const db = new Database(':memory:');
+    for (const migration of runtimeMigrations) for (const statement of migration.statements) db.exec(statement);
+    let version = 'v2.3.2';
+    let releaseSecret = () => undefined;
+    let secretStarted = false;
+    const secretGate = new Promise<void>((resolve) => { releaseSecret = resolve; });
+    const spawn = vi.fn();
+    const runtime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'runtime'),
+      probeVersion: async () => version,
+      processSpawner: { spawn } as never,
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      secretReader: {
+        async read(_context, credentialId) {
+          secretStarted = true;
+          await secretGate;
+          return { credentialId, version: 1, value: 'synthetic' };
+        }
+      }
+    });
+    try {
+      const installation = await runtime.installations.register({
+        executablePath: path.join(root, 'opencode'),
+        kind: 'opencode'
+      });
+      const pending = runtime.nativeSessions.prepare({
+        runtimeId: installation.runtimeId,
+        scopeId: '22222222-2222-4222-8222-222222222222',
+        workspaceDirectory: workspace,
+        settings: {
+          roleRevision: 1,
+          scopeId: '22222222-2222-4222-8222-222222222222',
+          authSource: 'workbench_credential',
+          credentialIds: ['33333333-3333-4333-8333-333333333333'],
+          model: { providerId: 'opencode', modelId: 'fixture' },
+          thinking: { variant: 'high' },
+          instructions: [],
+          skills: [],
+          mcp: []
+        }
+      });
+      const deadline = Date.now() + 2000;
+      while (!secretStarted && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(secretStarted).toBe(true);
+      version = 'v1.19.5';
+      await runtime.installations.register({
+        executablePath: path.join(root, 'opencode'),
+        kind: 'opencode'
+      });
+      releaseSecret();
+      await expect(pending).rejects.toMatchObject({
+        reasonCode: 'opencode_version_unsupported'
+      });
+      expect(spawn).not.toHaveBeenCalled();
+      expect(existsSync(path.join(root, 'runtime', installation.runtimeId))).toBe(false);
+    } finally {
+      await runtime.close();
+      db.close();
+    }
+  });
+});
+
 describe('OpenCode unsupported version side effects', () => {
   it('rejects preparation and model inspection before config, secret or process side effects', async () => {
     const root = temporaryDirectory();

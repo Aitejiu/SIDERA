@@ -8,6 +8,7 @@ import path from 'node:path';
 import type { RuntimeProcessRow } from './store.js';
 import type { RuntimeStore } from './store.js';
 import { RuntimeModuleError } from './errors.js';
+import { openCodeAdapterVersionSupported } from './installations.js';
 import {
   classifyOwnedObservation,
   identityComplete,
@@ -318,6 +319,7 @@ export class OpenCodeProcessManager {
   }): Promise<ManagedProcessLease> {
     for (;;) {
       if (this.#closing) throw this.#closingError();
+      this.#installationExecutable();
       const key = `${input.scopeId}:${input.snapshotHash}`;
       const existing = this.#pooled.get(key);
       if (existing?.state === 'ready') {
@@ -336,6 +338,7 @@ export class OpenCodeProcessManager {
         pending.reservations += 1;
         const pooled = await pending.promise!;
         if (this.#closing) throw this.#closingError();
+        this.#installationExecutable();
         if (pooled.state === 'ready') return this.#lease(pooled);
         await this.#lease(pooled).release();
         continue;
@@ -395,9 +398,11 @@ export class OpenCodeProcessManager {
     secretEnv?: Readonly<Record<string, string>>;
   }): Promise<PooledProcess> {
     if (this.#closing) throw this.#closingError();
-    const executable = this.#installationExecutable();
     const requestedPort = await this.#findFreePort();
     if (this.#closing) throw this.#closingError();
+    // Re-check immediately before spawn, after every await. A same-id/same-path
+    // version change during port discovery must not reach the child spawn.
+    const executable = this.#installationExecutable();
 
     const env = {
       ...envForProcess(process.env),
@@ -775,6 +780,21 @@ export class OpenCodeProcessManager {
         'runtime_not_found',
         'The runtime installation is not registered.',
         'runtime_not_registered'
+      );
+    }
+    if (!openCodeAdapterVersionSupported(installation.version)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'This OpenCode version does not declare the adapter protocol.',
+        'opencode_version_unsupported'
+      );
+    }
+    const execution = installation.capabilities.execution;
+    if (execution?.status === 'unsupported') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The selected installation does not support native execution.',
+        execution.reasonCode ?? 'execution_unsupported'
       );
     }
     return installation.executablePath;

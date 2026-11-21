@@ -10,6 +10,15 @@ import type {
   RuntimeNativeStatus
 } from '../chat/types.js';
 import { ApiError, chatApi } from '../../shared/api/client.js';
+import { beginObjectSave, completeObjectSave, useObjectSaving } from '../../app/objectSave.js';
+import {
+  CREATE_AGENT_TASK_KEY,
+  clearCreateAgentSession,
+  patchCreateAgentSave,
+  readCreateAgentForm,
+  readCreateAgentSave,
+  writeCreateAgentForm
+} from './createAgentSession.js';
 import { RuntimeInstallGuide } from '../runtimes/RuntimeInstallGuide.js';
 import { ErrorNotice, StatusBadge } from '../config/layout.js';
 
@@ -125,28 +134,40 @@ export function NewAgentDialog({
   onOpenRuntimeConfigs
 }: NewAgentDialogProps) {
   const availableChoices = useMemo(() => choices(runtimes, discovery), [discovery, runtimes]);
+  const storedForm = useRef(readCreateAgentForm()).current;
+  const storedSave = useRef(readCreateAgentSave()).current;
   const [choiceKey, setChoiceKey] = useState(() =>
-    availableChoices.length === 1 ? availableChoices[0]!.key : ''
+    storedForm?.choiceKey !== undefined && storedForm.choiceKey !== ''
+      ? storedForm.choiceKey
+      : availableChoices.length === 1
+        ? availableChoices[0]!.key
+        : ''
   );
   const [runtime, setRuntime] = useState<RuntimeInstallation | null>(null);
   const [status, setStatus] = useState<RuntimeNativeStatus | null>(null);
   const [statusLoading, setStatusLoading] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
-  const [providerId, setProviderId] = useState('');
-  const [modelId, setModelId] = useState('');
-  const [effort, setEffort] = useState('');
+  const [providerId, setProviderId] = useState(storedForm?.providerId ?? '');
+  const [modelId, setModelId] = useState(storedForm?.modelId ?? '');
+  const [effort, setEffort] = useState(storedForm?.effort ?? '');
   const [authMode, setAuthMode] = useState<'native_current' | 'workbench_credential'>(
-    'native_current'
+    storedForm?.authMode ?? 'native_current'
   );
-  const [credentialId, setCredentialId] = useState('');
-  const [name, setName] = useState('');
-  const [description, setDescription] = useState('');
-  const [instructions, setInstructions] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [createdConfigId, setCreatedConfigId] = useState<string | null>(null);
-  const [createdConfigIntent, setCreatedConfigIntent] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [credentialId, setCredentialId] = useState(storedForm?.credentialId ?? '');
+  const [name, setName] = useState(storedForm?.name ?? '');
+  const [description, setDescription] = useState(storedForm?.description ?? '');
+  const [instructions, setInstructions] = useState(storedForm?.instructions ?? '');
+  const [localBusy, setBusy] = useState(false);
+  const saving = useObjectSaving(CREATE_AGENT_TASK_KEY);
+  const busy = localBusy || saving;
+  const [error, setError] = useState<string | null>(storedSave?.error ?? null);
+  const [createdConfigId, setCreatedConfigId] = useState<string | null>(
+    storedSave?.createdConfigId ?? null
+  );
+  const [createdConfigIntent, setCreatedConfigIntent] = useState<string | null>(
+    storedSave?.createdConfigIntent ?? null
+  );
+  const [notice, setNotice] = useState<string | null>(storedSave?.notice ?? null);
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginFallback, setLoginFallback] = useState<{
     readonly runtimeId: string;
@@ -154,12 +175,44 @@ export function NewAgentDialog({
     readonly display: string;
     readonly hint?: string;
   } | null>(null);
-  const [writeUncertain, setWriteUncertain] = useState<'config' | 'role' | null>(null);
+  const [writeUncertain, setWriteUncertain] = useState<'config' | 'role' | null>(
+    storedSave?.writeUncertain ?? null
+  );
   const inspectSequence = useRef(0);
   const currentRuntimeId = useRef<string | null>(null);
   const currentChoiceKey = useRef<string>('');
   const autoPreselectSuppressed = useRef(false);
   const currentProviderId = useRef<string>('');
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    writeCreateAgentForm({
+      choiceKey,
+      providerId,
+      modelId,
+      effort,
+      authMode,
+      credentialId,
+      name,
+      description,
+      instructions
+    });
+  }, [
+    authMode,
+    choiceKey,
+    credentialId,
+    description,
+    effort,
+    instructions,
+    modelId,
+    name,
+    providerId
+  ]);
 
   const choice = availableChoices.find((item) => item.key === choiceKey);
   currentChoiceKey.current = choice?.key ?? '';
@@ -304,7 +357,6 @@ export function NewAgentDialog({
       setProviderId('');
       setModelId('');
       setEffort('');
-      setCreatedConfigId(null);
       return;
     }
     if (
@@ -446,9 +498,12 @@ export function NewAgentDialog({
       setError('工作台凭据模式需要选择一个已有的模型 Key。');
       return;
     }
+    const token = beginObjectSave(CREATE_AGENT_TASK_KEY);
+    if (token === null) return;
     setBusy(true);
     setError(null);
     setNotice(null);
+    patchCreateAgentSave({ error: null, notice: null, roleId: null, roleName: null });
     const submittedIntent = JSON.stringify({
       runtimeId: choice.runtimeId ?? runtime?.runtimeId ?? '',
       providerId,
@@ -502,6 +557,11 @@ export function NewAgentDialog({
         setCreatedConfigId(config.runtimeConfigId);
         setCreatedConfigIntent(submittedIntent);
         setNotice('运行配置已创建，后续保存失败会复用这个配置。');
+        patchCreateAgentSave({
+          createdConfigId: config.runtimeConfigId,
+          createdConfigIntent: submittedIntent,
+          notice: '运行配置已创建，后续保存失败会复用这个配置。'
+        });
       }
       const role = await chatApi.createRole({
         name: name.trim(),
@@ -509,25 +569,38 @@ export function NewAgentDialog({
         instructions: instructions.trim(),
         runtimeConfigId: configId
       });
-      onCreated(role);
+      patchCreateAgentSave({
+        roleId: role.roleId,
+        roleName: role.name,
+        error: null,
+        notice: null
+      });
+      if (mountedRef.current) {
+        clearCreateAgentSession();
+        onCreated(role);
+      }
     } catch (submitError) {
       const definiteRejection =
         submitError instanceof ApiError &&
         submitError.status >= 400 &&
         submitError.status < 500;
       if (definiteRejection) {
-        setError(
-          submitError instanceof Error ? submitError.message : String(submitError)
-        );
+        const message =
+          submitError instanceof Error ? submitError.message : String(submitError);
+        setError(message);
+        patchCreateAgentSave({ error: message });
       } else {
-        setWriteUncertain(configReceipt === null ? 'config' : 'role');
-        setError(
+        const uncertain = configReceipt === null ? 'config' : 'role';
+        const message =
           configReceipt === null
             ? '运行配置写入结果未确认：传输中断后不能按名称猜测成功。请先核对运行配置目录；确认未创建后再以新意图重试。'
-            : '角色写入结果未确认：运行配置回执已知且会复用，但角色不能自动重建。请先核对角色目录，再明确选择新的创建意图。'
-        );
+            : '角色写入结果未确认：运行配置回执已知且会复用，但角色不能自动重建。请先核对角色目录，再明确选择新的创建意图。';
+        setWriteUncertain(uncertain);
+        setError(message);
+        patchCreateAgentSave({ writeUncertain: uncertain, error: message });
       }
     } finally {
+      completeObjectSave(token);
       setBusy(false);
     }
   };
@@ -547,6 +620,17 @@ export function NewAgentDialog({
   useEffect(() => {
     if (step === 1) workspaceRef.current?.focus();
   }, [step]);
+  useEffect(() => {
+    if (saving) return;
+    const latest = readCreateAgentSave();
+    if (latest === undefined) return;
+    setCreatedConfigId(latest.createdConfigId);
+    setCreatedConfigIntent(latest.createdConfigIntent);
+    setWriteUncertain(latest.writeUncertain);
+    setError(latest.error);
+    setNotice(latest.notice);
+  }, [saving]);
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !busy) onClose();
@@ -665,7 +749,15 @@ export function NewAgentDialog({
               onClick={() => {
                 setWriteUncertain(null);
                 if (writeUncertain === 'config') setCreatedConfigId(null);
+                setCreatedConfigIntent(writeUncertain === 'config' ? null : createdConfigIntent);
                 setError(null);
+                patchCreateAgentSave({
+                  writeUncertain: null,
+                  error: null,
+                  ...(writeUncertain === 'config'
+                    ? { createdConfigId: null, createdConfigIntent: null }
+                    : {})
+                });
               }}
             >
               确认未创建，以新意图重试
@@ -690,28 +782,19 @@ export function NewAgentDialog({
               <p role="status">正在发现本机运行时…</p>
             ) : discoveryError ? (
               <ErrorNotice message={discoveryError} onRetry={onRefreshDiscovery} />
-            ) : discovery !== null && discovery.status !== 'complete' ? (
-              <div className="config-notice" role="status">
-                <AlertTriangle size={15} aria-hidden="true" />
-                <span>本机运行时发现未完成或部分失败；请重新发现后再判断是否安装。</span>
-                <button type="button" className="quiet-button" onClick={onRefreshDiscovery}>
-                  重新发现
-                </button>
-              </div>
-            ) : availableChoices.length === 0 ? (
-              <div className="config-notice" role="status">
-                <AlertTriangle size={15} aria-hidden="true" />
-                <RuntimeInstallGuide />
-                <span>没有发现可用安装。可在运行时目录查看检测结果或手动登记。</span>
-                <button type="button" className="quiet-button" onClick={onOpenRuntimes}>
-                  打开运行时目录
-                </button>
-                <button type="button" className="quiet-button" onClick={onOpenConnections}>
-                  打开连接
-                </button>
-              </div>
             ) : (
               <>
+                {discovery !== null && discovery.status !== 'complete' ? (
+                  <div className="config-notice" role="status">
+                    <AlertTriangle size={15} aria-hidden="true" />
+                    <span>本机运行时发现未完成或部分失败；已知安装仍可选择，请重新发现确认真实结果。</span>
+                    <button type="button" className="quiet-button" onClick={onRefreshDiscovery}>
+                      重新发现
+                    </button>
+                  </div>
+                ) : null}
+                {availableChoices.length > 0 ? (
+                  <>
                 <label className="field">
                   <span>选择 Runtime 安装</span>
                   <select
@@ -730,7 +813,6 @@ export function NewAgentDialog({
                       setProviderId('');
                       setModelId('');
                       setEffort('');
-                      setCreatedConfigId(null);
                       setLoginFallback(null);
                     }}
                   >
@@ -752,6 +834,20 @@ export function NewAgentDialog({
                     重新检查此安装
                   </button>
                 )}
+              </>
+                ) : discovery !== null && discovery.status === 'complete' ? (
+                  <div className="config-notice" role="status">
+                    <AlertTriangle size={15} aria-hidden="true" />
+                    <RuntimeInstallGuide />
+                    <span>没有发现可用安装。可在运行时目录查看检测结果或手动登记。</span>
+                    <button type="button" className="quiet-button" onClick={onOpenRuntimes}>
+                      打开运行时目录
+                    </button>
+                    <button type="button" className="quiet-button" onClick={onOpenConnections}>
+                      打开连接
+                    </button>
+                  </div>
+                ) : null}
               </>
             )}
           </div>
@@ -822,8 +918,7 @@ export function NewAgentDialog({
                           setProviderId(event.target.value);
                           setModelId(nextModel?.modelId ?? '');
                           setEffort(nextModel?.defaultEffort ?? nextModel?.efforts?.[0] ?? '');
-                          setCreatedConfigId(null);
-                          void inspect(runtime, event.target.value);
+                              void inspect(runtime, event.target.value);
                         }}
                       >
                         {providers.map((provider) => (
@@ -841,8 +936,7 @@ export function NewAgentDialog({
                           const next = models.find((model) => model.modelId === event.target.value);
                           setModelId(event.target.value);
                           setEffort(next?.defaultEffort ?? next?.efforts?.[0] ?? '');
-                          setCreatedConfigId(null);
-                        }}
+                            }}
                       >
                         {models.map((model) => (
                           <option key={model.modelId} value={model.modelId}>
@@ -865,8 +959,7 @@ export function NewAgentDialog({
                           value={effort}
                           onChange={(event) => {
                             setEffort(event.target.value);
-                            setCreatedConfigId(null);
-                          }}
+                                }}
                         >
                           {efforts.map((value) => (
                             <option key={value} value={value}>{value}</option>
@@ -886,8 +979,7 @@ export function NewAgentDialog({
                         checked={authMode === 'native_current'}
                         onChange={() => {
                           setAuthMode('native_current');
-                          setCreatedConfigId(null);
-                        }}
+                            }}
                       />
                       <span>使用本机当前账号</span>
                     </label>
@@ -983,8 +1075,7 @@ export function NewAgentDialog({
                         checked={authMode === 'workbench_credential'}
                         onChange={() => {
                           setAuthMode('workbench_credential');
-                          setCreatedConfigId(null);
-                        }}
+                            }}
                       />
                       <span>改用一个工作台管理的模型 Key</span>
                     </label>
@@ -1006,8 +1097,7 @@ export function NewAgentDialog({
                               value={credentialId}
                               onChange={(event) => {
                                 setCredentialId(event.target.value);
-                                setCreatedConfigId(null);
-                              }}
+                                        }}
                             >
                               <option value="">选择凭据</option>
                               {eligibleCredentials.map((credential) => (
@@ -1044,8 +1134,6 @@ export function NewAgentDialog({
                 maxLength={200}
                 onChange={(event) => {
                   setName(event.target.value);
-                  setCreatedConfigId(null);
-                  setCreatedConfigIntent(null);
                 }}
                 autoFocus
               />
@@ -1059,8 +1147,6 @@ export function NewAgentDialog({
                 maxLength={4000}
                 onChange={(event) => {
                   setDescription(event.target.value);
-                  setCreatedConfigId(null);
-                  setCreatedConfigIntent(null);
                 }}
               />
             </label>
