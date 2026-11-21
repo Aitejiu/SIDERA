@@ -49,6 +49,8 @@ import type { ManagedProcess, ManagedProcessLease } from './process.js';
 import { OpenCodeProcessManager, type RuntimeProcessSpawner } from './process.js';
 import { defaultNativeDataDirectory, nativeDatabasePath } from './native-status.js';
 import { RuntimeStore, type RuntimeSessionRow } from './store.js';
+import type { RuntimeNativeFacade } from './native-facade.js';
+import { CodexNativeService } from './codex-service.js';
 import { ModelInspectionService } from './model-inspection.js';
 import {
   nativeToPublicRules,
@@ -239,6 +241,8 @@ export interface NativeServiceOptions {
   readonly dataRoot: string;
   readonly nativeDataDirectory?: string;
   readonly nativeProviderDefinitions?: Readonly<Record<string, unknown>>;
+  readonly codexHomeDirectory?: string;
+  readonly codexEnvironment?: Readonly<Record<string, string>>;
   readonly secretReader: RuntimeSecretReader;
   readonly resourceReader?: RuntimeResourceReader;
   readonly authorizer: RuntimeAuthorizer;
@@ -2962,6 +2966,8 @@ export interface NativeDispatcherOptions {
   readonly dataRoot: string;
   readonly nativeDataDirectory?: string;
   readonly nativeProviderDefinitions?: Readonly<Record<string, unknown>>;
+  readonly codexHomeDirectory?: string;
+  readonly codexEnvironment?: Readonly<Record<string, string>>;
   readonly secretReader: RuntimeSecretReader;
   readonly resourceReader?: RuntimeResourceReader;
   readonly authorizer: RuntimeAuthorizer;
@@ -2988,7 +2994,7 @@ export class RuntimeNativeSessionDispatcher
   implements RuntimeNativeSessionService, NativeExecutionPortProvider
 {
   readonly #options: NativeDispatcherOptions;
-  readonly #facades = new Map<string, RuntimeNativeService>();
+  readonly #facades = new Map<string, RuntimeNativeFacade>();
   #closing = false;
   #disposePromise: Promise<void> | undefined;
 
@@ -2996,7 +3002,7 @@ export class RuntimeNativeSessionDispatcher
     this.#options = options;
   }
 
-  #facade(runtimeId: string): RuntimeNativeService {
+  #facade(runtimeId: string): RuntimeNativeFacade {
     if (this.#closing) {
       throw new RuntimeModuleError(
         'runtime_unavailable',
@@ -3020,6 +3026,27 @@ export class RuntimeNativeSessionDispatcher
         'The selected runtime installation is not registered.',
         'runtime_not_registered'
       );
+    }
+    if (installation.kind === 'codex') {
+      const codex = new CodexNativeService({
+        store: this.#options.store,
+        runtimeId,
+        dataRoot: this.#options.dataRoot,
+        ...(this.#options.codexHomeDirectory === undefined
+          ? {}
+          : { codexHomeDirectory: this.#options.codexHomeDirectory }),
+        ...(this.#options.codexEnvironment === undefined
+          ? {}
+          : { codexEnvironment: this.#options.codexEnvironment }),
+        ...(this.#options.processSpawner === undefined
+          ? {}
+          : { processSpawner: this.#options.processSpawner }),
+        authorizer: this.#options.authorizer,
+        ...(this.#options.now === undefined ? {} : { now: this.#options.now }),
+        ...(this.#options.idFactory === undefined ? {} : { idFactory: this.#options.idFactory })
+      });
+      this.#facades.set(runtimeId, codex);
+      return codex;
     }
     if (installation.kind !== 'opencode') {
       throw new RuntimeModuleError(

@@ -409,12 +409,21 @@ export interface RuntimeNativeStatus {
   readonly executablePath: string;
   readonly executableVersion: string;
   readonly checkedAt: string;
-  readonly models: readonly { readonly providerId: string; readonly modelId: string }[];
+  readonly models: readonly {
+    readonly providerId: string;
+    readonly modelId: string;
+    readonly displayName?: string;
+    readonly defaultEffort?: string;
+    readonly efforts?: readonly string[];
+    readonly catalogSource?: 'live' | 'bundled' | 'unconfirmed';
+    readonly isDefault?: boolean;
+  }[];
   readonly auth?: {
     readonly providerId: string;
     readonly status: RuntimeNativeAuthStatus;
     readonly reasonCode?: string;
     readonly connectionCount?: number;
+    readonly requiredEnvKey?: string;
   };
   readonly login?: {
     readonly executablePath: string;

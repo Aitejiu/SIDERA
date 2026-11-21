@@ -92,7 +92,7 @@ describe('runtime discovery', () => {
     renderPage();
     fireEvent.click(screen.getByRole('button', { name: '登记此安装' }));
     expect(screen.getByRole('dialog')).toBeVisible();
-    expect(screen.getByPlaceholderText('/usr/local/bin/opencode')).toHaveValue('/opt/homebrew/bin/opencode');
+    expect(screen.getByPlaceholderText(/\/usr\/local\/bin\/opencode/)).toHaveValue('/opt/homebrew/bin/opencode');
     fireEvent.click(screen.getByRole('button', { name: '取消' }));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '暂不支持执行' }));
@@ -111,7 +111,7 @@ describe('runtime discovery', () => {
     expect(screen.getByText('未发现本机运行时')).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: '手动指定路径' }));
     expect(screen.getByRole('dialog')).toBeVisible();
-    expect(screen.getByPlaceholderText('/usr/local/bin/opencode')).toHaveValue('');
+    expect(screen.getByPlaceholderText(/\/usr\/local\/bin\/opencode/)).toHaveValue('');
   });
 
   it('surfaces partial discovery without hiding candidates and refreshes on demand', () => {

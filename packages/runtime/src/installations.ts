@@ -31,18 +31,40 @@ async function runVersion(executablePath: string): Promise<string> {
       timeout: 10_000,
       windowsHide: true
     });
-    const match = stdout.match(/(\d+\.\d+\.\d+)/);
+    const match = stdout.match(/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/);
     if (!match) throw new Error('version not reported');
     return `v${match[1]}`;
   } catch (error) {
     throw new RuntimeModuleError(
       'runtime_unavailable',
-      `Could not read the OpenCode version at '${executablePath}': ${
+      `Could not read the runtime version at '${executablePath}': ${
         error instanceof Error ? error.message : String(error)
       }`,
       'installation_probe_failed'
     );
   }
+}
+
+function capabilitiesFor(kind: string): RuntimeInstallation['capabilities'] {
+  if (kind === 'codex') {
+    return {
+      version: capability('supported', 'version-probed'),
+      metadata: capability('supported', 'codex-native-metadata'),
+      session: capability('supported', 'codex-app-server-thread'),
+      move: capability('unsupported', 'codex_session_move_unsupported'),
+      execution: capability('supported', 'codex-app-server-turn'),
+      approvals: capability('unsupported', 'codex_approvals_unsupported'),
+      resources: capability('unsupported', 'codex_resources_unsupported')
+    };
+  }
+  return {
+    version: capability('supported', 'version-probed'),
+    metadata: capability('supported', 'w04a'),
+    session: capability('supported', 'w04a'),
+    move: capability('supported', 'w04a'),
+    execution: capability('unconfirmed', 'w04b-pending'),
+    approvals: capability('unconfirmed', 'w04b-pending')
+  };
 }
 
 export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry {
@@ -79,7 +101,7 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
         'invalid_runtime_kind'
       );
     }
-    if (kind !== 'opencode') {
+    if (kind !== 'opencode' && kind !== 'codex') {
       throw new RuntimeModuleError(
         'runtime_unavailable',
         `Runtime kind '${kind}' is not supported by this build.`,
@@ -108,6 +130,13 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
       );
     }
     if (existing) {
+      if (existing.kind !== kind) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          `The executable at '${executablePath}' is already registered as '${existing.kind}'.`,
+          'runtime_kind_conflict'
+        );
+      }
       if (existing.version === version) return existing;
       return this.#store.updateInstallationVersion(existing.runtimeId, version) ?? existing;
     }
@@ -116,14 +145,7 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
       kind,
       executablePath,
       version,
-      capabilities: {
-        version: capability('supported', 'version-probed'),
-        metadata: capability('supported', 'w04a'),
-        session: capability('supported', 'w04a'),
-        move: capability('supported', 'w04a'),
-        execution: capability('unconfirmed', 'w04b-pending'),
-        approvals: capability('unconfirmed', 'w04b-pending')
-      },
+      capabilities: capabilitiesFor(kind),
       registeredAt: this.#now()
     };
     return this.#store.createInstallation(installation);

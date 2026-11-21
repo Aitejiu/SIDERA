@@ -24,6 +24,8 @@ import {
 export interface RuntimeChildProcess {
   /** Undefined until (or unless) the OS assigns a pid. */
   readonly pid?: number;
+  /** Present only for spawners that open an owned stdin lane. */
+  readonly stdin?: NodeJS.WritableStream;
   readonly stdout: NodeJS.ReadableStream;
   readonly stderr: NodeJS.ReadableStream;
   kill(signal?: NodeJS.Signals): boolean;
@@ -48,7 +50,7 @@ class NodeProcessSpawner implements RuntimeProcessSpawner {
     return spawn(command, args, {
       cwd: options.cwd,
       env: options.env,
-      stdio: ['ignore', 'pipe', 'pipe']
+      stdio: ['pipe', 'pipe', 'pipe']
     });
   }
 }

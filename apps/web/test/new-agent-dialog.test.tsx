@@ -224,7 +224,7 @@ describe('new agent local-login flow', () => {
     const user = userEvent.setup();
     renderDialog();
     await user.click(screen.getByRole('button', { name: '使用此安装并检查' }));
-    await waitFor(() => expect(screen.getByText(/本机尚无 OpenCode 账号库/)).toBeVisible());
+    await waitFor(() => expect(screen.getByText(/本机尚无该 Runtime 的账号库/)).toBeVisible());
     expect(screen.getByText(/auth login/)).toBeVisible();
     expect(screen.queryByRole('combobox', { name: 'Provider' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '创建智能体' })).toBeDisabled();
@@ -304,6 +304,149 @@ describe('new agent local-login flow', () => {
     await user.click(screen.getByRole('button', { name: '创建智能体' }));
     await waitFor(() => expect(api.createRole).toHaveBeenCalledTimes(2));
     expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1);
+  });
+
+
+  it('saves a Codex model with its per-model effort and keeps the Workbench-key path hidden', async () => {
+    const codexRuntime: RuntimeInstallation = {
+      ...runtime,
+      runtimeId: '44444444-1111-4111-8111-111111111111',
+      kind: 'codex',
+      executablePath: '/Users/test/.codex/bin/codex'
+    };
+    const codexStatus = (providerId?: string): RuntimeNativeStatus => ({
+      runtimeId: codexRuntime.runtimeId,
+      executablePath: codexRuntime.executablePath,
+      executableVersion: 'v0.170.0',
+      checkedAt: '2026-11-21T00:00:00.000Z',
+      nativeStore: { status: 'ready' },
+      models: [
+        {
+          providerId: 'openai',
+          modelId: 'gpt-6.2-sol',
+          displayName: 'GPT-6.2 Sol',
+          defaultEffort: 'low',
+          efforts: ['low', 'medium', 'high', 'xhigh'],
+          catalogSource: 'live',
+          isDefault: true
+        }
+      ],
+      ...(providerId === undefined
+        ? {}
+        : {
+            auth: {
+              providerId,
+              status: 'present' as const,
+              reasonCode: 'native_account_present'
+            }
+          })
+    });
+    api.nativeStatus.mockImplementation(async (_runtimeId: string, providerId?: string) =>
+      codexStatus(providerId)
+    );
+    const user = userEvent.setup();
+    render(
+      <NewAgentDialog
+        runtimes={[codexRuntime]}
+        discovery={{ observedAt: '2026-11-21T00:00:00.000Z', status: 'complete', candidates: [] }}
+        discoveryLoading={false}
+        discoveryError={null}
+        credentials={[]}
+        onClose={() => undefined}
+        onCreated={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onRuntimeRegistered={() => undefined}
+        onOpenConnections={() => undefined}
+        onOpenRuntimes={() => undefined}
+        onOpenRuntimeConfigs={() => undefined}
+      />
+    );
+    api.nativeStatus.mockImplementation(async (_runtimeId: string, providerId?: string) => ({
+      ...codexStatus(providerId),
+      ...(providerId === undefined
+        ? {}
+        : {
+            auth: {
+              providerId,
+              status: 'present' as const,
+              reasonCode: 'native_provider_no_openai_auth'
+            }
+          })
+    }));
+    await user.click(screen.getByRole('button', { name: '使用此安装并检查' }));
+    await waitFor(() => expect(screen.getByRole('combobox', { name: '推理强度' })).toHaveValue('low'));
+    expect(screen.getByText('本机 Provider 已配置，不需要 OpenAI 账号')).toBeVisible();
+    expect(screen.queryByText('改用一个工作台管理的模型 Key')).not.toBeInTheDocument();
+    await user.selectOptions(screen.getByRole('combobox', { name: '推理强度' }), 'high');
+    await user.type(screen.getByRole('textbox', { name: '名称' }), 'Codex Agent');
+    await user.click(screen.getByRole('button', { name: '创建智能体' }));
+    await waitFor(() => expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1));
+    expect(api.createRuntimeConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        authSource: 'native_current',
+        model: { providerId: 'openai', modelId: 'gpt-6.2-sol' },
+        thinking: { variant: 'high' }
+      })
+    );
+    expect((api.createRuntimeConfig.mock.calls[0]![0] as Record<string, unknown>).credentialIds).toBeUndefined();
+  });
+
+
+  it('shows a custom Codex provider env-var requirement instead of an OpenAI login', async () => {
+    const codexRuntime: RuntimeInstallation = {
+      ...runtime,
+      runtimeId: '55555555-1111-4111-8111-111111111111',
+      kind: 'codex',
+      executablePath: '/Users/test/.codex/bin/codex'
+    };
+    api.nativeStatus.mockImplementation(async (_runtimeId: string, providerId?: string) => ({
+      runtimeId: codexRuntime.runtimeId,
+      executablePath: codexRuntime.executablePath,
+      executableVersion: 'v0.170.0',
+      checkedAt: '2026-11-21T00:00:00.000Z',
+      nativeStore: { status: 'ready' },
+      models: [
+        {
+          providerId: 'wbfixture',
+          modelId: 'gpt-6.2-sol',
+          defaultEffort: 'low',
+          efforts: ['low', 'high'],
+          catalogSource: 'live'
+        }
+      ],
+      ...(providerId === undefined
+        ? {}
+        : {
+            auth: {
+              providerId,
+              status: 'absent' as const,
+              reasonCode: 'native_provider_env_missing',
+              requiredEnvKey: 'WB_FIXTURE_API_KEY'
+            }
+          })
+    }));
+    const user = userEvent.setup();
+    render(
+      <NewAgentDialog
+        runtimes={[codexRuntime]}
+        discovery={{ observedAt: '2026-11-21T00:00:00.000Z', status: 'complete', candidates: [] }}
+        discoveryLoading={false}
+        discoveryError={null}
+        credentials={[]}
+        onClose={() => undefined}
+        onCreated={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onRuntimeRegistered={() => undefined}
+        onOpenConnections={() => undefined}
+        onOpenRuntimes={() => undefined}
+        onOpenRuntimeConfigs={() => undefined}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: '使用此安装并检查' }));
+    await waitFor(() => expect(document.body.textContent).toContain('本机 Provider 需要环境变量'));
+    expect(document.body.textContent).toContain('WB_FIXTURE_API_KEY');
+    expect(screen.queryByText(/需要在终端完成官方登录/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '创建智能体' })).toBeDisabled();
   });
 
   it('reuses a created config when only the role write fails', async () => {

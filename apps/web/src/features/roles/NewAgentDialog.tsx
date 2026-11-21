@@ -71,14 +71,27 @@ function choices(
   return result;
 }
 
-function authLabel(status: RuntimeNativeStatus | null): string {
+function authLabel(status: RuntimeNativeStatus | null, kind: string | undefined): string {
+  const runtimeName = kind === 'codex' ? 'Codex' : 'OpenCode';
   if (status?.auth === undefined) return '尚未检查';
   switch (status.auth.status) {
     case 'present':
+      if (status.auth.reasonCode === 'native_provider_env_present') {
+        return `本机 Provider 环境变量已配置${status.auth.requiredEnvKey ? `（${status.auth.requiredEnvKey}）` : ''}`;
+      }
+      if (status.auth.reasonCode === 'native_provider_no_auth') {
+        return '本机 Provider 无需账号';
+      }
+      if (status.auth.reasonCode === 'native_provider_no_openai_auth') {
+        return '本机 Provider 已配置，不需要 OpenAI 账号';
+      }
       return status.auth.connectionCount !== undefined && status.auth.connectionCount > 1
-        ? `检测到 ${status.auth.connectionCount} 条本机凭据，由 OpenCode 选择当前账号`
-        : '使用 OpenCode 本机当前账号';
+        ? `检测到 ${status.auth.connectionCount} 条本机凭据，由 ${runtimeName} 选择当前账号`
+        : `使用 ${runtimeName} 本机当前账号`;
     case 'absent':
+      if (status.auth.reasonCode === 'native_provider_env_missing') {
+        return `本机 Provider 需要环境变量 ${status.auth.requiredEnvKey ?? ''}（当前宿主未提供）`.trim();
+      }
       return '未检测到该 Provider 的本机登录';
     case 'invalid':
       return '本机登录需要重新认证';
@@ -113,6 +126,7 @@ export function NewAgentDialog({
   const [statusError, setStatusError] = useState<string | null>(null);
   const [providerId, setProviderId] = useState('');
   const [modelId, setModelId] = useState('');
+  const [effort, setEffort] = useState('');
   const [authMode, setAuthMode] = useState<'native_current' | 'workbench_credential'>(
     'native_current'
   );
@@ -139,6 +153,9 @@ export function NewAgentDialog({
     () => (status?.models ?? []).filter((model) => model.providerId === providerId),
     [providerId, status]
   );
+  const selectedModel = models.find((model) => model.modelId === modelId);
+  const efforts = selectedModel?.efforts ?? [];
+  const isCodex = runtime?.kind === 'codex';
   const eligibleCredentials = credentials.filter(
     (credential) =>
       credential.status === 'active' &&
@@ -166,6 +183,11 @@ export function NewAgentDialog({
       setProviderId(nextProvider);
       const nextModels = next.models.filter((model) => model.providerId === nextProvider);
       setModelId(nextModels[0]?.modelId ?? '');
+      setEffort(
+        nextModels[0]?.defaultEffort ??
+          nextModels[0]?.efforts?.[0] ??
+          ''
+      );
       if (selectedProvider === undefined && nextProvider !== '') {
         const withAuth = await chatApi.nativeStatus(target.runtimeId, nextProvider);
         if (token !== inspectSequence.current || currentRuntimeId.current !== target.runtimeId) return;
@@ -216,6 +238,12 @@ export function NewAgentDialog({
   };
 
   useEffect(() => {
+    if (runtime?.kind === 'codex' && authMode !== 'native_current') {
+      setAuthMode('native_current');
+    }
+  }, [authMode, runtime]);
+
+  useEffect(() => {
     if (availableChoices.length === 0) return;
     if (!availableChoices.some((item) => item.key === choiceKey)) {
       setChoiceKey(availableChoices[0]!.key);
@@ -226,7 +254,7 @@ export function NewAgentDialog({
   const submit = async () => {
     if (busy || writeUncertain !== null) return;
     if (choice === undefined) {
-      setError('没有可用的 OpenCode 安装。');
+      setError('没有可用的本机安装。');
       return;
     }
     if (name.trim() === '') {
@@ -238,7 +266,7 @@ export function NewAgentDialog({
       return;
     }
     if (authMode === 'native_current' && status?.auth?.status !== 'present') {
-      setError('本机当前账号尚未确认可用；请先完成 OpenCode 登录并重新检查，或改用工作台凭据。');
+      setError('本机当前账号尚未确认可用；请先完成官方登录并重新检查。');
       return;
     }
     if (authMode === 'workbench_credential' && selectedCredential === undefined) {
@@ -281,6 +309,9 @@ export function NewAgentDialog({
           runtimeId: target.runtimeId,
           model,
           authSource: authMode,
+          ...(efforts.length > 0 && effort.trim() !== ''
+            ? { thinking: { variant: effort.trim() } }
+            : {}),
           ...(authMode === 'workbench_credential' && selectedCredential !== undefined
             ? { credentialIds: [selectedCredential.credentialId] }
             : {})
@@ -327,7 +358,7 @@ export function NewAgentDialog({
   return (
     <Dialog
       title="新建智能体"
-      description="从本机发现的 OpenCode 安装开始；默认使用该工具自己的本机登录。保存角色不会创建 Chat、Session 或模型请求。"
+      description="从本机发现的安装开始；默认使用该工具自己的本机登录。保存角色不会创建 Chat、Session 或模型请求。"
       onClose={onClose}
       busy={busy}
       footer={
@@ -395,7 +426,7 @@ export function NewAgentDialog({
             ) : availableChoices.length === 0 ? (
               <div className="config-notice" role="status">
                 <AlertTriangle size={15} aria-hidden="true" />
-                <span>没有发现可用 OpenCode。可在运行时目录查看检测结果或手动登记。</span>
+                <span>没有发现可用安装。可在运行时目录查看检测结果或手动登记。</span>
                 <button type="button" className="quiet-button" onClick={onOpenRuntimes}>
                   打开运行时目录
                 </button>
@@ -420,6 +451,7 @@ export function NewAgentDialog({
                       setStatusLoading(false);
                       setProviderId('');
                       setModelId('');
+                      setEffort('');
                       setCreatedConfigId(null);
                     }}
                   >
@@ -461,10 +493,10 @@ export function NewAgentDialog({
                       <AlertTriangle size={15} aria-hidden="true" />
                       <span>
                         {status.nativeStore.status === 'missing'
-                          ? '本机尚无 OpenCode 账号库。请由你在终端完成官方登录，然后无需 Provider 直接刷新。'
+                          ? '本机尚无该 Runtime 的账号库。请由你在终端完成官方登录，然后无需 Provider 直接刷新。'
                           : status.nativeStore.status === 'unreadable'
-                            ? '本机 OpenCode 账号库不可读；不会把它当作未登录，也不会创建另一份数据库。'
-                            : '无法确认本机 OpenCode 账号库；不会猜测账号状态。'}
+                            ? '本机账号库不可读；不会把它当作未登录，也不会创建另一份数据库。'
+                            : '无法确认本机账号库；不会猜测账号状态。'}
                       </span>
                       {status.nativeStore.status === 'missing' && login ? (
                         <code>{login.display}</code>
@@ -492,10 +524,12 @@ export function NewAgentDialog({
                         disabled={busy || statusLoading}
                         value={providerId}
                         onChange={(event) => {
-                          setProviderId(event.target.value);
-                          setModelId(
-                            status?.models.find((model) => model.providerId === event.target.value)?.modelId ?? ''
+                          const nextModel = status?.models.find(
+                            (model) => model.providerId === event.target.value
                           );
+                          setProviderId(event.target.value);
+                          setModelId(nextModel?.modelId ?? '');
+                          setEffort(nextModel?.defaultEffort ?? nextModel?.efforts?.[0] ?? '');
                           setCreatedConfigId(null);
                           void inspect(runtime, event.target.value);
                         }}
@@ -512,15 +546,42 @@ export function NewAgentDialog({
                         disabled={busy || statusLoading}
                         value={modelId}
                         onChange={(event) => {
+                          const next = models.find((model) => model.modelId === event.target.value);
                           setModelId(event.target.value);
+                          setEffort(next?.defaultEffort ?? next?.efforts?.[0] ?? '');
                           setCreatedConfigId(null);
                         }}
                       >
                         {models.map((model) => (
-                          <option key={model.modelId} value={model.modelId}>{model.modelId}</option>
+                          <option key={model.modelId} value={model.modelId}>
+                            {model.displayName ?? model.modelId}
+                          </option>
                         ))}
                       </select>
                     </label>
+                    {selectedModel?.catalogSource === 'bundled' ? (
+                      <div className="config-notice" role="status">
+                        该模型目录来自所选安装的离线快照，未确认当前账号的可用范围。
+                      </div>
+                    ) : null}
+                    {efforts.length > 0 ? (
+                      <label className="field">
+                        <span>推理强度</span>
+                        <select
+                          aria-label="推理强度"
+                          disabled={busy || statusLoading}
+                          value={effort}
+                          onChange={(event) => {
+                            setEffort(event.target.value);
+                            setCreatedConfigId(null);
+                          }}
+                        >
+                          {efforts.map((value) => (
+                            <option key={value} value={value}>{value}</option>
+                          ))}
+                        </select>
+                      </label>
+                    ) : null}
                   </div>
                   ) : null}
 
@@ -535,13 +596,13 @@ export function NewAgentDialog({
                           setCreatedConfigId(null);
                         }}
                       />
-                      <span>使用 OpenCode 本机当前账号</span>
+                      <span>使用本机当前账号</span>
                     </label>
                     {authMode === 'native_current' ? (
                       <div className="config-readonly" role="status">
-                        {authLabel(status)}
+                        {authLabel(status, runtime?.kind)}
                         {status?.auth?.reasonCode === 'multiple_native_connections'
-                          ? '（不猜测第一条；由 OpenCode 解析当前账号）'
+                          ? '（不猜测第一条；由该 Runtime 解析当前账号）'
                           : ''}
                       </div>
                     ) : null}
@@ -551,14 +612,28 @@ export function NewAgentDialog({
                     {authMode === 'native_current' && status?.auth?.status === 'absent' ? (
                       <div className="config-notice" role="status">
                         <Terminal size={15} aria-hidden="true" />
-                        <span>需要在终端完成官方登录，工作台不会代替你登录或收集密码。</span>
-                        {login ? <code>{login.display}</code> : null}
+                        {status.auth.reasonCode === 'native_provider_env_missing' ? (
+                          <span>
+                            当前工作台宿主未向 Codex 子进程提供 Provider 需要的环境变量{' '}
+                            {status.auth.requiredEnvKey ? (
+                              <code>{status.auth.requiredEnvKey}</code>
+                            ) : null}
+                            。可在启动工作台的宿主环境中设置，或由宿主显式注入后重新检查；不会改用 OpenAI 登录。
+                          </span>
+                        ) : (
+                          <>
+                            <span>需要在终端完成官方登录，工作台不会代替你登录或收集密码。</span>
+                            {login ? <code>{login.display}</code> : null}
+                          </>
+                        )}
                         <button
                           type="button"
                           className="quiet-button"
                           onClick={() => void inspect(runtime, providerId)}
                         >
-                          已登录，重新检查
+                          {status.auth.reasonCode === 'native_provider_env_missing'
+                            ? '重新检查'
+                            : '已登录，重新检查'}
                         </button>
                       </div>
                     ) : null}
@@ -598,6 +673,7 @@ export function NewAgentDialog({
                       </div>
                     ) : null}
 
+                    {!isCodex ? (
                     <label className="config-check">
                       <input
                         type="radio"
@@ -610,7 +686,8 @@ export function NewAgentDialog({
                       />
                       <span>改用一个工作台管理的模型 Key</span>
                     </label>
-                    {authMode === 'workbench_credential' ? (
+                    ) : null}
+                    {!isCodex && authMode === 'workbench_credential' ? (
                       <>
                         {eligibleCredentials.length === 0 ? (
                           <div className="config-notice" role="status">

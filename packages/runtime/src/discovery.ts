@@ -77,11 +77,11 @@ interface CachedLoginShellResult {
 }
 
 function adapterFor(kind: string): RuntimeDiscoveryAdapter {
-  const status: RuntimeDiscoveryAdapterStatus =
-    kind === 'opencode' ? 'available' : 'not_implemented';
+  const available = kind === 'opencode' || kind === 'codex';
+  const status: RuntimeDiscoveryAdapterStatus = available ? 'available' : 'not_implemented';
   return {
     status,
-    reasonCode: status === 'available' ? 'opencode_adapter' : 'adapter_not_implemented'
+    reasonCode: available ? `${kind}_adapter` : 'adapter_not_implemented'
   };
 }
 

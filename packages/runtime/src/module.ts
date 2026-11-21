@@ -33,6 +33,8 @@ import {
 import { RuntimeModuleError, type RuntimeModuleErrorCode } from './errors.js';
 import { LocalRuntimeDiscovery } from './discovery.js';
 import { OpenCodeNativeStatusService } from './native-status.js';
+import { CodexNativeStatusService } from './native-status-codex.js';
+import { RuntimeNativeStatusRouter } from './native-status-router.js';
 import { OpenCodeInstallationRegistry } from './installations.js';
 import { runtimeMigrations, type ModuleMigration } from './migrations.js';
 import { RuntimeNativeSessionDispatcher } from './native-service.js';
@@ -110,6 +112,8 @@ export interface RuntimeModuleOptions {
   readonly dataRoot?: string;
   readonly nativeDataDirectory?: string;
   readonly nativeProviderDefinitions?: Readonly<Record<string, unknown>>;
+  readonly codexHomeDirectory?: string;
+  readonly codexEnvironment?: Readonly<Record<string, string>>;
   readonly secretReader?: RuntimeSecretReader;
   readonly resourceReader?: RuntimeResourceReader;
   readonly authorizer?: RuntimeAuthorizer;
@@ -328,6 +332,12 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
       ...(options.nativeProviderDefinitions === undefined
         ? {}
         : { nativeProviderDefinitions: options.nativeProviderDefinitions }),
+      ...(options.codexHomeDirectory === undefined
+        ? {}
+        : { codexHomeDirectory: options.codexHomeDirectory }),
+      ...(options.codexEnvironment === undefined
+        ? {}
+        : { codexEnvironment: options.codexEnvironment }),
       secretReader: options.secretReader,
       ...(options.resourceReader === undefined
         ? {}
@@ -377,17 +387,32 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
 
   const nativeStatus: RuntimeNativeStatusService =
     store && options.dataRoot && options.authorizer
-      ? new OpenCodeNativeStatusService({
+      ? new RuntimeNativeStatusRouter({
           store,
-          dataRoot: options.dataRoot,
-          authorizer: options.authorizer,
-          ...(options.nativeDataDirectory === undefined
-            ? {}
-            : { nativeDataDirectory: options.nativeDataDirectory }),
-          ...(options.nativeProviderDefinitions === undefined
-            ? {}
-            : { providerDefinitions: options.nativeProviderDefinitions }),
-          ...(options.clock === undefined ? {} : { now: options.clock })
+          opencode: new OpenCodeNativeStatusService({
+            store,
+            dataRoot: options.dataRoot,
+            authorizer: options.authorizer,
+            ...(options.nativeDataDirectory === undefined
+              ? {}
+              : { nativeDataDirectory: options.nativeDataDirectory }),
+            ...(options.nativeProviderDefinitions === undefined
+              ? {}
+              : { providerDefinitions: options.nativeProviderDefinitions }),
+            ...(options.clock === undefined ? {} : { now: options.clock })
+          }),
+          codex: new CodexNativeStatusService({
+            store,
+            dataRoot: options.dataRoot,
+            authorizer: options.authorizer,
+            ...(options.codexHomeDirectory === undefined
+              ? {}
+              : { codexHomeDirectory: options.codexHomeDirectory }),
+            ...(options.codexEnvironment === undefined
+              ? {}
+              : { codexEnvironment: options.codexEnvironment }),
+            ...(options.clock === undefined ? {} : { now: options.clock })
+          })
         })
       : {
           async inspect() {

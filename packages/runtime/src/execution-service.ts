@@ -244,6 +244,7 @@ export class RuntimeExecutionService {
   readonly #recoveryTimeoutMs: number;
   readonly #controllers = new Map<string, AbortController>();
   readonly #turns = new Map<string, Promise<void>>();
+  readonly #activePorts = new Map<string, NativeExecutionPort>();
   readonly #recoveries = new Map<string, Promise<void>>();
   readonly #recoveryCalls = new Set<Promise<void>>();
   readonly #recoveryControllers = new Map<string, AbortController>();
@@ -2548,12 +2549,16 @@ export class RuntimeExecutionService {
     try {
       native = await port.readSession();
     } catch (error) {
+      const status =
+        error instanceof OpenCodeApiError
+          ? error.status
+          : typeof (error as { readonly status?: unknown }).status === 'number'
+            ? (error as { readonly status: number }).status
+            : undefined;
       throw new RuntimeModuleError(
         'runtime_unavailable',
         'The owned native Session identity could not be read.',
-        error instanceof OpenCodeApiError && error.status === 404
-          ? 'session_reconcile_not_found'
-          : 'session_reconcile_failed'
+        status === 404 ? 'session_reconcile_not_found' : 'session_reconcile_failed'
       );
     }
     const metadata = native.metadata ?? {};
@@ -2678,6 +2683,7 @@ export class RuntimeExecutionService {
   ): Promise<void> {
     const controller = new AbortController();
     this.#controllers.set(executionId, controller);
+    this.#activePorts.set(executionId, port);
     const run: RunState = {
       streamEnded: false,
       validatedAssistantIds: new Set(),
@@ -2913,6 +2919,9 @@ export class RuntimeExecutionService {
       controller.abort();
       this.#prompting.delete(executionId);
       this.#controllers.delete(executionId);
+      if (this.#activePorts.get(executionId) === port) {
+        this.#activePorts.delete(executionId);
+      }
     }
   }
 
@@ -3588,6 +3597,8 @@ export class RuntimeExecutionService {
   }
 
   async #port(execution: RuntimeExecutionRow): Promise<NativeExecutionPort> {
+    const active = this.#activePorts.get(execution.executionId);
+    if (active !== undefined) return active;
     if (execution.nativeSessionId === undefined || execution.preparationId === undefined) {
       throw new RuntimeModuleError(
         'runtime_unavailable',

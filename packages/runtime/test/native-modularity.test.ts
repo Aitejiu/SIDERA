@@ -70,7 +70,7 @@ describe('W04A modularity guards', () => {
       probeVersion: probe
     });
     await expect(
-      runtime.installations.register({ executablePath: '/tmp/not-opencode', kind: 'codex' })
+      runtime.installations.register({ executablePath: '/tmp/not-opencode', kind: 'unknown-runtime' })
     ).rejects.toMatchObject({
       code: 'runtime_unavailable',
       reasonCode: 'unsupported_runtime_kind'

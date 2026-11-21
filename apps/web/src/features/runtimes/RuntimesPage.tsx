@@ -478,7 +478,7 @@ function RegisterRuntimeDialog({
           <input
             value={executablePath}
             onChange={(event) => setExecutablePath(event.target.value)}
-            placeholder="/usr/local/bin/opencode"
+            placeholder="/usr/local/bin/opencode 或 /usr/local/bin/codex"
             spellCheck={false}
             autoFocus
           />

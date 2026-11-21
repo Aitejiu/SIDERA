@@ -583,7 +583,7 @@ export function RoleSettings({
               <dt>认证来源</dt>
               <dd>
                 {resolution.settings.authSource === 'native_current'
-                  ? 'Runtime 本机当前账号'
+                  ? 'Runtime 本机当前 Provider/账号'
                   : resolution.settings.authSource === 'workbench_credential'
                     ? '工作台凭据'
                     : '旧版配置（未声明）'}

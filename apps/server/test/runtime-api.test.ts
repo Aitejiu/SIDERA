@@ -232,7 +232,7 @@ describe('W04A runtime installation API', () => {
         candidates.find(
           (candidate) => candidate.kind === 'codex' && candidate.executablePath === realpathSync(codex)
         )
-      ).toMatchObject({ adapter: { status: 'not_implemented' } });
+      ).toMatchObject({ adapter: { status: 'available' } });
       expect(probes).toBe(0);
       expect((await inject(first, 'GET', '/api/runtimes')).json().data).toEqual([]);
       for (const table of ['runtime_installations', 'runtime_preparations', 'runtime_sessions', 'runtime_processes', 'runtime_executions']) {

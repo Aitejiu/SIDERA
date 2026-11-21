@@ -52,6 +52,8 @@ export interface CreateWorkbenchModulesOptions {
   readonly runtimeProbeVersion?: (executablePath: string) => Promise<string>;
   readonly runtimeNativeDataDirectory?: string;
   readonly runtimeNativeProviderDefinitions?: Readonly<Record<string, unknown>>;
+  readonly runtimeCodexHomeDirectory?: string;
+  readonly runtimeCodexEnvironment?: Readonly<Record<string, string>>;
   readonly catalogService?: CatalogService;
   readonly catalogDatabase?: CatalogDatabase;
   readonly catalogSecretStore?: SecretStore;
@@ -182,6 +184,12 @@ export function createWorkbenchModules(
     ...(options.runtimeNativeProviderDefinitions === undefined
       ? {}
       : { nativeProviderDefinitions: options.runtimeNativeProviderDefinitions }),
+    ...(options.runtimeCodexHomeDirectory === undefined
+      ? {}
+      : { codexHomeDirectory: options.runtimeCodexHomeDirectory }),
+    ...(options.runtimeCodexEnvironment === undefined
+      ? {}
+      : { codexEnvironment: options.runtimeCodexEnvironment }),
     secretReader,
     resourceReader,
     authorizer: options.runtimeAuthorizer ?? new LocalOwnerRuntimeAuthorizer()

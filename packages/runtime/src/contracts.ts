@@ -209,7 +209,7 @@ export interface RuntimeInstallation {
 
 export interface RegisterInstallationRequest {
   readonly executablePath: string;
-  /** Generic runtime kind; the current adapter only supports opencode. */
+  /** Generic runtime kind; opencode and codex have executable adapters. */
   readonly kind?: string;
 }
 
@@ -266,11 +266,21 @@ export interface RuntimeNativeAuthState {
   readonly reasonCode?: string;
   /** Count only; no credential ids, values, labels or full DTOs. */
   readonly connectionCount?: number;
+  /** Non-secret environment variable name declared by a custom provider. */
+  readonly requiredEnvKey?: string;
 }
 
 export interface RuntimeNativeModel {
   readonly providerId: string;
   readonly modelId: string;
+  readonly displayName?: string;
+  /** Native per-model default effort, when the selected installation reports it. */
+  readonly defaultEffort?: string;
+  /** Native per-model supported effort tokens; omitted when not applicable. */
+  readonly efforts?: readonly string[];
+  /** `live` is current metadata; `bundled` is the installation's offline snapshot. */
+  readonly catalogSource?: 'live' | 'bundled' | 'unconfirmed';
+  readonly isDefault?: boolean;
 }
 
 export interface RuntimeLoginGuidance {
