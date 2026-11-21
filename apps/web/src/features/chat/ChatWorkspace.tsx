@@ -146,6 +146,7 @@ function reasonLabel(reason: string | undefined): string | null {
     approval_reply_conflict: '审批决定与原操作冲突',
     revision_conflict: '聊天已变化，请重新加载后再试',
     input_not_found: '未找到原输入',
+    input_in_flight: '原提交仍在读取项目文件',
     project_not_authorized: '此聊天未获项目读取授权',
     project_ref_invalid: '项目引用格式不正确',
     project_ref_unavailable: '项目文件不可读取',
@@ -897,6 +898,8 @@ export function ChatWorkspace({
       if (error instanceof ApiError && error.status === 404) {
         if (!settlePendingSubmission(chat.chatId, pending.inputId)) return;
         setSendError('原提交未找到；已核对未受理，可重新发送当前文本。');
+      } else if (error instanceof ApiError && error.reasonCode === 'input_in_flight') {
+        setSendError('原提交仍在读取项目选段；请稍后再次核对，不会重发。');
       } else {
         setSendError(`核对原提交失败：${errorMessage(error)}。未自动重发。`);
       }

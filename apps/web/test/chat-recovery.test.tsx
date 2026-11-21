@@ -234,6 +234,32 @@ describe('W10 D1 draft recovery boundaries', () => {
     expect(loadChatDraft(chatValue.chatId).projectRefs).toEqual([]);
   });
 
+  it('keeps the original pending identity when reconciliation races an in-flight read', async () => {
+    const { ApiError } = await import('../src/shared/api/client.js');
+    const { setPendingSubmission: setPending } = await import(
+      '../src/features/chat/pendingSubmissions.js'
+    );
+    setPending(chatValue.chatId, {
+      inputId: 'in-flight-input',
+      snapshot: '读取中',
+      phase: 'unknown',
+      draftRevision: loadChatDraft(chatValue.chatId).revision
+    });
+    api.getInput.mockRejectedValue(
+      new ApiError(409, 'input_in_flight', 'The input is still being prepared.')
+    );
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: '核对原提交' }));
+    await waitFor(() =>
+      expect(screen.getByText(/原提交仍在读取项目选段；请稍后再次核对/)).toBeVisible()
+    );
+    expect(getPendingSubmission(chatValue.chatId)).toMatchObject({
+      inputId: 'in-flight-input',
+      phase: 'unknown'
+    });
+  });
+
   it('treats a definitive validation rejection as not sent and keeps the draft editable', async () => {
     const { ApiError } = await import('../src/shared/api/client.js');
     api.submitInput.mockRejectedValue(

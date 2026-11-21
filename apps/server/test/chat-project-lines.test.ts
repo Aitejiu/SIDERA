@@ -655,6 +655,114 @@ describe('W10 A1 project text references', () => {
     }
   });
 
+  it('signals an in-flight original instead of a durable 404 while its files are read', async () => {
+    const fixture = await readyFixture();
+    writeFileSync(path.join(fixture.chatDirectory, 'gate.txt'), 'GATED\n');
+    const inputId = '28282828-2828-4828-8828-282828282828';
+    const request = {
+      inputId,
+      kind: 'message' as const,
+      text: 'in flight',
+      projectRefs: [{ relativePath: 'gate.txt', lineStart: 1, lineEnd: 1 }]
+    };
+    try {
+      // submit registers the in-flight acceptance before its first awaited
+      // filesystem call, so these calls observe the same event-loop turn.
+      const submission = fixture.service.submit(fixture.chatId, request);
+      await expect(
+        fixture.service.readInput(fixture.chatId, inputId)
+      ).rejects.toMatchObject({ code: 'input_conflict', reasonCode: 'input_in_flight' });
+      await expect(
+        fixture.service.submit(fixture.chatId, request)
+      ).rejects.toMatchObject({ reasonCode: 'input_in_flight' });
+      expect(fixture.runtime.starts).toHaveLength(0);
+
+      await expect(submission).resolves.toMatchObject({ status: 'accepted' });
+      await waitFor(() => fixture.runtime.starts.length === 1);
+      const view = await fixture.service.readInput(fixture.chatId, inputId);
+      expect(view.projectRefs).toHaveLength(1);
+      expect(fixture.runtime.starts).toHaveLength(1);
+    } finally {
+      await close(fixture);
+    }
+  });
+
+  it('rejects a submit that was reading while its chat became archived', async () => {
+    const fixture = await readyFixture();
+    writeFileSync(path.join(fixture.chatDirectory, 'archive-gate.txt'), 'ARCHIVE GATED\n');
+    const chat = await fixture.service.read(fixture.chatId);
+    try {
+      const submission = fixture.service.submit(fixture.chatId, {
+        inputId: '29292929-2929-4929-8929-292929292929',
+        kind: 'message',
+        text: 'archived during read',
+        projectRefs: [{ relativePath: 'archive-gate.txt' }]
+      });
+      // The archive write occurs before the pending filesystem read resumes.
+      await fixture.service.archive(fixture.chatId, {
+        expectedRevision: chat.revision
+      });
+      await expect(submission).rejects.toMatchObject({
+        code: 'chat_archived',
+        reasonCode: 'chat_archived'
+      });
+      expect(await fixture.service.inputs(fixture.chatId)).toHaveLength(0);
+      expect(fixture.runtime.starts).toHaveLength(0);
+      await expect(
+        fixture.service.readInput(fixture.chatId, '29292929-2929-4929-8929-292929292929')
+      ).rejects.toMatchObject({ reasonCode: 'input_not_found' });
+    } finally {
+      await close(fixture);
+    }
+  });
+
+  it('does not edit a pending input after its chat is archived during the read', async () => {
+    const fixture = await readyFixture();
+    writeFileSync(path.join(fixture.chatDirectory, 'first.txt'), 'FIRST\n');
+    writeFileSync(path.join(fixture.chatDirectory, 'edit-gate.txt'), 'EDIT GATED\n');
+    try {
+      await fixture.service.submit(fixture.chatId, {
+        inputId: '30303030-3030-4030-8030-303030303030',
+        kind: 'message',
+        text: 'pause queue'
+      });
+      await waitFor(async () => {
+        const view = await fixture.service.readInput(
+          fixture.chatId,
+          '30303030-3030-4030-8030-303030303030'
+        );
+        return view.status === 'rejected';
+      });
+      await fixture.service.submit(fixture.chatId, {
+        inputId: '31313131-3131-4131-8131-313131313131',
+        kind: 'message',
+        text: 'pending edit',
+        projectRefs: [{ relativePath: 'first.txt' }]
+      });
+      const pending = await fixture.service.readInput(
+        fixture.chatId,
+        '31313131-3131-4131-8131-313131313131'
+      );
+      const chat = await fixture.service.read(fixture.chatId);
+      const editing = fixture.service.editPending(fixture.chatId, pending.inputId, {
+        expectedRevision: pending.revision,
+        text: 'changed after archive',
+        projectRefs: [{ relativePath: 'edit-gate.txt' }]
+      });
+      await fixture.service.archive(fixture.chatId, { expectedRevision: chat.revision });
+      await expect(editing).rejects.toMatchObject({
+        code: 'chat_archived',
+        reasonCode: 'chat_archived'
+      });
+      const unchanged = await fixture.service.readInput(fixture.chatId, pending.inputId);
+      expect(unchanged.text).toBe('pending edit');
+      expect(unchanged.projectRefs).toEqual(pending.projectRefs);
+      expect(unchanged.revision).toBe(pending.revision);
+    } finally {
+      await close(fixture);
+    }
+  });
+
   it('retries with the accepted snapshot and never re-reads the changed file', async () => {
     const fixture = await readyFixture();
     const file = path.join(fixture.chatDirectory, 'retry.txt');

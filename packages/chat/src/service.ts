@@ -108,6 +108,8 @@ export class ChatServiceImpl implements ChatService {
   readonly #now: () => string;
   readonly #idFactory: () => string;
   readonly #listeners = new Map<string, Set<(record: ChatRecord) => void>>();
+  /** Input ids whose project files are being read for this acceptance. */
+  readonly #preparingInputs = new Map<string, { chatId: string; requestHash: string }>();
   readonly #closeListeners = new Set<() => void>();
   readonly #tasks = new Set<Promise<unknown>>();
   readonly #advancing = new Set<string>();
@@ -244,6 +246,19 @@ export class ChatServiceImpl implements ChatService {
         input: toInputView(existing)
       };
     }
+    const preparing = this.#preparingInputs.get(input.inputId);
+    if (preparing) {
+      if (preparing.chatId !== chatId || preparing.requestHash !== requestHash) {
+        throw new ChatModuleError('input_conflict', 'The input id was already used.', 'input_conflict');
+      }
+      // The original acceptance is still reading its project files. A client
+      // must not treat this as a durable 404 while that read is in flight.
+      throw new ChatModuleError(
+        'input_conflict',
+        'The input is still being prepared.',
+        'input_in_flight'
+      );
+    }
     let refs: Awaited<ReturnType<typeof resolveProjectRefs>> = [];
     if (hasRefs) {
       const authorized = authorizedProjectDirectory(
@@ -258,40 +273,57 @@ export class ChatServiceImpl implements ChatService {
           'project_not_authorized'
         );
       }
-      refs = await resolveProjectRefs(
-        authorized.directory,
-        authorized.rootDirectory,
-        selections,
-        this.#now()
-      );
-      assertPromptBudget(text, refs);
-    }
-    // File resolution yields; a concurrent submit may have persisted this
-    // caller-stable id while the reads were in flight. Recheck synchronously
-    // before insert so the loser still returns the normal duplicate/conflict.
-    const raced = this.#store.getInput(input.inputId);
-    if (raced) {
-      if (raced.chatId !== chatId || raced.requestHash !== requestHash) {
-        throw new ChatModuleError('input_conflict', 'The input id was already used.', 'input_conflict');
+      this.#preparingInputs.set(input.inputId, { chatId, requestHash });
+      try {
+        refs = await resolveProjectRefs(
+          authorized.directory,
+          authorized.rootDirectory,
+          selections,
+          this.#now()
+        );
+        assertPromptBudget(text, refs);
+      } catch (error) {
+        this.#preparingInputs.delete(input.inputId);
+        throw error;
       }
-      return {
-        inputId: raced.inputId,
-        chatId,
-        status: 'duplicate',
-        input: toInputView(raced)
-      };
     }
-    const row = this.#store.insertInput(
-      {
-        inputId: input.inputId,
-        chatId,
-        kind: input.kind,
-        text,
-        requestHash,
-        now: this.#now()
-      },
-      refs
-    );
+    let row: ChatInputRow;
+    try {
+      // File resolution yields; the chat may have been archived while the reads
+      // were in flight. Recheck synchronously before insert so an archived chat
+      // never gains a newly accepted input.
+      if (this.#store.getChat(chatId)?.status === 'archived') {
+        throw new ChatModuleError('chat_archived', 'Archived chats cannot submit inputs.', 'chat_archived');
+      }
+      // A concurrent submit may have persisted this caller-stable id while the
+      // reads were in flight. Recheck synchronously before insert so the loser
+      // still returns the normal duplicate/conflict.
+      const raced = this.#store.getInput(input.inputId);
+      if (raced) {
+        if (raced.chatId !== chatId || raced.requestHash !== requestHash) {
+          throw new ChatModuleError('input_conflict', 'The input id was already used.', 'input_conflict');
+        }
+        return {
+          inputId: raced.inputId,
+          chatId,
+          status: 'duplicate',
+          input: toInputView(raced)
+        };
+      }
+      row = this.#store.insertInput(
+        {
+          inputId: input.inputId,
+          chatId,
+          kind: input.kind,
+          text,
+          requestHash,
+          now: this.#now()
+        },
+        refs
+      );
+    } finally {
+      this.#preparingInputs.delete(input.inputId);
+    }
     if (input.kind === 'directory_command') {
       this.#store.setInputStatus(chatId, row.inputId, 'rejected', 'feature_unavailable');
     }
@@ -347,8 +379,15 @@ export class ChatServiceImpl implements ChatService {
   async readInput(chatId: string, inputId: string): Promise<ChatInputView> {
     this.#assertOpen();
     const row = this.#store.getInputInChat(chatId, inputId);
-    if (!row) throw new ChatModuleError('input_not_found', 'The input was not found.', 'input_not_found');
-    return toInputView(row);
+    if (row) return toInputView(row);
+    if (this.#preparingInputs.get(inputId)?.chatId === chatId) {
+      throw new ChatModuleError(
+        'input_conflict',
+        'The input is still being prepared.',
+        'input_in_flight'
+      );
+    }
+    throw new ChatModuleError('input_not_found', 'The input was not found.', 'input_not_found');
   }
 
   async projectContext(chatId: string): Promise<ChatProjectContext> {
@@ -411,6 +450,9 @@ export class ChatServiceImpl implements ChatService {
     const text =
       effectiveRefs.length > 0 ? request.text : assertText(request.text, 'text');
     assertPromptBudget(text, effectiveRefs);
+    if (this.#store.getChat(chatId)?.status === 'archived') {
+      throw new ChatModuleError('chat_archived', 'Archived chats are read-only.', 'chat_archived');
+    }
     const row = this.#store.editInput(chatId, inputId, request.expectedRevision, text, refs);
     if (!row) throw new ChatModuleError('input_not_editable', 'Only a pending input can be edited.', 'input_not_editable');
     await this.#appendRecord(chatId, 'input.edited', {
