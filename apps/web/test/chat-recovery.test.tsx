@@ -750,7 +750,7 @@ describe('W10 D1 draft recovery boundaries', () => {
     fireEvent.change(screen.getByLabelText('给 恢复角色 发消息'), {
       target: { value: 'smaller live edit' }
     });
-    expect(loadChatDraft(chat.chatId).revision).toBe(1);
+    expect(loadChatDraft(chat.chatId).revision).toBeGreaterThan(5);
     await user.click(screen.getByRole('button', { name: '核对原提交' }));
     await waitFor(() => expect(getPendingSubmission(chat.chatId)).toBeNull());
     expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('smaller live edit');
@@ -802,6 +802,74 @@ describe('W10 D1 draft recovery boundaries', () => {
     renderWorkspace(chatValue);
     expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('A unsaved');
     expect(screen.getByText(/草稿尚未保存到本页/)).toBeVisible();
+  });
+
+  it('keeps an accepted missing-draft chat empty instead of restoring the sent snapshot', async () => {
+    const chat = { ...chatValue, chatId: 'accepted-missing-final' } as ChatSummary;
+    setPendingSubmission(chat.chatId, {
+      inputId: 'accepted-missing-id',
+      snapshot: 'old snapshot',
+      phase: 'unknown',
+      draftRevision: 7,
+      projectRefs: [{ relativePath: 'old.txt' }]
+    });
+    api.getInput.mockResolvedValue({
+      inputId: 'accepted-missing-id',
+      chatId: chat.chatId,
+      kind: 'message',
+      text: 'old snapshot',
+      status: 'succeeded',
+      queueOrder: 1,
+      revision: 2,
+      createdAt: '2026-11-21T00:00:00.000Z',
+      updatedAt: '2026-11-21T00:00:00.000Z'
+    });
+    const user = userEvent.setup();
+    renderWorkspace(chat);
+    await user.click(screen.getByRole('button', { name: '核对原提交' }));
+    await waitFor(() => expect(getPendingSubmission(chat.chatId)).toBeNull());
+    expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('');
+    expect(window.sessionStorage.getItem(`workbench.chat-draft.v1:${chat.chatId}`)).toBeNull();
+    expect(screen.getByText(/原提交已核对/)).toBeVisible();
+  });
+
+  it('keeps a re-typed same-text live edit when its reset revision collides', async () => {
+    const chat = { ...chatValue, chatId: 'accepted-missing-live-same' } as ChatSummary;
+    setPendingSubmission(chat.chatId, {
+      inputId: 'same-text-id',
+      snapshot: 'old snapshot',
+      phase: 'unknown',
+      draftRevision: 1
+    });
+    api.getInput.mockResolvedValue({
+      inputId: 'same-text-id',
+      chatId: chat.chatId,
+      kind: 'message',
+      text: 'old snapshot',
+      status: 'succeeded',
+      queueOrder: 1,
+      revision: 2,
+      createdAt: '2026-11-21T00:00:00.000Z',
+      updatedAt: '2026-11-21T00:00:00.000Z'
+    });
+    const user = userEvent.setup();
+    renderWorkspace(chat);
+    fireEvent.change(screen.getByLabelText('给 恢复角色 发消息'), {
+      target: { value: 'old snapshot' }
+    });
+    expect(loadChatDraft(chat.chatId)).toMatchObject({
+      text: 'old snapshot',
+      revision: 2
+    });
+    await user.click(screen.getByRole('button', { name: '核对原提交' }));
+    await waitFor(() => expect(getPendingSubmission(chat.chatId)).toBeNull());
+    expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('old snapshot');
+    expect(loadChatDraft(chat.chatId).text).toBe('old snapshot');
+    expect(
+      JSON.parse(
+        window.sessionStorage.getItem(`workbench.chat-draft.v1:${chat.chatId}`) ?? '{}'
+      )
+    ).toMatchObject({ text: 'old snapshot', revision: 2 });
   });
 
   it('shows stored project references on the user turn', () => {

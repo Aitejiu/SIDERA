@@ -789,7 +789,8 @@ export function ChatWorkspace({
   }, [chat.chatId, data.refresh, pendingSubmission]);
 
   const updateDraft = (value: string) => {
-    const stored = updateChatDraft(chat.chatId, value);
+    const floor = getPendingSubmission(chat.chatId)?.draftRevision ?? 0;
+    const stored = updateChatDraft(chat.chatId, value, undefined, floor);
     draftRevisionRef.current = stored.revision;
     setDraft(value);
     setDraftUnsaved(!isChatDraftPersisted(chat.chatId));
@@ -797,7 +798,8 @@ export function ChatWorkspace({
   };
 
   const updateProjectRefs = (refs: readonly ChatProjectRef[]) => {
-    const stored = updateChatDraft(chat.chatId, draft, refs);
+    const floor = getPendingSubmission(chat.chatId)?.draftRevision ?? 0;
+    const stored = updateChatDraft(chat.chatId, draft, refs, floor);
     draftRevisionRef.current = stored.revision;
     setDraftRefs(refs);
     setDraftUnsaved(!isChatDraftPersisted(chat.chatId));
@@ -862,7 +864,7 @@ export function ChatWorkspace({
         return false;
       }
       setDraftUnsaved(false);
-    } else {
+    } else if (!clearDraft) {
       const restored = restoreChatDraft(chat.chatId, snapshot, refs);
       if (restored === undefined) {
         markPendingSubmissionUnknown(chat.chatId, inputId);
@@ -875,6 +877,10 @@ export function ChatWorkspace({
       draftRevisionRef.current = restored.revision;
       setDraft(restored.text);
       setDraftRefs(restored.projectRefs);
+      setDraftUnsaved(false);
+    } else {
+      // Accepted with a confirmed missing key and no later edit: the sent text
+      // is consumed, so keep the editor empty and do not recreate a draft.
       setDraftUnsaved(false);
     }
     if (!settlePendingSubmission(chat.chatId, inputId)) {

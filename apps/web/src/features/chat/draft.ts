@@ -198,12 +198,16 @@ export function chatDraftAvailability(chatId: string): ChatDraftAvailability {
 export function updateChatDraft(
   chatId: string,
   text: string,
-  projectRefsValue?: readonly ChatProjectRef[]
+  projectRefsValue?: readonly ChatProjectRef[],
+  minimumRevision = 0
 ): ChatDraftRecord {
   const previous = loadChatDraft(chatId);
   return store(chatId, {
     text,
-    revision: previous.revision + 1,
+    // A missing key resets the cached revision to 0. While an original pending
+    // input exists, a live edit must still be newer than that submitted
+    // generation, even if the text happens to match it again.
+    revision: Math.max(previous.revision, minimumRevision) + 1,
     projectRefs: projectRefsValue ?? previous.projectRefs
   });
 }
