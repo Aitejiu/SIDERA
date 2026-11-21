@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { readFileSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, lstatSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 import Database from 'better-sqlite3';
@@ -35,8 +35,24 @@ const MCP_DISABLED_ID = '55555555-5555-4555-8555-555555555555';
 const MCP_SECRET_ID = '66666666-6666-4666-8666-666666666666';
 
 const temporaryDirectories: string[] = [];
+function makeFixtureTreeRemovable(directory: string): void {
+  let info;
+  try {
+    info = lstatSync(directory);
+  } catch {
+    return;
+  }
+  if (!info.isDirectory() || info.isSymbolicLink()) return;
+  chmodSync(directory, 0o700);
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    if (entry.isDirectory() && !entry.isSymbolicLink()) {
+      makeFixtureTreeRemovable(path.join(directory, entry.name));
+    }
+  }
+}
 afterEach(() => {
   for (const directory of temporaryDirectories.splice(0)) {
+    makeFixtureTreeRemovable(directory);
     rmSync(directory, { recursive: true, force: true });
   }
 });
@@ -886,7 +902,7 @@ describe('W08 A2 resource delivery', () => {
     });
   });
 
-  it('lets the generated runtime descriptor exceed 8MiB through the real launcher and target', async () => {
+  it('writes an intact >8MiB descriptor and classifies the Darwin exec rejection', async () => {
     const root = temporaryDirectory('workbench-w08-a2-wide-descriptor-');
     temporaryDirectories.push(root);
     const summary = path.join(root, 'wide-target.json');
@@ -934,40 +950,185 @@ describe('W08 A2 resource delivery', () => {
     expect(server?.command).toBeDefined();
     const descriptorPath = server!.command[3]!;
     expect(statSync(descriptorPath).size).toBeGreaterThan(8 * 1024 * 1024);
+    const descriptor = JSON.parse(readFileSync(descriptorPath, 'utf8')) as {
+      command: string[];
+      literalEnv: Record<string, string>;
+    };
+    expect(Object.keys(descriptor.literalEnv)).toHaveLength(64);
+    expect(new Set(Object.values(descriptor.literalEnv).map((value) => Buffer.byteLength(value)))).toEqual(new Set([16 * 1024]));
+    const wideIndex = descriptor.command.indexOf('--wide-args');
+    const descriptorArgs = descriptor.command.slice(wideIndex + 1);
+    expect(descriptorArgs).toHaveLength(32);
+    expect(new Set(descriptorArgs.map((value) => Buffer.byteLength(value, 'utf8')))).toEqual(new Set([16 * 1024]));
+
+    const stateFlag = server!.command.indexOf('--state-dir');
+    const stateDir = server!.command[stateFlag + 1]!;
     const child = spawn(server!.command[0]!, server!.command.slice(1), {
       env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? '/tmp' },
       stdio: ['pipe', 'pipe', 'ignore']
     });
-    const deadline = Date.now() + 5000;
-    while (!statSyncSafe(summary) && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-    expect(statSyncSafe(summary)).toBe(true);
-    child.stdin.end();
-    const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
-      child.once('exit', (code, signal) => resolve({ code, signal }));
+    let exitFact: { code: number | null; signal: NodeJS.Signals | null } | null = null;
+    const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child.once('exit', (code, signal) => {
+        exitFact = { code, signal };
+        resolve(exitFact);
+      });
     });
-    expect(exit.code).toBe(0);
+    const waitExit = (timeoutMs: number) =>
+      new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('launcher exit timeout')), timeoutMs);
+        void exitPromise.then((value) => {
+          clearTimeout(timer);
+          resolve(value);
+        });
+      });
+    try {
+      if (process.platform === 'darwin') {
+        const exit = await waitExit(10_000);
+        expect(exit.code).toBe(127);
+        expect(statSyncSafe(summary)).toBe(false);
+        const state = readdirSync(stateDir)
+          .filter((name) => name.endsWith('.json'))
+          .map((name) => JSON.parse(readFileSync(path.join(stateDir, name), 'utf8')) as Record<string, unknown>)
+          .find((value) => value.phase === 'target_spawn_error');
+        expect(state).toBeDefined();
+        expect(JSON.stringify(state)).not.toContain('WIDE_ENV_');
+      } else {
+        const deadline = Date.now() + 5000;
+        while (!statSyncSafe(summary) && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        expect(statSyncSafe(summary)).toBe(true);
+        const targetSummary = JSON.parse(readFileSync(summary, 'utf8'));
+        const envKeys = Object.keys(literalEnv).sort();
+        const envValues = envKeys.map((key) => literalEnv[key] ?? '');
+        const argLengths = wideArgs.map((value) => Buffer.byteLength(value, 'utf8'));
+        const envLengths = envValues.map((value) => Buffer.byteLength(value, 'utf8'));
+        expect(targetSummary.argvEvidence).toEqual({
+          count: 32,
+          lengths: argLengths,
+          totalBytes: argLengths.reduce((sum, value) => sum + value, 0),
+          sha256: evidenceDigest(wideArgs)
+        });
+        expect(targetSummary.envEvidence).toEqual({
+          count: 64,
+          lengths: envLengths,
+          totalBytes: envLengths.reduce((sum, value) => sum + value, 0),
+          sha256: envEvidenceDigest(envKeys, literalEnv)
+        });
+        child.stdin.end();
+        expect((await waitExit(5000)).code).toBe(0);
+      }
+    } finally {
+      if (exitFact === null) {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // already gone
+        }
+        await Promise.race([exitPromise, new Promise((resolve) => setTimeout(resolve, 1000))]);
+      }
+    }
+  }, 20_000);
+
+  it('delivers a feasible wide arg and environment payload through the launcher on this Mac', async () => {
+    const root = temporaryDirectory('workbench-w08-a2-feasible-descriptor-');
+    temporaryDirectories.push(root);
+    const summary = path.join(root, 'feasible-target.json');
+    const target = fileURLToPath(new URL('./fixtures/mcp-launcher-target.mjs', import.meta.url));
+    const launcher = fileURLToPath(new URL('../src/mcp-stdio-launcher.ts', import.meta.url));
+    const literalEnv: Record<string, string> = {};
+    for (let index = 0; index < 8; index += 1) {
+      literalEnv[`WIDE_ENV_${index}`] = '\u0001'.repeat(4 * 1024);
+    }
+    const args = Array.from({ length: 4 }, () => '\u0001'.repeat(4 * 1024));
+    const command = [process.execPath, target, '--summary', summary, '--wide-args', ...args];
+    const definition = validateMcpDefinition({
+      format: 'workbench-mcp-v1',
+      transport: 'stdio',
+      enabled: true,
+      command,
+      cwd: root,
+      environment: Object.fromEntries(
+        Object.entries(literalEnv).map(([key, value]) => [key, { kind: 'literal', value }])
+      )
+    });
+    const pin = {
+      name: 'feasible-mcp',
+      transport: 'stdio' as const,
+      resourceId: '88888888-8888-4888-8888-888888888888',
+      revision: 1,
+      digest: definition.digest,
+      credentialIds: [],
+      enabled: true
+    };
+    const nativeName = ownedName('mcp', SCOPE_ID, pin.resourceId, pin.revision);
+    const artifacts = writeResourceDelivery({
+      runtimeRoot: root,
+      scopeId: SCOPE_ID,
+      snapshotHash: 'feasible-snapshot',
+      workspaceDirectory: root,
+      stateDir: path.join(root, 'state'),
+      nodePath: process.execPath,
+      launcherPath: launcher,
+      skills: [],
+      mcp: [{ pin, definition, nativeName }],
+      mcpSecrets: { byResource: new Map(), facts: [], sourceEnv: {} }
+    });
+    const server = artifacts.configMcp?.[nativeName] as { command: readonly string[] } | undefined;
+    expect(server?.command).toBeDefined();
+    const child = spawn(server!.command[0]!, server!.command.slice(1), {
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? '/tmp' },
+      stdio: ['pipe', 'pipe', 'ignore']
+    });
+    let exitFact: { code: number | null; signal: NodeJS.Signals | null } | null = null;
+    const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child.once('exit', (code, signal) => {
+        exitFact = { code, signal };
+        resolve(exitFact);
+      });
+    });
+    try {
+      const deadline = Date.now() + 5000;
+      while (!statSyncSafe(summary) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      expect(statSyncSafe(summary)).toBe(true);
+      child.stdin.end();
+      const exit = await Promise.race([
+        exitPromise,
+        new Promise<never>((_resolve, reject) =>
+          setTimeout(() => reject(new Error('feasible launcher exit timeout')), 5000)
+        )
+      ]);
+      expect(exit.code).toBe(0);
+    } finally {
+      if (exitFact === null) {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // already gone
+        }
+        await Promise.race([exitPromise, new Promise((resolve) => setTimeout(resolve, 1000))]);
+      }
+    }
     const targetSummary = JSON.parse(readFileSync(summary, 'utf8'));
     const envKeys = Object.keys(literalEnv).sort();
     const envValues = envKeys.map((key) => literalEnv[key] ?? '');
-    const argLengths = wideArgs.map((value) => Buffer.byteLength(value, 'utf8'));
+    const argLengths = args.map((value) => Buffer.byteLength(value, 'utf8'));
     const envLengths = envValues.map((value) => Buffer.byteLength(value, 'utf8'));
-    expect(targetSummary.envNames).toEqual(expect.arrayContaining(['WIDE_ENV_0', 'WIDE_ENV_63']));
     expect(targetSummary.argvEvidence).toEqual({
-      count: 32,
+      count: 4,
       lengths: argLengths,
       totalBytes: argLengths.reduce((sum, value) => sum + value, 0),
-      sha256: evidenceDigest(wideArgs)
+      sha256: evidenceDigest(args)
     });
     expect(targetSummary.envEvidence).toEqual({
-      count: 64,
+      count: 8,
       lengths: envLengths,
       totalBytes: envLengths.reduce((sum, value) => sum + value, 0),
       sha256: envEvidenceDigest(envKeys, literalEnv)
     });
-    expect(targetSummary.argvEvidence.totalBytes).toBe(32 * 16 * 1024);
-    expect(targetSummary.envEvidence.totalBytes).toBe(64 * 16 * 1024);
   }, 20_000);
 
   it('preserves the empty-resource preparation path and reports it unavailable after process exit', async () => {

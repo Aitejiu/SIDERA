@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { rmSync } from 'node:fs';
+import { realpathSync, rmSync } from 'node:fs';
 
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -4018,12 +4018,14 @@ describe('W04B controlled step A diagnostics', () => {
         const reference = receipt.nativeSessionRef!;
         const reservation = randomUUID();
         const now = new Date().toISOString();
+        const fromDirectory = realpathSync(root);
+        const targetDirectory = realpathSync(target);
         run.db.prepare(
           `INSERT OR REPLACE INTO runtime_session_moves
            (native_session_id, runtime_id, scope_id, from_directory, target_directory, state,
             reservation_id, requested_at, updated_at)
            VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)`
-        ).run(reference.sessionId, reference.runtimeId, SCOPE_ID, root, target, reservation, now, now);
+        ).run(reference.sessionId, reference.runtimeId, SCOPE_ID, fromDirectory, targetDirectory, reservation, now, now);
         if (withClaim) {
           run.db.prepare(
             `INSERT OR REPLACE INTO runtime_session_claims (native_session_id, claim_id, kind, created_at)
@@ -4032,12 +4034,12 @@ describe('W04B controlled step A diagnostics', () => {
         } else {
           run.db.prepare('DELETE FROM runtime_session_claims WHERE native_session_id = ?').run(reference.sessionId);
         }
-        run.server.sessions.get(reference.sessionId)!.location = { directory: target };
+        run.server.sessions.get(reference.sessionId)!.location = { directory: targetDirectory };
         const moved = await run.runtime.nativeSessions.getSession(reference);
         expect(moved.status).toBe('ready');
         expect(
           run.db.prepare('SELECT directory FROM runtime_sessions WHERE native_session_id = ?').get(reference.sessionId)
-        ).toMatchObject({ directory: target });
+        ).toMatchObject({ directory: targetDirectory });
         if (withClaim) {
           expect(
             run.db.prepare('SELECT * FROM runtime_session_claims WHERE native_session_id = ?').get(reference.sessionId)

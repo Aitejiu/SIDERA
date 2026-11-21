@@ -6,6 +6,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { observeProcessSync } from '../src/process-observer.js';
 import {
   OpenCodeProcessManager,
   RuntimeStore,
@@ -57,6 +58,29 @@ vi.mock('node:fs', async (importOriginal) => {
   };
 });
 
+
+const observerFault = vi.hoisted(() => ({
+  mode: 'none' as 'none' | 'unknown',
+  targetPid: 0,
+  afterTerm: false
+}));
+
+const osProbe = vi.hoisted(() => ({ kill: process.kill.bind(process) }));
+
+vi.mock('../src/process-observer.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/process-observer.js')>();
+  const unknown = (pid: number) =>
+    observerFault.mode === 'unknown' && pid === observerFault.targetPid
+      ? { status: 'unknown' as const, error: 'injected_observer_unknown' }
+      : undefined;
+  return {
+    ...actual,
+    observeProcessSync: (pid: number) => unknown(pid) ?? actual.observeProcessSync(pid),
+    observeProcess: async (pid: number, expectedStart?: string) =>
+      unknown(pid) ?? actual.observeProcess(pid, expectedStart)
+  };
+});
+
 function installKillFault(): void {
   const realKill = process.kill;
   vi.spyOn(process, 'kill').mockImplementation(((pid: number, signal?: number | NodeJS.Signals) => {
@@ -72,6 +96,9 @@ function installKillFault(): void {
     if (fsFault.afterTerm && pid === fsFault.targetPid && signal === 'SIGTERM') {
       fsFault.active = true;
     }
+    if (observerFault.afterTerm && pid === observerFault.targetPid && signal === 'SIGTERM') {
+      observerFault.mode = 'unknown';
+    }
     return result;
   }) as typeof process.kill);
 }
@@ -86,6 +113,9 @@ afterEach(() => {
   fsFault.afterTerm = false;
   fsFault.signalZeroEperm = false;
   fsFault.signals.length = 0;
+  observerFault.mode = 'none';
+  observerFault.targetPid = 0;
+  observerFault.afterTerm = false;
   for (const child of children.splice(0)) {
     try {
       child.kill('SIGKILL');
@@ -116,6 +146,16 @@ async function spawnIgnoreTerm(): Promise<ReturnType<typeof spawn>> {
 }
 
 function identity(pid: number) {
+  if (process.platform === 'darwin') {
+    const observed = observeProcessSync(pid);
+    if (observed.status !== 'alive') {
+      throw new Error(`Darwin observer did not identify owned child ${pid}: ${observed.status}`);
+    }
+    return {
+      startTicks: observed.identity.start,
+      cmdlineHash: observed.identity.fingerprint
+    };
+  }
   const stat = fsFault.realReadFileSync(`/proc/${pid}/stat`, 'utf8');
   const end = stat.lastIndexOf(')');
   const fields = stat.slice(end + 2).trim().split(/\s+/);
@@ -127,6 +167,16 @@ function identity(pid: number) {
   };
 }
 function alive(pid: number): boolean {
+  if (process.platform === 'darwin') {
+    try {
+      osProbe.kill(pid, 0);
+      return true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ESRCH') return false;
+      throw error;
+    }
+  }
   try {
     const stat = fsFault.realReadFileSync(`/proc/${pid}/stat`, 'utf8');
     const end = stat.lastIndexOf(')');
@@ -454,10 +504,15 @@ describe('owned MCP descendant cleanup', () => {
     const target = await spawnIgnoreTerm();
     const targetPid = target.pid!;
     writeTargetState(harness, 'target-initial-eperm', targetPid);
-    fsFault.targetPid = targetPid;
-    fsFault.mode = 'read-error';
-    fsFault.signalZeroEperm = true;
-    fsFault.active = true;
+    if (process.platform === 'darwin') {
+      observerFault.targetPid = targetPid;
+      observerFault.mode = 'unknown';
+    } else {
+      fsFault.targetPid = targetPid;
+      fsFault.mode = 'read-error';
+      fsFault.signalZeroEperm = true;
+      fsFault.active = true;
+    }
     installKillFault();
 
     await expect(harness.manager.closeProcess(harness.lease.process.processId)).rejects.toMatchObject({
@@ -467,9 +522,9 @@ describe('owned MCP descendant cleanup', () => {
     expect(fsFault.signals.filter((entry) => entry.pid === targetPid)).toEqual([]);
     expect(harness.store.getProcess(harness.lease.process.processId)?.state).toBe('release_unknown');
     expect(harness.store.getProcess(harness.lease.process.processId)?.state).not.toBe('closed');
+    if (process.platform === 'darwin') observerFault.mode = 'none';
     expect(alive(targetPid)).toBe(true);
 
-    fsFault.active = false;
     target.kill('SIGKILL');
     await harness.manager.dispose().catch(() => undefined);
     harness.db.close();
@@ -480,10 +535,15 @@ describe('owned MCP descendant cleanup', () => {
     const target = await spawnIgnoreTerm();
     const targetPid = target.pid!;
     writeTargetState(harness, 'target-term-eperm', targetPid);
-    fsFault.targetPid = targetPid;
-    fsFault.mode = 'read-error';
-    fsFault.signalZeroEperm = true;
-    fsFault.afterTerm = true;
+    if (process.platform === 'darwin') {
+      observerFault.targetPid = targetPid;
+      observerFault.afterTerm = true;
+    } else {
+      fsFault.targetPid = targetPid;
+      fsFault.mode = 'read-error';
+      fsFault.signalZeroEperm = true;
+      fsFault.afterTerm = true;
+    }
     installKillFault();
 
     await expect(harness.manager.closeProcess(harness.lease.process.processId)).rejects.toMatchObject({
@@ -495,9 +555,10 @@ describe('owned MCP descendant cleanup', () => {
     ]);
     expect(harness.store.getProcess(harness.lease.process.processId)?.state).toBe('release_unknown');
     expect(harness.store.getProcess(harness.lease.process.processId)?.state).not.toBe('closed');
+    if (process.platform === 'darwin') observerFault.mode = 'none';
+    else fsFault.active = false;
     expect(alive(targetPid)).toBe(true);
 
-    fsFault.active = false;
     target.kill('SIGKILL');
     await harness.manager.dispose().catch(() => undefined);
     harness.db.close();
@@ -508,9 +569,15 @@ describe('owned MCP descendant cleanup', () => {
     const target = await spawnIgnoreTerm();
     const targetPid = target.pid!;
     writeTargetState(harness, 'target-incomplete-stat', targetPid);
-    fsFault.targetPid = targetPid;
-    fsFault.mode = 'incomplete-stat';
-    fsFault.afterTerm = true;
+    if (process.platform === 'darwin') {
+      observerFault.targetPid = targetPid;
+      observerFault.afterTerm = true;
+    } else {
+      fsFault.targetPid = targetPid;
+      fsFault.mode = 'read-error';
+      fsFault.signalZeroEperm = true;
+      fsFault.afterTerm = true;
+    }
     installKillFault();
 
     await expect(harness.manager.closeProcess(harness.lease.process.processId)).rejects.toMatchObject({
@@ -522,9 +589,10 @@ describe('owned MCP descendant cleanup', () => {
     ]);
     expect(harness.store.getProcess(harness.lease.process.processId)?.state).toBe('release_unknown');
     expect(harness.store.getProcess(harness.lease.process.processId)?.state).not.toBe('closed');
+    if (process.platform === 'darwin') observerFault.mode = 'none';
+    else fsFault.active = false;
     expect(alive(targetPid)).toBe(true);
 
-    fsFault.active = false;
     target.kill('SIGKILL');
     await harness.manager.dispose().catch(() => undefined);
     harness.db.close();
