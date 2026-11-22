@@ -3,7 +3,7 @@ import '@testing-library/jest-dom/vitest';
 
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { useState } from 'react';
+import { useLayoutEffect, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -75,16 +75,45 @@ function Harness({
   );
 }
 
-function ContextShiftHarness() {
+interface ContextObservation {
+  readonly context: string;
+  readonly listbox: boolean;
+  readonly activeDescendant: string | null;
+  readonly value: string | null;
+  readonly sends: number;
+}
+
+function ContextShiftHarness({ onSend }: { onSend: () => void }) {
   const [context, setContext] = useState('chat-1\0/old');
-  const [observed, setObserved] = useState<boolean | null>(null);
+  const [before, setBefore] = useState<ContextObservation | null>(null);
+  const [after, setAfter] = useState<ContextObservation | null>(null);
+  const observe = (): ContextObservation => {
+    const textarea = document.querySelector('textarea');
+    return {
+      context,
+      listbox: document.querySelector('[role="listbox"]') !== null,
+      activeDescendant: textarea?.getAttribute('aria-activedescendant') ?? null,
+      value: textarea?.value ?? null,
+      sends: 0
+    };
+  };
+  useLayoutEffect(() => {
+    if (context !== 'chat-1\0/new') return;
+    const observation = observe();
+    const textarea = document.querySelector('textarea');
+    textarea?.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    );
+    setAfter({ ...observation, sends: onSend.mock.calls.length });
+  }, [context, onSend]);
   return (
     <>
       <button
         type="button"
         onClick={() => {
+          const snapshot = observe();
+          setBefore(snapshot);
           flushSync(() => setContext('chat-1\0/new'));
-          setObserved(document.querySelector('[role="listbox"]') !== null);
         }}
       >
         shift context
@@ -106,7 +135,7 @@ function ContextShiftHarness() {
         onRemoveAttachment={() => undefined}
         onCheckAttachment={() => undefined}
         onRetryAttachment={() => undefined}
-        onSend={async () => undefined}
+        onSend={async () => onSend()}
         onStop={async () => undefined}
         sending={false}
         stopping={false}
@@ -116,7 +145,8 @@ function ContextShiftHarness() {
         blockedReason={null}
         roleName="测试角色"
       />
-      <output data-testid="observed">{observed === null ? 'none' : String(observed)}</output>
+      <output data-testid="before">{JSON.stringify(before)}</output>
+      <output data-testid="after">{JSON.stringify(after)}</output>
     </>
   );
 }
@@ -151,6 +181,19 @@ describe('directory suggestion literals', () => {
       '/synthetic/team r'
     );
     expect(directorySuggestionPrefix('/cd "/synthetic/team root" extra')).toBeNull();
+    expect(directorySuggestionPrefix('/cd /synthetic/team\u00A0')).toBe(
+      '/synthetic/team'
+    );
+    expect(directorySuggestionPrefix('/cd "/synthetic/team"\u00A0')).toBe(
+      '/synthetic/team'
+    );
+    expect(directorySuggestionPrefix('/cd \u00A0/synthetic/team')).toBe(
+      '/synthetic/team'
+    );
+    expect(directorySuggestionPrefix('/cd "/synthetic/team\u00A0r')).toBe(
+      '/synthetic/team\u00A0r'
+    );
+    expect(directorySuggestionPrefix('/cd /synthetic/team\u00A0extra')).toBeNull();
   });
 
   it('filters roots locally and quotes only when the grammar needs it', () => {
@@ -310,6 +353,24 @@ describe('directory root menu', () => {
     }
   });
 
+  it('keeps the menu open for argument-edge NBSP forms accepted by Chat', async () => {
+    const forms = [
+      '/cd /synthetic/team-root\u00A0',
+      '/cd "/synthetic/team-root"\u00A0',
+      '/cd \u00A0/synthetic/team-root'
+    ];
+    for (const form of forms) {
+      const view = render(<Harness initialValue={form} directorySuggestions={suggestions} />);
+      const box = screen.getByRole('textbox');
+      await userEvent.click(box);
+      await waitFor(() =>
+        expect(screen.getByRole('option', { name: /team-root/ })).toBeVisible()
+      );
+      expect(screen.getByRole('listbox', { name: '授权目录根' })).toBeVisible();
+      view.unmount();
+    }
+  });
+
   it('filters a partial quoted absolute prefix and keeps the menu open', async () => {
     render(
       <Harness initialValue={'/cd "/synthetic/team r'} directorySuggestions={suggestions} />
@@ -389,12 +450,35 @@ describe('directory root menu', () => {
   });
 
   it('hides old options synchronously when the owning context changes', async () => {
-    render(<ContextShiftHarness />);
+    const onSend = vi.fn(() => undefined);
+    render(<ContextShiftHarness onSend={onSend} />);
     const box = screen.getByRole('textbox');
     await userEvent.click(box);
     expect(screen.getByRole('listbox')).toBeVisible();
+    fireEvent.keyDown(box, { key: 'ArrowDown', code: 'ArrowDown' });
+    const highlighted = screen.getAllByRole('option').find((option) =>
+      option.getAttribute('aria-selected') === 'true'
+    );
+    expect(highlighted).toBeDefined();
+    expect(box.getAttribute('aria-activedescendant')).toBe(highlighted?.id);
+
     await userEvent.click(screen.getByRole('button', { name: 'shift context' }));
-    expect(screen.getByTestId('observed')).toHaveTextContent('false');
+    const before = JSON.parse(screen.getByTestId('before').textContent ?? 'null');
+    const after = JSON.parse(screen.getByTestId('after').textContent ?? 'null');
+    expect(before).toMatchObject({
+      context: 'chat-1\0/old',
+      listbox: true,
+      activeDescendant: highlighted?.id,
+      value: '/cd'
+    });
+    expect(after).toMatchObject({
+      context: 'chat-1\0/new',
+      listbox: false,
+      activeDescendant: null,
+      value: '/cd',
+      sends: 0
+    });
+    expect(onSend).not.toHaveBeenCalled();
     expect(screen.queryByRole('listbox')).toBeNull();
   });
 

@@ -11,21 +11,23 @@ export function directorySuggestionPrefix(value: string): string | null {
   if (!trimmed.startsWith('/cd')) return null;
   const after = trimmed.slice(3);
   if (after !== '' && after[0] !== ' ' && after[0] !== '\t') return null;
-  const commandText = after.replace(/^[ \t]+/, '');
-  if (commandText === '') return '';
-  const first = commandText[0];
+  if (after === '') return '';
+  const argument = after.slice(1).trimStart();
+  if (argument === '') return '';
+  const first = argument[0];
   if (first === '"' || first === "'") {
-    const closing = commandText.lastIndexOf(first);
+    const closing = argument.lastIndexOf(first);
     if (closing > 0) {
-      const trailing = commandText.slice(closing + 1);
-      if (!/^[ \t]*$/.test(trailing)) return null;
-      const inner = commandText.slice(1, closing);
+      // Whitespace outside the closing quote is argument-edge whitespace.
+      if (argument.slice(closing + 1).trim() !== '') return null;
+      const inner = argument.slice(1, closing);
       return inner.startsWith('/') ? inner : null;
     }
-    const inner = commandText.slice(1);
+    const inner = argument.slice(1);
     return inner === '' || inner.startsWith('/') ? inner : null;
   }
-  const unquoted = commandText.replace(/[ \t]+$/, '');
+  // Unquoted arguments follow the Chat parser's trim semantics at both edges.
+  const unquoted = argument.trimEnd();
   if (!unquoted.startsWith('/')) return null;
   if (/\s/.test(unquoted) || unquoted.includes('"') || unquoted.includes("'")) {
     return null;
