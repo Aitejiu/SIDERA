@@ -717,6 +717,11 @@ export interface RuntimeNativeSessionService {
     directory: string,
     attemptId?: string
   ): Promise<RuntimeNativeSession>;
+  moveSessionForAttempt?(
+    nativeSessionId: string,
+    directory: string,
+    attemptId: string
+  ): Promise<RuntimeSessionMoveSubmission>;
   verifyMove?(
     request: RuntimeSessionMoveVerificationRequest
   ): Promise<RuntimeSessionMoveVerification>;

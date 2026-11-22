@@ -22,6 +22,7 @@ import type {
   RuntimeSessionPermissionPolicy,
   RuntimeSessionPermissionReceipt,
   RuntimeSessionPermissionUpdate,
+  RuntimeSessionMoveSubmission,
   RuntimeSessionMoveVerification,
   RuntimeSessionMoveVerificationRequest
 } from './contracts.js';
@@ -286,6 +287,15 @@ function assertExecutionSupported(installation: RuntimeInstallation): void {
   }
 }
 
+class MovePhaseError extends RuntimeModuleError {
+  readonly phase: 'refused' | 'unresolved';
+
+  constructor(error: RuntimeModuleError, phase: 'refused' | 'unresolved') {
+    super(error.code, error.message, error.reasonCode, error.nativeSessionRef);
+    this.phase = phase;
+  }
+}
+
 export class RuntimeNativeService implements RuntimeNativeSessionService {
   readonly #store: RuntimeStore;
   readonly #processManager: OpenCodeProcessManager;
@@ -414,13 +424,38 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     directory: string,
     attemptId?: string
   ): Promise<RuntimeNativeSession> {
+    return this.#track(() => this.#moveSession(nativeSessionId, directory, attemptId));
+  }
+
+  async moveSessionForAttempt(
+    nativeSessionId: string,
+    directory: string,
+    attemptId: string
+  ): Promise<RuntimeSessionMoveSubmission> {
     try {
-      return await this.#track(() => this.#moveSession(nativeSessionId, directory, attemptId));
+      const moved = await this.#track(() =>
+        this.#moveSession(nativeSessionId, directory, attemptId)
+      );
+      return {
+        status: 'confirmed',
+        runtimeId: moved.runtimeId,
+        sessionId: moved.nativeSessionId,
+        directory: moved.directory
+      };
     } catch (error) {
-      if (error instanceof RuntimeModuleError && error.moveDisposition === undefined) {
-        error.moveDisposition = 'refused';
+      if (error instanceof MovePhaseError) {
+        return {
+          status: error.phase,
+          reasonCode: error.reasonCode ?? 'session_move_failed'
+        };
       }
-      throw error;
+      if (error instanceof RuntimeModuleError) {
+        return {
+          status: 'refused',
+          reasonCode: error.reasonCode ?? 'session_move_failed'
+        };
+      }
+      return { status: 'unresolved', reasonCode: 'session_move_unknown' };
     }
   }
 
@@ -2743,6 +2778,15 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       };
     }
 
+    if (
+      storedMove?.state === 'rejected' &&
+      storedMove.attemptId === attemptId &&
+      storedMove.fromDirectory === from &&
+      storedMove.targetDirectory === target &&
+      row.directory === from
+    ) {
+      return { status: 'rejected', reasonCode: 'session_move_rejected' };
+    }
     const receipt = this.#store.getMoveReceipt(row.nativeSessionId);
     if (
       receipt !== undefined &&
@@ -2962,14 +3006,15 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
             );
           }
           this.#store.releaseSessionClaim(row.nativeSessionId, reservationId);
-          const rejection = new RuntimeModuleError(
-            'runtime_unavailable',
-            `Move for native Session '${row.nativeSessionId}' was rejected. The recorded directory was kept.`,
-            'session_move_rejected',
-            { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+          throw new MovePhaseError(
+            new RuntimeModuleError(
+              'runtime_unavailable',
+              `Move for native Session '${row.nativeSessionId}' was rejected. The recorded directory was kept.`,
+              'session_move_rejected',
+              { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+            ),
+            'refused'
           );
-          rejection.moveDisposition = 'refused';
-          throw rejection;
         }
         // The request may have been accepted before its response was lost. The
         // persisted reservation ensures a retry only reads the original id.
@@ -2992,19 +3037,29 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         attemptId
       );
     } catch (error) {
-      if (error instanceof RuntimeModuleError) {
-        error.moveDisposition = mutationSent ? 'unresolved' : 'refused';
+      if (error instanceof MovePhaseError) {
+        throw error;
       }
       if (!mutationSent) {
-        const abandoned = this.#abandonMoveReservation(row.nativeSessionId, reservationId);
-        const current = this.#store.getPendingMove(row.nativeSessionId);
-        if (!abandoned && current?.reservationId !== reservationId) {
-          throw this.#moveUnconfirmed(
-            row,
-            `Move reservation for native Session '${row.nativeSessionId}' was replaced; the newer reservation was kept.`
-          );
+        try {
+          const abandoned = this.#abandonMoveReservation(row.nativeSessionId, reservationId);
+          const current = this.#store.getPendingMove(row.nativeSessionId);
+          if (!abandoned && current?.reservationId !== reservationId) {
+            throw this.#moveUnconfirmed(
+              row,
+              `Move reservation for native Session '${row.nativeSessionId}' was replaced; the newer reservation was kept.`
+            );
+          }
+          this.#store.releaseSessionClaim(row.nativeSessionId, reservationId);
+        } catch (cleanupError) {
+          if (cleanupError instanceof RuntimeModuleError) {
+            throw new MovePhaseError(cleanupError, 'unresolved');
+          }
+          throw cleanupError;
         }
-        this.#store.releaseSessionClaim(row.nativeSessionId, reservationId);
+      }
+      if (error instanceof RuntimeModuleError) {
+        throw new MovePhaseError(error, mutationSent ? 'unresolved' : 'refused');
       }
       throw error;
     }
@@ -3088,7 +3143,9 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         attemptId
       );
     } catch (error) {
-      if (error instanceof RuntimeModuleError) error.moveDisposition = 'unresolved';
+      if (error instanceof RuntimeModuleError) {
+        throw new MovePhaseError(error, 'unresolved');
+      }
       throw error;
     }
   }
@@ -3614,6 +3671,27 @@ export class RuntimeNativeSessionDispatcher
       );
     }
     return this.#facade(row.runtimeId).moveSession(nativeSessionId, directory, attemptId);
+  }
+
+  async moveSessionForAttempt(
+    nativeSessionId: string,
+    directory: string,
+    attemptId: string
+  ): Promise<RuntimeSessionMoveSubmission> {
+    this.#assertOpen();
+    const row = this.#options.store.getSession(nativeSessionId);
+    if (!row) {
+      throw new RuntimeModuleError(
+        'runtime_not_found',
+        'The owned native Session was not found.',
+        'session_not_found'
+      );
+    }
+    const facade = this.#facade(row.runtimeId);
+    if (facade.moveSessionForAttempt === undefined) {
+      return { status: 'refused', reasonCode: 'session_move_unsupported' };
+    }
+    return facade.moveSessionForAttempt(nativeSessionId, directory, attemptId);
   }
 
   async verifyMove(

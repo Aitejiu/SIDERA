@@ -1339,6 +1339,10 @@ export class ChatServiceImpl implements ChatService {
           ) {
             const outcome = await this.#reconcileDirectoryCommand(chat, currentInput);
             if (this.#closed) return;
+            if (outcome === 'stale') {
+              this.#ensureLoop();
+              return;
+            }
             if (outcome === 'continue') {
               const latest = this.#store.getChat(chatId);
               if (latest !== undefined) await this.#dispatch(latest);
@@ -1613,7 +1617,7 @@ export class ChatServiceImpl implements ChatService {
   ): Promise<'continue' | 'done'> {
     const parsed = parseDirectoryCommand(input.text);
     if (!parsed.ok) {
-      return this.#failDirectoryCommand(
+      return this.#failDirectoryCommandDone(
         chat.chatId,
         input.inputId,
         operationId,
@@ -1623,7 +1627,7 @@ export class ChatServiceImpl implements ChatService {
     }
     const currentChat = this.#store.getChat(chat.chatId);
     if (currentChat === undefined || currentChat.status !== 'active') {
-      return this.#failDirectoryCommand(
+      return this.#failDirectoryCommandDone(
         chat.chatId,
         input.inputId,
         operationId,
@@ -1640,7 +1644,7 @@ export class ChatServiceImpl implements ChatService {
     const canonicalFrom = canonicalProjectRoot(storedFrom);
     const fromDirectory = canonicalFrom ?? storedFrom;
     if ((hasSession || !absoluteTarget) && canonicalFrom === undefined) {
-      return this.#failDirectoryCommand(
+      return this.#failDirectoryCommandDone(
         chat.chatId,
         input.inputId,
         operationId,
@@ -1651,7 +1655,7 @@ export class ChatServiceImpl implements ChatService {
     const targetPath = resolveDirectoryCommandPath(parsed.path, fromDirectory, homedir());
     const authorized = authorizedProjectDirectory(targetPath, this.#projectRootsNow());
     if (authorized === undefined) {
-      return this.#failDirectoryCommand(
+      return this.#failDirectoryCommandDone(
         chat.chatId,
         input.inputId,
         operationId,
@@ -1663,7 +1667,7 @@ export class ChatServiceImpl implements ChatService {
     }
     const targetDirectory = authorized.directory;
     if (!hasSession && this.#store.hasExecutionHistory(currentChat.chatId)) {
-      return this.#failDirectoryCommand(
+      return this.#failDirectoryCommandDone(
         chat.chatId,
         input.inputId,
         operationId,
@@ -1720,7 +1724,7 @@ export class ChatServiceImpl implements ChatService {
       );
     } catch {
       if (this.#closed) return 'done';
-      return this.#failDirectoryCommand(
+      return this.#failDirectoryCommandDone(
         currentChat.chatId,
         input.inputId,
         operationId,
@@ -1730,7 +1734,7 @@ export class ChatServiceImpl implements ChatService {
     }
     if (this.#closed) return 'done';
     if (moved.status !== 'confirmed') {
-      return this.#failDirectoryCommand(
+      return this.#failDirectoryCommandDone(
         currentChat.chatId,
         input.inputId,
         operationId,
@@ -1745,7 +1749,7 @@ export class ChatServiceImpl implements ChatService {
       moved.sessionId !== nativeSessionRef.sessionId ||
       moved.directory !== targetDirectory
     ) {
-      return this.#failDirectoryCommand(
+      return this.#failDirectoryCommandDone(
         currentChat.chatId,
         input.inputId,
         operationId,
@@ -1797,7 +1801,7 @@ export class ChatServiceImpl implements ChatService {
     operationId: string,
     status: 'rejected' | 'unknown',
     reasonCode: string
-  ): Promise<'done'> {
+  ): Promise<'done' | 'stale'> {
     if (this.#closed) return 'done';
     const applied = this.#store.failDirectoryCommand(
       chatId,
@@ -1806,7 +1810,8 @@ export class ChatServiceImpl implements ChatService {
       status,
       reasonCode
     );
-    if (applied && !this.#closed) {
+    if (!applied) return 'stale';
+    if (!this.#closed) {
       await this.#appendRecord(chatId, status === 'unknown' ? 'input.unknown' : 'input.rejected', {
         inputId,
         operationId,
@@ -1816,10 +1821,27 @@ export class ChatServiceImpl implements ChatService {
     return 'done';
   }
 
+  async #failDirectoryCommandDone(
+    chatId: string,
+    inputId: string,
+    operationId: string,
+    status: 'rejected' | 'unknown',
+    reasonCode: string
+  ): Promise<'done'> {
+    const result = await this.#failDirectoryCommand(
+      chatId,
+      inputId,
+      operationId,
+      status,
+      reasonCode
+    );
+    return result === 'stale' ? 'done' : result;
+  }
+
   async #reconcileDirectoryCommand(
     chat: ChatRow,
     input: ChatInputRow
-  ): Promise<'continue' | 'done'> {
+  ): Promise<'continue' | 'done' | 'stale'> {
     const row = this.#store.getDirectoryCommand(input.inputId);
     if (row === undefined) {
       if (input.status === 'preparing' && input.operationId !== undefined) {
@@ -1876,7 +1898,7 @@ export class ChatServiceImpl implements ChatService {
         // A newer owner won the claim. This continuation must not dispatch,
         // pause or write anything; a future tick may serve an explicit resume.
         this.#ensureLoop();
-        return 'done';
+        return 'stale';
       }
       if (!this.#closed) {
         await this.#appendRecord(row.chatId, 'directory.reconciled', {
@@ -1891,13 +1913,14 @@ export class ChatServiceImpl implements ChatService {
       return this.#directoryCanContinue(row.chatId);
     }
     if (verification.status === 'rejected') {
-      return this.#failDirectoryCommand(
+      const failed = await this.#failDirectoryCommand(
         row.chatId,
         row.inputId,
         operationId,
         'rejected',
         verification.reasonCode
       );
+      return failed === 'stale' ? 'stale' : 'done';
     }
     if (input.status === 'preparing') {
       const applied = this.#store.failDirectoryCommand(
@@ -1907,7 +1930,7 @@ export class ChatServiceImpl implements ChatService {
         'unknown',
         verification.reasonCode
       );
-      if (!applied) return 'done';
+      if (!applied) return 'stale';
       if (!this.#closed) {
         await this.#appendRecord(row.chatId, 'input.unknown', {
           inputId: row.inputId,
@@ -1918,7 +1941,7 @@ export class ChatServiceImpl implements ChatService {
       if (this.#closed) return 'done';
     }
     if (!this.#store.markRecoveryAttemptedIfCurrent(row.chatId, row.inputId, operationId)) {
-      return 'done';
+      return 'stale';
     }
     this.#ensureLoop();
     return 'done';

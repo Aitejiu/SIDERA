@@ -2451,13 +2451,14 @@ export class RuntimeExecutionService {
     }
     const row = this.#store.getSession(reference.sessionId);
     if (!row || row.runtimeId !== reference.runtimeId) {
-      throw new RuntimeModuleError(
-        'runtime_not_found',
-        'The native Session is not owned by this runtime.',
-        'session_not_found'
-      );
+      return { status: 'refused', reasonCode: 'session_not_found' };
     }
-    const target = accessibleWorkspace(directory);
+    let target: string;
+    try {
+      target = accessibleWorkspace(directory);
+    } catch {
+      return { status: 'refused', reasonCode: 'target_unavailable' };
+    }
     const active = this.#store.getActiveExecutionBySession(reference.sessionId);
     try {
       this.#authorizer.authorize('execution.move', {
@@ -2482,22 +2483,19 @@ export class RuntimeExecutionService {
     if (active !== undefined) {
       return { status: 'refused', reasonCode: 'session_busy' };
     }
+    if (this.#nativeSessions.moveSessionForAttempt === undefined) {
+      return { status: 'refused', reasonCode: 'session_move_unsupported' };
+    }
     try {
-      const moved = await this.#nativeSessions.moveSession(
+      return await this.#nativeSessions.moveSessionForAttempt(
         reference.sessionId,
         target,
         attemptId
       );
-      return {
-        status: 'confirmed',
-        runtimeId: moved.runtimeId,
-        sessionId: moved.nativeSessionId,
-        directory: moved.directory
-      };
     } catch (error) {
       if (error instanceof RuntimeModuleError) {
         return {
-          status: error.moveDisposition ?? 'refused',
+          status: 'refused',
           reasonCode: error.reasonCode ?? 'session_move_failed'
         };
       }

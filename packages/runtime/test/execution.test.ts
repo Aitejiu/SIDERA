@@ -3810,6 +3810,56 @@ describe('W04B persistent execution gateway', () => {
     await run.runtime.close();
   });
 
+  it('keeps an exact rejected reservation as durable proof after a lost caller ACK', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const target = temporaryDirectory();
+    temporaryDirectories.push(target);
+    const run = harness(root, {
+      hooks: {
+        beforeSessionMove() {
+          return Response.json({ _tag: 'Rejected' }, { status: 400 });
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const first = await start(run, runtimeId, { text: 'rejected move' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(first.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    const reference = first.nativeSessionRef!;
+    const fromDirectory = realpathSync(root);
+    const targetDirectory = realpathSync(target);
+    const attemptId = operationId();
+    await expect(
+      run.runtime.executions.moveSessionForAttempt(
+        reference,
+        targetDirectory,
+        attemptId
+      )
+    ).resolves.toEqual({ status: 'refused', reasonCode: 'session_move_rejected' });
+    expect(run.server.moves).toBe(1);
+        await expect(
+      run.runtime.executions.verifySessionMove({
+        reference,
+        attemptId: attemptId,
+        fromDirectory,
+        targetDirectory
+      })
+    ).resolves.toEqual({ status: 'rejected', reasonCode: 'session_move_rejected' });
+    await expect(
+      run.runtime.executions.verifySessionMove({
+        reference,
+        attemptId: operationId(),
+        fromDirectory,
+        targetDirectory
+      })
+    ).resolves.toMatchObject({ status: 'unresolved' });
+    expect(run.server.moves).toBe(1);
+    await run.runtime.close();
+  });
+
   it('classifies a pre-POST identity mismatch as refused without a move POST', async () => {
     const root = temporaryDirectory();
     temporaryDirectories.push(root);

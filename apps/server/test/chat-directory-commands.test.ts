@@ -93,6 +93,12 @@ class DirectoryRuntime implements ChatRuntimePort {
   }> = [];
   readonly verifyCalls: RuntimeSessionMoveVerificationRequest[] = [];
   readonly sessions = new Map<string, string>();
+  readonly executionIds: string[] = [];
+  stalledExecutionId: string | undefined;
+  interruptCalls = 0;
+  interruptStatus: 'accepted' | 'stopped' = 'accepted';
+  interruptEntered: Promise<void> | undefined;
+  interruptGate: Promise<void> | undefined;
   readonly pendingMoves = new Map<string, { from: string; target: string; attemptId: string }>();
   readonly moveReceipts = new Map<string, { from: string; target: string; attemptId: string }>();
   readonly verifyOverrides: RuntimeSessionMoveVerification[] = [];
@@ -112,6 +118,8 @@ class DirectoryRuntime implements ChatRuntimePort {
   #releaseMove: (() => void) | undefined;
   #releaseStart: (() => void) | undefined;
   #releaseVerify: (() => void) | undefined;
+  #releaseInterrupt: (() => void) | undefined;
+  #enterInterrupt: (() => void) | undefined;
   #enterMove: (() => void) | undefined;
   #enterStart: (() => void) | undefined;
   #enterVerify: (() => void) | undefined;
@@ -146,6 +154,20 @@ class DirectoryRuntime implements ChatRuntimePort {
     this.#releaseVerify = undefined;
   }
 
+  holdNextInterrupt(): void {
+    this.interruptGate = new Promise((resolve) => {
+      this.#releaseInterrupt = resolve;
+    });
+    this.interruptEntered = new Promise((resolve) => {
+      this.#enterInterrupt = resolve;
+    });
+  }
+
+  releaseInterrupt(): void {
+    this.#releaseInterrupt?.();
+    this.#releaseInterrupt = undefined;
+  }
+
   holdNextStart(): void {
     this.startGate = new Promise((resolve) => {
       this.#releaseStart = resolve;
@@ -170,6 +192,7 @@ class DirectoryRuntime implements ChatRuntimePort {
     }
     this.#executionSeq += 1;
     const executionId = `00000000-0000-4000-8000-${String(this.#executionSeq).padStart(12, '0')}`;
+    this.executionIds.push(executionId);
     const ref =
       request.nativeSessionRef ??
       {
@@ -201,7 +224,7 @@ class DirectoryRuntime implements ChatRuntimePort {
       contractVersion: WORKBENCH_CONTRACT_VERSION,
       executionId,
       runtimeId: RUNTIME_ID,
-      state: 'succeeded',
+      state: this.stalledExecutionId === executionId ? 'running' : 'succeeded',
       requestedModel: MODEL,
       lastEventSequence: 0
     };
@@ -215,7 +238,14 @@ class DirectoryRuntime implements ChatRuntimePort {
   }
 
   async interrupt(_executionId: Uuid, operationId: Uuid): Promise<StopReceipt> {
-    return { operationId, status: 'accepted' };
+    this.interruptCalls += 1;
+    this.#enterInterrupt?.();
+    this.#enterInterrupt = undefined;
+    if (this.interruptGate !== undefined) {
+      await this.interruptGate;
+      this.interruptGate = undefined;
+    }
+    return { operationId, status: this.interruptStatus };
   }
 
   async reconcile(executionId: Uuid): Promise<ExecutionSnapshot> {
@@ -349,7 +379,8 @@ function makeService(
   db: DatabaseHandle,
   runtime: DirectoryRuntime,
   workspace: string,
-  projectRoots: readonly string[]
+  projectRoots: readonly string[],
+  pollIntervalMs = 10
 ): ChatService {
   return createChatModule({
     database: db.db as unknown as ChatDatabase,
@@ -358,7 +389,7 @@ function makeService(
     defaultWorkspaceDirectory: workspace,
     projectRoots,
     attachmentsDirectory: path.join(path.dirname(workspace), 'attachments'),
-    pollIntervalMs: 10
+    pollIntervalMs
   }).service;
 }
 
@@ -764,6 +795,12 @@ describe('W11 A ordered /cd controls', () => {
     await run.service.submit(run.chatId, command);
     await run.service.submit(run.chatId, next);
     await run.runtime.moveEntered!;
+    const snapshot = run.db.db
+      .prepare(
+        `SELECT (SELECT COUNT(*) FROM chat_records WHERE chat_id = ?) AS records,
+                (SELECT status FROM chat_inputs WHERE input_id = ?) AS tail_status`
+      )
+      .get(run.chatId, next.inputId);
     await run.service.close();
     run.runtime.releaseMove();
     await new Promise((resolve) => setTimeout(resolve, 40));
@@ -782,6 +819,14 @@ describe('W11 A ordered /cd controls', () => {
       input_status: 'preparing',
       queue_paused: 0
     });
+    expect(
+      run.db.db
+        .prepare(
+          `SELECT (SELECT COUNT(*) FROM chat_records WHERE chat_id = ?) AS records,
+                  (SELECT status FROM chat_inputs WHERE input_id = ?) AS tail_status`
+        )
+        .get(run.chatId, next.inputId)
+    ).toEqual(snapshot);
 
     const reopened = makeService(run.db, run.runtime, run.workspace, [run.root]);
     CLOSERS.push(async () => reopened.close());
@@ -809,6 +854,12 @@ describe('W11 A ordered /cd controls', () => {
     await run.service.submit(run.chatId, command);
     await run.service.submit(run.chatId, next);
     await waitStatus(run.service, run.chatId, command.inputId, 'unknown');
+    const snapshot = run.db.db
+      .prepare(
+        `SELECT (SELECT COUNT(*) FROM chat_records WHERE chat_id = ?) AS records,
+                (SELECT status FROM chat_inputs WHERE input_id = ?) AS tail_status`
+      )
+      .get(run.chatId, next.inputId);
     await run.service.close();
 
     const reopened = makeService(run.db, run.runtime, run.workspace, [run.root]);
@@ -833,6 +884,14 @@ describe('W11 A ordered /cd controls', () => {
       input_status: 'unknown',
       queue_paused: 1
     });
+    expect(
+      run.db.db
+        .prepare(
+          `SELECT (SELECT COUNT(*) FROM chat_records WHERE chat_id = ?) AS records,
+                  (SELECT status FROM chat_inputs WHERE input_id = ?) AS tail_status`
+        )
+        .get(run.chatId, next.inputId)
+    ).toEqual(snapshot);
 
     const third = makeService(run.db, run.runtime, run.workspace, [run.root]);
     CLOSERS.push(async () => third.close());
@@ -944,6 +1003,79 @@ describe('W11 A ordered /cd controls', () => {
     expect(run.runtime.moveCalls).toHaveLength(1);
   });
 
+  it('ends a stale advance before accepted stop processing and completes the real stop once', async () => {
+    const run = await fixture();
+    const first = { inputId: inputId(), kind: 'message' as const, text: 'create session' };
+    await run.service.submit(run.chatId, first);
+    await waitStatus(run.service, run.chatId, first.inputId, 'succeeded');
+    run.runtime.moveBehavior = 'unknown-lost';
+    const command = directoryCommand('/cd ../b');
+    const tail = { inputId: inputId(), kind: 'message' as const, text: 'stop target' };
+    await run.service.submit(run.chatId, command);
+    await run.service.submit(run.chatId, tail);
+    await waitStatus(run.service, run.chatId, command.inputId, 'unknown');
+    await run.service.close();
+
+    const original = run.runtime.verifySessionMove.bind(run.runtime);
+    const releases: Array<() => void> = [];
+    let verifyCalls = 0;
+    run.runtime.verifySessionMove = async (request) => {
+      verifyCalls += 1;
+      await new Promise<void>((resolve) => releases.push(resolve));
+      return await original(request);
+    };
+    const fast = makeService(run.db, run.runtime, run.workspace, [run.root], 10);
+    CLOSERS.push(async () => fast.close());
+    await waitFor(() => verifyCalls === 1);
+    const slow = makeService(run.db, run.runtime, run.workspace, [run.root], 60_000);
+    CLOSERS.push(async () => slow.close());
+    void slow.reconcile(run.chatId).catch(() => undefined);
+    await waitFor(() => verifyCalls === 2);
+    releases[0]!();
+    await waitStatus(fast, run.chatId, command.inputId, 'succeeded');
+    run.runtime.stalledExecutionId = '00000000-0000-4000-8000-000000000002';
+    run.runtime.holdNextInterrupt();
+    run.runtime.interruptStatus = 'stopped';
+    await fast.resumeQueue(run.chatId);
+    await waitFor(() => run.runtime.starts.length === 2);
+    await waitFor(async () => (await fast.read(run.chatId)).currentExecutionId !== undefined);
+    const stopOperation = randomUUID();
+    const stopping = fast.stop(run.chatId, { operationId: stopOperation });
+    await run.runtime.interruptEntered!;
+    const beforeStale = run.db.db
+      .prepare(
+        `SELECT (SELECT COUNT(*) FROM chat_records WHERE chat_id = ?) AS records,
+                (SELECT status FROM chat_controls WHERE operation_id = ?) AS control_status`
+      )
+      .get(run.chatId, stopOperation);
+    releases[1]!();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(run.runtime.interruptCalls).toBe(1);
+    expect(
+      run.db.db
+        .prepare(
+          `SELECT (SELECT COUNT(*) FROM chat_records WHERE chat_id = ?) AS records,
+                  (SELECT status FROM chat_controls WHERE operation_id = ?) AS control_status`
+        )
+        .get(run.chatId, stopOperation)
+    ).toEqual(beforeStale);
+    run.runtime.stalledExecutionId = undefined;
+    run.runtime.releaseInterrupt();
+    await stopping;
+    await waitFor(
+      () =>
+        (
+          run.db.db
+            .prepare('SELECT status FROM chat_controls WHERE operation_id = ?')
+            .get(stopOperation) as { status: string }
+        ).status === 'stopped'
+    );
+    const stopped = await fast.stop(run.chatId, { operationId: stopOperation });
+    expect(stopped.status).toBe('stopped');
+    expect(run.runtime.interruptCalls).toBe(1);
+    expect(run.runtime.starts).toHaveLength(2);
+  });
+
   it('keeps an unconfirmed move blocked when readback still reports the old cwd', async () => {
     const run = await fixture();
     const first = { inputId: inputId(), kind: 'message' as const, text: 'create session' };
@@ -971,7 +1103,9 @@ describe('W11 A ordered /cd controls', () => {
     await run.service.submit(run.chatId, head);
     await run.runtime.startEntered!;
     const command = directoryCommand('/cd ../b');
+    const tail = { inputId: inputId(), kind: 'message' as const, text: 'tail must wait' };
     await run.service.submit(run.chatId, command);
+    await run.service.submit(run.chatId, tail);
     const pending = await run.service.readInput(run.chatId, command.inputId);
     const row = () =>
       run.db.db
@@ -1006,6 +1140,7 @@ describe('W11 A ordered /cd controls', () => {
       revision: pending.revision
     });
     expect((await reopened.read(run.chatId)).queuePaused).toBe(false);
+    expect((await reopened.readInput(run.chatId, tail.inputId)).status).toBe('pending');
 
     trigger();
     await expect(
@@ -1022,6 +1157,8 @@ describe('W11 A ordered /cd controls', () => {
       })
     ).rejects.toMatchObject({ reasonCode: 'revision_conflict' });
     expect(row()).toEqual(before);
+    expect((await reopened.readInput(run.chatId, tail.inputId)).status).toBe('pending');
+    expect(run.runtime.starts).toHaveLength(1);
     await run.service.close();
     run.runtime.releaseStart();
   });

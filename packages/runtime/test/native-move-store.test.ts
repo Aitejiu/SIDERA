@@ -1,15 +1,28 @@
 import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 
-import { RUNTIME_SCHEMA_VERSION, RuntimeStore, runtimeMigrations } from '../src/index.js';
+import {
+  LocalOwnerRuntimeAuthorizer,
+  RUNTIME_SCHEMA_VERSION,
+  RuntimeStore,
+  runtimeMigrations
+} from '../src/index.js';
+import { RuntimeNativeSessionDispatcher } from '../src/native-service.js';
+import { FakeSpawner } from './native-fixtures.js';
 import type { RuntimeDatabase } from '../src/index.js';
 
 const SESSION_ID = 'ses_store_move_test';
 
-function databaseThrough(count = runtimeMigrations.length): Database.Database {
-  const db = new Database(':memory:');
+function databaseThrough(
+  count = runtimeMigrations.length,
+  file = ':memory:'
+): Database.Database {
+  const db = new Database(file);
   for (const migration of runtimeMigrations.slice(0, count)) {
     for (const statement of migration.statements) db.exec(statement);
   }
@@ -547,5 +560,132 @@ describe('runtime session claims and terminal immutability', () => {
       })
     ).toBe(false);
     expect(store.getPendingMove(SESSION_ID)?.attemptId).toBeUndefined();
+  });
+
+  it('rejects unsupported move verification in the real dispatcher without Native I/O', async () => {
+    const db = databaseThrough();
+    insertSession(db, '/old');
+    const store = new RuntimeStore(db as unknown as RuntimeDatabase);
+    store.createInstallation({
+      runtimeId: '11111111-1111-4111-8111-111111111111',
+      kind: 'codex',
+      executablePath: '/tmp/fake-codex-dispatcher',
+      version: 'fixture',
+      capabilities: {} as never,
+      registeredAt: '2026-11-12T00:00:00.000Z'
+    });
+    const spawner = new FakeSpawner();
+    const dispatcher = new RuntimeNativeSessionDispatcher({
+      store,
+      dataRoot: '/tmp/runtime-dispatcher-test',
+      secretReader: {
+        async read(_context, credentialId) {
+          return { credentialId, version: 1, value: 'fixture' };
+        }
+      },
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      processSpawner: spawner
+    });
+    await expect(
+      dispatcher.verifyMove({
+        reference: {
+          runtimeId: '11111111-1111-4111-8111-111111111111',
+          sessionId: SESSION_ID
+        },
+        attemptId: randomUUID(),
+        fromDirectory: '/old',
+        targetDirectory: '/new'
+      })
+    ).resolves.toEqual({
+      status: 'rejected',
+      reasonCode: 'session_move_unsupported'
+    });
+    await expect(
+      dispatcher.moveSessionForAttempt(
+        SESSION_ID,
+        '/new',
+        randomUUID()
+      )
+    ).resolves.toEqual({
+      status: 'refused',
+      reasonCode: 'session_move_unsupported'
+    });
+    expect(spawner.count).toBe(0);
+    await dispatcher.dispose();
+  });
+
+  it('survives close/reopen and supersedes the receipt with a new reservation', () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), 'workbench-move-store-'));
+    const file = path.join(directory, 'runtime.sqlite3');
+    try {
+      let db = databaseThrough(runtimeMigrations.length, file);
+      insertSession(db, '/old');
+      let store = new RuntimeStore(db as unknown as RuntimeDatabase);
+      const attemptA = randomUUID();
+      const reservationA = randomUUID();
+      expect(
+        store.tryReserveMove({
+          nativeSessionId: SESSION_ID,
+          runtimeId: '11111111-1111-4111-8111-111111111111',
+          scopeId: '22222222-2222-4222-8222-222222222222',
+          fromDirectory: '/old',
+          targetDirectory: '/new',
+          reservationId: reservationA,
+          attemptId: attemptA,
+          state: 'pending',
+          requestedAt: '2026-11-12T00:00:00.000Z',
+          updatedAt: '2026-11-12T00:00:00.000Z'
+        })
+      ).toBe(true);
+      db.close();
+
+      db = new Database(file);
+      store = new RuntimeStore(db as unknown as RuntimeDatabase);
+      expect(store.getPendingMove(SESSION_ID)).toMatchObject({
+        reservationId: reservationA,
+        attemptId: attemptA,
+        targetDirectory: '/new'
+      });
+      expect(
+        store.completeMove(SESSION_ID, reservationA, '/old', '/new', {
+          attemptId: attemptA,
+          reservationId: reservationA,
+          fromDirectory: '/old',
+          targetDirectory: '/new',
+          completedAt: '2026-11-12T00:00:01.000Z'
+        })
+      ).toBe(true);
+      db.close();
+
+      db = new Database(file);
+      store = new RuntimeStore(db as unknown as RuntimeDatabase);
+      expect(store.getMoveReceipt(SESSION_ID)).toEqual({
+        attemptId: attemptA,
+        reservationId: reservationA,
+        fromDirectory: '/old',
+        targetDirectory: '/new',
+        completedAt: '2026-11-12T00:00:01.000Z'
+      });
+      const attemptB = randomUUID();
+      expect(
+        store.tryReserveMove({
+          nativeSessionId: SESSION_ID,
+          runtimeId: '11111111-1111-4111-8111-111111111111',
+          scopeId: '22222222-2222-4222-8222-222222222222',
+          fromDirectory: '/new',
+          targetDirectory: '/newer',
+          reservationId: randomUUID(),
+          attemptId: attemptB,
+          state: 'pending',
+          requestedAt: '2026-11-12T00:00:02.000Z',
+          updatedAt: '2026-11-12T00:00:02.000Z'
+        })
+      ).toBe(true);
+      expect(store.getMoveReceipt(SESSION_ID)).toBeUndefined();
+      expect(store.getPendingMove(SESSION_ID)?.attemptId).toBe(attemptB);
+      db.close();
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 });
