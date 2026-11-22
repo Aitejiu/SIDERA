@@ -229,6 +229,7 @@ export class PiNativeStatusService implements RuntimeNativeStatusService {
       ...(model.displayName === undefined ? {} : { displayName: model.displayName }),
       ...(model.defaultEffort === undefined ? {} : { defaultEffort: model.defaultEffort }),
       ...(model.efforts === undefined ? {} : { efforts: model.efforts }),
+      ...(model.input === undefined ? {} : { input: model.input }),
       catalogSource: catalog.source === 'live' ? 'live' : 'unconfirmed'
     }));
 

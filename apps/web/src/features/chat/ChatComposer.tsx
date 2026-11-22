@@ -1,7 +1,8 @@
 import { useState, useRef, type KeyboardEvent } from 'react';
-import { ArrowUp, FileText, Plus, Square, X } from 'lucide-react';
+import { ArrowUp, FileText, Paperclip, Plus, Square, X } from 'lucide-react';
 
 import { isDirectoryCommand } from './draft.js';
+import type { ChatDraftAttachment } from './draft.js';
 import type { ChatProjectContext, ChatProjectRef } from './types.js';
 
 interface ChatComposerProps {
@@ -11,6 +12,11 @@ interface ChatComposerProps {
   readonly onProjectRefsChange: (refs: readonly ChatProjectRef[]) => void;
   readonly projectContext: ChatProjectContext | null;
   readonly draftUnsaved: boolean;
+  readonly attachments: readonly ChatDraftAttachment[];
+  readonly onFiles: (files: readonly File[]) => void | Promise<void>;
+  readonly onRemoveAttachment: (clientUploadId: string) => void;
+  readonly onCheckAttachment: (attachment: ChatDraftAttachment) => void | Promise<void>;
+  readonly onRetryAttachment: (attachment: ChatDraftAttachment) => void | Promise<void>;
   readonly onSend: (text: string, refs: readonly ChatProjectRef[]) => Promise<void>;
   readonly onStop: () => Promise<void>;
   readonly sending: boolean;
@@ -75,6 +81,11 @@ export function ChatComposer({
   onProjectRefsChange,
   projectContext,
   draftUnsaved,
+  attachments,
+  onFiles,
+  onRemoveAttachment,
+  onCheckAttachment,
+  onRetryAttachment,
   onSend,
   onStop,
   sending,
@@ -86,6 +97,7 @@ export function ChatComposer({
   roleName
 }: ChatComposerProps) {
   const composingRef = useRef(false);
+  const fileRef = useRef<HTMLInputElement>(null);
   const [refsOpen, setRefsOpen] = useState(false);
   const [refPath, setRefPath] = useState('');
   const [refStart, setRefStart] = useState('');
@@ -94,12 +106,14 @@ export function ChatComposer({
   const trimmed = value.trim();
   const directoryCommand = isDirectoryCommand(value);
   const canReference = projectContext?.authorized !== false;
+  const attachmentsReady = attachments.every((attachment) => attachment.status === 'ready');
   const canSend =
     !disabled &&
     !sending &&
     !directoryCommand &&
     blockedReason === null &&
-    (trimmed !== '' || projectRefs.length > 0);
+    attachmentsReady &&
+    (trimmed !== '' || projectRefs.length > 0 || attachments.length > 0);
 
   const submit = async () => {
     if (!canSend) return;
@@ -158,7 +172,71 @@ export function ChatComposer({
           草稿尚未保存到本页；可见文字仍在，恢复浏览器存储后可显式重试。
         </p>
       ) : null}
-      <div className={`composer${running ? ' composer--running' : ''}`}>
+      <div
+        className={`composer${running ? ' composer--running' : ''}`}
+        onDragOver={(event) => {
+          event.preventDefault();
+        }}
+        onDrop={(event) => {
+          event.preventDefault();
+          const files = [...event.dataTransfer.files];
+          if (files.length > 0) void onFiles(files);
+        }}
+      >
+        {attachments.length > 0 ? (
+          <ul className="composer-attachments" aria-label="待发送附件">
+            {attachments.map((attachment) => (
+              <li className="composer-attachment" key={attachment.clientUploadId}>
+                <FileText size={12} aria-hidden="true" />
+                <span className="composer-attachment__name">{attachment.filename}</span>
+                <span className="composer-ref__tag">
+                  {attachment.status === 'ready'
+                    ? '已暂存'
+                    : attachment.status === 'uploading'
+                      ? '上传中…'
+                      : attachment.status === 'local-error'
+                        ? '需重选'
+                        : '待核对'}
+                </span>
+                {attachment.status === 'unknown' ? (
+                  <>
+                    <button
+                      type="button"
+                      className="composer-ref__action"
+                      onClick={() => void onCheckAttachment(attachment)}
+                    >
+                      核对
+                    </button>
+                    <button
+                      type="button"
+                      className="composer-ref__action"
+                      onClick={() => void onRetryAttachment(attachment)}
+                    >
+                      继续上传
+                    </button>
+                  </>
+                ) : null}
+                {attachment.status === 'local-error' ? (
+                  <button
+                    type="button"
+                    className="composer-ref__action"
+                    onClick={() => void onRetryAttachment(attachment)}
+                  >
+                    继续上传
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="composer-ref__remove"
+                  aria-label={`移除附件 ${attachment.filename}`}
+                  onClick={() => onRemoveAttachment(attachment.clientUploadId)}
+                >
+                  <X size={11} aria-hidden="true" />
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : null}
         {projectRefs.length > 0 ? (
           <ul className="composer-refs" aria-label="已引用项目选段">
             {projectRefs.map((ref) => (
@@ -240,6 +318,13 @@ export function ChatComposer({
           onChange={(event) => {
             onChange(event.target.value);
           }}
+          onPaste={(event) => {
+            const files = [...event.clipboardData.files];
+            if (files.length > 0) {
+              event.preventDefault();
+              void onFiles(files);
+            }
+          }}
           onCompositionStart={() => {
             composingRef.current = true;
           }}
@@ -250,6 +335,30 @@ export function ChatComposer({
         />
         <div className="composer__footer">
           <div className="composer__left">
+            <input
+              ref={fileRef}
+              type="file"
+              multiple
+              accept=".txt,.md,.png,text/plain,text/markdown,image/png"
+              className="composer__file-input"
+              aria-label="选择附件文件"
+              onChange={(event) => {
+                const files = [...(event.target.files ?? [])];
+                event.target.value = '';
+                if (files.length > 0) void onFiles(files);
+              }}
+            />
+            <button
+              type="button"
+              className="composer__ref-toggle"
+              aria-label="添加附件"
+              title="添加文本或 PNG 附件"
+              disabled={disabled}
+              onClick={() => fileRef.current?.click()}
+            >
+              <Paperclip size={13} aria-hidden="true" />
+              <span>附件</span>
+            </button>
             <button
               type="button"
               className="composer__ref-toggle"
@@ -272,9 +381,11 @@ export function ChatComposer({
             <span className="composer__hint">
               {running
                 ? '当前轮进行中；发送会进入真实队列。'
-                : trimmed === '' && projectRefs.length > 0
-                  ? '仅发送所选项目选段，不附加消息正文。'
-                  : 'Enter 发送 · Shift+Enter 换行'}
+                : !attachmentsReady
+                  ? '附件尚未暂存完成；可先停止当前轮，不会阻止 Stop。'
+                  : trimmed === '' && (projectRefs.length > 0 || attachments.length > 0)
+                    ? '仅发送所选内容，不附加消息正文。'
+                    : 'Enter 发送 · Shift+Enter 换行'}
             </span>
           </div>
           <div className="composer__actions">

@@ -28,6 +28,10 @@ export interface NativeExecutionPort {
   prompt(input: {
     readonly messageId: string;
     readonly text: string;
+    readonly images?: readonly {
+      readonly mimeType: 'image/png';
+      readonly data: Uint8Array;
+    }[];
     readonly delivery?: 'queue' | 'steer';
     readonly signal?: AbortSignal;
     /** Only the explicit recovery control may request a Native resume. */

@@ -31,9 +31,12 @@ import {
   attachmentFilename,
   attachmentPath,
   composeInputPrompt,
+  isImageAttachment,
   isTextAttachment,
+  MAX_INPUT_IMAGE_BYTES,
   normalizeAttachmentIds,
   publishAttachment,
+  readAttachmentImage,
   readAttachmentText,
   receiveAttachment,
   removeAttachmentFile,
@@ -50,6 +53,7 @@ import {
 } from './projectRefs.js';
 import {
   ChatStore,
+  type ChatAttachmentRow,
   type ChatInputAttachmentRow,
   type ChatInputRow,
   type ChatRow,
@@ -334,6 +338,7 @@ export class ChatServiceImpl implements ChatService {
       const root = this.#attachmentRoot();
       const projectBytes = refs.reduce((total, ref) => total + ref.snapshotBytes, 0);
       let remaining = Math.max(0, 256 * 1024 - projectBytes);
+      let imageBytes = 0;
       for (const attachmentId of attachmentIds) {
         const attachment = this.#store.getAttachment(attachmentId);
         if (attachment === undefined || attachment.chatId !== chatId) {
@@ -343,9 +348,21 @@ export class ChatServiceImpl implements ChatService {
             'attachment_unavailable'
           );
         }
-        const row = await readAttachmentText(root, attachment, remaining);
-        remaining -= Buffer.byteLength(row.snapshotText, 'utf8');
-        attachments.push(row);
+        if (isTextAttachment(attachment)) {
+          const row = await readAttachmentText(root, attachment, remaining);
+          remaining -= Buffer.byteLength(row.snapshotText, 'utf8');
+          attachments.push(row);
+        } else if (isImageAttachment(attachment)) {
+          await readAttachmentImage(root, attachment, MAX_INPUT_IMAGE_BYTES - imageBytes);
+          imageBytes += attachment.sizeBytes;
+          attachments.push({ ...attachment, snapshotText: '' });
+        } else {
+          throw new ChatModuleError(
+            'invalid_request',
+            `Attachment '${attachment.filename}' is not supported for delivery.`,
+            'attachment_unsupported'
+          );
+        }
       }
       assertInputBudgets(text, refs, attachments);
     } else if (hasRefs) {
@@ -563,6 +580,14 @@ export class ChatServiceImpl implements ChatService {
       await publishAttachment(root, chatId, attachmentId, received.tempPath);
       tempPath = undefined;
       try {
+        this.#assertOpen();
+        if (this.#chat(chatId).status === 'archived') {
+          throw new ChatModuleError(
+            'chat_archived',
+            'Archived chats cannot upload attachments.',
+            'chat_archived'
+          );
+        }
         const row = this.#store.insertAttachment({
           attachmentId,
           chatId,
@@ -576,10 +601,18 @@ export class ChatServiceImpl implements ChatService {
         });
         return this.#attachmentView(row);
       } catch (error) {
-        const raced = this.#store.getAttachmentByUpload(chatId, upload.clientUploadId);
+        let raced: ChatAttachmentRow | undefined;
+        try {
+          raced = this.#store.getAttachmentByUpload(chatId, upload.clientUploadId);
+        } catch {
+          raced = undefined;
+        }
         await removeAttachmentFile(root, chatId, attachmentId);
         if (raced !== undefined) {
-          if (raced.sizeBytes === received.sizeBytes && raced.sha256 === received.sha256) {
+          if (
+            raced.sizeBytes === received.sizeBytes &&
+            raced.sha256 === received.sha256
+          ) {
             return this.#attachmentView(raced);
           }
           throw new ChatModuleError(
@@ -665,6 +698,7 @@ export class ChatServiceImpl implements ChatService {
           256 * 1024 -
             effectiveRefsForRead.reduce((total, ref) => total + ref.snapshotBytes, 0)
         );
+        let imageBytes = 0;
         for (const attachmentId of attachmentSelections) {
           const attachment = this.#store.getAttachment(attachmentId);
           if (attachment === undefined || attachment.chatId !== chatId) {
@@ -674,9 +708,21 @@ export class ChatServiceImpl implements ChatService {
               'attachment_unavailable'
             );
           }
-          const row = await readAttachmentText(root, attachment, remaining);
-          remaining -= Buffer.byteLength(row.snapshotText, 'utf8');
-          attachments.push(row);
+          if (isTextAttachment(attachment)) {
+            const row = await readAttachmentText(root, attachment, remaining);
+            remaining -= Buffer.byteLength(row.snapshotText, 'utf8');
+            attachments.push(row);
+          } else if (isImageAttachment(attachment)) {
+            await readAttachmentImage(root, attachment, MAX_INPUT_IMAGE_BYTES - imageBytes);
+            imageBytes += attachment.sizeBytes;
+            attachments.push({ ...attachment, snapshotText: '' });
+          } else {
+            throw new ChatModuleError(
+              'invalid_request',
+              `Attachment '${attachment.filename}' is not supported for delivery.`,
+              'attachment_unsupported'
+            );
+          }
         }
       }
     }
@@ -1423,12 +1469,43 @@ export class ChatServiceImpl implements ChatService {
 
     try {
       const workspaceDirectory = chat.directory ?? this.#defaultWorkspaceDirectory;
+      const textAttachments = input.attachments.filter((attachment) =>
+        isTextAttachment(attachment)
+      );
+      const imageAttachments = input.attachments.filter((attachment) =>
+        isImageAttachment(attachment)
+      );
+      let images: import('@workbench/runtime').RuntimeInputImage[] = [];
+      if (imageAttachments.length > 0) {
+        const root = this.#attachmentRoot();
+        let remaining = MAX_INPUT_IMAGE_BYTES;
+        try {
+          for (const attachment of imageAttachments) {
+            const bytes = await readAttachmentImage(root, attachment, remaining);
+            remaining -= bytes.length;
+            images.push({ mimeType: 'image/png', data: bytes });
+          }
+        } catch (error) {
+          this.#store.markPreDispatchFailure(
+            chat.chatId,
+            input.inputId,
+            errorReason(error, 'attachment_unavailable')
+          );
+          await this.#appendRecord(chat.chatId, 'input.rejected', {
+            inputId: input.inputId,
+            operationId,
+            reasonCode: errorReason(error, 'attachment_unavailable')
+          });
+          return;
+        }
+      }
       const receipt = await this.#runtime.start({
         operationId,
         runtimeId: assignment.runtimeId!,
         workspaceDirectory,
         input: {
-          text: composeInputPrompt(input.text, input.projectRefs, input.attachments)
+          text: composeInputPrompt(input.text, input.projectRefs, textAttachments),
+          ...(images.length === 0 ? {} : { images })
         },
         settings: assignment.settings,
         ...(chat.nativeSessionRef === undefined

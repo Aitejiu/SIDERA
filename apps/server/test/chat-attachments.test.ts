@@ -6,7 +6,9 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
-  unlinkSync
+  statSync,
+  unlinkSync,
+  writeFileSync
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -251,6 +253,35 @@ describe('W10 A2a staged attachment content', () => {
     }
   });
 
+  it('passes validated PNG bytes to Runtime with empty text and no placeholder', async () => {
+    const run = await fixture();
+    try {
+      const png = Buffer.concat([
+        Buffer.from('89504e470d0a1a0a', 'hex'),
+        Buffer.from('synthetic-image-bytes')
+      ]);
+      const attachment = await run.service.stageAttachment(run.chatId, {
+        clientUploadId: 'adadadad-adad-4dad-8dad-adadadadadad',
+        filename: 'pixel.png',
+        contentType: 'image/png',
+        body: Readable.from([png])
+      });
+      await run.service.submit(run.chatId, {
+        inputId: 'aeaeaeae-aeae-4eae-8eae-aeaeaeaeaeae',
+        kind: 'message',
+        text: '',
+        attachmentIds: [attachment.attachmentId]
+      });
+      await waitFor(() => run.runtime.starts.length === 1);
+      const sent = run.runtime.starts[0]!;
+      expect(sent.input.text).toBe('');
+      expect(sent.input.images).toHaveLength(1);
+      expect(Buffer.from(sent.input.images![0]!.data)).toEqual(png);
+    } finally {
+      await close(run);
+    }
+  });
+
   it('binds the actual full text into the Runtime prompt and metadata only into the view', async () => {
     const run = await fixture();
     try {
@@ -278,6 +309,31 @@ describe('W10 A2a staged attachment content', () => {
       expect(view.text).toBe('');
       expect(view.attachments).toEqual([attachment]);
       expect(JSON.stringify(view)).not.toContain('real body');
+    } finally {
+      await close(run);
+    }
+  });
+
+  it('rejects a same-size corrupted file instead of trusting only its length', async () => {
+    const run = await fixture();
+    try {
+      const attachment = await run.service.stageAttachment(
+        run.chatId,
+        upload('afafafaf-afaf-4faf-8faf-afafafafafaf', 'corrupt.txt', 'AAAA\n')
+      );
+      const file = path.join(run.attachments, run.chatId, attachment.attachmentId);
+      writeFileSync(file, 'BBBB\n');
+      expect(statSync(file).size).toBe(attachment.sizeBytes);
+      await expect(
+        run.service.submit(run.chatId, {
+          inputId: 'b0b0b0b0-b0b0-40b0-80b0-b0b0b0b0b0b0',
+          kind: 'message',
+          text: '',
+          attachmentIds: [attachment.attachmentId]
+        })
+      ).rejects.toMatchObject({ reasonCode: 'attachment_unavailable' });
+      expect(await run.service.inputs(run.chatId)).toHaveLength(0);
+      expect(run.runtime.starts).toHaveLength(0);
     } finally {
       await close(run);
     }
@@ -460,6 +516,42 @@ describe('W10 A2a staged attachment content', () => {
       expect(run.runtime.starts[1]!.input.text).toBe(first);
       expect(first).toContain('RETRY\n');
     } finally {
+      await close(run);
+    }
+  });
+
+  it('rechecks archive after a paused receive and removes only its temp file', async () => {
+    const run = await fixture();
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    try {
+      async function* body() {
+        yield Buffer.from('first');
+        await gate;
+        yield Buffer.from('second');
+      }
+      const staging = run.service.stageAttachment(run.chatId, {
+        clientUploadId: 'b1b1b1b1-b1b1-41b1-81b1-b1b1b1b1b1b1',
+        filename: 'archive-during.txt',
+        contentType: 'text/plain; charset=utf-8',
+        body: body()
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const current = await run.service.read(run.chatId);
+      await run.service.archive(run.chatId, { expectedRevision: current.revision });
+      release!();
+      await expect(staging).rejects.toMatchObject({ reasonCode: 'chat_archived' });
+      const tempDirectory = path.join(run.attachments, 'tmp');
+      expect(existsSync(tempDirectory) ? readdirSync(tempDirectory) : []).toEqual([]);
+      const chatDirectory = path.join(run.attachments, run.chatId);
+      expect(existsSync(chatDirectory) ? readdirSync(chatDirectory) : []).toEqual([]);
+      await expect(
+        run.service.readAttachment(run.chatId, 'b1b1b1b1-b1b1-41b1-81b1-b1b1b1b1b1b1')
+      ).rejects.toMatchObject({ reasonCode: 'attachment_not_found' });
+    } finally {
+      release?.();
       await close(run);
     }
   });

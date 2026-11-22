@@ -1,4 +1,5 @@
 import type {
+  ChatAttachment,
   ChatInput,
   ChatProjectContext,
   ChatProjectRef,
@@ -93,6 +94,33 @@ async function request<T>(
   return parsed as T;
 }
 
+async function rawRequest<T>(path: string, init: RequestInit): Promise<T> {
+  const response = await fetch(path, { ...init, credentials: 'same-origin' });
+  const text = await response.text();
+  let parsed: unknown;
+  try {
+    parsed = text === '' ? undefined : JSON.parse(text);
+  } catch {
+    parsed = undefined;
+  }
+  if (!response.ok) {
+    const record = parsed && typeof parsed === 'object' ? (parsed as Json) : {};
+    const reasonCode =
+      typeof record.error === 'string' && record.error !== ''
+        ? record.error
+        : `http_${response.status}`;
+    const message =
+      typeof record.message === 'string' && record.message !== ''
+        ? record.message
+        : `请求失败（${response.status}）。`;
+    throw new ApiError(response.status, reasonCode, message);
+  }
+  if (parsed && typeof parsed === 'object' && 'data' in parsed) {
+    return (parsed as { data: T }).data;
+  }
+  return parsed as T;
+}
+
 export const chatApi = {
   listChats: (includeArchived = false) =>
     request<readonly ChatSummary[]>(`/api/chats${includeArchived ? '?includeArchived=1' : ''}`),
@@ -112,6 +140,24 @@ export const chatApi = {
     request<ChatInput>(`/api/chats/${chatId}/inputs/${inputId}`),
   getProjectContext: (chatId: string) =>
     request<ChatProjectContext>(`/api/chats/${chatId}/project-context`),
+  uploadAttachment: (
+    chatId: string,
+    input: { clientUploadId: string; filename: string; blob: Blob }
+  ) =>
+    rawRequest<ChatAttachment>(`/api/chats/${chatId}/attachments`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/octet-stream',
+        'x-client-upload-id': input.clientUploadId,
+        'x-filename': encodeURIComponent(input.filename)
+      },
+      body: input.blob
+    }),
+  getAttachment: (chatId: string, clientUploadId: string) =>
+    rawRequest<ChatAttachment>(
+      `/api/chats/${chatId}/attachments?clientUploadId=${encodeURIComponent(clientUploadId)}`,
+      { method: 'GET' }
+    ),
   submitInput: (
     chatId: string,
     input: {
@@ -119,6 +165,7 @@ export const chatApi = {
       kind: 'message';
       text: string;
       projectRefs?: readonly ChatProjectRef[];
+      attachmentIds?: readonly string[];
     }
   ) =>
     request<{
@@ -135,6 +182,7 @@ export const chatApi = {
       expectedRevision: number;
       text: string;
       projectRefs?: readonly ChatProjectRef[];
+      attachmentIds?: readonly string[];
     }
   ) =>
     request<ChatInput>(`/api/chats/${chatId}/inputs/${inputId}`, { method: 'PATCH' }, input),

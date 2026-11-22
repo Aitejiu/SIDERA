@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 import {
   WORKBENCH_CONTRACT_VERSION,
@@ -15,6 +15,7 @@ import {
   type NativeSessionRef,
   type RuntimeAuthorizer,
   type RuntimeExecutionRequest,
+  type RuntimeInputImage,
   type RuntimeNativeSession,
   type RuntimeNativeSessionService,
   type RuntimePreparation,
@@ -72,8 +73,8 @@ function assertUuid(value: unknown, field: string): asserts value is string {
   }
 }
 
-function assertText(value: unknown): string {
-  if (typeof value !== 'string' || value.trim() === '') {
+function assertText(value: unknown, allowEmpty = false): string {
+  if (typeof value !== 'string' || (!allowEmpty && value.trim() === '')) {
     throw new RuntimeModuleError(
       'runtime_unavailable',
       "'input.text' must be a non-empty string.",
@@ -88,6 +89,53 @@ function assertText(value: unknown): string {
     );
   }
   return value;
+}
+
+function assertImages(value: unknown): readonly RuntimeInputImage[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 10) {
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      "'input.images' must contain at most 10 PNG images.",
+      'invalid_input'
+    );
+  }
+  let total = 0;
+  return value.map((entry) => {
+    if (
+      typeof entry !== 'object' ||
+      entry === null ||
+      (entry as { mimeType?: unknown }).mimeType !== 'image/png' ||
+      !((entry as { data?: unknown }).data instanceof Uint8Array)
+    ) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        "'input.images' entries must be image/png byte arrays.",
+        'invalid_input'
+      );
+    }
+    const data = Buffer.from((entry as { data: Uint8Array }).data);
+    if (
+      data.length === 0 ||
+      data.length < 8 ||
+      !data.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))
+    ) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        "'input.images' contains invalid PNG content.",
+        'invalid_input'
+      );
+    }
+    total += data.length;
+    if (total > 8 * 1024 * 1024) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        "'input.images' exceeds the 8 MiB dispatch budget.",
+        'invalid_input'
+      );
+    }
+    return { mimeType: 'image/png', data };
+  });
 }
 
 function effectiveModel(settings: RuntimeExecutionRequest['settings']): ModelSelection | undefined {
@@ -336,7 +384,8 @@ export class RuntimeExecutionService {
         'missing_model'
       );
     }
-    const text = assertText(request.input?.text);
+    const images = assertImages(request.input?.images);
+    const text = assertText(request.input?.text, images.length > 0);
     const requestedModel = effectiveModel(request.settings);
     if (!requestedModel) {
       throw new RuntimeModuleError(
@@ -394,9 +443,24 @@ export class RuntimeExecutionService {
     const canonicalRequest: RuntimeExecutionRequest = {
       ...request,
       workspaceDirectory,
-      input: { text }
+      input: { text, ...(images.length === 0 ? {} : { images }) }
     };
-    const requestHash = stableHash(canonicalRequest);
+    const requestHash = stableHash({
+      ...request,
+      workspaceDirectory,
+      input: {
+        text,
+        ...(images.length === 0
+          ? {}
+          : {
+              images: images.map((image) => ({
+                mimeType: image.mimeType,
+                bytes: image.data.length,
+                sha256: createHash('sha256').update(image.data).digest('hex')
+              }))
+            })
+      }
+    });
     const executionId = this.#idFactory();
     const claim = this.#store.tryClaimExecution({
       operationId: request.operationId,
@@ -2500,6 +2564,7 @@ export class RuntimeExecutionService {
       request.operationId,
       port,
       text,
+      request.input.images ?? [],
       nativeInputId,
       Date.parse(now),
       settle
@@ -2685,6 +2750,7 @@ export class RuntimeExecutionService {
     operationId: string,
     port: NativeExecutionPort,
     text: string,
+    images: readonly { readonly mimeType: 'image/png'; readonly data: Uint8Array }[],
     nativeInputId: string,
     baselineMs: number,
     settle: (receipt: ExecutionStartReceipt) => void
@@ -2815,6 +2881,7 @@ export class RuntimeExecutionService {
         const result = await port.prompt({
           messageId: nativeInputId,
           text,
+          ...(images.length === 0 ? {} : { images }),
           delivery: 'queue',
           signal: controller.signal
         });
@@ -2870,21 +2937,29 @@ export class RuntimeExecutionService {
         settleOnce(receipt);
       } catch (error) {
         const current = this.#execution(executionId);
+        const nativeReason =
+          error instanceof RuntimeModuleError ? error.reasonCode : undefined;
         const definiteRejection =
-          error instanceof OpenCodeApiError &&
-          error.status >= 400 &&
-          error.status < 500;
+          (error instanceof OpenCodeApiError &&
+            error.status >= 400 &&
+            error.status < 500) ||
+          nativeReason === 'pi_image_unsupported';
         if (current.interruptStatus === 'requested' && definiteRejection) {
           this.#finishIfActive(executionId, 'interrupted', 'interrupted_before_dispatch');
           promptStatus = 'rejected';
           rejectOrUnknown('rejected', 'interrupted_before_dispatch');
         } else if (definiteRejection) {
-          this.#finishIfActive(executionId, 'failed', `prompt_rejected_${error.status}`, {
+          const reasonCode =
+            nativeReason ??
+            (error instanceof OpenCodeApiError
+              ? `prompt_rejected_${error.status}`
+              : 'prompt_rejected');
+          this.#finishIfActive(executionId, 'failed', reasonCode, {
             outcome: 'failed',
-            reason: `prompt_rejected_${error.status}`
+            reason: reasonCode
           });
           promptStatus = 'rejected';
-          rejectOrUnknown('rejected', `prompt_rejected_${error.status}`);
+          rejectOrUnknown('rejected', reasonCode);
         } else {
           this.#store.updateExecutionState(
             executionId,

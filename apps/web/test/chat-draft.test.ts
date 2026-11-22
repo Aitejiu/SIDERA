@@ -32,13 +32,19 @@ describe('browser-local chat draft storage', () => {
   it('preserves an empty draft revision through a simulated full refresh', async () => {
     vi.resetModules();
     const first = await import('../src/features/chat/draft.js');
-    expect(first.loadChatDraft('draft-chat')).toEqual({ text: '', revision: 0, projectRefs: [] });
+    expect(first.loadChatDraft('draft-chat')).toEqual({
+      text: '',
+      revision: 0,
+      projectRefs: [],
+      attachments: []
+    });
     first.updateChatDraft('draft-chat', 'A');
     first.updateChatDraft('draft-chat', '');
     expect(first.loadChatDraft('draft-chat')).toEqual({
       text: '',
       revision: 2,
       projectRefs: [],
+      attachments: [],
       editId: expect.any(String)
     });
 
@@ -48,6 +54,7 @@ describe('browser-local chat draft storage', () => {
       text: '',
       revision: 2,
       projectRefs: [],
+      attachments: [],
       editId: expect.any(String)
     });
     refreshed.updateChatDraft('draft-chat', 'A');
@@ -55,6 +62,7 @@ describe('browser-local chat draft storage', () => {
       text: 'A',
       revision: 3,
       projectRefs: [],
+      attachments: [],
       editId: expect.any(String)
     });
     expect(refreshed.draftIsSubmittedSnapshot('A', 'A', 3, 1)).toBe(false);
@@ -69,6 +77,7 @@ describe('browser-local chat draft storage', () => {
       text: 'with refs',
       revision: 1,
       projectRefs: refs,
+      attachments: [],
       editId: expect.any(String)
     });
     const kept = mod.updateChatDraft('refs-chat', 'text edited only');
@@ -84,6 +93,7 @@ describe('browser-local chat draft storage', () => {
       text: 'text edited only',
       revision: 3,
       projectRefs: [],
+      attachments: [],
       editId: expect.any(String)
     });
   });
@@ -123,6 +133,7 @@ describe('browser-local chat draft storage', () => {
       text: 'visible text',
       revision: 1,
       projectRefs: refs,
+      attachments: [],
       editId: expect.any(String)
     });
   });
@@ -149,7 +160,8 @@ describe('browser-local chat draft storage', () => {
     expect(mod.loadChatDraft('clear-chat')).toMatchObject({
       text: '',
       revision: 2,
-      projectRefs: []
+      projectRefs: [],
+      attachments: []
     });
   });
 
@@ -172,14 +184,16 @@ describe('browser-local chat draft storage', () => {
     expect(denied.loadChatDraft('read-chat')).toEqual({
       text: '',
       revision: 0,
-      projectRefs: []
+      projectRefs: [],
+      attachments: []
     });
     expect(denied.isChatDraftPersisted('read-chat')).toBe(false);
     getter.mockRestore();
     expect(denied.loadChatDraft('read-chat')).toEqual({
       text: 'stored text',
       revision: 4,
-      projectRefs: [{ relativePath: 'src/app.ts', lineStart: 1, lineEnd: 2 }]
+      projectRefs: [{ relativePath: 'src/app.ts', lineStart: 1, lineEnd: 2 }],
+      attachments: []
     });
     expect(denied.isChatDraftPersisted('read-chat')).toBe(true);
   });

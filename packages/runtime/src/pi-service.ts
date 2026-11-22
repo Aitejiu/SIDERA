@@ -221,6 +221,10 @@ class PiExecutionPort implements NativeExecutionPort {
   async prompt(input: {
     readonly messageId: string;
     readonly text: string;
+    readonly images?: readonly {
+      readonly mimeType: 'image/png';
+      readonly data: Uint8Array;
+    }[];
     readonly delivery?: 'queue' | 'steer';
     readonly signal?: AbortSignal;
     readonly resume?: boolean;
@@ -247,11 +251,12 @@ class PiExecutionPort implements NativeExecutionPort {
         'session_reconcile_not_found'
       );
     }
+    const images = input.images ?? [];
     const user: NativeSessionMessage = {
       id: input.messageId,
       type: 'user',
       text: input.text,
-      content: [{ type: 'text', text: input.text }],
+      content: input.text === '' ? [] : [{ type: 'text', text: input.text }],
       time: { created: Date.now() }
     };
     this.#turns = [user];
@@ -329,9 +334,42 @@ class PiExecutionPort implements NativeExecutionPort {
           'session_reconcile_not_found'
         );
       }
+      if (images.length > 0) {
+        const catalog = await client.request('get_available_models', {}, 15_000);
+        const rawModels = Array.isArray(catalog.models) ? catalog.models : [];
+        const selected = rawModels
+          .map((entry) => record(entry))
+          .find(
+            (entry) =>
+              entry !== undefined &&
+              optionalString(entry.provider) === this.#options.preparation.model.providerId &&
+              optionalString(entry.id) === this.#options.preparation.model.modelId
+          );
+        const modalities = Array.isArray(selected?.input)
+          ? selected.input.filter((entry): entry is string => typeof entry === 'string')
+          : [];
+        if (selected === undefined || !modalities.includes('image')) {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            'The selected Pi provider/model does not report image input support.',
+            'pi_image_unsupported'
+          );
+        }
+      }
       this.#ensureStarted();
       this.#prompted = true;
-      await client.request('prompt', { message: input.text });
+      await client.request('prompt', {
+        message: input.text,
+        ...(images.length === 0
+          ? {}
+          : {
+              images: images.map((image) => ({
+                type: 'image',
+                mimeType: 'image/png',
+                data: Buffer.from(image.data).toString('base64')
+              }))
+            })
+      });
       return { id: input.messageId, sessionID: this.nativeSessionId };
     } catch (error) {
       this.#finish('failed', error instanceof RuntimeModuleError ? error.reasonCode ?? 'pi_turn_start_failed' : 'pi_turn_start_failed');
@@ -609,9 +647,11 @@ class PiExecutionPort implements NativeExecutionPort {
         : 'reported';
     const providerId = reportedProvider ?? preparation.model.providerId;
     const modelId = reportedModel ?? preparation.model.modelId;
+    const requestedEffort = exactEffort(preparation);
     const effort =
-      reportedEffort ??
-      (modelSource === 'configured' ? exactEffort(preparation) : undefined);
+      requestedEffort === undefined
+        ? undefined
+        : reportedEffort ?? (modelSource === 'configured' ? requestedEffort : undefined);
     return {
       id,
       type: 'assistant',

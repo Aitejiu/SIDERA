@@ -45,6 +45,7 @@ export interface PiCatalogModel {
   readonly displayName?: string;
   readonly efforts?: readonly string[];
   readonly defaultEffort?: string;
+  readonly input?: readonly string[];
 }
 
 export interface PiCatalogObservation {
@@ -472,10 +473,14 @@ function modelFromRaw(raw: unknown): PiCatalogModel | undefined {
   const providerId = optionalString(item.provider);
   const modelId = optionalString(item.id);
   if (providerId === undefined || modelId === undefined) return undefined;
+  const input = Array.isArray(item.input)
+    ? item.input.filter((entry): entry is string => typeof entry === 'string' && entry !== '')
+    : undefined;
   return {
     providerId,
     modelId,
-    ...(optionalString(item.name) === undefined ? {} : { displayName: optionalString(item.name)! })
+    ...(optionalString(item.name) === undefined ? {} : { displayName: optionalString(item.name)! }),
+    ...(input === undefined ? {} : { input })
   };
 }
 

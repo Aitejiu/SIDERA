@@ -5,6 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ChatComposer } from '../src/features/chat/ChatComposer.js';
+import type { ChatDraftAttachment } from '../src/features/chat/draft.js';
 import type { ChatProjectRef } from '../src/features/chat/types.js';
 
 afterEach(() => {
@@ -23,6 +24,11 @@ function renderComposer(overrides: Partial<Parameters<typeof ChatComposer>[0]> =
     onProjectRefsChange: vi.fn(),
     projectContext: { authorized: true },
     draftUnsaved: false,
+    attachments: [],
+    onFiles: vi.fn(),
+    onRemoveAttachment: vi.fn(),
+    onCheckAttachment: vi.fn(),
+    onRetryAttachment: vi.fn(),
     onSend,
     onStop,
     sending: false,
@@ -85,6 +91,11 @@ describe('chat composer', () => {
         onProjectRefsChange={() => undefined}
         projectContext={{ authorized: true }}
         draftUnsaved={false}
+        attachments={[]}
+        onFiles={() => undefined}
+        onRemoveAttachment={() => undefined}
+        onCheckAttachment={() => undefined}
+        onRetryAttachment={() => undefined}
         onSend={async () => undefined}
         onStop={onStop}
         sending={false}
@@ -134,6 +145,42 @@ describe('chat composer', () => {
     fireEvent.click(screen.getByRole('button', { name: '添加引用' }));
     expect(screen.getByText(/起止行必须同时填写/)).toBeVisible();
     expect(onProjectRefsChange).not.toHaveBeenCalled();
+  });
+
+  it('keeps Stop available while an attachment upload is pending and disables send', () => {
+    const uploading: ChatDraftAttachment[] = [
+      {
+        clientUploadId: 'uploading-id',
+        filename: 'pending.png',
+        contentType: 'image/png',
+        sizeBytes: 3,
+        status: 'uploading'
+      }
+    ];
+    renderComposer({ value: '', attachments: uploading, running: true });
+    expect(screen.getByRole('button', { name: '停止当前轮' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+    expect(screen.getByText('上传中…')).toBeVisible();
+  });
+
+  it('routes pasted and dropped files through the same selection callback', () => {
+    const onFiles = vi.fn();
+    renderComposer({ onFiles });
+    const textarea = screen.getByRole('textbox', { name: '给 测试角色 发消息' });
+    fireEvent.paste(textarea, {
+      clipboardData: {
+        files: [new File(['paste'], 'paste.png', { type: 'image/png' })]
+      }
+    });
+    expect(onFiles).toHaveBeenCalledTimes(1);
+    expect((onFiles.mock.calls[0]![0] as readonly File[])[0]!.name).toBe('paste.png');
+    fireEvent.drop(textarea.closest('.composer')!, {
+      dataTransfer: {
+        files: [new File(['drop'], 'drop.txt', { type: 'text/plain' })]
+      }
+    });
+    expect(onFiles).toHaveBeenCalledTimes(2);
+    expect((onFiles.mock.calls[1]![0] as readonly File[])[0]!.name).toBe('drop.txt');
   });
 
   it('disables project selection when the host has not authorized a root', () => {

@@ -1,17 +1,32 @@
 import type { ChatProjectRef } from './types.js';
 
+export type ChatDraftAttachmentStatus = 'uploading' | 'ready' | 'unknown' | 'local-error';
+
+export interface ChatDraftAttachment {
+  readonly clientUploadId: string;
+  readonly filename: string;
+  readonly contentType: string;
+  readonly sizeBytes: number;
+  readonly attachmentId?: string;
+  readonly sha256?: string;
+  readonly status: ChatDraftAttachmentStatus;
+  readonly error?: string;
+}
+
 export interface ChatDraftRecord {
   readonly text: string;
   readonly revision: number;
   /** Ordered project selection for the same draft generation. */
   readonly projectRefs: readonly ChatProjectRef[];
+  /** Ordered attachment selection; bytes live in browser storage, not here. */
+  readonly attachments: readonly ChatDraftAttachment[];
   /** Private identity of this exact edit generation; absent on legacy records. */
   readonly editId?: string;
 }
 
 export type ChatDraftAvailability = 'present' | 'missing' | 'unreadable';
 
-const EMPTY: ChatDraftRecord = { text: '', revision: 0, projectRefs: [] };
+const EMPTY: ChatDraftRecord = { text: '', revision: 0, projectRefs: [], attachments: [] };
 const STORAGE_PREFIX = 'workbench.chat-draft.v1:';
 const memory = new Map<string, ChatDraftRecord>();
 const persisted = new Map<string, boolean>();
@@ -60,6 +75,37 @@ function newEditId(): string {
     : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 }
 
+function attachments(value: unknown): readonly ChatDraftAttachment[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry): ChatDraftAttachment[] => {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return [];
+    const raw = entry as Record<string, unknown>;
+    if (
+      typeof raw.clientUploadId !== 'string' ||
+      typeof raw.filename !== 'string' ||
+      typeof raw.contentType !== 'string' ||
+      typeof raw.sizeBytes !== 'number' ||
+      !Number.isSafeInteger(raw.sizeBytes) ||
+      raw.sizeBytes < 0 ||
+      !['uploading', 'ready', 'unknown', 'local-error'].includes(String(raw.status))
+    ) {
+      return [];
+    }
+    return [
+      {
+        clientUploadId: raw.clientUploadId,
+        filename: raw.filename,
+        contentType: raw.contentType,
+        sizeBytes: raw.sizeBytes,
+        status: raw.status as ChatDraftAttachmentStatus,
+        ...(typeof raw.attachmentId === 'string' ? { attachmentId: raw.attachmentId } : {}),
+        ...(typeof raw.sha256 === 'string' ? { sha256: raw.sha256 } : {}),
+        ...(typeof raw.error === 'string' ? { error: raw.error } : {})
+      }
+    ];
+  });
+}
+
 function parse(value: string | null): ChatDraftRecord | undefined {
   if (value === null) return undefined;
   try {
@@ -73,6 +119,7 @@ function parse(value: string | null): ChatDraftRecord | undefined {
       text: record.text,
       revision: Math.max(0, record.revision),
       projectRefs: projectRefs(record.projectRefs),
+      attachments: attachments((record as { attachments?: unknown }).attachments),
       ...(typeof (record as { editId?: unknown }).editId === 'string' &&
       (record as { editId: string }).editId !== ''
         ? { editId: (record as { editId: string }).editId }
@@ -224,7 +271,8 @@ export function updateChatDraft(
   chatId: string,
   text: string,
   projectRefsValue?: readonly ChatProjectRef[],
-  minimumRevision = 0
+  minimumRevision = 0,
+  attachmentsValue?: readonly ChatDraftAttachment[]
 ): ChatDraftRecord {
   const previous = loadChatDraft(chatId);
   return store(chatId, {
@@ -234,6 +282,7 @@ export function updateChatDraft(
     // generation, even if the text happens to match it again.
     revision: Math.max(previous.revision, minimumRevision) + 1,
     projectRefs: projectRefsValue ?? previous.projectRefs,
+    attachments: attachmentsValue ?? previous.attachments,
     editId: newEditId()
   });
 }
@@ -243,6 +292,7 @@ export function clearChatDraft(chatId: string): boolean {
     text: '',
     revision: loadChatDraft(chatId).revision + 1,
     projectRefs: [],
+    attachments: [],
     editId: newEditId()
   };
   if (!write(chatId, record)) return false;
@@ -266,6 +316,7 @@ export function restoreChatDraft(
     text,
     revision: loadChatDraft(chatId).revision + 1,
     projectRefs: refs,
+    attachments: [],
     editId: newEditId()
   };
   if (!write(chatId, record)) return undefined;

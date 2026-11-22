@@ -98,6 +98,11 @@ export interface ResolvedExecutionSettings {
   readonly credentialIds?: readonly Uuid[];
 }
 
+export interface RuntimeInputImage {
+  readonly mimeType: 'image/png';
+  readonly data: Uint8Array;
+}
+
 export interface RuntimeExecutionRequest {
   /** Caller-stable idempotency key for this execution attempt. */
   readonly operationId: Uuid;
@@ -105,6 +110,8 @@ export interface RuntimeExecutionRequest {
   readonly workspaceDirectory: string;
   readonly input: {
     readonly text: string;
+    /** Host-delivered immutable images; empty text is valid with at least one. */
+    readonly images?: readonly RuntimeInputImage[];
   };
   readonly settings: ResolvedExecutionSettings;
   /** Resume this native session when present; the adapter must not invent one. */
@@ -278,6 +285,8 @@ export interface RuntimeNativeModel {
   readonly defaultEffort?: string;
   /** Native per-model supported effort tokens; omitted when not applicable. */
   readonly efforts?: readonly string[];
+  /** Native input modalities, when the selected installation reports them. */
+  readonly input?: readonly string[];
   /** `live` is current metadata; `bundled` is the installation's offline snapshot. */
   readonly catalogSource?: 'live' | 'bundled' | 'unconfirmed';
   readonly isDefault?: boolean;

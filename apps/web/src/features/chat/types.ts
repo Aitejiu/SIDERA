@@ -66,6 +66,18 @@ export interface ChatProjectRefView extends ChatProjectRef {
   readonly sha256: string;
 }
 
+export interface ChatAttachment {
+  readonly attachmentId: string;
+  readonly chatId: string;
+  readonly clientUploadId: string;
+  readonly filename: string;
+  readonly contentType: string;
+  readonly sizeBytes: number;
+  readonly sha256: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
 export interface ChatProjectContext {
   readonly authorized: boolean;
   readonly reasonCode?: string;
@@ -84,6 +96,7 @@ export interface ChatInput {
   readonly attemptOfInputId?: string;
   readonly reasonCode?: string;
   readonly projectRefs?: readonly ChatProjectRefView[];
+  readonly attachments?: readonly ChatAttachment[];
   readonly createdAt: string;
   readonly updatedAt: string;
 }

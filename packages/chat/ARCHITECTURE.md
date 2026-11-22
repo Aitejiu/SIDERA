@@ -17,12 +17,12 @@
 
 - `chat_chats` 保存角色、可选目录、状态、queuePaused、设置、revision、当前输入/执行/native ref、Runtime 记录游标和停点。
 - `chat_inputs` 保存稳定 inputId、kind/text、queueOrder、status、revision、operation/execution、原 retry 关联和 disabled submit 的 request hash。
-- `chat_input_project_refs` 按输入序保存相对路径、可选 1 起始含端行号、解析根、实际选段文本/UTF-8 字节/SHA-256 与观察时间；普通 DTO 只暴露路径、行段、字节和摘要，不返回根路径或整份文件。
+- `chat_input_project_refs` 按输入序保存相对路径、可选 1 起始含端行号、解析根、实际选段文本/UTF-8 字节/SHA-256 与观察时间；普通 DTO 只暴露路径、行段、字节和摘要，不返回根路径或整份文件。文本附件使用同一有界读取逻辑核对实际字节，不先整文件读取再相信长度。
 - `chat_attachments` 由 Chat 在 `attachmentsDirectory` 的产品自有目录中保存普通文件与 `clientUploadId`/显示名/类型/字节/摘要；`chat_input_attachments` 按输入序保存不可变内容和提交时正文快照。上传独占 temp、流计数/摘要后 publish，同 ID 同字节幂等、不同字节冲突；每文件 100 MiB、每输入 10 项，列表/历史只回元数据，不回主机路径或正文。
 - `chat_records` 按 chat 递增 cursor 保存控制事实和 Runtime 公开事件投影；`(executionId, runtimeSequence)` 唯一。
 - `chat_controls` 保存 stop operation 的幂等 receipt。
 
-带项目引用或附件的输入先校验有序选择/附件 id 与重复，再在固定授权根和聊天目录的交集内解析；每输入最多 20 项、每源文件 2 MiB、选段合计 256 KiB，最终 prompt 不超过 Runtime 的 100000 UTF-16 单元。Mac 用同一 fd 的 O_NONBLOCK/O_NOFOLLOW_ANY 打开后 fstat 常规文件并读取，不跟随链接、不读目录/设备/管道/二进制；越界、无授权或超限整笔拒绝，不截断。派发只使用已保存的项目/文本附件快照，不回读文件；重放即使文件已改/删除或目录已换也返回原收据，不同选择为冲突。读文件 await 后先检查模块仍 open，再复核归档和同 id 竞态；关闭/归档窗口不得新增输入或修改 pending。
+带项目引用或附件的输入先校验有序选择/附件 id 与重复，再在固定授权根和聊天目录的交集内解析；每输入最多 20 项、每源文件 2 MiB、选段合计 256 KiB，最终 prompt 不超过 Runtime 的 100000 UTF-16 单元。Mac 用同一 fd 的 O_NONBLOCK/O_NOFOLLOW_ANY 打开后 fstat 常规文件并读取，不跟随链接、不读目录/设备/管道/二进制；越界、无授权或超限整笔拒绝，不截断。派发只使用已保存的项目/文本附件快照；文本附件不回读文件，PNG 在派发前用同 fd 正规文件校验 size/SHA/PNG 签名并受每输入 8 MiB 限制，缺失或损坏在接触 Runtime 前拒绝。重放即使文件已改/删除或目录已换也返回原收据，不同选择为冲突。读文件 await 后先检查模块仍 open，再复核归档和同 id 竞态；关闭/归档窗口不得新增输入或修改 pending。
 
 同一聊天事务内只 claim 一个队首；解析 Catalog 当前 role revision 与 chat overrides 后才调用 Runtime。accepted/unknown 不复用旧 operation；只有明确 busy（零 Native 受理）保留原输入并在后续容量 tick 用新 operation。accepted 后由唯一可关闭 module 观察循环按 Runtime.events 分页增量读取并更新记录；不运行第二个 Native kernel。`queuePaused` 只阻止下一输入派发，当前执行的恢复、记录尾部补页和 stop 收尾继续调度；`runtime_cursor < lastEventSequence` 时保留 current claim。stop 控制保存原 target input/execution，held start 迟到 execution 后接续原目标；target 在 Catalog/Runtime 调用前被拒绝、原 start/getOperation 确定 busy（零 Native 受理）或 rejected 时，在对应 admission 转移事务中按无执行停止语义收敛为 `target_not_started`，不冒称 Native ACK；busy 保留真实 operation、回 pending 并清除上一 admission 的 resume 许可；start/getOperation 结果在同一事务首次写前核对 chat/current input/input ownership/captured operation，旧 facade 回执不能修改新一代 claim 或 control。Runtime interrupt 返回 stopped 时控制仍等 records 尾部 gate，并只为匹配的原目标恢复一次有界观察（含已静止的 unknown），观察完成后才 stopped；终态重放只返回原 receipt。startup 对带 executionId 的 unknown 关联做每实例一次的有界核对。`ChatService.close()` 先停止 timer/新派发、取消 records observers、释放 stop/reconcile 等 Chat 自有 HTTP 等待，但不阻塞在可能依赖 Runtime.close 的外部调用上；tracked task 都观察 rejection，并在任何后续 DB 访问前检查 closed。server 再按既有顺序关闭 Runtime 和 DB。
 

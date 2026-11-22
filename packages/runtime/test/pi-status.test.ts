@@ -65,8 +65,13 @@ function fakePi(options: {
     readonly text?: string;
     readonly nested?: boolean;
   };
-} = {}): { readonly spawner: RuntimeProcessSpawner; readonly records: Array<readonly string[]> } {
+} = {}): {
+  readonly spawner: RuntimeProcessSpawner;
+  readonly records: Array<readonly string[]>;
+  readonly prompts: Array<Record<string, unknown>>;
+} {
   const records: Array<readonly string[]> = [];
+  const prompts: Array<Record<string, unknown>> = [];
   const spawner: RuntimeProcessSpawner = {
     spawn(_command, args, spawnOptions) {
       records.push([...args]);
@@ -172,6 +177,7 @@ function fakePi(options: {
               });
               break;
             case 'prompt': {
+              prompts.push(message);
               send({ id, type: 'response', command: 'prompt', success: true, data: { disposition: 'started' } });
               if (options.assistant !== undefined) {
                 mkdirSync(path.dirname(sessionFile), { recursive: true });
@@ -222,7 +228,7 @@ function fakePi(options: {
       return child;
     }
   };
-  return { spawner, records };
+  return { spawner, records, prompts };
 }
 
 function statusService(
@@ -583,6 +589,99 @@ describe('Pi native account and catalog metadata', () => {
     expect(status.login?.display).toContain("'/opt/pi'");
     expect(status.login?.hint).toContain('/login');
     expect(records).toEqual([]);
+  });
+});
+
+describe('Pi image input', () => {
+  it('sends ordered PNG RPC images only for a model reporting image input', async () => {
+    const root = temp();
+    mkdirSync(path.join(root, 'agent'), { recursive: true });
+    mkdirSync(path.join(root, 'workspace'), { recursive: true });
+    const { spawner, prompts } = fakePi({
+      models: [
+        {
+          id: MODEL,
+          provider: PROVIDER,
+          name: 'Synthetic',
+          reasoning: true,
+          input: ['text', 'image']
+        }
+      ],
+      assistant: { provider: PROVIDER, model: MODEL }
+    });
+    const native = service(root, spawner);
+    const preparation = await native.prepare({
+      runtimeId: RUNTIME_ID,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: path.join(root, 'workspace'),
+      settings: {
+        roleRevision: 1,
+        scopeId: SCOPE_ID,
+        authSource: 'native_current',
+        model: { providerId: PROVIDER, modelId: MODEL, variant: 'high' },
+        thinking: { variant: 'high' },
+        instructions: [],
+        skills: [],
+        mcp: []
+      }
+    });
+    const session = await native.createSession({ preparationId: preparation.preparationId });
+    const port = await native.openExecutionPort(session.nativeSessionId, preparation.preparationId);
+    const png = Buffer.concat([
+      Buffer.from('89504e470d0a1a0a', 'hex'),
+      Buffer.from('pixel')
+    ]);
+    await port.prompt({
+      messageId: 'msg_00000000000000000000000001',
+      text: '',
+      images: [{ mimeType: 'image/png', data: png }]
+    });
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]!.message).toBe('');
+    expect(prompts[0]!.images).toEqual([
+      { type: 'image', mimeType: 'image/png', data: png.toString('base64') }
+    ]);
+  });
+
+  it('rejects image input for a text-only model before prompting', async () => {
+    const root = temp();
+    mkdirSync(path.join(root, 'agent'), { recursive: true });
+    mkdirSync(path.join(root, 'workspace'), { recursive: true });
+    const { spawner, prompts } = fakePi({
+      models: [{ id: MODEL, provider: PROVIDER, name: 'Text', input: ['text'] }],
+      assistant: { provider: PROVIDER, model: MODEL }
+    });
+    const native = service(root, spawner);
+    const preparation = await native.prepare({
+      runtimeId: RUNTIME_ID,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: path.join(root, 'workspace'),
+      settings: {
+        roleRevision: 1,
+        scopeId: SCOPE_ID,
+        authSource: 'native_current',
+        model: { providerId: PROVIDER, modelId: MODEL, variant: 'high' },
+        thinking: { variant: 'high' },
+        instructions: [],
+        skills: [],
+        mcp: []
+      }
+    });
+    const session = await native.createSession({ preparationId: preparation.preparationId });
+    const port = await native.openExecutionPort(session.nativeSessionId, preparation.preparationId);
+    await expect(
+      port.prompt({
+        messageId: 'msg_00000000000000000000000002',
+        text: '',
+        images: [
+          {
+            mimeType: 'image/png',
+            data: Buffer.from('89504e470d0a1a0a706978656c', 'hex')
+          }
+        ]
+      })
+    ).rejects.toMatchObject({ reasonCode: 'pi_image_unsupported' });
+    expect(prompts).toEqual([]);
   });
 });
 

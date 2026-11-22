@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises';
+import { mkdir, open, rename, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { isUtf8 } from 'node:buffer';
 
@@ -15,6 +15,7 @@ import type {
 export const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024;
 export const MAX_INPUT_ATTACHMENTS = 10;
 export const MAX_ATTACHMENT_TEXT_BYTES = 256 * 1024;
+export const MAX_INPUT_IMAGE_BYTES = 8 * 1024 * 1024;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MIME = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+(?:\s*;\s*charset=utf-8)?$/i;
@@ -97,6 +98,10 @@ export function contentTypeForFilename(filename: string): string {
 export function isTextAttachment(row: ChatAttachmentRow): boolean {
   const expected = textAttachmentContentType(row.filename);
   return expected !== undefined && row.contentType === expected;
+}
+
+export function isImageAttachment(row: ChatAttachmentRow): boolean {
+  return row.contentType === 'image/png' && row.filename.toLowerCase().endsWith('.png');
 }
 
 export function attachmentPath(root: string, chatId: string, attachmentId: string): string {
@@ -194,6 +199,73 @@ export async function removeTempFile(tempPath: string): Promise<void> {
   await unlink(tempPath).catch(() => undefined);
 }
 
+/**
+ * Read one immutable attachment through a single regular-file descriptor,
+ * verifying the metadata size and SHA before any content is accepted. The
+ * caller supplies the already-authorized total budget for this read.
+ */
+async function readAttachmentBytes(
+  root: string,
+  attachment: ChatAttachmentRow,
+  maxBytes: number,
+  tooLargeReason: string
+): Promise<Buffer> {
+  if (attachment.sizeBytes > maxBytes) {
+    throw new ChatModuleError(
+      'invalid_request',
+      'Selected attachment content exceeds its dispatch budget.',
+      tooLargeReason
+    );
+  }
+  const filePath = attachmentPath(root, attachment.chatId, attachment.attachmentId);
+  let handle;
+  try {
+    handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch {
+    throw new ChatModuleError(
+      'invalid_request',
+      `Attachment '${attachment.filename}' is no longer available.`,
+      'attachment_unavailable'
+    );
+  }
+  try {
+    const stats = await handle.stat();
+    if (!stats.isFile() || stats.size !== attachment.sizeBytes) {
+      throw new ChatModuleError(
+        'invalid_request',
+        `Attachment '${attachment.filename}' changed after upload.`,
+        'attachment_unavailable'
+      );
+    }
+    const buffer = Buffer.alloc(stats.size + 1);
+    let total = 0;
+    while (total < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    if (total !== stats.size) {
+      throw new ChatModuleError(
+        'invalid_request',
+        `Attachment '${attachment.filename}' changed after upload.`,
+        'attachment_unavailable'
+      );
+    }
+    const bytes = buffer.subarray(0, total);
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    if (digest !== attachment.sha256) {
+      throw new ChatModuleError(
+        'invalid_request',
+        `Attachment '${attachment.filename}' changed after upload.`,
+        'attachment_unavailable'
+      );
+    }
+    return bytes;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
 /** Read the exact full text, rejecting binary or over-budget content. */
 export async function readAttachmentText(
   root: string,
@@ -207,31 +279,12 @@ export async function readAttachmentText(
       'attachment_unsupported'
     );
   }
-  if (attachment.sizeBytes > remainingBytes) {
-    throw new ChatModuleError(
-      'invalid_request',
-      'Selected project and attachment text exceeds the 256 KiB limit.',
-      'attachment_total_too_large'
-    );
-  }
-  const filePath = attachmentPath(root, attachment.chatId, attachment.attachmentId);
-  let bytes: Buffer;
-  try {
-    bytes = await readFile(filePath);
-  } catch {
-    throw new ChatModuleError(
-      'invalid_request',
-      `Attachment '${attachment.filename}' is no longer available.`,
-      'attachment_unavailable'
-    );
-  }
-  if (bytes.length !== attachment.sizeBytes) {
-    throw new ChatModuleError(
-      'invalid_request',
-      `Attachment '${attachment.filename}' changed after upload.`,
-      'attachment_unavailable'
-    );
-  }
+  const bytes = await readAttachmentBytes(
+    root,
+    attachment,
+    remainingBytes,
+    'attachment_total_too_large'
+  );
   if (bytes.includes(0) || !isUtf8(bytes)) {
     throw new ChatModuleError(
       'invalid_request',
@@ -240,6 +293,37 @@ export async function readAttachmentText(
     );
   }
   return { ...attachment, snapshotText: bytes.toString('utf8') };
+}
+
+export async function readAttachmentImage(
+  root: string,
+  attachment: ChatAttachmentRow,
+  remainingBytes: number
+): Promise<Buffer> {
+  if (!isImageAttachment(attachment)) {
+    throw new ChatModuleError(
+      'invalid_request',
+      `Attachment '${attachment.filename}' is not a supported PNG image.`,
+      'attachment_unsupported'
+    );
+  }
+  const bytes = await readAttachmentBytes(
+    root,
+    attachment,
+    Math.min(remainingBytes, MAX_INPUT_IMAGE_BYTES),
+    'attachment_image_too_large'
+  );
+  if (
+    bytes.length < 8 ||
+    !bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))
+  ) {
+    throw new ChatModuleError(
+      'invalid_request',
+      `Attachment '${attachment.filename}' is not a PNG image.`,
+      'attachment_unsupported'
+    );
+  }
+  return bytes;
 }
 
 export function attachmentBlock(attachment: ChatInputAttachmentRow): string {
@@ -254,7 +338,11 @@ export function composeInputPrompt(
 ): string {
   if (attachments.length === 0) return composePrompt(text, refs);
   const project = composePrompt(text, refs);
-  const blocks = attachments.map(attachmentBlock).join('\n\n');
+  const blocks = attachments
+    .filter((attachment) => isTextAttachment(attachment))
+    .map(attachmentBlock)
+    .join('\n\n');
+  if (blocks === '') return project;
   return project.trim() === '' ? blocks : `${project}\n\n${blocks}`;
 }
 

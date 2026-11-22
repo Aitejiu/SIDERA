@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
+import { createHash } from 'node:crypto';
+
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,7 +13,21 @@ const api = vi.hoisted(() => ({
   submitInput: vi.fn(),
   getInput: vi.fn(),
   getProjectContext: vi.fn(),
-  editInput: vi.fn()
+  editInput: vi.fn(),
+  uploadAttachment: vi.fn(),
+  getAttachment: vi.fn()
+}));
+
+const fileStore = vi.hoisted(() => ({
+  put: vi.fn(async () => true),
+  get: vi.fn(),
+  delete: vi.fn(async () => undefined)
+}));
+
+vi.mock('../src/features/chat/attachmentStorage.js', () => ({
+  putAttachmentBlob: fileStore.put,
+  getAttachmentBlob: fileStore.get,
+  deleteAttachmentBlob: fileStore.delete
 }));
 
 vi.mock('../src/shared/api/client.js', async (importOriginal) => {
@@ -23,7 +39,9 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
       submitInput: api.submitInput,
       getInput: api.getInput,
       getProjectContext: api.getProjectContext,
-      editInput: api.editInput
+      editInput: api.editInput,
+      uploadAttachment: api.uploadAttachment,
+      getAttachment: api.getAttachment
     }
   };
 });
@@ -94,6 +112,11 @@ beforeEach(() => {
   api.submitInput.mockReset();
   api.getInput.mockReset();
   api.editInput.mockReset();
+  api.uploadAttachment.mockReset();
+  api.getAttachment.mockReset();
+  fileStore.put.mockReset().mockResolvedValue(true);
+  fileStore.get.mockReset();
+  fileStore.delete.mockReset().mockResolvedValue(undefined);
   api.getProjectContext.mockReset().mockResolvedValue({ authorized: true });
 });
 
@@ -986,6 +1009,131 @@ describe('W10 D1 draft recovery boundaries', () => {
     await user.click(screen.getByRole('button', { name: '核对原提交' }));
     await waitFor(() => expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue(''));
     expect(getPendingSubmission(chat.chatId)).toBeNull();
+  });
+
+  it('uploads a selected file, shows ready, and sends its ordered attachment id', async () => {
+    api.uploadAttachment.mockImplementation(async (_chatId: string, input: {
+      clientUploadId: string;
+      filename: string;
+      blob: Blob;
+    }) => {
+      const bytes = Buffer.from(await input.blob.arrayBuffer());
+      return {
+        attachmentId: 'abababab-abab-4bab-8bab-abababababab',
+        chatId: chatValue.chatId,
+        clientUploadId: input.clientUploadId,
+        filename: input.filename,
+        contentType: 'text/plain; charset=utf-8',
+        sizeBytes: bytes.length,
+        sha256: createHash('sha256').update(bytes).digest('hex'),
+        createdAt: '2026-11-21T00:00:00.000Z',
+        updatedAt: '2026-11-21T00:00:00.000Z'
+      };
+    });
+    api.submitInput.mockImplementation(async (_chatId: string, input: {
+      inputId: string;
+      attachmentIds?: readonly string[];
+    }) => ({
+      inputId: input.inputId,
+      chatId: chatValue.chatId,
+      status: 'accepted'
+    }));
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.upload(
+      screen.getByLabelText('选择附件文件'),
+      new File(['hello'], 'note.txt', { type: 'text/plain' })
+    );
+    await waitFor(() => expect(api.uploadAttachment).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText('已暂存')).toBeVisible();
+    expect(loadChatDraft(chatValue.chatId).attachments[0]).toMatchObject({
+      status: 'ready',
+      attachmentId: 'abababab-abab-4bab-8bab-abababababab'
+    });
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: '发送消息' }));
+    await waitFor(() =>
+      expect(api.submitInput).toHaveBeenCalledWith(
+        chatValue.chatId,
+        expect.objectContaining({
+          attachmentIds: ['abababab-abab-4bab-8bab-abababababab']
+        })
+      )
+    );
+  });
+
+  it('keeps an unknown upload by original id and checks it without auto retry', async () => {
+    api.uploadAttachment.mockRejectedValue(new Error('network lost'));
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.upload(
+      screen.getByLabelText('选择附件文件'),
+      new File(['lost'], 'lost.txt', { type: 'text/plain' })
+    );
+    expect(await screen.findByText('待核对')).toBeVisible();
+    expect(api.uploadAttachment).toHaveBeenCalledTimes(1);
+    const attachment = loadChatDraft(chatValue.chatId).attachments[0]!;
+    api.getAttachment.mockResolvedValue({
+      attachmentId: 'acacacac-acac-4cac-8cac-acacacacacac',
+      chatId: chatValue.chatId,
+      clientUploadId: attachment.clientUploadId,
+      filename: attachment.filename,
+      contentType: attachment.contentType,
+      sizeBytes: attachment.sizeBytes,
+      sha256: 'a'.repeat(64),
+      createdAt: '2026-11-21T00:00:00.000Z',
+      updatedAt: '2026-11-21T00:00:00.000Z'
+    });
+    await user.click(screen.getByRole('button', { name: '核对' }));
+    expect(await screen.findByText('已暂存')).toBeVisible();
+    expect(api.uploadAttachment).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not re-add a removed attachment when its late upload succeeds', async () => {
+    let resolveUpload: ((value: unknown) => void) | undefined;
+    api.uploadAttachment.mockImplementation(
+      async () =>
+        await new Promise((resolve) => {
+          resolveUpload = resolve;
+        })
+    );
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.upload(
+      screen.getByLabelText('选择附件文件'),
+      new File(['late'], 'late.txt', { type: 'text/plain' })
+    );
+    await waitFor(() => expect(resolveUpload).toBeDefined());
+    await user.click(screen.getByRole('button', { name: '移除附件 late.txt' }));
+    expect(loadChatDraft(chatValue.chatId).attachments).toEqual([]);
+    resolveUpload!({
+      attachmentId: 'adadadad-adad-4dad-8dad-adadadadadad',
+      chatId: chatValue.chatId,
+      clientUploadId: 'late',
+      filename: 'late.txt',
+      contentType: 'text/plain; charset=utf-8',
+      sizeBytes: 4,
+      sha256: createHash('sha256').update('late').digest('hex'),
+      createdAt: '2026-11-21T00:00:00.000Z',
+      updatedAt: '2026-11-21T00:00:00.000Z'
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(loadChatDraft(chatValue.chatId).attachments).toEqual([]);
+    expect(api.submitInput).not.toHaveBeenCalled();
+  });
+
+  it('keeps a visible re-select state when browser storage cannot keep the bytes', async () => {
+    fileStore.put.mockResolvedValue(false);
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.upload(
+      screen.getByLabelText('选择附件文件'),
+      new File(['nostore'], 'nostore.txt', { type: 'text/plain' })
+    );
+    expect(await screen.findByText('需重选')).toBeVisible();
+    expect(loadChatDraft(chatValue.chatId).attachments[0]?.status).toBe('local-error');
+    expect(api.uploadAttachment).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
   });
 
   it('shows stored project references on the user turn', () => {

@@ -22,6 +22,11 @@ import {
 } from 'lucide-react';
 
 import { ApiError, chatApi } from '../../shared/api/client.js';
+import {
+  deleteAttachmentBlob,
+  getAttachmentBlob,
+  putAttachmentBlob
+} from './attachmentStorage.js';
 import { ChatComposer } from './ChatComposer.js';
 import { ChatMarkdown, ChatCopyButton } from './ChatMarkdown.js';
 import { ChatSettingsDialog } from './ChatSettingsDialog.js';
@@ -35,7 +40,8 @@ import {
   loadChatDraft,
   persistChatDraft,
   restoreChatDraft,
-  updateChatDraft
+  updateChatDraft,
+  type ChatDraftAttachment
 } from './draft.js';
 import {
   getPendingSubmission,
@@ -613,6 +619,9 @@ export function ChatWorkspace({
   const [draftRefs, setDraftRefs] = useState<readonly ChatProjectRef[]>(
     () => loadChatDraft(chat.chatId).projectRefs
   );
+  const [draftAttachments, setDraftAttachments] = useState<readonly ChatDraftAttachment[]>(
+    () => loadChatDraft(chat.chatId).attachments
+  );
   const [draftUnsaved, setDraftUnsaved] = useState(false);
   const [projectContext, setProjectContext] = useState<ChatProjectContext | null>(null);
   const draftRevisionRef = useRef(loadChatDraft(chat.chatId).revision);
@@ -751,9 +760,30 @@ export function ChatWorkspace({
 
   useEffect(() => {
     const stored = loadChatDraft(chat.chatId);
-    draftRevisionRef.current = stored.revision;
-    setDraft(stored.text);
-    setDraftRefs(stored.projectRefs);
+    const normalized = stored.attachments.map((attachment) =>
+      attachment.status === 'uploading'
+        ? { ...attachment, status: 'unknown' as const }
+        : attachment
+    );
+    if (normalized.some((attachment, index) => attachment !== stored.attachments[index])) {
+      updateChatDraft(
+        chat.chatId,
+        stored.text,
+        stored.projectRefs,
+        getPendingSubmission(chat.chatId)?.draftRevision ?? 0,
+        normalized
+      );
+    }
+    for (const attachment of normalized) {
+      if (attachment.status === 'ready') {
+        void deleteAttachmentBlob(chat.chatId, attachment.clientUploadId);
+      }
+    }
+    const current = loadChatDraft(chat.chatId);
+    draftRevisionRef.current = current.revision;
+    setDraft(current.text);
+    setDraftRefs(current.projectRefs);
+    setDraftAttachments(current.attachments);
     setDraftUnsaved(
       isChatDraftEdited(chat.chatId) && !isChatDraftPersisted(chat.chatId)
     );
@@ -786,6 +816,7 @@ export function ChatWorkspace({
     draftRevisionRef.current = stored.revision;
     setDraft(stored.text);
     setDraftRefs(stored.projectRefs);
+    setDraftAttachments(stored.attachments);
     void data.refresh().catch(() => undefined);
   }, [chat.chatId, data.refresh, pendingSubmission]);
 
@@ -805,6 +836,193 @@ export function ChatWorkspace({
     setDraftRefs(refs);
     setDraftUnsaved(!isChatDraftPersisted(chat.chatId));
     if (sendError) setSendError(null);
+  };
+
+  const storeDraftAttachments = (
+    targetChatId: string,
+    next: readonly ChatDraftAttachment[]
+  ) => {
+    const current = loadChatDraft(targetChatId);
+    const floor = getPendingSubmission(targetChatId)?.draftRevision ?? 0;
+    const stored = updateChatDraft(
+      targetChatId,
+      current.text,
+      current.projectRefs,
+      floor,
+      next
+    );
+    if (targetChatId !== chat.chatId) return;
+    draftRevisionRef.current = stored.revision;
+    setDraftAttachments(next);
+    setDraftUnsaved(!isChatDraftPersisted(targetChatId));
+  };
+
+  const uploadAttachment = async (
+    targetChatId: string,
+    clientUploadId: string,
+    filename: string,
+    blob: Blob
+  ) => {
+    try {
+      const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+      const sha256 = [...new Uint8Array(digest)]
+        .map((byte) => byte.toString(16).padStart(2, '0'))
+        .join('');
+      const receipt = await chatApi.uploadAttachment(targetChatId, {
+        clientUploadId,
+        filename,
+        blob
+      });
+      if (
+        receipt.chatId !== targetChatId ||
+        receipt.clientUploadId !== clientUploadId ||
+        receipt.sizeBytes !== blob.size ||
+        receipt.sha256 !== sha256
+      ) {
+        throw new Error('附件回执不属于本次上传或摘要不一致。');
+      }
+      const current = loadChatDraft(targetChatId).attachments;
+      if (!current.some((attachment) => attachment.clientUploadId === clientUploadId)) {
+        await deleteAttachmentBlob(targetChatId, clientUploadId);
+        return;
+      }
+      const next = current.map((attachment) =>
+        attachment.clientUploadId === clientUploadId
+          ? {
+              ...attachment,
+              status: 'ready' as const,
+              attachmentId: receipt.attachmentId,
+              sha256: receipt.sha256,
+              error: undefined
+            }
+          : attachment
+      );
+      storeDraftAttachments(targetChatId, next);
+      await deleteAttachmentBlob(targetChatId, clientUploadId);
+      if (targetChatId === chat.chatId) setSendError(null);
+    } catch (error) {
+      const current = loadChatDraft(targetChatId).attachments;
+      if (!current.some((attachment) => attachment.clientUploadId === clientUploadId)) {
+        return;
+      }
+      const next = current.map((attachment) =>
+        attachment.clientUploadId === clientUploadId
+          ? {
+              ...attachment,
+              status: 'unknown' as const,
+              error: errorMessage(error)
+            }
+          : attachment
+      );
+      storeDraftAttachments(targetChatId, next);
+      if (targetChatId === chat.chatId) {
+        setSendError('附件暂存结果未确认；已保留原 uploadId，请核对或移除。');
+      }
+    }
+  };
+
+  const addFiles = async (files: readonly File[]) => {
+    const available = 10 - loadChatDraft(chat.chatId).attachments.length;
+    const selected = files.slice(0, Math.max(0, available));
+    if (selected.length < files.length) {
+      setSendError('每条输入最多 10 个附件；多余文件未加入。');
+    }
+    for (const file of selected) {
+      const clientUploadId = crypto.randomUUID();
+      const lower = file.name.toLowerCase();
+      const contentType =
+        lower.endsWith('.png') && (file.type === '' || file.type === 'image/png')
+          ? 'image/png'
+          : lower.endsWith('.md')
+            ? 'text/markdown; charset=utf-8'
+            : lower.endsWith('.txt')
+              ? 'text/plain; charset=utf-8'
+              : file.type || 'application/octet-stream';
+      const base: ChatDraftAttachment = {
+        clientUploadId,
+        filename: file.name,
+        contentType,
+        sizeBytes: file.size,
+        status: 'uploading'
+      };
+      if (!(await putAttachmentBlob(chat.chatId, clientUploadId, file))) {
+        storeDraftAttachments(chat.chatId, [
+          ...loadChatDraft(chat.chatId).attachments,
+          { ...base, status: 'local-error', error: '浏览器未能保存原文件。' }
+        ]);
+        setSendError('浏览器未能保存附件原字节；请检查存储空间或重新选择。');
+        continue;
+      }
+      storeDraftAttachments(chat.chatId, [
+        ...loadChatDraft(chat.chatId).attachments,
+        base
+      ]);
+      void uploadAttachment(chat.chatId, clientUploadId, file.name, file);
+    }
+  };
+
+  const removeAttachment = (clientUploadId: string) => {
+    const next = loadChatDraft(chat.chatId).attachments.filter(
+      (attachment) => attachment.clientUploadId !== clientUploadId
+    );
+    storeDraftAttachments(chat.chatId, next);
+    void deleteAttachmentBlob(chat.chatId, clientUploadId);
+  };
+
+  const checkAttachment = async (attachment: ChatDraftAttachment) => {
+    try {
+      const receipt = await chatApi.getAttachment(chat.chatId, attachment.clientUploadId);
+      if (
+        receipt.chatId !== chat.chatId ||
+        receipt.clientUploadId !== attachment.clientUploadId ||
+        receipt.sizeBytes !== attachment.sizeBytes
+      ) {
+        throw new Error('附件回执不属于本次上传。');
+      }
+      const current = loadChatDraft(chat.chatId).attachments;
+      if (!current.some((entry) => entry.clientUploadId === attachment.clientUploadId)) return;
+      storeDraftAttachments(
+        chat.chatId,
+        current.map((entry) =>
+          entry.clientUploadId === attachment.clientUploadId
+            ? {
+                ...entry,
+                status: 'ready' as const,
+                attachmentId: receipt.attachmentId,
+                sha256: receipt.sha256,
+                error: undefined
+              }
+            : entry
+        )
+      );
+      await deleteAttachmentBlob(chat.chatId, attachment.clientUploadId);
+    } catch (error) {
+      setSendError(`附件核对失败：${errorMessage(error)}。未自动重传。`);
+    }
+  };
+
+  const retryAttachment = async (attachment: ChatDraftAttachment) => {
+    const blob = await getAttachmentBlob(chat.chatId, attachment.clientUploadId);
+    if (blob === undefined) {
+      setSendError('浏览器已没有该附件的原字节；请移除后重新选择。');
+      return;
+    }
+    const current = loadChatDraft(chat.chatId).attachments;
+    if (!current.some((entry) => entry.clientUploadId === attachment.clientUploadId)) return;
+    storeDraftAttachments(
+      chat.chatId,
+      current.map((entry) =>
+        entry.clientUploadId === attachment.clientUploadId
+          ? { ...entry, status: 'uploading', error: undefined }
+          : entry
+      )
+    );
+    void uploadAttachment(
+      chat.chatId,
+      attachment.clientUploadId,
+      attachment.filename,
+      blob
+    );
   };
 
   /**
@@ -844,6 +1062,9 @@ export function ChatWorkspace({
             submittedRevision
           );
     if (clearDraft && availability === 'present' && sameGeneration) {
+      for (const attachment of current.attachments) {
+        void deleteAttachmentBlob(chat.chatId, attachment.clientUploadId);
+      }
       if (!clearChatDraft(chat.chatId)) {
         markPendingSubmissionUnknown(chat.chatId, inputId);
         setDraftUnsaved(true);
@@ -904,6 +1125,14 @@ export function ChatWorkspace({
       );
       return;
     }
+    const currentDraft = loadChatDraft(chat.chatId);
+    if (currentDraft.attachments.some((attachment) => attachment.status !== 'ready')) {
+      setSendError('附件尚未完成暂存或核对；不会发送缺少内容的输入。');
+      return;
+    }
+    const attachmentIds = currentDraft.attachments.flatMap((attachment) =>
+      attachment.attachmentId === undefined ? [] : [attachment.attachmentId]
+    );
     const stored = refreshPendingSubmission(chat.chatId);
     if (stored) {
       setSendError(
@@ -952,7 +1181,8 @@ export function ChatWorkspace({
         inputId,
         kind: 'message',
         text: snapshot,
-        ...(refs.length === 0 ? {} : { projectRefs: refs })
+        ...(refs.length === 0 ? {} : { projectRefs: refs }),
+        ...(attachmentIds.length === 0 ? {} : { attachmentIds })
       });
       const receiptChatId = (receipt as { chatId?: unknown }).chatId;
       const receiptStatus = (receipt as { status?: unknown }).status;
@@ -1412,6 +1642,11 @@ export function ChatWorkspace({
         onProjectRefsChange={updateProjectRefs}
         projectContext={projectContext}
         draftUnsaved={draftUnsaved}
+        attachments={draftAttachments}
+        onFiles={addFiles}
+        onRemoveAttachment={removeAttachment}
+        onCheckAttachment={checkAttachment}
+        onRetryAttachment={retryAttachment}
         onSend={send}
         onStop={stop}
         sending={sending}
