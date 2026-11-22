@@ -39,6 +39,7 @@ export function useChatData(
   const chatReadSeqRef = useRef(0);
   const lastAppliedChatReadRef = useRef(0);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pageEpochRef = useRef(0);
 
   const applyChat = useCallback(
     (next: ChatSummary, readToken: number) => {
@@ -70,19 +71,21 @@ export function useChatData(
     return chatReadSeqRef.current;
   }, []);
 
-  const refreshInputs = useCallback(async () => {
+  const refreshInputs = useCallback(async (epoch: number) => {
     const next = await listAllInputs(chatId);
+    if (pageEpochRef.current !== epoch) return;
     setInputs((current) => mergeInputs(current, next));
   }, [chatId]);
 
-  const refreshChat = useCallback(async () => {
+  const refreshChat = useCallback(async (epoch: number) => {
     const readToken = beginChatRead();
     const next = await chatApi.getChat(chatId);
+    if (pageEpochRef.current !== epoch) return;
     applyChat(next, readToken);
   }, [chatId, applyChat, beginChatRead]);
 
   const scheduleRefresh = useCallback(
-    (record: ChatRecord) => {
+    (record: ChatRecord, epoch: number) => {
       if (
         record.kind === 'chat.renamed' ||
         record.kind === 'directory.changed' ||
@@ -97,8 +100,9 @@ export function useChatData(
         if (refreshTimerRef.current !== null) clearTimeout(refreshTimerRef.current);
         refreshTimerRef.current = setTimeout(() => {
           refreshTimerRef.current = null;
-          void refreshChat().catch(() => undefined);
-          void refreshInputs().catch(() => undefined);
+          if (pageEpochRef.current !== epoch) return;
+          void refreshChat(epoch).catch(() => undefined);
+          void refreshInputs(epoch).catch(() => undefined);
         }, 100);
       }
     },
@@ -106,13 +110,13 @@ export function useChatData(
   );
 
   const scheduleDirectoryReadback = useCallback(
-    (records: readonly ChatRecord[], afterSequence: number) => {
+    (records: readonly ChatRecord[], afterSequence: number, epoch: number) => {
       for (const record of records) {
         if (
           record.sequence > afterSequence &&
           (record.kind === 'directory.changed' || record.kind === 'directory.reconciled')
         ) {
-          scheduleRefresh(record);
+          scheduleRefresh(record, epoch);
           return;
         }
       }
@@ -122,6 +126,7 @@ export function useChatData(
 
   const refresh = useCallback(async () => {
     const readToken = beginChatRead();
+    const epoch = pageEpochRef.current;
     const previousCursor = cursorRef.current;
     try {
       const [nextChat, nextInputs, nextRecords] = await Promise.all([
@@ -129,16 +134,25 @@ export function useChatData(
         listAllInputs(chatId),
         listAllRecords(chatId)
       ]);
+      if (pageEpochRef.current !== epoch) return;
       applyChat(nextChat, readToken);
       setInputs((current) => mergeInputs(current, nextInputs));
       setRecords((current) => mergeRecords(current, nextRecords));
       cursorRef.current = Math.max(cursorRef.current, nextRecords.at(-1)?.sequence ?? 0);
-      scheduleDirectoryReadback(nextRecords, previousCursor);
+      scheduleDirectoryReadback(nextRecords, previousCursor, epoch);
       setError(null);
     } catch (loadError) {
+      if (pageEpochRef.current !== epoch) return;
       setError(loadError instanceof Error ? loadError.message : String(loadError));
     }
   }, [chatId, applyChat, beginChatRead, scheduleDirectoryReadback]);
+
+  useEffect(() => {
+    const epoch = ++pageEpochRef.current;
+    return () => {
+      if (pageEpochRef.current === epoch) pageEpochRef.current += 1;
+    };
+  }, [chatId]);
 
   useEffect(() => {
     lastAppliedChatReadRef.current = chatReadSeqRef.current;
@@ -174,10 +188,11 @@ export function useChatData(
 
     const append = (incoming: readonly ChatRecord[]) => {
       if (closed || incoming.length === 0) return;
+      const epoch = pageEpochRef.current;
       const nextCursor = Math.max(cursorRef.current, ...incoming.map((record) => record.sequence));
       cursorRef.current = nextCursor;
       setRecords((current) => mergeRecords(current, incoming));
-      for (const record of incoming) scheduleRefresh(record);
+      for (const record of incoming) scheduleRefresh(record, epoch);
     };
 
     const fill = async (after: number) => {
@@ -228,6 +243,7 @@ export function useChatData(
     };
 
     const connect = async () => {
+      const epoch = pageEpochRef.current;
       const readToken = beginChatRead();
       try {
         const loaded = await Promise.all([
@@ -235,14 +251,14 @@ export function useChatData(
           listAllInputs(chatId, lifecycle.signal),
           listAllRecords(chatId, lifecycle.signal)
         ]);
-        if (closed) return;
+        if (closed || pageEpochRef.current !== epoch) return;
         const [nextChat, nextInputs, nextRecords] = loaded;
         applyChat(nextChat, readToken);
         setInputs((current) => mergeInputs(current, nextInputs));
         setRecords((current) => mergeRecords(current, nextRecords));
         const previousCursor = cursorRef.current;
         cursorRef.current = Math.max(cursorRef.current, nextRecords.at(-1)?.sequence ?? 0);
-        scheduleDirectoryReadback(nextRecords, previousCursor);
+        scheduleDirectoryReadback(nextRecords, previousCursor, epoch);
         setLoading(false);
         setError(null);
         setStreamState('live');
@@ -285,7 +301,7 @@ export function useChatData(
           }
         }
       } catch (loadError) {
-        if (closed) return;
+        if (closed || pageEpochRef.current !== epoch) return;
         setLoading(false);
         setStreamState('error');
         setError(loadError instanceof Error ? loadError.message : String(loadError));
