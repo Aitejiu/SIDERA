@@ -18,7 +18,8 @@ import {
   Settings2,
   SquarePen,
   Trash2,
-  Wrench
+  Wrench,
+  Zap
 } from 'lucide-react';
 
 import { ApiError, chatApi } from '../../shared/api/client.js';
@@ -54,11 +55,21 @@ import {
   subscribePendingSubmissions,
   type PendingSubmission
 } from './pendingSubmissions.js';
+import {
+  clearPriorityControl,
+  getPriorityControl,
+  setPriorityControl,
+  subscribePriorityControl,
+  updatePriorityControl,
+  type PriorityControlIntent,
+  type PriorityControlPhase
+} from './priorityControl.js';
 import { buildChatTimeline, type AssistantTurn, type ChatTurn } from './chatRecords.js';
 import { useChatData } from './useChatData.js';
 import type {
   ChatDirectorySuggestion,
   ChatInput,
+  ChatInterruptAndSendReceipt,
   ChatProjectContext,
   ChatProjectRef,
   ChatSummary,
@@ -90,6 +101,91 @@ const INPUT_STATUSES: ReadonlySet<string> = new Set([
   'withdrawn',
   'rejected'
 ]);
+
+const SETTLED_INPUT_STATUSES: ReadonlySet<string> = new Set([
+  'succeeded',
+  'withdrawn',
+  'rejected',
+  'failed',
+  'interrupted'
+]);
+
+function hasUnresolvedDirectoryBefore(
+  turns: readonly ChatTurn[],
+  input: ChatInput
+): boolean {
+  return turns.some(
+    (turn) =>
+      turn.input.kind === 'directory_command' &&
+      turn.input.queueOrder < input.queueOrder &&
+      !SETTLED_INPUT_STATUSES.has(turn.input.status)
+  );
+}
+
+function priorityIntentMessage(phase: PriorityControlPhase): string {
+  switch (phase) {
+    case 'submitting':
+      return '中断并发送：正在提交原消息，停止请求尚未发送。';
+    case 'submit_unknown':
+      return '中断并发送：原消息提交结果未确认；核对原提交后需显式继续。';
+    case 'admitted':
+      return '中断并发送：原消息已受理，停止请求尚未发送。';
+    case 'control_pending':
+      return '中断并发送：停止请求正在处理，请等待真实回执。';
+    case 'control_unknown':
+      return '中断并发送结果未确认；原操作已保留，需显式继续，不会自动重试。';
+  }
+}
+
+function priorityReceiptMessage(receipt: ChatInterruptAndSendReceipt): string {
+  if (receipt.stop.status === 'failed') {
+    return '中断请求失败；优先消息未提升，队列保持原状。';
+  }
+  if (receipt.stop.status === 'unknown') {
+    return '中断结果未确认；队列保持暂停，可按原操作显式继续核对。';
+  }
+  switch (receipt.priority) {
+    case 'waiting_directory':
+      return '中断请求已受理；优先消息等待前置目录命令。';
+    case 'selected':
+      return '中断请求已受理；优先消息已选中，等待当前轮真实终止。';
+    case 'consumed':
+      return '优先消息已按原队列进入处理；结果以聊天回读为准。';
+    case 'cancelled':
+      return '中断请求已受理，但优先消息已取消；队列保持原状。';
+  }
+}
+
+function priorityConflictMessage(reasonCode: string | undefined): string {
+  return reasonCode === 'interrupt_target_changed'
+    ? '当前轮已变化，原请求没有发送，也不会改投到后继轮。'
+    : reasonCode === undefined
+      ? '请求未被接受。'
+      : reasonLabel(reasonCode) ?? '请求未被接受。';
+}
+
+function priorityReceiptMatches(
+  receipt: ChatInterruptAndSendReceipt,
+  chatId: string,
+  inputId: string,
+  operationId: string,
+  expectedCurrentInputId: string
+): boolean {
+  return (
+    receipt !== null &&
+    typeof receipt === 'object' &&
+    receipt.operationId === operationId &&
+    receipt.chatId === chatId &&
+    receipt.inputId === inputId &&
+    receipt.input?.inputId === inputId &&
+    receipt.input?.chatId === chatId &&
+    receipt.stop?.operationId === operationId &&
+    receipt.stop?.chatId === chatId &&
+    ['accepted', 'stopped', 'failed', 'unknown'].includes(receipt.stop?.status) &&
+    ['selected', 'waiting_directory', 'consumed', 'cancelled'].includes(receipt.priority) &&
+    expectedCurrentInputId !== ''
+  );
+}
 
 const approvalOperations = new Map<
   string,
@@ -223,6 +319,21 @@ function reasonLabel(reason: string | undefined): string | null {
     attachment_conflict: '原 uploadId 已用于不同内容',
     prompt_too_large: '正文加所选项目文本超过模型输入上限',
     user_stop: '用户停止',
+    interrupt_and_send: '中断并发送',
+    interrupt_target_changed: '当前轮已变化，原请求未发送',
+    stop_in_progress: '已有停止操作在处理',
+    priority_in_progress: '已有优先发送操作在处理',
+    operation_conflict: '原操作标识与当前控制冲突',
+    manual_resume: '用户继续队列',
+    input_withdrawn: '输入已撤回',
+    directory_refused: '目录命令未成功',
+    execution_interrupted: '当前轮已中断',
+    execution_terminal: '当前轮已结束',
+    target_start_busy: '目标启动忙碌',
+    target_unknown: '目标启动结果未确认',
+    target_missing: '目标已不存在',
+    stop_failed: '停止请求失败',
+    priority_control_missing: '优先控制记录缺失',
     directory_command_missing_path: '请填写一个目录路径',
     directory_command_invalid: '目录命令格式不正确',
     directory_command_unavailable: '目标目录不可用',
@@ -288,9 +399,13 @@ function ChatMessages({
   onApprove,
   onEditPending,
   onWithdrawPending,
+  onInterruptPending,
   pendingBusy,
   approvalBusy,
-  executionModels
+  executionModels,
+  interruptEligible,
+  priorityBusy,
+  priorityCancellations
 }: {
   readonly chatId: string;
   readonly turns: readonly ChatTurn[];
@@ -298,9 +413,13 @@ function ChatMessages({
   readonly onApprove: (turn: AssistantTurn, decision: 'once' | 'always' | 'reject') => Promise<void>;
   readonly onEditPending: (input: ChatInput, text: string) => Promise<void>;
   readonly onWithdrawPending: (input: ChatInput) => Promise<void>;
+  readonly onInterruptPending: (input: ChatInput) => Promise<void>;
   readonly pendingBusy: string | null;
   readonly approvalBusy: boolean;
   readonly executionModels: Readonly<Record<string, ExecutionSnapshot>>;
+  readonly interruptEligible: boolean;
+  readonly priorityBusy: boolean;
+  readonly priorityCancellations: ReadonlyMap<string, string>;
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
@@ -482,6 +601,22 @@ function ChatMessages({
                       ))}
                     </ul>
                   ) : null}
+                  {turn.input.priority ? (
+                    <p className="turn__note">
+                      优先发送
+                      {hasUnresolvedDirectoryBefore(turns, turn.input)
+                        ? ' · 等待前置目录命令'
+                        : ' · 已选中'}
+                    </p>
+                  ) : priorityCancellations.has(turn.input.inputId) &&
+                    turn.input.status === 'pending' ? (
+                    <p className="turn__note">
+                      优先发送已取消
+                      {reasonLabel(priorityCancellations.get(turn.input.inputId))
+                        ? ` · ${reasonLabel(priorityCancellations.get(turn.input.inputId))}`
+                        : ''}
+                    </p>
+                  ) : null}
                   <div className="turn__meta">
                     <span className={`status-pill status-${turn.input.status}`}>
                       {turn.input.kind === 'directory_command'
@@ -516,6 +651,19 @@ function ChatMessages({
                     >
                       撤回
                     </button>
+                    {interruptEligible && turn.input.kind === 'message' ? (
+                      <button
+                        type="button"
+                        className="quiet-button pending-priority"
+                        aria-label={`中断并发送：${turn.input.text.slice(0, 40)}`}
+                        onClick={() => void onInterruptPending(turn.input)}
+                        disabled={
+                          pendingBusy !== null || priorityBusy || turn.input.chatId !== chatId
+                        }
+                      >
+                        中断并发送
+                      </button>
+                    ) : null}
                   </div>
                 ) : null}
               </article>
@@ -718,6 +866,16 @@ export function ChatWorkspace({
   const [renameDraft, setRenameDraft] = useState(data.chat.title);
   const [renameError, setRenameError] = useState<string | null>(null);
   const [pendingBusy, setPendingBusy] = useState<string | null>(null);
+  const priorityIntent = useSyncExternalStore(
+    subscribePriorityControl,
+    () => getPriorityControl(chat.chatId),
+    () => null
+  );
+  const [priorityBusy, setPriorityBusy] = useState(false);
+  const priorityBusyRef = useRef(false);
+  const priorityGestureRef = useRef<PriorityControlIntent | null>(null);
+  const [priorityNotice, setPriorityNotice] = useState<string | null>(null);
+  const [priorityError, setPriorityError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const menuTriggerRef = useRef<HTMLButtonElement>(null);
@@ -769,6 +927,25 @@ export function ChatWorkspace({
     ['preparing', 'waiting', 'running'].includes(currentState);
   const unknown = currentState === 'unknown' || timeline.hasUnknown;
   const archived = data.chat.status === 'archived';
+  const activeTurn =
+    data.chat.status === 'active' &&
+    data.chat.currentInputId !== undefined &&
+    !data.chat.queuePaused;
+  const priorityCancellations = useMemo(() => {
+    const cancelled = new Map<string, string>();
+    for (const record of data.records) {
+      if (
+        record.kind === 'queue.priority_cancelled' &&
+        typeof record.data.inputId === 'string'
+      ) {
+        cancelled.set(
+          record.data.inputId,
+          typeof record.data.reasonCode === 'string' ? record.data.reasonCode : ''
+        );
+      }
+    }
+    return cancelled;
+  }, [data.records]);
 
   useEffect(() => {
     setRenameDraft(data.chat.title);
@@ -863,6 +1040,9 @@ export function ChatWorkspace({
     setSendError(null);
     setStopNotice(null);
     setActionError(null);
+    setPriorityNotice(null);
+    setPriorityError(null);
+    priorityGestureRef.current = null;
   }, [chat.chatId]);
 
   useEffect(() => {
@@ -1482,7 +1662,102 @@ export function ChatWorkspace({
     return true;
   };
 
-  const send = async (text: string, refs: readonly ChatProjectRef[]) => {
+  const beginPriorityIntent = (
+    inputId: string,
+    expectedCurrentInputId: string,
+    phase: PriorityControlPhase
+  ): PriorityControlIntent | null => {
+    if (priorityGestureRef.current !== null || getPriorityControl(chat.chatId) !== null) {
+      setPriorityError('已有中断并发送请求尚未结算；不会生成新的操作。');
+      return null;
+    }
+    const intent: PriorityControlIntent = {
+      chatId: chat.chatId,
+      inputId,
+      expectedCurrentInputId,
+      operationId: crypto.randomUUID(),
+      phase
+    };
+    if (!setPriorityControl(intent)) {
+      setPriorityError(
+        '本页未能保存中断并发送的原操作；未发送。请恢复浏览器存储后显式重试。'
+      );
+      return null;
+    }
+    priorityGestureRef.current = intent;
+    return intent;
+  };
+
+  const deliverPriorityControl = async (
+    intent: PriorityControlIntent
+  ): Promise<void> => {
+    if (priorityBusyRef.current) return;
+    const current = getPriorityControl(chat.chatId);
+    if (current === null || current.operationId !== intent.operationId) {
+      setPriorityError('原中断并发送操作已变化；不会用新操作替代。');
+      return;
+    }
+    priorityBusyRef.current = true;
+    setPriorityBusy(true);
+    setPriorityError(null);
+    setPriorityNotice(null);
+    updatePriorityControl(chat.chatId, intent.operationId, 'control_pending');
+    try {
+      const receipt = await chatApi.interruptAndSend(chat.chatId, intent.inputId, {
+        operationId: intent.operationId,
+        expectedCurrentInputId: intent.expectedCurrentInputId
+      });
+      if (
+        !priorityReceiptMatches(
+          receipt,
+          chat.chatId,
+          intent.inputId,
+          intent.operationId,
+          intent.expectedCurrentInputId
+        )
+      ) {
+        updatePriorityControl(chat.chatId, intent.operationId, 'control_unknown');
+        setPriorityError(
+          '中断并发送回执与原请求不一致；已保留原操作，不会自动重试。'
+        );
+        return;
+      }
+      if (receipt.stop.status === 'failed') {
+        clearPriorityControl(chat.chatId, intent.operationId);
+        priorityGestureRef.current = null;
+        setPriorityError(priorityReceiptMessage(receipt));
+      } else if (receipt.stop.status === 'unknown') {
+        updatePriorityControl(chat.chatId, intent.operationId, 'control_unknown');
+        setPriorityError(priorityReceiptMessage(receipt));
+      } else {
+        clearPriorityControl(chat.chatId, intent.operationId);
+        priorityGestureRef.current = null;
+        setPriorityNotice(priorityReceiptMessage(receipt));
+      }
+      await data.refresh().catch(() => undefined);
+    } catch (error) {
+      if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
+        clearPriorityControl(chat.chatId, intent.operationId);
+        priorityGestureRef.current = null;
+        setPriorityError(`未能中断并发送：${priorityConflictMessage(error.reasonCode)}`);
+        await data.refresh().catch(() => undefined);
+      } else {
+        updatePriorityControl(chat.chatId, intent.operationId, 'control_unknown');
+        setPriorityError(
+          '中断并发送结果未确认；已保留原操作，请显式继续原请求，不会自动重试。'
+        );
+      }
+    } finally {
+      priorityBusyRef.current = false;
+      setPriorityBusy(false);
+    }
+  };
+
+  const send = async (
+    text: string,
+    refs: readonly ChatProjectRef[],
+    options: { readonly interrupt?: { readonly expectedCurrentInputId: string } } = {}
+  ) => {
     if (pendingSubmission) {
       setSendError(
         pendingSubmission.phase === 'submitting'
@@ -1499,6 +1774,25 @@ export function ChatWorkspace({
     }
     const sendKind =
       commandIntent.kind === 'valid' ? 'directory_command' : 'message';
+    const interruptExpected = options.interrupt?.expectedCurrentInputId;
+    if (interruptExpected !== undefined) {
+      if (sendKind !== 'message') {
+        setPriorityError('目录命令不能中断并发送；请作为普通目录命令提交。');
+        return;
+      }
+      if (
+        archived ||
+        data.chat.queuePaused ||
+        data.chat.currentInputId !== interruptExpected ||
+        getPriorityControl(chat.chatId) !== null ||
+        priorityBusyRef.current
+      ) {
+        setPriorityError('当前轮已变化或已有未结算请求；未发送，也不会改投到后继轮。');
+        return;
+      }
+      setPriorityError(null);
+      setPriorityNotice(null);
+    }
     if (
       sendKind === 'directory_command' &&
       (refs.length > 0 || currentDraft.attachments.length > 0)
@@ -1547,6 +1841,11 @@ export function ChatWorkspace({
     const snapshot = text;
     const submittedRevision = draftRevisionRef.current;
     const inputId = crypto.randomUUID();
+    const pendingPriorityIntent =
+      interruptExpected === undefined
+        ? null
+        : beginPriorityIntent(inputId, interruptExpected, 'submitting');
+    if (interruptExpected !== undefined && pendingPriorityIntent === null) return;
     if (
       !setPendingSubmission(chat.chatId, {
         inputId,
@@ -1560,6 +1859,10 @@ export function ChatWorkspace({
           : { draftAttachments: currentDraft.attachments })
       })
     ) {
+      if (pendingPriorityIntent !== null) {
+        clearPriorityControl(chat.chatId, pendingPriorityIntent.operationId);
+        priorityGestureRef.current = null;
+      }
       setSendError('本页未能保存原提交身份；未发送。请恢复浏览器存储后显式重试。');
       return;
     }
@@ -1587,15 +1890,28 @@ export function ChatWorkspace({
           (receipt.input.inputId === inputId && receipt.input.chatId === chat.chatId));
       if (!receiptMatches) {
         markPendingSubmissionUnknown(chat.chatId, inputId);
+        if (pendingPriorityIntent !== null) {
+          updatePriorityControl(chat.chatId, pendingPriorityIntent.operationId, 'submit_unknown');
+        }
         setSendError('服务回执不属于原提交身份；已保留原 inputId，请核对原提交。');
         return;
       }
       if (receipt.status === 'accepted' || receipt.status === 'duplicate') {
         settleAcknowledgedInput(inputId, snapshot, submittedRevision, true, refs);
-        if (sendKind === 'directory_command') {
+        if (pendingPriorityIntent !== null) {
+          updatePriorityControl(chat.chatId, pendingPriorityIntent.operationId, 'admitted');
+          await deliverPriorityControl({
+            ...pendingPriorityIntent,
+            phase: 'admitted'
+          });
+        } else if (sendKind === 'directory_command') {
           void data.refresh().catch(() => undefined);
         }
       } else {
+        if (pendingPriorityIntent !== null) {
+          clearPriorityControl(chat.chatId, pendingPriorityIntent.operationId);
+          priorityGestureRef.current = null;
+        }
         if (!settleAcknowledgedInput(inputId, snapshot, submittedRevision, false, refs)) {
           return;
         }
@@ -1607,6 +1923,10 @@ export function ChatWorkspace({
       }
     } catch (error) {
       if (error instanceof ApiError && error.status === 400) {
+        if (pendingPriorityIntent !== null) {
+          clearPriorityControl(chat.chatId, pendingPriorityIntent.operationId);
+          priorityGestureRef.current = null;
+        }
         if (!settleAcknowledgedInput(inputId, snapshot, submittedRevision, false, refs)) {
           return;
         }
@@ -1616,11 +1936,47 @@ export function ChatWorkspace({
         return;
       }
       markPendingSubmissionUnknown(chat.chatId, inputId);
+      if (pendingPriorityIntent !== null) {
+        updatePriorityControl(chat.chatId, pendingPriorityIntent.operationId, 'submit_unknown');
+      }
       setSendError('发送结果未确认：已保留原 input 身份和文本，请先核对原提交。');
       await data.refresh().catch(() => undefined);
     } finally {
       setSending(false);
     }
+  };
+
+  const interruptDraft = async (text: string, refs: readonly ChatProjectRef[]) => {
+    const expected = data.chat.currentInputId;
+    if (expected === undefined || !activeTurn) {
+      setPriorityError('当前没有可中断的轮次；未发送。');
+      return;
+    }
+    await send(text, refs, { interrupt: { expectedCurrentInputId: expected } });
+  };
+
+  const interruptPending = async (input: ChatInput) => {
+    setPriorityError(null);
+    setPriorityNotice(null);
+    const expected = data.chat.currentInputId;
+    if (expected === undefined || !activeTurn) {
+      setPriorityError('当前没有可中断的轮次；未发送。');
+      return;
+    }
+    if (
+      input.chatId !== chat.chatId ||
+      input.kind !== 'message' ||
+      input.status !== 'pending'
+    ) {
+      setPriorityError('只有仍在排队的消息可以中断并发送。');
+      return;
+    }
+    if (pendingSubmission !== null || priorityIntent !== null || priorityBusyRef.current) {
+      setPriorityError('已有未结算的提交或中断请求；不会生成新的操作。');
+      return;
+    }
+    const intent = beginPriorityIntent(input.inputId, expected, 'admitted');
+    if (intent !== null) await deliverPriorityControl(intent);
   };
 
   const checkPending = async () => {
@@ -1654,6 +2010,15 @@ export function ChatWorkspace({
         return;
       }
       const notAccepted = status === 'rejected' || status === 'withdrawn';
+      const priority = getPriorityControl(chat.chatId);
+      if (priority?.inputId === pending.inputId) {
+        if (notAccepted) {
+          clearPriorityControl(chat.chatId, priority.operationId);
+          priorityGestureRef.current = null;
+        } else if (priority.phase === 'submit_unknown') {
+          updatePriorityControl(chat.chatId, priority.operationId, 'admitted');
+        }
+      }
       if (
         !settleAcknowledgedInput(
           pending.inputId,
@@ -1676,6 +2041,11 @@ export function ChatWorkspace({
         error.status === 404 &&
         error.reasonCode === 'input_not_found'
       ) {
+        const priority = getPriorityControl(chat.chatId);
+        if (priority?.inputId === pending.inputId) {
+          clearPriorityControl(chat.chatId, priority.operationId);
+          priorityGestureRef.current = null;
+        }
         if (
           !settleAcknowledgedInput(
             pending.inputId,
@@ -1994,7 +2364,38 @@ export function ChatWorkspace({
             </button>
           </div>
         ) : null}
-        {pendingSubmission ? (
+        {priorityIntent ? (
+          <div className="notice notice-warn" role="status">
+            <Zap size={15} aria-hidden="true" />
+            <span>{priorityIntentMessage(priorityIntent.phase)}</span>
+            {priorityIntent.phase === 'admitted' ||
+            priorityIntent.phase === 'control_unknown' ? (
+              <button
+                type="button"
+                className="quiet-button"
+                onClick={() => void deliverPriorityControl(priorityIntent)}
+                disabled={priorityBusy}
+              >
+                {priorityBusy
+                  ? '处理中…'
+                  : priorityIntent.phase === 'admitted'
+                    ? '继续中断并发送'
+                    : '继续原中断请求'}
+              </button>
+            ) : null}
+            {priorityIntent.phase === 'submitting' ||
+            priorityIntent.phase === 'submit_unknown' ? (
+              <button
+                type="button"
+                className="quiet-button"
+                onClick={() => void checkPending()}
+                disabled={checkingPending}
+              >
+                {checkingPending ? '核对中…' : '核对原提交'}
+              </button>
+            ) : null}
+          </div>
+        ) : pendingSubmission ? (
           <div className="notice notice-warn" role="status">
             <AlertCircle size={15} aria-hidden="true" />
             <span>
@@ -2019,6 +2420,16 @@ export function ChatWorkspace({
             {stopNotice}
           </p>
         ) : null}
+        {priorityNotice ? (
+          <p className="chat-action-note" role="status">
+            {priorityNotice}
+          </p>
+        ) : null}
+        {priorityError ? (
+          <p className="chat-action-note chat-action-note--error" role="alert">
+            {priorityError}
+          </p>
+        ) : null}
         {actionError ? (
           <p className="chat-action-note chat-action-note--error" role="alert">
             {actionError}
@@ -2033,9 +2444,18 @@ export function ChatWorkspace({
         onApprove={approve}
         onEditPending={editPending}
         onWithdrawPending={withdrawPending}
+        onInterruptPending={interruptPending}
         pendingBusy={pendingBusy}
         approvalBusy={approvalBusy}
         executionModels={executionModels}
+        interruptEligible={
+          activeTurn &&
+          pendingSubmission === null &&
+          priorityIntent === null &&
+          !priorityBusy
+        }
+        priorityBusy={priorityBusy}
+        priorityCancellations={priorityCancellations}
       />
 
       <ChatComposer
@@ -2056,10 +2476,18 @@ export function ChatWorkspace({
         onCheckAttachment={checkAttachment}
         onRetryAttachment={retryAttachment}
         onSend={send}
+        onInterruptAndSend={interruptDraft}
         onStop={stop}
         sending={sending}
+        interrupting={priorityBusy || (sending && priorityIntent !== null)}
         stopping={stopping}
         running={running}
+        interruptEligible={
+          activeTurn &&
+          pendingSubmission === null &&
+          priorityIntent === null &&
+          !archived
+        }
         disabled={archived}
         error={sendError}
         blockedReason={

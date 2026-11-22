@@ -107,10 +107,36 @@ export interface ChatInput {
   readonly executionId?: string;
   readonly attemptOfInputId?: string;
   readonly reasonCode?: string;
+  /** Durable effective-next selection for interrupt-and-send. */
+  readonly priority?: true;
   readonly projectRefs?: readonly ChatProjectRefView[];
   readonly attachments?: readonly ChatAttachment[];
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+export type ChatPriorityState =
+  | 'selected'
+  | 'waiting_directory'
+  | 'consumed'
+  | 'cancelled';
+
+export type ChatStopStatus = 'accepted' | 'stopped' | 'failed' | 'unknown';
+
+export interface ChatStopReceipt {
+  readonly operationId: string;
+  readonly chatId: string;
+  readonly status: ChatStopStatus;
+  readonly reasonCode?: string;
+}
+
+export interface ChatInterruptAndSendReceipt {
+  readonly operationId: string;
+  readonly chatId: string;
+  readonly inputId: string;
+  readonly stop: ChatStopReceipt;
+  readonly input: ChatInput;
+  readonly priority: ChatPriorityState;
 }
 
 export interface ChatRecord {

@@ -1063,6 +1063,33 @@
   color: var(--ink);
 }
 
+.composer__priority {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 0 8px;
+  border: 1px solid #cdbdf2;
+  border-radius: var(--radius-md);
+  background: #f5f0ff;
+  color: #4c3494;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.composer__priority:hover:not(:disabled) {
+  background: #ece3ff;
+  color: #3c267d;
+}
+
+.composer__priority:disabled {
+  border-color: var(--line);
+  background: var(--inset);
+  color: var(--faint);
+  cursor: default;
+}
+
 .composer-error {
   max-width: 896px;
   margin: 0 auto 6px;

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { ArrowUp, Check, FileText, Folder, Paperclip, Plus, Square, X } from 'lucide-react';
+import { ArrowUp, Check, FileText, Folder, Paperclip, Plus, Square, X, Zap } from 'lucide-react';
 
 import {
   directorySuggestionPrefix,
@@ -32,10 +32,16 @@ interface ChatComposerProps {
   readonly onCheckAttachment: (attachment: ChatDraftAttachment) => void | Promise<void>;
   readonly onRetryAttachment: (attachment: ChatDraftAttachment) => void | Promise<void>;
   readonly onSend: (text: string, refs: readonly ChatProjectRef[]) => Promise<void>;
+  readonly onInterruptAndSend?: (
+    text: string,
+    refs: readonly ChatProjectRef[]
+  ) => Promise<void>;
   readonly onStop: () => Promise<void>;
   readonly sending: boolean;
+  readonly interrupting?: boolean;
   readonly stopping: boolean;
   readonly running: boolean;
+  readonly interruptEligible?: boolean;
   readonly disabled: boolean;
   readonly error: string | null;
   readonly blockedReason: string | null;
@@ -110,10 +116,13 @@ export function ChatComposer({
   onCheckAttachment,
   onRetryAttachment,
   onSend,
+  onInterruptAndSend,
   onStop,
   sending,
+  interrupting = false,
   stopping,
   running,
+  interruptEligible = false,
   disabled,
   error,
   blockedReason,
@@ -163,6 +172,12 @@ export function ChatComposer({
       : validDirectoryCommand
         ? !directoryConflict
         : trimmed !== '' || projectRefs.length > 0 || attachments.length > 0);
+  const canInterrupt =
+    interruptEligible &&
+    !interrupting &&
+    canSend &&
+    directoryIntent.kind !== 'valid' &&
+    onInterruptAndSend !== undefined;
 
   useEffect(() => {
     if (suggestionsContextRef.current === directorySuggestionContext) return;
@@ -244,6 +259,11 @@ export function ChatComposer({
   const submit = async () => {
     if (!canSend) return;
     await onSend(value, projectRefs);
+  };
+
+  const interruptAndSend = async () => {
+    if (!canInterrupt || onInterruptAndSend === undefined) return;
+    await onInterruptAndSend(value, projectRefs);
   };
 
   const addRef = () => {
@@ -683,6 +703,19 @@ export function ChatComposer({
             </span>
           </div>
           <div className="composer__actions">
+            {interruptEligible ? (
+              <button
+                type="button"
+                className="composer__priority"
+                aria-label="中断并发送当前消息"
+                title="中断当前轮，并把这条消息优先排队；不会重复提交内容"
+                disabled={!canInterrupt}
+                onClick={() => void interruptAndSend()}
+              >
+                <Zap size={14} aria-hidden="true" />
+                <span>{interrupting ? '中断中…' : '中断并发送'}</span>
+              </button>
+            ) : null}
             {running ? (
               <button
                 type="button"

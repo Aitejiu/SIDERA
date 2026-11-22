@@ -2,6 +2,7 @@ import type {
   ChatAttachment,
   ChatDirectorySuggestions,
   ChatInput,
+  ChatInterruptAndSendReceipt,
   ChatProjectContext,
   ChatProjectRef,
   ChatRecord,
@@ -170,6 +171,16 @@ export const chatApi = {
       `/api/chats/${chatId}/inputs/${inputId}/withdraw`,
       { method: 'POST' },
       { expectedRevision }
+    ),
+  interruptAndSend: (
+    chatId: string,
+    inputId: string,
+    input: { operationId: string; expectedCurrentInputId: string }
+  ) =>
+    request<ChatInterruptAndSendReceipt>(
+      `/api/chats/${chatId}/inputs/${inputId}/interrupt-and-send`,
+      { method: 'POST' },
+      input
     ),
   getExecution: (executionId: string) =>
     request<ExecutionSnapshot>(`/api/executions/${executionId}`),

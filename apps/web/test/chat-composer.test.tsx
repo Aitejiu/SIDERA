@@ -216,6 +216,75 @@ describe('chat composer', () => {
     expect(onProjectRefsChange).not.toHaveBeenCalled();
   });
 
+  it('exposes an explicit interrupt-and-send action without hijacking Enter', async () => {
+    const onInterruptAndSend = vi
+      .fn<(text: string, refs: readonly ChatProjectRef[]) => Promise<void>>()
+      .mockResolvedValue(undefined);
+    const { onSend } = renderComposer({
+      value: '优先消息',
+      running: true,
+      interruptEligible: true,
+      onInterruptAndSend
+    });
+    const action = screen.getByRole('button', { name: '中断并发送当前消息' });
+    expect(action).toBeEnabled();
+    fireEvent.click(action);
+    await waitFor(() =>
+      expect(onInterruptAndSend).toHaveBeenCalledWith('优先消息', [])
+    );
+    expect(onSend).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(screen.getByRole('textbox', { name: '给 测试角色 发消息' }), {
+      key: 'Enter',
+      code: 'Enter'
+    });
+    await waitFor(() => expect(onSend).toHaveBeenCalledWith('优先消息', []));
+    expect(onInterruptAndSend).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not offer interrupt-and-send for an empty or directory draft', () => {
+    const first = renderComposer({
+      value: '',
+      running: true,
+      interruptEligible: true,
+      onInterruptAndSend: async () => undefined
+    });
+    expect(
+      screen.getByRole('button', { name: '中断并发送当前消息' })
+    ).toBeDisabled();
+    first.rerender(
+      <ChatComposer
+        value="/cd /tmp/project"
+        onChange={() => undefined}
+        projectRefs={[]}
+        onProjectRefsChange={() => undefined}
+        projectContext={{ authorized: true }}
+        draftUnsaved={false}
+        attachments={[]}
+        onFiles={() => undefined}
+        onRemoveAttachment={() => undefined}
+        onCheckAttachment={() => undefined}
+        onRetryAttachment={() => undefined}
+        onSend={async () => undefined}
+        onInterruptAndSend={async () => undefined}
+        onStop={async () => undefined}
+        sending={false}
+        interrupting={false}
+        stopping={false}
+        running
+        interruptEligible
+        disabled={false}
+        error={null}
+        blockedReason={null}
+        roleName="测试角色"
+      />
+    );
+    expect(
+      screen.getByRole('button', { name: '中断并发送当前消息' })
+    ).toBeDisabled();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeEnabled();
+  });
+
   it('keeps Stop available while an attachment upload is pending and disables send', () => {
     const uploading: ChatDraftAttachment[] = [
       {
@@ -226,9 +295,18 @@ describe('chat composer', () => {
         status: 'uploading'
       }
     ];
-    renderComposer({ value: '', attachments: uploading, running: true });
+    renderComposer({
+      value: '',
+      attachments: uploading,
+      running: true,
+      interruptEligible: true,
+      onInterruptAndSend: async () => undefined
+    });
     expect(screen.getByRole('button', { name: '停止当前轮' })).toBeEnabled();
     expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+    expect(
+      screen.getByRole('button', { name: '中断并发送当前消息' })
+    ).toBeDisabled();
     expect(screen.getByText('上传中…')).toBeVisible();
   });
 
