@@ -26,7 +26,7 @@ import {
 } from '@workbench/runtime';
 
 import { createWorkbenchModules, type WorkbenchModules } from './composition.js';
-import { isLoopbackHost, isLoopbackPeer } from './config.js';
+import { localRequestBoundaryError } from './config.js';
 import { catalogErrorStatus, registerCatalogRoutes, sendCatalogError } from './routes/catalog.js';
 import { registerRuntimeRoutes, runtimeErrorStatus } from './routes/runtimes.js';
 import { UnavailableLoginHost, type LoginHostLauncher } from './login-host.js';
@@ -120,33 +120,13 @@ const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 function registerLocalWriteGuard(app: FastifyInstance): void {
   app.addHook('onRequest', async (request, reply) => {
     if (!MUTATING_METHODS.has(request.method.toUpperCase())) return;
-    if (!isLoopbackPeer(request.raw.socket.remoteAddress)) {
-      return reply.code(403).send({
-        error: 'forbidden_peer',
-        message: 'Writes are limited to a loopback socket peer.'
-      });
-    }
-    if (!isLoopbackHost(request.hostname)) {
-      return reply.code(403).send({
-        error: 'forbidden_host',
-        message: 'Writes are limited to a loopback Host header.'
-      });
-    }
-    const origin = request.headers.origin;
-    if (origin !== undefined) {
-      try {
-        if (!isLoopbackHost(new URL(origin).hostname)) {
-          return reply.code(403).send({
-            error: 'forbidden_origin',
-            message: 'Cross-site writes are rejected.'
-          });
-        }
-      } catch {
-        return reply.code(403).send({
-          error: 'forbidden_origin',
-          message: 'The Origin header is not a valid local origin.'
-        });
-      }
+    const boundary = localRequestBoundaryError({
+      hostname: request.hostname,
+      origin: request.headers.origin,
+      remoteAddress: request.raw.socket.remoteAddress
+    });
+    if (boundary !== null) {
+      return reply.code(403).send({ error: boundary.code, message: boundary.message });
     }
     if (request.method.toUpperCase() !== 'DELETE') {
       const contentType = String(request.headers['content-type'] ?? '')

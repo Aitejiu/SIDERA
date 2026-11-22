@@ -626,6 +626,9 @@ export class ChatServiceImpl implements ChatService {
     const eligible: ChatDirectorySuggestions['suggestions'][number][] = [];
     const seen = new Set<string>();
     for (const root of this.#projectRoots) {
+      if (this.#defaultWorkspaceRoot !== undefined && root === this.#defaultWorkspaceRoot) {
+        continue;
+      }
       if (seen.has(root) || canonicalProjectRoot(root) !== root) continue;
       if (directorySuggestionText(root) === undefined) continue;
       seen.add(root);

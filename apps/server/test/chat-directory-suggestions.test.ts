@@ -67,9 +67,10 @@ async function fixture(options: {
   readonly roots: readonly string[];
   readonly show: boolean;
   readonly chatDirectory?: string;
+  readonly defaultWorkspace?: string;
 }): Promise<Fixture> {
   const root = temporaryDirectory();
-  const workspace = path.join(root, 'workspace');
+  const workspace = options.defaultWorkspace ?? path.join(root, 'workspace');
   const chatDirectory = options.chatDirectory ?? path.join(options.roots[0] ?? root, 'project');
   mkdirSync(workspace, { recursive: true });
   mkdirSync(chatDirectory, { recursive: true });
@@ -198,6 +199,25 @@ describe('W11-B2 authorized root suggestions', () => {
     });
   });
 
+  it('excludes the internal default workspace even when configured as an alias root', async () => {
+    const root = temporaryDirectory();
+    const workspace = path.join(root, 'workspace');
+    mkdirSync(workspace, { recursive: true });
+    const run = await fixture({
+      roots: [workspace],
+      show: true,
+      chatDirectory: workspace,
+      defaultWorkspace: workspace
+    });
+    expect(await run.service.projectContext(run.chatId)).toEqual({ authorized: true });
+    expect(await run.service.directorySuggestions(run.chatId)).toEqual({
+      chatId: run.chatId,
+      scope: 'authorized-roots',
+      suggestions: [],
+      truncated: false
+    });
+  });
+
   it('omits roots that cannot round-trip the literal grammar and caps eligible roots at eight', async () => {
     const root = temporaryDirectory();
     const roots: string[] = [];
@@ -315,6 +335,20 @@ describe('W11-B2 authorized root suggestions', () => {
         headers: { host: '127.0.0.1' }
       });
       expect(response.statusCode).toBe(200);
+      const forbiddenHost = await app.inject({
+        method: 'GET',
+        url: `/api/chats/${run.chatId}/directory-suggestions`,
+        headers: { host: 'attacker.example' }
+      });
+      expect(forbiddenHost.statusCode).toBe(403);
+      expect(forbiddenHost.json()).toMatchObject({ error: 'forbidden_host' });
+      const forbiddenOrigin = await app.inject({
+        method: 'GET',
+        url: `/api/chats/${run.chatId}/directory-suggestions`,
+        headers: { host: '127.0.0.1', origin: 'https://attacker.example' }
+      });
+      expect(forbiddenOrigin.statusCode).toBe(403);
+      expect(forbiddenOrigin.json()).toMatchObject({ error: 'forbidden_origin' });
       expect(response.headers['cache-control']).toBe('no-store');
       expect(response.json()).toEqual({
         data: {
@@ -349,6 +383,13 @@ describe('W11-B2 authorized root suggestions', () => {
         WORKBENCH_DATA_DIR: path.join(root, 'data'),
         WORKBENCH_PROJECT_ROOT: root,
         WORKBENCH_SHOW_PROJECT_ROOTS_IN_COMPOSER: 'true'
+      }).showProjectRootsInComposer
+    ).toBe(false);
+    expect(
+      resolveServerConfig({
+        WORKBENCH_DATA_DIR: path.join(root, 'data'),
+        WORKBENCH_PROJECT_ROOT: root,
+        WORKBENCH_SHOW_PROJECT_ROOTS_IN_COMPOSER: ' 1 '
       }).showProjectRootsInComposer
     ).toBe(false);
   });

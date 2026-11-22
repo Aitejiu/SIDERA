@@ -2,8 +2,8 @@ import type { ChatDirectorySuggestion } from './types.js';
 
 /**
  * Return the absolute literal prefix for which root suggestions are eligible.
- * Bare /cd is eligible; relative/partial quoted paths are not, so the Web never
- * guesses a base or lists a directory it does not have an absolute argument for.
+ * Bare /cd and absolute prefixes, including partial quoted absolute paths, are
+ * eligible; relative paths are not, so the Web never guesses a base.
  */
 export function directorySuggestionPrefix(value: string): string | null {
   if (value.includes('\n') || value.includes('\r') || value.includes('\0')) return null;
@@ -11,11 +11,25 @@ export function directorySuggestionPrefix(value: string): string | null {
   if (!trimmed.startsWith('/cd')) return null;
   const after = trimmed.slice(3);
   if (after !== '' && after[0] !== ' ' && after[0] !== '\t') return null;
-  const prefix = after.trim();
-  if (prefix === '') return '';
-  if (!prefix.startsWith('/')) return null;
-  if (/\s/.test(prefix) || prefix.includes('"') || prefix.includes("'")) return null;
-  return prefix;
+  const commandText = after.replace(/^[ \t]+/, '');
+  if (commandText === '') return '';
+  const first = commandText[0];
+  if (first === '"' || first === "'") {
+    const closing = commandText.lastIndexOf(first);
+    if (closing > 0) {
+      if (closing !== commandText.length - 1) return null;
+      const inner = commandText.slice(1, -1);
+      return inner.startsWith('/') ? inner : null;
+    }
+    const inner = commandText.slice(1);
+    if (inner.includes(first)) return null;
+    return inner === '' || inner.startsWith('/') ? inner : null;
+  }
+  if (!commandText.startsWith('/')) return null;
+  if (/\s/.test(commandText) || commandText.includes('"') || commandText.includes("'")) {
+    return null;
+  }
+  return commandText;
 }
 
 export function filterDirectorySuggestions(

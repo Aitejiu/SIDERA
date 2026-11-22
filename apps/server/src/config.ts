@@ -36,6 +36,44 @@ export function isLoopbackPeer(value: string | undefined): boolean {
   return address === '::1' || isIpv4Loopback(address);
 }
 
+export interface LocalRequestBoundaryError {
+  readonly code: 'forbidden_peer' | 'forbidden_host' | 'forbidden_origin';
+  readonly message: string;
+}
+
+/** Shared local-request boundary used by writes and the root-suggestion GET. */
+export function localRequestBoundaryError(input: {
+  readonly hostname: string;
+  readonly origin: string | undefined;
+  readonly remoteAddress: string | undefined;
+}): LocalRequestBoundaryError | null {
+  if (!isLoopbackPeer(input.remoteAddress)) {
+    return {
+      code: 'forbidden_peer',
+      message: 'Requests are limited to a loopback socket peer.'
+    };
+  }
+  if (!isLoopbackHost(input.hostname)) {
+    return {
+      code: 'forbidden_host',
+      message: 'Requests are limited to a loopback Host header.'
+    };
+  }
+  if (input.origin !== undefined) {
+    try {
+      if (!isLoopbackHost(new URL(input.origin).hostname)) {
+        return { code: 'forbidden_origin', message: 'Cross-site requests are rejected.' };
+      }
+    } catch {
+      return {
+        code: 'forbidden_origin',
+        message: 'The Origin header is not a valid local origin.'
+      };
+    }
+  }
+  return null;
+}
+
 export class WorkbenchConfigError extends Error {
   constructor(message: string) {
     super(message);
@@ -133,7 +171,7 @@ export function resolveServerConfig(
     : resolveWebDistDir();
   const rawProjectRoot = env.WORKBENCH_PROJECT_ROOT?.trim();
   const showProjectRootsInComposer =
-    env.WORKBENCH_SHOW_PROJECT_ROOTS_IN_COMPOSER?.trim() === '1';
+    env.WORKBENCH_SHOW_PROJECT_ROOTS_IN_COMPOSER === '1';
 
   return {
     dataDir: resolveDataDir(env, options),

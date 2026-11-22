@@ -124,6 +124,7 @@ export function ChatComposer({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const suggestionsRef = useRef<HTMLDivElement>(null);
   const suggestionsContextRef = useRef(directorySuggestionContext);
+  const enterSelectionGuardRef = useRef(false);
   const [suggestionsOpen, setSuggestionsOpen] = useState(false);
   const [suggestionsDismissed, setSuggestionsDismissed] = useState(false);
   const [activeSuggestion, setActiveSuggestion] = useState(-1);
@@ -135,6 +136,8 @@ export function ChatComposer({
   const trimmed = value.trim();
   const directoryIntent = parseDirectoryCommandInput(value);
   const suggestionPrefix = directorySuggestionPrefix(value);
+  const suggestionsContextCurrent =
+    suggestionsContextRef.current === directorySuggestionContext;
   const suggestionOptions = useMemo<readonly DirectoryOption[]>(() => {
     return filterDirectorySuggestions(directorySuggestions, suggestionPrefix)
       .map((suggestion) => {
@@ -184,7 +187,12 @@ export function ChatComposer({
   }, [suggestionOptions.length]);
 
   const openSuggestions = (nextPrefix: string | null) => {
-    if (nextPrefix === null) return;
+    if (
+      nextPrefix === null ||
+      suggestionsContextRef.current !== directorySuggestionContext
+    ) {
+      return;
+    }
     setSuggestionsOpen(true);
     setActiveSuggestion(-1);
     if (directorySuggestionsState === 'idle' || directorySuggestionsState === 'error') {
@@ -212,6 +220,12 @@ export function ChatComposer({
   };
 
   const selectSuggestion = (option: DirectoryOption) => {
+    if (suggestionsContextRef.current !== directorySuggestionContext) {
+      setSuggestionsOpen(false);
+      setActiveSuggestion(-1);
+      onCloseDirectorySuggestions();
+      return;
+    }
     onChange(option.insertText);
     setSuggestionsOpen(false);
     setSuggestionsDismissed(true);
@@ -249,7 +263,16 @@ export function ChatComposer({
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     const composing = composingRef.current || event.nativeEvent.isComposing;
-    if (suggestionsOpen && suggestionPrefix !== null && !composing) {
+    if (event.key === 'Enter' && enterSelectionGuardRef.current) {
+      event.preventDefault();
+      return;
+    }
+    if (
+      suggestionsOpen &&
+      suggestionPrefix !== null &&
+      suggestionsContextCurrent &&
+      !composing
+    ) {
       if (event.key === 'Escape') {
         event.preventDefault();
         setSuggestionsOpen(false);
@@ -279,10 +302,15 @@ export function ChatComposer({
         onCloseDirectorySuggestions();
         return;
       }
-      if (event.key === 'Enter' && activeSuggestion >= 0) {
+      if (
+        event.key === 'Enter' &&
+        !event.shiftKey &&
+        activeSuggestion >= 0
+      ) {
         const option = suggestionOptions[activeSuggestion];
         if (option) {
           event.preventDefault();
+          enterSelectionGuardRef.current = true;
           selectSuggestion(option);
           return;
         }
@@ -461,7 +489,7 @@ export function ChatComposer({
             项目文件读取未授权；请由服务启动方设置 WORKBENCH_PROJECT_ROOT 后重启。当前仍可发送普通文本。
           </p>
         ) : null}
-        {suggestionsOpen && suggestionPrefix !== null ? (
+        {suggestionsOpen && suggestionPrefix !== null && suggestionsContextCurrent ? (
           <div
             className="composer-suggestions"
             id="composer-directory-suggestions"
@@ -506,7 +534,12 @@ export function ChatComposer({
                     )}
                     <span className="composer-suggestion__text">
                       <span className="composer-suggestion__label">{option.label}</span>
-                      <span className="composer-suggestion__path">{option.path}</span>
+                      <span
+                        className="composer-suggestion__path"
+                        title={option.path}
+                      >
+                        {option.path}
+                      </span>
                     </span>
                   </button>
                 ))}
@@ -519,10 +552,16 @@ export function ChatComposer({
           value={value}
           aria-label={`给 ${roleName} 发消息`}
           aria-autocomplete="list"
-          aria-expanded={suggestionsOpen && suggestionPrefix !== null}
+          aria-expanded={
+            suggestionsOpen &&
+            suggestionPrefix !== null &&
+            suggestionsContextCurrent
+          }
           aria-controls="composer-directory-suggestions"
           aria-activedescendant={
-            activeSuggestion >= 0
+            activeSuggestion >= 0 &&
+            suggestionsOpen &&
+            suggestionsContextCurrent
               ? `composer-directory-option-${activeSuggestion}`
               : undefined
           }
@@ -567,6 +606,9 @@ export function ChatComposer({
             composingRef.current = false;
           }}
           onKeyDown={handleKeyDown}
+          onKeyUp={(event) => {
+            if (event.key === 'Enter') enterSelectionGuardRef.current = false;
+          }}
         />
         <div className="composer__footer">
           <div className="composer__left">

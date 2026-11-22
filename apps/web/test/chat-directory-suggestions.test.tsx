@@ -88,7 +88,15 @@ describe('directory suggestion literals', () => {
     expect(directorySuggestionPrefix('/cdx')).toBeNull();
     expect(directorySuggestionPrefix('please /cd /syn')).toBeNull();
     expect(directorySuggestionPrefix('/cd\n/syn')).toBeNull();
-    expect(directorySuggestionPrefix('/cd "/syn')).toBeNull();
+    expect(directorySuggestionPrefix('/cd "/syn')).toBe('/syn');
+    expect(directorySuggestionPrefix("/cd '/syn")).toBe('/syn');
+    expect(directorySuggestionPrefix('/cd "/synthetic/team r')).toBe(
+      '/synthetic/team r'
+    );
+    expect(directorySuggestionPrefix('/cd "/synthetic/team root"')).toBe(
+      '/synthetic/team root'
+    );
+    expect(directorySuggestionPrefix('/cd "/synthetic/team root" extra')).toBeNull();
   });
 
   it('filters roots locally and quotes only when the grammar needs it', () => {
@@ -193,8 +201,77 @@ describe('directory root menu', () => {
     fireEvent.keyDown(box, { key: 'Enter', code: 'Enter' });
     expect(box).toHaveValue('/cd /synthetic/team-root');
     expect(onSend).not.toHaveBeenCalled();
+    fireEvent.keyUp(box, { key: 'Enter', code: 'Enter' });
     fireEvent.keyDown(box, { key: 'Enter', code: 'Enter' });
     await waitFor(() => expect(onSend).toHaveBeenCalledWith('/cd /synthetic/team-root', []));
+  });
+
+  it('keeps Shift+Enter as a newline while a suggestion is highlighted', async () => {
+    const onSend = vi.fn(async () => undefined);
+    render(<Harness initialValue="/cd" onSend={onSend} />);
+    const box = screen.getByRole('textbox');
+    await userEvent.click(box);
+    await waitFor(() => expect(screen.getAllByRole('option').length).toBe(2));
+    fireEvent.keyDown(box, { key: 'ArrowDown', code: 'ArrowDown' });
+    fireEvent.keyDown(box, {
+      key: 'Enter',
+      code: 'Enter',
+      shiftKey: true
+    });
+    expect(box).toHaveValue('/cd');
+    expect(onSend).not.toHaveBeenCalled();
+    expect(screen.getByRole('listbox', { name: '授权目录根' })).toBeVisible();
+  });
+
+  it('does not send from a repeated Enter after keyboard selection', async () => {
+    const onSend = vi.fn(async () => undefined);
+    render(<Harness initialValue="/cd" onSend={onSend} />);
+    const box = screen.getByRole('textbox');
+    await userEvent.click(box);
+    await waitFor(() => expect(screen.getAllByRole('option').length).toBe(2));
+    fireEvent.keyDown(box, { key: 'ArrowDown', code: 'ArrowDown' });
+    fireEvent.keyDown(box, { key: 'Enter', code: 'Enter' });
+    expect(box).toHaveValue('/cd /synthetic/team-root');
+    fireEvent.keyDown(box, { key: 'Enter', code: 'Enter', repeat: true });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(onSend).not.toHaveBeenCalled();
+    fireEvent.keyUp(box, { key: 'Enter', code: 'Enter' });
+    fireEvent.keyDown(box, { key: 'Enter', code: 'Enter' });
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+  });
+
+  it('filters a partial quoted absolute prefix and keeps the menu open', async () => {
+    render(
+      <Harness initialValue={'/cd "/synthetic/team r'} directorySuggestions={suggestions} />
+    );
+    const box = screen.getByRole('textbox');
+    await userEvent.click(box);
+    await waitFor(() => expect(screen.getAllByRole('option')).toHaveLength(1));
+    expect(screen.getByRole('option', { name: /team root with space/ })).toBeVisible();
+    await userEvent.clear(box);
+    await userEvent.type(box, '/cd "/synthetic/team root with space"');
+    await waitFor(() => expect(screen.getAllByRole('option')).toHaveLength(1));
+    expect(screen.getByRole('option', { name: /team root with space/ })).toBeVisible();
+  });
+
+  it('shows full paths for same-basename roots in keyboard and pointer-visible text', async () => {
+    const sameLabel = [
+      { path: '/synthetic/one/shared', label: 'shared' },
+      { path: '/synthetic/two/shared', label: 'shared' }
+    ];
+    render(<Harness initialValue="/cd" directorySuggestions={sameLabel} />);
+    const box = screen.getByRole('textbox');
+    await userEvent.click(box);
+    const options = await screen.findAllByRole('option');
+    expect(options).toHaveLength(2);
+    expect(options[0]?.textContent).toContain('/synthetic/one/shared');
+    expect(options[1]?.textContent).toContain('/synthetic/two/shared');
+    expect(options[0]?.querySelector('.composer-suggestion__path')?.getAttribute('title')).toBe(
+      '/synthetic/one/shared'
+    );
+    expect(options[1]?.querySelector('.composer-suggestion__path')?.getAttribute('title')).toBe(
+      '/synthetic/two/shared'
+    );
   });
 
   it('does not auto-select a complete hand-typed command without navigation', async () => {

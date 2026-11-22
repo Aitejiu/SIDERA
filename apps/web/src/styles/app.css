@@ -1804,11 +1804,10 @@
 }
 
 .composer-suggestion__path {
-  overflow: hidden;
   color: var(--muted);
   font-family: var(--mono);
   font-size: 11px;
   line-height: 16px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }

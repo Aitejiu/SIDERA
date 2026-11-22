@@ -12,6 +12,8 @@ import {
 } from '@workbench/chat';
 import type { ModelSelection, ThinkingSelection } from '@workbench/runtime';
 
+import { localRequestBoundaryError } from '../config.js';
+
 function bodyObject(body: unknown): Record<string, unknown> {
   if (typeof body !== 'object' || body === null || Array.isArray(body)) {
     throw new ChatModuleError('invalid_request', 'Request body must be a JSON object.');
@@ -269,6 +271,14 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
   }));
 
   app.get('/api/chats/:chatId/directory-suggestions', async (request, reply) => {
+    const boundary = localRequestBoundaryError({
+      hostname: request.hostname,
+      origin: request.headers.origin,
+      remoteAddress: request.raw.socket.remoteAddress
+    });
+    if (boundary !== null) {
+      return reply.code(403).send({ error: boundary.code, message: boundary.message });
+    }
     reply.header('cache-control', 'no-store');
     reply.header('pragma', 'no-cache');
     return {
