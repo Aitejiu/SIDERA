@@ -8,6 +8,8 @@ export interface PendingSubmission {
   readonly phase: PendingPhase;
   /** Revision of the draft snapshot; optional for legacy in-memory callers. */
   readonly draftRevision?: number;
+  /** Private identity of the exact submitted draft generation. */
+  readonly draftEditId?: string;
   /** Fallback copy of the selected refs when the draft key itself is lost. */
   readonly projectRefs?: readonly ChatProjectRef[];
 }
@@ -72,6 +74,9 @@ function parsePending(value: string | null): PendingSubmission | undefined {
       phase: parsed.phase,
       ...(typeof parsed.draftRevision === 'number'
         ? { draftRevision: parsed.draftRevision }
+        : {}),
+      ...(typeof parsed.draftEditId === 'string' && parsed.draftEditId !== ''
+        ? { draftEditId: parsed.draftEditId }
         : {}),
       ...(refs === undefined ? {} : { projectRefs: refs })
     };
@@ -247,6 +252,6 @@ export function clearPendingSubmissions(): void {
     }
   }
   pendingByChat.clear();
-  hydrated = true;
+  hydrated = false;
   emit();
 }

@@ -29,6 +29,7 @@ import {
   chatDraftAvailability,
   clearChatDraft,
   draftIsSubmittedSnapshot,
+  ensureChatDraftEditId,
   isChatDraftEdited,
   isChatDraftPersisted,
   loadChatDraft,
@@ -832,16 +833,17 @@ export function ChatWorkspace({
 
     const current = loadChatDraft(chat.chatId);
     const liveEdit = isChatDraftEdited(chat.chatId);
-    if (
-      clearDraft &&
-      availability === 'present' &&
-      draftIsSubmittedSnapshot(
-        current.text,
-        snapshot,
-        current.revision,
-        submittedRevision
-      )
-    ) {
+    const sameGeneration =
+      owner.draftEditId !== undefined
+        ? current.editId === owner.draftEditId
+        : current.editId === undefined &&
+          draftIsSubmittedSnapshot(
+            current.text,
+            snapshot,
+            current.revision,
+            submittedRevision
+          );
+    if (clearDraft && availability === 'present' && sameGeneration) {
       if (!clearChatDraft(chat.chatId)) {
         markPendingSubmissionUnknown(chat.chatId, inputId);
         setDraftUnsaved(true);
@@ -917,6 +919,14 @@ export function ChatWorkspace({
       return;
     }
     setDraftUnsaved(false);
+    const draftEditId = ensureChatDraftEditId(chat.chatId);
+    if (draftEditId === undefined) {
+      setDraftUnsaved(true);
+      setSendError(
+        '本页未能保存当前草稿版本；未发送。请恢复浏览器存储后显式重试。'
+      );
+      return;
+    }
     const snapshot = text;
     const submittedRevision = draftRevisionRef.current;
     const inputId = crypto.randomUUID();
@@ -926,6 +936,7 @@ export function ChatWorkspace({
         snapshot,
         phase: 'submitting',
         draftRevision: submittedRevision,
+        draftEditId,
         ...(refs.length === 0 ? {} : { projectRefs: refs })
       })
     ) {

@@ -358,7 +358,8 @@ describe('W10 D1 draft recovery boundaries', () => {
       inputId: 'accepted-input',
       snapshot: 'submitted text',
       phase: 'unknown',
-      draftRevision: stored.revision
+      draftRevision: stored.revision,
+      draftEditId: stored.editId
     });
     api.getInput.mockResolvedValue(input);
     let user = userEvent.setup();
@@ -870,6 +871,121 @@ describe('W10 D1 draft recovery boundaries', () => {
         window.sessionStorage.getItem(`workbench.chat-draft.v1:${chat.chatId}`) ?? '{}'
       )
     ).toMatchObject({ text: 'old snapshot', revision: 2 });
+  });
+
+  it('keeps a same-text live edit when storage recovery reveals an old pending id', async () => {
+    const chat = { ...chatValue, chatId: 'recovery-invisible-pending' } as ChatSummary;
+    window.sessionStorage.setItem(
+      `workbench.chat-pending.v1:${chat.chatId}`,
+      JSON.stringify({
+        inputId: 'hidden-pending',
+        snapshot: 'same text',
+        phase: 'unknown',
+        draftRevision: 1
+      })
+    );
+    const getter = vi
+      .spyOn(window, 'sessionStorage', 'get')
+      .mockImplementation(() => {
+        throw new DOMException('denied', 'SecurityError');
+      });
+    renderWorkspace(chat);
+    fireEvent.change(screen.getByLabelText('给 恢复角色 发消息'), {
+      target: { value: 'same text' }
+    });
+    expect(screen.getByText(/草稿尚未保存到本页/)).toBeVisible();
+    getter.mockRestore();
+    cleanup();
+    api.getInput.mockResolvedValue({
+      inputId: 'hidden-pending',
+      chatId: chat.chatId,
+      kind: 'message',
+      text: 'same text',
+      status: 'succeeded',
+      queueOrder: 1,
+      revision: 2,
+      createdAt: '2026-11-21T00:00:00.000Z',
+      updatedAt: '2026-11-21T00:00:00.000Z'
+    });
+    const user = userEvent.setup();
+    renderWorkspace(chat);
+    expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('same text');
+    expect(screen.getByText(/草稿尚未保存到本页/)).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '核对原提交' }));
+    await waitFor(() => expect(getPendingSubmission(chat.chatId)).toBeNull());
+    expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('same text');
+    expect(loadChatDraft(chat.chatId).text).toBe('same text');
+    expect(loadChatDraft(chat.chatId).editId).toEqual(expect.any(String));
+    expect(api.submitInput).not.toHaveBeenCalled();
+  });
+
+  it('clears a refreshed accepted draft when the persisted edit identities match', async () => {
+    let resolveSubmit: (() => void) | undefined;
+    api.submitInput.mockImplementation(
+      async (_chatId: string, input: { inputId: string }) =>
+        await new Promise((resolve) => {
+          resolveSubmit = () =>
+            resolve({ inputId: input.inputId, chatId: chatValue.chatId, status: 'accepted' });
+        })
+    );
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.type(screen.getByLabelText('给 恢复角色 发消息'), 'refreshed accepted');
+    await user.click(screen.getByRole('button', { name: '发送消息' }));
+    await waitFor(() => expect(resolveSubmit).toBeDefined());
+    const pending = getPendingSubmission(chatValue.chatId)!;
+    cleanup();
+
+    markPendingSubmissionUnknown(chatValue.chatId, pending.inputId);
+    api.getInput.mockResolvedValue({
+      inputId: pending.inputId,
+      chatId: chatValue.chatId,
+      kind: 'message',
+      text: 'refreshed accepted',
+      status: 'succeeded',
+      queueOrder: 1,
+      revision: 2,
+      createdAt: '2026-11-21T00:00:00.000Z',
+      updatedAt: '2026-11-21T00:00:00.000Z'
+    });
+    const refreshedUser = userEvent.setup();
+    renderWorkspace();
+    await refreshedUser.click(screen.getByRole('button', { name: '核对原提交' }));
+    await waitFor(() => expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue(''));
+    expect(getPendingSubmission(chatValue.chatId)).toBeNull();
+  });
+
+  it('keeps the legacy no-identity equality path for already stored records', async () => {
+    const chat = { ...chatValue, chatId: 'legacy-no-identity' } as ChatSummary;
+    window.sessionStorage.setItem(
+      `workbench.chat-draft.v1:${chat.chatId}`,
+      JSON.stringify({ text: 'legacy text', revision: 3, projectRefs: [] })
+    );
+    window.sessionStorage.setItem(
+      `workbench.chat-pending.v1:${chat.chatId}`,
+      JSON.stringify({
+        inputId: 'legacy-id',
+        snapshot: 'legacy text',
+        phase: 'unknown',
+        draftRevision: 3
+      })
+    );
+    api.getInput.mockResolvedValue({
+      inputId: 'legacy-id',
+      chatId: chat.chatId,
+      kind: 'message',
+      text: 'legacy text',
+      status: 'succeeded',
+      queueOrder: 1,
+      revision: 2,
+      createdAt: '2026-11-21T00:00:00.000Z',
+      updatedAt: '2026-11-21T00:00:00.000Z'
+    });
+    const user = userEvent.setup();
+    renderWorkspace(chat);
+    await user.click(screen.getByRole('button', { name: '核对原提交' }));
+    await waitFor(() => expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue(''));
+    expect(getPendingSubmission(chat.chatId)).toBeNull();
   });
 
   it('shows stored project references on the user turn', () => {

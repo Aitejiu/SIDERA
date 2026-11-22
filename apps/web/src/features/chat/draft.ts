@@ -5,6 +5,8 @@ export interface ChatDraftRecord {
   readonly revision: number;
   /** Ordered project selection for the same draft generation. */
   readonly projectRefs: readonly ChatProjectRef[];
+  /** Private identity of this exact edit generation; absent on legacy records. */
+  readonly editId?: string;
 }
 
 export type ChatDraftAvailability = 'present' | 'missing' | 'unreadable';
@@ -52,6 +54,12 @@ function projectRefs(value: unknown): readonly ChatProjectRef[] {
   });
 }
 
+function newEditId(): string {
+  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
 function parse(value: string | null): ChatDraftRecord | undefined {
   if (value === null) return undefined;
   try {
@@ -64,7 +72,11 @@ function parse(value: string | null): ChatDraftRecord | undefined {
     return {
       text: record.text,
       revision: Math.max(0, record.revision),
-      projectRefs: projectRefs(record.projectRefs)
+      projectRefs: projectRefs(record.projectRefs),
+      ...(typeof (record as { editId?: unknown }).editId === 'string' &&
+      (record as { editId: string }).editId !== ''
+        ? { editId: (record as { editId: string }).editId }
+        : {})
     };
   } catch {
     return undefined;
@@ -168,6 +180,19 @@ export function persistChatDraft(chatId: string): boolean {
   return true;
 }
 
+/**
+ * Legacy drafts may have no private identity. Sending such a draft assigns one
+ * and persists it before the pending input copies the same identity.
+ */
+export function ensureChatDraftEditId(chatId: string): string | undefined {
+  const current = loadChatDraft(chatId);
+  if (current.editId !== undefined) return current.editId;
+  const next: ChatDraftRecord = { ...current, editId: newEditId() };
+  if (!write(chatId, next)) return undefined;
+  memory.set(chatId, next);
+  return next.editId;
+}
+
 export function isChatDraftPersisted(chatId: string): boolean {
   return persisted.get(chatId) === true;
 }
@@ -208,7 +233,8 @@ export function updateChatDraft(
     // input exists, a live edit must still be newer than that submitted
     // generation, even if the text happens to match it again.
     revision: Math.max(previous.revision, minimumRevision) + 1,
-    projectRefs: projectRefsValue ?? previous.projectRefs
+    projectRefs: projectRefsValue ?? previous.projectRefs,
+    editId: newEditId()
   });
 }
 
@@ -216,7 +242,8 @@ export function clearChatDraft(chatId: string): boolean {
   const record: ChatDraftRecord = {
     text: '',
     revision: loadChatDraft(chatId).revision + 1,
-    projectRefs: []
+    projectRefs: [],
+    editId: newEditId()
   };
   if (!write(chatId, record)) return false;
   memory.set(chatId, record);
@@ -238,7 +265,8 @@ export function restoreChatDraft(
   const record: ChatDraftRecord = {
     text,
     revision: loadChatDraft(chatId).revision + 1,
-    projectRefs: refs
+    projectRefs: refs,
+    editId: newEditId()
   };
   if (!write(chatId, record)) return undefined;
   memory.set(chatId, record);

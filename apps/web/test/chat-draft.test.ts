@@ -35,13 +35,28 @@ describe('browser-local chat draft storage', () => {
     expect(first.loadChatDraft('draft-chat')).toEqual({ text: '', revision: 0, projectRefs: [] });
     first.updateChatDraft('draft-chat', 'A');
     first.updateChatDraft('draft-chat', '');
-    expect(first.loadChatDraft('draft-chat')).toEqual({ text: '', revision: 2, projectRefs: [] });
+    expect(first.loadChatDraft('draft-chat')).toEqual({
+      text: '',
+      revision: 2,
+      projectRefs: [],
+      editId: expect.any(String)
+    });
 
     vi.resetModules();
     const refreshed = await import('../src/features/chat/draft.js');
-    expect(refreshed.loadChatDraft('draft-chat')).toEqual({ text: '', revision: 2, projectRefs: [] });
+    expect(refreshed.loadChatDraft('draft-chat')).toEqual({
+      text: '',
+      revision: 2,
+      projectRefs: [],
+      editId: expect.any(String)
+    });
     refreshed.updateChatDraft('draft-chat', 'A');
-    expect(refreshed.loadChatDraft('draft-chat')).toEqual({ text: 'A', revision: 3, projectRefs: [] });
+    expect(refreshed.loadChatDraft('draft-chat')).toEqual({
+      text: 'A',
+      revision: 3,
+      projectRefs: [],
+      editId: expect.any(String)
+    });
     expect(refreshed.draftIsSubmittedSnapshot('A', 'A', 3, 1)).toBe(false);
   });
 
@@ -53,7 +68,8 @@ describe('browser-local chat draft storage', () => {
     expect(mod.loadChatDraft('refs-chat')).toEqual({
       text: 'with refs',
       revision: 1,
-      projectRefs: refs
+      projectRefs: refs,
+      editId: expect.any(String)
     });
     const kept = mod.updateChatDraft('refs-chat', 'text edited only');
     expect(kept.projectRefs).toEqual(refs);
@@ -67,7 +83,8 @@ describe('browser-local chat draft storage', () => {
     expect(refreshed.loadChatDraft('refs-chat')).toEqual({
       text: 'text edited only',
       revision: 3,
-      projectRefs: []
+      projectRefs: [],
+      editId: expect.any(String)
     });
   });
 
@@ -105,7 +122,8 @@ describe('browser-local chat draft storage', () => {
     expect(refreshed.loadChatDraft('recover-chat')).toEqual({
       text: 'visible text',
       revision: 1,
-      projectRefs: refs
+      projectRefs: refs,
+      editId: expect.any(String)
     });
   });
 
