@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import path from 'node:path';
 
 import type {
@@ -54,8 +55,13 @@ import {
   selectionOf
 } from './projectRefs.js';
 import {
+  parseDirectoryCommand,
+  resolveDirectoryCommandPath
+} from './directoryCommand.js';
+import {
   ChatStore,
   type ChatAttachmentRow,
+  type ChatDirectoryCommandRow,
   type ChatInputAttachmentRow,
   type ChatInputRow,
   type ChatRow,
@@ -65,6 +71,23 @@ import {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const TERMINAL: ReadonlySet<string> = new Set(['succeeded', 'failed', 'interrupted']);
+const DEFINITIVE_MOVE_FAILURES: ReadonlySet<string> = new Set([
+  'invalid_request',
+  'runtime_not_found',
+  'runtime_closed',
+  'session_not_found',
+  'session_busy',
+  'session_not_ready',
+  'session_move_pending_conflict',
+  'session_move_reservation_conflict',
+  'session_move_precheck_failed',
+  'session_move_identity_mismatch',
+  'session_move_location_mismatch',
+  'session_move_rejected',
+  'session_runtime_mismatch',
+  'session_identity_mismatch',
+  'process_not_available'
+]);
 
 type StartFailureFact =
   | { readonly kind: 'busy'; readonly attempt: number; readonly reasonCode?: string }
@@ -353,6 +376,9 @@ export class ChatServiceImpl implements ChatService {
     if (input.kind !== 'message' && input.kind !== 'directory_command') {
       throw new ChatModuleError('invalid_request', "'kind' is not supported.", 'invalid_request');
     }
+    if (typeof input.text !== 'string') {
+      throw new ChatModuleError('invalid_request', "'text' must be a string.", 'invalid_request');
+    }
     const selections = normalizeProjectRefs(input.projectRefs);
     const attachmentIds = normalizeAttachmentIds(input.attachmentIds);
     if (
@@ -365,8 +391,17 @@ export class ChatServiceImpl implements ChatService {
         'project_ref_invalid'
       );
     }
-    if (typeof input.text !== 'string') {
-      throw new ChatModuleError('invalid_request', "'text' must be a string.", 'invalid_request');
+    if (input.kind === 'directory_command') {
+      const parsed = parseDirectoryCommand(input.text);
+      if (!parsed.ok) {
+        throw new ChatModuleError(
+          'invalid_request',
+          parsed.reasonCode === 'directory_command_missing_path'
+            ? 'A directory command requires one path.'
+            : 'The directory command is malformed.',
+          parsed.reasonCode
+        );
+      }
     }
     const hasRefs = selections.length > 0;
     const hasAttachments = attachmentIds.length > 0;
@@ -514,9 +549,6 @@ export class ChatServiceImpl implements ChatService {
     } finally {
       this.#preparingInputs.delete(input.inputId);
     }
-    if (input.kind === 'directory_command') {
-      this.#store.setInputStatus(chatId, row.inputId, 'rejected', 'feature_unavailable');
-    }
     await this.#appendRecord(chatId, 'input.submitted', {
       inputId: row.inputId,
       kind: row.kind,
@@ -526,37 +558,6 @@ export class ChatServiceImpl implements ChatService {
         ? {}
         : { attachmentIds: row.attachments.map((attachment) => attachment.attachmentId) })
     });
-    if (input.kind === 'directory_command') {
-      if (this.#closed) {
-        return {
-          inputId: row.inputId,
-          chatId,
-          status: 'rejected',
-          reasonCode: 'feature_unavailable',
-          input: toInputView({ ...row, status: 'rejected', reasonCode: 'feature_unavailable' })
-        };
-      }
-      await this.#appendRecord(chatId, 'input.rejected', {
-        inputId: row.inputId,
-        reasonCode: 'feature_unavailable'
-      });
-      if (this.#closed) {
-        return {
-          inputId: row.inputId,
-          chatId,
-          status: 'rejected',
-          reasonCode: 'feature_unavailable',
-          input: toInputView({ ...row, status: 'rejected', reasonCode: 'feature_unavailable' })
-        };
-      }
-      return {
-        inputId: row.inputId,
-        chatId,
-        status: 'rejected',
-        reasonCode: 'feature_unavailable',
-        input: toInputView(this.#store.getInput(row.inputId)!)
-      };
-    }
     this.#kick(chatId);
     return { inputId: row.inputId, chatId, status: 'accepted', input: toInputView(row) };
   }
@@ -771,6 +772,31 @@ export class ChatServiceImpl implements ChatService {
     if (existing.revision !== request.expectedRevision) {
       throw new ChatModuleError('revision_conflict', 'Input revision changed.', 'revision_conflict');
     }
+    if (existing.kind === 'directory_command') {
+      if (
+        (request.projectRefs !== undefined && request.projectRefs.length > 0) ||
+        (request.attachmentIds !== undefined && request.attachmentIds.length > 0)
+      ) {
+        throw new ChatModuleError(
+          'invalid_request',
+          'Directory commands cannot carry attachments or project files.',
+          'project_ref_invalid'
+        );
+      }
+      if (typeof request.text !== 'string') {
+        throw new ChatModuleError('invalid_request', "'text' must be a string.", 'invalid_request');
+      }
+      const parsed = parseDirectoryCommand(request.text);
+      if (!parsed.ok) {
+        throw new ChatModuleError(
+          'invalid_request',
+          parsed.reasonCode === 'directory_command_missing_path'
+            ? 'A directory command requires one path.'
+            : 'The directory command is malformed.',
+          parsed.reasonCode
+        );
+      }
+    }
     const selections =
       request.projectRefs === undefined ? undefined : normalizeProjectRefs(request.projectRefs);
     let refs: Awaited<ReturnType<typeof resolveProjectRefs>> | undefined;
@@ -867,6 +893,9 @@ export class ChatServiceImpl implements ChatService {
       attachments
     );
     if (!row) throw new ChatModuleError('input_not_editable', 'Only a pending input can be edited.', 'input_not_editable');
+    if (row.kind === 'directory_command') {
+      this.#store.setQueuePaused(chatId, true);
+    }
     await this.#appendRecord(chatId, 'input.edited', {
       inputId,
       revision: row.revision,
@@ -895,6 +924,9 @@ export class ChatServiceImpl implements ChatService {
     }
     const row = this.#store.withdrawInput(chatId, inputId, request.expectedRevision);
     if (!row) throw new ChatModuleError('input_not_editable', 'Only a pending input can be withdrawn.', 'input_not_editable');
+    if (row.kind === 'directory_command') {
+      this.#store.setQueuePaused(chatId, true);
+    }
     await this.#appendRecord(chatId, 'input.withdrawn', { inputId, revision: row.revision });
     this.#kick(chatId);
     return toInputView(row);
@@ -916,11 +948,14 @@ export class ChatServiceImpl implements ChatService {
       throw new ChatModuleError('input_conflict', 'Only a definitively failed input can be retried.', 'input_not_retryable');
     }
     if (original.kind === 'directory_command') {
-      throw new ChatModuleError(
-        'feature_unavailable',
-        'Directory commands are not available before W11.',
-        'feature_unavailable'
-      );
+      const parsed = parseDirectoryCommand(original.text);
+      if (!parsed.ok) {
+        throw new ChatModuleError(
+          'input_conflict',
+          'The original directory command is no longer valid.',
+          'directory_command_invalid'
+        );
+      }
     }
     assertUuid(request.inputId, 'inputId');
     if (this.#store.getInput(request.inputId)) {
@@ -1035,9 +1070,11 @@ export class ChatServiceImpl implements ChatService {
       if (chat.currentInputId !== control.targetInputId) {
         const target = this.#store.getInputInChat(control.chatId, control.targetInputId);
         if (
-          target?.status === 'rejected' &&
-          target.operationId === undefined &&
-          target.executionId === undefined
+          target !== undefined &&
+          target.executionId === undefined &&
+          (target.kind === 'directory_command'
+            ? ['succeeded', 'rejected', 'failed', 'interrupted'].includes(target.status)
+            : target.status === 'rejected' && target.operationId === undefined)
         ) {
           const receipt: ChatStopReceipt = {
             operationId: control.operationId,
@@ -1161,6 +1198,12 @@ export class ChatServiceImpl implements ChatService {
   async reconcile(chatId: string): Promise<ChatSummary> {
     this.#assertOpen();
     const chat = this.#chat(chatId);
+    if (chat.currentInputId !== undefined) {
+      const currentInput = this.#store.getInput(chat.currentInputId);
+      if (currentInput?.kind === 'directory_command' && currentInput.status === 'unknown') {
+        this.#store.markRecoveryAttempted(currentInput.inputId, false);
+      }
+    }
     let failure: unknown;
     const wait = (async () => {
       if (chat.currentExecutionId !== undefined) {
@@ -1284,6 +1327,25 @@ export class ChatServiceImpl implements ChatService {
         return;
       }
       if (chat.currentInputId !== undefined) {
+        const currentInput = this.#store.getInput(chat.currentInputId);
+        if (currentInput?.kind === 'directory_command') {
+          if (
+            currentInput.status === 'preparing' ||
+            (currentInput.status === 'unknown' && !currentInput.recoveryAttempted)
+          ) {
+            const outcome = await this.#reconcileDirectoryCommand(chat, currentInput);
+            if (this.#closed) return;
+            if (outcome === 'continue') {
+              const latest = this.#store.getChat(chatId);
+              if (latest !== undefined) await this.#dispatch(latest);
+            }
+          }
+          for (const control of this.#store.acceptedStopControls(chatId)) {
+            await this.#ensureStopControl(control);
+            if (this.#closed) return;
+          }
+          return;
+        }
         await this.#recoverStart(chat);
         if (this.#closed) return;
         for (const control of this.#store.acceptedStopControls(chatId)) {
@@ -1540,6 +1602,331 @@ export class ChatServiceImpl implements ChatService {
     }
   }
 
+  async #executeDirectoryCommand(
+    chat: ChatRow,
+    input: ChatInputRow,
+    operationId: string
+  ): Promise<'continue' | 'done'> {
+    const parsed = parseDirectoryCommand(input.text);
+    if (!parsed.ok) {
+      return this.#failDirectoryCommand(
+        chat.chatId,
+        input.inputId,
+        operationId,
+        'rejected',
+        parsed.reasonCode
+      );
+    }
+    const fromDirectory = chat.directory ?? this.#defaultWorkspaceDirectory;
+    const targetPath = resolveDirectoryCommandPath(parsed.path, fromDirectory, homedir());
+    const targetDirectory = canonicalProjectRoot(targetPath);
+    if (targetDirectory === undefined) {
+      return this.#failDirectoryCommand(
+        chat.chatId,
+        input.inputId,
+        operationId,
+        'rejected',
+        'directory_command_unavailable'
+      );
+    }
+    if (
+      authorizedProjectDirectory(targetDirectory, this.#projectRootsNow()) === undefined
+    ) {
+      return this.#failDirectoryCommand(
+        chat.chatId,
+        input.inputId,
+        operationId,
+        'rejected',
+        'directory_not_authorized'
+      );
+    }
+    const currentChat = this.#store.getChat(chat.chatId);
+    if (currentChat === undefined || currentChat.status !== 'active') {
+      return this.#failDirectoryCommand(
+        chat.chatId,
+        input.inputId,
+        operationId,
+        'rejected',
+        'chat_archived'
+      );
+    }
+    if (
+      currentChat.nativeSessionRef === undefined &&
+      this.#store.hasExecutionHistory(currentChat.chatId)
+    ) {
+      return this.#failDirectoryCommand(
+        chat.chatId,
+        input.inputId,
+        operationId,
+        'rejected',
+        'directory_session_missing'
+      );
+    }
+    if (currentChat.nativeSessionRef === undefined) {
+      const completed = this.#store.completeNoSessionDirectoryCommand({
+        chatId: currentChat.chatId,
+        inputId: input.inputId,
+        operationId,
+        requestedPath: parsed.path,
+        fromDirectory,
+        targetDirectory
+      });
+      if (!completed || this.#closed) return 'done';
+      await this.#appendRecord(currentChat.chatId, 'directory.changed', {
+        inputId: input.inputId,
+        operationId,
+        fromDirectory,
+        toDirectory: targetDirectory,
+        session: 'none'
+      });
+      if (this.#closed) return 'done';
+      await this.#appendRecord(currentChat.chatId, 'input.succeeded', {
+        inputId: input.inputId,
+        operationId,
+        fromDirectory,
+        toDirectory: targetDirectory
+      });
+      return this.#directoryCanContinue(currentChat.chatId);
+    }
+
+    const nativeSessionRef = currentChat.nativeSessionRef;
+    const begun = this.#store.beginDirectoryCommand({
+      inputId: input.inputId,
+      chatId: currentChat.chatId,
+      operationId,
+      requestedPath: parsed.path,
+      fromDirectory,
+      targetDirectory,
+      nativeSessionRef
+    });
+    if (begun === undefined || begun.status !== 'moving' || this.#closed) return 'done';
+
+    let moved: import('@workbench/runtime').NativeSessionRef;
+    try {
+      moved = await this.#runtime.moveSession(nativeSessionRef, targetDirectory);
+    } catch (error) {
+      if (this.#closed) return 'done';
+      const reasonCode = errorReason(error, 'session_move_unknown');
+      const status = DEFINITIVE_MOVE_FAILURES.has(reasonCode) ? 'rejected' : 'unknown';
+      return this.#failDirectoryCommand(
+        currentChat.chatId,
+        input.inputId,
+        operationId,
+        status,
+        reasonCode
+      );
+    }
+    if (this.#closed) return 'done';
+    if (
+      moved.runtimeId !== nativeSessionRef.runtimeId ||
+      moved.sessionId !== nativeSessionRef.sessionId
+    ) {
+      return this.#failDirectoryCommand(
+        currentChat.chatId,
+        input.inputId,
+        operationId,
+        'unknown',
+        'session_move_identity_mismatch'
+      );
+    }
+    let readback: import('@workbench/runtime').RuntimeNativeSession;
+    try {
+      readback = await this.#runtime.getSession(nativeSessionRef);
+    } catch {
+      if (this.#closed) return 'done';
+      return this.#failDirectoryCommand(
+        currentChat.chatId,
+        input.inputId,
+        operationId,
+        'unknown',
+        'session_move_unverified'
+      );
+    }
+    if (
+      readback.runtimeId !== nativeSessionRef.runtimeId ||
+      readback.nativeSessionId !== nativeSessionRef.sessionId ||
+      readback.directory !== targetDirectory
+    ) {
+      return this.#failDirectoryCommand(
+        currentChat.chatId,
+        input.inputId,
+        operationId,
+        'unknown',
+        'session_move_unverified'
+      );
+    }
+    const completed = this.#store.completeDirectoryCommand(
+      currentChat.chatId,
+      input.inputId,
+      operationId,
+      targetDirectory
+    );
+    if (!completed || this.#closed) return 'done';
+    await this.#appendRecord(currentChat.chatId, 'directory.changed', {
+      inputId: input.inputId,
+      operationId,
+      fromDirectory,
+      toDirectory: targetDirectory,
+      runtimeId: nativeSessionRef.runtimeId,
+      nativeSessionId: nativeSessionRef.sessionId
+    });
+    if (this.#closed) return 'done';
+    await this.#appendRecord(currentChat.chatId, 'input.succeeded', {
+      inputId: input.inputId,
+      operationId,
+      fromDirectory,
+      toDirectory: targetDirectory
+    });
+    return this.#directoryCanContinue(currentChat.chatId);
+  }
+
+  #directoryCanContinue(chatId: string): 'continue' | 'done' {
+    if (this.#closed) return 'done';
+    const latest = this.#store.getChat(chatId);
+    return latest !== undefined &&
+      latest.status === 'active' &&
+      !latest.queuePaused &&
+      latest.currentInputId === undefined &&
+      latest.currentExecutionId === undefined
+      ? 'continue'
+      : 'done';
+  }
+
+  async #failDirectoryCommand(
+    chatId: string,
+    inputId: string,
+    operationId: string,
+    status: 'rejected' | 'unknown',
+    reasonCode: string
+  ): Promise<'done'> {
+    const applied = this.#store.failDirectoryCommand(
+      chatId,
+      inputId,
+      operationId,
+      status,
+      reasonCode
+    );
+    if (applied && !this.#closed) {
+      await this.#appendRecord(chatId, status === 'unknown' ? 'input.unknown' : 'input.rejected', {
+        inputId,
+        operationId,
+        reasonCode
+      });
+    }
+    return 'done';
+  }
+
+  async #reconcileDirectoryCommand(
+    chat: ChatRow,
+    input: ChatInputRow
+  ): Promise<'continue' | 'done'> {
+    const row = this.#store.getDirectoryCommand(input.inputId);
+    if (row === undefined) {
+      if (input.status === 'preparing' && input.operationId !== undefined) {
+        return this.#executeDirectoryCommand(chat, input, input.operationId);
+      }
+      const operationId = input.operationId ?? this.#idFactory();
+      return this.#failDirectoryCommand(
+        chat.chatId,
+        input.inputId,
+        operationId,
+        'rejected',
+        'directory_state_unavailable'
+      );
+    }
+    if (row.status === 'succeeded') {
+      const completed = this.#store.completeDirectoryCommand(
+        row.chatId,
+        row.inputId,
+        row.operationId ?? input.operationId ?? this.#idFactory(),
+        row.targetDirectory
+      );
+      return completed ? this.#directoryCanContinue(row.chatId) : 'done';
+    }
+    if (row.status === 'rejected') {
+      return this.#failDirectoryCommand(
+        row.chatId,
+        row.inputId,
+        row.operationId ?? input.operationId ?? this.#idFactory(),
+        'rejected',
+        row.reasonCode ?? 'directory_command_failed'
+      );
+    }
+    if (row.runtimeId === undefined || row.nativeSessionId === undefined) {
+      const completed = this.#store.completeNoSessionDirectoryCommand({
+        chatId: row.chatId,
+        inputId: row.inputId,
+        operationId: row.operationId ?? input.operationId ?? this.#idFactory(),
+        requestedPath: row.requestedPath,
+        fromDirectory: row.fromDirectory,
+        targetDirectory: row.targetDirectory
+      });
+      return completed ? this.#directoryCanContinue(row.chatId) : 'done';
+    }
+    const reference = { runtimeId: row.runtimeId, sessionId: row.nativeSessionId };
+    try {
+      const readback = await this.#runtime.getSession(reference);
+      if (this.#closed) return 'done';
+      if (
+        readback.runtimeId === reference.runtimeId &&
+        readback.nativeSessionId === reference.sessionId &&
+        readback.directory === row.targetDirectory
+      ) {
+        // A crash/close or lost ACK left the move in flight. Confirm the
+        // target, but keep the queue paused until an explicit resume.
+        this.#store.setQueuePaused(row.chatId, true);
+        const completed = this.#store.completeDirectoryCommand(
+          row.chatId,
+          row.inputId,
+          row.operationId ?? input.operationId ?? this.#idFactory(),
+          row.targetDirectory
+        );
+        if (completed && !this.#closed) {
+          await this.#appendRecord(row.chatId, 'directory.reconciled', {
+            inputId: row.inputId,
+            fromDirectory: row.fromDirectory,
+            toDirectory: row.targetDirectory,
+            runtimeId: row.runtimeId,
+            nativeSessionId: row.nativeSessionId
+          });
+        }
+        return this.#directoryCanContinue(row.chatId);
+      }
+    } catch (error) {
+      if (this.#closed) return 'done';
+      const reasonCode = errorReason(error, 'session_move_unconfirmed');
+      if (DEFINITIVE_MOVE_FAILURES.has(reasonCode)) {
+        return this.#failDirectoryCommand(
+          row.chatId,
+          row.inputId,
+          row.operationId ?? input.operationId ?? this.#idFactory(),
+          'rejected',
+          reasonCode
+        );
+      }
+    }
+    if (!this.#closed) {
+      if (input.status === 'preparing') {
+        const applied = this.#store.failDirectoryCommand(
+          row.chatId,
+          row.inputId,
+          row.operationId ?? input.operationId ?? this.#idFactory(),
+          'unknown',
+          'session_move_unconfirmed'
+        );
+        if (applied) {
+          await this.#appendRecord(row.chatId, 'input.unknown', {
+            inputId: row.inputId,
+            operationId: row.operationId ?? input.operationId,
+            reasonCode: 'session_move_unconfirmed'
+          });
+        }
+      }
+      this.#store.markRecoveryAttempted(row.inputId, true);
+    }
+    return 'done';
+  }
+
   async #dispatch(chat: ChatRow): Promise<void> {
     if (this.#closed || chat.status === 'archived' || chat.queuePaused) return;
     if (chat.currentInputId !== undefined || chat.currentExecutionId !== undefined) return;
@@ -1547,12 +1934,13 @@ export class ChatServiceImpl implements ChatService {
     const input = this.#store.claimHead(chat.chatId, operationId);
     if (!input) return;
     if (input.kind === 'directory_command') {
-      this.#store.markPreDispatchFailure(chat.chatId, input.inputId, 'feature_unavailable');
-      await this.#appendRecord(chat.chatId, 'input.rejected', {
-        inputId: input.inputId,
-        operationId,
-        reasonCode: 'feature_unavailable'
-      });
+      const outcome = await this.#executeDirectoryCommand(chat, input, operationId);
+      if (outcome === 'continue' && !this.#closed) {
+        const next = this.#store.getChat(chat.chatId);
+        if (next !== undefined) {
+          await this.#dispatch(next);
+        }
+      }
       return;
     }
 

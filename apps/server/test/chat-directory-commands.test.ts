@@ -1,0 +1,862 @@
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Readable } from 'node:stream';
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import type { CatalogService } from '@workbench/catalog';
+import {
+  ChatModuleError,
+  chatMigrations,
+  createChatModule,
+  type ChatDatabase,
+  type ChatInputView,
+  type ChatRuntimePort,
+  type ChatService
+} from '@workbench/chat';
+import {
+  RuntimeModuleError,
+  WORKBENCH_CONTRACT_VERSION,
+  type ExecutionEventPage,
+  type ExecutionSnapshot,
+  type ExecutionStartReceipt,
+  type NativeSessionRef,
+  type RuntimeExecutionRequest,
+  type RuntimeNativeSession,
+  type StopReceipt,
+  type Uuid
+} from '@workbench/runtime';
+
+import { createWorkbenchApp } from '../src/app.js';
+import { openDatabase, type DatabaseHandle } from '../src/storage/database.js';
+
+const ROLE_ID = '11111111-1111-4111-8111-111111111111';
+const RUNTIME_ID = '22222222-2222-4222-8222-222222222222';
+const SCOPE_ID = '33333333-3333-4333-8333-333333333333';
+const MODEL = { providerId: 'fixture', modelId: 'fixture' };
+const TEMP: string[] = [];
+const CLOSERS: Array<() => Promise<void> | void> = [];
+
+const catalog = {
+  async getRole(reference: { roleId: string }) {
+    return {
+      roleId: reference.roleId,
+      name: 'Directory Reader',
+      description: '',
+      instructions: 'read content',
+      revision: 1,
+      createdAt: '2026-11-22T00:00:00.000Z',
+      updatedAt: '2026-11-22T00:00:00.000Z',
+      archived: false,
+      resources: [],
+      missing: [],
+      runnable: true
+    };
+  },
+  async resolveExecution(request: { roleRef: { roleId: string; revision: number } }) {
+    return {
+      role: request.roleRef,
+      runtimeId: RUNTIME_ID,
+      scopeId: SCOPE_ID,
+      settings: {
+        roleRevision: request.roleRef.revision,
+        scopeId: SCOPE_ID,
+        model: MODEL,
+        instructions: ['read content'],
+        skills: [],
+        mcp: []
+      },
+      configHash: 'directory-fixture',
+      fieldSources: {},
+      runnable: true,
+      missing: []
+    };
+  }
+} as unknown as CatalogService;
+
+class DirectoryRuntime implements ChatRuntimePort {
+  readonly starts: RuntimeExecutionRequest[] = [];
+  readonly moveCalls: Array<{ reference: NativeSessionRef; directory: string }> = [];
+  readonly getSessionCalls: NativeSessionRef[] = [];
+  readonly sessions = new Map<string, string>();
+  moveBehavior: 'success' | 'reject' | 'busy' | 'unknown-lost' | 'unknown-no-apply' =
+    'success';
+  moveEntered: Promise<void> | undefined;
+  moveGate: Promise<void> | undefined;
+  startEntered: Promise<void> | undefined;
+  startGate: Promise<void> | undefined;
+  #releaseMove: (() => void) | undefined;
+  #releaseStart: (() => void) | undefined;
+  #enterMove: (() => void) | undefined;
+  #enterStart: (() => void) | undefined;
+  #sessionSeq = 0;
+  #executionSeq = 0;
+
+  holdNextMove(): void {
+    this.moveGate = new Promise((resolve) => {
+      this.#releaseMove = resolve;
+    });
+    this.moveEntered = new Promise((resolve) => {
+      this.#enterMove = resolve;
+    });
+  }
+
+  releaseMove(): void {
+    this.#releaseMove?.();
+    this.#releaseMove = undefined;
+  }
+
+  holdNextStart(): void {
+    this.startGate = new Promise((resolve) => {
+      this.#releaseStart = resolve;
+    });
+    this.startEntered = new Promise((resolve) => {
+      this.#enterStart = resolve;
+    });
+  }
+
+  releaseStart(): void {
+    this.#releaseStart?.();
+    this.#releaseStart = undefined;
+  }
+
+  async start(request: RuntimeExecutionRequest): Promise<ExecutionStartReceipt> {
+    this.starts.push(request);
+    this.#enterStart?.();
+    this.#enterStart = undefined;
+    if (this.startGate !== undefined) {
+      await this.startGate;
+      this.startGate = undefined;
+    }
+    this.#executionSeq += 1;
+    const executionId = `00000000-0000-4000-8000-${String(this.#executionSeq).padStart(12, '0')}`;
+    const ref =
+      request.nativeSessionRef ??
+      {
+        runtimeId: RUNTIME_ID,
+        sessionId: `ses_directory_${String(++this.#sessionSeq)}`
+      };
+    if (!this.sessions.has(ref.sessionId)) {
+      this.sessions.set(ref.sessionId, request.workspaceDirectory);
+    }
+    return {
+      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      operationId: request.operationId,
+      status: 'accepted',
+      executionId,
+      nativeSessionRef: ref
+    };
+  }
+
+  async getOperation(operationId: Uuid): Promise<ExecutionStartReceipt> {
+    throw new RuntimeModuleError(
+      'runtime_not_found',
+      `No operation ${operationId}.`,
+      'operation_not_found'
+    );
+  }
+
+  async observe(executionId: Uuid): Promise<ExecutionSnapshot> {
+    return {
+      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      executionId,
+      runtimeId: RUNTIME_ID,
+      state: 'succeeded',
+      requestedModel: MODEL,
+      lastEventSequence: 0
+    };
+  }
+
+  async events(
+    _executionId: Uuid,
+    afterSequence: number
+  ): Promise<ExecutionEventPage> {
+    return { events: [], nextSequence: afterSequence, hasMore: false };
+  }
+
+  async interrupt(_executionId: Uuid, operationId: Uuid): Promise<StopReceipt> {
+    return { operationId, status: 'accepted' };
+  }
+
+  async reconcile(executionId: Uuid): Promise<ExecutionSnapshot> {
+    return await this.observe(executionId);
+  }
+
+  async moveSession(reference: NativeSessionRef, directory: string): Promise<NativeSessionRef> {
+    this.moveCalls.push({ reference, directory });
+    this.#enterMove?.();
+    this.#enterMove = undefined;
+    if (this.moveGate !== undefined) {
+      await this.moveGate;
+      this.moveGate = undefined;
+    }
+    if (this.moveBehavior === 'reject') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Move rejected.',
+        'session_move_rejected'
+      );
+    }
+    if (this.moveBehavior === 'busy') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Move busy.',
+        'session_busy'
+      );
+    }
+    if (this.moveBehavior === 'unknown-lost') {
+      this.sessions.set(reference.sessionId, directory);
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Move response lost.',
+        'session_move_unconfirmed'
+      );
+    }
+    if (this.moveBehavior === 'unknown-no-apply') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Move response lost before mutation.',
+        'session_move_unconfirmed'
+      );
+    }
+    this.sessions.set(reference.sessionId, directory);
+    return reference;
+  }
+
+  async getSession(reference: NativeSessionRef): Promise<RuntimeNativeSession> {
+    this.getSessionCalls.push(reference);
+    const directory = this.sessions.get(reference.sessionId);
+    if (directory === undefined) {
+      throw new RuntimeModuleError(
+        'runtime_not_found',
+        'Session not found.',
+        'session_not_found'
+      );
+    }
+    return {
+      nativeSessionId: reference.sessionId,
+      authSource: 'native_current',
+      runtimeId: RUNTIME_ID,
+      scopeId: SCOPE_ID,
+      snapshotHash: 'directory-fixture',
+      directory,
+      model: MODEL,
+      agentId: 'primary',
+      title: 'directory fixture',
+      createdAt: '2026-11-22T00:00:00.000Z',
+      status: 'ready'
+    };
+  }
+}
+
+interface Fixture {
+  readonly root: string;
+  readonly workspace: string;
+  readonly a: string;
+  readonly b: string;
+  readonly db: DatabaseHandle;
+  readonly runtime: DirectoryRuntime;
+  readonly service: ChatService;
+  readonly chatId: string;
+}
+
+function temporaryDirectory(): string {
+  const directory = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'workbench-directory-')));
+  TEMP.push(directory);
+  return directory;
+}
+
+function makeService(
+  db: DatabaseHandle,
+  runtime: DirectoryRuntime,
+  workspace: string,
+  projectRoots: readonly string[]
+): ChatService {
+  return createChatModule({
+    database: db.db as unknown as ChatDatabase,
+    catalog,
+    runtime,
+    defaultWorkspaceDirectory: workspace,
+    projectRoots,
+    attachmentsDirectory: path.join(path.dirname(workspace), 'attachments'),
+    pollIntervalMs: 10
+  }).service;
+}
+
+async function fixture(): Promise<Fixture> {
+  const root = temporaryDirectory();
+  const workspace = path.join(root, 'workspace');
+  const a = path.join(root, 'a');
+  const b = path.join(root, 'b');
+  for (const directory of [
+    workspace,
+    a,
+    b,
+    path.join(b, 'nested'),
+    path.join(root, 'with space'),
+    path.join(a, '$HOME'),
+    path.join(b, '$HOME'),
+    path.join(root, 'attachments')
+  ]) {
+    mkdirSync(directory, { recursive: true });
+  }
+  writeFileSync(path.join(a, 'note.txt'), 'first project content\n');
+  const db = openDatabase({
+    dataDir: path.join(root, 'db'),
+    migrations: [{ module: 'chat', migrations: chatMigrations }]
+  });
+  const runtime = new DirectoryRuntime();
+  const service = makeService(db, runtime, workspace, [root]);
+  const chat = await service.create({ roleId: ROLE_ID, directory: a });
+  CLOSERS.push(async () => {
+    await service.close();
+    db.close();
+  });
+  return { root, workspace, a, b, db, runtime, service, chatId: chat.chatId };
+}
+
+function inputId(): string {
+  return randomUUID();
+}
+
+async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 4000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await check())) {
+    if (Date.now() > deadline) throw new Error('condition not reached');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+async function waitStatus(
+  service: ChatService,
+  chatId: string,
+  id: string,
+  status: ChatInputView['status']
+): Promise<ChatInputView> {
+  let view: ChatInputView | undefined;
+  await waitFor(async () => {
+    view = await service.readInput(chatId, id);
+    return view.status === status;
+  });
+  return view!;
+}
+
+function directoryCommand(text: string, projectRefs?: unknown, attachmentIds?: unknown) {
+  return {
+    inputId: inputId(),
+    kind: 'directory_command' as const,
+    text,
+    ...(projectRefs === undefined ? {} : { projectRefs: projectRefs as never }),
+    ...(attachmentIds === undefined ? {} : { attachmentIds: attachmentIds as never })
+  };
+}
+
+afterEach(async () => {
+  for (const close of CLOSERS.splice(0).reverse()) await close();
+  for (const directory of TEMP.splice(0)) rmSync(directory, { recursive: true, force: true });
+});
+
+describe('W11 A ordered /cd controls', () => {
+  it('changes the initial directory without any Runtime call when no Session exists', async () => {
+    const run = await fixture();
+    const command = directoryCommand('/cd ../b');
+    const receipt = await run.service.submit(run.chatId, command);
+    expect(receipt.status).toBe('accepted');
+    const settled = await waitStatus(run.service, run.chatId, command.inputId, 'succeeded');
+    expect(settled.reasonCode).toBeUndefined();
+    expect((await run.service.read(run.chatId)).directory).toBe(run.b);
+    expect(run.runtime.starts).toHaveLength(0);
+    expect(run.runtime.moveCalls).toHaveLength(0);
+    expect(run.runtime.getSessionCalls).toHaveLength(0);
+  });
+
+  it('runs message A, /cd B, then message B in one owned Session with only B in the new cwd', async () => {
+    const run = await fixture();
+    const first = { inputId: inputId(), kind: 'message' as const, text: 'first turn' };
+    const command = directoryCommand('/cd ../b');
+    const second = { inputId: inputId(), kind: 'message' as const, text: 'second turn' };
+    await run.service.submit(run.chatId, first);
+    await run.service.submit(run.chatId, command);
+    await run.service.submit(run.chatId, second);
+    await waitStatus(run.service, run.chatId, first.inputId, 'succeeded');
+    await waitStatus(run.service, run.chatId, command.inputId, 'succeeded');
+    await waitStatus(run.service, run.chatId, second.inputId, 'succeeded');
+    expect(run.runtime.starts).toHaveLength(2);
+    expect(run.runtime.starts[0]?.workspaceDirectory).toBe(run.a);
+    expect(run.runtime.starts[1]?.workspaceDirectory).toBe(run.b);
+    expect(run.runtime.starts[0]?.nativeSessionRef).toBeUndefined();
+    expect(run.runtime.starts[1]?.nativeSessionRef).toEqual(
+      expect.objectContaining({ runtimeId: RUNTIME_ID, sessionId: 'ses_directory_1' })
+    );
+    expect(run.runtime.moveCalls).toHaveLength(1);
+    expect(run.runtime.getSessionCalls).toHaveLength(1);
+    expect((await run.service.read(run.chatId)).directory).toBe(run.b);
+  });
+
+  it('composes two relative directory commands at the queue head', async () => {
+    const run = await fixture();
+    const first = { inputId: inputId(), kind: 'message' as const, text: 'first turn' };
+    const firstCommand = directoryCommand('/cd ../b');
+    const secondCommand = directoryCommand('/cd nested');
+    const second = { inputId: inputId(), kind: 'message' as const, text: 'second turn' };
+    await run.service.submit(run.chatId, first);
+    await run.service.submit(run.chatId, firstCommand);
+    await run.service.submit(run.chatId, secondCommand);
+    await run.service.submit(run.chatId, second);
+    await waitStatus(run.service, run.chatId, first.inputId, 'succeeded');
+    await waitStatus(run.service, run.chatId, firstCommand.inputId, 'succeeded');
+    await waitStatus(run.service, run.chatId, secondCommand.inputId, 'succeeded');
+    await waitStatus(run.service, run.chatId, second.inputId, 'succeeded');
+    expect(run.runtime.starts).toHaveLength(2);
+    expect(run.runtime.starts[1]?.workspaceDirectory).toBe(path.join(run.b, 'nested'));
+    expect(run.runtime.moveCalls).toHaveLength(2);
+    expect((await run.service.read(run.chatId)).directory).toBe(path.join(run.b, 'nested'));
+  });
+
+  it('supports quoted paths with spaces, absolute paths, ~ and literal $HOME', async () => {
+    const run = await fixture();
+    const quoted = directoryCommand('/cd "../with space"');
+    await run.service.submit(run.chatId, quoted);
+    await waitStatus(run.service, run.chatId, quoted.inputId, 'succeeded');
+    expect((await run.service.read(run.chatId)).directory).toBe(
+      path.join(run.root, 'with space')
+    );
+
+    const absolute = directoryCommand(`/cd ${run.b}`);
+    await run.service.submit(run.chatId, absolute);
+    await waitStatus(run.service, run.chatId, absolute.inputId, 'succeeded');
+    expect((await run.service.read(run.chatId)).directory).toBe(run.b);
+
+    const literal = directoryCommand("/cd '$HOME'");
+    await run.service.submit(run.chatId, literal);
+    await waitStatus(run.service, run.chatId, literal.inputId, 'succeeded');
+    expect((await run.service.read(run.chatId)).directory).toBe(path.join(run.b, '$HOME'));
+
+    vi.stubEnv('HOME', run.root);
+    try {
+      await run.service.submit(run.chatId, directoryCommand(`/cd ${run.a}`));
+      const home = directoryCommand('/cd ~/b');
+      await run.service.submit(run.chatId, home);
+      await waitStatus(run.service, run.chatId, home.inputId, 'succeeded');
+      expect((await run.service.read(run.chatId)).directory).toBe(run.b);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(run.runtime.starts).toHaveLength(0);
+  });
+
+  it('rejects malformed, bare, attachment or reference commands before any cwd change', async () => {
+    const run = await fixture();
+    const cases: Array<{ text: string; reason: string; extra?: Record<string, unknown> }> = [
+      { text: '/cd', reason: 'directory_command_missing_path' },
+      { text: '/cdx ../b', reason: 'directory_command_invalid' },
+      { text: '/cd ../b trailing', reason: 'directory_command_invalid' },
+      { text: '/cd "unterminated', reason: 'directory_command_invalid' },
+      {
+        text: '/cd ../b',
+        reason: 'project_ref_invalid',
+        extra: { projectRefs: [{ relativePath: 'note.txt' }] }
+      },
+      {
+        text: '/cd ../b',
+        reason: 'project_ref_invalid',
+        extra: { attachmentIds: [randomUUID()] }
+      }
+    ];
+    for (const entry of cases) {
+      await expect(
+        run.service.submit(run.chatId, {
+          inputId: inputId(),
+          kind: 'directory_command',
+          text: entry.text,
+          ...(entry.extra ?? {})
+        } as never)
+      ).rejects.toMatchObject({ reasonCode: entry.reason });
+    }
+    expect((await run.service.read(run.chatId)).directory).toBe(run.a);
+    expect(await run.service.inputs(run.chatId)).toHaveLength(0);
+    expect(run.runtime.starts).toHaveLength(0);
+  });
+
+  it('keeps ordinary messages containing /cd as model messages', async () => {
+    const run = await fixture();
+    const message = { inputId: inputId(), kind: 'message' as const, text: '/cd ../b' };
+    await run.service.submit(run.chatId, message);
+    await waitStatus(run.service, run.chatId, message.inputId, 'succeeded');
+    expect((await run.service.read(run.chatId)).directory).toBe(run.a);
+    expect(run.runtime.starts).toHaveLength(1);
+    expect(run.runtime.starts[0]?.input.text).toBe('/cd ../b');
+    expect(run.runtime.moveCalls).toHaveLength(0);
+  });
+
+  it('rejects an unauthorized target, pauses later inputs and keeps the old cwd', async () => {
+    const run = await fixture();
+    const command = directoryCommand('/cd /tmp');
+    const next = { inputId: inputId(), kind: 'message' as const, text: 'after unauthorized' };
+    await run.service.submit(run.chatId, command);
+    await run.service.submit(run.chatId, next);
+    await waitStatus(run.service, run.chatId, command.inputId, 'rejected');
+    expect((await run.service.readInput(run.chatId, command.inputId)).reasonCode).toBe(
+      'directory_not_authorized'
+    );
+    const chat = await run.service.read(run.chatId);
+    expect(chat.directory).toBe(run.a);
+    expect(chat.queuePaused).toBe(true);
+    expect((await run.service.readInput(run.chatId, next.inputId)).status).toBe('pending');
+    expect(run.runtime.starts).toHaveLength(0);
+    await run.service.resumeQueue(run.chatId);
+    await waitStatus(run.service, run.chatId, next.inputId, 'succeeded');
+    expect(run.runtime.starts).toHaveLength(1);
+    expect(run.runtime.starts[0]?.workspaceDirectory).toBe(run.a);
+  });
+
+  it('treats a busy Session move as definitive and keeps the old cwd', async () => {
+    const run = await fixture();
+    const first = { inputId: inputId(), kind: 'message' as const, text: 'create session' };
+    await run.service.submit(run.chatId, first);
+    await waitStatus(run.service, run.chatId, first.inputId, 'succeeded');
+    run.runtime.moveBehavior = 'busy';
+    const command = directoryCommand('/cd ../b');
+    const next = { inputId: inputId(), kind: 'message' as const, text: 'must wait for busy' };
+    await run.service.submit(run.chatId, command);
+    await run.service.submit(run.chatId, next);
+    await waitStatus(run.service, run.chatId, command.inputId, 'rejected');
+    expect((await run.service.readInput(run.chatId, command.inputId)).reasonCode).toBe(
+      'session_busy'
+    );
+    expect((await run.service.read(run.chatId)).directory).toBe(run.a);
+    expect((await run.service.read(run.chatId)).queuePaused).toBe(true);
+    expect((await run.service.readInput(run.chatId, next.inputId)).status).toBe('pending');
+    expect(run.runtime.starts).toHaveLength(1);
+    expect(run.runtime.moveCalls).toHaveLength(1);
+  });
+
+  it('keeps the old cwd and blocks following input after a definitive move rejection', async () => {
+    const run = await fixture();
+    const first = { inputId: inputId(), kind: 'message' as const, text: 'create session' };
+    await run.service.submit(run.chatId, first);
+    await waitStatus(run.service, run.chatId, first.inputId, 'succeeded');
+    run.runtime.moveBehavior = 'reject';
+    const command = directoryCommand('/cd ../b');
+    const next = { inputId: inputId(), kind: 'message' as const, text: 'must wait' };
+    await run.service.submit(run.chatId, command);
+    await run.service.submit(run.chatId, next);
+    await waitStatus(run.service, run.chatId, command.inputId, 'rejected');
+    expect((await run.service.readInput(run.chatId, command.inputId)).reasonCode).toBe(
+      'session_move_rejected'
+    );
+    const chat = await run.service.read(run.chatId);
+    expect(chat.directory).toBe(run.a);
+    expect(chat.queuePaused).toBe(true);
+    expect((await run.service.readInput(run.chatId, next.inputId)).status).toBe('pending');
+    expect(run.runtime.starts).toHaveLength(1);
+    expect(run.runtime.moveCalls).toHaveLength(1);
+    await run.service.resumeQueue(run.chatId);
+    await waitStatus(run.service, run.chatId, next.inputId, 'succeeded');
+    expect(run.runtime.starts).toHaveLength(2);
+    expect(run.runtime.starts[1]?.workspaceDirectory).toBe(run.a);
+  });
+
+  it('refuses to treat a missing previously associated Session as a new chat', async () => {
+    const run = await fixture();
+    const first = { inputId: inputId(), kind: 'message' as const, text: 'create session' };
+    await run.service.submit(run.chatId, first);
+    await waitStatus(run.service, run.chatId, first.inputId, 'succeeded');
+    run.db.db
+      .prepare('UPDATE chat_chats SET native_session_ref_json = NULL WHERE chat_id = ?')
+      .run(run.chatId);
+    const command = directoryCommand('/cd ../b');
+    const next = { inputId: inputId(), kind: 'message' as const, text: 'must wait' };
+    await run.service.submit(run.chatId, command);
+    await run.service.submit(run.chatId, next);
+    await waitStatus(run.service, run.chatId, command.inputId, 'rejected');
+    expect((await run.service.readInput(run.chatId, command.inputId)).reasonCode).toBe(
+      'directory_session_missing'
+    );
+    expect((await run.service.read(run.chatId)).directory).toBe(run.a);
+    expect((await run.service.read(run.chatId)).queuePaused).toBe(true);
+    expect((await run.service.readInput(run.chatId, next.inputId)).status).toBe('pending');
+    expect(run.runtime.starts).toHaveLength(1);
+    expect(run.runtime.moveCalls).toHaveLength(0);
+  });
+
+  it('settles a stop targeting an in-flight move and keeps the following input paused', async () => {
+    const run = await fixture();
+    const first = { inputId: inputId(), kind: 'message' as const, text: 'create session' };
+    await run.service.submit(run.chatId, first);
+    await waitStatus(run.service, run.chatId, first.inputId, 'succeeded');
+    run.runtime.holdNextMove();
+    const command = directoryCommand('/cd ../b');
+    const next = { inputId: inputId(), kind: 'message' as const, text: 'after stop' };
+    await run.service.submit(run.chatId, command);
+    await run.service.submit(run.chatId, next);
+    await run.runtime.moveEntered!;
+    const stopId = randomUUID();
+    await run.service.stop(run.chatId, { operationId: stopId });
+    run.runtime.releaseMove();
+    await waitStatus(run.service, run.chatId, command.inputId, 'succeeded');
+    const stop = await run.service.stop(run.chatId, { operationId: stopId });
+    expect(stop.status).toBe('stopped');
+    expect(stop.reasonCode).toBe('target_not_started');
+    const chat = await run.service.read(run.chatId);
+    expect(chat.directory).toBe(run.b);
+    expect(chat.queuePaused).toBe(true);
+    expect((await run.service.readInput(run.chatId, next.inputId)).status).toBe('pending');
+    expect(run.runtime.moveCalls).toHaveLength(1);
+    await run.service.resumeQueue(run.chatId);
+    await waitStatus(run.service, run.chatId, next.inputId, 'succeeded');
+    expect(run.runtime.starts[1]?.workspaceDirectory).toBe(run.b);
+  });
+
+  it('reconciles a lost move ACK by readback after reopen and never posts a second move', async () => {
+    const run = await fixture();
+    const first = { inputId: inputId(), kind: 'message' as const, text: 'create session' };
+    await run.service.submit(run.chatId, first);
+    await waitStatus(run.service, run.chatId, first.inputId, 'succeeded');
+    run.runtime.moveBehavior = 'unknown-lost';
+    const command = directoryCommand('/cd ../b');
+    const next = { inputId: inputId(), kind: 'message' as const, text: 'after unknown' };
+    await run.service.submit(run.chatId, command);
+    await run.service.submit(run.chatId, next);
+    await waitStatus(run.service, run.chatId, command.inputId, 'unknown');
+    expect((await run.service.read(run.chatId)).directory).toBe(run.a);
+    expect((await run.service.read(run.chatId)).queuePaused).toBe(true);
+    expect(run.runtime.moveCalls).toHaveLength(1);
+    await run.service.close();
+
+    const reopened = makeService(run.db, run.runtime, run.workspace, [run.root]);
+    CLOSERS.push(async () => reopened.close());
+    await reopened.reconcile(run.chatId);
+    await waitStatus(reopened, run.chatId, command.inputId, 'succeeded');
+    expect((await reopened.read(run.chatId)).directory).toBe(run.b);
+    expect((await reopened.readInput(run.chatId, next.inputId)).status).toBe('pending');
+    expect(run.runtime.moveCalls).toHaveLength(1);
+    expect(run.runtime.getSessionCalls.length).toBeGreaterThan(0);
+    await reopened.resumeQueue(run.chatId);
+    await waitStatus(reopened, run.chatId, next.inputId, 'succeeded');
+    expect(run.runtime.starts).toHaveLength(2);
+    expect(run.runtime.starts[1]?.workspaceDirectory).toBe(run.b);
+  });
+
+  it('keeps the following input paused when close interrupts an in-flight move', async () => {
+    const run = await fixture();
+    const first = { inputId: inputId(), kind: 'message' as const, text: 'create session' };
+    await run.service.submit(run.chatId, first);
+    await waitStatus(run.service, run.chatId, first.inputId, 'succeeded');
+    run.runtime.holdNextMove();
+    const command = directoryCommand('/cd ../b');
+    const next = { inputId: inputId(), kind: 'message' as const, text: 'after close' };
+    await run.service.submit(run.chatId, command);
+    await run.service.submit(run.chatId, next);
+    await run.runtime.moveEntered!;
+    await run.service.close();
+    run.runtime.releaseMove();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    const reopened = makeService(run.db, run.runtime, run.workspace, [run.root]);
+    CLOSERS.push(async () => reopened.close());
+    await reopened.reconcile(run.chatId);
+    await waitStatus(reopened, run.chatId, command.inputId, 'succeeded');
+    const chat = await reopened.read(run.chatId);
+    expect(chat.directory).toBe(run.b);
+    expect(chat.queuePaused).toBe(true);
+    expect((await reopened.readInput(run.chatId, next.inputId)).status).toBe('pending');
+    expect(run.runtime.moveCalls).toHaveLength(1);
+    await reopened.resumeQueue(run.chatId);
+    await waitStatus(reopened, run.chatId, next.inputId, 'succeeded');
+    expect(run.runtime.starts).toHaveLength(2);
+    expect(run.runtime.starts[1]?.workspaceDirectory).toBe(run.b);
+  });
+
+  it('keeps an unconfirmed move blocked when readback still reports the old cwd', async () => {
+    const run = await fixture();
+    const first = { inputId: inputId(), kind: 'message' as const, text: 'create session' };
+    await run.service.submit(run.chatId, first);
+    await waitStatus(run.service, run.chatId, first.inputId, 'succeeded');
+    run.runtime.moveBehavior = 'unknown-no-apply';
+    const command = directoryCommand('/cd ../b');
+    const next = { inputId: inputId(), kind: 'message' as const, text: 'must stay blocked' };
+    await run.service.submit(run.chatId, command);
+    await run.service.submit(run.chatId, next);
+    await waitStatus(run.service, run.chatId, command.inputId, 'unknown');
+    await run.service.reconcile(run.chatId);
+    expect((await run.service.readInput(run.chatId, command.inputId)).status).toBe('unknown');
+    expect((await run.service.read(run.chatId)).directory).toBe(run.a);
+    expect((await run.service.read(run.chatId)).queuePaused).toBe(true);
+    expect((await run.service.readInput(run.chatId, next.inputId)).status).toBe('pending');
+    expect(run.runtime.starts).toHaveLength(1);
+    expect(run.runtime.moveCalls).toHaveLength(1);
+  });
+
+  it('pauses later inputs after editing or withdrawing a pending directory command', async () => {
+    const run = await fixture();
+    run.runtime.holdNextStart();
+    const first = { inputId: inputId(), kind: 'message' as const, text: 'hold the head' };
+    await run.service.submit(run.chatId, first);
+    await run.runtime.startEntered!;
+    const command = directoryCommand('/cd ../b');
+    const next = { inputId: inputId(), kind: 'message' as const, text: 'after withdraw' };
+    await run.service.submit(run.chatId, command);
+    await run.service.submit(run.chatId, next);
+    const pending = await run.service.readInput(run.chatId, command.inputId);
+    await run.service.editPending(run.chatId, command.inputId, {
+      expectedRevision: pending.revision,
+      text: '/cd ../b'
+    });
+    expect((await run.service.read(run.chatId)).queuePaused).toBe(true);
+    await run.service.withdraw(run.chatId, command.inputId, {
+      expectedRevision: (await run.service.readInput(run.chatId, command.inputId)).revision
+    });
+    expect((await run.service.read(run.chatId)).queuePaused).toBe(true);
+    run.runtime.releaseStart();
+    await waitStatus(run.service, run.chatId, first.inputId, 'succeeded');
+    expect((await run.service.readInput(run.chatId, next.inputId)).status).toBe('pending');
+    expect(run.runtime.starts).toHaveLength(1);
+    await run.service.resumeQueue(run.chatId);
+    await waitStatus(run.service, run.chatId, next.inputId, 'succeeded');
+    expect(run.runtime.starts).toHaveLength(2);
+    expect(run.runtime.starts[1]?.workspaceDirectory).toBe(run.a);
+    expect(run.runtime.moveCalls).toHaveLength(0);
+  });
+
+  it('does not dispatch a pending directory command after archive', async () => {
+    const run = await fixture();
+    run.runtime.holdNextStart();
+    const first = { inputId: inputId(), kind: 'message' as const, text: 'hold the head' };
+    await run.service.submit(run.chatId, first);
+    await run.runtime.startEntered!;
+    const command = directoryCommand('/cd ../b');
+    const next = { inputId: inputId(), kind: 'message' as const, text: 'after archive' };
+    await run.service.submit(run.chatId, command);
+    await run.service.submit(run.chatId, next);
+    const pending = await run.service.readInput(run.chatId, command.inputId);
+    await run.service.editPending(run.chatId, command.inputId, {
+      expectedRevision: pending.revision,
+      text: '/cd ../b'
+    });
+    run.runtime.releaseStart();
+    await waitStatus(run.service, run.chatId, first.inputId, 'succeeded');
+    const chat = await run.service.read(run.chatId);
+    await run.service.archive(run.chatId, { expectedRevision: chat.revision });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(run.runtime.starts).toHaveLength(1);
+    expect(run.runtime.moveCalls).toHaveLength(0);
+    expect((await run.service.readInput(run.chatId, command.inputId)).status).toBe('pending');
+    expect((await run.service.readInput(run.chatId, next.inputId)).status).toBe('pending');
+  });
+
+  it('replays the same command id without a second move and rejects a conflicting replay', async () => {
+    const run = await fixture();
+    const command = directoryCommand('/cd ../b');
+    await run.service.submit(run.chatId, command);
+    await waitStatus(run.service, run.chatId, command.inputId, 'succeeded');
+    const duplicate = await run.service.submit(run.chatId, command);
+    expect(duplicate.status).toBe('duplicate');
+    await expect(
+      run.service.submit(run.chatId, { ...command, text: '/cd ../a' })
+    ).rejects.toMatchObject({ reasonCode: 'input_conflict' });
+    expect((await run.service.read(run.chatId)).directory).toBe(run.b);
+    expect(run.runtime.starts).toHaveLength(0);
+    expect(run.runtime.moveCalls).toHaveLength(0);
+  });
+
+  it('submits a directory command through the public Chat HTTP route', async () => {
+    const dataDir = temporaryDirectory();
+    const workspace = path.join(dataDir, 'chat-workspace');
+    const a = path.join(workspace, 'a');
+    const b = path.join(workspace, 'b');
+    mkdirSync(a, { recursive: true });
+    mkdirSync(b, { recursive: true });
+    const runtime = new DirectoryRuntime();
+    const workbench = await createWorkbenchApp({
+      dataDir,
+      catalogService: catalog,
+      runtimeExecutionGateway: runtime,
+      chatPollIntervalMs: 10
+    });
+    CLOSERS.push(async () => workbench.close());
+    const inject = (
+      method: 'GET' | 'POST',
+      url: string,
+      payload?: unknown
+    ) =>
+      workbench.app.inject({
+        method,
+        url,
+        headers: {
+          host: '127.0.0.1',
+          ...(payload === undefined ? {} : { 'content-type': 'application/json' })
+        },
+        ...(payload === undefined ? {} : { payload: JSON.stringify(payload) })
+      });
+    const created = await inject('POST', '/api/chats', {
+      roleId: ROLE_ID,
+      directory: a
+    });
+    expect(created.statusCode).toBe(201);
+    const chatId = created.json().data.chatId as string;
+    const submitted = await inject('POST', `/api/chats/${chatId}/inputs`, {
+      inputId: inputId(),
+      kind: 'directory_command',
+      text: '/cd ../b'
+    });
+    expect(submitted.statusCode).toBe(202);
+    await waitFor(async () => {
+      const read = await inject('GET', `/api/chats/${chatId}`);
+      return read.json().data.directory === b;
+    });
+    expect(runtime.starts).toHaveLength(0);
+    expect(runtime.moveCalls).toHaveLength(0);
+  });
+
+  it('creates an explicit associated retry for a definitively failed directory command', async () => {
+    const run = await fixture();
+    const command = directoryCommand('/cd /tmp');
+    await run.service.submit(run.chatId, command);
+    await waitStatus(run.service, run.chatId, command.inputId, 'rejected');
+    const retryId = inputId();
+    const retried = await run.service.retry(run.chatId, command.inputId, {
+      inputId: retryId
+    });
+    expect(retried.status).toBe('accepted');
+    expect((await run.service.readInput(run.chatId, retryId)).attemptOfInputId).toBe(
+      command.inputId
+    );
+    await run.service.resumeQueue(run.chatId);
+    await waitStatus(run.service, run.chatId, retryId, 'rejected');
+    expect((await run.service.readInput(run.chatId, command.inputId)).status).toBe('rejected');
+    expect((await run.service.read(run.chatId)).directory).toBe(run.a);
+    expect(run.runtime.starts).toHaveLength(0);
+  });
+
+  it('preserves prior project and attachment snapshots across a directory change', async () => {
+    const run = await fixture();
+    const attachment = await run.service.stageAttachment(run.chatId, {
+      clientUploadId: '4f4f4f4f-4f4f-44f4-84f4-4f4f4f4f4f4f',
+      filename: 'old.txt',
+      contentType: 'text/plain; charset=utf-8',
+      body: Readable.from([Buffer.from('attachment snapshot')])
+    });
+    const first = {
+      inputId: inputId(),
+      kind: 'message' as const,
+      text: 'keep old snapshot',
+      projectRefs: [{ relativePath: 'note.txt' }],
+      attachmentIds: [attachment.attachmentId]
+    };
+    await run.service.submit(run.chatId, first);
+    await waitStatus(run.service, run.chatId, first.inputId, 'succeeded');
+    const before = await run.service.readInput(run.chatId, first.inputId);
+    const command = directoryCommand('/cd ../b');
+    await run.service.submit(run.chatId, command);
+    await waitStatus(run.service, run.chatId, command.inputId, 'succeeded');
+    const after = await run.service.readInput(run.chatId, first.inputId);
+    expect(after.projectRefs).toEqual(before.projectRefs);
+    expect(after.attachments).toEqual(before.attachments);
+    expect(after.projectRefs?.[0]?.relativePath).toBe('note.txt');
+    expect(run.runtime.starts[0]?.input.text).toContain('first project content');
+    expect(run.runtime.starts[0]?.input.text).toContain('attachment snapshot');
+  });
+});

@@ -132,5 +132,28 @@ export const chatMigrations: readonly ModuleMigration[] = [
         FOREIGN KEY (attachment_id) REFERENCES chat_attachments(attachment_id)
       );`
     ]
+  },
+  {
+    id: '0006-chat-directory-commands',
+    statements: [
+      `CREATE TABLE chat_directory_commands (
+        input_id TEXT PRIMARY KEY,
+        chat_id TEXT NOT NULL,
+        requested_path TEXT NOT NULL,
+        from_directory TEXT NOT NULL,
+        target_directory TEXT NOT NULL,
+        operation_id TEXT,
+        runtime_id TEXT,
+        native_session_id TEXT,
+        status TEXT NOT NULL,
+        reason_code TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (input_id) REFERENCES chat_inputs(input_id),
+        FOREIGN KEY (chat_id) REFERENCES chat_chats(chat_id)
+      );`,
+      `CREATE INDEX chat_directory_commands_chat_idx
+       ON chat_directory_commands(chat_id, status);`
+    ]
   }
 ];

@@ -2424,6 +2424,26 @@ export class RuntimeExecutionService {
     return { runtimeId: moved.runtimeId, sessionId: moved.nativeSessionId };
   }
 
+  async getSession(reference: NativeSessionRef): Promise<RuntimeNativeSession> {
+    assertUuid(reference.runtimeId, 'nativeSessionRef.runtimeId');
+    if (typeof reference.sessionId !== 'string' || reference.sessionId.trim() === '') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        "'nativeSessionRef.sessionId' must be a non-empty string.",
+        'invalid_request'
+      );
+    }
+    const row = this.#store.getSession(reference.sessionId);
+    if (!row || row.runtimeId !== reference.runtimeId) {
+      throw new RuntimeModuleError(
+        'runtime_not_found',
+        'The native Session is not owned by this runtime.',
+        'session_not_found'
+      );
+    }
+    return this.#nativeSessions.getSession(reference);
+  }
+
   #recordReceipt(
     operationId: string,
     executionId: string,

@@ -79,6 +79,8 @@ export interface RuntimeExecutionGateway {
     request: ExecutionRecoveryRequest
   ): Promise<ExecutionRecoveryReceipt>;
   moveSession(reference: NativeSessionRef, directory: string): Promise<NativeSessionRef>;
+  /** Read back one owned Session (including a pending move target) without mutating it. */
+  getSession(reference: NativeSessionRef): Promise<RuntimeNativeSession>;
 }
 
 export interface RuntimeModule {
@@ -220,6 +222,10 @@ class UnavailableExecutionGateway implements RuntimeExecutionGateway {
     _reference: NativeSessionRef,
     _directory: string
   ): Promise<NativeSessionRef> {
+    throw this.#unavailable();
+  }
+
+  async getSession(_reference: NativeSessionRef): Promise<RuntimeNativeSession> {
     throw this.#unavailable();
   }
 

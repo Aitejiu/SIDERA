@@ -1,6 +1,6 @@
 # 聊天管理模块
 
-更新：2026-11-13（W05 工程）。公共包 `@workbench/chat`。
+更新：2026-11-22（W11 A ordered directory）。公共包 `@workbench/chat`。
 
 ## 所有权
 
@@ -21,6 +21,8 @@
 - `chat_attachments` 由 Chat 在 `attachmentsDirectory` 的产品自有目录中保存普通文件与 `clientUploadId`/显示名/类型/字节/摘要；`chat_input_attachments` 按输入序保存不可变内容和提交时正文快照。上传独占 temp、流计数/摘要后 publish，同 ID 同字节幂等、不同字节冲突；每文件 100 MiB、每输入 10 项，列表/历史只回元数据，不回主机路径或正文。
 - `chat_records` 按 chat 递增 cursor 保存控制事实和 Runtime 公开事件投影；`(executionId, runtimeSequence)` 唯一。
 - `chat_controls` 保存 stop operation 的幂等 receipt。
+- `chat_directory_commands` 为每个 `/cd` 控制保存 Chat 自有的事实：原 input/operation、请求路径、执行时的 from、唯一解析目标、关联 runtime/native Session、moving/succeeded/rejected/unknown 及原因。目标只在该控制成为队首时按当时聊天目录或默认目录解析一次；无 Session 时直接原子更新目录，不调用 Runtime；有 Session 时复用 Runtime owned/idle move，并必须回读同一 Session 和目标后才更新目录。明确失败保留旧目录并暂停；unknown 只允许经 Runtime 只读 Session 回读核对，绝不盲目重发 move 或替换 Session。关闭/重开时仍可凭这条记录恢复并保持队列暂停，直到显式 resume。
+- `/cd` 语法只接受独立单行 `/cd` 加一个路径（单个未引号 token 或一整段匹配引号）；不调用 shell、不做变量/通配/替换展开。路径必须落在既有授权根内。普通 message 中出现的 `/cd` 仍是普通正文。编辑/撤回 pending 目录命令会使后续输入保持暂停；重放同 inputId 不重新解析相对路径。
 
 带项目引用或附件的输入先校验有序选择/附件 id 与重复，再在固定授权根和聊天目录的交集内解析；每输入最多 20 项、每源文件 2 MiB、选段合计 256 KiB，最终 prompt 不超过 Runtime 的 100000 UTF-16 单元。Mac 用同一 fd 的 O_NONBLOCK/O_NOFOLLOW_ANY 打开后 fstat 常规文件并读取，不跟随链接、不读目录/设备/管道/二进制；越界、无授权或超限整笔拒绝，不截断。派发只使用已保存的项目/文本附件快照；文本附件不回读文件，PNG 在受理前通过注入的现有 Runtime native capability 端口确认所选 runtime/model 明确支持 image（未知/不支持在首笔 durable input 前拒绝并保留草稿），派发前再用同 fd 正规文件校验 size/SHA/PNG 签名并受每输入 8 MiB 限制；缺失/损坏或后来模型变化在接触 Runtime 前拒绝。重放即使文件已改/删除或目录已换也返回原收据，不同选择为冲突。读文件 await 后先检查模块仍 open，再复核归档和同 id 竞态；关闭/归档窗口不得新增输入或修改 pending。
 

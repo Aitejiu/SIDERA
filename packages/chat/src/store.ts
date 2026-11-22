@@ -94,6 +94,21 @@ export interface ChatControlRow {
   readonly updatedAt: string;
 }
 
+export interface ChatDirectoryCommandRow {
+  readonly inputId: string;
+  readonly chatId: string;
+  readonly requestedPath: string;
+  readonly fromDirectory: string;
+  readonly targetDirectory: string;
+  readonly operationId?: string;
+  readonly runtimeId?: string;
+  readonly nativeSessionId?: string;
+  readonly status: 'moving' | 'succeeded' | 'rejected' | 'unknown';
+  readonly reasonCode?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
 function record(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {};
 }
@@ -177,6 +192,24 @@ function recordRow(value: unknown): ChatRecord {
         ? undefined
         : number(row.runtime_sequence),
     createdAt: string(row.created_at)
+  };
+}
+
+function directoryCommandRow(value: unknown): ChatDirectoryCommandRow {
+  const row = record(value);
+  return {
+    inputId: string(row.input_id),
+    chatId: string(row.chat_id),
+    requestedPath: string(row.requested_path),
+    fromDirectory: string(row.from_directory),
+    targetDirectory: string(row.target_directory),
+    operationId: optionalString(row.operation_id),
+    runtimeId: optionalString(row.runtime_id),
+    nativeSessionId: optionalString(row.native_session_id),
+    status: string(row.status) as ChatDirectoryCommandRow['status'],
+    reasonCode: optionalString(row.reason_code),
+    createdAt: string(row.created_at),
+    updatedAt: string(row.updated_at)
   };
 }
 
@@ -876,6 +909,213 @@ export class ChatStore {
          WHERE chat_id = ?`
       )
       .run(now, chatId);
+  }
+
+  getDirectoryCommand(inputId: string): ChatDirectoryCommandRow | undefined {
+    const row = this.#db
+      .prepare('SELECT * FROM chat_directory_commands WHERE input_id = ?')
+      .get(inputId);
+    return row === undefined ? undefined : directoryCommandRow(row);
+  }
+
+  hasExecutionHistory(chatId: string): boolean {
+    return (
+      this.#db
+        .prepare(
+          `SELECT 1 AS present FROM chat_inputs
+           WHERE chat_id = ? AND execution_id IS NOT NULL LIMIT 1`
+        )
+        .get(chatId) !== undefined
+    );
+  }
+
+  beginDirectoryCommand(input: {
+    readonly inputId: string;
+    readonly chatId: string;
+    readonly operationId: string;
+    readonly requestedPath: string;
+    readonly fromDirectory: string;
+    readonly targetDirectory: string;
+    readonly nativeSessionRef?: { readonly runtimeId: string; readonly sessionId: string };
+  }): ChatDirectoryCommandRow | undefined {
+    const existing = this.getDirectoryCommand(input.inputId);
+    if (existing !== undefined) {
+      return existing.operationId === input.operationId &&
+        existing.targetDirectory === input.targetDirectory
+        ? existing
+        : undefined;
+    }
+    const now = this.#now();
+    return this.#db.transaction(() => {
+      if (!this.#admissionMatches(input.chatId, input.inputId, input.operationId)) {
+        return undefined;
+      }
+      this.#db
+        .prepare(
+          `INSERT INTO chat_directory_commands
+           (input_id, chat_id, requested_path, from_directory, target_directory,
+            operation_id, runtime_id, native_session_id, status, reason_code,
+            created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'moving', NULL, ?, ?)`
+        )
+        .run(
+          input.inputId,
+          input.chatId,
+          input.requestedPath,
+          input.fromDirectory,
+          input.targetDirectory,
+          input.operationId,
+          input.nativeSessionRef?.runtimeId ?? null,
+          input.nativeSessionRef?.sessionId ?? null,
+          now,
+          now
+        );
+      return this.getDirectoryCommand(input.inputId);
+    })();
+  }
+
+  completeDirectoryCommand(
+    chatId: string,
+    inputId: string,
+    operationId: string,
+    targetDirectory: string
+  ): boolean {
+    const now = this.#now();
+    return this.#db.transaction(() => {
+      if (!this.#admissionMatches(chatId, inputId, operationId)) return false;
+      this.#db
+        .prepare(
+          `UPDATE chat_chats
+           SET directory = ?, current_input_id = NULL, current_execution_id = NULL,
+               current_execution_state = NULL, runtime_cursor = 0,
+               resume_current_execution = 0, updated_at = ?
+           WHERE chat_id = ?`
+        )
+        .run(targetDirectory, now, chatId);
+      this.#db
+        .prepare(
+          `UPDATE chat_inputs
+           SET status = 'succeeded', reason_code = NULL, revision = revision + 1,
+               updated_at = ?
+           WHERE input_id = ? AND chat_id = ?`
+        )
+        .run(now, inputId, chatId);
+      this.#db
+        .prepare(
+          `UPDATE chat_directory_commands
+           SET status = 'succeeded', target_directory = ?, reason_code = NULL, updated_at = ?
+           WHERE input_id = ? AND chat_id = ?`
+        )
+        .run(targetDirectory, now, inputId, chatId);
+      this.#convergeStopForInput(chatId, inputId, 'target_not_started', now);
+      return true;
+    })();
+  }
+
+  completeNoSessionDirectoryCommand(input: {
+    readonly chatId: string;
+    readonly inputId: string;
+    readonly operationId: string;
+    readonly requestedPath: string;
+    readonly fromDirectory: string;
+    readonly targetDirectory: string;
+  }): boolean {
+    const now = this.#now();
+    return this.#db.transaction(() => {
+      if (!this.#admissionMatches(input.chatId, input.inputId, input.operationId)) {
+        return false;
+      }
+      const existing = this.getDirectoryCommand(input.inputId);
+      if (existing === undefined) {
+        this.#db
+          .prepare(
+            `INSERT INTO chat_directory_commands
+             (input_id, chat_id, requested_path, from_directory, target_directory,
+              operation_id, runtime_id, native_session_id, status, reason_code,
+              created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, 'succeeded', NULL, ?, ?)`
+          )
+          .run(
+            input.inputId,
+            input.chatId,
+            input.requestedPath,
+            input.fromDirectory,
+            input.targetDirectory,
+            input.operationId,
+            now,
+            now
+          );
+      } else {
+        this.#db
+          .prepare(
+            `UPDATE chat_directory_commands
+             SET status = 'succeeded', target_directory = ?, reason_code = NULL, updated_at = ?
+             WHERE input_id = ? AND chat_id = ?`
+          )
+          .run(input.targetDirectory, now, input.inputId, input.chatId);
+      }
+      this.#db
+        .prepare(
+          `UPDATE chat_chats
+           SET directory = ?, current_input_id = NULL, current_execution_id = NULL,
+               current_execution_state = NULL, runtime_cursor = 0,
+               resume_current_execution = 0, updated_at = ?
+           WHERE chat_id = ?`
+        )
+        .run(input.targetDirectory, now, input.chatId);
+      this.#db
+        .prepare(
+          `UPDATE chat_inputs
+           SET status = 'succeeded', reason_code = NULL, revision = revision + 1,
+               updated_at = ?
+           WHERE input_id = ? AND chat_id = ?`
+        )
+        .run(now, input.inputId, input.chatId);
+      this.#convergeStopForInput(input.chatId, input.inputId, 'target_not_started', now);
+      return true;
+    })();
+  }
+
+  failDirectoryCommand(
+    chatId: string,
+    inputId: string,
+    operationId: string,
+    status: 'rejected' | 'unknown',
+    reasonCode: string
+  ): boolean {
+    const now = this.#now();
+    return this.#db.transaction(() => {
+      if (!this.#admissionMatches(chatId, inputId, operationId)) return false;
+      this.#db
+        .prepare(
+          `UPDATE chat_directory_commands
+           SET status = ?, reason_code = ?, updated_at = ?
+           WHERE input_id = ? AND chat_id = ?`
+        )
+        .run(status, reasonCode, now, inputId, chatId);
+      this.#db
+        .prepare(
+          `UPDATE chat_inputs
+           SET status = ?, reason_code = ?, recovery_attempted = 0,
+               revision = revision + 1, updated_at = ?
+           WHERE input_id = ? AND chat_id = ?`
+        )
+        .run(status, reasonCode, now, inputId, chatId);
+      this.#db
+        .prepare(
+          `UPDATE chat_chats
+           SET queue_paused = 1,
+               current_input_id = CASE WHEN ? = 'rejected' THEN NULL ELSE current_input_id END,
+               current_execution_id = NULL, current_execution_state = NULL,
+               resume_current_execution = 0, updated_at = ?
+           WHERE chat_id = ?`
+        )
+        .run(status, now, chatId);
+      if (status === 'rejected') {
+        this.#convergeStopForInput(chatId, inputId, 'target_not_started', now);
+      }
+      return true;
+    })();
   }
 
   setCurrentExecutionState(chatId: string, state: string): void {

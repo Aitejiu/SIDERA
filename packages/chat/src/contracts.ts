@@ -289,7 +289,14 @@ export interface ChatDatabase {
 export type ChatCatalogPort = Pick<CatalogService, 'getRole' | 'resolveExecution'>;
 export type ChatRuntimePort = Pick<
   RuntimeExecutionGateway,
-  'start' | 'getOperation' | 'observe' | 'events' | 'interrupt' | 'reconcile'
+  | 'start'
+  | 'getOperation'
+  | 'observe'
+  | 'events'
+  | 'interrupt'
+  | 'reconcile'
+  | 'moveSession'
+  | 'getSession'
 >;
 
 export interface ChatModuleOptions {

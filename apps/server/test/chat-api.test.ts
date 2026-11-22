@@ -18,6 +18,7 @@ import {
   type NativeSessionRef,
   type RuntimeExecutionGateway,
   type RuntimeExecutionRequest,
+  type RuntimeNativeSession,
   type StopReceipt,
   type Uuid
 } from '@workbench/runtime';
@@ -274,6 +275,10 @@ class FakeGateway implements RuntimeExecutionGateway {
 
   async moveSession(reference: NativeSessionRef): Promise<NativeSessionRef> {
     return reference;
+  }
+
+  async getSession(_reference: NativeSessionRef): Promise<RuntimeNativeSession> {
+    throw new Error('not_implemented_in_fake');
   }
 }
 
@@ -1252,16 +1257,17 @@ describe('W05 chat HTTP API', () => {
     const directory = await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
       inputId: '40404040-4040-4404-8404-404040404040',
       kind: 'directory_command',
-      text: '/cd /tmp'
+      text: '/cd'
     });
-    expect(directory.json().data.reasonCode).toBe('feature_unavailable');
+    expect(directory.statusCode).toBe(400);
+    expect(directory.json().error).toBe('directory_command_missing_path');
     const retry = await inject(
       workbench,
       'POST',
       `/api/chats/${chat.chatId}/inputs/40404040-4040-4404-8404-404040404040/retry`,
       { inputId: '41414141-4141-4414-8414-414141414141' }
     );
-    expect(retry.statusCode).toBe(501);
+    expect(retry.statusCode).toBe(404);
   });
 
   it('does not let a late accepted interrupt overwrite a stopped control', async () => {
@@ -2772,11 +2778,10 @@ describe('W05 chat HTTP API', () => {
     const directory = await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
       inputId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
       kind: 'directory_command',
-      text: '/cd /tmp'
+      text: '/cd'
     });
-    expect(directory.statusCode).toBe(202);
-    expect(directory.json().data.status).toBe('rejected');
-    expect(directory.json().data.reasonCode).toBe('feature_unavailable');
+    expect(directory.statusCode).toBe(400);
+    expect(directory.json().error).toBe('directory_command_missing_path');
     expect(gateway.starts).toHaveLength(0);
 
     const settings = await inject(workbench, 'PUT', `/api/chats/${chat.chatId}/settings`, {

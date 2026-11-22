@@ -3555,6 +3555,9 @@ describe('W04B persistent execution gateway', () => {
     const reference = first.nativeSessionRef!;
     const moved = await run.runtime.executions.moveSession(reference, firstTarget);
     expect(moved).toEqual(reference);
+    const readback = await run.runtime.executions.getSession(reference);
+    expect(readback.nativeSessionId).toBe(reference.sessionId);
+    expect(readback.directory).toBe(realpathSync(firstTarget));
     const movedAgain = await run.runtime.executions.moveSession(reference, secondTarget);
     expect(movedAgain).toEqual(reference);
     await run.runtime.close();
