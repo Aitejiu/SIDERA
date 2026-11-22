@@ -1188,6 +1188,280 @@ describe('W10 D1 draft recovery boundaries', () => {
     expect(loadChatDraft(chatValue.chatId).attachments[0]?.status).toBe('ready');
   });
 
+  it('does not POST when the attachment digest cannot be persisted', async () => {
+    const user = userEvent.setup();
+    renderWorkspace();
+    const setItem = vi
+      .spyOn(Storage.prototype, 'setItem')
+      .mockImplementation(() => {
+        throw new Error('quota');
+      });
+    try {
+      await user.upload(
+        screen.getByLabelText('选择附件文件'),
+        new File(['persist-fail'], 'persist.txt', { type: 'text/plain' })
+      );
+      await waitFor(() =>
+        expect(
+          loadChatDraft(chatValue.chatId).attachments[0]?.sha256
+        ).toBeDefined()
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(api.uploadAttachment).not.toHaveBeenCalled();
+      expect(fileStore.delete).not.toHaveBeenCalled();
+      expect(screen.getByText('需重选')).toBeVisible();
+    } finally {
+      setItem.mockRestore();
+    }
+  });
+
+  it('cannot check an attachment that has no trusted digest', async () => {
+    updateChatDraft(chatValue.chatId, '', [], 0, [
+      {
+        clientUploadId: 'no-digest-upload',
+        filename: 'no-digest.txt',
+        contentType: 'text/plain; charset=utf-8',
+        sizeBytes: 9,
+        status: 'unknown'
+      }
+    ]);
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: '核对' }));
+    expect(screen.getByText(/缺少附件原始摘要/)).toBeVisible();
+    expect(api.getAttachment).not.toHaveBeenCalled();
+    expect(fileStore.delete).not.toHaveBeenCalled();
+    expect(loadChatDraft(chatValue.chatId).attachments[0]?.status).toBe(
+      'unknown'
+    );
+  });
+
+  it('recomputes and persists a missing digest before retrying after reload', async () => {
+    const reloadChat = {
+      ...chatValue,
+      chatId: 'chat-reload-digest'
+    } as ChatSummary;
+    const content = 'reloaded bytes';
+    const expected = createHash('sha256').update(content).digest('hex');
+    window.sessionStorage.setItem(
+      `workbench.chat-draft.v1:${reloadChat.chatId}`,
+      JSON.stringify({
+        text: '',
+        revision: 2,
+        projectRefs: [],
+        editId: 'reload-edit',
+        attachments: [
+          {
+            clientUploadId: 'reload-upload',
+            filename: 'reload.txt',
+            contentType: 'text/plain; charset=utf-8',
+            sizeBytes: Buffer.byteLength(content),
+            status: 'unknown'
+          }
+        ]
+      })
+    );
+    fileStore.get.mockResolvedValue(new Blob([content]));
+    api.uploadAttachment.mockImplementation(
+      async (
+        chatId: string,
+        input: { clientUploadId: string; filename: string; blob: Blob }
+      ) => {
+        expect(
+          loadChatDraft(reloadChat.chatId).attachments[0]?.sha256
+        ).toBe(expected);
+        return {
+          attachmentId: 'b1b1b1b1-b1b1-41b1-81b1-b1b1b1b1b1b1',
+          chatId,
+          clientUploadId: input.clientUploadId,
+          filename: input.filename,
+          contentType: 'text/plain; charset=utf-8',
+          sizeBytes: input.blob.size,
+          sha256: expected,
+          createdAt: '2026-11-21T00:00:00.000Z',
+          updatedAt: '2026-11-21T00:00:00.000Z'
+        };
+      }
+    );
+    const user = userEvent.setup();
+    renderWorkspace(reloadChat);
+    await user.click(screen.getByRole('button', { name: '继续上传' }));
+    await waitFor(() =>
+      expect(api.uploadAttachment).toHaveBeenCalledTimes(1)
+    );
+    expect(
+      loadChatDraft(reloadChat.chatId).attachments[0]?.sha256
+    ).toBe(expected);
+    await waitFor(() => expect(screen.getByText('已暂存')).toBeVisible());
+  });
+
+  it('settles a duplicate GET only once while a send is held', async () => {
+    let resolveGet: ((value: unknown) => void) | undefined;
+    let resolveSubmit: ((value: unknown) => void) | undefined;
+    let uploadCalls = 0;
+    api.uploadAttachment.mockImplementation(
+      async (
+        chatId: string,
+        input: { clientUploadId: string; filename: string; blob: Blob }
+      ) => {
+        uploadCalls += 1;
+        if (uploadCalls === 1) throw new Error('lost ack');
+        const attachment = loadChatDraft(chatValue.chatId).attachments[0]!;
+        return {
+          attachmentId: 'b2b2b2b2-b2b2-42b2-82b2-b2b2b2b2b2b2',
+          chatId,
+          clientUploadId: input.clientUploadId,
+          filename: input.filename,
+          contentType: 'text/plain; charset=utf-8',
+          sizeBytes: input.blob.size,
+          sha256: attachment.sha256!,
+          createdAt: '2026-11-21T00:00:00.000Z',
+          updatedAt: '2026-11-21T00:00:00.000Z'
+        };
+      }
+    );
+    api.getAttachment.mockImplementation(
+      async () =>
+        await new Promise((resolve) => {
+          resolveGet = resolve;
+        })
+    );
+    api.submitInput.mockImplementation(
+      async () =>
+        await new Promise((resolve) => {
+          resolveSubmit = resolve;
+        })
+    );
+    fileStore.get.mockResolvedValue(new Blob(['duplicate-check']));
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.upload(
+      screen.getByLabelText('选择附件文件'),
+      new File(['duplicate-check'], 'duplicate.txt', { type: 'text/plain' })
+    );
+    await waitFor(() => expect(screen.getByText('待核对')).toBeVisible());
+    const attachment = loadChatDraft(chatValue.chatId).attachments[0]!;
+    await user.click(screen.getByRole('button', { name: '核对' }));
+    await waitFor(() => expect(resolveGet).toBeDefined());
+    await user.click(screen.getByRole('button', { name: '继续上传' }));
+    await waitFor(() => expect(screen.getByText('已暂存')).toBeVisible());
+    await user.type(screen.getByLabelText('给 恢复角色 发消息'), 'send me');
+    await user.click(screen.getByRole('button', { name: '发送消息' }));
+    await waitFor(() => expect(resolveSubmit).toBeDefined());
+    const pending = getPendingSubmission(chatValue.chatId)!;
+    const settled = loadChatDraft(chatValue.chatId);
+    const editId = settled.editId;
+    const revision = settled.revision;
+    expect(pending.draftEditId).toBe(editId);
+    resolveGet!({
+      attachmentId: 'b2b2b2b2-b2b2-42b2-82b2-b2b2b2b2b2b2',
+      chatId: chatValue.chatId,
+      clientUploadId: attachment.clientUploadId,
+      filename: attachment.filename,
+      contentType: attachment.contentType,
+      sizeBytes: attachment.sizeBytes,
+      sha256: attachment.sha256!,
+      createdAt: '2026-11-21T00:00:00.000Z',
+      updatedAt: '2026-11-21T00:00:00.000Z'
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const afterDuplicate = loadChatDraft(chatValue.chatId);
+    expect(afterDuplicate.editId).toBe(editId);
+    expect(afterDuplicate.revision).toBe(revision);
+    expect(afterDuplicate.attachments[0]?.status).toBe('ready');
+    resolveSubmit!({
+      inputId: pending.inputId,
+      chatId: chatValue.chatId,
+      status: 'accepted'
+    });
+    await waitFor(() =>
+      expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('')
+    );
+  });
+
+  it('does not re-add a removed attachment when its late upload fails', async () => {
+    let rejectUpload: ((reason?: unknown) => void) | undefined;
+    api.uploadAttachment.mockImplementation(
+      async () =>
+        await new Promise((_resolve, reject) => {
+          rejectUpload = reject;
+        })
+    );
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.upload(
+      screen.getByLabelText('选择附件文件'),
+      new File(['late failure'], 'late-failure.txt', { type: 'text/plain' })
+    );
+    await waitFor(() => expect(rejectUpload).toBeDefined());
+    await user.click(
+      screen.getByRole('button', { name: '移除附件 late-failure.txt' })
+    );
+    rejectUpload!(new Error('late failure'));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(loadChatDraft(chatValue.chatId).attachments).toEqual([]);
+    expect(screen.queryByText(/附件暂存结果未确认/)).toBeNull();
+  });
+
+  it('keeps a later attachment when an earlier digest fails', async () => {
+    const realDigest = crypto.subtle.digest.bind(crypto.subtle);
+    let digestCalls = 0;
+    let failFirstDigest: (() => void) | undefined;
+    vi.spyOn(crypto.subtle, 'digest').mockImplementation(
+      async (algorithm, data) => {
+        digestCalls += 1;
+        if (digestCalls === 1) {
+          await new Promise<void>((_resolve, reject) => {
+            failFirstDigest = () => reject(new Error('digest failed'));
+          });
+        }
+        return await realDigest(algorithm, data);
+      }
+    );
+    api.uploadAttachment.mockImplementation(
+      async (
+        chatId: string,
+        input: { clientUploadId: string; filename: string; blob: Blob }
+      ) => {
+        const bytes = Buffer.from(await input.blob.arrayBuffer());
+        return {
+          attachmentId: 'b4b4b4b4-b4b4-44b4-84b4-b4b4b4b4b4b4',
+          chatId,
+          clientUploadId: input.clientUploadId,
+          filename: input.filename,
+          contentType: 'text/plain; charset=utf-8',
+          sizeBytes: bytes.length,
+          sha256: createHash('sha256').update(bytes).digest('hex'),
+          createdAt: '2026-11-21T00:00:00.000Z',
+          updatedAt: '2026-11-21T00:00:00.000Z'
+        };
+      }
+    );
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.upload(
+      screen.getByLabelText('选择附件文件'),
+      new File(['first digest'], 'first-digest.txt', { type: 'text/plain' })
+    );
+    await waitFor(() => expect(failFirstDigest).toBeDefined());
+    await user.upload(
+      screen.getByLabelText('选择附件文件'),
+      new File(['second digest'], 'second-digest.txt', {
+        type: 'text/plain'
+      })
+    );
+    await waitFor(() => expect(screen.getByText('已暂存')).toBeVisible());
+    failFirstDigest!();
+    await waitFor(() => expect(screen.getByText('需重选')).toBeVisible());
+    const stored = loadChatDraft(chatValue.chatId).attachments;
+    expect(stored).toHaveLength(2);
+    expect(stored[0]?.filename).toBe('first-digest.txt');
+    expect(stored[0]?.status).toBe('local-error');
+    expect(stored[1]?.filename).toBe('second-digest.txt');
+    expect(stored[1]?.status).toBe('ready');
+    expect(api.uploadAttachment).toHaveBeenCalledTimes(1);
+  });
+
   it('shows attachment metadata on history and allows empty text when attachments exist', async () => {
     data.inputs = [
       {

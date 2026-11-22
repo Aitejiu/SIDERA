@@ -902,10 +902,9 @@ export function ChatWorkspace({
     clientUploadId: string,
     filename: string,
     blob: Blob,
-    expectedSha?: string
+    sha256: string
   ) => {
     try {
-      const sha256 = expectedSha ?? (await blobSha256(blob));
       const receipt = await chatApi.uploadAttachment(targetChatId, {
         clientUploadId,
         filename,
@@ -929,11 +928,8 @@ export function ChatWorkspace({
         await deleteAttachmentBlob(targetChatId, clientUploadId);
         return;
       }
-      if (
-        currentEntry.status === 'ready' &&
-        currentEntry.attachmentId === receipt.attachmentId
-      ) {
-        await deleteAttachmentBlob(targetChatId, clientUploadId);
+      if (currentEntry.status === 'ready') {
+        // A duplicate confirmation never rewrites fields or the draft editId.
         return;
       }
       const next = current.map((attachment) =>
@@ -1055,13 +1051,22 @@ export function ChatWorkspace({
         );
         continue;
       }
-      let sha256: string | undefined;
+      let sha256: string;
       try {
         sha256 = await blobSha256(entry.file);
       } catch {
+        const afterFailure = loadChatDraft(chat.chatId).attachments;
+        if (
+          !afterFailure.some(
+            (attachment) =>
+              attachment.clientUploadId === entry.attachment.clientUploadId
+          )
+        ) {
+          continue;
+        }
         storeDraftAttachments(
           chat.chatId,
-          latest.map((attachment) =>
+          afterFailure.map((attachment) =>
             attachment.clientUploadId === entry.attachment.clientUploadId
               ? {
                   ...attachment,
@@ -1073,12 +1078,47 @@ export function ChatWorkspace({
         );
         continue;
       }
-      const withDigest = loadChatDraft(chat.chatId).attachments.map((attachment) =>
-        attachment.clientUploadId === entry.attachment.clientUploadId
-          ? { ...attachment, sha256 }
-          : attachment
+      const withDigest = loadChatDraft(chat.chatId).attachments;
+      if (
+        !withDigest.some(
+          (attachment) =>
+            attachment.clientUploadId === entry.attachment.clientUploadId
+        )
+      ) {
+        continue;
+      }
+      storeDraftAttachments(
+        chat.chatId,
+        withDigest.map((attachment) =>
+          attachment.clientUploadId === entry.attachment.clientUploadId
+            ? { ...attachment, sha256 }
+            : attachment
+        )
       );
-      storeDraftAttachments(chat.chatId, withDigest);
+      if (!isChatDraftPersisted(chat.chatId)) {
+        const afterPersistFailure = loadChatDraft(chat.chatId).attachments;
+        if (
+          afterPersistFailure.some(
+            (attachment) =>
+              attachment.clientUploadId === entry.attachment.clientUploadId
+          )
+        ) {
+          storeDraftAttachments(
+            chat.chatId,
+            afterPersistFailure.map((attachment) =>
+              attachment.clientUploadId === entry.attachment.clientUploadId
+                ? {
+                    ...attachment,
+                    status: 'local-error',
+                    error: '浏览器未能保存附件摘要。'
+                  }
+                : attachment
+            )
+          );
+        }
+        setSendError('浏览器未能保存附件摘要；未上传该文件，请释放存储空间后重试。');
+        continue;
+      }
       void uploadAttachment(
         chat.chatId,
         entry.attachment.clientUploadId,
@@ -1098,6 +1138,15 @@ export function ChatWorkspace({
   };
 
   const checkAttachment = async (attachment: ChatDraftAttachment) => {
+    const selected = loadChatDraft(chat.chatId).attachments.find(
+      (entry) => entry.clientUploadId === attachment.clientUploadId
+    );
+    if (selected === undefined) return;
+    const expectedSha = selected.sha256;
+    if (expectedSha === undefined) {
+      setSendError('缺少附件原始摘要，无法核对；请继续上传以重新计算。');
+      return;
+    }
     try {
       const receipt = await chatApi.getAttachment(chat.chatId, attachment.clientUploadId);
       if (
@@ -1105,13 +1154,20 @@ export function ChatWorkspace({
         receipt.clientUploadId !== attachment.clientUploadId ||
         typeof receipt.attachmentId !== 'string' ||
         receipt.attachmentId === '' ||
-        receipt.sizeBytes !== attachment.sizeBytes ||
-        (attachment.sha256 !== undefined && receipt.sha256 !== attachment.sha256)
+        receipt.sizeBytes !== selected.sizeBytes ||
+        receipt.sha256 !== expectedSha
       ) {
         throw new Error('附件回执不属于本次上传。');
       }
       const current = loadChatDraft(chat.chatId).attachments;
-      if (!current.some((entry) => entry.clientUploadId === attachment.clientUploadId)) return;
+      const currentEntry = current.find(
+        (entry) => entry.clientUploadId === attachment.clientUploadId
+      );
+      if (currentEntry === undefined) return;
+      if (currentEntry.status === 'ready') {
+        // A duplicate confirmation never rewrites fields or the draft editId.
+        return;
+      }
       storeDraftAttachments(
         chat.chatId,
         current.map((entry) =>
@@ -1128,6 +1184,11 @@ export function ChatWorkspace({
       );
       await deleteAttachmentBlob(chat.chatId, attachment.clientUploadId);
     } catch (error) {
+      const current = loadChatDraft(chat.chatId).attachments;
+      const currentEntry = current.find(
+        (entry) => entry.clientUploadId === attachment.clientUploadId
+      );
+      if (currentEntry === undefined || currentEntry.status === 'ready') return;
       setSendError(`附件核对失败：${errorMessage(error)}。未自动重传。`);
     }
   };
@@ -1143,20 +1204,76 @@ export function ChatWorkspace({
       setSendError('浏览器已没有该附件的原字节；请移除后重新选择。');
       return;
     }
+    let sha256 = latest.sha256;
+    if (sha256 === undefined) {
+      try {
+        sha256 = await blobSha256(blob);
+      } catch {
+        const afterFailure = loadChatDraft(chat.chatId).attachments;
+        const failed = afterFailure.find(
+          (entry) => entry.clientUploadId === attachment.clientUploadId
+        );
+        if (failed === undefined || failed.status === 'ready') return;
+        storeDraftAttachments(
+          chat.chatId,
+          afterFailure.map((entry) =>
+            entry.clientUploadId === attachment.clientUploadId
+              ? {
+                  ...entry,
+                  status: 'local-error',
+                  error: '浏览器未能读取文件内容。'
+                }
+              : entry
+          )
+        );
+        return;
+      }
+    }
+    const beforeUpload = loadChatDraft(chat.chatId).attachments;
+    if (
+      !beforeUpload.some(
+        (entry) => entry.clientUploadId === attachment.clientUploadId
+      )
+    ) {
+      return;
+    }
     storeDraftAttachments(
       chat.chatId,
-      current.map((entry) =>
+      beforeUpload.map((entry) =>
         entry.clientUploadId === attachment.clientUploadId
-          ? { ...entry, status: 'uploading', error: undefined }
+          ? { ...entry, status: 'uploading', sha256, error: undefined }
           : entry
       )
     );
+    if (!isChatDraftPersisted(chat.chatId)) {
+      const afterPersistFailure = loadChatDraft(chat.chatId).attachments;
+      if (
+        afterPersistFailure.some(
+          (entry) => entry.clientUploadId === attachment.clientUploadId
+        )
+      ) {
+        storeDraftAttachments(
+          chat.chatId,
+          afterPersistFailure.map((entry) =>
+            entry.clientUploadId === attachment.clientUploadId
+              ? {
+                  ...entry,
+                  status: 'local-error',
+                  error: '浏览器未能保存附件摘要。'
+                }
+              : entry
+          )
+        );
+      }
+      setSendError('浏览器未能保存附件摘要；未上传该文件，请释放存储空间后重试。');
+      return;
+    }
     void uploadAttachment(
       chat.chatId,
       attachment.clientUploadId,
       attachment.filename,
       blob,
-      latest.sha256
+      sha256
     );
   };
 

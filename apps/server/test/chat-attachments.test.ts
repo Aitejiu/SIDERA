@@ -36,7 +36,73 @@ const RUNTIME_ID = '22222222-2222-4222-8222-222222222222';
 const SCOPE_ID = '33333333-3333-4333-8333-333333333333';
 const MODEL = { providerId: 'fixture', modelId: 'fixture' };
 let effectiveCatalogModel = MODEL;
+type CatalogRole = Awaited<ReturnType<CatalogService['getRole']>>;
+type CatalogAssignment = Awaited<ReturnType<CatalogService['resolveExecution']>>;
+let getRoleHook:
+  | ((base: CatalogRole, call: number) => Promise<CatalogRole> | CatalogRole)
+  | undefined;
+let resolveExecutionHook:
+  | ((
+      base: CatalogAssignment,
+      call: number
+    ) => Promise<CatalogAssignment> | CatalogAssignment)
+  | undefined;
+let getRoleCalls = 0;
+let resolveExecutionCalls = 0;
 const TEMP: string[] = [];
+
+const attachmentReadGate = vi.hoisted(() => {
+  const state: {
+    armed: boolean;
+    tracking: boolean;
+    opens: number;
+    reached: (() => void) | undefined;
+    release: (() => void) | undefined;
+  } = {
+    armed: false,
+    tracking: false,
+    opens: 0,
+    reached: undefined,
+    release: undefined
+  };
+  return {
+    arm() {
+      state.armed = true;
+      state.tracking = true;
+      state.opens = 0;
+      return new Promise<void>((resolve) => {
+        state.reached = resolve;
+      });
+    },
+    async beforeOpen() {
+      if (state.tracking) state.opens += 1;
+      if (!state.armed) return;
+      state.armed = false;
+      state.reached?.();
+      await new Promise<void>((resolve) => {
+        state.release = resolve;
+      });
+    },
+    release() {
+      state.release?.();
+    },
+    finish() {
+      state.tracking = false;
+      return state.opens;
+    }
+  };
+});
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    open: async (...args: Parameters<typeof actual.open>) => {
+      await attachmentReadGate.beforeOpen();
+      return actual.open(...args);
+    }
+  };
+});
 
 class FakeRuntime implements ChatRuntimePort {
   readonly starts: RuntimeExecutionRequest[] = [];
@@ -73,7 +139,7 @@ class FakeRuntime implements ChatRuntimePort {
 
 const catalog = {
   async getRole(reference: { roleId: string }) {
-    return {
+    const base = {
       roleId: reference.roleId,
       name: 'Attachment Reader',
       description: '',
@@ -85,10 +151,14 @@ const catalog = {
       resources: [],
       missing: [],
       runnable: true
-    };
+    } as CatalogRole;
+    getRoleCalls += 1;
+    return getRoleHook === undefined
+      ? base
+      : await getRoleHook(base, getRoleCalls);
   },
   async resolveExecution(request: { roleRef: { roleId: string; revision: number } }) {
-    return {
+    const base = {
       role: request.roleRef,
       runtimeId: RUNTIME_ID,
       scopeId: SCOPE_ID,
@@ -104,7 +174,11 @@ const catalog = {
       fieldSources: {},
       runnable: true,
       missing: []
-    };
+    } as CatalogAssignment;
+    resolveExecutionCalls += 1;
+    return resolveExecutionHook === undefined
+      ? base
+      : await resolveExecutionHook(base, resolveExecutionCalls);
   }
 } as unknown as CatalogService;
 
@@ -126,9 +200,21 @@ function temporaryDirectory(): string {
 async function fixture(
   options: {
     readonly imageCapability?: () => Promise<'supported' | 'unsupported' | 'unknown'>;
+    readonly getRole?: (
+      base: CatalogRole,
+      call: number
+    ) => Promise<CatalogRole> | CatalogRole;
+    readonly resolveExecution?: (
+      base: CatalogAssignment,
+      call: number
+    ) => Promise<CatalogAssignment> | CatalogAssignment;
   } = {}
 ): Promise<Fixture> {
   effectiveCatalogModel = MODEL;
+  getRoleHook = options.getRole;
+  resolveExecutionHook = options.resolveExecution;
+  getRoleCalls = 0;
+  resolveExecutionCalls = 0;
   const root = temporaryDirectory();
   const workspace = path.join(root, 'workspace');
   const attachments = path.join(root, 'attachments');
@@ -476,6 +562,223 @@ describe('W10 A2a staged attachment content', () => {
       expect(unchanged.attachments).toEqual([attachment]);
     } finally {
       effectiveCatalogModel = MODEL;
+      await close(run);
+    }
+  });
+
+  it('rejects a settings change during the final re-resolve before a submit insert', async () => {
+    let enterResolve: (() => void) | undefined;
+    let finishResolve: ((value: CatalogAssignment) => void) | undefined;
+    let heldAssignment: CatalogAssignment | undefined;
+    let resolveCalls = 0;
+    const entered = new Promise<void>((resolve) => {
+      enterResolve = resolve;
+    });
+    const run = await fixture({
+      imageCapability: async () => 'supported',
+      resolveExecution: async (base) => {
+        resolveCalls += 1;
+        if (resolveCalls !== 2) return base;
+        heldAssignment = base;
+        enterResolve?.();
+        return await new Promise<CatalogAssignment>((resolve) => {
+          finishResolve = resolve;
+        });
+      }
+    });
+    try {
+      const png = Buffer.concat([
+        Buffer.from('89504e470d0a1a0a', 'hex'),
+        Buffer.from('final-resolve-submit')
+      ]);
+      const attachment = await run.service.stageAttachment(run.chatId, {
+        clientUploadId: 'c0c0c0c0-c0c0-40c0-80c0-c0c0c0c0c0c0',
+        filename: 'final-submit.png',
+        contentType: 'image/png',
+        body: Readable.from([png])
+      });
+      const submission = run.service.submit(run.chatId, {
+        inputId: 'c1c1c1c1-c1c1-41c1-81c1-c1c1c1c1c1c1',
+        kind: 'message',
+        text: '',
+        attachmentIds: [attachment.attachmentId]
+      });
+      await entered;
+      const chat = await run.service.read(run.chatId);
+      await run.service.updateSettings(run.chatId, {
+        expectedRevision: chat.revision,
+        model: { providerId: 'fixture', modelId: 'text-only' }
+      });
+      finishResolve!(heldAssignment!);
+      await expect(submission).rejects.toMatchObject({
+        reasonCode: 'attachment_image_unsupported'
+      });
+      expect(await run.service.inputs(run.chatId)).toHaveLength(0);
+      expect(run.runtime.starts).toHaveLength(0);
+    } finally {
+      await close(run);
+    }
+  });
+
+  it('rejects a settings change during the final re-resolve before an edit write', async () => {
+    let enterResolve: (() => void) | undefined;
+    let finishResolve: ((value: CatalogAssignment) => void) | undefined;
+    let heldAssignment: CatalogAssignment | undefined;
+    let editing = false;
+    let editResolveCalls = 0;
+    const entered = new Promise<void>((resolve) => {
+      enterResolve = resolve;
+    });
+    const run = await fixture({
+      imageCapability: async () => 'supported',
+      resolveExecution: async (base) => {
+        if (!editing) return base;
+        editResolveCalls += 1;
+        if (editResolveCalls !== 2) return base;
+        heldAssignment = base;
+        enterResolve?.();
+        return await new Promise<CatalogAssignment>((resolve) => {
+          finishResolve = resolve;
+        });
+      }
+    });
+    try {
+      await run.service.submit(run.chatId, {
+        inputId: 'c2c2c2c2-c2c2-42c2-82c2-c2c2c2c2c2c2',
+        kind: 'message',
+        text: 'stop the first turn'
+      });
+      await waitFor(async () => {
+        const view = await run.service.readInput(
+          run.chatId,
+          'c2c2c2c2-c2c2-42c2-82c2-c2c2c2c2c2c2'
+        );
+        return view.status === 'rejected';
+      });
+      const png = Buffer.concat([
+        Buffer.from('89504e470d0a1a0a', 'hex'),
+        Buffer.from('final-resolve-edit')
+      ]);
+      const attachment = await run.service.stageAttachment(run.chatId, {
+        clientUploadId: 'c3c3c3c3-c3c3-43c3-83c3-c3c3c3c3c3c3',
+        filename: 'final-edit.png',
+        contentType: 'image/png',
+        body: Readable.from([png])
+      });
+      await run.service.submit(run.chatId, {
+        inputId: 'c4c4c4c4-c4c4-44c4-84c4-c4c4c4c4c4c4',
+        kind: 'message',
+        text: 'pending image',
+        attachmentIds: [attachment.attachmentId]
+      });
+      const pending = await run.service.readInput(
+        run.chatId,
+        'c4c4c4c4-c4c4-44c4-84c4-c4c4c4c4c4c4'
+      );
+      editing = true;
+      const editingPromise = run.service.editPending(run.chatId, pending.inputId, {
+        expectedRevision: pending.revision,
+        text: 'edited image text'
+      });
+      await entered;
+      const chat = await run.service.read(run.chatId);
+      await run.service.updateSettings(run.chatId, {
+        expectedRevision: chat.revision,
+        model: { providerId: 'fixture', modelId: 'text-only' }
+      });
+      finishResolve!(heldAssignment!);
+      await expect(editingPromise).rejects.toMatchObject({
+        reasonCode: 'attachment_image_unsupported'
+      });
+      const unchanged = await run.service.readInput(run.chatId, pending.inputId);
+      expect(unchanged.text).toBe('pending image');
+      expect(unchanged.attachments).toEqual([attachment]);
+    } finally {
+      await close(run);
+    }
+  });
+
+  it('stops after the first held attachment read when the chat is archived', async () => {
+    const run = await fixture();
+    try {
+      const first = await run.service.stageAttachment(run.chatId, {
+        clientUploadId: 'c5c5c5c5-c5c5-45c5-85c5-c5c5c5c5c5c5',
+        filename: 'first.txt',
+        contentType: 'text/plain; charset=utf-8',
+        body: Readable.from([Buffer.from('first attachment')])
+      });
+      const second = await run.service.stageAttachment(run.chatId, {
+        clientUploadId: 'c6c6c6c6-c6c6-46c6-86c6-c6c6c6c6c6c6',
+        filename: 'second.txt',
+        contentType: 'text/plain; charset=utf-8',
+        body: Readable.from([Buffer.from('second attachment')])
+      });
+      const reached = attachmentReadGate.arm();
+      const submission = run.service.submit(run.chatId, {
+        inputId: 'c7c7c7c7-c7c7-47c7-87c7-c7c7c7c7c7c7',
+        kind: 'message',
+        text: 'two reads',
+        attachmentIds: [first.attachmentId, second.attachmentId]
+      });
+      await reached;
+      const chat = await run.service.read(run.chatId);
+      await run.service.archive(run.chatId, { expectedRevision: chat.revision });
+      attachmentReadGate.release();
+      await expect(submission).rejects.toMatchObject({ reasonCode: 'chat_archived' });
+      expect(attachmentReadGate.finish()).toBe(1);
+      expect(await run.service.inputs(run.chatId, { limit: 10 })).toHaveLength(0);
+      expect(run.runtime.starts).toHaveLength(0);
+    } finally {
+      attachmentReadGate.finish();
+      await close(run);
+    }
+  });
+
+  it('stops before an image capability call when the chat is archived during Catalog', async () => {
+    let enterCatalog: (() => void) | undefined;
+    let finishCatalog: ((value: CatalogRole) => void) | undefined;
+    let heldRole: CatalogRole | undefined;
+    const entered = new Promise<void>((resolve) => {
+      enterCatalog = resolve;
+    });
+    const imageCapability = vi.fn(async () => 'supported' as const);
+    const run = await fixture({
+      imageCapability,
+      getRole: async (base, call) => {
+        if (call !== 2) return base;
+        heldRole = base;
+        enterCatalog?.();
+        return await new Promise<CatalogRole>((resolve) => {
+          finishCatalog = resolve;
+        });
+      }
+    });
+    try {
+      const png = Buffer.concat([
+        Buffer.from('89504e470d0a1a0a', 'hex'),
+        Buffer.from('catalog-archive')
+      ]);
+      const attachment = await run.service.stageAttachment(run.chatId, {
+        clientUploadId: 'c8c8c8c8-c8c8-48c8-88c8-c8c8c8c8c8c8',
+        filename: 'catalog.png',
+        contentType: 'image/png',
+        body: Readable.from([png])
+      });
+      const submission = run.service.submit(run.chatId, {
+        inputId: 'c9c9c9c9-c9c9-49c9-89c9-c9c9c9c9c9c9',
+        kind: 'message',
+        text: '',
+        attachmentIds: [attachment.attachmentId]
+      });
+      await entered;
+      const chat = await run.service.read(run.chatId);
+      await run.service.archive(run.chatId, { expectedRevision: chat.revision });
+      finishCatalog!(heldRole!);
+      await expect(submission).rejects.toMatchObject({ reasonCode: 'chat_archived' });
+      expect(imageCapability).not.toHaveBeenCalled();
+      expect(run.runtime.starts).toHaveLength(0);
+      expect(await run.service.inputs(run.chatId, { limit: 10 })).toHaveLength(0);
+    } finally {
       await close(run);
     }
   });

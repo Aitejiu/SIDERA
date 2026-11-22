@@ -556,12 +556,19 @@ export class RuntimeExecutionService {
           : 'execution_preparation_failed';
       const execution = this.#store.getExecution(executionId);
       const busy = reasonCode === 'session_busy';
+      const capabilityRejection = reasonCode === 'image_input_unsupported';
       const ref =
         (error instanceof RuntimeModuleError ? error.nativeSessionRef : undefined) ??
         (execution?.nativeSessionId === undefined
           ? undefined
           : { runtimeId: execution.runtimeId, sessionId: execution.nativeSessionId });
-      const status = busy ? 'busy' : ref === undefined ? 'rejected' : 'unknown';
+      const status = busy
+        ? 'busy'
+        : capabilityRejection
+          ? 'rejected'
+          : ref === undefined
+            ? 'rejected'
+            : 'unknown';
       if (busy) {
         this.#store.updateExecutionState(executionId, 'failed', reasonCode, this.#now());
         this.#store.setOperationStatus(request.operationId, 'busy', this.#now());

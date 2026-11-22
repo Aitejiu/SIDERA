@@ -255,8 +255,8 @@ export class ChatServiceImpl implements ChatService {
   async #assertImageAdmission(
     chat: ChatRow,
     attachments: readonly ChatInputAttachmentRow[]
-  ): Promise<void> {
-    if (!attachments.some((attachment) => isImageAttachment(attachment))) return;
+  ) {
+    if (!attachments.some((attachment) => isImageAttachment(attachment))) return undefined;
     if (this.#imageCapability === undefined) {
       throw new ChatModuleError(
         'invalid_request',
@@ -264,9 +264,9 @@ export class ChatServiceImpl implements ChatService {
         'attachment_image_unsupported'
       );
     }
-    this.#assertOpen();
+    this.#assertActive(chat.chatId);
     const role = await this.#catalog.getRole({ roleId: chat.roleId });
-    this.#assertOpen();
+    this.#assertActive(chat.chatId);
     const assignment = await this.#catalog.resolveExecution({
       roleRef: { roleId: role.roleId, revision: role.revision },
       ...(Object.keys(chat.settings).length === 0 ? {} : { overrides: chat.settings })
@@ -283,7 +283,7 @@ export class ChatServiceImpl implements ChatService {
         'attachment_image_unsupported'
       );
     }
-    this.#assertOpen();
+    this.#assertActive(chat.chatId);
     let capability: ChatImageCapability;
     try {
       capability = await this.#imageCapability({
@@ -294,8 +294,7 @@ export class ChatServiceImpl implements ChatService {
     } catch {
       capability = 'unknown';
     }
-    this.#assertOpen();
-    const currentChat = this.#chat(chat.chatId);
+    const currentChat = this.#assertActive(chat.chatId);
     if (JSON.stringify(currentChat.settings) !== JSON.stringify(chat.settings)) {
       throw new ChatModuleError(
         'invalid_request',
@@ -303,18 +302,22 @@ export class ChatServiceImpl implements ChatService {
         'attachment_image_unsupported'
       );
     }
+    // The settings that produced this capability/route result. The caller
+    // compares this again synchronously at the actual insert/edit boundary so
+    // a change during the final re-resolve cannot commit a stale result.
+    const admittedSettings = currentChat.settings;
     // Inherited role/config changes do not modify Chat settings. Re-resolve the
     // effective selection with the existing Catalog port and compare the route
     // without probing the old/new model again.
     const currentRole = await this.#catalog.getRole({ roleId: currentChat.roleId });
-    this.#assertOpen();
+    this.#assertActive(chat.chatId);
     const currentAssignment = await this.#catalog.resolveExecution({
       roleRef: { roleId: currentRole.roleId, revision: currentRole.revision },
-      ...(Object.keys(currentChat.settings).length === 0
+      ...(Object.keys(admittedSettings).length === 0
         ? {}
-        : { overrides: currentChat.settings })
+        : { overrides: admittedSettings })
     });
-    this.#assertOpen();
+    this.#assertActive(chat.chatId);
     const currentModel = currentAssignment.settings.model;
     if (
       !currentAssignment.runnable ||
@@ -330,9 +333,6 @@ export class ChatServiceImpl implements ChatService {
         'attachment_image_unsupported'
       );
     }
-    if (currentChat.status === 'archived') {
-      throw new ChatModuleError('chat_archived', 'Archived chats are read-only.', 'chat_archived');
-    }
     if (capability !== 'supported') {
       throw new ChatModuleError(
         'invalid_request',
@@ -340,6 +340,7 @@ export class ChatServiceImpl implements ChatService {
         'attachment_image_unsupported'
       );
     }
+    return admittedSettings;
   }
 
   async submit(chatId: string, input: ChatInputRequest): Promise<ChatInputReceipt> {
@@ -436,7 +437,7 @@ export class ChatServiceImpl implements ChatService {
         let remaining = Math.max(0, 256 * 1024 - projectBytes);
         let imageBytes = 0;
         for (const attachmentId of attachmentIds) {
-          this.#assertOpen();
+          this.#assertActive(chatId);
           const attachment = this.#store.getAttachment(attachmentId);
           if (attachment === undefined || attachment.chatId !== chatId) {
             throw new ChatModuleError(
@@ -463,16 +464,25 @@ export class ChatServiceImpl implements ChatService {
         }
         assertInputBudgets(text, refs, attachments);
       }
+      let admittedSettings: ChatSettingsOverrides | undefined;
       if (attachments.some((attachment) => isImageAttachment(attachment))) {
-        this.#assertOpen();
-        await this.#assertImageAdmission(chat, attachments);
+        this.#assertActive(chatId);
+        admittedSettings = await this.#assertImageAdmission(chat, attachments);
       }
-      this.#assertOpen();
-      // File/capability resolution yields; the chat may have been archived in
-      // the meantime. Recheck synchronously before insert so an archived chat
-      // never gains a newly accepted input.
-      if (this.#store.getChat(chatId)?.status === 'archived') {
-        throw new ChatModuleError('chat_archived', 'Archived chats cannot submit inputs.', 'chat_archived');
+      // File/capability resolution yields; the chat may have been archived or
+      // had its effective selection changed in the meantime. Recheck
+      // synchronously before insert so neither a stale image result nor an
+      // archived chat can gain a newly accepted input.
+      const latest = this.#assertActive(chatId);
+      if (
+        admittedSettings !== undefined &&
+        JSON.stringify(latest.settings) !== JSON.stringify(admittedSettings)
+      ) {
+        throw new ChatModuleError(
+          'invalid_request',
+          'The chat selection changed while image capability was checked.',
+          'attachment_image_unsupported'
+        );
       }
       // A concurrent submit may have persisted this caller-stable id while the
       // reads were in flight. Recheck synchronously before insert so the loser
@@ -799,7 +809,7 @@ export class ChatServiceImpl implements ChatService {
         );
         let imageBytes = 0;
         for (const attachmentId of attachmentSelections) {
-          this.#assertOpen();
+          this.#assertActive(chatId);
           const attachment = this.#store.getAttachment(attachmentId);
           if (attachment === undefined || attachment.chatId !== chatId) {
             throw new ChatModuleError(
@@ -835,11 +845,18 @@ export class ChatServiceImpl implements ChatService {
     if (effectiveRefs.length > 0 || effectiveAttachments.length > 0) {
       assertInputBudgets(text, effectiveRefs, effectiveAttachments);
     }
-    this.#assertOpen();
-    await this.#assertImageAdmission(chat, effectiveAttachments);
-    this.#assertOpen();
-    if (this.#store.getChat(chatId)?.status === 'archived') {
-      throw new ChatModuleError('chat_archived', 'Archived chats are read-only.', 'chat_archived');
+    this.#assertActive(chatId);
+    const admittedSettings = await this.#assertImageAdmission(chat, effectiveAttachments);
+    const latest = this.#assertActive(chatId);
+    if (
+      admittedSettings !== undefined &&
+      JSON.stringify(latest.settings) !== JSON.stringify(admittedSettings)
+    ) {
+      throw new ChatModuleError(
+        'invalid_request',
+        'The chat selection changed while image capability was checked.',
+        'attachment_image_unsupported'
+      );
     }
     const row = this.#store.editInput(
       chatId,
@@ -1192,6 +1209,15 @@ export class ChatServiceImpl implements ChatService {
     assertUuid(chatId, 'chatId');
     const chat = this.#store.getChat(chatId);
     if (!chat) throw new ChatModuleError('chat_not_found', 'The chat was not found.', 'chat_not_found');
+    return chat;
+  }
+
+  #assertActive(chatId: string): ChatRow {
+    this.#assertOpen();
+    const chat = this.#chat(chatId);
+    if (chat.status === 'archived') {
+      throw new ChatModuleError('chat_archived', 'Archived chats are read-only.', 'chat_archived');
+    }
     return chat;
   }
 

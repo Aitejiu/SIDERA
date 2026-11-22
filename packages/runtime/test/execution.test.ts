@@ -323,6 +323,59 @@ describe('W04B persistent execution gateway', () => {
     await run.runtime.close();
   });
 
+  it('settles a non-Pi image rejection on an idle reused session and releases its claim', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root);
+    const runtimeId = await registered(run);
+    const first = await start(run, runtimeId, { text: 'prime the session' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(first.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    const promptsBefore = run.server.prompts.length;
+    const png = Buffer.concat([
+      Buffer.from('89504e470d0a1a0a', 'hex'),
+      Buffer.from('idle-session')
+    ]);
+    const imageRequest: RuntimeExecutionRequest = {
+      operationId: operationId(),
+      runtimeId,
+      workspaceDirectory: run.root,
+      input: { text: '', images: [{ mimeType: 'image/png', data: png }] },
+      settings: settings(),
+      nativeSessionRef: first.nativeSessionRef!
+    };
+    const rejection = await run.runtime.executions.start(imageRequest);
+    expect(rejection.status).toBe('rejected');
+    expect(rejection.reasonCode).toBe('image_input_unsupported');
+    expect(run.server.prompts).toHaveLength(promptsBefore);
+    expect(run.spawner.count).toBe(1);
+    const sessionId = first.nativeSessionRef!.sessionId;
+    const claim = run.db
+      .prepare('SELECT COUNT(*) AS count FROM runtime_session_claims WHERE native_session_id = ?')
+      .get(sessionId) as { count: number };
+    expect(claim.count).toBe(0);
+    const replay = await run.runtime.executions.start(imageRequest);
+    expect(replay).toEqual(rejection);
+    expect(run.server.prompts).toHaveLength(promptsBefore);
+
+    const next = await start(
+      run,
+      runtimeId,
+      { text: 'text after rejection' },
+      { nativeSessionRef: first.nativeSessionRef! }
+    );
+    expect(next.status).toBe('accepted');
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(next.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    expect(run.server.prompts).toHaveLength(promptsBefore + 1);
+    expect(run.server.prompts.at(-1)?.body.text).toContain('text after rejection');
+    await run.runtime.close();
+  });
+
   it('uses ascending msg_ input ids, queue delivery and verifies Inbox identity', async () => {
     const root = temporaryDirectory();
     temporaryDirectories.push(root);
