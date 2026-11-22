@@ -46,6 +46,20 @@ function directoryRecord(sequence: number, toDirectory: string): ChatRecord {
   };
 }
 
+function directoryInput(inputId: string): ChatInput {
+  return {
+    chatId: 'chat-1',
+    inputId,
+    kind: 'directory_command',
+    text: '/cd ../next',
+    status: 'pending',
+    queueOrder: 1,
+    revision: 1,
+    createdAt: '2026-11-18T00:00:00.000Z',
+    updatedAt: '2026-11-18T00:00:00.000Z'
+  };
+}
+
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -305,6 +319,219 @@ describe('authoritative chat readback', () => {
     expect(vi.mocked(chatApi.listInputs).mock.calls.length).toBe(inputCalls);
     expect(onChatChanged.mock.calls.length).toBe(parentCalls);
     expect(onChatChanged.mock.calls.some(([next]) => next.directory === '/authorized/late-page')).toBe(false);
+  });
+
+  it('is inert when a captured refresh is first called after teardown', async () => {
+    vi.spyOn(chatApi, 'getChat').mockResolvedValue(chat);
+    vi.spyOn(chatApi, 'listInputs').mockResolvedValue([]);
+    vi.spyOn(chatApi, 'getRecords').mockResolvedValue({
+      records: [],
+      nextSequence: 0,
+      hasMore: false
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(new ReadableStream<Uint8Array>({ start() {} }), { status: 200 }))
+    );
+    const onChatChanged = vi.fn();
+    const hook = renderHook(() => useChatData('chat-1', chat, onChatChanged));
+    await waitFor(() => expect(hook.result.current.loading).toBe(false));
+    const lateRefresh = hook.result.current.refresh;
+    hook.unmount();
+    const getChatCalls = vi.mocked(chatApi.getChat).mock.calls.length;
+    const inputCalls = vi.mocked(chatApi.listInputs).mock.calls.length;
+    const recordCalls = vi.mocked(chatApi.getRecords).mock.calls.length;
+    const parentCalls = onChatChanged.mock.calls.length;
+
+    await lateRefresh();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(vi.mocked(chatApi.getChat).mock.calls.length).toBe(getChatCalls);
+    expect(vi.mocked(chatApi.listInputs).mock.calls.length).toBe(inputCalls);
+    expect(vi.mocked(chatApi.getRecords).mock.calls.length).toBe(recordCalls);
+    expect(onChatChanged.mock.calls.length).toBe(parentCalls);
+  });
+
+  it('does not let a captured late refresh publish over a reopened chat', async () => {
+    const oldReadback = deferred<ChatSummary>();
+    let chatCalls = 0;
+    let lateMode = true;
+    vi.spyOn(chatApi, 'getChat').mockImplementation(async () => {
+      chatCalls += 1;
+      if (chatCalls === 1) return chat;
+      if (chatCalls === 2 && lateMode) return oldReadback.promise;
+      return {
+        ...chat,
+        directory: '/authorized/reopened',
+        updatedAt: '2026-11-18T00:00:03.000Z'
+      };
+    });
+    vi.spyOn(chatApi, 'listInputs').mockResolvedValue([]);
+    vi.spyOn(chatApi, 'getRecords').mockResolvedValue({
+      records: [],
+      nextSequence: 0,
+      hasMore: false
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(new ReadableStream<Uint8Array>({ start() {} }), { status: 200 }))
+    );
+
+    let parentDirectory: string | undefined;
+    const onChatChanged = vi.fn((next: ChatSummary) => {
+      parentDirectory = next.directory;
+    });
+    const first = renderHook(() => useChatData('chat-1', chat, onChatChanged));
+    await waitFor(() => expect(first.result.current.loading).toBe(false));
+    const lateRefresh = first.result.current.refresh;
+    first.unmount();
+    const initialChatCalls = chatCalls;
+    const lateRefreshPromise = lateRefresh();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const lateStarted = chatCalls > initialChatCalls;
+
+    lateMode = false;
+    const reopenedChat: ChatSummary = {
+      ...chat,
+      directory: '/authorized/reopened',
+      updatedAt: '2026-11-18T00:00:03.000Z'
+    };
+    const second = renderHook(() =>
+      useChatData('chat-1', reopenedChat, onChatChanged)
+    );
+    await waitFor(() =>
+      expect(second.result.current.chat.directory).toBe('/authorized/reopened')
+    );
+    expect(parentDirectory).toBe('/authorized/reopened');
+
+    if (lateStarted) {
+      oldReadback.resolve({
+        ...chat,
+        directory: '/authorized/late-entry',
+        updatedAt: '2026-11-18T00:00:02.000Z'
+      });
+    }
+    await lateRefreshPromise;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(second.result.current.chat.directory).toBe('/authorized/reopened');
+    expect(parentDirectory).toBe('/authorized/reopened');
+    expect(onChatChanged.mock.calls.some(([next]) => next.directory === '/authorized/late-entry')).toBe(false);
+    second.unmount();
+  });
+
+  it('does not issue live page-two transport reads after teardown', async () => {
+    const firstInputPage = deferred<readonly ChatInput[]>();
+    const firstRecordPage = deferred<{
+      records: readonly ChatRecord[];
+      nextSequence: number;
+      hasMore: boolean;
+    }>();
+    const liveRequests: Array<[string, number]> = [];
+    const abortedRequests: Array<[string, number]> = [];
+    let inputCalls = 0;
+    let recordCalls = 0;
+    vi.spyOn(chatApi, 'getChat').mockResolvedValue(chat);
+    vi.spyOn(chatApi, 'listInputs').mockImplementation(async (_chatId, afterOrder, _limit, signal) => {
+      if (signal?.aborted) {
+        abortedRequests.push(['inputs', afterOrder]);
+        return [];
+      }
+      liveRequests.push(['inputs', afterOrder]);
+      inputCalls += 1;
+      if (inputCalls === 1) return [];
+      if (inputCalls === 2) return firstInputPage.promise;
+      return [];
+    });
+    vi.spyOn(chatApi, 'getRecords').mockImplementation(async (_chatId, after, _limit, signal) => {
+      if (signal?.aborted) {
+        abortedRequests.push(['records', after]);
+        return { records: [], nextSequence: after, hasMore: false };
+      }
+      liveRequests.push(['records', after]);
+      recordCalls += 1;
+      if (recordCalls === 1) {
+        return { records: [], nextSequence: 0, hasMore: false };
+      }
+      if (recordCalls === 2) return firstRecordPage.promise;
+      return { records: [], nextSequence: after, hasMore: false };
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(new ReadableStream<Uint8Array>({ start() {} }), { status: 200 }))
+    );
+
+    const onChatChanged = vi.fn();
+    const hook = renderHook(() => useChatData('chat-1', chat, onChatChanged));
+    await waitFor(() => expect(hook.result.current.loading).toBe(false));
+    const refresh = hook.result.current.refresh();
+    await waitFor(() =>
+      expect(liveRequests.filter(([kind]) => kind === 'inputs')).toHaveLength(2)
+    );
+    await waitFor(() =>
+      expect(liveRequests.filter(([kind]) => kind === 'records')).toHaveLength(2)
+    );
+    hook.unmount();
+    const parentCalls = onChatChanged.mock.calls.length;
+    const manyInputs: ChatInput[] = Array.from({ length: 200 }, (_, index) => ({
+      ...directoryInput('page-input'),
+      inputId: `page-input-${index}`,
+      queueOrder: index + 1
+    }));
+    firstInputPage.resolve(manyInputs);
+    firstRecordPage.resolve({ records: [], nextSequence: 1, hasMore: true });
+    await refresh;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(liveRequests).not.toContainEqual(['inputs', 200]);
+    expect(liveRequests).not.toContainEqual(['records', 1]);
+    expect(abortedRequests).toContainEqual(['inputs', 200]);
+    expect(abortedRequests).toContainEqual(['records', 1]);
+    expect(onChatChanged.mock.calls.length).toBe(parentCalls);
+  });
+
+  it('keeps active multipage reads working', async () => {
+    let inputCalls = 0;
+    let recordCalls = 0;
+    const liveRequests: Array<[string, number]> = [];
+    vi.spyOn(chatApi, 'getChat').mockResolvedValue(chat);
+    vi.spyOn(chatApi, 'listInputs').mockImplementation(async (_chatId, afterOrder, _limit, signal) => {
+      if (signal?.aborted) return [];
+      liveRequests.push(['inputs', afterOrder]);
+      inputCalls += 1;
+      if (inputCalls === 1) return [];
+      if (inputCalls === 2) {
+        return Array.from({ length: 200 }, (_, index) => ({
+          ...directoryInput('active-page-input'),
+          inputId: `active-page-input-${index}`,
+          queueOrder: index + 1
+        }));
+      }
+      return [];
+    });
+    vi.spyOn(chatApi, 'getRecords').mockImplementation(async (_chatId, after, _limit, signal) => {
+      if (signal?.aborted) return { records: [], nextSequence: after, hasMore: false };
+      liveRequests.push(['records', after]);
+      recordCalls += 1;
+      if (recordCalls === 1) {
+        return { records: [], nextSequence: 0, hasMore: false };
+      }
+      if (recordCalls === 2) {
+        return { records: [], nextSequence: 1, hasMore: true };
+      }
+      return { records: [], nextSequence: after, hasMore: false };
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(new ReadableStream<Uint8Array>({ start() {} }), { status: 200 }))
+    );
+
+    const hook = renderHook(() => useChatData('chat-1', chat, vi.fn()));
+    await waitFor(() => expect(hook.result.current.loading).toBe(false));
+    await hook.result.current.refresh();
+    expect(liveRequests).toContainEqual(['inputs', 200]);
+    expect(liveRequests).toContainEqual(['records', 1]);
+    expect(hook.result.current.inputs).toHaveLength(200);
+    hook.unmount();
   });
 
   it('cancels a pending directory readback timer when the page retires', async () => {

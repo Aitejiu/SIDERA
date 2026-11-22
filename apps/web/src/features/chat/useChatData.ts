@@ -40,10 +40,12 @@ export function useChatData(
   const lastAppliedChatReadRef = useRef(0);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pageEpochRef = useRef(0);
+  const liveRef = useRef(false);
+  const pageControllerRef = useRef<AbortController | null>(null);
 
   const applyChat = useCallback(
     (next: ChatSummary, readToken: number) => {
-      if (next.chatId !== chatId) return;
+      if (!liveRef.current || next.chatId !== chatId) return;
       if (next.revision < chatRevisionRef.current) return;
       if (next.revision === chatRevisionRef.current) {
         if (next.updatedAt < chatUpdatedAtRef.current) return;
@@ -72,20 +74,24 @@ export function useChatData(
   }, []);
 
   const refreshInputs = useCallback(async (epoch: number) => {
-    const next = await listAllInputs(chatId);
-    if (pageEpochRef.current !== epoch) return;
+    if (!liveRef.current) return;
+    const signal = pageControllerRef.current?.signal;
+    const next = await listAllInputs(chatId, signal);
+    if (!liveRef.current || pageEpochRef.current !== epoch) return;
     setInputs((current) => mergeInputs(current, next));
   }, [chatId]);
 
   const refreshChat = useCallback(async (epoch: number) => {
+    if (!liveRef.current) return;
     const readToken = beginChatRead();
     const next = await chatApi.getChat(chatId);
-    if (pageEpochRef.current !== epoch) return;
+    if (!liveRef.current || pageEpochRef.current !== epoch) return;
     applyChat(next, readToken);
   }, [chatId, applyChat, beginChatRead]);
 
   const scheduleRefresh = useCallback(
     (record: ChatRecord, epoch: number) => {
+      if (!liveRef.current) return;
       if (
         record.kind === 'chat.renamed' ||
         record.kind === 'directory.changed' ||
@@ -100,7 +106,7 @@ export function useChatData(
         if (refreshTimerRef.current !== null) clearTimeout(refreshTimerRef.current);
         refreshTimerRef.current = setTimeout(() => {
           refreshTimerRef.current = null;
-          if (pageEpochRef.current !== epoch) return;
+          if (!liveRef.current || pageEpochRef.current !== epoch) return;
           void refreshChat(epoch).catch(() => undefined);
           void refreshInputs(epoch).catch(() => undefined);
         }, 100);
@@ -111,6 +117,7 @@ export function useChatData(
 
   const scheduleDirectoryReadback = useCallback(
     (records: readonly ChatRecord[], afterSequence: number, epoch: number) => {
+      if (!liveRef.current) return;
       for (const record of records) {
         if (
           record.sequence > afterSequence &&
@@ -125,16 +132,18 @@ export function useChatData(
   );
 
   const refresh = useCallback(async () => {
+    if (!liveRef.current) return;
     const readToken = beginChatRead();
     const epoch = pageEpochRef.current;
     const previousCursor = cursorRef.current;
+    const signal = pageControllerRef.current?.signal;
     try {
       const [nextChat, nextInputs, nextRecords] = await Promise.all([
         chatApi.getChat(chatId),
-        listAllInputs(chatId),
-        listAllRecords(chatId)
+        listAllInputs(chatId, signal),
+        listAllRecords(chatId, signal)
       ]);
-      if (pageEpochRef.current !== epoch) return;
+      if (!liveRef.current || pageEpochRef.current !== epoch) return;
       applyChat(nextChat, readToken);
       setInputs((current) => mergeInputs(current, nextInputs));
       setRecords((current) => mergeRecords(current, nextRecords));
@@ -142,14 +151,20 @@ export function useChatData(
       scheduleDirectoryReadback(nextRecords, previousCursor, epoch);
       setError(null);
     } catch (loadError) {
-      if (pageEpochRef.current !== epoch) return;
+      if (!liveRef.current || pageEpochRef.current !== epoch) return;
       setError(loadError instanceof Error ? loadError.message : String(loadError));
     }
   }, [chatId, applyChat, beginChatRead, scheduleDirectoryReadback]);
 
   useEffect(() => {
+    const controller = new AbortController();
+    pageControllerRef.current = controller;
+    liveRef.current = true;
     const epoch = ++pageEpochRef.current;
     return () => {
+      liveRef.current = false;
+      controller.abort();
+      if (pageControllerRef.current === controller) pageControllerRef.current = null;
       if (pageEpochRef.current === epoch) pageEpochRef.current += 1;
     };
   }, [chatId]);
@@ -251,7 +266,7 @@ export function useChatData(
           listAllInputs(chatId, lifecycle.signal),
           listAllRecords(chatId, lifecycle.signal)
         ]);
-        if (closed || pageEpochRef.current !== epoch) return;
+        if (closed || !liveRef.current || pageEpochRef.current !== epoch) return;
         const [nextChat, nextInputs, nextRecords] = loaded;
         applyChat(nextChat, readToken);
         setInputs((current) => mergeInputs(current, nextInputs));
@@ -301,7 +316,7 @@ export function useChatData(
           }
         }
       } catch (loadError) {
-        if (closed || pageEpochRef.current !== epoch) return;
+        if (closed || !liveRef.current || pageEpochRef.current !== epoch) return;
         setLoading(false);
         setStreamState('error');
         setError(loadError instanceof Error ? loadError.message : String(loadError));
