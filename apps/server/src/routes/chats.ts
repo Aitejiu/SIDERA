@@ -349,6 +349,27 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
     return { data: receipt };
   });
 
+  app.post(
+    '/api/chats/:chatId/inputs/:inputId/interrupt-and-send',
+    async (request, reply) => {
+      const body = bodyObject(request.body);
+      assertKeys(body, ['operationId', 'expectedCurrentInputId']);
+      const receipt = await service.interruptAndSend(
+        string((request.params as { chatId?: string }).chatId, 'chatId'),
+        string((request.params as { inputId?: string }).inputId, 'inputId'),
+        {
+          operationId: string(body.operationId, 'operationId'),
+          expectedCurrentInputId: string(
+            body.expectedCurrentInputId,
+            'expectedCurrentInputId'
+          )
+        }
+      );
+      reply.code(202);
+      return { data: receipt };
+    }
+  );
+
   app.post('/api/chats/:chatId/resume', async (request) => {
     const body = bodyObject(request.body);
     assertKeys(body, []);

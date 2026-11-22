@@ -3,6 +3,8 @@ import {
   type ChatCreateRequest,
   type ChatInputReceipt,
   type ChatInputRequest,
+  type ChatInterruptAndSendReceipt,
+  type ChatInterruptAndSendRequest,
   type ChatModuleOptions,
   type ChatRecordsPage,
   type ChatService,
@@ -59,6 +61,13 @@ class UnavailableChatService implements ChatService {
     throw this.#unavailable();
   }
   async stop(): Promise<import('./contracts.js').ChatStopReceipt> {
+    throw this.#unavailable();
+  }
+  async interruptAndSend(
+    _chatId: string,
+    _inputId: string,
+    _request: ChatInterruptAndSendRequest
+  ): Promise<ChatInterruptAndSendReceipt> {
     throw this.#unavailable();
   }
   async resumeQueue(): Promise<import('./contracts.js').ChatResumeReceipt> {

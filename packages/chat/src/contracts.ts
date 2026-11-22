@@ -134,6 +134,8 @@ export interface ChatInputView {
   readonly reasonCode?: string;
   readonly projectRefs?: readonly ChatProjectRefView[];
   readonly attachments?: readonly ChatAttachmentView[];
+  /** Durable effective-next selection; this never changes queueOrder. */
+  readonly priority?: true;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -198,6 +200,27 @@ export interface ChatStopReceipt {
   readonly reasonCode?: string;
 }
 
+export type ChatPriorityState =
+  | 'selected'
+  | 'waiting_directory'
+  | 'consumed'
+  | 'cancelled';
+
+export interface ChatInterruptAndSendRequest {
+  readonly operationId: Uuid;
+  /** The active input the caller observed; never rebound to a later turn. */
+  readonly expectedCurrentInputId: Uuid;
+}
+
+export interface ChatInterruptAndSendReceipt {
+  readonly operationId: Uuid;
+  readonly chatId: Uuid;
+  readonly inputId: Uuid;
+  readonly stop: ChatStopReceipt;
+  readonly input: ChatInputView;
+  readonly priority: ChatPriorityState;
+}
+
 export interface ChatResumeReceipt {
   readonly chatId: Uuid;
   readonly queuePaused: false;
@@ -239,6 +262,11 @@ export interface ChatService {
   retry(chatId: Uuid, inputId: Uuid, request: ChatRetryInputRequest): Promise<ChatInputReceipt>;
 
   stop(chatId: Uuid, request: ChatStopRequest): Promise<ChatStopReceipt>;
+  interruptAndSend(
+    chatId: Uuid,
+    inputId: Uuid,
+    request: ChatInterruptAndSendRequest
+  ): Promise<ChatInterruptAndSendReceipt>;
   resumeQueue(chatId: Uuid): Promise<ChatResumeReceipt>;
   updateSettings(chatId: Uuid, request: ChatSettingsUpdate): Promise<ChatSummary>;
 

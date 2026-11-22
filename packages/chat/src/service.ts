@@ -15,7 +15,10 @@ import type {
   ChatInputRequest,
   ChatDirectorySuggestions,
   ChatInputView,
+  ChatInterruptAndSendReceipt,
+  ChatInterruptAndSendRequest,
   ChatProjectContext,
+  ChatPriorityState,
   ChatModuleErrorCode,
   ChatRecord,
   ChatRecordsPage,
@@ -66,6 +69,7 @@ import {
   type ChatInputAttachmentRow,
   type ChatInputRow,
   type ChatRow,
+  parsePriorityControlReceipt,
   toChatSummary,
   toInputView
 } from './store.js';
@@ -88,6 +92,13 @@ function assertText(value: string, field: string): string {
 }
 function hash(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+function priorityRequestHash(inputId: string, expectedCurrentInputId: string): string {
+  return hash({
+    action: 'interrupt_and_send',
+    inputId,
+    expectedCurrentInputId
+  });
 }
 function errorReason(error: unknown, fallback: string): string {
   if (error instanceof ChatModuleError) return error.reasonCode ?? error.code;
@@ -1053,7 +1064,11 @@ export class ChatServiceImpl implements ChatService {
     }
     const existing = this.#store.getControl(request.operationId);
     if (existing) {
-      if (existing.chatId !== chatId || existing.kind !== 'stop') {
+      if (
+        existing.chatId !== chatId ||
+        existing.kind !== 'stop' ||
+        existing.requestHash !== 'stop'
+      ) {
         throw new ChatModuleError('operation_conflict', 'The stop operation id was already used.', 'operation_conflict');
       }
       if (existing.status === 'stopped' || existing.status === 'failed') {
@@ -1108,6 +1123,303 @@ export class ChatServiceImpl implements ChatService {
     );
   }
 
+  async interruptAndSend(
+    chatId: string,
+    inputId: string,
+    request: ChatInterruptAndSendRequest
+  ): Promise<ChatInterruptAndSendReceipt> {
+    this.#assertOpen();
+    assertUuid(chatId, 'chatId');
+    assertUuid(inputId, 'inputId');
+    assertUuid(request.operationId, 'operationId');
+    assertUuid(request.expectedCurrentInputId, 'expectedCurrentInputId');
+    const chat = this.#chat(chatId);
+    if (chat.status === 'archived') {
+      throw new ChatModuleError('chat_archived', 'Archived chats are read-only.', 'chat_archived');
+    }
+    const requestHash = priorityRequestHash(inputId, request.expectedCurrentInputId);
+    const existing = this.#store.getControl(request.operationId);
+    if (existing !== undefined) {
+      this.#assertPriorityControl(existing, chatId, inputId, request.expectedCurrentInputId, requestHash);
+      if (existing.status === 'stopped' || existing.status === 'failed') {
+        return this.#interruptAndSendReceipt(existing);
+      }
+      const wait = this.#ensureStopControl(existing);
+      const closed = await this.#closedFirst(wait);
+      return this.#interruptAndSendReceipt(
+        closed || this.#closed
+          ? existing
+          : this.#store.getControl(request.operationId) ?? existing
+      );
+    }
+    const began = this.#store.beginInterruptAndSend({
+      operationId: request.operationId,
+      chatId,
+      inputId,
+      expectedCurrentInputId: request.expectedCurrentInputId,
+      requestHash
+    });
+    if (began === 'operation_exists') {
+      const raced = this.#store.getControl(request.operationId);
+      if (raced === undefined) {
+        throw new ChatModuleError(
+          'operation_conflict',
+          'The interrupt-and-send operation could not be persisted.',
+          'operation_conflict'
+        );
+      }
+      this.#assertPriorityControl(raced, chatId, inputId, request.expectedCurrentInputId, requestHash);
+      if (raced.status === 'stopped' || raced.status === 'failed') {
+        return this.#interruptAndSendReceipt(raced);
+      }
+      const wait = this.#ensureStopControl(raced);
+      const closed = await this.#closedFirst(wait);
+      return this.#interruptAndSendReceipt(
+        closed || this.#closed ? raced : this.#store.getControl(request.operationId) ?? raced
+      );
+    }
+    if (began !== 'inserted') {
+      this.#throwInterruptAndSendAdmission(began);
+    }
+    const control = this.#store.getControl(request.operationId)!;
+    const receipt = parsePriorityControlReceipt(control.receiptJson);
+    await this.#appendRecord(chatId, 'queue.paused', {
+      operationId: request.operationId,
+      inputId,
+      reasonCode: 'interrupt_and_send'
+    });
+    await this.#appendRecord(chatId, 'input.priority', {
+      inputId,
+      operationId: request.operationId,
+      priority: receipt?.priority ?? 'selected'
+    });
+    if (this.#closed) return this.#interruptAndSendReceipt(control);
+    const wait = this.#ensureStopControl(control);
+    const closed = await this.#closedFirst(wait);
+    if (closed || this.#closed) return this.#interruptAndSendReceipt(control);
+    await this.#settlePriority(chatId);
+    return this.#interruptAndSendReceipt(
+      this.#store.getControl(request.operationId) ?? control
+    );
+  }
+
+  #assertPriorityControl(
+    control: import('./store.js').ChatControlRow,
+    chatId: string,
+    inputId: string,
+    expectedCurrentInputId: string,
+    requestHash: string
+  ): void {
+    const receipt = parsePriorityControlReceipt(control.receiptJson);
+    if (
+      control.chatId !== chatId ||
+      control.kind !== 'stop' ||
+      control.requestHash !== requestHash ||
+      receipt === undefined ||
+      receipt.inputId !== inputId ||
+      receipt.expectedCurrentInputId !== expectedCurrentInputId
+    ) {
+      throw new ChatModuleError(
+        'operation_conflict',
+        'The interrupt-and-send operation id was already used with a different target.',
+        'operation_conflict'
+      );
+    }
+  }
+
+  #throwInterruptAndSendAdmission(status: string): never {
+    switch (status) {
+      case 'target_changed':
+        throw new ChatModuleError(
+          'chat_busy',
+          'The expected current input is no longer active.',
+          'interrupt_target_changed'
+        );
+      case 'chat_not_running':
+        throw new ChatModuleError(
+          'chat_busy',
+          'The chat has no active input to interrupt.',
+          'chat_not_running'
+        );
+      case 'input_not_found':
+        throw new ChatModuleError('input_not_found', 'The input was not found.', 'input_not_found');
+      case 'input_not_message':
+        throw new ChatModuleError(
+          'input_not_editable',
+          'Only a pending message can be promoted.',
+          'directory_command_not_prioritizable'
+        );
+      case 'input_not_pending':
+        throw new ChatModuleError(
+          'input_not_editable',
+          'Only a pending message can be promoted.',
+          'input_not_editable'
+        );
+      case 'priority_in_progress':
+        throw new ChatModuleError(
+          'operation_conflict',
+          'A priority operation is already active.',
+          'priority_in_progress'
+        );
+      case 'stop_in_progress':
+        throw new ChatModuleError(
+          'operation_conflict',
+          'A stop is already being processed.',
+          'stop_in_progress'
+        );
+      case 'queue_paused':
+        throw new ChatModuleError(
+          'chat_busy',
+          'The queue is independently paused.',
+          'queue_paused'
+        );
+      default:
+        throw new ChatModuleError(
+          'operation_conflict',
+          'The interrupt-and-send operation could not be persisted.',
+          'operation_conflict'
+        );
+    }
+  }
+
+  #interruptAndSendReceipt(
+    control: import('./store.js').ChatControlRow
+  ): ChatInterruptAndSendReceipt {
+    const receipt = parsePriorityControlReceipt(control.receiptJson);
+    if (receipt === undefined) {
+      throw new ChatModuleError(
+        'operation_conflict',
+        'The interrupt-and-send control has no receipt.',
+        'operation_conflict'
+      );
+    }
+    const input = this.#store.getInputInChat(control.chatId, receipt.inputId);
+    if (input === undefined) {
+      throw new ChatModuleError('input_not_found', 'The input was not found.', 'input_not_found');
+    }
+    return {
+      operationId: control.operationId,
+      chatId: control.chatId,
+      inputId: input.inputId,
+      stop: {
+        operationId: control.operationId,
+        chatId: control.chatId,
+        status: control.status as ChatStopReceipt['status'],
+        ...(receipt.reasonCode === undefined ? {} : { reasonCode: receipt.reasonCode })
+      },
+      input: toInputView(input),
+      priority: this.#priorityState(control, receipt, input)
+    };
+  }
+
+  #priorityState(
+    control: import('./store.js').ChatControlRow,
+    receipt: import('./store.js').ChatPriorityControlReceipt,
+    input: ChatInputRow
+  ): ChatPriorityState {
+    if (receipt.priority === 'consumed' || receipt.priority === 'cancelled') {
+      return receipt.priority;
+    }
+    if (
+      input.priorityOperationId === control.operationId &&
+      this.#store.hasBlockingDirectoryBefore(control.chatId, input.queueOrder)
+    ) {
+      return 'waiting_directory';
+    }
+    return receipt.priority === 'waiting_directory' ? 'waiting_directory' : 'selected';
+  }
+
+  async #settlePriority(chatId: string): Promise<boolean> {
+    const operationId = this.#store.activePriorityOperationId(chatId);
+    if (operationId === undefined) return false;
+    const control = this.#store.getControl(operationId);
+    const receipt = parsePriorityControlReceipt(control?.receiptJson);
+    if (control === undefined || receipt === undefined) {
+      const input = this.#store.priorityInput(operationId);
+      if (input !== undefined) {
+        this.#store.cancelPriorityForInput(chatId, input.inputId, 'priority_control_missing');
+        await this.#appendRecord(chatId, 'queue.priority_cancelled', {
+          inputId: input.inputId,
+          operationId,
+          reasonCode: 'priority_control_missing'
+        });
+      }
+      return false;
+    }
+    if (control.status === 'accepted') return false;
+    if (control.status === 'failed' || control.status === 'unknown') {
+      await this.#cancelPriority(control, `stop_${control.status}`);
+      return false;
+    }
+    if (control.status !== 'stopped') return false;
+    const target =
+      control.targetInputId === undefined
+        ? undefined
+        : this.#store.getInputInChat(chatId, control.targetInputId);
+    const chat = this.#store.getChat(chatId);
+    const noCurrent =
+      chat !== undefined &&
+      chat.currentInputId === undefined &&
+      chat.currentExecutionId === undefined;
+    const interrupted =
+      target?.kind === 'message' && target.status === 'interrupted';
+    const directoryCommitted =
+      target?.kind === 'directory_command' && target.status === 'succeeded';
+    const targetBusy =
+      receipt.priorityReleaseReason === 'target_start_busy' &&
+      target?.status === 'pending';
+    if (
+      (receipt.priority === 'selected' || receipt.priority === 'waiting_directory') &&
+      (receipt.priorityReason === 'execution_interrupted' ||
+        receipt.priorityReason === 'directory_committed' ||
+        receipt.priorityReason === 'target_start_busy')
+    ) {
+      return false;
+    }
+    if (noCurrent && (interrupted || directoryCommitted || targetBusy)) {
+      const reasonCode = interrupted
+        ? 'execution_interrupted'
+        : directoryCommitted
+          ? 'directory_committed'
+          : 'target_start_busy';
+      if (this.#store.releasePriority(operationId, reasonCode)) {
+        await this.#appendRecord(chatId, 'queue.priority_ready', {
+          inputId: receipt.inputId,
+          operationId,
+          reasonCode
+        });
+        this.#ensureLoop();
+        return true;
+      }
+    }
+    const cancelReason = interrupted
+      ? 'execution_interrupted'
+      : target === undefined
+        ? 'target_missing'
+        : target.kind === 'directory_command' && target.status === 'rejected'
+          ? 'directory_refused'
+          : target.status === 'unknown'
+            ? 'target_unknown'
+            : target.status === 'failed'
+              ? 'execution_failed'
+              : 'execution_terminal';
+    await this.#cancelPriority(control, cancelReason);
+    return false;
+  }
+
+  async #cancelPriority(
+    control: import('./store.js').ChatControlRow,
+    reasonCode: string
+  ): Promise<void> {
+    const inputId = this.#store.cancelPriorityForOperation(control.operationId, reasonCode);
+    if (inputId === undefined) return;
+    await this.#appendRecord(control.chatId, 'queue.priority_cancelled', {
+      inputId,
+      operationId: control.operationId,
+      reasonCode
+    });
+  }
+
   async #ensureStopControl(control: import('./store.js').ChatControlRow): Promise<void> {
     if (control.status !== 'accepted') return;
     const chat = this.#store.getChat(control.chatId);
@@ -1123,19 +1435,26 @@ export class ChatServiceImpl implements ChatService {
             ? ['succeeded', 'rejected', 'failed', 'interrupted'].includes(target.status)
             : target.status === 'rejected' && target.operationId === undefined)
         ) {
-          const receipt: ChatStopReceipt = {
+          const receipt: Record<string, unknown> = {
             operationId: control.operationId,
             chatId: control.chatId,
             status: 'stopped',
-            reasonCode: 'target_not_started'
+            reasonCode: 'target_not_started',
+            ...(target.kind === 'directory_command' && target.status === 'succeeded'
+              ? { priorityReleaseReason: 'directory_committed' }
+              : {})
           };
-          this.#store.updateControlUnlessTerminal(control.operationId, 'stopped', { ...receipt });
+          this.#store.updateControlUnlessTerminal(control.operationId, 'stopped', receipt);
+          await this.#settlePriority(control.chatId);
         }
         return;
       }
       if (targetExecutionId === undefined && chat.currentExecutionId !== undefined) {
-        this.#store.setControlTargetExecution(control.operationId, chat.currentExecutionId);
-        targetExecutionId = chat.currentExecutionId;
+        const targetInput = this.#store.getInputInChat(control.chatId, control.targetInputId);
+        if (targetInput?.kind !== 'directory_command') {
+          this.#store.setControlTargetExecution(control.operationId, chat.currentExecutionId);
+          targetExecutionId = chat.currentExecutionId;
+        }
       }
     }
     if (targetExecutionId === undefined) {
@@ -1147,6 +1466,7 @@ export class ChatServiceImpl implements ChatService {
           reasonCode: 'queue_paused'
         };
         this.#store.updateControlUnlessTerminal(control.operationId, receipt.status, { ...receipt });
+        await this.#settlePriority(control.chatId);
       }
       return;
     }
@@ -1179,6 +1499,7 @@ export class ChatServiceImpl implements ChatService {
       }
       this.#store.updateControlUnlessTerminal(control.operationId, receipt.status, { ...receipt });
       await this.#appendRecord(chat.chatId, 'stop.result', { ...receipt });
+      await this.#settlePriority(control.chatId);
     } finally {
       this.#interrupting.delete(control.operationId);
     }
@@ -1190,6 +1511,7 @@ export class ChatServiceImpl implements ChatService {
     if (chat.status === 'archived') {
       throw new ChatModuleError('chat_archived', 'Archived chats are read-only.', 'chat_archived');
     }
+    const cancelled = this.#store.cancelAllPriorities(chatId, 'manual_resume');
     const row = this.#store.setQueuePaused(chatId, false);
     if (!row) throw new ChatModuleError('chat_not_found', 'The chat was not found.');
     if (chat.currentExecutionId !== undefined || chat.currentInputId !== undefined) {
@@ -1197,6 +1519,12 @@ export class ChatServiceImpl implements ChatService {
     }
     this.#store.clearStopOperation(chatId);
     this.#store.resetBusyAttempts(chatId);
+    if (cancelled.length > 0) {
+      await this.#appendRecord(chatId, 'queue.priority_cancelled', {
+        inputIds: cancelled,
+        reasonCode: 'manual_resume'
+      });
+    }
     await this.#appendRecord(chatId, 'queue.resumed', { revision: row.revision });
     if (this.#closed) return { chatId, queuePaused: false, revision: row.revision };
     this.#kick(chatId);
@@ -1362,6 +1690,7 @@ export class ChatServiceImpl implements ChatService {
     if (this.#closed || this.#advancing.has(chatId)) return;
     this.#advancing.add(chatId);
     try {
+      await this.#settlePriority(chatId);
       const chat = this.#store.getChat(chatId);
       if (!chat || chat.status === 'archived') return;
       if (chat.currentExecutionId !== undefined) {
@@ -1491,6 +1820,7 @@ export class ChatServiceImpl implements ChatService {
         attempt: fact.attempt,
         reasonCode: fact.reasonCode
       });
+      await this.#settlePriority(chat.chatId);
       return;
     }
     await this.#appendRecord(chat.chatId, 'runtime.unknown', {
@@ -1498,6 +1828,7 @@ export class ChatServiceImpl implements ChatService {
       operationId: input.operationId,
       reasonCode: fact.reasonCode
     });
+    await this.#settlePriority(chat.chatId);
   }
 
   async #consumeEvents(
@@ -1604,8 +1935,16 @@ export class ChatServiceImpl implements ChatService {
           });
           if (this.#closed) return;
         }
+        const released = await this.#settlePriority(chat.chatId);
+        if (this.#closed) return;
         const current = this.#store.getChat(chat.chatId);
-        if (current && snapshot.state === 'succeeded' && !current.queuePaused) {
+        if (
+          current &&
+          !current.queuePaused &&
+          current.currentInputId === undefined &&
+          current.currentExecutionId === undefined &&
+          (snapshot.state === 'succeeded' || released)
+        ) {
           await this.#dispatch(current);
         }
       } else if (snapshot.state === 'unknown') {
@@ -1743,6 +2082,8 @@ export class ChatServiceImpl implements ChatService {
         toDirectory: targetDirectory
       });
       if (this.#closed) return 'done';
+      await this.#settlePriority(currentChat.chatId);
+      if (this.#closed) return 'done';
       return this.#directoryCanContinue(currentChat.chatId);
     }
 
@@ -1823,6 +2164,8 @@ export class ChatServiceImpl implements ChatService {
       toDirectory: targetDirectory
     });
     if (this.#closed) return 'done';
+    await this.#settlePriority(currentChat.chatId);
+    if (this.#closed) return 'done';
     return this.#directoryCanContinue(currentChat.chatId);
   }
 
@@ -1860,6 +2203,7 @@ export class ChatServiceImpl implements ChatService {
         operationId,
         reasonCode
       });
+      await this.#settlePriority(chatId);
     }
     return 'done';
   }
@@ -1953,6 +2297,8 @@ export class ChatServiceImpl implements ChatService {
         });
       }
       if (this.#closed) return 'done';
+      await this.#settlePriority(row.chatId);
+      if (this.#closed) return 'done';
       return this.#directoryCanContinue(row.chatId);
     }
     if (verification.status === 'rejected') {
@@ -1994,7 +2340,11 @@ export class ChatServiceImpl implements ChatService {
     if (this.#closed || chat.status === 'archived' || chat.queuePaused) return;
     if (chat.currentInputId !== undefined || chat.currentExecutionId !== undefined) return;
     const operationId = this.#idFactory();
-    const input = this.#store.claimHead(chat.chatId, operationId);
+    const input = this.#store.claimHead(
+      chat.chatId,
+      operationId,
+      chat.stopOperationId
+    );
     if (!input) return;
     if (input.kind === 'directory_command') {
       const outcome = await this.#executeDirectoryCommand(chat, input, operationId);
@@ -2147,6 +2497,7 @@ export class ChatServiceImpl implements ChatService {
             reasonCode: fact.reasonCode
           });
         }
+        await this.#settlePriority(chat.chatId);
       }
     } catch (error) {
       if (this.#closed) return;
@@ -2182,7 +2533,10 @@ export class ChatServiceImpl implements ChatService {
         input.inputId,
         operationId,
         new Date(Date.parse(this.#now()) + delay).toISOString(),
-        { convergeStopReason: 'target_not_started' }
+        {
+          convergeStopReason: 'target_not_started',
+          priorityReleaseReason: 'target_start_busy'
+        }
       );
       if (!applied) return undefined;
       return {

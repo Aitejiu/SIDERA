@@ -155,5 +155,9 @@ export const chatMigrations: readonly ModuleMigration[] = [
       `CREATE INDEX chat_directory_commands_chat_idx
        ON chat_directory_commands(chat_id, status);`
     ]
+  },
+  {
+    id: '0007-chat-priority-send',
+    statements: [`ALTER TABLE chat_inputs ADD COLUMN priority_operation_id TEXT;`]
   }
 ];
