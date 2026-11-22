@@ -220,7 +220,10 @@ async function readAttachmentBytes(
   const filePath = attachmentPath(root, attachment.chatId, attachment.attachmentId);
   let handle;
   try {
-    handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    handle = await open(
+      filePath,
+      constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW
+    );
   } catch {
     throw new ChatModuleError(
       'invalid_request',

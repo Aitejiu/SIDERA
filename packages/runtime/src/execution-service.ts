@@ -386,6 +386,14 @@ export class RuntimeExecutionService {
     }
     const images = assertImages(request.input?.images);
     const text = assertText(request.input?.text, images.length > 0);
+    if (images.length > 0) {
+      const kind = this.#store.getInstallation(request.runtimeId)?.kind;
+      if (kind !== 'pi') {
+        return this.#receipt(request.operationId, 'rejected', {
+          reasonCode: 'image_input_unsupported'
+        });
+      }
+    }
     const requestedModel = effectiveModel(request.settings);
     if (!requestedModel) {
       throw new RuntimeModuleError(

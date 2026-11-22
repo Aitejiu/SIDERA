@@ -262,6 +262,10 @@ export function createWorkbenchModules(
         ? {
             imageCapability: async (request: import('@workbench/chat').ChatImageCapabilityRequest) => {
               try {
+                const installation = await runtime.installations.describe(
+                  request.runtimeId
+                );
+                if (installation.kind !== 'pi') return 'unsupported' as const;
                 const status = await runtime.nativeStatus.inspect({
                   runtimeId: request.runtimeId,
                   providerId: request.providerId

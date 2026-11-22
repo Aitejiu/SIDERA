@@ -32,6 +32,7 @@ const memory = new Map<string, ChatDraftRecord>();
 const persisted = new Map<string, boolean>();
 const availability = new Map<string, ChatDraftAvailability>();
 const edited = new Map<string, boolean>();
+const listeners = new Set<(chatId: string) => void>();
 
 function storage(): Storage | null {
   try {
@@ -197,12 +198,22 @@ function write(chatId: string, record: ChatDraftRecord): boolean {
   }
 }
 
+function notify(chatId: string): void {
+  for (const listener of listeners) listener(chatId);
+}
+
 function store(chatId: string, record: ChatDraftRecord): ChatDraftRecord {
   memory.set(chatId, record);
   edited.set(chatId, true);
   availability.set(chatId, 'present');
   write(chatId, record);
+  notify(chatId);
   return record;
+}
+
+export function subscribeChatDraft(listener: (chatId: string) => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
 }
 
 /**
@@ -299,6 +310,7 @@ export function clearChatDraft(chatId: string): boolean {
   memory.set(chatId, record);
   edited.set(chatId, false);
   availability.set(chatId, 'present');
+  notify(chatId);
   return true;
 }
 
@@ -324,6 +336,7 @@ export function restoreChatDraft(
   memory.set(chatId, record);
   edited.set(chatId, false);
   availability.set(chatId, 'present');
+  notify(chatId);
   return record;
 }
 

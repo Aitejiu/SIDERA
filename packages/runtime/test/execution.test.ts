@@ -276,6 +276,25 @@ async function allEvents(run: Harness, executionId: string) {
 }
 
 describe('W04B persistent execution gateway', () => {
+  it('rejects images for a non-Pi adapter before any Native prompt', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root);
+    const runtimeId = await registered(run);
+    const png = Buffer.concat([
+      Buffer.from('89504e470d0a1a0a', 'hex'),
+      Buffer.from('synthetic')
+    ]);
+    const receipt = await start(run, runtimeId, {
+      text: '',
+      images: [{ mimeType: 'image/png', data: png }]
+    });
+    expect(receipt.status).toBe('rejected');
+    expect(receipt.reasonCode).toBe('image_input_unsupported');
+    expect(run.server.prompts).toHaveLength(0);
+    await run.runtime.close();
+  });
+
   it('uses ascending msg_ input ids, queue delivery and verifies Inbox identity', async () => {
     const root = temporaryDirectory();
     temporaryDirectories.push(root);

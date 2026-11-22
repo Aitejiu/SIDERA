@@ -1098,6 +1098,142 @@ describe('W10 D1 draft recovery boundaries', () => {
     );
   });
 
+  it('does not mark a receipt ready when its attachment id is missing', async () => {
+    api.uploadAttachment.mockResolvedValue({
+      attachmentId: undefined,
+      chatId: chatValue.chatId,
+      clientUploadId: 'missing-id',
+      filename: 'bad.txt',
+      contentType: 'text/plain; charset=utf-8',
+      sizeBytes: 3,
+      sha256: 'a'.repeat(64),
+      createdAt: '2026-11-21T00:00:00.000Z',
+      updatedAt: '2026-11-21T00:00:00.000Z'
+    });
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.upload(
+      screen.getByLabelText('选择附件文件'),
+      new File(['bad'], 'bad.txt', { type: 'text/plain' })
+    );
+    expect(await screen.findByText('待核对')).toBeVisible();
+    expect(fileStore.delete).not.toHaveBeenCalled();
+    expect(loadChatDraft(chatValue.chatId).attachments[0]?.status).not.toBe('ready');
+  });
+
+  it('does not accept a checked receipt with a different digest', async () => {
+    api.uploadAttachment.mockRejectedValue(new Error('lost'));
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.upload(
+      screen.getByLabelText('选择附件文件'),
+      new File(['digest'], 'digest.txt', { type: 'text/plain' })
+    );
+    const attachment = loadChatDraft(chatValue.chatId).attachments[0]!;
+    const expected = createHash('sha256').update('digest').digest('hex');
+    updateChatDraft(chatValue.chatId, loadChatDraft(chatValue.chatId).text, [], 0, [
+      { ...attachment, status: 'unknown', sha256: expected }
+    ]);
+    cleanup();
+    renderWorkspace();
+    api.getAttachment.mockResolvedValue({
+      attachmentId: 'c1c1c1c1-c1c1-41c1-81c1-c1c1c1c1c1c1',
+      chatId: chatValue.chatId,
+      clientUploadId: attachment.clientUploadId,
+      filename: attachment.filename,
+      contentType: attachment.contentType,
+      sizeBytes: attachment.sizeBytes,
+      sha256: expected.replace(/.$/, expected.endsWith('0') ? '1' : '0'),
+      createdAt: '2026-11-21T00:00:00.000Z',
+      updatedAt: '2026-11-21T00:00:00.000Z'
+    });
+    await user.click(screen.getByRole('button', { name: '核对' }));
+    await waitFor(() => expect(screen.getByText(/附件核对失败/)).toBeVisible());
+    expect(loadChatDraft(chatValue.chatId).attachments[0]?.status).toBe('unknown');
+  });
+
+  it('shows attachment metadata on history and allows empty text when attachments exist', async () => {
+    data.inputs = [
+      {
+        inputId: 'history-attachment',
+        chatId: chatValue.chatId,
+        kind: 'message',
+        text: '',
+        status: 'succeeded',
+        queueOrder: 1,
+        revision: 2,
+        attachments: [
+          {
+            attachmentId: 'd1d1d1d1-d1d1-41d1-81d1-d1d1d1d1d1d1',
+            chatId: chatValue.chatId,
+            clientUploadId: 'history-upload',
+            filename: 'report.txt',
+            contentType: 'text/plain; charset=utf-8',
+            sizeBytes: 12,
+            sha256: 'e'.repeat(64),
+            createdAt: '2026-11-21T00:00:00.000Z',
+            updatedAt: '2026-11-21T00:00:00.000Z'
+          }
+        ],
+        createdAt: '2026-11-21T00:00:00.000Z',
+        updatedAt: '2026-11-21T00:00:00.000Z'
+      }
+    ];
+    renderWorkspace();
+    expect(screen.getByText('report.txt')).toBeVisible();
+    expect(screen.getByText(/text\/plain.*12 B/)).toBeVisible();
+
+    data.inputs = [
+      {
+        ...data.inputs[0],
+        inputId: 'pending-attachment',
+        status: 'pending'
+      }
+    ];
+    cleanup();
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: '编辑' }));
+    await user.clear(screen.getByLabelText('编辑排队中的消息'));
+    expect(screen.getByRole('button', { name: '保存' })).toBeEnabled();
+  });
+
+  it('refreshes a remounted A when its upload completes while B is open', async () => {
+    let resolveUpload: ((value: unknown) => void) | undefined;
+    api.uploadAttachment.mockImplementation(
+      async () =>
+        await new Promise((resolve) => {
+          resolveUpload = resolve;
+        })
+    );
+    const user = userEvent.setup();
+    const first = renderWorkspace();
+    await user.upload(
+      screen.getByLabelText('选择附件文件'),
+      new File(['late a'], 'late-a.txt', { type: 'text/plain' })
+    );
+    await waitFor(() => expect(resolveUpload).toBeDefined());
+    first.unmount();
+    const chatB = { ...chatValue, chatId: 'chat-late-b', title: 'Late B' } as ChatSummary;
+    const second = renderWorkspace(chatB);
+    second.unmount();
+    renderWorkspace(chatValue);
+    await waitFor(() => expect(screen.getByText('待核对')).toBeVisible());
+    const attachment = loadChatDraft(chatValue.chatId).attachments[0]!;
+    resolveUpload!({
+      attachmentId: 'e1e1e1e1-e1e1-41e1-81e1-e1e1e1e1e1e1',
+      chatId: chatValue.chatId,
+      clientUploadId: attachment.clientUploadId,
+      filename: attachment.filename,
+      contentType: attachment.contentType,
+      sizeBytes: attachment.sizeBytes,
+      sha256: createHash('sha256').update('late a').digest('hex'),
+      createdAt: '2026-11-21T00:00:00.000Z',
+      updatedAt: '2026-11-21T00:00:00.000Z'
+    });
+    await waitFor(() => expect(screen.getByText('已暂存')).toBeVisible());
+  });
+
   it('keeps an unknown upload by original id and checks it without auto retry', async () => {
     api.uploadAttachment.mockRejectedValue(new Error('network lost'));
     const user = userEvent.setup();

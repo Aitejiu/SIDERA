@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   existsSync,
@@ -260,6 +261,29 @@ describe('W10 A2a staged attachment content', () => {
     }
   });
 
+  it('reports attachment-only admission as in flight and clears it after success', async () => {
+    const run = await fixture();
+    try {
+      const attachment = await run.service.stageAttachment(
+        run.chatId,
+        upload('b4b4b4b4-b4b4-44b4-84b4-b4b4b4b4b4b4', 'inflight.txt', 'IN FLIGHT\n')
+      );
+      const submission = run.service.submit(run.chatId, {
+        inputId: 'b5b5b5b5-b5b5-45b5-85b5-b5b5b5b5b5b5',
+        kind: 'message',
+        text: '',
+        attachmentIds: [attachment.attachmentId]
+      });
+      await expect(
+        run.service.readInput(run.chatId, 'b5b5b5b5-b5b5-45b5-85b5-b5b5b5b5b5b5')
+      ).rejects.toMatchObject({ reasonCode: 'input_in_flight' });
+      await expect(submission).resolves.toMatchObject({ status: 'accepted' });
+      await run.service.readInput(run.chatId, 'b5b5b5b5-b5b5-45b5-85b5-b5b5b5b5b5b5');
+    } finally {
+      await close(run);
+    }
+  });
+
   it('passes validated PNG bytes to Runtime with empty text and no placeholder', async () => {
     const run = await fixture({ imageCapability: async () => 'supported' });
     try {
@@ -344,6 +368,37 @@ describe('W10 A2a staged attachment content', () => {
       expect(view.text).toBe('');
       expect(view.attachments).toEqual([attachment]);
       expect(JSON.stringify(view)).not.toContain('real body');
+    } finally {
+      await close(run);
+    }
+  });
+
+  it('rejects a FIFO replacement without blocking the attachment reader', async () => {
+    const run = await fixture();
+    try {
+      const attachment = await run.service.stageAttachment(
+        run.chatId,
+        upload('b6b6b6b6-b6b6-46b6-86b6-b6b6b6b6b6b6', 'fifo.txt', 'FIFO\n')
+      );
+      const file = path.join(run.attachments, run.chatId, attachment.attachmentId);
+      unlinkSync(file);
+      execFileSync('mkfifo', [file]);
+      const rejection = await Promise.race([
+        run.service
+          .submit(run.chatId, {
+            inputId: 'b7b7b7b7-b7b7-47b7-87b7-b7b7b7b7b7b7',
+            kind: 'message',
+            text: '',
+            attachmentIds: [attachment.attachmentId]
+          })
+          .then(
+            () => 'accepted',
+            (error: unknown) => error
+          ),
+        new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 1_000))
+      ]);
+      expect(rejection).toMatchObject({ reasonCode: 'attachment_unavailable' });
+      expect(await run.service.inputs(run.chatId)).toHaveLength(0);
     } finally {
       await close(run);
     }

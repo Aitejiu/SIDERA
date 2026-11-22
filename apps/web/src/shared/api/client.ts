@@ -94,33 +94,6 @@ async function request<T>(
   return parsed as T;
 }
 
-async function rawRequest<T>(path: string, init: RequestInit): Promise<T> {
-  const response = await fetch(path, { ...init, credentials: 'same-origin' });
-  const text = await response.text();
-  let parsed: unknown;
-  try {
-    parsed = text === '' ? undefined : JSON.parse(text);
-  } catch {
-    parsed = undefined;
-  }
-  if (!response.ok) {
-    const record = parsed && typeof parsed === 'object' ? (parsed as Json) : {};
-    const reasonCode =
-      typeof record.error === 'string' && record.error !== ''
-        ? record.error
-        : `http_${response.status}`;
-    const message =
-      typeof record.message === 'string' && record.message !== ''
-        ? record.message
-        : `请求失败（${response.status}）。`;
-    throw new ApiError(response.status, reasonCode, message);
-  }
-  if (parsed && typeof parsed === 'object' && 'data' in parsed) {
-    return (parsed as { data: T }).data;
-  }
-  return parsed as T;
-}
-
 export const chatApi = {
   listChats: (includeArchived = false) =>
     request<readonly ChatSummary[]>(`/api/chats${includeArchived ? '?includeArchived=1' : ''}`),
@@ -144,7 +117,7 @@ export const chatApi = {
     chatId: string,
     input: { clientUploadId: string; filename: string; blob: Blob }
   ) =>
-    rawRequest<ChatAttachment>(`/api/chats/${chatId}/attachments`, {
+    request<ChatAttachment>(`/api/chats/${chatId}/attachments`, {
       method: 'POST',
       headers: {
         'content-type': 'application/octet-stream',
@@ -154,7 +127,7 @@ export const chatApi = {
       body: input.blob
     }),
   getAttachment: (chatId: string, clientUploadId: string) =>
-    rawRequest<ChatAttachment>(
+    request<ChatAttachment>(
       `/api/chats/${chatId}/attachments?clientUploadId=${encodeURIComponent(clientUploadId)}`,
       { method: 'GET' }
     ),
