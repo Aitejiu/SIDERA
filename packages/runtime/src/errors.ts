@@ -10,6 +10,8 @@ export class RuntimeModuleError extends Error {
   readonly reasonCode?: string;
   /** Stable owned native reference for an operation that still needs reconciliation. */
   readonly nativeSessionRef?: NativeSessionRef;
+  /** Set by the owned move path so callers need not infer POST phase from reason text. */
+  moveDisposition?: 'refused' | 'unresolved';
 
   constructor(
     code: RuntimeModuleErrorCode,

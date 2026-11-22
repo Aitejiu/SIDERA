@@ -16,6 +16,10 @@ function databaseThrough(count = runtimeMigrations.length): Database.Database {
   return db;
 }
 
+function applyMoveAttribution(db: Database.Database): void {
+  for (const statement of runtimeMigrations.at(-1)!.statements) db.exec(statement);
+}
+
 function insertSession(db: Database.Database, directory: string): void {
   db.prepare(
     `INSERT INTO runtime_sessions
@@ -135,6 +139,7 @@ describe('runtime move reservation store transitions', () => {
       '2026-11-12T00:00:00.000Z'
     );
     for (const statement of runtimeMigrations[2]!.statements) db.exec(statement);
+    applyMoveAttribution(db);
     const store = new RuntimeStore(db as unknown as RuntimeDatabase);
     const pending = store.getPendingMove(SESSION_ID)!;
 
@@ -157,7 +162,7 @@ describe('runtime move reservation store transitions', () => {
   });
 
   it('backfills reservation identity for a pre-0003 pending move without losing it', () => {
-    expect(RUNTIME_SCHEMA_VERSION).toBe(10);
+    expect(RUNTIME_SCHEMA_VERSION).toBe(11);
     const db = databaseThrough(2);
     insertSession(db, '/d0');
     db.prepare(
@@ -176,6 +181,7 @@ describe('runtime move reservation store transitions', () => {
     );
 
     for (const statement of runtimeMigrations[2]!.statements) db.exec(statement);
+    applyMoveAttribution(db);
     const store = new RuntimeStore(db as unknown as RuntimeDatabase);
     const upgraded = store.getPendingMove(SESSION_ID);
     expect(upgraded).toMatchObject({
@@ -422,6 +428,7 @@ describe('runtime session claims and terminal immutability', () => {
     }
     {
       const db = databaseThrough(4);
+      applyMoveAttribution(db);
       insertSession(db, '/d0');
       const store = new RuntimeStore(db as unknown as RuntimeDatabase);
       const reservation = randomUUID();
@@ -501,5 +508,44 @@ describe('runtime session claims and terminal immutability', () => {
       state: 'succeeded',
       claimActive: false
     });
+  });
+
+  it('adds nullable move attribution without inferring old rows', () => {
+    const db = databaseThrough(runtimeMigrations.length - 1);
+    insertSession(db, '/old');
+    db.prepare(
+      `INSERT INTO runtime_session_moves
+       (native_session_id, runtime_id, scope_id, from_directory, target_directory,
+        reservation_id, state, requested_at, updated_at)
+       VALUES (?, ?, ?, '/old', '/new', 'old-reservation', 'pending', ?, ?)`
+    ).run(
+      SESSION_ID,
+      '11111111-1111-4111-8111-111111111111',
+      '22222222-2222-4222-8222-222222222222',
+      '2026-11-12T00:00:00.000Z',
+      '2026-11-12T00:00:00.000Z'
+    );
+    for (const statement of runtimeMigrations.at(-1)!.statements) db.exec(statement);
+    const store = new RuntimeStore(db as unknown as RuntimeDatabase);
+    expect(store.getPendingMove(SESSION_ID)?.attemptId).toBeUndefined();
+    expect(store.getMoveReceipt(SESSION_ID)).toBeUndefined();
+
+    const attemptId = randomUUID();
+    const reservationId = randomUUID();
+    expect(
+      store.tryReserveMove({
+        nativeSessionId: SESSION_ID,
+        runtimeId: '11111111-1111-4111-8111-111111111111',
+        scopeId: '22222222-2222-4222-8222-222222222222',
+        fromDirectory: '/old',
+        targetDirectory: '/new',
+        reservationId,
+        attemptId,
+        state: 'pending',
+        requestedAt: '2026-11-12T00:00:00.000Z',
+        updatedAt: '2026-11-12T00:00:00.000Z'
+      })
+    ).toBe(false);
+    expect(store.getPendingMove(SESSION_ID)?.attemptId).toBeUndefined();
   });
 });

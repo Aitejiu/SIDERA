@@ -3602,15 +3602,49 @@ describe('W04B persistent execution gateway', () => {
     const reference = first.nativeSessionRef!;
     const fromDirectory = realpathSync(root);
     const targetDirectory = realpathSync(target);
+    const attemptA = operationId();
+    const attemptB = operationId();
     await expect(
-      run.runtime.executions.moveSession(reference, targetDirectory)
-    ).rejects.toMatchObject({ reasonCode: 'session_move_unconfirmed' });
+      run.runtime.executions.moveSessionForAttempt(reference, targetDirectory, attemptA)
+    ).resolves.toMatchObject({
+      status: 'unresolved',
+      reasonCode: 'session_move_unconfirmed'
+    });
     expect(run.server.moves).toBe(1);
+    await expect(
+      run.runtime.executions.verifySessionMove({
+        reference,
+        attemptId: attemptB,
+        fromDirectory,
+        targetDirectory
+      })
+    ).resolves.toEqual({
+      status: 'unresolved',
+      reasonCode: 'session_move_attempt_mismatch'
+    });
+    run.db
+      .prepare('UPDATE runtime_session_moves SET attempt_id = NULL WHERE native_session_id = ?')
+      .run(reference.sessionId);
+    await expect(
+      run.runtime.executions.verifySessionMove({
+        reference,
+        attemptId: attemptA,
+        fromDirectory,
+        targetDirectory
+      })
+    ).resolves.toEqual({
+      status: 'unresolved',
+      reasonCode: 'session_move_attempt_mismatch'
+    });
+    run.db
+      .prepare('UPDATE runtime_session_moves SET attempt_id = ? WHERE native_session_id = ?')
+      .run(attemptA, reference.sessionId);
     const originalMetadata = nativeSession!.metadata;
     nativeSession!.metadata = { ...originalMetadata, owner: 'other-owner' };
     await expect(
       run.runtime.executions.verifySessionMove({
         reference,
+        attemptId: attemptA,
         fromDirectory,
         targetDirectory
       })
@@ -3626,10 +3660,14 @@ describe('W04B persistent execution gateway', () => {
     await expect(
       run.runtime.executions.verifySessionMove({
         reference,
+        attemptId: attemptA,
         fromDirectory,
         targetDirectory
       })
-    ).rejects.toMatchObject({ reasonCode: 'session_read_denied' });
+    ).resolves.toEqual({
+      status: 'unresolved',
+      reasonCode: 'session_read_denied'
+    });
     expect(
       run.server.requests.filter((entry) => entry.startsWith('GET /api/session/')).length
     ).toBe(readsBefore);
@@ -3638,6 +3676,7 @@ describe('W04B persistent execution gateway', () => {
     await expect(
       run.runtime.executions.verifySessionMove({
         reference,
+        attemptId: attemptA,
         fromDirectory,
         targetDirectory
       })
@@ -3648,14 +3687,175 @@ describe('W04B persistent execution gateway', () => {
       directory: targetDirectory
     });
     expect(run.server.moves).toBe(1);
+    const readsAfterConfirm = run.server.requests.filter((entry) =>
+      entry.startsWith('GET /api/session/')
+    ).length;
+    denyRead = true;
     await expect(
       run.runtime.executions.verifySessionMove({
         reference,
+        attemptId: attemptA,
+        fromDirectory,
+        targetDirectory
+      })
+    ).resolves.toEqual({
+      status: 'unresolved',
+      reasonCode: 'session_read_denied'
+    });
+    denyRead = false;
+    expect(
+      run.server.requests.filter((entry) => entry.startsWith('GET /api/session/')).length
+    ).toBe(readsAfterConfirm);
+    await expect(
+      run.runtime.executions.verifySessionMove({
+        reference,
+        attemptId: attemptA,
         fromDirectory,
         targetDirectory
       })
     ).resolves.toMatchObject({ status: 'confirmed', directory: targetDirectory });
+    expect(
+      run.server.requests.filter((entry) => entry.startsWith('GET /api/session/')).length
+    ).toBe(readsAfterConfirm);
+    await expect(
+      run.runtime.executions.verifySessionMove({
+        reference,
+        attemptId: attemptB,
+        fromDirectory,
+        targetDirectory
+      })
+    ).resolves.toMatchObject({ status: 'unresolved' });
     expect(run.server.moves).toBe(1);
+    run.db
+      .prepare(
+        'UPDATE runtime_sessions SET last_move_receipt_json = NULL WHERE native_session_id = ?'
+      )
+      .run(reference.sessionId);
+    await expect(
+      run.runtime.executions.verifySessionMove({
+        reference,
+        attemptId: attemptA,
+        fromDirectory,
+        targetDirectory
+      })
+    ).resolves.toMatchObject({
+      status: 'unresolved',
+      reasonCode: 'session_move_not_pending'
+    });
+    await run.runtime.close();
+  });
+
+  it('classifies denied-before-POST as refused and post-POST identity mismatch as unresolved', async () => {
+    const deniedRoot = temporaryDirectory();
+    temporaryDirectories.push(deniedRoot);
+    const deniedTarget = temporaryDirectory();
+    temporaryDirectories.push(deniedTarget);
+    const denied = harness(deniedRoot, {
+      authorizer: {
+        authorize(action) {
+          if (action === 'execution.move') {
+            throw new RuntimeModuleError(
+              'runtime_forbidden',
+              'Host denied the move.',
+              'host_move_denied'
+            );
+          }
+        }
+      }
+    });
+    const deniedRuntime = await registered(denied);
+    const deniedFirst = await start(denied, deniedRuntime, { text: 'denied move' });
+    await waitFor(async () => {
+      const value = await denied.runtime.executions.observe(deniedFirst.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    await expect(
+      denied.runtime.executions.moveSessionForAttempt(
+        deniedFirst.nativeSessionRef!,
+        realpathSync(deniedTarget),
+        operationId()
+      )
+    ).resolves.toEqual({ status: 'refused', reasonCode: 'host_move_denied' });
+    expect(denied.server.moves).toBe(0);
+    await denied.runtime.close();
+
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const target = temporaryDirectory();
+    temporaryDirectories.push(target);
+    const run = harness(root, {
+      hooks: {
+        beforeSessionMove(session) {
+          session.metadata = { ...session.metadata, owner: 'other-owner' };
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const first = await start(run, runtimeId, { text: 'post identity mismatch' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(first.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    await expect(
+      run.runtime.executions.moveSessionForAttempt(
+        first.nativeSessionRef!,
+        realpathSync(target),
+        operationId()
+      )
+    ).resolves.toEqual({
+      status: 'unresolved',
+      reasonCode: 'session_move_identity_mismatch'
+    });
+    expect(run.server.moves).toBe(1);
+    await run.runtime.close();
+  });
+
+  it('classifies a pre-POST identity mismatch as refused without a move POST', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const target = temporaryDirectory();
+    temporaryDirectories.push(target);
+    let mismatch = false;
+    let nativeSession:
+      | import('../src/adapters/opencode/protocol.js').NativeSessionInfo
+      | undefined;
+    const run = harness(root, {
+      hooks: {
+        beforeSessionGet(session) {
+          if (mismatch && session?.id === nativeSession?.id) {
+            return Response.json({
+              data: {
+                ...session,
+                metadata: { ...session.metadata, owner: 'other-owner' }
+              }
+            });
+          }
+          return undefined;
+        },
+        beforeSessionMove(session) {
+          nativeSession = session;
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const first = await start(run, runtimeId, { text: 'precheck identity mismatch' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(first.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    nativeSession = run.server.sessions.get(first.nativeSessionRef!.sessionId);
+    mismatch = true;
+    await expect(
+      run.runtime.executions.moveSessionForAttempt(
+        first.nativeSessionRef!,
+        realpathSync(target),
+        operationId()
+      )
+    ).resolves.toEqual({
+      status: 'refused',
+      reasonCode: 'session_move_precheck_identity_mismatch'
+    });
+    expect(run.server.moves).toBe(0);
     await run.runtime.close();
   });
 

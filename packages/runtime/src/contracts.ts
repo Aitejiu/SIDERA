@@ -58,9 +58,27 @@ export interface NativeSessionMoveResult extends NativeSessionRef {
 
 export interface RuntimeSessionMoveVerificationRequest {
   readonly reference: NativeSessionRef;
+  /** Chat-owned opaque attempt identity, not authority by itself. */
+  readonly attemptId: string;
   readonly fromDirectory: string;
   readonly targetDirectory: string;
 }
+
+export type RuntimeSessionMoveSubmission =
+  | {
+      readonly status: 'confirmed';
+      readonly runtimeId: Uuid;
+      readonly sessionId: string;
+      readonly directory: string;
+    }
+  | {
+      readonly status: 'refused';
+      readonly reasonCode: string;
+    }
+  | {
+      readonly status: 'unresolved';
+      readonly reasonCode: string;
+    };
 
 export type RuntimeSessionMoveVerification =
   | {
@@ -694,8 +712,12 @@ export interface RuntimeNativeSessionService {
   getSession(reference: string | NativeSessionRef): Promise<RuntimeNativeSession>;
   /** Explicit alias for reconciling an unverified owned native id. */
   reconcileSession(reference: string | NativeSessionRef): Promise<RuntimeNativeSession>;
-  moveSession(nativeSessionId: string, directory: string): Promise<RuntimeNativeSession>;
-  verifyMove(
+  moveSession(
+    nativeSessionId: string,
+    directory: string,
+    attemptId?: string
+  ): Promise<RuntimeNativeSession>;
+  verifyMove?(
     request: RuntimeSessionMoveVerificationRequest
   ): Promise<RuntimeSessionMoveVerification>;
   getPermissions(reference: string | NativeSessionRef): Promise<RuntimeSessionPermissionPolicy>;

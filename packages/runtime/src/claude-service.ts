@@ -13,7 +13,6 @@ import type {
   RuntimePreparation,
   RuntimePreparationRequest,
   RuntimePreparationResources,
-  RuntimeSessionMoveVerification,
   RuntimeSessionPermissionPolicy,
   RuntimeSessionPermissionReceipt,
   RuntimeSessionPermissionUpdate
@@ -842,10 +841,6 @@ export class ClaudeNativeService implements RuntimeNativeSessionService, NativeE
 
   async moveSession(): Promise<RuntimeNativeSession> {
     throw new RuntimeModuleError('runtime_unavailable', 'Claude session moves are not supported in this build.', 'claude_session_move_unsupported');
-  }
-
-  async verifyMove(): Promise<RuntimeSessionMoveVerification> {
-    return { status: 'rejected', reasonCode: 'claude_session_move_unsupported' };
   }
 
   async getPermissions(): Promise<RuntimeSessionPermissionPolicy> {

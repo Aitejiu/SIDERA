@@ -12,7 +12,6 @@ import type {
   RuntimePreparation,
   RuntimePreparationRequest,
   RuntimePreparationResources,
-  RuntimeSessionMoveVerification,
   RuntimeSessionPermissionPolicy,
   RuntimeSessionPermissionReceipt,
   RuntimeSessionPermissionUpdate
@@ -967,10 +966,6 @@ export class PiNativeService implements RuntimeNativeSessionService, NativeExecu
 
   async moveSession(): Promise<RuntimeNativeSession> {
     throw new RuntimeModuleError('runtime_unavailable', 'Pi session moves are not supported in this build.', 'pi_session_move_unsupported');
-  }
-
-  async verifyMove(): Promise<RuntimeSessionMoveVerification> {
-    return { status: 'rejected', reasonCode: 'pi_session_move_unsupported' };
   }
 
   async getPermissions(): Promise<RuntimeSessionPermissionPolicy> {

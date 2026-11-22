@@ -71,27 +71,7 @@ import {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const TERMINAL: ReadonlySet<string> = new Set(['succeeded', 'failed', 'interrupted']);
-const DEFINITIVE_MOVE_SUBMISSION_FAILURES: ReadonlySet<string> = new Set([
-  'invalid_request',
-  'runtime_not_found',
-  'runtime_closed',
-  'session_not_found',
-  'session_busy',
-  'session_not_ready',
-  'session_move_pending_conflict',
-  'session_move_reservation_conflict',
-  'session_move_precheck_failed',
-  'session_move_identity_mismatch',
-  'session_move_location_mismatch',
-  'session_move_rejected',
-  'session_runtime_mismatch',
-  'session_identity_mismatch',
-  'process_not_available',
-  'codex_session_move_unsupported',
-  'claude_session_move_unsupported',
-  'pi_session_move_unsupported',
-  'session_move_unsupported'
-]);
+
 
 type StartFailureFact =
   | { readonly kind: 'busy'; readonly attempt: number; readonly reasonCode?: string }
@@ -1641,10 +1621,25 @@ export class ChatServiceImpl implements ChatService {
         parsed.reasonCode
       );
     }
-    const fromDirectory = canonicalProjectRoot(
-      chat.directory ?? this.#defaultWorkspaceDirectory
-    );
-    if (fromDirectory === undefined) {
+    const currentChat = this.#store.getChat(chat.chatId);
+    if (currentChat === undefined || currentChat.status !== 'active') {
+      return this.#failDirectoryCommand(
+        chat.chatId,
+        input.inputId,
+        operationId,
+        'rejected',
+        'chat_archived'
+      );
+    }
+    const hasSession = currentChat.nativeSessionRef !== undefined;
+    const storedFrom = chat.directory ?? this.#defaultWorkspaceDirectory;
+    const absoluteTarget =
+      parsed.path === '~' ||
+      parsed.path.startsWith('~/') ||
+      path.isAbsolute(parsed.path);
+    const canonicalFrom = canonicalProjectRoot(storedFrom);
+    const fromDirectory = canonicalFrom ?? storedFrom;
+    if ((hasSession || !absoluteTarget) && canonicalFrom === undefined) {
       return this.#failDirectoryCommand(
         chat.chatId,
         input.inputId,
@@ -1667,20 +1662,7 @@ export class ChatServiceImpl implements ChatService {
       );
     }
     const targetDirectory = authorized.directory;
-    const currentChat = this.#store.getChat(chat.chatId);
-    if (currentChat === undefined || currentChat.status !== 'active') {
-      return this.#failDirectoryCommand(
-        chat.chatId,
-        input.inputId,
-        operationId,
-        'rejected',
-        'chat_archived'
-      );
-    }
-    if (
-      currentChat.nativeSessionRef === undefined &&
-      this.#store.hasExecutionHistory(currentChat.chatId)
-    ) {
+    if (!hasSession && this.#store.hasExecutionHistory(currentChat.chatId)) {
       return this.#failDirectoryCommand(
         chat.chatId,
         input.inputId,
@@ -1729,27 +1711,35 @@ export class ChatServiceImpl implements ChatService {
     });
     if (begun === undefined || begun.status !== 'moving' || this.#closed) return 'done';
 
-    let moved: import('@workbench/runtime').NativeSessionMoveResult;
+    let moved: import('@workbench/runtime').RuntimeSessionMoveSubmission;
     try {
-      moved = await this.#runtime.moveSession(nativeSessionRef, targetDirectory);
-    } catch (error) {
+      moved = await this.#runtime.moveSessionForAttempt(
+        nativeSessionRef,
+        targetDirectory,
+        operationId
+      );
+    } catch {
       if (this.#closed) return 'done';
-      const reasonCode = errorReason(error, 'session_move_unknown');
-      const status = DEFINITIVE_MOVE_SUBMISSION_FAILURES.has(reasonCode)
-        ? 'rejected'
-        : 'unknown';
       return this.#failDirectoryCommand(
         currentChat.chatId,
         input.inputId,
         operationId,
-        status,
-        reasonCode
+        'unknown',
+        'session_move_unverified'
       );
     }
-    // The Runtime move receipt is the authoritative proof: it already read
-    // back the same owned Session at the requested target. Do not issue a
-    // second general-purpose Session read.
     if (this.#closed) return 'done';
+    if (moved.status !== 'confirmed') {
+      return this.#failDirectoryCommand(
+        currentChat.chatId,
+        input.inputId,
+        operationId,
+        moved.status === 'refused' ? 'rejected' : 'unknown',
+        moved.reasonCode
+      );
+    }
+    // The Runtime attributed receipt already confirmed the same owned Session
+    // at the target. Do not issue a second general-purpose Session read.
     if (
       moved.runtimeId !== nativeSessionRef.runtimeId ||
       moved.sessionId !== nativeSessionRef.sessionId ||
@@ -1859,6 +1849,7 @@ export class ChatServiceImpl implements ChatService {
     try {
       verification = await this.#runtime.verifySessionMove({
         reference,
+        attemptId: operationId,
         fromDirectory: row.fromDirectory,
         targetDirectory: row.targetDirectory
       });
@@ -1881,7 +1872,13 @@ export class ChatServiceImpl implements ChatService {
         row.targetDirectory,
         { pause: true }
       );
-      if (completed && !this.#closed) {
+      if (!completed) {
+        // A newer owner won the claim. This continuation must not dispatch,
+        // pause or write anything; a future tick may serve an explicit resume.
+        this.#ensureLoop();
+        return 'done';
+      }
+      if (!this.#closed) {
         await this.#appendRecord(row.chatId, 'directory.reconciled', {
           inputId: row.inputId,
           fromDirectory: row.fromDirectory,
@@ -1890,6 +1887,7 @@ export class ChatServiceImpl implements ChatService {
           nativeSessionId: row.nativeSessionId
         });
       }
+      if (this.#closed) return 'done';
       return this.#directoryCanContinue(row.chatId);
     }
     if (verification.status === 'rejected') {
@@ -1909,7 +1907,8 @@ export class ChatServiceImpl implements ChatService {
         'unknown',
         verification.reasonCode
       );
-      if (applied && !this.#closed) {
+      if (!applied) return 'done';
+      if (!this.#closed) {
         await this.#appendRecord(row.chatId, 'input.unknown', {
           inputId: row.inputId,
           operationId,
@@ -1918,7 +1917,10 @@ export class ChatServiceImpl implements ChatService {
       }
       if (this.#closed) return 'done';
     }
-    this.#store.markRecoveryAttempted(row.inputId, true);
+    if (!this.#store.markRecoveryAttemptedIfCurrent(row.chatId, row.inputId, operationId)) {
+      return 'done';
+    }
+    this.#ensureLoop();
     return 'done';
   }
 

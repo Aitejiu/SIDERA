@@ -21,6 +21,7 @@ import {
   type RuntimeNativeStatusService,
   type RuntimeModelInspectionService,
   type RuntimeNativeSessionService,
+  type RuntimeSessionMoveSubmission,
   type RuntimeSessionMoveVerification,
   type RuntimeSessionMoveVerificationRequest,
   type RuntimePreparation,
@@ -82,6 +83,12 @@ export interface RuntimeExecutionGateway {
     request: ExecutionRecoveryRequest
   ): Promise<ExecutionRecoveryReceipt>;
   moveSession(reference: NativeSessionRef, directory: string): Promise<NativeSessionMoveResult>;
+  /** Attributed move used by Chat; Runtime classifies refused vs unresolved. */
+  moveSessionForAttempt(
+    reference: NativeSessionRef,
+    directory: string,
+    attemptId: string
+  ): Promise<RuntimeSessionMoveSubmission>;
   /**
    * Verify only the original owned move attempt against its recorded
    * from/target and reservation. Returns narrow move facts, never a general
@@ -231,6 +238,14 @@ class UnavailableExecutionGateway implements RuntimeExecutionGateway {
     _reference: NativeSessionRef,
     _directory: string
   ): Promise<NativeSessionMoveResult> {
+    throw this.#unavailable();
+  }
+
+  async moveSessionForAttempt(
+    _reference: NativeSessionRef,
+    _directory: string,
+    _attemptId: string
+  ): Promise<RuntimeSessionMoveSubmission> {
     throw this.#unavailable();
   }
 

@@ -151,7 +151,9 @@ export const chatMigrations: readonly ModuleMigration[] = [
         updated_at TEXT NOT NULL,
         FOREIGN KEY (input_id) REFERENCES chat_inputs(input_id),
         FOREIGN KEY (chat_id) REFERENCES chat_chats(chat_id)
-      );`
+      );`,
+      `CREATE INDEX chat_directory_commands_chat_idx
+       ON chat_directory_commands(chat_id, status);`
     ]
   }
 ];

@@ -1498,6 +1498,26 @@ export class ChatStore {
       .run();
   }
 
+  markRecoveryAttemptedIfCurrent(
+    chatId: string,
+    inputId: string,
+    operationId: string
+  ): boolean {
+    const result = this.#db
+      .prepare(
+        `UPDATE chat_inputs
+         SET recovery_attempted = 1
+         WHERE input_id = ? AND chat_id = ? AND operation_id = ?
+           AND status IN ('preparing','unknown')
+           AND EXISTS (
+             SELECT 1 FROM chat_chats
+             WHERE chat_id = ? AND current_input_id = ?
+           )`
+      )
+      .run(inputId, chatId, operationId, chatId, inputId);
+    return result.changes === 1;
+  }
+
   markRecoveryAttempted(inputId: string, attempted: boolean): void {
     this.#db
       .prepare('UPDATE chat_inputs SET recovery_attempted = ? WHERE input_id = ?')

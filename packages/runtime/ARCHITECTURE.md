@@ -12,7 +12,7 @@
 
 - `createRuntimeModule(options)`：不打开数据库、不读凭据、不探测原生安装、不启动进程。
 - `RuntimeRegistry.list()` / `describe(runtimeId)`：静态注册的 Runtime 描述和能力。
-- `RuntimeExecutionGateway`：`start`、`getOperation`、`observe`、`events`、`interrupt`、`replyApproval`、`reconcile`、`moveSession`、`verifySessionMove`。聊天与无聊天宿主共用这一个入口；`moveSession` 成功回执带已验证的同一身份与目标目录，`verifySessionMove` 只核对原 owned move 的 from/target/reservation，返回窄 move 事实，不发送 mutation、不返回通用 Session DTO。
+- `RuntimeExecutionGateway`：`start`、`getOperation`、`observe`、`events`、`interrupt`、`replyApproval`、`reconcile`、`moveSession`、`verifySessionMove`。聊天与无聊天宿主共用这一个入口；`moveSession` 保留 legacy 两参数入口；`moveSessionForAttempt` 把 Chat operationId 作为非授权 attempt 身份与独立 reservation 一起保存，Runtime 按真实 POST 前后阶段返回 confirmed/refused/unresolved。成功 completion 与目录、reservation 清理同事务写一条 latest move receipt；新 reservation 原子 supersede 旧 receipt。`verifySessionMove` 先授权，再只接受原 attempt 的精确 pending reservation 或精确 completion receipt，返回窄 move 事实；目录相等/同 from-target/旧无绑定行/迟到 attempt 都不能确认，不发送 mutation、不返回通用 Session DTO。
 - `RuntimeNativeSessionService`：`prepare`、`createSession`、`getSession`、`reconcileSession`、`moveSession`、`verifyMove`、`dispose`。
 - `RuntimeModule.close()`：释放本模块 owned 的 native 进程；并发/重复调用共享同一结果，未配置 Native 时是无副作用 no-op。
 - `RuntimeModule.models.inspect(request)`：W07 A1 的显式 metadata inspection。它在同一 owned process manager/lease 上观察指定 Runtime 的 provider/chat model/variant snapshot，可选选定模型三态；不创建 Session、preparation 或 prompt。无 credential 时零 SecretReader；有 credential 时先授权 `model.inspect`，再以 `credential-check` 读取该 ref，秘密只进入 child env。

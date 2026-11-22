@@ -20,6 +20,7 @@ import {
   type RuntimeNativeSession,
   type RuntimeNativeSessionService,
   type RuntimePreparation,
+  type RuntimeSessionMoveSubmission,
   type RuntimeSessionMoveVerification,
   type RuntimeSessionMoveVerificationRequest,
   type StopReceipt,
@@ -2434,6 +2435,76 @@ export class RuntimeExecutionService {
     };
   }
 
+  async moveSessionForAttempt(
+    reference: NativeSessionRef,
+    directory: string,
+    attemptId: string
+  ): Promise<RuntimeSessionMoveSubmission> {
+    assertUuid(reference.runtimeId, 'nativeSessionRef.runtimeId');
+    assertUuid(attemptId, 'attemptId');
+    if (typeof reference.sessionId !== 'string' || reference.sessionId.trim() === '') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        "'nativeSessionRef.sessionId' must be a non-empty string.",
+        'invalid_request'
+      );
+    }
+    const row = this.#store.getSession(reference.sessionId);
+    if (!row || row.runtimeId !== reference.runtimeId) {
+      throw new RuntimeModuleError(
+        'runtime_not_found',
+        'The native Session is not owned by this runtime.',
+        'session_not_found'
+      );
+    }
+    const target = accessibleWorkspace(directory);
+    const active = this.#store.getActiveExecutionBySession(reference.sessionId);
+    try {
+      this.#authorizer.authorize('execution.move', {
+        actor: 'local-owner',
+        scopeId: row.scopeId,
+        runtimeId: row.runtimeId,
+        nativeSessionId: row.nativeSessionId,
+        nativeSessionRef: reference,
+        workspaceDirectory: row.directory,
+        targetDirectory: target,
+        ...(active === undefined ? {} : { executionId: active.executionId })
+      });
+    } catch (error) {
+      return {
+        status: 'refused',
+        reasonCode:
+          error instanceof RuntimeModuleError
+            ? error.reasonCode ?? 'execution_move_denied'
+            : 'execution_move_denied'
+      };
+    }
+    if (active !== undefined) {
+      return { status: 'refused', reasonCode: 'session_busy' };
+    }
+    try {
+      const moved = await this.#nativeSessions.moveSession(
+        reference.sessionId,
+        target,
+        attemptId
+      );
+      return {
+        status: 'confirmed',
+        runtimeId: moved.runtimeId,
+        sessionId: moved.nativeSessionId,
+        directory: moved.directory
+      };
+    } catch (error) {
+      if (error instanceof RuntimeModuleError) {
+        return {
+          status: error.moveDisposition ?? 'refused',
+          reasonCode: error.reasonCode ?? 'session_move_failed'
+        };
+      }
+      return { status: 'unresolved', reasonCode: 'session_move_unknown' };
+    }
+  }
+
   async verifySessionMove(
     request: RuntimeSessionMoveVerificationRequest
   ): Promise<RuntimeSessionMoveVerification> {
@@ -2453,6 +2524,9 @@ export class RuntimeExecutionService {
         'The native Session is not owned by this runtime.',
         'session_not_found'
       );
+    }
+    if (this.#nativeSessions.verifyMove === undefined) {
+      return { status: 'rejected', reasonCode: 'session_move_unsupported' };
     }
     return this.#nativeSessions.verifyMove(request);
   }

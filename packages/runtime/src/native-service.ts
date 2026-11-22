@@ -409,8 +409,19 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     return this.#track(() => this.#updatePermissions(reference, request));
   }
 
-  async moveSession(nativeSessionId: string, directory: string): Promise<RuntimeNativeSession> {
-    return this.#track(() => this.#moveSession(nativeSessionId, directory));
+  async moveSession(
+    nativeSessionId: string,
+    directory: string,
+    attemptId?: string
+  ): Promise<RuntimeNativeSession> {
+    try {
+      return await this.#track(() => this.#moveSession(nativeSessionId, directory, attemptId));
+    } catch (error) {
+      if (error instanceof RuntimeModuleError && error.moveDisposition === undefined) {
+        error.moveDisposition = 'refused';
+      }
+      throw error;
+    }
   }
 
   async verifyMove(
@@ -2505,6 +2516,23 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     return finish('applied', undefined, policy);
   }
 
+  #moveReceipt(
+    reservationId: string,
+    fromDirectory: string,
+    targetDirectory: string,
+    attemptId: string | undefined
+  ) {
+    return attemptId === undefined
+      ? undefined
+      : {
+          attemptId,
+          reservationId,
+          fromDirectory,
+          targetDirectory,
+          completedAt: this.#now()
+        };
+  }
+
   #moveUnconfirmed(row: SessionExpectation, message: string): RuntimeModuleError {
     return new RuntimeModuleError(
       'runtime_unavailable',
@@ -2573,7 +2601,13 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         row.nativeSessionId,
         pendingMove.reservationId,
         row.directory,
-        pendingMove.targetDirectory
+        pendingMove.targetDirectory,
+        this.#moveReceipt(
+          pendingMove.reservationId,
+          row.directory,
+          pendingMove.targetDirectory,
+          pendingMove.attemptId
+        )
       );
       if (!completed) {
         throw this.#moveUnconfirmed(
@@ -2581,7 +2615,6 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
           `The observed move reservation for native Session '${row.nativeSessionId}' is no longer current.`
         );
       }
-      this.#store.releaseSessionClaim(row.nativeSessionId, pendingMove.reservationId);
     } else if (currentMove?.state === 'pending') {
       throw this.#moveUnconfirmed(
         row,
@@ -2624,14 +2657,84 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     request: RuntimeSessionMoveVerificationRequest
   ): Promise<RuntimeSessionMoveVerification> {
     const reference = request.reference;
-    const target = accessibleWorkspace(request.targetDirectory);
-    const from = accessibleWorkspace(request.fromDirectory);
+    const attemptId = request.attemptId;
+    if (typeof attemptId !== 'string' || attemptId.trim() === '') {
+      return { status: 'unresolved', reasonCode: 'session_move_attempt_required' };
+    }
+    let target: string;
+    let from: string;
+    try {
+      target = accessibleWorkspace(request.targetDirectory);
+      from = accessibleWorkspace(request.fromDirectory);
+    } catch {
+      return { status: 'unresolved', reasonCode: 'session_move_unverified' };
+    }
     const row = this.#store.getSession(reference.sessionId);
     if (!row) return { status: 'rejected', reasonCode: 'session_not_found' };
     if (row.runtimeId !== reference.runtimeId) {
       return { status: 'rejected', reasonCode: 'session_runtime_mismatch' };
     }
-    if (row.directory === target) {
+    // No positive fact leaves this method before the exact owned read action
+    // is authorized, including a cached completion receipt.
+    try {
+      this.#authorizer.authorize('session.get', {
+        actor: 'local-owner',
+        scopeId: row.scopeId,
+        runtimeId: row.runtimeId,
+        nativeSessionId: row.nativeSessionId,
+        workspaceDirectory: from,
+        targetDirectory: target
+      });
+    } catch (error) {
+      return {
+        status: 'unresolved',
+        reasonCode:
+          error instanceof RuntimeModuleError
+            ? error.reasonCode ?? 'session_read_denied'
+            : 'session_read_denied'
+      };
+    }
+
+    const storedMove = this.#store.getPendingMove(row.nativeSessionId);
+    const pendingMove = storedMove?.state === 'pending' ? storedMove : undefined;
+    if (pendingMove !== undefined) {
+      if (
+        pendingMove.attemptId !== attemptId ||
+        pendingMove.fromDirectory !== from ||
+        pendingMove.targetDirectory !== target
+      ) {
+        return { status: 'unresolved', reasonCode: 'session_move_attempt_mismatch' };
+      }
+      let client: OpenCodeHttpClient;
+      try {
+        client = this.#sessionClient(row);
+      } catch {
+        // No managed context is available. A lost ACK may already have mutated
+        // the original Session, so this is unresolved, never a rejection.
+        return { status: 'unresolved', reasonCode: 'process_not_available' };
+      }
+      let native: NativeSessionInfo;
+      try {
+        native = await client.getSession(row.nativeSessionId);
+      } catch {
+        return { status: 'unresolved', reasonCode: 'session_reconcile_failed' };
+      }
+      if (!this.#sessionIdentityMatches(row, native)) {
+        return { status: 'unresolved', reasonCode: 'session_move_identity_mismatch' };
+      }
+      if (native.location.directory !== target) {
+        return { status: 'unresolved', reasonCode: 'session_move_unconfirmed' };
+      }
+      const completed = this.#store.completeMove(
+        row.nativeSessionId,
+        pendingMove.reservationId,
+        from,
+        target,
+        this.#moveReceipt(pendingMove.reservationId, from, target, attemptId)
+      );
+      if (!completed) {
+        return { status: 'unresolved', reasonCode: 'session_move_unconfirmed' };
+      }
       return {
         status: 'confirmed',
         runtimeId: row.runtimeId,
@@ -2639,67 +2742,30 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         directory: target
       };
     }
-    if (row.directory !== from) {
-      return { status: 'unresolved', reasonCode: 'session_move_attempt_mismatch' };
-    }
-    const storedMove = this.#store.getPendingMove(row.nativeSessionId);
-    const pendingMove = storedMove?.state === 'pending' ? storedMove : undefined;
-    if (pendingMove === undefined) {
-      return { status: 'unresolved', reasonCode: 'session_move_not_pending' };
-    }
+
+    const receipt = this.#store.getMoveReceipt(row.nativeSessionId);
     if (
-      pendingMove.fromDirectory !== from ||
-      pendingMove.targetDirectory !== target
+      receipt !== undefined &&
+      receipt.attemptId === attemptId &&
+      receipt.fromDirectory === from &&
+      receipt.targetDirectory === target &&
+      row.directory === target
     ) {
-      return { status: 'unresolved', reasonCode: 'session_move_attempt_mismatch' };
+      return {
+        status: 'confirmed',
+        runtimeId: row.runtimeId,
+        sessionId: row.nativeSessionId,
+        directory: target
+      };
     }
-    this.#authorizer.authorize('session.get', {
-      actor: 'local-owner',
-      scopeId: row.scopeId,
-      runtimeId: row.runtimeId,
-      nativeSessionId: row.nativeSessionId,
-      workspaceDirectory: from,
-      targetDirectory: target
-    });
-    let client: OpenCodeHttpClient;
-    try {
-      client = this.#sessionClient(row);
-    } catch {
-      // No managed context is available. A lost ACK may already have mutated
-      // the original Session, so this is unresolved, never a rejection.
-      return { status: 'unresolved', reasonCode: 'process_not_available' };
-    }
-    let native: NativeSessionInfo;
-    try {
-      native = await client.getSession(row.nativeSessionId);
-    } catch {
-      return { status: 'unresolved', reasonCode: 'session_reconcile_failed' };
-    }
-    if (!this.#sessionIdentityMatches(row, native)) {
-      return { status: 'unresolved', reasonCode: 'session_move_identity_mismatch' };
-    }
-    if (native.location.directory !== target) {
-      return { status: 'unresolved', reasonCode: 'session_move_unconfirmed' };
-    }
-    const completed = this.#store.completeMove(
-      row.nativeSessionId,
-      pendingMove.reservationId,
-      from,
-      target
-    );
-    if (!completed) {
-      return { status: 'unresolved', reasonCode: 'session_move_unconfirmed' };
-    }
-    this.#store.releaseSessionClaim(row.nativeSessionId, pendingMove.reservationId);
-    return {
-      status: 'confirmed',
-      runtimeId: row.runtimeId,
-      sessionId: row.nativeSessionId,
-      directory: target
-    };
+    return { status: 'unresolved', reasonCode: 'session_move_not_pending' };
   }
 
-  async #moveSession(nativeSessionId: string, directory: string): Promise<RuntimeNativeSession> {
+  async #moveSession(
+    nativeSessionId: string,
+    directory: string,
+    attemptId?: string
+  ): Promise<RuntimeNativeSession> {
     const target = accessibleWorkspace(directory);
     const row = this.#store.getSession(nativeSessionId);
     if (!row) {
@@ -2746,15 +2812,23 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     });
 
     if (pendingMove !== undefined) {
+      if (attemptId !== undefined && pendingMove.attemptId !== attemptId) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          `Native Session '${row.nativeSessionId}' already has a different move attempt.`,
+          'session_move_attempt_mismatch',
+          { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+        );
+      }
       // Never post another move while one is unconfirmed. Only read the
       // original owned id against the observed reservation identity.
       this.#ensureMoveClaim(row, pendingMove.reservationId);
-      return this.#confirmMoveTarget(
+      return this.#confirmExistingMove(
         row,
         this.#sessionClient(row),
         target,
         pendingMove.reservationId,
-        'unconfirmed'
+        pendingMove.attemptId ?? attemptId
       );
     }
 
@@ -2768,6 +2842,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       fromDirectory: row.directory,
       targetDirectory: target,
       reservationId,
+      ...(attemptId === undefined ? {} : { attemptId }),
       state: 'pending',
       requestedAt: now,
       updatedAt: now
@@ -2784,13 +2859,21 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         );
       }
       if (current?.state === 'pending') {
+        if (attemptId !== undefined && current.attemptId !== attemptId) {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            `Native Session '${row.nativeSessionId}' already has a different move attempt.`,
+            'session_move_attempt_mismatch',
+            { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+          );
+        }
         this.#ensureMoveClaim(row, current.reservationId);
-        return this.#confirmMoveTarget(
+        return this.#confirmExistingMove(
           row,
           this.#sessionClient(row),
           target,
           current.reservationId,
-          'unconfirmed'
+          current.attemptId ?? attemptId
         );
       }
       throw new RuntimeModuleError(
@@ -2819,7 +2902,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         throw new RuntimeModuleError(
           'runtime_unavailable',
           `Move for native Session '${row.nativeSessionId}' was rejected because its identity did not match.`,
-          'session_move_identity_mismatch',
+          'session_move_precheck_identity_mismatch',
           { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
         );
       }
@@ -2828,7 +2911,8 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
           row.nativeSessionId,
           reservationId,
           row.directory,
-          target
+          target,
+          this.#moveReceipt(reservationId, row.directory, target, attemptId)
         );
         if (!completed) {
           throw this.#moveUnconfirmed(
@@ -2836,7 +2920,6 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
             `Move for native Session '${row.nativeSessionId}' found its target already recorded by another reservation. The recorded directory was kept.`
           );
         }
-        this.#store.releaseSessionClaim(row.nativeSessionId, reservationId);
         return this.#publicSession(row.nativeSessionId);
       }
       if (before.location.directory !== row.directory) {
@@ -2879,26 +2962,39 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
             );
           }
           this.#store.releaseSessionClaim(row.nativeSessionId, reservationId);
-          throw new RuntimeModuleError(
+          const rejection = new RuntimeModuleError(
             'runtime_unavailable',
             `Move for native Session '${row.nativeSessionId}' was rejected. The recorded directory was kept.`,
             'session_move_rejected',
             { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
           );
+          rejection.moveDisposition = 'refused';
+          throw rejection;
         }
         // The request may have been accepted before its response was lost. The
         // persisted reservation ensures a retry only reads the original id.
-        return this.#confirmMoveTarget(
+        return await this.#confirmMoveTarget(
           row,
           client,
           target,
           reservationId,
-          'unconfirmed'
+          'unconfirmed',
+          attemptId
         );
       }
 
-      return this.#confirmMoveTarget(row, client, target, reservationId, 'accepted');
+      return await this.#confirmMoveTarget(
+        row,
+        client,
+        target,
+        reservationId,
+        'accepted',
+        attemptId
+      );
     } catch (error) {
+      if (error instanceof RuntimeModuleError) {
+        error.moveDisposition = mutationSent ? 'unresolved' : 'refused';
+      }
       if (!mutationSent) {
         const abandoned = this.#abandonMoveReservation(row.nativeSessionId, reservationId);
         const current = this.#store.getPendingMove(row.nativeSessionId);
@@ -2975,12 +3071,35 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     }
   }
 
+  async #confirmExistingMove(
+    row: SessionExpectation,
+    client: OpenCodeHttpClient,
+    target: string,
+    reservationId: string,
+    attemptId: string | undefined
+  ): Promise<RuntimeNativeSession> {
+    try {
+      return await this.#confirmMoveTarget(
+        row,
+        client,
+        target,
+        reservationId,
+        'unconfirmed',
+        attemptId
+      );
+    } catch (error) {
+      if (error instanceof RuntimeModuleError) error.moveDisposition = 'unresolved';
+      throw error;
+    }
+  }
+
   async #confirmMoveTarget(
     row: SessionExpectation,
     client: OpenCodeHttpClient,
     target: string,
     reservationId: string,
-    outcome: 'accepted' | 'unconfirmed'
+    outcome: 'accepted' | 'unconfirmed',
+    attemptId?: string
   ): Promise<RuntimeNativeSession> {
     const deadline = Date.now() + this.#moveConfirmTimeoutMs;
     for (;;) {
@@ -3004,7 +3123,8 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
             row.nativeSessionId,
             reservationId,
             row.directory,
-            target
+            target,
+            this.#moveReceipt(reservationId, row.directory, target, attemptId)
           );
           if (!completed) {
             throw this.#moveUnconfirmed(
@@ -3479,7 +3599,11 @@ export class RuntimeNativeSessionDispatcher
     return this.#facade(row.runtimeId).openRecoveryPort(nativeSessionId, preparationId);
   }
 
-  async moveSession(nativeSessionId: string, directory: string): Promise<RuntimeNativeSession> {
+  async moveSession(
+    nativeSessionId: string,
+    directory: string,
+    attemptId?: string
+  ): Promise<RuntimeNativeSession> {
     this.#assertOpen();
     const row = this.#options.store.getSession(nativeSessionId);
     if (!row) {
@@ -3489,7 +3613,7 @@ export class RuntimeNativeSessionDispatcher
         'session_not_found'
       );
     }
-    return this.#facade(row.runtimeId).moveSession(nativeSessionId, directory);
+    return this.#facade(row.runtimeId).moveSession(nativeSessionId, directory, attemptId);
   }
 
   async verifyMove(
@@ -3512,7 +3636,11 @@ export class RuntimeNativeSessionDispatcher
         'session_runtime_mismatch'
       );
     }
-    return this.#facade(row.runtimeId).verifyMove(request);
+    const facade = this.#facade(row.runtimeId);
+    if (facade.verifyMove === undefined) {
+      return { status: 'rejected', reasonCode: 'session_move_unsupported' };
+    }
+    return facade.verifyMove(request);
   }
 
   async getPreparationResources(preparationId: string): Promise<RuntimePreparationResources> {

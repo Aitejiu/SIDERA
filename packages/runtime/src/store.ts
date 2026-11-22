@@ -59,8 +59,17 @@ export interface RuntimeSessionRow {
   readonly agentId: string;
   readonly title: string;
   readonly state: string;
+  readonly lastMoveReceiptJson?: string;
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+export interface RuntimeMoveReceipt {
+  readonly attemptId: string;
+  readonly reservationId: string;
+  readonly fromDirectory: string;
+  readonly targetDirectory: string;
+  readonly completedAt: string;
 }
 
 export interface RuntimeOperationRow {
@@ -160,6 +169,7 @@ export interface RuntimePendingMoveRow {
   readonly fromDirectory: string;
   readonly targetDirectory: string;
   readonly reservationId: string;
+  readonly attemptId?: string;
   readonly state: 'pending' | 'rejected';
   readonly requestedAt: string;
   readonly updatedAt: string;
@@ -445,6 +455,9 @@ export class RuntimeStore {
       agentId: string(value.agent_id),
       title: string(value.title),
       state: string(value.state),
+      ...(value.last_move_receipt_json === null || value.last_move_receipt_json === undefined
+        ? {}
+        : { lastMoveReceiptJson: string(value.last_move_receipt_json) }),
       createdAt: string(value.created_at),
       updatedAt: string(value.updated_at)
     };
@@ -468,34 +481,47 @@ export class RuntimeStore {
    * Returns false when another accepted move already owns the Session.
    */
   tryReserveMove(move: RuntimePendingMoveRow): boolean {
-    const result = this.#db
-      .prepare(
-        `INSERT INTO runtime_session_moves
-         (native_session_id, runtime_id, scope_id, from_directory, target_directory,
-          reservation_id, state, requested_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-         ON CONFLICT(native_session_id) DO UPDATE SET
-           runtime_id = excluded.runtime_id,
-           scope_id = excluded.scope_id,
-           from_directory = excluded.from_directory,
-           target_directory = excluded.target_directory,
-           reservation_id = excluded.reservation_id,
-           state = 'pending',
-           requested_at = excluded.requested_at,
-           updated_at = excluded.updated_at
-         WHERE runtime_session_moves.state <> 'pending'`
-      )
-      .run(
-        move.nativeSessionId,
-        move.runtimeId,
-        move.scopeId,
-        move.fromDirectory,
-        move.targetDirectory,
-        move.reservationId,
-        move.requestedAt,
-        move.updatedAt
-      );
-    return result.changes > 0;
+    return this.#db.transaction(() => {
+      const result = this.#db
+        .prepare(
+          `INSERT INTO runtime_session_moves
+           (native_session_id, runtime_id, scope_id, from_directory, target_directory,
+            reservation_id, attempt_id, state, requested_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+           ON CONFLICT(native_session_id) DO UPDATE SET
+             runtime_id = excluded.runtime_id,
+             scope_id = excluded.scope_id,
+             from_directory = excluded.from_directory,
+             target_directory = excluded.target_directory,
+             reservation_id = excluded.reservation_id,
+             attempt_id = excluded.attempt_id,
+             state = 'pending',
+             requested_at = excluded.requested_at,
+             updated_at = excluded.updated_at
+           WHERE runtime_session_moves.state <> 'pending'`
+        )
+        .run(
+          move.nativeSessionId,
+          move.runtimeId,
+          move.scopeId,
+          move.fromDirectory,
+          move.targetDirectory,
+          move.reservationId,
+          move.attemptId ?? null,
+          move.requestedAt,
+          move.updatedAt
+        );
+      if (result.changes > 0) {
+        this.#db
+          .prepare(
+            `UPDATE runtime_sessions
+             SET last_move_receipt_json = NULL, updated_at = ?
+             WHERE native_session_id = ?`
+          )
+          .run(move.updatedAt, move.nativeSessionId);
+      }
+      return result.changes > 0;
+    })();
   }
 
   setPendingMove(move: RuntimePendingMoveRow): void {
@@ -503,14 +529,15 @@ export class RuntimeStore {
       .prepare(
         `INSERT INTO runtime_session_moves
          (native_session_id, runtime_id, scope_id, from_directory, target_directory,
-          reservation_id, state, requested_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          reservation_id, attempt_id, state, requested_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(native_session_id) DO UPDATE SET
            runtime_id = excluded.runtime_id,
            scope_id = excluded.scope_id,
            from_directory = excluded.from_directory,
            target_directory = excluded.target_directory,
            reservation_id = excluded.reservation_id,
+           attempt_id = excluded.attempt_id,
            state = excluded.state,
            requested_at = excluded.requested_at,
            updated_at = excluded.updated_at`
@@ -522,6 +549,7 @@ export class RuntimeStore {
         move.fromDirectory,
         move.targetDirectory,
         move.reservationId,
+        move.attemptId ?? null,
         move.state,
         move.requestedAt,
         move.updatedAt
@@ -541,10 +569,23 @@ export class RuntimeStore {
       fromDirectory: string(value.from_directory),
       targetDirectory: string(value.target_directory),
       reservationId: string(value.reservation_id),
+      ...(value.attempt_id === null || value.attempt_id === undefined
+        ? {}
+        : { attemptId: string(value.attempt_id) }),
       state: value.state === 'rejected' ? 'rejected' : 'pending',
       requestedAt: string(value.requested_at),
       updatedAt: string(value.updated_at)
     };
+  }
+
+  getMoveReceipt(nativeSessionId: string): RuntimeMoveReceipt | undefined {
+    const row = this.#db
+      .prepare('SELECT last_move_receipt_json FROM runtime_sessions WHERE native_session_id = ?')
+      .get(nativeSessionId);
+    if (row === undefined) return undefined;
+    const raw = record(row).last_move_receipt_json;
+    if (raw === null || raw === undefined || raw === '') return undefined;
+    return JSON.parse(string(raw)) as RuntimeMoveReceipt;
   }
 
   updatePendingMoveState(
@@ -581,9 +622,11 @@ export class RuntimeStore {
     nativeSessionId: string,
     reservationId: string,
     expectedDirectory: string,
-    targetDirectory: string
+    targetDirectory: string,
+    receipt?: RuntimeMoveReceipt
   ): boolean {
     const now = new Date().toISOString();
+    const receiptJson = receipt === undefined ? null : JSON.stringify(receipt);
     try {
       return this.#db.transaction(() => {
         const move = this.#db
@@ -637,10 +680,19 @@ export class RuntimeStore {
           const updated = this.#db
             .prepare(
               `UPDATE runtime_sessions
-               SET directory = ?, updated_at = ?
+               SET directory = ?, last_move_receipt_json = ?, updated_at = ?
                WHERE native_session_id = ? AND directory = ?`
             )
-            .run(targetDirectory, now, nativeSessionId, expectedDirectory);
+            .run(targetDirectory, receiptJson, now, nativeSessionId, expectedDirectory);
+          if (updated.changes !== 1) throw new MoveTransitionConflict();
+        } else {
+          const updated = this.#db
+            .prepare(
+              `UPDATE runtime_sessions
+               SET last_move_receipt_json = ?, updated_at = ?
+               WHERE native_session_id = ? AND directory = ?`
+            )
+            .run(receiptJson, now, nativeSessionId, expectedDirectory);
           if (updated.changes !== 1) throw new MoveTransitionConflict();
         }
 

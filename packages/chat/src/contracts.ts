@@ -295,7 +295,7 @@ export type ChatRuntimePort = Pick<
   | 'events'
   | 'interrupt'
   | 'reconcile'
-  | 'moveSession'
+  | 'moveSessionForAttempt'
   | 'verifySessionMove'
 >;
 
