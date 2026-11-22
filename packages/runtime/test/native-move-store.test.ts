@@ -563,56 +563,71 @@ describe('runtime session claims and terminal immutability', () => {
   });
 
   it('rejects unsupported move verification in the real dispatcher without Native I/O', async () => {
-    const db = databaseThrough();
-    insertSession(db, '/old');
-    const store = new RuntimeStore(db as unknown as RuntimeDatabase);
-    store.createInstallation({
-      runtimeId: '11111111-1111-4111-8111-111111111111',
-      kind: 'codex',
-      executablePath: '/tmp/fake-codex-dispatcher',
-      version: 'fixture',
-      capabilities: {} as never,
-      registeredAt: '2026-11-12T00:00:00.000Z'
-    });
-    const spawner = new FakeSpawner();
-    const dispatcher = new RuntimeNativeSessionDispatcher({
-      store,
-      dataRoot: '/tmp/runtime-dispatcher-test',
-      secretReader: {
-        async read(_context, credentialId) {
-          return { credentialId, version: 1, value: 'fixture' };
-        }
-      },
-      authorizer: new LocalOwnerRuntimeAuthorizer(),
-      processSpawner: spawner
-    });
-    await expect(
-      dispatcher.verifyMove({
-        reference: {
-          runtimeId: '11111111-1111-4111-8111-111111111111',
-          sessionId: SESSION_ID
+    for (const kind of ['codex', 'claude', 'pi'] as const) {
+      const db = databaseThrough();
+      insertSession(db, '/old');
+      const store = new RuntimeStore(db as unknown as RuntimeDatabase);
+      store.createInstallation({
+        runtimeId: '11111111-1111-4111-8111-111111111111',
+        kind,
+        executablePath: `/tmp/fake-${kind}-dispatcher`,
+        version: 'fixture',
+        capabilities: {} as never,
+        registeredAt: '2026-11-12T00:00:00.000Z'
+      });
+      const spawner = new FakeSpawner();
+      let transportCalls = 0;
+      const dispatcher = new RuntimeNativeSessionDispatcher({
+        store,
+        dataRoot: '/tmp/runtime-dispatcher-test',
+        secretReader: {
+          async read(_context, credentialId) {
+            return { credentialId, version: 1, value: 'fixture' };
+          }
         },
-        attemptId: randomUUID(),
-        fromDirectory: '/old',
-        targetDirectory: '/new'
-      })
-    ).resolves.toEqual({
-      status: 'rejected',
-      reasonCode: 'session_move_unsupported'
-    });
-    await expect(
-      dispatcher.moveSessionForAttempt(
-        SESSION_ID,
-        '/new',
-        randomUUID()
-      )
-    ).resolves.toEqual({
-      status: 'refused',
-      reasonCode: 'session_move_unsupported'
-    });
-    expect(spawner.count).toBe(0);
-    await dispatcher.dispose();
+        authorizer: new LocalOwnerRuntimeAuthorizer(),
+        processSpawner: spawner,
+        fetchImpl: async () => {
+          transportCalls += 1;
+          throw new Error('unexpected transport');
+        }
+      });
+      await expect(
+        dispatcher.verifyMove({
+          reference: {
+            runtimeId: '11111111-1111-4111-8111-111111111111',
+            sessionId: SESSION_ID
+          },
+          attemptId: randomUUID(),
+          fromDirectory: '/old',
+          targetDirectory: '/new'
+        })
+      ).resolves.toEqual({
+        status: 'rejected',
+        reasonCode: 'session_move_unsupported'
+      });
+      await expect(
+        dispatcher.moveSessionForAttempt(SESSION_ID, '/new', randomUUID())
+      ).resolves.toEqual({
+        status: 'refused',
+        reasonCode: 'session_move_unsupported'
+      });
+      expect(spawner.count).toBe(0);
+      expect(transportCalls).toBe(0);
+      expect(
+        db.prepare('SELECT COUNT(*) AS count FROM runtime_session_moves').get()
+      ).toEqual({ count: 0 });
+      expect(
+        db
+          .prepare(
+            'SELECT directory, last_move_receipt_json FROM runtime_sessions WHERE native_session_id = ?'
+          )
+          .get(SESSION_ID)
+      ).toEqual({ directory: '/old', last_move_receipt_json: null });
+      await dispatcher.dispose();
+    }
   });
+
 
   it('survives close/reopen and supersedes the receipt with a new reservation', () => {
     const directory = mkdtempSync(path.join(os.tmpdir(), 'workbench-move-store-'));

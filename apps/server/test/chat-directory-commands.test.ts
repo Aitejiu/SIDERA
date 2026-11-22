@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
+
+import Database from 'better-sqlite3';
 import {
   mkdirSync,
   mkdtempSync,
@@ -449,6 +451,55 @@ async function waitStatus(
     return view.status === status;
   });
   return view!;
+}
+
+async function slowFacadeResumeCase(unresolved: boolean): Promise<void> {
+  const run = await fixture();
+  const first = { inputId: inputId(), kind: 'message' as const, text: 'create session' };
+  await run.service.submit(run.chatId, first);
+  await waitStatus(run.service, run.chatId, first.inputId, 'succeeded');
+  run.runtime.moveBehavior = 'unknown-lost';
+  const command = directoryCommand('/cd ../b');
+  const tail = { inputId: inputId(), kind: 'message' as const, text: 'tail after slow resume' };
+  await run.service.submit(run.chatId, command);
+  await run.service.submit(run.chatId, tail);
+  await waitStatus(run.service, run.chatId, command.inputId, 'unknown');
+  await run.service.close();
+
+  const original = run.runtime.verifySessionMove.bind(run.runtime);
+  const releases: Array<() => void> = [];
+  let verifyCalls = 0;
+  run.runtime.verifySessionMove = async (request) => {
+    verifyCalls += 1;
+    await new Promise<void>((resolve) => releases.push(resolve));
+    return await original(request);
+  };
+  const fast = makeService(run.db, run.runtime, run.workspace, [run.root], 10);
+  CLOSERS.push(async () => fast.close());
+  await waitFor(() => verifyCalls === 1);
+  const slow = makeService(run.db, run.runtime, run.workspace, [run.root], 10);
+  CLOSERS.push(async () => slow.close());
+  await waitFor(() => verifyCalls === 2);
+  releases[0]!();
+  await waitStatus(fast, run.chatId, command.inputId, 'succeeded');
+  await fast.close();
+  await slow.resumeQueue(run.chatId);
+  const resumed = await slow.read(run.chatId);
+  expect(resumed.directory).toBe(run.b);
+  expect(resumed.queuePaused).toBe(false);
+  expect((await slow.readInput(run.chatId, tail.inputId)).status).toBe('pending');
+  if (unresolved) {
+    run.runtime.verifyOverrides.push({
+      status: 'unresolved',
+      reasonCode: 'session_move_unconfirmed'
+    });
+  }
+  releases[1]!();
+  await waitStatus(slow, run.chatId, tail.inputId, 'succeeded');
+  expect(run.runtime.starts).toHaveLength(2);
+  expect(run.runtime.verifyCalls).toHaveLength(2);
+  expect(run.runtime.moveCalls).toHaveLength(1);
+  expect((await slow.readInput(run.chatId, command.inputId)).status).toBe('succeeded');
 }
 
 function directoryCommand(text: string, projectRefs?: unknown, attachmentIds?: unknown) {
@@ -1076,6 +1127,14 @@ describe('W11 A ordered /cd controls', () => {
     expect(run.runtime.starts).toHaveLength(2);
   });
 
+  it('resumes on the busy slow facade and starts the tail once after confirmed stale read', async () => {
+    await slowFacadeResumeCase(false);
+  });
+
+  it('resumes on the busy slow facade and starts the tail once after unresolved stale read', async () => {
+    await slowFacadeResumeCase(true);
+  });
+
   it('keeps an unconfirmed move blocked when readback still reports the old cwd', async () => {
     const run = await fixture();
     const first = { inputId: inputId(), kind: 'message' as const, text: 'create session' };
@@ -1096,8 +1155,9 @@ describe('W11 A ordered /cd controls', () => {
     expect(run.runtime.moveCalls).toHaveLength(1);
   });
 
-  it('rolls back a directory edit/withdraw when the pause SQL aborts', async () => {
+  it('rolls back directory edit/withdraw across real SQLite close/reopen boundaries', async () => {
     const run = await fixture();
+    CLOSERS.pop();
     run.runtime.holdNextStart();
     const head = { inputId: inputId(), kind: 'message' as const, text: 'hold the queue' };
     await run.service.submit(run.chatId, head);
@@ -1107,17 +1167,23 @@ describe('W11 A ordered /cd controls', () => {
     await run.service.submit(run.chatId, command);
     await run.service.submit(run.chatId, tail);
     const pending = await run.service.readInput(run.chatId, command.inputId);
+    let currentDb = run.db;
+    let currentService: ChatService = run.service;
     const row = () =>
-      run.db.db
+      currentDb.db
         .prepare(
           `SELECT i.text, i.status, i.revision, c.queue_paused, c.revision AS chat_revision
            FROM chat_inputs i JOIN chat_chats c ON c.chat_id = i.chat_id
            WHERE i.input_id = ?`
         )
         .get(command.inputId);
+    const tailStatus = () =>
+      (currentDb.db
+        .prepare('SELECT status FROM chat_inputs WHERE input_id = ?')
+        .get(tail.inputId) as { status: string }).status;
     const before = row();
     const trigger = () =>
-      run.db.db.exec(
+      currentDb.db.exec(
         `CREATE TRIGGER inject_directory_pause
          BEFORE UPDATE OF queue_paused ON chat_chats
          WHEN NEW.chat_id = '${run.chatId}' AND NEW.queue_paused = 1 AND OLD.queue_paused = 0
@@ -1125,42 +1191,83 @@ describe('W11 A ordered /cd controls', () => {
       );
     trigger();
     await expect(
-      run.service.editPending(run.chatId, command.inputId, {
+      currentService.editPending(run.chatId, command.inputId, {
         expectedRevision: pending.revision,
         text: '/cd "../with space"'
       })
     ).rejects.toThrow(/injected pause/);
-    run.db.db.exec('DROP TRIGGER inject_directory_pause');
+    currentDb.db.exec('DROP TRIGGER inject_directory_pause');
     expect(row()).toEqual(before);
-    const reopened = makeService(run.db, run.runtime, run.workspace, [run.root]);
-    CLOSERS.push(async () => reopened.close());
-    expect(await reopened.readInput(run.chatId, command.inputId)).toMatchObject({
-      text: '/cd ../b',
-      status: 'pending',
-      revision: pending.revision
-    });
-    expect((await reopened.read(run.chatId)).queuePaused).toBe(false);
-    expect((await reopened.readInput(run.chatId, tail.inputId)).status).toBe('pending');
+    expect(tailStatus()).toBe('pending');
 
+    await currentService.close();
+    run.runtime.releaseStart();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    currentDb.close();
+    const dbFile = path.join(run.root, 'db', 'workbench.sqlite3');
+    const independent = new Database(dbFile, { readonly: true });
+    expect(
+      independent
+        .prepare(
+          `SELECT i.text, i.status, i.revision, c.queue_paused, c.revision AS chat_revision
+           FROM chat_inputs i JOIN chat_chats c ON c.chat_id = i.chat_id
+           WHERE i.input_id = ?`
+        )
+        .get(command.inputId)
+    ).toEqual(before);
+    expect(
+      independent
+        .prepare('SELECT status FROM chat_inputs WHERE input_id = ?')
+        .get(tail.inputId)
+    ).toEqual({ status: 'pending' });
+    independent.close();
+
+    currentDb = openDatabase({
+      dataDir: path.join(run.root, 'db'),
+      migrations: [{ module: 'chat', migrations: chatMigrations }]
+    });
+    currentService = makeService(
+      currentDb,
+      run.runtime,
+      run.workspace,
+      [run.root],
+      60_000
+    );
     trigger();
     await expect(
-      run.service.withdraw(run.chatId, command.inputId, {
+      currentService.withdraw(run.chatId, command.inputId, {
         expectedRevision: pending.revision
       })
     ).rejects.toThrow(/injected pause/);
-    run.db.db.exec('DROP TRIGGER inject_directory_pause');
+    currentDb.db.exec('DROP TRIGGER inject_directory_pause');
     expect(row()).toEqual(before);
+    expect(tailStatus()).toBe('pending');
     await expect(
-      run.service.editPending(run.chatId, command.inputId, {
+      currentService.editPending(run.chatId, command.inputId, {
         expectedRevision: pending.revision + 99,
         text: '/cd ../b'
       })
     ).rejects.toMatchObject({ reasonCode: 'revision_conflict' });
     expect(row()).toEqual(before);
-    expect((await reopened.readInput(run.chatId, tail.inputId)).status).toBe('pending');
     expect(run.runtime.starts).toHaveLength(1);
-    await run.service.close();
-    run.runtime.releaseStart();
+    await currentService.close();
+    currentDb.close();
+    const independentAgain = new Database(dbFile, { readonly: true });
+    expect(
+      independentAgain
+        .prepare(
+          `SELECT i.text, i.status, i.revision, c.queue_paused, c.revision AS chat_revision
+           FROM chat_inputs i JOIN chat_chats c ON c.chat_id = i.chat_id
+           WHERE i.input_id = ?`
+        )
+        .get(command.inputId)
+    ).toEqual(before);
+    expect(
+      independentAgain
+        .prepare('SELECT status FROM chat_inputs WHERE input_id = ?')
+        .get(tail.inputId)
+    ).toEqual({ status: 'pending' });
+    independentAgain.close();
   });
 
   it('pauses later inputs after editing or withdrawing a pending directory command', async () => {

@@ -3860,6 +3860,124 @@ describe('W04B persistent execution gateway', () => {
     await run.runtime.close();
   });
 
+  it('does not let a rejected attempt interfere with a real same-endpoint successor', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const target = temporaryDirectory();
+    temporaryDirectories.push(target);
+    let moves = 0;
+    const run = harness(root, {
+      moveConfirmTimeoutMs: 30,
+      hooks: {
+        beforeSessionMove() {
+          moves += 1;
+          if (moves === 1) {
+            return Response.json({ _tag: 'Rejected' }, { status: 400 });
+          }
+          if (moves === 2) {
+            return new Response(null, { status: 204 });
+          }
+          return undefined;
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const first = await start(run, runtimeId, { text: 'same endpoint successor' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(first.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    const reference = first.nativeSessionRef!;
+    const fromDirectory = realpathSync(root);
+    const targetDirectory = realpathSync(target);
+    const attemptA = operationId();
+    const attemptB = operationId();
+    await expect(
+      run.runtime.executions.moveSessionForAttempt(
+        reference,
+        targetDirectory,
+        attemptA
+      )
+    ).resolves.toEqual({ status: 'refused', reasonCode: 'session_move_rejected' });
+    await expect(
+      run.runtime.executions.moveSessionForAttempt(
+        reference,
+        targetDirectory,
+        attemptB
+      )
+    ).resolves.toEqual({
+      status: 'unresolved',
+      reasonCode: 'session_move_unconfirmed'
+    });
+    expect(run.server.moves).toBe(2);
+    expect(
+      run.db
+        .prepare(
+          `SELECT attempt_id, target_directory, state FROM runtime_session_moves
+           WHERE native_session_id = ?`
+        )
+        .get(reference.sessionId)
+    ).toMatchObject({
+      attempt_id: attemptB,
+      target_directory: targetDirectory,
+      state: 'pending'
+    });
+    await expect(
+      run.runtime.executions.verifySessionMove({
+        reference,
+        attemptId: attemptA,
+        fromDirectory,
+        targetDirectory
+      })
+    ).resolves.toEqual({
+      status: 'unresolved',
+      reasonCode: 'session_move_attempt_mismatch'
+    });
+    expect(
+      run.db
+        .prepare(
+          'SELECT attempt_id, state FROM runtime_session_moves WHERE native_session_id = ?'
+        )
+        .get(reference.sessionId)
+    ).toMatchObject({ attempt_id: attemptB, state: 'pending' });
+    const native = run.server.sessions.get(reference.sessionId);
+    if (native !== undefined) {
+      run.server.sessions.set(reference.sessionId, {
+        ...native,
+        location: { directory: targetDirectory }
+      });
+    }
+    await expect(
+      run.runtime.executions.verifySessionMove({
+        reference,
+        attemptId: attemptB,
+        fromDirectory,
+        targetDirectory
+      })
+    ).resolves.toEqual({
+      status: 'confirmed',
+      runtimeId: reference.runtimeId,
+      sessionId: reference.sessionId,
+      directory: targetDirectory
+    });
+    expect(run.server.moves).toBe(2);
+    expect(
+      run.db
+        .prepare('SELECT COUNT(*) AS count FROM runtime_session_moves WHERE native_session_id = ?')
+        .get(reference.sessionId)
+    ).toMatchObject({ count: 0 });
+    await expect(
+      run.runtime.executions.verifySessionMove({
+        reference,
+        attemptId: attemptA,
+        fromDirectory,
+        targetDirectory
+      })
+    ).resolves.toMatchObject({ status: 'unresolved' });
+    expect(run.server.moves).toBe(2);
+    await run.runtime.close();
+  });
+
   it('classifies a pre-POST identity mismatch as refused without a move POST', async () => {
     const root = temporaryDirectory();
     temporaryDirectories.push(root);
