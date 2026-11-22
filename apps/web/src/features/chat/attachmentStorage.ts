@@ -38,10 +38,15 @@ async function transaction<T>(
   try {
     return await new Promise<T>((resolve, reject) => {
       const tx = db.transaction(STORE, mode);
+      let result: T;
       const request = run(tx.objectStore(STORE));
       request.onerror = () => reject(request.error ?? new Error('IndexedDB request failed.'));
-      request.onsuccess = () => resolve(request.result);
+      request.onsuccess = () => {
+        result = request.result;
+      };
       tx.onerror = () => reject(tx.error ?? new Error('IndexedDB transaction failed.'));
+      tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted.'));
+      tx.oncomplete = () => resolve(result);
     });
   } finally {
     db.close();

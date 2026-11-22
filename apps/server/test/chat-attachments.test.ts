@@ -121,7 +121,11 @@ function temporaryDirectory(): string {
   return directory;
 }
 
-async function fixture(): Promise<Fixture> {
+async function fixture(
+  options: {
+    readonly imageCapability?: () => Promise<'supported' | 'unsupported' | 'unknown'>;
+  } = {}
+): Promise<Fixture> {
   const root = temporaryDirectory();
   const workspace = path.join(root, 'workspace');
   const attachments = path.join(root, 'attachments');
@@ -138,6 +142,9 @@ async function fixture(): Promise<Fixture> {
     runtime,
     defaultWorkspaceDirectory: workspace,
     attachmentsDirectory: attachments,
+    ...(options.imageCapability === undefined
+      ? {}
+      : { imageCapability: options.imageCapability }),
     pollIntervalMs: 20
   }).service;
   const chat = await service.create({ roleId: ROLE_ID, directory: workspace });
@@ -254,7 +261,7 @@ describe('W10 A2a staged attachment content', () => {
   });
 
   it('passes validated PNG bytes to Runtime with empty text and no placeholder', async () => {
-    const run = await fixture();
+    const run = await fixture({ imageCapability: async () => 'supported' });
     try {
       const png = Buffer.concat([
         Buffer.from('89504e470d0a1a0a', 'hex'),
@@ -277,6 +284,34 @@ describe('W10 A2a staged attachment content', () => {
       expect(sent.input.text).toBe('');
       expect(sent.input.images).toHaveLength(1);
       expect(Buffer.from(sent.input.images![0]!.data)).toEqual(png);
+    } finally {
+      await close(run);
+    }
+  });
+
+  it('rejects a PNG before input creation when the selected capability is unsupported', async () => {
+    const run = await fixture({ imageCapability: async () => 'unsupported' });
+    try {
+      const png = Buffer.concat([
+        Buffer.from('89504e470d0a1a0a', 'hex'),
+        Buffer.from('unsupported-image')
+      ]);
+      const attachment = await run.service.stageAttachment(run.chatId, {
+        clientUploadId: 'b2b2b2b2-b2b2-42b2-82b2-b2b2b2b2b2b2',
+        filename: 'text-only.png',
+        contentType: 'image/png',
+        body: Readable.from([png])
+      });
+      await expect(
+        run.service.submit(run.chatId, {
+          inputId: 'b3b3b3b3-b3b3-43b3-83b3-b3b3b3b3b3b3',
+          kind: 'message',
+          text: '',
+          attachmentIds: [attachment.attachmentId]
+        })
+      ).rejects.toMatchObject({ reasonCode: 'attachment_image_unsupported' });
+      expect(await run.service.inputs(run.chatId)).toHaveLength(0);
+      expect(run.runtime.starts).toHaveLength(0);
     } finally {
       await close(run);
     }

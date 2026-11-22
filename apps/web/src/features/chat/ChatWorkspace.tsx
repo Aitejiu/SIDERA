@@ -182,6 +182,10 @@ function reasonLabel(reason: string | undefined): string | null {
     project_ref_line_out_of_range: '所选行号超出文件范围',
     project_ref_binary: '项目文件不是 UTF-8 文本',
     project_ref_changed: '项目文件在读取时发生变化',
+    attachment_image_unsupported: '所选模型不支持图片输入',
+    attachment_unsupported: '附件类型或内容不受支持',
+    attachment_unavailable: '附件内容不可读取',
+    attachment_conflict: '原 uploadId 已用于不同内容',
     prompt_too_large: '正文加所选项目文本超过模型输入上限',
     user_stop: '用户停止'
   };
@@ -1088,7 +1092,12 @@ export function ChatWorkspace({
       }
       setDraftUnsaved(false);
     } else if (!clearDraft) {
-      const restored = restoreChatDraft(chat.chatId, snapshot, refs);
+      const restored = restoreChatDraft(
+        chat.chatId,
+        snapshot,
+        refs,
+        owner.draftAttachments ?? []
+      );
       if (restored === undefined) {
         markPendingSubmissionUnknown(chat.chatId, inputId);
         setDraftUnsaved(true);
@@ -1166,7 +1175,10 @@ export function ChatWorkspace({
         phase: 'submitting',
         draftRevision: submittedRevision,
         draftEditId,
-        ...(refs.length === 0 ? {} : { projectRefs: refs })
+        ...(refs.length === 0 ? {} : { projectRefs: refs }),
+        ...(refs.length === 0 && currentDraft.attachments.length === 0
+          ? {}
+          : { draftAttachments: currentDraft.attachments })
       })
     ) {
       setSendError('本页未能保存原提交身份；未发送。请恢复浏览器存储后显式重试。');

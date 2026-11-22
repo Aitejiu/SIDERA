@@ -310,13 +310,14 @@ export function clearChatDraft(chatId: string): boolean {
 export function restoreChatDraft(
   chatId: string,
   text: string,
-  refs: readonly ChatProjectRef[]
+  refs: readonly ChatProjectRef[],
+  restoredAttachments: readonly ChatDraftAttachment[] = []
 ): ChatDraftRecord | undefined {
   const record: ChatDraftRecord = {
     text,
     revision: loadChatDraft(chatId).revision + 1,
     projectRefs: refs,
-    attachments: [],
+    attachments: restoredAttachments,
     editId: newEditId()
   };
   if (!write(chatId, record)) return undefined;

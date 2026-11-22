@@ -9,6 +9,8 @@ import type {
   ChatCreateRequest,
   ChatEditInputRequest,
   ChatInputReceipt,
+  ChatImageCapability,
+  ChatImageCapabilityRequest,
   ChatInputRequest,
   ChatInputView,
   ChatProjectContext,
@@ -122,6 +124,9 @@ export interface ChatServiceImplOptions {
   readonly defaultWorkspaceDirectory: string;
   readonly projectRoots?: readonly string[];
   readonly attachmentsDirectory?: string;
+  readonly imageCapability?: (
+    request: ChatImageCapabilityRequest
+  ) => Promise<ChatImageCapability>;
   readonly pollIntervalMs?: number;
   readonly now?: () => string;
   readonly idFactory?: () => string;
@@ -134,6 +139,9 @@ export class ChatServiceImpl implements ChatService {
   readonly #defaultWorkspaceDirectory: string;
   readonly #projectRoots: readonly string[];
   readonly #attachmentsDirectory: string | undefined;
+  readonly #imageCapability:
+    | ((request: ChatImageCapabilityRequest) => Promise<ChatImageCapability>)
+    | undefined;
   readonly #uploading = new Map<string, number>();
   #defaultWorkspaceRoot: string | undefined;
   readonly #pollIntervalMs: number;
@@ -159,6 +167,7 @@ export class ChatServiceImpl implements ChatService {
     this.#defaultWorkspaceDirectory = options.defaultWorkspaceDirectory;
     this.#defaultWorkspaceRoot = canonicalProjectRoot(options.defaultWorkspaceDirectory);
     this.#attachmentsDirectory = options.attachmentsDirectory;
+    this.#imageCapability = options.imageCapability;
     this.#projectRoots = (options.projectRoots ?? []).map((root) => {
       const canonical = canonicalProjectRoot(root);
       if (canonical === undefined) {
@@ -241,6 +250,58 @@ export class ChatServiceImpl implements ChatService {
     }
     await this.#appendRecord(chatId, 'chat.archived', { revision: row.revision });
     return toChatSummary(row);
+  }
+
+  async #assertImageAdmission(
+    chat: ChatRow,
+    attachments: readonly ChatInputAttachmentRow[]
+  ): Promise<void> {
+    if (!attachments.some((attachment) => isImageAttachment(attachment))) return;
+    if (this.#imageCapability === undefined) {
+      throw new ChatModuleError(
+        'invalid_request',
+        'Image delivery cannot be confirmed for this runtime.',
+        'attachment_image_unsupported'
+      );
+    }
+    const role = await this.#catalog.getRole({ roleId: chat.roleId });
+    const assignment = await this.#catalog.resolveExecution({
+      roleRef: { roleId: role.roleId, revision: role.revision },
+      ...(Object.keys(chat.settings).length === 0 ? {} : { overrides: chat.settings })
+    });
+    const model = assignment.settings.model;
+    if (
+      !assignment.runnable ||
+      assignment.runtimeId === undefined ||
+      model === undefined
+    ) {
+      throw new ChatModuleError(
+        'invalid_request',
+        'The selected runtime/model does not report usable image input.',
+        'attachment_image_unsupported'
+      );
+    }
+    let capability: ChatImageCapability;
+    try {
+      capability = await this.#imageCapability({
+        runtimeId: assignment.runtimeId,
+        providerId: model.providerId,
+        modelId: model.modelId
+      });
+    } catch {
+      capability = 'unknown';
+    }
+    this.#assertOpen();
+    if (this.#chat(chat.chatId).status === 'archived') {
+      throw new ChatModuleError('chat_archived', 'Archived chats are read-only.', 'chat_archived');
+    }
+    if (capability !== 'supported') {
+      throw new ChatModuleError(
+        'invalid_request',
+        'The selected runtime/model does not support image input.',
+        'attachment_image_unsupported'
+      );
+    }
   }
 
   async submit(chatId: string, input: ChatInputRequest): Promise<ChatInputReceipt> {
@@ -334,6 +395,7 @@ export class ChatServiceImpl implements ChatService {
       }
     }
     let attachments: ChatInputAttachmentRow[] = [];
+    try {
     if (hasAttachments) {
       const root = this.#attachmentRoot();
       const projectBytes = refs.reduce((total, ref) => total + ref.snapshotBytes, 0);
@@ -367,6 +429,24 @@ export class ChatServiceImpl implements ChatService {
       assertInputBudgets(text, refs, attachments);
     } else if (hasRefs) {
       assertPromptBudget(text, refs);
+    }
+    if (attachments.some((attachment) => isImageAttachment(attachment))) {
+      const registered = !this.#preparingInputs.has(input.inputId);
+      if (registered) {
+        this.#preparingInputs.set(input.inputId, { chatId, requestHash });
+      }
+      try {
+        await this.#assertImageAdmission(chat, attachments);
+      } catch (error) {
+        this.#preparingInputs.delete(input.inputId);
+        throw error;
+      } finally {
+        if (registered) this.#preparingInputs.delete(input.inputId);
+      }
+    }
+    } catch (error) {
+      this.#preparingInputs.delete(input.inputId);
+      throw error;
     }
     let row: ChatInputRow;
     try {
@@ -602,10 +682,12 @@ export class ChatServiceImpl implements ChatService {
         return this.#attachmentView(row);
       } catch (error) {
         let raced: ChatAttachmentRow | undefined;
-        try {
-          raced = this.#store.getAttachmentByUpload(chatId, upload.clientUploadId);
-        } catch {
-          raced = undefined;
+        if (!this.#closed) {
+          try {
+            raced = this.#store.getAttachmentByUpload(chatId, upload.clientUploadId);
+          } catch {
+            raced = undefined;
+          }
         }
         await removeAttachmentFile(root, chatId, attachmentId);
         if (raced !== undefined) {
@@ -735,6 +817,7 @@ export class ChatServiceImpl implements ChatService {
     if (effectiveRefs.length > 0 || effectiveAttachments.length > 0) {
       assertInputBudgets(text, effectiveRefs, effectiveAttachments);
     }
+    await this.#assertImageAdmission(chat, effectiveAttachments);
     this.#assertOpen();
     if (this.#store.getChat(chatId)?.status === 'archived') {
       throw new ChatModuleError('chat_archived', 'Archived chats are read-only.', 'chat_archived');
@@ -1485,7 +1568,16 @@ export class ChatServiceImpl implements ChatService {
             remaining -= bytes.length;
             images.push({ mimeType: 'image/png', data: bytes });
           }
+          this.#assertOpen();
+          if (this.#store.getChat(chat.chatId)?.status === 'archived') {
+            throw new ChatModuleError(
+              'chat_archived',
+              'Archived chats cannot dispatch image inputs.',
+              'chat_archived'
+            );
+          }
         } catch (error) {
+          if (this.#closed) return;
           this.#store.markPreDispatchFailure(
             chat.chatId,
             input.inputId,

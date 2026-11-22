@@ -1,3 +1,4 @@
+import type { ChatDraftAttachment } from './draft.js';
 import type { ChatProjectRef } from './types.js';
 
 export type PendingPhase = 'submitting' | 'unknown';
@@ -12,6 +13,8 @@ export interface PendingSubmission {
   readonly draftEditId?: string;
   /** Fallback copy of the selected refs when the draft key itself is lost. */
   readonly projectRefs?: readonly ChatProjectRef[];
+  /** Lightweight attachment selection; bytes remain in browser storage. */
+  readonly draftAttachments?: readonly ChatDraftAttachment[];
 }
 
 const STORAGE_PREFIX = 'workbench.chat-pending.v1:';
@@ -55,6 +58,37 @@ function parseProjectRefs(value: unknown): readonly ChatProjectRef[] | undefined
   return refs;
 }
 
+function parseDraftAttachments(value: unknown): readonly ChatDraftAttachment[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const attachments: ChatDraftAttachment[] = [];
+  for (const entry of value) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return undefined;
+    const raw = entry as Record<string, unknown>;
+    if (
+      typeof raw.clientUploadId !== 'string' ||
+      typeof raw.filename !== 'string' ||
+      typeof raw.contentType !== 'string' ||
+      typeof raw.sizeBytes !== 'number' ||
+      !Number.isSafeInteger(raw.sizeBytes) ||
+      raw.sizeBytes < 0 ||
+      !['uploading', 'ready', 'unknown', 'local-error'].includes(String(raw.status))
+    ) {
+      return undefined;
+    }
+    attachments.push({
+      clientUploadId: raw.clientUploadId,
+      filename: raw.filename,
+      contentType: raw.contentType,
+      sizeBytes: raw.sizeBytes,
+      status: raw.status as ChatDraftAttachment['status'],
+      ...(typeof raw.attachmentId === 'string' ? { attachmentId: raw.attachmentId } : {}),
+      ...(typeof raw.sha256 === 'string' ? { sha256: raw.sha256 } : {}),
+      ...(typeof raw.error === 'string' ? { error: raw.error } : {})
+    });
+  }
+  return attachments;
+}
+
 function parsePending(value: string | null): PendingSubmission | undefined {
   if (value === null) return undefined;
   try {
@@ -68,6 +102,7 @@ function parsePending(value: string | null): PendingSubmission | undefined {
       return undefined;
     }
     const refs = parseProjectRefs(parsed.projectRefs);
+    const draftAttachments = parseDraftAttachments(parsed.draftAttachments);
     return {
       inputId: parsed.inputId,
       snapshot: parsed.snapshot,
@@ -78,7 +113,8 @@ function parsePending(value: string | null): PendingSubmission | undefined {
       ...(typeof parsed.draftEditId === 'string' && parsed.draftEditId !== ''
         ? { draftEditId: parsed.draftEditId }
         : {}),
-      ...(refs === undefined ? {} : { projectRefs: refs })
+      ...(refs === undefined ? {} : { projectRefs: refs }),
+      ...(draftAttachments === undefined ? {} : { draftAttachments })
     };
   } catch {
     return undefined;

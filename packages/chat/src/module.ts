@@ -112,6 +112,9 @@ export function createChatModule(options: ChatModuleOptions = {}): ChatModule {
           ...(options.attachmentsDirectory === undefined
             ? {}
             : { attachmentsDirectory: options.attachmentsDirectory }),
+          ...(options.imageCapability === undefined
+            ? {}
+            : { imageCapability: options.imageCapability }),
           ...(options.pollIntervalMs === undefined
             ? {}
             : { pollIntervalMs: options.pollIntervalMs }),

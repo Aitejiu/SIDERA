@@ -96,6 +96,14 @@ export interface ChatAttachmentView {
   readonly updatedAt: string;
 }
 
+export type ChatImageCapability = 'supported' | 'unsupported' | 'unknown';
+
+export interface ChatImageCapabilityRequest {
+  readonly runtimeId: Uuid;
+  readonly providerId: string;
+  readonly modelId: string;
+}
+
 export interface ChatAttachmentUpload {
   readonly clientUploadId: Uuid;
   readonly filename: string;
@@ -292,6 +300,9 @@ export interface ChatModuleOptions {
   readonly defaultWorkspaceDirectory?: string;
   readonly projectRoots?: readonly string[];
   readonly attachmentsDirectory?: string;
+  readonly imageCapability?: (
+    request: ChatImageCapabilityRequest
+  ) => Promise<ChatImageCapability>;
   readonly pollIntervalMs?: number;
   readonly now?: () => string;
   readonly idFactory?: () => string;

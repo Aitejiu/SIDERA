@@ -15,6 +15,7 @@ import {
 import {
   createChatModule,
   type ChatDatabase,
+  type ChatImageCapability,
   type ChatModule,
   type ChatService
 } from '@workbench/chat';
@@ -71,6 +72,9 @@ export interface CreateWorkbenchModulesOptions {
   readonly chatDefaultWorkspaceDirectory?: string;
   readonly chatProjectRoots?: readonly string[];
   readonly chatAttachmentsDirectory?: string;
+  readonly chatImageCapability?: (
+    request: import('@workbench/chat').ChatImageCapabilityRequest
+  ) => Promise<ChatImageCapability>;
   readonly chatPollIntervalMs?: number;
   /** Product-owned mutable memory root; omitted leaves managed memory unavailable. */
   readonly memoryConnectionsRoot?: string;
@@ -254,6 +258,29 @@ export function createWorkbenchModules(
     catalog,
     ...(memoryConnections === undefined ? {} : { memoryConnections }),
     chat: createChatModule({
+      ...(options.chatImageCapability === undefined
+        ? {
+            imageCapability: async (request: import('@workbench/chat').ChatImageCapabilityRequest) => {
+              try {
+                const status = await runtime.nativeStatus.inspect({
+                  runtimeId: request.runtimeId,
+                  providerId: request.providerId
+                });
+                const model = status.models.find(
+                  (candidate) =>
+                    candidate.providerId === request.providerId &&
+                    candidate.modelId === request.modelId
+                );
+                if (model?.input === undefined) return 'unknown' as const;
+                return model.input.includes('image')
+                  ? ('supported' as const)
+                  : ('unsupported' as const);
+              } catch {
+                return 'unknown' as const;
+              }
+            }
+          }
+        : { imageCapability: options.chatImageCapability }),
       ...(options.chatService === undefined ? {} : { service: options.chatService }),
       ...(options.chatDatabase === undefined ? {} : { database: options.chatDatabase }),
       ...(options.chatDatabase === undefined

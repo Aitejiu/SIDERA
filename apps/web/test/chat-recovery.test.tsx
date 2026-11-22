@@ -288,6 +288,31 @@ describe('W10 D1 draft recovery boundaries', () => {
     ).toContain('被拒绝但保留');
   });
 
+  it('keeps text and staged attachments after a pre-admission image rejection', async () => {
+    const { ApiError } = await import('../src/shared/api/client.js');
+    const attachment = {
+      clientUploadId: 'rejected-image-id',
+      filename: 'image.png',
+      contentType: 'image/png',
+      sizeBytes: 3,
+      attachmentId: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+      sha256: 'c'.repeat(64),
+      status: 'ready' as const
+    };
+    updateChatDraft(chatValue.chatId, 'keep this text', [], 0, [attachment]);
+    api.submitInput.mockRejectedValue(
+      new ApiError(400, 'attachment_image_unsupported', 'The selected model does not support images.')
+    );
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: '发送消息' }));
+    await waitFor(() => expect(screen.getByText(/未发送：/)).toBeVisible());
+    expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('keep this text');
+    expect(loadChatDraft(chatValue.chatId).attachments).toEqual([attachment]);
+    expect(screen.getByText('image.png')).toBeVisible();
+    expect(getPendingSubmission(chatValue.chatId)).toBeNull();
+  });
+
   it('keeps the pending identity when the reconciliation DTO has no valid status', async () => {
     setPendingSubmission(chatValue.chatId, {
       inputId: 'statusless-input',
@@ -596,7 +621,17 @@ describe('W10 D1 draft recovery boundaries', () => {
       snapshot: 'only submitted text',
       phase: 'unknown',
       draftRevision: 5,
-      projectRefs: [{ relativePath: 'src/app.ts', lineStart: 1, lineEnd: 2 }]
+      projectRefs: [{ relativePath: 'src/app.ts', lineStart: 1, lineEnd: 2 }],
+      draftAttachments: [
+        {
+          clientUploadId: 'restored-upload',
+          filename: 'restored.txt',
+          contentType: 'text/plain; charset=utf-8',
+          sizeBytes: 4,
+          attachmentId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+          status: 'ready'
+        }
+      ]
     });
     api.getInput.mockRejectedValue(
       new ApiError(404, 'input_not_found', 'The input was not found.')
@@ -607,6 +642,7 @@ describe('W10 D1 draft recovery boundaries', () => {
     await waitFor(() => expect(screen.getByText(/原提交未找到/)).toBeVisible());
     expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('only submitted text');
     expect(screen.getByText('src/app.ts:1-2')).toBeVisible();
+    expect(screen.getByText('restored.txt')).toBeVisible();
     expect(getPendingSubmission(chat.chatId)).toBeNull();
   });
 
