@@ -313,6 +313,55 @@ describe('W10 A2a staged attachment content', () => {
     }
   });
 
+  it('rechecks the chat selection after an awaited capability and rejects a stale supported result', async () => {
+    let enterCapability: (() => void) | undefined;
+    let finishCapability: ((value: 'supported') => void) | undefined;
+    const entered = new Promise<void>((resolve) => {
+      enterCapability = resolve;
+    });
+    const capability = new Promise<'supported'>((resolve) => {
+      finishCapability = resolve;
+    });
+    const run = await fixture({
+      imageCapability: async () => {
+        enterCapability?.();
+        return await capability;
+      }
+    });
+    try {
+      const png = Buffer.concat([
+        Buffer.from('89504e470d0a1a0a', 'hex'),
+        Buffer.from('stale-race')
+      ]);
+      const attachment = await run.service.stageAttachment(run.chatId, {
+        clientUploadId: 'b8b8b8b8-b8b8-48b8-88b8-b8b8b8b8b8b8',
+        filename: 'race.png',
+        contentType: 'image/png',
+        body: Readable.from([png])
+      });
+      const submission = run.service.submit(run.chatId, {
+        inputId: 'b9b9b9b9-b9b9-49b9-89b9-b9b9b9b9b9b9',
+        kind: 'message',
+        text: '',
+        attachmentIds: [attachment.attachmentId]
+      });
+      await entered;
+      const chat = await run.service.read(run.chatId);
+      await run.service.updateSettings(run.chatId, {
+        expectedRevision: chat.revision,
+        model: { providerId: 'fixture', modelId: 'text-only' }
+      });
+      finishCapability!('supported');
+      await expect(submission).rejects.toMatchObject({
+        reasonCode: 'attachment_image_unsupported'
+      });
+      expect(await run.service.inputs(run.chatId)).toHaveLength(0);
+      expect(run.runtime.starts).toHaveLength(0);
+    } finally {
+      await close(run);
+    }
+  });
+
   it('rejects a PNG before input creation when the selected capability is unsupported', async () => {
     const run = await fixture({ imageCapability: async () => 'unsupported' });
     try {

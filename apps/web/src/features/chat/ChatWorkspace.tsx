@@ -890,17 +890,22 @@ export function ChatWorkspace({
     setDraftUnsaved(!isChatDraftPersisted(targetChatId));
   };
 
+  const blobSha256 = async (blob: Blob): Promise<string> => {
+    const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+    return [...new Uint8Array(digest)]
+      .map((byte) => byte.toString(16).padStart(2, '0'))
+      .join('');
+  };
+
   const uploadAttachment = async (
     targetChatId: string,
     clientUploadId: string,
     filename: string,
-    blob: Blob
+    blob: Blob,
+    expectedSha?: string
   ) => {
     try {
-      const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
-      const sha256 = [...new Uint8Array(digest)]
-        .map((byte) => byte.toString(16).padStart(2, '0'))
-        .join('');
+      const sha256 = expectedSha ?? (await blobSha256(blob));
       const receipt = await chatApi.uploadAttachment(targetChatId, {
         clientUploadId,
         filename,
@@ -917,7 +922,17 @@ export function ChatWorkspace({
         throw new Error('附件回执不属于本次上传或摘要不一致。');
       }
       const current = loadChatDraft(targetChatId).attachments;
-      if (!current.some((attachment) => attachment.clientUploadId === clientUploadId)) {
+      const currentEntry = current.find(
+        (attachment) => attachment.clientUploadId === clientUploadId
+      );
+      if (currentEntry === undefined) {
+        await deleteAttachmentBlob(targetChatId, clientUploadId);
+        return;
+      }
+      if (
+        currentEntry.status === 'ready' &&
+        currentEntry.attachmentId === receipt.attachmentId
+      ) {
         await deleteAttachmentBlob(targetChatId, clientUploadId);
         return;
       }
@@ -937,7 +952,10 @@ export function ChatWorkspace({
       if (targetChatId === chat.chatId) setSendError(null);
     } catch (error) {
       const current = loadChatDraft(targetChatId).attachments;
-      if (!current.some((attachment) => attachment.clientUploadId === clientUploadId)) {
+      const currentEntry = current.find(
+        (attachment) => attachment.clientUploadId === clientUploadId
+      );
+      if (currentEntry === undefined || currentEntry.status === 'ready') {
         return;
       }
       const next = current.map((attachment) =>
@@ -1037,11 +1055,36 @@ export function ChatWorkspace({
         );
         continue;
       }
+      let sha256: string | undefined;
+      try {
+        sha256 = await blobSha256(entry.file);
+      } catch {
+        storeDraftAttachments(
+          chat.chatId,
+          latest.map((attachment) =>
+            attachment.clientUploadId === entry.attachment.clientUploadId
+              ? {
+                  ...attachment,
+                  status: 'local-error',
+                  error: '浏览器未能读取文件内容。'
+                }
+              : attachment
+          )
+        );
+        continue;
+      }
+      const withDigest = loadChatDraft(chat.chatId).attachments.map((attachment) =>
+        attachment.clientUploadId === entry.attachment.clientUploadId
+          ? { ...attachment, sha256 }
+          : attachment
+      );
+      storeDraftAttachments(chat.chatId, withDigest);
       void uploadAttachment(
         chat.chatId,
         entry.attachment.clientUploadId,
         entry.file.name,
-        entry.file
+        entry.file,
+        sha256
       );
     }
   };
@@ -1091,12 +1134,15 @@ export function ChatWorkspace({
 
   const retryAttachment = async (attachment: ChatDraftAttachment) => {
     const blob = await getAttachmentBlob(chat.chatId, attachment.clientUploadId);
+    const current = loadChatDraft(chat.chatId).attachments;
+    const latest = current.find(
+      (entry) => entry.clientUploadId === attachment.clientUploadId
+    );
+    if (latest === undefined || latest.status === 'ready') return;
     if (blob === undefined) {
       setSendError('浏览器已没有该附件的原字节；请移除后重新选择。');
       return;
     }
-    const current = loadChatDraft(chat.chatId).attachments;
-    if (!current.some((entry) => entry.clientUploadId === attachment.clientUploadId)) return;
     storeDraftAttachments(
       chat.chatId,
       current.map((entry) =>
@@ -1109,7 +1155,8 @@ export function ChatWorkspace({
       chat.chatId,
       attachment.clientUploadId,
       attachment.filename,
-      blob
+      blob,
+      latest.sha256
     );
   };
 

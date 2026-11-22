@@ -276,6 +276,34 @@ async function allEvents(run: Harness, executionId: string) {
 }
 
 describe('W04B persistent execution gateway', () => {
+  it('returns operation_conflict before an image capability rejection for a reused id', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root);
+    const runtimeId = await registered(run);
+    const operationIdValue = operationId();
+    const request = {
+      operationId: operationIdValue,
+      runtimeId,
+      workspaceDirectory: run.root,
+      input: { text: 'plain text first' },
+      settings: settings()
+    };
+    await run.runtime.executions.start(request);
+    const png = Buffer.concat([
+      Buffer.from('89504e470d0a1a0a', 'hex'),
+      Buffer.from('conflict')
+    ]);
+    const conflict = await run.runtime.executions.start({
+      ...request,
+      input: { text: '', images: [{ mimeType: 'image/png', data: png }] }
+    });
+    expect(conflict.status).toBe('rejected');
+    expect(conflict.reasonCode).toBe('operation_conflict');
+    expect(run.server.prompts).toHaveLength(1);
+    await run.runtime.close();
+  });
+
   it('rejects images for a non-Pi adapter before any Native prompt', async () => {
     const root = temporaryDirectory();
     temporaryDirectories.push(root);

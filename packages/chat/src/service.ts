@@ -264,7 +264,9 @@ export class ChatServiceImpl implements ChatService {
         'attachment_image_unsupported'
       );
     }
+    this.#assertOpen();
     const role = await this.#catalog.getRole({ roleId: chat.roleId });
+    this.#assertOpen();
     const assignment = await this.#catalog.resolveExecution({
       roleRef: { roleId: role.roleId, revision: role.revision },
       ...(Object.keys(chat.settings).length === 0 ? {} : { overrides: chat.settings })
@@ -281,6 +283,7 @@ export class ChatServiceImpl implements ChatService {
         'attachment_image_unsupported'
       );
     }
+    this.#assertOpen();
     let capability: ChatImageCapability;
     try {
       capability = await this.#imageCapability({
@@ -292,7 +295,15 @@ export class ChatServiceImpl implements ChatService {
       capability = 'unknown';
     }
     this.#assertOpen();
-    if (this.#chat(chat.chatId).status === 'archived') {
+    const currentChat = this.#chat(chat.chatId);
+    if (JSON.stringify(currentChat.settings) !== JSON.stringify(chat.settings)) {
+      throw new ChatModuleError(
+        'invalid_request',
+        'The chat selection changed while image capability was checked.',
+        'attachment_image_unsupported'
+      );
+    }
+    if (currentChat.status === 'archived') {
       throw new ChatModuleError('chat_archived', 'Archived chats are read-only.', 'chat_archived');
     }
     if (capability !== 'supported') {
@@ -1545,6 +1556,7 @@ export class ChatServiceImpl implements ChatService {
         let remaining = MAX_INPUT_IMAGE_BYTES;
         try {
           for (const attachment of imageAttachments) {
+            if (this.#closed) return;
             const bytes = await readAttachmentImage(root, attachment, remaining);
             remaining -= bytes.length;
             images.push({ mimeType: 'image/png', data: bytes });

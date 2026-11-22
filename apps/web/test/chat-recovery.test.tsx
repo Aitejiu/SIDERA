@@ -1131,9 +1131,7 @@ describe('W10 D1 draft recovery boundaries', () => {
     );
     const attachment = loadChatDraft(chatValue.chatId).attachments[0]!;
     const expected = createHash('sha256').update('digest').digest('hex');
-    updateChatDraft(chatValue.chatId, loadChatDraft(chatValue.chatId).text, [], 0, [
-      { ...attachment, status: 'unknown', sha256: expected }
-    ]);
+    expect(attachment.sha256).toBe(expected);
     cleanup();
     renderWorkspace();
     api.getAttachment.mockResolvedValue({
@@ -1150,6 +1148,44 @@ describe('W10 D1 draft recovery boundaries', () => {
     await user.click(screen.getByRole('button', { name: '核对' }));
     await waitFor(() => expect(screen.getByText(/附件核对失败/)).toBeVisible());
     expect(loadChatDraft(chatValue.chatId).attachments[0]?.status).toBe('unknown');
+  });
+
+  it('does not downgrade a checked-ready upload when the late POST fails', async () => {
+    let rejectUpload: ((reason?: unknown) => void) | undefined;
+    api.uploadAttachment.mockImplementation(
+      async () =>
+        await new Promise((_resolve, reject) => {
+          rejectUpload = reject;
+        })
+    );
+    const user = userEvent.setup();
+    const first = renderWorkspace();
+    await user.upload(
+      screen.getByLabelText('选择附件文件'),
+      new File(['late fail'], 'late-fail.txt', { type: 'text/plain' })
+    );
+    await waitFor(() => expect(rejectUpload).toBeDefined());
+    first.unmount();
+    renderWorkspace();
+    await waitFor(() => expect(screen.getByText('待核对')).toBeVisible());
+    const attachment = loadChatDraft(chatValue.chatId).attachments[0]!;
+    api.getAttachment.mockResolvedValue({
+      attachmentId: 'f1f1f1f1-f1f1-41f1-81f1-f1f1f1f1f1f1',
+      chatId: chatValue.chatId,
+      clientUploadId: attachment.clientUploadId,
+      filename: attachment.filename,
+      contentType: attachment.contentType,
+      sizeBytes: attachment.sizeBytes,
+      sha256: attachment.sha256!,
+      createdAt: '2026-11-21T00:00:00.000Z',
+      updatedAt: '2026-11-21T00:00:00.000Z'
+    });
+    await user.click(screen.getByRole('button', { name: '核对' }));
+    await waitFor(() => expect(screen.getByText('已暂存')).toBeVisible());
+    rejectUpload!(new Error('late post failure'));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.getByText('已暂存')).toBeVisible();
+    expect(loadChatDraft(chatValue.chatId).attachments[0]?.status).toBe('ready');
   });
 
   it('shows attachment metadata on history and allows empty text when attachments exist', async () => {
@@ -1252,7 +1288,7 @@ describe('W10 D1 draft recovery boundaries', () => {
       filename: attachment.filename,
       contentType: attachment.contentType,
       sizeBytes: attachment.sizeBytes,
-      sha256: 'a'.repeat(64),
+      sha256: attachment.sha256!,
       createdAt: '2026-11-21T00:00:00.000Z',
       updatedAt: '2026-11-21T00:00:00.000Z'
     });
