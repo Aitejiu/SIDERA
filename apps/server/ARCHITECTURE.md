@@ -28,6 +28,7 @@
 
 ## 配置/角色/凭据 HTTP
 
+Host 通过 `WORKBENCH_SHOW_PROJECT_ROOTS_IN_COMPOSER=1` 显式允许 composer 显示已配置项目根的绝对路径（默认关闭；只返回根，不枚举子目录/文件、不扩大移动或读授权）。`GET /api/chats/:chatId/directory-suggestions` 是其唯一只读暴露，响应 `cache-control: no-store`。
 聊天输入可带有序 `projectRefs: [{relativePath,lineStart?,lineEnd?}]` 与 `attachmentIds`（1 起始、包含两端；附件按选择顺序），服务在受理时读取并通过 `GET /api/chats/:chatId/project-context` 暴露该聊天是否有读授权。`kind: 'directory_command'` 复用同一个 `POST /api/chats/:chatId/inputs` 有序入口；HTTP 层不解析路径、不移动目录，只映射 Chat 公开 service。附件走精确的 `POST /api/chats/:chatId/attachments` octet-stream 路由，使用独立 100 MiB parser 和流计数；Chat 的 PNG 受理前能力检查复用 Runtime native status 的模型 input 事实；其他写路由仍只接受 JSON。POST/PATCH 的 `text` 必须是 JSON 字符串；显式 `''` 只与非空引用一起合法，缺失/null/number/object 在服务前拒绝。引用只在授权根与聊天目录的交集内解析，使用同 fd 的常规文件检查、O_NONBLOCK/O_NOFOLLOW_ANY 与字节预算；不接受绝对路径、目录、设备、管道、二进制或越界行号。
 
 同源 `/api` 路由只映射 catalog 公开入口：

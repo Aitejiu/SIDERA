@@ -1,5 +1,6 @@
 import type {
   ChatAttachment,
+  ChatDirectorySuggestions,
   ChatInput,
   ChatProjectContext,
   ChatProjectRef,
@@ -113,6 +114,11 @@ export const chatApi = {
     request<ChatInput>(`/api/chats/${chatId}/inputs/${inputId}`),
   getProjectContext: (chatId: string) =>
     request<ChatProjectContext>(`/api/chats/${chatId}/project-context`),
+  getDirectorySuggestions: (chatId: string, signal?: AbortSignal) =>
+    request<ChatDirectorySuggestions>(
+      `/api/chats/${chatId}/directory-suggestions`,
+      { signal }
+    ),
   uploadAttachment: (
     chatId: string,
     input: { clientUploadId: string; filename: string; blob: Blob }

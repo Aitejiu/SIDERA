@@ -67,6 +67,8 @@ export interface CreateWorkbenchAppOptions {
   readonly chatPollIntervalMs?: number;
   /** Host-approved roots for chat project text references. */
   readonly projectRoots?: readonly string[];
+  /** Opt-in disclosure of configured roots in the composer; default off. */
+  readonly showProjectRootsInComposer?: boolean;
   readonly chatAttachmentsDirectory?: string;
 }
 
@@ -336,6 +338,7 @@ export async function createWorkbenchApp(
         ...(options.projectRoots === undefined
           ? {}
           : { chatProjectRoots: options.projectRoots }),
+        showProjectRootsInComposer: options.showProjectRootsInComposer === true,
         memoryConnectionsRoot: path.join(options.dataDir, 'memory-connections'),
         ...(options.chatPollIntervalMs === undefined
           ? {}

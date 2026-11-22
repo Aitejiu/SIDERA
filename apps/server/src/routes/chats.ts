@@ -268,6 +268,16 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
     )
   }));
 
+  app.get('/api/chats/:chatId/directory-suggestions', async (request, reply) => {
+    reply.header('cache-control', 'no-store');
+    reply.header('pragma', 'no-cache');
+    return {
+      data: await service.directorySuggestions(
+        string((request.params as { chatId?: string }).chatId, 'chatId')
+      )
+    };
+  });
+
   app.get('/api/chats/:chatId/inputs/:inputId', async (request) => ({
     data: await service.readInput(
       string((request.params as { chatId?: string }).chatId, 'chatId'),

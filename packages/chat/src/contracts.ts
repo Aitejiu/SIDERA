@@ -165,6 +165,18 @@ export interface ChatProjectContext {
   readonly reasonCode?: string;
 }
 
+export interface ChatDirectorySuggestion {
+  readonly path: string;
+  readonly label: string;
+}
+
+export interface ChatDirectorySuggestions {
+  readonly chatId: string;
+  readonly scope: 'authorized-roots';
+  readonly suggestions: readonly ChatDirectorySuggestion[];
+  readonly truncated: boolean;
+}
+
 export interface ChatWithdrawInputRequest {
   readonly expectedRevision: number;
 }
@@ -219,6 +231,7 @@ export interface ChatService {
   inputs(chatId: Uuid, options?: ChatInputListOptions): Promise<readonly ChatInputView[]>;
   readInput(chatId: Uuid, inputId: Uuid): Promise<ChatInputView>;
   projectContext(chatId: Uuid): Promise<ChatProjectContext>;
+  directorySuggestions(chatId: Uuid): Promise<ChatDirectorySuggestions>;
   stageAttachment(chatId: Uuid, upload: ChatAttachmentUpload): Promise<ChatAttachmentView>;
   readAttachment(chatId: Uuid, clientUploadId: Uuid): Promise<ChatAttachmentView>;
   editPending(chatId: Uuid, inputId: Uuid, request: ChatEditInputRequest): Promise<ChatInputView>;
@@ -306,6 +319,7 @@ export interface ChatModuleOptions {
   readonly runtime?: ChatRuntimePort;
   readonly defaultWorkspaceDirectory?: string;
   readonly projectRoots?: readonly string[];
+  readonly showProjectRootsInComposer?: boolean;
   readonly attachmentsDirectory?: string;
   readonly imageCapability?: (
     request: ChatImageCapabilityRequest

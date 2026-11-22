@@ -9,7 +9,7 @@
 ## 公开入口
 
 - `createChatModule(options)`：无 database/service 时明确 `not_implemented`；注入 `database + catalog + runtime + defaultWorkspaceDirectory` 时启用持久 service。无数据库打开、Native 启动或秘密读取副作用。
-- `ChatService`：create/read/list/rename/archive；submit/inputs/readInput/projectContext/editPending/withdraw/retry；stop/resumeQueue/settings；records/reconcile/subscribeRecords/close。注入 `projectRoots` 才额外授权宿主项目根；默认聊天工作区在启动前创建并按构造时真实目录授权。授权根只在构造时固定，后续请求只验证仍与授权一致，不把替换后的链接目标当作新授权。
+- `ChatService`：create/read/list/rename/archive；submit/inputs/readInput/projectContext/directorySuggestions/editPending/withdraw/retry；stop/resumeQueue/settings；records/reconcile/subscribeRecords/close。注入 `projectRoots` 才额外授权宿主项目根；`directorySuggestions` 仅在 host opt-in 后返回已配置根，不枚举子目录/文件；默认聊天工作区在启动前创建并按构造时真实目录授权。授权根只在构造时固定，后续请求只验证仍与授权一致，不把替换后的链接目标当作新授权。
 - `chatMigrations`：chat 自有 chats/inputs/records/controls 表和游标/唯一索引。
 - `ChatDatabase`/SQL 只在 chat 内；server 只注入连接、迁移账本和公开服务。
 

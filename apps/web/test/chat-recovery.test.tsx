@@ -13,6 +13,7 @@ const api = vi.hoisted(() => ({
   submitInput: vi.fn(),
   getInput: vi.fn(),
   getProjectContext: vi.fn(),
+  getDirectorySuggestions: vi.fn(),
   editInput: vi.fn(),
   uploadAttachment: vi.fn(),
   getAttachment: vi.fn()
@@ -39,6 +40,7 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
       submitInput: api.submitInput,
       getInput: api.getInput,
       getProjectContext: api.getProjectContext,
+      getDirectorySuggestions: api.getDirectorySuggestions,
       editInput: api.editInput,
       uploadAttachment: api.uploadAttachment,
       getAttachment: api.getAttachment
@@ -120,6 +122,12 @@ beforeEach(() => {
   fileStore.get.mockReset();
   fileStore.delete.mockReset().mockResolvedValue(undefined);
   api.getProjectContext.mockReset().mockResolvedValue({ authorized: true });
+  api.getDirectorySuggestions.mockReset().mockResolvedValue({
+    chatId: chatValue.chatId,
+    scope: 'authorized-roots',
+    suggestions: [],
+    truncated: false
+  });
 });
 
 afterEach(() => {
@@ -645,6 +653,61 @@ describe('W10 D1 draft recovery boundaries', () => {
       '/cd ../next newer draft'
     );
     expect(getPendingSubmission(chatValue.chatId)).toBeNull();
+  });
+
+  it('requests authorized roots on /cd, filters locally, and selects a draft without POSTing', async () => {
+    api.getDirectorySuggestions.mockResolvedValue({
+      chatId: chatValue.chatId,
+      scope: 'authorized-roots',
+      suggestions: [
+        { path: '/synthetic/team-root', label: 'team-root' },
+        { path: '/synthetic/team root with space', label: 'team root with space' }
+      ],
+      truncated: false
+    });
+    const user = userEvent.setup();
+    renderWorkspace();
+    const box = screen.getByLabelText('给 恢复角色 发消息');
+    await user.type(box, '/cd');
+    await waitFor(() => expect(api.getDirectorySuggestions).toHaveBeenCalledTimes(1));
+    await user.type(box, ' /synthetic/team');
+    expect(api.getDirectorySuggestions).toHaveBeenCalledTimes(1);
+    const option = await screen.findByRole('option', { name: /team root with space/ });
+    await user.click(option);
+    expect(box).toHaveValue('/cd "/synthetic/team root with space"');
+    expect(api.submitInput).not.toHaveBeenCalled();
+    expect(box).toHaveFocus();
+  });
+
+  it('does not reopen a suggestion menu from a response after the chat directory changes', async () => {
+    let resolveSuggestions!: (value: {
+      chatId: string;
+      scope: 'authorized-roots';
+      suggestions: readonly { path: string; label: string }[];
+      truncated: boolean;
+    }) => void;
+    api.getDirectorySuggestions.mockReturnValue(
+      new Promise((resolve) => {
+        resolveSuggestions = resolve;
+      })
+    );
+    const user = userEvent.setup();
+    const view = renderWorkspace();
+    const box = screen.getByLabelText('给 恢复角色 发消息');
+    await user.type(box, '/cd');
+    await waitFor(() => expect(api.getDirectorySuggestions).toHaveBeenCalledTimes(1));
+    const nextChat = { ...chatValue, directory: '/authorized/new-cwd' };
+    data.chat = nextChat;
+    view.rerender(workspaceElement(nextChat));
+    resolveSuggestions({
+      chatId: chatValue.chatId,
+      scope: 'authorized-roots',
+      suggestions: [{ path: '/synthetic/late-root', label: 'late-root' }],
+      truncated: false
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByRole('option', { name: /late-root/ })).toBeNull();
+    expect(box).toHaveValue('/cd');
   });
 
   it('does not POST a directory command with only an attachment', async () => {

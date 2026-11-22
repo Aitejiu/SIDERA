@@ -83,6 +83,18 @@ export interface ChatProjectContext {
   readonly reasonCode?: string;
 }
 
+export interface ChatDirectorySuggestion {
+  readonly path: string;
+  readonly label: string;
+}
+
+export interface ChatDirectorySuggestions {
+  readonly chatId: string;
+  readonly scope: 'authorized-roots';
+  readonly suggestions: readonly ChatDirectorySuggestion[];
+  readonly truncated: boolean;
+}
+
 export interface ChatInput {
   readonly inputId: string;
   readonly chatId: string;

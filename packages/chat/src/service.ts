@@ -13,6 +13,7 @@ import type {
   ChatImageCapability,
   ChatImageCapabilityRequest,
   ChatInputRequest,
+  ChatDirectorySuggestions,
   ChatInputView,
   ChatProjectContext,
   ChatModuleErrorCode,
@@ -109,6 +110,17 @@ function mergeSettings(
   else if (update.thinking !== undefined) next.thinking = update.thinking;
   return next;
 }
+/** A root is eligible only if it can be inserted as one literal `/cd` argument. */
+function directorySuggestionText(value: string): string | undefined {
+  if (value.includes('\n') || value.includes('\r') || value.includes('\0')) return undefined;
+  const hasDouble = value.includes('"');
+  const hasSingle = value.includes("'");
+  if (hasDouble && hasSingle) return undefined;
+  if (!hasDouble && !hasSingle && !/\s/.test(value)) return value;
+  const delimiter = hasDouble ? "'" : '"';
+  return delimiter + value + delimiter;
+}
+
 function assertDirectory(value: string): string {
   if (!path.isAbsolute(value)) {
     throw new ChatModuleError('invalid_request', "'directory' must be an absolute path.");
@@ -130,6 +142,7 @@ export interface ChatServiceImplOptions {
   readonly runtime: ChatRuntimePort;
   readonly defaultWorkspaceDirectory: string;
   readonly projectRoots?: readonly string[];
+  readonly showProjectRootsInComposer?: boolean;
   readonly attachmentsDirectory?: string;
   readonly imageCapability?: (
     request: ChatImageCapabilityRequest
@@ -145,6 +158,7 @@ export class ChatServiceImpl implements ChatService {
   readonly #runtime: ChatRuntimePort;
   readonly #defaultWorkspaceDirectory: string;
   readonly #projectRoots: readonly string[];
+  readonly #showProjectRootsInComposer: boolean;
   readonly #attachmentsDirectory: string | undefined;
   readonly #imageCapability:
     | ((request: ChatImageCapabilityRequest) => Promise<ChatImageCapability>)
@@ -182,6 +196,7 @@ export class ChatServiceImpl implements ChatService {
       }
       return canonical;
     });
+    this.#showProjectRootsInComposer = options.showProjectRootsInComposer === true;
     this.#pollIntervalMs = Math.max(20, options.pollIntervalMs ?? 250);
     this.#now = options.now ?? (() => new Date().toISOString());
     this.#idFactory = options.idFactory ?? randomUUID;
@@ -596,6 +611,33 @@ export class ChatServiceImpl implements ChatService {
     return authorized === undefined
       ? { authorized: false, reasonCode: 'project_not_authorized' }
       : { authorized: true };
+  }
+
+  async directorySuggestions(chatId: string): Promise<ChatDirectorySuggestions> {
+    this.#assertOpen();
+    const chat = this.#chat(chatId);
+    const empty: ChatDirectorySuggestions = {
+      chatId: chat.chatId,
+      scope: 'authorized-roots',
+      suggestions: [],
+      truncated: false
+    };
+    if (chat.status !== 'active' || !this.#showProjectRootsInComposer) return empty;
+    const eligible: ChatDirectorySuggestions['suggestions'][number][] = [];
+    const seen = new Set<string>();
+    for (const root of this.#projectRoots) {
+      if (seen.has(root) || canonicalProjectRoot(root) !== root) continue;
+      if (directorySuggestionText(root) === undefined) continue;
+      seen.add(root);
+      eligible.push({ path: root, label: path.basename(root) || root });
+    }
+    const suggestions = eligible.slice(0, 8);
+    return {
+      chatId: chat.chatId,
+      scope: 'authorized-roots',
+      suggestions,
+      truncated: eligible.length > suggestions.length
+    };
   }
 
   #attachmentRoot(): string {

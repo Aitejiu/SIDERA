@@ -78,6 +78,8 @@ export interface ServerConfig {
   readonly webDistDir: string;
   /** Explicit host-approved roots whose project text may be referenced. */
   readonly projectRoots: readonly string[];
+  /** Opt-in disclosure of configured roots in the composer; default off. */
+  readonly showProjectRootsInComposer: boolean;
 }
 
 function projectRoot(value: string): string {
@@ -130,12 +132,15 @@ export function resolveServerConfig(
     ? path.resolve(env.WORKBENCH_WEB_DIST)
     : resolveWebDistDir();
   const rawProjectRoot = env.WORKBENCH_PROJECT_ROOT?.trim();
+  const showProjectRootsInComposer =
+    env.WORKBENCH_SHOW_PROJECT_ROOTS_IN_COMPOSER?.trim() === '1';
 
   return {
     dataDir: resolveDataDir(env, options),
     host,
     port,
     webDistDir,
-    projectRoots: rawProjectRoot ? [projectRoot(rawProjectRoot)] : []
+    projectRoots: rawProjectRoot ? [projectRoot(rawProjectRoot)] : [],
+    showProjectRootsInComposer
   };
 }

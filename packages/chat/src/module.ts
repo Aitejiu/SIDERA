@@ -40,6 +40,9 @@ class UnavailableChatService implements ChatService {
   async projectContext(): Promise<import('./contracts.js').ChatProjectContext> {
     throw this.#unavailable();
   }
+  async directorySuggestions(): Promise<import('./contracts.js').ChatDirectorySuggestions> {
+    throw this.#unavailable();
+  }
   async stageAttachment(): Promise<import('./contracts.js').ChatAttachmentView> {
     throw this.#unavailable();
   }
@@ -109,6 +112,9 @@ export function createChatModule(options: ChatModuleOptions = {}): ChatModule {
           runtime: options.runtime,
           defaultWorkspaceDirectory: options.defaultWorkspaceDirectory,
           ...(options.projectRoots === undefined ? {} : { projectRoots: options.projectRoots }),
+          ...(options.showProjectRootsInComposer === undefined
+            ? {}
+            : { showProjectRootsInComposer: options.showProjectRootsInComposer }),
           ...(options.attachmentsDirectory === undefined
             ? {}
             : { attachmentsDirectory: options.attachmentsDirectory }),

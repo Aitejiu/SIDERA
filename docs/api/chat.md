@@ -41,6 +41,7 @@ All write routes use the existing loopback peer/Host/Origin/JSON guard and map e
 | GET | `/api/chats/:chatId/inputs` | input list |
 | GET | `/api/chats/:chatId/inputs/:inputId` | read input |
 | GET | `/api/chats/:chatId/project-context` | whether this chat has project read authorization |
+| GET | `/api/chats/:chatId/directory-suggestions` | opted-in configured project roots for the `/cd` composer menu; no enumeration |
 | PATCH | `/api/chats/:chatId/inputs/:inputId` | edit pending `{expectedRevision,text,projectRefs?,attachmentIds?}` |
 | POST | `/api/chats/:chatId/inputs/:inputId/withdraw` | withdraw pending |
 | POST | `/api/chats/:chatId/inputs/:inputId/retry` | new retry attempt |
@@ -52,3 +53,8 @@ All write routes use the existing loopback peer/Host/Origin/JSON guard and map e
 | GET | `/api/chats/:chatId/events` | SSE records, supports `after`/`Last-Event-ID` |
 
 SSE subscribes before reading history, buffers records that arrive while history pages are being read, then flushes them in sequence order with dedupe; disconnect only removes the observer. Chat close cancels observers and releases Chat-owned HTTP waits before Runtime/DB shutdown, and late callbacks perform no Chat DB access.
+
+
+### Directory root suggestions
+
+`GET /api/chats/:chatId/directory-suggestions` is read-only and returns the normal `{data}` envelope with `chatId`, `scope: "authorized-roots"`, `suggestions: [{path,label}]`, and `truncated`. It returns only the project roots explicitly configured by the host and only when `WORKBENCH_SHOW_PROJECT_ROOTS_IN_COMPOSER=1` was set at startup; default is off. It never lists children, siblings, files, HOME/history, or the internal chat workspace, and requires no request parameters. Empty or revoked authority returns an empty list. The response is `cache-control: no-store`. A suggestion is not move approval; explicit `/cd` submission still authorizes the target when it reaches the queue head.

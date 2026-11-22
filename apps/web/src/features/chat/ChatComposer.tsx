@@ -1,9 +1,18 @@
-import { useState, useRef, type KeyboardEvent } from 'react';
-import { ArrowUp, FileText, Paperclip, Plus, Square, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { ArrowUp, Check, FileText, Folder, Paperclip, Plus, Square, X } from 'lucide-react';
 
+import {
+  directorySuggestionPrefix,
+  filterDirectorySuggestions,
+  formatDirectoryCommand
+} from './directorySuggestions.js';
 import { parseDirectoryCommandInput } from './draft.js';
 import type { ChatDraftAttachment } from './draft.js';
-import type { ChatProjectContext, ChatProjectRef } from './types.js';
+import type {
+  ChatDirectorySuggestion,
+  ChatProjectContext,
+  ChatProjectRef
+} from './types.js';
 
 interface ChatComposerProps {
   readonly value: string;
@@ -11,6 +20,11 @@ interface ChatComposerProps {
   readonly projectRefs: readonly ChatProjectRef[];
   readonly onProjectRefsChange: (refs: readonly ChatProjectRef[]) => void;
   readonly projectContext: ChatProjectContext | null;
+  readonly directorySuggestions?: readonly ChatDirectorySuggestion[];
+  readonly directorySuggestionsState?: 'idle' | 'loading' | 'ready' | 'error';
+  readonly directorySuggestionContext?: string;
+  readonly onRequestDirectorySuggestions?: () => void;
+  readonly onCloseDirectorySuggestions?: () => void;
   readonly draftUnsaved: boolean;
   readonly attachments: readonly ChatDraftAttachment[];
   readonly onFiles: (files: readonly File[]) => void | Promise<void>;
@@ -26,6 +40,10 @@ interface ChatComposerProps {
   readonly error: string | null;
   readonly blockedReason: string | null;
   readonly roleName: string;
+}
+
+interface DirectoryOption extends ChatDirectorySuggestion {
+  readonly insertText: string;
 }
 
 function refLabel(ref: ChatProjectRef): string {
@@ -80,6 +98,11 @@ export function ChatComposer({
   projectRefs,
   onProjectRefsChange,
   projectContext,
+  directorySuggestions = [],
+  directorySuggestionsState = 'idle',
+  directorySuggestionContext = '',
+  onRequestDirectorySuggestions = () => undefined,
+  onCloseDirectorySuggestions = () => undefined,
   draftUnsaved,
   attachments,
   onFiles,
@@ -98,6 +121,12 @@ export function ChatComposer({
 }: ChatComposerProps) {
   const composingRef = useRef(false);
   const fileRef = useRef<HTMLInputElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const suggestionsRef = useRef<HTMLDivElement>(null);
+  const suggestionsContextRef = useRef(directorySuggestionContext);
+  const [suggestionsOpen, setSuggestionsOpen] = useState(false);
+  const [suggestionsDismissed, setSuggestionsDismissed] = useState(false);
+  const [activeSuggestion, setActiveSuggestion] = useState(-1);
   const [refsOpen, setRefsOpen] = useState(false);
   const [refPath, setRefPath] = useState('');
   const [refStart, setRefStart] = useState('');
@@ -105,6 +134,15 @@ export function ChatComposer({
   const [refsError, setRefsError] = useState<string | null>(null);
   const trimmed = value.trim();
   const directoryIntent = parseDirectoryCommandInput(value);
+  const suggestionPrefix = directorySuggestionPrefix(value);
+  const suggestionOptions = useMemo<readonly DirectoryOption[]>(() => {
+    return filterDirectorySuggestions(directorySuggestions, suggestionPrefix)
+      .map((suggestion) => {
+        const insertText = formatDirectoryCommand(suggestion.path);
+        return insertText === null ? null : { ...suggestion, insertText };
+      })
+      .filter((suggestion): suggestion is DirectoryOption => suggestion !== null);
+  }, [directorySuggestions, suggestionPrefix]);
   const validDirectoryCommand = directoryIntent.kind === 'valid';
   const directoryConflict =
     validDirectoryCommand &&
@@ -121,6 +159,66 @@ export function ChatComposer({
       : validDirectoryCommand
         ? !directoryConflict
         : trimmed !== '' || projectRefs.length > 0 || attachments.length > 0);
+
+  useEffect(() => {
+    if (suggestionsContextRef.current === directorySuggestionContext) return;
+    suggestionsContextRef.current = directorySuggestionContext;
+    setSuggestionsOpen(false);
+    setSuggestionsDismissed(false);
+    setActiveSuggestion(-1);
+    onCloseDirectorySuggestions();
+  }, [directorySuggestionContext, onCloseDirectorySuggestions]);
+
+  useEffect(() => {
+    if (suggestionPrefix !== null) return;
+    setSuggestionsOpen(false);
+    setSuggestionsDismissed(false);
+    setActiveSuggestion(-1);
+    onCloseDirectorySuggestions();
+  }, [suggestionPrefix, onCloseDirectorySuggestions]);
+
+  useEffect(() => {
+    setActiveSuggestion((current) =>
+      current >= suggestionOptions.length ? -1 : current
+    );
+  }, [suggestionOptions.length]);
+
+  const openSuggestions = (nextPrefix: string | null) => {
+    if (nextPrefix === null) return;
+    setSuggestionsOpen(true);
+    setActiveSuggestion(-1);
+    if (directorySuggestionsState === 'idle' || directorySuggestionsState === 'error') {
+      onRequestDirectorySuggestions();
+    }
+  };
+
+  const handleValueChange = (next: string) => {
+    onChange(next);
+    setActiveSuggestion(-1);
+    const nextPrefix = directorySuggestionPrefix(next);
+    if (nextPrefix === null) {
+      if (suggestionsOpen) onCloseDirectorySuggestions();
+      setSuggestionsOpen(false);
+      setSuggestionsDismissed(false);
+      return;
+    }
+    setSuggestionsDismissed(false);
+    if (!suggestionsOpen) {
+      setSuggestionsOpen(true);
+      if (directorySuggestionsState === 'idle' || directorySuggestionsState === 'error') {
+        onRequestDirectorySuggestions();
+      }
+    }
+  };
+
+  const selectSuggestion = (option: DirectoryOption) => {
+    onChange(option.insertText);
+    setSuggestionsOpen(false);
+    setSuggestionsDismissed(true);
+    setActiveSuggestion(-1);
+    onCloseDirectorySuggestions();
+    textareaRef.current?.focus();
+  };
 
   const submit = async () => {
     if (!canSend) return;
@@ -150,7 +248,47 @@ export function ChatComposer({
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key !== 'Enter' || event.shiftKey || composingRef.current || event.nativeEvent.isComposing) {
+    const composing = composingRef.current || event.nativeEvent.isComposing;
+    if (suggestionsOpen && suggestionPrefix !== null && !composing) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setSuggestionsOpen(false);
+        setSuggestionsDismissed(true);
+        setActiveSuggestion(-1);
+        onCloseDirectorySuggestions();
+        return;
+      }
+      if (event.key === 'ArrowDown' && suggestionOptions.length > 0) {
+        event.preventDefault();
+        setActiveSuggestion((current) =>
+          current < 0 ? 0 : (current + 1) % suggestionOptions.length
+        );
+        return;
+      }
+      if (event.key === 'ArrowUp' && suggestionOptions.length > 0) {
+        event.preventDefault();
+        setActiveSuggestion((current) =>
+          current <= 0 ? suggestionOptions.length - 1 : current - 1
+        );
+        return;
+      }
+      if (event.key === 'Tab') {
+        setSuggestionsOpen(false);
+        setSuggestionsDismissed(true);
+        setActiveSuggestion(-1);
+        onCloseDirectorySuggestions();
+        return;
+      }
+      if (event.key === 'Enter' && activeSuggestion >= 0) {
+        const option = suggestionOptions[activeSuggestion];
+        if (option) {
+          event.preventDefault();
+          selectSuggestion(option);
+          return;
+        }
+      }
+    }
+    if (event.key !== 'Enter' || event.shiftKey || composing) {
       return;
     }
     event.preventDefault();
@@ -323,15 +461,97 @@ export function ChatComposer({
             项目文件读取未授权；请由服务启动方设置 WORKBENCH_PROJECT_ROOT 后重启。当前仍可发送普通文本。
           </p>
         ) : null}
+        {suggestionsOpen && suggestionPrefix !== null ? (
+          <div
+            className="composer-suggestions"
+            id="composer-directory-suggestions"
+            ref={suggestionsRef}
+          >
+            <div className="composer-suggestions__header">
+              <span>授权目录根</span>
+              <span>仅显示启动方授权的项目根</span>
+            </div>
+            {directorySuggestionsState === 'loading' ||
+            directorySuggestionsState === 'idle' ? (
+              <p className="composer-suggestions__status" role="status">
+                正在读取授权目录根…
+              </p>
+            ) : directorySuggestionsState === 'error' ? (
+              <p className="composer-suggestions__status" role="status">
+                目录根建议暂不可用；仍可手动输入 /cd。
+              </p>
+            ) : suggestionOptions.length === 0 ? (
+              <p className="composer-suggestions__status" role="status">
+                没有可显示的授权目录根；仍可手动输入 /cd。
+              </p>
+            ) : (
+              <div role="listbox" aria-label="授权目录根">
+                {suggestionOptions.map((option, index) => (
+                  <button
+                    key={option.path}
+                    id={`composer-directory-option-${index}`}
+                    type="button"
+                    role="option"
+                    aria-selected={index === activeSuggestion}
+                    className={`composer-suggestion${
+                      index === activeSuggestion ? ' is-active' : ''
+                    }`}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => selectSuggestion(option)}
+                  >
+                    {index === activeSuggestion ? (
+                      <Check size={14} aria-hidden="true" />
+                    ) : (
+                      <Folder size={14} aria-hidden="true" />
+                    )}
+                    <span className="composer-suggestion__text">
+                      <span className="composer-suggestion__label">{option.label}</span>
+                      <span className="composer-suggestion__path">{option.path}</span>
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : null}
         <textarea
+          ref={textareaRef}
           value={value}
           aria-label={`给 ${roleName} 发消息`}
+          aria-autocomplete="list"
+          aria-expanded={suggestionsOpen && suggestionPrefix !== null}
+          aria-controls="composer-directory-suggestions"
+          aria-activedescendant={
+            activeSuggestion >= 0
+              ? `composer-directory-option-${activeSuggestion}`
+              : undefined
+          }
           placeholder={disabled ? '此聊天已归档，不能继续发送。' : `给 ${roleName} 发消息…`}
           rows={1}
           spellCheck={false}
           disabled={disabled}
           onChange={(event) => {
-            onChange(event.target.value);
+            handleValueChange(event.target.value);
+          }}
+          onFocus={() => {
+            if (
+              !suggestionsOpen &&
+              !suggestionsDismissed &&
+              suggestionPrefix !== null
+            ) {
+              openSuggestions(suggestionPrefix);
+            }
+          }}
+          onBlur={() => {
+            if (!suggestionsOpen) return;
+            window.setTimeout(() => {
+              if (!suggestionsRef.current?.contains(document.activeElement)) {
+                setSuggestionsOpen(false);
+                setSuggestionsDismissed(true);
+                setActiveSuggestion(-1);
+                onCloseDirectorySuggestions();
+              }
+            }, 0);
           }}
           onPaste={(event) => {
             const files = [...event.clipboardData.files];

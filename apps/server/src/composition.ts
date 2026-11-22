@@ -71,6 +71,7 @@ export interface CreateWorkbenchModulesOptions {
   readonly chatDatabase?: ChatDatabase;
   readonly chatDefaultWorkspaceDirectory?: string;
   readonly chatProjectRoots?: readonly string[];
+  readonly showProjectRootsInComposer?: boolean;
   readonly chatAttachmentsDirectory?: string;
   readonly chatImageCapability?: (
     request: import('@workbench/chat').ChatImageCapabilityRequest
@@ -296,6 +297,9 @@ export function createWorkbenchModules(
       ...(options.chatProjectRoots === undefined
         ? {}
         : { projectRoots: options.chatProjectRoots }),
+      ...(options.showProjectRootsInComposer === undefined
+        ? {}
+        : { showProjectRootsInComposer: options.showProjectRootsInComposer }),
       ...(options.chatAttachmentsDirectory === undefined
         ? {}
         : { attachmentsDirectory: options.chatAttachmentsDirectory }),

@@ -57,6 +57,7 @@ import {
 import { buildChatTimeline, type AssistantTurn, type ChatTurn } from './chatRecords.js';
 import { useChatData } from './useChatData.js';
 import type {
+  ChatDirectorySuggestion,
   ChatInput,
   ChatProjectContext,
   ChatProjectRef,
@@ -683,6 +684,19 @@ export function ChatWorkspace({
   );
   const [draftUnsaved, setDraftUnsaved] = useState(false);
   const [projectContext, setProjectContext] = useState<ChatProjectContext | null>(null);
+  const [directorySuggestions, setDirectorySuggestions] = useState<
+    readonly ChatDirectorySuggestion[]
+  >([]);
+  const [directorySuggestionsState, setDirectorySuggestionsState] = useState<
+    'idle' | 'loading' | 'ready' | 'error'
+  >('idle');
+  const directorySuggestionRequestRef = useRef<AbortController | null>(null);
+  const directorySuggestionEpochRef = useRef(0);
+  const directorySuggestionContextRef = useRef('');
+  const directorySuggestionContext = useMemo(
+    () => `${chat.chatId}\u0000${data.chat.directory ?? ''}`,
+    [chat.chatId, data.chat.directory]
+  );
   const draftRevisionRef = useRef(loadChatDraft(chat.chatId).revision);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
@@ -866,6 +880,64 @@ export function ChatWorkspace({
       alive = false;
     };
   }, [chat.chatId, chat.directory]);
+
+  useEffect(() => {
+    if (directorySuggestionContextRef.current === directorySuggestionContext) return;
+    directorySuggestionContextRef.current = directorySuggestionContext;
+    directorySuggestionEpochRef.current += 1;
+    directorySuggestionRequestRef.current?.abort();
+    directorySuggestionRequestRef.current = null;
+    setDirectorySuggestions([]);
+    setDirectorySuggestionsState('idle');
+  }, [directorySuggestionContext]);
+
+  useEffect(() => {
+    return () => {
+      directorySuggestionRequestRef.current?.abort();
+    };
+  }, []);
+
+  const requestDirectorySuggestions = useCallback(async () => {
+    const controller = new AbortController();
+    directorySuggestionRequestRef.current?.abort();
+    directorySuggestionRequestRef.current = controller;
+    const epoch = ++directorySuggestionEpochRef.current;
+    const context = directorySuggestionContextRef.current;
+    setDirectorySuggestions([]);
+    setDirectorySuggestionsState('loading');
+    try {
+      const result = await chatApi.getDirectorySuggestions(chat.chatId, controller.signal);
+      if (
+        controller.signal.aborted ||
+        epoch !== directorySuggestionEpochRef.current ||
+        context !== directorySuggestionContextRef.current ||
+        result.chatId !== chat.chatId ||
+        result.scope !== 'authorized-roots'
+      ) {
+        return;
+      }
+      setDirectorySuggestions(result.suggestions);
+      setDirectorySuggestionsState('ready');
+    } catch {
+      if (
+        controller.signal.aborted ||
+        epoch !== directorySuggestionEpochRef.current ||
+        context !== directorySuggestionContextRef.current
+      ) {
+        return;
+      }
+      setDirectorySuggestions([]);
+      setDirectorySuggestionsState('error');
+    }
+  }, [chat.chatId]);
+
+  const closeDirectorySuggestions = useCallback(() => {
+    directorySuggestionEpochRef.current += 1;
+    directorySuggestionRequestRef.current?.abort();
+    directorySuggestionRequestRef.current = null;
+    setDirectorySuggestions([]);
+    setDirectorySuggestionsState('idle');
+  }, []);
 
   useEffect(() => {
     return subscribeChatDraft((changedChatId) => {
@@ -1972,6 +2044,11 @@ export function ChatWorkspace({
         projectRefs={draftRefs}
         onProjectRefsChange={updateProjectRefs}
         projectContext={projectContext}
+        directorySuggestions={directorySuggestions}
+        directorySuggestionsState={directorySuggestionsState}
+        directorySuggestionContext={directorySuggestionContext}
+        onRequestDirectorySuggestions={() => void requestDirectorySuggestions()}
+        onCloseDirectorySuggestions={closeDirectorySuggestions}
         draftUnsaved={draftUnsaved}
         attachments={draftAttachments}
         onFiles={addFiles}
