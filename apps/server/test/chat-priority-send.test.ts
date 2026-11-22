@@ -505,18 +505,60 @@ function makeService(
   handle: DatabaseHandle,
   gateway: PriorityGateway,
   workspace: string,
-  projectRoots?: readonly string[]
+  projectRoots?: readonly string[],
+  options: {
+    readonly database?: ChatDatabase;
+    readonly catalogService?: CatalogService;
+    readonly pollIntervalMs?: number;
+  } = {}
 ): ChatService {
   const module = createChatModule({
-    database: handle.db as unknown as ChatDatabase,
-    catalog,
+    database: (options.database ?? handle.db) as unknown as ChatDatabase,
+    catalog: options.catalogService ?? catalog,
     runtime: gateway,
     defaultWorkspaceDirectory: workspace,
-    pollIntervalMs: 10,
+    pollIntervalMs: options.pollIntervalMs ?? 10,
     ...(projectRoots === undefined ? {} : { projectRoots })
   });
   SERVICES.push(module.service);
   return module.service;
+}
+
+/**
+ * Narrow fixture for the first-read miss / commit-by-other branch. The first
+ * control lookup for the contested operation observes a real miss, then calls
+ * the competing entry point before returning that stale observation. The
+ * transaction is still owned by the store, so this exercises the real
+ * operation_exists/raced branches rather than a synthetic store double.
+ */
+function gateFirstControlRead(
+  db: ChatDatabase,
+  operationId: string,
+  onFirstMiss: () => void
+): ChatDatabase {
+  let armed = true;
+  return {
+    prepare(sql: string) {
+      const statement = db.prepare(sql);
+      if (sql !== 'SELECT * FROM chat_controls WHERE operation_id = ?') {
+        return statement;
+      }
+      return {
+        run: (...params: unknown[]) => statement.run(...params),
+        all: (...params: unknown[]) => statement.all(...params),
+        get: (...params: unknown[]) => {
+          const row = statement.get(...params);
+          if (armed && params[0] === operationId && row === undefined) {
+            armed = false;
+            onFirstMiss();
+          }
+          return row;
+        }
+      };
+    },
+    exec: (sql: string) => db.exec(sql),
+    transaction: <T>(fn: () => T) => db.transaction(fn)
+  };
 }
 
 function inject(
@@ -2256,6 +2298,919 @@ describe('W11-C1 interrupt and send', () => {
       priority: 'cancelled',
       priorityReason: 'directory_refused'
     });
+  });
+
+  it('settles the matching control in the pre-runtime rejection transaction', async () => {
+    const dataDir = temporaryDirectory('workbench-priority-predispatch-');
+    const handle = chatHandle(dataDir);
+    const gateway = new PriorityGateway();
+    let releaseResolve: () => void = () => undefined;
+    const resolveGate = new Promise<void>((resolve) => {
+      releaseResolve = resolve;
+    });
+    const rejectingCatalog = {
+      async getRole(reference: { roleId: string }) {
+        return catalog.getRole(reference);
+      },
+      async resolveExecution() {
+        await resolveGate;
+        throw new Error('catalog_refused');
+      }
+    } as unknown as CatalogService;
+    const service = makeService(handle, gateway, dataDir, undefined, {
+      catalogService: rejectingCatalog
+    });
+    const chat = await service.create({ roleId: ROLE_ID, title: 'Pre-runtime refusal' });
+    const a = await service.submit(chat.chatId, {
+      inputId: inputId(),
+      kind: 'message',
+      text: 'A pre-runtime refusal'
+    });
+    await waitFor(async () =>
+      (await service.read(chat.chatId)).currentInputId === a.inputId ? true : undefined
+    );
+    expect(gateway.starts).toHaveLength(0);
+    const p = await service.submit(chat.chatId, {
+      inputId: inputId(),
+      kind: 'message',
+      text: 'P pre-runtime refusal'
+    });
+    const op = operationId();
+    const receipt = await service.interruptAndSend(chat.chatId, p.inputId, {
+      operationId: op,
+      expectedCurrentInputId: a.inputId
+    });
+    expect(receipt.stop.status).toBe('accepted');
+    expect(receipt.priority).toBe('selected');
+    let closed = false;
+    service.subscribeRecords(chat.chatId, (record) => {
+      if (record.kind === 'input.rejected' && record.data.inputId === a.inputId) {
+        closed = true;
+        void service.close();
+        handle.close();
+      }
+    });
+    releaseResolve();
+    await waitFor(async () => (closed ? true : undefined));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(gateway.starts).toHaveLength(0);
+    expect(gateway.interrupts).toHaveLength(0);
+
+    const reopenedHandle = chatHandle(dataDir);
+    const control = reopenedHandle.db
+      .prepare(
+        `SELECT status, receipt_json, target_input_id, target_execution_id
+         FROM chat_controls WHERE operation_id = ?`
+      )
+      .get(op) as {
+      status: string;
+      receipt_json: string;
+      target_input_id: string;
+      target_execution_id: string | null;
+    };
+    expect(control.status).toBe('stopped');
+    expect(control.target_input_id).toBe(a.inputId);
+    expect(control.target_execution_id).toBeNull();
+    expect(JSON.parse(control.receipt_json)).toMatchObject({
+      status: 'stopped',
+      reasonCode: 'target_not_started',
+      priority: 'cancelled',
+      priorityReason: 'start_rejected'
+    });
+    const marker = reopenedHandle.db
+      .prepare(
+        `SELECT priority_operation_id, status, operation_id
+         FROM chat_inputs WHERE input_id = ?`
+      )
+      .get(p.inputId) as {
+      priority_operation_id: string | null;
+      status: string;
+      operation_id: string | null;
+    };
+    expect(marker).toMatchObject({
+      priority_operation_id: null,
+      status: 'pending',
+      operation_id: null
+    });
+    const rejected = reopenedHandle.db
+      .prepare('SELECT status, operation_id FROM chat_inputs WHERE input_id = ?')
+      .get(a.inputId) as { status: string; operation_id: string | null };
+    expect(rejected).toMatchObject({ status: 'rejected', operation_id: null });
+    const chatRow = reopenedHandle.db
+      .prepare(
+        `SELECT queue_paused, stop_operation_id, current_input_id, current_execution_id
+         FROM chat_chats WHERE chat_id = ?`
+      )
+      .get(chat.chatId) as {
+      queue_paused: number;
+      stop_operation_id: string | null;
+      current_input_id: string | null;
+      current_execution_id: string | null;
+    };
+    expect(chatRow).toMatchObject({
+      queue_paused: 1,
+      stop_operation_id: null,
+      current_input_id: null,
+      current_execution_id: null
+    });
+
+    const reopened = makeService(reopenedHandle, gateway, dataDir);
+    const replay = await reopened.interruptAndSend(chat.chatId, p.inputId, {
+      operationId: op,
+      expectedCurrentInputId: a.inputId
+    });
+    expect(replay.stop.status).toBe('stopped');
+    expect(replay.priority).toBe('cancelled');
+    await reopened.reconcile(chat.chatId);
+    expect(gateway.starts).toHaveLength(0);
+    expect(gateway.interrupts).toHaveLength(0);
+    expect(
+      (
+        reopenedHandle.db
+          .prepare('SELECT COUNT(*) AS count FROM chat_controls WHERE chat_id = ?')
+          .get(chat.chatId) as { count: number }
+      ).count
+    ).toBe(1);
+  });
+
+  it('leaves priority state untouched when the W10 submit itself failed', async () => {
+    const gateway = new PriorityGateway();
+    const workbench = await app(gateway);
+    const chat = await createChat(workbench);
+    const a = await submit(workbench, chat.chatId, 'A W10 failure');
+    const first = await waitStarted(workbench, chat.chatId, gateway, 1);
+    const snapshot = () => ({
+      controls: (
+        workbench.database.db
+          .prepare('SELECT COUNT(*) AS count FROM chat_controls WHERE chat_id = ?')
+          .get(chat.chatId) as { count: number }
+      ).count,
+      markers: (
+        workbench.database.db
+          .prepare(
+            'SELECT COUNT(*) AS count FROM chat_inputs WHERE chat_id = ? AND priority_operation_id IS NOT NULL'
+          )
+          .get(chat.chatId) as { count: number }
+      ).count,
+      inputs: (
+        workbench.database.db
+          .prepare('SELECT COUNT(*) AS count FROM chat_inputs WHERE chat_id = ?')
+          .get(chat.chatId) as { count: number }
+      ).count,
+      chat: workbench.database.db
+        .prepare(
+          `SELECT queue_paused, stop_operation_id, current_input_id, current_execution_id, directory
+           FROM chat_chats WHERE chat_id = ?`
+        )
+        .get(chat.chatId),
+      starts: gateway.starts.length,
+      interrupts: gateway.interrupts.length
+    });
+    const before = snapshot();
+    const failedInputId = inputId();
+    const failed = await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+      inputId: failedInputId,
+      kind: 'message',
+      text: 'W10 failed submit',
+      attachmentIds: [randomUUID()]
+    });
+    expect(failed.statusCode).toBe(400);
+    expect(failed.json().error).toBe('attachment_unavailable');
+    expect(
+      workbench.database.db
+        .prepare('SELECT 1 AS present FROM chat_inputs WHERE input_id = ?')
+        .get(failedInputId)
+    ).toBeUndefined();
+    const op = operationId();
+    const routed = await control(
+      workbench,
+      chat.chatId,
+      failedInputId,
+      op,
+      first.currentInputId
+    );
+    expect(routed.statusCode).toBe(404);
+    expect(routed.json().error).toBe('input_not_found');
+    expect(controlRow(workbench, op)).toBeUndefined();
+    expect(snapshot()).toEqual(before);
+  });
+
+  it('waits for the matching terminal tail before starting the selected message', async () => {
+    const gateway = new PriorityGateway();
+    gateway.interruptMode = 'stopped';
+    const workbench = await app(gateway);
+    const chat = await createChat(workbench);
+    const a = await submit(workbench, chat.chatId, 'A stopped tail');
+    const first = await waitStarted(workbench, chat.chatId, gateway, 1);
+    const p = await submit(workbench, chat.chatId, 'P stopped tail');
+
+    gateway.holdNextEvents();
+    await gateway.eventsEntered!;
+    gateway.terminal(first.currentExecutionId, 'interrupted', 1);
+    const op = operationId();
+    const result = await control(workbench, chat.chatId, p.inputId, op, a.inputId);
+    expect(result.statusCode).toBe(202);
+    expect(result.json().data.stop.status).toBe('accepted');
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(gateway.starts).toHaveLength(1);
+    expect(gateway.interrupts).toHaveLength(1);
+    expect((await inputView(workbench, chat.chatId, p.inputId)).status).toBe('pending');
+    expect((await chatView(workbench, chat.chatId)).queuePaused).toBe(true);
+
+    gateway.releaseEvents();
+    await waitFor(async () => (gateway.starts.length === 2 ? true : undefined));
+    expect(gateway.starts[1]?.input.text).toBe('P stopped tail');
+    expect(gateway.interrupts).toHaveLength(1);
+    expect(controlRow(workbench, op)?.status).toBe('stopped');
+    expect((await chatView(workbench, chat.chatId)).queuePaused).toBe(false);
+    expect((await inputView(workbench, chat.chatId, p.inputId)).priority).toBeUndefined();
+  });
+
+  it('recovers an unknown selected start through the same admission', async () => {
+    const gateway = new PriorityGateway();
+    gateway.startOutcomes.push('accepted', 'unknown');
+    const workbench = await app(gateway);
+    const chat = await createChat(workbench);
+    const a = await submit(workbench, chat.chatId, 'A unknown selected');
+    const first = await waitStarted(workbench, chat.chatId, gateway, 1);
+    const p = await submit(workbench, chat.chatId, 'P unknown selected');
+    const op = operationId();
+    expect((await control(workbench, chat.chatId, p.inputId, op, a.inputId)).statusCode).toBe(
+      202
+    );
+    gateway.terminal(first.currentExecutionId, 'interrupted', 1);
+    await waitFor(async () =>
+      (await inputView(workbench, chat.chatId, p.inputId)).status === 'unknown'
+        ? true
+        : undefined
+    );
+    expect(gateway.starts).toHaveLength(2);
+    expect(gateway.interrupts).toHaveLength(1);
+    expect((await chatView(workbench, chat.chatId)).queuePaused).toBe(true);
+    const row = workbench.database.db
+      .prepare('SELECT operation_id, execution_id FROM chat_inputs WHERE input_id = ?')
+      .get(p.inputId) as { operation_id: string; execution_id: string | null };
+    expect(row.operation_id).toBeDefined();
+    expect(row.execution_id).toBeNull();
+    const recoveredExecutionId = randomUUID();
+    const nativeSessionRef = gateway.nativeRefs.get(first.currentExecutionId)!;
+    gateway.states.set(recoveredExecutionId, 'running');
+    gateway.nativeRefs.set(recoveredExecutionId, nativeSessionRef);
+    gateway.operationReceipts.set(row.operation_id, {
+      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      operationId: row.operation_id,
+      status: 'accepted',
+      executionId: recoveredExecutionId,
+      nativeSessionRef
+    });
+    await workbench.modules.chat.service.reconcile(chat.chatId);
+    await waitFor(async () => {
+      const current = await chatView(workbench, chat.chatId);
+      return current.currentExecutionId === recoveredExecutionId ? true : undefined;
+    });
+    expect((await inputView(workbench, chat.chatId, p.inputId)).status).toBe('accepted');
+    const recoveredRow = workbench.database.db
+      .prepare('SELECT operation_id, execution_id, priority_operation_id FROM chat_inputs WHERE input_id = ?')
+      .get(p.inputId) as {
+      operation_id: string;
+      execution_id: string;
+      priority_operation_id: string | null;
+    };
+    expect(recoveredRow.operation_id).toBe(row.operation_id);
+    expect(recoveredRow.execution_id).toBe(recoveredExecutionId);
+    expect(recoveredRow.priority_operation_id).toBeNull();
+    expect(gateway.starts).toHaveLength(2);
+    expect(gateway.interrupts).toHaveLength(1);
+    expect(
+      (
+        workbench.database.db
+          .prepare('SELECT COUNT(*) AS count FROM chat_controls WHERE chat_id = ?')
+          .get(chat.chatId) as { count: number }
+      ).count
+    ).toBe(1);
+
+    gateway.terminal(recoveredExecutionId, 'succeeded', 1);
+    await workbench.modules.chat.service.reconcile(chat.chatId);
+    await waitFor(async () =>
+      (await inputView(workbench, chat.chatId, p.inputId)).status === 'succeeded'
+        ? true
+        : undefined
+    );
+    expect(gateway.starts).toHaveLength(2);
+    expect(gateway.interrupts).toHaveLength(1);
+  });
+
+  it('runs an earlier ordinary witness, the directory attempt and the promoted message in order', async () => {
+    const root = temporaryDirectory('workbench-priority-directory-chain-');
+    const aDirectory = path.join(root, 'a');
+    const bDirectory = path.join(root, 'b');
+    mkdirSync(aDirectory);
+    mkdirSync(bDirectory);
+    const canonicalB = realpathSync(bDirectory);
+    const gateway = new PriorityGateway();
+    const workbench = await app(gateway, { projectRoots: [root] });
+    const chat = await createChat(workbench, { directory: aDirectory });
+    const a = await submit(workbench, chat.chatId, 'A directory chain');
+    const first = await waitStarted(workbench, chat.chatId, gateway, 1);
+    const b = await submit(workbench, chat.chatId, 'B directory chain witness');
+    const cd = await submitDirectory(workbench, chat.chatId, `/cd ${bDirectory}`);
+    const p = await submit(workbench, chat.chatId, 'P directory chain priority');
+    const op = operationId();
+    const accepted = await control(
+      workbench,
+      chat.chatId,
+      p.inputId,
+      op,
+      first.currentInputId
+    );
+    expect(accepted.statusCode).toBe(202);
+    expect(accepted.json().data.priority).toBe('waiting_directory');
+    expect(gateway.interrupts).toHaveLength(1);
+    expect((await chatView(workbench, chat.chatId)).directory).toBe(aDirectory);
+
+    gateway.terminal(first.currentExecutionId, 'interrupted', 1);
+    await waitFor(async () => (gateway.starts.length === 2 ? true : undefined));
+    expect(gateway.starts[1]?.input.text).toBe('B directory chain witness');
+    expect(gateway.starts[1]?.workspaceDirectory).toBe(aDirectory);
+    expect((await inputView(workbench, chat.chatId, p.inputId)).status).toBe('pending');
+    expect((await inputView(workbench, chat.chatId, p.inputId)).priority).toBe(true);
+
+    const bExecutionId = (await chatView(workbench, chat.chatId)).currentExecutionId!;
+    gateway.terminal(bExecutionId, 'succeeded', 1);
+    await waitFor(async () => (gateway.starts.length === 3 ? true : undefined));
+    expect(gateway.starts[2]?.input.text).toBe('P directory chain priority');
+    expect(gateway.starts[2]?.workspaceDirectory).toBe(canonicalB);
+    expect((await chatView(workbench, chat.chatId)).currentInputId).toBe(p.inputId);
+    expect((await inputView(workbench, chat.chatId, cd.inputId)).status).toBe('succeeded');
+    expect((await inputView(workbench, chat.chatId, p.inputId)).priority).toBeUndefined();
+    expect(gateway.interrupts).toHaveLength(1);
+    expect(JSON.parse(controlRow(workbench, op)!.receipt_json)).toMatchObject({
+      priority: 'consumed'
+    });
+    expect(a.inputId).toBe(first.currentInputId);
+    expect(b.inputId).not.toBe(p.inputId);
+  });
+
+  it('restores ordinary FIFO after an explicit resume cancels the priority', async () => {
+    const root = temporaryDirectory('workbench-priority-directory-resume-');
+    const aDirectory = path.join(root, 'a');
+    const bDirectory = path.join(root, 'b');
+    mkdirSync(aDirectory);
+    mkdirSync(bDirectory);
+    const canonicalB = realpathSync(bDirectory);
+    const gateway = new PriorityGateway();
+    const workbench = await app(gateway, { projectRoots: [root] });
+    const chat = await createChat(workbench, { directory: aDirectory });
+    const a = await submit(workbench, chat.chatId, 'A resumed directory chain');
+    const first = await waitStarted(workbench, chat.chatId, gateway, 1);
+    const b = await submit(workbench, chat.chatId, 'B resumed witness');
+    const cd = await submitDirectory(workbench, chat.chatId, `/cd ${bDirectory}`);
+    const p = await submit(workbench, chat.chatId, 'P resumed ordinary');
+    const op = operationId();
+    expect(
+      (await control(workbench, chat.chatId, p.inputId, op, first.currentInputId)).statusCode
+    ).toBe(202);
+    const resumed = await inject(workbench, 'POST', `/api/chats/${chat.chatId}/resume`, {});
+    expect(resumed.statusCode).toBe(200);
+    await waitFor(async () => {
+      const receipt = JSON.parse(controlRow(workbench, op)!.receipt_json);
+      return receipt.priority === 'cancelled' ? true : undefined;
+    });
+    expect((await inputView(workbench, chat.chatId, p.inputId)).priority).toBeUndefined();
+
+    gateway.terminal(first.currentExecutionId, 'interrupted', 1);
+    await waitFor(async () => (gateway.starts.length === 2 ? true : undefined));
+    expect(gateway.starts[1]?.input.text).toBe('B resumed witness');
+    expect(gateway.starts[1]?.workspaceDirectory).toBe(aDirectory);
+    const bExecutionId = (await chatView(workbench, chat.chatId)).currentExecutionId!;
+    gateway.terminal(bExecutionId, 'succeeded', 1);
+    await waitFor(async () => (gateway.starts.length === 3 ? true : undefined));
+    expect(gateway.starts[2]?.input.text).toBe('P resumed ordinary');
+    expect(gateway.starts[2]?.workspaceDirectory).toBe(canonicalB);
+    expect((await inputView(workbench, chat.chatId, cd.inputId)).status).toBe('succeeded');
+    expect((await chatView(workbench, chat.chatId)).currentInputId).toBe(p.inputId);
+    expect(JSON.parse(controlRow(workbench, op)!.receipt_json)).toMatchObject({
+      priority: 'cancelled',
+      priorityReason: 'manual_resume'
+    });
+    expect(gateway.interrupts).toHaveLength(1);
+    expect(a.inputId).toBe(first.currentInputId);
+    expect(b.inputId).not.toBe(p.inputId);
+  });
+
+  it('reopens after the control commit but before any gateway call', async () => {
+    const dataDir = temporaryDirectory('workbench-priority-commit-before-gateway-');
+    const handle = chatHandle(dataDir);
+    const gateway = new PriorityGateway();
+    const service = makeService(handle, gateway, dataDir);
+    const chat = await service.create({
+      roleId: ROLE_ID,
+      title: 'Commit before gateway'
+    });
+    const a = await service.submit(chat.chatId, {
+      inputId: inputId(),
+      kind: 'message',
+      text: 'A commit before gateway'
+    });
+    await waitFor(async () => (gateway.starts.length === 1 ? true : undefined));
+    const executionId = (await service.read(chat.chatId)).currentExecutionId!;
+    const p = await service.submit(chat.chatId, {
+      inputId: inputId(),
+      kind: 'message',
+      text: 'P commit before gateway'
+    });
+    const op = operationId();
+    let closed = false;
+    service.subscribeRecords(chat.chatId, (record) => {
+      if (record.kind === 'input.priority' && record.data.operationId === op) {
+        closed = true;
+        void service.close();
+        handle.close();
+      }
+    });
+    const receipt = await service.interruptAndSend(chat.chatId, p.inputId, {
+      operationId: op,
+      expectedCurrentInputId: a.inputId
+    });
+    expect(receipt.stop.status).toBe('accepted');
+    expect(closed).toBe(true);
+    expect(gateway.interrupts).toHaveLength(0);
+
+    const reopenedHandle = chatHandle(dataDir);
+    const reopened = makeService(reopenedHandle, gateway, dataDir);
+    await waitFor(() => (gateway.interrupts.length === 1 ? true : undefined));
+    expect(gateway.interrupts[0]).toMatchObject({ executionId, operationId: op });
+    expect(controlRowFromHandle(reopenedHandle, op)?.status).toBe('accepted');
+    expect(
+      JSON.parse(controlRowFromHandle(reopenedHandle, op)!.receipt_json)
+    ).toMatchObject({ priority: 'selected' });
+
+    gateway.terminal(executionId, 'interrupted', 1);
+    await reopened.reconcile(chat.chatId);
+    await waitFor(async () => (gateway.starts.length === 2 ? true : undefined));
+    expect(gateway.starts[1]?.input.text).toBe('P commit before gateway');
+    expect(controlRowFromHandle(reopenedHandle, op)?.status).toBe('stopped');
+    expect(gateway.interrupts).toHaveLength(1);
+    expect(
+      (
+        reopenedHandle.db
+          .prepare('SELECT COUNT(*) AS count FROM chat_controls WHERE chat_id = ?')
+          .get(chat.chatId) as { count: number }
+      ).count
+    ).toBe(1);
+  });
+
+  it('replays the same operation id when the gateway saw it but the ack did not commit', async () => {
+    const dataDir = temporaryDirectory('workbench-priority-ack-not-committed-');
+    const handle = chatHandle(dataDir);
+    const gateway = new PriorityGateway();
+    const service = makeService(handle, gateway, dataDir);
+    const chat = await service.create({
+      roleId: ROLE_ID,
+      title: 'Ack not committed'
+    });
+    const a = await service.submit(chat.chatId, {
+      inputId: inputId(),
+      kind: 'message',
+      text: 'A ack not committed'
+    });
+    await waitFor(async () => (gateway.starts.length === 1 ? true : undefined));
+    const executionId = (await service.read(chat.chatId)).currentExecutionId!;
+    const p = await service.submit(chat.chatId, {
+      inputId: inputId(),
+      kind: 'message',
+      text: 'P ack not committed'
+    });
+    const op = operationId();
+    gateway.holdNextInterrupt();
+    const pending = service.interruptAndSend(chat.chatId, p.inputId, {
+      operationId: op,
+      expectedCurrentInputId: a.inputId
+    });
+    await gateway.interruptEntered!;
+    expect(gateway.interrupts).toHaveLength(1);
+    await service.close();
+    handle.close();
+    const closedReceipt = await pending;
+    expect(closedReceipt.stop.status).toBe('accepted');
+
+    const reopenedHandle = chatHandle(dataDir);
+    const reopened = makeService(reopenedHandle, gateway, dataDir);
+    await waitFor(() => (gateway.interrupts.length === 2 ? true : undefined));
+    expect(gateway.interrupts.every((call) => call.operationId === op)).toBe(true);
+    expect(gateway.interrupts.every((call) => call.executionId === executionId)).toBe(
+      true
+    );
+    expect(
+      (
+        reopenedHandle.db
+          .prepare('SELECT COUNT(*) AS count FROM chat_controls WHERE chat_id = ?')
+          .get(chat.chatId) as { count: number }
+      ).count
+    ).toBe(1);
+    gateway.releaseNextInterrupt();
+    await waitFor(async () =>
+      (
+        reopenedHandle.db
+          .prepare('SELECT interrupt_sent FROM chat_controls WHERE operation_id = ?')
+          .get(op) as { interrupt_sent: number }
+      ).interrupt_sent === 1
+        ? true
+        : undefined
+    );
+    gateway.terminal(executionId, 'interrupted', 1);
+    await reopened.reconcile(chat.chatId);
+    await waitFor(async () => (gateway.starts.length === 2 ? true : undefined));
+    expect(gateway.starts[1]?.input.text).toBe('P ack not committed');
+    expect(controlRowFromHandle(reopenedHandle, op)?.status).toBe('stopped');
+    expect(
+      (
+        reopenedHandle.db
+          .prepare('SELECT COUNT(*) AS count FROM chat_controls WHERE chat_id = ?')
+          .get(chat.chatId) as { count: number }
+      ).count
+    ).toBe(1);
+  });
+
+  it('continues the interrupt entry after a first-read miss and a competing commit', async () => {
+    const dataDir = temporaryDirectory('workbench-priority-race-priority-');
+    const handle = chatHandle(dataDir);
+    const gateway = new PriorityGateway();
+    const op = operationId();
+    let competing: ReturnType<ChatService['interruptAndSend']> | undefined;
+    const gated = gateFirstControlRead(
+      handle.db as unknown as ChatDatabase,
+      op,
+      () => {
+        competing = competitor.interruptAndSend(chat.chatId, p.inputId, {
+          operationId: op,
+          expectedCurrentInputId: expected
+        });
+      }
+    );
+    const local = makeService(handle, gateway, dataDir, undefined, { database: gated });
+    const competitor = makeService(handle, gateway, dataDir);
+    const chat = await local.create({ roleId: ROLE_ID, title: 'First-read priority race' });
+    const a = await local.submit(chat.chatId, {
+      inputId: inputId(),
+      kind: 'message',
+      text: 'A first-read priority race'
+    });
+    await waitFor(async () => (gateway.starts.length === 1 ? true : undefined));
+    const p = await local.submit(chat.chatId, {
+      inputId: inputId(),
+      kind: 'message',
+      text: 'P first-read priority race'
+    });
+    const expected = (await local.read(chat.chatId)).currentInputId!;
+    const localReceipt = await local.interruptAndSend(chat.chatId, p.inputId, {
+      operationId: op,
+      expectedCurrentInputId: expected
+    });
+    expect(competing).toBeDefined();
+    const competitorReceipt = await competing!;
+    expect(localReceipt.input.inputId).toBe(p.inputId);
+    expect(competitorReceipt.input.inputId).toBe(p.inputId);
+
+    const rows = handle.db
+      .prepare(
+        `SELECT operation_id, status, target_input_id, target_execution_id
+         FROM chat_controls WHERE chat_id = ?`
+      )
+      .all(chat.chatId) as Array<{
+      operation_id: string;
+      status: string;
+      target_input_id: string;
+      target_execution_id: string | null;
+    }>;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      operation_id: op,
+      target_input_id: a.inputId,
+      target_execution_id: (await local.read(chat.chatId)).currentExecutionId
+    });
+    expect(
+      new Set(gateway.interrupts.map((call) => call.operationId))
+    ).toEqual(new Set([op]));
+    const wrongTarget = await local
+      .interruptAndSend(chat.chatId, p.inputId, {
+        operationId: op,
+        expectedCurrentInputId: p.inputId
+      })
+      .catch((error: unknown) => error);
+    expect(wrongTarget).toMatchObject({ reasonCode: 'operation_conflict' });
+    const wrongInput = await local
+      .interruptAndSend(chat.chatId, randomUUID(), {
+        operationId: op,
+        expectedCurrentInputId: expected
+      })
+      .catch((error: unknown) => error);
+    expect(wrongInput).toMatchObject({ reasonCode: 'operation_conflict' });
+    const replay = await local.interruptAndSend(chat.chatId, p.inputId, {
+      operationId: op,
+      expectedCurrentInputId: expected
+    });
+    expect(replay.input.inputId).toBe(p.inputId);
+    expect(
+      (
+        handle.db
+          .prepare('SELECT COUNT(*) AS count FROM chat_controls WHERE chat_id = ?')
+          .get(chat.chatId) as { count: number }
+      ).count
+    ).toBe(1);
+  });
+
+  it('continues the stop entry after a first-read miss and a competing commit', async () => {
+    const dataDir = temporaryDirectory('workbench-priority-race-stop-');
+    const handle = chatHandle(dataDir);
+    const gateway = new PriorityGateway();
+    const op = operationId();
+    let competing: ReturnType<ChatService['stop']> | undefined;
+    const gated = gateFirstControlRead(
+      handle.db as unknown as ChatDatabase,
+      op,
+      () => {
+        competing = competitor.stop(chat.chatId, { operationId: op });
+      }
+    );
+    const local = makeService(handle, gateway, dataDir, undefined, { database: gated });
+    const competitor = makeService(handle, gateway, dataDir);
+    const chat = await local.create({ roleId: ROLE_ID, title: 'First-read stop race' });
+    const a = await local.submit(chat.chatId, {
+      inputId: inputId(),
+      kind: 'message',
+      text: 'A first-read stop race'
+    });
+    await waitFor(async () => (gateway.starts.length === 1 ? true : undefined));
+    const executionId = (await local.read(chat.chatId)).currentExecutionId!;
+    const localReceipt = await local.stop(chat.chatId, { operationId: op });
+    expect(competing).toBeDefined();
+    const competitorReceipt = await competing!;
+    expect(localReceipt).toMatchObject({ operationId: op, status: 'accepted' });
+    expect(competitorReceipt).toMatchObject({ operationId: op, status: 'accepted' });
+
+    const rows = handle.db
+      .prepare(
+        `SELECT operation_id, status, target_input_id, target_execution_id
+         FROM chat_controls WHERE chat_id = ?`
+      )
+      .all(chat.chatId) as Array<{
+      operation_id: string;
+      status: string;
+      target_input_id: string;
+      target_execution_id: string | null;
+    }>;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      operation_id: op,
+      target_input_id: a.inputId,
+      target_execution_id: executionId
+    });
+    expect(new Set(gateway.interrupts.map((call) => call.operationId))).toEqual(
+      new Set([op])
+    );
+    const other = await local.create({ roleId: ROLE_ID, title: 'Other stop race' });
+    const wrongChat = await local
+      .stop(other.chatId, { operationId: op })
+      .catch((error: unknown) => error);
+    expect(wrongChat).toMatchObject({ reasonCode: 'operation_conflict' });
+    const replay = await local.stop(chat.chatId, { operationId: op });
+    expect(replay).toMatchObject({ operationId: op, status: 'accepted' });
+    expect(
+      (
+        handle.db
+          .prepare('SELECT COUNT(*) AS count FROM chat_controls WHERE chat_id = ?')
+          .get(chat.chatId) as { count: number }
+      ).count
+    ).toBe(1);
+  });
+
+  it('ends the observation pass at handoff instead of advancing the successor stop', async () => {
+    const root = temporaryDirectory('workbench-priority-handoff-');
+    const aDirectory = path.join(root, 'a');
+    const bDirectory = path.join(root, 'b');
+    mkdirSync(aDirectory);
+    mkdirSync(bDirectory);
+    const canonicalB = realpathSync(bDirectory);
+    const dataDir = temporaryDirectory('workbench-priority-handoff-db-');
+    const handle = chatHandle(dataDir);
+    const gateway = new PriorityGateway();
+    const slow = makeService(handle, gateway, aDirectory, [root], {
+      pollIntervalMs: 60_000
+    });
+    const chat = await slow.create({
+      roleId: ROLE_ID,
+      title: 'Observation handoff',
+      directory: aDirectory
+    });
+    const a = await slow.submit(chat.chatId, {
+      inputId: inputId(),
+      kind: 'message',
+      text: 'A observation handoff'
+    });
+    await waitFor(async () => (gateway.starts.length === 1 ? true : undefined));
+    const aExecutionId = (await slow.read(chat.chatId)).currentExecutionId!;
+    const cd = await slow.submit(chat.chatId, {
+      inputId: inputId(),
+      kind: 'directory_command',
+      text: `/cd ${bDirectory}`
+    });
+    const p = await slow.submit(chat.chatId, {
+      inputId: inputId(),
+      kind: 'message',
+      text: 'P observation handoff'
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const entered = gateway.holdObserveCalls(aExecutionId, 1);
+    const slowReconcile = slow.reconcile(chat.chatId).catch(() => undefined);
+    await entered;
+    gateway.terminal(aExecutionId, 'succeeded', 1);
+    gateway.holdNextMove();
+    gateway.releaseOneHeldObserve();
+    await gateway.moveEntered!;
+    expect(gateway.moveCalls).toHaveLength(1);
+    expect(gateway.starts).toHaveLength(1);
+    const reference = gateway.nativeRefs.get(aExecutionId)!;
+    gateway.verifyOverrides.push({
+      status: 'confirmed',
+      runtimeId: reference.runtimeId,
+      sessionId: reference.sessionId,
+      directory: canonicalB
+    });
+    // The second facade is driven explicitly only after the first move is in
+    // flight, so the exact same move is observed and won by the reconciler.
+    // Its poll interval is long enough that no ordinary tick can touch the
+    // stop while this test measures the old continuation.
+    const fast = makeService(handle, gateway, aDirectory, [root], {
+      pollIntervalMs: 60_000
+    });
+    await fast.reconcile(chat.chatId);
+    expect((await fast.read(chat.chatId)).directory).toBe(canonicalB);
+    expect((await fast.read(chat.chatId)).queuePaused).toBe(true);
+    await fast.resumeQueue(chat.chatId);
+    await waitFor(async () => {
+      const current = await fast.read(chat.chatId);
+      return current.currentInputId === p.inputId && gateway.starts.length === 2
+        ? true
+        : undefined;
+    });
+    const pExecutionId = (await fast.read(chat.chatId)).currentExecutionId!;
+    const pStopOp = operationId();
+    gateway.holdNextInterrupt();
+    const pStop = fast.stop(chat.chatId, { operationId: pStopOp });
+    await gateway.interruptEntered!;
+    const stopBefore = fast.records(chat.chatId, 0, 500);
+    const recordsBefore = (await stopBefore).records.length;
+    const controlBefore = controlRowFromHandle(handle, pStopOp)!;
+    const inputBefore = handle.db
+      .prepare(
+        'SELECT status, operation_id, execution_id, priority_operation_id FROM chat_inputs WHERE input_id = ?'
+      )
+      .get(p.inputId);
+    const interruptCountBefore = gateway.interrupts.filter(
+      (call) => call.operationId === pStopOp
+    ).length;
+    expect(interruptCountBefore).toBe(1);
+    expect(gateway.starts).toHaveLength(2);
+
+    gateway.releaseMove();
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(
+      gateway.interrupts.filter((call) => call.operationId === pStopOp)
+    ).toHaveLength(interruptCountBefore);
+    expect(gateway.starts).toHaveLength(2);
+    const controlAfter = controlRowFromHandle(handle, pStopOp)!;
+    expect(controlAfter.status).toBe(controlBefore.status);
+    expect(controlAfter.receipt_json).toBe(controlBefore.receipt_json);
+    const afterContinuation = await fast.read(chat.chatId);
+    expect(afterContinuation.currentInputId).toBe(p.inputId);
+    expect(afterContinuation.currentExecutionId).toBe(pExecutionId);
+    expect(
+      handle.db
+        .prepare(
+          'SELECT status, operation_id, execution_id, priority_operation_id FROM chat_inputs WHERE input_id = ?'
+        )
+        .get(p.inputId)
+    ).toEqual(inputBefore);
+    expect((await fast.records(chat.chatId, 0, 500)).records).toHaveLength(recordsBefore);
+    expect((await fast.readInput(chat.chatId, cd.inputId)).status).toBe('succeeded');
+
+    gateway.releaseNextInterrupt();
+    const stopReceipt = await pStop;
+    await slowReconcile;
+    expect(stopReceipt.status).toBe('accepted');
+    expect(gateway.interrupts.filter((call) => call.operationId === pStopOp)).toHaveLength(1);
+    gateway.terminal(pExecutionId, 'interrupted', 1);
+    await fast.reconcile(chat.chatId);
+    await waitFor(async () => {
+      const control = controlRowFromHandle(handle, pStopOp);
+      return control?.status === 'stopped' ? true : undefined;
+    });
+    expect(gateway.starts).toHaveLength(2);
+    expect(gateway.interrupts.filter((call) => call.operationId === pStopOp)).toHaveLength(1);
+    expect((await fast.read(chat.chatId)).queuePaused).toBe(true);
+  });
+
+  it('does not query the database after a synchronous close on the directory continue path', async () => {
+    const root = temporaryDirectory('workbench-priority-directory-close-');
+    const aDirectory = path.join(root, 'a');
+    const bDirectory = path.join(root, 'b');
+    mkdirSync(aDirectory);
+    mkdirSync(bDirectory);
+    const canonicalB = realpathSync(bDirectory);
+    const dataDir = temporaryDirectory('workbench-priority-directory-close-db-');
+    const handle = chatHandle(dataDir);
+    const gateway = new PriorityGateway();
+    const slow = makeService(handle, gateway, aDirectory, [root]);
+    const chat = await slow.create({
+      roleId: ROLE_ID,
+      title: 'Directory close',
+      directory: aDirectory
+    });
+    const a = await slow.submit(chat.chatId, {
+      inputId: inputId(),
+      kind: 'message',
+      text: 'A directory close'
+    });
+    await waitFor(async () => (gateway.starts.length === 1 ? true : undefined));
+    const aExecutionId = (await slow.read(chat.chatId)).currentExecutionId!;
+    const cd = await slow.submit(chat.chatId, {
+      inputId: inputId(),
+      kind: 'directory_command',
+      text: `/cd ${bDirectory}`
+    });
+    const p = await slow.submit(chat.chatId, {
+      inputId: inputId(),
+      kind: 'message',
+      text: 'P directory close'
+    });
+    gateway.holdNextMove();
+    gateway.terminal(aExecutionId, 'succeeded', 1);
+    await gateway.moveEntered!;
+    const reference = gateway.nativeRefs.get(aExecutionId)!;
+    gateway.verifyOverrides.push({
+      status: 'confirmed',
+      runtimeId: reference.runtimeId,
+      sessionId: reference.sessionId,
+      directory: canonicalB
+    });
+
+    let closed = false;
+    let dbCallsAfterClose = 0;
+    const db = handle.db as unknown as {
+      prepare: (sql: string) => unknown;
+      exec: (sql: string) => unknown;
+      transaction: (fn: () => unknown) => unknown;
+    };
+    const originalPrepare = db.prepare.bind(handle.db);
+    const originalExec = db.exec.bind(handle.db);
+    const originalTransaction = db.transaction.bind(handle.db);
+    db.prepare = (sql: string) => {
+      if (closed) dbCallsAfterClose += 1;
+      return originalPrepare(sql);
+    };
+    db.exec = (sql: string) => {
+      if (closed) dbCallsAfterClose += 1;
+      return originalExec(sql);
+    };
+    db.transaction = (fn: () => unknown) => {
+      if (closed) dbCallsAfterClose += 1;
+      return originalTransaction(fn);
+    };
+
+    const fast = makeService(handle, gateway, aDirectory, [root]);
+    fast.subscribeRecords(chat.chatId, (record) => {
+      if (record.kind === 'directory.reconciled') {
+        void fast.resumeQueue(chat.chatId).catch(() => undefined);
+      }
+      if (record.kind === 'input.accepted' && record.data.inputId === p.inputId) {
+        closed = true;
+        void slow.close();
+        void fast.close();
+        handle.close();
+      }
+    });
+    await waitFor(async () => (closed ? true : undefined));
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(dbCallsAfterClose).toBe(0);
+    expect(gateway.starts).toHaveLength(2);
+    expect(gateway.starts[1]?.input.text).toBe('P directory close');
+    expect(gateway.starts[1]?.workspaceDirectory).toBe(canonicalB);
+
+    const reopenedHandle = chatHandle(dataDir);
+    const pRow = reopenedHandle.db
+      .prepare('SELECT status FROM chat_inputs WHERE input_id = ?')
+      .get(p.inputId) as { status: string };
+    expect(pRow.status).toBe('accepted');
+    const chatRow = reopenedHandle.db
+      .prepare('SELECT directory, current_input_id FROM chat_chats WHERE chat_id = ?')
+      .get(chat.chatId) as { directory: string; current_input_id: string };
+    expect(chatRow.directory).toBe(canonicalB);
+    expect(chatRow.current_input_id).toBe(p.inputId);
+    expect(cd.inputId).not.toBe(p.inputId);
+    gateway.releaseMove();
   });
 
   it('keeps an ordinary stop receipt compatible and rejects cross-operation replay', async () => {

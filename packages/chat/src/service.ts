@@ -1761,7 +1761,7 @@ export class ChatServiceImpl implements ChatService {
       if (!chat || chat.status === 'archived') return;
       if (chat.currentExecutionId !== undefined) {
         const observation = await this.#observe(chat);
-        if (observation === 'stale' || this.#closed) return;
+        if (observation === 'stale' || observation === 'handoff' || this.#closed) return;
         for (const control of this.#store.acceptedStopControls(chatId)) {
           await this.#ensureStopControl(control);
           if (this.#closed) return;
@@ -1785,6 +1785,7 @@ export class ChatServiceImpl implements ChatService {
               if (this.#closed) return;
               const latest = this.#store.getChat(chatId);
               if (latest !== undefined) await this.#dispatch(latest);
+              if (this.#closed) return;
             }
           }
           for (const control of this.#store.acceptedStopControls(chatId)) {
@@ -1927,10 +1928,11 @@ export class ChatServiceImpl implements ChatService {
     return current;
   }
 
-  async #observe(chat: ChatRow): Promise<'stale' | 'done'> {
+  async #observe(chat: ChatRow): Promise<'stale' | 'done' | 'handoff'> {
     const executionId = chat.currentExecutionId!;
     const inputId = chat.currentInputId;
     if (inputId === undefined) return 'done';
+    let handedOff = false;
     if (chat.currentExecutionState === 'unknown') {
       this.#store.markRecoveryAttempted(inputId, true);
     }
@@ -2015,6 +2017,10 @@ export class ChatServiceImpl implements ChatService {
           current.currentExecutionId === undefined &&
           (snapshot.state === 'succeeded' || settled.priority?.action === 'released')
         ) {
+          // This observation owned the settled target. Once it hands the queue
+          // to a successor, the remainder of this pass must not advance stops
+          // that belong to the successor; a later tick owns those controls.
+          handedOff = true;
           await this.#dispatch(current);
         }
       } else if (snapshot.state === 'unknown') {
@@ -2049,7 +2055,7 @@ export class ChatServiceImpl implements ChatService {
           this.#store.setInputStatus(chat.chatId, inputId, 'running');
         }
       }
-      return 'done';
+      return handedOff ? 'handoff' : 'done';
     } catch (error) {
       if (this.#closed) return 'done';
       if (!this.#store.matchesCurrentInputExecution(chat.chatId, inputId, executionId)) {

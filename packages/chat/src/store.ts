@@ -1382,6 +1382,8 @@ export class ChatStore {
         );
       const input = this.getInputInChat(chatId, inputId);
       if (input?.priorityOperationId !== undefined) {
+        // The chat update above already cleared the owner in this transaction;
+        // a second conditional clear on the old operation id cannot match.
         this.#cancelPriorityMarker(
           chatId,
           inputId,
@@ -1389,12 +1391,6 @@ export class ChatStore {
           `start_${status}`,
           now
         );
-        this.#db
-          .prepare(
-            `UPDATE chat_chats SET stop_operation_id = NULL, updated_at = ?
-             WHERE chat_id = ? AND stop_operation_id = ?`
-          )
-          .run(now, chatId, input.priorityOperationId);
       }
       if (options.convergeStopReason !== undefined) {
         this.#convergeStopForInput(
@@ -1440,6 +1436,18 @@ export class ChatStore {
            WHERE chat_id = ?`
         )
         .run(now, chatId);
+      // A pre-Runtime refusal still settles the original admission bound to
+      // this input. Reuse the target-bound convergence so a reopened database
+      // already sees the matching stop and cancelled selection, without
+      // granting a release or touching another operation.
+      this.#convergeStopForInput(
+        chatId,
+        inputId,
+        'target_not_started',
+        now,
+        undefined,
+        'start_rejected'
+      );
     })();
   }
 
