@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CatalogService } from '@workbench/catalog';
 import {
   ChatModuleError,
+  ChatStore,
   chatMigrations,
   createChatModule,
   type ChatDatabase,
@@ -22,9 +23,11 @@ import {
   type ExecutionEventPage,
   type ExecutionSnapshot,
   type ExecutionStartReceipt,
+  type NativeSessionMoveResult,
   type NativeSessionRef,
   type RuntimeExecutionRequest,
-  type RuntimeNativeSession,
+  type RuntimeSessionMoveVerification,
+  type RuntimeSessionMoveVerificationRequest,
   type StopReceipt,
   type Uuid
 } from '@workbench/runtime';
@@ -79,18 +82,28 @@ const catalog = {
 class DirectoryRuntime implements ChatRuntimePort {
   readonly starts: RuntimeExecutionRequest[] = [];
   readonly moveCalls: Array<{ reference: NativeSessionRef; directory: string }> = [];
-  readonly getSessionCalls: NativeSessionRef[] = [];
+  readonly verifyCalls: RuntimeSessionMoveVerificationRequest[] = [];
   readonly sessions = new Map<string, string>();
-  moveBehavior: 'success' | 'reject' | 'busy' | 'unknown-lost' | 'unknown-no-apply' =
-    'success';
+  readonly pendingMoves = new Map<string, { from: string; target: string }>();
+  moveBehavior:
+    | 'success'
+    | 'reject'
+    | 'busy'
+    | 'unsupported'
+    | 'unknown-lost'
+    | 'unknown-no-apply' = 'success';
   moveEntered: Promise<void> | undefined;
   moveGate: Promise<void> | undefined;
+  verifyEntered: Promise<void> | undefined;
+  verifyGate: Promise<void> | undefined;
   startEntered: Promise<void> | undefined;
   startGate: Promise<void> | undefined;
   #releaseMove: (() => void) | undefined;
   #releaseStart: (() => void) | undefined;
+  #releaseVerify: (() => void) | undefined;
   #enterMove: (() => void) | undefined;
   #enterStart: (() => void) | undefined;
+  #enterVerify: (() => void) | undefined;
   #sessionSeq = 0;
   #executionSeq = 0;
 
@@ -106,6 +119,20 @@ class DirectoryRuntime implements ChatRuntimePort {
   releaseMove(): void {
     this.#releaseMove?.();
     this.#releaseMove = undefined;
+  }
+
+  holdNextVerify(): void {
+    this.verifyGate = new Promise((resolve) => {
+      this.#releaseVerify = resolve;
+    });
+    this.verifyEntered = new Promise((resolve) => {
+      this.#enterVerify = resolve;
+    });
+  }
+
+  releaseVerify(): void {
+    this.#releaseVerify?.();
+    this.#releaseVerify = undefined;
   }
 
   holdNextStart(): void {
@@ -184,7 +211,10 @@ class DirectoryRuntime implements ChatRuntimePort {
     return await this.observe(executionId);
   }
 
-  async moveSession(reference: NativeSessionRef, directory: string): Promise<NativeSessionRef> {
+  async moveSession(
+    reference: NativeSessionRef,
+    directory: string
+  ): Promise<NativeSessionMoveResult> {
     this.moveCalls.push({ reference, directory });
     this.#enterMove?.();
     this.#enterMove = undefined;
@@ -206,8 +236,17 @@ class DirectoryRuntime implements ChatRuntimePort {
         'session_busy'
       );
     }
+    if (this.moveBehavior === 'unsupported') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Move unsupported.',
+        'codex_session_move_unsupported'
+      );
+    }
+    const from = this.sessions.get(reference.sessionId) ?? '';
     if (this.moveBehavior === 'unknown-lost') {
       this.sessions.set(reference.sessionId, directory);
+      this.pendingMoves.set(reference.sessionId, { from, target: directory });
       throw new RuntimeModuleError(
         'runtime_unavailable',
         'Move response lost.',
@@ -215,6 +254,7 @@ class DirectoryRuntime implements ChatRuntimePort {
       );
     }
     if (this.moveBehavior === 'unknown-no-apply') {
+      this.pendingMoves.set(reference.sessionId, { from, target: directory });
       throw new RuntimeModuleError(
         'runtime_unavailable',
         'Move response lost before mutation.',
@@ -222,32 +262,53 @@ class DirectoryRuntime implements ChatRuntimePort {
       );
     }
     this.sessions.set(reference.sessionId, directory);
-    return reference;
+    return { ...reference, directory };
   }
 
-  async getSession(reference: NativeSessionRef): Promise<RuntimeNativeSession> {
-    this.getSessionCalls.push(reference);
-    const directory = this.sessions.get(reference.sessionId);
-    if (directory === undefined) {
-      throw new RuntimeModuleError(
-        'runtime_not_found',
-        'Session not found.',
-        'session_not_found'
-      );
+  async verifySessionMove(
+    request: RuntimeSessionMoveVerificationRequest
+  ): Promise<RuntimeSessionMoveVerification> {
+    this.verifyCalls.push(request);
+    this.#enterVerify?.();
+    this.#enterVerify = undefined;
+    if (this.verifyGate !== undefined) {
+      await this.verifyGate;
+      this.verifyGate = undefined;
     }
-    return {
-      nativeSessionId: reference.sessionId,
-      authSource: 'native_current',
-      runtimeId: RUNTIME_ID,
-      scopeId: SCOPE_ID,
-      snapshotHash: 'directory-fixture',
-      directory,
-      model: MODEL,
-      agentId: 'primary',
-      title: 'directory fixture',
-      createdAt: '2026-11-22T00:00:00.000Z',
-      status: 'ready'
-    };
+    const current = this.sessions.get(request.reference.sessionId);
+    if (current === undefined) {
+      return { status: 'rejected', reasonCode: 'session_not_found' };
+    }
+    const pending = this.pendingMoves.get(request.reference.sessionId);
+    if (
+      pending !== undefined &&
+      pending.target === request.targetDirectory &&
+      pending.from === request.fromDirectory
+    ) {
+      if (current !== request.targetDirectory) {
+        return { status: 'unresolved', reasonCode: 'session_move_unconfirmed' };
+      }
+      this.pendingMoves.delete(request.reference.sessionId);
+      return {
+        status: 'confirmed',
+        runtimeId: request.reference.runtimeId,
+        sessionId: request.reference.sessionId,
+        directory: current
+      };
+    }
+    if (
+      pending === undefined &&
+      current === request.targetDirectory &&
+      request.fromDirectory !== request.targetDirectory
+    ) {
+      return {
+        status: 'confirmed',
+        runtimeId: request.reference.runtimeId,
+        sessionId: request.reference.sessionId,
+        directory: current
+      };
+    }
+    return { status: 'unresolved', reasonCode: 'session_move_attempt_mismatch' };
   }
 }
 
@@ -369,7 +430,7 @@ describe('W11 A ordered /cd controls', () => {
     expect((await run.service.read(run.chatId)).directory).toBe(run.b);
     expect(run.runtime.starts).toHaveLength(0);
     expect(run.runtime.moveCalls).toHaveLength(0);
-    expect(run.runtime.getSessionCalls).toHaveLength(0);
+    expect(run.runtime.verifyCalls).toHaveLength(0);
   });
 
   it('runs message A, /cd B, then message B in one owned Session with only B in the new cwd', async () => {
@@ -391,7 +452,7 @@ describe('W11 A ordered /cd controls', () => {
       expect.objectContaining({ runtimeId: RUNTIME_ID, sessionId: 'ses_directory_1' })
     );
     expect(run.runtime.moveCalls).toHaveLength(1);
-    expect(run.runtime.getSessionCalls).toHaveLength(1);
+    expect(run.runtime.verifyCalls).toHaveLength(0);
     expect((await run.service.read(run.chatId)).directory).toBe(run.b);
   });
 
@@ -533,6 +594,27 @@ describe('W11 A ordered /cd controls', () => {
     expect(run.runtime.moveCalls).toHaveLength(1);
   });
 
+  it('treats an unsupported move adapter as definitive without recovery reads', async () => {
+    const run = await fixture();
+    const first = { inputId: inputId(), kind: 'message' as const, text: 'create session' };
+    await run.service.submit(run.chatId, first);
+    await waitStatus(run.service, run.chatId, first.inputId, 'succeeded');
+    run.runtime.moveBehavior = 'unsupported';
+    const command = directoryCommand('/cd ../b');
+    const next = { inputId: inputId(), kind: 'message' as const, text: 'must wait' };
+    await run.service.submit(run.chatId, command);
+    await run.service.submit(run.chatId, next);
+    await waitStatus(run.service, run.chatId, command.inputId, 'rejected');
+    expect((await run.service.readInput(run.chatId, command.inputId)).reasonCode).toBe(
+      'codex_session_move_unsupported'
+    );
+    expect((await run.service.read(run.chatId)).directory).toBe(run.a);
+    expect((await run.service.read(run.chatId)).queuePaused).toBe(true);
+    expect((await run.service.readInput(run.chatId, next.inputId)).status).toBe('pending');
+    expect(run.runtime.verifyCalls).toHaveLength(0);
+    expect(run.runtime.moveCalls).toHaveLength(1);
+  });
+
   it('keeps the old cwd and blocks following input after a definitive move rejection', async () => {
     const run = await fixture();
     const first = { inputId: inputId(), kind: 'message' as const, text: 'create session' };
@@ -633,7 +715,7 @@ describe('W11 A ordered /cd controls', () => {
     expect((await reopened.read(run.chatId)).directory).toBe(run.b);
     expect((await reopened.readInput(run.chatId, next.inputId)).status).toBe('pending');
     expect(run.runtime.moveCalls).toHaveLength(1);
-    expect(run.runtime.getSessionCalls.length).toBeGreaterThan(0);
+    expect(run.runtime.verifyCalls.length).toBeGreaterThan(0);
     await reopened.resumeQueue(run.chatId);
     await waitStatus(reopened, run.chatId, next.inputId, 'succeeded');
     expect(run.runtime.starts).toHaveLength(2);
@@ -670,6 +752,82 @@ describe('W11 A ordered /cd controls', () => {
     expect(run.runtime.starts[1]?.workspaceDirectory).toBe(run.b);
   });
 
+  it('ignores a recovery verification that returns after Chat close', async () => {
+    const run = await fixture();
+    const first = { inputId: inputId(), kind: 'message' as const, text: 'create session' };
+    await run.service.submit(run.chatId, first);
+    await waitStatus(run.service, run.chatId, first.inputId, 'succeeded');
+    run.runtime.moveBehavior = 'unknown-lost';
+    const command = directoryCommand('/cd ../b');
+    const next = { inputId: inputId(), kind: 'message' as const, text: 'after close/reopen' };
+    await run.service.submit(run.chatId, command);
+    await run.service.submit(run.chatId, next);
+    await waitStatus(run.service, run.chatId, command.inputId, 'unknown');
+    await run.service.close();
+
+    const reopened = makeService(run.db, run.runtime, run.workspace, [run.root]);
+    run.runtime.holdNextVerify();
+    const reconciling = reopened.reconcile(run.chatId).catch(() => undefined);
+    await run.runtime.verifyEntered!;
+    await reopened.close();
+    run.runtime.releaseVerify();
+    await reconciling;
+
+    const third = makeService(run.db, run.runtime, run.workspace, [run.root]);
+    CLOSERS.push(async () => third.close());
+    await third.reconcile(run.chatId);
+    await waitStatus(third, run.chatId, command.inputId, 'succeeded');
+    const chat = await third.read(run.chatId);
+    expect(chat.directory).toBe(run.b);
+    expect(chat.queuePaused).toBe(true);
+    expect((await third.readInput(run.chatId, next.inputId)).status).toBe('pending');
+    expect(run.runtime.moveCalls).toHaveLength(1);
+  });
+
+  it('does not let a slower stale verification change a settled and resumed chat', async () => {
+    const run = await fixture();
+    const first = { inputId: inputId(), kind: 'message' as const, text: 'create session' };
+    await run.service.submit(run.chatId, first);
+    await waitStatus(run.service, run.chatId, first.inputId, 'succeeded');
+    run.runtime.moveBehavior = 'unknown-lost';
+    const command = directoryCommand('/cd ../b');
+    await run.service.submit(run.chatId, command);
+    await waitStatus(run.service, run.chatId, command.inputId, 'unknown');
+    await run.service.close();
+
+    const original = run.runtime.verifySessionMove.bind(run.runtime);
+    const releases: Array<() => void> = [];
+    let verifyCalls = 0;
+    run.runtime.verifySessionMove = async (request) => {
+      verifyCalls += 1;
+      await new Promise<void>((resolve) => releases.push(resolve));
+      return await original(request);
+    };
+    const fast = makeService(run.db, run.runtime, run.workspace, [run.root]);
+    CLOSERS.push(async () => fast.close());
+    await waitFor(() => verifyCalls === 1);
+    const slow = makeService(run.db, run.runtime, run.workspace, [run.root]);
+    CLOSERS.push(async () => slow.close());
+    await waitFor(() => verifyCalls === 2);
+    releases[0]!();
+    await waitStatus(fast, run.chatId, command.inputId, 'succeeded');
+    await fast.resumeQueue(run.chatId);
+    const resumed = await fast.read(run.chatId);
+    expect(resumed.directory).toBe(run.b);
+    expect(resumed.queuePaused).toBe(false);
+    const revision = resumed.revision;
+    const recordsBefore = (await slow.records(run.chatId, 0, 200)).records.length;
+    releases[1]!();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const after = await slow.read(run.chatId);
+    expect(after.directory).toBe(run.b);
+    expect(after.queuePaused).toBe(false);
+    expect(after.revision).toBe(revision);
+    expect((await slow.records(run.chatId, 0, 200)).records.length).toBe(recordsBefore);
+    expect((await slow.readInput(run.chatId, command.inputId)).status).toBe('succeeded');
+    expect(run.runtime.moveCalls).toHaveLength(1);
+  });
+
   it('keeps an unconfirmed move blocked when readback still reports the old cwd', async () => {
     const run = await fixture();
     const first = { inputId: inputId(), kind: 'message' as const, text: 'create session' };
@@ -690,6 +848,68 @@ describe('W11 A ordered /cd controls', () => {
     expect(run.runtime.moveCalls).toHaveLength(1);
   });
 
+  it('commits a pending directory edit/withdraw together with the pause', async () => {
+    const run = await fixture();
+    run.runtime.holdNextStart();
+    const head = { inputId: inputId(), kind: 'message' as const, text: 'hold the queue' };
+    await run.service.submit(run.chatId, head);
+    await run.runtime.startEntered!;
+    const command = directoryCommand('/cd ../b');
+    await run.service.submit(run.chatId, command);
+    const pending = await run.service.readInput(run.chatId, command.inputId);
+    const readRow = () =>
+      run.db.db
+        .prepare(
+          `SELECT i.text, i.status, c.queue_paused FROM chat_inputs i
+           JOIN chat_chats c ON c.chat_id = i.chat_id WHERE i.input_id = ?`
+        )
+        .get(command.inputId) as { text: string; status: string; queue_paused: number };
+    const crash = vi
+      .spyOn(ChatStore.prototype, 'setQueuePaused')
+      .mockImplementation(() => {
+        throw new Error('simulated crash between commits');
+      });
+    try {
+      let editFailed = false;
+      try {
+        await run.service.editPending(run.chatId, command.inputId, {
+          expectedRevision: pending.revision,
+          text: '/cd ../b'
+        });
+      } catch {
+        editFailed = true;
+      }
+      const edited = readRow();
+      if (editFailed) {
+        // A failed write may leave both old, but a changed command must never
+        // exist without the pause that keeps its tail blocked.
+        if (edited.text === '/cd ../b') expect(edited.queue_paused).toBe(1);
+      } else {
+        expect(edited.text).toBe('/cd ../b');
+        expect(edited.queue_paused).toBe(1);
+      }
+      let withdrawFailed = false;
+      try {
+        await run.service.withdraw(run.chatId, command.inputId, {
+          expectedRevision: (await run.service.readInput(run.chatId, command.inputId)).revision
+        });
+      } catch {
+        withdrawFailed = true;
+      }
+      const withdrawn = readRow();
+      if (withdrawFailed) {
+        if (withdrawn.status === 'withdrawn') expect(withdrawn.queue_paused).toBe(1);
+      } else {
+        expect(withdrawn.status).toBe('withdrawn');
+        expect(withdrawn.queue_paused).toBe(1);
+      }
+    } finally {
+      crash.mockRestore();
+      run.runtime.releaseStart();
+      await waitStatus(run.service, run.chatId, head.inputId, 'succeeded');
+    }
+  });
+
   it('pauses later inputs after editing or withdrawing a pending directory command', async () => {
     const run = await fixture();
     run.runtime.holdNextStart();
@@ -706,10 +926,26 @@ describe('W11 A ordered /cd controls', () => {
       text: '/cd ../b'
     });
     expect((await run.service.read(run.chatId)).queuePaused).toBe(true);
+    expect(
+      run.db.db
+        .prepare(
+          `SELECT i.text, c.queue_paused FROM chat_inputs i
+           JOIN chat_chats c ON c.chat_id = i.chat_id WHERE i.input_id = ?`
+        )
+        .get(command.inputId)
+    ).toEqual({ text: '/cd ../b', queue_paused: 1 });
     await run.service.withdraw(run.chatId, command.inputId, {
       expectedRevision: (await run.service.readInput(run.chatId, command.inputId)).revision
     });
     expect((await run.service.read(run.chatId)).queuePaused).toBe(true);
+    expect(
+      run.db.db
+        .prepare(
+          `SELECT i.status, c.queue_paused FROM chat_inputs i
+           JOIN chat_chats c ON c.chat_id = i.chat_id WHERE i.input_id = ?`
+        )
+        .get(command.inputId)
+    ).toEqual({ status: 'withdrawn', queue_paused: 1 });
     run.runtime.releaseStart();
     await waitStatus(run.service, run.chatId, first.inputId, 'succeeded');
     expect((await run.service.readInput(run.chatId, next.inputId)).status).toBe('pending');
@@ -745,6 +981,51 @@ describe('W11 A ordered /cd controls', () => {
     expect(run.runtime.moveCalls).toHaveLength(0);
     expect((await run.service.readInput(run.chatId, command.inputId)).status).toBe('pending');
     expect((await run.service.readInput(run.chatId, next.inputId)).status).toBe('pending');
+  });
+
+  it('replays a baseline bare /cd receipt before enforcing the new grammar', async () => {
+    const run = await fixture();
+    const legacyId = inputId();
+    const now = '2026-11-22T00:00:00.000Z';
+    const requestHash = createHash('sha256')
+      .update(JSON.stringify({ kind: 'directory_command', text: '/cd' }))
+      .digest('hex');
+    run.db.db
+      .prepare(
+        `INSERT INTO chat_inputs
+         (input_id, chat_id, kind, text, status, queue_order, revision,
+          operation_id, execution_id, attempt_of_input_id, request_hash,
+          reason_code, created_at, updated_at)
+         VALUES (?, ?, 'directory_command', '/cd', 'rejected', 1, 1,
+                 NULL, NULL, NULL, ?, 'feature_unavailable', ?, ?)`
+      )
+      .run(legacyId, run.chatId, requestHash, now, now);
+    const replay = await run.service.submit(run.chatId, {
+      inputId: legacyId,
+      kind: 'directory_command',
+      text: '/cd'
+    });
+    expect(replay.status).toBe('duplicate');
+    expect(replay.input?.status).toBe('rejected');
+    expect(replay.input?.reasonCode).toBe('feature_unavailable');
+    await expect(
+      run.service.submit(run.chatId, {
+        inputId: legacyId,
+        kind: 'directory_command',
+        text: '/cd ../b'
+      })
+    ).rejects.toMatchObject({ reasonCode: 'input_conflict' });
+    await expect(
+      run.service.submit(run.chatId, {
+        inputId: inputId(),
+        kind: 'directory_command',
+        text: '/cdx ../b'
+      })
+    ).rejects.toMatchObject({ reasonCode: 'directory_command_invalid' });
+    expect(await run.service.inputs(run.chatId)).toHaveLength(1);
+    expect((await run.service.read(run.chatId)).directory).toBe(run.a);
+    expect(run.runtime.starts).toHaveLength(0);
+    expect(run.runtime.verifyCalls).toHaveLength(0);
   });
 
   it('replays the same command id without a second move and rejects a conflicting replay', async () => {

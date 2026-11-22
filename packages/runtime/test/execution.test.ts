@@ -77,6 +77,7 @@ function harness(
     readonly maxActiveExecutions?: number;
     readonly streamReadyTimeoutMs?: number;
     readonly recoveryTimeoutMs?: number;
+    readonly moveConfirmTimeoutMs?: number;
     readonly fetchImpl?: (input: string | URL, init?: RequestInit) => Promise<Response>;
   } = {}
 ): Harness {
@@ -111,7 +112,10 @@ function harness(
       : { streamReadyTimeoutMs: options.streamReadyTimeoutMs }),
     ...(options.recoveryTimeoutMs === undefined
       ? {}
-      : { recoveryTimeoutMs: options.recoveryTimeoutMs })
+      : { recoveryTimeoutMs: options.recoveryTimeoutMs }),
+    ...(options.moveConfirmTimeoutMs === undefined
+      ? {}
+      : { moveConfirmTimeoutMs: options.moveConfirmTimeoutMs })
   });
   return { root, db, spawner, server, runtime, secretReads };
 }
@@ -3554,12 +3558,104 @@ describe('W04B persistent execution gateway', () => {
     });
     const reference = first.nativeSessionRef!;
     const moved = await run.runtime.executions.moveSession(reference, firstTarget);
-    expect(moved).toEqual(reference);
-    const readback = await run.runtime.executions.getSession(reference);
-    expect(readback.nativeSessionId).toBe(reference.sessionId);
-    expect(readback.directory).toBe(realpathSync(firstTarget));
+    expect(moved).toMatchObject(reference);
+    expect(moved.directory).toBe(realpathSync(firstTarget));
     const movedAgain = await run.runtime.executions.moveSession(reference, secondTarget);
-    expect(movedAgain).toEqual(reference);
+    expect(movedAgain).toMatchObject(reference);
+    expect(movedAgain.directory).toBe(realpathSync(secondTarget));
+    await run.runtime.close();
+  });
+
+  it('verifies only the original move attempt, with authorization and no second POST', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const target = temporaryDirectory();
+    temporaryDirectories.push(target);
+    let nativeSession: import('../src/adapters/opencode/protocol.js').NativeSessionInfo | undefined;
+    let denyRead = false;
+    const run = harness(root, {
+      hooks: {
+        beforeSessionMove(session) {
+          nativeSession = session;
+          return new Response(null, { status: 204 });
+        }
+      },
+      moveConfirmTimeoutMs: 50,
+      authorizer: {
+        authorize(action) {
+          if (action === 'session.get' && denyRead) {
+            throw new RuntimeModuleError(
+              'runtime_forbidden',
+              'Session read denied.',
+              'session_read_denied'
+            );
+          }
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const first = await start(run, runtimeId, { text: 'verify move attempt' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(first.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    const reference = first.nativeSessionRef!;
+    const fromDirectory = realpathSync(root);
+    const targetDirectory = realpathSync(target);
+    await expect(
+      run.runtime.executions.moveSession(reference, targetDirectory)
+    ).rejects.toMatchObject({ reasonCode: 'session_move_unconfirmed' });
+    expect(run.server.moves).toBe(1);
+    const originalMetadata = nativeSession!.metadata;
+    nativeSession!.metadata = { ...originalMetadata, owner: 'other-owner' };
+    await expect(
+      run.runtime.executions.verifySessionMove({
+        reference,
+        fromDirectory,
+        targetDirectory
+      })
+    ).resolves.toEqual({
+      status: 'unresolved',
+      reasonCode: 'session_move_identity_mismatch'
+    });
+    nativeSession!.metadata = originalMetadata;
+    const readsBefore = run.server.requests.filter((entry) =>
+      entry.startsWith('GET /api/session/')
+    ).length;
+    denyRead = true;
+    await expect(
+      run.runtime.executions.verifySessionMove({
+        reference,
+        fromDirectory,
+        targetDirectory
+      })
+    ).rejects.toMatchObject({ reasonCode: 'session_read_denied' });
+    expect(
+      run.server.requests.filter((entry) => entry.startsWith('GET /api/session/')).length
+    ).toBe(readsBefore);
+    denyRead = false;
+    nativeSession!.location = { directory: targetDirectory };
+    await expect(
+      run.runtime.executions.verifySessionMove({
+        reference,
+        fromDirectory,
+        targetDirectory
+      })
+    ).resolves.toEqual({
+      status: 'confirmed',
+      runtimeId: reference.runtimeId,
+      sessionId: reference.sessionId,
+      directory: targetDirectory
+    });
+    expect(run.server.moves).toBe(1);
+    await expect(
+      run.runtime.executions.verifySessionMove({
+        reference,
+        fromDirectory,
+        targetDirectory
+      })
+    ).resolves.toMatchObject({ status: 'confirmed', directory: targetDirectory });
+    expect(run.server.moves).toBe(1);
     await run.runtime.close();
   });
 

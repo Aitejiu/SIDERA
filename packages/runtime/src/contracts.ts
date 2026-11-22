@@ -51,6 +51,33 @@ export interface NativeSessionRef {
   readonly sessionId: string;
 }
 
+/** Additive proof returned after an owned move reached its authorized target. */
+export interface NativeSessionMoveResult extends NativeSessionRef {
+  readonly directory: string;
+}
+
+export interface RuntimeSessionMoveVerificationRequest {
+  readonly reference: NativeSessionRef;
+  readonly fromDirectory: string;
+  readonly targetDirectory: string;
+}
+
+export type RuntimeSessionMoveVerification =
+  | {
+      readonly status: 'confirmed';
+      readonly runtimeId: Uuid;
+      readonly sessionId: string;
+      readonly directory: string;
+    }
+  | {
+      readonly status: 'rejected';
+      readonly reasonCode: string;
+    }
+  | {
+      readonly status: 'unresolved';
+      readonly reasonCode: string;
+    };
+
 export interface SkillPin {
   readonly name: string;
   /** Stable resource identity for new trusted pins. */
@@ -668,6 +695,9 @@ export interface RuntimeNativeSessionService {
   /** Explicit alias for reconciling an unverified owned native id. */
   reconcileSession(reference: string | NativeSessionRef): Promise<RuntimeNativeSession>;
   moveSession(nativeSessionId: string, directory: string): Promise<RuntimeNativeSession>;
+  verifyMove(
+    request: RuntimeSessionMoveVerificationRequest
+  ): Promise<RuntimeSessionMoveVerification>;
   getPermissions(reference: string | NativeSessionRef): Promise<RuntimeSessionPermissionPolicy>;
   updatePermissions(
     reference: string | NativeSessionRef,

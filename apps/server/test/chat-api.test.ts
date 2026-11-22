@@ -18,7 +18,6 @@ import {
   type NativeSessionRef,
   type RuntimeExecutionGateway,
   type RuntimeExecutionRequest,
-  type RuntimeNativeSession,
   type StopReceipt,
   type Uuid
 } from '@workbench/runtime';
@@ -275,10 +274,6 @@ class FakeGateway implements RuntimeExecutionGateway {
 
   async moveSession(reference: NativeSessionRef): Promise<NativeSessionRef> {
     return reference;
-  }
-
-  async getSession(_reference: NativeSessionRef): Promise<RuntimeNativeSession> {
-    throw new Error('not_implemented_in_fake');
   }
 }
 

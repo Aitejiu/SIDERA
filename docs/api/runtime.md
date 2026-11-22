@@ -68,7 +68,7 @@ The response carries `runtimeId`, executable path/version, `checkedAt`, `nativeS
 | `reconcile(executionId)` | Re-read the owned native Session/messages to resolve an unknown outcome. Never re-prompts. |
 | `recoverExecution(executionId, { operationId, intent: 'cancel' })` | Explicit, authorized recovery of one confirmed unresolved input; at most one same-ID Native wake, then a real interrupt/terminal. |
 | `moveSession(reference, directory)` | Move an owned, idle native Session to a real accessible directory. |
-| `getSession(reference)` | Read back the same owned Session, its recorded directory, and any pending move target without sending a mutation. |
+| `verifySessionMove({reference,fromDirectory,targetDirectory})` | Verify only the original owned move attempt/reservation and return confirmed/rejected/unresolved move facts; no general Session DTO or mutation. |
 | `getPermissions(reference)` | Read the owned Session's ordered Native permission policy and content revision. |
 | `updatePermissions(reference, request)` | Persist intent, claim the Session, update only `permissions`, read back, and report applied/busy/rejected/unknown. |
 
@@ -94,7 +94,7 @@ A new Session is recorded locally with a descending native-compatible id before 
 
 Resuming an owned Session verifies the stored runtime/scope, the requested absolute directory, and the native owner/scope/location. A session that is still busy is rejected with `session_busy`. When the resolved route or role snapshot changed at a verified idle boundary, the runtime switches the native model and agent, patches owned metadata, reads the identity back, and only then updates the local binding. It never changes only the local row while leaving native metadata inconsistent.
 
-Only one active execution may own a Session. `moveSession` also requires the Session to be idle; it authorizes `execution.move` with the recorded and target directories and then delegates to the existing reservation-based move transition. `getSession` is a read-only projection used to reconcile an indeterminate move: it verifies the original owned Session identity and may confirm an existing pending move target, but never posts a new move or creates/replaces a Session.
+Only one active execution may own a Session. `moveSession` also requires the Session to be idle; it authorizes `execution.move` with the recorded and target directories and then delegates to the existing reservation-based move transition. `moveSession` returns the same owned Session identity plus the readback-confirmed target directory. `verifySessionMove` is a narrow move-only projection used to reconcile an indeterminate attempt: it checks the original owned Session, recorded from/target and pending reservation, authorizes the actual Session readback, and returns only confirmed/rejected/unresolved move facts. It never posts a new move, starts a supporting process, returns a general Session DTO, or creates/replaces a Session; unsupported adapters are rejected before Native I/O.
 
 ### Events and terminal state
 

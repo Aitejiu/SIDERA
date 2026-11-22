@@ -12,6 +12,7 @@ import {
   type ExecutionStartReceipt,
   type ExecutionState,
   type ModelSelection,
+  type NativeSessionMoveResult,
   type NativeSessionRef,
   type RuntimeAuthorizer,
   type RuntimeExecutionRequest,
@@ -19,6 +20,8 @@ import {
   type RuntimeNativeSession,
   type RuntimeNativeSessionService,
   type RuntimePreparation,
+  type RuntimeSessionMoveVerification,
+  type RuntimeSessionMoveVerificationRequest,
   type StopReceipt,
   type Uuid
 } from './contracts.js';
@@ -2384,7 +2387,10 @@ export class RuntimeExecutionService {
     });
   }
 
-  async moveSession(reference: NativeSessionRef, directory: string): Promise<NativeSessionRef> {
+  async moveSession(
+    reference: NativeSessionRef,
+    directory: string
+  ): Promise<NativeSessionMoveResult> {
     assertUuid(reference.runtimeId, 'nativeSessionRef.runtimeId');
     if (typeof reference.sessionId !== 'string' || reference.sessionId.trim() === '') {
       throw new RuntimeModuleError(
@@ -2421,10 +2427,17 @@ export class RuntimeExecutionService {
       );
     }
     const moved = await this.#nativeSessions.moveSession(reference.sessionId, target);
-    return { runtimeId: moved.runtimeId, sessionId: moved.nativeSessionId };
+    return {
+      runtimeId: moved.runtimeId,
+      sessionId: moved.nativeSessionId,
+      directory: moved.directory
+    };
   }
 
-  async getSession(reference: NativeSessionRef): Promise<RuntimeNativeSession> {
+  async verifySessionMove(
+    request: RuntimeSessionMoveVerificationRequest
+  ): Promise<RuntimeSessionMoveVerification> {
+    const reference = request.reference;
     assertUuid(reference.runtimeId, 'nativeSessionRef.runtimeId');
     if (typeof reference.sessionId !== 'string' || reference.sessionId.trim() === '') {
       throw new RuntimeModuleError(
@@ -2441,7 +2454,7 @@ export class RuntimeExecutionService {
         'session_not_found'
       );
     }
-    return this.#nativeSessions.getSession(reference);
+    return this.#nativeSessions.verifyMove(request);
   }
 
   #recordReceipt(

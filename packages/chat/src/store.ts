@@ -683,6 +683,73 @@ export class ChatStore {
     return result.changes === 1 ? this.getInput(inputId) : undefined;
   }
 
+  editDirectoryCommand(
+    chatId: string,
+    inputId: string,
+    expectedRevision: number,
+    text: string
+  ): ChatInputRow | undefined {
+    const now = this.#now();
+    return this.#db.transaction(() => {
+      const row = this.#db
+        .prepare(
+          `SELECT 1 AS present FROM chat_inputs
+           WHERE input_id = ? AND chat_id = ? AND kind = 'directory_command'
+             AND status = 'pending' AND revision = ?`
+        )
+        .get(inputId, chatId, expectedRevision);
+      if (row === undefined) return undefined;
+      this.#db
+        .prepare(
+          `UPDATE chat_inputs
+           SET text = ?, revision = revision + 1, updated_at = ?
+           WHERE input_id = ? AND chat_id = ? AND status = 'pending'`
+        )
+        .run(text, now, inputId, chatId);
+      this.#db
+        .prepare(
+          `UPDATE chat_chats
+           SET queue_paused = 1, revision = revision + 1, updated_at = ?
+           WHERE chat_id = ?`
+        )
+        .run(now, chatId);
+      return this.getInput(inputId);
+    })();
+  }
+
+  withdrawDirectoryCommand(
+    chatId: string,
+    inputId: string,
+    expectedRevision: number
+  ): ChatInputRow | undefined {
+    const now = this.#now();
+    return this.#db.transaction(() => {
+      const row = this.#db
+        .prepare(
+          `SELECT 1 AS present FROM chat_inputs
+           WHERE input_id = ? AND chat_id = ? AND kind = 'directory_command'
+             AND status = 'pending' AND revision = ?`
+        )
+        .get(inputId, chatId, expectedRevision);
+      if (row === undefined) return undefined;
+      this.#db
+        .prepare(
+          `UPDATE chat_inputs
+           SET status = 'withdrawn', revision = revision + 1, updated_at = ?
+           WHERE input_id = ? AND chat_id = ? AND status = 'pending'`
+        )
+        .run(now, inputId, chatId);
+      this.#db
+        .prepare(
+          `UPDATE chat_chats
+           SET queue_paused = 1, revision = revision + 1, updated_at = ?
+           WHERE chat_id = ?`
+        )
+        .run(now, chatId);
+      return this.getInput(inputId);
+    })();
+  }
+
   claimHead(chatId: string, operationId: string): ChatInputRow | undefined {
     return this.#db.transaction(() => {
       const chat = this.getChat(chatId);
@@ -978,7 +1045,8 @@ export class ChatStore {
     chatId: string,
     inputId: string,
     operationId: string,
-    targetDirectory: string
+    targetDirectory: string,
+    options: { readonly pause?: boolean } = {}
   ): boolean {
     const now = this.#now();
     return this.#db.transaction(() => {
@@ -988,10 +1056,11 @@ export class ChatStore {
           `UPDATE chat_chats
            SET directory = ?, current_input_id = NULL, current_execution_id = NULL,
                current_execution_state = NULL, runtime_cursor = 0,
+               queue_paused = CASE WHEN ? = 1 THEN 1 ELSE queue_paused END,
                resume_current_execution = 0, updated_at = ?
            WHERE chat_id = ?`
         )
-        .run(targetDirectory, now, chatId);
+        .run(targetDirectory, options.pause === true ? 1 : 0, now, chatId);
       this.#db
         .prepare(
           `UPDATE chat_inputs

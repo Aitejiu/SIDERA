@@ -40,9 +40,6 @@ export function parseDirectoryCommand(text: string): ParsedDirectoryCommand {
     if (value === '' || value.includes(first)) {
       return { ok: false, reasonCode: 'directory_command_invalid' };
     }
-    if (value.includes('\0')) {
-      return { ok: false, reasonCode: 'directory_command_invalid' };
-    }
     return { ok: true, path: value };
   }
   if (/\s/.test(rest) || rest.includes('"') || rest.includes("'")) {

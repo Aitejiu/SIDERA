@@ -296,7 +296,7 @@ export type ChatRuntimePort = Pick<
   | 'interrupt'
   | 'reconcile'
   | 'moveSession'
-  | 'getSession'
+  | 'verifySessionMove'
 >;
 
 export interface ChatModuleOptions {

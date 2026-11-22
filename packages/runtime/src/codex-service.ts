@@ -11,6 +11,7 @@ import type {
   RuntimePreparation,
   RuntimePreparationRequest,
   RuntimePreparationResources,
+  RuntimeSessionMoveVerification,
   RuntimeSessionPermissionPolicy,
   RuntimeSessionPermissionReceipt,
   RuntimeSessionPermissionUpdate
@@ -1077,6 +1078,11 @@ export class CodexNativeService implements RuntimeNativeSessionService, NativeEx
       'codex_session_move_unsupported'
     );
   }
+
+  async verifyMove(): Promise<RuntimeSessionMoveVerification> {
+    return { status: 'rejected', reasonCode: 'codex_session_move_unsupported' };
+  }
+
 
   async getPermissions(): Promise<RuntimeSessionPermissionPolicy> {
     throw new RuntimeModuleError(

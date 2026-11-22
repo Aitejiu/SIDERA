@@ -6,6 +6,7 @@ import {
   type ExecutionRecoveryReceipt,
   type ExecutionRecoveryRequest,
   type ExecutionStartReceipt,
+  type NativeSessionMoveResult,
   type NativeSessionRef,
   type RegisterInstallationRequest,
   type RuntimeAuthorizer,
@@ -20,6 +21,8 @@ import {
   type RuntimeNativeStatusService,
   type RuntimeModelInspectionService,
   type RuntimeNativeSessionService,
+  type RuntimeSessionMoveVerification,
+  type RuntimeSessionMoveVerificationRequest,
   type RuntimePreparation,
   type RuntimePreparationRequest,
   type RuntimePreparationResources,
@@ -78,9 +81,15 @@ export interface RuntimeExecutionGateway {
     executionId: Uuid,
     request: ExecutionRecoveryRequest
   ): Promise<ExecutionRecoveryReceipt>;
-  moveSession(reference: NativeSessionRef, directory: string): Promise<NativeSessionRef>;
-  /** Read back one owned Session (including a pending move target) without mutating it. */
-  getSession(reference: NativeSessionRef): Promise<RuntimeNativeSession>;
+  moveSession(reference: NativeSessionRef, directory: string): Promise<NativeSessionMoveResult>;
+  /**
+   * Verify only the original owned move attempt against its recorded
+   * from/target and reservation. Returns narrow move facts, never a general
+   * Session DTO, and performs no mutation.
+   */
+  verifySessionMove(
+    request: RuntimeSessionMoveVerificationRequest
+  ): Promise<RuntimeSessionMoveVerification>;
 }
 
 export interface RuntimeModule {
@@ -221,11 +230,13 @@ class UnavailableExecutionGateway implements RuntimeExecutionGateway {
   async moveSession(
     _reference: NativeSessionRef,
     _directory: string
-  ): Promise<NativeSessionRef> {
+  ): Promise<NativeSessionMoveResult> {
     throw this.#unavailable();
   }
 
-  async getSession(_reference: NativeSessionRef): Promise<RuntimeNativeSession> {
+  async verifySessionMove(
+    _request: RuntimeSessionMoveVerificationRequest
+  ): Promise<RuntimeSessionMoveVerification> {
     throw this.#unavailable();
   }
 
@@ -278,6 +289,10 @@ class UnavailableNativeSessionService implements RuntimeNativeSessionService {
   }
 
   async moveSession(): Promise<RuntimeNativeSession> {
+    throw this.#unavailable();
+  }
+
+  async verifyMove(): Promise<RuntimeSessionMoveVerification> {
     throw this.#unavailable();
   }
 

@@ -21,7 +21,9 @@ import type {
   RuntimeSecretReader,
   RuntimeSessionPermissionPolicy,
   RuntimeSessionPermissionReceipt,
-  RuntimeSessionPermissionUpdate
+  RuntimeSessionPermissionUpdate,
+  RuntimeSessionMoveVerification,
+  RuntimeSessionMoveVerificationRequest
 } from './contracts.js';
 import { RuntimeModuleError } from './errors.js';
 import { openCodeAdapterVersionSupported } from './installations.js';
@@ -409,6 +411,12 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
 
   async moveSession(nativeSessionId: string, directory: string): Promise<RuntimeNativeSession> {
     return this.#track(() => this.#moveSession(nativeSessionId, directory));
+  }
+
+  async verifyMove(
+    request: RuntimeSessionMoveVerificationRequest
+  ): Promise<RuntimeSessionMoveVerification> {
+    return this.#track(() => this.#verifyMove(request));
   }
 
   async getPreparationResources(preparationId: string): Promise<RuntimePreparationResources> {
@@ -2612,6 +2620,85 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     }
   }
 
+  async #verifyMove(
+    request: RuntimeSessionMoveVerificationRequest
+  ): Promise<RuntimeSessionMoveVerification> {
+    const reference = request.reference;
+    const target = accessibleWorkspace(request.targetDirectory);
+    const from = accessibleWorkspace(request.fromDirectory);
+    const row = this.#store.getSession(reference.sessionId);
+    if (!row) return { status: 'rejected', reasonCode: 'session_not_found' };
+    if (row.runtimeId !== reference.runtimeId) {
+      return { status: 'rejected', reasonCode: 'session_runtime_mismatch' };
+    }
+    if (row.directory === target) {
+      return {
+        status: 'confirmed',
+        runtimeId: row.runtimeId,
+        sessionId: row.nativeSessionId,
+        directory: target
+      };
+    }
+    if (row.directory !== from) {
+      return { status: 'unresolved', reasonCode: 'session_move_attempt_mismatch' };
+    }
+    const storedMove = this.#store.getPendingMove(row.nativeSessionId);
+    const pendingMove = storedMove?.state === 'pending' ? storedMove : undefined;
+    if (pendingMove === undefined) {
+      return { status: 'unresolved', reasonCode: 'session_move_not_pending' };
+    }
+    if (
+      pendingMove.fromDirectory !== from ||
+      pendingMove.targetDirectory !== target
+    ) {
+      return { status: 'unresolved', reasonCode: 'session_move_attempt_mismatch' };
+    }
+    this.#authorizer.authorize('session.get', {
+      actor: 'local-owner',
+      scopeId: row.scopeId,
+      runtimeId: row.runtimeId,
+      nativeSessionId: row.nativeSessionId,
+      workspaceDirectory: from,
+      targetDirectory: target
+    });
+    let client: OpenCodeHttpClient;
+    try {
+      client = this.#sessionClient(row);
+    } catch {
+      // No managed context is available. A lost ACK may already have mutated
+      // the original Session, so this is unresolved, never a rejection.
+      return { status: 'unresolved', reasonCode: 'process_not_available' };
+    }
+    let native: NativeSessionInfo;
+    try {
+      native = await client.getSession(row.nativeSessionId);
+    } catch {
+      return { status: 'unresolved', reasonCode: 'session_reconcile_failed' };
+    }
+    if (!this.#sessionIdentityMatches(row, native)) {
+      return { status: 'unresolved', reasonCode: 'session_move_identity_mismatch' };
+    }
+    if (native.location.directory !== target) {
+      return { status: 'unresolved', reasonCode: 'session_move_unconfirmed' };
+    }
+    const completed = this.#store.completeMove(
+      row.nativeSessionId,
+      pendingMove.reservationId,
+      from,
+      target
+    );
+    if (!completed) {
+      return { status: 'unresolved', reasonCode: 'session_move_unconfirmed' };
+    }
+    this.#store.releaseSessionClaim(row.nativeSessionId, pendingMove.reservationId);
+    return {
+      status: 'confirmed',
+      runtimeId: row.runtimeId,
+      sessionId: row.nativeSessionId,
+      directory: target
+    };
+  }
+
   async #moveSession(nativeSessionId: string, directory: string): Promise<RuntimeNativeSession> {
     const target = accessibleWorkspace(directory);
     const row = this.#store.getSession(nativeSessionId);
@@ -3403,6 +3490,29 @@ export class RuntimeNativeSessionDispatcher
       );
     }
     return this.#facade(row.runtimeId).moveSession(nativeSessionId, directory);
+  }
+
+  async verifyMove(
+    request: RuntimeSessionMoveVerificationRequest
+  ): Promise<RuntimeSessionMoveVerification> {
+    this.#assertOpen();
+    const reference = request.reference;
+    const row = this.#options.store.getSession(reference.sessionId);
+    if (!row) {
+      throw new RuntimeModuleError(
+        'runtime_not_found',
+        'The owned native Session was not found.',
+        'session_not_found'
+      );
+    }
+    if (row.runtimeId !== reference.runtimeId) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native Session reference belongs to a different runtime installation.',
+        'session_runtime_mismatch'
+      );
+    }
+    return this.#facade(row.runtimeId).verifyMove(request);
   }
 
   async getPreparationResources(preparationId: string): Promise<RuntimePreparationResources> {
