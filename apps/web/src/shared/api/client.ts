@@ -135,7 +135,7 @@ export const chatApi = {
     chatId: string,
     input: {
       inputId: string;
-      kind: 'message';
+      kind: 'message' | 'directory_command';
       text: string;
       projectRefs?: readonly ChatProjectRef[];
       attachmentIds?: readonly string[];

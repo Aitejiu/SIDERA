@@ -38,6 +38,7 @@ import {
   isChatDraftEdited,
   isChatDraftPersisted,
   loadChatDraft,
+  parseDirectoryCommandInput,
   persistChatDraft,
   restoreChatDraft,
   subscribeChatDraft,
@@ -161,6 +162,29 @@ function statusLabel(input: ChatInput): string {
   }
 }
 
+function directoryStatusLabel(input: ChatInput): string {
+  switch (input.status) {
+    case 'pending':
+      return '目录切换排队中';
+    case 'preparing':
+      return '正在切换目录';
+    case 'succeeded':
+      return '目录已切换';
+    case 'rejected':
+      return '目录未切换';
+    case 'unknown':
+      return '目录切换结果未确认';
+    case 'withdrawn':
+      return '目录命令已撤回';
+    case 'interrupted':
+      return '目录切换已停止';
+    case 'failed':
+      return '目录切换未完成';
+    default:
+      return '目录命令';
+  }
+}
+
 function reasonLabel(reason: string | undefined): string | null {
   if (!reason) return null;
   const map: Record<string, string> = {
@@ -197,7 +221,15 @@ function reasonLabel(reason: string | undefined): string | null {
     attachment_unavailable: '附件内容不可读取',
     attachment_conflict: '原 uploadId 已用于不同内容',
     prompt_too_large: '正文加所选项目文本超过模型输入上限',
-    user_stop: '用户停止'
+    user_stop: '用户停止',
+    directory_command_missing_path: '请填写一个目录路径',
+    directory_command_invalid: '目录命令格式不正确',
+    directory_command_unavailable: '目标目录不可用',
+    directory_not_authorized: '目标目录不在已授权范围内',
+    directory_session_missing: '原会话关联缺失，不能切换目录',
+    session_move_rejected: '运行时拒绝了目录切换',
+    session_move_unsupported: '所选运行时不支持目录切换',
+    session_move_unconfirmed: '等待核对原目录切换'
   };
   return map[reason] ?? '执行未完成（原因未分类）';
 }
@@ -451,11 +483,10 @@ function ChatMessages({
                   ) : null}
                   <div className="turn__meta">
                     <span className={`status-pill status-${turn.input.status}`}>
-                      {turn.input.kind === 'directory_command' ? '目录命令' : statusLabel(turn.input)}
+                      {turn.input.kind === 'directory_command'
+                        ? directoryStatusLabel(turn.input)
+                        : statusLabel(turn.input)}
                     </span>
-                    {turn.input.kind === 'directory_command' ? (
-                      <span className="turn__note">`/cd` 尚未开放，已保留输入</span>
-                    ) : null}
                     {reasonLabel(turn.input.reasonCode) ? (
                       <span className="turn__note">{reasonLabel(turn.input.reasonCode)}</span>
                     ) : null}
@@ -1389,6 +1420,20 @@ export function ChatWorkspace({
       return;
     }
     const currentDraft = loadChatDraft(chat.chatId);
+    const commandIntent = parseDirectoryCommandInput(text);
+    if (commandIntent.kind === 'invalid') {
+      setSendError(commandIntent.message);
+      return;
+    }
+    const sendKind =
+      commandIntent.kind === 'valid' ? 'directory_command' : 'message';
+    if (
+      sendKind === 'directory_command' &&
+      (refs.length > 0 || currentDraft.attachments.length > 0)
+    ) {
+      setSendError('目录命令不能附带项目引用或附件；请移除后再发送。');
+      return;
+    }
     if (currentDraft.attachments.some((attachment) => attachment.status !== 'ready')) {
       setSendError('附件尚未完成暂存或核对；不会发送缺少内容的输入。');
       return;
@@ -1453,7 +1498,7 @@ export function ChatWorkspace({
     try {
       const receipt = await chatApi.submitInput(chat.chatId, {
         inputId,
-        kind: 'message',
+        kind: sendKind,
         text: snapshot,
         ...(refs.length === 0 ? {} : { projectRefs: refs }),
         ...(attachmentIds.length === 0 ? {} : { attachmentIds })
@@ -1475,14 +1520,17 @@ export function ChatWorkspace({
       }
       if (receipt.status === 'accepted' || receipt.status === 'duplicate') {
         settleAcknowledgedInput(inputId, snapshot, submittedRevision, true, refs);
+        if (sendKind === 'directory_command') {
+          void data.refresh().catch(() => undefined);
+        }
       } else {
         if (!settleAcknowledgedInput(inputId, snapshot, submittedRevision, false, refs)) {
           return;
         }
         setSendError(
           receipt.reasonCode
-            ? `消息未受理：${reasonLabel(receipt.reasonCode)}`
-            : '消息未受理，输入已保留。'
+            ? `${sendKind === 'directory_command' ? '目录命令未受理' : '消息未受理'}：${reasonLabel(receipt.reasonCode)}`
+            : `${sendKind === 'directory_command' ? '目录命令未受理' : '消息未受理'}，输入已保留。`
         );
       }
     } catch (error) {
@@ -1506,6 +1554,8 @@ export function ChatWorkspace({
   const checkPending = async () => {
     const pending = getPendingSubmission(chat.chatId);
     if (!pending || checkingPending) return;
+    const pendingDirectory =
+      parseDirectoryCommandInput(pending.snapshot).kind === 'valid';
     if (pending.phase === 'submitting') {
       setSendError('原提交仍在处理中；请等待结果，不会以新 ID 重发。');
       return;
@@ -1525,7 +1575,11 @@ export function ChatWorkspace({
         return;
       }
       if (status === 'unknown') {
-        setSendError('原提交已找到但结果仍未确认；已保留原 inputId，未自动重发。');
+        setSendError(
+          pendingDirectory
+            ? '原目录命令已找到但切换结果仍未确认；已保留原 inputId，未自动重发。'
+            : '原提交已找到但结果仍未确认；已保留原 inputId，未自动重发。'
+        );
         return;
       }
       const notAccepted = status === 'rejected' || status === 'withdrawn';
@@ -1540,7 +1594,11 @@ export function ChatWorkspace({
       ) {
         return;
       }
-      setSendError(`原提交已核对：${statusLabel(input)}。`);
+      setSendError(
+        pendingDirectory
+          ? `原目录命令已核对：${directoryStatusLabel(input)}。`
+          : `原提交已核对：${statusLabel(input)}。`
+      );
     } catch (error) {
       if (
         error instanceof ApiError &&
@@ -1747,7 +1805,7 @@ export function ChatWorkspace({
             <span>{role?.name ?? '未识别角色'}</span>
             <span>{modelLabel(data.chat, role, configs)}</span>
             <span>{thinkingLabel(data.chat, role, configs)}</span>
-            <span>{data.chat.directory ?? '未关联项目目录'}</span>
+            <span>当前目录：{data.chat.directory ?? '未关联项目目录'}</span>
           </p>
           {renameError ? (
             <p className="chat-header__error" role="alert">

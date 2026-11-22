@@ -1047,6 +1047,172 @@ describe('W10 D1 draft recovery boundaries', () => {
     expect(getPendingSubmission(chat.chatId)).toBeNull();
   });
 
+  it('submits a valid /cd as directory_command and keeps prose with /cd as a message', async () => {
+    api.submitInput.mockImplementation(
+      async (
+        _chatId: string,
+        input: { inputId: string; kind: 'message' | 'directory_command' }
+      ) => ({
+        inputId: input.inputId,
+        chatId: chatValue.chatId,
+        status: 'accepted'
+      })
+    );
+    const user = userEvent.setup();
+    renderWorkspace();
+    const box = screen.getByLabelText('给 恢复角色 发消息');
+    await user.type(box, '/cd ../next');
+    await user.click(screen.getByRole('button', { name: '发送消息' }));
+    await waitFor(() => expect(api.submitInput).toHaveBeenCalledTimes(1));
+    expect(api.submitInput.mock.calls[0]?.[0]).toBe(chatValue.chatId);
+    expect(api.submitInput.mock.calls[0]?.[1]).toMatchObject({
+      kind: 'directory_command',
+      text: '/cd ../next'
+    });
+    expect(api.submitInput.mock.calls[0]?.[1]).not.toHaveProperty('projectRefs');
+    expect(api.submitInput.mock.calls[0]?.[1]).not.toHaveProperty('attachmentIds');
+    await waitFor(() =>
+      expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('')
+    );
+
+    await user.type(box, 'please keep /cd in this sentence');
+    await user.click(screen.getByRole('button', { name: '发送消息' }));
+    await waitFor(() => expect(api.submitInput).toHaveBeenCalledTimes(2));
+    expect(api.submitInput.mock.calls[1]?.[1]).toMatchObject({
+      kind: 'message',
+      text: 'please keep /cd in this sentence'
+    });
+  });
+
+  it('keeps bare or malformed /cd intent in the draft without POSTing', async () => {
+    const user = userEvent.setup();
+    renderWorkspace();
+    const box = screen.getByLabelText('给 恢复角色 发消息');
+    await user.type(box, '/cd');
+    expect(screen.getByText(/请填写一个目录路径/)).toBeVisible();
+    fireEvent.keyDown(box, { key: 'Enter', code: 'Enter' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(api.submitInput).not.toHaveBeenCalled();
+    expect(box).toHaveValue('/cd');
+
+    await user.clear(box);
+    await user.type(box, '/cd two words');
+    expect(screen.getByText(/含空格的路径需要整段加引号/)).toBeVisible();
+    fireEvent.keyDown(box, { key: 'Enter', code: 'Enter' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(api.submitInput).not.toHaveBeenCalled();
+    expect(box).toHaveValue('/cd two words');
+  });
+
+  it('does not send /cd with an attachment or project reference by discarding it', async () => {
+    updateChatDraft(
+      chatValue.chatId,
+      '/cd ../next',
+      [{ relativePath: 'README.md' }],
+      0,
+      []
+    );
+    const user = userEvent.setup();
+    renderWorkspace();
+    expect(screen.getByText(/目录命令不能附带项目引用或附件/)).toBeVisible();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+    fireEvent.keyDown(screen.getByLabelText('给 恢复角色 发消息'), {
+      key: 'Enter',
+      code: 'Enter'
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(api.submitInput).not.toHaveBeenCalled();
+    expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('/cd ../next');
+  });
+
+  it('renders directory command queued, applied, rejected and unresolved status truthfully', () => {
+    const base = {
+      inputId: 'directory-status',
+      chatId: chatValue.chatId,
+      kind: 'directory_command' as const,
+      text: '/cd ../next',
+      queueOrder: 1,
+      revision: 2,
+      createdAt: '2026-11-21T00:00:00.000Z',
+      updatedAt: '2026-11-21T00:00:00.000Z'
+    };
+    for (const [status, label] of [
+      ['pending', '目录切换排队中'],
+      ['succeeded', '目录已切换'],
+      ['rejected', '目录未切换'],
+      ['unknown', '目录切换结果未确认']
+    ] as const) {
+      data.inputs = [{ ...base, status }];
+      renderWorkspace();
+      expect(screen.getByText(label)).toBeVisible();
+      cleanup();
+    }
+    data.inputs = [];
+  });
+
+  it('shows the authoritative chat directory rather than a submitted command path', () => {
+    const mutable = chatValue as { directory?: string };
+    const previous = mutable.directory;
+    mutable.directory = '/authorized/current-project';
+    try {
+      renderWorkspace();
+      expect(
+        screen.getByText('当前目录：/authorized/current-project')
+      ).toBeVisible();
+      expect(screen.queryByText('/authorized/submitted-target')).toBeNull();
+    } finally {
+      mutable.directory = previous;
+    }
+  });
+
+  it('keeps a directory command by original input id when its POST is uncertain', async () => {
+    api.submitInput.mockRejectedValue(new Error('network lost'));
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.type(
+      screen.getByLabelText('给 恢复角色 发消息'),
+      '/cd ../next'
+    );
+    await user.click(screen.getByRole('button', { name: '发送消息' }));
+    await waitFor(() => expect(getPendingSubmission(chatValue.chatId)).not.toBeNull());
+    expect(api.submitInput).toHaveBeenCalledTimes(1);
+    const pending = getPendingSubmission(chatValue.chatId)!;
+    expect(pending.snapshot).toBe('/cd ../next');
+    expect(pending.phase).toBe('unknown');
+
+    api.getInput.mockResolvedValue({
+      inputId: pending.inputId,
+      chatId: chatValue.chatId,
+      kind: 'directory_command',
+      text: '/cd ../next',
+      status: 'unknown',
+      queueOrder: 1,
+      revision: 2,
+      createdAt: '2026-11-21T00:00:00.000Z',
+      updatedAt: '2026-11-21T00:00:00.000Z'
+    });
+    await user.click(screen.getByRole('button', { name: '核对原提交' }));
+    await waitFor(() =>
+      expect(screen.getByText(/原目录命令已找到但切换结果仍未确认/)).toBeVisible()
+    );
+    expect(api.getInput).toHaveBeenCalledWith(
+      chatValue.chatId,
+      pending.inputId
+    );
+    expect(api.submitInput).toHaveBeenCalledTimes(1);
+    expect(getPendingSubmission(chatValue.chatId)?.inputId).toBe(pending.inputId);
+
+    cleanup();
+    renderWorkspace();
+    expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue(
+      '/cd ../next'
+    );
+    expect(
+      screen.getByRole('button', { name: '核对原提交' })
+    ).toBeVisible();
+    expect(api.submitInput).toHaveBeenCalledTimes(1);
+  });
+
   it('uploads a selected file, shows ready, and sends its ordered attachment id', async () => {
     api.uploadAttachment.mockImplementation(async (_chatId: string, input: {
       clientUploadId: string;

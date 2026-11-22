@@ -1,7 +1,11 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { draftIsSubmittedSnapshot, isDirectoryCommand } from '../src/features/chat/draft.js';
+import {
+  draftIsSubmittedSnapshot,
+  isDirectoryCommand,
+  parseDirectoryCommandInput
+} from '../src/features/chat/draft.js';
 
 beforeEach(() => {
   window.sessionStorage.clear();
@@ -20,11 +24,29 @@ describe('chat draft acknowledgement', () => {
     expect(draftIsSubmittedSnapshot('', 'hello')).toBe(false);
   });
 
-  it('keeps /cd input out of ordinary chat submission', () => {
-    expect(isDirectoryCommand('/cd /tmp/project')).toBe(true);
-    expect(isDirectoryCommand('  /cd ../project')).toBe(true);
+  it('classifies /cd intent with backend token boundaries', () => {
+    expect(parseDirectoryCommandInput('/cd /tmp/project')).toEqual({
+      kind: 'valid',
+      path: '/tmp/project'
+    });
+    expect(parseDirectoryCommandInput('  /cd ../project')).toEqual({
+      kind: 'valid',
+      path: '../project'
+    });
+    expect(parseDirectoryCommandInput('/cd "../with space"')).toEqual({
+      kind: 'valid',
+      path: '../with space'
+    });
+    expect(parseDirectoryCommandInput('/cd')).toEqual({
+      kind: 'invalid',
+      reasonCode: 'directory_command_missing_path',
+      message: '请填写一个目录路径，再发送 /cd。'
+    });
+    expect(parseDirectoryCommandInput('/cd two words').kind).toBe('invalid');
+    expect(parseDirectoryCommandInput('/cdx later').kind).toBe('none');
+    expect(parseDirectoryCommandInput('please /cd later').kind).toBe('none');
+    expect(parseDirectoryCommandInput('```\n/cd /tmp\n```').kind).toBe('none');
     expect(isDirectoryCommand('/cd')).toBe(true);
-    expect(isDirectoryCommand('please /cd later')).toBe(false);
   });
 });
 

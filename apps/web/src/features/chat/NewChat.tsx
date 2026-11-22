@@ -132,7 +132,7 @@ export function NewChat({
             placeholder="留空则不关联项目目录"
             spellCheck={false}
           />
-          <small>只用于本聊天的项目上下文；已有聊天更换目录将通过后续 `/cd` 控制输入完成。</small>
+          <small>只用于本聊天的项目上下文；已有聊天可在输入框提交 `/cd &lt;路径&gt;` 有序切换，执行前不会改变目录。</small>
         </label>
 
         {submitError ? (

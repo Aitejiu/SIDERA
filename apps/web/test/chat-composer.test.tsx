@@ -40,8 +40,8 @@ function renderComposer(overrides: Partial<Parameters<typeof ChatComposer>[0]> =
     roleName: '测试角色',
     ...overrides
   };
-  render(<ChatComposer {...props} />);
-  return { ...props, onSend, onStop };
+  const rendered = render(<ChatComposer {...props} />);
+  return { ...props, onSend, onStop, rerender: rendered.rerender };
 }
 
 describe('chat composer', () => {
@@ -65,12 +65,70 @@ describe('chat composer', () => {
     expect(onSend).toHaveBeenCalledWith('正在输入', []);
   });
 
-  it('keeps /cd as a preserved unsupported command rather than a prompt', () => {
+  it('allows a valid /cd command as an explicit ordered submission', async () => {
     const { onSend } = renderComposer({ value: '/cd /tmp/project' });
-    expect(screen.getByText(/W11 开放/)).toBeVisible();
+    expect(screen.getByText(/将作为目录命令排队/)).toBeVisible();
+    const send = screen.getByRole('button', { name: '发送消息' });
+    expect(send).toBeEnabled();
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter', code: 'Enter' });
+    await waitFor(() => expect(onSend).toHaveBeenCalledWith('/cd /tmp/project', []));
+  });
+
+  it('keeps bare or malformed /cd intent in the draft with an actionable reason', () => {
+    const { onSend, rerender } = renderComposer({ value: '/cd' });
+    expect(screen.getByText(/请填写一个目录路径/)).toBeVisible();
     expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter', code: 'Enter' });
     expect(onSend).not.toHaveBeenCalled();
+
+    rerender(
+      <ChatComposer
+        {...{
+          value: '/cd two words',
+          onChange: () => undefined,
+          projectRefs: [],
+          onProjectRefsChange: () => undefined,
+          projectContext: { authorized: true },
+          draftUnsaved: false,
+          attachments: [],
+          onFiles: () => undefined,
+          onRemoveAttachment: () => undefined,
+          onCheckAttachment: () => undefined,
+          onRetryAttachment: () => undefined,
+          onSend,
+          onStop: async () => undefined,
+          sending: false,
+          stopping: false,
+          running: false,
+          disabled: false,
+          error: null,
+          blockedReason: null,
+          roleName: '测试角色'
+        }}
+      />
+    );
+    expect(screen.getByText(/含空格的路径需要整段加引号/)).toBeVisible();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+  });
+
+  it('does not silently discard refs or attachments from a /cd command', () => {
+    renderComposer({
+      value: '/cd ../next',
+      projectRefs: [{ relativePath: 'README.md' }]
+    });
+    expect(screen.getByText(/目录命令不能附带项目引用或附件/)).toBeVisible();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+  });
+
+  it('keeps /cdx and prose containing /cd as ordinary messages', () => {
+    const first = renderComposer({ value: '/cdx later' });
+    expect(first.onSend).toBeDefined();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeEnabled();
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter', code: 'Enter' });
+    expect(first.onSend).toHaveBeenCalledWith('/cdx later', []);
+    cleanup();
+    const second = renderComposer({ value: 'please keep /cd in this sentence' });
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeEnabled();
   });
 
 

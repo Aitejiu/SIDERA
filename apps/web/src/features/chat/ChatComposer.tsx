@@ -1,7 +1,7 @@
 import { useState, useRef, type KeyboardEvent } from 'react';
 import { ArrowUp, FileText, Paperclip, Plus, Square, X } from 'lucide-react';
 
-import { isDirectoryCommand } from './draft.js';
+import { parseDirectoryCommandInput } from './draft.js';
 import type { ChatDraftAttachment } from './draft.js';
 import type { ChatProjectContext, ChatProjectRef } from './types.js';
 
@@ -104,16 +104,23 @@ export function ChatComposer({
   const [refEnd, setRefEnd] = useState('');
   const [refsError, setRefsError] = useState<string | null>(null);
   const trimmed = value.trim();
-  const directoryCommand = isDirectoryCommand(value);
+  const directoryIntent = parseDirectoryCommandInput(value);
+  const validDirectoryCommand = directoryIntent.kind === 'valid';
+  const directoryConflict =
+    validDirectoryCommand &&
+    (projectRefs.length > 0 || attachments.length > 0);
   const canReference = projectContext?.authorized !== false;
   const attachmentsReady = attachments.every((attachment) => attachment.status === 'ready');
   const canSend =
     !disabled &&
     !sending &&
-    !directoryCommand &&
     blockedReason === null &&
     attachmentsReady &&
-    (trimmed !== '' || projectRefs.length > 0 || attachments.length > 0);
+    (directoryIntent.kind === 'invalid'
+      ? false
+      : validDirectoryCommand
+        ? !directoryConflict
+        : trimmed !== '' || projectRefs.length > 0 || attachments.length > 0);
 
   const submit = async () => {
     if (!canSend) return;
@@ -162,9 +169,17 @@ export function ChatComposer({
           {blockedReason}
         </p>
       ) : null}
-      {directoryCommand ? (
+      {directoryIntent.kind === 'invalid' ? (
+        <p className="composer-hint" role="alert">
+          {directoryIntent.message}
+        </p>
+      ) : directoryConflict ? (
+        <p className="composer-hint" role="alert">
+          目录命令不能附带项目引用或附件；请移除后再发送。
+        </p>
+      ) : validDirectoryCommand ? (
         <p className="composer-hint" role="status">
-          `/cd` 目录切换将在 W11 开放；当前输入已保留，不会作为普通提示发送。
+          将作为目录命令排队；执行前不会改变当前目录。
         </p>
       ) : null}
       {draftUnsaved ? (
@@ -410,7 +425,11 @@ export function ChatComposer({
                 disabled
                   ? '聊天已归档'
                   : blockedReason ??
-                    (directoryCommand ? '目录切换尚未开放' : '发送消息')
+                    (directoryIntent.kind === 'invalid'
+                      ? directoryIntent.message
+                      : validDirectoryCommand
+                        ? '提交目录命令'
+                        : '发送消息')
               }
               disabled={!canSend}
               onClick={() => void submit()}
