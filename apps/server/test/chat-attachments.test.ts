@@ -35,6 +35,7 @@ const ROLE_ID = '11111111-1111-4111-8111-111111111111';
 const RUNTIME_ID = '22222222-2222-4222-8222-222222222222';
 const SCOPE_ID = '33333333-3333-4333-8333-333333333333';
 const MODEL = { providerId: 'fixture', modelId: 'fixture' };
+let effectiveCatalogModel = MODEL;
 const TEMP: string[] = [];
 
 class FakeRuntime implements ChatRuntimePort {
@@ -94,7 +95,7 @@ const catalog = {
       settings: {
         roleRevision: request.roleRef.revision,
         scopeId: SCOPE_ID,
-        model: MODEL,
+        model: effectiveCatalogModel,
         instructions: ['read content'],
         skills: [],
         mcp: []
@@ -127,6 +128,7 @@ async function fixture(
     readonly imageCapability?: () => Promise<'supported' | 'unsupported' | 'unknown'>;
   } = {}
 ): Promise<Fixture> {
+  effectiveCatalogModel = MODEL;
   const root = temporaryDirectory();
   const workspace = path.join(root, 'workspace');
   const attachments = path.join(root, 'attachments');
@@ -358,6 +360,122 @@ describe('W10 A2a staged attachment content', () => {
       expect(await run.service.inputs(run.chatId)).toHaveLength(0);
       expect(run.runtime.starts).toHaveLength(0);
     } finally {
+      await close(run);
+    }
+  });
+
+  it('rejects an inherited role/config model change while capability is held', async () => {
+    let enterCapability: (() => void) | undefined;
+    let finishCapability: ((value: 'supported') => void) | undefined;
+    const entered = new Promise<void>((resolve) => {
+      enterCapability = resolve;
+    });
+    const capability = new Promise<'supported'>((resolve) => {
+      finishCapability = resolve;
+    });
+    const run = await fixture({
+      imageCapability: async () => {
+        enterCapability?.();
+        return await capability;
+      }
+    });
+    try {
+      const png = Buffer.concat([
+        Buffer.from('89504e470d0a1a0a', 'hex'),
+        Buffer.from('inherited-race')
+      ]);
+      const attachment = await run.service.stageAttachment(run.chatId, {
+        clientUploadId: 'babababa-baba-4aba-8aba-babababababa',
+        filename: 'inherited.png',
+        contentType: 'image/png',
+        body: Readable.from([png])
+      });
+      const submission = run.service.submit(run.chatId, {
+        inputId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+        kind: 'message',
+        text: '',
+        attachmentIds: [attachment.attachmentId]
+      });
+      await entered;
+      effectiveCatalogModel = { providerId: 'fixture', modelId: 'text-only' };
+      finishCapability!('supported');
+      await expect(submission).rejects.toMatchObject({
+        reasonCode: 'attachment_image_unsupported'
+      });
+      expect(await run.service.inputs(run.chatId)).toHaveLength(0);
+      expect(run.runtime.starts).toHaveLength(0);
+    } finally {
+      effectiveCatalogModel = MODEL;
+      await close(run);
+    }
+  });
+
+  it('rejects an inherited model change during a pending image edit without changing the input', async () => {
+    let calls = 0;
+    let enterCapability: (() => void) | undefined;
+    let finishCapability: ((value: 'supported') => void) | undefined;
+    const entered = new Promise<void>((resolve) => {
+      enterCapability = resolve;
+    });
+    const capability = new Promise<'supported'>((resolve) => {
+      finishCapability = resolve;
+    });
+    const run = await fixture({
+      imageCapability: async () => {
+        calls += 1;
+        if (calls === 1) return 'supported';
+        enterCapability?.();
+        return await capability;
+      }
+    });
+    try {
+      await run.service.submit(run.chatId, {
+        inputId: 'bcbcbcbc-bcbc-4cbc-8cbc-bcbcbcbcbcbc',
+        kind: 'message',
+        text: 'pause'
+      });
+      await waitFor(async () => {
+        const view = await run.service.readInput(
+          run.chatId,
+          'bcbcbcbc-bcbc-4cbc-8cbc-bcbcbcbcbcbc'
+        );
+        return view.status === 'rejected';
+      });
+      const png = Buffer.concat([
+        Buffer.from('89504e470d0a1a0a', 'hex'),
+        Buffer.from('edit-race')
+      ]);
+      const attachment = await run.service.stageAttachment(run.chatId, {
+        clientUploadId: 'bdbdbdbd-bdbd-4dbd-8dbd-bdbdbdbdbdbd',
+        filename: 'edit-race.png',
+        contentType: 'image/png',
+        body: Readable.from([png])
+      });
+      await run.service.submit(run.chatId, {
+        inputId: 'bebebebe-bebe-4ebe-8ebe-bebebebebebe',
+        kind: 'message',
+        text: 'pending image',
+        attachmentIds: [attachment.attachmentId]
+      });
+      const pending = await run.service.readInput(
+        run.chatId,
+        'bebebebe-bebe-4ebe-8ebe-bebebebebebe'
+      );
+      const editing = run.service.editPending(run.chatId, pending.inputId, {
+        expectedRevision: pending.revision,
+        text: 'edited image text'
+      });
+      await entered;
+      effectiveCatalogModel = { providerId: 'fixture', modelId: 'text-only' };
+      finishCapability!('supported');
+      await expect(editing).rejects.toMatchObject({
+        reasonCode: 'attachment_image_unsupported'
+      });
+      const unchanged = await run.service.readInput(run.chatId, pending.inputId);
+      expect(unchanged.text).toBe('pending image');
+      expect(unchanged.attachments).toEqual([attachment]);
+    } finally {
+      effectiveCatalogModel = MODEL;
       await close(run);
     }
   });

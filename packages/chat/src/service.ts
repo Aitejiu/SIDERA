@@ -303,6 +303,33 @@ export class ChatServiceImpl implements ChatService {
         'attachment_image_unsupported'
       );
     }
+    // Inherited role/config changes do not modify Chat settings. Re-resolve the
+    // effective selection with the existing Catalog port and compare the route
+    // without probing the old/new model again.
+    const currentRole = await this.#catalog.getRole({ roleId: currentChat.roleId });
+    this.#assertOpen();
+    const currentAssignment = await this.#catalog.resolveExecution({
+      roleRef: { roleId: currentRole.roleId, revision: currentRole.revision },
+      ...(Object.keys(currentChat.settings).length === 0
+        ? {}
+        : { overrides: currentChat.settings })
+    });
+    this.#assertOpen();
+    const currentModel = currentAssignment.settings.model;
+    if (
+      !currentAssignment.runnable ||
+      currentAssignment.runtimeId === undefined ||
+      currentModel === undefined ||
+      currentAssignment.runtimeId !== assignment.runtimeId ||
+      currentModel.providerId !== model.providerId ||
+      currentModel.modelId !== model.modelId
+    ) {
+      throw new ChatModuleError(
+        'invalid_request',
+        'The effective runtime/model changed while image capability was checked.',
+        'attachment_image_unsupported'
+      );
+    }
     if (currentChat.status === 'archived') {
       throw new ChatModuleError('chat_archived', 'Archived chats are read-only.', 'chat_archived');
     }
