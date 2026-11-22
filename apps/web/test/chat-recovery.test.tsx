@@ -1295,6 +1295,257 @@ describe('W10 D1 draft recovery boundaries', () => {
     await waitFor(() => expect(screen.getByText('已暂存')).toBeVisible());
   });
 
+  it('keeps the first retry authoritative when a delayed second digest resolves after ready', async () => {
+    const retryChat = {
+      ...chatValue,
+      chatId: 'chat-retry-digest-race'
+    } as ChatSummary;
+    const content = 'retry digest race';
+    const expected = createHash('sha256').update(content).digest('hex');
+    window.sessionStorage.setItem(
+      `workbench.chat-draft.v1:${retryChat.chatId}`,
+      JSON.stringify({
+        text: '',
+        revision: 2,
+        projectRefs: [],
+        editId: 'retry-race-edit',
+        attachments: [
+          {
+            clientUploadId: 'retry-race-upload',
+            filename: 'retry-race.txt',
+            contentType: 'text/plain; charset=utf-8',
+            sizeBytes: Buffer.byteLength(content),
+            status: 'unknown'
+          }
+        ]
+      })
+    );
+    fileStore.get.mockResolvedValue(new Blob([content]));
+    const realDigest = crypto.subtle.digest.bind(crypto.subtle);
+    const waiters: Array<{ resolve: () => void }> = [];
+    vi.spyOn(crypto.subtle, 'digest').mockImplementation(
+      async (algorithm, data) => {
+        const result = await realDigest(algorithm, data);
+        return await new Promise<ArrayBuffer>((resolve) => {
+          waiters.push({ resolve: () => resolve(result) });
+        });
+      }
+    );
+    api.uploadAttachment.mockImplementation(
+      async (
+        chatId: string,
+        input: { clientUploadId: string; filename: string; blob: Blob }
+      ) => ({
+        attachmentId: 'b5b5b5b5-b5b5-45b5-85b5-b5b5b5b5b5b5',
+        chatId,
+        clientUploadId: input.clientUploadId,
+        filename: input.filename,
+        contentType: 'text/plain; charset=utf-8',
+        sizeBytes: input.blob.size,
+        sha256: expected,
+        createdAt: '2026-11-21T00:00:00.000Z',
+        updatedAt: '2026-11-21T00:00:00.000Z'
+      })
+    );
+    const user = userEvent.setup();
+    renderWorkspace(retryChat);
+    await user.click(screen.getByRole('button', { name: '继续上传' }));
+    await waitFor(() => expect(waiters.length).toBe(1));
+    await user.click(screen.getByRole('button', { name: '继续上传' }));
+    await waitFor(() => expect(waiters.length).toBe(2));
+    waiters[0]!.resolve();
+    await waitFor(() =>
+      expect(
+        loadChatDraft(retryChat.chatId).attachments[0]?.status
+      ).toBe('ready')
+    );
+    expect(api.uploadAttachment).toHaveBeenCalledTimes(1);
+    const confirmed = loadChatDraft(retryChat.chatId);
+    const editId = confirmed.editId;
+    const revision = confirmed.revision;
+    waiters[1]!.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(api.uploadAttachment).toHaveBeenCalledTimes(1);
+    const after = loadChatDraft(retryChat.chatId);
+    expect(after.attachments[0]?.status).toBe('ready');
+    expect(after.editId).toBe(editId);
+    expect(after.revision).toBe(revision);
+  });
+
+  it('does not start a second upload while the first retry is still uploading', async () => {
+    const retryChat = {
+      ...chatValue,
+      chatId: 'chat-retry-uploading-race'
+    } as ChatSummary;
+    const content = 'retry uploading race';
+    const expected = createHash('sha256').update(content).digest('hex');
+    window.sessionStorage.setItem(
+      `workbench.chat-draft.v1:${retryChat.chatId}`,
+      JSON.stringify({
+        text: '',
+        revision: 2,
+        projectRefs: [],
+        editId: 'retry-uploading-edit',
+        attachments: [
+          {
+            clientUploadId: 'retry-uploading-upload',
+            filename: 'retry-uploading.txt',
+            contentType: 'text/plain; charset=utf-8',
+            sizeBytes: Buffer.byteLength(content),
+            status: 'unknown'
+          }
+        ]
+      })
+    );
+    fileStore.get.mockResolvedValue(new Blob([content]));
+    const realDigest = crypto.subtle.digest.bind(crypto.subtle);
+    const waiters: Array<{ resolve: () => void }> = [];
+    vi.spyOn(crypto.subtle, 'digest').mockImplementation(
+      async (algorithm, data) => {
+        const result = await realDigest(algorithm, data);
+        return await new Promise<ArrayBuffer>((resolve) => {
+          waiters.push({ resolve: () => resolve(result) });
+        });
+      }
+    );
+    let resolveUpload: (() => void) | undefined;
+    api.uploadAttachment.mockImplementation(
+      async (
+        chatId: string,
+        input: { clientUploadId: string; filename: string; blob: Blob }
+      ) =>
+        await new Promise((resolve) => {
+          resolveUpload = () =>
+            resolve({
+              attachmentId: 'b6b6b6b6-b6b6-46b6-86b6-b6b6b6b6b6b6',
+              chatId,
+              clientUploadId: input.clientUploadId,
+              filename: input.filename,
+              contentType: 'text/plain; charset=utf-8',
+              sizeBytes: input.blob.size,
+              sha256: expected,
+              createdAt: '2026-11-21T00:00:00.000Z',
+              updatedAt: '2026-11-21T00:00:00.000Z'
+            });
+        })
+    );
+    const user = userEvent.setup();
+    renderWorkspace(retryChat);
+    await user.click(screen.getByRole('button', { name: '继续上传' }));
+    await waitFor(() => expect(waiters.length).toBe(1));
+    await user.click(screen.getByRole('button', { name: '继续上传' }));
+    await waitFor(() => expect(waiters.length).toBe(2));
+    waiters[0]!.resolve();
+    await waitFor(() =>
+      expect(api.uploadAttachment).toHaveBeenCalledTimes(1)
+    );
+    expect(
+      loadChatDraft(retryChat.chatId).attachments[0]?.status
+    ).toBe('uploading');
+    waiters[1]!.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(api.uploadAttachment).toHaveBeenCalledTimes(1);
+    expect(
+      loadChatDraft(retryChat.chatId).attachments[0]?.status
+    ).toBe('uploading');
+    resolveUpload!();
+    await waitFor(() =>
+      expect(
+        loadChatDraft(retryChat.chatId).attachments[0]?.status
+      ).toBe('ready')
+    );
+    expect(api.uploadAttachment).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not downgrade an uploading retry when the second digest fails', async () => {
+    const retryChat = {
+      ...chatValue,
+      chatId: 'chat-retry-digest-failure'
+    } as ChatSummary;
+    const content = 'retry digest failure';
+    const expected = createHash('sha256').update(content).digest('hex');
+    window.sessionStorage.setItem(
+      `workbench.chat-draft.v1:${retryChat.chatId}`,
+      JSON.stringify({
+        text: '',
+        revision: 2,
+        projectRefs: [],
+        editId: 'retry-failure-edit',
+        attachments: [
+          {
+            clientUploadId: 'retry-failure-upload',
+            filename: 'retry-failure.txt',
+            contentType: 'text/plain; charset=utf-8',
+            sizeBytes: Buffer.byteLength(content),
+            status: 'unknown'
+          }
+        ]
+      })
+    );
+    fileStore.get.mockResolvedValue(new Blob([content]));
+    const realDigest = crypto.subtle.digest.bind(crypto.subtle);
+    const waiters: Array<{ resolve: () => void; reject: () => void }> = [];
+    vi.spyOn(crypto.subtle, 'digest').mockImplementation(
+      async (algorithm, data) => {
+        const result = await realDigest(algorithm, data);
+        return await new Promise<ArrayBuffer>((resolve, reject) => {
+          waiters.push({
+            resolve: () => resolve(result),
+            reject: () => reject(new Error('digest failed'))
+          });
+        });
+      }
+    );
+    let resolveUpload: (() => void) | undefined;
+    api.uploadAttachment.mockImplementation(
+      async (
+        chatId: string,
+        input: { clientUploadId: string; filename: string; blob: Blob }
+      ) =>
+        await new Promise((resolve) => {
+          resolveUpload = () =>
+            resolve({
+              attachmentId: 'b7b7b7b7-b7b7-47b7-87b7-b7b7b7b7b7b7',
+              chatId,
+              clientUploadId: input.clientUploadId,
+              filename: input.filename,
+              contentType: 'text/plain; charset=utf-8',
+              sizeBytes: input.blob.size,
+              sha256: expected,
+              createdAt: '2026-11-21T00:00:00.000Z',
+              updatedAt: '2026-11-21T00:00:00.000Z'
+            });
+        })
+    );
+    const user = userEvent.setup();
+    renderWorkspace(retryChat);
+    await user.click(screen.getByRole('button', { name: '继续上传' }));
+    await waitFor(() => expect(waiters.length).toBe(1));
+    await user.click(screen.getByRole('button', { name: '继续上传' }));
+    await waitFor(() => expect(waiters.length).toBe(2));
+    waiters[0]!.resolve();
+    await waitFor(() =>
+      expect(api.uploadAttachment).toHaveBeenCalledTimes(1)
+    );
+    const uploading = loadChatDraft(retryChat.chatId);
+    expect(uploading.attachments[0]?.status).toBe('uploading');
+    const editId = uploading.editId;
+    const revision = uploading.revision;
+    waiters[1]!.reject();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const after = loadChatDraft(retryChat.chatId);
+    expect(after.attachments[0]?.status).toBe('uploading');
+    expect(after.editId).toBe(editId);
+    expect(after.revision).toBe(revision);
+    expect(api.uploadAttachment).toHaveBeenCalledTimes(1);
+    resolveUpload!();
+    await waitFor(() =>
+      expect(
+        loadChatDraft(retryChat.chatId).attachments[0]?.status
+      ).toBe('ready')
+    );
+  });
+
   it('settles a duplicate GET only once while a send is held', async () => {
     let resolveGet: ((value: unknown) => void) | undefined;
     let resolveSubmit: ((value: unknown) => void) | undefined;

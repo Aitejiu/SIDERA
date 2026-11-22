@@ -66,6 +66,15 @@ import type {
 } from './types.js';
 
 
+function isRetryableAttachment(
+  attachment: ChatDraftAttachment | undefined
+): attachment is ChatDraftAttachment {
+  return (
+    attachment !== undefined &&
+    (attachment.status === 'unknown' || attachment.status === 'local-error')
+  );
+}
+
 const INPUT_STATUSES: ReadonlySet<string> = new Set([
   'pending',
   'preparing',
@@ -1199,7 +1208,7 @@ export function ChatWorkspace({
     const latest = current.find(
       (entry) => entry.clientUploadId === attachment.clientUploadId
     );
-    if (latest === undefined || latest.status === 'ready') return;
+    if (!isRetryableAttachment(latest)) return;
     if (blob === undefined) {
       setSendError('浏览器已没有该附件的原字节；请移除后重新选择。');
       return;
@@ -1213,7 +1222,7 @@ export function ChatWorkspace({
         const failed = afterFailure.find(
           (entry) => entry.clientUploadId === attachment.clientUploadId
         );
-        if (failed === undefined || failed.status === 'ready') return;
+        if (!isRetryableAttachment(failed)) return;
         storeDraftAttachments(
           chat.chatId,
           afterFailure.map((entry) =>
@@ -1230,13 +1239,10 @@ export function ChatWorkspace({
       }
     }
     const beforeUpload = loadChatDraft(chat.chatId).attachments;
-    if (
-      !beforeUpload.some(
-        (entry) => entry.clientUploadId === attachment.clientUploadId
-      )
-    ) {
-      return;
-    }
+    const selected = beforeUpload.find(
+      (entry) => entry.clientUploadId === attachment.clientUploadId
+    );
+    if (!isRetryableAttachment(selected)) return;
     storeDraftAttachments(
       chat.chatId,
       beforeUpload.map((entry) =>
