@@ -1243,7 +1243,8 @@ export class ChatStore {
     inputId: string,
     reasonCode: string,
     now: string,
-    priorityReleaseReason?: string
+    priorityReleaseReason?: string,
+    priorityCancelReason?: string
   ): void {
     const rows = this.#db
       .prepare(
@@ -1262,7 +1263,31 @@ export class ChatStore {
         reasonCode,
         ...(priorityReleaseReason === undefined ? {} : { priorityReleaseReason })
       };
-      const receipt = this.#mergeStopReceipt(base, existingJson);
+      let receipt = this.#mergeStopReceipt(base, existingJson);
+      const priorityReceipt = parsePriorityControlReceipt(existingJson);
+      if (
+        priorityReceipt !== undefined &&
+        priorityReleaseReason === undefined &&
+        priorityCancelReason !== undefined &&
+        priorityReceipt.priority !== 'consumed' &&
+        priorityReceipt.priority !== 'cancelled'
+      ) {
+        const markerInput = this.priorityInput(operationId);
+        if (markerInput !== undefined) {
+          this.#db
+            .prepare(
+              `UPDATE chat_inputs
+               SET priority_operation_id = NULL, revision = revision + 1, updated_at = ?
+               WHERE chat_id = ? AND input_id = ? AND priority_operation_id = ?`
+            )
+            .run(now, chatId, markerInput.inputId, operationId);
+          receipt = {
+            ...receipt,
+            priority: 'cancelled',
+            priorityReason: priorityCancelReason
+          };
+        }
+      }
       this.#db
         .prepare(
           `UPDATE chat_controls SET status = 'stopped', receipt_json = ?, updated_at = ?
@@ -1372,7 +1397,14 @@ export class ChatStore {
           .run(now, chatId, input.priorityOperationId);
       }
       if (options.convergeStopReason !== undefined) {
-        this.#convergeStopForInput(chatId, inputId, options.convergeStopReason, now);
+        this.#convergeStopForInput(
+          chatId,
+          inputId,
+          options.convergeStopReason,
+          now,
+          undefined,
+          status === 'rejected' ? 'start_rejected' : 'start_unknown'
+        );
       }
       return true;
     })();
@@ -1633,7 +1665,14 @@ export class ChatStore {
         )
         .run(status, now, chatId);
       if (status === 'rejected') {
-        this.#convergeStopForInput(chatId, inputId, 'target_not_started', now);
+        this.#convergeStopForInput(
+          chatId,
+          inputId,
+          'target_not_started',
+          now,
+          undefined,
+          'directory_refused'
+        );
       }
       return true;
     })();
@@ -2199,7 +2238,7 @@ export class ChatStore {
   ): void {
     this.#db.transaction(() => {
       const control = this.getControl(operationId);
-      if (control === undefined) return;
+      if (control === undefined || control.status !== 'accepted') return;
       if (result.status === 'failed' || result.status === 'unknown') {
         const base = {
           operationId,
@@ -2212,13 +2251,31 @@ export class ChatStore {
           .prepare(
             `UPDATE chat_controls
              SET status = ?, receipt_json = ?, interrupt_sent = 1, updated_at = ?
-             WHERE operation_id = ?`
+             WHERE operation_id = ? AND status = 'accepted'`
           )
           .run(result.status, JSON.stringify(receipt), this.#now(), operationId);
+      } else if (result.reasonCode !== undefined) {
+        const receipt = this.#mergeStopReceipt(
+          {
+            operationId,
+            chatId: control.chatId,
+            status: 'accepted',
+            reasonCode: result.reasonCode
+          },
+          control.receiptJson
+        );
+        this.#db
+          .prepare(
+            `UPDATE chat_controls
+             SET status = 'accepted', receipt_json = ?, interrupt_sent = 1, updated_at = ?
+             WHERE operation_id = ? AND status = 'accepted'`
+          )
+          .run(JSON.stringify(receipt), this.#now(), operationId);
       } else {
         this.#db
           .prepare(
-            'UPDATE chat_controls SET interrupt_sent = 1, updated_at = ? WHERE operation_id = ?'
+            `UPDATE chat_controls SET interrupt_sent = 1, updated_at = ?
+             WHERE operation_id = ? AND status = 'accepted'`
           )
           .run(this.#now(), operationId);
       }

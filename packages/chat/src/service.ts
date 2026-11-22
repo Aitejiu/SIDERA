@@ -1081,6 +1081,25 @@ export class ChatServiceImpl implements ChatService {
       );
     }
     if (this.#store.findControl(chatId, 'stop', 'accepted')) {
+      const winner = this.#store.getControl(request.operationId);
+      if (winner) {
+        if (
+          winner.chatId !== chatId ||
+          winner.kind !== 'stop' ||
+          winner.requestHash !== 'stop'
+        ) {
+          throw new ChatModuleError(
+            'operation_conflict',
+            'The stop operation id was already used.',
+            'operation_conflict'
+          );
+        }
+        const wait = this.#ensureStopControl(winner);
+        const closed = await this.#closedFirst(wait);
+        return this.#stopReceipt(
+          closed || this.#closed ? winner : this.#store.getControl(request.operationId) ?? winner
+        );
+      }
       throw new ChatModuleError('operation_conflict', 'A stop is already being processed.', 'operation_conflict');
     }
     const initial: ChatStopReceipt = {
@@ -1212,6 +1231,7 @@ export class ChatServiceImpl implements ChatService {
     const closed = await this.#closedFirst(wait);
     if (closed || this.#closed) return captured;
     await this.#settlePriority(chatId);
+    if (this.#closed) return captured;
     return this.#interruptAndSendReceipt(
       this.#store.getControl(request.operationId) ?? control
     );
@@ -1736,11 +1756,12 @@ export class ChatServiceImpl implements ChatService {
     this.#advancing.add(chatId);
     try {
       await this.#settlePriority(chatId);
+      if (this.#closed) return;
       const chat = this.#store.getChat(chatId);
       if (!chat || chat.status === 'archived') return;
       if (chat.currentExecutionId !== undefined) {
-        await this.#observe(chat);
-        if (this.#closed) return;
+        const observation = await this.#observe(chat);
+        if (observation === 'stale' || this.#closed) return;
         for (const control of this.#store.acceptedStopControls(chatId)) {
           await this.#ensureStopControl(control);
           if (this.#closed) return;
@@ -1761,6 +1782,7 @@ export class ChatServiceImpl implements ChatService {
               return;
             }
             if (outcome === 'continue') {
+              if (this.#closed) return;
               const latest = this.#store.getChat(chatId);
               if (latest !== undefined) await this.#dispatch(latest);
             }
@@ -1783,6 +1805,7 @@ export class ChatServiceImpl implements ChatService {
         await this.#ensureStopControl(control);
         if (this.#closed) return;
       }
+      if (this.#closed) return;
       const refreshed = this.#store.getChat(chatId);
       if (!refreshed || refreshed.status === 'archived' || refreshed.queuePaused) return;
       if (refreshed.dispatchAfter !== undefined && refreshed.dispatchAfter > this.#now()) return;
@@ -1904,20 +1927,20 @@ export class ChatServiceImpl implements ChatService {
     return current;
   }
 
-  async #observe(chat: ChatRow): Promise<void> {
+  async #observe(chat: ChatRow): Promise<'stale' | 'done'> {
     const executionId = chat.currentExecutionId!;
     const inputId = chat.currentInputId;
-    if (inputId === undefined) return;
+    if (inputId === undefined) return 'done';
     if (chat.currentExecutionState === 'unknown') {
       this.#store.markRecoveryAttempted(inputId, true);
     }
     try {
       let cursor = await this.#consumeEvents(chat, executionId, chat.runtimeCursor);
-      if (this.#closed) return;
+      if (this.#closed) return 'done';
       const snapshot = await this.#runtime.observe(executionId);
-      if (this.#closed) return;
+      if (this.#closed) return 'done';
       if (!this.#store.matchesCurrentInputExecution(chat.chatId, inputId, executionId)) {
-        return;
+        return 'stale';
       }
       if (
         (snapshot.state === 'succeeded' ||
@@ -1931,9 +1954,9 @@ export class ChatServiceImpl implements ChatService {
           cursor,
           snapshot.lastEventSequence
         );
-        if (this.#closed) return;
+        if (this.#closed) return 'done';
         if (!this.#store.matchesCurrentInputExecution(chat.chatId, inputId, executionId)) {
-          return;
+          return 'stale';
         }
       }
       if (
@@ -1943,7 +1966,7 @@ export class ChatServiceImpl implements ChatService {
           snapshot.state
         )
       ) {
-        return;
+        return 'stale';
       }
       if (
         (snapshot.state === 'succeeded' ||
@@ -1951,7 +1974,7 @@ export class ChatServiceImpl implements ChatService {
           snapshot.state === 'interrupted') &&
         cursor < snapshot.lastEventSequence
       ) {
-        return;
+        return 'done';
       }
       if (snapshot.state === 'succeeded' || snapshot.state === 'failed' || snapshot.state === 'interrupted') {
         const settled = this.#store.finalizeTerminal({
@@ -1964,7 +1987,7 @@ export class ChatServiceImpl implements ChatService {
             ? {}
             : { nativeSessionRef: snapshot.nativeSessionRef })
         });
-        if (settled.status === 'stale') return;
+        if (settled.status === 'stale') return 'stale';
         await this.#appendRecord(chat.chatId, 'input.finished', {
           inputId,
           state: snapshot.state,
@@ -1983,7 +2006,7 @@ export class ChatServiceImpl implements ChatService {
             }
           );
         }
-        if (this.#closed) return;
+        if (this.#closed) return 'done';
         const current = this.#store.getChat(chat.chatId);
         if (
           current &&
@@ -1996,7 +2019,7 @@ export class ChatServiceImpl implements ChatService {
         }
       } else if (snapshot.state === 'unknown') {
         if (!this.#store.matchesCurrentInputExecution(chat.chatId, inputId, executionId)) {
-          return;
+          return 'stale';
         }
         this.#store.setQueuePaused(chat.chatId, true);
         this.#store.setInputStatus(
@@ -2011,7 +2034,7 @@ export class ChatServiceImpl implements ChatService {
         });
       } else if (snapshot.state === 'waiting') {
         if (!this.#store.matchesCurrentInputExecution(chat.chatId, inputId, executionId)) {
-          return;
+          return 'stale';
         }
         const input = this.#store.getInput(inputId);
         if (input && input.status !== 'waiting') {
@@ -2019,17 +2042,18 @@ export class ChatServiceImpl implements ChatService {
         }
       } else if (snapshot.state === 'running') {
         if (!this.#store.matchesCurrentInputExecution(chat.chatId, inputId, executionId)) {
-          return;
+          return 'stale';
         }
         const input = this.#store.getInput(inputId);
         if (input && input.status !== 'running') {
           this.#store.setInputStatus(chat.chatId, inputId, 'running');
         }
       }
+      return 'done';
     } catch (error) {
-      if (this.#closed) return;
+      if (this.#closed) return 'done';
       if (!this.#store.matchesCurrentInputExecution(chat.chatId, inputId, executionId)) {
-        return;
+        return 'stale';
       }
       this.#store.setInputStatus(
         chat.chatId,
@@ -2042,6 +2066,7 @@ export class ChatServiceImpl implements ChatService {
         executionId,
         reasonCode: errorReason(error, 'runtime_observation_failed')
       });
+      return 'done';
     }
   }
 
