@@ -70,6 +70,7 @@ export interface CreateWorkbenchModulesOptions {
   readonly chatDatabase?: ChatDatabase;
   readonly chatDefaultWorkspaceDirectory?: string;
   readonly chatProjectRoots?: readonly string[];
+  readonly chatAttachmentsDirectory?: string;
   readonly chatPollIntervalMs?: number;
   /** Product-owned mutable memory root; omitted leaves managed memory unavailable. */
   readonly memoryConnectionsRoot?: string;
@@ -264,6 +265,9 @@ export function createWorkbenchModules(
       ...(options.chatProjectRoots === undefined
         ? {}
         : { projectRoots: options.chatProjectRoots }),
+      ...(options.chatAttachmentsDirectory === undefined
+        ? {}
+        : { attachmentsDirectory: options.chatAttachmentsDirectory }),
       ...(options.chatPollIntervalMs === undefined
         ? {}
         : { pollIntervalMs: options.chatPollIntervalMs })

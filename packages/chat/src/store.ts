@@ -7,6 +7,7 @@ import type {
   ChatStatus,
   ChatSummary,
   ChatInputView,
+  ChatAttachmentView,
   ChatProjectRefView
 } from './contracts.js';
 
@@ -30,6 +31,22 @@ export interface ChatRow {
   readonly stopOperationId?: string;
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+export interface ChatAttachmentRow {
+  readonly attachmentId: string;
+  readonly chatId: string;
+  readonly clientUploadId: string;
+  readonly filename: string;
+  readonly contentType: string;
+  readonly sizeBytes: number;
+  readonly sha256: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface ChatInputAttachmentRow extends ChatAttachmentRow {
+  readonly snapshotText: string;
 }
 
 export interface ChatProjectRefRow {
@@ -58,6 +75,7 @@ export interface ChatInputRow {
   readonly reasonCode?: string;
   readonly recoveryAttempted: boolean;
   readonly projectRefs: readonly ChatProjectRefRow[];
+  readonly attachments: readonly ChatInputAttachmentRow[];
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -140,6 +158,7 @@ function inputRow(value: unknown): ChatInputRow {
     reasonCode: optionalString(row.reason_code),
     recoveryAttempted: bool(row.recovery_attempted ?? 0),
     projectRefs: [],
+    attachments: [],
     createdAt: string(row.created_at),
     updatedAt: string(row.updated_at)
   };
@@ -210,6 +229,21 @@ export function toInputView(row: ChatInputRow): ChatInputView {
     status: row.status,
     queueOrder: row.queueOrder,
     revision: row.revision,
+    ...(row.attachments.length === 0
+      ? {}
+      : {
+          attachments: row.attachments.map((attachment): ChatAttachmentView => ({
+            attachmentId: attachment.attachmentId,
+            chatId: attachment.chatId,
+            clientUploadId: attachment.clientUploadId,
+            filename: attachment.filename,
+            contentType: attachment.contentType,
+            sizeBytes: attachment.sizeBytes,
+            sha256: attachment.sha256,
+            createdAt: attachment.createdAt,
+            updatedAt: attachment.updatedAt
+          }))
+        }),
     ...(row.projectRefs.length === 0
       ? {}
       : {
@@ -347,7 +381,86 @@ export class ChatStore {
 
   #withRefs(row: ChatInputRow | undefined): ChatInputRow | undefined {
     if (row === undefined) return undefined;
-    return { ...row, projectRefs: this.projectRefs(row.inputId) };
+    return {
+      ...row,
+      projectRefs: this.projectRefs(row.inputId),
+      attachments: this.inputAttachments(row.inputId)
+    };
+  }
+
+  attachmentRow(value: unknown): ChatAttachmentRow {
+    const row = record(value);
+    return {
+      attachmentId: string(row.attachment_id),
+      chatId: string(row.chat_id),
+      clientUploadId: string(row.client_upload_id),
+      filename: string(row.filename),
+      contentType: string(row.content_type),
+      sizeBytes: number(row.size_bytes),
+      sha256: string(row.sha256),
+      createdAt: string(row.created_at),
+      updatedAt: string(row.updated_at)
+    };
+  }
+
+  getAttachment(attachmentId: string): ChatAttachmentRow | undefined {
+    const row = this.#db
+      .prepare('SELECT * FROM chat_attachments WHERE attachment_id = ?')
+      .get(attachmentId);
+    return row === undefined ? undefined : this.attachmentRow(row);
+  }
+
+  getAttachmentByUpload(
+    chatId: string,
+    clientUploadId: string
+  ): ChatAttachmentRow | undefined {
+    const row = this.#db
+      .prepare(
+        'SELECT * FROM chat_attachments WHERE chat_id = ? AND client_upload_id = ?'
+      )
+      .get(chatId, clientUploadId);
+    return row === undefined ? undefined : this.attachmentRow(row);
+  }
+
+  insertAttachment(row: ChatAttachmentRow): ChatAttachmentRow {
+    this.#db
+      .prepare(
+        `INSERT INTO chat_attachments
+         (attachment_id, chat_id, client_upload_id, filename, content_type,
+          size_bytes, sha256, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        row.attachmentId,
+        row.chatId,
+        row.clientUploadId,
+        row.filename,
+        row.contentType,
+        row.sizeBytes,
+        row.sha256,
+        row.createdAt,
+        row.updatedAt
+      );
+    return this.getAttachment(row.attachmentId)!;
+  }
+
+  inputAttachments(inputId: string): ChatInputAttachmentRow[] {
+    return this.#db
+      .prepare(
+        `SELECT a.*, j.snapshot_text
+         FROM chat_input_attachments j
+         JOIN chat_attachments a ON a.attachment_id = j.attachment_id
+         WHERE j.input_id = ?
+         ORDER BY j.ordinal ASC`
+      )
+      .all(inputId)
+      .map((value) => {
+        const row = record(value);
+        return {
+          ...this.attachmentRow(row),
+          snapshotText: string(row.snapshot_text)
+        } satisfies ChatInputAttachmentRow;
+      });
   }
 
   projectRefs(inputId: string): ChatProjectRefRow[] {
@@ -405,7 +518,8 @@ export class ChatStore {
       requestHash: string;
       now: string;
     },
-    projectRefs: readonly ChatProjectRefRow[] = []
+    projectRefs: readonly ChatProjectRefRow[] = [],
+    attachments: readonly ChatInputAttachmentRow[] = []
   ): ChatInputRow {
     return this.#db.transaction(() => {
       const next = this.#db
@@ -451,6 +565,15 @@ export class ChatStore {
             ref.observedAt
           );
       });
+      attachments.forEach((attachment, ordinal) => {
+        this.#db
+          .prepare(
+            `INSERT INTO chat_input_attachments
+             (input_id, ordinal, attachment_id, snapshot_text)
+             VALUES (?, ?, ?, ?)`
+          )
+          .run(input.inputId, ordinal, attachment.attachmentId, attachment.snapshotText);
+      });
       return this.getInput(input.inputId)!;
     })();
   }
@@ -460,7 +583,8 @@ export class ChatStore {
     inputId: string,
     expectedRevision: number,
     text: string,
-    projectRefs?: readonly ChatProjectRefRow[]
+    projectRefs?: readonly ChatProjectRefRow[],
+    attachments?: readonly ChatInputAttachmentRow[]
   ): ChatInputRow | undefined {
     return this.#db.transaction(() => {
       const now = this.#now();
@@ -471,6 +595,18 @@ export class ChatStore {
         )
         .run(text, now, inputId, chatId, expectedRevision);
       if (result.changes !== 1) return undefined;
+      if (attachments !== undefined) {
+        this.#db.prepare('DELETE FROM chat_input_attachments WHERE input_id = ?').run(inputId);
+        attachments.forEach((attachment, ordinal) => {
+          this.#db
+            .prepare(
+              `INSERT INTO chat_input_attachments
+               (input_id, ordinal, attachment_id, snapshot_text)
+               VALUES (?, ?, ?, ?)`
+            )
+            .run(inputId, ordinal, attachment.attachmentId, attachment.snapshotText);
+        });
+      }
       if (projectRefs !== undefined) {
         this.#db.prepare('DELETE FROM chat_input_project_refs WHERE input_id = ?').run(inputId);
         projectRefs.forEach((ref, ordinal) => {

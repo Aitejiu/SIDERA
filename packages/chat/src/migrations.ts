@@ -104,5 +104,33 @@ export const chatMigrations: readonly ModuleMigration[] = [
         FOREIGN KEY (input_id) REFERENCES chat_inputs(input_id)
       );`
     ]
+  },
+  {
+    id: '0005-chat-attachments',
+    statements: [
+      `CREATE TABLE chat_attachments (
+        attachment_id TEXT PRIMARY KEY,
+        chat_id TEXT NOT NULL,
+        client_upload_id TEXT NOT NULL,
+        filename TEXT NOT NULL,
+        content_type TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (chat_id, client_upload_id)
+      );`,
+      `CREATE INDEX chat_attachments_chat_idx ON chat_attachments(chat_id);`,
+      `CREATE TABLE chat_input_attachments (
+        input_id TEXT NOT NULL,
+        ordinal INTEGER NOT NULL,
+        attachment_id TEXT NOT NULL,
+        snapshot_text TEXT NOT NULL,
+        PRIMARY KEY (input_id, ordinal),
+        UNIQUE (input_id, attachment_id),
+        FOREIGN KEY (input_id) REFERENCES chat_inputs(input_id),
+        FOREIGN KEY (attachment_id) REFERENCES chat_attachments(attachment_id)
+      );`
+    ]
   }
 ];

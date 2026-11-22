@@ -4,6 +4,8 @@ import path from 'node:path';
 
 import type {
   ChatCatalogPort,
+  ChatAttachmentUpload,
+  ChatAttachmentView,
   ChatCreateRequest,
   ChatEditInputRequest,
   ChatInputReceipt,
@@ -24,6 +26,20 @@ import type {
 } from './contracts.js';
 import { ChatModuleError } from './contracts.js';
 import {
+  assertInputBudgets,
+  attachmentContentType,
+  attachmentFilename,
+  attachmentPath,
+  composeInputPrompt,
+  isTextAttachment,
+  normalizeAttachmentIds,
+  publishAttachment,
+  readAttachmentText,
+  receiveAttachment,
+  removeAttachmentFile,
+  removeTempFile
+} from './attachments.js';
+import {
   assertPromptBudget,
   authorizedProjectDirectory,
   canonicalProjectRoot,
@@ -32,7 +48,14 @@ import {
   resolveProjectRefs,
   selectionOf
 } from './projectRefs.js';
-import { ChatStore, type ChatInputRow, type ChatRow, toChatSummary, toInputView } from './store.js';
+import {
+  ChatStore,
+  type ChatInputAttachmentRow,
+  type ChatInputRow,
+  type ChatRow,
+  toChatSummary,
+  toInputView
+} from './store.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const TERMINAL: ReadonlySet<string> = new Set(['succeeded', 'failed', 'interrupted']);
@@ -94,6 +117,7 @@ export interface ChatServiceImplOptions {
   readonly runtime: ChatRuntimePort;
   readonly defaultWorkspaceDirectory: string;
   readonly projectRoots?: readonly string[];
+  readonly attachmentsDirectory?: string;
   readonly pollIntervalMs?: number;
   readonly now?: () => string;
   readonly idFactory?: () => string;
@@ -105,6 +129,8 @@ export class ChatServiceImpl implements ChatService {
   readonly #runtime: ChatRuntimePort;
   readonly #defaultWorkspaceDirectory: string;
   readonly #projectRoots: readonly string[];
+  readonly #attachmentsDirectory: string | undefined;
+  readonly #uploading = new Map<string, number>();
   #defaultWorkspaceRoot: string | undefined;
   readonly #pollIntervalMs: number;
   readonly #now: () => string;
@@ -128,6 +154,7 @@ export class ChatServiceImpl implements ChatService {
     this.#runtime = options.runtime;
     this.#defaultWorkspaceDirectory = options.defaultWorkspaceDirectory;
     this.#defaultWorkspaceRoot = canonicalProjectRoot(options.defaultWorkspaceDirectory);
+    this.#attachmentsDirectory = options.attachmentsDirectory;
     this.#projectRoots = (options.projectRoots ?? []).map((root) => {
       const canonical = canonicalProjectRoot(root);
       if (canonical === undefined) {
@@ -223,10 +250,14 @@ export class ChatServiceImpl implements ChatService {
       throw new ChatModuleError('invalid_request', "'kind' is not supported.", 'invalid_request');
     }
     const selections = normalizeProjectRefs(input.projectRefs);
-    if (input.kind === 'directory_command' && selections.length > 0) {
+    const attachmentIds = normalizeAttachmentIds(input.attachmentIds);
+    if (
+      input.kind === 'directory_command' &&
+      (selections.length > 0 || attachmentIds.length > 0)
+    ) {
       throw new ChatModuleError(
         'invalid_request',
-        'Directory commands cannot reference project files.',
+        'Directory commands cannot carry attachments or project files.',
         'project_ref_invalid'
       );
     }
@@ -234,15 +265,21 @@ export class ChatServiceImpl implements ChatService {
       throw new ChatModuleError('invalid_request', "'text' must be a string.", 'invalid_request');
     }
     const hasRefs = selections.length > 0;
-    const text = hasRefs ? input.text : assertText(input.text, 'text');
+    const hasAttachments = attachmentIds.length > 0;
+    const text = hasRefs || hasAttachments ? input.text : assertText(input.text, 'text');
     // Pure text keeps the pre-A1 idempotency identity. A request that explicitly
     // carries projectRefs includes the ordered selection (even an explicit [])
     // in its identity, so it is never silently collapsed into the legacy
     // pure-text request. A replay still never re-reads or reinterprets files.
     const requestHash =
-      input.projectRefs === undefined
+      input.projectRefs === undefined && input.attachmentIds === undefined
         ? hash({ kind: input.kind, text })
-        : hash({ kind: input.kind, text, projectRefs: selections });
+        : hash({
+            kind: input.kind,
+            text,
+            ...(input.projectRefs === undefined ? {} : { projectRefs: selections }),
+            ...(input.attachmentIds === undefined ? {} : { attachmentIds })
+          });
     const existing = this.#store.getInput(input.inputId);
     if (existing) {
       if (existing.chatId !== chatId || existing.requestHash !== requestHash) {
@@ -292,6 +329,28 @@ export class ChatServiceImpl implements ChatService {
         throw error;
       }
     }
+    let attachments: ChatInputAttachmentRow[] = [];
+    if (hasAttachments) {
+      const root = this.#attachmentRoot();
+      const projectBytes = refs.reduce((total, ref) => total + ref.snapshotBytes, 0);
+      let remaining = Math.max(0, 256 * 1024 - projectBytes);
+      for (const attachmentId of attachmentIds) {
+        const attachment = this.#store.getAttachment(attachmentId);
+        if (attachment === undefined || attachment.chatId !== chatId) {
+          throw new ChatModuleError(
+            'invalid_request',
+            'An attachment is not available in this chat.',
+            'attachment_unavailable'
+          );
+        }
+        const row = await readAttachmentText(root, attachment, remaining);
+        remaining -= Buffer.byteLength(row.snapshotText, 'utf8');
+        attachments.push(row);
+      }
+      assertInputBudgets(text, refs, attachments);
+    } else if (hasRefs) {
+      assertPromptBudget(text, refs);
+    }
     let row: ChatInputRow;
     try {
       this.#assertOpen();
@@ -325,7 +384,8 @@ export class ChatServiceImpl implements ChatService {
           requestHash,
           now: this.#now()
         },
-        refs
+        refs,
+        attachments
       );
     } finally {
       this.#preparingInputs.delete(input.inputId);
@@ -337,7 +397,10 @@ export class ChatServiceImpl implements ChatService {
       inputId: row.inputId,
       kind: row.kind,
       text: row.text,
-      queueOrder: row.queueOrder
+      queueOrder: row.queueOrder,
+      ...(row.attachments.length === 0
+        ? {}
+        : { attachmentIds: row.attachments.map((attachment) => attachment.attachmentId) })
     });
     if (input.kind === 'directory_command') {
       if (this.#closed) {
@@ -426,6 +489,128 @@ export class ChatServiceImpl implements ChatService {
       : { authorized: true };
   }
 
+  #attachmentRoot(): string {
+    if (this.#attachmentsDirectory === undefined) {
+      throw new ChatModuleError(
+        'feature_unavailable',
+        'Attachment storage is not configured.',
+        'attachment_storage_unavailable'
+      );
+    }
+    return this.#attachmentsDirectory;
+  }
+
+  #attachmentView(row: {
+    readonly attachmentId: string;
+    readonly chatId: string;
+    readonly clientUploadId: string;
+    readonly filename: string;
+    readonly contentType: string;
+    readonly sizeBytes: number;
+    readonly sha256: string;
+    readonly createdAt: string;
+    readonly updatedAt: string;
+  }): ChatAttachmentView {
+    return {
+      attachmentId: row.attachmentId,
+      chatId: row.chatId,
+      clientUploadId: row.clientUploadId,
+      filename: row.filename,
+      contentType: row.contentType,
+      sizeBytes: row.sizeBytes,
+      sha256: row.sha256,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt
+    };
+  }
+
+  async stageAttachment(chatId: string, upload: ChatAttachmentUpload): Promise<ChatAttachmentView> {
+    this.#assertOpen();
+    assertUuid(chatId, 'chatId');
+    assertUuid(upload.clientUploadId, 'clientUploadId');
+    const chat = this.#chat(chatId);
+    if (chat.status === 'archived') {
+      throw new ChatModuleError('chat_archived', 'Archived chats cannot upload attachments.', 'chat_archived');
+    }
+    const filename = attachmentFilename(upload.filename);
+    const contentType = attachmentContentType(upload.contentType);
+    const root = this.#attachmentRoot();
+    const key = `${chatId}:${upload.clientUploadId}`;
+    this.#uploading.set(key, (this.#uploading.get(key) ?? 0) + 1);
+    let tempPath: string | undefined;
+    try {
+      const received = await receiveAttachment(root, upload.body);
+      tempPath = received.tempPath;
+      this.#assertOpen();
+      if (this.#chat(chatId).status === 'archived') {
+        throw new ChatModuleError('chat_archived', 'Archived chats cannot upload attachments.', 'chat_archived');
+      }
+      const existing = this.#store.getAttachmentByUpload(chatId, upload.clientUploadId);
+      if (existing !== undefined) {
+        if (existing.sizeBytes === received.sizeBytes && existing.sha256 === received.sha256) {
+          await removeTempFile(received.tempPath);
+          tempPath = undefined;
+          return this.#attachmentView(existing);
+        }
+        throw new ChatModuleError(
+          'input_conflict',
+          'The upload id was already used for different bytes.',
+          'attachment_conflict'
+        );
+      }
+      const attachmentId = this.#idFactory();
+      const now = this.#now();
+      await publishAttachment(root, chatId, attachmentId, received.tempPath);
+      tempPath = undefined;
+      try {
+        const row = this.#store.insertAttachment({
+          attachmentId,
+          chatId,
+          clientUploadId: upload.clientUploadId,
+          filename,
+          contentType,
+          sizeBytes: received.sizeBytes,
+          sha256: received.sha256,
+          createdAt: now,
+          updatedAt: now
+        });
+        return this.#attachmentView(row);
+      } catch (error) {
+        const raced = this.#store.getAttachmentByUpload(chatId, upload.clientUploadId);
+        await removeAttachmentFile(root, chatId, attachmentId);
+        if (raced !== undefined) {
+          if (raced.sizeBytes === received.sizeBytes && raced.sha256 === received.sha256) {
+            return this.#attachmentView(raced);
+          }
+          throw new ChatModuleError(
+            'input_conflict',
+            'The upload id was already used for different bytes.',
+            'attachment_conflict'
+          );
+        }
+        throw error;
+      }
+    } finally {
+      if (tempPath !== undefined) await removeTempFile(tempPath);
+      const remaining = (this.#uploading.get(key) ?? 1) - 1;
+      if (remaining <= 0) this.#uploading.delete(key);
+      else this.#uploading.set(key, remaining);
+    }
+  }
+
+  async readAttachment(chatId: string, clientUploadId: string): Promise<ChatAttachmentView> {
+    this.#assertOpen();
+    assertUuid(chatId, 'chatId');
+    assertUuid(clientUploadId, 'clientUploadId');
+    this.#chat(chatId);
+    const row = this.#store.getAttachmentByUpload(chatId, clientUploadId);
+    if (row !== undefined) return this.#attachmentView(row);
+    if ((this.#uploading.get(`${chatId}:${clientUploadId}`) ?? 0) > 0) {
+      throw new ChatModuleError('input_conflict', 'The attachment is still uploading.', 'attachment_in_flight');
+    }
+    throw new ChatModuleError('input_not_found', 'The attachment was not found.', 'attachment_not_found');
+  }
+
   async editPending(
     chatId: string,
     inputId: string,
@@ -465,15 +650,57 @@ export class ChatServiceImpl implements ChatService {
     } else if (selections !== undefined) {
       refs = [];
     }
+    const attachmentSelections =
+      request.attachmentIds === undefined
+        ? undefined
+        : normalizeAttachmentIds(request.attachmentIds);
+    let attachments: ChatInputAttachmentRow[] | undefined;
+    if (attachmentSelections !== undefined) {
+      attachments = [];
+      if (attachmentSelections.length > 0) {
+        const root = this.#attachmentRoot();
+        const effectiveRefsForRead = refs ?? existing.projectRefs;
+        let remaining = Math.max(
+          0,
+          256 * 1024 -
+            effectiveRefsForRead.reduce((total, ref) => total + ref.snapshotBytes, 0)
+        );
+        for (const attachmentId of attachmentSelections) {
+          const attachment = this.#store.getAttachment(attachmentId);
+          if (attachment === undefined || attachment.chatId !== chatId) {
+            throw new ChatModuleError(
+              'invalid_request',
+              'An attachment is not available in this chat.',
+              'attachment_unavailable'
+            );
+          }
+          const row = await readAttachmentText(root, attachment, remaining);
+          remaining -= Buffer.byteLength(row.snapshotText, 'utf8');
+          attachments.push(row);
+        }
+      }
+    }
     const effectiveRefs = refs ?? existing.projectRefs;
+    const effectiveAttachments = attachments ?? existing.attachments;
     const text =
-      effectiveRefs.length > 0 ? request.text : assertText(request.text, 'text');
-    assertPromptBudget(text, effectiveRefs);
+      effectiveRefs.length > 0 || effectiveAttachments.length > 0
+        ? request.text
+        : assertText(request.text, 'text');
+    if (effectiveRefs.length > 0 || effectiveAttachments.length > 0) {
+      assertInputBudgets(text, effectiveRefs, effectiveAttachments);
+    }
     this.#assertOpen();
     if (this.#store.getChat(chatId)?.status === 'archived') {
       throw new ChatModuleError('chat_archived', 'Archived chats are read-only.', 'chat_archived');
     }
-    const row = this.#store.editInput(chatId, inputId, request.expectedRevision, text, refs);
+    const row = this.#store.editInput(
+      chatId,
+      inputId,
+      request.expectedRevision,
+      text,
+      refs,
+      attachments
+    );
     if (!row) throw new ChatModuleError('input_not_editable', 'Only a pending input can be edited.', 'input_not_editable');
     await this.#appendRecord(chatId, 'input.edited', {
       inputId,
@@ -534,7 +761,7 @@ export class ChatServiceImpl implements ChatService {
     if (this.#store.getInput(request.inputId)) {
       throw new ChatModuleError('input_conflict', 'The retry input id was already used.', 'input_conflict');
     }
-    assertPromptBudget(original.text, original.projectRefs);
+    assertInputBudgets(original.text, original.projectRefs, original.attachments);
     const row = this.#store.insertInput(
       {
         inputId: request.inputId,
@@ -548,11 +775,19 @@ export class ChatServiceImpl implements ChatService {
           retryOf: original.inputId,
           ...(original.projectRefs.length === 0
             ? {}
-            : { projectRefs: original.projectRefs.map(selectionOf) })
+            : { projectRefs: original.projectRefs.map(selectionOf) }),
+          ...(original.attachments.length === 0
+            ? {}
+            : {
+                attachmentIds: original.attachments.map(
+                  (attachment) => attachment.attachmentId
+                )
+              })
         }),
         now: this.#now()
       },
-      original.projectRefs
+      original.projectRefs,
+      original.attachments
     );
     await this.#appendRecord(chatId, 'input.retry', {
       inputId: row.inputId,
@@ -1192,7 +1427,9 @@ export class ChatServiceImpl implements ChatService {
         operationId,
         runtimeId: assignment.runtimeId!,
         workspaceDirectory,
-        input: { text: composePrompt(input.text, input.projectRefs) },
+        input: {
+          text: composeInputPrompt(input.text, input.projectRefs, input.attachments)
+        },
         settings: assignment.settings,
         ...(chat.nativeSessionRef === undefined
           ? {}

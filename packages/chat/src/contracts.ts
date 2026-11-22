@@ -84,12 +84,32 @@ export interface ChatProjectRefView {
   readonly sha256: string;
 }
 
+export interface ChatAttachmentView {
+  readonly attachmentId: Uuid;
+  readonly chatId: Uuid;
+  readonly clientUploadId: Uuid;
+  readonly filename: string;
+  readonly contentType: string;
+  readonly sizeBytes: number;
+  readonly sha256: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface ChatAttachmentUpload {
+  readonly clientUploadId: Uuid;
+  readonly filename: string;
+  readonly contentType: string;
+  readonly body: AsyncIterable<Uint8Array>;
+}
+
 export interface ChatInputRequest {
   /** Caller-stable idempotency id; a retry with the same id returns the original receipt. */
   readonly inputId: Uuid;
   readonly kind: ChatInputKind;
   readonly text: string;
   readonly projectRefs?: readonly ChatProjectRefRequest[];
+  readonly attachmentIds?: readonly Uuid[];
 }
 
 export interface ChatInputView {
@@ -105,6 +125,7 @@ export interface ChatInputView {
   readonly attemptOfInputId?: Uuid;
   readonly reasonCode?: string;
   readonly projectRefs?: readonly ChatProjectRefView[];
+  readonly attachments?: readonly ChatAttachmentView[];
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -127,6 +148,8 @@ export interface ChatEditInputRequest {
   readonly text: string;
   /** Omit to preserve existing refs; [] explicitly removes them. */
   readonly projectRefs?: readonly ChatProjectRefRequest[];
+  /** Omit to preserve existing attachments; [] explicitly removes them. */
+  readonly attachmentIds?: readonly Uuid[];
 }
 
 export interface ChatProjectContext {
@@ -188,6 +211,8 @@ export interface ChatService {
   inputs(chatId: Uuid, options?: ChatInputListOptions): Promise<readonly ChatInputView[]>;
   readInput(chatId: Uuid, inputId: Uuid): Promise<ChatInputView>;
   projectContext(chatId: Uuid): Promise<ChatProjectContext>;
+  stageAttachment(chatId: Uuid, upload: ChatAttachmentUpload): Promise<ChatAttachmentView>;
+  readAttachment(chatId: Uuid, clientUploadId: Uuid): Promise<ChatAttachmentView>;
   editPending(chatId: Uuid, inputId: Uuid, request: ChatEditInputRequest): Promise<ChatInputView>;
   withdraw(chatId: Uuid, inputId: Uuid, request: ChatWithdrawInputRequest): Promise<ChatInputView>;
   retry(chatId: Uuid, inputId: Uuid, request: ChatRetryInputRequest): Promise<ChatInputReceipt>;
@@ -266,6 +291,7 @@ export interface ChatModuleOptions {
   readonly runtime?: ChatRuntimePort;
   readonly defaultWorkspaceDirectory?: string;
   readonly projectRoots?: readonly string[];
+  readonly attachmentsDirectory?: string;
   readonly pollIntervalMs?: number;
   readonly now?: () => string;
   readonly idFactory?: () => string;

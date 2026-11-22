@@ -28,7 +28,7 @@
 
 ## 配置/角色/凭据 HTTP
 
-聊天输入可带有序 `projectRefs: [{relativePath,lineStart?,lineEnd?}]`（1 起始、包含两端），服务在受理时读取并通过 `GET /api/chats/:chatId/project-context` 暴露该聊天是否有读授权。POST/PATCH 的 `text` 必须是 JSON 字符串；显式 `''` 只与非空引用一起合法，缺失/null/number/object 在服务前拒绝。引用只在授权根与聊天目录的交集内解析，使用同 fd 的常规文件检查、O_NONBLOCK/O_NOFOLLOW_ANY 与字节预算；不接受绝对路径、目录、设备、管道、二进制或越界行号。
+聊天输入可带有序 `projectRefs: [{relativePath,lineStart?,lineEnd?}]` 与 `attachmentIds`（1 起始、包含两端；附件按选择顺序），服务在受理时读取并通过 `GET /api/chats/:chatId/project-context` 暴露该聊天是否有读授权。附件走精确的 `POST /api/chats/:chatId/attachments` octet-stream 路由，使用独立 100 MiB parser 和流计数；其他写路由仍只接受 JSON。POST/PATCH 的 `text` 必须是 JSON 字符串；显式 `''` 只与非空引用一起合法，缺失/null/number/object 在服务前拒绝。引用只在授权根与聊天目录的交集内解析，使用同 fd 的常规文件检查、O_NONBLOCK/O_NOFOLLOW_ANY 与字节预算；不接受绝对路径、目录、设备、管道、二进制或越界行号。
 
 同源 `/api` 路由只映射 catalog 公开入口：
 

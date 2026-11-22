@@ -31,7 +31,11 @@ import { catalogErrorStatus, registerCatalogRoutes, sendCatalogError } from './r
 import { registerRuntimeRoutes, runtimeErrorStatus } from './routes/runtimes.js';
 import { UnavailableLoginHost, type LoginHostLauncher } from './login-host.js';
 import { registerExecutionRoutes } from './routes/executions.js';
-import { registerChatRoutes, sendChatError } from './routes/chats.js';
+import {
+  registerChatAttachmentUploadParser,
+  registerChatRoutes,
+  sendChatError
+} from './routes/chats.js';
 import { registerMemoryConnectionRoutes } from './routes/memory-connections.js';
 import { MemoryConnectionError } from './memory/errors.js';
 import { acquireServiceLock, type ServiceLock } from './storage/lock.js';
@@ -63,6 +67,7 @@ export interface CreateWorkbenchAppOptions {
   readonly chatPollIntervalMs?: number;
   /** Host-approved roots for chat project text references. */
   readonly projectRoots?: readonly string[];
+  readonly chatAttachmentsDirectory?: string;
 }
 
 export interface HealthModuleState {
@@ -142,8 +147,16 @@ function registerLocalWriteGuard(app: FastifyInstance): void {
       }
     }
     if (request.method.toUpperCase() !== 'DELETE') {
-      const contentType = String(request.headers['content-type'] ?? '').toLowerCase();
-      if (!contentType.includes('application/json')) {
+      const contentType = String(request.headers['content-type'] ?? '')
+        .toLowerCase()
+        .split(';', 1)[0]!
+        .trim();
+      const pathname = new URL(request.url, 'http://127.0.0.1').pathname;
+      const attachmentUpload =
+        request.method.toUpperCase() === 'POST' &&
+        contentType === 'application/octet-stream' &&
+        /^\/api\/chats\/[0-9a-f-]{36}\/attachments$/i.test(pathname);
+      if (!attachmentUpload && !contentType.includes('application/json')) {
         return reply.code(415).send({
           error: 'json_required',
           message: 'Writes must use application/json.'
@@ -268,6 +281,9 @@ export async function createWorkbenchApp(
       recursive: true,
       mode: 0o700
     });
+    const chatAttachmentsDirectory =
+      options.chatAttachmentsDirectory ?? path.join(options.dataDir, 'chat-attachments');
+    mkdirSync(chatAttachmentsDirectory, { recursive: true, mode: 0o700 });
     modules =
       options.modules ??
       createWorkbenchModules({
@@ -316,6 +332,7 @@ export async function createWorkbenchApp(
         catalogResourceRoot: path.join(options.dataDir, 'catalog-resources'),
         chatDatabase: openedDatabase.db as unknown as ChatDatabase,
         chatDefaultWorkspaceDirectory: path.join(options.dataDir, 'chat-workspace'),
+        chatAttachmentsDirectory,
         ...(options.projectRoots === undefined
           ? {}
           : { chatProjectRoots: options.projectRoots }),
@@ -328,6 +345,7 @@ export async function createWorkbenchApp(
 
     app = Fastify({ logger: options.logger ?? false });
     registerLocalWriteGuard(app);
+    registerChatAttachmentUploadParser(app);
     registerCatalogRoutes(app, openedModules.catalog);
     registerRuntimeRoutes(
       app,

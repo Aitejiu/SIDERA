@@ -6,7 +6,9 @@ import {
   type ChatModule,
   type ChatProjectRefRequest,
   type ChatRecord,
-  type ChatSettingsUpdate
+  type ChatSettingsUpdate,
+  MAX_ATTACHMENT_BYTES,
+  contentTypeForFilename
 } from '@workbench/chat';
 import type { ModelSelection, ThinkingSelection } from '@workbench/runtime';
 
@@ -22,6 +24,10 @@ function string(value: unknown, field: string): string {
   }
   return value;
 }
+function headerString(value: string | string[] | undefined): string {
+  return Array.isArray(value) ? value[0] ?? '' : value ?? '';
+}
+
 function textValue(value: unknown): string {
   if (typeof value !== 'string') {
     throw new ChatModuleError('invalid_request', "'text' must be a string.");
@@ -76,6 +82,7 @@ function thinking(value: unknown): ThinkingSelection | null | undefined {
 }
 
 export function chatErrorStatus(error: ChatModuleError): number {
+  if (error.reasonCode === 'attachment_too_large') return 413;
   switch (error.code) {
     case 'chat_not_found':
     case 'input_not_found':
@@ -108,6 +115,14 @@ export function sendChatError(reply: FastifyReply, error: ChatModuleError): Fast
 
 function sendEvent(raw: NodeJS.WritableStream, record: ChatRecord): void {
   raw.write(`id: ${record.sequence}\ndata: ${JSON.stringify(record)}\n\n`);
+}
+
+export function registerChatAttachmentUploadParser(app: FastifyInstance): void {
+  app.addContentTypeParser(
+    'application/octet-stream',
+    { bodyLimit: MAX_ATTACHMENT_BYTES + 1 },
+    (_request, payload, done) => done(null, payload)
+  );
 }
 
 export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void {
@@ -165,7 +180,7 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
 
   app.post('/api/chats/:chatId/inputs', async (request, reply) => {
     const body = bodyObject(request.body);
-    assertKeys(body, ['inputId', 'kind', 'text', 'projectRefs']);
+    assertKeys(body, ['inputId', 'kind', 'text', 'projectRefs', 'attachmentIds']);
     const kind = string(body.kind, 'kind') as ChatInputKind;
     const receipt = await service.submit(
       string((request.params as { chatId?: string }).chatId, 'chatId'),
@@ -173,11 +188,63 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
         inputId: string(body.inputId, 'inputId'),
         kind,
         text: textValue(body.text),
-        ...(body.projectRefs === undefined ? {} : { projectRefs: body.projectRefs as readonly ChatProjectRefRequest[] })
+        ...(body.projectRefs === undefined ? {} : { projectRefs: body.projectRefs as readonly ChatProjectRefRequest[] }),
+        ...(body.attachmentIds === undefined
+          ? {}
+          : { attachmentIds: body.attachmentIds as readonly string[] })
       }
     );
     reply.code(202);
     return { data: receipt };
+  });
+
+  app.post('/api/chats/:chatId/attachments', async (request, reply) => {
+    const chatId = string((request.params as { chatId?: string }).chatId, 'chatId');
+    const contentType = headerString(request.headers['content-type']);
+    if (!contentType.toLowerCase().startsWith('application/octet-stream')) {
+      return reply.code(415).send({
+        error: 'octet_stream_required',
+        message: 'Attachment uploads must use application/octet-stream.'
+      });
+    }
+    const clientUploadId = headerString(request.headers['x-client-upload-id']);
+    const rawFilename = headerString(request.headers['x-filename']);
+    let filename: string;
+    try {
+      filename = decodeURIComponent(rawFilename);
+    } catch {
+      throw new ChatModuleError(
+        'invalid_request',
+        "'X-Filename' must be percent-encoded UTF-8.",
+        'attachment_filename_invalid'
+      );
+    }
+    const body = request.body as AsyncIterable<Uint8Array> | undefined;
+    if (body === undefined || typeof body[Symbol.asyncIterator] !== 'function') {
+      throw new ChatModuleError(
+        'invalid_request',
+        'Attachment body must be an octet stream.',
+        'attachment_invalid'
+      );
+    }
+    const attachment = await service.stageAttachment(chatId, {
+      clientUploadId,
+      filename,
+      contentType: contentTypeForFilename(filename),
+      body
+    });
+    reply.code(201);
+    return { data: attachment };
+  });
+
+  app.get('/api/chats/:chatId/attachments', async (request) => {
+    const query = request.query as Record<string, unknown>;
+    return {
+      data: await service.readAttachment(
+        string((request.params as { chatId?: string }).chatId, 'chatId'),
+        string(query.clientUploadId, 'clientUploadId')
+      )
+    };
   });
 
   app.get('/api/chats/:chatId/inputs', async (request) => {
@@ -210,7 +277,7 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
 
   app.patch('/api/chats/:chatId/inputs/:inputId', async (request) => {
     const body = bodyObject(request.body);
-    assertKeys(body, ['expectedRevision', 'text', 'projectRefs']);
+    assertKeys(body, ['expectedRevision', 'text', 'projectRefs', 'attachmentIds']);
     return {
       data: await service.editPending(
         string((request.params as { chatId?: string }).chatId, 'chatId'),
@@ -218,7 +285,10 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
         {
           expectedRevision: revision(body.expectedRevision),
           text: textValue(body.text),
-          ...(body.projectRefs === undefined ? {} : { projectRefs: body.projectRefs as readonly ChatProjectRefRequest[] })
+          ...(body.projectRefs === undefined ? {} : { projectRefs: body.projectRefs as readonly ChatProjectRefRequest[] }),
+          ...(body.attachmentIds === undefined
+            ? {}
+            : { attachmentIds: body.attachmentIds as readonly string[] })
         }
       )
     };
