@@ -865,7 +865,7 @@ export function ChatWorkspace({
     return () => {
       alive = false;
     };
-  }, [chat.chatId]);
+  }, [chat.chatId, chat.directory]);
 
   useEffect(() => {
     return subscribeChatDraft((changedChatId) => {
@@ -1554,8 +1554,6 @@ export function ChatWorkspace({
   const checkPending = async () => {
     const pending = getPendingSubmission(chat.chatId);
     if (!pending || checkingPending) return;
-    const pendingDirectory =
-      parseDirectoryCommandInput(pending.snapshot).kind === 'valid';
     if (pending.phase === 'submitting') {
       setSendError('原提交仍在处理中；请等待结果，不会以新 ID 重发。');
       return;
@@ -1574,9 +1572,10 @@ export function ChatWorkspace({
         setSendError('核对结果不属于原提交身份或状态不完整；已保留原 inputId，未自动重发。');
         return;
       }
+      const inputIsDirectory = input.kind === 'directory_command';
       if (status === 'unknown') {
         setSendError(
-          pendingDirectory
+          inputIsDirectory
             ? '原目录命令已找到但切换结果仍未确认；已保留原 inputId，未自动重发。'
             : '原提交已找到但结果仍未确认；已保留原 inputId，未自动重发。'
         );
@@ -1595,7 +1594,7 @@ export function ChatWorkspace({
         return;
       }
       setSendError(
-        pendingDirectory
+        inputIsDirectory
           ? `原目录命令已核对：${directoryStatusLabel(input)}。`
           : `原提交已核对：${statusLabel(input)}。`
       );

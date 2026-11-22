@@ -36,9 +36,103 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+function directoryRecord(sequence: number, toDirectory: string): ChatRecord {
+  return {
+    chatId: 'chat-1',
+    sequence,
+    kind: 'directory.reconciled',
+    data: { toDirectory },
+    createdAt: '2026-11-18T00:00:00.000Z'
+  };
+}
+
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+describe('authoritative chat readback', () => {
+  it('refreshes chat after a directory.reconciled record arrives', async () => {
+    const nextChat: ChatSummary = {
+      ...chat,
+      directory: '/authorized/next',
+      updatedAt: '2026-11-18T00:00:02.000Z'
+    };
+    let chatCalls = 0;
+    vi.spyOn(chatApi, 'getChat').mockImplementation(async () => {
+      chatCalls += 1;
+      return chatCalls === 1 ? chat : nextChat;
+    });
+    vi.spyOn(chatApi, 'listInputs').mockResolvedValue([]);
+    vi.spyOn(chatApi, 'getRecords').mockResolvedValue({
+      records: [],
+      nextSequence: 0,
+      hasMore: false
+    });
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            `id: 1\ndata: ${JSON.stringify(directoryRecord(1, '/authorized/next'))}\n\n`
+          )
+        );
+      }
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(stream, { status: 200 })));
+
+    const hook = renderHook(() => useChatData('chat-1', chat, vi.fn()));
+    await waitFor(() => expect(chatCalls).toBeGreaterThanOrEqual(2));
+    await waitFor(() =>
+      expect(hook.result.current.chat.directory).toBe('/authorized/next')
+    );
+    hook.unmount();
+  });
+
+  it('does not let an earlier refresh overwrite a later directory readback', async () => {
+    const earlier = deferred<ChatSummary>();
+    const later = deferred<ChatSummary>();
+    let chatCalls = 0;
+    vi.spyOn(chatApi, 'getChat').mockImplementation(async () => {
+      chatCalls += 1;
+      if (chatCalls === 1) return chat;
+      if (chatCalls === 2) return earlier.promise;
+      return later.promise;
+    });
+    vi.spyOn(chatApi, 'listInputs').mockResolvedValue([]);
+    vi.spyOn(chatApi, 'getRecords').mockResolvedValue({
+      records: [],
+      nextSequence: 0,
+      hasMore: false
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(new ReadableStream<Uint8Array>({ start() {} }), { status: 200 }))
+    );
+
+    const onChatChanged = vi.fn();
+    const hook = renderHook(() => useChatData('chat-1', chat, onChatChanged));
+    await waitFor(() => expect(chatCalls).toBe(1));
+
+    const earlierRefresh = hook.result.current.refresh();
+    const laterRefresh = hook.result.current.refresh();
+    later.resolve({
+      ...chat,
+      directory: '/authorized/newer',
+      updatedAt: '2026-11-18T00:00:02.000Z'
+    });
+    await waitFor(() =>
+      expect(hook.result.current.chat.directory).toBe('/authorized/newer')
+    );
+    earlier.resolve({
+      ...chat,
+      directory: '/authorized/older',
+      updatedAt: '2026-11-18T00:00:00.000Z'
+    });
+    await Promise.all([earlierRefresh, laterRefresh]);
+    expect(hook.result.current.chat.directory).toBe('/authorized/newer');
+    hook.unmount();
+  });
 });
 
 describe('SSE gap fill lifecycle', () => {

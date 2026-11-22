@@ -201,10 +201,13 @@ export function buildChatTimeline(
     .sort((left, right) => left.queueOrder - right.queueOrder)
     .map((input) => ({ input, assistant: buildAssistant(input, records) }));
 
-  const paused = [...records]
+  const pauseState = [...records]
     .reverse()
-    .find((record) => record.kind === 'queue.paused');
-  const pausedReason = paused ? text(recordData(paused).reasonCode) || 'paused' : null;
+    .find((record) => record.kind === 'queue.paused' || record.kind === 'queue.resumed');
+  const pausedReason =
+    pauseState?.kind === 'queue.paused'
+      ? text(recordData(pauseState).reasonCode) || 'paused'
+      : null;
   const hasUnknown = inputs.some((input) => input.status === 'unknown');
 
   return { turns, pausedReason, hasUnknown };

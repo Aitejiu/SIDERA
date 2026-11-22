@@ -35,17 +35,35 @@ export function useChatData(
   const [generation, setGeneration] = useState(0);
   const cursorRef = useRef(0);
   const chatRevisionRef = useRef(initialChat.revision);
+  const chatUpdatedAtRef = useRef(initialChat.updatedAt);
+  const chatReadSeqRef = useRef(0);
+  const lastAppliedChatReadRef = useRef(0);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const applyChat = useCallback(
-    (next: ChatSummary) => {
+    (next: ChatSummary, readToken?: number) => {
+      if (next.chatId !== chatId) return;
+      if (readToken !== undefined && readToken <= lastAppliedChatReadRef.current) return;
       if (next.revision < chatRevisionRef.current) return;
+      if (
+        next.revision === chatRevisionRef.current &&
+        next.updatedAt < chatUpdatedAtRef.current
+      ) {
+        return;
+      }
       chatRevisionRef.current = next.revision;
+      chatUpdatedAtRef.current = next.updatedAt;
+      if (readToken !== undefined) lastAppliedChatReadRef.current = readToken;
       setChat(next);
       onChatChanged(next);
     },
-    [onChatChanged]
+    [chatId, onChatChanged]
   );
+
+  const beginChatRead = useCallback(() => {
+    chatReadSeqRef.current += 1;
+    return chatReadSeqRef.current;
+  }, []);
 
   const refreshInputs = useCallback(async () => {
     const next = await listAllInputs(chatId);
@@ -53,18 +71,20 @@ export function useChatData(
   }, [chatId]);
 
   const refreshChat = useCallback(async () => {
+    const readToken = beginChatRead();
     const next = await chatApi.getChat(chatId);
-    applyChat(next);
-  }, [chatId, applyChat]);
+    applyChat(next, readToken);
+  }, [chatId, applyChat, beginChatRead]);
 
   const refresh = useCallback(async () => {
+    const readToken = beginChatRead();
     try {
       const [nextChat, nextInputs, nextRecords] = await Promise.all([
         chatApi.getChat(chatId),
         listAllInputs(chatId),
         listAllRecords(chatId)
       ]);
-      applyChat(nextChat);
+      applyChat(nextChat, readToken);
       setInputs((current) => mergeInputs(current, nextInputs));
       setRecords((current) => mergeRecords(current, nextRecords));
       cursorRef.current = Math.max(cursorRef.current, nextRecords.at(-1)?.sequence ?? 0);
@@ -72,12 +92,14 @@ export function useChatData(
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : String(loadError));
     }
-  }, [chatId, applyChat]);
+  }, [chatId, applyChat, beginChatRead]);
 
   const scheduleRefresh = useCallback(
     (record: ChatRecord) => {
       if (
         record.kind === 'chat.renamed' ||
+        record.kind === 'directory.changed' ||
+        record.kind === 'directory.reconciled' ||
         record.kind === 'queue.paused' ||
         record.kind === 'queue.resumed' ||
         record.kind === 'stop.result' ||
@@ -97,8 +119,10 @@ export function useChatData(
   );
 
   useEffect(() => {
+    lastAppliedChatReadRef.current = chatReadSeqRef.current;
     setChat(initialChat);
     chatRevisionRef.current = initialChat.revision;
+    chatUpdatedAtRef.current = initialChat.updatedAt;
     setInputs([]);
     setRecords([]);
     setLoading(true);
@@ -110,7 +134,14 @@ export function useChatData(
   useEffect(() => {
     if (initialChat.chatId !== chatId) return;
     if (initialChat.revision < chatRevisionRef.current) return;
+    if (
+      initialChat.revision === chatRevisionRef.current &&
+      initialChat.updatedAt < chatUpdatedAtRef.current
+    ) {
+      return;
+    }
     chatRevisionRef.current = initialChat.revision;
+    chatUpdatedAtRef.current = initialChat.updatedAt;
     setChat(initialChat);
   }, [chatId, initialChat]);
 
@@ -175,6 +206,7 @@ export function useChatData(
     };
 
     const connect = async () => {
+      const readToken = beginChatRead();
       try {
         const loaded = await Promise.all([
           chatApi.getChat(chatId),
@@ -183,7 +215,7 @@ export function useChatData(
         ]);
         if (closed) return;
         const [nextChat, nextInputs, nextRecords] = loaded;
-        applyChat(nextChat);
+        applyChat(nextChat, readToken);
         setInputs((current) => mergeInputs(current, nextInputs));
         setRecords((current) => mergeRecords(current, nextRecords));
         cursorRef.current = Math.max(cursorRef.current, nextRecords.at(-1)?.sequence ?? 0);
@@ -246,7 +278,7 @@ export function useChatData(
         refreshTimerRef.current = null;
       }
     };
-  }, [chatId, applyChat, scheduleRefresh, generation]);
+  }, [chatId, applyChat, beginChatRead, scheduleRefresh, generation]);
 
   const retry = useCallback(() => {
     setError(null);

@@ -111,6 +111,14 @@ describe('chat composer', () => {
     expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
   });
 
+  it('blocks a /cd command split across a line break instead of sending it as a message', () => {
+    const { onSend } = renderComposer({ value: '/cd\n../next' });
+    expect(screen.getByText(/目录命令必须写在一行内/)).toBeVisible();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter', code: 'Enter' });
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
   it('does not silently discard refs or attachments from a /cd command', () => {
     renderComposer({
       value: '/cd ../next',
@@ -128,6 +136,9 @@ describe('chat composer', () => {
     expect(first.onSend).toHaveBeenCalledWith('/cdx later', []);
     cleanup();
     const second = renderComposer({ value: 'please keep /cd in this sentence' });
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeEnabled();
+    cleanup();
+    const third = renderComposer({ value: '/cdx\n../next' });
     expect(screen.getByRole('button', { name: '发送消息' })).toBeEnabled();
   });
 

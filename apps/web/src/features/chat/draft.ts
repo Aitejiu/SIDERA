@@ -357,8 +357,8 @@ export function draftIsSubmittedSnapshot(
 
 export type DirectoryCommandIntent =
   | { readonly kind: 'none' }
-  | { readonly kind: 'valid'; readonly path: string }
-  | { readonly kind: 'invalid'; readonly reasonCode: string; readonly message: string };
+  | { readonly kind: 'valid' }
+  | { readonly kind: 'invalid'; readonly message: string };
 
 /**
  * Mirror the Chat module's `/cd` token boundaries for Web classification only.
@@ -368,37 +368,34 @@ export type DirectoryCommandIntent =
 export function parseDirectoryCommandInput(text: string): DirectoryCommandIntent {
   const trimmed = text.trim();
   if (!trimmed.startsWith('/cd')) return { kind: 'none' };
-  if (trimmed.length > 3 && trimmed[3] !== ' ' && trimmed[3] !== '\t') {
-    return { kind: 'none' };
+  if (trimmed.length > 3) {
+    const boundary = trimmed[3];
+    const commandBoundary =
+      boundary === ' ' ||
+      boundary === '\t' ||
+      boundary === '\n' ||
+      boundary === '\r' ||
+      boundary === '\0';
+    if (!commandBoundary) return { kind: 'none' };
   }
   if (text.includes('\n') || text.includes('\r') || text.includes('\0')) {
     return {
       kind: 'invalid',
-      reasonCode: 'directory_command_invalid',
       message: '目录命令必须写在一行内。'
     };
   }
   if (trimmed.length === 3) {
     return {
       kind: 'invalid',
-      reasonCode: 'directory_command_missing_path',
       message: '请填写一个目录路径，再发送 /cd。'
     };
   }
   const rest = trimmed.slice(3).trim();
-  if (rest === '') {
-    return {
-      kind: 'invalid',
-      reasonCode: 'directory_command_missing_path',
-      message: '请填写一个目录路径，再发送 /cd。'
-    };
-  }
   const first = rest[0]!;
   if (first === '"' || first === "'") {
     if (rest.length < 2 || rest[rest.length - 1] !== first) {
       return {
         kind: 'invalid',
-        reasonCode: 'directory_command_invalid',
         message: '目录路径的引号未配对。'
       };
     }
@@ -406,22 +403,16 @@ export function parseDirectoryCommandInput(text: string): DirectoryCommandIntent
     if (value === '' || value.includes(first)) {
       return {
         kind: 'invalid',
-        reasonCode: 'directory_command_invalid',
         message: '目录路径格式不正确。'
       };
     }
-    return { kind: 'valid', path: value };
+    return { kind: 'valid' };
   }
   if (/\s/.test(rest) || rest.includes('"') || rest.includes("'")) {
     return {
       kind: 'invalid',
-      reasonCode: 'directory_command_invalid',
       message: '含空格的路径需要整段加引号；路径必须是一个参数。'
     };
   }
-  return { kind: 'valid', path: rest };
-}
-
-export function isDirectoryCommand(text: string): boolean {
-  return parseDirectoryCommandInput(text).kind !== 'none';
+  return { kind: 'valid' };
 }

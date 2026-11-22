@@ -48,12 +48,13 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
 
 const data = vi.hoisted(() => ({
   refresh: vi.fn(async () => undefined),
-  inputs: [] as import('../src/features/chat/types.js').ChatInput[]
+  inputs: [] as import('../src/features/chat/types.js').ChatInput[],
+  chat: null as ChatSummary | null
 }));
 
 vi.mock('../src/features/chat/useChatData.js', () => ({
   useChatData: () => ({
-    chat: chatValue,
+    chat: data.chat ?? chatValue,
     inputs: data.inputs,
     records: [],
     loading: false,
@@ -109,6 +110,7 @@ beforeEach(() => {
   clearChatDraft(chatValue.chatId);
   data.refresh.mockClear();
   data.inputs = [];
+  data.chat = chatValue;
   api.submitInput.mockReset();
   api.getInput.mockReset();
   api.editInput.mockReset();
@@ -127,8 +129,8 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function renderWorkspace(chatOverride: ChatSummary = chatValue) {
-  return render(
+function workspaceElement(chatOverride: ChatSummary = chatValue) {
+  return (
     <ChatWorkspace
       chat={chatOverride}
       role={role}
@@ -137,6 +139,10 @@ function renderWorkspace(chatOverride: ChatSummary = chatValue) {
       onArchive={async () => undefined}
     />
   );
+}
+
+function renderWorkspace(chatOverride: ChatSummary = chatValue) {
+  return render(workspaceElement(chatOverride));
 }
 
 describe('W10 D1 draft recovery boundaries', () => {
@@ -1150,6 +1156,42 @@ describe('W10 D1 draft recovery boundaries', () => {
     data.inputs = [];
   });
 
+  it('keeps the old authoritative directory for rejected and unknown commands', () => {
+    data.chat = { ...chatValue, directory: '/authorized/old-project' };
+    data.inputs = [
+      {
+        inputId: 'rejected-directory',
+        chatId: chatValue.chatId,
+        kind: 'directory_command',
+        text: '/cd ../next',
+        status: 'rejected',
+        reasonCode: 'directory_not_authorized',
+        queueOrder: 1,
+        revision: 2,
+        createdAt: '2026-11-21T00:00:00.000Z',
+        updatedAt: '2026-11-21T00:00:00.000Z'
+      }
+    ];
+    const first = renderWorkspace();
+    expect(screen.getByText('当前目录：/authorized/old-project')).toBeVisible();
+    expect(screen.getByText('目录未切换')).toBeVisible();
+    expect(screen.queryByText(/当前目录：\.\.\/next/)).toBeNull();
+    cleanup();
+
+    data.inputs = [
+      {
+        ...data.inputs[0]!,
+        inputId: 'unknown-directory',
+        status: 'unknown',
+        reasonCode: 'session_move_unconfirmed'
+      }
+    ];
+    renderWorkspace();
+    expect(screen.getByText('当前目录：/authorized/old-project')).toBeVisible();
+    expect(screen.getByText('目录切换结果未确认')).toBeVisible();
+    data.inputs = [];
+  });
+
   it('shows the authoritative chat directory rather than a submitted command path', () => {
     const mutable = chatValue as { directory?: string };
     const previous = mutable.directory;
@@ -1211,6 +1253,47 @@ describe('W10 D1 draft recovery boundaries', () => {
       screen.getByRole('button', { name: '核对原提交' })
     ).toBeVisible();
     expect(api.submitInput).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses the authoritative input kind when rechecking a legacy ordinary message', async () => {
+    const stored = updateChatDraft(chatValue.chatId, '/cd\t../next');
+    setPendingSubmission(chatValue.chatId, {
+      inputId: 'legacy-message',
+      snapshot: '/cd\t../next',
+      phase: 'unknown',
+      draftRevision: stored.revision,
+      draftEditId: stored.editId
+    });
+    api.getInput.mockResolvedValue({
+      inputId: 'legacy-message',
+      chatId: chatValue.chatId,
+      kind: 'message',
+      text: '/cd\t../next',
+      status: 'succeeded',
+      queueOrder: 1,
+      revision: 3,
+      createdAt: '2026-11-21T00:00:00.000Z',
+      updatedAt: '2026-11-21T00:00:00.000Z'
+    });
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: '核对原提交' }));
+    await waitFor(() => expect(screen.getByText('原提交已核对：已完成。')).toBeVisible());
+    expect(screen.queryByText(/原目录命令/)).toBeNull();
+  });
+
+  it('refetches project authorization when the authoritative chat directory changes', async () => {
+    const view = renderWorkspace();
+    await waitFor(() => expect(api.getProjectContext).toHaveBeenCalledTimes(1));
+    const nextChat = {
+      ...chatValue,
+      directory: '/authorized/next-project',
+      updatedAt: '2026-11-21T00:00:02.000Z'
+    };
+    data.chat = nextChat;
+    view.rerender(workspaceElement(nextChat));
+    await waitFor(() => expect(api.getProjectContext).toHaveBeenCalledTimes(2));
+    expect(api.getProjectContext).toHaveBeenLastCalledWith(chatValue.chatId);
   });
 
   it('uploads a selected file, shows ready, and sends its ordered attachment id', async () => {

@@ -80,6 +80,28 @@ describe('chat timeline projection', () => {
   });
 
 
+  it('does not reuse a pause reason after an explicit resume', () => {
+    const resumed = buildChatTimeline(
+      [input('pending', 1, 'exec-resume', 'pending')],
+      [
+        record(1, 'queue.paused', { reasonCode: 'user_stop' }),
+        record(2, 'queue.resumed', {}),
+        record(3, 'input.rejected', { reasonCode: 'directory_not_authorized' })
+      ]
+    );
+    expect(resumed.pausedReason).toBeNull();
+
+    const pausedAgain = buildChatTimeline(
+      [input('pending', 2, 'exec-pause', 'pending')],
+      [
+        record(1, 'queue.paused', { reasonCode: 'user_stop' }),
+        record(2, 'queue.resumed', {}),
+        record(3, 'queue.paused', { reasonCode: 'directory_not_authorized' })
+      ]
+    );
+    expect(pausedAgain.pausedReason).toBe('directory_not_authorized');
+  });
+
   it('replaces a partial streamed body with the reconciled final text exactly once', () => {
     const timeline = buildChatTimeline(
       [input('partial', 1, 'exec-partial')],

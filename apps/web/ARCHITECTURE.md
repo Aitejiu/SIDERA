@@ -26,8 +26,8 @@
 - `src/features/connections/`：凭据 alias/source/usage/status/version 与运行配置引用；新建时显式选择 `model-provider`/`mcp`（默认模型提供方），轮换/撤销不改用途；Secret 仅在当前提交生命周期存在并在成功/失败/关闭后清空。
 - `src/features/config/`：共享格式、SettingsCard/Row 版式、显式 ModelInspectionCard。
 - `src/app/ObjectTabs.tsx`、`Sidebar.tsx`：通用对象 tabs 与 W07 导航。
-- `src/features/chat/ChatWorkspace.tsx`、`ChatList.tsx`、`ChatComposer.tsx`、`ChatSettingsDialog.tsx`：聊天主列、列表、输入、覆盖设置和操作。
-- `src/features/chat/useChatData.ts`：公开 HTTP 历史分页、SSE 去重/断线补缺、记录与输入刷新；不创建执行。
+- `src/features/chat/ChatWorkspace.tsx`、`ChatList.tsx`、`ChatComposer.tsx`、`ChatSettingsDialog.tsx`：聊天主列、列表、输入、覆盖设置和操作；项目上下文授权在权威 Chat 目录变化时重取，不按输入路径推断。
+- `src/features/chat/useChatData.ts`：公开 HTTP 历史分页、SSE 去重/断线补缺、记录与输入刷新；`directory.changed`/`directory.reconciled` 也旋发现有权威 GET，读取以 chatId 和顺序 token/updatedAt 防止同聊天较早结果覆盖较新目录；不创建执行。
 - `src/features/chat/chatRecords.ts`：记录到用户/助手时间线的纯投影；首次核对回复从 `status.gap=stream_gap` 的 `finalText` 展示一次，正常轮从 `reply.delta` 拼接且 reasoning 分离。
 - `src/features/chat/ChatMarkdown.tsx`、`ChatTable.tsx`、`ChatCopyButton.tsx`：从 SIDERA 固定来源迁入的 Markdown/表格/复制组件；来源与哈希见 `docs/private/evidence/w06/reuse-manifest.json`。
 - `src/styles/`：浅色 Multica 固定基线的本地 token、外壳、消息与迁移组件样式；`skills.css` 只作用 Skills 目录/文件树/编辑器（目录 48 头、36 表头、48 行、文件树 208、工具栏 40），`role-resources.css` 只作用角色资源/MCP/快照区块；Inter 字体在 `public/fonts/inter/`。
