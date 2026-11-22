@@ -41,19 +41,24 @@ export function useChatData(
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const applyChat = useCallback(
-    (next: ChatSummary, readToken?: number) => {
+    (next: ChatSummary, readToken: number) => {
       if (next.chatId !== chatId) return;
-      if (readToken !== undefined && readToken <= lastAppliedChatReadRef.current) return;
       if (next.revision < chatRevisionRef.current) return;
-      if (
-        next.revision === chatRevisionRef.current &&
-        next.updatedAt < chatUpdatedAtRef.current
-      ) {
-        return;
+      if (next.revision === chatRevisionRef.current) {
+        if (next.updatedAt < chatUpdatedAtRef.current) return;
+        if (
+          next.updatedAt === chatUpdatedAtRef.current &&
+          readToken <= lastAppliedChatReadRef.current
+        ) {
+          return;
+        }
       }
       chatRevisionRef.current = next.revision;
       chatUpdatedAtRef.current = next.updatedAt;
-      if (readToken !== undefined) lastAppliedChatReadRef.current = readToken;
+      lastAppliedChatReadRef.current = Math.max(
+        lastAppliedChatReadRef.current,
+        readToken
+      );
       setChat(next);
       onChatChanged(next);
     },
@@ -74,24 +79,6 @@ export function useChatData(
     const readToken = beginChatRead();
     const next = await chatApi.getChat(chatId);
     applyChat(next, readToken);
-  }, [chatId, applyChat, beginChatRead]);
-
-  const refresh = useCallback(async () => {
-    const readToken = beginChatRead();
-    try {
-      const [nextChat, nextInputs, nextRecords] = await Promise.all([
-        chatApi.getChat(chatId),
-        listAllInputs(chatId),
-        listAllRecords(chatId)
-      ]);
-      applyChat(nextChat, readToken);
-      setInputs((current) => mergeInputs(current, nextInputs));
-      setRecords((current) => mergeRecords(current, nextRecords));
-      cursorRef.current = Math.max(cursorRef.current, nextRecords.at(-1)?.sequence ?? 0);
-      setError(null);
-    } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : String(loadError));
-    }
   }, [chatId, applyChat, beginChatRead]);
 
   const scheduleRefresh = useCallback(
@@ -117,6 +104,41 @@ export function useChatData(
     },
     [refreshChat, refreshInputs]
   );
+
+  const scheduleDirectoryReadback = useCallback(
+    (records: readonly ChatRecord[], afterSequence: number) => {
+      for (const record of records) {
+        if (
+          record.sequence > afterSequence &&
+          (record.kind === 'directory.changed' || record.kind === 'directory.reconciled')
+        ) {
+          scheduleRefresh(record);
+          return;
+        }
+      }
+    },
+    [scheduleRefresh]
+  );
+
+  const refresh = useCallback(async () => {
+    const readToken = beginChatRead();
+    const previousCursor = cursorRef.current;
+    try {
+      const [nextChat, nextInputs, nextRecords] = await Promise.all([
+        chatApi.getChat(chatId),
+        listAllInputs(chatId),
+        listAllRecords(chatId)
+      ]);
+      applyChat(nextChat, readToken);
+      setInputs((current) => mergeInputs(current, nextInputs));
+      setRecords((current) => mergeRecords(current, nextRecords));
+      cursorRef.current = Math.max(cursorRef.current, nextRecords.at(-1)?.sequence ?? 0);
+      scheduleDirectoryReadback(nextRecords, previousCursor);
+      setError(null);
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : String(loadError));
+    }
+  }, [chatId, applyChat, beginChatRead, scheduleDirectoryReadback]);
 
   useEffect(() => {
     lastAppliedChatReadRef.current = chatReadSeqRef.current;
@@ -218,7 +240,9 @@ export function useChatData(
         applyChat(nextChat, readToken);
         setInputs((current) => mergeInputs(current, nextInputs));
         setRecords((current) => mergeRecords(current, nextRecords));
+        const previousCursor = cursorRef.current;
         cursorRef.current = Math.max(cursorRef.current, nextRecords.at(-1)?.sequence ?? 0);
+        scheduleDirectoryReadback(nextRecords, previousCursor);
         setLoading(false);
         setError(null);
         setStreamState('live');
@@ -278,7 +302,7 @@ export function useChatData(
         refreshTimerRef.current = null;
       }
     };
-  }, [chatId, applyChat, beginChatRead, scheduleRefresh, generation]);
+  }, [chatId, applyChat, beginChatRead, scheduleRefresh, scheduleDirectoryReadback, generation]);
 
   const retry = useCallback(() => {
     setError(null);

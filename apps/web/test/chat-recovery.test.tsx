@@ -619,6 +619,56 @@ describe('W10 D1 draft recovery boundaries', () => {
     ).toBe('original text later edit');
   });
 
+  it('keeps a newer draft when a directory command is accepted across remount', async () => {
+    let resolveSubmit: (() => void) | undefined;
+    api.submitInput.mockImplementation(
+      async (_chatId: string, input: { inputId: string }) =>
+        await new Promise((resolve) => {
+          resolveSubmit = () =>
+            resolve({ inputId: input.inputId, chatId: chatValue.chatId, status: 'accepted' });
+        })
+    );
+    const user = userEvent.setup();
+    renderWorkspace();
+    const box = screen.getByLabelText('给 恢复角色 发消息');
+    await user.type(box, '/cd ../next');
+    await user.click(screen.getByRole('button', { name: '发送消息' }));
+    await waitFor(() => expect(resolveSubmit).toBeDefined());
+    await user.type(box, ' newer draft');
+    expect(box).toHaveValue('/cd ../next newer draft');
+    resolveSubmit!();
+    await waitFor(() => expect(getPendingSubmission(chatValue.chatId)).toBeNull());
+    cleanup();
+
+    renderWorkspace();
+    expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue(
+      '/cd ../next newer draft'
+    );
+    expect(getPendingSubmission(chatValue.chatId)).toBeNull();
+  });
+
+  it('does not POST a directory command with only an attachment', async () => {
+    updateChatDraft(chatValue.chatId, '/cd ../next', [], 0, [
+      {
+        clientUploadId: 'attachment-only',
+        filename: 'note.txt',
+        contentType: 'text/plain',
+        sizeBytes: 4,
+        status: 'ready' as const
+      }
+    ]);
+    renderWorkspace();
+    expect(screen.getByText(/目录命令不能附带项目引用或附件/)).toBeVisible();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+    fireEvent.keyDown(screen.getByLabelText('给 恢复角色 发消息'), {
+      key: 'Enter',
+      code: 'Enter'
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(api.submitInput).not.toHaveBeenCalled();
+    expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('/cd ../next');
+  });
+
   it('restores the submitted snapshot when the exact draft key is truly absent', async () => {
     const { ApiError } = await import('../src/shared/api/client.js');
     const chat = { ...chatValue, chatId: 'snapshot-only-missing' } as ChatSummary;
@@ -1283,8 +1333,22 @@ describe('W10 D1 draft recovery boundaries', () => {
   });
 
   it('refetches project authorization when the authoritative chat directory changes', async () => {
+    data.inputs = [
+      {
+        inputId: 'queued-directory-project',
+        chatId: chatValue.chatId,
+        kind: 'directory_command',
+        text: '/cd ../next',
+        status: 'pending',
+        queueOrder: 1,
+        revision: 1,
+        createdAt: '2026-11-21T00:00:00.000Z',
+        updatedAt: '2026-11-21T00:00:00.000Z'
+      }
+    ];
     const view = renderWorkspace();
     await waitFor(() => expect(api.getProjectContext).toHaveBeenCalledTimes(1));
+    expect(screen.getByText('目录切换排队中')).toBeVisible();
     const nextChat = {
       ...chatValue,
       directory: '/authorized/next-project',

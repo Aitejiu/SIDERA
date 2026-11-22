@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { useChatData } from '../src/features/chat/useChatData.js';
 import { chatApi } from '../src/shared/api/client.js';
-import type { ChatRecord, ChatSummary } from '../src/features/chat/types.js';
+import type { ChatInput, ChatRecord, ChatSummary } from '../src/features/chat/types.js';
 
 const chat: ChatSummary = {
   chatId: 'chat-1',
@@ -85,6 +85,179 @@ describe('authoritative chat readback', () => {
     await waitFor(() => expect(chatCalls).toBeGreaterThanOrEqual(2));
     await waitFor(() =>
       expect(hook.result.current.chat.directory).toBe('/authorized/next')
+    );
+    hook.unmount();
+  });
+
+  it('refreshes chat when initial record pagination finds a directory event', async () => {
+    const nextChat: ChatSummary = {
+      ...chat,
+      directory: '/authorized/from-initial-page',
+      updatedAt: '2026-11-18T00:00:02.000Z'
+    };
+    let chatCalls = 0;
+    vi.spyOn(chatApi, 'getChat').mockImplementation(async () => {
+      chatCalls += 1;
+      return chatCalls === 1 ? chat : nextChat;
+    });
+    const queuedCommand: ChatInput = {
+      chatId: 'chat-1',
+      inputId: 'paged-directory-command',
+      kind: 'directory_command',
+      text: '/cd ../next',
+      status: 'pending',
+      queueOrder: 1,
+      revision: 1,
+      createdAt: '2026-11-18T00:00:00.000Z',
+      updatedAt: '2026-11-18T00:00:00.000Z'
+    };
+    vi.spyOn(chatApi, 'listInputs').mockResolvedValue([queuedCommand]);
+    vi.spyOn(chatApi, 'getRecords').mockResolvedValue({
+      records: [directoryRecord(1, '/authorized/from-initial-page')],
+      nextSequence: 1,
+      hasMore: false
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(new ReadableStream<Uint8Array>({ start() {} }), { status: 200 }))
+    );
+
+    const hook = renderHook(() => useChatData('chat-1', chat, vi.fn()));
+    await waitFor(() => expect(chatCalls).toBeGreaterThanOrEqual(2));
+    await waitFor(() =>
+      expect(hook.result.current.chat.directory).toBe(
+        '/authorized/from-initial-page'
+      )
+    );
+    expect(hook.result.current.inputs[0]).toMatchObject({
+      inputId: 'paged-directory-command',
+      kind: 'directory_command',
+      status: 'pending'
+    });
+    hook.unmount();
+  });
+
+  it('refreshes chat when an active refresh page finds a directory event', async () => {
+    const nextChat: ChatSummary = {
+      ...chat,
+      directory: '/authorized/from-refresh-page',
+      updatedAt: '2026-11-18T00:00:02.000Z'
+    };
+    let chatCalls = 0;
+    let recordCalls = 0;
+    vi.spyOn(chatApi, 'getChat').mockImplementation(async () => {
+      chatCalls += 1;
+      return chatCalls <= 2 ? chat : nextChat;
+    });
+    vi.spyOn(chatApi, 'listInputs').mockResolvedValue([]);
+    vi.spyOn(chatApi, 'getRecords').mockImplementation(async () => {
+      recordCalls += 1;
+      return recordCalls === 1
+        ? { records: [], nextSequence: 0, hasMore: false }
+        : {
+            records: [directoryRecord(1, '/authorized/from-refresh-page')],
+            nextSequence: 1,
+            hasMore: false
+          };
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(new ReadableStream<Uint8Array>({ start() {} }), { status: 200 }))
+    );
+
+    const onChatChanged = vi.fn();
+    const hook = renderHook(() => useChatData('chat-1', chat, onChatChanged));
+    await waitFor(() => expect(chatCalls).toBe(1));
+    await hook.result.current.refresh();
+    await waitFor(() =>
+      expect(hook.result.current.chat.directory).toBe(
+        '/authorized/from-refresh-page'
+      )
+    );
+    expect(chatCalls).toBeGreaterThanOrEqual(3);
+    hook.unmount();
+  });
+
+  it('applies newer data from an earlier request after a later request applied an older read', async () => {
+    const earlier = deferred<ChatSummary>();
+    const later = deferred<ChatSummary>();
+    let chatCalls = 0;
+    vi.spyOn(chatApi, 'getChat').mockImplementation(async () => {
+      chatCalls += 1;
+      if (chatCalls === 1) return chat;
+      if (chatCalls === 2) return earlier.promise;
+      return later.promise;
+    });
+    vi.spyOn(chatApi, 'listInputs').mockResolvedValue([]);
+    vi.spyOn(chatApi, 'getRecords').mockResolvedValue({
+      records: [],
+      nextSequence: 0,
+      hasMore: false
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(new ReadableStream<Uint8Array>({ start() {} }), { status: 200 }))
+    );
+
+    const onChatChanged = vi.fn();
+    const hook = renderHook(() => useChatData('chat-1', chat, onChatChanged));
+    await waitFor(() => expect(chatCalls).toBe(1));
+    const earlierRefresh = hook.result.current.refresh();
+    const laterRefresh = hook.result.current.refresh();
+    later.resolve({
+      ...chat,
+      directory: '/authorized/older-by-time',
+      updatedAt: '2026-11-18T00:00:01.000Z'
+    });
+    await waitFor(() =>
+      expect(hook.result.current.chat.directory).toBe('/authorized/older-by-time')
+    );
+    earlier.resolve({
+      ...chat,
+      directory: '/authorized/newer-by-time',
+      updatedAt: '2026-11-18T00:00:02.000Z'
+    });
+    await Promise.all([earlierRefresh, laterRefresh]);
+    await waitFor(() =>
+      expect(hook.result.current.chat.directory).toBe('/authorized/newer-by-time')
+    );
+    hook.unmount();
+  });
+
+  it('does not let a later failed read block an earlier successful read', async () => {
+    const earlier = deferred<ChatSummary>();
+    let chatCalls = 0;
+    vi.spyOn(chatApi, 'getChat').mockImplementation(async () => {
+      chatCalls += 1;
+      if (chatCalls === 1) return chat;
+      if (chatCalls === 2) return earlier.promise;
+      throw new Error('later read failed');
+    });
+    vi.spyOn(chatApi, 'listInputs').mockResolvedValue([]);
+    vi.spyOn(chatApi, 'getRecords').mockResolvedValue({
+      records: [],
+      nextSequence: 0,
+      hasMore: false
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(new ReadableStream<Uint8Array>({ start() {} }), { status: 200 }))
+    );
+
+    const onChatChanged = vi.fn();
+    const hook = renderHook(() => useChatData('chat-1', chat, onChatChanged));
+    await waitFor(() => expect(chatCalls).toBe(1));
+    const earlierRefresh = hook.result.current.refresh();
+    const laterRefresh = hook.result.current.refresh();
+    await waitFor(() => expect(chatCalls).toBe(3));
+    earlier.resolve({
+      ...chat,
+      directory: '/authorized/earlier-ok',
+      updatedAt: '2026-11-18T00:00:02.000Z'
+    });
+    await Promise.all([earlierRefresh, laterRefresh]);
+    await waitFor(() =>
+      expect(hook.result.current.chat.directory).toBe('/authorized/earlier-ok')
     );
     hook.unmount();
   });
