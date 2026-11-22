@@ -1809,5 +1809,11 @@
   font-size: 11px;
   line-height: 16px;
   overflow-wrap: anywhere;
-  white-space: normal;
+  white-space: pre-wrap;
+}
+
+.composer-suggestions__list {
+  max-height: 244px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }

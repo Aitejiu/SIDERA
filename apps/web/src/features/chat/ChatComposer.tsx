@@ -123,6 +123,7 @@ export function ChatComposer({
   const fileRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const suggestionsRef = useRef<HTMLDivElement>(null);
+  const suggestionOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const suggestionsContextRef = useRef(directorySuggestionContext);
   const enterSelectionGuardRef = useRef(false);
   const [suggestionsOpen, setSuggestionsOpen] = useState(false);
@@ -185,6 +186,12 @@ export function ChatComposer({
       current >= suggestionOptions.length ? -1 : current
     );
   }, [suggestionOptions.length]);
+
+  useEffect(() => {
+    if (activeSuggestion < 0) return;
+    const option = suggestionOptionRefs.current[activeSuggestion];
+    option?.scrollIntoView?.({ block: 'nearest' });
+  }, [activeSuggestion, suggestionOptions.length]);
 
   const openSuggestions = (nextPrefix: string | null) => {
     if (
@@ -264,8 +271,11 @@ export function ChatComposer({
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     const composing = composingRef.current || event.nativeEvent.isComposing;
     if (event.key === 'Enter' && enterSelectionGuardRef.current) {
-      event.preventDefault();
-      return;
+      if (event.repeat || event.nativeEvent.repeat) {
+        event.preventDefault();
+        return;
+      }
+      enterSelectionGuardRef.current = false;
     }
     if (
       suggestionsOpen &&
@@ -513,10 +523,17 @@ export function ChatComposer({
                 没有可显示的授权目录根；仍可手动输入 /cd。
               </p>
             ) : (
-              <div role="listbox" aria-label="授权目录根">
+              <div
+                className="composer-suggestions__list"
+                role="listbox"
+                aria-label="授权目录根"
+              >
                 {suggestionOptions.map((option, index) => (
                   <button
                     key={option.path}
+                    ref={(node) => {
+                      suggestionOptionRefs.current[index] = node;
+                    }}
                     id={`composer-directory-option-${index}`}
                     type="button"
                     role="option"

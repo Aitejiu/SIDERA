@@ -4,6 +4,7 @@ import '@testing-library/jest-dom/vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
+import { flushSync } from 'react-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ChatComposer } from '../src/features/chat/ChatComposer.js';
@@ -74,6 +75,52 @@ function Harness({
   );
 }
 
+function ContextShiftHarness() {
+  const [context, setContext] = useState('chat-1\0/old');
+  const [observed, setObserved] = useState<boolean | null>(null);
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() => {
+          flushSync(() => setContext('chat-1\0/new'));
+          setObserved(document.querySelector('[role="listbox"]') !== null);
+        }}
+      >
+        shift context
+      </button>
+      <ChatComposer
+        value="/cd"
+        onChange={() => undefined}
+        projectRefs={[]}
+        onProjectRefsChange={() => undefined}
+        projectContext={{ authorized: true }}
+        directorySuggestions={suggestions}
+        directorySuggestionsState="ready"
+        directorySuggestionContext={context}
+        onRequestDirectorySuggestions={() => undefined}
+        onCloseDirectorySuggestions={() => undefined}
+        draftUnsaved={false}
+        attachments={[]}
+        onFiles={() => undefined}
+        onRemoveAttachment={() => undefined}
+        onCheckAttachment={() => undefined}
+        onRetryAttachment={() => undefined}
+        onSend={async () => undefined}
+        onStop={async () => undefined}
+        sending={false}
+        stopping={false}
+        running={false}
+        disabled={false}
+        error={null}
+        blockedReason={null}
+        roleName="测试角色"
+      />
+      <output data-testid="observed">{observed === null ? 'none' : String(observed)}</output>
+    </>
+  );
+}
+
 afterEach(() => {
   document.body.innerHTML = '';
 });
@@ -95,6 +142,13 @@ describe('directory suggestion literals', () => {
     );
     expect(directorySuggestionPrefix('/cd "/synthetic/team root"')).toBe(
       '/synthetic/team root'
+    );
+    expect(directorySuggestionPrefix('/cd /synthetic/team ')).toBe('/synthetic/team');
+    expect(directorySuggestionPrefix('/cd "/synthetic/team root" ')).toBe(
+      '/synthetic/team root'
+    );
+    expect(directorySuggestionPrefix('/cd "/synthetic/team r')).toBe(
+      '/synthetic/team r'
     );
     expect(directorySuggestionPrefix('/cd "/synthetic/team root" extra')).toBeNull();
   });
@@ -235,9 +289,25 @@ describe('directory root menu', () => {
     fireEvent.keyDown(box, { key: 'Enter', code: 'Enter', repeat: true });
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(onSend).not.toHaveBeenCalled();
-    fireEvent.keyUp(box, { key: 'Enter', code: 'Enter' });
+    // No keyup: a fresh non-repeat Enter must still work after focus moved away.
     fireEvent.keyDown(box, { key: 'Enter', code: 'Enter' });
     await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+  });
+
+  it('scrolls the keyboard-highlighted option into view', async () => {
+    const scrollIntoView = vi.fn();
+    const original = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = scrollIntoView;
+    try {
+      render(<Harness initialValue="/cd" />);
+      const box = screen.getByRole('textbox');
+      await userEvent.click(box);
+      await waitFor(() => expect(screen.getAllByRole('option').length).toBe(2));
+      fireEvent.keyDown(box, { key: 'ArrowDown', code: 'ArrowDown' });
+      await waitFor(() => expect(scrollIntoView).toHaveBeenCalled());
+    } finally {
+      HTMLElement.prototype.scrollIntoView = original;
+    }
   });
 
   it('filters a partial quoted absolute prefix and keeps the menu open', async () => {
@@ -256,21 +326,21 @@ describe('directory root menu', () => {
 
   it('shows full paths for same-basename roots in keyboard and pointer-visible text', async () => {
     const sameLabel = [
-      { path: '/synthetic/one/shared', label: 'shared' },
-      { path: '/synthetic/two/shared', label: 'shared' }
+      { path: '/synthetic/team a/shared', label: 'shared' },
+      { path: '/synthetic/team  a/shared', label: 'shared' }
     ];
     render(<Harness initialValue="/cd" directorySuggestions={sameLabel} />);
     const box = screen.getByRole('textbox');
     await userEvent.click(box);
     const options = await screen.findAllByRole('option');
     expect(options).toHaveLength(2);
-    expect(options[0]?.textContent).toContain('/synthetic/one/shared');
-    expect(options[1]?.textContent).toContain('/synthetic/two/shared');
+    expect(options[0]?.textContent).toContain('/synthetic/team a/shared');
+    expect(options[1]?.textContent).toContain('/synthetic/team  a/shared');
     expect(options[0]?.querySelector('.composer-suggestion__path')?.getAttribute('title')).toBe(
-      '/synthetic/one/shared'
+      '/synthetic/team a/shared'
     );
     expect(options[1]?.querySelector('.composer-suggestion__path')?.getAttribute('title')).toBe(
-      '/synthetic/two/shared'
+      '/synthetic/team  a/shared'
     );
   });
 
@@ -316,6 +386,16 @@ describe('directory root menu', () => {
     expect(screen.queryByRole('listbox')).toBeNull();
     expect(onSend).not.toHaveBeenCalled();
     third.unmount();
+  });
+
+  it('hides old options synchronously when the owning context changes', async () => {
+    render(<ContextShiftHarness />);
+    const box = screen.getByRole('textbox');
+    await userEvent.click(box);
+    expect(screen.getByRole('listbox')).toBeVisible();
+    await userEvent.click(screen.getByRole('button', { name: 'shift context' }));
+    expect(screen.getByTestId('observed')).toHaveTextContent('false');
+    expect(screen.queryByRole('listbox')).toBeNull();
   });
 
   it('closes and discards when the chat/cwd context changes', async () => {

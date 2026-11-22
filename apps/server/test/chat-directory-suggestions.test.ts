@@ -5,7 +5,8 @@ import {
   realpathSync,
   renameSync,
   rmSync,
-  symlinkSync
+  symlinkSync,
+  writeFileSync
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -165,6 +166,23 @@ describe('W11-B2 authorized root suggestions', () => {
     expect(JSON.stringify(result)).not.toContain('project');
   });
 
+  it('preserves real project-file selection while visibility is off', async () => {
+    const root = temporaryDirectory();
+    const project = path.join(root, 'project-a');
+    mkdirSync(project, { recursive: true });
+    writeFileSync(path.join(project, 'note.txt'), 'hello');
+    const run = await fixture({ roots: [root], show: false, chatDirectory: project });
+    const inputId = randomUUID();
+    await run.service.submit(run.chatId, {
+      inputId,
+      kind: 'message',
+      text: 'read this',
+      projectRefs: [{ relativePath: 'note.txt' }]
+    });
+    const input = await run.service.readInput(run.chatId, inputId);
+    expect(input.projectRefs?.[0]).toMatchObject({ relativePath: 'note.txt', bytes: 5 });
+  });
+
   it('keeps same basenames distinguishable by their returned paths', async () => {
     const root = temporaryDirectory();
     const firstParent = path.join(root, 'first');
@@ -199,12 +217,14 @@ describe('W11-B2 authorized root suggestions', () => {
     });
   });
 
-  it('excludes the internal default workspace even when configured as an alias root', async () => {
+  it('excludes the internal default workspace even when configured through a symlink alias', async () => {
     const root = temporaryDirectory();
     const workspace = path.join(root, 'workspace');
+    const alias = path.join(root, 'workspace-alias');
     mkdirSync(workspace, { recursive: true });
+    symlinkSync(workspace, alias, 'dir');
     const run = await fixture({
-      roots: [workspace],
+      roots: [alias],
       show: true,
       chatDirectory: workspace,
       defaultWorkspace: workspace

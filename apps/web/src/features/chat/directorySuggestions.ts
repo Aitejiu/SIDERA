@@ -17,19 +17,20 @@ export function directorySuggestionPrefix(value: string): string | null {
   if (first === '"' || first === "'") {
     const closing = commandText.lastIndexOf(first);
     if (closing > 0) {
-      if (closing !== commandText.length - 1) return null;
-      const inner = commandText.slice(1, -1);
+      const trailing = commandText.slice(closing + 1);
+      if (!/^[ \t]*$/.test(trailing)) return null;
+      const inner = commandText.slice(1, closing);
       return inner.startsWith('/') ? inner : null;
     }
     const inner = commandText.slice(1);
-    if (inner.includes(first)) return null;
     return inner === '' || inner.startsWith('/') ? inner : null;
   }
-  if (!commandText.startsWith('/')) return null;
-  if (/\s/.test(commandText) || commandText.includes('"') || commandText.includes("'")) {
+  const unquoted = commandText.replace(/[ \t]+$/, '');
+  if (!unquoted.startsWith('/')) return null;
+  if (/\s/.test(unquoted) || unquoted.includes('"') || unquoted.includes("'")) {
     return null;
   }
-  return commandText;
+  return unquoted;
 }
 
 export function filterDirectorySuggestions(
