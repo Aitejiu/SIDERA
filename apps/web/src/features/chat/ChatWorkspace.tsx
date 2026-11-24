@@ -18,12 +18,13 @@ import {
   RotateCcw,
   Settings2,
   SquarePen,
+  Terminal,
   Trash2,
   Wrench,
   Zap
 } from 'lucide-react';
 
-import { ApiError, chatApi } from '../../shared/api/client.js';
+import { ApiError, chatApi, listAllRecords } from '../../shared/api/client.js';
 import {
   deleteAttachmentBlob,
   getAttachmentBlob,
@@ -41,6 +42,7 @@ import {
   isChatDraftPersisted,
   loadChatDraft,
   parseDirectoryCommandInput,
+  parseLocalCommandInput,
   persistChatDraft,
   restoreChatDraft,
   subscribeChatDraft,
@@ -70,7 +72,10 @@ import {
   approvalRecordFor,
   approvalStatusFor,
   buildChatTimeline,
-  type ChatTurn
+  localCommandEntries,
+  mergeRecords,
+  type ChatTurn,
+  type LocalCommandEntry
 } from './chatRecords.js';
 import {
   clearApprovalReplyIntent,
@@ -84,11 +89,24 @@ import {
   updateApprovalReplyIntent,
   type ApprovalReplyIntent
 } from './approvalReplyIntent.js';
+import {
+  beginLocalCommandResubmit,
+  clearLocalCommandIntent,
+  findLocalCommandRecord,
+  getLocalCommandIntent,
+  isDefiniteLocalCommandRefusal,
+  markLocalCommandIntentUnknown,
+  matchesLocalCommandReceipt,
+  setLocalCommandIntent,
+  subscribeLocalCommandIntents,
+  type LocalCommandIntent
+} from './localCommandIntent.js';
 import { useChatData } from './useChatData.js';
 import type {
   ChatDirectorySuggestion,
   ChatInput,
   ChatInterruptAndSendReceipt,
+  ChatLocalCommandReceipt,
   ChatProjectContext,
   ChatRecord,
   ChatProjectRef,
@@ -331,8 +349,8 @@ function thinkingLabel(
   return thinking?.variant ? `思考 ${thinking.variant}` : '思考未核验';
 }
 
-function statusLabel(input: ChatInput): string {
-  switch (input.status) {
+function statusLabelFor(status: ChatInput['status']): string {
+  switch (status) {
     case 'pending':
       return '排队中';
     case 'preparing':
@@ -356,12 +374,16 @@ function statusLabel(input: ChatInput): string {
     case 'rejected':
       return '未受理';
     default:
-      return input.status;
+      return status;
   }
 }
 
-function directoryStatusLabel(input: ChatInput): string {
-  switch (input.status) {
+function statusLabel(input: ChatInput): string {
+  return statusLabelFor(input.status);
+}
+
+function directoryStatusLabelFor(status: ChatInput['status']): string {
+  switch (status) {
     case 'pending':
       return '目录切换排队中';
     case 'preparing':
@@ -380,6 +402,54 @@ function directoryStatusLabel(input: ChatInput): string {
       return '目录切换未完成';
     default:
       return '目录命令';
+  }
+}
+
+function directoryStatusLabel(input: ChatInput): string {
+  return directoryStatusLabelFor(input.status);
+}
+
+function executionStateLabel(state: string): string {
+  switch (state) {
+    case 'preparing':
+      return '准备中';
+    case 'waiting':
+      return '等待原生执行';
+    case 'running':
+      return '生成中';
+    case 'succeeded':
+      return '已完成';
+    case 'failed':
+      return '失败';
+    case 'interrupted':
+      return '已停止';
+    case 'unknown':
+      return '结果未确认';
+    default:
+      return state;
+  }
+}
+
+function localCommandRefusalMessage(reasonCode: string): string {
+  switch (reasonCode) {
+    case 'local_command_invalid':
+      return '本机命令格式无效';
+    case 'local_command_unknown':
+      return '不是可用的本机命令';
+    case 'operation_conflict':
+      return '原命令 ID 已绑定其他操作';
+    case 'chat_archived':
+      return '聊天已归档，不能发起新的本机命令';
+    case 'chat_closed':
+      return '聊天服务已关闭';
+    case 'chat_not_found':
+      return '未找到这个聊天';
+    case 'invalid_request':
+      return '本机命令请求无效';
+    case 'local_command_response_invalid':
+      return '本机命令回执不完整';
+    default:
+      return reasonLabel(reasonCode) ?? '请求被拒绝';
   }
 }
 
@@ -461,6 +531,80 @@ function formatTime(value: string): string {
     hour: '2-digit',
     minute: '2-digit'
   }).format(date);
+}
+
+function LocalCommandCard({ entry }: { readonly entry: LocalCommandEntry }) {
+  const name = entry.command === 'help' ? '/help' : '/status';
+  return (
+    <article className="local-command" aria-label={`本机命令 ${name}`}>
+      <header className="local-command__header">
+        <Terminal size={13} aria-hidden="true" />
+        <span>本机命令 · {name}</span>
+        <time dateTime={entry.createdAt}>{formatTime(entry.createdAt)}</time>
+      </header>
+      {entry.command === 'help' ? (
+        <dl className="local-command__facts">
+          {entry.commands.map((command) => (
+            <div key={command.name}>
+              <dt>
+                <code>{command.name}</code>
+              </dt>
+              <dd>
+                <code>{command.usage}</code>
+              </dd>
+            </div>
+          ))}
+        </dl>
+      ) : (
+        <dl className="local-command__facts">
+          <div>
+            <dt>目录</dt>
+            <dd>{entry.directory ?? '未设置'}</dd>
+          </div>
+          <div>
+            <dt>队列</dt>
+            <dd>{entry.queuePaused ? '已暂停' : '运行中'}</dd>
+          </div>
+          <div>
+            <dt>排队</dt>
+            <dd>{entry.pendingCount} 条</dd>
+          </div>
+          <div>
+            <dt>当前</dt>
+            <dd>
+              {entry.current === null
+                ? '无'
+                : `${
+                    entry.current.kind === 'directory_command' ? '目录命令' : '消息'
+                  } · ${
+                    entry.current.kind === 'directory_command'
+                      ? directoryStatusLabelFor(entry.current.status)
+                      : statusLabelFor(entry.current.status)
+                  }`}
+            </dd>
+          </div>
+          {entry.current?.executionState ? (
+            <div>
+              <dt>执行</dt>
+              <dd>{executionStateLabel(entry.current.executionState)}</dd>
+            </div>
+          ) : null}
+          <div>
+            <dt>原生会话</dt>
+            <dd>{entry.nativeSession === 'recorded' ? '已记录' : '无'}</dd>
+          </div>
+          <div>
+            <dt>模型覆盖</dt>
+            <dd>{entry.modelOverride ? '有' : '无'}</dd>
+          </div>
+          <div>
+            <dt>思考覆盖</dt>
+            <dd>{entry.thinkingOverride ? '有' : '无'}</dd>
+          </div>
+        </dl>
+      )}
+    </article>
+  );
 }
 
 function ExecutionFacts({ snapshot }: { readonly snapshot: ExecutionSnapshot | undefined }) {
@@ -578,6 +722,7 @@ function ChatMessages({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editText, setEditText] = useState('');
   const [editError, setEditError] = useState<string | null>(null);
+  const localCommands = useMemo(() => localCommandEntries(records), [records]);
 
   const updateJump = useCallback(() => {
     const element = scrollRef.current;
@@ -637,7 +782,7 @@ function ChatMessages({
       element.scrollTop = element.scrollHeight;
     }
     updateJump();
-  }, [turns, updateJump]);
+  }, [turns, localCommands, updateJump]);
 
   const jump = () => {
     const element = scrollRef.current;
@@ -651,7 +796,7 @@ function ChatMessages({
   return (
     <div className="messages-wrap">
       <div className="messages" ref={scrollRef} onScroll={updateJump}>
-        {turns.length === 0 ? (
+        {turns.length === 0 && localCommands.length === 0 ? (
           <div className="chat-welcome">
             <span className="chat-welcome__avatar" aria-hidden="true">
               {role?.name.trim().charAt(0) || 'A'}
@@ -1083,6 +1228,13 @@ function ChatMessages({
           );
         })}
 
+        {localCommands.length > 0 ? (
+          <section className="local-command-group" aria-label="本机命令记录">
+            {localCommands.map((entry) => (
+              <LocalCommandCard entry={entry} key={entry.sequence} />
+            ))}
+          </section>
+        ) : null}
       </div>
       {showJump ? (
         <button type="button" className="jump-latest" onClick={jump}>
@@ -1138,6 +1290,33 @@ export function ChatWorkspace({
     () => getPendingSubmission(chat.chatId),
     () => null
   );
+  const localCommandIntent = useSyncExternalStore(
+    subscribeLocalCommandIntents,
+    () => getLocalCommandIntent(chat.chatId),
+    () => null
+  );
+  const unresolvedLocalCommand =
+    localCommandIntent !== null &&
+    (localCommandIntent.phase === 'submitting' ||
+      localCommandIntent.phase === 'unknown')
+      ? localCommandIntent
+      : null;
+  const [localCommandBusy, setLocalCommandBusy] = useState(false);
+  const [checkingLocalCommand, setCheckingLocalCommand] = useState(false);
+  const [localCommandNotice, setLocalCommandNotice] = useState<string | null>(null);
+  const [localCommandCheck, setLocalCommandCheck] = useState<{
+    readonly commandId: string;
+    readonly status: 'not_found' | 'ambiguous';
+  } | null>(null);
+  const [localCommandRecords, setLocalCommandRecords] = useState<readonly ChatRecord[]>(
+    []
+  );
+  const visibleRecords = useMemo(
+    () => mergeRecords(data.records, localCommandRecords),
+    [data.records, localCommandRecords]
+  );
+  const activeChatIdRef = useRef(chat.chatId);
+  activeChatIdRef.current = chat.chatId;
   const previousPendingRef = useRef<PendingSubmission | null>(pendingSubmission);
   const [checkingPending, setCheckingPending] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -1263,6 +1442,15 @@ export function ChatWorkspace({
       }
     }
   }, [approvalIntentVersion, data.chat.chatId, data.records]);
+
+  useEffect(() => {
+    const intent = getLocalCommandIntent(chat.chatId);
+    if (intent === null || intent.phase !== 'unknown') return;
+    const found = findLocalCommandRecord(data.records, intent);
+    if (found.status === 'one') {
+      settleLocalCommandFromRecord(intent, found.record);
+    }
+  }, [chat.chatId, data.records]);
 
   useEffect(() => {
     const owner = approvalFocusRef.current;
@@ -1508,6 +1696,11 @@ export function ChatWorkspace({
     setPriorityNotice(null);
     setPriorityNoticeFor(null);
     setPriorityError(null);
+    setLocalCommandNotice(null);
+    setLocalCommandCheck(null);
+    setLocalCommandRecords([]);
+    setLocalCommandBusy(false);
+    setCheckingLocalCommand(false);
   }, [chat.chatId]);
 
   useEffect(() => {
@@ -2200,6 +2393,290 @@ export function ChatWorkspace({
     return true;
   };
 
+  const settleLocalCommandFromRecord = (
+    intent: LocalCommandIntent,
+    record: ChatRecord
+  ): boolean => {
+    const activeIntent = getLocalCommandIntent(intent.chatId);
+    if (
+      activeIntent === null ||
+      activeIntent.commandId !== intent.commandId
+    ) {
+      if (activeChatIdRef.current === intent.chatId) {
+        setLocalCommandRecords((current) => mergeRecords(current, [record]));
+      }
+      return false;
+    }
+    const active = activeChatIdRef.current === intent.chatId;
+    const availability = chatDraftAvailability(intent.chatId);
+    if (availability === 'unreadable') {
+      markLocalCommandIntentUnknown(intent.chatId, intent.commandId);
+      if (active) {
+        setSendError(
+          '无法确认当前草稿是否已保存；已保留原命令身份，请恢复浏览器存储后再核对。'
+        );
+      }
+      return false;
+    }
+    const currentDraft = loadChatDraft(intent.chatId);
+    const sameGeneration = currentDraft.editId === intent.draftEditId;
+    if (sameGeneration) {
+      if (!clearChatDraft(intent.chatId)) {
+        markLocalCommandIntentUnknown(intent.chatId, intent.commandId);
+        if (active) {
+          setDraftUnsaved(true);
+          setSendError(
+            '本机命令已确认，但本页未能清空草稿；已保留原命令身份，请恢复浏览器存储后再核对。'
+          );
+        }
+        return false;
+      }
+      if (active) {
+        draftRevisionRef.current = loadChatDraft(intent.chatId).revision;
+        setDraft('');
+        setDraftRefs([]);
+        setDraftAttachments([]);
+        setDraftUnsaved(false);
+      }
+    } else if (availability === 'present' && !persistChatDraft(intent.chatId)) {
+      markLocalCommandIntentUnknown(intent.chatId, intent.commandId);
+      if (active) {
+        setDraftUnsaved(true);
+        setSendError(
+          '本机命令已确认，但本页未能保存当前草稿；已保留原命令身份，请恢复浏览器存储后再核对。'
+        );
+      }
+      return false;
+    }
+    if (!clearLocalCommandIntent(intent.chatId, intent.commandId)) {
+      markLocalCommandIntentUnknown(intent.chatId, intent.commandId);
+      if (active) {
+        setSendError(
+          '本机命令已确认，但本页未能移除原命令身份；请恢复浏览器存储后再核对。'
+        );
+      }
+      return false;
+    }
+    if (active) {
+      setLocalCommandRecords((current) => mergeRecords(current, [record]));
+      setLocalCommandCheck(null);
+      setLocalCommandNotice('本机命令已确认并记录。');
+      setSendError(null);
+      void data.refresh().catch(() => undefined);
+    }
+    return true;
+  };
+
+  const deliverLocalCommand = async (
+    intent: LocalCommandIntent,
+    options: { readonly resubmit: boolean }
+  ): Promise<void> => {
+    const current = getLocalCommandIntent(intent.chatId);
+    if (current === null || current.commandId !== intent.commandId) return;
+    if (options.resubmit) {
+      if (current.phase !== 'unknown') return;
+      if (!beginLocalCommandResubmit(intent.chatId, intent.commandId)) {
+        setSendError(
+          '本页未能保存再次提交的原命令身份；未发送。请恢复浏览器存储后显式重试。'
+        );
+        return;
+      }
+    } else if (current.phase !== 'submitting') {
+      return;
+    }
+    setLocalCommandBusy(true);
+    setSendError(null);
+    setLocalCommandNotice(null);
+    try {
+      const receipt = await chatApi.runLocalCommand(intent.chatId, {
+        commandId: intent.commandId,
+        text: intent.text
+      });
+      const latest = getLocalCommandIntent(intent.chatId);
+      if (latest === null || latest.commandId !== intent.commandId) return;
+      if (!matchesLocalCommandReceipt(receipt, intent)) {
+        markLocalCommandIntentUnknown(intent.chatId, intent.commandId);
+        if (activeChatIdRef.current === intent.chatId) {
+          setSendError(
+            '本机命令回执不属于原命令身份；已保留原命令 ID 和文本，未自动重发。'
+          );
+        }
+        return;
+      }
+      settleLocalCommandFromRecord(intent, receipt.record);
+    } catch (error) {
+      const latest = getLocalCommandIntent(intent.chatId);
+      if (latest === null || latest.commandId !== intent.commandId) return;
+      if (
+        error instanceof ApiError &&
+        isDefiniteLocalCommandRefusal(error.status, error.reasonCode)
+      ) {
+        if (clearLocalCommandIntent(intent.chatId, intent.commandId)) {
+          if (activeChatIdRef.current === intent.chatId) {
+            setLocalCommandCheck(null);
+            setSendError(
+              `本机命令未受理：${localCommandRefusalMessage(error.reasonCode)}。草稿已保留。`
+            );
+          }
+        } else {
+          markLocalCommandIntentUnknown(intent.chatId, intent.commandId);
+          if (activeChatIdRef.current === intent.chatId) {
+            setSendError(
+              '本机命令未受理，但本页未能移除原命令身份；请恢复浏览器存储后再核对。'
+            );
+          }
+        }
+        if (activeChatIdRef.current === intent.chatId) {
+          void data.refresh().catch(() => undefined);
+        }
+        return;
+      }
+      markLocalCommandIntentUnknown(intent.chatId, intent.commandId);
+      if (activeChatIdRef.current === intent.chatId) {
+        setSendError(
+          '本机命令结果未确认；已保留原命令 ID 和文本。可核对原命令，不会自动重试。'
+        );
+        void data.refresh().catch(() => undefined);
+      }
+    } finally {
+      if (activeChatIdRef.current === intent.chatId) {
+        setLocalCommandBusy(false);
+      }
+    }
+  };
+
+  const sendLocalCommand = async (
+    text: string,
+    command: 'help' | 'status'
+  ): Promise<void> => {
+    const existing = getLocalCommandIntent(chat.chatId);
+    if (
+      existing !== null &&
+      (existing.phase === 'submitting' || existing.phase === 'unknown')
+    ) {
+      setSendError(
+        '仍有未结算的本机命令；请先核对原命令，不会创建新的命令 ID。'
+      );
+      return;
+    }
+    if (archived) {
+      setSendError('聊天已归档，不能发起新的本机命令。');
+      return;
+    }
+    if (pendingSubmission !== null) {
+      setSendError(
+        pendingSubmission.phase === 'submitting'
+          ? '原提交仍在处理中，请等待结果，不会创建新的本机命令。'
+          : '上次发送结果未确认，请先核对原提交。'
+      );
+      return;
+    }
+    const currentDraft = loadChatDraft(chat.chatId);
+    if (currentDraft.projectRefs.length > 0 || currentDraft.attachments.length > 0) {
+      setSendError('本机命令不能附带项目引用或附件；请移除后再发送。');
+      return;
+    }
+    if (!persistChatDraft(chat.chatId)) {
+      setDraftUnsaved(true);
+      setSendError('本页未能保存当前草稿；未发送。请恢复浏览器存储后显式重试。');
+      return;
+    }
+    setDraftUnsaved(false);
+    const draftEditId = ensureChatDraftEditId(chat.chatId);
+    if (draftEditId === undefined) {
+      setDraftUnsaved(true);
+      setSendError(
+        '本页未能保存当前草稿版本；未发送。请恢复浏览器存储后显式重试。'
+      );
+      return;
+    }
+    const intent: LocalCommandIntent = {
+      chatId: chat.chatId,
+      commandId: crypto.randomUUID(),
+      text,
+      command,
+      draftEditId,
+      phase: 'submitting'
+    };
+    if (!setLocalCommandIntent(intent)) {
+      setSendError(
+        '本页未能保存原命令身份；未发送。请恢复浏览器存储后显式重试。'
+      );
+      return;
+    }
+    setLocalCommandCheck(null);
+    await deliverLocalCommand(intent, { resubmit: false });
+  };
+
+  const checkLocalCommand = async (): Promise<void> => {
+    const intent = getLocalCommandIntent(chat.chatId);
+    if (
+      intent === null ||
+      intent.phase !== 'unknown' ||
+      checkingLocalCommand ||
+      localCommandBusy
+    ) {
+      return;
+    }
+    setCheckingLocalCommand(true);
+    setSendError(null);
+    setLocalCommandNotice(null);
+    try {
+      const records = await listAllRecords(chat.chatId);
+      if (activeChatIdRef.current !== intent.chatId) return;
+      const latest = getLocalCommandIntent(intent.chatId);
+      if (
+        latest === null ||
+        latest.commandId !== intent.commandId ||
+        latest.phase !== 'unknown'
+      ) {
+        return;
+      }
+      const found = findLocalCommandRecord(records, intent);
+      if (found.status === 'one') {
+        settleLocalCommandFromRecord(intent, found.record);
+        return;
+      }
+      if (found.status === 'ambiguous') {
+        setLocalCommandCheck({ commandId: intent.commandId, status: 'ambiguous' });
+        setSendError(
+          '核对发现多条不一致的本机命令记录；已保留原命令身份，未自动重发。'
+        );
+        return;
+      }
+      setLocalCommandCheck({ commandId: intent.commandId, status: 'not_found' });
+      setLocalCommandNotice(
+        data.chat.status === 'archived'
+          ? '未找到原命令记录；此聊天已归档，只能只读核对。'
+          : '未找到原命令记录；不会自动重发。可显式再次提交原命令。'
+      );
+    } catch {
+      if (activeChatIdRef.current !== intent.chatId) return;
+      setSendError('核对原命令失败；已保留原命令身份，未自动重发。');
+    } finally {
+      if (activeChatIdRef.current === intent.chatId) {
+        setCheckingLocalCommand(false);
+      }
+    }
+  };
+
+  const resubmitLocalCommand = async (): Promise<void> => {
+    const intent = getLocalCommandIntent(chat.chatId);
+    if (
+      intent === null ||
+      intent.phase !== 'unknown' ||
+      checkingLocalCommand ||
+      localCommandBusy
+    ) {
+      return;
+    }
+    if (archived) {
+      setSendError('聊天已归档；只能只读核对原命令，不能再次提交。');
+      return;
+    }
+    await deliverLocalCommand(intent, { resubmit: true });
+  };
+
   const claimPriorityFocus = (element: HTMLElement) => {
     if (priorityIntent === null) return;
     focusOwnerRef.current = {
@@ -2351,7 +2828,10 @@ export function ChatWorkspace({
   const send = async (
     text: string,
     refs: readonly ChatProjectRef[],
-    options: { readonly interrupt?: { readonly expectedCurrentInputId: string } } = {}
+    options: {
+      readonly interrupt?: { readonly expectedCurrentInputId: string };
+      readonly ordinary?: boolean;
+    } = {}
   ) => {
     if (pendingSubmission) {
       setSendError(
@@ -2361,8 +2841,37 @@ export function ChatWorkspace({
       );
       return;
     }
+    if (localCommandBusy || getLocalCommandIntent(chat.chatId)?.phase === 'submitting') {
+      setSendError('本机命令仍在处理中，请等待结果，不会生成新的操作。');
+      return;
+    }
     const currentDraft = loadChatDraft(chat.chatId);
-    const commandIntent = parseDirectoryCommandInput(text);
+    const localDraftIntent = options.ordinary
+      ? ({ kind: 'none' } as const)
+      : parseLocalCommandInput(text);
+    if (options.interrupt !== undefined && localDraftIntent.kind !== 'none') {
+      setPriorityError('本机命令不能中断并发送；请作为普通本机命令提交。');
+      return;
+    }
+    if (localDraftIntent.kind === 'local') {
+      if (
+        refs.length > 0 ||
+        currentDraft.projectRefs.length > 0 ||
+        currentDraft.attachments.length > 0
+      ) {
+        setSendError('本机命令不能附带项目引用或附件；请移除后再发送。');
+        return;
+      }
+      await sendLocalCommand(text, localDraftIntent.command);
+      return;
+    }
+    if (localDraftIntent.kind === 'unknown') {
+      setSendError('这是命令样式的输入；请使用“作为普通消息发送”。');
+      return;
+    }
+    const commandIntent = options.ordinary
+      ? ({ kind: 'none' } as const)
+      : parseDirectoryCommandInput(text);
     if (commandIntent.kind === 'invalid') {
       setSendError(commandIntent.message);
       return;
@@ -2554,6 +3063,13 @@ export function ChatWorkspace({
     } finally {
       setSending(false);
     }
+  };
+
+  const sendOrdinary = async (
+    text: string,
+    refs: readonly ChatProjectRef[]
+  ): Promise<void> => {
+    await send(text, refs, { ordinary: true });
   };
 
   const interruptDraft = async (text: string, refs: readonly ChatProjectRef[]) => {
@@ -3147,6 +3663,47 @@ export function ChatWorkspace({
             ) : null}
           </div>
         ) : null}
+        {unresolvedLocalCommand ? (
+          <div className="notice notice-warn notice--local-command" role="status">
+            <Terminal size={15} aria-hidden="true" />
+            <span>
+              {unresolvedLocalCommand.phase === 'submitting'
+                ? '本机命令仍在处理中；请等待结果，不会生成新的命令 ID。'
+                : archived
+                  ? '本机命令结果未确认；此聊天已归档，只能只读核对。'
+                  : '本机命令结果未确认；已保留原命令 ID 和文本。'}
+            </span>
+            {unresolvedLocalCommand.phase === 'unknown' ? (
+              <>
+                <button
+                  type="button"
+                  className="quiet-button"
+                  onClick={() => void checkLocalCommand()}
+                  disabled={checkingLocalCommand || localCommandBusy}
+                >
+                  {checkingLocalCommand ? '核对中…' : '核对原命令'}
+                </button>
+                {!archived &&
+                localCommandCheck?.commandId === unresolvedLocalCommand.commandId &&
+                localCommandCheck.status === 'not_found' ? (
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    onClick={() => void resubmitLocalCommand()}
+                    disabled={checkingLocalCommand || localCommandBusy}
+                  >
+                    再次提交原命令
+                  </button>
+                ) : null}
+              </>
+            ) : null}
+          </div>
+        ) : null}
+        {localCommandNotice ? (
+          <p className="chat-action-note" role="status">
+            {localCommandNotice}
+          </p>
+        ) : null}
         {stopNotice ? (
           <p className="chat-action-note" role="status">
             {stopNotice}
@@ -3171,7 +3728,7 @@ export function ChatWorkspace({
 
       <ChatMessages
         chat={data.chat}
-        records={data.records}
+        records={visibleRecords}
         turns={timeline.turns}
         role={role}
         onApprove={approve}
@@ -3211,9 +3768,10 @@ export function ChatWorkspace({
         onCheckAttachment={checkAttachment}
         onRetryAttachment={retryAttachment}
         onSend={send}
+        onSendOrdinary={sendOrdinary}
         onInterruptAndSend={interruptDraft}
         onStop={stop}
-        sending={sending}
+        sending={sending || localCommandBusy}
         interrupting={priorityBusy || (sending && priorityIntent !== null)}
         stopping={stopping}
         running={running}

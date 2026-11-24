@@ -6,7 +6,7 @@ import {
   filterDirectorySuggestions,
   formatDirectoryCommand
 } from './directorySuggestions.js';
-import { parseDirectoryCommandInput } from './draft.js';
+import { parseDirectoryCommandInput, parseLocalCommandInput } from './draft.js';
 import type { ChatDraftAttachment } from './draft.js';
 import type {
   ChatDirectorySuggestion,
@@ -32,6 +32,7 @@ interface ChatComposerProps {
   readonly onCheckAttachment: (attachment: ChatDraftAttachment) => void | Promise<void>;
   readonly onRetryAttachment: (attachment: ChatDraftAttachment) => void | Promise<void>;
   readonly onSend: (text: string, refs: readonly ChatProjectRef[]) => Promise<void>;
+  readonly onSendOrdinary?: (text: string, refs: readonly ChatProjectRef[]) => Promise<void>;
   readonly onInterruptAndSend?: (
     text: string,
     refs: readonly ChatProjectRef[]
@@ -116,6 +117,7 @@ export function ChatComposer({
   onCheckAttachment,
   onRetryAttachment,
   onSend,
+  onSendOrdinary,
   onInterruptAndSend,
   onStop,
   sending,
@@ -145,6 +147,9 @@ export function ChatComposer({
   const [refsError, setRefsError] = useState<string | null>(null);
   const trimmed = value.trim();
   const directoryIntent = parseDirectoryCommandInput(value);
+  const localIntent = parseLocalCommandInput(value);
+  const localCommand = localIntent.kind === 'local' ? localIntent.command : null;
+  const commandLike = localIntent.kind === 'unknown';
   const suggestionPrefix = directorySuggestionPrefix(value);
   const suggestionsContextCurrent =
     suggestionsContextRef.current === directorySuggestionContext;
@@ -157,26 +162,35 @@ export function ChatComposer({
       .filter((suggestion): suggestion is DirectoryOption => suggestion !== null);
   }, [directorySuggestions, suggestionPrefix]);
   const validDirectoryCommand = directoryIntent.kind === 'valid';
-  const directoryConflict =
-    validDirectoryCommand &&
-    (projectRefs.length > 0 || attachments.length > 0);
+  const selectionConflict = projectRefs.length > 0 || attachments.length > 0;
+  const directoryConflict = validDirectoryCommand && selectionConflict;
+  const localCommandConflict = localCommand !== null && selectionConflict;
   const canReference = projectContext?.authorized !== false;
   const attachmentsReady = attachments.every((attachment) => attachment.status === 'ready');
+  const baseSendable =
+    !disabled && !sending && blockedReason === null && attachmentsReady;
   const canSend =
-    !disabled &&
-    !sending &&
-    blockedReason === null &&
-    attachmentsReady &&
+    baseSendable &&
     (directoryIntent.kind === 'invalid'
       ? false
       : validDirectoryCommand
         ? !directoryConflict
-        : trimmed !== '' || projectRefs.length > 0 || attachments.length > 0);
+        : localCommand !== null
+          ? !localCommandConflict
+          : commandLike
+            ? false
+            : trimmed !== '' || selectionConflict);
+  const canSendOrdinary =
+    baseSendable &&
+    commandLike &&
+    onSendOrdinary !== undefined;
   const canInterrupt =
     interruptEligible &&
     !interrupting &&
     canSend &&
     directoryIntent.kind !== 'valid' &&
+    localCommand === null &&
+    !commandLike &&
     onInterruptAndSend !== undefined;
 
   useEffect(() => {
@@ -259,6 +273,11 @@ export function ChatComposer({
   const submit = async () => {
     if (!canSend) return;
     await onSend(value, projectRefs);
+  };
+
+  const submitOrdinary = async () => {
+    if (!canSendOrdinary || onSendOrdinary === undefined) return;
+    await onSendOrdinary(value, projectRefs);
   };
 
   const interruptAndSend = async () => {
@@ -350,6 +369,7 @@ export function ChatComposer({
       return;
     }
     event.preventDefault();
+    if (commandLike) return;
     void submit();
   };
 
@@ -377,6 +397,28 @@ export function ChatComposer({
         <p className="composer-hint" role="status">
           将作为目录命令排队；执行前不会改变当前目录。
         </p>
+      ) : localCommandConflict ? (
+        <p className="composer-hint" role="alert">
+          本机命令不能附带项目引用或附件；请移除后再发送。
+        </p>
+      ) : localCommand !== null ? (
+        <p className="composer-hint" role="status">
+          将记录本机命令 {localCommand === 'help' ? '/help' : '/status'}；不会发送给模型。
+        </p>
+      ) : commandLike ? (
+        <div className="composer-hint composer-local-optin" role="status">
+          <span>
+            这是一条命令样式的输入；不会作为本机命令或模型消息自动发送。
+          </span>
+          <button
+            type="button"
+            className="quiet-button"
+            onClick={() => void submitOrdinary()}
+            disabled={!canSendOrdinary}
+          >
+            作为普通消息发送
+          </button>
+        </div>
       ) : null}
       {draftUnsaved ? (
         <p className="composer-hint" role="status">
@@ -741,7 +783,13 @@ export function ChatComposer({
                       ? directoryIntent.message
                       : validDirectoryCommand
                         ? '提交目录命令'
-                        : '发送消息')
+                        : localCommandConflict
+                          ? '请先移除项目引用或附件'
+                          : localCommand !== null
+                            ? '提交本机命令'
+                            : commandLike
+                              ? '请使用“作为普通消息发送”'
+                              : '发送消息')
               }
               disabled={!canSend}
               onClick={() => void submit()}

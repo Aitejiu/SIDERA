@@ -644,6 +644,75 @@
   margin-bottom: 0;
 }
 
+.local-command-group {
+  display: grid;
+  gap: 8px;
+  width: 100%;
+  max-width: 896px;
+  margin: 0 auto 20px;
+}
+
+.local-command {
+  display: grid;
+  gap: 6px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--inset);
+}
+
+.local-command__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.local-command__header time {
+  margin-left: auto;
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.local-command__facts {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+}
+
+.local-command__facts > div {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  gap: 8px;
+  min-height: 18px;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.local-command__facts dt {
+  color: var(--faint);
+}
+
+.local-command__facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--ink);
+}
+
+.local-command__facts code {
+  font-size: 11px;
+}
+
+.composer-local-optin {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
 .turn--user {
   display: flex;
   flex-direction: column;

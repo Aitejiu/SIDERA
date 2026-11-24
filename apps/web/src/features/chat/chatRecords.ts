@@ -1,4 +1,11 @@
-import type { ChatInput, ChatRecord } from './types.js';
+import type {
+  ChatInput,
+  ChatInputStatus,
+  ChatLocalCommandHelpCommand,
+  ChatLocalCommandResult,
+  ChatRecord,
+  ExecutionState
+} from './types.js';
 
 export interface ToolActivity {
   readonly id: string;
@@ -47,6 +54,245 @@ function text(value: unknown): string {
 
 function recordData(record: ChatRecord): Readonly<Record<string, unknown>> {
   return record.data && typeof record.data === 'object' ? record.data : {};
+}
+
+const LOCAL_COMMAND_UUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const INPUT_STATUSES: ReadonlySet<string> = new Set([
+  'pending',
+  'preparing',
+  'accepted',
+  'waiting',
+  'running',
+  'succeeded',
+  'failed',
+  'interrupted',
+  'unknown',
+  'withdrawn',
+  'rejected'
+]);
+const EXECUTION_STATES: ReadonlySet<string> = new Set([
+  'preparing',
+  'waiting',
+  'running',
+  'succeeded',
+  'failed',
+  'interrupted',
+  'unknown'
+]);
+const HELP_COMMANDS: ReadonlySet<string> = new Set(['/help', '/status', '/cd']);
+
+function plainObject(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function exactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
+  const allowed = new Set(keys);
+  return Object.keys(value).every((key) => allowed.has(key));
+}
+
+export interface ParsedLocalCommandRecord {
+  readonly chatId: string;
+  readonly commandId: string;
+  readonly command: 'help' | 'status';
+  readonly result: ChatLocalCommandResult;
+}
+
+function parseHelpResult(
+  value: Record<string, unknown>
+): ChatLocalCommandResult | undefined {
+  if (!exactKeys(value, ['command', 'commands']) || value.command !== 'help') return undefined;
+  if (!Array.isArray(value.commands) || value.commands.length === 0) return undefined;
+  const commands: ChatLocalCommandHelpCommand[] = [];
+  const names = new Set<string>();
+  for (const entry of value.commands) {
+    const command = plainObject(entry);
+    if (
+      command === undefined ||
+      !exactKeys(command, ['name', 'usage']) ||
+      typeof command.name !== 'string' ||
+      !HELP_COMMANDS.has(command.name) ||
+      names.has(command.name) ||
+      typeof command.usage !== 'string' ||
+      command.usage === ''
+    ) {
+      return undefined;
+    }
+    names.add(command.name);
+    commands.push({
+      name: command.name as ChatLocalCommandHelpCommand['name'],
+      usage: command.usage
+    });
+  }
+  return { command: 'help', commands };
+}
+
+function parseStatusResult(
+  value: Record<string, unknown>
+): ChatLocalCommandResult | undefined {
+  if (
+    !exactKeys(value, [
+      'command',
+      'directory',
+      'queuePaused',
+      'pendingCount',
+      'current',
+      'nativeSession',
+      'modelOverride',
+      'thinkingOverride'
+    ]) ||
+    value.command !== 'status' ||
+    (value.directory !== null && typeof value.directory !== 'string') ||
+    typeof value.queuePaused !== 'boolean' ||
+    typeof value.pendingCount !== 'number' ||
+    !Number.isSafeInteger(value.pendingCount) ||
+    value.pendingCount < 0 ||
+    (value.nativeSession !== 'recorded' && value.nativeSession !== 'none') ||
+    typeof value.modelOverride !== 'boolean' ||
+    typeof value.thinkingOverride !== 'boolean'
+  ) {
+    return undefined;
+  }
+  let current: {
+    kind: ChatInput['kind'];
+    status: ChatInputStatus;
+    executionState?: ExecutionState;
+  } | null = null;
+  if (value.current !== null) {
+    const raw = plainObject(value.current);
+    if (
+      raw === undefined ||
+      !exactKeys(raw, ['kind', 'status', 'executionState']) ||
+      (raw.kind !== 'message' && raw.kind !== 'directory_command') ||
+      typeof raw.status !== 'string' ||
+      !INPUT_STATUSES.has(raw.status) ||
+      (raw.executionState !== undefined &&
+        (typeof raw.executionState !== 'string' ||
+          !EXECUTION_STATES.has(raw.executionState)))
+    ) {
+      return undefined;
+    }
+    current = {
+      kind: raw.kind,
+      status: raw.status as ChatInputStatus,
+      ...(raw.executionState === undefined
+        ? {}
+        : { executionState: raw.executionState as ExecutionState })
+    };
+  }
+  return {
+    command: 'status',
+    directory: value.directory,
+    queuePaused: value.queuePaused,
+    pendingCount: value.pendingCount,
+    current,
+    nativeSession: value.nativeSession,
+    modelOverride: value.modelOverride,
+    thinkingOverride: value.thinkingOverride
+  };
+}
+
+/** Strict public-record parser; foreign or malformed local rows are ignored. */
+export function parseLocalCommandRecord(record: ChatRecord): ParsedLocalCommandRecord | null {
+  if (
+    !exactKeys(record as unknown as Record<string, unknown>, [
+      'chatId',
+      'sequence',
+      'kind',
+      'data',
+      'createdAt'
+    ]) ||
+    record.kind !== 'local_command' ||
+    typeof record.chatId !== 'string' ||
+    record.chatId === '' ||
+    !Number.isSafeInteger(record.sequence) ||
+    record.sequence < 1 ||
+    typeof record.createdAt !== 'string' ||
+    record.createdAt === '' ||
+    record.executionId !== undefined ||
+    record.runtimeSequence !== undefined
+  ) {
+    return null;
+  }
+  const data = plainObject(record.data);
+  if (
+    data === undefined ||
+    !exactKeys(data, ['schema', 'commandId', 'command', 'result']) ||
+    data.schema !== 'workbench.chat-local-command.v1' ||
+    typeof data.commandId !== 'string' ||
+    !LOCAL_COMMAND_UUID.test(data.commandId) ||
+    (data.command !== 'help' && data.command !== 'status')
+  ) {
+    return null;
+  }
+  const result = plainObject(data.result);
+  if (result === undefined || result.command !== data.command) return null;
+  const parsed =
+    data.command === 'help' ? parseHelpResult(result) : parseStatusResult(result);
+  if (parsed === undefined || parsed.command !== data.command) return null;
+  return {
+    chatId: record.chatId,
+    commandId: data.commandId,
+    command: data.command,
+    result: parsed
+  };
+}
+
+export type LocalCommandEntry =
+  | {
+      readonly sequence: number;
+      readonly createdAt: string;
+      readonly command: 'help';
+      readonly commands: readonly ChatLocalCommandHelpCommand[];
+    }
+  | {
+      readonly sequence: number;
+      readonly createdAt: string;
+      readonly command: 'status';
+      readonly directory: string | null;
+      readonly queuePaused: boolean;
+      readonly pendingCount: number;
+      readonly current: {
+        readonly kind: ChatInput['kind'];
+        readonly status: ChatInputStatus;
+        readonly executionState?: ExecutionState;
+      } | null;
+      readonly nativeSession: 'recorded' | 'none';
+      readonly modelOverride: boolean;
+      readonly thinkingOverride: boolean;
+    };
+
+/** Stable sequence order and dedupe across POST, SSE, refresh and reload. */
+export function localCommandEntries(records: readonly ChatRecord[]): readonly LocalCommandEntry[] {
+  const bySequence = new Map<number, LocalCommandEntry>();
+  for (const record of records) {
+    const parsed = parseLocalCommandRecord(record);
+    if (parsed === null) continue;
+    const entry: LocalCommandEntry =
+      parsed.result.command === 'help'
+        ? {
+            sequence: record.sequence,
+            createdAt: record.createdAt,
+            command: 'help',
+            commands: parsed.result.commands
+          }
+        : {
+            sequence: record.sequence,
+            createdAt: record.createdAt,
+            command: 'status',
+            directory: parsed.result.directory,
+            queuePaused: parsed.result.queuePaused,
+            pendingCount: parsed.result.pendingCount,
+            current: parsed.result.current,
+            nativeSession: parsed.result.nativeSession,
+            modelOverride: parsed.result.modelOverride,
+            thinkingOverride: parsed.result.thinkingOverride
+          };
+    bySequence.set(record.sequence, entry);
+  }
+  return [...bySequence.values()].sort((left, right) => left.sequence - right.sequence);
 }
 
 function byRuntimeOrder(left: ChatRecord, right: ChatRecord): number {

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   buildChatTimeline,
+  localCommandEntries,
   mergeInputs,
   mergeRecords,
   parseSseFrames
@@ -35,6 +36,112 @@ const record = (
   ...(executionId ? { executionId } : {}),
   ...(executionId ? { runtimeSequence: sequence } : {}),
   createdAt: '2026-11-17T00:00:00.000Z'
+});
+
+const COMMAND_ID = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+
+function localRecord(
+  sequence: number,
+  command: 'help' | 'status',
+  result: Record<string, unknown>
+): ChatRecord {
+  return record(sequence, 'local_command', {
+    schema: 'workbench.chat-local-command.v1',
+    commandId: COMMAND_ID,
+    command,
+    result: { command, ...result }
+  });
+}
+
+describe('local command record projection', () => {
+  it('projects valid help records as compact entries in sequence order without turns', () => {
+    const records = [
+      localRecord(3, 'help', {
+        commands: [
+          { name: '/help', usage: '/help' },
+          { name: '/status', usage: '/status' },
+          { name: '/cd', usage: '/cd <path>' }
+        ]
+      }),
+      localRecord(2, 'status', {
+        directory: '/tmp/work',
+        queuePaused: true,
+        pendingCount: 2,
+        current: { kind: 'message', status: 'running', executionState: 'running' },
+        nativeSession: 'recorded',
+        modelOverride: true,
+        thinkingOverride: false
+      })
+    ];
+    const entries = localCommandEntries(records);
+    expect(entries.map((entry) => [entry.sequence, entry.command])).toEqual([
+      [2, 'status'],
+      [3, 'help']
+    ]);
+    expect(entries[0]).toMatchObject({
+      command: 'status',
+      queuePaused: true,
+      pendingCount: 2,
+      current: { kind: 'message', status: 'running', executionState: 'running' },
+      nativeSession: 'recorded',
+      modelOverride: true,
+      thinkingOverride: false
+    });
+    expect(entries[1]).toMatchObject({
+      command: 'help',
+      commands: [
+        { name: '/help', usage: '/help' },
+        { name: '/status', usage: '/status' },
+        { name: '/cd', usage: '/cd <path>' }
+      ]
+    });
+    const timeline = buildChatTimeline([], records);
+    expect(timeline.turns).toHaveLength(0);
+  });
+
+  it('deduplicates the same physical record and ignores malformed or foreign payloads', () => {
+    const valid = localRecord(4, 'help', {
+      commands: [{ name: '/help', usage: '/help' }]
+    });
+    const duplicates = [valid, valid, { ...valid }];
+    const malformed = [
+      record(5, 'local_command', {
+        schema: 'workbench.chat-local-command.v1',
+        commandId: COMMAND_ID,
+        command: 'help',
+        result: { command: 'help', commands: [{ name: '/shell', usage: '/shell' }] }
+      }),
+      record(6, 'local_command', {
+        schema: 'other-schema',
+        commandId: COMMAND_ID,
+        command: 'help',
+        result: { command: 'help', commands: [] }
+      }),
+      record(7, 'local_command', {
+        schema: 'workbench.chat-local-command.v1',
+        commandId: COMMAND_ID,
+        command: 'status',
+        result: {
+          command: 'status',
+          directory: '/tmp',
+          queuePaused: 'no',
+          pendingCount: 0,
+          current: null,
+          nativeSession: 'none',
+          modelOverride: false,
+          thinkingOverride: false
+        }
+      }),
+      record(8, 'local_command', {
+        schema: 'workbench.chat-local-command.v1',
+        commandId: COMMAND_ID,
+        command: 'help',
+        result: { command: 'help', commands: [{ name: '/help', usage: '/help' }] }
+      }, 'exec-1')
+    ];
+    expect(localCommandEntries([...duplicates, ...malformed])).toHaveLength(1);
+    expect(localCommandEntries([...duplicates, ...malformed])[0]?.sequence).toBe(4);
+  });
 });
 
 describe('chat timeline projection', () => {

@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   draftIsSubmittedSnapshot,
-  parseDirectoryCommandInput
+  parseDirectoryCommandInput,
+  parseLocalCommandInput
 } from '../src/features/chat/draft.js';
 
 beforeEach(() => {
@@ -35,6 +36,44 @@ describe('chat draft acknowledgement', () => {
     expect(parseDirectoryCommandInput('/cdx later').kind).toBe('none');
     expect(parseDirectoryCommandInput('please /cd later').kind).toBe('none');
     expect(parseDirectoryCommandInput('```\n/cd /tmp\n```').kind).toBe('none');
+  });
+
+  it('classifies only standalone /help and /status as local commands', () => {
+    expect(parseLocalCommandInput('/help')).toEqual({ kind: 'local', command: 'help' });
+    expect(parseLocalCommandInput('  /status\t')).toEqual({
+      kind: 'local',
+      command: 'status'
+    });
+    expect(parseLocalCommandInput('/HELP')).toEqual({
+      kind: 'unknown',
+      reason: 'unknown'
+    });
+    expect(parseLocalCommandInput('/help now')).toEqual({
+      kind: 'unknown',
+      reason: 'invalid'
+    });
+    expect(parseLocalCommandInput('/status\targuments')).toEqual({
+      kind: 'unknown',
+      reason: 'invalid'
+    });
+    expect(parseLocalCommandInput('/helpx')).toEqual({
+      kind: 'unknown',
+      reason: 'unknown'
+    });
+  });
+
+  it('leaves /cd, /cdx, absolute paths, prose, inline code and multiline text ordinary', () => {
+    expect(parseLocalCommandInput('/cd /tmp/project')).toEqual({ kind: 'none' });
+    expect(parseLocalCommandInput('/cdx later')).toEqual({ kind: 'none' });
+    expect(parseLocalCommandInput('/usr/bin/env node')).toEqual({ kind: 'none' });
+    expect(parseLocalCommandInput('/help/')).toEqual({ kind: 'none' });
+    expect(parseLocalCommandInput('please /help later')).toEqual({ kind: 'none' });
+    expect(parseLocalCommandInput('`/help`')).toEqual({ kind: 'none' });
+    expect(parseLocalCommandInput('/help\nmore')).toEqual({ kind: 'none' });
+    expect(parseLocalCommandInput('/status\r\nmore')).toEqual({ kind: 'none' });
+    expect(parseLocalCommandInput('')).toEqual({ kind: 'none' });
+    expect(parseLocalCommandInput('/')).toEqual({ kind: 'none' });
+    expect(parseLocalCommandInput('/1 status')).toEqual({ kind: 'none' });
   });
 
   it('treats a /cd followed by a line break as invalid intent, not prose', () => {

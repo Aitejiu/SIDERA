@@ -4,6 +4,7 @@ import type {
   ChatDirectorySuggestions,
   ChatInput,
   ChatInterruptAndSendReceipt,
+  ChatLocalCommandReceipt,
   ChatProjectContext,
   ChatProjectRef,
   ChatRecord,
@@ -144,7 +145,50 @@ async function requestApproval(
   return (parsed as { data: ChatApprovalReplyReceipt }).data;
 }
 
+/**
+ * A local command is accepted only by the exact public 200 `{data: receipt}`
+ * envelope. Any other 2xx or bare body is an unconfirmed response, not success.
+ */
+async function requestLocalCommand(
+  path: string,
+  body: { readonly commandId: string; readonly text: string }
+): Promise<ChatLocalCommandReceipt> {
+  const { response, parsed } = await send(path, { method: 'POST' }, body);
+  if (!response.ok) throw responseError(response, parsed);
+  if (response.status !== 200) {
+    throw new ApiError(
+      response.status,
+      'local_command_response_invalid',
+      `本机命令响应状态不是 200（${response.status}）。`
+    );
+  }
+  if (
+    parsed === null ||
+    typeof parsed !== 'object' ||
+    Array.isArray(parsed) ||
+    !('data' in parsed) ||
+    typeof (parsed as { data?: unknown }).data !== 'object' ||
+    (parsed as { data?: unknown }).data === null ||
+    Array.isArray((parsed as { data?: unknown }).data)
+  ) {
+    throw new ApiError(
+      response.status,
+      'local_command_response_invalid',
+      '本机命令响应缺少 data 回执。'
+    );
+  }
+  return (parsed as { data: ChatLocalCommandReceipt }).data;
+}
+
 export const chatApi = {
+  runLocalCommand: (
+    chatId: string,
+    input: { readonly commandId: string; readonly text: string }
+  ) =>
+    requestLocalCommand(`/api/chats/${chatId}/local-commands`, {
+      commandId: input.commandId,
+      text: input.text
+    }),
   listChats: (includeArchived = false) =>
     request<readonly ChatSummary[]>(`/api/chats${includeArchived ? '?includeArchived=1' : ''}`),
   getChat: (chatId: string) => request<ChatSummary>(`/api/chats/${chatId}`),

@@ -166,6 +166,54 @@ export interface ChatRecordsPage {
   readonly hasMore: boolean;
 }
 
+export type ChatLocalCommandName = 'help' | 'status';
+
+export interface ChatLocalCommandHelpCommand {
+  readonly name: '/help' | '/status' | '/cd';
+  readonly usage: string;
+}
+
+export interface ChatLocalCommandHelpResult {
+  readonly command: 'help';
+  readonly commands: readonly ChatLocalCommandHelpCommand[];
+}
+
+export interface ChatLocalCommandStatusCurrent {
+  readonly kind: ChatInput['kind'];
+  readonly status: ChatInputStatus;
+  readonly executionState?: ExecutionState;
+}
+
+export interface ChatLocalCommandStatusResult {
+  readonly command: 'status';
+  readonly directory: string | null;
+  readonly queuePaused: boolean;
+  readonly pendingCount: number;
+  readonly current: ChatLocalCommandStatusCurrent | null;
+  readonly nativeSession: 'recorded' | 'none';
+  readonly modelOverride: boolean;
+  readonly thinkingOverride: boolean;
+}
+
+export type ChatLocalCommandResult =
+  | ChatLocalCommandHelpResult
+  | ChatLocalCommandStatusResult;
+
+export interface ChatLocalCommandRecordData {
+  readonly schema: 'workbench.chat-local-command.v1';
+  readonly commandId: string;
+  readonly command: ChatLocalCommandName;
+  readonly result: ChatLocalCommandResult;
+}
+
+export interface ChatLocalCommandReceipt {
+  readonly commandId: string;
+  readonly chatId: string;
+  readonly command: ChatLocalCommandName;
+  readonly status: 'accepted' | 'duplicate';
+  readonly record: ChatRecord;
+}
+
 export interface ExecutionSnapshot {
   readonly contractVersion: string;
   readonly executionId: string;

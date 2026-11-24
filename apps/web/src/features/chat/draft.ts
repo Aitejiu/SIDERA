@@ -360,6 +360,44 @@ export type DirectoryCommandIntent =
   | { readonly kind: 'valid' }
   | { readonly kind: 'invalid'; readonly message: string };
 
+export type LocalCommandDraftIntent =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'local'; readonly command: 'help' | 'status' }
+  | { readonly kind: 'unknown'; readonly reason: 'unknown' | 'invalid' };
+
+const LOCAL_COMMAND_EDGE_SPACES = /^[ \t]+|[ \t]+$/g;
+const COMMAND_LIKE_TOKEN = /^\/[A-Za-z][A-Za-z0-9_-]*$/;
+
+/**
+ * Classify only a standalone Workbench local command. Multiline text, prose,
+ * inline code, paths and the existing `/cd` family stay ordinary messages.
+ * Unknown command-like text is never dispatched here; the caller must expose a
+ * separate explicit ordinary-message action.
+ */
+export function parseLocalCommandInput(text: string): LocalCommandDraftIntent {
+  if (text.includes('\n') || text.includes('\r') || text.includes('\0')) {
+    return { kind: 'none' };
+  }
+  const leading = text.replace(/^[ \t]+/, '');
+  if (!leading.startsWith('/')) return { kind: 'none' };
+  const firstToken = /^\S+/.exec(leading)?.[0] ?? '';
+  if (!COMMAND_LIKE_TOKEN.test(firstToken)) return { kind: 'none' };
+  // `/cdx`, `/cd-foo` and other /cd-prefixed tokens keep current behavior.
+  if (firstToken.startsWith('/cd')) return { kind: 'none' };
+  const trimmed = text.replace(LOCAL_COMMAND_EDGE_SPACES, '');
+  if (trimmed === '/help') return { kind: 'local', command: 'help' };
+  if (trimmed === '/status') return { kind: 'local', command: 'status' };
+  const boundary = trimmed.startsWith('/help')
+    ? trimmed[5]
+    : trimmed.startsWith('/status')
+      ? trimmed[7]
+      : undefined;
+  if (boundary === ' ' || boundary === '\t') {
+    return { kind: 'unknown', reason: 'invalid' };
+  }
+  return { kind: 'unknown', reason: 'unknown' };
+}
+
 /**
  * Mirror the Chat module's `/cd` token boundaries for Web classification only.
  * This never resolves, expands or executes the path; the server remains the

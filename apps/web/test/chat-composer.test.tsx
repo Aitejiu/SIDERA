@@ -17,6 +17,9 @@ function renderComposer(overrides: Partial<Parameters<typeof ChatComposer>[0]> =
     .fn<(text: string, refs: readonly ChatProjectRef[]) => Promise<void>>()
     .mockResolvedValue(undefined);
   const onStop = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+  const onSendOrdinary = vi
+    .fn<(text: string, refs: readonly ChatProjectRef[]) => Promise<void>>()
+    .mockResolvedValue(undefined);
   const props: Parameters<typeof ChatComposer>[0] = {
     value: '',
     onChange: vi.fn(),
@@ -30,6 +33,7 @@ function renderComposer(overrides: Partial<Parameters<typeof ChatComposer>[0]> =
     onCheckAttachment: vi.fn(),
     onRetryAttachment: vi.fn(),
     onSend,
+    onSendOrdinary,
     onStop,
     sending: false,
     stopping: false,
@@ -41,7 +45,7 @@ function renderComposer(overrides: Partial<Parameters<typeof ChatComposer>[0]> =
     ...overrides
   };
   const rendered = render(<ChatComposer {...props} />);
-  return { ...props, onSend, onStop, rerender: rendered.rerender };
+  return { ...props, onSend, onSendOrdinary, onStop, rerender: rendered.rerender };
 }
 
 describe('chat composer', () => {
@@ -142,6 +146,115 @@ describe('chat composer', () => {
     expect(screen.getByRole('button', { name: '发送消息' })).toBeEnabled();
   });
 
+
+  it('submits exact /help and /status as explicit local commands', async () => {
+    const help = renderComposer({ value: '  /help\t' });
+    expect(screen.getByText(/将记录本机命令 \/help/)).toBeVisible();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeEnabled();
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter', code: 'Enter' });
+    await waitFor(() => expect(help.onSend).toHaveBeenCalledWith('  /help\t', []));
+    expect(help.onSendOrdinary).not.toHaveBeenCalled();
+    cleanup();
+    const status = renderComposer({ value: '/status' });
+    fireEvent.click(screen.getByRole('button', { name: '发送消息' }));
+    await waitFor(() => expect(status.onSend).toHaveBeenCalledWith('/status', []));
+  });
+
+  it('blocks a local command with refs or attachments without dropping them', () => {
+    const attachment: ChatDraftAttachment = {
+      clientUploadId: 'ready-id',
+      filename: 'notes.txt',
+      contentType: 'text/plain',
+      sizeBytes: 4,
+      attachmentId: 'attachment-id',
+      sha256: 'a'.repeat(64),
+      status: 'ready'
+    };
+    renderComposer({ value: '/help', projectRefs: [{ relativePath: 'README.md' }] });
+    expect(screen.getByText(/本机命令不能附带项目引用或附件/)).toBeVisible();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+    cleanup();
+    renderComposer({ value: '/status', attachments: [attachment] });
+    expect(screen.getByText(/本机命令不能附带项目引用或附件/)).toBeVisible();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+  });
+
+  it('requires a deliberate ordinary-message action for unknown or malformed commands', async () => {
+    const refs: ChatProjectRef[] = [{ relativePath: 'README.md', lineStart: 1, lineEnd: 2 }];
+    const first = renderComposer({ value: '/deploy now', projectRefs: refs });
+    expect(screen.getByText(/命令样式的输入/)).toBeVisible();
+    const send = screen.getByRole('button', { name: '发送消息' });
+    expect(send).toBeDisabled();
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter', code: 'Enter' });
+    expect(first.onSend).not.toHaveBeenCalled();
+    expect(first.onSendOrdinary).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '作为普通消息发送' }));
+    await waitFor(() =>
+      expect(first.onSendOrdinary).toHaveBeenCalledWith('/deploy now', refs)
+    );
+    expect(first.onSend).not.toHaveBeenCalled();
+
+    cleanup();
+    const malformed = renderComposer({ value: '/help now' });
+    expect(screen.getByRole('button', { name: '作为普通消息发送' })).toBeVisible();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter', code: 'Enter' });
+    expect(malformed.onSend).not.toHaveBeenCalled();
+    expect(malformed.onSendOrdinary).not.toHaveBeenCalled();
+  });
+
+  it('drops the ordinary-message action when the command-like draft is replaced', () => {
+    const { rerender, onSendOrdinary } = renderComposer({ value: '/deploy now' });
+    expect(screen.getByRole('button', { name: '作为普通消息发送' })).toBeVisible();
+    rerender(
+      <ChatComposer
+        value="普通消息"
+        onChange={() => undefined}
+        projectRefs={[]}
+        onProjectRefsChange={() => undefined}
+        projectContext={{ authorized: true }}
+        draftUnsaved={false}
+        attachments={[]}
+        onFiles={() => undefined}
+        onRemoveAttachment={() => undefined}
+        onCheckAttachment={() => undefined}
+        onRetryAttachment={() => undefined}
+        onSend={async () => undefined}
+        onSendOrdinary={onSendOrdinary}
+        onStop={async () => undefined}
+        sending={false}
+        stopping={false}
+        running={false}
+        disabled={false}
+        error={null}
+        blockedReason={null}
+        roleName="测试角色"
+      />
+    );
+    expect(screen.queryByRole('button', { name: '作为普通消息发送' })).toBeNull();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeEnabled();
+  });
+
+  it('keeps /usr/bin and /cdx as ordinary messages and disables priority for local commands', () => {
+    const binary = renderComposer({ value: '/usr/bin/env node' });
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeEnabled();
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter', code: 'Enter' });
+    expect(binary.onSend).toHaveBeenCalledWith('/usr/bin/env node', []);
+    cleanup();
+    const cdx = renderComposer({ value: '/cdx later' });
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeEnabled();
+    cleanup();
+    const local = renderComposer({
+      value: '/help',
+      running: true,
+      interruptEligible: true,
+      onInterruptAndSend: async () => undefined
+    });
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeEnabled();
+    expect(
+      screen.getByRole('button', { name: '中断并发送当前消息' })
+    ).toBeDisabled();
+  });
 
   it('blocks only sending while an unconfirmed submission is owned', () => {
     renderComposer({ value: '待核对文本', blockedReason: '上次发送结果未确认，请先核对原提交' });
