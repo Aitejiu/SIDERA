@@ -733,8 +733,7 @@ export class ChatServiceImpl implements ChatService {
       if (
         receipt === undefined ||
         receipt.commandId !== request.commandId ||
-        receipt.chatId !== chatId ||
-        receipt.status !== 'accepted'
+        receipt.chatId !== chatId
       ) {
         throw new ChatModuleError(
           'operation_conflict',

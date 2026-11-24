@@ -379,6 +379,53 @@ async function localRecords(service: ChatService, chatId: string): Promise<ChatR
   return records.filter((record) => record.kind === 'local_command');
 }
 
+async function readSseFrame(
+  reader: { read(): Promise<{ done: boolean; value?: Uint8Array }> },
+  predicate: (record: ChatRecord) => boolean,
+  timeoutMs = 3000
+): Promise<{ id: number; data: ChatRecord }> {
+  let buffer = '';
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('SSE frame timed out')), timeoutMs);
+  });
+  try {
+    for (;;) {
+      const blocks = buffer.split('\n\n');
+      buffer = blocks.pop() ?? '';
+      for (const block of blocks) {
+        let id: number | undefined;
+        let data: ChatRecord | undefined;
+        for (const line of block.split('\n')) {
+          if (line.startsWith('id: ')) id = Number(line.slice(4));
+          if (line.startsWith('data: ')) {
+            try {
+              const parsed = JSON.parse(line.slice(6)) as unknown;
+              if (
+                parsed !== null &&
+                typeof parsed === 'object' &&
+                Number.isInteger((parsed as { sequence?: unknown }).sequence)
+              ) {
+                data = parsed as ChatRecord;
+              }
+            } catch {
+              // Wait for a complete frame.
+            }
+          }
+        }
+        if (id !== undefined && data !== undefined && predicate(data)) {
+          return { id, data };
+        }
+      }
+      const step = await Promise.race([reader.read(), timeout]);
+      if (step.done) throw new Error('SSE ended before the expected frame');
+      buffer += new TextDecoder().decode(step.value, { stream: true });
+    }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 afterEach(async () => {
   for (const app of APPS.splice(0).reverse()) await app.close();
   for (const service of SERVICES.splice(0).reverse()) await service.close();
@@ -624,14 +671,17 @@ describe('W11 E1 deterministic local commands', () => {
     const beforeRecords = recordCount(run.db, run.chatId);
     const beforeControls = controlCount(run.db, run.chatId);
     const published: ChatRecord[] = [];
-    let duringNotification: { records: number; controls: number; sequence: number } | undefined;
+    let duringNotification:
+      | { records: number; controls: number; sequence: number; inTransaction: boolean }
+      | undefined;
     const unsubscribe = run.service.subscribeRecords(run.chatId, (record) => {
       if (record.kind !== 'local_command') return;
       published.push(record);
       duringNotification = {
         records: recordCount(run.db, run.chatId),
         controls: controlCount(run.db, run.chatId),
-        sequence: record.sequence
+        sequence: record.sequence,
+        inTransaction: run.db.db.inTransaction
       };
     });
     try {
@@ -644,7 +694,8 @@ describe('W11 E1 deterministic local commands', () => {
       expect(duringNotification).toEqual({
         records: beforeRecords + 1,
         controls: beforeControls + 1,
-        sequence: left.record.sequence
+        sequence: left.record.sequence,
+        inTransaction: false
       });
       expect(published).toHaveLength(1);
       expect(published[0]!.sequence).toBe(left.record.sequence);
@@ -1037,16 +1088,18 @@ describe('W11 E1 local command HTTP route', () => {
     );
     expect(sseResponse.status).toBe(200);
     const sseReader = sseResponse.body!.getReader();
-    let sseText = '';
-    while (!sseText.includes('local_command')) {
-      const step = await sseReader.read();
-      if (step.done) break;
-      sseText += new TextDecoder().decode(step.value, { stream: true });
+    try {
+      const frame = await readSseFrame(
+        sseReader,
+        (record) => record.kind === 'local_command'
+      );
+      expect(frame.id).toBe(validBody.data.record.sequence);
+      expect(frame.data).toEqual(validBody.data.record);
+      expect(served.nextSequence).toBe(frame.id);
+    } finally {
+      sseController.abort();
+      await sseReader.cancel().catch(() => undefined);
     }
-    expect(sseText).toContain(`"sequence":${validBody.data.record.sequence}`);
-    expect(sseText).toContain(validBody.data.commandId);
-    sseController.abort();
-    await sseReader.cancel().catch(() => undefined);
 
     const duplicate = await inject(
       `/api/chats/${chat.chatId}/local-commands`,

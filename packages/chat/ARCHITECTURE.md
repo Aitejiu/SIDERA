@@ -64,11 +64,12 @@ or arguments on a recognized token are `local_command_invalid`; other text is
 `local_command_unknown`; neither claims an operation. `/cd` parsing, messages,
 attachments and the queue are unchanged.
 
-One synchronous Chat transaction reads the existing operation binding first,
-then the Chat row, current input and exact pending count. Exact raw-text replay
-returns the original committed `local_command` record as `duplicate` even after
-archive; a different raw text, another Chat or a stop/priority/approval binding
-is `operation_conflict`. A fresh active request appends one sequenced
+One synchronous Chat transaction reads the Chat row first (so a missing Chat is
+404 even with an occupied commandId), then the existing operation binding, then
+the current input and exact pending count. Exact raw-text replay returns the
+original committed `local_command` record as `duplicate` even after archive; a
+different raw text, another Chat or a stop/priority/approval binding is
+`operation_conflict`. A fresh active request appends one sequenced
 `chat_records` row (kind `local_command`, data schema
 `workbench.chat-local-command.v1`, command and result) and inserts one immutable
 `chat_controls` receipt under the same commandId. It changes no Chat revision,
