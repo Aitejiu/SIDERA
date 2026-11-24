@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
+import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import type { CatalogService } from '@workbench/catalog';
@@ -13,7 +14,10 @@ import {
   type ChatService
 } from '@workbench/chat';
 import {
+  LocalOwnerRuntimeAuthorizer,
   WORKBENCH_CONTRACT_VERSION,
+  createRuntimeModule,
+  runtimeMigrations,
   type ApprovalReply,
   type ExecutionEventPage,
   type ExecutionRecoveryReceipt,
@@ -23,7 +27,9 @@ import {
   type ExecutionState,
   type NativeSessionRef,
   type RuntimeExecutionGateway,
+  type RuntimeDatabase,
   type RuntimeExecutionRequest,
+  type RuntimeSecretReader,
   type RuntimeSessionMoveSubmission,
   type RuntimeSessionMoveVerification,
   type RuntimeSessionMoveVerificationRequest,
@@ -31,6 +37,8 @@ import {
   type Uuid
 } from '@workbench/runtime';
 
+import { CREDENTIAL_ID, FakeSpawner, SCOPE_ID, SECRET } from '../../../packages/runtime/test/native-fixtures.js';
+import { createExecutionNativeServer } from '../../../packages/runtime/test/execution-fixtures.js';
 import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
 import { openDatabase, type DatabaseHandle } from '../src/storage/database.js';
 
@@ -102,7 +110,15 @@ class ApprovalGateway implements RuntimeExecutionGateway {
   readonly refs = new Map<string, NativeSessionRef>();
   readonly eventPages = new Map<string, ExecutionEventPage['events']>();
   readonly receipts = new Map<string, ExecutionStartReceipt>();
-  replyMode: 'ok' | 'unknown' | 'not_found' | 'conflict' | 'terminal' | 'error' = 'ok';
+  replyMode:
+    | 'ok'
+    | 'unknown'
+    | 'not_found'
+    | 'conflict'
+    | 'terminal'
+    | 'error'
+    | 'reject_undefined'
+    | 'silent' = 'ok';
   replyReason: string | undefined;
   replyGate: Promise<void> | undefined;
   replyEntered: Promise<void> | undefined;
@@ -220,6 +236,8 @@ class ApprovalGateway implements RuntimeExecutionGateway {
     this.#enteredReply?.();
     this.#enteredReply = undefined;
     if (this.replyGate !== undefined) await this.replyGate;
+    if (this.replyMode === 'silent') return;
+    if (this.replyMode === 'reject_undefined') throw undefined;
     if (this.replyMode === 'unknown') {
       throw Object.assign(new Error('lost'), {
         reasonCode: this.replyReason ?? 'approval_reply_unknown'
@@ -425,6 +443,132 @@ async function httpSetup() {
     gateway,
     workbench,
     chatId: chat.chatId,
+    inputId: started.currentInputId!,
+    executionId: started.currentExecutionId!
+  };
+}
+
+const NATIVE_MODEL = {
+  providerId: 'opencode-go',
+  modelId: 'deepseek-v4.1-flash',
+  variant: 'max'
+} as const;
+
+async function nativeRuntimeSetup() {
+  const dataDir = temporaryDirectory();
+  const runtimeDb = new Database(':memory:');
+  for (const migration of runtimeMigrations) {
+    for (const statement of migration.statements) runtimeDb.exec(statement);
+  }
+  const spawner = new FakeSpawner();
+  let next = 0;
+  const server = createExecutionNativeServer(dataDir, spawner, {
+    onPrompt(context) {
+      const permission = {
+        id: 'perm_native_1',
+        sessionID: context.session.id,
+        action: 'file.write',
+        resources: ['notes.txt']
+      };
+      context.addPermission(permission);
+      context.emit({ type: 'permission.asked', data: permission });
+    }
+  });
+  const runtime = createRuntimeModule({
+    database: runtimeDb as unknown as RuntimeDatabase,
+    dataRoot: path.join(dataDir, 'runtime'),
+    probeVersion: async () => 'v2.2.7',
+    secretReader: {
+      async read(_context, credentialId) {
+        return { credentialId, version: 7, value: SECRET };
+      }
+    } satisfies RuntimeSecretReader,
+    authorizer: new LocalOwnerRuntimeAuthorizer(),
+    processSpawner: spawner,
+    findFreePort: async () => spawner.nextPort(),
+    fetchImpl: server.fetchImpl,
+    metadataPollIntervalMs: 1,
+    moveConfirmIntervalMs: 1,
+    idFactory: () => `00000000-0000-4000-b000-${String(++next).padStart(12, '0')}`
+  });
+  const installation = await runtime.installations.register({
+    executablePath: '/tmp/opencode-w11-d1-approval'
+  });
+  const nativeCatalog = {
+    async getRole(reference: { roleId: string }) {
+      return {
+        roleId: reference.roleId,
+        name: 'Native approval fixture',
+        description: '',
+        instructions: '',
+        revision: 1,
+        createdAt: '2026-11-24T00:00:00.000Z',
+        updatedAt: '2026-11-24T00:00:00.000Z',
+        archived: false,
+        resources: [],
+        missing: [],
+        runnable: true
+      };
+    },
+    async resolveExecution(request: { roleRef: { roleId: string; revision: number } }) {
+      return {
+        role: request.roleRef,
+        runtimeId: installation.runtimeId,
+        scopeId: SCOPE_ID,
+        settings: {
+          roleRevision: request.roleRef.revision,
+          scopeId: SCOPE_ID,
+          model: NATIVE_MODEL,
+          instructions: [],
+          skills: [],
+          mcp: [],
+          credentialIds: [CREDENTIAL_ID]
+        },
+        configHash: 'native-approval-fixture',
+        fieldSources: {},
+        runnable: true,
+        missing: []
+      };
+    }
+  } as unknown as CatalogService;
+  const handle = openChatHandle(dataDir);
+  const service = createChatModule({
+    database: handle.db as unknown as ChatDatabase,
+    catalog: nativeCatalog,
+    runtime: runtime.executions,
+    defaultWorkspaceDirectory: dataDir,
+    pollIntervalMs: 10
+  }).service;
+  services.push(service);
+  const chat = await service.create({ roleId: ROLE_ID, title: 'Native approval chat' });
+  const targetInputId = inputId();
+  await service.submit(chat.chatId, {
+    inputId: targetInputId,
+    kind: 'message',
+    text: 'native approval target'
+  });
+  const started = await waitFor(async () => {
+    const current = await service.read(chat.chatId);
+    return current.currentExecutionId === undefined ? undefined : current;
+  });
+  await waitFor(async () => {
+    const page = await service.records(chat.chatId, 0, 100);
+    return page.records.some(
+      (record) =>
+        record.kind === 'approval' &&
+        record.data.requestId === 'perm_native_1' &&
+        record.data.status === 'pending'
+    )
+      ? true
+      : undefined;
+  });
+  return {
+    runtime,
+    runtimeDb,
+    server,
+    handle,
+    service,
+    chat,
     inputId: started.currentInputId!,
     executionId: started.currentExecutionId!
   };
@@ -643,6 +787,100 @@ describe('W11-D1 Chat-scoped approval replies', () => {
     expect(fixture.gateway.replies).toHaveLength(1);
   });
 
+  it('settles the captured reservation when a caller mutates its request object', async () => {
+    const fixture = await setup();
+    fixture.gateway.emitApproval(fixture.executionId, SECOND_REQUEST_ID, 'pending');
+    await waitFor(async () =>
+      (await fixture.service.records(fixture.chat.chatId, 0, 100)).records.some(
+        (record) =>
+          record.kind === 'approval' &&
+          record.data.requestId === SECOND_REQUEST_ID &&
+          record.data.status === 'pending'
+      )
+        ? true
+        : undefined
+    );
+    fixture.gateway.holdNextReply();
+    const firstRequest = replyRequest(fixture.executionId, fixture.inputId);
+    const firstOperation = firstRequest.operationId;
+    const secondRequest = replyRequest(fixture.executionId, fixture.inputId);
+    const secondOperation = secondRequest.operationId;
+    const first = fixture.service.replyApproval(
+      fixture.chat.chatId,
+      REQUEST_ID,
+      firstRequest
+    );
+    await fixture.gateway.replyEntered!;
+    const second = fixture.service.replyApproval(
+      fixture.chat.chatId,
+      SECOND_REQUEST_ID,
+      secondRequest
+    );
+    await waitFor(async () => (fixture.gateway.replies.length === 2 ? true : undefined));
+    (firstRequest as { operationId: string }).operationId = secondOperation;
+    fixture.gateway.releaseReply();
+    const [firstReceipt, secondReceipt] = await Promise.all([first, second]);
+    expect(firstReceipt).toMatchObject({
+      operationId: firstOperation,
+      requestId: REQUEST_ID,
+      status: 'accepted'
+    });
+    expect(secondReceipt).toMatchObject({
+      operationId: secondOperation,
+      requestId: SECOND_REQUEST_ID,
+      status: 'accepted'
+    });
+    const rows = fixture.handle.db
+      .prepare(
+        `SELECT operation_id, status FROM chat_controls
+         WHERE operation_id IN (?, ?)`
+      )
+      .all(firstOperation, secondOperation) as Array<{
+      operation_id: string;
+      status: string;
+    }>;
+    expect(rows).toHaveLength(2);
+    expect(rows.every((row) => row.status === 'accepted')).toBe(true);
+    expect(fixture.gateway.replies).toHaveLength(2);
+  });
+
+  it('refuses a persisted terminal current state inside the admission transaction', async () => {
+    const fixture = await setup();
+    fixture.handle.db
+      .prepare('UPDATE chat_chats SET current_execution_state = ? WHERE chat_id = ?')
+      .run('succeeded', fixture.chat.chatId);
+    await expect(
+      fixture.service.replyApproval(
+        fixture.chat.chatId,
+        REQUEST_ID,
+        replyRequest(fixture.executionId, fixture.inputId)
+      )
+    ).rejects.toMatchObject({ reasonCode: 'execution_terminal' });
+    expect(fixture.gateway.replies).toHaveLength(0);
+    const controls = fixture.handle.db
+      .prepare(`SELECT COUNT(*) AS total FROM chat_controls WHERE kind = 'approval'`)
+      .get() as { total: number };
+    expect(controls.total).toBe(0);
+  });
+
+  it('lets the transaction own nonexistent-chat and reused-operation precedence', async () => {
+    const fixture = await setup();
+    const nonexistentChat = randomUUID();
+    const fresh = replyRequest(fixture.executionId, fixture.inputId);
+    await expect(
+      fixture.service.replyApproval(nonexistentChat, REQUEST_ID, fresh)
+    ).rejects.toMatchObject({ reasonCode: 'approval_not_current' });
+    expect(fixture.gateway.replies).toHaveLength(0);
+
+    const admitted = replyRequest(fixture.executionId, fixture.inputId);
+    await fixture.service.replyApproval(fixture.chat.chatId, REQUEST_ID, admitted);
+    expect(fixture.gateway.replies).toHaveLength(1);
+    await expect(
+      fixture.service.replyApproval(nonexistentChat, REQUEST_ID, admitted)
+    ).rejects.toMatchObject({ reasonCode: 'approval_reply_conflict' });
+    expect(fixture.gateway.replies).toHaveLength(1);
+  });
+
   it('keeps unknown reserved across close/reopen and never touches a successor', async () => {
     const fixture = await setup();
     fixture.gateway.holdNextReply();
@@ -771,6 +1009,107 @@ describe('W11-D1 Chat-scoped approval replies', () => {
       }
       expect(fixture.gateway.replies).toHaveLength(1);
     }
+  });
+
+  it('persists unknown for a reasonless rejected gateway call', async () => {
+    const fixture = await httpSetup();
+    fixture.gateway.replyMode = 'reject_undefined';
+    const body = approvalBody(fixture.executionId, fixture.inputId);
+    const response = await inject(
+      fixture.workbench,
+      'POST',
+      `/api/chats/${fixture.chatId}/approvals/${REQUEST_ID}/reply`,
+      body
+    );
+    expect(response.statusCode).toBe(202);
+    expect(response.json().data).toMatchObject({
+      operationId: body.operationId,
+      status: 'unknown',
+      reasonCode: 'approval_reply_unknown'
+    });
+    const row = fixture.workbench.database.db
+      .prepare('SELECT status, receipt_json FROM chat_controls WHERE operation_id = ?')
+      .get(body.operationId) as { status: string; receipt_json: string };
+    expect(row.status).toBe('unknown');
+    expect(JSON.parse(row.receipt_json)).toMatchObject({
+      status: 'unknown',
+      reasonCode: 'approval_reply_unknown'
+    });
+    const replay = await inject(
+      fixture.workbench,
+      'POST',
+      `/api/chats/${fixture.chatId}/approvals/${REQUEST_ID}/reply`,
+      body
+    );
+    expect(replay.statusCode).toBe(202);
+    expect(replay.json().data.status).toBe('unknown');
+    expect(replay.json().data.reasonCode).toBe('approval_reply_unknown');
+    expect(fixture.gateway.replies).toHaveLength(1);
+  });
+
+  it('sanitizes unknown gateway reasons across receipt, SQLite and replay', async () => {
+    const fixture = await httpSetup();
+    const marker = 'RAW_UPSTREAM_MARKER_9f41c2';
+    fixture.gateway.replyMode = 'error';
+    fixture.gateway.replyReason = marker;
+    const body = approvalBody(fixture.executionId, fixture.inputId);
+    const response = await inject(
+      fixture.workbench,
+      'POST',
+      `/api/chats/${fixture.chatId}/approvals/${REQUEST_ID}/reply`,
+      body
+    );
+    expect(response.statusCode).toBe(202);
+    expect(response.json().data).toMatchObject({
+      status: 'unknown',
+      reasonCode: 'approval_reply_unknown'
+    });
+    expect(JSON.stringify(response.json())).not.toContain(marker);
+    const row = fixture.workbench.database.db
+      .prepare('SELECT status, receipt_json FROM chat_controls WHERE operation_id = ?')
+      .get(body.operationId) as { status: string; receipt_json: string };
+    expect(row.status).toBe('unknown');
+    expect(row.receipt_json).not.toContain(marker);
+    const replay = await inject(
+      fixture.workbench,
+      'POST',
+      `/api/chats/${fixture.chatId}/approvals/${REQUEST_ID}/reply`,
+      body
+    );
+    expect(replay.statusCode).toBe(202);
+    expect(replay.json().data.reasonCode).toBe('approval_reply_unknown');
+    expect(JSON.stringify(replay.json())).not.toContain(marker);
+    const records = await inject(fixture.workbench, 'GET', `/api/chats/${fixture.chatId}/records`);
+    expect(JSON.stringify(records.json())).not.toContain(marker);
+    expect(fixture.gateway.replies).toHaveLength(1);
+  });
+
+  it('returns accepted without fabricating a replied record for a silent gateway call', async () => {
+    const fixture = await httpSetup();
+    fixture.gateway.replyMode = 'silent';
+    const body = approvalBody(fixture.executionId, fixture.inputId);
+    const response = await inject(
+      fixture.workbench,
+      'POST',
+      `/api/chats/${fixture.chatId}/approvals/${REQUEST_ID}/reply`,
+      body
+    );
+    expect(response.statusCode).toBe(202);
+    expect(response.json().data).toMatchObject({ status: 'accepted' });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const records = await inject(fixture.workbench, 'GET', `/api/chats/${fixture.chatId}/records`);
+    const approvalRecords = (records.json().data.records as Array<{
+      kind: string;
+      data: Record<string, unknown>;
+    }>).filter(
+      (record) => record.kind === 'approval' && record.data.requestId === REQUEST_ID
+    );
+    expect(approvalRecords.some((record) => record.data.status === 'replied')).toBe(false);
+    expect(approvalRecords.at(-1)?.data.status).toBe('pending');
+    const chat = await inject(fixture.workbench, 'GET', `/api/chats/${fixture.chatId}`);
+    expect(chat.json().data.queuePaused).toBe(false);
+    expect(chat.json().data.currentExecutionId).toBe(fixture.executionId);
+    expect(fixture.gateway.replies).toHaveLength(1);
   });
 
   it('serves the exact HTTP contract, stable errors and authoritative readback', async () => {
@@ -1045,5 +1384,90 @@ describe('W11-D1 Chat-scoped approval replies', () => {
     expect(freshAfterArchive.statusCode).toBe(409);
     expect(freshAfterArchive.json().error).toBe('chat_archived');
     expect(fixture.gateway.replies).toHaveLength(1);
+  });
+
+  it('proves one pinned native permission reply through the real Runtime path', async () => {
+    const fixture = await nativeRuntimeSetup();
+    try {
+      const request = replyRequest(fixture.executionId, fixture.inputId);
+      const first = await fixture.service.replyApproval(
+        fixture.chat.chatId,
+        'perm_native_1',
+        request
+      );
+      expect(first.status).toBe('accepted');
+      expect(fixture.server.replies).toHaveLength(1);
+      expect(fixture.server.replies[0]).toMatchObject({
+        requestId: 'perm_native_1',
+        body: { decision: 'once' }
+      });
+      await waitFor(async () =>
+        (await fixture.service.records(fixture.chat.chatId, 0, 100)).records.some(
+          (record) =>
+            record.kind === 'approval' &&
+            record.data.requestId === 'perm_native_1' &&
+            record.data.status === 'replied'
+        )
+          ? true
+          : undefined
+      );
+
+      const replay = await fixture.service.replyApproval(
+        fixture.chat.chatId,
+        'perm_native_1',
+        request
+      );
+      expect(replay.status).toBe('accepted');
+      expect(fixture.server.replies).toHaveLength(1);
+
+      // Chat-side stale pending evidence: Runtime has no matching live native
+      // permission, so its own guard must refuse without a second native reply.
+      const nextSequence = (
+        fixture.handle.db
+          .prepare(
+            'SELECT COALESCE(MAX(sequence), 0) + 1 AS next FROM chat_records WHERE chat_id = ?'
+          )
+          .get(fixture.chat.chatId) as { next: number }
+      ).next;
+      fixture.handle.db
+        .prepare(
+          `INSERT INTO chat_records
+           (chat_id, sequence, kind, data_json, execution_id, created_at)
+           VALUES (?, ?, 'approval', ?, ?, ?)`
+        )
+        .run(
+          fixture.chat.chatId,
+          nextSequence,
+          JSON.stringify({
+            requestId: 'perm_chat_stale',
+            action: 'file.write',
+            resources: ['other.txt'],
+            status: 'pending'
+          }),
+          fixture.executionId,
+          new Date().toISOString()
+        );
+      await expect(
+        fixture.service.replyApproval(
+          fixture.chat.chatId,
+          'perm_chat_stale',
+          replyRequest(fixture.executionId, fixture.inputId)
+        )
+      ).rejects.toMatchObject({ reasonCode: 'approval_not_found' });
+      expect(fixture.server.replies).toHaveLength(1);
+      await expect(
+        fixture.service.replyApproval(fixture.chat.chatId, 'perm_native_1', request)
+      ).resolves.toMatchObject({ status: 'accepted', requestId: 'perm_native_1' });
+      expect(fixture.server.replies).toHaveLength(1);
+    } finally {
+      await fixture.service.close().catch(() => undefined);
+      try {
+        fixture.handle.close();
+      } catch {
+        // already closed
+      }
+      await fixture.runtime.close();
+      fixture.runtimeDb.close();
+    }
   });
 });

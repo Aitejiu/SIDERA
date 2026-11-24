@@ -129,6 +129,11 @@ const DEFINITIVE_APPROVAL_REFUSALS: ReadonlySet<string> = new Set([
   'local_owner_required',
   'runtime_preparation_denied'
 ]);
+const UNKNOWN_APPROVAL_REASONS: ReadonlySet<string> = new Set([
+  'approval_reply_unknown',
+  'approval_session_unavailable',
+  'approval_state_unavailable'
+]);
 function approvalError(reasonCode: string): ChatModuleError {
   switch (reasonCode) {
     case 'approval_not_found':
@@ -1681,7 +1686,6 @@ export class ChatServiceImpl implements ChatService {
         'invalid_request'
       );
     }
-    this.#chat(chatId);
     const requestHash = approvalRequestHash({
       chatId,
       inputId: request.expectedCurrentInputId,
@@ -1709,6 +1713,9 @@ export class ChatServiceImpl implements ChatService {
     if (begun.status === 'archived') {
       throw approvalError('chat_archived');
     }
+    if (begun.status === 'terminal') {
+      throw approvalError('execution_terminal');
+    }
     if (begun.status === 'not_found') {
       throw approvalError('approval_not_found');
     }
@@ -1721,37 +1728,40 @@ export class ChatServiceImpl implements ChatService {
     if (begun.status === 'replay') return begun.receipt;
 
     const captured = begun.receipt;
-    let failure: unknown;
+    let rejection: { readonly error: unknown } | undefined;
     let started: Promise<void>;
     try {
-      started = this.#runtime.replyApproval(request.executionId, {
-        operationId: request.operationId,
-        requestId,
-        decision
+      started = this.#runtime.replyApproval(captured.executionId, {
+        operationId: captured.operationId,
+        requestId: captured.requestId,
+        decision: captured.decision
       });
     } catch (error) {
-      failure = error;
+      rejection = { error };
       started = Promise.resolve();
     }
     const wait = started.then(
       () => undefined,
       (error) => {
-        failure = error;
+        rejection = { error };
       }
     );
     const closed = await this.#closedFirst(wait);
     if (closed || this.#closed) return captured;
-    if (failure !== undefined) {
-      const reasonCode = errorReason(failure, 'approval_reply_unknown');
-      if (DEFINITIVE_APPROVAL_REFUSALS.has(reasonCode)) {
-        this.#store.completeApprovalReply(request.operationId, 'rejected', reasonCode);
-        throw approvalError(reasonCode);
+    if (rejection !== undefined) {
+      const rawReason = errorReason(rejection.error, 'approval_reply_unknown');
+      if (DEFINITIVE_APPROVAL_REFUSALS.has(rawReason)) {
+        this.#store.completeApprovalReply(captured.operationId, 'rejected', rawReason);
+        throw approvalError(rawReason);
       }
-      this.#store.completeApprovalReply(request.operationId, 'unknown', reasonCode);
+      const reasonCode = UNKNOWN_APPROVAL_REASONS.has(rawReason)
+        ? rawReason
+        : 'approval_reply_unknown';
+      this.#store.completeApprovalReply(captured.operationId, 'unknown', reasonCode);
       return { ...captured, status: 'unknown', reasonCode };
     }
     const completed = this.#store.completeApprovalReply(
-      request.operationId,
+      captured.operationId,
       'accepted'
     );
     return completed ?? captured;

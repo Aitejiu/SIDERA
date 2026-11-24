@@ -107,6 +107,12 @@ export interface ChatControlRow {
   readonly updatedAt: string;
 }
 
+const TERMINAL_EXECUTION_STATES: ReadonlySet<string> = new Set([
+  'succeeded',
+  'failed',
+  'interrupted'
+]);
+
 export interface ChatDirectoryCommandRow {
   readonly inputId: string;
   readonly chatId: string;
@@ -2195,10 +2201,11 @@ export class ChatStore {
     | { readonly status: 'conflict' }
     | { readonly status: 'not_current' }
     | { readonly status: 'archived' }
+    | { readonly status: 'terminal' }
     | { readonly status: 'not_found' } {
     return this.#db.transaction(() => {
       const inspectExisting = (existing: ChatControlRow) => {
-        if (existing.kind !== 'approval' || existing.requestHash !== input.requestHash) {
+        if (existing.kind !== 'approval') {
           return { status: 'conflict' } as const;
         }
         const receipt = parseApprovalControlReceipt(existing.receiptJson);
@@ -2237,6 +2244,12 @@ export class ChatStore {
       ) {
         return { status: 'not_current' } as const;
       }
+      if (
+        chat.currentExecutionState !== undefined &&
+        TERMINAL_EXECUTION_STATES.has(chat.currentExecutionState)
+      ) {
+        return { status: 'terminal' } as const;
+      }
       const approvalControls = this.#db
         .prepare(
           `SELECT * FROM chat_controls
@@ -2245,7 +2258,6 @@ export class ChatStore {
         .all(input.chatId, input.executionId)
         .map(controlRow);
       for (const control of approvalControls) {
-        if (control.operationId === input.operationId) continue;
         const receipt = parseApprovalControlReceipt(control.receiptJson);
         if (receipt?.requestId !== input.requestId) continue;
         if (control.status === 'rejected') {
