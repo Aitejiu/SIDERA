@@ -2360,6 +2360,7 @@ describe('W10 D1 draft recovery boundaries', () => {
     expect(control[2]).toMatchObject({ expectedCurrentInputId: EXPECTED });
     expect(screen.getByText(/中断请求已受理；优先消息已选中/)).toBeVisible();
     expect(getPriorityControl(chatValue.chatId)).toBeNull();
+    expect(document.activeElement).toHaveAttribute('aria-label', '停止当前轮');
   });
 
   it('promotes an existing pending row without submitting its contents again', async () => {
@@ -2678,20 +2679,37 @@ describe('W10 D1 draft recovery boundaries', () => {
         status: 'running',
         queueOrder: 1
       }),
-      inputView({ text: '已取消优先' })
+      inputView({ text: '批量取消优先' }),
+      {
+        ...inputView(),
+        inputId: '99999999-9999-4999-8999-999999999999',
+        text: '单条取消优先',
+        queueOrder: 3
+      }
     ];
     data.records = [
       {
         chatId: chatValue.chatId,
         sequence: 1,
         kind: 'queue.priority_cancelled',
-        data: { inputId: P_INPUT, reasonCode: 'manual_resume' },
+        data: { inputIds: [P_INPUT], reasonCode: 'manual_resume' },
+        createdAt: at
+      },
+      {
+        chatId: chatValue.chatId,
+        sequence: 2,
+        kind: 'queue.priority_cancelled',
+        data: {
+          inputId: '99999999-9999-4999-8999-999999999999',
+          reasonCode: 'input_withdrawn'
+        },
         createdAt: at
       }
     ];
     renderWorkspace(runningChat);
-    expect(screen.getByText(/优先发送已取消 · 用户继续队列/)).toBeVisible();
-    expect(screen.getByText('已取消优先')).toBeVisible();
+    expect(screen.getByText(/批量取消优先/)).toBeVisible();
+    expect(screen.getAllByText(/优先发送已取消 · 用户继续队列/).length).toBe(1);
+    expect(screen.getAllByText(/优先发送已取消 · 输入已撤回/).length).toBe(1);
   });
 
   it('shows the authoritative directory fence and offers no action on a directory row', () => {
@@ -2725,4 +2743,345 @@ describe('W10 D1 draft recovery boundaries', () => {
       screen.queryByRole('button', { name: '中断并发送：/cd ../next' })
     ).toBeNull();
   });
+  it('keeps the original check recoverable when the submit-unknown phase write fails', async () => {
+    data.chat = runningChat;
+    api.submitInput.mockRejectedValueOnce(new Error('network down'));
+    api.getInput.mockImplementation(async (_chatId: string, inputId: string) =>
+      inputView({ inputId, text: '阶段写入失败', status: 'pending' })
+    );
+    let priorityWrites = 0;
+    const original = Storage.prototype.setItem;
+    const storageSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string
+    ) {
+      if (key.startsWith('workbench.chat-priority.v1:')) {
+        priorityWrites += 1;
+        if (priorityWrites > 1) {
+          throw new DOMException('quota', 'QuotaExceededError');
+        }
+      }
+      return original.call(this, key, value);
+    });
+    const user = userEvent.setup();
+    renderWorkspace(runningChat);
+    await user.type(screen.getByLabelText('给 恢复角色 发消息'), '阶段写入失败');
+    await user.click(screen.getByRole('button', { name: '中断并发送当前消息' }));
+    await waitFor(() =>
+      expect(
+        screen.getByText('发送结果未确认：已保留原 input 身份和文本，请先核对原提交。')
+      ).toBeVisible()
+    );
+    expect(screen.getByText(/正在提交原消息/)).toBeVisible();
+    expect(getPriorityControl(chatValue.chatId)?.phase).toBe('submitting');
+    expect(getPendingSubmission(chatValue.chatId)).not.toBeNull();
+    expect(api.interruptAndSend).not.toHaveBeenCalled();
+
+    storageSpy.mockRestore();
+    await user.click(screen.getByRole('button', { name: '核对原提交' }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '继续中断并发送' })).toBeVisible()
+    );
+    expect(getPriorityControl(chatValue.chatId)?.phase).toBe('admitted');
+    expect(getPendingSubmission(chatValue.chatId)).toBeNull();
+    expect(api.interruptAndSend).not.toHaveBeenCalled();
+  });
+
+  it('does not send a control until control_pending is durable', async () => {
+    data.chat = runningChat;
+    data.inputs = [
+      inputView({
+        inputId: A_INPUT,
+        text: '当前轮',
+        status: 'running',
+        queueOrder: 1
+      }),
+      inputView({ text: '控制阶段写入' })
+    ];
+    let priorityWrites = 0;
+    const original = Storage.prototype.setItem;
+    const storageSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string
+    ) {
+      if (key.startsWith('workbench.chat-priority.v1:')) {
+        priorityWrites += 1;
+        if (priorityWrites > 1) {
+          throw new DOMException('quota', 'QuotaExceededError');
+        }
+      }
+      return original.call(this, key, value);
+    });
+    api.interruptAndSend.mockImplementation(
+      async (chatId: string, inputId: string, input: { operationId: string }) =>
+        acceptedControl(chatId, inputId, input.operationId)
+    );
+    const user = userEvent.setup();
+    renderWorkspace(runningChat);
+    await user.click(
+      screen.getByRole('button', { name: '中断并发送：控制阶段写入' })
+    );
+    await waitFor(() =>
+      expect(screen.getByText(/未能保存停止请求的发送状态/)).toBeVisible()
+    );
+    expect(api.interruptAndSend).not.toHaveBeenCalled();
+    expect(getPriorityControl(chatValue.chatId)?.phase).toBe('admitted');
+
+    storageSpy.mockRestore();
+    await user.click(screen.getByRole('button', { name: '继续中断并发送' }));
+    await waitFor(() => expect(api.interruptAndSend).toHaveBeenCalledTimes(1));
+  });
+
+  it('preserves the original control on a malformed 409 instead of treating it as a refusal', async () => {
+    data.chat = runningChat;
+    data.inputs = [
+      inputView({
+        inputId: A_INPUT,
+        text: '当前轮',
+        status: 'running',
+        queueOrder: 1
+      }),
+      inputView({ text: '畸形拒绝' })
+    ];
+    const { ApiError } = await import('../src/shared/api/client.js');
+    api.interruptAndSend.mockRejectedValue(
+      new ApiError(409, 'http_409', 'not json')
+    );
+    const user = userEvent.setup();
+    renderWorkspace(runningChat);
+    await user.click(screen.getByRole('button', { name: '中断并发送：畸形拒绝' }));
+    await waitFor(() =>
+      expect(screen.getByText(/结果未确认；原操作已保留/)).toBeVisible()
+    );
+    const intent = getPriorityControl(chatValue.chatId);
+    expect(intent?.phase).toBe('control_unknown');
+    expect(
+      screen.getByRole('button', { name: '继续原中断请求' })
+    ).toBeVisible();
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: '继续原中断请求' })
+      ).toHaveFocus()
+    );
+    expect(api.interruptAndSend).toHaveBeenCalledTimes(1);
+    api.interruptAndSend.mockImplementation(
+      async (chatId: string, inputId: string, input: { operationId: string }) =>
+        acceptedControl(chatId, inputId, input.operationId)
+    );
+    await user.click(screen.getByRole('button', { name: '继续原中断请求' }));
+    await waitFor(() => expect(api.interruptAndSend).toHaveBeenCalledTimes(2));
+    expect(api.interruptAndSend.mock.calls[1]![2]).toMatchObject({
+      operationId: intent?.operationId,
+      expectedCurrentInputId: EXPECTED
+    });
+  });
+
+  it('blocks a fresh gesture while a priority marker is selected', () => {
+    data.chat = runningChat;
+    data.inputs = [
+      inputView({
+        inputId: A_INPUT,
+        text: '当前轮',
+        status: 'running',
+        queueOrder: 1
+      }),
+      inputView({ text: '已选优先', priority: true })
+    ];
+    renderWorkspace(runningChat);
+    expect(
+      screen.queryByRole('button', { name: '中断并发送当前消息' })
+    ).toBeNull();
+    expect(
+      screen.queryByRole('button', { name: '中断并发送：已选优先' })
+    ).toBeNull();
+    expect(api.submitInput).not.toHaveBeenCalled();
+    expect(api.interruptAndSend).not.toHaveBeenCalled();
+  });
+
+  it('blocks fresh gestures while a priority marker is selected but allows exact continuation', async () => {
+    data.chat = runningChat;
+    data.inputs = [
+      inputView({
+        inputId: A_INPUT,
+        text: '当前轮',
+        status: 'running',
+        queueOrder: 1
+      }),
+      inputView({ text: '已选优先', priority: true })
+    ];
+    setPriorityControl({
+      chatId: chatValue.chatId,
+      inputId: P_INPUT,
+      expectedCurrentInputId: EXPECTED,
+      operationId: '99999999-9999-4999-8999-999999999999',
+      phase: 'admitted'
+    });
+    renderWorkspace(runningChat);
+    expect(
+      screen.queryByRole('button', { name: '中断并发送当前消息' })
+    ).toBeNull();
+    expect(
+      screen.queryByRole('button', { name: '中断并发送：已选优先' })
+    ).toBeNull();
+    expect(
+      screen.getByRole('button', { name: '继续中断并发送' })
+    ).toBeVisible();
+  });
+
+  it('retires an accepted receipt notice when readback advances to the successor', async () => {
+    data.chat = runningChat;
+    data.inputs = [
+      inputView({
+        inputId: A_INPUT,
+        text: '当前轮',
+        status: 'running',
+        queueOrder: 1
+      }),
+      inputView({ text: '回执后推进' })
+    ];
+    api.interruptAndSend.mockImplementation(
+      async (chatId: string, inputId: string, input: { operationId: string }) =>
+        acceptedControl(chatId, inputId, input.operationId)
+    );
+    const user = userEvent.setup();
+    const view = renderWorkspace(runningChat);
+    await user.click(screen.getByRole('button', { name: '中断并发送：回执后推进' }));
+    await waitFor(() =>
+      expect(screen.getByText(/中断请求已受理；优先消息已选中/)).toBeVisible()
+    );
+    data.chat = {
+      ...runningChat,
+      currentInputId: P_INPUT,
+      currentExecutionId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      currentExecutionState: 'running'
+    };
+    data.inputs = [
+      inputView({
+        inputId: A_INPUT,
+        text: '当前轮',
+        status: 'interrupted',
+        queueOrder: 1
+      }),
+      inputView({ text: '回执后推进', status: 'running' })
+    ];
+    view.rerender(workspaceElement(data.chat));
+    expect(screen.queryByText(/中断请求已受理；优先消息已选中/)).toBeNull();
+    expect(screen.getByText('回执后推进')).toBeVisible();
+  });
+
+  it('names textless rows by content and moves focus off the unmounted trigger', async () => {
+    data.chat = runningChat;
+    data.inputs = [
+      inputView({
+        inputId: A_INPUT,
+        text: '当前轮',
+        status: 'running',
+        queueOrder: 1
+      }),
+      inputView({
+        text: '',
+        queueOrder: 2,
+        attachments: [
+          {
+            attachmentId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+            chatId: chatValue.chatId,
+            clientUploadId: 'upload-note',
+            filename: 'note.txt',
+            contentType: 'text/plain',
+            sizeBytes: 4,
+            sha256: 'a'.repeat(64),
+            createdAt: at,
+            updatedAt: at
+          }
+        ]
+      }),
+      inputView({
+        inputId: '99999999-9999-4999-8999-999999999999',
+        text: '',
+        queueOrder: 3,
+        projectRefs: [
+          {
+            relativePath: 'src/app.ts',
+            lineStart: 2,
+            lineEnd: 3,
+            bytes: 12,
+            sha256: 'b'.repeat(64)
+          }
+        ]
+      })
+    ];
+    api.interruptAndSend.mockImplementation(
+      async (chatId: string, inputId: string, input: { operationId: string }) =>
+        acceptedControl(chatId, inputId, input.operationId)
+    );
+    const user = userEvent.setup();
+    renderWorkspace(runningChat);
+    expect(
+      screen.getByRole('button', { name: '中断并发送：附件：note.txt' })
+    ).toBeVisible();
+    expect(
+      screen.getByRole('button', { name: '中断并发送：引用：src/app.ts:2-3' })
+    ).toBeVisible();
+    await user.click(
+      screen.getByRole('button', { name: '中断并发送：附件：note.txt' })
+    );
+    await waitFor(() =>
+      expect(document.activeElement).toHaveAttribute('aria-label', '停止当前轮')
+    );
+  });
+
+  it('does not retarget a delayed admission ack after the displayed turn changes', async () => {
+    data.chat = runningChat;
+    let resolveSubmit: ((value: unknown) => void) | undefined;
+    api.submitInput.mockImplementation(
+      async (_chatId: string, input: { inputId: string }) =>
+        await new Promise((resolve) => {
+          resolveSubmit = () =>
+            resolve({
+              inputId: input.inputId,
+              chatId: chatValue.chatId,
+              status: 'accepted'
+            });
+        })
+    );
+    const { ApiError } = await import('../src/shared/api/client.js');
+    api.interruptAndSend.mockRejectedValue(
+      new ApiError(409, 'interrupt_target_changed', 'changed')
+    );
+    const user = userEvent.setup();
+    const view = renderWorkspace(runningChat);
+    await user.type(screen.getByLabelText('给 恢复角色 发消息'), '迟到受理');
+    await user.click(screen.getByRole('button', { name: '中断并发送当前消息' }));
+    await waitFor(() => expect(resolveSubmit).toBeDefined());
+    const submitted = (api.submitInput.mock.calls[0]![1] as { inputId: string }).inputId;
+    const changed = {
+      ...runningChat,
+      currentInputId: '99999999-9999-4999-8999-999999999999',
+      currentExecutionId: '88888888-8888-4888-8888-888888888888'
+    };
+    data.chat = changed;
+    data.inputs = [
+      inputView({
+        inputId: changed.currentInputId,
+        text: '后继轮',
+        status: 'running',
+        queueOrder: 1
+      }),
+      inputView({ inputId: submitted, text: '迟到受理', queueOrder: 2 })
+    ];
+    view.rerender(workspaceElement(changed));
+    resolveSubmit!(undefined);
+    await waitFor(() =>
+      expect(screen.getByText(/当前轮已变化，原请求没有发送/)).toBeVisible()
+    );
+    expect(api.interruptAndSend).toHaveBeenCalledTimes(1);
+    expect(api.interruptAndSend.mock.calls[0]![1]).toBe(submitted);
+    expect(api.interruptAndSend.mock.calls[0]![2]).toMatchObject({
+      expectedCurrentInputId: EXPECTED
+    });
+    expect(getPriorityControl(chatValue.chatId)).toBeNull();
+  });
+
 });

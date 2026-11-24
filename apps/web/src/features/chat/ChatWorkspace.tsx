@@ -110,6 +110,21 @@ const SETTLED_INPUT_STATUSES: ReadonlySet<string> = new Set([
   'interrupted'
 ]);
 
+function pendingTargetLabel(input: ChatInput): string {
+  const text = input.text.trim();
+  if (text !== '') return text.slice(0, 40);
+  const attachments = input.attachments?.map((attachment) => attachment.filename) ?? [];
+  if (attachments.length > 0) return `附件：${attachments.join('、')}`;
+  const refs =
+    input.projectRefs?.map((ref) =>
+      ref.lineStart === undefined
+        ? ref.relativePath
+        : `${ref.relativePath}:${ref.lineStart}-${ref.lineEnd}`
+    ) ?? [];
+  if (refs.length > 0) return `引用：${refs.join('、')}`;
+  return '排队消息';
+}
+
 function hasUnresolvedDirectoryBefore(
   turns: readonly ChatTurn[],
   input: ChatInput
@@ -164,12 +179,36 @@ function priorityConflictMessage(reasonCode: string | undefined): string {
       : reasonLabel(reasonCode) ?? '请求未被接受。';
 }
 
+const DEFINITIVE_PRIORITY_REFUSALS: ReadonlySet<string> = new Set([
+  'interrupt_target_changed',
+  'chat_not_running',
+  'input_not_found',
+  'directory_command_not_prioritizable',
+  'input_not_editable',
+  'priority_in_progress',
+  'stop_in_progress',
+  'queue_paused',
+  'operation_conflict',
+  'chat_archived',
+  'chat_not_found',
+  'invalid_request'
+]);
+
+function isDefinitivePriorityRefusal(error: ApiError): boolean {
+  return (
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.reasonCode !== '' &&
+    !error.reasonCode.startsWith('http_') &&
+    DEFINITIVE_PRIORITY_REFUSALS.has(error.reasonCode)
+  );
+}
+
 function priorityReceiptMatches(
   receipt: ChatInterruptAndSendReceipt,
   chatId: string,
   inputId: string,
-  operationId: string,
-  expectedCurrentInputId: string
+  operationId: string
 ): boolean {
   return (
     receipt !== null &&
@@ -182,8 +221,7 @@ function priorityReceiptMatches(
     receipt.stop?.operationId === operationId &&
     receipt.stop?.chatId === chatId &&
     ['accepted', 'stopped', 'failed', 'unknown'].includes(receipt.stop?.status) &&
-    ['selected', 'waiting_directory', 'consumed', 'cancelled'].includes(receipt.priority) &&
-    expectedCurrentInputId !== ''
+    ['selected', 'waiting_directory', 'consumed', 'cancelled'].includes(receipt.priority)
   );
 }
 
@@ -655,7 +693,7 @@ function ChatMessages({
                       <button
                         type="button"
                         className="quiet-button pending-priority"
-                        aria-label={`中断并发送：${turn.input.text.slice(0, 40)}`}
+                        aria-label={`中断并发送：${pendingTargetLabel(turn.input)}`}
                         onClick={() => void onInterruptPending(turn.input)}
                         disabled={
                           pendingBusy !== null || priorityBusy || turn.input.chatId !== chatId
@@ -873,10 +911,14 @@ export function ChatWorkspace({
   );
   const [priorityBusy, setPriorityBusy] = useState(false);
   const priorityBusyRef = useRef(false);
-  const priorityGestureRef = useRef<PriorityControlIntent | null>(null);
   const [priorityNotice, setPriorityNotice] = useState<string | null>(null);
+  const [priorityNoticeFor, setPriorityNoticeFor] = useState<{
+    readonly inputId: string;
+    readonly expectedCurrentInputId: string;
+  } | null>(null);
   const [priorityError, setPriorityError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const workspaceRef = useRef<HTMLElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const menuTriggerRef = useRef<HTMLButtonElement>(null);
   const renameRef = useRef<HTMLInputElement>(null);
@@ -931,18 +973,22 @@ export function ChatWorkspace({
     data.chat.status === 'active' &&
     data.chat.currentInputId !== undefined &&
     !data.chat.queuePaused;
+  const selectedPriority = data.inputs.some((input) => input.priority === true);
   const priorityCancellations = useMemo(() => {
     const cancelled = new Map<string, string>();
     for (const record of data.records) {
-      if (
-        record.kind === 'queue.priority_cancelled' &&
-        typeof record.data.inputId === 'string'
-      ) {
-        cancelled.set(
-          record.data.inputId,
-          typeof record.data.reasonCode === 'string' ? record.data.reasonCode : ''
-        );
-      }
+      if (record.kind !== 'queue.priority_cancelled') continue;
+      const reason =
+        typeof record.data.reasonCode === 'string' ? record.data.reasonCode : '';
+      const ids = [
+        ...(typeof record.data.inputId === 'string' ? [record.data.inputId] : []),
+        ...(Array.isArray(record.data.inputIds)
+          ? record.data.inputIds.filter(
+              (value): value is string => typeof value === 'string'
+            )
+          : [])
+      ];
+      for (const id of ids) cancelled.set(id, reason);
     }
     return cancelled;
   }, [data.records]);
@@ -1041,8 +1087,8 @@ export function ChatWorkspace({
     setStopNotice(null);
     setActionError(null);
     setPriorityNotice(null);
+    setPriorityNoticeFor(null);
     setPriorityError(null);
-    priorityGestureRef.current = null;
   }, [chat.chatId]);
 
   useEffect(() => {
@@ -1060,6 +1106,24 @@ export function ChatWorkspace({
       alive = false;
     };
   }, [chat.chatId, chat.directory]);
+
+  useEffect(() => {
+    const phase = priorityIntent?.phase;
+    if (
+      phase !== 'admitted' &&
+      phase !== 'submit_unknown' &&
+      phase !== 'control_unknown'
+    ) {
+      return;
+    }
+    const active = document.activeElement;
+    const root = workspaceRef.current;
+    const onFallback =
+      active === document.body ||
+      (active instanceof HTMLElement && active.classList.contains('composer__stop'));
+    if (!onFallback || root === null) return;
+    root.querySelector<HTMLButtonElement>('.notice .quiet-button')?.focus();
+  }, [priorityIntent?.phase]);
 
   useEffect(() => {
     if (directorySuggestionContextRef.current === directorySuggestionContext) return;
@@ -1667,7 +1731,7 @@ export function ChatWorkspace({
     expectedCurrentInputId: string,
     phase: PriorityControlPhase
   ): PriorityControlIntent | null => {
-    if (priorityGestureRef.current !== null || getPriorityControl(chat.chatId) !== null) {
+    if (getPriorityControl(chat.chatId) !== null) {
       setPriorityError('已有中断并发送请求尚未结算；不会生成新的操作。');
       return null;
     }
@@ -1684,7 +1748,6 @@ export function ChatWorkspace({
       );
       return null;
     }
-    priorityGestureRef.current = intent;
     return intent;
   };
 
@@ -1701,8 +1764,16 @@ export function ChatWorkspace({
     setPriorityBusy(true);
     setPriorityError(null);
     setPriorityNotice(null);
-    updatePriorityControl(chat.chatId, intent.operationId, 'control_pending');
+    setPriorityNoticeFor(null);
     try {
+      if (
+        !updatePriorityControl(chat.chatId, intent.operationId, 'control_pending')
+      ) {
+        setPriorityError(
+          '本页未能保存停止请求的发送状态；未发送。请恢复浏览器存储后显式继续原请求。'
+        );
+        return;
+      }
       const receipt = await chatApi.interruptAndSend(chat.chatId, intent.inputId, {
         operationId: intent.operationId,
         expectedCurrentInputId: intent.expectedCurrentInputId
@@ -1712,8 +1783,7 @@ export function ChatWorkspace({
           receipt,
           chat.chatId,
           intent.inputId,
-          intent.operationId,
-          intent.expectedCurrentInputId
+          intent.operationId
         )
       ) {
         updatePriorityControl(chat.chatId, intent.operationId, 'control_unknown');
@@ -1724,21 +1794,22 @@ export function ChatWorkspace({
       }
       if (receipt.stop.status === 'failed') {
         clearPriorityControl(chat.chatId, intent.operationId);
-        priorityGestureRef.current = null;
         setPriorityError(priorityReceiptMessage(receipt));
       } else if (receipt.stop.status === 'unknown') {
         updatePriorityControl(chat.chatId, intent.operationId, 'control_unknown');
         setPriorityError(priorityReceiptMessage(receipt));
       } else {
         clearPriorityControl(chat.chatId, intent.operationId);
-        priorityGestureRef.current = null;
         setPriorityNotice(priorityReceiptMessage(receipt));
+        setPriorityNoticeFor({
+          inputId: intent.inputId,
+          expectedCurrentInputId: intent.expectedCurrentInputId
+        });
       }
       await data.refresh().catch(() => undefined);
     } catch (error) {
-      if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
+      if (error instanceof ApiError && isDefinitivePriorityRefusal(error)) {
         clearPriorityControl(chat.chatId, intent.operationId);
-        priorityGestureRef.current = null;
         setPriorityError(`未能中断并发送：${priorityConflictMessage(error.reasonCode)}`);
         await data.refresh().catch(() => undefined);
       } else {
@@ -1785,9 +1856,12 @@ export function ChatWorkspace({
         data.chat.queuePaused ||
         data.chat.currentInputId !== interruptExpected ||
         getPriorityControl(chat.chatId) !== null ||
+        data.inputs.some((input) => input.priority === true) ||
         priorityBusyRef.current
       ) {
-        setPriorityError('当前轮已变化或已有未结算请求；未发送，也不会改投到后继轮。');
+        setPriorityError(
+          '当前轮已变化、已有优先消息或已有未结算请求；未发送，也不会改投到后继轮。'
+        );
         return;
       }
       setPriorityError(null);
@@ -1861,7 +1935,6 @@ export function ChatWorkspace({
     ) {
       if (pendingPriorityIntent !== null) {
         clearPriorityControl(chat.chatId, pendingPriorityIntent.operationId);
-        priorityGestureRef.current = null;
       }
       setSendError('本页未能保存原提交身份；未发送。请恢复浏览器存储后显式重试。');
       return;
@@ -1897,20 +1970,34 @@ export function ChatWorkspace({
         return;
       }
       if (receipt.status === 'accepted' || receipt.status === 'duplicate') {
-        settleAcknowledgedInput(inputId, snapshot, submittedRevision, true, refs);
         if (pendingPriorityIntent !== null) {
-          updatePriorityControl(chat.chatId, pendingPriorityIntent.operationId, 'admitted');
+          if (
+            !updatePriorityControl(
+              chat.chatId,
+              pendingPriorityIntent.operationId,
+              'admitted'
+            )
+          ) {
+            markPendingSubmissionUnknown(chat.chatId, inputId);
+            setPriorityError(
+              '原消息已受理，但本页未能保存中断并发送的继续状态；已保留原提交身份，请恢复浏览器存储后核对。'
+            );
+            return;
+          }
+          settleAcknowledgedInput(inputId, snapshot, submittedRevision, true, refs);
           await deliverPriorityControl({
             ...pendingPriorityIntent,
             phase: 'admitted'
           });
-        } else if (sendKind === 'directory_command') {
-          void data.refresh().catch(() => undefined);
+        } else {
+          settleAcknowledgedInput(inputId, snapshot, submittedRevision, true, refs);
+          if (sendKind === 'directory_command') {
+            void data.refresh().catch(() => undefined);
+          }
         }
       } else {
         if (pendingPriorityIntent !== null) {
           clearPriorityControl(chat.chatId, pendingPriorityIntent.operationId);
-          priorityGestureRef.current = null;
         }
         if (!settleAcknowledgedInput(inputId, snapshot, submittedRevision, false, refs)) {
           return;
@@ -1925,7 +2012,6 @@ export function ChatWorkspace({
       if (error instanceof ApiError && error.status === 400) {
         if (pendingPriorityIntent !== null) {
           clearPriorityControl(chat.chatId, pendingPriorityIntent.operationId);
-          priorityGestureRef.current = null;
         }
         if (!settleAcknowledgedInput(inputId, snapshot, submittedRevision, false, refs)) {
           return;
@@ -1946,12 +2032,22 @@ export function ChatWorkspace({
     }
   };
 
+  const focusPriorityFallback = () => {
+    const root = workspaceRef.current;
+    if (root === null) return;
+    const target =
+      root.querySelector<HTMLButtonElement>('.composer__stop') ??
+      root.querySelector<HTMLTextAreaElement>('.composer textarea');
+    target?.focus();
+  };
+
   const interruptDraft = async (text: string, refs: readonly ChatProjectRef[]) => {
     const expected = data.chat.currentInputId;
     if (expected === undefined || !activeTurn) {
       setPriorityError('当前没有可中断的轮次；未发送。');
       return;
     }
+    focusPriorityFallback();
     await send(text, refs, { interrupt: { expectedCurrentInputId: expected } });
   };
 
@@ -1971,10 +2067,16 @@ export function ChatWorkspace({
       setPriorityError('只有仍在排队的消息可以中断并发送。');
       return;
     }
-    if (pendingSubmission !== null || priorityIntent !== null || priorityBusyRef.current) {
-      setPriorityError('已有未结算的提交或中断请求；不会生成新的操作。');
+    if (
+      pendingSubmission !== null ||
+      priorityIntent !== null ||
+      priorityBusyRef.current ||
+      data.inputs.some((entry) => entry.priority === true)
+    ) {
+      setPriorityError('已有优先消息或未结算的提交/中断请求；不会生成新的操作。');
       return;
     }
+    focusPriorityFallback();
     const intent = beginPriorityIntent(input.inputId, expected, 'admitted');
     if (intent !== null) await deliverPriorityControl(intent);
   };
@@ -2014,9 +2116,18 @@ export function ChatWorkspace({
       if (priority?.inputId === pending.inputId) {
         if (notAccepted) {
           clearPriorityControl(chat.chatId, priority.operationId);
-          priorityGestureRef.current = null;
-        } else if (priority.phase === 'submit_unknown') {
-          updatePriorityControl(chat.chatId, priority.operationId, 'admitted');
+        } else if (
+          priority.phase === 'submitting' ||
+          priority.phase === 'submit_unknown'
+        ) {
+          if (
+            !updatePriorityControl(chat.chatId, priority.operationId, 'admitted')
+          ) {
+            setSendError(
+              '原输入已找到，但本页未能保存中断并发送的继续状态；已保留原提交身份，请恢复浏览器存储后再次核对。'
+            );
+            return;
+          }
         }
       }
       if (
@@ -2044,8 +2155,7 @@ export function ChatWorkspace({
         const priority = getPriorityControl(chat.chatId);
         if (priority?.inputId === pending.inputId) {
           clearPriorityControl(chat.chatId, priority.operationId);
-          priorityGestureRef.current = null;
-        }
+          }
         if (
           !settleAcknowledgedInput(
             pending.inputId,
@@ -2190,7 +2300,7 @@ export function ChatWorkspace({
   };
 
   return (
-    <section className="chat-workspace" aria-label={data.chat.title}>
+    <section ref={workspaceRef} className="chat-workspace" aria-label={data.chat.title}>
       <header className="chat-header">
         <span className="chat-header__avatar" aria-hidden="true">
           {role?.name.trim().charAt(0) || 'A'}
@@ -2420,7 +2530,9 @@ export function ChatWorkspace({
             {stopNotice}
           </p>
         ) : null}
-        {priorityNotice ? (
+        {priorityNotice &&
+        priorityNoticeFor !== null &&
+        data.chat.currentInputId === priorityNoticeFor.expectedCurrentInputId ? (
           <p className="chat-action-note" role="status">
             {priorityNotice}
           </p>
@@ -2452,7 +2564,8 @@ export function ChatWorkspace({
           activeTurn &&
           pendingSubmission === null &&
           priorityIntent === null &&
-          !priorityBusy
+          !priorityBusy &&
+          !selectedPriority
         }
         priorityBusy={priorityBusy}
         priorityCancellations={priorityCancellations}
@@ -2486,7 +2599,8 @@ export function ChatWorkspace({
           activeTurn &&
           pendingSubmission === null &&
           priorityIntent === null &&
-          !archived
+          !archived &&
+          !selectedPriority
         }
         disabled={archived}
         error={sendError}

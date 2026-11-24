@@ -149,30 +149,6 @@ export function getPriorityControl(chatId: string): PriorityControlIntent | null
   return byChat.get(chatId) ?? null;
 }
 
-/**
- * Read the exact key even when hydration enumeration was denied. Never replace
- * a different original operation with a new gesture.
- */
-export function refreshPriorityControl(chatId: string): PriorityControlIntent | null {
-  const current = byChat.get(chatId);
-  if (current !== undefined) return current;
-  const store = storage();
-  if (store === null) return null;
-  try {
-    const parsed = parse(store.getItem(key(chatId)));
-    if (parsed === undefined) {
-      if (store.getItem(key(chatId)) !== null) store.removeItem(key(chatId));
-      return null;
-    }
-    const intent = reloaded(parsed);
-    byChat.set(chatId, intent);
-    emit();
-    return intent;
-  } catch {
-    return null;
-  }
-}
-
 /** Persist the minimal original intent before any submit/control mutation. */
 export function setPriorityControl(intent: PriorityControlIntent): boolean {
   ensureHydrated();
