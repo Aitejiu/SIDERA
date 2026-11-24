@@ -5,7 +5,8 @@ import {
   useMemo,
   useRef,
   useState,
-  useSyncExternalStore
+  useSyncExternalStore,
+  type KeyboardEvent as ReactKeyboardEvent
 } from 'react';
 import {
   AlertCircle,
@@ -1861,6 +1862,18 @@ export function ChatWorkspace({
     };
   };
 
+  const claimPriorityKeyboardFocus = (
+    event: ReactKeyboardEvent<HTMLButtonElement>
+  ) => {
+    if (
+      event.key === 'Enter' ||
+      event.key === ' ' ||
+      event.key === 'Spacebar'
+    ) {
+      claimPriorityFocus(event.currentTarget);
+    }
+  };
+
   const focusPriorityFallback = (operationId?: string) => {
     const root = workspaceRef.current;
     if (root === null) return;
@@ -2638,6 +2651,7 @@ export function ChatWorkspace({
                 type="button"
                 className="quiet-button"
                 onPointerDown={(event) => claimPriorityFocus(event.currentTarget)}
+                onKeyDown={claimPriorityKeyboardFocus}
                 onClick={() => void deliverPriorityControl(priorityIntent)}
                 disabled={priorityBusy}
               >
@@ -2654,6 +2668,7 @@ export function ChatWorkspace({
                 type="button"
                 className="quiet-button"
                 onPointerDown={(event) => claimPriorityFocus(event.currentTarget)}
+                onKeyDown={claimPriorityKeyboardFocus}
                 onClick={() => void checkPending()}
                 disabled={checkingPending}
               >

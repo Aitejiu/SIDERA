@@ -3483,4 +3483,75 @@ describe('W10 D1 draft recovery boundaries', () => {
     expect(screen.getByText(/中断请求已受理；优先消息已选中/)).toBeVisible();
   });
 
+  it('moves keyboard focus from a restored check action to the next recovery action', async () => {
+    data.chat = runningChat;
+    data.inputs = [
+      inputView({
+        inputId: A_INPUT,
+        text: '当前轮',
+        status: 'running',
+        queueOrder: 1
+      })
+    ];
+    setPendingSubmission(chatValue.chatId, {
+      inputId: P_INPUT,
+      snapshot: '键盘核对',
+      phase: 'unknown'
+    });
+    setPriorityControl({
+      chatId: chatValue.chatId,
+      inputId: P_INPUT,
+      expectedCurrentInputId: EXPECTED,
+      operationId: '99999999-9999-4999-8999-999999999999',
+      phase: 'submit_unknown'
+    });
+    api.getInput.mockResolvedValue(
+      inputView({ inputId: P_INPUT, text: '键盘核对', status: 'pending' })
+    );
+    const user = userEvent.setup();
+    renderWorkspace(runningChat);
+    const check = screen.getByRole('button', { name: '核对原提交' });
+    check.focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '继续中断并发送' })).toBeVisible()
+    );
+    expect(
+      screen.getByRole('button', { name: '继续中断并发送' })
+    ).toHaveFocus();
+  });
+
+  it('moves keyboard focus from a restored continue action to Stop after delivery', async () => {
+    data.chat = { ...runningChat, queuePaused: true };
+    data.inputs = [
+      inputView({
+        inputId: A_INPUT,
+        text: '当前轮',
+        status: 'running',
+        queueOrder: 1
+      }),
+      inputView({ text: '键盘续送', priority: true })
+    ];
+    setPriorityControl({
+      chatId: chatValue.chatId,
+      inputId: P_INPUT,
+      expectedCurrentInputId: EXPECTED,
+      operationId: '99999999-9999-4999-8999-999999999999',
+      phase: 'control_unknown'
+    });
+    api.interruptAndSend.mockImplementation(
+      async (chatId: string, inputId: string, input: { operationId: string }) =>
+        acceptedControl(chatId, inputId, input.operationId)
+    );
+    const user = userEvent.setup();
+    renderWorkspace(data.chat);
+    const continueAction = screen.getByRole('button', { name: '继续原中断请求' });
+    continueAction.focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() => expect(api.interruptAndSend).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(document.activeElement).toHaveAttribute('aria-label', '停止当前轮')
+    );
+  });
+
 });
