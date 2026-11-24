@@ -591,12 +591,48 @@ describe('W11 E1 deterministic local commands', () => {
     expect(recordCount(run.db, run.chatId)).toBe(archivedRecords);
   });
 
-  it('serializes same-ID callers to one record and one publication', async () => {
+  it('does not recompute /status on exact replay after visible state changes', async () => {
+    const run = await fixture();
+    const originalId = randomUUID();
+    const original = await runCommand(run.service, run.chatId, originalId, '/status');
+    const originalResult = original.record.data.result;
+
+    seedChat(run.db, run.chatId, {
+      directory: run.directory,
+      queuePaused: true,
+      settings: { model: MODEL, thinking: THINKING },
+      nativeSessionRef: { runtimeId: RUNTIME_ID, sessionId: 'ses_status_changed' },
+      currentInputId: null,
+      currentExecutionId: null,
+      currentExecutionState: null,
+      revision: 9
+    });
+    const changed = await runCommand(run.service, run.chatId, randomUUID(), '/status');
+    expect(changed.record.data.result).not.toEqual(originalResult);
+    expect((changed.record.data.result as Record<string, unknown>).queuePaused).toBe(true);
+
+    const replay = await runCommand(run.service, run.chatId, originalId, '/status');
+    expect(replay.status).toBe('duplicate');
+    expect(replay.record).toEqual(original.record);
+    expect(replay.record.data.result).toEqual(originalResult);
+    expect(await localRecords(run.service, run.chatId)).toHaveLength(2);
+  });
+
+  it('publishes only after both rows are visible and serves the same record via records', async () => {
     const run = await fixture();
     const commandId = randomUUID();
+    const beforeRecords = recordCount(run.db, run.chatId);
+    const beforeControls = controlCount(run.db, run.chatId);
     const published: ChatRecord[] = [];
+    let duringNotification: { records: number; controls: number; sequence: number } | undefined;
     const unsubscribe = run.service.subscribeRecords(run.chatId, (record) => {
-      if (record.kind === 'local_command') published.push(record);
+      if (record.kind !== 'local_command') return;
+      published.push(record);
+      duringNotification = {
+        records: recordCount(run.db, run.chatId),
+        controls: controlCount(run.db, run.chatId),
+        sequence: record.sequence
+      };
     });
     try {
       const [left, right] = await Promise.all([
@@ -605,10 +641,25 @@ describe('W11 E1 deterministic local commands', () => {
       ]);
       expect([left.status, right.status].sort()).toEqual(['accepted', 'duplicate']);
       expect(left.record.sequence).toBe(right.record.sequence);
-      expect(await localRecords(run.service, run.chatId)).toHaveLength(1);
+      expect(duringNotification).toEqual({
+        records: beforeRecords + 1,
+        controls: beforeControls + 1,
+        sequence: left.record.sequence
+      });
       expect(published).toHaveLength(1);
       expect(published[0]!.sequence).toBe(left.record.sequence);
-      expect(controlCount(run.db, run.chatId)).toBe(1);
+
+      const page = await run.service.records(run.chatId, 0, 500);
+      const served = page.records.find((record) => record.kind === 'local_command');
+      expect(served).toEqual(left.record);
+      expect(page.nextSequence).toBeGreaterThanOrEqual(left.record.sequence);
+
+      const afterReplay = recordCount(run.db, run.chatId);
+      const replay = await runCommand(run.service, run.chatId, commandId, '/status');
+      expect(replay.status).toBe('duplicate');
+      expect(replay.record).toEqual(left.record);
+      expect(published).toHaveLength(1);
+      expect(recordCount(run.db, run.chatId)).toBe(afterReplay);
     } finally {
       unsubscribe();
     }
@@ -795,10 +846,13 @@ describe('W11 E1 deterministic local commands', () => {
 
   it('rejects closed, missing, and fresh archived chats without writes', async () => {
     const missing = await fixture();
+    const occupiedId = randomUUID();
+    await runCommand(missing.service, missing.chatId, occupiedId, '/help');
     const missingError = await errorOf(
-      runCommand(missing.service, randomUUID(), randomUUID(), '/help')
+      runCommand(missing.service, randomUUID(), occupiedId, '/help')
     );
     expect(missingError.code).toBe('chat_not_found');
+    expect(controlRow(missing.db, occupiedId)).toBeDefined();
 
     const closed = await fixture();
     const closedRecords = recordCount(closed.db, closed.chatId);
@@ -961,6 +1015,39 @@ describe('W11 E1 local command HTTP route', () => {
     expect(inputCount(app.database, chat.chatId)).toBe(0);
     expect(recordCount(app.database, chat.chatId)).toBe(2);
 
+    const recordsResponse = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${chat.chatId}/records?after=0&limit=500`,
+      headers: { host: '127.0.0.1' }
+    });
+    expect(recordsResponse.statusCode).toBe(200);
+    const served = (recordsResponse.json() as {
+      data: { records: ChatRecord[]; nextSequence: number };
+    }).data;
+    expect(served.records.find((record) => record.sequence === validBody.data.record.sequence)).toEqual(
+      validBody.data.record
+    );
+    expect(served.nextSequence).toBeGreaterThanOrEqual(validBody.data.record.sequence);
+
+    const address = await app.app.listen({ port: 0, host: '127.0.0.1' });
+    const sseController = new AbortController();
+    const sseResponse = await fetch(
+      `${address}/api/chats/${chat.chatId}/events?after=${validBody.data.record.sequence - 1}`,
+      { signal: sseController.signal }
+    );
+    expect(sseResponse.status).toBe(200);
+    const sseReader = sseResponse.body!.getReader();
+    let sseText = '';
+    while (!sseText.includes('local_command')) {
+      const step = await sseReader.read();
+      if (step.done) break;
+      sseText += new TextDecoder().decode(step.value, { stream: true });
+    }
+    expect(sseText).toContain(`"sequence":${validBody.data.record.sequence}`);
+    expect(sseText).toContain(validBody.data.commandId);
+    sseController.abort();
+    await sseReader.cancel().catch(() => undefined);
+
     const duplicate = await inject(
       `/api/chats/${chat.chatId}/local-commands`,
       local('/help', validBody.data.commandId)
@@ -995,6 +1082,18 @@ describe('W11 E1 local command HTTP route', () => {
     });
     expect(extraField.statusCode).toBe(400);
     expect(inputCount(app.database, chat.chatId)).toBe(0);
+
+    const unsafeKey = '../private/secret-01a20ce7';
+    const unsafeField = await inject(`/api/chats/${chat.chatId}/local-commands`, {
+      ...local('/help'),
+      [unsafeKey]: 'do-not-echo'
+    });
+    expect(unsafeField.statusCode).toBe(400);
+    const unsafeText = JSON.stringify(unsafeField.json());
+    expect(unsafeText).not.toContain(unsafeKey);
+    expect(unsafeText).not.toContain('do-not-echo');
+    expect(unsafeText).not.toContain('secret-01a20ce7');
+    expect(recordCount(app.database, chat.chatId)).toBe(2);
 
     const badUuid = await inject(
       `/api/chats/${chat.chatId}/local-commands`,

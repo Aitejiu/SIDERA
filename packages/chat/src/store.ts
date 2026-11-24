@@ -2126,12 +2126,13 @@ export class ChatStore {
     };
   }): ChatLocalCommandStoreResult {
     return this.#db.transaction((): ChatLocalCommandStoreResult => {
+      // Missing Chat must remain 404 even when the commandId was used elsewhere.
+      const chat = this.getChat(input.chatId);
+      if (chat === undefined) return { status: 'missing' };
       const existing = this.getControl(input.commandId);
       if (existing !== undefined) {
         return { status: 'existing', control: existing };
       }
-      const chat = this.getChat(input.chatId);
-      if (chat === undefined) return { status: 'missing' };
       if (chat.status === 'archived') return { status: 'archived' };
       const current =
         chat.currentInputId === undefined

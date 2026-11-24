@@ -685,8 +685,6 @@ export class ChatServiceImpl implements ChatService {
         'invalid_request'
       );
     }
-    // Missing Chat is 404 before any command parsing or transaction.
-    this.#chat(chatId);
     const requestHash = hash({ action: 'local_command', text: request.text });
     const outcome = this.#store.completeLocalCommand({
       chatId,

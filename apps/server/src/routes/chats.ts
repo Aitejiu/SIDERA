@@ -202,7 +202,15 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
 
   app.post('/api/chats/:chatId/local-commands', async (request) => {
     const body = bodyObject(request.body);
-    assertKeys(body, ['commandId', 'text']);
+    for (const key of Object.keys(body)) {
+      if (key !== 'commandId' && key !== 'text') {
+        throw new ChatModuleError(
+          'invalid_request',
+          'The request contains unsupported fields.',
+          'invalid_request'
+        );
+      }
+    }
     const chatId = string((request.params as { chatId?: string }).chatId, 'chatId');
     return {
       data: await service.runLocalCommand(chatId, {

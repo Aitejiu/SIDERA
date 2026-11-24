@@ -58,14 +58,15 @@ export function localCommandHelpResult(): ChatLocalCommandHelpResult {
  * Strictly read our own stored receipt. A malformed or foreign receipt is not
  * exposed as a duplicate; the caller converts this to operation_conflict.
  */
-export function parseLocalCommandReceipt(value: unknown): ChatLocalCommandReceipt | undefined {
-  let parsed: unknown = value;
-  if (typeof value === 'string') {
-    try {
-      parsed = JSON.parse(value) as unknown;
-    } catch {
-      return undefined;
-    }
+export function parseLocalCommandReceipt(
+  value: string | undefined
+): ChatLocalCommandReceipt | undefined {
+  if (typeof value !== 'string') return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value) as unknown;
+  } catch {
+    return undefined;
   }
   const receipt = object(parsed);
   if (receipt === undefined) return undefined;
@@ -73,7 +74,7 @@ export function parseLocalCommandReceipt(value: unknown): ChatLocalCommandReceip
     return undefined;
   }
   if (receipt.command !== 'help' && receipt.command !== 'status') return undefined;
-  if (receipt.status !== 'accepted' && receipt.status !== 'duplicate') return undefined;
+  if (receipt.status !== 'accepted') return undefined;
   const rawRecord = object(receipt.record);
   if (rawRecord === undefined) return undefined;
   if (
