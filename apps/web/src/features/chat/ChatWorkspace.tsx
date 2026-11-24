@@ -58,6 +58,7 @@ import {
 import {
   clearPriorityControl,
   getPriorityControl,
+  markPriorityControlRecoverable,
   setPriorityControl,
   subscribePriorityControl,
   updatePriorityControl,
@@ -992,6 +993,17 @@ export function ChatWorkspace({
     }
     return cancelled;
   }, [data.records]);
+  const priorityNoticeInput =
+    priorityNoticeFor === null
+      ? undefined
+      : data.inputs.find((input) => input.inputId === priorityNoticeFor.inputId);
+  const priorityNoticeVisible =
+    priorityNotice !== null &&
+    priorityNoticeFor !== null &&
+    data.chat.currentInputId === priorityNoticeFor.expectedCurrentInputId &&
+    (priorityNoticeInput === undefined
+      ? !priorityCancellations.has(priorityNoticeFor.inputId)
+      : priorityNoticeInput.priority === true);
 
   useEffect(() => {
     setRenameDraft(data.chat.title);
@@ -1122,7 +1134,7 @@ export function ChatWorkspace({
       active === document.body ||
       (active instanceof HTMLElement && active.classList.contains('composer__stop'));
     if (!onFallback || root === null) return;
-    root.querySelector<HTMLButtonElement>('.notice .quiet-button')?.focus();
+    root.querySelector<HTMLButtonElement>('.notice--priority .quiet-button')?.focus();
   }, [priorityIntent?.phase]);
 
   useEffect(() => {
@@ -1726,6 +1738,23 @@ export function ChatWorkspace({
     return true;
   };
 
+  const focusPriorityFallback = () => {
+    const root = workspaceRef.current;
+    if (root === null) return;
+    const target =
+      root.querySelector<HTMLButtonElement>('.composer__stop') ??
+      root.querySelector<HTMLTextAreaElement>('.composer textarea');
+    target?.focus();
+  };
+
+  const focusAfterPriorityAction = () => {
+    const active = document.activeElement;
+    const insidePriority =
+      active instanceof HTMLElement && active.closest('.notice--priority') !== null;
+    if (active !== document.body && !insidePriority) return;
+    focusPriorityFallback();
+  };
+
   const beginPriorityIntent = (
     inputId: string,
     expectedCurrentInputId: string,
@@ -1786,7 +1815,7 @@ export function ChatWorkspace({
           intent.operationId
         )
       ) {
-        updatePriorityControl(chat.chatId, intent.operationId, 'control_unknown');
+        markPriorityControlRecoverable(chat.chatId, intent.operationId);
         setPriorityError(
           '中断并发送回执与原请求不一致；已保留原操作，不会自动重试。'
         );
@@ -1796,7 +1825,7 @@ export function ChatWorkspace({
         clearPriorityControl(chat.chatId, intent.operationId);
         setPriorityError(priorityReceiptMessage(receipt));
       } else if (receipt.stop.status === 'unknown') {
-        updatePriorityControl(chat.chatId, intent.operationId, 'control_unknown');
+        markPriorityControlRecoverable(chat.chatId, intent.operationId);
         setPriorityError(priorityReceiptMessage(receipt));
       } else {
         clearPriorityControl(chat.chatId, intent.operationId);
@@ -1805,15 +1834,17 @@ export function ChatWorkspace({
           inputId: intent.inputId,
           expectedCurrentInputId: intent.expectedCurrentInputId
         });
+        focusAfterPriorityAction();
       }
       await data.refresh().catch(() => undefined);
     } catch (error) {
       if (error instanceof ApiError && isDefinitivePriorityRefusal(error)) {
         clearPriorityControl(chat.chatId, intent.operationId);
         setPriorityError(`未能中断并发送：${priorityConflictMessage(error.reasonCode)}`);
+        focusAfterPriorityAction();
         await data.refresh().catch(() => undefined);
       } else {
-        updatePriorityControl(chat.chatId, intent.operationId, 'control_unknown');
+        markPriorityControlRecoverable(chat.chatId, intent.operationId);
         setPriorityError(
           '中断并发送结果未确认；已保留原操作，请显式继续原请求，不会自动重试。'
         );
@@ -2030,15 +2061,6 @@ export function ChatWorkspace({
     } finally {
       setSending(false);
     }
-  };
-
-  const focusPriorityFallback = () => {
-    const root = workspaceRef.current;
-    if (root === null) return;
-    const target =
-      root.querySelector<HTMLButtonElement>('.composer__stop') ??
-      root.querySelector<HTMLTextAreaElement>('.composer textarea');
-    target?.focus();
   };
 
   const interruptDraft = async (text: string, refs: readonly ChatProjectRef[]) => {
@@ -2475,7 +2497,7 @@ export function ChatWorkspace({
           </div>
         ) : null}
         {priorityIntent ? (
-          <div className="notice notice-warn" role="status">
+          <div className="notice notice-warn notice--priority" role="status">
             <Zap size={15} aria-hidden="true" />
             <span>{priorityIntentMessage(priorityIntent.phase)}</span>
             {priorityIntent.phase === 'admitted' ||
@@ -2530,9 +2552,7 @@ export function ChatWorkspace({
             {stopNotice}
           </p>
         ) : null}
-        {priorityNotice &&
-        priorityNoticeFor !== null &&
-        data.chat.currentInputId === priorityNoticeFor.expectedCurrentInputId ? (
+        {priorityNoticeVisible ? (
           <p className="chat-action-note" role="status">
             {priorityNotice}
           </p>

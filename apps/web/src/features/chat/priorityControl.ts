@@ -190,6 +190,25 @@ export function updatePriorityControl(
   return true;
 }
 
+/**
+ * A response may be lost after the request was delivered. Persist the unknown
+ * phase when possible, but always make the original tuple recoverable in this
+ * page; a reload normalizes the durable control_pending phase the same way.
+ */
+export function markPriorityControlRecoverable(
+  chatId: string,
+  operationId: string
+): boolean {
+  ensureHydrated();
+  const current = byChat.get(chatId);
+  if (current === undefined || current.operationId !== operationId) return false;
+  const next = { ...current, phase: 'control_unknown' as const };
+  const persisted = persist(chatId, next);
+  byChat.set(chatId, next);
+  emit();
+  return persisted;
+}
+
 export function clearPriorityControl(chatId: string, operationId: string): boolean {
   ensureHydrated();
   const current = byChat.get(chatId);
