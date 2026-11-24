@@ -130,6 +130,17 @@ export interface ChatStopReceipt {
   readonly reasonCode?: string;
 }
 
+export interface ChatApprovalReplyReceipt {
+  readonly operationId: string;
+  readonly chatId: string;
+  readonly inputId: string;
+  readonly executionId: string;
+  readonly requestId: string;
+  readonly decision: 'once' | 'reject';
+  readonly status: 'accepted' | 'unknown';
+  readonly reasonCode?: string;
+}
+
 export interface ChatInterruptAndSendReceipt {
   readonly operationId: string;
   readonly chatId: string;

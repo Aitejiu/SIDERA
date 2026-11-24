@@ -66,7 +66,19 @@ import {
   type PriorityControlIntent,
   type PriorityControlPhase
 } from './priorityControl.js';
-import { buildChatTimeline, type AssistantTurn, type ChatTurn } from './chatRecords.js';
+import { approvalStatusFor, buildChatTimeline, type ChatTurn } from './chatRecords.js';
+import {
+  clearApprovalReplyIntent,
+  getApprovalReplyIntent,
+  getApprovalReplyIntents,
+  getApprovalReplyIntentVersion,
+  isDefiniteApprovalRefusal,
+  matchesApprovalReplyReceipt,
+  setApprovalReplyIntent,
+  subscribeApprovalReplyIntents,
+  updateApprovalReplyIntent,
+  type ApprovalReplyIntent
+} from './approvalReplyIntent.js';
 import { useChatData } from './useChatData.js';
 import type {
   ChatDirectorySuggestion,
@@ -276,11 +288,6 @@ function priorityReceiptMatches(
   );
 }
 
-const approvalOperations = new Map<
-  string,
-  { readonly operationId: string; readonly decision: 'once' | 'always' | 'reject' }
->();
-
 interface ChatWorkspaceProps {
   readonly chat: ChatSummary;
   readonly role: RoleSummary | undefined;
@@ -391,6 +398,11 @@ function reasonLabel(reason: string | undefined): string | null {
     native_input_unverified: '原生输入尚未确认',
     approval_reply_unknown: '审批结果未确认',
     approval_reply_conflict: '审批决定与原操作冲突',
+    approval_not_current: '审批目标已不是当前轮',
+    approval_not_found: '审批请求已不在待答状态',
+    approval_ownership_changed: '审批所有权已变化',
+    chat_archived: '聊天已归档，不能审批',
+    invalid_request: '审批请求格式无效',
     revision_conflict: '聊天已变化，请重新加载后再试',
     input_not_found: '未找到原输入',
     input_in_flight: '原提交仍在读取项目文件',
@@ -479,37 +491,61 @@ function ExecutionFacts({ snapshot }: { readonly snapshot: ExecutionSnapshot | u
   );
 }
 
+const TERMINAL_EXECUTION_STATES = new Set(['succeeded', 'failed', 'interrupted']);
+
+function sameNativeSession(
+  left: ChatSummary['nativeSessionRef'],
+  right: ExecutionSnapshot['nativeSessionRef']
+): boolean {
+  if (left === undefined || right === undefined) return true;
+  return left.runtimeId === right.runtimeId && left.sessionId === right.sessionId;
+}
+
 const readingPositions = new Map<string, { top: number; stick: boolean }>();
 
 function ChatMessages({
-  chatId,
+  chat,
   turns,
   role,
   onApprove,
+  onCheckApproval,
   onEditPending,
   onWithdrawPending,
   onInterruptPending,
   pendingBusy,
-  approvalBusy,
+  approvalBusyKey,
+  checkingApprovalKey,
   executionModels,
   interruptEligible,
   priorityBusy,
   priorityCancellations
 }: {
-  readonly chatId: string;
+  readonly chat: ChatSummary;
   readonly turns: readonly ChatTurn[];
   readonly role: RoleSummary | undefined;
-  readonly onApprove: (turn: AssistantTurn, decision: 'once' | 'always' | 'reject') => Promise<void>;
+  readonly onApprove: (
+    turn: ChatTurn,
+    decision: 'once' | 'reject',
+    trigger: HTMLButtonElement
+  ) => Promise<void>;
+  readonly onCheckApproval: (intent: ApprovalReplyIntent) => Promise<void>;
   readonly onEditPending: (input: ChatInput, text: string) => Promise<void>;
   readonly onWithdrawPending: (input: ChatInput) => Promise<void>;
   readonly onInterruptPending: (input: ChatInput) => Promise<void>;
   readonly pendingBusy: string | null;
-  readonly approvalBusy: boolean;
+  readonly approvalBusyKey: string | null;
+  readonly checkingApprovalKey: string | null;
   readonly executionModels: Readonly<Record<string, ExecutionSnapshot>>;
   readonly interruptEligible: boolean;
   readonly priorityBusy: boolean;
   readonly priorityCancellations: ReadonlyMap<string, string>;
 }) {
+  useSyncExternalStore(
+    subscribeApprovalReplyIntents,
+    getApprovalReplyIntentVersion,
+    () => 0
+  );
+  const chatId = chat.chatId;
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const restoredRef = useRef(false);
@@ -605,6 +641,41 @@ function ChatMessages({
         {turns.map((turn) => {
           const assistant = turn.assistant;
           const pending = turn.input.status === 'pending';
+          const approvalIntents = assistant
+            ? getApprovalReplyIntents(chat.chatId).filter(
+                (intent) => intent.executionId === assistant.executionId
+              )
+            : [];
+          const cardRequestId =
+            assistant?.approval?.requestId ?? assistant?.approvalRecord?.requestId;
+          const cardIntent =
+            cardRequestId === undefined
+              ? (approvalIntents.at(-1) ?? null)
+              : (approvalIntents.find((intent) => intent.requestId === cardRequestId) ??
+                null);
+          const keyRequestId = cardIntent?.requestId ?? cardRequestId;
+          const approvalKey =
+            assistant !== null && keyRequestId !== undefined
+              ? `${chat.chatId}:${assistant.executionId}:${keyRequestId}`
+              : null;
+          const approvalSnapshot = assistant
+            ? executionModels[assistant.executionId]
+            : undefined;
+          const approvalTargetCurrent =
+            assistant !== null &&
+            chat.status === 'active' &&
+            chat.currentInputId === turn.input.inputId &&
+            chat.currentExecutionId === assistant.executionId &&
+            !TERMINAL_EXECUTION_STATES.has(chat.currentExecutionState ?? '') &&
+            !TERMINAL_EXECUTION_STATES.has(approvalSnapshot?.state ?? '') &&
+            sameNativeSession(chat.nativeSessionRef, approvalSnapshot?.nativeSessionRef);
+          const canApprove =
+            assistant !== null &&
+            assistant.approval !== null &&
+            approvalTargetCurrent &&
+            cardIntent === null &&
+            approvalKey !== null &&
+            approvalBusyKey !== approvalKey;
           return (
             <div className="turn-group" key={turn.input.inputId}>
               <article className="turn turn--user" aria-label="用户消息">
@@ -804,48 +875,89 @@ function ChatMessages({
                       </details>
                     ) : null}
 
-                    {assistant.approval ? (
-                      <div className="approval-card" role="group" aria-label="权限请求">
-                        <strong>需要你的授权</strong>
-                        {assistant.approval.action ? (
-                          <p>动作：{assistant.approval.action}</p>
+                    {assistant !== null &&
+                    (assistant.approval !== null || cardIntent !== null) &&
+                    approvalKey !== null ? (
+                      <div
+                        className="approval-card"
+                        role="group"
+                        aria-label="权限请求"
+                        data-approval-card={approvalKey}
+                        tabIndex={-1}
+                      >
+                        <strong>{assistant.approval ? '需要你的授权' : '审批提交'}</strong>
+                        {assistant.approval ? (
+                          <>
+                            {assistant.approval.action ? (
+                              <p>动作：{assistant.approval.action}</p>
+                            ) : (
+                              <p>当前执行请求权限，但未提供可显示的动作名称。</p>
+                            )}
+                            {assistant.approval.resources.length > 0 ? (
+                              <p>范围：{assistant.approval.resources.join('、')}</p>
+                            ) : (
+                              <p>范围未提供；请谨慎决定。</p>
+                            )}
+                            {assistant.approval.message ? (
+                              <p>{assistant.approval.message}</p>
+                            ) : null}
+                          </>
                         ) : (
-                          <p>当前执行请求权限，但未提供可显示的动作名称。</p>
+                          <p>原始审批记录当前不可用；以下仅为本页已保留的提交状态。</p>
                         )}
-                        {assistant.approval.resources.length > 0 ? (
-                          <p>范围：{assistant.approval.resources.join('、')}</p>
+                        {cardIntent !== null ? (
+                          <div className="approval-card__intent">
+                            <p
+                              className="approval-card__status"
+                              role="status"
+                              tabIndex={-1}
+                              data-approval-status={approvalKey}
+                            >
+                              {cardIntent.phase === 'submitting'
+                                ? '正在提交审批…'
+                                : cardIntent.phase === 'accepted'
+                                  ? '已提交，等待结果。此状态不代表已允许或执行已恢复。'
+                                  : '结果未确认；不会自动重试。只读核对不会再次提交。'}
+                            </p>
+                            {cardIntent.phase !== 'submitting' ? (
+                              <button
+                                type="button"
+                                className="quiet-button"
+                                onClick={() => void onCheckApproval(cardIntent)}
+                                disabled={checkingApprovalKey === approvalKey}
+                              >
+                                {checkingApprovalKey === approvalKey ? '核对中…' : '核对状态'}
+                              </button>
+                            ) : null}
+                          </div>
+                        ) : canApprove ? (
+                          <div className="approval-card__actions">
+                            <button
+                              type="button"
+                              className="primary-button"
+                              onClick={(event) =>
+                                void onApprove(turn, 'once', event.currentTarget)
+                              }
+                              disabled={approvalBusyKey === approvalKey}
+                            >
+                              允许一次
+                            </button>
+                            <button
+                              type="button"
+                              className="quiet-button"
+                              onClick={(event) =>
+                                void onApprove(turn, 'reject', event.currentTarget)
+                              }
+                              disabled={approvalBusyKey === approvalKey}
+                            >
+                              拒绝
+                            </button>
+                          </div>
                         ) : (
-                          <p>范围未提供；请谨慎选择“始终允许”。</p>
+                          <p className="approval-card__status" role="status">
+                            当前轮已变化或审批状态不可操作；不会从此处提交。
+                          </p>
                         )}
-                        {assistant.approval.message ? (
-                          <p>{assistant.approval.message}</p>
-                        ) : null}
-                        <div className="approval-card__actions">
-                          <button
-                            type="button"
-                            className="primary-button"
-                            onClick={() => void onApprove(assistant, 'once')}
-                            disabled={approvalBusy}
-                          >
-                            允许一次
-                          </button>
-                          <button
-                            type="button"
-                            className="quiet-button"
-                            onClick={() => void onApprove(assistant, 'always')}
-                            disabled={approvalBusy}
-                          >
-                            始终允许
-                          </button>
-                          <button
-                            type="button"
-                            className="quiet-button"
-                            onClick={() => void onApprove(assistant, 'reject')}
-                            disabled={approvalBusy}
-                          >
-                            拒绝
-                          </button>
-                        </div>
                       </div>
                     ) : null}
 
@@ -948,7 +1060,13 @@ export function ChatWorkspace({
   const [stopNotice, setStopNotice] = useState<string | null>(null);
   const [resuming, setResuming] = useState(false);
   const [reconciling, setReconciling] = useState(false);
-  const [approvalBusy, setApprovalBusy] = useState(false);
+  const [approvalBusyKey, setApprovalBusyKey] = useState<string | null>(null);
+  const [checkingApprovalKey, setCheckingApprovalKey] = useState<string | null>(null);
+  const approvalIntentVersion = useSyncExternalStore(
+    subscribeApprovalReplyIntents,
+    getApprovalReplyIntentVersion,
+    () => 0
+  );
   const [menuOpen, setMenuOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
@@ -976,6 +1094,15 @@ export function ChatWorkspace({
     readonly element: HTMLElement;
   } | null>(null);
   const programmaticFocusRef = useRef<HTMLElement | null>(null);
+  const approvalFocusRef = useRef<{
+    readonly key: string;
+    readonly chatId: string;
+    readonly inputId: string;
+    readonly executionId: string;
+    readonly requestId: string;
+    readonly operationId: string;
+    readonly element: HTMLElement;
+  } | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const menuTriggerRef = useRef<HTMLButtonElement>(null);
   const renameRef = useRef<HTMLInputElement>(null);
@@ -1031,6 +1158,70 @@ export function ChatWorkspace({
     data.chat.currentInputId !== undefined &&
     !data.chat.queuePaused;
   const selectedPriority = data.inputs.some((input) => input.priority === true);
+
+  useEffect(() => {
+    for (const intent of getApprovalReplyIntents(data.chat.chatId)) {
+      const status = approvalStatusFor(
+        data.records,
+        intent.executionId,
+        intent.requestId
+      );
+      if (status === 'replied' || status === 'rejected') {
+        clearApprovalReplyIntent(
+          data.chat.chatId,
+          intent.executionId,
+          intent.requestId,
+          intent.operationId
+        );
+      }
+    }
+  }, [approvalIntentVersion, data.chat.chatId, data.records]);
+
+  useEffect(() => {
+    if (approvalBusyKey !== null) return;
+    const owner = approvalFocusRef.current;
+    if (owner === null) return;
+    if (owner.chatId !== data.chat.chatId) {
+      approvalFocusRef.current = null;
+      return;
+    }
+    const active = document.activeElement;
+    const ownsFocus =
+      active === owner.element ||
+      (!owner.element.isConnected &&
+        (active === document.body || active === null));
+    if (!ownsFocus) {
+      approvalFocusRef.current = null;
+      return;
+    }
+    const current =
+      data.chat.currentInputId === owner.inputId &&
+      data.chat.currentExecutionId === owner.executionId;
+    const root = workspaceRef.current;
+    const status = current
+      ? [...(root?.querySelectorAll<HTMLElement>('[data-approval-status]') ?? [])].find(
+          (element) => element.dataset.approvalStatus === owner.key
+        )
+      : undefined;
+    const fallback =
+      root?.querySelector<HTMLButtonElement>('.composer__stop') ??
+      root?.querySelector<HTMLTextAreaElement>('.composer textarea');
+    const target = status ?? fallback;
+    approvalFocusRef.current = null;
+    if (target === null || target === undefined) return;
+    programmaticFocusRef.current = target;
+    target.focus();
+  }, [
+    approvalBusyKey,
+    approvalIntentVersion,
+    data.chat.chatId,
+    data.chat.currentExecutionId,
+    data.chat.currentInputId
+  ]);
+
+  useEffect(() => {
+    approvalFocusRef.current = null;
+  }, [data.chat.chatId]);
   const priorityCancellations = useMemo(() => {
     const cancelled = new Map<string, string>();
     for (const record of data.records) {
@@ -2410,34 +2601,123 @@ export function ChatWorkspace({
   };
 
   const approve = async (
-    assistant: AssistantTurn,
-    decision: 'once' | 'always' | 'reject'
+    turn: ChatTurn,
+    decision: 'once' | 'reject',
+    trigger: HTMLButtonElement
   ) => {
-    if (!assistant.approval) return;
-    const key = `${assistant.executionId}:${assistant.approval.requestId}`;
-    const existing = approvalOperations.get(key);
-    if (existing && existing.decision !== decision) {
-      setActionError('该审批已有原决定和 operation；请先核对原审批，不会用新 operation 切换决定。');
+    const assistant = turn.assistant;
+    const approval = assistant?.approval;
+    if (!assistant || !approval) return;
+    const currentChat = data.chat;
+    const snapshot = executionModels[assistant.executionId];
+    const targetCurrent =
+      currentChat.status === 'active' &&
+      currentChat.currentExecutionId === assistant.executionId &&
+      currentChat.currentInputId === turn.input.inputId &&
+      !TERMINAL_EXECUTION_STATES.has(currentChat.currentExecutionState ?? '') &&
+      !TERMINAL_EXECUTION_STATES.has(snapshot?.state ?? '') &&
+      sameNativeSession(currentChat.nativeSessionRef, snapshot?.nativeSessionRef);
+    if (!targetCurrent) {
+      setActionError('审批已不在当前轮；不会从此处提交。');
       return;
     }
-    const operationId = existing?.operationId ?? crypto.randomUUID();
-    approvalOperations.set(key, { operationId, decision });
-    setApprovalBusy(true);
+    const inputId = turn.input.inputId;
+    const existing = getApprovalReplyIntent(
+      currentChat.chatId,
+      assistant.executionId,
+      approval.requestId
+    );
+    if (existing !== null) {
+      setActionError('该审批已有原决定和操作；请先核对原审批，不会用新 operation 切换决定。');
+      return;
+    }
+    const operationId = crypto.randomUUID();
+    const intent: ApprovalReplyIntent = {
+      chatId: currentChat.chatId,
+      inputId,
+      executionId: assistant.executionId,
+      requestId: approval.requestId,
+      operationId,
+      decision,
+      phase: 'submitting'
+    };
+    if (!setApprovalReplyIntent(intent)) {
+      setActionError('本页无法持久保存审批意图；未发送审批请求。');
+      return;
+    }
+    const key = `${currentChat.chatId}:${assistant.executionId}:${approval.requestId}`;
+    approvalFocusRef.current = {
+      key,
+      chatId: currentChat.chatId,
+      inputId,
+      executionId: assistant.executionId,
+      requestId: approval.requestId,
+      operationId,
+      element: trigger
+    };
+    setApprovalBusyKey(key);
     setActionError(null);
+    let nextPhase: 'accepted' | 'unknown' | null = null;
     try {
-      await chatApi.replyApproval(assistant.executionId, assistant.approval.requestId, {
+      const receipt = await chatApi.replyApproval(currentChat.chatId, approval.requestId, {
         operationId,
+        executionId: assistant.executionId,
+        expectedCurrentInputId: inputId,
         decision
       });
-      await data.refresh();
+      if (matchesApprovalReplyReceipt(receipt, intent)) {
+        nextPhase = receipt.status;
+      } else {
+        nextPhase = 'unknown';
+        setActionError('审批回执与原始身份不一致；结果未确认，不会自动重试。');
+      }
     } catch (error) {
-      setActionError(
-        error instanceof ApiError && error.reasonCode === 'approval_reply_conflict'
-          ? '审批结果与原决定冲突；请核对原审批。'
-          : `审批回复失败：${errorMessage(error)}。原 operation 已保留，可核对后重试同一决定。`
+      if (error instanceof ApiError && isDefiniteApprovalRefusal(error.reasonCode)) {
+        clearApprovalReplyIntent(
+          currentChat.chatId,
+          assistant.executionId,
+          approval.requestId,
+          operationId
+        );
+        setActionError(
+          `审批未被受理：${reasonLabel(error.reasonCode) ?? '请求被拒绝'}。`
+        );
+      } else {
+        nextPhase = 'unknown';
+      }
+    }
+    if (nextPhase !== null) {
+      const persisted = updateApprovalReplyIntent(
+        currentChat.chatId,
+        assistant.executionId,
+        approval.requestId,
+        operationId,
+        nextPhase
       );
+      if (!persisted && nextPhase === 'accepted') {
+        setActionError('审批已受理，但本页未能保存等待状态；刷新后将只读核对。');
+      }
+    }
+    try {
+      await data.refresh();
+    } catch {
+      // The original intent remains the only safe source for read-only checking.
     } finally {
-      setApprovalBusy(false);
+      setApprovalBusyKey(null);
+    }
+  };
+
+  const checkApproval = async (intent: ApprovalReplyIntent) => {
+    const key = `${intent.chatId}:${intent.executionId}:${intent.requestId}`;
+    setCheckingApprovalKey(key);
+    setActionError(null);
+    try {
+      await data.refresh();
+      await chatApi.getExecution(intent.executionId).catch(() => undefined);
+    } catch (error) {
+      setActionError(`核对审批状态失败：${errorMessage(error)}`);
+    } finally {
+      setCheckingApprovalKey(null);
     }
   };
 
@@ -2719,15 +2999,17 @@ export function ChatWorkspace({
       </div>
 
       <ChatMessages
-        chatId={chat.chatId}
+        chat={data.chat}
         turns={timeline.turns}
         role={role}
         onApprove={approve}
+        onCheckApproval={checkApproval}
         onEditPending={editPending}
         onWithdrawPending={withdrawPending}
         onInterruptPending={interruptPending}
         pendingBusy={pendingBusy}
-        approvalBusy={approvalBusy}
+        approvalBusyKey={approvalBusyKey}
+        checkingApprovalKey={checkingApprovalKey}
         executionModels={executionModels}
         interruptEligible={
           activeTurn &&

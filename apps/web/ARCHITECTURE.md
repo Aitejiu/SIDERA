@@ -53,3 +53,31 @@ W09 B is provider-free UI engineering: no engine/Native/Provider/Session/prompt,
 The chat composer and pending queue rows expose a distinct `中断并发送` gesture. It is never bound to Enter or a plain send. The gesture captures the promoted message identity (`inputId`), the observed active turn (`expectedCurrentInputId`), the chat and one fresh control operation before any submit/control request. The composer path uses the existing D1 submit path with the exact draft text/refs/attachments; it sends the control only after the same inputId is durably admitted. The row path only promotes an already pending message and never resubmits its content. The two writes are not presented as atomic.
 
 `src/features/chat/priorityControl.ts` persists one minimal per-chat intent in tab-scoped storage before any mutation. It is read on render only; mount, reload, SSE and storage recovery never POST. A reload turns an in-flight submit/control phase into an explicit check/continue state. A successful input readback may advance a failed `submitting` phase, but the pending check identity is kept until that handoff write succeeds. The control POST is not sent unless its `control_pending` phase is durable, so a reload cannot misreport an unsent control. A lost or malformed response keeps the original operation and offers an exact same-ID continuation; only a known Chat refusal clears it, while a definitive conflict/current-target change is shown separately and never rebound to the successor. A selected priority marker blocks a fresh gesture before submit on both surfaces but not exact continuation. Double gestures, switched chats, missing/unwritable storage and mismatched receipts cannot allocate a replacement operation or clear later edits. Cancellation records are read in both `inputId` and `inputIds` shapes. Chat/input/queue readbacks remain authoritative: the UI may show queued, waiting for a preceding `/cd`, selected/consumed/cancelled priority, paused or unknown facts, but an accepted stop is not treated as a terminal interruption, receipt notices retire when readback advances, and rows are never optimistically reordered. Action triggers hand focus to Stop or the recovery action, and textless rows derive names from attachments/refs. Stop remains available when an attachment upload blocks sending. No backend, schema, Runtime, native steer or general control framework is added.
+
+## W11 D2 Chat-scoped approval reply
+
+The existing inline approval card now consumes only the D1 Chat-scoped route
+`POST /api/chats/:chatId/approvals/:requestId/reply`. It never falls back to the
+generic execution reply route. Actions are shown only when the latest persisted
+approval record for the exact active Chat input/execution/native request is
+strictly `pending`; archived, terminal, moved, malformed, replied, missing and
+different-execution evidence is not actionable. The card preserves public action,
+resources and text when present and removes `始终允许` entirely.
+
+`approvalReplyIntent.ts` persists one minimal per-chat tuple per execution/native
+request in tab-scoped storage before the POST: original chat/input/execution/
+request/operation/decision and a phase. No message, resource content or secret is
+stored. A storage write failure refuses dispatch. Rapid or competing decisions
+reuse the original intent and cannot allocate a second operation. On reload,
+`submitting` becomes `unknown`; accepted/unknown remain non-actionable and offer
+only read-only Chat/records/execution reads. A matching authoritative Runtime
+approval record with `replied`/`rejected` is the only automatic clearance. A
+malformed/mismatched/void/transport-failed response stays unknown; a matching
+record is not proof that the stored decision was applied, and the other decision
+is never selected automatically.
+
+The card's accepted copy means "submitted, waiting for result", not allowed or
+resumed. Focus remains on the local status when the clicked action disappears and
+the exact interaction still owns focus; a late response cannot steal focus moved
+to Stop or another chat. No new GET approval contract, queue control, backend,
+Runtime or Web-wide draft framework was added.

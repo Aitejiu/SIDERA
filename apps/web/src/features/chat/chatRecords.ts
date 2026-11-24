@@ -7,9 +7,11 @@ export interface ToolActivity {
   readonly ok: boolean | null;
 }
 
+export type ApprovalRecordStatus = 'pending' | 'replied' | 'rejected' | 'unknown';
+
 export interface ApprovalPrompt {
   readonly requestId: string;
-  readonly status: string;
+  readonly status: ApprovalRecordStatus;
   readonly action: string | null;
   readonly resources: readonly string[];
   readonly message: string | null;
@@ -22,6 +24,7 @@ export interface AssistantTurn {
   readonly reasoning: string;
   readonly tools: readonly ToolActivity[];
   readonly approval: ApprovalPrompt | null;
+  readonly approvalRecord: ApprovalPrompt | null;
   readonly terminalOutcome: string | null;
   readonly usage: Readonly<Record<string, unknown>> | null;
   readonly isRunning: boolean;
@@ -50,6 +53,57 @@ function byRuntimeOrder(left: ChatRecord, right: ChatRecord): number {
   const leftSequence = left.runtimeSequence ?? left.sequence;
   const rightSequence = right.runtimeSequence ?? right.sequence;
   return leftSequence - rightSequence;
+}
+
+function approvalPrompt(record: ChatRecord): ApprovalPrompt | null {
+  const data = recordData(record);
+  const requestId = text(data.requestId);
+  if (requestId === '') return null;
+  const rawStatus = text(data.status);
+  const status: ApprovalRecordStatus =
+    rawStatus === 'pending' || rawStatus === 'replied' || rawStatus === 'rejected'
+      ? rawStatus
+      : 'unknown';
+  const action =
+    data.action === undefined
+      ? null
+      : typeof data.action === 'string'
+        ? text(data.action)
+        : undefined;
+  const resources =
+    data.resources === undefined
+      ? []
+      : Array.isArray(data.resources) &&
+          data.resources.every((item) => typeof item === 'string')
+        ? data.resources
+        : undefined;
+  const message =
+    data.message === undefined
+      ? null
+      : typeof data.message === 'string'
+        ? text(data.message)
+        : undefined;
+  if (action === undefined || resources === undefined || message === undefined) return null;
+  return { requestId, status, action, resources, message };
+}
+
+export function approvalStatusFor(
+  records: readonly ChatRecord[],
+  executionId: string,
+  requestId: string
+): ApprovalRecordStatus | null {
+  const record = records
+    .filter(
+      (candidate) =>
+        candidate.executionId === executionId &&
+        candidate.kind === 'approval' &&
+        text(recordData(candidate).requestId) === requestId
+    )
+    .sort(byRuntimeOrder)
+    .at(-1);
+  if (record === undefined) return null;
+  const raw = text(recordData(record).status);
+  return raw === 'pending' || raw === 'replied' || raw === 'rejected' ? raw : 'unknown';
 }
 
 function buildAssistant(input: ChatInput, records: readonly ChatRecord[]): AssistantTurn | null {
@@ -139,23 +193,14 @@ function buildAssistant(input: ChatInput, records: readonly ChatRecord[]): Assis
     }
   }
 
-  const approvalRecord = [...executionRecords]
+  const latestApproval = [...executionRecords]
     .reverse()
-    .find((record) => record.kind === 'approval' && typeof recordData(record).requestId === 'string');
-  const approvalData = approvalRecord ? recordData(approvalRecord) : null;
-  const approvalResources = Array.isArray(approvalData?.resources)
-    ? approvalData.resources.filter((item): item is string => typeof item === 'string')
-    : [];
-  const approval =
-    approvalData && text(approvalData.status) !== 'replied' && text(approvalData.status) !== 'rejected'
-      ? {
-          requestId: text(approvalData.requestId),
-          status: text(approvalData.status) || 'pending',
-          action: text(approvalData.action) || null,
-          resources: approvalResources,
-          message: text(approvalData.message) || null
-        }
-      : null;
+    .find(
+      (record) =>
+        record.kind === 'approval' && text(recordData(record).requestId) !== ''
+    );
+  const approvalRecord = latestApproval ? approvalPrompt(latestApproval) : null;
+  const approval = approvalRecord?.status === 'pending' ? approvalRecord : null;
 
   const terminal = [...executionRecords]
     .reverse()
@@ -186,6 +231,7 @@ function buildAssistant(input: ChatInput, records: readonly ChatRecord[]): Assis
     reasoning,
     tools: [...tools.values()],
     approval,
+    approvalRecord,
     terminalOutcome,
     usage,
     isRunning

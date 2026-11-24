@@ -1,4 +1,5 @@
 import type {
+  ChatApprovalReplyReceipt,
   ChatAttachment,
   ChatDirectorySuggestions,
   ChatInput,
@@ -393,12 +394,17 @@ export const chatApi = {
       input
     ),
   replyApproval: (
-    executionId: string,
+    chatId: string,
     requestId: string,
-    input: { operationId: string; decision: 'once' | 'always' | 'reject' }
+    input: {
+      operationId: string;
+      executionId: string;
+      expectedCurrentInputId: string;
+      decision: 'once' | 'reject';
+    }
   ) =>
-    request<void>(
-      `/api/executions/${executionId}/approvals/${encodeURIComponent(requestId)}/reply`,
+    request<ChatApprovalReplyReceipt>(
+      `/api/chats/${chatId}/approvals/${encodeURIComponent(requestId)}/reply`,
       { method: 'POST' },
       input
     )

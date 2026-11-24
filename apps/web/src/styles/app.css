@@ -879,6 +879,25 @@
   gap: 6px;
 }
 
+.approval-card__intent {
+  display: grid;
+  gap: 6px;
+}
+
+.approval-card__intent .quiet-button {
+  justify-self: start;
+}
+
+.approval-card__status {
+  color: #7a4a08;
+}
+
+.approval-card:focus,
+.approval-card__status:focus {
+  outline: 2px solid #b7791f;
+  outline-offset: 2px;
+}
+
 .assistant-error,
 .assistant-note {
   display: flex;

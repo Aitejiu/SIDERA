@@ -174,6 +174,102 @@ describe('chat timeline projection', () => {
       message: 'Allow writing this file?'
     });
   });
+  it('does not expose an action for replied or unknown approval status', () => {
+    const replied = buildChatTimeline(
+      [input('approval-replied', 1, 'exec-replied')],
+      [
+        record(
+          1,
+          'approval',
+          {
+            requestId: 'request-replied',
+            action: 'write',
+            resources: ['src/example.ts'],
+            status: 'replied'
+          },
+          'exec-replied'
+        )
+      ]
+    );
+    expect(replied.turns[0]?.assistant?.approval).toBeNull();
+    expect(replied.turns[0]?.assistant?.approvalRecord).toMatchObject({
+      requestId: 'request-replied',
+      status: 'replied'
+    });
+
+    const unknown = buildChatTimeline(
+      [input('approval-unknown', 1, 'exec-unknown')],
+      [
+        record(
+          1,
+          'approval',
+          {
+            requestId: 'request-unknown',
+            action: 'write',
+            resources: ['src/example.ts'],
+            status: 'future'
+          },
+          'exec-unknown'
+        )
+      ]
+    );
+    expect(unknown.turns[0]?.assistant?.approval).toBeNull();
+    expect(unknown.turns[0]?.assistant?.approvalRecord).toMatchObject({
+      requestId: 'request-unknown',
+      status: 'unknown'
+    });
+  });
+
+  it('does not expose an action for malformed pending approval evidence', () => {
+    const timeline = buildChatTimeline(
+      [input('approval-malformed', 1, 'exec-malformed')],
+      [
+        record(
+          1,
+          'approval',
+          {
+            requestId: 'request-malformed',
+            action: 'write',
+            resources: { path: 'not-an-array' },
+            status: 'pending'
+          },
+          'exec-malformed'
+        )
+      ]
+    );
+    expect(timeline.turns[0]?.assistant?.approval).toBeNull();
+    expect(timeline.turns[0]?.assistant?.approvalRecord).toBeNull();
+  });
+
+  it('uses the latest approval record for the exact execution', () => {
+    const timeline = buildChatTimeline(
+      [input('approval-latest', 1, 'exec-latest')],
+      [
+        record(
+          1,
+          'approval',
+          { requestId: 'request-old', status: 'pending' },
+          'exec-latest'
+        ),
+        record(
+          2,
+          'approval',
+          { requestId: 'request-new', status: 'pending', action: 'read' },
+          'exec-latest'
+        )
+      ]
+    );
+    expect(timeline.turns[0]?.assistant?.approval).toMatchObject({
+      requestId: 'request-new',
+      status: 'pending',
+      action: 'read'
+    });
+    expect(timeline.turns[0]?.assistant?.approvalRecord).toMatchObject({
+      requestId: 'request-new',
+      status: 'pending'
+    });
+  });
+
   it('deduplicates and orders records by sequence', () => {
     const merged = mergeRecords(
       [record(2, 'status', { phase: 'running' })],
