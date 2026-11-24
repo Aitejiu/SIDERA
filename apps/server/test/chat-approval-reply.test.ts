@@ -25,6 +25,7 @@ import {
   type ExecutionSnapshot,
   type ExecutionStartReceipt,
   type ExecutionState,
+  type NativeSessionMoveResult,
   type NativeSessionRef,
   type RuntimeExecutionGateway,
   type RuntimeDatabase,
@@ -37,7 +38,12 @@ import {
   type Uuid
 } from '@workbench/runtime';
 
-import { CREDENTIAL_ID, FakeSpawner, SCOPE_ID, SECRET } from '../../../packages/runtime/test/native-fixtures.js';
+import {
+  CREDENTIAL_ID,
+  FakeSpawner,
+  SCOPE_ID as NATIVE_SCOPE_ID,
+  SECRET
+} from '../../../packages/runtime/test/native-fixtures.js';
 import { createExecutionNativeServer } from '../../../packages/runtime/test/execution-fixtures.js';
 import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
 import { openDatabase, type DatabaseHandle } from '../src/storage/database.js';
@@ -108,7 +114,7 @@ class ApprovalGateway implements RuntimeExecutionGateway {
   readonly replies: Array<{ executionId: string; reply: ApprovalReply }> = [];
   readonly states = new Map<string, ExecutionState>();
   readonly refs = new Map<string, NativeSessionRef>();
-  readonly eventPages = new Map<string, ExecutionEventPage['events']>();
+  readonly eventPages = new Map<string, Array<ExecutionEventPage['events'][number]>>();
   readonly receipts = new Map<string, ExecutionStartReceipt>();
   replyMode:
     | 'ok'
@@ -277,8 +283,11 @@ class ApprovalGateway implements RuntimeExecutionGateway {
     };
   }
 
-  async moveSession(reference: NativeSessionRef): Promise<NativeSessionRef> {
-    return reference;
+  async moveSession(
+    reference: NativeSessionRef,
+    directory: string
+  ): Promise<NativeSessionMoveResult> {
+    return { ...reference, directory };
   }
 
   async moveSessionForAttempt(
@@ -517,7 +526,7 @@ async function nativeRuntimeSetup() {
         scopeId: SCOPE_ID,
         settings: {
           roleRevision: request.roleRef.revision,
-          scopeId: SCOPE_ID,
+          scopeId: NATIVE_SCOPE_ID,
           model: NATIVE_MODEL,
           instructions: [],
           skills: [],
@@ -881,6 +890,34 @@ describe('W11-D1 Chat-scoped approval replies', () => {
     expect(fixture.gateway.replies).toHaveLength(1);
   });
 
+  it('keeps same-request reservation conflicts ahead of persisted terminal state', async () => {
+    const fixture = await setup();
+    const original = replyRequest(fixture.executionId, fixture.inputId);
+    await fixture.service.replyApproval(fixture.chat.chatId, REQUEST_ID, original);
+    expect(fixture.gateway.replies).toHaveLength(1);
+    fixture.handle.db
+      .prepare('UPDATE chat_chats SET current_execution_state = ? WHERE chat_id = ?')
+      .run('succeeded', fixture.chat.chatId);
+    const replayPromise = fixture.service.replyApproval(
+      fixture.chat.chatId,
+      REQUEST_ID,
+      original
+    );
+    const conflictPromise = fixture.service.replyApproval(fixture.chat.chatId, REQUEST_ID, {
+      ...original,
+      operationId: operationId()
+    });
+    await expect(replayPromise).resolves.toMatchObject({ status: 'accepted' });
+    await expect(conflictPromise).rejects.toMatchObject({
+      reasonCode: 'approval_reply_conflict'
+    });
+    expect(fixture.gateway.replies).toHaveLength(1);
+    const controls = fixture.handle.db
+      .prepare(`SELECT COUNT(*) AS total FROM chat_controls WHERE kind = 'approval'`)
+      .get() as { total: number };
+    expect(controls.total).toBe(1);
+  });
+
   it('keeps unknown reserved across close/reopen and never touches a successor', async () => {
     const fixture = await setup();
     fixture.gateway.holdNextReply();
@@ -949,7 +986,7 @@ describe('W11-D1 Chat-scoped approval replies', () => {
 
   it('distinguishes known refusals from ambiguous errors', async () => {
     const cases: Array<{
-      mode: 'not_found' | 'conflict' | 'terminal' | 'error';
+      mode: 'not_found' | 'conflict' | 'terminal' | 'error' | 'unknown';
       reason?: string;
       expected: 'approval_not_found' | 'approval_reply_conflict' | 'execution_terminal' | string;
       status: 'rejected' | 'unknown';

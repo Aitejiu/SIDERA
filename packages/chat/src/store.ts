@@ -2244,12 +2244,6 @@ export class ChatStore {
       ) {
         return { status: 'not_current' } as const;
       }
-      if (
-        chat.currentExecutionState !== undefined &&
-        TERMINAL_EXECUTION_STATES.has(chat.currentExecutionState)
-      ) {
-        return { status: 'terminal' } as const;
-      }
       const approvalControls = this.#db
         .prepare(
           `SELECT * FROM chat_controls
@@ -2267,6 +2261,12 @@ export class ChatStore {
           } as const;
         }
         return { status: 'conflict' } as const;
+      }
+      if (
+        chat.currentExecutionState !== undefined &&
+        TERMINAL_EXECUTION_STATES.has(chat.currentExecutionState)
+      ) {
+        return { status: 'terminal' } as const;
       }
       const records = this.#db
         .prepare(
