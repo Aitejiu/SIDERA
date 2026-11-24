@@ -2,6 +2,10 @@ import type {
   ChatDatabase,
   ChatApprovalReplyReceipt,
   ChatInputStatus,
+  ChatLocalCommandName,
+  ChatLocalCommandReceipt,
+  ChatLocalCommandRecordData,
+  ChatLocalCommandResult,
   ChatPriorityState,
   ChatRecord,
   ChatRecordsPage,
@@ -106,6 +110,18 @@ export interface ChatControlRow {
   readonly createdAt: string;
   readonly updatedAt: string;
 }
+
+export interface ChatLocalCommandSnapshot {
+  readonly chat: ChatRow;
+  readonly current: ChatInputRow | undefined;
+  readonly pendingCount: number;
+}
+
+export type ChatLocalCommandStoreResult =
+  | { readonly status: 'existing'; readonly control: ChatControlRow }
+  | { readonly status: 'missing' }
+  | { readonly status: 'archived' }
+  | { readonly status: 'inserted'; readonly record: ChatRecord };
 
 const TERMINAL_EXECUTION_STATES: ReadonlySet<string> = new Set([
   'succeeded',
@@ -618,6 +634,16 @@ export class ChatStore {
       )
       .all(chatId, afterOrder, limit)
       .map((row) => this.#withRefs(inputRow(row))!);
+  }
+
+  countPendingInputs(chatId: string): number {
+    const row = this.#db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM chat_inputs
+         WHERE chat_id = ? AND status = 'pending'`
+      )
+      .get(chatId);
+    return number(record(row).count);
   }
 
   insertInput(
@@ -2025,6 +2051,60 @@ export class ChatStore {
       .run(status, reasonCode ?? null, this.#now(), inputId, chatId);
   }
 
+  #appendRecordRow(input: {
+    chatId: string;
+    kind: string;
+    data: Readonly<Record<string, unknown>>;
+    executionId?: string;
+    runtimeSequence?: number;
+    dedupe?: boolean;
+  }): ChatRecord | undefined {
+    if (
+      input.dedupe === true &&
+      input.executionId !== undefined &&
+      input.runtimeSequence !== undefined
+    ) {
+      const existing = this.#db
+        .prepare(
+          `SELECT sequence FROM chat_records
+           WHERE chat_id = ? AND execution_id = ? AND runtime_sequence = ?`
+        )
+        .get(input.chatId, input.executionId, input.runtimeSequence);
+      if (existing !== undefined) return undefined;
+    }
+    const next = this.#db
+      .prepare('SELECT COALESCE(MAX(sequence), 0) + 1 AS next FROM chat_records WHERE chat_id = ?')
+      .get(input.chatId);
+    const sequence = number(record(next).next);
+    const now = this.#now();
+    this.#db
+      .prepare(
+        `INSERT INTO chat_records
+         (chat_id, sequence, kind, data_json, execution_id, runtime_sequence, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.chatId,
+        sequence,
+        input.kind,
+        JSON.stringify(input.data),
+        input.executionId ?? null,
+        input.runtimeSequence ?? null,
+        now
+      );
+    return {
+      chatId: input.chatId,
+      sequence,
+      kind: input.kind,
+      data: input.data,
+      ...(input.executionId === undefined ? {} : { executionId: input.executionId }),
+      ...(input.runtimeSequence === undefined
+        ? {}
+        : { runtimeSequence: input.runtimeSequence }),
+      createdAt: now
+    };
+  }
+
   appendRecord(input: {
     chatId: string;
     kind: string;
@@ -2033,51 +2113,66 @@ export class ChatStore {
     runtimeSequence?: number;
     dedupe?: boolean;
   }): ChatRecord | undefined {
-    return this.#db.transaction(() => {
-      if (
-        input.dedupe === true &&
-        input.executionId !== undefined &&
-        input.runtimeSequence !== undefined
-      ) {
-        const existing = this.#db
-          .prepare(
-            `SELECT sequence FROM chat_records
-             WHERE chat_id = ? AND execution_id = ? AND runtime_sequence = ?`
-          )
-          .get(input.chatId, input.executionId, input.runtimeSequence);
-        if (existing !== undefined) return undefined;
+    return this.#db.transaction(() => this.#appendRecordRow(input))();
+  }
+
+  completeLocalCommand(input: {
+    readonly chatId: string;
+    readonly commandId: string;
+    readonly requestHash: string;
+    readonly build: (snapshot: ChatLocalCommandSnapshot) => {
+      readonly command: ChatLocalCommandName;
+      readonly result: ChatLocalCommandResult;
+    };
+  }): ChatLocalCommandStoreResult {
+    return this.#db.transaction((): ChatLocalCommandStoreResult => {
+      const existing = this.getControl(input.commandId);
+      if (existing !== undefined) {
+        return { status: 'existing', control: existing };
       }
-      const next = this.#db
-        .prepare('SELECT COALESCE(MAX(sequence), 0) + 1 AS next FROM chat_records WHERE chat_id = ?')
-        .get(input.chatId);
-      const sequence = number(record(next).next);
-      const now = this.#now();
-      this.#db
-        .prepare(
-          `INSERT INTO chat_records
-           (chat_id, sequence, kind, data_json, execution_id, runtime_sequence, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          input.chatId,
-          sequence,
-          input.kind,
-          JSON.stringify(input.data),
-          input.executionId ?? null,
-          input.runtimeSequence ?? null,
-          now
-        );
-      return {
-        chatId: input.chatId,
-        sequence,
-        kind: input.kind,
-        data: input.data,
-        ...(input.executionId === undefined ? {} : { executionId: input.executionId }),
-        ...(input.runtimeSequence === undefined
-          ? {}
-          : { runtimeSequence: input.runtimeSequence }),
-        createdAt: now
+      const chat = this.getChat(input.chatId);
+      if (chat === undefined) return { status: 'missing' };
+      if (chat.status === 'archived') return { status: 'archived' };
+      const current =
+        chat.currentInputId === undefined
+          ? undefined
+          : this.getInputInChat(chat.chatId, chat.currentInputId);
+      const pendingCount = this.countPendingInputs(chat.chatId);
+      const built = input.build({
+        chat,
+        current,
+        pendingCount
+      });
+      const data: ChatLocalCommandRecordData = {
+        schema: 'workbench.chat-local-command.v1',
+        commandId: input.commandId,
+        command: built.command,
+        result: built.result
       };
+      const record = this.#appendRecordRow({
+        chatId: chat.chatId,
+        kind: 'local_command',
+        data: data as unknown as Readonly<Record<string, unknown>>
+      });
+      if (record === undefined) {
+        throw new Error('local command record was not persisted');
+      }
+      const receipt: ChatLocalCommandReceipt = {
+        commandId: input.commandId,
+        chatId: chat.chatId,
+        command: built.command,
+        status: 'accepted',
+        record
+      };
+      this.insertControl({
+        operationId: input.commandId,
+        chatId: chat.chatId,
+        kind: 'local_command',
+        requestHash: input.requestHash,
+        status: 'completed',
+        receipt: receipt as unknown as Readonly<Record<string, unknown>>
+      });
+      return { status: 'inserted', record };
     })();
   }
 

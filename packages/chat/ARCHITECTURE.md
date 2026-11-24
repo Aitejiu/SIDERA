@@ -54,3 +54,29 @@ closed outcomes stay unknown and are never auto-retried. `accepted` is not a
 native reply or approval. Existing Chat records/SSE and execution readback stay
 authoritative; no synthetic replied event or background recovery loop is added.
 The generic headless Runtime approval route remains unchanged.
+
+## W11 E1 Chat-local commands
+
+`ChatService.runLocalCommand(chatId, {commandId,text})` is an immediate
+Chat-owned control, not an ordered input. It recognizes only exact
+`/help`/`/status` after trimming leading/trailing ASCII spaces/tabs. CR/LF/NUL
+or arguments on a recognized token are `local_command_invalid`; other text is
+`local_command_unknown`; neither claims an operation. `/cd` parsing, messages,
+attachments and the queue are unchanged.
+
+One synchronous Chat transaction reads the existing operation binding first,
+then the Chat row, current input and exact pending count. Exact raw-text replay
+returns the original committed `local_command` record as `duplicate` even after
+archive; a different raw text, another Chat or a stop/priority/approval binding
+is `operation_conflict`. A fresh active request appends one sequenced
+`chat_records` row (kind `local_command`, data schema
+`workbench.chat-local-command.v1`, command and result) and inserts one immutable
+`chat_controls` receipt under the same commandId. It changes no Chat revision,
+settings, input, queue order, pause/stop owner, current input/execution,
+directory or Runtime cursor and calls no Catalog/Runtime/Native. `/status`
+exposes only the authorized Chat directory, queue-paused flag, exact pending
+count, current input kind/status and associated recorded execution state,
+native-session-reference presence and override-presence booleans; it never
+reconciles, observes, dispatches or exposes ids. The record publisher/SSE runs
+only after a fresh commit; replay and rollback publish nothing. No migration or
+second state source is added.

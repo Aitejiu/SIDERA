@@ -19,6 +19,10 @@ import type {
   ChatInputView,
   ChatInterruptAndSendReceipt,
   ChatInterruptAndSendRequest,
+  ChatLocalCommandReceipt,
+  ChatLocalCommandRecordData,
+  ChatLocalCommandRequest,
+  ChatLocalCommandStatusResult,
   ChatProjectContext,
   ChatPriorityState,
   ChatModuleErrorCode,
@@ -65,6 +69,11 @@ import {
   resolveDirectoryCommandPath
 } from './directoryCommand.js';
 import {
+  localCommandHelpResult,
+  parseLocalCommand,
+  parseLocalCommandReceipt
+} from './localCommand.js';
+import {
   ChatStore,
   type ChatAttachmentRow,
   type ChatDirectoryCommandRow,
@@ -78,6 +87,15 @@ import {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const TERMINAL: ReadonlySet<string> = new Set(['succeeded', 'failed', 'interrupted']);
+const EXECUTION_STATES: ReadonlySet<string> = new Set([
+  'preparing',
+  'running',
+  'waiting',
+  'succeeded',
+  'failed',
+  'interrupted',
+  'unknown'
+]);
 
 
 type StartFailureFact =
@@ -651,6 +669,133 @@ export class ChatServiceImpl implements ChatService {
     });
     this.#kick(chatId);
     return { inputId: row.inputId, chatId, status: 'accepted', input: toInputView(row) };
+  }
+
+  async runLocalCommand(
+    chatId: string,
+    request: ChatLocalCommandRequest
+  ): Promise<ChatLocalCommandReceipt> {
+    this.#assertOpen();
+    assertUuid(chatId, 'chatId');
+    assertUuid(request.commandId, 'commandId');
+    if (typeof request.text !== 'string') {
+      throw new ChatModuleError(
+        'invalid_request',
+        "'text' must be a string.",
+        'invalid_request'
+      );
+    }
+    // Missing Chat is 404 before any command parsing or transaction.
+    this.#chat(chatId);
+    const requestHash = hash({ action: 'local_command', text: request.text });
+    const outcome = this.#store.completeLocalCommand({
+      chatId,
+      commandId: request.commandId,
+      requestHash,
+      build: ({ chat, current, pendingCount }) => {
+        const parsed = parseLocalCommand(request.text);
+        if (!parsed.ok) {
+          throw new ChatModuleError(
+            'invalid_request',
+            parsed.reasonCode === 'local_command_invalid'
+              ? 'The local command is invalid.'
+              : 'The local command is not available.',
+            parsed.reasonCode
+          );
+        }
+        return {
+          command: parsed.command,
+          result:
+            parsed.command === 'help'
+              ? localCommandHelpResult()
+              : this.#localCommandStatus(chat, current, pendingCount)
+        };
+      }
+    });
+
+    if (outcome.status === 'missing') {
+      throw new ChatModuleError('chat_not_found', 'The chat was not found.', 'chat_not_found');
+    }
+    if (outcome.status === 'archived') {
+      throw new ChatModuleError('chat_archived', 'Archived chats are read-only.', 'chat_archived');
+    }
+    if (outcome.status === 'existing') {
+      if (
+        outcome.control.chatId !== chatId ||
+        outcome.control.kind !== 'local_command' ||
+        outcome.control.requestHash !== requestHash
+      ) {
+        throw new ChatModuleError(
+          'operation_conflict',
+          'The command id was already used with a different operation.',
+          'operation_conflict'
+        );
+      }
+      const receipt = parseLocalCommandReceipt(outcome.control.receiptJson);
+      if (
+        receipt === undefined ||
+        receipt.commandId !== request.commandId ||
+        receipt.chatId !== chatId ||
+        receipt.status !== 'accepted'
+      ) {
+        throw new ChatModuleError(
+          'operation_conflict',
+          'The command receipt could not be verified.',
+          'operation_conflict'
+        );
+      }
+      return { ...receipt, status: 'duplicate' };
+    }
+
+    const data = outcome.record.data as Partial<ChatLocalCommandRecordData>;
+    if (data.command !== 'help' && data.command !== 'status') {
+      throw new ChatModuleError(
+        'operation_conflict',
+        'The command record could not be verified.',
+        'operation_conflict'
+      );
+    }
+    if (!this.#closed) this.#publishRecord(outcome.record);
+    return {
+      commandId: request.commandId,
+      chatId,
+      command: data.command,
+      status: 'accepted',
+      record: outcome.record
+    };
+  }
+
+  #localCommandStatus(
+    chat: ChatRow,
+    current: ChatInputRow | undefined,
+    pendingCount: number
+  ): ChatLocalCommandStatusResult {
+    const executionState =
+      current !== undefined &&
+      current.executionId !== undefined &&
+      chat.currentExecutionId !== undefined &&
+      current.executionId === chat.currentExecutionId &&
+      chat.currentExecutionState !== undefined &&
+      EXECUTION_STATES.has(chat.currentExecutionState)
+        ? (chat.currentExecutionState as ChatSummary['currentExecutionState'])
+        : undefined;
+    return {
+      command: 'status',
+      directory: chat.directory ?? null,
+      queuePaused: chat.queuePaused,
+      pendingCount,
+      current:
+        current === undefined
+          ? null
+          : {
+              kind: current.kind,
+              status: current.status,
+              ...(executionState === undefined ? {} : { executionState })
+            },
+      nativeSession: chat.nativeSessionRef === undefined ? 'none' : 'recorded',
+      modelOverride: chat.settings.model !== undefined,
+      thinkingOverride: chat.settings.thinking !== undefined
+    };
   }
 
   async inputs(chatId: string, options: { afterOrder?: number; limit?: number } = {}): Promise<readonly ChatInputView[]> {
@@ -2883,6 +3028,16 @@ export class ChatServiceImpl implements ChatService {
     throw new ChatModuleError('operation_conflict', 'The stop operation has no receipt.', 'operation_conflict');
   }
 
+  #publishRecord(record: ChatRecord): void {
+    for (const listener of this.#listeners.get(record.chatId) ?? []) {
+      try {
+        listener(record);
+      } catch {
+        // A disconnected SSE listener must not break queue persistence.
+      }
+    }
+  }
+
   async #appendRecord(
     chatId: string,
     kind: string,
@@ -2900,15 +3055,7 @@ export class ChatServiceImpl implements ChatService {
         : { runtimeSequence: options.runtimeSequence }),
       ...(options.dedupe === undefined ? {} : { dedupe: options.dedupe })
     });
-    if (record) {
-      for (const listener of this.#listeners.get(chatId) ?? []) {
-        try {
-          listener(record);
-        } catch {
-          // A disconnected SSE listener must not break queue persistence.
-        }
-      }
-    }
+    if (record) this.#publishRecord(record);
     return record;
   }
 }

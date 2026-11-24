@@ -200,6 +200,18 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
     return { data: receipt };
   });
 
+  app.post('/api/chats/:chatId/local-commands', async (request) => {
+    const body = bodyObject(request.body);
+    assertKeys(body, ['commandId', 'text']);
+    const chatId = string((request.params as { chatId?: string }).chatId, 'chatId');
+    return {
+      data: await service.runLocalCommand(chatId, {
+        commandId: string(body.commandId, 'commandId'),
+        text: textValue(body.text)
+      })
+    };
+  });
+
   app.post('/api/chats/:chatId/attachments', async (request, reply) => {
     const chatId = string((request.params as { chatId?: string }).chatId, 'chatId');
     const contentType = headerString(request.headers['content-type']);
