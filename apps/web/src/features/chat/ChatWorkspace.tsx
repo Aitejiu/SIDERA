@@ -72,6 +72,7 @@ import type {
   ChatInput,
   ChatInterruptAndSendReceipt,
   ChatProjectContext,
+  ChatRecord,
   ChatProjectRef,
   ChatSummary,
   ExecutionSnapshot,
@@ -124,6 +125,54 @@ function pendingTargetLabel(input: ChatInput): string {
     ) ?? [];
   if (refs.length > 0) return `引用：${refs.join('、')}`;
   return '排队消息';
+}
+
+function priorityNoticeSuperseded(
+  records: readonly ChatRecord[],
+  inputId: string,
+  operationId: string
+): boolean {
+  let latestSelectionSequence = -1;
+  let latestSelectionOperation: string | undefined;
+  let latestCancellationSequence = -1;
+  for (const record of records) {
+    if (record.kind === 'input.priority' && record.data.inputId === inputId) {
+      if (record.sequence >= latestSelectionSequence) {
+        latestSelectionSequence = record.sequence;
+        latestSelectionOperation =
+          typeof record.data.operationId === 'string'
+            ? record.data.operationId
+            : undefined;
+      }
+      continue;
+    }
+    if (record.kind !== 'queue.priority_cancelled') continue;
+    const ids = [
+      ...(typeof record.data.inputId === 'string' ? [record.data.inputId] : []),
+      ...(Array.isArray(record.data.inputIds)
+        ? record.data.inputIds.filter(
+            (value): value is string => typeof value === 'string'
+          )
+        : [])
+    ];
+    if (
+      record.data.operationId === operationId ||
+      ids.includes(inputId)
+    ) {
+      latestCancellationSequence = Math.max(
+        latestCancellationSequence,
+        record.sequence
+      );
+    }
+  }
+  if (latestSelectionSequence < 0) return latestCancellationSequence >= 0;
+  if (
+    latestSelectionOperation !== undefined &&
+    latestSelectionOperation !== operationId
+  ) {
+    return true;
+  }
+  return latestCancellationSequence > latestSelectionSequence;
 }
 
 function hasUnresolvedDirectoryBefore(
@@ -915,11 +964,17 @@ export function ChatWorkspace({
   const [priorityNotice, setPriorityNotice] = useState<string | null>(null);
   const [priorityNoticeFor, setPriorityNoticeFor] = useState<{
     readonly inputId: string;
+    readonly operationId: string;
     readonly expectedCurrentInputId: string;
   } | null>(null);
   const [priorityError, setPriorityError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const workspaceRef = useRef<HTMLElement>(null);
+  const focusOwnerRef = useRef<{
+    readonly operationId: string;
+    readonly element: HTMLElement;
+  } | null>(null);
+  const programmaticFocusRef = useRef<HTMLElement | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const menuTriggerRef = useRef<HTMLButtonElement>(null);
   const renameRef = useRef<HTMLInputElement>(null);
@@ -1001,6 +1056,11 @@ export function ChatWorkspace({
     priorityNotice !== null &&
     priorityNoticeFor !== null &&
     data.chat.currentInputId === priorityNoticeFor.expectedCurrentInputId &&
+    !priorityNoticeSuperseded(
+      data.records,
+      priorityNoticeFor.inputId,
+      priorityNoticeFor.operationId
+    ) &&
     (priorityNoticeInput === undefined
       ? !priorityCancellations.has(priorityNoticeFor.inputId)
       : priorityNoticeInput.priority === true);
@@ -1128,14 +1188,69 @@ export function ChatWorkspace({
     ) {
       return;
     }
+    const owner = focusOwnerRef.current;
+    if (owner === null || owner.operationId !== priorityIntent?.operationId) return;
     const active = document.activeElement;
+    const ownsFocus =
+      active === owner.element ||
+      (!owner.element.isConnected && active === document.body);
+    if (!ownsFocus) return;
     const root = workspaceRef.current;
-    const onFallback =
-      active === document.body ||
-      (active instanceof HTMLElement && active.classList.contains('composer__stop'));
-    if (!onFallback || root === null) return;
-    root.querySelector<HTMLButtonElement>('.notice--priority .quiet-button')?.focus();
-  }, [priorityIntent?.phase]);
+    const action = root?.querySelector<HTMLButtonElement>(
+      '.notice--priority .quiet-button'
+    );
+    if (action === null || action === undefined) return;
+    focusOwnerRef.current = { operationId: owner.operationId, element: action };
+    programmaticFocusRef.current = action;
+    action.focus();
+  }, [priorityIntent?.phase, priorityIntent?.operationId]);
+
+  useEffect(() => {
+    const onPointerDown = (event: PointerEvent) => {
+      const owner = focusOwnerRef.current;
+      if (owner === null) return;
+      const target = event.target;
+      const priorityAction =
+        target instanceof Element
+          ? target.closest<HTMLElement>('.notice--priority button')
+          : null;
+      if (priorityAction !== null) {
+        focusOwnerRef.current = {
+          operationId: owner.operationId,
+          element: priorityAction
+        };
+        return;
+      }
+      if (
+        target instanceof Node &&
+        owner.element.contains(target) &&
+        !owner.element.classList.contains('composer__stop')
+      ) {
+        return;
+      }
+      focusOwnerRef.current = null;
+    };
+    const onFocusIn = (event: FocusEvent) => {
+      const owner = focusOwnerRef.current;
+      if (owner === null) return;
+      const target = event.target;
+      if (programmaticFocusRef.current === target) {
+        programmaticFocusRef.current = null;
+        return;
+      }
+      if (target !== owner.element) focusOwnerRef.current = null;
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('focusin', onFocusIn, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('focusin', onFocusIn, true);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (priorityIntent === null) focusOwnerRef.current = null;
+  }, [priorityIntent]);
 
   useEffect(() => {
     if (directorySuggestionContextRef.current === directorySuggestionContext) return;
@@ -1738,21 +1853,38 @@ export function ChatWorkspace({
     return true;
   };
 
-  const focusPriorityFallback = () => {
+  const claimPriorityFocus = (element: HTMLElement) => {
+    if (priorityIntent === null) return;
+    focusOwnerRef.current = {
+      operationId: priorityIntent.operationId,
+      element
+    };
+  };
+
+  const focusPriorityFallback = (operationId?: string) => {
     const root = workspaceRef.current;
     if (root === null) return;
     const target =
       root.querySelector<HTMLButtonElement>('.composer__stop') ??
       root.querySelector<HTMLTextAreaElement>('.composer textarea');
-    target?.focus();
+    if (target === null) return;
+    if (operationId !== undefined) {
+      focusOwnerRef.current = { operationId, element: target };
+      programmaticFocusRef.current = target;
+    }
+    target.focus();
   };
 
-  const focusAfterPriorityAction = () => {
+  const focusAfterPriorityAction = (intent: PriorityControlIntent) => {
+    const owner = focusOwnerRef.current;
+    if (owner === null || owner.operationId !== intent.operationId) return;
     const active = document.activeElement;
-    const insidePriority =
-      active instanceof HTMLElement && active.closest('.notice--priority') !== null;
-    if (active !== document.body && !insidePriority) return;
-    focusPriorityFallback();
+    const ownsFocus =
+      active === owner.element ||
+      (!owner.element.isConnected && active === document.body);
+    if (!ownsFocus) return;
+    focusPriorityFallback(intent.operationId);
+    focusOwnerRef.current = null;
   };
 
   const beginPriorityIntent = (
@@ -1777,6 +1909,7 @@ export function ChatWorkspace({
       );
       return null;
     }
+    focusPriorityFallback(intent.operationId);
     return intent;
   };
 
@@ -1832,16 +1965,17 @@ export function ChatWorkspace({
         setPriorityNotice(priorityReceiptMessage(receipt));
         setPriorityNoticeFor({
           inputId: intent.inputId,
+          operationId: intent.operationId,
           expectedCurrentInputId: intent.expectedCurrentInputId
         });
-        focusAfterPriorityAction();
+        focusAfterPriorityAction(intent);
       }
       await data.refresh().catch(() => undefined);
     } catch (error) {
       if (error instanceof ApiError && isDefinitivePriorityRefusal(error)) {
         clearPriorityControl(chat.chatId, intent.operationId);
         setPriorityError(`未能中断并发送：${priorityConflictMessage(error.reasonCode)}`);
-        focusAfterPriorityAction();
+        focusAfterPriorityAction(intent);
         await data.refresh().catch(() => undefined);
       } else {
         markPriorityControlRecoverable(chat.chatId, intent.operationId);
@@ -2069,7 +2203,6 @@ export function ChatWorkspace({
       setPriorityError('当前没有可中断的轮次；未发送。');
       return;
     }
-    focusPriorityFallback();
     await send(text, refs, { interrupt: { expectedCurrentInputId: expected } });
   };
 
@@ -2098,7 +2231,6 @@ export function ChatWorkspace({
       setPriorityError('已有优先消息或未结算的提交/中断请求；不会生成新的操作。');
       return;
     }
-    focusPriorityFallback();
     const intent = beginPriorityIntent(input.inputId, expected, 'admitted');
     if (intent !== null) await deliverPriorityControl(intent);
   };
@@ -2505,6 +2637,7 @@ export function ChatWorkspace({
               <button
                 type="button"
                 className="quiet-button"
+                onPointerDown={(event) => claimPriorityFocus(event.currentTarget)}
                 onClick={() => void deliverPriorityControl(priorityIntent)}
                 disabled={priorityBusy}
               >
@@ -2520,6 +2653,7 @@ export function ChatWorkspace({
               <button
                 type="button"
                 className="quiet-button"
+                onPointerDown={(event) => claimPriorityFocus(event.currentTarget)}
                 onClick={() => void checkPending()}
                 disabled={checkingPending}
               >
