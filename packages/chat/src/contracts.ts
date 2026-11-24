@@ -221,6 +221,24 @@ export interface ChatInterruptAndSendReceipt {
   readonly priority: ChatPriorityState;
 }
 
+export interface ChatApprovalReplyRequest {
+  readonly operationId: Uuid;
+  readonly executionId: Uuid;
+  readonly expectedCurrentInputId: Uuid;
+  readonly decision: 'once' | 'reject';
+}
+
+export interface ChatApprovalReplyReceipt {
+  readonly operationId: Uuid;
+  readonly chatId: Uuid;
+  readonly inputId: Uuid;
+  readonly executionId: Uuid;
+  readonly requestId: string;
+  readonly decision: 'once' | 'reject';
+  readonly status: 'accepted' | 'unknown';
+  readonly reasonCode?: string;
+}
+
 export interface ChatResumeReceipt {
   readonly chatId: Uuid;
   readonly queuePaused: false;
@@ -267,6 +285,11 @@ export interface ChatService {
     inputId: Uuid,
     request: ChatInterruptAndSendRequest
   ): Promise<ChatInterruptAndSendReceipt>;
+  replyApproval(
+    chatId: Uuid,
+    requestId: string,
+    request: ChatApprovalReplyRequest
+  ): Promise<ChatApprovalReplyReceipt>;
   resumeQueue(chatId: Uuid): Promise<ChatResumeReceipt>;
   updateSettings(chatId: Uuid, request: ChatSettingsUpdate): Promise<ChatSummary>;
 
@@ -335,6 +358,7 @@ export type ChatRuntimePort = Pick<
   | 'observe'
   | 'events'
   | 'interrupt'
+  | 'replyApproval'
   | 'reconcile'
   | 'moveSessionForAttempt'
   | 'verifySessionMove'

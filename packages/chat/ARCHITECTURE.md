@@ -34,3 +34,23 @@
 - 允许依赖：`@workbench/catalog`、`@workbench/runtime` 的公开入口和 Node 标准库。
 - 禁止依赖：server/web；不直接导入 SQLite 驱动、Runtime/Catalog store、原生协议或秘密后端。
 - 基础无 Web 宿主可只装配 Catalog/Runtime，不创建 chat。
+
+## W11 D1 Chat-scoped approval replies
+
+`ChatService.replyApproval` is a thin ownership/guard and reservation layer over
+the existing Runtime `execution.approval` path; it never dispatches, changes
+policy or synthesizes a native request. It requires an active chat whose
+`currentInputId` and `currentExecutionId` exactly match the request, and whose
+latest persisted Runtime approval event for that execution/request is pending.
+A mismatch/absence creates no intent row and makes no Runtime or native call.
+
+A fresh operation reserves one immutable `chat_controls` row of kind `approval`
+with the original chat/input/execution/request/operation/decision and a
+conservative unknown receipt before the external call. Only the admitted winner
+calls Runtime once; exact replay is read-only, and a competing operation or a
+different decision is a conflict even if Chat records lag. Known Runtime
+refusals are stored as definitive sanitized errors; unknown, unavailable or
+closed outcomes stay unknown and are never auto-retried. `accepted` is not a
+native reply or approval. Existing Chat records/SSE and execution readback stay
+authoritative; no synthetic replied event or background recovery loop is added.
+The generic headless Runtime approval route remains unchanged.

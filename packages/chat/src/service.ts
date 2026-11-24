@@ -5,6 +5,8 @@ import path from 'node:path';
 
 import type {
   ChatCatalogPort,
+  ChatApprovalReplyReceipt,
+  ChatApprovalReplyRequest,
   ChatAttachmentUpload,
   ChatAttachmentView,
   ChatCreateRequest,
@@ -99,6 +101,80 @@ function priorityRequestHash(inputId: string, expectedCurrentInputId: string): s
     inputId,
     expectedCurrentInputId
   });
+}
+function approvalRequestHash(input: {
+  readonly chatId: string;
+  readonly inputId: string;
+  readonly executionId: string;
+  readonly requestId: string;
+  readonly operationId: string;
+  readonly decision: 'once' | 'reject';
+}): string {
+  return hash({
+    action: 'approval_reply',
+    chatId: input.chatId,
+    inputId: input.inputId,
+    executionId: input.executionId,
+    requestId: input.requestId,
+    operationId: input.operationId,
+    decision: input.decision
+  });
+}
+const DEFINITIVE_APPROVAL_REFUSALS: ReadonlySet<string> = new Set([
+  'approval_not_found',
+  'approval_reply_conflict',
+  'approval_ownership_changed',
+  'execution_terminal',
+  'invalid_request',
+  'local_owner_required',
+  'runtime_preparation_denied'
+]);
+function approvalError(reasonCode: string): ChatModuleError {
+  switch (reasonCode) {
+    case 'approval_not_found':
+      return new ChatModuleError(
+        'input_not_found',
+        'The approval request is not pending on the current owned execution.',
+        reasonCode
+      );
+    case 'approval_reply_conflict':
+    case 'approval_ownership_changed':
+      return new ChatModuleError(
+        'operation_conflict',
+        'The approval request already has a different reply or ownership.',
+        reasonCode
+      );
+    case 'execution_terminal':
+      return new ChatModuleError(
+        'chat_busy',
+        'The execution is already terminal.',
+        reasonCode
+      );
+    case 'approval_always_unavailable':
+      return new ChatModuleError(
+        'input_conflict',
+        'Always grants are not available on this approval path.',
+        reasonCode
+      );
+    case 'chat_archived':
+      return new ChatModuleError(
+        'chat_archived',
+        'Archived chats cannot start a new approval reply.',
+        reasonCode
+      );
+    case 'invalid_request':
+      return new ChatModuleError(
+        'invalid_request',
+        'The approval reply was invalid.',
+        reasonCode
+      );
+    default:
+      return new ChatModuleError(
+        'chat_busy',
+        'The approval reply was not accepted.',
+        reasonCode
+      );
+  }
 }
 function errorReason(error: unknown, fallback: string): string {
   if (error instanceof ChatModuleError) return error.reasonCode ?? error.code;
@@ -1568,6 +1644,117 @@ export class ChatServiceImpl implements ChatService {
     } finally {
       this.#interrupting.delete(control.operationId);
     }
+  }
+
+  /** Chat ownership/current-target guard and durable reservation; no dispatch. */
+  async replyApproval(
+    chatId: string,
+    requestId: string,
+    request: ChatApprovalReplyRequest
+  ): Promise<ChatApprovalReplyReceipt> {
+    this.#assertOpen();
+    assertUuid(chatId, 'chatId');
+    assertUuid(request.operationId, 'operationId');
+    assertUuid(request.executionId, 'executionId');
+    assertUuid(request.expectedCurrentInputId, 'expectedCurrentInputId');
+    if (typeof requestId !== 'string' || requestId.trim() === '') {
+      throw new ChatModuleError(
+        'invalid_request',
+        "'requestId' must be a non-empty string.",
+        'invalid_request'
+      );
+    }
+    // The HTTP boundary forwards 'always' only so this stable refusal runs
+    // before any reservation or Runtime call.
+    const decision = request.decision as string;
+    if (decision === 'always') {
+      throw new ChatModuleError(
+        'input_conflict',
+        'Always grants are not available on this approval path.',
+        'approval_always_unavailable'
+      );
+    }
+    if (decision !== 'once' && decision !== 'reject') {
+      throw new ChatModuleError(
+        'invalid_request',
+        "'decision' must be once or reject.",
+        'invalid_request'
+      );
+    }
+    this.#chat(chatId);
+    const requestHash = approvalRequestHash({
+      chatId,
+      inputId: request.expectedCurrentInputId,
+      executionId: request.executionId,
+      requestId,
+      operationId: request.operationId,
+      decision
+    });
+    const begun = this.#store.beginApprovalReply({
+      operationId: request.operationId,
+      chatId,
+      inputId: request.expectedCurrentInputId,
+      executionId: request.executionId,
+      requestId,
+      decision,
+      requestHash
+    });
+    if (begun.status === 'not_current') {
+      throw new ChatModuleError(
+        'input_conflict',
+        'The approval target is not the current input and execution.',
+        'approval_not_current'
+      );
+    }
+    if (begun.status === 'archived') {
+      throw approvalError('chat_archived');
+    }
+    if (begun.status === 'not_found') {
+      throw approvalError('approval_not_found');
+    }
+    if (begun.status === 'conflict') {
+      throw approvalError('approval_reply_conflict');
+    }
+    if (begun.status === 'rejected') {
+      throw approvalError(begun.reasonCode);
+    }
+    if (begun.status === 'replay') return begun.receipt;
+
+    const captured = begun.receipt;
+    let failure: unknown;
+    let started: Promise<void>;
+    try {
+      started = this.#runtime.replyApproval(request.executionId, {
+        operationId: request.operationId,
+        requestId,
+        decision
+      });
+    } catch (error) {
+      failure = error;
+      started = Promise.resolve();
+    }
+    const wait = started.then(
+      () => undefined,
+      (error) => {
+        failure = error;
+      }
+    );
+    const closed = await this.#closedFirst(wait);
+    if (closed || this.#closed) return captured;
+    if (failure !== undefined) {
+      const reasonCode = errorReason(failure, 'approval_reply_unknown');
+      if (DEFINITIVE_APPROVAL_REFUSALS.has(reasonCode)) {
+        this.#store.completeApprovalReply(request.operationId, 'rejected', reasonCode);
+        throw approvalError(reasonCode);
+      }
+      this.#store.completeApprovalReply(request.operationId, 'unknown', reasonCode);
+      return { ...captured, status: 'unknown', reasonCode };
+    }
+    const completed = this.#store.completeApprovalReply(
+      request.operationId,
+      'accepted'
+    );
+    return completed ?? captured;
   }
 
   async resumeQueue(chatId: string): Promise<{ chatId: string; queuePaused: false; revision: number }> {

@@ -70,6 +70,13 @@ class UnavailableChatService implements ChatService {
   ): Promise<ChatInterruptAndSendReceipt> {
     throw this.#unavailable();
   }
+  async replyApproval(
+    _chatId: string,
+    _requestId: string,
+    _request: import('./contracts.js').ChatApprovalReplyRequest
+  ): Promise<import('./contracts.js').ChatApprovalReplyReceipt> {
+    throw this.#unavailable();
+  }
   async resumeQueue(): Promise<import('./contracts.js').ChatResumeReceipt> {
     throw this.#unavailable();
   }

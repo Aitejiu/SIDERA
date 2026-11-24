@@ -370,6 +370,39 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
     }
   );
 
+  app.post('/api/chats/:chatId/approvals/:requestId/reply', async (request, reply) => {
+    const body = bodyObject(request.body);
+    assertKeys(body, [
+      'operationId',
+      'executionId',
+      'expectedCurrentInputId',
+      'decision'
+    ]);
+    const decision = string(body.decision, 'decision');
+    if (decision !== 'once' && decision !== 'reject' && decision !== 'always') {
+      throw new ChatModuleError(
+        'invalid_request',
+        "'decision' must be once or reject.",
+        'invalid_request'
+      );
+    }
+    const receipt = await service.replyApproval(
+      string((request.params as { chatId?: string }).chatId, 'chatId'),
+      string((request.params as { requestId?: string }).requestId, 'requestId'),
+      {
+        operationId: string(body.operationId, 'operationId'),
+        executionId: string(body.executionId, 'executionId'),
+        expectedCurrentInputId: string(
+          body.expectedCurrentInputId,
+          'expectedCurrentInputId'
+        ),
+        decision: decision as 'once' | 'reject'
+      }
+    );
+    reply.code(202);
+    return { data: receipt };
+  });
+
   app.post('/api/chats/:chatId/resume', async (request) => {
     const body = bodyObject(request.body);
     assertKeys(body, []);

@@ -1,5 +1,6 @@
 import type {
   ChatDatabase,
+  ChatApprovalReplyReceipt,
   ChatInputStatus,
   ChatPriorityState,
   ChatRecord,
@@ -241,6 +242,40 @@ function controlRow(value: unknown): ChatControlRow {
     createdAt: string(row.created_at),
     updatedAt: string(row.updated_at)
   };
+}
+
+export function parseApprovalControlReceipt(
+  value: string | undefined
+): ChatApprovalReplyReceipt | undefined {
+  if (value === undefined) return undefined;
+  try {
+    const raw = JSON.parse(value) as Partial<ChatApprovalReplyReceipt> | null;
+    if (
+      raw === null ||
+      typeof raw.operationId !== 'string' ||
+      typeof raw.chatId !== 'string' ||
+      typeof raw.inputId !== 'string' ||
+      typeof raw.executionId !== 'string' ||
+      typeof raw.requestId !== 'string' ||
+      raw.requestId === '' ||
+      (raw.decision !== 'once' && raw.decision !== 'reject') ||
+      (raw.status !== 'accepted' && raw.status !== 'unknown')
+    ) {
+      return undefined;
+    }
+    return {
+      operationId: raw.operationId,
+      chatId: raw.chatId,
+      inputId: raw.inputId,
+      executionId: raw.executionId,
+      requestId: raw.requestId,
+      decision: raw.decision,
+      status: raw.status,
+      ...(typeof raw.reasonCode === 'string' ? { reasonCode: raw.reasonCode } : {})
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 export function parsePriorityControlReceipt(
@@ -2138,6 +2173,154 @@ export class ChatStore {
         now
       );
     return result.changes === 1;
+  }
+
+  /**
+   * Atomically admits one approval reply per chat/execution/request. The row is
+   * reserved as unknown before the caller crosses the Runtime boundary; an exact
+   * replay only reads it, and a competing operation cannot reuse the request.
+   */
+  beginApprovalReply(input: {
+    readonly operationId: string;
+    readonly chatId: string;
+    readonly inputId: string;
+    readonly executionId: string;
+    readonly requestId: string;
+    readonly decision: 'once' | 'reject';
+    readonly requestHash: string;
+  }):
+    | { readonly status: 'reserved'; readonly receipt: ChatApprovalReplyReceipt }
+    | { readonly status: 'replay'; readonly receipt: ChatApprovalReplyReceipt }
+    | { readonly status: 'rejected'; readonly reasonCode: string }
+    | { readonly status: 'conflict' }
+    | { readonly status: 'not_current' }
+    | { readonly status: 'archived' }
+    | { readonly status: 'not_found' } {
+    return this.#db.transaction(() => {
+      const inspectExisting = (existing: ChatControlRow) => {
+        if (existing.kind !== 'approval' || existing.requestHash !== input.requestHash) {
+          return { status: 'conflict' } as const;
+        }
+        const receipt = parseApprovalControlReceipt(existing.receiptJson);
+        if (
+          receipt === undefined ||
+          receipt.operationId !== input.operationId ||
+          receipt.chatId !== input.chatId ||
+          receipt.inputId !== input.inputId ||
+          receipt.executionId !== input.executionId ||
+          receipt.requestId !== input.requestId ||
+          receipt.decision !== input.decision
+        ) {
+          return { status: 'conflict' } as const;
+        }
+        if (existing.status === 'accepted' || existing.status === 'unknown') {
+          return { status: 'replay', receipt } as const;
+        }
+        if (existing.status === 'rejected') {
+          return {
+            status: 'rejected',
+            reasonCode: receipt.reasonCode ?? 'approval_reply_rejected'
+          } as const;
+        }
+        return { status: 'conflict' } as const;
+      };
+      const existing = this.getControl(input.operationId);
+      if (existing !== undefined) return inspectExisting(existing);
+      const chat = this.getChat(input.chatId);
+      if (chat !== undefined && chat.status === 'archived') {
+        return { status: 'archived' } as const;
+      }
+      if (
+        chat === undefined ||
+        chat.currentInputId !== input.inputId ||
+        chat.currentExecutionId !== input.executionId
+      ) {
+        return { status: 'not_current' } as const;
+      }
+      const approvalControls = this.#db
+        .prepare(
+          `SELECT * FROM chat_controls
+           WHERE chat_id = ? AND kind = 'approval' AND target_execution_id = ?`
+        )
+        .all(input.chatId, input.executionId)
+        .map(controlRow);
+      for (const control of approvalControls) {
+        if (control.operationId === input.operationId) continue;
+        const receipt = parseApprovalControlReceipt(control.receiptJson);
+        if (receipt?.requestId !== input.requestId) continue;
+        if (control.status === 'rejected') {
+          return {
+            status: 'rejected',
+            reasonCode: receipt.reasonCode ?? 'approval_reply_rejected'
+          } as const;
+        }
+        return { status: 'conflict' } as const;
+      }
+      const records = this.#db
+        .prepare(
+          `SELECT data_json FROM chat_records
+           WHERE chat_id = ? AND execution_id = ? AND kind = 'approval'
+           ORDER BY sequence DESC`
+        )
+        .all(input.chatId, input.executionId);
+      const latest = records
+        .map((row): Record<string, unknown> | undefined => {
+          const data = parseJson(record(row).data_json);
+          if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+            return undefined;
+          }
+          const value = data as Record<string, unknown>;
+          return value.requestId === input.requestId ? value : undefined;
+        })
+        .find((data): data is Record<string, unknown> => data !== undefined);
+      if (latest === undefined || latest.status !== 'pending') {
+        return { status: 'not_found' } as const;
+      }
+      const receipt: ChatApprovalReplyReceipt = {
+        operationId: input.operationId,
+        chatId: input.chatId,
+        inputId: input.inputId,
+        executionId: input.executionId,
+        requestId: input.requestId,
+        decision: input.decision,
+        status: 'unknown',
+        reasonCode: 'approval_reply_pending'
+      };
+      const inserted = this.insertControlIfAbsent({
+        operationId: input.operationId,
+        chatId: input.chatId,
+        kind: 'approval',
+        requestHash: input.requestHash,
+        status: 'unknown',
+        receipt: receipt as unknown as Readonly<Record<string, unknown>>,
+        targetInputId: input.inputId,
+        targetExecutionId: input.executionId
+      });
+      if (inserted) return { status: 'reserved', receipt } as const;
+      const raced = this.getControl(input.operationId);
+      return raced === undefined ? ({ status: 'conflict' } as const) : inspectExisting(raced);
+    })();
+  }
+
+  completeApprovalReply(
+    operationId: string,
+    status: 'accepted' | 'unknown' | 'rejected',
+    reasonCode?: string
+  ): ChatApprovalReplyReceipt | undefined {
+    return this.#db.transaction(() => {
+      const control = this.getControl(operationId);
+      if (control === undefined || control.kind !== 'approval') return undefined;
+      const receipt = parseApprovalControlReceipt(control.receiptJson);
+      if (receipt === undefined) return undefined;
+      const { reasonCode: _previous, ...base } = receipt;
+      const next: ChatApprovalReplyReceipt = {
+        ...base,
+        status: status === 'accepted' ? 'accepted' : 'unknown',
+        ...(reasonCode === undefined ? {} : { reasonCode })
+      };
+      this.updateControl(operationId, status, next as unknown as Readonly<Record<string, unknown>>);
+      return next;
+    })();
   }
 
   beginStop(input: {
