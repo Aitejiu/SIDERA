@@ -519,6 +519,17 @@ function sameNativeSession(
   return left.runtimeId === right.runtimeId && left.sessionId === right.sessionId;
 }
 
+function focusApprovalFallback(root: HTMLElement | null): void {
+  if (root === null) return;
+  const stop = root.querySelector<HTMLButtonElement>('.composer__stop');
+  if (stop !== null && !stop.disabled) {
+    stop.focus();
+    return;
+  }
+  const input = root.querySelector<HTMLTextAreaElement>('.composer textarea');
+  if (input !== null && !input.disabled) input.focus();
+}
+
 const readingPositions = new Map<string, { top: number; stick: boolean }>();
 
 function ChatMessages({
@@ -667,6 +678,11 @@ function ChatMessages({
               : (approvalIntents.find((intent) => intent.requestId === cardRequestId) ??
                 null);
           const keyRequestId = cardIntent?.requestId ?? cardRequestId;
+          const primaryDetails =
+            assistant?.approval ??
+            (keyRequestId === undefined
+              ? null
+              : approvalRecordFor(records, assistant!.executionId, keyRequestId));
           const extraIntents = approvalIntents.filter(
             (intent) => intent.requestId !== keyRequestId
           );
@@ -900,22 +916,23 @@ function ChatMessages({
                         aria-label="权限请求"
                         data-approval-card={approvalKey}
                         tabIndex={-1}
+                        key={approvalKey}
                       >
                         <strong>{assistant.approval ? '需要你的授权' : '审批提交'}</strong>
-                        {assistant.approval ? (
+                        {primaryDetails !== null ? (
                           <>
-                            {assistant.approval.action ? (
-                              <p>动作：{assistant.approval.action}</p>
+                            {primaryDetails.action ? (
+                              <p>动作：{primaryDetails.action}</p>
                             ) : (
                               <p>当前执行请求权限，但未提供可显示的动作名称。</p>
                             )}
-                            {assistant.approval.resources.length > 0 ? (
-                              <p>范围：{assistant.approval.resources.join('、')}</p>
+                            {primaryDetails.resources.length > 0 ? (
+                              <p>范围：{primaryDetails.resources.join('、')}</p>
                             ) : (
                               <p>范围未提供；请谨慎决定。</p>
                             )}
-                            {assistant.approval.message ? (
-                              <p>{assistant.approval.message}</p>
+                            {primaryDetails.message ? (
+                              <p>{primaryDetails.message}</p>
                             ) : null}
                           </>
                         ) : (
@@ -1270,14 +1287,13 @@ export function ChatWorkspace({
           (element) => element.dataset.approvalStatus === owner.key
         )
       : undefined;
-    const fallback =
-      root?.querySelector<HTMLButtonElement>('.composer__stop') ??
-      root?.querySelector<HTMLTextAreaElement>('.composer textarea');
-    const target = status ?? fallback;
     approvalFocusRef.current = null;
-    if (target === null || target === undefined) return;
-    programmaticFocusRef.current = target;
-    target.focus();
+    if (status !== undefined) {
+      programmaticFocusRef.current = status;
+      status.focus();
+      return;
+    }
+    focusApprovalFallback(root ?? null);
   }, [
     approvalIntentVersion,
     data.chat.chatId,
@@ -1288,12 +1304,17 @@ export function ChatWorkspace({
   useEffect(() => {
     const onFocusIn = (event: FocusEvent) => {
       const target = event.target;
-      if (!(target instanceof HTMLElement)) {
-        focusedApprovalNodeRef.current = null;
+      if (!(target instanceof HTMLElement)) return;
+      const card = target.closest<HTMLElement>('[data-approval-card]');
+      if (card !== null) {
+        focusedApprovalNodeRef.current = target;
         return;
       }
-      const card = target.closest<HTMLElement>('[data-approval-card]');
-      focusedApprovalNodeRef.current = card === null ? null : target;
+      // Removing the focused node can move focus to body before the effect sees
+      // the disconnect. Keep the old node for that one fallback pass; a real
+      // control outside the card still revokes ownership immediately.
+      if (target === document.body && focusedApprovalNodeRef.current !== null) return;
+      focusedApprovalNodeRef.current = null;
     };
     document.addEventListener('focusin', onFocusIn, true);
     return () => document.removeEventListener('focusin', onFocusIn, true);
@@ -1316,10 +1337,7 @@ export function ChatWorkspace({
       return;
     }
     focusedApprovalNodeRef.current = null;
-    const fallback =
-      root.querySelector<HTMLButtonElement>('.composer__stop') ??
-      root.querySelector<HTMLTextAreaElement>('.composer textarea');
-    fallback?.focus();
+    focusApprovalFallback(root);
   }, [
     approvalIntentVersion,
     data.chat.currentExecutionId,

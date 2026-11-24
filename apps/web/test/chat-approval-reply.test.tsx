@@ -18,7 +18,8 @@ const api = vi.hoisted(() => ({
   replyApproval: vi.fn(),
   getExecution: vi.fn(),
   getProjectContext: vi.fn(),
-  getDirectorySuggestions: vi.fn()
+  getDirectorySuggestions: vi.fn(),
+  stop: vi.fn()
 }));
 
 vi.mock('../src/shared/api/client.js', async (importOriginal) => {
@@ -30,7 +31,8 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
       replyApproval: api.replyApproval,
       getExecution: api.getExecution,
       getProjectContext: api.getProjectContext,
-      getDirectorySuggestions: api.getDirectorySuggestions
+      getDirectorySuggestions: api.getDirectorySuggestions,
+      stop: api.stop
     }
   };
 });
@@ -211,6 +213,11 @@ beforeEach(() => {
     scope: 'authorized-roots',
     suggestions: [],
     truncated: false
+  });
+  api.stop.mockReset().mockResolvedValue({
+    operationId: 'stop-operation',
+    chatId: CHAT_ID,
+    status: 'accepted'
   });
 });
 
@@ -737,6 +744,85 @@ describe('W11 D2 Chat-scoped approval reply', () => {
       ).toBe('停止当前轮')
     );
     expect(document.activeElement?.hasAttribute('data-approval-status')).toBe(false);
+  });
+
+  it('does not transfer focused approval action from A to B', async () => {
+    const user = userEvent.setup();
+    api.replyApproval.mockImplementation(
+      async (chatId: string, requestId: string, body: Record<string, unknown>) =>
+        receipt(String(body.operationId), 'once', chatId, requestId)
+    );
+    const view = renderWorkspace();
+    const allow = await screen.findByRole('button', { name: '允许一次' });
+    allow.focus();
+    data.records = [
+      approvalRecord(),
+      approvalRecord({ requestId: OTHER_REQUEST_ID, action: 'read' }, EXECUTION_ID, 2)
+    ];
+    view.rerender(workspaceElement());
+    await screen.findByRole('group', { name: '权限请求' });
+    await waitFor(() =>
+      expect(
+        document.activeElement?.getAttribute('aria-label') ?? document.activeElement?.tagName
+      ).toBe('停止当前轮')
+    );
+    await user.keyboard('{Enter}');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(api.replyApproval).not.toHaveBeenCalled();
+
+    const bAllow = screen
+      .getAllByRole('button', { name: '允许一次' })
+      .find((button) => button.closest('.approval-card') !== null);
+    expect(bAllow).toBeDefined();
+    if (bAllow !== undefined) await user.click(bAllow);
+    expect(api.replyApproval).toHaveBeenCalledTimes(1);
+    expect(api.replyApproval.mock.calls[0]?.[1]).toBe(OTHER_REQUEST_ID);
+  });
+
+  it('falls back to the composer input when Stop is disabled', async () => {
+    const user = userEvent.setup();
+    let resolveStop!: (value: unknown) => void;
+    api.stop.mockImplementation(
+      () => new Promise((resolve) => { resolveStop = resolve; })
+    );
+    api.replyApproval.mockImplementation(
+      async (chatId: string, requestId: string, body: Record<string, unknown>) =>
+        receipt(String(body.operationId), 'once', chatId, requestId)
+    );
+    const view = renderWorkspace();
+    await user.click(await screen.findByRole('button', { name: '允许一次' }));
+    const check = await screen.findByRole('button', { name: '核对状态' });
+    const stop = screen.getByRole('button', { name: '停止当前轮' });
+    await user.click(stop);
+    await waitFor(() => expect(stop).toBeDisabled());
+    check.focus();
+    data.records = [approvalRecord({ status: 'replied' })];
+    view.rerender(workspaceElement());
+    await waitFor(() =>
+      expect(screen.queryByRole('group', { name: '权限请求' })).toBeNull()
+    );
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('给 审批角色 发消息');
+    expect(api.replyApproval).toHaveBeenCalledTimes(1);
+    resolveStop({ operationId: 'stop-operation', chatId: CHAT_ID, status: 'accepted' });
+  });
+
+  it('keeps A action/resources/message on the primary fallback card', async () => {
+    const user = userEvent.setup();
+    api.replyApproval.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    const view = renderWorkspace();
+    await user.click(await screen.findByRole('button', { name: '允许一次' }));
+    expect(await screen.findByText(/结果未确认/)).toBeVisible();
+    data.records = [
+      approvalRecord(),
+      approvalRecord({ requestId: '   ' }, EXECUTION_ID, 2)
+    ];
+    view.rerender(workspaceElement());
+    const card = await screen.findByRole('group', { name: '权限请求' });
+    expect(within(card).getByText(/动作：write/)).toBeVisible();
+    expect(within(card).getByText(/范围：src\/example.ts/)).toBeVisible();
+    expect(within(card).getByText(/允许写入这个文件吗/)).toBeVisible();
+    expect(within(card).queryByRole('button', { name: '允许一次' })).toBeNull();
+    expect(api.replyApproval).toHaveBeenCalledTimes(1);
   });
 
   it('does not expose actions for stale, terminal, archived, replied or missing evidence', async () => {
