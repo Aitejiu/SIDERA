@@ -57,11 +57,11 @@ export class ApiError extends Error {
 
 type Json = Record<string, unknown>;
 
-async function request<T>(
+async function send(
   path: string,
   init: RequestInit = {},
   body?: unknown
-): Promise<T> {
+): Promise<{ readonly response: Response; readonly parsed: unknown }> {
   const response = await fetch(path, {
     ...init,
     headers: body === undefined ? init.headers : { 'content-type': 'application/json', ...init.headers },
@@ -75,26 +75,73 @@ async function request<T>(
   } catch {
     parsed = undefined;
   }
-  if (!response.ok) {
-    const record = parsed && typeof parsed === 'object' ? (parsed as Json) : {};
-    const reasonCode =
-      typeof record.error === 'string' && record.error !== ''
-        ? record.error
-        : `http_${response.status}`;
-    const message =
-      typeof record.message === 'string' && record.message !== ''
-        ? record.message
-        : `请求失败（${response.status}）。`;
-    const details =
-      record.details && typeof record.details === 'object' && !Array.isArray(record.details)
-        ? (record.details as Record<string, unknown>)
-        : undefined;
-    throw new ApiError(response.status, reasonCode, message, details);
-  }
+  return { response, parsed };
+}
+
+function responseError(response: Response, parsed: unknown): ApiError {
+  const record = parsed && typeof parsed === 'object' ? (parsed as Json) : {};
+  const reasonCode =
+    typeof record.error === 'string' && record.error !== ''
+      ? record.error
+      : `http_${response.status}`;
+  const message =
+    typeof record.message === 'string' && record.message !== ''
+      ? record.message
+      : `请求失败（${response.status}）。`;
+  const details =
+    record.details && typeof record.details === 'object' && !Array.isArray(record.details)
+      ? (record.details as Record<string, unknown>)
+      : undefined;
+  return new ApiError(response.status, reasonCode, message, details);
+}
+
+async function request<T>(
+  path: string,
+  init: RequestInit = {},
+  body?: unknown
+): Promise<T> {
+  const { response, parsed } = await send(path, init, body);
+  if (!response.ok) throw responseError(response, parsed);
   if (parsed && typeof parsed === 'object' && 'data' in parsed) {
     return (parsed as { data: T }).data;
   }
   return parsed as T;
+}
+
+/**
+ * Approval replies require the exact 202 `{data: receipt}` envelope. A bare
+ * body, a different success status or an empty response is not a submitted fact.
+ */
+async function requestApproval(
+  path: string,
+  init: RequestInit,
+  body: unknown
+): Promise<ChatApprovalReplyReceipt> {
+  const { response, parsed } = await send(path, init, body);
+  if (!response.ok) throw responseError(response, parsed);
+  if (response.status !== 202) {
+    throw new ApiError(
+      response.status,
+      'approval_reply_unknown',
+      `审批响应状态不是 202（${response.status}）。`
+    );
+  }
+  if (
+    parsed === null ||
+    typeof parsed !== 'object' ||
+    Array.isArray(parsed) ||
+    !('data' in parsed) ||
+    typeof (parsed as { data?: unknown }).data !== 'object' ||
+    (parsed as { data?: unknown }).data === null ||
+    Array.isArray((parsed as { data?: unknown }).data)
+  ) {
+    throw new ApiError(
+      response.status,
+      'approval_reply_unknown',
+      '审批响应缺少 data 回执。'
+    );
+  }
+  return (parsed as { data: ChatApprovalReplyReceipt }).data;
 }
 
 export const chatApi = {
@@ -403,7 +450,7 @@ export const chatApi = {
       decision: 'once' | 'reject';
     }
   ) =>
-    request<ChatApprovalReplyReceipt>(
+    requestApproval(
       `/api/chats/${chatId}/approvals/${encodeURIComponent(requestId)}/reply`,
       { method: 'POST' },
       input

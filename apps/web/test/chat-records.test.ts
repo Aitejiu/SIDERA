@@ -241,6 +241,28 @@ describe('chat timeline projection', () => {
     expect(timeline.turns[0]?.assistant?.approvalRecord).toBeNull();
   });
 
+  it('selects the newest approval before validating its request id', () => {
+    const timeline = buildChatTimeline(
+      [input('approval-newest-invalid', 1, 'exec-newest-invalid')],
+      [
+        record(
+          1,
+          'approval',
+          { requestId: 'request-old', status: 'pending', action: 'read' },
+          'exec-newest-invalid'
+        ),
+        record(
+          2,
+          'approval',
+          { status: 'pending', action: 'write' },
+          'exec-newest-invalid'
+        )
+      ]
+    );
+    expect(timeline.turns[0]?.assistant?.approval).toBeNull();
+    expect(timeline.turns[0]?.assistant?.approvalRecord).toBeNull();
+  });
+
   it('uses the latest approval record for the exact execution', () => {
     const timeline = buildChatTimeline(
       [input('approval-latest', 1, 'exec-latest')],

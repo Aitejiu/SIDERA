@@ -195,10 +195,7 @@ function buildAssistant(input: ChatInput, records: readonly ChatRecord[]): Assis
 
   const latestApproval = [...executionRecords]
     .reverse()
-    .find(
-      (record) =>
-        record.kind === 'approval' && text(recordData(record).requestId) !== ''
-    );
+    .find((record) => record.kind === 'approval');
   const approvalRecord = latestApproval ? approvalPrompt(latestApproval) : null;
   const approval = approvalRecord?.status === 'pending' ? approvalRecord : null;
 

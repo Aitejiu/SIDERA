@@ -320,6 +320,34 @@ describe('W11 D2 Chat-scoped approval reply', () => {
     expect(api.replyApproval).toHaveBeenCalledTimes(1);
   });
 
+  it('classifies HTTP refusals by the public status/code pair', async () => {
+    const user = userEvent.setup();
+    const { ApiError } = await import('../src/shared/api/client.js');
+    api.replyApproval.mockRejectedValue(
+      new ApiError(500, 'approval_reply_conflict', 'server failed')
+    );
+    const view = renderWorkspace();
+    await user.click(await screen.findByRole('button', { name: '允许一次' }));
+    const card = await screen.findByRole('group', { name: '权限请求' });
+    expect(within(card).getByText(/结果未确认/)).toBeVisible();
+    expect(
+      getApprovalReplyIntent(CHAT_ID, EXECUTION_ID, REQUEST_ID)
+    ).toMatchObject({ phase: 'unknown' });
+    view.unmount();
+    clearApprovalReplyIntent(CHAT_ID, EXECUTION_ID, REQUEST_ID);
+
+    api.replyApproval.mockRejectedValue(
+      new ApiError(409, 'local_owner_required', 'not owner')
+    );
+    renderWorkspace();
+    await user.click(await screen.findByRole('button', { name: '允许一次' }));
+    const refusedCard = await screen.findByRole('group', { name: '权限请求' });
+    expect(within(refusedCard).getByText(/审批未被受理/)).toBeVisible();
+    expect(
+      getApprovalReplyIntent(CHAT_ID, EXECUTION_ID, REQUEST_ID)
+    ).toMatchObject({ phase: 'refused', reasonCode: 'local_owner_required' });
+  });
+
   it('keeps unknown on transport failure and only checks read-only', async () => {
     const user = userEvent.setup();
     api.replyApproval.mockRejectedValue(new TypeError('Failed to fetch'));
@@ -341,10 +369,20 @@ describe('W11 D2 Chat-scoped approval reply', () => {
     api.replyApproval.mockRejectedValue(
       new ApiError(409, 'approval_reply_conflict', 'conflict')
     );
-    renderWorkspace();
+    const view = renderWorkspace();
     await user.click(await screen.findByRole('button', { name: '允许一次' }));
-    expect(await screen.findByText(/审批未被受理/)).toBeVisible();
-    expect(getApprovalReplyIntent(CHAT_ID, EXECUTION_ID, REQUEST_ID)).toBeNull();
+    const card = await screen.findByRole('group', { name: '权限请求' });
+    expect(within(card).getByText(/审批未被受理/)).toBeVisible();
+    expect(within(card).queryByRole('button', { name: '允许一次' })).toBeNull();
+    expect(
+      getApprovalReplyIntent(CHAT_ID, EXECUTION_ID, REQUEST_ID)
+    ).toMatchObject({ phase: 'refused', reasonCode: 'approval_reply_conflict' });
+    expect(api.replyApproval).toHaveBeenCalledTimes(1);
+    view.unmount();
+    renderWorkspace();
+    expect(await screen.findByText(/该请求不会从此页重新提交/)).toBeVisible();
+    expect(screen.queryByRole('button', { name: '允许一次' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '拒绝' })).toBeNull();
     expect(api.replyApproval).toHaveBeenCalledTimes(1);
   });
 
@@ -495,6 +533,132 @@ describe('W11 D2 Chat-scoped approval reply', () => {
     expect(api.replyApproval).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps an earlier unresolved request reachable when a newer request is latest', async () => {
+    const user = userEvent.setup();
+    api.replyApproval.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    const view = renderWorkspace();
+    await user.click(await screen.findByRole('button', { name: '允许一次' }));
+    const firstCard = await screen.findByRole('group', { name: '权限请求' });
+    expect(within(firstCard).getByText(/结果未确认/)).toBeVisible();
+
+    data.records = [
+      approvalRecord(),
+      approvalRecord({ requestId: OTHER_REQUEST_ID, action: 'read' }, EXECUTION_ID, 2)
+    ];
+    view.rerender(workspaceElement());
+    const secondCard = await screen.findByRole('group', { name: '权限请求' });
+    expect(within(secondCard).getByRole('button', { name: '允许一次' })).toBeEnabled();
+    const earlier = screen.getByRole('group', { name: '审批提交状态' });
+    expect(within(earlier).getByText(/结果未确认/)).toBeVisible();
+    expect(within(earlier).getByRole('button', { name: '核对状态' })).toBeVisible();
+
+    data.records = [
+      approvalRecord(),
+      approvalRecord(
+        { requestId: OTHER_REQUEST_ID, status: 'replied', decision: 'once' },
+        EXECUTION_ID,
+        2
+      )
+    ];
+    view.rerender(workspaceElement());
+    await waitFor(() =>
+      expect(screen.getByRole('group', { name: '审批提交状态' })).toBeVisible()
+    );
+    expect(screen.queryByRole('button', { name: '允许一次' })).toBeNull();
+    expect(within(screen.getByRole('group', { name: '审批提交状态' })).getByText(/结果未确认/)).toBeVisible();
+  });
+
+  it('does not report a storage failure when observation resolves before the 202', async () => {
+    const user = userEvent.setup();
+    let resolveReply!: (value: ChatApprovalReplyReceipt) => void;
+    api.replyApproval.mockImplementation(
+      (_chatId: string, _requestId: string, body: Record<string, unknown>) =>
+        new Promise<ChatApprovalReplyReceipt>((resolve) => {
+          resolveReply = () =>
+            resolve(receipt(String(body.operationId), body.decision as 'once' | 'reject'));
+        })
+    );
+    const view = renderWorkspace();
+    await user.click(await screen.findByRole('button', { name: '允许一次' }));
+    data.records = [approvalRecord({ status: 'replied' })];
+    view.rerender(workspaceElement());
+    await waitFor(() =>
+      expect(getApprovalReplyIntent(CHAT_ID, EXECUTION_ID, REQUEST_ID)).toBeNull()
+    );
+    resolveReply();
+    await waitFor(() => expect(api.replyApproval).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText(/未能保存等待状态/)).toBeNull();
+    expect(screen.queryByText(/无法确认原等待状态/)).toBeNull();
+    expect(screen.queryByRole('button', { name: '允许一次' })).toBeNull();
+  });
+
+  it('moves focus to the local status immediately while the response is held', async () => {
+    const user = userEvent.setup();
+    let resolveReply!: (value: ChatApprovalReplyReceipt) => void;
+    api.replyApproval.mockImplementation(
+      (_chatId: string, _requestId: string, body: Record<string, unknown>) =>
+        new Promise<ChatApprovalReplyReceipt>((resolve) => {
+          resolveReply = () =>
+            resolve(receipt(String(body.operationId), body.decision as 'once' | 'reject'));
+        })
+    );
+    renderWorkspace();
+    await user.click(await screen.findByRole('button', { name: '允许一次' }));
+    await waitFor(() =>
+      expect(document.activeElement?.textContent).toContain('正在提交审批')
+    );
+    resolveReply();
+    expect(await screen.findByText(/已提交，等待结果/)).toBeVisible();
+  });
+
+  it('moves focus away from a focused status when an observed outcome removes it', async () => {
+    const user = userEvent.setup();
+    api.replyApproval.mockImplementation(
+      async (chatId: string, requestId: string, body: Record<string, unknown>) =>
+        receipt(String(body.operationId), 'once', chatId, requestId)
+    );
+    const view = renderWorkspace();
+    await user.click(await screen.findByRole('button', { name: '允许一次' }));
+    expect(await screen.findByText(/已提交，等待结果/)).toBeVisible();
+    await waitFor(() =>
+      expect(document.activeElement?.textContent).toContain('已提交，等待结果')
+    );
+    data.records = [approvalRecord({ status: 'replied' })];
+    view.rerender(workspaceElement());
+    await waitFor(() =>
+      expect(screen.queryByRole('group', { name: '权限请求' })).toBeNull()
+    );
+    expect(
+      document.activeElement?.getAttribute('aria-label') ?? document.activeElement?.tagName
+    ).toBe('停止当前轮');
+  });
+
+  it('does not reclaim focus after manual Stop disappears during a held response', async () => {
+    const user = userEvent.setup();
+    let resolveReply!: (value: ChatApprovalReplyReceipt) => void;
+    api.replyApproval.mockImplementation(
+      (_chatId: string, _requestId: string, body: Record<string, unknown>) =>
+        new Promise<ChatApprovalReplyReceipt>((resolve) => {
+          resolveReply = () =>
+            resolve(receipt(String(body.operationId), body.decision as 'once' | 'reject'));
+        })
+    );
+    const view = renderWorkspace();
+    await user.click(await screen.findByRole('button', { name: '允许一次' }));
+    await waitFor(() =>
+      expect(document.activeElement?.textContent).toContain('正在提交审批')
+    );
+    const stop = screen.getByRole('button', { name: '停止当前轮' });
+    stop.focus();
+    data.chat = { ...chatValue, currentExecutionId: undefined, currentExecutionState: undefined };
+    view.rerender(workspaceElement(data.chat));
+    expect(screen.queryByRole('button', { name: '停止当前轮' })).toBeNull();
+    resolveReply();
+    expect(await screen.findByText(/已提交，等待结果/)).toBeVisible();
+    expect(document.activeElement?.hasAttribute('data-approval-status')).toBe(false);
+    expect(document.activeElement?.closest('.approval-card')).toBeNull();
+  });
+
   it('does not expose actions for stale, terminal, archived, replied or missing evidence', async () => {
     data.chat = {
       ...chatValue,
@@ -529,6 +693,21 @@ describe('W11 D2 Chat-scoped approval reply', () => {
     view.unmount();
 
     data.records = [approvalRecord({}, OTHER_EXECUTION_ID)];
+    view = renderWorkspace();
+    expect(screen.queryByRole('button', { name: '允许一次' })).toBeNull();
+    view.unmount();
+
+    data.records = [
+      approvalRecord(),
+      {
+        chatId: CHAT_ID,
+        sequence: 2,
+        kind: 'terminal',
+        executionId: EXECUTION_ID,
+        data: { outcome: 'succeeded' },
+        createdAt: AT
+      }
+    ];
     view = renderWorkspace();
     expect(screen.queryByRole('button', { name: '允许一次' })).toBeNull();
     view.unmount();
@@ -576,11 +755,12 @@ describe('W11 D2 Chat-scoped approval reply', () => {
     ).toBe(true);
     expect(getApprovalReplyIntent(CHAT_ID, EXECUTION_ID, REQUEST_ID)).toMatchObject({
       decision: 'once',
-      operationId: firstOperation
+      operationId: firstOperation,
+      phase: 'submitting'
     });
     expect(
       getApprovalReplyIntent(CHAT_ID, EXECUTION_ID, OTHER_REQUEST_ID)
-    ).toMatchObject({ decision: 'reject', operationId: secondOperation });
+    ).toMatchObject({ decision: 'reject', operationId: secondOperation, phase: 'submitting' });
     expect(
       setApprovalReplyIntent({
         ...base,
@@ -656,6 +836,48 @@ describe('W11 D2 Chat-scoped approval reply', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('requires a 202 data envelope from the real approval client', async () => {
+    const actual = await vi.importActual<typeof import('../src/shared/api/client.js')>(
+      '../src/shared/api/client.js'
+    );
+    const body = {
+      operationId: '99999999-9999-4999-8999-999999999999',
+      executionId: EXECUTION_ID,
+      expectedCurrentInputId: INPUT_ID,
+      decision: 'once' as const
+    };
+    const run = async (status: number, payload: unknown) => {
+      const fetchMock = vi.fn(async () =>
+        new Response(JSON.stringify(payload), {
+          status,
+          headers: { 'content-type': 'application/json' }
+        })
+      );
+      vi.stubGlobal('fetch', fetchMock);
+      try {
+        return await actual.chatApi.replyApproval(CHAT_ID, REQUEST_ID, body);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    };
+    const data = receipt(body.operationId, 'once');
+    await expect(run(200, { data })).rejects.toMatchObject({
+      status: 200,
+      reasonCode: 'approval_reply_unknown'
+    });
+    await expect(run(202, data)).rejects.toMatchObject({
+      status: 202,
+      reasonCode: 'approval_reply_unknown'
+    });
+    await expect(
+      run(500, { error: 'approval_reply_conflict', message: 'server failed' })
+    ).rejects.toMatchObject({
+      status: 500,
+      reasonCode: 'approval_reply_conflict'
+    });
+    await expect(run(202, { data })).resolves.toEqual(data);
   });
 
   it('validates the exact receipt identity and rejects void/mismatched shapes', () => {

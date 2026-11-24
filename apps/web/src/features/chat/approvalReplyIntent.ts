@@ -6,7 +6,7 @@ import type { ChatApprovalReplyReceipt } from './types.js';
  * replacement operation or an automatic resend.
  */
 export type ApprovalReplyDecision = 'once' | 'reject';
-export type ApprovalReplyPhase = 'submitting' | 'accepted' | 'unknown';
+export type ApprovalReplyPhase = 'submitting' | 'accepted' | 'unknown' | 'refused';
 
 export interface ApprovalReplyIntent {
   readonly chatId: string;
@@ -16,26 +16,33 @@ export interface ApprovalReplyIntent {
   readonly operationId: string;
   readonly decision: ApprovalReplyDecision;
   readonly phase: ApprovalReplyPhase;
+  readonly reasonCode?: string;
 }
 
 const STORAGE_PREFIX = 'workbench.chat-approval-reply.v1:';
 const UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const PHASES: ReadonlySet<string> = new Set(['submitting', 'accepted', 'unknown']);
+const PHASES: ReadonlySet<string> = new Set([
+  'submitting',
+  'accepted',
+  'unknown',
+  'refused'
+]);
 const byChat = new Map<string, Map<string, ApprovalReplyIntent>>();
 const listeners = new Set<() => void>();
 let hydrated = false;
 let version = 0;
 
-const DEFINITE_APPROVAL_REFUSALS: ReadonlySet<string> = new Set([
-  'approval_not_current',
-  'approval_not_found',
-  'approval_reply_conflict',
-  'approval_ownership_changed',
-  'execution_terminal',
-  'chat_archived',
-  'invalid_request',
-  'approval_always_unavailable'
+const DEFINITE_APPROVAL_REFUSALS: ReadonlyMap<string, number> = new Map([
+  ['approval_not_current:409', 409],
+  ['approval_not_found:404', 404],
+  ['approval_reply_conflict:409', 409],
+  ['approval_ownership_changed:409', 409],
+  ['execution_terminal:409', 409],
+  ['chat_archived:409', 409],
+  ['invalid_request:400', 400],
+  ['local_owner_required:409', 409],
+  ['runtime_preparation_denied:409', 409]
 ]);
 
 function storage(): Storage | null {
@@ -128,11 +135,16 @@ function emit(): void {
   for (const listener of listeners) listener();
 }
 
-function mergeStored(chatId: string, stored: readonly ApprovalReplyIntent[]): void {
-  const map = new Map<string, ApprovalReplyIntent>();
+function mergeStored(
+  chatId: string,
+  stored: readonly ApprovalReplyIntent[],
+  normalize: boolean
+): void {
+  const map = byChat.get(chatId) ?? new Map<string, ApprovalReplyIntent>();
   for (const raw of stored) {
-    const intent = reloaded(raw);
-    map.set(intentKey(intent.executionId, intent.requestId), intent);
+    const key = intentKey(raw.executionId, raw.requestId);
+    if (map.has(key)) continue;
+    map.set(key, normalize ? reloaded(raw) : raw);
   }
   byChat.set(chatId, map);
 }
@@ -159,7 +171,7 @@ function ensureHydrated(): boolean {
         store.removeItem(key);
         continue;
       }
-      mergeStored(chatId, stored);
+      mergeStored(chatId, stored, true);
     }
     hydrated = true;
     version += 1;
@@ -191,6 +203,7 @@ export function subscribeApprovalReplyIntents(listener: () => void): () => void 
 }
 
 export function getApprovalReplyIntentVersion(): number {
+  ensureHydrated();
   return version;
 }
 
@@ -214,7 +227,7 @@ export function setApprovalReplyIntent(intent: ApprovalReplyIntent): boolean {
   if (existing !== undefined) return false;
   const stored = readChat(intent.chatId);
   if (stored === undefined) return false;
-  mergeStored(intent.chatId, stored);
+  mergeStored(intent.chatId, stored, false);
   const map = byChat.get(intent.chatId) ?? new Map<string, ApprovalReplyIntent>();
   if (map.has(key)) return false;
   const next: ApprovalReplyIntent = { ...intent, phase: 'submitting' };
@@ -238,7 +251,8 @@ export function updateApprovalReplyIntent(
   executionId: string,
   requestId: string,
   operationId: string,
-  phase: ApprovalReplyPhase
+  phase: ApprovalReplyPhase,
+  reasonCode?: string
 ): boolean {
   if (!ensureHydrated()) return false;
   const key = intentKey(executionId, requestId);
@@ -246,7 +260,12 @@ export function updateApprovalReplyIntent(
   if (map === undefined) return false;
   const current = map.get(key);
   if (current === undefined || current.operationId !== operationId) return false;
-  const next: ApprovalReplyIntent = { ...current, phase };
+  const { reasonCode: _previous, ...base } = current;
+  const next: ApprovalReplyIntent = {
+    ...base,
+    phase,
+    ...(reasonCode === undefined ? {} : { reasonCode })
+  };
   map.set(key, next);
   const persisted = persist(chatId, intentsFor(chatId));
   emit();
@@ -274,8 +293,8 @@ export function clearApprovalReplyIntent(
   return persisted;
 }
 
-export function isDefiniteApprovalRefusal(reasonCode: string): boolean {
-  return DEFINITE_APPROVAL_REFUSALS.has(reasonCode);
+export function isDefiniteApprovalRefusal(status: number, reasonCode: string): boolean {
+  return DEFINITE_APPROVAL_REFUSALS.get(`${reasonCode}:${status}`) === status;
 }
 
 /** Exact public receipt identity, not a void success or a different request. */
