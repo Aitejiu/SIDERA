@@ -19,7 +19,8 @@ const api = vi.hoisted(() => ({
   getExecution: vi.fn(),
   getProjectContext: vi.fn(),
   getDirectorySuggestions: vi.fn(),
-  stop: vi.fn()
+  stop: vi.fn(),
+  submitInput: vi.fn()
 }));
 
 vi.mock('../src/shared/api/client.js', async (importOriginal) => {
@@ -32,7 +33,8 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
       getExecution: api.getExecution,
       getProjectContext: api.getProjectContext,
       getDirectorySuggestions: api.getDirectorySuggestions,
-      stop: api.stop
+      stop: api.stop,
+      submitInput: api.submitInput
     }
   };
 });
@@ -219,6 +221,7 @@ beforeEach(() => {
     chatId: CHAT_ID,
     status: 'accepted'
   });
+  api.submitInput.mockReset();
 });
 
 afterEach(() => {
@@ -760,15 +763,19 @@ describe('W11 D2 Chat-scoped approval reply', () => {
       approvalRecord({ requestId: OTHER_REQUEST_ID, action: 'read' }, EXECUTION_ID, 2)
     ];
     view.rerender(workspaceElement());
-    await screen.findByRole('group', { name: '权限请求' });
-    await waitFor(() =>
-      expect(
-        document.activeElement?.getAttribute('aria-label') ?? document.activeElement?.tagName
-      ).toBe('停止当前轮')
-    );
+    const bCard = await screen.findByRole('group', { name: '权限请求' });
+    const bKey = `${CHAT_ID}:${EXECUTION_ID}:${OTHER_REQUEST_ID}`;
     await user.keyboard('{Enter}');
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(api.replyApproval).not.toHaveBeenCalled();
+    expect(api.stop).not.toHaveBeenCalled();
+    expect(api.submitInput).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(document.activeElement?.getAttribute('data-approval-card')).toBe(bKey)
+    );
+    expect(document.activeElement?.getAttribute('data-approval-primary')).toBe('true');
+    expect(document.activeElement?.closest('button')).toBeNull();
+    expect(bCard).toBeInTheDocument();
 
     const bAllow = screen
       .getAllByRole('button', { name: '允许一次' })

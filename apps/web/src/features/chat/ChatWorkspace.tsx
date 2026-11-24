@@ -915,6 +915,7 @@ function ChatMessages({
                         role="group"
                         aria-label="权限请求"
                         data-approval-card={approvalKey}
+                        data-approval-primary="true"
                         tabIndex={-1}
                         key={approvalKey}
                       >
@@ -1177,6 +1178,7 @@ export function ChatWorkspace({
   } | null>(null);
   const programmaticFocusRef = useRef<HTMLElement | null>(null);
   const focusedApprovalNodeRef = useRef<HTMLElement | null>(null);
+  const focusedApprovalTurnRef = useRef<Element | null>(null);
   const recordsRef = useRef(data.records);
   recordsRef.current = data.records;
   const approvalFocusRef = useRef<{
@@ -1308,13 +1310,20 @@ export function ChatWorkspace({
       const card = target.closest<HTMLElement>('[data-approval-card]');
       if (card !== null) {
         focusedApprovalNodeRef.current = target;
+        focusedApprovalTurnRef.current = target.closest('.turn-group');
         return;
       }
       // Removing the focused node can move focus to body before the effect sees
       // the disconnect. Keep the old node for that one fallback pass; a real
       // control outside the card still revokes ownership immediately.
-      if (target === document.body && focusedApprovalNodeRef.current !== null) return;
+      if (
+        (target === document.body || target === document.documentElement) &&
+        focusedApprovalNodeRef.current !== null
+      ) {
+        return;
+      }
       focusedApprovalNodeRef.current = null;
+      focusedApprovalTurnRef.current = null;
     };
     document.addEventListener('focusin', onFocusIn, true);
     return () => document.removeEventListener('focusin', onFocusIn, true);
@@ -1329,14 +1338,32 @@ export function ChatWorkspace({
       if (active === node || node.contains(active)) return;
       if (active !== document.body && active !== null) {
         focusedApprovalNodeRef.current = null;
+        focusedApprovalTurnRef.current = null;
       }
       return;
     }
     if (active !== document.body && active !== null) {
       focusedApprovalNodeRef.current = null;
+      focusedApprovalTurnRef.current = null;
       return;
     }
+    const turn = focusedApprovalTurnRef.current;
+    const wasStatus = node.hasAttribute('data-approval-status');
     focusedApprovalNodeRef.current = null;
+    focusedApprovalTurnRef.current = null;
+    if (!wasStatus && data.chat.currentExecutionId !== undefined) {
+      const prefix = `${data.chat.chatId}:${data.chat.currentExecutionId}:`;
+      const primary = turn?.querySelector<HTMLElement>('[data-approval-primary="true"]');
+      if (
+        primary !== null &&
+        primary !== undefined &&
+        primary.dataset.approvalCard?.startsWith(prefix)
+      ) {
+        programmaticFocusRef.current = primary;
+        primary.focus();
+        return;
+      }
+    }
     focusApprovalFallback(root);
   }, [
     approvalIntentVersion,
@@ -1348,6 +1375,7 @@ export function ChatWorkspace({
   useEffect(() => {
     approvalFocusRef.current = null;
     focusedApprovalNodeRef.current = null;
+    focusedApprovalTurnRef.current = null;
   }, [data.chat.chatId]);
   const priorityCancellations = useMemo(() => {
     const cancelled = new Map<string, string>();
