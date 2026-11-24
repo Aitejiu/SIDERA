@@ -58,7 +58,7 @@ function byRuntimeOrder(left: ChatRecord, right: ChatRecord): number {
 function approvalPrompt(record: ChatRecord): ApprovalPrompt | null {
   const data = recordData(record);
   const requestId = text(data.requestId);
-  if (requestId === '') return null;
+  if (requestId.trim() === '') return null;
   const rawStatus = text(data.status);
   const status: ApprovalRecordStatus =
     rawStatus === 'pending' || rawStatus === 'replied' || rawStatus === 'rejected'
@@ -85,6 +85,23 @@ function approvalPrompt(record: ChatRecord): ApprovalPrompt | null {
         : undefined;
   if (action === undefined || resources === undefined || message === undefined) return null;
   return { requestId, status, action, resources, message };
+}
+
+export function approvalRecordFor(
+  records: readonly ChatRecord[],
+  executionId: string,
+  requestId: string
+): ApprovalPrompt | null {
+  const record = records
+    .filter(
+      (candidate) =>
+        candidate.executionId === executionId &&
+        candidate.kind === 'approval' &&
+        text(recordData(candidate).requestId) === requestId
+    )
+    .sort(byRuntimeOrder)
+    .at(-1);
+  return record === undefined ? null : approvalPrompt(record);
 }
 
 export function approvalStatusFor(

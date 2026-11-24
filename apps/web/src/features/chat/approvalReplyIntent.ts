@@ -88,7 +88,8 @@ function parseIntent(value: unknown): ApprovalReplyIntent | undefined {
     requestId: raw.requestId,
     operationId: raw.operationId,
     decision: raw.decision,
-    phase: raw.phase as ApprovalReplyPhase
+    phase: raw.phase as ApprovalReplyPhase,
+    ...(typeof raw.reasonCode === 'string' ? { reasonCode: raw.reasonCode } : {})
   };
 }
 
@@ -222,21 +223,24 @@ export function getApprovalReplyIntent(
 /** Persist the exact original tuple before any Chat approval POST. */
 export function setApprovalReplyIntent(intent: ApprovalReplyIntent): boolean {
   if (!ensureHydrated()) return false;
-  const key = intentKey(intent.executionId, intent.requestId);
-  const existing = byChat.get(intent.chatId)?.get(key);
+  const normalized = parseIntent({ ...intent, phase: 'submitting' });
+  if (normalized === undefined) return false;
+  const key = intentKey(normalized.executionId, normalized.requestId);
+  const existing = byChat.get(normalized.chatId)?.get(key);
   if (existing !== undefined) return false;
-  const stored = readChat(intent.chatId);
+  const stored = readChat(normalized.chatId);
   if (stored === undefined) return false;
-  mergeStored(intent.chatId, stored, false);
-  const map = byChat.get(intent.chatId) ?? new Map<string, ApprovalReplyIntent>();
+  mergeStored(normalized.chatId, stored, false);
+  const map =
+    byChat.get(normalized.chatId) ?? new Map<string, ApprovalReplyIntent>();
   if (map.has(key)) return false;
-  const next: ApprovalReplyIntent = { ...intent, phase: 'submitting' };
+  const next: ApprovalReplyIntent = { ...normalized, phase: 'submitting' };
   map.set(key, next);
-  if (!persist(intent.chatId, intentsFor(intent.chatId))) {
+  if (!persist(normalized.chatId, intentsFor(normalized.chatId))) {
     map.delete(key);
     return false;
   }
-  byChat.set(intent.chatId, map);
+  byChat.set(normalized.chatId, map);
   emit();
   return true;
 }
@@ -325,6 +329,14 @@ export function matchesApprovalReplyReceipt(
     (raw.status === 'accepted' || raw.status === 'unknown') &&
     (raw.reasonCode === undefined || typeof raw.reasonCode === 'string')
   );
+}
+
+/** Test helper: force a real rehydrate without deleting stored intents. */
+export function resetApprovalReplyIntentMemory(): void {
+  byChat.clear();
+  hydrated = false;
+  version += 1;
+  for (const listener of listeners) listener();
 }
 
 /** Test/recovery helper; never called by render or mount effects. */

@@ -66,7 +66,12 @@ import {
   type PriorityControlIntent,
   type PriorityControlPhase
 } from './priorityControl.js';
-import { approvalStatusFor, buildChatTimeline, type ChatTurn } from './chatRecords.js';
+import {
+  approvalRecordFor,
+  approvalStatusFor,
+  buildChatTimeline,
+  type ChatTurn
+} from './chatRecords.js';
 import {
   clearApprovalReplyIntent,
   getApprovalReplyIntent,
@@ -518,6 +523,7 @@ const readingPositions = new Map<string, { top: number; stick: boolean }>();
 
 function ChatMessages({
   chat,
+  records,
   turns,
   role,
   onApprove,
@@ -533,6 +539,7 @@ function ChatMessages({
   priorityCancellations
 }: {
   readonly chat: ChatSummary;
+  readonly records: readonly ChatRecord[];
   readonly turns: readonly ChatTurn[];
   readonly role: RoleSummary | undefined;
   readonly onApprove: (
@@ -966,6 +973,11 @@ function ChatMessages({
 
                     {extraIntents.map((intent) => {
                       const key = `${chat.chatId}:${assistant.executionId}:${intent.requestId}`;
+                      const record = approvalRecordFor(
+                        records,
+                        assistant.executionId,
+                        intent.requestId
+                      );
                       return (
                         <div
                           className="approval-card approval-card--intent"
@@ -976,6 +988,23 @@ function ChatMessages({
                           key={key}
                         >
                           <strong>审批提交</strong>
+                          {record !== null ? (
+                            <>
+                              {record.action ? (
+                                <p>动作：{record.action}</p>
+                              ) : (
+                                <p>当前执行请求权限，但未提供可显示的动作名称。</p>
+                              )}
+                              {record.resources.length > 0 ? (
+                                <p>范围：{record.resources.join('、')}</p>
+                              ) : (
+                                <p>范围未提供；请谨慎决定。</p>
+                              )}
+                              {record.message ? <p>{record.message}</p> : null}
+                            </>
+                          ) : (
+                            <p>原始审批记录当前不可用；以下仅为本页已保留的提交状态。</p>
+                          )}
                           <p
                             className="approval-card__status"
                             role="status"
@@ -1130,7 +1159,7 @@ export function ChatWorkspace({
     readonly element: HTMLElement;
   } | null>(null);
   const programmaticFocusRef = useRef<HTMLElement | null>(null);
-  const focusedApprovalKeyRef = useRef<string | null>(null);
+  const focusedApprovalNodeRef = useRef<HTMLElement | null>(null);
   const recordsRef = useRef(data.records);
   recordsRef.current = data.records;
   const approvalFocusRef = useRef<{
@@ -1259,37 +1288,34 @@ export function ChatWorkspace({
   useEffect(() => {
     const onFocusIn = (event: FocusEvent) => {
       const target = event.target;
-      if (!(target instanceof Element)) {
-        focusedApprovalKeyRef.current = null;
+      if (!(target instanceof HTMLElement)) {
+        focusedApprovalNodeRef.current = null;
         return;
       }
       const card = target.closest<HTMLElement>('[data-approval-card]');
-      focusedApprovalKeyRef.current = card?.dataset.approvalCard ?? null;
+      focusedApprovalNodeRef.current = card === null ? null : target;
     };
     document.addEventListener('focusin', onFocusIn, true);
     return () => document.removeEventListener('focusin', onFocusIn, true);
   }, []);
 
   useEffect(() => {
-    const key = focusedApprovalKeyRef.current;
+    const node = focusedApprovalNodeRef.current;
     const root = workspaceRef.current;
-    if (key === null || root === null) return;
-    const card = [...root.querySelectorAll<HTMLElement>('[data-approval-card]')].find(
-      (element) => element.dataset.approvalCard === key
-    );
+    if (node === null || root === null) return;
     const active = document.activeElement;
-    if (card !== undefined) {
-      if (card.contains(active)) return;
+    if (node.isConnected) {
+      if (active === node || node.contains(active)) return;
       if (active !== document.body && active !== null) {
-        focusedApprovalKeyRef.current = null;
+        focusedApprovalNodeRef.current = null;
       }
       return;
     }
     if (active !== document.body && active !== null) {
-      focusedApprovalKeyRef.current = null;
+      focusedApprovalNodeRef.current = null;
       return;
     }
-    focusedApprovalKeyRef.current = null;
+    focusedApprovalNodeRef.current = null;
     const fallback =
       root.querySelector<HTMLButtonElement>('.composer__stop') ??
       root.querySelector<HTMLTextAreaElement>('.composer textarea');
@@ -1303,7 +1329,7 @@ export function ChatWorkspace({
 
   useEffect(() => {
     approvalFocusRef.current = null;
-    focusedApprovalKeyRef.current = null;
+    focusedApprovalNodeRef.current = null;
   }, [data.chat.chatId]);
   const priorityCancellations = useMemo(() => {
     const cancelled = new Map<string, string>();
@@ -3099,6 +3125,7 @@ export function ChatWorkspace({
 
       <ChatMessages
         chat={data.chat}
+        records={data.records}
         turns={timeline.turns}
         role={role}
         onApprove={approve}

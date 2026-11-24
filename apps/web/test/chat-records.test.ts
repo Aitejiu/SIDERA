@@ -220,6 +220,27 @@ describe('chat timeline projection', () => {
     });
   });
 
+  it('does not expose an action for a whitespace-only request id', () => {
+    const timeline = buildChatTimeline(
+      [input('approval-whitespace', 1, 'exec-whitespace')],
+      [
+        record(
+          1,
+          'approval',
+          {
+            requestId: '   ',
+            action: 'write',
+            resources: ['src/example.ts'],
+            status: 'pending'
+          },
+          'exec-whitespace'
+        )
+      ]
+    );
+    expect(timeline.turns[0]?.assistant?.approval).toBeNull();
+    expect(timeline.turns[0]?.assistant?.approvalRecord).toBeNull();
+  });
+
   it('does not expose an action for malformed pending approval evidence', () => {
     const timeline = buildChatTimeline(
       [input('approval-malformed', 1, 'exec-malformed')],

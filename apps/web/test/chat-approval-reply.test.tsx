@@ -169,7 +169,9 @@ const {
   clearApprovalReplyIntents,
   getApprovalReplyIntent,
   matchesApprovalReplyReceipt,
-  setApprovalReplyIntent
+  resetApprovalReplyIntentMemory,
+  setApprovalReplyIntent,
+  updateApprovalReplyIntent
 } = await import('../src/features/chat/approvalReplyIntent.js');
 const { clearChatDraft } = await import('../src/features/chat/draft.js');
 const { clearPendingSubmissions } = await import('../src/features/chat/pendingSubmissions.js');
@@ -550,6 +552,9 @@ describe('W11 D2 Chat-scoped approval reply', () => {
     expect(within(secondCard).getByRole('button', { name: '允许一次' })).toBeEnabled();
     const earlier = screen.getByRole('group', { name: '审批提交状态' });
     expect(within(earlier).getByText(/结果未确认/)).toBeVisible();
+    expect(within(earlier).getByText(/动作：write/)).toBeVisible();
+    expect(within(earlier).getByText(/范围：src\/example.ts/)).toBeVisible();
+    expect(within(earlier).getByText(/允许写入这个文件吗/)).toBeVisible();
     expect(within(earlier).getByRole('button', { name: '核对状态' })).toBeVisible();
 
     data.records = [
@@ -657,6 +662,81 @@ describe('W11 D2 Chat-scoped approval reply', () => {
     expect(await screen.findByText(/已提交，等待结果/)).toBeVisible();
     expect(document.activeElement?.hasAttribute('data-approval-status')).toBe(false);
     expect(document.activeElement?.closest('.approval-card')).toBeNull();
+  });
+
+  it('rejects whitespace request ids before action or storage', () => {
+    data.records = [approvalRecord({ requestId: '   ' })];
+    renderWorkspace();
+    expect(screen.queryByRole('button', { name: '允许一次' })).toBeNull();
+    expect(
+      setApprovalReplyIntent({
+        chatId: CHAT_ID,
+        inputId: INPUT_ID,
+        executionId: EXECUTION_ID,
+        requestId: '   ',
+        operationId: 'abababab-abab-4bab-8bab-abababababab',
+        decision: 'once',
+        phase: 'submitting'
+      })
+    ).toBe(false);
+    expect(getApprovalReplyIntent(CHAT_ID, EXECUTION_ID, '   ')).toBeNull();
+  });
+
+  it('restores a refused reason through real storage hydration', async () => {
+    const operationId = 'acacacac-acac-4cac-8cac-acacacacacac';
+    expect(
+      setApprovalReplyIntent({
+        chatId: CHAT_ID,
+        inputId: INPUT_ID,
+        executionId: EXECUTION_ID,
+        requestId: REQUEST_ID,
+        operationId,
+        decision: 'once',
+        phase: 'submitting'
+      })
+    ).toBe(true);
+    expect(
+      updateApprovalReplyIntent(
+        CHAT_ID,
+        EXECUTION_ID,
+        REQUEST_ID,
+        operationId,
+        'refused',
+        'approval_reply_conflict'
+      )
+    ).toBe(true);
+    resetApprovalReplyIntentMemory();
+    renderWorkspace();
+    const card = await screen.findByRole('group', { name: '权限请求' });
+    expect(within(card).getByText(/审批决定与原操作冲突/)).toBeVisible();
+    expect(within(card).queryByRole('button', { name: '允许一次' })).toBeNull();
+    expect(
+      getApprovalReplyIntent(CHAT_ID, EXECUTION_ID, REQUEST_ID)
+    ).toMatchObject({ phase: 'refused', reasonCode: 'approval_reply_conflict' });
+  });
+
+  it('does not lose focus when the same request moves from the main card to the supplementary card', async () => {
+    const user = userEvent.setup();
+    api.replyApproval.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    const view = renderWorkspace();
+    await user.click(await screen.findByRole('button', { name: '允许一次' }));
+    expect(await screen.findByText(/结果未确认/)).toBeVisible();
+    await waitFor(() =>
+      expect(document.activeElement?.textContent).toContain('结果未确认')
+    );
+
+    data.records = [
+      approvalRecord(),
+      approvalRecord({ requestId: OTHER_REQUEST_ID, action: 'read' }, EXECUTION_ID, 2)
+    ];
+    view.rerender(workspaceElement());
+    await screen.findByRole('group', { name: '审批提交状态' });
+    await waitFor(() =>
+      expect(
+        document.activeElement?.getAttribute('aria-label') ?? document.activeElement?.tagName
+      ).toBe('停止当前轮')
+    );
+    expect(document.activeElement?.hasAttribute('data-approval-status')).toBe(false);
   });
 
   it('does not expose actions for stale, terminal, archived, replied or missing evidence', async () => {
