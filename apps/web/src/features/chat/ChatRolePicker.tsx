@@ -103,6 +103,8 @@ interface ChatRolePickerProps {
   readonly inputs: readonly ChatInput[];
   readonly busy: boolean;
   readonly error: string | null;
+  readonly initialSelectedRoleId?: string;
+  readonly onSelectionChange?: (role: RoleSummary | undefined) => void;
   readonly onClose: () => void;
   readonly onConfirm: (role: RoleSummary) => Promise<void>;
   readonly returnFocusRef?: RefObject<HTMLElement | null>;
@@ -116,6 +118,8 @@ export function ChatRolePicker({
   inputs,
   busy,
   error,
+  initialSelectedRoleId,
+  onSelectionChange,
   onClose,
   onConfirm,
   returnFocusRef
@@ -124,14 +128,37 @@ export function ChatRolePicker({
     () => roleSwitchEligibility(chat, currentRole, roles, configs, inputs),
     [chat, currentRole, roles, configs, inputs]
   );
-  const [selectedRoleId, setSelectedRoleId] = useState<string | null>(null);
+  const [selectedRoleId, setSelectedRoleId] = useState<string | null>(() =>
+    initialSelectedRoleId !== undefined &&
+    eligibility.candidates.some((role) => role.roleId === initialSelectedRoleId)
+      ? initialSelectedRoleId
+      : null
+  );
   const dialogRef = useRef<HTMLElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
-  const busyRef = useRef(busy);
   const closeRef = useRef(onClose);
-  busyRef.current = busy;
   closeRef.current = onClose;
   const selectedRole = eligibility.candidates.find((role) => role.roleId === selectedRoleId);
+  const initialSelectionNotifiedRef = useRef(false);
+
+  useEffect(() => {
+    if (initialSelectionNotifiedRef.current) return;
+    initialSelectionNotifiedRef.current = true;
+    if (initialSelectedRoleId === undefined) return;
+    onSelectionChange?.(
+      eligibility.candidates.find((role) => role.roleId === initialSelectedRoleId)
+    );
+  }, [eligibility.candidates, initialSelectedRoleId, onSelectionChange]);
+
+  useEffect(() => {
+    if (
+      selectedRoleId !== null &&
+      !eligibility.candidates.some((role) => role.roleId === selectedRoleId)
+    ) {
+      setSelectedRoleId(null);
+      onSelectionChange?.(undefined);
+    }
+  }, [eligibility.candidates, onSelectionChange, selectedRoleId]);
 
   useEffect(() => {
     previousFocusRef.current =
@@ -140,7 +167,7 @@ export function ChatRolePicker({
     first?.focus();
     const onKey = (event: globalThis.KeyboardEvent) => {
       if (event.key === 'Escape') {
-        if (!busyRef.current) closeRef.current();
+        closeRef.current();
         return;
       }
       if (event.key !== 'Tab') return;
@@ -203,7 +230,7 @@ export function ChatRolePicker({
       className="dialog-backdrop"
       role="presentation"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !busy) onClose();
+        if (event.target === event.currentTarget) onClose();
       }}
     >
       <section
@@ -227,7 +254,6 @@ export function ChatRolePicker({
             aria-label="关闭更换智能体"
             title="关闭"
             onClick={onClose}
-            disabled={busy}
           >
             <X size={17} aria-hidden="true" />
           </button>
@@ -260,7 +286,10 @@ export function ChatRolePicker({
                   name="role-switch-target"
                   value={role.roleId}
                   checked={selectedRoleId === role.roleId}
-                  onChange={() => setSelectedRoleId(role.roleId)}
+                  onChange={() => {
+                    setSelectedRoleId(role.roleId);
+                    onSelectionChange?.(role);
+                  }}
                   disabled={busy}
                 />
                 <span className="role-switch-option__body">
@@ -294,7 +323,7 @@ export function ChatRolePicker({
         ) : null}
 
         <div className="settings-dialog__actions">
-          <button type="button" className="quiet-button" onClick={onClose} disabled={busy}>
+          <button type="button" className="quiet-button" onClick={onClose}>
             取消
           </button>
           <button

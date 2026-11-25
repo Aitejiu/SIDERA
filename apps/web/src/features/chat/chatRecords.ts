@@ -591,6 +591,7 @@ export function findRoleSwitchRecord(
     readonly fromRoleId: string;
     readonly toRoleId: string;
     readonly runtimeId?: string;
+    readonly expectedRevision: number;
   }
 ): RoleSwitchRecordMatch | undefined {
   for (const record of records) {
@@ -601,10 +602,12 @@ export function findRoleSwitchRecord(
       data.fromRoleId !== input.fromRoleId ||
       data.toRoleId !== input.toRoleId ||
       (input.runtimeId !== undefined && data.runtimeId !== input.runtimeId) ||
+      !Number.isSafeInteger(input.expectedRevision) ||
+      input.expectedRevision < 1 ||
+      data.fromRevision !== input.expectedRevision ||
+      data.revision !== input.expectedRevision + 1 ||
       !Number.isSafeInteger(data.fromRevision) ||
-      !Number.isSafeInteger(data.revision) ||
-      (data.fromRevision as number) < 1 ||
-      (data.revision as number) <= (data.fromRevision as number)
+      !Number.isSafeInteger(data.revision)
     ) {
       continue;
     }

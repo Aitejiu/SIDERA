@@ -68,6 +68,16 @@ describe('chat composer', () => {
     expect(screen.getByText(/更换智能体待核对/)).toBeVisible();
   });
 
+  it('keeps a local command sendable while a role switch blocks ordinary sends', () => {
+    renderComposer({
+      value: '/help',
+      blockedReason: '更换智能体待核对，普通消息和模型/思考设置暂不可用；草稿和本机命令仍可用',
+      allowLocalCommandsWhileBlocked: true
+    });
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeEnabled();
+    expect(screen.getByText(/将记录本机命令/)).toBeVisible();
+  });
+
   it('does not submit while an IME composition is active', () => {
     const { onSend } = renderComposer({ value: '正在输入' });
     const box = screen.getByRole('textbox', { name: '给 测试角色 发消息' });

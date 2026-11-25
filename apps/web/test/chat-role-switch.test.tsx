@@ -189,9 +189,12 @@ function Harness() {
   );
 }
 
-function openPicker() {
+async function openPicker() {
   fireEvent.click(screen.getByRole('button', { name: '聊天菜单' }));
   fireEvent.click(screen.getByRole('menuitem', { name: '更换智能体' }));
+  await waitFor(() =>
+    expect(screen.getByRole('dialog', { name: '更换智能体' })).toBeVisible()
+  );
 }
 
 describe('first-turn role switch', () => {
@@ -217,7 +220,7 @@ describe('first-turn role switch', () => {
     render(<Harness />);
     const box = screen.getByRole('textbox', { name: '给 角色 A 发消息' });
     fireEvent.change(box, { target: { value: '保留的首条草稿' } });
-    openPicker();
+    await openPicker();
 
     expect(screen.getByRole('dialog', { name: '更换智能体' })).toBeVisible();
     expect(screen.getAllByText('角色 A').length).toBeGreaterThan(0);
@@ -270,7 +273,7 @@ describe('first-turn role switch', () => {
       });
 
     render(<Harness />);
-    openPicker();
+    await openPicker();
     fireEvent.click(screen.getByRole('radio', { name: /角色 B/ }));
     fireEvent.click(screen.getByRole('button', { name: '确认更换' }));
 
@@ -294,6 +297,114 @@ describe('first-turn role switch', () => {
     expect(screen.getByRole('button', { name: '发送消息' })).toBeEnabled();
   });
 
+  it('does not send a selection captured before the authoritative Chat revision changed', async () => {
+    const switchSpy = vi.spyOn(chatApi, 'switchChatRole');
+    const onChatChanged = vi.fn();
+    const rendered = render(
+      <ChatWorkspace
+        chat={chatA}
+        role={roleA}
+        roles={[roleA, roleB]}
+        configs={configs}
+        onChatChanged={onChatChanged}
+        onArchive={async () => undefined}
+      />
+    );
+    await openPicker();
+    fireEvent.click(screen.getByRole('radio', { name: /角色 B/ }));
+    const moved: ChatSummary = {
+      ...chatA,
+      title: '首轮切换 v2',
+      revision: 2,
+      updatedAt: '2026-11-26T00:00:02.000Z'
+    };
+    currentChat = moved;
+    rendered.rerender(
+      <ChatWorkspace
+        chat={moved}
+        role={roleA}
+        roles={[roleA, roleB]}
+        configs={configs}
+        onChatChanged={onChatChanged}
+        onArchive={async () => undefined}
+      />
+    );
+    await waitFor(() => expect(screen.getByText('首轮切换 v2')).toBeVisible());
+    fireEvent.click(screen.getByRole('button', { name: '确认更换' }));
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent('聊天在面板打开后已变化')
+    );
+    expect(switchSpy).not.toHaveBeenCalled();
+  });
+
+  it('does not reuse a target role after that target revision changed under the open panel', async () => {
+    const switchSpy = vi.spyOn(chatApi, 'switchChatRole');
+    const onChatChanged = vi.fn();
+    const rendered = render(
+      <ChatWorkspace
+        chat={chatA}
+        role={roleA}
+        roles={[roleA, roleB]}
+        configs={configs}
+        onChatChanged={onChatChanged}
+        onArchive={async () => undefined}
+      />
+    );
+    await openPicker();
+    fireEvent.click(screen.getByRole('radio', { name: /角色 B/ }));
+    const roleB2 = { ...roleB, revision: 2, updatedAt: '2026-11-26T00:00:02.000Z' };
+    rendered.rerender(
+      <ChatWorkspace
+        chat={chatA}
+        role={roleA}
+        roles={[roleA, roleB2]}
+        configs={configs}
+        onChatChanged={onChatChanged}
+        onArchive={async () => undefined}
+      />
+    );
+    fireEvent.click(screen.getByRole('button', { name: '确认更换' }));
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent('目标智能体在面板打开后已变化')
+    );
+    expect(switchSpy).not.toHaveBeenCalled();
+  });
+
+  it('keeps the pending identity when a success receipt is followed by a readback 403', async () => {
+    let readbackFails = false;
+    vi.spyOn(chatApi, 'getChat').mockImplementation(async () => {
+      if (readbackFails) throw new ApiError(403, 'forbidden', 'readback denied');
+      return currentChat;
+    });
+    const switchSpy = vi
+      .spyOn(chatApi, 'switchChatRole')
+      .mockImplementation(async (_chatId, request) => {
+        readbackFails = true;
+        return {
+          operationId: request.operationId,
+          chatId,
+          status: 'accepted',
+          fromRoleId: roleAId,
+          toRoleId: roleBId,
+          targetRoleRevision: 1,
+          runtimeId: 'runtime-1',
+          revision: 2
+        };
+      });
+    render(<Harness />);
+    await openPicker();
+    fireEvent.click(screen.getByRole('radio', { name: /角色 B/ }));
+    fireEvent.click(screen.getByRole('button', { name: '确认更换' }));
+    await waitFor(() => expect(switchSpy).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole('dialog', { name: '更换智能体' })).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getAllByText(/权威回读失败/).length).toBeGreaterThan(0)
+    );
+    expect(getRoleSwitchIntent(chatId)?.phase).toBe('awaiting_readback');
+    expect(screen.getByText('角色 A')).toBeVisible();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+  });
+
   it('keeps an unknown intent, then settles only from the exact role_switched record and one read-only check', async () => {
     const switchSpy = vi
       .spyOn(chatApi, 'switchChatRole')
@@ -302,7 +413,7 @@ describe('first-turn role switch', () => {
         throw new TypeError('synthetic network loss');
       });
     render(<Harness />);
-    openPicker();
+    await openPicker();
     fireEvent.click(screen.getByRole('radio', { name: /角色 B/ }));
     fireEvent.click(screen.getByRole('button', { name: '确认更换' }));
 
@@ -319,6 +430,42 @@ describe('first-turn role switch', () => {
     await waitFor(() => expect(screen.getAllByText('角色 B').length).toBeGreaterThan(0));
     expect(switchSpy).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('button', { name: '发送消息' })).toBeEnabled();
+  });
+
+  it('does not settle an unknown intent from a wrong-version role_switched record', async () => {
+    const switchSpy = vi
+      .spyOn(chatApi, 'switchChatRole')
+      .mockImplementation(async (_chatId, request) => {
+        lastOperationId = request.operationId;
+        throw new TypeError('synthetic network loss');
+      });
+    render(<Harness />);
+    await openPicker();
+    fireEvent.click(screen.getByRole('radio', { name: /角色 B/ }));
+    fireEvent.click(screen.getByRole('button', { name: '确认更换' }));
+    await waitFor(() => expect(switchSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(screen.getAllByText(/结果未确认/).length).toBeGreaterThan(0)
+    );
+    currentChat = chatB;
+    const exact = roleSwitchRecord(lastOperationId);
+    records = [
+      {
+        ...exact,
+        data: { ...exact.data, fromRevision: 0, revision: 1 }
+      }
+    ];
+    fireEvent.click(screen.getByRole('button', { name: '核对原切换' }));
+    await waitFor(() =>
+      expect(screen.getAllByText(/权威回读尚未确认|只读核对失败/).length).toBeGreaterThan(0)
+    );
+    expect(screen.getAllByText('角色 A').length).toBeGreaterThan(0);
+    expect(getRoleSwitchIntent(chatId)?.phase).toBe('unknown');
+
+    records = [exact];
+    fireEvent.click(screen.getByRole('button', { name: '核对原切换' }));
+    await waitFor(() => expect(screen.getAllByText('角色 B').length).toBeGreaterThan(0));
+    expect(switchSpy).toHaveBeenCalledTimes(1);
   });
 
   it('rejects a mismatched receipt and settles only from the exact Chat record', async () => {
@@ -338,7 +485,7 @@ describe('first-turn role switch', () => {
         };
       });
     render(<Harness />);
-    openPicker();
+    await openPicker();
     fireEvent.click(screen.getByRole('radio', { name: /角色 B/ }));
     fireEvent.click(screen.getByRole('button', { name: '确认更换' }));
     await waitFor(() => expect(switchSpy).toHaveBeenCalledTimes(1));
@@ -355,6 +502,23 @@ describe('first-turn role switch', () => {
     expect(switchSpy).toHaveBeenCalledTimes(1);
   });
 
+  it('does not treat a generic 4xx as a definite refusal', async () => {
+    const switchSpy = vi
+      .spyOn(chatApi, 'switchChatRole')
+      .mockRejectedValue(new ApiError(403, 'forbidden', 'denied'));
+    render(<Harness />);
+    await openPicker();
+    fireEvent.click(screen.getByRole('radio', { name: /角色 B/ }));
+    fireEvent.click(screen.getByRole('button', { name: '确认更换' }));
+    await waitFor(() => expect(switchSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(screen.getAllByText(/结果未确认/).length).toBeGreaterThan(0)
+    );
+    expect(getRoleSwitchIntent(chatId)?.phase).toBe('unknown');
+    expect(screen.getAllByText('角色 A').length).toBeGreaterThan(0);
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+  });
+
   it('maps a definite refusal without changing role or draft', async () => {
     const switchSpy = vi
       .spyOn(chatApi, 'switchChatRole')
@@ -362,13 +526,17 @@ describe('first-turn role switch', () => {
     render(<Harness />);
     const box = screen.getByRole('textbox', { name: '给 角色 A 发消息' });
     fireEvent.change(box, { target: { value: '不被拒绝清掉' } });
-    openPicker();
+    await openPicker();
     fireEvent.click(screen.getByRole('radio', { name: /角色 B/ }));
     fireEvent.click(screen.getByRole('button', { name: '确认更换' }));
 
     await waitFor(() => expect(switchSpy).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('队列已暂停，先恢复队列再更换。'));
-    expect(screen.getByRole('dialog', { name: '更换智能体' })).toBeVisible();
+    expect(screen.queryByRole('dialog', { name: '更换智能体' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '重新选择' }));
+    await waitFor(() =>
+      expect(screen.getByRole('dialog', { name: '更换智能体' })).toBeVisible()
+    );
     expect(screen.getByRole('radio', { name: /角色 B/ })).toBeChecked();
     expect(screen.getByRole('button', { name: '确认更换' })).toBeEnabled();
     fireEvent.click(screen.getByRole('button', { name: '取消' }));
@@ -381,7 +549,7 @@ describe('first-turn role switch', () => {
       throw new Error('quota');
     });
     render(<Harness />);
-    openPicker();
+    await openPicker();
     fireEvent.click(screen.getByRole('radio', { name: /角色 B/ }));
     fireEvent.click(screen.getByRole('button', { name: '确认更换' }));
     await waitFor(() =>
@@ -410,7 +578,7 @@ describe('first-turn role switch', () => {
         })
     );
     render(<Harness />);
-    openPicker();
+    await openPicker();
     fireEvent.click(screen.getByRole('radio', { name: /角色 B/ }));
     const confirm = screen.getByRole('button', { name: '确认更换' });
     fireEvent.click(confirm);
@@ -435,8 +603,11 @@ describe('first-turn role switch', () => {
     render(<Harness />);
     const trigger = screen.getByRole('button', { name: '聊天菜单' });
     trigger.focus();
-    openPicker();
+    await openPicker();
     expect(screen.getByRole('dialog', { name: '更换智能体' })).toBeVisible();
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '关闭更换智能体' })).toHaveFocus()
+    );
     fireEvent.keyDown(document, { key: 'Escape' });
     await waitFor(() =>
       expect(screen.queryByRole('dialog', { name: '更换智能体' })).not.toBeInTheDocument()
@@ -494,7 +665,7 @@ describe('first-turn role switch', () => {
         throw new TypeError('synthetic network loss');
       });
     render(<Harness />);
-    openPicker();
+    await openPicker();
     fireEvent.click(screen.getByRole('radio', { name: /角色 B/ }));
     fireEvent.click(screen.getByRole('button', { name: '确认更换' }));
     await waitFor(() => expect(switchSpy).toHaveBeenCalledTimes(1));
@@ -552,7 +723,7 @@ describe('first-turn role switch', () => {
         onArchive={async () => undefined}
       />
     );
-    openPicker();
+    await openPicker();
     fireEvent.click(screen.getByRole('radio', { name: /角色 B/ }));
     fireEvent.click(screen.getByRole('button', { name: '确认更换' }));
     await waitFor(() => expect(switchSpy).toHaveBeenCalledTimes(1));
@@ -590,6 +761,140 @@ describe('first-turn role switch', () => {
       )
     ).toBe(false);
     expect(getRoleSwitchIntent(chatId)).not.toBeNull();
+  });
+
+  it('turns an ownerless submitting intent into unknown, then replays the same ID after Chat revision moved', async () => {
+    let releaseFirst!: (value: {
+      operationId: string;
+      chatId: string;
+      status: 'accepted';
+      fromRoleId: string;
+      toRoleId: string;
+      targetRoleRevision: number;
+      runtimeId: string;
+      revision: number;
+    }) => void;
+    const switchSpy = vi
+      .spyOn(chatApi, 'switchChatRole')
+      .mockImplementationOnce(
+        async (_chatId, request) =>
+          new Promise((resolve) => {
+            lastOperationId = request.operationId;
+            releaseFirst = resolve;
+          })
+      )
+      .mockImplementation(async (_chatId, request) => ({
+        operationId: request.operationId,
+        chatId,
+        status: 'duplicate',
+        fromRoleId: roleAId,
+        toRoleId: roleBId,
+        targetRoleRevision: 1,
+        runtimeId: 'runtime-1',
+        revision: 2
+      }));
+    const first = render(
+      <ChatWorkspace
+        chat={chatA}
+        role={roleA}
+        roles={[roleA, roleB]}
+        configs={configs}
+        onChatChanged={vi.fn()}
+        onArchive={async () => undefined}
+      />
+    );
+    await openPicker();
+    fireEvent.click(screen.getByRole('radio', { name: /角色 B/ }));
+    fireEvent.click(screen.getByRole('button', { name: '确认更换' }));
+    await waitFor(() => expect(switchSpy).toHaveBeenCalledTimes(1));
+    first.unmount();
+    expect(getRoleSwitchIntent(chatId)?.phase).toBe('unknown');
+
+    currentChat = chatB;
+    const second = render(
+      <ChatWorkspace
+        chat={chatB}
+        role={roleB}
+        roles={[roleA, roleB]}
+        configs={configs}
+        onChatChanged={vi.fn()}
+        onArchive={async () => undefined}
+      />
+    );
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '显式重放原切换' })).toBeVisible()
+    );
+    fireEvent.click(screen.getByRole('button', { name: '显式重放原切换' }));
+    await waitFor(() => expect(switchSpy).toHaveBeenCalledTimes(2));
+    expect(switchSpy.mock.calls[0]?.[1].operationId).toBe(lastOperationId);
+    expect(switchSpy.mock.calls[1]?.[1].operationId).toBe(lastOperationId);
+    await waitFor(() =>
+      expect(screen.getAllByText(/已更新为/).length).toBeGreaterThan(0)
+    );
+    second.unmount();
+    releaseFirst({
+      operationId: lastOperationId,
+      chatId,
+      status: 'accepted',
+      fromRoleId: roleAId,
+      toRoleId: roleBId,
+      targetRoleRevision: 1,
+      runtimeId: 'runtime-1',
+      revision: 2
+    });
+  });
+
+  it('does not re-read executions merely because a role-switch record arrived', async () => {
+    const executionId = 'execution-existing';
+    inputs = [
+      {
+        inputId: 'existing-input',
+        chatId,
+        kind: 'message',
+        text: '已有执行',
+        status: 'running',
+        queueOrder: 1,
+        revision: 1,
+        executionId,
+        createdAt: at,
+        updatedAt: at
+      }
+    ];
+    records = [
+      {
+        chatId,
+        sequence: 1,
+        kind: 'reply.delta',
+        executionId,
+        runtimeSequence: 1,
+        data: { delta: '回复' },
+        createdAt: at
+      }
+    ];
+    const executionSpy = vi.spyOn(chatApi, 'getExecution').mockResolvedValue({
+      contractVersion: 'workbench.v1',
+      executionId,
+      runtimeId: 'runtime-1',
+      state: 'running',
+      requestedModel: { providerId: 'fixture', modelId: '角色 A' },
+      lastEventSequence: 1
+    });
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            `id: 2\ndata: ${JSON.stringify(roleSwitchRecord('operation-existing'))}\n\n`
+          )
+        );
+      }
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(stream, { status: 200 })));
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByText('回复')).toBeVisible());
+    await waitFor(() => expect(executionSpy).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(executionSpy).toHaveBeenCalledTimes(1);
   });
 
   it('preserves per-input responsibleRole and never relabels old history with the current role', async () => {

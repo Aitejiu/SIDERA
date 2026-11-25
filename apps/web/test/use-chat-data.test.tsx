@@ -155,6 +155,57 @@ describe('authoritative chat readback', () => {
     hook.unmount();
   });
 
+  it('refreshes the authoritative chat when the initial record page contains chat.role_switched', async () => {
+    const nextChat: ChatSummary = {
+      ...chat,
+      roleId: 'role-2',
+      revision: 2,
+      updatedAt: '2026-11-18T00:00:02.000Z'
+    };
+    let chatCalls = 0;
+    vi.spyOn(chatApi, 'getChat').mockImplementation(async () => {
+      chatCalls += 1;
+      return chatCalls === 1 ? chat : nextChat;
+    });
+    vi.spyOn(chatApi, 'listInputs').mockResolvedValue([]);
+    vi.spyOn(chatApi, 'getRecords').mockResolvedValue({
+      records: [roleSwitchedRecord(1)],
+      nextSequence: 1,
+      hasMore: false
+    });
+    const hook = renderHook(() => useChatData('chat-1', chat, vi.fn()));
+    await waitFor(() => expect(chatCalls).toBeGreaterThanOrEqual(2));
+    await waitFor(() => expect(hook.result.current.chat.roleId).toBe('role-2'));
+    hook.unmount();
+  });
+
+  it('does not apply an older authoritative Chat over the current revision', async () => {
+    const current: ChatSummary = {
+      ...chat,
+      roleId: 'role-2',
+      revision: 3,
+      updatedAt: '2026-11-18T00:00:03.000Z'
+    };
+    vi.spyOn(chatApi, 'getChat').mockResolvedValue(current);
+    vi.spyOn(chatApi, 'listInputs').mockResolvedValue([]);
+    vi.spyOn(chatApi, 'getRecords').mockResolvedValue({
+      records: [],
+      nextSequence: 0,
+      hasMore: false
+    });
+    const hook = renderHook(() => useChatData('chat-1', current, vi.fn()));
+    await waitFor(() => expect(hook.result.current.chat.revision).toBe(3));
+    const applied = hook.result.current.applyAuthoritativeChat({
+      ...chat,
+      roleId: 'role-1',
+      revision: 2,
+      updatedAt: '2026-11-18T00:00:02.000Z'
+    });
+    expect(applied).toEqual({ applied: false, chat: current });
+    expect(hook.result.current.chat.roleId).toBe('role-2');
+    hook.unmount();
+  });
+
   it('refreshes chat when initial record pagination finds a directory event', async () => {
     const nextChat: ChatSummary = {
       ...chat,

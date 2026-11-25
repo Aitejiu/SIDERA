@@ -1502,11 +1502,50 @@ export function ChatWorkspace({
     () => getRoleSwitchIntent(chat.chatId),
     () => null
   );
+  useEffect(() => {
+    const current = getRoleSwitchIntent(chat.chatId);
+    if (current?.phase === 'submitting' && !roleSwitchBusyRef.current) {
+      const persisted = updateRoleSwitchIntent(
+        chat.chatId,
+        current.operationId,
+        'unknown'
+      );
+      if (!persisted) {
+        setRoleSwitchNotice(
+          '原切换的本地状态未能更新；原 tuple 仍保留，可按原操作只读核对或显式重放。'
+        );
+      }
+    }
+  }, [chat.chatId, roleSwitchIntent?.phase]);
+  useEffect(
+    () => () => {
+      roleSwitchReadRef.current?.abort();
+      const current = getRoleSwitchIntent(chat.chatId);
+      if (current?.phase === 'submitting') {
+        updateRoleSwitchIntent(chat.chatId, current.operationId, 'unknown');
+      }
+    },
+    [chat.chatId]
+  );
   const [rolePickerOpen, setRolePickerOpen] = useState(false);
   const [roleSwitchBusy, setRoleSwitchBusy] = useState(false);
   const roleSwitchBusyRef = useRef(false);
   const [roleSwitchError, setRoleSwitchError] = useState<string | null>(null);
   const [roleSwitchNotice, setRoleSwitchNotice] = useState<string | null>(null);
+  const [roleSwitchInitialTargetId, setRoleSwitchInitialTargetId] = useState<string | undefined>(undefined);
+  const [roleSwitchRetryTargetId, setRoleSwitchRetryTargetId] = useState<string | undefined>(undefined);
+  const roleSwitchOpenSnapshotRef = useRef<{
+    readonly chatId: string;
+    readonly revision: number;
+    readonly fromRoleId: string;
+    readonly runtimeId: string;
+  } | null>(null);
+  const roleSwitchTargetSnapshotRef = useRef<{
+    readonly roleId: string;
+    readonly revision: number;
+    readonly runtimeId: string;
+  } | null>(null);
+  const roleSwitchReadRef = useRef<AbortController | null>(null);
   const [priorityNotice, setPriorityNotice] = useState<string | null>(null);
   const [priorityNoticeFor, setPriorityNoticeFor] = useState<{
     readonly inputId: string;
@@ -3817,12 +3856,26 @@ export function ChatWorkspace({
     return `更换失败：${errorMessage(error)}`;
   };
 
-  const isDefiniteRoleSwitchRefusal = (error: unknown): boolean =>
-    error instanceof ApiError &&
-    error.status >= 400 &&
-    error.status < 500 &&
-    error.status !== 408 &&
-    error.status !== 429;
+  const isDefiniteRoleSwitchRefusal = (error: unknown): boolean => {
+    if (!(error instanceof ApiError)) return false;
+    const definite: ReadonlySet<string> = new Set([
+      'invalid_request',
+      'chat_not_found',
+      'chat_archived',
+      'revision_conflict',
+      'queue_paused',
+      'same_role',
+      'chat_busy',
+      'input_in_flight',
+      'role_switch_session_unverified',
+      'role_not_found',
+      'role_not_runnable',
+      'role_archived',
+      'runtime_incompatible',
+      'operation_conflict'
+    ]);
+    return error.status >= 400 && error.status < 500 && definite.has(error.reasonCode);
+  };
 
   const validRoleSwitchReceipt = (
     receipt: ChatRoleSwitchReceipt,
@@ -3834,57 +3887,150 @@ export function ChatWorkspace({
     receipt.fromRoleId === intent.fromRoleId &&
     receipt.toRoleId === intent.toRoleId &&
     receipt.runtimeId === intent.runtimeId &&
-    receipt.revision >= intent.expectedRevision + 1;
+    Number.isSafeInteger(receipt.revision) &&
+    receipt.revision === intent.expectedRevision + 1;
 
   const readRoleSwitchAuthority = async (
     intent: RoleSwitchIntent,
     receipt?: ChatRoleSwitchReceipt
   ): Promise<'settled' | 'pending' | 'stale'> => {
-    const [nextChat, nextRecords] = await Promise.all([
-      chatApi.getChat(chat.chatId),
-      listAllRecords(chat.chatId)
-    ]);
-    if (!mountedRef.current || activeChatIdRef.current !== chat.chatId) return 'stale';
-    if (nextChat.chatId !== chat.chatId) return 'pending';
-    let requiredRevision = receipt?.revision ?? intent.receiptRevision;
-    if (requiredRevision === undefined) {
-      const match = findRoleSwitchRecord(nextRecords, {
-        chatId: chat.chatId,
-        operationId: intent.operationId,
-        fromRoleId: intent.fromRoleId,
-        toRoleId: intent.toRoleId,
-        runtimeId: intent.runtimeId
-      });
-      if (match === undefined) return 'pending';
-      requiredRevision = match.revision;
-    }
-    if (nextChat.revision < requiredRevision) return 'pending';
-    if (
-      nextChat.revision === requiredRevision &&
-      nextChat.roleId !== intent.toRoleId
-    ) {
-      return 'pending';
-    }
-    onChatChanged(nextChat);
+    roleSwitchReadRef.current?.abort();
+    const controller = new AbortController();
+    roleSwitchReadRef.current = controller;
     try {
-      await data.refresh();
-    } catch {
-      // The authoritative Chat GET already established the new state; a
-      // records/inputs refresh failure must not turn it into an optimistic
-      // role write or erase the pending identity.
+      const [nextChat, nextRecords] = await Promise.all([
+        chatApi.getChat(chat.chatId),
+        receipt === undefined
+          ? listAllRecords(chat.chatId, controller.signal)
+          : Promise.resolve([] as readonly ChatRecord[])
+      ]);
+      if (controller.signal.aborted || !mountedRef.current || activeChatIdRef.current !== chat.chatId) {
+        return 'stale';
+      }
+      if (
+        nextChat.chatId !== chat.chatId ||
+        !Number.isSafeInteger(nextChat.revision) ||
+        nextChat.revision < 1
+      ) {
+        throw new Error('role_switch_chat_invalid');
+      }
+      let requiredRevision = receipt?.revision ?? intent.receiptRevision;
+      if (requiredRevision === undefined) {
+        const match = findRoleSwitchRecord(nextRecords, {
+          chatId: chat.chatId,
+          operationId: intent.operationId,
+          fromRoleId: intent.fromRoleId,
+          toRoleId: intent.toRoleId,
+          runtimeId: intent.runtimeId,
+          expectedRevision: intent.expectedRevision
+        });
+        if (match === undefined) return 'pending';
+        requiredRevision = match.revision;
+      }
+      // The data hook owns Chat id/lifecycle/revision ordering. A late or
+      // lower GET cannot overwrite a newer applied Chat or the App projection.
+      const effective = data.applyAuthoritativeChat(nextChat).chat;
+      if (
+        effective.chatId !== chat.chatId ||
+        !Number.isSafeInteger(effective.revision) ||
+        effective.revision < 1
+      ) {
+        throw new Error('role_switch_chat_invalid');
+      }
+      if (effective.revision < requiredRevision) return 'pending';
+      if (
+        effective.revision === requiredRevision &&
+        effective.roleId !== intent.toRoleId
+      ) {
+        return 'pending';
+      }
+      if (!clearRoleSwitchIntent(chat.chatId, intent.operationId)) {
+        setRoleSwitchError('已核对聊天，但本地待定状态未能清除；请刷新后核对。');
+        return 'pending';
+      }
+      const activeName =
+        roles.find((candidate) => candidate.roleId === effective.roleId)?.name ??
+        '聊天当前智能体';
+      setRoleSwitchError(null);
+      setRoleSwitchNotice(`已更新为 ${activeName}。`);
+      setRoleSwitchRetryTargetId(undefined);
+      setRoleSwitchInitialTargetId(undefined);
+      setRolePickerOpen(false);
+      return 'settled';
+    } catch (error) {
+      if (controller.signal.aborted || !mountedRef.current) return 'stale';
+      throw error;
     }
-    if (!mountedRef.current || activeChatIdRef.current !== chat.chatId) return 'stale';
-    if (!clearRoleSwitchIntent(chat.chatId, intent.operationId)) {
-      setRoleSwitchError('已核对聊天，但本地待定状态未能清除；请刷新后核对。');
-      return 'pending';
+  };
+
+  const openRolePicker = async (initialTargetId?: string): Promise<void> => {
+    if (roleSwitchBusyRef.current || roleSwitchIntent !== null) return;
+    if (settingsOpen) {
+      setRoleSwitchNotice('先关闭本轮设置，再更换智能体。');
+      return;
     }
-    const activeName =
-      roles.find((candidate) => candidate.roleId === nextChat.roleId)?.name ??
-      '聊天当前智能体';
-    setRoleSwitchError(null);
-    setRoleSwitchNotice(`已更新为 ${activeName}。`);
+    try {
+      const nextChat = await chatApi.getChat(chat.chatId);
+      if (!mountedRef.current || activeChatIdRef.current !== chat.chatId) return;
+      if (
+        nextChat.chatId !== chat.chatId ||
+        !Number.isSafeInteger(nextChat.revision) ||
+        nextChat.revision < 1
+      ) {
+        throw new Error('role_switch_chat_invalid');
+      }
+      const current = data.applyAuthoritativeChat(nextChat).chat;
+      if (current.status !== 'active') {
+        setRoleSwitchNotice('该聊天已归档，不能更换智能体。');
+        return;
+      }
+      const currentRole =
+        roles.find((candidate) => candidate.roleId === current.roleId) ?? role;
+      const eligibility = roleSwitchEligibility(
+        current,
+        currentRole,
+        roles,
+        configs,
+        data.inputs
+      );
+      roleSwitchOpenSnapshotRef.current = {
+        chatId: current.chatId,
+        revision: current.revision,
+        fromRoleId: current.roleId,
+        runtimeId: eligibility.currentRuntimeId ?? ''
+      };
+      roleSwitchTargetSnapshotRef.current = null;
+      setRoleSwitchInitialTargetId(initialTargetId);
+      setRoleSwitchError(null);
+      setRoleSwitchNotice(null);
+      setRolePickerOpen(true);
+      setMenuOpen(false);
+    } catch (error) {
+      setRoleSwitchNotice(`无法读取聊天，未打开选择：${errorMessage(error)}`);
+    }
+  };
+
+  const selectRoleSwitchTarget = (target: RoleSummary | undefined): void => {
+    if (target === undefined) {
+      roleSwitchTargetSnapshotRef.current = null;
+      return;
+    }
+    const config = configs.find(
+      (candidate) => candidate.runtimeConfigId === target.runtimeConfigId
+    );
+    roleSwitchTargetSnapshotRef.current = {
+      roleId: target.roleId,
+      revision: target.revision,
+      runtimeId: config?.runtimeId ?? ''
+    };
+  };
+
+  const closeRolePicker = (): void => {
     setRolePickerOpen(false);
-    return 'settled';
+    setRoleSwitchError(null);
+    setRoleSwitchInitialTargetId(undefined);
+    roleSwitchOpenSnapshotRef.current = null;
+    roleSwitchTargetSnapshotRef.current = null;
   };
 
   const confirmRoleSwitch = async (target: RoleSummary): Promise<void> => {
@@ -3893,26 +4039,60 @@ export function ChatWorkspace({
       setRoleSwitchError('已有一次更换待核对；先核对原操作，不能开始新操作。');
       return;
     }
-    if (settingsOpen) {
-      setRoleSwitchError('先关闭本轮设置，再更换智能体。');
-      return;
-    }
     if (hasChatWriteInFlight()) {
       setRoleSwitchError('当前有提交或控制操作在进行；稍后再更换。');
       return;
     }
+    const snapshot = roleSwitchOpenSnapshotRef.current;
+    const targetSnapshot = roleSwitchTargetSnapshotRef.current;
+    if (snapshot === null || targetSnapshot === null) {
+      setRoleSwitchError('请重新选择目标智能体。');
+      return;
+    }
+    if (
+      data.chat.chatId !== snapshot.chatId ||
+      data.chat.revision !== snapshot.revision ||
+      data.chat.roleId !== snapshot.fromRoleId
+    ) {
+      setRoleSwitchError('聊天在面板打开后已变化；请关闭后重新选择，未发送请求。');
+      return;
+    }
+    if (
+      target.roleId !== targetSnapshot.roleId ||
+      target.revision !== targetSnapshot.revision ||
+      snapshot.runtimeId === ''
+    ) {
+      setRoleSwitchError('目标智能体在面板打开后已变化；请重新选择，未发送请求。');
+      return;
+    }
+    const targetConfig = configs.find(
+      (candidate) => candidate.runtimeConfigId === target.runtimeConfigId
+    );
+    if (
+      targetConfig?.runtimeId !== snapshot.runtimeId ||
+      targetSnapshot.runtimeId !== snapshot.runtimeId
+    ) {
+      setRoleSwitchError('目标智能体不再使用同一运行安装；未发送请求。');
+      return;
+    }
+    const currentRole = roles.find((candidate) => candidate.roleId === data.chat.roleId) ?? role;
     const eligibility = roleSwitchEligibility(
       data.chat,
-      role,
+      currentRole,
       roles,
       configs,
       data.inputs
     );
     if (
       !eligibility.allowed ||
-      !eligibility.candidates.some((candidate) => candidate.roleId === target.roleId)
+      eligibility.currentRuntimeId !== snapshot.runtimeId ||
+      !eligibility.candidates.some(
+        (candidate) =>
+          candidate.roleId === target.roleId &&
+          candidate.revision === targetSnapshot.revision
+      )
     ) {
-      setRoleSwitchError(eligibility.reason ?? '目标智能体已不可选，请重新打开。');
+      setRoleSwitchError(eligibility.reason ?? '目标智能体已不可选，请重新选择。');
       return;
     }
     if (typeof globalThis.crypto?.randomUUID !== 'function') {
@@ -3922,78 +4102,95 @@ export function ChatWorkspace({
     const intent: RoleSwitchIntent = {
       chatId: chat.chatId,
       operationId: globalThis.crypto.randomUUID(),
-      expectedRevision: data.chat.revision,
-      fromRoleId: data.chat.roleId,
+      expectedRevision: snapshot.revision,
+      fromRoleId: snapshot.fromRoleId,
       toRoleId: target.roleId,
-      runtimeId: eligibility.currentRuntimeId!,
+      runtimeId: snapshot.runtimeId,
       phase: 'submitting'
     };
     if (!setRoleSwitchIntent(intent)) {
       setRoleSwitchError('无法保存切换待定状态，未发送请求。');
       return;
     }
+    // Once persisted, the operation must leave the modal so drafts, local
+    // commands, Stop and navigation remain usable while the result is pending.
+    setRolePickerOpen(false);
+    setRoleSwitchInitialTargetId(undefined);
     roleSwitchBusyRef.current = true;
     setRoleSwitchBusy(true);
     setRoleSwitchError(null);
     setRoleSwitchNotice(null);
+    let receipt: ChatRoleSwitchReceipt;
     try {
-      const receipt = await chatApi.switchChatRole(chat.chatId, {
+      receipt = await chatApi.switchChatRole(chat.chatId, {
         operationId: intent.operationId,
         expectedRevision: intent.expectedRevision,
         roleId: intent.toRoleId
       });
-      if (!mountedRef.current || activeChatIdRef.current !== chat.chatId) return;
-      if (!validRoleSwitchReceipt(receipt, intent)) {
-        updateRoleSwitchIntent(chat.chatId, intent.operationId, 'unknown');
-        setRoleSwitchNotice(
-          '切换回执与本地操作不一致，结果未确认；原操作已保留，只能只读核对或显式重放。'
-        );
-        setRolePickerOpen(false);
-        return;
-      }
-      updateRoleSwitchIntent(
-        chat.chatId,
-        intent.operationId,
-        'awaiting_readback',
-        receipt.revision
-      );
-      const outcome = await readRoleSwitchAuthority(intent, receipt);
-      if (outcome === 'pending') {
-        setRoleSwitchNotice(
-          '切换回执已收到，但权威聊天回读尚未确认；输入暂不可发送，请核对原切换。'
-        );
-        setRolePickerOpen(false);
-      }
     } catch (error) {
       if (!mountedRef.current || activeChatIdRef.current !== chat.chatId) return;
       if (isDefiniteRoleSwitchRefusal(error)) {
         if (clearRoleSwitchIntent(chat.chatId, intent.operationId)) {
           setRoleSwitchError(roleSwitchErrorMessage(error));
+          setRoleSwitchRetryTargetId(target.roleId);
         } else {
           setRoleSwitchError(
             `${roleSwitchErrorMessage(error)} 本地待定状态未能清除；请刷新后核对。`
           );
-          setRolePickerOpen(false);
         }
-      } else {
-        updateRoleSwitchIntent(chat.chatId, intent.operationId, 'unknown');
-        setRoleSwitchNotice(
-          '切换结果未确认；原操作已保留，不会自动重试。可只读核对或显式重放。'
-        );
-        setRolePickerOpen(false);
-        try {
-          await readRoleSwitchAuthority({ ...intent, phase: 'unknown' });
-        } catch {
+        return;
+      }
+      updateRoleSwitchIntent(chat.chatId, intent.operationId, 'unknown');
+      setRoleSwitchNotice(
+        '切换结果未确认；原操作已保留，不会自动重试。可只读核对或显式重放。'
+      );
+      try {
+        const outcome = await readRoleSwitchAuthority({
+          ...intent,
+          phase: 'unknown'
+        });
+        if (outcome === 'pending') {
           setRoleSwitchNotice(
-            '切换结果未确认，只读核对也暂时失败；原操作已保留，输入暂不可发送。'
+            '切换结果未确认，权威回读也尚未结算；原操作保留，输入暂不可发送。'
           );
         }
+      } catch {
+        setRoleSwitchNotice(
+          '切换结果未确认，只读核对也暂时失败；原操作保留，输入暂不可发送。'
+        );
       }
+      return;
     } finally {
       if (mountedRef.current && activeChatIdRef.current === chat.chatId) {
         roleSwitchBusyRef.current = false;
         setRoleSwitchBusy(false);
       }
+    }
+    if (!mountedRef.current || activeChatIdRef.current !== chat.chatId) return;
+    if (!validRoleSwitchReceipt(receipt, intent)) {
+      updateRoleSwitchIntent(chat.chatId, intent.operationId, 'unknown');
+      setRoleSwitchNotice(
+        '切换回执与本地操作不一致，结果未确认；原操作已保留，只能只读核对或显式重放。'
+      );
+      return;
+    }
+    updateRoleSwitchIntent(
+      chat.chatId,
+      intent.operationId,
+      'awaiting_readback',
+      receipt.revision
+    );
+    try {
+      const outcome = await readRoleSwitchAuthority(intent, receipt);
+      if (outcome === 'pending') {
+        setRoleSwitchNotice(
+          '切换回执已收到，但权威聊天回读尚未确认；输入暂不可发送，请核对原切换。'
+        );
+      }
+    } catch (error) {
+      setRoleSwitchNotice(
+        `切换回执已收到，但权威回读失败：${errorMessage(error)}。输入暂不可发送，原操作保留。`
+      );
     }
   };
 
@@ -4025,23 +4222,19 @@ export function ChatWorkspace({
   };
 
   const replayRoleSwitch = async (): Promise<void> => {
-    if (roleSwitchIntent === null || roleSwitchIntent.phase !== 'unknown') return;
-    if (roleSwitchBusyRef.current) return;
-    if (
-      data.chat.chatId !== roleSwitchIntent.chatId ||
-      data.chat.revision !== roleSwitchIntent.expectedRevision ||
-      data.chat.roleId !== roleSwitchIntent.fromRoleId
-    ) {
-      setRoleSwitchNotice(
-        '聊天版本或负责角色已变化，不能重放原 revision；请只读核对原切换。'
-      );
-      return;
-    }
+    if (roleSwitchIntent === null || roleSwitchBusyRef.current) return;
+    const replayable =
+      roleSwitchIntent.phase === 'unknown' ||
+      (roleSwitchIntent.phase === 'submitting' && !roleSwitchBusyRef.current);
+    if (!replayable) return;
     if (hasChatWriteInFlight()) {
       setRoleSwitchNotice('当前有提交或控制操作在进行；不能重放原切换。');
       return;
     }
     const intent = roleSwitchIntent;
+    if (intent.phase === 'submitting') {
+      updateRoleSwitchIntent(chat.chatId, intent.operationId, 'unknown');
+    }
     roleSwitchBusyRef.current = true;
     setRoleSwitchBusy(true);
     setRoleSwitchError(null);
@@ -4064,9 +4257,15 @@ export function ChatWorkspace({
         'awaiting_readback',
         receipt.revision
       );
-      const outcome = await readRoleSwitchAuthority(intent, receipt);
-      if (outcome === 'pending') {
-        setRoleSwitchNotice('重放回执已收到，但权威回读尚未确认；输入暂不可发送。');
+      try {
+        const outcome = await readRoleSwitchAuthority(intent, receipt);
+        if (outcome === 'pending') {
+          setRoleSwitchNotice('重放回执已收到，但权威回读尚未确认；输入暂不可发送。');
+        }
+      } catch (error) {
+        setRoleSwitchNotice(
+          `重放回执已收到，但权威回读失败：${errorMessage(error)}。原操作保留。`
+        );
       }
     } catch (error) {
       if (mountedRef.current) {
@@ -4192,10 +4391,7 @@ export function ChatWorkspace({
                         : undefined
                 }
                 onClick={() => {
-                  setMenuOpen(false);
-                  setRoleSwitchError(null);
-                  setRoleSwitchNotice(null);
-                  setRolePickerOpen(true);
+                  void openRolePicker();
                 }}
               >
                 <Users size={15} aria-hidden="true" />
@@ -4295,11 +4491,13 @@ export function ChatWorkspace({
           <div className="notice notice-warn role-switch-notice" role="status">
             <Users size={15} aria-hidden="true" />
             <span>
-              {roleSwitchIntent.phase === 'submitting'
-                ? '正在更换智能体…'
-                : roleSwitchIntent.phase === 'awaiting_readback'
-                  ? '更换回执已收到，等待聊天权威回读。'
-                  : '更换结果未确认；原操作已保留。'}
+              {roleSwitchIntent.phase === 'submitting' && !roleSwitchBusy
+                ? '更换结果未确认；原操作已保留。'
+                : roleSwitchIntent.phase === 'submitting'
+                  ? '正在更换智能体…'
+                  : roleSwitchIntent.phase === 'awaiting_readback'
+                    ? '更换回执已收到，等待聊天权威回读。'
+                    : '更换结果未确认；原操作已保留。'}
             </span>
             <button
               type="button"
@@ -4309,7 +4507,8 @@ export function ChatWorkspace({
             >
               {roleSwitchBusy ? '核对中…' : '核对原切换'}
             </button>
-            {roleSwitchIntent.phase === 'unknown' ? (
+            {roleSwitchIntent.phase === 'unknown' ||
+            (roleSwitchIntent.phase === 'submitting' && !roleSwitchBusy) ? (
               <button
                 type="button"
                 className="quiet-button"
@@ -4329,6 +4528,16 @@ export function ChatWorkspace({
         {roleSwitchError && !rolePickerOpen ? (
           <p className="chat-action-note chat-action-note--error" role="alert">
             {roleSwitchError}
+            {roleSwitchRetryTargetId !== undefined ? (
+              <button
+                type="button"
+                className="quiet-button"
+                onClick={() => void openRolePicker(roleSwitchRetryTargetId)}
+                disabled={roleSwitchBusy}
+              >
+                重新选择
+              </button>
+            ) : null}
           </p>
         ) : null}
         {priorityIntent ? (
@@ -4515,9 +4724,9 @@ export function ChatWorkspace({
         error={sendError}
         blockedReason={
           roleSwitchIntent
-            ? roleSwitchIntent.phase === 'submitting'
-              ? '正在更换智能体，暂不能发送；草稿仍可编辑'
-              : '更换智能体待核对，暂不能发送或保存模型/思考设置；草稿仍可编辑'
+            ? roleSwitchIntent.phase === 'submitting' && roleSwitchBusy
+              ? '正在更换智能体，普通消息暂不能发送；草稿和本机命令仍可用'
+              : '更换智能体待核对，普通消息和模型/思考设置暂不可用；草稿和本机命令仍可用'
             : pendingSubmission
               ? pendingSubmission.phase === 'submitting'
                 ? '原提交仍在处理中，请等待结果'
@@ -4525,6 +4734,7 @@ export function ChatWorkspace({
               : null
         }
         roleName={role?.name ?? '这个角色'}
+        allowLocalCommandsWhileBlocked={roleSwitchIntent !== null && pendingSubmission === null}
       />
 
       {rolePickerOpen ? (
@@ -4536,11 +4746,9 @@ export function ChatWorkspace({
           inputs={data.inputs}
           busy={roleSwitchBusy}
           error={roleSwitchError}
-          onClose={() => {
-            if (roleSwitchBusyRef.current) return;
-            setRolePickerOpen(false);
-            setRoleSwitchError(null);
-          }}
+          initialSelectedRoleId={roleSwitchInitialTargetId}
+          onSelectionChange={selectRoleSwitchTarget}
+          onClose={closeRolePicker}
           onConfirm={confirmRoleSwitch}
           returnFocusRef={menuTriggerRef}
         />

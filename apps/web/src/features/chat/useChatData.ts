@@ -15,6 +15,8 @@ interface ChatData {
   readonly streamState: StreamState;
   refresh: () => Promise<void>;
   retry: () => void;
+  /** Apply an externally read authoritative Chat with the same revision-first guard. */
+  applyAuthoritativeChat: (next: ChatSummary) => { readonly applied: boolean; readonly chat: ChatSummary };
 }
 
 function delay(ms: number): Promise<void> {
@@ -27,6 +29,7 @@ export function useChatData(
   onChatChanged: (chat: ChatSummary) => void
 ): ChatData {
   const [chat, setChat] = useState<ChatSummary>(initialChat);
+  const chatRef = useRef(initialChat);
   const [inputs, setInputs] = useState<readonly ChatInput[]>([]);
   const [records, setRecords] = useState<readonly ChatRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -62,6 +65,7 @@ export function useChatData(
         lastAppliedChatReadRef.current,
         readToken
       );
+      chatRef.current = next;
       setChat(next);
       onChatChanged(next);
     },
@@ -72,6 +76,15 @@ export function useChatData(
     chatReadSeqRef.current += 1;
     return chatReadSeqRef.current;
   }, []);
+
+  const applyAuthoritativeChat = useCallback(
+    (next: ChatSummary) => {
+      const before = chatRef.current;
+      applyChat(next, beginChatRead());
+      return { applied: chatRef.current !== before, chat: chatRef.current };
+    },
+    [applyChat, beginChatRead]
+  );
 
   const refreshInputs = useCallback(async (epoch: number) => {
     if (!liveRef.current) return;
@@ -109,20 +122,24 @@ export function useChatData(
           refreshTimerRef.current = null;
           if (!liveRef.current || pageEpochRef.current !== epoch) return;
           void refreshChat(epoch).catch(() => undefined);
-          void refreshInputs(epoch).catch(() => undefined);
+          if (record.kind !== 'chat.role_switched') {
+            void refreshInputs(epoch).catch(() => undefined);
+          }
         }, 100);
       }
     },
     [refreshChat, refreshInputs]
   );
 
-  const scheduleDirectoryReadback = useCallback(
+  const scheduleAuthorityReadback = useCallback(
     (records: readonly ChatRecord[], afterSequence: number, epoch: number) => {
       if (!liveRef.current) return;
       for (const record of records) {
         if (
           record.sequence > afterSequence &&
-          (record.kind === 'directory.changed' || record.kind === 'directory.reconciled')
+          (record.kind === 'directory.changed' ||
+            record.kind === 'directory.reconciled' ||
+            record.kind === 'chat.role_switched')
         ) {
           scheduleRefresh(record, epoch);
           return;
@@ -149,13 +166,13 @@ export function useChatData(
       setInputs((current) => mergeInputs(current, nextInputs));
       setRecords((current) => mergeRecords(current, nextRecords));
       cursorRef.current = Math.max(cursorRef.current, nextRecords.at(-1)?.sequence ?? 0);
-      scheduleDirectoryReadback(nextRecords, previousCursor, epoch);
+      scheduleAuthorityReadback(nextRecords, previousCursor, epoch);
       setError(null);
     } catch (loadError) {
       if (!liveRef.current || pageEpochRef.current !== epoch) return;
       setError(loadError instanceof Error ? loadError.message : String(loadError));
     }
-  }, [chatId, applyChat, beginChatRead, scheduleDirectoryReadback]);
+  }, [chatId, applyChat, beginChatRead, scheduleAuthorityReadback]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -172,6 +189,7 @@ export function useChatData(
 
   useEffect(() => {
     lastAppliedChatReadRef.current = chatReadSeqRef.current;
+    chatRef.current = initialChat;
     setChat(initialChat);
     chatRevisionRef.current = initialChat.revision;
     chatUpdatedAtRef.current = initialChat.updatedAt;
@@ -194,6 +212,7 @@ export function useChatData(
     }
     chatRevisionRef.current = initialChat.revision;
     chatUpdatedAtRef.current = initialChat.updatedAt;
+    chatRef.current = initialChat;
     setChat(initialChat);
   }, [chatId, initialChat]);
 
@@ -274,7 +293,7 @@ export function useChatData(
         setRecords((current) => mergeRecords(current, nextRecords));
         const previousCursor = cursorRef.current;
         cursorRef.current = Math.max(cursorRef.current, nextRecords.at(-1)?.sequence ?? 0);
-        scheduleDirectoryReadback(nextRecords, previousCursor, epoch);
+        scheduleAuthorityReadback(nextRecords, previousCursor, epoch);
         setLoading(false);
         setError(null);
         setStreamState('live');
@@ -334,7 +353,7 @@ export function useChatData(
         refreshTimerRef.current = null;
       }
     };
-  }, [chatId, applyChat, beginChatRead, scheduleRefresh, scheduleDirectoryReadback, generation]);
+  }, [chatId, applyChat, beginChatRead, scheduleRefresh, scheduleAuthorityReadback, generation]);
 
   const retry = useCallback(() => {
     setError(null);
@@ -343,5 +362,5 @@ export function useChatData(
     setGeneration((current) => current + 1);
   }, []);
 
-  return { chat, inputs, records, loading, error, streamState, refresh, retry };
+  return { chat, inputs, records, loading, error, streamState, refresh, retry, applyAuthoritativeChat };
 }
