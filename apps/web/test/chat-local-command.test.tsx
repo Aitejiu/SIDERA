@@ -1378,4 +1378,48 @@ describe('chat local command Web flow', () => {
     });
   });
 
+
+  it('does not steal focus back when the user left the check action for blank body', async () => {
+    const running: ChatSummary = {
+      ...chatValue,
+      currentInputId: '66666666-6666-4666-8666-666666666666',
+      currentExecutionId: '77777777-7777-4777-8777-777777777777',
+      currentExecutionState: 'running'
+    };
+    data.chat = running;
+    updateChatDraft(chatValue.chatId, '/help');
+    const editId = loadChatDraft(chatValue.chatId).editId!;
+    seedIntent(chatValue.chatId, 'unknown', COMMAND_ID, '/help', editId);
+    let resolveCheck: ((value: ChatRecord[]) => void) | undefined;
+    api.listAllRecords.mockImplementationOnce(
+      () =>
+        new Promise<ChatRecord[]>((resolve) => {
+          resolveCheck = resolve;
+        })
+    );
+    const user = userEvent.setup();
+    const view = renderWorkspace(running);
+    const check = screen.getByRole('button', { name: '核对原命令' });
+    check.focus();
+    await user.click(check);
+    const stop = screen.getByRole('button', { name: '停止当前轮' });
+    stop.focus();
+    expect(document.activeElement).toBe(stop);
+    const meta = document.querySelector('.chat-header__meta');
+    expect(meta).not.toBeNull();
+    fireEvent.pointerDown(meta!);
+    (document.activeElement as HTMLElement | null)?.blur();
+    expect(document.activeElement).toBe(document.body);
+    data.records = [localRecord(chatValue.chatId, COMMAND_ID)];
+    view.rerender(workspaceElement(running));
+    await waitFor(() => expect(screen.getByLabelText('本机命令 /help')).toBeVisible());
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => {
+      resolveCheck?.([]);
+      await Promise.resolve();
+    });
+    expect(api.runLocalCommand).not.toHaveBeenCalled();
+    expect(api.submitInput).not.toHaveBeenCalled();
+  });
+
 });

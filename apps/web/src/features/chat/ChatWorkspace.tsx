@@ -1366,11 +1366,38 @@ export function ChatWorkspace({
   const localCommandFocusRef = useRef<{
     readonly commandId: string;
     readonly element: HTMLElement;
+    superseded: boolean;
+    settled: boolean;
   } | null>(null);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    // Workspace-scoped passive observation: invalidate the one pending action
+    // when the user moves pointer/focus away within this chat. It never
+    // prevents, redirects or globally intercepts events.
+    const root = workspaceRef.current;
+    if (root === null) return;
+    const observe = (event: Event) => {
+      const action = localCommandFocusRef.current;
+      if (action === null || action.settled || action.superseded) return;
+      const target = event.target;
+      if (
+        target instanceof Node &&
+        (target === action.element || action.element.contains(target))
+      ) {
+        return;
+      }
+      action.superseded = true;
+    };
+    root.addEventListener('pointerdown', observe, true);
+    root.addEventListener('focusin', observe, true);
+    return () => {
+      root.removeEventListener('pointerdown', observe, true);
+      root.removeEventListener('focusin', observe, true);
     };
   }, []);
   const focusComposerIfOwned = (owner: HTMLElement | null): void => {
@@ -1397,6 +1424,20 @@ export function ChatWorkspace({
     document.activeElement instanceof HTMLElement
       ? document.activeElement
       : null;
+  const focusComposerForAction = (
+    commandId: string,
+    fallback: HTMLElement | null
+  ): void => {
+    const action = localCommandFocusRef.current;
+    if (action !== null && action.commandId === commandId) {
+      if (action.settled) return;
+      action.settled = true;
+      if (action.superseded) return;
+      focusComposerIfOwned(action.element);
+      return;
+    }
+    focusComposerIfOwned(fallback);
+  };
   const previousPendingRef = useRef<PendingSubmission | null>(pendingSubmission);
   const [checkingPending, setCheckingPending] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -2497,14 +2538,6 @@ export function ChatWorkspace({
     record: ChatRecord,
     focusOwner: HTMLElement | null = null
   ): boolean => {
-    const actionFocus = localCommandFocusRef.current;
-    const ownedFocus =
-      actionFocus?.commandId === intent.commandId
-        ? actionFocus.element
-        : focusOwner;
-    if (actionFocus?.commandId === intent.commandId) {
-      localCommandFocusRef.current = null;
-    }
     const activeIntent = getLocalCommandIntent(intent.chatId);
     if (
       activeIntent === null ||
@@ -2512,7 +2545,7 @@ export function ChatWorkspace({
     ) {
       if (activeChatIdRef.current === intent.chatId) {
         setLocalCommandRecords((current) => mergeRecords(current, [record]));
-        focusComposerIfOwned(ownedFocus);
+        focusComposerForAction(intent.commandId, focusOwner);
       }
       return false;
     }
@@ -2571,7 +2604,7 @@ export function ChatWorkspace({
       setLocalCommandCheck(null);
       setLocalCommandNotice('本机命令已确认并记录。');
       setSendError(null);
-      focusComposerIfOwned(ownedFocus);
+      focusComposerForAction(intent.commandId, focusOwner);
       void data.refresh().catch(() => undefined);
     }
     return true;
@@ -2684,7 +2717,7 @@ export function ChatWorkspace({
       if (activeChatIdRef.current === intent.chatId) {
         localCommandBusyRef.current = false;
         setLocalCommandBusy(false);
-        focusComposerIfOwned(options.focusOwner ?? null);
+        focusComposerForAction(intent.commandId, options.focusOwner ?? null);
       }
     }
   };
@@ -2755,7 +2788,12 @@ export function ChatWorkspace({
       return;
     }
     localCommandFocusRef.current = focusOwner
-      ? { commandId: intent.commandId, element: focusOwner }
+      ? {
+          commandId: intent.commandId,
+          element: focusOwner,
+          superseded: false,
+          settled: false
+        }
       : null;
     setLocalCommandCheck(null);
     await deliverLocalCommand(intent, { resubmit: false, focusOwner });
@@ -2773,7 +2811,12 @@ export function ChatWorkspace({
       return;
     }
     localCommandFocusRef.current = focusOwner
-      ? { commandId: intent.commandId, element: focusOwner }
+      ? {
+          commandId: intent.commandId,
+          element: focusOwner,
+          superseded: false,
+          settled: false
+        }
       : null;
     setCheckingLocalCommand(true);
     setSendError(null);
@@ -2848,7 +2891,12 @@ export function ChatWorkspace({
       return;
     }
     localCommandFocusRef.current = focusOwner
-      ? { commandId: intent.commandId, element: focusOwner }
+      ? {
+          commandId: intent.commandId,
+          element: focusOwner,
+          superseded: false,
+          settled: false
+        }
       : null;
     setCheckingLocalCommand(true);
     setSendError(null);
