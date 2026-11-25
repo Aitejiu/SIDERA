@@ -98,6 +98,7 @@ class FakeCatalog {
   readonly getRoleCalls: string[] = [];
   readonly resolveCalls: Array<{ roleId: string; revision: number }> = [];
   resolveHold?: ReturnType<typeof hold>;
+  resolveRunnable: boolean | undefined;
   rejectResolve = false;
 
   role(roleId: string): RoleState {
@@ -148,7 +149,7 @@ class FakeCatalog {
       },
       configHash: `fake-${request.roleRef.roleId}`,
       fieldSources: {},
-      runnable: role.runnable,
+      runnable: this.resolveRunnable ?? role.runnable,
       missing: role.missing ?? (role.runnable ? [] : ['model'])
     };
   }
@@ -1759,6 +1760,65 @@ describe('S2-B1 role switch', () => {
     expect(revision.revision).toBe(3);
     expect(count(f.db, "SELECT COUNT(*) AS value FROM chat_records WHERE chat_id = ? AND kind = 'input.rejected' AND data_json LIKE '%role_runtime_changed%'", f.chatId)).toBe(1);
     expect(count(f.db, "SELECT COUNT(*) AS value FROM chat_records WHERE chat_id = ? AND kind = 'input.rejected' AND data_json LIKE '%chat_not_runnable%'", f.chatId)).toBe(0);
+    expect(f.runtime.starts).toHaveLength(0);
+  });
+
+  it('returns chat_archived for a durable same-id winner after the chat is archived', async () => {
+    const f = await fixture();
+    const heldCatalog = new FakeCatalog();
+    for (const [roleId, role] of f.catalog.roles) heldCatalog.roles.set(roleId, role);
+    heldCatalog.resolveHold = hold();
+    heldCatalog.resolveRunnable = false;
+    const first = makeService(f.db, heldCatalog, f.runtime, f.workspace, f.root);
+    const second = makeService(f.db, f.catalog, f.runtime, f.workspace, f.root);
+    const chat = await first.create({ roleId: ROLE_A, directory: f.directory, title: 'archive closure' });
+    const attachmentId = await stagePng(first, chat.chatId, '80808080-8080-4080-8080-808080808080');
+    const body = {
+      inputId: '81818181-8181-4181-8181-818181818181',
+      kind: 'message' as const,
+      text: 'same archive request',
+      attachmentIds: [attachmentId]
+    };
+    const late = first.submit(chat.chatId, body).then(
+      (value) => ({ ok: true as const, value }),
+      (error) => ({ ok: false as const, error })
+    );
+    await heldCatalog.resolveHold.entered;
+    const beforeSwitch = await second.read(chat.chatId);
+    await second.switchRole(chat.chatId, {
+      operationId: '82828282-8282-4282-8282-828282828282',
+      expectedRevision: beforeSwitch.revision,
+      roleId: ROLE_B
+    });
+    await second.stop(chat.chatId, { operationId: '83838383-8383-4383-8383-838383838383' });
+    const winner = await second.submit(chat.chatId, body);
+    expect(winner.status).toBe('accepted');
+    const archived = await second.archive(chat.chatId, {
+      expectedRevision: (await second.read(chat.chatId)).revision
+    });
+    expect(archived.status).toBe('archived');
+    const counts = () => ({
+      inputs: count(f.db, 'SELECT COUNT(*) AS value FROM chat_inputs WHERE chat_id = ?', chat.chatId),
+      records: count(f.db, 'SELECT COUNT(*) AS value FROM chat_records WHERE chat_id = ?', chat.chatId)
+    });
+    const before = counts();
+    heldCatalog.resolveHold.release();
+    const lateResult = await late;
+    const lateCode = lateResult.ok
+      ? lateResult.value.status
+      : lateResult.error instanceof ChatModuleError
+        ? lateResult.error.code
+        : 'unexpected';
+    expect(lateCode).toBe('chat_archived');
+    const replay = await second.submit(chat.chatId, body).then(
+      (value) => ({ ok: true as const, value }),
+      (error) => ({ ok: false as const, error })
+    );
+    expect(replay.ok).toBe(false);
+    if (replay.ok) throw new Error('expected archived replay refusal');
+    expect((replay.error as ChatModuleError).code).toBe('chat_archived');
+    expect(counts()).toEqual(before);
+    expect(before.inputs).toBe(1);
     expect(f.runtime.starts).toHaveLength(0);
   });
 

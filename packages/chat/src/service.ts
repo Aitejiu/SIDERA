@@ -902,8 +902,10 @@ export class ChatServiceImpl implements ChatService {
         if (this.#closed) {
           throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
         }
-        // Archiving remains a hard refusal; a durable winner does not bypass it.
-        if (error instanceof ChatModuleError && error.code === 'chat_archived') throw error;
+        // Reuse the existing active guard before the durable winner lookup. It
+        // confirms open and the current archive state, so an archived chat
+        // always returns chat_archived and cannot fall through to duplicate.
+        this.#assertActive(chatId);
         // File/image preparation can yield while another facade commits the same
         // caller-stable input. The durable winner (same chat/hash) determines the
         // result; otherwise keep the original bounded failure and write nothing.
