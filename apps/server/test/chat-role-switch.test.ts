@@ -999,6 +999,46 @@ describe('S2-B1 role switch', () => {
     }
   });
 
+  it('returns the durable winner when a late PNG submit loses the image race', async () => {
+    const f = await fixture({ imageHold: true });
+    const other = makeService(f.db, f.catalog, f.runtime, f.workspace, f.root);
+    const attachmentId = await stagePng(f.service, f.chatId, '60606060-6060-4060-8060-606060606060');
+    const inputId = '61616161-6161-4161-8161-616161616161';
+    const late = f.service
+      .submit(f.chatId, {
+        inputId,
+        kind: 'message',
+        text: 'late png winner',
+        attachmentIds: [attachmentId]
+      })
+      .then(
+        (value) => ({ ok: true as const, value }),
+        (error) => ({ ok: false as const, error })
+      );
+    await f.imageHold!.entered;
+    const before = await other.read(f.chatId);
+    await other.switchRole(f.chatId, {
+      operationId: '62626262-6262-4262-8262-626262626262',
+      expectedRevision: before.revision,
+      roleId: ROLE_B
+    });
+    const winner = await other.submit(f.chatId, {
+      inputId,
+      kind: 'message',
+      text: 'late png winner',
+      attachmentIds: [attachmentId]
+    });
+    expect(winner.status).toBe('accepted');
+    f.imageHold!.release('supported');
+    const lateResult = await late;
+    expect(lateResult.ok).toBe(true);
+    if (!lateResult.ok) throw lateResult.error;
+    expect(lateResult.value.status).toBe('duplicate');
+    expect(
+      count(f.db, 'SELECT COUNT(*) AS value FROM chat_inputs WHERE chat_id = ? AND input_id = ?', f.chatId, inputId)
+    ).toBe(1);
+  });
+
   it('refuses a switch when the module closes during the Catalog await', async () => {
     const f = await fixture();
     f.catalog.resolveHold = hold();
@@ -1016,6 +1056,24 @@ describe('S2-B1 role switch', () => {
     expect(switchCount(f.db, f.chatId)).toBe(0);
     expect(switchRecords(f.db, f.chatId)).toBe(0);
     expect(f.catalog.getRoleCalls.length).toBeGreaterThan(0);
+  });
+
+  it('checks close before touching a released database during the Catalog await', async () => {
+    const f = await fixture();
+    f.catalog.resolveHold = hold();
+    const before = await f.service.read(f.chatId);
+    const pending = f.service.switchRole(f.chatId, {
+      operationId: '67676767-6767-4767-8767-676767676767',
+      expectedRevision: before.revision,
+      roleId: ROLE_B
+    });
+    const pendingError = errorOf(pending);
+    await f.catalog.resolveHold.entered;
+    await f.service.close();
+    f.db.close();
+    f.catalog.resolveHold.release();
+    const closed = await pendingError;
+    expect(closed.code).toBe('chat_closed');
   });
 
   it('rolls back the chat, control and record on a transaction failure and replays the same id', async () => {
@@ -1408,6 +1466,84 @@ describe('S2-B1 role switch', () => {
     );
     expect(sourceMissing.code).toBe('runtime_incompatible');
     expect(switchCount(f.db, f.chatId)).toBe(0);
+  });
+
+  it('rejects the first dispatch when the latest switch receipt is bound to another control row', async () => {
+    const f = await fixture();
+    const before = await f.service.read(f.chatId);
+    await f.service.switchRole(f.chatId, {
+      operationId: '63636363-6363-4363-8363-636363636363',
+      expectedRevision: before.revision,
+      roleId: ROLE_B
+    });
+    const row = f.db.db
+      .prepare("SELECT receipt_json FROM chat_controls WHERE operation_id = ?")
+      .get('63636363-6363-4363-8363-636363636363') as { receipt_json: string };
+    const receipt = JSON.parse(row.receipt_json) as Record<string, unknown>;
+    f.db.db
+      .prepare('UPDATE chat_controls SET receipt_json = ? WHERE operation_id = ?')
+      .run(
+        JSON.stringify({
+          ...receipt,
+          operationId: '64646464-6464-4464-8464-646464646464',
+          chatId: '65656565-6565-4565-8565-656565656565',
+          runtimeId: OTHER_RUNTIME_ID
+        }),
+        '63636363-6363-4363-8363-636363636363'
+      );
+    const role = f.catalog.roles.get(ROLE_B)!;
+    f.catalog.roles.set(ROLE_B, { ...role, runtimeId: OTHER_RUNTIME_ID });
+    await f.service.submit(f.chatId, {
+      inputId: '66666666-6666-4666-8666-666666666666',
+      kind: 'message',
+      text: 'binding mismatch gate'
+    });
+    await waitFor(async () => (await f.service.readInput(f.chatId, '66666666-6666-4666-8666-666666666666')).status === 'rejected');
+    const input = await f.service.readInput(f.chatId, '66666666-6666-4666-8666-666666666666');
+    expect(input.reasonCode).toBe('role_runtime_changed');
+    expect(f.runtime.starts).toHaveLength(0);
+  });
+
+  it('classifies a different installation before a model failure on switch and first dispatch', async () => {
+    const f = await fixture();
+    const before = await f.service.read(f.chatId);
+    const original = f.catalog.roles.get(ROLE_B)!;
+    f.catalog.roles.set(ROLE_B, {
+      ...original,
+      runtimeId: OTHER_RUNTIME_ID,
+      runnable: false,
+      missing: ['model']
+    });
+    const switchMismatch = await errorOf(
+      f.service.switchRole(f.chatId, {
+        operationId: '68686868-6868-4868-8868-686868686868',
+        expectedRevision: before.revision,
+        roleId: ROLE_B
+      })
+    );
+    expect(switchMismatch.code).toBe('runtime_incompatible');
+    f.catalog.roles.set(ROLE_B, original);
+    const chat = await f.service.read(f.chatId);
+    await f.service.switchRole(f.chatId, {
+      operationId: '69696969-6969-4969-8969-696969696969',
+      expectedRevision: chat.revision,
+      roleId: ROLE_B
+    });
+    f.catalog.roles.set(ROLE_B, {
+      ...original,
+      runtimeId: OTHER_RUNTIME_ID,
+      runnable: false,
+      missing: ['model']
+    });
+    await f.service.submit(f.chatId, {
+      inputId: '6a6a6a6a-6a6a-4a6a-8a6a-6a6a6a6a6a6a',
+      kind: 'message',
+      text: 'runtime and model drift'
+    });
+    await waitFor(async () => (await f.service.readInput(f.chatId, '6a6a6a6a-6a6a-4a6a-8a6a-6a6a6a6a6a6a')).status === 'rejected');
+    const input = await f.service.readInput(f.chatId, '6a6a6a6a-6a6a-4a6a-8a6a-6a6a6a6a6a6a');
+    expect(input.reasonCode).toBe('role_runtime_changed');
+    expect(f.runtime.starts).toHaveLength(0);
   });
 
   it('keeps pre-0008 rows without attribution and preserves old receipts after upgrade', async () => {

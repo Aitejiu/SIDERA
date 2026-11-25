@@ -755,18 +755,25 @@ export class ChatStore {
   latestRoleSwitch(chatId: string): { readonly roleId: string; readonly runtimeId: string } | undefined {
     const row = this.#db
       .prepare(
-        `SELECT receipt_json FROM chat_controls
+        `SELECT operation_id, chat_id, receipt_json FROM chat_controls
          WHERE chat_id = ? AND kind = 'role_switch'
          ORDER BY rowid DESC LIMIT 1`
       )
       .get(chatId);
     if (row === undefined) return undefined;
-    const receipt = parseRoleSwitchReceipt(optionalString(record(row).receipt_json));
-    // A stored switch that cannot be read is not proof of the current
-    // installation; reject the first dispatch rather than crossing Runtime.
-    return receipt === undefined
-      ? { roleId: '', runtimeId: '' }
-      : { roleId: receipt.toRoleId, runtimeId: receipt.runtimeId };
+    const control = record(row);
+    const receipt = parseRoleSwitchReceipt(optionalString(control.receipt_json));
+    // A stored switch that cannot be bound to its control row is not proof of
+    // the current installation; reject the first dispatch rather than
+    // crossing Runtime.
+    if (
+      receipt === undefined ||
+      receipt.operationId !== string(control.operation_id) ||
+      receipt.chatId !== string(control.chat_id)
+    ) {
+      return { roleId: '', runtimeId: '' };
+    }
+    return { roleId: receipt.toRoleId, runtimeId: receipt.runtimeId };
   }
 
   insertInput(

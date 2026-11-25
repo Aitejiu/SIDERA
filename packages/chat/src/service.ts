@@ -471,6 +471,9 @@ export class ChatServiceImpl implements ChatService {
       });
       this.#assertOpen();
     } catch (error) {
+      if (this.#closed) {
+        throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
+      }
       const committed = this.#committedRoleSwitch(
         chatId,
         request.operationId,
@@ -479,9 +482,6 @@ export class ChatServiceImpl implements ChatService {
         request.expectedRevision
       );
       if (committed !== undefined) return committed;
-      if (this.#closed) {
-        throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
-      }
       throw new ChatModuleError(
         'runtime_incompatible',
         'The current role installation cannot be confirmed.',
@@ -501,6 +501,9 @@ export class ChatServiceImpl implements ChatService {
       targetRole = await this.#catalog.getRole({ roleId: request.roleId });
       this.#assertOpen();
     } catch (error) {
+      if (this.#closed) {
+        throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
+      }
       const committed = this.#committedRoleSwitch(
         chatId,
         request.operationId,
@@ -509,9 +512,6 @@ export class ChatServiceImpl implements ChatService {
         request.expectedRevision
       );
       if (committed !== undefined) return committed;
-      if (this.#closed) {
-        throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
-      }
       if (errorReason(error, '') === 'role_not_found') {
         throw new ChatModuleError('role_not_found', 'The target role was not found.', 'role_not_found');
       }
@@ -532,6 +532,9 @@ export class ChatServiceImpl implements ChatService {
       });
       this.#assertOpen();
     } catch (error) {
+      if (this.#closed) {
+        throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
+      }
       const committed = this.#committedRoleSwitch(
         chatId,
         request.operationId,
@@ -540,9 +543,6 @@ export class ChatServiceImpl implements ChatService {
         request.expectedRevision
       );
       if (committed !== undefined) return committed;
-      if (this.#closed) {
-        throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
-      }
       throw new ChatModuleError(
         'role_not_runnable',
         'The target role cannot be resolved.',
@@ -589,18 +589,18 @@ export class ChatServiceImpl implements ChatService {
         'runtime_incompatible'
       );
     }
-    if (!target.runnable || target.settings.model === undefined) {
-      throw new ChatModuleError(
-        'role_not_runnable',
-        'The target role is not runnable.',
-        'role_not_runnable'
-      );
-    }
     if (source.runtimeId !== target.runtimeId) {
       throw new ChatModuleError(
         'runtime_incompatible',
         'The target role uses another Runtime installation.',
         'runtime_incompatible'
+      );
+    }
+    if (!target.runnable || target.settings.model === undefined) {
+      throw new ChatModuleError(
+        'role_not_runnable',
+        'The target role is not runnable.',
+        'role_not_runnable'
       );
     }
 
@@ -902,19 +902,9 @@ export class ChatServiceImpl implements ChatService {
       // synchronously before insert so neither a stale image result nor an
       // archived chat can gain a newly accepted input.
       const latest = this.#assertActive(chatId);
-      if (
-        admittedSettings !== undefined &&
-        JSON.stringify(latest.settings) !== JSON.stringify(admittedSettings)
-      ) {
-        throw new ChatModuleError(
-          'invalid_request',
-          'The chat selection changed while image capability was checked.',
-          'attachment_image_unsupported'
-        );
-      }
       // A concurrent submit may have persisted this caller-stable id while the
-      // reads were in flight. Recheck synchronously before insert so the loser
-      // still returns the normal duplicate/conflict.
+      // reads were in flight. The durable winner wins over any stale image or
+      // role decision, so a late facade still returns duplicate/conflict.
       const raced = this.#store.getInput(input.inputId);
       if (raced) {
         if (raced.chatId !== chatId || raced.requestHash !== requestHash) {
@@ -926,6 +916,16 @@ export class ChatServiceImpl implements ChatService {
           status: 'duplicate',
           input: toInputView(raced)
         };
+      }
+      if (
+        admittedSettings !== undefined &&
+        JSON.stringify(latest.settings) !== JSON.stringify(admittedSettings)
+      ) {
+        throw new ChatModuleError(
+          'invalid_request',
+          'The chat selection changed while image capability was checked.',
+          'attachment_image_unsupported'
+        );
       }
       if (
         latest.roleId !== admissionRole.roleId ||
@@ -3099,6 +3099,22 @@ export class ChatServiceImpl implements ChatService {
         ...(Object.keys(chat.settings).length === 0 ? {} : { overrides: chat.settings })
       });
       if (this.#closed) return;
+      // The first-turn boundary is crossed only when the target owns a native
+      // Session. A pure busy or an accepted attempt without a Session stays open.
+      const firstTurnOpen = chat.nativeSessionRef === undefined;
+      const switched = firstTurnOpen ? this.#store.latestRoleSwitch(chat.chatId) : undefined;
+      if (
+        switched !== undefined &&
+        (switched.roleId !== chat.roleId || switched.runtimeId !== assignment.runtimeId)
+      ) {
+        this.#store.markPreDispatchFailure(chat.chatId, input.inputId, 'role_runtime_changed');
+        await this.#appendRecord(chat.chatId, 'input.rejected', {
+          inputId: input.inputId,
+          operationId,
+          reasonCode: 'role_runtime_changed'
+        });
+        return;
+      }
       if (
         !assignment.runnable ||
         assignment.runtimeId === undefined ||
@@ -3129,22 +3145,6 @@ export class ChatServiceImpl implements ChatService {
       return;
     }
 
-    // The first-turn boundary is crossed only when the target owns a native
-    // Session. A pure busy or an accepted attempt without a Session stays open.
-    const firstTurnOpen = chat.nativeSessionRef === undefined;
-    const switched = firstTurnOpen ? this.#store.latestRoleSwitch(chat.chatId) : undefined;
-    if (
-      switched !== undefined &&
-      (switched.roleId !== chat.roleId || switched.runtimeId !== assignment.runtimeId)
-    ) {
-      this.#store.markPreDispatchFailure(chat.chatId, input.inputId, 'role_runtime_changed');
-      await this.#appendRecord(chat.chatId, 'input.rejected', {
-        inputId: input.inputId,
-        operationId,
-        reasonCode: 'role_runtime_changed'
-      });
-      return;
-    }
     if (
       !this.#store.markResponsibleRole({
         chatId: chat.chatId,
