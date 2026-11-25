@@ -841,61 +841,75 @@ export class ChatServiceImpl implements ChatService {
     let row: ChatInputRow;
     try {
       let refs: Awaited<ReturnType<typeof resolveProjectRefs>> = [];
-      if (hasRefs) {
-        const authorized = this.#authorizedProjectDirectory(chat);
-        if (!authorized) {
-          throw new ChatModuleError(
-            'invalid_request',
-            'This chat cannot read project files; no authorized project root contains its directory.',
-            'project_not_authorized'
-          );
-        }
-        refs = await resolveProjectRefs(
-          authorized.directory,
-          authorized.rootDirectory,
-          selections,
-          this.#now()
-        );
-        assertPromptBudget(text, refs);
-      }
       let attachments: ChatInputAttachmentRow[] = [];
-      if (hasAttachments) {
-        const root = this.#attachmentRoot();
-        const projectBytes = refs.reduce((total, ref) => total + ref.snapshotBytes, 0);
-        let remaining = Math.max(0, 256 * 1024 - projectBytes);
-        let imageBytes = 0;
-        for (const attachmentId of attachmentIds) {
-          this.#assertActive(chatId);
-          const attachment = this.#store.getAttachment(attachmentId);
-          if (attachment === undefined || attachment.chatId !== chatId) {
-            throw new ChatModuleError(
-              'invalid_request',
-              'An attachment is not available in this chat.',
-              'attachment_unavailable'
-            );
-          }
-          if (isTextAttachment(attachment)) {
-            const row = await readAttachmentText(root, attachment, remaining);
-            remaining -= Buffer.byteLength(row.snapshotText, 'utf8');
-            attachments.push(row);
-          } else if (isImageAttachment(attachment)) {
-            await readAttachmentImage(root, attachment, MAX_INPUT_IMAGE_BYTES - imageBytes);
-            imageBytes += attachment.sizeBytes;
-            attachments.push({ ...attachment, snapshotText: '' });
-          } else {
-            throw new ChatModuleError(
-              'invalid_request',
-              `Attachment '${attachment.filename}' is not supported for delivery.`,
-              'attachment_unsupported'
-            );
-          }
-        }
-        assertInputBudgets(text, refs, attachments);
-      }
       let admittedSettings: ChatSettingsOverrides | undefined;
-      if (attachments.some((attachment) => isImageAttachment(attachment))) {
-        this.#assertActive(chatId);
-        admittedSettings = await this.#assertImageAdmission(chat, attachments);
+      try {
+        if (hasRefs) {
+          const authorized = this.#authorizedProjectDirectory(chat);
+          if (!authorized) {
+            throw new ChatModuleError(
+              'invalid_request',
+              'This chat cannot read project files; no authorized project root contains its directory.',
+              'project_not_authorized'
+            );
+          }
+          refs = await resolveProjectRefs(
+            authorized.directory,
+            authorized.rootDirectory,
+            selections,
+            this.#now()
+          );
+          assertPromptBudget(text, refs);
+        }
+        if (hasAttachments) {
+          const root = this.#attachmentRoot();
+          const projectBytes = refs.reduce((total, ref) => total + ref.snapshotBytes, 0);
+          let remaining = Math.max(0, 256 * 1024 - projectBytes);
+          let imageBytes = 0;
+          for (const attachmentId of attachmentIds) {
+            this.#assertActive(chatId);
+            const attachment = this.#store.getAttachment(attachmentId);
+            if (attachment === undefined || attachment.chatId !== chatId) {
+              throw new ChatModuleError(
+                'invalid_request',
+                'An attachment is not available in this chat.',
+                'attachment_unavailable'
+              );
+            }
+            if (isTextAttachment(attachment)) {
+              const row = await readAttachmentText(root, attachment, remaining);
+              remaining -= Buffer.byteLength(row.snapshotText, 'utf8');
+              attachments.push(row);
+            } else if (isImageAttachment(attachment)) {
+              await readAttachmentImage(root, attachment, MAX_INPUT_IMAGE_BYTES - imageBytes);
+              imageBytes += attachment.sizeBytes;
+              attachments.push({ ...attachment, snapshotText: '' });
+            } else {
+              throw new ChatModuleError(
+                'invalid_request',
+                `Attachment '${attachment.filename}' is not supported for delivery.`,
+                'attachment_unsupported'
+              );
+            }
+          }
+          assertInputBudgets(text, refs, attachments);
+        }
+        if (attachments.some((attachment) => isImageAttachment(attachment))) {
+          this.#assertActive(chatId);
+          admittedSettings = await this.#assertImageAdmission(chat, attachments);
+        }
+      } catch (error) {
+        if (this.#closed) {
+          throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
+        }
+        // Archiving remains a hard refusal; a durable winner does not bypass it.
+        if (error instanceof ChatModuleError && error.code === 'chat_archived') throw error;
+        // File/image preparation can yield while another facade commits the same
+        // caller-stable input. The durable winner (same chat/hash) determines the
+        // result; otherwise keep the original bounded failure and write nothing.
+        const winner = this.#persistedInputReceipt(chatId, input.inputId, requestHash);
+        if (winner !== undefined) return winner;
+        throw error;
       }
       // File/capability resolution yields; the chat may have been archived or
       // had its effective selection changed in the meantime. Recheck
@@ -3099,37 +3113,6 @@ export class ChatServiceImpl implements ChatService {
         ...(Object.keys(chat.settings).length === 0 ? {} : { overrides: chat.settings })
       });
       if (this.#closed) return;
-      // The first-turn boundary is crossed only when the target owns a native
-      // Session. A pure busy or an accepted attempt without a Session stays open.
-      const firstTurnOpen = chat.nativeSessionRef === undefined;
-      const switched = firstTurnOpen ? this.#store.latestRoleSwitch(chat.chatId) : undefined;
-      if (
-        switched !== undefined &&
-        (switched.roleId !== chat.roleId || switched.runtimeId !== assignment.runtimeId)
-      ) {
-        this.#store.markPreDispatchFailure(chat.chatId, input.inputId, 'role_runtime_changed');
-        await this.#appendRecord(chat.chatId, 'input.rejected', {
-          inputId: input.inputId,
-          operationId,
-          reasonCode: 'role_runtime_changed'
-        });
-        return;
-      }
-      if (
-        !assignment.runnable ||
-        assignment.runtimeId === undefined ||
-        assignment.settings.model === undefined
-      ) {
-        const reason = assignment.missing.length > 0 ? assignment.missing.join(', ') : 'chat_not_runnable';
-        this.#store.markPreDispatchFailure(chat.chatId, input.inputId, reason);
-        await this.#appendRecord(chat.chatId, 'input.rejected', {
-          inputId: input.inputId,
-          operationId,
-          reasonCode: 'chat_not_runnable',
-          missing: assignment.missing
-        });
-        return;
-      }
     } catch (error) {
       if (this.#closed) return;
       this.#store.markPreDispatchFailure(
@@ -3141,6 +3124,40 @@ export class ChatServiceImpl implements ChatService {
         inputId: input.inputId,
         operationId,
         reasonCode: errorReason(error, 'chat_not_runnable')
+      });
+      return;
+    }
+
+    // Classification and rejection writes stay outside the Catalog catch: a
+    // record-write failure must not be reclassified as a Catalog/runnable error.
+    // The first-turn boundary is crossed only when the target owns a native
+    // Session. A pure busy or an accepted attempt without a Session stays open.
+    const firstTurnOpen = chat.nativeSessionRef === undefined;
+    const switched = firstTurnOpen ? this.#store.latestRoleSwitch(chat.chatId) : undefined;
+    if (
+      switched !== undefined &&
+      (switched.roleId !== chat.roleId || switched.runtimeId !== assignment.runtimeId)
+    ) {
+      this.#store.markPreDispatchFailure(chat.chatId, input.inputId, 'role_runtime_changed');
+      await this.#appendRecord(chat.chatId, 'input.rejected', {
+        inputId: input.inputId,
+        operationId,
+        reasonCode: 'role_runtime_changed'
+      });
+      return;
+    }
+    if (
+      !assignment.runnable ||
+      assignment.runtimeId === undefined ||
+      assignment.settings.model === undefined
+    ) {
+      const reason = assignment.missing.length > 0 ? assignment.missing.join(', ') : 'chat_not_runnable';
+      this.#store.markPreDispatchFailure(chat.chatId, input.inputId, reason);
+      await this.#appendRecord(chat.chatId, 'input.rejected', {
+        inputId: input.inputId,
+        operationId,
+        reasonCode: 'chat_not_runnable',
+        missing: assignment.missing
       });
       return;
     }
@@ -3412,6 +3429,24 @@ export class ChatServiceImpl implements ChatService {
       if (value.chatId === chatId) return true;
     }
     return false;
+  }
+
+  #persistedInputReceipt(
+    chatId: string,
+    inputId: string,
+    requestHash: string
+  ): ChatInputReceipt | undefined {
+    const existing = this.#store.getInput(inputId);
+    if (existing === undefined) return undefined;
+    if (existing.chatId !== chatId || existing.requestHash !== requestHash) {
+      throw new ChatModuleError('input_conflict', 'The input id was already used.', 'input_conflict');
+    }
+    return {
+      inputId: existing.inputId,
+      chatId,
+      status: 'duplicate',
+      input: toInputView(existing)
+    };
   }
 
   #publishRecord(record: ChatRecord): void {

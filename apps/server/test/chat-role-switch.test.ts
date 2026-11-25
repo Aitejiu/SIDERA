@@ -1546,6 +1546,222 @@ describe('S2-B1 role switch', () => {
     expect(f.runtime.starts).toHaveLength(0);
   });
 
+  it('returns the durable winner for a held PNG with a nonempty override', async () => {
+    const f = await fixture({ imageHold: true });
+    const other = makeService(f.db, f.catalog, f.runtime, f.workspace, f.root);
+    const attachmentId = await stagePng(f.service, f.chatId, '70707070-7070-4070-8070-707070707070');
+    const initial = await f.service.read(f.chatId);
+    await f.service.updateSettings(f.chatId, {
+      expectedRevision: initial.revision,
+      model: MODEL,
+      thinking: { variant: 'high' }
+    });
+    const before = await f.service.read(f.chatId);
+    const inputId = '71717171-7171-4171-8171-717171717171';
+    const late = f.service
+      .submit(f.chatId, {
+        inputId,
+        kind: 'message',
+        text: 'override png winner',
+        attachmentIds: [attachmentId]
+      })
+      .then(
+        (value) => ({ ok: true as const, value }),
+        (error) => ({ ok: false as const, error })
+      );
+    await f.imageHold!.entered;
+    await other.switchRole(f.chatId, {
+      operationId: '72727272-7272-4272-8272-727272727272',
+      expectedRevision: before.revision,
+      roleId: ROLE_B
+    });
+    const winner = await other.submit(f.chatId, {
+      inputId,
+      kind: 'message',
+      text: 'override png winner',
+      attachmentIds: [attachmentId]
+    });
+    expect(winner.status).toBe('accepted');
+    f.imageHold!.release('supported');
+    const lateResult = await late;
+    expect(lateResult.ok).toBe(true);
+    if (!lateResult.ok) throw lateResult.error;
+    expect(lateResult.value.status).toBe('duplicate');
+    expect(count(f.db, 'SELECT COUNT(*) AS value FROM chat_inputs WHERE input_id = ?', inputId)).toBe(1);
+    expect(count(f.db, 'SELECT COUNT(*) AS value FROM chat_input_attachments WHERE input_id = ?', inputId)).toBe(1);
+    expect(count(f.db, "SELECT COUNT(*) AS value FROM chat_records WHERE chat_id = ? AND kind = 'input.submitted'", f.chatId)).toBe(1);
+    await waitFor(() => f.runtime.starts.length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(f.runtime.starts).toHaveLength(1);
+  });
+
+  it('returns input_conflict for a dirty same-id winner during PNG preparation', async () => {
+    const f = await fixture({ imageHold: true });
+    const other = makeService(f.db, f.catalog, f.runtime, f.workspace, f.root);
+    const attachmentId = await stagePng(f.service, f.chatId, '73737373-7373-4373-8373-737373737373');
+    const initial = await f.service.read(f.chatId);
+    await f.service.updateSettings(f.chatId, {
+      expectedRevision: initial.revision,
+      thinking: { variant: 'high' }
+    });
+    const before = await f.service.read(f.chatId);
+    const inputId = '74747474-7474-4474-8474-747474747474';
+    const late = f.service
+      .submit(f.chatId, {
+        inputId,
+        kind: 'message',
+        text: 'clean png body',
+        attachmentIds: [attachmentId]
+      })
+      .then(
+        (value) => ({ ok: true as const, value }),
+        (error) => ({ ok: false as const, error })
+      );
+    await f.imageHold!.entered;
+    await other.switchRole(f.chatId, {
+      operationId: '75757575-7575-4575-8575-757575757575',
+      expectedRevision: before.revision,
+      roleId: ROLE_B
+    });
+    const winner = await other.submit(f.chatId, {
+      inputId,
+      kind: 'message',
+      text: 'different png body'
+    });
+    expect(winner.status).toBe('accepted');
+    f.imageHold!.release('supported');
+    const lateResult = await late;
+    expect(lateResult.ok).toBe(false);
+    if (lateResult.ok) throw new Error('expected input_conflict');
+    expect(lateResult.error).toBeInstanceOf(ChatModuleError);
+    expect((lateResult.error as ChatModuleError).code).toBe('input_conflict');
+    expect(count(f.db, 'SELECT COUNT(*) AS value FROM chat_inputs WHERE input_id = ?', inputId)).toBe(1);
+  });
+
+  it('keeps the PNG preparation error when no durable winner exists', async () => {
+    const f = await fixture({ imageHold: true });
+    const other = makeService(f.db, f.catalog, f.runtime, f.workspace, f.root);
+    const attachmentId = await stagePng(f.service, f.chatId, '76767676-7676-4676-8676-767676767676');
+    const initial = await f.service.read(f.chatId);
+    await f.service.updateSettings(f.chatId, {
+      expectedRevision: initial.revision,
+      model: MODEL
+    });
+    const before = await f.service.read(f.chatId);
+    const inputId = '77777777-7777-4777-8777-777777777777';
+    const late = f.service
+      .submit(f.chatId, {
+        inputId,
+        kind: 'message',
+        text: 'no winner png',
+        attachmentIds: [attachmentId]
+      })
+      .then(
+        (value) => ({ ok: true as const, value }),
+        (error) => ({ ok: false as const, error })
+      );
+    await f.imageHold!.entered;
+    await other.switchRole(f.chatId, {
+      operationId: '78787878-7878-4878-8878-787878787878',
+      expectedRevision: before.revision,
+      roleId: ROLE_B
+    });
+    f.imageHold!.release('supported');
+    const lateResult = await late;
+    expect(lateResult.ok).toBe(false);
+    if (lateResult.ok) throw new Error('expected attachment_image_unsupported');
+    expect((lateResult.error as ChatModuleError).reasonCode).toBe('attachment_image_unsupported');
+    expect(count(f.db, 'SELECT COUNT(*) AS value FROM chat_inputs WHERE input_id = ?', inputId)).toBe(0);
+    expect(f.runtime.starts).toHaveLength(0);
+  });
+
+  it('returns chat_closed without a database read after close during PNG preparation', async () => {
+    const f = await fixture({ imageHold: true });
+    const attachmentId = await stagePng(f.service, f.chatId, '79797979-7979-4979-8979-797979797979');
+    const inputId = '7a7a7a7a-7a7a-4a7a-8a7a-7a7a7a7a7a7a';
+    const late = f.service
+      .submit(f.chatId, {
+        inputId,
+        kind: 'message',
+        text: 'closed png',
+        attachmentIds: [attachmentId]
+      })
+      .then(
+        (value) => ({ ok: true as const, value }),
+        (error) => ({ ok: false as const, error })
+      );
+    await f.imageHold!.entered;
+    await f.service.close();
+    f.db.close();
+    f.imageHold!.release('supported');
+    const lateResult = await late;
+    expect(lateResult.ok).toBe(false);
+    if (lateResult.ok) throw new Error('expected chat_closed');
+    expect((lateResult.error as ChatModuleError).code).toBe('chat_closed');
+  });
+
+  it('keeps role_runtime_changed when its rejection record insert fails', async () => {
+    const f = await fixture();
+    const before = await f.service.read(f.chatId);
+    await f.service.switchRole(f.chatId, {
+      operationId: '7b7b7b7b-7b7b-4b7b-8b7b-7b7b7b7b7b7b',
+      expectedRevision: before.revision,
+      roleId: ROLE_B
+    });
+    const role = f.catalog.roles.get(ROLE_B)!;
+    f.catalog.roles.set(ROLE_B, { ...role, runtimeId: OTHER_RUNTIME_ID });
+    f.db.db.exec(`
+      CREATE TRIGGER fail_role_runtime_record
+      BEFORE INSERT ON chat_records
+      WHEN NEW.kind = 'input.rejected' AND NEW.data_json LIKE '%role_runtime_changed%'
+      BEGIN
+        SELECT RAISE(ABORT, 'forced role runtime record failure');
+      END;
+    `);
+    const inputId = '7c7c7c7c-7c7c-4c7c-8c7c-7c7c7c7c7c7c';
+    await f.service.submit(f.chatId, { inputId, kind: 'message', text: 'record failure' });
+    await waitFor(async () => (await f.service.readInput(f.chatId, inputId)).status === 'rejected');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const input = await f.service.readInput(f.chatId, inputId);
+    expect(input.reasonCode).toBe('role_runtime_changed');
+    const revision = f.db.db
+      .prepare('SELECT revision FROM chat_inputs WHERE input_id = ?')
+      .get(inputId) as { revision: number };
+    expect(revision.revision).toBe(3);
+    const chat = await f.service.read(f.chatId);
+    expect(chat.queuePaused).toBe(true);
+    expect(chat.currentInputId).toBeUndefined();
+    expect(chat.currentExecutionId).toBeUndefined();
+    expect(f.runtime.starts).toHaveLength(0);
+    expect(count(f.db, "SELECT COUNT(*) AS value FROM chat_records WHERE chat_id = ? AND kind = 'input.rejected' AND data_json LIKE '%role_runtime_changed%'", f.chatId)).toBe(0);
+    expect(count(f.db, "SELECT COUNT(*) AS value FROM chat_records WHERE chat_id = ? AND kind = 'input.rejected' AND data_json LIKE '%chat_not_runnable%'", f.chatId)).toBe(0);
+    f.db.db.exec('DROP TRIGGER fail_role_runtime_record');
+  });
+
+  it('writes one role_runtime_changed rejection record on the normal path', async () => {
+    const f = await fixture();
+    const before = await f.service.read(f.chatId);
+    await f.service.switchRole(f.chatId, {
+      operationId: '7d7d7d7d-7d7d-4d7d-8d7d-7d7d7d7d7d7d',
+      expectedRevision: before.revision,
+      roleId: ROLE_B
+    });
+    const role = f.catalog.roles.get(ROLE_B)!;
+    f.catalog.roles.set(ROLE_B, { ...role, runtimeId: OTHER_RUNTIME_ID });
+    const inputId = '7e7e7e7e-7e7e-4e7e-8e7e-7e7e7e7e7e7e';
+    await f.service.submit(f.chatId, { inputId, kind: 'message', text: 'record control' });
+    await waitFor(async () => (await f.service.readInput(f.chatId, inputId)).status === 'rejected');
+    const input = await f.service.readInput(f.chatId, inputId);
+    expect(input.reasonCode).toBe('role_runtime_changed');
+    const revision = f.db.db
+      .prepare('SELECT revision FROM chat_inputs WHERE input_id = ?')
+      .get(inputId) as { revision: number };
+    expect(revision.revision).toBe(3);
+    expect(count(f.db, "SELECT COUNT(*) AS value FROM chat_records WHERE chat_id = ? AND kind = 'input.rejected' AND data_json LIKE '%role_runtime_changed%'", f.chatId)).toBe(1);
+    expect(count(f.db, "SELECT COUNT(*) AS value FROM chat_records WHERE chat_id = ? AND kind = 'input.rejected' AND data_json LIKE '%chat_not_runnable%'", f.chatId)).toBe(0);
+    expect(f.runtime.starts).toHaveLength(0);
+  });
+
   it('keeps pre-0008 rows without attribution and preserves old receipts after upgrade', async () => {
     const root = temporaryDirectory();
     const oldMigrations = chatMigrations.slice(0, 7);
