@@ -22,6 +22,17 @@ export interface NativeSessionRef {
   readonly sessionId: string;
 }
 
+export interface ChatRoleSwitchReceipt {
+  readonly operationId: string;
+  readonly chatId: string;
+  readonly status: 'accepted' | 'duplicate';
+  readonly fromRoleId: string;
+  readonly toRoleId: string;
+  readonly targetRoleRevision: number;
+  readonly runtimeId: string;
+  readonly revision: number;
+}
+
 export interface ChatSummary {
   readonly chatId: string;
   readonly roleId: string;
@@ -109,6 +120,11 @@ export interface ChatInput {
   readonly reasonCode?: string;
   /** Durable effective-next selection for interrupt-and-send. */
   readonly priority?: true;
+  readonly responsibleRole?: {
+    readonly roleId: string;
+    readonly roleRevision: number;
+    readonly runtimeId: string;
+  };
   readonly projectRefs?: readonly ChatProjectRefView[];
   readonly attachments?: readonly ChatAttachment[];
   readonly createdAt: string;

@@ -94,6 +94,7 @@ export function useChatData(
       if (!liveRef.current) return;
       if (
         record.kind === 'chat.renamed' ||
+        record.kind === 'chat.role_switched' ||
         record.kind === 'directory.changed' ||
         record.kind === 'directory.reconciled' ||
         record.kind === 'queue.paused' ||

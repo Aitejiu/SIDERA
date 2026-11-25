@@ -46,6 +46,22 @@ function directoryRecord(sequence: number, toDirectory: string): ChatRecord {
   };
 }
 
+function roleSwitchedRecord(sequence: number): ChatRecord {
+  return {
+    chatId: 'chat-1',
+    sequence,
+    kind: 'chat.role_switched',
+    data: {
+      operationId: 'operation-1',
+      fromRoleId: 'role-1',
+      toRoleId: 'role-2',
+      fromRevision: 1,
+      revision: 2
+    },
+    createdAt: '2026-11-18T00:00:02.000Z'
+  };
+}
+
 function directoryInput(inputId: string): ChatInput {
   return {
     chatId: 'chat-1',
@@ -100,6 +116,42 @@ describe('authoritative chat readback', () => {
     await waitFor(() =>
       expect(hook.result.current.chat.directory).toBe('/authorized/next')
     );
+    hook.unmount();
+  });
+
+  it('refreshes the authoritative chat when a chat.role_switched record arrives', async () => {
+    const nextChat: ChatSummary = {
+      ...chat,
+      roleId: 'role-2',
+      revision: 2,
+      updatedAt: '2026-11-18T00:00:02.000Z'
+    };
+    let chatCalls = 0;
+    vi.spyOn(chatApi, 'getChat').mockImplementation(async () => {
+      chatCalls += 1;
+      return chatCalls === 1 ? chat : nextChat;
+    });
+    vi.spyOn(chatApi, 'listInputs').mockResolvedValue([]);
+    vi.spyOn(chatApi, 'getRecords').mockResolvedValue({
+      records: [],
+      nextSequence: 0,
+      hasMore: false
+    });
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            `id: 1\ndata: ${JSON.stringify(roleSwitchedRecord(1))}\n\n`
+          )
+        );
+      }
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(stream, { status: 200 })));
+
+    const hook = renderHook(() => useChatData('chat-1', chat, vi.fn()));
+    await waitFor(() => expect(chatCalls).toBeGreaterThanOrEqual(2));
+    await waitFor(() => expect(hook.result.current.chat.roleId).toBe('role-2'));
     hook.unmount();
   });
 

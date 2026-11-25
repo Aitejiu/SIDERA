@@ -58,6 +58,16 @@ describe('chat composer', () => {
     expect(onSend).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps the draft editable but disables send while a role switch is pending', () => {
+    renderComposer({
+      value: '保留草稿',
+      blockedReason: '更换智能体待核对，暂不能发送；草稿仍可编辑'
+    });
+    expect(screen.getByRole('textbox', { name: '给 测试角色 发消息' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+    expect(screen.getByText(/更换智能体待核对/)).toBeVisible();
+  });
+
   it('does not submit while an IME composition is active', () => {
     const { onSend } = renderComposer({ value: '正在输入' });
     const box = screen.getByRole('textbox', { name: '给 测试角色 发消息' });

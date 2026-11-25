@@ -505,8 +505,13 @@
   cursor: pointer;
 }
 
-.chat-menu [role="menuitem"]:hover {
+.chat-menu [role="menuitem"]:hover:not(:disabled) {
   background: var(--hover);
+}
+
+.chat-menu [role="menuitem"]:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
 }
 
 .chat-menu__separator {
@@ -851,6 +856,121 @@
   min-width: 0;
   padding-top: 2px;
   overflow-wrap: anywhere;
+}
+
+.assistant-role {
+  margin: 0 0 5px;
+  color: var(--faint);
+  font-size: 10px;
+  line-height: 14px;
+}
+
+.role-switch-dialog {
+  width: min(560px, 100%);
+}
+
+.role-switch-current {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--inset);
+}
+
+.role-switch-current__avatar {
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.role-switch-current strong,
+.role-switch-current p {
+  display: block;
+}
+
+.role-switch-current p {
+  margin: 1px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.role-switch-options {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.role-switch-options legend {
+  margin-bottom: 2px;
+  color: var(--faint);
+  font-size: 10px;
+  line-height: 15px;
+}
+
+.role-switch-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.role-switch-option:has(input:checked) {
+  border-color: var(--accent, #6b7280);
+  background: var(--hover);
+}
+
+.role-switch-option input {
+  margin-top: 2px;
+}
+
+.role-switch-option__body {
+  display: grid;
+  min-width: 0;
+  gap: 1px;
+}
+
+.role-switch-option__body strong {
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.role-switch-option__body span,
+.role-switch-option__body small {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+}
+
+.role-switch-reason,
+.role-switch-filtered {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.role-switch-notice {
+  align-items: center;
 }
 
 .stream-gap-note {

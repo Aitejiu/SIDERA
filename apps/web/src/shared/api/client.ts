@@ -9,6 +9,7 @@ import type {
   ChatProjectRef,
   ChatRecord,
   ChatRecordsPage,
+  ChatRoleSwitchReceipt,
   ChatSummary,
   CredentialSummary,
   CredentialUsage,
@@ -149,6 +150,65 @@ async function requestApproval(
  * A local command is accepted only by the exact public 200 `{data: receipt}`
  * envelope. Any other 2xx or bare body is an unconfirmed response, not success.
  */
+/**
+ * A role switch is accepted only by the exact 200 `{data: receipt}` envelope.
+ * The caller still has to bind the receipt to its persisted intent and read
+ * the authoritative Chat back; this function never treats the receipt as the
+ * current role.
+ */
+async function requestRoleSwitch(
+  path: string,
+  body: {
+    readonly operationId: string;
+    readonly expectedRevision: number;
+    readonly roleId: string;
+  }
+): Promise<ChatRoleSwitchReceipt> {
+  const { response, parsed } = await send(path, { method: 'POST' }, body);
+  if (!response.ok) throw responseError(response, parsed);
+  if (response.status !== 200) {
+    throw new ApiError(
+      response.status,
+      'role_switch_response_invalid',
+      `更换智能体响应状态不是 200（${response.status}）。`
+    );
+  }
+  if (
+    parsed === null ||
+    typeof parsed !== 'object' ||
+    Array.isArray(parsed) ||
+    Object.keys(parsed).length !== 1 ||
+    !('data' in parsed) ||
+    typeof (parsed as { data?: unknown }).data !== 'object' ||
+    (parsed as { data?: unknown }).data === null ||
+    Array.isArray((parsed as { data?: unknown }).data)
+  ) {
+    throw new ApiError(
+      response.status,
+      'role_switch_response_invalid',
+      '更换智能体响应不是完整的 data 回执。'
+    );
+  }
+  const receipt = (parsed as { data: ChatRoleSwitchReceipt }).data;
+  if (
+    typeof receipt.operationId !== 'string' ||
+    typeof receipt.chatId !== 'string' ||
+    (receipt.status !== 'accepted' && receipt.status !== 'duplicate') ||
+    typeof receipt.fromRoleId !== 'string' ||
+    typeof receipt.toRoleId !== 'string' ||
+    !Number.isInteger(receipt.revision) ||
+    !Number.isInteger(receipt.targetRoleRevision) ||
+    typeof receipt.runtimeId !== 'string'
+  ) {
+    throw new ApiError(
+      response.status,
+      'role_switch_response_invalid',
+      '更换智能体回执缺少身份或版本字段。'
+    );
+  }
+  return receipt;
+}
+
 async function requestLocalCommand(
   path: string,
   body: { readonly commandId: string; readonly text: string }
@@ -199,6 +259,14 @@ export const chatApi = {
     request<ChatSummary>(`/api/chats/${chatId}`, { method: 'PATCH' }, input),
   archiveChat: (chatId: string, expectedRevision: number) =>
     request<ChatSummary>(`/api/chats/${chatId}/archive`, { method: 'POST' }, { expectedRevision }),
+  switchChatRole: (
+    chatId: string,
+    input: {
+      readonly operationId: string;
+      readonly expectedRevision: number;
+      readonly roleId: string;
+    }
+  ) => requestRoleSwitch(`/api/chats/${chatId}/role`, input),
   listInputs: (chatId: string, afterOrder = 0, limit = 200, signal?: AbortSignal) =>
     request<readonly ChatInput[]>(
       `/api/chats/${chatId}/inputs?afterOrder=${afterOrder}&limit=${limit}`,

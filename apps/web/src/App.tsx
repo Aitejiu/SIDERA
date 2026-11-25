@@ -700,6 +700,7 @@ export function App() {
           key={activeChat.chatId}
           chat={activeChat}
           role={activeRole}
+          roles={roles}
           configs={configs}
           onChatChanged={handleChatChanged}
           onArchive={handleArchive}

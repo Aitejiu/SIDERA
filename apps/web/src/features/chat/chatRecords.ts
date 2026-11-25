@@ -568,6 +568,59 @@ export function buildChatTimeline(
   return { turns, pausedReason, hasUnknown };
 }
 
+export interface RoleSwitchRecordMatch {
+  readonly record: ChatRecord;
+  readonly chatId: string;
+  readonly operationId: string;
+  readonly fromRoleId: string;
+  readonly toRoleId: string;
+  readonly fromRevision: number;
+  readonly revision: number;
+}
+
+/**
+ * Exact `chat.role_switched` projection for read-only reconciliation. A target
+ * roleId match alone is never accepted: the operation id, chat, both role ids
+ * and both revisions must all match.
+ */
+export function findRoleSwitchRecord(
+  records: readonly ChatRecord[],
+  input: {
+    readonly chatId: string;
+    readonly operationId: string;
+    readonly fromRoleId: string;
+    readonly toRoleId: string;
+    readonly runtimeId?: string;
+  }
+): RoleSwitchRecordMatch | undefined {
+  for (const record of records) {
+    if (record.kind !== 'chat.role_switched' || record.chatId !== input.chatId) continue;
+    const data = recordData(record);
+    if (
+      data.operationId !== input.operationId ||
+      data.fromRoleId !== input.fromRoleId ||
+      data.toRoleId !== input.toRoleId ||
+      (input.runtimeId !== undefined && data.runtimeId !== input.runtimeId) ||
+      !Number.isSafeInteger(data.fromRevision) ||
+      !Number.isSafeInteger(data.revision) ||
+      (data.fromRevision as number) < 1 ||
+      (data.revision as number) <= (data.fromRevision as number)
+    ) {
+      continue;
+    }
+    return {
+      record,
+      chatId: record.chatId,
+      operationId: data.operationId as string,
+      fromRoleId: data.fromRoleId as string,
+      toRoleId: data.toRoleId as string,
+      fromRevision: data.fromRevision as number,
+      revision: data.revision as number
+    };
+  }
+  return undefined;
+}
+
 export function mergeInputs(
   existing: readonly ChatInput[],
   incoming: readonly ChatInput[]

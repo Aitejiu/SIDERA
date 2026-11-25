@@ -92,3 +92,13 @@ resumed. Focus remains on the local status when the clicked action disappears an
 the exact interaction still owns focus; a late response cannot steal focus moved
 to Stop or another chat. No new GET approval contract, queue control, backend,
 Runtime or Web-wide draft framework was added.
+
+## S2-B1 first-turn role switch
+
+The chat header menu adds `更换智能体` only while the authoritative Chat is active and no pending switch exists. It reads Catalog `RoleSummary` and `RuntimeConfigSummary`; a target is selectable only when it is not the current role, unarchived, runnable, and resolves to the same explicit `runtimeId` as the current role. Same runtime kind, config name or missing `runtimeId` is not enough. The picker names the current role and says only the real effect: clears this Chat's model/thinking overrides and keeps directory, records and draft. Archived, paused, busy, already-used/no-silent-proof, missing-runtime and no-candidate states are shown as reasons; final eligibility remains the backend's.
+
+`roleSwitchIntent.ts` persists one minimal per-chat tab intent (`operationId`, expected revision, original role, target role, phase) before the one `POST /api/chats/:chatId/role`; a storage failure sends nothing. A reload normalizes `submitting` to `unknown`; mount, SSE, refresh and focus changes never POST. While a switch is submitting/unknown/awaiting readback, new input dispatch and settings saves are paused, while draft editing, Stop/read-only checks, navigation and other chats remain available.
+
+A 200 `{data: receipt}` is validated against the persisted intent; it is not treated as the current role. The UI requires a same-Chat authoritative GET at or beyond the receipt revision: equal revision must name the target, later revision is displayed as the actual current state, lower revision stays pending. An unknown/mismatched receipt is reconciled only by the exact `chat.role_switched` record (operation, Chat, from/to, fromRevision/revision) plus authoritative Chat; a target roleId match alone does not settle. Definite contract refusals preserve the draft and selection; network/malformed outcomes keep the original tuple and offer explicit read-only check or same-ID replay, never an automatic resend or a new ID. `chat.role_switched` SSE/refresh triggers a Chat GET and never writes `roleId` directly from the event. Timeline assistant attribution uses only public `responsibleRole`; missing old attribution stays neutral and is never replaced with the current role.
+
+B1 Web engineering only: no Native/Provider/Session, no used-chat or cross-install switch, no new backend/schema/coordination layer, and no B2/used-session recovery.
