@@ -7,6 +7,7 @@ import {
   parseConfigEntries,
   parseDefaultModelEnvelope,
   parseEventFrame,
+  parseFormList,
   parseIntegrationEnvelope,
   parseInterruptResponse,
   parseInboxList,
@@ -26,6 +27,7 @@ import {
   type NativeAgentInfo,
   type NativeConfigEntry,
   type NativeEvent,
+  type NativeForm,
   type NativeInboxItem,
   type NativePermissionRule,
   type NativeIntegrationInfo,
@@ -420,6 +422,12 @@ export class OpenCodeHttpClient {
   async listPermissionRequests(sessionId: string): Promise<readonly NativePermissionRequest[]> {
     return parsePermissionList(
       await this.#json('GET', `/api/session/${encodeURIComponent(sessionId)}/permission`)
+    );
+  }
+
+  async listForms(sessionId: string): Promise<readonly NativeForm[]> {
+    return parseFormList(
+      await this.#json('GET', `/api/session/${encodeURIComponent(sessionId)}/form`)
     );
   }
 

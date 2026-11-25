@@ -11,14 +11,24 @@ import {
   RuntimeStore,
   runtimeMigrations,
   type RuntimeDatabase,
+  type ExecutionStartReceipt,
+  type RuntimeExecutionRequest,
   type RuntimeNativeSession,
+  type RuntimeNativeSessionService,
   type RuntimePreparation,
   type RuntimeSecretReader
 } from '../src/index.js';
 import {
   RuntimeNativeService,
+  providerAliasFor,
   type SessionSwitchFence
 } from '../src/native-service.js';
+import { RuntimeExecutionService } from '../src/execution-service.js';
+import type { NativeExecutionPort } from '../src/execution-port.js';
+import type {
+  NativeSessionInfo,
+  NativeSessionMessage
+} from '../src/adapters/opencode/protocol.js';
 import {
   CREDENTIAL_ID,
   FakeSpawner,
@@ -94,21 +104,32 @@ interface MessageItem {
   readonly retry?: Readonly<Record<string, unknown>>;
 }
 
+interface FormItem {
+  readonly id: string;
+  readonly sessionID: string;
+  readonly title: string;
+  readonly fields: readonly Readonly<Record<string, unknown>>[];
+}
+
 interface SwitchState {
   readonly active: Set<string>;
   readonly jobs: BackgroundJob[];
   readonly descendantSessionIds: Set<string>;
   readonly inbox: InboxItem[];
   readonly permissions: PermissionItem[];
+  readonly forms: FormItem[];
   readonly messages: MessageItem[];
   readonly requests: string[];
   jobsUnavailable: boolean;
+  infoVersion?: string;
   activeReads: number;
   jobReads: number;
   sessionReads: number;
+  infoReads: number;
   onActiveRead?: (count: number) => void | Promise<void>;
   onJobRead?: (count: number) => void | Promise<void>;
   onSessionRead?: (count: number) => void | Promise<void>;
+  onInfoRead?: (count: number) => void | Promise<void>;
 }
 
 interface Harness {
@@ -133,6 +154,7 @@ async function openHarness(options: {
   readonly file?: string;
   readonly state?: SwitchState;
   readonly hooks?: FakeNativeHooks;
+  readonly sessionSwitchTimeoutMs?: number;
 } = {}): Promise<Harness> {
   const root = options.root ?? temporaryDirectory();
   if (options.root === undefined) temporaryDirectories.push(root);
@@ -157,18 +179,29 @@ async function openHarness(options: {
       descendantSessionIds: new Set(),
       inbox: [],
       permissions: [],
+      forms: [],
       messages: [],
       requests: [],
       jobsUnavailable: false,
       activeReads: 0,
       jobReads: 0,
-      sessionReads: 0
+      sessionReads: 0,
+      infoReads: 0
     };
 
   const fetchImpl = async (input: string | URL, init: RequestInit = {}): Promise<Response> => {
     const url = new URL(String(input));
     const method = (init.method ?? 'GET').toUpperCase();
     state.requests.push(`${method} ${url.pathname}${url.search}`);
+
+    if (method === 'GET' && url.pathname === '/api/info') {
+      state.infoReads += 1;
+      await state.onInfoRead?.(state.infoReads);
+      const response = await base.fetchImpl(input, init);
+      if (state.infoVersion === undefined) return response;
+      const body = (await response.json()) as Record<string, unknown>;
+      return Response.json({ ...body, version: state.infoVersion });
+    }
 
     if (method === 'GET' && url.pathname === '/api/session/active') {
       state.activeReads += 1;
@@ -197,7 +230,7 @@ async function openHarness(options: {
       });
     }
 
-    const subresource = /^\/api\/session\/([^/]+)\/(inbox|permission|message)$/.exec(
+    const subresource = /^\/api\/session\/([^/]+)\/(inbox|permission|form|message)$/.exec(
       url.pathname
     );
     if (method === 'GET' && subresource !== null) {
@@ -211,6 +244,11 @@ async function openHarness(options: {
       if (kind === 'permission') {
         return Response.json({
           data: state.permissions.filter((item) => item.sessionID === sessionId)
+        });
+      }
+      if (kind === 'form') {
+        return Response.json({
+          data: state.forms.filter((item) => item.sessionID === sessionId)
         });
       }
       const type = url.searchParams.get('type');
@@ -260,7 +298,7 @@ async function openHarness(options: {
     secretReader,
     authorizer: new LocalOwnerRuntimeAuthorizer(),
     fetchImpl,
-    sessionSwitchTimeoutMs: 1_000
+    sessionSwitchTimeoutMs: options.sessionSwitchTimeoutMs ?? 1_000
   });
 
   const harness: Harness = {
@@ -329,6 +367,212 @@ async function begin(
   });
 }
 
+function deferred<T>(): { readonly promise: Promise<T>; resolve(value: T): void } {
+  let resolve: (value: T) => void = () => undefined;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+async function waitFor<T>(
+  read: () => T | undefined,
+  timeoutMs = 1_000
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = read();
+    if (value !== undefined) return value;
+    if (Date.now() >= deadline) throw new Error('condition not met before timeout');
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+}
+
+async function switchExecutionHarness(options: {
+  readonly readGate?: boolean;
+  readonly rebindGate?: boolean;
+  readonly sessionSwitchTimeoutMs?: number;
+} = {}) {
+  const harness = await openHarness({
+    ...(options.sessionSwitchTimeoutMs === undefined
+      ? {}
+      : { sessionSwitchTimeoutMs: options.sessionSwitchTimeoutMs })
+  });
+  const { preparation, session } = await harness.prepareUsed();
+  const sessionId = session.nativeSessionId;
+  const preparationA = harness.store.getPreparation(preparation.preparationId);
+  if (preparationA === undefined) throw new Error('missing preparation A');
+  const preparationB: RuntimePreparation = {
+    preparationId: randomUUID(),
+    authSource: 'workbench_credential',
+    runtimeId: harness.runtimeId,
+    scopeId: SCOPE_ID,
+    snapshotHash: `snapshot-b-${randomUUID()}`,
+    model: MODEL,
+    agentId: preparation.agentId,
+    workspaceDirectory: harness.root,
+    status: 'ready'
+  };
+  // The fake preparation reuses the real managed process so the post-rebind
+  // fence can still resolve an owned live context. Production creates its own
+  // preparation row/process through nativeSessions.prepare.
+  harness.store.addPreparation({
+    preparationId: preparationB.preparationId,
+    authSource: 'workbench_credential',
+    runtimeId: harness.runtimeId,
+    scopeId: SCOPE_ID,
+    snapshotHash: preparationB.snapshotHash,
+    processId: preparationA.processId,
+    agentId: preparationB.agentId,
+    model: preparationB.model,
+    workspaceDirectory: harness.root,
+    configPath: preparationA.configPath,
+    createdAt: new Date().toISOString()
+  });
+  const executionNative: RuntimeNativeSessionService = {
+    async prepare() {
+      return preparationB;
+    },
+    async createSession() {
+      throw new Error('unused createSession');
+    },
+    async getSession() {
+      throw new Error('unused getSession');
+    },
+    async reconcileSession() {
+      throw new Error('unused reconcileSession');
+    },
+    async moveSession() {
+      throw new Error('unused moveSession');
+    },
+    async getPermissions() {
+      throw new Error('unused getPermissions');
+    },
+    async updatePermissions() {
+      throw new Error('unused updatePermissions');
+    },
+    async getPreparationResources() {
+      throw new Error('unused getPreparationResources');
+    },
+    async dispose() {
+      return;
+    }
+  };
+  const readStarted = deferred<void>();
+  const readRelease = deferred<void>();
+  const rebindStarted = deferred<void>();
+  const rebindRelease = deferred<void>();
+  const portState = { readCalls: 0, rebindCalls: 0, promptCalls: 0 };
+
+  const port: NativeExecutionPort = {
+    nativeSessionId: sessionId,
+    runtimeId: harness.runtimeId,
+    scopeId: SCOPE_ID,
+    async readSession() {
+      portState.readCalls += 1;
+      if (options.readGate === true && portState.readCalls === 1) {
+        readStarted.resolve();
+        await readRelease.promise;
+      }
+      return harness.sessions.get(sessionId) as unknown as NativeSessionInfo;
+    },
+    async listMessages() {
+      return [];
+    },
+    async listMessagesPage() {
+      return { messages: [], cursor: { previous: null, next: null } };
+    },
+    async getMessage(messageId: string) {
+      return { id: messageId, type: 'user' } satisfies NativeSessionMessage;
+    },
+    async prompt(input) {
+      portState.promptCalls += 1;
+      return { id: input.messageId, sessionID: sessionId };
+    },
+    async listInbox() {
+      return [];
+    },
+    async listPermissionRequests() {
+      return [];
+    },
+    async replyPermission() {
+      return;
+    },
+    async *subscribe() {
+      return;
+    },
+    async interrupt() {
+      return { interrupted: true };
+    },
+    async rebind(input) {
+      portState.rebindCalls += 1;
+      if (options.rebindGate === true && portState.rebindCalls === 1) {
+        rebindStarted.resolve();
+        await rebindRelease.promise;
+      }
+      const native = harness.sessions.get(sessionId)!;
+      const alias = providerAliasFor(input.snapshotHash);
+      harness.sessions.set(sessionId, {
+        ...native,
+        agent: input.agentId,
+        model: {
+          providerID: alias,
+          id: input.model.modelId,
+          ...(input.model.variant === undefined ? {} : { variant: input.model.variant })
+        },
+        metadata: {
+          owner: 'workbench',
+          scopeId: SCOPE_ID,
+          snapshotHash: input.snapshotHash,
+          preparationId: input.preparationId
+        },
+        location: { directory: input.directory }
+      });
+    }
+  };
+
+  const execution = new RuntimeExecutionService({
+    store: harness.store,
+    nativeSessions: executionNative,
+    ports: {
+      openExecutionPort: async () => port,
+      openRecoveryPort: async () => port
+    },
+    authorizer: new LocalOwnerRuntimeAuthorizer(),
+    streamReadyTimeoutMs: 50,
+    idFactory: () => randomUUID()
+  });
+
+  const start = (operationId = randomUUID()): Promise<ExecutionStartReceipt> =>
+    execution.start({
+      operationId,
+      runtimeId: harness.runtimeId,
+      workspaceDirectory: harness.root,
+      input: { text: 'continue' },
+      settings: {
+        ...settings(),
+        roleRevision: 2,
+        instructions: ['different instructions']
+      },
+      nativeSessionRef: {
+        runtimeId: harness.runtimeId,
+        sessionId
+      }
+    } satisfies RuntimeExecutionRequest);
+
+  return {
+    harness,
+    session,
+    execution,
+    portState,
+    start,
+    readStarted,
+    readRelease,
+    rebindStarted,
+    rebindRelease
+  };
+}
+
 function executionRequest(harness: Harness, sessionId: string, operationId = randomUUID()) {
   return {
     operationId,
@@ -358,24 +602,18 @@ describe('S2-B2-R Runtime single-session switch fence', () => {
     const fence = await begin(harness, session.nativeSessionId, operationId);
 
     expect(fence).toMatchObject({
-      fenceId: operationId,
       operationId,
       runtimeId: harness.runtimeId,
       scopeId: SCOPE_ID,
       nativeSessionId: session.nativeSessionId,
-      native: { busyAt: 100, idleAt: 200, outcome: 'succeeded' },
-      checks: {
-        foregroundActive: false,
-        backgroundJobs: 0,
-        inboxItems: 0,
-        permissionRequests: 0,
-        runningCompactions: 0,
-        runningShells: 0,
-        scheduledRetry: false
-      }
+      native: { busyAt: 100, idleAt: 200, outcome: 'succeeded' }
     });
+    expect(fence.fenceId).not.toBe(operationId);
+    expect(fence.fenceId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+    );
     expect(harness.store.getSessionClaim(session.nativeSessionId)).toEqual({
-      claimId: operationId,
+      claimId: fence.fenceId,
       kind: 'switch'
     });
     expect(harness.spawner.count).toBe(beforeSpawns);
@@ -418,25 +656,27 @@ describe('S2-B2-R Runtime single-session switch fence', () => {
       }).status
     ).toBe('session_busy');
 
-    // A different operation id cannot release the held claim.
+    // A different fence generation cannot release the held claim.
     const wrong = randomUUID();
     expect(
       await harness.facade.releaseSessionSwitch({
-        operationId: wrong,
+        operationId,
+        fenceId: wrong,
         reference: reference(harness, session.nativeSessionId)
       })
     ).toEqual({ fenceId: wrong, released: false });
     expect(harness.store.getSessionClaim(session.nativeSessionId)).toEqual({
-      claimId: operationId,
+      claimId: fence.fenceId,
       kind: 'switch'
     });
 
     expect(
       await harness.facade.releaseSessionSwitch({
         operationId,
+        fenceId: fence.fenceId,
         reference: reference(harness, session.nativeSessionId)
       })
-    ).toEqual({ fenceId: operationId, released: true });
+    ).toEqual({ fenceId: fence.fenceId, released: true });
     expect(harness.store.getSessionClaim(session.nativeSessionId)).toBeUndefined();
 
     await harness.manager.dispose();
@@ -454,25 +694,113 @@ describe('S2-B2-R Runtime single-session switch fence', () => {
     const firstOperation = randomUUID();
     const secondOperation = randomUUID();
 
-    await begin(harness, first.session.nativeSessionId, firstOperation);
-    await begin(harness, second.nativeSessionId, secondOperation);
+    const firstFence = await begin(harness, first.session.nativeSessionId, firstOperation);
+    const secondFence = await begin(harness, second.nativeSessionId, secondOperation);
 
     expect(harness.store.getSessionClaim(first.session.nativeSessionId)).toEqual({
-      claimId: firstOperation,
+      claimId: firstFence.fenceId,
       kind: 'switch'
     });
     expect(harness.store.getSessionClaim(second.nativeSessionId)).toEqual({
-      claimId: secondOperation,
+      claimId: secondFence.fenceId,
       kind: 'switch'
     });
 
     await harness.facade.releaseSessionSwitch({
       operationId: firstOperation,
+      fenceId: firstFence.fenceId,
       reference: reference(harness, first.session.nativeSessionId)
     });
     await harness.facade.releaseSessionSwitch({
       operationId: secondOperation,
+      fenceId: secondFence.fenceId,
       reference: reference(harness, second.nativeSessionId)
+    });
+    await harness.manager.dispose();
+    harness.db.close();
+  });
+
+  it('does not let a late success claim or release a newer same-operation generation', async () => {
+    const harness = await openHarness();
+    const { session } = await harness.prepareUsed();
+    const sessionId = session.nativeSessionId;
+    const gate = deferred<void>();
+    harness.state.sessionReads = 0;
+    harness.state.onSessionRead = (count) => (count === 1 ? gate.promise : undefined);
+    const operationId = randomUUID();
+
+    const first = harness.facade.beginSessionSwitch({
+      operationId,
+      reference: reference(harness, sessionId),
+      expectedScopeId: SCOPE_ID
+    });
+    const firstSettled = first.then(
+      () => undefined,
+      (error: unknown) => error
+    );
+    const firstClaim = await waitFor(() => harness.store.getSessionClaim(sessionId));
+    expect(firstClaim.kind).toBe('switch');
+    expect(harness.store.releaseSessionSwitchClaim(sessionId, firstClaim.claimId)).toBe(true);
+
+    const second = await begin(harness, sessionId, operationId);
+    expect(second.fenceId).not.toBe(firstClaim.claimId);
+    harness.state.onSessionRead = undefined;
+    gate.resolve();
+    const late = await firstSettled;
+    expect(late).toMatchObject({ reasonCode: 'session_switch_claim_lost' });
+    expect(harness.store.getSessionClaim(sessionId)).toEqual({
+      claimId: second.fenceId,
+      kind: 'switch'
+    });
+
+    await harness.facade.releaseSessionSwitch({
+      operationId,
+      fenceId: second.fenceId,
+      reference: reference(harness, sessionId)
+    });
+    await harness.manager.dispose();
+    harness.db.close();
+  });
+
+  it('does not let a late failure release a newer same-operation generation', async () => {
+    const harness = await openHarness();
+    const { session } = await harness.prepareUsed();
+    const sessionId = session.nativeSessionId;
+    let rejectRead: (error: unknown) => void = () => undefined;
+    const delayedFailure = new Promise<void>((_resolve, reject) => {
+      rejectRead = reject;
+    });
+    harness.state.sessionReads = 0;
+    harness.state.onSessionRead = (count) => (count === 1 ? delayedFailure : undefined);
+    const operationId = randomUUID();
+
+    const first = harness.facade.beginSessionSwitch({
+      operationId,
+      reference: reference(harness, sessionId),
+      expectedScopeId: SCOPE_ID
+    });
+    const firstSettled = first.then(
+      () => undefined,
+      (error: unknown) => error
+    );
+    const firstClaim = await waitFor(() => harness.store.getSessionClaim(sessionId));
+    expect(firstClaim.kind).toBe('switch');
+    expect(harness.store.releaseSessionSwitchClaim(sessionId, firstClaim.claimId)).toBe(true);
+
+    const second = await begin(harness, sessionId, operationId);
+    harness.state.onSessionRead = undefined;
+    rejectRead(new Error('late native read failed'));
+    const late = await firstSettled;
+    expect(late).toMatchObject({ reasonCode: 'session_switch_unknown' });
+    expect(harness.store.getSessionClaim(sessionId)).toEqual({
+      claimId: second.fenceId,
+      kind: 'switch'
+    });
+
+    await harness.facade.releaseSessionSwitch({
+      operationId,
+      fenceId: second.fenceId,
+      reference: reference(harness, sessionId)
     });
     await harness.manager.dispose();
     harness.db.close();
@@ -548,7 +876,43 @@ describe('S2-B2-R Runtime single-session switch fence', () => {
     harness.db.close();
   });
 
-  it('refuses native busy, active foreground, background jobs, inbox, approval, compaction and shell facts', async () => {
+  it('requires the exact registered and live OpenCode 2.2.7 version and rejects an install change during the read', async () => {
+    const harness = await openHarness();
+    const { session } = await harness.prepareUsed();
+    const sessionId = session.nativeSessionId;
+
+    harness.store.updateInstallationVersion(harness.runtimeId, 'v2.2.8');
+    await expect(begin(harness, sessionId)).rejects.toMatchObject({
+      reasonCode: 'session_switch_version_unsupported'
+    });
+    expect(harness.store.getSessionClaim(sessionId)).toBeUndefined();
+    harness.store.updateInstallationVersion(harness.runtimeId, 'v2.2.7');
+
+    harness.state.infoVersion = '2.2.8';
+    await expect(begin(harness, sessionId)).rejects.toMatchObject({
+      reasonCode: 'session_switch_version_unsupported'
+    });
+    expect(harness.store.getSessionClaim(sessionId)).toBeUndefined();
+    harness.state.infoVersion = undefined;
+
+    harness.state.infoReads = 0;
+    harness.state.onInfoRead = (count) => {
+      if (count === 2) {
+        harness.store.updateInstallationVersion(harness.runtimeId, 'v2.2.8');
+      }
+    };
+    await expect(begin(harness, sessionId)).rejects.toMatchObject({
+      reasonCode: 'session_switch_installation_changed'
+    });
+    expect(harness.store.getSessionClaim(sessionId)).toBeUndefined();
+    harness.state.onInfoRead = undefined;
+    harness.store.updateInstallationVersion(harness.runtimeId, 'v2.2.7');
+
+    await harness.manager.dispose();
+    harness.db.close();
+  });
+
+  it('refuses native busy, active foreground, background jobs, inbox, approval, compaction/shell/retry, revert and form facts', async () => {
     const harness = await openHarness();
     const { session } = await harness.prepareUsed();
     const sessionId = session.nativeSessionId;
@@ -725,6 +1089,31 @@ describe('S2-B2-R Runtime single-session switch fence', () => {
           harness.state.messages.splice(0);
         },
         reasonCode: 'session_switch_retry_pending'
+      },
+      {
+        name: 'staged revert',
+        apply: () => {
+          native.revert = { messageID: 'msg_revert' };
+        },
+        reset: () => {
+          delete native.revert;
+        },
+        reasonCode: 'session_switch_revert_pending'
+      },
+      {
+        name: 'pending form',
+        apply: () => {
+          harness.state.forms.push({
+            id: 'frm_1',
+            sessionID: sessionId,
+            title: 'Need input',
+            fields: [{ key: 'name', type: 'string' }]
+          });
+        },
+        reset: () => {
+          harness.state.forms.splice(0);
+        },
+        reasonCode: 'session_switch_form_pending'
       }
     ];
 
@@ -812,6 +1201,127 @@ describe('S2-B2-R Runtime single-session switch fence', () => {
     harness.db.close();
   });
 
+  it('times out a delayed native read without leaving a switch claim', async () => {
+    const harness = await openHarness({ sessionSwitchTimeoutMs: 5 });
+    const { session } = await harness.prepareUsed();
+    const gate = deferred<void>();
+    harness.state.sessionReads = 0;
+    harness.state.onSessionRead = (count) => (count === 1 ? gate.promise : undefined);
+
+    await expect(begin(harness, session.nativeSessionId)).rejects.toMatchObject({
+      reasonCode: 'session_switch_timeout'
+    });
+    expect(harness.store.getSessionClaim(session.nativeSessionId)).toBeUndefined();
+
+    harness.state.onSessionRead = undefined;
+    gate.resolve();
+    const fence = await begin(harness, session.nativeSessionId);
+    await harness.facade.releaseSessionSwitch({
+      operationId: fence.operationId,
+      fenceId: fence.fenceId,
+      reference: reference(harness, session.nativeSessionId)
+    });
+
+    await harness.manager.dispose();
+    harness.db.close();
+  });
+
+  it('refuses when the managed process closes during the native read', async () => {
+    const harness = await openHarness();
+    const { session } = await harness.prepareUsed();
+    const processId = harness.processId(session.nativeSessionId);
+    harness.state.sessionReads = 0;
+    harness.state.onSessionRead = async (count) => {
+      if (count === 1) await harness.manager.closeProcess(processId);
+    };
+
+    await expect(begin(harness, session.nativeSessionId)).rejects.toMatchObject({
+      reasonCode: 'session_switch_no_live_process'
+    });
+    expect(harness.store.getSessionClaim(session.nativeSessionId)).toBeUndefined();
+
+    harness.state.onSessionRead = undefined;
+    await harness.manager.dispose();
+    harness.db.close();
+  });
+
+  it('keeps the execution claim and blocks a delayed pre-read rebind after stop', async () => {
+    const setup = await switchExecutionHarness({ readGate: true });
+    const operationId = randomUUID();
+    const starting = setup.start(operationId);
+    const startingSettled = starting.then(
+      (receipt) => receipt,
+      (error: unknown) => error
+    );
+    await setup.readStarted.promise;
+    const execution = setup.harness.store.getExecutionByOperation(operationId)!;
+    const stop = await setup.execution.interrupt(execution.executionId, randomUUID());
+    expect(stop).toMatchObject({ status: 'accepted', reasonCode: 'interrupt_pending_dispatch' });
+
+    await expect(begin(setup.harness, setup.session.nativeSessionId)).rejects.toMatchObject({
+      reasonCode: 'session_switch_active_execution'
+    });
+    expect(setup.portState.rebindCalls).toBe(0);
+
+    setup.readRelease.resolve();
+    const receipt = await startingSettled;
+    expect(receipt).toMatchObject({
+      status: 'rejected',
+      reasonCode: 'interrupted_before_dispatch'
+    });
+    expect(setup.portState.rebindCalls).toBe(0);
+    expect(setup.portState.promptCalls).toBe(0);
+    expect(setup.harness.store.getSessionClaim(setup.session.nativeSessionId)).toBeUndefined();
+
+    const fence = await begin(setup.harness, setup.session.nativeSessionId);
+    await setup.harness.facade.releaseSessionSwitch({
+      operationId: fence.operationId,
+      fenceId: fence.fenceId,
+      reference: reference(setup.harness, setup.session.nativeSessionId)
+    });
+    await setup.execution.dispose();
+    await setup.harness.manager.dispose();
+    setup.harness.db.close();
+  });
+
+  it('keeps the claim through a dispatched rebind and stops before prompt', async () => {
+    const setup = await switchExecutionHarness({ rebindGate: true });
+    const operationId = randomUUID();
+    const starting = setup.start(operationId);
+    const startingSettled = starting.then(
+      (receipt) => receipt,
+      (error: unknown) => error
+    );
+    await setup.rebindStarted.promise;
+    const execution = setup.harness.store.getExecutionByOperation(operationId)!;
+    const stop = await setup.execution.interrupt(execution.executionId, randomUUID());
+    expect(stop).toMatchObject({ status: 'accepted', reasonCode: 'interrupt_pending_dispatch' });
+
+    await expect(begin(setup.harness, setup.session.nativeSessionId)).rejects.toMatchObject({
+      reasonCode: 'session_switch_active_execution'
+    });
+    expect(setup.portState.rebindCalls).toBe(1);
+
+    setup.rebindRelease.resolve();
+    const receipt = await startingSettled;
+    expect(receipt).toMatchObject({
+      status: 'rejected',
+      reasonCode: 'interrupted_before_dispatch'
+    });
+    expect(setup.portState.promptCalls).toBe(0);
+    expect(setup.harness.store.getSessionClaim(setup.session.nativeSessionId)).toBeUndefined();
+
+    const fence = await begin(setup.harness, setup.session.nativeSessionId);
+    await setup.harness.facade.releaseSessionSwitch({
+      operationId: fence.operationId,
+      fenceId: fence.fenceId,
+      reference: reference(setup.harness, setup.session.nativeSessionId)
+    });
+    await setup.execution.dispose();
+    await setup.harness.manager.dispose();
+    setup.harness.db.close();
+  });
+
   it('keeps a persisted claim visible to a second SQLite connection and releases only by exact id', async () => {
     const root = temporaryDirectory();
     temporaryDirectories.push(root);
@@ -819,7 +1329,7 @@ describe('S2-B2-R Runtime single-session switch fence', () => {
     const first = await openHarness({ root, file });
     const { session } = await first.prepareUsed();
     const operationId = randomUUID();
-    await begin(first, session.nativeSessionId, operationId);
+    const fence = await begin(first, session.nativeSessionId, operationId);
 
     const secondDb = new Database(file);
     const secondStore = new RuntimeStore(secondDb as unknown as RuntimeDatabase);
@@ -850,22 +1360,24 @@ describe('S2-B2-R Runtime single-session switch fence', () => {
     expect(
       await secondFacade.releaseSessionSwitch({
         operationId,
+        fenceId: fence.fenceId,
         reference: reference(first, session.nativeSessionId)
       })
-    ).toEqual({ fenceId: operationId, released: true });
+    ).toEqual({ fenceId: fence.fenceId, released: true });
 
     const next = randomUUID();
-    await secondFacade.beginSessionSwitch({
+    const nextFence = await secondFacade.beginSessionSwitch({
       operationId: next,
       reference: reference(first, session.nativeSessionId),
       expectedScopeId: SCOPE_ID
     });
     expect(secondStore.getSessionClaim(session.nativeSessionId)).toEqual({
-      claimId: next,
+      claimId: nextFence.fenceId,
       kind: 'switch'
     });
     await secondFacade.releaseSessionSwitch({
       operationId: next,
+      fenceId: nextFence.fenceId,
       reference: reference(first, session.nativeSessionId)
     });
 
@@ -925,7 +1437,7 @@ describe('S2-B2-R Runtime single-session switch fence', () => {
     );
 
     const switchId = randomUUID();
-    await begin(harness, session.nativeSessionId, switchId);
+    const fence = await begin(harness, session.nativeSessionId, switchId);
 
     // Same operation/request hash returns the persisted operation without
     // taking a new claim or dispatching Native work.
@@ -936,6 +1448,7 @@ describe('S2-B2-R Runtime single-session switch fence', () => {
 
     await harness.facade.releaseSessionSwitch({
       operationId: switchId,
+      fenceId: fence.fenceId,
       reference: reference(harness, session.nativeSessionId)
     });
     await harness.manager.dispose();

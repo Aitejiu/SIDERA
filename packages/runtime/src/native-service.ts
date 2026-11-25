@@ -109,6 +109,11 @@ function assertSwitchUuid(value: unknown, field: string): asserts value is strin
   }
 }
 
+/** The S2-B2-R first slice is pinned to the exact verified OpenCode version. */
+function isExactSwitchVersion(value: string | undefined): boolean {
+  return /^v?2\.2\.7$/.test((value ?? '').trim());
+}
+
 export function accessibleWorkspace(value: string): string {
   if (!path.isAbsolute(value)) {
     throw new RuntimeModuleError(
@@ -303,19 +308,12 @@ export interface SessionSwitchFence {
     readonly idleAt: number;
     readonly outcome: 'succeeded' | 'failed' | 'interrupted';
   };
-  readonly checks: {
-    readonly foregroundActive: false;
-    readonly backgroundJobs: 0;
-    readonly inboxItems: 0;
-    readonly permissionRequests: 0;
-    readonly runningCompactions: 0;
-    readonly runningShells: 0;
-    readonly scheduledRetry: false;
-  };
 }
 
 export interface SessionSwitchReleaseRequest {
   readonly operationId: Uuid;
+  /** Exact claim generation returned by beginSessionSwitch. */
+  readonly fenceId: Uuid;
   readonly reference: NativeSessionRef;
 }
 
@@ -2221,10 +2219,15 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         this.#sessionSwitchRef(row.nativeSessionId)
       );
     }
+    const installation = this.#switchInstallation(row);
 
+    // A fresh generation per acquisition prevents a late completion from
+    // aliasing a newer holder that reused the caller's operation id.
+    const fenceId = this.#idFactory();
+    assertSwitchUuid(fenceId, 'switch.fenceId');
     const claim = this.#store.tryClaimSessionSwitch({
       nativeSessionId: row.nativeSessionId,
-      claimId: request.operationId,
+      claimId: fenceId,
       runtimeId: this.#runtimeId,
       scopeId: request.expectedScopeId,
       now: this.#now()
@@ -2237,6 +2240,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       // The claim is held before any native await. The read itself must not
       // create a Session, prepare, prompt, wait, or read a credential.
       const context = this.#ownedContext(row);
+      const initialInfo = await this.#readSwitchInfo(row, context);
       const first = await this.#withSwitchDeadline(row.nativeSessionId, () =>
         this.#readSessionSwitchFacts(row, context.client)
       );
@@ -2279,10 +2283,32 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
           this.#sessionSwitchRef(row.nativeSessionId)
         );
       }
-      if (!this.#store.getSessionSwitchClaim(row.nativeSessionId, request.operationId)) {
+      const finalInfo = await this.#readSwitchInfo(row, currentContext);
+      if (finalInfo.version !== initialInfo.version || finalInfo.pid !== initialInfo.pid) {
         throw new RuntimeModuleError(
           'runtime_unavailable',
-          'The switch claim is no longer held by this operation.',
+          'The native installation version changed during the switch fence.',
+          'session_switch_version_changed',
+          this.#sessionSwitchRef(row.nativeSessionId)
+        );
+      }
+      const currentInstallation = this.#store.getInstallation(row.runtimeId);
+      if (
+        !currentInstallation ||
+        currentInstallation.version !== installation.version ||
+        currentInstallation.executablePath !== installation.executablePath
+      ) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The registered native installation changed during the switch fence.',
+          'session_switch_installation_changed',
+          this.#sessionSwitchRef(row.nativeSessionId)
+        );
+      }
+      if (!this.#store.getSessionSwitchClaim(row.nativeSessionId, fenceId)) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The switch claim is no longer held by this acquisition.',
           'session_switch_claim_lost',
           this.#sessionSwitchRef(row.nativeSessionId)
         );
@@ -2297,7 +2323,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         );
       }
       return {
-        fenceId: request.operationId,
+        fenceId,
         operationId: request.operationId,
         runtimeId: row.runtimeId,
         scopeId: row.scopeId,
@@ -2307,23 +2333,14 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
           busyAt: second.busyAt,
           idleAt: second.idleAt,
           outcome: second.outcome
-        },
-        checks: {
-          foregroundActive: false,
-          backgroundJobs: 0,
-          inboxItems: 0,
-          permissionRequests: 0,
-          runningCompactions: 0,
-          runningShells: 0,
-          scheduledRetry: false
         }
       };
     } catch (error) {
-      // Only this operation's exact claim may be cleared. A release failure
-      // leaves the claim for attributable reconciliation; it never clears a
-      // third-party or newer claim.
+      // Only this exact acquisition's claim may be cleared. A late completion
+      // never releases a newer generation even when the caller reused its
+      // operation id.
       try {
-        this.#store.releaseSessionSwitchClaim(row.nativeSessionId, request.operationId);
+        this.#store.releaseSessionSwitchClaim(row.nativeSessionId, fenceId);
       } catch {
         // Preserve the original refusal/unknown result.
       }
@@ -2335,10 +2352,11 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     request: SessionSwitchReleaseRequest
   ): Promise<SessionSwitchRelease> {
     assertSwitchUuid(request.operationId, 'switch.operationId');
+    assertSwitchUuid(request.fenceId, 'switch.fenceId');
     const row = this.#sessionSwitchRow(request.reference);
     return {
-      fenceId: request.operationId,
-      released: this.#store.releaseSessionSwitchClaim(row.nativeSessionId, request.operationId)
+      fenceId: request.fenceId,
+      released: this.#store.releaseSessionSwitchClaim(row.nativeSessionId, request.fenceId)
     };
   }
 
@@ -2385,6 +2403,68 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     return row;
   }
 
+  #switchInstallation(row: RuntimeSessionRow): RuntimeInstallation {
+    const installation = this.#store.getInstallation(row.runtimeId);
+    if (
+      !installation ||
+      installation.runtimeId !== row.runtimeId ||
+      installation.kind !== 'opencode'
+    ) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The registered native installation is not available for the switch fence.',
+        'session_switch_installation_unavailable',
+        this.#sessionSwitchRef(row.nativeSessionId)
+      );
+    }
+    if (!isExactSwitchVersion(installation.version)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The switch fence requires the exact verified OpenCode 2.2.7 installation.',
+        'session_switch_version_unsupported',
+        this.#sessionSwitchRef(row.nativeSessionId)
+      );
+    }
+    return installation;
+  }
+
+  async #readSwitchInfo(
+    row: RuntimeSessionRow,
+    context: { readonly client: OpenCodeHttpClient; readonly process: ManagedProcess }
+  ): Promise<{ readonly version: string; readonly pid: number }> {
+    let info: { readonly version: string; readonly pid: number };
+    try {
+      info = await context.client.info();
+    } catch (error) {
+      if (error instanceof OpenCodeApiError && error.status !== 401 && error.status !== 403) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The native installation version could not be read for the switch fence.',
+          'session_switch_version_unavailable',
+          this.#sessionSwitchRef(row.nativeSessionId)
+        );
+      }
+      throw error;
+    }
+    if (!isExactSwitchVersion(info.version)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The selected native process is not the exact verified OpenCode 2.2.7 version.',
+        'session_switch_version_unsupported',
+        this.#sessionSwitchRef(row.nativeSessionId)
+      );
+    }
+    if (info.pid !== context.process.pid) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native process identity did not match the managed process.',
+        'session_switch_process_changed',
+        this.#sessionSwitchRef(row.nativeSessionId)
+      );
+    }
+    return { version: info.version, pid: info.pid };
+  }
+
   async #readSessionSwitchFacts(
     row: RuntimeSessionRow,
     client: OpenCodeHttpClient
@@ -2393,41 +2473,6 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     readonly idleAt: number;
     readonly outcome: 'succeeded' | 'failed' | 'interrupted';
   }> {
-    const native = await client.getSession(row.nativeSessionId);
-    if (
-      !this.#sessionIdentityMatches(row, native) ||
-      native.location.directory !== row.directory
-    ) {
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        'The owned native Session did not match its recorded identity or directory.',
-        'session_switch_identity_mismatch',
-        this.#sessionSwitchRef(row.nativeSessionId)
-      );
-    }
-    if (
-      native.outcome === undefined ||
-      native.time.busy === undefined ||
-      native.time.idle === undefined
-    ) {
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        'The native Session has no complete terminal idle watermark.',
-        'session_switch_idle_unverified',
-        this.#sessionSwitchRef(row.nativeSessionId)
-      );
-    }
-    // A new execution can start within the same millisecond as the previous
-    // terminal. Equality is therefore not a safe idle fact.
-    if (native.time.idle <= native.time.busy) {
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        'The native Session is busy or its idle watermark is not strictly newer than its last start.',
-        'session_switch_native_busy',
-        this.#sessionSwitchRef(row.nativeSessionId)
-      );
-    }
-
     const active = await this.#readSwitchNative(row, 'active', () =>
       client.listActiveSessions()
     );
@@ -2472,6 +2517,18 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         'runtime_unavailable',
         'The native Session still has a pending permission request.',
         'session_switch_approval_pending',
+        this.#sessionSwitchRef(row.nativeSessionId)
+      );
+    }
+
+    const forms = await this.#readSwitchNative(row, 'form', () =>
+      client.listForms(row.nativeSessionId)
+    );
+    if (forms.length > 0) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native Session still has a pending form.',
+        'session_switch_form_pending',
         this.#sessionSwitchRef(row.nativeSessionId)
       );
     }
@@ -2532,6 +2589,51 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       );
     }
 
+    // Read the lifecycle watermark last so each pass brackets the other
+    // inventories rather than sampling before them.
+    const native = await client.getSession(row.nativeSessionId);
+    if (
+      !this.#sessionIdentityMatches(row, native) ||
+      native.location.directory !== row.directory
+    ) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The owned native Session did not match its recorded identity or directory.',
+        'session_switch_identity_mismatch',
+        this.#sessionSwitchRef(row.nativeSessionId)
+      );
+    }
+    if (native.revert !== undefined) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native Session still has a staged revert.',
+        'session_switch_revert_pending',
+        this.#sessionSwitchRef(row.nativeSessionId)
+      );
+    }
+    if (
+      native.outcome === undefined ||
+      native.time.busy === undefined ||
+      native.time.idle === undefined
+    ) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native Session has no complete terminal idle watermark.',
+        'session_switch_idle_unverified',
+        this.#sessionSwitchRef(row.nativeSessionId)
+      );
+    }
+    // A new execution can start within the same millisecond as the previous
+    // terminal. Equality is therefore not a safe idle fact.
+    if (native.time.idle <= native.time.busy) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native Session is busy or its idle watermark is not strictly newer than its last start.',
+        'session_switch_native_busy',
+        this.#sessionSwitchRef(row.nativeSessionId)
+      );
+    }
+
     return {
       busyAt: native.time.busy,
       idleAt: native.time.idle,
@@ -2541,7 +2643,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
 
   async #readSwitchNative<T>(
     row: RuntimeSessionRow,
-    operation: 'active' | 'background' | 'inbox' | 'approval' | 'tail',
+    operation: 'active' | 'background' | 'inbox' | 'approval' | 'form' | 'tail',
     read: () => Promise<T>
   ): Promise<T> {
     try {

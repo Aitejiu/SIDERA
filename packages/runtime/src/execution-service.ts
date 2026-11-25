@@ -302,6 +302,7 @@ export class RuntimeExecutionService {
   readonly #recoveryControllers = new Map<string, AbortController>();
   readonly #ownedExecutions = new Set<string>();
   readonly #prompting = new Set<string>();
+  readonly #dispatching = new Set<string>();
   #closing = false;
 
   constructor(options: RuntimeExecutionServiceOptions) {
@@ -551,6 +552,7 @@ export class RuntimeExecutionService {
     request: RuntimeExecutionRequest,
     text: string
   ): Promise<ExecutionStartReceipt> {
+    this.#dispatching.add(executionId);
     try {
       await this.#dispatch(executionId, request, text);
     } catch (error) {
@@ -599,6 +601,8 @@ export class RuntimeExecutionService {
         this.#now()
       );
       return receipt;
+    } finally {
+      this.#dispatching.delete(executionId);
     }
     const stored = this.#store.getOperation(request.operationId);
     if (stored === undefined) {
@@ -706,11 +710,13 @@ export class RuntimeExecutionService {
     });
 
     if (execution.nativeInputId === undefined || execution.state === 'preparing') {
-      // Nothing has been accepted by Native yet. The run loop will observe the
-      // persisted intent and never dispatch the prompt.
-      if (this.#prompting.has(executionId)) {
-        // Keep the intent 'requested'; the turn loop observes it immediately
-        // after the prompt response and issues the native interrupt.
+      // Nothing has been accepted by Native yet. If preparation/rebind is
+      // still in flight, keep the claim and let that path observe the intent;
+      // otherwise the turn loop will never dispatch the prompt.
+      if (
+        (this.#dispatching.has(executionId) && execution.nativeSessionId !== undefined) ||
+        this.#prompting.has(executionId)
+      ) {
         return { operationId, status: 'accepted', reasonCode: 'interrupt_pending_dispatch' };
       }
       this.#finish(executionId, 'interrupted', 'interrupted_before_dispatch', {
@@ -2607,7 +2613,24 @@ export class RuntimeExecutionService {
     const existingSessionId = request.nativeSessionRef?.sessionId;
     let session: RuntimeNativeSession;
     if (existingSessionId !== undefined) {
-      session = await this.#rebindOwnedSession(preparation, request, workspaceDirectory);
+      const rebind = await this.#rebindOwnedSession(
+        executionId,
+        preparation,
+        request,
+        workspaceDirectory
+      );
+      if (rebind.kind === 'interrupted') {
+        this.#finishIfActive(executionId, 'interrupted', 'interrupted_before_dispatch');
+        this.#recordReceipt(
+          request.operationId,
+          executionId,
+          'rejected',
+          'interrupted_before_dispatch'
+        );
+        this.#store.releaseExecutionClaim(executionId, this.#now());
+        return;
+      }
+      session = rebind.session;
     } else {
       session = await this.#nativeSessions.createSession({
         preparationId: preparation.preparationId,
@@ -2719,10 +2742,14 @@ export class RuntimeExecutionService {
   }
 
   async #rebindOwnedSession(
+    executionId: string,
     preparation: RuntimePreparation,
     request: RuntimeExecutionRequest,
     workspaceDirectory: string
-  ): Promise<RuntimeNativeSession> {
+  ): Promise<
+    | { readonly kind: 'session'; readonly session: RuntimeNativeSession }
+    | { readonly kind: 'interrupted' }
+  > {
     const sessionId = request.nativeSessionRef!.sessionId;
     const owned = this.#store.getSession(sessionId);
     if (!owned) {
@@ -2740,6 +2767,7 @@ export class RuntimeExecutionService {
       );
     }
     const port = await this.#ports.openExecutionPort(sessionId, preparation.preparationId);
+    if (this.#dispatchInterrupted(executionId)) return { kind: 'interrupted' };
     let native: NativeSessionInfo;
     try {
       native = await port.readSession();
@@ -2756,6 +2784,7 @@ export class RuntimeExecutionService {
         status === 404 ? 'session_reconcile_not_found' : 'session_reconcile_failed'
       );
     }
+    if (this.#dispatchInterrupted(executionId)) return { kind: 'interrupted' };
     const metadata = native.metadata ?? {};
     if (
       metadata.owner !== 'workbench' ||
@@ -2793,6 +2822,7 @@ export class RuntimeExecutionService {
       owned.model.variant !== preparation.model.variant ||
       owned.agentId !== preparation.agentId;
     if (needsRebind) {
+      if (this.#dispatchInterrupted(executionId)) return { kind: 'interrupted' };
       try {
         await port.rebind({
           model: preparation.model,
@@ -2850,21 +2880,33 @@ export class RuntimeExecutionService {
       }
     }
     return {
-      nativeSessionId: owned.nativeSessionId,
-      authSource:
-        preparation.authSource === 'native_current'
-          ? 'native_current'
-          : 'workbench_credential',
-      runtimeId: owned.runtimeId,
-      scopeId: owned.scopeId,
-      snapshotHash: preparation.snapshotHash,
-      directory: workspaceDirectory,
-      model: preparation.model,
-      agentId: preparation.agentId,
-      title: owned.title,
-      createdAt: owned.createdAt,
-      status: 'ready'
+      kind: 'session',
+      session: {
+        nativeSessionId: owned.nativeSessionId,
+        authSource:
+          preparation.authSource === 'native_current'
+            ? 'native_current'
+            : 'workbench_credential',
+        runtimeId: owned.runtimeId,
+        scopeId: owned.scopeId,
+        snapshotHash: preparation.snapshotHash,
+        directory: workspaceDirectory,
+        model: preparation.model,
+        agentId: preparation.agentId,
+        title: owned.title,
+        createdAt: owned.createdAt,
+        status: 'ready'
+      }
     };
+  }
+
+  #dispatchInterrupted(executionId: string): boolean {
+    const current = this.#store.getExecution(executionId);
+    return (
+      current === undefined ||
+      isTerminal(current.state) ||
+      current.interruptStatus === 'requested'
+    );
   }
 
   async #run(

@@ -61,6 +61,8 @@ export interface NativeSessionInfo {
   readonly metadata?: Readonly<Record<string, unknown>>;
   /** undefined = field absent, null = explicit Session-level inheritance. */
   readonly permissions?: readonly NativePermissionRule[] | null;
+  /** Present while a native revert is staged for this Session. */
+  readonly revert?: Readonly<Record<string, unknown>>;
   readonly time: {
     readonly created: number;
     readonly updated: number;
@@ -291,6 +293,7 @@ export function parseSessionInfo(value: unknown): NativeSessionInfo {
       : record.permissions === null
         ? null
         : parsePermissionRules(record.permissions);
+  const revert = isRecord(record.revert) ? record.revert : undefined;
   const outcome =
     record.outcome === 'succeeded' || record.outcome === 'failed' || record.outcome === 'interrupted'
       ? record.outcome
@@ -304,6 +307,7 @@ export function parseSessionInfo(value: unknown): NativeSessionInfo {
     ...(subpath === undefined ? {} : { subpath }),
     ...(metadata === undefined ? {} : { metadata }),
     ...(permissions === undefined ? {} : { permissions }),
+    ...(revert === undefined ? {} : { revert }),
     ...(outcome === undefined ? {} : { outcome })
   };
 }
@@ -723,6 +727,27 @@ export interface NativeInboxItem {
   readonly sessionID: string;
   readonly type: string;
   readonly timeCreated?: number;
+}
+
+export interface NativeForm {
+  readonly id: string;
+  readonly sessionID: string;
+  readonly title: string;
+}
+
+export function parseFormList(value: unknown): readonly NativeForm[] {
+  const response = requireRecord(value, 'response');
+  if (!Array.isArray(response.data)) {
+    throw new OpenCodeProtocolError('response.data', 'expected an array');
+  }
+  return response.data.map((item, index) => {
+    const form = requireRecord(item, `form[${index}]`);
+    return {
+      id: requireString(form.id, `form[${index}].id`),
+      sessionID: requireString(form.sessionID, `form[${index}].sessionID`),
+      title: requireString(form.title, `form[${index}].title`)
+    };
+  });
 }
 
 export function parseInboxList(value: unknown): readonly NativeInboxItem[] {
