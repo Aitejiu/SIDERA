@@ -51,6 +51,7 @@ const result = {
   mcp: null,
   mcpEarlyExit: null,
   closeRejection: null,
+  closeTimeout: null,
   discovery: null,
   registration: null,
   factory: null
@@ -155,19 +156,19 @@ function spawnSentinel() {
   });
 }
 
-async function closeOwned(module, sentinel, childPids) {
+async function closeOwned(module, sentinel, timeoutMs = 10000) {
   let closeError;
+  const closePromise = module.close();
+  closePromise.catch(() => undefined);
   try {
-    await withTimeout(module.close(), 10000, 'module close');
+    await withTimeout(closePromise, timeoutMs, 'module close');
   } catch (error) {
     closeError = error;
   }
-  const gone = await waitGone(childPids);
   const sentinelAlive = pidAlive(sentinel.pid);
   sentinel.kill('SIGKILL');
   await waitGone([sentinel.pid]);
-  if (closeError !== undefined) throw closeError;
-  return { gone, sentinelAlive };
+  return { closeError, sentinelAlive };
 }
 
 async function allEvents(runtime, executionId) {
@@ -223,6 +224,7 @@ async function opencodeRun() {
     streamReadyTimeoutMs: 12000
   });
   let sentinel;
+  let closeAttempted = false;
   try {
     const installation = await module.installations.register({
       executablePath: fixtureOpencode,
@@ -251,22 +253,22 @@ async function opencodeRun() {
     }, 15000, 'opencode terminal');
     const events = await allEvents(module, started.executionId);
     const original = await module.executions.getOperation(request.operationId);
-    if (
-      original?.operationId !== started.operationId ||
-      original?.executionId !== started.executionId
-    ) {
-      throw new Error('opencode operation readback changed identity');
-    }
     const duplicate = await module.executions.start(request);
+    const receiptStatus = [started.status, original.status, duplicate.status];
     if (
-      duplicate.operationId !== started.operationId ||
-      duplicate.executionId !== started.executionId
+      started.operationId !== request.operationId ||
+      original?.operationId !== request.operationId ||
+      duplicate.operationId !== request.operationId ||
+      original?.executionId !== started.executionId ||
+      duplicate.executionId !== started.executionId ||
+      receiptStatus.some((status) => status !== 'accepted')
     ) {
-      throw new Error('duplicate opencode operation changed identity');
+      throw new Error('opencode operation receipt changed status or identity');
     }
     sentinel = spawnSentinel();
     const sentinelPid = sentinel.pid;
-    const closed = await closeOwned(module, sentinel, []);
+    const closed = await closeOwned(module, sentinel);
+    closeAttempted = true;
     sentinel = undefined;
     const statePath = [dataRoot, workspace]
       .map((directory) => path.join(directory, 'opencode-fixture-state.json'))
@@ -298,6 +300,7 @@ async function opencodeRun() {
       terminalOutcome: terminalEvents[0]?.data?.outcome ?? null,
       contiguous,
       duplicateSameIdentity: true,
+      receiptStatus,
       nativePrompts: fixtureState.prompts,
       nativeSessions: fixtureState.sessions,
       nativeSessionId,
@@ -324,13 +327,16 @@ async function opencodeRun() {
       childGone === false ||
       !closed.sentinelAlive ||
       spawnMarkerPaths.length !== 1 ||
-      snapshot.contractVersion !== WORKBENCH_CONTRACT_VERSION
+      snapshot.contractVersion !== WORKBENCH_CONTRACT_VERSION ||
+      closed.closeError !== undefined
     ) {
       throw new Error('opencode journey did not meet terminal/session/cleanup invariants');
     }
   } finally {
     if (sentinel !== undefined) sentinel.kill('SIGKILL');
-    await module.close().catch(() => undefined);
+    if (!closeAttempted) {
+      await withTimeout(module.close(), 2000, 'opencode cleanup close').catch(() => undefined);
+    }
     db.close();
   }
 }
@@ -362,6 +368,7 @@ async function codexRun() {
     metadataTimeoutMs: 5000
   });
   let sentinel;
+  let closeAttempted = false;
   try {
     const installation = await module.installations.register({
       executablePath: fixtureCodex,
@@ -394,22 +401,22 @@ async function codexRun() {
     }, 15000, 'codex terminal');
     const events = await allEvents(module, started.executionId);
     const original = await module.executions.getOperation(request.operationId);
-    if (
-      original?.operationId !== started.operationId ||
-      original?.executionId !== started.executionId
-    ) {
-      throw new Error('codex operation readback changed identity');
-    }
     const duplicate = await module.executions.start(request);
+    const receiptStatus = [started.status, original.status, duplicate.status];
     if (
-      duplicate.operationId !== started.operationId ||
-      duplicate.executionId !== started.executionId
+      started.operationId !== request.operationId ||
+      original?.operationId !== request.operationId ||
+      duplicate.operationId !== request.operationId ||
+      original?.executionId !== started.executionId ||
+      duplicate.executionId !== started.executionId ||
+      receiptStatus.some((status) => status !== 'accepted')
     ) {
-      throw new Error('duplicate codex operation changed identity');
+      throw new Error('codex operation receipt changed status or identity');
     }
     sentinel = spawnSentinel();
     const sentinelPid = sentinel.pid;
-    const closed = await closeOwned(module, sentinel, []);
+    const closed = await closeOwned(module, sentinel);
+    closeAttempted = true;
     sentinel = undefined;
     const stateFiles = [
       path.join(dataRoot, 'codex-fixture-state.jsonl'),
@@ -444,6 +451,7 @@ async function codexRun() {
       terminalOutcome: terminalEvents[0]?.data?.outcome ?? null,
       contiguous,
       duplicateSameIdentity: true,
+      receiptStatus,
       nativeTurns: turns,
       nativeReads: reads,
       nativeChildren: pids.length,
@@ -468,13 +476,16 @@ async function codexRun() {
       !closed.sentinelAlive ||
       nativeSessionId !== 'thread-fixture' ||
       stateFiles.length === 0 ||
-      snapshot.contractVersion !== WORKBENCH_CONTRACT_VERSION
+      snapshot.contractVersion !== WORKBENCH_CONTRACT_VERSION ||
+      closed.closeError !== undefined
     ) {
       throw new Error('codex journey did not meet terminal/session/cleanup invariants');
     }
   } finally {
     if (sentinel !== undefined) sentinel.kill('SIGKILL');
-    await module.close().catch(() => undefined);
+    if (!closeAttempted) {
+      await withTimeout(module.close(), 2000, 'codex cleanup close').catch(() => undefined);
+    }
     db.close();
   }
 }
@@ -527,6 +538,9 @@ async function runMcpLauncher(options) {
     child.once('error', (error) => resolve({ error }));
     child.once('exit', (code, signal) => resolve({ code, signal }));
   });
+  const closePromise = new Promise((resolve) => {
+    child.once('close', (code, signal) => resolve({ code, signal }));
+  });
   try {
     const summaryWait = waitFor(
       () => existsSync(summaryPath) ? true : undefined,
@@ -547,8 +561,7 @@ async function runMcpLauncher(options) {
     } catch (error) {
       throw new Error(`mcp stdin write failed: ${error instanceof Error ? error.message : String(error)}`);
     }
-    const exit = await withTimeout(exitPromise, 5000, 'mcp launcher exit');
-    if (exit.error !== undefined) throw exit.error;
+    const exit = await withTimeout(closePromise, 5000, 'mcp launcher close');
     if (stdinError !== undefined) throw stdinError;
     return { launcher, digest, exit, stdout, stderr };
   } catch (error) {
@@ -687,24 +700,38 @@ async function mcpEarlyExitRun() {
 async function closeRejectionRun() {
   const sentinel = spawnSentinel();
   const sentinelPid = sentinel.pid;
-  let caught;
-  try {
-    await closeOwned({
-      close: async () => {
-        throw new Error('synthetic close rejection');
-      }
-    }, sentinel, []);
-  } catch (error) {
-    caught = error;
-  }
+  const closed = await closeOwned({
+    close: async () => {
+      throw new Error('synthetic close rejection');
+    }
+  }, sentinel);
   const gone = await waitGone([sentinelPid]);
   result.closeRejection = {
-    detected: caught instanceof Error && caught.message === 'synthetic close rejection',
+    detected: closed.closeError instanceof Error &&
+      closed.closeError.message === 'synthetic close rejection',
     sentinelPid,
     sentinelGone: gone
   };
   if (!result.closeRejection.detected || !gone) {
     throw new Error('close-rejection sentinel cleanup failed');
+  }
+}
+
+async function closeTimeoutRun() {
+  const sentinel = spawnSentinel();
+  const sentinelPid = sentinel.pid;
+  const closed = await closeOwned({
+    close: () => new Promise(() => undefined)
+  }, sentinel, 200);
+  const gone = await waitGone([sentinelPid]);
+  result.closeTimeout = {
+    detected: closed.closeError instanceof Error &&
+      closed.closeError.message.includes('timed out: module close'),
+    sentinelPid,
+    sentinelGone: gone
+  };
+  if (!result.closeTimeout.detected || !gone) {
+    throw new Error('close-timeout sentinel cleanup failed');
   }
 }
 
@@ -761,6 +788,7 @@ async function securityRun() {
       (error) => ({
         status: 'rejected',
         error: {
+          runtimeModuleError: error instanceof RuntimeModuleError,
           name: error?.name ?? null,
           code: error?.code ?? null,
           reasonCode: error?.reasonCode ?? null,
@@ -866,6 +894,7 @@ async function securityRun() {
   };
   if (
     deniedResult.status !== 'rejected' ||
+    deniedResult.error?.runtimeModuleError !== true ||
     deniedResult.error?.name !== 'RuntimeModuleError' ||
     deniedResult.error?.code !== 'runtime_unavailable' ||
     deniedResult.error?.reasonCode !== 'synthetic_authorization_denied' ||
@@ -931,18 +960,23 @@ async function discoveryRun() {
   const appCandidate = observed.candidates.find(
     (candidate) => candidate.kind === 'codex' && candidate.executablePath === expectedApp
   );
-  const pathCandidates = ['opencode', 'codex', 'claude', 'pi'].map((name) => {
-    const expected = realpathSync(path.join(bin1, name));
-    const candidate = observed.candidates.find(
-      (entry) => entry.kind === name && entry.executablePath === expected
-    );
-    return {
+  const expectedCandidates = [
+    ...['opencode', 'codex', 'claude', 'pi'].map((name) => ({
       kind: name,
-      expectedPath: expected,
-      found: candidate !== undefined,
-      source: candidate?.source ?? null
-    };
-  });
+      path: realpathSync(path.join(bin1, name)),
+      source: 'path'
+    })),
+    { kind: 'codex', path: realpathSync(path.join(bin2, 'codex')), source: 'path' },
+    { kind: 'codex', path: expectedApp, source: 'mac_app_bundle' }
+  ];
+  const candidateKey = (entry) => `${entry.kind}\0${entry.path}\0${entry.source}`;
+  const observedCandidates = observed.candidates
+    .map((entry) => ({ kind: entry.kind, path: entry.executablePath, source: entry.source }))
+    .sort((left, right) => candidateKey(left).localeCompare(candidateKey(right)));
+  const expectedCandidateSet = expectedCandidates
+    .sort((left, right) => candidateKey(left).localeCompare(candidateKey(right)));
+  const candidateSetMatches =
+    JSON.stringify(observedCandidates) === JSON.stringify(expectedCandidateSet);
 
   const sparseBin = path.join(base, 'sparse-bin');
   mkdirSync(sparseBin, { recursive: true, mode: 0o700 });
@@ -1001,7 +1035,9 @@ async function discoveryRun() {
       path: appCandidate?.executablePath ?? null,
       source: appCandidate?.source ?? null
     },
-    pathCandidates,
+    expectedCandidates: expectedCandidateSet,
+    observedCandidates,
+    candidateSetMatches,
     sparse: {
       status: sparseResult.status,
       candidateCount: sparseResult.candidates.length,
@@ -1028,7 +1064,8 @@ async function discoveryRun() {
     shellLookups !== 0 ||
     existsSync(marker) ||
     observed.candidates.some((candidate) => candidate.version !== null) ||
-    pathCandidates.some((candidate) => !candidate.found || candidate.source !== 'path') ||
+    observed.candidates.length !== 6 ||
+    !candidateSetMatches ||
     appCandidate?.source !== 'mac_app_bundle' ||
     appCandidate?.executablePath !== expectedApp ||
     sparseResult.status !== 'complete' ||
@@ -1125,6 +1162,7 @@ try {
   if (fixtureMcp) await mcpRun();
   await mcpEarlyExitRun();
   await closeRejectionRun();
+  await closeTimeoutRun();
   await securityRun();
   await discoveryRun();
   await registrationRun();

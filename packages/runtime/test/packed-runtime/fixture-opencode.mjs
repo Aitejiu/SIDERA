@@ -8,6 +8,12 @@ import path from 'node:path';
 
 const PASSWORD = 'fixture-opencode-password';
 const SECRET_ENV_NAME = 'WORKBENCH_OPENCODE_MODEL_KEY';
+const spawnFile = path.join(process.cwd(), 'opencode-fixture-spawn.json');
+try {
+  writeFileSync(spawnFile, `${JSON.stringify({ pid: process.pid, spawnedAt: new Date().toISOString() })}\n`, { mode: 0o600 });
+} catch {
+  // The host treats an absent marker as no spawn; never affect protocol.
+}
 const args = process.argv.slice(2);
 const portIndex = args.indexOf('--port');
 const port = Number(portIndex >= 0 ? args[portIndex + 1] : 0);
@@ -57,13 +63,7 @@ const permissions = new Map();
 const subscribers = new Set();
 const seqs = new Map();
 const stateFile = path.join(process.cwd(), 'opencode-fixture-state.json');
-const spawnFile = path.join(process.cwd(), 'opencode-fixture-spawn.json');
 const fixtureState = { pid: process.pid, prompts: 0, requests: [], sessions: 0, sessionIds: [] };
-try {
-  writeFileSync(spawnFile, `${JSON.stringify({ pid: process.pid, spawnedAt: new Date().toISOString() })}\n`, { mode: 0o600 });
-} catch {
-  // The host treats an absent marker as no spawn; never affect protocol.
-}
 
 function persist() {
   try {

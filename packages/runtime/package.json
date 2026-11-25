@@ -17,8 +17,7 @@
   "scripts": {
     "build": "node scripts/build-macos-process-observer.mjs --clean && tsc -b && node scripts/build-macos-process-observer.mjs",
     "build:macos-process-observer": "node scripts/build-macos-process-observer.mjs",
-    "typecheck": "tsc -b",
-    "verify:packed": "node scripts/verify-packed-runtime.mjs"
+    "typecheck": "tsc -b"
   },
   "dependencies": {
     "yaml": "2.9.1"

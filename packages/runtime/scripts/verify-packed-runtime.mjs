@@ -22,7 +22,6 @@ import {
   mkdtempSync,
   lstatSync,
   readFileSync,
-  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync
@@ -136,16 +135,18 @@ function inRepo(value) {
 }
 
 function prepareOutDir() {
-  if (existsSync(outDir)) {
-    const entries = readdirSync(outDir);
-    if (entries.length > 0) {
+  mkdirSync(path.dirname(outDir), { recursive: true, mode: 0o700 });
+  try {
+    // Atomic exclusive claim: two verifiers cannot both own the same run.
+    mkdirSync(outDir, { mode: 0o700 });
+  } catch (error) {
+    if (error?.code === 'EEXIST') {
       return {
         ok: false,
-        error: `--out directory is not empty; use a new directory: ${outDir}`
+        error: `--out path already exists; use a new path: ${outDir}`
       };
     }
-  } else {
-    mkdirSync(outDir, { recursive: true, mode: 0o700 });
+    throw error;
   }
   result.outDir = path.relative(repoRoot, outDir);
   return { ok: true };

@@ -54,11 +54,19 @@ claim.
 
 ## Package-external verification
 
-From the repository root, choose a new or empty evidence directory (the
-verifier refuses to overwrite an existing run):
+From the repository root, choose a **new path** for evidence (the verifier
+atomically claims it and refuses an existing path). Start the verifier through
+an isolated environment so the outer shell does not apply personal npm config,
+`NODE_OPTIONS` or `NODE_PATH` before the script runs:
 
 ```sh
-npm run verify:packed -w @workbench/runtime -- --out /tmp/s1-verification-$(date +%s)
+S1_HOME="$(mktemp -d)"
+env -i \
+  PATH="$PATH" HOME="$S1_HOME" TMPDIR="$S1_HOME" \
+  LANG="${LANG:-}" LC_ALL="${LC_ALL:-}" \
+  NODE_OPTIONS='' NODE_PATH='' \
+  node packages/runtime/scripts/verify-packed-runtime.mjs \
+  --out "/tmp/s1-verification-$(date +%s)"
 ```
 
 The script builds and packs the current source, installs the tarball in a fresh
@@ -86,9 +94,10 @@ exercises:
 The fixture files live under `test/packed-runtime/` and are test tools, not
 production imports. They are synthetic; no user CLI, account, provider,
 credential, real project or Native Session is used. The host also checks a
-launcher that exits before its target and an injected `module.close()` failure
-to prove bounded cleanup. Evidence is written only to the requested new `--out`
-directory; rerunning the same directory is rejected before build.
+launcher that exits before its target and injected `module.close()` failure and
+timeout to prove bounded cleanup. Evidence is written only to the requested new
+`--out` path; an existing path is rejected before build, including a concurrent
+claim by another verifier.
 
 ## Limits
 

@@ -6,6 +6,15 @@ import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 
+const stateFile = path.join(process.cwd(), 'codex-fixture-state.jsonl');
+function persist(method = 'startup', extra = {}) {
+  try {
+    appendFileSync(stateFile, `${JSON.stringify({ pid: process.pid, method, ...extra })}\n`, { mode: 0o600 });
+  } catch {
+    // Fixture counters only.
+  }
+}
+persist();
 const args = process.argv.slice(2);
 if (args.includes('--version')) {
   console.log('0.170.0');
@@ -16,7 +25,6 @@ if (!(args.includes('app-server') && args.includes('stdio://'))) {
   process.exit(2);
 }
 
-const stateFile = path.join(process.cwd(), 'codex-fixture-state.jsonl');
 const threadFile = path.join(process.cwd(), 'codex-fixture-thread.json');
 function threadState() {
   try {
@@ -28,13 +36,6 @@ function threadState() {
 function saveThread(value) {
   const current = threadState();
   writeFileSync(threadFile, `${JSON.stringify({ ...current, ...value })}\n`, { mode: 0o600 });
-}
-function persist(method = 'startup', extra = {}) {
-  try {
-    appendFileSync(stateFile, `${JSON.stringify({ pid: process.pid, method, ...extra })}\n`, { mode: 0o600 });
-  } catch {
-    // Fixture counters only.
-  }
 }
 function send(value) {
   process.stdout.write(`${JSON.stringify(value)}\n`);
@@ -225,4 +226,3 @@ lines.on('line', (line) => {
 lines.on('close', () => process.exit(0));
 process.on('SIGTERM', () => process.exit(0));
 process.on('SIGINT', () => process.exit(0));
-persist();
