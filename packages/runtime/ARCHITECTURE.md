@@ -1,6 +1,6 @@
 # Runtime 接入模块
 
-更新：2026-11-18（W08 A1/A2 工程验收）。公共包 `@workbench/runtime`。
+更新：2026-11-25（S1 包外 Mac 验证；W08 A1/A2 工程验收仍有效）。公共包 `@workbench/runtime`。
 
 ## 所有权
 
@@ -45,6 +45,14 @@ W01 默认 gateway 明确返回 `runtime_unavailable` / `not_implemented`，不�
 - 官方 `build:backend`（含 `dev` 初始构建）与 Runtime workspace `build` 在 Darwin 上用本机 Command Line Tools 把 `native/macos-process-observer.c` 编译为与 dist 模块同目录的固定只读 helper `dist/macos-process-observer`；Linux 构建跳过并不保留 Darwin 产物。运行时不调用 clang/SDK，helper 从模块路径定位，不使用 cwd、PATH、descriptor 或环境重定向；失败构建会移除旧产物。
 - `process-observer.ts` 是 manager/launcher 共用的内部观察入口：Linux 读取 `/proc`；Darwin 调用 helper，使用 `PROC_PIDTBSDINFO` 的微秒启动字段和 `KERN_PROCARGS2` 的 argv SHA-256。helper 只观察自有 PID，不发送信号，不读取/输出环境或原始 argv；权限、短读、畸形、超时和跨采样不一致均为 `unknown`。
 - 同代 argv 变化、活进程身份不完整或 helper 不可用不能作为释放或发信号依据；不同启动代次只说明旧进程退出。Mac 启用 stdio MCP 前校验 helper；launcher 在 spawn 前取得 owner/wrapper 身份，spawn 后活 target 身份不明时走既有有界关闭路径，不进入正常 stdio 服务。Linux 的既有 `/proc`、持久记录和 descriptor 语义不变。
+
+## S1 包外 Mac 验证
+
+`scripts/verify-packed-runtime.mjs` 从固定源码构建、`npm pack --offline --ignore-scripts`，在仓库外临时消费者离线安装 tarball，只经根入口导入，检查 ESM、严格 NodeNext TypeScript、宿主自供 SQLite + `runtimeMigrations`，再运行合成协议。消费者不依赖 workspace symlink、源码路径、Chat/Catalog/Server 或 `NODE_PATH`；安装后的运行依赖只有锁定 `yaml@2.9.1`。
+
+`test/packed-runtime/` 是包外测试工具而非产品入口：`fixture-opencode.mjs` 是真实子进程 HTTP/SSE 对端，`fixture-codex.mjs` 是 stdio JSON-RPC app-server 对端，`fixture-mcp.mjs` 是受控 MCP target，`fixture-host.mjs` 用公开 `createRuntimeModule`/`RuntimeDatabase`/`RuntimeExecutionGateway` 组织执行。正常路径对 OpenCode/Codex 各做一次正式 `start`、事件/状态、重复 operation 同身份（原生 prompt/turn 计数仍为 1）和 `close`；同时检查自有 child PID 退出。MCP 使用包内 `mcp-stdio-launcher.js`，核对包内 observer 的 owner/wrapper/target identity、stdio 透传、尾帧和 target exit。发现路径覆盖四类、三份真正不同 Codex、链接别名折叠、零版本探针/登录 shell/执行；拒绝授权和 Codex 不支持资源路径分别证明零 spawn/prompt/secret 读取。
+
+该验证是合成 Native/Provider 对端，不是真实账号、真实模型或人工体验；只覆盖 Darwin arm64。Linux/第二 Mac 架构/远程和发布签名仍须另验。生产 `src`、`native`、原 build 脚本和根依赖不在 S1 修复清单内。
 
 ## 与 SIDERA 合同的语义映射
 
