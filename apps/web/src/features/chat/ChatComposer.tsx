@@ -46,6 +46,8 @@ interface ChatComposerProps {
   readonly disabled: boolean;
   readonly error: string | null;
   readonly blockedReason: string | null;
+  /** Role-switch readback pauses ordinary sends, not Chat-local commands. */
+  readonly allowLocalCommandsWhileBlocked?: boolean;
   readonly roleName: string;
 }
 
@@ -128,6 +130,7 @@ export function ChatComposer({
   disabled,
   error,
   blockedReason,
+  allowLocalCommandsWhileBlocked = false,
   roleName
 }: ChatComposerProps) {
   const composingRef = useRef(false);
@@ -169,17 +172,23 @@ export function ChatComposer({
   const attachmentsReady = attachments.every((attachment) => attachment.status === 'ready');
   const baseSendable =
     !disabled && !sending && blockedReason === null && attachmentsReady;
+  const canSendLocal =
+    !disabled &&
+    !sending &&
+    attachmentsReady &&
+    !localCommandConflict &&
+    (blockedReason === null || allowLocalCommandsWhileBlocked);
   const canSend =
-    baseSendable &&
-    (directoryIntent.kind === 'invalid'
-      ? false
-      : validDirectoryCommand
-        ? !directoryConflict
-        : localCommand !== null
-          ? !localCommandConflict
-          : commandLike
-            ? false
-            : trimmed !== '' || selectionConflict);
+    localCommand !== null
+      ? canSendLocal
+      : baseSendable &&
+        (directoryIntent.kind === 'invalid'
+          ? false
+          : validDirectoryCommand
+            ? !directoryConflict
+            : commandLike
+              ? false
+              : trimmed !== '' || selectionConflict);
   const canSendOrdinary =
     baseSendable &&
     commandLike &&
