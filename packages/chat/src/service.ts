@@ -29,6 +29,8 @@ import type {
   ChatRecord,
   ChatRecordsPage,
   ChatRenameRequest,
+  ChatRoleSwitchReceipt,
+  ChatRoleSwitchRequest,
   ChatRuntimePort,
   ChatService,
   ChatSettingsOverrides,
@@ -81,6 +83,7 @@ import {
   type ChatInputRow,
   type ChatRow,
   parsePriorityControlReceipt,
+  parseRoleSwitchReceipt,
   toChatSummary,
   toInputView
 } from './store.js';
@@ -136,6 +139,19 @@ function approvalRequestHash(input: {
     requestId: input.requestId,
     operationId: input.operationId,
     decision: input.decision
+  });
+}
+function roleSwitchRequestHash(input: {
+  readonly chatId: string;
+  readonly expectedRevision: number;
+  readonly roleId: string;
+}): string {
+  return hash({
+    action: 'role_switch',
+    version: 1,
+    chatId: input.chatId,
+    expectedRevision: input.expectedRevision,
+    roleId: input.roleId
   });
 }
 const DEFINITIVE_APPROVAL_REFUSALS: ReadonlySet<string> = new Set([
@@ -384,6 +400,224 @@ export class ChatServiceImpl implements ChatService {
     return toChatSummary(row);
   }
 
+  async switchRole(
+    chatId: string,
+    request: ChatRoleSwitchRequest
+  ): Promise<ChatRoleSwitchReceipt> {
+    this.#assertOpen();
+    assertUuid(chatId, 'chatId');
+    assertUuid(request.operationId, 'operationId');
+    assertUuid(request.roleId, 'roleId');
+    if (!Number.isInteger(request.expectedRevision) || request.expectedRevision < 1) {
+      throw new ChatModuleError(
+        'invalid_request',
+        "'expectedRevision' must be a positive integer.",
+        'invalid_request'
+      );
+    }
+    const requestHash = roleSwitchRequestHash({
+      chatId,
+      expectedRevision: request.expectedRevision,
+      roleId: request.roleId
+    });
+    // A committed operation is authoritative; an exact replay never re-reads
+    // the role or re-runs the idle checks.
+    const existing = this.#store.getControl(request.operationId);
+    if (existing !== undefined) {
+      if (
+        existing.kind !== 'role_switch' ||
+        existing.chatId !== chatId ||
+        existing.requestHash !== requestHash
+      ) {
+        throw new ChatModuleError(
+          'operation_conflict',
+          'The operation id was already used.',
+          'operation_conflict'
+        );
+      }
+      return this.#roleSwitchReplay(existing);
+    }
+    const chat = this.#chat(chatId);
+    if (chat.status === 'archived') {
+      throw new ChatModuleError(
+        'chat_archived',
+        'Archived chats cannot switch roles.',
+        'chat_archived'
+      );
+    }
+    if (chat.revision !== request.expectedRevision) {
+      throw new ChatModuleError('revision_conflict', 'Chat revision changed.', 'revision_conflict');
+    }
+    if (chat.queuePaused) {
+      throw new ChatModuleError('queue_paused', 'Resume the queue before switching roles.', 'queue_paused');
+    }
+    if (chat.roleId === request.roleId) {
+      throw new ChatModuleError('same_role', 'The chat already uses this role.', 'same_role');
+    }
+    if (this.#hasPreparingInput(chatId)) {
+      throw new ChatModuleError(
+        'chat_busy',
+        'An input is still being prepared for this chat.',
+        'input_in_flight'
+      );
+    }
+
+    let sourceRole: Awaited<ReturnType<ChatCatalogPort['getRole']>> | undefined;
+    let source: Awaited<ReturnType<ChatCatalogPort['resolveExecution']>> | undefined;
+    try {
+      sourceRole = await this.#catalog.getRole({ roleId: chat.roleId });
+      this.#assertOpen();
+      source = await this.#catalog.resolveExecution({
+        roleRef: { roleId: sourceRole.roleId, revision: sourceRole.revision }
+      });
+      this.#assertOpen();
+    } catch (error) {
+      if (this.#closed) {
+        throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
+      }
+      throw new ChatModuleError(
+        'runtime_incompatible',
+        'The current role installation cannot be confirmed.',
+        'runtime_incompatible'
+      );
+    }
+    if (sourceRole === undefined || source === undefined) {
+      throw new ChatModuleError(
+        'runtime_incompatible',
+        'The current role installation cannot be confirmed.',
+        'runtime_incompatible'
+      );
+    }
+
+    let targetRole: Awaited<ReturnType<ChatCatalogPort['getRole']>> | undefined;
+    try {
+      targetRole = await this.#catalog.getRole({ roleId: request.roleId });
+      this.#assertOpen();
+    } catch (error) {
+      if (this.#closed) {
+        throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
+      }
+      if (errorReason(error, '') === 'role_not_found') {
+        throw new ChatModuleError('role_not_found', 'The target role was not found.', 'role_not_found');
+      }
+      throw new ChatModuleError(
+        'role_not_runnable',
+        'The target role could not be read.',
+        'role_not_runnable'
+      );
+    }
+    if (targetRole === undefined) {
+      throw new ChatModuleError('role_not_found', 'The target role was not found.', 'role_not_found');
+    }
+
+    let target: Awaited<ReturnType<ChatCatalogPort['resolveExecution']>> | undefined;
+    try {
+      target = await this.#catalog.resolveExecution({
+        roleRef: { roleId: targetRole.roleId, revision: targetRole.revision }
+      });
+      this.#assertOpen();
+    } catch (error) {
+      if (this.#closed) {
+        throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
+      }
+      throw new ChatModuleError(
+        'role_not_runnable',
+        'The target role cannot be resolved.',
+        'role_not_runnable'
+      );
+    }
+    if (target === undefined) {
+      throw new ChatModuleError(
+        'role_not_runnable',
+        'The target role cannot be resolved.',
+        'role_not_runnable'
+      );
+    }
+    if (targetRole.archived) {
+      throw new ChatModuleError('role_not_runnable', 'The target role is archived.', 'role_archived');
+    }
+    if (!target.runnable || target.settings.model === undefined) {
+      throw new ChatModuleError(
+        'role_not_runnable',
+        'The target role is not runnable.',
+        'role_not_runnable'
+      );
+    }
+    if (source.runtimeId === undefined || target.runtimeId === undefined) {
+      throw new ChatModuleError(
+        'runtime_incompatible',
+        'The source or target installation is not confirmed.',
+        'runtime_incompatible'
+      );
+    }
+    if (source.runtimeId !== target.runtimeId) {
+      throw new ChatModuleError(
+        'runtime_incompatible',
+        'The target role uses another Runtime installation.',
+        'runtime_incompatible'
+      );
+    }
+
+    let outcome: import('./store.js').RoleSwitchStoreResult;
+    try {
+      outcome = this.#store.switchRole({
+        operationId: request.operationId,
+        chatId,
+        expectedRevision: request.expectedRevision,
+        targetRoleId: targetRole.roleId,
+        targetRoleRevision: targetRole.revision,
+        runtimeId: target.runtimeId,
+        requestHash
+      });
+    } catch (error) {
+      if (error instanceof ChatModuleError) throw error;
+      throw new ChatModuleError(
+        'chat_unavailable',
+        'The role switch could not be persisted.',
+        'role_switch_failed'
+      );
+    }
+    switch (outcome.status) {
+      case 'accepted':
+        if (!this.#closed) this.#publishRecord(outcome.record);
+        return outcome.receipt;
+      case 'duplicate':
+        return outcome.receipt;
+      case 'conflict':
+        throw new ChatModuleError(
+          'operation_conflict',
+          'The operation id was already used.',
+          'operation_conflict'
+        );
+      case 'missing':
+        throw new ChatModuleError('chat_not_found', 'The chat was not found.', 'chat_not_found');
+      case 'archived':
+        throw new ChatModuleError(
+          'chat_archived',
+          'Archived chats cannot switch roles.',
+          'chat_archived'
+        );
+      case 'revision':
+        throw new ChatModuleError('revision_conflict', 'Chat revision changed.', 'revision_conflict');
+      case 'paused':
+        throw new ChatModuleError(
+          'queue_paused',
+          'Resume the queue before switching roles.',
+          'queue_paused'
+        );
+      case 'same_role':
+        throw new ChatModuleError('same_role', 'The chat already uses this role.', 'same_role');
+      case 'busy':
+        throw new ChatModuleError('chat_busy', 'The chat is not idle.', outcome.reasonCode);
+      case 'session_unverified':
+        throw new ChatModuleError(
+          'chat_busy',
+          'The chat has a native session or a possible earlier dispatch.',
+          'role_switch_session_unverified'
+        );
+    }
+  }
+
   async #assertImageAdmission(
     chat: ChatRow,
     attachments: readonly ChatInputAttachmentRow[]
@@ -481,6 +715,10 @@ export class ChatServiceImpl implements ChatService {
     if (chat.status === 'archived') {
       throw new ChatModuleError('chat_archived', 'Archived chats cannot submit inputs.', 'chat_archived');
     }
+    const admissionRole = {
+      roleId: chat.roleId,
+      roleSwitchCount: this.#store.countRoleSwitches(chatId)
+    };
     assertUuid(input.inputId, 'inputId');
     if (input.kind !== 'message' && input.kind !== 'directory_command') {
       throw new ChatModuleError('invalid_request', "'kind' is not supported.", 'invalid_request');
@@ -619,6 +857,16 @@ export class ChatServiceImpl implements ChatService {
       // archived chat can gain a newly accepted input.
       const latest = this.#assertActive(chatId);
       if (
+        latest.roleId !== admissionRole.roleId ||
+        this.#store.countRoleSwitches(chatId) !== admissionRole.roleSwitchCount
+      ) {
+        throw new ChatModuleError(
+          'chat_busy',
+          'The chat responsibilities changed while the input was prepared.',
+          'role_switched'
+        );
+      }
+      if (
         admittedSettings !== undefined &&
         JSON.stringify(latest.settings) !== JSON.stringify(admittedSettings)
       ) {
@@ -643,7 +891,7 @@ export class ChatServiceImpl implements ChatService {
           input: toInputView(raced)
         };
       }
-      row = this.#store.insertInput(
+      const inserted = this.#store.insertInput(
         {
           inputId: input.inputId,
           chatId,
@@ -653,8 +901,17 @@ export class ChatServiceImpl implements ChatService {
           now: this.#now()
         },
         refs,
-        attachments
+        attachments,
+        admissionRole
       );
+      if (inserted === 'role_changed') {
+        throw new ChatModuleError(
+          'chat_busy',
+          'The chat responsibilities changed while the input was prepared.',
+          'role_switched'
+        );
+      }
+      row = inserted;
     } finally {
       this.#preparingInputs.delete(input.inputId);
     }
@@ -1270,6 +1527,13 @@ export class ChatServiceImpl implements ChatService {
       original.projectRefs,
       original.attachments
     );
+    if (row === 'role_changed') {
+      throw new ChatModuleError(
+        'chat_busy',
+        'The chat responsibilities changed before the retry was accepted.',
+        'role_switched'
+      );
+    }
     await this.#appendRecord(chatId, 'input.retry', {
       inputId: row.inputId,
       attemptOfInputId: original.inputId
@@ -2819,6 +3083,32 @@ export class ChatServiceImpl implements ChatService {
       return;
     }
 
+    const switched = this.#store.latestRoleSwitch(chat.chatId);
+    if (
+      switched !== undefined &&
+      (switched.roleId !== chat.roleId || switched.runtimeId !== assignment.runtimeId)
+    ) {
+      this.#store.markPreDispatchFailure(chat.chatId, input.inputId, 'role_runtime_changed');
+      await this.#appendRecord(chat.chatId, 'input.rejected', {
+        inputId: input.inputId,
+        operationId,
+        reasonCode: 'role_runtime_changed'
+      });
+      return;
+    }
+    if (
+      !this.#store.markResponsibleRole({
+        chatId: chat.chatId,
+        inputId: input.inputId,
+        operationId,
+        roleId: assignment.role.roleId,
+        roleRevision: assignment.role.revision,
+        runtimeId: assignment.runtimeId!
+      })
+    ) {
+      return;
+    }
+
     try {
       const workspaceDirectory = chat.directory ?? this.#defaultWorkspaceDirectory;
       const textAttachments = input.attachments.filter((attachment) =>
@@ -3023,6 +3313,25 @@ export class ChatServiceImpl implements ChatService {
       return JSON.parse(control.receiptJson) as ChatStopReceipt;
     }
     throw new ChatModuleError('operation_conflict', 'The stop operation has no receipt.', 'operation_conflict');
+  }
+
+  #roleSwitchReplay(control: { receiptJson?: string }): ChatRoleSwitchReceipt {
+    const receipt = parseRoleSwitchReceipt(control.receiptJson);
+    if (receipt === undefined) {
+      throw new ChatModuleError(
+        'operation_conflict',
+        'The role switch operation has no receipt.',
+        'operation_conflict'
+      );
+    }
+    return { ...receipt, status: 'duplicate' };
+  }
+
+  #hasPreparingInput(chatId: string): boolean {
+    for (const value of this.#preparingInputs.values()) {
+      if (value.chatId === chatId) return true;
+    }
+    return false;
   }
 
   #publishRecord(record: ChatRecord): void {

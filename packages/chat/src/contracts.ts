@@ -36,6 +36,29 @@ export interface ChatSettingsUpdate {
   readonly thinking?: ThinkingSelection | null;
 }
 
+/** Chat-owned switch to another responsible role before any native dispatch. */
+export interface ChatRoleSwitchRequest {
+  /** Caller-stable idempotency id; an exact replay returns the original receipt. */
+  readonly operationId: Uuid;
+  readonly expectedRevision: number;
+  readonly roleId: Uuid;
+}
+
+export type ChatRoleSwitchStatus = 'accepted' | 'duplicate';
+
+export interface ChatRoleSwitchReceipt {
+  readonly operationId: Uuid;
+  readonly chatId: Uuid;
+  readonly status: ChatRoleSwitchStatus;
+  readonly fromRoleId: Uuid;
+  readonly toRoleId: Uuid;
+  /** The target role revision observed at the switch; not pinned on the chat. */
+  readonly targetRoleRevision: number;
+  readonly runtimeId: Uuid;
+  /** The chat revision after the switch committed. */
+  readonly revision: number;
+}
+
 export interface ChatSummary {
   readonly chatId: Uuid;
   readonly roleId: Uuid;
@@ -120,6 +143,12 @@ export interface ChatInputRequest {
   readonly attachmentIds?: readonly Uuid[];
 }
 
+export interface ChatInputResponsibleRole {
+  readonly roleId: Uuid;
+  readonly roleRevision: number;
+  readonly runtimeId: Uuid;
+}
+
 export interface ChatInputView {
   readonly inputId: Uuid;
   readonly chatId: Uuid;
@@ -136,6 +165,8 @@ export interface ChatInputView {
   readonly attachments?: readonly ChatAttachmentView[];
   /** Durable effective-next selection; this never changes queueOrder. */
   readonly priority?: true;
+  /** Selected role/runtime attribution when all three fields were recorded. */
+  readonly responsibleRole?: ChatInputResponsibleRole;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -321,6 +352,7 @@ export interface ChatService {
   list(options?: { readonly includeArchived?: boolean }): Promise<readonly ChatSummary[]>;
   rename(chatId: Uuid, request: ChatRenameRequest): Promise<ChatSummary>;
   archive(chatId: Uuid, request: ChatArchiveRequest): Promise<ChatSummary>;
+  switchRole(chatId: Uuid, request: ChatRoleSwitchRequest): Promise<ChatRoleSwitchReceipt>;
 
   submit(chatId: Uuid, input: ChatInputRequest): Promise<ChatInputReceipt>;
   runLocalCommand(
@@ -377,7 +409,12 @@ export type ChatModuleErrorCode =
   | 'chat_not_runnable'
   | 'operation_conflict'
   | 'feature_unavailable'
-  | 'chat_closed';
+  | 'chat_closed'
+  | 'role_not_found'
+  | 'role_not_runnable'
+  | 'queue_paused'
+  | 'same_role'
+  | 'runtime_incompatible';
 
 export class ChatModuleError extends Error {
   readonly code: ChatModuleErrorCode;

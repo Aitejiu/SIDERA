@@ -9,6 +9,7 @@ import type {
   ChatPriorityState,
   ChatRecord,
   ChatRecordsPage,
+  ChatRoleSwitchReceipt,
   ChatSettingsOverrides,
   ChatStatus,
   ChatSummary,
@@ -81,6 +82,9 @@ export interface ChatInputRow {
   readonly requestHash: string;
   readonly reasonCode?: string;
   readonly priorityOperationId?: string;
+  readonly responsibleRoleId?: string;
+  readonly responsibleRoleRevision?: number;
+  readonly responsibleRuntimeId?: string;
   readonly recoveryAttempted: boolean;
   readonly projectRefs: readonly ChatProjectRefRow[];
   readonly attachments: readonly ChatInputAttachmentRow[];
@@ -123,6 +127,21 @@ export type ChatLocalCommandStoreResult =
   | { readonly status: 'archived' }
   | { readonly status: 'inserted'; readonly record: ChatRecord };
 
+export type RoleSwitchStoreResult =
+  | { readonly status: 'accepted'; readonly receipt: ChatRoleSwitchReceipt; readonly record: ChatRecord }
+  | { readonly status: 'duplicate'; readonly receipt: ChatRoleSwitchReceipt }
+  | { readonly status: 'conflict' }
+  | { readonly status: 'missing' }
+  | { readonly status: 'archived' }
+  | { readonly status: 'revision' }
+  | { readonly status: 'paused' }
+  | { readonly status: 'same_role' }
+  | {
+      readonly status: 'busy';
+      readonly reasonCode: 'chat_busy' | 'queue_not_empty' | 'unknown_pending' | 'control_pending';
+    }
+  | { readonly status: 'session_unverified' };
+
 const TERMINAL_EXECUTION_STATES: ReadonlySet<string> = new Set([
   'succeeded',
   'failed',
@@ -155,6 +174,9 @@ function optionalString(value: unknown): string | undefined {
 }
 function number(value: unknown): number {
   return Number(value);
+}
+function optionalNumber(value: unknown): number | undefined {
+  return value === null || value === undefined ? undefined : Number(value);
 }
 function bool(value: unknown): boolean {
   return Number(value) === 1;
@@ -207,6 +229,9 @@ function inputRow(value: unknown): ChatInputRow {
     requestHash: string(row.request_hash),
     reasonCode: optionalString(row.reason_code),
     priorityOperationId: optionalString(row.priority_operation_id),
+    responsibleRoleId: optionalString(row.responsible_role_id),
+    responsibleRoleRevision: optionalNumber(row.responsible_role_revision),
+    responsibleRuntimeId: optionalString(row.responsible_runtime_id),
     recoveryAttempted: bool(row.recovery_attempted ?? 0),
     projectRefs: [],
     attachments: [],
@@ -295,6 +320,35 @@ export function parseApprovalControlReceipt(
       status: raw.status,
       ...(typeof raw.reasonCode === 'string' ? { reasonCode: raw.reasonCode } : {})
     };
+  } catch {
+    return undefined;
+  }
+}
+
+export function parseRoleSwitchReceipt(
+  value: string | undefined
+): ChatRoleSwitchReceipt | undefined {
+  if (value === undefined) return undefined;
+  try {
+    const raw = JSON.parse(value) as Partial<ChatRoleSwitchReceipt> | null;
+    if (
+      raw === null ||
+      typeof raw.operationId !== 'string' ||
+      typeof raw.chatId !== 'string' ||
+      raw.status !== 'accepted' ||
+      typeof raw.fromRoleId !== 'string' ||
+      typeof raw.toRoleId !== 'string' ||
+      typeof raw.targetRoleRevision !== 'number' ||
+      !Number.isInteger(raw.targetRoleRevision) ||
+      raw.targetRoleRevision < 1 ||
+      typeof raw.runtimeId !== 'string' ||
+      typeof raw.revision !== 'number' ||
+      !Number.isInteger(raw.revision) ||
+      raw.revision < 1
+    ) {
+      return undefined;
+    }
+    return raw as ChatRoleSwitchReceipt;
   } catch {
     return undefined;
   }
@@ -389,6 +443,17 @@ export function toInputView(row: ChatInputRow): ChatInputView {
       : { attemptOfInputId: row.attemptOfInputId }),
     ...(row.reasonCode === undefined ? {} : { reasonCode: row.reasonCode }),
     ...(row.priorityOperationId === undefined ? {} : { priority: true as const }),
+    ...(row.responsibleRoleId === undefined ||
+    row.responsibleRoleRevision === undefined ||
+    row.responsibleRuntimeId === undefined
+      ? {}
+      : {
+          responsibleRole: {
+            roleId: row.responsibleRoleId,
+            roleRevision: row.responsibleRoleRevision,
+            runtimeId: row.responsibleRuntimeId
+          }
+        }),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt
   };
@@ -646,6 +711,33 @@ export class ChatStore {
     return number(record(row).count);
   }
 
+  countRoleSwitches(chatId: string): number {
+    const row = this.#db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM chat_controls
+         WHERE chat_id = ? AND kind = 'role_switch'`
+      )
+      .get(chatId);
+    return number(record(row).count);
+  }
+
+  latestRoleSwitch(chatId: string): { readonly roleId: string; readonly runtimeId: string } | undefined {
+    const row = this.#db
+      .prepare(
+        `SELECT receipt_json FROM chat_controls
+         WHERE chat_id = ? AND kind = 'role_switch'
+         ORDER BY rowid DESC LIMIT 1`
+      )
+      .get(chatId);
+    if (row === undefined) return undefined;
+    const receipt = parseRoleSwitchReceipt(optionalString(record(row).receipt_json));
+    // A stored switch that cannot be read is not proof of the current
+    // installation; reject the first dispatch rather than crossing Runtime.
+    return receipt === undefined
+      ? { roleId: '', runtimeId: '' }
+      : { roleId: receipt.toRoleId, runtimeId: receipt.runtimeId };
+  }
+
   insertInput(
     input: {
       inputId: string;
@@ -657,9 +749,20 @@ export class ChatStore {
       now: string;
     },
     projectRefs: readonly ChatProjectRefRow[] = [],
-    attachments: readonly ChatInputAttachmentRow[] = []
-  ): ChatInputRow {
-    return this.#db.transaction(() => {
+    attachments: readonly ChatInputAttachmentRow[] = [],
+    guard?: { readonly roleId: string; readonly roleSwitchCount: number }
+  ): ChatInputRow | 'role_changed' {
+    return this.#db.transaction((): ChatInputRow | 'role_changed' => {
+      if (guard !== undefined) {
+        const chat = this.getChat(input.chatId);
+        if (
+          chat === undefined ||
+          chat.roleId !== guard.roleId ||
+          this.countRoleSwitches(input.chatId) !== guard.roleSwitchCount
+        ) {
+          return 'role_changed';
+        }
+      }
       const next = this.#db
         .prepare('SELECT COALESCE(MAX(queue_order), 0) + 1 AS next FROM chat_inputs WHERE chat_id = ?')
         .get(input.chatId);
@@ -714,6 +817,44 @@ export class ChatStore {
       });
       return this.getInput(input.inputId)!;
     })();
+  }
+
+  markResponsibleRole(input: {
+    readonly chatId: string;
+    readonly inputId: string;
+    readonly operationId: string;
+    readonly roleId: string;
+    readonly roleRevision: number;
+    readonly runtimeId: string;
+  }): boolean {
+    const result = this.#db
+      .prepare(
+        `UPDATE chat_inputs
+         SET responsible_role_id = ?, responsible_role_revision = ?, responsible_runtime_id = ?
+         WHERE input_id = ? AND chat_id = ? AND operation_id = ? AND status = 'preparing'
+           AND responsible_role_id IS NULL
+           AND EXISTS (
+             SELECT 1 FROM chat_chats WHERE chat_id = ? AND current_input_id = ?
+           )`
+      )
+      .run(
+        input.roleId,
+        input.roleRevision,
+        input.runtimeId,
+        input.inputId,
+        input.chatId,
+        input.operationId,
+        input.chatId,
+        input.inputId
+      );
+    if (result.changes === 1) return true;
+    // An exact re-dispatch of the same admission keeps its first attribution.
+    const row = this.getInputInChat(input.chatId, input.inputId);
+    return (
+      row?.responsibleRoleId === input.roleId &&
+      row.responsibleRoleRevision === input.roleRevision &&
+      row.responsibleRuntimeId === input.runtimeId
+    );
   }
 
   editInput(
@@ -1377,7 +1518,10 @@ export class ChatStore {
       this.#db
         .prepare(
           `UPDATE chat_inputs
-           SET status = 'pending', operation_id = ?, revision = revision + 1, updated_at = ?
+           SET status = 'pending', operation_id = ?,
+               responsible_role_id = NULL, responsible_role_revision = NULL,
+               responsible_runtime_id = NULL,
+               revision = revision + 1, updated_at = ?
            WHERE input_id = ? AND chat_id = ?`
         )
         .run(operationId, now, inputId, chatId);
@@ -1531,6 +1675,19 @@ export class ChatStore {
         .prepare(
           `SELECT 1 AS present FROM chat_inputs
            WHERE chat_id = ? AND execution_id IS NOT NULL LIMIT 1`
+        )
+        .get(chatId) !== undefined
+    );
+  }
+
+  hasMessageDispatchEvidence(chatId: string): boolean {
+    return (
+      this.#db
+        .prepare(
+          `SELECT 1 AS present FROM chat_inputs
+           WHERE chat_id = ? AND kind = 'message'
+             AND (execution_id IS NOT NULL OR operation_id IS NOT NULL)
+           LIMIT 1`
         )
         .get(chatId) !== undefined
     );
@@ -2463,6 +2620,142 @@ export class ChatStore {
         )
         .run(input.operationId, this.#now(), input.chatId);
       return true;
+    })();
+  }
+
+  switchRole(input: {
+    readonly operationId: string;
+    readonly chatId: string;
+    readonly expectedRevision: number;
+    readonly targetRoleId: string;
+    readonly targetRoleRevision: number;
+    readonly runtimeId: string;
+    readonly requestHash: string;
+  }): RoleSwitchStoreResult {
+    return this.#db.transaction((): RoleSwitchStoreResult => {
+      const readExisting = (): RoleSwitchStoreResult | undefined => {
+        const existing = this.getControl(input.operationId);
+        if (existing === undefined) return undefined;
+        if (
+          existing.kind !== 'role_switch' ||
+          existing.chatId !== input.chatId ||
+          existing.requestHash !== input.requestHash
+        ) {
+          return { status: 'conflict' };
+        }
+        const receipt = parseRoleSwitchReceipt(existing.receiptJson);
+        if (receipt === undefined) return { status: 'conflict' };
+        return { status: 'duplicate', receipt: { ...receipt, status: 'duplicate' } };
+      };
+      const existing = readExisting();
+      if (existing !== undefined) return existing;
+      const chat = this.getChat(input.chatId);
+      if (chat === undefined) return { status: 'missing' };
+      if (chat.status !== 'active') return { status: 'archived' };
+      if (chat.revision !== input.expectedRevision) return { status: 'revision' };
+      if (chat.queuePaused) return { status: 'paused' };
+      if (chat.roleId === input.targetRoleId) return { status: 'same_role' };
+      if (
+        chat.currentInputId !== undefined ||
+        chat.currentExecutionId !== undefined ||
+        chat.currentExecutionState !== undefined
+      ) {
+        return { status: 'busy', reasonCode: 'chat_busy' };
+      }
+      const openInput = this.#db
+        .prepare(
+          `SELECT status FROM chat_inputs
+           WHERE chat_id = ?
+             AND status IN ('pending','preparing','accepted','waiting','running','unknown')
+           ORDER BY queue_order ASC LIMIT 1`
+        )
+        .get(input.chatId);
+      if (openInput !== undefined) {
+        const status = string(record(openInput).status);
+        return {
+          status: 'busy',
+          reasonCode:
+            status === 'pending'
+              ? 'queue_not_empty'
+              : status === 'unknown'
+                ? 'unknown_pending'
+                : 'chat_busy'
+        };
+      }
+      const openControl = this.#db
+        .prepare(
+          `SELECT 1 AS present FROM chat_controls
+           WHERE chat_id = ? AND kind IN ('stop','approval')
+             AND status IN ('accepted','unknown')
+           LIMIT 1`
+        )
+        .get(input.chatId);
+      const priority = this.#db
+        .prepare(
+          `SELECT 1 AS present FROM chat_inputs
+           WHERE chat_id = ? AND priority_operation_id IS NOT NULL LIMIT 1`
+        )
+        .get(input.chatId);
+      const openDirectory = this.#db
+        .prepare(
+          `SELECT 1 AS present FROM chat_directory_commands
+           WHERE chat_id = ? AND status NOT IN ('succeeded','rejected') LIMIT 1`
+        )
+        .get(input.chatId);
+      if (openControl !== undefined || priority !== undefined || openDirectory !== undefined) {
+        return { status: 'busy', reasonCode: 'control_pending' };
+      }
+      if (chat.nativeSessionRef !== undefined || this.hasMessageDispatchEvidence(input.chatId)) {
+        return { status: 'session_unverified' };
+      }
+      const now = this.#now();
+      const updated = this.#db
+        .prepare(
+          `UPDATE chat_chats
+           SET role_id = ?, settings_json = '{}', native_session_ref_json = NULL,
+               revision = revision + 1, updated_at = ?
+           WHERE chat_id = ? AND revision = ? AND status = 'active' AND queue_paused = 0
+             AND current_input_id IS NULL AND current_execution_id IS NULL
+             AND current_execution_state IS NULL`
+        )
+        .run(input.targetRoleId, now, input.chatId, input.expectedRevision);
+      if (updated.changes !== 1) {
+        return readExisting() ?? { status: 'revision' };
+      }
+      const revision = input.expectedRevision + 1;
+      const receipt: ChatRoleSwitchReceipt = {
+        operationId: input.operationId,
+        chatId: input.chatId,
+        status: 'accepted',
+        fromRoleId: chat.roleId,
+        toRoleId: input.targetRoleId,
+        targetRoleRevision: input.targetRoleRevision,
+        runtimeId: input.runtimeId,
+        revision
+      };
+      this.insertControl({
+        operationId: input.operationId,
+        chatId: input.chatId,
+        kind: 'role_switch',
+        requestHash: input.requestHash,
+        status: 'accepted',
+        receipt: receipt as unknown as Readonly<Record<string, unknown>>
+      });
+      const switchedRecord = this.#appendRecordRow({
+        chatId: input.chatId,
+        kind: 'chat.role_switched',
+        data: {
+          operationId: input.operationId,
+          fromRoleId: chat.roleId,
+          toRoleId: input.targetRoleId,
+          fromRevision: chat.revision,
+          revision,
+          targetRoleRevision: input.targetRoleRevision,
+          runtimeId: input.runtimeId
+        }
+      });
+      if (switchedRecord === undefined) throw new Error('role switch record was not persisted');
+      return { status: 'accepted', receipt, record: switchedRecord };
     })();
   }
 

@@ -29,6 +29,8 @@ import { acquireServiceLock } from '../src/storage/lock.js';
 
 const ROLE_ID = '11111111-1111-4111-8111-111111111111';
 const RUNTIME_ID = '22222222-2222-4222-8222-222222222222';
+const OTHER_RUNTIME_ID = '55555555-5555-4555-8555-555555555555';
+const ROLE_B_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const SCOPE_ID = '33333333-3333-4333-8333-333333333333';
 const MODEL = {
   providerId: 'opencode-go',
@@ -39,6 +41,9 @@ const temporaryDirectories: string[] = [];
 const openApps: WorkbenchApp[] = [];
 let catalogRevision = 1;
 let catalogRunnable = true;
+let catalogArchived = false;
+let catalogMissingRoleId: string | undefined;
+let catalogTargetRuntimeId: string | undefined;
 let catalogGate: Promise<void> | undefined;
 let catalogGateEntered: (() => void) | undefined;
 
@@ -279,6 +284,9 @@ class FakeGateway implements RuntimeExecutionGateway {
 
 const fakeCatalog = {
   async getRole(reference: { roleId: string }) {
+    if (catalogMissingRoleId === reference.roleId) {
+      throw Object.assign(new Error('Role not found'), { reasonCode: 'role_not_found' });
+    }
     return {
       roleId: reference.roleId,
       name: 'Developer',
@@ -287,7 +295,7 @@ const fakeCatalog = {
       revision: catalogRevision,
       createdAt: '2026-11-13T00:00:00.000Z',
       updatedAt: '2026-11-13T00:00:00.000Z',
-      archived: false,
+      archived: catalogArchived,
       resources: [],
       missing: catalogRunnable ? [] : ['model'],
       runnable: catalogRunnable
@@ -300,7 +308,10 @@ const fakeCatalog = {
     }
     return {
       role: request.roleRef,
-      runtimeId: RUNTIME_ID,
+      runtimeId:
+        request.roleRef.roleId === ROLE_ID
+          ? RUNTIME_ID
+          : (catalogTargetRuntimeId ?? RUNTIME_ID),
       scopeId: SCOPE_ID,
       settings: {
         roleRevision: request.roleRef.revision,
@@ -2796,5 +2807,152 @@ describe('W05 chat HTTP API', () => {
       model: null
     });
     expect(conflict.statusCode).toBe(409);
+  });
+
+  it('switches the responsible role before the first dispatch', async () => {
+    const gateway = new FakeGateway();
+    const workbench = await app(gateway);
+    const chat = (
+      await inject(workbench, 'POST', '/api/chats', { roleId: ROLE_ID, title: 'Role switch' })
+    ).json().data;
+    const switched = await inject(workbench, 'POST', `/api/chats/${chat.chatId}/role`, {
+      operationId: 'abababab-abab-4bab-8bab-abababababab',
+      expectedRevision: chat.revision,
+      roleId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    });
+    expect(switched.statusCode).toBe(200);
+    expect(switched.json().data).toMatchObject({
+      status: 'accepted',
+      fromRoleId: ROLE_ID,
+      toRoleId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      revision: chat.revision + 1
+    });
+    expect(gateway.starts).toHaveLength(0);
+    const replay = await inject(workbench, 'POST', `/api/chats/${chat.chatId}/role`, {
+      operationId: 'abababab-abab-4bab-8bab-abababababab',
+      expectedRevision: chat.revision,
+      roleId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    });
+    expect(replay.statusCode).toBe(200);
+    expect(replay.json().data.status).toBe('duplicate');
+  });
+
+  it('maps role switch validation and target conflicts', async () => {
+    const gateway = new FakeGateway();
+    const workbench = await app(gateway);
+    const chat = (
+      await inject(workbench, 'POST', '/api/chats', { roleId: ROLE_ID, title: 'Switch errors' })
+    ).json().data as { chatId: string; revision: number };
+
+    const unknownField = await inject(workbench, 'POST', `/api/chats/${chat.chatId}/role`, {
+      operationId: 'acacacac-acac-4cac-8cac-acacacacacac',
+      expectedRevision: chat.revision,
+      roleId: ROLE_B_ID,
+      extra: true
+    });
+    expect(unknownField.statusCode).toBe(400);
+
+    const same = await inject(workbench, 'POST', `/api/chats/${chat.chatId}/role`, {
+      operationId: 'adadadad-adad-4dad-8dad-adadadadadad',
+      expectedRevision: chat.revision,
+      roleId: ROLE_ID
+    });
+    expect(same.statusCode).toBe(409);
+    expect(same.json().error).toBe('same_role');
+
+    const stale = await inject(workbench, 'POST', `/api/chats/${chat.chatId}/role`, {
+      operationId: 'aeaeaeae-aeae-4eae-8eae-aeaeaeaeaeae',
+      expectedRevision: chat.revision + 1,
+      roleId: ROLE_B_ID
+    });
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json().error).toBe('revision_conflict');
+
+    const missingChat = await inject(
+      workbench,
+      'POST',
+      '/api/chats/afafafaf-afaf-4faf-8faf-afafafafafaf/role',
+      {
+        operationId: 'b0b0b0b0-b0b0-40b0-80b0-b0b0b0b0b0b0',
+        expectedRevision: 1,
+        roleId: ROLE_B_ID
+      }
+    );
+    expect(missingChat.statusCode).toBe(404);
+    expect(missingChat.json().error).toBe('chat_not_found');
+
+    try {
+      catalogMissingRoleId = ROLE_B_ID;
+      const missingRole = await inject(workbench, 'POST', `/api/chats/${chat.chatId}/role`, {
+        operationId: 'b1b1b1b1-b1b1-41b1-81b1-b1b1b1b1b1b1',
+        expectedRevision: chat.revision,
+        roleId: ROLE_B_ID
+      });
+      expect(missingRole.statusCode).toBe(404);
+      expect(missingRole.json().error).toBe('role_not_found');
+    } finally {
+      catalogMissingRoleId = undefined;
+    }
+
+    try {
+      catalogArchived = true;
+      const archivedTarget = await inject(workbench, 'POST', `/api/chats/${chat.chatId}/role`, {
+        operationId: 'b2b2b2b2-b2b2-42b2-82b2-b2b2b2b2b2b2',
+        expectedRevision: chat.revision,
+        roleId: ROLE_B_ID
+      });
+      expect(archivedTarget.statusCode).toBe(409);
+      expect(archivedTarget.json().error).toBe('role_archived');
+    } finally {
+      catalogArchived = false;
+    }
+
+    try {
+      catalogRunnable = false;
+      const notRunnable = await inject(workbench, 'POST', `/api/chats/${chat.chatId}/role`, {
+        operationId: 'b3b3b3b3-b3b3-43b3-83b3-b3b3b3b3b3b3',
+        expectedRevision: chat.revision,
+        roleId: ROLE_B_ID
+      });
+      expect(notRunnable.statusCode).toBe(409);
+      expect(notRunnable.json().error).toBe('role_not_runnable');
+    } finally {
+      catalogRunnable = true;
+    }
+
+    try {
+      catalogTargetRuntimeId = OTHER_RUNTIME_ID;
+      const otherRuntime = await inject(workbench, 'POST', `/api/chats/${chat.chatId}/role`, {
+        operationId: 'b4b4b4b4-b4b4-44b4-84b4-b4b4b4b4b4b4',
+        expectedRevision: chat.revision,
+        roleId: ROLE_B_ID
+      });
+      expect(otherRuntime.statusCode).toBe(409);
+      expect(otherRuntime.json().error).toBe('runtime_incompatible');
+    } finally {
+      catalogTargetRuntimeId = undefined;
+    }
+
+    const archived = (
+      await inject(workbench, 'POST', '/api/chats', { roleId: ROLE_ID, title: 'Switch archived' })
+    ).json().data as { chatId: string; revision: number };
+    const archivedChat = (
+      await inject(workbench, 'POST', `/api/chats/${archived.chatId}/archive`, {
+        expectedRevision: archived.revision
+      })
+    ).json().data as { revision: number };
+    const archivedSwitch = await inject(
+      workbench,
+      'POST',
+      `/api/chats/${archived.chatId}/role`,
+      {
+        operationId: 'b5b5b5b5-b5b5-45b5-85b5-b5b5b5b5b5b5',
+        expectedRevision: archivedChat.revision,
+        roleId: ROLE_B_ID
+      }
+    );
+    expect(archivedSwitch.statusCode).toBe(409);
+    expect(archivedSwitch.json().error).toBe('chat_archived');
+    expect(gateway.starts).toHaveLength(0);
   });
 });

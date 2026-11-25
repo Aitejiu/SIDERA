@@ -159,5 +159,13 @@ export const chatMigrations: readonly ModuleMigration[] = [
   {
     id: '0007-chat-priority-send',
     statements: [`ALTER TABLE chat_inputs ADD COLUMN priority_operation_id TEXT;`]
+  },
+  {
+    id: '0008-chat-input-role-attribution',
+    statements: [
+      `ALTER TABLE chat_inputs ADD COLUMN responsible_role_id TEXT;`,
+      `ALTER TABLE chat_inputs ADD COLUMN responsible_role_revision INTEGER;`,
+      `ALTER TABLE chat_inputs ADD COLUMN responsible_runtime_id TEXT;`
+    ]
   }
 ];

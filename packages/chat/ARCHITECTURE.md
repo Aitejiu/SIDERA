@@ -9,14 +9,14 @@
 ## 公开入口
 
 - `createChatModule(options)`：无 database/service 时明确 `not_implemented`；注入 `database + catalog + runtime + defaultWorkspaceDirectory` 时启用持久 service。无数据库打开、Native 启动或秘密读取副作用。
-- `ChatService`：create/read/list/rename/archive；submit/inputs/readInput/projectContext/directorySuggestions/editPending/withdraw/retry；stop/resumeQueue/settings；records/reconcile/subscribeRecords/close。注入 `projectRoots` 才额外授权宿主项目根；`directorySuggestions` 仅在 host opt-in 后返回已配置根，不枚举子目录/文件；默认聊天工作区在启动前创建并按构造时真实目录授权。授权根只在构造时固定，后续请求只验证仍与授权一致，不把替换后的链接目标当作新授权。
+- `ChatService`：create/read/list/rename/archive/switchRole；submit/inputs/readInput/projectContext/directorySuggestions/editPending/withdraw/retry；stop/resumeQueue/settings；records/reconcile/subscribeRecords/close。注入 `projectRoots` 才额外授权宿主项目根；`directorySuggestions` 仅在 host opt-in 后返回已配置根，不枚举子目录/文件；默认聊天工作区在启动前创建并按构造时真实目录授权。授权根只在构造时固定，后续请求只验证仍与授权一致，不把替换后的链接目标当作新授权。
 - `chatMigrations`：chat 自有 chats/inputs/records/controls 表和游标/唯一索引。
 - `ChatDatabase`/SQL 只在 chat 内；server 只注入连接、迁移账本和公开服务。
 
 ## 持久队列
 
 - `chat_chats` 保存角色、可选目录、状态、queuePaused、设置、revision、当前输入/执行/native ref、Runtime 记录游标和停点。
-- `chat_inputs` 保存稳定 inputId、kind/text、queueOrder、status、revision、operation/execution、原 retry 关联、disabled submit 的 request hash，以及可空的 `priority_operation_id` 有效选择标记；该标记不改变 queueOrder/列表顺序，只在同一目录段内供 claim 使用。
+- `chat_inputs` 保存稳定 inputId、kind/text、queueOrder、status、revision、operation/execution、原 retry 关联、disabled submit 的 request hash，以及可空的 `priority_operation_id` 有效选择标记；该标记不改变 queueOrder/列表顺序，只在同一目录段内供 claim 使用。迁移 `0008` 另加三个可空列 `responsible_role_id`/`responsible_role_revision`/`responsible_runtime_id`：claim 并解析到确定 assignment 后、首次外部 Runtime 派发前按原 input/operation 条件写入；只在三列完整时投影 `ChatInputView.responsibleRole`，旧行不回填、不从当前角色推断。纯 busy（零 Native 受理）原子回队列时清空候选，unknown/可能已受理的操作保留原归属。
 - `chat_input_project_refs` 按输入序保存相对路径、可选 1 起始含端行号、解析根、实际选段文本/UTF-8 字节/SHA-256 与观察时间；普通 DTO 只暴露路径、行段、字节和摘要，不返回根路径或整份文件。文本附件使用同一有界读取逻辑核对实际字节，不先整文件读取再相信长度。
 - `chat_attachments` 由 Chat 在 `attachmentsDirectory` 的产品自有目录中保存普通文件与 `clientUploadId`/显示名/类型/字节/摘要；`chat_input_attachments` 按输入序保存不可变内容和提交时正文快照。上传独占 temp、流计数/摘要后 publish，同 ID 同字节幂等、不同字节冲突；每文件 100 MiB、每输入 10 项，列表/历史只回元数据，不回主机路径或正文。
 - `chat_records` 按 chat 递增 cursor 保存控制事实和 Runtime 公开事件投影；`(executionId, runtimeSequence)` 唯一。
@@ -81,3 +81,11 @@ native-session-reference presence and override-presence booleans; it never
 reconciles, observes, dispatches or exposes ids. The record publisher/SSE runs
 only after a fresh commit; replay and rollback publish nothing. No migration or
 second state source is added.
+
+## S2-B1 first-turn role switch
+
+`ChatService.switchRole(chatId, {operationId, expectedRevision, roleId})` changes only the chat's responsible role before any native dispatch. It uses the public Catalog reads for the current and target role, requires the exact current `runtimeId` on both sides, and rejects a missing/archived/non-runnable target, a paused queue, same role, current/busy/unknown work, open stop/approval/priority/directory controls, a persisted native reference, or any message input that was ever claimed or accepted. Rejections are local and happen before any write.
+
+The commit is one synchronous transaction: re-read the operation binding, Chat revision, pause flag, current input/execution, non-terminal inputs/controls, native reference and message dispatch evidence; conditionally update `role_id`, clear `settings_json` and `native_session_ref_json`, increment revision once; insert one `kind=role_switch` control and one `chat.role_switched` record. The switch calls no Runtime/Native and does not change directory, queue, pause or old history. An exact replay returns the stored receipt as `duplicate` without re-reading the role; another kind/chat/target/revision is `operation_conflict`. A database failure rolls back the whole transaction and the same operation id can be replayed.
+
+Cross-facade admission: `submit` captures the chat's role id and the durable `role_switch` control count after its first read, rechecks both after file/image awaits, and passes the same guard into the input insert transaction. A late submit after A→B (or A→B→A) is rejected as `role_switched`; rename, settings and other queue-unrelated updates do not affect the guard. The target role revision observed at switch is recorded in the receipt but never pinned on the chat: the next explicit message resolves the target role's current revision. The latest `role_switch` receipt also pins the observed installation for that transition; if the target role now resolves to another `runtimeId`, the first dispatch is rejected as `role_runtime_changed` and the queue pauses instead of silently crossing Runtime.

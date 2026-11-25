@@ -30,6 +30,9 @@ class UnavailableChatService implements ChatService {
   async archive(): Promise<ChatSummary> {
     throw this.#unavailable();
   }
+  async switchRole(): Promise<import('./contracts.js').ChatRoleSwitchReceipt> {
+    throw this.#unavailable();
+  }
   async submit(_chatId: string, _input: ChatInputRequest): Promise<ChatInputReceipt> {
     throw this.#unavailable();
   }

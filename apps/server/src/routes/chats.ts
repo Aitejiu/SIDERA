@@ -96,7 +96,13 @@ export function chatErrorStatus(error: ChatModuleError): number {
     case 'chat_archived':
     case 'chat_not_runnable':
     case 'input_not_editable':
+    case 'queue_paused':
+    case 'same_role':
+    case 'role_not_runnable':
+    case 'runtime_incompatible':
       return 409;
+    case 'role_not_found':
+      return 404;
     case 'feature_unavailable':
       return 501;
     case 'chat_unavailable':
@@ -176,6 +182,21 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
       data: await service.archive(
         string((request.params as { chatId?: string }).chatId, 'chatId'),
         { expectedRevision: revision(body.expectedRevision) }
+      )
+    };
+  });
+
+  app.post('/api/chats/:chatId/role', async (request) => {
+    const body = bodyObject(request.body);
+    assertKeys(body, ['operationId', 'expectedRevision', 'roleId']);
+    return {
+      data: await service.switchRole(
+        string((request.params as { chatId?: string }).chatId, 'chatId'),
+        {
+          operationId: string(body.operationId, 'operationId'),
+          expectedRevision: revision(body.expectedRevision),
+          roleId: string(body.roleId, 'roleId')
+        }
       )
     };
   });
