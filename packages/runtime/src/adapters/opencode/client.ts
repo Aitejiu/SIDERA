@@ -1,7 +1,9 @@
 import {
   SseDecoder,
   OpenCodeProtocolError,
+  parseActiveSessions,
   parseAgentList,
+  parseBackgroundJobs,
   parseConfigEntries,
   parseDefaultModelEnvelope,
   parseEventFrame,
@@ -30,6 +32,7 @@ import {
   type NativeMcpServer,
   type NativeModelInfo,
   type NativeModelRef,
+  type NativeBackgroundJob,
   type NativeProviderInfo,
   type NativePermissionRequest,
   type NativeSessionInfo,
@@ -254,6 +257,27 @@ export class OpenCodeHttpClient {
     return parseSessionList(await this.#json('GET', '/api/session'));
   }
 
+  /**
+   * Foreground Session drains currently owned by this OpenCode process.
+   * Absence means inactive; background jobs are a separate inventory.
+   */
+  async listActiveSessions(): Promise<ReadonlySet<string>> {
+    return parseActiveSessions(await this.#json('GET', '/api/session/active'));
+  }
+
+  /**
+   * Active and unconsumed background jobs, including child and nested
+   * subagent Sessions. This is a current-state inventory, not an event replay.
+   */
+  async listBackgroundJobs(sessionId: string): Promise<readonly NativeBackgroundJob[]> {
+    return parseBackgroundJobs(
+      await this.#json('GET', '/api/experimental/job', undefined, {
+        sessionID: sessionId,
+        descendants: 'true'
+      })
+    );
+  }
+
   async moveSession(sessionId: string, directory: string): Promise<void> {
     await this.#request('POST', this.#url(`/api/session/${encodeURIComponent(sessionId)}/move`), {
       directory
@@ -365,13 +389,15 @@ export class OpenCodeHttpClient {
       readonly order?: 'asc' | 'desc';
       readonly limit?: number;
       readonly cursor?: string;
+      readonly type?: string;
     } = {}
   ): Promise<{ readonly messages: readonly NativeSessionMessage[]; readonly cursor: { readonly previous?: string | null; readonly next?: string | null } }> {
     return parseMessagesPageEnvelope(
       await this.#json('GET', `/api/session/${encodeURIComponent(sessionId)}/message`, undefined, {
         order: options.cursor === undefined ? options.order : undefined,
         limit: options.limit === undefined ? undefined : String(options.limit),
-        cursor: options.cursor
+        cursor: options.cursor,
+        type: options.type
       })
     );
   }

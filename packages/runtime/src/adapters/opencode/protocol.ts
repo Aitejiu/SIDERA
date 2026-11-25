@@ -337,6 +337,75 @@ export function parseSessionList(value: unknown): readonly NativeSessionInfo[] {
   return record.data.map(parseSessionInfo);
 }
 
+/**
+ * `GET /api/session/active` lists foreground Session drains owned by this
+ * OpenCode process. Only the presence of a Session is needed here; the opaque
+ * value is validated as the documented `running` marker.
+ */
+export function parseActiveSessions(value: unknown): ReadonlySet<string> {
+  const response = requireRecord(value, 'response');
+  const data = requireRecord(response.data, 'response.data');
+  const active = new Set<string>();
+  for (const [sessionID, item] of Object.entries(data)) {
+    if (sessionID.length === 0) {
+      throw new OpenCodeProtocolError('response.data', 'expected non-empty Session ids');
+    }
+    const marker = requireRecord(item, `response.data.${sessionID}`);
+    if (marker.type !== 'running') {
+      throw new OpenCodeProtocolError(
+        `response.data.${sessionID}.type`,
+        "expected 'running'"
+      );
+    }
+    active.add(sessionID);
+  }
+  return active;
+}
+
+export interface NativeBackgroundJob {
+  readonly id: string;
+  readonly sessionID: string;
+  readonly kind: 'shell' | 'subagent' | 'image';
+  readonly status: 'running' | 'completed' | 'error' | 'cancelled';
+}
+
+/**
+ * `GET /api/experimental/job` lists active and unconsumed background jobs.
+ * A Session is quiet only when this inventory, including descendants, is empty.
+ */
+export function parseBackgroundJobs(value: unknown): readonly NativeBackgroundJob[] {
+  const response = requireRecord(value, 'response');
+  if (!Array.isArray(response.data)) {
+    throw new OpenCodeProtocolError('response.data', 'expected an array');
+  }
+  return response.data.map((item, index) => {
+    const job = requireRecord(item, `job[${index}]`);
+    if (job.kind !== 'shell' && job.kind !== 'subagent' && job.kind !== 'image') {
+      throw new OpenCodeProtocolError(
+        `job[${index}].kind`,
+        "expected 'shell', 'subagent' or 'image'"
+      );
+    }
+    if (
+      job.status !== 'running' &&
+      job.status !== 'completed' &&
+      job.status !== 'error' &&
+      job.status !== 'cancelled'
+    ) {
+      throw new OpenCodeProtocolError(
+        `job[${index}].status`,
+        "expected 'running', 'completed', 'error' or 'cancelled'"
+      );
+    }
+    return {
+      id: requireString(job.id, `job[${index}].id`),
+      sessionID: requireString(job.sessionID, `job[${index}].sessionID`),
+      kind: job.kind,
+      status: job.status
+    };
+  });
+}
+
 export function parseMessagesEnvelope(value: unknown): readonly NativeSessionMessage[] {
   const record = requireRecord(value, 'response');
   if (!Array.isArray(record.data)) throw new OpenCodeProtocolError('response.data', 'expected an array');

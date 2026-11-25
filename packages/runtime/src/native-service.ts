@@ -4,7 +4,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 import type {
+  IsoDateTime,
   NativeSessionRef,
+  Uuid,
   RuntimeAuthSource,
   RuntimeAuthorizer,
   RuntimeInstallation,
@@ -93,6 +95,16 @@ function assertUuid(value: string, field: string): void {
       'runtime_unavailable',
       `'${field}' must be a UUID.`,
       'invalid_runtime_id'
+    );
+  }
+}
+
+function assertSwitchUuid(value: unknown, field: string): asserts value is string {
+  if (typeof value !== 'string' || !UUID_PATTERN.test(value)) {
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      `'${field}' must be a UUID.`,
+      'invalid_operation_id'
     );
   }
 }
@@ -264,6 +276,52 @@ export interface NativeServiceOptions {
   readonly metadataPollIntervalMs?: number;
   readonly moveConfirmTimeoutMs?: number;
   readonly moveConfirmIntervalMs?: number;
+  /** Bound for one full native quiescence read used by a Session switch fence. */
+  readonly sessionSwitchTimeoutMs?: number;
+}
+
+/**
+ * Internal Runtime-only request for holding an old Session against a role
+ * switch. It is not part of the public workbench.v1 contract and has no host
+ * authorization route yet; Chat remains on the S2-B1 refusal.
+ */
+export interface SessionSwitchRequest {
+  readonly operationId: Uuid;
+  readonly reference: NativeSessionRef;
+  readonly expectedScopeId: Uuid;
+}
+
+export interface SessionSwitchFence {
+  readonly fenceId: Uuid;
+  readonly operationId: Uuid;
+  readonly runtimeId: Uuid;
+  readonly scopeId: Uuid;
+  readonly nativeSessionId: string;
+  readonly observedAt: IsoDateTime;
+  readonly native: {
+    readonly busyAt: number;
+    readonly idleAt: number;
+    readonly outcome: 'succeeded' | 'failed' | 'interrupted';
+  };
+  readonly checks: {
+    readonly foregroundActive: false;
+    readonly backgroundJobs: 0;
+    readonly inboxItems: 0;
+    readonly permissionRequests: 0;
+    readonly runningCompactions: 0;
+    readonly runningShells: 0;
+    readonly scheduledRetry: false;
+  };
+}
+
+export interface SessionSwitchReleaseRequest {
+  readonly operationId: Uuid;
+  readonly reference: NativeSessionRef;
+}
+
+export interface SessionSwitchRelease {
+  readonly fenceId: Uuid;
+  readonly released: boolean;
 }
 
 function assertExecutionSupported(installation: RuntimeInstallation): void {
@@ -313,6 +371,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
   readonly #metadataPollIntervalMs: number;
   readonly #moveConfirmTimeoutMs: number;
   readonly #moveConfirmIntervalMs: number;
+  readonly #sessionSwitchTimeoutMs: number;
   readonly #modelInspection: ModelInspectionService;
   readonly #inFlight = new Set<{ readonly promise: Promise<void>; readonly resolve: () => void }>();
   #closing = false;
@@ -335,6 +394,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     this.#metadataPollIntervalMs = Math.max(1, options.metadataPollIntervalMs ?? 100);
     this.#moveConfirmTimeoutMs = options.moveConfirmTimeoutMs ?? 10_000;
     this.#moveConfirmIntervalMs = Math.max(1, options.moveConfirmIntervalMs ?? 100);
+    this.#sessionSwitchTimeoutMs = Math.max(1, options.sessionSwitchTimeoutMs ?? 10_000);
     this.#modelInspection = new ModelInspectionService({
       processManager: this.#processManager,
       runtimeId: this.#runtimeId,
@@ -404,6 +464,23 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
 
   async reconcileSession(reference: string | NativeSessionRef): Promise<RuntimeNativeSession> {
     return this.#track(() => this.#reconcileSession(reference));
+  }
+
+  /**
+   * Hold one used OpenCode Session against a role switch and prove current
+   * quiescence before returning. This is an internal Runtime capability for
+   * S2-B2-R validation; it is deliberately not exported through
+   * RuntimeNativeSessionService or wired to Chat in this batch.
+   */
+  async beginSessionSwitch(request: SessionSwitchRequest): Promise<SessionSwitchFence> {
+    return this.#track(() => this.#beginSessionSwitch(request));
+  }
+
+  /** Release only the exact switch claim; never clear a newer/foreign claim. */
+  async releaseSessionSwitch(
+    request: SessionSwitchReleaseRequest
+  ): Promise<SessionSwitchRelease> {
+    return this.#track(() => this.#releaseSessionSwitch(request));
   }
 
   async getPermissions(
@@ -2126,6 +2203,538 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       );
     }
     return reference.sessionId;
+  }
+
+  #sessionSwitchRef(sessionId: string): NativeSessionRef {
+    return { runtimeId: this.#runtimeId, sessionId };
+  }
+
+  async #beginSessionSwitch(request: SessionSwitchRequest): Promise<SessionSwitchFence> {
+    assertSwitchUuid(request.operationId, 'switch.operationId');
+    assertSwitchUuid(request.expectedScopeId, 'switch.expectedScopeId');
+    const row = this.#sessionSwitchRow(request.reference);
+    if (row.scopeId !== request.expectedScopeId) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native Session does not belong to the expected role scope.',
+        'session_switch_scope_mismatch',
+        this.#sessionSwitchRef(row.nativeSessionId)
+      );
+    }
+
+    const claim = this.#store.tryClaimSessionSwitch({
+      nativeSessionId: row.nativeSessionId,
+      claimId: request.operationId,
+      runtimeId: this.#runtimeId,
+      scopeId: request.expectedScopeId,
+      now: this.#now()
+    });
+    if (claim.status !== 'claimed') {
+      throw this.#sessionSwitchClaimError(row, claim);
+    }
+
+    try {
+      // The claim is held before any native await. The read itself must not
+      // create a Session, prepare, prompt, wait, or read a credential.
+      const context = this.#ownedContext(row);
+      const first = await this.#withSwitchDeadline(row.nativeSessionId, () =>
+        this.#readSessionSwitchFacts(row, context.client)
+      );
+      const second = await this.#withSwitchDeadline(row.nativeSessionId, () =>
+        this.#readSessionSwitchFacts(row, context.client)
+      );
+      if (
+        first.busyAt !== second.busyAt ||
+        first.idleAt !== second.idleAt ||
+        first.outcome !== second.outcome
+      ) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The native Session changed while the switch fence was being verified.',
+          'session_switch_changed',
+          this.#sessionSwitchRef(row.nativeSessionId)
+        );
+      }
+      if (this.#closing || this.#processManager.isClosing()) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The native runtime closed while the switch fence was being verified.',
+          'session_switch_closed',
+          this.#sessionSwitchRef(row.nativeSessionId)
+        );
+      }
+      const currentContext = this.#ownedContext(row);
+      if (
+        currentContext.processId !== context.processId ||
+        currentContext.process.pid !== context.process.pid ||
+        currentContext.process.port !== context.process.port ||
+        currentContext.process.runtimeId !== context.process.runtimeId ||
+        currentContext.process.scopeId !== context.process.scopeId ||
+        currentContext.process.snapshotHash !== context.process.snapshotHash
+      ) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The managed native process changed while the switch fence was being verified.',
+          'session_switch_process_changed',
+          this.#sessionSwitchRef(row.nativeSessionId)
+        );
+      }
+      if (!this.#store.getSessionSwitchClaim(row.nativeSessionId, request.operationId)) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The switch claim is no longer held by this operation.',
+          'session_switch_claim_lost',
+          this.#sessionSwitchRef(row.nativeSessionId)
+        );
+      }
+      const currentRow = this.#store.getSession(row.nativeSessionId);
+      if (!currentRow || !this.#sameSessionSwitchRow(row, currentRow)) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The owned native Session changed while the switch fence was being verified.',
+          'session_switch_changed',
+          this.#sessionSwitchRef(row.nativeSessionId)
+        );
+      }
+      return {
+        fenceId: request.operationId,
+        operationId: request.operationId,
+        runtimeId: row.runtimeId,
+        scopeId: row.scopeId,
+        nativeSessionId: row.nativeSessionId,
+        observedAt: this.#now(),
+        native: {
+          busyAt: second.busyAt,
+          idleAt: second.idleAt,
+          outcome: second.outcome
+        },
+        checks: {
+          foregroundActive: false,
+          backgroundJobs: 0,
+          inboxItems: 0,
+          permissionRequests: 0,
+          runningCompactions: 0,
+          runningShells: 0,
+          scheduledRetry: false
+        }
+      };
+    } catch (error) {
+      // Only this operation's exact claim may be cleared. A release failure
+      // leaves the claim for attributable reconciliation; it never clears a
+      // third-party or newer claim.
+      try {
+        this.#store.releaseSessionSwitchClaim(row.nativeSessionId, request.operationId);
+      } catch {
+        // Preserve the original refusal/unknown result.
+      }
+      throw this.#sessionSwitchFailure(error, row);
+    }
+  }
+
+  async #releaseSessionSwitch(
+    request: SessionSwitchReleaseRequest
+  ): Promise<SessionSwitchRelease> {
+    assertSwitchUuid(request.operationId, 'switch.operationId');
+    const row = this.#sessionSwitchRow(request.reference);
+    return {
+      fenceId: request.operationId,
+      released: this.#store.releaseSessionSwitchClaim(row.nativeSessionId, request.operationId)
+    };
+  }
+
+  #sessionSwitchRow(reference: NativeSessionRef): RuntimeSessionRow {
+    if (typeof reference !== 'object' || reference === null) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        "'switch.reference' must be an owned native Session reference.",
+        'invalid_native_session_ref'
+      );
+    }
+    assertSwitchUuid(reference.runtimeId, 'switch.reference.runtimeId');
+    if (typeof reference.sessionId !== 'string' || reference.sessionId.trim() === '') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        "'switch.reference.sessionId' must be a non-empty string.",
+        'invalid_native_session_ref'
+      );
+    }
+    if (reference.runtimeId !== this.#runtimeId) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native Session reference belongs to a different runtime installation.',
+        'session_runtime_mismatch'
+      );
+    }
+    const row = this.#store.getSession(reference.sessionId);
+    if (!row) {
+      throw new RuntimeModuleError(
+        'runtime_not_found',
+        'The owned native Session was not found.',
+        'session_not_found',
+        this.#sessionSwitchRef(reference.sessionId)
+      );
+    }
+    if (row.runtimeId !== this.#runtimeId) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native Session belongs to a different runtime installation.',
+        'session_runtime_mismatch',
+        this.#sessionSwitchRef(row.nativeSessionId)
+      );
+    }
+    return row;
+  }
+
+  async #readSessionSwitchFacts(
+    row: RuntimeSessionRow,
+    client: OpenCodeHttpClient
+  ): Promise<{
+    readonly busyAt: number;
+    readonly idleAt: number;
+    readonly outcome: 'succeeded' | 'failed' | 'interrupted';
+  }> {
+    const native = await client.getSession(row.nativeSessionId);
+    if (
+      !this.#sessionIdentityMatches(row, native) ||
+      native.location.directory !== row.directory
+    ) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The owned native Session did not match its recorded identity or directory.',
+        'session_switch_identity_mismatch',
+        this.#sessionSwitchRef(row.nativeSessionId)
+      );
+    }
+    if (
+      native.outcome === undefined ||
+      native.time.busy === undefined ||
+      native.time.idle === undefined
+    ) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native Session has no complete terminal idle watermark.',
+        'session_switch_idle_unverified',
+        this.#sessionSwitchRef(row.nativeSessionId)
+      );
+    }
+    // A new execution can start within the same millisecond as the previous
+    // terminal. Equality is therefore not a safe idle fact.
+    if (native.time.idle <= native.time.busy) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native Session is busy or its idle watermark is not strictly newer than its last start.',
+        'session_switch_native_busy',
+        this.#sessionSwitchRef(row.nativeSessionId)
+      );
+    }
+
+    const active = await this.#readSwitchNative(row, 'active', () =>
+      client.listActiveSessions()
+    );
+    if (active.has(row.nativeSessionId)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native Session still has a foreground drain.',
+        'session_switch_foreground_active',
+        this.#sessionSwitchRef(row.nativeSessionId)
+      );
+    }
+
+    const jobs = await this.#readSwitchNative(row, 'background', () =>
+      client.listBackgroundJobs(row.nativeSessionId)
+    );
+    if (jobs.length > 0) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native Session still has background or subagent work.',
+        'session_switch_background_jobs',
+        this.#sessionSwitchRef(row.nativeSessionId)
+      );
+    }
+
+    const inbox = await this.#readSwitchNative(row, 'inbox', () =>
+      client.listInbox(row.nativeSessionId)
+    );
+    if (inbox.length > 0) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native Session still has undelivered inbox work.',
+        'session_switch_inbox_pending',
+        this.#sessionSwitchRef(row.nativeSessionId)
+      );
+    }
+
+    const permissions = await this.#readSwitchNative(row, 'approval', () =>
+      client.listPermissionRequests(row.nativeSessionId)
+    );
+    if (permissions.length > 0) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native Session still has a pending permission request.',
+        'session_switch_approval_pending',
+        this.#sessionSwitchRef(row.nativeSessionId)
+      );
+    }
+
+    const compactions = await this.#readSwitchNative(row, 'tail', () =>
+      client.listMessagesPage(row.nativeSessionId, {
+        order: 'desc',
+        limit: 20,
+        type: 'compaction'
+      })
+    );
+    if (
+      compactions.messages.some(
+        (message) => message.type === 'compaction' && message.status === 'running'
+      )
+    ) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native Session still has a running compaction.',
+        'session_switch_compaction_running',
+        this.#sessionSwitchRef(row.nativeSessionId)
+      );
+    }
+
+    const shells = await this.#readSwitchNative(row, 'tail', () =>
+      client.listMessagesPage(row.nativeSessionId, {
+        order: 'desc',
+        limit: 20,
+        type: 'shell'
+      })
+    );
+    if (
+      shells.messages.some(
+        (message) => message.type === 'shell' && message.status === 'running'
+      )
+    ) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native Session still has a running shell.',
+        'session_switch_shell_running',
+        this.#sessionSwitchRef(row.nativeSessionId)
+      );
+    }
+
+    const assistants = await this.#readSwitchNative(row, 'tail', () =>
+      client.listMessagesPage(row.nativeSessionId, {
+        order: 'desc',
+        limit: 20,
+        type: 'assistant'
+      })
+    );
+    if (assistants.messages[0]?.retry !== undefined) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native Session still has a scheduled retry.',
+        'session_switch_retry_pending',
+        this.#sessionSwitchRef(row.nativeSessionId)
+      );
+    }
+
+    return {
+      busyAt: native.time.busy,
+      idleAt: native.time.idle,
+      outcome: native.outcome
+    };
+  }
+
+  async #readSwitchNative<T>(
+    row: RuntimeSessionRow,
+    operation: 'active' | 'background' | 'inbox' | 'approval' | 'tail',
+    read: () => Promise<T>
+  ): Promise<T> {
+    try {
+      return await read();
+    } catch (error) {
+      if (error instanceof OpenCodeApiError && error.status !== 401 && error.status !== 403) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          `The native Session could not verify its ${operation} facts.`,
+          `session_switch_${operation}_unavailable`,
+          this.#sessionSwitchRef(row.nativeSessionId)
+        );
+      }
+      throw error;
+    }
+  }
+
+  async #withSwitchDeadline<T>(sessionId: string, read: () => Promise<T>): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        read(),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(
+              new RuntimeModuleError(
+                'runtime_unavailable',
+                'The native Session did not answer the switch fence read in time.',
+                'session_switch_timeout',
+                this.#sessionSwitchRef(sessionId)
+              )
+            );
+          }, this.#sessionSwitchTimeoutMs);
+        })
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  #sessionSwitchClaimError(
+    row: RuntimeSessionRow,
+    claim:
+      | { readonly status: 'not_owned' }
+      | { readonly status: 'scope_mismatch' }
+      | { readonly status: 'not_ready' }
+      | { readonly status: 'active_execution'; readonly executionId: string }
+      | { readonly status: 'unresolved_execution'; readonly executionId: string }
+      | {
+          readonly status: 'session_claim';
+          readonly claimId: string;
+          readonly kind: string;
+        }
+      | { readonly status: 'pending_move'; readonly reservationId: string }
+  ): RuntimeModuleError {
+    const nativeSessionRef = this.#sessionSwitchRef(row.nativeSessionId);
+    switch (claim.status) {
+      case 'not_owned':
+        return new RuntimeModuleError(
+          'runtime_not_found',
+          'The owned native Session was not found.',
+          'session_not_found',
+          nativeSessionRef
+        );
+      case 'scope_mismatch':
+        return new RuntimeModuleError(
+          'runtime_unavailable',
+          'The native Session does not belong to the expected role scope.',
+          'session_switch_scope_mismatch',
+          nativeSessionRef
+        );
+      case 'not_ready':
+        return new RuntimeModuleError(
+          'runtime_unavailable',
+          'The native Session is not ready for a switch fence.',
+          'session_switch_session_unready',
+          nativeSessionRef
+        );
+      case 'active_execution':
+        return new RuntimeModuleError(
+          'runtime_unavailable',
+          'The native Session still has an active execution.',
+          'session_switch_active_execution',
+          nativeSessionRef
+        );
+      case 'unresolved_execution':
+        return new RuntimeModuleError(
+          'runtime_unavailable',
+          'The native Session still has an unresolved execution.',
+          'session_switch_unresolved_execution',
+          nativeSessionRef
+        );
+      case 'session_claim':
+        return new RuntimeModuleError(
+          'runtime_unavailable',
+          'The native Session already has an execution, move, permission, recovery or switch claim.',
+          'session_switch_claim_busy',
+          nativeSessionRef
+        );
+      case 'pending_move':
+        return new RuntimeModuleError(
+          'runtime_unavailable',
+          'The native Session has a pending move reservation.',
+          'session_switch_pending_move',
+          nativeSessionRef
+        );
+    }
+  }
+
+  #sessionSwitchFailure(error: unknown, row: RuntimeSessionRow): RuntimeModuleError {
+    if (error instanceof RuntimeModuleError) {
+      if (error.reasonCode?.startsWith('session_switch_')) return error;
+      if (error.reasonCode === 'process_not_available') {
+        return new RuntimeModuleError(
+          'runtime_unavailable',
+          'The owned native process is no longer available for the switch fence.',
+          'session_switch_no_live_process',
+          this.#sessionSwitchRef(row.nativeSessionId)
+        );
+      }
+      if (
+        error.reasonCode === 'runtime_closed' ||
+        error.reasonCode === 'runtime_module_closed'
+      ) {
+        return new RuntimeModuleError(
+          'runtime_unavailable',
+          'The native runtime closed during the switch fence.',
+          'session_switch_closed',
+          this.#sessionSwitchRef(row.nativeSessionId)
+        );
+      }
+      return new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native Session could not be verified for a switch fence.',
+        'session_switch_native_unverified',
+        this.#sessionSwitchRef(row.nativeSessionId)
+      );
+    }
+    if (error instanceof OpenCodeApiError) {
+      if (error.status === 404) {
+        return new RuntimeModuleError(
+          'runtime_unavailable',
+          'The owned native Session was not found by the native runtime.',
+          'session_switch_not_found',
+          this.#sessionSwitchRef(row.nativeSessionId)
+        );
+      }
+      if (error.status === 401 || error.status === 403) {
+        return new RuntimeModuleError(
+          'runtime_unavailable',
+          'The native runtime did not authorize the switch fence read.',
+          'session_switch_permission_mismatch',
+          this.#sessionSwitchRef(row.nativeSessionId)
+        );
+      }
+      return new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native runtime did not answer the switch fence read.',
+        'session_switch_native_unavailable',
+        this.#sessionSwitchRef(row.nativeSessionId)
+      );
+    }
+    if (error instanceof OpenCodeProtocolError) {
+      return new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native switch fence response was not usable.',
+        'session_switch_native_unverified',
+        this.#sessionSwitchRef(row.nativeSessionId)
+      );
+    }
+    return new RuntimeModuleError(
+      'runtime_unavailable',
+      'The switch fence did not reach a proved result.',
+      'session_switch_unknown',
+      this.#sessionSwitchRef(row.nativeSessionId)
+    );
+  }
+
+  #sameSessionSwitchRow(left: RuntimeSessionRow, right: RuntimeSessionRow): boolean {
+    return (
+      left.runtimeId === right.runtimeId &&
+      left.scopeId === right.scopeId &&
+      left.authSource === right.authSource &&
+      left.snapshotHash === right.snapshotHash &&
+      left.preparationId === right.preparationId &&
+      left.directory === right.directory &&
+      left.agentId === right.agentId &&
+      left.title === right.title &&
+      left.state === right.state &&
+      left.model.providerId === right.model.providerId &&
+      left.model.modelId === right.model.modelId &&
+      left.model.variant === right.model.variant
+    );
   }
 
   #invalidPermissions(message: string): RuntimeModuleError {

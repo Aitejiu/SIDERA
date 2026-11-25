@@ -1,0 +1,944 @@
+import { randomUUID } from 'node:crypto';
+import { rmSync } from 'node:fs';
+import path from 'node:path';
+
+import Database from 'better-sqlite3';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import {
+  LocalOwnerRuntimeAuthorizer,
+  OpenCodeProcessManager,
+  RuntimeStore,
+  runtimeMigrations,
+  type RuntimeDatabase,
+  type RuntimeNativeSession,
+  type RuntimePreparation,
+  type RuntimeSecretReader
+} from '../src/index.js';
+import {
+  RuntimeNativeService,
+  type SessionSwitchFence
+} from '../src/native-service.js';
+import {
+  CREDENTIAL_ID,
+  FakeSpawner,
+  SCOPE_ID,
+  SECRET,
+  createFakeNativeServer,
+  temporaryDirectory,
+  workspace,
+  type FakeNativeHooks
+} from './native-fixtures.js';
+
+const temporaryDirectories: string[] = [];
+const NOW = '2026-11-26T00:00:00.000Z';
+const MODEL = { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash', variant: 'max' };
+
+afterEach(() => {
+  for (const directory of temporaryDirectories.splice(0)) {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+function database(file?: string): Database.Database {
+  const db = file === undefined ? new Database(':memory:') : new Database(file);
+  for (const migration of runtimeMigrations) {
+    for (const statement of migration.statements) db.exec(statement);
+  }
+  return db;
+}
+
+function settings() {
+  return {
+    roleRevision: 1,
+    scopeId: SCOPE_ID,
+    model: MODEL,
+    instructions: ['Do the named test work.'],
+    skills: [],
+    mcp: [],
+    credentialIds: [CREDENTIAL_ID]
+  };
+}
+
+interface BackgroundJob {
+  readonly id: string;
+  readonly sessionID: string;
+  readonly kind: 'shell' | 'subagent' | 'image';
+  readonly status: 'running' | 'completed' | 'error' | 'cancelled';
+  readonly shellID?: string;
+  readonly command?: string;
+  readonly childSessionID?: string;
+  readonly agent?: string;
+  readonly description?: string;
+  readonly time?: { readonly started: number; readonly completed?: number };
+}
+
+interface InboxItem {
+  readonly id: string;
+  readonly sessionID: string;
+  readonly type: string;
+}
+
+interface PermissionItem {
+  readonly id: string;
+  readonly sessionID: string;
+  readonly action: string;
+  readonly resources: readonly string[];
+}
+
+interface MessageItem {
+  readonly id: string;
+  readonly sessionID: string;
+  readonly type: string;
+  readonly status?: string;
+  readonly retry?: Readonly<Record<string, unknown>>;
+}
+
+interface SwitchState {
+  readonly active: Set<string>;
+  readonly jobs: BackgroundJob[];
+  readonly descendantSessionIds: Set<string>;
+  readonly inbox: InboxItem[];
+  readonly permissions: PermissionItem[];
+  readonly messages: MessageItem[];
+  readonly requests: string[];
+  jobsUnavailable: boolean;
+  activeReads: number;
+  jobReads: number;
+  sessionReads: number;
+  onActiveRead?: (count: number) => void | Promise<void>;
+  onJobRead?: (count: number) => void | Promise<void>;
+  onSessionRead?: (count: number) => void | Promise<void>;
+}
+
+interface Harness {
+  readonly root: string;
+  readonly db: Database.Database;
+  readonly store: RuntimeStore;
+  readonly spawner: FakeSpawner;
+  readonly manager: OpenCodeProcessManager;
+  readonly facade: RuntimeNativeService;
+  readonly runtimeId: string;
+  readonly state: SwitchState;
+  readonly sessions: Map<string, Record<string, unknown>>;
+  readonly baseRequests: string[];
+  readonly secretReads: { count: number };
+  readonly fetchImpl: (input: string | URL, init?: RequestInit) => Promise<Response>;
+  prepareUsed(): Promise<{ preparation: RuntimePreparation; session: RuntimeNativeSession }>;
+  processId(sessionId: string): string;
+}
+
+async function openHarness(options: {
+  readonly root?: string;
+  readonly file?: string;
+  readonly state?: SwitchState;
+  readonly hooks?: FakeNativeHooks;
+} = {}): Promise<Harness> {
+  const root = options.root ?? temporaryDirectory();
+  if (options.root === undefined) temporaryDirectories.push(root);
+  const rootPath = root;
+  const db = database(options.file);
+  const store = new RuntimeStore(db as unknown as RuntimeDatabase);
+  const runtimeId = randomUUID();
+  store.createInstallation({
+    runtimeId,
+    kind: 'opencode',
+    executablePath: '/tmp/opencode-s2b2-r',
+    version: 'v2.2.7',
+    capabilities: {},
+    registeredAt: NOW
+  });
+  const spawner = new FakeSpawner();
+  const base = createFakeNativeServer(rootPath, spawner, options.hooks);
+  const state: SwitchState =
+    options.state ?? {
+      active: new Set(),
+      jobs: [],
+      descendantSessionIds: new Set(),
+      inbox: [],
+      permissions: [],
+      messages: [],
+      requests: [],
+      jobsUnavailable: false,
+      activeReads: 0,
+      jobReads: 0,
+      sessionReads: 0
+    };
+
+  const fetchImpl = async (input: string | URL, init: RequestInit = {}): Promise<Response> => {
+    const url = new URL(String(input));
+    const method = (init.method ?? 'GET').toUpperCase();
+    state.requests.push(`${method} ${url.pathname}${url.search}`);
+
+    if (method === 'GET' && url.pathname === '/api/session/active') {
+      state.activeReads += 1;
+      await state.onActiveRead?.(state.activeReads);
+      return Response.json({
+        data: Object.fromEntries(
+          [...state.active].map((sessionId) => [sessionId, { type: 'running' }])
+        )
+      });
+    }
+
+    if (method === 'GET' && url.pathname === '/api/experimental/job') {
+      state.jobReads += 1;
+      await state.onJobRead?.(state.jobReads);
+      if (state.jobsUnavailable) {
+        return Response.json({ _tag: 'NotFound', message: 'not found' }, { status: 404 });
+      }
+      const sessionId = url.searchParams.get('sessionID') ?? '';
+      const descendants = url.searchParams.get('descendants') === 'true';
+      return Response.json({
+        data: state.jobs.filter(
+          (job) =>
+            job.sessionID === sessionId ||
+            (descendants && state.descendantSessionIds.has(job.sessionID))
+        )
+      });
+    }
+
+    const subresource = /^\/api\/session\/([^/]+)\/(inbox|permission|message)$/.exec(
+      url.pathname
+    );
+    if (method === 'GET' && subresource !== null) {
+      const sessionId = decodeURIComponent(subresource[1]!);
+      const kind = subresource[2]!;
+      if (kind === 'inbox') {
+        return Response.json({
+          data: state.inbox.filter((item) => item.sessionID === sessionId)
+        });
+      }
+      if (kind === 'permission') {
+        return Response.json({
+          data: state.permissions.filter((item) => item.sessionID === sessionId)
+        });
+      }
+      const type = url.searchParams.get('type');
+      let messages = state.messages.filter((item) => item.sessionID === sessionId);
+      if (type !== null) messages = messages.filter((item) => item.type === type);
+      if (url.searchParams.get('order') === 'desc') messages = [...messages].reverse();
+      const limit = Number(url.searchParams.get('limit') ?? '50');
+      return Response.json({
+        data: messages.slice(0, Number.isFinite(limit) ? limit : 50),
+        cursor: { previous: null, next: null }
+      });
+    }
+
+    if (
+      method === 'GET' &&
+      /^\/api\/session\/[^/]+$/.test(url.pathname) &&
+      url.pathname !== '/api/session/active'
+    ) {
+      state.sessionReads += 1;
+      await state.onSessionRead?.(state.sessionReads);
+    }
+
+    return base.fetchImpl(input, init);
+  };
+
+  const manager = new OpenCodeProcessManager({
+    store,
+    runtimeId,
+    dataRoot: rootPath,
+    spawner,
+    findFreePort: async () => spawner.nextPort(),
+    fetchImpl,
+    idFactory: () => randomUUID()
+  });
+  const secretReads = { count: 0 };
+  const secretReader: RuntimeSecretReader = {
+    async read(_context, credentialId) {
+      secretReads.count += 1;
+      return { credentialId, version: 7, value: SECRET };
+    }
+  };
+  const facade = new RuntimeNativeService({
+    store,
+    processManager: manager,
+    runtimeId,
+    dataRoot: rootPath,
+    secretReader,
+    authorizer: new LocalOwnerRuntimeAuthorizer(),
+    fetchImpl,
+    sessionSwitchTimeoutMs: 1_000
+  });
+
+  const harness: Harness = {
+    root: rootPath,
+    db,
+    store,
+    spawner,
+    manager,
+    facade,
+    runtimeId,
+    state,
+    sessions: base.sessions,
+    baseRequests: base.requests,
+    secretReads,
+    fetchImpl,
+    async prepareUsed() {
+      const preparation = await facade.prepare({
+        runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: rootPath,
+        settings: settings()
+      });
+      const session = await facade.createSession({
+        preparationId: preparation.preparationId,
+        title: 's2b2-r-switch'
+      });
+      markUsed(harness, session.nativeSessionId);
+      return { preparation, session };
+    },
+    processId(sessionId: string) {
+      const session = store.getSession(sessionId);
+      if (session === undefined) throw new Error(`missing Session ${sessionId}`);
+      const process = store
+        .listProcessesForContext(runtimeId, SCOPE_ID, session.snapshotHash)
+        .find((item) => item.state === 'ready');
+      if (process === undefined) throw new Error('no running process');
+      return process.processId;
+    }
+  };
+  return harness;
+}
+
+function markUsed(harness: Harness, sessionId: string): void {
+  const native = harness.sessions.get(sessionId);
+  if (native === undefined) throw new Error(`missing fake session ${sessionId}`);
+  harness.sessions.set(sessionId, {
+    ...native,
+    outcome: 'succeeded',
+    time: { created: 1, updated: 200, busy: 100, idle: 200 }
+  });
+}
+
+function reference(harness: Harness, sessionId: string) {
+  return { runtimeId: harness.runtimeId, sessionId };
+}
+
+async function begin(
+  harness: Harness,
+  sessionId: string,
+  operationId = randomUUID()
+): Promise<SessionSwitchFence> {
+  return harness.facade.beginSessionSwitch({
+    operationId,
+    reference: reference(harness, sessionId),
+    expectedScopeId: SCOPE_ID
+  });
+}
+
+function executionRequest(harness: Harness, sessionId: string, operationId = randomUUID()) {
+  return {
+    operationId,
+    requestHash: `hash-${operationId}`,
+    executionId: randomUUID(),
+    runtimeId: harness.runtimeId,
+    scopeId: SCOPE_ID,
+    nativeSessionId: sessionId,
+    requestedModel: MODEL,
+    maxActivePerRuntime: 4,
+    now: new Date().toISOString()
+  };
+}
+
+describe('S2-B2-R Runtime single-session switch fence', () => {
+  it('claims only a quiet used Session, reads current native state twice, and releases only its exact claim', async () => {
+    const harness = await openHarness();
+    const { session } = await harness.prepareUsed();
+    const beforeRequests = harness.state.requests.length;
+    const beforeSpawns = harness.spawner.count;
+    const beforeSecrets = harness.secretReads.count;
+    const beforeSessionReads = harness.state.sessionReads;
+    const beforeActiveReads = harness.state.activeReads;
+    const beforeJobReads = harness.state.jobReads;
+    const operationId = randomUUID();
+
+    const fence = await begin(harness, session.nativeSessionId, operationId);
+
+    expect(fence).toMatchObject({
+      fenceId: operationId,
+      operationId,
+      runtimeId: harness.runtimeId,
+      scopeId: SCOPE_ID,
+      nativeSessionId: session.nativeSessionId,
+      native: { busyAt: 100, idleAt: 200, outcome: 'succeeded' },
+      checks: {
+        foregroundActive: false,
+        backgroundJobs: 0,
+        inboxItems: 0,
+        permissionRequests: 0,
+        runningCompactions: 0,
+        runningShells: 0,
+        scheduledRetry: false
+      }
+    });
+    expect(harness.store.getSessionClaim(session.nativeSessionId)).toEqual({
+      claimId: operationId,
+      kind: 'switch'
+    });
+    expect(harness.spawner.count).toBe(beforeSpawns);
+    expect(harness.secretReads.count).toBe(beforeSecrets);
+    expect(harness.state.sessionReads).toBe(beforeSessionReads + 2);
+    expect(harness.state.activeReads).toBe(beforeActiveReads + 2);
+    expect(harness.state.jobReads).toBe(beforeJobReads + 2);
+
+    const fenceRequests = harness.state.requests.slice(beforeRequests);
+    expect(fenceRequests.every((request) => request.startsWith('GET '))).toBe(true);
+    expect(
+      fenceRequests.some(
+        (request) =>
+          request.startsWith('GET /api/experimental/job') &&
+          request.includes(`sessionID=${session.nativeSessionId}`) &&
+          request.includes('descendants=true')
+      )
+    ).toBe(true);
+    expect(fenceRequests.some((request) => request.includes('/wait'))).toBe(false);
+    expect(fenceRequests.some((request) => request.includes('/background'))).toBe(false);
+    expect(fenceRequests.some((request) => request.includes('/compact'))).toBe(false);
+    expect(fenceRequests.some((request) => request.includes('/prompt'))).toBe(false);
+    expect(fenceRequests.some((request) => request.includes('/shell'))).toBe(false);
+
+    // The shared Session claim namespace blocks start, move and permission.
+    expect(
+      harness.store.tryClaimExecution(executionRequest(harness, session.nativeSessionId)).status
+    ).toBe('session_busy');
+    expect(
+      harness.store.tryClaimSession(session.nativeSessionId, 'move-1', 'move', NOW)
+    ).toBe(false);
+    expect(
+      harness.store.tryBeginPermissionOperation({
+        operationId: randomUUID(),
+        requestHash: 'permission-hash',
+        nativeSessionId: session.nativeSessionId,
+        runtimeId: harness.runtimeId,
+        expectedRevision: 'revision-1',
+        now: NOW
+      }).status
+    ).toBe('session_busy');
+
+    // A different operation id cannot release the held claim.
+    const wrong = randomUUID();
+    expect(
+      await harness.facade.releaseSessionSwitch({
+        operationId: wrong,
+        reference: reference(harness, session.nativeSessionId)
+      })
+    ).toEqual({ fenceId: wrong, released: false });
+    expect(harness.store.getSessionClaim(session.nativeSessionId)).toEqual({
+      claimId: operationId,
+      kind: 'switch'
+    });
+
+    expect(
+      await harness.facade.releaseSessionSwitch({
+        operationId,
+        reference: reference(harness, session.nativeSessionId)
+      })
+    ).toEqual({ fenceId: operationId, released: true });
+    expect(harness.store.getSessionClaim(session.nativeSessionId)).toBeUndefined();
+
+    await harness.manager.dispose();
+    harness.db.close();
+  });
+
+  it('does not block a second Session while the first fence is held', async () => {
+    const harness = await openHarness();
+    const first = await harness.prepareUsed();
+    const second = await harness.facade.createSession({
+      preparationId: first.preparation.preparationId,
+      title: 's2b2-r-switch-second'
+    });
+    markUsed(harness, second.nativeSessionId);
+    const firstOperation = randomUUID();
+    const secondOperation = randomUUID();
+
+    await begin(harness, first.session.nativeSessionId, firstOperation);
+    await begin(harness, second.nativeSessionId, secondOperation);
+
+    expect(harness.store.getSessionClaim(first.session.nativeSessionId)).toEqual({
+      claimId: firstOperation,
+      kind: 'switch'
+    });
+    expect(harness.store.getSessionClaim(second.nativeSessionId)).toEqual({
+      claimId: secondOperation,
+      kind: 'switch'
+    });
+
+    await harness.facade.releaseSessionSwitch({
+      operationId: firstOperation,
+      reference: reference(harness, first.session.nativeSessionId)
+    });
+    await harness.facade.releaseSessionSwitch({
+      operationId: secondOperation,
+      reference: reference(harness, second.nativeSessionId)
+    });
+    await harness.manager.dispose();
+    harness.db.close();
+  });
+
+  it('refuses active execution, any existing claim and a pending move before native reads', async () => {
+    const harness = await openHarness();
+    const { session } = await harness.prepareUsed();
+
+    const active = harness.store.tryClaimExecution(
+      executionRequest(harness, session.nativeSessionId)
+    );
+    expect(active.status).toBe('accepted');
+    await expect(begin(harness, session.nativeSessionId)).rejects.toMatchObject({
+      reasonCode: 'session_switch_active_execution'
+    });
+    expect(harness.store.getSessionClaim(session.nativeSessionId)?.kind).toBe('execution');
+    const execution = harness.store.getActiveExecutionBySession(session.nativeSessionId)!;
+    harness.store.finishExecution(execution.executionId, 'succeeded', 'test', NOW);
+
+    expect(
+      harness.store.tryClaimSession(session.nativeSessionId, 'move-existing', 'move', NOW)
+    ).toBe(true);
+    await expect(begin(harness, session.nativeSessionId)).rejects.toMatchObject({
+      reasonCode: 'session_switch_claim_busy'
+    });
+    expect(harness.store.getSessionClaim(session.nativeSessionId)).toEqual({
+      claimId: 'move-existing',
+      kind: 'move'
+    });
+    harness.store.releaseSessionClaim(session.nativeSessionId, 'move-existing');
+
+    harness.store.setPendingMove({
+      nativeSessionId: session.nativeSessionId,
+      runtimeId: harness.runtimeId,
+      scopeId: SCOPE_ID,
+      fromDirectory: harness.root,
+      targetDirectory: workspace(harness.root, 'move-target'),
+      reservationId: randomUUID(),
+      state: 'pending',
+      requestedAt: NOW,
+      updatedAt: NOW
+    });
+    await expect(begin(harness, session.nativeSessionId)).rejects.toMatchObject({
+      reasonCode: 'session_switch_pending_move'
+    });
+    expect(harness.store.getSessionClaim(session.nativeSessionId)).toBeUndefined();
+
+    await harness.manager.dispose();
+    harness.db.close();
+  });
+
+  it('refuses an unresolved execution even when no active claim remains', async () => {
+    const harness = await openHarness();
+    const { session } = await harness.prepareUsed();
+    expect(
+      harness.store.tryClaimExecution(executionRequest(harness, session.nativeSessionId)).status
+    ).toBe('accepted');
+    const execution = harness.store.getActiveExecutionBySession(session.nativeSessionId)!;
+    harness.store.updateExecutionState(execution.executionId, 'unknown', 'legacy', NOW);
+    harness.store.releaseSessionClaim(session.nativeSessionId, execution.executionId);
+    harness.db
+      .prepare('UPDATE runtime_executions SET claim_active = 0 WHERE execution_id = ?')
+      .run(execution.executionId);
+
+    await expect(begin(harness, session.nativeSessionId)).rejects.toMatchObject({
+      reasonCode: 'session_switch_unresolved_execution'
+    });
+    expect(harness.store.getSessionClaim(session.nativeSessionId)).toBeUndefined();
+    harness.store.finishExecution(execution.executionId, 'succeeded', 'cleanup', NOW);
+
+    await harness.manager.dispose();
+    harness.db.close();
+  });
+
+  it('refuses native busy, active foreground, background jobs, inbox, approval, compaction and shell facts', async () => {
+    const harness = await openHarness();
+    const { session } = await harness.prepareUsed();
+    const sessionId = session.nativeSessionId;
+    const native = harness.sessions.get(sessionId)!;
+    const nativeTime = native.time as Record<string, number>;
+
+    const cases: Array<{
+      readonly name: string;
+      readonly apply: () => void;
+      readonly reasonCode: string;
+      readonly reset: () => void;
+    }> = [
+      {
+        name: 'busy watermark',
+        apply: () => {
+          nativeTime.busy = 300;
+        },
+        reset: () => {
+          nativeTime.busy = 100;
+        },
+        reasonCode: 'session_switch_native_busy'
+      },
+      {
+        name: 'equal watermark',
+        apply: () => {
+          nativeTime.idle = 100;
+        },
+        reset: () => {
+          nativeTime.idle = 200;
+        },
+        reasonCode: 'session_switch_native_busy'
+      },
+      {
+        name: 'missing idle watermark',
+        apply: () => {
+          delete nativeTime.busy;
+          delete nativeTime.idle;
+        },
+        reset: () => {
+          nativeTime.busy = 100;
+          nativeTime.idle = 200;
+        },
+        reasonCode: 'session_switch_idle_unverified'
+      },
+      {
+        name: 'foreground active',
+        apply: () => {
+          harness.state.active.add(sessionId);
+        },
+        reset: () => {
+          harness.state.active.delete(sessionId);
+        },
+        reasonCode: 'session_switch_foreground_active'
+      },
+      {
+        name: 'background shell',
+        apply: () => {
+          harness.state.jobs.push({
+            id: 'job-shell',
+            sessionID: sessionId,
+            kind: 'shell',
+            status: 'running',
+            shellID: 'sh_child',
+            command: 'sleep 1',
+            time: { started: 1 }
+          });
+        },
+        reset: () => {
+          harness.state.jobs.splice(0);
+        },
+        reasonCode: 'session_switch_background_jobs'
+      },
+      {
+        name: 'background child subagent',
+        apply: () => {
+          harness.state.descendantSessionIds.add('ses_child');
+          harness.state.jobs.push({
+            id: 'job-subagent',
+            sessionID: 'ses_child',
+            kind: 'subagent',
+            status: 'completed',
+            childSessionID: 'ses_grandchild',
+            agent: 'build',
+            description: 'child work',
+            time: { started: 1, completed: 2 }
+          });
+        },
+        reset: () => {
+          harness.state.jobs.splice(0);
+          harness.state.descendantSessionIds.clear();
+        },
+        reasonCode: 'session_switch_background_jobs'
+      },
+      {
+        name: 'background inventory unavailable',
+        apply: () => {
+          harness.state.jobsUnavailable = true;
+        },
+        reset: () => {
+          harness.state.jobsUnavailable = false;
+        },
+        reasonCode: 'session_switch_background_unavailable'
+      },
+      {
+        name: 'undelivered inbox',
+        apply: () => {
+          harness.state.inbox.push({ id: 'inbox-1', sessionID: sessionId, type: 'user' });
+        },
+        reset: () => {
+          harness.state.inbox.splice(0);
+        },
+        reasonCode: 'session_switch_inbox_pending'
+      },
+      {
+        name: 'pending approval',
+        apply: () => {
+          harness.state.permissions.push({
+            id: 'permission-1',
+            sessionID: sessionId,
+            action: 'edit',
+            resources: ['file:///tmp/x']
+          });
+        },
+        reset: () => {
+          harness.state.permissions.splice(0);
+        },
+        reasonCode: 'session_switch_approval_pending'
+      },
+      {
+        name: 'running compaction',
+        apply: () => {
+          harness.state.messages.push({
+            id: 'compaction-1',
+            sessionID: sessionId,
+            type: 'compaction',
+            status: 'running'
+          });
+        },
+        reset: () => {
+          harness.state.messages.splice(0);
+        },
+        reasonCode: 'session_switch_compaction_running'
+      },
+      {
+        name: 'running shell message',
+        apply: () => {
+          harness.state.messages.push({
+            id: 'shell-1',
+            sessionID: sessionId,
+            type: 'shell',
+            status: 'running'
+          });
+        },
+        reset: () => {
+          harness.state.messages.splice(0);
+        },
+        reasonCode: 'session_switch_shell_running'
+      },
+      {
+        name: 'scheduled retry',
+        apply: () => {
+          harness.state.messages.push({
+            id: 'assistant-1',
+            sessionID: sessionId,
+            type: 'assistant',
+            retry: {
+              attempt: 1,
+              at: 1_000,
+              error: { type: 'provider', message: 'rate limited', status: 429 }
+            }
+          });
+        },
+        reset: () => {
+          harness.state.messages.splice(0);
+        },
+        reasonCode: 'session_switch_retry_pending'
+      }
+    ];
+
+    for (const item of cases) {
+      item.apply();
+      await expect(begin(harness, sessionId), item.name).rejects.toMatchObject({
+        reasonCode: item.reasonCode
+      });
+      expect(harness.store.getSessionClaim(sessionId), item.name).toBeUndefined();
+      item.reset();
+    }
+
+    await harness.manager.dispose();
+    harness.db.close();
+  });
+
+  it('refuses when the Session changes between the first and final read', async () => {
+    const harness = await openHarness();
+    const { session } = await harness.prepareUsed();
+    const sessionId = session.nativeSessionId;
+    const native = harness.sessions.get(sessionId)!;
+
+    harness.state.onActiveRead = (count) => {
+      if (count === 2) harness.state.active.add(sessionId);
+    };
+    await expect(begin(harness, sessionId)).rejects.toMatchObject({
+      reasonCode: 'session_switch_foreground_active'
+    });
+    expect(harness.store.getSessionClaim(sessionId)).toBeUndefined();
+    harness.state.active.delete(sessionId);
+    harness.state.onActiveRead = undefined;
+
+    harness.state.onJobRead = (count) => {
+      if (count === 2) {
+        harness.state.jobs.push({
+          id: 'late-job',
+          sessionID: sessionId,
+          kind: 'shell',
+          status: 'running',
+          shellID: 'sh_late',
+          command: 'sleep 2',
+          time: { started: 2 }
+        });
+      }
+    };
+    await expect(begin(harness, sessionId)).rejects.toMatchObject({
+      reasonCode: 'session_switch_background_jobs'
+    });
+    expect(harness.store.getSessionClaim(sessionId)).toBeUndefined();
+    harness.state.jobs.splice(0);
+    harness.state.onJobRead = undefined;
+
+    harness.state.sessionReads = 0;
+    harness.state.onSessionRead = (count) => {
+      if (count === 2) {
+        const time = native.time as Record<string, number>;
+        time.idle = 300;
+        time.updated = 300;
+      }
+    };
+    await expect(begin(harness, sessionId)).rejects.toMatchObject({
+      reasonCode: 'session_switch_changed'
+    });
+    expect(harness.store.getSessionClaim(sessionId)).toBeUndefined();
+    const time = native.time as Record<string, number>;
+    time.idle = 200;
+    time.updated = 200;
+    harness.state.onSessionRead = undefined;
+
+    await harness.manager.dispose();
+    harness.db.close();
+  });
+
+  it('refuses without a live managed process and leaves no switch claim', async () => {
+    const harness = await openHarness();
+    const { session } = await harness.prepareUsed();
+    await harness.manager.closeProcess(harness.processId(session.nativeSessionId));
+
+    await expect(begin(harness, session.nativeSessionId)).rejects.toMatchObject({
+      reasonCode: 'session_switch_no_live_process'
+    });
+    expect(harness.store.getSessionClaim(session.nativeSessionId)).toBeUndefined();
+
+    await harness.manager.dispose();
+    harness.db.close();
+  });
+
+  it('keeps a persisted claim visible to a second SQLite connection and releases only by exact id', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const file = path.join(root, 'runtime.db');
+    const first = await openHarness({ root, file });
+    const { session } = await first.prepareUsed();
+    const operationId = randomUUID();
+    await begin(first, session.nativeSessionId, operationId);
+
+    const secondDb = new Database(file);
+    const secondStore = new RuntimeStore(secondDb as unknown as RuntimeDatabase);
+    const secondFacade = new RuntimeNativeService({
+      store: secondStore,
+      processManager: first.manager,
+      runtimeId: first.runtimeId,
+      dataRoot: root,
+      secretReader: {
+        async read(_context, credentialId) {
+          return { credentialId, version: 7, value: SECRET };
+        }
+      },
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      fetchImpl: first.fetchImpl,
+      sessionSwitchTimeoutMs: 1_000
+    });
+
+    await expect(
+      secondFacade.beginSessionSwitch({
+        operationId: randomUUID(),
+        reference: reference(first, session.nativeSessionId),
+        expectedScopeId: SCOPE_ID
+      })
+    ).rejects.toMatchObject({ reasonCode: 'session_switch_claim_busy' });
+
+    // The same persisted claim id can be released by an attributable caller.
+    expect(
+      await secondFacade.releaseSessionSwitch({
+        operationId,
+        reference: reference(first, session.nativeSessionId)
+      })
+    ).toEqual({ fenceId: operationId, released: true });
+
+    const next = randomUUID();
+    await secondFacade.beginSessionSwitch({
+      operationId: next,
+      reference: reference(first, session.nativeSessionId),
+      expectedScopeId: SCOPE_ID
+    });
+    expect(secondStore.getSessionClaim(session.nativeSessionId)).toEqual({
+      claimId: next,
+      kind: 'switch'
+    });
+    await secondFacade.releaseSessionSwitch({
+      operationId: next,
+      reference: reference(first, session.nativeSessionId)
+    });
+
+    secondDb.close();
+    await first.manager.dispose();
+    first.db.close();
+  });
+
+  it('retains a hard-exit switch claim after reopening the database', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const file = path.join(root, 'runtime.db');
+    const harness = await openHarness({ root, file });
+    const { session } = await harness.prepareUsed();
+    const operationId = randomUUID();
+    expect(
+      harness.store.tryClaimSessionSwitch({
+        nativeSessionId: session.nativeSessionId,
+        claimId: operationId,
+        runtimeId: harness.runtimeId,
+        scopeId: SCOPE_ID,
+        now: NOW
+      })
+    ).toEqual({ status: 'claimed' });
+
+    await harness.manager.dispose();
+    harness.db.close();
+
+    const reopenedDb = new Database(file);
+    const reopened = new RuntimeStore(reopenedDb as unknown as RuntimeDatabase);
+    expect(reopened.getSessionClaim(session.nativeSessionId)).toEqual({
+      claimId: operationId,
+      kind: 'switch'
+    });
+    expect(
+      reopened.tryClaimSessionSwitch({
+        nativeSessionId: session.nativeSessionId,
+        claimId: randomUUID(),
+        runtimeId: harness.runtimeId,
+        scopeId: SCOPE_ID,
+        now: NOW
+      })
+    ).toEqual({ status: 'session_claim', claimId: operationId, kind: 'switch' });
+    expect(reopened.releaseSessionSwitchClaim(session.nativeSessionId, operationId)).toBe(true);
+    reopenedDb.close();
+  });
+
+  it('keeps an exact start replay read-only while blocking a new start on the fenced Session', async () => {
+    const harness = await openHarness();
+    const { session } = await harness.prepareUsed();
+    const operationId = randomUUID();
+    const request = executionRequest(harness, session.nativeSessionId, operationId);
+    expect(harness.store.tryClaimExecution(request).status).toBe('accepted');
+    const execution = harness.store.getActiveExecutionBySession(session.nativeSessionId)!;
+    expect(harness.store.finishExecution(execution.executionId, 'succeeded', 'test', NOW)).toBe(
+      true
+    );
+
+    const switchId = randomUUID();
+    await begin(harness, session.nativeSessionId, switchId);
+
+    // Same operation/request hash returns the persisted operation without
+    // taking a new claim or dispatching Native work.
+    expect(harness.store.tryClaimExecution(request).status).toBe('operation_exists');
+    expect(
+      harness.store.tryClaimExecution(executionRequest(harness, session.nativeSessionId)).status
+    ).toBe('session_busy');
+
+    await harness.facade.releaseSessionSwitch({
+      operationId: switchId,
+      reference: reference(harness, session.nativeSessionId)
+    });
+    await harness.manager.dispose();
+    harness.db.close();
+  });
+});

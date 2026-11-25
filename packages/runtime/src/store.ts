@@ -1796,6 +1796,111 @@ export class RuntimeStore {
     return { claimId: string(value.claim_id), kind: string(value.kind) };
   }
 
+  /**
+   * Atomically verify the owned Session and take the single Session claim for
+   * a role switch. The claim is the same namespace used by execution, move,
+   * permission and recovery, so a successful switch blocks those paths and
+   * vice versa. No native I/O happens inside this transaction.
+   */
+  tryClaimSessionSwitch(input: {
+    readonly nativeSessionId: string;
+    readonly claimId: string;
+    readonly runtimeId: string;
+    readonly scopeId: string;
+    readonly now: string;
+  }):
+    | { readonly status: 'claimed' }
+    | { readonly status: 'not_owned' }
+    | { readonly status: 'scope_mismatch' }
+    | { readonly status: 'not_ready' }
+    | { readonly status: 'active_execution'; readonly executionId: string }
+    | { readonly status: 'unresolved_execution'; readonly executionId: string }
+    | {
+        readonly status: 'session_claim';
+        readonly claimId: string;
+        readonly kind: string;
+      }
+    | { readonly status: 'pending_move'; readonly reservationId: string } {
+    return this.#db.transaction(() => {
+      const session = this.getSession(input.nativeSessionId);
+      if (!session || session.runtimeId !== input.runtimeId) {
+        return { status: 'not_owned' } as const;
+      }
+      if (session.scopeId !== input.scopeId) {
+        return { status: 'scope_mismatch' } as const;
+      }
+      if (session.state !== 'ready') {
+        return { status: 'not_ready' } as const;
+      }
+      const active = this.getActiveExecutionBySession(input.nativeSessionId);
+      if (active) {
+        return { status: 'active_execution', executionId: active.executionId } as const;
+      }
+      const unresolved = this.#db
+        .prepare(
+          `SELECT execution_id FROM runtime_executions
+           WHERE native_session_id = ?
+             AND state NOT IN ('succeeded','failed','interrupted')
+           LIMIT 1`
+        )
+        .get(input.nativeSessionId);
+      if (unresolved !== undefined) {
+        return {
+          status: 'unresolved_execution',
+          executionId: string(record(unresolved).execution_id)
+        } as const;
+      }
+      const claim = this.getSessionClaim(input.nativeSessionId);
+      if (claim) {
+        return {
+          status: 'session_claim',
+          claimId: claim.claimId,
+          kind: claim.kind
+        } as const;
+      }
+      const move = this.getPendingMove(input.nativeSessionId);
+      if (move?.state === 'pending') {
+        return { status: 'pending_move', reservationId: move.reservationId } as const;
+      }
+      const inserted = this.#db
+        .prepare(
+          `INSERT INTO runtime_session_claims
+           (native_session_id, claim_id, kind, created_at) VALUES (?, ?, 'switch', ?)
+           ON CONFLICT(native_session_id) DO NOTHING`
+        )
+        .run(input.nativeSessionId, input.claimId, input.now);
+      if (inserted.changes === 1) return { status: 'claimed' } as const;
+      const current = this.getSessionClaim(input.nativeSessionId);
+      return current === undefined
+        ? ({ status: 'not_owned' } as const)
+        : ({
+            status: 'session_claim',
+            claimId: current.claimId,
+            kind: current.kind
+          } as const);
+    })();
+  }
+
+  getSessionSwitchClaim(nativeSessionId: string, claimId: string): boolean {
+    const row = this.#db
+      .prepare(
+        `SELECT 1 AS present FROM runtime_session_claims
+         WHERE native_session_id = ? AND claim_id = ? AND kind = 'switch'`
+      )
+      .get(nativeSessionId, claimId);
+    return row !== undefined;
+  }
+
+  releaseSessionSwitchClaim(nativeSessionId: string, claimId: string): boolean {
+    const result = this.#db
+      .prepare(
+        `DELETE FROM runtime_session_claims
+         WHERE native_session_id = ? AND claim_id = ? AND kind = 'switch'`
+      )
+      .run(nativeSessionId, claimId);
+    return result.changes === 1;
+  }
+
   tryClaimSession(
     nativeSessionId: string,
     claimId: string,
