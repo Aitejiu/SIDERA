@@ -302,7 +302,6 @@ export class RuntimeExecutionService {
   readonly #recoveryControllers = new Map<string, AbortController>();
   readonly #ownedExecutions = new Set<string>();
   readonly #prompting = new Set<string>();
-  readonly #dispatching = new Set<string>();
   #closing = false;
 
   constructor(options: RuntimeExecutionServiceOptions) {
@@ -552,7 +551,6 @@ export class RuntimeExecutionService {
     request: RuntimeExecutionRequest,
     text: string
   ): Promise<ExecutionStartReceipt> {
-    this.#dispatching.add(executionId);
     try {
       await this.#dispatch(executionId, request, text);
     } catch (error) {
@@ -601,8 +599,6 @@ export class RuntimeExecutionService {
         this.#now()
       );
       return receipt;
-    } finally {
-      this.#dispatching.delete(executionId);
     }
     const stored = this.#store.getOperation(request.operationId);
     if (stored === undefined) {
@@ -710,13 +706,19 @@ export class RuntimeExecutionService {
     });
 
     if (execution.nativeInputId === undefined || execution.state === 'preparing') {
-      // Nothing has been accepted by Native yet. If preparation/rebind is
-      // still in flight, keep the claim and let that path observe the intent;
-      // otherwise the turn loop will never dispatch the prompt.
-      if (
-        (this.#dispatching.has(executionId) && execution.nativeSessionId !== undefined) ||
-        this.#prompting.has(executionId)
-      ) {
+      // A used-Session start is already bound and may be in a rebind
+      // pre-read/write across any facade. A non-dispatcher must only record
+      // the intent; the owner settles and releases the claim. A new-Session
+      // start has no native Session yet, so the existing early-stop behavior
+      // remains.
+      if (execution.nativeSessionId !== undefined) {
+        if (!this.#ownsExecutionClaim(executionId)) {
+          this.#store.setInterruptIntent(executionId, operationId, 'unknown', now);
+          return { operationId, status: 'unknown', reasonCode: 'execution_not_owned' };
+        }
+        return { operationId, status: 'accepted', reasonCode: 'interrupt_pending_dispatch' };
+      }
+      if (this.#prompting.has(executionId)) {
         return { operationId, status: 'accepted', reasonCode: 'interrupt_pending_dispatch' };
       }
       this.#finish(executionId, 'interrupted', 'interrupted_before_dispatch', {

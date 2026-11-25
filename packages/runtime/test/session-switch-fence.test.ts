@@ -531,7 +531,7 @@ async function switchExecutionHarness(options: {
     }
   };
 
-  const execution = new RuntimeExecutionService({
+  const executionOptions = {
     store: harness.store,
     nativeSessions: executionNative,
     ports: {
@@ -540,6 +540,13 @@ async function switchExecutionHarness(options: {
     },
     authorizer: new LocalOwnerRuntimeAuthorizer(),
     streamReadyTimeoutMs: 50,
+    idFactory: () => randomUUID()
+  } as const;
+  const execution = new RuntimeExecutionService(executionOptions);
+  // A second facade shares the same SQLite store/claims but has separate
+  // in-memory dispatch state, matching a cross-service interrupt.
+  const secondExecution = new RuntimeExecutionService({
+    ...executionOptions,
     idFactory: () => randomUUID()
   });
 
@@ -564,6 +571,7 @@ async function switchExecutionHarness(options: {
     harness,
     session,
     execution,
+    secondExecution,
     portState,
     start,
     readStarted,
@@ -1226,6 +1234,25 @@ describe('S2-B2-R Runtime single-session switch fence', () => {
     harness.db.close();
   });
 
+  it('refuses when the process closes during the final version read after a valid response', async () => {
+    const harness = await openHarness();
+    const { session } = await harness.prepareUsed();
+    const processId = harness.processId(session.nativeSessionId);
+    harness.state.infoReads = 0;
+    harness.state.onInfoRead = async (count) => {
+      if (count === 2) await harness.manager.closeProcess(processId);
+    };
+
+    await expect(begin(harness, session.nativeSessionId)).rejects.toMatchObject({
+      reasonCode: 'session_switch_no_live_process'
+    });
+    expect(harness.store.getSessionClaim(session.nativeSessionId)).toBeUndefined();
+
+    harness.state.onInfoRead = undefined;
+    await harness.manager.dispose();
+    harness.db.close();
+  });
+
   it('refuses when the managed process closes during the native read', async () => {
     const harness = await openHarness();
     const { session } = await harness.prepareUsed();
@@ -1255,7 +1282,7 @@ describe('S2-B2-R Runtime single-session switch fence', () => {
     );
     await setup.readStarted.promise;
     const execution = setup.harness.store.getExecutionByOperation(operationId)!;
-    const stop = await setup.execution.interrupt(execution.executionId, randomUUID());
+    const stop = await setup.secondExecution.interrupt(execution.executionId, randomUUID());
     expect(stop).toMatchObject({ status: 'accepted', reasonCode: 'interrupt_pending_dispatch' });
 
     await expect(begin(setup.harness, setup.session.nativeSessionId)).rejects.toMatchObject({
@@ -1294,7 +1321,7 @@ describe('S2-B2-R Runtime single-session switch fence', () => {
     );
     await setup.rebindStarted.promise;
     const execution = setup.harness.store.getExecutionByOperation(operationId)!;
-    const stop = await setup.execution.interrupt(execution.executionId, randomUUID());
+    const stop = await setup.secondExecution.interrupt(execution.executionId, randomUUID());
     expect(stop).toMatchObject({ status: 'accepted', reasonCode: 'interrupt_pending_dispatch' });
 
     await expect(begin(setup.harness, setup.session.nativeSessionId)).rejects.toMatchObject({

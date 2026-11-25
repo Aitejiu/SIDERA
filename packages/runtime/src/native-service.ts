@@ -2284,6 +2284,33 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         );
       }
       const finalInfo = await this.#readSwitchInfo(row, currentContext);
+      // The final /api/info is the last await. Recheck close and the live
+      // process generation after it so a close during that await cannot leave
+      // a stale valid response as a successful fence.
+      if (this.#closing || this.#processManager.isClosing()) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The native runtime closed during the final switch fence read.',
+          'session_switch_closed',
+          this.#sessionSwitchRef(row.nativeSessionId)
+        );
+      }
+      const finalContext = this.#ownedContext(row);
+      if (
+        finalContext.processId !== context.processId ||
+        finalContext.process.pid !== context.process.pid ||
+        finalContext.process.port !== context.process.port ||
+        finalContext.process.runtimeId !== context.process.runtimeId ||
+        finalContext.process.scopeId !== context.process.scopeId ||
+        finalContext.process.snapshotHash !== context.process.snapshotHash
+      ) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The managed native process changed during the final switch fence read.',
+          'session_switch_process_changed',
+          this.#sessionSwitchRef(row.nativeSessionId)
+        );
+      }
       if (finalInfo.version !== initialInfo.version || finalInfo.pid !== initialInfo.pid) {
         throw new RuntimeModuleError(
           'runtime_unavailable',
