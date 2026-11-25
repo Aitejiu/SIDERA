@@ -325,8 +325,17 @@ export function parseApprovalControlReceipt(
   }
 }
 
+export interface RoleSwitchReceiptBinding {
+  readonly operationId: string;
+  readonly chatId: string;
+  readonly toRoleId: string;
+  /** The chat revision expected after this operation commits. */
+  readonly revision: number;
+}
+
 export function parseRoleSwitchReceipt(
-  value: string | undefined
+  value: string | undefined,
+  expected?: RoleSwitchReceiptBinding
 ): ChatRoleSwitchReceipt | undefined {
   if (value === undefined) return undefined;
   try {
@@ -337,18 +346,40 @@ export function parseRoleSwitchReceipt(
       typeof raw.chatId !== 'string' ||
       raw.status !== 'accepted' ||
       typeof raw.fromRoleId !== 'string' ||
+      raw.fromRoleId === '' ||
       typeof raw.toRoleId !== 'string' ||
+      raw.toRoleId === '' ||
       typeof raw.targetRoleRevision !== 'number' ||
       !Number.isInteger(raw.targetRoleRevision) ||
       raw.targetRoleRevision < 1 ||
       typeof raw.runtimeId !== 'string' ||
+      raw.runtimeId === '' ||
       typeof raw.revision !== 'number' ||
       !Number.isInteger(raw.revision) ||
       raw.revision < 1
     ) {
       return undefined;
     }
-    return raw as ChatRoleSwitchReceipt;
+    const receipt: ChatRoleSwitchReceipt = {
+      operationId: raw.operationId,
+      chatId: raw.chatId,
+      status: 'accepted',
+      fromRoleId: raw.fromRoleId,
+      toRoleId: raw.toRoleId,
+      targetRoleRevision: raw.targetRoleRevision,
+      runtimeId: raw.runtimeId,
+      revision: raw.revision
+    };
+    if (
+      expected !== undefined &&
+      (receipt.operationId !== expected.operationId ||
+        receipt.chatId !== expected.chatId ||
+        receipt.toRoleId !== expected.toRoleId ||
+        receipt.revision !== expected.revision)
+    ) {
+      return undefined;
+    }
+    return receipt;
   } catch {
     return undefined;
   }
@@ -847,14 +878,7 @@ export class ChatStore {
         input.chatId,
         input.inputId
       );
-    if (result.changes === 1) return true;
-    // An exact re-dispatch of the same admission keeps its first attribution.
-    const row = this.getInputInChat(input.chatId, input.inputId);
-    return (
-      row?.responsibleRoleId === input.roleId &&
-      row.responsibleRoleRevision === input.roleRevision &&
-      row.responsibleRuntimeId === input.runtimeId
-    );
+    return result.changes === 1;
   }
 
   editInput(
@@ -1686,7 +1710,10 @@ export class ChatStore {
         .prepare(
           `SELECT 1 AS present FROM chat_inputs
            WHERE chat_id = ? AND kind = 'message'
-             AND (execution_id IS NOT NULL OR operation_id IS NOT NULL)
+             AND (
+               execution_id IS NOT NULL
+               OR (operation_id IS NOT NULL AND status <> 'withdrawn')
+             )
            LIMIT 1`
         )
         .get(chatId) !== undefined
@@ -2643,7 +2670,12 @@ export class ChatStore {
         ) {
           return { status: 'conflict' };
         }
-        const receipt = parseRoleSwitchReceipt(existing.receiptJson);
+        const receipt = parseRoleSwitchReceipt(existing.receiptJson, {
+          operationId: input.operationId,
+          chatId: input.chatId,
+          toRoleId: input.targetRoleId,
+          revision: input.expectedRevision + 1
+        });
         if (receipt === undefined) return { status: 'conflict' };
         return { status: 'duplicate', receipt: { ...receipt, status: 'duplicate' } };
       };

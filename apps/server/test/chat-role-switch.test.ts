@@ -50,6 +50,7 @@ interface RoleState {
   scopeId: string;
   instructions: string;
   mcp?: readonly { name: string; transport: 'stdio' }[];
+  missing?: readonly string[];
 }
 
 function temporaryDirectory(prefix = 'workbench-role-switch-'): string {
@@ -97,6 +98,7 @@ class FakeCatalog {
   readonly getRoleCalls: string[] = [];
   readonly resolveCalls: Array<{ roleId: string; revision: number }> = [];
   resolveHold?: ReturnType<typeof hold>;
+  rejectResolve = false;
 
   role(roleId: string): RoleState {
     const role = this.roles.get(roleId);
@@ -127,6 +129,9 @@ class FakeCatalog {
     if (this.resolveHold) {
       this.resolveHold.enter();
       await this.resolveHold.wait();
+      if (this.rejectResolve) {
+        throw Object.assign(new Error('catalog unavailable'), { reasonCode: 'catalog_unavailable' });
+      }
     }
     const role = this.role(request.roleRef.roleId);
     return {
@@ -144,7 +149,7 @@ class FakeCatalog {
       configHash: `fake-${request.roleRef.roleId}`,
       fieldSources: {},
       runnable: role.runnable,
-      missing: role.runnable ? [] : ['model']
+      missing: role.missing ?? (role.runnable ? [] : ['model'])
     };
   }
 }
@@ -313,6 +318,10 @@ async function fixture(options: { imageHold?: boolean } = {}): Promise<Fixture> 
 
 function openFacade(f: Fixture): ChatService {
   return makeService(f.db, f.catalog, f.runtime, f.workspace, f.root, f.imageHold);
+}
+
+function openFacadeWith(f: Fixture, catalog: FakeCatalog): ChatService {
+  return makeService(f.db, catalog, f.runtime, f.workspace, f.root, f.imageHold);
 }
 
 async function waitFor(
@@ -1192,6 +1201,213 @@ describe('S2-B1 role switch', () => {
     expect(input.reasonCode).toBe('role_runtime_changed');
     expect(input.responsibleRole).toBeUndefined();
     expect(f.runtime.starts).toHaveLength(0);
+  });
+
+  it('rechecks a submit that starts during the Catalog wait and rejects the switch', async () => {
+    const f = await fixture({ imageHold: true });
+    const attachmentId = await stagePng(f.service, f.chatId, '50505050-5050-4050-8050-505050505050');
+    const before = await f.service.read(f.chatId);
+    f.catalog.resolveHold = hold();
+    const switching = f.service.switchRole(f.chatId, {
+      operationId: '51515151-5151-4151-8151-515151515151',
+      expectedRevision: before.revision,
+      roleId: ROLE_B
+    });
+    const switchingError = errorOf(switching);
+    await f.catalog.resolveHold.entered;
+    const submitting = f.service.submit(f.chatId, {
+      inputId: '52525252-5252-4252-8252-525252525252',
+      kind: 'message',
+      text: 'started during switch',
+      attachmentIds: [attachmentId]
+    });
+    // submit registers its preparing entry synchronously before its first
+    // await; release the shared Catalog hold so the switch can recheck it.
+    f.catalog.resolveHold.release();
+    await f.imageHold!.entered;
+    const rejected = await switchingError;
+    expect(rejected.code).toBe('chat_busy');
+    expect(rejected.reasonCode).toBe('input_in_flight');
+    expect(switchCount(f.db, f.chatId)).toBe(0);
+    expect(switchRecords(f.db, f.chatId)).toBe(0);
+    f.imageHold!.release('supported');
+    await submitting;
+    expect(count(f.db, 'SELECT COUNT(*) AS value FROM chat_inputs WHERE input_id = ?', '52525252-5252-4252-8252-525252525252')).toBe(1);
+  });
+
+  it('stops applying the first-turn installation gate after a session exists', async () => {
+    const f = await fixture();
+    const before = await f.service.read(f.chatId);
+    await f.service.switchRole(f.chatId, {
+      operationId: '53535353-5353-4353-8353-535353535353',
+      expectedRevision: before.revision,
+      roleId: ROLE_B
+    });
+    await f.service.submit(f.chatId, {
+      inputId: '54545454-5454-4454-8454-545454545454',
+      kind: 'message',
+      text: 'first B turn'
+    });
+    await waitFor(() => f.runtime.starts.length === 1);
+    await waitFor(async () => (await f.service.read(f.chatId)).nativeSessionRef !== undefined);
+    const first = await f.service.read(f.chatId);
+    const role = f.catalog.roles.get(ROLE_B)!;
+    f.catalog.roles.set(ROLE_B, { ...role, runtimeId: OTHER_RUNTIME_ID });
+    await f.service.submit(f.chatId, {
+      inputId: '55555555-5555-4555-8555-555555555555',
+      kind: 'message',
+      text: 'second B turn'
+    });
+    await waitFor(() => f.runtime.starts.length === 2);
+    expect(f.runtime.starts[1]!.nativeSessionRef).toEqual(first.nativeSessionRef);
+    const second = await f.service.readInput(f.chatId, '55555555-5555-4555-8555-555555555555');
+    expect(second.reasonCode).not.toBe('role_runtime_changed');
+  });
+
+  it('allows a switch after a pure busy input is withdrawn', async () => {
+    const f = await fixture();
+    f.runtime.outcomes.push('busy');
+    await f.service.submit(f.chatId, {
+      inputId: '56565656-5656-4656-8656-565656565656',
+      kind: 'message',
+      text: 'busy then withdrawn'
+    });
+    await waitFor(async () => (await f.service.readInput(f.chatId, '56565656-5656-4656-8656-565656565656')).status === 'pending');
+    const pending = await f.service.readInput(f.chatId, '56565656-5656-4656-8656-565656565656');
+    await f.service.withdraw(f.chatId, pending.inputId, { expectedRevision: pending.revision });
+    const startsBeforeSwitch = f.runtime.starts.length;
+    const chat = await f.service.read(f.chatId);
+    const receipt = await f.service.switchRole(f.chatId, {
+      operationId: '57575757-5757-4757-8757-575757575757',
+      expectedRevision: chat.revision,
+      roleId: ROLE_B
+    });
+    expect(receipt.status).toBe('accepted');
+    expect(f.runtime.starts).toHaveLength(startsBeforeSwitch);
+    const withdrawn = await f.service.readInput(f.chatId, pending.inputId);
+    expect(withdrawn.status).toBe('withdrawn');
+    expect((await f.service.read(f.chatId)).roleId).toBe(ROLE_B);
+  });
+
+  it('returns the committed winner when a same-id loser gets a Catalog failure', async () => {
+    const f = await fixture();
+    const secondCatalog = new FakeCatalog();
+    for (const [roleId, role] of f.catalog.roles) secondCatalog.roles.set(roleId, role);
+    const other = openFacadeWith(f, secondCatalog);
+    const before = await f.service.read(f.chatId);
+    const request = {
+      operationId: '58585858-5858-4858-8858-585858585858',
+      expectedRevision: before.revision,
+      roleId: ROLE_B
+    };
+    f.catalog.resolveHold = hold();
+    const losing = f.service.switchRole(f.chatId, request);
+    await f.catalog.resolveHold.entered;
+    const winning = await other.switchRole(f.chatId, request);
+    expect(winning.status).toBe('accepted');
+    f.catalog.rejectResolve = true;
+    f.catalog.resolveHold.release();
+    const loser = await losing;
+    expect(loser.status).toBe('duplicate');
+    expect(loser.revision).toBe(winning.revision);
+    expect(switchCount(f.db, f.chatId)).toBe(1);
+    expect(switchRecords(f.db, f.chatId)).toBe(1);
+  });
+
+  it('returns a persisted same-id input before the role-change guard on a late replay', async () => {
+    const f = await fixture();
+    f.db.db.prepare('UPDATE chat_chats SET queue_paused = 1 WHERE chat_id = ?').run(f.chatId);
+    const inputId = '59595959-5959-4959-8959-595959595959';
+    await f.service.submit(f.chatId, { inputId, kind: 'message', text: 'withdraw then replay' });
+    const pending = await f.service.readInput(f.chatId, inputId);
+    await f.service.withdraw(f.chatId, inputId, { expectedRevision: pending.revision });
+    f.db.db.prepare('UPDATE chat_chats SET queue_paused = 0 WHERE chat_id = ?').run(f.chatId);
+    const chat = await f.service.read(f.chatId);
+    await f.service.switchRole(f.chatId, {
+      operationId: '5a5a5a5a-5a5a-4a5a-8a5a-5a5a5a5a5a5a',
+      expectedRevision: chat.revision,
+      roleId: ROLE_B
+    });
+    const replay = await f.service.submit(f.chatId, {
+      inputId,
+      kind: 'message',
+      text: 'withdraw then replay'
+    });
+    expect(replay.status).toBe('duplicate');
+    expect(switchCount(f.db, f.chatId)).toBe(1);
+  });
+
+  it('rejects a stored switch receipt that does not match its binding and drops extra fields', async () => {
+    const f = await fixture();
+    const before = await f.service.read(f.chatId);
+    const request = {
+      operationId: '5b5b5b5b-5b5b-4b5b-8b5b-5b5b5b5b5b5b',
+      expectedRevision: before.revision,
+      roleId: ROLE_B
+    };
+    await f.service.switchRole(f.chatId, request);
+    const row = f.db.db
+      .prepare('SELECT receipt_json FROM chat_controls WHERE operation_id = ?')
+      .get(request.operationId) as { receipt_json: string };
+    const valid = JSON.parse(row.receipt_json) as Record<string, unknown>;
+    f.db.db
+      .prepare('UPDATE chat_controls SET receipt_json = ? WHERE operation_id = ?')
+      .run(JSON.stringify({ ...valid, toRoleId: ROLE_A }), request.operationId);
+    const mismatch = await errorOf(f.service.switchRole(f.chatId, request));
+    expect(mismatch.code).toBe('operation_conflict');
+    f.db.db
+      .prepare('UPDATE chat_controls SET receipt_json = ? WHERE operation_id = ?')
+      .run(JSON.stringify({ ...valid, leak: 'must not escape' }), request.operationId);
+    const replay = await f.service.switchRole(f.chatId, request);
+    expect(replay.status).toBe('duplicate');
+    expect(replay).not.toHaveProperty('leak');
+    expect(Object.keys(replay).sort()).toEqual([
+      'chatId', 'fromRoleId', 'operationId', 'revision', 'runtimeId', 'status',
+      'targetRoleRevision', 'toRoleId'
+    ]);
+  });
+
+  it('classifies a missing or unverified installation before other not-runnable reasons', async () => {
+    const f = await fixture();
+    const before = await f.service.read(f.chatId);
+    const original = f.catalog.roles.get(ROLE_B)!;
+    const request = (operationId: string) => ({
+      operationId,
+      expectedRevision: before.revision,
+      roleId: ROLE_B
+    });
+    f.catalog.roles.set(ROLE_B, {
+      ...original,
+      runnable: false,
+      missing: ['runtime-unverified'],
+      runtimeId: undefined
+    });
+    const unverified = await errorOf(
+      f.service.switchRole(f.chatId, request('5c5c5c5c-5c5c-4c5c-8c5c-5c5c5c5c5c5c'))
+    );
+    expect(unverified.code).toBe('runtime_incompatible');
+    f.catalog.roles.set(ROLE_B, {
+      ...original,
+      runnable: false,
+      missing: ['runtime-not-registered']
+    });
+    const unregistered = await errorOf(
+      f.service.switchRole(f.chatId, request('5d5d5d5d-5d5d-4d5d-8d5d-5d5d5d5d5d5d'))
+    );
+    expect(unregistered.code).toBe('runtime_incompatible');
+    f.catalog.roles.set(ROLE_B, { ...original, runnable: false, missing: ['model'] });
+    const modelOnly = await errorOf(
+      f.service.switchRole(f.chatId, request('5e5e5e5e-5e5e-4e5e-8e5e-5e5e5e5e5e5e'))
+    );
+    expect(modelOnly.code).toBe('role_not_runnable');
+    const source = f.catalog.roles.get(ROLE_A)!;
+    f.catalog.roles.set(ROLE_A, { ...source, missing: ['runtime-unverified'] });
+    f.catalog.roles.set(ROLE_B, original);
+    const sourceMissing = await errorOf(
+      f.service.switchRole(f.chatId, request('5f5f5f5f-5f5f-4f5f-8f5f-5f5f5f5f5f5f'))
+    );
+    expect(sourceMissing.code).toBe('runtime_incompatible');
+    expect(switchCount(f.db, f.chatId)).toBe(0);
   });
 
   it('keeps pre-0008 rows without attribution and preserves old receipts after upgrade', async () => {
