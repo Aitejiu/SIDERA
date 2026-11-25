@@ -1239,4 +1239,143 @@ describe('chat local command Web flow', () => {
     );
   });
 
+
+  it('does not resend if an ordinary submission starts during the read-only recheck', async () => {
+    updateChatDraft(chatValue.chatId, '/help');
+    const editId = loadChatDraft(chatValue.chatId).editId!;
+    seedIntent(chatValue.chatId, 'unknown', COMMAND_ID, '/help', editId);
+    api.listAllRecords.mockResolvedValueOnce([]);
+    let resolveRecheck: ((value: ChatRecord[]) => void) | undefined;
+    api.listAllRecords.mockImplementationOnce(
+      () =>
+        new Promise<ChatRecord[]>((resolve) => {
+          resolveRecheck = resolve;
+        })
+    );
+    let resolveSubmit: ((value: unknown) => void) | undefined;
+    api.submitInput.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveSubmit = resolve;
+        })
+    );
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: '核对原命令' }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '再次提交原命令' })).toBeVisible()
+    );
+    await user.click(screen.getByRole('button', { name: '再次提交原命令' }));
+    const textarea = screen.getByLabelText('给 命令角色 发消息');
+    await user.clear(textarea);
+    await user.type(textarea, 'ordinary race');
+    await user.click(screen.getByRole('button', { name: '发送消息' }));
+    await waitFor(() => expect(api.submitInput).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      resolveRecheck?.([]);
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(screen.getByText(/未再次提交原命令/)).toBeVisible()
+    );
+    expect(api.runLocalCommand).not.toHaveBeenCalled();
+    await act(async () => {
+      resolveSubmit?.({
+        inputId: '77777777-7777-4777-8777-777777777777',
+        chatId: chatValue.chatId,
+        status: 'accepted'
+      });
+      await Promise.resolve();
+    });
+  });
+
+  it('does not resend after the chat unmounts during the recheck', async () => {
+    updateChatDraft(chatValue.chatId, '/help');
+    const editId = loadChatDraft(chatValue.chatId).editId!;
+    seedIntent(chatValue.chatId, 'unknown', COMMAND_ID, '/help', editId);
+    api.listAllRecords.mockResolvedValueOnce([]);
+    let resolveRecheck: ((value: ChatRecord[]) => void) | undefined;
+    api.listAllRecords.mockImplementationOnce(
+      () =>
+        new Promise<ChatRecord[]>((resolve) => {
+          resolveRecheck = resolve;
+        })
+    );
+    const user = userEvent.setup();
+    const view = renderWorkspace();
+    await user.click(screen.getByRole('button', { name: '核对原命令' }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '再次提交原命令' })).toBeVisible()
+    );
+    await user.click(screen.getByRole('button', { name: '再次提交原命令' }));
+    view.unmount();
+    await act(async () => {
+      resolveRecheck?.([]);
+      await Promise.resolve();
+    });
+    expect(api.runLocalCommand).not.toHaveBeenCalled();
+  });
+
+  it('hands focus from a check action when SSE settles before the read-only query', async () => {
+    updateChatDraft(chatValue.chatId, '/help');
+    const editId = loadChatDraft(chatValue.chatId).editId!;
+    seedIntent(chatValue.chatId, 'unknown', COMMAND_ID, '/help', editId);
+    let resolveCheck: ((value: ChatRecord[]) => void) | undefined;
+    api.listAllRecords.mockImplementationOnce(
+      () =>
+        new Promise<ChatRecord[]>((resolve) => {
+          resolveCheck = resolve;
+        })
+    );
+    const user = userEvent.setup();
+    const view = renderWorkspace();
+    const check = screen.getByRole('button', { name: '核对原命令' });
+    check.focus();
+    await user.click(check);
+    data.records = [localRecord(chatValue.chatId, COMMAND_ID)];
+    view.rerender(workspaceElement());
+    await waitFor(() => expect(screen.getByLabelText('本机命令 /help')).toBeVisible());
+    await waitFor(() =>
+      expect(screen.getByLabelText('给 命令角色 发消息')).toHaveFocus()
+    );
+    await act(async () => {
+      resolveCheck?.([localRecord(chatValue.chatId, COMMAND_ID)]);
+      await Promise.resolve();
+    });
+    expect(api.runLocalCommand).not.toHaveBeenCalled();
+  });
+
+  it('leaves manually focused Stop alone when SSE settles the check first', async () => {
+    const running: ChatSummary = {
+      ...chatValue,
+      currentInputId: '66666666-6666-4666-8666-666666666666',
+      currentExecutionId: '77777777-7777-4777-8777-777777777777',
+      currentExecutionState: 'running'
+    };
+    data.chat = running;
+    updateChatDraft(chatValue.chatId, '/help');
+    const editId = loadChatDraft(chatValue.chatId).editId!;
+    seedIntent(chatValue.chatId, 'unknown', COMMAND_ID, '/help', editId);
+    let resolveCheck: ((value: ChatRecord[]) => void) | undefined;
+    api.listAllRecords.mockImplementationOnce(
+      () =>
+        new Promise<ChatRecord[]>((resolve) => {
+          resolveCheck = resolve;
+        })
+    );
+    const user = userEvent.setup();
+    const view = renderWorkspace(running);
+    await user.click(screen.getByRole('button', { name: '核对原命令' }));
+    const stop = screen.getByRole('button', { name: '停止当前轮' });
+    stop.focus();
+    data.records = [localRecord(chatValue.chatId, COMMAND_ID)];
+    view.rerender(workspaceElement(running));
+    await waitFor(() => expect(screen.getByLabelText('本机命令 /help')).toBeVisible());
+    expect(document.activeElement).toBe(stop);
+    await act(async () => {
+      resolveCheck?.([]);
+      await Promise.resolve();
+    });
+  });
+
 });

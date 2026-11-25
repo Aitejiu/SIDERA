@@ -1360,6 +1360,19 @@ export function ChatWorkspace({
   );
   const activeChatIdRef = useRef(chat.chatId);
   activeChatIdRef.current = chat.chatId;
+  const mountedRef = useRef(true);
+  const sendingRef = useRef(false);
+  const localCommandBusyRef = useRef(false);
+  const localCommandFocusRef = useRef<{
+    readonly commandId: string;
+    readonly element: HTMLElement;
+  } | null>(null);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const focusComposerIfOwned = (owner: HTMLElement | null): void => {
     if (owner === null) return;
     const active = document.activeElement;
@@ -1785,6 +1798,8 @@ export function ChatWorkspace({
     setLocalCommandRecords([]);
     setLocalCommandBusy(false);
     setCheckingLocalCommand(false);
+    localCommandBusyRef.current = false;
+    localCommandFocusRef.current = null;
   }, [chat.chatId]);
 
   useEffect(() => {
@@ -2482,6 +2497,14 @@ export function ChatWorkspace({
     record: ChatRecord,
     focusOwner: HTMLElement | null = null
   ): boolean => {
+    const actionFocus = localCommandFocusRef.current;
+    const ownedFocus =
+      actionFocus?.commandId === intent.commandId
+        ? actionFocus.element
+        : focusOwner;
+    if (actionFocus?.commandId === intent.commandId) {
+      localCommandFocusRef.current = null;
+    }
     const activeIntent = getLocalCommandIntent(intent.chatId);
     if (
       activeIntent === null ||
@@ -2489,6 +2512,7 @@ export function ChatWorkspace({
     ) {
       if (activeChatIdRef.current === intent.chatId) {
         setLocalCommandRecords((current) => mergeRecords(current, [record]));
+        focusComposerIfOwned(ownedFocus);
       }
       return false;
     }
@@ -2547,7 +2571,7 @@ export function ChatWorkspace({
       setLocalCommandCheck(null);
       setLocalCommandNotice('本机命令已确认并记录。');
       setSendError(null);
-      focusComposerIfOwned(focusOwner);
+      focusComposerIfOwned(ownedFocus);
       void data.refresh().catch(() => undefined);
     }
     return true;
@@ -2562,9 +2586,16 @@ export function ChatWorkspace({
   ): Promise<void> => {
     const current = getLocalCommandIntent(intent.chatId);
     if (current === null || current.commandId !== intent.commandId) return;
-    if (pendingSubmission !== null || sending) {
+    const livePending = getPendingSubmission(intent.chatId);
+    if (
+      !mountedRef.current ||
+      activeChatIdRef.current !== intent.chatId ||
+      sendingRef.current ||
+      localCommandBusyRef.current ||
+      livePending !== null
+    ) {
       setSendError(
-        '当前仍有未结算的普通提交；未发送本机命令，不会抢占写锁。'
+        '当前仍有未结算的普通提交或已离开聊天；未发送本机命令，不会抢占写锁。'
       );
       return;
     }
@@ -2579,10 +2610,26 @@ export function ChatWorkspace({
     } else if (current.phase !== 'submitting') {
       return;
     }
+    localCommandBusyRef.current = true;
     setLocalCommandBusy(true);
     setSendError(null);
     setLocalCommandNotice(null);
     try {
+      const livePendingBeforePost = getPendingSubmission(intent.chatId);
+      if (
+        !mountedRef.current ||
+        activeChatIdRef.current !== intent.chatId ||
+        sendingRef.current ||
+        livePendingBeforePost !== null
+      ) {
+        markLocalCommandIntentUnknown(intent.chatId, intent.commandId);
+        if (activeChatIdRef.current === intent.chatId) {
+          setSendError(
+            '写入归属已变化或已离开聊天；未发送本机命令，已保留原命令身份和文本。'
+          );
+        }
+        return;
+      }
       const receipt = await chatApi.runLocalCommand(intent.chatId, {
         commandId: intent.commandId,
         text: intent.text
@@ -2635,6 +2682,7 @@ export function ChatWorkspace({
       }
     } finally {
       if (activeChatIdRef.current === intent.chatId) {
+        localCommandBusyRef.current = false;
         setLocalCommandBusy(false);
         focusComposerIfOwned(options.focusOwner ?? null);
       }
@@ -2660,9 +2708,14 @@ export function ChatWorkspace({
       setSendError('聊天已归档，不能发起新的本机命令。');
       return;
     }
-    if (pendingSubmission !== null || sending) {
+    const livePending = getPendingSubmission(chat.chatId);
+    if (
+      sendingRef.current ||
+      livePending !== null ||
+      localCommandBusyRef.current
+    ) {
       setSendError(
-        pendingSubmission?.phase === 'submitting' || sending
+        livePending?.phase === 'submitting' || sendingRef.current
           ? '原提交仍在处理中，请等待结果，不会创建新的本机命令。'
           : '上次发送结果未确认，请先核对原提交。'
       );
@@ -2701,6 +2754,9 @@ export function ChatWorkspace({
       );
       return;
     }
+    localCommandFocusRef.current = focusOwner
+      ? { commandId: intent.commandId, element: focusOwner }
+      : null;
     setLocalCommandCheck(null);
     await deliverLocalCommand(intent, { resubmit: false, focusOwner });
   };
@@ -2716,6 +2772,9 @@ export function ChatWorkspace({
     ) {
       return;
     }
+    localCommandFocusRef.current = focusOwner
+      ? { commandId: intent.commandId, element: focusOwner }
+      : null;
     setCheckingLocalCommand(true);
     setSendError(null);
     setLocalCommandNotice(null);
@@ -2771,9 +2830,16 @@ export function ChatWorkspace({
     ) {
       return;
     }
-    if (pendingSubmission !== null || sending) {
+    const livePendingStart = getPendingSubmission(chat.chatId);
+    if (
+      !mountedRef.current ||
+      activeChatIdRef.current !== chat.chatId ||
+      sendingRef.current ||
+      localCommandBusyRef.current ||
+      livePendingStart !== null
+    ) {
       setSendError(
-        '当前仍有未结算的普通提交；未再次提交原命令，不会抢占写锁。'
+        '当前仍有未结算的普通提交或已离开聊天；未再次提交原命令，不会抢占写锁。'
       );
       return;
     }
@@ -2781,11 +2847,14 @@ export function ChatWorkspace({
       setSendError('聊天已归档；只能只读核对原命令，不能再次提交。');
       return;
     }
+    localCommandFocusRef.current = focusOwner
+      ? { commandId: intent.commandId, element: focusOwner }
+      : null;
     setCheckingLocalCommand(true);
     setSendError(null);
     try {
       const records = await listAllRecords(chat.chatId);
-      if (activeChatIdRef.current !== intent.chatId) return;
+      if (!mountedRef.current || activeChatIdRef.current !== intent.chatId) return;
       const latest = getLocalCommandIntent(intent.chatId);
       if (
         latest === null ||
@@ -2815,9 +2884,16 @@ export function ChatWorkspace({
         setCheckingLocalCommand(false);
       }
     }
-    if (pendingSubmission !== null || sending) {
+    const livePendingEnd = getPendingSubmission(chat.chatId);
+    if (
+      !mountedRef.current ||
+      activeChatIdRef.current !== chat.chatId ||
+      sendingRef.current ||
+      localCommandBusyRef.current ||
+      livePendingEnd !== null
+    ) {
       setSendError(
-        '当前仍有未结算的普通提交；未再次提交原命令，不会抢占写锁。'
+        '当前仍有未结算的普通提交或已离开聊天；未再次提交原命令，不会抢占写锁。'
       );
       return;
     }
@@ -3128,6 +3204,7 @@ export function ChatWorkspace({
       setSendError('本页未能保存原提交身份；未发送。请恢复浏览器存储后显式重试。');
       return;
     }
+    sendingRef.current = true;
     setSending(true);
     setSendError(null);
     setStopNotice(null);
@@ -3217,6 +3294,7 @@ export function ChatWorkspace({
       setSendError('发送结果未确认：已保留原 input 身份和文本，请先核对原提交。');
       await data.refresh().catch(() => undefined);
     } finally {
+      sendingRef.current = false;
       setSending(false);
       if (
         options.ordinary &&

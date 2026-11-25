@@ -383,7 +383,10 @@ export function parseLocalCommandInput(text: string): LocalCommandDraftIntent {
   if (text.includes('\0')) {
     // A single-line NUL-bearing command-like draft must not fall through to
     // ordinary `/inputs`; keep it behind the explicit ordinary-message action.
-    const prefix = leading.split(/[ \t\0]/, 1)[0] ?? '';
+    // Use the same first-word boundary as the normal branch (NBSP etc. are
+    // boundaries) and cut at NUL as an additional terminator.
+    const beforeNul = leading.slice(0, leading.indexOf('\0'));
+    const prefix = /^\S+/.exec(beforeNul)?.[0] ?? '';
     if (!COMMAND_LIKE_TOKEN.test(prefix)) return { kind: 'none' };
     if (prefix.startsWith('/cd')) return { kind: 'none' };
     return { kind: 'unknown', reason: 'invalid' };

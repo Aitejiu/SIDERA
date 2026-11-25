@@ -89,6 +89,14 @@ describe('chat draft acknowledgement', () => {
       kind: 'unknown',
       reason: 'invalid'
     });
+    expect(parseLocalCommandInput('/help\u00A0\0')).toEqual({
+      kind: 'unknown',
+      reason: 'invalid'
+    });
+    expect(parseLocalCommandInput('/help\u00A0more\0')).toEqual({
+      kind: 'unknown',
+      reason: 'invalid'
+    });
     expect(parseLocalCommandInput('/usr/bin\0')).toEqual({ kind: 'none' });
     expect(parseLocalCommandInput('/cd /tmp\0')).toEqual({ kind: 'none' });
     expect(parseLocalCommandInput('/help\n\0')).toEqual({ kind: 'none' });
