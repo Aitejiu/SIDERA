@@ -984,13 +984,21 @@ export class RuntimeExecutionService {
 
     if (
       execution.interruptStatus === 'requested' &&
-      !this.#prompting.has(executionId) &&
       (execution.nativeInputId === undefined || execution.state === 'preparing')
     ) {
-      this.#finish(executionId, 'interrupted', 'interrupted_before_dispatch', {
-        reason: 'before_dispatch'
-      });
-      return this.#snapshot(this.#execution(executionId));
+      // A bound execution can be in a cross-facade rebind pre-read/write.
+      // Only its dispatcher may settle that claim; reconcile must be a
+      // read-only snapshot here. An unbound new-session start has no native
+      // Session yet and keeps the existing early-stop behavior.
+      if (execution.nativeSessionId !== undefined) {
+        return this.#snapshot(execution);
+      }
+      if (!this.#prompting.has(executionId)) {
+        this.#finish(executionId, 'interrupted', 'interrupted_before_dispatch', {
+          reason: 'before_dispatch'
+        });
+        return this.#snapshot(this.#execution(executionId));
+      }
     }
     if (execution.nativeSessionId === undefined || execution.nativeInputId === undefined) {
       return this.#snapshot(execution);

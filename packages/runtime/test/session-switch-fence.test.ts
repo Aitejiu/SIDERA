@@ -1349,6 +1349,71 @@ describe('S2-B2-R Runtime single-session switch fence', () => {
     setup.harness.db.close();
   });
 
+  it('treats a bound pre-dispatch stop intent as read-only during another facade reconcile', async () => {
+    const setup = await switchExecutionHarness({ rebindGate: true });
+    const originalFinish = setup.harness.store.finishExecution.bind(setup.harness.store);
+    let finishCalls = 0;
+    setup.harness.store.finishExecution = ((
+      executionId: string,
+      state: 'succeeded' | 'failed' | 'interrupted',
+      reasonCode: string,
+      now: string
+    ) => {
+      finishCalls += 1;
+      return originalFinish(executionId, state, reasonCode, now);
+    }) as typeof setup.harness.store.finishExecution;
+    const operationId = randomUUID();
+    const starting = setup.start(operationId);
+    const startingSettled = starting.then(
+      (receipt) => receipt,
+      (error: unknown) => error
+    );
+    await setup.rebindStarted.promise;
+    const execution = setup.harness.store.getExecutionByOperation(operationId)!;
+    const stop = await setup.secondExecution.interrupt(execution.executionId, randomUUID());
+    expect(stop).toMatchObject({ status: 'accepted', reasonCode: 'interrupt_pending_dispatch' });
+
+    const readsBefore = setup.portState.readCalls;
+    const rebindsBefore = setup.portState.rebindCalls;
+    const promptsBefore = setup.portState.promptCalls;
+    const snapshot = await setup.secondExecution.reconcile(execution.executionId);
+    expect(snapshot.state).toBe('preparing');
+    expect(finishCalls).toBe(0);
+    expect(setup.portState.readCalls).toBe(readsBefore);
+    expect(setup.portState.rebindCalls).toBe(rebindsBefore);
+    expect(setup.portState.promptCalls).toBe(promptsBefore);
+    expect(setup.harness.store.getActiveExecutionBySession(setup.session.nativeSessionId)).toMatchObject({
+      executionId: execution.executionId
+    });
+    expect(setup.harness.store.getSessionClaim(setup.session.nativeSessionId)).toEqual({
+      claimId: execution.executionId,
+      kind: 'execution'
+    });
+    await expect(begin(setup.harness, setup.session.nativeSessionId)).rejects.toMatchObject({
+      reasonCode: 'session_switch_active_execution'
+    });
+
+    setup.rebindRelease.resolve();
+    const receipt = await startingSettled;
+    expect(receipt).toMatchObject({
+      status: 'rejected',
+      reasonCode: 'interrupted_before_dispatch'
+    });
+    expect(finishCalls).toBe(1);
+    expect(setup.portState.promptCalls).toBe(0);
+    expect(setup.harness.store.getSessionClaim(setup.session.nativeSessionId)).toBeUndefined();
+
+    const fence = await begin(setup.harness, setup.session.nativeSessionId);
+    await setup.harness.facade.releaseSessionSwitch({
+      operationId: fence.operationId,
+      fenceId: fence.fenceId,
+      reference: reference(setup.harness, setup.session.nativeSessionId)
+    });
+    await setup.execution.dispose();
+    await setup.harness.manager.dispose();
+    setup.harness.db.close();
+  });
+
   it('keeps a persisted claim visible to a second SQLite connection and releases only by exact id', async () => {
     const root = temporaryDirectory();
     temporaryDirectories.push(root);
