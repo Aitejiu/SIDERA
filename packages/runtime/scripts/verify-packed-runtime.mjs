@@ -7,6 +7,11 @@
  * synthetic OpenCode/Codex protocols and the packaged MCP launcher through the
  * public root API. No repo source, workspace symlink, Chat/Catalog/Web or real
  * Native/account is used by the consumer.
+ *
+ * The consumer is exercised with an allowlisted environment, empty npm configs
+ * and a fresh offline npm cache. The only packages installed are the freshly
+ * packed Runtime tarball and locked test-tool tarballs packed from the repo's
+ * installed node_modules; no registry or personal npm cache is used.
  */
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -17,6 +22,7 @@ import {
   mkdtempSync,
   lstatSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync
@@ -36,19 +42,86 @@ const outDir = outIndex >= 0
 const work = mkdtempSync(path.join(tmpdir(), 'workbench-s1-pack-'));
 const artifacts = path.join(work, 'artifacts');
 const consumer = path.join(work, 'consumer');
-mkdirSync(artifacts, { recursive: true, mode: 0o700 });
-mkdirSync(consumer, { recursive: true, mode: 0o700 });
-mkdirSync(outDir, { recursive: true, mode: 0o700 });
+const isolatedHome = path.join(work, 'home');
+const isolatedTmp = path.join(work, 'tmp');
+const npmrc = path.join(work, 'npmrc');
+const npmrcGlobal = path.join(work, 'npmrc-global');
+const npmCache = path.join(work, 'npm-cache');
+const npmLogs = path.join(work, 'npm-logs');
+const npmPrefix = path.join(work, 'npm-prefix');
+for (const directory of [
+  artifacts,
+  consumer,
+  isolatedHome,
+  isolatedTmp,
+  npmCache,
+  npmLogs,
+  npmPrefix
+]) {
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+}
+writeFileSync(npmrc, '', { mode: 0o600 });
+writeFileSync(npmrcGlobal, '', { mode: 0o600 });
+
+const inheritedKeys = [
+  'PATH',
+  'TMPDIR',
+  'LANG',
+  'LC_ALL',
+  'SHELL',
+  'USER',
+  'LOGNAME',
+  'DEVELOPER_DIR',
+  'SDKROOT',
+  'MACOSX_DEPLOYMENT_TARGET',
+  'CC',
+  'CXX',
+  'ARCHFLAGS'
+];
+const controlledEnv = {};
+for (const key of inheritedKeys) {
+  const value = process.env[key];
+  if (value !== undefined) controlledEnv[key] = value;
+}
+Object.assign(controlledEnv, {
+  HOME: isolatedHome,
+  TMPDIR: isolatedTmp,
+  NODE_OPTIONS: '',
+  NODE_PATH: '',
+  npm_config_userconfig: npmrc,
+  npm_config_globalconfig: npmrcGlobal,
+  npm_config_cache: npmCache,
+  npm_config_logs_dir: npmLogs,
+  npm_config_prefix: npmPrefix,
+  npm_config_offline: 'true',
+  npm_config_audit: 'false',
+  npm_config_fund: 'false',
+  npm_config_update_notifier: 'false',
+  npm_config_yes: 'true'
+});
 
 const result = {
-  schema: 'workbench.runtime-package/s1-mac/verification/1',
+  schema: 'workbench.runtime-package/s1-mac/verification/2',
   target: null,
+  trackedTreeClean: null,
   platform: process.platform,
   arch: process.arch,
   node: process.version,
+  outDir: null,
+  isolation: {
+    home: isolatedHome,
+    tmp: isolatedTmp,
+    npmCache,
+    npmUserConfig: npmrc,
+    npmGlobalConfig: npmrcGlobal,
+    nodeOptions: 'cleared',
+    nodePath: 'cleared',
+    network: 'offline-local-tarballs-only'
+  },
   commands: [],
   build: null,
   pack: null,
+  toolchain: [],
   install: null,
   esm: null,
   strictTypeScript: null,
@@ -56,7 +129,29 @@ const result = {
   error: null
 };
 
-function run(command, args, cwd, env = process.env) {
+function inRepo(value) {
+  const root = realpathSync(repoRoot);
+  const resolved = realpathSync(value);
+  return resolved === root || resolved.startsWith(`${root}${path.sep}`);
+}
+
+function prepareOutDir() {
+  if (existsSync(outDir)) {
+    const entries = readdirSync(outDir);
+    if (entries.length > 0) {
+      return {
+        ok: false,
+        error: `--out directory is not empty; use a new directory: ${outDir}`
+      };
+    }
+  } else {
+    mkdirSync(outDir, { recursive: true, mode: 0o700 });
+  }
+  result.outDir = path.relative(repoRoot, outDir);
+  return { ok: true };
+}
+
+function run(command, args, cwd, env = controlledEnv) {
   const started = Date.now();
   try {
     const stdout = execFileSync(command, args, {
@@ -66,14 +161,13 @@ function run(command, args, cwd, env = process.env) {
       stdio: ['ignore', 'pipe', 'pipe'],
       maxBuffer: 16 * 1024 * 1024
     });
-    const record = {
+    result.commands.push({
       command: [command, ...args].join(' '),
       cwd,
       exit: 0,
       durationMs: Date.now() - started,
       stdout: stdout.trim().slice(0, 20000)
-    };
-    result.commands.push(record);
+    });
     return { status: 0, stdout, stderr: '' };
   } catch (error) {
     const stdout = String(error.stdout ?? '');
@@ -94,17 +188,52 @@ function run(command, args, cwd, env = process.env) {
     };
   }
 }
+
 function sha256File(file) {
   return createHash('sha256').update(readFileSync(file)).digest('hex');
 }
-function cpCopy(source, target) {
-  cpSync(source, target);
-}
+
 function copyFixture(name) {
   const target = path.join(consumer, name);
   cpSync(path.join(fixtureRoot, name), target);
-  execFileSync('chmod', ['755', target]);
+  execFileSync('chmod', ['755', target], { env: controlledEnv });
   return target;
+}
+
+function packLocalPackage(name, source, expectedVersion) {
+  const manifestPath = path.join(source, 'package.json');
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  if (manifest.name !== name || manifest.version !== expectedVersion) {
+    throw new Error(`local toolchain mismatch for ${name}: ${manifest.name}@${manifest.version}`);
+  }
+  const packed = run('npm', [
+    'pack',
+    source,
+    '--json',
+    '--ignore-scripts',
+    '--pack-destination',
+    artifacts
+  ], runtimeRoot);
+  if (packed.status !== 0) throw new Error(`npm pack ${name} failed`);
+  const info = JSON.parse(packed.stdout)[0];
+  const tarball = path.join(artifacts, info.filename);
+  const entry = {
+    name,
+    version: info.version,
+    filename: info.filename,
+    bytes: info.size,
+    sha256: sha256File(tarball),
+    source: path.relative(repoRoot, source)
+  };
+  result.toolchain.push(entry);
+  return tarball;
+}
+
+const preflight = prepareOutDir();
+if (!preflight.ok) {
+  console.error(preflight.error);
+  rmSync(work, { recursive: true, force: true });
+  process.exit(1);
 }
 
 try {
@@ -117,6 +246,8 @@ try {
     encoding: 'utf8'
   }).trim();
   result.trackedTreeClean = status === '';
+  result.consumerOutsideRepo = !inRepo(consumer);
+  if (!result.consumerOutsideRepo) throw new Error('consumer is inside the repository');
 
   const build = run('npm', ['run', 'build'], runtimeRoot);
   result.build = {
@@ -138,7 +269,7 @@ try {
   const packInfo = JSON.parse(packed.stdout)[0];
   const tarball = path.join(artifacts, packInfo.filename);
   const evidenceTarball = path.join(outDir, packInfo.filename);
-  cpCopy(tarball, evidenceTarball);
+  cpSync(tarball, evidenceTarball);
   result.pack = {
     id: packInfo.id,
     filename: packInfo.filename,
@@ -147,9 +278,15 @@ try {
     sha256: sha256File(tarball),
     evidencePath: path.relative(repoRoot, evidenceTarball),
     observerIncluded: packInfo.files.some((entry) => entry.path === 'dist/macos-process-observer'),
-    launcherIncluded: packInfo.files.some((entry) => entry.path === 'dist/mcp-stdio-launcher.js'),
-    files: packInfo.files.map((entry) => ({ path: entry.path, mode: entry.mode }))
+    launcherIncluded: packInfo.files.some((entry) => entry.path === 'dist/mcp-stdio-launcher.js')
   };
+
+  const toolchain = [
+    ['yaml', path.join(repoRoot, 'node_modules', 'yaml'), '2.9.1'],
+    ['typescript', path.join(repoRoot, 'node_modules', 'typescript'), '5.9.3'],
+    ['@types/node', path.join(repoRoot, 'node_modules', '@types', 'node'), '24.19.2'],
+    ['undici-types', path.join(repoRoot, 'node_modules', 'undici-types'), '7.24.6']
+  ].map(([name, source, version]) => packLocalPackage(name, source, version));
 
   writeFileSync(path.join(consumer, 'package.json'), `${JSON.stringify({
     name: 's1-package-consumer',
@@ -165,36 +302,43 @@ try {
     '--ignore-scripts',
     '--no-audit',
     '--no-fund',
-    '--no-package-lock'
+    '--no-package-lock',
+    '--no-save',
+    tarball,
+    ...toolchain
   ], consumer);
   const runtimeLink = path.join(consumer, 'node_modules', '@workbench', 'runtime');
   const installed = existsSync(runtimeLink);
   const workspaceLink = installed && lstatSync(runtimeLink).isSymbolicLink();
+  const installedPackage = installed
+    ? JSON.parse(readFileSync(path.join(runtimeLink, 'package.json'), 'utf8'))
+    : null;
+  const topLevelTool = (name) => {
+    const manifest = path.join(consumer, 'node_modules', ...name.split('/'), 'package.json');
+    return existsSync(manifest) ? JSON.parse(readFileSync(manifest, 'utf8')) : null;
+  };
   result.install = {
     exit: install.status,
     installed,
     workspaceLink,
-    packageJson: installed ? JSON.parse(readFileSync(path.join(runtimeLink, 'package.json'), 'utf8')).name : null,
-    runtimeDependencies: existsSync(path.join(runtimeLink, 'package.json'))
-      ? JSON.parse(readFileSync(path.join(runtimeLink, 'package.json'), 'utf8')).dependencies
-      : null,
+    packageJson: installedPackage?.name ?? null,
+    runtimeDependencies: installedPackage?.dependencies ?? null,
+    resolved: {
+      yaml: topLevelTool('yaml')?.version ?? null,
+      typescript: topLevelTool('typescript')?.version ?? null,
+      '@types/node': topLevelTool('@types/node')?.version ?? null,
+      'undici-types': topLevelTool('undici-types')?.version ?? null
+    },
+    nestedYaml: existsSync(path.join(runtimeLink, 'node_modules', 'yaml')),
     log: install.stdout.trim().slice(-2000),
     stderr: install.stderr.trim().slice(-2000)
   };
-  if (install.status !== 0 || !installed || workspaceLink) throw new Error('offline tarball install failed or used a workspace link');
-
-  const dev = run('npm', [
-    'install',
-    '--offline',
-    '--ignore-scripts',
-    '--no-audit',
-    '--no-fund',
-    '--no-package-lock',
-    '--save-dev',
-    'typescript@5.9.3',
-    '@types/node@24.19.2'
-  ], consumer);
-  if (dev.status !== 0) throw new Error('offline TypeScript tool install failed');
+  if (install.status !== 0 || !installed || workspaceLink) {
+    throw new Error('offline tarball install failed or used a workspace link');
+  }
+  if (result.install.resolved.yaml !== '2.9.1' || result.install.nestedYaml) {
+    throw new Error('runtime dependency resolution did not use the locked yaml tarball');
+  }
 
   for (const name of ['consumer.mts', 'fixture-host.mjs', 'fixture-opencode.mjs', 'fixture-codex.mjs', 'fixture-mcp.mjs']) {
     copyFixture(name);
@@ -252,37 +396,7 @@ try {
     stderr: host.stderr.trim().slice(0, 4000)
   };
   if (host.status !== 0) throw new Error('package host journeys failed');
-  const hostJson = JSON.parse(host.stdout.trim().split('\n').at(-1));
-  result.host.result = hostJson;
-  if (
-    hostJson.opencode?.state !== 'succeeded' ||
-    hostJson.opencode?.nativePrompts !== 1 ||
-    !hostJson.opencode?.childGone ||
-    hostJson.opencode?.sentinelStillAlive !== true ||
-    typeof hostJson.opencode?.nativeSessionId !== 'string' ||
-    hostJson.codex?.state !== 'succeeded' ||
-    hostJson.codex?.nativeTurns !== 1 ||
-    !hostJson.codex?.childGone ||
-    hostJson.codex?.sentinelStillAlive !== true ||
-    typeof hostJson.codex?.nativeSessionId !== 'string' ||
-    hostJson.mcp?.exit?.code !== 0 ||
-    !hostJson.mcp?.childGone ||
-    hostJson.discovery?.candidateCount !== 6 ||
-    hostJson.discovery?.codexCandidates !== 3 ||
-    hostJson.discovery?.executed !== false ||
-    hostJson.mcp?.observer?.selfTest?.pass !== true ||
-    hostJson.mcp?.observer?.selfObservation?.status !== 'ok' ||
-    hostJson.registration?.basenameShared !== true ||
-    hostJson.registration?.runtimeIdsDistinct !== true ||
-    hostJson.registration?.listed !== 2 ||
-    hostJson.security?.denied?.secretReads !== 0 ||
-    hostJson.security?.denied?.fixtureState !== false ||
-    hostJson.security?.unsupported?.status !== 'rejected' ||
-    hostJson.security?.unsupported?.reasonCode !== 'codex_resources_unsupported' ||
-    hostJson.security?.unsupported?.codexTurns !== 0
-  ) {
-    throw new Error('package host invariant failed');
-  }
+  result.host.result = JSON.parse(host.stdout.trim().split('\n').at(-1));
   result.result = 'PASS';
 } catch (error) {
   result.result = 'FAIL';
@@ -295,8 +409,15 @@ try {
     result: result.result,
     target: result.target,
     evidence,
+    outDir: result.outDir,
+    isolated: result.isolation,
     pack: result.pack && { sha256: result.pack.sha256, entries: result.pack.entries },
-    install: result.install && { exit: result.install.exit, installed: result.install.installed, workspaceLink: result.install.workspaceLink },
+    install: result.install && {
+      exit: result.install.exit,
+      installed: result.install.installed,
+      workspaceLink: result.install.workspaceLink,
+      resolved: result.install.resolved
+    },
     esm: result.esm && { exit: result.esm.exit, entry: result.esm.entry },
     strictTypeScript: result.strictTypeScript && { exit: result.strictTypeScript.exit },
     host: result.host && { exit: result.host.exit }

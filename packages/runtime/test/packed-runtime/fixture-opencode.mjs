@@ -57,7 +57,13 @@ const permissions = new Map();
 const subscribers = new Set();
 const seqs = new Map();
 const stateFile = path.join(process.cwd(), 'opencode-fixture-state.json');
-const fixtureState = { pid: process.pid, prompts: 0, requests: [], sessions: 0 };
+const spawnFile = path.join(process.cwd(), 'opencode-fixture-spawn.json');
+const fixtureState = { pid: process.pid, prompts: 0, requests: [], sessions: 0, sessionIds: [] };
+try {
+  writeFileSync(spawnFile, `${JSON.stringify({ pid: process.pid, spawnedAt: new Date().toISOString() })}\n`, { mode: 0o600 });
+} catch {
+  // The host treats an absent marker as no spawn; never affect protocol.
+}
 
 function persist() {
   try {
@@ -290,6 +296,7 @@ const server = http.createServer(async (request, response) => {
     };
     sessions.set(body.id, session);
     fixtureState.sessions += 1;
+    fixtureState.sessionIds.push(body.id);
     persist();
     return json(response, { data: session });
   }

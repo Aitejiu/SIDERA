@@ -54,17 +54,23 @@ claim.
 
 ## Package-external verification
 
-From the repository root:
+From the repository root, choose a new or empty evidence directory (the
+verifier refuses to overwrite an existing run):
 
 ```sh
-npm run verify:packed -w @workbench/runtime -- --out /tmp/s1-verification
+npm run verify:packed -w @workbench/runtime -- --out /tmp/s1-verification-$(date +%s)
 ```
 
 The script builds and packs the current source, installs the tarball in a fresh
-consumer outside the repository (offline, no workspace symlinks), checks the
-ESM root import and strict NodeNext TypeScript, and runs a host that uses the
-installed package. The host applies the Runtime migrations to a temporary
-SQLite connection it owns and exercises:
+consumer outside the repository, checks the ESM root import and strict NodeNext
+TypeScript, and runs a host that uses the installed package. It runs consumer
+commands with an allowlisted environment, a temporary HOME/TMPDIR, empty npm
+user/global configs and a fresh offline npm cache; it packs the locked
+`yaml@2.9.1`, `typescript@5.9.3`, `@types/node@24.19.2` and `undici-types@7.24.6`
+test tools from the repository's installed `node_modules` as local tarballs.
+No registry, personal npm config or workspace symlink participates. The host
+applies the Runtime migrations to a temporary SQLite connection it owns and
+exercises:
 
 - a synthetic OpenCode HTTP/SSE executable through the real public execution
   gateway (`start` → events/state → duplicate operation → `close`);
@@ -74,12 +80,15 @@ SQLite connection it owns and exercises:
 - four-kind discovery with three distinct Codex paths, a symlink alias,
   no version probes and no execution;
 - denied authorization and an unsupported Codex resource path with zero native
-  prompt/spawn/secret reads.
+  prompt/spawn/secret reads; the denial checks the expected error identity and
+  a spawn marker written by the synthetic peer.
 
 The fixture files live under `test/packed-runtime/` and are test tools, not
 production imports. They are synthetic; no user CLI, account, provider,
-credential, real project or Native Session is used. Evidence is written to the
-requested `--out` directory by the executor.
+credential, real project or Native Session is used. The host also checks a
+launcher that exits before its target and an injected `module.close()` failure
+to prove bounded cleanup. Evidence is written only to the requested new `--out`
+directory; rerunning the same directory is rejected before build.
 
 ## Limits
 

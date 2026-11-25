@@ -38,11 +38,6 @@ function persist(method = 'startup', extra = {}) {
 }
 function send(value) {
   process.stdout.write(`${JSON.stringify(value)}\n`);
-  try {
-    appendFileSync(stateFile, `${JSON.stringify({ pid: process.pid, out: value.method ?? value.id ?? 'result' })}\n`, { mode: 0o600 });
-  } catch {
-    // debug only
-  }
 }
 function record(method, params) {
   if (method === 'turn/start') return;
