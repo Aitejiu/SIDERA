@@ -258,14 +258,23 @@ try {
     hostJson.opencode?.state !== 'succeeded' ||
     hostJson.opencode?.nativePrompts !== 1 ||
     !hostJson.opencode?.childGone ||
+    hostJson.opencode?.sentinelStillAlive !== true ||
+    typeof hostJson.opencode?.nativeSessionId !== 'string' ||
     hostJson.codex?.state !== 'succeeded' ||
     hostJson.codex?.nativeTurns !== 1 ||
     !hostJson.codex?.childGone ||
+    hostJson.codex?.sentinelStillAlive !== true ||
+    typeof hostJson.codex?.nativeSessionId !== 'string' ||
     hostJson.mcp?.exit?.code !== 0 ||
     !hostJson.mcp?.childGone ||
     hostJson.discovery?.candidateCount !== 6 ||
     hostJson.discovery?.codexCandidates !== 3 ||
     hostJson.discovery?.executed !== false ||
+    hostJson.mcp?.observer?.selfTest?.pass !== true ||
+    hostJson.mcp?.observer?.selfObservation?.status !== 'ok' ||
+    hostJson.registration?.basenameShared !== true ||
+    hostJson.registration?.runtimeIdsDistinct !== true ||
+    hostJson.registration?.listed !== 2 ||
     hostJson.security?.denied?.secretReads !== 0 ||
     hostJson.security?.denied?.fixtureState !== false ||
     hostJson.security?.unsupported?.status !== 'rejected' ||

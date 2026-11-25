@@ -2,10 +2,11 @@
 // Public-package host for S1. It imports only @workbench/runtime, owns its
 // temporary SQLite adapter, and executes against synthetic OpenCode/Codex
 // protocols. No repo source, Chat, Catalog or real Native/account is loaded.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -48,6 +49,7 @@ const result = {
   codex: null,
   mcp: null,
   discovery: null,
+  registration: null,
   factory: null
 };
 
@@ -217,8 +219,14 @@ async function opencodeRun() {
       throw new Error(`opencode prompts ${fixtureState.prompts}`);
     }
     const childPid = fixtureState.pid;
+    const sentinel = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      stdio: 'ignore'
+    });
     await module.close();
     const gone = await waitGone([childPid]);
+    const sentinelAlive = pidAlive(sentinel.pid);
+    sentinel.kill('SIGKILL');
+    await waitGone([sentinel.pid]);
     result.opencode = {
       migrations,
       runtimeId: installation.runtimeId,
@@ -234,11 +242,14 @@ async function opencodeRun() {
       duplicateSameIdentity: true,
       nativePrompts: fixtureState.prompts,
       nativeSessions: fixtureState.sessions,
+      nativeSessionId: snapshot.nativeSessionRef?.sessionId ?? null,
       childPid,
       childGone: gone,
+      sentinelPid: sentinel.pid,
+      sentinelStillAlive: sentinelAlive,
       contract: snapshot.contractVersion === WORKBENCH_CONTRACT_VERSION
     };
-    if (snapshot.state !== 'succeeded' || !gone) {
+    if (snapshot.state !== 'succeeded' || !gone || !sentinelAlive || typeof snapshot.nativeSessionRef?.sessionId !== 'string') {
       throw new Error('opencode journey did not succeed/close cleanly');
     }
   } finally {
@@ -322,8 +333,14 @@ async function codexRun() {
     const pids = [...new Set(lines.map((line) => line.pid))];
     const turns = lines.filter((line) => line.method === 'turn/start').length;
     if (turns !== 1) throw new Error(`codex turns ${turns}`);
+    const sentinel = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      stdio: 'ignore'
+    });
     await module.close();
     const gone = await waitGone(pids);
+    const sentinelAlive = pidAlive(sentinel.pid);
+    sentinel.kill('SIGKILL');
+    await waitGone([sentinel.pid]);
     result.codex = {
       migrations,
       runtimeId: installation.runtimeId,
@@ -339,11 +356,14 @@ async function codexRun() {
       duplicateSameIdentity: true,
       nativeTurns: turns,
       nativeChildren: pids.length,
+      nativeSessionId: snapshot.nativeSessionRef?.sessionId ?? null,
       childPids: pids,
       childGone: gone,
+      sentinelPid: sentinel.pid,
+      sentinelStillAlive: sentinelAlive,
       contract: snapshot.contractVersion === WORKBENCH_CONTRACT_VERSION
     };
-    if (snapshot.state !== 'succeeded' || !gone) {
+    if (snapshot.state !== 'succeeded' || !gone || !sentinelAlive || typeof snapshot.nativeSessionRef?.sessionId !== 'string') {
       throw new Error('codex journey did not succeed/close cleanly');
     }
   } finally {
@@ -356,6 +376,10 @@ async function mcpRun() {
   const base = path.join(root, 'mcp');
   mkdirSync(base, { recursive: true, mode: 0o700 });
   const launcher = new URL('./mcp-stdio-launcher.js', import.meta.resolve('@workbench/runtime'));
+  const installedLauncher = realpathSync(launcher.pathname);
+  const observerPath = path.join(path.dirname(installedLauncher), 'macos-process-observer');
+  const selfTest = spawnSync(observerPath, ['--self-test'], { encoding: 'utf8', env: {}, timeout: 5000 });
+  const selfObservation = spawnSync(observerPath, ['--pid', String(process.pid)], { encoding: 'utf8', env: {}, timeout: 5000 });
   const summaryPath = path.join(base, 'target.json');
   const stateDir = path.join(base, 'state');
   const descriptorPath = path.join(base, 'descriptor.json');
@@ -402,8 +426,24 @@ async function mcpRun() {
     : '{}';
   const state = JSON.parse(stateFile);
   const gone = await waitGone([summary.pid]);
+  let observerSelf = null;
+  let observerSelfTest = null;
+  try {
+    observerSelfTest = JSON.parse(String(selfTest.stdout ?? '').trim());
+    observerSelf = JSON.parse(String(selfObservation.stdout ?? '').trim());
+  } catch {
+    // assertions below report the failed artifact
+  }
   result.mcp = {
-    launcher: realpathSync(launcher.pathname),
+    launcher: installedLauncher,
+    observer: {
+      path: observerPath,
+      sha256: createHash('sha256').update(readFileSync(observerPath)).digest('hex'),
+      selfTestExit: selfTest.status,
+      selfTest: observerSelfTest,
+      selfObservationExit: selfObservation.status,
+      selfObservation: observerSelf
+    },
     exit,
     stdout,
     stderrTail: stderr.slice(-400),
@@ -431,7 +471,13 @@ async function mcpRun() {
     !summary.envNames.includes('MCP_SECRET') ||
     summary.envNames.includes('S1_PARENT_ONLY') ||
     state.phase !== 'target_exit' ||
-    !gone
+    !gone ||
+    selfTest.status !== 0 ||
+    observerSelfTest?.pass !== true ||
+    selfObservation.status !== 0 ||
+    observerSelf?.pid !== process.pid ||
+    observerSelf?.status !== 'ok' ||
+    typeof observerSelf?.argvHash !== 'string'
   ) {
     throw new Error('MCP launcher journey failed');
   }
@@ -627,6 +673,56 @@ async function discoveryRun() {
   }
 }
 
+async function registrationRun() {
+  const base = path.join(root, 'registration');
+  const workspaces = [path.join(base, 'a'), path.join(base, 'b')];
+  const executables = [];
+  for (const directory of workspaces) {
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const target = path.join(directory, 'opencode');
+    copyFileSync(fixtureOpencode, target);
+    chmodSync(target, 0o755);
+    executables.push(target);
+  }
+  mkdirSync(path.join(base, 'data'), { recursive: true, mode: 0o700 });
+  const db = new Database(path.join(base, 'runtime.sqlite'));
+  applyMigrations(db);
+  const module = createRuntimeModule({
+    database: db,
+    dataRoot: path.join(base, 'data'),
+    probeVersion: async () => 'v2.2.7',
+    secretReader: { async read() { throw new Error('unused'); } },
+    authorizer: new LocalOwnerRuntimeAuthorizer()
+  });
+  try {
+    const first = await module.installations.register({ executablePath: executables[0], kind: 'opencode' });
+    const second = await module.installations.register({ executablePath: executables[1], kind: 'opencode' });
+    const describedFirst = await module.installations.describe(first.runtimeId);
+    const describedSecond = await module.installations.describe(second.runtimeId);
+    const listed = await module.installations.list();
+    result.registration = {
+      basenameShared: path.basename(executables[0]) === path.basename(executables[1]),
+      runtimeIdsDistinct: first.runtimeId !== second.runtimeId,
+      firstPath: describedFirst.executablePath,
+      secondPath: describedSecond.executablePath,
+      listed: listed.length,
+      versions: [first.version, second.version]
+    };
+    if (
+      !result.registration.basenameShared ||
+      !result.registration.runtimeIdsDistinct ||
+      describedFirst.executablePath !== first.executablePath ||
+      describedSecond.executablePath !== second.executablePath ||
+      listed.filter((entry) => entry.runtimeId === first.runtimeId || entry.runtimeId === second.runtimeId).length !== 2
+    ) {
+      throw new Error('same-name installation registration merged or mismatched');
+    }
+  } finally {
+    await module.close();
+    db.close();
+  }
+}
+
 async function factoryRun() {
   const noDb = createRuntimeModule();
   result.factory = {
@@ -644,6 +740,7 @@ try {
   if (fixtureMcp) await mcpRun();
   await securityRun();
   await discoveryRun();
+  await registrationRun();
   await factoryRun();
   writeFileSync(path.join(root, 'host-result.json'), `${JSON.stringify(result, null, 2)}\n`);
   console.log(JSON.stringify(result));
