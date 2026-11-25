@@ -4,6 +4,7 @@ import {
   buildChatTimeline,
   localCommandEntries,
   mergeInputs,
+  placeLocalCommands,
   mergeRecords,
   parseSseFrames
 } from '../src/features/chat/chatRecords.js';
@@ -73,7 +74,7 @@ describe('local command record projection', () => {
         thinkingOverride: false
       })
     ];
-    const entries = localCommandEntries(records);
+    const entries = localCommandEntries(records, 'chat-1');
     expect(entries.map((entry) => [entry.sequence, entry.command])).toEqual([
       [2, 'status'],
       [3, 'help']
@@ -101,7 +102,11 @@ describe('local command record projection', () => {
 
   it('deduplicates the same physical record and ignores malformed or foreign payloads', () => {
     const valid = localRecord(4, 'help', {
-      commands: [{ name: '/help', usage: '/help' }]
+      commands: [
+        { name: '/help', usage: '/help' },
+        { name: '/status', usage: '/status' },
+        { name: '/cd', usage: '/cd <path>' }
+      ]
     });
     const duplicates = [valid, valid, { ...valid }];
     const malformed = [
@@ -139,8 +144,52 @@ describe('local command record projection', () => {
         result: { command: 'help', commands: [{ name: '/help', usage: '/help' }] }
       }, 'exec-1')
     ];
-    expect(localCommandEntries([...duplicates, ...malformed])).toHaveLength(1);
-    expect(localCommandEntries([...duplicates, ...malformed])[0]?.sequence).toBe(4);
+    expect(localCommandEntries([...duplicates, ...malformed], 'chat-1')).toHaveLength(1);
+    expect(localCommandEntries([...duplicates, ...malformed], 'chat-1')[0]?.sequence).toBe(4);
+  });
+
+  it('ignores foreign-chat local rows and places current rows by input.submitted anchors', () => {
+    const help = localRecord(2, 'help', {
+      commands: [
+        { name: '/help', usage: '/help' },
+        { name: '/status', usage: '/status' },
+        { name: '/cd', usage: '/cd <path>' }
+      ]
+    });
+    const status = localRecord(4, 'status', {
+      directory: '/tmp',
+      queuePaused: false,
+      pendingCount: 0,
+      current: null,
+      nativeSession: 'none',
+      modelOverride: false,
+      thinkingOverride: false
+    });
+    const records = [
+      record(1, 'input.submitted', { inputId: 'first' }),
+      help,
+      record(3, 'input.submitted', { inputId: 'second' }),
+      status
+    ];
+    const timeline = buildChatTimeline(
+      [input('first', 1, 'exec-1'), input('second', 2, 'exec-2')],
+      records
+    );
+    const placement = placeLocalCommands(timeline.turns, records, 'chat-1');
+    expect(placement.beforeInput.get('first')).toBeUndefined();
+    expect(placement.beforeInput.get('second')?.map((entry) => entry.sequence)).toEqual([2]);
+    expect(placement.trailing.map((entry) => entry.sequence)).toEqual([4]);
+
+    const foreign = { ...help, chatId: 'chat-other' };
+    expect(localCommandEntries([foreign], 'chat-1')).toEqual([]);
+    expect(localCommandEntries([foreign], 'chat-other')).toHaveLength(1);
+
+    const missing = records.filter(
+      (row) => !(row.kind === 'input.submitted' && row.data.inputId === 'second')
+    );
+    const fallback = placeLocalCommands(timeline.turns, missing, 'chat-1');
+    expect(fallback.beforeInput.size).toBe(0);
+    expect(fallback.trailing.map((entry) => entry.sequence)).toEqual([2, 4]);
   });
 });
 

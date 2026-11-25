@@ -1,6 +1,6 @@
 # 产品界面 apps/web
 
-更新：2026-11-24（W11 E2 本机 `/help`、`/status` 命令 Web；完整视觉参考与用户人工体验仍未验）。Vite + React。
+更新：2026-11-25（W11 E2 本机 `/help`、`/status` 命令 Web 及 R1 修复；完整视觉参考与用户人工体验仍未验）。Vite + React。
 
 ## 所有权
 
@@ -62,6 +62,8 @@ The existing composer classifies only standalone, single-line `/help` or `/statu
 `localCommandIntent.ts` persists one minimal per-chat, tab-scoped `{chatId,commandId,text,command,draftEditId,phase}` before the POST. A storage write failure blocks the request. Reload turns `submitting` into `unknown`; mount, reload, chat/tab changes, record-stream arrival and double activation never POST. A valid 200 `{data: receipt}` must match the exact chat, commandId, command, record schema/kind/result/sequence and nested identities. Accepted/duplicate records may settle only that command and clear only the exact submitted draft generation; newer text/refs/attachments remain. Definite structured E1 refusals clear the intent without clearing the draft; transport/lost/malformed outcomes stay pinned. Read-only records reconciliation may settle on exactly one matching authoritative record; otherwise an explicit `再次提交原命令` reuses the same commandId and raw text. Archived chats can only reconcile, not start a fresh local command.
 
 `chatRecords.ts` projects valid `local_command` rows into compact Workbench entries in stable sequence order, deduplicated across POST/SSE/refresh/reload. They are not assistant turns, queued inputs or runtime output. `/help` shows only returned command data; `/status` shows the persisted observed directory, queue pause, pending count, current input/execution labels, native-session presence and override-presence flags. Raw IDs, routes, hypothetical settings, native actions and Runtime refreshes are not added.
+
+R1 hardening: a single-line NUL-bearing command-like draft is kept behind the explicit ordinary action, not sent through `/inputs` or offered priority. The HTTP local-command decoder requires exactly one `data` key (no `error`/extra keys), and the v1 `/help` result must be the exact three fixed entries before it can settle. Local rows are filtered to the current chat and placed against authoritative `input.submitted` anchors without sorting turns; missing anchors use a trailing fallback. Local-only SSE/refresh rows do not re-read `GET /api/executions`; real execution-record changes still do. Same-ID resend requires the exact recorded miss, rechecks read-only, and refuses while another submission owns the write; the ordinary opt-in and local actions bind the persisted draft edit generation. After the initiating control settles, focus returns to the composer only if that control still owns focus; manually focused Stop/another chat is left alone. `/status` is labelled as a recorded-time snapshot and says `未暂停` when only the boolean is known. The intent store has only `submitting|unknown`; the definite-refusal lookup is one set.
 
 ## W11 D2 Chat-scoped approval reply
 

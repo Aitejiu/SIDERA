@@ -80,7 +80,11 @@ const EXECUTION_STATES: ReadonlySet<string> = new Set([
   'interrupted',
   'unknown'
 ]);
-const HELP_COMMANDS: ReadonlySet<string> = new Set(['/help', '/status', '/cd']);
+const EXPECTED_HELP_COMMANDS: readonly ChatLocalCommandHelpCommand[] = [
+  { name: '/help', usage: '/help' },
+  { name: '/status', usage: '/status' },
+  { name: '/cd', usage: '/cd <path>' }
+];
 
 function plainObject(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -104,29 +108,25 @@ function parseHelpResult(
   value: Record<string, unknown>
 ): ChatLocalCommandResult | undefined {
   if (!exactKeys(value, ['command', 'commands']) || value.command !== 'help') return undefined;
-  if (!Array.isArray(value.commands) || value.commands.length === 0) return undefined;
-  const commands: ChatLocalCommandHelpCommand[] = [];
-  const names = new Set<string>();
-  for (const entry of value.commands) {
-    const command = plainObject(entry);
+  if (!Array.isArray(value.commands) || value.commands.length !== EXPECTED_HELP_COMMANDS.length) {
+    return undefined;
+  }
+  for (let index = 0; index < EXPECTED_HELP_COMMANDS.length; index += 1) {
+    const entry = plainObject(value.commands[index]);
+    const expected = EXPECTED_HELP_COMMANDS[index]!;
     if (
-      command === undefined ||
-      !exactKeys(command, ['name', 'usage']) ||
-      typeof command.name !== 'string' ||
-      !HELP_COMMANDS.has(command.name) ||
-      names.has(command.name) ||
-      typeof command.usage !== 'string' ||
-      command.usage === ''
+      entry === undefined ||
+      !exactKeys(entry, ['name', 'usage']) ||
+      entry.name !== expected.name ||
+      entry.usage !== expected.usage
     ) {
       return undefined;
     }
-    names.add(command.name);
-    commands.push({
-      name: command.name as ChatLocalCommandHelpCommand['name'],
-      usage: command.usage
-    });
   }
-  return { command: 'help', commands };
+  return {
+    command: 'help',
+    commands: EXPECTED_HELP_COMMANDS.map((command) => ({ ...command }))
+  };
 }
 
 function parseStatusResult(
@@ -265,9 +265,13 @@ export type LocalCommandEntry =
     };
 
 /** Stable sequence order and dedupe across POST, SSE, refresh and reload. */
-export function localCommandEntries(records: readonly ChatRecord[]): readonly LocalCommandEntry[] {
+export function localCommandEntries(
+  records: readonly ChatRecord[],
+  chatId: string
+): readonly LocalCommandEntry[] {
   const bySequence = new Map<number, LocalCommandEntry>();
   for (const record of records) {
+    if (record.chatId !== chatId) continue;
     const parsed = parseLocalCommandRecord(record);
     if (parsed === null) continue;
     const entry: LocalCommandEntry =
@@ -293,6 +297,51 @@ export function localCommandEntries(records: readonly ChatRecord[]): readonly Lo
     bySequence.set(record.sequence, entry);
   }
   return [...bySequence.values()].sort((left, right) => left.sequence - right.sequence);
+}
+
+export interface LocalCommandPlacement {
+  /** Local rows immediately before the matching turn's input record. */
+  readonly beforeInput: ReadonlyMap<string, readonly LocalCommandEntry[]>;
+  /** Rows after the last anchored turn, or the fallback when an anchor is missing. */
+  readonly trailing: readonly LocalCommandEntry[];
+}
+
+/**
+ * Keep the existing turn order and place local rows only against authoritative
+ * `input.submitted` sequences. Missing anchors use a deterministic trailing
+ * fallback rather than inventing a record position or sorting turns.
+ */
+export function placeLocalCommands(
+  turns: readonly ChatTurn[],
+  records: readonly ChatRecord[],
+  chatId: string
+): LocalCommandPlacement {
+  const localCommands = localCommandEntries(records, chatId);
+  const anchors = new Map<string, number>();
+  for (const record of records) {
+    if (record.chatId !== chatId || record.kind !== 'input.submitted') continue;
+    const inputId = text(recordData(record).inputId);
+    if (inputId === '') continue;
+    const current = anchors.get(inputId);
+    if (current === undefined || record.sequence < current) {
+      anchors.set(inputId, record.sequence);
+    }
+  }
+  if (!turns.every((turn) => anchors.has(turn.input.inputId))) {
+    return { beforeInput: new Map(), trailing: localCommands };
+  }
+  const beforeInput = new Map<string, LocalCommandEntry[]>();
+  let cursor = 0;
+  for (const turn of turns) {
+    const anchor = anchors.get(turn.input.inputId)!;
+    const entries: LocalCommandEntry[] = [];
+    while (cursor < localCommands.length && localCommands[cursor]!.sequence < anchor) {
+      entries.push(localCommands[cursor]!);
+      cursor += 1;
+    }
+    if (entries.length > 0) beforeInput.set(turn.input.inputId, entries);
+  }
+  return { beforeInput, trailing: localCommands.slice(cursor) };
 }
 
 function byRuntimeOrder(left: ChatRecord, right: ChatRecord): number {

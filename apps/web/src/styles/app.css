@@ -671,6 +671,15 @@
   line-height: 16px;
 }
 
+.local-command__snapshot {
+  padding: 0 4px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  color: var(--faint);
+  font-size: 10px;
+  line-height: 14px;
+}
+
 .local-command__header time {
   margin-left: auto;
   color: var(--faint);

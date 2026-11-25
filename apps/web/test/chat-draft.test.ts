@@ -76,6 +76,24 @@ describe('chat draft acknowledgement', () => {
     expect(parseLocalCommandInput('/1 status')).toEqual({ kind: 'none' });
   });
 
+  it('keeps single-line NUL command-like text behind the explicit opt-in', () => {
+    expect(parseLocalCommandInput('/help \0')).toEqual({
+      kind: 'unknown',
+      reason: 'invalid'
+    });
+    expect(parseLocalCommandInput('/help\0')).toEqual({
+      kind: 'unknown',
+      reason: 'invalid'
+    });
+    expect(parseLocalCommandInput('/tmp\0')).toEqual({
+      kind: 'unknown',
+      reason: 'invalid'
+    });
+    expect(parseLocalCommandInput('/usr/bin\0')).toEqual({ kind: 'none' });
+    expect(parseLocalCommandInput('/cd /tmp\0')).toEqual({ kind: 'none' });
+    expect(parseLocalCommandInput('/help\n\0')).toEqual({ kind: 'none' });
+  });
+
   it('treats a /cd followed by a line break as invalid intent, not prose', () => {
     expect(parseDirectoryCommandInput('/cd\n../next')).toEqual({
       kind: 'invalid',

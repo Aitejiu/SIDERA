@@ -375,11 +375,19 @@ const COMMAND_LIKE_TOKEN = /^\/[A-Za-z][A-Za-z0-9_-]*$/;
  * separate explicit ordinary-message action.
  */
 export function parseLocalCommandInput(text: string): LocalCommandDraftIntent {
-  if (text.includes('\n') || text.includes('\r') || text.includes('\0')) {
+  if (text.includes('\n') || text.includes('\r')) {
     return { kind: 'none' };
   }
   const leading = text.replace(/^[ \t]+/, '');
   if (!leading.startsWith('/')) return { kind: 'none' };
+  if (text.includes('\0')) {
+    // A single-line NUL-bearing command-like draft must not fall through to
+    // ordinary `/inputs`; keep it behind the explicit ordinary-message action.
+    const prefix = leading.split(/[ \t\0]/, 1)[0] ?? '';
+    if (!COMMAND_LIKE_TOKEN.test(prefix)) return { kind: 'none' };
+    if (prefix.startsWith('/cd')) return { kind: 'none' };
+    return { kind: 'unknown', reason: 'invalid' };
+  }
   const firstToken = /^\S+/.exec(leading)?.[0] ?? '';
   if (!COMMAND_LIKE_TOKEN.test(firstToken)) return { kind: 'none' };
   // `/cdx`, `/cd-foo` and other /cd-prefixed tokens keep current behavior.

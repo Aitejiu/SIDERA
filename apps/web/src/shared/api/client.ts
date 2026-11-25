@@ -166,6 +166,7 @@ async function requestLocalCommand(
     parsed === null ||
     typeof parsed !== 'object' ||
     Array.isArray(parsed) ||
+    Object.keys(parsed).length !== 1 ||
     !('data' in parsed) ||
     typeof (parsed as { data?: unknown }).data !== 'object' ||
     (parsed as { data?: unknown }).data === null ||
@@ -174,7 +175,7 @@ async function requestLocalCommand(
     throw new ApiError(
       response.status,
       'local_command_response_invalid',
-      '本机命令响应缺少 data 回执。'
+      '本机命令响应不是完整的 data 回执。'
     );
   }
   return (parsed as { data: ChatLocalCommandReceipt }).data;

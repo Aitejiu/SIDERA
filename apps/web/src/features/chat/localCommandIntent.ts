@@ -7,7 +7,7 @@ import type { ChatLocalCommandReceipt, ChatRecord } from './types.js';
  * chat/commandId/text/command/draft generation tuple is persisted before the
  * Chat-scoped POST; reload only exposes read-only checking, never a resend.
  */
-export type LocalCommandPhase = 'submitting' | 'accepted' | 'unknown' | 'refused';
+export type LocalCommandPhase = 'submitting' | 'unknown';
 
 export interface LocalCommandIntent {
   readonly chatId: string;
@@ -16,30 +16,24 @@ export interface LocalCommandIntent {
   readonly command: 'help' | 'status';
   readonly draftEditId: string;
   readonly phase: LocalCommandPhase;
-  readonly reasonCode?: string;
 }
 
 const STORAGE_PREFIX = 'workbench.chat-local-command.v1:';
 const UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const PHASES: ReadonlySet<string> = new Set([
-  'submitting',
-  'accepted',
-  'unknown',
-  'refused'
-]);
+const PHASES: ReadonlySet<string> = new Set(['submitting', 'unknown']);
 const byChat = new Map<string, LocalCommandIntent>();
 const listeners = new Set<() => void>();
 let hydrated = false;
 
-const DEFINITE_LOCAL_COMMAND_REFUSALS: ReadonlyMap<string, number> = new Map([
-  ['local_command_invalid:400', 400],
-  ['local_command_unknown:400', 400],
-  ['invalid_request:400', 400],
-  ['operation_conflict:409', 409],
-  ['chat_archived:409', 409],
-  ['chat_not_found:404', 404],
-  ['chat_closed:503', 503]
+const DEFINITE_LOCAL_COMMAND_REFUSALS: ReadonlySet<string> = new Set([
+  'local_command_invalid:400',
+  'local_command_unknown:400',
+  'invalid_request:400',
+  'operation_conflict:409',
+  'chat_archived:409',
+  'chat_not_found:404',
+  'chat_closed:503'
 ]);
 
 function storage(): Storage | null {
@@ -86,8 +80,7 @@ function parseIntent(value: unknown): LocalCommandIntent | undefined {
     text: raw.text,
     command: raw.command,
     draftEditId: raw.draftEditId,
-    phase: raw.phase as LocalCommandPhase,
-    ...(typeof raw.reasonCode === 'string' ? { reasonCode: raw.reasonCode } : {})
+    phase: raw.phase as LocalCommandPhase
   };
 }
 
@@ -173,10 +166,6 @@ export function getLocalCommandIntent(chatId: string): LocalCommandIntent | null
   return byChat.get(chatId) ?? null;
 }
 
-function isSettled(intent: LocalCommandIntent): boolean {
-  return intent.phase === 'accepted' || intent.phase === 'refused';
-}
-
 /** Persist exactly one original tuple before any Chat local-command POST. */
 export function setLocalCommandIntent(
   intent: LocalCommandIntent
@@ -184,11 +173,10 @@ export function setLocalCommandIntent(
   if (!ensureHydrated()) return false;
   const normalized = parseIntent(intent);
   if (normalized === undefined) return false;
-  const current = byChat.get(normalized.chatId);
-  if (current !== undefined && !isSettled(current)) return false;
+  if (byChat.has(normalized.chatId)) return false;
   const stored = readStored(normalized.chatId);
   if (stored === undefined) return false;
-  if (stored !== null && stored.commandId !== normalized.commandId && !isSettled(stored)) {
+  if (stored !== null) {
     byChat.set(normalized.chatId, reloaded(stored));
     emit();
     return false;
@@ -208,8 +196,7 @@ export function markLocalCommandIntentUnknown(
   const current = byChat.get(chatId);
   if (current === undefined || current.commandId !== commandId) return false;
   if (current.phase === 'unknown') return true;
-  const { reasonCode: _reasonCode, ...base } = current;
-  const next: LocalCommandIntent = { ...base, phase: 'unknown' };
+  const next: LocalCommandIntent = { ...current, phase: 'unknown' };
   byChat.set(chatId, next);
   const persisted = persist(chatId, next);
   emit();
@@ -243,7 +230,7 @@ export function clearLocalCommandIntent(chatId: string, commandId: string): bool
 }
 
 export function isDefiniteLocalCommandRefusal(status: number, reasonCode: string): boolean {
-  return DEFINITE_LOCAL_COMMAND_REFUSALS.get(`${reasonCode}:${status}`) === status;
+  return DEFINITE_LOCAL_COMMAND_REFUSALS.has(`${reasonCode}:${status}`);
 }
 
 export function matchesLocalCommandReceipt(

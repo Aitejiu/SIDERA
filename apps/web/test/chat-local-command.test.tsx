@@ -6,6 +6,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type {
+  ChatInput,
   ChatLocalCommandReceipt,
   ChatRecord,
   ChatSummary,
@@ -19,6 +20,7 @@ const api = vi.hoisted(() => ({
   getDirectorySuggestions: vi.fn(),
   uploadAttachment: vi.fn(),
   getAttachment: vi.fn(),
+  getExecution: vi.fn(),
   listAllRecords: vi.fn()
 }));
 
@@ -45,7 +47,8 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
       getProjectContext: api.getProjectContext,
       getDirectorySuggestions: api.getDirectorySuggestions,
       uploadAttachment: api.uploadAttachment,
-      getAttachment: api.getAttachment
+      getAttachment: api.getAttachment,
+      getExecution: api.getExecution
     },
     listAllRecords: api.listAllRecords
   };
@@ -100,6 +103,26 @@ const role: RoleSummary = {
 const COMMAND_ID = '33333333-3333-4333-8333-333333333333';
 const OTHER_CHAT = '44444444-4444-4444-8444-444444444444';
 const at = '2026-11-24T00:00:00.000Z';
+
+function chatInput(
+  inputId: string,
+  queueOrder: number,
+  textValue: string,
+  overrides: Partial<ChatInput> = {}
+): ChatInput {
+  return {
+    inputId,
+    chatId: chatValue.chatId,
+    kind: 'message',
+    text: textValue,
+    status: 'succeeded',
+    queueOrder,
+    revision: 1,
+    createdAt: at,
+    updatedAt: at,
+    ...overrides
+  };
+}
 
 const helpResult = {
   command: 'help',
@@ -236,6 +259,14 @@ beforeEach(() => {
   });
   api.uploadAttachment.mockReset();
   api.getAttachment.mockReset();
+  api.getExecution.mockReset().mockResolvedValue({
+    contractVersion: 'fixture',
+    executionId: 'exec-effect',
+    runtimeId: 'runtime-effect',
+    state: 'running',
+    requestedModel: { providerId: 'fixture', modelId: 'fixture' },
+    lastEventSequence: 0
+  });
   api.listAllRecords.mockReset().mockResolvedValue([]);
   fileStore.put.mockReset().mockResolvedValue(true);
   fileStore.get.mockReset();
@@ -334,6 +365,23 @@ describe('public local-command client admission', () => {
         status: 200,
         headers: { 'content-type': 'application/json' }
       })
+    );
+    await expect(
+      real.chatApi.runLocalCommand(chatValue.chatId, { commandId: COMMAND_ID, text: '/help' })
+    ).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 200,
+      reasonCode: 'local_command_response_invalid'
+    });
+
+    stubFetch(
+      new Response(
+        JSON.stringify({
+          data: receipt(chatValue.chatId, COMMAND_ID),
+          error: 'conflicting_success'
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
     );
     await expect(
       real.chatApi.runLocalCommand(chatValue.chatId, { commandId: COMMAND_ID, text: '/help' })
@@ -477,6 +525,12 @@ describe('local command intent identity', () => {
       result: { command: 'help', commands: [{ name: '/shell', usage: '/shell' }] }
     };
     expect(matchesLocalCommandReceipt(malformed, intent)).toBe(false);
+    const partialHelp = receipt(chatValue.chatId, COMMAND_ID);
+    partialHelp.record.data = {
+      ...partialHelp.record.data,
+      result: { command: 'help', commands: [{ name: '/help', usage: '/help' }] }
+    };
+    expect(matchesLocalCommandReceipt(partialHelp, intent)).toBe(false);
     const missingResult = receipt(chatValue.chatId, COMMAND_ID);
     missingResult.record.data = {
       schema: 'workbench.chat-local-command.v1',
@@ -578,6 +632,29 @@ describe('chat local command Web flow', () => {
     expect(resubmit).toEqual({ commandId: firstCommandId, text: '/help' });
     await waitFor(() => expect(screen.getByLabelText('本机命令 /help')).toBeVisible());
     expect(getLocalCommandIntent(chatValue.chatId)).toBeNull();
+  });
+
+  it('keeps a partial help success pinned instead of clearing the draft', async () => {
+    api.runLocalCommand.mockResolvedValueOnce({
+      ...receipt(chatValue.chatId, COMMAND_ID),
+      record: {
+        ...localRecord(chatValue.chatId, COMMAND_ID),
+        data: {
+          schema: 'workbench.chat-local-command.v1',
+          commandId: COMMAND_ID,
+          command: 'help',
+          result: { command: 'help', commands: [{ name: '/help', usage: '/help' }] }
+        }
+      }
+    });
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.type(screen.getByLabelText('给 命令角色 发消息'), '/help');
+    await user.click(screen.getByRole('button', { name: '发送消息' }));
+    await waitFor(() => expect(screen.getByText(/本机命令结果未确认/)).toBeVisible());
+    expect(screen.getByLabelText('给 命令角色 发消息')).toHaveValue('/help');
+    expect(getLocalCommandIntent(chatValue.chatId)?.phase).toBe('unknown');
+    expect(screen.queryByLabelText('本机命令 /help')).toBeNull();
   });
 
   it('does not POST or lose the visible draft when the intent cannot be persisted', async () => {
@@ -910,4 +987,256 @@ describe('chat local command Web flow', () => {
     await waitFor(() => expect(screen.getByLabelText('本机命令 /help')).toBeVisible());
     expect(document.activeElement).toBe(stop);
   });
+
+  it('does not re-read execution snapshots when only local command records arrive', async () => {
+    const executionInput = chatInput(
+      '99999999-9999-4999-8999-999999999999',
+      1,
+      'existing turn',
+      {
+        status: 'succeeded',
+        executionId: 'exec-effect'
+      }
+    );
+    data.inputs = [executionInput];
+    data.records = [
+      {
+        chatId: chatValue.chatId,
+        sequence: 1,
+        kind: 'input.submitted',
+        data: { inputId: executionInput.inputId },
+        createdAt: at
+      },
+      {
+        chatId: chatValue.chatId,
+        sequence: 2,
+        kind: 'terminal',
+        data: { outcome: 'succeeded' },
+        executionId: 'exec-effect',
+        runtimeSequence: 1,
+        createdAt: at
+      }
+    ];
+    const view = renderWorkspace();
+    await waitFor(() => expect(api.getExecution).toHaveBeenCalled());
+    const baseline = api.getExecution.mock.calls.length;
+    data.records = [
+      ...data.records,
+      localRecord(chatValue.chatId, COMMAND_ID, 'help', 3)
+    ];
+    view.rerender(workspaceElement());
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(api.getExecution).toHaveBeenCalledTimes(baseline);
+    data.records = [
+      ...data.records,
+      {
+        chatId: chatValue.chatId,
+        sequence: 4,
+        kind: 'status',
+        data: { phase: 'running' },
+        executionId: 'exec-effect',
+        runtimeSequence: 2,
+        createdAt: at
+      }
+    ];
+    view.rerender(workspaceElement());
+    await waitFor(() =>
+      expect(api.getExecution.mock.calls.length).toBeGreaterThan(baseline)
+    );
+  });
+
+  it('places a command card between anchored turns instead of after later history', () => {
+    const first = chatInput(
+      'aaaaaaaa-1111-4111-8111-111111111111',
+      1,
+      'message first'
+    );
+    const second = chatInput(
+      'bbbbbbbb-2222-4222-8222-222222222222',
+      2,
+      'message second'
+    );
+    data.inputs = [first, second];
+    data.records = [
+      {
+        chatId: chatValue.chatId,
+        sequence: 1,
+        kind: 'input.submitted',
+        data: { inputId: first.inputId },
+        createdAt: at
+      },
+      localRecord(chatValue.chatId, COMMAND_ID, 'help', 2),
+      {
+        chatId: chatValue.chatId,
+        sequence: 3,
+        kind: 'input.submitted',
+        data: { inputId: second.inputId },
+        createdAt: at
+      }
+    ];
+    renderWorkspace();
+    const turns = [...document.querySelectorAll('.turn-group')];
+    const card = document.querySelector('.local-command');
+    expect(turns).toHaveLength(2);
+    expect(card).not.toBeNull();
+    expect(
+      turns[0]!.compareDocumentPosition(card!) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+    expect(
+      card!.compareDocumentPosition(turns[1]!) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+  });
+
+  it('labels an idle status snapshot as recorded and not as a running queue', () => {
+    const idle = localRecord(chatValue.chatId, COMMAND_ID, 'status', 1);
+    idle.data = {
+      ...idle.data,
+      result: {
+        ...statusResult,
+        queuePaused: false,
+        current: null
+      }
+    };
+    data.records = [idle];
+    renderWorkspace();
+    expect(screen.getByText('记录时快照')).toBeVisible();
+    expect(screen.getByText('未暂停')).toBeVisible();
+    expect(screen.queryByText('运行中')).toBeNull();
+  });
+
+  it('returns focus to the composer after a pointer local-command success', async () => {
+    api.runLocalCommand.mockImplementation(
+      async (chatId: string, input: { commandId: string }) =>
+        receipt(chatId, input.commandId)
+    );
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.type(screen.getByLabelText('给 命令角色 发消息'), '/help');
+    const send = screen.getByRole('button', { name: '发送消息' });
+    send.focus();
+    await user.click(send);
+    await waitFor(() => expect(screen.getByLabelText('本机命令 /help')).toBeVisible());
+    await waitFor(() =>
+      expect(screen.getByLabelText('给 命令角色 发消息')).toHaveFocus()
+    );
+  });
+
+  it('returns focus to the composer after an ordinary opt-in send', async () => {
+    api.submitInput.mockImplementation(
+      async (
+        chatId: string,
+        input: { inputId: string; text: string; kind: string }
+      ) => ({
+        inputId: input.inputId,
+        chatId,
+        status: 'accepted' as const
+      })
+    );
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.type(screen.getByLabelText('给 命令角色 发消息'), '/deploy now');
+    const optIn = screen.getByRole('button', { name: '作为普通消息发送' });
+    optIn.focus();
+    await user.click(optIn);
+    await waitFor(() =>
+      expect(screen.getByLabelText('给 命令角色 发消息')).toHaveValue('')
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText('给 命令角色 发消息')).toHaveFocus()
+    );
+    expect(api.submitInput).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks explicit resend while another ordinary submission owns the write', async () => {
+    updateChatDraft(chatValue.chatId, '/help');
+    const editId = loadChatDraft(chatValue.chatId).editId!;
+    seedIntent(chatValue.chatId, 'unknown', COMMAND_ID, '/help', editId);
+    let resolveSubmit: ((value: unknown) => void) | undefined;
+    api.submitInput.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveSubmit = resolve;
+        })
+    );
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: '核对原命令' }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '再次提交原命令' })).toBeVisible()
+    );
+    const textarea = screen.getByLabelText('给 命令角色 发消息');
+    await user.clear(textarea);
+    await user.type(textarea, 'ordinary owner');
+    await user.click(screen.getByRole('button', { name: '发送消息' }));
+    await waitFor(() => expect(api.submitInput).toHaveBeenCalledTimes(1));
+    const resend = screen.getByRole('button', { name: '再次提交原命令' });
+    expect(resend).toBeDisabled();
+    fireEvent.click(resend);
+    expect(api.runLocalCommand).not.toHaveBeenCalled();
+    await act(async () => {
+      resolveSubmit?.({
+        inputId: '99999999-9999-4999-8999-999999999999',
+        chatId: chatValue.chatId,
+        status: 'accepted'
+      });
+      await Promise.resolve();
+    });
+  });
+
+  it('rechecks the recorded miss before an explicit same-ID resend', async () => {
+    updateChatDraft(chatValue.chatId, '/help');
+    const editId = loadChatDraft(chatValue.chatId).editId!;
+    seedIntent(chatValue.chatId, 'unknown', COMMAND_ID, '/help', editId);
+    api.listAllRecords.mockResolvedValue([]);
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: '核对原命令' }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '再次提交原命令' })).toBeVisible()
+    );
+    api.listAllRecords.mockResolvedValue([
+      localRecord(chatValue.chatId, COMMAND_ID)
+    ]);
+    await user.click(screen.getByRole('button', { name: '再次提交原命令' }));
+    await waitFor(() => expect(screen.getByLabelText('本机命令 /help')).toBeVisible());
+    expect(api.runLocalCommand).not.toHaveBeenCalled();
+    expect(getLocalCommandIntent(chatValue.chatId)).toBeNull();
+  });
+
+
+  it('returns focus to the composer after an explicit same-ID resend settles', async () => {
+    updateChatDraft(chatValue.chatId, '/help');
+    const editId = loadChatDraft(chatValue.chatId).editId!;
+    seedIntent(chatValue.chatId, 'unknown', COMMAND_ID, '/help', editId);
+    let resolveReceipt: ((value: ChatLocalCommandReceipt) => void) | undefined;
+    api.listAllRecords.mockResolvedValue([]);
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: '核对原命令' }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '再次提交原命令' })).toBeVisible()
+    );
+    api.runLocalCommand.mockImplementation(
+      () =>
+        new Promise<ChatLocalCommandReceipt>((resolve) => {
+          resolveReceipt = resolve;
+        })
+    );
+    const resend = screen.getByRole('button', { name: '再次提交原命令' });
+    resend.focus();
+    await user.click(resend);
+    await waitFor(() => expect(api.runLocalCommand).toHaveBeenCalledTimes(1));
+    const commandId = (api.runLocalCommand.mock.calls[0]![1] as { commandId: string }).commandId;
+    await act(async () => {
+      resolveReceipt?.(receipt(chatValue.chatId, commandId));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByLabelText('本机命令 /help')).toBeVisible());
+    await waitFor(() =>
+      expect(screen.getByLabelText('给 命令角色 发消息')).toHaveFocus()
+    );
+  });
+
 });

@@ -203,6 +203,27 @@ describe('chat composer', () => {
     expect(malformed.onSendOrdinary).not.toHaveBeenCalled();
   });
 
+  it('keeps a NUL-bearing command-like draft behind ordinary opt-in, not Enter or priority', async () => {
+    const { onSend, onSendOrdinary } = renderComposer({
+      value: '/help \0',
+      running: true,
+      interruptEligible: true,
+      onInterruptAndSend: async () => undefined
+    });
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+    expect(
+      screen.getByRole('button', { name: '中断并发送当前消息' })
+    ).toBeDisabled();
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter', code: 'Enter' });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(onSendOrdinary).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '作为普通消息发送' }));
+    await waitFor(() =>
+      expect(onSendOrdinary).toHaveBeenCalledWith('/help \0', [])
+    );
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
   it('drops the ordinary-message action when the command-like draft is replaced', () => {
     const { rerender, onSendOrdinary } = renderComposer({ value: '/deploy now' });
     expect(screen.getByRole('button', { name: '作为普通消息发送' })).toBeVisible();

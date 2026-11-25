@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -74,6 +75,7 @@ import {
   buildChatTimeline,
   localCommandEntries,
   mergeRecords,
+  placeLocalCommands,
   type ChatTurn,
   type LocalCommandEntry
 } from './chatRecords.js';
@@ -533,6 +535,21 @@ function formatTime(value: string): string {
   }).format(date);
 }
 
+function sameProjectRefs(
+  left: readonly ChatProjectRef[],
+  right: readonly ChatProjectRef[]
+): boolean {
+  return (
+    left.length === right.length &&
+    left.every(
+      (ref, index) =>
+        ref.relativePath === right[index]?.relativePath &&
+        ref.lineStart === right[index]?.lineStart &&
+        ref.lineEnd === right[index]?.lineEnd
+    )
+  );
+}
+
 function LocalCommandCard({ entry }: { readonly entry: LocalCommandEntry }) {
   const name = entry.command === 'help' ? '/help' : '/status';
   return (
@@ -540,6 +557,9 @@ function LocalCommandCard({ entry }: { readonly entry: LocalCommandEntry }) {
       <header className="local-command__header">
         <Terminal size={13} aria-hidden="true" />
         <span>本机命令 · {name}</span>
+        {entry.command === 'status' ? (
+          <span className="local-command__snapshot">记录时快照</span>
+        ) : null}
         <time dateTime={entry.createdAt}>{formatTime(entry.createdAt)}</time>
       </header>
       {entry.command === 'help' ? (
@@ -563,7 +583,7 @@ function LocalCommandCard({ entry }: { readonly entry: LocalCommandEntry }) {
           </div>
           <div>
             <dt>队列</dt>
-            <dd>{entry.queuePaused ? '已暂停' : '运行中'}</dd>
+            <dd>{entry.queuePaused ? '已暂停' : '未暂停'}</dd>
           </div>
           <div>
             <dt>排队</dt>
@@ -722,7 +742,19 @@ function ChatMessages({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editText, setEditText] = useState('');
   const [editError, setEditError] = useState<string | null>(null);
-  const localCommands = useMemo(() => localCommandEntries(records), [records]);
+  const localPlacement = useMemo(
+    () => placeLocalCommands(turns, records, chatId),
+    [turns, records, chatId]
+  );
+  const localCommandCount = useMemo(
+    () =>
+      localPlacement.trailing.length +
+      [...localPlacement.beforeInput.values()].reduce(
+        (total, entries) => total + entries.length,
+        0
+      ),
+    [localPlacement]
+  );
 
   const updateJump = useCallback(() => {
     const element = scrollRef.current;
@@ -782,7 +814,7 @@ function ChatMessages({
       element.scrollTop = element.scrollHeight;
     }
     updateJump();
-  }, [turns, localCommands, updateJump]);
+  }, [turns, localPlacement, updateJump]);
 
   const jump = () => {
     const element = scrollRef.current;
@@ -796,7 +828,7 @@ function ChatMessages({
   return (
     <div className="messages-wrap">
       <div className="messages" ref={scrollRef} onScroll={updateJump}>
-        {turns.length === 0 && localCommands.length === 0 ? (
+        {turns.length === 0 && localCommandCount === 0 ? (
           <div className="chat-welcome">
             <span className="chat-welcome__avatar" aria-hidden="true">
               {role?.name.trim().charAt(0) || 'A'}
@@ -853,8 +885,18 @@ function ChatMessages({
             approvalTargetCurrent &&
             cardIntent === null &&
             approvalKey !== null;
+          const beforeCommands =
+            localPlacement.beforeInput.get(turn.input.inputId) ?? [];
           return (
-            <div className="turn-group" key={turn.input.inputId}>
+            <Fragment key={turn.input.inputId}>
+              {beforeCommands.length > 0 ? (
+                <section className="local-command-group" aria-label="本机命令记录">
+                  {beforeCommands.map((entry) => (
+                    <LocalCommandCard entry={entry} key={entry.sequence} />
+                  ))}
+                </section>
+              ) : null}
+              <div className="turn-group">
               <article className="turn turn--user" aria-label="用户消息">
                 <div className="turn__bubble">
                   {editingId === turn.input.inputId ? (
@@ -1224,13 +1266,14 @@ function ChatMessages({
                   </div>
                 </article>
               ) : null}
-            </div>
+              </div>
+            </Fragment>
           );
         })}
 
-        {localCommands.length > 0 ? (
+        {localPlacement.trailing.length > 0 ? (
           <section className="local-command-group" aria-label="本机命令记录">
-            {localCommands.map((entry) => (
+            {localPlacement.trailing.map((entry) => (
               <LocalCommandCard entry={entry} key={entry.sequence} />
             ))}
           </section>
@@ -1317,6 +1360,30 @@ export function ChatWorkspace({
   );
   const activeChatIdRef = useRef(chat.chatId);
   activeChatIdRef.current = chat.chatId;
+  const focusComposerIfOwned = (owner: HTMLElement | null): void => {
+    if (owner === null) return;
+    const active = document.activeElement;
+    const ownerGone = !owner.isConnected;
+    const ownerDisabled =
+      owner instanceof HTMLButtonElement || owner instanceof HTMLInputElement
+        ? owner.disabled
+        : false;
+    const ownsFocus =
+      active === owner ||
+      ((ownerGone || ownerDisabled) &&
+        (active === document.body || active === null));
+    if (!ownsFocus) return;
+    const composer = workspaceRef.current?.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label]'
+    );
+    if (composer !== null && composer !== undefined && !composer.disabled) {
+      composer.focus();
+    }
+  };
+  const currentFocusOwner = (): HTMLElement | null =>
+    document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
   const previousPendingRef = useRef<PendingSubmission | null>(pendingSubmission);
   const [checkingPending, setCheckingPending] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -1392,6 +1459,23 @@ export function ChatWorkspace({
   const [executionModels, setExecutionModels] = useState<
     Readonly<Record<string, ExecutionSnapshot>>
   >({});
+  // Local command rows are Chat control records, not execution evidence. Keep
+  // them out of the execution-read key so a local-only SSE/refresh does not
+  // re-run GET /api/executions for existing turns; real records still do.
+  const executionReadKey = useMemo(() => {
+    const ids = executionIds.join('\u0000');
+    const evidence = data.records
+      .filter(
+        (record) =>
+          record.chatId === data.chat.chatId && record.kind !== 'local_command'
+      )
+      .map(
+        (record) =>
+          `${record.sequence}:${record.executionId ?? ''}:${record.kind}`
+      )
+      .join('|');
+    return `${ids}::${evidence}`;
+  }, [data.chat.chatId, data.records, executionIds]);
   useEffect(() => {
     let alive = true;
     void Promise.all(
@@ -1410,7 +1494,7 @@ export function ChatWorkspace({
     return () => {
       alive = false;
     };
-  }, [executionIds]);
+  }, [executionReadKey]);
 
   const currentState = data.chat.currentExecutionState;
   const running =
@@ -2395,7 +2479,8 @@ export function ChatWorkspace({
 
   const settleLocalCommandFromRecord = (
     intent: LocalCommandIntent,
-    record: ChatRecord
+    record: ChatRecord,
+    focusOwner: HTMLElement | null = null
   ): boolean => {
     const activeIntent = getLocalCommandIntent(intent.chatId);
     if (
@@ -2462,6 +2547,7 @@ export function ChatWorkspace({
       setLocalCommandCheck(null);
       setLocalCommandNotice('本机命令已确认并记录。');
       setSendError(null);
+      focusComposerIfOwned(focusOwner);
       void data.refresh().catch(() => undefined);
     }
     return true;
@@ -2469,10 +2555,19 @@ export function ChatWorkspace({
 
   const deliverLocalCommand = async (
     intent: LocalCommandIntent,
-    options: { readonly resubmit: boolean }
+    options: {
+      readonly resubmit: boolean;
+      readonly focusOwner?: HTMLElement | null;
+    }
   ): Promise<void> => {
     const current = getLocalCommandIntent(intent.chatId);
     if (current === null || current.commandId !== intent.commandId) return;
+    if (pendingSubmission !== null || sending) {
+      setSendError(
+        '当前仍有未结算的普通提交；未发送本机命令，不会抢占写锁。'
+      );
+      return;
+    }
     if (options.resubmit) {
       if (current.phase !== 'unknown') return;
       if (!beginLocalCommandResubmit(intent.chatId, intent.commandId)) {
@@ -2503,7 +2598,7 @@ export function ChatWorkspace({
         }
         return;
       }
-      settleLocalCommandFromRecord(intent, receipt.record);
+      settleLocalCommandFromRecord(intent, receipt.record, options.focusOwner ?? null);
     } catch (error) {
       const latest = getLocalCommandIntent(intent.chatId);
       if (latest === null || latest.commandId !== intent.commandId) return;
@@ -2541,6 +2636,7 @@ export function ChatWorkspace({
     } finally {
       if (activeChatIdRef.current === intent.chatId) {
         setLocalCommandBusy(false);
+        focusComposerIfOwned(options.focusOwner ?? null);
       }
     }
   };
@@ -2549,6 +2645,7 @@ export function ChatWorkspace({
     text: string,
     command: 'help' | 'status'
   ): Promise<void> => {
+    const focusOwner = currentFocusOwner();
     const existing = getLocalCommandIntent(chat.chatId);
     if (
       existing !== null &&
@@ -2563,9 +2660,9 @@ export function ChatWorkspace({
       setSendError('聊天已归档，不能发起新的本机命令。');
       return;
     }
-    if (pendingSubmission !== null) {
+    if (pendingSubmission !== null || sending) {
       setSendError(
-        pendingSubmission.phase === 'submitting'
+        pendingSubmission?.phase === 'submitting' || sending
           ? '原提交仍在处理中，请等待结果，不会创建新的本机命令。'
           : '上次发送结果未确认，请先核对原提交。'
       );
@@ -2605,10 +2702,11 @@ export function ChatWorkspace({
       return;
     }
     setLocalCommandCheck(null);
-    await deliverLocalCommand(intent, { resubmit: false });
+    await deliverLocalCommand(intent, { resubmit: false, focusOwner });
   };
 
   const checkLocalCommand = async (): Promise<void> => {
+    const focusOwner = currentFocusOwner();
     const intent = getLocalCommandIntent(chat.chatId);
     if (
       intent === null ||
@@ -2634,7 +2732,7 @@ export function ChatWorkspace({
       }
       const found = findLocalCommandRecord(records, intent);
       if (found.status === 'one') {
-        settleLocalCommandFromRecord(intent, found.record);
+        settleLocalCommandFromRecord(intent, found.record, focusOwner);
         return;
       }
       if (found.status === 'ambiguous') {
@@ -2661,20 +2759,69 @@ export function ChatWorkspace({
   };
 
   const resubmitLocalCommand = async (): Promise<void> => {
+    const focusOwner = currentFocusOwner();
     const intent = getLocalCommandIntent(chat.chatId);
     if (
       intent === null ||
       intent.phase !== 'unknown' ||
       checkingLocalCommand ||
-      localCommandBusy
+      localCommandBusy ||
+      localCommandCheck?.commandId !== intent.commandId ||
+      localCommandCheck.status !== 'not_found'
     ) {
+      return;
+    }
+    if (pendingSubmission !== null || sending) {
+      setSendError(
+        '当前仍有未结算的普通提交；未再次提交原命令，不会抢占写锁。'
+      );
       return;
     }
     if (archived) {
       setSendError('聊天已归档；只能只读核对原命令，不能再次提交。');
       return;
     }
-    await deliverLocalCommand(intent, { resubmit: true });
+    setCheckingLocalCommand(true);
+    setSendError(null);
+    try {
+      const records = await listAllRecords(chat.chatId);
+      if (activeChatIdRef.current !== intent.chatId) return;
+      const latest = getLocalCommandIntent(intent.chatId);
+      if (
+        latest === null ||
+        latest.commandId !== intent.commandId ||
+        latest.phase !== 'unknown'
+      ) {
+        return;
+      }
+      const found = findLocalCommandRecord(records, intent);
+      if (found.status === 'one') {
+        settleLocalCommandFromRecord(intent, found.record, focusOwner);
+        return;
+      }
+      if (found.status === 'ambiguous') {
+        setLocalCommandCheck({ commandId: intent.commandId, status: 'ambiguous' });
+        setSendError(
+          '再次核对发现多条不一致的本机命令记录；已保留原命令身份，未重发。'
+        );
+        return;
+      }
+    } catch {
+      if (activeChatIdRef.current !== intent.chatId) return;
+      setSendError('再次核对原命令失败；已保留原命令身份，未重发。');
+      return;
+    } finally {
+      if (activeChatIdRef.current === intent.chatId) {
+        setCheckingLocalCommand(false);
+      }
+    }
+    if (pendingSubmission !== null || sending) {
+      setSendError(
+        '当前仍有未结算的普通提交；未再次提交原命令，不会抢占写锁。'
+      );
+      return;
+    }
+    await deliverLocalCommand(intent, { resubmit: true, focusOwner });
   };
 
   const claimPriorityFocus = (element: HTMLElement) => {
@@ -2831,6 +2978,8 @@ export function ChatWorkspace({
     options: {
       readonly interrupt?: { readonly expectedCurrentInputId: string };
       readonly ordinary?: boolean;
+      readonly authorizedEditId?: string;
+      readonly focusOwner?: HTMLElement | null;
     } = {}
   ) => {
     if (pendingSubmission) {
@@ -2943,6 +3092,13 @@ export function ChatWorkspace({
       setSendError(
         '本页未能保存当前草稿版本；未发送。请恢复浏览器存储后显式重试。'
       );
+      return;
+    }
+    if (
+      options.authorizedEditId !== undefined &&
+      draftEditId !== options.authorizedEditId
+    ) {
+      setSendError('草稿已变化；请重新选择“作为普通消息发送”。');
       return;
     }
     const snapshot = text;
@@ -3062,6 +3218,12 @@ export function ChatWorkspace({
       await data.refresh().catch(() => undefined);
     } finally {
       setSending(false);
+      if (
+        options.ordinary &&
+        activeChatIdRef.current === chat.chatId
+      ) {
+        focusComposerIfOwned(options.focusOwner ?? null);
+      }
     }
   };
 
@@ -3069,7 +3231,28 @@ export function ChatWorkspace({
     text: string,
     refs: readonly ChatProjectRef[]
   ): Promise<void> => {
-    await send(text, refs, { ordinary: true });
+    const focusOwner = currentFocusOwner();
+    const persisted = loadChatDraft(chat.chatId);
+    if (
+      persisted.text !== text ||
+      !sameProjectRefs(persisted.projectRefs, refs)
+    ) {
+      setSendError('草稿已变化；请重新选择“作为普通消息发送”。');
+      return;
+    }
+    const authorizedEditId = ensureChatDraftEditId(chat.chatId);
+    if (authorizedEditId === undefined) {
+      setDraftUnsaved(true);
+      setSendError(
+        '本页未能保存当前草稿版本；未发送。请恢复浏览器存储后显式重试。'
+      );
+      return;
+    }
+    await send(text, refs, {
+      ordinary: true,
+      authorizedEditId,
+      focusOwner
+    });
   };
 
   const interruptDraft = async (text: string, refs: readonly ChatProjectRef[]) => {
@@ -3690,7 +3873,12 @@ export function ChatWorkspace({
                     type="button"
                     className="quiet-button"
                     onClick={() => void resubmitLocalCommand()}
-                    disabled={checkingLocalCommand || localCommandBusy}
+                    disabled={
+                      checkingLocalCommand ||
+                      localCommandBusy ||
+                      sending ||
+                      pendingSubmission !== null
+                    }
                   >
                     再次提交原命令
                   </button>
