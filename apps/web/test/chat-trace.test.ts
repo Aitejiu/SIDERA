@@ -29,6 +29,22 @@ function record(
   };
 }
 
+function legacyRecord(
+  sequence: number,
+  kind: string,
+  data: Readonly<Record<string, unknown>>,
+  execution = executionId
+): ChatRecord {
+  return {
+    chatId: 'chat-1',
+    sequence,
+    executionId: execution,
+    kind,
+    data,
+    createdAt: at
+  };
+}
+
 function snapshot(overrides: Partial<ExecutionSnapshot> = {}): ExecutionSnapshot {
   return {
     contractVersion: 'workbench.v1',
@@ -83,6 +99,11 @@ describe('W12 execution trace projection', () => {
     expect(trace.tools[0]!.input).toMatchObject({ state: 'available', format: 'json' });
     expect(trace.tools[0]!.input.text).toContain('a.txt');
     expect(trace.tools[0]!.output).toMatchObject({ state: 'available', text: 'done' });
+    expect(trace.tools[0]!.fragments.map((fragment) => fragment.label)).toEqual([
+      '开始',
+      '更新',
+      '结果（成功）'
+    ]);
   });
 
   it('keeps same-name calls with different real IDs separate', () => {
@@ -122,6 +143,105 @@ describe('W12 execution trace projection', () => {
     expect(trace.tools).toHaveLength(1);
     expect(trace.tools[0]!.fragments).toHaveLength(1);
     expect(trace.tools[0]!.resultMissing).toBe(true);
+  });
+
+  it('binds fields to the event kinds that actually project them', () => {
+    const trace = buildExecutionTrace(
+      [
+        record(1, 'tool.start', { toolCallId: 'tc-fields', name: 'read', input: 'real input' }),
+        record(2, 'tool.result', { toolCallId: 'tc-fields', ok: true, content: 'real output' }),
+        record(3, 'tool.start', {
+          toolCallId: 'tc-fields',
+          name: 'read',
+          content: 'not a result field',
+          input: 'later input'
+        }),
+        record(4, 'tool.result', {
+          toolCallId: 'tc-fields',
+          ok: true,
+          input: 'not an input field',
+          content: 'new output',
+          error: 'real error'
+        })
+      ],
+      executionId
+    );
+    expect(trace.tools[0]!.input.text).toBe('later input');
+    expect(trace.tools[0]!.output.text).toBe('new output');
+    expect(trace.tools[0]!.error.text).toBe('real error');
+    expect(trace.tools[0]!.output.text).not.toContain('not a result field');
+    expect(trace.tools[0]!.input.text).not.toContain('not an input field');
+  });
+
+  it('does not mistake an ordinary structured input for a truncation envelope', () => {
+    const projected = previewOf({ truncated: true, preview: '普通值', count: 0 });
+    expect(projected).toMatchObject({ state: 'available', format: 'json' });
+    expect(projected.text).toContain('count');
+  });
+
+  it('orders mixed persistent records by Chat sequence and keeps legacy tool rows', () => {
+    const trace = buildExecutionTrace(
+      [
+        legacyRecord(10, 'tool.start', { name: 'legacy-tool', input: 'old' }),
+        legacyRecord(11, 'tool.result', { toolCallId: 'tc-new', ok: true, content: 'new' })
+      ],
+      executionId,
+      undefined,
+      'chat-1'
+    );
+    expect(trace.recordCount).toBe(2);
+    expect(trace.tools.map((tool) => tool.name)).toEqual(['legacy-tool', '工具']);
+    expect(trace.tools.map((tool) => tool.firstSequence)).toEqual([10, 11]);
+  });
+
+  it('exposes public text/reasoning phase rows but skips no loaded record silently', () => {
+    const trace = buildExecutionTrace(
+      [
+        record(1, 'status', { phase: 'text' }),
+        record(2, 'status', { phase: 'text.ended' }),
+        record(3, 'status', { phase: 'reasoning' }),
+        record(4, 'status', { phase: 'reasoning.ended' }),
+        record(5, 'reply.delta', { assistantMessageId: 'msg-1', delta: 'reply' })
+      ],
+      executionId
+    );
+    expect(trace.events.map((event) => event.label)).toEqual(
+      expect.arrayContaining(['正文开始', '正文结束', '思考开始', '思考结束'])
+    );
+  });
+
+  it('does not report an ended execution tool as still running', () => {
+    const trace = buildExecutionTrace(
+      [
+        record(1, 'tool.start', { toolCallId: 'tc-ended', name: 'read' }),
+        record(2, 'terminal', { outcome: 'failed' })
+      ],
+      executionId
+    );
+    expect(trace.tools[0]).toMatchObject({
+      status: 'unknown',
+      resultMissing: true,
+      startMissing: false
+    });
+    const updateOnly = buildExecutionTrace(
+      [record(1, 'tool.update', { toolCallId: 'tc-update', name: 'read' })],
+      executionId
+    );
+    expect(updateOnly.tools[0]!.startMissing).toBe(true);
+  });
+
+  it('bounds the final displayed and copyable reply preview by UTF-8 bytes', () => {
+    const trace = buildExecutionTrace(
+      [
+        record(1, 'reply.delta', { assistantMessageId: 'msg-1', delta: 'x'.repeat(5000) }),
+        record(2, 'reply.delta', { assistantMessageId: 'msg-1', delta: 'y'.repeat(5000) })
+      ],
+      executionId
+    );
+    const reply = trace.events.find((event) => event.kind === 'reply');
+    expect(reply?.preview?.state).toBe('truncated');
+    expect(new TextEncoder().encode(reply?.preview?.text ?? '').length).toBeLessThanOrEqual(8192);
+    expect(reply?.preview?.text?.endsWith('…[truncated]')).toBe(true);
   });
 
   it('splits conflicting assistant identities and leaves ambiguous fragments separate', () => {
@@ -252,6 +372,15 @@ describe('W12 execution trace projection', () => {
     expect(last.usage?.tokens?.input).toBe(20);
     expect(last.usage?.tokens).not.toHaveProperty('output');
     expect(buildExecutionTrace([record(1, 'status', {})], executionId).usage).toBeNull();
+    const flat = buildExecutionTrace(
+      [record(1, 'status', { usage: { tokens: { cacheRead: 0, cacheWrite: 2 } } })],
+      executionId
+    );
+    expect(flat.usage).toEqual({
+      tokens: { cacheRead: 0, cacheWrite: 2 },
+      source: 'status',
+      gap: false
+    });
   });
 
   it('keeps requested and reported model separate and never backfills reported', () => {

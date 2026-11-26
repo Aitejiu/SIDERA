@@ -34,6 +34,13 @@ export type TraceToolStatus =
 
 export type TraceToolIdentity = 'exact' | 'ambiguous' | 'missing';
 
+export interface TraceToolFragment {
+  readonly sequence: number;
+  readonly kind: string;
+  readonly label: string;
+  readonly preview: TracePreview | null;
+}
+
 export interface TraceTool {
   readonly key: string;
   readonly executionId: string;
@@ -46,7 +53,7 @@ export interface TraceTool {
   readonly input: TracePreview;
   readonly output: TracePreview;
   readonly error: TracePreview;
-  readonly fragments: readonly ChatRecord[];
+  readonly fragments: readonly TraceToolFragment[];
   readonly firstSequence: number;
   readonly lastSequence: number;
   readonly startMissing: boolean;
@@ -123,8 +130,9 @@ function byteLength(value: string): number {
 
 function truncatedText(value: string, maxBytes = MAX_PREVIEW_BYTES): string {
   if (byteLength(value) <= maxBytes) return value;
+  const budget = Math.max(0, maxBytes - byteLength(TRUNCATED_TEXT_SUFFIX));
   let end = value.length;
-  while (end > 0 && byteLength(value.slice(0, end)) > maxBytes) end -= 1;
+  while (end > 0 && byteLength(value.slice(0, end)) > budget) end -= 1;
   return `${value.slice(0, end)}${TRUNCATED_TEXT_SUFFIX}`;
 }
 
@@ -172,12 +180,21 @@ export function previewOf(value: unknown): TracePreview {
   }
   if (typeof value === 'string') {
     if (value.endsWith(TRUNCATED_TEXT_SUFFIX)) {
-      return preview('truncated', 'text', value, 'content_truncated');
+      return preview('truncated', 'text', truncatedText(value), 'content_truncated');
     }
-    return preview('available', 'text', value, null);
+    return byteLength(value) > MAX_PREVIEW_BYTES
+      ? preview('truncated', 'text', truncatedText(value), 'content_truncated')
+      : preview('available', 'text', value, null);
   }
   const data = object(value);
-  if (data?.truncated === true && typeof data.preview === 'string') {
+  if (
+    data !== null &&
+    Object.keys(data).length === 2 &&
+    Object.hasOwn(data, 'truncated') &&
+    Object.hasOwn(data, 'preview') &&
+    data.truncated === true &&
+    typeof data.preview === 'string'
+  ) {
     const isJson = data.preview.trimStart().startsWith('{') || data.preview.trimStart().startsWith('[');
     return preview(
       'truncated',
@@ -221,24 +238,31 @@ function toolId(record: ChatRecord): string | null {
   return value === undefined || value === '' ? null : value;
 }
 
-function lastDefined(records: readonly ChatRecord[], key: string): unknown {
+function lastFieldFor(
+  records: readonly ChatRecord[],
+  key: string,
+  kinds: readonly string[]
+): unknown {
   for (let index = records.length - 1; index >= 0; index -= 1) {
-    const data = recordData(records[index]!);
+    const record = records[index]!;
+    if (!kinds.includes(record.kind)) continue;
+    const data = recordData(record);
     if (data[key] !== undefined) return data[key];
   }
   return undefined;
 }
 
-function toolStatus(records: readonly ChatRecord[]): {
+function toolStatus(
+  records: readonly ChatRecord[],
+  executionTerminal: boolean
+): {
   readonly status: TraceToolStatus;
   readonly ok: boolean | null;
   readonly resultMissing: boolean;
   readonly startMissing: boolean;
 } {
   const result = [...records].reverse().find((record) => record.kind === 'tool.result');
-  const started = records.some(
-    (record) => record.kind === 'tool.start' || record.kind === 'tool.update'
-  );
+  const started = records.some((record) => record.kind === 'tool.start');
   if (result !== undefined) {
     const ok = recordData(result).ok;
     return {
@@ -249,10 +273,42 @@ function toolStatus(records: readonly ChatRecord[]): {
     };
   }
   return {
-    status: 'in_progress',
+    status: executionTerminal ? 'unknown' : 'in_progress',
     ok: null,
     resultMissing: true,
     startMissing: !started
+  };
+}
+
+function fragmentSummary(record: ChatRecord): TraceToolFragment {
+  const data = recordData(record);
+  if (record.kind === 'tool.result') {
+    const ok = data.ok;
+    return {
+      sequence: record.sequence,
+      kind: record.kind,
+      label:
+        ok === true
+          ? '结果（成功）'
+          : ok === false
+            ? '结果（失败）'
+            : '结果（状态未提供）',
+      preview: previewOf(data.error !== undefined ? data.error : data.content)
+    };
+  }
+  if (record.kind === 'tool.update') {
+    return {
+      sequence: record.sequence,
+      kind: record.kind,
+      label: '更新',
+      preview: data.input === undefined ? null : previewOf(data.input)
+    };
+  }
+  return {
+    sequence: record.sequence,
+    kind: record.kind,
+    label: record.kind === 'tool.start' ? '开始' : '工具记录',
+    preview: data.input === undefined ? null : previewOf(data.input)
   };
 }
 
@@ -262,12 +318,11 @@ function makeTool(
   toolCallId: string | null,
   uniqueAssistant: string | null,
   identity: TraceToolIdentity,
-  key: string
+  key: string,
+  executionTerminal: boolean
 ): TraceTool {
-  const sorted = [...fragments].sort(
-    (left, right) => (runtimeSequence(left) ?? 0) - (runtimeSequence(right) ?? 0)
-  );
-  const state = toolStatus(sorted);
+  const sorted = [...fragments].sort((left, right) => left.sequence - right.sequence);
+  const state = toolStatus(sorted, executionTerminal);
   const first = sorted[0]!;
   const last = sorted[sorted.length - 1]!;
   const name =
@@ -283,18 +338,22 @@ function makeTool(
     name,
     status: state.status,
     ok: state.ok,
-    input: previewOf(lastDefined(sorted, 'input')),
-    output: previewOf(lastDefined(sorted, 'content')),
-    error: previewOf(lastDefined(sorted, 'error')),
-    fragments: sorted,
-    firstSequence: runtimeSequence(first) ?? 0,
-    lastSequence: runtimeSequence(last) ?? 0,
+    input: previewOf(lastFieldFor(sorted, 'input', ['tool.start', 'tool.update'])),
+    output: previewOf(lastFieldFor(sorted, 'content', ['tool.result'])),
+    error: previewOf(lastFieldFor(sorted, 'error', ['tool.result'])),
+    fragments: sorted.map(fragmentSummary),
+    firstSequence: first.sequence,
+    lastSequence: last.sequence,
     startMissing: state.startMissing,
     resultMissing: state.resultMissing
   };
 }
 
-function groupTools(executionId: string, records: readonly ChatRecord[]): readonly TraceTool[] {
+function groupTools(
+  executionId: string,
+  records: readonly ChatRecord[],
+  executionTerminal: boolean
+): readonly TraceTool[] {
   const byId = new Map<string, ChatRecord[]>();
   const missing: ChatRecord[] = [];
   for (const record of records) {
@@ -326,7 +385,8 @@ function groupTools(executionId: string, records: readonly ChatRecord[]): readon
           id,
           assistants[0] ?? null,
           'exact',
-          `tool:${executionId}:${assistants[0] ?? '*'}:${id}`
+          `tool:${executionId}:${assistants[0] ?? '*'}:${id}`,
+          executionTerminal
         )
       );
       continue;
@@ -340,7 +400,8 @@ function groupTools(executionId: string, records: readonly ChatRecord[]): readon
           id,
           assistant,
           'exact',
-          `tool:${executionId}:${assistant}:${id}`
+          `tool:${executionId}:${assistant}:${id}`,
+          executionTerminal
         )
       );
     }
@@ -352,7 +413,8 @@ function groupTools(executionId: string, records: readonly ChatRecord[]): readon
           id,
           null,
           'ambiguous',
-          `tool:${executionId}:ambiguous:${id}:${runtimeSequence(fragment) ?? 0}`
+          `tool:${executionId}:ambiguous:${id}:${fragment.sequence}`,
+          executionTerminal
         )
       );
     }
@@ -365,7 +427,8 @@ function groupTools(executionId: string, records: readonly ChatRecord[]): readon
         null,
         null,
         'missing',
-        `tool:${executionId}:missing:${runtimeSequence(fragment) ?? 0}`
+        `tool:${executionId}:missing:${fragment.sequence}`,
+        executionTerminal
       )
     );
   }
@@ -376,6 +439,14 @@ function phaseLabel(value: string): string | null {
   switch (value) {
     case 'running':
       return '执行中';
+    case 'text':
+      return '正文开始';
+    case 'text.ended':
+      return '正文结束';
+    case 'reasoning':
+      return '思考开始';
+    case 'reasoning.ended':
+      return '思考结束';
     case 'idle':
       return '空闲';
     case 'permissions':
@@ -419,7 +490,7 @@ function buildEvents(executionId: string, records: readonly ChatRecord[]): {
 
   for (const record of records) {
     const data = recordData(record);
-    const order = runtimeSequence(record) ?? 0;
+    const order = record.sequence;
     if (record.kind === 'reply.delta') {
       const key = assistantId(record) ?? '__unscoped__';
       const delta = text(data.delta) ?? '';
@@ -586,7 +657,8 @@ function buildUsage(records: readonly ChatRecord[]): TraceUsage | null {
     ['cacheRead', 'read'],
     ['cacheWrite', 'write']
   ] as const) {
-    const value = finiteNumber(cache?.[source]);
+    const value =
+      finiteNumber(rawTokens?.[key]) ?? finiteNumber(cache?.[source]);
     if (value !== undefined) tokens[key] = value;
   }
   const cost = finiteNumber(usage.cost);
@@ -610,18 +682,22 @@ export function buildExecutionTrace(
   snapshot?: ExecutionSnapshot,
   chatId?: string
 ): ExecutionTrace {
-  const runtime = new Map<number, ChatRecord>();
+  const seen = new Set<string>();
+  const ordered: ChatRecord[] = [];
   for (const record of records) {
-    const sequence = runtimeSequence(record);
-    if (record.executionId !== executionId || sequence === null) continue;
+    if (record.executionId !== executionId) continue;
     if (chatId !== undefined && record.chatId !== chatId) continue;
-    if (!runtime.has(sequence)) runtime.set(sequence, record);
+    const identity =
+      runtimeSequence(record) === null
+        ? `record:${record.sequence}`
+        : `runtime:${record.runtimeSequence}`;
+    if (seen.has(identity)) continue;
+    seen.add(identity);
+    ordered.push(record);
   }
-  const ordered = [...runtime.values()].sort(
-    (left, right) => (runtimeSequence(left) ?? 0) - (runtimeSequence(right) ?? 0)
-  );
-  const tools = groupTools(executionId, ordered);
+  ordered.sort((left, right) => left.sequence - right.sequence);
   const built = buildEvents(executionId, ordered);
+  const tools = groupTools(executionId, ordered, built.terminalOutcome !== null);
   const items: TraceItem[] = [
     ...built.events.map((event) => ({ kind: 'event' as const, event })),
     ...tools.map((tool) => ({ kind: 'tool' as const, tool }))

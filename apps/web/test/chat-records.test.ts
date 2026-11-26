@@ -230,7 +230,9 @@ describe('chat timeline projection', () => {
       [input('pending', 1, 'exec-3', 'pending'), input('unknown', 2, 'exec-4', 'unknown')],
       [record(1, 'queue.paused', { reasonCode: 'user_stop' })]
     );
-    expect(timeline.turns[0]?.assistant).toBeNull();
+    expect(timeline.turns[0]?.assistant).not.toBeNull();
+    expect(timeline.turns[0]?.assistant?.text).toBe('');
+    expect(timeline.turns[0]?.assistant?.trace.recordCount).toBe(0);
     expect(timeline.pausedReason).toBe('user_stop');
     expect(timeline.hasUnknown).toBe(true);
   });
@@ -302,6 +304,15 @@ describe('chat timeline projection', () => {
     );
     const tools = timeline.turns[0]?.assistant?.tools ?? [];
     expect(tools).toEqual([{ id: 'call-1', name: 'read', status: 'failed', ok: false }]);
+  });
+
+  it('exposes an empty execution trace entry when execution exists before records', () => {
+    const timeline = buildChatTimeline([input('empty', 1, 'exec-empty', 'accepted')], []);
+    const assistant = timeline.turns[0]?.assistant;
+    expect(assistant).not.toBeNull();
+    expect(assistant?.trace.recordCount).toBe(0);
+    expect(assistant?.trace.items).toEqual([]);
+    expect(assistant?.isRunning).toBe(true);
   });
 
   it('carries the read-only execution trace and observed usage into the assistant turn', () => {

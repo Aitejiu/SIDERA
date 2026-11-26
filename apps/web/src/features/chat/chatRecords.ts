@@ -428,7 +428,6 @@ function buildAssistant(input: ChatInput, records: readonly ChatRecord[]): Assis
         record.chatId === input.chatId && record.executionId === input.executionId
     )
     .sort(byRuntimeOrder);
-  if (executionRecords.length === 0) return null;
 
   const replySegments: string[] = [];
   const replyById = new Map<string, string>();

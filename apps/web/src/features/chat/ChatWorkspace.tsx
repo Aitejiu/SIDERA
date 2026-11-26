@@ -768,7 +768,31 @@ function TraceToolView({ tool }: { readonly tool: TraceTool }) {
         ) : null}
         {tool.startMissing ? <p className="trace-note">开始记录缺失；不补造开始。</p> : null}
         {tool.resultMissing ? <p className="trace-note">结果未提供；不把执行成功当作工具成功。</p> : null}
-        <p className="trace-note">已加载 {tool.fragments.length} 条工具记录。</p>
+        {tool.status === 'unknown' && tool.resultMissing ? (
+          <p className="trace-note">执行终态已记录，但工具结果未提供。</p>
+        ) : null}
+        <details className="trace-fragments">
+          <summary>记录片段 · {tool.fragments.length}</summary>
+          <ul>
+            {tool.fragments.map((fragment) => (
+              <li key={`${fragment.sequence}:${fragment.kind}`}>
+                <details>
+                  <summary>
+                    <span>#{fragment.sequence} · {fragment.label}</span>
+                    {fragment.preview ? (
+                      <small>{tracePreviewLabel(fragment.preview.state)}</small>
+                    ) : null}
+                  </summary>
+                  {fragment.preview ? (
+                    <TracePreviewView preview={fragment.preview} label="片段内容" />
+                  ) : (
+                    <p className="trace-note">该记录未提供可展示内容。</p>
+                  )}
+                </details>
+              </li>
+            ))}
+          </ul>
+        </details>
         <TracePreviewView preview={tool.input} label="输入" />
         <TracePreviewView preview={tool.output} label="输出" />
         <TracePreviewView preview={tool.error} label="错误" />

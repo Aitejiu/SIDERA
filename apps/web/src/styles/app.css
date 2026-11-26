@@ -2331,3 +2331,34 @@
   color: var(--faint);
   font-size: 11px;
 }
+
+.trace-fragments {
+  border-top: 1px solid var(--line);
+  padding-top: 6px;
+}
+
+.trace-fragments summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.trace-fragments ul {
+  display: grid;
+  gap: 3px;
+  margin: 5px 0 0;
+  padding: 0;
+  list-style: none;
+  color: var(--faint);
+  font-size: 11px;
+}
+
+.trace-fragments li {
+  display: block;
+}
+
+.trace-fragments summary {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
