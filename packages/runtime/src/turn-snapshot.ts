@@ -98,6 +98,7 @@ function safeRelativePath(value: unknown): string | null {
 }
 
 const JSON_SECRET_KEY = /("(?:[^"\\]|\\.)*(?:authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?token)[^"]*"|'(?:[^'\\]|\\.)*(?:authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?token)[^']*')\s*:/i;
+const JSON_SECRET_KEY_ONLY = /(?:^|\s)(?:"(?:[^"\\]|\\.)*(?:authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?token)[^"]*"|'(?:[^'\\]|\\.)*(?:authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?token)[^']*')\s*$/i;
 
 function simpleScalarLength(value: string): number | null {
   const text = value.trim();
@@ -147,8 +148,15 @@ function redactCrossLineJsonSecrets(value: string): {
     const content = hasMarker ? line.slice(1) : line;
     const oldSide = marker !== '+';
     const newSide = marker !== '-';
-    if (content.startsWith('@@')) {
-      if (oldPending || newPending) return { text: value, ambiguous: true };
+    if (!hasMarker && content.startsWith('@@')) {
+      if (
+        oldPending ||
+        newPending ||
+        JSON_SECRET_KEY.test(content) ||
+        redactSecrets(content) !== content
+      ) {
+        return { text: value, ambiguous: true };
+      }
       output.push(line);
       continue;
     }
@@ -167,6 +175,9 @@ function redactCrossLineJsonSecrets(value: string): {
       if (oldSide) oldPending = false;
       if (newSide) newPending = false;
       continue;
+    }
+    if (JSON_SECRET_KEY_ONLY.test(content)) {
+      return { text: value, ambiguous: true };
     }
     const key = JSON_SECRET_KEY.exec(content);
     if (key !== null) {

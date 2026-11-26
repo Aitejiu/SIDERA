@@ -771,6 +771,90 @@ describe('W12 turn snapshot projection limits', () => {
     expect(JSON.stringify(incomplete.value)).not.toContain('sentinel-incomplete-value-boundary');
   });
 
+  it('redacts sensitive values on body lines that begin with @@ markers', () => {
+    const parsed = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/body-header.ts',
+          patch: '@@ -1,1 +1,1 @@\n+@@ "password": "sentinel-body-add",\n @@ "password": "sentinel-body-context",\n-@@ "password": "sentinel-body-delete",\n "note": "visible-body-header"',
+          additions: 1,
+          deletions: 1,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const file = parsed.value.files[0]!;
+    expect(file.patchStatus).toBe('available');
+    expect(file.patch).not.toContain('sentinel-body-add');
+    expect(file.patch).not.toContain('sentinel-body-context');
+    expect(file.patch).not.toContain('sentinel-body-delete');
+    expect(file.patch).toContain('visible-body-header');
+  });
+
+  it('omits a real hunk header whose trailing note contains a sensitive key', () => {
+    const parsed = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/hunk-tail.ts',
+          patch: '@@ -1 +1 @@ "password": "sentinel-hunk-tail"\n "note": "visible-hunk-tail"',
+          additions: 1,
+          deletions: 0,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.value.files[0]!.patchStatus).toBe('omitted');
+    expect(JSON.stringify(parsed.value).includes('sentinel-hunk-tail')).toBe(false);
+  });
+
+  it('omits split quoted-key and colon context lines instead of leaking the next value', () => {
+    const cases = [
+      '@@ -1,3 +1,3 @@\n  "password"\n  :\n  "sentinel-split-context-value"',
+      '@@ -1,1 +1,3 @@\n+  "password"\n+  :\n+  "sentinel-split-new-value"'
+    ];
+    for (const patch of cases) {
+      const parsed = projectNativeTurnSnapshot({
+        data: [
+          {
+            file: 'src/split-key.ts',
+            patch,
+            additions: 2,
+            deletions: 1,
+            status: 'modified'
+          }
+        ]
+      });
+      expect(parsed.ok).toBe(true);
+      if (!parsed.ok) continue;
+      expect(parsed.value.files[0]!.patchStatus).toBe('omitted');
+      expect(parsed.value.files[0]!.patch).toBeUndefined();
+      expect(JSON.stringify(parsed.value).includes('sentinel-split-context-value')).toBe(false);
+      expect(JSON.stringify(parsed.value).includes('sentinel-split-new-value')).toBe(false);
+    }
+  });
+
+  it('keeps an ordinary hunk header and safe context line visible', () => {
+    const parsed = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/normal-hunk.ts',
+          patch: '@@ -1,1 +1,1 @@\n "note": "visible-normal-hunk"',
+          additions: 1,
+          deletions: 0,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.value.files[0]!.patchStatus).toBe('available');
+    expect(parsed.value.files[0]!.patch).toContain('visible-normal-hunk');
+  });
+
   it('omits an object start on a sensitive key line', () => {
     const parsed = projectNativeTurnSnapshot({
       data: [
