@@ -1547,10 +1547,19 @@ export function ChatWorkspace({
   } | null>(null);
   const roleSwitchReadRef = useRef<AbortController | null>(null);
   const rolePickerOpenSeqRef = useRef(0);
+  const rolePickerOpenModeRef = useRef<'menu' | 'retry' | null>(null);
+  const rolePickerOpenCleanupRef = useRef<(() => void) | null>(null);
   const menuOpenRef = useRef(menuOpen);
   menuOpenRef.current = menuOpen;
   const settingsOpenRef = useRef(settingsOpen);
   settingsOpenRef.current = settingsOpen;
+  const cancelRolePickerOpen = useCallback((): void => {
+    if (rolePickerOpenModeRef.current === null) return;
+    rolePickerOpenModeRef.current = null;
+    rolePickerOpenSeqRef.current += 1;
+    rolePickerOpenCleanupRef.current?.();
+    rolePickerOpenCleanupRef.current = null;
+  }, []);
   const [priorityNotice, setPriorityNotice] = useState<string | null>(null);
   const [priorityNoticeFor, setPriorityNoticeFor] = useState<{
     readonly inputId: string;
@@ -1864,8 +1873,26 @@ export function ChatWorkspace({
   }, [menuOpen]);
 
   useEffect(() => {
-    if (!menuOpen || settingsOpen) rolePickerOpenSeqRef.current += 1;
-  }, [menuOpen, settingsOpen]);
+    const mode = rolePickerOpenModeRef.current;
+    if (mode === null) return;
+    if (
+      settingsOpen ||
+      (mode === 'menu' && !menuOpen) ||
+      (mode === 'retry' && menuOpen)
+    ) {
+      cancelRolePickerOpen();
+    }
+  }, [menuOpen, settingsOpen, cancelRolePickerOpen]);
+
+  useEffect(
+    () => () => {
+      rolePickerOpenModeRef.current = null;
+      rolePickerOpenSeqRef.current += 1;
+      rolePickerOpenCleanupRef.current?.();
+      rolePickerOpenCleanupRef.current = null;
+    },
+    [chat.chatId]
+  );
 
   const onMenuKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     const items = [
@@ -3998,6 +4025,50 @@ export function ChatWorkspace({
       return;
     }
     const requestId = ++rolePickerOpenSeqRef.current;
+    rolePickerOpenCleanupRef.current?.();
+    rolePickerOpenModeRef.current = fromMenu ? 'menu' : 'retry';
+    const anchor =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const cancel = (): void => {
+      if (rolePickerOpenSeqRef.current === requestId) {
+        cancelRolePickerOpen();
+      }
+    };
+    const onKeyDown = (event: globalThis.KeyboardEvent): void => {
+      if (event.key === 'Escape') cancel();
+    };
+    const onPointerDown = (event: MouseEvent): void => {
+      const target = event.target;
+      if (target instanceof Node) {
+        if (anchor?.contains(target) || menuRef.current?.contains(target)) return;
+      }
+      cancel();
+    };
+    const onFocusIn = (event: FocusEvent): void => {
+      const target = event.target;
+      if (target instanceof Node) {
+        if (anchor?.contains(target) || menuRef.current?.contains(target)) return;
+      }
+      cancel();
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('focusin', onFocusIn, true);
+    const cleanup = (): void => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('focusin', onFocusIn, true);
+    };
+    rolePickerOpenCleanupRef.current = cleanup;
+    const dispose = (): void => {
+      cleanup();
+      if (rolePickerOpenCleanupRef.current === cleanup) {
+        rolePickerOpenCleanupRef.current = null;
+      }
+      if (rolePickerOpenSeqRef.current === requestId) {
+        rolePickerOpenModeRef.current = null;
+      }
+    };
     try {
       const nextChat = await chatApi.getChat(chat.chatId);
       if (!mountedRef.current || activeChatIdRef.current !== chat.chatId) return;
@@ -4032,13 +4103,17 @@ export function ChatWorkspace({
         runtimeId: eligibility.currentRuntimeId ?? ''
       };
       roleSwitchTargetSnapshotRef.current = null;
+      dispose();
       setRoleSwitchInitialTargetId(initialTargetId);
       setRoleSwitchError(null);
       setRoleSwitchNotice(null);
       setRolePickerOpen(true);
       setMenuOpen(false);
     } catch (error) {
+      if (requestId !== rolePickerOpenSeqRef.current) return;
       setRoleSwitchNotice(`无法读取聊天，未打开选择：${errorMessage(error)}`);
+    } finally {
+      dispose();
     }
   };
 
@@ -4304,6 +4379,7 @@ export function ChatWorkspace({
       if (mountedRef.current) {
         if (isDefiniteRoleSwitchRefusal(error)) {
           if (clearRoleSwitchIntent(chat.chatId, intent.operationId)) {
+            setRoleSwitchNotice(null);
             setRoleSwitchError(roleSwitchErrorMessage(error));
           } else {
             setRoleSwitchError(
