@@ -189,9 +189,15 @@ function redactCrossLineJsonSecrets(value: string): {
       if (!isCompleteSimpleScalar(content)) {
         return { text: value, ambiguous: true };
       }
+      const consumedOld = oldPending && oldSide;
+      const consumedNew = newPending && newSide;
       output.push(`${prefix}[REDACTED]`);
-      if (oldSide) oldPending = false;
-      if (newSide) newPending = false;
+      if (consumedOld) oldPending = false;
+      if (consumedNew) newPending = false;
+      if (oldSide && newSide && JSON_SECRET_KEY_CANDIDATE.test(content)) {
+        if (!consumedOld) oldCandidate = true;
+        if (!consumedNew) newCandidate = true;
+      }
       continue;
     }
     const key = JSON_SECRET_KEY.exec(content);

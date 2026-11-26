@@ -949,6 +949,90 @@ describe('W12 turn snapshot projection limits', () => {
     expect(JSON.stringify(oldOnly.value).includes('sentinel-old-only-folded')).toBe(false);
   });
 
+  it('omits a shared-line old value when the new side folds a sensitive key', () => {
+    const parsed = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/shared-old-value-new-key.json',
+          patch:
+            '@@ -1,4 +1,4 @@\n {\n-  "password":\n   "token"\n+  : "sentinel-shared-key-new"\n }',
+          additions: 1,
+          deletions: 1,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.value.files[0]!.patchStatus).toBe('omitted');
+    expect(parsed.value.files[0]!.patch).toBeUndefined();
+    expect(JSON.stringify(parsed.value).includes('sentinel-shared-key-new')).toBe(false);
+  });
+
+  it('omits a shared-line new value when the old side folds a sensitive key', () => {
+    const parsed = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/shared-new-value-old-key.json',
+          patch:
+            '@@ -1,4 +1,4 @@\n {\n+  "password":\n   "token"\n-  : "sentinel-shared-key-old"\n }',
+          additions: 1,
+          deletions: 1,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.value.files[0]!.patchStatus).toBe('omitted');
+    expect(parsed.value.files[0]!.patch).toBeUndefined();
+    expect(JSON.stringify(parsed.value).includes('sentinel-shared-key-old')).toBe(false);
+  });
+
+  it('keeps a shared-line scalar redacted when the other side has no colon', () => {
+    const parsed = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/shared-line-safe.json',
+          patch:
+            '@@ -1,4 +1,4 @@\n {\n-  "password":\n   "token"\n+  "note": "visible-shared-safe"\n }',
+          additions: 1,
+          deletions: 1,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const file = parsed.value.files[0]!;
+    expect(file.patchStatus).toBe('available');
+    expect(file.patch).toContain('[REDACTED]');
+    expect(file.patch).toContain('visible-shared-safe');
+    expect(file.patch).not.toContain('"token"');
+  });
+
+  it('redacts a shared-line scalar observed by both sides and keeps the safe line', () => {
+    const parsed = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/shared-both-scalar.json',
+          patch:
+            '@@ -1,2 +1,2 @@\n   "password": "sentinel-shared-both-scalar",\n   "note": "visible-shared-both"',
+          additions: 1,
+          deletions: 1,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const file = parsed.value.files[0]!;
+    expect(file.patchStatus).toBe('available');
+    expect(file.patch).toContain('[REDACTED]');
+    expect(file.patch).toContain('visible-shared-both');
+    expect(JSON.stringify(parsed.value).includes('sentinel-shared-both-scalar')).toBe(false);
+  });
+
   it('omits an object start on a sensitive key line', () => {
     const parsed = projectNativeTurnSnapshot({
       data: [
