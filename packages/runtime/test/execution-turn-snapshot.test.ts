@@ -220,6 +220,7 @@ describe('W12 native turn snapshot', () => {
     expect(run.diffCalls[0]!.searchParams.get('from')).toBe(run.inputId);
     expect([...run.diffCalls[0]!.searchParams.keys()]).toEqual(['from']);
     expect(run.spawner.count).toBe(1);
+    expect(run.server.prompts).toHaveLength(1);
     await run.runtime.close();
   });
 
