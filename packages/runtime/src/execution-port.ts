@@ -17,6 +17,12 @@ export interface NativeExecutionPort {
   readonly nativeSessionId: string;
   readonly runtimeId: string;
   readonly scopeId: string;
+  /** True only for the original preparation's live process, not a fallback. */
+  readonly originalProcessAvailable?: boolean;
+  /** Existing local process metadata read; never spawns. */
+  info?(): Promise<{ readonly version: string; readonly pid: number }>;
+  /** Read-only native turn snapshot; only adapters with a proven port implement it. */
+  turnSnapshot?(input: { readonly fromMessageId: string }): Promise<unknown>;
   readSession(): Promise<NativeSessionInfo>;
   listMessages(order?: 'asc' | 'desc'): Promise<readonly NativeSessionMessage[]>;
   listMessagesPage(options?: {

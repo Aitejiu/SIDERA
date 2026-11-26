@@ -66,6 +66,7 @@ The response carries `runtimeId`, executable path/version, `checkedAt`, `nativeS
 | `interrupt(executionId, operationId)` | Persist a stop intent and ask the owned native Session to interrupt. |
 | `replyApproval(executionId, reply)` | Reply to one pending native permission request idempotently. |
 | `reconcile(executionId)` | Re-read the owned native Session/messages to resolve an unknown outcome. Never re-prompts. |
+| `executionTurnSnapshot(executionId)?` | Optional read-only native turn snapshot. Old injected gateways may omit it; callers must return a safe unsupported result. |
 | `recoverExecution(executionId, { operationId, intent: 'cancel' })` | Explicit, authorized recovery of one confirmed unresolved input; at most one same-ID Native wake, then a real interrupt/terminal. |
 | `moveSession(reference, directory)` | Legacy move for an owned, idle native Session; returns identity plus readback-confirmed target. |
 | `moveSessionForAttempt(reference, directory, attemptId)` | Attributed move; Runtime returns confirmed/refused/unresolved according to the actual pre/post-POST phase. Legacy two-argument callers keep working. |
@@ -161,6 +162,12 @@ Changing the policy does not alter a running execution's request snapshot. Alway
 
 ### Requested and reported model
 
+### Native turn snapshot
+
+`executionTurnSnapshot` is optional on the gateway so existing injected gateways remain compatible. It authorizes the explicit `execution.turn-snapshot` action and uses only persisted execution/runtime/scope/preparation/nativeSession/nativeInput facts. `running`/`waiting` returns `pending`; `preparing`/`unknown`, missing native input/preparation/session, changed directory, pending move/claim, no original managed process, failed identity/idle checks, and closed runtime return fixed safe `unavailable` reasons. A non-2.2.7 or missing internal adapter returns `unsupported`. It never reconciles, prompts, spawns, or uses another preparation candidate.
+
+A ready read verifies the actual `/api/info` version/PID and the owned Session id/owner/scope/location plus the exact original user message and `idle >= input.createdAt`, then sends exactly one `GET /api/session/{id}/diff?from=<nativeInputId>` with no `to` or location. The body is capped at 512 KiB before JSON parsing; the result is strictly projected to safe relative `FileDiff.Info` fields, redacted before truncation, capped at 64 files/32 KiB per patch/256 KiB total, and returned as `{executionId, source:'native-turn-snapshot', status:'ready', observedAt, files, more, truncated}`. Empty/sensitive/binary/untracked or invalid patches are omitted or unknown, never filled with zero or treated as no change. A late close, ownership/claim/move/directory/process-generation change discards the result. No Native ID, cwd, headers, env, credential or raw error is returned.
+
 `ExecutionSnapshot.requestedModel` is the effective explicit model, including `thinking.variant ?? model.variant`. `reportedModel` is filled only after a real assistant/message observation. The runtime verifies every observed assistant/helper message against the owned preparation alias and the requested model id; a reported variant must also match when present. Claude/Pi may report a model without echoing an effort; that missing effort is not invented, while an explicitly different variant still fails. Any model mismatch fails with `route_mismatch`; a missing observation leaves `reportedModel` absent. It is never copied from the request as a pretend observation.
 
 ## Model metadata inspection
@@ -224,6 +231,7 @@ The product maps the gateway to thin same-origin routes. The server validates re
 | interrupt | `POST /api/executions/:executionId/interrupt` |
 | approval reply | `POST /api/executions/:executionId/approvals/:requestId/reply` |
 | reconcile | `POST /api/executions/:executionId/reconcile` |
+| turn snapshot (Chat-scoped) | `GET /api/chats/:chatId/executions/:executionId/turn-snapshot` |
 | move | `POST /api/runtimes/:runtimeId/sessions/:sessionId/move` |
 
 For an existing Claude Chat, a follow-up uses the same opaque session id and the role's current model/effort; a stopped turn must complete through the native interrupt result, not a local boolean. Start accepts `operationId`, `workspaceDirectory`, `input.text`, resolved `settings` (including optional `authSource: 'native_current'`), and optional `nativeSessionRef`. For native-current OpenCode preparation, the Runtime authorizes the exact resources/model, skips the model SecretReader, uses the native canonical provider in `model` and `agents[agentId].model`, and still reads only the separately scoped MCP secrets. Legacy `credentialIds` preparation retains the provider alias + SecretReader path. For Codex native-current preparation, the Runtime authorizes the exact model/workspace, validates the selected installation's visible model and per-model effort, rejects unsupported skills/MCP/move/permissions, and owns one app-server thread per Chat. Each turn starts a fresh owned app-server, resumes that opaque thread, applies the role instructions/model/effort, streams assistant/reasoning deltas, and maps `turn/interrupt` to the existing execution interrupt. A missing thread is reported; it is never silently replaced with a new thread. Interrupt and approval carry a caller-stable `operationId`. Reconciliation and move are POST bodies as well; a JSON content type is required by the product's local write guard even when the body is `{}`.

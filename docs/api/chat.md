@@ -19,6 +19,8 @@ UUIDs are stable. Inputs use a caller-stable `inputId`; the same id and payload 
 - `updateSettings({expectedRevision, model?, thinking?})` stores chat overrides. Omitted fields keep their value; `null` follows the role again.
 - `ChatInputView.responsibleRole` (`{roleId, roleRevision, runtimeId}`) is projected only after a message claim has a resolved execution assignment and before the first Runtime dispatch. It records the attribution selected for that dispatch, not proof of execution; old rows stay without it and are never inferred from the current role. A pure `busy` start (zero Native acceptance) clears the candidate before requeue; an unknown or possibly accepted operation keeps its attribution.
 - `records(chatId, afterSequence?, limit?)` reads persisted records with a stable per-chat cursor. Runtime events are projected from public Runtime event pages and deduplicated by `(executionId, sequence)`.
+- `turnSnapshot(chatId, executionId)` is a read-only ownership gate and thin Runtime call. It validates both UUIDs, requires the Chat, and reads at most two `chat_inputs` rows by `execution_id`; zero or a different Chat is 404 `execution_not_found`, more than one is 409 `execution_ownership_ambiguous`, with zero Runtime calls. Historical inputs remain valid after terminal clears `current_execution_id`. It calls optional Runtime `executionTurnSnapshot`; a missing method returns a fixed `unsupported` result. It does not change records, SSE, queue, revision, archive or role state, and does not expose a generic execution read.
+
 - `reconcile` asks Runtime for the current execution snapshot and advances Chat state while the module is open. If Chat closes during either segment, the public wait ends with the existing structured `chat_closed` result; late Runtime work still performs no Chat DB access.
 - A Runtime `interrupt` that returns `stopped` is a real execution terminal, but the Chat stop control stays non-terminal until the projected event tail reaches the observed `lastEventSequence`. Replay during that window returns the still-accepted receipt and does not interrupt again; the observer then finishes the input and converges the control. If a previous bounded-unknown check had stopped scheduling that same original target, the real `stopped` fact grants it one new bounded observation chance without requiring resume/reconcile.
 
@@ -59,6 +61,7 @@ All write routes use the existing loopback peer/Host/Origin/JSON guard and map e
 | POST | `/api/chats/:chatId/resume` | allow queue dispatch again; cancels pending priority |
 | GET/PUT | `/api/chats/:chatId/settings` | read/update overrides |
 | GET | `/api/chats/:chatId/records` | cursor history |
+| GET | `/api/chats/:chatId/executions/:executionId/turn-snapshot` | Chat-scoped read-only native turn snapshot; no-store, loopback boundary, no query override, implicit HEAD disabled; 400/404/409 before Runtime |
 | POST | `/api/chats/:chatId/reconcile` | reconcile current execution |
 | GET | `/api/chats/:chatId/events` | SSE records, supports `after`/`Last-Event-ID` |
 

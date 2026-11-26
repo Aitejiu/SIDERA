@@ -6,6 +6,7 @@ import {
   type ExecutionRecoveryReceipt,
   type ExecutionRecoveryRequest,
   type ExecutionStartReceipt,
+  type ExecutionTurnSnapshot,
   type NativeSessionMoveResult,
   type NativeSessionRef,
   type RegisterInstallationRequest,
@@ -75,6 +76,8 @@ export interface RuntimeExecutionGateway {
   getOperation(operationId: Uuid): Promise<ExecutionStartReceipt>;
   observe(executionId: Uuid): Promise<ExecutionSnapshot>;
   events(executionId: Uuid, afterSequence: number, limit?: number): Promise<ExecutionEventPage>;
+  /** Read-only native turn snapshot; old injected gateways may omit it. */
+  executionTurnSnapshot?(executionId: Uuid): Promise<ExecutionTurnSnapshot>;
   interrupt(executionId: Uuid, operationId: Uuid): Promise<StopReceipt>;
   replyApproval(executionId: Uuid, reply: ApprovalReply): Promise<void>;
   reconcile(executionId: Uuid): Promise<ExecutionSnapshot>;

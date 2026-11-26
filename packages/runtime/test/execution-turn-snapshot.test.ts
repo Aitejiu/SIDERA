@@ -1,0 +1,470 @@
+import { randomUUID } from 'node:crypto';
+import { realpathSync, rmSync } from 'node:fs';
+
+import Database from 'better-sqlite3';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import {
+  LocalOwnerRuntimeAuthorizer,
+  RuntimeModuleError,
+  createRuntimeModule,
+  runtimeMigrations,
+  type RuntimeAuthorizer,
+  type RuntimeDatabase,
+  type RuntimeExecutionRequest
+} from '../src/index.js';
+import {
+  projectNativeTurnSnapshot
+} from '../src/turn-snapshot.js';
+import {
+  CREDENTIAL_ID,
+  FakeSpawner,
+  SCOPE_ID,
+  temporaryDirectory
+} from './native-fixtures.js';
+import {
+  createExecutionNativeServer,
+  type ExecutionFakeHooks
+} from './execution-fixtures.js';
+
+const TEMP: string[] = [];
+const MODEL = { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash', variant: 'max' };
+
+afterEach(() => {
+  for (const root of TEMP.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+function settings(): RuntimeExecutionRequest['settings'] {
+  return {
+    roleRevision: 1,
+    scopeId: SCOPE_ID,
+    model: MODEL,
+    instructions: [],
+    skills: [],
+    mcp: [],
+    credentialIds: [CREDENTIAL_ID]
+  };
+}
+
+interface Harness {
+  readonly root: string;
+  readonly db: Database.Database;
+  readonly spawner: FakeSpawner;
+  readonly server: ReturnType<typeof createExecutionNativeServer>;
+  readonly diffCalls: URL[];
+  readonly sessionReads: string[];
+  readonly runtime: ReturnType<typeof createRuntimeModule>;
+  readonly executionId: string;
+  readonly sessionId: string;
+  readonly inputId: string;
+  setDiff(value: unknown | Response): void;
+  setDiffGate(gate: (() => Promise<void>) | undefined): void;
+  setInfoVersion(version: string): void;
+}
+
+async function waitFor<T>(read: () => Promise<T | undefined | false>, timeoutMs = 4000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = await read();
+    if (value !== undefined && value !== false) return value;
+    if (Date.now() >= deadline) throw new Error('condition not met');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+async function makeHarness(
+  hooks: ExecutionFakeHooks = {},
+  authorizer?: RuntimeAuthorizer,
+  lifecycle: 'complete' | 'running' = 'complete'
+): Promise<Harness> {
+  const root = temporaryDirectory();
+  TEMP.push(root);
+  const db = new Database(':memory:');
+  for (const migration of runtimeMigrations) {
+    for (const statement of migration.statements) db.exec(statement);
+  }
+  const spawner = new FakeSpawner();
+  const server = createExecutionNativeServer(root, spawner, hooks);
+  let diffValue: unknown | Response = [];
+  let diffGate: (() => Promise<void>) | undefined;
+  let infoVersion = '2.2.7';
+  const diffCalls: URL[] = [];
+  const sessionReads: string[] = [];
+  const fetchImpl = async (input: string | URL, init: RequestInit = {}): Promise<Response> => {
+    const url = new URL(String(input));
+    const method = (init.method ?? 'GET').toUpperCase();
+    if (method === 'GET' && /^\/api\/session\/[^/]+$/.test(url.pathname)) {
+      sessionReads.push(url.pathname);
+    }
+    if (method === 'GET' && url.pathname.endsWith('/diff')) {
+      diffCalls.push(url);
+      await diffGate?.();
+      return diffValue instanceof Response ? diffValue : Response.json({ data: diffValue });
+    }
+    if (method === 'GET' && url.pathname === '/api/info' && infoVersion !== '2.2.7') {
+      const response = await server.fetchImpl(input, init);
+      const body = (await response.json()) as Record<string, unknown>;
+      return Response.json({ ...body, version: infoVersion });
+    }
+    return server.fetchImpl(input, init);
+  };
+  let next = 0;
+  const runtime = createRuntimeModule({
+    database: db as unknown as RuntimeDatabase,
+    dataRoot: root,
+    probeVersion: async () => 'v2.2.7',
+    secretReader: {
+      async read(_context, credentialId) {
+        return { credentialId, version: 1, value: 'fixture-secret' };
+      }
+    },
+    authorizer: authorizer ?? new LocalOwnerRuntimeAuthorizer(),
+    processSpawner: spawner,
+    findFreePort: async () => spawner.nextPort(),
+    fetchImpl,
+    metadataPollIntervalMs: 1,
+    idFactory: () => `00000000-0000-4000-8000-${String(++next).padStart(12, '0')}`
+  });
+  const installation = await runtime.installations.register({
+    executablePath: '/tmp/opencode-w12-turn-diff'
+  });
+  const receipt = await runtime.executions.start({
+    operationId: randomUUID(),
+    runtimeId: installation.runtimeId,
+    workspaceDirectory: root,
+    input: { text: 'turn diff fixture' },
+    settings: settings()
+  });
+  if (receipt.executionId === undefined) throw new Error('execution was not accepted');
+  if (lifecycle === 'complete') {
+    await waitFor(async () => {
+      const snapshot = await runtime.executions.observe(receipt.executionId!);
+      return snapshot.state === 'succeeded' ? snapshot : undefined;
+    });
+  } else {
+    await waitFor(async () => (server.prompts.length === 1 ? true : undefined));
+  }
+  sessionReads.length = 0;
+  const row = db
+    .prepare('SELECT native_session_id, native_input_id FROM runtime_executions WHERE execution_id = ?')
+    .get(receipt.executionId) as { native_session_id: string; native_input_id: string };
+  return {
+    root,
+    db,
+    spawner,
+    server,
+    diffCalls,
+    sessionReads,
+    runtime,
+    executionId: receipt.executionId,
+    sessionId: row.native_session_id,
+    inputId: row.native_input_id,
+    setDiff(value) {
+      diffValue = value;
+    },
+    setDiffGate(gate) {
+      diffGate = gate;
+    },
+    setInfoVersion(version) {
+      infoVersion = version;
+    }
+  };
+}
+
+const DIFF = [
+  {
+    file: 'src/a.ts',
+    patch: '@@ -1 +1 @@\n-old\n+new\nconst token = "sk-sentinel12345678";',
+    additions: 1,
+    deletions: 1,
+    status: 'modified'
+  },
+  {
+    file: '.env',
+    patch: 'PASSWORD=sentinel-password',
+    additions: 1,
+    deletions: 0,
+    status: 'added'
+  }
+];
+
+describe('W12 native turn snapshot', () => {
+  it('reads exactly one turn from the persisted native input and never spawns', async () => {
+    const run = await makeHarness();
+    run.setDiff(DIFF);
+    const result = await run.runtime.executions.executionTurnSnapshot!(run.executionId);
+    expect(result).toMatchObject({
+      executionId: run.executionId,
+      source: 'native-turn-snapshot',
+      status: 'ready',
+      more: false,
+      truncated: false
+    });
+    if (result.status !== 'ready') throw new Error('expected ready');
+    expect(result.files).toHaveLength(2);
+    expect(result.files[0]).toMatchObject({
+      file: 'src/a.ts',
+      status: 'modified',
+      additions: 1,
+      deletions: 1,
+      patchStatus: 'available'
+    });
+    expect(result.files[0]!.patch).not.toContain('sk-sentinel12345678');
+    expect(result.files[0]!.patch).toContain('[REDACTED]');
+    expect(result.files[1]).toMatchObject({
+      file: '.env',
+      patchStatus: 'omitted'
+    });
+    expect(result.files[1]!.patch).toBeUndefined();
+    expect(run.diffCalls).toHaveLength(1);
+    expect(run.diffCalls[0]!.searchParams.get('from')).toBe(run.inputId);
+    expect([...run.diffCalls[0]!.searchParams.keys()]).toEqual(['from']);
+    expect(run.spawner.count).toBe(1);
+    await run.runtime.close();
+  });
+
+  it('honors authorization before any native read', async () => {
+    let authorizedWorkspace: string | undefined;
+    const denied: RuntimeAuthorizer = {
+      authorize(action, context) {
+        if (action === 'execution.turn-snapshot') {
+          authorizedWorkspace = context.workspaceDirectory;
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            'not authorized',
+            'local_owner_required'
+          );
+        }
+        new LocalOwnerRuntimeAuthorizer().authorize(action, context);
+      }
+    };
+    const run = await makeHarness({}, denied);
+    await expect(
+      run.runtime.executions.executionTurnSnapshot!(run.executionId)
+    ).rejects.toMatchObject({ reasonCode: 'local_owner_required' });
+    expect(authorizedWorkspace).toBe(realpathSync(run.root));
+    expect(run.diffCalls).toHaveLength(0);
+    expect(run.sessionReads).toHaveLength(0);
+    await run.runtime.close();
+  });
+
+  it('returns pending for a running turn without reading a snapshot', async () => {
+    const run = await makeHarness(
+      {
+        onPrompt: (context) => {
+          context.started();
+        }
+      },
+      undefined,
+      'running'
+    );
+    const result = await run.runtime.executions.executionTurnSnapshot!(run.executionId);
+    expect(result).toMatchObject({ status: 'pending', reasonCode: 'turn_in_progress' });
+    expect(run.diffCalls).toHaveLength(0);
+    expect(run.sessionReads).toHaveLength(0);
+    await run.runtime.close();
+  });
+
+  it('fails closed on missing native input and changed directories', async () => {
+    const missing = await makeHarness();
+    missing.db
+      .prepare('UPDATE runtime_executions SET native_input_id = NULL WHERE execution_id = ?')
+      .run(missing.executionId);
+    expect(
+      await missing.runtime.executions.executionTurnSnapshot!(missing.executionId)
+    ).toMatchObject({ status: 'unavailable', reasonCode: 'native_input_missing' });
+    expect(missing.diffCalls).toHaveLength(0);
+    expect(missing.sessionReads).toHaveLength(0);
+    await missing.runtime.close();
+
+    const moved = await makeHarness();
+    moved.db
+      .prepare('UPDATE runtime_sessions SET directory = ? WHERE native_session_id = ?')
+      .run(`${moved.root}-other`, moved.sessionId);
+    expect(
+      await moved.runtime.executions.executionTurnSnapshot!(moved.executionId)
+    ).toMatchObject({ status: 'unavailable', reasonCode: 'directory_changed' });
+    expect(moved.diffCalls).toHaveLength(0);
+    expect(moved.sessionReads).toHaveLength(0);
+    await moved.runtime.close();
+  });
+
+  it('stops at /api/info when the native version drifts', async () => {
+    const run = await makeHarness();
+    run.setInfoVersion('2.2.8');
+    const result = await run.runtime.executions.executionTurnSnapshot!(run.executionId);
+    expect(result).toMatchObject({
+      status: 'unsupported',
+      reasonCode: 'native_version_unsupported'
+    });
+    expect(run.diffCalls).toHaveLength(0);
+    expect(run.sessionReads).toHaveLength(0);
+    await run.runtime.close();
+  });
+
+  it('does not read a diff after the original process is gone', async () => {
+    const run = await makeHarness();
+    run.spawner.children[0]!.exit(1, null);
+    await waitFor(async () => (run.spawner.children[0]!.exited ? true : undefined));
+    const result = await run.runtime.executions.executionTurnSnapshot!(run.executionId);
+    expect(result).toMatchObject({
+      status: 'unavailable',
+      reasonCode: 'process_not_available'
+    });
+    expect(run.diffCalls).toHaveLength(0);
+    expect(run.sessionReads).toHaveLength(0);
+    await run.runtime.close();
+  });
+
+  it('fails closed when native idle is not after the original input', async () => {
+    const run = await makeHarness();
+    const session = run.server.sessions.get(run.sessionId)!;
+    session.time = { created: session.time.created, updated: session.time.updated, idle: 1 };
+    const result = await run.runtime.executions.executionTurnSnapshot!(run.executionId);
+    expect(result).toMatchObject({
+      status: 'unavailable',
+      reasonCode: 'native_idle_unverified'
+    });
+    expect(run.diffCalls).toHaveLength(0);
+    await run.runtime.close();
+  });
+
+  it('discards a result if the recorded directory changes while the diff is in flight', async () => {
+    const run = await makeHarness();
+    run.setDiff(DIFF);
+    let release: (() => void) | undefined;
+    run.setDiffGate(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        })
+    );
+    const pending = run.runtime.executions.executionTurnSnapshot!(run.executionId);
+    await waitFor(async () => (run.diffCalls.length === 1 ? true : undefined));
+    run.db
+      .prepare('UPDATE runtime_sessions SET directory = ? WHERE native_session_id = ?')
+      .run(`${run.root}-late`, run.sessionId);
+    release?.();
+    expect(await pending).toMatchObject({
+      status: 'unavailable',
+      reasonCode: 'native_identity_unverified'
+    });
+    await run.runtime.close();
+  });
+
+  it('observes close while the diff is in flight and does not return files', async () => {
+    const run = await makeHarness();
+    run.setDiff(DIFF);
+    let release: (() => void) | undefined;
+    run.setDiffGate(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        })
+    );
+    const pending = run.runtime.executions.executionTurnSnapshot!(run.executionId);
+    await waitFor(async () => (run.diffCalls.length === 1 ? true : undefined));
+    const closing = run.runtime.close();
+    release?.();
+    expect(await pending).toMatchObject({
+      status: 'unavailable',
+      reasonCode: 'runtime_closed'
+    });
+    await closing;
+  });
+
+  it('rejects an oversized native body before parsing it', async () => {
+    const run = await makeHarness();
+    run.setDiff(new Response('x'.repeat(600 * 1024), { status: 200 }));
+    const result = await run.runtime.executions.executionTurnSnapshot!(run.executionId);
+    expect(result).toMatchObject({
+      status: 'unavailable',
+      reasonCode: 'native_response_too_large'
+    });
+    expect(run.diffCalls).toHaveLength(1);
+    await run.runtime.close();
+  });
+});
+
+describe('W12 turn snapshot projection limits', () => {
+  it('caps files at 64 and marks more', () => {
+    const data = Array.from({ length: 70 }, (_, index) => ({
+      file: `src/file-${index}.ts`,
+      patch: '',
+      additions: 0,
+      deletions: 0,
+      status: 'modified'
+    }));
+    const parsed = projectNativeTurnSnapshot({ data });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.value.files).toHaveLength(64);
+    expect(parsed.value.more).toBe(true);
+  });
+
+  it('bounds patches, preserves UTF-8 and redacts secrets before limiting', () => {
+    const parsed = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/long.ts',
+          patch: 'x'.repeat(40 * 1024),
+          additions: 2,
+          deletions: 1,
+          status: 'modified'
+        },
+        {
+          file: 'src/multi.ts',
+          patch: '你'.repeat(20000),
+          additions: 1,
+          deletions: 0,
+          status: 'added'
+        },
+        {
+          file: 'src/token.ts',
+          patch: 'const token = "sk-sentinel12345678";',
+          additions: 1,
+          deletions: 0,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.value.truncated).toBe(true);
+    expect(parsed.value.files[0]!.patchStatus).toBe('truncated');
+    expect(Buffer.byteLength(parsed.value.files[0]!.patch ?? '', 'utf8')).toBeLessThanOrEqual(32 * 1024);
+    expect(parsed.value.files[1]!.patch).not.toContain('\uFFFD');
+    expect(parsed.value.files[2]!.patch).toContain('[REDACTED]');
+    expect(parsed.value.files[2]!.patch).not.toContain('sk-sentinel12345678');
+  });
+
+  it('stops including patches after the total patch budget', () => {
+    const data = Array.from({ length: 10 }, (_, index) => ({
+      file: `src/budget-${index}.ts`,
+      patch: 'x'.repeat(32 * 1024),
+      additions: 1,
+      deletions: 0,
+      status: 'modified'
+    }));
+    const parsed = projectNativeTurnSnapshot({ data });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.value.truncated).toBe(true);
+    expect(parsed.value.files.filter((file) => file.patchStatus === 'available').length).toBe(8);
+    expect(parsed.value.files.at(-1)!.patchStatus).toBe('omitted');
+  });
+
+  it('rejects traversal/absolute paths and invalid counts instead of filling zero', () => {
+    const parsed = projectNativeTurnSnapshot({
+      data: [
+        { file: '../secret.ts', patch: 'x', additions: 0, deletions: 0, status: 'modified' },
+        { file: '/abs.ts', patch: 'x', additions: 0, deletions: 0, status: 'modified' },
+        { file: 'src/bad.ts', patch: 'x', additions: -1, deletions: 0, status: 'modified' }
+      ]
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.value.files).toHaveLength(0);
+    expect(parsed.value.truncated).toBe(true);
+  });
+});

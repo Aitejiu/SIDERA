@@ -1,3 +1,4 @@
+import { MAX_TURN_SNAPSHOT_BODY_BYTES } from '../../turn-snapshot.js';
 import {
   SseDecoder,
   OpenCodeProtocolError,
@@ -411,6 +412,68 @@ export class OpenCodeHttpClient {
         `/api/session/${encodeURIComponent(sessionId)}/message/${encodeURIComponent(messageId)}`
       )
     );
+  }
+
+  /**
+   * Read one native turn snapshot. The body is capped before JSON parsing and
+   * is never returned through a generic text path.
+   */
+  async sessionDiff(sessionId: string, fromMessageId: string): Promise<unknown> {
+    const url = this.#url(`/api/session/${encodeURIComponent(sessionId)}/diff`, {
+      from: fromMessageId
+    });
+    this.#requestPolicy?.assertRequest('GET', url);
+    const response = await this.#fetch(url, {
+      headers: {
+        accept: 'application/json',
+        authorization: this.#authorization
+      },
+      redirect: 'error',
+      signal: AbortSignal.timeout(this.#timeoutMs)
+    });
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined);
+      throw new OpenCodeApiError(response.status, undefined, 'request failed');
+    }
+    if (response.body === null) {
+      throw new OpenCodeProtocolError('diff', 'response has no body');
+    }
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > MAX_TURN_SNAPSHOT_BODY_BYTES) {
+          await reader.cancel().catch(() => undefined);
+          throw new OpenCodeProtocolError(
+            'diff_body_too_large',
+            'diff response exceeds the bounded body limit'
+          );
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    if (total === 0) {
+      throw new OpenCodeProtocolError('diff', 'empty response body');
+    }
+    let text: string;
+    try {
+      text = new TextDecoder('utf-8', { fatal: true }).decode(
+        Buffer.concat(chunks, total)
+      );
+    } catch {
+      throw new OpenCodeProtocolError('diff', 'response is not valid UTF-8');
+    }
+    try {
+      return JSON.parse(text) as unknown;
+    } catch {
+      throw new OpenCodeProtocolError('diff', 'response is not valid JSON');
+    }
   }
 
   async listInbox(sessionId: string): Promise<readonly NativeInboxItem[]> {

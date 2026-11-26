@@ -37,6 +37,7 @@ import type {
   ChatSettingsUpdate,
   ChatStopReceipt,
   ChatStopRequest,
+  ChatTurnSnapshot,
   ChatSummary
 } from './contracts.js';
 import { ChatModuleError } from './contracts.js';
@@ -2298,6 +2299,55 @@ export class ChatServiceImpl implements ChatService {
       if (listeners!.size === 0) this.#listeners.delete(chatId);
       if (onClose) this.#closeListeners.delete(onClose);
     };
+  }
+
+  async turnSnapshot(chatId: string, executionId: string): Promise<ChatTurnSnapshot> {
+    this.#assertOpen();
+    assertUuid(chatId, 'chatId');
+    assertUuid(executionId, 'executionId');
+    this.#chat(chatId);
+    const owners = this.#store.executionOwnership(executionId);
+    if (owners.length > 1) {
+      throw new ChatModuleError(
+        'operation_conflict',
+        'The execution has multiple Chat ownership rows.',
+        'execution_ownership_ambiguous'
+      );
+    }
+    if (owners.length === 0 || owners[0]!.chatId !== chatId) {
+      throw new ChatModuleError(
+        'chat_not_found',
+        'The execution was not found for this chat.',
+        'execution_not_found'
+      );
+    }
+    const read = this.#runtime.executionTurnSnapshot;
+    if (typeof read !== 'function') {
+      return {
+        executionId,
+        source: 'native-turn-snapshot',
+        status: 'unsupported',
+        reasonCode: 'native_adapter_unsupported'
+      };
+    }
+    try {
+      const result = await read.call(this.#runtime, executionId);
+      return result.executionId === executionId
+        ? result
+        : {
+            executionId,
+            source: 'native-turn-snapshot',
+            status: 'unavailable',
+            reasonCode: 'native_response_invalid'
+          };
+    } catch {
+      return {
+        executionId,
+        source: 'native-turn-snapshot',
+        status: 'unavailable',
+        reasonCode: 'native_unavailable'
+      };
+    }
   }
 
   async reconcile(chatId: string): Promise<ChatSummary> {

@@ -68,7 +68,7 @@ function truncatedText(value: string, maxBytes: number): string {
   return `${value.slice(0, end)}…[truncated]`;
 }
 
-export function redactText(value: string, maxBytes = MAX_BYTES): string {
+export function redactSecrets(value: string): string {
   let redacted = value;
   for (const pattern of TEXT_SECRET_PATTERNS) {
     redacted = redacted.replace(pattern, (match, key?: string) => {
@@ -77,7 +77,11 @@ export function redactText(value: string, maxBytes = MAX_BYTES): string {
       return REDACTED;
     });
   }
-  return truncatedText(redacted, maxBytes);
+  return redacted;
+}
+
+export function redactText(value: string, maxBytes = MAX_BYTES): string {
+  return truncatedText(redactSecrets(value), maxBytes);
 }
 
 interface State {

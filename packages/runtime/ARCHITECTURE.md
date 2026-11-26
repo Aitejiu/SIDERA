@@ -128,3 +128,9 @@ Pi 是第四种可按安装选择的 executable adapter（与 OpenCode/Codex/Cla
 - `readScopeInventory` 等待指定的 agent/Skill/MCP 标识，而非任意非空全局列表；超时返回 missing/unconfirmed，不把启动未就绪分类成隔离失败或成功。
 - F1 仅做元数据检查；真实 Skill/MCP、活动中断、审批和跨 Git 根迁移留 W04/W08/W11。
 
+
+### W12 native turn snapshot
+
+`RuntimeExecutionGateway.executionTurnSnapshot?` is the only new read-only capability. It is optional so existing injected gateways remain valid. It authorizes `execution.turn-snapshot` and uses only persisted execution/runtime/scope/preparation/nativeSession/nativeInput facts; Chat is not imported. It returns `pending` for running/waiting, `unavailable` for non-terminal/unknown, missing identity/preparation/session, changed directory, pending move/claim, no original managed process, failed identity/idle checks, or closed runtime; `unsupported` for a non-2.2.7 or missing internal adapter. It never reconciles, prompts, spawns, or falls back to another preparation.
+
+The internal optional port `info`/`turnSnapshot` is implemented only by the existing owned OpenCode context. A successful read checks the actual `/api/info` version/PID, owned Session identity/location, exact original user message/id, and `idle >= input.createdAt`; it then sends one `GET /api/session/{id}/diff?from=<nativeInputId>` with no `to`/location and never `/api/vcs/diff`. The response is bounded to 512 KiB before JSON parse, strictly projected to `FileDiff.Info`, capped at 64 files/32 KiB per patch/256 KiB total, redacted before truncation, and returned only as the public `ExecutionTurnSnapshot`; file count/patch truncation is explicit (`more`/`truncated`/`patchStatus`). Empty patch, sensitive paths, binary/untracked or invalid data are omitted/unknown, never fabricated. A late close, directory/move/claim change, process generation change, or info identity change discards the result.

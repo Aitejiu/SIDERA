@@ -34,6 +34,7 @@ import {
   putAttachmentBlob
 } from './attachmentStorage.js';
 import { ChatComposer } from './ChatComposer.js';
+import { TurnSnapshotPanel } from './TurnSnapshotPanel.js';
 import { ChatMarkdown, ChatCopyButton } from './ChatMarkdown.js';
 import type {
   ExecutionTrace,
@@ -882,10 +883,12 @@ function TraceModelView({ snapshot }: { readonly snapshot: ExecutionSnapshot | u
 
 export function ExecutionTracePanel({
   trace,
-  snapshot
+  snapshot,
+  chatId
 }: {
   readonly trace: ExecutionTrace;
   readonly snapshot: ExecutionSnapshot | undefined;
+  readonly chatId?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [limit, setLimit] = useState(TRACE_BATCH);
@@ -961,6 +964,9 @@ export function ExecutionTracePanel({
           ) : null}
           <TraceUsageView usage={view.usage} />
           <TraceModelView snapshot={snapshot} />
+          {chatId === undefined ? null : (
+            <TurnSnapshotPanel chatId={chatId} executionId={trace.executionId} />
+          )}
         </section>
       ) : null}
     </div>
@@ -1639,6 +1645,7 @@ function ChatMessages({
                     <ExecutionTracePanel
                       trace={assistant.trace}
                       snapshot={executionModels[assistant.executionId]}
+                      chatId={chat.chatId}
                     />
                   </div>
                 </article>

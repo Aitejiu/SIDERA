@@ -1,6 +1,7 @@
 import type { CatalogService } from '@workbench/catalog';
 import type {
   ExecutionState,
+  ExecutionTurnSnapshot,
   ModelSelection,
   NativeSessionRef,
   RuntimeExecutionGateway,
@@ -58,6 +59,8 @@ export interface ChatRoleSwitchReceipt {
   /** The chat revision after the switch committed. */
   readonly revision: number;
 }
+
+export type ChatTurnSnapshot = ExecutionTurnSnapshot;
 
 export interface ChatSummary {
   readonly chatId: Uuid;
@@ -385,6 +388,7 @@ export interface ChatService {
 
   records(chatId: Uuid, afterSequence?: number, limit?: number): Promise<ChatRecordsPage>;
   reconcile(chatId: Uuid): Promise<ChatSummary>;
+  turnSnapshot(chatId: Uuid, executionId: Uuid): Promise<ChatTurnSnapshot>;
 
   /** Called by the HTTP layer; listener receives persisted records after the call. */
   subscribeRecords(
@@ -457,6 +461,7 @@ export type ChatRuntimePort = Pick<
   | 'reconcile'
   | 'moveSessionForAttempt'
   | 'verifySessionMove'
+  | 'executionTurnSnapshot'
 >;
 
 export interface ChatModuleOptions {

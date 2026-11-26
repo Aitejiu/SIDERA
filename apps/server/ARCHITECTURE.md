@@ -40,6 +40,8 @@ Host 通过 `WORKBENCH_SHOW_PROJECT_ROOTS_IN_COMPOSER=1` 显式允许 composer �
 - `POST /api/runtimes/:runtimeId/model-inspection` 是 W07 A1 的显式 metadata 检查薄映射；body 只含 workspaceDirectory、scopeId、可选 provider/model/variant/credentialId，调用 Runtime `models.inspect`，不创建 Session/prompt，响应无 secret/原生原始字段。
 - `GET /api/preparations/:preparationId/resources` 是 W08 A2 的只读薄映射；调用 Runtime `nativeSessions.getPreparationResources`，只读已存在 preparation 的非秘密 snapshot 与仍 managed 的 owned Native metadata，不 reader/vault/spawn/reconnect。
 - 所有写请求要求真实的 loopback socket peer、精确 loopback Host；若带 Origin 必须是本机 loopback，且使用 `application/json`；跨站/非 JSON 写入在解析前拒绝。`X-Forwarded-For` 不参与判断；读取请求不受写入限制。
+- `GET /api/chats/:chatId/executions/:executionId/turn-snapshot` is a sensitive read-only Chat-scoped route. It reuses the loopback peer/Host/Origin boundary, sends `cache-control: no-store`/`pragma: no-cache`, rejects query overrides and invalid UUIDs with 400, rejects non-ownership with 404 and duplicate ownership with 409 before any Runtime call, and disables implicit HEAD. It only maps `ChatService.turnSnapshot`; there is no generic execution diff route and no cwd/Native ID/to/version override.
+
 - `WORKBENCH_HOST` 只接受 `localhost`、严格 127/8 IPv4 或 `::1`，拒绝 wildcard、DNS 和非 loopback 地址。Vite 开发代理仍按同一端口/主机约定工作。
 - 请求体未知字段、非法 UUID/revision/reference 交由 catalog 校验，返回可操作的 400/404/409/503；archive 只接受 `expectedRevision`，其他字段 400 且不改变状态；不返回堆栈或秘密。
 

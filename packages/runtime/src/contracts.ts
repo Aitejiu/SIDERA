@@ -198,6 +198,58 @@ export interface ExecutionSnapshot {
   readonly reasonCode?: string;
 }
 
+export type ExecutionTurnSnapshotStatus = 'ready' | 'pending' | 'unavailable' | 'unsupported';
+
+export type ExecutionTurnSnapshotReason =
+  | 'turn_in_progress'
+  | 'execution_state_unverified'
+  | 'native_input_missing'
+  | 'preparation_missing'
+  | 'session_missing'
+  | 'session_busy'
+  | 'directory_changed'
+  | 'process_not_available'
+  | 'native_adapter_unsupported'
+  | 'native_version_unsupported'
+  | 'native_unavailable'
+  | 'native_identity_unverified'
+  | 'native_idle_unverified'
+  | 'native_response_invalid'
+  | 'native_response_too_large'
+  | 'request_not_authorized'
+  | 'runtime_closed';
+
+export type ExecutionTurnSnapshotFileStatus = 'added' | 'deleted' | 'modified';
+
+export interface ExecutionTurnSnapshotFile {
+  /** Safe relative path only; never an absolute or traversal path. */
+  readonly file: string;
+  readonly status: ExecutionTurnSnapshotFileStatus;
+  readonly additions: number;
+  readonly deletions: number;
+  readonly patchStatus: 'available' | 'truncated' | 'omitted';
+  readonly patch?: string;
+  /** Native FileDiff.Info.more; true means the source marked more content. */
+  readonly more: boolean;
+}
+
+export type ExecutionTurnSnapshot =
+  | {
+      readonly executionId: Uuid;
+      readonly source: 'native-turn-snapshot';
+      readonly status: 'ready';
+      readonly observedAt: IsoDateTime;
+      readonly files: readonly ExecutionTurnSnapshotFile[];
+      readonly more: boolean;
+      readonly truncated: boolean;
+    }
+  | {
+      readonly executionId: Uuid;
+      readonly source: 'native-turn-snapshot';
+      readonly status: 'pending' | 'unavailable' | 'unsupported';
+      readonly reasonCode: ExecutionTurnSnapshotReason;
+    };
+
 export type ExecutionEventKind =
   | 'status'
   | 'reply.delta'
@@ -517,6 +569,7 @@ export type RuntimeAuthorizedAction =
   | 'execution.reconcile'
   | 'execution.move'
   | 'execution.recover'
+  | 'execution.turn-snapshot'
   | 'session.permissions.get'
   | 'session.permissions.update'
   | 'model.inspect'

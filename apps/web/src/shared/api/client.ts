@@ -11,6 +11,7 @@ import type {
   ChatRecordsPage,
   ChatRoleSwitchReceipt,
   ChatSummary,
+  ChatTurnSnapshot,
   CredentialSummary,
   CredentialUsage,
   ExecutionSnapshot,
@@ -345,6 +346,15 @@ export const chatApi = {
     ),
   getExecution: (executionId: string) =>
     request<ExecutionSnapshot>(`/api/executions/${executionId}`),
+  getChatTurnSnapshot: (
+    chatId: string,
+    executionId: string,
+    signal?: AbortSignal
+  ) =>
+    request<ChatTurnSnapshot>(
+      `/api/chats/${chatId}/executions/${executionId}/turn-snapshot`,
+      { signal }
+    ),
   getRecords: (chatId: string, afterSequence = 0, limit = 200, signal?: AbortSignal) =>
     request<ChatRecordsPage>(
       `/api/chats/${chatId}/records?after=${afterSequence}&limit=${limit}`,

@@ -102,6 +102,9 @@ class UnavailableChatService implements ChatService {
   async reconcile(): Promise<ChatSummary> {
     throw this.#unavailable();
   }
+  async turnSnapshot(): Promise<import('./contracts.js').ChatTurnSnapshot> {
+    throw this.#unavailable();
+  }
   async close(): Promise<void> {
     return;
   }

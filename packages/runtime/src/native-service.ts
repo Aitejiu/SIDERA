@@ -2102,6 +2102,39 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
           }
           return native;
         }),
+      info: () =>
+        this.#track(async () => {
+          if (!process) {
+            throw new RuntimeModuleError(
+              'runtime_unavailable',
+              'The original native process for this Session is no longer available.',
+              'process_not_available',
+              { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+            );
+          }
+          const info = await client.info();
+          if (info.pid !== process.pid) {
+            throw new RuntimeModuleError(
+              'runtime_unavailable',
+              'The native process identity changed while reading the Session.',
+              'native_process_changed',
+              { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+            );
+          }
+          return info;
+        }),
+      turnSnapshot: (input) =>
+        this.#track(async () => {
+          if (!process) {
+            throw new RuntimeModuleError(
+              'runtime_unavailable',
+              'The original native process for this Session is no longer available.',
+              'process_not_available',
+              { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+            );
+          }
+          return client.sessionDiff(nativeSessionId, input.fromMessageId);
+        }),
       listMessages: (order: 'asc' | 'desc' = 'asc') =>
         this.#track(() => client.listMessages(nativeSessionId, order)),
       listMessagesPage: (options = {}) =>

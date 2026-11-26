@@ -1944,6 +1944,21 @@ export class ChatStore {
     })();
   }
 
+  executionOwnership(
+    executionId: string
+  ): readonly { readonly chatId: string; readonly inputId: string }[] {
+    return this.#db
+      .prepare(
+        `SELECT chat_id, input_id FROM chat_inputs
+         WHERE execution_id = ? ORDER BY queue_order ASC LIMIT 2`
+      )
+      .all(executionId)
+      .map((row) => {
+        const value = record(row);
+        return { chatId: string(value.chat_id), inputId: string(value.input_id) };
+      });
+  }
+
   matchesCurrentInputExecution(
     chatId: string,
     inputId: string,

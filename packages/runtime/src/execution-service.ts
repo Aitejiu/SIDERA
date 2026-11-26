@@ -11,6 +11,7 @@ import {
   type ExecutionRecoveryRequest,
   type ExecutionStartReceipt,
   type ExecutionState,
+  type ExecutionTurnSnapshot,
   type ModelSelection,
   type NativeSessionMoveResult,
   type NativeSessionRef,
@@ -29,12 +30,14 @@ import {
 import { RuntimeModuleError } from './errors.js';
 import { ascendingId } from './adapters/opencode/identifier.js';
 import { OpenCodeApiError } from './adapters/opencode/client.js';
+import { OpenCodeProtocolError } from './adapters/opencode/protocol.js';
 import type {
   NativeModelRef,
   NativeSessionInfo,
   NativeSessionMessage
 } from './adapters/opencode/protocol.js';
 import { projectStringList, projectText, projectValue } from './event-projection.js';
+import { projectNativeTurnSnapshot } from './turn-snapshot.js';
 import {
   accessibleWorkspace,
   hash as stableHash,
@@ -151,6 +154,19 @@ function effectiveModel(settings: RuntimeExecutionRequest['settings']): ModelSel
 
 function isTerminal(state: string): boolean {
   return TERMINAL_STATES.has(state);
+}
+
+function turnSnapshotStatus(
+  executionId: string,
+  status: 'pending' | 'unavailable' | 'unsupported',
+  reasonCode: import('./contracts.js').ExecutionTurnSnapshotReason
+): ExecutionTurnSnapshot {
+  return {
+    executionId,
+    source: 'native-turn-snapshot',
+    status,
+    reasonCode
+  };
 }
 
 function executionState(value: string): ExecutionState {
@@ -638,6 +654,184 @@ export class RuntimeExecutionService {
     const execution = this.#execution(executionId);
     this.#authorizeExecution('execution.get', execution);
     return this.#snapshot(execution);
+  }
+
+  async executionTurnSnapshot(executionId: Uuid): Promise<ExecutionTurnSnapshot> {
+    assertUuid(executionId, 'executionId');
+    if (this.#closing) {
+      return turnSnapshotStatus(executionId, 'unavailable', 'runtime_closed');
+    }
+    const execution = this.#execution(executionId);
+    const authorizedPreparation =
+      execution.preparationId === undefined
+        ? undefined
+        : this.#store.getPreparation(execution.preparationId);
+    this.#authorizer.authorize('execution.turn-snapshot', {
+      actor: 'local-owner',
+      scopeId: execution.scopeId,
+      runtimeId: execution.runtimeId,
+      ...(authorizedPreparation === undefined
+        ? {}
+        : { workspaceDirectory: authorizedPreparation.workspaceDirectory }),
+      ...(execution.preparationId === undefined
+        ? {}
+        : { preparationId: execution.preparationId }),
+      ...(execution.nativeSessionId === undefined
+        ? {}
+        : {
+            nativeSessionId: execution.nativeSessionId,
+            nativeSessionRef: {
+              runtimeId: execution.runtimeId,
+              sessionId: execution.nativeSessionId
+            }
+          }),
+      operationId: execution.operationId,
+      executionId: execution.executionId
+    });
+
+    if (execution.state === 'running' || execution.state === 'waiting') {
+      return turnSnapshotStatus(executionId, 'pending', 'turn_in_progress');
+    }
+    if (!TERMINAL_STATES.has(execution.state)) {
+      return turnSnapshotStatus(
+        executionId,
+        'unavailable',
+        execution.state === 'unknown'
+          ? 'execution_state_unverified'
+          : 'native_input_missing'
+      );
+    }
+    if (execution.nativeSessionId === undefined || execution.nativeInputId === undefined) {
+      return turnSnapshotStatus(executionId, 'unavailable', 'native_input_missing');
+    }
+    if (execution.preparationId === undefined) {
+      return turnSnapshotStatus(executionId, 'unavailable', 'preparation_missing');
+    }
+    const preparation = this.#store.getPreparation(execution.preparationId);
+    if (
+      preparation === undefined ||
+      preparation.runtimeId !== execution.runtimeId ||
+      preparation.scopeId !== execution.scopeId
+    ) {
+      return turnSnapshotStatus(executionId, 'unavailable', 'preparation_missing');
+    }
+    const session = this.#store.getSession(execution.nativeSessionId);
+    if (
+      session === undefined ||
+      session.runtimeId !== execution.runtimeId ||
+      session.scopeId !== execution.scopeId
+    ) {
+      return turnSnapshotStatus(executionId, 'unavailable', 'session_missing');
+    }
+    if (preparation.workspaceDirectory !== session.directory) {
+      return turnSnapshotStatus(executionId, 'unavailable', 'directory_changed');
+    }
+    if (this.#store.getPendingMove(execution.nativeSessionId)?.state === 'pending') {
+      return turnSnapshotStatus(executionId, 'unavailable', 'session_busy');
+    }
+    if (this.#store.getSessionClaim(execution.nativeSessionId) !== undefined) {
+      return turnSnapshotStatus(executionId, 'unavailable', 'session_busy');
+    }
+
+    let port: NativeExecutionPort;
+    try {
+      port = await this.#ports.openExecutionPort(
+        execution.nativeSessionId,
+        execution.preparationId
+      );
+    } catch {
+      return turnSnapshotStatus(executionId, 'unavailable', 'process_not_available');
+    }
+    if (port.originalProcessAvailable !== true) {
+      return turnSnapshotStatus(executionId, 'unavailable', 'process_not_available');
+    }
+    if (port.info === undefined || port.turnSnapshot === undefined) {
+      return turnSnapshotStatus(executionId, 'unsupported', 'native_adapter_unsupported');
+    }
+
+    let version: { readonly version: string; readonly pid: number };
+    try {
+      version = await port.info();
+    } catch {
+      return turnSnapshotStatus(executionId, 'unavailable', 'process_not_available');
+    }
+    if (version.version !== '2.2.7') {
+      return turnSnapshotStatus(executionId, 'unsupported', 'native_version_unsupported');
+    }
+
+    let native: NativeSessionInfo;
+    let inputMessage: NativeSessionMessage;
+    try {
+      native = await port.readSession();
+      inputMessage = await port.getMessage(execution.nativeInputId);
+    } catch {
+      return turnSnapshotStatus(executionId, 'unavailable', 'native_identity_unverified');
+    }
+    if (
+      native.id !== session.nativeSessionId ||
+      native.location.directory !== preparation.workspaceDirectory ||
+      inputMessage.id !== execution.nativeInputId ||
+      inputMessage.type !== 'user'
+    ) {
+      return turnSnapshotStatus(executionId, 'unavailable', 'native_identity_unverified');
+    }
+    const inputTime = messageCreated(inputMessage);
+    const idle = native.time.idle;
+    const busy = native.time.busy;
+    if (busy !== undefined && idle !== undefined && busy > idle) {
+      return turnSnapshotStatus(executionId, 'unavailable', 'session_busy');
+    }
+    if (inputTime === undefined || idle === undefined || idle < inputTime) {
+      return turnSnapshotStatus(executionId, 'unavailable', 'native_idle_unverified');
+    }
+
+    let raw: unknown;
+    try {
+      raw = await port.turnSnapshot({ fromMessageId: execution.nativeInputId });
+    } catch (error) {
+      if (
+        error instanceof OpenCodeProtocolError &&
+        error.field === 'diff_body_too_large'
+      ) {
+        return turnSnapshotStatus(executionId, 'unavailable', 'native_response_too_large');
+      }
+      return turnSnapshotStatus(executionId, 'unavailable', 'native_unavailable');
+    }
+    const projected = projectNativeTurnSnapshot(raw);
+    if (!projected.ok) {
+      return turnSnapshotStatus(executionId, 'unavailable', projected.reasonCode);
+    }
+
+    if (this.#closing) {
+      return turnSnapshotStatus(executionId, 'unavailable', 'runtime_closed');
+    }
+    let afterInfo: { readonly version: string; readonly pid: number };
+    try {
+      afterInfo = await port.info();
+    } catch {
+      return turnSnapshotStatus(executionId, 'unavailable', 'native_identity_unverified');
+    }
+    if (
+      afterInfo.version !== version.version ||
+      afterInfo.pid !== version.pid ||
+      this.#store.getSession(execution.nativeSessionId)?.directory !==
+        preparation.workspaceDirectory ||
+      this.#store.getPendingMove(execution.nativeSessionId)?.state === 'pending' ||
+      this.#store.getSessionClaim(execution.nativeSessionId) !== undefined ||
+      !TERMINAL_STATES.has(this.#store.getExecution(executionId)?.state ?? '')
+    ) {
+      return turnSnapshotStatus(executionId, 'unavailable', 'native_identity_unverified');
+    }
+
+    return {
+      executionId,
+      source: 'native-turn-snapshot',
+      status: 'ready',
+      observedAt: this.#now(),
+      files: projected.value.files,
+      more: projected.value.more,
+      truncated: projected.value.truncated
+    };
   }
 
   async events(
@@ -3916,7 +4110,8 @@ export class RuntimeExecutionService {
       | 'execution.interrupt'
       | 'execution.approval'
       | 'execution.reconcile'
-      | 'execution.recover',
+      | 'execution.recover'
+      | 'execution.turn-snapshot',
     execution: RuntimeExecutionRow,
     operationId?: string
   ): void {

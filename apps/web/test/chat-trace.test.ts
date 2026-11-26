@@ -5,6 +5,7 @@ import { createElement } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ExecutionTracePanel } from '../src/features/chat/ChatWorkspace.js';
+import { chatApi } from '../src/shared/api/client.js';
 import { applyExecutionSnapshot, buildExecutionTrace, previewOf } from '../src/features/chat/trace.js';
 import type { ChatRecord, ExecutionSnapshot } from '../src/features/chat/types.js';
 
@@ -573,6 +574,25 @@ describe('W12 execution trace projection', () => {
     expect(trace.items.map((item) => (item.kind === 'event' ? item.event.order : item.tool.firstSequence))).toEqual([
       1, 3, 4, 5, 6
     ]);
+  });
+
+  it('opens the existing execution trace without requesting a turn snapshot', () => {
+    const load = vi.spyOn(chatApi, 'getChatTurnSnapshot');
+    const trace = buildExecutionTrace(
+      [record(1, 'tool.start', { toolCallId: 'tc-no-auto', name: 'read' })],
+      executionId
+    );
+    render(
+      createElement(ExecutionTracePanel, {
+        trace,
+        snapshot: snapshot(),
+        chatId: 'chat-1'
+      })
+    );
+    fireEvent.click(screen.getByRole('button', { name: /执行记录/ }));
+    expect(load).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: '本轮快照差异' })).toBeVisible();
+    load.mockRestore();
   });
 
   it('shows long traces in bounded batches without losing real rows', () => {

@@ -26,6 +26,14 @@ function string(value: unknown, field: string): string {
   }
   return value;
 }
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+function uuid(value: unknown, field: string): string {
+  const text = string(value, field);
+  if (!UUID.test(text)) {
+    throw new ChatModuleError('invalid_request', `'${field}' must be a UUID.`);
+  }
+  return text;
+}
 function headerString(value: string | string[] | undefined): string {
   return Array.isArray(value) ? value[0] ?? '' : value ?? '';
 }
@@ -476,6 +484,36 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
       )
     };
   });
+
+  app.get(
+    '/api/chats/:chatId/executions/:executionId/turn-snapshot',
+    { exposeHeadRoute: false },
+    async (request, reply) => {
+      const boundary = localRequestBoundaryError({
+        hostname: request.hostname,
+        origin: request.headers.origin,
+        remoteAddress: request.raw.socket.remoteAddress
+      });
+      if (boundary !== null) {
+        return reply.code(403).send({ error: boundary.code, message: boundary.message });
+      }
+      reply.header('cache-control', 'no-store');
+      reply.header('pragma', 'no-cache');
+      if (Object.keys(request.query as Record<string, unknown>).length > 0) {
+        throw new ChatModuleError(
+          'invalid_request',
+          'Turn snapshot does not accept query overrides.'
+        );
+      }
+      const params = request.params as { chatId?: string; executionId?: string };
+      return {
+        data: await service.turnSnapshot(
+          uuid(params.chatId, 'chatId'),
+          uuid(params.executionId, 'executionId')
+        )
+      };
+    }
+  );
 
   app.get('/api/chats/:chatId/records', async (request) => {
     const query = request.query as Record<string, unknown>;

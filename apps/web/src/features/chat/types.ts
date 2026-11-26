@@ -53,6 +53,53 @@ export interface ChatSummary {
   readonly updatedAt: string;
 }
 
+export type ChatTurnSnapshotFileStatus = 'added' | 'deleted' | 'modified';
+export type ChatTurnSnapshotReason =
+  | 'turn_in_progress'
+  | 'execution_state_unverified'
+  | 'native_input_missing'
+  | 'preparation_missing'
+  | 'session_missing'
+  | 'session_busy'
+  | 'directory_changed'
+  | 'process_not_available'
+  | 'native_adapter_unsupported'
+  | 'native_version_unsupported'
+  | 'native_unavailable'
+  | 'native_identity_unverified'
+  | 'native_idle_unverified'
+  | 'native_response_invalid'
+  | 'native_response_too_large'
+  | 'request_not_authorized'
+  | 'runtime_closed';
+
+export interface ChatTurnSnapshotFile {
+  readonly file: string;
+  readonly status: ChatTurnSnapshotFileStatus;
+  readonly additions: number;
+  readonly deletions: number;
+  readonly patchStatus: 'available' | 'truncated' | 'omitted';
+  readonly patch?: string;
+  readonly more: boolean;
+}
+
+export type ChatTurnSnapshot =
+  | {
+      readonly executionId: string;
+      readonly source: 'native-turn-snapshot';
+      readonly status: 'ready';
+      readonly observedAt: string;
+      readonly files: readonly ChatTurnSnapshotFile[];
+      readonly more: boolean;
+      readonly truncated: boolean;
+    }
+  | {
+      readonly executionId: string;
+      readonly source: 'native-turn-snapshot';
+      readonly status: 'pending' | 'unavailable' | 'unsupported';
+      readonly reasonCode: ChatTurnSnapshotReason;
+    };
+
 export type ChatInputStatus =
   | 'pending'
   | 'preparing'
