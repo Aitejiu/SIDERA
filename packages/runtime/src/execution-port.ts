@@ -21,6 +21,8 @@ export interface NativeExecutionPort {
   readonly originalProcessAvailable?: boolean;
   /** Existing local process metadata read; never spawns. */
   info?(): Promise<{ readonly version: string; readonly pid: number }>;
+  /** Synchronous check that the captured process is still the managed original. */
+  originalProcessCurrent?(): boolean;
   /** Read-only native turn snapshot; only adapters with a proven port implement it. */
   turnSnapshot?(input: { readonly fromMessageId: string }): Promise<unknown>;
   readSession(): Promise<NativeSessionInfo>;

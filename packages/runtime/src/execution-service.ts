@@ -662,7 +662,30 @@ export class RuntimeExecutionService {
       return turnSnapshotStatus(executionId, 'unavailable', 'runtime_closed');
     }
     const execution = this.#execution(executionId);
-    const authorizedPreparation =
+    const installation = this.#store.getInstallation(execution.runtimeId);
+    if (installation?.kind !== 'opencode') {
+      this.#authorizer.authorize('execution.turn-snapshot', {
+        actor: 'local-owner',
+        scopeId: execution.scopeId,
+        runtimeId: execution.runtimeId,
+        ...(execution.preparationId === undefined
+          ? {}
+          : { preparationId: execution.preparationId }),
+        ...(execution.nativeSessionId === undefined
+          ? {}
+          : {
+              nativeSessionId: execution.nativeSessionId,
+              nativeSessionRef: {
+                runtimeId: execution.runtimeId,
+                sessionId: execution.nativeSessionId
+              }
+            }),
+        operationId: execution.operationId,
+        executionId: execution.executionId
+      });
+      return turnSnapshotStatus(executionId, 'unsupported', 'native_adapter_unsupported');
+    }
+    const preparation =
       execution.preparationId === undefined
         ? undefined
         : this.#store.getPreparation(execution.preparationId);
@@ -670,9 +693,9 @@ export class RuntimeExecutionService {
       actor: 'local-owner',
       scopeId: execution.scopeId,
       runtimeId: execution.runtimeId,
-      ...(authorizedPreparation === undefined
+      ...(preparation === undefined
         ? {}
-        : { workspaceDirectory: authorizedPreparation.workspaceDirectory }),
+        : { workspaceDirectory: preparation.workspaceDirectory }),
       ...(execution.preparationId === undefined
         ? {}
         : { preparationId: execution.preparationId }),
@@ -707,7 +730,6 @@ export class RuntimeExecutionService {
     if (execution.preparationId === undefined) {
       return turnSnapshotStatus(executionId, 'unavailable', 'preparation_missing');
     }
-    const preparation = this.#store.getPreparation(execution.preparationId);
     if (
       preparation === undefined ||
       preparation.runtimeId !== execution.runtimeId ||
@@ -733,11 +755,7 @@ export class RuntimeExecutionService {
       return turnSnapshotStatus(executionId, 'unavailable', 'session_busy');
     }
 
-    const installation = this.#store.getInstallation(execution.runtimeId);
-    if (
-      installation?.kind !== 'opencode' ||
-      this.#ports.openExistingExecutionPort === undefined
-    ) {
+    if (this.#ports.openExistingExecutionPort === undefined) {
       return turnSnapshotStatus(executionId, 'unsupported', 'native_adapter_unsupported');
     }
     let port: NativeExecutionPort | undefined;
@@ -755,7 +773,11 @@ export class RuntimeExecutionService {
     if (port.originalProcessAvailable !== true) {
       return turnSnapshotStatus(executionId, 'unavailable', 'process_not_available');
     }
-    if (port.info === undefined || port.turnSnapshot === undefined) {
+    if (
+      port.info === undefined ||
+      port.turnSnapshot === undefined ||
+      port.originalProcessCurrent === undefined
+    ) {
       return turnSnapshotStatus(executionId, 'unsupported', 'native_adapter_unsupported');
     }
 
@@ -814,6 +836,9 @@ export class RuntimeExecutionService {
     ) {
       return turnSnapshotStatus(executionId, 'unavailable', 'native_identity_unverified');
     }
+    if (port.originalProcessCurrent() !== true) {
+      return turnSnapshotStatus(executionId, 'unavailable', 'process_not_available');
+    }
     if (
       !this.#turnSnapshotOwnershipCurrent(
         execution,
@@ -868,6 +893,9 @@ export class RuntimeExecutionService {
     }
     if (this.#closing) {
       return turnSnapshotStatus(executionId, 'unavailable', 'runtime_closed');
+    }
+    if (port.originalProcessCurrent() !== true) {
+      return turnSnapshotStatus(executionId, 'unavailable', 'process_not_available');
     }
     if (
       !this.#turnSnapshotOwnershipCurrent(
@@ -4123,6 +4151,10 @@ export class RuntimeExecutionService {
       current.nativeInputId === nativeInputId &&
       current.preparationId === preparationId &&
       TERMINAL_STATES.has(current.state) &&
+      session?.runtimeId === execution.runtimeId &&
+      session?.scopeId === execution.scopeId &&
+      session?.preparationId === preparationId &&
+      session?.snapshotHash === preparation?.snapshotHash &&
       session?.directory === workspaceDirectory &&
       preparation?.workspaceDirectory === workspaceDirectory &&
       this.#store.getPendingMove(nativeSessionId)?.state !== 'pending' &&

@@ -61,6 +61,7 @@ interface Harness {
   setDiff(value: unknown | Response): void;
   setDiffGate(gate: (() => Promise<void>) | undefined): void;
   setMessageGate(gate: (() => Promise<void>) | undefined): void;
+  setInfoGate(gate: (() => Promise<void>) | undefined): void;
   setInfoVersion(version: string): void;
 }
 
@@ -90,6 +91,8 @@ async function makeHarness(
   let diffValue: unknown | Response = [];
   let diffGate: (() => Promise<void>) | undefined;
   let messageGate: (() => Promise<void>) | undefined;
+  let infoGate: (() => Promise<void>) | undefined;
+  let infoGateUsed = false;
   let infoVersion = '2.2.7';
   const diffCalls: URL[] = [];
   const sessionReads: string[] = [];
@@ -106,6 +109,15 @@ async function makeHarness(
       diffCalls.push(url);
       await diffGate?.();
       return diffValue instanceof Response ? diffValue : Response.json({ data: diffValue });
+    }
+    if (
+      method === 'GET' &&
+      url.pathname === '/api/info' &&
+      diffCalls.length === 1 &&
+      !infoGateUsed
+    ) {
+      infoGateUsed = true;
+      await infoGate?.();
     }
     if (method === 'GET' && url.pathname === '/api/info' && infoVersion !== '2.2.7') {
       const response = await server.fetchImpl(input, init);
@@ -174,6 +186,9 @@ async function makeHarness(
     },
     setMessageGate(gate) {
       messageGate = gate;
+    },
+    setInfoGate(gate) {
+      infoGate = gate;
     },
     setInfoVersion(version) {
       infoVersion = version;
@@ -302,6 +317,12 @@ describe('W12 native turn snapshot', () => {
 
   it('returns unsupported for a non-OpenCode adapter before preparing a port', async () => {
     const run = await makeHarness();
+    const preparation = run.db
+      .prepare('SELECT preparation_id FROM runtime_executions WHERE execution_id = ?')
+      .get(run.executionId) as { preparation_id: string };
+    run.db
+      .prepare('DELETE FROM runtime_preparations WHERE preparation_id = ?')
+      .run(preparation.preparation_id);
     run.db
       .prepare('UPDATE runtime_installations SET kind = ? WHERE runtime_id = ?')
       .run('codex', run.runtimeId);
@@ -399,6 +420,50 @@ describe('W12 native turn snapshot', () => {
       idle: (session.time.idle ?? 0) + 1,
       updated: (session.time.updated ?? 0) + 1
     };
+    release?.();
+    expect(await pending).toMatchObject({
+      status: 'unavailable',
+      reasonCode: 'native_identity_unverified'
+    });
+    await run.runtime.close();
+  });
+
+  it('rejects a same-directory rebind that lands while the final info is in flight', async () => {
+    const run = await makeHarness();
+    run.setDiff(DIFF);
+    let release: (() => void) | undefined;
+    run.setInfoGate(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        })
+    );
+    const pending = run.runtime.executions.executionTurnSnapshot!(run.executionId);
+    await waitFor(async () => (release !== undefined ? true : undefined));
+    run.db
+      .prepare('UPDATE runtime_sessions SET preparation_id = ? WHERE native_session_id = ?')
+      .run('00000000-0000-4000-8000-000000000099', run.sessionId);
+    release?.();
+    expect(await pending).toMatchObject({
+      status: 'unavailable',
+      reasonCode: 'session_busy'
+    });
+    await run.runtime.close();
+  });
+
+  it('discards a result when the process generation changes during the final info', async () => {
+    const run = await makeHarness();
+    run.setDiff(DIFF);
+    let release: (() => void) | undefined;
+    run.setInfoGate(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        })
+    );
+    const pending = run.runtime.executions.executionTurnSnapshot!(run.executionId);
+    await waitFor(async () => (release !== undefined ? true : undefined));
+    run.spawner.children[0]!.exit(1, null);
     release?.();
     expect(await pending).toMatchObject({
       status: 'unavailable',
@@ -573,6 +638,26 @@ describe('W12 turn snapshot projection limits', () => {
     expect(patch).not.toContain('sentinel-json-token');
     expect(JSON.stringify(parsed.value)).not.toContain('sentinel-json-password');
     expect(JSON.stringify(parsed.value)).not.toContain('sentinel-json-token');
+  });
+
+  it('redacts a quoted JSON secret whose value begins on the next diff line', () => {
+    const parsed = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/cross-line.ts',
+          patch: '@@ -1,2 +1,3 @@\n-  "password": "old",\n+  "password":\n+  "sentinel-cross-line-password",\n+  "note": "visible"',
+          additions: 3,
+          deletions: 1,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const patch = parsed.value.files[0]!.patch ?? '';
+    expect(patch).not.toContain('sentinel-cross-line-password');
+    expect(patch).toContain('visible');
+    expect(JSON.stringify(parsed.value)).not.toContain('sentinel-cross-line-password');
   });
 
   it('rejects traversal/absolute paths and invalid counts instead of filling zero', () => {

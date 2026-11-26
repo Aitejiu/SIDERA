@@ -99,8 +99,31 @@ function safeRelativePath(value: unknown): string | null {
 
 const JSON_SECRET = /("(?:[^"\\]|\\.)*(?:authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?token)[^"]*"|'(?:[^'\\]|\\.)*(?:authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?token)[^']*')\s*:\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}]+)/gi;
 
+const JSON_SECRET_KEY_AT_END = /(?:^|\s)(?:"(?:[^"\\]|\\.)*(?:authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?token)[^"]*"|'(?:[^'\\]|\\.)*(?:authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?token)[^']*')\s*:\s*$/i;
+
+function redactCrossLineJsonSecrets(value: string): string {
+  let redactNext = false;
+  return value
+    .split('\n')
+    .map((line) => {
+      const prefix = /^[+\- ]/.test(line) ? line[0]! : '';
+      const content = prefix === '' ? line : line.slice(1);
+      if (redactNext) {
+        redactNext = false;
+        return `${prefix}[REDACTED]`;
+      }
+      if (JSON_SECRET_KEY_AT_END.test(content)) redactNext = true;
+      return line;
+    })
+    .join('\n');
+}
+
 function redactSnapshotSecrets(value: string): string {
-  const jsonRedacted = value.replace(JSON_SECRET, (match, key: string) => `${key}: [REDACTED]`);
+  const crossLineRedacted = redactCrossLineJsonSecrets(value);
+  const jsonRedacted = crossLineRedacted.replace(
+    JSON_SECRET,
+    (match, key: string) => `${key}: [REDACTED]`
+  );
   return redactSecrets(jsonRedacted);
 }
 

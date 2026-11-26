@@ -2131,6 +2131,9 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
           }
           return native;
         }),
+      originalProcessCurrent: () =>
+        process !== undefined &&
+        this.#processManager.getManaged(preparation.processId) === process,
       info: () =>
         this.#track(async () => {
           if (!process) {
@@ -2150,7 +2153,10 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
             );
           }
           const info = await client.info();
-          if (info.pid !== process.pid) {
+          if (
+            this.#processManager.getManaged(preparation.processId) !== process ||
+            info.pid !== process.pid
+          ) {
             throw new RuntimeModuleError(
               'runtime_unavailable',
               'The native process identity changed while reading the Session.',
