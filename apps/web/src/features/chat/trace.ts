@@ -142,18 +142,18 @@ function boundText(
   const budget = Math.max(0, maxBytes - byteLength(TRUNCATED_TEXT_SUFFIX));
   let total = 0;
   let end = 0;
-  let overBudget = false;
   for (const character of value) {
-    total += utf8Length(character.codePointAt(0)!);
-    if (overBudget) continue;
+    const length = utf8Length(character.codePointAt(0)!);
+    if (total + length > maxBytes) {
+      return {
+        text: `${value.slice(0, end)}${TRUNCATED_TEXT_SUFFIX}`,
+        truncated: true
+      };
+    }
+    total += length;
     if (total <= budget) end += character.length;
-    else overBudget = true;
   }
-  if (total <= maxBytes) return { text: value, truncated: false };
-  return {
-    text: `${value.slice(0, end)}${TRUNCATED_TEXT_SUFFIX}`,
-    truncated: true
-  };
+  return { text: value, truncated: false };
 }
 
 function preview(
@@ -370,6 +370,22 @@ function makeTool(
   };
 }
 
+function toolRowKey(
+  executionId: string,
+  identity: TraceToolIdentity,
+  assistantMessageId: string | null,
+  toolCallId: string | null,
+  sequence: number | null
+): string {
+  return `tool:${JSON.stringify([
+    executionId,
+    identity,
+    assistantMessageId,
+    toolCallId,
+    sequence
+  ])}`;
+}
+
 function groupTools(
   executionId: string,
   records: readonly ChatRecord[],
@@ -406,7 +422,7 @@ function groupTools(
           id,
           assistants[0] ?? null,
           'exact',
-          `tool:${executionId}:${assistants[0] ?? '*'}:${id}`,
+          toolRowKey(executionId, 'exact', assistants[0] ?? null, id, null),
           executionTerminal
         )
       );
@@ -421,7 +437,7 @@ function groupTools(
           id,
           assistant,
           'exact',
-          `tool:${executionId}:${assistant}:${id}`,
+          toolRowKey(executionId, 'exact', assistant, id, null),
           executionTerminal
         )
       );
@@ -434,7 +450,7 @@ function groupTools(
           id,
           null,
           'ambiguous',
-          `tool:${executionId}:ambiguous:${id}:${fragment.sequence}`,
+          toolRowKey(executionId, 'ambiguous', null, id, fragment.sequence),
           executionTerminal
         )
       );
@@ -448,7 +464,7 @@ function groupTools(
         null,
         null,
         'missing',
-        `tool:${executionId}:missing:${fragment.sequence}`,
+        toolRowKey(executionId, 'missing', null, null, fragment.sequence),
         executionTerminal
       )
     );
@@ -767,19 +783,22 @@ export function applyExecutionSnapshot(
   ) {
     return trace;
   }
-  const tools = trace.tools.map((tool) =>
-    tool.resultMissing && (tool.status === 'in_progress' || tool.status === 'pending')
-      ? { ...tool, status: 'unknown' as const }
-      : tool
-  );
+  const byOriginal = new Map<TraceTool, TraceTool>();
+  const tools = trace.tools.map((tool) => {
+    const next =
+      tool.resultMissing && (tool.status === 'in_progress' || tool.status === 'pending')
+        ? { ...tool, status: 'unknown' as const }
+        : tool;
+    byOriginal.set(tool, next);
+    return next;
+  });
   if (tools.every((tool, index) => tool === trace.tools[index])) return trace;
-  const byKey = new Map(tools.map((tool) => [tool.key, tool]));
   return {
     ...trace,
     tools,
     items: trace.items.map((item) =>
       item.kind === 'tool'
-        ? { kind: 'tool' as const, tool: byKey.get(item.tool.key) ?? item.tool }
+        ? { kind: 'tool' as const, tool: byOriginal.get(item.tool) ?? item.tool }
         : item
     )
   };

@@ -257,6 +257,93 @@ describe('W12 execution trace projection', () => {
     expect(direct.tools[0]!.resultMissing).toBe(true);
   });
 
+  it('keeps delimiter-like tool identities distinct through snapshot backfill', () => {
+    const trace = buildExecutionTrace(
+      [
+        record(1, 'tool.start', {
+          assistantMessageId: 'a',
+          toolCallId: 'b:c',
+          name: 'first',
+          input: 'only-first'
+        }),
+        record(2, 'tool.start', {
+          assistantMessageId: 'a:b',
+          toolCallId: 'c',
+          name: 'second',
+          input: 'second-input'
+        }),
+        record(3, 'tool.result', {
+          assistantMessageId: 'a:b',
+          toolCallId: 'c',
+          ok: true,
+          content: 'only-second'
+        })
+      ],
+      executionId
+    );
+    expect(trace.tools).toHaveLength(2);
+    expect(new Set(trace.tools.map((tool) => tool.key)).size).toBe(2);
+    expect(trace.tools.map((tool) => tool.toolCallId)).toEqual(['b:c', 'c']);
+
+    const view = applyExecutionSnapshot(trace, snapshot({ state: 'succeeded' }));
+    expect(view.tools[0]).toMatchObject({
+      status: 'unknown',
+      resultMissing: true,
+      input: { text: 'only-first' },
+      output: { state: 'missing', text: null }
+    });
+    expect(view.tools[1]).toMatchObject({
+      status: 'completed',
+      resultMissing: false,
+      output: { text: 'only-second' }
+    });
+    expect(view.tools[0]!.input.text).not.toBe('second-input');
+    expect(view.tools[1]!.output.text).not.toBe('only-first');
+
+    const itemKeys = view.items
+      .filter((item): item is Extract<(typeof view.items)[number], { kind: 'tool' }> => item.kind === 'tool')
+      .map((item) => item.tool.key);
+    expect(itemKeys).toEqual(view.tools.map((tool) => tool.key));
+    expect(new Set(itemKeys).size).toBe(2);
+
+    render(
+      createElement(ExecutionTracePanel, {
+        trace: view,
+        snapshot: snapshot({ state: 'succeeded' })
+      })
+    );
+    fireEvent.click(screen.getByRole('button', { name: /执行记录/ }));
+    expect(screen.getAllByText('only-first').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('only-second').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('second-input').length).toBeGreaterThan(0);
+  });
+
+  it('stops scanning a long reply once the byte limit is crossed', () => {
+    let visited = 0;
+    const iterator = vi
+      .spyOn(String.prototype, Symbol.iterator as never)
+      .mockImplementation(function* (this: string) {
+        for (let index = 0; index < this.length; index += 1) {
+          visited += 1;
+          yield this[index]!;
+        }
+      } as never);
+    try {
+      const preview = previewOf('x'.repeat(102400));
+      expect(preview.state).toBe('truncated');
+      expect(new TextEncoder().encode(preview.text ?? '')).toHaveLength(8192);
+      expect(visited).toBeLessThanOrEqual(8193);
+      expect(visited).toBeGreaterThan(0);
+
+      const exact = previewOf('x'.repeat(8192));
+      expect(exact.state).toBe('available');
+      expect(exact.text).toHaveLength(8192);
+      expect(previewOf('short').state).toBe('available');
+    } finally {
+      iterator.mockRestore();
+    }
+  });
+
   it('bounds long aggregated replies and multibyte text in one pass', () => {
     const records = Array.from({ length: 100 }, (_, index) =>
       record(index + 1, 'reply.delta', {
