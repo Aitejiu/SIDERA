@@ -4017,7 +4017,8 @@ export function ChatWorkspace({
 
   const openRolePicker = async (
     initialTargetId?: string,
-    fromMenu = false
+    fromMenu = false,
+    trigger?: HTMLElement
   ): Promise<void> => {
     if (roleSwitchBusyRef.current || roleSwitchIntent !== null) return;
     if (settingsOpen) {
@@ -4027,8 +4028,13 @@ export function ChatWorkspace({
     const requestId = ++rolePickerOpenSeqRef.current;
     rolePickerOpenCleanupRef.current?.();
     rolePickerOpenModeRef.current = fromMenu ? 'menu' : 'retry';
-    const anchor =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const active =
+      document.activeElement instanceof HTMLElement &&
+      document.activeElement !== document.body &&
+      document.activeElement !== document.documentElement
+        ? document.activeElement
+        : null;
+    const anchor = trigger ?? active;
     const cancel = (): void => {
       if (rolePickerOpenSeqRef.current === requestId) {
         cancelRolePickerOpen();
@@ -4509,8 +4515,8 @@ export function ChatWorkspace({
                         ? '先关闭本轮设置'
                         : undefined
                 }
-                onClick={() => {
-                  void openRolePicker(undefined, true);
+                onClick={(event) => {
+                  void openRolePicker(undefined, true, event.currentTarget);
                 }}
               >
                 <Users size={15} aria-hidden="true" />
@@ -4652,7 +4658,13 @@ export function ChatWorkspace({
               <button
                 type="button"
                 className="quiet-button"
-                onClick={() => void openRolePicker(roleSwitchRetryTargetId)}
+                onClick={(event) =>
+                  void openRolePicker(
+                    roleSwitchRetryTargetId,
+                    false,
+                    event.currentTarget
+                  )
+                }
                 disabled={roleSwitchBusy}
               >
                 重新选择

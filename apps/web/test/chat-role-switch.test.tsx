@@ -929,6 +929,37 @@ describe('first-turn role switch', () => {
     expect(switchSpy).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps editor focus when retry activation leaves document.activeElement at BODY', async () => {
+    const switchSpy = vi
+      .spyOn(chatApi, 'switchChatRole')
+      .mockRejectedValue(new ApiError(409, 'chat_busy', 'busy refusal'));
+    const getChatSpy = vi.spyOn(chatApi, 'getChat').mockResolvedValue(currentChat);
+    render(<Harness />);
+    await openPicker();
+    fireEvent.click(screen.getByRole('radio', { name: /角色 B/ }));
+    fireEvent.click(screen.getByRole('button', { name: '确认更换' }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '重新选择' })).toBeVisible()
+    );
+    const gates: Array<(chat: ChatSummary) => void> = [];
+    getChatSpy.mockImplementation(
+      async () => new Promise<ChatSummary>((resolve) => gates.push(resolve))
+    );
+    (document.activeElement as HTMLElement | null)?.blur();
+    expect(document.activeElement).toBe(document.body);
+    fireEvent.click(screen.getByRole('button', { name: '重新选择' }));
+    expect(document.activeElement).toBe(document.body);
+    await waitFor(() => expect(gates.length).toBe(1));
+    const box = screen.getByRole('textbox', { name: '给 角色 A 发消息' });
+    box.focus();
+    fireEvent.mouseDown(box);
+    gates[0]!(chatA);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByRole('dialog', { name: '更换智能体' })).not.toBeInTheDocument();
+    expect(box).toHaveFocus();
+    expect(switchSpy).toHaveBeenCalledTimes(1);
+  });
+
   it('still opens the picker from retry when the interaction remains active', async () => {
     const switchSpy = vi
       .spyOn(chatApi, 'switchChatRole')
