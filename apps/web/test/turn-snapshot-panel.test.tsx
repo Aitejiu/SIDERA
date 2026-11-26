@@ -50,6 +50,7 @@ describe('W12 turn snapshot panel', () => {
     expect(screen.getByText(/Native turn snapshot/)).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: '收起' }));
     expect(screen.queryByText('src/a.ts')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '本轮快照差异' })).toHaveFocus();
   });
 
   it('shows a pending result without files or raw detail', async () => {
@@ -114,8 +115,24 @@ describe('W12 turn snapshot panel', () => {
     fireEvent.click(screen.getByRole('button', { name: '本轮快照差异' }));
     expect(await screen.findByText('src/omitted.ts')).toBeVisible();
     expect(screen.getByText(/无可用正文预览/)).toBeVisible();
-    expect(screen.getByText(/更多文件/)).toBeVisible();
+    expect(screen.getByText(/有差异条目未显示/)).toBeVisible();
     expect(screen.getByText(/以上不是完整差异/)).toBeVisible();
+  });
+
+  it('does not claim an empty response when all entries were filtered', async () => {
+    const load = vi.fn(async (): Promise<ChatTurnSnapshot> => ({
+      executionId: EXECUTION,
+      source: 'native-turn-snapshot',
+      status: 'ready',
+      observedAt: '2026-11-26T00:00:00.000Z',
+      files: [],
+      more: false,
+      truncated: true
+    }));
+    render(createTurnSnapshotPanel(load));
+    fireEvent.click(screen.getByRole('button', { name: '本轮快照差异' }));
+    expect(await screen.findByText(/没有可安全展示的差异条目/)).toBeVisible();
+    expect(screen.queryByText(/原生没有返回快照差异/)).not.toBeInTheDocument();
   });
 
   it('shows an explicit empty result without claiming no changes', async () => {
@@ -131,6 +148,37 @@ describe('W12 turn snapshot panel', () => {
     render(createTurnSnapshotPanel(load));
     fireEvent.click(screen.getByRole('button', { name: '本轮快照差异' }));
     expect(await screen.findByText(/这不是表示没有修改|这不表示没有修改/)).toBeVisible();
+  });
+
+  it('keeps B content and focus when A resolves after B', async () => {
+    const resolvers = new Map<string, (value: ChatTurnSnapshot) => void>();
+    const load = vi.fn(
+      (chatId: string, executionId: string) =>
+        new Promise<ChatTurnSnapshot>((resolve) => {
+          resolvers.set(executionId, resolve);
+        })
+    );
+    const { rerender } = render(createTurnSnapshotPanel(load));
+    fireEvent.click(screen.getByRole('button', { name: '本轮快照差异' }));
+    rerender(
+      <TurnSnapshotPanel
+        chatId={OTHER_CHAT}
+        executionId={OTHER_EXECUTION}
+        load={load}
+      />
+    );
+    fireEvent.click(screen.getByRole('button', { name: '本轮快照差异' }));
+    const bSnapshot = ready(OTHER_EXECUTION);
+    resolvers.get(OTHER_EXECUTION)?.({
+      ...bSnapshot,
+      files: [{ ...bSnapshot.files[0]!, file: 'src/b.ts' }]
+    });
+    expect(await screen.findByText('src/b.ts')).toBeVisible();
+    const focus = document.activeElement;
+    resolvers.get(EXECUTION)?.(ready(EXECUTION));
+    await waitFor(() => expect(screen.queryByText('src/a.ts')).not.toBeInTheDocument());
+    expect(screen.getByText('src/b.ts')).toBeVisible();
+    expect(document.activeElement).toBe(focus);
   });
 
   it('shows a safe error and omits native details', async () => {

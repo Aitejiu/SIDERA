@@ -54,11 +54,13 @@ interface Harness {
   readonly diffCalls: URL[];
   readonly sessionReads: string[];
   readonly runtime: ReturnType<typeof createRuntimeModule>;
+  readonly runtimeId: string;
   readonly executionId: string;
   readonly sessionId: string;
   readonly inputId: string;
   setDiff(value: unknown | Response): void;
   setDiffGate(gate: (() => Promise<void>) | undefined): void;
+  setMessageGate(gate: (() => Promise<void>) | undefined): void;
   setInfoVersion(version: string): void;
 }
 
@@ -87,6 +89,7 @@ async function makeHarness(
   const server = createExecutionNativeServer(root, spawner, hooks);
   let diffValue: unknown | Response = [];
   let diffGate: (() => Promise<void>) | undefined;
+  let messageGate: (() => Promise<void>) | undefined;
   let infoVersion = '2.2.7';
   const diffCalls: URL[] = [];
   const sessionReads: string[] = [];
@@ -95,6 +98,9 @@ async function makeHarness(
     const method = (init.method ?? 'GET').toUpperCase();
     if (method === 'GET' && /^\/api\/session\/[^/]+$/.test(url.pathname)) {
       sessionReads.push(url.pathname);
+    }
+    if (method === 'GET' && /\/message\/[^/]+$/.test(url.pathname)) {
+      await messageGate?.();
     }
     if (method === 'GET' && url.pathname.endsWith('/diff')) {
       diffCalls.push(url);
@@ -156,6 +162,7 @@ async function makeHarness(
     diffCalls,
     sessionReads,
     runtime,
+    runtimeId: installation.runtimeId,
     executionId: receipt.executionId,
     sessionId: row.native_session_id,
     inputId: row.native_input_id,
@@ -164,6 +171,9 @@ async function makeHarness(
     },
     setDiffGate(gate) {
       diffGate = gate;
+    },
+    setMessageGate(gate) {
+      messageGate = gate;
     },
     setInfoVersion(version) {
       infoVersion = version;
@@ -290,6 +300,21 @@ describe('W12 native turn snapshot', () => {
     await moved.runtime.close();
   });
 
+  it('returns unsupported for a non-OpenCode adapter before preparing a port', async () => {
+    const run = await makeHarness();
+    run.db
+      .prepare('UPDATE runtime_installations SET kind = ? WHERE runtime_id = ?')
+      .run('codex', run.runtimeId);
+    const result = await run.runtime.executions.executionTurnSnapshot!(run.executionId);
+    expect(result).toMatchObject({
+      status: 'unsupported',
+      reasonCode: 'native_adapter_unsupported'
+    });
+    expect(run.diffCalls).toHaveLength(0);
+    expect(run.sessionReads).toHaveLength(0);
+    await run.runtime.close();
+  });
+
   it('stops at /api/info when the native version drifts', async () => {
     const run = await makeHarness();
     run.setInfoVersion('2.2.8');
@@ -327,6 +352,58 @@ describe('W12 native turn snapshot', () => {
       reasonCode: 'native_idle_unverified'
     });
     expect(run.diffCalls).toHaveLength(0);
+    await run.runtime.close();
+  });
+
+  it('does not send a diff when a new claim arrives during message read', async () => {
+    const run = await makeHarness();
+    run.setDiff(DIFF);
+    let release: (() => void) | undefined;
+    run.setMessageGate(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        })
+    );
+    const pending = run.runtime.executions.executionTurnSnapshot!(run.executionId);
+    await waitFor(async () => (release !== undefined ? true : undefined));
+    run.db
+      .prepare(
+        'INSERT INTO runtime_session_claims (native_session_id, claim_id, kind, created_at) VALUES (?, ?, ?, ?)'
+      )
+      .run(run.sessionId, 'other-execution', 'execution', '2026-11-26T00:00:00.000Z');
+    release?.();
+    expect(await pending).toMatchObject({
+      status: 'unavailable',
+      reasonCode: 'session_busy'
+    });
+    expect(run.diffCalls).toHaveLength(0);
+    await run.runtime.close();
+  });
+
+  it('discards a result if a later native turn advances idle during the diff', async () => {
+    const run = await makeHarness();
+    run.setDiff(DIFF);
+    let release: (() => void) | undefined;
+    run.setDiffGate(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        })
+    );
+    const pending = run.runtime.executions.executionTurnSnapshot!(run.executionId);
+    await waitFor(async () => (run.diffCalls.length === 1 ? true : undefined));
+    const session = run.server.sessions.get(run.sessionId)!;
+    session.time = {
+      ...session.time,
+      idle: (session.time.idle ?? 0) + 1,
+      updated: (session.time.updated ?? 0) + 1
+    };
+    release?.();
+    expect(await pending).toMatchObject({
+      status: 'unavailable',
+      reasonCode: 'native_identity_unverified'
+    });
     await run.runtime.close();
   });
 
@@ -439,6 +516,26 @@ describe('W12 turn snapshot projection limits', () => {
     expect(parsed.value.files[2]!.patch).not.toContain('sk-sentinel12345678');
   });
 
+  it('keeps a per-file native more flag out of the top-level file-list flag', () => {
+    const parsed = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/one.ts',
+          patch: 'x',
+          additions: 1,
+          deletions: 0,
+          status: 'modified',
+          more: true
+        }
+      ]
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.value.files[0]!.more).toBe(true);
+    expect(parsed.value.more).toBe(false);
+    expect(parsed.value.truncated).toBe(false);
+  });
+
   it('stops including patches after the total patch budget', () => {
     const data = Array.from({ length: 10 }, (_, index) => ({
       file: `src/budget-${index}.ts`,
@@ -453,6 +550,29 @@ describe('W12 turn snapshot projection limits', () => {
     expect(parsed.value.truncated).toBe(true);
     expect(parsed.value.files.filter((file) => file.patchStatus === 'available').length).toBe(8);
     expect(parsed.value.files.at(-1)!.patchStatus).toBe('omitted');
+  });
+
+  it('redacts quoted JSON secret keys, not only separator-style keys', () => {
+    const parsed = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/config.ts',
+          patch: '{\n  "password": "sentinel-json-password",\n  "token": "sentinel-json-token",\n  "note": "visible"\n}',
+          additions: 3,
+          deletions: 0,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const patch = parsed.value.files[0]!.patch ?? '';
+    expect(patch).toContain('[REDACTED]');
+    expect(patch).toContain('visible');
+    expect(patch).not.toContain('sentinel-json-password');
+    expect(patch).not.toContain('sentinel-json-token');
+    expect(JSON.stringify(parsed.value)).not.toContain('sentinel-json-password');
+    expect(JSON.stringify(parsed.value)).not.toContain('sentinel-json-token');
   });
 
   it('rejects traversal/absolute paths and invalid counts instead of filling zero', () => {

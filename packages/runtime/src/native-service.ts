@@ -1989,6 +1989,26 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     return this.#track(() => this.#openExecutionPort(nativeSessionId, preparationId, false));
   }
 
+  async openExistingExecutionPort(
+    nativeSessionId: string,
+    preparationId: string
+  ): Promise<NativeExecutionPort | undefined> {
+    return this.#track(async () => {
+      const row = this.#store.getSession(nativeSessionId);
+      const preparation = this.#store.getPreparation(preparationId);
+      if (
+        row === undefined ||
+        preparation === undefined ||
+        preparation.runtimeId !== row.runtimeId ||
+        preparation.scopeId !== row.scopeId ||
+        this.#processManager.getManaged(preparation.processId) === undefined
+      ) {
+        return undefined;
+      }
+      return this.#openExecutionPort(nativeSessionId, preparationId, false, true);
+    });
+  }
+
   async openRecoveryPort(
     nativeSessionId: string,
     preparationId: string
@@ -1999,7 +2019,8 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
   async #openExecutionPort(
     nativeSessionId: string,
     preparationId: string,
-    recovery: boolean
+    recovery: boolean,
+    originalOnly = false
   ): Promise<NativeRecoveryPort> {
     const row = this.#store.getSession(nativeSessionId);
     if (!row) {
@@ -2032,6 +2053,14 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       );
     }
     const process = this.#processManager.getManaged(preparation.processId);
+    if (originalOnly && process === undefined) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The original native process for this Session is no longer available.',
+        'process_not_available',
+        { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+      );
+    }
     const fallback = process === undefined;
     const client = process === undefined ? this.#clientForOwnedContext(row) : this.#client(process);
     const requireOriginalProcess = (): void => {
@@ -2109,6 +2138,14 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
               'runtime_unavailable',
               'The original native process for this Session is no longer available.',
               'process_not_available',
+              { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
+            );
+          }
+          if (this.#processManager.getManaged(preparation.processId) !== process) {
+            throw new RuntimeModuleError(
+              'runtime_unavailable',
+              'The original native process generation is no longer managed.',
+              'native_process_changed',
               { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
             );
           }
@@ -4394,6 +4431,20 @@ export class RuntimeNativeSessionDispatcher
       );
     }
     return this.#facade(row.runtimeId).openExecutionPort(nativeSessionId, preparationId);
+  }
+
+  async openExistingExecutionPort(
+    nativeSessionId: string,
+    preparationId: string
+  ): Promise<NativeExecutionPort | undefined> {
+    this.#assertOpen();
+    const row = this.#options.store.getSession(nativeSessionId);
+    if (!row) return undefined;
+    const facade = this.#facades.get(row.runtimeId);
+    if (facade === undefined || facade.openExistingExecutionPort === undefined) {
+      return undefined;
+    }
+    return facade.openExistingExecutionPort(nativeSessionId, preparationId);
   }
 
   async openRecoveryPort(

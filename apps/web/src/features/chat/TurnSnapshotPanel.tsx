@@ -73,6 +73,7 @@ export function TurnSnapshotPanel({
   const [state, setState] = useState<SnapshotState>({ kind: 'idle' });
   const [copied, setCopied] = useState<string | null>(null);
   const controllerRef = useRef<AbortController | null>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const ownerRef = useRef(`${chatId}\u0000${executionId}`);
 
   useEffect(() => {
@@ -117,6 +118,7 @@ export function TurnSnapshotPanel({
     setOpen(false);
     setState({ kind: 'idle' });
     setCopied(null);
+    triggerRef.current?.focus();
   };
 
   const copy = async (key: string, text: string): Promise<void> => {
@@ -132,6 +134,7 @@ export function TurnSnapshotPanel({
     <div className="turn-snapshot">
       <button
         type="button"
+        ref={triggerRef}
         className="quiet-button turn-snapshot__trigger"
         aria-expanded={open}
         onClick={() => (open ? close() : void request())}
@@ -169,7 +172,9 @@ export function TurnSnapshotPanel({
             <div className="turn-snapshot__body">
               {state.result.files.length === 0 ? (
                 <p className="trace-note">
-                  原生没有返回快照差异；这不表示没有修改。
+                  {state.result.more || state.result.truncated
+                    ? '没有可安全展示的差异条目；部分内容被省略或限制，不能视为没有修改。'
+                    : '原生没有返回快照差异；这不表示没有修改。'}
                 </p>
               ) : (
                 <ul className="turn-snapshot__files">
@@ -184,7 +189,7 @@ export function TurnSnapshotPanel({
                             +{file.additions} / -{file.deletions}
                           </span>
                           <span>{patchStatusLabel(file.patchStatus)}</span>
-                          {file.more ? <span>原生标记更多</span> : null}
+                          {file.more ? <span>该文件原生标记更多内容</span> : null}
                         </div>
                         {file.patch ? (
                           <>
@@ -209,7 +214,7 @@ export function TurnSnapshotPanel({
                 </ul>
               )}
               {state.result.more ? (
-                <p className="trace-note">原生或本条读取标记了更多文件，未全部显示。</p>
+                <p className="trace-note">有差异条目未显示（原生或本地限制）。</p>
               ) : null}
               {state.result.truncated ? (
                 <p className="trace-note">部分差异已被截断或省略；以上不是完整差异。</p>

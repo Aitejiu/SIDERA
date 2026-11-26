@@ -78,6 +78,11 @@ export interface NativeRecoveryPort extends NativeExecutionPort {
 
 export interface NativeExecutionPortProvider {
   openExecutionPort(nativeSessionId: string, preparationId: string): Promise<NativeExecutionPort>;
+  /** Existing facade/process only; never creates a facade or fallback candidate. */
+  openExistingExecutionPort?(
+    nativeSessionId: string,
+    preparationId: string
+  ): Promise<NativeExecutionPort | undefined>;
   /**
    * Open a transport to the original owned Session through a verified matching
    * live context. Prompt remains available only for the explicit recovery

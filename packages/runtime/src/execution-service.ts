@@ -733,13 +733,23 @@ export class RuntimeExecutionService {
       return turnSnapshotStatus(executionId, 'unavailable', 'session_busy');
     }
 
-    let port: NativeExecutionPort;
+    const installation = this.#store.getInstallation(execution.runtimeId);
+    if (
+      installation?.kind !== 'opencode' ||
+      this.#ports.openExistingExecutionPort === undefined
+    ) {
+      return turnSnapshotStatus(executionId, 'unsupported', 'native_adapter_unsupported');
+    }
+    let port: NativeExecutionPort | undefined;
     try {
-      port = await this.#ports.openExecutionPort(
+      port = await this.#ports.openExistingExecutionPort(
         execution.nativeSessionId,
         execution.preparationId
       );
     } catch {
+      return turnSnapshotStatus(executionId, 'unavailable', 'process_not_available');
+    }
+    if (port === undefined) {
       return turnSnapshotStatus(executionId, 'unavailable', 'process_not_available');
     }
     if (port.originalProcessAvailable !== true) {
@@ -784,6 +794,37 @@ export class RuntimeExecutionService {
     if (inputTime === undefined || idle === undefined || idle < inputTime) {
       return turnSnapshotStatus(executionId, 'unavailable', 'native_idle_unverified');
     }
+    let beforeInfo: { readonly version: string; readonly pid: number };
+    let beforeNative: NativeSessionInfo;
+    try {
+      beforeInfo = await port.info();
+      beforeNative = await port.readSession();
+    } catch {
+      return turnSnapshotStatus(executionId, 'unavailable', 'native_identity_unverified');
+    }
+    if (
+      beforeInfo.version !== version.version ||
+      beforeInfo.pid !== version.pid ||
+      beforeNative.id !== native.id ||
+      beforeNative.location.directory !== preparation.workspaceDirectory ||
+      beforeNative.time.idle !== native.time.idle ||
+      beforeNative.time.busy !== native.time.busy ||
+      beforeNative.time.updated !== native.time.updated ||
+      beforeNative.outcome !== native.outcome
+    ) {
+      return turnSnapshotStatus(executionId, 'unavailable', 'native_identity_unverified');
+    }
+    if (
+      !this.#turnSnapshotOwnershipCurrent(
+        execution,
+        execution.preparationId,
+        execution.nativeSessionId,
+        execution.nativeInputId,
+        preparation.workspaceDirectory
+      )
+    ) {
+      return turnSnapshotStatus(executionId, 'unavailable', 'session_busy');
+    }
 
     let raw: unknown;
     try {
@@ -805,8 +846,10 @@ export class RuntimeExecutionService {
     if (this.#closing) {
       return turnSnapshotStatus(executionId, 'unavailable', 'runtime_closed');
     }
+    let afterNative: NativeSessionInfo;
     let afterInfo: { readonly version: string; readonly pid: number };
     try {
+      afterNative = await port.readSession();
       afterInfo = await port.info();
     } catch {
       return turnSnapshotStatus(executionId, 'unavailable', 'native_identity_unverified');
@@ -814,13 +857,28 @@ export class RuntimeExecutionService {
     if (
       afterInfo.version !== version.version ||
       afterInfo.pid !== version.pid ||
-      this.#store.getSession(execution.nativeSessionId)?.directory !==
-        preparation.workspaceDirectory ||
-      this.#store.getPendingMove(execution.nativeSessionId)?.state === 'pending' ||
-      this.#store.getSessionClaim(execution.nativeSessionId) !== undefined ||
-      !TERMINAL_STATES.has(this.#store.getExecution(executionId)?.state ?? '')
+      afterNative.id !== native.id ||
+      afterNative.location.directory !== preparation.workspaceDirectory ||
+      afterNative.time.idle !== native.time.idle ||
+      afterNative.time.busy !== native.time.busy ||
+      afterNative.time.updated !== native.time.updated ||
+      afterNative.outcome !== native.outcome
     ) {
       return turnSnapshotStatus(executionId, 'unavailable', 'native_identity_unverified');
+    }
+    if (this.#closing) {
+      return turnSnapshotStatus(executionId, 'unavailable', 'runtime_closed');
+    }
+    if (
+      !this.#turnSnapshotOwnershipCurrent(
+        execution,
+        execution.preparationId,
+        execution.nativeSessionId,
+        execution.nativeInputId,
+        preparation.workspaceDirectory
+      )
+    ) {
+      return turnSnapshotStatus(executionId, 'unavailable', 'session_busy');
     }
 
     return {
@@ -4045,6 +4103,31 @@ export class RuntimeExecutionService {
       );
     }
     return execution;
+  }
+
+  #turnSnapshotOwnershipCurrent(
+    execution: RuntimeExecutionRow,
+    preparationId: string,
+    nativeSessionId: string,
+    nativeInputId: string,
+    workspaceDirectory: string
+  ): boolean {
+    if (this.#closing) return false;
+    const current = this.#store.getExecution(execution.executionId);
+    const session = this.#store.getSession(nativeSessionId);
+    const preparation = this.#store.getPreparation(preparationId);
+    return (
+      current !== undefined &&
+      current.state === execution.state &&
+      current.nativeSessionId === nativeSessionId &&
+      current.nativeInputId === nativeInputId &&
+      current.preparationId === preparationId &&
+      TERMINAL_STATES.has(current.state) &&
+      session?.directory === workspaceDirectory &&
+      preparation?.workspaceDirectory === workspaceDirectory &&
+      this.#store.getPendingMove(nativeSessionId)?.state !== 'pending' &&
+      this.#store.getSessionClaim(nativeSessionId) === undefined
+    );
   }
 
   async #port(execution: RuntimeExecutionRow): Promise<NativeExecutionPort> {

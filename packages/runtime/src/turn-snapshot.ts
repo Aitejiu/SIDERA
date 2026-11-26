@@ -97,6 +97,13 @@ function safeRelativePath(value: unknown): string | null {
   return value;
 }
 
+const JSON_SECRET = /("(?:[^"\\]|\\.)*(?:authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?token)[^"]*"|'(?:[^'\\]|\\.)*(?:authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?token)[^']*')\s*:\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}]+)/gi;
+
+function redactSnapshotSecrets(value: string): string {
+  const jsonRedacted = value.replace(JSON_SECRET, (match, key: string) => `${key}: [REDACTED]`);
+  return redactSecrets(jsonRedacted);
+}
+
 function isSensitivePath(value: string): boolean {
   const segments = value.toLowerCase().split('/');
   const name = segments[segments.length - 1] ?? '';
@@ -154,7 +161,7 @@ function parseFile(
     };
   }
 
-  const redacted = redactSecrets(data.patch);
+  const redacted = redactSnapshotSecrets(data.patch);
   const bounded = boundTurnSnapshotText(redacted);
   if (byteLength(bounded.text) > remainingPatchBytes) {
     return {
@@ -194,7 +201,6 @@ export function projectNativeTurnSnapshot(
     }
     files.push(parsed.file);
     usedPatchBytes += parsed.patchBytes;
-    if (parsed.file.more) more = true;
     if (parsed.truncated) truncated = true;
   }
   if (files.length < raw.length) more = true;
