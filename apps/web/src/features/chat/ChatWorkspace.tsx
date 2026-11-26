@@ -42,6 +42,7 @@ import type {
   TraceTool,
   TraceUsage
 } from './trace.js';
+import { applyExecutionSnapshot } from './trace.js';
 import { ChatSettingsDialog } from './ChatSettingsDialog.js';
 import { ChatRolePicker, roleSwitchEligibility } from './ChatRolePicker.js';
 import {
@@ -83,6 +84,7 @@ import {
   approvalRecordFor,
   approvalStatusFor,
   buildChatTimeline,
+  modelReadExecutionIds,
   findRoleSwitchRecord,
   localCommandEntries,
   mergeRecords,
@@ -889,13 +891,14 @@ export function ExecutionTracePanel({
   const [limit, setLimit] = useState(TRACE_BATCH);
   const panelId = useId();
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const view = applyExecutionSnapshot(trace, snapshot);
   const toggle = (): void => {
     const next = !open;
     setOpen(next);
     if (!next) triggerRef.current?.focus();
     setLimit(TRACE_BATCH);
   };
-  const visible = trace.items.slice(0, limit);
+  const visible = view.items.slice(0, limit);
   return (
     <div className="execution-trace-entry">
       <button
@@ -908,7 +911,7 @@ export function ExecutionTracePanel({
       >
         <Terminal size={14} aria-hidden="true" />
         执行记录
-        {trace.recordCount > 0 ? ` · ${trace.recordCount}` : ''}
+        {view.recordCount > 0 ? ` · ${view.recordCount}` : ''}
       </button>
       {open ? (
         <section id={panelId} className="execution-trace" aria-label="执行记录">
@@ -923,14 +926,18 @@ export function ExecutionTracePanel({
               收起
             </button>
           </div>
-          {trace.hasGap ? <p className="trace-note">包含对账补全/流缺口记录。</p> : null}
-          {trace.hasUnknown ? <p className="trace-note">包含未识别记录；不显示原始数据。</p> : null}
-          {trace.terminalOutcome === null ? (
+          {view.hasGap ? <p className="trace-note">包含对账补全/流缺口记录。</p> : null}
+          {view.hasUnknown ? <p className="trace-note">包含未识别记录；不显示原始数据。</p> : null}
+          {view.terminalOutcome === null && snapshot !== undefined &&
+          ['succeeded', 'failed', 'interrupted'].includes(snapshot.state) ? (
+            <p className="trace-note">执行快照已终止；终态记录尚未加载。</p>
+          ) : null}
+          {view.terminalOutcome === null ? (
             <p className="trace-note">尚无终态记录。</p>
           ) : (
-            <p className="trace-note">终态：{trace.terminalOutcome}</p>
+            <p className="trace-note">终态：{view.terminalOutcome}</p>
           )}
-          {trace.items.length === 0 ? (
+          {view.items.length === 0 ? (
             <p className="trace-note">该轮没有已加载的公开执行记录。</p>
           ) : (
             <div className="trace-items">
@@ -943,16 +950,16 @@ export function ExecutionTracePanel({
               )}
             </div>
           )}
-          {limit < trace.items.length ? (
+          {limit < view.items.length ? (
             <button
               type="button"
               className="quiet-button"
               onClick={() => setLimit((value) => value + TRACE_BATCH)}
             >
-              显示更多（剩余 {trace.items.length - limit}）
+              显示更多（剩余 {view.items.length - limit}）
             </button>
           ) : null}
-          <TraceUsageView usage={trace.usage} />
+          <TraceUsageView usage={view.usage} />
           <TraceModelView snapshot={snapshot} />
         </section>
       ) : null}
@@ -1176,6 +1183,13 @@ function ChatMessages({
 
         {turns.map((turn) => {
           const assistant = turn.assistant;
+          const traceView =
+            assistant === null
+              ? null
+              : applyExecutionSnapshot(
+                  assistant.trace,
+                  executionModels[assistant.executionId]
+                );
           const responsible = turn.input.responsibleRole;
           const turnRole =
             responsible === undefined
@@ -1428,20 +1442,20 @@ function ChatMessages({
                       </details>
                     ) : null}
 
-                    {assistant.tools.length > 0 ? (
+                    {traceView !== null && traceView.tools.length > 0 ? (
                       <details className="activity-block">
                         <summary>
                           <Wrench size={14} aria-hidden="true" />
-                          工具活动 · {assistant.tools.length}
+                          工具活动 · {traceView.tools.length}
                         </summary>
                         <ul className="tool-list">
-                          {assistant.tools.slice(0, 6).map((tool) => (
-                            <li key={tool.id}>
+                          {traceView.tools.slice(0, 6).map((tool) => (
+                            <li key={tool.toolCallId ?? tool.key}>
                               <span>{tool.name}</span>
                               <small>
                                 {tool.status === 'unknown'
                                   ? '状态未知'
-                                  : tool.ok === true || tool.status === 'ok'
+                                  : tool.ok === true || tool.status === 'completed'
                                     ? '成功'
                                     : tool.ok === false || tool.status === 'failed'
                                       ? '失败'
@@ -1449,9 +1463,9 @@ function ChatMessages({
                               </small>
                             </li>
                           ))}
-                          {assistant.tools.length > 6 ? (
+                          {traceView.tools.length > 6 ? (
                             <li className="tool-list__more">
-                              <span>还有 {assistant.tools.length - 6} 个工具</span>
+                              <span>还有 {traceView.tools.length - 6} 个工具</span>
                               <small>在「执行记录」中查看</small>
                             </li>
                           ) : null}
@@ -1927,14 +1941,7 @@ export function ChatWorkspace({
     [data.inputs, data.records]
   );
   const executionIds = useMemo(
-    () =>
-      [
-        ...new Set(
-          timeline.turns
-            .map((turn) => turn.assistant?.executionId)
-            .filter((id): id is string => typeof id === 'string')
-        )
-      ].sort(),
+    () => modelReadExecutionIds(timeline.turns),
     [timeline.turns]
   );
   const [executionModels, setExecutionModels] = useState<

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   buildChatTimeline,
+  modelReadExecutionIds,
   localCommandEntries,
   mergeInputs,
   placeLocalCommands,
@@ -304,6 +305,14 @@ describe('chat timeline projection', () => {
     );
     const tools = timeline.turns[0]?.assistant?.tools ?? [];
     expect(tools).toEqual([{ id: 'call-1', name: 'read', status: 'failed', ok: false }]);
+  });
+
+  it('keeps model reads on the original loaded-record condition', () => {
+    const timeline = buildChatTimeline(
+      [input('empty', 1, 'exec-empty', 'accepted'), input('used', 2, 'exec-used')],
+      [record(1, 'tool.start', { toolCallId: 'tc-used', name: 'read' }, 'exec-used')]
+    );
+    expect(modelReadExecutionIds(timeline.turns)).toEqual(['exec-used']);
   });
 
   it('exposes an empty execution trace entry when execution exists before records', () => {

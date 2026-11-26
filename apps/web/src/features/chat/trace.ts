@@ -128,12 +128,32 @@ function byteLength(value: string): number {
   return new TextEncoder().encode(value).length;
 }
 
-function truncatedText(value: string, maxBytes = MAX_PREVIEW_BYTES): string {
-  if (byteLength(value) <= maxBytes) return value;
+function utf8Length(codePoint: number): number {
+  if (codePoint <= 0x7f) return 1;
+  if (codePoint <= 0x7ff) return 2;
+  if (codePoint <= 0xffff) return 3;
+  return 4;
+}
+
+function boundText(
+  value: string,
+  maxBytes = MAX_PREVIEW_BYTES
+): { readonly text: string; readonly truncated: boolean } {
   const budget = Math.max(0, maxBytes - byteLength(TRUNCATED_TEXT_SUFFIX));
-  let end = value.length;
-  while (end > 0 && byteLength(value.slice(0, end)) > budget) end -= 1;
-  return `${value.slice(0, end)}${TRUNCATED_TEXT_SUFFIX}`;
+  let total = 0;
+  let end = 0;
+  let overBudget = false;
+  for (const character of value) {
+    total += utf8Length(character.codePointAt(0)!);
+    if (overBudget) continue;
+    if (total <= budget) end += character.length;
+    else overBudget = true;
+  }
+  if (total <= maxBytes) return { text: value, truncated: false };
+  return {
+    text: `${value.slice(0, end)}${TRUNCATED_TEXT_SUFFIX}`,
+    truncated: true
+  };
 }
 
 function preview(
@@ -179,11 +199,9 @@ export function previewOf(value: unknown): TracePreview {
     return preview('redacted', 'text', '[REDACTED]', 'redacted');
   }
   if (typeof value === 'string') {
-    if (value.endsWith(TRUNCATED_TEXT_SUFFIX)) {
-      return preview('truncated', 'text', truncatedText(value), 'content_truncated');
-    }
-    return byteLength(value) > MAX_PREVIEW_BYTES
-      ? preview('truncated', 'text', truncatedText(value), 'content_truncated')
+    const bounded = boundText(value);
+    return value.endsWith(TRUNCATED_TEXT_SUFFIX) || bounded.truncated
+      ? preview('truncated', 'text', bounded.text, 'content_truncated')
       : preview('available', 'text', value, null);
   }
   const data = object(value);
@@ -199,7 +217,7 @@ export function previewOf(value: unknown): TracePreview {
     return preview(
       'truncated',
       isJson ? 'json' : 'text',
-      truncatedText(data.preview),
+      boundText(data.preview).text,
       'content_truncated'
     );
   }
@@ -207,15 +225,10 @@ export function previewOf(value: unknown): TracePreview {
   if (readable === null) {
     return preview('omitted', 'json', null, 'invalid_json_content');
   }
-  if (byteLength(readable.text) > MAX_PREVIEW_BYTES) {
-    return preview(
-      'truncated',
-      readable.format,
-      truncatedText(readable.text),
-      'content_truncated'
-    );
-  }
-  return preview('available', readable.format, readable.text, null);
+  const bounded = boundText(readable.text);
+  return bounded.truncated
+    ? preview('truncated', readable.format, bounded.text, 'content_truncated')
+    : preview('available', readable.format, readable.text, null);
 }
 
 function recordData(record: ChatRecord): Readonly<Record<string, unknown>> {
@@ -304,11 +317,19 @@ function fragmentSummary(record: ChatRecord): TraceToolFragment {
       preview: data.input === undefined ? null : previewOf(data.input)
     };
   }
+  if (record.kind === 'tool.start') {
+    return {
+      sequence: record.sequence,
+      kind: record.kind,
+      label: '开始',
+      preview: data.input === undefined ? null : previewOf(data.input)
+    };
+  }
   return {
     sequence: record.sequence,
     kind: record.kind,
-    label: record.kind === 'tool.start' ? '开始' : '工具记录',
-    preview: data.input === undefined ? null : previewOf(data.input)
+    label: '工具记录',
+    preview: null
   };
 }
 
@@ -697,7 +718,14 @@ export function buildExecutionTrace(
   }
   ordered.sort((left, right) => left.sequence - right.sequence);
   const built = buildEvents(executionId, ordered);
-  const tools = groupTools(executionId, ordered, built.terminalOutcome !== null);
+  const snapshotTerminal =
+    snapshot !== undefined &&
+    ['succeeded', 'failed', 'interrupted'].includes(snapshot.state);
+  const tools = groupTools(
+    executionId,
+    ordered,
+    built.terminalOutcome !== null || snapshotTerminal
+  );
   const items: TraceItem[] = [
     ...built.events.map((event) => ({ kind: 'event' as const, event })),
     ...tools.map((tool) => ({ kind: 'tool' as const, tool }))
@@ -725,5 +753,34 @@ export function buildExecutionTrace(
     hasGap: built.hasGap,
     hasUnknown: built.hasUnknown,
     recordCount: ordered.length
+  };
+}
+
+/** Apply the already loaded execution snapshot without adding a read. */
+export function applyExecutionSnapshot(
+  trace: ExecutionTrace,
+  snapshot: ExecutionSnapshot | undefined
+): ExecutionTrace {
+  if (
+    snapshot === undefined ||
+    !['succeeded', 'failed', 'interrupted'].includes(snapshot.state)
+  ) {
+    return trace;
+  }
+  const tools = trace.tools.map((tool) =>
+    tool.resultMissing && (tool.status === 'in_progress' || tool.status === 'pending')
+      ? { ...tool, status: 'unknown' as const }
+      : tool
+  );
+  if (tools.every((tool, index) => tool === trace.tools[index])) return trace;
+  const byKey = new Map(tools.map((tool) => [tool.key, tool]));
+  return {
+    ...trace,
+    tools,
+    items: trace.items.map((item) =>
+      item.kind === 'tool'
+        ? { kind: 'tool' as const, tool: byKey.get(item.tool.key) ?? item.tool }
+        : item
+    )
   };
 }

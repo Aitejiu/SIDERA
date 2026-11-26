@@ -5,7 +5,7 @@ import { createElement } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ExecutionTracePanel } from '../src/features/chat/ChatWorkspace.js';
-import { buildExecutionTrace, previewOf } from '../src/features/chat/trace.js';
+import { applyExecutionSnapshot, buildExecutionTrace, previewOf } from '../src/features/chat/trace.js';
 import type { ChatRecord, ExecutionSnapshot } from '../src/features/chat/types.js';
 
 const at = '2026-11-26T00:00:00.000Z';
@@ -182,8 +182,15 @@ describe('W12 execution trace projection', () => {
   it('orders mixed persistent records by Chat sequence and keeps legacy tool rows', () => {
     const trace = buildExecutionTrace(
       [
-        legacyRecord(10, 'tool.start', { name: 'legacy-tool', input: 'old' }),
-        legacyRecord(11, 'tool.result', { toolCallId: 'tc-new', ok: true, content: 'new' })
+        {
+          ...legacyRecord(11, 'tool.result', {
+            toolCallId: 'tc-new',
+            ok: true,
+            content: 'new'
+          }),
+          runtimeSequence: 1
+        },
+        legacyRecord(10, 'tool.start', { name: 'legacy-tool', input: 'old' })
       ],
       executionId,
       undefined,
@@ -228,6 +235,53 @@ describe('W12 execution trace projection', () => {
       executionId
     );
     expect(updateOnly.tools[0]!.startMissing).toBe(true);
+  });
+
+  it('uses an existing terminal snapshot without treating an unfinished tool as running', () => {
+    const trace = buildExecutionTrace(
+      [record(1, 'tool.start', { toolCallId: 'tc-snapshot', name: 'read' })],
+      executionId
+    );
+    const view = applyExecutionSnapshot(trace, snapshot({ state: 'failed' }));
+    expect(view.tools[0]).toMatchObject({
+      status: 'unknown',
+      resultMissing: true
+    });
+    expect(view.tools[0]!.status).not.toBe('in_progress');
+    const direct = buildExecutionTrace(
+      [record(1, 'tool.start', { toolCallId: 'tc-direct', name: 'read' })],
+      executionId,
+      snapshot({ state: 'interrupted' })
+    );
+    expect(direct.tools[0]!.status).toBe('unknown');
+    expect(direct.tools[0]!.resultMissing).toBe(true);
+  });
+
+  it('bounds long aggregated replies and multibyte text in one pass', () => {
+    const records = Array.from({ length: 100 }, (_, index) =>
+      record(index + 1, 'reply.delta', {
+        assistantMessageId: 'msg-long',
+        delta: 'x'.repeat(1024)
+      })
+    );
+    records.push(
+      record(101, 'reply.delta', {
+        assistantMessageId: 'msg-multi',
+        delta: '你'.repeat(5000)
+      })
+    );
+    const trace = buildExecutionTrace(records, executionId);
+    for (const event of trace.events.filter((candidate) => candidate.kind === 'reply')) {
+      expect(event.preview?.state).toBe('truncated');
+      expect(new TextEncoder().encode(event.preview?.text ?? '').length).toBeLessThanOrEqual(8192);
+      expect(event.preview?.text?.includes('�')).toBe(false);
+    }
+    const boundary = previewOf(`${'a'.repeat(8179)}${'😀'.repeat(10)}`);
+    expect(boundary.state).toBe('truncated');
+    expect(new TextEncoder().encode(boundary.text ?? '')).toHaveLength(8192);
+    expect(boundary.text?.endsWith('…[truncated]')).toBe(true);
+    expect(boundary.text?.includes('�')).toBe(false);
+    expect(previewOf(`${'a'.repeat(8178)}${'😀'.repeat(2)}`).state).toBe('available');
   });
 
   it('bounds the final displayed and copyable reply preview by UTF-8 bytes', () => {
@@ -448,6 +502,68 @@ describe('W12 execution trace projection', () => {
     );
     expect(trace.tools[0]).toMatchObject({ status: 'unknown', ok: null, resultMissing: false });
     expect(trace.terminalOutcome).toBe('succeeded');
+  });
+
+  it('renders a terminal-snapshot tool as unknown, not in progress', () => {
+    const trace = buildExecutionTrace(
+      [record(1, 'tool.start', { toolCallId: 'tc-snapshot-view', name: 'read' })],
+      executionId
+    );
+    render(
+      createElement(ExecutionTracePanel, {
+        trace,
+        snapshot: snapshot({ state: 'failed' })
+      })
+    );
+    fireEvent.click(screen.getByRole('button', { name: /执行记录/ }));
+    expect(screen.getByText('状态未知')).toBeVisible();
+    expect(screen.queryByText('进行中')).not.toBeInTheDocument();
+  });
+
+  it('does not project fields outside each tool-kind whitelist anywhere in the trace', () => {
+    const trace = buildExecutionTrace(
+      [
+        record(1, 'tool.mystery', {
+          toolCallId: 'tc-mystery',
+          name: 'mystery',
+          input: 'SENTINEL_UNKNOWN_INPUT',
+          content: 'SENTINEL_UNKNOWN_CONTENT',
+          error: 'SENTINEL_UNKNOWN_ERROR'
+        }),
+        record(2, 'tool.start', {
+          toolCallId: 'tc-known',
+          name: 'known',
+          input: 'visible input',
+          content: 'SENTINEL_START_CONTENT',
+          error: 'SENTINEL_START_ERROR',
+          output: 'SENTINEL_START_OUTPUT'
+        }),
+        record(3, 'tool.result', {
+          toolCallId: 'tc-known',
+          ok: true,
+          input: 'SENTINEL_RESULT_INPUT',
+          content: 'visible output',
+          error: 'SENTINEL_RESULT_ERROR'
+        })
+      ],
+      executionId
+    );
+    expect(trace.tools[0]!.fragments[0]!.preview).toBeNull();
+    const serialized = JSON.stringify(trace);
+    for (const sentinel of [
+      'SENTINEL_UNKNOWN_INPUT',
+      'SENTINEL_UNKNOWN_CONTENT',
+      'SENTINEL_UNKNOWN_ERROR',
+      'SENTINEL_START_CONTENT',
+      'SENTINEL_START_ERROR',
+      'SENTINEL_START_OUTPUT',
+      'SENTINEL_RESULT_INPUT'
+    ]) {
+      expect(serialized).not.toContain(sentinel);
+    }
+    expect(trace.tools[1]!.input.text).toBe('visible input');
+    expect(trace.tools[1]!.output.text).toBe('visible output');
+    expect(trace.tools[1]!.error.text).toBe('SENTINEL_RESULT_ERROR');
   });
 
   it('does not render an unknown record payload in the panel', () => {

@@ -50,6 +50,19 @@ export interface ChatTimeline {
   readonly hasUnknown: boolean;
 }
 
+/** Preserve the original model-read condition: only turns with loaded trace records. */
+export function modelReadExecutionIds(turns: readonly ChatTurn[]): readonly string[] {
+  return [
+    ...new Set(
+      turns.flatMap((turn) =>
+        turn.assistant !== null && turn.assistant.trace.recordCount > 0
+          ? [turn.assistant.executionId]
+          : []
+      )
+    )
+  ].sort();
+}
+
 function text(value: unknown): string {
   return typeof value === 'string' ? value : '';
 }
