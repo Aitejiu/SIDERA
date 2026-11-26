@@ -97,13 +97,11 @@ function safeRelativePath(value: unknown): string | null {
   return value;
 }
 
-const JSON_SECRET = /("(?:[^"\\]|\\.)*(?:authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?token)[^"]*"|'(?:[^'\\]|\\.)*(?:authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?token)[^']*')\s*:\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}]+)/gi;
+const JSON_SECRET_KEY = /("(?:[^"\\]|\\.)*(?:authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?token)[^"]*"|'(?:[^'\\]|\\.)*(?:authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?token)[^']*')\s*:/i;
 
-const JSON_SECRET_KEY_AT_END = /(?:^|\s)(?:"(?:[^"\\]|\\.)*(?:authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?token)[^"]*"|'(?:[^'\\]|\\.)*(?:authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?token)[^']*')\s*:\s*$/i;
-
-function isCompleteSimpleScalar(value: string): boolean {
+function simpleScalarLength(value: string): number | null {
   const text = value.trim();
-  if (text === '') return false;
+  if (text === '') return null;
   if (text.startsWith('"') || text.startsWith("'")) {
     const quote = text[0];
     let escaped = false;
@@ -119,11 +117,19 @@ function isCompleteSimpleScalar(value: string): boolean {
       }
       if (character !== quote) continue;
       const rest = text.slice(index + 1).trim();
-      return /^[,}\]]*$/.test(rest);
+      return /^[,}\]]*$/.test(rest) ? index + 1 : null;
     }
-    return false;
+    return null;
   }
-  return /^(?:-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)\s*[,}\]]*$/.test(text);
+  const match = /^(?:-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)/.exec(text);
+  if (match === null) return null;
+  return /^[,}\]]*$/.test(text.slice(match[0].length).trim())
+    ? match[0].length
+    : null;
+}
+
+function isCompleteSimpleScalar(value: string): boolean {
+  return simpleScalarLength(value) !== null;
 }
 
 function redactCrossLineJsonSecrets(value: string): {
@@ -162,11 +168,24 @@ function redactCrossLineJsonSecrets(value: string): {
       if (newSide) newPending = false;
       continue;
     }
-    output.push(line);
-    if (JSON_SECRET_KEY_AT_END.test(content)) {
-      if (oldSide) oldPending = true;
-      if (newSide) newPending = true;
+    const key = JSON_SECRET_KEY.exec(content);
+    if (key !== null) {
+      const afterKey = content.slice(key.index + key[0].length);
+      const trimmed = afterKey.trimStart();
+      if (trimmed === '') {
+        output.push(line);
+        if (oldSide) oldPending = true;
+        if (newSide) newPending = true;
+        continue;
+      }
+      if (simpleScalarLength(trimmed) === null) {
+        return { text: value, ambiguous: true };
+      }
+      const valueStart = content.length - afterKey.length + (afterKey.length - trimmed.length);
+      output.push(`${prefix}${content.slice(0, valueStart)}[REDACTED]`);
+      continue;
     }
+    output.push(line);
   }
   if (oldPending || newPending) return { text: value, ambiguous: true };
   return { text: output.join('\n'), ambiguous: false };
@@ -178,11 +197,7 @@ function redactSnapshotSecrets(value: string): {
 } {
   const crossLine = redactCrossLineJsonSecrets(value);
   if (crossLine.ambiguous) return crossLine;
-  const jsonRedacted = crossLine.text.replace(
-    JSON_SECRET,
-    (match, key: string) => `${key}: [REDACTED]`
-  );
-  return { text: redactSecrets(jsonRedacted), ambiguous: false };
+  return { text: redactSecrets(crossLine.text), ambiguous: false };
 }
 
 function isSensitivePath(value: string): boolean {

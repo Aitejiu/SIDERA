@@ -771,6 +771,99 @@ describe('W12 turn snapshot projection limits', () => {
     expect(JSON.stringify(incomplete.value)).not.toContain('sentinel-incomplete-value-boundary');
   });
 
+  it('omits an object start on a sensitive key line', () => {
+    const parsed = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/object-key-line.ts',
+          patch: '@@ -1,1 +1,3 @@\n+  "password": {\n+    "value": "sentinel-object-key-line"',
+          additions: 2,
+          deletions: 0,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.value.files[0]!.patchStatus).toBe('omitted');
+    expect(JSON.stringify(parsed.value).includes('sentinel-object-key-line')).toBe(false);
+  });
+
+  it('omits an array start on a sensitive key line', () => {
+    const parsed = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/array-key-line.ts',
+          patch: '@@ -1,1 +1,3 @@\n+  "password": [\n+    "sentinel-array-key-line"',
+          additions: 2,
+          deletions: 0,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.value.files[0]!.patchStatus).toBe('omitted');
+    expect(JSON.stringify(parsed.value).includes('sentinel-array-key-line')).toBe(false);
+  });
+
+  it('omits a single-line composite value on a sensitive key line', () => {
+    const parsed = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/inline-object-key-line.ts',
+          patch: '@@ -1,1 +1,2 @@\n+  "password": {"value": "sentinel-inline-object-key-line"}',
+          additions: 1,
+          deletions: 0,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.value.files[0]!.patchStatus).toBe('omitted');
+    expect(JSON.stringify(parsed.value).includes('sentinel-inline-object-key-line')).toBe(false);
+  });
+
+  it('omits an incomplete scalar on a sensitive key line', () => {
+    const parsed = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/incomplete-key-line.ts',
+          patch: '@@ -1,1 +1,2 @@\n+  "password": "sentinel-unterminated-key-line',
+          additions: 1,
+          deletions: 0,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.value.files[0]!.patchStatus).toBe('omitted');
+    expect(JSON.stringify(parsed.value).includes('sentinel-unterminated-key-line')).toBe(false);
+  });
+
+  it('redacts a complete escaped same-line scalar and keeps a safe line', () => {
+    const parsed = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/escaped-scalar.ts',
+          patch: '@@ -1,2 +1,2 @@\n   "password": "sentinel-escaped\\"scalar",\n   "note": "visible-escaped-scalar"',
+          additions: 1,
+          deletions: 1,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const file = parsed.value.files[0]!;
+    expect(file.patchStatus).toBe('available');
+    expect(file.patch).toContain('[REDACTED]');
+    expect(file.patch).not.toContain('sentinel-escaped');
+    expect(file.patch).toContain('visible-escaped-scalar');
+  });
+
   it('omits a cross-line composite value without exposing its inner value', () => {
     const parsed = projectNativeTurnSnapshot({
       data: [
