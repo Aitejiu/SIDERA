@@ -101,30 +101,56 @@ const JSON_SECRET = /("(?:[^"\\]|\\.)*(?:authorization|cookie|password|passwd|se
 
 const JSON_SECRET_KEY_AT_END = /(?:^|\s)(?:"(?:[^"\\]|\\.)*(?:authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?token)[^"]*"|'(?:[^'\\]|\\.)*(?:authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?token)[^']*')\s*:\s*$/i;
 
-function redactCrossLineJsonSecrets(value: string): string {
-  let redactNext = false;
-  return value
-    .split('\n')
-    .map((line) => {
-      const prefix = /^[+\- ]/.test(line) ? line[0]! : '';
-      const content = prefix === '' ? line : line.slice(1);
-      if (redactNext) {
-        redactNext = false;
-        return `${prefix}[REDACTED]`;
-      }
-      if (JSON_SECRET_KEY_AT_END.test(content)) redactNext = true;
-      return line;
-    })
-    .join('\n');
+function redactCrossLineJsonSecrets(value: string): {
+  readonly text: string;
+  readonly ambiguous: boolean;
+} {
+  let oldPending = false;
+  let newPending = false;
+  const lines = value.split('\n');
+  const output: string[] = [];
+  for (const line of lines) {
+    const marker = line[0];
+    const hasMarker = marker === '+' || marker === '-' || marker === ' ';
+    const prefix = hasMarker ? marker : '';
+    const content = hasMarker ? line.slice(1) : line;
+    const oldSide = marker !== '+';
+    const newSide = marker !== '-';
+    if (content.startsWith('@@')) {
+      if (oldPending || newPending) return { text: value, ambiguous: true };
+      output.push(line);
+      continue;
+    }
+    if (
+      (oldPending && oldSide) ||
+      (newPending && newSide)
+    ) {
+      output.push(`${prefix}[REDACTED]`);
+      if (oldSide) oldPending = false;
+      if (newSide) newPending = false;
+      continue;
+    }
+    output.push(line);
+    if (JSON_SECRET_KEY_AT_END.test(content)) {
+      if (oldSide) oldPending = true;
+      if (newSide) newPending = true;
+    }
+  }
+  if (oldPending || newPending) return { text: value, ambiguous: true };
+  return { text: output.join('\n'), ambiguous: false };
 }
 
-function redactSnapshotSecrets(value: string): string {
-  const crossLineRedacted = redactCrossLineJsonSecrets(value);
-  const jsonRedacted = crossLineRedacted.replace(
+function redactSnapshotSecrets(value: string): {
+  readonly text: string;
+  readonly ambiguous: boolean;
+} {
+  const crossLine = redactCrossLineJsonSecrets(value);
+  if (crossLine.ambiguous) return crossLine;
+  const jsonRedacted = crossLine.text.replace(
     JSON_SECRET,
     (match, key: string) => `${key}: [REDACTED]`
   );
-  return redactSecrets(jsonRedacted);
+  return { text: redactSecrets(jsonRedacted), ambiguous: false };
 }
 
 function isSensitivePath(value: string): boolean {
@@ -185,7 +211,14 @@ function parseFile(
   }
 
   const redacted = redactSnapshotSecrets(data.patch);
-  const bounded = boundTurnSnapshotText(redacted);
+  if (redacted.ambiguous) {
+    return {
+      file: { ...base, patchStatus: 'omitted' },
+      patchBytes: 0,
+      truncated: true
+    };
+  }
+  const bounded = boundTurnSnapshotText(redacted.text);
   if (byteLength(bounded.text) > remainingPatchBytes) {
     return {
       file: { ...base, patchStatus: 'omitted' },

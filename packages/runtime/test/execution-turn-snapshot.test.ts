@@ -660,6 +660,84 @@ describe('W12 turn snapshot projection limits', () => {
     expect(JSON.stringify(parsed.value)).not.toContain('sentinel-cross-line-password');
   });
 
+  it('redacts both old and new values under a context-line sensitive key', () => {
+    const parsed = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/context.ts',
+          patch: '@@ -1,3 +1,3 @@\n   "password":\n-  "sentinel-old-context-password",\n+  "sentinel-new-context-password",\n   "note": "visible"',
+          additions: 1,
+          deletions: 1,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const file = parsed.value.files[0]!;
+    expect(file.patchStatus).toBe('available');
+    expect(file.patch).not.toContain('sentinel-old-context-password');
+    expect(file.patch).not.toContain('sentinel-new-context-password');
+    expect(file.patch).toContain('visible');
+    expect(JSON.stringify(parsed.value)).not.toContain('sentinel-old-context-password');
+    expect(JSON.stringify(parsed.value)).not.toContain('sentinel-new-context-password');
+  });
+
+  it('keeps context-line old/new sentinels out of projected JSON as booleans', () => {
+    const parsed = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/context-boolean.ts',
+          patch: '@@ -1,3 +1,3 @@\n   "password":\n-  "sentinel-old-main-post-r3",\n+  "sentinel-new-main-post-r3",\n   "note": "visible-main-post-r3"',
+          additions: 1,
+          deletions: 1,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const serialized = JSON.stringify(parsed.value);
+    expect(serialized.includes('sentinel-old-main-post-r3')).toBe(false);
+    expect(serialized.includes('sentinel-new-main-post-r3')).toBe(false);
+    expect(serialized.includes('visible-main-post-r3')).toBe(true);
+  });
+
+  it('omits the whole patch when a pending cross-line value crosses a hunk or EOF', () => {
+    const crossHunk = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/ambiguous.ts',
+          patch: '@@ -1,2 +1,2 @@\n   "password":\n@@ -10,2 +10,2 @@\n+  "sentinel-cross-hunk",\n+  "note": "visible"',
+          additions: 2,
+          deletions: 0,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(crossHunk.ok).toBe(true);
+    if (!crossHunk.ok) return;
+    expect(crossHunk.value.files[0]!.patchStatus).toBe('omitted');
+    expect(crossHunk.value.files[0]!.patch).toBeUndefined();
+    expect(JSON.stringify(crossHunk.value)).not.toContain('sentinel-cross-hunk');
+
+    const eof = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/eof.ts',
+          patch: '@@ -1,1 +1,1 @@\n   "token":',
+          additions: 0,
+          deletions: 0,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(eof.ok).toBe(true);
+    if (!eof.ok) return;
+    expect(eof.value.files[0]!.patchStatus).toBe('omitted');
+    expect(eof.value.files[0]!.patch).toBeUndefined();
+  });
+
   it('rejects traversal/absolute paths and invalid counts instead of filling zero', () => {
     const parsed = projectNativeTurnSnapshot({
       data: [
