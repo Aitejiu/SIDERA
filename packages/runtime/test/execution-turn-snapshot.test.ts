@@ -855,6 +855,100 @@ describe('W12 turn snapshot projection limits', () => {
     expect(parsed.value.files[0]!.patch).toContain('visible-normal-hunk');
   });
 
+  it('confirms compact folded keys after { or , and omits the body', () => {
+    const cases = [
+      '@@ -1,1 +1,3 @@\n+{"password"\n+  : "sentinel-compact-brace-value"',
+      '@@ -1,1 +1,3 @@\n+,"password"\n+  : "sentinel-compact-comma-value"'
+    ];
+    for (const patch of cases) {
+      const parsed = projectNativeTurnSnapshot({
+        data: [
+          {
+            file: 'src/compact-folded.ts',
+            patch,
+            additions: 2,
+            deletions: 0,
+            status: 'modified'
+          }
+        ]
+      });
+      expect(parsed.ok).toBe(true);
+      if (!parsed.ok) continue;
+      expect(parsed.value.files[0]!.patchStatus).toBe('omitted');
+      expect(parsed.value.files[0]!.patch).toBeUndefined();
+      expect(JSON.stringify(parsed.value).includes('sentinel-compact-brace-value')).toBe(false);
+      expect(JSON.stringify(parsed.value).includes('sentinel-compact-comma-value')).toBe(false);
+    }
+  });
+
+  it('does not treat colon on the other side or ordinary quoted text as a folded key', () => {
+    const otherSide = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/other-side-colon.ts',
+          patch: '@@ -1,2 +1,2 @@\n+  "password"\n-  :\n+  "ordinary-value"',
+          additions: 1,
+          deletions: 1,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(otherSide.ok).toBe(true);
+    if (!otherSide.ok) return;
+    expect(otherSide.value.files[0]!.patchStatus).toBe('available');
+    expect(otherSide.value.files[0]!.patch).toContain('ordinary-value');
+
+    const assignment = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/assignment.ts',
+          patch: '@@ -1,2 +1,2 @@\n const x = "password"\n const note = "visible-assignment"',
+          additions: 1,
+          deletions: 1,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(assignment.ok).toBe(true);
+    if (!assignment.ok) return;
+    expect(assignment.value.files[0]!.patchStatus).toBe('available');
+    expect(assignment.value.files[0]!.patch).toContain('visible-assignment');
+
+    const listLast = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/list-last.ts',
+          patch: '@@ -1,2 +1,2 @@\n   "password"\n   "note": "visible-list-last"',
+          additions: 1,
+          deletions: 1,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(listLast.ok).toBe(true);
+    if (!listLast.ok) return;
+    expect(listLast.value.files[0]!.patchStatus).toBe('available');
+    expect(listLast.value.files[0]!.patch).toContain('visible-list-last');
+  });
+
+  it('handles old-only and interleaved folded key candidates', () => {
+    const oldOnly = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/old-only-folded.ts',
+          patch: '@@ -1,3 +1,1 @@\n-  "password"\n+  "ordinary"\n  :\n-  "sentinel-old-only-folded"',
+          additions: 1,
+          deletions: 2,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(oldOnly.ok).toBe(true);
+    if (!oldOnly.ok) return;
+    expect(oldOnly.value.files[0]!.patchStatus).toBe('omitted');
+    expect(JSON.stringify(oldOnly.value).includes('sentinel-old-only-folded')).toBe(false);
+  });
+
   it('omits an object start on a sensitive key line', () => {
     const parsed = projectNativeTurnSnapshot({
       data: [

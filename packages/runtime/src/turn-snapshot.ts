@@ -98,7 +98,7 @@ function safeRelativePath(value: unknown): string | null {
 }
 
 const JSON_SECRET_KEY = /("(?:[^"\\]|\\.)*(?:authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?token)[^"]*"|'(?:[^'\\]|\\.)*(?:authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?token)[^']*')\s*:/i;
-const JSON_SECRET_KEY_ONLY = /(?:^|\s)(?:"(?:[^"\\]|\\.)*(?:authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?token)[^"]*"|'(?:[^'\\]|\\.)*(?:authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?token)[^']*')\s*$/i;
+const JSON_SECRET_KEY_CANDIDATE = /(?:^|[\s{,])(?:"(?:[^"\\]|\\.)*(?:authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?token)[^"]*"|'(?:[^'\\]|\\.)*(?:authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?token)[^']*')\s*$/i;
 
 function simpleScalarLength(value: string): number | null {
   const text = value.trim();
@@ -139,6 +139,8 @@ function redactCrossLineJsonSecrets(value: string): {
 } {
   let oldPending = false;
   let newPending = false;
+  let oldCandidate = false;
+  let newCandidate = false;
   const lines = value.split('\n');
   const output: string[] = [];
   for (const line of lines) {
@@ -157,8 +159,24 @@ function redactCrossLineJsonSecrets(value: string): {
       ) {
         return { text: value, ambiguous: true };
       }
+      oldCandidate = false;
+      newCandidate = false;
       output.push(line);
       continue;
+    }
+    if (
+      (oldCandidate && oldSide) ||
+      (newCandidate && newSide)
+    ) {
+      if (content.trim() === '') {
+        output.push(line);
+        continue;
+      }
+      if (content.trimStart().startsWith(':')) {
+        return { text: value, ambiguous: true };
+      }
+      if (oldSide) oldCandidate = false;
+      if (newSide) newCandidate = false;
     }
     if (
       (oldPending && oldSide) ||
@@ -176,9 +194,6 @@ function redactCrossLineJsonSecrets(value: string): {
       if (newSide) newPending = false;
       continue;
     }
-    if (JSON_SECRET_KEY_ONLY.test(content)) {
-      return { text: value, ambiguous: true };
-    }
     const key = JSON_SECRET_KEY.exec(content);
     if (key !== null) {
       const afterKey = content.slice(key.index + key[0].length);
@@ -195,6 +210,10 @@ function redactCrossLineJsonSecrets(value: string): {
       const valueStart = content.length - afterKey.length + (afterKey.length - trimmed.length);
       output.push(`${prefix}${content.slice(0, valueStart)}[REDACTED]`);
       continue;
+    }
+    if (JSON_SECRET_KEY_CANDIDATE.test(content)) {
+      if (oldSide) oldCandidate = true;
+      if (newSide) newCandidate = true;
     }
     output.push(line);
   }
