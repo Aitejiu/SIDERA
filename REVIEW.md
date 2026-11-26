@@ -84,7 +84,7 @@ Multica对齐仍逐轮使用原始初始化消息全文及有界brief、对应�
 
 ## 5. Main 接手与持续改进
 
-模块ACCEPT由Reviewer直接通知Main并同步原Executor；普通REPAIR/补证只回原Executor；STOP_SCOPE、NEEDS_USER和已到停点仍未闭合的阻断直接通知Main并同步Executor。结果包含完整判定/发现/固定commit与证据。Executor提交实现交付包是补充材料，不能成为Main获知模块审查完成的唯一通道。
+模块ACCEPT由Reviewer直接通知Main并同步原Executor；普通REPAIR/补证回原Executor，投递失败或状态未知时由回调交Main核对，不强行回答阻塞中的弹窗。STOP_SCOPE、NEEDS_USER和已到停点仍未闭合的阻断直接通知Main并同步Executor。结果包含完整判定/发现/固定commit与证据。Executor提交实现交付包是补充材料，不能成为Main获知模块审查完成的唯一通道。
 
 只读Reviewer在最终回复完整输出，由本次CLI参数预置的原生完成回调按上述结果保存/路由，见[通知说明](docs/private/development/reviewer-notifications.md)。Main按registry中的稳定原生会话ID收件，不依赖旧终端地址。内部角色通知不外发；不在沙箱内运行hc、不放宽权限、不新增模型角色或长期等待进程。通道预检不算代码审查；以各收件人的真实回执为准，失败不假称已交接。
 
