@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -34,6 +35,13 @@ import {
 } from './attachmentStorage.js';
 import { ChatComposer } from './ChatComposer.js';
 import { ChatMarkdown, ChatCopyButton } from './ChatMarkdown.js';
+import type {
+  ExecutionTrace,
+  TraceItem,
+  TracePreview,
+  TraceTool,
+  TraceUsage
+} from './trace.js';
 import { ChatSettingsDialog } from './ChatSettingsDialog.js';
 import { ChatRolePicker, roleSwitchEligibility } from './ChatRolePicker.js';
 import {
@@ -640,6 +648,294 @@ function LocalCommandCard({ entry }: { readonly entry: LocalCommandEntry }) {
   );
 }
 
+
+const TRACE_BATCH = 24;
+
+function tracePreviewLabel(state: TracePreview['state']): string {
+  switch (state) {
+    case 'available':
+      return '可用';
+    case 'truncated':
+      return '已截断';
+    case 'omitted':
+      return '已省略';
+    case 'redacted':
+      return '已脱敏';
+    default:
+      return '未提供';
+  }
+}
+
+function traceToolStatusLabel(status: TraceTool['status']): string {
+  switch (status) {
+    case 'pending':
+      return '待处理';
+    case 'in_progress':
+      return '进行中';
+    case 'completed':
+      return '完成';
+    case 'failed':
+      return '失败';
+    default:
+      return '状态未知';
+  }
+}
+
+function TraceCopyButton({ source, label }: { readonly source: string; readonly label: string }) {
+  const [status, setStatus] = useState<'idle' | 'copied' | 'error'>('idle');
+  const copy = async (): Promise<void> => {
+    try {
+      await navigator.clipboard.writeText(source);
+      setStatus('copied');
+    } catch {
+      setStatus('error');
+    }
+  };
+  return (
+    <span className="trace-copy">
+      <button
+        type="button"
+        className="trace-copy__button"
+        aria-label={status === 'copied' ? `已复制${label}` : `复制${label}`}
+        title={status === 'copied' ? `已复制${label}` : `复制${label}`}
+        onClick={() => void copy()}
+      >
+        {status === 'copied' ? '已复制' : '复制'}
+      </button>
+      {status === 'error' ? <span role="alert">复制失败</span> : null}
+    </span>
+  );
+}
+
+function TracePreviewView({
+  preview,
+  label
+}: {
+  readonly preview: TracePreview;
+  readonly label: string;
+}) {
+  return (
+    <div className="trace-preview">
+      <div className="trace-preview__heading">
+        <span>{label}</span>
+        <span className="trace-preview__state">{tracePreviewLabel(preview.state)}</span>
+        {preview.format === 'json' && preview.state === 'available' ? (
+          <span className="trace-preview__format">JSON</span>
+        ) : null}
+      </div>
+      {preview.text === null ? (
+        <p className="trace-preview__empty">
+          {preview.state === 'omitted'
+            ? `内容已省略${preview.reason === 'content_limit_exceeded' ? '（超出展示限制）' : ''}`
+            : '未提供'}
+        </p>
+      ) : (
+        <>
+          <pre className="trace-preview__text">{preview.text}</pre>
+          <TraceCopyButton source={preview.text} label={`${label}预览`} />
+        </>
+      )}
+    </div>
+  );
+}
+
+function TraceToolView({ tool }: { readonly tool: TraceTool }) {
+  return (
+    <details className="trace-tool">
+      <summary>
+        <span className="trace-tool__name">{tool.name}</span>
+        <span className={`trace-tool__status trace-tool__status--${tool.status}`}>
+          {traceToolStatusLabel(tool.status)}
+        </span>
+        <span className="trace-tool__identity">
+          {tool.identity === 'missing'
+            ? '身份缺失'
+            : tool.identity === 'ambiguous'
+              ? '归属不明确'
+              : '真实调用 ID'}
+        </span>
+      </summary>
+      <div className="trace-tool__body">
+        {tool.toolCallId === null ? (
+          <p className="trace-note">没有真实 toolCallId；此记录不与其他片段合并。</p>
+        ) : (
+          <p className="trace-note">
+            调用 ID：<code>{tool.toolCallId}</code>
+          </p>
+        )}
+        {tool.identity === 'ambiguous' ? (
+          <p className="trace-note">同一 ID 存在多个 assistant 归属，未跨归属合并。</p>
+        ) : null}
+        {tool.startMissing ? <p className="trace-note">开始记录缺失；不补造开始。</p> : null}
+        {tool.resultMissing ? <p className="trace-note">结果未提供；不把执行成功当作工具成功。</p> : null}
+        <p className="trace-note">已加载 {tool.fragments.length} 条工具记录。</p>
+        <TracePreviewView preview={tool.input} label="输入" />
+        <TracePreviewView preview={tool.output} label="输出" />
+        <TracePreviewView preview={tool.error} label="错误" />
+      </div>
+    </details>
+  );
+}
+
+function TraceEventView({ event }: { readonly event: Extract<TraceItem, { kind: 'event' }>['event'] }) {
+  return (
+    <div className={`trace-event trace-event--${event.kind}`}>
+      <div className="trace-event__heading">
+        <span>{event.label}</span>
+        {event.recordCount > 1 ? <small>{event.recordCount} 条记录</small> : null}
+      </div>
+      {event.preview ? <TracePreviewView preview={event.preview} label="内容" /> : null}
+    </div>
+  );
+}
+
+function TraceUsageView({ usage }: { readonly usage: TraceUsage | null }) {
+  if (usage === null) {
+    return <p className="trace-note">原生用量：未提供。</p>;
+  }
+  const source =
+    usage.source === 'reconciled'
+      ? '对账补全'
+      : usage.source === 'usage'
+        ? '原生用量事件'
+        : '状态记录';
+  return (
+    <div className="trace-usage">
+      <h3>原生报告用量</h3>
+      <p className="trace-note">
+        来源：{source}
+        {usage.gap ? '（存在流缺口，缺失字段不补 0）' : ''}
+      </p>
+      {usage.tokens ? (
+        <dl className="trace-usage__list">
+          {usage.tokens.input !== undefined ? (
+            <div><dt>输入</dt><dd>{usage.tokens.input}</dd></div>
+          ) : null}
+          {usage.tokens.output !== undefined ? (
+            <div><dt>输出</dt><dd>{usage.tokens.output}</dd></div>
+          ) : null}
+          {usage.tokens.reasoning !== undefined ? (
+            <div><dt>推理</dt><dd>{usage.tokens.reasoning}</dd></div>
+          ) : null}
+          {usage.tokens.cacheRead !== undefined ? (
+            <div><dt>缓存读取</dt><dd>{usage.tokens.cacheRead}</dd></div>
+          ) : null}
+          {usage.tokens.cacheWrite !== undefined ? (
+            <div><dt>缓存写入</dt><dd>{usage.tokens.cacheWrite}</dd></div>
+          ) : null}
+        </dl>
+      ) : null}
+      {usage.cost !== undefined ? (
+        <p className="trace-note">费用：{String(usage.cost)}（币种未提供）</p>
+      ) : null}
+    </div>
+  );
+}
+
+function TraceModelView({ snapshot }: { readonly snapshot: ExecutionSnapshot | undefined }) {
+  if (snapshot === undefined) {
+    return <p className="trace-note">请求/实际模型：执行信息未加载。</p>;
+  }
+  const requested = snapshot.requestedModel;
+  const reported = snapshot.reportedModel;
+  return (
+    <div className="trace-model">
+      <h3>模型</h3>
+      <p>
+        请求：{requested.providerId} / {requested.modelId}
+        {requested.variant ? ` · ${requested.variant}` : ''}
+      </p>
+      <p>
+        实际：{reported
+          ? `${reported.providerId} / ${reported.modelId}${reported.variant ? ` · ${reported.variant}` : ''}`
+          : '未核验'}
+      </p>
+    </div>
+  );
+}
+
+export function ExecutionTracePanel({
+  trace,
+  snapshot
+}: {
+  readonly trace: ExecutionTrace;
+  readonly snapshot: ExecutionSnapshot | undefined;
+}) {
+  const [open, setOpen] = useState(false);
+  const [limit, setLimit] = useState(TRACE_BATCH);
+  const panelId = useId();
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const toggle = (): void => {
+    const next = !open;
+    setOpen(next);
+    if (!next) triggerRef.current?.focus();
+    setLimit(TRACE_BATCH);
+  };
+  const visible = trace.items.slice(0, limit);
+  return (
+    <div className="execution-trace-entry">
+      <button
+        type="button"
+        ref={triggerRef}
+        className="execution-trace-trigger"
+        aria-expanded={open}
+        aria-controls={panelId}
+        onClick={toggle}
+      >
+        <Terminal size={14} aria-hidden="true" />
+        执行记录
+        {trace.recordCount > 0 ? ` · ${trace.recordCount}` : ''}
+      </button>
+      {open ? (
+        <section id={panelId} className="execution-trace" aria-label="执行记录">
+          <div className="execution-trace__heading">
+            <div>
+              <strong>执行记录</strong>
+              <p className="trace-note">
+                仅显示本 Chat 已加载的公开记录；不是完整原生 Trace。
+              </p>
+            </div>
+            <button type="button" className="quiet-button" onClick={toggle}>
+              收起
+            </button>
+          </div>
+          {trace.hasGap ? <p className="trace-note">包含对账补全/流缺口记录。</p> : null}
+          {trace.hasUnknown ? <p className="trace-note">包含未识别记录；不显示原始数据。</p> : null}
+          {trace.terminalOutcome === null ? (
+            <p className="trace-note">尚无终态记录。</p>
+          ) : (
+            <p className="trace-note">终态：{trace.terminalOutcome}</p>
+          )}
+          {trace.items.length === 0 ? (
+            <p className="trace-note">该轮没有已加载的公开执行记录。</p>
+          ) : (
+            <div className="trace-items">
+              {visible.map((item) =>
+                item.kind === 'tool' ? (
+                  <TraceToolView key={item.tool.key} tool={item.tool} />
+                ) : (
+                  <TraceEventView key={item.event.key} event={item.event} />
+                )
+              )}
+            </div>
+          )}
+          {limit < trace.items.length ? (
+            <button
+              type="button"
+              className="quiet-button"
+              onClick={() => setLimit((value) => value + TRACE_BATCH)}
+            >
+              显示更多（剩余 {trace.items.length - limit}）
+            </button>
+          ) : null}
+          <TraceUsageView usage={trace.usage} />
+          <TraceModelView snapshot={snapshot} />
+        </section>
+      ) : null}
+    </div>
+  );
+}
+
 function ExecutionFacts({ snapshot }: { readonly snapshot: ExecutionSnapshot | undefined }) {
   if (!snapshot) return null;
   const requested = snapshot.requestedModel;
@@ -1115,14 +1411,26 @@ function ChatMessages({
                           工具活动 · {assistant.tools.length}
                         </summary>
                         <ul className="tool-list">
-                          {assistant.tools.map((tool) => (
+                          {assistant.tools.slice(0, 6).map((tool) => (
                             <li key={tool.id}>
                               <span>{tool.name}</span>
                               <small>
-                                {tool.ok === true ? '成功' : tool.ok === false ? '失败' : '进行中'}
+                                {tool.status === 'unknown'
+                                  ? '状态未知'
+                                  : tool.ok === true || tool.status === 'ok'
+                                    ? '成功'
+                                    : tool.ok === false || tool.status === 'failed'
+                                      ? '失败'
+                                      : '进行中'}
                               </small>
                             </li>
                           ))}
+                          {assistant.tools.length > 6 ? (
+                            <li className="tool-list__more">
+                              <span>还有 {assistant.tools.length - 6} 个工具</span>
+                              <small>在「执行记录」中查看</small>
+                            </li>
+                          ) : null}
                         </ul>
                       </details>
                     ) : null}
@@ -1287,15 +1595,13 @@ function ChatMessages({
                       {assistant.text ? (
                         <ChatCopyButton source={assistant.text} kind="reply" />
                       ) : null}
-                      {assistant.usage ? (
-                        <details className="usage-block">
-                          <summary>用量</summary>
-                          <pre>{JSON.stringify(assistant.usage, null, 2)}</pre>
-                        </details>
-                      ) : null}
                       <ExecutionFacts snapshot={executionModels[assistant.executionId]} />
                       <span>{formatTime(turn.input.updatedAt)}</span>
                     </div>
+                    <ExecutionTracePanel
+                      trace={assistant.trace}
+                      snapshot={executionModels[assistant.executionId]}
+                    />
                   </div>
                 </article>
               ) : null}

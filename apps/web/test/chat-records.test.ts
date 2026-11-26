@@ -304,6 +304,49 @@ describe('chat timeline projection', () => {
     expect(tools).toEqual([{ id: 'call-1', name: 'read', status: 'failed', ok: false }]);
   });
 
+  it('carries the read-only execution trace and observed usage into the assistant turn', () => {
+    const timeline = buildChatTimeline(
+      [input('trace', 1, 'exec-trace')],
+      [
+        record(
+          1,
+          'tool.start',
+          { toolCallId: 'tc-1', name: 'read', input: { path: 'a.txt' } },
+          'exec-trace'
+        ),
+        record(
+          2,
+          'tool.result',
+          { toolCallId: 'tc-1', ok: true, content: [{ type: 'text', text: 'ok' }] },
+          'exec-trace'
+        ),
+        record(
+          3,
+          'status',
+          {
+            reconciled: true,
+            gap: 'stream_gap',
+            usage: { tokens: { input: 3, output: 0 }, cost: 0 }
+          },
+          'exec-trace'
+        ),
+        record(4, 'terminal', { outcome: 'succeeded' }, 'exec-trace')
+      ]
+    );
+    const assistant = timeline.turns[0]?.assistant;
+    expect(assistant?.tools).toEqual([
+      { id: 'tc-1', name: 'read', status: 'ok', ok: true }
+    ]);
+    expect(assistant?.trace.tools[0]?.output.text).toBe('ok');
+    expect(assistant?.trace.usage).toEqual({
+      tokens: { input: 3, output: 0 },
+      cost: 0,
+      source: 'reconciled',
+      gap: true
+    });
+    expect(assistant?.trace.terminalOutcome).toBe('succeeded');
+  });
+
   it('exposes safe approval action, resources and message while pending', () => {
     const timeline = buildChatTimeline(
       [input('approval', 1, 'exec-approval')],

@@ -6,6 +6,8 @@ import type {
   ChatRecord,
   ExecutionState
 } from './types.js';
+import { buildExecutionTrace } from './trace.js';
+import type { ExecutionTrace } from './trace.js';
 
 export interface ToolActivity {
   readonly id: string;
@@ -33,7 +35,7 @@ export interface AssistantTurn {
   readonly approval: ApprovalPrompt | null;
   readonly approvalRecord: ApprovalPrompt | null;
   readonly terminalOutcome: string | null;
-  readonly usage: Readonly<Record<string, unknown>> | null;
+  readonly trace: ExecutionTrace;
   readonly isRunning: boolean;
 }
 
@@ -421,7 +423,10 @@ export function approvalStatusFor(
 function buildAssistant(input: ChatInput, records: readonly ChatRecord[]): AssistantTurn | null {
   if (!input.executionId) return null;
   const executionRecords = records
-    .filter((record) => record.executionId === input.executionId)
+    .filter(
+      (record) =>
+        record.chatId === input.chatId && record.executionId === input.executionId
+    )
     .sort(byRuntimeOrder);
   if (executionRecords.length === 0) return null;
 
@@ -474,36 +479,20 @@ function buildAssistant(input: ChatInput, records: readonly ChatRecord[]): Assis
   }
   const reply = replySegments.map((key) => replyById.get(key) ?? '').join('');
 
-  const tools = new Map<string, ToolActivity>();
-  for (const record of executionRecords) {
-    if (!record.kind.startsWith('tool.')) continue;
-    const data = recordData(record);
-    const id =
-      text(data.toolCallId) ||
-      text(data.callId) ||
-      text(data.id) ||
-      `${record.kind}:${record.sequence}`;
-    const existing = tools.get(id);
-    const name = text(data.name) || text(data.tool) || existing?.name || '工具';
-    if (record.kind === 'tool.result') {
-      const ok = data.ok === true ? true : data.ok === false ? false : null;
-      tools.set(id, {
-        id,
-        name,
-        status: ok === true ? 'ok' : ok === false ? 'failed' : 'result',
-        ok
-      });
-    } else {
-      tools.set(id, {
-        id,
-        name,
-        status: existing?.status === 'ok' || existing?.status === 'failed'
-          ? existing.status
-          : 'running',
-        ok: existing?.ok ?? null
-      });
-    }
-  }
+  const trace = buildExecutionTrace(executionRecords, input.executionId, undefined, input.chatId);
+  const tools: readonly ToolActivity[] = trace.tools.map((tool) => ({
+    id: tool.toolCallId ?? tool.key,
+    name: tool.name,
+    status:
+      tool.status === 'completed'
+        ? 'ok'
+        : tool.status === 'failed'
+          ? 'failed'
+          : tool.status === 'in_progress' || tool.status === 'pending'
+            ? 'running'
+            : tool.status,
+    ok: tool.ok
+  }));
 
   const latestApproval = [...executionRecords]
     .reverse()
@@ -515,19 +504,6 @@ function buildAssistant(input: ChatInput, records: readonly ChatRecord[]): Assis
     .reverse()
     .find((record) => record.kind === 'terminal');
   const terminalOutcome = terminal ? text(recordData(terminal).outcome) || null : null;
-
-  const usageRecord = [...executionRecords]
-    .reverse()
-    .find(
-      (record) =>
-        record.kind === 'usage' ||
-        (record.kind === 'status' && recordData(record).usage !== undefined)
-    );
-  const usageValue = usageRecord ? recordData(usageRecord).usage : undefined;
-  const usage =
-    usageValue && typeof usageValue === 'object'
-      ? (usageValue as Readonly<Record<string, unknown>>)
-      : null;
 
   const isRunning =
     terminalOutcome === null &&
@@ -542,7 +518,7 @@ function buildAssistant(input: ChatInput, records: readonly ChatRecord[]): Assis
     approval,
     approvalRecord,
     terminalOutcome,
-    usage,
+    trace,
     isRunning
   };
 }

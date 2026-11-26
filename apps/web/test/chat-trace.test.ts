@@ -1,0 +1,348 @@
+// @vitest-environment jsdom
+import '@testing-library/jest-dom/vitest';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { createElement } from 'react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { ExecutionTracePanel } from '../src/features/chat/ChatWorkspace.js';
+import { buildExecutionTrace, previewOf } from '../src/features/chat/trace.js';
+import type { ChatRecord, ExecutionSnapshot } from '../src/features/chat/types.js';
+
+const at = '2026-11-26T00:00:00.000Z';
+const executionId = 'exec-1';
+const otherExecution = 'exec-2';
+
+function record(
+  runtimeSequence: number,
+  kind: string,
+  data: Readonly<Record<string, unknown>>,
+  execution = executionId
+): ChatRecord {
+  return {
+    chatId: 'chat-1',
+    sequence: runtimeSequence,
+    executionId: execution,
+    runtimeSequence,
+    kind,
+    data,
+    createdAt: at
+  };
+}
+
+function snapshot(overrides: Partial<ExecutionSnapshot> = {}): ExecutionSnapshot {
+  return {
+    contractVersion: 'workbench.v1',
+    executionId,
+    runtimeId: 'runtime-1',
+    state: 'succeeded',
+    requestedModel: { providerId: 'fixture', modelId: 'requested', variant: 'max' },
+    lastEventSequence: 10,
+    ...overrides
+  };
+}
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+describe('W12 execution trace projection', () => {
+  it('merges only the exact real toolCallId and preserves terminal status', () => {
+    const trace = buildExecutionTrace(
+      [
+        record(1, 'tool.start', {
+          assistantMessageId: 'msg-1',
+          toolCallId: 'tc-real',
+          name: 'read',
+          input: { path: 'a.txt' }
+        }),
+        record(2, 'tool.update', {
+          assistantMessageId: 'msg-1',
+          toolCallId: 'tc-real',
+          metadata: { progress: 1 }
+        }),
+        record(3, 'tool.result', {
+          assistantMessageId: 'msg-1',
+          toolCallId: 'tc-real',
+          ok: true,
+          content: [{ type: 'text', text: 'done' }]
+        })
+      ],
+      executionId
+    );
+    expect(trace.tools).toHaveLength(1);
+    expect(trace.tools[0]).toMatchObject({
+      toolCallId: 'tc-real',
+      name: 'read',
+      status: 'completed',
+      ok: true,
+      identity: 'exact',
+      startMissing: false,
+      resultMissing: false
+    });
+    expect(trace.tools[0]!.input).toMatchObject({ state: 'available', format: 'json' });
+    expect(trace.tools[0]!.input.text).toContain('a.txt');
+    expect(trace.tools[0]!.output).toMatchObject({ state: 'available', text: 'done' });
+  });
+
+  it('keeps same-name calls with different real IDs separate', () => {
+    const trace = buildExecutionTrace(
+      [
+        record(1, 'tool.start', { toolCallId: 'tc-a', name: 'read' }),
+        record(2, 'tool.start', { toolCallId: 'tc-b', name: 'read' })
+      ],
+      executionId
+    );
+    expect(trace.tools).toHaveLength(2);
+    expect(trace.tools.map((tool) => tool.toolCallId).sort()).toEqual(['tc-a', 'tc-b']);
+  });
+
+  it('does not merge the same ID across executions', () => {
+    const trace = buildExecutionTrace(
+      [
+        record(1, 'tool.start', { toolCallId: 'tc-shared', name: 'read' }),
+        record(1, 'tool.result', { toolCallId: 'tc-shared', ok: true }, otherExecution)
+      ],
+      executionId
+    );
+    expect(trace.tools).toHaveLength(1);
+    expect(trace.tools[0]!.fragments).toHaveLength(1);
+  });
+
+  it('does not merge the same ID from another Chat', () => {
+    const trace = buildExecutionTrace(
+      [
+        record(1, 'tool.start', { toolCallId: 'tc-chat', name: 'read' }),
+        { ...record(1, 'tool.result', { toolCallId: 'tc-chat', ok: true }), chatId: 'chat-2' }
+      ],
+      executionId,
+      undefined,
+      'chat-1'
+    );
+    expect(trace.tools).toHaveLength(1);
+    expect(trace.tools[0]!.fragments).toHaveLength(1);
+    expect(trace.tools[0]!.resultMissing).toBe(true);
+  });
+
+  it('splits conflicting assistant identities and leaves ambiguous fragments separate', () => {
+    const trace = buildExecutionTrace(
+      [
+        record(1, 'tool.start', { assistantMessageId: 'msg-a', toolCallId: 'tc-shared', name: 'read' }),
+        record(2, 'tool.result', { assistantMessageId: 'msg-b', toolCallId: 'tc-shared', ok: true }),
+        record(3, 'tool.result', { toolCallId: 'tc-shared', ok: false })
+      ],
+      executionId
+    );
+    expect(trace.tools).toHaveLength(3);
+    expect(trace.tools.filter((tool) => tool.identity === 'exact')).toHaveLength(2);
+    expect(trace.tools.filter((tool) => tool.identity === 'ambiguous')).toHaveLength(1);
+  });
+
+  it('uses the unique compatible assistant identity when one fragment omits it', () => {
+    const trace = buildExecutionTrace(
+      [
+        record(1, 'tool.start', { assistantMessageId: 'msg-a', toolCallId: 'tc-one', name: 'read' }),
+        record(2, 'tool.result', { toolCallId: 'tc-one', ok: true })
+      ],
+      executionId
+    );
+    expect(trace.tools).toHaveLength(1);
+    expect(trace.tools[0]).toMatchObject({ identity: 'exact', assistantMessageId: 'msg-a' });
+  });
+
+  it('never invents or merges identity when the native ID is missing', () => {
+    const trace = buildExecutionTrace(
+      [
+        record(1, 'tool.start', { name: 'read', input: 'a' }),
+        record(2, 'tool.result', { name: 'read', ok: true, content: 'b' })
+      ],
+      executionId
+    );
+    expect(trace.tools).toHaveLength(2);
+    expect(trace.tools.every((tool) => tool.identity === 'missing')).toBe(true);
+    expect(new Set(trace.tools.map((tool) => tool.key)).size).toBe(2);
+    expect(trace.tools.some((tool) => tool.toolCallId !== null)).toBe(false);
+  });
+
+  it('does not regress a result that appears before its start or duplicate page rows', () => {
+    const trace = buildExecutionTrace(
+      [
+        record(3, 'tool.result', { toolCallId: 'tc-late', ok: false }),
+        record(1, 'tool.start', { toolCallId: 'tc-late', name: 'read' }),
+        record(1, 'tool.start', { toolCallId: 'tc-late', name: 'duplicate' })
+      ],
+      executionId
+    );
+    expect(trace.tools).toHaveLength(1);
+    expect(trace.tools[0]).toMatchObject({
+      status: 'failed',
+      ok: false,
+      startMissing: false,
+      resultMissing: false
+    });
+    expect(trace.tools[0]!.fragments).toHaveLength(2);
+  });
+
+  it('distinguishes missing, available zero/false/empty, truncated, omitted and redacted previews', () => {
+    expect(previewOf(undefined)).toMatchObject({ state: 'missing', text: null });
+    expect(previewOf(0)).toMatchObject({ state: 'available', text: '0' });
+    expect(previewOf(false)).toMatchObject({ state: 'available', text: 'false' });
+    expect(previewOf('')).toMatchObject({ state: 'available', text: '' });
+    expect(previewOf('abc…[truncated]')).toMatchObject({
+      state: 'truncated',
+      reason: 'content_truncated'
+    });
+    expect(previewOf({ truncated: true, preview: '{"a":1}' })).toMatchObject({
+      state: 'truncated',
+      format: 'json'
+    });
+    expect(previewOf('[OMITTED]')).toMatchObject({
+      state: 'omitted',
+      text: null,
+      reason: 'content_omitted'
+    });
+    expect(previewOf('[REDACTED]')).toMatchObject({
+      state: 'redacted',
+      text: '[REDACTED]'
+    });
+    expect(previewOf({ nested: '[REDACTED]', safe: 'visible' }).text).toContain('[REDACTED]');
+  });
+
+  it('does not render unknown record data or an unprojected secret sentinel', () => {
+    const trace = buildExecutionTrace(
+      [
+        record(1, 'unknown', { secret: 'SENTINEL_DO_NOT_RENDER', headers: 'x' }),
+        record(2, 'tool.start', {
+          toolCallId: 'tc-secret',
+          name: 'read',
+          input: '[REDACTED]'
+        })
+      ],
+      executionId
+    );
+    expect(trace.hasUnknown).toBe(true);
+    expect(JSON.stringify(trace)).not.toContain('SENTINEL_DO_NOT_RENDER');
+    expect(trace.tools[0]!.input).toMatchObject({ state: 'redacted' });
+  });
+
+  it('reads observed usage only, preserves zero, and does not sum cumulative snapshots', () => {
+    const first = buildExecutionTrace(
+      [
+        record(1, 'status', {
+          reconciled: true,
+          gap: 'stream_gap',
+          usage: { tokens: { input: 10, output: 0, reasoning: 0, cache: { read: 2 } }, cost: 0 }
+        })
+      ],
+      executionId
+    );
+    expect(first.usage).toEqual({
+      tokens: { input: 10, output: 0, reasoning: 0, cacheRead: 2 },
+      cost: 0,
+      source: 'reconciled',
+      gap: true
+    });
+    const last = buildExecutionTrace(
+      [
+        record(1, 'status', { usage: { tokens: { input: 10 } } }),
+        record(2, 'status', { usage: { tokens: { input: 20 } } })
+      ],
+      executionId
+    );
+    expect(last.usage?.tokens?.input).toBe(20);
+    expect(last.usage?.tokens).not.toHaveProperty('output');
+    expect(buildExecutionTrace([record(1, 'status', {})], executionId).usage).toBeNull();
+  });
+
+  it('keeps requested and reported model separate and never backfills reported', () => {
+    const missing = buildExecutionTrace([], executionId, snapshot());
+    expect(missing.requestedModel).toEqual({
+      providerId: 'fixture',
+      modelId: 'requested',
+      variant: 'max'
+    });
+    expect(missing.reportedModel).toBeUndefined();
+    const reported = buildExecutionTrace(
+      [],
+      executionId,
+      snapshot({ reportedModel: { providerId: 'fixture', modelId: 'reported' } })
+    );
+    expect(reported.reportedModel).toEqual({ providerId: 'fixture', modelId: 'reported' });
+  });
+
+  it('keeps event order, compact reply/reasoning and gap/terminal facts', () => {
+    const trace = buildExecutionTrace(
+      [
+        record(1, 'reply.delta', { assistantMessageId: 'msg-1', delta: 'a' }),
+        record(2, 'reply.delta', { assistantMessageId: 'msg-1', delta: 'b' }),
+        record(3, 'reasoning.delta', { assistantMessageId: 'msg-1', delta: 'think' }),
+        record(4, 'status', { phase: 'running' }),
+        record(5, 'status', { reconciled: true, gap: 'stream_gap', finalText: 'final' }),
+        record(6, 'terminal', { outcome: 'succeeded' })
+      ],
+      executionId
+    );
+    expect(trace.events.find((event) => event.kind === 'reply')?.preview?.text).toBe('ab');
+    expect(trace.events.find((event) => event.kind === 'reasoning')?.preview?.text).toBe('think');
+    expect(trace.hasGap).toBe(true);
+    expect(trace.terminalOutcome).toBe('succeeded');
+    expect(trace.items.map((item) => (item.kind === 'event' ? item.event.order : item.tool.firstSequence))).toEqual([
+      1, 3, 4, 5, 6
+    ]);
+  });
+
+  it('shows long traces in bounded batches without losing real rows', () => {
+    const records = Array.from({ length: 30 }, (_, index) =>
+      record(1 + index, 'tool.start', {
+        toolCallId: `tc-${index}`,
+        name: `tool-${index}`
+      })
+    );
+    const trace = buildExecutionTrace(records, executionId);
+    render(createElement(ExecutionTracePanel, { trace, snapshot: snapshot() }));
+    fireEvent.click(screen.getByRole('button', { name: /执行记录/ }));
+    expect(screen.getByText('tool-23')).toBeVisible();
+    expect(screen.queryByText('tool-24')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /显示更多/ }));
+    expect(screen.getByText('tool-24')).toBeVisible();
+    expect(screen.getByText('tool-29')).toBeVisible();
+  });
+
+  it('does not render an unknown record payload in the panel', () => {
+    const trace = buildExecutionTrace(
+      [record(1, 'unknown', { secret: 'SENTINEL_DOM_LEAK', headers: 'x' })],
+      executionId
+    );
+    render(createElement(ExecutionTracePanel, { trace, snapshot: snapshot() }));
+    fireEvent.click(screen.getByRole('button', { name: /执行记录/ }));
+    expect(screen.queryByText(/SENTINEL_DOM_LEAK/)).not.toBeInTheDocument();
+    expect(screen.getByText(/未识别执行记录/)).toBeVisible();
+  });
+
+  it('renders an accessible trace trigger and copies only the visible bounded preview', () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText }
+    });
+    const trace = buildExecutionTrace(
+      [
+        record(1, 'tool.start', {
+          toolCallId: 'tc-copy',
+          name: 'read',
+          input: 'x'.repeat(20)
+        })
+      ],
+      executionId
+    );
+    render(createElement(ExecutionTracePanel, { trace, snapshot: snapshot() }));
+    const trigger = screen.getByRole('button', { name: /执行记录/ });
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(trigger);
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByRole('region', { name: '执行记录' })).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: '复制输入预览' }));
+    expect(writeText).toHaveBeenCalledWith('x'.repeat(20));
+    expect(screen.getByRole('button', { name: '收起' })).toBeVisible();
+  });
+});

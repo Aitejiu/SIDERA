@@ -4,7 +4,7 @@
 
 ## 所有权
 
-页面、交互、导航、客户端草稿和同源 API 消费。W06 提供本机桌面聊天外壳：宽侧栏、聊天列表、neutral/欢迎态、对象标签、真实聊天历史、SSE 续订、pending 编辑/撤回、stop/resume、设置覆盖、审批/失败/UNKNOWN 核对、rename/archive。W07 B 增加角色目录/详情（概览/工作/能力/设置）、Runtime 目录/详情、运行配置列表/详情与连接管理；W08 B1 增加 Skills 目录/详情、完整文件包树、UTF-8 编辑、手工 `SKILL.md` 草稿与本机目录导入；W08 B2 在角色能力页增加 Skill/MCP 精确修订绑定、MCP stdio/http 定义与 literal/MCP 凭据引用、既有 preparation 只读状态，以及凭据 usage 显示/创建与模型候选过滤。W11 B1 在既有聊天 composer 支持显式 standalone `/cd <path>` 作为有序 `directory_command`，使用现有 draft/pending/inputId 身份和权威 Chat 目录回读显示 queued/applied/rejected/unresolved；不解析、不枚举、不猜测路径。对象标签扩展为 chat/role/runtime/runtime-config/skill 的 `kind+id` 身份。完整 Trace、真实 MCP 连接/OAuth/工具清单仍未实现；Native 账号导入在 2.2.7 当前合同下不支持，只保留手工凭据录入。
+页面、交互、导航、客户端草稿和同源 API 消费。W06 提供本机桌面聊天外壳：宽侧栏、聊天列表、neutral/欢迎态、对象标签、真实聊天历史、SSE 续订、pending 编辑/撤回、stop/resume、设置覆盖、审批/失败/UNKNOWN 核对、rename/archive。W07 B 增加角色目录/详情（概览/工作/能力/设置）、Runtime 目录/详情、运行配置列表/详情与连接管理；W08 B1 增加 Skills 目录/详情、完整文件包树、UTF-8 编辑、手工 `SKILL.md` 草稿与本机目录导入；W08 B2 在角色能力页增加 Skill/MCP 精确修订绑定、MCP stdio/http 定义与 literal/MCP 凭据引用、既有 preparation 只读状态，以及凭据 usage 显示/创建与模型候选过滤。W11 B1 在既有聊天 composer 支持显式 standalone `/cd <path>` 作为有序 `directory_command`，使用现有 draft/pending/inputId 身份和权威 Chat 目录回读显示 queued/applied/rejected/unresolved；不解析、不枚举、不猜测路径。对象标签扩展为 chat/role/runtime/runtime-config/skill 的 `kind+id` 身份。W12-M1 增加 Chat-scoped 执行记录、真实工具详情和已报告用量/模型；完整 Native Trace、每轮文件差异/共享 Git 差异、真实 MCP 连接/OAuth/工具清单仍未实现；Native 账号导入在 2.2.7 当前合同下不支持，只保留手工凭据录入。
 
 ## 边界
 
@@ -102,3 +102,16 @@ The chat header menu adds `更换智能体` only while the authoritative Chat is
 A 200 `{data: receipt}` is validated against the persisted intent; it is not treated as the current role. The UI requires a same-Chat authoritative GET at or beyond the receipt revision: equal revision must name the target, later revision is displayed as the actual current state, lower revision stays pending. An unknown/mismatched receipt is reconciled only by the exact `chat.role_switched` record (operation, Chat, from/to, fromRevision/revision) plus authoritative Chat; a target roleId match alone does not settle. Definite contract refusals preserve the draft and selection; network/malformed outcomes keep the original tuple and offer explicit read-only check or same-ID replay, never an automatic resend or a new ID. `chat.role_switched` SSE/refresh triggers a Chat GET and never writes `roleId` directly from the event. Timeline assistant attribution uses only public `responsibleRole`; missing old attribution stays neutral and is never replaced with the current role.
 
 B1 Web engineering only: no Native/Provider/Session, no used-chat or cross-install switch, no new backend/schema/coordination layer, and no B2/used-session recovery.
+
+
+## W12-M1 execution trace and observed usage
+
+Each assistant turn with an execution exposes a keyboard-reachable `执行记录` button. Opening it uses only Chat records already loaded for that chat/execution and the already-associated `ExecutionSnapshot`; it performs no HTTP, Runtime observe/reconcile, persistence or arbitrary execution lookup. The panel says it is not a complete native Trace and uses only existing gap/unknown facts.
+
+`trace.ts` is the single read-only Web projection. It adapts the fixed SIDERA `5d9e7619` identity/order/terminal/legacy rules without sibling imports or Task/Worker/NativeRunEvent types. Tool calls merge only by a non-empty real `toolCallId` (and uniquely compatible `assistantMessageId`); missing/conflicting identities remain separate legacy/ambiguous rows. Records are ordered by `runtimeSequence`, deduplicated by that sequence; no duration is derived from Chat append time. Consecutive same-tool grouping and native duration remain deferred.
+
+Tool input/content/error render only values already projected by Runtime: available, visible text/JSON truncation, `[OMITTED]`, `[REDACTED]` and missing are distinct; copy copies only the current bounded preview. Unknown record data and native raw payloads are never printed. Reply/reasoning are compact public rows; approval remains the existing whitelist/card; terminal, gap and unknown are explicit.
+
+Observed usage comes from the last same-execution usage-bearing status/usage record (reconcile gap/live source distinguished); missing fields stay missing, explicit zero stays zero, and no currency is assumed when absent. Requested/reported model come from the associated ExecutionSnapshot; missing reported is `未核验`, never backfilled. No live usage, file-change/ownership or Git-diff UI is added.
+
+Long traces render in bounded batches with `显示更多`; the default chat renders only the button. This is a Web-only projection of existing public facts; no API, Server/Chat/Runtime, schema, dependency or native change was made.
