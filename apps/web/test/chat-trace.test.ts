@@ -308,6 +308,19 @@ describe('W12 execution trace projection', () => {
     expect(screen.getByText('tool-29')).toBeVisible();
   });
 
+  it('keeps unknown tool status separate from execution success', () => {
+    const trace = buildExecutionTrace(
+      [
+        record(1, 'tool.start', { toolCallId: 'tc-unknown', name: 'check' }),
+        record(2, 'tool.result', { toolCallId: 'tc-unknown', content: 'no status' }),
+        record(3, 'terminal', { outcome: 'succeeded' })
+      ],
+      executionId
+    );
+    expect(trace.tools[0]).toMatchObject({ status: 'unknown', ok: null, resultMissing: false });
+    expect(trace.terminalOutcome).toBe('succeeded');
+  });
+
   it('does not render an unknown record payload in the panel', () => {
     const trace = buildExecutionTrace(
       [record(1, 'unknown', { secret: 'SENTINEL_DOM_LEAK', headers: 'x' })],
