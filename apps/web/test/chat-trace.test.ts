@@ -284,6 +284,20 @@ describe('W12 execution trace projection', () => {
     expect(previewOf(`${'a'.repeat(8178)}${'😀'.repeat(2)}`).state).toBe('available');
   });
 
+  it('does not re-encode long prefixes when bounding a preview', () => {
+    const encoder = vi.spyOn(TextEncoder.prototype, 'encode');
+    try {
+      previewOf('x'.repeat(20000));
+      const encodedCharacters = encoder.mock.calls.reduce(
+        (total, [value]) => total + value.length,
+        0
+      );
+      expect(encodedCharacters).toBeLessThan(100);
+    } finally {
+      encoder.mockRestore();
+    }
+  });
+
   it('bounds the final displayed and copyable reply preview by UTF-8 bytes', () => {
     const trace = buildExecutionTrace(
       [
