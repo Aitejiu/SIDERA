@@ -62,6 +62,17 @@ function roleSwitchedRecord(sequence: number): ChatRecord {
   };
 }
 
+function inputSucceededRecord(sequence: number): ChatRecord {
+  return {
+    chatId: 'chat-1',
+    sequence,
+    kind: 'input.succeeded',
+    executionId: 'exec-1',
+    data: { inputId: 'input-1', status: 'succeeded' },
+    createdAt: '2026-11-18T00:00:01.000Z'
+  };
+}
+
 function directoryInput(inputId: string): ChatInput {
   return {
     chatId: 'chat-1',
@@ -188,6 +199,48 @@ describe('authoritative chat readback', () => {
     await waitFor(() => expect(chatCalls).toBeGreaterThanOrEqual(2));
     await waitFor(() => expect(hook.result.current.chat.roleId).toBe('role-2'));
     expect(inputCalls).toBe(1);
+    hook.unmount();
+  });
+
+  it('keeps an input refresh when a role event shares the same batch', async () => {
+    const nextChat: ChatSummary = {
+      ...chat,
+      roleId: 'role-2',
+      revision: 2,
+      updatedAt: '2026-11-18T00:00:02.000Z'
+    };
+    let chatCalls = 0;
+    let inputCalls = 0;
+    const onChatChanged = vi.fn();
+    vi.spyOn(chatApi, 'getChat').mockImplementation(async () => {
+      chatCalls += 1;
+      return nextChat;
+    });
+    vi.spyOn(chatApi, 'listInputs').mockImplementation(async () => {
+      inputCalls += 1;
+      return [];
+    });
+    vi.spyOn(chatApi, 'getRecords').mockResolvedValue({
+      records: [],
+      nextSequence: 0,
+      hasMore: false
+    });
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            `id: 1\ndata: ${JSON.stringify(inputSucceededRecord(1))}\n\n` +
+              `id: 2\ndata: ${JSON.stringify(roleSwitchedRecord(2))}\n\n`
+          )
+        );
+      }
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(stream, { status: 200 })));
+
+    const hook = renderHook(() => useChatData('chat-1', chat, onChatChanged));
+    await waitFor(() => expect(inputCalls).toBe(2));
+    await waitFor(() => expect(chatCalls).toBeGreaterThanOrEqual(2));
     hook.unmount();
   });
 

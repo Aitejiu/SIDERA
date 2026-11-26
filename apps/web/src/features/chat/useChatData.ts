@@ -42,6 +42,7 @@ export function useChatData(
   const chatReadSeqRef = useRef(0);
   const lastAppliedChatReadRef = useRef(0);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refreshInputsPendingRef = useRef(false);
   const pageEpochRef = useRef(0);
   const liveRef = useRef(false);
   const pageControllerRef = useRef<AbortController | null>(null);
@@ -117,12 +118,20 @@ export function useChatData(
         record.kind.startsWith('input.') ||
         record.kind === 'approval'
       ) {
+        if (record.kind !== 'chat.role_switched') {
+          // A batch may mix input/control records with a later role event; keep
+          // the input refresh required by the earlier record instead of letting
+          // the last record decide for the whole batch.
+          refreshInputsPendingRef.current = true;
+        }
         if (refreshTimerRef.current !== null) clearTimeout(refreshTimerRef.current);
         refreshTimerRef.current = setTimeout(() => {
           refreshTimerRef.current = null;
           if (!liveRef.current || pageEpochRef.current !== epoch) return;
+          const refreshInputsRequired = refreshInputsPendingRef.current;
+          refreshInputsPendingRef.current = false;
           void refreshChat(epoch).catch(() => undefined);
-          if (record.kind !== 'chat.role_switched') {
+          if (refreshInputsRequired) {
             void refreshInputs(epoch).catch(() => undefined);
           }
         }, 100);
@@ -184,6 +193,7 @@ export function useChatData(
       controller.abort();
       if (pageControllerRef.current === controller) pageControllerRef.current = null;
       if (pageEpochRef.current === epoch) pageEpochRef.current += 1;
+      refreshInputsPendingRef.current = false;
     };
   }, [chatId]);
 
@@ -199,6 +209,7 @@ export function useChatData(
     setError(null);
     setStreamState('loading');
     cursorRef.current = 0;
+    refreshInputsPendingRef.current = false;
   }, [chatId]);
 
   useEffect(() => {
@@ -352,6 +363,7 @@ export function useChatData(
         clearTimeout(refreshTimerRef.current);
         refreshTimerRef.current = null;
       }
+      refreshInputsPendingRef.current = false;
     };
   }, [chatId, applyChat, beginChatRead, scheduleRefresh, scheduleAuthorityReadback, generation]);
 

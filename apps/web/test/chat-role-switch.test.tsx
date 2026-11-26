@@ -10,7 +10,8 @@ import { ChatWorkspace } from '../src/features/chat/ChatWorkspace.js';
 import { roleSwitchEligibility } from '../src/features/chat/ChatRolePicker.js';
 import {
   clearRoleSwitchIntents,
-  getRoleSwitchIntent
+  getRoleSwitchIntent,
+  setRoleSwitchIntent
 } from '../src/features/chat/roleSwitchIntent.js';
 import type {
   ChatInput,
@@ -137,6 +138,20 @@ function roleSwitchRecord(operationId: string): ChatRecord {
     },
     createdAt: at
   };
+}
+
+function deferredGetChat(): {
+  readonly gates: Array<(chat: ChatSummary) => void>;
+  readonly calls: () => number;
+} {
+  let calls = 0;
+  const gates: Array<(chat: ChatSummary) => void> = [];
+  vi.spyOn(chatApi, 'getChat').mockImplementation(async () => {
+    calls += 1;
+    if (calls === 1) return currentChat;
+    return new Promise<ChatSummary>((resolve) => gates.push(resolve));
+  });
+  return { gates, calls: () => calls };
 }
 
 beforeEach(() => {
@@ -537,6 +552,166 @@ describe('first-turn role switch', () => {
     expect(switchSpy).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['queue_not_empty', 'unknown_pending', 'control_pending'])(
+    'settles the exact 409 %s refusal and unlocks',
+    async (code) => {
+      const switchSpy = vi
+        .spyOn(chatApi, 'switchChatRole')
+        .mockRejectedValue(new ApiError(409, code, `refused-${code}`));
+      render(<Harness />);
+      await openPicker();
+      fireEvent.click(screen.getByRole('radio', { name: /角色 B/ }));
+      fireEvent.click(screen.getByRole('button', { name: '确认更换' }));
+      await waitFor(() => expect(switchSpy).toHaveBeenCalledTimes(1));
+      await waitFor(() =>
+        expect(screen.getByRole('alert')).toHaveTextContent(`refused-${code}`)
+      );
+      expect(getRoleSwitchIntent(chatId)).toBeNull();
+      expect(screen.getByRole('button', { name: '发送消息' })).toBeEnabled();
+    }
+  );
+
+  it('does not settle a known reason code with the wrong HTTP status', async () => {
+    const switchSpy = vi
+      .spyOn(chatApi, 'switchChatRole')
+      .mockRejectedValue(new ApiError(403, 'revision_conflict', 'mismatched status'));
+    render(<Harness />);
+    await openPicker();
+    fireEvent.click(screen.getByRole('radio', { name: /角色 B/ }));
+    fireEvent.click(screen.getByRole('button', { name: '确认更换' }));
+    await waitFor(() => expect(switchSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(screen.getAllByText(/结果未确认/).length).toBeGreaterThan(0)
+    );
+    expect(getRoleSwitchIntent(chatId)?.phase).toBe('unknown');
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+  });
+
+  it('keeps the pending lock when the tuple cannot be removed after readback', async () => {
+    vi.spyOn(chatApi, 'switchChatRole').mockImplementation(async (_chatId, request) => {
+      currentChat = chatB;
+      return {
+        operationId: request.operationId,
+        chatId,
+        status: 'accepted',
+        fromRoleId: roleAId,
+        toRoleId: roleBId,
+        targetRoleRevision: 1,
+        runtimeId: 'runtime-1',
+        revision: 2
+      };
+    });
+    const originalRemove = Storage.prototype.removeItem;
+    let removeCalls = 0;
+    const removeSpy = vi
+      .spyOn(Storage.prototype, 'removeItem')
+      .mockImplementation(function (this: Storage, key: string) {
+        removeCalls += 1;
+        if (removeCalls === 1) throw new Error('quota');
+        originalRemove.call(this, key);
+      });
+    render(<Harness />);
+    await openPicker();
+    fireEvent.click(screen.getByRole('radio', { name: /角色 B/ }));
+    fireEvent.click(screen.getByRole('button', { name: '确认更换' }));
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent('本地待定状态未能清除')
+    );
+    expect(getRoleSwitchIntent(chatId)?.phase).toBe('awaiting_readback');
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+
+    removeSpy.mockRestore();
+    fireEvent.click(screen.getByRole('button', { name: '核对原切换' }));
+    await waitFor(() => expect(screen.getAllByText('角色 B').length).toBeGreaterThan(0));
+    expect(getRoleSwitchIntent(chatId)).toBeNull();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeEnabled();
+  });
+
+  it('keeps the lock and allows replay when a definite refusal cannot clear the tuple', async () => {
+    const switchSpy = vi
+      .spyOn(chatApi, 'switchChatRole')
+      .mockRejectedValue(new ApiError(409, 'chat_busy', 'busy refusal'));
+    const originalRemove = Storage.prototype.removeItem;
+    let removeCalls = 0;
+    const removeSpy = vi
+      .spyOn(Storage.prototype, 'removeItem')
+      .mockImplementation(function (this: Storage, key: string) {
+        removeCalls += 1;
+        if (removeCalls === 1) throw new Error('quota');
+        originalRemove.call(this, key);
+      });
+    render(<Harness />);
+    await openPicker();
+    fireEvent.click(screen.getByRole('radio', { name: /角色 B/ }));
+    fireEvent.click(screen.getByRole('button', { name: '确认更换' }));
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent('本地待定状态未能清除')
+    );
+    expect(getRoleSwitchIntent(chatId)).not.toBeNull();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+
+    removeSpy.mockRestore();
+    fireEvent.click(screen.getByRole('button', { name: '显式重放原切换' }));
+    await waitFor(() => expect(switchSpy).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent('聊天当前有输入或执行占用')
+    );
+    expect(getRoleSwitchIntent(chatId)).toBeNull();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeEnabled();
+  });
+
+  it('settles an old inflated receipt tuple from an exact record', async () => {
+    const operationId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    setRoleSwitchIntent({
+      chatId,
+      operationId,
+      expectedRevision: 1,
+      fromRoleId: roleAId,
+      toRoleId: roleBId,
+      runtimeId: 'runtime-1',
+      phase: 'awaiting_readback',
+      receiptRevision: 3
+    });
+    currentChat = chatB;
+    records = [roleSwitchRecord(operationId)];
+    const switchSpy = vi.spyOn(chatApi, 'switchChatRole');
+    render(<Harness />);
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '核对原切换' })).toBeVisible()
+    );
+    fireEvent.click(screen.getByRole('button', { name: '核对原切换' }));
+    await waitFor(() => expect(screen.getAllByText('角色 B').length).toBeGreaterThan(0));
+    expect(getRoleSwitchIntent(chatId)).toBeNull();
+    expect(switchSpy).not.toHaveBeenCalled();
+  });
+
+  it('offers explicit replay when an awaiting-readback tuple cannot settle from records', async () => {
+    const operationId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    setRoleSwitchIntent({
+      chatId,
+      operationId,
+      expectedRevision: 1,
+      fromRoleId: roleAId,
+      toRoleId: roleBId,
+      runtimeId: 'runtime-1',
+      phase: 'awaiting_readback',
+      receiptRevision: 3
+    });
+    currentChat = chatB;
+    records = [];
+    render(<Harness />);
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '核对原切换' })).toBeVisible()
+    );
+    fireEvent.click(screen.getByRole('button', { name: '核对原切换' }));
+    await waitFor(() =>
+      expect(screen.getAllByText(/权威回读尚未确认/).length).toBeGreaterThan(0)
+    );
+    expect(screen.getByRole('button', { name: '显式重放原切换' })).toBeVisible();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+    expect(getRoleSwitchIntent(chatId)?.phase).toBe('awaiting_readback');
+  });
+
   it('does not treat a generic 4xx as a definite refusal', async () => {
     const switchSpy = vi
       .spyOn(chatApi, 'switchChatRole')
@@ -648,6 +823,57 @@ describe('first-turn role switch', () => {
       expect(screen.queryByRole('dialog', { name: '更换智能体' })).not.toBeInTheDocument()
     );
     expect(trigger).toHaveFocus();
+  });
+
+  it('does not open the picker when a slow Chat GET resolves after Escape', async () => {
+    const gate = deferredGetChat();
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByRole('textbox')).toBeVisible());
+    const trigger = screen.getByRole('button', { name: '聊天菜单' });
+    trigger.focus();
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole('menuitem', { name: '更换智能体' }));
+    await waitFor(() => expect(gate.gates.length).toBe(1));
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => expect(trigger).toHaveFocus());
+    gate.gates[0]!(chatA);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByRole('dialog', { name: '更换智能体' })).not.toBeInTheDocument();
+  });
+
+  it('does not open the picker over settings when the slow Chat GET resolves', async () => {
+    const gate = deferredGetChat();
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByRole('textbox')).toBeVisible());
+    fireEvent.click(screen.getByRole('button', { name: '聊天菜单' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: '更换智能体' }));
+    await waitFor(() => expect(gate.gates.length).toBe(1));
+    fireEvent.click(screen.getByRole('menuitem', { name: '本轮设置' }));
+    await waitFor(() =>
+      expect(screen.getByRole('dialog', { name: '模型与思考覆盖' })).toBeVisible()
+    );
+    gate.gates[0]!(chatA);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByRole('dialog', { name: '更换智能体' })).not.toBeInTheDocument();
+    expect(screen.getAllByRole('dialog')).toHaveLength(1);
+    expect(screen.getByRole('dialog', { name: '模型与思考覆盖' })).toBeVisible();
+  });
+
+  it('does not steal focus when the slow Chat GET resolves after focusing the editor', async () => {
+    const gate = deferredGetChat();
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByRole('textbox')).toBeVisible());
+    fireEvent.click(screen.getByRole('button', { name: '聊天菜单' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: '更换智能体' }));
+    await waitFor(() => expect(gate.gates.length).toBe(1));
+    const box = screen.getByRole('textbox', { name: '给 角色 A 发消息' });
+    box.focus();
+    fireEvent.mouseDown(box);
+    await waitFor(() => expect(screen.queryByRole('menu')).not.toBeInTheDocument());
+    gate.gates[0]!(chatA);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByRole('dialog', { name: '更换智能体' })).not.toBeInTheDocument();
+    expect(box).toHaveFocus();
   });
 
   it('hard-blocks used, paused, archived and cross-install states in the browser-known eligibility', () => {

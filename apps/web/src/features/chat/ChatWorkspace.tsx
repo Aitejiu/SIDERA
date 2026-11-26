@@ -1546,6 +1546,11 @@ export function ChatWorkspace({
     readonly runtimeId: string;
   } | null>(null);
   const roleSwitchReadRef = useRef<AbortController | null>(null);
+  const rolePickerOpenSeqRef = useRef(0);
+  const menuOpenRef = useRef(menuOpen);
+  menuOpenRef.current = menuOpen;
+  const settingsOpenRef = useRef(settingsOpen);
+  settingsOpenRef.current = settingsOpen;
   const [priorityNotice, setPriorityNotice] = useState<string | null>(null);
   const [priorityNoticeFor, setPriorityNoticeFor] = useState<{
     readonly inputId: string;
@@ -1857,6 +1862,10 @@ export function ChatWorkspace({
     if (!menuOpen) return;
     menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)')?.focus();
   }, [menuOpen]);
+
+  useEffect(() => {
+    if (!menuOpen || settingsOpen) rolePickerOpenSeqRef.current += 1;
+  }, [menuOpen, settingsOpen]);
 
   const onMenuKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     const items = [
@@ -3861,23 +3870,29 @@ export function ChatWorkspace({
 
   const isDefiniteRoleSwitchRefusal = (error: unknown): boolean => {
     if (!(error instanceof ApiError)) return false;
-    const definite: ReadonlySet<string> = new Set([
-      'invalid_request',
-      'chat_not_found',
-      'chat_archived',
-      'revision_conflict',
-      'queue_paused',
-      'same_role',
-      'chat_busy',
-      'input_in_flight',
-      'role_switch_session_unverified',
-      'role_not_found',
-      'role_not_runnable',
-      'role_archived',
-      'runtime_incompatible',
-      'operation_conflict'
-    ]);
-    return error.status >= 400 && error.status < 500 && definite.has(error.reasonCode);
+    // Match only the exact HTTP status produced by the Chat route for each
+    // backend reason code. A proxy or layered error with the same code but a
+    // different status must stay pending instead of unlocking the Chat.
+    const definite: Readonly<Record<string, number>> = {
+      invalid_request: 400,
+      chat_not_found: 404,
+      role_not_found: 404,
+      chat_archived: 409,
+      revision_conflict: 409,
+      queue_paused: 409,
+      same_role: 409,
+      chat_busy: 409,
+      queue_not_empty: 409,
+      unknown_pending: 409,
+      control_pending: 409,
+      input_in_flight: 409,
+      role_switch_session_unverified: 409,
+      role_not_runnable: 409,
+      role_archived: 409,
+      runtime_incompatible: 409,
+      operation_conflict: 409
+    };
+    return definite[error.reasonCode] === error.status;
   };
 
   const validRoleSwitchReceipt = (
@@ -3917,7 +3932,14 @@ export function ChatWorkspace({
       ) {
         throw new Error('role_switch_chat_invalid');
       }
-      let requiredRevision = receipt?.revision ?? intent.receiptRevision;
+      let requiredRevision = receipt?.revision;
+      if (
+        requiredRevision === undefined &&
+        intent.receiptRevision !== undefined &&
+        intent.receiptRevision === intent.expectedRevision + 1
+      ) {
+        requiredRevision = intent.receiptRevision;
+      }
       if (requiredRevision === undefined) {
         const match = findRoleSwitchRecord(nextRecords, {
           chatId: chat.chatId,
@@ -3966,15 +3988,22 @@ export function ChatWorkspace({
     }
   };
 
-  const openRolePicker = async (initialTargetId?: string): Promise<void> => {
+  const openRolePicker = async (
+    initialTargetId?: string,
+    fromMenu = false
+  ): Promise<void> => {
     if (roleSwitchBusyRef.current || roleSwitchIntent !== null) return;
     if (settingsOpen) {
       setRoleSwitchNotice('先关闭本轮设置，再更换智能体。');
       return;
     }
+    const requestId = ++rolePickerOpenSeqRef.current;
     try {
       const nextChat = await chatApi.getChat(chat.chatId);
       if (!mountedRef.current || activeChatIdRef.current !== chat.chatId) return;
+      if (requestId !== rolePickerOpenSeqRef.current) return;
+      if (fromMenu && !menuOpenRef.current) return;
+      if (settingsOpenRef.current) return;
       if (
         nextChat.chatId !== chat.chatId ||
         !Number.isSafeInteger(nextChat.revision) ||
@@ -4228,6 +4257,7 @@ export function ChatWorkspace({
     if (roleSwitchIntent === null || roleSwitchBusyRef.current) return;
     const replayable =
       roleSwitchIntent.phase === 'unknown' ||
+      roleSwitchIntent.phase === 'awaiting_readback' ||
       (roleSwitchIntent.phase === 'submitting' && !roleSwitchBusyRef.current);
     if (!replayable) return;
     if (hasChatWriteInFlight()) {
@@ -4272,6 +4302,16 @@ export function ChatWorkspace({
       }
     } catch (error) {
       if (mountedRef.current) {
+        if (isDefiniteRoleSwitchRefusal(error)) {
+          if (clearRoleSwitchIntent(chat.chatId, intent.operationId)) {
+            setRoleSwitchError(roleSwitchErrorMessage(error));
+          } else {
+            setRoleSwitchError(
+              `${roleSwitchErrorMessage(error)} 本地待定状态未能清除；请刷新后核对。`
+            );
+          }
+          return;
+        }
         setRoleSwitchNotice(
           `重放未确认：${errorMessage(error)}。原操作保留，不会自动重试或换 ID。`
         );
@@ -4394,7 +4434,7 @@ export function ChatWorkspace({
                         : undefined
                 }
                 onClick={() => {
-                  void openRolePicker();
+                  void openRolePicker(undefined, true);
                 }}
               >
                 <Users size={15} aria-hidden="true" />
@@ -4511,6 +4551,7 @@ export function ChatWorkspace({
               {roleSwitchBusy ? '核对中…' : '核对原切换'}
             </button>
             {roleSwitchIntent.phase === 'unknown' ||
+            roleSwitchIntent.phase === 'awaiting_readback' ||
             (roleSwitchIntent.phase === 'submitting' && !roleSwitchBusy) ? (
               <button
                 type="button"

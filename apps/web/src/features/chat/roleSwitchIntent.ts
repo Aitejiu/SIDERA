@@ -226,10 +226,10 @@ export function clearRoleSwitchIntent(chatId: string, operationId: string): bool
   ensureHydrated();
   const current = byChat.get(chatId);
   if (current === undefined || current.operationId !== operationId) return false;
-  const removed = persist(chatId, null);
+  if (!persist(chatId, null)) return false;
   byChat.delete(chatId);
   emit();
-  return removed;
+  return true;
 }
 
 /** Test/recovery helper; never called by render, mount, reload or SSE. */
