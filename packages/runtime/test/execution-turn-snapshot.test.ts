@@ -683,6 +683,130 @@ describe('W12 turn snapshot projection limits', () => {
     expect(JSON.stringify(parsed.value)).not.toContain('sentinel-new-context-password');
   });
 
+  it('waits through blank lines before redacting the complete scalar on each side', () => {
+    const parsed = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/blank-boundary.ts',
+          patch: '@@ -1,3 +1,4 @@\n   "password":\n-  "sentinel-old-main-value-boundary",\n+\n+  "sentinel-new-main-value-boundary",\n   "note": "visible-main-value-boundary"',
+          additions: 2,
+          deletions: 1,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const serialized = JSON.stringify(parsed.value);
+    expect(serialized.includes('sentinel-old-main-value-boundary')).toBe(false);
+    expect(serialized.includes('sentinel-new-main-value-boundary')).toBe(false);
+    expect(serialized.includes('visible-main-value-boundary')).toBe(true);
+  });
+
+  it('waits through a blank only on the new side before redacting its value', () => {
+    const parsed = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/new-side-blank.ts',
+          patch: '@@ -1,1 +1,3 @@\n+  "password":\n+\n+  "sentinel-new-side-blank-value-boundary"',
+          additions: 3,
+          deletions: 0,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const serialized = JSON.stringify(parsed.value);
+    expect(serialized.includes('sentinel-new-side-blank-value-boundary')).toBe(false);
+  });
+
+  it('omits a patch when a pending value is blank at EOF or starts a non-scalar', () => {
+    const blankEof = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/blank-eof.ts',
+          patch: '@@ -1,1 +1,2 @@\n   "token":\n+',
+          additions: 1,
+          deletions: 0,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(blankEof.ok).toBe(true);
+    if (!blankEof.ok) return;
+    expect(blankEof.value.files[0]!.patchStatus).toBe('omitted');
+    expect(blankEof.value.files[0]!.patch).toBeUndefined();
+
+    const composite = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/composite.ts',
+          patch: '@@ -1,2 +1,4 @@\n   "password":\n-  "old",\n+  {\n+    "value": "sentinel-composite-value-boundary"',
+          additions: 3,
+          deletions: 0,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(composite.ok).toBe(true);
+    if (!composite.ok) return;
+    expect(composite.value.files[0]!.patchStatus).toBe('omitted');
+    expect(JSON.stringify(composite.value)).not.toContain('sentinel-composite-value-boundary');
+
+    const incomplete = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/incomplete.ts',
+          patch: '@@ -1,2 +1,3 @@\n   "token":\n-  "old",\n+  "sentinel-incomplete-value-boundary\n+  tail"',
+          additions: 1,
+          deletions: 0,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(incomplete.ok).toBe(true);
+    if (!incomplete.ok) return;
+    expect(incomplete.value.files[0]!.patchStatus).toBe('omitted');
+    expect(JSON.stringify(incomplete.value)).not.toContain('sentinel-incomplete-value-boundary');
+  });
+
+  it('omits a cross-line composite value without exposing its inner value', () => {
+    const parsed = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/composite-only.ts',
+          patch: '@@ -1,2 +1,4 @@\n   "password":\n-  "old",\n+  {\n+    "value": "sentinel-composite-only-value-boundary"',
+          additions: 3,
+          deletions: 0,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.value.files[0]!.patchStatus).toBe('omitted');
+    expect(JSON.stringify(parsed.value).includes('sentinel-composite-only-value-boundary')).toBe(false);
+  });
+
+  it('omits an incomplete cross-line scalar instead of clearing its pending side', () => {
+    const parsed = projectNativeTurnSnapshot({
+      data: [
+        {
+          file: 'src/incomplete-only.ts',
+          patch: '@@ -1,2 +1,3 @@\n   "token":\n-  "old",\n+  "sentinel-incomplete-only-value-boundary\n+  tail"',
+          additions: 1,
+          deletions: 0,
+          status: 'modified'
+        }
+      ]
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.value.files[0]!.patchStatus).toBe('omitted');
+    expect(JSON.stringify(parsed.value).includes('sentinel-incomplete-only-value-boundary')).toBe(false);
+  });
+
   it('keeps context-line old/new sentinels out of projected JSON as booleans', () => {
     const parsed = projectNativeTurnSnapshot({
       data: [

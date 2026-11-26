@@ -101,6 +101,31 @@ const JSON_SECRET = /("(?:[^"\\]|\\.)*(?:authorization|cookie|password|passwd|se
 
 const JSON_SECRET_KEY_AT_END = /(?:^|\s)(?:"(?:[^"\\]|\\.)*(?:authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?token)[^"]*"|'(?:[^'\\]|\\.)*(?:authorization|cookie|password|passwd|secret|token|credential|api[_-]?key|access[_-]?token)[^']*')\s*:\s*$/i;
 
+function isCompleteSimpleScalar(value: string): boolean {
+  const text = value.trim();
+  if (text === '') return false;
+  if (text.startsWith('"') || text.startsWith("'")) {
+    const quote = text[0];
+    let escaped = false;
+    for (let index = 1; index < text.length; index += 1) {
+      const character = text[index]!;
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (character === '\\') {
+        escaped = true;
+        continue;
+      }
+      if (character !== quote) continue;
+      const rest = text.slice(index + 1).trim();
+      return /^[,}\]]*$/.test(rest);
+    }
+    return false;
+  }
+  return /^(?:-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)\s*[,}\]]*$/.test(text);
+}
+
 function redactCrossLineJsonSecrets(value: string): {
   readonly text: string;
   readonly ambiguous: boolean;
@@ -125,6 +150,13 @@ function redactCrossLineJsonSecrets(value: string): {
       (oldPending && oldSide) ||
       (newPending && newSide)
     ) {
+      if (content.trim() === '') {
+        output.push(line);
+        continue;
+      }
+      if (!isCompleteSimpleScalar(content)) {
+        return { text: value, ambiguous: true };
+      }
       output.push(`${prefix}[REDACTED]`);
       if (oldSide) oldPending = false;
       if (newSide) newPending = false;
