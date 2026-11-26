@@ -1596,15 +1596,18 @@ export function ChatWorkspace({
   const [executionModels, setExecutionModels] = useState<
     Readonly<Record<string, ExecutionSnapshot>>
   >({});
-  // Local command rows are Chat control records, not execution evidence. Keep
-  // them out of the execution-read key so a local-only SSE/refresh does not
-  // re-run GET /api/executions for existing turns; real records still do.
+  // Local commands and role switches are Chat control records, not execution
+  // evidence. Keep them out of the execution-read key so a local-only or
+  // role-only SSE/refresh does not re-run GET /api/executions for existing
+  // turns; real records still do.
   const executionReadKey = useMemo(() => {
     const ids = executionIds.join('\u0000');
     const evidence = data.records
       .filter(
         (record) =>
-          record.chatId === data.chat.chatId && record.kind !== 'local_command'
+          record.chatId === data.chat.chatId &&
+          record.kind !== 'local_command' &&
+          record.kind !== 'chat.role_switched'
       )
       .map(
         (record) =>

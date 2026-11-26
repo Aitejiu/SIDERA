@@ -502,6 +502,41 @@ describe('first-turn role switch', () => {
     expect(switchSpy).toHaveBeenCalledTimes(1);
   });
 
+  it('does not settle an inflated receipt revision and only accepts the exact next revision', async () => {
+    const switchSpy = vi
+      .spyOn(chatApi, 'switchChatRole')
+      .mockImplementation(async (_chatId, request) => {
+        lastOperationId = request.operationId;
+        return {
+          operationId: request.operationId,
+          chatId,
+          status: 'accepted',
+          fromRoleId: roleAId,
+          toRoleId: roleBId,
+          targetRoleRevision: 1,
+          runtimeId: 'runtime-1',
+          revision: 3
+        };
+      });
+    render(<Harness />);
+    await openPicker();
+    fireEvent.click(screen.getByRole('radio', { name: /角色 B/ }));
+    fireEvent.click(screen.getByRole('button', { name: '确认更换' }));
+    await waitFor(() => expect(switchSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(screen.getAllByText(/回执与本地操作不一致/).length).toBeGreaterThan(0)
+    );
+    expect(screen.getAllByText('角色 A').length).toBeGreaterThan(0);
+    expect(getRoleSwitchIntent(chatId)?.phase).toBe('unknown');
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+
+    currentChat = chatB;
+    records = [roleSwitchRecord(lastOperationId)];
+    fireEvent.click(screen.getByRole('button', { name: '核对原切换' }));
+    await waitFor(() => expect(screen.getAllByText('角色 B').length).toBeGreaterThan(0));
+    expect(switchSpy).toHaveBeenCalledTimes(1);
+  });
+
   it('does not treat a generic 4xx as a definite refusal', async () => {
     const switchSpy = vi
       .spyOn(chatApi, 'switchChatRole')
@@ -881,10 +916,16 @@ describe('first-turn role switch', () => {
     });
     const encoder = new TextEncoder();
     const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
+      async start(controller) {
+        // Deliver the role record only after the initial page has rendered the
+        // existing execution, so the assertion measures the record's effect.
+        await new Promise((resolve) => setTimeout(resolve, 150));
         controller.enqueue(
           encoder.encode(
-            `id: 2\ndata: ${JSON.stringify(roleSwitchRecord('operation-existing'))}\n\n`
+            `id: 2\ndata: ${JSON.stringify({
+              ...roleSwitchRecord('operation-existing'),
+              sequence: 2
+            })}\n\n`
           )
         );
       }

@@ -127,11 +127,16 @@ describe('authoritative chat readback', () => {
       updatedAt: '2026-11-18T00:00:02.000Z'
     };
     let chatCalls = 0;
+    let inputCalls = 0;
+    const onChatChanged = vi.fn();
     vi.spyOn(chatApi, 'getChat').mockImplementation(async () => {
       chatCalls += 1;
       return chatCalls === 1 ? chat : nextChat;
     });
-    vi.spyOn(chatApi, 'listInputs').mockResolvedValue([]);
+    vi.spyOn(chatApi, 'listInputs').mockImplementation(async () => {
+      inputCalls += 1;
+      return [];
+    });
     vi.spyOn(chatApi, 'getRecords').mockResolvedValue({
       records: [],
       nextSequence: 0,
@@ -149,9 +154,10 @@ describe('authoritative chat readback', () => {
     });
     vi.stubGlobal('fetch', vi.fn(async () => new Response(stream, { status: 200 })));
 
-    const hook = renderHook(() => useChatData('chat-1', chat, vi.fn()));
+    const hook = renderHook(() => useChatData('chat-1', chat, onChatChanged));
     await waitFor(() => expect(chatCalls).toBeGreaterThanOrEqual(2));
     await waitFor(() => expect(hook.result.current.chat.roleId).toBe('role-2'));
+    expect(inputCalls).toBe(1);
     hook.unmount();
   });
 
@@ -163,19 +169,25 @@ describe('authoritative chat readback', () => {
       updatedAt: '2026-11-18T00:00:02.000Z'
     };
     let chatCalls = 0;
+    let inputCalls = 0;
+    const onChatChanged = vi.fn();
     vi.spyOn(chatApi, 'getChat').mockImplementation(async () => {
       chatCalls += 1;
       return chatCalls === 1 ? chat : nextChat;
     });
-    vi.spyOn(chatApi, 'listInputs').mockResolvedValue([]);
+    vi.spyOn(chatApi, 'listInputs').mockImplementation(async () => {
+      inputCalls += 1;
+      return [];
+    });
     vi.spyOn(chatApi, 'getRecords').mockResolvedValue({
       records: [roleSwitchedRecord(1)],
       nextSequence: 1,
       hasMore: false
     });
-    const hook = renderHook(() => useChatData('chat-1', chat, vi.fn()));
+    const hook = renderHook(() => useChatData('chat-1', chat, onChatChanged));
     await waitFor(() => expect(chatCalls).toBeGreaterThanOrEqual(2));
     await waitFor(() => expect(hook.result.current.chat.roleId).toBe('role-2'));
+    expect(inputCalls).toBe(1);
     hook.unmount();
   });
 
