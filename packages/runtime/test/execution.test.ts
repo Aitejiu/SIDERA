@@ -4449,6 +4449,46 @@ describe('W04B persistent execution gateway', () => {
     }
   });
 
+  it('keeps a preparing execution read-only for existing-only reconcile', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root);
+    const runtimeId = await registered(run);
+    const receipt = await start(run, runtimeId, { text: 'preparing strict reconcile' });
+    const executionId = receipt.executionId!;
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(executionId);
+      return value.state === 'running' || value.state === 'waiting' || value.state === 'succeeded'
+        ? value
+        : undefined;
+    });
+    const prompts = run.server.prompts.length;
+    const children = run.spawner.children.length;
+    await run.runtime.close();
+    run.db
+      .prepare(
+        `UPDATE runtime_executions
+         SET state = 'preparing', reason_code = NULL, claim_active = 1, updated_at = ?
+         WHERE execution_id = ?`
+      )
+      .run(new Date().toISOString(), executionId);
+    const restarted = secondRuntime(run, root);
+    try {
+      const snapshot = await restarted.executions.reconcileExisting(executionId);
+      expect(snapshot.state).toBe('preparing');
+      expect(snapshot.reasonCode).toBeUndefined();
+      expect(run.server.prompts).toHaveLength(prompts);
+      expect(run.spawner.children).toHaveLength(children);
+      expect(
+        run.db
+          .prepare('SELECT state, claim_active FROM runtime_executions WHERE execution_id = ?')
+          .get(executionId)
+      ).toMatchObject({ state: 'preparing', claim_active: 1 });
+    } finally {
+      await restarted.close();
+    }
+  });
+
   it('denies existing-only reconcile before opening a native port', async () => {
     const root = temporaryDirectory();
     temporaryDirectories.push(root);

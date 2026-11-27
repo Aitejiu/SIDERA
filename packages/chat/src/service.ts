@@ -313,6 +313,8 @@ export class ChatServiceImpl implements ChatService {
     string,
     { readonly chatId: string; readonly inputId: string; readonly executionId: string }
   >();
+  /** Startup-unknown executions stay pinned until an explicit reconcile. */
+  readonly #startupUnknown = new Set<string>();
   readonly #closeSignal: Promise<void>;
   #closeResolve: () => void = () => undefined;
   #timer: ReturnType<typeof setTimeout> | undefined;
@@ -2373,6 +2375,10 @@ export class ChatServiceImpl implements ChatService {
   async reconcile(chatId: string): Promise<ChatSummary> {
     this.#assertOpen();
     const chat = this.#chat(chatId);
+    if (chat.currentExecutionId !== undefined) {
+      // An explicit user reconcile is allowed to resolve a startup-unknown pin.
+      this.#startupUnknown.delete(chat.currentExecutionId);
+    }
     if (chat.currentInputId !== undefined) {
       const currentInput = this.#store.getInput(chat.currentInputId);
       if (currentInput?.kind === 'directory_command' && currentInput.status === 'unknown') {
@@ -2667,6 +2673,9 @@ export class ChatServiceImpl implements ChatService {
     const executionId = chat.currentExecutionId!;
     const inputId = chat.currentInputId;
     if (inputId === undefined) return 'done';
+    // No ordinary queue action may re-read the old active snapshot after a
+    // startup reconciliation failure. Explicit reconcile removes this pin.
+    if (this.#startupUnknown.has(executionId)) return 'done';
     let handedOff = false;
     if (chat.currentExecutionState === 'unknown') {
       this.#store.markRecoveryAttempted(inputId, true);
@@ -2698,7 +2707,8 @@ export class ChatServiceImpl implements ChatService {
               chat,
               inputId,
               executionId,
-              errorReason(error, 'runtime_reconcile_existing_failed')
+              errorReason(error, 'runtime_reconcile_existing_failed'),
+              true
             );
           }
           if (this.#closed) return 'done';
@@ -2710,7 +2720,8 @@ export class ChatServiceImpl implements ChatService {
               chat,
               inputId,
               executionId,
-              'reconcile_existing_identity_mismatch'
+              'reconcile_existing_identity_mismatch',
+              true
             );
           }
           startupSnapshot = reconciled;
@@ -2814,6 +2825,7 @@ export class ChatServiceImpl implements ChatService {
           snapshot.reasonCode ?? 'execution_unknown'
         );
         this.#store.markRecoveryAttempted(inputId, true);
+        if (startupSnapshot !== undefined) this.#startupUnknown.add(executionId);
         await this.#appendRecord(chat.chatId, 'queue.paused', {
           reasonCode: snapshot.reasonCode ?? 'execution_unknown'
         });
@@ -2849,23 +2861,27 @@ export class ChatServiceImpl implements ChatService {
     chat: ChatRow,
     inputId: string,
     executionId: string,
-    reasonCode: string
+    reasonCode: string,
+    startup = false
   ): Promise<'done' | 'stale'> {
     if (this.#closed) return 'done';
     if (!this.#store.matchesCurrentInputExecution(chat.chatId, inputId, executionId)) {
       return 'stale';
     }
-    if (
-      !this.#store.setCurrentExecutionStateIfCurrent(
-        chat.chatId,
-        executionId,
-        'unknown'
-      )
-    ) {
-      return 'stale';
+    if (startup) {
+      if (
+        !this.#store.setCurrentExecutionStateIfCurrent(
+          chat.chatId,
+          executionId,
+          'unknown'
+        )
+      ) {
+        return 'stale';
+      }
+      this.#startupUnknown.add(executionId);
+      this.#store.markRecoveryAttempted(inputId, true);
     }
     this.#store.setInputStatus(chat.chatId, inputId, 'unknown', reasonCode);
-    this.#store.markRecoveryAttempted(inputId, true);
     this.#store.setQueuePaused(chat.chatId, true);
     await this.#appendRecord(chat.chatId, 'runtime.unknown', {
       executionId,

@@ -98,6 +98,7 @@ class FakeGateway implements RuntimeExecutionGateway {
   readonly holdEventsAtCalls = new Set<number>();
   pageLimit: number | undefined;
   eventsCalls = 0;
+  eventsFailuresRemaining = 0;
   releaseEventsGate: (() => void) | undefined;
   #next = 0;
 
@@ -271,6 +272,10 @@ class FakeGateway implements RuntimeExecutionGateway {
 
   async events(executionId: Uuid, afterSequence: number, limit = 200): Promise<ExecutionEventPage> {
     this.eventsCalls += 1;
+    if (this.eventsFailuresRemaining > 0) {
+      this.eventsFailuresRemaining -= 1;
+      throw new Error('event read failed');
+    }
     if (this.holdEventsAtCalls.has(this.eventsCalls)) {
       this.holdEventsAtCalls.delete(this.eventsCalls);
       await new Promise<void>((resolve) => {
@@ -1115,6 +1120,29 @@ describe('W05 chat HTTP API', () => {
       expect(summary.currentExecutionId).toBe(persisted.executionId);
       expect(summary.nativeSessionRef).toEqual(persisted.nativeSessionRef);
       expect(input.status).toBe('unknown');
+      const queuedInputId =
+        state === 'running'
+          ? '69696969-6969-4969-8969-696969696969'
+          : '6a6a6a6a-6a6a-4a6a-8a6a-6a6a6a6a6a6a';
+      const queued = await inject(
+        second,
+        'POST',
+        `/api/chats/${persisted.chat.chatId}/inputs`,
+        { inputId: queuedInputId, kind: 'message', text: 'queued after startup unknown' }
+      );
+      expect(queued.statusCode).toBe(202);
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      const after = (await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}`)).json().data;
+      const queuedState = (
+        await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}/inputs/${queuedInputId}`)
+      ).json().data;
+      expect(after.currentExecutionState).toBe('unknown');
+      expect(after.currentInputId).toBe(inputId);
+      expect(after.currentExecutionId).toBe(persisted.executionId);
+      expect(after.queuePaused).toBe(true);
+      expect(queuedState.status).toBe('pending');
+      expect(secondGateway.starts).toHaveLength(0);
+      expect(secondGateway.reconcileExistingCalls).toHaveLength(1);
     }
   );
 
@@ -1327,6 +1355,60 @@ describe('W05 chat HTTP API', () => {
     expect(secondGateway.starts).toHaveLength(0);
   });
 
+  it('retries a failed event read without turning a running turn into startup unknown', async () => {
+    const gateway = new FakeGateway();
+    const workbench = await app(gateway);
+    const chat = (
+      await inject(workbench, 'POST', '/api/chats', {
+        roleId: ROLE_ID,
+        title: 'Event retry'
+      })
+    ).json().data;
+    const inputId = '6c6c6c6c-6c6c-4c6c-8c6c-6c6c6c6c6c6c';
+    await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+      inputId,
+      kind: 'message',
+      text: 'retry the event tail'
+    });
+    const executionId = await waitFor(async () => {
+      const response = await inject(workbench, 'GET', `/api/chats/${chat.chatId}`);
+      const current = response.json().data;
+      return current.currentExecutionId !== undefined &&
+        current.currentExecutionState === 'running'
+        ? current.currentExecutionId as string
+        : undefined;
+    });
+    gateway.eventsFailuresRemaining = 1;
+    await waitFor(async () => {
+      const input = await inject(workbench, 'GET', `/api/chats/${chat.chatId}/inputs/${inputId}`);
+      return input.json().data.status === 'unknown' ? true : undefined;
+    });
+    const paused = (await inject(workbench, 'GET', `/api/chats/${chat.chatId}`)).json().data;
+    expect(paused.currentExecutionState).toBe('running');
+    expect(paused.queuePaused).toBe(true);
+    gateway.states.set(executionId, 'succeeded');
+    gateway.eventLog.set(executionId, [
+      {
+        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        executionId,
+        sequence: 1,
+        kind: 'reply.delta',
+        occurredAt: '2026-11-27T00:00:00.000Z',
+        data: { assistantMessageID: 'msg_retry_tail', ordinal: 0, delta: 'retried' }
+      }
+    ]);
+    gateway.lastSequenceOverride.set(executionId, 1);
+    await waitFor(async () => {
+      const response = await inject(workbench, 'GET', `/api/chats/${chat.chatId}`);
+      return response.json().data.currentInputId === undefined ? true : undefined;
+    });
+    const input = (
+      await inject(workbench, 'GET', `/api/chats/${chat.chatId}/inputs/${inputId}`)
+    ).json().data;
+    expect(input.status).toBe('succeeded');
+    expect(gateway.reconcileExistingCalls).toHaveLength(0);
+  });
+
   it('pauses on startup reconcile failure without observing the old running snapshot again', async () => {
     const firstGateway = new FakeGateway();
     const persisted = await closeIntoPersistedExecution(
@@ -1361,6 +1443,25 @@ describe('W05 chat HTTP API', () => {
     expect(summary.currentInputId).toBe('64646464-6464-4464-8464-646464646464');
     expect(summary.currentExecutionId).toBe(persisted.executionId);
     expect(summary.nativeSessionRef).toEqual(persisted.nativeSessionRef);
+    const queued = await inject(
+      second,
+      'POST',
+      `/api/chats/${persisted.chat.chatId}/inputs`,
+      {
+        inputId: '6b6b6b6b-6b6b-4b6b-8b6b-6b6b6b6b6b6b',
+        kind: 'message',
+        text: 'queued after startup error'
+      }
+    );
+    expect(queued.statusCode).toBe(202);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const after = (await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}`)).json().data;
+    expect(after.currentExecutionState).toBe('unknown');
+    expect(after.currentInputId).toBe('64646464-6464-4464-8464-646464646464');
+    expect(after.currentExecutionId).toBe(persisted.executionId);
+    expect(after.queuePaused).toBe(true);
+    expect(secondGateway.starts).toHaveLength(0);
+    expect(secondGateway.reconcileExistingCalls).toHaveLength(1);
   });
 
   it('keeps the legacy observation path when the gateway has no reconcileExisting capability', async () => {

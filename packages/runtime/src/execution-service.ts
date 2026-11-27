@@ -1277,6 +1277,11 @@ export class RuntimeExecutionService {
     const execution = this.#execution(executionId);
     this.#authorizeExecution('execution.reconcile', execution);
     if (isTerminal(execution.state)) return this.#snapshot(execution);
+    if (existingOnly && execution.state !== 'running' && execution.state !== 'waiting') {
+      // The startup-only capability is read-only outside the two states it is
+      // explicitly for; explicit reconcile keeps its existing transitions.
+      return this.#snapshot(execution);
+    }
 
     if (
       existingOnly &&
