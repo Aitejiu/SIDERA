@@ -4375,6 +4375,120 @@ describe('W04B persistent execution gateway', () => {
     }
   });
 
+  it('reconciles an existing execution only through a live owned process and keeps unknown claims', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root);
+    const runtimeId = await registered(run);
+    const receipt = await start(run, runtimeId, { text: 'stale startup reconcile' });
+    const executionId = receipt.executionId!;
+    const initial = await waitFor(async () => {
+      const value = await run.runtime.executions.observe(executionId);
+      return value.state === 'running' || value.state === 'waiting' || value.state === 'succeeded'
+        ? value
+        : undefined;
+    });
+    const prompts = run.server.prompts.length;
+    const children = run.spawner.children.length;
+    const identity = run.db
+      .prepare(
+        'SELECT native_session_id, native_input_id, preparation_id FROM runtime_executions WHERE execution_id = ?'
+      )
+      .get(executionId) as {
+      native_session_id: string | null;
+      native_input_id: string | null;
+      preparation_id: string | null;
+    };
+    await run.runtime.close();
+    // Simulate a hard exit that left the durable row non-terminal and claimed.
+    run.db
+      .prepare(
+        `UPDATE runtime_executions
+         SET state = 'running', reason_code = NULL, claim_active = 1, updated_at = ?
+         WHERE execution_id = ?`
+      )
+      .run(new Date().toISOString(), executionId);
+    run.db.prepare('DELETE FROM runtime_session_claims WHERE claim_id = ?').run(executionId);
+    run.db
+      .prepare(
+        `INSERT OR IGNORE INTO runtime_session_claims
+         (native_session_id, claim_id, kind, created_at)
+         SELECT native_session_id, execution_id, 'execution', ?
+         FROM runtime_executions WHERE execution_id = ?`
+      )
+      .run(new Date().toISOString(), executionId);
+    const restarted = secondRuntime(run, root);
+    try {
+      const snapshot = await restarted.executions.reconcileExisting(executionId);
+      expect(snapshot.state).toBe('unknown');
+      expect(snapshot.reasonCode).toBe('reconcile_native_unavailable');
+      expect(snapshot.executionId).toBe(executionId);
+      expect(snapshot.nativeSessionRef).toEqual(initial.nativeSessionRef);
+      expect(run.server.prompts).toHaveLength(prompts);
+      expect(run.spawner.children).toHaveLength(children);
+      const row = run.db
+        .prepare(
+          `SELECT state, claim_active, native_session_id, native_input_id, preparation_id
+           FROM runtime_executions WHERE execution_id = ?`
+        )
+        .get(executionId) as {
+        state: string;
+        claim_active: number;
+        native_session_id: string | null;
+        native_input_id: string | null;
+        preparation_id: string | null;
+      };
+      expect(row.state).toBe('unknown');
+      expect(row.claim_active).toBe(1);
+      expect(row.native_session_id).toBe(identity.native_session_id);
+      expect(row.native_input_id).toBe(identity.native_input_id);
+      expect(row.preparation_id).toBe(identity.preparation_id);
+      expect(run.db.prepare('SELECT COUNT(*) AS count FROM runtime_session_claims WHERE claim_id = ?').get(executionId)).toMatchObject({ count: 1 });
+    } finally {
+      await restarted.close();
+    }
+  });
+
+  it('denies existing-only reconcile before opening a native port', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const run = harness(root);
+    const runtimeId = await registered(run);
+    const receipt = await start(run, runtimeId, { text: 'denied startup reconcile' });
+    const executionId = receipt.executionId!;
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(executionId);
+      return value.state === 'running' || value.state === 'waiting' || value.state === 'succeeded'
+        ? value
+        : undefined;
+    });
+    const prompts = run.server.prompts.length;
+    const children = run.spawner.children.length;
+    await run.runtime.close();
+    const denying = secondRuntime(run, root, {
+      authorizer: {
+        authorize(action) {
+          if (action === 'execution.reconcile') {
+            throw new RuntimeModuleError(
+              'runtime_unavailable',
+              'Reconcile is denied for this test.',
+              'execution_reconcile_denied'
+            );
+          }
+        }
+      }
+    });
+    try {
+      await expect(denying.executions.reconcileExisting(executionId)).rejects.toMatchObject({
+        reasonCode: 'execution_reconcile_denied'
+      });
+      expect(run.server.prompts).toHaveLength(prompts);
+      expect(run.spawner.children).toHaveLength(children);
+    } finally {
+      await denying.close();
+    }
+  });
+
   it('reads a persisted operation from a fresh module without dispatching again', async () => {
     const root = temporaryDirectory();
     temporaryDirectories.push(root);

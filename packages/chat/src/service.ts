@@ -308,6 +308,11 @@ export class ChatServiceImpl implements ChatService {
   readonly #tasks = new Set<Promise<unknown>>();
   readonly #advancing = new Set<string>();
   readonly #interrupting = new Set<string>();
+  /** Original turns present at service construction; consumed at most once. */
+  readonly #startupReconcile = new Map<
+    string,
+    { readonly chatId: string; readonly inputId: string; readonly executionId: string }
+  >();
   readonly #closeSignal: Promise<void>;
   #closeResolve: () => void = () => undefined;
   #timer: ReturnType<typeof setTimeout> | undefined;
@@ -337,6 +342,21 @@ export class ChatServiceImpl implements ChatService {
       this.#closeResolve = resolve;
     });
     this.#store.resetRecoveryAttempts();
+    for (const chatId of this.#store.activeChatIds()) {
+      const chat = this.#store.getChat(chatId);
+      if (
+        chat?.currentExecutionId !== undefined &&
+        chat.currentInputId !== undefined &&
+        (chat.currentExecutionState === 'running' ||
+          chat.currentExecutionState === 'waiting')
+      ) {
+        this.#startupReconcile.set(chat.currentExecutionId, {
+          chatId: chat.chatId,
+          inputId: chat.currentInputId,
+          executionId: chat.currentExecutionId
+        });
+      }
+    }
     queueMicrotask(() => {
       if (!this.#closed && this.#store.activeChatIds().length > 0) this.#ensureLoop();
     });
@@ -2652,9 +2672,53 @@ export class ChatServiceImpl implements ChatService {
       this.#store.markRecoveryAttempted(inputId, true);
     }
     try {
+      let startupSnapshot: import('@workbench/runtime').ExecutionSnapshot | undefined;
+      const startup = this.#startupReconcile.get(executionId);
+      if (
+        startup !== undefined &&
+        startup.chatId === chat.chatId &&
+        startup.inputId === inputId
+      ) {
+        // Consume before any request so a later scheduler tick cannot retry it.
+        this.#startupReconcile.delete(executionId);
+        if (
+          typeof this.#runtime.reconcileExisting === 'function' &&
+          (chat.currentExecutionState === 'running' ||
+            chat.currentExecutionState === 'waiting')
+        ) {
+          let reconciled: import('@workbench/runtime').ExecutionSnapshot;
+          try {
+            reconciled = await this.#runtime.reconcileExisting(executionId);
+          } catch (error) {
+            if (this.#closed) return 'done';
+            if (!this.#store.matchesCurrentInputExecution(chat.chatId, inputId, executionId)) {
+              return 'stale';
+            }
+            return this.#markObservationUnknown(
+              chat,
+              inputId,
+              executionId,
+              errorReason(error, 'runtime_reconcile_existing_failed')
+            );
+          }
+          if (this.#closed) return 'done';
+          if (!this.#store.matchesCurrentInputExecution(chat.chatId, inputId, executionId)) {
+            return 'stale';
+          }
+          if (reconciled.executionId !== executionId) {
+            return this.#markObservationUnknown(
+              chat,
+              inputId,
+              executionId,
+              'reconcile_existing_identity_mismatch'
+            );
+          }
+          startupSnapshot = reconciled;
+        }
+      }
       let cursor = await this.#consumeEvents(chat, executionId, chat.runtimeCursor);
       if (this.#closed) return 'done';
-      const snapshot = await this.#runtime.observe(executionId);
+      const snapshot = startupSnapshot ?? (await this.#runtime.observe(executionId));
       if (this.#closed) return 'done';
       if (!this.#store.matchesCurrentInputExecution(chat.chatId, inputId, executionId)) {
         return 'stale';
@@ -2772,23 +2836,42 @@ export class ChatServiceImpl implements ChatService {
       }
       return handedOff ? 'handoff' : 'done';
     } catch (error) {
-      if (this.#closed) return 'done';
-      if (!this.#store.matchesCurrentInputExecution(chat.chatId, inputId, executionId)) {
-        return 'stale';
-      }
-      this.#store.setInputStatus(
-        chat.chatId,
+      return this.#markObservationUnknown(
+        chat,
         inputId,
-        'unknown',
+        executionId,
         errorReason(error, 'runtime_observation_failed')
       );
-      this.#store.setQueuePaused(chat.chatId, true);
-      await this.#appendRecord(chat.chatId, 'runtime.unknown', {
-        executionId,
-        reasonCode: errorReason(error, 'runtime_observation_failed')
-      });
-      return 'done';
     }
+  }
+
+  async #markObservationUnknown(
+    chat: ChatRow,
+    inputId: string,
+    executionId: string,
+    reasonCode: string
+  ): Promise<'done' | 'stale'> {
+    if (this.#closed) return 'done';
+    if (!this.#store.matchesCurrentInputExecution(chat.chatId, inputId, executionId)) {
+      return 'stale';
+    }
+    if (
+      !this.#store.setCurrentExecutionStateIfCurrent(
+        chat.chatId,
+        executionId,
+        'unknown'
+      )
+    ) {
+      return 'stale';
+    }
+    this.#store.setInputStatus(chat.chatId, inputId, 'unknown', reasonCode);
+    this.#store.markRecoveryAttempted(inputId, true);
+    this.#store.setQueuePaused(chat.chatId, true);
+    await this.#appendRecord(chat.chatId, 'runtime.unknown', {
+      executionId,
+      reasonCode
+    });
+    return 'done';
   }
 
   async #executeDirectoryCommand(

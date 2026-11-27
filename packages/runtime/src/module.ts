@@ -78,6 +78,12 @@ export interface RuntimeExecutionGateway {
   events(executionId: Uuid, afterSequence: number, limit?: number): Promise<ExecutionEventPage>;
   /** Read-only native turn snapshot; old injected gateways may omit it. */
   executionTurnSnapshot?(executionId: Uuid): Promise<ExecutionTurnSnapshot>;
+  /**
+   * Strict original-context reconcile for a local host. It may use only an
+   * existing owned Native process and must never spawn, log in, prompt, stop or
+   * create/adopt a Session. Explicit reconcile/HTTP behavior is unchanged.
+   */
+  reconcileExisting?(executionId: Uuid): Promise<ExecutionSnapshot>;
   interrupt(executionId: Uuid, operationId: Uuid): Promise<StopReceipt>;
   replyApproval(executionId: Uuid, reply: ApprovalReply): Promise<void>;
   reconcile(executionId: Uuid): Promise<ExecutionSnapshot>;

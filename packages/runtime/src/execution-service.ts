@@ -1257,11 +1257,34 @@ export class RuntimeExecutionService {
   }
 
   async reconcile(executionId: Uuid): Promise<ExecutionSnapshot> {
+    return this.#reconcile(executionId, false);
+  }
+
+  /**
+   * Strict no-spawn reconcile for a local startup check. It uses only the
+   * existing owned process transport and never falls back to a new process,
+   * facade, Session or wake. Explicit reconcile/HTTP behavior remains unchanged.
+   */
+  async reconcileExisting(executionId: Uuid): Promise<ExecutionSnapshot> {
+    return this.#reconcile(executionId, true);
+  }
+
+  async #reconcile(
+    executionId: Uuid,
+    existingOnly: boolean
+  ): Promise<ExecutionSnapshot> {
     assertUuid(executionId, 'executionId');
     const execution = this.#execution(executionId);
     this.#authorizeExecution('execution.reconcile', execution);
     if (isTerminal(execution.state)) return this.#snapshot(execution);
 
+    if (
+      existingOnly &&
+      execution.interruptStatus === 'requested' &&
+      (execution.nativeInputId === undefined || execution.state === 'preparing')
+    ) {
+      return this.#snapshot(execution);
+    }
     if (
       execution.interruptStatus === 'requested' &&
       (execution.nativeInputId === undefined || execution.state === 'preparing')
@@ -1280,20 +1303,69 @@ export class RuntimeExecutionService {
         return this.#snapshot(this.#execution(executionId));
       }
     }
-    if (execution.nativeSessionId === undefined || execution.nativeInputId === undefined) {
+    if (
+      execution.nativeSessionId === undefined ||
+      execution.nativeInputId === undefined ||
+      (existingOnly && execution.preparationId === undefined)
+    ) {
+      if (existingOnly) {
+        return this.#markReconcileUnknown(
+          executionId,
+          execution,
+          'reconcile_native_unavailable',
+          true
+        );
+      }
       return this.#snapshot(execution);
     }
 
     let port: NativeExecutionPort;
-    try {
-      port = await this.#port(execution);
-    } catch {
-      this.#store.updateExecutionState(
-        executionId,
-        'unknown',
-        'reconcile_native_unavailable',
-        this.#now()
-      );
+    if (existingOnly) {
+      if (this.#closing) return this.#snapshot(execution);
+      if (this.#ports.openExistingExecutionPort === undefined) {
+        return this.#markReconcileUnknown(
+          executionId,
+          execution,
+          'reconcile_existing_unsupported',
+          true
+        );
+      }
+      try {
+        const existing = await this.#ports.openExistingExecutionPort(
+          execution.nativeSessionId,
+          execution.preparationId!
+        );
+        if (existing === undefined || existing.originalProcessAvailable !== true) {
+          return this.#markReconcileUnknown(
+            executionId,
+            execution,
+            'reconcile_native_unavailable',
+            true
+          );
+        }
+        port = existing;
+      } catch {
+        return this.#markReconcileUnknown(
+          executionId,
+          execution,
+          'reconcile_native_unavailable',
+          true
+        );
+      }
+    } else {
+      try {
+        port = await this.#port(execution);
+      } catch {
+        return this.#markReconcileUnknown(
+          executionId,
+          execution,
+          'reconcile_native_unavailable',
+          false
+        );
+      }
+    }
+
+    if (existingOnly && !this.#reconcileExistingCurrent(executionId, execution, port)) {
       return this.#snapshot(this.#execution(executionId));
     }
 
@@ -1301,13 +1373,13 @@ export class RuntimeExecutionService {
     try {
       native = await port.readSession();
     } catch {
-      this.#store.updateExecutionState(
+      return this.#markReconcileUnknown(
         executionId,
-        'unknown',
+        execution,
         'reconcile_read_failed',
-        this.#now()
+        existingOnly,
+        port
       );
-      return this.#snapshot(this.#execution(executionId));
     }
 
     let inputMessage: NativeSessionMessage;
@@ -1327,42 +1399,45 @@ export class RuntimeExecutionService {
         } catch {
           // An unreadable Inbox is itself unverified, not a failure.
         }
-        this.#store.updateExecutionState(
+        return this.#markReconcileUnknown(
           executionId,
-          'unknown',
+          execution,
           inboxPending ? 'native_input_inbox_pending' : 'native_input_unverified',
-          this.#now()
+          existingOnly,
+          port
         );
-        return this.#snapshot(this.#execution(executionId));
       }
-      this.#store.updateExecutionState(
+      return this.#markReconcileUnknown(
         executionId,
-        'unknown',
+        execution,
         'reconcile_read_failed',
-        this.#now()
+        existingOnly,
+        port
       );
-      return this.#snapshot(this.#execution(executionId));
     }
 
     let window: InputWindowResult;
     try {
       window = await this.#readInputWindow(port, execution.nativeInputId);
     } catch {
-      this.#store.updateExecutionState(
+      return this.#markReconcileUnknown(
         executionId,
-        'unknown',
+        execution,
         'reconcile_window_unverified',
-        this.#now()
+        existingOnly,
+        port
       );
-      return this.#snapshot(this.#execution(executionId));
     }
     if (!window.complete) {
-      this.#store.updateExecutionState(
+      return this.#markReconcileUnknown(
         executionId,
-        'unknown',
+        execution,
         'reconcile_window_unverified',
-        this.#now()
+        existingOnly,
+        port
       );
+    }
+    if (existingOnly && !this.#reconcileExistingCurrent(executionId, execution, port)) {
       return this.#snapshot(this.#execution(executionId));
     }
     const assistants = window.assistants;
@@ -1526,6 +1601,46 @@ export class RuntimeExecutionService {
         now
       );
     }
+    return this.#snapshot(this.#execution(executionId));
+  }
+
+  #reconcileExistingCurrent(
+    executionId: string,
+    expected: RuntimeExecutionRow,
+    port?: NativeExecutionPort
+  ): boolean {
+    if (this.#closing) return false;
+    const current = this.#store.getExecution(executionId);
+    if (
+      current === undefined ||
+      current.state !== expected.state ||
+      current.nativeSessionId !== expected.nativeSessionId ||
+      current.nativeInputId !== expected.nativeInputId ||
+      current.preparationId !== expected.preparationId ||
+      current.operationId !== expected.operationId ||
+      current.claimActive !== expected.claimActive
+    ) {
+      return false;
+    }
+    return port?.originalProcessCurrent === undefined || port.originalProcessCurrent();
+  }
+
+  #markReconcileUnknown(
+    executionId: string,
+    expected: RuntimeExecutionRow,
+    reasonCode: string,
+    existingOnly: boolean,
+    port?: NativeExecutionPort
+  ): ExecutionSnapshot {
+    if (existingOnly && !this.#reconcileExistingCurrent(executionId, expected, port)) {
+      return this.#snapshot(this.#execution(executionId));
+    }
+    this.#store.updateExecutionState(
+      executionId,
+      'unknown',
+      reasonCode,
+      this.#now()
+    );
     return this.#snapshot(this.#execution(executionId));
   }
 

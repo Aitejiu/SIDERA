@@ -72,6 +72,11 @@ class FakeGateway implements RuntimeExecutionGateway {
   readonly starts: RuntimeExecutionRequest[] = [];
   readonly interrupts: Array<{ executionId: string; operationId: string }> = [];
   readonly reconciles: string[] = [];
+  readonly reconcileExistingCalls: string[] = [];
+  readonly reconcileExistingStates = new Map<string, ExecutionState>();
+  reconcileExistingError: Error | undefined;
+  reconcileExistingGate: Promise<void> | undefined;
+  releaseReconcileExistingGate: (() => void) | undefined;
   readonly outcomes: Array<'accepted' | 'busy' | 'unknown' | 'lostAccepted' | 'rejected'> = [];
   readonly states = new Map<string, ExecutionState>();
   readonly waitingStates = new Map<string, ExecutionState>();
@@ -122,6 +127,18 @@ class FakeGateway implements RuntimeExecutionGateway {
     this.releaseGetOperationGate = undefined;
     this.holdGetOperation = false;
     this.getOperationGate = undefined;
+  }
+
+  holdNextReconcileExisting(): void {
+    this.reconcileExistingGate = new Promise<void>((resolve) => {
+      this.releaseReconcileExistingGate = resolve;
+    });
+  }
+
+  releaseNextReconcileExisting(): void {
+    this.releaseReconcileExistingGate?.();
+    this.releaseReconcileExistingGate = undefined;
+    this.reconcileExistingGate = undefined;
   }
 
   holdNextInterrupt(): void {
@@ -210,10 +227,11 @@ class FakeGateway implements RuntimeExecutionGateway {
     );
   }
 
-  async observe(executionId: Uuid): Promise<ExecutionSnapshot> {
-    this.observeCalls.push(executionId);
-    const state = this.states.get(executionId);
-    if (!state) throw new Error('execution not found');
+  #snapshot(
+    executionId: Uuid,
+    state: ExecutionState,
+    reasonCode?: string
+  ): ExecutionSnapshot {
     return {
       contractVersion: WORKBENCH_CONTRACT_VERSION,
       executionId,
@@ -227,8 +245,28 @@ class FakeGateway implements RuntimeExecutionGateway {
         },
       lastEventSequence:
         this.lastSequenceOverride.get(executionId) ?? this.eventLog.get(executionId)?.length ?? 0,
+      ...(reasonCode === undefined ? {} : { reasonCode }),
       ...(state === 'failed' ? { reasonCode: 'fake_failed' } : {})
     };
+  }
+
+  async observe(executionId: Uuid): Promise<ExecutionSnapshot> {
+    this.observeCalls.push(executionId);
+    const state = this.states.get(executionId);
+    if (!state) throw new Error('execution not found');
+    return this.#snapshot(executionId, state);
+  }
+
+  async reconcileExisting(executionId: Uuid): Promise<ExecutionSnapshot> {
+    this.reconcileExistingCalls.push(executionId);
+    if (this.reconcileExistingGate !== undefined) {
+      await this.reconcileExistingGate;
+    }
+    if (this.reconcileExistingError !== undefined) throw this.reconcileExistingError;
+    const state =
+      this.reconcileExistingStates.get(executionId) ?? this.states.get(executionId);
+    if (!state) throw new Error('execution not found');
+    return this.#snapshot(executionId, state);
   }
 
   async events(executionId: Uuid, afterSequence: number, limit = 200): Promise<ExecutionEventPage> {
@@ -408,6 +446,85 @@ async function waitFor<T>(read: () => Promise<T | undefined>, timeoutMs = 3000):
     if (Date.now() >= deadline) throw new Error('condition timed out');
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
+}
+
+async function closeIntoPersistedExecution(
+  gateway: FakeGateway,
+  state: ExecutionState,
+  inputId: string
+): Promise<{
+  readonly dataDir: string;
+  readonly chat: { readonly chatId: string; readonly revision: number };
+  readonly executionId: string;
+  readonly nativeSessionRef: NativeSessionRef;
+}> {
+  const dataDir = temporaryDirectory();
+  const first = await createWorkbenchApp({
+    dataDir,
+    catalogService: fakeCatalog,
+    runtimeExecutionGateway: gateway,
+    chatPollIntervalMs: 10
+  });
+  const chat = (
+    await inject(first, 'POST', '/api/chats', {
+      roleId: ROLE_ID,
+      title: `Persisted ${state}`
+    })
+  ).json().data;
+  await inject(first, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+    inputId,
+    kind: 'message',
+    text: `persisted ${state}`
+  });
+  const executionId = await waitFor(async () => {
+    const response = await inject(first, 'GET', `/api/chats/${chat.chatId}`);
+    const current = response.json().data;
+    return current.currentExecutionId !== undefined &&
+      current.nativeSessionRef !== undefined
+      ? current.currentExecutionId as string
+      : undefined;
+  });
+  if (state !== 'running') {
+    gateway.states.set(executionId, state);
+    await waitFor(async () => {
+      const response = await inject(first, 'GET', `/api/chats/${chat.chatId}`);
+      return response.json().data.currentExecutionState === state ? true : undefined;
+    });
+  }
+  const summary = (await inject(first, 'GET', `/api/chats/${chat.chatId}`)).json().data;
+  await first.close();
+  // The fake Runtime does not implement a hard process exit. Let the closed
+  // facade quiesce, then persist the exact state a previous process could
+  // leave behind, without touching ids, history or the operation.
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const reopened = openDatabase({
+    dataDir,
+    migrations: [{ module: 'chat', migrations: chatMigrations }]
+  });
+  try {
+    reopened.db
+      .prepare(
+        `UPDATE chat_chats
+         SET current_execution_state = ?, queue_paused = 0, updated_at = ?
+         WHERE chat_id = ? AND current_input_id = ? AND current_execution_id = ?`
+      )
+      .run(state, new Date().toISOString(), chat.chatId, inputId, executionId);
+    reopened.db
+      .prepare(
+        `UPDATE chat_inputs
+         SET status = ?, reason_code = NULL, updated_at = ?
+         WHERE input_id = ? AND chat_id = ? AND execution_id = ?`
+      )
+      .run(state, new Date().toISOString(), inputId, chat.chatId, executionId);
+  } finally {
+    reopened.close();
+  }
+  return {
+    dataDir,
+    chat: { chatId: chat.chatId, revision: chat.revision },
+    executionId,
+    nativeSessionRef: summary.nativeSessionRef as NativeSessionRef
+  };
 }
 
 function readControl(
@@ -957,6 +1074,316 @@ describe('W05 chat HTTP API', () => {
       });
       return response.json().data.currentInputId === undefined ? true : undefined;
     });
+    expect(secondGateway.starts).toHaveLength(0);
+  });
+
+  it.each(['running', 'waiting'] as const)(
+    'reconciles a persisted %s turn once at startup and pauses when the old process is gone',
+    async (state) => {
+      const inputId =
+        state === 'running'
+          ? '60606060-6060-4060-8060-606060606060'
+          : '61616161-6161-4161-8161-616161616161';
+      const firstGateway = new FakeGateway();
+      const persisted = await closeIntoPersistedExecution(firstGateway, state, inputId);
+      const secondGateway = new FakeGateway();
+      secondGateway.states.set(persisted.executionId, state);
+      secondGateway.reconcileExistingStates.set(persisted.executionId, 'unknown');
+      const second = await createWorkbenchApp({
+        dataDir: persisted.dataDir,
+        catalogService: fakeCatalog,
+        runtimeExecutionGateway: secondGateway,
+        chatPollIntervalMs: 10
+      });
+      openApps.push(second);
+      await waitFor(async () => {
+        const response = await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}`);
+        return response.json().data.currentExecutionState === 'unknown' &&
+          response.json().data.queuePaused === true
+          ? true
+          : undefined;
+      });
+      const summary = (await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}`)).json().data;
+      const input = (
+        await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}/inputs/${inputId}`)
+      ).json().data;
+      expect(secondGateway.starts).toHaveLength(0);
+      expect(secondGateway.reconciles).toHaveLength(0);
+      expect(secondGateway.reconcileExistingCalls).toEqual([persisted.executionId]);
+      expect(secondGateway.observeCalls).toHaveLength(0);
+      expect(summary.currentInputId).toBe(inputId);
+      expect(summary.currentExecutionId).toBe(persisted.executionId);
+      expect(summary.nativeSessionRef).toEqual(persisted.nativeSessionRef);
+      expect(input.status).toBe('unknown');
+    }
+  );
+
+  it('drains the terminal tail returned by startup reconcile before finalizing', async () => {
+    const firstGateway = new FakeGateway();
+    const persisted = await closeIntoPersistedExecution(
+      firstGateway,
+      'running',
+      '62626262-6262-4262-8262-626262626262'
+    );
+    const secondGateway = new FakeGateway();
+    secondGateway.states.set(persisted.executionId, 'running');
+    secondGateway.reconcileExistingStates.set(persisted.executionId, 'succeeded');
+    secondGateway.eventLog.set(persisted.executionId, [
+      {
+        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        executionId: persisted.executionId,
+        sequence: 1,
+        kind: 'reply.delta',
+        occurredAt: '2026-11-27T00:00:00.000Z',
+        data: { assistantMessageID: 'msg_startup_tail', ordinal: 0, delta: 'tail one' }
+      },
+      {
+        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        executionId: persisted.executionId,
+        sequence: 2,
+        kind: 'reply.delta',
+        occurredAt: '2026-11-27T00:00:00.001Z',
+        data: { assistantMessageID: 'msg_startup_tail', ordinal: 1, delta: ' tail two' }
+      }
+    ]);
+    secondGateway.lastSequenceOverride.set(persisted.executionId, 2);
+    secondGateway.holdEventsAtCalls.add(1);
+    const second = await createWorkbenchApp({
+      dataDir: persisted.dataDir,
+      catalogService: fakeCatalog,
+      runtimeExecutionGateway: secondGateway,
+      chatPollIntervalMs: 10
+    });
+    openApps.push(second);
+    await waitFor(async () =>
+      secondGateway.releaseEventsGate !== undefined ? true : undefined
+    );
+    const pending = (await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}`)).json().data;
+    expect(pending.currentInputId).toBe('62626262-6262-4262-8262-626262626262');
+    expect(secondGateway.reconcileExistingCalls).toEqual([persisted.executionId]);
+    secondGateway.releaseEvents();
+    await waitFor(async () => {
+      const response = await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}`);
+      return response.json().data.currentInputId === undefined ? true : undefined;
+    });
+    const input = (
+      await inject(
+        second,
+        'GET',
+        `/api/chats/${persisted.chat.chatId}/inputs/62626262-6262-4262-8262-626262626262`
+      )
+    ).json().data;
+    const records = (
+      await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}/records?after=0&limit=100`)
+    ).json().data.records;
+    expect(input.status).toBe('succeeded');
+    expect(
+      records
+        .filter((record: { executionId?: string }) => record.executionId === persisted.executionId)
+        .map((record: { runtimeSequence?: number }) => record.runtimeSequence)
+    ).toEqual([1, 2]);
+    expect(secondGateway.starts).toHaveLength(0);
+    expect(secondGateway.reconcileExistingCalls).toHaveLength(1);
+  });
+
+  it('checks a persisted running turn only once and continues observation when it is still running', async () => {
+    const firstGateway = new FakeGateway();
+    const persisted = await closeIntoPersistedExecution(
+      firstGateway,
+      'running',
+      '63636363-6363-4363-8363-636363636363'
+    );
+    const secondGateway = new FakeGateway();
+    secondGateway.states.set(persisted.executionId, 'running');
+    secondGateway.reconcileExistingStates.set(persisted.executionId, 'running');
+    const second = await createWorkbenchApp({
+      dataDir: persisted.dataDir,
+      catalogService: fakeCatalog,
+      runtimeExecutionGateway: secondGateway,
+      chatPollIntervalMs: 10
+    });
+    openApps.push(second);
+    await waitFor(async () => (secondGateway.reconcileExistingCalls.length === 1 ? true : undefined));
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(secondGateway.reconcileExistingCalls).toHaveLength(1);
+    expect(secondGateway.starts).toHaveLength(0);
+    const stillRunning = (await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}`)).json().data;
+    expect(stillRunning.currentExecutionState).toBe('running');
+    expect(stillRunning.queuePaused).toBe(false);
+    secondGateway.states.set(persisted.executionId, 'succeeded');
+    await waitFor(async () => {
+      const response = await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}`);
+      return response.json().data.currentInputId === undefined ? true : undefined;
+    });
+    expect(secondGateway.reconcileExistingCalls).toHaveLength(1);
+    expect(secondGateway.starts).toHaveLength(0);
+  });
+
+  it('ignores a late startup reconcile response after Chat close', async () => {
+    const firstGateway = new FakeGateway();
+    const persisted = await closeIntoPersistedExecution(
+      firstGateway,
+      'running',
+      '66666666-6666-4666-8666-666666666666'
+    );
+    const secondGateway = new FakeGateway();
+    secondGateway.states.set(persisted.executionId, 'running');
+    secondGateway.holdNextReconcileExisting();
+    const second = await createWorkbenchApp({
+      dataDir: persisted.dataDir,
+      catalogService: fakeCatalog,
+      runtimeExecutionGateway: secondGateway,
+      chatPollIntervalMs: 10
+    });
+    await waitFor(async () => (secondGateway.reconcileExistingCalls.length === 1 ? true : undefined));
+    const closing = second.close();
+    secondGateway.releaseNextReconcileExisting();
+    await closing;
+    const reopened = openDatabase({
+      dataDir: persisted.dataDir,
+      migrations: [{ module: 'chat', migrations: chatMigrations }]
+    });
+    try {
+      const input = reopened.db
+        .prepare('SELECT status, execution_id FROM chat_inputs WHERE input_id = ?')
+        .get('66666666-6666-4666-8666-666666666666') as { status: string; execution_id: string };
+      const chat = reopened.db
+        .prepare('SELECT current_execution_state, queue_paused FROM chat_chats WHERE chat_id = ?')
+        .get(persisted.chat.chatId) as { current_execution_state: string; queue_paused: number };
+      expect(input).toMatchObject({
+        status: 'running',
+        execution_id: persisted.executionId
+      });
+      expect(chat).toMatchObject({ current_execution_state: 'running', queue_paused: 0 });
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it('does not startup-reconcile a fresh execution', async () => {
+    const gateway = new FakeGateway();
+    const workbench = await app(gateway);
+    const chat = (
+      await inject(workbench, 'POST', '/api/chats', {
+        roleId: ROLE_ID,
+        title: 'Fresh execution'
+      })
+    ).json().data;
+    const inputId = '67676767-6767-4767-8767-676767676767';
+    await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+      inputId,
+      kind: 'message',
+      text: 'fresh run'
+    });
+    await waitFor(async () => {
+      const response = await inject(workbench, 'GET', `/api/chats/${chat.chatId}`);
+      return response.json().data.currentExecutionState === 'running' ? true : undefined;
+    });
+    expect(gateway.reconcileExistingCalls).toHaveLength(0);
+    expect(gateway.starts).toHaveLength(1);
+  });
+
+  it('does not startup-reconcile an execution already persisted terminal', async () => {
+    const firstGateway = new FakeGateway();
+    const persisted = await closeIntoPersistedExecution(
+      firstGateway,
+      'running',
+      '68686868-6868-4868-8868-686868686868'
+    );
+    const terminal = openDatabase({
+      dataDir: persisted.dataDir,
+      migrations: [{ module: 'chat', migrations: chatMigrations }]
+    });
+    try {
+      terminal.db
+        .prepare(
+          `UPDATE chat_chats SET current_execution_state = 'succeeded', queue_paused = 0
+           WHERE chat_id = ?`
+        )
+        .run(persisted.chat.chatId);
+      terminal.db
+        .prepare(
+          `UPDATE chat_inputs SET status = 'succeeded', reason_code = NULL
+           WHERE input_id = ?`
+        )
+        .run('68686868-6868-4868-8868-686868686868');
+    } finally {
+      terminal.close();
+    }
+    const secondGateway = new FakeGateway();
+    secondGateway.states.set(persisted.executionId, 'succeeded');
+    const second = await createWorkbenchApp({
+      dataDir: persisted.dataDir,
+      catalogService: fakeCatalog,
+      runtimeExecutionGateway: secondGateway,
+      chatPollIntervalMs: 10
+    });
+    openApps.push(second);
+    await waitFor(async () => {
+      const response = await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}`);
+      return response.json().data.currentInputId === undefined ? true : undefined;
+    });
+    expect(secondGateway.reconcileExistingCalls).toHaveLength(0);
+    expect(secondGateway.starts).toHaveLength(0);
+  });
+
+  it('pauses on startup reconcile failure without observing the old running snapshot again', async () => {
+    const firstGateway = new FakeGateway();
+    const persisted = await closeIntoPersistedExecution(
+      firstGateway,
+      'running',
+      '64646464-6464-4464-8464-646464646464'
+    );
+    const secondGateway = new FakeGateway();
+    secondGateway.states.set(persisted.executionId, 'running');
+    secondGateway.reconcileExistingError = new Error('reconcile transport failed');
+    const second = await createWorkbenchApp({
+      dataDir: persisted.dataDir,
+      catalogService: fakeCatalog,
+      runtimeExecutionGateway: secondGateway,
+      chatPollIntervalMs: 10
+    });
+    openApps.push(second);
+    await waitFor(async () => {
+      const response = await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}`);
+      return response.json().data.currentExecutionState === 'unknown' &&
+        response.json().data.queuePaused === true
+        ? true
+        : undefined;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const summary = (await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}`)).json().data;
+    expect(summary.currentExecutionState).toBe('unknown');
+    expect(summary.queuePaused).toBe(true);
+    expect(secondGateway.reconcileExistingCalls).toEqual([persisted.executionId]);
+    expect(secondGateway.observeCalls).toHaveLength(0);
+    expect(secondGateway.starts).toHaveLength(0);
+    expect(summary.currentInputId).toBe('64646464-6464-4464-8464-646464646464');
+    expect(summary.currentExecutionId).toBe(persisted.executionId);
+    expect(summary.nativeSessionRef).toEqual(persisted.nativeSessionRef);
+  });
+
+  it('keeps the legacy observation path when the gateway has no reconcileExisting capability', async () => {
+    const firstGateway = new FakeGateway();
+    const persisted = await closeIntoPersistedExecution(
+      firstGateway,
+      'running',
+      '65656565-6565-4565-8565-656565656565'
+    );
+    const secondGateway = new FakeGateway();
+    Object.defineProperty(secondGateway, 'reconcileExisting', { value: undefined });
+    secondGateway.states.set(persisted.executionId, 'running');
+    const second = await createWorkbenchApp({
+      dataDir: persisted.dataDir,
+      catalogService: fakeCatalog,
+      runtimeExecutionGateway: secondGateway,
+      chatPollIntervalMs: 10
+    });
+    openApps.push(second);
+    await waitFor(async () => (secondGateway.observeCalls.length > 0 ? true : undefined));
+    const summary = (await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}`)).json().data;
+    expect(summary.currentExecutionState).toBe('running');
+    expect(summary.queuePaused).toBe(false);
     expect(secondGateway.starts).toHaveLength(0);
   });
 

@@ -459,6 +459,7 @@ export type ChatRuntimePort = Pick<
   | 'interrupt'
   | 'replyApproval'
   | 'reconcile'
+  | 'reconcileExisting'
   | 'moveSessionForAttempt'
   | 'verifySessionMove'
   | 'executionTurnSnapshot'
