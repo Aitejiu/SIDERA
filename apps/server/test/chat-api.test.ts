@@ -77,8 +77,10 @@ class FakeGateway implements RuntimeExecutionGateway {
   reconcileExistingError: Error | undefined;
   reconcileExistingGate: Promise<void> | undefined;
   releaseReconcileExistingGate: (() => void) | undefined;
-  failNextEventsAfterInterruptOnce = false;
-  holdEventsAfterInterruptFailure = false;
+  failEventsAfterInterruptCount = 0;
+  eventsFailuresObserved = 0;
+  holdNextEventsRead = false;
+  holdNextEventsReadAfterFailure = false;
   eventsFailureGate: Promise<void> | undefined;
   releaseEventsFailureGate: (() => void) | undefined;
   readonly outcomes: Array<'accepted' | 'busy' | 'unknown' | 'lostAccepted' | 'rejected'> = [];
@@ -290,14 +292,17 @@ class FakeGateway implements RuntimeExecutionGateway {
 
   async events(executionId: Uuid, afterSequence: number, limit = 200): Promise<ExecutionEventPage> {
     this.eventsCalls += 1;
+    if (this.holdNextEventsRead) {
+      this.holdNextEventsRead = false;
+      this.eventsFailureGate = new Promise<void>((resolve) => {
+        this.releaseEventsFailureGate = resolve;
+      });
+      await this.eventsFailureGate;
+    }
     if (this.eventsFailuresRemaining > 0) {
       this.eventsFailuresRemaining -= 1;
-      if (this.holdEventsAfterInterruptFailure) {
-        this.holdEventsAfterInterruptFailure = false;
-        this.eventsFailureGate = new Promise<void>((resolve) => {
-          this.releaseEventsFailureGate = resolve;
-        });
-      }
+      this.eventsFailuresObserved += 1;
+      if (this.holdNextEventsReadAfterFailure) this.holdNextEventsRead = true;
       throw new Error('event read failed');
     }
     if (this.holdEventsAtCalls.has(this.eventsCalls)) {
@@ -321,9 +326,10 @@ class FakeGateway implements RuntimeExecutionGateway {
     this.interrupts.push({ executionId, operationId });
     if (this.holdInterrupts && this.interruptGate) await this.interruptGate;
     this.states.set(executionId, 'interrupted');
-    if (this.interruptReturnsStopped && this.failNextEventsAfterInterruptOnce) {
-      this.failNextEventsAfterInterruptOnce = false;
-      this.eventsFailuresRemaining += 1;
+    if (this.interruptReturnsStopped && this.failEventsAfterInterruptCount > 0) {
+      this.eventsFailuresRemaining += this.failEventsAfterInterruptCount;
+      this.failEventsAfterInterruptCount = 0;
+      this.holdNextEventsReadAfterFailure = true;
     }
     return { operationId, status: this.interruptReturnsStopped ? 'stopped' : 'accepted' };
   }
@@ -1616,8 +1622,7 @@ describe('W05 chat HTTP API', () => {
     });
     expect(queued.statusCode).toBe(202);
     secondGateway.interruptReturnsStopped = true;
-    secondGateway.failNextEventsAfterInterruptOnce = true;
-    secondGateway.holdEventsAfterInterruptFailure = true;
+    secondGateway.failEventsAfterInterruptCount = 2;
     secondGateway.eventLog.set(persisted.executionId, [
       {
         contractVersion: WORKBENCH_CONTRACT_VERSION,
@@ -1637,6 +1642,7 @@ describe('W05 chat HTTP API', () => {
       }
     ]);
     secondGateway.lastSequenceOverride.set(persisted.executionId, 2);
+    try {
     const stopOperationId = '76767676-7676-4676-8676-767676767676';
     const stop = await inject(second, 'POST', `/api/chats/${persisted.chat.chatId}/stop`, {
       operationId: stopOperationId
@@ -1646,6 +1652,13 @@ describe('W05 chat HTTP API', () => {
       secondGateway.eventsFailureGate !== undefined ? true : undefined
     );
     const failed = (await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}`)).json().data;
+    const failedInput = (
+      await inject(
+        second,
+        'GET',
+        `/api/chats/${persisted.chat.chatId}/inputs/74747474-7474-4474-8474-747474747474`
+      )
+    ).json().data;
     expect(failed.currentInputId).toBe('74747474-7474-4474-8474-747474747474');
     expect(failed.currentExecutionId).toBe(persisted.executionId);
     expect(failed.queuePaused).toBe(true);
@@ -1660,14 +1673,41 @@ describe('W05 chat HTTP API', () => {
         (record: { executionId?: string }) => record.executionId === persisted.executionId
       )
     ).toHaveLength(0);
-    expect(
-      recordsBeforeRetry.some(
-        (record: { kind: string; data?: { executionId?: string; reasonCode?: string } }) =>
+    const diagnosticCount = (records: readonly { kind: string; data?: { executionId?: string; reasonCode?: string } }[]) =>
+      records.filter(
+        (record) =>
           record.kind === 'runtime.unknown' &&
           record.data?.executionId === persisted.executionId &&
           record.data?.reasonCode === 'runtime_observation_failed'
+      ).length;
+    expect(diagnosticCount(recordsBeforeRetry)).toBe(1);
+    secondGateway.releaseEventsFailureGate?.();
+    secondGateway.eventsFailureGate = undefined;
+    secondGateway.releaseEventsFailureGate = undefined;
+    await waitFor(async () =>
+      secondGateway.eventsFailuresObserved >= 2 &&
+      secondGateway.eventsFailureGate !== undefined
+        ? true
+        : undefined
+    );
+    const failedAgain = (await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}`)).json().data;
+    const failedAgainInput = (
+      await inject(
+        second,
+        'GET',
+        `/api/chats/${persisted.chat.chatId}/inputs/74747474-7474-4474-8474-747474747474`
       )
-    ).toBe(true);
+    ).json().data;
+    const recordsAfterSecondFailure = (
+      await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}/records?after=0&limit=100`)
+    ).json().data.records;
+    expect(failedAgain.revision).toBe(failed.revision);
+    expect(failedAgainInput.revision).toBe(failedInput.revision);
+    expect(failedAgain.currentInputId).toBe(failed.currentInputId);
+    expect(failedAgain.currentExecutionId).toBe(failed.currentExecutionId);
+    expect(failedAgain.queuePaused).toBe(failed.queuePaused);
+    expect(readControl(second, stopOperationId)).toMatchObject({ status: 'accepted' });
+    expect(diagnosticCount(recordsAfterSecondFailure)).toBe(1);
     secondGateway.releaseEventsFailureGate?.();
     secondGateway.eventsFailureGate = undefined;
     secondGateway.releaseEventsFailureGate = undefined;
@@ -1704,6 +1744,11 @@ describe('W05 chat HTTP API', () => {
         .filter((record: { executionId?: string }) => record.executionId === persisted.executionId)
         .map((record: { runtimeSequence?: number }) => record.runtimeSequence)
     ).toEqual([1, 2]);
+    } finally {
+      secondGateway.releaseEventsFailureGate?.();
+      secondGateway.eventsFailureGate = undefined;
+      secondGateway.releaseEventsFailureGate = undefined;
+    }
   });
 
   it('pins startup unknown when the first event read fails after reconcile', async () => {

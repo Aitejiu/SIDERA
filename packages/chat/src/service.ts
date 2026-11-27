@@ -2914,10 +2914,21 @@ export class ChatServiceImpl implements ChatService {
       this.#startupStopFailureReported.delete(executionId);
       this.#store.markRecoveryAttempted(inputId, true);
     }
-    this.#store.setInputStatus(chat.chatId, inputId, 'unknown', reasonCode);
-    this.#store.setQueuePaused(chat.chatId, true);
     const stopTailFailure =
       !startup && this.#startupTailAllowance.has(executionId);
+    if (stopTailFailure) {
+      const input = this.#store.getInput(inputId);
+      if (input?.status !== 'unknown' || input.reasonCode !== reasonCode) {
+        this.#store.setInputStatus(chat.chatId, inputId, 'unknown', reasonCode);
+      }
+      const currentChat = this.#store.getChat(chat.chatId);
+      if (!currentChat?.queuePaused) {
+        this.#store.setQueuePaused(chat.chatId, true);
+      }
+    } else {
+      this.#store.setInputStatus(chat.chatId, inputId, 'unknown', reasonCode);
+      this.#store.setQueuePaused(chat.chatId, true);
+    }
     if (!stopTailFailure || !this.#startupStopFailureReported.has(executionId)) {
       await this.#appendRecord(chat.chatId, 'runtime.unknown', {
         executionId,
