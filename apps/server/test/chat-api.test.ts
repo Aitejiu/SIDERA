@@ -94,6 +94,8 @@ class FakeGateway implements RuntimeExecutionGateway {
   interruptReturnsStopped = false;
   releaseInterruptGate: (() => void) | undefined;
   interruptGate: Promise<void> | undefined;
+  reconcileGate: Promise<void> | undefined;
+  releaseReconcileGate: (() => void) | undefined;
   readonly lastSequenceOverride = new Map<string, number>();
   readonly holdEventsAtCalls = new Set<number>();
   pageLimit: number | undefined;
@@ -154,6 +156,18 @@ class FakeGateway implements RuntimeExecutionGateway {
     this.releaseInterruptGate = undefined;
     this.holdInterrupts = false;
     this.interruptGate = undefined;
+  }
+
+  holdNextReconcile(): void {
+    this.reconcileGate = new Promise<void>((resolve) => {
+      this.releaseReconcileGate = resolve;
+    });
+  }
+
+  releaseNextReconcile(): void {
+    this.releaseReconcileGate?.();
+    this.releaseReconcileGate = undefined;
+    this.reconcileGate = undefined;
   }
 
   releaseEvents(): void {
@@ -304,6 +318,7 @@ class FakeGateway implements RuntimeExecutionGateway {
 
   async reconcile(executionId: Uuid): Promise<ExecutionSnapshot> {
     this.reconciles.push(executionId);
+    if (this.reconcileGate !== undefined) await this.reconcileGate;
     return this.observe(executionId);
   }
 
@@ -1380,8 +1395,16 @@ describe('W05 chat HTTP API', () => {
     });
     gateway.eventsFailuresRemaining = 1;
     await waitFor(async () => {
-      const input = await inject(workbench, 'GET', `/api/chats/${chat.chatId}/inputs/${inputId}`);
-      return input.json().data.status === 'unknown' ? true : undefined;
+      const records = (
+        await inject(workbench, 'GET', `/api/chats/${chat.chatId}/records?after=0&limit=100`)
+      ).json().data.records;
+      return records.some(
+        (record: { kind: string; data?: { reasonCode?: string } }) =>
+          record.kind === 'runtime.unknown' &&
+          record.data?.reasonCode === 'runtime_observation_failed'
+      )
+        ? true
+        : undefined;
     });
     const paused = (await inject(workbench, 'GET', `/api/chats/${chat.chatId}`)).json().data;
     expect(paused.currentExecutionState).toBe('running');
@@ -1485,6 +1508,185 @@ describe('W05 chat HTTP API', () => {
     const summary = (await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}`)).json().data;
     expect(summary.currentExecutionState).toBe('running');
     expect(summary.queuePaused).toBe(false);
+    expect(secondGateway.starts).toHaveLength(0);
+  });
+
+  it('drains an explicit stop tail through the startup unknown pin', async () => {
+    const firstGateway = new FakeGateway();
+    const persisted = await closeIntoPersistedExecution(
+      firstGateway,
+      'running',
+      '6f6f6f6f-6f6f-4f6f-8f6f-6f6f6f6f6f6f'
+    );
+    const secondGateway = new FakeGateway();
+    secondGateway.states.set(persisted.executionId, 'running');
+    secondGateway.reconcileExistingStates.set(persisted.executionId, 'unknown');
+    const second = await createWorkbenchApp({
+      dataDir: persisted.dataDir,
+      catalogService: fakeCatalog,
+      runtimeExecutionGateway: secondGateway,
+      chatPollIntervalMs: 10
+    });
+    openApps.push(second);
+    await waitFor(async () => {
+      const response = await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}`);
+      return response.json().data.currentExecutionState === 'unknown' &&
+        response.json().data.currentInputId === '6f6f6f6f-6f6f-4f6f-8f6f-6f6f6f6f6f6f'
+        ? true
+        : undefined;
+    });
+    secondGateway.interruptReturnsStopped = true;
+    secondGateway.eventLog.set(persisted.executionId, [
+      {
+        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        executionId: persisted.executionId,
+        sequence: 1,
+        kind: 'reply.delta',
+        occurredAt: '2026-11-27T00:00:00.000Z',
+        data: { assistantMessageID: 'msg_stop_tail', ordinal: 0, delta: 'stop tail' }
+      }
+    ]);
+    secondGateway.lastSequenceOverride.set(persisted.executionId, 1);
+    const stopOperationId = '73737373-7373-4373-8373-737373737373';
+    const stop = await inject(second, 'POST', `/api/chats/${persisted.chat.chatId}/stop`, {
+      operationId: stopOperationId
+    });
+    expect(stop.statusCode).toBe(202);
+    await waitFor(async () => {
+      const response = await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}`);
+      return response.json().data.currentInputId === undefined ? true : undefined;
+    });
+    const input = (
+      await inject(
+        second,
+        'GET',
+        `/api/chats/${persisted.chat.chatId}/inputs/6f6f6f6f-6f6f-4f6f-8f6f-6f6f6f6f6f6f`
+      )
+    ).json().data;
+    expect(input.status).toBe('interrupted');
+    expect(readControl(second, stopOperationId)).toMatchObject({ status: 'stopped' });
+    expect(secondGateway.starts).toHaveLength(0);
+    expect(secondGateway.reconcileExistingCalls).toHaveLength(1);
+  });
+
+  it('pins startup unknown when the first event read fails after reconcile', async () => {
+    const firstGateway = new FakeGateway();
+    const persisted = await closeIntoPersistedExecution(
+      firstGateway,
+      'running',
+      '6d6d6d6d-6d6d-4d6d-8d6d-6d6d6d6d6d6d'
+    );
+    const secondGateway = new FakeGateway();
+    secondGateway.states.set(persisted.executionId, 'running');
+    secondGateway.reconcileExistingStates.set(persisted.executionId, 'unknown');
+    secondGateway.eventsFailuresRemaining = 1;
+    const second = await createWorkbenchApp({
+      dataDir: persisted.dataDir,
+      catalogService: fakeCatalog,
+      runtimeExecutionGateway: secondGateway,
+      chatPollIntervalMs: 10
+    });
+    openApps.push(second);
+    await waitFor(async () => {
+      const response = await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}`);
+      return response.json().data.currentExecutionState === 'unknown' &&
+        response.json().data.queuePaused === true
+        ? true
+        : undefined;
+    });
+    const queued = await inject(
+      second,
+      'POST',
+      `/api/chats/${persisted.chat.chatId}/inputs`,
+      {
+        inputId: '6e6e6e6e-6e6e-4e6e-8e6e-6e6e6e6e6e6e',
+        kind: 'message',
+        text: 'queued after event failure'
+      }
+    );
+    expect(queued.statusCode).toBe(202);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const after = (await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}`)).json().data;
+    expect(after.currentExecutionState).toBe('unknown');
+    expect(after.currentInputId).toBe('6d6d6d6d-6d6d-4d6d-8d6d-6d6d6d6d6d6d');
+    expect(after.currentExecutionId).toBe(persisted.executionId);
+    expect(after.queuePaused).toBe(true);
+    expect(
+      (await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}/inputs/6e6e6e6e-6e6e-4e6e-8e6e-6e6e6e6e6e6e`))
+        .json().data.status
+    ).toBe('pending');
+    expect(secondGateway.starts).toHaveLength(0);
+    expect(secondGateway.reconcileExistingCalls).toHaveLength(1);
+  });
+
+  it('keeps startup unknown pinned while explicit reconcile is pending', async () => {
+    const firstGateway = new FakeGateway();
+    const persisted = await closeIntoPersistedExecution(
+      firstGateway,
+      'running',
+      '71717171-7171-4171-8171-717171717171'
+    );
+    const secondGateway = new FakeGateway();
+    secondGateway.states.set(persisted.executionId, 'running');
+    secondGateway.reconcileExistingStates.set(persisted.executionId, 'unknown');
+    const second = await createWorkbenchApp({
+      dataDir: persisted.dataDir,
+      catalogService: fakeCatalog,
+      runtimeExecutionGateway: secondGateway,
+      chatPollIntervalMs: 10
+    });
+    openApps.push(second);
+    await waitFor(async () => {
+      const response = await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}`);
+      return response.json().data.currentExecutionState === 'unknown' ? true : undefined;
+    });
+    secondGateway.holdNextReconcile();
+    const reconciling = inject(second, 'POST', `/api/chats/${persisted.chat.chatId}/reconcile`, {});
+    await waitFor(async () => (secondGateway.reconciles.length === 1 ? true : undefined));
+    const queued = await inject(
+      second,
+      'POST',
+      `/api/chats/${persisted.chat.chatId}/inputs`,
+      {
+        inputId: '72727272-7272-4272-8272-727272727272',
+        kind: 'message',
+        text: 'queued while reconcile pending'
+      }
+    );
+    expect(queued.statusCode).toBe(202);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const pending = (await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}`)).json().data;
+    expect(pending.currentExecutionState).toBe('unknown');
+    expect(pending.currentInputId).toBe('71717171-7171-4171-8171-717171717171');
+    expect(pending.currentExecutionId).toBe(persisted.executionId);
+    expect(pending.queuePaused).toBe(true);
+    expect(secondGateway.starts).toHaveLength(0);
+    secondGateway.states.set(persisted.executionId, 'succeeded');
+    secondGateway.eventLog.set(persisted.executionId, [
+      {
+        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        executionId: persisted.executionId,
+        sequence: 1,
+        kind: 'reply.delta',
+        occurredAt: '2026-11-27T00:00:00.000Z',
+        data: { assistantMessageID: 'msg_explicit_tail', ordinal: 0, delta: 'explicit tail' }
+      }
+    ]);
+    secondGateway.lastSequenceOverride.set(persisted.executionId, 1);
+    secondGateway.releaseNextReconcile();
+    await reconciling;
+    await waitFor(async () => {
+      const response = await inject(second, 'GET', `/api/chats/${persisted.chat.chatId}`);
+      return response.json().data.currentInputId === undefined ? true : undefined;
+    });
+    const input = (
+      await inject(
+        second,
+        'GET',
+        `/api/chats/${persisted.chat.chatId}/inputs/71717171-7171-4171-8171-717171717171`
+      )
+    ).json().data;
+    expect(input.status).toBe('succeeded');
     expect(secondGateway.starts).toHaveLength(0);
   });
 
