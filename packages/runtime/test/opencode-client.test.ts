@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  isExactSessionNotFound,
   OpenCodeApiError,
   OpenCodeHttpClient,
   type FetchLike
@@ -91,6 +92,65 @@ describe('OpenCodeHttpClient', () => {
       status: 401,
       tag: 'UnauthorizedError'
     } satisfies Partial<OpenCodeApiError>);
+  });
+
+  it('recognizes only the archived exact SessionNotFoundError shape', async () => {
+    const sessionId = 'ses_exact_missing';
+    const makeClient = (response: Response) =>
+      new OpenCodeHttpClient({
+        baseUrl: 'http://127.0.0.1:4664',
+        password: 'test-password',
+        fetchImpl: async () => response
+      });
+
+    const exact = await makeClient(
+      jsonResponse(
+        { _tag: 'SessionNotFoundError', sessionID: sessionId, message: 'Session not found' },
+        404
+      )
+    )
+      .getSession(sessionId)
+      .catch((error: unknown) => error);
+    expect(exact).toMatchObject({
+      status: 404,
+      tag: 'SessionNotFoundError',
+      sessionId,
+      messageIsString: true
+    });
+    expect(isExactSessionNotFound(exact, sessionId)).toBe(true);
+
+    const cases: Array<[string, Response]> = [
+      ['generic 404', jsonResponse({ message: 'not found' }, 404)],
+      [
+        'wrong session id',
+        jsonResponse(
+          { _tag: 'SessionNotFoundError', sessionID: 'ses_other', message: 'Session not found' },
+          404
+        )
+      ],
+      [
+        'non-string message',
+        jsonResponse(
+          { _tag: 'SessionNotFoundError', sessionID: sessionId, message: 42 },
+          404
+        )
+      ],
+      [
+        'HTML 404',
+        new Response('<html>not found</html>', {
+          status: 404,
+          headers: { 'content-type': 'text/html' }
+        })
+      ]
+    ];
+    for (const [name, response] of cases) {
+      const error = await makeClient(response)
+        .getSession(sessionId)
+        .catch((value: unknown) => value);
+      expect(error, name).toBeInstanceOf(OpenCodeApiError);
+      expect(isExactSessionNotFound(error, sessionId), name).toBe(false);
+    }
+    expect(isExactSessionNotFound(exact, 'ses_other')).toBe(false);
   });
 
   it('forces redirect:error on guarded fetches', async () => {

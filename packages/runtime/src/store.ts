@@ -957,6 +957,95 @@ export class RuntimeStore {
       .run(state, reasonCode ?? null, now, executionId);
   }
 
+  /**
+   * Settle only a still-preparing new execution whose exact owned Session read
+   * proved missing. The execution, its claim and its operation receipt commit
+   * together; any newer/foreign claim or terminal state makes this a no-op.
+   */
+  settlePrePromptSessionMissing(input: {
+    readonly executionId: string;
+    readonly operationId: string;
+    readonly runtimeId: string;
+    readonly scopeId: string;
+    readonly nativeSessionId: string;
+    readonly workspaceDirectory: string;
+    readonly receipt: Readonly<Record<string, unknown>>;
+    readonly now: string;
+  }): boolean {
+    return this.#db.transaction((): boolean => {
+      const execution = this.getExecution(input.executionId);
+      const session = this.getSession(input.nativeSessionId);
+      const operation = this.getOperation(input.operationId);
+      if (
+        execution === undefined ||
+        execution.operationId !== input.operationId ||
+        execution.runtimeId !== input.runtimeId ||
+        execution.scopeId !== input.scopeId ||
+        execution.nativeSessionId !== input.nativeSessionId ||
+        execution.preparationId !== undefined ||
+        execution.nativeInputId !== undefined ||
+        execution.state !== 'preparing' ||
+        execution.claimActive !== true ||
+        execution.interruptStatus !== undefined ||
+        execution.interruptOperationId !== undefined ||
+        session === undefined ||
+        session.runtimeId !== input.runtimeId ||
+        session.scopeId !== input.scopeId ||
+        session.directory !== input.workspaceDirectory ||
+        operation === undefined ||
+        operation.status !== 'preparing' ||
+        operation.receiptJson !== undefined
+      ) {
+        return false;
+      }
+      const claim = this.#db
+        .prepare('SELECT claim_id, kind FROM runtime_session_claims WHERE native_session_id = ?')
+        .get(input.nativeSessionId);
+      if (
+        claim === undefined ||
+        string(record(claim).claim_id) !== input.executionId ||
+        string(record(claim).kind) !== 'execution'
+      ) {
+        return false;
+      }
+      const updated = this.#db
+        .prepare(
+          `UPDATE runtime_executions
+           SET state = 'failed', reason_code = 'session_resume_not_found',
+               claim_active = 0, updated_at = ?
+           WHERE execution_id = ? AND operation_id = ? AND runtime_id = ? AND scope_id = ?
+             AND native_session_id = ? AND state = 'preparing'
+             AND native_input_id IS NULL AND claim_active = 1
+             AND interrupt_status IS NULL AND interrupt_operation_id IS NULL`
+        )
+        .run(
+          input.now,
+          input.executionId,
+          input.operationId,
+          input.runtimeId,
+          input.scopeId,
+          input.nativeSessionId
+        );
+      if (updated.changes !== 1) throw new Error('session missing settlement lost ownership');
+      const released = this.#db
+        .prepare(
+          `DELETE FROM runtime_session_claims
+           WHERE native_session_id = ? AND claim_id = ? AND kind = 'execution'`
+        )
+        .run(input.nativeSessionId, input.executionId);
+      if (released.changes !== 1) throw new Error('session missing claim settlement lost ownership');
+      const recorded = this.#db
+        .prepare(
+          `UPDATE runtime_operations
+           SET status = 'failed', receipt_json = ?, updated_at = ?
+           WHERE operation_id = ? AND status = 'preparing' AND receipt_json IS NULL`
+        )
+        .run(JSON.stringify(input.receipt), input.now, input.operationId);
+      if (recorded.changes !== 1) throw new Error('session missing receipt settlement lost ownership');
+      return true;
+    })();
+  }
+
   updateExecutionInput(
     executionId: string,
     nativeInputId: string,

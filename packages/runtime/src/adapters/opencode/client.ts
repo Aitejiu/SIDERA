@@ -62,13 +62,38 @@ export interface OpenCodeHttpClientOptions {
 export class OpenCodeApiError extends Error {
   readonly status: number;
   readonly tag?: string;
+  /** Native `sessionID` from a structured error body, when present. */
+  readonly sessionId?: string;
+  /** True only when the JSON error body carried a string `message`. */
+  readonly messageIsString: boolean;
 
-  constructor(status: number, tag: string | undefined, message: string) {
+  constructor(
+    status: number,
+    tag: string | undefined,
+    message: string,
+    details: { readonly sessionId?: string; readonly messageIsString?: boolean } = {}
+  ) {
     super(`OpenCode HTTP ${status}${tag ? ` (${tag})` : ''}: ${message}`);
     this.name = 'OpenCodeApiError';
     this.status = status;
     this.tag = tag;
+    this.sessionId = details.sessionId;
+    this.messageIsString = details.messageIsString === true;
   }
+}
+
+/** Exact archived 2.2.7 `session.get` 404 shape for one owned Session id. */
+export function isExactSessionNotFound(
+  error: unknown,
+  sessionId: string
+): error is OpenCodeApiError {
+  return (
+    error instanceof OpenCodeApiError &&
+    error.status === 404 &&
+    error.tag === 'SessionNotFoundError' &&
+    error.sessionId === sessionId &&
+    error.messageIsString
+  );
 }
 
 export interface OpenCodeServerInfo {
@@ -86,20 +111,27 @@ export interface OpenCodeCreateSessionInput {
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
-function parseErrorBody(text: string): { tag?: string; message: string } {
+function parseErrorBody(text: string): {
+  tag?: string;
+  sessionId?: string;
+  message: string;
+  messageIsString: boolean;
+} {
   try {
     const parsed: unknown = JSON.parse(text);
     if (typeof parsed === 'object' && parsed !== null) {
       const record = parsed as Record<string, unknown>;
       return {
         ...(typeof record._tag === 'string' ? { tag: record._tag } : {}),
-        message: typeof record.message === 'string' ? record.message : 'request failed'
+        ...(typeof record.sessionID === 'string' ? { sessionId: record.sessionID } : {}),
+        message: typeof record.message === 'string' ? record.message : 'request failed',
+        messageIsString: typeof record.message === 'string'
       };
     }
   } catch {
     // fall through to the non-JSON message
   }
-  return { message: text.slice(0, 300) || 'request failed' };
+  return { message: text.slice(0, 300) || 'request failed', messageIsString: false };
 }
 
 function parseServerInfo(value: unknown): OpenCodeServerInfo {
@@ -178,7 +210,10 @@ export class OpenCodeHttpClient {
     const text = await response.text();
     if (!response.ok) {
       const error = parseErrorBody(text);
-      throw new OpenCodeApiError(response.status, error.tag, error.message);
+      throw new OpenCodeApiError(response.status, error.tag, error.message, {
+        sessionId: error.sessionId,
+        messageIsString: error.messageIsString
+      });
     }
     return { status: response.status, text };
   }
@@ -555,7 +590,10 @@ export class OpenCodeHttpClient {
     if (!response.ok) {
       const text = await response.text();
       const error = parseErrorBody(text);
-      throw new OpenCodeApiError(response.status, error.tag, error.message);
+      throw new OpenCodeApiError(response.status, error.tag, error.message, {
+        sessionId: error.sessionId,
+        messageIsString: error.messageIsString
+      });
     }
     if (!response.body) throw new OpenCodeProtocolError('event', 'response has no body');
     options.onOpen?.();

@@ -29,7 +29,7 @@ import {
 } from './contracts.js';
 import { RuntimeModuleError } from './errors.js';
 import { ascendingId } from './adapters/opencode/identifier.js';
-import { OpenCodeApiError } from './adapters/opencode/client.js';
+import { isExactSessionNotFound, OpenCodeApiError } from './adapters/opencode/client.js';
 import { OpenCodeProtocolError } from './adapters/opencode/protocol.js';
 import type {
   NativeModelRef,
@@ -574,6 +574,18 @@ export class RuntimeExecutionService {
         error instanceof RuntimeModuleError
           ? (error.reasonCode ?? 'execution_preparation_failed')
           : 'execution_preparation_failed';
+      if (reasonCode === 'session_resume_not_found') {
+        const operation = this.#store.getOperation(request.operationId);
+        if (operation === undefined) {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            'The session-missing receipt was not persisted.',
+            'operation_receipt_missing'
+          );
+        }
+        this.#ownedExecutions.delete(executionId);
+        return this.#storedReceipt(operation);
+      }
       const execution = this.#store.getExecution(executionId);
       const busy = reasonCode === 'session_busy';
       const capabilityRejection = reasonCode === 'image_input_unsupported';
@@ -3188,6 +3200,46 @@ export class RuntimeExecutionService {
           : typeof (error as { readonly status?: unknown }).status === 'number'
             ? (error as { readonly status: number }).status
             : undefined;
+      if (
+        isExactSessionNotFound(error, sessionId) &&
+        this.#canSettleSessionResumeNotFound({
+          executionId,
+          request,
+          preparation,
+          owned,
+          workspaceDirectory,
+          port
+        })
+      ) {
+        const receipt = this.#receipt(request.operationId, 'rejected', {
+          executionId,
+          reasonCode: 'session_resume_not_found',
+          nativeSessionRef: { runtimeId: owned.runtimeId, sessionId }
+        });
+        let settled = false;
+        try {
+          settled = this.#store.settlePrePromptSessionMissing({
+            executionId,
+            operationId: request.operationId,
+            runtimeId: owned.runtimeId,
+            scopeId: owned.scopeId,
+            nativeSessionId: sessionId,
+            workspaceDirectory,
+            receipt: receipt as unknown as Readonly<Record<string, unknown>>,
+            now: this.#now()
+          });
+        } catch {
+          settled = false;
+        }
+        if (settled) {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            'The owned native Session no longer exists.',
+            'session_resume_not_found',
+            { runtimeId: owned.runtimeId, sessionId }
+          );
+        }
+      }
       throw new RuntimeModuleError(
         'runtime_unavailable',
         'The owned native Session identity could not be read.',
@@ -3308,6 +3360,26 @@ export class RuntimeExecutionService {
         status: 'ready'
       }
     };
+  }
+
+  #canSettleSessionResumeNotFound(input: {
+    readonly executionId: string;
+    readonly request: RuntimeExecutionRequest;
+    readonly preparation: RuntimePreparation;
+    readonly owned: RuntimeSessionRow;
+    readonly workspaceDirectory: string;
+    readonly port: NativeExecutionPort;
+  }): boolean {
+    if (this.#closing || this.#dispatchInterrupted(input.executionId)) return false;
+    if (input.port.originalProcessCurrent?.() !== true) return false;
+    const installation = this.#store.getInstallation(input.request.runtimeId);
+    if (installation?.kind !== 'opencode') return false;
+    if (installation.version.replace(/^v/, '') !== '2.2.7') return false;
+    return (
+      input.preparation.runtimeId === input.request.runtimeId &&
+      input.preparation.scopeId === input.owned.scopeId &&
+      input.preparation.workspaceDirectory === input.workspaceDirectory
+    );
   }
 
   #dispatchInterrupted(executionId: string): boolean {
