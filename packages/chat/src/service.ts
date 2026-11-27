@@ -317,6 +317,8 @@ export class ChatServiceImpl implements ChatService {
   readonly #startupUnknown = new Set<string>();
   /** One explicit stop target may drain its terminal tail through the pin. */
   readonly #startupTailAllowance = new Set<string>();
+  /** Keep repeated post-stop read failures from appending duplicate diagnostics. */
+  readonly #startupStopFailureReported = new Set<string>();
   readonly #closeSignal: Promise<void>;
   #closeResolve: () => void = () => undefined;
   #timer: ReturnType<typeof setTimeout> | undefined;
@@ -2134,6 +2136,7 @@ export class ChatServiceImpl implements ChatService {
           );
           if (this.#startupUnknown.has(targetExecutionId)) {
             this.#startupTailAllowance.add(targetExecutionId);
+            this.#startupStopFailureReported.delete(targetExecutionId);
           }
           this.#ensureLoop();
         }
@@ -2400,6 +2403,7 @@ export class ChatServiceImpl implements ChatService {
         // the await was in flight.
         this.#startupUnknown.delete(chat.currentExecutionId);
         this.#startupTailAllowance.delete(chat.currentExecutionId);
+        this.#startupStopFailureReported.delete(chat.currentExecutionId);
       }
       await this.#advance(chatId);
     })().catch((error) => {
@@ -2689,7 +2693,12 @@ export class ChatServiceImpl implements ChatService {
       return 'done';
     }
     let handedOff = false;
-    if (chat.currentExecutionState === 'unknown') {
+    if (
+      chat.currentExecutionState === 'unknown' &&
+      !this.#startupTailAllowance.has(executionId)
+    ) {
+      // An exact confirmed-stop tail keeps its existing recovery eligibility
+      // across a transient read; ordinary unknown/pinned turns stay bounded.
       this.#store.markRecoveryAttempted(inputId, true);
     }
     let startupUnknown = false;
@@ -2796,6 +2805,7 @@ export class ChatServiceImpl implements ChatService {
         if (settled.status === 'stale') return 'stale';
         this.#startupUnknown.delete(executionId);
         this.#startupTailAllowance.delete(executionId);
+        this.#startupStopFailureReported.delete(executionId);
         await this.#appendRecord(chat.chatId, 'input.finished', {
           inputId,
           state: snapshot.state,
@@ -2844,6 +2854,7 @@ export class ChatServiceImpl implements ChatService {
         if (startupSnapshot !== undefined) {
           this.#startupUnknown.add(executionId);
           this.#startupTailAllowance.delete(executionId);
+          this.#startupStopFailureReported.delete(executionId);
         }
         await this.#appendRecord(chat.chatId, 'queue.paused', {
           reasonCode: snapshot.reasonCode ?? 'execution_unknown'
@@ -2900,14 +2911,20 @@ export class ChatServiceImpl implements ChatService {
       }
       this.#startupUnknown.add(executionId);
       this.#startupTailAllowance.delete(executionId);
+      this.#startupStopFailureReported.delete(executionId);
       this.#store.markRecoveryAttempted(inputId, true);
     }
     this.#store.setInputStatus(chat.chatId, inputId, 'unknown', reasonCode);
     this.#store.setQueuePaused(chat.chatId, true);
-    await this.#appendRecord(chat.chatId, 'runtime.unknown', {
-      executionId,
-      reasonCode
-    });
+    const stopTailFailure =
+      !startup && this.#startupTailAllowance.has(executionId);
+    if (!stopTailFailure || !this.#startupStopFailureReported.has(executionId)) {
+      await this.#appendRecord(chat.chatId, 'runtime.unknown', {
+        executionId,
+        reasonCode
+      });
+      if (stopTailFailure) this.#startupStopFailureReported.add(executionId);
+    }
     return 'done';
   }
 
