@@ -834,8 +834,7 @@ export class ChatServiceImpl implements ChatService {
     if (
       chat.currentInputId !== undefined ||
       chat.currentExecutionId !== undefined ||
-      chat.currentExecutionState !== undefined ||
-      chat.stopOperationId !== undefined
+      chat.currentExecutionState !== undefined
     ) {
       refuse('chat_busy', 'The chat still has current work.', 'context_busy');
     }
@@ -893,64 +892,7 @@ export class ChatServiceImpl implements ChatService {
       );
     }
 
-    let role: Awaited<ReturnType<ChatCatalogPort['getRole']>> | undefined;
-    try {
-      role = await this.#catalog.getRole({ roleId: chat.roleId });
-      this.#assertOpen();
-    } catch (error) {
-      if (this.#closed) {
-        throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
-      }
-      if (errorReason(error, '') === 'role_not_found') {
-        refuse('role_not_found', 'The current role was not found.', 'role_not_found');
-      }
-      refuse('role_not_runnable', 'The current role could not be read.', 'role_not_runnable');
-    }
-    if (role === undefined) {
-      refuse('role_not_runnable', 'The current role could not be read.', 'role_not_runnable');
-    }
-    if (role.roleId !== chat.roleId) {
-      refuse('chat_busy', 'The current role identity changed.', 'context_evidence_stale');
-    }
-    if (role.archived) {
-      refuse('role_not_runnable', 'The current role is archived.', 'role_archived');
-    }
-    let assignment: Awaited<ReturnType<ChatCatalogPort['resolveExecution']>> | undefined;
-    try {
-      assignment = await this.#catalog.resolveExecution({
-        roleRef: { roleId: role.roleId, revision: role.revision }
-      });
-      this.#assertOpen();
-    } catch {
-      if (this.#closed) {
-        throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
-      }
-      refuse('role_not_runnable', 'The current role cannot be resolved.', 'role_not_runnable');
-    }
-    if (
-      assignment === undefined ||
-      assignment.runtimeId === undefined ||
-      runtimeInstallationMissing(assignment)
-    ) {
-      refuse(
-        'runtime_incompatible',
-        'The current role installation cannot be confirmed.',
-        'runtime_incompatible'
-      );
-    }
-    if (assignment.runtimeId !== expectedRef.runtimeId) {
-      refuse(
-        'runtime_incompatible',
-        'The current role uses another Runtime installation.',
-        'runtime_incompatible'
-      );
-    }
-    if (assignment.role.roleId !== chat.roleId) {
-      refuse('chat_busy', 'The current role identity changed.', 'context_evidence_stale');
-    }
-    if (!assignment.runnable || assignment.settings.model === undefined) {
-      refuse('role_not_runnable', 'The current role is not runnable.', 'role_not_runnable');
-    }
+    await this.#resolveContextRestartAssignment(chat.roleId, expectedRef.runtimeId);
 
     let unavailable: import('@workbench/runtime').ExecutionStartReceipt;
     try {
@@ -995,6 +937,10 @@ export class ChatServiceImpl implements ChatService {
         'context_evidence_stale'
       );
     }
+    // Catalog is outside the Chat transaction. Re-confirm the current role's
+    // installation after the Runtime read; this is the last async boundary
+    // before the atomic commit.
+    await this.#resolveContextRestartAssignment(chat.roleId, expectedRef.runtimeId);
 
     let outcome: import('./store.js').ContextRestartStoreResult;
     try {
@@ -1011,7 +957,7 @@ export class ChatServiceImpl implements ChatService {
         unavailableOperationId: latest.operationId,
         unavailableExecutionId: unavailable.executionId,
         roleId: chat.roleId,
-        runtimeId: assignment.runtimeId
+        runtimeId: expectedRef.runtimeId
       });
     } catch {
       if (this.#closed) {
@@ -1044,6 +990,91 @@ export class ChatServiceImpl implements ChatService {
       case 'stale':
         refuse('chat_busy', 'The context evidence changed.', outcome.reasonCode);
     }
+  }
+
+  async #resolveContextRestartAssignment(
+    roleId: string,
+    expectedRuntimeId: string
+  ): Promise<{
+    readonly role: Awaited<ReturnType<ChatCatalogPort['getRole']>>;
+    readonly assignment: Awaited<ReturnType<ChatCatalogPort['resolveExecution']>>;
+  }> {
+    let role: Awaited<ReturnType<ChatCatalogPort['getRole']>>;
+    try {
+      role = await this.#catalog.getRole({ roleId });
+      this.#assertOpen();
+    } catch (error) {
+      if (this.#closed) {
+        throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
+      }
+      if (errorReason(error, '') === 'role_not_found') {
+        throw new ChatModuleError('role_not_found', 'The current role was not found.', 'role_not_found');
+      }
+      throw new ChatModuleError(
+        'role_not_runnable',
+        'The current role could not be read.',
+        'role_not_runnable'
+      );
+    }
+    if (role.roleId !== roleId) {
+      throw new ChatModuleError(
+        'chat_busy',
+        'The current role identity changed.',
+        'context_evidence_stale'
+      );
+    }
+    if (role.archived) {
+      throw new ChatModuleError(
+        'role_not_runnable',
+        'The current role is archived.',
+        'role_archived'
+      );
+    }
+    let assignment: Awaited<ReturnType<ChatCatalogPort['resolveExecution']>>;
+    try {
+      assignment = await this.#catalog.resolveExecution({
+        roleRef: { roleId: role.roleId, revision: role.revision }
+      });
+      this.#assertOpen();
+    } catch {
+      if (this.#closed) {
+        throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
+      }
+      throw new ChatModuleError(
+        'role_not_runnable',
+        'The current role cannot be resolved.',
+        'role_not_runnable'
+      );
+    }
+    if (assignment.runtimeId === undefined || runtimeInstallationMissing(assignment)) {
+      throw new ChatModuleError(
+        'runtime_incompatible',
+        'The current role installation cannot be confirmed.',
+        'runtime_incompatible'
+      );
+    }
+    if (assignment.role.roleId !== roleId) {
+      throw new ChatModuleError(
+        'chat_busy',
+        'The current role identity changed.',
+        'context_evidence_stale'
+      );
+    }
+    if (assignment.runtimeId !== expectedRuntimeId) {
+      throw new ChatModuleError(
+        'runtime_incompatible',
+        'The current role uses another Runtime installation.',
+        'runtime_incompatible'
+      );
+    }
+    if (!assignment.runnable || assignment.settings.model === undefined) {
+      throw new ChatModuleError(
+        'role_not_runnable',
+        'The current role is not runnable.',
+        'role_not_runnable'
+      );
+    }
+    return { role, assignment };
   }
 
   async #assertImageAdmission(

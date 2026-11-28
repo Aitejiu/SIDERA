@@ -49,6 +49,7 @@ const NEW_INPUT_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3';
 const RESTART_OPERATION_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1';
 const SECOND_RESTART_OPERATION_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2';
 const STOP_OPERATION_ID = 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1';
+const STOP_SECOND_OPERATION_ID = 'cccccccc-cccc-4ccc-8ccc-ccccccccccc2';
 const APPROVAL_OPERATION_ID = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd1';
 
 let catalogRuntimeId = RUNTIME_ID;
@@ -67,6 +68,7 @@ class ScriptedGateway implements RuntimeExecutionGateway {
   readonly eventPages = new Map<string, ExecutionEventPage['events']>();
   readonly script: Array<
     | { readonly kind: 'accepted'; readonly executionId: string; readonly sessionId: string }
+    | { readonly kind: 'busy' }
     | {
         readonly kind: 'rejectedMissing';
         readonly executionId: string;
@@ -116,6 +118,16 @@ class ScriptedGateway implements RuntimeExecutionGateway {
     this.starts.push(request);
     const next = this.script.shift();
     if (next === undefined) throw new Error('unscripted Runtime start');
+    if (next.kind === 'busy') {
+      const receipt: ExecutionStartReceipt = {
+        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        operationId: request.operationId,
+        status: 'busy',
+        reasonCode: 'runtime_busy'
+      };
+      this.operationReceipts.set(request.operationId, receipt);
+      return receipt;
+    }
     if (next.kind === 'rejectedMissing') {
       const receipt: ExecutionStartReceipt = {
         contractVersion: WORKBENCH_CONTRACT_VERSION,
@@ -278,13 +290,14 @@ function temporaryDirectory(): string {
 
 async function app(
   dataDir: string,
-  gateway: ScriptedGateway
+  gateway: ScriptedGateway,
+  pollIntervalMs = 10
 ): Promise<WorkbenchApp> {
   const workbench = await createWorkbenchApp({
     dataDir,
     catalogService: fakeCatalog,
     runtimeExecutionGateway: gateway,
-    chatPollIntervalMs: 10
+    chatPollIntervalMs: pollIntervalMs
   });
   openApps.add(workbench);
   return workbench;
@@ -337,7 +350,8 @@ interface RejectedFixture {
 }
 
 async function prepareRejectedChat(
-  withApprovalHistory = false
+  withApprovalHistory = false,
+  pollIntervalMs = 10
 ): Promise<RejectedFixture> {
   const dataDir = temporaryDirectory();
   const workspace = path.join(dataDir, 'workspace');
@@ -351,7 +365,7 @@ async function prepareRejectedChat(
       reference: { runtimeId: RUNTIME_ID, sessionId: OLD_SESSION_ID }
     }
   );
-  const workbench = await app(dataDir, gateway);
+  const workbench = await app(dataDir, gateway, pollIntervalMs);
   const created = await inject(workbench, 'POST', '/api/chats', {
     roleId: ROLE_ID,
     title: 'Context restart',
@@ -871,6 +885,208 @@ describe('W13-C2 Chat explicit context restart', () => {
 
     assertNoBoundary(workbench, fixture, baselineRevision);
     expect(gateway.starts).toHaveLength(2);
+  });
+
+  it('treats a completed idle stop as historical and keeps unresolved stops blocking', async () => {
+    const fixture = await prepareRejectedChat();
+    const { workbench, gateway, chatId } = fixture;
+
+    const idleStop = await inject(workbench, 'POST', `/api/chats/${chatId}/stop`, {
+      operationId: STOP_OPERATION_ID
+    });
+    expect(idleStop.statusCode).toBe(202);
+    await waitFor(async () => {
+      const row = chatRow(workbench, chatId);
+      const control = controlRows(workbench, chatId, 'stop').find(
+        (entry) => entry.operation_id === STOP_OPERATION_ID
+      );
+      return row.stop_operation_id === null && control?.status === 'stopped'
+        ? true
+        : undefined;
+    });
+    const stoppedRevision = Number(chatRow(workbench, chatId).revision);
+    const restarted = await inject(
+      workbench,
+      'POST',
+      `/api/chats/${chatId}/context-restart`,
+      restartBody(fixture, { expectedRevision: stoppedRevision })
+    );
+    expect(restarted.statusCode).toBe(200);
+    expect(restarted.json().data.status).toBe('accepted');
+    const stopControl = controlRows(workbench, chatId, 'stop').find(
+      (entry) => entry.operation_id === STOP_OPERATION_ID
+    );
+    expect(stopControl?.status).toBe('stopped');
+    expect(JSON.parse(String(stopControl?.receipt_json))).toMatchObject({
+      operationId: STOP_OPERATION_ID,
+      status: 'stopped',
+      reasonCode: 'queue_paused'
+    });
+
+    const secondStop = await inject(workbench, 'POST', `/api/chats/${chatId}/stop`, {
+      operationId: STOP_SECOND_OPERATION_ID
+    });
+    expect(secondStop.statusCode).toBe(202);
+    await waitFor(async () => {
+      const row = chatRow(workbench, chatId);
+      const control = controlRows(workbench, chatId, 'stop').find(
+        (entry) => entry.operation_id === STOP_SECOND_OPERATION_ID
+      );
+      return row.stop_operation_id === null && control?.status === 'stopped'
+        ? true
+        : undefined;
+    });
+    const inputId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaac';
+    await inject(workbench, 'POST', `/api/chats/${chatId}/inputs`, {
+      inputId,
+      kind: 'message',
+      text: 'after an idle stop on an unbound boundary'
+    });
+    gateway.script.push({
+      kind: 'accepted',
+      executionId: NEW_EXECUTION_ID,
+      sessionId: NEW_SESSION_ID
+    });
+    const resumed = await inject(workbench, 'POST', `/api/chats/${chatId}/resume`, {});
+    expect(resumed.statusCode).toBe(200);
+    await waitFor(async () => (gateway.starts.length === 3 ? true : undefined));
+    expect(gateway.starts[2]!.input.text).toBe(
+      'after an idle stop on an unbound boundary'
+    );
+  });
+
+  it('preserves automatic busy retry but pauses when the authorized head is withdrawn', async () => {
+    const retryFixture = await prepareRejectedChat();
+    const retryBoundary = await inject(
+      retryFixture.workbench,
+      'POST',
+      `/api/chats/${retryFixture.chatId}/context-restart`,
+      restartBody(retryFixture)
+    );
+    expect(retryBoundary.statusCode).toBe(200);
+    const retryInputId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaad';
+    await inject(retryFixture.workbench, 'POST', `/api/chats/${retryFixture.chatId}/inputs`, {
+      inputId: retryInputId,
+      kind: 'message',
+      text: 'busy then same input'
+    });
+    retryFixture.gateway.script.push({ kind: 'busy' });
+    retryFixture.gateway.script.push({
+      kind: 'accepted',
+      executionId: NEW_EXECUTION_ID,
+      sessionId: NEW_SESSION_ID
+    });
+    const retryResume = await inject(
+      retryFixture.workbench,
+      'POST',
+      `/api/chats/${retryFixture.chatId}/resume`,
+      {}
+    );
+    expect(retryResume.statusCode).toBe(200);
+    await waitFor(async () => (retryFixture.gateway.starts.length === 4 ? true : undefined));
+    expect(retryFixture.gateway.starts[2]!.input.text).toBe('busy then same input');
+    expect(retryFixture.gateway.starts[3]!.input.text).toBe('busy then same input');
+    expect(retryFixture.gateway.starts[2]!.operationId).not.toBe(
+      retryFixture.gateway.starts[3]!.operationId
+    );
+    expect(retryFixture.gateway.starts[2]!.nativeSessionRef).toBeUndefined();
+    expect(retryFixture.gateway.starts[3]!.nativeSessionRef).toBeUndefined();
+
+    const withdrawFixture = await prepareRejectedChat(false, 1000);
+    const withdrawBoundary = await inject(
+      withdrawFixture.workbench,
+      'POST',
+      `/api/chats/${withdrawFixture.chatId}/context-restart`,
+      restartBody(withdrawFixture)
+    );
+    expect(withdrawBoundary.statusCode).toBe(200);
+    const authorizedInputId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaae';
+    await inject(withdrawFixture.workbench, 'POST', `/api/chats/${withdrawFixture.chatId}/inputs`, {
+      inputId: authorizedInputId,
+      kind: 'message',
+      text: 'authorized head'
+    });
+    withdrawFixture.gateway.script.push({ kind: 'busy' });
+    const withdrawResume = await inject(
+      withdrawFixture.workbench,
+      'POST',
+      `/api/chats/${withdrawFixture.chatId}/resume`,
+      {}
+    );
+    expect(withdrawResume.statusCode).toBe(200);
+    await waitFor(async () => (withdrawFixture.gateway.starts.length === 3 ? true : undefined));
+    const authorizedInput = (
+      await inject(
+        withdrawFixture.workbench,
+        'GET',
+        `/api/chats/${withdrawFixture.chatId}/inputs/${authorizedInputId}`
+      )
+    ).json().data;
+    expect(authorizedInput.status).toBe('pending');
+    const withdrawn = await inject(
+      withdrawFixture.workbench,
+      'POST',
+      `/api/chats/${withdrawFixture.chatId}/inputs/${authorizedInputId}/withdraw`,
+      { expectedRevision: authorizedInput.revision }
+    );
+    expect(withdrawn.statusCode).toBe(200);
+    expect(Number(chatRow(withdrawFixture.workbench, withdrawFixture.chatId).queue_paused)).toBe(1);
+
+    const replacementInputId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaf';
+    await inject(withdrawFixture.workbench, 'POST', `/api/chats/${withdrawFixture.chatId}/inputs`, {
+      inputId: replacementInputId,
+      kind: 'message',
+      text: 'replacement must not auto-start'
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(withdrawFixture.gateway.starts).toHaveLength(3);
+    withdrawFixture.gateway.script.push({
+      kind: 'accepted',
+      executionId: NEW_EXECUTION_ID,
+      sessionId: NEW_SESSION_ID
+    });
+    const replacementResume = await inject(
+      withdrawFixture.workbench,
+      'POST',
+      `/api/chats/${withdrawFixture.chatId}/resume`,
+      {}
+    );
+    expect(replacementResume.statusCode).toBe(200);
+    await waitFor(async () => (withdrawFixture.gateway.starts.length === 4 ? true : undefined));
+    expect(withdrawFixture.gateway.starts[3]!.input.text).toBe(
+      'replacement must not auto-start'
+    );
+    expect(withdrawFixture.gateway.starts[3]!.nativeSessionRef).toBeUndefined();
+  });
+
+  it('reconfirms Catalog after the Runtime read and before the boundary commit', async () => {
+    const fixture = await prepareRejectedChat();
+    const { workbench, gateway, chatId } = fixture;
+    gateway.holdNextGetOperation();
+    const pending = inject(
+      workbench,
+      'POST',
+      `/api/chats/${chatId}/context-restart`,
+      restartBody(fixture)
+    );
+    await waitFor(async () => (gateway.getOperationCalls.length === 1 ? true : undefined));
+    catalogRuntimeId = OTHER_RUNTIME_ID;
+    gateway.releaseNextGetOperation();
+    const response = await pending;
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error).toBe('runtime_incompatible');
+    assertNoBoundary(workbench, fixture, fixture.chatRevision);
+    expect(gateway.starts).toHaveLength(2);
+
+    catalogRuntimeId = RUNTIME_ID;
+    const retried = await inject(
+      workbench,
+      'POST',
+      `/api/chats/${chatId}/context-restart`,
+      restartBody(fixture)
+    );
+    expect(retried.statusCode).toBe(200);
+    expect(retried.json().data.status).toBe('accepted');
   });
 
   it('rejects pending work, an active stop turn and archived chats without side effects', async () => {

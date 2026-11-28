@@ -1086,6 +1086,27 @@ export class ChatStore {
           now
         );
       }
+      // Before the first post-boundary binding, the explicit resume authorized
+      // this pending head. Losing that head must not leave the queue open for a
+      // later input to auto-start. After a native binding this condition is
+      // false and ordinary withdrawal behavior is unchanged.
+      this.#db
+        .prepare(
+          `UPDATE chat_chats
+           SET queue_paused = 1, dispatch_after = NULL, revision = revision + 1, updated_at = ?
+           WHERE chat_id = ? AND queue_paused = 0 AND native_session_ref_json IS NULL
+             AND EXISTS (
+               SELECT 1 FROM chat_controls c
+               WHERE c.chat_id = chat_chats.chat_id AND c.kind = 'context_restart'
+                 AND c.status = 'accepted'
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM chat_inputs i
+               WHERE i.chat_id = chat_chats.chat_id AND i.status = 'pending'
+                 AND i.queue_order < ?
+             )`
+        )
+        .run(now, chatId, input?.queueOrder ?? -1);
       return this.getInput(inputId);
     })();
   }
@@ -1594,6 +1615,15 @@ export class ChatStore {
     return applied ? this.getInput(inputId) : undefined;
   }
 
+  #clearStopOperationIfCurrent(chatId: string, operationId: string, now: string): void {
+    this.#db
+      .prepare(
+        `UPDATE chat_chats SET stop_operation_id = NULL, updated_at = ?
+         WHERE chat_id = ? AND stop_operation_id = ?`
+      )
+      .run(now, chatId, operationId);
+  }
+
   #convergeStopForInput(
     chatId: string,
     inputId: string,
@@ -1650,6 +1680,9 @@ export class ChatStore {
            WHERE operation_id = ? AND status = 'accepted'`
         )
         .run(JSON.stringify(receipt), now, operationId);
+      if (priorityReceipt === undefined) {
+        this.#clearStopOperationIfCurrent(chatId, operationId, now);
+      }
     }
   }
 
@@ -2546,12 +2579,22 @@ export class ChatStore {
         chat.nativeSessionRef !== undefined ||
         chat.currentInputId !== undefined ||
         chat.currentExecutionId !== undefined ||
-        chat.currentExecutionState !== undefined ||
-        chat.stopOperationId !== undefined
+        chat.currentExecutionState !== undefined
       ) {
         return undefined;
       }
       if (this.latestContextRestart(chatId) === undefined) return undefined;
+      const openControl = this.#db
+        .prepare(
+          `SELECT 1 AS present FROM chat_controls
+           WHERE chat_id = ? AND (
+             (kind = 'stop' AND status IN ('accepted','unknown'))
+             OR (kind = 'approval' AND status = 'unknown')
+           )
+           LIMIT 1`
+        )
+        .get(chatId);
+      if (openControl !== undefined) return undefined;
       const now = this.#now();
       // The conditional EXISTS closes the withdrawal/insert race: only the
       // earliest pending input, and only when it is an ordinary message, can
@@ -2559,11 +2602,11 @@ export class ChatStore {
       const updated = this.#db
         .prepare(
           `UPDATE chat_chats
-           SET queue_paused = 0, revision = revision + 1, updated_at = ?
+           SET queue_paused = 0, dispatch_after = NULL, busy_attempts = 0,
+               revision = revision + 1, updated_at = ?
            WHERE chat_id = ? AND revision = ? AND status = 'active' AND queue_paused = 1
              AND native_session_ref_json IS NULL AND current_input_id IS NULL
              AND current_execution_id IS NULL AND current_execution_state IS NULL
-             AND stop_operation_id IS NULL
              AND EXISTS (
                SELECT 1 FROM chat_controls c
                WHERE c.chat_id = ? AND c.kind = 'context_restart' AND c.status = 'accepted'
@@ -2720,8 +2763,7 @@ export class ChatStore {
       if (
         chat.currentInputId !== undefined ||
         chat.currentExecutionId !== undefined ||
-        chat.currentExecutionState !== undefined ||
-        chat.stopOperationId !== undefined
+        chat.currentExecutionState !== undefined
       ) {
         return { status: 'busy', reasonCode: 'context_busy' };
       }
@@ -2805,20 +2847,6 @@ export class ChatStore {
           input.roleId
         );
       if (updated.changes !== 1) {
-        const raced = this.getControl(input.operationId);
-        if (raced !== undefined) {
-          const replay = this.#inspectContextRestart(raced, {
-            operationId: input.operationId,
-            chatId: input.chatId,
-            requestHash: input.requestHash,
-            revision: input.expectedRevision + 1,
-            expectedNativeSessionRef: input.expectedNativeSessionRef,
-            expectedDirectory: input.expectedDirectory,
-            unavailableInputId: input.unavailableInputId,
-            runtimeId: input.runtimeId
-          });
-          return replay.status === 'conflict' ? { status: 'conflict' } : replay;
-        }
         const current = this.getChat(input.chatId);
         if (current === undefined) return { status: 'missing' };
         if (current.status !== 'active') return { status: 'archived' };
@@ -3439,20 +3467,32 @@ export class ChatStore {
     status: string,
     receipt?: Readonly<Record<string, unknown>>
   ): void {
-    const existing = this.getControl(operationId)?.receiptJson;
-    const merged =
-      receipt === undefined ? undefined : this.#mergeStopReceipt(receipt, existing);
-    this.#db
-      .prepare(
-        `UPDATE chat_controls SET status = ?, receipt_json = ?, updated_at = ?
-         WHERE operation_id = ? AND status NOT IN ('stopped','failed')`
-      )
-      .run(
-        status,
-        merged === undefined ? null : JSON.stringify(merged),
-        this.#now(),
-        operationId
-      );
+    this.#db.transaction(() => {
+      const now = this.#now();
+      const existing = this.getControl(operationId);
+      const merged =
+        receipt === undefined ? undefined : this.#mergeStopReceipt(receipt, existing?.receiptJson);
+      this.#db
+        .prepare(
+          `UPDATE chat_controls SET status = ?, receipt_json = ?, updated_at = ?
+           WHERE operation_id = ? AND status NOT IN ('stopped','failed')`
+        )
+        .run(
+          status,
+          merged === undefined ? null : JSON.stringify(merged),
+          now,
+          operationId
+        );
+      const current = this.getControl(operationId);
+      if (
+        existing !== undefined &&
+        current !== undefined &&
+        (current.status === 'stopped' || current.status === 'failed') &&
+        parsePriorityControlReceipt(current.receiptJson) === undefined
+      ) {
+        this.#clearStopOperationIfCurrent(existing.chatId, operationId, now);
+      }
+    })();
   }
 
   updateControl(
