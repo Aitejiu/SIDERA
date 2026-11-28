@@ -1229,7 +1229,12 @@ export class SqliteCatalogService implements CatalogService {
   async resolveExecution(request: ResolveExecutionRequest): Promise<ResolvedExecutionAssignment> {
     if (!isRecord(request)) invalid('resolve request must be an object.');
     for (const key of Object.keys(request)) {
-      if (key !== 'roleRef' && key !== 'control' && key !== 'overrides') {
+      if (
+        key !== 'roleRef' &&
+        key !== 'control' &&
+        key !== 'overrides' &&
+        key !== 'requireCurrentRoleRevision'
+      ) {
         invalid(`resolve request contains unknown field '${key}'.`, { field: key });
       }
     }
@@ -1239,9 +1244,35 @@ export class SqliteCatalogService implements CatalogService {
         invalid(`'roleRef' contains unknown field '${key}'.`, { field: key });
       }
     }
+    if (
+      request.requireCurrentRoleRevision !== undefined &&
+      request.requireCurrentRoleRevision !== true
+    ) {
+      invalid("'requireCurrentRoleRevision' must be true when present.", {
+        field: 'requireCurrentRoleRevision'
+      });
+    }
     const roleId = readUuid(request.roleRef.roleId, 'roleRef.roleId');
     const revision = readPositiveInt(request.roleRef.revision, 'roleRef.revision');
-    const role = this.#store.getRole(roleId, revision);
+    const requireCurrentRoleRevision = request.requireCurrentRoleRevision === true;
+    const role = requireCurrentRoleRevision
+      ? (() => {
+          const head = this.#store.getRole(roleId);
+          if (!head) throw notFoundWithCode('role_not_found', 'Role', roleId);
+          if (head.revision !== revision) {
+            throw conflict('Role', roleId, revision, head.revision);
+          }
+          if (head.archived) {
+            throw new CatalogModuleError(
+              'role_not_found',
+              `Role '${roleId}' is archived.`,
+              'role_archived',
+              { roleId, revision }
+            );
+          }
+          return head;
+        })()
+      : this.#store.getRole(roleId, revision);
     if (!role) throw notFoundWithCode('role_not_found', 'Role', roleId);
 
     const control = request.control === undefined ? undefined : this.#readSelection(request.control, 'control');

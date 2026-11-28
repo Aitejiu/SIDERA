@@ -27,7 +27,7 @@ Use `[]` to clear a resource or credential-reference list. Runtime configuration
 
 ## Resolving one execution
 
-`resolveExecution({ roleRef, control?, overrides? })` resolves settings without reading a secret or invoking a model. The precedence is explicit control, chat model/thinking overrides, saved role, runtime configuration, then explicitly recorded native defaults.
+`resolveExecution({ roleRef, control?, overrides?, requireCurrentRoleRevision? })` resolves settings without reading a secret or invoking a model. The precedence is explicit control, chat model/thinking overrides, saved role, runtime configuration, then explicitly recorded native defaults. By default it resolves the requested historical revision even if the role head has moved or is archived. `requireCurrentRoleRevision: true` is the opt-in current-head admission check: the requested revision must still equal the current head, an archived current role is rejected as `role_archived`, a changed revision is `revision_conflict`, and the effective settings/installation/runnable/missing are read from that same current-head resolve. The field is internal caller opt-in; other resolve callers keep the historical pinned behavior.
 
 The result includes `role`, optional `runtimeConfig`, opaque configuration `scopeId`, `settings`, `configHash`, `fieldSources`, `runnable`, and `missing`. The `role` field is a revision reference, not a second editable role record. `scopeId` is a configuration boundary, not a chat or project directory.
 

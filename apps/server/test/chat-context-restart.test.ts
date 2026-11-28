@@ -61,6 +61,7 @@ let catalogResolveCalls = 0;
 let catalogInFinalHelper = false;
 let catalogHoldFinalHelperResolve = false;
 let catalogFinalHelperResolveHeld = false;
+let catalogFinalHelperResolveCount = 0;
 let catalogResolveGate: Promise<void> | undefined;
 let releaseCatalogResolveGate: (() => void) | undefined;
 let catalogResolveEntered: (() => void) | undefined;
@@ -70,6 +71,7 @@ function holdCatalogFinalHelperResolve(): void {
   catalogInFinalHelper = false;
   catalogHoldFinalHelperResolve = true;
   catalogFinalHelperResolveHeld = false;
+  catalogFinalHelperResolveCount = 0;
   catalogResolveGate = new Promise<void>((resolve) => {
     releaseCatalogResolveGate = resolve;
   });
@@ -210,6 +212,7 @@ class ScriptedGateway implements RuntimeExecutionGateway {
   async getOperation(operationId: Uuid): Promise<ExecutionStartReceipt> {
     this.getOperationCalls.push(operationId);
     catalogInFinalHelper = true;
+    catalogFinalHelperResolveCount = 0;
     if (this.throwGetOperation !== undefined) throw this.throwGetOperation;
     if (this.getOperationGate !== undefined) await this.getOperationGate;
     return (
@@ -321,23 +324,57 @@ const fakeCatalog = {
       revision: catalogRevision
     };
   },
-  async resolveExecution(request: { roleRef: { roleId: string; revision: number } }) {
-    const runtimeId = catalogRuntimeMissing ? undefined : catalogRuntimeId;
-    const missing = catalogMissing();
-    const runnable = missing.length === 0;
+  async resolveExecution(request: {
+    roleRef: { roleId: string; revision: number };
+    requireCurrentRoleRevision?: true;
+  }) {
+    const historicalRuntimeId = catalogRuntimeMissing ? undefined : catalogRuntimeId;
+    const historicalMissing = catalogMissing();
     catalogResolveCalls += 1;
-    if (
-      catalogHoldFinalHelperResolve &&
-      catalogInFinalHelper &&
-      !catalogFinalHelperResolveHeld
-    ) {
-      catalogFinalHelperResolveHeld = true;
-      catalogResolveEntered?.();
-      await catalogResolveGate;
+    if (catalogInFinalHelper) {
+      catalogFinalHelperResolveCount += 1;
+      if (
+        catalogHoldFinalHelperResolve &&
+        catalogFinalHelperResolveCount === 2 &&
+        !catalogFinalHelperResolveHeld
+      ) {
+        catalogFinalHelperResolveHeld = true;
+        catalogResolveEntered?.();
+        await catalogResolveGate;
+      }
+    }
+    if (request.requireCurrentRoleRevision === true) {
+      if (catalogRevision !== request.roleRef.revision) {
+        throw Object.assign(new Error('role revision changed'), {
+          reasonCode: 'revision_conflict'
+        });
+      }
+      if (catalogArchived) {
+        throw Object.assign(new Error('role archived'), { reasonCode: 'role_archived' });
+      }
+      const currentRuntimeId = catalogRuntimeMissing ? undefined : catalogRuntimeId;
+      const currentMissing = catalogMissing();
+      return {
+        role: { roleId: request.roleRef.roleId, revision: request.roleRef.revision },
+        ...(currentRuntimeId === undefined ? {} : { runtimeId: currentRuntimeId }),
+        scopeId: SCOPE_ID,
+        settings: {
+          roleRevision: request.roleRef.revision,
+          scopeId: SCOPE_ID,
+          model: MODEL,
+          instructions: ['do the work'],
+          skills: [],
+          mcp: []
+        },
+        configHash: 'fake-config',
+        fieldSources: {},
+        runnable: currentMissing.length === 0,
+        missing: currentMissing
+      };
     }
     return {
       role: request.roleRef,
-      ...(runtimeId === undefined ? {} : { runtimeId }),
+      ...(historicalRuntimeId === undefined ? {} : { runtimeId: historicalRuntimeId }),
       scopeId: SCOPE_ID,
       settings: {
         roleRevision: request.roleRef.revision,
@@ -349,8 +386,8 @@ const fakeCatalog = {
       },
       configHash: 'fake-config',
       fieldSources: {},
-      runnable,
-      missing
+      runnable: historicalMissing.length === 0,
+      missing: historicalMissing
     };
   }
 } as unknown as CatalogService;
@@ -603,6 +640,7 @@ afterEach(async () => {
   catalogInFinalHelper = false;
   catalogHoldFinalHelperResolve = false;
   catalogFinalHelperResolveHeld = false;
+  catalogFinalHelperResolveCount = 0;
   catalogResolveGate = undefined;
   releaseCatalogResolveGate = undefined;
   catalogResolveEntered = undefined;
@@ -1289,6 +1327,47 @@ describe('W13-C2 Chat explicit context restart', () => {
     );
     expect(retried.statusCode).toBe(200);
     expect(retried.json().data.status).toBe('accepted');
+  });
+
+  it('rejects a same-revision role archive during the final Catalog resolve', async () => {
+    const fixture = await prepareRejectedChat();
+    holdCatalogFinalHelperResolve();
+    const entered = waitForCatalogResolveEntered();
+    const pending = inject(
+      fixture.workbench,
+      'POST',
+      `/api/chats/${fixture.chatId}/context-restart`,
+      restartBody(fixture)
+    );
+    await entered;
+    catalogArchived = true;
+    releaseCatalogResolve();
+    const response = await pending;
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error).toBe('role_archived');
+    assertNoBoundary(fixture.workbench, fixture, fixture.chatRevision);
+
+    catalogArchived = false;
+    const retried = await inject(
+      fixture.workbench,
+      'POST',
+      `/api/chats/${fixture.chatId}/context-restart`,
+      restartBody(fixture)
+    );
+    expect(retried.statusCode).toBe(200);
+    expect(retried.json().data.status).toBe('accepted');
+    const resolveCalls = catalogResolveCalls;
+    const runtimeReads = fixture.gateway.getOperationCalls.length;
+    const replay = await inject(
+      fixture.workbench,
+      'POST',
+      `/api/chats/${fixture.chatId}/context-restart`,
+      restartBody(fixture)
+    );
+    expect(replay.statusCode).toBe(200);
+    expect(replay.json().data.status).toBe('duplicate');
+    expect(catalogResolveCalls).toBe(resolveCalls);
+    expect(fixture.gateway.getOperationCalls).toHaveLength(runtimeReads);
   });
 
   it('rejects a runtime-config loss during the final Catalog resolve', async () => {

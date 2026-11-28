@@ -274,6 +274,13 @@ export interface ResolveExecutionRequest {
     readonly model?: ModelSelection;
     readonly thinking?: ThinkingSelection;
   };
+  /**
+   * Opt-in admission check for a caller that must use the current role head.
+   * When true, the requested revision must still be the current head and the
+   * role must not be archived; the assignment is resolved from that same
+   * synchronous read. Historical pinned resolution remains the default.
+   */
+  readonly requireCurrentRoleRevision?: true;
 }
 
 /**

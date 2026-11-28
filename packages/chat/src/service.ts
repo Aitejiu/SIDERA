@@ -1078,71 +1078,41 @@ export class ChatServiceImpl implements ChatService {
         'role_not_runnable'
       );
     }
-    // resolveExecution resolves the exact role revision captured above. A
-    // concurrent role revision change after that read must not be mistaken for
-    // current evidence; re-read the role and require the same revision.
-    let currentRole: Awaited<ReturnType<ChatCatalogPort['getRole']>>;
+    // The earlier assignment is a historical pinned read. The final admission
+    // uses Catalog's current-head opt-in so a role revision/archive or Runtime
+    // config change before this read cannot be mistaken for current evidence.
+    let currentAssignment: Awaited<ReturnType<ChatCatalogPort['resolveExecution']>>;
     try {
-      currentRole = await this.#catalog.getRole({ roleId });
+      currentAssignment = await this.#catalog.resolveExecution({
+        roleRef: { roleId, revision: role.revision },
+        requireCurrentRoleRevision: true
+      });
       this.#assertOpen();
     } catch (error) {
       if (this.#closed) {
         throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
       }
-      if (errorReason(error, '') === 'role_not_found') {
-        throw new ChatModuleError('role_not_found', 'The current role was not found.', 'role_not_found');
+      const reason = errorReason(error, 'role_not_runnable');
+      if (reason === 'revision_conflict') {
+        throw new ChatModuleError(
+          'chat_busy',
+          'The current role revision changed during validation.',
+          'context_evidence_stale'
+        );
       }
-      throw new ChatModuleError(
-        'role_not_runnable',
-        'The current role could not be read.',
-        'role_not_runnable'
-      );
-    }
-    if (currentRole.roleId !== roleId) {
-      throw new ChatModuleError(
-        'chat_busy',
-        'The current role identity changed.',
-        'context_evidence_stale'
-      );
-    }
-    if (currentRole.archived) {
-      throw new ChatModuleError(
-        'role_not_runnable',
-        'The current role is archived.',
-        'role_archived'
-      );
-    }
-    if (currentRole.revision !== role.revision) {
-      throw new ChatModuleError(
-        'chat_busy',
-        'The current role revision changed during validation.',
-        'context_evidence_stale'
-      );
-    }
-    if (!currentRole.runnable) {
-      const runtimeMissing = currentRole.missing.some(
-        (entry) => entry === 'runtime' || entry.startsWith('runtime-')
-      );
-      throw new ChatModuleError(
-        runtimeMissing ? 'runtime_incompatible' : 'role_not_runnable',
-        runtimeMissing
-          ? 'The current role installation is no longer confirmed.'
-          : 'The current role is no longer runnable.',
-        runtimeMissing ? 'runtime_incompatible' : 'role_not_runnable'
-      );
-    }
-    // The first resolve snapshot may predate a Runtime-config change at the
-    // same role revision. Resolve the current revision once more and require
-    // the installation to remain the exact G1/old-binding runtime.
-    let currentAssignment: Awaited<ReturnType<ChatCatalogPort['resolveExecution']>>;
-    try {
-      currentAssignment = await this.#catalog.resolveExecution({
-        roleRef: { roleId: currentRole.roleId, revision: currentRole.revision }
-      });
-      this.#assertOpen();
-    } catch {
-      if (this.#closed) {
-        throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
+      if (reason === 'role_archived') {
+        throw new ChatModuleError(
+          'role_not_runnable',
+          'The current role is archived.',
+          'role_archived'
+        );
+      }
+      if (reason === 'not_found' || reason === 'role_not_found') {
+        throw new ChatModuleError(
+          'role_not_found',
+          'The current role was not found.',
+          'role_not_found'
+        );
       }
       throw new ChatModuleError(
         'role_not_runnable',
@@ -1152,7 +1122,7 @@ export class ChatServiceImpl implements ChatService {
     }
     if (
       currentAssignment.role.roleId !== roleId ||
-      currentAssignment.role.revision !== currentRole.revision
+      currentAssignment.role.revision !== role.revision
     ) {
       throw new ChatModuleError(
         'chat_busy',
@@ -1178,7 +1148,7 @@ export class ChatServiceImpl implements ChatService {
         'role_not_runnable'
       );
     }
-    return { role: currentRole, assignment: currentAssignment };
+    return { role, assignment: currentAssignment };
   }
 
   async #assertImageAdmission(

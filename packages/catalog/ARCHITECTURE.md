@@ -15,7 +15,7 @@
   - 角色：`listRoles`、`getRole`（当前/指定 revision）、`createRole`、`updateRole`（`expectedRevision`）、`archiveRole`。
   - 运行配置：`listRuntimeConfigs`、`getRuntimeConfig`、`createRuntimeConfig`、`updateRuntimeConfig`、`archiveRuntimeConfig`。
   - 资源：`listResources`、`getResource`、`createResource`、`updateResource`、`archiveResource`；`saveResourcePackage` 追加完整 Skill 包或严格 MCP 定义，`readResourcePackage` 读取精确修订的授权正文。普通摘要只带 ownership、manifest 或 MCP transport/enabled/digest 摘要。
-  - 解析：`resolveExecution` 输出 `roleRef`、`runtimeConfig` 修订、解析快照的 `runtimeId`、`scopeId`（v1 为 roleId）、可序列化 settings、`configHash`、`fieldSources`、`runnable`、`missing`。
+  - 解析：`resolveExecution` 输出 `roleRef`、`runtimeConfig` 修订、解析快照的 `runtimeId`、`scopeId`（v1 为 roleId）、可序列化 settings、`configHash`、`fieldSources`、`runnable`、`missing`。默认按请求的历史 revision 解析；仅 `requireCurrentRoleRevision: true` opt-in 时，从当前 head 读取并要求 revision 仍在 head、未归档，再用同一次同步读取解析当前有效配置/安装；revision 已换为 `revision_conflict`，归档为 `role_archived`，未找到仍为 `role_not_found`。
   - 凭据元数据：`listCredentials`、`getCredential`、`createCredential`、`setCredentialSecret`、`revokeCredential`；`usage` 固定为 `model-provider` 或 `mcp`，轮换/撤销不改变用途。
 - `CatalogModule.secrets: SecretReader`：先授权、再读元数据与 Keychain；`read` 返回字符串，`readWithVersion` 返回受控内部 `{credentialId, version, value}`，不开放 HTTP。未显式注入 authorizer 时默认 `DenyAll`；只有产品 composition 显式注入 `LocalOwnerSecretAuthorizer`。MCP purpose 还会核对捕获 roleRevision、精确 resourceRef、启用状态和定义中的 credentialId，拒绝先于 vault。
 - `catalogMigrations`：catalog 自有表的迁移语句；SQL 只在 catalog 内。

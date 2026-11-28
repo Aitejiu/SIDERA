@@ -321,6 +321,70 @@ describe('catalog persistence and revisions', () => {
     db.close();
   });
 
+  it('requires the current role head only for opt-in resolution', async () => {
+    const db = createDatabase();
+    const service = makeService(db);
+    const config = await service.createRuntimeConfig({
+      name: 'Current config',
+      runtimeId: RUNTIME_ID,
+      model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash', variant: 'max' }
+    });
+    const role = await service.createRole({
+      name: 'Current role',
+      instructions: 'current',
+      runtimeConfigId: config.runtimeConfigId
+    });
+
+    const current = await service.resolveExecution({
+      roleRef: { roleId: role.roleId, revision: role.revision },
+      requireCurrentRoleRevision: true
+    });
+    expect(current.role).toEqual({ roleId: role.roleId, revision: 1 });
+    expect(current.runtimeId).toBe(RUNTIME_ID);
+    expect(current.runnable).toBe(true);
+
+    const updated = await service.updateRole(role.roleId, 1, { description: 'revision 2' });
+    const historical = await service.resolveExecution({
+      roleRef: { roleId: role.roleId, revision: 1 }
+    });
+    expect(historical.role.revision).toBe(1);
+    expect(historical.runtimeId).toBe(RUNTIME_ID);
+    await expect(
+      service.resolveExecution({
+        roleRef: { roleId: role.roleId, revision: 1 },
+        requireCurrentRoleRevision: true
+      })
+    ).rejects.toMatchObject({ code: 'revision_conflict', reasonCode: 'revision_conflict' });
+
+    const archived = await service.archiveRole(role.roleId, updated.revision);
+    expect(archived.archived).toBe(true);
+    const historicalArchived = await service.resolveExecution({
+      roleRef: { roleId: role.roleId, revision: updated.revision }
+    });
+    expect(historicalArchived.role.revision).toBe(updated.revision);
+    await expect(
+      service.resolveExecution({
+        roleRef: { roleId: role.roleId, revision: updated.revision },
+        requireCurrentRoleRevision: true
+      })
+    ).rejects.toMatchObject({ code: 'role_not_found', reasonCode: 'role_archived' });
+
+    await expect(
+      service.resolveExecution({
+        roleRef: { roleId: '00000000-0000-4000-8000-0000000000ff', revision: 1 },
+        requireCurrentRoleRevision: true
+      })
+    ).rejects.toMatchObject({ code: 'role_not_found', reasonCode: 'not_found' });
+    await expect(
+      service.resolveExecution({
+        roleRef: { roleId: role.roleId, revision: updated.revision },
+        requireCurrentRoleRevision: false as never
+      })
+    ).rejects.toMatchObject({ code: 'invalid_request' });
+
+    db.close();
+  });
+
   it('archives without deleting history and keeps records across a file reopen', async () => {
     const directory = temporaryDirectory();
     const file = path.join(directory, 'catalog.sqlite3');
