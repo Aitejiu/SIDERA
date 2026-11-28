@@ -2182,6 +2182,68 @@ describe('W04B persistent execution gateway', () => {
     }
   });
 
+  it('settles exact missing after a busy retry of the same operation', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    let targetSessionId = '';
+    let missing = false;
+    const run = harness(root, {
+      hooks: {
+        beforeSessionGet(session) {
+          if (missing && session?.id === targetSessionId) {
+            return exactSessionNotFound(targetSessionId);
+          }
+          return undefined;
+        }
+      }
+    });
+    try {
+      const runtimeId = await registered(run);
+      const first = await start(run, runtimeId, { text: 'create busy retry session' });
+      await waitFor(async () => {
+        const value = await run.runtime.executions.observe(first.executionId!);
+        return value.state === 'succeeded' ? value : undefined;
+      });
+      targetSessionId = first.nativeSessionRef!.sessionId;
+      const session = run.server.sessions.get(targetSessionId)!;
+      session.time = { created: 1, updated: 2, busy: 100, idle: 50 };
+      const operation = operationId();
+      const request = {
+        operationId: operation,
+        runtimeId,
+        workspaceDirectory: root,
+        input: { text: 'retry after busy' },
+        settings: settings(),
+        nativeSessionRef: first.nativeSessionRef!
+      };
+      const busy = await run.runtime.executions.start(request);
+      expect(busy.status).toBe('busy');
+      expect(busy.reasonCode).toBe('session_busy');
+      expect(run.server.prompts).toHaveLength(1);
+
+      session.time = { created: 1, updated: 3 };
+      missing = true;
+      const failed = await run.runtime.executions.start(request);
+      expect(failed.status).toBe('rejected');
+      expect(failed.reasonCode).toBe('session_resume_not_found');
+      expect(failed.executionId).toBe(busy.executionId);
+      expect(run.server.prompts).toHaveLength(1);
+      expect(await run.runtime.executions.getOperation(operation)).toEqual(failed);
+      expect(
+        run.db
+          .prepare('SELECT state, reason_code, claim_active FROM runtime_executions WHERE execution_id = ?')
+          .get(failed.executionId!)
+      ).toMatchObject({
+        state: 'failed',
+        reason_code: 'session_resume_not_found',
+        claim_active: 0
+      });
+      expect(await run.runtime.executions.start(request)).toEqual(failed);
+    } finally {
+      await run.runtime.close();
+    }
+  });
+
   it('retries a busy owned Session after it becomes idle under the same operation', async () => {
     const root = temporaryDirectory();
     temporaryDirectories.push(root);

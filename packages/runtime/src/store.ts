@@ -979,6 +979,24 @@ export class RuntimeStore {
       const execution = this.getExecution(input.executionId);
       const session = this.getSession(input.nativeSessionId);
       const operation = this.getOperation(input.operationId);
+      let provisionalReceipt: string | null = null;
+      if (operation?.receiptJson !== undefined) {
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(operation.receiptJson) as Record<string, unknown>;
+        } catch {
+          return false;
+        }
+        if (
+          parsed.status !== 'unknown' ||
+          parsed.reasonCode !== 'operation_retry_pending' ||
+          parsed.operationId !== input.operationId ||
+          parsed.executionId !== input.executionId
+        ) {
+          return false;
+        }
+        provisionalReceipt = operation.receiptJson;
+      }
       if (
         execution === undefined ||
         execution.operationId !== input.operationId ||
@@ -999,8 +1017,7 @@ export class RuntimeStore {
         session.snapshotHash !== input.expectedSessionSnapshotHash ||
         session.authSource !== input.expectedSessionAuthSource ||
         operation === undefined ||
-        operation.status !== 'preparing' ||
-        operation.receiptJson !== undefined
+        operation.status !== 'preparing'
       ) {
         return false;
       }
@@ -1044,11 +1061,125 @@ export class RuntimeStore {
         .prepare(
           `UPDATE runtime_operations
            SET status = 'failed', receipt_json = ?, updated_at = ?
-           WHERE operation_id = ? AND status = 'preparing' AND receipt_json IS NULL`
+           WHERE operation_id = ? AND status = 'preparing' AND receipt_json IS ?`
         )
-        .run(JSON.stringify(input.receipt), input.now, input.operationId);
+        .run(JSON.stringify(input.receipt), input.now, input.operationId, provisionalReceipt);
       if (recorded.changes !== 1) throw new Error('session missing receipt settlement lost ownership');
       return true;
+    })();
+  }
+
+  /**
+   * Commit one dispatch failure and its operation receipt together. A
+   * committed receipt always wins; only this retry's provisional receipt may
+   * be replaced. Execution ownership is checked before any state/claim write,
+   * so a late local failure cannot overwrite another connection's winner.
+   */
+  commitDispatchFailure(input: {
+    readonly executionId: string;
+    readonly operationId: string;
+    readonly operationStatus: 'busy' | 'failed' | 'unknown';
+    readonly executionState: 'failed' | 'unknown';
+    readonly reasonCode: string;
+    readonly releaseClaim: boolean;
+    readonly receipt: Readonly<Record<string, unknown>>;
+    readonly now: string;
+  }): { readonly status: 'written' } | { readonly status: 'winner'; readonly operation: RuntimeOperationRow } | { readonly status: 'stale' } {
+    return this.#db.transaction((): { readonly status: 'written' } | { readonly status: 'winner'; readonly operation: RuntimeOperationRow } | { readonly status: 'stale' } => {
+      const operation = this.getOperation(input.operationId);
+      if (operation === undefined) return { status: 'stale' };
+      let provisionalReceipt: string | null = null;
+      if (operation.receiptJson !== undefined) {
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(operation.receiptJson) as Record<string, unknown>;
+        } catch {
+          return { status: 'winner', operation };
+        }
+        if (
+          parsed.status !== 'unknown' ||
+          parsed.reasonCode !== 'operation_retry_pending' ||
+          parsed.operationId !== input.operationId ||
+          parsed.executionId !== input.executionId
+        ) {
+          return { status: 'winner', operation };
+        }
+        provisionalReceipt = operation.receiptJson;
+      }
+
+      // Check current execution ownership before changing any row. If another
+      // connection has moved it, keep its state; still record this operation's
+      // failure only if no committed receipt exists.
+      const execution = this.getExecution(input.executionId);
+      let executionOwned = false;
+      if (
+        execution !== undefined &&
+        execution.operationId === input.operationId &&
+        execution.state !== 'succeeded' &&
+        execution.state !== 'failed' &&
+        execution.state !== 'interrupted' &&
+        execution.claimActive === true
+      ) {
+        if (execution.nativeSessionId === undefined) {
+          executionOwned = true;
+        } else {
+          const claim = this.#db
+            .prepare('SELECT claim_id, kind FROM runtime_session_claims WHERE native_session_id = ?')
+            .get(execution.nativeSessionId);
+          executionOwned =
+            claim !== undefined &&
+            string(record(claim).claim_id) === input.executionId &&
+            string(record(claim).kind) === 'execution';
+        }
+      }
+
+      // The operation receipt condition is the final read/write fence. A
+      // winner committed at any earlier point makes this a read-only result.
+      const recorded = this.#db
+        .prepare(
+          `UPDATE runtime_operations
+           SET status = ?, receipt_json = ?, updated_at = ?
+           WHERE operation_id = ? AND receipt_json IS ?`
+        )
+        .run(
+          input.operationStatus,
+          JSON.stringify(input.receipt),
+          input.now,
+          input.operationId,
+          provisionalReceipt
+        );
+      if (recorded.changes !== 1) {
+        const winner = this.getOperation(input.operationId);
+        return winner === undefined ? { status: 'stale' } : { status: 'winner', operation: winner };
+      }
+
+      if (executionOwned) {
+        const updated = this.#db
+          .prepare(
+            `UPDATE runtime_executions
+             SET state = ?, reason_code = ?, claim_active = ?, updated_at = ?
+             WHERE execution_id = ? AND operation_id = ?
+               AND state NOT IN ('succeeded','failed','interrupted')`
+          )
+          .run(
+            input.executionState,
+            input.reasonCode,
+            input.releaseClaim ? 0 : 1,
+            input.now,
+            input.executionId,
+            input.operationId
+          );
+        if (updated.changes !== 1) throw new Error('dispatch failure settlement lost ownership');
+        if (input.releaseClaim && execution?.nativeSessionId !== undefined) {
+          this.#db
+            .prepare(
+              `DELETE FROM runtime_session_claims
+               WHERE native_session_id = ? AND claim_id = ? AND kind = 'execution'`
+            )
+            .run(execution.nativeSessionId, input.executionId);
+        }
+      }
+      return { status: 'written' };
     })();
   }
 

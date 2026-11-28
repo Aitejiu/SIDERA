@@ -582,26 +582,17 @@ export class RuntimeExecutionService {
     try {
       await this.#dispatch(executionId, request, text);
     } catch (error) {
-      // A concurrent facade may already have committed the operation. Never
-      // replace that receipt with a late local error. A provisional retry
-      // receipt is the one local value this attempt may still finalize.
-      const committed = this.#store.getOperation(request.operationId);
-      if (committed?.receiptJson !== undefined) {
-        const receipt = this.#storedReceipt(committed);
-        if (
-          receipt.status !== 'unknown' ||
-          receipt.reasonCode !== 'operation_retry_pending'
-        ) {
-          this.#ownedExecutions.delete(executionId);
-          return receipt;
-        }
-      }
       if (error instanceof SessionResumeNotFoundSettled) {
-        throw new RuntimeModuleError(
-          'runtime_unavailable',
-          'The session-missing receipt was not persisted.',
-          'operation_receipt_missing'
-        );
+        const operation = this.#store.getOperation(request.operationId);
+        if (operation === undefined || operation.receiptJson === undefined) {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            'The session-missing receipt was not persisted.',
+            'operation_receipt_missing'
+          );
+        }
+        this.#ownedExecutions.delete(executionId);
+        return this.#storedReceipt(operation);
       }
       const rawReasonCode =
         error instanceof RuntimeModuleError
@@ -629,31 +620,33 @@ export class RuntimeExecutionService {
           : ref === undefined
             ? 'rejected'
             : 'unknown';
-      if (busy) {
-        this.#store.updateExecutionState(executionId, 'failed', reasonCode, this.#now());
-        this.#store.setOperationStatus(request.operationId, 'busy', this.#now());
-      } else if (status === 'unknown') {
-        this.#store.updateExecutionState(executionId, 'unknown', reasonCode, this.#now());
-        this.#store.setOperationStatus(request.operationId, 'unknown', this.#now());
-      } else {
-        this.#store.updateExecutionState(executionId, 'failed', reasonCode, this.#now());
-        this.#store.setOperationStatus(request.operationId, 'failed', this.#now());
-      }
-      if (status !== 'unknown') {
-        this.#store.releaseExecutionClaim(executionId, this.#now());
-        this.#ownedExecutions.delete(executionId);
-      }
       const receipt = this.#receipt(request.operationId, status, {
         reasonCode,
         ...(execution === undefined ? {} : { executionId }),
         ...(ref === undefined ? {} : { nativeSessionRef: ref })
       });
-      this.#store.setOperationReceipt(
-        request.operationId,
-        status,
-        JSON.stringify(receipt),
-        this.#now()
-      );
+      const settled = this.#store.commitDispatchFailure({
+        executionId,
+        operationId: request.operationId,
+        operationStatus: busy ? 'busy' : status === 'unknown' ? 'unknown' : 'failed',
+        executionState: status === 'unknown' ? 'unknown' : 'failed',
+        reasonCode,
+        releaseClaim: status !== 'unknown',
+        receipt: receipt as unknown as Readonly<Record<string, unknown>>,
+        now: this.#now()
+      });
+      if (settled.status === 'winner') {
+        this.#ownedExecutions.delete(executionId);
+        return this.#storedReceipt(settled.operation);
+      }
+      if (settled.status === 'stale') {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The operation changed before its failure could be recorded.',
+          'operation_state_conflict'
+        );
+      }
+      if (status !== 'unknown') this.#ownedExecutions.delete(executionId);
       return receipt;
     }
     const stored = this.#store.getOperation(request.operationId);
@@ -3242,6 +3235,14 @@ export class RuntimeExecutionService {
         } catch {
           canSettle = false;
         }
+      }
+      if (
+        canSettle &&
+        (this.#closing ||
+          this.#dispatchInterrupted(executionId) ||
+          port.originalProcessCurrent?.() !== true)
+      ) {
+        canSettle = false;
       }
       if (canSettle) {
         const receipt = this.#receipt(request.operationId, 'rejected', {
