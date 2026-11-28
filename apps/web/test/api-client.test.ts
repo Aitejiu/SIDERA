@@ -226,3 +226,97 @@ describe('central Web API query serialization', () => {
     ]);
   });
 });
+
+const restartRequest = {
+  operationId: '22222222-2222-4222-8222-222222222222',
+  expectedRevision: 7,
+  expectedNativeSessionRef: {
+    runtimeId: 'runtime-1',
+    sessionId: 'ses-old'
+  },
+  expectedDirectory: '/tmp/work',
+  unavailableInputId: '33333333-3333-4333-8333-333333333333'
+};
+
+function restartReceipt(overrides: Record<string, unknown> = {}) {
+  return {
+    operationId: restartRequest.operationId,
+    chatId: '11111111-1111-4111-8111-111111111111',
+    status: 'accepted',
+    revision: 8,
+    fromNativeSessionRef: restartRequest.expectedNativeSessionRef,
+    unavailableInputId: restartRequest.unavailableInputId,
+    unavailableExecutionId: 'exec-failed',
+    boundarySequence: 12,
+    roleId: '44444444-4444-4444-8444-444444444444',
+    runtimeId: 'runtime-1',
+    directory: '/tmp/work',
+    reasonCode: 'session_resume_not_found',
+    queuePaused: true,
+    next: 'explicit_input_and_resume',
+    ...overrides
+  };
+}
+
+function respondWith(status: number, body: unknown): void {
+  globalThis.fetch = vi.fn(async () =>
+    new Response(typeof body === 'string' ? body : JSON.stringify(body), {
+      status,
+      headers: { 'content-type': 'application/json' }
+    })
+  ) as typeof fetch;
+}
+
+describe('Chat context restart HTTP contract', () => {
+  it('POSTs the exact public request and accepts only the 200 data envelope', async () => {
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({
+        url: String(input),
+        method: init?.method ?? 'GET',
+        ...(init?.body === undefined ? {} : { body: String(init.body) })
+      });
+      return new Response(JSON.stringify({ data: restartReceipt() }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }) as typeof fetch;
+
+    const receipt = await chatApi.restartContext(
+      '11111111-1111-4111-8111-111111111111',
+      restartRequest
+    );
+    expect(receipt).toEqual(restartReceipt());
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
+      url: '/api/chats/11111111-1111-4111-8111-111111111111/context-restart',
+      method: 'POST'
+    });
+    expect(JSON.parse(calls[0]!.body!)).toEqual(restartRequest);
+  });
+
+  it.each([
+    [201, { data: restartReceipt() }],
+    [200, restartReceipt()],
+    [200, { data: restartReceipt(), extra: true }],
+    [200, { data: { ...restartReceipt(), operationId: '' } }],
+    [200, { data: { ...restartReceipt(), boundarySequence: 0 } }],
+    [200, { data: { ...restartReceipt(), queuePaused: false } }],
+    [200, 'not-json']
+  ])('treats %s %j as an unconfirmed response', async (status, body) => {
+    respondWith(status, body);
+    await expect(
+      chatApi.restartContext('11111111-1111-4111-8111-111111111111', restartRequest)
+    ).rejects.toMatchObject({ reasonCode: 'context_restart_response_invalid' });
+  });
+
+  it('keeps a definitive error reason for the caller to clear only its own intent', async () => {
+    respondWith(409, {
+      error: 'control_pending',
+      message: '仍有未完成的控制操作。'
+    });
+    await expect(
+      chatApi.restartContext('11111111-1111-4111-8111-111111111111', restartRequest)
+    ).rejects.toMatchObject({ status: 409, reasonCode: 'control_pending' });
+  });
+});

@@ -33,6 +33,33 @@ export interface ChatRoleSwitchReceipt {
   readonly revision: number;
 }
 
+export interface ChatContextRestartRequest {
+  readonly operationId: string;
+  readonly expectedRevision: number;
+  readonly expectedNativeSessionRef: NativeSessionRef;
+  readonly expectedDirectory: string;
+  readonly unavailableInputId: string;
+}
+
+export type ChatContextRestartStatus = 'accepted' | 'duplicate';
+
+export interface ChatContextRestartReceipt {
+  readonly operationId: string;
+  readonly chatId: string;
+  readonly status: ChatContextRestartStatus;
+  readonly revision: number;
+  readonly fromNativeSessionRef: NativeSessionRef;
+  readonly unavailableInputId: string;
+  readonly unavailableExecutionId: string;
+  readonly boundarySequence: number;
+  readonly roleId: string;
+  readonly runtimeId: string;
+  readonly directory: string;
+  readonly reasonCode: 'session_resume_not_found';
+  readonly queuePaused: true;
+  readonly next: 'explicit_input_and_resume';
+}
+
 export interface ChatSummary {
   readonly chatId: string;
   readonly roleId: string;

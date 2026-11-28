@@ -1,0 +1,634 @@
+// @vitest-environment jsdom
+import '@testing-library/jest-dom/vitest';
+
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { useState } from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { ApiError, chatApi } from '../src/shared/api/client.js';
+import { ChatWorkspace } from '../src/features/chat/ChatWorkspace.js';
+import { findContextRestartCandidate } from '../src/features/chat/contextRestart.js';
+import {
+  clearContextRestartIntents,
+  getContextRestartIntent,
+  type ContextRestartIntent
+} from '../src/features/chat/contextRestartIntent.js';
+import type {
+  ChatContextRestartReceipt,
+  ChatInput,
+  ChatRecord,
+  ChatSummary,
+  RoleSummary
+} from '../src/features/chat/types.js';
+
+const at = '2026-11-27T00:00:00.000Z';
+const chatId = '11111111-1111-4111-8111-111111111111';
+const roleId = '22222222-2222-4222-8222-222222222222';
+const inputId = '33333333-3333-4333-8333-333333333333';
+const operationId = '44444444-4444-4444-8444-444444444444';
+const executionId = '55555555-5555-4555-8555-555555555555';
+const storageKey = `workbench.chat-context-restart.v1:${chatId}`;
+
+const role: RoleSummary = {
+  roleId,
+  name: '恢复角色',
+  description: '',
+  instructions: '',
+  revision: 1,
+  createdAt: at,
+  updatedAt: at,
+  archived: false,
+  runtimeConfigId: undefined,
+  model: { providerId: 'provider', modelId: 'synthetic' },
+  thinking: { variant: 'max' },
+  resources: [],
+  missing: [],
+  runnable: true
+};
+
+function pausedChat(overrides: Partial<ChatSummary> = {}): ChatSummary {
+  return {
+    chatId,
+    roleId,
+    title: '上下文重开',
+    status: 'active',
+    queuePaused: true,
+    directory: '/tmp/work',
+    nativeSessionRef: { runtimeId: 'runtime-1', sessionId: 'ses-old' },
+    settings: {},
+    revision: 7,
+    createdAt: at,
+    updatedAt: at,
+    ...overrides
+  };
+}
+
+function rejectedInput(overrides: Partial<ChatInput> = {}): ChatInput {
+  return {
+    inputId,
+    chatId,
+    kind: 'message',
+    text: '原消息',
+    status: 'rejected',
+    reasonCode: 'session_resume_not_found',
+    queueOrder: 1,
+    revision: 4,
+    operationId,
+    executionId,
+    responsibleRole: { roleId, roleRevision: 1, runtimeId: 'runtime-1' },
+    createdAt: at,
+    updatedAt: at,
+    ...overrides
+  };
+}
+
+function boundaryRecord(
+  sequence: number,
+  overrides: Record<string, unknown> = {}
+): ChatRecord {
+  return {
+    chatId,
+    sequence,
+    kind: 'chat.context_boundary',
+    data: {
+      operationId,
+      unavailableInputId: inputId,
+      unavailableExecutionId: executionId,
+      roleId,
+      runtimeId: 'runtime-1',
+      directory: '/tmp/work',
+      revision: 8,
+      reasonCode: 'session_resume_not_found',
+      queuePaused: true,
+      queueResumed: false,
+      next: 'explicit_input_and_resume',
+      fromNativeSessionRef: {
+        runtimeId: 'runtime-1',
+        sessionId: 'ses-old'
+      },
+      ...overrides
+    },
+    createdAt: at
+  };
+}
+
+function receipt(overrides: Partial<ChatContextRestartReceipt> = {}): ChatContextRestartReceipt {
+  return {
+    operationId,
+    chatId,
+    status: 'accepted',
+    revision: 8,
+    fromNativeSessionRef: { runtimeId: 'runtime-1', sessionId: 'ses-old' },
+    unavailableInputId: inputId,
+    unavailableExecutionId: executionId,
+    boundarySequence: 12,
+    roleId,
+    runtimeId: 'runtime-1',
+    directory: '/tmp/work',
+    reasonCode: 'session_resume_not_found',
+    queuePaused: true,
+    next: 'explicit_input_and_resume',
+    ...overrides
+  };
+}
+
+let currentChat: ChatSummary;
+let inputs: readonly ChatInput[];
+let records: readonly ChatRecord[];
+let restartCalls: Array<{ chatId: string; request: unknown }>;
+
+function applyRestartedChat(next: Partial<ChatSummary> = {}): void {
+  currentChat = {
+    ...currentChat,
+    revision: 8,
+    nativeSessionRef: undefined,
+    currentInputId: undefined,
+    currentExecutionId: undefined,
+    currentExecutionState: undefined,
+    queuePaused: true,
+    updatedAt: '2026-11-27T00:00:01.000Z',
+    ...next
+  };
+}
+
+function seedReloadedIntent(overrides: Partial<ContextRestartIntent> = {}): ContextRestartIntent {
+  const value: ContextRestartIntent = {
+    chatId,
+    operationId,
+    expectedRevision: 7,
+    expectedNativeSessionRef: { runtimeId: 'runtime-1', sessionId: 'ses-old' },
+    expectedDirectory: '/tmp/work',
+    unavailableInputId: inputId,
+    roleId,
+    phase: 'submitting',
+    ...overrides
+  };
+  clearContextRestartIntents();
+  window.sessionStorage.setItem(storageKey, JSON.stringify(value));
+  return value;
+}
+
+beforeEach(() => {
+  window.sessionStorage.clear();
+  clearContextRestartIntents();
+  currentChat = pausedChat();
+  inputs = [rejectedInput()];
+  records = [];
+  restartCalls = [];
+  vi.spyOn(chatApi, 'getChat').mockImplementation(async () => currentChat);
+  vi.spyOn(chatApi, 'listInputs').mockImplementation(async () => inputs);
+  vi.spyOn(chatApi, 'getRecords').mockImplementation(async () => ({
+    records,
+    nextSequence: records.at(-1)?.sequence ?? 0,
+    hasMore: false
+  }));
+  vi.spyOn(chatApi, 'getProjectContext').mockResolvedValue({ authorized: false });
+  vi.spyOn(chatApi, 'restartContext').mockImplementation(async (id, request) => {
+    restartCalls.push({ chatId: id, request });
+    return receipt();
+  });
+  vi.spyOn(chatApi, 'resume').mockResolvedValue({
+    ...currentChat,
+    queuePaused: false,
+    revision: currentChat.revision + 1
+  });
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(
+      async () =>
+        new Response(new ReadableStream<Uint8Array>({ start() {} }), { status: 200 })
+    )
+  );
+});
+
+afterEach(() => {
+  cleanup();
+  window.sessionStorage.clear();
+  clearContextRestartIntents();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+function Harness() {
+  const [chat, setChat] = useState<ChatSummary>(currentChat);
+  return (
+    <ChatWorkspace
+      chat={chat}
+      role={role}
+      roles={[role]}
+      configs={[]}
+      onChatChanged={setChat}
+      onArchive={async () => undefined}
+    />
+  );
+}
+
+async function waitForAction(): Promise<HTMLButtonElement> {
+  const action = await screen.findByRole('button', { name: '重新开始上下文…' });
+  return action as HTMLButtonElement;
+}
+
+describe('context restart candidate', () => {
+  it('uses the maximum queueOrder and requires every exact public fact', () => {
+    const otherInputId = '66666666-6666-4666-8666-666666666666';
+    const candidate = (
+      chat: ChatSummary,
+      rows: readonly ChatInput[],
+      boundaryRows: readonly ChatRecord[] = [],
+      options: { loaded: boolean; readError?: boolean } = { loaded: true }
+    ) => findContextRestartCandidate(chat, rows, boundaryRows, options);
+
+    expect(candidate(pausedChat(), [rejectedInput()]).status).toBe('available');
+    expect(candidate(pausedChat(), [rejectedInput()], [], { loaded: false })).toMatchObject({
+      status: 'unavailable',
+      reason: 'loading'
+    });
+    expect(
+      candidate(pausedChat(), [rejectedInput()], [], { loaded: true, readError: true })
+    ).toMatchObject({ status: 'unavailable', reason: 'read_error' });
+    expect(candidate(pausedChat({ status: 'archived' }), [rejectedInput()])).toMatchObject({
+      status: 'unavailable',
+      reason: 'archived'
+    });
+    expect(candidate(pausedChat({ queuePaused: false }), [rejectedInput()])).toMatchObject({
+      status: 'unavailable',
+      reason: 'not_paused'
+    });
+    expect(candidate(pausedChat({ currentInputId: inputId }), [rejectedInput()])).toMatchObject({
+      status: 'unavailable',
+      reason: 'current_work'
+    });
+    expect(
+      candidate(pausedChat({ nativeSessionRef: undefined }), [rejectedInput()])
+    ).toMatchObject({ status: 'unavailable', reason: 'no_native_session' });
+    expect(candidate(pausedChat({ directory: undefined }), [rejectedInput()])).toMatchObject({
+      status: 'unavailable',
+      reason: 'missing_directory'
+    });
+    expect(
+      candidate(pausedChat(), [{ ...rejectedInput(), status: 'pending' }])
+    ).toMatchObject({ status: 'unavailable', reason: 'non_terminal_input' });
+    expect(
+      candidate(pausedChat(), [{ ...rejectedInput(), priority: true }])
+    ).toMatchObject({ status: 'unavailable', reason: 'priority_control' });
+    expect(
+      candidate(pausedChat(), [
+        { ...rejectedInput(), kind: 'directory_command', text: '/cd /tmp/work' }
+      ])
+    ).toMatchObject({ status: 'unavailable', reason: 'not_latest_message' });
+    expect(
+      candidate(pausedChat(), [
+        rejectedInput(),
+        {
+          ...rejectedInput({ inputId: otherInputId, queueOrder: 2 }),
+          status: 'succeeded',
+          reasonCode: undefined
+        }
+      ])
+    ).toMatchObject({ status: 'unavailable', reason: 'not_exact_missing' });
+    const { operationId: _operationId, ...withoutOperation } = rejectedInput();
+    expect(candidate(pausedChat(), [withoutOperation])).toMatchObject({
+      status: 'unavailable',
+      reason: 'missing_operation'
+    });
+    expect(
+      candidate(pausedChat(), [
+        {
+          ...rejectedInput(),
+          responsibleRole: undefined
+        }
+      ])
+    ).toMatchObject({ status: 'unavailable', reason: 'missing_attribution' });
+    expect(
+      candidate(pausedChat(), [rejectedInput()], [boundaryRecord(12)])
+    ).toMatchObject({ status: 'unavailable', reason: 'existing_boundary' });
+  });
+});
+
+describe('explicit context restart UI', () => {
+  it('shows one paused-area action only for the exact failure and sends nothing until confirm', async () => {
+    render(<Harness />);
+    const action = await waitForAction();
+    expect(getContextRestartIntent(chatId)).toBeNull();
+    expect(chatApi.restartContext).not.toHaveBeenCalled();
+
+    fireEvent.click(action);
+    expect(
+      await screen.findByRole('dialog', { name: '重新开始上下文？' })
+    ).toBeVisible();
+    expect(screen.getByText('/tmp/work')).toBeVisible();
+    expect(screen.queryByText('ses-old')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '重新开始上下文？' })).not.toBeInTheDocument()
+    );
+    expect(chatApi.restartContext).not.toHaveBeenCalled();
+  });
+
+  it('persists the full request before one POST and settles only after matching boundary readback', async () => {
+    const restart = vi
+      .spyOn(chatApi, 'restartContext')
+      .mockImplementation(async (id, request) => {
+        restartCalls.push({ chatId: id, request });
+        expect(getContextRestartIntent(chatId)).toMatchObject({
+          operationId: request.operationId,
+          phase: 'submitting',
+          expectedRevision: 7,
+          expectedNativeSessionRef: { runtimeId: 'runtime-1', sessionId: 'ses-old' },
+          expectedDirectory: '/tmp/work',
+          unavailableInputId: inputId
+        });
+        expect(JSON.parse(window.sessionStorage.getItem(storageKey)!)).toMatchObject({
+          operationId: request.operationId,
+          expectedRevision: 7,
+          unavailableInputId: inputId
+        });
+        applyRestartedChat();
+        records = [boundaryRecord(12, { operationId: request.operationId })];
+        return receipt({ operationId: request.operationId });
+      });
+
+    render(<Harness />);
+    const action = await waitForAction();
+    fireEvent.click(action);
+    await screen.findByRole('dialog', { name: '重新开始上下文？' });
+    fireEvent.click(screen.getByRole('button', { name: '确认重新开始' }));
+    await waitFor(() => expect(restart).toHaveBeenCalledTimes(1));
+    expect(restartCalls).toHaveLength(1);
+    expect(restartCalls[0]!.request).toMatchObject({
+      expectedRevision: 7,
+      expectedNativeSessionRef: { runtimeId: 'runtime-1', sessionId: 'ses-old' },
+      expectedDirectory: '/tmp/work',
+      unavailableInputId: inputId
+    });
+    expect((restartCalls[0]!.request as { operationId: string }).operationId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+    );
+    await waitFor(() =>
+      expect(screen.getByText(/上下文已重新开始；旧消息、附件和记录保留/)).toBeVisible()
+    );
+    expect(getContextRestartIntent(chatId)).toBeNull();
+    expect(screen.getByText('上下文已重新开始')).toBeVisible();
+    expect(screen.getAllByText(/旧消息、附件和记录保留/).length).toBeGreaterThan(0);
+    expect(document.body.textContent).not.toContain('ses-old');
+    expect(screen.queryByRole('button', { name: '重新开始上下文…' })).not.toBeInTheDocument();
+  });
+
+  it('double activation during confirmation uses one operation and one POST', async () => {
+    const restart = vi
+      .spyOn(chatApi, 'restartContext')
+      .mockImplementation(async (_id, request) => {
+        applyRestartedChat();
+        records = [boundaryRecord(12, { operationId: request.operationId })];
+        return receipt({ operationId: request.operationId });
+      });
+    render(<Harness />);
+    fireEvent.click(await waitForAction());
+    const confirm = await screen.findByRole('button', { name: '确认重新开始' });
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+    await waitFor(() => expect(restart).toHaveBeenCalledTimes(1));
+    expect(restart.mock.calls[0]![1].operationId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+    );
+  });
+
+  it('does not send when the exact failure has no explicit directory', async () => {
+    currentChat = pausedChat({ directory: undefined });
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByText(/队列已暂停/)).toBeVisible());
+    expect(screen.queryByRole('button', { name: '重新开始上下文…' })).not.toBeInTheDocument();
+    expect(chatApi.restartContext).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: '继续队列' })).toBeEnabled();
+  });
+
+  it('hides the action for incomplete attribution or current work', async () => {
+    currentChat = pausedChat({ currentInputId: inputId });
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByText(/队列已暂停/)).toBeVisible());
+    expect(screen.queryByRole('button', { name: '重新开始上下文…' })).not.toBeInTheDocument();
+    cleanup();
+
+    currentChat = pausedChat({
+      currentInputId: undefined,
+      currentExecutionId: undefined,
+      currentExecutionState: undefined
+    });
+    inputs = [
+      rejectedInput({
+        responsibleRole: { roleId: 'other-role', roleRevision: 1, runtimeId: 'runtime-1' }
+      })
+    ];
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByText(/队列已暂停/)).toBeVisible());
+    expect(screen.queryByRole('button', { name: '重新开始上下文…' })).not.toBeInTheDocument();
+    expect(chatApi.restartContext).not.toHaveBeenCalled();
+  });
+
+  it('keeps an unconfirmed receipt as unknown readback and never retries automatically', async () => {
+    vi.spyOn(chatApi, 'restartContext').mockResolvedValue(
+      receipt({ operationId: '99999999-9999-4999-8999-999999999999' })
+    );
+    render(<Harness />);
+    fireEvent.click(await waitForAction());
+    fireEvent.click(await screen.findByRole('button', { name: '确认重新开始' }));
+    await waitFor(() =>
+      expect(screen.getByText(/重开回执与本地请求不一致；结果未确认/)).toBeVisible()
+    );
+    expect(chatApi.restartContext).toHaveBeenCalledTimes(1);
+    expect(getContextRestartIntent(chatId)).toMatchObject({
+      operationId: expect.any(String),
+      phase: 'unknown'
+    });
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole('button', { name: '核对原重开' }));
+    await waitFor(() =>
+      expect(screen.getByText(/尚未找到与原操作唯一匹配的上下文分界/)).toBeVisible()
+    );
+    expect(chatApi.restartContext).toHaveBeenCalledTimes(1);
+    expect(getContextRestartIntent(chatId)?.phase).toBe('unknown');
+  });
+
+  it('reloads without a POST and replays only the persisted original request', async () => {
+    seedReloadedIntent();
+    render(<Harness />);
+    await waitFor(() =>
+      expect(screen.getByText(/重开结果未确认；原操作已保留/)).toBeVisible()
+    );
+    expect(screen.queryByRole('button', { name: '重新开始上下文…' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '继续队列' })).toBeDisabled();
+    expect(chatApi.restartContext).not.toHaveBeenCalled();
+
+    const restart = vi
+      .spyOn(chatApi, 'restartContext')
+      .mockImplementation(async (id, request) => {
+        restartCalls.push({ chatId: id, request });
+        applyRestartedChat();
+        records = [boundaryRecord(12)];
+        return receipt();
+      });
+    fireEvent.click(screen.getByRole('button', { name: '显式重放原重开' }));
+    await waitFor(() => expect(restart).toHaveBeenCalledTimes(1));
+    expect(restartCalls[0]).toEqual({
+      chatId,
+      request: {
+        operationId,
+        expectedRevision: 7,
+        expectedNativeSessionRef: { runtimeId: 'runtime-1', sessionId: 'ses-old' },
+        expectedDirectory: '/tmp/work',
+        unavailableInputId: inputId
+      }
+    });
+    await waitFor(() => expect(getContextRestartIntent(chatId)).toBeNull());
+  });
+
+  it('clears only its own intent on a definitive 409 and preserves the draft', async () => {
+    vi.spyOn(chatApi, 'restartContext').mockRejectedValue(
+      new ApiError(409, 'control_pending', '仍有未完成的控制操作。')
+    );
+    render(<Harness />);
+    const box = screen.getByRole('textbox', { name: '给 恢复角色 发消息' });
+    fireEvent.change(box, { target: { value: '保留的草稿' } });
+    fireEvent.click(await waitForAction());
+    fireEvent.click(await screen.findByRole('button', { name: '确认重新开始' }));
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent('仍有未完成的控制操作')
+    );
+    expect(getContextRestartIntent(chatId)).toBeNull();
+    expect(screen.queryByText(/重开结果未确认/)).not.toBeInTheDocument();
+    expect(box).toHaveValue('保留的草稿');
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeEnabled();
+  });
+
+  it('blocks empty resume after a proven boundary', async () => {
+    applyRestartedChat();
+    inputs = [];
+    records = [boundaryRecord(12)];
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByText(/队列已暂停/)).toBeVisible());
+    expect(screen.getByRole('button', { name: '继续队列' })).toBeDisabled();
+    expect(chatApi.resume).not.toHaveBeenCalled();
+  });
+
+  it('allows explicit resume when an ordinary pending input follows the boundary', async () => {
+    applyRestartedChat();
+    records = [boundaryRecord(12)];
+    inputs = [
+      {
+        ...rejectedInput(),
+        status: 'pending',
+        revision: 5,
+        reasonCode: undefined
+      }
+    ];
+    render(<Harness />);
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '继续队列' })).toBeEnabled()
+    );
+    fireEvent.click(screen.getByRole('button', { name: '继续队列' }));
+    await waitFor(() => expect(chatApi.resume).toHaveBeenCalledTimes(1));
+  });
+
+  it('cancels without a POST when the failure evidence changes while the dialog is open', async () => {
+    render(<Harness />);
+    fireEvent.click(await waitForAction());
+    await screen.findByRole('dialog', { name: '重新开始上下文？' });
+    currentChat = pausedChat({ revision: 8 });
+    inputs = [
+      rejectedInput({
+        inputId: '66666666-6666-4666-8666-666666666666',
+        revision: 5
+      })
+    ];
+    fireEvent.click(screen.getByRole('button', { name: '确认重新开始' }));
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        '聊天或原失败证据在确认前已变化；未发送请求。'
+      )
+    );
+    expect(chatApi.restartContext).not.toHaveBeenCalled();
+    expect(getContextRestartIntent(chatId)).toBeNull();
+  });
+
+  it('keeps an execution-identity mismatch unconfirmed instead of synthesizing success', async () => {
+    vi.spyOn(chatApi, 'restartContext').mockImplementation(async (_id, request) =>
+      receipt({
+        operationId: request.operationId,
+        unavailableExecutionId: '66666666-6666-4666-8666-666666666666'
+      })
+    );
+    render(<Harness />);
+    fireEvent.click(await waitForAction());
+    fireEvent.click(await screen.findByRole('button', { name: '确认重新开始' }));
+    await waitFor(() =>
+      expect(screen.getByText(/重开回执与本地请求不一致；结果未确认/)).toBeVisible()
+    );
+    expect(chatApi.restartContext).toHaveBeenCalledTimes(1);
+    expect(getContextRestartIntent(chatId)?.phase).toBe('unknown');
+    expect(screen.queryByText('上下文已重新开始')).not.toBeInTheDocument();
+  });
+
+  it('does not settle on a boundary with another operation or directory', async () => {
+    vi.spyOn(chatApi, 'restartContext').mockImplementation(async (_id, request) => {
+      records = [
+        boundaryRecord(12, {
+          operationId: '66666666-6666-4666-8666-666666666666',
+          directory: '/tmp/other'
+        })
+      ];
+      return receipt({ operationId: request.operationId });
+    });
+    render(<Harness />);
+    fireEvent.click(await waitForAction());
+    fireEvent.click(await screen.findByRole('button', { name: '确认重新开始' }));
+    await waitFor(() =>
+      expect(
+        screen.getByText(/尚未找到与原操作唯一匹配的上下文分界/)
+      ).toBeVisible()
+    );
+    expect(getContextRestartIntent(chatId)?.phase).toBe('awaiting_readback');
+    expect(screen.queryByText('上下文已重新开始')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '核对原重开' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '核对原重开' })).toBeEnabled());
+    expect(chatApi.restartContext).toHaveBeenCalledTimes(1);
+  });
+
+  it('settles the matching historical boundary when the Chat has already moved to a higher revision', async () => {
+    vi.spyOn(chatApi, 'restartContext').mockImplementation(async (_id, request) => {
+      applyRestartedChat({
+        revision: 9,
+        nativeSessionRef: { runtimeId: 'runtime-1', sessionId: 'ses-new' },
+        queuePaused: false
+      });
+      records = [boundaryRecord(12, { operationId: request.operationId })];
+      return receipt({ operationId: request.operationId });
+    });
+    render(<Harness />);
+    fireEvent.click(await waitForAction());
+    fireEvent.click(await screen.findByRole('button', { name: '确认重新开始' }));
+    await waitFor(() =>
+      expect(screen.getByText(/上下文已重新开始；旧消息、附件和记录保留/)).toBeVisible()
+    );
+    expect(getContextRestartIntent(chatId)).toBeNull();
+    expect(screen.getByText('上下文已重新开始')).toBeVisible();
+    expect(screen.queryByText('ses-new')).not.toBeInTheDocument();
+  });
+
+  it('returns focus to the trigger on Escape without sending', async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+    const action = await waitForAction();
+    action.focus();
+    await user.click(action);
+    expect(await screen.findByRole('dialog', { name: '重新开始上下文？' })).toBeVisible();
+    await user.keyboard('{Escape}');
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '重新开始上下文？' })).not.toBeInTheDocument()
+    );
+    await waitFor(() => expect(document.activeElement).toBe(action));
+    expect(chatApi.restartContext).not.toHaveBeenCalled();
+  });
+});

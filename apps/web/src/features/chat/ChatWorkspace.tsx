@@ -27,7 +27,8 @@ import {
   Zap
 } from 'lucide-react';
 
-import { ApiError, chatApi, listAllRecords } from '../../shared/api/client.js';
+import { ApiError, chatApi, listAllInputs, listAllRecords } from '../../shared/api/client.js';
+import { Dialog } from '../../shared/ui/Dialog.js';
 import {
   deleteAttachmentBlob,
   getAttachmentBlob,
@@ -89,8 +90,10 @@ import {
   findRoleSwitchRecord,
   localCommandEntries,
   mergeRecords,
+  placeContextBoundaries,
   placeLocalCommands,
   type ChatTurn,
+  type ContextBoundaryEntry,
   type LocalCommandEntry
 } from './chatRecords.js';
 import {
@@ -125,8 +128,27 @@ import {
   updateRoleSwitchIntent,
   type RoleSwitchIntent
 } from './roleSwitchIntent.js';
+import {
+  boundaryForIntent,
+  canSettleContextBoundary,
+  contextRestartReasonLabel,
+  contextRestartResumeBlock,
+  findContextRestartCandidate,
+  validateContextRestartReceipt,
+  type ContextRestartPlan,
+  type ContextRestartUnavailableReason
+} from './contextRestart.js';
+import {
+  clearContextRestartIntent,
+  getContextRestartIntent,
+  setContextRestartIntent,
+  subscribeContextRestartIntents,
+  updateContextRestartIntent,
+  type ContextRestartIntent
+} from './contextRestartIntent.js';
 import { useChatData } from './useChatData.js';
 import type {
+  ChatContextRestartReceipt,
   ChatDirectorySuggestion,
   ChatInput,
   ChatInterruptAndSendReceipt,
@@ -529,6 +551,7 @@ function reasonLabel(reason: string | undefined): string | null {
     priority_in_progress: '已有优先发送操作在处理',
     operation_conflict: '原操作标识与当前控制冲突',
     manual_resume: '用户继续队列',
+    session_resume_not_found: '原会话已不可恢复',
     input_withdrawn: '输入已撤回',
     directory_refused: '目录命令未成功',
     execution_interrupted: '当前轮已中断',
@@ -548,6 +571,76 @@ function reasonLabel(reason: string | undefined): string | null {
     session_move_unconfirmed: '等待核对原目录切换'
   };
   return map[reason] ?? '执行未完成（原因未分类）';
+}
+
+function contextRestartCandidateMessage(
+  reason: ContextRestartUnavailableReason
+): string {
+  switch (reason) {
+    case 'loading':
+      return '聊天数据尚未完整读取，暂时不能确认重开条件。';
+    case 'read_error':
+      return '读取聊天失败，暂时不能确认重开条件。';
+    case 'archived':
+      return '归档聊天不能重新开始上下文。';
+    case 'not_paused':
+      return '队列未暂停，当前上下文仍可用。';
+    case 'current_work':
+      return '当前仍有未完成的执行或输入。';
+    case 'no_native_session':
+      return '没有可替换的旧上下文。';
+    case 'missing_directory':
+      return '当前目录未公开，无法在此处重开；可新建独立聊天。';
+    case 'non_terminal_input':
+      return '队列中仍有未完成输入，暂不能重开。';
+    case 'priority_control':
+      return '仍有优先发送控制未完成，暂不能重开。';
+    case 'not_latest_message':
+      return '最新输入不是普通消息。';
+    case 'not_exact_missing':
+      return '最新输入不是精确的原会话不可恢复拒绝。';
+    case 'missing_operation':
+      return '原失败缺少 operation 身份。';
+    case 'missing_attribution':
+      return '原失败的角色/安装归属不完整。';
+    case 'attribution_mismatch':
+      return '原失败的角色/安装归属与当前聊天不一致。';
+    case 'existing_boundary':
+      return '该失败已经有上下文分界。';
+  }
+}
+
+function contextRestartApiMessage(error: unknown): string {
+  if (error instanceof ApiError) {
+    const label = contextRestartReasonLabel(error.reasonCode);
+    return label
+      ? `重新开始上下文失败：${label}。`
+      : `重新开始上下文失败：${error.message}`;
+  }
+  return `重新开始上下文失败：${errorMessage(error)}`;
+}
+
+function isDefiniteContextRestartRefusal(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return false;
+  const definite: Readonly<Record<string, number>> = {
+    invalid_request: 400,
+    chat_not_found: 404,
+    role_not_found: 404,
+    chat_archived: 409,
+    revision_conflict: 409,
+    context_evidence_stale: 409,
+    context_still_bound: 409,
+    native_session_missing: 409,
+    context_busy: 409,
+    queue_not_empty: 409,
+    control_pending: 409,
+    context_unavailable_unproven: 409,
+    runtime_incompatible: 409,
+    role_not_runnable: 409,
+    role_archived: 409,
+    operation_conflict: 409
+  };
+  return definite[error.reasonCode] === error.status;
 }
 
 function formatTime(value: string): string {
@@ -571,6 +664,23 @@ function sameProjectRefs(
         ref.lineStart === right[index]?.lineStart &&
         ref.lineEnd === right[index]?.lineEnd
     )
+  );
+}
+
+function ContextBoundaryCard({ entry }: { readonly entry: ContextBoundaryEntry }) {
+  return (
+    <section
+      className="context-boundary"
+      aria-label="上下文分界"
+      data-context-boundary={entry.sequence}
+    >
+      <header className="context-boundary__header">
+        <span>上下文已重新开始</span>
+        <time dateTime={entry.createdAt}>{formatTime(entry.createdAt)}</time>
+      </header>
+      <p>旧消息、附件和记录保留；发送新消息并显式继续队列后才会创建新上下文。</p>
+      <small>原因：原会话已不可恢复 · 重开时队列保持暂停</small>
+    </section>
   );
 }
 
@@ -1094,6 +1204,10 @@ function ChatMessages({
     () => placeLocalCommands(turns, records, chatId),
     [turns, records, chatId]
   );
+  const contextBoundaryPlacement = useMemo(
+    () => placeContextBoundaries(turns, records, chatId),
+    [turns, records, chatId]
+  );
   const localCommandCount = useMemo(
     () =>
       localPlacement.trailing.length +
@@ -1162,7 +1276,7 @@ function ChatMessages({
       element.scrollTop = element.scrollHeight;
     }
     updateJump();
-  }, [turns, localPlacement, updateJump]);
+  }, [turns, localPlacement, contextBoundaryPlacement, updateJump]);
 
   const jump = () => {
     const element = scrollRef.current;
@@ -1176,7 +1290,9 @@ function ChatMessages({
   return (
     <div className="messages-wrap">
       <div className="messages" ref={scrollRef} onScroll={updateJump}>
-        {turns.length === 0 && localCommandCount === 0 ? (
+        {turns.length === 0 &&
+        localCommandCount === 0 &&
+        contextBoundaryPlacement.count === 0 ? (
           <div className="chat-welcome">
             <span className="chat-welcome__avatar" aria-hidden="true">
               {role?.name.trim().charAt(0) || 'A'}
@@ -1247,14 +1363,36 @@ function ChatMessages({
             approvalKey !== null;
           const beforeCommands =
             localPlacement.beforeInput.get(turn.input.inputId) ?? [];
+          const beforeBoundaries =
+            contextBoundaryPlacement.beforeInput.get(turn.input.inputId) ?? [];
+          const beforeRows = [
+            ...beforeCommands.map((entry) => ({
+              kind: 'local' as const,
+              sequence: entry.sequence,
+              entry
+            })),
+            ...beforeBoundaries.map((entry) => ({
+              kind: 'boundary' as const,
+              sequence: entry.sequence,
+              entry
+            }))
+          ].sort((left, right) => left.sequence - right.sequence);
           return (
             <Fragment key={turn.input.inputId}>
-              {beforeCommands.length > 0 ? (
-                <section className="local-command-group" aria-label="本机命令记录">
-                  {beforeCommands.map((entry) => (
-                    <LocalCommandCard entry={entry} key={entry.sequence} />
-                  ))}
-                </section>
+              {beforeRows.length > 0 ? (
+                <div
+                  className="chat-interstitials"
+                  role="group"
+                  aria-label="本机命令和上下文分界记录"
+                >
+                  {beforeRows.map((row) =>
+                    row.kind === 'local' ? (
+                      <LocalCommandCard entry={row.entry} key={row.sequence} />
+                    ) : (
+                      <ContextBoundaryCard entry={row.entry} key={row.sequence} />
+                    )
+                  )}
+                </div>
               ) : null}
               <div className="turn-group">
               <article className="turn turn--user" aria-label="用户消息">
@@ -1655,12 +1793,34 @@ function ChatMessages({
           );
         })}
 
-        {localPlacement.trailing.length > 0 ? (
-          <section className="local-command-group" aria-label="本机命令记录">
-            {localPlacement.trailing.map((entry) => (
-              <LocalCommandCard entry={entry} key={entry.sequence} />
-            ))}
-          </section>
+        {localPlacement.trailing.length > 0 ||
+        contextBoundaryPlacement.trailing.length > 0 ? (
+          <div
+            className="chat-interstitials"
+            role="group"
+            aria-label="本机命令和上下文分界记录"
+          >
+            {[
+              ...localPlacement.trailing.map((entry) => ({
+                kind: 'local' as const,
+                sequence: entry.sequence,
+                entry
+              })),
+              ...contextBoundaryPlacement.trailing.map((entry) => ({
+                kind: 'boundary' as const,
+                sequence: entry.sequence,
+                entry
+              }))
+            ]
+              .sort((left, right) => left.sequence - right.sequence)
+              .map((row) =>
+                row.kind === 'local' ? (
+                  <LocalCommandCard entry={row.entry} key={row.sequence} />
+                ) : (
+                  <ContextBoundaryCard entry={row.entry} key={row.sequence} />
+                )
+              )}
+          </div>
         ) : null}
       </div>
       {showJump ? (
@@ -1848,6 +2008,18 @@ export function ChatWorkspace({
   );
   const [priorityBusy, setPriorityBusy] = useState(false);
   const priorityBusyRef = useRef(false);
+  const contextRestartIntent = useSyncExternalStore(
+    subscribeContextRestartIntents,
+    () => getContextRestartIntent(chat.chatId),
+    () => null
+  );
+  const [contextRestartOpen, setContextRestartOpen] = useState(false);
+  const [contextRestartPlan, setContextRestartPlan] = useState<ContextRestartPlan | null>(null);
+  const [contextRestartBusy, setContextRestartBusy] = useState(false);
+  const contextRestartBusyRef = useRef(false);
+  const [contextRestartError, setContextRestartError] = useState<string | null>(null);
+  const [contextRestartNotice, setContextRestartNotice] = useState<string | null>(null);
+  const contextRestartNoticeRef = useRef<HTMLParagraphElement | null>(null);
   const roleSwitchIntent = useSyncExternalStore(
     subscribeRoleSwitchIntents,
     () => getRoleSwitchIntent(chat.chatId),
@@ -1965,7 +2137,8 @@ export function ChatWorkspace({
         (record) =>
           record.chatId === data.chat.chatId &&
           record.kind !== 'local_command' &&
-          record.kind !== 'chat.role_switched'
+          record.kind !== 'chat.role_switched' &&
+          record.kind !== 'chat.context_boundary'
       )
       .map(
         (record) =>
@@ -2006,6 +2179,25 @@ export function ChatWorkspace({
     data.chat.currentInputId !== undefined &&
     !data.chat.queuePaused;
   const selectedPriority = data.inputs.some((input) => input.priority === true);
+  const contextRestartCandidate = useMemo(
+    () =>
+      findContextRestartCandidate(data.chat, data.inputs, data.records, {
+        loaded: !data.loading && data.streamState !== 'error',
+        readError: data.streamState === 'error'
+      }),
+    [data.chat, data.inputs, data.records, data.loading, data.streamState]
+  );
+  const contextRestartResumeBlockReason = useMemo(
+    () =>
+      contextRestartResumeBlock(
+        data.chat,
+        data.inputs,
+        data.records,
+        contextRestartCandidate,
+        contextRestartIntent !== null
+      ),
+    [data.chat, data.inputs, data.records, contextRestartCandidate, contextRestartIntent]
+  );
 
   useEffect(() => {
     for (const intent of getApprovalReplyIntents(data.chat.chatId)) {
@@ -3467,6 +3659,13 @@ export function ChatWorkspace({
     expectedCurrentInputId: string,
     phase: PriorityControlPhase
   ): PriorityControlIntent | null => {
+    if (
+      contextRestartBusyRef.current ||
+      getContextRestartIntent(chat.chatId) !== null
+    ) {
+      setPriorityError('重新开始上下文待核对；暂不能中断并发送。');
+      return null;
+    }
     if (getPriorityControl(chat.chatId) !== null) {
       setPriorityError('已有中断并发送请求尚未结算；不会生成新的操作。');
       return null;
@@ -3608,6 +3807,15 @@ export function ChatWorkspace({
     }
     if (localDraftIntent.kind === 'unknown') {
       setSendError('这是命令样式的输入；请使用“作为普通消息发送”。');
+      return;
+    }
+    if (
+      contextRestartBusyRef.current ||
+      getContextRestartIntent(chat.chatId) !== null
+    ) {
+      setSendError(
+        '重新开始上下文待核对；普通消息和目录命令暂不能提交。草稿、本机命令和只读核对仍可用。'
+      );
       return;
     }
     const commandIntent = options.ordinary
@@ -3859,6 +4067,13 @@ export function ChatWorkspace({
   };
 
   const interruptPending = async (input: ChatInput) => {
+    if (
+      contextRestartBusyRef.current ||
+      getContextRestartIntent(chat.chatId) !== null
+    ) {
+      setPriorityError('重新开始上下文待核对；暂不能中断并发送。');
+      return;
+    }
     setPriorityError(null);
     setPriorityNotice(null);
     const expected = data.chat.currentInputId;
@@ -4002,14 +4217,321 @@ export function ChatWorkspace({
     }
   };
 
+  const sameContextRestartPlan = (
+    left: ContextRestartPlan,
+    right: ContextRestartPlan
+  ): boolean =>
+    left.chatId === right.chatId &&
+    left.roleId === right.roleId &&
+    left.expectedRevision === right.expectedRevision &&
+    left.expectedNativeSessionRef.runtimeId === right.expectedNativeSessionRef.runtimeId &&
+    left.expectedNativeSessionRef.sessionId === right.expectedNativeSessionRef.sessionId &&
+    left.expectedDirectory === right.expectedDirectory &&
+    left.unavailableInputId === right.unavailableInputId &&
+    left.unavailableExecutionId === right.unavailableExecutionId;
+
+  const readContextRestartAuthority = async (): Promise<{
+    readonly chat: ChatSummary;
+    readonly inputs: readonly ChatInput[];
+    readonly records: readonly ChatRecord[];
+  }> => {
+    const [nextChat, nextInputs, nextRecords] = await Promise.all([
+      chatApi.getChat(chat.chatId),
+      listAllInputs(chat.chatId),
+      listAllRecords(chat.chatId)
+    ]);
+    const current = data.chat;
+    if (
+      nextChat.chatId !== current.chatId ||
+      nextChat.revision < current.revision ||
+      (nextChat.revision === current.revision &&
+        nextChat.updatedAt < current.updatedAt)
+    ) {
+      throw new Error('聊天回读与当前版本冲突，未使用该结果。');
+    }
+    const applied = data.applyAuthoritativeChat(nextChat);
+    return { chat: applied.chat, inputs: nextInputs, records: nextRecords };
+  };
+
+  const settleContextRestart = async (
+    intent: ContextRestartIntent,
+    receipt?: ChatContextRestartReceipt
+  ): Promise<boolean> => {
+    const authority = await readContextRestartAuthority();
+    const boundary = boundaryForIntent(authority.records, {
+      ...intent,
+      operationId: intent.operationId,
+      boundarySequence: receipt?.boundarySequence ?? intent.boundarySequence,
+      executionId:
+        receipt?.unavailableExecutionId ?? intent.unavailableExecutionId
+    });
+    if (boundary === undefined) {
+      updateContextRestartIntent(
+        chat.chatId,
+        intent.operationId,
+        receipt === undefined ? 'unknown' : 'awaiting_readback',
+        receipt?.revision,
+        receipt?.boundarySequence
+      );
+      setContextRestartNotice(
+        '尚未找到与原操作唯一匹配的上下文分界；原操作已保留，不会自动重试。'
+      );
+      return false;
+    }
+    if (!canSettleContextBoundary(authority.chat, boundary)) {
+      updateContextRestartIntent(
+        chat.chatId,
+        intent.operationId,
+        'awaiting_readback',
+        receipt?.revision,
+        receipt?.boundarySequence
+      );
+      setContextRestartNotice(
+        '已找到分界记录，但聊天回读尚未到提交版本；原操作保留，请稍后核对。'
+      );
+      return false;
+    }
+    const cleared = clearContextRestartIntent(chat.chatId, intent.operationId);
+    if (!cleared) {
+      setContextRestartError(
+        '上下文已重新开始，但本页未能清除原操作状态；请刷新后核对。'
+      );
+      setContextRestartNotice(null);
+      await data.refresh().catch(() => undefined);
+      return false;
+    }
+    setContextRestartError(null);
+    setContextRestartNotice(
+      '上下文已重新开始；旧消息、附件和记录保留。本操作不会自动发送或继续队列。'
+    );
+    await data.refresh().catch(() => undefined);
+    window.setTimeout(() => contextRestartNoticeRef.current?.focus(), 0);
+    return true;
+  };
+
+  const sendContextRestart = async (intent: ContextRestartIntent): Promise<void> => {
+    setContextRestartError(null);
+    setContextRestartNotice(null);
+    try {
+      const receipt = await chatApi.restartContext(chat.chatId, {
+        operationId: intent.operationId,
+        expectedRevision: intent.expectedRevision,
+        expectedNativeSessionRef: intent.expectedNativeSessionRef,
+        expectedDirectory: intent.expectedDirectory,
+        unavailableInputId: intent.unavailableInputId
+      });
+      if (
+        !validateContextRestartReceipt(receipt, {
+          ...intent,
+          unavailableExecutionId: intent.unavailableExecutionId
+        })
+      ) {
+        updateContextRestartIntent(chat.chatId, intent.operationId, 'unknown');
+        setContextRestartNotice(
+          '重开回执与本地请求不一致；结果未确认，原操作已保留，不会自动重试。'
+        );
+        return;
+      }
+      const persisted = updateContextRestartIntent(
+        chat.chatId,
+        intent.operationId,
+        'awaiting_readback',
+        receipt.revision,
+        receipt.boundarySequence
+      );
+      if (!persisted) {
+        setContextRestartNotice(
+          '回执已收到，但本页未能保存待核对状态；仍按原操作核对，不会自动重试。'
+        );
+      }
+      await settleContextRestart(intent, receipt);
+    } catch (error) {
+      if (isDefiniteContextRestartRefusal(error)) {
+        const cleared = clearContextRestartIntent(chat.chatId, intent.operationId);
+        setContextRestartError(
+          cleared
+            ? contextRestartApiMessage(error)
+            : `${contextRestartApiMessage(error)} 本地待定状态未能清除；请刷新后核对。`
+        );
+        await data.refresh().catch(() => undefined);
+        return;
+      }
+      updateContextRestartIntent(chat.chatId, intent.operationId, 'unknown');
+      setContextRestartNotice(
+        '重新开始上下文结果未确认；原操作已保留，不会自动重试。可只读核对或显式重放原操作。'
+      );
+    }
+  };
+
+  const openContextRestart = async (): Promise<void> => {
+    if (contextRestartBusyRef.current) return;
+    if (getContextRestartIntent(chat.chatId) !== null) {
+      setContextRestartError('已有一次重新开始上下文待核对；先核对或重放原操作。');
+      return;
+    }
+    contextRestartBusyRef.current = true;
+    setContextRestartBusy(true);
+    setContextRestartError(null);
+    setContextRestartNotice(null);
+    try {
+      const authority = await readContextRestartAuthority();
+      const candidate = findContextRestartCandidate(
+        authority.chat,
+        authority.inputs,
+        authority.records,
+        { loaded: true }
+      );
+      if (candidate.status !== 'available') {
+        setContextRestartError(contextRestartCandidateMessage(candidate.reason));
+        return;
+      }
+      setContextRestartPlan(candidate.plan);
+      setContextRestartOpen(true);
+    } catch (error) {
+      setContextRestartError(`无法读取聊天，未打开重开确认：${errorMessage(error)}`);
+    } finally {
+      contextRestartBusyRef.current = false;
+      setContextRestartBusy(false);
+    }
+  };
+
+  const confirmContextRestart = async (): Promise<void> => {
+    if (contextRestartBusyRef.current) return;
+    if (getContextRestartIntent(chat.chatId) !== null) {
+      setContextRestartError('已有一次重新开始上下文待核对；不能开始第二次。');
+      return;
+    }
+    const plan = contextRestartPlan;
+    if (plan === null) return;
+    if (typeof globalThis.crypto?.randomUUID !== 'function') {
+      setContextRestartError('浏览器无法生成操作 ID，未发送重开请求。');
+      return;
+    }
+    contextRestartBusyRef.current = true;
+    setContextRestartBusy(true);
+    setContextRestartError(null);
+    setContextRestartNotice(null);
+    try {
+      const authority = await readContextRestartAuthority();
+      const candidate = findContextRestartCandidate(
+        authority.chat,
+        authority.inputs,
+        authority.records,
+        { loaded: true }
+      );
+      if (
+        candidate.status !== 'available' ||
+        !sameContextRestartPlan(plan, candidate.plan)
+      ) {
+        setContextRestartOpen(false);
+        setContextRestartPlan(null);
+        setContextRestartError('聊天或原失败证据在确认前已变化；未发送请求。');
+        return;
+      }
+      const intent: ContextRestartIntent = {
+        ...candidate.plan,
+        operationId: globalThis.crypto.randomUUID(),
+        phase: 'submitting'
+      };
+      if (!setContextRestartIntent(intent)) {
+        setContextRestartError('无法保存重开操作状态，未发送请求。');
+        return;
+      }
+      setContextRestartOpen(false);
+      setContextRestartPlan(null);
+      await sendContextRestart(intent);
+    } catch (error) {
+      setContextRestartError(`确认前读取聊天失败，未发送请求：${errorMessage(error)}`);
+    } finally {
+      contextRestartBusyRef.current = false;
+      setContextRestartBusy(false);
+    }
+  };
+
+  const checkContextRestart = async (): Promise<void> => {
+    const intent = getContextRestartIntent(chat.chatId);
+    if (intent === null || contextRestartBusyRef.current) return;
+    contextRestartBusyRef.current = true;
+    setContextRestartBusy(true);
+    setContextRestartError(null);
+    try {
+      await settleContextRestart(intent);
+    } catch (error) {
+      setContextRestartNotice(
+        `只读核对失败：${errorMessage(error)}。原操作已保留，不会自动重试。`
+      );
+    } finally {
+      contextRestartBusyRef.current = false;
+      setContextRestartBusy(false);
+    }
+  };
+
+  const replayContextRestart = async (): Promise<void> => {
+    const intent = getContextRestartIntent(chat.chatId);
+    if (
+      intent === null ||
+      contextRestartBusyRef.current ||
+      (intent.phase !== 'unknown' && intent.phase !== 'awaiting_readback')
+    ) {
+      return;
+    }
+    if (
+      sending ||
+      pendingSubmission !== null ||
+      localCommandBusy ||
+      localCommandIntent !== null ||
+      priorityBusy ||
+      priorityIntent !== null ||
+      stopping
+    ) {
+      setContextRestartError('当前有其他提交或控制操作在进行；不能重放原重开。');
+      return;
+    }
+    contextRestartBusyRef.current = true;
+    setContextRestartBusy(true);
+    setContextRestartError(null);
+    try {
+      await sendContextRestart(intent);
+    } finally {
+      contextRestartBusyRef.current = false;
+      setContextRestartBusy(false);
+    }
+  };
+
+  const closeContextRestart = (): void => {
+    if (contextRestartBusyRef.current) return;
+    setContextRestartOpen(false);
+    setContextRestartPlan(null);
+    setContextRestartError(null);
+  };
+
   const resume = async () => {
+    if (getContextRestartIntent(chat.chatId) !== null) {
+      setActionError('重新开始上下文待核对；先核对或重放原操作。');
+      return;
+    }
+    if (contextRestartResumeBlockReason !== null) {
+      setActionError(
+        contextRestartResumeBlockReason === 'restart_required'
+          ? '原会话不可恢复；先重新开始上下文，或稍后发送新消息。'
+          : contextRestartResumeBlockReason === 'directory_first'
+            ? '目录命令在最前面；先处理或撤回目录命令。'
+            : '请先发送一条新消息，再继续队列。'
+      );
+      return;
+    }
     setResuming(true);
     setActionError(null);
     try {
       await chatApi.resume(chat.chatId);
       await data.refresh();
     } catch (error) {
-      setActionError(`继续队列失败：${errorMessage(error)}`);
+      setActionError(
+        error instanceof ApiError &&
+          error.reasonCode === 'context_restart_awaiting_input'
+          ? '请先发送一条新消息，再继续队列。'
+          : `继续队列失败：${errorMessage(error)}`
+      );
     } finally {
       setResuming(false);
     }
@@ -4217,7 +4739,9 @@ export function ChatWorkspace({
     localCommandIntent !== null ||
     priorityBusy ||
     priorityIntent !== null ||
-    stopping;
+    stopping ||
+    contextRestartBusy ||
+    contextRestartIntent !== null;
 
   const roleSwitchErrorMessage = (error: unknown): string => {
     if (error instanceof ApiError) {
@@ -4936,11 +5460,90 @@ export function ChatWorkspace({
               type="button"
               className="quiet-button"
               onClick={() => void resume()}
-              disabled={resuming || archived}
+              disabled={
+                resuming ||
+                archived ||
+                contextRestartResumeBlockReason !== null
+              }
+              title={
+                contextRestartResumeBlockReason === 'awaiting_new_message'
+                  ? '请先发送一条新消息'
+                  : contextRestartResumeBlockReason === 'directory_first'
+                    ? '请先处理或撤回目录命令'
+                    : contextRestartResumeBlockReason === 'pending_intent'
+                      ? '重新开始上下文待核对'
+                      : contextRestartResumeBlockReason === 'restart_required'
+                        ? '需要先重新开始上下文'
+                        : undefined
+              }
             >
               {resuming ? '继续中…' : '继续队列'}
             </button>
+            {contextRestartCandidate.status === 'available' &&
+            contextRestartIntent === null ? (
+              <button
+                type="button"
+                className="quiet-button"
+                onClick={(event) => {
+                  // Keep the trigger enabled and focused while the readback is
+                  // pending, so it remains the dialog's return-focus owner.
+                  event.currentTarget.focus();
+                  void openContextRestart();
+                }}
+                aria-busy={contextRestartBusy || undefined}
+              >
+                {contextRestartBusy ? '读取中…' : '重新开始上下文…'}
+              </button>
+            ) : null}
           </div>
+        ) : null}
+        {contextRestartIntent ? (
+          <div
+            className="notice notice-warn notice--context-restart"
+            role="status"
+          >
+            <RotateCcw size={15} aria-hidden="true" />
+            <span>
+              {contextRestartIntent.phase === 'submitting' && contextRestartBusy
+                ? '正在重新开始上下文…'
+                : contextRestartIntent.phase === 'awaiting_readback'
+                  ? '重开回执已收到，等待聊天权威回读。'
+                  : '重开结果未确认；原操作已保留，不会自动重试。'}
+            </span>
+            <button
+              type="button"
+              className="quiet-button"
+              onClick={() => void checkContextRestart()}
+              disabled={contextRestartBusy}
+            >
+              {contextRestartBusy ? '核对中…' : '核对原重开'}
+            </button>
+            {contextRestartIntent.phase !== 'submitting' ? (
+              <button
+                type="button"
+                className="quiet-button"
+                onClick={() => void replayContextRestart()}
+                disabled={contextRestartBusy}
+              >
+                显式重放原重开
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+        {contextRestartNotice ? (
+          <p
+            className="chat-action-note"
+            role="status"
+            tabIndex={-1}
+            ref={contextRestartNoticeRef}
+          >
+            {contextRestartNotice}
+          </p>
+        ) : null}
+        {contextRestartError ? (
+          <p className="chat-action-note chat-action-note--error" role="alert">
+            {contextRestartError}
+          </p>
         ) : null}
         {unknown ? (
           <div className="notice notice-warn" role="status">
@@ -5158,7 +5761,9 @@ export function ChatWorkspace({
           pendingSubmission === null &&
           priorityIntent === null &&
           !priorityBusy &&
-          !selectedPriority
+          !selectedPriority &&
+          contextRestartIntent === null &&
+          !contextRestartBusy
         }
         priorityBusy={priorityBusy}
         priorityCancellations={priorityCancellations}
@@ -5194,23 +5799,32 @@ export function ChatWorkspace({
           pendingSubmission === null &&
           priorityIntent === null &&
           !archived &&
-          !selectedPriority
+          !selectedPriority &&
+          contextRestartIntent === null &&
+          !contextRestartBusy
         }
         disabled={archived}
         error={sendError}
         blockedReason={
-          roleSwitchIntent
-            ? roleSwitchIntent.phase === 'submitting' && roleSwitchBusy
-              ? '正在更换智能体，普通消息暂不能发送；草稿和本机命令仍可用'
-              : '更换智能体待核对，普通消息和模型/思考设置暂不可用；草稿和本机命令仍可用'
-            : pendingSubmission
-              ? pendingSubmission.phase === 'submitting'
-                ? '原提交仍在处理中，请等待结果'
-                : '上次发送结果未确认，请先核对原提交'
-              : null
+          contextRestartBusy || contextRestartIntent
+            ? contextRestartIntent?.phase === 'submitting'
+              ? '正在重新开始上下文，普通消息和继续队列暂不可用；草稿、本机命令和只读核对仍可用'
+              : '重新开始上下文待核对，普通消息和继续队列暂不可用；草稿、本机命令和只读核对仍可用'
+            : roleSwitchIntent
+              ? roleSwitchIntent.phase === 'submitting' && roleSwitchBusy
+                ? '正在更换智能体，普通消息暂不能发送；草稿和本机命令仍可用'
+                : '更换智能体待核对，普通消息和模型/思考设置暂不可用；草稿和本机命令仍可用'
+              : pendingSubmission
+                ? pendingSubmission.phase === 'submitting'
+                  ? '原提交仍在处理中，请等待结果'
+                  : '上次发送结果未确认，请先核对原提交'
+                : null
         }
         roleName={role?.name ?? '这个角色'}
-        allowLocalCommandsWhileBlocked={roleSwitchIntent !== null && pendingSubmission === null}
+        allowLocalCommandsWhileBlocked={
+          (roleSwitchIntent !== null || contextRestartIntent !== null) &&
+          pendingSubmission === null
+        }
       />
 
       {rolePickerOpen ? (
@@ -5239,6 +5853,60 @@ export function ChatWorkspace({
           onSaved={onChatChanged}
           returnFocusRef={menuTriggerRef}
         />
+      ) : null}
+
+      {contextRestartOpen && contextRestartPlan !== null ? (
+        <Dialog
+          title="重新开始上下文？"
+          description="只解除这条聊天的旧上下文绑定；旧消息、附件和记录保留，不会自动发送消息或继续队列。"
+          onClose={closeContextRestart}
+          busy={contextRestartBusy}
+          className="context-restart-dialog"
+          footer={
+            <>
+              <button
+                type="button"
+                className="quiet-button"
+                onClick={closeContextRestart}
+                disabled={contextRestartBusy}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="primary-button"
+                onClick={() => void confirmContextRestart()}
+                disabled={contextRestartBusy}
+              >
+                {contextRestartBusy ? '确认中…' : '确认重新开始'}
+              </button>
+            </>
+          }
+        >
+          <dl className="context-restart-facts">
+            <div>
+              <dt>角色</dt>
+              <dd>{role?.name ?? '当前角色'}</dd>
+            </div>
+            <div>
+              <dt>目录</dt>
+              <dd>
+                <code>{contextRestartPlan.expectedDirectory}</code>
+              </dd>
+            </div>
+            <div>
+              <dt>原因</dt>
+              <dd>最新消息因原会话不可恢复被拒绝</dd>
+            </div>
+            <div>
+              <dt>聊天版本</dt>
+              <dd>{contextRestartPlan.expectedRevision}</dd>
+            </div>
+          </dl>
+          <p>
+            确认时会重新读取 Chat、完整输入和记录；若原失败或身份发生变化，将取消并说明，不会发送请求。
+          </p>
+        </Dialog>
       ) : null}
     </section>
   );

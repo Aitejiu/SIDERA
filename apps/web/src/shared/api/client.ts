@@ -1,6 +1,8 @@
 import type {
   ChatApprovalReplyReceipt,
   ChatAttachment,
+  ChatContextRestartReceipt,
+  ChatContextRestartRequest,
   ChatDirectorySuggestions,
   ChatInput,
   ChatInterruptAndSendReceipt,
@@ -210,6 +212,73 @@ async function requestRoleSwitch(
   return receipt;
 }
 
+/**
+ * A context restart is accepted only by the exact public 200 `{data: receipt}`
+ * envelope. The receipt still has to be bound to the persisted intent and the
+ * authoritative Chat/input/boundary readback.
+ */
+async function requestContextRestart(
+  path: string,
+  body: ChatContextRestartRequest
+): Promise<ChatContextRestartReceipt> {
+  const { response, parsed } = await send(path, { method: 'POST' }, body);
+  if (!response.ok) throw responseError(response, parsed);
+  if (response.status !== 200) {
+    throw new ApiError(
+      response.status,
+      'context_restart_response_invalid',
+      `重新开始上下文响应状态不是 200（${response.status}）。`
+    );
+  }
+  if (
+    parsed === null ||
+    typeof parsed !== 'object' ||
+    Array.isArray(parsed) ||
+    Object.keys(parsed).length !== 1 ||
+    !('data' in parsed) ||
+    typeof (parsed as { data?: unknown }).data !== 'object' ||
+    (parsed as { data?: unknown }).data === null ||
+    Array.isArray((parsed as { data?: unknown }).data)
+  ) {
+    throw new ApiError(
+      response.status,
+      'context_restart_response_invalid',
+      '重新开始上下文响应不是完整的 data 回执。'
+    );
+  }
+  const receipt = (parsed as { data: ChatContextRestartReceipt }).data;
+  const nonEmpty = (value: unknown): value is string =>
+    typeof value === 'string' && value !== '';
+  if (
+    !nonEmpty(receipt.operationId) ||
+    !nonEmpty(receipt.chatId) ||
+    (receipt.status !== 'accepted' && receipt.status !== 'duplicate') ||
+    !Number.isSafeInteger(receipt.revision) ||
+    receipt.revision < 1 ||
+    typeof receipt.fromNativeSessionRef !== 'object' ||
+    receipt.fromNativeSessionRef === null ||
+    !nonEmpty(receipt.fromNativeSessionRef.runtimeId) ||
+    !nonEmpty(receipt.fromNativeSessionRef.sessionId) ||
+    !nonEmpty(receipt.unavailableInputId) ||
+    !nonEmpty(receipt.unavailableExecutionId) ||
+    !Number.isSafeInteger(receipt.boundarySequence) ||
+    receipt.boundarySequence < 1 ||
+    !nonEmpty(receipt.roleId) ||
+    !nonEmpty(receipt.runtimeId) ||
+    !nonEmpty(receipt.directory) ||
+    receipt.reasonCode !== 'session_resume_not_found' ||
+    receipt.queuePaused !== true ||
+    receipt.next !== 'explicit_input_and_resume'
+  ) {
+    throw new ApiError(
+      response.status,
+      'context_restart_response_invalid',
+      '重新开始上下文回执缺少身份或版本字段。'
+    );
+  }
+  return receipt;
+}
+
 async function requestLocalCommand(
   path: string,
   body: { readonly commandId: string; readonly text: string }
@@ -268,6 +337,8 @@ export const chatApi = {
       readonly roleId: string;
     }
   ) => requestRoleSwitch(`/api/chats/${chatId}/role`, input),
+  restartContext: (chatId: string, input: ChatContextRestartRequest) =>
+    requestContextRestart(`/api/chats/${chatId}/context-restart`, input),
   listInputs: (chatId: string, afterOrder = 0, limit = 200, signal?: AbortSignal) =>
     request<readonly ChatInput[]>(
       `/api/chats/${chatId}/inputs?afterOrder=${afterOrder}&limit=${limit}`,

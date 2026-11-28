@@ -321,6 +321,133 @@ export interface LocalCommandPlacement {
   readonly trailing: readonly LocalCommandEntry[];
 }
 
+export interface ContextBoundaryEntry {
+  readonly sequence: number;
+  readonly createdAt: string;
+  readonly operationId: string;
+  readonly unavailableInputId: string;
+  readonly unavailableExecutionId: string;
+  readonly roleId: string;
+  readonly runtimeId: string;
+  readonly directory: string;
+  readonly revision: number;
+  readonly reasonCode: 'session_resume_not_found';
+  readonly queuePaused: true;
+  readonly queueResumed: boolean;
+  readonly next: 'explicit_input_and_resume';
+}
+
+export interface ContextBoundaryPlacement {
+  readonly beforeInput: ReadonlyMap<string, readonly ContextBoundaryEntry[]>;
+  readonly trailing: readonly ContextBoundaryEntry[];
+  readonly count: number;
+}
+
+function contextBoundaryEntry(
+  record: ChatRecord,
+  chatId: string
+): ContextBoundaryEntry | undefined {
+  if (record.chatId !== chatId || record.kind !== 'chat.context_boundary') return undefined;
+  if (!Number.isInteger(record.sequence) || record.sequence < 1) return undefined;
+  const data = plainObject(record.data);
+  if (data === undefined) return undefined;
+  const operationId = text(data.operationId);
+  const unavailableInputId = text(data.unavailableInputId);
+  const unavailableExecutionId = text(data.unavailableExecutionId);
+  const roleId = text(data.roleId);
+  const runtimeId = text(data.runtimeId);
+  const directory = text(data.directory);
+  const revision = data.revision;
+  const reasonCode = text(data.reasonCode);
+  const next = text(data.next);
+  if (
+    operationId === '' ||
+    unavailableInputId === '' ||
+    unavailableExecutionId === '' ||
+    roleId === '' ||
+    runtimeId === '' ||
+    directory === '' ||
+    typeof revision !== 'number' ||
+    !Number.isInteger(revision) ||
+    revision < 1 ||
+    reasonCode !== 'session_resume_not_found' ||
+    data.queuePaused !== true ||
+    typeof data.queueResumed !== 'boolean' ||
+    next !== 'explicit_input_and_resume'
+  ) {
+    return undefined;
+  }
+  return {
+    sequence: record.sequence,
+    createdAt: record.createdAt,
+    operationId,
+    unavailableInputId,
+    unavailableExecutionId,
+    roleId,
+    runtimeId,
+    directory,
+    revision,
+    reasonCode: 'session_resume_not_found',
+    queuePaused: true,
+    queueResumed: data.queueResumed,
+    next: 'explicit_input_and_resume'
+  };
+}
+
+export function contextBoundaryEntries(
+  records: readonly ChatRecord[],
+  chatId: string
+): readonly ContextBoundaryEntry[] {
+  const bySequence = new Map<number, ContextBoundaryEntry>();
+  for (const record of records) {
+    const entry = contextBoundaryEntry(record, chatId);
+    if (entry !== undefined) bySequence.set(entry.sequence, entry);
+  }
+  return [...bySequence.values()].sort((left, right) => left.sequence - right.sequence);
+}
+
+/**
+ * Place only valid boundary rows against authoritative input.submitted
+ * anchors. Missing anchors use a deterministic trailing fallback; turns are
+ * never sorted or rewritten.
+ */
+export function placeContextBoundaries(
+  turns: readonly { readonly input: ChatInput }[],
+  records: readonly ChatRecord[],
+  chatId: string
+): ContextBoundaryPlacement {
+  const entries = contextBoundaryEntries(records, chatId);
+  const anchors = new Map<string, number>();
+  for (const record of records) {
+    if (record.chatId !== chatId || record.kind !== 'input.submitted') continue;
+    const inputId = text(plainObject(record.data)?.inputId);
+    if (inputId === '') continue;
+    const current = anchors.get(inputId);
+    if (current === undefined || record.sequence < current) {
+      anchors.set(inputId, record.sequence);
+    }
+  }
+  if (!turns.every((turn) => anchors.has(turn.input.inputId))) {
+    return { beforeInput: new Map(), trailing: entries, count: entries.length };
+  }
+  const beforeInput = new Map<string, ContextBoundaryEntry[]>();
+  let cursor = 0;
+  for (const turn of turns) {
+    const anchor = anchors.get(turn.input.inputId)!;
+    const rows: ContextBoundaryEntry[] = [];
+    while (cursor < entries.length && entries[cursor]!.sequence < anchor) {
+      rows.push(entries[cursor]!);
+      cursor += 1;
+    }
+    if (rows.length > 0) beforeInput.set(turn.input.inputId, rows);
+  }
+  return {
+    beforeInput,
+    trailing: entries.slice(cursor),
+    count: entries.length
+  };
+}
+
 /**
  * Keep the existing turn order and place local rows only against authoritative
  * `input.submitted` sequences. Missing anchors use a deterministic trailing

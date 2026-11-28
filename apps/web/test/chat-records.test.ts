@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest';
 
 import {
   buildChatTimeline,
+  contextBoundaryEntries,
   modelReadExecutionIds,
   localCommandEntries,
   mergeInputs,
+  placeContextBoundaries,
   placeLocalCommands,
   mergeRecords,
   parseSseFrames
@@ -567,5 +569,108 @@ describe('chat timeline projection', () => {
     expect(parsed.frames[0]?.id).toBe(4);
     expect(parsed.frames[0]?.data?.sequence).toBe(4);
     expect(parsed.rest).toContain('id: 5');
+  });
+});
+
+function boundaryRecord(
+  sequence: number,
+  overrides: Record<string, unknown> = {}
+): ChatRecord {
+  return record(sequence, 'chat.context_boundary', {
+    operationId: 'op-boundary',
+    unavailableInputId: 'input-1',
+    unavailableExecutionId: 'exec-failed',
+    roleId: 'role-1',
+    runtimeId: 'runtime-1',
+    directory: '/tmp/work',
+    revision: 2,
+    reasonCode: 'session_resume_not_found',
+    queuePaused: true,
+    queueResumed: false,
+    next: 'explicit_input_and_resume',
+    fromNativeSessionRef: {
+      runtimeId: 'runtime-1',
+      sessionId: 'ses-never-render'
+    },
+    ...overrides
+  });
+}
+
+describe('context boundary projection', () => {
+  it('projects one whitelisted boundary per sequence without native session ids', () => {
+    const entries = contextBoundaryEntries(
+      [
+        boundaryRecord(9),
+        boundaryRecord(9),
+        boundaryRecord(7, { queueResumed: true })
+      ],
+      'chat-1'
+    );
+    expect(entries.map((entry) => [entry.sequence, entry.queueResumed])).toEqual([
+      [7, true],
+      [9, false]
+    ]);
+    expect(JSON.stringify(entries)).not.toContain('ses-never-render');
+    expect(JSON.stringify(entries)).not.toContain('fromNativeSessionRef');
+  });
+
+  it('drops malformed or partially native boundary records', () => {
+    const entries = contextBoundaryEntries(
+      [
+        boundaryRecord(1, { directory: '' }),
+        boundaryRecord(2, { queuePaused: false }),
+        boundaryRecord(3, { reasonCode: 'other' }),
+        boundaryRecord(4, { revision: 0 }),
+        boundaryRecord(5, { unavailableExecutionId: '' }),
+        {
+          chatId: 'chat-1',
+          sequence: 6,
+          kind: 'chat.context_boundary',
+          data: { sessionId: 'ses-only' },
+          createdAt: '2026-11-17T00:00:00.000Z'
+        }
+      ],
+      'chat-1'
+    );
+    expect(entries).toEqual([]);
+  });
+
+  it('places boundaries before their authoritative input anchor and keeps the rest trailing', () => {
+    const turns = [
+      { input: input('input-1', 1, 'exec-1') },
+      { input: input('input-2', 2, 'exec-2') }
+    ];
+    const placement = placeContextBoundaries(
+      turns,
+      [
+        record(1, 'input.submitted', { inputId: 'input-1' }),
+        boundaryRecord(3),
+        record(5, 'input.submitted', { inputId: 'input-2' }),
+        boundaryRecord(6)
+      ],
+      'chat-1'
+    );
+    expect(placement.count).toBe(2);
+    expect(placement.beforeInput.has('input-1')).toBe(false);
+    expect(placement.beforeInput.get('input-2')?.map((entry) => entry.sequence)).toEqual([
+      3
+    ]);
+    expect(placement.trailing.map((entry) => entry.sequence)).toEqual([6]);
+  });
+
+  it('falls back to trailing placement when any turn lacks an anchor', () => {
+    const placement = placeContextBoundaries(
+      [
+        { input: input('input-1', 1, 'exec-1') },
+        { input: input('input-2', 2, 'exec-2') }
+      ],
+      [
+        record(1, 'input.submitted', { inputId: 'input-1' }),
+        boundaryRecord(3)
+      ],
+      'chat-1'
+    );
+    expect(placement.beforeInput.size).toBe(0);
+    expect(placement.trailing.map((entry) => entry.sequence)).toEqual([3]);
   });
 });
