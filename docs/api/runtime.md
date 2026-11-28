@@ -87,6 +87,7 @@ The native input id is generated as `msg_` plus the ascending native-compatible 
 - Same `operationId` and a different request: `rejected` with `operation_conflict`; nothing is overwritten.
 - Active execution already owns the same native Session: `busy` with `session_busy`; no native input is accepted.
 - Installation-wide concurrency is full: `busy` with `runtime_capacity`. The default ceiling is 4 and is configurable through `maxActiveExecutions`.
+- A busy retry is admitted only by one transaction that rechecks the current operation receipt/request hash, execution binding, capacity and Session claim, then reopens and writes this retry's provisional receipt together. A stale busy observation after a committed rejection/winner only returns the current receipt and never reopens/dispatches.
 - Runtime never keeps a queue. A busy caller decides whether/when to retry.
 
 `ExecutionStartReceipt.status` is `accepted`, `busy`, `rejected`, or `unknown`. A local claim and native input intent are persisted before dispatch, but `accepted` is written only after the Native Inbox response exactly echoes the original input and Session ids. A response with a different id is `unknown` / `prompt_identity_mismatch`; the original intent is never silently replaced. `start` waits for that Inbox acceptance point. `unknown` is used when a native operation may have happened but its outcome is not yet verified; it carries the owned `nativeSessionRef` when one exists.

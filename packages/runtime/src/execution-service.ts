@@ -522,6 +522,18 @@ export class RuntimeExecutionService {
       }
       const existingExecution = this.#store.getExecutionByOperation(request.operationId);
       if (existingReceipt.status === 'busy' && existingExecution !== undefined) {
+        const provisional = this.#receipt(request.operationId, 'unknown', {
+          executionId: existingExecution.executionId,
+          reasonCode: 'operation_retry_pending',
+          ...(existingExecution.nativeSessionId === undefined
+            ? {}
+            : {
+                nativeSessionRef: {
+                  runtimeId: existingExecution.runtimeId,
+                  sessionId: existingExecution.nativeSessionId
+                }
+              })
+        });
         const reopened = this.#store.tryReopenExecution({
           executionId: existingExecution.executionId,
           runtimeId: existingExecution.runtimeId,
@@ -529,37 +541,30 @@ export class RuntimeExecutionService {
             ? {}
             : { nativeSessionId: existingExecution.nativeSessionId }),
           maxActivePerRuntime: this.#maxActiveExecutions,
-          now: this.#now()
+          now: this.#now(),
+          operationId: request.operationId,
+          requestHash,
+          expectedOperationReceiptJson: claim.operation.receiptJson!,
+          provisionalReceipt: provisional as unknown as Readonly<Record<string, unknown>>
         });
+        if (reopened.status === 'reopened') {
+          this.#ownedExecutions.add(existingExecution.executionId);
+          return this.#dispatchClaimed(existingExecution.executionId, canonicalRequest, text);
+        }
         if (reopened.status === 'runtime_busy') {
           return this.#receipt(request.operationId, 'busy', { reasonCode: 'runtime_capacity' });
         }
         if (reopened.status === 'session_busy') {
           return this.#receipt(request.operationId, 'busy', { reasonCode: 'session_busy' });
         }
-        if (reopened.status === 'reopened') {
-          const provisional = this.#receipt(request.operationId, 'unknown', {
-            executionId: existingExecution.executionId,
-            reasonCode: 'operation_retry_pending',
-            ...(existingExecution.nativeSessionId === undefined
-              ? {}
-              : {
-                  nativeSessionRef: {
-                    runtimeId: existingExecution.runtimeId,
-                    sessionId: existingExecution.nativeSessionId
-                  }
-                })
-          });
-          this.#store.setOperationReceipt(
-            request.operationId,
-            'unknown',
-            JSON.stringify(provisional),
-            this.#now()
-          );
-          this.#store.setOperationStatus(request.operationId, 'preparing', this.#now());
-          this.#ownedExecutions.add(existingExecution.executionId);
-          return this.#dispatchClaimed(existingExecution.executionId, canonicalRequest, text);
-        }
+        const current =
+          reopened.operation ?? this.#store.getOperation(request.operationId);
+        if (current?.receiptJson !== undefined) return this.#storedReceipt(current);
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The busy retry lost its operation receipt before admission.',
+          'operation_receipt_missing'
+        );
       }
       return this.#storedReceipt(claim.operation);
     }

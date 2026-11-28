@@ -703,4 +703,186 @@ describe('runtime session claims and terminal immutability', () => {
       rmSync(directory, { recursive: true, force: true });
     }
   });
+
+  it('atomically reopens an admitted busy retry with its provisional receipt and claim', () => {
+    const db = databaseThrough();
+    insertSession(db, '/d0');
+    const store = new RuntimeStore(db as unknown as RuntimeDatabase);
+    const now = '2026-11-28T00:00:00.000Z';
+    const operation = randomUUID();
+    const execution = randomUUID();
+    const runtimeId = '11111111-1111-4111-8111-111111111111';
+    const scopeId = '22222222-2222-4222-8222-222222222222';
+    const nativeSessionRef = { runtimeId, sessionId: SESSION_ID };
+    const busy = {
+      contractVersion: 'workbench.v1',
+      operationId: operation,
+      status: 'busy',
+      executionId: execution,
+      reasonCode: 'session_busy',
+      nativeSessionRef
+    };
+    const provisional = {
+      contractVersion: 'workbench.v1',
+      operationId: operation,
+      status: 'unknown',
+      executionId: execution,
+      reasonCode: 'operation_retry_pending',
+      nativeSessionRef
+    };
+    db.prepare(
+      `INSERT INTO runtime_operations
+       (operation_id, request_hash, status, receipt_json, created_at, updated_at)
+       VALUES (?, 'same-hash', 'busy', ?, ?, ?)`
+    ).run(operation, JSON.stringify(busy), now, now);
+    db.prepare(
+      `INSERT INTO runtime_executions
+       (execution_id, operation_id, runtime_id, scope_id, native_session_id, preparation_id,
+        state, reason_code, requested_model_json, claim_active, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, NULL, 'failed', 'session_busy', '{}', 0, ?, ?)`
+    ).run(execution, operation, runtimeId, scopeId, SESSION_ID, now, now);
+
+    expect(
+      store.tryReopenExecution({
+        executionId: execution,
+        runtimeId,
+        nativeSessionId: SESSION_ID,
+        maxActivePerRuntime: 4,
+        now,
+        operationId: operation,
+        requestHash: 'same-hash',
+        expectedOperationReceiptJson: JSON.stringify(busy),
+        provisionalReceipt: provisional
+      })
+    ).toEqual({ status: 'reopened' });
+    expect(store.getOperation(operation)).toMatchObject({
+      status: 'preparing',
+      receiptJson: JSON.stringify(provisional)
+    });
+    expect(store.getExecution(execution)).toMatchObject({
+      state: 'preparing',
+      claimActive: true
+    });
+    expect(
+      db.prepare('SELECT claim_id, kind FROM runtime_session_claims WHERE native_session_id = ?').get(SESSION_ID)
+    ).toMatchObject({ claim_id: execution, kind: 'execution' });
+  });
+
+  it('does not reopen a stale busy operation after exact missing commits', () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), 'workbench-busy-reopen-'));
+    const file = path.join(directory, 'runtime.sqlite3');
+    const a = databaseThrough(runtimeMigrations.length, file);
+    const b = new Database(file);
+    try {
+      const now = '2026-11-28T00:00:00.000Z';
+      const operation = randomUUID();
+      const execution = randomUUID();
+      const runtimeId = '11111111-1111-4111-8111-111111111111';
+      const scopeId = '22222222-2222-4222-8222-222222222222';
+      insertSession(a, '/d0');
+      const nativeSessionRef = { runtimeId, sessionId: SESSION_ID };
+      const busy = {
+        contractVersion: 'workbench.v1',
+        operationId: operation,
+        status: 'busy',
+        executionId: execution,
+        reasonCode: 'session_busy',
+        nativeSessionRef
+      };
+      const provisional = {
+        contractVersion: 'workbench.v1',
+        operationId: operation,
+        status: 'unknown',
+        executionId: execution,
+        reasonCode: 'operation_retry_pending',
+        nativeSessionRef
+      };
+      const rejected = {
+        contractVersion: 'workbench.v1',
+        operationId: operation,
+        status: 'rejected',
+        executionId: execution,
+        reasonCode: 'session_resume_not_found',
+        nativeSessionRef
+      };
+      a.prepare(
+        `INSERT INTO runtime_operations
+         (operation_id, request_hash, status, receipt_json, created_at, updated_at)
+         VALUES (?, 'same-hash', 'busy', ?, ?, ?)`
+      ).run(operation, JSON.stringify(busy), now, now);
+      a.prepare(
+        `INSERT INTO runtime_executions
+         (execution_id, operation_id, runtime_id, scope_id, native_session_id, preparation_id,
+          state, reason_code, requested_model_json, claim_active, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, NULL, 'failed', 'session_busy', '{}', 0, ?, ?)`
+      ).run(execution, operation, runtimeId, scopeId, SESSION_ID, now, now);
+
+      const storeA = new RuntimeStore(a as unknown as RuntimeDatabase);
+      const storeB = new RuntimeStore(b as unknown as RuntimeDatabase);
+      const staleBusy = storeB.getOperation(operation);
+      expect(staleBusy?.receiptJson).toBe(JSON.stringify(busy));
+
+      // A's legitimate retry reaches the existing G1 settlement state.
+      a.prepare(
+        `UPDATE runtime_executions
+         SET state = 'preparing', reason_code = NULL, claim_active = 1, updated_at = ?
+         WHERE execution_id = ?`
+      ).run(now, execution);
+      a.prepare(
+        `INSERT INTO runtime_session_claims
+         (native_session_id, claim_id, kind, created_at) VALUES (?, ?, 'execution', ?)`
+      ).run(SESSION_ID, execution, now);
+      a.prepare(
+        `UPDATE runtime_operations
+         SET status = 'preparing', receipt_json = ?, updated_at = ? WHERE operation_id = ?`
+      ).run(JSON.stringify(provisional), now, operation);
+      expect(
+        storeA.settlePrePromptSessionMissing({
+          executionId: execution,
+          operationId: operation,
+          runtimeId,
+          scopeId,
+          nativeSessionId: SESSION_ID,
+          workspaceDirectory: '/d0',
+          expectedSessionPreparationId: '33333333-3333-4333-8333-333333333333',
+          expectedSessionSnapshotHash: 'snapshot',
+          expectedSessionAuthSource: undefined,
+          receipt: rejected,
+          now
+        })
+      ).toBe(true);
+      expect(storeA.getOperation(operation)?.receiptJson).toBe(JSON.stringify(rejected));
+
+      // B resumes with the old busy observation; it must not reopen or write a
+      // provisional receipt, and must return the committed rejection.
+      const reopened = storeB.tryReopenExecution({
+        executionId: execution,
+        runtimeId,
+        nativeSessionId: SESSION_ID,
+        maxActivePerRuntime: 4,
+        now,
+        operationId: operation,
+        requestHash: 'same-hash',
+        expectedOperationReceiptJson: staleBusy!.receiptJson,
+        provisionalReceipt: provisional
+      });
+      expect(reopened).toMatchObject({
+        status: 'not_reopenable',
+        operation: { operationId: operation, status: 'failed' }
+      });
+      expect(storeB.getOperation(operation)?.receiptJson).toBe(JSON.stringify(rejected));
+      expect(storeB.getExecution(execution)).toMatchObject({
+        state: 'failed',
+        claimActive: false
+      });
+      expect(storeB.getExecution(execution)?.nativeInputId).toBeUndefined();
+      expect(
+        b.prepare('SELECT * FROM runtime_session_claims WHERE native_session_id = ?').get(SESSION_ID)
+      ).toBeUndefined();
+    } finally {
+      a.close();
+      b.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
 });

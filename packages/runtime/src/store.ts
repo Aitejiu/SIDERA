@@ -1517,25 +1517,50 @@ export class RuntimeStore {
     readonly nativeSessionId?: string;
     readonly maxActivePerRuntime: number;
     readonly now: string;
+    /** Optional operation-guarded admission for a stale busy retry. */
+    readonly operationId?: string;
+    readonly requestHash?: string;
+    readonly expectedOperationReceiptJson?: string;
+    readonly provisionalReceipt?: Readonly<Record<string, unknown>>;
   }):
     | { readonly status: 'reopened' }
-    | { readonly status: 'runtime_busy' }
-    | { readonly status: 'session_busy' }
-    | { readonly status: 'not_reopenable' } {
-    return this.#db.transaction(() => {
+    | { readonly status: 'runtime_busy'; readonly operation?: RuntimeOperationRow }
+    | { readonly status: 'session_busy'; readonly operation?: RuntimeOperationRow }
+    | { readonly status: 'not_reopenable'; readonly operation?: RuntimeOperationRow } {
+    return this.#db.transaction((): { readonly status: 'reopened' } | { readonly status: 'runtime_busy'; readonly operation?: RuntimeOperationRow } | { readonly status: 'session_busy'; readonly operation?: RuntimeOperationRow } | { readonly status: 'not_reopenable'; readonly operation?: RuntimeOperationRow } => {
+      const operation =
+        input.operationId === undefined ? undefined : this.getOperation(input.operationId);
+      const operationGuard = input.operationId !== undefined;
+      const currentOperation =
+        operation === undefined ? undefined : { operation };
+      if (
+        operationGuard &&
+        (operation === undefined ||
+          operation.requestHash !== input.requestHash ||
+          operation.receiptJson !== input.expectedOperationReceiptJson)
+      ) {
+        return { status: 'not_reopenable', ...currentOperation } as const;
+      }
       const row = this.#db
         .prepare('SELECT * FROM runtime_executions WHERE execution_id = ?')
         .get(input.executionId);
-      if (!row) return { status: 'not_reopenable' } as const;
+      if (!row) return { status: 'not_reopenable', ...currentOperation } as const;
       const execution = this.#execution(record(row));
-      if (execution.state !== 'failed' || execution.nativeInputId !== undefined) {
-        return { status: 'not_reopenable' } as const;
+      if (
+        execution.state !== 'failed' ||
+        execution.nativeInputId !== undefined ||
+        execution.runtimeId !== input.runtimeId ||
+        (input.nativeSessionId !== undefined &&
+          execution.nativeSessionId !== input.nativeSessionId) ||
+        (operationGuard && execution.operationId !== input.operationId)
+      ) {
+        return { status: 'not_reopenable', ...currentOperation } as const;
       }
       if (
         this.#activeExecutionCount(input.runtimeId, input.executionId) >=
         input.maxActivePerRuntime
       ) {
-        return { status: 'runtime_busy' } as const;
+        return { status: 'runtime_busy', ...currentOperation } as const;
       }
       if (input.nativeSessionId !== undefined) {
         const otherActive = this.#db
@@ -1544,12 +1569,12 @@ export class RuntimeStore {
              WHERE native_session_id = ? AND claim_active = 1 AND execution_id <> ?`
           )
           .get(input.nativeSessionId, input.executionId);
-        if (otherActive) return { status: 'session_busy' } as const;
+        if (otherActive) return { status: 'session_busy', ...currentOperation } as const;
         const claim = this.#db
           .prepare('SELECT claim_id FROM runtime_session_claims WHERE native_session_id = ?')
           .get(input.nativeSessionId);
         if (claim !== undefined && string(record(claim).claim_id) !== input.executionId) {
-          return { status: 'session_busy' } as const;
+          return { status: 'session_busy', ...currentOperation } as const;
         }
       }
       const result = this.#db
@@ -1559,7 +1584,7 @@ export class RuntimeStore {
            WHERE execution_id = ? AND state = 'failed' AND native_input_id IS NULL`
         )
         .run(input.now, input.executionId);
-      if (result.changes !== 1) return { status: 'not_reopenable' } as const;
+      if (result.changes !== 1) return { status: 'not_reopenable', ...currentOperation } as const;
       if (input.nativeSessionId !== undefined) {
         this.#db
           .prepare(
@@ -1570,6 +1595,25 @@ export class RuntimeStore {
              WHERE runtime_session_claims.claim_id = excluded.claim_id`
           )
           .run(input.nativeSessionId, input.executionId, input.now);
+      }
+      if (operationGuard) {
+        if (input.provisionalReceipt === undefined || input.operationId === undefined) {
+          throw new Error('busy reopen provisional receipt is missing');
+        }
+        const recorded = this.#db
+          .prepare(
+            `UPDATE runtime_operations
+             SET status = 'preparing', receipt_json = ?, updated_at = ?
+             WHERE operation_id = ? AND request_hash = ? AND receipt_json IS ?`
+          )
+          .run(
+            JSON.stringify(input.provisionalReceipt),
+            input.now,
+            input.operationId,
+            input.requestHash,
+            input.expectedOperationReceiptJson
+          );
+        if (recorded.changes !== 1) throw new Error('busy reopen admission lost ownership');
       }
       return { status: 'reopened' } as const;
     })();
