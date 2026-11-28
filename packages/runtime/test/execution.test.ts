@@ -1445,6 +1445,360 @@ describe('W04B persistent execution gateway', () => {
     }
   });
 
+  it('does not classify exact 404 from a different native storage root as missing', async () => {
+    const root = temporaryDirectory();
+    const otherRoot = temporaryDirectory();
+    temporaryDirectories.push(root, otherRoot);
+    let targetSessionId = '';
+    let missing = false;
+    let sessionGets = 0;
+    const run = harness(root, {
+      hooks: {
+        beforeSessionGet(session) {
+          if (missing && session?.id === targetSessionId) {
+            sessionGets += 1;
+            return exactSessionNotFound(targetSessionId);
+          }
+          return undefined;
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const first = await start(run, runtimeId, { text: 'first storage-root turn' });
+    await waitFor(async () => {
+      const value = await run.runtime.executions.observe(first.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+    targetSessionId = first.nativeSessionRef!.sessionId;
+    missing = true;
+    await run.runtime.close();
+    const other = secondRuntime(run, otherRoot);
+    try {
+      const prompts = run.server.prompts.length;
+      const failed = await other.executions.start({
+        operationId: operationId(),
+        runtimeId,
+        workspaceDirectory: root,
+        input: { text: 'must not cross storage roots' },
+        settings: settings(),
+        nativeSessionRef: first.nativeSessionRef!
+      });
+      expect(sessionGets).toBe(1);
+      expect(run.server.prompts).toHaveLength(prompts);
+      expect(failed.status).toBe('unknown');
+      expect(failed.reasonCode).toBe('session_reconcile_not_found');
+      expect(failed.reasonCode).not.toBe('session_resume_not_found');
+      expect(
+        run.db
+          .prepare(
+            `SELECT state, claim_active FROM runtime_executions WHERE execution_id = ?`
+          )
+          .get(failed.executionId!)
+      ).toMatchObject({ state: 'unknown', claim_active: 1 });
+    } finally {
+      await other.close();
+    }
+  });
+
+  it('does not classify exact 404 when the responding process is not 2.2.7', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    let targetSessionId = '';
+    let missing = false;
+    let infoVersion = '2.2.7';
+    let baseFetch:
+      | ((input: string | URL, init?: RequestInit) => Promise<Response>)
+      | undefined;
+    const run = harness(root, {
+      fetchImpl: async (input, init = {}) => {
+        const response = await baseFetch!(input, init);
+        if (new URL(String(input)).pathname === '/api/info' && response.ok) {
+          const info = (await response.clone().json()) as Record<string, unknown>;
+          return Response.json({ ...info, version: infoVersion });
+        }
+        return response;
+      },
+      hooks: {
+        beforeSessionGet(session) {
+          if (missing && session?.id === targetSessionId) {
+            return exactSessionNotFound(targetSessionId);
+          }
+          return undefined;
+        }
+      }
+    });
+    baseFetch = run.server.fetchImpl;
+    try {
+      const runtimeId = await registered(run);
+      const first = await start(run, runtimeId, { text: 'first actual-version turn' });
+      await waitFor(async () => {
+        const value = await run.runtime.executions.observe(first.executionId!);
+        return value.state === 'succeeded' ? value : undefined;
+      });
+      targetSessionId = first.nativeSessionRef!.sessionId;
+      missing = true;
+      infoVersion = '2.3.2';
+      const failed = await run.runtime.executions.start({
+        operationId: operationId(),
+        runtimeId,
+        workspaceDirectory: root,
+        input: { text: 'must not use mutable registration version' },
+        settings: settings(),
+        nativeSessionRef: first.nativeSessionRef!
+      });
+      expect(failed.status).toBe('unknown');
+      expect(failed.reasonCode).toBe('session_reconcile_not_found');
+      expect(failed.reasonCode).not.toBe('session_resume_not_found');
+      expect(
+        run.db
+          .prepare(
+            `SELECT state, claim_active FROM runtime_executions WHERE execution_id = ?`
+          )
+          .get(failed.executionId!)
+      ).toMatchObject({ state: 'unknown', claim_active: 1 });
+    } finally {
+      await run.runtime.close();
+    }
+  });
+
+  it('does not settle exact 404 when the captured Session binding changes in flight', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    let targetSessionId = '';
+    let blockNextGet = false;
+    let blocked = false;
+    let baseFetch:
+      | ((input: string | URL, init?: RequestInit) => Promise<Response>)
+      | undefined;
+    let reachedResolve: () => void = () => undefined;
+    let releaseResolve: () => void = () => undefined;
+    const reached = new Promise<void>((resolve) => {
+      reachedResolve = resolve;
+    });
+    const released = new Promise<void>((resolve) => {
+      releaseResolve = resolve;
+    });
+    const run = harness(root, {
+      fetchImpl: async (input, init = {}) => {
+        const url = new URL(String(input));
+        const parts = url.pathname.split('/').filter(Boolean);
+        if (
+          blockNextGet &&
+          !blocked &&
+          (init.method ?? 'GET').toUpperCase() === 'GET' &&
+          parts.length === 3 &&
+          parts[0] === 'api' &&
+          parts[1] === 'session' &&
+          decodeURIComponent(parts[2]!) === targetSessionId
+        ) {
+          blocked = true;
+          reachedResolve();
+          await released;
+          return exactSessionNotFound(targetSessionId);
+        }
+        return baseFetch!(input, init);
+      }
+    });
+    baseFetch = run.server.fetchImpl;
+    try {
+      const runtimeId = await registered(run);
+      const first = await start(run, runtimeId, { text: 'first binding-race turn' });
+      await waitFor(async () => {
+        const value = await run.runtime.executions.observe(first.executionId!);
+        return value.state === 'succeeded' ? value : undefined;
+      });
+      targetSessionId = first.nativeSessionRef!.sessionId;
+      blockNextGet = true;
+      const startPromise = run.runtime.executions.start({
+        operationId: operationId(),
+        runtimeId,
+        workspaceDirectory: root,
+        input: { text: 'binding must stay captured' },
+        settings: settings(),
+        nativeSessionRef: first.nativeSessionRef!
+      });
+      await reached;
+      run.db
+        .prepare(
+          `UPDATE runtime_sessions
+           SET preparation_id = 'different-preparation', snapshot_hash = 'different-snapshot'
+           WHERE native_session_id = ?`
+        )
+        .run(targetSessionId);
+      releaseResolve();
+      const failed = await startPromise;
+      expect(failed.status).toBe('unknown');
+      expect(failed.reasonCode).toBe('session_reconcile_not_found');
+      expect(failed.reasonCode).not.toBe('session_resume_not_found');
+      expect(
+        run.db
+          .prepare(
+            `SELECT state, claim_active FROM runtime_executions WHERE execution_id = ?`
+          )
+          .get(failed.executionId!)
+      ).toMatchObject({ state: 'unknown', claim_active: 1 });
+    } finally {
+      releaseResolve();
+      await run.runtime.close();
+    }
+  });
+
+  it('returns a concurrent winner receipt instead of overwriting it after exact CAS fails', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    let targetSessionId = '';
+    let blockNextGet = false;
+    let blocked = false;
+    let baseFetch:
+      | ((input: string | URL, init?: RequestInit) => Promise<Response>)
+      | undefined;
+    let reachedResolve: () => void = () => undefined;
+    let releaseResolve: () => void = () => undefined;
+    const reached = new Promise<void>((resolve) => {
+      reachedResolve = resolve;
+    });
+    const released = new Promise<void>((resolve) => {
+      releaseResolve = resolve;
+    });
+    const run = harness(root, {
+      fetchImpl: async (input, init = {}) => {
+        const url = new URL(String(input));
+        const parts = url.pathname.split('/').filter(Boolean);
+        if (
+          blockNextGet &&
+          !blocked &&
+          (init.method ?? 'GET').toUpperCase() === 'GET' &&
+          parts.length === 3 &&
+          parts[0] === 'api' &&
+          parts[1] === 'session' &&
+          decodeURIComponent(parts[2]!) === targetSessionId
+        ) {
+          blocked = true;
+          reachedResolve();
+          await released;
+          return exactSessionNotFound(targetSessionId);
+        }
+        return baseFetch!(input, init);
+      }
+    });
+    baseFetch = run.server.fetchImpl;
+    try {
+      const runtimeId = await registered(run);
+      const first = await start(run, runtimeId, { text: 'first winner-race turn' });
+      await waitFor(async () => {
+        const value = await run.runtime.executions.observe(first.executionId!);
+        return value.state === 'succeeded' ? value : undefined;
+      });
+      targetSessionId = first.nativeSessionRef!.sessionId;
+      blockNextGet = true;
+      const operation = operationId();
+      const startPromise = run.runtime.executions.start({
+        operationId: operation,
+        runtimeId,
+        workspaceDirectory: root,
+        input: { text: 'winner must survive' },
+        settings: settings(),
+        nativeSessionRef: first.nativeSessionRef!
+      });
+      await reached;
+      const row = run.db
+        .prepare('SELECT execution_id FROM runtime_executions WHERE operation_id = ?')
+        .get(operation) as { execution_id: string };
+      const winner = {
+        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        operationId: operation,
+        status: 'rejected' as const,
+        executionId: row.execution_id,
+        reasonCode: 'concurrent_winner',
+        nativeSessionRef: first.nativeSessionRef!
+      };
+      run.db
+        .prepare(
+          `UPDATE runtime_operations SET status = 'failed', receipt_json = ? WHERE operation_id = ?`
+        )
+        .run(JSON.stringify(winner), operation);
+      run.db
+        .prepare(
+          `UPDATE runtime_executions SET state = 'failed', reason_code = 'concurrent_winner', claim_active = 0
+           WHERE execution_id = ?`
+        )
+        .run(row.execution_id);
+      run.db
+        .prepare('DELETE FROM runtime_session_claims WHERE native_session_id = ? AND claim_id = ?')
+        .run(targetSessionId, row.execution_id);
+      releaseResolve();
+      const failed = await startPromise;
+
+      expect(failed).toEqual(winner);
+      expect(await run.runtime.executions.getOperation(operation)).toEqual(winner);
+      expect(failed.reasonCode).not.toBe('session_resume_not_found');
+      expect(
+        run.db
+          .prepare('SELECT state, claim_active FROM runtime_executions WHERE execution_id = ?')
+          .get(row.execution_id)
+      ).toMatchObject({ state: 'failed', claim_active: 0 });
+    } finally {
+      releaseResolve();
+      await run.runtime.close();
+    }
+  });
+
+  it('does not treat an upstream same-name preparation error as a committed missing result', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    let failPrepare = false;
+    const owner = new LocalOwnerRuntimeAuthorizer();
+    const authorizer: RuntimeAuthorizer = {
+      authorize(action, context) {
+        if (failPrepare && action === 'prepare') {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            'fixture preparation denial',
+            'session_resume_not_found'
+          );
+        }
+        owner.authorize(action, context);
+      }
+    };
+    const run = harness(root, { authorizer });
+    try {
+      const runtimeId = await registered(run);
+      const first = await start(run, runtimeId, { text: 'first authority turn' });
+      await waitFor(async () => {
+        const value = await run.runtime.executions.observe(first.executionId!);
+        return value.state === 'succeeded' ? value : undefined;
+      });
+      failPrepare = true;
+      const requestsBefore = run.server.requests.length;
+      const operation = operationId();
+      const failed = await run.runtime.executions.start({
+        operationId: operation,
+        runtimeId,
+        workspaceDirectory: root,
+        input: { text: 'must not synthesize a missing receipt' },
+        settings: settings(),
+        nativeSessionRef: first.nativeSessionRef!
+      });
+
+      expect(failed.status).toBe('unknown');
+      expect(failed.reasonCode).toBe('execution_preparation_failed');
+      expect(failed.reasonCode).not.toBe('session_resume_not_found');
+      expect(
+        run.server.requests.slice(requestsBefore).filter((request) =>
+          request.includes('/api/session/')
+        )
+      ).toEqual([]);
+      expect(
+        run.db
+          .prepare('SELECT state, claim_active FROM runtime_executions WHERE execution_id = ?')
+          .get(failed.executionId!)
+      ).toMatchObject({ state: 'unknown', claim_active: 1 });
+      expect(await run.runtime.executions.getOperation(operation)).toEqual(failed);
+    } finally {
+      await run.runtime.close();
+    }
+  });
+
   it('does not classify the exact shape from a non-2.2.7 installation as missing', async () => {
     const root = temporaryDirectory();
     temporaryDirectories.push(root);

@@ -70,6 +70,18 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3
 const TERMINAL_STATES: ReadonlySet<string> = new Set(['succeeded', 'failed', 'interrupted']);
 const ACTIVE_STATES = new Set(['preparing', 'running', 'waiting']);
 
+/** Only the committed exact-missing transaction may produce this result. */
+class SessionResumeNotFoundSettled extends RuntimeModuleError {
+  constructor(reference: NativeSessionRef) {
+    super(
+      'runtime_unavailable',
+      'The owned native Session no longer exists.',
+      'session_resume_not_found',
+      reference
+    );
+  }
+}
+
 function assertUuid(value: unknown, field: string): asserts value is string {
   if (typeof value !== 'string' || !UUID_PATTERN.test(value)) {
     throw new RuntimeModuleError(
@@ -570,22 +582,38 @@ export class RuntimeExecutionService {
     try {
       await this.#dispatch(executionId, request, text);
     } catch (error) {
-      const reasonCode =
+      // A concurrent facade may already have committed the operation. Never
+      // replace that receipt with a late local error. A provisional retry
+      // receipt is the one local value this attempt may still finalize.
+      const committed = this.#store.getOperation(request.operationId);
+      if (committed?.receiptJson !== undefined) {
+        const receipt = this.#storedReceipt(committed);
+        if (
+          receipt.status !== 'unknown' ||
+          receipt.reasonCode !== 'operation_retry_pending'
+        ) {
+          this.#ownedExecutions.delete(executionId);
+          return receipt;
+        }
+      }
+      if (error instanceof SessionResumeNotFoundSettled) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The session-missing receipt was not persisted.',
+          'operation_receipt_missing'
+        );
+      }
+      const rawReasonCode =
         error instanceof RuntimeModuleError
           ? (error.reasonCode ?? 'execution_preparation_failed')
           : 'execution_preparation_failed';
-      if (reasonCode === 'session_resume_not_found') {
-        const operation = this.#store.getOperation(request.operationId);
-        if (operation === undefined) {
-          throw new RuntimeModuleError(
-            'runtime_unavailable',
-            'The session-missing receipt was not persisted.',
-            'operation_receipt_missing'
-          );
-        }
-        this.#ownedExecutions.delete(executionId);
-        return this.#storedReceipt(operation);
-      }
+      // The reserved reason is proof that our exact transaction committed.
+      // An upstream error carrying the same public string is only a generic
+      // preparation failure.
+      const reasonCode =
+        rawReasonCode === 'session_resume_not_found'
+          ? 'execution_preparation_failed'
+          : rawReasonCode;
       const execution = this.#store.getExecution(executionId);
       const busy = reasonCode === 'session_busy';
       const capabilityRejection = reasonCode === 'image_input_unsupported';
@@ -3200,17 +3228,22 @@ export class RuntimeExecutionService {
           : typeof (error as { readonly status?: unknown }).status === 'number'
             ? (error as { readonly status: number }).status
             : undefined;
-      if (
-        isExactSessionNotFound(error, sessionId) &&
-        this.#canSettleSessionResumeNotFound({
-          executionId,
-          request,
-          preparation,
-          owned,
-          workspaceDirectory,
-          port
-        })
-      ) {
+      let canSettle = false;
+      if (isExactSessionNotFound(error, sessionId)) {
+        try {
+          canSettle = await this.#canSettleSessionResumeNotFound({
+            executionId,
+            request,
+            preparation,
+            owned,
+            workspaceDirectory,
+            port
+          });
+        } catch {
+          canSettle = false;
+        }
+      }
+      if (canSettle) {
         const receipt = this.#receipt(request.operationId, 'rejected', {
           executionId,
           reasonCode: 'session_resume_not_found',
@@ -3225,6 +3258,9 @@ export class RuntimeExecutionService {
             scopeId: owned.scopeId,
             nativeSessionId: sessionId,
             workspaceDirectory,
+            expectedSessionPreparationId: owned.preparationId,
+            expectedSessionSnapshotHash: owned.snapshotHash,
+            expectedSessionAuthSource: owned.authSource,
             receipt: receipt as unknown as Readonly<Record<string, unknown>>,
             now: this.#now()
           });
@@ -3232,12 +3268,10 @@ export class RuntimeExecutionService {
           settled = false;
         }
         if (settled) {
-          throw new RuntimeModuleError(
-            'runtime_unavailable',
-            'The owned native Session no longer exists.',
-            'session_resume_not_found',
-            { runtimeId: owned.runtimeId, sessionId }
-          );
+          throw new SessionResumeNotFoundSettled({
+            runtimeId: owned.runtimeId,
+            sessionId
+          });
         }
       }
       throw new RuntimeModuleError(
@@ -3362,23 +3396,57 @@ export class RuntimeExecutionService {
     };
   }
 
-  #canSettleSessionResumeNotFound(input: {
+  async #canSettleSessionResumeNotFound(input: {
     readonly executionId: string;
     readonly request: RuntimeExecutionRequest;
     readonly preparation: RuntimePreparation;
     readonly owned: RuntimeSessionRow;
     readonly workspaceDirectory: string;
     readonly port: NativeExecutionPort;
-  }): boolean {
+  }): Promise<boolean> {
+    if (this.#closing || this.#dispatchInterrupted(input.executionId)) return false;
+    if (input.port.info === undefined) return false;
+    let info: { readonly version: string; readonly pid: number };
+    try {
+      info = await input.port.info();
+    } catch {
+      return false;
+    }
+    if (info.version.replace(/^v/, '') !== '2.2.7') return false;
     if (this.#closing || this.#dispatchInterrupted(input.executionId)) return false;
     if (input.port.originalProcessCurrent?.() !== true) return false;
     const installation = this.#store.getInstallation(input.request.runtimeId);
     if (installation?.kind !== 'opencode') return false;
-    if (installation.version.replace(/^v/, '') !== '2.2.7') return false;
+    if (
+      input.owned.authSource === undefined ||
+      input.preparation.runtimeId !== input.request.runtimeId ||
+      input.preparation.scopeId !== input.owned.scopeId ||
+      input.preparation.workspaceDirectory !== input.workspaceDirectory
+    ) {
+      return false;
+    }
+    const oldPreparation = this.#store.getPreparation(input.owned.preparationId);
+    const newPreparation = this.#store.getPreparation(input.preparation.preparationId);
+    if (oldPreparation === undefined || newPreparation === undefined) return false;
+    if (
+      oldPreparation.authSource !== input.owned.authSource ||
+      newPreparation.authSource !== input.owned.authSource ||
+      oldPreparation.runtimeId !== input.owned.runtimeId ||
+      oldPreparation.scopeId !== input.owned.scopeId ||
+      newPreparation.runtimeId !== input.request.runtimeId ||
+      newPreparation.scopeId !== input.owned.scopeId
+    ) {
+      return false;
+    }
+    const oldProcess = this.#store.getProcess(oldPreparation.processId);
+    const newProcess = this.#store.getProcess(newPreparation.processId);
+    if (oldProcess === undefined || newProcess === undefined) return false;
     return (
-      input.preparation.runtimeId === input.request.runtimeId &&
-      input.preparation.scopeId === input.owned.scopeId &&
-      input.preparation.workspaceDirectory === input.workspaceDirectory
+      oldProcess.runtimeId === input.owned.runtimeId &&
+      oldProcess.scopeId === input.owned.scopeId &&
+      newProcess.runtimeId === input.request.runtimeId &&
+      newProcess.scopeId === input.owned.scopeId &&
+      oldProcess.dataDir === newProcess.dataDir
     );
   }
 

@@ -969,6 +969,9 @@ export class RuntimeStore {
     readonly scopeId: string;
     readonly nativeSessionId: string;
     readonly workspaceDirectory: string;
+    readonly expectedSessionPreparationId: string;
+    readonly expectedSessionSnapshotHash: string;
+    readonly expectedSessionAuthSource?: string;
     readonly receipt: Readonly<Record<string, unknown>>;
     readonly now: string;
   }): boolean {
@@ -992,6 +995,9 @@ export class RuntimeStore {
         session.runtimeId !== input.runtimeId ||
         session.scopeId !== input.scopeId ||
         session.directory !== input.workspaceDirectory ||
+        session.preparationId !== input.expectedSessionPreparationId ||
+        session.snapshotHash !== input.expectedSessionSnapshotHash ||
+        session.authSource !== input.expectedSessionAuthSource ||
         operation === undefined ||
         operation.status !== 'preparing' ||
         operation.receiptJson !== undefined
