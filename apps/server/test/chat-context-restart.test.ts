@@ -52,19 +52,24 @@ const STOP_OPERATION_ID = 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1';
 const STOP_SECOND_OPERATION_ID = 'cccccccc-cccc-4ccc-8ccc-ccccccccccc2';
 const APPROVAL_OPERATION_ID = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd1';
 
-let catalogRuntimeId = RUNTIME_ID;
+let catalogRuntimeId: string | undefined = RUNTIME_ID;
 let catalogRunnable = true;
 let catalogArchived = false;
+let catalogRuntimeMissing = false;
 let catalogRevision = 1;
 let catalogResolveCalls = 0;
-let catalogResolveHoldAt = 0;
+let catalogInFinalHelper = false;
+let catalogHoldFinalHelperResolve = false;
+let catalogFinalHelperResolveHeld = false;
 let catalogResolveGate: Promise<void> | undefined;
 let releaseCatalogResolveGate: (() => void) | undefined;
 let catalogResolveEntered: (() => void) | undefined;
 
-function holdCatalogResolveAt(call: number): void {
+function holdCatalogFinalHelperResolve(): void {
   catalogResolveCalls = 0;
-  catalogResolveHoldAt = call;
+  catalogInFinalHelper = false;
+  catalogHoldFinalHelperResolve = true;
+  catalogFinalHelperResolveHeld = false;
   catalogResolveGate = new Promise<void>((resolve) => {
     releaseCatalogResolveGate = resolve;
   });
@@ -204,6 +209,7 @@ class ScriptedGateway implements RuntimeExecutionGateway {
 
   async getOperation(operationId: Uuid): Promise<ExecutionStartReceipt> {
     this.getOperationCalls.push(operationId);
+    catalogInFinalHelper = true;
     if (this.throwGetOperation !== undefined) throw this.throwGetOperation;
     if (this.getOperationGate !== undefined) await this.getOperationGate;
     return (
@@ -293,8 +299,14 @@ class ScriptedGateway implements RuntimeExecutionGateway {
   }
 }
 
+function catalogMissing(): string[] {
+  if (catalogRuntimeMissing) return ['runtime'];
+  return catalogRunnable ? [] : ['model'];
+}
+
 const fakeCatalog = {
   async getRole(reference: { roleId: string }) {
+    const missing = catalogMissing();
     return {
       roleId: reference.roleId,
       name: 'Developer',
@@ -304,20 +316,28 @@ const fakeCatalog = {
       updatedAt: '2026-11-28T00:00:00.000Z',
       archived: catalogArchived,
       resources: [],
-      missing: catalogRunnable ? [] : ['model'],
-      runnable: catalogRunnable,
+      missing,
+      runnable: missing.length === 0,
       revision: catalogRevision
     };
   },
   async resolveExecution(request: { roleRef: { roleId: string; revision: number } }) {
+    const runtimeId = catalogRuntimeMissing ? undefined : catalogRuntimeId;
+    const missing = catalogMissing();
+    const runnable = missing.length === 0;
     catalogResolveCalls += 1;
-    if (catalogResolveCalls === catalogResolveHoldAt) {
+    if (
+      catalogHoldFinalHelperResolve &&
+      catalogInFinalHelper &&
+      !catalogFinalHelperResolveHeld
+    ) {
+      catalogFinalHelperResolveHeld = true;
       catalogResolveEntered?.();
       await catalogResolveGate;
     }
     return {
       role: request.roleRef,
-      runtimeId: catalogRuntimeId,
+      ...(runtimeId === undefined ? {} : { runtimeId }),
       scopeId: SCOPE_ID,
       settings: {
         roleRevision: request.roleRef.revision,
@@ -329,8 +349,8 @@ const fakeCatalog = {
       },
       configHash: 'fake-config',
       fieldSources: {},
-      runnable: catalogRunnable,
-      missing: catalogRunnable ? [] : ['model']
+      runnable,
+      missing
     };
   }
 } as unknown as CatalogService;
@@ -577,9 +597,12 @@ afterEach(async () => {
   catalogRuntimeId = RUNTIME_ID;
   catalogRunnable = true;
   catalogArchived = false;
+  catalogRuntimeMissing = false;
   catalogRevision = 1;
   catalogResolveCalls = 0;
-  catalogResolveHoldAt = 0;
+  catalogInFinalHelper = false;
+  catalogHoldFinalHelperResolve = false;
+  catalogFinalHelperResolveHeld = false;
   catalogResolveGate = undefined;
   releaseCatalogResolveGate = undefined;
   catalogResolveEntered = undefined;
@@ -1150,7 +1173,7 @@ describe('W13-C2 Chat explicit context restart', () => {
 
   it('does not commit after Chat close while the final Catalog validation resumes', async () => {
     const fixture = await prepareRejectedChat();
-    holdCatalogResolveAt(2);
+    holdCatalogFinalHelperResolve();
     const entered = waitForCatalogResolveEntered();
     const pending = fixture.workbench.modules.chat.service.restartContext(
       fixture.chatId,
@@ -1241,7 +1264,7 @@ describe('W13-C2 Chat explicit context restart', () => {
 
   it('rejects a role revision change during the final Catalog validation', async () => {
     const fixture = await prepareRejectedChat();
-    holdCatalogResolveAt(2);
+    holdCatalogFinalHelperResolve();
     const entered = waitForCatalogResolveEntered();
     const pending = inject(
       fixture.workbench,
@@ -1266,6 +1289,92 @@ describe('W13-C2 Chat explicit context restart', () => {
     );
     expect(retried.statusCode).toBe(200);
     expect(retried.json().data.status).toBe('accepted');
+  });
+
+  it('rejects a runtime-config loss during the final Catalog resolve', async () => {
+    const fixture = await prepareRejectedChat();
+    holdCatalogFinalHelperResolve();
+    const entered = waitForCatalogResolveEntered();
+    const pending = inject(
+      fixture.workbench,
+      'POST',
+      `/api/chats/${fixture.chatId}/context-restart`,
+      restartBody(fixture)
+    );
+    await entered;
+    catalogRuntimeMissing = true;
+    catalogRuntimeId = undefined;
+    releaseCatalogResolve();
+    const response = await pending;
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error).toBe('runtime_incompatible');
+    assertNoBoundary(fixture.workbench, fixture, fixture.chatRevision);
+
+    catalogRuntimeMissing = false;
+    catalogRuntimeId = RUNTIME_ID;
+    const retried = await inject(
+      fixture.workbench,
+      'POST',
+      `/api/chats/${fixture.chatId}/context-restart`,
+      restartBody(fixture)
+    );
+    expect(retried.statusCode).toBe(200);
+    expect(retried.json().data.status).toBe('accepted');
+    const resolveCalls = catalogResolveCalls;
+    const runtimeReads = fixture.gateway.getOperationCalls.length;
+    const replay = await inject(
+      fixture.workbench,
+      'POST',
+      `/api/chats/${fixture.chatId}/context-restart`,
+      restartBody(fixture)
+    );
+    expect(replay.statusCode).toBe(200);
+    expect(replay.json().data.status).toBe('duplicate');
+    expect(catalogResolveCalls).toBe(resolveCalls);
+    expect(fixture.gateway.getOperationCalls).toHaveLength(runtimeReads);
+  });
+
+  it('rejects a switch to another runnable installation during the final Catalog resolve', async () => {
+    const fixture = await prepareRejectedChat();
+    holdCatalogFinalHelperResolve();
+    const entered = waitForCatalogResolveEntered();
+    const pending = inject(
+      fixture.workbench,
+      'POST',
+      `/api/chats/${fixture.chatId}/context-restart`,
+      restartBody(fixture)
+    );
+    await entered;
+    catalogRuntimeId = OTHER_RUNTIME_ID;
+    catalogRuntimeMissing = false;
+    catalogRunnable = true;
+    releaseCatalogResolve();
+    const response = await pending;
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error).toBe('runtime_incompatible');
+    assertNoBoundary(fixture.workbench, fixture, fixture.chatRevision);
+
+    catalogRuntimeId = RUNTIME_ID;
+    const retried = await inject(
+      fixture.workbench,
+      'POST',
+      `/api/chats/${fixture.chatId}/context-restart`,
+      restartBody(fixture)
+    );
+    expect(retried.statusCode).toBe(200);
+    expect(retried.json().data.status).toBe('accepted');
+    const resolveCalls = catalogResolveCalls;
+    const runtimeReads = fixture.gateway.getOperationCalls.length;
+    const replay = await inject(
+      fixture.workbench,
+      'POST',
+      `/api/chats/${fixture.chatId}/context-restart`,
+      restartBody(fixture)
+    );
+    expect(replay.statusCode).toBe(200);
+    expect(replay.json().data.status).toBe('duplicate');
+    expect(catalogResolveCalls).toBe(resolveCalls);
+    expect(fixture.gateway.getOperationCalls).toHaveLength(runtimeReads);
   });
 
   it('clears a plain stop owner when terminal settlement finalizes the stop', async () => {

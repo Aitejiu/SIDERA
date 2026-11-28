@@ -1119,7 +1119,66 @@ export class ChatServiceImpl implements ChatService {
         'context_evidence_stale'
       );
     }
-    return { role: currentRole, assignment };
+    if (!currentRole.runnable) {
+      const runtimeMissing = currentRole.missing.some(
+        (entry) => entry === 'runtime' || entry.startsWith('runtime-')
+      );
+      throw new ChatModuleError(
+        runtimeMissing ? 'runtime_incompatible' : 'role_not_runnable',
+        runtimeMissing
+          ? 'The current role installation is no longer confirmed.'
+          : 'The current role is no longer runnable.',
+        runtimeMissing ? 'runtime_incompatible' : 'role_not_runnable'
+      );
+    }
+    // The first resolve snapshot may predate a Runtime-config change at the
+    // same role revision. Resolve the current revision once more and require
+    // the installation to remain the exact G1/old-binding runtime.
+    let currentAssignment: Awaited<ReturnType<ChatCatalogPort['resolveExecution']>>;
+    try {
+      currentAssignment = await this.#catalog.resolveExecution({
+        roleRef: { roleId: currentRole.roleId, revision: currentRole.revision }
+      });
+      this.#assertOpen();
+    } catch {
+      if (this.#closed) {
+        throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
+      }
+      throw new ChatModuleError(
+        'role_not_runnable',
+        'The current role cannot be resolved.',
+        'role_not_runnable'
+      );
+    }
+    if (
+      currentAssignment.role.roleId !== roleId ||
+      currentAssignment.role.revision !== currentRole.revision
+    ) {
+      throw new ChatModuleError(
+        'chat_busy',
+        'The current role identity changed.',
+        'context_evidence_stale'
+      );
+    }
+    if (
+      currentAssignment.runtimeId === undefined ||
+      runtimeInstallationMissing(currentAssignment) ||
+      currentAssignment.runtimeId !== expectedRuntimeId
+    ) {
+      throw new ChatModuleError(
+        'runtime_incompatible',
+        'The current role installation changed during validation.',
+        'runtime_incompatible'
+      );
+    }
+    if (!currentAssignment.runnable || currentAssignment.settings.model === undefined) {
+      throw new ChatModuleError(
+        'role_not_runnable',
+        'The current role is not runnable.',
+        'role_not_runnable'
+      );
+    }
+    return { role: currentRole, assignment: currentAssignment };
   }
 
   async #assertImageAdmission(
