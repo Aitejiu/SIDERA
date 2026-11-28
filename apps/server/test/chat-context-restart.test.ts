@@ -55,12 +55,40 @@ const APPROVAL_OPERATION_ID = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd1';
 let catalogRuntimeId = RUNTIME_ID;
 let catalogRunnable = true;
 let catalogArchived = false;
+let catalogRevision = 1;
+let catalogResolveCalls = 0;
+let catalogResolveHoldAt = 0;
+let catalogResolveGate: Promise<void> | undefined;
+let releaseCatalogResolveGate: (() => void) | undefined;
+let catalogResolveEntered: (() => void) | undefined;
+
+function holdCatalogResolveAt(call: number): void {
+  catalogResolveCalls = 0;
+  catalogResolveHoldAt = call;
+  catalogResolveGate = new Promise<void>((resolve) => {
+    releaseCatalogResolveGate = resolve;
+  });
+  catalogResolveEntered = undefined;
+}
+
+function releaseCatalogResolve(): void {
+  releaseCatalogResolveGate?.();
+  releaseCatalogResolveGate = undefined;
+  catalogResolveGate = undefined;
+}
+
+function waitForCatalogResolveEntered(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    catalogResolveEntered = resolve;
+  });
+}
 
 const temporaryDirectories: string[] = [];
 const openApps = new Set<WorkbenchApp>();
 
 class ScriptedGateway implements RuntimeExecutionGateway {
   readonly starts: RuntimeExecutionRequest[] = [];
+  readonly interrupts: Array<{ executionId: string; operationId: string }> = [];
   readonly getOperationCalls: string[] = [];
   readonly operationReceipts = new Map<string, ExecutionStartReceipt>();
   readonly states = new Map<string, ExecutionState>();
@@ -78,6 +106,8 @@ class ScriptedGateway implements RuntimeExecutionGateway {
   getOperationGate: Promise<void> | undefined;
   releaseGetOperationGate: (() => void) | undefined;
   throwGetOperation: Error | undefined;
+  startGate: Promise<void> | undefined;
+  releaseStartGate: (() => void) | undefined;
 
   holdNextGetOperation(): void {
     this.getOperationGate = new Promise<void>((resolve) => {
@@ -114,8 +144,25 @@ class ScriptedGateway implements RuntimeExecutionGateway {
     this.states.set(executionId, status === 'pending' ? 'waiting' : 'running');
   }
 
+  holdNextStart(): void {
+    this.startGate = new Promise<void>((resolve) => {
+      this.releaseStartGate = resolve;
+    });
+  }
+
+  releaseNextStart(): void {
+    this.releaseStartGate?.();
+    this.releaseStartGate = undefined;
+    this.startGate = undefined;
+  }
+
   async start(request: RuntimeExecutionRequest): Promise<ExecutionStartReceipt> {
     this.starts.push(request);
+    if (this.startGate !== undefined) {
+      const gate = this.startGate;
+      this.startGate = undefined;
+      await gate;
+    }
     const next = this.script.shift();
     if (next === undefined) throw new Error('unscripted Runtime start');
     if (next.kind === 'busy') {
@@ -200,7 +247,8 @@ class ScriptedGateway implements RuntimeExecutionGateway {
     };
   }
 
-  async interrupt(_executionId: Uuid, operationId: Uuid): Promise<StopReceipt> {
+  async interrupt(executionId: Uuid, operationId: Uuid): Promise<StopReceipt> {
+    this.interrupts.push({ executionId, operationId });
     return { operationId, status: 'accepted' };
   }
 
@@ -252,16 +300,21 @@ const fakeCatalog = {
       name: 'Developer',
       description: 'engineering role',
       instructions: 'do the work',
-      revision: 1,
       createdAt: '2026-11-28T00:00:00.000Z',
       updatedAt: '2026-11-28T00:00:00.000Z',
       archived: catalogArchived,
       resources: [],
       missing: catalogRunnable ? [] : ['model'],
-      runnable: catalogRunnable
+      runnable: catalogRunnable,
+      revision: catalogRevision
     };
   },
   async resolveExecution(request: { roleRef: { roleId: string; revision: number } }) {
+    catalogResolveCalls += 1;
+    if (catalogResolveCalls === catalogResolveHoldAt) {
+      catalogResolveEntered?.();
+      await catalogResolveGate;
+    }
     return {
       role: request.roleRef,
       runtimeId: catalogRuntimeId,
@@ -524,6 +577,12 @@ afterEach(async () => {
   catalogRuntimeId = RUNTIME_ID;
   catalogRunnable = true;
   catalogArchived = false;
+  catalogRevision = 1;
+  catalogResolveCalls = 0;
+  catalogResolveHoldAt = 0;
+  catalogResolveGate = undefined;
+  releaseCatalogResolveGate = undefined;
+  catalogResolveEntered = undefined;
   for (const workbench of openApps) {
     await workbench.close();
   }
@@ -1087,6 +1146,179 @@ describe('W13-C2 Chat explicit context restart', () => {
     );
     expect(retried.statusCode).toBe(200);
     expect(retried.json().data.status).toBe('accepted');
+  });
+
+  it('does not commit after Chat close while the final Catalog validation resumes', async () => {
+    const fixture = await prepareRejectedChat();
+    holdCatalogResolveAt(2);
+    const entered = waitForCatalogResolveEntered();
+    const pending = fixture.workbench.modules.chat.service.restartContext(
+      fixture.chatId,
+      {
+        operationId: RESTART_OPERATION_ID,
+        expectedRevision: fixture.chatRevision,
+        expectedNativeSessionRef: fixture.oldRef,
+        expectedDirectory: fixture.workspace,
+        unavailableInputId: fixture.rejectedInputId
+      }
+    );
+    await entered;
+    releaseCatalogResolve();
+    await fixture.workbench.modules.chat.close();
+    await expect(pending).rejects.toMatchObject({ code: 'chat_closed' });
+    assertNoBoundary(fixture.workbench, fixture, fixture.chatRevision);
+    await closeApp(fixture.workbench);
+  });
+
+  it('does not pause an owned turn when a later pending message is withdrawn', async () => {
+    const fixture = await prepareRejectedChat();
+    const boundary = await inject(
+      fixture.workbench,
+      'POST',
+      `/api/chats/${fixture.chatId}/context-restart`,
+      restartBody(fixture)
+    );
+    expect(boundary.statusCode).toBe(200);
+    const ownedInputId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaab';
+    await inject(fixture.workbench, 'POST', `/api/chats/${fixture.chatId}/inputs`, {
+      inputId: ownedInputId,
+      kind: 'message',
+      text: 'owned turn'
+    });
+    fixture.gateway.holdNextStart();
+    fixture.gateway.script.push({ kind: 'busy' });
+    fixture.gateway.script.push({
+      kind: 'accepted',
+      executionId: NEW_EXECUTION_ID,
+      sessionId: NEW_SESSION_ID
+    });
+    const resumed = await inject(
+      fixture.workbench,
+      'POST',
+      `/api/chats/${fixture.chatId}/resume`,
+      {}
+    );
+    expect(resumed.statusCode).toBe(200);
+    await waitFor(async () => {
+      const input = (
+        await inject(
+          fixture.workbench,
+          'GET',
+          `/api/chats/${fixture.chatId}/inputs/${ownedInputId}`
+        )
+      ).json().data;
+      return input.status === 'preparing' ? true : undefined;
+    });
+    const laterInputId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaac';
+    await inject(fixture.workbench, 'POST', `/api/chats/${fixture.chatId}/inputs`, {
+      inputId: laterInputId,
+      kind: 'message',
+      text: 'later queued message'
+    });
+    const laterView = (
+      await inject(
+        fixture.workbench,
+        'GET',
+        `/api/chats/${fixture.chatId}/inputs/${laterInputId}`
+      )
+    ).json().data;
+    const withdrawn = await inject(
+      fixture.workbench,
+      'POST',
+      `/api/chats/${fixture.chatId}/inputs/${laterInputId}/withdraw`,
+      { expectedRevision: laterView.revision }
+    );
+    expect(withdrawn.statusCode).toBe(200);
+    const ownedRow = chatRow(fixture.workbench, fixture.chatId);
+    expect(Number(ownedRow.queue_paused)).toBe(0);
+    expect(ownedRow.current_input_id).toBe(ownedInputId);
+
+    fixture.gateway.releaseNextStart();
+    await waitFor(async () => (fixture.gateway.starts.length === 4 ? true : undefined));
+    expect(fixture.gateway.starts[2]!.input.text).toBe('owned turn');
+    expect(fixture.gateway.starts[3]!.input.text).toBe('owned turn');
+  });
+
+  it('rejects a role revision change during the final Catalog validation', async () => {
+    const fixture = await prepareRejectedChat();
+    holdCatalogResolveAt(2);
+    const entered = waitForCatalogResolveEntered();
+    const pending = inject(
+      fixture.workbench,
+      'POST',
+      `/api/chats/${fixture.chatId}/context-restart`,
+      restartBody(fixture)
+    );
+    await entered;
+    catalogRevision = 2;
+    releaseCatalogResolve();
+    const response = await pending;
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error).toBe('context_evidence_stale');
+    assertNoBoundary(fixture.workbench, fixture, fixture.chatRevision);
+
+    catalogRevision = 1;
+    const retried = await inject(
+      fixture.workbench,
+      'POST',
+      `/api/chats/${fixture.chatId}/context-restart`,
+      restartBody(fixture)
+    );
+    expect(retried.statusCode).toBe(200);
+    expect(retried.json().data.status).toBe('accepted');
+  });
+
+  it('clears a plain stop owner when terminal settlement finalizes the stop', async () => {
+    const dataDir = temporaryDirectory();
+    const workspace = path.join(dataDir, 'workspace');
+    mkdirSync(workspace, { recursive: true });
+    const gateway = new ScriptedGateway();
+    gateway.script.push({
+      kind: 'accepted',
+      executionId: FIRST_EXECUTION_ID,
+      sessionId: OLD_SESSION_ID
+    });
+    const workbench = await app(dataDir, gateway);
+    const chat = (
+      await inject(workbench, 'POST', '/api/chats', {
+        roleId: ROLE_ID,
+        title: 'Terminal stop owner',
+        directory: workspace
+      })
+    ).json().data;
+    await inject(workbench, 'POST', `/api/chats/${chat.chatId}/inputs`, {
+      inputId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaad',
+      kind: 'message',
+      text: 'running turn'
+    });
+    await waitFor(async () => (gateway.starts.length === 1 ? true : undefined));
+    await waitFor(async () => {
+      const current = (await inject(workbench, 'GET', `/api/chats/${chat.chatId}`)).json().data;
+      return current.currentExecutionId === FIRST_EXECUTION_ID ? true : undefined;
+    });
+    const stopped = await inject(workbench, 'POST', `/api/chats/${chat.chatId}/stop`, {
+      operationId: STOP_OPERATION_ID
+    });
+    expect(stopped.statusCode).toBe(202);
+    await waitFor(async () => (gateway.interrupts.length === 1 ? true : undefined));
+    gateway.states.set(FIRST_EXECUTION_ID, 'succeeded');
+    await waitFor(async () => {
+      const row = chatRow(workbench, chat.chatId);
+      const control = controlRows(workbench, chat.chatId, 'stop').find(
+        (entry) => entry.operation_id === STOP_OPERATION_ID
+      );
+      return row.stop_operation_id === null && control?.status === 'stopped'
+        ? true
+        : undefined;
+    });
+    const control = controlRows(workbench, chat.chatId, 'stop').find(
+      (entry) => entry.operation_id === STOP_OPERATION_ID
+    );
+    expect(JSON.parse(String(control?.receipt_json))).toMatchObject({
+      operationId: STOP_OPERATION_ID,
+      status: 'stopped',
+      reasonCode: 'execution_terminal'
+    });
   });
 
   it('rejects pending work, an active stop turn and archived chats without side effects', async () => {

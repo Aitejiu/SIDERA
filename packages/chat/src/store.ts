@@ -1095,6 +1095,7 @@ export class ChatStore {
           `UPDATE chat_chats
            SET queue_paused = 1, dispatch_after = NULL, revision = revision + 1, updated_at = ?
            WHERE chat_id = ? AND queue_paused = 0 AND native_session_ref_json IS NULL
+             AND current_input_id IS NULL AND current_execution_id IS NULL
              AND EXISTS (
                SELECT 1 FROM chat_controls c
                WHERE c.chat_id = chat_chats.chat_id AND c.kind = 'context_restart'
@@ -1102,7 +1103,9 @@ export class ChatStore {
              )
              AND NOT EXISTS (
                SELECT 1 FROM chat_inputs i
-               WHERE i.chat_id = chat_chats.chat_id AND i.status = 'pending'
+               WHERE i.chat_id = chat_chats.chat_id
+                 AND i.status IN
+                   ('pending','preparing','accepted','waiting','running','unknown')
                  AND i.queue_order < ?
              )`
         )
@@ -2313,6 +2316,9 @@ export class ChatStore {
                WHERE operation_id = ?`
             )
             .run(JSON.stringify(nextReceipt), now, control.operationId);
+        }
+        if (receipt === undefined) {
+          this.#clearStopOperationIfCurrent(input.chatId, control.operationId, now);
         }
       }
       return {

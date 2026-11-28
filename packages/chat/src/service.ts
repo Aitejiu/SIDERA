@@ -941,6 +941,10 @@ export class ChatServiceImpl implements ChatService {
     // installation after the Runtime read; this is the last async boundary
     // before the atomic commit.
     await this.#resolveContextRestartAssignment(chat.roleId, expectedRef.runtimeId);
+    // The helper checks open before it returns, but the caller resumes after
+    // that promise. Close is synchronous with the following transaction; this
+    // final gate prevents a boundary from committing after Chat.close().
+    this.#assertOpen();
 
     let outcome: import('./store.js').ContextRestartStoreResult;
     try {
@@ -1074,7 +1078,48 @@ export class ChatServiceImpl implements ChatService {
         'role_not_runnable'
       );
     }
-    return { role, assignment };
+    // resolveExecution resolves the exact role revision captured above. A
+    // concurrent role revision change after that read must not be mistaken for
+    // current evidence; re-read the role and require the same revision.
+    let currentRole: Awaited<ReturnType<ChatCatalogPort['getRole']>>;
+    try {
+      currentRole = await this.#catalog.getRole({ roleId });
+      this.#assertOpen();
+    } catch (error) {
+      if (this.#closed) {
+        throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
+      }
+      if (errorReason(error, '') === 'role_not_found') {
+        throw new ChatModuleError('role_not_found', 'The current role was not found.', 'role_not_found');
+      }
+      throw new ChatModuleError(
+        'role_not_runnable',
+        'The current role could not be read.',
+        'role_not_runnable'
+      );
+    }
+    if (currentRole.roleId !== roleId) {
+      throw new ChatModuleError(
+        'chat_busy',
+        'The current role identity changed.',
+        'context_evidence_stale'
+      );
+    }
+    if (currentRole.archived) {
+      throw new ChatModuleError(
+        'role_not_runnable',
+        'The current role is archived.',
+        'role_archived'
+      );
+    }
+    if (currentRole.revision !== role.revision) {
+      throw new ChatModuleError(
+        'chat_busy',
+        'The current role revision changed during validation.',
+        'context_evidence_stale'
+      );
+    }
+    return { role: currentRole, assignment };
   }
 
   async #assertImageAdmission(
