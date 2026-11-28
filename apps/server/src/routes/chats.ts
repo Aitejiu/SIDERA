@@ -209,6 +209,42 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
     };
   });
 
+  app.post('/api/chats/:chatId/context-restart', async (request) => {
+    const body = bodyObject(request.body);
+    assertKeys(body, [
+      'operationId',
+      'expectedRevision',
+      'expectedNativeSessionRef',
+      'expectedDirectory',
+      'unavailableInputId'
+    ]);
+    const reference = body.expectedNativeSessionRef;
+    if (typeof reference !== 'object' || reference === null || Array.isArray(reference)) {
+      throw new ChatModuleError(
+        'invalid_request',
+        "'expectedNativeSessionRef' must be an object.",
+        'invalid_request'
+      );
+    }
+    const rawReference = reference as Record<string, unknown>;
+    assertKeys(rawReference, ['runtimeId', 'sessionId']);
+    return {
+      data: await service.restartContext(
+        string((request.params as { chatId?: string }).chatId, 'chatId'),
+        {
+          operationId: uuid(body.operationId, 'operationId'),
+          expectedRevision: revision(body.expectedRevision),
+          expectedNativeSessionRef: {
+            runtimeId: uuid(rawReference.runtimeId, 'expectedNativeSessionRef.runtimeId'),
+            sessionId: string(rawReference.sessionId, 'expectedNativeSessionRef.sessionId')
+          },
+          expectedDirectory: string(body.expectedDirectory, 'expectedDirectory'),
+          unavailableInputId: uuid(body.unavailableInputId, 'unavailableInputId')
+        }
+      )
+    };
+  });
+
   app.post('/api/chats/:chatId/inputs', async (request, reply) => {
     const body = bodyObject(request.body);
     assertKeys(body, ['inputId', 'kind', 'text', 'projectRefs', 'attachmentIds']);

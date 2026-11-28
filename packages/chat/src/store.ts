@@ -1,6 +1,7 @@
 import type {
   ChatDatabase,
   ChatApprovalReplyReceipt,
+  ChatContextRestartReceipt,
   ChatInputStatus,
   ChatLocalCommandName,
   ChatLocalCommandReceipt,
@@ -141,6 +142,27 @@ export type RoleSwitchStoreResult =
       readonly reasonCode: 'chat_busy' | 'queue_not_empty' | 'unknown_pending' | 'control_pending';
     }
   | { readonly status: 'session_unverified' };
+
+export type ContextRestartStoreResult =
+  | {
+      readonly status: 'accepted';
+      readonly receipt: ChatContextRestartReceipt;
+      readonly record: ChatRecord;
+    }
+  | { readonly status: 'duplicate'; readonly receipt: ChatContextRestartReceipt }
+  | { readonly status: 'conflict' }
+  | { readonly status: 'missing' }
+  | { readonly status: 'archived' }
+  | { readonly status: 'revision' }
+  | { readonly status: 'not_paused' }
+  | {
+      readonly status: 'busy';
+      readonly reasonCode: 'context_busy' | 'queue_not_empty' | 'control_pending';
+    }
+  | {
+      readonly status: 'stale';
+      readonly reasonCode: 'context_evidence_stale' | 'native_session_missing';
+    };
 
 const TERMINAL_EXECUTION_STATES: ReadonlySet<string> = new Set([
   'succeeded',
@@ -376,6 +398,101 @@ export function parseRoleSwitchReceipt(
         receipt.chatId !== expected.chatId ||
         receipt.toRoleId !== expected.toRoleId ||
         receipt.revision !== expected.revision)
+    ) {
+      return undefined;
+    }
+    return receipt;
+  } catch {
+    return undefined;
+  }
+}
+
+export interface ContextRestartReceiptBinding {
+  readonly operationId: string;
+  readonly chatId: string;
+  readonly revision: number;
+  readonly fromNativeSessionRef: { readonly runtimeId: string; readonly sessionId: string };
+  readonly unavailableInputId: string;
+  readonly unavailableExecutionId?: string;
+  readonly roleId?: string;
+  readonly runtimeId?: string;
+  readonly directory?: string;
+}
+
+export function parseContextRestartReceipt(
+  value: string | undefined,
+  expected?: ContextRestartReceiptBinding
+): ChatContextRestartReceipt | undefined {
+  if (value === undefined) return undefined;
+  try {
+    const raw = JSON.parse(value) as Partial<ChatContextRestartReceipt> | null;
+    if (
+      raw === null ||
+      typeof raw.operationId !== 'string' ||
+      raw.operationId === '' ||
+      typeof raw.chatId !== 'string' ||
+      raw.chatId === '' ||
+      (raw.status !== 'accepted' && raw.status !== 'duplicate') ||
+      typeof raw.revision !== 'number' ||
+      !Number.isInteger(raw.revision) ||
+      raw.revision < 1 ||
+      raw.fromNativeSessionRef === null ||
+      typeof raw.fromNativeSessionRef !== 'object' ||
+      typeof raw.fromNativeSessionRef.runtimeId !== 'string' ||
+      raw.fromNativeSessionRef.runtimeId === '' ||
+      typeof raw.fromNativeSessionRef.sessionId !== 'string' ||
+      raw.fromNativeSessionRef.sessionId === '' ||
+      typeof raw.unavailableInputId !== 'string' ||
+      raw.unavailableInputId === '' ||
+      typeof raw.unavailableExecutionId !== 'string' ||
+      raw.unavailableExecutionId === '' ||
+      typeof raw.boundarySequence !== 'number' ||
+      !Number.isInteger(raw.boundarySequence) ||
+      raw.boundarySequence < 1 ||
+      typeof raw.roleId !== 'string' ||
+      raw.roleId === '' ||
+      typeof raw.runtimeId !== 'string' ||
+      raw.runtimeId === '' ||
+      typeof raw.directory !== 'string' ||
+      raw.directory === '' ||
+      raw.reasonCode !== 'session_resume_not_found' ||
+      raw.queuePaused !== true ||
+      raw.next !== 'explicit_input_and_resume'
+    ) {
+      return undefined;
+    }
+    const receipt: ChatContextRestartReceipt = {
+      operationId: raw.operationId,
+      chatId: raw.chatId,
+      status: raw.status,
+      revision: raw.revision,
+      fromNativeSessionRef: {
+        runtimeId: raw.fromNativeSessionRef.runtimeId,
+        sessionId: raw.fromNativeSessionRef.sessionId
+      },
+      unavailableInputId: raw.unavailableInputId,
+      unavailableExecutionId: raw.unavailableExecutionId,
+      boundarySequence: raw.boundarySequence,
+      roleId: raw.roleId,
+      runtimeId: raw.runtimeId,
+      directory: raw.directory,
+      reasonCode: 'session_resume_not_found',
+      queuePaused: true,
+      next: 'explicit_input_and_resume'
+    };
+    if (
+      expected !== undefined &&
+      (receipt.operationId !== expected.operationId ||
+        receipt.chatId !== expected.chatId ||
+        receipt.revision !== expected.revision ||
+        receipt.fromNativeSessionRef.runtimeId !== expected.fromNativeSessionRef.runtimeId ||
+        receipt.fromNativeSessionRef.sessionId !== expected.fromNativeSessionRef.sessionId ||
+        receipt.unavailableInputId !== expected.unavailableInputId ||
+        (expected.unavailableExecutionId !== undefined &&
+          receipt.unavailableExecutionId !== expected.unavailableExecutionId) ||
+        (expected.roleId !== undefined && receipt.roleId !== expected.roleId) ||
+        (expected.runtimeId !== undefined && receipt.runtimeId !== expected.runtimeId) ||
+        (expected.directory !== undefined && receipt.directory !== expected.directory))
     ) {
       return undefined;
     }
@@ -2406,6 +2523,379 @@ export class ChatStore {
   getControl(operationId: string): ChatControlRow | undefined {
     const row = this.#db.prepare('SELECT * FROM chat_controls WHERE operation_id = ?').get(operationId);
     return row === undefined ? undefined : controlRow(row);
+  }
+
+  latestInput(chatId: string): ChatInputRow | undefined {
+    const row = this.#db
+      .prepare(
+        `SELECT * FROM chat_inputs
+         WHERE chat_id = ?
+         ORDER BY queue_order DESC LIMIT 1`
+      )
+      .get(chatId);
+    return row === undefined ? undefined : this.#withRefs(inputRow(row));
+  }
+
+  resumeAfterContextRestart(chatId: string): ChatRow | undefined {
+    return this.#db.transaction((): ChatRow | undefined => {
+      const chat = this.getChat(chatId);
+      if (
+        chat === undefined ||
+        chat.status !== 'active' ||
+        !chat.queuePaused ||
+        chat.nativeSessionRef !== undefined ||
+        chat.currentInputId !== undefined ||
+        chat.currentExecutionId !== undefined ||
+        chat.currentExecutionState !== undefined ||
+        chat.stopOperationId !== undefined
+      ) {
+        return undefined;
+      }
+      if (this.latestContextRestart(chatId) === undefined) return undefined;
+      const now = this.#now();
+      // The conditional EXISTS closes the withdrawal/insert race: only the
+      // earliest pending input, and only when it is an ordinary message, can
+      // unlock the queue after an explicit boundary.
+      const updated = this.#db
+        .prepare(
+          `UPDATE chat_chats
+           SET queue_paused = 0, revision = revision + 1, updated_at = ?
+           WHERE chat_id = ? AND revision = ? AND status = 'active' AND queue_paused = 1
+             AND native_session_ref_json IS NULL AND current_input_id IS NULL
+             AND current_execution_id IS NULL AND current_execution_state IS NULL
+             AND stop_operation_id IS NULL
+             AND EXISTS (
+               SELECT 1 FROM chat_controls c
+               WHERE c.chat_id = ? AND c.kind = 'context_restart' AND c.status = 'accepted'
+             )
+             AND EXISTS (
+               SELECT 1 FROM chat_inputs i
+               WHERE i.chat_id = ? AND i.status = 'pending' AND i.kind = 'message'
+                 AND NOT EXISTS (
+                   SELECT 1 FROM chat_inputs p
+                   WHERE p.chat_id = i.chat_id AND p.status = 'pending'
+                     AND p.queue_order < i.queue_order
+                 )
+             )`
+        )
+        .run(now, chatId, chat.revision, chatId, chatId);
+      if (updated.changes !== 1) return undefined;
+      return this.getChat(chatId);
+    })();
+  }
+
+  latestContextRestart(
+    chatId: string
+  ): { readonly operationId: string; readonly receipt?: ChatContextRestartReceipt } | undefined {
+    const row = this.#db
+      .prepare(
+        `SELECT * FROM chat_controls
+         WHERE chat_id = ? AND kind = 'context_restart' AND status = 'accepted'
+         ORDER BY rowid DESC LIMIT 1`
+      )
+      .get(chatId);
+    if (row === undefined) return undefined;
+    const control = controlRow(row);
+    return {
+      operationId: control.operationId,
+      ...(control.receiptJson === undefined
+        ? {}
+        : { receipt: parseContextRestartReceipt(control.receiptJson) })
+    };
+  }
+
+  contextRestartReplay(input: {
+    readonly operationId: string;
+    readonly chatId: string;
+    readonly requestHash: string;
+    readonly expectedRevision: number;
+    readonly expectedNativeSessionRef: { readonly runtimeId: string; readonly sessionId: string };
+    readonly expectedDirectory: string;
+    readonly unavailableInputId: string;
+    readonly runtimeId: string;
+  }):
+    | { readonly status: 'none' }
+    | { readonly status: 'duplicate'; readonly receipt: ChatContextRestartReceipt }
+    | { readonly status: 'conflict' } {
+    const existing = this.getControl(input.operationId);
+    if (existing === undefined) return { status: 'none' };
+    const replay = this.#inspectContextRestart(existing, {
+      ...input,
+      revision: input.expectedRevision + 1
+    });
+    return replay;
+  }
+
+  #inspectContextRestart(
+    existing: ChatControlRow,
+    expected: {
+      readonly operationId: string;
+      readonly chatId: string;
+      readonly requestHash: string;
+      readonly revision: number;
+      readonly expectedNativeSessionRef: { readonly runtimeId: string; readonly sessionId: string };
+      readonly expectedDirectory: string;
+      readonly unavailableInputId: string;
+      readonly unavailableExecutionId?: string;
+      readonly roleId?: string;
+      readonly runtimeId: string;
+    }
+  ):
+    | { readonly status: 'duplicate'; readonly receipt: ChatContextRestartReceipt }
+    | { readonly status: 'conflict' } {
+    if (
+      existing.kind !== 'context_restart' ||
+      existing.chatId !== expected.chatId ||
+      existing.requestHash !== expected.requestHash
+    ) {
+      return { status: 'conflict' };
+    }
+    const receipt = parseContextRestartReceipt(existing.receiptJson, {
+      operationId: expected.operationId,
+      chatId: expected.chatId,
+      revision: expected.revision,
+      fromNativeSessionRef: expected.expectedNativeSessionRef,
+      unavailableInputId: expected.unavailableInputId,
+      ...(expected.unavailableExecutionId === undefined
+        ? {}
+        : { unavailableExecutionId: expected.unavailableExecutionId }),
+      ...(expected.roleId === undefined ? {} : { roleId: expected.roleId }),
+      runtimeId: expected.runtimeId,
+      directory: expected.expectedDirectory
+    });
+    if (receipt === undefined) return { status: 'conflict' };
+    return { status: 'duplicate', receipt: { ...receipt, status: 'duplicate' } };
+  }
+
+  restartContext(input: {
+    readonly operationId: string;
+    readonly chatId: string;
+    readonly requestHash: string;
+    readonly expectedRevision: number;
+    readonly expectedNativeSessionRef: { readonly runtimeId: string; readonly sessionId: string };
+    readonly expectedDirectory: string;
+    readonly defaultDirectory: string;
+    readonly unavailableInputId: string;
+    readonly unavailableInputRevision: number;
+    readonly unavailableOperationId: string;
+    readonly unavailableExecutionId: string;
+    readonly roleId: string;
+    readonly runtimeId: string;
+  }): ContextRestartStoreResult {
+    return this.#db.transaction((): ContextRestartStoreResult => {
+      const existing = this.getControl(input.operationId);
+      if (existing !== undefined) {
+        const replay = this.#inspectContextRestart(existing, {
+          operationId: input.operationId,
+          chatId: input.chatId,
+          requestHash: input.requestHash,
+          revision: input.expectedRevision + 1,
+          expectedNativeSessionRef: input.expectedNativeSessionRef,
+          expectedDirectory: input.expectedDirectory,
+          unavailableInputId: input.unavailableInputId,
+          runtimeId: input.runtimeId
+        });
+        return replay.status === 'conflict' ? { status: 'conflict' } : replay;
+      }
+      const chat = this.getChat(input.chatId);
+      if (chat === undefined) return { status: 'missing' };
+      if (chat.status !== 'active') return { status: 'archived' };
+      if (chat.revision !== input.expectedRevision) return { status: 'revision' };
+      if (!chat.queuePaused) return { status: 'not_paused' };
+      if (chat.nativeSessionRef === undefined) {
+        return { status: 'stale', reasonCode: 'native_session_missing' };
+      }
+      if (
+        chat.nativeSessionRef.runtimeId !== input.expectedNativeSessionRef.runtimeId ||
+        chat.nativeSessionRef.sessionId !== input.expectedNativeSessionRef.sessionId
+      ) {
+        return { status: 'stale', reasonCode: 'context_evidence_stale' };
+      }
+      if ((chat.directory ?? input.defaultDirectory) !== input.expectedDirectory) {
+        return { status: 'stale', reasonCode: 'context_evidence_stale' };
+      }
+      if (chat.roleId !== input.roleId) {
+        return { status: 'stale', reasonCode: 'context_evidence_stale' };
+      }
+      if (
+        chat.currentInputId !== undefined ||
+        chat.currentExecutionId !== undefined ||
+        chat.currentExecutionState !== undefined ||
+        chat.stopOperationId !== undefined
+      ) {
+        return { status: 'busy', reasonCode: 'context_busy' };
+      }
+      const openInput = this.#db
+        .prepare(
+          `SELECT status FROM chat_inputs
+           WHERE chat_id = ?
+             AND status IN ('pending','preparing','accepted','waiting','running','unknown')
+           ORDER BY queue_order ASC LIMIT 1`
+        )
+        .get(input.chatId);
+      if (openInput !== undefined) {
+        return {
+          status: 'busy',
+          reasonCode:
+            string(record(openInput).status) === 'pending' ? 'queue_not_empty' : 'context_busy'
+        };
+      }
+      // Completed approval controls remain `accepted` as history. An unknown
+      // reply is not definitively ended and still blocks. With no current or
+      // non-terminal input/execution, only a live stop or that unknown
+      // approval can still own unresolved work.
+      const openControl = this.#db
+        .prepare(
+          `SELECT 1 AS present FROM chat_controls
+           WHERE chat_id = ? AND (
+             (kind = 'stop' AND status IN ('accepted','unknown'))
+             OR (kind = 'approval' AND status = 'unknown')
+           )
+           LIMIT 1`
+        )
+        .get(input.chatId);
+      const priority = this.#db
+        .prepare(
+          `SELECT 1 AS present FROM chat_inputs
+           WHERE chat_id = ? AND priority_operation_id IS NOT NULL LIMIT 1`
+        )
+        .get(input.chatId);
+      const openDirectory = this.#db
+        .prepare(
+          `SELECT 1 AS present FROM chat_directory_commands
+           WHERE chat_id = ? AND status NOT IN ('succeeded','rejected') LIMIT 1`
+        )
+        .get(input.chatId);
+      if (openControl !== undefined || priority !== undefined || openDirectory !== undefined) {
+        return { status: 'busy', reasonCode: 'control_pending' };
+      }
+      const latest = this.latestInput(input.chatId);
+      if (
+        latest === undefined ||
+        latest.inputId !== input.unavailableInputId ||
+        latest.revision !== input.unavailableInputRevision ||
+        latest.kind !== 'message' ||
+        latest.status !== 'rejected' ||
+        latest.reasonCode !== 'session_resume_not_found' ||
+        latest.operationId !== input.unavailableOperationId ||
+        latest.responsibleRoleId !== input.roleId ||
+        latest.responsibleRuntimeId !== input.runtimeId ||
+        latest.responsibleRoleRevision === undefined ||
+        (latest.executionId !== undefined &&
+          latest.executionId !== input.unavailableExecutionId)
+      ) {
+        return { status: 'stale', reasonCode: 'context_evidence_stale' };
+      }
+
+      const now = this.#now();
+      const updated = this.#db
+        .prepare(
+          `UPDATE chat_chats
+           SET native_session_ref_json = NULL, queue_paused = 1,
+               dispatch_after = NULL, busy_attempts = 0,
+               revision = revision + 1, updated_at = ?
+           WHERE chat_id = ? AND revision = ? AND status = 'active' AND queue_paused = 1
+             AND role_id = ? AND current_input_id IS NULL
+             AND current_execution_id IS NULL AND current_execution_state IS NULL`
+        )
+        .run(
+          now,
+          input.chatId,
+          input.expectedRevision,
+          input.roleId
+        );
+      if (updated.changes !== 1) {
+        const raced = this.getControl(input.operationId);
+        if (raced !== undefined) {
+          const replay = this.#inspectContextRestart(raced, {
+            operationId: input.operationId,
+            chatId: input.chatId,
+            requestHash: input.requestHash,
+            revision: input.expectedRevision + 1,
+            expectedNativeSessionRef: input.expectedNativeSessionRef,
+            expectedDirectory: input.expectedDirectory,
+            unavailableInputId: input.unavailableInputId,
+            runtimeId: input.runtimeId
+          });
+          return replay.status === 'conflict' ? { status: 'conflict' } : replay;
+        }
+        const current = this.getChat(input.chatId);
+        if (current === undefined) return { status: 'missing' };
+        if (current.status !== 'active') return { status: 'archived' };
+        if (current.revision !== input.expectedRevision) return { status: 'revision' };
+        return { status: 'stale', reasonCode: 'context_evidence_stale' };
+      }
+      const revision = input.expectedRevision + 1;
+      if (latest.executionId === undefined) {
+        const filled = this.#db
+          .prepare(
+            `UPDATE chat_inputs
+             SET execution_id = ?, revision = revision + 1, updated_at = ?
+             WHERE input_id = ? AND chat_id = ? AND status = 'rejected'
+               AND reason_code = 'session_resume_not_found' AND operation_id = ?
+               AND execution_id IS NULL`
+          )
+          .run(
+            input.unavailableExecutionId,
+            now,
+            latest.inputId,
+            input.chatId,
+            input.unavailableOperationId
+          );
+        if (filled.changes !== 1) {
+          throw new Error('context restart lost the unavailable execution binding');
+        }
+      }
+      const boundaryRecord = this.#appendRecordRow({
+        chatId: input.chatId,
+        kind: 'chat.context_boundary',
+        data: {
+          operationId: input.operationId,
+          fromNativeSessionRef: input.expectedNativeSessionRef,
+          unavailableInputId: latest.inputId,
+          unavailableExecutionId: input.unavailableExecutionId,
+          reasonCode: 'session_resume_not_found',
+          roleId: input.roleId,
+          runtimeId: input.runtimeId,
+          directory: input.expectedDirectory,
+          revision,
+          queuePaused: true,
+          queueResumed: false,
+          next: 'explicit_input_and_resume'
+        }
+      });
+      if (boundaryRecord === undefined) {
+        throw new Error('context boundary record was not persisted');
+      }
+      const receipt: ChatContextRestartReceipt = {
+        operationId: input.operationId,
+        chatId: input.chatId,
+        status: 'accepted',
+        revision,
+        fromNativeSessionRef: input.expectedNativeSessionRef,
+        unavailableInputId: latest.inputId,
+        unavailableExecutionId: input.unavailableExecutionId,
+        boundarySequence: boundaryRecord.sequence,
+        roleId: input.roleId,
+        runtimeId: input.runtimeId,
+        directory: input.expectedDirectory,
+        reasonCode: 'session_resume_not_found',
+        queuePaused: true,
+        next: 'explicit_input_and_resume'
+      };
+      const inserted = this.insertControlIfAbsent({
+        operationId: input.operationId,
+        chatId: input.chatId,
+        kind: 'context_restart',
+        requestHash: input.requestHash,
+        status: 'accepted',
+        receipt: receipt as unknown as Readonly<Record<string, unknown>>,
+        targetInputId: latest.inputId,
+        targetExecutionId: input.unavailableExecutionId
+      });
+      if (!inserted) throw new Error('context restart control was not persisted');
+      return { status: 'accepted', receipt, record: boundaryRecord };
+    })();
   }
 
   findControl(chatId: string, kind: string, status?: string): ChatControlRow | undefined {

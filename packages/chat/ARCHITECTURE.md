@@ -1,6 +1,6 @@
 # 聊天管理模块
 
-更新：2026-11-22（W11 A ordered directory）。公共包 `@workbench/chat`。
+更新：2026-11-28（W13-C2 explicit context restart）。公共包 `@workbench/chat`。
 
 ## 所有权
 
@@ -9,7 +9,7 @@
 ## 公开入口
 
 - `createChatModule(options)`：无 database/service 时明确 `not_implemented`；注入 `database + catalog + runtime + defaultWorkspaceDirectory` 时启用持久 service。无数据库打开、Native 启动或秘密读取副作用。
-- `ChatService`：create/read/list/rename/archive/switchRole；submit/inputs/readInput/projectContext/directorySuggestions/editPending/withdraw/retry；stop/resumeQueue/settings；records/reconcile/subscribeRecords/close。注入 `projectRoots` 才额外授权宿主项目根；`directorySuggestions` 仅在 host opt-in 后返回已配置根，不枚举子目录/文件；默认聊天工作区在启动前创建并按构造时真实目录授权。授权根只在构造时固定，后续请求只验证仍与授权一致，不把替换后的链接目标当作新授权。
+- `ChatService`：create/read/list/rename/archive/switchRole/restartContext；submit/inputs/readInput/projectContext/directorySuggestions/editPending/withdraw/retry；stop/resumeQueue/settings；records/reconcile/subscribeRecords/close。注入 `projectRoots` 才额外授权宿主项目根；`directorySuggestions` 仅在 host opt-in 后返回已配置根，不枚举子目录/文件；默认聊天工作区在启动前创建并按构造时真实目录授权。授权根只在构造时固定，后续请求只验证仍与授权一致，不把替换后的链接目标当作新授权。
 - `chatMigrations`：chat 自有 chats/inputs/records/controls 表和游标/唯一索引。
 - `ChatDatabase`/SQL 只在 chat 内；server 只注入连接、迁移账本和公开服务。
 
@@ -20,7 +20,7 @@
 - `chat_input_project_refs` 按输入序保存相对路径、可选 1 起始含端行号、解析根、实际选段文本/UTF-8 字节/SHA-256 与观察时间；普通 DTO 只暴露路径、行段、字节和摘要，不返回根路径或整份文件。文本附件使用同一有界读取逻辑核对实际字节，不先整文件读取再相信长度。
 - `chat_attachments` 由 Chat 在 `attachmentsDirectory` 的产品自有目录中保存普通文件与 `clientUploadId`/显示名/类型/字节/摘要；`chat_input_attachments` 按输入序保存不可变内容和提交时正文快照。上传独占 temp、流计数/摘要后 publish，同 ID 同字节幂等、不同字节冲突；每文件 100 MiB、每输入 10 项，列表/历史只回元数据，不回主机路径或正文。
 - `chat_records` 按 chat 递增 cursor 保存控制事实和 Runtime 公开事件投影；`(executionId, runtimeSequence)` 唯一。
-- `chat_controls` 保存 stop operation 的幂等 receipt。
+- `chat_controls` 保存 stop、role switch、approval、context restart 等 Chat 自有操作的幂等 receipt；`context_restart` 另绑定失败 input/execution 并保存旧 native ref、边界 sequence 与拒绝原因。
 - `chat_directory_commands` 为每个 `/cd` 控制保存 Chat 自有的事实：原 input/operation、请求路径、执行时的 from、唯一解析目标、关联 runtime/native Session、moving/succeeded/rejected/unknown 及原因。目标只在该控制成为队首时按当时聊天目录或默认目录解析一次；无 Session 时直接原子更新目录，不调用 Runtime；有 Session 时复用 Runtime attributed owned/idle move（Chat operationId 只作 attempt 身份，不是授权），消费 Runtime 的 confirmed/refused/unresolved 阶段结果；成功回执带同一 Session 身份和回读确认目标，Chat 不再发第二次通用 Session 读。unknown 只用 move-scoped `verifySessionMove` 核对原 attempt/from/target/reservation，目录相等或旧无绑定行不能确认。无 Session 的绝对授权目标不因旧 cwd 被改名/删除而拒绝；相对路径仍需可解析源。明确失败保留旧目录并暂停；unknown 只允许经 Runtime 只读 Session 回读核对，绝不盲目重发 move 或替换 Session。关闭/重开时仍可凭这条记录恢复并保持队列暂停，直到显式 resume。
 - `interruptAndSend` 只提升同 chat 已 durably admitted、仍 pending 的 message；路径 inputId 的正文/refs/attachments/queueOrder 不重建或重读。请求还带 `expectedCurrentInputId`，admission 事务核对当前 input；已换轮返回 `interrupt_target_changed`，零 stop/marker/pause/Runtime。一个事务写入普通 stop control（request hash 区分本操作/目标）和 `chat_inputs.priority_operation_id`，然后复用原 target 的 interrupt、records 尾部与 reconcile。自然完成、unknown/timeout/failed interrupt、generic target_not_started 不会释放；只有原 execution 的真实 interrupted terminal、该 active `/cd` 自己 confirmed commit，或 held start 的 proven busy（零 Native 受理）可释放本操作拥有的暂停。优先只影响同一目录段内 claim，不得越过较早 unresolved `/cd`；claim 不消费 marker，只有 Runtime 受理后原子写回 `consumed`；zero-acceptance busy 保留同段优先权并用原 input 重试。A 的 interrupt uncertain 保留惰性 marker/暂停，不盲发；P 自身 start unknown 保留原 admission/operation 身份并暂停恢复。显式 resume、后续独立 stop、撤回或 P start 确定性失败会写回 `cancelled`。目录编辑/撤回/回读恢复写入的独立暂停清掉旧 stop owner，旧 priority release 不能解除。旧 control 重放只返回原 receipt，不能重新 arm 或解除后续暂停。
 - `/cd` 语法只接受独立单行 `/cd` 加一个路径（单个未引号 token 或一整段匹配引号）；不调用 shell、不做变量/通配/替换展开。路径必须落在既有授权根内。普通 message 中出现的 `/cd` 仍是普通正文。编辑/撤回 pending 目录命令会使后续输入保持暂停；重放同 inputId 不重新解析相对路径。
@@ -89,6 +89,14 @@ second state source is added.
 The commit is one synchronous transaction: re-read the operation binding, Chat revision, pause flag, current input/execution, non-terminal inputs/controls, native reference and message dispatch evidence; conditionally update `role_id`, clear `settings_json` and `native_session_ref_json`, increment revision once; insert one `kind=role_switch` control and one `chat.role_switched` record. The switch calls no Runtime/Native and does not change directory, queue, pause or old history. An exact replay returns the stored receipt as `duplicate` without re-reading the role; another kind/chat/target/revision is `operation_conflict`. A database failure rolls back the whole transaction and the same operation id can be replayed.
 
 Cross-facade admission: `submit` captures the chat's role id and the durable `role_switch` control count after its first read, rechecks both after file/image awaits, and passes the same guard into the input insert transaction. A late submit after A→B (or A→B→A) is rejected as `role_switched`; rename, settings and other queue-unrelated updates do not affect the guard. The target role revision observed at switch is recorded in the receipt but never pinned on the chat: the next explicit message resolves the target role's current revision. The latest `role_switch` receipt also pins the observed installation for that transition; if the target role now resolves to another `runtimeId`, the first dispatch is rejected as `role_runtime_changed` and the queue pauses instead of silently crossing Runtime.
+
+## W13-C2 explicit context restart
+
+`ChatService.restartContext(chatId, {operationId, expectedRevision, expectedNativeSessionRef, expectedDirectory, unavailableInputId})` owns one explicit boundary after Runtime's accepted G1 fact `rejected/session_resume_not_found`. It requires an active, queue-paused Chat with the exact revision, native reference and effective directory, no current input/execution/state, no non-terminal input, and no open stop/approval/priority/directory control. The latest input by `queueOrder` must be an ordinary message persisted as that exact rejection with its original operation/execution and matching responsible role/runtime attribution. The service reads public Runtime `getOperation` and requires the same rejected operation/execution/reference; it reads public Catalog and requires the current role to resolve to the same installation and remain runnable. If the stored rejection lacks G1's executionId, the confirmed executionId is filled only on that exact input/operation row inside the commit; no other rejection or history is backfilled.
+
+The commit is one synchronous Chat transaction that re-reads the operation binding, Chat revision/reference/directory/role, latest input revision/operation/execution and all open work. It clears `native_session_ref_json`, keeps `queue_paused`, increments revision once, appends one `chat.context_boundary` record and inserts one `kind=context_restart` control targeting the failed input/execution; the control and record retain the old native reference and failure identity. Old inputs, records, attachments, settings, directory, role and queue order remain. It performs no Runtime mutation, claim write, Native read or dispatch, and publishes the record only after commit. A closed module, CAS race or failed write rolls back the whole boundary.
+
+The next Session is created only by a later explicit ordinary message plus explicit `resumeQueue`; the boundary action neither starts nor replays old content. While the boundary is unbound, `resumeQueue` refuses an empty queue or a directory command ahead of the message as `context_restart_awaiting_input`. The ordinary dispatch path then rechecks the boundary role/runtime/directory and rejects a changed one while staying paused; once a new native reference is accepted, the guard no longer applies. Exact replay returns the stored receipt as `duplicate` without Catalog/Runtime; a reused operation id with another Chat/kind/payload is `operation_conflict`, and another Chat's receipt is not exposed. There is no new migration, table, field, queue behavior or role-switch widening.
 
 ## W12 Chat-scoped turn snapshot
 

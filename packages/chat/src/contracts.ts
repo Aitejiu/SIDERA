@@ -60,6 +60,37 @@ export interface ChatRoleSwitchReceipt {
   readonly revision: number;
 }
 
+/** Chat-owned explicit boundary after G1 proved the owned session resume missing. */
+export interface ChatContextRestartRequest {
+  /** Caller-stable idempotency id; an exact replay returns the original receipt. */
+  readonly operationId: Uuid;
+  readonly expectedRevision: number;
+  readonly expectedNativeSessionRef: NativeSessionRef;
+  readonly expectedDirectory: string;
+  /** The latest ordinary message whose start was rejected by exact resume missing. */
+  readonly unavailableInputId: Uuid;
+}
+
+export type ChatContextRestartStatus = 'accepted' | 'duplicate';
+
+export interface ChatContextRestartReceipt {
+  readonly operationId: Uuid;
+  readonly chatId: Uuid;
+  readonly status: ChatContextRestartStatus;
+  /** The chat revision after the boundary committed. */
+  readonly revision: number;
+  readonly fromNativeSessionRef: NativeSessionRef;
+  readonly unavailableInputId: Uuid;
+  readonly unavailableExecutionId: Uuid;
+  readonly boundarySequence: number;
+  readonly roleId: Uuid;
+  readonly runtimeId: Uuid;
+  readonly directory: string;
+  readonly reasonCode: 'session_resume_not_found';
+  readonly queuePaused: true;
+  readonly next: 'explicit_input_and_resume';
+}
+
 export type ChatTurnSnapshot = ExecutionTurnSnapshot;
 
 export interface ChatSummary {
@@ -356,6 +387,10 @@ export interface ChatService {
   rename(chatId: Uuid, request: ChatRenameRequest): Promise<ChatSummary>;
   archive(chatId: Uuid, request: ChatArchiveRequest): Promise<ChatSummary>;
   switchRole(chatId: Uuid, request: ChatRoleSwitchRequest): Promise<ChatRoleSwitchReceipt>;
+  restartContext(
+    chatId: Uuid,
+    request: ChatContextRestartRequest
+  ): Promise<ChatContextRestartReceipt>;
 
   submit(chatId: Uuid, input: ChatInputRequest): Promise<ChatInputReceipt>;
   runLocalCommand(

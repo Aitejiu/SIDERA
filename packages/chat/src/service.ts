@@ -9,6 +9,8 @@ import type {
   ChatApprovalReplyRequest,
   ChatAttachmentUpload,
   ChatAttachmentView,
+  ChatContextRestartReceipt,
+  ChatContextRestartRequest,
   ChatCreateRequest,
   ChatEditInputRequest,
   ChatInputReceipt,
@@ -155,6 +157,36 @@ function roleSwitchRequestHash(input: {
     expectedRevision: input.expectedRevision,
     roleId: input.roleId
   });
+}
+function contextRestartRequestHash(input: {
+  readonly chatId: string;
+  readonly expectedRevision: number;
+  readonly expectedNativeSessionRef: { readonly runtimeId: string; readonly sessionId: string };
+  readonly expectedDirectory: string;
+  readonly unavailableInputId: string;
+}): string {
+  return hash({
+    action: 'context_restart',
+    version: 1,
+    chatId: input.chatId,
+    expectedRevision: input.expectedRevision,
+    expectedNativeSessionRef: {
+      runtimeId: input.expectedNativeSessionRef.runtimeId,
+      sessionId: input.expectedNativeSessionRef.sessionId
+    },
+    expectedDirectory: input.expectedDirectory,
+    unavailableInputId: input.unavailableInputId
+  });
+}
+function sameNativeSessionRef(
+  left: { readonly runtimeId: string; readonly sessionId: string } | undefined,
+  right: { readonly runtimeId: string; readonly sessionId: string }
+): boolean {
+  return (
+    left !== undefined &&
+    left.runtimeId === right.runtimeId &&
+    left.sessionId === right.sessionId
+  );
 }
 const DEFINITIVE_APPROVAL_REFUSALS: ReadonlySet<string> = new Set([
   'approval_not_found',
@@ -688,6 +720,329 @@ export class ChatServiceImpl implements ChatService {
           'The chat has a native session or a possible earlier dispatch.',
           'role_switch_session_unverified'
         );
+    }
+  }
+
+  async restartContext(
+    chatId: string,
+    request: ChatContextRestartRequest
+  ): Promise<ChatContextRestartReceipt> {
+    this.#assertOpen();
+    assertUuid(chatId, 'chatId');
+    assertUuid(request.operationId, 'operationId');
+    assertUuid(request.unavailableInputId, 'unavailableInputId');
+    if (!Number.isInteger(request.expectedRevision) || request.expectedRevision < 1) {
+      throw new ChatModuleError(
+        'invalid_request',
+        "'expectedRevision' must be a positive integer.",
+        'invalid_request'
+      );
+    }
+    const expectedNativeSessionRef = request.expectedNativeSessionRef;
+    if (
+      typeof expectedNativeSessionRef !== 'object' ||
+      expectedNativeSessionRef === null ||
+      Array.isArray(expectedNativeSessionRef)
+    ) {
+      throw new ChatModuleError(
+        'invalid_request',
+        "'expectedNativeSessionRef' must be an object.",
+        'invalid_request'
+      );
+    }
+    const refKeys = Object.keys(expectedNativeSessionRef);
+    if (
+      refKeys.length !== 2 ||
+      !refKeys.includes('runtimeId') ||
+      !refKeys.includes('sessionId')
+    ) {
+      throw new ChatModuleError(
+        'invalid_request',
+        "'expectedNativeSessionRef' must contain only runtimeId and sessionId.",
+        'invalid_request'
+      );
+    }
+    assertUuid(expectedNativeSessionRef.runtimeId, 'expectedNativeSessionRef.runtimeId');
+    if (
+      typeof expectedNativeSessionRef.sessionId !== 'string' ||
+      expectedNativeSessionRef.sessionId.trim() === ''
+    ) {
+      throw new ChatModuleError(
+        'invalid_request',
+        "'expectedNativeSessionRef.sessionId' must be a non-empty string.",
+        'invalid_request'
+      );
+    }
+    if (typeof request.expectedDirectory !== 'string' || request.expectedDirectory.trim() === '') {
+      throw new ChatModuleError(
+        'invalid_request',
+        "'expectedDirectory' must be a non-empty string.",
+        'invalid_request'
+      );
+    }
+    const expectedDirectory = request.expectedDirectory;
+    const expectedRef = {
+      runtimeId: expectedNativeSessionRef.runtimeId,
+      sessionId: expectedNativeSessionRef.sessionId
+    };
+    const requestHash = contextRestartRequestHash({
+      chatId,
+      expectedRevision: request.expectedRevision,
+      expectedNativeSessionRef: expectedRef,
+      expectedDirectory,
+      unavailableInputId: request.unavailableInputId
+    });
+    function refuse(code: ChatModuleErrorCode, message: string, reasonCode: string): never {
+      throw new ChatModuleError(code, message, reasonCode);
+    }
+    // A committed operation is authoritative; an exact replay never reads
+    // Catalog/Runtime or re-runs the idle checks.
+    const replay = this.#store.contextRestartReplay({
+      operationId: request.operationId,
+      chatId,
+      requestHash,
+      expectedRevision: request.expectedRevision,
+      expectedNativeSessionRef: expectedRef,
+      expectedDirectory,
+      unavailableInputId: request.unavailableInputId,
+      runtimeId: expectedRef.runtimeId
+    });
+    if (replay.status === 'duplicate') return replay.receipt;
+    if (replay.status === 'conflict') {
+      refuse('operation_conflict', 'The operation id was already used.', 'operation_conflict');
+    }
+
+    const chat = this.#chat(chatId);
+    if (chat.status === 'archived') {
+      refuse('chat_archived', 'Archived chats are read-only.', 'chat_archived');
+    }
+    if (chat.revision !== request.expectedRevision) {
+      refuse('revision_conflict', 'Chat revision changed.', 'revision_conflict');
+    }
+    if (!chat.queuePaused) {
+      refuse('chat_busy', 'The chat queue is not paused.', 'context_still_bound');
+    }
+    if (chat.nativeSessionRef === undefined) {
+      refuse('chat_busy', 'The chat has no session to replace.', 'native_session_missing');
+    }
+    if (!sameNativeSessionRef(chat.nativeSessionRef, expectedRef)) {
+      refuse('chat_busy', 'The chat session reference changed.', 'context_evidence_stale');
+    }
+    if ((chat.directory ?? this.#defaultWorkspaceDirectory) !== expectedDirectory) {
+      refuse('chat_busy', 'The chat directory changed.', 'context_evidence_stale');
+    }
+    if (
+      chat.currentInputId !== undefined ||
+      chat.currentExecutionId !== undefined ||
+      chat.currentExecutionState !== undefined ||
+      chat.stopOperationId !== undefined
+    ) {
+      refuse('chat_busy', 'The chat still has current work.', 'context_busy');
+    }
+    const latest = this.#store.latestInput(chatId);
+    if (latest === undefined || latest.inputId !== request.unavailableInputId) {
+      refuse('chat_busy', 'The unavailable input is no longer the latest input.', 'context_evidence_stale');
+    }
+    if (
+      latest.status === 'pending' ||
+      latest.status === 'preparing' ||
+      latest.status === 'accepted' ||
+      latest.status === 'waiting' ||
+      latest.status === 'running' ||
+      latest.status === 'unknown'
+    ) {
+      refuse(
+        'chat_busy',
+        'The latest input is not terminal.',
+        latest.status === 'pending' ? 'queue_not_empty' : 'context_busy'
+      );
+    }
+    if (latest.kind !== 'message') {
+      refuse(
+        'chat_busy',
+        'The unavailable evidence is not an ordinary message.',
+        'context_unavailable_unproven'
+      );
+    }
+    if (latest.status !== 'rejected') {
+      refuse(
+        'chat_busy',
+        'The latest input is not a definitive rejection.',
+        latest.status === 'succeeded' ? 'context_still_bound' : 'context_unavailable_unproven'
+      );
+    }
+    if (
+      latest.reasonCode !== 'session_resume_not_found' ||
+      latest.operationId === undefined
+    ) {
+      refuse(
+        'chat_busy',
+        'The resume failure is not an exact session-missing fact.',
+        'context_unavailable_unproven'
+      );
+    }
+    if (
+      latest.responsibleRoleId !== chat.roleId ||
+      latest.responsibleRuntimeId !== expectedRef.runtimeId ||
+      latest.responsibleRoleRevision === undefined
+    ) {
+      refuse(
+        'chat_busy',
+        'The failed attempt has no matching role/runtime attribution.',
+        'context_evidence_stale'
+      );
+    }
+
+    let role: Awaited<ReturnType<ChatCatalogPort['getRole']>> | undefined;
+    try {
+      role = await this.#catalog.getRole({ roleId: chat.roleId });
+      this.#assertOpen();
+    } catch (error) {
+      if (this.#closed) {
+        throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
+      }
+      if (errorReason(error, '') === 'role_not_found') {
+        refuse('role_not_found', 'The current role was not found.', 'role_not_found');
+      }
+      refuse('role_not_runnable', 'The current role could not be read.', 'role_not_runnable');
+    }
+    if (role === undefined) {
+      refuse('role_not_runnable', 'The current role could not be read.', 'role_not_runnable');
+    }
+    if (role.roleId !== chat.roleId) {
+      refuse('chat_busy', 'The current role identity changed.', 'context_evidence_stale');
+    }
+    if (role.archived) {
+      refuse('role_not_runnable', 'The current role is archived.', 'role_archived');
+    }
+    let assignment: Awaited<ReturnType<ChatCatalogPort['resolveExecution']>> | undefined;
+    try {
+      assignment = await this.#catalog.resolveExecution({
+        roleRef: { roleId: role.roleId, revision: role.revision }
+      });
+      this.#assertOpen();
+    } catch {
+      if (this.#closed) {
+        throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
+      }
+      refuse('role_not_runnable', 'The current role cannot be resolved.', 'role_not_runnable');
+    }
+    if (
+      assignment === undefined ||
+      assignment.runtimeId === undefined ||
+      runtimeInstallationMissing(assignment)
+    ) {
+      refuse(
+        'runtime_incompatible',
+        'The current role installation cannot be confirmed.',
+        'runtime_incompatible'
+      );
+    }
+    if (assignment.runtimeId !== expectedRef.runtimeId) {
+      refuse(
+        'runtime_incompatible',
+        'The current role uses another Runtime installation.',
+        'runtime_incompatible'
+      );
+    }
+    if (assignment.role.roleId !== chat.roleId) {
+      refuse('chat_busy', 'The current role identity changed.', 'context_evidence_stale');
+    }
+    if (!assignment.runnable || assignment.settings.model === undefined) {
+      refuse('role_not_runnable', 'The current role is not runnable.', 'role_not_runnable');
+    }
+
+    let unavailable: import('@workbench/runtime').ExecutionStartReceipt;
+    try {
+      unavailable = await this.#runtime.getOperation(latest.operationId);
+      this.#assertOpen();
+    } catch {
+      if (this.#closed) {
+        throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
+      }
+      refuse(
+        'chat_busy',
+        'The original operation receipt is unavailable.',
+        'context_unavailable_unproven'
+      );
+    }
+    if (
+      unavailable.operationId !== latest.operationId ||
+      unavailable.status !== 'rejected' ||
+      unavailable.reasonCode !== 'session_resume_not_found' ||
+      unavailable.executionId === undefined
+    ) {
+      refuse(
+        'chat_busy',
+        'The original operation is not an exact session-missing rejection.',
+        'context_unavailable_unproven'
+      );
+    }
+    if (!sameNativeSessionRef(unavailable.nativeSessionRef, expectedRef)) {
+      refuse(
+        'chat_busy',
+        'The original rejection does not carry the expected session reference.',
+        'context_evidence_stale'
+      );
+    }
+    if (
+      latest.executionId !== undefined &&
+      latest.executionId !== unavailable.executionId
+    ) {
+      refuse(
+        'chat_busy',
+        'The original rejection execution does not match the chat input.',
+        'context_evidence_stale'
+      );
+    }
+
+    let outcome: import('./store.js').ContextRestartStoreResult;
+    try {
+      outcome = this.#store.restartContext({
+        operationId: request.operationId,
+        chatId,
+        requestHash,
+        expectedRevision: request.expectedRevision,
+        expectedNativeSessionRef: expectedRef,
+        expectedDirectory,
+        defaultDirectory: this.#defaultWorkspaceDirectory,
+        unavailableInputId: request.unavailableInputId,
+        unavailableInputRevision: latest.revision,
+        unavailableOperationId: latest.operationId,
+        unavailableExecutionId: unavailable.executionId,
+        roleId: chat.roleId,
+        runtimeId: assignment.runtimeId
+      });
+    } catch {
+      if (this.#closed) {
+        throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
+      }
+      throw new ChatModuleError(
+        'chat_unavailable',
+        'The context boundary could not be persisted.',
+        'context_restart_failed'
+      );
+    }
+    switch (outcome.status) {
+      case 'accepted':
+        if (!this.#closed) this.#publishRecord(outcome.record);
+        return outcome.receipt;
+      case 'duplicate':
+        return outcome.receipt;
+      case 'conflict':
+        refuse('operation_conflict', 'The operation id was already used.', 'operation_conflict');
+      case 'missing':
+        refuse('chat_not_found', 'The chat was not found.', 'chat_not_found');
+      case 'archived':
+        refuse('chat_archived', 'Archived chats are read-only.', 'chat_archived');
+      case 'revision':
+        refuse('revision_conflict', 'Chat revision changed.', 'revision_conflict');
+      case 'not_paused':
+        refuse('chat_busy', 'The chat queue is not paused.', 'context_still_bound');
+      case 'busy':
+        refuse('chat_busy', 'The chat is not idle.', outcome.reasonCode);
+      case 'stale':
+        refuse('chat_busy', 'The context evidence changed.', outcome.reasonCode);
     }
   }
 
@@ -2272,9 +2627,23 @@ export class ChatServiceImpl implements ChatService {
     if (chat.status === 'archived') {
       throw new ChatModuleError('chat_archived', 'Archived chats are read-only.', 'chat_archived');
     }
-    const cancelled = this.#store.cancelAllPriorities(chatId, 'manual_resume');
-    const row = this.#store.setQueuePaused(chatId, false);
-    if (!row) throw new ChatModuleError('chat_not_found', 'The chat was not found.');
+    const restart = this.#store.latestContextRestart(chatId);
+    let row: ChatRow | undefined;
+    let cancelled: readonly string[] = [];
+    if (chat.queuePaused && chat.nativeSessionRef === undefined && restart !== undefined) {
+      row = this.#store.resumeAfterContextRestart(chatId);
+      if (row === undefined) {
+        throw new ChatModuleError(
+          'queue_paused',
+          'Submit the next explicit message before resuming a restarted context.',
+          'context_restart_awaiting_input'
+        );
+      }
+    } else {
+      cancelled = this.#store.cancelAllPriorities(chatId, 'manual_resume');
+      row = this.#store.setQueuePaused(chatId, false);
+      if (!row) throw new ChatModuleError('chat_not_found', 'The chat was not found.');
+    }
     if (chat.currentExecutionId !== undefined || chat.currentInputId !== undefined) {
       this.#store.setResumeCurrentExecution(chatId, true);
     }
@@ -3362,6 +3731,33 @@ export class ChatServiceImpl implements ChatService {
       return;
     }
 
+    const currentChat = this.#store.getChat(chat.chatId) ?? chat;
+    const workspaceDirectory = currentChat.directory ?? this.#defaultWorkspaceDirectory;
+    if (currentChat.nativeSessionRef === undefined) {
+      const restart = this.#store.latestContextRestart(chat.chatId);
+      if (restart !== undefined) {
+        const boundary = restart.receipt;
+        const reason =
+          boundary !== undefined && boundary.runtimeId !== assignment.runtimeId
+            ? 'runtime_incompatible'
+            : 'context_evidence_stale';
+        if (
+          boundary === undefined ||
+          boundary.roleId !== currentChat.roleId ||
+          boundary.runtimeId !== assignment.runtimeId ||
+          boundary.directory !== workspaceDirectory
+        ) {
+          this.#store.markPreDispatchFailure(chat.chatId, input.inputId, reason);
+          await this.#appendRecord(chat.chatId, 'input.rejected', {
+            inputId: input.inputId,
+            operationId,
+            reasonCode: reason
+          });
+          return;
+        }
+      }
+    }
+
     if (
       !this.#store.markResponsibleRole({
         chatId: chat.chatId,
@@ -3376,7 +3772,6 @@ export class ChatServiceImpl implements ChatService {
     }
 
     try {
-      const workspaceDirectory = chat.directory ?? this.#defaultWorkspaceDirectory;
       const textAttachments = input.attachments.filter((attachment) =>
         isTextAttachment(attachment)
       );
