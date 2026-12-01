@@ -2037,12 +2037,22 @@ export function ChatWorkspace({
   const [contextRestartNotice, setContextRestartNotice] = useState<string | null>(null);
   const contextRestartNoticeRef = useRef<HTMLParagraphElement | null>(null);
   const contextRestartErrorRef = useRef<HTMLParagraphElement | null>(null);
+  const focusContextRestartErrorRef = useRef(false);
   const observedChatRef = useRef(data.chat);
   const observedInputsRef = useRef(data.inputs);
   const observedRecordsRef = useRef(data.records);
+  const contextRestartObservedRecordsRef = useRef<{
+    chatId: string;
+    records: readonly ChatRecord[];
+  }>({ chatId: chat.chatId, records: [] });
   observedChatRef.current = data.chat;
   observedInputsRef.current = data.inputs;
   observedRecordsRef.current = data.records;
+  useEffect(() => {
+    if (!focusContextRestartErrorRef.current || contextRestartError === null) return;
+    focusContextRestartErrorRef.current = false;
+    contextRestartErrorRef.current?.focus();
+  }, [contextRestartError, contextRestartOpen]);
   const roleSwitchIntent = useSyncExternalStore(
     subscribeRoleSwitchIntents,
     () => getRoleSwitchIntent(chat.chatId),
@@ -4241,10 +4251,10 @@ export function ChatWorkspace({
   };
 
   const failContextRestart = (message: string): void => {
+    focusContextRestartErrorRef.current = true;
     setContextRestartOpen(false);
     setContextRestartPlan(null);
     setContextRestartError(message);
-    window.setTimeout(() => contextRestartErrorRef.current?.focus(), 0);
   };
 
   const hasLocalChatWork = (): boolean =>
@@ -4331,8 +4341,20 @@ export function ChatWorkspace({
         }
       }
     }
+    const previouslyObserved =
+      contextRestartObservedRecordsRef.current.chatId === chat.chatId
+        ? mergeRecords(
+            contextRestartObservedRecordsRef.current.records,
+            observedRecordsRef.current
+          )
+        : observedRecordsRef.current;
+    const mergedRecords = mergeRecords(previouslyObserved, nextRecords);
+    contextRestartObservedRecordsRef.current = {
+      chatId: chat.chatId,
+      records: mergedRecords
+    };
     const applied = data.applyAuthoritativeChat(nextChat);
-    return { chat: applied.chat, inputs: nextInputs, records: nextRecords };
+    return { chat: applied.chat, inputs: nextInputs, records: mergedRecords };
   };
 
   const settleContextRestart = async (

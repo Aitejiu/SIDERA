@@ -14,7 +14,10 @@ import {
   findContextRestartCandidate,
   validateContextRestartReceipt
 } from '../src/features/chat/contextRestart.js';
-import { contextBoundaryEntries } from '../src/features/chat/chatRecords.js';
+import {
+  contextBoundaryEntries,
+  mergeRecords
+} from '../src/features/chat/chatRecords.js';
 import {
   clearPendingSubmissions,
   setPendingSubmission
@@ -440,6 +443,19 @@ describe('context boundary settlement identity', () => {
     expect(
       validateContextRestartReceipt(receipt({ boundarySequence: 13 }), expected)
     ).toBe(false);
+  });
+
+  it('rejects a same-sequence valid boundary conflict merged from two observations', () => {
+    const expected = restartExpectation({ boundarySequence: 12 });
+    const conflictingObserved = boundaryRecord(12, {
+      directory: '/tmp/other',
+      unavailableExecutionId: '66666666-6666-4666-8666-666666666666',
+      fromNativeSessionRef: { runtimeId: 'runtime-1', sessionId: 'ses-other' }
+    });
+    const matchingPage = boundaryRecord(12);
+    const merged = mergeRecords([conflictingObserved], [matchingPage]);
+    expect(boundaryForIntent(merged, expected)).toBeUndefined();
+    expect(boundaryForIntent(mergeRecords(merged, [matchingPage]), expected)).toBeUndefined();
   });
 });
 
@@ -945,5 +961,310 @@ describe('explicit context restart UI', () => {
     );
     await waitFor(() => expect(document.activeElement).toBe(action));
     expect(chatApi.restartContext).not.toHaveBeenCalled();
+  });
+
+  it('blocks settlement when SSE observed a conflicting valid boundary at the same sequence as the readback page', async () => {
+    applyRestartedChat();
+    inputs = [rejectedInput()];
+    seedReloadedIntent({
+      phase: 'awaiting_readback',
+      boundarySequence: 12,
+      unavailableExecutionId: executionId
+    });
+    const anchorRecord: ChatRecord = {
+      chatId,
+      sequence: 11,
+      kind: 'input.submitted',
+      data: { inputId },
+      createdAt: at
+    };
+    const conflictingSseBoundary = boundaryRecord(12, {
+      directory: '/tmp/other',
+      unavailableExecutionId: '66666666-6666-4666-8666-666666666666',
+      fromNativeSessionRef: { runtimeId: 'runtime-1', sessionId: 'ses-other' }
+    });
+    const matchingPageBoundary = boundaryRecord(12);
+    let recordCalls = 0;
+    vi.spyOn(chatApi, 'getRecords').mockImplementation(async () => {
+      recordCalls += 1;
+      if (recordCalls === 1) {
+        return { records: [anchorRecord], nextSequence: 11, hasMore: false };
+      }
+      return {
+        records: [anchorRecord, matchingPageBoundary],
+        nextSequence: 12,
+        hasMore: false
+      };
+    });
+    const encoder = new TextEncoder();
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({
+      start(next) {
+        controller = next;
+      }
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(stream, { status: 200 }))
+    );
+
+    render(<Harness />);
+    const checkButton = await screen.findByRole('button', { name: '核对原重开' });
+    await act(async () => {
+      controller.enqueue(
+        encoder.encode(
+          `id: 12\ndata: ${JSON.stringify(conflictingSseBoundary)}\n\n`
+        )
+      );
+    });
+    await screen.findByLabelText('上下文分界');
+
+    fireEvent.click(checkButton);
+    await waitFor(() => expect(recordCalls).toBeGreaterThanOrEqual(2));
+    await waitFor(() =>
+      expect(
+        screen.getByText(/尚未找到与原操作唯一匹配的上下文分界/)
+      ).toBeVisible()
+    );
+    expect(
+      screen.queryByText(/上下文已重新开始；旧消息、附件和记录保留/)
+    ).not.toBeInTheDocument();
+    expect(getContextRestartIntent(chatId)).not.toBeNull();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '继续队列' })).toBeDisabled();
+    expect(chatApi.restartContext).not.toHaveBeenCalled();
+  });
+
+  it('keeps a same-sequence boundary conflict sticky across consecutive settlement readbacks', async () => {
+    applyRestartedChat();
+    inputs = [rejectedInput()];
+    seedReloadedIntent({
+      phase: 'awaiting_readback',
+      boundarySequence: 12,
+      unavailableExecutionId: executionId
+    });
+    const anchorRecord: ChatRecord = {
+      chatId,
+      sequence: 11,
+      kind: 'input.submitted',
+      data: { inputId },
+      createdAt: at
+    };
+    const matchingBoundary = boundaryRecord(12);
+    const conflictingBoundary = boundaryRecord(12, {
+      directory: '/tmp/other',
+      unavailableExecutionId: '66666666-6666-4666-8666-666666666666'
+    });
+    let recordCalls = 0;
+    vi.spyOn(chatApi, 'getRecords').mockImplementation(async () => {
+      recordCalls += 1;
+      if (recordCalls === 1) {
+        return { records: [anchorRecord], nextSequence: 11, hasMore: false };
+      }
+      if (recordCalls === 2) {
+        return {
+          records: [anchorRecord, conflictingBoundary],
+          nextSequence: 12,
+          hasMore: false
+        };
+      }
+      return {
+        records: [anchorRecord, matchingBoundary],
+        nextSequence: 12,
+        hasMore: false
+      };
+    });
+    const encoder = new TextEncoder();
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({
+      start(next) {
+        controller = next;
+      }
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(stream, { status: 200 }))
+    );
+
+    render(<Harness />);
+    const checkButton = await screen.findByRole('button', { name: '核对原重开' });
+    await act(async () => {
+      controller.enqueue(
+        encoder.encode(`id: 12\ndata: ${JSON.stringify(matchingBoundary)}\n\n`)
+      );
+    });
+    await screen.findByLabelText('上下文分界');
+
+    fireEvent.click(checkButton);
+    await waitFor(() => expect(recordCalls).toBeGreaterThanOrEqual(2));
+    await waitFor(() =>
+      expect(
+        screen.getByText(/尚未找到与原操作唯一匹配的上下文分界/)
+      ).toBeVisible()
+    );
+    expect(getContextRestartIntent(chatId)).not.toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: '核对原重开' }));
+    await waitFor(() => expect(recordCalls).toBeGreaterThanOrEqual(3));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '核对原重开' })).toBeEnabled()
+    );
+    expect(
+      screen.queryByText(/上下文已重新开始；旧消息、附件和记录保留/)
+    ).not.toBeInTheDocument();
+    expect(getContextRestartIntent(chatId)).not.toBeNull();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+    expect(chatApi.restartContext).not.toHaveBeenCalled();
+  });
+
+  it('preserves an observed valid boundary when a subsequent settlement page repeats its sequence with malformed data', async () => {
+    applyRestartedChat();
+    inputs = [rejectedInput()];
+    seedReloadedIntent({
+      phase: 'awaiting_readback',
+      boundarySequence: 12,
+      unavailableExecutionId: executionId
+    });
+    const anchorRecord: ChatRecord = {
+      chatId,
+      sequence: 11,
+      kind: 'input.submitted',
+      data: { inputId },
+      createdAt: at
+    };
+    const validBoundary = boundaryRecord(12);
+    const malformedPageBoundary = boundaryRecord(12, { directory: '' });
+    let recordCalls = 0;
+    vi.spyOn(chatApi, 'getRecords').mockImplementation(async () => {
+      recordCalls += 1;
+      if (recordCalls === 1) {
+        return { records: [anchorRecord], nextSequence: 11, hasMore: false };
+      }
+      return {
+        records: [anchorRecord, malformedPageBoundary],
+        nextSequence: 12,
+        hasMore: false
+      };
+    });
+    const encoder = new TextEncoder();
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({
+      start(next) {
+        controller = next;
+      }
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(stream, { status: 200 }))
+    );
+
+    render(<Harness />);
+    const checkButton = await screen.findByRole('button', { name: '核对原重开' });
+    await act(async () => {
+      controller.enqueue(
+        encoder.encode(`id: 12\ndata: ${JSON.stringify(validBoundary)}\n\n`)
+      );
+    });
+    await screen.findByLabelText('上下文分界');
+
+    fireEvent.click(checkButton);
+    await waitFor(() => expect(getContextRestartIntent(chatId)).toBeNull());
+    expect(
+      screen.getByText(/上下文已重新开始；旧消息、附件和记录保留/)
+    ).toBeVisible();
+    expect(chatApi.restartContext).not.toHaveBeenCalled();
+  });
+
+  it('does not settle via read-only check until the authoritative failed input has its executionId', async () => {
+    applyRestartedChat();
+    inputs = [rejectedInput({ executionId: undefined })];
+    records = [boundaryRecord(12)];
+    seedReloadedIntent({ phase: 'unknown' });
+
+    render(<Harness />);
+    const checkButton = await screen.findByRole('button', { name: '核对原重开' });
+    fireEvent.click(checkButton);
+    await waitFor(() =>
+      expect(
+        screen.getByText(/尚未找到与原操作唯一匹配的上下文分界/)
+      ).toBeVisible()
+    );
+    expect(getContextRestartIntent(chatId)).not.toBeNull();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '继续队列' })).toBeDisabled();
+    expect(chatApi.restartContext).not.toHaveBeenCalled();
+
+    inputs = [rejectedInput({ executionId })];
+    fireEvent.click(screen.getByRole('button', { name: '核对原重开' }));
+    await waitFor(() => expect(getContextRestartIntent(chatId)).toBeNull());
+    expect(
+      screen.getByText(/上下文已重新开始；旧消息、附件和记录保留/)
+    ).toBeVisible();
+    expect(chatApi.restartContext).not.toHaveBeenCalled();
+  });
+
+  it('rejects a replay receipt that changes the persisted boundary sequence and settles on the original sequence', async () => {
+    applyRestartedChat();
+    inputs = [rejectedInput()];
+    records = [boundaryRecord(13)];
+    seedReloadedIntent({
+      phase: 'unknown',
+      boundarySequence: 12,
+      unavailableExecutionId: executionId
+    });
+    const restart = vi
+      .spyOn(chatApi, 'restartContext')
+      .mockResolvedValueOnce(receipt({ boundarySequence: 13 }))
+      .mockImplementationOnce(async () => {
+        records = [boundaryRecord(12)];
+        return receipt({ boundarySequence: 12 });
+      });
+
+    render(<Harness />);
+    const replayButton = await screen.findByRole('button', { name: '显式重放原重开' });
+    fireEvent.click(replayButton);
+    await waitFor(() =>
+      expect(
+        screen.getByText(/重开回执与本地请求不一致；结果未确认/)
+      ).toBeVisible()
+    );
+    expect(restart).toHaveBeenCalledTimes(1);
+    expect(getContextRestartIntent(chatId)).toMatchObject({
+      operationId,
+      boundarySequence: 12,
+      phase: 'unknown'
+    });
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '继续队列' })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole('button', { name: '显式重放原重开' }));
+    await waitFor(() => expect(getContextRestartIntent(chatId)).toBeNull());
+    expect(restart).toHaveBeenCalledTimes(2);
+    expect(
+      screen.getByText(/上下文已重新开始；旧消息、附件和记录保留/)
+    ).toBeVisible();
+  });
+
+  it('closes the dialog and focuses the readable alert after keyboard confirmation fails on a stale readback', async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+    const action = await waitForAction();
+    await user.click(action);
+    await screen.findByRole('dialog', { name: '重新开始上下文？' });
+    currentChat = pausedChat({ revision: 8 });
+    const confirmButton = screen.getByRole('button', { name: '确认重新开始' });
+    confirmButton.focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        '聊天或原失败证据在确认前已变化；未发送请求。'
+      )
+    );
+    expect(
+      screen.queryByRole('dialog', { name: '重新开始上下文？' })
+    ).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveFocus());
+    expect(chatApi.restartContext).not.toHaveBeenCalled();
+    expect(getContextRestartIntent(chatId)).toBeNull();
   });
 });
