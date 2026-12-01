@@ -13,6 +13,7 @@ import {
 const chatId = '11111111-1111-4111-8111-111111111111';
 const operationId = '22222222-2222-4222-8222-222222222222';
 const inputId = '33333333-3333-4333-8333-333333333333';
+const failedOperationId = '55555555-5555-4555-8555-555555555555';
 const roleId = '44444444-4444-4444-8444-444444444444';
 const storageKey = `workbench.chat-context-restart.v1:${chatId}`;
 
@@ -27,6 +28,7 @@ function intent(overrides: Partial<ContextRestartIntent> = {}): ContextRestartIn
     },
     expectedDirectory: '/tmp/work',
     unavailableInputId: inputId,
+    unavailableOperationId: failedOperationId,
     roleId,
     phase: 'submitting',
     ...overrides
@@ -57,6 +59,7 @@ describe('tab-scoped context restart intent', () => {
       },
       expectedDirectory: '/tmp/work',
       unavailableInputId: inputId,
+      unavailableOperationId: failedOperationId,
       phase: 'submitting'
     });
     expect(getContextRestartIntent(chatId)).toEqual(first);
@@ -86,11 +89,14 @@ describe('tab-scoped context restart intent', () => {
     const first = intent();
     expect(setContextRestartIntent(first)).toBe(true);
     expect(
-      updateContextRestartIntent(chatId, operationId, 'awaiting_readback', 8, 9)
+      updateContextRestartIntent(chatId, operationId, 'awaiting_readback', {
+        unavailableExecutionId: '66666666-6666-4666-8666-666666666666',
+        boundarySequence: 9
+      })
     ).toBe(true);
     expect(getContextRestartIntent(chatId)).toMatchObject({
       phase: 'awaiting_readback',
-      receiptRevision: 8,
+      unavailableExecutionId: '66666666-6666-4666-8666-666666666666',
       boundarySequence: 9
     });
     expect(
@@ -140,6 +146,7 @@ describe('tab-scoped context restart intent', () => {
         expectedNativeSessionRef: null,
         expectedDirectory: '/tmp/work',
         unavailableInputId: inputId,
+        unavailableOperationId: failedOperationId,
         roleId,
         phase: 'unknown'
       })

@@ -4,7 +4,8 @@ import type {
   ChatLocalCommandHelpCommand,
   ChatLocalCommandResult,
   ChatRecord,
-  ExecutionState
+  ExecutionState,
+  NativeSessionRef
 } from './types.js';
 import { buildExecutionTrace } from './trace.js';
 import type { ExecutionTrace } from './trace.js';
@@ -337,6 +338,15 @@ export interface ContextBoundaryEntry {
   readonly next: 'explicit_input_and_resume';
 }
 
+export interface ContextBoundaryEvidenceEntry extends ContextBoundaryEntry {
+  readonly fromNativeSessionRef: NativeSessionRef;
+}
+
+export interface ContextBoundaryEvidence {
+  readonly entries: readonly ContextBoundaryEvidenceEntry[];
+  readonly conflicts: readonly string[];
+}
+
 export interface ContextBoundaryPlacement {
   readonly beforeInput: ReadonlyMap<string, readonly ContextBoundaryEntry[]>;
   readonly trailing: readonly ContextBoundaryEntry[];
@@ -346,7 +356,7 @@ export interface ContextBoundaryPlacement {
 function contextBoundaryEntry(
   record: ChatRecord,
   chatId: string
-): ContextBoundaryEntry | undefined {
+): ContextBoundaryEvidenceEntry | undefined {
   if (record.chatId !== chatId || record.kind !== 'chat.context_boundary') return undefined;
   if (!Number.isInteger(record.sequence) || record.sequence < 1) return undefined;
   const data = plainObject(record.data);
@@ -360,6 +370,9 @@ function contextBoundaryEntry(
   const revision = data.revision;
   const reasonCode = text(data.reasonCode);
   const next = text(data.next);
+  const fromRef = plainObject(data.fromNativeSessionRef);
+  const fromRuntimeId = text(fromRef?.runtimeId);
+  const fromSessionId = text(fromRef?.sessionId);
   if (
     operationId === '' ||
     unavailableInputId === '' ||
@@ -367,6 +380,8 @@ function contextBoundaryEntry(
     roleId === '' ||
     runtimeId === '' ||
     directory === '' ||
+    fromRuntimeId === '' ||
+    fromSessionId === '' ||
     typeof revision !== 'number' ||
     !Number.isInteger(revision) ||
     revision < 1 ||
@@ -390,7 +405,77 @@ function contextBoundaryEntry(
     reasonCode: 'session_resume_not_found',
     queuePaused: true,
     queueResumed: data.queueResumed,
-    next: 'explicit_input_and_resume'
+    next: 'explicit_input_and_resume',
+    fromNativeSessionRef: {
+      runtimeId: fromRuntimeId,
+      sessionId: fromSessionId
+    }
+  };
+}
+
+function boundarySignature(entry: ContextBoundaryEvidenceEntry): string {
+  return JSON.stringify({
+    operationId: entry.operationId,
+    unavailableInputId: entry.unavailableInputId,
+    unavailableExecutionId: entry.unavailableExecutionId,
+    roleId: entry.roleId,
+    runtimeId: entry.runtimeId,
+    directory: entry.directory,
+    revision: entry.revision,
+    reasonCode: entry.reasonCode,
+    queuePaused: entry.queuePaused,
+    queueResumed: entry.queueResumed,
+    next: entry.next,
+    fromNativeSessionRef: entry.fromNativeSessionRef
+  });
+}
+
+function publicBoundaryEntry(entry: ContextBoundaryEvidenceEntry): ContextBoundaryEntry {
+  const { fromNativeSessionRef: _fromNativeSessionRef, ...visible } = entry;
+  return visible;
+}
+
+/**
+ * One valid proof per restart operation. Identical duplicate rows collapse to
+ * the earliest sequence; conflicting rows for one operation are excluded so no
+ * caller can pick a convenient one. A sequence cannot belong to two operations.
+ */
+export function contextBoundaryEvidence(
+  records: readonly ChatRecord[],
+  chatId: string
+): ContextBoundaryEvidence {
+  const byOperation = new Map<string, ContextBoundaryEvidenceEntry[]>();
+  const sequenceOwner = new Map<number, string>();
+  const conflicts = new Set<string>();
+  for (const record of records) {
+    const entry = contextBoundaryEntry(record, chatId);
+    if (entry === undefined) continue;
+    const owner = sequenceOwner.get(entry.sequence);
+    if (owner !== undefined && owner !== entry.operationId) {
+      conflicts.add(owner);
+      conflicts.add(entry.operationId);
+    } else {
+      sequenceOwner.set(entry.sequence, entry.operationId);
+    }
+    const rows = byOperation.get(entry.operationId) ?? [];
+    rows.push(entry);
+    byOperation.set(entry.operationId, rows);
+  }
+  const entries: ContextBoundaryEvidenceEntry[] = [];
+  for (const [operationId, rows] of byOperation) {
+    if (conflicts.has(operationId)) continue;
+    const signatures = new Set(rows.map(boundarySignature));
+    if (signatures.size !== 1) {
+      conflicts.add(operationId);
+      continue;
+    }
+    const first = [...rows].sort((left, right) => left.sequence - right.sequence)[0]!;
+    entries.push(first);
+  }
+  entries.sort((left, right) => left.sequence - right.sequence);
+  return {
+    entries,
+    conflicts: [...conflicts].sort()
   };
 }
 
@@ -398,12 +483,11 @@ export function contextBoundaryEntries(
   records: readonly ChatRecord[],
   chatId: string
 ): readonly ContextBoundaryEntry[] {
-  const bySequence = new Map<number, ContextBoundaryEntry>();
-  for (const record of records) {
-    const entry = contextBoundaryEntry(record, chatId);
-    if (entry !== undefined) bySequence.set(entry.sequence, entry);
-  }
-  return [...bySequence.values()].sort((left, right) => left.sequence - right.sequence);
+  return contextBoundaryEvidence(records, chatId).entries.map(publicBoundaryEntry);
+}
+
+export function isValidContextBoundaryRecord(record: ChatRecord): boolean {
+  return contextBoundaryEntry(record, record.chatId) !== undefined;
 }
 
 /**
@@ -758,6 +842,17 @@ export function mergeRecords(
   const bySequence = new Map<number, ChatRecord>();
   for (const record of [...existing, ...incoming]) {
     if (!Number.isInteger(record.sequence) || record.sequence < 1) continue;
+    const current = bySequence.get(record.sequence);
+    // A valid boundary already observed must not be replaced by a later stale
+    // or malformed page for the same sequence. The reverse repairs a slot that
+    // only held an unreadable boundary.
+    if (
+      current !== undefined &&
+      current.kind === 'chat.context_boundary' &&
+      isValidContextBoundaryRecord(current)
+    ) {
+      continue;
+    }
     bySequence.set(record.sequence, record);
   }
   return [...bySequence.values()].sort((left, right) => left.sequence - right.sequence);

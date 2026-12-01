@@ -119,13 +119,11 @@ export function useChatData(
         record.kind.startsWith('input.') ||
         record.kind === 'approval'
       ) {
-        if (
-          record.kind !== 'chat.role_switched' &&
-          record.kind !== 'chat.context_boundary'
-        ) {
+        if (record.kind !== 'chat.role_switched') {
           // A batch may mix input/control records with a later role event; keep
           // the input refresh required by the earlier record instead of letting
-          // the last record decide for the whole batch.
+          // the last record decide for the whole batch. A context boundary can
+          // also fill the failed input's executionId, so it refreshes inputs.
           refreshInputsPendingRef.current = true;
         }
         if (refreshTimerRef.current !== null) clearTimeout(refreshTimerRef.current);

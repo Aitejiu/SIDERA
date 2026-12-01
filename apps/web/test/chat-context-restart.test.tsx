@@ -1,14 +1,23 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiError, chatApi } from '../src/shared/api/client.js';
 import { ChatWorkspace } from '../src/features/chat/ChatWorkspace.js';
-import { findContextRestartCandidate } from '../src/features/chat/contextRestart.js';
+import {
+  boundaryForIntent,
+  contextBoundarySettlement,
+  findContextRestartCandidate
+} from '../src/features/chat/contextRestart.js';
+import { contextBoundaryEntries } from '../src/features/chat/chatRecords.js';
+import {
+  clearPendingSubmissions,
+  setPendingSubmission
+} from '../src/features/chat/pendingSubmissions.js';
 import {
   clearContextRestartIntents,
   getContextRestartIntent,
@@ -160,6 +169,7 @@ function seedReloadedIntent(overrides: Partial<ContextRestartIntent> = {}): Cont
     expectedNativeSessionRef: { runtimeId: 'runtime-1', sessionId: 'ses-old' },
     expectedDirectory: '/tmp/work',
     unavailableInputId: inputId,
+    unavailableOperationId: operationId,
     roleId,
     phase: 'submitting',
     ...overrides
@@ -172,6 +182,7 @@ function seedReloadedIntent(overrides: Partial<ContextRestartIntent> = {}): Cont
 beforeEach(() => {
   window.sessionStorage.clear();
   clearContextRestartIntents();
+  clearPendingSubmissions();
   currentChat = pausedChat();
   inputs = [rejectedInput()];
   records = [];
@@ -206,6 +217,7 @@ afterEach(() => {
   cleanup();
   window.sessionStorage.clear();
   clearContextRestartIntents();
+  clearPendingSubmissions();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -303,6 +315,122 @@ describe('context restart candidate', () => {
     expect(
       candidate(pausedChat(), [rejectedInput()], [boundaryRecord(12)])
     ).toMatchObject({ status: 'unavailable', reason: 'existing_boundary' });
+  });
+});
+
+function restartExpectation(overrides: Record<string, unknown> = {}) {
+  return {
+    chatId,
+    roleId,
+    expectedRevision: 7,
+    expectedNativeSessionRef: { runtimeId: 'runtime-1', sessionId: 'ses-old' },
+    expectedDirectory: '/tmp/work',
+    unavailableInputId: inputId,
+    unavailableOperationId: operationId,
+    operationId,
+    ...overrides
+  };
+}
+
+describe('context boundary settlement identity', () => {
+  it('binds the boundary to the authoritative failed input and every known execution', () => {
+    const expected = restartExpectation();
+    const boundary = boundaryForIntent([boundaryRecord(12)], expected)!;
+    expect(boundary).toBeDefined();
+    expect(contextBoundarySettlement(boundary, expected, rejectedInput())).toBe(true);
+    expect(
+      contextBoundarySettlement(
+        boundary,
+        expected,
+        rejectedInput({ executionId: '66666666-6666-4666-8666-666666666666' })
+      )
+    ).toBe(false);
+    expect(
+      contextBoundarySettlement(
+        boundary,
+        expected,
+        rejectedInput({ operationId: '77777777-7777-4777-8777-777777777777' })
+      )
+    ).toBe(false);
+    expect(
+      contextBoundarySettlement(
+        boundary,
+        expected,
+        { ...rejectedInput(), status: 'succeeded' }
+      )
+    ).toBe(false);
+  });
+
+  it('rejects a changed old reference, execution or receipt sequence instead of picking one row', () => {
+    const expected = restartExpectation();
+    expect(
+      boundaryForIntent(
+        [
+          boundaryRecord(12, {
+            fromNativeSessionRef: { runtimeId: 'runtime-1', sessionId: 'ses-other' }
+          })
+        ],
+        expected
+      )
+    ).toBeUndefined();
+    expect(
+      boundaryForIntent(
+        [boundaryRecord(12, { unavailableExecutionId: 'other-execution' })],
+        restartExpectation({
+          unavailableExecutionId: '66666666-6666-4666-8666-666666666666'
+        })
+      )
+    ).toBeUndefined();
+    expect(
+      boundaryForIntent([boundaryRecord(12)], expected)
+    ).toBeDefined();
+    expect(
+      boundaryForIntent([boundaryRecord(12)], restartExpectation({ boundarySequence: 13 }))
+    ).toBeUndefined();
+    expect(
+      boundaryForIntent([], expected)
+    ).toBeUndefined();
+  });
+
+  it('projects one proof per operation, rejects conflicting rows, and collapses identical duplicates', () => {
+    const identical = [
+      boundaryRecord(12, { operationId: 'operation-a' }),
+      boundaryRecord(13, { operationId: 'operation-a' })
+    ];
+    expect(contextBoundaryEntries(identical, chatId).map((entry) => entry.sequence)).toEqual([
+      12
+    ]);
+    const conflicting = [
+      boundaryRecord(12, { operationId: 'operation-a' }),
+      boundaryRecord(13, { operationId: 'operation-a', directory: '/tmp/other' })
+    ];
+    expect(contextBoundaryEntries(conflicting, chatId)).toEqual([]);
+    const expected = restartExpectation({ operationId: 'operation-a' });
+    expect(boundaryForIntent(conflicting, expected)).toBeUndefined();
+  });
+
+  it('accepts a boundary execution only when it agrees with a receipt and the failed input', () => {
+    const expected = restartExpectation();
+    const boundary = boundaryForIntent([boundaryRecord(12)], expected)!;
+    expect(
+      contextBoundarySettlement(boundary, expected, rejectedInput(), receipt())
+    ).toBe(true);
+    expect(
+      contextBoundarySettlement(
+        boundary,
+        expected,
+        rejectedInput({ executionId: undefined }),
+        receipt()
+      )
+    ).toBe(true);
+    expect(
+      contextBoundarySettlement(
+        boundary,
+        expected,
+        rejectedInput({ executionId: undefined }),
+        receipt({ boundarySequence: 13 })
+      )
+    ).toBe(false);
   });
 });
 
@@ -537,12 +665,6 @@ describe('explicit context restart UI', () => {
     fireEvent.click(await waitForAction());
     await screen.findByRole('dialog', { name: '重新开始上下文？' });
     currentChat = pausedChat({ revision: 8 });
-    inputs = [
-      rejectedInput({
-        inputId: '66666666-6666-4666-8666-666666666666',
-        revision: 5
-      })
-    ];
     fireEvent.click(screen.getByRole('button', { name: '确认重新开始' }));
     await waitFor(() =>
       expect(screen.getByRole('alert')).toHaveTextContent(
@@ -615,6 +737,148 @@ describe('explicit context restart UI', () => {
     expect(getContextRestartIntent(chatId)).toBeNull();
     expect(screen.getByText('上下文已重新开始')).toBeVisible();
     expect(screen.queryByText('ses-new')).not.toBeInTheDocument();
+  });
+
+  it('hides and refuses a restart while this tab still owns a pending submission', async () => {
+    const pendingId = '66666666-6666-4666-8666-666666666666';
+    render(<Harness />);
+    fireEvent.click(await waitForAction());
+    await screen.findByRole('dialog', { name: '重新开始上下文？' });
+    setPendingSubmission(chatId, {
+      inputId: pendingId,
+      snapshot: '本页已有未完成提交',
+      phase: 'submitting',
+      draftRevision: 0
+    });
+    fireEvent.click(screen.getByRole('button', { name: '确认重新开始' }));
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        '本页仍有未完成的提交或控制；未发送请求。'
+      )
+    );
+    expect(chatApi.restartContext).not.toHaveBeenCalled();
+    expect(getContextRestartIntent(chatId)).toBeNull();
+    expect(
+      screen.queryByRole('button', { name: '重新开始上下文…' })
+    ).not.toBeInTheDocument();
+  });
+
+  it('rejects a confirmation readback that is behind already observed inputs and records', async () => {
+    const pendingId = '77777777-7777-4777-8777-777777777777';
+    const pendingText = '已观察到的排队消息';
+    const pendingInput: ChatInput = {
+      ...rejectedInput({ inputId: pendingId, queueOrder: 2, revision: 2 }),
+      text: pendingText,
+      status: 'pending',
+      reasonCode: undefined,
+      executionId: undefined
+    };
+    let inputCalls = 0;
+    vi.spyOn(chatApi, 'listInputs').mockImplementation(async () => {
+      inputCalls += 1;
+      if (inputCalls === 3) return [rejectedInput(), pendingInput];
+      return [rejectedInput()];
+    });
+    const encoder = new TextEncoder();
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({
+      start(next) {
+        controller = next;
+      }
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(stream, { status: 200 }))
+    );
+    render(<Harness />);
+    await waitForAction();
+    fireEvent.click(screen.getByRole('button', { name: '重新开始上下文…' }));
+    await screen.findByRole('dialog', { name: '重新开始上下文？' });
+    await act(async () => {
+      controller.enqueue(
+        encoder.encode(
+          `id: 1\ndata: ${JSON.stringify({
+            chatId,
+            sequence: 1,
+            kind: 'input.submitted',
+            data: { inputId: pendingId },
+            createdAt: at
+          })}\n\n`
+        )
+      );
+    });
+    await waitFor(() => expect(inputCalls).toBeGreaterThanOrEqual(3));
+    await screen.findByText(pendingText, undefined, { timeout: 5000 });
+    fireEvent.click(screen.getByRole('button', { name: '确认重新开始' }));
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        '确认前读取聊天失败，未发送请求'
+      )
+    );
+    expect(screen.getByRole('alert')).toHaveTextContent('回读落后');
+    expect(chatApi.restartContext).not.toHaveBeenCalled();
+    expect(getContextRestartIntent(chatId)).toBeNull();
+  });
+
+  it('refreshes the failed input when a context boundary arrives over SSE', async () => {
+    let inputCalls = 0;
+    vi.spyOn(chatApi, 'listInputs').mockImplementation(async () => {
+      inputCalls += 1;
+      if (inputCalls === 1) return [rejectedInput()];
+      return [
+        {
+          ...rejectedInput(),
+          text: '边界后的权威输入',
+          revision: 5,
+          executionId: '77777777-7777-4777-8777-777777777777'
+        }
+      ];
+    });
+    const encoder = new TextEncoder();
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({
+      start(next) {
+        controller = next;
+      }
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(stream, { status: 200 }))
+    );
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByText('原消息')).toBeVisible());
+    await act(async () => {
+      controller.enqueue(
+        encoder.encode(
+          `id: 1\ndata: ${JSON.stringify(boundaryRecord(1))}\n\n`
+        )
+      );
+    });
+    await waitFor(() => expect(inputCalls).toBeGreaterThanOrEqual(2));
+    await waitFor(() =>
+      expect(screen.getByText('边界后的权威输入')).toBeVisible()
+    );
+    expect(screen.queryByText('原消息')).not.toBeInTheDocument();
+  });
+
+  it('shows the disabled resume reason in the paused status', async () => {
+    applyRestartedChat();
+    records = [boundaryRecord(12)];
+    inputs = [
+      {
+        ...rejectedInput({ queueOrder: 2, revision: 2 }),
+        kind: 'directory_command',
+        text: '/cd /tmp/next',
+        status: 'pending',
+        reasonCode: undefined
+      }
+    ];
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByText(/队列已暂停/)).toBeVisible());
+    expect(
+      screen.getByText(/目录命令在最前；请先处理或撤回该命令/)
+    ).toBeVisible();
+    expect(screen.getByRole('button', { name: '继续队列' })).toBeDisabled();
   });
 
   it('returns focus to the trigger on Escape without sending', async () => {

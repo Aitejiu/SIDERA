@@ -15,10 +15,10 @@ export interface ContextRestartIntent {
   readonly expectedNativeSessionRef: NativeSessionRef;
   readonly expectedDirectory: string;
   readonly unavailableInputId: string;
+  readonly unavailableOperationId: string;
   readonly unavailableExecutionId?: string;
   readonly roleId: string;
   readonly phase: ContextRestartPhase;
-  readonly receiptRevision?: number;
   readonly boundarySequence?: number;
 }
 
@@ -71,15 +71,11 @@ function parse(value: string | null): ContextRestartIntent | undefined {
       !nonEmpty(raw.expectedDirectory) ||
       !nonEmpty(raw.unavailableInputId) ||
       !UUID.test(raw.unavailableInputId) ||
+      !nonEmpty(raw.unavailableOperationId) ||
+      !UUID.test(raw.unavailableOperationId) ||
       !nonEmpty(raw.roleId) ||
       typeof raw.phase !== 'string' ||
       !PHASES.has(raw.phase)
-    ) {
-      return undefined;
-    }
-    if (
-      raw.receiptRevision !== undefined &&
-      !positive(raw.receiptRevision)
     ) {
       return undefined;
     }
@@ -105,14 +101,12 @@ function parse(value: string | null): ContextRestartIntent | undefined {
       },
       expectedDirectory: raw.expectedDirectory,
       unavailableInputId: raw.unavailableInputId,
+      unavailableOperationId: raw.unavailableOperationId,
       ...(raw.unavailableExecutionId === undefined
         ? {}
         : { unavailableExecutionId: raw.unavailableExecutionId }),
       roleId: raw.roleId,
       phase: raw.phase as ContextRestartPhase,
-      ...(raw.receiptRevision === undefined
-        ? {}
-        : { receiptRevision: raw.receiptRevision }),
       ...(raw.boundarySequence === undefined
         ? {}
         : { boundarySequence: raw.boundarySequence })
@@ -182,6 +176,7 @@ function sameIntent(left: ContextRestartIntent, right: ContextRestartIntent): bo
     left.expectedNativeSessionRef.sessionId === right.expectedNativeSessionRef.sessionId &&
     left.expectedDirectory === right.expectedDirectory &&
     left.unavailableInputId === right.unavailableInputId &&
+    left.unavailableOperationId === right.unavailableOperationId &&
     left.unavailableExecutionId === right.unavailableExecutionId &&
     left.roleId === right.roleId
   );
@@ -211,6 +206,8 @@ export function setContextRestartIntent(intent: ContextRestartIntent): boolean {
     !nonEmpty(intent.expectedDirectory) ||
     !nonEmpty(intent.unavailableInputId) ||
     !UUID.test(intent.unavailableInputId) ||
+    !nonEmpty(intent.unavailableOperationId) ||
+    !UUID.test(intent.unavailableOperationId) ||
     (intent.unavailableExecutionId !== undefined &&
       !nonEmpty(intent.unavailableExecutionId)) ||
     !nonEmpty(intent.roleId) ||
@@ -226,22 +223,42 @@ export function setContextRestartIntent(intent: ContextRestartIntent): boolean {
   return true;
 }
 
+export interface ContextRestartEvidence {
+  readonly unavailableExecutionId?: string;
+  readonly boundarySequence?: number;
+}
+
 export function updateContextRestartIntent(
   chatId: string,
   operationId: string,
   phase: ContextRestartPhase,
-  receiptRevision?: number,
-  boundarySequence?: number
+  evidence: ContextRestartEvidence = {}
 ): boolean {
   ensureHydrated();
   const current = byChat.get(chatId);
   if (current === undefined || current.operationId !== operationId) return false;
-  if (receiptRevision !== undefined && !positive(receiptRevision)) return false;
+  const executionId = evidence.unavailableExecutionId;
+  const boundarySequence = evidence.boundarySequence;
+  if (executionId !== undefined && !nonEmpty(executionId)) return false;
   if (boundarySequence !== undefined && !positive(boundarySequence)) return false;
+  if (
+    executionId !== undefined &&
+    current.unavailableExecutionId !== undefined &&
+    current.unavailableExecutionId !== executionId
+  ) {
+    return false;
+  }
+  if (
+    boundarySequence !== undefined &&
+    current.boundarySequence !== undefined &&
+    current.boundarySequence !== boundarySequence
+  ) {
+    return false;
+  }
   const next: ContextRestartIntent = {
     ...current,
     phase,
-    ...(receiptRevision === undefined ? {} : { receiptRevision }),
+    ...(executionId === undefined ? {} : { unavailableExecutionId: executionId }),
     ...(boundarySequence === undefined ? {} : { boundarySequence })
   };
   if (!persist(chatId, next)) return false;

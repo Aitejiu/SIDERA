@@ -577,7 +577,7 @@ function boundaryRecord(
   overrides: Record<string, unknown> = {}
 ): ChatRecord {
   return record(sequence, 'chat.context_boundary', {
-    operationId: 'op-boundary',
+    operationId: `op-boundary-${sequence}`,
     unavailableInputId: 'input-1',
     unavailableExecutionId: 'exec-failed',
     roleId: 'role-1',
@@ -656,6 +656,13 @@ describe('context boundary projection', () => {
       3
     ]);
     expect(placement.trailing.map((entry) => entry.sequence)).toEqual([6]);
+  });
+
+  it('keeps an observed valid boundary when a stale page repeats its sequence with malformed data', () => {
+    const valid = boundaryRecord(12);
+    const malformed = boundaryRecord(12, { directory: '' });
+    expect(mergeRecords([valid], [malformed])).toEqual([valid]);
+    expect(mergeRecords([malformed], [valid])).toEqual([valid]);
   });
 
   it('falls back to trailing placement when any turn lacks an anchor', () => {

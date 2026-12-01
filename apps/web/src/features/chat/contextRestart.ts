@@ -7,7 +7,9 @@ import type {
 } from './types.js';
 import {
   contextBoundaryEntries,
-  type ContextBoundaryEntry
+  contextBoundaryEvidence,
+  type ContextBoundaryEntry,
+  type ContextBoundaryEvidenceEntry
 } from './chatRecords.js';
 
 const NON_TERMINAL: ReadonlySet<string> = new Set([
@@ -45,6 +47,8 @@ export interface ContextRestartPlan {
   readonly expectedNativeSessionRef: NativeSessionRef;
   readonly expectedDirectory: string;
   readonly unavailableInputId: string;
+  /** The original failed input's operation, retained for authoritative binding. */
+  readonly unavailableOperationId: string;
   /** Known when the rejection was persisted; C2 may fill it only on commit. */
   readonly unavailableExecutionId?: string;
 }
@@ -81,13 +85,17 @@ export type ContextRestartCandidate =
 export function boundaryForFailure(
   records: readonly ChatRecord[],
   chat: ChatSummary,
-  unavailableInputId: string
+  unavailableInputId: string,
+  unavailableExecutionId?: string
 ): ContextBoundaryEntry | undefined {
   const ref = chat.nativeSessionRef;
   if (ref === undefined || chat.directory === undefined) return undefined;
-  const matches = contextBoundaryEntries(records, chat.chatId).filter(
+  const matches = contextBoundaryEvidence(records, chat.chatId).entries.filter(
     (entry) =>
       entry.unavailableInputId === unavailableInputId &&
+      (unavailableExecutionId === undefined ||
+        entry.unavailableExecutionId === unavailableExecutionId) &&
+      sameRef(entry.fromNativeSessionRef, ref) &&
       entry.runtimeId === ref.runtimeId &&
       entry.directory === chat.directory &&
       entry.roleId === chat.roleId
@@ -152,7 +160,10 @@ export function findContextRestartCandidate(
   ) {
     return { status: 'unavailable', reason: 'attribution_mismatch' };
   }
-  if (boundaryForFailure(records, chat, latest.inputId) !== undefined) {
+  if (
+    boundaryForFailure(records, chat, latest.inputId, latest.executionId) !==
+    undefined
+  ) {
     return { status: 'unavailable', reason: 'existing_boundary' };
   }
   return {
@@ -165,6 +176,7 @@ export function findContextRestartCandidate(
       expectedNativeSessionRef: chat.nativeSessionRef,
       expectedDirectory: chat.directory,
       unavailableInputId: latest.inputId,
+      unavailableOperationId: latest.operationId,
       ...(latest.executionId === undefined
         ? {}
         : { unavailableExecutionId: latest.executionId })
@@ -175,7 +187,6 @@ export function findContextRestartCandidate(
 export interface ContextRestartExpectation extends ContextRestartPlan {
   readonly operationId: string;
   readonly boundarySequence?: number;
-  readonly executionId?: string;
 }
 
 export function validateContextRestartReceipt(
@@ -203,20 +214,19 @@ export function validateContextRestartReceipt(
 }
 
 function boundaryMatches(
-  entry: ContextBoundaryEntry,
+  entry: ContextBoundaryEvidenceEntry,
   expected: ContextRestartExpectation
 ): boolean {
   return (
     entry.operationId === expected.operationId &&
     entry.unavailableInputId === expected.unavailableInputId &&
-    (expected.executionId === undefined ||
-      entry.unavailableExecutionId === expected.executionId) &&
+    (expected.unavailableExecutionId === undefined ||
+      entry.unavailableExecutionId === expected.unavailableExecutionId) &&
+    sameRef(entry.fromNativeSessionRef, expected.expectedNativeSessionRef) &&
     entry.roleId === expected.roleId &&
     entry.runtimeId === expected.expectedNativeSessionRef.runtimeId &&
     entry.directory === expected.expectedDirectory &&
     entry.revision === expected.expectedRevision + 1 &&
-    (expected.boundarySequence === undefined ||
-      entry.sequence === expected.boundarySequence) &&
     entry.reasonCode === 'session_resume_not_found' &&
     entry.queuePaused === true &&
     entry.next === 'explicit_input_and_resume'
@@ -226,11 +236,73 @@ function boundaryMatches(
 export function boundaryForIntent(
   records: readonly ChatRecord[],
   expected: ContextRestartExpectation
-): ContextBoundaryEntry | undefined {
-  const matches = contextBoundaryEntries(records, expected.chatId).filter((entry) =>
-    boundaryMatches(entry, expected)
-  );
-  return matches.length === 1 ? matches[0] : undefined;
+): ContextBoundaryEvidenceEntry | undefined {
+  const evidence = contextBoundaryEvidence(records, expected.chatId);
+  if (evidence.conflicts.includes(expected.operationId)) return undefined;
+  const matches = evidence.entries.filter((entry) => boundaryMatches(entry, expected));
+  if (matches.length !== 1) return undefined;
+  const boundary = matches[0]!;
+  if (
+    expected.boundarySequence !== undefined &&
+    boundary.sequence !== expected.boundarySequence
+  ) {
+    return undefined;
+  }
+  return boundary;
+}
+
+/**
+ * Bind the boundary to the authoritative failed input and to any receipt or
+ * previously known execution identity. Native references stay internal.
+ */
+export function contextBoundarySettlement(
+  boundary: ContextBoundaryEvidenceEntry,
+  expected: ContextRestartExpectation,
+  input: ChatInput,
+  receipt?: ChatContextRestartReceipt
+): boolean {
+  if (
+    input.chatId !== expected.chatId ||
+    input.inputId !== expected.unavailableInputId ||
+    input.kind !== 'message' ||
+    input.status !== 'rejected' ||
+    input.reasonCode !== 'session_resume_not_found' ||
+    input.operationId !== expected.unavailableOperationId
+  ) {
+    return false;
+  }
+  const responsible = input.responsibleRole;
+  if (
+    responsible === undefined ||
+    responsible.roleId !== expected.roleId ||
+    responsible.runtimeId !== expected.expectedNativeSessionRef.runtimeId
+  ) {
+    return false;
+  }
+  const expectedExecution =
+    expected.unavailableExecutionId ?? receipt?.unavailableExecutionId;
+  if (
+    input.executionId !== undefined &&
+    boundary.unavailableExecutionId !== input.executionId
+  ) {
+    return false;
+  }
+  if (
+    expectedExecution !== undefined &&
+    boundary.unavailableExecutionId !== expectedExecution
+  ) {
+    return false;
+  }
+  if (receipt !== undefined) {
+    if (
+      receipt.unavailableExecutionId !== boundary.unavailableExecutionId ||
+      receipt.boundarySequence !== boundary.sequence ||
+      receipt.revision !== boundary.revision
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /** Equal revision must show the committed no-ref/paused state; newer may move on. */
