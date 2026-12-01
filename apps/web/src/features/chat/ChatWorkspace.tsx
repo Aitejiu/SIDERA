@@ -4341,20 +4341,26 @@ export function ChatWorkspace({
         }
       }
     }
+    const observedBoundaries = observedRecordsRef.current.filter(
+      (record) => record.kind === 'chat.context_boundary'
+    );
+    const incomingBoundaries = nextRecords.filter(
+      (record) => record.kind === 'chat.context_boundary'
+    );
     const previouslyObserved =
       contextRestartObservedRecordsRef.current.chatId === chat.chatId
         ? mergeRecords(
             contextRestartObservedRecordsRef.current.records,
-            observedRecordsRef.current
+            observedBoundaries
           )
-        : observedRecordsRef.current;
-    const mergedRecords = mergeRecords(previouslyObserved, nextRecords);
+        : observedBoundaries;
+    const mergedBoundaries = mergeRecords(previouslyObserved, incomingBoundaries);
     contextRestartObservedRecordsRef.current = {
       chatId: chat.chatId,
-      records: mergedRecords
+      records: mergedBoundaries
     };
     const applied = data.applyAuthoritativeChat(nextChat);
-    return { chat: applied.chat, inputs: nextInputs, records: mergedRecords };
+    return { chat: applied.chat, inputs: nextInputs, records: mergedBoundaries };
   };
 
   const settleContextRestart = async (

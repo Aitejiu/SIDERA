@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildChatTimeline,
   contextBoundaryEntries,
+  contextBoundaryEvidence,
   modelReadExecutionIds,
   localCommandEntries,
   mergeInputs,
@@ -675,6 +676,60 @@ describe('context boundary projection', () => {
     expect(contextBoundaryEntries(merged, 'chat-1')).toEqual([]);
     expect(mergeRecords(merged, [first])).toEqual(merged);
     expect(mergeRecords(merged, [second])).toEqual(merged);
+  });
+
+  it('keeps conflicted operationIds polluted across other sequences after a same-sequence conflict', () => {
+    const unrelated = boundaryRecord(5, { operationId: 'op-unrelated' });
+    const first = boundaryRecord(12, {
+      operationId: 'op-shared',
+      unavailableExecutionId: 'exec-a'
+    });
+    const conflicting = boundaryRecord(12, {
+      operationId: 'op-shared',
+      unavailableExecutionId: 'exec-b'
+    });
+    const duplicateAtNextSeq = boundaryRecord(13, {
+      operationId: 'op-shared',
+      unavailableExecutionId: 'exec-b'
+    });
+    const merged = mergeRecords([unrelated, first], [conflicting, duplicateAtNextSeq]);
+    const evidence = contextBoundaryEvidence(merged, 'chat-1');
+    expect(evidence.conflicts).toContain('op-shared');
+    expect(evidence.entries.map((entry) => entry.operationId)).toEqual(['op-unrelated']);
+
+    const thirdOpAtSameSeq = boundaryRecord(12, {
+      operationId: 'op-third',
+      unavailableExecutionId: 'exec-c'
+    });
+    const thirdOpAtNextSeq = boundaryRecord(14, {
+      operationId: 'op-third',
+      unavailableExecutionId: 'exec-c'
+    });
+    const mergedAgain = mergeRecords(merged, [thirdOpAtSameSeq, thirdOpAtNextSeq]);
+    const evidenceAgain = contextBoundaryEvidence(mergedAgain, 'chat-1');
+    expect(evidenceAgain.conflicts).toEqual(['op-shared', 'op-third']);
+    expect(evidenceAgain.entries.map((entry) => entry.operationId)).toEqual(['op-unrelated']);
+  });
+
+  it('does not let an external literal data.conflict payload overwrite an observed valid boundary', () => {
+    const valid = boundaryRecord(12);
+    const spoofedConflict: ChatRecord = {
+      chatId: 'chat-1',
+      sequence: 12,
+      kind: 'chat.context_boundary',
+      data: { conflict: true },
+      createdAt: '2026-11-17T00:00:00.000Z'
+    };
+    const afterSpoof = mergeRecords([valid], [spoofedConflict]);
+    expect(afterSpoof).toEqual([valid]);
+    expect(contextBoundaryEntries(afterSpoof, 'chat-1').map((entry) => entry.sequence)).toEqual([
+      12
+    ]);
+    const repaired = mergeRecords([spoofedConflict], [valid]);
+    expect(repaired).toEqual([valid]);
+    expect(contextBoundaryEntries(repaired, 'chat-1').map((entry) => entry.sequence)).toEqual([
+      12
+    ]);
   });
 
   it('falls back to trailing placement when any turn lacks an anchor', () => {

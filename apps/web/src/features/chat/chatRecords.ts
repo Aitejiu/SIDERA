@@ -353,14 +353,45 @@ export interface ContextBoundaryPlacement {
   readonly count: number;
 }
 
+const CONTEXT_BOUNDARY_CONFLICT = Symbol('contextBoundaryConflict');
+
+interface ContextBoundaryConflictRecord extends ChatRecord {
+  readonly [CONTEXT_BOUNDARY_CONFLICT]: readonly string[];
+}
+
+function conflictOperationIds(
+  record: ChatRecord | undefined
+): readonly string[] | undefined {
+  if (record === undefined || record.kind !== 'chat.context_boundary') return undefined;
+  const ids = (record as Partial<ContextBoundaryConflictRecord>)[
+    CONTEXT_BOUNDARY_CONFLICT
+  ];
+  return Array.isArray(ids) ? ids : undefined;
+}
+
+function makeContextBoundaryConflictRecord(
+  base: ChatRecord,
+  operationIds: Iterable<string>
+): ContextBoundaryConflictRecord {
+  return {
+    chatId: base.chatId,
+    sequence: base.sequence,
+    kind: 'chat.context_boundary',
+    createdAt: base.createdAt,
+    data: {},
+    [CONTEXT_BOUNDARY_CONFLICT]: [...new Set(operationIds)].sort()
+  };
+}
+
 function contextBoundaryEntry(
   record: ChatRecord,
   chatId: string
 ): ContextBoundaryEvidenceEntry | undefined {
   if (record.chatId !== chatId || record.kind !== 'chat.context_boundary') return undefined;
   if (!Number.isInteger(record.sequence) || record.sequence < 1) return undefined;
+  if (conflictOperationIds(record) !== undefined) return undefined;
   const data = plainObject(record.data);
-  if (data === undefined || data.conflict === true) return undefined;
+  if (data === undefined) return undefined;
   const operationId = text(data.operationId);
   const unavailableInputId = text(data.unavailableInputId);
   const unavailableExecutionId = text(data.unavailableExecutionId);
@@ -448,6 +479,13 @@ export function contextBoundaryEvidence(
   const sequenceOwner = new Map<number, string>();
   const conflicts = new Set<string>();
   for (const record of records) {
+    if (record.chatId === chatId) {
+      const polluted = conflictOperationIds(record);
+      if (polluted !== undefined) {
+        for (const operationId of polluted) conflicts.add(operationId);
+        continue;
+      }
+    }
     const entry = contextBoundaryEntry(record, chatId);
     if (entry === undefined) continue;
     const owner = sequenceOwner.get(entry.sequence);
@@ -488,13 +526,6 @@ export function contextBoundaryEntries(
 
 export function isValidContextBoundaryRecord(record: ChatRecord): boolean {
   return contextBoundaryEntry(record, record.chatId) !== undefined;
-}
-
-function isContextBoundaryConflictRecord(record: ChatRecord): boolean {
-  return (
-    record.kind === 'chat.context_boundary' &&
-    plainObject(record.data)?.conflict === true
-  );
 }
 
 /**
@@ -850,15 +881,8 @@ export function mergeRecords(
   for (const record of [...existing, ...incoming]) {
     if (!Number.isInteger(record.sequence) || record.sequence < 1) continue;
     const current = bySequence.get(record.sequence);
-    // A conflict marker is sticky: two valid-shaped boundaries for one
-    // sequence cannot be reduced to whichever page arrived last.
-    if (isContextBoundaryConflictRecord(record)) {
-      bySequence.set(record.sequence, record);
-      continue;
-    }
-    if (current !== undefined && isContextBoundaryConflictRecord(current)) {
-      continue;
-    }
+    const currentConflict = conflictOperationIds(current);
+    const incomingConflict = conflictOperationIds(record);
     const currentBoundary =
       current?.kind === 'chat.context_boundary'
         ? contextBoundaryEntry(current, current.chatId)
@@ -867,15 +891,53 @@ export function mergeRecords(
       record.kind === 'chat.context_boundary'
         ? contextBoundaryEntry(record, record.chatId)
         : undefined;
+    // Internal conflict markers are module-private and sticky: external JSON
+    // cannot forge them, and every valid boundary colliding on the sequence
+    // adds its operationId so another sequence cannot settle that operation.
+    if (currentConflict !== undefined || incomingConflict !== undefined) {
+      const base = currentConflict !== undefined ? current! : record;
+      const nextIds = new Set<string>([
+        ...(currentConflict ?? []),
+        ...(incomingConflict ?? [])
+      ]);
+      if (currentBoundary !== undefined && current!.chatId === base.chatId) {
+        nextIds.add(currentBoundary.operationId);
+      }
+      if (incomingBoundary !== undefined && record.chatId === base.chatId) {
+        nextIds.add(incomingBoundary.operationId);
+      }
+      if (
+        currentConflict !== undefined &&
+        nextIds.size === currentConflict.length &&
+        currentConflict.every((id) => nextIds.has(id))
+      ) {
+        continue;
+      }
+      if (
+        currentConflict === undefined &&
+        incomingConflict !== undefined &&
+        nextIds.size === incomingConflict.length &&
+        incomingConflict.every((id) => nextIds.has(id))
+      ) {
+        bySequence.set(record.sequence, record);
+        continue;
+      }
+      bySequence.set(record.sequence, makeContextBoundaryConflictRecord(base, nextIds));
+      continue;
+    }
     if (
       currentBoundary !== undefined &&
       incomingBoundary !== undefined &&
+      current!.chatId === record.chatId &&
       boundarySignature(currentBoundary) !== boundarySignature(incomingBoundary)
     ) {
-      bySequence.set(record.sequence, {
-        ...current!,
-        data: { conflict: true }
-      });
+      bySequence.set(
+        record.sequence,
+        makeContextBoundaryConflictRecord(current!, [
+          currentBoundary.operationId,
+          incomingBoundary.operationId
+        ])
+      );
       continue;
     }
     // A valid boundary already observed must not be replaced by a later stale

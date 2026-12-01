@@ -1267,4 +1267,134 @@ describe('explicit context restart UI', () => {
     expect(chatApi.restartContext).not.toHaveBeenCalled();
     expect(getContextRestartIntent(chatId)).toBeNull();
   });
+
+  it('blocks settlement across another sequence when SSE and readback conflicted for the same operation without a known receipt sequence', async () => {
+    applyRestartedChat();
+    inputs = [rejectedInput()];
+    seedReloadedIntent({ phase: 'unknown' });
+    const anchorRecord: ChatRecord = {
+      chatId,
+      sequence: 11,
+      kind: 'input.submitted',
+      data: { inputId },
+      createdAt: at
+    };
+    const sseConflictingAt12 = boundaryRecord(12, {
+      unavailableExecutionId: '66666666-6666-4666-8666-666666666666'
+    });
+    const pageMatchingAt12 = boundaryRecord(12);
+    const pageMatchingAt13 = boundaryRecord(13);
+    let recordCalls = 0;
+    vi.spyOn(chatApi, 'getRecords').mockImplementation(async () => {
+      recordCalls += 1;
+      if (recordCalls === 1) {
+        return { records: [anchorRecord], nextSequence: 11, hasMore: false };
+      }
+      return {
+        records: [anchorRecord, pageMatchingAt12, pageMatchingAt13],
+        nextSequence: 13,
+        hasMore: false
+      };
+    });
+    const encoder = new TextEncoder();
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({
+      start(next) {
+        controller = next;
+      }
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(stream, { status: 200 }))
+    );
+
+    render(<Harness />);
+    const checkButton = await screen.findByRole('button', { name: '核对原重开' });
+    await act(async () => {
+      controller.enqueue(
+        encoder.encode(`id: 12\ndata: ${JSON.stringify(sseConflictingAt12)}\n\n`)
+      );
+    });
+    await screen.findByLabelText('上下文分界');
+
+    fireEvent.click(checkButton);
+    await waitFor(() => expect(recordCalls).toBeGreaterThanOrEqual(2));
+    await waitFor(() =>
+      expect(
+        screen.getByText(/尚未找到与原操作唯一匹配的上下文分界/)
+      ).toBeVisible()
+    );
+    expect(
+      screen.queryByText(/上下文已重新开始；旧消息、附件和记录保留/)
+    ).not.toBeInTheDocument();
+    expect(getContextRestartIntent(chatId)).not.toBeNull();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '继续队列' })).toBeDisabled();
+    expect(chatApi.restartContext).not.toHaveBeenCalled();
+  });
+
+  it('preserves an observed valid boundary when a readback page returns an external literal data.conflict payload', async () => {
+    applyRestartedChat();
+    inputs = [rejectedInput()];
+    seedReloadedIntent({
+      phase: 'awaiting_readback',
+      boundarySequence: 12,
+      unavailableExecutionId: executionId
+    });
+    const anchorRecord: ChatRecord = {
+      chatId,
+      sequence: 11,
+      kind: 'input.submitted',
+      data: { inputId },
+      createdAt: at
+    };
+    const validBoundary = boundaryRecord(12);
+    const spoofedConflictPage: ChatRecord = {
+      chatId,
+      sequence: 12,
+      kind: 'chat.context_boundary',
+      data: { conflict: true },
+      createdAt: at
+    };
+    let recordCalls = 0;
+    vi.spyOn(chatApi, 'getRecords').mockImplementation(async () => {
+      recordCalls += 1;
+      if (recordCalls === 1) {
+        return { records: [anchorRecord], nextSequence: 11, hasMore: false };
+      }
+      return {
+        records: [anchorRecord, spoofedConflictPage],
+        nextSequence: 12,
+        hasMore: false
+      };
+    });
+    const encoder = new TextEncoder();
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({
+      start(next) {
+        controller = next;
+      }
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(stream, { status: 200 }))
+    );
+
+    render(<Harness />);
+    const checkButton = await screen.findByRole('button', { name: '核对原重开' });
+    await act(async () => {
+      controller.enqueue(
+        encoder.encode(`id: 12\ndata: ${JSON.stringify(validBoundary)}\n\n`)
+      );
+    });
+    await screen.findByLabelText('上下文分界');
+
+    fireEvent.click(checkButton);
+    await waitFor(() => expect(getContextRestartIntent(chatId)).toBeNull());
+    expect(
+      screen.getByText(/上下文已重新开始；旧消息、附件和记录保留/)
+    ).toBeVisible();
+    expect(screen.getByLabelText('上下文分界')).toBeVisible();
+    expect(chatApi.restartContext).not.toHaveBeenCalled();
+  });
 });
