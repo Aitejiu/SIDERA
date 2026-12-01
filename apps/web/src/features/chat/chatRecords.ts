@@ -360,7 +360,7 @@ function contextBoundaryEntry(
   if (record.chatId !== chatId || record.kind !== 'chat.context_boundary') return undefined;
   if (!Number.isInteger(record.sequence) || record.sequence < 1) return undefined;
   const data = plainObject(record.data);
-  if (data === undefined) return undefined;
+  if (data === undefined || data.conflict === true) return undefined;
   const operationId = text(data.operationId);
   const unavailableInputId = text(data.unavailableInputId);
   const unavailableExecutionId = text(data.unavailableExecutionId);
@@ -488,6 +488,13 @@ export function contextBoundaryEntries(
 
 export function isValidContextBoundaryRecord(record: ChatRecord): boolean {
   return contextBoundaryEntry(record, record.chatId) !== undefined;
+}
+
+function isContextBoundaryConflictRecord(record: ChatRecord): boolean {
+  return (
+    record.kind === 'chat.context_boundary' &&
+    plainObject(record.data)?.conflict === true
+  );
 }
 
 /**
@@ -843,16 +850,38 @@ export function mergeRecords(
   for (const record of [...existing, ...incoming]) {
     if (!Number.isInteger(record.sequence) || record.sequence < 1) continue;
     const current = bySequence.get(record.sequence);
+    // A conflict marker is sticky: two valid-shaped boundaries for one
+    // sequence cannot be reduced to whichever page arrived last.
+    if (isContextBoundaryConflictRecord(record)) {
+      bySequence.set(record.sequence, record);
+      continue;
+    }
+    if (current !== undefined && isContextBoundaryConflictRecord(current)) {
+      continue;
+    }
+    const currentBoundary =
+      current?.kind === 'chat.context_boundary'
+        ? contextBoundaryEntry(current, current.chatId)
+        : undefined;
+    const incomingBoundary =
+      record.kind === 'chat.context_boundary'
+        ? contextBoundaryEntry(record, record.chatId)
+        : undefined;
+    if (
+      currentBoundary !== undefined &&
+      incomingBoundary !== undefined &&
+      boundarySignature(currentBoundary) !== boundarySignature(incomingBoundary)
+    ) {
+      bySequence.set(record.sequence, {
+        ...current!,
+        data: { conflict: true }
+      });
+      continue;
+    }
     // A valid boundary already observed must not be replaced by a later stale
     // or malformed page for the same sequence. The reverse repairs a slot that
     // only held an unreadable boundary.
-    if (
-      current !== undefined &&
-      current.kind === 'chat.context_boundary' &&
-      isValidContextBoundaryRecord(current)
-    ) {
-      continue;
-    }
+    if (currentBoundary !== undefined) continue;
     bySequence.set(record.sequence, record);
   }
   return [...bySequence.values()].sort((left, right) => left.sequence - right.sequence);

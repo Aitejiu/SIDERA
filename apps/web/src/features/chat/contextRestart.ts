@@ -204,6 +204,8 @@ export function validateContextRestartReceipt(
       receipt.unavailableExecutionId === expected.unavailableExecutionId) &&
     receipt.unavailableExecutionId !== '' &&
     positive(receipt.boundarySequence) &&
+    (expected.boundarySequence === undefined ||
+      receipt.boundarySequence === expected.boundarySequence) &&
     receipt.roleId === expected.roleId &&
     receipt.runtimeId === expected.expectedNativeSessionRef.runtimeId &&
     receipt.directory === expected.expectedDirectory &&
@@ -282,7 +284,7 @@ export function contextBoundarySettlement(
   const expectedExecution =
     expected.unavailableExecutionId ?? receipt?.unavailableExecutionId;
   if (
-    input.executionId !== undefined &&
+    input.executionId === undefined ||
     boundary.unavailableExecutionId !== input.executionId
   ) {
     return false;

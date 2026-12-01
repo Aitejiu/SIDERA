@@ -11,7 +11,8 @@ import { ChatWorkspace } from '../src/features/chat/ChatWorkspace.js';
 import {
   boundaryForIntent,
   contextBoundarySettlement,
-  findContextRestartCandidate
+  findContextRestartCandidate,
+  validateContextRestartReceipt
 } from '../src/features/chat/contextRestart.js';
 import { contextBoundaryEntries } from '../src/features/chat/chatRecords.js';
 import {
@@ -409,7 +410,7 @@ describe('context boundary settlement identity', () => {
     expect(boundaryForIntent(conflicting, expected)).toBeUndefined();
   });
 
-  it('accepts a boundary execution only when it agrees with a receipt and the failed input', () => {
+  it('requires the authoritative input execution identity before settlement', () => {
     const expected = restartExpectation();
     const boundary = boundaryForIntent([boundaryRecord(12)], expected)!;
     expect(
@@ -422,7 +423,7 @@ describe('context boundary settlement identity', () => {
         rejectedInput({ executionId: undefined }),
         receipt()
       )
-    ).toBe(true);
+    ).toBe(false);
     expect(
       contextBoundarySettlement(
         boundary,
@@ -430,6 +431,14 @@ describe('context boundary settlement identity', () => {
         rejectedInput({ executionId: undefined }),
         receipt({ boundarySequence: 13 })
       )
+    ).toBe(false);
+  });
+
+  it('rejects a replay receipt whose sequence differs from the persisted receipt sequence', () => {
+    const expected = restartExpectation({ boundarySequence: 12 });
+    expect(validateContextRestartReceipt(receipt(), expected)).toBe(true);
+    expect(
+      validateContextRestartReceipt(receipt({ boundarySequence: 13 }), expected)
     ).toBe(false);
   });
 });
@@ -816,6 +825,10 @@ describe('explicit context restart UI', () => {
       )
     );
     expect(screen.getByRole('alert')).toHaveTextContent('回读落后');
+    expect(
+      screen.queryByRole('dialog', { name: '重新开始上下文？' })
+    ).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveFocus());
     expect(chatApi.restartContext).not.toHaveBeenCalled();
     expect(getContextRestartIntent(chatId)).toBeNull();
   });
@@ -859,6 +872,44 @@ describe('explicit context restart UI', () => {
       expect(screen.getByText('边界后的权威输入')).toBeVisible()
     );
     expect(screen.queryByText('原消息')).not.toBeInTheDocument();
+  });
+
+  it('rejects a confirmation page whose records contain an input missing from its input page', async () => {
+    const pendingId = '88888888-8888-4888-8888-888888888888';
+    let recordCalls = 0;
+    vi.spyOn(chatApi, 'getRecords').mockImplementation(async () => {
+      recordCalls += 1;
+      return {
+        records:
+          recordCalls >= 3
+            ? [
+                {
+                  chatId,
+                  sequence: 1,
+                  kind: 'input.submitted',
+                  data: { inputId: pendingId },
+                  createdAt: at
+                }
+              ]
+            : [],
+        nextSequence: recordCalls >= 3 ? 1 : 0,
+        hasMore: false
+      };
+    });
+    render(<Harness />);
+    fireEvent.click(await waitForAction());
+    await screen.findByRole('dialog', { name: '重新开始上下文？' });
+    fireEvent.click(screen.getByRole('button', { name: '确认重新开始' }));
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        '确认前读取聊天失败，未发送请求'
+      )
+    );
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      '记录中的输入尚未出现在输入页'
+    );
+    expect(chatApi.restartContext).not.toHaveBeenCalled();
+    expect(getContextRestartIntent(chatId)).toBeNull();
   });
 
   it('shows the disabled resume reason in the paused status', async () => {

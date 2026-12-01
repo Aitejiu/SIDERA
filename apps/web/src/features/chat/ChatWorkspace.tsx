@@ -2036,6 +2036,7 @@ export function ChatWorkspace({
   const [contextRestartError, setContextRestartError] = useState<string | null>(null);
   const [contextRestartNotice, setContextRestartNotice] = useState<string | null>(null);
   const contextRestartNoticeRef = useRef<HTMLParagraphElement | null>(null);
+  const contextRestartErrorRef = useRef<HTMLParagraphElement | null>(null);
   const observedChatRef = useRef(data.chat);
   const observedInputsRef = useRef(data.inputs);
   const observedRecordsRef = useRef(data.records);
@@ -4239,6 +4240,13 @@ export function ChatWorkspace({
     }
   };
 
+  const failContextRestart = (message: string): void => {
+    setContextRestartOpen(false);
+    setContextRestartPlan(null);
+    setContextRestartError(message);
+    window.setTimeout(() => contextRestartErrorRef.current?.focus(), 0);
+  };
+
   const hasLocalChatWork = (): boolean =>
     sendingRef.current ||
     getPendingSubmission(chat.chatId) !== null ||
@@ -4312,6 +4320,15 @@ export function ChatWorkspace({
         )
       ) {
         throw new Error('记录回读落后于本页已观察到的事实，未使用该结果。');
+      }
+      const nextInputIds = new Set(nextInputs.map((input) => input.inputId));
+      for (const record of nextRecords) {
+        if (record.kind !== 'input.submitted') continue;
+        const submittedId =
+          typeof record.data?.inputId === 'string' ? record.data.inputId : '';
+        if (submittedId !== '' && !nextInputIds.has(submittedId)) {
+          throw new Error('记录中的输入尚未出现在输入页，未使用该结果。');
+        }
       }
     }
     const applied = data.applyAuthoritativeChat(nextChat);
@@ -4482,13 +4499,11 @@ export function ChatWorkspace({
     const plan = contextRestartPlan;
     if (plan === null) return;
     if (hasLocalChatWork()) {
-      setContextRestartOpen(false);
-      setContextRestartPlan(null);
-      setContextRestartError('本页仍有未完成的提交或控制；未发送请求。');
+      failContextRestart('本页仍有未完成的提交或控制；未发送请求。');
       return;
     }
     if (typeof globalThis.crypto?.randomUUID !== 'function') {
-      setContextRestartError('浏览器无法生成操作 ID，未发送重开请求。');
+      failContextRestart('浏览器无法生成操作 ID，未发送重开请求。');
       return;
     }
     contextRestartBusyRef.current = true;
@@ -4498,9 +4513,7 @@ export function ChatWorkspace({
     try {
       const authority = await readContextRestartAuthority();
       if (hasLocalChatWork()) {
-        setContextRestartOpen(false);
-        setContextRestartPlan(null);
-        setContextRestartError('本页仍有未完成的提交或控制；未发送请求。');
+        failContextRestart('本页仍有未完成的提交或控制；未发送请求。');
         return;
       }
       const candidate = findContextRestartCandidate(
@@ -4513,9 +4526,7 @@ export function ChatWorkspace({
         candidate.status !== 'available' ||
         !sameContextRestartPlan(plan, candidate.plan)
       ) {
-        setContextRestartOpen(false);
-        setContextRestartPlan(null);
-        setContextRestartError('聊天或原失败证据在确认前已变化；未发送请求。');
+        failContextRestart('聊天或原失败证据在确认前已变化；未发送请求。');
         return;
       }
       const intent: ContextRestartIntent = {
@@ -4524,14 +4535,14 @@ export function ChatWorkspace({
         phase: 'submitting'
       };
       if (!setContextRestartIntent(intent)) {
-        setContextRestartError('无法保存重开操作状态，未发送请求。');
+        failContextRestart('无法保存重开操作状态，未发送请求。');
         return;
       }
       setContextRestartOpen(false);
       setContextRestartPlan(null);
       await sendContextRestart(intent);
     } catch (error) {
-      setContextRestartError(`确认前读取聊天失败，未发送请求：${errorMessage(error)}`);
+      failContextRestart(`确认前读取聊天失败，未发送请求：${errorMessage(error)}`);
     } finally {
       contextRestartBusyRef.current = false;
       setContextRestartBusy(false);
@@ -5635,7 +5646,12 @@ export function ChatWorkspace({
           </p>
         ) : null}
         {contextRestartError ? (
-          <p className="chat-action-note chat-action-note--error" role="alert">
+          <p
+            className="chat-action-note chat-action-note--error"
+            role="alert"
+            tabIndex={-1}
+            ref={contextRestartErrorRef}
+          >
             {contextRestartError}
           </p>
         ) : null}

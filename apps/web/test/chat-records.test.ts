@@ -665,6 +665,18 @@ describe('context boundary projection', () => {
     expect(mergeRecords([malformed], [valid])).toEqual([valid]);
   });
 
+  it('marks a same-sequence valid boundary conflict and never uses either proof', () => {
+    const first = boundaryRecord(12);
+    const second = boundaryRecord(12, {
+      directory: '/tmp/other',
+      unavailableExecutionId: 'exec-other'
+    });
+    const merged = mergeRecords([first], [second]);
+    expect(contextBoundaryEntries(merged, 'chat-1')).toEqual([]);
+    expect(mergeRecords(merged, [first])).toEqual(merged);
+    expect(mergeRecords(merged, [second])).toEqual(merged);
+  });
+
   it('falls back to trailing placement when any turn lacks an anchor', () => {
     const placement = placeContextBoundaries(
       [
