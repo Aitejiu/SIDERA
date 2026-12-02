@@ -13,6 +13,7 @@ export {
   interactiveTerminalMigrations,
   runtimeMigrations,
   InteractiveTerminalStore,
+  type InteractiveTerminalOperationStatus,
   type InteractiveTerminalRow,
   type InteractiveTerminalOperationRow
 } from './storage/interactive-terminal-store.js';
@@ -37,6 +38,7 @@ export {
   resolveHerdrCoreExecutable,
   buildIsolatedHerdrLayout,
   IsolatedHerdrCoreTransport,
+  UnavailableHerdrCoreTransport,
   type IsolatedHerdrLayout,
   type IsolatedHerdrCoreTransportOptions
 } from './interactive-terminal/herdr-transport.js';

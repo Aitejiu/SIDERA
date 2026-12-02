@@ -135,6 +135,8 @@ export function interactiveTerminalErrorStatus(error: RuntimeModuleError): numbe
     case 'terminal_not_live':
     case 'protocol_adapter_no_pty':
     case 'interactive_terminal_backend_unavailable':
+    case 'operation_in_progress':
+    case 'terminal_operation_ambiguous':
       return 409;
     case 'interactive_terminal_unavailable':
     case 'herdr_core_unavailable':
@@ -153,6 +155,18 @@ export function registerInteractiveTerminalRoutes(
   runtime: RuntimeModule
 ): InteractiveTerminalStreamController {
   const activeClosers = new Set<() => void>();
+  let closing = false;
+
+  const assertStreamsOpen = (reply?: FastifyReply): void => {
+    if (closing) {
+      reply?.header('connection', 'close');
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Interactive terminal service is closing.',
+        'interactive_terminal_unavailable'
+      );
+    }
+  };
 
   app.post('/api/interactive-terminals', async (request, reply) => {
     const service = requireService(runtime);
@@ -229,6 +243,7 @@ export function registerInteractiveTerminalRoutes(
       if (boundary !== null) {
         return reply.code(403).send({ error: boundary.code, message: boundary.message });
       }
+      assertStreamsOpen(reply);
       const service = requireService(runtime);
       const terminalId = requireUuid(
         (request.params as { terminalId?: string }).terminalId,
@@ -250,6 +265,7 @@ export function registerInteractiveTerminalRoutes(
       }
       // Verify existence before hijacking so missing terminals return normal HTTP 404.
       await service.get(terminalId);
+      assertStreamsOpen(reply);
 
       reply.hijack();
       const raw = reply.raw;
@@ -487,6 +503,7 @@ export function registerInteractiveTerminalRoutes(
 
   return {
     closeStreams(): void {
+      closing = true;
       for (const close of [...activeClosers]) {
         close();
       }

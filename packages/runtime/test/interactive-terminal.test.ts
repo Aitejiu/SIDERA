@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -28,7 +29,11 @@ import {
   type HerdrRunTerminalParams,
   type HerdrTerminalRecord
 } from '../src/interactive-terminal/herdr-protocol.js';
-import { buildIsolatedHerdrLayout } from '../src/interactive-terminal/herdr-transport.js';
+import {
+  buildIsolatedHerdrLayout,
+  IsolatedHerdrCoreTransport,
+  resolveHerdrCoreExecutable
+} from '../src/interactive-terminal/herdr-transport.js';
 
 interface RecordedCall {
   readonly method: string;
@@ -59,6 +64,11 @@ class FakeHerdrCoreTransport implements HerdrCoreTransport {
   #nextPid = 51000;
   stopped = false;
   started = false;
+
+  getRunningCore(): { readonly coreId: string; readonly pid: number } | null {
+    if (this.stopped || !this.started) return null;
+    return { coreId: this.coreId, pid: this.corePid };
+  }
 
   async ensureStarted(): Promise<{ readonly coreId: string; readonly pid: number }> {
     this.calls.push({ method: 'ensureStarted', args: {} });
@@ -751,5 +761,597 @@ describe('RuntimeInteractiveTerminalService (fake Herdr Core transport)', () => 
         directory: workDir
       })
     ).rejects.toMatchObject({ reasonCode: 'interactive_terminal_backend_unavailable' });
+  });
+
+  it('F01/F02: verifies full native identity before read/attach/kill/rm and refuses silent teardown failure', async () => {
+    const transport = new FakeHerdrCoreTransport();
+    const { runtime, db } = openTestRuntime({ transport });
+    const binDir = makeTempDir('wb-it-f01-bins-');
+    const workDir = makeTempDir('wb-it-f01-work-');
+    const codexExe = makeExecutable(binDir, 'codex');
+    const codex = await runtime.installations.register({ executablePath: codexExe, kind: 'codex' });
+
+    const gen1 = await runtime.interactiveTerminals.create({
+      runtimeId: codex.runtimeId,
+      directory: workDir
+    });
+    const addr = gen1.identity.address;
+
+    // Simulate Core restart reusing address "t1" with a new coreId and pid
+    transport.coreId = 'new-restarted-core-id-002';
+    const foreignRecord: HerdrTerminalRecord = {
+      ...transport.terminals.get(addr)!,
+      pid: 99999,
+      created_ms: gen1.identity.createdMs + 50_000
+    };
+    transport.terminals.set(addr, foreignRecord);
+    transport.screens.set(addr, 'FOREIGN TERMINAL SECRET');
+
+    const callsBefore = transport.calls.length;
+    await expect(runtime.interactiveTerminals.readScreen(gen1.terminalId)).rejects.toMatchObject({
+      reasonCode: 'terminal_not_live'
+    });
+    const callsAfterRead = transport.calls.slice(callsBefore);
+    expect(callsAfterRead.some((c) => c.method === 'terminal.read')).toBe(false);
+
+    // Closing stale terminal must NOT kill/rm the foreign terminal at reused address t1
+    const closed = await runtime.interactiveTerminals.closeTerminal(gen1.terminalId);
+    expect(closed.state).toBe('closed');
+    expect(transport.terminals.get(addr)?.pid).toBe(99999);
+    expect(transport.calls.slice(callsBefore).some((c) => c.method === 'terminal.kill')).toBe(false);
+    expect(transport.calls.slice(callsBefore).some((c) => c.method === 'terminal.rm')).toBe(false);
+
+    // F02: kill failure during recreate or close must NOT swallow error, start gen2, or mark closed
+    const term2 = await runtime.interactiveTerminals.create({
+      runtimeId: codex.runtimeId,
+      directory: workDir
+    });
+    const origKill = transport.killTerminal.bind(transport);
+    transport.killTerminal = async () => {
+      throw new RuntimeModuleError('runtime_unavailable', 'injected kill error', 'herdr_core_unavailable');
+    };
+    await expect(
+      runtime.interactiveTerminals.recreate(term2.terminalId, {
+        expectedGeneration: 1,
+        operationId: randomUUID()
+      })
+    ).rejects.toMatchObject({ reasonCode: 'herdr_core_unavailable' });
+    expect((await runtime.interactiveTerminals.get(term2.terminalId)).generation).toBe(1);
+
+    await expect(runtime.interactiveTerminals.closeTerminal(term2.terminalId)).rejects.toMatchObject({
+      reasonCode: 'herdr_core_unavailable'
+    });
+    expect((await runtime.interactiveTerminals.get(term2.terminalId)).state).toBe('live');
+
+    transport.killTerminal = origKill;
+
+    // F04 schema hygiene: redundant operations index removed
+    const idx = db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type='index' AND name='runtime_interactive_terminal_operations_terminal'"
+      )
+      .get();
+    expect(idx).toBeUndefined();
+  });
+
+  it('F04/F10: reserves global operationId before side effects, blocks ambiguous retries, and hashes stable recreate args', async () => {
+    const transport = new FakeHerdrCoreTransport();
+    const { runtime } = openTestRuntime({ transport });
+    const binDir = makeTempDir('wb-it-f04-bins-');
+    const workDir = makeTempDir('wb-it-f04-work-');
+    const codexExe = makeExecutable(binDir, 'codex');
+    const codex = await runtime.installations.register({ executablePath: codexExe, kind: 'codex' });
+
+    // Concurrent create with same operationId must runTerminal only once
+    let releaseRun!: () => void;
+    const runGate = new Promise<void>((resolve) => {
+      releaseRun = resolve;
+    });
+    const origRun = transport.runTerminal.bind(transport);
+    let runCount = 0;
+    transport.runTerminal = async (params) => {
+      runCount += 1;
+      if (runCount === 1) await runGate;
+      return origRun(params);
+    };
+    const createOp = randomUUID();
+    const p1 = runtime.interactiveTerminals.create({
+      runtimeId: codex.runtimeId,
+      directory: workDir,
+      operationId: createOp
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    await expect(
+      runtime.interactiveTerminals.create({
+        runtimeId: codex.runtimeId,
+        directory: workDir,
+        operationId: createOp
+      })
+    ).rejects.toMatchObject({ reasonCode: 'operation_in_progress' });
+    releaseRun();
+    const term1 = await p1;
+    expect(runCount).toBe(1);
+    transport.runTerminal = origRun;
+
+    const term2 = await runtime.interactiveTerminals.create({
+      runtimeId: codex.runtimeId,
+      directory: workDir
+    });
+    const acq1 = await runtime.interactiveTerminals.acquireControl(term1.terminalId, {
+      viewerId: 'v1',
+      generation: 1
+    });
+    const acq2 = await runtime.interactiveTerminals.acquireControl(term2.terminalId, {
+      viewerId: 'v2',
+      generation: 1
+    });
+
+    // Cross-terminal concurrent write with same operationId: second gets 409 operation_conflict with 0 bytes to term2
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>((resolve) => {
+      releaseSend = resolve;
+    });
+    const origSend = transport.sendInput.bind(transport);
+    let gatedOnce = false;
+    transport.sendInput = async (address, text) => {
+      if (!gatedOnce) {
+        gatedOnce = true;
+        await sendGate;
+      }
+      return origSend(address, text);
+    };
+    const sharedOp = randomUUID();
+    const w1 = runtime.interactiveTerminals.sendInput(term1.terminalId, {
+      generation: 1,
+      leaseId: acq1.control!.leaseId,
+      viewerId: 'v1',
+      operationId: sharedOp,
+      text: 'msg-1'
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    await expect(
+      runtime.interactiveTerminals.sendInput(term2.terminalId, {
+        generation: 1,
+        leaseId: acq2.control!.leaseId,
+        viewerId: 'v2',
+        operationId: sharedOp,
+        text: 'msg-2'
+      })
+    ).rejects.toMatchObject({ reasonCode: 'operation_conflict' });
+    expect(transport.inputLog.get(term2.identity.address)).toEqual([]);
+    releaseSend();
+    await w1;
+
+    // Ambiguous RPC failure after native send blocks blind retry with 409 terminal_operation_ambiguous (0 second write)
+    let ambiguousAttempts = 0;
+    transport.sendInput = async () => {
+      ambiguousAttempts += 1;
+      throw new RuntimeModuleError('runtime_unavailable', 'rpc timed out', 'herdr_core_unavailable');
+    };
+    const ambOp = randomUUID();
+    await expect(
+      runtime.interactiveTerminals.sendInput(term1.terminalId, {
+        generation: 1,
+        leaseId: acq1.control!.leaseId,
+        viewerId: 'v1',
+        operationId: ambOp,
+        text: 'lost-ack'
+      })
+    ).rejects.toMatchObject({ reasonCode: 'herdr_core_unavailable' });
+    await expect(
+      runtime.interactiveTerminals.sendInput(term1.terminalId, {
+        generation: 1,
+        leaseId: acq1.control!.leaseId,
+        viewerId: 'v1',
+        operationId: ambOp,
+        text: 'lost-ack'
+      })
+    ).rejects.toMatchObject({ reasonCode: 'terminal_operation_ambiguous' });
+    expect(ambiguousAttempts).toBe(1);
+    transport.sendInput = origSend;
+
+    // F10: recreate omitting cols/rows remains idempotent even after gen 2 is resized
+    const recOp = randomUUID();
+    const gen2 = await runtime.interactiveTerminals.recreate(term1.terminalId, {
+      expectedGeneration: 1,
+      operationId: recOp
+    });
+    const acqGen2 = await runtime.interactiveTerminals.acquireControl(term1.terminalId, {
+      viewerId: 'v1',
+      generation: 2
+    });
+    await runtime.interactiveTerminals.resize(term1.terminalId, {
+      generation: 2,
+      leaseId: acqGen2.control!.leaseId,
+      viewerId: 'v1',
+      operationId: randomUUID(),
+      cols: 140,
+      rows: 45
+    });
+    const recReplay = await runtime.interactiveTerminals.recreate(term1.terminalId, {
+      expectedGeneration: 1,
+      operationId: recOp
+    });
+    expect(recReplay.generation).toBe(2);
+    expect(recReplay.identity.address).toBe(gen2.identity.address);
+  });
+
+  it('F05/F06/F07/F09: drains in-flight create on dispose, guarantees SSE monotonic same-gen snapshot & dead-upstream close, preserves disconnect grace on non-SSE acquire, and rejects directories/protocol adapters without hc', async () => {
+    // F09: executable directory must NOT count as hc binary, and protocol adapters still return 409 protocol_adapter_no_pty without hc
+    const fakeHcDir = makeTempDir('wb-it-fake-hc-dir-');
+    chmodSync(fakeHcDir, 0o755);
+    expect(resolveHerdrCoreExecutable(fakeHcDir)).toBeNull();
+
+    const noBackend = openTestRuntime({ herdrCoreExecutablePath: null });
+    const binDir = makeTempDir('wb-it-f09-bins-');
+    const workDir = makeTempDir('wb-it-f09-work-');
+    const opencodeExe = makeExecutable(binDir, 'opencode');
+    const codexExe = makeExecutable(binDir, 'codex');
+    const opencode = await noBackend.runtime.installations.register({
+      executablePath: opencodeExe,
+      kind: 'opencode'
+    });
+    await expect(
+      noBackend.runtime.interactiveTerminals.create({
+        runtimeId: opencode.runtimeId,
+        directory: workDir
+      })
+    ).rejects.toMatchObject({ reasonCode: 'protocol_adapter_no_pty' });
+    await expect(
+      noBackend.runtime.interactiveTerminals.create({
+        runtimeId: randomUUID(),
+        directory: workDir
+      })
+    ).rejects.toMatchObject({ reasonCode: 'runtime_not_registered' });
+
+    // F07: retrying acquireControl without active SSE must NOT cancel pending disconnect grace timer
+    const transport = new FakeHerdrCoreTransport();
+    const { runtime } = openTestRuntime({ transport, leaseDisconnectGraceMs: 70 });
+    const codex = await runtime.installations.register({ executablePath: codexExe, kind: 'codex' });
+    const term = await runtime.interactiveTerminals.create({
+      runtimeId: codex.runtimeId,
+      directory: workDir
+    });
+    const unsubV1 = await runtime.interactiveTerminals.subscribe(term.terminalId, {
+      viewerId: 'v1',
+      onEvent: () => undefined
+    });
+    await runtime.interactiveTerminals.acquireControl(term.terminalId, {
+      viewerId: 'v1',
+      generation: 1
+    });
+    unsubV1();
+    await new Promise((r) => setTimeout(r, 20));
+    // Retry acquireControl with NO active SSE -> timer must still fire!
+    await runtime.interactiveTerminals.acquireControl(term.terminalId, {
+      viewerId: 'v1',
+      generation: 1
+    });
+    await new Promise((r) => setTimeout(r, 90));
+    expect((await runtime.interactiveTerminals.get(term.terminalId)).control).toBeNull();
+
+    // F06: SSE first-frame sequence strictly precedes buffered events and dead upstream closes subscriber + re-establishes on next subscribe
+    const events: InteractiveTerminalEvent[] = [];
+    let closedByUpstream = false;
+    const origRead = transport.readScreen.bind(transport);
+    transport.readScreen = async (address, opts) => {
+      // Emit live output while readScreen is in flight
+      transport.emitData(address, 'during-read');
+      return origRead(address, opts);
+    };
+    const unsubObs = await runtime.interactiveTerminals.subscribe(term.terminalId, {
+      viewerId: 'obs-1',
+      onEvent: (ev) => events.push(ev),
+      onClose: () => {
+        closedByUpstream = true;
+      }
+    });
+    transport.readScreen = origRead;
+    expect(events[0]?.type).toBe('snapshot');
+    for (let i = 1; i < events.length; i += 1) {
+      expect(events[i]!.sequence).toBeGreaterThan(events[i - 1]!.sequence);
+      expect(events[i]!.generation).toBe(events[0]!.generation);
+    }
+    // Drop upstream attach unexpectedly -> subscriber closes and next subscribe re-attaches fresh upstream
+    const attachCountBeforeDrop = transport.calls.filter((c) => c.method === 'terminal.attach').length;
+    for (const listener of [...(transport.observeListeners.get(term.identity.address) ?? [])]) {
+      listener.onClose();
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    expect(closedByUpstream).toBe(true);
+    unsubObs();
+
+    const unsubObs2 = await runtime.interactiveTerminals.subscribe(term.terminalId, {
+      viewerId: 'obs-2',
+      onEvent: () => undefined
+    });
+    const attachCountAfterReopen = transport.calls.filter((c) => c.method === 'terminal.attach').length;
+    expect(attachCountAfterReopen).toBeGreaterThan(attachCountBeforeDrop);
+    unsubObs2();
+
+    // F05: in-flight create during dispose() must clean up spawned terminal and not persist live row
+    let releaseSlowRun!: () => void;
+    const slowRunGate = new Promise<void>((resolve) => {
+      releaseSlowRun = resolve;
+    });
+    const origRun = transport.runTerminal.bind(transport);
+    transport.runTerminal = async (params) => {
+      await slowRunGate;
+      return origRun(params);
+    };
+    const slowCreate = runtime.interactiveTerminals.create({
+      runtimeId: codex.runtimeId,
+      directory: workDir
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const closePromise = runtime.close();
+    releaseSlowRun();
+    await expect(slowCreate).rejects.toBeInstanceOf(RuntimeModuleError);
+    await closePromise;
+    expect(transport.terminals.size).toBe(0);
+    expect(transport.stopped).toBe(true);
+  });
+
+  it('F03/F08: rejects hanging/EOF streaming handshakes promptly and preserves multi-byte UTF-8 across socket chunks', async () => {
+    const tmpDir = makeTempDir('wb-it-sock-');
+    const sockPath = path.join(tmpDir, 'mock.sock');
+    let mode: 'eof_immediate' | 'eof_after_hello' | 'hang' | 'utf8_chunks' = 'eof_immediate';
+    const serverSockets = new Set<net.Socket>();
+
+    const writeChunkedMidUtf8 = (socket: net.Socket, payload: Buffer, marker: string) => {
+      const markerIndex = payload.indexOf(Buffer.from(marker, 'utf8'));
+      // Split right inside 3-byte Chinese UTF-8 characters (offset +1, +2, +4, +5 bytes into the UTF-8 string).
+      const cuts = [
+        markerIndex + 1,
+        markerIndex + 2,
+        markerIndex + 4,
+        markerIndex + 5,
+        markerIndex + 7,
+        payload.length
+      ];
+      let prev = 0;
+      const chunks: Buffer[] = [];
+      for (const cut of cuts) {
+        if (cut > prev && cut <= payload.length) {
+          chunks.push(payload.subarray(prev, cut));
+          prev = cut;
+        }
+      }
+      let idx = 0;
+      const step = () => {
+        if (socket.destroyed || idx >= chunks.length) return;
+        socket.write(chunks[idx]!);
+        idx += 1;
+        if (idx < chunks.length) setTimeout(step, 5);
+      };
+      step();
+    };
+
+    const server = net.createServer((socket) => {
+      serverSockets.add(socket);
+      socket.on('close', () => serverSockets.delete(socket));
+      socket.on('error', () => undefined);
+      if (mode === 'eof_immediate') {
+        socket.end();
+        return;
+      }
+      let buf = '';
+      socket.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        if (mode === 'hang') return;
+        const nl = buf.indexOf('\n');
+        if (nl < 0) return;
+        const req = JSON.parse(buf.slice(0, nl)) as { id: number; method: string };
+        buf = buf.slice(nl + 1);
+        if (mode === 'eof_after_hello') {
+          if (req.method === 'hello') {
+            socket.write(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: req.id,
+                result: { core: { id: 'mock-core', name: 'm' }, framed: true, generation: 1, version: '0.1.23', methods: [], features: [] }
+              }) + '\n'
+            );
+            setTimeout(() => {
+              if (!socket.destroyed) socket.end();
+            }, 10);
+          } else {
+            socket.end();
+          }
+          return;
+        }
+        if (mode === 'utf8_chunks') {
+          if (req.method === 'terminal.read') {
+            const payload = Buffer.from(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: req.id,
+                result: { text: '你好世界-UTF8', complete: true, how: 'screen', why: null }
+              }) + '\n',
+              'utf8'
+            );
+            writeChunkedMidUtf8(socket, payload, '你好世界');
+          } else if (req.method === 'events.subscribe') {
+            socket.write(
+              JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { seq: 1, terminals: [] } }) + '\n'
+            );
+            const evLine = Buffer.from(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                method: 'event',
+                params: { kind: 'status', terminal: 't1', status: { state: 'working', msg: '你好世界-事件' } }
+              }) + '\n',
+              'utf8'
+            );
+            setTimeout(() => writeChunkedMidUtf8(socket, evLine, '你好世界'), 10);
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+    try {
+      const transport = new IsolatedHerdrCoreTransport({
+        executablePath: '/bin/sh',
+        dataRoot: tmpDir,
+        rpcTimeoutMs: 250,
+        prestartedForTest: {
+          coreId: 'mock-core',
+          pid: process.pid,
+          socketPath: sockPath,
+          socketDir: tmpDir
+        }
+      });
+
+      mode = 'eof_immediate';
+      await expect(
+        transport.attachObserve(
+          't1',
+          { cols: 80, rows: 24, observe: true, resize_notifications: true },
+          { onData: () => undefined, onClose: () => undefined }
+        )
+      ).rejects.toMatchObject({ reasonCode: 'herdr_core_unavailable' });
+      await expect(
+        transport.subscribeEvents('t1', { onEvent: () => undefined, onClose: () => undefined })
+      ).rejects.toMatchObject({ reasonCode: 'herdr_core_unavailable' });
+      await expect(transport.resize('t1', 90, 30)).rejects.toMatchObject({
+        reasonCode: 'herdr_core_unavailable'
+      });
+
+      mode = 'eof_after_hello';
+      await expect(
+        transport.attachObserve(
+          't1',
+          { cols: 80, rows: 24, observe: true, resize_notifications: true },
+          { onData: () => undefined, onClose: () => undefined }
+        )
+      ).rejects.toMatchObject({ reasonCode: 'herdr_core_unavailable' });
+      await expect(transport.resize('t1', 90, 30)).rejects.toMatchObject({
+        reasonCode: 'herdr_core_unavailable'
+      });
+
+      mode = 'hang';
+      await expect(
+        transport.attachObserve(
+          't1',
+          { cols: 80, rows: 24, observe: true, resize_notifications: true },
+          { onData: () => undefined, onClose: () => undefined }
+        )
+      ).rejects.toMatchObject({ reasonCode: 'herdr_core_unavailable' });
+      await expect(
+        transport.subscribeEvents('t1', { onEvent: () => undefined, onClose: () => undefined })
+      ).rejects.toMatchObject({ reasonCode: 'herdr_core_unavailable' });
+      await expect(transport.resize('t1', 90, 30)).rejects.toMatchObject({
+        reasonCode: 'herdr_core_unavailable'
+      });
+
+      // F08: multi-byte Chinese UTF-8 split mid-character across socket chunks decoded with zero U+FFFD
+      mode = 'utf8_chunks';
+      const screen = await transport.readScreen('t1', { lines: 0 });
+      expect(screen.text).toBe('你好世界-UTF8');
+      expect(screen.text).not.toContain('\uFFFD');
+
+      const receivedEvents: HerdrCoreEvent[] = [];
+      const evSub = await transport.subscribeEvents('t1', {
+        onEvent: (ev) => receivedEvents.push(ev),
+        onClose: () => undefined
+      });
+      await new Promise((r) => setTimeout(r, 120));
+      evSub.close();
+      expect(receivedEvents.some((ev) => ev.status?.msg === '你好世界-事件')).toBe(true);
+    } finally {
+      for (const sock of [...serverSockets]) sock.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('F01/F02/F06 extra: converges cold-restart rows without starting Core, preserves socketDir on unconfirmed stop(), and resamples same-generation SSE snapshot across concurrent recreate', async () => {
+    // 1. F01 cold restart: fresh RuntimeModule over existing SQLite DB with unstarted transport
+    const transport1 = new FakeHerdrCoreTransport();
+    const { runtime: runtime1, db, dataRoot } = openTestRuntime({ transport: transport1 });
+    const binDir = makeTempDir('wb-it-extra-bins-');
+    const workDir = makeTempDir('wb-it-extra-work-');
+    const codexExe = makeExecutable(binDir, 'codex');
+    const codex = await runtime1.installations.register({ executablePath: codexExe, kind: 'codex' });
+    const historical = await runtime1.interactiveTerminals.create({
+      runtimeId: codex.runtimeId,
+      directory: workDir
+    });
+
+    const coldTransport = new FakeHerdrCoreTransport();
+    const coldRuntime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot,
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      interactiveTerminalTransport: coldTransport
+    });
+    openModules.push(coldRuntime);
+
+    await expect(
+      coldRuntime.interactiveTerminals.readScreen(historical.terminalId)
+    ).rejects.toMatchObject({ reasonCode: 'terminal_not_live' });
+    expect((await coldRuntime.interactiveTerminals.get(historical.terminalId)).state).toBe('finished');
+    expect(coldTransport.calls).toHaveLength(0);
+
+    const closedHistorical = await coldRuntime.interactiveTerminals.closeTerminal(historical.terminalId);
+    expect(closedHistorical.state).toBe('closed');
+    expect(coldTransport.calls).toHaveLength(0);
+
+    // 2. F02 IsolatedHerdrCoreTransport.stop() with unconfirmed/unknown tracked PID must reject and preserve socketDir
+    const stopTmp = makeTempDir('wb-it-stop-unconfirmed-');
+    const stopSockDir = path.join(stopTmp, 'sockdir');
+    mkdirSync(stopSockDir, { recursive: true });
+    const unconfirmedTransport = new IsolatedHerdrCoreTransport({
+      executablePath: '/bin/sh',
+      dataRoot: stopTmp,
+      shutdownGraceMs: 40,
+      shutdownTimeoutMs: 80,
+      observeProcessImpl: async () => ({ status: 'unknown', error: 'eperm' }),
+      prestartedForTest: {
+        coreId: 'mock-unconfirmed-core',
+        pid: 999_999,
+        socketPath: path.join(stopSockDir, 'core.sock'),
+        socketDir: stopSockDir,
+        trackedPids: [{ pid: 999_999 }]
+      }
+    });
+    await expect(unconfirmedTransport.stop()).rejects.toMatchObject({
+      reasonCode: 'herdr_core_unavailable'
+    });
+    expect(existsSync(stopSockDir)).toBe(true);
+
+    // 3. F06 concurrent recreate during subscribe() readScreen yields consistent generation-2 (snapshot, screen)
+    const liveTerm = await runtime1.interactiveTerminals.create({
+      runtimeId: codex.runtimeId,
+      directory: workDir
+    });
+    const origRead = transport1.readScreen.bind(transport1);
+    let triggeredRecreate = false;
+    transport1.readScreen = async (address, opts) => {
+      if (!triggeredRecreate && address === liveTerm.identity.address) {
+        triggeredRecreate = true;
+        await runtime1.interactiveTerminals.recreate(liveTerm.terminalId, {
+          expectedGeneration: 1,
+          operationId: randomUUID()
+        });
+      }
+      return origRead(address, opts);
+    };
+    const subEvents: InteractiveTerminalEvent[] = [];
+    const unsub = await runtime1.interactiveTerminals.subscribe(liveTerm.terminalId, {
+      viewerId: 'race-viewer',
+      onEvent: (ev) => subEvents.push(ev)
+    });
+    transport1.readScreen = origRead;
+    unsub();
+
+    const first = subEvents[0];
+    expect(first?.type).toBe('snapshot');
+    if (first?.type === 'snapshot') {
+      expect(first.generation).toBe(2);
+      expect(first.snapshot.generation).toBe(2);
+      expect(first.screen.generation).toBe(2);
+      expect(first.screen.text).toContain(first.snapshot.identity.address);
+    }
   });
 });

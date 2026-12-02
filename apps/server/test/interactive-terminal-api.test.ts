@@ -35,11 +35,19 @@ class FakeServerHerdrTransport implements HerdrCoreTransport {
   coreId = 'fake-server-core-001';
   corePid = 61001;
   #next = 1;
+  started = false;
   stopped = false;
   attachObserveCount = 0;
   readLinesSeen: number[] = [];
 
+  getRunningCore(): { readonly coreId: string; readonly pid: number } | null {
+    if (this.stopped || !this.started) return null;
+    return { coreId: this.coreId, pid: this.corePid };
+  }
+
   async ensureStarted(): Promise<{ readonly coreId: string; readonly pid: number }> {
+    this.started = true;
+    this.stopped = false;
     return { coreId: this.coreId, pid: this.corePid };
   }
 
@@ -463,5 +471,162 @@ describe('interactive terminal HTTP/SSE API', () => {
     expect(transport.stopped).toBe(true);
     expect(transport.terminals.size).toBe(0);
     sse2.close();
+  });
+
+  it('F04/F05: maps operation_in_progress/terminal_operation_ambiguous to 409 and refuses late SSE hijack during close', async () => {
+    const dataDir = makeTempDir('wb-it-server-f05-data-');
+    const binDir = makeTempDir('wb-it-server-f05-bin-');
+    const workDir = makeTempDir('wb-it-server-f05-work-');
+    const codexExe = makeExecutable(binDir, 'codex');
+    const transport = new FakeServerHerdrTransport();
+
+    const wb = await createWorkbenchApp({
+      dataDir,
+      runtimeProbeVersion: async () => 'v0.170.0',
+      runtimeInteractiveTerminalTransport: transport
+    });
+    openApps.push(wb);
+
+    const regCodex = await wb.app.inject({
+      method: 'POST',
+      url: '/api/runtimes',
+      remoteAddress: '127.0.0.1',
+      headers: { host: '127.0.0.1', 'content-type': 'application/json' },
+      payload: { executablePath: codexExe, kind: 'codex' }
+    });
+    const codexId = regCodex.json().data.runtimeId as string;
+
+    const createdRes = await wb.app.inject({
+      method: 'POST',
+      url: '/api/interactive-terminals',
+      remoteAddress: '127.0.0.1',
+      headers: { host: '127.0.0.1', 'content-type': 'application/json' },
+      payload: { runtimeId: codexId, directory: workDir }
+    });
+    const term = createdRes.json().data;
+    const acq = await wb.app.inject({
+      method: 'POST',
+      url: `/api/interactive-terminals/${term.terminalId}/control/acquire`,
+      remoteAddress: '127.0.0.1',
+      headers: { host: '127.0.0.1', 'content-type': 'application/json' },
+      payload: { viewerId: 'v1', generation: 1 }
+    });
+    const leaseId = acq.json().data.control.leaseId as string;
+
+    // F04 HTTP mapping: concurrent create with same operationId -> 409 operation_in_progress
+    const origRun = transport.runTerminal.bind(transport);
+    let releaseRun!: () => void;
+    const runGate = new Promise<void>((resolve) => {
+      releaseRun = resolve;
+    });
+    let runEntered!: () => void;
+    const onRunEntered = new Promise<void>((resolve) => {
+      runEntered = resolve;
+    });
+    transport.runTerminal = async (params) => {
+      runEntered();
+      await runGate;
+      return origRun(params);
+    };
+    const inFlightOp = randomUUID();
+    const firstCreate = wb.app.inject({
+      method: 'POST',
+      url: '/api/interactive-terminals',
+      remoteAddress: '127.0.0.1',
+      headers: { host: '127.0.0.1', 'content-type': 'application/json' },
+      payload: { runtimeId: codexId, directory: workDir, operationId: inFlightOp }
+    });
+    await onRunEntered;
+    const dupInFlight = await wb.app.inject({
+      method: 'POST',
+      url: '/api/interactive-terminals',
+      remoteAddress: '127.0.0.1',
+      headers: { host: '127.0.0.1', 'content-type': 'application/json' },
+      payload: { runtimeId: codexId, directory: workDir, operationId: inFlightOp }
+    });
+    expect(dupInFlight.statusCode).toBe(409);
+    expect(dupInFlight.json().error).toBe('operation_in_progress');
+    releaseRun();
+    expect((await firstCreate).statusCode).toBe(201);
+    transport.runTerminal = origRun;
+
+    // F04 HTTP mapping: ambiguous RPC error -> retry returns 409 terminal_operation_ambiguous
+    transport.sendKeys = async () => {
+      throw new Error('simulated transport drop');
+    };
+    const ambOp = randomUUID();
+    await wb.app.inject({
+      method: 'POST',
+      url: `/api/interactive-terminals/${term.terminalId}/keys`,
+      remoteAddress: '127.0.0.1',
+      headers: { host: '127.0.0.1', 'content-type': 'application/json' },
+      payload: {
+        generation: 1,
+        leaseId,
+        viewerId: 'v1',
+        operationId: ambOp,
+        keys: ['esc']
+      }
+    });
+    const ambRetry = await wb.app.inject({
+      method: 'POST',
+      url: `/api/interactive-terminals/${term.terminalId}/keys`,
+      remoteAddress: '127.0.0.1',
+      headers: { host: '127.0.0.1', 'content-type': 'application/json' },
+      payload: {
+        generation: 1,
+        leaseId,
+        viewerId: 'v1',
+        operationId: ambOp,
+        keys: ['esc']
+      }
+    });
+    expect(ambRetry.statusCode).toBe(409);
+    expect(ambRetry.json().error).toBe('terminal_operation_ambiguous');
+
+    // F05: GET /events paused inside service.get() while wb.close() starts must NOT hijack or hang close()
+    const origGet = wb.modules.runtime.interactiveTerminals.get.bind(
+      wb.modules.runtime.interactiveTerminals
+    );
+    let markGetEntered!: () => void;
+    const getEntered = new Promise<void>((resolve) => {
+      markGetEntered = resolve;
+    });
+    let releaseGet!: () => void;
+    const getGate = new Promise<void>((resolve) => {
+      releaseGet = resolve;
+    });
+    (wb.modules.runtime.interactiveTerminals as { get: typeof origGet }).get = async (id) => {
+      markGetEntered();
+      await getGate;
+      return origGet(id);
+    };
+
+    const address = await wb.app.listen({ host: '127.0.0.1', port: 0 });
+    const pendingEventsRes = new Promise<{ statusCode: number; body: string }>((resolve, reject) => {
+      const req = http.get(
+        `${address}/api/interactive-terminals/${term.terminalId}/events?viewerId=late-sse`,
+        { headers: { connection: 'close' } },
+        (res) => {
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => {
+            body += chunk;
+          });
+          res.on('end', () => resolve({ statusCode: res.statusCode ?? 0, body }));
+        }
+      );
+      req.on('error', reject);
+    });
+    await getEntered;
+    const closePromise = wb.close();
+    await new Promise((r) => setTimeout(r, 20));
+    releaseGet();
+
+    const lateRes = await pendingEventsRes;
+    expect(lateRes.statusCode).toBe(503);
+    expect(JSON.parse(lateRes.body)).toMatchObject({ error: 'interactive_terminal_unavailable' });
+    await closePromise;
+    openApps.splice(openApps.indexOf(wb), 1);
   });
 });

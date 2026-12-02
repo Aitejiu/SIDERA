@@ -55,7 +55,8 @@ import {
 import type { HerdrCoreTransport } from './interactive-terminal/herdr-protocol.js';
 import {
   IsolatedHerdrCoreTransport,
-  resolveHerdrCoreExecutable
+  resolveHerdrCoreExecutable,
+  UnavailableHerdrCoreTransport
 } from './interactive-terminal/herdr-transport.js';
 import {
   RuntimeInteractiveTerminalServiceImpl,
@@ -581,26 +582,28 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
 
   let interactiveTerminals: RuntimeInteractiveTerminalService =
     new UnavailableInteractiveTerminalService();
-  if (interactiveTerminalBackendAvailable && store && interactiveTerminalStore && options.dataRoot && options.authorizer) {
-    const transport =
-      options.interactiveTerminalTransport ??
-      new IsolatedHerdrCoreTransport({
-        executablePath: resolvedHerdrCorePath!,
-        dataRoot: options.dataRoot,
-        ...(options.startupTimeoutMs === undefined
-          ? {}
-          : { startupTimeoutMs: options.startupTimeoutMs }),
-        ...(options.terminationGraceMs === undefined
-          ? {}
-          : { shutdownGraceMs: options.terminationGraceMs }),
-        ...(options.terminationTimeoutMs === undefined
-          ? {}
-          : { shutdownTimeoutMs: options.terminationTimeoutMs })
-      });
+  if (store && interactiveTerminalStore && options.dataRoot && options.authorizer) {
+    const transport: HerdrCoreTransport = interactiveTerminalBackendAvailable
+      ? (options.interactiveTerminalTransport ??
+        new IsolatedHerdrCoreTransport({
+          executablePath: resolvedHerdrCorePath!,
+          dataRoot: options.dataRoot,
+          ...(options.startupTimeoutMs === undefined
+            ? {}
+            : { startupTimeoutMs: options.startupTimeoutMs }),
+          ...(options.terminationGraceMs === undefined
+            ? {}
+            : { shutdownGraceMs: options.terminationGraceMs }),
+          ...(options.terminationTimeoutMs === undefined
+            ? {}
+            : { shutdownTimeoutMs: options.terminationTimeoutMs })
+        }))
+      : new UnavailableHerdrCoreTransport();
     interactiveTerminals = new RuntimeInteractiveTerminalServiceImpl({
       runtimeStore: store,
       store: interactiveTerminalStore,
       transport,
+      backendAvailable: interactiveTerminalBackendAvailable,
       authorizer: options.authorizer,
       ...(options.codexHomeDirectory === undefined
         ? {}
@@ -647,10 +650,9 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
         nativeSessions instanceof RuntimeNativeSessionDispatcher
           ? ('available' as const)
           : ('not_implemented' as const),
-      interactiveTerminals:
-        interactiveTerminals instanceof UnavailableInteractiveTerminalService
-          ? ('not_implemented' as const)
-          : ('available' as const)
+      interactiveTerminals: interactiveTerminalBackendAvailable
+        ? ('available' as const)
+        : ('not_implemented' as const)
     }),
     close(): Promise<void> {
       closePromise ??= (async () => {

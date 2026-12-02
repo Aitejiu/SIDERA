@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdirSync,
   rmSync,
+  statSync,
   writeFileSync
 } from 'node:fs';
 import net from 'node:net';
@@ -14,13 +15,12 @@ import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
 
-const execFileAsync = promisify(execFile);
-
 import { RuntimeModuleError } from '../errors.js';
 import {
   classifyOwnedObservation,
   observeProcess,
-  recordedIdentity
+  recordedIdentity,
+  type ProcessObservation
 } from '../process-observer.js';
 import {
   encodeCreditFrame,
@@ -37,6 +37,8 @@ import {
   type HerdrStatusRecord,
   type HerdrTerminalRecord
 } from './herdr-protocol.js';
+
+const execFileAsync = promisify(execFile);
 
 const STRIPPED_HC_ENV_KEYS = [
   'HC_TERMINAL_SOCKET',
@@ -57,6 +59,7 @@ export interface IsolatedHerdrLayout {
 
 function isExecutableFile(candidate: string): boolean {
   try {
+    if (!statSync(candidate).isFile()) return false;
     accessSync(candidate, constants.X_OK);
     return true;
   } catch {
@@ -65,7 +68,7 @@ function isExecutableFile(candidate: string): boolean {
 }
 
 /**
- * Pure executable existence check (never executes the binary or spawns a shell).
+ * Pure executable regular-file existence check (never executes the binary or spawns a shell).
  * Passing `null` explicitly disables automatic discovery.
  */
 export function resolveHerdrCoreExecutable(
@@ -159,6 +162,79 @@ export function buildIsolatedHerdrLayout(options: {
   };
 }
 
+export class UnavailableHerdrCoreTransport implements HerdrCoreTransport {
+  readonly #reasonCode: string;
+  readonly #message: string;
+
+  constructor(
+    reasonCode = 'interactive_terminal_backend_unavailable',
+    message = 'Isolated Herdr Core backend is not available on this host.'
+  ) {
+    this.#reasonCode = reasonCode;
+    this.#message = message;
+  }
+
+  #fail(): never {
+    throw new RuntimeModuleError('runtime_unavailable', this.#message, this.#reasonCode);
+  }
+
+  getRunningCore(): null {
+    return null;
+  }
+
+  async ensureStarted(): Promise<never> {
+    this.#fail();
+  }
+
+  async runTerminal(): Promise<never> {
+    this.#fail();
+  }
+
+  async getTerminal(): Promise<never> {
+    this.#fail();
+  }
+
+  async readScreen(): Promise<never> {
+    this.#fail();
+  }
+
+  async attachObserve(): Promise<never> {
+    this.#fail();
+  }
+
+  async subscribeEvents(): Promise<never> {
+    this.#fail();
+  }
+
+  async sendInput(): Promise<never> {
+    this.#fail();
+  }
+
+  async sendKeys(): Promise<never> {
+    this.#fail();
+  }
+
+  async interrupt(): Promise<never> {
+    this.#fail();
+  }
+
+  async resize(): Promise<never> {
+    this.#fail();
+  }
+
+  async killTerminal(): Promise<never> {
+    this.#fail();
+  }
+
+  async removeTerminal(): Promise<never> {
+    this.#fail();
+  }
+
+  async stop(): Promise<void> {
+    return undefined;
+  }
+}
+
 interface TrackedProcess {
   readonly pid: number;
   readonly identity?: { readonly startTicks: string; readonly cmdlineHash: string };
@@ -245,6 +321,15 @@ export interface IsolatedHerdrCoreTransportOptions {
   readonly rpcTimeoutMs?: number;
   readonly shutdownGraceMs?: number;
   readonly shutdownTimeoutMs?: number;
+  readonly observeProcessImpl?: (pid: number, expectedStart?: string) => Promise<ProcessObservation>;
+  /** Test-only seam to bind directly to an existing local mock Unix socket without spawning hc. */
+  readonly prestartedForTest?: {
+    readonly coreId: string;
+    readonly pid: number;
+    readonly socketPath: string;
+    readonly socketDir: string;
+    readonly trackedPids?: readonly TrackedProcess[];
+  };
 }
 
 export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
@@ -255,6 +340,7 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
   readonly #rpcTimeoutMs: number;
   readonly #shutdownGraceMs: number;
   readonly #shutdownTimeoutMs: number;
+  readonly #observeProcess: (pid: number, expectedStart?: string) => Promise<ProcessObservation>;
 
   #layout: IsolatedHerdrLayout | undefined;
   #coreInfo: { readonly coreId: string; readonly pid: number } | undefined;
@@ -273,12 +359,33 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
     this.#rpcTimeoutMs = options.rpcTimeoutMs ?? 15_000;
     this.#shutdownGraceMs = options.shutdownGraceMs ?? 2_000;
     this.#shutdownTimeoutMs = options.shutdownTimeoutMs ?? 5_000;
+    this.#observeProcess = options.observeProcessImpl ?? observeProcess;
+    if (options.prestartedForTest !== undefined) {
+      const pre = options.prestartedForTest;
+      this.#coreInfo = { coreId: pre.coreId, pid: pre.pid };
+      this.#layout = {
+        sessionName: 'test-prestarted',
+        socketDir: pre.socketDir,
+        socketPath: pre.socketPath,
+        xdgRoot: options.dataRoot,
+        configPath: path.join(options.dataRoot, 'config.toml'),
+        env: {}
+      };
+      for (const tracked of pre.trackedPids ?? []) {
+        this.#trackedProcesses.set(tracked.pid, tracked);
+      }
+    }
+  }
+
+  getRunningCore(): { readonly coreId: string; readonly pid: number } | null {
+    if (this.#stopped || this.#coreInfo === undefined) return null;
+    return this.#coreInfo;
   }
 
   async #trackPid(pid: number | null | undefined): Promise<void> {
     if (typeof pid !== 'number' || !Number.isInteger(pid) || pid < 2) return;
     if (this.#trackedProcesses.has(pid)) return;
-    const observation = await observeProcess(pid);
+    const observation = await this.#observeProcess(pid);
     const identity = recordedIdentity(observation);
     this.#trackedProcesses.set(pid, identity ? { pid, identity } : { pid });
   }
@@ -390,12 +497,19 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
           // ignore
         }
       }
-      for (const tracked of this.#trackedProcesses.values()) {
-        await this.#waitAndTerminateTracked(tracked);
+      let unconfirmed = 0;
+      for (const [pid, tracked] of [...this.#trackedProcesses.entries()]) {
+        const outcome = await this.#waitAndTerminateTracked(tracked);
+        if (outcome === 'exited') {
+          this.#trackedProcesses.delete(pid);
+        } else {
+          unconfirmed += 1;
+        }
       }
-      this.#trackedProcesses.clear();
-      rmSync(layout.socketDir, { recursive: true, force: true });
-      this.#layout = undefined;
+      if (unconfirmed === 0) {
+        rmSync(layout.socketDir, { recursive: true, force: true });
+        this.#layout = undefined;
+      }
       if (error instanceof RuntimeModuleError) throw error;
       throw new RuntimeModuleError(
         'runtime_unavailable',
@@ -421,7 +535,7 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
     return new Promise((resolve, reject) => {
       const socket = net.createConnection(socketPath);
       this.#activeSockets.add(socket);
-      let buffer = '';
+      let rawBuf: Buffer = Buffer.alloc(0);
       let settled = false;
       const done = (fn: () => void) => {
         if (settled) return;
@@ -459,14 +573,14 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
         socket.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) + '\n');
       });
       socket.on('data', (chunk: Buffer) => {
-        buffer += chunk.toString('utf8');
-        const newline = buffer.indexOf('\n');
+        rawBuf = rawBuf.length === 0 ? chunk : Buffer.concat([rawBuf, chunk]);
+        const newline = rawBuf.indexOf(0x0a);
         if (newline < 0) return;
-        const line = buffer.slice(0, newline);
+        const line = rawBuf.subarray(0, newline).toString('utf8');
         let parsed: RpcResponse;
         try {
           parsed = JSON.parse(line) as RpcResponse;
-        } catch (error) {
+        } catch {
           done(() =>
             reject(
               new RuntimeModuleError(
@@ -495,6 +609,17 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
           return;
         }
         done(() => resolve(parsed.result));
+      });
+      socket.on('end', () => {
+        done(() =>
+          reject(
+            new RuntimeModuleError(
+              'runtime_unavailable',
+              `Isolated Herdr Core ended connection during '${method}'.`,
+              'herdr_core_unavailable'
+            )
+          )
+        );
       });
       socket.on('close', () => {
         done(() =>
@@ -598,15 +723,46 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
       let helloBuf: Buffer = Buffer.alloc(0);
       let attachChannel: number | undefined;
       let ready = false;
+      let settled = false;
       let closed = false;
 
+      const failHandshake = (error: RuntimeModuleError) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(handshakeTimer);
+        this.#activeSockets.delete(socket);
+        socket.destroy();
+        reject(error);
+      };
+
+      const handshakeTimer = setTimeout(() => {
+        failHandshake(
+          new RuntimeModuleError(
+            'runtime_unavailable',
+            'terminal.attach observe handshake timed out.',
+            'herdr_core_unavailable'
+          )
+        );
+      }, this.#rpcTimeoutMs);
+      handshakeTimer.unref?.();
+
       const finish = () => {
+        if (!ready) {
+          failHandshake(
+            new RuntimeModuleError(
+              'runtime_unavailable',
+              'terminal.attach observe connection closed before ready.',
+              'herdr_core_unavailable'
+            )
+          );
+          return;
+        }
         if (closed) return;
         closed = true;
         this.#activeSockets.delete(socket);
         const tail = utf8.end();
-        if (tail.length > 0 && ready) handlers.onData(tail);
-        if (ready) handlers.onClose();
+        if (tail.length > 0) handlers.onData(tail);
+        handlers.onClose();
       };
 
       const closeHandle = () => {
@@ -625,37 +781,33 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
       const handleFramedBytes = (buf: Buffer) => {
         const frames = decoder.push(buf);
         for (const frame of frames) {
-          if (frame.channel === 0 && frame.kind === FRAME_DATA) {
+          if (frame.channel === 0 && frame.kind === FRAME_DATA && !ready) {
             const resp = JSON.parse(frame.payload.toString('utf8')) as RpcResponse;
             if (resp.error !== undefined) {
-              socket.destroy();
-              if (!ready) {
-                reject(
-                  new RuntimeModuleError(
-                    'runtime_unavailable',
-                    resp.error.message ?? 'terminal.attach failed.',
-                    'herdr_core_unavailable'
-                  )
-                );
-              }
+              failHandshake(
+                new RuntimeModuleError(
+                  'runtime_unavailable',
+                  resp.error.message ?? 'terminal.attach failed.',
+                  'herdr_core_unavailable'
+                )
+              );
               return;
             }
             const result = resp.result as { readonly channel?: number } | undefined;
             if (typeof result?.channel !== 'number') {
-              socket.destroy();
-              if (!ready) {
-                reject(
-                  new RuntimeModuleError(
-                    'runtime_unavailable',
-                    'terminal.attach did not return a stream channel.',
-                    'herdr_core_unavailable'
-                  )
-                );
-              }
+              failHandshake(
+                new RuntimeModuleError(
+                  'runtime_unavailable',
+                  'terminal.attach did not return a stream channel.',
+                  'herdr_core_unavailable'
+                )
+              );
               return;
             }
             attachChannel = result.channel;
             ready = true;
+            settled = true;
+            clearTimeout(handshakeTimer);
             resolve({ close: closeHandle });
             continue;
           }
@@ -680,8 +832,7 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
 
       socket.on('error', (error) => {
         if (!ready) {
-          this.#activeSockets.delete(socket);
-          reject(
+          failHandshake(
             new RuntimeModuleError(
               'runtime_unavailable',
               `terminal.attach connection failed: ${error.message}`,
@@ -710,8 +861,7 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
             helloBuf = Buffer.alloc(0);
             const resp = JSON.parse(line) as RpcResponse;
             if (resp.error !== undefined) {
-              socket.destroy();
-              reject(
+              failHandshake(
                 new RuntimeModuleError(
                   'runtime_unavailable',
                   resp.error.message ?? 'Framed hello failed.',
@@ -743,9 +893,8 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
           }
           handleFramedBytes(chunk);
         } catch (error) {
-          socket.destroy();
           if (!ready) {
-            reject(
+            failHandshake(
               new RuntimeModuleError(
                 'runtime_unavailable',
                 `Framed attach error: ${error instanceof Error ? error.message : String(error)}`,
@@ -753,11 +902,13 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
               )
             );
           } else {
+            socket.destroy();
             finish();
           }
         }
       });
 
+      socket.on('end', finish);
       socket.on('close', finish);
     });
   }
@@ -774,15 +925,46 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
     return new Promise((resolve, reject) => {
       const socket = net.createConnection(socketPath);
       this.#activeSockets.add(socket);
-      let buffer = '';
+      let rawBuf: Buffer = Buffer.alloc(0);
       let ready = false;
+      let settled = false;
       let closed = false;
 
+      const failHandshake = (error: RuntimeModuleError) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(handshakeTimer);
+        this.#activeSockets.delete(socket);
+        socket.destroy();
+        reject(error);
+      };
+
+      const handshakeTimer = setTimeout(() => {
+        failHandshake(
+          new RuntimeModuleError(
+            'runtime_unavailable',
+            'events.subscribe handshake timed out.',
+            'herdr_core_unavailable'
+          )
+        );
+      }, this.#rpcTimeoutMs);
+      handshakeTimer.unref?.();
+
       const finish = () => {
+        if (!ready) {
+          failHandshake(
+            new RuntimeModuleError(
+              'runtime_unavailable',
+              'events.subscribe connection closed before ready.',
+              'herdr_core_unavailable'
+            )
+          );
+          return;
+        }
         if (closed) return;
         closed = true;
         this.#activeSockets.delete(socket);
-        if (ready) handlers.onClose();
+        handlers.onClose();
       };
 
       const closeHandle = () => {
@@ -793,8 +975,7 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
 
       socket.on('error', (error) => {
         if (!ready) {
-          this.#activeSockets.delete(socket);
-          reject(
+          failHandshake(
             new RuntimeModuleError(
               'runtime_unavailable',
               `events.subscribe failed: ${error.message}`,
@@ -818,11 +999,11 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
       });
 
       socket.on('data', (chunk: Buffer) => {
-        buffer += chunk.toString('utf8');
+        rawBuf = rawBuf.length === 0 ? chunk : Buffer.concat([rawBuf, chunk]);
         let nl: number;
-        while ((nl = buffer.indexOf('\n')) >= 0) {
-          const line = buffer.slice(0, nl).trim();
-          buffer = buffer.slice(nl + 1);
+        while ((nl = rawBuf.indexOf(0x0a)) >= 0) {
+          const line = rawBuf.subarray(0, nl).toString('utf8').trim();
+          rawBuf = rawBuf.subarray(nl + 1);
           if (!line) continue;
           let parsed: RpcResponse;
           try {
@@ -832,8 +1013,7 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
           }
           if (!ready && parsed.id === 1) {
             if (parsed.error !== undefined) {
-              socket.destroy();
-              reject(
+              failHandshake(
                 new RuntimeModuleError(
                   'runtime_unavailable',
                   parsed.error.message ?? 'events.subscribe rejected.',
@@ -843,6 +1023,8 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
               return;
             }
             ready = true;
+            settled = true;
+            clearTimeout(handshakeTimer);
             resolve({ close: closeHandle });
             continue;
           }
@@ -852,6 +1034,7 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
         }
       });
 
+      socket.on('end', finish);
       socket.on('close', finish);
     });
   }
@@ -897,9 +1080,13 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
   async resize(address: string, cols: number, rows: number): Promise<void> {
     await this.ensureStarted();
     const existing = this.#sizeChannels.get(address);
-    if (existing && !existing.socket.destroyed) {
+    if (existing && !existing.socket.destroyed && existing.socket.writable) {
       existing.socket.write(encodeResizeFrame(existing.channel, cols, rows));
       return;
+    }
+    if (existing) {
+      existing.close();
+      this.#sizeChannels.delete(address);
     }
     const socketPath = this.#socketPathOrThrow();
     const opened = await new Promise<ActiveSizeChannel>((resolve, reject) => {
@@ -910,6 +1097,7 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
       let helloBuf: Buffer = Buffer.alloc(0);
       let channel: number | undefined;
       let ready = false;
+      let settled = false;
 
       const cleanup = () => {
         this.#activeSockets.delete(socket);
@@ -917,6 +1105,26 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
           this.#sizeChannels.delete(address);
         }
       };
+
+      const failHandshake = (error: RuntimeModuleError) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(handshakeTimer);
+        cleanup();
+        socket.destroy();
+        reject(error);
+      };
+
+      const handshakeTimer = setTimeout(() => {
+        failHandshake(
+          new RuntimeModuleError(
+            'runtime_unavailable',
+            'Resize channel handshake timed out.',
+            'herdr_core_unavailable'
+          )
+        );
+      }, this.#rpcTimeoutMs);
+      handshakeTimer.unref?.();
 
       const closeChannel = () => {
         if (channel !== undefined && !socket.destroyed) {
@@ -936,8 +1144,7 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
           if (frame.channel === 0 && frame.kind === FRAME_DATA && !ready) {
             const resp = JSON.parse(frame.payload.toString('utf8')) as RpcResponse;
             if (resp.error !== undefined) {
-              socket.destroy();
-              reject(
+              failHandshake(
                 new RuntimeModuleError(
                   'runtime_unavailable',
                   resp.error.message ?? 'terminal.attach resize channel failed.',
@@ -948,8 +1155,7 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
             }
             const ch = (resp.result as { readonly channel?: number } | undefined)?.channel;
             if (typeof ch !== 'number') {
-              socket.destroy();
-              reject(
+              failHandshake(
                 new RuntimeModuleError(
                   'runtime_unavailable',
                   'terminal.attach resize channel returned no channel id.',
@@ -960,6 +1166,8 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
             }
             channel = ch;
             ready = true;
+            settled = true;
+            clearTimeout(handshakeTimer);
             resolve({ socket, channel: ch, close: closeChannel });
             continue;
           }
@@ -975,16 +1183,31 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
         }
       };
 
-      socket.on('error', (error) => {
-        cleanup();
+      const onClosed = () => {
         if (!ready) {
-          reject(
+          failHandshake(
+            new RuntimeModuleError(
+              'runtime_unavailable',
+              'Resize channel closed before ready.',
+              'herdr_core_unavailable'
+            )
+          );
+        } else {
+          cleanup();
+        }
+      };
+
+      socket.on('error', (error) => {
+        if (!ready) {
+          failHandshake(
             new RuntimeModuleError(
               'runtime_unavailable',
               `Resize channel failed: ${error.message}`,
               'herdr_core_unavailable'
             )
           );
+        } else {
+          cleanup();
         }
       });
 
@@ -1005,8 +1228,7 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
             helloBuf = Buffer.alloc(0);
             const resp = JSON.parse(line) as RpcResponse;
             if (resp.error !== undefined) {
-              socket.destroy();
-              reject(
+              failHandshake(
                 new RuntimeModuleError(
                   'runtime_unavailable',
                   resp.error.message ?? 'Framed hello for resize failed.',
@@ -1038,20 +1260,23 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
           }
           handleFramedBytes(chunk);
         } catch (error) {
-          socket.destroy();
           if (!ready) {
-            reject(
+            failHandshake(
               new RuntimeModuleError(
                 'runtime_unavailable',
                 `Resize channel parse error: ${error instanceof Error ? error.message : String(error)}`,
                 'herdr_core_unavailable'
               )
             );
+          } else {
+            socket.destroy();
+            cleanup();
           }
         }
       });
 
-      socket.on('close', cleanup);
+      socket.on('end', onClosed);
+      socket.on('close', onClosed);
     });
     this.#sizeChannels.set(address, opened);
   }
@@ -1084,9 +1309,9 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
     }
   }
 
-  async #waitAndTerminateTracked(tracked: TrackedProcess): Promise<void> {
+  async #waitAndTerminateTracked(tracked: TrackedProcess): Promise<'exited' | 'unconfirmed'> {
     const check = async () => {
-      const obs = await observeProcess(tracked.pid, tracked.identity?.startTicks);
+      const obs = await this.#observeProcess(tracked.pid, tracked.identity?.startTicks);
       if (tracked.identity) {
         return classifyOwnedObservation(obs, tracked.identity);
       }
@@ -1105,26 +1330,42 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
     };
 
     const afterStop = await waitUntil(Date.now() + this.#shutdownGraceMs);
-    if (afterStop === 'gone') return;
-    if (afterStop === 'owned') {
-      try {
-        process.kill(tracked.pid, 'SIGTERM');
-      } catch {
-        // already gone or unkillable
-      }
-      const afterTerm = await waitUntil(
-        Date.now() + Math.max(200, this.#shutdownTimeoutMs - this.#shutdownGraceMs)
-      );
-      if (afterTerm === 'gone') return;
-      if (afterTerm === 'owned') {
-        try {
-          process.kill(tracked.pid, 'SIGKILL');
-        } catch {
-          // already gone
-        }
-        await waitUntil(Date.now() + 1_000);
-      }
+    if (afterStop === 'gone') return 'exited';
+    if (afterStop !== 'owned') return 'unconfirmed';
+
+    try {
+      process.kill(tracked.pid, 'SIGTERM');
+    } catch {
+      // May have just exited; re-observe below.
     }
+    const afterTerm = await waitUntil(
+      Date.now() + Math.max(200, this.#shutdownTimeoutMs - this.#shutdownGraceMs)
+    );
+    if (afterTerm === 'gone') return 'exited';
+    if (afterTerm !== 'owned') return 'unconfirmed';
+
+    try {
+      process.kill(tracked.pid, 'SIGKILL');
+    } catch {
+      // May have just exited; re-observe below.
+    }
+    const afterKill = await waitUntil(Date.now() + 1_000);
+    return afterKill === 'gone' ? 'exited' : 'unconfirmed';
+  }
+
+  async verifyProcessExited(pid: number): Promise<boolean> {
+    if (!Number.isInteger(pid) || pid < 2) return true;
+    const tracked = this.#trackedProcesses.get(pid);
+    if (!tracked) {
+      const obs = await this.#observeProcess(pid);
+      return obs.status === 'exited';
+    }
+    const outcome = await this.#waitAndTerminateTracked(tracked);
+    if (outcome === 'exited') {
+      this.#trackedProcesses.delete(pid);
+      return true;
+    }
+    return false;
   }
 
   stop(): Promise<void> {
@@ -1133,6 +1374,23 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
       if (this.#startPromise !== undefined) {
         await this.#startPromise.catch(() => undefined);
       }
+
+      // Capture any holder PIDs still registered on the isolated core before stopping it.
+      if (this.#layout && existsSync(this.#layout.socketPath)) {
+        try {
+          const status = (await this.#rpc('server.status', {}, 1_500)) as {
+            readonly pid?: number;
+            readonly holders?: readonly { readonly pid?: number }[];
+          };
+          await this.#trackPid(status?.pid);
+          for (const holder of status?.holders ?? []) {
+            await this.#trackPid(holder.pid);
+          }
+        } catch {
+          // Best-effort status check before stop.
+        }
+      }
+
       for (const ch of [...this.#sizeChannels.values()]) ch.close();
       this.#sizeChannels.clear();
       for (const socket of [...this.#activeSockets]) {
@@ -1148,10 +1406,23 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
         }
       }
 
-      for (const tracked of this.#trackedProcesses.values()) {
-        await this.#waitAndTerminateTracked(tracked);
+      const unconfirmedPids: number[] = [];
+      for (const [pid, tracked] of [...this.#trackedProcesses.entries()]) {
+        const outcome = await this.#waitAndTerminateTracked(tracked);
+        if (outcome === 'exited') {
+          this.#trackedProcesses.delete(pid);
+        } else {
+          unconfirmedPids.push(pid);
+        }
       }
-      this.#trackedProcesses.clear();
+
+      if (unconfirmedPids.length > 0) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          `Could not confirm exit of owned interactive terminal process(es): ${unconfirmedPids.join(', ')}.`,
+          'herdr_core_unavailable'
+        );
+      }
 
       if (this.#layout) {
         rmSync(this.#layout.socketDir, { recursive: true, force: true });

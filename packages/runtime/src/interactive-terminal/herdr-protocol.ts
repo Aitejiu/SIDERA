@@ -126,6 +126,8 @@ export interface HerdrCoreEvent {
 }
 
 export interface HerdrCoreTransport {
+  /** Return currently active isolated core identity without spawning a new core. */
+  getRunningCore(): { readonly coreId: string; readonly pid: number } | null;
   ensureStarted(): Promise<{ readonly coreId: string; readonly pid: number }>;
   runTerminal(params: HerdrRunTerminalParams): Promise<HerdrTerminalRecord>;
   getTerminal(address: string): Promise<HerdrTerminalRecord | null>;
@@ -168,5 +170,7 @@ export interface HerdrCoreTransport {
   resize(address: string, cols: number, rows: number): Promise<void>;
   killTerminal(address: string): Promise<HerdrTerminalRecord | null>;
   removeTerminal(address: string): Promise<void>;
+  /** Confirm that a previously owned terminal PID has genuinely exited. */
+  verifyProcessExited?(pid: number): Promise<boolean>;
   stop(): Promise<void>;
 }

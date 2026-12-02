@@ -53,11 +53,11 @@ export const interactiveTerminalMigrations: readonly ModuleMigration[] = [
         terminal_id TEXT NOT NULL,
         kind TEXT NOT NULL,
         request_hash TEXT NOT NULL,
-        receipt_json TEXT NOT NULL,
-        created_at TEXT NOT NULL
-      );`,
-      `CREATE INDEX runtime_interactive_terminal_operations_terminal
-        ON runtime_interactive_terminal_operations(terminal_id, created_at);`
+        status TEXT NOT NULL,
+        receipt_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );`
     ]
   }
 ];
@@ -66,6 +66,8 @@ export const runtimeMigrations: readonly ModuleMigration[] = [
   ...baseRuntimeMigrations,
   ...interactiveTerminalMigrations
 ];
+
+export type InteractiveTerminalOperationStatus = 'pending' | 'completed' | 'ambiguous';
 
 export interface InteractiveTerminalRow {
   readonly terminalId: Uuid;
@@ -95,8 +97,10 @@ export interface InteractiveTerminalOperationRow {
   readonly terminalId: Uuid;
   readonly kind: string;
   readonly requestHash: string;
-  readonly receiptJson: string;
+  readonly status: InteractiveTerminalOperationStatus;
+  readonly receiptJson: string | null;
   readonly createdAt: string;
+  readonly updatedAt: string;
 }
 
 function asNativeStatus(value: unknown): InteractiveTerminalNativeStatus | null {
@@ -135,6 +139,20 @@ function toTerminalRow(raw: Record<string, unknown>): InteractiveTerminalRow {
     createdAt: String(raw.created_at),
     updatedAt: String(raw.updated_at),
     closedAt: raw.closed_at === null || raw.closed_at === undefined ? null : String(raw.closed_at)
+  };
+}
+
+function toOperationRow(raw: Record<string, unknown>): InteractiveTerminalOperationRow {
+  return {
+    operationId: String(raw.operation_id),
+    terminalId: String(raw.terminal_id),
+    kind: String(raw.kind),
+    requestHash: String(raw.request_hash),
+    status: String(raw.status) as InteractiveTerminalOperationStatus,
+    receiptJson:
+      raw.receipt_json === null || raw.receipt_json === undefined ? null : String(raw.receipt_json),
+    createdAt: String(raw.created_at),
+    updatedAt: String(raw.updated_at)
   };
 }
 
@@ -362,31 +380,68 @@ export class InteractiveTerminalStore {
     const raw = this.#db
       .prepare('SELECT * FROM runtime_interactive_terminal_operations WHERE operation_id = ?')
       .get(operationId) as Record<string, unknown> | undefined;
-    if (!raw) return undefined;
-    return {
-      operationId: String(raw.operation_id),
-      terminalId: String(raw.terminal_id),
-      kind: String(raw.kind),
-      requestHash: String(raw.request_hash),
-      receiptJson: String(raw.receipt_json),
-      createdAt: String(raw.created_at)
-    };
+    return raw ? toOperationRow(raw) : undefined;
   }
 
-  saveOperation(row: InteractiveTerminalOperationRow): void {
+  tryReserveOperation(input: {
+    readonly operationId: Uuid;
+    readonly terminalId: Uuid;
+    readonly kind: string;
+    readonly requestHash: string;
+    readonly createdAt: string;
+  }):
+    | { readonly reserved: true }
+    | { readonly reserved: false; readonly existing: InteractiveTerminalOperationRow } {
+    const txn = this.#db.transaction(() => {
+      const existing = this.getOperation(input.operationId);
+      if (existing) {
+        return { reserved: false as const, existing };
+      }
+      this.#db
+        .prepare(
+          `INSERT INTO runtime_interactive_terminal_operations
+             (operation_id, terminal_id, kind, request_hash, status, receipt_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'pending', NULL, ?, ?)`
+        )
+        .run(
+          input.operationId,
+          input.terminalId,
+          input.kind,
+          input.requestHash,
+          input.createdAt,
+          input.createdAt
+        );
+      return { reserved: true as const };
+    });
+    return txn();
+  }
+
+  completeOperation(operationId: Uuid, receiptJson: string, updatedAt: string): void {
     this.#db
       .prepare(
-        `INSERT INTO runtime_interactive_terminal_operations
-           (operation_id, terminal_id, kind, request_hash, receipt_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`
+        `UPDATE runtime_interactive_terminal_operations
+         SET status = 'completed', receipt_json = ?, updated_at = ?
+         WHERE operation_id = ?`
       )
-      .run(
-        row.operationId,
-        row.terminalId,
-        row.kind,
-        row.requestHash,
-        row.receiptJson,
-        row.createdAt
-      );
+      .run(receiptJson, updatedAt, operationId);
+  }
+
+  markOperationAmbiguous(operationId: Uuid, updatedAt: string): void {
+    this.#db
+      .prepare(
+        `UPDATE runtime_interactive_terminal_operations
+         SET status = 'ambiguous', updated_at = ?
+         WHERE operation_id = ? AND status = 'pending'`
+      )
+      .run(updatedAt, operationId);
+  }
+
+  releasePendingOperation(operationId: Uuid): void {
+    this.#db
+      .prepare(
+        `DELETE FROM runtime_interactive_terminal_operations
+         WHERE operation_id = ? AND status = 'pending'`
+      )
+      .run(operationId);
   }
 }
