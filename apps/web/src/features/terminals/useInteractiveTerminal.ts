@@ -9,7 +9,8 @@ import {
 import { parseInteractiveTerminalEvent } from './decoders.js';
 import type {
   InteractiveTerminalScreenSnapshot,
-  InteractiveTerminalSnapshot
+  InteractiveTerminalSnapshot,
+  InteractiveTerminalState
 } from './types.js';
 
 export type InteractiveTerminalStreamState =
@@ -21,6 +22,20 @@ export type InteractiveTerminalStreamState =
 
 const SCREEN_REFRESH_BATCH_MS = 50;
 const RECONNECT_DELAY_MS = 1_500;
+const TERMINAL_UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const LIFECYCLE_ORDER: Readonly<Record<InteractiveTerminalState, number>> = {
+  live: 0,
+  finished: 1,
+  closed: 2
+};
+
+export interface ApplyAuthoritativeSnapshotOptions {
+  readonly requestStartGeneration?: number;
+  readonly requestStartLeaseVersion?: number;
+  readonly releasedLeaseVersion?: number;
+}
 
 export interface UseInteractiveTerminalOptions {
   readonly terminalId: string;
@@ -38,10 +53,26 @@ export interface InteractiveTerminalStateModel {
   readonly loadError: string | null;
   readonly streamState: InteractiveTerminalStreamState;
   readonly isController: boolean;
-  applyAuthoritativeSnapshot: (next: InteractiveTerminalSnapshot) => void;
+  getObservedVersion: () => { readonly generation: number; readonly leaseVersion: number };
+  applyAuthoritativeSnapshot: (
+    next: InteractiveTerminalSnapshot,
+    options?: ApplyAuthoritativeSnapshotOptions
+  ) => void;
   refreshSnapshot: () => Promise<InteractiveTerminalSnapshot | null>;
   scheduleScreenRefresh: () => void;
-  reconnectNow: () => void;
+}
+
+function permanentLoadErrorMessage(status: number): string {
+  if (status === 400) return '无效的交互终端链接（ID 格式不正确）。';
+  if (status === 403) return '当前请求不被本机安全边界允许，无法访问该交互终端。';
+  return '找不到这个交互终端，它可能不存在或不属于当前本机工作台。';
+}
+
+function isPermanentTerminalError(error: unknown): error is ApiError {
+  return (
+    error instanceof ApiError &&
+    (error.status === 400 || error.status === 403 || error.status === 404)
+  );
 }
 
 export function useInteractiveTerminal(
@@ -55,7 +86,6 @@ export function useInteractiveTerminal(
   const [notFound, setNotFound] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [streamState, setStreamState] = useState<InteractiveTerminalStreamState>('connecting');
-  const [connectEpoch, setConnectEpoch] = useState(0);
 
   const onLoseControlRef = useRef(options.onLoseControl);
   onLoseControlRef.current = options.onLoseControl;
@@ -157,7 +187,6 @@ export function useInteractiveTerminal(
           snapshotRef.current.generation === expectedGeneration
         ) {
           screenTrailingRef.current = false;
-          if (screenTimerRef.current !== null) clearTimeout(screenTimerRef.current);
           screenTimerRef.current = setTimeout(() => {
             screenTimerRef.current = null;
             void runScreenRefresh();
@@ -180,26 +209,45 @@ export function useInteractiveTerminal(
     }, SCREEN_REFRESH_BATCH_MS);
   }, [runScreenRefresh]);
 
+  const getObservedVersion = useCallback(
+    () => ({
+      generation: generationRef.current,
+      leaseVersion: leaseVersionRef.current
+    }),
+    []
+  );
+
   const applySnapshotInternal = useCallback(
     (
       next: InteractiveTerminalSnapshot,
       source: 'http' | 'sse_snapshot' | 'sse_state',
-      isFreshConnectionSnapshot = false
-    ) => {
-      if (!mountedRef.current || next.terminalId !== terminalId) return;
-      if (next.generation < generationRef.current) return;
+      isFreshConnectionSnapshot = false,
+      httpOptions?: ApplyAuthoritativeSnapshotOptions
+    ): InteractiveTerminalSnapshot | null => {
+      if (!mountedRef.current || next.terminalId !== terminalId) return snapshotRef.current;
+      if (next.generation < generationRef.current) return snapshotRef.current;
 
       const prev = snapshotRef.current;
       const genAdvanced = generationRef.current > 0 && next.generation > generationRef.current;
 
-      let effectiveControl = next.control;
+      // Same-generation lifecycle states are strictly monotonic: live < finished < closed.
+      // Reject any delayed response that would downgrade an observed terminal state.
+      if (
+        prev !== null &&
+        next.generation === prev.generation &&
+        LIFECYCLE_ORDER[next.state] < LIFECYCLE_ORDER[prev.state]
+      ) {
+        return prev;
+      }
+
+      let effectiveControl = next.state === 'live' ? next.control : null;
       if (genAdvanced || isFreshConnectionSnapshot) {
         if (genAdvanced) {
           cancelScreenRefresh();
           onGenerationChangedRef.current?.(next.generation);
         }
-        leaseVersionRef.current = next.control?.leaseVersion ?? 0;
-        lastSseLeaseVersionRef.current = next.control?.leaseVersion ?? 0;
+        leaseVersionRef.current = effectiveControl?.leaseVersion ?? 0;
+        lastSseLeaseVersionRef.current = effectiveControl?.leaseVersion ?? 0;
       } else if (next.state !== 'live') {
         effectiveControl = null;
       } else if (source === 'http') {
@@ -208,6 +256,29 @@ export function useInteractiveTerminal(
             effectiveControl = prev?.control ?? null;
           } else {
             leaseVersionRef.current = next.control.leaseVersion;
+          }
+        } else if (httpOptions?.releasedLeaseVersion !== undefined) {
+          const releaseVersion = httpOptions.releasedLeaseVersion + 1;
+          const newerControlObserved =
+            prev?.control !== null &&
+            prev?.control !== undefined &&
+            prev.control.leaseVersion > httpOptions.releasedLeaseVersion;
+          if (leaseVersionRef.current > releaseVersion || newerControlObserved) {
+            effectiveControl = prev?.control ?? null;
+          } else {
+            leaseVersionRef.current = Math.max(leaseVersionRef.current, releaseVersion);
+            effectiveControl = null;
+          }
+        } else if (httpOptions?.requestStartLeaseVersion !== undefined) {
+          const effectiveStartLeaseVersion =
+            httpOptions.requestStartGeneration !== undefined &&
+            httpOptions.requestStartGeneration !== next.generation
+              ? 0
+              : httpOptions.requestStartLeaseVersion;
+          if (leaseVersionRef.current > effectiveStartLeaseVersion) {
+            // SSE advanced the observed lease while this HTTP read was in flight;
+            // keep the newer observed control instead of reverting to null.
+            effectiveControl = prev?.control ?? null;
           }
         }
       } else if (source === 'sse_state') {
@@ -259,7 +330,7 @@ export function useInteractiveTerminal(
       if (merged.state === 'closed') {
         cancelScreenRefresh();
         stopStream('closed');
-        return;
+        return merged;
       }
 
       if (source === 'sse_state' || source === 'http') {
@@ -278,38 +349,50 @@ export function useInteractiveTerminal(
           scheduleScreenRefresh();
         }
       }
+
+      return merged;
     },
     [cancelScreenRefresh, scheduleScreenRefresh, stopStream, terminalId, viewerId]
   );
 
   const applyAuthoritativeSnapshot = useCallback(
-    (next: InteractiveTerminalSnapshot) => {
-      applySnapshotInternal(next, 'http', false);
+    (next: InteractiveTerminalSnapshot, httpOptions?: ApplyAuthoritativeSnapshotOptions) => {
+      applySnapshotInternal(next, 'http', false, httpOptions);
     },
     [applySnapshotInternal]
   );
 
   const refreshSnapshot = useCallback(async (): Promise<InteractiveTerminalSnapshot | null> => {
+    if (!TERMINAL_UUID_PATTERN.test(terminalId)) {
+      if (mountedRef.current) {
+        setLoading(false);
+        setNotFound(true);
+        setLoadError(permanentLoadErrorMessage(400));
+        stopStream('error');
+      }
+      return null;
+    }
+    const requestStartGeneration = generationRef.current;
+    const requestStartLeaseVersion = leaseVersionRef.current;
     try {
       const next = await chatApi.getInteractiveTerminal(terminalId);
       if (!mountedRef.current) return null;
-      applySnapshotInternal(next, 'http', false);
+      applySnapshotInternal(next, 'http', false, {
+        requestStartGeneration,
+        requestStartLeaseVersion
+      });
       return next;
     } catch (error) {
       if (!mountedRef.current) return null;
-      if (error instanceof ApiError && error.status === 404) {
+      if (isPermanentTerminalError(error)) {
         setLoading(false);
         setNotFound(true);
-        setLoadError('找不到这个交互终端，它可能不存在或不属于当前本机工作台。');
+        setLoadError(permanentLoadErrorMessage(error.status));
         stopStream('error');
       }
       return null;
     }
   }, [applySnapshotInternal, stopStream, terminalId]);
-
-  const reconnectNow = useCallback(() => {
-    setConnectEpoch((epoch) => epoch + 1);
-  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -324,6 +407,17 @@ export function useInteractiveTerminal(
 
     setSnapshot(null);
     setScreen(null);
+
+    if (!TERMINAL_UUID_PATTERN.test(terminalId)) {
+      setLoading(false);
+      setNotFound(true);
+      setLoadError(permanentLoadErrorMessage(400));
+      setStreamState('error');
+      return () => {
+        mountedRef.current = false;
+      };
+    }
+
     setLoading(true);
     setNotFound(false);
     setLoadError(null);
@@ -349,11 +443,17 @@ export function useInteractiveTerminal(
       const probeController = new AbortController();
       reconnectProbeAbortRef.current = probeController;
 
+      const requestStartGeneration = generationRef.current;
+      const requestStartLeaseVersion = leaseVersionRef.current;
+
       try {
         const latest = await chatApi.getInteractiveTerminal(terminalId, probeController.signal);
         if (probeController.signal.aborted || !mountedRef.current) return;
-        applySnapshotInternal(latest, 'http', false);
-        if (latest.state === 'closed') {
+        const effective = applySnapshotInternal(latest, 'http', false, {
+          requestStartGeneration,
+          requestStartLeaseVersion
+        });
+        if (effective?.state === 'closed' || latest.state === 'closed') {
           stopStream('closed');
           return;
         }
@@ -361,10 +461,10 @@ export function useInteractiveTerminal(
         scheduleReconnect();
       } catch (error) {
         if (probeController.signal.aborted || !mountedRef.current) return;
-        if (error instanceof ApiError && error.status === 404) {
+        if (isPermanentTerminalError(error)) {
           setLoading(false);
           setNotFound(true);
-          setLoadError('找不到这个交互终端，它可能不存在或不属于当前本机工作台。');
+          setLoadError(permanentLoadErrorMessage(error.status));
           stopStream('error');
           return;
         }
@@ -419,11 +519,12 @@ export function useInteractiveTerminal(
         expectingSnapshotRef.current = false;
         connectionLastSeqRef.current = event.sequence;
         const prevGeneration = generationRef.current;
-        applySnapshotInternal(event.snapshot, 'sse_snapshot', isFresh);
+        const effective = applySnapshotInternal(event.snapshot, 'sse_snapshot', isFresh);
 
         if (
           event.screen.terminalId === terminalId &&
-          event.screen.generation === event.snapshot.generation
+          event.screen.generation === event.snapshot.generation &&
+          effective?.generation === event.snapshot.generation
         ) {
           const keepExistingNonEmpty =
             event.snapshot.generation === prevGeneration &&
@@ -445,7 +546,7 @@ export function useInteractiveTerminal(
           }
         }
 
-        if (event.snapshot.state !== 'closed') {
+        if (effective?.state !== 'closed' && event.snapshot.state !== 'closed') {
           setStreamState('live');
         }
       };
@@ -584,7 +685,6 @@ export function useInteractiveTerminal(
   }, [
     applySnapshotInternal,
     cancelScreenRefresh,
-    connectEpoch,
     scheduleScreenRefresh,
     stopStream,
     terminalId,
@@ -605,9 +705,9 @@ export function useInteractiveTerminal(
     loadError,
     streamState,
     isController,
+    getObservedVersion,
     applyAuthoritativeSnapshot,
     refreshSnapshot,
-    scheduleScreenRefresh,
-    reconnectNow
+    scheduleScreenRefresh
   };
 }

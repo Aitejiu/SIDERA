@@ -48,7 +48,10 @@ describe('W07 web static fallback', () => {
       '/skills',
       '/skills/7863af96-bafc-488d-bc65-384c9a73e58e',
       '/terminals',
+      '/terminals/',
       '/terminals/7863af96-bafc-488d-bc65-384c9a73e58e',
+      '/terminals/7863af96-bafc-488d-bc65-384c9a73e58e/',
+      '/terminals/t-1/',
       '/connections'
     ];
     for (const url of approved) {
@@ -64,7 +67,9 @@ describe('W07 web static fallback', () => {
       '/runtime-configs/a/b',
       '/skills/a/b',
       '/chats/a/b',
+      '/terminals//',
       '/terminals/a/b',
+      '/terminals/a/b/',
       '/tasks',
       '/connections/extra',
       '/api/not-a-route',

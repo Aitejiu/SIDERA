@@ -890,6 +890,440 @@ describe('W14-T2 dual-tab observation, takeover, fencing, IME, generation guard 
     });
   });
 
+  it('R1-01: locks new submissions on 503 and undecodable 2xx, preserves post-submit draft edits on retry, and locks CreateTerminalDialog pendingRetry', async () => {
+    const user = userEvent.setup();
+    const controlled = makeSnapshot({
+      control: {
+        leaseId: LEASE_1,
+        viewerId: 'tab-1',
+        leaseVersion: 1,
+        acquiredAt: '2026-12-02T10:00:01.000Z'
+      }
+    });
+    const inputSpy = vi.spyOn(chatApi, 'sendInteractiveTerminalInput');
+    const keysSpy = vi.spyOn(chatApi, 'sendInteractiveTerminalKeys');
+
+    render(<TerminalDetailPage terminalId={TERMINAL_ID} viewerId="tab-1" onBack={vi.fn()} />);
+    await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
+    act(() => {
+      MockEventSource.instances[0]!.emit({
+        type: 'snapshot',
+        sequence: 1,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:01.000Z',
+        snapshot: controlled,
+        screen: makeScreen()
+      });
+    });
+
+    const input = screen.getByLabelText('终端输入');
+    await user.type(input, 'first-line');
+
+    // Undecodable 2xx MUST enter ambiguousOp and lock new submissions / Enter key.
+    inputSpy.mockRejectedValueOnce(
+      new ApiError(200, 'interactive_terminal_response_invalid', '交互终端响应字段结构无效。')
+    );
+    await user.click(screen.getByRole('button', { name: '发送并回车' }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '按原操作重试' })).toBeInTheDocument()
+    );
+    expect(screen.getByRole('button', { name: '放弃未决操作' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '发送并回车' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '发送按键文本（不回车）' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '发送 Esc 键' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '重建终端（新世代）' })).toBeDisabled();
+
+    // User edits draft while ambiguousOp is pending; pressing Enter MUST NOT allocate a new operationId.
+    await user.clear(input);
+    await user.type(input, 'edited-later-draft');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(inputSpy).toHaveBeenCalledTimes(1);
+    const originalOpId = inputSpy.mock.calls[0]![1].operationId;
+
+    // Explicit same-ID retry succeeds -> retries original text with original operationId,
+    // AND preserves the user's post-submit edited draft!
+    inputSpy.mockResolvedValueOnce({
+      operationId: originalOpId,
+      terminalId: TERMINAL_ID,
+      generation: 1,
+      kind: 'input',
+      accepted: true,
+      turn: 1,
+      recordedAt: '2026-12-02T10:00:02.000Z'
+    });
+    await user.click(screen.getByRole('button', { name: '按原操作重试' }));
+    await waitFor(() => expect(inputSpy).toHaveBeenCalledTimes(2));
+    expect(inputSpy.mock.calls[1]![1]).toMatchObject({
+      operationId: originalOpId,
+      text: 'first-line'
+    });
+    expect(input).toHaveValue('edited-later-draft');
+    expect(keysSpy).not.toHaveBeenCalled();
+
+    // CreateTerminalDialog locks pendingRetry across 503 and requires explicit retry or abandon.
+    cleanup();
+    vi.spyOn(chatApi, 'listInteractiveTerminals').mockResolvedValue([]);
+    const createSpy = vi
+      .spyOn(chatApi, 'createInteractiveTerminal')
+      .mockRejectedValueOnce(new ApiError(503, 'herdr_core_unavailable', 'Temporary unavailable'))
+      .mockResolvedValueOnce(makeSnapshot());
+
+    render(
+      <TerminalsListPage
+        runtimes={makeRuntimes()}
+        onOpenTerminal={vi.fn()}
+        onOpenRuntimes={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(chatApi.listInteractiveTerminals).toHaveBeenCalledTimes(1));
+    await user.click(screen.getAllByRole('button', { name: /新建交互终端/ })[0]!);
+    const dialog = await screen.findByRole('dialog', { name: '新建交互终端' });
+    const dirInput = within(dialog).getByLabelText(/工作目录/);
+    await user.type(dirInput, '/tmp/wb-project');
+    await user.click(within(dialog).getByRole('button', { name: '创建交互终端' }));
+
+    await waitFor(() =>
+      expect(within(dialog).getByRole('button', { name: '按原操作重试创建' })).toBeInTheDocument()
+    );
+    expect(within(dialog).getByRole('button', { name: '放弃未决创建并修改参数' })).toBeInTheDocument();
+    expect(dirInput).toBeDisabled();
+    const createOpId = createSpy.mock.calls[0]![0].operationId;
+
+    await user.click(within(dialog).getByRole('button', { name: '按原操作重试创建' }));
+    await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(2));
+    expect(createSpy.mock.calls[1]![0].operationId).toBe(createOpId);
+
+    // Explicit abandon unlocks editing and allows a fresh operationId on next create.
+    cleanup();
+    const createSpy2 = vi
+      .spyOn(chatApi, 'createInteractiveTerminal')
+      .mockRejectedValueOnce(new ApiError(200, 'interactive_terminal_response_invalid', 'Bad 2xx'))
+      .mockResolvedValueOnce(makeSnapshot());
+    render(
+      <TerminalsListPage
+        runtimes={makeRuntimes()}
+        onOpenTerminal={vi.fn()}
+        onOpenRuntimes={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(chatApi.listInteractiveTerminals).toHaveBeenCalled());
+    await user.click(screen.getAllByRole('button', { name: /新建交互终端/ })[0]!);
+    const dialog2 = await screen.findByRole('dialog', { name: '新建交互终端' });
+    const dirInput2 = within(dialog2).getByLabelText(/工作目录/);
+    await user.type(dirInput2, '/tmp/wb-project-a');
+    await user.click(within(dialog2).getByRole('button', { name: '创建交互终端' }));
+    await waitFor(() =>
+      expect(within(dialog2).getByRole('button', { name: '放弃未决创建并修改参数' })).toBeInTheDocument()
+    );
+    expect(dirInput2).toBeDisabled();
+    await user.click(within(dialog2).getByRole('button', { name: '放弃未决创建并修改参数' }));
+    expect(dirInput2).not.toBeDisabled();
+    await user.clear(dirInput2);
+    await user.type(dirInput2, '/tmp/wb-project-b');
+    await user.click(within(dialog2).getByRole('button', { name: '创建交互终端' }));
+    await waitFor(() => expect(createSpy2).toHaveBeenCalledTimes(2));
+    expect(createSpy2.mock.calls[1]![0].operationId).not.toBe(
+      createSpy2.mock.calls[0]![0].operationId
+    );
+  });
+
+  it('R1-02: prevents delayed HTTP release null from overwriting newer SSE lease and prevents stale GET live from reverting closed', async () => {
+    const user = userEvent.setup();
+    const tab1Control = {
+      leaseId: LEASE_1,
+      viewerId: 'tab-1',
+      leaseVersion: 1,
+      acquiredAt: '2026-12-02T10:00:01.000Z'
+    };
+    const tab2Control = {
+      leaseId: LEASE_2,
+      viewerId: 'tab-2',
+      leaseVersion: 2,
+      acquiredAt: '2026-12-02T10:00:02.000Z'
+    };
+
+    let resolveRelease!: (snap: InteractiveTerminalSnapshot) => void;
+    vi.spyOn(chatApi, 'releaseInteractiveTerminalControl').mockImplementation(
+      () =>
+        new Promise<InteractiveTerminalSnapshot>((resolve) => {
+          resolveRelease = resolve;
+        })
+    );
+
+    render(<TerminalDetailPage terminalId={TERMINAL_ID} viewerId="tab-1" onBack={vi.fn()} />);
+    await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
+    const es = MockEventSource.instances[0]!;
+
+    act(() => {
+      es.emit({
+        type: 'snapshot',
+        sequence: 1,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:01.000Z',
+        snapshot: makeSnapshot({ control: tab1Control }),
+        screen: makeScreen()
+      });
+    });
+
+    // Tab 1 clicks release -> HTTP hangs.
+    await user.click(screen.getByRole('button', { name: '释放控制' }));
+
+    // Meanwhile SSE already delivers Tab 2 taking over at leaseVersion 2.
+    act(() => {
+      es.emit({
+        type: 'lease',
+        sequence: 2,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:02.000Z',
+        control: tab2Control,
+        leaseVersion: 2
+      });
+    });
+    expect(screen.getByText('只读观察（另一视图控制中）')).toBeInTheDocument();
+
+    // Now delayed release HTTP returns control: null -> MUST keep Tab 2 controlling!
+    await act(async () => {
+      resolveRelease(makeSnapshot({ control: null }));
+      await Promise.resolve();
+    });
+    expect(screen.getByText('只读观察（另一视图控制中）')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '接管控制' })).toBeDisabled();
+
+    // Delayed same-generation GET returning live MUST NOT revert closed or restart SSE.
+    cleanup();
+    MockEventSource.instances = [];
+    let resolveDelayedLiveGet!: (snap: InteractiveTerminalSnapshot) => void;
+    vi.spyOn(chatApi, 'getInteractiveTerminal').mockImplementationOnce(
+      () =>
+        new Promise<InteractiveTerminalSnapshot>((resolve) => {
+          resolveDelayedLiveGet = resolve;
+        })
+    );
+    vi.spyOn(chatApi, 'sendInteractiveTerminalKeys').mockRejectedValueOnce(
+      new ApiError(409, 'terminal_lease_expired', 'Lease expired')
+    );
+
+    render(<TerminalDetailPage terminalId={TERMINAL_ID} viewerId="tab-1" onBack={vi.fn()} />);
+    await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
+    const es2 = MockEventSource.instances[0]!;
+    act(() => {
+      es2.emit({
+        type: 'snapshot',
+        sequence: 1,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:01.000Z',
+        snapshot: makeSnapshot({ control: tab1Control }),
+        screen: makeScreen({ text: 'FINAL LIVE FRAME' })
+      });
+    });
+
+    // Trigger 409 conflict which starts refreshSnapshot() (GET hangs).
+    await user.click(screen.getByRole('button', { name: '发送 Esc 键' }));
+    await waitFor(() => expect(resolveDelayedLiveGet).toBeTypeOf('function'));
+
+    // Before GET resolves, SSE delivers closed state and stops stream.
+    act(() => {
+      es2.emit({
+        type: 'state',
+        sequence: 2,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:03.000Z',
+        snapshot: makeSnapshot({
+          state: 'closed',
+          control: null,
+          exitReason: 'closed_by_user',
+          closedAt: '2026-12-02T10:00:03.000Z'
+        })
+      });
+    });
+    expect(screen.getByText('已关闭')).toBeInTheDocument();
+    expect(es2.readyState).toBe(MockEventSource.CLOSED);
+
+    // Delayed same-generation live GET resolves -> MUST remain closed and NOT restart SSE!
+    await act(async () => {
+      resolveDelayedLiveGet(makeSnapshot({ state: 'live', control: null }));
+      await Promise.resolve();
+    });
+    expect(screen.getByText('已关闭')).toBeInTheDocument();
+    expect(screen.getByText('FINAL LIVE FRAME')).toBeInTheDocument();
+    expect(MockEventSource.instances).toHaveLength(1);
+    expect(es2.readyState).toBe(MockEventSource.CLOSED);
+  });
+
+  it('R1-03: re-verifies write fence on queue dequeue and retry so read-only views emit zero POSTs', async () => {
+    const user = userEvent.setup();
+    const controlled = makeSnapshot({
+      control: {
+        leaseId: LEASE_1,
+        viewerId: 'tab-1',
+        leaseVersion: 1,
+        acquiredAt: '2026-12-02T10:00:01.000Z'
+      }
+    });
+
+    let resolveFirstWrite!: () => void;
+    const keysSpy = vi
+      .spyOn(chatApi, 'sendInteractiveTerminalKeys')
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirstWrite = () =>
+              resolve({
+                operationId: 'op-1',
+                terminalId: TERMINAL_ID,
+                generation: 1,
+                kind: 'keys',
+                accepted: true,
+                turn: 0,
+                recordedAt: '2026-12-02T10:00:02.000Z'
+              });
+          })
+      );
+    const resizeSpy = vi.spyOn(chatApi, 'resizeInteractiveTerminal');
+
+    render(<TerminalDetailPage terminalId={TERMINAL_ID} viewerId="tab-1" onBack={vi.fn()} />);
+    await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
+    const es = MockEventSource.instances[0]!;
+    act(() => {
+      es.emit({
+        type: 'snapshot',
+        sequence: 1,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:01.000Z',
+        snapshot: controlled,
+        screen: makeScreen()
+      });
+    });
+
+    // 1) Start write #1 (Esc) which hangs in flight.
+    await user.click(screen.getByRole('button', { name: '发送 Esc 键' }));
+    await waitFor(() => expect(keysSpy).toHaveBeenCalledTimes(1));
+
+    // 2) While write #1 is pending, queue write #2 (Tab) AND trigger coalesced resize (wait 170ms so it enqueues into writeQueue).
+    await user.click(screen.getByRole('button', { name: '发送 Tab 键' }));
+    const colsInput = screen.getByLabelText('终端列数');
+    await user.clear(colsInput);
+    await user.type(colsInput, '118');
+    await user.click(screen.getByRole('button', { name: '应用尺寸' }));
+    await new Promise((resolve) => setTimeout(resolve, 180));
+
+    // Still only 1 POST issued because writeQueue is serialized behind write #1.
+    expect(keysSpy).toHaveBeenCalledTimes(1);
+    expect(resizeSpy).toHaveBeenCalledTimes(0);
+
+    // 3) Lose control via SSE BEFORE write #1 finishes.
+    act(() => {
+      es.emit({
+        type: 'lease',
+        sequence: 2,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:02.000Z',
+        control: null,
+        leaseVersion: 2
+      });
+    });
+
+    // 4) Finish write #1 -> queued Tab and queued resize MUST be blocked at dequeue (0 extra POSTs!).
+    await act(async () => {
+      resolveFirstWrite();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    expect(keysSpy).toHaveBeenCalledTimes(1);
+    expect(resizeSpy).toHaveBeenCalledTimes(0);
+
+    // 5) Ambiguous write retry button MUST be disabled with 0 POSTs after losing control.
+    cleanup();
+    MockEventSource.instances = [];
+    const keysSpy2 = vi
+      .spyOn(chatApi, 'sendInteractiveTerminalKeys')
+      .mockRejectedValueOnce(new ApiError(503, 'herdr_core_unavailable', 'Unavailable'));
+    render(<TerminalDetailPage terminalId={TERMINAL_ID} viewerId="tab-1" onBack={vi.fn()} />);
+    await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
+    const es2 = MockEventSource.instances[0]!;
+    act(() => {
+      es2.emit({
+        type: 'snapshot',
+        sequence: 1,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:01.000Z',
+        snapshot: controlled,
+        screen: makeScreen()
+      });
+    });
+
+    const input2 = screen.getByLabelText('终端输入');
+    await user.type(input2, 'ambig-draft');
+    await user.click(screen.getByRole('button', { name: '发送按键文本（不回车）' }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '按原操作重试' })).toBeInTheDocument()
+    );
+    expect(keysSpy2).toHaveBeenCalledTimes(1);
+
+    // Lose control via SSE -> retry button MUST be disabled and emit 0 POSTs.
+    act(() => {
+      es2.emit({
+        type: 'lease',
+        sequence: 2,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:02.000Z',
+        control: null,
+        leaseVersion: 2
+      });
+    });
+
+    const retryBtn = screen.getByRole('button', { name: '按原操作重试' });
+    expect(retryBtn).toBeDisabled();
+    expect(screen.getByText(/只读态不重发写请求/)).toBeInTheDocument();
+    expect(input2).toHaveValue('ambig-draft');
+    await user.click(retryBtn);
+    expect(keysSpy2).toHaveBeenCalledTimes(1);
+  });
+
+  it('R1-05: shows terminal invalid-link error immediately for non-UUID terminalId with zero EventSource reconnects', async () => {
+    vi.useFakeTimers();
+    const getSpy = vi.spyOn(chatApi, 'getInteractiveTerminal');
+    const onBack = vi.fn();
+
+    render(<TerminalDetailPage terminalId="not-a-uuid" viewerId="tab-1" onBack={onBack} />);
+
+    expect(screen.getByRole('alert')).toHaveTextContent(/无效的交互终端链接/);
+    expect(screen.getByRole('button', { name: '返回列表' })).toBeInTheDocument();
+    expect(MockEventSource.instances).toHaveLength(0);
+    expect(getSpy).not.toHaveBeenCalled();
+
+    act(() => {
+      vi.advanceTimersByTime(10_000);
+    });
+    expect(MockEventSource.instances).toHaveLength(0);
+    expect(getSpy).not.toHaveBeenCalled();
+
+    // Server-returned 400 on a syntactically valid UUID also stops reconnecting immediately.
+    cleanup();
+    vi.useRealTimers();
+    MockEventSource.instances = [];
+    const getSpy2 = vi
+      .spyOn(chatApi, 'getInteractiveTerminal')
+      .mockRejectedValueOnce(new ApiError(400, 'invalid_request', 'Invalid terminal id'));
+    render(<TerminalDetailPage terminalId={TERMINAL_ID} viewerId="tab-1" onBack={onBack} />);
+    await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
+    act(() => {
+      MockEventSource.instances[0]!.emitError(MockEventSource.CLOSED);
+    });
+    await waitFor(() => expect(getSpy2).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole('alert')).toHaveTextContent(/无效的交互终端链接/);
+    expect(screen.getByRole('button', { name: '返回列表' })).toBeInTheDocument();
+    expect(MockEventSource.instances).toHaveLength(1);
+  });
+
   it('rejects stale screen responses from an older generation and preserves last screen on finished/closed', async () => {
     let resolveStaleScreen!: (screen: InteractiveTerminalScreenSnapshot) => void;
     vi.spyOn(chatApi, 'readInteractiveTerminalScreen').mockImplementation(

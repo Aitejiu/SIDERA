@@ -246,7 +246,8 @@ function isWebPagePath(pathname: string): boolean {
     pathname === '/skills' ||
     /^\/skills\/[^/]+$/.test(pathname) ||
     pathname === '/terminals' ||
-    /^\/terminals\/[^/]+$/.test(pathname) ||
+    pathname === '/terminals/' ||
+    /^\/terminals\/[^/]+\/?$/.test(pathname) ||
     pathname === '/connections'
   );
 }

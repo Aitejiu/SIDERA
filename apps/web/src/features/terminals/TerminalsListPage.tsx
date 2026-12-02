@@ -76,7 +76,8 @@ function runtimeDisplayLabel(runtime: RuntimeInstallation): string {
 function isAmbiguousCreateError(error: unknown): boolean {
   if (!(error instanceof ApiError)) return true;
   return (
-    error.status === 503 ||
+    error.status >= 500 ||
+    error.reasonCode === 'interactive_terminal_response_invalid' ||
     error.reasonCode === 'terminal_operation_ambiguous' ||
     error.reasonCode === 'operation_in_progress' ||
     error.reasonCode === 'herdr_core_unavailable' ||
@@ -323,9 +324,8 @@ function CreateTerminalDialog({
     }
   }, [selectedRuntimeId, supportedRuntimes]);
 
-  const clearPendingOnEdit = () => {
-    if (pendingRetry !== null) setPendingRetry(null);
-    if (submitError !== null) setSubmitError(null);
+  const clearErrorOnEdit = () => {
+    if (submitError !== null && pendingRetry === null) setSubmitError(null);
   };
 
   const executeCreate = async (payload: {
@@ -343,11 +343,14 @@ function CreateTerminalDialog({
       onCreated(created);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      setSubmitError(message);
       if (isAmbiguousCreateError(err)) {
         setPendingRetry(payload);
+        setSubmitError(
+          `${message} 创建结果未决，已锁定当前参数与 operationId，避免重复启动新终端；请选择「按原操作重试创建」或「放弃未决创建并修改参数」。`
+        );
       } else {
         setPendingRetry(null);
+        setSubmitError(message);
       }
     } finally {
       setBusy(false);
@@ -356,7 +359,7 @@ function CreateTerminalDialog({
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (busy) return;
+    if (busy || pendingRetry !== null) return;
     if (selectedRuntimeId === '') {
       setSubmitError('请先在运行时页面登记支持交互终端的 Codex CLI 安装。');
       return;
@@ -376,23 +379,17 @@ function CreateTerminalDialog({
       setSubmitError(`终端行数必须为 ${MIN_ROWS}–${MAX_ROWS} 之间的整数。`);
       return;
     }
-    const operationId =
-      pendingRetry !== null &&
-      pendingRetry.runtimeId === selectedRuntimeId &&
-      pendingRetry.directory === trimmedDir &&
-      pendingRetry.cols === cols &&
-      pendingRetry.rows === rows
-        ? pendingRetry.operationId
-        : createOperationId();
 
     await executeCreate({
-      operationId,
+      operationId: createOperationId(),
       runtimeId: selectedRuntimeId,
       directory: trimmedDir,
       cols,
       rows
     });
   };
+
+  const formLocked = busy || pendingRetry !== null;
 
   return (
     <Dialog
@@ -411,14 +408,27 @@ function CreateTerminalDialog({
             取消
           </button>
           {pendingRetry ? (
-            <button
-              type="button"
-              className="primary-button"
-              onClick={() => void executeCreate(pendingRetry)}
-              disabled={busy}
-            >
-              按原操作重试
-            </button>
+            <>
+              <button
+                type="button"
+                className="quiet-button"
+                onClick={() => {
+                  setPendingRetry(null);
+                  setSubmitError(null);
+                }}
+                disabled={busy}
+              >
+                放弃未决创建并修改参数
+              </button>
+              <button
+                type="button"
+                className="primary-button"
+                onClick={() => void executeCreate(pendingRetry)}
+                disabled={busy}
+              >
+                {busy ? '正在重试…' : '按原操作重试创建'}
+              </button>
+            </>
           ) : (
             <button
               type="submit"
@@ -461,10 +471,10 @@ function CreateTerminalDialog({
                       name="interactive-terminal-runtime"
                       value={runtime.runtimeId}
                       checked={supported && selectedRuntimeId === runtime.runtimeId}
-                      disabled={!supported || busy}
+                      disabled={!supported || formLocked}
                       onChange={() => {
                         setSelectedRuntimeId(runtime.runtimeId);
-                        clearPendingOnEdit();
+                        clearErrorOnEdit();
                       }}
                     />
                     <div className="terminal-runtime-option__body">
@@ -498,10 +508,10 @@ function CreateTerminalDialog({
             required
             placeholder="例如 /Users/yourname/project"
             value={directory}
-            disabled={busy}
+            disabled={formLocked}
             onChange={(event) => {
               setDirectory(event.target.value);
-              clearPendingOnEdit();
+              clearErrorOnEdit();
             }}
           />
         </label>
@@ -515,10 +525,10 @@ function CreateTerminalDialog({
               min={MIN_COLS}
               max={MAX_COLS}
               value={colsInput}
-              disabled={busy}
+              disabled={formLocked}
               onChange={(event) => {
                 setColsInput(event.target.value);
-                clearPendingOnEdit();
+                clearErrorOnEdit();
               }}
             />
           </label>
@@ -530,10 +540,10 @@ function CreateTerminalDialog({
               min={MIN_ROWS}
               max={MAX_ROWS}
               value={rowsInput}
-              disabled={busy}
+              disabled={formLocked}
               onChange={(event) => {
                 setRowsInput(event.target.value);
-                clearPendingOnEdit();
+                clearErrorOnEdit();
               }}
             />
           </label>

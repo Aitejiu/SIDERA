@@ -44,7 +44,7 @@ const MAX_COLS = 500;
 const MIN_ROWS = 5;
 const MAX_ROWS = 200;
 
-type AmbiguousOperation =
+type AmbiguousWriteOperation =
   | {
       readonly kind: 'input';
       readonly label: string;
@@ -54,6 +54,7 @@ type AmbiguousOperation =
       readonly viewerId: string;
       readonly text: string;
       readonly clearsDraft: true;
+      readonly submittedDraftRevision: number;
     }
   | {
       readonly kind: 'keys';
@@ -64,6 +65,7 @@ type AmbiguousOperation =
       readonly viewerId: string;
       readonly keys: readonly string[];
       readonly clearsDraft: boolean;
+      readonly submittedDraftRevision?: number;
     }
   | {
       readonly kind: 'interrupt';
@@ -82,7 +84,10 @@ type AmbiguousOperation =
       readonly viewerId: string;
       readonly cols: number;
       readonly rows: number;
-    }
+    };
+
+type AmbiguousOperation =
+  | AmbiguousWriteOperation
   | {
       readonly kind: 'recreate';
       readonly label: string;
@@ -108,7 +113,8 @@ function isConflictRefreshError(error: unknown): boolean {
 function isAmbiguousError(error: unknown): boolean {
   if (!(error instanceof ApiError)) return true;
   return (
-    error.status === 503 ||
+    error.status >= 500 ||
+    error.reasonCode === 'interactive_terminal_response_invalid' ||
     error.reasonCode === 'terminal_operation_ambiguous' ||
     error.reasonCode === 'operation_in_progress' ||
     error.reasonCode === 'herdr_core_unavailable' ||
@@ -118,7 +124,10 @@ function isAmbiguousError(error: unknown): boolean {
 
 function translateTerminalError(error: unknown): string {
   if (!(error instanceof ApiError)) {
-    return '网络连接中断或响应未返回，操作结果未决；可点击「按原操作重试」复用原 operationId 核对。';
+    return '网络连接中断或响应未返回，操作结果未决；已锁定新提交，请点击「按原操作重试」复用原 operationId 核对，或点击「放弃未决操作」。';
+  }
+  if (error.reasonCode === 'interactive_terminal_response_invalid' || error.status >= 500) {
+    return `${error.message} 操作结果未决，已锁定新提交；请点击「按原操作重试」复用原 operationId 核对，或点击「放弃未决操作」。`;
   }
   switch (error.reasonCode) {
     case 'terminal_control_required':
@@ -134,11 +143,11 @@ function translateTerminalError(error: unknown): string {
     case 'operation_conflict':
       return '操作标识与先前请求冲突，未重复执行；已同步最新状态。';
     case 'operation_in_progress':
-      return '同一操作仍在执行中，可点击「按原操作重试」复用原 operationId 核对结果。';
+      return '同一操作仍在执行中，已锁定新提交；请点击「按原操作重试」复用原 operationId 核对结果。';
     case 'terminal_operation_ambiguous':
     case 'herdr_core_unavailable':
     case 'interactive_terminal_unavailable':
-      return `${error.message} 操作结果未决，可点击「按原操作重试」复用原 operationId。`;
+      return `${error.message} 操作结果未决，已锁定新提交；请点击「按原操作重试」复用原 operationId 核对，或点击「放弃未决操作」。`;
     default:
       return error.message;
   }
@@ -183,7 +192,8 @@ export function TerminalDetailPage({
   const [colsDraft, setColsDraft] = useState('100');
   const [rowsDraft, setRowsDraft] = useState('30');
   const [controlBusy, setControlBusy] = useState(false);
-  const [writeBusy, setWriteBusy] = useState(false);
+  const [draftSubmitting, setDraftSubmitting] = useState(false);
+  const [retryingBusy, setRetryingBusy] = useState(false);
   const [lifecycleBusy, setLifecycleBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [ambiguousOp, setAmbiguousOp] = useState<AmbiguousOperation | null>(null);
@@ -194,20 +204,39 @@ export function TerminalDetailPage({
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const pendingFocusRef = useRef<'input' | 'acquire' | null>(null);
 
+  const draftRevisionRef = useRef(0);
+  const ambiguousOpRef = useRef<AmbiguousOperation | null>(null);
+  ambiguousOpRef.current = ambiguousOp;
+
   const writeQueueRef = useRef(createTerminalWriteQueue());
   const resizeCoalescerRef = useRef<PtyResizeCoalescer | null>(null);
   const snapshotRef = useRef<InteractiveTerminalSnapshot | null>(null);
   const isControllerRef = useRef(false);
   const mountedRef = useRef(true);
 
+  const setAmbiguousState = useCallback((next: AmbiguousOperation | null) => {
+    ambiguousOpRef.current = next;
+    setAmbiguousOp(next);
+    if (next !== null) {
+      resizeCoalescerRef.current?.cancel();
+    }
+  }, []);
+
   const handleLoseControl = useCallback(() => {
     resizeCoalescerRef.current?.cancel();
   }, []);
 
-  const handleGenerationChanged = useCallback(() => {
-    resizeCoalescerRef.current?.cancel();
-    setAmbiguousOp(null);
-  }, []);
+  const handleGenerationChanged = useCallback(
+    (nextGeneration: number) => {
+      resizeCoalescerRef.current?.cancel();
+      const pending = ambiguousOpRef.current;
+      if (pending?.kind === 'recreate' && nextGeneration > pending.expectedGeneration) {
+        setAmbiguousState(null);
+        setActionError(null);
+      }
+    },
+    [setAmbiguousState]
+  );
 
   const handleAuthoritativeSize = useCallback((cols: number, rows: number) => {
     resizeCoalescerRef.current?.syncCommitted(cols, rows);
@@ -223,6 +252,7 @@ export function TerminalDetailPage({
     loadError,
     streamState,
     isController,
+    getObservedVersion,
     applyAuthoritativeSnapshot,
     refreshSnapshot,
     scheduleScreenRefresh
@@ -270,10 +300,50 @@ export function TerminalDetailPage({
     }
   }, [controlBusy, isController]);
 
+  const canDispatchWriteFence = useCallback(
+    (fence: {
+      readonly generation: number;
+      readonly leaseId: string;
+      readonly viewerId: string;
+    }): boolean => {
+      const current = snapshotRef.current;
+      return (
+        mountedRef.current &&
+        isControllerRef.current &&
+        current !== null &&
+        current.state === 'live' &&
+        current.generation === fence.generation &&
+        current.control !== null &&
+        current.control.leaseId === fence.leaseId &&
+        current.control.viewerId === fence.viewerId
+      );
+    },
+    []
+  );
+
   const executeAmbiguousOrWrite = useCallback(
-    async (op: AmbiguousOperation) => {
+    async (
+      op: AmbiguousOperation,
+      execOptions: { readonly isRetry?: boolean; readonly isBackgroundResize?: boolean } = {}
+    ) => {
+      const { isRetry = false, isBackgroundResize = false } = execOptions;
+
       if (op.kind === 'recreate') {
+        const current = snapshotRef.current;
+        if (current === null || current.state === 'closed') {
+          setActionError('终端已关闭，无法继续执行重建操作。');
+          return;
+        }
+        if (current.generation > op.expectedGeneration) {
+          setAmbiguousState(null);
+          setActionError(null);
+          return;
+        }
+        if (!isRetry && ambiguousOpRef.current !== null) return;
+
+        const start = getObservedVersion();
         setLifecycleBusy(true);
+        if (isRetry) setRetryingBusy(true);
         setActionError(null);
         try {
           const recreated = await chatApi.recreateInteractiveTerminal(terminalId, {
@@ -283,67 +353,126 @@ export function TerminalDetailPage({
             ...(op.rows === undefined ? {} : { rows: op.rows })
           });
           if (!mountedRef.current) return;
-          setAmbiguousOp(null);
-          applyAuthoritativeSnapshot(recreated);
+          setAmbiguousState(null);
+          applyAuthoritativeSnapshot(recreated, {
+            requestStartGeneration: start.generation,
+            requestStartLeaseVersion: start.leaseVersion
+          });
         } catch (err) {
           if (!mountedRef.current) return;
           setActionError(translateTerminalError(err));
           if (isAmbiguousError(err)) {
-            setAmbiguousOp(op);
+            setAmbiguousState(op);
           } else {
-            setAmbiguousOp(null);
+            setAmbiguousState(null);
             if (isConflictRefreshError(err)) {
               void refreshSnapshot();
             }
           }
         } finally {
-          if (mountedRef.current) setLifecycleBusy(false);
+          if (mountedRef.current) {
+            setLifecycleBusy(false);
+            if (isRetry) setRetryingBusy(false);
+          }
         }
         return;
       }
 
-      setWriteBusy(true);
+      // Synchronous pre-queue fence and pending-operation gate: zero POSTs when read-only.
+      if (!isRetry && ambiguousOpRef.current !== null) return;
+      if (!canDispatchWriteFence(op)) {
+        if (op.kind === 'resize' && snapshotRef.current !== null) {
+          resizeCoalescerRef.current?.syncCommitted(
+            snapshotRef.current.cols,
+            snapshotRef.current.rows
+          );
+        }
+        if (!isBackgroundResize) {
+          setActionError('原控制租约或世代已变更，只读态不重发写请求；请核对当前终端屏幕内容。');
+        }
+        return;
+      }
+
+      const locksDraftSubmit =
+        (op.kind === 'input' || (op.kind === 'keys' && op.clearsDraft)) && !isRetry;
+      if (locksDraftSubmit) setDraftSubmitting(true);
+      if (isRetry) setRetryingBusy(true);
       setActionError(null);
+
+      let dispatched = false;
       try {
         await writeQueueRef.current.enqueue(async () => {
-          if (!mountedRef.current) return;
-          if (op.kind === 'input') {
-            await chatApi.sendInteractiveTerminalInput(terminalId, {
-              generation: op.generation,
-              leaseId: op.leaseId,
-              viewerId: op.viewerId,
-              operationId: op.operationId,
-              text: op.text
-            });
-          } else if (op.kind === 'keys') {
-            await chatApi.sendInteractiveTerminalKeys(terminalId, {
-              generation: op.generation,
-              leaseId: op.leaseId,
-              viewerId: op.viewerId,
-              operationId: op.operationId,
-              keys: op.keys
-            });
-          } else if (op.kind === 'interrupt') {
-            await chatApi.interruptInteractiveTerminal(terminalId, {
-              generation: op.generation,
-              leaseId: op.leaseId,
-              viewerId: op.viewerId,
-              operationId: op.operationId
-            });
-          } else {
-            await chatApi.resizeInteractiveTerminal(terminalId, {
-              generation: op.generation,
-              leaseId: op.leaseId,
-              viewerId: op.viewerId,
-              operationId: op.operationId,
-              cols: op.cols,
-              rows: op.rows
-            });
+          // Re-verify live local fence and pending ambiguous lock immediately before issuing the network POST.
+          if (!canDispatchWriteFence(op) || (!isRetry && ambiguousOpRef.current !== null)) {
+            dispatched = false;
+            return;
+          }
+          dispatched = true;
+          try {
+            if (op.kind === 'input') {
+              await chatApi.sendInteractiveTerminalInput(terminalId, {
+                generation: op.generation,
+                leaseId: op.leaseId,
+                viewerId: op.viewerId,
+                operationId: op.operationId,
+                text: op.text
+              });
+            } else if (op.kind === 'keys') {
+              await chatApi.sendInteractiveTerminalKeys(terminalId, {
+                generation: op.generation,
+                leaseId: op.leaseId,
+                viewerId: op.viewerId,
+                operationId: op.operationId,
+                keys: op.keys
+              });
+            } else if (op.kind === 'interrupt') {
+              await chatApi.interruptInteractiveTerminal(terminalId, {
+                generation: op.generation,
+                leaseId: op.leaseId,
+                viewerId: op.viewerId,
+                operationId: op.operationId
+              });
+            } else {
+              await chatApi.resizeInteractiveTerminal(terminalId, {
+                generation: op.generation,
+                leaseId: op.leaseId,
+                viewerId: op.viewerId,
+                operationId: op.operationId,
+                cols: op.cols,
+                rows: op.rows
+              });
+            }
+          } catch (err) {
+            if (mountedRef.current && isAmbiguousError(err)) {
+              // Lock ambiguous state synchronously inside the queue before any
+              // already-queued subsequent item can dequeue and issue a POST.
+              setAmbiguousState(op);
+            }
+            throw err;
           }
         });
+
         if (!mountedRef.current) return;
-        setAmbiguousOp(null);
-        if ((op.kind === 'input' || op.kind === 'keys') && op.clearsDraft) {
+        if (!dispatched) {
+          if (op.kind === 'resize' && snapshotRef.current !== null) {
+            resizeCoalescerRef.current?.syncCommitted(
+              snapshotRef.current.cols,
+              snapshotRef.current.rows
+            );
+          }
+          if (!isBackgroundResize && ambiguousOpRef.current === null) {
+            setActionError('原控制租约或世代已变更，只读态已拦截未发出的写请求；请核对当前终端屏幕内容。');
+          }
+          return;
+        }
+
+        setAmbiguousState(null);
+        if (
+          (op.kind === 'input' || op.kind === 'keys') &&
+          op.clearsDraft &&
+          op.submittedDraftRevision !== undefined &&
+          draftRevisionRef.current === op.submittedDraftRevision
+        ) {
           setDraftText('');
         }
         scheduleScreenRefresh();
@@ -357,24 +486,36 @@ export function TerminalDetailPage({
         }
         setActionError(translateTerminalError(err));
         if (isAmbiguousError(err)) {
-          setAmbiguousOp(op);
+          setAmbiguousState(op);
         } else {
-          setAmbiguousOp(null);
+          setAmbiguousState(null);
           if (isConflictRefreshError(err)) {
             void refreshSnapshot();
           }
         }
       } finally {
-        if (mountedRef.current) setWriteBusy(false);
+        if (mountedRef.current) {
+          if (locksDraftSubmit) setDraftSubmitting(false);
+          if (isRetry) setRetryingBusy(false);
+        }
       }
     },
-    [applyAuthoritativeSnapshot, refreshSnapshot, scheduleScreenRefresh, terminalId]
+    [
+      applyAuthoritativeSnapshot,
+      canDispatchWriteFence,
+      getObservedVersion,
+      refreshSnapshot,
+      scheduleScreenRefresh,
+      setAmbiguousState,
+      terminalId
+    ]
   );
 
   const sendCoalescedResize = useCallback(
     (cols: number, rows: number) => {
       const current = snapshotRef.current;
       if (
+        ambiguousOpRef.current !== null ||
         !mountedRef.current ||
         !isControllerRef.current ||
         current === null ||
@@ -382,18 +523,24 @@ export function TerminalDetailPage({
         current.control === null ||
         current.control.viewerId !== viewerId
       ) {
+        if (current !== null) {
+          resizeCoalescerRef.current?.syncCommitted(current.cols, current.rows);
+        }
         return;
       }
-      void executeAmbiguousOrWrite({
-        kind: 'resize',
-        label: `调整尺寸至 ${cols}×${rows}`,
-        operationId: createOperationId(),
-        generation: current.generation,
-        leaseId: current.control.leaseId,
-        viewerId,
-        cols,
-        rows
-      });
+      void executeAmbiguousOrWrite(
+        {
+          kind: 'resize',
+          label: `调整尺寸至 ${cols}×${rows}`,
+          operationId: createOperationId(),
+          generation: current.generation,
+          leaseId: current.control.leaseId,
+          viewerId,
+          cols,
+          rows
+        },
+        { isBackgroundResize: true }
+      );
     },
     [executeAmbiguousOrWrite, viewerId]
   );
@@ -424,6 +571,7 @@ export function TerminalDetailPage({
     if (!snapshot || snapshot.state !== 'live' || controlBusy) return;
     const triggerEl = acquireBtnRef.current;
     const canTransferFocus = focusStillUnclaimed(triggerEl);
+    const start = getObservedVersion();
     setControlBusy(true);
     setActionError(null);
     try {
@@ -436,7 +584,10 @@ export function TerminalDetailPage({
         pendingFocusRef.current = 'input';
       }
       setControlBusy(false);
-      applyAuthoritativeSnapshot(updated);
+      applyAuthoritativeSnapshot(updated, {
+        requestStartGeneration: start.generation,
+        requestStartLeaseVersion: start.leaseVersion
+      });
     } catch (err) {
       if (!mountedRef.current) return;
       setControlBusy(false);
@@ -459,6 +610,8 @@ export function TerminalDetailPage({
     }
     const triggerEl = releaseBtnRef.current;
     const canTransferFocus = focusStillUnclaimed(triggerEl);
+    const releasedLeaseVersion = snapshot.control.leaseVersion;
+    const start = getObservedVersion();
     resizeCoalescerRef.current?.cancel();
     setControlBusy(true);
     setActionError(null);
@@ -472,9 +625,12 @@ export function TerminalDetailPage({
       if (canTransferFocus && focusStillUnclaimed(triggerEl)) {
         pendingFocusRef.current = 'acquire';
       }
-      setAmbiguousOp(null);
       setControlBusy(false);
-      applyAuthoritativeSnapshot(updated);
+      applyAuthoritativeSnapshot(updated, {
+        requestStartGeneration: start.generation,
+        requestStartLeaseVersion: start.leaseVersion,
+        releasedLeaseVersion
+      });
     } catch (err) {
       if (!mountedRef.current) return;
       setControlBusy(false);
@@ -508,8 +664,9 @@ export function TerminalDetailPage({
   };
 
   const handleQuickKey = (token: string, label: string) => {
+    if (ambiguousOpRef.current !== null || lifecycleBusy) return;
     const fence = activeFence();
-    if (fence === null || writeBusy) return;
+    if (fence === null) return;
     void executeAmbiguousOrWrite({
       kind: 'keys',
       label: `发送按键 ${label}`,
@@ -521,8 +678,9 @@ export function TerminalDetailPage({
   };
 
   const handleSendKeyText = () => {
+    if (ambiguousOpRef.current !== null || draftSubmitting || lifecycleBusy) return;
     const fence = activeFence();
-    if (fence === null || writeBusy) return;
+    if (fence === null) return;
     const mapped = textToKeyTokens(draftText);
     if (!mapped.ok) {
       setActionError(mapped.message);
@@ -534,13 +692,15 @@ export function TerminalDetailPage({
       operationId: createOperationId(),
       ...fence,
       keys: mapped.keys,
-      clearsDraft: true
+      clearsDraft: true,
+      submittedDraftRevision: draftRevisionRef.current
     });
   };
 
   const handleSendInputLine = () => {
+    if (ambiguousOpRef.current !== null || draftSubmitting || lifecycleBusy) return;
     const fence = activeFence();
-    if (fence === null || writeBusy) return;
+    if (fence === null) return;
     if (draftText.length === 0) {
       setActionError('请输入要发送的整行文本。');
       return;
@@ -551,13 +711,15 @@ export function TerminalDetailPage({
       operationId: createOperationId(),
       ...fence,
       text: draftText,
-      clearsDraft: true
+      clearsDraft: true,
+      submittedDraftRevision: draftRevisionRef.current
     });
   };
 
   const handleInterrupt = () => {
+    if (ambiguousOpRef.current !== null || lifecycleBusy) return;
     const fence = activeFence();
-    if (fence === null || writeBusy) return;
+    if (fence === null) return;
     void executeAmbiguousOrWrite({
       kind: 'interrupt',
       label: '中断 (Interrupt)',
@@ -567,7 +729,7 @@ export function TerminalDetailPage({
   };
 
   const handleApplyResize = () => {
-    if (!isController || writeBusy) return;
+    if (!isController || ambiguousOpRef.current !== null || lifecycleBusy) return;
     const cols = Number.parseInt(colsDraft, 10);
     const rows = Number.parseInt(rowsDraft, 10);
     if (!Number.isInteger(cols) || cols < MIN_COLS || cols > MAX_COLS) {
@@ -584,7 +746,14 @@ export function TerminalDetailPage({
   };
 
   const handleRecreate = () => {
-    if (!snapshot || snapshot.state === 'closed' || lifecycleBusy) return;
+    if (
+      !snapshot ||
+      snapshot.state === 'closed' ||
+      lifecycleBusy ||
+      ambiguousOpRef.current !== null
+    ) {
+      return;
+    }
     resizeCoalescerRef.current?.cancel();
     void executeAmbiguousOrWrite({
       kind: 'recreate',
@@ -597,14 +766,18 @@ export function TerminalDetailPage({
   const handleConfirmClose = async () => {
     if (!snapshot || snapshot.state === 'closed' || lifecycleBusy) return;
     resizeCoalescerRef.current?.cancel();
+    const start = getObservedVersion();
     setLifecycleBusy(true);
     setActionError(null);
     try {
       const closed = await chatApi.closeInteractiveTerminal(terminalId);
       if (!mountedRef.current) return;
       setCloseConfirmOpen(false);
-      setAmbiguousOp(null);
-      applyAuthoritativeSnapshot(closed);
+      setAmbiguousState(null);
+      applyAuthoritativeSnapshot(closed, {
+        requestStartGeneration: start.generation,
+        requestStartLeaseVersion: start.leaseVersion
+      });
     } catch (err) {
       if (!mountedRef.current) return;
       setCloseConfirmOpen(false);
@@ -621,7 +794,13 @@ export function TerminalDetailPage({
     if (event.key !== 'Enter' || event.shiftKey) return;
     if (isComposingKey(event)) return;
     event.preventDefault();
-    if (isController && !writeBusy && draftText.length > 0) {
+    if (
+      ambiguousOpRef.current === null &&
+      isController &&
+      !draftSubmitting &&
+      !lifecycleBusy &&
+      draftText.length > 0
+    ) {
       handleSendInputLine();
     }
   };
@@ -663,6 +842,24 @@ export function TerminalDetailPage({
     snapshot.control !== null &&
     snapshot.control.viewerId !== viewerId;
   const availableToTakeover = snapshot.state === 'live' && snapshot.control === null;
+  const hasPendingAmbiguous = ambiguousOp !== null;
+
+  const canRetryAmbiguous =
+    ambiguousOp !== null &&
+    (ambiguousOp.kind === 'recreate'
+      ? snapshot.state !== 'closed' && snapshot.generation === ambiguousOp.expectedGeneration
+      : isController &&
+        snapshot.state === 'live' &&
+        snapshot.generation === ambiguousOp.generation &&
+        snapshot.control?.leaseId === ambiguousOp.leaseId &&
+        snapshot.control?.viewerId === ambiguousOp.viewerId);
+
+  const ambiguousStaleHint =
+    ambiguousOp !== null && !canRetryAmbiguous
+      ? ambiguousOp.kind === 'recreate'
+        ? '终端状态或世代已变更，无法再按原重建操作重试；请核对当前状态后放弃提示。'
+        : '原控制租约或世代已变更，只读态不重发写请求；请核对当前终端屏幕内容。'
+      : null;
 
   return (
     <section className="config-page terminal-detail-page" aria-label="交互终端详情">
@@ -711,7 +908,7 @@ export function TerminalDetailPage({
           <button
             type="button"
             className="quiet-button"
-            disabled={snapshot.state === 'closed' || lifecycleBusy}
+            disabled={snapshot.state === 'closed' || lifecycleBusy || hasPendingAmbiguous}
             onClick={handleRecreate}
           >
             <RotateCcw size={14} aria-hidden="true" />
@@ -791,16 +988,18 @@ export function TerminalDetailPage({
         </div>
       </div>
 
-      {actionError ? (
+      {actionError || ambiguousOp ? (
         <div className="config-notice config-notice--error" role="alert">
-          <span>{actionError}</span>
+          <span>
+            {ambiguousStaleHint ?? actionError ?? `操作「${ambiguousOp?.label ?? ''}」结果未决。`}
+          </span>
           {ambiguousOp ? (
             <div className="terminal-retry-actions">
               <button
                 type="button"
                 className="primary-button"
-                disabled={writeBusy || lifecycleBusy}
-                onClick={() => void executeAmbiguousOrWrite(ambiguousOp)}
+                disabled={retryingBusy || lifecycleBusy || !canRetryAmbiguous}
+                onClick={() => void executeAmbiguousOrWrite(ambiguousOp, { isRetry: true })}
               >
                 <RefreshCw size={13} aria-hidden="true" />
                 按原操作重试
@@ -808,13 +1007,13 @@ export function TerminalDetailPage({
               <button
                 type="button"
                 className="quiet-button"
-                disabled={writeBusy || lifecycleBusy}
+                disabled={retryingBusy || lifecycleBusy}
                 onClick={() => {
-                  setAmbiguousOp(null);
+                  setAmbiguousState(null);
                   setActionError(null);
                 }}
               >
-                清除提示
+                放弃未决操作
               </button>
             </div>
           ) : (
@@ -864,7 +1063,7 @@ export function TerminalDetailPage({
                 type="button"
                 className="quiet-button terminal-key-button"
                 aria-label={item.ariaLabel}
-                disabled={!isController || writeBusy || lifecycleBusy}
+                disabled={!isController || lifecycleBusy || hasPendingAmbiguous}
                 onClick={() => handleQuickKey(item.token, item.label)}
               >
                 {item.label}
@@ -873,7 +1072,7 @@ export function TerminalDetailPage({
             <button
               type="button"
               className="quiet-button terminal-interrupt-button"
-              disabled={!isController || writeBusy || lifecycleBusy}
+              disabled={!isController || lifecycleBusy || hasPendingAmbiguous}
               onClick={handleInterrupt}
             >
               <OctagonX size={13} aria-hidden="true" />
@@ -892,21 +1091,32 @@ export function TerminalDetailPage({
             className="terminal-composer__input"
             aria-label="终端输入"
             rows={2}
-            disabled={!isController || writeBusy || lifecycleBusy}
+            disabled={!isController || draftSubmitting || lifecycleBusy}
             placeholder={
               isController
-                ? '输入内容：点「发送按键文本（不回车）」实时键入，或按 Enter / 点「发送并回车」提交整行…'
+                ? hasPendingAmbiguous
+                  ? '当前存在未决操作：可继续编辑后续草稿，但需先「按原操作重试」或「放弃未决操作」后才能发送新请求…'
+                  : '输入内容：点「发送按键文本（不回车）」实时键入，或按 Enter / 点「发送并回车」提交整行…'
                 : '当前为只读观察态，请先点击「接管控制」后再输入…'
             }
             value={draftText}
-            onChange={(event) => setDraftText(event.target.value)}
+            onChange={(event) => {
+              draftRevisionRef.current += 1;
+              setDraftText(event.target.value);
+            }}
             onKeyDown={handleInputKeyDown}
           />
           <div className="terminal-composer__actions">
             <button
               type="button"
               className="quiet-button"
-              disabled={!isController || writeBusy || lifecycleBusy || draftText.length === 0}
+              disabled={
+                !isController ||
+                draftSubmitting ||
+                lifecycleBusy ||
+                hasPendingAmbiguous ||
+                draftText.length === 0
+              }
               onClick={handleSendKeyText}
             >
               <KeyRound size={13} aria-hidden="true" />
@@ -915,7 +1125,13 @@ export function TerminalDetailPage({
             <button
               type="button"
               className="primary-button"
-              disabled={!isController || writeBusy || lifecycleBusy || draftText.length === 0}
+              disabled={
+                !isController ||
+                draftSubmitting ||
+                lifecycleBusy ||
+                hasPendingAmbiguous ||
+                draftText.length === 0
+              }
               onClick={handleSendInputLine}
             >
               <CornerDownLeft size={13} aria-hidden="true" />
@@ -934,7 +1150,7 @@ export function TerminalDetailPage({
                 aria-label="终端列数"
                 min={MIN_COLS}
                 max={MAX_COLS}
-                disabled={!isController || writeBusy || lifecycleBusy}
+                disabled={!isController || lifecycleBusy || hasPendingAmbiguous}
                 value={colsDraft}
                 onChange={(event) => setColsDraft(event.target.value)}
               />
@@ -946,7 +1162,7 @@ export function TerminalDetailPage({
                 aria-label="终端行数"
                 min={MIN_ROWS}
                 max={MAX_ROWS}
-                disabled={!isController || writeBusy || lifecycleBusy}
+                disabled={!isController || lifecycleBusy || hasPendingAmbiguous}
                 value={rowsDraft}
                 onChange={(event) => setRowsDraft(event.target.value)}
               />
@@ -954,7 +1170,7 @@ export function TerminalDetailPage({
             <button
               type="button"
               className="quiet-button"
-              disabled={!isController || writeBusy || lifecycleBusy}
+              disabled={!isController || lifecycleBusy || hasPendingAmbiguous}
               onClick={handleApplyResize}
             >
               应用尺寸
