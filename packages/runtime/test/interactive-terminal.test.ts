@@ -1783,4 +1783,374 @@ describe('RuntimeInteractiveTerminalService (fake Herdr Core transport)', () => 
     expect(sub2Closed).toBe(true);
     unsub2();
   });
+
+  it('Post-R3 R2-F02: binds runTerminal generation key directly per call even under concurrent PID reuse during server.status', async () => {
+    const tmpDir = makeTempDir('wb-it-postr3-f02-');
+    const sockPath = path.join(tmpDir, 'mock.sock');
+    const binDir = makeTempDir('wb-it-postr3-f02-bins-');
+    const workDir = makeTempDir('wb-it-postr3-f02-work-');
+    const codexExe = makeExecutable(binDir, 'codex');
+
+    const serverSockets = new Set<net.Socket>();
+    let runCount = 0;
+    let statusCount = 0;
+    let releaseStatusA!: () => void;
+    const statusAGate = new Promise<void>((resolve) => {
+      releaseStatusA = resolve;
+    });
+    let statusAEntered!: () => void;
+    const onStatusAEntered = new Promise<void>((resolve) => {
+      statusAEntered = resolve;
+    });
+    const liveNative = new Map<string, HerdrTerminalRecord>();
+
+    const server = net.createServer((socket) => {
+      serverSockets.add(socket);
+      socket.on('close', () => serverSockets.delete(socket));
+      socket.on('error', () => undefined);
+      let buf = '';
+      socket.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        let nl: number;
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          const req = JSON.parse(buf.slice(0, nl)) as { id: number; method: string; params?: { terminal?: string } };
+          buf = buf.slice(nl + 1);
+          if (req.method === 'terminal.run') {
+            runCount += 1;
+            const addr = `t${runCount}`;
+            const rec: HerdrTerminalRecord = {
+              address: addr,
+              argv: [codexExe, '--no-daemon'],
+              cwd: workDir,
+              state: 'live',
+              pid: 78787,
+              created_ms: 1_700_000_000_000 + runCount * 1_000,
+              cols: 80,
+              rows: 24,
+              screen: 'exact',
+              labels: {}
+            };
+            liveNative.set(addr, rec);
+            socket.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: rec }) + '\n');
+          } else if (req.method === 'server.status') {
+            statusCount += 1;
+            const myStatus = statusCount;
+            const reply = () => {
+              if (!socket.destroyed) {
+                socket.write(
+                  JSON.stringify({
+                    jsonrpc: '2.0',
+                    id: req.id,
+                    result: { core: { id: 'mock-postr3-core' }, pid: 78780, holders: [] }
+                  }) + '\n'
+                );
+              }
+            };
+            if (myStatus === 1) {
+              statusAEntered();
+              void statusAGate.then(reply);
+            } else {
+              reply();
+            }
+          } else if (req.method === 'terminal.get') {
+            const found = req.params?.terminal ? liveNative.get(req.params.terminal) : undefined;
+            if (found) {
+              socket.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: found }) + '\n');
+            } else {
+              socket.write(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: req.id,
+                  error: { code: -32000, message: 'not found', data: { kind: 'not_found' } }
+                }) + '\n'
+              );
+            }
+          } else if (req.method === 'terminal.kill' || req.method === 'terminal.rm' || req.method === 'server.stop') {
+            if (req.params?.terminal) liveNative.delete(req.params.terminal);
+            socket.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} }) + '\n');
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+    try {
+      let trackPhase: 'a' | 'b' | 'closeA' | 'c_exited' | 'd_live' | 'closeC' = 'a';
+      const observedExpectedStartsDuringCloseA: Array<string | undefined> = [];
+      const observedExpectedStartsDuringCloseC: Array<string | undefined> = [];
+
+      const transport = new IsolatedHerdrCoreTransport({
+        executablePath: '/bin/sh',
+        dataRoot: tmpDir,
+        shutdownGraceMs: 40,
+        shutdownTimeoutMs: 80,
+        observeProcessImpl: async (pid, expectedStart) => {
+          if (pid === 78787) {
+            if (trackPhase === 'a') {
+              return { status: 'alive', identity: { start: '100.0', fingerprint: 'fp-a' } };
+            }
+            if (trackPhase === 'b') {
+              return { status: 'alive', identity: { start: '200.0', fingerprint: 'fp-b' } };
+            }
+            if (trackPhase === 'closeA') {
+              observedExpectedStartsDuringCloseA.push(expectedStart);
+              if (expectedStart === '100.0') {
+                // Process A exited and B ('200.0') now holds PID 78787 -> generation_changed!
+                return { status: 'alive', identity: { start: '200.0', fingerprint: 'fp-b' } };
+              }
+              // If buggy code bound A to B's key ('200.0') or bare PID, return unknown so test fails cleanly without OS signals
+              return { status: 'unknown', error: 'bound_wrong_generation_b' };
+            }
+            if (trackPhase === 'c_exited') {
+              return { status: 'exited' };
+            }
+            if (trackPhase === 'd_live') {
+              return { status: 'alive', identity: { start: '300.0', fingerprint: 'fp-d' } };
+            }
+            if (trackPhase === 'closeC') {
+              observedExpectedStartsDuringCloseC.push(expectedStart);
+              return { status: 'unknown', error: 'should_not_probe_bare_pid_for_already_exited_c' };
+            }
+          }
+          return { status: 'exited' };
+        },
+        prestartedForTest: {
+          coreId: 'mock-postr3-core',
+          pid: 78780,
+          socketPath: sockPath,
+          socketDir: tmpDir
+        }
+      });
+
+      const { runtime } = openTestRuntime({ transport });
+      const codex = await runtime.installations.register({ executablePath: codexExe, kind: 'codex' });
+
+      // Start create A; it samples start='100.0' then pauses inside server.status
+      const createAPromise = runtime.interactiveTerminals.create({
+        runtimeId: codex.runtimeId,
+        directory: workDir
+      });
+      await onStatusAEntered;
+
+      // While A is paused in server.status, A exits and concurrent create B reuses PID 78787 ('200.0')
+      liveNative.delete('t1');
+      trackPhase = 'b';
+      const termB = await runtime.interactiveTerminals.create({
+        runtimeId: codex.runtimeId,
+        directory: workDir
+      });
+      expect(termB.identity.pid).toBe(78787);
+
+      // Now let create A finish!
+      releaseStatusA();
+      const termA = await createAPromise;
+      expect(termA.identity.pid).toBe(78787);
+
+      // Closing A must check A's own '100.0' generation (NOT B's '200.0') and converge cleanly without touching B
+      trackPhase = 'closeA';
+      const closedA = await runtime.interactiveTerminals.closeTerminal(termA.terminalId);
+      expect(closedA.state).toBe('finished');
+      expect(observedExpectedStartsDuringCloseA).not.toContain('200.0');
+      expect(observedExpectedStartsDuringCloseA).not.toContain(undefined);
+
+      // Also verify trackedProcessKey === null (C already exited at spawn sampling) skips bare-PID check against D
+      trackPhase = 'c_exited';
+      const termC = await runtime.interactiveTerminals.create({
+        runtimeId: codex.runtimeId,
+        directory: workDir
+      });
+      liveNative.delete(termC.identity.address);
+      trackPhase = 'd_live';
+      await runtime.interactiveTerminals.create({
+        runtimeId: codex.runtimeId,
+        directory: workDir
+      });
+      trackPhase = 'closeC';
+      const closedC = await runtime.interactiveTerminals.closeTerminal(termC.terminalId);
+      expect(closedC.state).toBe('finished');
+      expect(observedExpectedStartsDuringCloseC).toEqual([]);
+
+      // Clean shutdown for test cleanup (all remaining PIDs exit cleanly)
+      trackPhase = 'c_exited';
+      await runtime.close();
+      openModules.splice(openModules.indexOf(runtime), 1);
+    } finally {
+      for (const sock of [...serverSockets]) sock.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('Post-R3 R2-F04: second read-only getTerminal failure after matched+finished preserves lease and releases pending operationId', async () => {
+    const transport = new FakeHerdrCoreTransport();
+    const { runtime } = openTestRuntime({ transport });
+    const binDir = makeTempDir('wb-it-postr3-f04-bins-');
+    const workDir = makeTempDir('wb-it-postr3-f04-work-');
+    const codexExe = makeExecutable(binDir, 'codex');
+    const codex = await runtime.installations.register({ executablePath: codexExe, kind: 'codex' });
+
+    const term = await runtime.interactiveTerminals.create({
+      runtimeId: codex.runtimeId,
+      directory: workDir
+    });
+    const acq = await runtime.interactiveTerminals.acquireControl(term.terminalId, {
+      viewerId: 'v-postr3-f04',
+      generation: 1
+    });
+
+    // Mark native record as already 'finished' (so killTerminal is skipped!), then fail the 2nd read-only getTerminal
+    transport.markFinished(term.identity.address, 0, 'exited');
+    const origGet = transport.getTerminal.bind(transport);
+    let getCalls = 0;
+    transport.getTerminal = async (address) => {
+      getCalls += 1;
+      if (getCalls === 2) {
+        throw new RuntimeModuleError('runtime_unavailable', 'second getTerminal timed out', 'herdr_core_unavailable');
+      }
+      return origGet(address);
+    };
+
+    const recOp = randomUUID();
+    const callsBefore = transport.calls.length;
+    await expect(
+      runtime.interactiveTerminals.recreate(term.terminalId, {
+        expectedGeneration: 1,
+        operationId: recOp
+      })
+    ).rejects.toMatchObject({ reasonCode: 'herdr_core_unavailable' });
+    transport.getTerminal = origGet;
+
+    const deltaCalls = transport.calls.slice(callsBefore);
+    expect(deltaCalls.some((c) => c.method === 'terminal.kill' || c.method === 'terminal.rm' || c.method === 'terminal.run')).toBe(false);
+    expect((await runtime.interactiveTerminals.get(term.terminalId)).control?.leaseId).toBe(
+      acq.control!.leaseId
+    );
+
+    // Retry with the exact same operationId must succeed (NOT 409 terminal_operation_ambiguous!)
+    const gen2 = await runtime.interactiveTerminals.recreate(term.terminalId, {
+      expectedGeneration: 1,
+      operationId: recOp
+    });
+    expect(gen2.generation).toBe(2);
+  });
+
+  it('Post-R3 R2-F01: dispose() closes already-finished rows preserving exitReason while converging stale live mismatches to finished', async () => {
+    const transport = new FakeHerdrCoreTransport();
+    const { runtime, db } = openTestRuntime({ transport });
+    const binDir = makeTempDir('wb-it-postr3-f01-bins-');
+    const workDir = makeTempDir('wb-it-postr3-f01-work-');
+    const codexExe = makeExecutable(binDir, 'codex');
+    const codex = await runtime.installations.register({ executablePath: codexExe, kind: 'codex' });
+
+    const termFinished = await runtime.interactiveTerminals.create({
+      runtimeId: codex.runtimeId,
+      directory: workDir
+    });
+    const termStaleLive = await runtime.interactiveTerminals.create({
+      runtimeId: codex.runtimeId,
+      directory: workDir
+    });
+
+    // Deliver native finished event with specific exitReason='normal_exit' so DB row transitions to finished
+    const unsub = await runtime.interactiveTerminals.subscribe(termFinished.terminalId, {
+      viewerId: 'obs-f01',
+      onEvent: () => undefined
+    });
+    for (const listener of [...(transport.eventListeners.get(termFinished.identity.address) ?? [])]) {
+      listener.onEvent({
+        kind: 'finished',
+        terminal: termFinished.identity.address,
+        state: 'finished',
+        exit_code: 0,
+        reason: 'normal_exit'
+      });
+    }
+    unsub();
+    expect((await runtime.interactiveTerminals.get(termFinished.terminalId)).state).toBe('finished');
+    expect((await runtime.interactiveTerminals.get(termFinished.terminalId)).exitReason).toBe('normal_exit');
+
+    // Now native record for termFinished vanishes AND core restarts so termStaleLive mismatches while still live
+    transport.terminals.delete(termFinished.identity.address);
+    transport.coreId = 'restarted-core-postr3-f01';
+
+    await runtime.close();
+    openModules.splice(openModules.indexOf(runtime), 1);
+
+    const rowFinished = db
+      .prepare('SELECT state, closed_at, exit_reason FROM runtime_interactive_terminals WHERE terminal_id = ?')
+      .get(termFinished.terminalId) as { state: string; closed_at: string | null; exit_reason: string | null };
+    expect(rowFinished.state).toBe('closed');
+    expect(rowFinished.closed_at).not.toBeNull();
+    expect(rowFinished.exit_reason).toBe('normal_exit');
+
+    const rowStaleLive = db
+      .prepare('SELECT state, closed_at, exit_reason FROM runtime_interactive_terminals WHERE terminal_id = ?')
+      .get(termStaleLive.terminalId) as { state: string; closed_at: string | null; exit_reason: string | null };
+    expect(rowStaleLive.state).toBe('finished');
+    expect(rowStaleLive.closed_at).toBeNull();
+    expect(rowStaleLive.exit_reason).toBe('core_restarted');
+  });
+
+  it('Post-R3 R2-F06: non-throwing unavailable convergence during recreate post-commit readScreen never reverts SSE to live and closes subscriber', async () => {
+    const transport = new FakeHerdrCoreTransport();
+    const { runtime } = openTestRuntime({ transport });
+    const binDir = makeTempDir('wb-it-postr3-f06-bins-');
+    const workDir = makeTempDir('wb-it-postr3-f06-work-');
+    const codexExe = makeExecutable(binDir, 'codex');
+    const codex = await runtime.installations.register({ executablePath: codexExe, kind: 'codex' });
+
+    const term = await runtime.interactiveTerminals.create({
+      runtimeId: codex.runtimeId,
+      directory: workDir
+    });
+    const received: InteractiveTerminalEvent[] = [];
+    let closedByRecreate = false;
+    const unsub = await runtime.interactiveTerminals.subscribe(term.terminalId, {
+      viewerId: 'obs-postr3-f06',
+      onEvent: (ev) => received.push(ev),
+      onClose: () => {
+        closedByRecreate = true;
+      }
+    });
+
+    // Once gen2 subscribeEvents succeeds (upstreamReady=true), remove gen2 from transport.terminals so
+    // the subsequent #tryReadScreenForRow(updated) hits non-throwing 'missing' -> 'unavailable' convergence!
+    const origSubEvents = transport.subscribeEvents.bind(transport);
+    transport.subscribeEvents = async (address, handlers) => {
+      const handle = await origSubEvents(address, handlers);
+      if (address !== term.identity.address) {
+        transport.terminals.delete(address);
+      }
+      return handle;
+    };
+
+    const recOp = randomUUID();
+    const gen2 = await runtime.interactiveTerminals.recreate(term.terminalId, {
+      expectedGeneration: 1,
+      operationId: recOp
+    });
+    transport.subscribeEvents = origSubEvents;
+
+    // 1. recreate return value and idempotent replay retain completed gen2 receipt
+    expect(gen2.generation).toBe(2);
+    const gen2Replay = await runtime.interactiveTerminals.recreate(term.terminalId, {
+      expectedGeneration: 1,
+      operationId: recOp
+    });
+    expect(gen2Replay).toEqual(gen2);
+
+    // 2. Last state event received by subscriber is 'finished' (never reverted to 'live' at higher sequence!)
+    const stateEvents = received.filter((e) => e.type === 'state' || e.type === 'snapshot');
+    const lastStateEv = stateEvents[stateEvents.length - 1];
+    expect(lastStateEv?.type).toBe('state');
+    if (lastStateEv?.type === 'state') {
+      expect(lastStateEv.snapshot.state).toBe('finished');
+    }
+
+    // 3. Subscriber received onClose instead of staying open on dead upstream heartbeats
+    expect(closedByRecreate).toBe(true);
+    unsub();
+
+    // 4. Persisted row stays 'finished'
+    expect((await runtime.interactiveTerminals.get(term.terminalId)).state).toBe('finished');
+  });
 });

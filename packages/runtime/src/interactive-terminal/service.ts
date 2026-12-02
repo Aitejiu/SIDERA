@@ -70,7 +70,7 @@ interface OwnedNativeIdentity {
 }
 
 interface OwnedLiveEntry extends OwnedNativeIdentity {
-  readonly trackedProcessKey?: string;
+  readonly trackedProcessKey?: string | null;
   nativeRemovedByUs: boolean;
 }
 
@@ -612,8 +612,11 @@ export class RuntimeInteractiveTerminalServiceImpl implements RuntimeInteractive
     return { status: 'matched', coreId: runningCore.coreId, record };
   }
 
-  #recordOwnedLive(terminalId: Uuid, row: InteractiveTerminalRow): void {
-    const trackedProcessKey = this.#transport.getTrackedProcessKey?.(row.pid);
+  #recordOwnedLive(
+    terminalId: Uuid,
+    row: InteractiveTerminalRow,
+    trackedProcessKey?: string | null
+  ): void {
     this.#ownedLiveTerminals.set(terminalId, {
       ...rowIdentity(row),
       ...(trackedProcessKey === undefined ? {} : { trackedProcessKey }),
@@ -672,13 +675,14 @@ export class RuntimeInteractiveTerminalServiceImpl implements RuntimeInteractive
 
     let mismatchReason: string | undefined;
     if (check.status === 'matched') {
-      options.beforeMutate?.();
       if (check.record.state === 'live') {
+        options.beforeMutate?.();
         await this.#transport.killTerminal(identity.address);
       }
       // Re-verify full 4-tuple between killTerminal and removeTerminal (never rm a reused address).
       const afterKill = await this.#inspectOwnedIdentity(identity);
       if (afterKill.status === 'matched') {
+        options.beforeMutate?.();
         await this.#transport.removeTerminal(identity.address);
         if (trackedOwned !== undefined) {
           trackedOwned.nativeRemovedByUs = true;
@@ -697,11 +701,16 @@ export class RuntimeInteractiveTerminalServiceImpl implements RuntimeInteractive
             : 'exited';
     }
 
-    if ((trackedOwned !== undefined || check.status === 'matched') && this.#transport.verifyProcessExited) {
-      options.beforeMutate?.();
+    // Skip bare-PID check when transport already observed this generation as exited at spawn (`null`).
+    if (
+      (trackedOwned !== undefined || check.status === 'matched') &&
+      trackedOwned?.trackedProcessKey !== null &&
+      this.#transport.verifyProcessExited
+    ) {
       const exited = await this.#transport.verifyProcessExited(
         identity.pid,
-        trackedOwned?.trackedProcessKey
+        trackedOwned?.trackedProcessKey ?? undefined,
+        options.beforeMutate === undefined ? undefined : { onBeforeSignal: options.beforeMutate }
       );
       if (!exited) {
         throw new RuntimeModuleError(
@@ -742,7 +751,7 @@ export class RuntimeInteractiveTerminalServiceImpl implements RuntimeInteractive
       pid: record.pid,
       createdMs: record.created_ms
     };
-    const trackedKey = this.#transport.getTrackedProcessKey?.(record.pid);
+    const trackedKey = record.trackedProcessKey;
     let cleanupError: unknown;
     try {
       const checkBeforeKill = await this.#inspectOwnedIdentity(identity);
@@ -758,7 +767,7 @@ export class RuntimeInteractiveTerminalServiceImpl implements RuntimeInteractive
     } catch (error) {
       cleanupError ??= error;
     }
-    if (this.#transport.verifyProcessExited) {
+    if (trackedKey !== null && this.#transport.verifyProcessExited) {
       try {
         const exited = await this.#transport.verifyProcessExited(record.pid, trackedKey);
         if (!exited) {
@@ -1287,7 +1296,7 @@ export class RuntimeInteractiveTerminalServiceImpl implements RuntimeInteractive
           updatedAt: now,
           closedAt: null
         });
-        this.#recordOwnedLive(terminalId, row);
+        this.#recordOwnedLive(terminalId, row, record.trackedProcessKey);
 
         const snapshot = this.#snapshot(row);
         if (operationId !== undefined) {
@@ -2088,51 +2097,58 @@ export class RuntimeInteractiveTerminalServiceImpl implements RuntimeInteractive
           exitReason: nextRecord.reason ?? null,
           updatedAt: this.#now()
         })!;
-        this.#recordOwnedLive(terminalId, updated);
+        this.#recordOwnedLive(terminalId, updated, nextRecord.trackedProcessKey);
 
         const snapshot = this.#snapshot(updated);
         this.#store.completeOperation(operationId, JSON.stringify(snapshot), this.#now());
 
-        // Isolated post-commit refresh: never corrupt completed receipt or leave zombie heartbeat SSEs.
+        // Isolated post-commit refresh: keep original completed receipt as return value,
+        // inspect latest persisted row + live dual-channel upstream before emitting/closing.
         const state = this.#stateFor(terminalId);
         if (state.subscribers.size > 0 && updated.state === 'live') {
-          let emitted = false;
-          let upstreamReady = false;
+          let readOutcome:
+            | { readonly kind: 'ok'; readonly screen: InteractiveTerminalScreenSnapshot }
+            | { readonly kind: 'unavailable'; readonly reason: string }
+            | undefined;
           let refreshFailed = false;
           try {
-            upstreamReady = await this.#ensureUpstream(updated);
+            const upstreamReady = await this.#ensureUpstream(updated);
             if (upstreamReady) {
-              const readOutcome = await this.#tryReadScreenForRow(updated);
-              if (readOutcome.kind === 'ok') {
-                this.#emit(terminalId, {
-                  type: 'snapshot',
-                  generation: updated.generation,
-                  snapshot,
-                  screen: readOutcome.screen
-                });
-                emitted = true;
-              } else {
-                this.#emit(terminalId, {
-                  type: 'state',
-                  generation: updated.generation,
-                  snapshot
-                });
-                emitted = true;
-              }
+              readOutcome = await this.#tryReadScreenForRow(updated);
             }
           } catch {
             refreshFailed = true;
           }
-          if (!upstreamReady || refreshFailed) {
-            if (!emitted) {
+
+          const currentRow = this.#store.getTerminal(terminalId);
+          const stillSameIdentity =
+            currentRow !== undefined && sameIdentity(rowIdentity(currentRow), rowIdentity(updated));
+          const upstreamActive =
+            state.upstream !== undefined &&
+            sameIdentity(state.upstream, rowIdentity(updated)) &&
+            state.upstream.closeAttach !== undefined &&
+            state.upstream.closeEvents !== undefined;
+
+          if (stillSameIdentity) {
+            const currentSnapshot = this.#snapshot(currentRow);
+            if (!refreshFailed && readOutcome?.kind === 'ok') {
+              this.#emit(terminalId, {
+                type: 'snapshot',
+                generation: currentRow.generation,
+                snapshot: currentSnapshot,
+                screen: readOutcome.screen
+              });
+            } else if (currentRow.state === 'live') {
               this.#emit(terminalId, {
                 type: 'state',
-                generation: updated.generation,
-                snapshot
+                generation: currentRow.generation,
+                snapshot: currentSnapshot
               });
             }
-            this.#teardownUpstream(terminalId);
-            this.#closeSubscribers(terminalId, state);
+            if (refreshFailed || !upstreamActive) {
+              this.#teardownUpstream(terminalId);
+              this.#closeSubscribers(terminalId, state);
+            }
           }
         } else {
           this.#emit(terminalId, {
@@ -2249,21 +2265,24 @@ export class RuntimeInteractiveTerminalServiceImpl implements RuntimeInteractive
         if (teardown !== undefined) {
           try {
             this.#store.markTerminalLeasesReleased(terminalId, now);
-            if (teardown.outcome === 'mismatch') {
-              this.#store.updateTerminalState(terminalId, {
-                state: 'finished',
-                nativeStatus: null,
-                exitReason: teardown.reason,
-                updatedAt: now
-              });
-            } else {
-              this.#store.updateTerminalState(terminalId, {
-                state: 'closed',
-                nativeStatus: null,
-                exitReason: 'runtime_closed',
-                closedAt: now,
-                updatedAt: now
-              });
+            const current = this.#store.getTerminal(terminalId);
+            if (current && current.state !== 'closed' && sameIdentity(rowIdentity(current), owned)) {
+              if (current.state === 'live' && teardown.outcome === 'mismatch') {
+                this.#store.updateTerminalState(terminalId, {
+                  state: 'finished',
+                  nativeStatus: null,
+                  exitReason: teardown.reason,
+                  updatedAt: now
+                });
+              } else {
+                this.#store.updateTerminalState(terminalId, {
+                  state: 'closed',
+                  nativeStatus: null,
+                  exitReason: current.exitReason ?? 'runtime_closed',
+                  closedAt: current.closedAt ?? now,
+                  updatedAt: now
+                });
+              }
             }
           } catch (error) {
             primaryError ??= error;

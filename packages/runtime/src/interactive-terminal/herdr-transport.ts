@@ -354,7 +354,6 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
   #stopPromise: Promise<void> | undefined;
   #stopped = false;
   readonly #trackedProcesses = new Map<string, TrackedProcess>();
-  readonly #latestTrackedKeyByPid = new Map<number, string>();
   readonly #activeSockets = new Set<net.Socket>();
   readonly #sizeChannels = new Map<string, ActiveSizeChannel>();
 
@@ -384,7 +383,6 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
           key,
           tracked.identity ? { key, pid: tracked.pid, identity: tracked.identity } : { key, pid: tracked.pid }
         );
-        this.#latestTrackedKeyByPid.set(tracked.pid, key);
       }
     }
   }
@@ -392,10 +390,6 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
   getRunningCore(): { readonly coreId: string; readonly pid: number } | null {
     if (this.#stopped || this.#coreInfo === undefined) return null;
     return this.#coreInfo;
-  }
-
-  getTrackedProcessKey(pid: number): string | undefined {
-    return this.#latestTrackedKeyByPid.get(pid);
   }
 
   async #trackPid(pid: number | null | undefined): Promise<string | undefined> {
@@ -418,7 +412,6 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
     if (!this.#trackedProcesses.has(key)) {
       this.#trackedProcesses.set(key, identity ? { key, pid, identity } : { key, pid });
     }
-    this.#latestTrackedKeyByPid.set(pid, key);
     return key;
   }
 
@@ -695,7 +688,7 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
       no_notify: true,
       ...(params.labels === undefined ? {} : { labels: { ...params.labels } })
     })) as HerdrTerminalRecord;
-    await this.#trackPid(result.pid);
+    const trackedProcessKey = await this.#trackPid(result.pid);
     try {
       const status = (await this.#rpc('server.status', {}, 2_000)) as {
         readonly holders?: readonly { readonly pid?: number }[];
@@ -706,7 +699,11 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
     } catch {
       // Best-effort holder PID capture for shutdown verification.
     }
-    return result;
+    const validPid = typeof result.pid === 'number' && Number.isInteger(result.pid) && result.pid >= 2;
+    return {
+      ...result,
+      ...(validPid ? { trackedProcessKey: trackedProcessKey ?? null } : {})
+    };
   }
 
   async getTerminal(address: string): Promise<HerdrTerminalRecord | null> {
@@ -1378,7 +1375,10 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
     }
   }
 
-  async #waitAndTerminateTracked(tracked: TrackedProcess): Promise<'exited' | 'unconfirmed'> {
+  async #waitAndTerminateTracked(
+    tracked: TrackedProcess,
+    options?: { readonly onBeforeSignal?: () => void }
+  ): Promise<'exited' | 'unconfirmed'> {
     const check = async () => {
       const obs = await this.#observeProcess(tracked.pid, tracked.identity?.startTicks);
       if (tracked.identity) {
@@ -1402,6 +1402,7 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
     if (afterStop === 'gone') return 'exited';
     if (afterStop !== 'owned') return 'unconfirmed';
 
+    options?.onBeforeSignal?.();
     try {
       process.kill(tracked.pid, 'SIGTERM');
     } catch {
@@ -1413,6 +1414,7 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
     if (afterTerm === 'gone') return 'exited';
     if (afterTerm !== 'owned') return 'unconfirmed';
 
+    options?.onBeforeSignal?.();
     try {
       process.kill(tracked.pid, 'SIGKILL');
     } catch {
@@ -1422,12 +1424,16 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
     return afterKill === 'gone' ? 'exited' : 'unconfirmed';
   }
 
-  async verifyProcessExited(pid: number, generationKey?: string): Promise<boolean> {
+  async verifyProcessExited(
+    pid: number,
+    generationKey?: string,
+    options?: { readonly onBeforeSignal?: () => void }
+  ): Promise<boolean> {
     if (!Number.isInteger(pid) || pid < 2) return true;
     if (generationKey !== undefined) {
       const tracked = this.#trackedProcesses.get(generationKey);
       if (tracked !== undefined) {
-        const outcome = await this.#waitAndTerminateTracked(tracked);
+        const outcome = await this.#waitAndTerminateTracked(tracked, options);
         if (outcome === 'exited') {
           this.#trackedProcesses.delete(tracked.key);
           return true;
@@ -1458,7 +1464,7 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
     }
     let allExited = true;
     for (const tracked of entries) {
-      const outcome = await this.#waitAndTerminateTracked(tracked);
+      const outcome = await this.#waitAndTerminateTracked(tracked, options);
       if (outcome === 'exited') {
         this.#trackedProcesses.delete(tracked.key);
       } else {

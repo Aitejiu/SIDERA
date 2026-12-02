@@ -91,6 +91,13 @@ export interface HerdrTerminalRecord {
   readonly exit_code?: number | null;
   readonly signal?: number | null;
   readonly reason?: string | null;
+  /**
+   * Process generation key captured by the transport for this specific terminal.run call:
+   * - `string`: observed generation key (`${pid}:${startTicks}` or `${pid}:unverified`)
+   * - `null`: transport already observed this spawned PID as `exited` on initial capture
+   * - `undefined`: synthetic transport without process generation tracking
+   */
+  readonly trackedProcessKey?: string | null;
 }
 
 export interface HerdrRunTerminalParams {
@@ -170,9 +177,11 @@ export interface HerdrCoreTransport {
   resize(address: string, cols: number, rows: number): Promise<void>;
   killTerminal(address: string): Promise<HerdrTerminalRecord | null>;
   removeTerminal(address: string): Promise<void>;
-  /** Return the tracked process generation key captured for a recently spawned owned PID. */
-  getTrackedProcessKey?(pid: number): string | undefined;
   /** Confirm that a previously owned terminal PID (or specific generation key) has genuinely exited. */
-  verifyProcessExited?(pid: number, generationKey?: string): Promise<boolean>;
+  verifyProcessExited?(
+    pid: number,
+    generationKey?: string,
+    options?: { readonly onBeforeSignal?: () => void }
+  ): Promise<boolean>;
   stop(): Promise<void>;
 }
