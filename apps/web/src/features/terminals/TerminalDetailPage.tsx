@@ -335,6 +335,9 @@ export function TerminalDetailPage({
           setActionError(null);
           return;
         }
+        if (current.generation !== op.expectedGeneration) {
+          return;
+        }
         if (!isRetry && ambiguousOpRef.current !== null) return;
 
         const start = getObservedVersion();
@@ -647,18 +650,28 @@ export function TerminalDetailPage({
     readonly leaseId: string;
     readonly viewerId: string;
   } | null => {
+    if (
+      snapshot === null ||
+      snapshot.state !== 'live' ||
+      snapshot.control === null ||
+      snapshot.control.viewerId !== viewerId
+    ) {
+      return null;
+    }
     const current = getAuthoritativeSnapshot();
     if (
       current === null ||
       current.state !== 'live' ||
       current.control === null ||
-      current.control.viewerId !== viewerId
+      current.control.viewerId !== viewerId ||
+      current.generation !== snapshot.generation ||
+      current.control.leaseId !== snapshot.control.leaseId
     ) {
       return null;
     }
     return {
-      generation: current.generation,
-      leaseId: current.control.leaseId,
+      generation: snapshot.generation,
+      leaseId: snapshot.control.leaseId,
       viewerId
     };
   };
@@ -746,21 +759,29 @@ export function TerminalDetailPage({
   };
 
   const handleRecreate = () => {
+    if (
+      !snapshot ||
+      snapshot.state === 'closed' ||
+      lifecycleBusy ||
+      ambiguousOpRef.current !== null
+    ) {
+      return;
+    }
+    const renderedGeneration = snapshot.generation;
     const current = getAuthoritativeSnapshot();
     if (
       current === null ||
       current.state === 'closed' ||
-      lifecycleBusy ||
-      ambiguousOpRef.current !== null
+      current.generation !== renderedGeneration
     ) {
       return;
     }
     resizeCoalescerRef.current?.cancel();
     void executeAmbiguousOrWrite({
       kind: 'recreate',
-      label: `重建终端（从第 ${current.generation} 代升至第 ${current.generation + 1} 代）`,
+      label: `重建终端（从第 ${renderedGeneration} 代升至第 ${renderedGeneration + 1} 代）`,
       operationId: createOperationId(),
-      expectedGeneration: current.generation
+      expectedGeneration: renderedGeneration
     });
   };
 

@@ -1773,4 +1773,99 @@ describe('W14-T2 dual-tab observation, takeover, fencing, IME, generation guard 
     expect(getSpy).toHaveBeenCalledTimes(1);
     vi.useRealTimers();
   });
+
+  it('Post-R3 R3-01: refuses to re-bind stale rendered generation-1 recreate or write clicks to unrendered generation-2 authoritative state', async () => {
+    const user = userEvent.setup();
+    const recreateSpy = vi.spyOn(chatApi, 'recreateInteractiveTerminal').mockResolvedValue(
+      makeSnapshot({
+        generation: 3,
+        identity: { coreId: 'core-1', address: 't3', pid: 41003, createdMs: 1700000003000 }
+      })
+    );
+    const keysSpy = vi.spyOn(chatApi, 'sendInteractiveTerminalKeys').mockResolvedValue({
+      operationId: 'op-gen2-key',
+      terminalId: TERMINAL_ID,
+      generation: 2,
+      kind: 'keys',
+      accepted: true,
+      turn: 0,
+      recordedAt: '2026-12-02T10:00:05.000Z'
+    });
+
+    render(<TerminalDetailPage terminalId={TERMINAL_ID} viewerId="tab-1" onBack={vi.fn()} />);
+    await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
+    const es = MockEventSource.instances[0]!;
+
+    // Render generation 1 with tab-1 holding LEASE_1.
+    act(() => {
+      es.emit({
+        type: 'snapshot',
+        sequence: 1,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:01.000Z',
+        snapshot: makeSnapshot({
+          generation: 1,
+          control: {
+            leaseId: LEASE_1,
+            viewerId: 'tab-1',
+            leaseVersion: 1,
+            acquiredAt: '2026-12-02T10:00:01.000Z'
+          }
+        }),
+        screen: makeScreen({ generation: 1, text: 'GEN-1 VIEW' })
+      });
+    });
+    expect(screen.getByText('GEN-1 VIEW')).toBeInTheDocument();
+
+    const recreateBtn = screen.getByRole('button', { name: '重建终端（新世代）' });
+    const escBtn = screen.getByRole('button', { name: '发送 Esc 键' });
+
+    // Interleaved window: SSE advances authoritative snapshot to generation 2 (even with tab-1
+    // holding a brand-new LEASE_2), and BEFORE React commits the generation-2 re-render, the
+    // user clicks the still-rendered generation-1 Recreate and Esc buttons.
+    act(() => {
+      es.emit({
+        type: 'snapshot',
+        sequence: 2,
+        terminalId: TERMINAL_ID,
+        generation: 2,
+        occurredAt: '2026-12-02T10:00:02.000Z',
+        snapshot: makeSnapshot({
+          generation: 2,
+          control: {
+            leaseId: LEASE_2,
+            viewerId: 'tab-1',
+            leaseVersion: 1,
+            acquiredAt: '2026-12-02T10:00:02.000Z'
+          },
+          identity: { coreId: 'core-1', address: 't2', pid: 41002, createdMs: 1700000002000 }
+        }),
+        screen: makeScreen({ generation: 2, text: 'GEN-2 LIVE' })
+      });
+      // Synchronously fire clicks against the un-rerendered generation-1 DOM handlers:
+      fireEvent.click(recreateBtn);
+      fireEvent.click(escBtn);
+    });
+
+    // Neither handler may silently re-bind a gen-1 click onto gen-2!
+    expect(recreateSpy).toHaveBeenCalledTimes(0);
+    expect(keysSpy).toHaveBeenCalledTimes(0);
+
+    // Once React has committed the generation-2 UI, explicit clicks cleanly target generation 2.
+    expect(screen.getByText('GEN-2 LIVE')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '发送 Esc 键' }));
+    await waitFor(() => expect(keysSpy).toHaveBeenCalledTimes(1));
+    expect(keysSpy.mock.calls[0]![1]).toMatchObject({
+      generation: 2,
+      leaseId: LEASE_2,
+      viewerId: 'tab-1'
+    });
+
+    await user.click(screen.getByRole('button', { name: '重建终端（新世代）' }));
+    await waitFor(() => expect(recreateSpy).toHaveBeenCalledTimes(1));
+    expect(recreateSpy.mock.calls[0]![1]).toMatchObject({
+      expectedGeneration: 2
+    });
+  });
 });
