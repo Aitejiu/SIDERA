@@ -236,6 +236,12 @@ export class UnavailableHerdrCoreTransport implements HerdrCoreTransport {
 }
 
 interface TrackedProcess {
+  readonly key: string;
+  readonly pid: number;
+  readonly identity?: { readonly startTicks: string; readonly cmdlineHash: string };
+}
+
+interface TrackedProcessSeed {
   readonly pid: number;
   readonly identity?: { readonly startTicks: string; readonly cmdlineHash: string };
 }
@@ -328,7 +334,7 @@ export interface IsolatedHerdrCoreTransportOptions {
     readonly pid: number;
     readonly socketPath: string;
     readonly socketDir: string;
-    readonly trackedPids?: readonly TrackedProcess[];
+    readonly trackedPids?: readonly TrackedProcessSeed[];
   };
 }
 
@@ -347,7 +353,8 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
   #startPromise: Promise<{ readonly coreId: string; readonly pid: number }> | undefined;
   #stopPromise: Promise<void> | undefined;
   #stopped = false;
-  readonly #trackedProcesses = new Map<number, TrackedProcess>();
+  readonly #trackedProcesses = new Map<string, TrackedProcess>();
+  readonly #latestTrackedKeyByPid = new Map<number, string>();
   readonly #activeSockets = new Set<net.Socket>();
   readonly #sizeChannels = new Map<string, ActiveSizeChannel>();
 
@@ -372,7 +379,12 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
         env: {}
       };
       for (const tracked of pre.trackedPids ?? []) {
-        this.#trackedProcesses.set(tracked.pid, tracked);
+        const key = tracked.identity ? `${tracked.pid}:${tracked.identity.startTicks}` : `${tracked.pid}:unverified`;
+        this.#trackedProcesses.set(
+          key,
+          tracked.identity ? { key, pid: tracked.pid, identity: tracked.identity } : { key, pid: tracked.pid }
+        );
+        this.#latestTrackedKeyByPid.set(tracked.pid, key);
       }
     }
   }
@@ -382,12 +394,32 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
     return this.#coreInfo;
   }
 
-  async #trackPid(pid: number | null | undefined): Promise<void> {
-    if (typeof pid !== 'number' || !Number.isInteger(pid) || pid < 2) return;
-    if (this.#trackedProcesses.has(pid)) return;
+  getTrackedProcessKey(pid: number): string | undefined {
+    return this.#latestTrackedKeyByPid.get(pid);
+  }
+
+  async #trackPid(pid: number | null | undefined): Promise<string | undefined> {
+    if (typeof pid !== 'number' || !Number.isInteger(pid) || pid < 2) return undefined;
     const observation = await this.#observeProcess(pid);
+    if (observation.status === 'exited') return undefined;
     const identity = recordedIdentity(observation);
-    this.#trackedProcesses.set(pid, identity ? { pid, identity } : { pid });
+    const key = identity ? `${pid}:${identity.startTicks}` : `${pid}:unverified`;
+
+    // If we confirmed a new startTicks for a reused numeric PID, clear superseded generations for that PID.
+    if (identity) {
+      for (const [existingKey, existing] of [...this.#trackedProcesses.entries()]) {
+        if (existing.pid !== pid || existingKey === key) continue;
+        if (existing.identity && existing.identity.startTicks !== identity.startTicks) {
+          this.#trackedProcesses.delete(existingKey);
+        }
+      }
+    }
+
+    if (!this.#trackedProcesses.has(key)) {
+      this.#trackedProcesses.set(key, identity ? { key, pid, identity } : { key, pid });
+    }
+    this.#latestTrackedKeyByPid.set(pid, key);
+    return key;
   }
 
   async ensureStarted(): Promise<{ readonly coreId: string; readonly pid: number }> {
@@ -492,16 +524,16 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
     } catch (error) {
       if (existsSync(layout.socketPath)) {
         try {
-          await this.#rpc('server.stop', {}, 2_000);
+          await this.#rpc('server.stop', {}, 2_000, { allowDuringStop: true });
         } catch {
           // ignore
         }
       }
       let unconfirmed = 0;
-      for (const [pid, tracked] of [...this.#trackedProcesses.entries()]) {
+      for (const [key, tracked] of [...this.#trackedProcesses.entries()]) {
         const outcome = await this.#waitAndTerminateTracked(tracked);
         if (outcome === 'exited') {
-          this.#trackedProcesses.delete(pid);
+          this.#trackedProcesses.delete(key);
         } else {
           unconfirmed += 1;
         }
@@ -530,11 +562,27 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
     return this.#layout.socketPath;
   }
 
-  #rpc(method: string, params: Record<string, unknown>, timeoutMs = this.#rpcTimeoutMs): Promise<unknown> {
+  #rpc(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs = this.#rpcTimeoutMs,
+    options: { readonly allowDuringStop?: boolean } = {}
+  ): Promise<unknown> {
+    if (this.#stopped && !options.allowDuringStop) {
+      return Promise.reject(
+        new RuntimeModuleError(
+          'runtime_unavailable',
+          'Isolated Herdr Core transport has been stopped.',
+          'herdr_core_unavailable'
+        )
+      );
+    }
     const socketPath = this.#socketPathOrThrow();
     return new Promise((resolve, reject) => {
       const socket = net.createConnection(socketPath);
-      this.#activeSockets.add(socket);
+      if (!options.allowDuringStop) {
+        this.#activeSockets.add(socket);
+      }
       let rawBuf: Buffer = Buffer.alloc(0);
       let settled = false;
       const done = (fn: () => void) => {
@@ -713,6 +761,13 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
       );
     }
     await this.ensureStarted();
+    if (this.#stopped) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Isolated Herdr Core transport has been stopped.',
+        'herdr_core_unavailable'
+      );
+    }
     const socketPath = this.#socketPathOrThrow();
     return new Promise((resolve, reject) => {
       const socket = net.createConnection(socketPath);
@@ -921,6 +976,13 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
     }
   ): Promise<{ readonly close: () => void }> {
     await this.ensureStarted();
+    if (this.#stopped) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Isolated Herdr Core transport has been stopped.',
+        'herdr_core_unavailable'
+      );
+    }
     const socketPath = this.#socketPathOrThrow();
     return new Promise((resolve, reject) => {
       const socket = net.createConnection(socketPath);
@@ -1079,6 +1141,13 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
    */
   async resize(address: string, cols: number, rows: number): Promise<void> {
     await this.ensureStarted();
+    if (this.#stopped) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Isolated Herdr Core transport has been stopped.',
+        'herdr_core_unavailable'
+      );
+    }
     const existing = this.#sizeChannels.get(address);
     if (existing && !existing.socket.destroyed && existing.socket.writable) {
       existing.socket.write(encodeResizeFrame(existing.channel, cols, rows));
@@ -1353,23 +1422,68 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
     return afterKill === 'gone' ? 'exited' : 'unconfirmed';
   }
 
-  async verifyProcessExited(pid: number): Promise<boolean> {
+  async verifyProcessExited(pid: number, generationKey?: string): Promise<boolean> {
     if (!Number.isInteger(pid) || pid < 2) return true;
-    const tracked = this.#trackedProcesses.get(pid);
-    if (!tracked) {
+    if (generationKey !== undefined) {
+      const tracked = this.#trackedProcesses.get(generationKey);
+      if (tracked !== undefined) {
+        const outcome = await this.#waitAndTerminateTracked(tracked);
+        if (outcome === 'exited') {
+          this.#trackedProcesses.delete(tracked.key);
+          return true;
+        }
+        return false;
+      }
+      // Tracked entry for this specific generation was already retired/superseded.
+      const colonIdx = generationKey.indexOf(':');
+      const startSuffix = colonIdx >= 0 ? generationKey.slice(colonIdx + 1) : '';
+      const expectedStart =
+        startSuffix.length > 0 && startSuffix !== 'unverified' ? startSuffix : undefined;
+      const obs = await this.#observeProcess(pid, expectedStart);
+      if (obs.status === 'exited') return true;
+      if (
+        expectedStart !== undefined &&
+        obs.status === 'alive' &&
+        obs.identity.start !== expectedStart
+      ) {
+        return true;
+      }
+      return false;
+    }
+
+    const entries = [...this.#trackedProcesses.values()].filter((entry) => entry.pid === pid);
+    if (entries.length === 0) {
       const obs = await this.#observeProcess(pid);
       return obs.status === 'exited';
     }
-    const outcome = await this.#waitAndTerminateTracked(tracked);
-    if (outcome === 'exited') {
-      this.#trackedProcesses.delete(pid);
-      return true;
+    let allExited = true;
+    for (const tracked of entries) {
+      const outcome = await this.#waitAndTerminateTracked(tracked);
+      if (outcome === 'exited') {
+        this.#trackedProcesses.delete(tracked.key);
+      } else {
+        allExited = false;
+      }
     }
-    return false;
+    return allExited;
+  }
+
+  #cancelInFlightClientSockets(): void {
+    for (const ch of [...this.#sizeChannels.values()]) ch.close();
+    this.#sizeChannels.clear();
+    for (const socket of [...this.#activeSockets]) {
+      socket.destroy();
+    }
+    this.#activeSockets.clear();
   }
 
   stop(): Promise<void> {
+    const firstStop = !this.#stopped;
     this.#stopped = true;
+    if (firstStop) {
+      // Cancel all in-flight !ready handshakes and active sockets synchronously BEFORE any await.
+      this.#cancelInFlightClientSockets();
+    }
     this.#stopPromise ??= (async () => {
       if (this.#startPromise !== undefined) {
         await this.#startPromise.catch(() => undefined);
@@ -1378,7 +1492,7 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
       // Capture any holder PIDs still registered on the isolated core before stopping it.
       if (this.#layout && existsSync(this.#layout.socketPath)) {
         try {
-          const status = (await this.#rpc('server.status', {}, 1_500)) as {
+          const status = (await this.#rpc('server.status', {}, 1_500, { allowDuringStop: true })) as {
             readonly pid?: number;
             readonly holders?: readonly { readonly pid?: number }[];
           };
@@ -1391,28 +1505,23 @@ export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
         }
       }
 
-      for (const ch of [...this.#sizeChannels.values()]) ch.close();
-      this.#sizeChannels.clear();
-      for (const socket of [...this.#activeSockets]) {
-        socket.destroy();
-      }
-      this.#activeSockets.clear();
+      this.#cancelInFlightClientSockets();
 
       if (this.#layout && existsSync(this.#layout.socketPath)) {
         try {
-          await this.#rpc('server.stop', {}, 3_000);
+          await this.#rpc('server.stop', {}, 3_000, { allowDuringStop: true });
         } catch {
           // Core may already be stopping or stopped.
         }
       }
 
       const unconfirmedPids: number[] = [];
-      for (const [pid, tracked] of [...this.#trackedProcesses.entries()]) {
+      for (const [key, tracked] of [...this.#trackedProcesses.entries()]) {
         const outcome = await this.#waitAndTerminateTracked(tracked);
         if (outcome === 'exited') {
-          this.#trackedProcesses.delete(pid);
+          this.#trackedProcesses.delete(key);
         } else {
-          unconfirmedPids.push(pid);
+          unconfirmedPids.push(tracked.pid);
         }
       }
 

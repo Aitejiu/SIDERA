@@ -1354,4 +1354,433 @@ describe('RuntimeInteractiveTerminalService (fake Herdr Core transport)', () => 
       expect(first.screen.text).toContain(first.snapshot.identity.address);
     }
   });
+
+  it('R2-F01: re-verifies 4-tuple across awaits, refuses bare-address cleanup on invalid pid, and converges first-discovered mismatched live rows to finished', async () => {
+    const transport = new FakeHerdrCoreTransport();
+    const { runtime, db } = openTestRuntime({ transport });
+    const binDir = makeTempDir('wb-it-r2f01-bins-');
+    const workDir = makeTempDir('wb-it-r2f01-work-');
+    const codexExe = makeExecutable(binDir, 'codex');
+    const codex = await runtime.installations.register({ executablePath: codexExe, kind: 'codex' });
+
+    // Sub-item A: address reused between attachObserve and subscribeEvents must close attach and skip subscribeEvents
+    const termA = await runtime.interactiveTerminals.create({
+      runtimeId: codex.runtimeId,
+      directory: workDir
+    });
+    const origAttach = transport.attachObserve.bind(transport);
+    let attachClosed = false;
+    transport.attachObserve = async (address, opts, handlers) => {
+      const handle = await origAttach(address, opts, handlers);
+      // Address reused by a foreign terminal before subscribeEvents runs
+      transport.terminals.set(address, {
+        ...transport.terminals.get(address)!,
+        pid: 88881,
+        created_ms: termA.identity.createdMs + 99_999
+      });
+      return {
+        close: () => {
+          attachClosed = true;
+          handle.close();
+        }
+      };
+    };
+    const callsBeforeSub = transport.calls.length;
+    const unsubA = await runtime.interactiveTerminals.subscribe(termA.terminalId, {
+      viewerId: 'v-a',
+      onEvent: () => undefined
+    });
+    transport.attachObserve = origAttach;
+    unsubA();
+    expect(attachClosed).toBe(true);
+    expect(
+      transport.calls.slice(callsBeforeSub).some((c) => c.method === 'events.subscribe')
+    ).toBe(false);
+
+    // Sub-item B: address reused between killTerminal and removeTerminal must NOT call removeTerminal
+    const termB = await runtime.interactiveTerminals.create({
+      runtimeId: codex.runtimeId,
+      directory: workDir
+    });
+    const origKill = transport.killTerminal.bind(transport);
+    transport.killTerminal = async (address) => {
+      const killed = await origKill(address);
+      transport.terminals.set(address, {
+        ...killed!,
+        state: 'live',
+        pid: 88882,
+        created_ms: termB.identity.createdMs + 88_888
+      });
+      return killed;
+    };
+    const callsBeforeCloseB = transport.calls.length;
+    await runtime.interactiveTerminals.closeTerminal(termB.terminalId);
+    transport.killTerminal = origKill;
+    expect(
+      transport.calls.slice(callsBeforeCloseB).some((c) => c.method === 'terminal.rm')
+    ).toBe(false);
+    expect(transport.terminals.get(termB.identity.address)?.pid).toBe(88882);
+
+    // Sub-item C: invalid pid from runTerminal must NOT call killTerminal/removeTerminal on bare address
+    const origRun = transport.runTerminal.bind(transport);
+    transport.runTerminal = async (params) => {
+      const rec = await origRun(params);
+      return { ...rec, pid: null };
+    };
+    const callsBeforeBadPid = transport.calls.length;
+    await expect(
+      runtime.interactiveTerminals.create({
+        runtimeId: codex.runtimeId,
+        directory: workDir
+      })
+    ).rejects.toMatchObject({ reasonCode: 'herdr_core_unavailable' });
+    transport.runTerminal = origRun;
+    const badPidCalls = transport.calls.slice(callsBeforeBadPid);
+    expect(badPidCalls.some((c) => c.method === 'terminal.kill')).toBe(false);
+    expect(badPidCalls.some((c) => c.method === 'terminal.rm')).toBe(false);
+
+    // Sub-item D: first discovery of mismatched live row in closeTerminal and dispose() converges ONLY to finished
+    const termC = await runtime.interactiveTerminals.create({
+      runtimeId: codex.runtimeId,
+      directory: workDir
+    });
+    const termD = await runtime.interactiveTerminals.create({
+      runtimeId: codex.runtimeId,
+      directory: workDir
+    });
+    transport.coreId = 'restarted-core-r2-f01';
+    const callsBeforeDirectClose = transport.calls.length;
+    const convergedC = await runtime.interactiveTerminals.closeTerminal(termC.terminalId);
+    expect(convergedC.state).toBe('finished');
+    expect(convergedC.closedAt).toBeNull();
+    expect(transport.calls.slice(callsBeforeDirectClose).some((c) => c.method === 'terminal.kill')).toBe(false);
+    expect(transport.calls.slice(callsBeforeDirectClose).some((c) => c.method === 'terminal.rm')).toBe(false);
+
+    // Explicit second closeTerminal on now-finished row transitions cleanly to closed
+    const closedC = await runtime.interactiveTerminals.closeTerminal(termC.terminalId);
+    expect(closedC.state).toBe('closed');
+    expect(closedC.closedAt).not.toBeNull();
+
+    // dispose() on still-live mismatched termD must converge ONLY to finished (closed_at IS NULL)
+    await runtime.close();
+    const rowD = db
+      .prepare('SELECT state, closed_at FROM runtime_interactive_terminals WHERE terminal_id = ?')
+      .get(termD.terminalId) as { state: string; closed_at: string | null };
+    expect(rowD.state).toBe('finished');
+    expect(rowD.closed_at).toBeNull();
+  });
+
+  it('R2-F02: keeps PID exit proof across retries after removeTerminal and tracks reused numeric PIDs by startTicks', async () => {
+    // Sub-item A: after rm succeeds but verifyProcessExited returns false, retries must NOT skip verifyProcessExited
+    const transport = new FakeHerdrCoreTransport();
+    let pidExited = false;
+    let verifyCalls = 0;
+    (transport as HerdrCoreTransport & { verifyProcessExited: (pid: number) => Promise<boolean> }).verifyProcessExited =
+      async () => {
+        verifyCalls += 1;
+        return pidExited;
+      };
+    const { runtime } = openTestRuntime({ transport });
+    const binDir = makeTempDir('wb-it-r2f02-bins-');
+    const workDir = makeTempDir('wb-it-r2f02-work-');
+    const codexExe = makeExecutable(binDir, 'codex');
+    const codex = await runtime.installations.register({ executablePath: codexExe, kind: 'codex' });
+
+    const term = await runtime.interactiveTerminals.create({
+      runtimeId: codex.runtimeId,
+      directory: workDir
+    });
+    await expect(runtime.interactiveTerminals.closeTerminal(term.terminalId)).rejects.toMatchObject({
+      reasonCode: 'herdr_core_unavailable'
+    });
+    // Native record was removed by rm, so terminal.get now returns null
+    expect(transport.terminals.get(term.identity.address)).toBeUndefined();
+    expect(verifyCalls).toBe(1);
+
+    // Retry closeTerminal and recreate with new opId while PID still unconfirmed: must NOT succeed!
+    await expect(runtime.interactiveTerminals.closeTerminal(term.terminalId)).rejects.toMatchObject({
+      reasonCode: 'herdr_core_unavailable'
+    });
+    expect(verifyCalls).toBe(2);
+    expect((await runtime.interactiveTerminals.get(term.terminalId)).state).toBe('live');
+
+    await expect(
+      runtime.interactiveTerminals.recreate(term.terminalId, {
+        expectedGeneration: 1,
+        operationId: randomUUID()
+      })
+    ).rejects.toMatchObject({ reasonCode: 'herdr_core_unavailable' });
+    expect(verifyCalls).toBe(3);
+    expect((await runtime.interactiveTerminals.get(term.terminalId)).generation).toBe(1);
+
+    // Once PID exit is confirmed, closeTerminal completes cleanly
+    pidExited = true;
+    const closed = await runtime.interactiveTerminals.closeTerminal(term.terminalId);
+    expect(closed.state).toBe('closed');
+    expect(verifyCalls).toBe(4);
+
+    // Sub-item B: IsolatedHerdrCoreTransport.#trackPid updates generation when numeric PID is reused
+    const tmpDir = makeTempDir('wb-it-r2f02-pidreuse-');
+    const sockPath = path.join(tmpDir, 'mock.sock');
+    let runSeq = 0;
+    const serverSockets = new Set<net.Socket>();
+    const server = net.createServer((socket) => {
+      serverSockets.add(socket);
+      socket.on('close', () => serverSockets.delete(socket));
+      socket.on('error', () => undefined);
+      let buf = '';
+      socket.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        let nl: number;
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          const req = JSON.parse(buf.slice(0, nl)) as { id: number; method: string };
+          buf = buf.slice(nl + 1);
+          if (req.method === 'terminal.run') {
+            runSeq += 1;
+            socket.write(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: req.id,
+                result: {
+                  address: `t${runSeq}`,
+                  argv: ['/bin/codex', '--no-daemon'],
+                  cwd: workDir,
+                  state: 'live',
+                  pid: 77777,
+                  created_ms: 1_700_000_000_000 + runSeq * 1_000,
+                  cols: 80,
+                  rows: 24,
+                  screen: 'exact',
+                  labels: {}
+                }
+              }) + '\n'
+            );
+          } else if (req.method === 'server.status') {
+            socket.write(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: req.id,
+                result: { core: { id: 'mock-reuse-core' }, pid: 77770, holders: [] }
+              }) + '\n'
+            );
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+    try {
+      let phase: 'run1' | 'run2' | 'verify' = 'run1';
+      const reusedTransport = new IsolatedHerdrCoreTransport({
+        executablePath: '/bin/sh',
+        dataRoot: tmpDir,
+        shutdownGraceMs: 40,
+        shutdownTimeoutMs: 80,
+        observeProcessImpl: async (pid, expectedStart) => {
+          if (pid === 77777) {
+            if (phase === 'run1') {
+              return { status: 'alive', identity: { start: '100.0', fingerprint: 'hash-gen1' } };
+            }
+            if (phase === 'run2') {
+              return { status: 'alive', identity: { start: '200.0', fingerprint: 'hash-gen2' } };
+            }
+            // In verify phase: if buggy code still holds old gen1 ('100.0'), returning alive '200.0'
+            // makes classifyOwnedObservation falsely conclude generation_changed (exited)!
+            // If fixed code tracks gen2 ('200.0'), return unknown so zero OS signals are sent and exit is NOT confirmed.
+            if (expectedStart === '100.0') {
+              return { status: 'alive', identity: { start: '200.0', fingerprint: 'hash-gen2' } };
+            }
+            return { status: 'unknown', error: 'eperm_still_alive' };
+          }
+          return { status: 'exited' };
+        },
+        prestartedForTest: {
+          coreId: 'mock-reuse-core',
+          pid: 77770,
+          socketPath: sockPath,
+          socketDir: tmpDir
+        }
+      });
+
+      await reusedTransport.runTerminal({
+        argv: ['/bin/codex', '--no-daemon'],
+        cwd: workDir,
+        size: { cols: 80, rows: 24 },
+        keep: false,
+        no_parent: true,
+        no_notify: true
+      });
+      phase = 'run2';
+      await reusedTransport.runTerminal({
+        argv: ['/bin/codex', '--no-daemon'],
+        cwd: workDir,
+        size: { cols: 80, rows: 24 },
+        keep: false,
+        no_parent: true,
+        no_notify: true
+      });
+      phase = 'verify';
+      expect(await reusedTransport.verifyProcessExited(77777)).toBe(false);
+    } finally {
+      for (const sock of [...serverSockets]) sock.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('R2-F03: stop() cancels in-flight !ready handshakes synchronously before waiting on server.status', async () => {
+    const tmpDir = makeTempDir('wb-it-r2f03-');
+    const sockPath = path.join(tmpDir, 'mock.sock');
+    const serverSockets = new Set<net.Socket>();
+    const server = net.createServer((socket) => {
+      serverSockets.add(socket);
+      socket.on('close', () => serverSockets.delete(socket));
+      socket.on('error', () => undefined);
+      // Intentionally never reply to hello, events.subscribe, or server.status!
+    });
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+    try {
+      const transport = new IsolatedHerdrCoreTransport({
+        executablePath: '/bin/sh',
+        dataRoot: tmpDir,
+        rpcTimeoutMs: 5_000,
+        shutdownGraceMs: 40,
+        shutdownTimeoutMs: 80,
+        observeProcessImpl: async () => ({ status: 'exited' }),
+        prestartedForTest: {
+          coreId: 'mock-stop-core',
+          pid: 88880,
+          socketPath: sockPath,
+          socketDir: tmpDir
+        }
+      });
+
+      const pAttach = transport.attachObserve(
+        't1',
+        { cols: 80, rows: 24, observe: true, resize_notifications: true },
+        { onData: () => undefined, onClose: () => undefined }
+      );
+      const pEvents = transport.subscribeEvents('t1', {
+        onEvent: () => undefined,
+        onClose: () => undefined
+      });
+      const pResize = transport.resize('t1', 100, 30);
+
+      await new Promise((r) => setTimeout(r, 30));
+      const startedStopAt = Date.now();
+      const stopPromise = transport.stop();
+
+      const results = await Promise.allSettled([pAttach, pEvents, pResize]);
+      const elapsedMs = Date.now() - startedStopAt;
+      for (const r of results) {
+        expect(r.status).toBe('rejected');
+        if (r.status === 'rejected') {
+          expect(r.reason).toMatchObject({ reasonCode: 'herdr_core_unavailable' });
+        }
+      }
+      // Must reject immediately (< 350ms), NOT wait for server.status (1500ms) or rpcTimeoutMs (5000ms)!
+      expect(elapsedMs).toBeLessThan(350);
+
+      for (const sock of [...serverSockets]) sock.destroy();
+      await stopPromise;
+    } finally {
+      for (const sock of [...serverSockets]) sock.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('R2-F04/R2-F06: recreate releases pending on read-only precheck failure and closes subscribers cleanly if post-commit refresh fails', async () => {
+    const transport = new FakeHerdrCoreTransport();
+    const { runtime } = openTestRuntime({ transport });
+    const binDir = makeTempDir('wb-it-r2f0406-bins-');
+    const workDir = makeTempDir('wb-it-r2f0406-work-');
+    const codexExe = makeExecutable(binDir, 'codex');
+    const codex = await runtime.installations.register({ executablePath: codexExe, kind: 'codex' });
+
+    const term = await runtime.interactiveTerminals.create({
+      runtimeId: codex.runtimeId,
+      directory: workDir
+    });
+    const acq = await runtime.interactiveTerminals.acquireControl(term.terminalId, {
+      viewerId: 'v-f04',
+      generation: 1
+    });
+
+    // R2-F04: read-only getTerminal throws -> 0 mutations, lease preserved, pending released, same opId retry succeeds!
+    const origGet = transport.getTerminal.bind(transport);
+    transport.getTerminal = async () => {
+      throw new RuntimeModuleError('runtime_unavailable', 'getTerminal timed out', 'herdr_core_unavailable');
+    };
+    const recOp1 = randomUUID();
+    const callsBeforeF04 = transport.calls.length;
+    await expect(
+      runtime.interactiveTerminals.recreate(term.terminalId, {
+        expectedGeneration: 1,
+        operationId: recOp1
+      })
+    ).rejects.toMatchObject({ reasonCode: 'herdr_core_unavailable' });
+    transport.getTerminal = origGet;
+    const f04Calls = transport.calls.slice(callsBeforeF04);
+    expect(f04Calls.some((c) => c.method === 'terminal.kill' || c.method === 'terminal.rm' || c.method === 'terminal.run')).toBe(false);
+    expect((await runtime.interactiveTerminals.get(term.terminalId)).control?.leaseId).toBe(
+      acq.control!.leaseId
+    );
+
+    // R2-F06 case 1: retry same recOp1 with active subscriber while gen-2 readScreen fails
+    let sub1Closed = false;
+    const unsub1 = await runtime.interactiveTerminals.subscribe(term.terminalId, {
+      viewerId: 'obs-f06-1',
+      onEvent: () => undefined,
+      onClose: () => {
+        sub1Closed = true;
+      }
+    });
+    const origRead = transport.readScreen.bind(transport);
+    transport.readScreen = async (address, opts) => {
+      if (address !== term.identity.address) {
+        throw new RuntimeModuleError('runtime_unavailable', 'gen2 readScreen timeout', 'herdr_core_unavailable');
+      }
+      return origRead(address, opts);
+    };
+    const gen2 = await runtime.interactiveTerminals.recreate(term.terminalId, {
+      expectedGeneration: 1,
+      operationId: recOp1
+    });
+    transport.readScreen = origRead;
+    expect(gen2.generation).toBe(2);
+    expect(sub1Closed).toBe(true);
+    unsub1();
+
+    // Replay same recOp1 returns completed gen2 receipt (not ambiguous!)
+    const gen2Replay = await runtime.interactiveTerminals.recreate(term.terminalId, {
+      expectedGeneration: 1,
+      operationId: recOp1
+    });
+    expect(gen2Replay.generation).toBe(2);
+    expect(gen2Replay.identity.address).toBe(gen2.identity.address);
+
+    // R2-F06 case 2: recreate gen2 -> gen3 while gen-3 attachObserve throws
+    let sub2Closed = false;
+    const unsub2 = await runtime.interactiveTerminals.subscribe(term.terminalId, {
+      viewerId: 'obs-f06-2',
+      onEvent: () => undefined,
+      onClose: () => {
+        sub2Closed = true;
+      }
+    });
+    const origAttach = transport.attachObserve.bind(transport);
+    transport.attachObserve = async (address, opts, handlers) => {
+      if (address !== gen2.identity.address) {
+        throw new RuntimeModuleError('runtime_unavailable', 'gen3 attach failed', 'herdr_core_unavailable');
+      }
+      return origAttach(address, opts, handlers);
+    };
+    const recOp2 = randomUUID();
+    const gen3 = await runtime.interactiveTerminals.recreate(term.terminalId, {
+      expectedGeneration: 2,
+      operationId: recOp2
+    });
+    transport.attachObserve = origAttach;
+    expect(gen3.generation).toBe(3);
+    expect(sub2Closed).toBe(true);
+    unsub2();
+  });
 });

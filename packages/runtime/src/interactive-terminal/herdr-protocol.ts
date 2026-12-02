@@ -170,7 +170,9 @@ export interface HerdrCoreTransport {
   resize(address: string, cols: number, rows: number): Promise<void>;
   killTerminal(address: string): Promise<HerdrTerminalRecord | null>;
   removeTerminal(address: string): Promise<void>;
-  /** Confirm that a previously owned terminal PID has genuinely exited. */
-  verifyProcessExited?(pid: number): Promise<boolean>;
+  /** Return the tracked process generation key captured for a recently spawned owned PID. */
+  getTrackedProcessKey?(pid: number): string | undefined;
+  /** Confirm that a previously owned terminal PID (or specific generation key) has genuinely exited. */
+  verifyProcessExited?(pid: number, generationKey?: string): Promise<boolean>;
   stop(): Promise<void>;
 }
