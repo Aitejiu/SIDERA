@@ -26,7 +26,7 @@ import {
   StatusBadge,
   type StatusTone
 } from '../config/layout.js';
-import { isComposingKey } from './imeGuard.js';
+import { isComposingKey } from '../../shared/ui/imeGuard.js';
 import {
   createPtyResizeCoalescer,
   PTY_RESIZE_SETTLE_MS,

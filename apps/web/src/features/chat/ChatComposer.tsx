@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { ArrowUp, Check, FileText, Folder, Paperclip, Plus, Square, X, Zap } from 'lucide-react';
 
+import { isComposingKey } from '../../shared/ui/imeGuard.js';
 import {
   directorySuggestionPrefix,
   filterDirectorySuggestions,
@@ -317,7 +318,7 @@ export function ChatComposer({
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    const composing = composingRef.current || event.nativeEvent.isComposing;
+    const composing = composingRef.current || isComposingKey(event);
     if (event.key === 'Enter' && enterSelectionGuardRef.current) {
       if (event.repeat || event.nativeEvent.repeat) {
         event.preventDefault();

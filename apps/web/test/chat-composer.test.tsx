@@ -489,4 +489,48 @@ describe('chat composer', () => {
     expect(screen.getByText(/项目文件读取未授权/)).toBeVisible();
     expect(screen.getByRole('button', { name: '引用项目文件' })).toBeDisabled();
   });
+
+  it('ignores keyCode 229 IME confirmation Enter for both sending and directory suggestion selection (W14A-F02)', () => {
+    const { onSend } = renderComposer({ value: '中文输入法测试' });
+    const textarea = screen.getByRole('textbox', { name: '给 测试角色 发消息' });
+    fireEvent.keyDown(textarea, { key: 'Enter', code: 'Enter', isComposing: false, keyCode: 229, which: 229 });
+    expect(onSend).not.toHaveBeenCalled();
+
+    cleanup();
+    const onChange = vi.fn();
+    const suggestionSend = vi.fn().mockResolvedValue(undefined);
+    render(
+      <ChatComposer
+        value="/cd "
+        onChange={onChange}
+        projectRefs={[]}
+        onProjectRefsChange={() => undefined}
+        projectContext={{ authorized: true }}
+        directorySuggestions={[{ label: 'repo', path: '/tmp/repo' }]}
+        directorySuggestionsState="ready"
+        directorySuggestionContext="ctx-1"
+        draftUnsaved={false}
+        attachments={[]}
+        onFiles={() => undefined}
+        onRemoveAttachment={() => undefined}
+        onCheckAttachment={() => undefined}
+        onRetryAttachment={() => undefined}
+        onSend={suggestionSend}
+        onStop={async () => undefined}
+        sending={false}
+        stopping={false}
+        running={false}
+        disabled={false}
+        error={null}
+        blockedReason={null}
+        roleName="测试角色"
+      />
+    );
+    const ta2 = screen.getByRole('textbox', { name: '给 测试角色 发消息' });
+    fireEvent.focus(ta2);
+    fireEvent.keyDown(ta2, { key: 'ArrowDown' });
+    fireEvent.keyDown(ta2, { key: 'Enter', code: 'Enter', isComposing: false, keyCode: 229, which: 229 });
+    expect(onChange).not.toHaveBeenCalled();
+    expect(suggestionSend).not.toHaveBeenCalled();
+  });
 });

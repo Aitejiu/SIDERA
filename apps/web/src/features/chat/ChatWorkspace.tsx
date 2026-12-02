@@ -29,6 +29,7 @@ import {
 
 import { ApiError, chatApi, listAllInputs, listAllRecords } from '../../shared/api/client.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
+import { isComposingKey } from '../../shared/ui/imeGuard.js';
 import {
   deleteAttachmentBlob,
   getAttachmentBlob,
@@ -5422,7 +5423,7 @@ export function ChatWorkspace({
                 setRenameError(null);
               }}
               onKeyDown={(event) => {
-                if (event.nativeEvent.isComposing) return;
+                if (isComposingKey(event)) return;
                 if (event.key === 'Enter') {
                   event.preventDefault();
                   renameCancelRef.current = false;

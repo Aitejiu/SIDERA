@@ -410,6 +410,52 @@ describe('W04A native preparation', () => {
     run.db.close();
   });
 
+  it('polls past transient OpenCode default-model mismatch and inactive model until metadata settles (W14A-F01)', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const spawner = new FakeSpawner();
+    let modelPolls = 0;
+    let defaultPolls = 0;
+    const run = harnessWithRoot(root, spawner, {
+      metadataTimeoutMs: 300,
+      metadataPollIntervalMs: 5,
+      hooks: {
+        models: (models) => {
+          modelPolls += 1;
+          if (modelPolls === 1) {
+            return models.map((item) => ({ ...item, enabled: false }));
+          }
+          return models;
+        },
+        defaultModel: (model) => {
+          defaultPolls += 1;
+          if (defaultPolls === 1) {
+            return {
+              providerID: 'opencode-go',
+              id: 'hungerg-free',
+              status: 'active',
+              enabled: true,
+              variants: []
+            };
+          }
+          return model;
+        }
+      }
+    });
+    const runtimeId = await registered(run);
+    const preparation = await run.runtime.nativeSessions.prepare({
+      runtimeId,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: root,
+      settings: settings()
+    });
+    expect(preparation.status).toBe('ready');
+    expect(modelPolls).toBeGreaterThanOrEqual(2);
+    expect(defaultPolls).toBeGreaterThanOrEqual(2);
+    await run.runtime.close();
+    run.db.close();
+  });
+
   it.each([
     {
       name: 'another default model',
@@ -487,7 +533,11 @@ describe('W04A native preparation', () => {
     const root = temporaryDirectory();
     temporaryDirectories.push(root);
     const spawner = new FakeSpawner();
-    const run = harnessWithRoot(root, spawner, { hooks });
+    const run = harnessWithRoot(root, spawner, {
+      hooks,
+      metadataTimeoutMs: 40,
+      metadataPollIntervalMs: 5
+    });
     const runtimeId = await registered(run);
     await expect(
       run.runtime.nativeSessions.prepare({

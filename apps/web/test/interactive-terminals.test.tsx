@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiError, chatApi } from '../src/shared/api/client.js';
 import type { RuntimeInstallation } from '../src/features/chat/types.js';
-import { isComposingKey } from '../src/features/terminals/imeGuard.js';
+import { isComposingKey } from '../src/shared/ui/imeGuard.js';
 import { createPtyResizeCoalescer, PTY_RESIZE_SETTLE_MS } from '../src/features/terminals/ptyResizeCoalescer.js';
 import { createTerminalWriteQueue } from '../src/features/terminals/terminalWriteQueue.js';
 import { textToKeyTokens } from '../src/features/terminals/terminalKeyTokens.js';

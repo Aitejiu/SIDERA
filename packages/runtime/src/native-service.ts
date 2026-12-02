@@ -1129,11 +1129,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       throw new MetadataNotReady('preparation_model_missing');
     }
     if (model.status !== 'active' || model.enabled !== true) {
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        'The owned provider/model did not appear active and enabled at the target location.',
-        'preparation_model_unavailable'
-      );
+      throw new MetadataNotReady('preparation_model_unavailable');
     }
     if (expected.variant !== undefined) {
       const variantInfo = model.variants.find((item) => item.id === expected.variant);
@@ -1169,11 +1165,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       throw new MetadataNotReady('preparation_default_model_missing');
     }
     if (defaultModel.providerID !== expected.alias || defaultModel.id !== expected.modelId) {
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        'The effective default model does not match the owned route.',
-        'preparation_default_model_mismatch'
-      );
+      throw new MetadataNotReady('preparation_default_model_mismatch');
     }
 
     const agents = await this.#metadataRequest(
