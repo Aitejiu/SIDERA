@@ -53,6 +53,7 @@ export interface InteractiveTerminalStateModel {
   readonly loadError: string | null;
   readonly streamState: InteractiveTerminalStreamState;
   readonly isController: boolean;
+  getAuthoritativeSnapshot: () => InteractiveTerminalSnapshot | null;
   getObservedVersion: () => { readonly generation: number; readonly leaseVersion: number };
   applyAuthoritativeSnapshot: (
     next: InteractiveTerminalSnapshot,
@@ -208,6 +209,8 @@ export function useInteractiveTerminal(
       void runScreenRefresh();
     }, SCREEN_REFRESH_BATCH_MS);
   }, [runScreenRefresh]);
+
+  const getAuthoritativeSnapshot = useCallback(() => snapshotRef.current, []);
 
   const getObservedVersion = useCallback(
     () => ({
@@ -705,6 +708,7 @@ export function useInteractiveTerminal(
     loadError,
     streamState,
     isController,
+    getAuthoritativeSnapshot,
     getObservedVersion,
     applyAuthoritativeSnapshot,
     refreshSnapshot,

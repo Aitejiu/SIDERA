@@ -1411,4 +1411,366 @@ describe('W14-T2 dual-tab observation, takeover, fencing, IME, generation guard 
     expect(screen.getByText('GEN-2 FRESH SCREEN')).toBeInTheDocument();
     expect(es.readyState).toBe(MockEventSource.CLOSED);
   });
+
+  it('R2-01 (R1-01): blocks Escape, backdrop click, and implicit cancel while CreateTerminalDialog has pendingRetry', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(chatApi, 'listInteractiveTerminals').mockResolvedValue([]);
+    vi.spyOn(chatApi, 'createInteractiveTerminal').mockRejectedValueOnce(
+      new ApiError(503, 'herdr_core_unavailable', 'Temporary unavailable')
+    );
+
+    render(
+      <TerminalsListPage
+        runtimes={makeRuntimes()}
+        onOpenTerminal={vi.fn()}
+        onOpenRuntimes={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(chatApi.listInteractiveTerminals).toHaveBeenCalledTimes(1));
+
+    await user.click(screen.getAllByRole('button', { name: /新建交互终端/ })[0]!);
+    const dialog = await screen.findByRole('dialog', { name: '新建交互终端' });
+    await user.type(within(dialog).getByLabelText(/工作目录/), '/tmp/wb-pending-close');
+    await user.click(within(dialog).getByRole('button', { name: '创建交互终端' }));
+
+    await waitFor(() =>
+      expect(within(dialog).getByRole('button', { name: '按原操作重试创建' })).toBeInTheDocument()
+    );
+    expect(within(dialog).queryByRole('button', { name: '取消' })).not.toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: '放弃未决创建并修改参数' })).toBeInTheDocument();
+    const abandonCloseBtn = within(dialog).getByRole('button', { name: '放弃未决创建并关闭' });
+
+    // Escape MUST NOT close the dialog while pendingRetry is active.
+    await user.keyboard('{Escape}');
+    expect(screen.getByRole('dialog', { name: '新建交互终端' })).toBeInTheDocument();
+
+    // Clicking the dialog backdrop MUST NOT close the dialog while pendingRetry is active.
+    const backdrop = document.querySelector('.dialog-backdrop');
+    expect(backdrop).not.toBeNull();
+    fireEvent.mouseDown(backdrop!);
+    expect(screen.getByRole('dialog', { name: '新建交互终端' })).toBeInTheDocument();
+
+    // Only clicking the explicit abandon-and-close button closes the dialog.
+    await user.click(abandonCloseBtn);
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '新建交互终端' })).not.toBeInTheDocument()
+    );
+  });
+
+  it('R2-02 (R1-03a): blocks queued write and resize with zero POSTs when SSE lease loss and prior write settlement happen in the same microtask before re-render', async () => {
+    const user = userEvent.setup();
+    const controlled = makeSnapshot({
+      control: {
+        leaseId: LEASE_1,
+        viewerId: 'tab-1',
+        leaseVersion: 1,
+        acquiredAt: '2026-12-02T10:00:01.000Z'
+      }
+    });
+
+    let resolveFirstWrite!: () => void;
+    const keysSpy = vi
+      .spyOn(chatApi, 'sendInteractiveTerminalKeys')
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirstWrite = () =>
+              resolve({
+                operationId: 'op-same-tick-1',
+                terminalId: TERMINAL_ID,
+                generation: 1,
+                kind: 'keys',
+                accepted: true,
+                turn: 0,
+                recordedAt: '2026-12-02T10:00:02.000Z'
+              });
+          })
+      );
+    const resizeSpy = vi.spyOn(chatApi, 'resizeInteractiveTerminal');
+
+    render(<TerminalDetailPage terminalId={TERMINAL_ID} viewerId="tab-1" onBack={vi.fn()} />);
+    await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
+    const es = MockEventSource.instances[0]!;
+    act(() => {
+      es.emit({
+        type: 'snapshot',
+        sequence: 1,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:01.000Z',
+        snapshot: controlled,
+        screen: makeScreen()
+      });
+    });
+
+    // 1) Start write #1 (Esc) hanging in flight.
+    await user.click(screen.getByRole('button', { name: '发送 Esc 键' }));
+    await waitFor(() => expect(keysSpy).toHaveBeenCalledTimes(1));
+
+    // 2) Queue write #2 (Tab) and coalesced resize behind write #1.
+    await user.click(screen.getByRole('button', { name: '发送 Tab 键' }));
+    const colsInput = screen.getByLabelText('终端列数');
+    await user.clear(colsInput);
+    await user.type(colsInput, '124');
+    await user.click(screen.getByRole('button', { name: '应用尺寸' }));
+    await new Promise((resolve) => setTimeout(resolve, 180));
+
+    expect(keysSpy).toHaveBeenCalledTimes(1);
+    expect(resizeSpy).toHaveBeenCalledTimes(0);
+
+    // 3) CRITICAL: Emit SSE lease loss AND settle write #1 in the SAME turn with NO
+    // intermediate React render boundary! Dequeue MUST read the synchronous hook snapshot
+    // and issue ZERO additional POSTs.
+    await act(async () => {
+      es.emit({
+        type: 'lease',
+        sequence: 2,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:02.000Z',
+        control: null,
+        leaseVersion: 2
+      });
+      resolveFirstWrite();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+
+    expect(keysSpy).toHaveBeenCalledTimes(1);
+    expect(resizeSpy).toHaveBeenCalledTimes(0);
+  });
+
+  it('R2-03 (R1-03b): does not re-lock ambiguousOp when recreate HTTP fails after SSE already advanced generation or closed terminal', async () => {
+    const user = userEvent.setup();
+    let rejectRecreate!: (err: Error) => void;
+    const recreateSpy = vi.spyOn(chatApi, 'recreateInteractiveTerminal').mockImplementationOnce(
+      () =>
+        new Promise<InteractiveTerminalSnapshot>((_resolve, reject) => {
+          rejectRecreate = reject;
+        })
+    );
+
+    render(<TerminalDetailPage terminalId={TERMINAL_ID} viewerId="tab-1" onBack={vi.fn()} />);
+    await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
+    const es = MockEventSource.instances[0]!;
+    act(() => {
+      es.emit({
+        type: 'snapshot',
+        sequence: 1,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:01.000Z',
+        snapshot: makeSnapshot({ generation: 1 }),
+        screen: makeScreen({ generation: 1, text: 'GEN-1' })
+      });
+    });
+
+    // Click recreate -> HTTP hangs while backend emits generation 2 via SSE first.
+    await user.click(screen.getByRole('button', { name: '重建终端（新世代）' }));
+    await waitFor(() => expect(recreateSpy).toHaveBeenCalledTimes(1));
+
+    act(() => {
+      es.emit({
+        type: 'snapshot',
+        sequence: 2,
+        terminalId: TERMINAL_ID,
+        generation: 2,
+        occurredAt: '2026-12-02T10:00:02.000Z',
+        snapshot: makeSnapshot({
+          generation: 2,
+          identity: { coreId: 'core-1', address: 't2', pid: 41002, createdMs: 1700000002000 }
+        }),
+        screen: makeScreen({ generation: 2, text: 'GEN-2 READY' })
+      });
+    });
+    expect(screen.getByText('GEN-2 READY')).toBeInTheDocument();
+
+    // Now the HTTP response fails with undecodable 200 -> MUST NOT hang stale ambiguous lock!
+    await act(async () => {
+      rejectRecreate(new ApiError(200, 'interactive_terminal_response_invalid', 'Truncated 200'));
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByRole('button', { name: '按原操作重试' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '放弃未决操作' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '重建终端（新世代）' })).not.toBeDisabled();
+
+    // Case B: terminal transitions to closed via SSE before recreate HTTP rejects with 503.
+    cleanup();
+    MockEventSource.instances = [];
+    let rejectRecreateClosed!: (err: Error) => void;
+    vi.spyOn(chatApi, 'recreateInteractiveTerminal').mockImplementationOnce(
+      () =>
+        new Promise<InteractiveTerminalSnapshot>((_resolve, reject) => {
+          rejectRecreateClosed = reject;
+        })
+    );
+    render(<TerminalDetailPage terminalId={TERMINAL_ID} viewerId="tab-1" onBack={vi.fn()} />);
+    await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
+    const es2 = MockEventSource.instances[0]!;
+    act(() => {
+      es2.emit({
+        type: 'snapshot',
+        sequence: 1,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:01.000Z',
+        snapshot: makeSnapshot({ generation: 1 }),
+        screen: makeScreen()
+      });
+    });
+    await user.click(screen.getByRole('button', { name: '重建终端（新世代）' }));
+    act(() => {
+      es2.emit({
+        type: 'state',
+        sequence: 2,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:02.000Z',
+        snapshot: makeSnapshot({
+          generation: 1,
+          state: 'closed',
+          control: null,
+          exitReason: 'closed_by_user',
+          closedAt: '2026-12-02T10:00:02.000Z'
+        })
+      });
+    });
+    await act(async () => {
+      rejectRecreateClosed(new ApiError(503, 'herdr_core_unavailable', 'Unavailable'));
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole('button', { name: '按原操作重试' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '放弃未决操作' })).not.toBeInTheDocument();
+  });
+
+  it('R2-D1 (R1-02): preserves new-generation SSE lease when an in-flight cross-generation GET resolves with control: null', async () => {
+    const user = userEvent.setup();
+    let resolveCrossGenGet!: (snap: InteractiveTerminalSnapshot) => void;
+    vi.spyOn(chatApi, 'getInteractiveTerminal').mockImplementationOnce(
+      () =>
+        new Promise<InteractiveTerminalSnapshot>((resolve) => {
+          resolveCrossGenGet = resolve;
+        })
+    );
+    vi.spyOn(chatApi, 'sendInteractiveTerminalKeys').mockRejectedValueOnce(
+      new ApiError(409, 'terminal_lease_expired', 'Lease expired')
+    );
+
+    render(<TerminalDetailPage terminalId={TERMINAL_ID} viewerId="tab-1" onBack={vi.fn()} />);
+    await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
+    const es = MockEventSource.instances[0]!;
+    act(() => {
+      es.emit({
+        type: 'snapshot',
+        sequence: 1,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:01.000Z',
+        snapshot: makeSnapshot({
+          generation: 1,
+          control: {
+            leaseId: LEASE_1,
+            viewerId: 'tab-1',
+            leaseVersion: 3,
+            acquiredAt: '2026-12-02T10:00:01.000Z'
+          }
+        }),
+        screen: makeScreen()
+      });
+    });
+
+    // Trigger 409 conflict refresh -> slow GET starts at (generation=1, leaseVersion=3).
+    await user.click(screen.getByRole('button', { name: '发送 Esc 键' }));
+    await waitFor(() => expect(resolveCrossGenGet).toBeTypeOf('function'));
+
+    // While GET is still in flight, SSE advances to generation 2 AND tab-2 acquires leaseVersion 1!
+    act(() => {
+      es.emit({
+        type: 'snapshot',
+        sequence: 2,
+        terminalId: TERMINAL_ID,
+        generation: 2,
+        occurredAt: '2026-12-02T10:00:02.000Z',
+        snapshot: makeSnapshot({
+          generation: 2,
+          control: null,
+          identity: { coreId: 'core-1', address: 't2', pid: 41002, createdMs: 1700000002000 }
+        }),
+        screen: makeScreen({ generation: 2, text: 'GEN-2' })
+      });
+      es.emit({
+        type: 'lease',
+        sequence: 3,
+        terminalId: TERMINAL_ID,
+        generation: 2,
+        occurredAt: '2026-12-02T10:00:03.000Z',
+        control: {
+          leaseId: LEASE_2,
+          viewerId: 'tab-2',
+          leaseVersion: 1,
+          acquiredAt: '2026-12-02T10:00:03.000Z'
+        },
+        leaseVersion: 1
+      });
+    });
+    expect(screen.getByText('只读观察（另一视图控制中）')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '接管控制' })).toBeDisabled();
+
+    // Now the cross-generation GET resolves with generation 2 control: null -> MUST keep tab-2 lease!
+    await act(async () => {
+      resolveCrossGenGet(
+        makeSnapshot({
+          generation: 2,
+          state: 'live',
+          control: null,
+          identity: { coreId: 'core-1', address: 't2', pid: 41002, createdMs: 1700000002000 }
+        })
+      );
+      await Promise.resolve();
+    });
+    expect(screen.getByText('只读观察（另一视图控制中）')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '接管控制' })).toBeDisabled();
+  });
+
+  it('R2-D2 (R1-05): stops stream permanently on 403 probeAfterClosedStream error with zero reconnects', async () => {
+    vi.useFakeTimers();
+    const getSpy = vi
+      .spyOn(chatApi, 'getInteractiveTerminal')
+      .mockRejectedValueOnce(new ApiError(403, 'local_boundary_forbidden', 'Forbidden'));
+
+    render(<TerminalDetailPage terminalId={TERMINAL_ID} viewerId="tab-1" onBack={vi.fn()} />);
+    expect(MockEventSource.instances).toHaveLength(1);
+    const es = MockEventSource.instances[0]!;
+
+    act(() => {
+      es.emit({
+        type: 'snapshot',
+        sequence: 1,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:01.000Z',
+        snapshot: makeSnapshot(),
+        screen: makeScreen()
+      });
+    });
+
+    // SSE closes -> probeAfterClosedStream gets 403 -> MUST stop permanently with 0 reconnects.
+    await act(async () => {
+      es.emitError(MockEventSource.CLOSED);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('alert')).toHaveTextContent(/本机安全边界/);
+    expect(screen.getByRole('button', { name: '返回列表' })).toBeInTheDocument();
+    expect(MockEventSource.instances).toHaveLength(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(MockEventSource.instances).toHaveLength(1);
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
+  });
 });

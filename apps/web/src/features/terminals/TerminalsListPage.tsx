@@ -391,45 +391,67 @@ function CreateTerminalDialog({
 
   const formLocked = busy || pendingRetry !== null;
 
+  const handleRequestClose = () => {
+    if (busy || pendingRetry !== null) return;
+    onClose();
+  };
+
+  const handleOpenRuntimes = () => {
+    if (busy || pendingRetry !== null) return;
+    onOpenRuntimes();
+  };
+
   return (
     <Dialog
       title="新建交互终端"
       description="仅支持具备交互终端能力的已注册 Codex 安装；创建后默认以只读观察态打开。"
-      onClose={onClose}
+      onClose={handleRequestClose}
       busy={busy}
       footer={
-        <>
-          <button
-            type="button"
-            className="quiet-button"
-            onClick={onClose}
-            disabled={busy}
-          >
-            取消
-          </button>
-          {pendingRetry ? (
-            <>
-              <button
-                type="button"
-                className="quiet-button"
-                onClick={() => {
-                  setPendingRetry(null);
-                  setSubmitError(null);
-                }}
-                disabled={busy}
-              >
-                放弃未决创建并修改参数
-              </button>
-              <button
-                type="button"
-                className="primary-button"
-                onClick={() => void executeCreate(pendingRetry)}
-                disabled={busy}
-              >
-                {busy ? '正在重试…' : '按原操作重试创建'}
-              </button>
-            </>
-          ) : (
+        pendingRetry ? (
+          <>
+            <button
+              type="button"
+              className="quiet-button"
+              onClick={() => {
+                setPendingRetry(null);
+                setSubmitError(null);
+                onClose();
+              }}
+              disabled={busy}
+            >
+              放弃未决创建并关闭
+            </button>
+            <button
+              type="button"
+              className="quiet-button"
+              onClick={() => {
+                setPendingRetry(null);
+                setSubmitError(null);
+              }}
+              disabled={busy}
+            >
+              放弃未决创建并修改参数
+            </button>
+            <button
+              type="button"
+              className="primary-button"
+              onClick={() => void executeCreate(pendingRetry)}
+              disabled={busy}
+            >
+              {busy ? '正在重试…' : '按原操作重试创建'}
+            </button>
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              className="quiet-button"
+              onClick={handleRequestClose}
+              disabled={busy}
+            >
+              取消
+            </button>
             <button
               type="submit"
               form="create-interactive-terminal-form"
@@ -438,8 +460,8 @@ function CreateTerminalDialog({
             >
               {busy ? '正在创建…' : '创建交互终端'}
             </button>
-          )}
-        </>
+          </>
+        )
       }
     >
       <form
@@ -452,7 +474,12 @@ function CreateTerminalDialog({
           {runtimes.length === 0 ? (
             <div className="config-notice" role="status">
               <span>当前尚未登记任何本机运行时。</span>
-              <button type="button" className="quiet-button" onClick={onOpenRuntimes}>
+              <button
+                type="button"
+                className="quiet-button"
+                disabled={formLocked}
+                onClick={handleOpenRuntimes}
+              >
                 前往运行时页面登记
               </button>
             </div>

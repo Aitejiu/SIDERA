@@ -210,8 +210,6 @@ export function TerminalDetailPage({
 
   const writeQueueRef = useRef(createTerminalWriteQueue());
   const resizeCoalescerRef = useRef<PtyResizeCoalescer | null>(null);
-  const snapshotRef = useRef<InteractiveTerminalSnapshot | null>(null);
-  const isControllerRef = useRef(false);
   const mountedRef = useRef(true);
 
   const setAmbiguousState = useCallback((next: AmbiguousOperation | null) => {
@@ -252,6 +250,7 @@ export function TerminalDetailPage({
     loadError,
     streamState,
     isController,
+    getAuthoritativeSnapshot,
     getObservedVersion,
     applyAuthoritativeSnapshot,
     refreshSnapshot,
@@ -263,9 +262,6 @@ export function TerminalDetailPage({
     onGenerationChanged: handleGenerationChanged,
     onAuthoritativeSize: handleAuthoritativeSize
   });
-
-  snapshotRef.current = snapshot;
-  isControllerRef.current = isController;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -306,19 +302,19 @@ export function TerminalDetailPage({
       readonly leaseId: string;
       readonly viewerId: string;
     }): boolean => {
-      const current = snapshotRef.current;
+      const current = getAuthoritativeSnapshot();
       return (
         mountedRef.current &&
-        isControllerRef.current &&
         current !== null &&
         current.state === 'live' &&
         current.generation === fence.generation &&
         current.control !== null &&
         current.control.leaseId === fence.leaseId &&
-        current.control.viewerId === fence.viewerId
+        current.control.viewerId === fence.viewerId &&
+        current.control.viewerId === viewerId
       );
     },
-    []
+    [getAuthoritativeSnapshot, viewerId]
   );
 
   const executeAmbiguousOrWrite = useCallback(
@@ -329,7 +325,7 @@ export function TerminalDetailPage({
       const { isRetry = false, isBackgroundResize = false } = execOptions;
 
       if (op.kind === 'recreate') {
-        const current = snapshotRef.current;
+        const current = getAuthoritativeSnapshot();
         if (current === null || current.state === 'closed') {
           setActionError('终端已关闭，无法继续执行重建操作。');
           return;
@@ -360,6 +356,17 @@ export function TerminalDetailPage({
           });
         } catch (err) {
           if (!mountedRef.current) return;
+          const latest = getAuthoritativeSnapshot();
+          if (latest !== null && latest.generation > op.expectedGeneration) {
+            setAmbiguousState(null);
+            setActionError(null);
+            return;
+          }
+          if (latest !== null && latest.state === 'closed') {
+            setAmbiguousState(null);
+            setActionError('终端已关闭，无需重试重建操作。');
+            return;
+          }
           setActionError(translateTerminalError(err));
           if (isAmbiguousError(err)) {
             setAmbiguousState(op);
@@ -381,11 +388,9 @@ export function TerminalDetailPage({
       // Synchronous pre-queue fence and pending-operation gate: zero POSTs when read-only.
       if (!isRetry && ambiguousOpRef.current !== null) return;
       if (!canDispatchWriteFence(op)) {
-        if (op.kind === 'resize' && snapshotRef.current !== null) {
-          resizeCoalescerRef.current?.syncCommitted(
-            snapshotRef.current.cols,
-            snapshotRef.current.rows
-          );
+        const current = getAuthoritativeSnapshot();
+        if (op.kind === 'resize' && current !== null) {
+          resizeCoalescerRef.current?.syncCommitted(current.cols, current.rows);
         }
         if (!isBackgroundResize) {
           setActionError('原控制租约或世代已变更，只读态不重发写请求；请核对当前终端屏幕内容。');
@@ -454,11 +459,9 @@ export function TerminalDetailPage({
 
         if (!mountedRef.current) return;
         if (!dispatched) {
-          if (op.kind === 'resize' && snapshotRef.current !== null) {
-            resizeCoalescerRef.current?.syncCommitted(
-              snapshotRef.current.cols,
-              snapshotRef.current.rows
-            );
+          const current = getAuthoritativeSnapshot();
+          if (op.kind === 'resize' && current !== null) {
+            resizeCoalescerRef.current?.syncCommitted(current.cols, current.rows);
           }
           if (!isBackgroundResize && ambiguousOpRef.current === null) {
             setActionError('原控制租约或世代已变更，只读态已拦截未发出的写请求；请核对当前终端屏幕内容。');
@@ -478,11 +481,9 @@ export function TerminalDetailPage({
         scheduleScreenRefresh();
       } catch (err) {
         if (!mountedRef.current) return;
-        if (op.kind === 'resize' && snapshotRef.current !== null) {
-          resizeCoalescerRef.current?.syncCommitted(
-            snapshotRef.current.cols,
-            snapshotRef.current.rows
-          );
+        const current = getAuthoritativeSnapshot();
+        if (op.kind === 'resize' && current !== null) {
+          resizeCoalescerRef.current?.syncCommitted(current.cols, current.rows);
         }
         setActionError(translateTerminalError(err));
         if (isAmbiguousError(err)) {
@@ -503,6 +504,7 @@ export function TerminalDetailPage({
     [
       applyAuthoritativeSnapshot,
       canDispatchWriteFence,
+      getAuthoritativeSnapshot,
       getObservedVersion,
       refreshSnapshot,
       scheduleScreenRefresh,
@@ -513,11 +515,10 @@ export function TerminalDetailPage({
 
   const sendCoalescedResize = useCallback(
     (cols: number, rows: number) => {
-      const current = snapshotRef.current;
+      const current = getAuthoritativeSnapshot();
       if (
         ambiguousOpRef.current !== null ||
         !mountedRef.current ||
-        !isControllerRef.current ||
         current === null ||
         current.state !== 'live' ||
         current.control === null ||
@@ -542,14 +543,14 @@ export function TerminalDetailPage({
         { isBackgroundResize: true }
       );
     },
-    [executeAmbiguousOrWrite, viewerId]
+    [executeAmbiguousOrWrite, getAuthoritativeSnapshot, viewerId]
   );
 
   // Initialize resize coalescer lazily only while this view holds control;
   // read-only views never attach or schedule any resize timer.
   const ensureResizeCoalescer = useCallback((): PtyResizeCoalescer => {
     if (resizeCoalescerRef.current === null) {
-      const current = snapshotRef.current;
+      const current = getAuthoritativeSnapshot();
       resizeCoalescerRef.current = createPtyResizeCoalescer({
         initialSize: {
           cols: current?.cols ?? 100,
@@ -560,7 +561,7 @@ export function TerminalDetailPage({
       });
     }
     return resizeCoalescerRef.current;
-  }, [sendCoalescedResize]);
+  }, [getAuthoritativeSnapshot, sendCoalescedResize]);
 
   const focusStillUnclaimed = (trigger: HTMLElement | null): boolean => {
     const active = document.activeElement;
@@ -646,9 +647,8 @@ export function TerminalDetailPage({
     readonly leaseId: string;
     readonly viewerId: string;
   } | null => {
-    const current = snapshotRef.current;
+    const current = getAuthoritativeSnapshot();
     if (
-      !isControllerRef.current ||
       current === null ||
       current.state !== 'live' ||
       current.control === null ||
@@ -729,7 +729,7 @@ export function TerminalDetailPage({
   };
 
   const handleApplyResize = () => {
-    if (!isController || ambiguousOpRef.current !== null || lifecycleBusy) return;
+    if (activeFence() === null || ambiguousOpRef.current !== null || lifecycleBusy) return;
     const cols = Number.parseInt(colsDraft, 10);
     const rows = Number.parseInt(rowsDraft, 10);
     if (!Number.isInteger(cols) || cols < MIN_COLS || cols > MAX_COLS) {
@@ -746,9 +746,10 @@ export function TerminalDetailPage({
   };
 
   const handleRecreate = () => {
+    const current = getAuthoritativeSnapshot();
     if (
-      !snapshot ||
-      snapshot.state === 'closed' ||
+      current === null ||
+      current.state === 'closed' ||
       lifecycleBusy ||
       ambiguousOpRef.current !== null
     ) {
@@ -757,9 +758,9 @@ export function TerminalDetailPage({
     resizeCoalescerRef.current?.cancel();
     void executeAmbiguousOrWrite({
       kind: 'recreate',
-      label: `重建终端（从第 ${snapshot.generation} 代升至第 ${snapshot.generation + 1} 代）`,
+      label: `重建终端（从第 ${current.generation} 代升至第 ${current.generation + 1} 代）`,
       operationId: createOperationId(),
-      expectedGeneration: snapshot.generation
+      expectedGeneration: current.generation
     });
   };
 
@@ -796,7 +797,7 @@ export function TerminalDetailPage({
     event.preventDefault();
     if (
       ambiguousOpRef.current === null &&
-      isController &&
+      activeFence() !== null &&
       !draftSubmitting &&
       !lifecycleBusy &&
       draftText.length > 0
