@@ -36,7 +36,9 @@ Main 先定义模块目标、可写路径、公开接口、保留行为、验证
 
 Reviewer 按 [REVIEW.md](REVIEW.md) 给出判定与证据；同一有界改动最多三轮。功能阶段只验功能、合同和实际可用性，不做 Multica 视觉评分，缺对照图不阻断交付。前端设计另开模块时，可读 [Multica 设计语言参考](docs/private/references/multica-design-language.md)。
 
-本机已有 SIDERA、Multica 是只读参照，不修改其源码/数据库，不恢复其暂停任务。产品使用与开发角色的模型配置是两回事。
+本机已有 SIDERA 与 `/Users/aitejiu/new_repo/{multica,t3code,munder-difflin}` 均为只读参照，不修改其源码/数据库，不恢复其暂停任务。产品使用与开发角色的模型配置是两回事。
+
+设计新功能或模块方案前，先查 `/Users/aitejiu/harness-knowledge/harness-knowledge/wiki/project-studies/reference-projects-guide.md`（及对应 `multica.md`、`t3code.md`、`munder-difflin.md`），再到 `/Users/aitejiu/new_repo/` 阅读对应成熟项目的真实源码实现，直接借鉴其已验证的设计机制与边界处理，避免凭空反复重设计。
 
 用户要求现有代码/数据合同可复用则复用，并能后续逐模块拼回 SIDERA。按 docs/private/references/sidera-reuse-and-composition.md 的清单迁入/抽取并记录来源；基础运行能力必须可被无 chat/Web 的宿主使用。不能因独立仓库而全量重写，也不能依靠运行时 import兄弟仓库来假装独立。
 
