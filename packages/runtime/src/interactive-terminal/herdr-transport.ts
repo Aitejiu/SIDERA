@@ -1,0 +1,1163 @@
+import { execFile } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  accessSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+import { RuntimeModuleError } from '../errors.js';
+import {
+  classifyOwnedObservation,
+  observeProcess,
+  recordedIdentity
+} from '../process-observer.js';
+import {
+  encodeCreditFrame,
+  encodeFrame,
+  encodeResizeFrame,
+  FRAME_CLOSE,
+  FRAME_DATA,
+  FRAME_RESIZE,
+  FrameDecoder,
+  type HerdrCoreEvent,
+  type HerdrCoreTransport,
+  type HerdrReadScreenResult,
+  type HerdrRunTerminalParams,
+  type HerdrStatusRecord,
+  type HerdrTerminalRecord
+} from './herdr-protocol.js';
+
+const STRIPPED_HC_ENV_KEYS = [
+  'HC_TERMINAL_SOCKET',
+  'HC_TERMINAL_ID',
+  'HERDR_ENV',
+  'HC_SOCKET',
+  'HC_SESSION'
+] as const;
+
+export interface IsolatedHerdrLayout {
+  readonly sessionName: string;
+  readonly socketDir: string;
+  readonly socketPath: string;
+  readonly xdgRoot: string;
+  readonly configPath: string;
+  readonly env: Readonly<Record<string, string>>;
+}
+
+function isExecutableFile(candidate: string): boolean {
+  try {
+    accessSync(candidate, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Pure executable existence check (never executes the binary or spawns a shell).
+ * Passing `null` explicitly disables automatic discovery.
+ */
+export function resolveHerdrCoreExecutable(
+  explicitPath?: string | null,
+  env: NodeJS.ProcessEnv = process.env,
+  homeDirectory: string = os.homedir()
+): string | null {
+  if (explicitPath === null) return null;
+  if (explicitPath !== undefined) {
+    const trimmed = explicitPath.trim();
+    if (trimmed === '' || !path.isAbsolute(trimmed)) return null;
+    return isExecutableFile(trimmed) ? trimmed : null;
+  }
+  const envOverride = env.WORKBENCH_HERDR_CORE_PATH?.trim();
+  if (envOverride) {
+    return path.isAbsolute(envOverride) && isExecutableFile(envOverride) ? envOverride : null;
+  }
+  const localBin = path.join(homeDirectory, '.local', 'bin', 'hc');
+  if (isExecutableFile(localBin)) return localBin;
+  const pathEntries = (env.PATH ?? '').split(path.delimiter);
+  for (const entry of pathEntries) {
+    if (!entry || !path.isAbsolute(entry)) continue;
+    const candidate = path.join(entry, 'hc');
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  return null;
+}
+
+/**
+ * Create an isolated XDG + short Unix socket directory layout for a Workbench-owned
+ * Herdr Core instance. Strips all inherited developer HC_* variables and disables
+ * parent notes (`notes = false`) so hc never injects `<hc>` tags into Codex.
+ */
+export function buildIsolatedHerdrLayout(options: {
+  readonly dataRoot: string;
+  readonly instanceId: string;
+  readonly baseEnv?: NodeJS.ProcessEnv;
+}): IsolatedHerdrLayout {
+  const shortId = createHash('sha256')
+    .update(options.instanceId)
+    .digest('hex')
+    .slice(0, 12);
+  const socketBase = process.platform === 'darwin' ? '/tmp' : os.tmpdir();
+  const socketDir = path.join(socketBase, `wb-hc-${shortId}`);
+  const socketPath = path.join(socketDir, 'core.sock');
+  if (Buffer.byteLength(socketPath, 'utf8') >= 100) {
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      'Isolated Herdr Core socket path exceeds Unix domain socket limits.',
+      'herdr_core_unavailable'
+    );
+  }
+  const xdgRoot = path.join(options.dataRoot, 'herdr-core', shortId);
+  const xdgConfig = path.join(xdgRoot, 'config');
+  const xdgData = path.join(xdgRoot, 'data');
+  const xdgState = path.join(xdgRoot, 'state');
+  const xdgCache = path.join(xdgRoot, 'cache');
+  const herdrConfigDir = path.join(xdgConfig, 'herdr-core');
+  const configPath = path.join(herdrConfigDir, 'config.toml');
+
+  mkdirSync(socketDir, { recursive: true, mode: 0o700 });
+  mkdirSync(herdrConfigDir, { recursive: true, mode: 0o700 });
+  mkdirSync(xdgData, { recursive: true, mode: 0o700 });
+  mkdirSync(xdgState, { recursive: true, mode: 0o700 });
+  mkdirSync(xdgCache, { recursive: true, mode: 0o700 });
+  writeFileSync(configPath, 'notes = false\n', { encoding: 'utf8', mode: 0o600 });
+
+  const env: Record<string, string> = {};
+  const source = options.baseEnv ?? process.env;
+  for (const [key, value] of Object.entries(source)) {
+    if (value !== undefined) env[key] = value;
+  }
+  for (const stripped of STRIPPED_HC_ENV_KEYS) {
+    delete env[stripped];
+  }
+  const sessionName = `workbench-${shortId}`;
+  env.HC_SESSION = sessionName;
+  env.HC_SOCKET = socketPath;
+  env.XDG_CONFIG_HOME = xdgConfig;
+  env.XDG_DATA_HOME = xdgData;
+  env.XDG_STATE_HOME = xdgState;
+  env.XDG_CACHE_HOME = xdgCache;
+
+  return {
+    sessionName,
+    socketDir,
+    socketPath,
+    xdgRoot,
+    configPath,
+    env
+  };
+}
+
+interface TrackedProcess {
+  readonly pid: number;
+  readonly identity?: { readonly startTicks: string; readonly cmdlineHash: string };
+}
+
+interface RpcResponse {
+  readonly id?: number;
+  readonly result?: unknown;
+  readonly error?: { readonly code?: number; readonly message?: string; readonly data?: { readonly kind?: string } };
+}
+
+interface ActiveSizeChannel {
+  readonly socket: net.Socket;
+  readonly channel: number;
+  close(): void;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function normalizeHerdrEvent(payload: unknown): HerdrCoreEvent {
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
+    return { kind: 'unknown', raw: payload };
+  }
+  const obj = payload as Record<string, unknown>;
+  const method = typeof obj.method === 'string' ? obj.method : undefined;
+  if (method === 'heartbeat') return { kind: 'heartbeat', raw: payload };
+  if (method === 'missed') return { kind: 'missed', raw: payload };
+  const params =
+    typeof obj.params === 'object' && obj.params !== null && !Array.isArray(obj.params)
+      ? (obj.params as Record<string, unknown>)
+      : obj;
+  const kind =
+    typeof params.kind === 'string'
+      ? params.kind
+      : typeof params.event === 'string'
+        ? params.event
+        : typeof params.type === 'string'
+          ? params.type
+          : method ?? 'event';
+  const terminal =
+    typeof params.terminal === 'string'
+      ? params.terminal
+      : typeof params.address === 'string'
+        ? params.address
+        : undefined;
+  const cols = typeof params.cols === 'number' ? params.cols : undefined;
+  const rows = typeof params.rows === 'number' ? params.rows : undefined;
+  const turn = typeof params.turn === 'number' ? params.turn : undefined;
+  const state = params.state === 'live' || params.state === 'finished' ? params.state : undefined;
+  const status =
+    typeof params.status === 'object' && params.status !== null && !Array.isArray(params.status)
+      ? (params.status as HerdrStatusRecord)
+      : params.status === null
+        ? null
+        : undefined;
+  const exit_code =
+    typeof params.exit_code === 'number' || params.exit_code === null ? params.exit_code : undefined;
+  const signal =
+    typeof params.signal === 'number' || params.signal === null ? params.signal : undefined;
+  const reason =
+    typeof params.reason === 'string' || params.reason === null ? params.reason : undefined;
+  return {
+    kind,
+    ...(terminal === undefined ? {} : { terminal }),
+    ...(cols === undefined ? {} : { cols }),
+    ...(rows === undefined ? {} : { rows }),
+    ...(turn === undefined ? {} : { turn }),
+    ...(state === undefined ? {} : { state }),
+    ...(status === undefined ? {} : { status }),
+    ...(exit_code === undefined ? {} : { exit_code }),
+    ...(signal === undefined ? {} : { signal }),
+    ...(reason === undefined ? {} : { reason }),
+    raw: payload
+  };
+}
+
+export interface IsolatedHerdrCoreTransportOptions {
+  readonly executablePath: string;
+  readonly dataRoot: string;
+  readonly instanceId?: string;
+  readonly startupTimeoutMs?: number;
+  readonly rpcTimeoutMs?: number;
+  readonly shutdownGraceMs?: number;
+  readonly shutdownTimeoutMs?: number;
+}
+
+export class IsolatedHerdrCoreTransport implements HerdrCoreTransport {
+  readonly #executablePath: string;
+  readonly #dataRoot: string;
+  readonly #instanceId: string;
+  readonly #startupTimeoutMs: number;
+  readonly #rpcTimeoutMs: number;
+  readonly #shutdownGraceMs: number;
+  readonly #shutdownTimeoutMs: number;
+
+  #layout: IsolatedHerdrLayout | undefined;
+  #coreInfo: { readonly coreId: string; readonly pid: number } | undefined;
+  #startPromise: Promise<{ readonly coreId: string; readonly pid: number }> | undefined;
+  #stopPromise: Promise<void> | undefined;
+  #stopped = false;
+  readonly #trackedProcesses = new Map<number, TrackedProcess>();
+  readonly #activeSockets = new Set<net.Socket>();
+  readonly #sizeChannels = new Map<string, ActiveSizeChannel>();
+
+  constructor(options: IsolatedHerdrCoreTransportOptions) {
+    this.#executablePath = options.executablePath;
+    this.#dataRoot = options.dataRoot;
+    this.#instanceId = options.instanceId ?? randomBytes(12).toString('hex');
+    this.#startupTimeoutMs = options.startupTimeoutMs ?? 10_000;
+    this.#rpcTimeoutMs = options.rpcTimeoutMs ?? 15_000;
+    this.#shutdownGraceMs = options.shutdownGraceMs ?? 2_000;
+    this.#shutdownTimeoutMs = options.shutdownTimeoutMs ?? 5_000;
+  }
+
+  async #trackPid(pid: number | null | undefined): Promise<void> {
+    if (typeof pid !== 'number' || !Number.isInteger(pid) || pid < 2) return;
+    if (this.#trackedProcesses.has(pid)) return;
+    const observation = await observeProcess(pid);
+    const identity = recordedIdentity(observation);
+    this.#trackedProcesses.set(pid, identity ? { pid, identity } : { pid });
+  }
+
+  async ensureStarted(): Promise<{ readonly coreId: string; readonly pid: number }> {
+    if (this.#stopped) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Isolated Herdr Core transport has been stopped.',
+        'herdr_core_unavailable'
+      );
+    }
+    if (this.#coreInfo !== undefined) return this.#coreInfo;
+    this.#startPromise ??= this.#startCore();
+    try {
+      return await this.#startPromise;
+    } catch (error) {
+      this.#startPromise = undefined;
+      throw error;
+    }
+  }
+
+  async #startCore(): Promise<{ readonly coreId: string; readonly pid: number }> {
+    const layout = buildIsolatedHerdrLayout({
+      dataRoot: this.#dataRoot,
+      instanceId: this.#instanceId
+    });
+    this.#layout = layout;
+    if (existsSync(layout.socketPath)) {
+      rmSync(layout.socketPath, { force: true });
+    }
+
+    try {
+      const { stdout } = await execFileAsync(
+        this.#executablePath,
+        ['server', 'start', '--json'],
+        {
+          env: layout.env,
+          timeout: this.#startupTimeoutMs,
+          maxBuffer: 1024 * 1024,
+          windowsHide: true
+        }
+      );
+      let startInfo: { readonly core?: { readonly id?: string }; readonly pid?: number } | undefined;
+      try {
+        startInfo = JSON.parse(stdout.trim()) as {
+          readonly core?: { readonly id?: string };
+          readonly pid?: number;
+        };
+      } catch {
+        // Fall through to socket verification below.
+      }
+      if (typeof startInfo?.pid === 'number') {
+        await this.#trackPid(startInfo.pid);
+      }
+
+      const deadline = Date.now() + this.#startupTimeoutMs;
+      while (Date.now() < deadline) {
+        if (this.#stopped) {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            'Isolated Herdr Core stopped during startup.',
+            'herdr_core_unavailable'
+          );
+        }
+        if (existsSync(layout.socketPath)) {
+          try {
+            const hello = (await this.#rpc('hello', { framed: false }, 2_000)) as {
+              readonly core?: { readonly id?: string };
+            };
+            const status = (await this.#rpc('server.status', {}, 2_000)) as {
+              readonly core?: { readonly id?: string };
+              readonly pid?: number;
+              readonly holders?: readonly { readonly pid?: number }[];
+            };
+            const coreId = status?.core?.id;
+            const pid = status?.pid;
+            if (
+              typeof coreId === 'string' &&
+              coreId.length > 0 &&
+              hello?.core?.id === coreId &&
+              (startInfo?.core?.id === undefined || startInfo.core.id === coreId) &&
+              typeof pid === 'number'
+            ) {
+              await this.#trackPid(pid);
+              for (const holder of status.holders ?? []) {
+                await this.#trackPid(holder.pid);
+              }
+              this.#coreInfo = { coreId, pid };
+              return this.#coreInfo;
+            }
+          } catch {
+            // Socket may still be finishing bind; retry until deadline.
+          }
+        }
+        await delay(50);
+      }
+
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Timed out verifying isolated Herdr Core identity after start.',
+        'herdr_core_unavailable'
+      );
+    } catch (error) {
+      if (existsSync(layout.socketPath)) {
+        try {
+          await this.#rpc('server.stop', {}, 2_000);
+        } catch {
+          // ignore
+        }
+      }
+      for (const tracked of this.#trackedProcesses.values()) {
+        await this.#waitAndTerminateTracked(tracked);
+      }
+      this.#trackedProcesses.clear();
+      rmSync(layout.socketDir, { recursive: true, force: true });
+      this.#layout = undefined;
+      if (error instanceof RuntimeModuleError) throw error;
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Failed to start isolated Herdr Core: ${error instanceof Error ? error.message : String(error)}`,
+        'herdr_core_unavailable'
+      );
+    }
+  }
+
+  #socketPathOrThrow(): string {
+    if (!this.#layout) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Isolated Herdr Core is not started.',
+        'herdr_core_unavailable'
+      );
+    }
+    return this.#layout.socketPath;
+  }
+
+  #rpc(method: string, params: Record<string, unknown>, timeoutMs = this.#rpcTimeoutMs): Promise<unknown> {
+    const socketPath = this.#socketPathOrThrow();
+    return new Promise((resolve, reject) => {
+      const socket = net.createConnection(socketPath);
+      this.#activeSockets.add(socket);
+      let buffer = '';
+      let settled = false;
+      const done = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.#activeSockets.delete(socket);
+        socket.destroy();
+        fn();
+      };
+      const timer = setTimeout(() => {
+        done(() =>
+          reject(
+            new RuntimeModuleError(
+              'runtime_unavailable',
+              `Isolated Herdr Core RPC '${method}' timed out.`,
+              'herdr_core_unavailable'
+            )
+          )
+        );
+      }, timeoutMs);
+      timer.unref?.();
+
+      socket.on('error', (error) => {
+        done(() =>
+          reject(
+            new RuntimeModuleError(
+              'runtime_unavailable',
+              `Isolated Herdr Core RPC '${method}' failed: ${error.message}`,
+              'herdr_core_unavailable'
+            )
+          )
+        );
+      });
+      socket.on('connect', () => {
+        socket.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) + '\n');
+      });
+      socket.on('data', (chunk: Buffer) => {
+        buffer += chunk.toString('utf8');
+        const newline = buffer.indexOf('\n');
+        if (newline < 0) return;
+        const line = buffer.slice(0, newline);
+        let parsed: RpcResponse;
+        try {
+          parsed = JSON.parse(line) as RpcResponse;
+        } catch (error) {
+          done(() =>
+            reject(
+              new RuntimeModuleError(
+                'runtime_unavailable',
+                `Invalid JSON-RPC response from Herdr Core for '${method}'.`,
+                'herdr_core_unavailable'
+              )
+            )
+          );
+          return;
+        }
+        if (parsed.error !== undefined) {
+          const kind = parsed.error.data?.kind;
+          done(() =>
+            reject(
+              Object.assign(
+                new RuntimeModuleError(
+                  'runtime_unavailable',
+                  parsed.error?.message ?? `Herdr Core RPC '${method}' rejected.`,
+                  kind === 'not_found' ? 'interactive_terminal_not_found' : 'herdr_core_unavailable'
+                ),
+                { herdrErrorKind: kind }
+              )
+            )
+          );
+          return;
+        }
+        done(() => resolve(parsed.result));
+      });
+      socket.on('close', () => {
+        done(() =>
+          reject(
+            new RuntimeModuleError(
+              'runtime_unavailable',
+              `Isolated Herdr Core closed connection during '${method}'.`,
+              'herdr_core_unavailable'
+            )
+          )
+        );
+      });
+    });
+  }
+
+  async runTerminal(params: HerdrRunTerminalParams): Promise<HerdrTerminalRecord> {
+    await this.ensureStarted();
+    const result = (await this.#rpc('terminal.run', {
+      argv: [...params.argv],
+      cwd: params.cwd,
+      ...(params.env === undefined ? {} : { env: { ...params.env } }),
+      size: { cols: params.size.cols, rows: params.size.rows },
+      keep: false,
+      no_parent: true,
+      no_notify: true,
+      ...(params.labels === undefined ? {} : { labels: { ...params.labels } })
+    })) as HerdrTerminalRecord;
+    await this.#trackPid(result.pid);
+    try {
+      const status = (await this.#rpc('server.status', {}, 2_000)) as {
+        readonly holders?: readonly { readonly pid?: number }[];
+      };
+      for (const holder of status.holders ?? []) {
+        await this.#trackPid(holder.pid);
+      }
+    } catch {
+      // Best-effort holder PID capture for shutdown verification.
+    }
+    return result;
+  }
+
+  async getTerminal(address: string): Promise<HerdrTerminalRecord | null> {
+    await this.ensureStarted();
+    try {
+      return (await this.#rpc('terminal.get', { terminal: address })) as HerdrTerminalRecord;
+    } catch (error) {
+      if ((error as { herdrErrorKind?: string }).herdrErrorKind === 'not_found') {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  async readScreen(
+    address: string,
+    options: { readonly lines: 0 }
+  ): Promise<HerdrReadScreenResult> {
+    if (options.lines !== 0) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Passive terminal screen reads must use lines=0.',
+        'invalid_request'
+      );
+    }
+    await this.ensureStarted();
+    return (await this.#rpc('terminal.read', {
+      terminal: address,
+      lines: 0
+    })) as HerdrReadScreenResult;
+  }
+
+  async attachObserve(
+    address: string,
+    options: {
+      readonly cols: number;
+      readonly rows: number;
+      readonly observe: true;
+      readonly resize_notifications: true;
+    },
+    handlers: {
+      readonly onData: (chunk: string) => void;
+      readonly onResize?: (cols: number, rows: number) => void;
+      readonly onClose: () => void;
+    }
+  ): Promise<{ readonly close: () => void }> {
+    if (options.observe !== true) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Passive terminal observation requires observe=true.',
+        'invalid_request'
+      );
+    }
+    await this.ensureStarted();
+    const socketPath = this.#socketPathOrThrow();
+    return new Promise((resolve, reject) => {
+      const socket = net.createConnection(socketPath);
+      this.#activeSockets.add(socket);
+      const decoder = new FrameDecoder();
+      const utf8 = new StringDecoder('utf8');
+      let helloDone = false;
+      let helloBuf: Buffer = Buffer.alloc(0);
+      let attachChannel: number | undefined;
+      let ready = false;
+      let closed = false;
+
+      const finish = () => {
+        if (closed) return;
+        closed = true;
+        this.#activeSockets.delete(socket);
+        const tail = utf8.end();
+        if (tail.length > 0 && ready) handlers.onData(tail);
+        if (ready) handlers.onClose();
+      };
+
+      const closeHandle = () => {
+        if (closed) return;
+        if (attachChannel !== undefined && !socket.destroyed) {
+          try {
+            socket.write(encodeFrame(attachChannel, FRAME_CLOSE, Buffer.alloc(0)));
+          } catch {
+            // ignore close write errors
+          }
+        }
+        socket.destroy();
+        finish();
+      };
+
+      const handleFramedBytes = (buf: Buffer) => {
+        const frames = decoder.push(buf);
+        for (const frame of frames) {
+          if (frame.channel === 0 && frame.kind === FRAME_DATA) {
+            const resp = JSON.parse(frame.payload.toString('utf8')) as RpcResponse;
+            if (resp.error !== undefined) {
+              socket.destroy();
+              if (!ready) {
+                reject(
+                  new RuntimeModuleError(
+                    'runtime_unavailable',
+                    resp.error.message ?? 'terminal.attach failed.',
+                    'herdr_core_unavailable'
+                  )
+                );
+              }
+              return;
+            }
+            const result = resp.result as { readonly channel?: number } | undefined;
+            if (typeof result?.channel !== 'number') {
+              socket.destroy();
+              if (!ready) {
+                reject(
+                  new RuntimeModuleError(
+                    'runtime_unavailable',
+                    'terminal.attach did not return a stream channel.',
+                    'herdr_core_unavailable'
+                  )
+                );
+              }
+              return;
+            }
+            attachChannel = result.channel;
+            ready = true;
+            resolve({ close: closeHandle });
+            continue;
+          }
+          if (attachChannel !== undefined && frame.channel === attachChannel) {
+            if (frame.kind === FRAME_DATA) {
+              if (frame.payload.length > 0 && !socket.destroyed) {
+                socket.write(encodeCreditFrame(attachChannel, frame.payload.length));
+                const text = utf8.write(frame.payload);
+                if (text.length > 0) handlers.onData(text);
+              }
+            } else if (frame.kind === FRAME_RESIZE && frame.payload.length >= 4) {
+              const cols = frame.payload.readUInt16LE(0);
+              const rows = frame.payload.readUInt16LE(2);
+              handlers.onResize?.(cols, rows);
+            } else if (frame.kind === FRAME_CLOSE) {
+              socket.destroy();
+              finish();
+            }
+          }
+        }
+      };
+
+      socket.on('error', (error) => {
+        if (!ready) {
+          this.#activeSockets.delete(socket);
+          reject(
+            new RuntimeModuleError(
+              'runtime_unavailable',
+              `terminal.attach connection failed: ${error.message}`,
+              'herdr_core_unavailable'
+            )
+          );
+        } else {
+          finish();
+        }
+      });
+
+      socket.on('connect', () => {
+        socket.write(
+          JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'hello', params: { framed: true } }) + '\n'
+        );
+      });
+
+      socket.on('data', (chunk: Buffer) => {
+        try {
+          if (!helloDone) {
+            helloBuf = helloBuf.length === 0 ? chunk : Buffer.concat([helloBuf, chunk]);
+            const nl = helloBuf.indexOf(0x0a);
+            if (nl < 0) return;
+            const line = helloBuf.subarray(0, nl).toString('utf8');
+            const remainder = helloBuf.subarray(nl + 1);
+            helloBuf = Buffer.alloc(0);
+            const resp = JSON.parse(line) as RpcResponse;
+            if (resp.error !== undefined) {
+              socket.destroy();
+              reject(
+                new RuntimeModuleError(
+                  'runtime_unavailable',
+                  resp.error.message ?? 'Framed hello failed.',
+                  'herdr_core_unavailable'
+                )
+              );
+              return;
+            }
+            helloDone = true;
+            const attachReq = Buffer.from(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: 1,
+                method: 'terminal.attach',
+                params: {
+                  terminal: address,
+                  cols: options.cols,
+                  rows: options.rows,
+                  observe: true,
+                  resize_notifications: true,
+                  history: 0
+                }
+              }),
+              'utf8'
+            );
+            socket.write(encodeFrame(0, FRAME_DATA, attachReq));
+            if (remainder.length > 0) handleFramedBytes(remainder);
+            return;
+          }
+          handleFramedBytes(chunk);
+        } catch (error) {
+          socket.destroy();
+          if (!ready) {
+            reject(
+              new RuntimeModuleError(
+                'runtime_unavailable',
+                `Framed attach error: ${error instanceof Error ? error.message : String(error)}`,
+                'herdr_core_unavailable'
+              )
+            );
+          } else {
+            finish();
+          }
+        }
+      });
+
+      socket.on('close', finish);
+    });
+  }
+
+  async subscribeEvents(
+    address: string,
+    handlers: {
+      readonly onEvent: (event: HerdrCoreEvent) => void;
+      readonly onClose: () => void;
+    }
+  ): Promise<{ readonly close: () => void }> {
+    await this.ensureStarted();
+    const socketPath = this.#socketPathOrThrow();
+    return new Promise((resolve, reject) => {
+      const socket = net.createConnection(socketPath);
+      this.#activeSockets.add(socket);
+      let buffer = '';
+      let ready = false;
+      let closed = false;
+
+      const finish = () => {
+        if (closed) return;
+        closed = true;
+        this.#activeSockets.delete(socket);
+        if (ready) handlers.onClose();
+      };
+
+      const closeHandle = () => {
+        if (closed) return;
+        socket.destroy();
+        finish();
+      };
+
+      socket.on('error', (error) => {
+        if (!ready) {
+          this.#activeSockets.delete(socket);
+          reject(
+            new RuntimeModuleError(
+              'runtime_unavailable',
+              `events.subscribe failed: ${error.message}`,
+              'herdr_core_unavailable'
+            )
+          );
+        } else {
+          finish();
+        }
+      });
+
+      socket.on('connect', () => {
+        socket.write(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'events.subscribe',
+            params: { terminal: address }
+          }) + '\n'
+        );
+      });
+
+      socket.on('data', (chunk: Buffer) => {
+        buffer += chunk.toString('utf8');
+        let nl: number;
+        while ((nl = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0, nl).trim();
+          buffer = buffer.slice(nl + 1);
+          if (!line) continue;
+          let parsed: RpcResponse;
+          try {
+            parsed = JSON.parse(line) as RpcResponse;
+          } catch {
+            continue;
+          }
+          if (!ready && parsed.id === 1) {
+            if (parsed.error !== undefined) {
+              socket.destroy();
+              reject(
+                new RuntimeModuleError(
+                  'runtime_unavailable',
+                  parsed.error.message ?? 'events.subscribe rejected.',
+                  'herdr_core_unavailable'
+                )
+              );
+              return;
+            }
+            ready = true;
+            resolve({ close: closeHandle });
+            continue;
+          }
+          if (ready) {
+            handlers.onEvent(normalizeHerdrEvent(parsed));
+          }
+        }
+      });
+
+      socket.on('close', finish);
+    });
+  }
+
+  async sendInput(
+    address: string,
+    text: string
+  ): Promise<{ readonly started?: boolean | null; readonly status?: string | null; readonly turn: number }> {
+    await this.ensureStarted();
+    return (await this.#rpc('terminal.send', {
+      terminal: address,
+      text,
+      wait: false
+    })) as { readonly started?: boolean | null; readonly status?: string | null; readonly turn: number };
+  }
+
+  async sendKeys(
+    address: string,
+    keys: readonly string[]
+  ): Promise<{ readonly status?: string | null; readonly turn: number }> {
+    await this.ensureStarted();
+    return (await this.#rpc('terminal.keys', {
+      terminal: address,
+      keys: [...keys]
+    })) as { readonly status?: string | null; readonly turn: number };
+  }
+
+  async interrupt(
+    address: string,
+    timeoutSeconds = 2
+  ): Promise<{ readonly outcome: string; readonly key: string }> {
+    await this.ensureStarted();
+    return (await this.#rpc('terminal.interrupt', {
+      terminal: address,
+      timeout: timeoutSeconds
+    })) as { readonly outcome: string; readonly key: string };
+  }
+
+  /**
+   * Authorized-only resize via a per-terminal framed channel (never opened during
+   * passive observation, never writes input bytes, and torn down on kill/stop).
+   */
+  async resize(address: string, cols: number, rows: number): Promise<void> {
+    await this.ensureStarted();
+    const existing = this.#sizeChannels.get(address);
+    if (existing && !existing.socket.destroyed) {
+      existing.socket.write(encodeResizeFrame(existing.channel, cols, rows));
+      return;
+    }
+    const socketPath = this.#socketPathOrThrow();
+    const opened = await new Promise<ActiveSizeChannel>((resolve, reject) => {
+      const socket = net.createConnection(socketPath);
+      this.#activeSockets.add(socket);
+      const decoder = new FrameDecoder();
+      let helloDone = false;
+      let helloBuf: Buffer = Buffer.alloc(0);
+      let channel: number | undefined;
+      let ready = false;
+
+      const cleanup = () => {
+        this.#activeSockets.delete(socket);
+        if (this.#sizeChannels.get(address)?.socket === socket) {
+          this.#sizeChannels.delete(address);
+        }
+      };
+
+      const closeChannel = () => {
+        if (channel !== undefined && !socket.destroyed) {
+          try {
+            socket.write(encodeFrame(channel, FRAME_CLOSE, Buffer.alloc(0)));
+          } catch {
+            // ignore
+          }
+        }
+        socket.destroy();
+        cleanup();
+      };
+
+      const handleFramedBytes = (buf: Buffer) => {
+        const frames = decoder.push(buf);
+        for (const frame of frames) {
+          if (frame.channel === 0 && frame.kind === FRAME_DATA && !ready) {
+            const resp = JSON.parse(frame.payload.toString('utf8')) as RpcResponse;
+            if (resp.error !== undefined) {
+              socket.destroy();
+              reject(
+                new RuntimeModuleError(
+                  'runtime_unavailable',
+                  resp.error.message ?? 'terminal.attach resize channel failed.',
+                  'herdr_core_unavailable'
+                )
+              );
+              return;
+            }
+            const ch = (resp.result as { readonly channel?: number } | undefined)?.channel;
+            if (typeof ch !== 'number') {
+              socket.destroy();
+              reject(
+                new RuntimeModuleError(
+                  'runtime_unavailable',
+                  'terminal.attach resize channel returned no channel id.',
+                  'herdr_core_unavailable'
+                )
+              );
+              return;
+            }
+            channel = ch;
+            ready = true;
+            resolve({ socket, channel: ch, close: closeChannel });
+            continue;
+          }
+          if (channel !== undefined && frame.channel === channel) {
+            if (frame.kind === FRAME_DATA && frame.payload.length > 0 && !socket.destroyed) {
+              // Drain stream output with credit; never write input bytes on the size channel.
+              socket.write(encodeCreditFrame(channel, frame.payload.length));
+            } else if (frame.kind === FRAME_CLOSE) {
+              socket.destroy();
+              cleanup();
+            }
+          }
+        }
+      };
+
+      socket.on('error', (error) => {
+        cleanup();
+        if (!ready) {
+          reject(
+            new RuntimeModuleError(
+              'runtime_unavailable',
+              `Resize channel failed: ${error.message}`,
+              'herdr_core_unavailable'
+            )
+          );
+        }
+      });
+
+      socket.on('connect', () => {
+        socket.write(
+          JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'hello', params: { framed: true } }) + '\n'
+        );
+      });
+
+      socket.on('data', (chunk: Buffer) => {
+        try {
+          if (!helloDone) {
+            helloBuf = helloBuf.length === 0 ? chunk : Buffer.concat([helloBuf, chunk]);
+            const nl = helloBuf.indexOf(0x0a);
+            if (nl < 0) return;
+            const line = helloBuf.subarray(0, nl).toString('utf8');
+            const remainder = helloBuf.subarray(nl + 1);
+            helloBuf = Buffer.alloc(0);
+            const resp = JSON.parse(line) as RpcResponse;
+            if (resp.error !== undefined) {
+              socket.destroy();
+              reject(
+                new RuntimeModuleError(
+                  'runtime_unavailable',
+                  resp.error.message ?? 'Framed hello for resize failed.',
+                  'herdr_core_unavailable'
+                )
+              );
+              return;
+            }
+            helloDone = true;
+            const attachReq = Buffer.from(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: 1,
+                method: 'terminal.attach',
+                params: {
+                  terminal: address,
+                  cols,
+                  rows,
+                  observe: false,
+                  resize_notifications: false,
+                  history: 0
+                }
+              }),
+              'utf8'
+            );
+            socket.write(encodeFrame(0, FRAME_DATA, attachReq));
+            if (remainder.length > 0) handleFramedBytes(remainder);
+            return;
+          }
+          handleFramedBytes(chunk);
+        } catch (error) {
+          socket.destroy();
+          if (!ready) {
+            reject(
+              new RuntimeModuleError(
+                'runtime_unavailable',
+                `Resize channel parse error: ${error instanceof Error ? error.message : String(error)}`,
+                'herdr_core_unavailable'
+              )
+            );
+          }
+        }
+      });
+
+      socket.on('close', cleanup);
+    });
+    this.#sizeChannels.set(address, opened);
+  }
+
+  async killTerminal(address: string): Promise<HerdrTerminalRecord | null> {
+    this.#sizeChannels.get(address)?.close();
+    this.#sizeChannels.delete(address);
+    if (!this.#layout || !existsSync(this.#layout.socketPath)) return null;
+    try {
+      return (await this.#rpc('terminal.kill', { terminal: address })) as HerdrTerminalRecord;
+    } catch (error) {
+      if ((error as { herdrErrorKind?: string }).herdrErrorKind === 'not_found') {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  async removeTerminal(address: string): Promise<void> {
+    this.#sizeChannels.get(address)?.close();
+    this.#sizeChannels.delete(address);
+    if (!this.#layout || !existsSync(this.#layout.socketPath)) return;
+    try {
+      await this.#rpc('terminal.rm', { terminal: address });
+    } catch (error) {
+      if ((error as { herdrErrorKind?: string }).herdrErrorKind === 'not_found') {
+        return;
+      }
+      throw error;
+    }
+  }
+
+  async #waitAndTerminateTracked(tracked: TrackedProcess): Promise<void> {
+    const check = async () => {
+      const obs = await observeProcess(tracked.pid, tracked.identity?.startTicks);
+      if (tracked.identity) {
+        return classifyOwnedObservation(obs, tracked.identity);
+      }
+      return obs.status === 'exited' ? 'exited' : 'unknown';
+    };
+
+    const waitUntil = async (deadlineMs: number): Promise<'gone' | 'owned' | 'unknown'> => {
+      while (Date.now() < deadlineMs) {
+        const verdict = await check();
+        if (verdict === 'exited' || verdict === 'generation_changed') return 'gone';
+        await delay(50);
+      }
+      const finalVerdict = await check();
+      if (finalVerdict === 'exited' || finalVerdict === 'generation_changed') return 'gone';
+      return finalVerdict === 'owned' ? 'owned' : 'unknown';
+    };
+
+    const afterStop = await waitUntil(Date.now() + this.#shutdownGraceMs);
+    if (afterStop === 'gone') return;
+    if (afterStop === 'owned') {
+      try {
+        process.kill(tracked.pid, 'SIGTERM');
+      } catch {
+        // already gone or unkillable
+      }
+      const afterTerm = await waitUntil(
+        Date.now() + Math.max(200, this.#shutdownTimeoutMs - this.#shutdownGraceMs)
+      );
+      if (afterTerm === 'gone') return;
+      if (afterTerm === 'owned') {
+        try {
+          process.kill(tracked.pid, 'SIGKILL');
+        } catch {
+          // already gone
+        }
+        await waitUntil(Date.now() + 1_000);
+      }
+    }
+  }
+
+  stop(): Promise<void> {
+    this.#stopped = true;
+    this.#stopPromise ??= (async () => {
+      if (this.#startPromise !== undefined) {
+        await this.#startPromise.catch(() => undefined);
+      }
+      for (const ch of [...this.#sizeChannels.values()]) ch.close();
+      this.#sizeChannels.clear();
+      for (const socket of [...this.#activeSockets]) {
+        socket.destroy();
+      }
+      this.#activeSockets.clear();
+
+      if (this.#layout && existsSync(this.#layout.socketPath)) {
+        try {
+          await this.#rpc('server.stop', {}, 3_000);
+        } catch {
+          // Core may already be stopping or stopped.
+        }
+      }
+
+      for (const tracked of this.#trackedProcesses.values()) {
+        await this.#waitAndTerminateTracked(tracked);
+      }
+      this.#trackedProcesses.clear();
+
+      if (this.#layout) {
+        rmSync(this.#layout.socketDir, { recursive: true, force: true });
+      }
+      this.#coreInfo = undefined;
+    })();
+    return this.#stopPromise;
+  }
+}

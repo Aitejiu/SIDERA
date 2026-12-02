@@ -30,7 +30,9 @@ function databaseThrough(
 }
 
 function applyMoveAttribution(db: Database.Database): void {
-  for (const statement of runtimeMigrations.at(-1)!.statements) db.exec(statement);
+  const migration = runtimeMigrations.find((item) => item.id === '0011-runtime-move-attribution');
+  if (!migration) throw new Error('missing 0011-runtime-move-attribution migration');
+  for (const statement of migration.statements) db.exec(statement);
 }
 
 function insertSession(db: Database.Database, directory: string): void {
@@ -175,7 +177,7 @@ describe('runtime move reservation store transitions', () => {
   });
 
   it('backfills reservation identity for a pre-0003 pending move without losing it', () => {
-    expect(RUNTIME_SCHEMA_VERSION).toBe(11);
+    expect(RUNTIME_SCHEMA_VERSION).toBe(12);
     const db = databaseThrough(2);
     insertSession(db, '/d0');
     db.prepare(
@@ -524,7 +526,8 @@ describe('runtime session claims and terminal immutability', () => {
   });
 
   it('adds nullable move attribution without inferring old rows', () => {
-    const db = databaseThrough(runtimeMigrations.length - 1);
+    const moveIndex = runtimeMigrations.findIndex((item) => item.id === '0011-runtime-move-attribution');
+    const db = databaseThrough(moveIndex);
     insertSession(db, '/old');
     db.prepare(
       `INSERT INTO runtime_session_moves
@@ -538,7 +541,7 @@ describe('runtime session claims and terminal immutability', () => {
       '2026-11-12T00:00:00.000Z',
       '2026-11-12T00:00:00.000Z'
     );
-    for (const statement of runtimeMigrations.at(-1)!.statements) db.exec(statement);
+    applyMoveAttribution(db);
     const store = new RuntimeStore(db as unknown as RuntimeDatabase);
     expect(store.getPendingMove(SESSION_ID)?.attemptId).toBeUndefined();
     expect(store.getMoveReceipt(SESSION_ID)).toBeUndefined();

@@ -18,6 +18,7 @@ import {
   type RuntimeExecutionRequest,
   type RuntimeInstallation,
   type RuntimeInstallationRegistry,
+  type RuntimeInteractiveTerminalService,
   type RuntimeNativeSession,
   type RuntimeNativeStatusService,
   type RuntimeModelInspectionService,
@@ -42,8 +43,24 @@ import { CodexNativeStatusService } from './native-status-codex.js';
 import { ClaudeNativeStatusService } from './native-status-claude.js';
 import { PiNativeStatusService } from './native-status-pi.js';
 import { RuntimeNativeStatusRouter } from './native-status-router.js';
-import { OpenCodeInstallationRegistry } from './installations.js';
-import { runtimeMigrations, type ModuleMigration } from './migrations.js';
+import {
+  OpenCodeInstallationRegistry,
+  projectInteractiveTerminalCapability
+} from './installations.js';
+import { type ModuleMigration } from './migrations.js';
+import {
+  InteractiveTerminalStore,
+  runtimeMigrations
+} from './storage/interactive-terminal-store.js';
+import type { HerdrCoreTransport } from './interactive-terminal/herdr-protocol.js';
+import {
+  IsolatedHerdrCoreTransport,
+  resolveHerdrCoreExecutable
+} from './interactive-terminal/herdr-transport.js';
+import {
+  RuntimeInteractiveTerminalServiceImpl,
+  UnavailableInteractiveTerminalService
+} from './interactive-terminal/service.js';
 import { RuntimeNativeSessionDispatcher } from './native-service.js';
 import { RuntimeExecutionService } from './execution-service.js';
 import type { NativeExecutionPortProvider } from './execution-port.js';
@@ -116,6 +133,7 @@ export interface RuntimeModule {
   readonly nativeSessions: RuntimeNativeSessionService;
   readonly nativeStatus: RuntimeNativeStatusService;
   readonly models: RuntimeModelInspectionService;
+  readonly interactiveTerminals: RuntimeInteractiveTerminalService;
   readonly migrations: readonly ModuleMigration[];
   readonly availability: {
     readonly registry: 'available';
@@ -125,6 +143,7 @@ export interface RuntimeModule {
     readonly nativeSessions: 'available' | 'not_implemented';
     readonly nativeStatus: 'available' | 'not_implemented';
     readonly models: 'available' | 'not_implemented';
+    readonly interactiveTerminals: 'available' | 'not_implemented';
   };
   /**
    * Release this module's owned native resources. Concurrent and repeated calls
@@ -147,11 +166,14 @@ export interface RuntimeModuleOptions {
   readonly claudeEnvironment?: Readonly<Record<string, string>>;
   readonly piAgentDirectory?: string;
   readonly piEnvironment?: Readonly<Record<string, string>>;
+  readonly herdrCoreExecutablePath?: string | null;
+  readonly interactiveTerminalTransport?: HerdrCoreTransport;
+  readonly interactiveTerminalLeaseGraceMs?: number;
   readonly secretReader?: RuntimeSecretReader;
   readonly resourceReader?: RuntimeResourceReader;
   readonly authorizer?: RuntimeAuthorizer;
   readonly processSpawner?: RuntimeProcessSpawner;
-  readonly probeVersion?: (executablePath: string) => Promise<string>;
+  readonly probeVersion?: (executablePath: string, kind?: string) => Promise<string>;
   readonly clock?: () => string;
   readonly idFactory?: () => string;
   readonly findFreePort?: () => Promise<number>;
@@ -347,19 +369,37 @@ class UnavailableNativeSessionService implements RuntimeNativeSessionService {
 
 export function createRuntimeModule(options: RuntimeModuleOptions = {}): RuntimeModule {
   const store = options.database ? new RuntimeStore(options.database) : undefined;
+  const interactiveTerminalStore = options.database
+    ? new InteractiveTerminalStore(options.database)
+    : undefined;
+  const resolvedHerdrCorePath =
+    options.interactiveTerminalTransport !== undefined
+      ? null
+      : resolveHerdrCoreExecutable(options.herdrCoreExecutablePath);
+  const interactiveTerminalBackendAvailable =
+    Boolean(store && interactiveTerminalStore && options.dataRoot && options.authorizer) &&
+    (options.interactiveTerminalTransport !== undefined || resolvedHerdrCorePath !== null);
+
   const registry = new DescriptorRegistry(options.adapters ?? [], () =>
-    (store?.listInstallations() ?? []).map((installation) => ({
-      runtimeId: installation.runtimeId,
-      kind: installation.kind,
-      displayName: installation.kind,
-      executablePath: installation.executablePath,
-      version: installation.version,
-      capabilities: installation.capabilities
-    }))
+    (store?.listInstallations() ?? []).map((raw) => {
+      const installation = projectInteractiveTerminalCapability(
+        raw,
+        interactiveTerminalBackendAvailable
+      );
+      return {
+        runtimeId: installation.runtimeId,
+        kind: installation.kind,
+        displayName: installation.kind,
+        executablePath: installation.executablePath,
+        version: installation.version,
+        capabilities: installation.capabilities
+      };
+    })
   );
   const installations = store
     ? new OpenCodeInstallationRegistry({
         store,
+        interactiveTerminalAvailable: () => interactiveTerminalBackendAvailable,
         ...(options.probeVersion === undefined ? {} : { probeVersion: options.probeVersion }),
         ...(options.idFactory === undefined ? {} : { idFactory: options.idFactory }),
         ...(options.clock === undefined ? {} : { now: options.clock })
@@ -539,6 +579,43 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
   }
   if (options.executionGateway) executions = options.executionGateway;
 
+  let interactiveTerminals: RuntimeInteractiveTerminalService =
+    new UnavailableInteractiveTerminalService();
+  if (interactiveTerminalBackendAvailable && store && interactiveTerminalStore && options.dataRoot && options.authorizer) {
+    const transport =
+      options.interactiveTerminalTransport ??
+      new IsolatedHerdrCoreTransport({
+        executablePath: resolvedHerdrCorePath!,
+        dataRoot: options.dataRoot,
+        ...(options.startupTimeoutMs === undefined
+          ? {}
+          : { startupTimeoutMs: options.startupTimeoutMs }),
+        ...(options.terminationGraceMs === undefined
+          ? {}
+          : { shutdownGraceMs: options.terminationGraceMs }),
+        ...(options.terminationTimeoutMs === undefined
+          ? {}
+          : { shutdownTimeoutMs: options.terminationTimeoutMs })
+      });
+    interactiveTerminals = new RuntimeInteractiveTerminalServiceImpl({
+      runtimeStore: store,
+      store: interactiveTerminalStore,
+      transport,
+      authorizer: options.authorizer,
+      ...(options.codexHomeDirectory === undefined
+        ? {}
+        : { codexHomeDirectory: options.codexHomeDirectory }),
+      ...(options.codexEnvironment === undefined
+        ? {}
+        : { codexEnvironment: options.codexEnvironment }),
+      ...(options.interactiveTerminalLeaseGraceMs === undefined
+        ? {}
+        : { leaseDisconnectGraceMs: options.interactiveTerminalLeaseGraceMs }),
+      ...(options.clock === undefined ? {} : { now: options.clock }),
+      ...(options.idFactory === undefined ? {} : { idFactory: options.idFactory })
+    });
+  }
+
   let closePromise: Promise<void> | undefined;
   return Object.freeze({
     registry,
@@ -548,6 +625,7 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
     nativeSessions,
     nativeStatus,
     models,
+    interactiveTerminals,
     migrations: runtimeMigrations,
     availability: Object.freeze({
       registry: 'available' as const,
@@ -568,7 +646,11 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
       models:
         nativeSessions instanceof RuntimeNativeSessionDispatcher
           ? ('available' as const)
-          : ('not_implemented' as const)
+          : ('not_implemented' as const),
+      interactiveTerminals:
+        interactiveTerminals instanceof UnavailableInteractiveTerminalService
+          ? ('not_implemented' as const)
+          : ('available' as const)
     }),
     close(): Promise<void> {
       closePromise ??= (async () => {
@@ -577,6 +659,11 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
           await (executionService?.dispose() ?? Promise.resolve());
         } catch (error) {
           failure = error;
+        }
+        try {
+          await interactiveTerminals.dispose();
+        } catch (error) {
+          failure ??= error;
         }
         try {
           await nativeSessions.dispose();

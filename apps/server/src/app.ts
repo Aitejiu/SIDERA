@@ -20,6 +20,7 @@ import {
   runtimeMigrations,
   RuntimeModuleError,
   WORKBENCH_CONTRACT_VERSION,
+  type HerdrCoreTransport,
   type RuntimeAdapter,
   type RuntimeDatabase,
   type RuntimeExecutionGateway
@@ -31,6 +32,11 @@ import { catalogErrorStatus, registerCatalogRoutes, sendCatalogError } from './r
 import { registerRuntimeRoutes, runtimeErrorStatus } from './routes/runtimes.js';
 import { UnavailableLoginHost, type LoginHostLauncher } from './login-host.js';
 import { registerExecutionRoutes } from './routes/executions.js';
+import {
+  interactiveTerminalErrorStatus,
+  registerInteractiveTerminalRoutes,
+  type InteractiveTerminalStreamController
+} from './routes/interactive-terminals.js';
 import {
   registerChatAttachmentUploadParser,
   registerChatRoutes,
@@ -51,7 +57,7 @@ export interface CreateWorkbenchAppOptions {
   readonly modules?: WorkbenchModules;
   readonly runtimeAdapters?: readonly RuntimeAdapter[];
   readonly runtimeExecutionGateway?: RuntimeExecutionGateway;
-  readonly runtimeProbeVersion?: (executablePath: string) => Promise<string>;
+  readonly runtimeProbeVersion?: (executablePath: string, kind?: string) => Promise<string>;
   readonly runtimeNativeDataDirectory?: string;
   readonly runtimeNativeProviderDefinitions?: Readonly<Record<string, unknown>>;
   readonly runtimeCodexHomeDirectory?: string;
@@ -60,6 +66,9 @@ export interface CreateWorkbenchAppOptions {
   readonly runtimeClaudeEnvironment?: Readonly<Record<string, string>>;
   readonly runtimePiAgentDirectory?: string;
   readonly runtimePiEnvironment?: Readonly<Record<string, string>>;
+  readonly runtimeHerdrCoreExecutablePath?: string | null;
+  readonly runtimeInteractiveTerminalTransport?: HerdrCoreTransport;
+  readonly runtimeInteractiveTerminalLeaseGraceMs?: number;
   readonly runtimeLoginHost?: LoginHostLauncher;
   readonly catalogService?: CatalogService;
   readonly catalogSecretStore?: SecretStore;
@@ -153,7 +162,8 @@ async function closeResources(
   modules: WorkbenchModules | undefined,
   database: DatabaseHandle | undefined,
   lock: ServiceLock,
-  loginHost: LoginHostLauncher | undefined = undefined
+  loginHost: LoginHostLauncher | undefined = undefined,
+  interactiveTerminalStreams: InteractiveTerminalStreamController | undefined = undefined
 ): Promise<void> {
   let primaryError: unknown;
 
@@ -162,6 +172,15 @@ async function closeResources(
       await loginHost.close();
     } catch (error) {
       primaryError = error;
+    }
+  }
+
+  // Close open interactive-terminal SSE observers before draining Fastify ingress.
+  if (interactiveTerminalStreams) {
+    try {
+      interactiveTerminalStreams.closeStreams();
+    } catch (error) {
+      primaryError ??= error;
     }
   }
 
@@ -239,6 +258,7 @@ export async function createWorkbenchApp(
   // Once the lock is held, this app owns the injected or composed modules too.
   let modules: WorkbenchModules | undefined = options.modules;
   const loginHost = options.runtimeLoginHost ?? new UnavailableLoginHost();
+  let interactiveTerminalStreams: InteractiveTerminalStreamController | undefined;
 
   try {
     const migrations = options.modules
@@ -302,6 +322,18 @@ export async function createWorkbenchApp(
         ...(options.runtimePiEnvironment === undefined
           ? {}
           : { runtimePiEnvironment: options.runtimePiEnvironment }),
+        ...(options.runtimeHerdrCoreExecutablePath === undefined
+          ? {}
+          : { runtimeHerdrCoreExecutablePath: options.runtimeHerdrCoreExecutablePath }),
+        ...(options.runtimeInteractiveTerminalTransport === undefined
+          ? {}
+          : { runtimeInteractiveTerminalTransport: options.runtimeInteractiveTerminalTransport }),
+        ...(options.runtimeInteractiveTerminalLeaseGraceMs === undefined
+          ? {}
+          : {
+              runtimeInteractiveTerminalLeaseGraceMs:
+                options.runtimeInteractiveTerminalLeaseGraceMs
+            }),
         ...(options.catalogService === undefined
           ? { catalogDatabase: openedDatabase.db as unknown as CatalogDatabase }
           : { catalogService: options.catalogService }),
@@ -336,6 +368,7 @@ export async function createWorkbenchApp(
       loginHost
     );
     registerExecutionRoutes(app, openedModules.runtime);
+    interactiveTerminalStreams = registerInteractiveTerminalRoutes(app, openedModules.runtime);
     registerChatRoutes(app, openedModules.chat);
     registerMemoryConnectionRoutes(app, openedModules.memoryConnections);
     const startedAt = new Date().toISOString();
@@ -346,7 +379,7 @@ export async function createWorkbenchApp(
         return sendCatalogError(reply, error);
       }
       if (error instanceof RuntimeModuleError) {
-        reply.code(runtimeErrorStatus(error));
+        reply.code(interactiveTerminalErrorStatus(error) ?? runtimeErrorStatus(error));
         return {
           error: error.reasonCode ?? 'runtime_error',
           message: error.message
@@ -440,14 +473,21 @@ export async function createWorkbenchApp(
       database: openedDatabase,
       startedAt,
       close(): Promise<void> {
-        closePromise ??= closeResources(app, openedModules, openedDatabase, lock, loginHost);
+        closePromise ??= closeResources(
+          app,
+          openedModules,
+          openedDatabase,
+          lock,
+          loginHost,
+          interactiveTerminalStreams
+        );
         return closePromise;
       }
     };
     return handle;
   } catch (error) {
     try {
-      await closeResources(app, modules, database, lock, loginHost);
+      await closeResources(app, modules, database, lock, loginHost, interactiveTerminalStreams);
     } catch (cleanupError) {
       if (typeof error === 'object' && error !== null) {
         (error as { cleanupError?: unknown }).cleanupError = cleanupError;

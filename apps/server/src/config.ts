@@ -118,6 +118,8 @@ export interface ServerConfig {
   readonly projectRoots: readonly string[];
   /** Opt-in disclosure of configured roots in the composer; default off. */
   readonly showProjectRootsInComposer: boolean;
+  /** Optional explicit path to the isolated Herdr Core CLI (`hc`). */
+  readonly herdrCorePath?: string;
 }
 
 function projectRoot(value: string): string {
@@ -172,6 +174,12 @@ export function resolveServerConfig(
   const rawProjectRoot = env.WORKBENCH_PROJECT_ROOT?.trim();
   const showProjectRootsInComposer =
     env.WORKBENCH_SHOW_PROJECT_ROOTS_IN_COMPOSER === '1';
+  const rawHerdrCorePath = env.WORKBENCH_HERDR_CORE_PATH?.trim();
+  if (rawHerdrCorePath && !path.isAbsolute(rawHerdrCorePath)) {
+    throw new WorkbenchConfigError(
+      `WORKBENCH_HERDR_CORE_PATH must be an absolute path, received '${rawHerdrCorePath}'.`
+    );
+  }
 
   return {
     dataDir: resolveDataDir(env, options),
@@ -179,6 +187,7 @@ export function resolveServerConfig(
     port,
     webDistDir,
     projectRoots: rawProjectRoot ? [projectRoot(rawProjectRoot)] : [],
-    showProjectRootsInComposer
+    showProjectRootsInComposer,
+    ...(rawHerdrCorePath ? { herdrCorePath: path.resolve(rawHerdrCorePath) } : {})
   };
 }

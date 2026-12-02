@@ -15,8 +15,40 @@ import { trustedNodeProbeEnvironment } from './host-node-path.js';
 
 const execFileAsync = promisify(execFile);
 
-function capability(status: CapabilitySupport['status'], reasonCode: string): CapabilitySupport {
-  return { status, reasonCode, constraints: {} };
+function capability(
+  status: CapabilitySupport['status'],
+  reasonCode: string,
+  constraints: Readonly<Record<string, unknown>> = {}
+): CapabilitySupport {
+  return { status, reasonCode, constraints };
+}
+
+export function interactiveTerminalCapabilityFor(
+  kind: string,
+  backendAvailable: boolean
+): CapabilitySupport {
+  if (kind === 'codex') {
+    return backendAvailable
+      ? capability('supported', 'codex_interactive_herdr_core', {
+          backend: 'herdr-core',
+          requiresNoDaemon: true
+        })
+      : capability('unsupported', 'interactive_terminal_backend_unavailable');
+  }
+  return capability('unsupported', 'protocol_adapter_no_pty');
+}
+
+export function projectInteractiveTerminalCapability(
+  installation: RuntimeInstallation,
+  backendAvailable: boolean
+): RuntimeInstallation {
+  return {
+    ...installation,
+    capabilities: {
+      ...installation.capabilities,
+      interactiveTerminal: interactiveTerminalCapabilityFor(installation.kind, backendAvailable)
+    }
+  };
 }
 
 export interface InstallationRegistryOptions {
@@ -24,6 +56,7 @@ export interface InstallationRegistryOptions {
   readonly probeVersion?: (executablePath: string, kind?: string) => Promise<string>;
   readonly idFactory?: () => string;
   readonly now?: () => string;
+  readonly interactiveTerminalAvailable?: () => boolean;
 }
 
 async function runVersion(executablePath: string, kind?: string): Promise<string> {
@@ -114,16 +147,25 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
   readonly #probeVersion: (executablePath: string, kind?: string) => Promise<string>;
   readonly #idFactory: () => string;
   readonly #now: () => string;
+  readonly #interactiveTerminalAvailable: () => boolean;
 
   constructor(options: InstallationRegistryOptions) {
     this.#store = options.store;
     this.#probeVersion = options.probeVersion ?? runVersion;
     this.#idFactory = options.idFactory ?? randomUUID;
     this.#now = options.now ?? (() => new Date().toISOString());
+    this.#interactiveTerminalAvailable = options.interactiveTerminalAvailable ?? (() => false);
+  }
+
+  #project(installation: RuntimeInstallation): RuntimeInstallation {
+    return projectInteractiveTerminalCapability(
+      installation,
+      this.#interactiveTerminalAvailable()
+    );
   }
 
   async list(): Promise<readonly RuntimeInstallation[]> {
-    return this.#store.listInstallations();
+    return this.#store.listInstallations().map((item) => this.#project(item));
   }
 
   async register(request: RegisterInstallationRequest): Promise<RuntimeInstallation> {
@@ -172,29 +214,41 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
           'runtime_kind_conflict'
         );
       }
-      const capabilities = capabilitiesFor(kind, version);
+      const capabilities = {
+        ...capabilitiesFor(kind, version),
+        interactiveTerminal: interactiveTerminalCapabilityFor(
+          kind,
+          this.#interactiveTerminalAvailable()
+        )
+      };
       if (
         existing.version === version &&
         JSON.stringify(existing.capabilities) === JSON.stringify(capabilities)
       ) {
-        return existing;
+        return this.#project(existing);
       }
       const updated = this.#store.updateInstallationVersion(
         existing.runtimeId,
         version,
         capabilities
       );
-      return updated ?? existing;
+      return this.#project(updated ?? existing);
     }
     const installation: RuntimeInstallation = {
       runtimeId: this.#idFactory(),
       kind,
       executablePath,
       version,
-      capabilities: capabilitiesFor(kind, version),
+      capabilities: {
+        ...capabilitiesFor(kind, version),
+        interactiveTerminal: interactiveTerminalCapabilityFor(
+          kind,
+          this.#interactiveTerminalAvailable()
+        )
+      },
       registeredAt: this.#now()
     };
-    return this.#store.createInstallation(installation);
+    return this.#project(this.#store.createInstallation(installation));
   }
 
   async describe(runtimeId: string): Promise<RuntimeInstallation> {
@@ -206,7 +260,7 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
         'runtime_not_registered'
       );
     }
-    return installation;
+    return this.#project(installation);
   }
 }
 

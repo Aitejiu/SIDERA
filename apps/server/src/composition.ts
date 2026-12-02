@@ -22,6 +22,7 @@ import {
 import {
   createRuntimeModule,
   LocalOwnerRuntimeAuthorizer,
+  type HerdrCoreTransport,
   type RuntimeAdapter,
   type RuntimeAuthorizer,
   type RuntimeDatabase,
@@ -50,7 +51,7 @@ export interface CreateWorkbenchModulesOptions {
   readonly runtimeSecretReader?: RuntimeSecretReader;
   readonly runtimeResourceReader?: RuntimeResourceReader;
   readonly runtimeAuthorizer?: RuntimeAuthorizer;
-  readonly runtimeProbeVersion?: (executablePath: string) => Promise<string>;
+  readonly runtimeProbeVersion?: (executablePath: string, kind?: string) => Promise<string>;
   readonly runtimeNativeDataDirectory?: string;
   readonly runtimeNativeProviderDefinitions?: Readonly<Record<string, unknown>>;
   readonly runtimeCodexHomeDirectory?: string;
@@ -59,6 +60,9 @@ export interface CreateWorkbenchModulesOptions {
   readonly runtimeClaudeEnvironment?: Readonly<Record<string, string>>;
   readonly runtimePiAgentDirectory?: string;
   readonly runtimePiEnvironment?: Readonly<Record<string, string>>;
+  readonly runtimeHerdrCoreExecutablePath?: string | null;
+  readonly runtimeInteractiveTerminalTransport?: HerdrCoreTransport;
+  readonly runtimeInteractiveTerminalLeaseGraceMs?: number;
   readonly catalogService?: CatalogService;
   readonly catalogDatabase?: CatalogDatabase;
   readonly catalogSecretStore?: SecretStore;
@@ -213,6 +217,15 @@ export function createWorkbenchModules(
     ...(options.runtimePiEnvironment === undefined
       ? {}
       : { piEnvironment: options.runtimePiEnvironment }),
+    ...(options.runtimeHerdrCoreExecutablePath === undefined
+      ? {}
+      : { herdrCoreExecutablePath: options.runtimeHerdrCoreExecutablePath }),
+    ...(options.runtimeInteractiveTerminalTransport === undefined
+      ? {}
+      : { interactiveTerminalTransport: options.runtimeInteractiveTerminalTransport }),
+    ...(options.runtimeInteractiveTerminalLeaseGraceMs === undefined
+      ? {}
+      : { interactiveTerminalLeaseGraceMs: options.runtimeInteractiveTerminalLeaseGraceMs }),
     secretReader,
     resourceReader,
     authorizer: options.runtimeAuthorizer ?? new LocalOwnerRuntimeAuthorizer()

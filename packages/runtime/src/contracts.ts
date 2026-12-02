@@ -575,12 +575,18 @@ export type RuntimeAuthorizedAction =
   | 'model.inspect'
   | 'native.status'
   | 'native.login'
-  | 'preparation.resources.get';
+  | 'preparation.resources.get'
+  | 'interactive_terminal.create'
+  | 'interactive_terminal.observe'
+  | 'interactive_terminal.control'
+  | 'interactive_terminal.write'
+  | 'interactive_terminal.close';
 
 export interface RuntimeAuthorizeContext {
   readonly actor: 'local-owner';
   readonly scopeId: Uuid;
   readonly runtimeId?: Uuid;
+  readonly terminalId?: Uuid;
   readonly workspaceDirectory?: string;
   /** Present when reconciling an incomplete move: the recorded source and target. */
   readonly targetDirectory?: string;
@@ -784,5 +790,210 @@ export interface RuntimeNativeSessionService {
     request: RuntimeSessionPermissionUpdate
   ): Promise<RuntimeSessionPermissionReceipt>;
   getPreparationResources(preparationId: Uuid): Promise<RuntimePreparationResources>;
+  dispose(): Promise<void>;
+}
+
+export type InteractiveTerminalState = 'live' | 'finished' | 'closed';
+
+export type InteractiveTerminalNativeStatus =
+  | 'idle'
+  | 'working'
+  | 'done'
+  | 'blocked'
+  | 'error';
+
+export interface InteractiveTerminalIdentity {
+  readonly coreId: string;
+  readonly address: string;
+  readonly pid: number;
+  readonly createdMs: number;
+}
+
+export interface InteractiveTerminalControlLease {
+  readonly leaseId: Uuid;
+  readonly viewerId: string;
+  readonly leaseVersion: number;
+  readonly acquiredAt: IsoDateTime;
+}
+
+export interface InteractiveTerminalSnapshot {
+  readonly terminalId: Uuid;
+  readonly runtimeId: Uuid;
+  readonly runtimeKind: 'codex';
+  readonly workspaceDirectory: string;
+  readonly generation: number;
+  readonly identity: InteractiveTerminalIdentity;
+  readonly state: InteractiveTerminalState;
+  readonly cols: number;
+  readonly rows: number;
+  readonly nativeStatus?: InteractiveTerminalNativeStatus | null;
+  readonly turn: number;
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  readonly exitReason: string | null;
+  readonly control: InteractiveTerminalControlLease | null;
+  readonly createdAt: IsoDateTime;
+  readonly closedAt: IsoDateTime | null;
+}
+
+export interface InteractiveTerminalScreenSnapshot {
+  readonly terminalId: Uuid;
+  readonly generation: number;
+  readonly cols: number;
+  readonly rows: number;
+  readonly text: string;
+  readonly complete: boolean;
+  readonly how: string;
+  readonly why?: string | null;
+  readonly capturedAt: IsoDateTime;
+}
+
+export type InteractiveTerminalEvent =
+  | {
+      readonly type: 'snapshot';
+      readonly sequence: number;
+      readonly terminalId: Uuid;
+      readonly generation: number;
+      readonly occurredAt: IsoDateTime;
+      readonly snapshot: InteractiveTerminalSnapshot;
+      readonly screen: InteractiveTerminalScreenSnapshot;
+    }
+  | {
+      readonly type: 'output';
+      readonly sequence: number;
+      readonly terminalId: Uuid;
+      readonly generation: number;
+      readonly occurredAt: IsoDateTime;
+      readonly data: string;
+      readonly encoding: 'utf8';
+    }
+  | {
+      readonly type: 'state';
+      readonly sequence: number;
+      readonly terminalId: Uuid;
+      readonly generation: number;
+      readonly occurredAt: IsoDateTime;
+      readonly snapshot: InteractiveTerminalSnapshot;
+    }
+  | {
+      readonly type: 'lease';
+      readonly sequence: number;
+      readonly terminalId: Uuid;
+      readonly generation: number;
+      readonly occurredAt: IsoDateTime;
+      readonly control: InteractiveTerminalControlLease | null;
+      readonly leaseVersion: number;
+    };
+
+export interface InteractiveTerminalCreateRequest {
+  readonly runtimeId: Uuid;
+  readonly directory: string;
+  readonly cols?: number;
+  readonly rows?: number;
+  readonly operationId?: Uuid;
+}
+
+export interface InteractiveTerminalAcquireControlRequest {
+  readonly viewerId: string;
+  readonly generation: number;
+  readonly expectedLeaseVersion?: number;
+}
+
+export interface InteractiveTerminalReleaseControlRequest {
+  readonly viewerId: string;
+  readonly leaseId: Uuid;
+  readonly generation: number;
+}
+
+export interface InteractiveTerminalWriteFence {
+  readonly generation: number;
+  readonly leaseId: Uuid;
+  readonly viewerId: string;
+  readonly operationId: Uuid;
+}
+
+export interface InteractiveTerminalInputRequest extends InteractiveTerminalWriteFence {
+  readonly text: string;
+}
+
+export interface InteractiveTerminalKeysRequest extends InteractiveTerminalWriteFence {
+  readonly keys: readonly string[];
+}
+
+export interface InteractiveTerminalInterruptRequest extends InteractiveTerminalWriteFence {
+  readonly timeoutSeconds?: number;
+}
+
+export interface InteractiveTerminalResizeRequest extends InteractiveTerminalWriteFence {
+  readonly cols: number;
+  readonly rows: number;
+}
+
+export interface InteractiveTerminalRecreateRequest {
+  readonly expectedGeneration: number;
+  readonly operationId: Uuid;
+  readonly cols?: number;
+  readonly rows?: number;
+}
+
+export interface InteractiveTerminalWriteReceipt {
+  readonly operationId: Uuid;
+  readonly terminalId: Uuid;
+  readonly generation: number;
+  readonly kind: 'input' | 'keys' | 'interrupt' | 'resize';
+  readonly accepted: true;
+  readonly status?: string | null;
+  readonly turn?: number;
+  readonly outcome?: string;
+  readonly key?: string;
+  readonly cols?: number;
+  readonly rows?: number;
+  readonly recordedAt: IsoDateTime;
+}
+
+export interface InteractiveTerminalSubscriptionOptions {
+  readonly viewerId?: string;
+  readonly onEvent: (event: InteractiveTerminalEvent) => void;
+  readonly onClose?: () => void;
+}
+
+export interface RuntimeInteractiveTerminalService {
+  list(): Promise<readonly InteractiveTerminalSnapshot[]>;
+  get(terminalId: Uuid): Promise<InteractiveTerminalSnapshot>;
+  create(request: InteractiveTerminalCreateRequest): Promise<InteractiveTerminalSnapshot>;
+  readScreen(terminalId: Uuid): Promise<InteractiveTerminalScreenSnapshot>;
+  subscribe(
+    terminalId: Uuid,
+    options: InteractiveTerminalSubscriptionOptions
+  ): Promise<() => void>;
+  acquireControl(
+    terminalId: Uuid,
+    request: InteractiveTerminalAcquireControlRequest
+  ): Promise<InteractiveTerminalSnapshot>;
+  releaseControl(
+    terminalId: Uuid,
+    request: InteractiveTerminalReleaseControlRequest
+  ): Promise<InteractiveTerminalSnapshot>;
+  sendInput(
+    terminalId: Uuid,
+    request: InteractiveTerminalInputRequest
+  ): Promise<InteractiveTerminalWriteReceipt>;
+  sendKeys(
+    terminalId: Uuid,
+    request: InteractiveTerminalKeysRequest
+  ): Promise<InteractiveTerminalWriteReceipt>;
+  interrupt(
+    terminalId: Uuid,
+    request: InteractiveTerminalInterruptRequest
+  ): Promise<InteractiveTerminalWriteReceipt>;
+  resize(
+    terminalId: Uuid,
+    request: InteractiveTerminalResizeRequest
+  ): Promise<InteractiveTerminalWriteReceipt>;
+  recreate(
+    terminalId: Uuid,
+    request: InteractiveTerminalRecreateRequest
+  ): Promise<InteractiveTerminalSnapshot>;
+  closeTerminal(terminalId: Uuid): Promise<InteractiveTerminalSnapshot>;
   dispose(): Promise<void>;
 }
