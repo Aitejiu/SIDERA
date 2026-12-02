@@ -1,0 +1,550 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Plus, RefreshCw, TerminalSquare } from 'lucide-react';
+
+import type { RuntimeInstallation } from '../chat/types.js';
+import { ApiError, chatApi } from '../../shared/api/client.js';
+import { Dialog } from '../../shared/ui/Dialog.js';
+import {
+  EmptyState,
+  ErrorNotice,
+  LoadingState,
+  PageHeader,
+  StatusBadge,
+  type StatusTone
+} from '../config/layout.js';
+import type { InteractiveTerminalSnapshot } from './types.js';
+import { createOperationId } from './viewerId.js';
+
+const DEFAULT_COLS = 100;
+const DEFAULT_ROWS = 30;
+const MIN_COLS = 20;
+const MAX_COLS = 500;
+const MIN_ROWS = 5;
+const MAX_ROWS = 200;
+
+const RUNTIME_KIND_LABELS: Readonly<Record<string, string>> = {
+  opencode: 'OpenCode',
+  codex: 'Codex CLI',
+  claude: 'Claude Code',
+  pi: 'Pi'
+};
+
+export function formatTerminalTitle(terminal: InteractiveTerminalSnapshot): string {
+  const dirName =
+    terminal.workspaceDirectory.split('/').filter(Boolean).at(-1) ?? terminal.workspaceDirectory;
+  return `${dirName} · ${terminal.identity.address}`;
+}
+
+function isInteractiveSupported(runtime: RuntimeInstallation): boolean {
+  return runtime.capabilities.interactiveTerminal?.status === 'supported';
+}
+
+function unsupportedReasonText(runtime: RuntimeInstallation): string {
+  const cap = runtime.capabilities.interactiveTerminal;
+  if (cap?.reasonCode === 'interactive_terminal_backend_unavailable') {
+    return '本机缺少可用隔离终端核心（herdr-core），暂不可创建交互终端';
+  }
+  if (cap?.reasonCode === 'protocol_adapter_no_pty' || runtime.kind !== 'codex') {
+    return '协议型后端不支持交互终端，请在聊天工作区使用';
+  }
+  return '当前安装不支持交互终端';
+}
+
+function stateBadge(state: InteractiveTerminalSnapshot['state']): {
+  readonly label: string;
+  readonly tone: StatusTone;
+} {
+  if (state === 'live') return { label: '运行中', tone: 'complete' };
+  if (state === 'finished') return { label: '已结束', tone: 'attention' };
+  return { label: '已关闭', tone: 'neutral' };
+}
+
+function controlSummary(terminal: InteractiveTerminalSnapshot): {
+  readonly label: string;
+  readonly tone: StatusTone;
+} {
+  if (terminal.state !== 'live') return { label: '只读留存', tone: 'neutral' };
+  if (terminal.control === null) return { label: '只读观察（可接管）', tone: 'neutral' };
+  return { label: '已有视图控制中', tone: 'attention' };
+}
+
+function runtimeDisplayLabel(runtime: RuntimeInstallation): string {
+  const kindLabel = RUNTIME_KIND_LABELS[runtime.kind] ?? runtime.kind;
+  return `${kindLabel} · ${runtime.version || '版本未确认'}`;
+}
+
+function isAmbiguousCreateError(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return true;
+  return (
+    error.status === 503 ||
+    error.reasonCode === 'terminal_operation_ambiguous' ||
+    error.reasonCode === 'operation_in_progress' ||
+    error.reasonCode === 'herdr_core_unavailable' ||
+    error.reasonCode === 'interactive_terminal_unavailable'
+  );
+}
+
+interface TerminalsListPageProps {
+  readonly runtimes: readonly RuntimeInstallation[];
+  readonly onOpenTerminal: (terminal: InteractiveTerminalSnapshot) => void;
+  readonly onOpenRuntimes: () => void;
+}
+
+export function TerminalsListPage({
+  runtimes,
+  onOpenTerminal,
+  onOpenRuntimes
+}: TerminalsListPageProps) {
+  const [terminals, setTerminals] = useState<readonly InteractiveTerminalSnapshot[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+
+  const requestSeq = useRef(0);
+
+  const refreshTerminals = useCallback(async () => {
+    const seq = ++requestSeq.current;
+    setLoading(true);
+    try {
+      const next = await chatApi.listInteractiveTerminals();
+      if (seq !== requestSeq.current) return;
+      setTerminals(next);
+      setError(null);
+    } catch (err) {
+      if (seq !== requestSeq.current) return;
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (seq === requestSeq.current) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshTerminals();
+  }, [refreshTerminals]);
+
+  return (
+    <section className="config-page" aria-label="交互终端目录">
+      <PageHeader
+        title="交互终端"
+        count={terminals.length}
+        description="独立管理本机隔离运行的交互式 Codex 终端。默认以只读观察打开，显式接管后单写者输入；关闭页面不会终止后台进程。"
+        actions={
+          <>
+            <button
+              type="button"
+              className="quiet-button"
+              onClick={() => void refreshTerminals()}
+              disabled={loading}
+            >
+              <RefreshCw size={14} aria-hidden="true" />
+              刷新
+            </button>
+            <button
+              type="button"
+              className="primary-button"
+              onClick={() => setCreateOpen(true)}
+            >
+              <Plus size={14} aria-hidden="true" />
+              新建交互终端
+            </button>
+          </>
+        }
+      />
+
+      {error ? (
+        <ErrorNotice message={error} onRetry={() => void refreshTerminals()} />
+      ) : null}
+
+      {loading && terminals.length === 0 ? (
+        <LoadingState label="正在读取交互终端列表…" />
+      ) : terminals.length === 0 ? (
+        <EmptyState
+          title="尚未创建交互终端"
+          description="仅已注册且支持交互终端能力的 Codex CLI 安装可在此创建；OpenCode、Claude Code 与 Pi 属于协议型后端，请在聊天工作区使用。"
+          action={
+            <button
+              type="button"
+              className="primary-button"
+              onClick={() => setCreateOpen(true)}
+            >
+              <Plus size={14} aria-hidden="true" />
+              新建交互终端
+            </button>
+          }
+        />
+      ) : (
+        <div className="config-table-wrap">
+          <table className="config-table">
+            <thead>
+              <tr>
+                <th scope="col">工作目录</th>
+                <th scope="col">运行时</th>
+                <th scope="col">进程身份</th>
+                <th scope="col">世代</th>
+                <th scope="col">尺寸</th>
+                <th scope="col">状态</th>
+                <th scope="col">控制状态</th>
+                <th scope="col">
+                  <span className="sr-only">操作</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {terminals.map((terminal) => {
+                const lifecycle = stateBadge(terminal.state);
+                const control = controlSummary(terminal);
+                return (
+                  <tr key={terminal.terminalId}>
+                    <td>
+                      <div className="config-identity">
+                        <span
+                          className="config-avatar config-avatar--square"
+                          aria-hidden="true"
+                        >
+                          <TerminalSquare size={15} />
+                        </span>
+                        <div>
+                          <button
+                            type="button"
+                            className="config-link"
+                            onClick={() => onOpenTerminal(terminal)}
+                          >
+                            {formatTerminalTitle(terminal)}
+                          </button>
+                          <span
+                            className="config-subline config-mono"
+                            title={terminal.workspaceDirectory}
+                          >
+                            {terminal.workspaceDirectory}
+                          </span>
+                        </div>
+                      </div>
+                    </td>
+                    <td className="config-nowrap">
+                      <span className="config-mono">{terminal.runtimeKind}</span>
+                    </td>
+                    <td className="config-nowrap">
+                      <span className="config-mono">
+                        {terminal.identity.address} · PID {terminal.identity.pid}
+                      </span>
+                    </td>
+                    <td className="config-nowrap">第 {terminal.generation} 代</td>
+                    <td className="config-nowrap">
+                      <span className="config-mono">
+                        {terminal.cols}×{terminal.rows}
+                      </span>
+                    </td>
+                    <td className="config-nowrap">
+                      <StatusBadge tone={lifecycle.tone}>{lifecycle.label}</StatusBadge>
+                    </td>
+                    <td className="config-nowrap">
+                      <StatusBadge tone={control.tone}>{control.label}</StatusBadge>
+                    </td>
+                    <td className="config-nowrap">
+                      <div className="config-row-actions">
+                        <button
+                          type="button"
+                          className="quiet-button"
+                          onClick={() => onOpenTerminal(terminal)}
+                        >
+                          打开
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {createOpen ? (
+        <CreateTerminalDialog
+          runtimes={runtimes}
+          onClose={() => setCreateOpen(false)}
+          onOpenRuntimes={() => {
+            setCreateOpen(false);
+            onOpenRuntimes();
+          }}
+          onCreated={(created) => {
+            setCreateOpen(false);
+            setTerminals((current) => [
+              created,
+              ...current.filter((item) => item.terminalId !== created.terminalId)
+            ]);
+            onOpenTerminal(created);
+          }}
+        />
+      ) : null}
+    </section>
+  );
+}
+
+interface CreateTerminalDialogProps {
+  readonly runtimes: readonly RuntimeInstallation[];
+  readonly onClose: () => void;
+  readonly onOpenRuntimes: () => void;
+  readonly onCreated: (terminal: InteractiveTerminalSnapshot) => void;
+}
+
+function CreateTerminalDialog({
+  runtimes,
+  onClose,
+  onOpenRuntimes,
+  onCreated
+}: CreateTerminalDialogProps) {
+  const supportedRuntimes = useMemo(
+    () => runtimes.filter(isInteractiveSupported),
+    [runtimes]
+  );
+  const [selectedRuntimeId, setSelectedRuntimeId] = useState<string>(
+    () => supportedRuntimes[0]?.runtimeId ?? ''
+  );
+  const [directory, setDirectory] = useState('');
+  const [colsInput, setColsInput] = useState(String(DEFAULT_COLS));
+  const [rowsInput, setRowsInput] = useState(String(DEFAULT_ROWS));
+  const [busy, setBusy] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [pendingRetry, setPendingRetry] = useState<{
+    readonly operationId: string;
+    readonly runtimeId: string;
+    readonly directory: string;
+    readonly cols: number;
+    readonly rows: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (
+      selectedRuntimeId === '' ||
+      !supportedRuntimes.some((item) => item.runtimeId === selectedRuntimeId)
+    ) {
+      setSelectedRuntimeId(supportedRuntimes[0]?.runtimeId ?? '');
+    }
+  }, [selectedRuntimeId, supportedRuntimes]);
+
+  const clearPendingOnEdit = () => {
+    if (pendingRetry !== null) setPendingRetry(null);
+    if (submitError !== null) setSubmitError(null);
+  };
+
+  const executeCreate = async (payload: {
+    readonly operationId: string;
+    readonly runtimeId: string;
+    readonly directory: string;
+    readonly cols: number;
+    readonly rows: number;
+  }) => {
+    setBusy(true);
+    setSubmitError(null);
+    try {
+      const created = await chatApi.createInteractiveTerminal(payload);
+      setPendingRetry(null);
+      onCreated(created);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setSubmitError(message);
+      if (isAmbiguousCreateError(err)) {
+        setPendingRetry(payload);
+      } else {
+        setPendingRetry(null);
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (busy) return;
+    if (selectedRuntimeId === '') {
+      setSubmitError('请先在运行时页面登记支持交互终端的 Codex CLI 安装。');
+      return;
+    }
+    const trimmedDir = directory.trim();
+    if (trimmedDir === '') {
+      setSubmitError('请明确填写绝对工作目录路径，系统不会自动猜测路径。');
+      return;
+    }
+    const cols = Number.parseInt(colsInput, 10);
+    const rows = Number.parseInt(rowsInput, 10);
+    if (!Number.isInteger(cols) || cols < MIN_COLS || cols > MAX_COLS) {
+      setSubmitError(`终端列数必须为 ${MIN_COLS}–${MAX_COLS} 之间的整数。`);
+      return;
+    }
+    if (!Number.isInteger(rows) || rows < MIN_ROWS || rows > MAX_ROWS) {
+      setSubmitError(`终端行数必须为 ${MIN_ROWS}–${MAX_ROWS} 之间的整数。`);
+      return;
+    }
+    const operationId =
+      pendingRetry !== null &&
+      pendingRetry.runtimeId === selectedRuntimeId &&
+      pendingRetry.directory === trimmedDir &&
+      pendingRetry.cols === cols &&
+      pendingRetry.rows === rows
+        ? pendingRetry.operationId
+        : createOperationId();
+
+    await executeCreate({
+      operationId,
+      runtimeId: selectedRuntimeId,
+      directory: trimmedDir,
+      cols,
+      rows
+    });
+  };
+
+  return (
+    <Dialog
+      title="新建交互终端"
+      description="仅支持具备交互终端能力的已注册 Codex 安装；创建后默认以只读观察态打开。"
+      onClose={onClose}
+      busy={busy}
+      footer={
+        <>
+          <button
+            type="button"
+            className="quiet-button"
+            onClick={onClose}
+            disabled={busy}
+          >
+            取消
+          </button>
+          {pendingRetry ? (
+            <button
+              type="button"
+              className="primary-button"
+              onClick={() => void executeCreate(pendingRetry)}
+              disabled={busy}
+            >
+              按原操作重试
+            </button>
+          ) : (
+            <button
+              type="submit"
+              form="create-interactive-terminal-form"
+              className="primary-button"
+              disabled={busy || supportedRuntimes.length === 0}
+            >
+              {busy ? '正在创建…' : '创建交互终端'}
+            </button>
+          )}
+        </>
+      }
+    >
+      <form
+        id="create-interactive-terminal-form"
+        className="terminal-create-form"
+        onSubmit={(event) => void handleSubmit(event)}
+      >
+        <fieldset className="terminal-runtime-picker">
+          <legend>选择已注册运行时</legend>
+          {runtimes.length === 0 ? (
+            <div className="config-notice" role="status">
+              <span>当前尚未登记任何本机运行时。</span>
+              <button type="button" className="quiet-button" onClick={onOpenRuntimes}>
+                前往运行时页面登记
+              </button>
+            </div>
+          ) : (
+            <div className="terminal-runtime-options">
+              {runtimes.map((runtime) => {
+                const supported = isInteractiveSupported(runtime);
+                const label = runtimeDisplayLabel(runtime);
+                return (
+                  <label
+                    key={runtime.runtimeId}
+                    className={`terminal-runtime-option${supported ? '' : ' is-disabled'}`}
+                  >
+                    <input
+                      type="radio"
+                      name="interactive-terminal-runtime"
+                      value={runtime.runtimeId}
+                      checked={supported && selectedRuntimeId === runtime.runtimeId}
+                      disabled={!supported || busy}
+                      onChange={() => {
+                        setSelectedRuntimeId(runtime.runtimeId);
+                        clearPendingOnEdit();
+                      }}
+                    />
+                    <div className="terminal-runtime-option__body">
+                      <div className="terminal-runtime-option__head">
+                        <strong>{label}</strong>
+                        <StatusBadge tone={supported ? 'complete' : 'neutral'}>
+                          {supported ? '支持交互终端' : '不支持交互终端'}
+                        </StatusBadge>
+                      </div>
+                      <span className="config-subline config-mono">
+                        {runtime.executablePath}
+                      </span>
+                      {!supported ? (
+                        <span className="terminal-runtime-option__reason">
+                          {unsupportedReasonText(runtime)}
+                        </span>
+                      ) : null}
+                    </div>
+                  </label>
+                );
+              })}
+            </div>
+          )}
+        </fieldset>
+
+        <label className="terminal-field" htmlFor="terminal-create-directory">
+          <span>工作目录（必填绝对路径）</span>
+          <input
+            id="terminal-create-directory"
+            type="text"
+            required
+            placeholder="例如 /Users/yourname/project"
+            value={directory}
+            disabled={busy}
+            onChange={(event) => {
+              setDirectory(event.target.value);
+              clearPendingOnEdit();
+            }}
+          />
+        </label>
+
+        <div className="terminal-size-grid">
+          <label className="terminal-field" htmlFor="terminal-create-cols">
+            <span>初始列数（cols）</span>
+            <input
+              id="terminal-create-cols"
+              type="number"
+              min={MIN_COLS}
+              max={MAX_COLS}
+              value={colsInput}
+              disabled={busy}
+              onChange={(event) => {
+                setColsInput(event.target.value);
+                clearPendingOnEdit();
+              }}
+            />
+          </label>
+          <label className="terminal-field" htmlFor="terminal-create-rows">
+            <span>初始行数（rows）</span>
+            <input
+              id="terminal-create-rows"
+              type="number"
+              min={MIN_ROWS}
+              max={MAX_ROWS}
+              value={rowsInput}
+              disabled={busy}
+              onChange={(event) => {
+                setRowsInput(event.target.value);
+                clearPendingOnEdit();
+              }}
+            />
+          </label>
+        </div>
+
+        {submitError ? (
+          <div className="config-notice config-notice--error" role="alert">
+            <span>{submitError}</span>
+          </div>
+        ) : null}
+      </form>
+    </Dialog>
+  );
+}

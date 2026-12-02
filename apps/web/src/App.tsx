@@ -41,6 +41,8 @@ import { RuntimeConfigDetailPage } from './features/runtimes/RuntimeConfigDetail
 import { ConnectionsPage } from './features/connections/ConnectionsPage.js';
 import { SkillsPage } from './features/skills/SkillsPage.js';
 import { SkillDetailPage } from './features/skills/SkillDetailPage.js';
+import { TerminalsListPage, formatTerminalTitle } from './features/terminals/TerminalsListPage.js';
+import { TerminalDetailPage } from './features/terminals/TerminalDetailPage.js';
 import { Dialog } from './shared/ui/Dialog.js';
 import { ErrorNotice } from './features/config/layout.js';
 
@@ -58,6 +60,8 @@ type Route =
   | { readonly kind: 'runtime-config'; readonly id: string }
   | { readonly kind: 'skills' }
   | { readonly kind: 'skill'; readonly id: string }
+  | { readonly kind: 'terminals' }
+  | { readonly kind: 'terminal'; readonly id: string }
   | { readonly kind: 'connections' }
   | { readonly kind: 'unknown'; readonly path: string };
 
@@ -106,6 +110,12 @@ function readRoute(): Route {
     const id = decodeId(skill[1]);
     return id === null ? { kind: 'unknown', path: pathname } : { kind: 'skill', id };
   }
+  if (pathname === '/terminals' || pathname === '/terminals/') return { kind: 'terminals' };
+  const terminal = pathname.match(/^\/terminals\/([^/]+)\/?$/);
+  if (terminal) {
+    const id = decodeId(terminal[1]);
+    return id === null ? { kind: 'unknown', path: pathname } : { kind: 'terminal', id };
+  }
   if (pathname === '/connections' || pathname === '/connections/') return { kind: 'connections' };
   return { kind: 'unknown', path: pathname };
 }
@@ -116,6 +126,7 @@ function routeObject(route: Route): { readonly kind: ObjectKind; readonly id: st
   if (route.kind === 'runtime') return { kind: 'runtime', id: route.id };
   if (route.kind === 'runtime-config') return { kind: 'runtime-config', id: route.id };
   if (route.kind === 'skill') return { kind: 'skill', id: route.id };
+  if (route.kind === 'terminal') return { kind: 'terminal', id: route.id };
   return null;
 }
 
@@ -124,6 +135,7 @@ function routeForObject(kind: ObjectKind, id: string): Route {
   if (kind === 'role') return { kind: 'role', id };
   if (kind === 'runtime') return { kind: 'runtime', id };
   if (kind === 'skill') return { kind: 'skill', id };
+  if (kind === 'terminal') return { kind: 'terminal', id };
   return { kind: 'runtime-config', id };
 }
 
@@ -132,6 +144,7 @@ function routeForNeutral(kind: ObjectKind): Route {
   if (kind === 'role') return { kind: 'roles' };
   if (kind === 'runtime') return { kind: 'runtimes' };
   if (kind === 'skill') return { kind: 'skills' };
+  if (kind === 'terminal') return { kind: 'terminals' };
   return { kind: 'runtime-configs' };
 }
 
@@ -140,7 +153,8 @@ const PLACEHOLDER_TITLES: Readonly<Record<ObjectKind, string>> = {
   role: '角色',
   runtime: '运行时',
   'runtime-config': '运行配置',
-  skill: 'Skill'
+  skill: 'Skill',
+  terminal: '交互终端'
 };
 
 function navigate(path: string): void {
@@ -411,6 +425,7 @@ export function App() {
     [go]
   );
   const handleOpenSkills = useCallback(() => go('/skills', { kind: 'skills' }), [go]);
+  const handleOpenTerminals = useCallback(() => go('/terminals', { kind: 'terminals' }), [go]);
   const handleOpenConnections = useCallback(() => go('/connections', { kind: 'connections' }), [go]);
   const handleOpenMemoryConnections = useCallback(
     () => go('/connections?view=memory', { kind: 'connections' }),
@@ -502,6 +517,13 @@ export function App() {
       if (skillRouteId !== null) renameObject('skill', skillRouteId, title);
     },
     [renameObject, skillRouteId]
+  );
+  const terminalRouteId = route.kind === 'terminal' ? route.id : null;
+  const renameTerminalTitle = useCallback(
+    (title: string) => {
+      if (terminalRouteId !== null) renameObject('terminal', terminalRouteId, title);
+    },
+    [renameObject, terminalRouteId]
   );
 
   const handleCloseTabNow = useCallback(
@@ -666,9 +688,11 @@ export function App() {
             ? 'runtime-configs'
             : route.kind === 'skills' || route.kind === 'skill'
               ? 'skills'
-              : route.kind === 'connections'
-                ? 'connections'
-                : 'none';
+              : route.kind === 'terminals' || route.kind === 'terminal'
+                ? 'terminals'
+                : route.kind === 'connections'
+                  ? 'connections'
+                  : 'none';
 
   const isChatSection = route.kind === 'chat-list' || route.kind === 'chat';
 
@@ -883,6 +907,27 @@ export function App() {
           />
         );
       }
+      case 'terminals':
+        return (
+          <TerminalsListPage
+            runtimes={runtimes}
+            onOpenTerminal={(terminal) =>
+              openObject('terminal', terminal.terminalId, formatTerminalTitle(terminal))
+            }
+            onOpenRuntimes={handleOpenRuntimes}
+          />
+        );
+      case 'terminal': {
+        const terminalId = route.id;
+        return (
+          <TerminalDetailPage
+            key={terminalId}
+            terminalId={terminalId}
+            onBack={handleOpenTerminals}
+            onObjectTitle={renameTerminalTitle}
+          />
+        );
+      }
       case 'connections':
         return (
           <ConnectionsPage
@@ -963,6 +1008,7 @@ export function App() {
         onOpenRoles={handleOpenRoles}
         onOpenSkills={handleOpenSkills}
         onOpenRuntimes={handleOpenRuntimes}
+        onOpenTerminals={handleOpenTerminals}
         onOpenRuntimeConfigs={handleOpenRuntimeConfigs}
         onOpenConnections={handleOpenConnections}
       />

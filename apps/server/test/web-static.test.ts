@@ -47,6 +47,8 @@ describe('W07 web static fallback', () => {
       '/runtime-configs/7863af96-bafc-488d-bc65-384c9a73e58e',
       '/skills',
       '/skills/7863af96-bafc-488d-bc65-384c9a73e58e',
+      '/terminals',
+      '/terminals/7863af96-bafc-488d-bc65-384c9a73e58e',
       '/connections'
     ];
     for (const url of approved) {
@@ -62,9 +64,11 @@ describe('W07 web static fallback', () => {
       '/runtime-configs/a/b',
       '/skills/a/b',
       '/chats/a/b',
+      '/terminals/a/b',
       '/tasks',
       '/connections/extra',
-      '/api/not-a-route'
+      '/api/not-a-route',
+      '/api/interactive-terminals/a/b'
     ]) {
       const response = await app.app.inject({ method: 'GET', url });
       expect(response.statusCode).toBe(404);
@@ -73,10 +77,25 @@ describe('W07 web static fallback', () => {
       }
     }
 
+    const invalidTerminalIdApi = await app.app.inject({
+      method: 'GET',
+      url: '/api/interactive-terminals/not-a-uuid'
+    });
+    expect(invalidTerminalIdApi.statusCode).toBe(400);
+    expect(invalidTerminalIdApi.headers['content-type']).toContain('application/json');
+
     const resourceMissing = await app.app.inject({ method: 'GET', url: '/assets/missing.js' });
     expect(resourceMissing.statusCode).toBe(404);
 
-    for (const url of ['/chats', '/roles', '/runtimes', '/runtime-configs', '/skills', '/connections']) {
+    for (const url of [
+      '/chats',
+      '/roles',
+      '/runtimes',
+      '/runtime-configs',
+      '/skills',
+      '/terminals',
+      '/connections'
+    ]) {
       const nonGet = await app.app.inject({
         method: 'POST',
         url,
@@ -97,7 +116,15 @@ describe('W07 web static fallback', () => {
     expect(health.statusCode).toBe(200);
     expect(health.json().service).toBe('agent-workbench');
 
-    for (const url of ['/chats', '/roles', '/runtimes', '/runtime-configs', '/skills', '/connections']) {
+    for (const url of [
+      '/chats',
+      '/roles',
+      '/runtimes',
+      '/runtime-configs',
+      '/skills',
+      '/terminals',
+      '/connections'
+    ]) {
       const page = await app.app.inject({ method: 'GET', url });
       expect(page.statusCode).toBe(404);
       expect(page.json()).toEqual({ error: 'not_found' });

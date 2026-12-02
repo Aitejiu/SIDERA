@@ -1,6 +1,6 @@
 import { hydrateTabs, type ChatTabsState } from './workspaceTabsState.js';
 
-export type ObjectKind = 'chat' | 'role' | 'runtime' | 'runtime-config' | 'skill';
+export type ObjectKind = 'chat' | 'role' | 'runtime' | 'runtime-config' | 'skill' | 'terminal';
 
 export interface ObjectTab {
   readonly kind: ObjectKind;
@@ -36,6 +36,8 @@ export function objectNeutralPath(kind: ObjectKind): string {
       return '/runtime-configs';
     case 'skill':
       return '/skills';
+    case 'terminal':
+      return '/terminals';
   }
 }
 
@@ -51,6 +53,8 @@ export function objectPath(kind: ObjectKind, id: string): string {
       return `/runtime-configs/${encodeURIComponent(id)}`;
     case 'skill':
       return `/skills/${encodeURIComponent(id)}`;
+    case 'terminal':
+      return `/terminals/${encodeURIComponent(id)}`;
   }
 }
 
@@ -110,7 +114,8 @@ function validKind(value: unknown): value is ObjectKind {
     value === 'role' ||
     value === 'runtime' ||
     value === 'runtime-config' ||
-    value === 'skill'
+    value === 'skill' ||
+    value === 'terminal'
   );
 }
 

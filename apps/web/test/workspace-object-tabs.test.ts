@@ -66,6 +66,16 @@ describe('generic workspace object tabs', () => {
     expect(hydrateObjectTabs(serializeObjectTabs(state))).toEqual(state);
   });
 
+  it('round-trips a terminal object tab while keeping v2 and legacy v1 storage compatible', () => {
+    const state = stateWith(
+      { kind: 'role', id: 'role-1', title: '角色 A' },
+      { kind: 'terminal', id: 'term a', title: 'Codex · t1' }
+    );
+    expect(objectPath('terminal', 'term a')).toBe('/terminals/term%20a');
+    expect(objectNeutralPath('terminal')).toBe('/terminals');
+    expect(hydrateObjectTabs(serializeObjectTabs(state))).toEqual(state);
+  });
+
   it('does not change the active object when closing another tab or renaming a closed object', () => {
     let state = stateWith(
       { kind: 'chat', id: 'a', title: 'A' },

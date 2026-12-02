@@ -6,10 +6,19 @@ import {
   MessageSquare,
   Settings,
   SlidersHorizontal,
-  Terminal
+  Terminal,
+  TerminalSquare
 } from 'lucide-react';
 
-export type SidebarSection = 'chats' | 'roles' | 'skills' | 'runtimes' | 'runtime-configs' | 'connections' | 'none';
+export type SidebarSection =
+  | 'chats'
+  | 'roles'
+  | 'skills'
+  | 'runtimes'
+  | 'terminals'
+  | 'runtime-configs'
+  | 'connections'
+  | 'none';
 
 interface SidebarProps {
   readonly active: SidebarSection;
@@ -17,6 +26,7 @@ interface SidebarProps {
   readonly onOpenRoles: () => void;
   readonly onOpenSkills: () => void;
   readonly onOpenRuntimes: () => void;
+  readonly onOpenTerminals: () => void;
   readonly onOpenRuntimeConfigs: () => void;
   readonly onOpenConnections: () => void;
 }
@@ -31,6 +41,7 @@ export function Sidebar({
   onOpenRoles,
   onOpenSkills,
   onOpenRuntimes,
+  onOpenTerminals,
   onOpenRuntimeConfigs,
   onOpenConnections
 }: SidebarProps) {
@@ -83,6 +94,15 @@ export function Sidebar({
         >
           <Terminal size={17} aria-hidden="true" />
           <span>运行时</span>
+        </button>
+        <button
+          type="button"
+          className={rowClass(active === 'terminals')}
+          aria-current={active === 'terminals' ? 'page' : undefined}
+          onClick={onOpenTerminals}
+        >
+          <TerminalSquare size={17} aria-hidden="true" />
+          <span>交互终端</span>
         </button>
 
         <p className="nav-group-label">设置</p>

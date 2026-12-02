@@ -1,0 +1,980 @@
+// @vitest-environment jsdom
+import '@testing-library/jest-dom/vitest';
+
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { ApiError, chatApi } from '../src/shared/api/client.js';
+import type { RuntimeInstallation } from '../src/features/chat/types.js';
+import { isComposingKey } from '../src/features/terminals/imeGuard.js';
+import { createPtyResizeCoalescer, PTY_RESIZE_SETTLE_MS } from '../src/features/terminals/ptyResizeCoalescer.js';
+import { createTerminalWriteQueue } from '../src/features/terminals/terminalWriteQueue.js';
+import { textToKeyTokens } from '../src/features/terminals/terminalKeyTokens.js';
+import type {
+  InteractiveTerminalEvent,
+  InteractiveTerminalScreenSnapshot,
+  InteractiveTerminalSnapshot
+} from '../src/features/terminals/types.js';
+import { TerminalsListPage } from '../src/features/terminals/TerminalsListPage.js';
+import { TerminalDetailPage } from '../src/features/terminals/TerminalDetailPage.js';
+import { App } from '../src/App.js';
+
+const TERMINAL_ID = '11111111-1111-4111-8111-111111111111';
+const RUNTIME_CODEX_ID = '22222222-2222-4222-8222-222222222222';
+const RUNTIME_OPENCODE_ID = '33333333-3333-4333-8333-333333333333';
+const RUNTIME_CLAUDE_ID = '44444444-4444-4444-8444-444444444444';
+const RUNTIME_PI_ID = '55555555-5555-4555-8555-555555555555';
+const LEASE_1 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const LEASE_2 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+
+function makeSnapshot(
+  overrides: Partial<InteractiveTerminalSnapshot> = {}
+): InteractiveTerminalSnapshot {
+  return {
+    terminalId: TERMINAL_ID,
+    runtimeId: RUNTIME_CODEX_ID,
+    runtimeKind: 'codex',
+    workspaceDirectory: '/tmp/wb-project',
+    generation: 1,
+    identity: {
+      coreId: 'core-1',
+      address: 't1',
+      pid: 41001,
+      createdMs: 1700000000000
+    },
+    state: 'live',
+    cols: 100,
+    rows: 30,
+    nativeStatus: 'idle',
+    turn: 0,
+    exitCode: null,
+    signal: null,
+    exitReason: null,
+    control: null,
+    createdAt: '2026-12-02T10:00:00.000Z',
+    closedAt: null,
+    ...overrides
+  };
+}
+
+function makeScreen(
+  overrides: Partial<InteractiveTerminalScreenSnapshot> = {}
+): InteractiveTerminalScreenSnapshot {
+  return {
+    terminalId: TERMINAL_ID,
+    generation: 1,
+    cols: 100,
+    rows: 30,
+    text: 'Codex TUI initial prompt >',
+    complete: true,
+    how: 'screen',
+    capturedAt: '2026-12-02T10:00:00.000Z',
+    ...overrides
+  };
+}
+
+function makeRuntimes(): readonly RuntimeInstallation[] {
+  return [
+    {
+      runtimeId: RUNTIME_CODEX_ID,
+      kind: 'codex',
+      executablePath: '/opt/bin/codex',
+      version: '0.172.0',
+      capabilities: {
+        interactiveTerminal: {
+          status: 'supported',
+          reasonCode: 'codex_interactive_herdr_core',
+          constraints: { backend: 'herdr-core', requiresNoDaemon: true }
+        }
+      },
+      registeredAt: '2026-12-02T09:00:00.000Z'
+    },
+    {
+      runtimeId: RUNTIME_OPENCODE_ID,
+      kind: 'opencode',
+      executablePath: '/opt/bin/opencode',
+      version: '2.2.7',
+      capabilities: {
+        interactiveTerminal: {
+          status: 'unsupported',
+          reasonCode: 'protocol_adapter_no_pty',
+          constraints: {}
+        }
+      },
+      registeredAt: '2026-12-02T09:00:00.000Z'
+    },
+    {
+      runtimeId: RUNTIME_CLAUDE_ID,
+      kind: 'claude',
+      executablePath: '/opt/bin/claude',
+      version: '2.1.322',
+      capabilities: {
+        interactiveTerminal: {
+          status: 'unsupported',
+          reasonCode: 'protocol_adapter_no_pty',
+          constraints: {}
+        }
+      },
+      registeredAt: '2026-12-02T09:00:00.000Z'
+    },
+    {
+      runtimeId: RUNTIME_PI_ID,
+      kind: 'pi',
+      executablePath: '/opt/bin/pi',
+      version: '1.5.2',
+      capabilities: {
+        interactiveTerminal: {
+          status: 'unsupported',
+          reasonCode: 'protocol_adapter_no_pty',
+          constraints: {}
+        }
+      },
+      registeredAt: '2026-12-02T09:00:00.000Z'
+    }
+  ];
+}
+
+class MockEventSource {
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static readonly CLOSED = 2;
+  static instances: MockEventSource[] = [];
+
+  readonly CONNECTING = 0;
+  readonly OPEN = 1;
+  readonly CLOSED = 2;
+  readonly url: string;
+  readyState = MockEventSource.OPEN;
+  onopen: ((ev: Event) => void) | null = null;
+  onerror: ((ev: Event) => void) | null = null;
+  private listeners = new Map<string, Set<(ev: MessageEvent<string>) => void>>();
+
+  constructor(url: string) {
+    this.url = url;
+    MockEventSource.instances.push(this);
+  }
+
+  addEventListener(type: string, listener: (ev: MessageEvent<string>) => void): void {
+    let bucket = this.listeners.get(type);
+    if (!bucket) {
+      bucket = new Set();
+      this.listeners.set(type, bucket);
+    }
+    bucket.add(listener);
+  }
+
+  removeEventListener(type: string, listener: (ev: MessageEvent<string>) => void): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+
+  emit(event: InteractiveTerminalEvent): void {
+    if (this.readyState === MockEventSource.CLOSED) return;
+    const msg = new MessageEvent(event.type, {
+      data: JSON.stringify(event),
+      lastEventId: String(event.sequence)
+    });
+    for (const listener of [...(this.listeners.get(event.type) ?? [])]) {
+      listener(msg);
+    }
+  }
+
+  emitOpen(): void {
+    if (this.readyState === MockEventSource.CLOSED) return;
+    this.readyState = MockEventSource.OPEN;
+    this.onopen?.(new Event('open'));
+  }
+
+  emitError(nextState: number = MockEventSource.CONNECTING): void {
+    this.readyState = nextState;
+    this.onerror?.(new Event('error'));
+  }
+
+  close(): void {
+    this.readyState = MockEventSource.CLOSED;
+  }
+}
+
+const originalEventSource = globalThis.EventSource;
+const originalFetch = globalThis.fetch;
+
+beforeEach(() => {
+  MockEventSource.instances = [];
+  globalThis.EventSource = MockEventSource as unknown as typeof EventSource;
+  window.sessionStorage.clear();
+  window.localStorage.clear();
+  window.history.replaceState({}, '', '/');
+});
+
+afterEach(() => {
+  cleanup();
+  globalThis.EventSource = originalEventSource;
+  globalThis.fetch = originalFetch;
+  window.sessionStorage.clear();
+  window.localStorage.clear();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+describe('W14-T2 pure helpers', () => {
+  it('detects IME composition via both nativeEvent.isComposing and keyCode 229', () => {
+    expect(isComposingKey({ isComposing: true, keyCode: 13 })).toBe(true);
+    expect(isComposingKey({ nativeEvent: { isComposing: true, keyCode: 13 } })).toBe(true);
+    expect(isComposingKey({ nativeEvent: { isComposing: false, keyCode: 229 } })).toBe(true);
+    expect(isComposingKey({ isComposing: false, keyCode: 229 })).toBe(true);
+    expect(isComposingKey({ nativeEvent: { isComposing: false, keyCode: 13 } })).toBe(false);
+    expect(isComposingKey({ isComposing: false, keyCode: 13 })).toBe(false);
+  });
+
+  it('coalesces resize bursts over 150ms, skips origin===target, and cancels cleanly', () => {
+    const sent: Array<{ cols: number; rows: number }> = [];
+    const timers = new Map<number, () => void>();
+    let nextId = 1;
+    const coalescer = createPtyResizeCoalescer({
+      initialSize: { cols: 100, rows: 30 },
+      settleMs: PTY_RESIZE_SETTLE_MS,
+      setTimer: (fn) => {
+        const id = nextId++;
+        timers.set(id, fn);
+        return id;
+      },
+      clearTimer: (id) => {
+        timers.delete(id as number);
+      },
+      onSend: (cols, rows) => {
+        sent.push({ cols, rows });
+      }
+    });
+
+    // Rapid burst ending back at origin sends zero requests.
+    coalescer.schedule(110, 32);
+    coalescer.schedule(120, 36);
+    coalescer.schedule(100, 30);
+    for (const fn of [...timers.values()]) fn();
+    expect(sent).toEqual([]);
+
+    // Burst settling at a new size sends exactly once with final dimensions.
+    coalescer.schedule(108, 31);
+    coalescer.schedule(116, 34);
+    expect(timers.size).toBe(1);
+    for (const fn of [...timers.values()]) fn();
+    expect(sent).toEqual([{ cols: 116, rows: 34 }]);
+
+    // Cancel drops pending resize on lease loss or unmount.
+    coalescer.schedule(130, 40);
+    coalescer.cancel();
+    expect(timers.size).toBe(0);
+    expect(sent).toEqual([{ cols: 116, rows: 34 }]);
+  });
+
+  it('serializes per-terminal write tasks in strict FIFO order without poisoning after an error', async () => {
+    const queue = createTerminalWriteQueue();
+    const order: string[] = [];
+    let releaseFirst!: () => void;
+
+    const first = queue.enqueue(
+      () =>
+        new Promise<string>((resolve) => {
+          order.push('start-1');
+          releaseFirst = () => {
+            order.push('end-1');
+            resolve('ok-1');
+          };
+        })
+    );
+    const second = queue.enqueue(async () => {
+      order.push('start-2');
+      throw new Error('boom');
+    });
+    const third = queue.enqueue(async () => {
+      order.push('start-3');
+      return 'ok-3';
+    });
+
+    await Promise.resolve();
+    expect(order).toEqual(['start-1']);
+    releaseFirst();
+    await expect(first).resolves.toBe('ok-1');
+    await expect(second).rejects.toThrow('boom');
+    await expect(third).resolves.toBe('ok-3');
+    expect(order).toEqual(['start-1', 'end-1', 'start-2', 'start-3']);
+  });
+
+  it('maps single-line key text to valid herdr-core key tokens without Enter', () => {
+    expect(textToKeyTokens('wb-tab1')).toEqual({
+      ok: true,
+      keys: ['w', 'b', '-', 't', 'a', 'b', '1']
+    });
+    expect(textToKeyTokens('a b\tc')).toEqual({
+      ok: true,
+      keys: ['a', 'space', 'b', 'tab', 'c']
+    });
+    expect(textToKeyTokens('line1\nline2').ok).toBe(false);
+    expect(textToKeyTokens('').ok).toBe(false);
+  });
+});
+
+describe('W14-T2 strict interactive terminal HTTP decoder', () => {
+  it('rejects malformed 2xx payloads lacking exact data envelope or core fields', async () => {
+    const badPayloads: Array<[number, unknown]> = [
+      [200, makeSnapshot()],
+      [200, { data: makeSnapshot(), error: 'oops' }],
+      [200, { data: { ...makeSnapshot(), runtimeKind: 'opencode' } }],
+      [200, { data: { ...makeSnapshot(), generation: 0 } }],
+      [200, 'not-json']
+    ];
+    for (const [status, body] of badPayloads) {
+      globalThis.fetch = vi.fn(async () =>
+        new Response(typeof body === 'string' ? body : JSON.stringify(body), {
+          status,
+          headers: { 'content-type': 'application/json' }
+        })
+      ) as typeof fetch;
+      await expect(chatApi.getInteractiveTerminal(TERMINAL_ID)).rejects.toMatchObject({
+        reasonCode: 'interactive_terminal_response_invalid'
+      });
+    }
+  });
+});
+
+describe('W14-T2 TerminalsListPage and capability-gated creation', () => {
+  it('only allows Codex installations with supported interactiveTerminal and disables protocol adapters with reason', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(chatApi, 'listInteractiveTerminals').mockResolvedValue([]);
+    const createSpy = vi
+      .spyOn(chatApi, 'createInteractiveTerminal')
+      .mockResolvedValue(makeSnapshot());
+    const onOpenTerminal = vi.fn();
+
+    render(
+      <TerminalsListPage
+        runtimes={makeRuntimes()}
+        onOpenTerminal={onOpenTerminal}
+        onOpenRuntimes={vi.fn()}
+      />
+    );
+
+    await waitFor(() => expect(chatApi.listInteractiveTerminals).toHaveBeenCalledTimes(1));
+    await user.click(screen.getAllByRole('button', { name: /新建交互终端/ })[0]!);
+    const dialog = await screen.findByRole('dialog', { name: '新建交互终端' });
+
+    const codexRadio = within(dialog).getByRole('radio', { name: /Codex/i });
+    expect(codexRadio).not.toBeDisabled();
+    expect(codexRadio).toBeChecked();
+
+    for (const label of [/OpenCode/i, /Claude/i, /Pi/i]) {
+      const radio = within(dialog).getByRole('radio', { name: label });
+      expect(radio).toBeDisabled();
+    }
+    expect(
+      within(dialog).getAllByText(/协议型后端不支持交互终端，请在聊天工作区使用/).length
+    ).toBeGreaterThanOrEqual(3);
+
+    const dirInput = within(dialog).getByLabelText(/工作目录/);
+    expect(dirInput).toHaveValue('');
+    await user.type(dirInput, '/tmp/wb-project');
+
+    const submit = within(dialog).getByRole('button', { name: '创建交互终端' });
+    await user.click(submit);
+
+    await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(1));
+    expect(createSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        runtimeId: RUNTIME_CODEX_ID,
+        directory: '/tmp/wb-project',
+        cols: 100,
+        rows: 30,
+        operationId: expect.any(String)
+      })
+    );
+    expect(onOpenTerminal).toHaveBeenCalledWith(expect.objectContaining({ terminalId: TERMINAL_ID }));
+  });
+});
+
+describe('W14-T2 closing terminal ObjectTab never calls /close', () => {
+  it('closes the terminal ObjectTab cleanly without invoking POST /close', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState({}, '', `/terminals/${TERMINAL_ID}`);
+    vi.spyOn(chatApi, 'listChats').mockResolvedValue([]);
+    vi.spyOn(chatApi, 'listRoles').mockResolvedValue([]);
+    vi.spyOn(chatApi, 'listRuntimeConfigs').mockResolvedValue([]);
+    vi.spyOn(chatApi, 'listRuntimes').mockResolvedValue(makeRuntimes());
+    vi.spyOn(chatApi, 'listCredentials').mockResolvedValue([]);
+    vi.spyOn(chatApi, 'listResources').mockResolvedValue([]);
+    vi.spyOn(chatApi, 'listInteractiveTerminals').mockResolvedValue([makeSnapshot()]);
+    const closeSpy = vi.spyOn(chatApi, 'closeInteractiveTerminal');
+
+    render(<App />);
+
+    await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
+    act(() => {
+      MockEventSource.instances[0]!.emit({
+        type: 'snapshot',
+        sequence: 1,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:00.000Z',
+        snapshot: makeSnapshot(),
+        screen: makeScreen()
+      });
+    });
+
+    const closeTabButton = await screen.findByRole('button', { name: /关闭 .*t1|关闭 交互终端/ });
+    await user.click(closeTabButton);
+
+    await waitFor(() => expect(window.location.pathname).toBe('/terminals'));
+    expect(closeSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('W14-T2 dual-tab observation, takeover, fencing, IME, generation guard and focus', () => {
+  it('starts read-only with zero writes/resize, never persists viewerId, and handoffs cleanly between Tab 1 and Tab 2', async () => {
+    const user = userEvent.setup();
+    const inputSpy = vi.spyOn(chatApi, 'sendInteractiveTerminalInput');
+    const keysSpy = vi.spyOn(chatApi, 'sendInteractiveTerminalKeys');
+    const interruptSpy = vi.spyOn(chatApi, 'interruptInteractiveTerminal');
+    const resizeSpy = vi.spyOn(chatApi, 'resizeInteractiveTerminal');
+    const readScreenSpy = vi.spyOn(chatApi, 'readInteractiveTerminalScreen');
+
+    const acquiredByTab1 = makeSnapshot({
+      control: {
+        leaseId: LEASE_1,
+        viewerId: 'tab-1',
+        leaseVersion: 1,
+        acquiredAt: '2026-12-02T10:00:01.000Z'
+      }
+    });
+    const releasedSnap = makeSnapshot({ control: null });
+    const acquiredByTab2 = makeSnapshot({
+      control: {
+        leaseId: LEASE_2,
+        viewerId: 'tab-2',
+        leaseVersion: 3,
+        acquiredAt: '2026-12-02T10:00:05.000Z'
+      }
+    });
+
+    vi.spyOn(chatApi, 'acquireInteractiveTerminalControl').mockImplementation(async (_id, req) => {
+      if (req.viewerId === 'tab-1') return acquiredByTab1;
+      if (req.viewerId === 'tab-2') return acquiredByTab2;
+      throw new ApiError(409, 'terminal_control_held', 'Control held');
+    });
+    vi.spyOn(chatApi, 'releaseInteractiveTerminalControl').mockResolvedValue(releasedSnap);
+
+    render(
+      <div>
+        <div data-testid="tab-1">
+          <TerminalDetailPage terminalId={TERMINAL_ID} viewerId="tab-1" onBack={vi.fn()} />
+        </div>
+        <div data-testid="tab-2">
+          <TerminalDetailPage terminalId={TERMINAL_ID} viewerId="tab-2" onBack={vi.fn()} />
+        </div>
+      </div>
+    );
+
+    await waitFor(() => expect(MockEventSource.instances).toHaveLength(2));
+    const [es1, es2] = MockEventSource.instances as [MockEventSource, MockEventSource];
+    expect(es1.url).toContain('viewerId=tab-1');
+    expect(es2.url).toContain('viewerId=tab-2');
+
+    // viewerId MUST NEVER be stored in sessionStorage or localStorage.
+    expect(window.sessionStorage.length).toBe(0);
+    expect(window.localStorage.length).toBe(0);
+
+    act(() => {
+      const snapEvent: InteractiveTerminalEvent = {
+        type: 'snapshot',
+        sequence: 1,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:00.000Z',
+        snapshot: makeSnapshot(),
+        screen: makeScreen()
+      };
+      es1.emit(snapEvent);
+      es2.emit(snapEvent);
+    });
+
+    const tab1 = within(screen.getByTestId('tab-1'));
+    const tab2 = within(screen.getByTestId('tab-2'));
+
+    expect(tab1.getByText('只读观察（可接管）')).toBeInTheDocument();
+    expect(tab2.getByText('只读观察（可接管）')).toBeInTheDocument();
+    expect(tab1.getByLabelText('终端输入')).toBeDisabled();
+    expect(tab2.getByLabelText('终端输入')).toBeDisabled();
+    expect(inputSpy).not.toHaveBeenCalled();
+    expect(keysSpy).not.toHaveBeenCalled();
+    expect(interruptSpy).not.toHaveBeenCalled();
+    expect(resizeSpy).not.toHaveBeenCalled();
+    expect(readScreenSpy).not.toHaveBeenCalled();
+
+    // Tab 1 acquires control -> focus moves cleanly to Tab 1 input, Tab 2 becomes disabled observer.
+    const tab1AcquireBtn = tab1.getByRole('button', { name: '接管控制' });
+    tab1AcquireBtn.focus();
+    await user.click(tab1AcquireBtn);
+
+    act(() => {
+      const leaseEvent: InteractiveTerminalEvent = {
+        type: 'lease',
+        sequence: 2,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:01.000Z',
+        control: acquiredByTab1.control,
+        leaseVersion: 1
+      };
+      es1.emit(leaseEvent);
+      es2.emit(leaseEvent);
+    });
+
+    expect(tab1.getByText('本视图控制中（单写者）')).toBeInTheDocument();
+    expect(tab2.getByText('只读观察（另一视图控制中）')).toBeInTheDocument();
+    expect(tab2.getByRole('button', { name: '接管控制' })).toBeDisabled();
+    expect(document.activeElement).toBe(tab1.getByLabelText('终端输入'));
+
+    // IME Enter (isComposing / keyCode 229) MUST NOT submit.
+    const tab1Input = tab1.getByLabelText('终端输入');
+    await user.type(tab1Input, '你好');
+    fireEvent.keyDown(tab1Input, { key: 'Enter', isComposing: true });
+    fireEvent.keyDown(tab1Input, { key: 'Enter', keyCode: 229 });
+    expect(inputSpy).not.toHaveBeenCalled();
+    expect(tab1Input).toHaveValue('你好');
+
+    // Tab 1 releases control -> focus moves back to Tab 1 "接管控制" button (never document.body).
+    const tab1ReleaseBtn = tab1.getByRole('button', { name: '释放控制' });
+    tab1ReleaseBtn.focus();
+    await user.click(tab1ReleaseBtn);
+
+    act(() => {
+      const leaseEvent: InteractiveTerminalEvent = {
+        type: 'lease',
+        sequence: 3,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:03.000Z',
+        control: null,
+        leaseVersion: 2
+      };
+      es1.emit(leaseEvent);
+      es2.emit(leaseEvent);
+    });
+
+    await waitFor(() =>
+      expect(document.activeElement).toBe(tab1.getByRole('button', { name: '接管控制' }))
+    );
+
+    // Tab 2 acquires control -> remote SSE MUST NOT steal focus from Tab 1.
+    const tab2AcquireBtn = tab2.getByRole('button', { name: '接管控制' });
+    await user.click(tab2AcquireBtn);
+    act(() => {
+      es1.emit({
+        type: 'lease',
+        sequence: 4,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:05.000Z',
+        control: acquiredByTab2.control,
+        leaseVersion: 3
+      });
+    });
+
+    expect(tab2.getByText('本视图控制中（单写者）')).toBeInTheDocument();
+    expect(tab1.getByText('只读观察（另一视图控制中）')).toBeInTheDocument();
+    expect(document.activeElement).not.toBe(tab1.getByLabelText('终端输入'));
+  });
+
+  it('preserves unsent draft on 409 lease_expired/generation_mismatch and keeps same operationId on 503 ambiguous retry', async () => {
+    const user = userEvent.setup();
+    const controlled = makeSnapshot({
+      control: {
+        leaseId: LEASE_1,
+        viewerId: 'tab-1',
+        leaseVersion: 1,
+        acquiredAt: '2026-12-02T10:00:01.000Z'
+      }
+    });
+    const getSpy = vi.spyOn(chatApi, 'getInteractiveTerminal').mockResolvedValue(
+      makeSnapshot({ control: null })
+    );
+    const keysSpy = vi.spyOn(chatApi, 'sendInteractiveTerminalKeys');
+
+    render(<TerminalDetailPage terminalId={TERMINAL_ID} viewerId="tab-1" onBack={vi.fn()} />);
+    await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
+    act(() => {
+      MockEventSource.instances[0]!.emit({
+        type: 'snapshot',
+        sequence: 1,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:01.000Z',
+        snapshot: controlled,
+        screen: makeScreen()
+      });
+    });
+
+    const input = screen.getByLabelText('终端输入');
+    await user.type(input, 'wb-draft');
+
+    // First: 503 ambiguous error keeps exact operationId and allows explicit same-ID retry.
+    keysSpy.mockRejectedValueOnce(
+      new ApiError(503, 'herdr_core_unavailable', 'Transport unavailable')
+    );
+    await user.click(screen.getByRole('button', { name: '发送按键文本（不回车）' }));
+
+    await waitFor(() => expect(screen.getByRole('button', { name: '按原操作重试' })).toBeInTheDocument());
+    expect(input).toHaveValue('wb-draft');
+    const firstOperationId = keysSpy.mock.calls[0]![1].operationId;
+
+    keysSpy.mockResolvedValueOnce({
+      operationId: firstOperationId,
+      terminalId: TERMINAL_ID,
+      generation: 1,
+      kind: 'keys',
+      accepted: true,
+      turn: 0,
+      recordedAt: '2026-12-02T10:00:02.000Z'
+    });
+    await user.click(screen.getByRole('button', { name: '按原操作重试' }));
+    await waitFor(() => expect(keysSpy).toHaveBeenCalledTimes(2));
+    expect(keysSpy.mock.calls[1]![1].operationId).toBe(firstOperationId);
+    expect(input).toHaveValue('');
+
+    // Next: 409 terminal_lease_expired preserves draft and refreshes authoritative GET snapshot.
+    await user.type(input, 'keep-my-draft');
+    keysSpy.mockRejectedValueOnce(
+      new ApiError(409, 'terminal_lease_expired', 'Lease expired')
+    );
+    await user.click(screen.getByRole('button', { name: '发送按键文本（不回车）' }));
+
+    await waitFor(() => expect(getSpy).toHaveBeenCalledWith(TERMINAL_ID));
+    expect(input).toHaveValue('keep-my-draft');
+    expect(screen.getByText(/租约已失效/)).toBeInTheDocument();
+  });
+
+  it('preserves unsent draft on 409 terminal_generation_mismatch and resyncs authoritative snapshot', async () => {
+    const user = userEvent.setup();
+    const controlledGen1 = makeSnapshot({
+      generation: 1,
+      control: {
+        leaseId: LEASE_1,
+        viewerId: 'tab-1',
+        leaseVersion: 1,
+        acquiredAt: '2026-12-02T10:00:01.000Z'
+      }
+    });
+    const gen2Snapshot = makeSnapshot({
+      generation: 2,
+      control: null,
+      identity: { coreId: 'core-1', address: 't2', pid: 41002, createdMs: 1700000002000 }
+    });
+    const getSpy = vi.spyOn(chatApi, 'getInteractiveTerminal').mockResolvedValue(gen2Snapshot);
+    vi.spyOn(chatApi, 'sendInteractiveTerminalInput').mockRejectedValueOnce(
+      new ApiError(409, 'terminal_generation_mismatch', 'Generation mismatch')
+    );
+
+    render(<TerminalDetailPage terminalId={TERMINAL_ID} viewerId="tab-1" onBack={vi.fn()} />);
+    await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
+    act(() => {
+      MockEventSource.instances[0]!.emit({
+        type: 'snapshot',
+        sequence: 1,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:01.000Z',
+        snapshot: controlledGen1,
+        screen: makeScreen()
+      });
+    });
+
+    const input = screen.getByLabelText('终端输入');
+    await user.type(input, 'keep-across-gen');
+    await user.click(screen.getByRole('button', { name: '发送并回车' }));
+
+    await waitFor(() => expect(getSpy).toHaveBeenCalledWith(TERMINAL_ID));
+    expect(input).toHaveValue('keep-across-gen');
+    expect(screen.getByRole('alert')).toHaveTextContent(/旧世代操作已被拦截/);
+    expect(screen.getByText('第 2 代')).toBeInTheDocument();
+  });
+
+  it('cancels pending coalesced resize on lease loss and sends zero resize requests', async () => {
+    const user = userEvent.setup();
+    const controlled = makeSnapshot({
+      control: {
+        leaseId: LEASE_1,
+        viewerId: 'tab-1',
+        leaseVersion: 1,
+        acquiredAt: '2026-12-02T10:00:01.000Z'
+      }
+    });
+    const resizeSpy = vi.spyOn(chatApi, 'resizeInteractiveTerminal');
+
+    render(<TerminalDetailPage terminalId={TERMINAL_ID} viewerId="tab-1" onBack={vi.fn()} />);
+    await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
+    const es = MockEventSource.instances[0]!;
+    act(() => {
+      es.emit({
+        type: 'snapshot',
+        sequence: 1,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:01.000Z',
+        snapshot: controlled,
+        screen: makeScreen()
+      });
+    });
+
+    const colsInput = screen.getByLabelText('终端列数');
+    await user.clear(colsInput);
+    await user.type(colsInput, '116');
+    await user.click(screen.getByRole('button', { name: '应用尺寸' }));
+
+    // Immediately lose control before the 150ms settle window expires.
+    act(() => {
+      es.emit({
+        type: 'lease',
+        sequence: 2,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:02.000Z',
+        control: null,
+        leaseVersion: 2
+      });
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    expect(resizeSpy).not.toHaveBeenCalled();
+  });
+
+  it('shows non-blocking reconnect notice, clears it on snapshot, and stops reconnecting on 404', async () => {
+    const getSpy = vi.spyOn(chatApi, 'getInteractiveTerminal');
+
+    render(<TerminalDetailPage terminalId={TERMINAL_ID} viewerId="tab-1" onBack={vi.fn()} />);
+    await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
+    const es = MockEventSource.instances[0]!;
+
+    act(() => {
+      es.emit({
+        type: 'snapshot',
+        sequence: 1,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:00.000Z',
+        snapshot: makeSnapshot(),
+        screen: makeScreen({ text: 'LIVE SCREEN' })
+      });
+    });
+
+    act(() => {
+      es.emitError(MockEventSource.CONNECTING);
+    });
+    expect(screen.getByText('实时流重连中…')).toBeInTheDocument();
+    expect(screen.getByText('LIVE SCREEN')).toBeInTheDocument();
+
+    act(() => {
+      es.emitOpen();
+      es.emit({
+        type: 'snapshot',
+        sequence: 1,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:04.000Z',
+        snapshot: makeSnapshot(),
+        screen: makeScreen({ text: 'RECONNECTED SCREEN' })
+      });
+    });
+    expect(screen.queryByText('实时流重连中…')).not.toBeInTheDocument();
+    expect(screen.getByText('RECONNECTED SCREEN')).toBeInTheDocument();
+
+    // Closed stream + 404 probe stops reconnecting cleanly.
+    getSpy.mockRejectedValueOnce(new ApiError(404, 'interactive_terminal_not_found', 'Not found'));
+    act(() => {
+      es.emitError(MockEventSource.CLOSED);
+    });
+    await waitFor(() => expect(getSpy).toHaveBeenCalledTimes(1));
+    expect(MockEventSource.instances).toHaveLength(1);
+  });
+
+  it('requires explicit confirmation before calling POST /close and supports explicit recreate', async () => {
+    const user = userEvent.setup();
+    const recreateSpy = vi.spyOn(chatApi, 'recreateInteractiveTerminal').mockResolvedValue(
+      makeSnapshot({
+        generation: 2,
+        identity: { coreId: 'core-1', address: 't2', pid: 41002, createdMs: 1700000002000 }
+      })
+    );
+    const closeSpy = vi.spyOn(chatApi, 'closeInteractiveTerminal').mockResolvedValue(
+      makeSnapshot({
+        generation: 2,
+        state: 'closed',
+        exitCode: 0,
+        exitReason: 'closed_by_user',
+        closedAt: '2026-12-02T10:00:10.000Z',
+        identity: { coreId: 'core-1', address: 't2', pid: 41002, createdMs: 1700000002000 }
+      })
+    );
+    vi.spyOn(chatApi, 'readInteractiveTerminalScreen').mockResolvedValue(
+      makeScreen({ generation: 2, text: 'GEN-2 SCREEN' })
+    );
+
+    render(<TerminalDetailPage terminalId={TERMINAL_ID} viewerId="tab-1" onBack={vi.fn()} />);
+    await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
+    act(() => {
+      MockEventSource.instances[0]!.emit({
+        type: 'snapshot',
+        sequence: 1,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:00.000Z',
+        snapshot: makeSnapshot(),
+        screen: makeScreen()
+      });
+    });
+
+    await user.click(screen.getByRole('button', { name: '重建终端（新世代）' }));
+    await waitFor(() => expect(recreateSpy).toHaveBeenCalledTimes(1));
+    expect(recreateSpy).toHaveBeenCalledWith(
+      TERMINAL_ID,
+      expect.objectContaining({ expectedGeneration: 1, operationId: expect.any(String) })
+    );
+    expect(screen.getByText('第 2 代')).toBeInTheDocument();
+
+    // Cancel close confirmation -> ZERO calls to /close.
+    await user.click(screen.getByRole('button', { name: '关闭并销毁终端' }));
+    const dialog = await screen.findByRole('dialog', { name: '关闭并销毁终端' });
+    await user.click(within(dialog).getByRole('button', { name: '取消' }));
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    // Confirm close -> calls POST /close.
+    await user.click(screen.getByRole('button', { name: '关闭并销毁终端' }));
+    const dialog2 = await screen.findByRole('dialog', { name: '关闭并销毁终端' });
+    await user.click(within(dialog2).getByRole('button', { name: '确认关闭并销毁' }));
+    await waitFor(() => expect(closeSpy).toHaveBeenCalledWith(TERMINAL_ID));
+  });
+
+  it('sends best-effort keepalive release on pagehide only while controlling and never calls /close', async () => {
+    const fetchMock = vi.fn(async () => new Response('{}', { status: 200 }));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const controlled = makeSnapshot({
+      control: {
+        leaseId: LEASE_1,
+        viewerId: 'tab-1',
+        leaseVersion: 1,
+        acquiredAt: '2026-12-02T10:00:01.000Z'
+      }
+    });
+
+    render(<TerminalDetailPage terminalId={TERMINAL_ID} viewerId="tab-1" onBack={vi.fn()} />);
+    await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
+    act(() => {
+      MockEventSource.instances[0]!.emit({
+        type: 'snapshot',
+        sequence: 1,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:01.000Z',
+        snapshot: controlled,
+        screen: makeScreen()
+      });
+    });
+
+    window.dispatchEvent(new Event('pagehide'));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe(`/api/interactive-terminals/${TERMINAL_ID}/control/release`);
+    expect(init.keepalive).toBe(true);
+    expect(JSON.parse(String(init.body))).toEqual({
+      viewerId: 'tab-1',
+      leaseId: LEASE_1,
+      generation: 1
+    });
+  });
+
+  it('rejects stale screen responses from an older generation and preserves last screen on finished/closed', async () => {
+    let resolveStaleScreen!: (screen: InteractiveTerminalScreenSnapshot) => void;
+    vi.spyOn(chatApi, 'readInteractiveTerminalScreen').mockImplementation(
+      () =>
+        new Promise<InteractiveTerminalScreenSnapshot>((resolve) => {
+          resolveStaleScreen = resolve;
+        })
+    );
+
+    render(<TerminalDetailPage terminalId={TERMINAL_ID} viewerId="tab-1" onBack={vi.fn()} />);
+    await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
+    const es = MockEventSource.instances[0]!;
+
+    act(() => {
+      es.emit({
+        type: 'snapshot',
+        sequence: 1,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:00.000Z',
+        snapshot: makeSnapshot({ generation: 1 }),
+        screen: makeScreen({ generation: 1, text: 'GEN-1 SCREEN' })
+      });
+    });
+    expect(screen.getByText('GEN-1 SCREEN')).toBeInTheDocument();
+
+    // Trigger an output event on gen 1 -> schedules GET /screen (50ms micro-batch).
+    act(() => {
+      es.emit({
+        type: 'output',
+        sequence: 2,
+        terminalId: TERMINAL_ID,
+        generation: 1,
+        occurredAt: '2026-12-02T10:00:01.000Z',
+        data: 'delta',
+        encoding: 'utf8'
+      });
+    });
+
+    await waitFor(() => expect(chatApi.readInteractiveTerminalScreen).toHaveBeenCalledTimes(1));
+
+    // Generation advances to 2 before the gen-1 GET /screen resolves.
+    act(() => {
+      es.emit({
+        type: 'snapshot',
+        sequence: 3,
+        terminalId: TERMINAL_ID,
+        generation: 2,
+        occurredAt: '2026-12-02T10:00:02.000Z',
+        snapshot: makeSnapshot({
+          generation: 2,
+          identity: { coreId: 'core-1', address: 't2', pid: 41002, createdMs: 1700000002000 }
+        }),
+        screen: makeScreen({ generation: 2, text: 'GEN-2 FRESH SCREEN' })
+      });
+    });
+    expect(screen.getByText('GEN-2 FRESH SCREEN')).toBeInTheDocument();
+
+    // Late gen-1 screen resolves -> MUST NOT overwrite gen-2 screen.
+    await act(async () => {
+      resolveStaleScreen(makeScreen({ generation: 1, text: 'STALE GEN-1 OVERWRITE' }));
+      await Promise.resolve();
+    });
+    expect(screen.getByText('GEN-2 FRESH SCREEN')).toBeInTheDocument();
+    expect(screen.queryByText('STALE GEN-1 OVERWRITE')).not.toBeInTheDocument();
+
+    // Terminal transitions to closed -> keeps last same-generation screen readable and stops SSE.
+    act(() => {
+      es.emit({
+        type: 'state',
+        sequence: 4,
+        terminalId: TERMINAL_ID,
+        generation: 2,
+        occurredAt: '2026-12-02T10:00:05.000Z',
+        snapshot: makeSnapshot({
+          generation: 2,
+          state: 'closed',
+          exitCode: 0,
+          exitReason: 'closed_by_user',
+          closedAt: '2026-12-02T10:00:05.000Z',
+          identity: { coreId: 'core-1', address: 't2', pid: 41002, createdMs: 1700000002000 }
+        })
+      });
+    });
+    expect(screen.getByText('GEN-2 FRESH SCREEN')).toBeInTheDocument();
+    expect(es.readyState).toBe(MockEventSource.CLOSED);
+  });
+});
