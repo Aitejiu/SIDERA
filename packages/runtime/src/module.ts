@@ -38,15 +38,16 @@ import {
 } from './contracts.js';
 import { RuntimeModuleError, type RuntimeModuleErrorCode } from './errors.js';
 import { LocalRuntimeDiscovery } from './discovery.js';
-import { OpenCodeNativeStatusService } from './native-status.js';
-import { CodexNativeStatusService } from './native-status-codex.js';
-import { ClaudeNativeStatusService } from './native-status-claude.js';
-import { PiNativeStatusService } from './native-status-pi.js';
-import { RuntimeNativeStatusRouter } from './native-status-router.js';
 import {
   OpenCodeInstallationRegistry,
   projectInteractiveTerminalCapability
 } from './installations.js';
+import {
+  OarModelInspectionService,
+  OarNativeStatusService,
+  createDefaultOarRuntimeAdapter,
+  type OarRuntimeAdapter
+} from './oar/index.js';
 import { type ModuleMigration } from './migrations.js';
 import {
   InteractiveTerminalStore,
@@ -167,6 +168,8 @@ export interface RuntimeModuleOptions {
   readonly claudeEnvironment?: Readonly<Record<string, string>>;
   readonly piAgentDirectory?: string;
   readonly piEnvironment?: Readonly<Record<string, string>>;
+  readonly runtimeEnvironmentOverrides?: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  readonly oarAdapter?: OarRuntimeAdapter;
   readonly herdrCoreExecutablePath?: string | null;
   readonly interactiveTerminalTransport?: HerdrCoreTransport;
   readonly interactiveTerminalLeaseGraceMs?: number;
@@ -381,6 +384,8 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
     Boolean(store && interactiveTerminalStore && options.dataRoot && options.authorizer) &&
     (options.interactiveTerminalTransport !== undefined || resolvedHerdrCorePath !== null);
 
+  const oarAdapter = options.oarAdapter ?? createDefaultOarRuntimeAdapter();
+
   const registry = new DescriptorRegistry(options.adapters ?? [], () =>
     (store?.listInstallations() ?? []).map((raw) => {
       const installation = projectInteractiveTerminalCapability(
@@ -390,9 +395,13 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
       return {
         runtimeId: installation.runtimeId,
         kind: installation.kind,
-        displayName: installation.kind,
+        displayName: installation.brand?.name ?? installation.kind,
         executablePath: installation.executablePath,
         version: installation.version,
+        ...(installation.brand === undefined ? {} : { brand: installation.brand }),
+        ...(installation.suggestedMinVersion === undefined
+          ? {}
+          : { suggestedMinVersion: installation.suggestedMinVersion }),
         capabilities: installation.capabilities
       };
     })
@@ -400,6 +409,7 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
   const installations = store
     ? new OpenCodeInstallationRegistry({
         store,
+        oarAdapter,
         interactiveTerminalAvailable: () => interactiveTerminalBackendAvailable,
         ...(options.probeVersion === undefined ? {} : { probeVersion: options.probeVersion }),
         ...(options.idFactory === undefined ? {} : { idFactory: options.idFactory }),
@@ -476,71 +486,90 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
     });
   }
 
+  const modelInspectionService =
+    store && options.authorizer
+      ? new OarModelInspectionService({
+          store,
+          authorizer: options.authorizer,
+          oarAdapter,
+          ...(options.secretReader === undefined ? {} : { secretReader: options.secretReader }),
+          ...(options.nativeDataDirectory === undefined
+            ? {}
+            : { nativeDataDirectory: options.nativeDataDirectory }),
+          ...(options.codexHomeDirectory === undefined
+            ? {}
+            : { codexHomeDirectory: options.codexHomeDirectory }),
+          ...(options.codexEnvironment === undefined
+            ? {}
+            : { codexEnvironment: options.codexEnvironment }),
+          ...(options.claudeConfigDirectory === undefined
+            ? {}
+            : { claudeConfigDirectory: options.claudeConfigDirectory }),
+          ...(options.claudeEnvironment === undefined
+            ? {}
+            : { claudeEnvironment: options.claudeEnvironment }),
+          ...(options.piAgentDirectory === undefined
+            ? {}
+            : { piAgentDirectory: options.piAgentDirectory }),
+          ...(options.piEnvironment === undefined
+            ? {}
+            : { piEnvironment: options.piEnvironment }),
+          ...(options.runtimeEnvironmentOverrides === undefined
+            ? {}
+            : { runtimeEnvironmentOverrides: options.runtimeEnvironmentOverrides }),
+          ...(options.metadataTimeoutMs === undefined
+            ? {}
+            : { timeoutMs: options.metadataTimeoutMs }),
+          ...(options.clock === undefined ? {} : { now: options.clock })
+        })
+      : undefined;
+
   const models: RuntimeModelInspectionService =
-    nativeSessions instanceof RuntimeNativeSessionDispatcher
-      ? { inspect: (request) => nativeSessions.inspectModels(request) }
-      : {
-          async inspect() {
-            throw new RuntimeModuleError(
-              'runtime_unavailable',
-              'Native model metadata inspection is not configured.',
-              'not_implemented'
-            );
-          }
-        };
+    modelInspectionService ?? {
+      async inspect() {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'Native model metadata inspection is not configured.',
+          'not_implemented'
+        );
+      }
+    };
 
   const nativeStatus: RuntimeNativeStatusService =
     store && options.dataRoot && options.authorizer
-      ? new RuntimeNativeStatusRouter({
+      ? new OarNativeStatusService({
           store,
-          opencode: new OpenCodeNativeStatusService({
-            store,
-            dataRoot: options.dataRoot,
-            authorizer: options.authorizer,
-            ...(options.nativeDataDirectory === undefined
-              ? {}
-              : { nativeDataDirectory: options.nativeDataDirectory }),
-            ...(options.nativeProviderDefinitions === undefined
-              ? {}
-              : { providerDefinitions: options.nativeProviderDefinitions }),
-            ...(options.clock === undefined ? {} : { now: options.clock })
-          }),
-          codex: new CodexNativeStatusService({
-            store,
-            dataRoot: options.dataRoot,
-            authorizer: options.authorizer,
-            ...(options.codexHomeDirectory === undefined
-              ? {}
-              : { codexHomeDirectory: options.codexHomeDirectory }),
-            ...(options.codexEnvironment === undefined
-              ? {}
-              : { codexEnvironment: options.codexEnvironment }),
-            ...(options.clock === undefined ? {} : { now: options.clock })
-          }),
-          claude: new ClaudeNativeStatusService({
-            store,
-            dataRoot: options.dataRoot,
-            authorizer: options.authorizer,
-            ...(options.claudeConfigDirectory === undefined
-              ? {}
-              : { claudeConfigDirectory: options.claudeConfigDirectory }),
-            ...(options.claudeEnvironment === undefined
-              ? {}
-              : { claudeEnvironment: options.claudeEnvironment }),
-            ...(options.clock === undefined ? {} : { now: options.clock })
-          }),
-          pi: new PiNativeStatusService({
-            store,
-            dataRoot: options.dataRoot,
-            authorizer: options.authorizer,
-            ...(options.piAgentDirectory === undefined
-              ? {}
-              : { piAgentDirectory: options.piAgentDirectory }),
-            ...(options.piEnvironment === undefined
-              ? {}
-              : { piEnvironment: options.piEnvironment }),
-            ...(options.clock === undefined ? {} : { now: options.clock })
-          })
+          dataRoot: options.dataRoot,
+          authorizer: options.authorizer,
+          oarAdapter,
+          ...(options.nativeDataDirectory === undefined
+            ? {}
+            : { nativeDataDirectory: options.nativeDataDirectory }),
+          ...(options.codexHomeDirectory === undefined
+            ? {}
+            : { codexHomeDirectory: options.codexHomeDirectory }),
+          ...(options.codexEnvironment === undefined
+            ? {}
+            : { codexEnvironment: options.codexEnvironment }),
+          ...(options.claudeConfigDirectory === undefined
+            ? {}
+            : { claudeConfigDirectory: options.claudeConfigDirectory }),
+          ...(options.claudeEnvironment === undefined
+            ? {}
+            : { claudeEnvironment: options.claudeEnvironment }),
+          ...(options.piAgentDirectory === undefined
+            ? {}
+            : { piAgentDirectory: options.piAgentDirectory }),
+          ...(options.piEnvironment === undefined
+            ? {}
+            : { piEnvironment: options.piEnvironment }),
+          ...(options.runtimeEnvironmentOverrides === undefined
+            ? {}
+            : { runtimeEnvironmentOverrides: options.runtimeEnvironmentOverrides }),
+          ...(options.metadataTimeoutMs === undefined
+            ? {}
+            : { timeoutMs: options.metadataTimeoutMs }),
+          ...(options.clock === undefined ? {} : { now: options.clock })
         })
       : {
           async inspect() {
@@ -647,7 +676,7 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
           ? ('available' as const)
           : ('not_implemented' as const),
       models:
-        nativeSessions instanceof RuntimeNativeSessionDispatcher
+        modelInspectionService !== undefined
           ? ('available' as const)
           : ('not_implemented' as const),
       interactiveTerminals: interactiveTerminalBackendAvailable
@@ -664,6 +693,11 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
         }
         try {
           await interactiveTerminals.dispose();
+        } catch (error) {
+          failure ??= error;
+        }
+        try {
+          await (modelInspectionService?.dispose() ?? Promise.resolve());
         } catch (error) {
           failure ??= error;
         }

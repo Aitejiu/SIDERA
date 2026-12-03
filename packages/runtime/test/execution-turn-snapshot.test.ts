@@ -382,7 +382,11 @@ describe('W12 native turn snapshot', () => {
   });
 
   it('rejects non-2.x OpenCode versions such as 3.0.0 even when /api/info matches registration', async () => {
-    const run = await makeHarness({}, undefined, 'complete', '3.0.0');
+    const run = await makeHarness();
+    run.db
+      .prepare('UPDATE runtime_installations SET version = ? WHERE runtime_id = ?')
+      .run('v3.0.0', run.runtimeId);
+    run.setInfoVersion('3.0.0');
     const result = await run.runtime.executions.executionTurnSnapshot!(run.executionId);
     expect(result).toMatchObject({
       status: 'unsupported',

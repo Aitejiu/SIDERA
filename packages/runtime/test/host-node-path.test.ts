@@ -38,12 +38,12 @@ describe('trusted host Node launch path', () => {
     const piLauncher = path.join(root, 'pi-node');
     writeFileSync(
       nodeLauncher,
-      '#!/usr/bin/env node\nconsole.log("codex-cli 0.170.0");\n',
+      '#!/usr/bin/env node\nif (process.argv.includes("--help")) console.log("Usage: codex app-server"); else console.log("codex-cli 0.170.0");\n',
       { mode: 0o755 }
     );
     writeFileSync(
       standaloneLauncher,
-      '#!/bin/sh\nprintf "%s\n" "codex-cli 0.169.0-alpha.11.1"\n',
+      '#!/bin/sh\nif [ "$1" = "app-server" ]; then printf "%s\\n" "Usage: codex app-server"; else printf "%s\\n" "codex-cli 0.169.0-alpha.11.1"; fi\n',
       { mode: 0o755 }
     );
     writeFileSync(

@@ -24,12 +24,23 @@ export interface CapabilitySupport {
   readonly constraints: Readonly<Record<string, unknown>>;
 }
 
+export interface RuntimeBrandInfo {
+  readonly name: string;
+  readonly icon: string | null;
+  readonly icons?: {
+    readonly light: string;
+    readonly dark: string;
+  };
+}
+
 export interface RuntimeDescriptor {
   readonly runtimeId: Uuid;
   readonly kind: string;
   readonly displayName: string;
   readonly executablePath?: string;
   readonly version?: string;
+  readonly brand?: RuntimeBrandInfo;
+  readonly suggestedMinVersion?: string;
   readonly capabilities: Readonly<Record<string, CapabilitySupport>>;
 }
 
@@ -307,13 +318,15 @@ export interface RuntimeInstallation {
   readonly kind: string;
   readonly executablePath: string;
   readonly version: string;
+  readonly brand?: RuntimeBrandInfo;
+  readonly suggestedMinVersion?: string;
   readonly capabilities: Readonly<Record<string, CapabilitySupport>>;
   readonly registeredAt: IsoDateTime;
 }
 
 export interface RegisterInstallationRequest {
   readonly executablePath: string;
-  /** Generic runtime kind; opencode and codex have executable adapters. */
+  /** Runtime kind supported by the OAR executable catalog (default 'opencode'). */
   readonly kind?: string;
 }
 
@@ -403,14 +416,42 @@ export interface RuntimeNativeStoreState {
   readonly reasonCode?: string;
 }
 
+export interface RuntimeAccountUsageWindow {
+  readonly id?: string;
+  readonly label: string;
+  readonly usedRatio: number;
+  readonly usedPercent: number;
+  readonly resetsAt?: IsoDateTime;
+  readonly durationMs?: number;
+  readonly scope?:
+    | { readonly kind: 'account' }
+    | { readonly kind: 'model'; readonly name: string }
+    | { readonly kind: 'models'; readonly name: string };
+}
+
+export interface RuntimeAccountUsageSummary {
+  readonly status: 'available' | 'reauth_required' | 'unavailable' | 'unsupported';
+  readonly reasonCode?: string;
+  readonly plan?: string;
+  readonly rateLimited?: boolean;
+  readonly windows: readonly RuntimeAccountUsageWindow[];
+  readonly credits?: {
+    readonly available: boolean;
+    readonly unlimited?: boolean;
+    readonly balance?: string;
+  };
+}
+
 export interface RuntimeNativeStatus {
   readonly runtimeId: Uuid;
   readonly executablePath: string;
   readonly executableVersion: string;
   readonly checkedAt: IsoDateTime;
+  readonly brand?: RuntimeBrandInfo;
   readonly nativeStore?: RuntimeNativeStoreState;
   readonly models: readonly RuntimeNativeModel[];
   readonly auth?: RuntimeNativeAuthState;
+  readonly accountUsage?: RuntimeAccountUsageSummary;
   readonly login?: RuntimeLoginGuidance;
   /** Host-level availability; set by the product route, not by an adapter. */
   readonly loginAction?: {

@@ -54,13 +54,16 @@ import type {
 } from './execution-port.js';
 import type { ManagedProcess, ManagedProcessLease } from './process.js';
 import { OpenCodeProcessManager, type RuntimeProcessSpawner } from './process.js';
-import { defaultNativeDataDirectory, nativeDatabasePath } from './native-status.js';
+import {
+  OarModelInspectionService,
+  defaultNativeDataDirectory,
+  nativeDatabasePath
+} from './oar/index.js';
 import { RuntimeStore, type RuntimeSessionRow } from './store.js';
 import type { RuntimeNativeFacade } from './native-facade.js';
 import { CodexNativeService } from './codex-service.js';
 import { ClaudeNativeService } from './claude-service.js';
 import { PiNativeService } from './pi-service.js';
-import { ModelInspectionService } from './model-inspection.js';
 import {
   nativeToPublicRules,
   permissionRevision,
@@ -370,7 +373,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
   readonly #moveConfirmTimeoutMs: number;
   readonly #moveConfirmIntervalMs: number;
   readonly #sessionSwitchTimeoutMs: number;
-  readonly #modelInspection: ModelInspectionService;
+  readonly #modelInspection: OarModelInspectionService;
   readonly #inFlight = new Set<{ readonly promise: Promise<void>; readonly resolve: () => void }>();
   #closing = false;
   #disposePromise: Promise<void> | undefined;
@@ -393,17 +396,15 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     this.#moveConfirmTimeoutMs = options.moveConfirmTimeoutMs ?? 10_000;
     this.#moveConfirmIntervalMs = Math.max(1, options.moveConfirmIntervalMs ?? 100);
     this.#sessionSwitchTimeoutMs = Math.max(1, options.sessionSwitchTimeoutMs ?? 10_000);
-    this.#modelInspection = new ModelInspectionService({
-      processManager: this.#processManager,
-      runtimeId: this.#runtimeId,
-      dataRoot: this.#dataRoot,
-      secretReader: this.#secretReader,
+    this.#modelInspection = new OarModelInspectionService({
+      store: this.#store,
       authorizer: this.#authorizer,
-      now: this.#now,
-      metadataTimeoutMs: this.#metadataTimeoutMs,
-      metadataPollIntervalMs: this.#metadataPollIntervalMs,
-      isClosing: () => this.#closing || this.#processManager.isClosing(),
-      ...(this.#fetchImpl === undefined ? {} : { fetchImpl: this.#fetchImpl })
+      secretReader: this.#secretReader,
+      ...(this.#nativeDataDirectory === undefined
+        ? {}
+        : { nativeDataDirectory: this.#nativeDataDirectory }),
+      timeoutMs: this.#metadataTimeoutMs,
+      now: this.#now
     });
   }
 
@@ -544,7 +545,7 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
     return this.#track(() => this.#getPreparationResources(preparationId));
   }
 
-  async inspectModels(request: Parameters<ModelInspectionService['inspect']>[0]) {
+  async inspectModels(request: Parameters<OarModelInspectionService['inspect']>[0]) {
     return this.#track(() => this.#modelInspection.inspect(request));
   }
 
@@ -4556,7 +4557,7 @@ export class RuntimeNativeSessionDispatcher
     return this.#facade(preparation.runtimeId).getPreparationResources(preparationId);
   }
 
-  async inspectModels(request: Parameters<ModelInspectionService['inspect']>[0]) {
+  async inspectModels(request: Parameters<OarModelInspectionService['inspect']>[0]) {
     this.#assertOpen();
     const installation = this.#options.store.getInstallation(request.runtimeId);
     if (installation !== undefined) assertExecutionSupported(installation);

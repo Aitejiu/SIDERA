@@ -1,6 +1,6 @@
 # Runtime 接入模块
 
-更新：2026-11-25（S1 包外 Mac 验证；W08 A1/A2 工程验收仍有效）。公共包 `@workbench/runtime`。
+更新：2026-12-03（OAR-1 依赖接入、14 类 CLI 发现/登记与统一 OAR 原生状态/模型/配额检查；W08 A1/A2 与 S1 包外验证仍有效，Session/Execution 切至 OAR 留 OAR-2）。公共包 `@workbench/runtime`。
 
 ## 所有权
 
@@ -15,7 +15,7 @@
 - `RuntimeExecutionGateway`：`start`、`getOperation`、`observe`、`events`、`interrupt`、`replyApproval`、`reconcile`、可选 `reconcileExisting`、`moveSession`、`verifySessionMove`。聊天与无聊天宿主共用这一个入口；`reconcileExisting` 是启动核对用的严格无启动路径，只使用当前 manager 中已核实存在且身份匹配的 owned 原进程，不创建 facade/进程/Session、不读凭据、不 prompt/stop/wake；无端口/身份不可证/持续读取失败保留原持久身份和 claim 并记 unknown，关闭或执行身份换代后的迟到响应不写入。显式 `reconcile` 与 HTTP 路由保持原语义。`moveSession` 保留 legacy 两参数入口；`moveSessionForAttempt` 把 Chat operationId 作为非授权 attempt 身份与独立 reservation 一起保存，Runtime 按真实 POST 前后阶段返回 confirmed/refused/unresolved。成功 completion 与目录、reservation 清理同事务写一条 latest move receipt；新 reservation 原子 supersede 旧 receipt。`verifySessionMove` 先授权，再只接受原 attempt 的精确 pending reservation 或精确 completion receipt，返回窄 move 事实；目录相等/同 from-target/旧无绑定行/迟到 attempt 都不能确认，不发送 mutation、不返回通用 Session DTO。
 - `RuntimeNativeSessionService`：`prepare`、`createSession`、`getSession`、`reconcileSession`、`moveSession`、`verifyMove`、`dispose`。
 - `RuntimeModule.close()`：释放本模块 owned 的 native 进程；并发/重复调用共享同一结果，未配置 Native 时是无副作用 no-op。
-- `RuntimeModule.models.inspect(request)`：W07 A1 的显式 metadata inspection。它在同一 owned process manager/lease 上观察指定 Runtime 的 provider/chat model/variant snapshot，可选选定模型三态；不创建 Session、preparation 或 prompt。无 credential 时零 SecretReader；有 credential 时先授权 `model.inspect`，再以 `credential-check` 读取该 ref，秘密只进入 child env。
+- `RuntimeModule.models.inspect(request)`：基于 `@botiverse/oar` 的统一显式 metadata inspection（`OarModelInspectionService`），覆盖全部 14 类可执行 CLI 运行时。先校验入参并授权 `model.inspect`（未注入 authorizer 时 fail-closed），再观察目标安装的 provider/model/variant snapshot 与可选三态 selection，不创建 Session、preparation 或 prompt。无 `credentialId` 时零 SecretReader；提供 `credentialId`（须同时指定 `providerId`）时按运行时 `credentials.env` 声明定位受控环境变量名，以 `purpose: 'credential-check'` 读取秘密并仅注入本次 `listModels` 的临时环境覆盖，绝不落盘、入日志或进入 DTO。`RuntimeModule.close()` 排空在途 inspection 调用。
 - `ResolvedExecutionSettings`、`RuntimeExecutionRequest`、`ExecutionStartReceipt`、`ExecutionSnapshot`、`ExecutionEvent`、`StopReceipt` 等。
 - `resource-content` 公开纯 ABI：`validateSkillPackage`、`validateMcpDefinition`、Skill manifest/read 类型与 MCP definition/read 类型；Catalog 复用同一实现，不安装第二个 frontmatter 解析器。
 - `RuntimeResourceReader`、`RuntimeResourceReadContext`、`RuntimeResourceSelection`：宿主注入的版本化正文读取端口。`nativeSessions.prepare` 在非空资源绑定时，以已授权的精确 pins 读取正文；空资源不依赖 reader。
@@ -24,9 +24,9 @@ W01 默认 gateway 明确返回 `runtime_unavailable` / `not_implemented`，不�
 
 ## 依赖与副作用
 
-- 允许依赖：Node 标准库、下层原生适配器、精确 `yaml: 2.9.1`（仅共享 Skill frontmatter 解析）。
-- 禁止依赖：catalog、chat、server、web。
-- 公共导入不得读取秘密、启动原生进程或访问数据库。headless 宿主测试覆盖导入和组合。
+- 允许依赖：Node 标准库、下层原生适配器、精确 `yaml: 2.9.1`（仅共享 Skill frontmatter 解析）、锁定 `@botiverse/oar@0.143.0`（按需子路径 `@botiverse/oar/runtimes/<id>`、`@botiverse/oar/brands`、`@botiverse/oar/capabilities`、`@botiverse/oar/suggested-versions` 懒加载）。
+- 禁止依赖：catalog、chat、server、web；同时 `apps/web` 禁止直接导入 `@botiverse/oar`（由 `scripts/check-boundaries.mjs` 强制）。
+- 公共导入不得读取秘密、启动原生进程、触发网络请求或访问数据库。headless 宿主与边界测试覆盖导入和组合。
 
 ## W08 A1/A2 共享资源 ABI 与原生交付
 
@@ -73,7 +73,18 @@ W01 默认 gateway 明确返回 `runtime_unavailable` / `not_implemented`，不�
 
 W02 的 OpenCode 协议探针位于 `src/adapters/opencode`。探针代码和证据不放公共入口的默认导入路径，避免导入模块即探测安装。
 
-### W04A 安装、准备与 owned Session
+### OAR-1 统一 14 类运行时发现、显式登记、原生状态与模型检查
+
+- **运行时目录与静态元数据（`src/oar/catalog.ts`）**：统一收录 `@botiverse/oar@0.143.0` 的全部 14 种可执行 CLI 运行时（`opencode`、`codex`、`claude`、`pi`、`antigravity`/`agy`、`kimi`、`grok`、`qwen`、`dsh`、`factory`/`droid`、`qoder`/`qodercli`、`codebuddy`、`devin`、`bottega`），从 `@botiverse/oar/brands` 与 `@botiverse/oar/suggested-versions` 导出非秘密 `brand`、`suggestedMinVersion`、`minVersion` 与 `OAR_<ID>_BIN` 覆盖变量。
+- **被动零执行本机发现（`src/discovery.ts`）**：`LocalRuntimeDiscovery.discover()` 覆盖全部 14 类 CLI 的标准二进制名及已知 macOS/Linux 官方安装落点（含 Codex macOS App bundle 与 Claude Desktop 缓存 bundle），全部 14 类报告 `adapter.status = 'available'`。严格维持零执行硬约束：绝不运行任何发现的二进制（`version` 固定 `null`）、不读凭据、不建登记/进程；跳过项目/工作树内、非普通或无 `X_OK` 文件，按 `kind + realpath` 去重且同种运行时多份不同路径安装独立保留，仅对 PATH 缺失名称执行一次有界缓存的登录 Shell 补全。
+- **显式安装登记与真实能力映射（`src/installations.ts`）**：`OarInstallationRegistry`（保留 `OpenCodeInstallationRegistry` 导出别名）支持登记全部 14 类 `kind`（未知 kind 报 `unsupported_runtime_kind`），通过可注入的 `OarRuntimeAdapter.probeInstallation`（默认调用 OAR `runtime.installation({ env })`，以隔离最小环境 + 对应 `OAR_<ID>_BIN` 探测精确路径；Pi 在可选 SDK 缺失导致 `dependency_missing` 时回退到受控 `--version` 探针，并保留 `probeVersion` 测试桩）验证安装。能力矩阵由 `@botiverse/oar/capabilities`（`installedSessionCapabilities`）派生：`approvals` 统一报告 `{ status: 'unsupported', reasonCode: 'oar_noninteractive_permissions' }`；`move` 仅在支持跨 `cwd` `resume` 的运行时（`codex`、`claude`）报告 `supported`，其余报告 `oar_resume_cwd_unsupported`；`resources` 在 `mcpTransports` 非空时报告 `supported`；`interactiveTerminal` 维持既有 `projectInteractiveTerminalCapability`；版本不满足下限的安装保持可见并标记 `*_version_unsupported` 能力。保留 `openCodeAdapterVersionSupported` 供 OAR-2 切换前的遗留 `process.ts` / `native-service.ts` 编译兼容。
+- **统一原生状态、配额窗口与登录计划（`src/oar/native-status-service.ts`、`src/oar/environment.ts`、`src/oar/adapter.ts`）**：`OarNativeStatusService` 替代原四套手写 `native-status*.ts` 与路由器，覆盖全部 14 类运行时：
+  - `inspect` / `planLogin` 在查询 store 与 OAR 之前先执行 `native.status` / `native.login` 授权，未注入 `authorizer` 时 fail-closed。
+  - 环境构造隔离父进程环境（`DefaultOarRuntimeAdapter` 显式清空未声明的 `process.env` 键），支持 `nativeDataDirectory`（继续拒绝非空 `OPENCODE_DB` → `native_db_override_unsupported`）、`codexHomeDirectory`、`claudeConfigDirectory`（无 profile 但显式提供 env auth 时仅在受控临时目录探测并在 `finally` 清理）、`piAgentDirectory`（拒绝普通相对路径 → `pi_agent_dir_relative`；provider 列表走 `createPiProviderAuth({ authPath, modelsPath })`）与通用 `runtimeEnvironmentOverrides`。OpenCode v2 的 `createOpencodeProviderAuth` 保证在 `finally` 中 `close()`。
+  - 统一映射 OAR `authStatus`、`providers`、`listModels` 与 `accountUsage`（`limitResetDetails: false`）：绝不把 `unknown` 误判为 `absent`，绝不在 DTO/错误中泄露 token、邮箱、显示名或账号 ID；可选投影脱敏后的 `accountUsage`（配额窗口使用率与重置时间）和 `brand`；`planLogin` 与 `login` 指引使用 shell-quoted 安全展示文案且剔除敏感环境变量，外部凭据运行时（如 `dsh`、`bottega`）明确拒绝 `native_login_unsupported`。
+- **统一模型检查（`src/oar/model-inspection-service.ts`）**：`OarModelInspectionService` 替代旧 `model-inspection.ts`，支持全部 14 类运行时，`model.inspect` 授权先于 `store` 查询与 `credential-check` 秘密读取；凭据仅注入临时 `listModels` 环境覆盖，从不落盘或进入返回对象，并返回 `observed | unconfirmed | unsupported` 状态与可选 `matched | mismatch | unverified` 三态 `selection`。
+
+### W04A 安装、准备与 owned Session（历史基线，执行链留 OAR-2 切换）
 
 - `RuntimeInstallationRegistry` 显式登记绝对可执行路径并只调用 `--version`；不扫盘、不复制 binary、不隐式拉起 server。`kind` 为通用字符串，当前仅 `opencode`，其他 kind 在 probe/进程前拒绝。`RuntimeRegistry` 会列出静态 adapter 与已登记安装。显式重复登记会重新探测同一路径；同路径升级更新原 runtimeId/version，失败则保留旧登记。
 - `RuntimeModule.nativeStatus` / `OpenCodeNativeStatusService` 是选定安装的有界账号元数据端口：只按已登记 executable 运行 `opencode models --standalone` 与 `opencode auth list --standalone`，返回 store 状态、模型引用、最多连接数和固定 login 文案，不返回凭据值/完整 DTO，不执行登录、prompt 或 provider。`nativeDataDirectory` 表示 OpenCode 消费的 XDG_DATA_HOME 根（HOME-only 为 `$HOME/.local/share`），数据库为 `<root>/opencode/opencode.db`；任何非空 `OPENCODE_DB` 覆盖（绝对/相对/`:memory:`）在本构建明确拒绝为 `native_db_override_unsupported`，status 与 preparation 同判且均不启动 Native 子进程，preparation 在读取角色资源/MCP 秘密前即拒绝；不切换账本、不读个人库。宿主注入的 `nativeDataDirectory` 即 XDG_DATA_HOME 根，优先于环境中的 `XDG_DATA_HOME`/HOME 并按原值使用，不解释或覆盖 `OPENCODE_DB`；缺失/不可读/不支持时不得静默创建或切换数据库。多条连接表示存在本机凭据并由 Native 解析当前账号，不按第一条猜测。

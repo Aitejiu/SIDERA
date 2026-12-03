@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { execFile } from 'node:child_process';
 import path from 'node:path';
-import { promisify } from 'node:util';
+
+import type { AvailableInstallation, SessionCapabilityDeclaration } from '@botiverse/oar/capabilities';
 
 import type {
   CapabilitySupport,
@@ -10,10 +10,21 @@ import type {
   RuntimeInstallationRegistry
 } from './contracts.js';
 import { RuntimeModuleError } from './errors.js';
-import { RuntimeStore } from './store.js';
 import { trustedNodeProbeEnvironment } from './host-node-path.js';
-
-const execFileAsync = promisify(execFile);
+import {
+  createDefaultOarRuntimeAdapter,
+  type OarRuntimeAdapter
+} from './oar/adapter.js';
+import {
+  evaluateOarVersionFloor,
+  getOarRuntimeCatalogEntry,
+  isOarRuntimeKind,
+  normalizeRuntimeVersion,
+  stripLeadingV,
+  type OarRuntimeKind,
+  type OarVersionCheckFailure
+} from './oar/catalog.js';
+import { RuntimeStore } from './store.js';
 
 function capability(
   status: CapabilitySupport['status'],
@@ -42,8 +53,13 @@ export function projectInteractiveTerminalCapability(
   installation: RuntimeInstallation,
   backendAvailable: boolean
 ): RuntimeInstallation {
+  const catalog = getOarRuntimeCatalogEntry(installation.kind);
   return {
     ...installation,
+    ...(catalog === undefined ? {} : { brand: catalog.brand }),
+    ...(catalog?.suggestedMinVersion === undefined
+      ? {}
+      : { suggestedMinVersion: catalog.suggestedMinVersion }),
     capabilities: {
       ...installation.capabilities,
       interactiveTerminal: interactiveTerminalCapabilityFor(installation.kind, backendAvailable)
@@ -54,104 +70,90 @@ export function projectInteractiveTerminalCapability(
 export interface InstallationRegistryOptions {
   readonly store: RuntimeStore;
   readonly probeVersion?: (executablePath: string, kind?: string) => Promise<string>;
+  readonly oarAdapter?: OarRuntimeAdapter;
   readonly idFactory?: () => string;
   readonly now?: () => string;
   readonly interactiveTerminalAvailable?: () => boolean;
 }
 
-async function runVersion(executablePath: string, kind?: string): Promise<string> {
-  try {
-    const { stdout } = await execFileAsync(executablePath, ['--version'], {
-      timeout: 10_000,
-      windowsHide: true,
-      ...(kind === 'codex' || kind === 'pi' ? { env: trustedNodeProbeEnvironment() } : {})
-    });
-    const match = stdout.match(/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/);
-    if (!match) throw new Error('version not reported');
-    return `v${match[1]}`;
-  } catch (error) {
-    throw new RuntimeModuleError(
-      'runtime_unavailable',
-      `Could not read the runtime version at '${executablePath}': ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-      'installation_probe_failed'
-    );
-  }
-}
-
+/**
+ * Retained for OAR-1 compile compatibility with legacy OpenCode `process.ts` /
+ * `native-service.ts` until OAR-2 switches session execution to OAR.
+ */
 export function openCodeAdapterVersionSupported(version: string | undefined): boolean {
   const major = Number.parseInt(/^v?(\d+)/.exec(version ?? '')?.[1] ?? '', 10);
   return Number.isInteger(major) && major >= 2;
 }
 
-function capabilitiesFor(kind: string, version?: string): RuntimeInstallation['capabilities'] {
-  if (kind === 'pi') {
+function capabilitiesFromOar(
+  kind: OarRuntimeKind,
+  sessionCaps: SessionCapabilityDeclaration,
+  versionFailure: OarVersionCheckFailure | null
+): RuntimeInstallation['capabilities'] {
+  if (versionFailure !== null) {
+    const constraints = { requiredVersion: versionFailure.requiredVersion };
     return {
       version: capability('supported', 'version-probed'),
-      metadata: capability('supported', 'pi-native-metadata'),
-      session: capability('supported', 'pi-rpc-session'),
-      move: capability('unsupported', 'pi_session_move_unsupported'),
-      execution: capability('supported', 'pi-rpc-turn'),
-      approvals: capability('unsupported', 'pi_approvals_unsupported'),
-      resources: capability('unsupported', 'pi_resources_unsupported')
+      metadata: capability('unsupported', versionFailure.reasonCode, constraints),
+      session: capability('unsupported', versionFailure.reasonCode, constraints),
+      move: capability('unsupported', versionFailure.reasonCode, constraints),
+      execution: capability('unsupported', versionFailure.reasonCode, constraints),
+      approvals: capability('unsupported', 'oar_noninteractive_permissions'),
+      resources: capability('unsupported', versionFailure.reasonCode, constraints)
     };
   }
-  if (kind === 'claude') {
-    return {
-      version: capability('supported', 'version-probed'),
-      metadata: capability('supported', 'claude-native-metadata'),
-      session: capability('supported', 'claude-stream-json-session'),
-      move: capability('unsupported', 'claude_session_move_unsupported'),
-      execution: capability('supported', 'claude-stream-json-turn'),
-      approvals: capability('unsupported', 'claude_approvals_unsupported'),
-      resources: capability('unsupported', 'claude_resources_unsupported')
-    };
-  }
-  if (kind === 'codex') {
-    return {
-      version: capability('supported', 'version-probed'),
-      metadata: capability('supported', 'codex-native-metadata'),
-      session: capability('supported', 'codex-app-server-thread'),
-      move: capability('unsupported', 'codex_session_move_unsupported'),
-      execution: capability('supported', 'codex-app-server-turn'),
-      approvals: capability('unsupported', 'codex_approvals_unsupported'),
-      resources: capability('unsupported', 'codex_resources_unsupported')
-    };
-  }
-  if (kind === 'opencode') {
-    if (!openCodeAdapterVersionSupported(version)) {
-      return {
-        version: capability('supported', 'version-probed'),
-        metadata: capability('unsupported', 'opencode_version_unsupported'),
-        session: capability('unsupported', 'opencode_version_unsupported'),
-        move: capability('unsupported', 'opencode_version_unsupported'),
-        execution: capability('unsupported', 'opencode_version_unsupported'),
-        approvals: capability('unsupported', 'opencode_version_unsupported'),
-        resources: capability('unsupported', 'opencode_version_unsupported')
-      };
-    }
-  }
+
+  const catalog = getOarRuntimeCatalogEntry(kind);
+  const mcpTransports = sessionCaps.mcpTransports ?? [];
+  const hasMcpTransports = mcpTransports.length > 0;
+  const executionConstraints: Record<string, unknown> = {
+    ...(sessionCaps.steer === undefined ? {} : { steer: sessionCaps.steer }),
+    ...(sessionCaps.images === undefined ? {} : { images: sessionCaps.images })
+  };
+  const resourceConstraints: Record<string, unknown> = hasMcpTransports
+    ? {
+        mcpTransports: [...mcpTransports],
+        ...(sessionCaps.refusedSessionOptions?.mcpServerCredentials === undefined
+          ? {}
+          : { mcpServerCredentialsRefused: true }),
+        ...(sessionCaps.refusedSessionOptions?.appendSystemPrompt === undefined
+          ? {}
+          : { appendSystemPromptRefused: true })
+      }
+    : {};
+
   return {
     version: capability('supported', 'version-probed'),
-    metadata: capability('supported', 'w04a'),
-    session: capability('supported', 'w04a'),
-    move: capability('supported', 'w04a'),
-    execution: capability('unconfirmed', 'w04b-pending'),
-    approvals: capability('unconfirmed', 'w04b-pending')
+    metadata: capability('supported', 'oar-native-metadata'),
+    session: capability('supported', 'oar-session'),
+    move: catalog?.supportsCrossCwdResume
+      ? capability('supported', 'oar_cross_cwd_resume')
+      : capability('unsupported', 'oar_resume_cwd_unsupported'),
+    execution: capability('supported', 'oar-execution', executionConstraints),
+    approvals: capability('unsupported', 'oar_noninteractive_permissions'),
+    resources: hasMcpTransports
+      ? capability('supported', 'oar_mcp_transports', resourceConstraints)
+      : capability('unsupported', 'oar_mcp_transports_unsupported')
   };
+}
+
+interface ProbedInstallation {
+  readonly version: string;
+  readonly versionFailure: OarVersionCheckFailure | null;
 }
 
 export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry {
   readonly #store: RuntimeStore;
-  readonly #probeVersion: (executablePath: string, kind?: string) => Promise<string>;
+  readonly #probeVersion: ((executablePath: string, kind?: string) => Promise<string>) | undefined;
+  readonly #oarAdapter: OarRuntimeAdapter;
   readonly #idFactory: () => string;
   readonly #now: () => string;
   readonly #interactiveTerminalAvailable: () => boolean;
 
   constructor(options: InstallationRegistryOptions) {
     this.#store = options.store;
-    this.#probeVersion = options.probeVersion ?? runVersion;
+    this.#probeVersion = options.probeVersion;
+    this.#oarAdapter = options.oarAdapter ?? createDefaultOarRuntimeAdapter();
     this.#idFactory = options.idFactory ?? randomUUID;
     this.#now = options.now ?? (() => new Date().toISOString());
     this.#interactiveTerminalAvailable = options.interactiveTerminalAvailable ?? (() => false);
@@ -162,6 +164,141 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
       installation,
       this.#interactiveTerminalAvailable()
     );
+  }
+
+  async #probe(executablePath: string, kind: OarRuntimeKind): Promise<ProbedInstallation> {
+    if (this.#probeVersion !== undefined) {
+      let version: string;
+      try {
+        version = await this.#probeVersion(executablePath, kind);
+      } catch (error) {
+        if (error instanceof RuntimeModuleError) throw error;
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          `Could not probe the runtime at '${executablePath}'.`,
+          'installation_probe_failed'
+        );
+      }
+      if (!/^v\d+\.\d+\.\d+/.test(version)) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The executable did not report a usable version.',
+          'installation_version_invalid'
+        );
+      }
+      return {
+        version,
+        versionFailure: evaluateOarVersionFloor(kind, version)
+      };
+    }
+
+    let snapshot;
+    try {
+      snapshot = await this.#oarAdapter.probeInstallation(
+        kind,
+        executablePath,
+        trustedNodeProbeEnvironment()
+      );
+    } catch (error) {
+      if (error instanceof RuntimeModuleError) throw error;
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Could not probe the runtime at '${executablePath}': ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+        'installation_probe_failed'
+      );
+    }
+
+    if (snapshot.kind === 'available') {
+      if (snapshot.via !== 'executable') {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          `Runtime '${kind}' did not resolve to the selected executable '${executablePath}'.`,
+          'installation_probe_failed'
+        );
+      }
+      const normalized =
+        snapshot.version === undefined ? undefined : normalizeRuntimeVersion(snapshot.version);
+      if (normalized === undefined) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The executable did not report a usable version.',
+          'installation_version_invalid'
+        );
+      }
+      return {
+        version: normalized,
+        versionFailure: evaluateOarVersionFloor(kind, normalized)
+      };
+    }
+
+    if (snapshot.kind === 'unsupported') {
+      if (snapshot.code === 'version_unsupported') {
+        const normalized =
+          snapshot.installedVersion === undefined
+            ? undefined
+            : normalizeRuntimeVersion(snapshot.installedVersion);
+        if (normalized === undefined) {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            snapshot.reason,
+            'installation_version_invalid'
+          );
+        }
+        return {
+          version: normalized,
+          versionFailure: {
+            reasonCode: `${kind}_version_unsupported`,
+            requiredVersion: snapshot.requiredVersion ?? getOarRuntimeCatalogEntry(kind)?.minVersion ?? 'supported',
+            reason: snapshot.reason
+          }
+        };
+      }
+      if (snapshot.code === 'unrecognized_executable') {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          snapshot.reason,
+          'unrecognized_executable'
+        );
+      }
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        snapshot.reason,
+        'installation_probe_failed'
+      );
+    }
+
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      `Could not find or verify the '${kind}' runtime at '${executablePath}'.`,
+      'installation_probe_failed'
+    );
+  }
+
+  async #capabilitiesFor(
+    kind: OarRuntimeKind,
+    executablePath: string,
+    version: string,
+    versionFailure: OarVersionCheckFailure | null
+  ): Promise<RuntimeInstallation['capabilities']> {
+    let sessionCaps: SessionCapabilityDeclaration = {};
+    if (versionFailure === null) {
+      const available: AvailableInstallation = {
+        kind: 'available',
+        via: 'executable',
+        command: executablePath,
+        version: stripLeadingV(version)
+      };
+      sessionCaps = await this.#oarAdapter.sessionCapabilities(kind, available);
+    }
+    return {
+      ...capabilitiesFromOar(kind, sessionCaps, versionFailure),
+      interactiveTerminal: interactiveTerminalCapabilityFor(
+        kind,
+        this.#interactiveTerminalAvailable()
+      )
+    };
   }
 
   async list(): Promise<readonly RuntimeInstallation[]> {
@@ -178,7 +315,7 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
     }
     const executablePath = path.resolve(request.executablePath);
     const kind = request.kind?.trim() || 'opencode';
-    if (kind !== 'opencode' && kind !== 'codex' && kind !== 'claude' && kind !== 'pi') {
+    if (!isOarRuntimeKind(kind)) {
       throw new RuntimeModuleError(
         'runtime_unavailable',
         `Runtime kind '${kind}' is not supported by this build.`,
@@ -188,24 +325,7 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
     const existing = this.#store.findInstallationByPath(executablePath);
     // An explicit register is also the re-check point for a same-path upgrade.
     // Never return a cached version as if it had just been probed.
-    let version: string;
-    try {
-      version = await this.#probeVersion(executablePath, kind);
-    } catch (error) {
-      if (error instanceof RuntimeModuleError) throw error;
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        `Could not probe the runtime at '${executablePath}'.`,
-        'installation_probe_failed'
-      );
-    }
-    if (!/^v\d+\.\d+\.\d+/.test(version)) {
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        'The executable did not report a usable version.',
-        'installation_version_invalid'
-      );
-    }
+    const { version, versionFailure } = await this.#probe(executablePath, kind);
     if (existing) {
       if (existing.kind !== kind) {
         throw new RuntimeModuleError(
@@ -214,13 +334,7 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
           'runtime_kind_conflict'
         );
       }
-      const capabilities = {
-        ...capabilitiesFor(kind, version),
-        interactiveTerminal: interactiveTerminalCapabilityFor(
-          kind,
-          this.#interactiveTerminalAvailable()
-        )
-      };
+      const capabilities = await this.#capabilitiesFor(kind, executablePath, version, versionFailure);
       if (
         existing.version === version &&
         JSON.stringify(existing.capabilities) === JSON.stringify(capabilities)
@@ -234,18 +348,13 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
       );
       return this.#project(updated ?? existing);
     }
+    const capabilities = await this.#capabilitiesFor(kind, executablePath, version, versionFailure);
     const installation: RuntimeInstallation = {
       runtimeId: this.#idFactory(),
       kind,
       executablePath,
       version,
-      capabilities: {
-        ...capabilitiesFor(kind, version),
-        interactiveTerminal: interactiveTerminalCapabilityFor(
-          kind,
-          this.#interactiveTerminalAvailable()
-        )
-      },
+      capabilities,
       registeredAt: this.#now()
     };
     return this.#project(this.#store.createInstallation(installation));
@@ -264,3 +373,4 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
   }
 }
 
+export { OpenCodeInstallationRegistry as OarInstallationRegistry };

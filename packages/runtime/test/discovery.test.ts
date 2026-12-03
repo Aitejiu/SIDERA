@@ -16,7 +16,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   LocalRuntimeDiscovery,
+  OAR_EXECUTABLE_RUNTIME_KINDS,
   createRuntimeModule,
+  listOarRuntimeCatalog,
   runtimeMigrations,
   type RuntimeDatabase,
   type RuntimeInstallation
@@ -118,7 +120,7 @@ describe('local runtime discovery', () => {
     expect(result.candidates.find((candidate) => candidate.kind === 'claude')).toBeUndefined();
     for (const candidate of result.candidates) {
       expect(candidate.version).toBeNull();
-      expect(candidate.adapter.status).toBe(['opencode', 'codex', 'claude', 'pi'].includes(candidate.kind) ? 'available' : 'not_implemented');
+      expect(candidate.adapter.status).toBe('available');
     }
   });
 
@@ -144,7 +146,10 @@ describe('local runtime discovery', () => {
       loginShellResolver: resolver
     }).discover();
     expect(resolver).toHaveBeenCalledTimes(1);
-    expect(resolver.mock.calls[0]?.[0]).toEqual(['codex', 'claude', 'pi']);
+    const expectedMissing = listOarRuntimeCatalog()
+      .flatMap((entry) => entry.commands)
+      .filter((command) => command !== 'opencode');
+    expect(resolver.mock.calls[0]?.[0]).toEqual(expectedMissing);
     expect(result.candidates.find((candidate) => candidate.kind === 'codex')).toMatchObject({
       source: 'login_shell',
       executablePath: realpathSync(path.join(shellBin, 'codex'))
@@ -227,7 +232,7 @@ describe('local runtime discovery', () => {
     const home = path.join(root, 'home');
     const bin = path.join(root, 'bin');
     const common = path.join(root, 'shared-bin');
-    for (const command of ['opencode', 'codex', 'claude', 'pi']) {
+    for (const command of listOarRuntimeCatalog().flatMap((entry) => entry.commands)) {
       executable(path.join(bin, command));
       executable(path.join(common, command));
     }
@@ -450,5 +455,96 @@ describe('local runtime discovery', () => {
     });
     await runtime.close();
     db.close();
+  });
+
+  it('passively discovers all 14 OAR CLI runtimes without ever executing a candidate binary', async () => {
+    const root = temporaryDirectory();
+    const home = path.join(root, 'home');
+    const bin = path.join(root, 'bin');
+    const sentinel = path.join(root, 'MUST_NOT_EXECUTE');
+    mkdirSync(home, { recursive: true });
+    mkdirSync(bin, { recursive: true });
+
+    const catalog = listOarRuntimeCatalog();
+    expect(catalog.map((entry) => entry.kind)).toEqual([...OAR_EXECUTABLE_RUNTIME_KINDS]);
+    for (const entry of catalog) {
+      const target = path.join(bin, entry.primaryCommand);
+      writeFileSync(
+        target,
+        `#!/bin/sh\necho executed > ${JSON.stringify(sentinel)}\nexit 0\n`,
+        { mode: 0o755 }
+      );
+      chmodSync(target, 0o755);
+    }
+
+    const result = await discovery({
+      platform: 'darwin',
+      homeDirectory: home,
+      projectDirectory: path.join(root, 'project'),
+      env: { HOME: home, PATH: bin },
+      knownLocations: [],
+      knownFiles: [],
+      loginShellResolver: async () => ({ paths: {}, attempted: false })
+    }).discover();
+
+    expect(result.status).toBe('complete');
+    const discoveredKinds = new Set(result.candidates.map((candidate) => candidate.kind));
+    for (const kind of OAR_EXECUTABLE_RUNTIME_KINDS) {
+      expect(discoveredKinds.has(kind)).toBe(true);
+    }
+    for (const candidate of result.candidates) {
+      expect(candidate.version).toBeNull();
+      expect(candidate.adapter.status).toBe('available');
+    }
+    expect(() => realpathSync(sentinel)).toThrow();
+  });
+
+  it('passively scans Claude Desktop cached bundles on macOS without executing binaries', async () => {
+    const root = temporaryDirectory();
+    const home = path.join(root, 'home');
+    const emptyBin = path.join(root, 'empty-bin');
+    mkdirSync(emptyBin, { recursive: true });
+    const cachedClaude = path.join(
+      home,
+      'Library',
+      'Application Support',
+      'Claude',
+      'claude-code',
+      '2.1.322',
+      'build-1',
+      'claude.app',
+      'Contents',
+      'MacOS',
+      'claude'
+    );
+    const sentinel = path.join(root, 'CLAUDE_BUNDLE_RAN');
+    mkdirSync(path.dirname(cachedClaude), { recursive: true });
+    writeFileSync(
+      cachedClaude,
+      `#!/bin/sh\necho ran > ${JSON.stringify(sentinel)}\n`,
+      { mode: 0o755 }
+    );
+    chmodSync(cachedClaude, 0o755);
+
+    const result = await discovery({
+      platform: 'darwin',
+      homeDirectory: home,
+      projectDirectory: path.join(root, 'project'),
+      env: { HOME: home, PATH: emptyBin },
+      knownLocations: [],
+      loginShellResolver: async () => ({ paths: {}, attempted: false })
+    }).discover();
+
+    const claudeCandidate = result.candidates.find(
+      (candidate) =>
+        candidate.kind === 'claude' && candidate.executablePath === realpathSync(cachedClaude)
+    );
+    expect(claudeCandidate).toMatchObject({
+      kind: 'claude',
+      source: 'mac_app_bundle',
+      version: null,
+      adapter: { status: 'available' }
+    });
+    expect(() => realpathSync(sentinel)).toThrow();
   });
 });

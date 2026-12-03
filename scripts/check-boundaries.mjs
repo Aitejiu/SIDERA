@@ -65,6 +65,7 @@ const WEB_FORBIDDEN_EXTERNALS = [
   'better-sqlite3',
   'opencode',
   '@opencode/',
+  '@botiverse/oar',
   'node:'
 ];
 

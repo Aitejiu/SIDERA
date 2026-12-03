@@ -3,16 +3,17 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 
 import { PiNativeService } from '../src/pi-service.js';
 import {
   LocalOwnerRuntimeAuthorizer,
-  PiNativeStatusService,
+  OarNativeStatusService,
   RuntimeStore,
   createRuntimeModule,
   runtimeMigrations,
+  type OarRuntimeAdapter,
   type RuntimeChildProcess,
   type RuntimeDatabase,
   type RuntimeInstallation,
@@ -231,19 +232,49 @@ function fakePi(options: {
   return { spawner, records, prompts };
 }
 
+function mockPiOarAdapter(overrides: Partial<OarRuntimeAdapter> = {}): OarRuntimeAdapter {
+  return {
+    probeInstallation: vi.fn(async (_kind, executablePath) => ({
+      kind: 'available' as const,
+      via: 'executable' as const,
+      command: executablePath,
+      version: '1.5.2'
+    })),
+    sessionCapabilities: vi.fn(async () => ({ mcpTransports: ['stdio', 'http'] })),
+    credentialsOf: vi.fn(async () => undefined),
+    authStatus: vi.fn(async () => undefined),
+    providers: vi.fn(async () => [
+      { providerId: PROVIDER, configured: true, methods: [] }
+    ]),
+    listModels: vi.fn(async () => ({
+      kind: 'ok' as const,
+      models: [
+        {
+          id: `${PROVIDER}/${MODEL}`,
+          displayName: 'Synthetic',
+          defaultEffort: 'high',
+          effortLevels: ['off', 'minimal', 'low', 'medium', 'high']
+        }
+      ]
+    })),
+    accountUsage: vi.fn(async () => undefined),
+    ...overrides
+  };
+}
+
 function statusService(
   root: string,
-  spawner: RuntimeProcessSpawner,
+  oarAdapter: OarRuntimeAdapter,
   configDir: string,
   environment?: Record<string, string>
 ) {
-  return new PiNativeStatusService({
+  return new OarNativeStatusService({
     store: store(),
     dataRoot: path.join(root, 'runtime'),
     authorizer: new LocalOwnerRuntimeAuthorizer(),
     piAgentDirectory: configDir,
     ...(environment === undefined ? {} : { piEnvironment: environment }),
-    processSpawner: spawner
+    oarAdapter
   });
 }
 
@@ -473,13 +504,14 @@ describe('Pi installation identity', () => {
       });
       expect(installation.kind).toBe('pi');
       expect(installation.version).toBe('v1.5.2');
+      expect(installation.brand?.name).toBe('Pi');
       expect(installation.capabilities).toMatchObject({
         metadata: { status: 'supported' },
         session: { status: 'supported' },
         execution: { status: 'supported' },
-        move: { status: 'unsupported' },
-        approvals: { status: 'unsupported' },
-        resources: { status: 'unsupported' }
+        move: { status: 'unsupported', reasonCode: 'oar_resume_cwd_unsupported' },
+        approvals: { status: 'unsupported', reasonCode: 'oar_noninteractive_permissions' },
+        resources: { status: 'supported', reasonCode: 'oar_mcp_transports' }
       });
       await expect(
         runtime.installations.register({ executablePath: '/opt/other', kind: 'unknown-runtime' })
@@ -491,21 +523,23 @@ describe('Pi installation identity', () => {
   });
 });
 
-describe('Pi native account and catalog metadata', () => {
-  it('reads typed readiness and per-model thinking levels without exposing the model object', async () => {
+describe('Pi OAR native account and catalog metadata', () => {
+  it('reads typed per-provider readiness and per-model effort levels via OAR', async () => {
     const root = temp();
     const agent = path.join(root, 'agent');
     mkdirSync(agent, { recursive: true });
-    const { spawner, records } = fakePi();
-    const status = await statusService(root, spawner, agent).inspect({
+    const adapter = mockPiOarAdapter();
+    const status = await statusService(root, adapter, agent).inspect({
       runtimeId: RUNTIME_ID,
       providerId: PROVIDER
     });
     expect(status.nativeStore).toEqual({ status: 'ready' });
+    expect(status.brand?.name).toBe('Pi');
     expect(status.auth).toEqual({
       providerId: PROVIDER,
       status: 'present',
-      reasonCode: 'native_account_present'
+      reasonCode: 'native_connection_present',
+      connectionCount: 1
     });
     expect(status.login).toBeUndefined();
     expect(status.models).toEqual([{
@@ -516,55 +550,61 @@ describe('Pi native account and catalog metadata', () => {
       efforts: ['off', 'minimal', 'low', 'medium', 'high'],
       catalogSource: 'live'
     }]);
-    expect(JSON.stringify(status)).not.toContain('baseUrl');
-    expect(records.some((args) => args[0] === 'auth')).toBe(true);
-    expect(records.find((args) => args[0] === 'auth')).toEqual([
-      'auth', 'check', '--provider', PROVIDER, '--json', '--no-refresh'
-    ]);
-    expect(records.some((args) => args.includes('--no-session'))).toBe(true);
+    expect(adapter.providers).toHaveBeenCalledWith(
+      'pi',
+      expect.objectContaining({ command: '/opt/pi', version: '1.5.2' }),
+      expect.objectContaining({ resolve: false, piAgentDirectory: agent })
+    );
   });
 
-  it('does not invent a login for an unrecognized provider or a malformed auth reply', async () => {
+  it('does not invent a login for an unrecognized provider or a failed provider read', async () => {
     const root = temp();
     const agent = path.join(root, 'agent');
     mkdirSync(agent, { recursive: true });
-    const unknown = fakePi();
-    const unknownStatus = await statusService(root, unknown.spawner, agent).inspect({
+    const unknownStatus = await statusService(root, mockPiOarAdapter(), agent).inspect({
       runtimeId: RUNTIME_ID,
       providerId: 'no-such-provider'
     });
     expect(unknownStatus.auth).toMatchObject({
       providerId: 'no-such-provider',
       status: 'unknown',
-      reasonCode: 'native_provider_unrecognized'
+      reasonCode: 'native_provider_unconfirmed'
     });
     expect(unknownStatus.login).toBeUndefined();
 
-    const malformed = fakePi({ authOutput: 'not json' });
-    const malformedStatus = await statusService(root, malformed.spawner, agent).inspect({
+    const failedStatus = await statusService(
+      root,
+      mockPiOarAdapter({
+        providers: async () => {
+          throw new Error('auth unavailable');
+        }
+      }),
+      agent
+    ).inspect({
       runtimeId: RUNTIME_ID,
       providerId: PROVIDER
     });
-    expect(malformedStatus.auth).toMatchObject({
+    expect(failedStatus.auth).toMatchObject({
       providerId: PROVIDER,
-      status: 'unknown',
-      reasonCode: 'native_account_unconfirmed'
+      status: 'unknown'
     });
-    expect(malformedStatus.login).toBeUndefined();
+    expect(failedStatus.login).toBeUndefined();
   });
 
-  it('keeps every native model identity and still reads the tail model effort levels', async () => {
+  it('keeps every native model identity across a large catalog', async () => {
     const root = temp();
     const agent = path.join(root, 'agent');
     mkdirSync(agent, { recursive: true });
     const models = Array.from({ length: 70 }, (_, index) => ({
-      id: `model-${String(index).padStart(2, '0')}`,
-      provider: PROVIDER,
-      name: `Model ${index}`,
-      reasoning: true
+      id: `${PROVIDER}/model-${String(index).padStart(2, '0')}`,
+      displayName: `Model ${index}`,
+      effortLevels: ['off', 'minimal', 'low', 'medium', 'high']
     }));
-    const { spawner } = fakePi({ models });
-    const status = await statusService(root, spawner, agent).inspect({
+    const status = await statusService(
+      root,
+      mockPiOarAdapter({ listModels: async () => ({ kind: 'ok', models }) }),
+      agent
+    ).inspect({
       runtimeId: RUNTIME_ID,
       providerId: PROVIDER
     });
@@ -579,8 +619,8 @@ describe('Pi native account and catalog metadata', () => {
   it('keeps a missing agent directory missing and offers the interactive login path', async () => {
     const root = temp();
     const agent = path.join(root, 'not-created');
-    const { spawner, records } = fakePi();
-    const status = await statusService(root, spawner, agent).inspect({
+    const adapter = mockPiOarAdapter();
+    const status = await statusService(root, adapter, agent).inspect({
       runtimeId: RUNTIME_ID
     });
     expect(status.nativeStore).toEqual({ status: 'missing', reasonCode: 'pi_agent_dir_missing' });
@@ -588,7 +628,8 @@ describe('Pi native account and catalog metadata', () => {
     expect(status.login?.display).toContain("PI_CODING_AGENT_DIR='");
     expect(status.login?.display).toContain("'/opt/pi'");
     expect(status.login?.hint).toContain('/login');
-    expect(records).toEqual([]);
+    expect(adapter.providers).not.toHaveBeenCalled();
+    expect(adapter.listModels).not.toHaveBeenCalled();
   });
 });
 
@@ -693,13 +734,13 @@ describe('Pi profile resolution', () => {
     mkdirSync(selected, { recursive: true });
     mkdirSync(path.join(root, 'workspace'), { recursive: true });
     const { spawner } = fakePi();
-    const status = await new PiNativeStatusService({
+    const status = await new OarNativeStatusService({
       store: store(),
       dataRoot: path.join(root, 'runtime-status'),
       authorizer: new LocalOwnerRuntimeAuthorizer(),
       piAgentDirectory: '~/.pi/second',
       piEnvironment: { HOME: home },
-      processSpawner: spawner
+      oarAdapter: mockPiOarAdapter()
     }).inspect({ runtimeId: RUNTIME_ID, providerId: PROVIDER });
     expect(status.nativeStore).toEqual({ status: 'ready' });
     expect(status.models).toHaveLength(1);
@@ -799,16 +840,18 @@ describe('Pi profile resolution', () => {
     const root = temp();
     mkdirSync(path.join(root, 'workspace'), { recursive: true });
     const { spawner, records } = fakePi();
-    await expect(new PiNativeStatusService({
+    const adapter = mockPiOarAdapter();
+    await expect(new OarNativeStatusService({
       store: store(),
       dataRoot: path.join(root, 'runtime-status'),
       authorizer: new LocalOwnerRuntimeAuthorizer(),
       piAgentDirectory: 'relative-profile',
       piEnvironment: { HOME: path.join(root, 'home') },
-      processSpawner: spawner
+      oarAdapter: adapter
     }).inspect({ runtimeId: RUNTIME_ID, providerId: PROVIDER })).rejects.toMatchObject({
       reasonCode: 'pi_agent_dir_relative'
     });
+    expect(adapter.providers).not.toHaveBeenCalled();
     const native = new PiNativeService({
       store: store(),
       runtimeId: RUNTIME_ID,

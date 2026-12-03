@@ -7,12 +7,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   LocalOwnerRuntimeAuthorizer,
-  OpenCodeNativeStatusService,
+  OarNativeStatusService,
   createRuntimeModule,
   defaultNativeDataDirectory,
   nativeDatabasePath,
   RuntimeStore,
   runtimeMigrations,
+  type OarRuntimeAdapter,
   type RuntimeDatabase,
   type RuntimeInstallation,
   type RuntimeProcessSpawner,
@@ -35,7 +36,7 @@ function nativeData(root: string): string {
   return data;
 }
 
-function store(root: string, version = 'v2.3.2'): RuntimeStore {
+function store(version = 'v2.3.2'): RuntimeStore {
   const db = new Database(':memory:');
   for (const migration of runtimeMigrations) {
     for (const statement of migration.statements) db.exec(statement);
@@ -59,6 +60,24 @@ function authorizer() {
   };
 }
 
+function mockAdapter(overrides: Partial<OarRuntimeAdapter> = {}): OarRuntimeAdapter {
+  return {
+    probeInstallation: vi.fn(async (_kind, executablePath) => ({
+      kind: 'available' as const,
+      via: 'executable' as const,
+      command: executablePath,
+      version: '2.3.2'
+    })),
+    sessionCapabilities: vi.fn(async () => ({ mcpTransports: ['stdio', 'http'] })),
+    credentialsOf: vi.fn(async () => undefined),
+    authStatus: vi.fn(async () => undefined),
+    providers: vi.fn(async () => []),
+    listModels: vi.fn(async () => ({ kind: 'ok' as const, models: [] })),
+    accountUsage: vi.fn(async () => undefined),
+    ...overrides
+  };
+}
+
 afterEach(() => {
   for (const directory of temporaryDirectories.splice(0)) {
     rmSync(directory, { recursive: true, force: true });
@@ -74,14 +93,14 @@ describe('OpenCode version capabilities', () => {
       dataRoot: path.join(temporaryDirectory(), 'runtime'),
       secretReader: { async read() { throw new Error('unused'); } },
       authorizer: new LocalOwnerRuntimeAuthorizer(),
-      probeVersion: async () => 'v1.19.5'
+      probeVersion: async () => 'v1.17.0'
     });
     try {
       const installation = await runtime.installations.register({
-        executablePath: '/opt/opencode-1.19.5',
+        executablePath: '/opt/opencode-1.17.0',
         kind: 'opencode'
       });
-      expect(installation.version).toBe('v1.19.5');
+      expect(installation.version).toBe('v1.17.0');
       expect(installation.capabilities.execution).toMatchObject({
         status: 'unsupported',
         reasonCode: 'opencode_version_unsupported'
@@ -149,7 +168,7 @@ describe('OpenCode preparation revalidation', () => {
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
       expect(secretStarted).toBe(true);
-      version = 'v1.19.5';
+      version = 'v1.17.0';
       await runtime.installations.register({
         executablePath: path.join(root, 'opencode'),
         kind: 'opencode'
@@ -175,10 +194,12 @@ describe('OpenCode unsupported version side effects', () => {
     const db = new Database(':memory:');
     for (const migration of runtimeMigrations) for (const statement of migration.statements) db.exec(statement);
     const secretReads = { count: 0 };
+    const adapter = mockAdapter();
     const runtime = createRuntimeModule({
       database: db as unknown as RuntimeDatabase,
       dataRoot: path.join(root, 'runtime'),
-      probeVersion: async () => 'v1.19.5',
+      oarAdapter: adapter,
+      probeVersion: async () => 'v1.17.0',
       secretReader: {
         async read(_context, credentialId) {
           secretReads.count += 1;
@@ -211,16 +232,18 @@ describe('OpenCode unsupported version side effects', () => {
         reasonCode: 'opencode_version_unsupported'
       });
       await expect(
-        runtime.nativeSessions.inspectModels({
+        runtime.models.inspect({
           runtimeId: installation.runtimeId,
           scopeId: request.scopeId,
           workspaceDirectory: workspace,
-          providerId: 'opencode-go'
+          providerId: 'opencode-go',
+          credentialId: '33333333-3333-4333-8333-333333333333'
         })
       ).rejects.toMatchObject({
         reasonCode: 'opencode_version_unsupported'
       });
       expect(secretReads.count).toBe(0);
+      expect(adapter.listModels).not.toHaveBeenCalled();
       expect(existsSync(path.join(root, 'runtime', installation.runtimeId))).toBe(false);
     } finally {
       await runtime.close();
@@ -229,7 +252,7 @@ describe('OpenCode unsupported version side effects', () => {
   });
 });
 
-describe('native OpenCode account metadata', () => {
+describe('OAR native OpenCode account metadata', () => {
   it('uses the XDG data root OpenCode actually consumes, including HOME-only macOS', () => {
     expect(defaultNativeDataDirectory({ HOME: '/tmp/example-home' }, 'darwin', '/tmp/example-home')).toBe('/tmp/example-home/.local/share');
     expect(defaultNativeDataDirectory({ XDG_DATA_HOME: '/tmp/example-xdg' }, 'darwin', '/tmp/example-home')).toBe('/tmp/example-xdg');
@@ -243,13 +266,13 @@ describe('native OpenCode account metadata', () => {
     const root = temporaryDirectory();
     const emptyData = path.join(root, 'empty-data');
     mkdirSync(emptyData, { recursive: true });
-    const execFileImpl = vi.fn();
-    const service = new OpenCodeNativeStatusService({
-      store: store(root),
+    const adapter = mockAdapter();
+    const service = new OarNativeStatusService({
+      store: store(),
       dataRoot: path.join(root, 'runtime'),
       authorizer: authorizer(),
       nativeDataDirectory: emptyData,
-      execFileImpl
+      oarAdapter: adapter
     });
     const status = await service.inspect({
       runtimeId: '11111111-1111-4111-8111-111111111111'
@@ -261,17 +284,19 @@ describe('native OpenCode account metadata', () => {
     expect(status.auth).toBeUndefined();
     expect(status.models).toEqual([]);
     expect(status.login?.display).toContain("'/opt/test bin/opencode' auth login");
-    expect(execFileImpl).not.toHaveBeenCalled();
+    expect(adapter.listModels).not.toHaveBeenCalled();
+    expect(adapter.providers).not.toHaveBeenCalled();
   });
 
-  it('marks an OpenCode version without the adapter protocol as unsupported without offering login', async () => {
+  it('marks an OpenCode version below the OAR floor as unsupported without offering login', async () => {
     const root = temporaryDirectory();
-    const service = new OpenCodeNativeStatusService({
-      store: store(root, 'v1.19.5'),
+    const adapter = mockAdapter();
+    const service = new OarNativeStatusService({
+      store: store('v1.17.0'),
       dataRoot: path.join(root, 'runtime'),
       authorizer: authorizer(),
       nativeDataDirectory: nativeData(root),
-      execFileImpl: vi.fn()
+      oarAdapter: adapter
     });
     const status = await service.inspect({
       runtimeId: '11111111-1111-4111-8111-111111111111',
@@ -283,36 +308,37 @@ describe('native OpenCode account metadata', () => {
     });
     expect(status.login).toBeUndefined();
     expect(status.models).toEqual([]);
+    expect(adapter.listModels).not.toHaveBeenCalled();
     expect(existsSync(path.join(root, 'runtime'))).toBe(false);
   });
 
   it('returns models and a single native connection as present without secret material', async () => {
     const root = temporaryDirectory();
     const auth = authorizer();
-    const execFileImpl = vi.fn(async (_file: string, args: readonly string[]) => {
-      if (args[0] === 'models') {
-        return { stdout: 'synth-native/l0-test\nopencode/free\n', stderr: '' };
-      }
-      return {
-        stdout: JSON.stringify([
-          {
-            id: 'synth-native',
-            connections: [{ type: 'credential', id: 'c1', label: 'not-a-secret', method: 'key' }]
-          }
-        ]),
-        stderr: ''
-      };
+    const adapter = mockAdapter({
+      providers: vi.fn(async () => [
+        {
+          providerId: 'synth-native',
+          name: 'Synthetic',
+          configured: true,
+          methods: [{ type: 'api_key' as const, label: 'API key' }]
+        }
+      ]),
+      listModels: vi.fn(async () => ({
+        kind: 'ok' as const,
+        models: [
+          { id: 'synth-native/l0-test', displayName: 'L0 Test', default: true },
+          { id: 'opencode/free', displayName: 'Free' }
+        ]
+      }))
     });
-    const service = new OpenCodeNativeStatusService({
-      store: store(root),
+    const service = new OarNativeStatusService({
+      store: store(),
       dataRoot: path.join(root, 'runtime'),
       authorizer: auth,
       nativeDataDirectory: nativeData(root),
-      providerDefinitions: {
-        'synth-native': { npm: '@ai-sdk/openai-compatible', models: { 'l0-test': {} } }
-      },
       now: () => '2026-11-21T00:00:00.000Z',
-      execFileImpl
+      oarAdapter: adapter
     });
     const status = await service.inspect({
       runtimeId: '11111111-1111-4111-8111-111111111111',
@@ -325,9 +351,21 @@ describe('native OpenCode account metadata', () => {
         providerId: 'synth-native'
       })
     );
+    expect(status.brand?.name).toBe('OpenCode');
     expect(status.models).toEqual([
-      { providerId: 'synth-native', modelId: 'l0-test' },
-      { providerId: 'opencode', modelId: 'free' }
+      {
+        providerId: 'synth-native',
+        modelId: 'l0-test',
+        displayName: 'L0 Test',
+        catalogSource: 'live',
+        isDefault: true
+      },
+      {
+        providerId: 'opencode',
+        modelId: 'free',
+        displayName: 'Free',
+        catalogSource: 'live'
+      }
     ]);
     expect(status.auth).toEqual({
       providerId: 'synth-native',
@@ -336,85 +374,98 @@ describe('native OpenCode account metadata', () => {
       connectionCount: 1
     });
     expect(status.login).toBeUndefined();
-    expect(JSON.stringify(status)).not.toContain('not-a-secret');
   });
 
-  it('distinguishes absence, ambiguity, invalid, unknown and failed queries', async () => {
+  it('distinguishes absence, multiple connections, unconfirmed providers, and failed queries', async () => {
     const root = temporaryDirectory();
-    const runtimeStore = store(root);
-    const run = async (authOutput: string | Error, providerId = 'synth-native') => {
-      const service = new OpenCodeNativeStatusService({
-        store: runtimeStore,
-        dataRoot: path.join(root, 'runtime'),
-        authorizer: authorizer(),
-        nativeDataDirectory: nativeData(root),
-        now: () => '2026-11-21T00:00:00.000Z',
-        execFileImpl: async (_file, args) => {
-          if (args[0] === 'models') return { stdout: 'synth-native/l0-test\n', stderr: '' };
-          if (authOutput instanceof Error) throw authOutput;
-          return { stdout: authOutput, stderr: '' };
-        }
-      });
-      return service.inspect({
-        runtimeId: '11111111-1111-4111-8111-111111111111',
-        providerId
-      });
-    };
+    const runtimeStore = store();
+    const data = nativeData(root);
 
-    const absent = await run('[]');
-    expect(absent.auth?.status).toBe('absent');
-    expect(absent.login?.display).toBe(`XDG_DATA_HOME='${nativeData(root)}' '/opt/test bin/opencode' auth login`);
+    const absentService = new OarNativeStatusService({
+      store: runtimeStore,
+      dataRoot: path.join(root, 'runtime'),
+      authorizer: authorizer(),
+      nativeDataDirectory: data,
+      now: () => '2026-11-21T00:00:00.000Z',
+      oarAdapter: mockAdapter({
+        providers: async () => [{ providerId: 'synth-native', configured: false, methods: [] }],
+        listModels: async () => ({
+          kind: 'ok',
+          models: [{ id: 'synth-native/l0-test' }]
+        })
+      })
+    });
+    const absent = await absentService.inspect({
+      runtimeId: '11111111-1111-4111-8111-111111111111',
+      providerId: 'synth-native'
+    });
+    expect(absent.auth).toMatchObject({ status: 'absent', reasonCode: 'no_native_connection' });
+    expect(absent.login?.display).toBe(`XDG_DATA_HOME='${data}' '/opt/test bin/opencode' auth login`);
     expect(absent.login?.argv).toEqual(['auth', 'login']);
 
-    const ambiguous = await run(
-      JSON.stringify([
-        {
-          id: 'synth-native',
-          connections: [
-            { type: 'credential', id: 'c1' },
-            { type: 'credential', id: 'c2' }
-          ]
-        }
-      ])
-    );
-    expect(ambiguous.auth).toMatchObject({
+    const multipleService = new OarNativeStatusService({
+      store: runtimeStore,
+      dataRoot: path.join(root, 'runtime'),
+      authorizer: authorizer(),
+      nativeDataDirectory: data,
+      oarAdapter: mockAdapter({
+        providers: async () => [
+          { providerId: 'synth-native', configured: true, methods: [] },
+          { providerId: 'synth-native', configured: true, methods: [] }
+        ]
+      })
+    });
+    const multiple = await multipleService.inspect({
+      runtimeId: '11111111-1111-4111-8111-111111111111',
+      providerId: 'synth-native'
+    });
+    expect(multiple.auth).toMatchObject({
       status: 'present',
       reasonCode: 'multiple_native_connections',
       connectionCount: 2
     });
-    expect(ambiguous.login).toBeUndefined();
+    expect(multiple.login).toBeUndefined();
 
-    const invalid = await run(
-      JSON.stringify([
-        {
-          id: 'synth-native',
-          connections: [
-            {
-              type: 'credential',
-              id: 'c1',
-              status: { status: 'needs_auth' }
-            }
-          ]
+    const failedService = new OarNativeStatusService({
+      store: runtimeStore,
+      dataRoot: path.join(root, 'runtime'),
+      authorizer: authorizer(),
+      nativeDataDirectory: data,
+      oarAdapter: mockAdapter({
+        providers: async () => {
+          throw new Error('query failed');
+        },
+        authStatus: async () => {
+          throw new Error('auth query failed');
         }
-      ])
-    );
-    expect(invalid.auth).toMatchObject({ status: 'invalid', reasonCode: 'native_connection_needs_auth' });
-
-    const invalidJson = await run('not json');
-    expect(invalidJson.auth?.status).toBe('unknown');
-
-    const failed = await run(new Error('query failed'));
-    expect(failed.auth).toMatchObject({ status: 'unknown', reasonCode: 'auth_query_failed' });
+      })
+    });
+    const failed = await failedService.inspect({
+      runtimeId: '11111111-1111-4111-8111-111111111111',
+      providerId: 'synth-native'
+    });
+    expect(failed.auth?.status).toBe('unknown');
+    expect(failed.login).toBeUndefined();
   });
 
-  it('rejects an unregistered runtime and unsupported kind without inventing account state', async () => {
+  it('fails closed when authorizer is omitted and rejects unregistered runtimes', async () => {
     const root = temporaryDirectory();
-    const service = new OpenCodeNativeStatusService({
-      store: store(root),
+    const withoutAuthorizer = new OarNativeStatusService({
+      store: store(),
+      dataRoot: path.join(root, 'runtime'),
+      nativeDataDirectory: nativeData(root),
+      oarAdapter: mockAdapter()
+    });
+    await expect(
+      withoutAuthorizer.inspect({ runtimeId: '11111111-1111-4111-8111-111111111111' })
+    ).rejects.toMatchObject({ reasonCode: 'runtime_preparation_denied' });
+
+    const service = new OarNativeStatusService({
+      store: store(),
       dataRoot: path.join(root, 'runtime'),
       authorizer: authorizer(),
       nativeDataDirectory: nativeData(root),
-      execFileImpl: async () => ({ stdout: '', stderr: '' })
+      oarAdapter: mockAdapter()
     });
     await expect(
       service.inspect({ runtimeId: '22222222-2222-4222-8222-222222222222' })
@@ -484,18 +535,22 @@ describe('native account store availability', () => {
     const root = temporaryDirectory();
     const data = nativeData(root);
     chmodSync(path.join(data, 'opencode'), 0o000);
-    const execFileImpl = vi.fn(async () => {
-      throw new Error('must not launch');
-    });
+    const adapter = mockAdapter();
     try {
-      const service = new OpenCodeNativeStatusService({
-        store: store(root), dataRoot: path.join(root, 'runtime'),
-        authorizer: authorizer(), nativeDataDirectory: data, execFileImpl
+      const service = new OarNativeStatusService({
+        store: store(),
+        dataRoot: path.join(root, 'runtime'),
+        authorizer: authorizer(),
+        nativeDataDirectory: data,
+        oarAdapter: adapter
       });
-      const status = await service.inspect({ runtimeId: '11111111-1111-4111-8111-111111111111', providerId: 'opencode-go' });
+      const status = await service.inspect({
+        runtimeId: '11111111-1111-4111-8111-111111111111',
+        providerId: 'opencode-go'
+      });
       expect(status.nativeStore?.status).toBe('unreadable');
       expect(status.login).toBeUndefined();
-      expect(execFileImpl).not.toHaveBeenCalled();
+      expect(adapter.listModels).not.toHaveBeenCalled();
     } finally {
       chmodSync(path.join(data, 'opencode'), 0o700);
     }
@@ -503,15 +558,13 @@ describe('native account store availability', () => {
 
   it('guides login for a truly missing store without launching OpenCode or inventing absence', async () => {
     const root = temporaryDirectory();
-    const execFileImpl = vi.fn(async () => {
-      throw new Error('must not launch');
-    });
-    const service = new OpenCodeNativeStatusService({
-      store: store(root),
+    const adapter = mockAdapter();
+    const service = new OarNativeStatusService({
+      store: store(),
       dataRoot: path.join(root, 'runtime'),
       authorizer: authorizer(),
       nativeDataDirectory: path.join(root, 'missing-native-data'),
-      execFileImpl
+      oarAdapter: adapter
     });
     const status = await service.inspect({
       runtimeId: '11111111-1111-4111-8111-111111111111',
@@ -524,7 +577,7 @@ describe('native account store availability', () => {
     expect(status.models).toEqual([]);
     expect(status.login?.display).toContain('auth login');
     expect(status.auth?.status).toBe('unknown');
-    expect(execFileImpl).not.toHaveBeenCalled();
+    expect(adapter.listModels).not.toHaveBeenCalled();
   });
 });
 
@@ -535,48 +588,19 @@ describe('OPENCODE_DB selection', () => {
     else process.env.OPENCODE_DB = original;
   });
 
-  it('refuses an absolute OPENCODE_DB too, without falling back to the default store', async () => {
+  it('refuses absolute, relative, and :memory: OPENCODE_DB overrides before calling OAR', async () => {
     const root = temporaryDirectory();
     const selected = path.join(root, 'selected.db');
     writeFileSync(selected, '');
-    process.env.OPENCODE_DB = selected;
-    const execFileImpl = vi.fn(async () => {
-      throw new Error('must not launch');
-    });
-    const service = new OpenCodeNativeStatusService({
-      store: store(root),
-      dataRoot: path.join(root, 'runtime'),
-      authorizer: authorizer(),
-      nativeDataDirectory: path.join(root, 'default-data'),
-      providerDefinitions: { 'fixture-provider': { models: { 'fixture-only': {} } } },
-      execFileImpl
-    });
-    const status = await service.inspect({
-      runtimeId: '11111111-1111-4111-8111-111111111111',
-      providerId: 'fixture-provider'
-    });
-    expect(status.nativeStore).toEqual({
-      status: 'unknown',
-      reasonCode: 'native_db_override_unsupported'
-    });
-    expect(status.models).toEqual([]);
-    expect(status.login).toBeUndefined();
-    expect(execFileImpl).not.toHaveBeenCalled();
-  });
-
-  it('refuses relative and :memory: overrides before launching any native command', async () => {
-    for (const value of ['relative.db', ':memory:']) {
-      const root = temporaryDirectory();
+    for (const value of [selected, 'relative.db', ':memory:']) {
       process.env.OPENCODE_DB = value;
-      const execFileImpl = vi.fn(async () => {
-        throw new Error('must not launch');
-      });
-      const service = new OpenCodeNativeStatusService({
-        store: store(root),
+      const adapter = mockAdapter();
+      const service = new OarNativeStatusService({
+        store: store(),
         dataRoot: path.join(root, 'runtime'),
         authorizer: authorizer(),
         nativeDataDirectory: path.join(root, 'default-data'),
-        execFileImpl
+        oarAdapter: adapter
       });
       const status = await service.inspect({
         runtimeId: '11111111-1111-4111-8111-111111111111',
@@ -588,8 +612,12 @@ describe('OPENCODE_DB selection', () => {
       });
       expect(status.models).toEqual([]);
       expect(status.login).toBeUndefined();
-      expect(status.auth).toMatchObject({ status: 'unknown', reasonCode: 'native_db_override_unsupported' });
-      expect(execFileImpl).not.toHaveBeenCalled();
+      expect(status.auth).toMatchObject({
+        status: 'unknown',
+        reasonCode: 'native_db_override_unsupported'
+      });
+      expect(adapter.listModels).not.toHaveBeenCalled();
+      expect(adapter.providers).not.toHaveBeenCalled();
     }
   });
 });

@@ -13,18 +13,22 @@ import type {
   RuntimeDiscoverySource,
   RuntimeInstallation
 } from './contracts.js';
+import {
+  defaultOarKnownFiles,
+  isOarRuntimeKind,
+  listOarRuntimeCatalog,
+  oarRuntimeKindForCommand
+} from './oar/catalog.js';
 
 const execFileAsync = promisify(execFile);
 
-const RUNTIME_COMMANDS = [
-  { kind: 'opencode', command: 'opencode' },
-  { kind: 'codex', command: 'codex' },
-  { kind: 'claude', command: 'claude' },
-  { kind: 'pi', command: 'pi' }
-] as const;
-
+const RUNTIME_CATALOG = listOarRuntimeCatalog();
+const RUNTIME_COMMANDS: readonly { readonly kind: string; readonly command: string }[] =
+  RUNTIME_CATALOG.flatMap((entry) =>
+    entry.commands.map((command) => ({ kind: entry.kind, command }))
+  );
 const KIND_ORDER = new Map<string, number>(
-  RUNTIME_COMMANDS.map((item, index) => [item.kind, index])
+  RUNTIME_CATALOG.map((item, index) => [item.kind, index])
 );
 const SUPPORTED_LOGIN_SHELLS = new Set(['zsh', 'bash', 'sh', 'dash', 'ksh']);
 const LOGIN_SHELL_CACHE_TTL_MS = 30_000;
@@ -77,7 +81,7 @@ interface CachedLoginShellResult {
 }
 
 function adapterFor(kind: string): RuntimeDiscoveryAdapter {
-  const available = kind === 'opencode' || kind === 'codex' || kind === 'claude' || kind === 'pi';
+  const available = isOarRuntimeKind(kind);
   const status: RuntimeDiscoveryAdapterStatus = available ? 'available' : 'not_implemented';
   return {
     status,
@@ -130,30 +134,6 @@ function defaultKnownLocations(platform: NodeJS.Platform, home: string): readonl
     path.join(home, '.npm-global', 'bin'),
     path.dirname(process.execPath)
   ]);
-}
-
-function defaultKnownFiles(
-  platform: NodeJS.Platform,
-  home: string
-): readonly RuntimeKnownFileCandidate[] {
-  const files: RuntimeKnownFileCandidate[] = [
-    { path: path.join(home, '.claude', 'local', 'claude'), kind: 'claude', source: 'known_location' },
-    { path: path.join(home, '.codex', 'bin', 'codex'), kind: 'codex', source: 'known_location' }
-  ];
-  if (platform === 'darwin') {
-    const bundlePaths = [
-      '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex',
-      '/Applications/ChatGPT.app/Contents/Resources/codex',
-      '/Applications/Codex.app/Contents/Resources/codex',
-      path.join(home, 'Applications', 'ChatGPT.app', 'Contents', 'Resources', 'codex-cli', 'bin', 'codex'),
-      path.join(home, 'Applications', 'ChatGPT.app', 'Contents', 'Resources', 'codex'),
-      path.join(home, 'Applications', 'Codex.app', 'Contents', 'Resources', 'codex')
-    ];
-    for (const value of bundlePaths) {
-      files.push({ path: value, kind: 'codex', source: 'mac_app_bundle' });
-    }
-  }
-  return files;
 }
 
 function loginShellScript(names: readonly string[]): string {
@@ -219,19 +199,22 @@ function defaultLoginShellResolver(options: {
 }
 
 /**
- * Cheap, read-only discovery of locally installed runtime executables.
+ * Cheap, read-only discovery of locally installed runtime executables across
+ * all 14 OAR CLI runtimes.
  *
  * It never runs a found binary, reads a profile, reads an auth store, opens a
  * Session, or calls a provider. A version is null unless a future caller
  * explicitly verifies one; registration remains the separate explicit probe.
  */
 export class LocalRuntimeDiscovery implements RuntimeDiscoveryService {
+  readonly #platform: NodeJS.Platform;
+  readonly #env: NodeJS.ProcessEnv;
   readonly #homeDirectory: string;
   readonly #projectCandidate: string;
   readonly #projectExplicit: boolean;
   readonly #pathEntries: readonly string[];
   readonly #knownLocations: readonly string[];
-  readonly #knownFiles: readonly RuntimeKnownFileCandidate[];
+  readonly #knownFilesOverride: readonly RuntimeKnownFileCandidate[] | undefined;
   readonly #loginShellResolver: RuntimeLoginShellResolver;
   readonly #loginShellCacheTtlMs: number;
   readonly #registeredInstallations: () => readonly RuntimeInstallation[];
@@ -245,6 +228,8 @@ export class LocalRuntimeDiscovery implements RuntimeDiscoveryService {
       options.homeDirectory ??
       (env.HOME !== undefined && path.isAbsolute(env.HOME) ? env.HOME : os.homedir());
     const projectDirectory = options.projectDirectory ?? process.cwd();
+    this.#platform = platform;
+    this.#env = env;
     this.#homeDirectory = home;
     this.#projectCandidate = path.resolve(projectDirectory);
     this.#projectExplicit = options.projectDirectory !== undefined;
@@ -255,7 +240,7 @@ export class LocalRuntimeDiscovery implements RuntimeDiscoveryService {
       .map((entry) => path.normalize(entry));
     this.#knownLocations =
       options.knownLocations ?? defaultKnownLocations(platform, home);
-    this.#knownFiles = options.knownFiles ?? defaultKnownFiles(platform, home);
+    this.#knownFilesOverride = options.knownFiles;
     const timeoutMs = options.loginShellTimeoutMs ?? LOGIN_SHELL_TIMEOUT_MS;
     const maxOutputBytes =
       options.loginShellMaxOutputBytes ?? LOGIN_SHELL_MAX_OUTPUT_BYTES;
@@ -319,7 +304,10 @@ export class LocalRuntimeDiscovery implements RuntimeDiscoveryService {
         await addCandidate(runtime.kind, path.join(directory, runtime.command), 'known_location');
       }
     }
-    for (const file of this.#knownFiles) {
+    const knownFiles =
+      this.#knownFilesOverride ??
+      defaultOarKnownFiles(this.#platform, this.#homeDirectory, this.#env);
+    for (const file of knownFiles) {
       if (!path.isAbsolute(file.path)) continue;
       await addCandidate(file.kind, file.path, file.source);
     }
@@ -334,17 +322,21 @@ export class LocalRuntimeDiscovery implements RuntimeDiscoveryService {
         .filter((candidate) => candidate.source === 'path')
         .map((candidate) => candidate.kind)
     );
-    const missingCommands = RUNTIME_COMMANDS.filter(
-      (runtime) => !pathKinds.has(runtime.kind)
-    ).map((runtime) => runtime.command);
+    const missingCommands: string[] = [];
+    for (const runtime of RUNTIME_CATALOG) {
+      if (pathKinds.has(runtime.kind)) continue;
+      for (const command of runtime.commands) {
+        if (!missingCommands.includes(command)) missingCommands.push(command);
+      }
+    }
     let shellFailed = false;
     if (missingCommands.length > 0) {
       const shellResult = await this.#resolveLoginShell(missingCommands);
       shellFailed = shellResult.failed === true && shellResult.attempted !== false;
       for (const [command, observedPath] of Object.entries(shellResult.paths)) {
-        const runtime = RUNTIME_COMMANDS.find((item) => item.command === command);
-        if (runtime === undefined) continue;
-        await addCandidate(runtime.kind, observedPath, 'login_shell');
+        const kind = oarRuntimeKindForCommand(command);
+        if (kind === undefined) continue;
+        await addCandidate(kind, observedPath, 'login_shell');
       }
     }
 

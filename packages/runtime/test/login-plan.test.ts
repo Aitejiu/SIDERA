@@ -3,11 +3,8 @@ import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 
 import {
-  ClaudeNativeStatusService,
-  CodexNativeStatusService,
   LocalOwnerRuntimeAuthorizer,
-  OpenCodeNativeStatusService,
-  PiNativeStatusService,
+  OarNativeStatusService,
   RuntimeStore,
   runtimeMigrations,
   type RuntimeDatabase,
@@ -17,7 +14,7 @@ import {
 function store(
   kind: string,
   executablePath = `/opt/${kind} "selected"/bin/${kind}`,
-  version = kind === 'opencode' ? 'v2.3.2' : 'v1.0.0'
+  version = kind === 'opencode' ? 'v2.3.2' : 'v1.5.2'
 ): RuntimeStore {
   const db = new Database(':memory:');
   for (const migration of runtimeMigrations) {
@@ -43,21 +40,22 @@ function shellParses(display: string): boolean {
   return spawnSync('/bin/sh', ['-n', '-c', display], { encoding: 'utf8' }).status === 0;
 }
 
-describe('native login plans', () => {
+describe('OAR native login plans', () => {
   it('binds the selected Codex profile and quotes an executable path with spaces', async () => {
     const codexHome = `${root}/codex "selected"`;
-    const service = new CodexNativeStatusService({
+    const service = new OarNativeStatusService({
       store: store('codex', `/opt/codex 'selected' "profile"/bin/codex`),
       dataRoot: '/tmp/runtime-data',
       authorizer,
       codexHomeDirectory: codexHome,
-      codexEnvironment: { HOME: '/tmp/codex-home' }
+      codexEnvironment: { HOME: '/tmp/codex-home', OPENAI_API_KEY: 'must-not-leak-into-plan' }
     });
     const plan = await service.planLogin({
       runtimeId: '11111111-1111-4111-8111-111111111111',
       providerId: 'openai'
     });
     expect(plan.env.CODEX_HOME).toBe(codexHome);
+    expect(plan.env).not.toHaveProperty('OPENAI_API_KEY');
     expect(plan.argv).toEqual(['login']);
     expect(plan.display).toContain('CODEX_HOME=');
     expect(plan.display).toContain(codexHome);
@@ -65,22 +63,26 @@ describe('native login plans', () => {
   });
 
   it('binds the selected Claude and Pi profiles without forwarding secrets', async () => {
-    const claude = new ClaudeNativeStatusService({
+    const claude = new OarNativeStatusService({
       store: store('claude'),
       dataRoot: '/tmp/runtime-data',
       authorizer,
       claudeConfigDirectory: `${root}/claude profile`,
-      claudeEnvironment: { HOME: '/tmp/claude-home' }
+      claudeEnvironment: {
+        HOME: '/tmp/claude-home',
+        ANTHROPIC_API_KEY: 'sk-ant-must-not-leak'
+      }
     });
     const claudePlan = await claude.planLogin({
       runtimeId: '11111111-1111-4111-8111-111111111111',
       providerId: 'anthropic'
     });
     expect(claudePlan.env.CLAUDE_CONFIG_DIR).toBe(`${root}/claude profile`);
+    expect(claudePlan.env).not.toHaveProperty('ANTHROPIC_API_KEY');
     expect(claudePlan.argv).toEqual(['auth', 'login']);
     expect(shellParses(claudePlan.display)).toBe(true);
 
-    const pi = new PiNativeStatusService({
+    const pi = new OarNativeStatusService({
       store: store('pi'),
       dataRoot: '/tmp/runtime-data',
       authorizer,
@@ -103,9 +105,46 @@ describe('native login plans', () => {
     expect(shellParses(piGeneric.display)).toBe(true);
   });
 
-  it('refuses to plan a login for an OpenCode version without the adapter protocol', async () => {
-    const service = new OpenCodeNativeStatusService({
-      store: store('opencode', undefined, 'v1.19.5'),
+  it('plans shell-safe login commands for additional OAR CLIs and refuses external-only runtimes', async () => {
+    const cases = [
+      { kind: 'antigravity', expectedArgv: ['acp', '--login'] },
+      { kind: 'grok', expectedArgv: ['login', '--device-auth'] },
+      { kind: 'devin', expectedArgv: ['auth', 'login'] },
+      { kind: 'kimi', expectedArgv: ['login'] },
+      { kind: 'qoder', expectedArgv: ['login'] },
+      { kind: 'factory', expectedArgv: [] }
+    ] as const;
+
+    for (const item of cases) {
+      const service = new OarNativeStatusService({
+        store: store(item.kind, undefined, 'v2.5.0'),
+        dataRoot: '/tmp/runtime-data',
+        authorizer,
+        homeDirectory: '/tmp/oar-home'
+      });
+      const plan = await service.planLogin({ runtimeId: '11111111-1111-4111-8111-111111111111' });
+      expect(plan.argv).toEqual(item.expectedArgv);
+      expect(shellParses(plan.display)).toBe(true);
+      if (item.kind === 'factory') {
+        expect(plan.hint).toContain('FACTORY_API_KEY');
+      }
+    }
+
+    for (const externalKind of ['dsh', 'bottega'] as const) {
+      const service = new OarNativeStatusService({
+        store: store(externalKind),
+        dataRoot: '/tmp/runtime-data',
+        authorizer
+      });
+      await expect(
+        service.planLogin({ runtimeId: '11111111-1111-4111-8111-111111111111' })
+      ).rejects.toMatchObject({ reasonCode: 'native_login_unsupported' });
+    }
+  });
+
+  it('refuses to plan a login for an OpenCode version below the OAR version floor', async () => {
+    const service = new OarNativeStatusService({
+      store: store('opencode', undefined, 'v1.17.0'),
       dataRoot: '/tmp/runtime-data',
       authorizer,
       nativeDataDirectory: `${root}/opencode data`
@@ -120,13 +159,27 @@ describe('native login plans', () => {
     });
   });
 
-  it('translates a host policy denial of native.login into the public forbidden contract', async () => {
+  it('fails closed when authorizer is omitted or denies native.login', async () => {
+    const withoutAuthorizer = new OarNativeStatusService({
+      store: store('codex'),
+      dataRoot: '/tmp/runtime-data',
+      codexHomeDirectory: `${root}/codex policy`
+    });
+    await expect(
+      withoutAuthorizer.planLogin({
+        runtimeId: '11111111-1111-4111-8111-111111111111',
+        providerId: 'openai'
+      })
+    ).rejects.toMatchObject({
+      reasonCode: 'native_login_forbidden'
+    });
+
     const policy = {
       authorize(action: string) {
         if (action !== 'native.status') throw new Error('host policy denied login');
       }
     };
-    const service = new CodexNativeStatusService({
+    const service = new OarNativeStatusService({
       store: store('codex'),
       dataRoot: '/tmp/runtime-data',
       authorizer: policy as never,
@@ -143,12 +196,13 @@ describe('native login plans', () => {
     });
   });
 
-  it('binds the selected OpenCode data root', async () => {
-    const service = new OpenCodeNativeStatusService({
+  it('binds the selected OpenCode data root and refuses OPENCODE_DB overrides', async () => {
+    const service = new OarNativeStatusService({
       store: store('opencode'),
       dataRoot: '/tmp/runtime-data',
       authorizer,
-      nativeDataDirectory: `${root}/opencode data`
+      nativeDataDirectory: `${root}/opencode data`,
+      hostEnv: { HOME: '/tmp/home' }
     });
     const plan = await service.planLogin({
       runtimeId: '11111111-1111-4111-8111-111111111111',
@@ -158,5 +212,16 @@ describe('native login plans', () => {
     expect(plan.argv).toEqual(['auth', 'login']);
     expect(plan.env).not.toHaveProperty('ANTHROPIC_API_KEY');
     expect(shellParses(plan.display)).toBe(true);
+
+    const dbOverride = new OarNativeStatusService({
+      store: store('opencode'),
+      dataRoot: '/tmp/runtime-data',
+      authorizer,
+      nativeDataDirectory: `${root}/opencode data`,
+      hostEnv: { HOME: '/tmp/home', OPENCODE_DB: '/tmp/other.db' }
+    });
+    await expect(
+      dbOverride.planLogin({ runtimeId: '11111111-1111-4111-8111-111111111111' })
+    ).rejects.toMatchObject({ reasonCode: 'native_db_override_unsupported' });
   });
 });

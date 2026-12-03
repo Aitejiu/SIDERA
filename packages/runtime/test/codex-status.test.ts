@@ -9,11 +9,12 @@ import Database from 'better-sqlite3';
 import { CodexNativeService } from '../src/codex-service.js';
 
 import {
-  CodexNativeStatusService,
   LocalOwnerRuntimeAuthorizer,
+  OarNativeStatusService,
   RuntimeStore,
   createRuntimeModule,
   runtimeMigrations,
+  type OarRuntimeAdapter,
   type RuntimeChildProcess,
   type RuntimeDatabase,
   type RuntimeInstallation,
@@ -26,7 +27,7 @@ function temp(): string {
   directories.push(directory);
   return directory;
 }
-function store(root: string, kind = 'codex'): RuntimeStore {
+function store(kind = 'codex'): RuntimeStore {
   const db = new Database(':memory:');
   for (const migration of runtimeMigrations) {
     for (const statement of migration.statements) db.exec(statement);
@@ -87,53 +88,42 @@ function fakeCodexSpawner(handler: (message: Record<string, unknown>, send: (val
   };
 }
 
-function appServer(
-  account: unknown,
-  requiresOpenaiAuth: boolean,
-  settings: Record<string, unknown> = { type: 'customGateway', auth: { mode: 'none' } },
-  providerId = 'fixture'
-) {
-  return fakeCodexSpawner((message, send) => {
-    const id = message.id;
-    if (typeof id !== 'number') return;
-    if (message.method === 'initialize') {
-      send({ id, result: { userAgent: 'fixture', codexHome: '/fixture', platformFamily: 'unix', platformOs: 'darwin' } });
-    } else if (message.method === 'account/read') {
-      send({ id, result: { account, requiresOpenaiAuth } });
-    } else if (message.method === 'modelProvider/list') {
-      send({ id, result: { data: [{ id: providerId, name: providerId, settings }], defaultProviderId: providerId, canChangeDefault: true } });
-    } else if (message.method === 'model/list') {
-      send({
-        id,
-        result: {
-          data: [
-            {
-              id: 'gpt-6.2-sol',
-              displayName: 'GPT-6.2 Sol',
-              hidden: false,
-              defaultReasoningEffort: 'low',
-              supportedReasoningEfforts: [
-                { reasoningEffort: 'low' },
-                { reasoningEffort: 'high' }
-              ],
-              isDefault: true
-            },
-            {
-              id: 'hidden-model',
-              displayName: 'Hidden',
-              hidden: true,
-              defaultReasoningEffort: 'low',
-              supportedReasoningEfforts: [{ reasoningEffort: 'low' }]
-            }
-          ]
+function mockAdapter(overrides: Partial<OarRuntimeAdapter> = {}): OarRuntimeAdapter {
+  return {
+    probeInstallation: vi.fn(async (_kind, executablePath) => ({
+      kind: 'available' as const,
+      via: 'executable' as const,
+      command: executablePath,
+      version: '0.170.0'
+    })),
+    sessionCapabilities: vi.fn(async () => ({ mcpTransports: ['stdio', 'http'] })),
+    credentialsOf: vi.fn(async () => undefined),
+    authStatus: vi.fn(async () => ({ kind: 'logged_in' as const, source: 'codex app-server' })),
+    providers: vi.fn(async () => undefined),
+    listModels: vi.fn(async () => ({
+      kind: 'ok' as const,
+      models: [
+        {
+          id: 'gpt-6.2-sol',
+          displayName: 'GPT-6.2 Sol',
+          defaultEffort: 'low',
+          effortLevels: ['low', 'high'],
+          default: true
+        },
+        {
+          id: 'hidden-model',
+          displayName: 'Hidden',
+          disabled: 'hidden'
         }
-      });
-    }
-  });
+      ]
+    })),
+    accountUsage: vi.fn(async () => undefined),
+    ...overrides
+  };
 }
 
 describe('Codex installation identity', () => {
-  it('registers Codex with truthful native capabilities and rejects an unknown kind', async () => {
+  it('registers Codex with truthful OAR-derived capabilities and rejects an unknown kind', async () => {
     const db = new Database(':memory:');
     for (const migration of runtimeMigrations) {
       for (const statement of migration.statements) db.exec(statement);
@@ -152,13 +142,14 @@ describe('Codex installation identity', () => {
       });
       expect(installation.kind).toBe('codex');
       expect(installation.version).toBe('v0.170.0');
+      expect(installation.brand?.name).toBe('Codex');
       expect(installation.capabilities).toMatchObject({
         metadata: { status: 'supported' },
         session: { status: 'supported' },
         execution: { status: 'supported' },
-        move: { status: 'unsupported' },
-        approvals: { status: 'unsupported' },
-        resources: { status: 'unsupported' }
+        move: { status: 'supported', reasonCode: 'oar_cross_cwd_resume' },
+        approvals: { status: 'unsupported', reasonCode: 'oar_noninteractive_permissions' },
+        resources: { status: 'supported', reasonCode: 'oar_mcp_transports' }
       });
       await expect(
         runtime.installations.register({ executablePath: '/opt/other', kind: 'unknown-runtime' })
@@ -170,23 +161,42 @@ describe('Codex installation identity', () => {
   });
 });
 
-describe('Codex native account metadata', () => {
-  it('reads typed account presence and the live per-model effort catalog without exposing values', async () => {
+describe('Codex OAR native account metadata', () => {
+  it('reads typed account presence, live per-model effort catalog, and sanitized quota usage without leaking PII', async () => {
     const root = temp();
     const home = path.join(root, 'codex-home');
     mkdirSync(home, { recursive: true });
-    const service = new CodexNativeStatusService({
-      store: store(root),
+    const adapter = mockAdapter({
+      accountUsage: vi.fn(async () => ({
+        kind: 'available' as const,
+        email: 'secret@example.invalid',
+        displayName: 'Private Owner',
+        plan: 'pro',
+        rateLimited: false,
+        windows: [
+          {
+            id: 'primary',
+            label: '5h window',
+            usedRatio: 0.42,
+            resetsAt: '2026-12-03T18:00:00.000Z' as never,
+            durationMs: 18_000_000
+          }
+        ]
+      }))
+    });
+    const service = new OarNativeStatusService({
+      store: store(),
       dataRoot: path.join(root, 'runtime'),
       authorizer: new LocalOwnerRuntimeAuthorizer(),
       codexHomeDirectory: home,
-      processSpawner: appServer({ type: 'chatgpt', email: 'secret@example.invalid', planType: 'pro' }, true, { type: 'openai' }, 'openai')
+      oarAdapter: adapter
     });
     const status = await service.inspect({
       runtimeId: '11111111-1111-4111-8111-111111111111',
       providerId: 'openai'
     });
     expect(status.nativeStore).toEqual({ status: 'ready' });
+    expect(status.brand?.name).toBe('Codex');
     expect(status.auth).toEqual({
       providerId: 'openai',
       status: 'present',
@@ -204,20 +214,39 @@ describe('Codex native account metadata', () => {
         isDefault: true
       }
     ]);
-    expect(JSON.stringify(status)).not.toContain('secret@example.invalid');
-    expect(JSON.stringify(status)).not.toContain('chatgpt');
+    expect(status.accountUsage).toEqual({
+      status: 'available',
+      plan: 'pro',
+      rateLimited: false,
+      windows: [
+        {
+          id: 'primary',
+          label: '5h window',
+          usedRatio: 0.42,
+          usedPercent: 42,
+          resetsAt: '2026-12-03T18:00:00.000Z',
+          durationMs: 18_000_000
+        }
+      ]
+    });
+    const serialized = JSON.stringify(status);
+    expect(serialized).not.toContain('secret@example.invalid');
+    expect(serialized).not.toContain('Private Owner');
+    expect(serialized).not.toContain('hidden-model');
   });
 
-  it('distinguishes typed absence with official login guidance from unknown or malformed account data', async () => {
+  it('distinguishes typed absence with official login guidance from unknown account state', async () => {
     const root = temp();
     const home = path.join(root, 'codex-home');
     mkdirSync(home, { recursive: true });
-    const absent = new CodexNativeStatusService({
-      store: store(root),
+    const absent = new OarNativeStatusService({
+      store: store(),
       dataRoot: path.join(root, 'runtime'),
       authorizer: new LocalOwnerRuntimeAuthorizer(),
       codexHomeDirectory: home,
-      processSpawner: appServer(null, true, { type: 'openai' }, 'openai')
+      oarAdapter: mockAdapter({
+        authStatus: async () => ({ kind: 'logged_out', source: 'codex app-server', detail: 'sign in' })
+      })
     });
     const absentStatus = await absent.inspect({
       runtimeId: '11111111-1111-4111-8111-111111111111',
@@ -225,108 +254,43 @@ describe('Codex native account metadata', () => {
     });
     expect(absentStatus.auth).toMatchObject({ status: 'absent', reasonCode: 'no_native_account' });
     expect(absentStatus.login?.display).toContain('login');
-  });
 
-  it('does not infer OpenAI login when the provider list cannot be read', async () => {
-    const root = temp();
-    const home = path.join(root, 'codex-home');
-    mkdirSync(home, { recursive: true });
-    const spawner = fakeCodexSpawner((message, send) => {
-      const id = message.id;
-      if (typeof id !== 'number') return;
-      if (message.method === 'initialize') {
-        send({ id, result: { userAgent: 'fixture', codexHome: home, platformFamily: 'unix', platformOs: 'darwin' } });
-      } else if (message.method === 'account/read') {
-        send({ id, result: { account: null, requiresOpenaiAuth: true } });
-      } else if (message.method === 'modelProvider/list') {
-        send({ id, error: { code: -32603, message: 'provider metadata unavailable' } });
-      } else if (message.method === 'model/list') {
-        send({
-          id,
-          result: {
-            data: [{
-              id: 'gpt-6.2-sol',
-              hidden: false,
-              defaultReasoningEffort: 'low',
-              supportedReasoningEfforts: [{ reasoningEffort: 'low' }]
-            }]
-          }
-        });
-      }
-    });
-    const service = new CodexNativeStatusService({
-      store: store(root),
+    const unknown = new OarNativeStatusService({
+      store: store(),
       dataRoot: path.join(root, 'runtime'),
       authorizer: new LocalOwnerRuntimeAuthorizer(),
       codexHomeDirectory: home,
-      processSpawner: spawner
+      oarAdapter: mockAdapter({
+        authStatus: async () => ({ kind: 'unknown', detail: 'timeout' })
+      })
     });
-    const status = await service.inspect({ runtimeId: '11111111-1111-4111-8111-111111111111' });
-    expect(status.auth).toEqual({
-      providerId: 'openai',
+    const unknownStatus = await unknown.inspect({
+      runtimeId: '11111111-1111-4111-8111-111111111111',
+      providerId: 'openai'
+    });
+    expect(unknownStatus.auth).toMatchObject({
       status: 'unknown',
-      reasonCode: 'native_provider_list_unavailable'
+      reasonCode: 'native_auth_unknown'
     });
-    expect(status.login).toBeUndefined();
+    expect(unknownStatus.login).toBeUndefined();
   });
 
-  it('reports a custom provider with auth mode none as present without inventing an account', async () => {
+  it('reports a missing store without calling OAR and never treats it as logged out', async () => {
     const root = temp();
-    const home = path.join(root, 'codex-home');
-    mkdirSync(home, { recursive: true });
-    const service = new CodexNativeStatusService({
-      store: store(root),
+    const adapter = mockAdapter();
+    const service = new OarNativeStatusService({
+      store: store(),
       dataRoot: path.join(root, 'runtime'),
       authorizer: new LocalOwnerRuntimeAuthorizer(),
-      codexHomeDirectory: home,
-      processSpawner: appServer(null, false)
+      codexHomeDirectory: path.join(root, 'missing-codex-home'),
+      oarAdapter: adapter
     });
     const status = await service.inspect({ runtimeId: '11111111-1111-4111-8111-111111111111' });
-    expect(status.auth).toMatchObject({ status: 'present', reasonCode: 'native_provider_no_auth' });
-    expect(status.login).toBeUndefined();
-  });
-
-  it('distinguishes a custom provider whose declared environment variable is unavailable from one that is configured', async () => {
-    const root = temp();
-    const home = path.join(root, 'codex-home');
-    mkdirSync(home, { recursive: true });
-    const provider = {
-      type: 'customGateway',
-      auth: { mode: 'environmentVariable', envKey: 'WB_FIXTURE_API_KEY' }
-    };
-    const missing = new CodexNativeStatusService({
-      store: store(root),
-      dataRoot: path.join(root, 'runtime'),
-      authorizer: new LocalOwnerRuntimeAuthorizer(),
-      codexHomeDirectory: home,
-      processSpawner: appServer(null, false, provider, 'fixture')
-    });
-    const missingStatus = await missing.inspect({ runtimeId: '11111111-1111-4111-8111-111111111111' });
-    expect(missingStatus.auth).toEqual({
-      providerId: 'fixture',
-      status: 'absent',
-      reasonCode: 'native_provider_env_missing',
-      requiredEnvKey: 'WB_FIXTURE_API_KEY'
-    });
-    expect(missingStatus.login).toBeUndefined();
-
-    const present = new CodexNativeStatusService({
-      store: store(root),
-      dataRoot: path.join(root, 'runtime'),
-      authorizer: new LocalOwnerRuntimeAuthorizer(),
-      codexHomeDirectory: home,
-      codexEnvironment: { WB_FIXTURE_API_KEY: 'not-returned' },
-      processSpawner: appServer(null, false, provider, 'fixture')
-    });
-    const presentStatus = await present.inspect({ runtimeId: '11111111-1111-4111-8111-111111111111' });
-    expect(presentStatus.auth).toEqual({
-      providerId: 'fixture',
-      status: 'present',
-      reasonCode: 'native_provider_env_present',
-      requiredEnvKey: 'WB_FIXTURE_API_KEY'
-    });
-    expect(presentStatus.login).toBeUndefined();
-    expect(JSON.stringify(presentStatus)).not.toContain('not-returned');
+    expect(status.nativeStore).toEqual({ status: 'missing', reasonCode: 'codex_store_missing' });
+    expect(status.auth).toMatchObject({ status: 'unknown', reasonCode: 'codex_store_missing' });
+    expect(status.login?.display).toContain('login');
+    expect(adapter.authStatus).not.toHaveBeenCalled();
+    expect(adapter.listModels).not.toHaveBeenCalled();
   });
 
   it('rejects preparation when the selected provider requirement cannot be read', async () => {
@@ -361,7 +325,7 @@ describe('Codex native account metadata', () => {
       }
     });
     const service = new CodexNativeService({
-      store: store(root),
+      store: store(),
       runtimeId: '11111111-1111-4111-8111-111111111111',
       dataRoot: path.join(root, 'runtime'),
       codexHomeDirectory: home,
@@ -434,7 +398,7 @@ describe('Codex native account metadata', () => {
       }
     });
     const service = new CodexNativeService({
-      store: store(root),
+      store: store(),
       runtimeId: '11111111-1111-4111-8111-111111111111',
       dataRoot: path.join(root, 'runtime'),
       codexHomeDirectory: home,
@@ -458,22 +422,5 @@ describe('Codex native account metadata', () => {
     })).rejects.toMatchObject({ reasonCode: 'codex_provider_env_unavailable' });
     expect(methods).toContain('model/list');
     expect(methods).not.toContain('thread/start');
-  });
-
-  it('reports a missing store without spawning the native binary and never treats it as logged out', async () => {
-    const root = temp();
-    const spawn = vi.fn();
-    const service = new CodexNativeStatusService({
-      store: store(root),
-      dataRoot: path.join(root, 'runtime'),
-      authorizer: new LocalOwnerRuntimeAuthorizer(),
-      codexHomeDirectory: path.join(root, 'missing-codex-home'),
-      processSpawner: { spawn }
-    });
-    const status = await service.inspect({ runtimeId: '11111111-1111-4111-8111-111111111111' });
-    expect(status.nativeStore).toEqual({ status: 'missing', reasonCode: 'codex_store_missing' });
-    expect(status.auth).toMatchObject({ status: 'unknown', reasonCode: 'codex_store_missing' });
-    expect(status.login?.display).toContain('login');
-    expect(spawn).not.toHaveBeenCalled();
   });
 });

@@ -15,6 +15,7 @@ interface FixtureOptions {
   readonly runtimeModule?: string;
   readonly runtimeHelpers?: string;
   readonly catalogIndex?: string;
+  readonly webIndex?: string;
   readonly runtimeDependencies?: Record<string, string>;
 }
 
@@ -77,7 +78,7 @@ function createFixture(options: FixtureOptions = {}): string {
   );
   writeFixtureFile(root, 'packages/chat/src/index.ts', 'export const chatValue = 1;\n');
   writeFixtureFile(root, 'apps/server/src/index.ts', 'export const serverValue = 1;\n');
-  writeFixtureFile(root, 'apps/web/src/index.ts', 'export const webValue = 1;\n');
+  writeFixtureFile(root, 'apps/web/src/index.ts', options.webIndex ?? 'export const webValue = 1;\n');
 
   return root;
 }
@@ -180,6 +181,20 @@ describe('boundary checker', () => {
     );
     expect(fileDependency.status).toBe(1);
     expect(fileDependency.stderr).toContain('cross-repository');
+  });
+
+  it('rejects @botiverse/oar imports from apps/web while allowing runtime public graph checks', () => {
+    const webOarRoot = runBoundaryCheck(
+      createFixture({
+        webIndex: "import { runtimeBrands } from '@botiverse/oar/brands';\nexport const webValue = runtimeBrands;\n"
+      })
+    );
+    expect(webOarRoot.status).toBe(1);
+    expect(webOarRoot.stderr).toContain("may not reference backend/vendor '@botiverse/oar'");
+
+    const repoCheck = runBoundaryCheck(repoRoot);
+    expect(repoCheck.status, String(repoCheck.stderr)).toBe(0);
+    expect(repoCheck.stdout).toContain('Boundary check passed');
   });
 });
 

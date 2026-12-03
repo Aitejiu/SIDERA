@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
 import { createWorkbenchModules } from '../src/composition.js';
 import {
-  CodexNativeStatusService,
+  OarNativeStatusService,
   RuntimeModuleError,
   RuntimeStore,
   runtimeMigrations,
@@ -446,7 +446,7 @@ describe('W04A runtime installation API', () => {
         if (action !== 'native.status') throw new Error('host policy denied login');
       }
     };
-    const service = new CodexNativeStatusService({
+    const service = new OarNativeStatusService({
       store: runtimeStore,
       dataRoot: temporaryDirectory(),
       authorizer: policy as never,
@@ -645,8 +645,13 @@ describe('W04A runtime installation API', () => {
       version: 'v2.2.7'
     });
     expect(installation.capabilities.execution).toMatchObject({
-      status: 'unconfirmed'
+      status: 'supported'
     });
+    expect(installation.capabilities.approvals).toMatchObject({
+      status: 'unsupported',
+      reasonCode: 'oar_noninteractive_permissions'
+    });
+    expect(installation.brand?.name).toBe('OpenCode');
 
     const list = await inject(workbench, 'GET', '/api/runtimes');
     expect(list.statusCode).toBe(200);
