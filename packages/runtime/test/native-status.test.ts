@@ -16,7 +16,6 @@ import {
   type OarRuntimeAdapter,
   type RuntimeDatabase,
   type RuntimeInstallation,
-  type RuntimeProcessSpawner,
   type RuntimeResourceReader,
   type RuntimeSecretReader
 } from '../src/index.js';
@@ -127,12 +126,19 @@ describe('OpenCode preparation revalidation', () => {
     let releaseSecret = () => undefined;
     let secretStarted = false;
     const secretGate = new Promise<void>((resolve) => { releaseSecret = resolve; });
-    const spawn = vi.fn();
+    const openSession = vi.fn();
     const runtime = createRuntimeModule({
       database: db as unknown as RuntimeDatabase,
       dataRoot: path.join(root, 'runtime'),
       probeVersion: async () => version,
-      processSpawner: { spawn } as never,
+      oarAdapter: mockAdapter({
+        credentialsOf: vi.fn(async () => ({
+          scope: 'per_provider' as const,
+          management: 'native' as const,
+          env: [{ name: 'OPENCODE_API_KEY', purpose: 'api_key' as const, secret: true, provider: 'opencode' }]
+        })),
+        openSession
+      }),
       authorizer: new LocalOwnerRuntimeAuthorizer(),
       secretReader: {
         async read(_context, credentialId) {
@@ -177,7 +183,7 @@ describe('OpenCode preparation revalidation', () => {
       await expect(pending).rejects.toMatchObject({
         reasonCode: 'opencode_version_unsupported'
       });
-      expect(spawn).not.toHaveBeenCalled();
+      expect(openSession).not.toHaveBeenCalled();
       expect(existsSync(path.join(root, 'runtime', installation.runtimeId))).toBe(false);
     } finally {
       await runtime.close();
@@ -518,10 +524,7 @@ describe('native account store availability', () => {
     const root = temporaryDirectory();
     const db = new Database(':memory:');
     for (const migration of runtimeMigrations) for (const statement of migration.statements) db.exec(statement);
-    let spawns = 0;
-    const spawner: RuntimeProcessSpawner = {
-      spawn() { spawns += 1; throw new Error('must not spawn'); }
-    };
+    const openSession = vi.fn();
     const secretReader: RuntimeSecretReader = { async read() { throw new Error('must not read'); } };
     const resourceReader: RuntimeResourceReader = {
       async read() { throw new Error('must not read resources'); }
@@ -533,7 +536,7 @@ describe('native account store availability', () => {
       secretReader,
       resourceReader,
       authorizer: new LocalOwnerRuntimeAuthorizer(),
-      processSpawner: spawner,
+      oarAdapter: mockAdapter({ openSession }),
       probeVersion: async () => 'v2.3.2'
     });
     const installation = await runtime.installations.register({ executablePath: '/tmp/opencode' });
@@ -562,7 +565,7 @@ describe('native account store availability', () => {
           }
         })).rejects.toMatchObject({ reasonCode: 'native_db_override_unsupported' });
       }
-      expect(spawns).toBe(0);
+      expect(openSession).not.toHaveBeenCalled();
     } finally {
       if (original === undefined) delete process.env.OPENCODE_DB; else process.env.OPENCODE_DB = original;
       await runtime.close();

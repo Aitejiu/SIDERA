@@ -1,12 +1,8 @@
-import { EventEmitter } from 'node:events';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
-
-import { CodexNativeService } from '../src/codex-service.js';
 
 import {
   LocalOwnerRuntimeAuthorizer,
@@ -15,10 +11,8 @@ import {
   createRuntimeModule,
   runtimeMigrations,
   type OarRuntimeAdapter,
-  type RuntimeChildProcess,
   type RuntimeDatabase,
-  type RuntimeInstallation,
-  type RuntimeProcessSpawner
+  type RuntimeInstallation
 } from '../src/index.js';
 
 const directories: string[] = [];
@@ -27,6 +21,7 @@ function temp(): string {
   directories.push(directory);
   return directory;
 }
+
 function store(kind = 'codex'): RuntimeStore {
   const db = new Database(':memory:');
   for (const migration of runtimeMigrations) {
@@ -44,49 +39,10 @@ function store(kind = 'codex'): RuntimeStore {
   runtimeStore.createInstallation(installation);
   return runtimeStore;
 }
+
 afterEach(() => {
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
-
-function fakeCodexSpawner(handler: (message: Record<string, unknown>, send: (value: unknown) => void) => void): RuntimeProcessSpawner {
-  return {
-    spawn() {
-      const stdin = new PassThrough();
-      const stdout = new PassThrough();
-      const stderr = new PassThrough();
-      const emitter = new EventEmitter();
-      let buffer = '';
-      stdin.on('data', (chunk) => {
-        buffer += chunk.toString('utf8');
-        for (;;) {
-          const newline = buffer.indexOf('\n');
-          if (newline < 0) break;
-          const line = buffer.slice(0, newline);
-          buffer = buffer.slice(newline + 1);
-          if (line.trim() === '') continue;
-          const message = JSON.parse(line) as Record<string, unknown>;
-          handler(message, (value) => stdout.write(`${JSON.stringify(value)}\n`));
-        }
-      });
-      stdin.on('end', () => queueMicrotask(() => emitter.emit('exit', 0, null)));
-      const child: RuntimeChildProcess = {
-        pid: 1234,
-        stdin,
-        stdout,
-        stderr,
-        kill() {
-          queueMicrotask(() => emitter.emit('exit', 0, null));
-          return true;
-        },
-        on(event, listener) {
-          emitter.on(event, listener);
-          return child;
-        }
-      };
-      return child;
-    }
-  };
-}
 
 function mockAdapter(overrides: Partial<OarRuntimeAdapter> = {}): OarRuntimeAdapter {
   return {
@@ -123,7 +79,7 @@ function mockAdapter(overrides: Partial<OarRuntimeAdapter> = {}): OarRuntimeAdap
 }
 
 describe('Codex installation identity', () => {
-  it('registers Codex with truthful OAR-derived capabilities and rejects an unknown kind', async () => {
+  it('registers Codex with truthful OAR-2 capabilities and rejects an unknown kind', async () => {
     const db = new Database(':memory:');
     for (const migration of runtimeMigrations) {
       for (const statement of migration.statements) db.exec(statement);
@@ -145,11 +101,11 @@ describe('Codex installation identity', () => {
       expect(installation.brand?.name).toBe('Codex');
       expect(installation.capabilities).toMatchObject({
         metadata: { status: 'supported' },
-        session: { status: 'supported' },
-        execution: { status: 'supported' },
-        move: { status: 'unsupported', reasonCode: 'codex_session_move_unsupported' },
+        session: { status: 'supported', reasonCode: 'oar-session' },
+        execution: { status: 'supported', reasonCode: 'oar-execution' },
+        move: { status: 'supported', reasonCode: 'oar_cross_cwd_resume' },
         approvals: { status: 'unsupported', reasonCode: 'oar_noninteractive_permissions' },
-        resources: { status: 'unsupported', reasonCode: 'codex_resources_unsupported' }
+        resources: { status: 'supported', reasonCode: 'oar_mcp_transports' }
       });
       await expect(
         runtime.installations.register({ executablePath: '/opt/other', kind: 'unknown-runtime' })
@@ -291,136 +247,5 @@ describe('Codex OAR native account metadata', () => {
     expect(status.login?.display).toContain('login');
     expect(adapter.authStatus).not.toHaveBeenCalled();
     expect(adapter.listModels).not.toHaveBeenCalled();
-  });
-
-  it('rejects preparation when the selected provider requirement cannot be read', async () => {
-    const root = temp();
-    const home = path.join(root, 'codex-home');
-    const workspace = path.join(root, 'workspace');
-    mkdirSync(home, { recursive: true });
-    mkdirSync(workspace, { recursive: true });
-    const methods: string[] = [];
-    const spawner = fakeCodexSpawner((message, send) => {
-      methods.push(String(message.method));
-      const id = message.id;
-      if (typeof id !== 'number') return;
-      if (message.method === 'initialize') {
-        send({ id, result: { userAgent: 'fixture', codexHome: home, platformFamily: 'unix', platformOs: 'darwin' } });
-      } else if (message.method === 'account/read') {
-        send({ id, result: { account: null, requiresOpenaiAuth: true } });
-      } else if (message.method === 'modelProvider/list') {
-        send({ id, error: { code: -32603, message: 'provider metadata unavailable' } });
-      } else if (message.method === 'model/list') {
-        send({
-          id,
-          result: {
-            data: [{
-              id: 'gpt-6.2-sol',
-              hidden: false,
-              defaultReasoningEffort: 'low',
-              supportedReasoningEfforts: [{ reasoningEffort: 'low' }]
-            }]
-          }
-        });
-      }
-    });
-    const service = new CodexNativeService({
-      store: store(),
-      runtimeId: '11111111-1111-4111-8111-111111111111',
-      dataRoot: path.join(root, 'runtime'),
-      codexHomeDirectory: home,
-      processSpawner: spawner,
-      authorizer: new LocalOwnerRuntimeAuthorizer()
-    });
-    await expect(service.prepare({
-      runtimeId: '11111111-1111-4111-8111-111111111111',
-      scopeId: '22222222-2222-4222-8222-222222222222',
-      workspaceDirectory: workspace,
-      settings: {
-        roleRevision: 1,
-        scopeId: '22222222-2222-4222-8222-222222222222',
-        authSource: 'native_current',
-        model: { providerId: 'openai', modelId: 'gpt-6.2-sol', variant: 'low' },
-        thinking: { variant: 'low' },
-        instructions: [],
-        skills: [],
-        mcp: []
-      }
-    })).rejects.toMatchObject({ reasonCode: 'codex_provider_auth_unconfirmed' });
-    expect(methods).not.toContain('thread/start');
-  });
-
-  it('rejects a custom provider with a missing declared env var before thread creation', async () => {
-    const root = temp();
-    const home = path.join(root, 'codex-home');
-    const workspace = path.join(root, 'workspace');
-    mkdirSync(home, { recursive: true });
-    mkdirSync(workspace, { recursive: true });
-    const methods: string[] = [];
-    const spawner = fakeCodexSpawner((message, send) => {
-      methods.push(String(message.method));
-      const id = message.id;
-      if (typeof id !== 'number') return;
-      if (message.method === 'initialize') {
-        send({ id, result: { userAgent: 'fixture', codexHome: home, platformFamily: 'unix', platformOs: 'darwin' } });
-      } else if (message.method === 'account/read') {
-        send({ id, result: { account: null, requiresOpenaiAuth: false } });
-      } else if (message.method === 'modelProvider/list') {
-        send({
-          id,
-          result: {
-            data: [{
-              id: 'fixture',
-              name: 'Fixture',
-              settings: {
-                type: 'customGateway',
-                auth: { mode: 'environmentVariable', envKey: 'WB_FIXTURE_API_KEY' }
-              }
-            }],
-            defaultProviderId: 'fixture',
-            canChangeDefault: true
-          }
-        });
-      } else if (message.method === 'model/list') {
-        send({
-          id,
-          result: {
-            data: [{
-              id: 'gpt-6.2-sol',
-              displayName: 'GPT-6.2 Sol',
-              hidden: false,
-              defaultReasoningEffort: 'low',
-              supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }],
-              isDefault: true
-            }]
-          }
-        });
-      }
-    });
-    const service = new CodexNativeService({
-      store: store(),
-      runtimeId: '11111111-1111-4111-8111-111111111111',
-      dataRoot: path.join(root, 'runtime'),
-      codexHomeDirectory: home,
-      processSpawner: spawner,
-      authorizer: new LocalOwnerRuntimeAuthorizer()
-    });
-    await expect(service.prepare({
-      runtimeId: '11111111-1111-4111-8111-111111111111',
-      scopeId: '22222222-2222-4222-8222-222222222222',
-      workspaceDirectory: workspace,
-      settings: {
-        roleRevision: 1,
-        scopeId: '22222222-2222-4222-8222-222222222222',
-        authSource: 'native_current',
-        model: { providerId: 'fixture', modelId: 'gpt-6.2-sol', variant: 'high' },
-        thinking: { variant: 'high' },
-        instructions: [],
-        skills: [],
-        mcp: []
-      }
-    })).rejects.toMatchObject({ reasonCode: 'codex_provider_env_unavailable' });
-    expect(methods).toContain('model/list');
-    expect(methods).not.toContain('thread/start');
   });
 });

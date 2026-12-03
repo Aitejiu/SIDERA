@@ -29,8 +29,11 @@ export {
 } from './environment.js';
 export {
   DefaultOarRuntimeAdapter,
+  classifyOarError,
   createDefaultOarRuntimeAdapter,
+  formatOarModelSelection,
   probePiExecutableFallback,
+  type ClassifiedOarError,
   type OarEnvOverlay,
   type OarInstallationProbeResult,
   type OarRuntimeAdapter,
@@ -46,3 +49,19 @@ export {
   selectCredentialEnvName,
   type OarModelInspectionServiceOptions
 } from './model-inspection-service.js';
+export {
+  WORKBENCH_SKILLS_MCP_SERVER_NAME,
+  buildRoleSkillSystemPrompt,
+  extractSkillFrontmatterMetadata,
+  startRoleSkillMcpServer,
+  type PreparedRoleSkill
+} from './skill-mcp-server.js';
+export {
+  OarNativeSessionService,
+  accessibleWorkspace,
+  agentIdFor,
+  assertExecutionSupported,
+  stableHash,
+  type OarLiveSessionHandle,
+  type OarNativeSessionServiceOptions
+} from './session-service.js';

@@ -9,12 +9,18 @@ import type {
   InstallationSnapshot,
   ListModelsResult,
   ProviderAuthStatus,
+  RefusedSessionOptions,
   Runtime,
   RuntimeCredentials,
-  SessionCapabilityDeclaration
+  Session,
+  SessionCapabilityDeclaration,
+  SessionOpenContext,
+  SessionOptions
 } from '@botiverse/oar';
 import { installedSessionCapabilities } from '@botiverse/oar/capabilities';
 
+import type { ModelSelection } from '../contracts.js';
+import { RuntimeModuleError } from '../errors.js';
 import { trustedNodeProbeEnvironment } from '../host-node-path.js';
 import {
   evaluateOarVersionFloor,
@@ -48,6 +54,18 @@ export interface OarRuntimeAdapter {
     kind: OarRuntimeKind,
     installation: AvailableInstallation
   ): Promise<SessionCapabilityDeclaration>;
+
+  refusedSessionOptions?(
+    kind: OarRuntimeKind,
+    installation: AvailableInstallation
+  ): Promise<RefusedSessionOptions>;
+
+  openSession?(
+    kind: OarRuntimeKind,
+    installation: AvailableInstallation,
+    options: SessionOptions,
+    context?: SessionOpenContext
+  ): Promise<Session>;
 
   credentialsOf(kind: OarRuntimeKind): Promise<RuntimeCredentials | undefined>;
 
@@ -284,6 +302,25 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
     return installedSessionCapabilities(runtime, installation);
   }
 
+  async refusedSessionOptions(
+    kind: OarRuntimeKind,
+    installation: AvailableInstallation
+  ): Promise<RefusedSessionOptions> {
+    const caps = await this.sessionCapabilities(kind, installation);
+    return caps.refusedSessionOptions ?? {};
+  }
+
+  async openSession(
+    kind: OarRuntimeKind,
+    installation: AvailableInstallation,
+    options: SessionOptions,
+    context?: SessionOpenContext
+  ): Promise<Session> {
+    const command = installation.via === 'executable' ? installation.command : undefined;
+    const runtime = await this.#loadRuntime(kind, command);
+    return runtime.session(installation, options, context);
+  }
+
   async credentialsOf(kind: OarRuntimeKind): Promise<RuntimeCredentials | undefined> {
     const runtime = await this.#loadRuntime(kind);
     return runtime.credentials;
@@ -404,4 +441,155 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
 
 export function createDefaultOarRuntimeAdapter(): OarRuntimeAdapter {
   return new DefaultOarRuntimeAdapter();
+}
+
+const PROVIDER_PREFIXED_MODEL_RUNTIMES = new Set<OarRuntimeKind>([
+  'opencode',
+  'pi',
+  'bottega',
+  'dsh'
+]);
+
+/**
+ * Formats a Workbench `ModelSelection` into the native `SessionOptions.model`
+ * identifier expected by the target OAR runtime.
+ */
+export function formatOarModelSelection(
+  kind: OarRuntimeKind,
+  model: ModelSelection
+): string {
+  const modelId = model.modelId.trim();
+  const providerId = model.providerId.trim();
+  if (
+    PROVIDER_PREFIXED_MODEL_RUNTIMES.has(kind) &&
+    providerId !== '' &&
+    !modelId.includes('/')
+  ) {
+    return `${providerId}/${modelId}`;
+  }
+  return modelId;
+}
+
+export interface ClassifiedOarError {
+  readonly kind:
+    | 'session_not_found'
+    | 'session_unavailable'
+    | 'resume_cwd_unsupported'
+    | 'unsupported_option'
+    | 'model_confirmation_failed'
+    | 'runtime_failure'
+    | 'unknown';
+  readonly code: RuntimeModuleError['code'];
+  readonly reasonCode: string;
+  readonly message: string;
+  readonly option?: string;
+}
+
+/**
+ * Classifies `@botiverse/oar` session/open errors into structured Workbench
+ * error codes without eagerly importing `@botiverse/oar`'s root module.
+ */
+export function classifyOarError(error: unknown): ClassifiedOarError {
+  if (error instanceof RuntimeModuleError) {
+    const reason = error.reasonCode ?? 'oar_session_open_failed';
+    return {
+      kind:
+        reason === 'session_resume_not_found'
+          ? 'session_not_found'
+          : reason === 'session_unavailable'
+            ? 'session_unavailable'
+            : reason === 'oar_resume_cwd_unsupported'
+              ? 'resume_cwd_unsupported'
+              : 'unknown',
+      code: error.code,
+      reasonCode: reason,
+      message: error.message
+    };
+  }
+  if (error instanceof Error) {
+    const record = error as Error & {
+      readonly option?: unknown;
+      readonly reason?: unknown;
+      readonly code?: unknown;
+    };
+    if (error.name === 'SessionNotFoundError') {
+      return {
+        kind: 'session_not_found',
+        code: 'runtime_not_found',
+        reasonCode: 'session_resume_not_found',
+        message: error.message
+      };
+    }
+    if (error.name === 'SessionUnavailableError') {
+      return {
+        kind: 'session_unavailable',
+        code: 'runtime_unavailable',
+        reasonCode: 'session_unavailable',
+        message: error.message
+      };
+    }
+    if (
+      error.name === 'ResumeCwdError' ||
+      (error.name === 'UnsupportedOptionError' && record.option === 'cwd')
+    ) {
+      return {
+        kind: 'resume_cwd_unsupported',
+        code: 'runtime_unavailable',
+        reasonCode: 'oar_resume_cwd_unsupported',
+        message: error.message,
+        option: 'cwd'
+      };
+    }
+    if (error.name === 'ModelConfirmationError') {
+      return {
+        kind: 'model_confirmation_failed',
+        code: 'runtime_unavailable',
+        reasonCode: 'model_confirmation_failed',
+        message: error.message
+      };
+    }
+    if (error.name === 'UnsupportedOptionError') {
+      const option = typeof record.option === 'string' ? record.option : undefined;
+      const reasonCode =
+        option === 'effort'
+          ? 'effort_unsupported'
+          : option === 'mcpServers'
+            ? 'mcp_server_unsupported'
+            : option === 'appendSystemPrompt' || option === 'systemPrompt'
+              ? 'system_prompt_unsupported'
+              : option === 'env'
+                ? 'session_env_unsupported'
+                : 'unsupported_session_option';
+      return {
+        kind: 'unsupported_option',
+        code: 'runtime_unavailable',
+        reasonCode,
+        message: error.message,
+        ...(option === undefined ? {} : { option })
+      };
+    }
+    if (error.name === 'RuntimeFailureError') {
+      const failureCode = typeof record.code === 'string' && record.code !== ''
+        ? record.code
+        : 'oar_runtime_failure';
+      return {
+        kind: 'runtime_failure',
+        code: 'runtime_unavailable',
+        reasonCode: failureCode,
+        message: error.message
+      };
+    }
+    return {
+      kind: 'unknown',
+      code: 'runtime_unavailable',
+      reasonCode: 'oar_session_open_failed',
+      message: error.message
+    };
+  }
+  return {
+    kind: 'unknown',
+    code: 'runtime_unavailable',
+    reasonCode: 'oar_session_open_failed',
+    message: String(error)
+  };
 }

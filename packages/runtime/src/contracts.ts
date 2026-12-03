@@ -168,6 +168,8 @@ export interface RuntimeExecutionRequest {
     readonly text: string;
     /** Host-delivered immutable images; empty text is valid with at least one. */
     readonly images?: readonly RuntimeInputImage[];
+    /** Optional OAR delivery mode when dispatching into a session (`prompt` by default). */
+    readonly delivery?: 'prompt' | 'steer' | 'queue';
   };
   readonly settings: ResolvedExecutionSettings;
   /** Resume this native session when present; the adapter must not invent one. */

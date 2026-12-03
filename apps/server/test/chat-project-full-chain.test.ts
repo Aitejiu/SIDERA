@@ -15,18 +15,19 @@ import {
   LocalOwnerRuntimeAuthorizer,
   createRuntimeModule,
   runtimeMigrations,
+  type OarRuntimeAdapter,
   type RuntimeDatabase,
   type RuntimeSecretReader
 } from '@workbench/runtime';
 
 import {
   CREDENTIAL_ID,
-  FakeSpawner,
   SCOPE_ID,
   SECRET,
-  temporaryDirectory
-} from '../../../packages/runtime/test/native-fixtures.js';
-import { createExecutionNativeServer } from '../../../packages/runtime/test/execution-fixtures.js';
+  createScriptedOarAdapter,
+  temporaryDirectory,
+  workspace
+} from '../../../packages/runtime/test/oar-test-helpers.js';
 
 import { openDatabase } from '../src/storage/database.js';
 
@@ -48,12 +49,11 @@ async function waitFor(check: () => boolean, timeoutMs = 6_000): Promise<void> {
   }
 }
 
-describe('W10 A1 Chat to OpenCode adapter request', () => {
-  it('sends only the accepted line snapshot as the real adapter prompt', async () => {
+describe('W10 A1 Chat to OAR runtime request', () => {
+  it('sends only the accepted line snapshot as the real OAR prompt', async () => {
     const root = temporaryDirectory('workbench-a1-chain-');
     temporaryDirectories.push(root);
-    const project = path.join(root, 'project');
-    mkdirSync(project, { recursive: true });
+    const project = workspace(root, 'project');
     writeFileSync(
       path.join(project, 'sample.txt'),
       'ADJACENT_BEFORE\r\nORIGINAL_LINE\r\nADJACENT_AFTER\r\n'
@@ -63,28 +63,23 @@ describe('W10 A1 Chat to OpenCode adapter request', () => {
     for (const migration of runtimeMigrations) {
       for (const statement of migration.statements) runtimeDb.exec(statement);
     }
-    const spawner = new FakeSpawner();
-    const native = createExecutionNativeServer(root, spawner);
+    const harness = createScriptedOarAdapter();
     let next = 0;
     const runtime = createRuntimeModule({
       database: runtimeDb as unknown as RuntimeDatabase,
       dataRoot: path.join(root, 'runtime'),
-      probeVersion: async () => 'v2.2.7',
+      oarAdapter: harness.adapter,
       secretReader: {
         async read(_context, credentialId) {
           return { credentialId, version: 7, value: SECRET };
         }
       } satisfies RuntimeSecretReader,
       authorizer: new LocalOwnerRuntimeAuthorizer(),
-      processSpawner: spawner,
-      findFreePort: async () => spawner.nextPort(),
-      fetchImpl: native.fetchImpl,
-      metadataPollIntervalMs: 1,
-      moveConfirmIntervalMs: 1,
       idFactory: () => `00000000-0000-4000-b000-${String(++next).padStart(12, '0')}`
     });
     const installation = await runtime.installations.register({
-      executablePath: '/tmp/opencode-w10-a1-chain'
+      executablePath: '/tmp/opencode-w10-a1-chain',
+      kind: 'opencode'
     });
     const chatHandle = openDatabase({
       dataDir: path.join(root, 'chat-db'),
@@ -144,8 +139,8 @@ describe('W10 A1 Chat to OpenCode adapter request', () => {
         projectRefs: [{ relativePath: 'sample.txt', lineStart: 2, lineEnd: 2 }]
       });
       expect(receipt.status).toBe('accepted');
-      await waitFor(() => native.prompts.length === 1);
-      const prompt = native.prompts[0]!.body.text;
+      await waitFor(() => harness.inputs.length === 1);
+      const prompt = harness.inputs[0]!.input;
       const digest = createHash('sha256').update('ORIGINAL_LINE\r\n').digest('hex');
       expect(prompt).toBe(
         `explain this line\n\n[project-ref path="sample.txt" lines="2-2" sha256="${digest}" snapshot="submit-time"]\nORIGINAL_LINE\r\n[/project-ref]`
@@ -153,8 +148,7 @@ describe('W10 A1 Chat to OpenCode adapter request', () => {
       expect(prompt).toContain('ORIGINAL_LINE');
       expect(prompt).not.toContain('ADJACENT_BEFORE');
       expect(prompt).not.toContain('ADJACENT_AFTER');
-      expect(native.prompts[0]!.body.delivery).toBe('queue');
-      expect(native.promptRejections).toEqual([]);
+      expect(harness.inputs[0]!.delivery).toBe('prompt');
     } finally {
       await chat.close();
       chatHandle.close();
@@ -166,24 +160,22 @@ describe('W10 A1 Chat to OpenCode adapter request', () => {
   it('reconciles a persisted Chat execution through the real Runtime store after rebuild', async () => {
     const root = temporaryDirectory('workbench-a1-startup-reconcile-');
     temporaryDirectories.push(root);
-    const project = path.join(root, 'project');
-    mkdirSync(project, { recursive: true });
+    const project = workspace(root, 'project');
     const runtimeDb = new Database(path.join(root, 'runtime.sqlite3'));
     for (const migration of runtimeMigrations) {
       for (const statement of migration.statements) runtimeDb.exec(statement);
     }
-    const spawner = new FakeSpawner();
-    const native = createExecutionNativeServer(root, spawner, {
-      onPrompt(context) {
-        const message = context.assistantMessage();
-        context.addMessage(message);
-        context.started();
-        context.emit({
-          type: 'session.text.delta',
-          data: { assistantMessageID: message.id, ordinal: 0, delta: 'held open' }
+
+    const firstHarness = createScriptedOarAdapter({
+      turn: async (turn) => {
+        turn.say('held open');
+        await new Promise<void>((resolve) => {
+          turn.signal.addEventListener('abort', () => resolve(), { once: true });
         });
       }
     });
+    const secondHarness = createScriptedOarAdapter();
+
     const chatDataDir = path.join(root, 'chat-db');
     let firstChat: ReturnType<typeof createChatModule>['service'] | undefined;
     let firstHandle: ReturnType<typeof openDatabase> | undefined;
@@ -193,27 +185,23 @@ describe('W10 A1 Chat to OpenCode adapter request', () => {
     let secondRuntime: ReturnType<typeof createRuntimeModule> | undefined;
     try {
       let next = 0;
-      const makeRuntime = (family: string) =>
+      const makeRuntime = (family: string, oarAdapter: OarRuntimeAdapter) =>
         createRuntimeModule({
           database: runtimeDb as unknown as RuntimeDatabase,
           dataRoot: path.join(root, 'runtime'),
-          probeVersion: async () => 'v2.2.7',
+          oarAdapter,
           secretReader: {
             async read(_context, credentialId) {
               return { credentialId, version: 7, value: SECRET };
             }
           } satisfies RuntimeSecretReader,
           authorizer: new LocalOwnerRuntimeAuthorizer(),
-          processSpawner: spawner,
-          findFreePort: async () => spawner.nextPort(),
-          fetchImpl: native.fetchImpl,
-          metadataPollIntervalMs: 1,
-          moveConfirmIntervalMs: 1,
           idFactory: () => `00000000-0000-4000-${family}-${String(++next).padStart(12, '0')}`
         });
-      firstRuntime = makeRuntime('b000');
+      firstRuntime = makeRuntime('b000', firstHarness.adapter);
       const installation = await firstRuntime.installations.register({
-        executablePath: '/tmp/opencode-w13-a1-chain'
+        executablePath: '/tmp/opencode-w13-a1-chain',
+        kind: 'opencode'
       });
       const runtimeId = installation.runtimeId;
       const catalog = {
@@ -272,7 +260,7 @@ describe('W10 A1 Chat to OpenCode adapter request', () => {
         text: 'hold this startup turn'
       });
       expect(receipt.status).toBe('accepted');
-      await waitFor(() => native.prompts.length === 1);
+      await waitFor(() => firstHarness.inputs.length === 1);
       const deadline = Date.now() + 6_000;
       let running: Awaited<ReturnType<typeof firstChat.read>> | undefined;
       for (;;) {
@@ -327,7 +315,7 @@ describe('W10 A1 Chat to OpenCode adapter request', () => {
            WHERE input_id = ? AND chat_id = ? AND execution_id = ?`
         )
         .run(new Date().toISOString(), inputId, summary.chatId, executionId);
-      secondRuntime = makeRuntime('a000');
+      secondRuntime = makeRuntime('a000', secondHarness.adapter);
       secondChat = createChatModule({
         database: secondHandle.db as unknown as ChatDatabase,
         catalog,
@@ -356,8 +344,8 @@ describe('W10 A1 Chat to OpenCode adapter request', () => {
       expect(inputBefore.operationId).toBe(
         (await secondChat.readInput(summary.chatId, inputId)).operationId
       );
-      expect(native.prompts).toHaveLength(1);
-      expect(spawner.children).toHaveLength(1);
+      expect(firstHarness.inputs).toHaveLength(1);
+      expect(secondHarness.openedSessions).toHaveLength(0);
       expect(
         (runtimeDb.prepare('SELECT COUNT(*) AS count FROM runtime_sessions').get() as { count: number })
           .count
@@ -379,4 +367,4 @@ describe('W10 A1 Chat to OpenCode adapter request', () => {
       runtimeDb.close();
     }
   });
-})
+});

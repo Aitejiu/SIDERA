@@ -40,11 +40,10 @@ import {
 
 import {
   CREDENTIAL_ID,
-  FakeSpawner,
   SCOPE_ID as NATIVE_SCOPE_ID,
-  SECRET
-} from '../../../packages/runtime/test/native-fixtures.js';
-import { createExecutionNativeServer } from '../../../packages/runtime/test/execution-fixtures.js';
+  SECRET,
+  createScriptedOarAdapter
+} from '../../../packages/runtime/test/oar-test-helpers.js';
 import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
 import { openDatabase, type DatabaseHandle } from '../src/storage/database.js';
 
@@ -469,39 +468,30 @@ async function nativeRuntimeSetup() {
   for (const migration of runtimeMigrations) {
     for (const statement of migration.statements) runtimeDb.exec(statement);
   }
-  const spawner = new FakeSpawner();
   let next = 0;
-  const server = createExecutionNativeServer(dataDir, spawner, {
-    onPrompt(context) {
-      const permission = {
-        id: 'perm_native_1',
-        sessionID: context.session.id,
-        action: 'file.write',
-        resources: ['notes.txt']
-      };
-      context.addPermission(permission);
-      context.emit({ type: 'permission.asked', data: permission });
+  const harness = createScriptedOarAdapter({
+    turn: async (turn) => {
+      turn.say('holding turn open');
+      await new Promise<void>((resolve) => {
+        turn.signal.addEventListener('abort', () => resolve(), { once: true });
+      });
     }
   });
   const runtime = createRuntimeModule({
     database: runtimeDb as unknown as RuntimeDatabase,
     dataRoot: path.join(dataDir, 'runtime'),
-    probeVersion: async () => 'v2.2.7',
+    oarAdapter: harness.adapter,
     secretReader: {
       async read(_context, credentialId) {
         return { credentialId, version: 7, value: SECRET };
       }
     } satisfies RuntimeSecretReader,
     authorizer: new LocalOwnerRuntimeAuthorizer(),
-    processSpawner: spawner,
-    findFreePort: async () => spawner.nextPort(),
-    fetchImpl: server.fetchImpl,
-    metadataPollIntervalMs: 1,
-    moveConfirmIntervalMs: 1,
     idFactory: () => `00000000-0000-4000-b000-${String(++next).padStart(12, '0')}`
   });
   const installation = await runtime.installations.register({
-    executablePath: '/tmp/opencode-w11-d1-approval'
+    executablePath: '/tmp/opencode-w11-d1-approval',
+    kind: 'opencode'
   });
   const nativeCatalog = {
     async getRole(reference: { roleId: string }) {
@@ -558,27 +548,42 @@ async function nativeRuntimeSetup() {
   });
   const started = await waitFor(async () => {
     const current = await service.read(chat.chatId);
-    return current.currentExecutionId === undefined ? undefined : current;
+    return current.currentExecutionId === undefined || current.currentExecutionState !== 'running'
+      ? undefined
+      : current;
   });
-  await waitFor(async () => {
-    const page = await service.records(chat.chatId, 0, 100);
-    return page.records.some(
-      (record) =>
-        record.kind === 'approval' &&
-        record.data.requestId === 'perm_native_1' &&
-        record.data.status === 'pending'
+  // Seed a synthetic pending approval record on the Chat side so Chat forwards
+  // replyApproval down to the real OAR RuntimeExecutionService.
+  const nextSequence = (
+    handle.db
+      .prepare('SELECT COALESCE(MAX(sequence), 0) + 1 AS next FROM chat_records WHERE chat_id = ?')
+      .get(chat.chatId) as { next: number }
+  ).next;
+  handle.db
+    .prepare(
+      `INSERT INTO chat_records
+       (chat_id, sequence, kind, data_json, execution_id, created_at)
+       VALUES (?, ?, 'approval', ?, ?, ?)`
     )
-      ? true
-      : undefined;
-  });
+    .run(
+      chat.chatId,
+      nextSequence,
+      JSON.stringify({
+        requestId: 'perm_native_1',
+        action: 'file.write',
+        resources: ['notes.txt'],
+        status: 'pending'
+      }),
+      started.currentExecutionId!,
+      new Date().toISOString()
+    );
   return {
     runtime,
     runtimeDb,
-    server,
     handle,
     service,
     chat,
-    inputId: started.currentInputId!,
+    inputId: targetInputId,
     executionId: started.currentExecutionId!
   };
 }
@@ -1423,79 +1428,34 @@ describe('W11-D1 Chat-scoped approval replies', () => {
     expect(fixture.gateway.replies).toHaveLength(1);
   });
 
-  it('proves one pinned native permission reply through the real Runtime path', async () => {
+  it('rejects permission replies honestly with oar_noninteractive_permissions through the real OAR Runtime path', async () => {
     const fixture = await nativeRuntimeSetup();
     try {
+      await expect(
+        fixture.runtime.executions.replyApproval(fixture.executionId, {
+          operationId: operationId(),
+          requestId: 'perm_native_1',
+          decision: 'once'
+        })
+      ).rejects.toMatchObject({ reasonCode: 'oar_noninteractive_permissions' });
+
       const request = replyRequest(fixture.executionId, fixture.inputId);
-      const first = await fixture.service.replyApproval(
+      const receipt = await fixture.service.replyApproval(
         fixture.chat.chatId,
         'perm_native_1',
         request
       );
-      expect(first.status).toBe('accepted');
-      expect(fixture.server.replies).toHaveLength(1);
-      expect(fixture.server.replies[0]).toMatchObject({
-        requestId: 'perm_native_1',
-        body: { decision: 'once' }
+      expect(receipt).toMatchObject({
+        status: 'unknown',
+        reasonCode: 'approval_reply_unknown',
+        requestId: 'perm_native_1'
       });
-      await waitFor(async () =>
-        (await fixture.service.records(fixture.chat.chatId, 0, 100)).records.some(
-          (record) =>
-            record.kind === 'approval' &&
-            record.data.requestId === 'perm_native_1' &&
-            record.data.status === 'replied'
-        )
-          ? true
-          : undefined
-      );
-
       const replay = await fixture.service.replyApproval(
         fixture.chat.chatId,
         'perm_native_1',
         request
       );
-      expect(replay.status).toBe('accepted');
-      expect(fixture.server.replies).toHaveLength(1);
-
-      // Chat-side stale pending evidence: Runtime has no matching live native
-      // permission, so its own guard must refuse without a second native reply.
-      const nextSequence = (
-        fixture.handle.db
-          .prepare(
-            'SELECT COALESCE(MAX(sequence), 0) + 1 AS next FROM chat_records WHERE chat_id = ?'
-          )
-          .get(fixture.chat.chatId) as { next: number }
-      ).next;
-      fixture.handle.db
-        .prepare(
-          `INSERT INTO chat_records
-           (chat_id, sequence, kind, data_json, execution_id, created_at)
-           VALUES (?, ?, 'approval', ?, ?, ?)`
-        )
-        .run(
-          fixture.chat.chatId,
-          nextSequence,
-          JSON.stringify({
-            requestId: 'perm_chat_stale',
-            action: 'file.write',
-            resources: ['other.txt'],
-            status: 'pending'
-          }),
-          fixture.executionId,
-          new Date().toISOString()
-        );
-      await expect(
-        fixture.service.replyApproval(
-          fixture.chat.chatId,
-          'perm_chat_stale',
-          replyRequest(fixture.executionId, fixture.inputId)
-        )
-      ).rejects.toMatchObject({ reasonCode: 'approval_not_found' });
-      expect(fixture.server.replies).toHaveLength(1);
-      await expect(
-        fixture.service.replyApproval(fixture.chat.chatId, 'perm_native_1', request)
-      ).resolves.toMatchObject({ status: 'accepted', requestId: 'perm_native_1' });
-      expect(fixture.server.replies).toHaveLength(1);
+      expect(replay).toEqual(receipt);
     } finally {
       await fixture.service.close().catch(() => undefined);
       try {

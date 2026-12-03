@@ -139,8 +139,8 @@ describe('explicit installation re-check', () => {
   });
 });
 
-describe('OAR-1 14-runtime registration and transitional capability projection', () => {
-  it('registers all 14 OAR CLI kinds with brand metadata and truthful OAR-1 transitional host capabilities', async () => {
+describe('OAR-2 14-runtime registration and full OAR capability projection', () => {
+  it('registers all 14 OAR CLI kinds with brand metadata and unlocked OAR-2 host capabilities', async () => {
     const db = new Database(':memory:');
     for (const migration of runtimeMigrations) {
       for (const statement of migration.statements) db.exec(statement);
@@ -160,44 +160,42 @@ describe('OAR-1 14-runtime registration and transitional capability projection',
         expect(installed.brand?.name).toBeTruthy();
         expect(installed.capabilities.version).toMatchObject({ status: 'supported' });
         expect(installed.capabilities.metadata).toMatchObject({ status: 'supported' });
+        expect(installed.capabilities.session).toMatchObject({
+          status: 'supported',
+          reasonCode: 'oar-session'
+        });
+        expect(installed.capabilities.execution).toMatchObject({
+          status: 'supported',
+          reasonCode: 'oar-execution'
+        });
         expect(installed.capabilities.approvals).toEqual({
           status: 'unsupported',
           reasonCode: 'oar_noninteractive_permissions',
           constraints: {}
         });
 
-        if (kind === 'opencode') {
-          expect(installed.capabilities.session).toMatchObject({ status: 'supported' });
-          expect(installed.capabilities.execution).toMatchObject({ status: 'supported' });
+        if (kind === 'codex' || kind === 'claude') {
           expect(installed.capabilities.move).toMatchObject({
             status: 'supported',
-            reasonCode: 'opencode_native_session_move'
+            reasonCode: 'oar_cross_cwd_resume'
           });
+        } else {
+          expect(installed.capabilities.move).toMatchObject({
+            status: 'unsupported',
+            reasonCode: 'oar_resume_cwd_unsupported'
+          });
+        }
+
+        if (kind === 'dsh') {
+          expect(installed.capabilities.resources).toMatchObject({
+            status: 'unsupported',
+            reasonCode: 'oar_mcp_transports_unsupported'
+          });
+        } else {
           expect(installed.capabilities.resources).toMatchObject({
             status: 'supported',
             reasonCode: 'oar_mcp_transports'
           });
-        } else if (kind === 'codex' || kind === 'claude' || kind === 'pi') {
-          expect(installed.capabilities.session).toMatchObject({ status: 'supported' });
-          expect(installed.capabilities.execution).toMatchObject({ status: 'supported' });
-          expect(installed.capabilities.move).toMatchObject({
-            status: 'unsupported',
-            reasonCode: `${kind}_session_move_unsupported`
-          });
-          expect(installed.capabilities.resources).toMatchObject({
-            status: 'unsupported',
-            reasonCode: `${kind}_resources_unsupported`
-          });
-        } else {
-          const pendingCutover = {
-            status: 'unsupported',
-            reasonCode: 'oar_session_pending_cutover',
-            constraints: { oarSessionSupported: true }
-          };
-          expect(installed.capabilities.session).toEqual(pendingCutover);
-          expect(installed.capabilities.execution).toEqual(pendingCutover);
-          expect(installed.capabilities.move).toEqual(pendingCutover);
-          expect(installed.capabilities.resources).toEqual(pendingCutover);
         }
 
         if (kind !== 'codex') {
@@ -217,7 +215,7 @@ describe('OAR-1 14-runtime registration and transitional capability projection',
     }
   });
 
-  it('derives real OAR installedSessionCapabilities and honors OAR-1 host execution boundaries', async () => {
+  it('derives real OAR installedSessionCapabilities across opencode, codex, dsh, and antigravity', async () => {
     const registry = new OarInstallationRegistry({
       store: store(),
       probeVersion: async (_exec, kind) => (kind === 'opencode' ? 'v2.3.2' : 'v2.5.0')
@@ -231,27 +229,32 @@ describe('OAR-1 14-runtime registration and transitional capability projection',
     });
 
     expect(opencode.brand?.name).toBe('OpenCode');
-    expect(opencode.capabilities.execution).toMatchObject({ status: 'supported' });
+    expect(opencode.capabilities.execution).toMatchObject({
+      status: 'supported',
+      reasonCode: 'oar-execution'
+    });
     expect(opencode.capabilities.resources).toMatchObject({
       status: 'supported',
       reasonCode: 'oar_mcp_transports'
     });
     expect(opencode.capabilities.move).toMatchObject({
-      status: 'supported',
-      reasonCode: 'opencode_native_session_move'
+      status: 'unsupported',
+      reasonCode: 'oar_resume_cwd_unsupported'
     });
 
     expect(codex.brand?.name).toBe('Codex');
     expect(codex.suggestedMinVersion).toBe('0.166.0');
-    expect(codex.capabilities.execution).toMatchObject({ status: 'supported' });
+    expect(codex.capabilities.execution).toMatchObject({
+      status: 'supported',
+      reasonCode: 'oar-execution'
+    });
     expect(codex.capabilities.move).toMatchObject({
-      status: 'unsupported',
-      reasonCode: 'codex_session_move_unsupported',
-      constraints: { oarCrossCwdResume: true }
+      status: 'supported',
+      reasonCode: 'oar_cross_cwd_resume'
     });
     expect(codex.capabilities.resources).toMatchObject({
-      status: 'unsupported',
-      reasonCode: 'codex_resources_unsupported'
+      status: 'supported',
+      reasonCode: 'oar_mcp_transports'
     });
     expect(codex.capabilities.approvals).toMatchObject({
       status: 'unsupported',
@@ -260,18 +263,20 @@ describe('OAR-1 14-runtime registration and transitional capability projection',
 
     expect(dsh.brand?.name).toBe('DeepSeek Harness');
     expect(dsh.capabilities.metadata).toMatchObject({ status: 'supported' });
-    expect(dsh.capabilities.execution).toEqual({
+    expect(dsh.capabilities.execution).toMatchObject({
+      status: 'supported',
+      reasonCode: 'oar-execution'
+    });
+    expect(dsh.capabilities.move).toMatchObject({
       status: 'unsupported',
-      reasonCode: 'oar_session_pending_cutover',
-      constraints: { oarSessionSupported: true }
+      reasonCode: 'oar_resume_cwd_unsupported'
     });
 
     expect(antigravity.brand?.name).toBe('Antigravity');
     expect(antigravity.capabilities.metadata).toMatchObject({ status: 'supported' });
-    expect(antigravity.capabilities.execution).toEqual({
-      status: 'unsupported',
-      reasonCode: 'oar_session_pending_cutover',
-      constraints: { oarSessionSupported: true }
+    expect(antigravity.capabilities.execution).toMatchObject({
+      status: 'supported',
+      reasonCode: 'oar-execution'
     });
   });
 
@@ -340,26 +345,14 @@ describe('OAR-1 14-runtime registration and transitional capability projection',
     });
     const v1Ok = await registry.register({ executablePath: '/opt/opencode-v1-ok', kind: 'opencode' });
     expect(v1Ok.capabilities.metadata).toMatchObject({ status: 'supported' });
-    expect(v1Ok.capabilities.execution).toEqual({
-      status: 'unsupported',
-      reasonCode: 'oar_session_pending_cutover',
-      constraints: { oarSessionSupported: true }
+    expect(v1Ok.capabilities.execution).toMatchObject({
+      status: 'supported',
+      reasonCode: 'oar-execution'
     });
-    expect(v1Ok.capabilities.session).toEqual({
-      status: 'unsupported',
-      reasonCode: 'oar_session_pending_cutover',
-      constraints: { oarSessionSupported: true }
+    expect(v1Ok.capabilities.session).toMatchObject({
+      status: 'supported',
+      reasonCode: 'oar-session'
     });
-
-    const adapter = stubAdapter();
-    const transitionalRegistry = new OarInstallationRegistry({
-      store: store(),
-      oarAdapter: adapter,
-      probeVersion: async (_exec, kind) => (kind === 'opencode' ? 'v1.19.5' : 'v1.0.0')
-    });
-    await transitionalRegistry.register({ executablePath: '/opt/opencode-v1-skip', kind: 'opencode' });
-    await transitionalRegistry.register({ executablePath: '/opt/dsh-skip', kind: 'dsh' });
-    expect(adapter.sessionCapabilities).not.toHaveBeenCalled();
 
     const v2Gap = await registry.register({ executablePath: '/opt/opencode-v2-gap', kind: 'opencode' });
     expect(v2Gap.capabilities.execution).toMatchObject({

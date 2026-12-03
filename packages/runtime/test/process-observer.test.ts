@@ -1,11 +1,8 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-
-import { FakeSpawner, SCOPE_ID, createFakeNativeServer } from './native-fixtures.js';
 
 const cpSpies = vi.hoisted(() => ({
   spawnSync: null as any,
@@ -62,160 +59,6 @@ function identity(value: ReturnType<typeof observeProcessSync>) {
   expect(value.status).toBe('alive');
   if (value.status !== 'alive') throw new Error('not alive');
   return value.identity;
-}
-
-
-type CancellationMode = 'dispose' | 'owner-exit' | 'unknown';
-
-async function cancellationCase(mode: CancellationMode) {
-  const root = temp();
-  const db = new Database(':memory:');
-  const runtimeId = '11111111-1111-4111-8111-111111111111';
-  const ownerPort = 45997;
-  let owner: ReturnType<typeof spawn> | undefined;
-  let target: ReturnType<typeof spawn> | undefined;
-  let ownerPid = 0;
-  let targetPid = 0;
-  const gate = { calls: 0, release: null as null | (() => void) };
-  try {
-    const migrations = (await import('../src/index.js')).runtimeMigrations;
-    for (const migration of migrations) {
-      for (const statement of migration.statements) db.exec(statement);
-    }
-    const ownerScript = [
-      `console.log('server listening on http://127.0.0.1:${ownerPort}');`,
-      "console.log('server password w09-synthetic');",
-      'setInterval(() => undefined, 1000);'
-    ].join('\n');
-    owner = spawn(process.execPath, ['-e', ownerScript], {
-      detached: true,
-      stdio: ['ignore', 'pipe', 'pipe']
-    });
-    children.push(owner);
-    if (owner.pid === undefined) throw new Error('owner did not receive a pid');
-    ownerPid = owner.pid;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    const ownerObservation = observeProcessSync(ownerPid);
-    if (ownerObservation.status !== 'alive') throw new Error('owner identity unavailable');
-
-    target = spawn('/bin/sleep', ['30'], { detached: true, stdio: 'ignore' });
-    children.push(target);
-    if (target.pid === undefined) throw new Error('target did not receive a pid');
-    targetPid = target.pid;
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    const targetObservation = observeProcessSync(targetPid);
-    if (targetObservation.status !== 'alive') throw new Error('target identity unavailable');
-
-    const managedStateDir = path.join(root, 'runtime', runtimeId, 'scope', 'state');
-    mkdirSync(path.join(managedStateDir, 'mcp'), { recursive: true });
-    writeFileSync(path.join(managedStateDir, 'mcp', 'owned.json'), `${JSON.stringify({
-      schema: 'workbench.runtime-mcp-launch-state-v1',
-      name: 'owned',
-      ownerPid,
-      ownerIdentity: {
-        startTicks: ownerObservation.identity.start,
-        cmdlineHash: ownerObservation.identity.fingerprint
-      },
-      wrapperPid: null,
-      wrapperIdentity: null,
-      targetPid,
-      targetIdentity: mode === 'unknown' ? null : {
-        startTicks: targetObservation.identity.start,
-        cmdlineHash: targetObservation.identity.fingerprint
-      }
-    })}\n`);
-
-    vi.resetModules();
-    vi.doMock('../src/process-observer.js', async (importOriginal) => {
-      const actual = await importOriginal<typeof import('../src/process-observer.js')>();
-      return {
-        ...actual,
-        observeProcess: vi.fn(async (pid: number, expectedStart?: string) => {
-          gate.calls += 1;
-          const observation = await actual.observeProcess(pid, expectedStart);
-          if (gate.calls === 1) {
-            await new Promise<void>((resolve) => {
-              gate.release = resolve;
-            });
-          }
-          return observation;
-        })
-      };
-    });
-    const [{ OpenCodeProcessManager }, { RuntimeStore }] = await Promise.all([
-      import('../src/process.js'),
-      import('../src/index.js')
-    ]);
-    const store = new RuntimeStore(db);
-    store.createInstallation({
-      runtimeId,
-      kind: 'opencode',
-      executablePath: '/tmp/opencode-w09-completion',
-      version: 'v2.2.7',
-      capabilities: {},
-      registeredAt: new Date().toISOString()
-    });
-    const spawner = {
-      spawn: () => owner!
-    };
-    const manager = new OpenCodeProcessManager({
-      store,
-      runtimeId,
-      dataRoot: root,
-      spawner,
-      fetchImpl: async () => Response.json({ version: '2.2.7', pid: ownerPid }),
-      terminationGraceMs: 100,
-      terminationTimeoutMs: 1000,
-      findFreePort: async () => ownerPort,
-      idFactory: () => '22222222-2222-4222-8222-222222222222'
-    });
-    const base = path.join(root, 'runtime', runtimeId, 'scope');
-    const dirs = ['config', 'data', 'state', 'cache'].map((name) => path.join(base, name));
-    for (const dir of dirs) mkdirSync(dir, { recursive: true });
-    const acquire = manager.acquire({
-      scopeId: SCOPE_ID,
-      snapshotHash: 'w09-completion',
-      configDir: dirs[0]!,
-      dataDir: dirs[1]!,
-      stateDir: dirs[2]!,
-      cacheDir: dirs[3]!
-    });
-    await waitFor(() => gate.release !== null, 3000);
-    if (mode === 'owner-exit') {
-      owner.kill('SIGKILL');
-      await new Promise((resolve) => owner!.once('exit', resolve));
-    }
-    let dispose = mode === 'owner-exit' ? undefined : manager.dispose();
-    gate.release?.();
-    const receipt = await acquire.then(
-      () => ({ lease: true as const, reason: null }),
-      (error) => ({ lease: false as const, reason: error?.reasonCode ?? null })
-    );
-    if (dispose === undefined) dispose = manager.dispose();
-    let disposeRejected = false;
-    let disposeReason: string | null = null;
-    try {
-      await dispose;
-    } catch (error) {
-      disposeRejected = true;
-      disposeReason = (error as { reasonCode?: string })?.reasonCode ?? null;
-    }
-    const targetAfter = observeProcessSync(targetPid).status;
-    const states = (db.prepare('SELECT state FROM runtime_processes').all() as { state: string }[])
-      .map((row) => row.state);
-    return { receipt, disposeRejected, disposeReason, targetAfter, states };
-  } finally {
-    for (const child of [owner, target]) {
-      if (child !== undefined && child.exitCode === null && child.pid !== undefined) {
-        try { process.kill(-child.pid, 'SIGKILL'); } catch { /* best effort */ }
-        try { child.kill('SIGKILL'); } catch { /* best effort */ }
-      }
-    }
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    vi.doUnmock('../src/process-observer.js');
-    vi.resetModules();
-    db.close();
-  }
 }
 
 describe('platform process identity observer', () => {
@@ -308,33 +151,6 @@ describe('platform process identity observer', () => {
       cmdlineHash: before.fingerprint
     })).toBe('generation_changed');
   });
-
-  it('cancels during identity observation without a ready lease and cleans the known descendant', async () => {
-    const result = await cancellationCase('dispose');
-    expect(result.receipt).toEqual({ lease: false, reason: 'manager_closing' });
-    expect(result.disposeRejected).toBe(false);
-    expect(result.targetAfter).toBe('exited');
-    expect(result.states).not.toContain('ready');
-    expect(result.states).toContain('closed');
-  }, 15_000);
-
-  it('treats owner exit during identity observation as startup exit and cleans the known descendant', async () => {
-    const result = await cancellationCase('owner-exit');
-    expect(result.receipt).toEqual({ lease: false, reason: 'startup_exited' });
-    expect(result.disposeRejected).toBe(false);
-    expect(result.targetAfter).toBe('exited');
-    expect(result.states).not.toContain('ready');
-    expect(result.states).toContain('closed');
-  }, 15_000);
-
-  it('keeps release_unknown and a live target when the descendant identity cannot be confirmed', async () => {
-    const result = await cancellationCase('unknown');
-    expect(result.receipt).toEqual({ lease: false, reason: 'resource_release_unknown' });
-    expect(result.disposeRejected).toBe(true);
-    expect(result.targetAfter).toBe('alive');
-    expect(result.states).not.toContain('ready');
-    expect(result.states).toContain('release_unknown');
-  }, 15_000);
 
   it('keeps a different Linux start generation as evidence without reading cmdline', async () => {
     const state = { pid: 424242, stat: '', cmdlineReads: 0 };

@@ -76,18 +76,8 @@ export interface InstallationRegistryOptions {
   readonly interactiveTerminalAvailable?: () => boolean;
 }
 
-/**
- * Retained for OAR-1 compile compatibility with legacy OpenCode `process.ts` /
- * `native-service.ts` until OAR-2 switches session execution to OAR.
- */
-export function openCodeAdapterVersionSupported(version: string | undefined): boolean {
-  const major = Number.parseInt(/^v?(\d+)/.exec(version ?? '')?.[1] ?? '', 10);
-  return Number.isInteger(major) && major >= 2;
-}
-
 function capabilitiesFromOar(
   kind: OarRuntimeKind,
-  version: string,
   sessionCaps: SessionCapabilityDeclaration,
   versionFailure: OarVersionCheckFailure | null,
   sdkDependencyMissing: boolean
@@ -124,67 +114,30 @@ function capabilitiesFromOar(
     ...(sessionCaps.steer === undefined ? {} : { steer: sessionCaps.steer }),
     ...(sessionCaps.images === undefined ? {} : { images: sessionCaps.images })
   };
+  const resourceConstraints: Record<string, unknown> = hasMcpTransports
+    ? {
+        mcpTransports: [...mcpTransports],
+        ...(sessionCaps.refusedSessionOptions?.mcpServerCredentials === undefined
+          ? {}
+          : { mcpServerCredentialsRefused: true }),
+        ...(sessionCaps.refusedSessionOptions?.appendSystemPrompt === undefined
+          ? {}
+          : { appendSystemPromptRefused: true })
+      }
+    : {};
 
-  // OAR-1 transitional host capability boundary: only runtimes actually
-  // executable by the current NativeRuntimeService report session/execution
-  // supported. Newly discovered OAR CLIs and OpenCode v1 report metadata
-  // supported and session/execution/move/resources as pending OAR-2 cutover.
-  if (kind === 'opencode' && openCodeAdapterVersionSupported(version)) {
-    const resourceConstraints: Record<string, unknown> = hasMcpTransports
-      ? {
-          mcpTransports: [...mcpTransports],
-          ...(sessionCaps.refusedSessionOptions?.mcpServerCredentials === undefined
-            ? {}
-            : { mcpServerCredentialsRefused: true }),
-          ...(sessionCaps.refusedSessionOptions?.appendSystemPrompt === undefined
-            ? {}
-            : { appendSystemPromptRefused: true })
-        }
-      : {};
-    return {
-      version: capability('supported', 'version-probed'),
-      metadata: capability('supported', 'oar-native-metadata'),
-      session: capability('supported', 'oar-session'),
-      move: capability('supported', 'opencode_native_session_move'),
-      execution: capability('supported', 'oar-execution', executionConstraints),
-      approvals: capability('unsupported', 'oar_noninteractive_permissions'),
-      resources: hasMcpTransports
-        ? capability('supported', 'oar_mcp_transports', resourceConstraints)
-        : capability('unsupported', 'oar_mcp_transports_unsupported')
-    };
-  }
-
-  if (kind === 'codex' || kind === 'claude' || kind === 'pi') {
-    return {
-      version: capability('supported', 'version-probed'),
-      metadata: capability('supported', 'oar-native-metadata'),
-      session: capability('supported', 'oar-session'),
-      move: capability(
-        'unsupported',
-        `${kind}_session_move_unsupported`,
-        catalog?.supportsCrossCwdResume ? { oarCrossCwdResume: true } : {}
-      ),
-      execution: capability('supported', 'oar-execution', executionConstraints),
-      approvals: capability('unsupported', 'oar_noninteractive_permissions'),
-      resources: capability(
-        'unsupported',
-        `${kind}_resources_unsupported`,
-        hasMcpTransports ? { oarMcpTransports: [...mcpTransports] } : {}
-      )
-    };
-  }
-
-  const pendingCutover = capability('unsupported', 'oar_session_pending_cutover', {
-    oarSessionSupported: true
-  });
   return {
     version: capability('supported', 'version-probed'),
     metadata: capability('supported', 'oar-native-metadata'),
-    session: pendingCutover,
-    move: pendingCutover,
-    execution: pendingCutover,
+    session: capability('supported', 'oar-session'),
+    move: catalog?.supportsCrossCwdResume
+      ? capability('supported', 'oar_cross_cwd_resume')
+      : capability('unsupported', 'oar_resume_cwd_unsupported'),
+    execution: capability('supported', 'oar-execution', executionConstraints),
     approvals: capability('unsupported', 'oar_noninteractive_permissions'),
-    resources: pendingCutover
+    resources: hasMcpTransports
+      ? capability('supported', 'oar_mcp_transports', resourceConstraints)
+      : capability('unsupported', 'oar_mcp_transports_unsupported')
   };
 }
 
@@ -339,14 +292,7 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
     sdkDependencyMissing: boolean
   ): Promise<RuntimeInstallation['capabilities']> {
     let sessionCaps: SessionCapabilityDeclaration = {};
-    if (
-      versionFailure === null &&
-      !sdkDependencyMissing &&
-      (kind === 'codex' ||
-        kind === 'claude' ||
-        kind === 'pi' ||
-        (kind === 'opencode' && openCodeAdapterVersionSupported(version)))
-    ) {
+    if (versionFailure === null && !sdkDependencyMissing) {
       const available: AvailableInstallation = {
         kind: 'available',
         via: 'executable',
@@ -356,7 +302,7 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
       sessionCaps = await this.#oarAdapter.sessionCapabilities(kind, available);
     }
     return {
-      ...capabilitiesFromOar(kind, version, sessionCaps, versionFailure, sdkDependencyMissing),
+      ...capabilitiesFromOar(kind, sessionCaps, versionFailure, sdkDependencyMissing),
       interactiveTerminal: interactiveTerminalCapabilityFor(
         kind,
         this.#interactiveTerminalAvailable()

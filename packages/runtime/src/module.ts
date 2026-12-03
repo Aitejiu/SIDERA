@@ -44,6 +44,7 @@ import {
 } from './installations.js';
 import {
   OarModelInspectionService,
+  OarNativeSessionService,
   OarNativeStatusService,
   createDefaultOarRuntimeAdapter,
   type OarRuntimeAdapter
@@ -63,12 +64,9 @@ import {
   RuntimeInteractiveTerminalServiceImpl,
   UnavailableInteractiveTerminalService
 } from './interactive-terminal/service.js';
-import { RuntimeNativeSessionDispatcher } from './native-service.js';
 import { RuntimeExecutionService } from './execution-service.js';
-import type { NativeExecutionPortProvider } from './execution-port.js';
-import type { RuntimeProcessSpawner } from './process.js';
+import type { OarExecutionPortProvider } from './execution-port.js';
 import { RuntimeStore, type RuntimeDatabase } from './store.js';
-import type { FetchLike } from './adapters/opencode/client.js';
 
 export { RuntimeModuleError, type RuntimeModuleErrorCode };
 
@@ -176,21 +174,14 @@ export interface RuntimeModuleOptions {
   readonly secretReader?: RuntimeSecretReader;
   readonly resourceReader?: RuntimeResourceReader;
   readonly authorizer?: RuntimeAuthorizer;
-  readonly processSpawner?: RuntimeProcessSpawner;
   readonly probeVersion?: (executablePath: string, kind?: string) => Promise<string>;
   readonly clock?: () => string;
   readonly idFactory?: () => string;
-  readonly findFreePort?: () => Promise<number>;
-  readonly fetchImpl?: FetchLike;
   readonly startupTimeoutMs?: number;
   readonly terminationGraceMs?: number;
   readonly terminationTimeoutMs?: number;
   readonly metadataTimeoutMs?: number;
-  readonly metadataPollIntervalMs?: number;
-  readonly moveConfirmTimeoutMs?: number;
-  readonly moveConfirmIntervalMs?: number;
   readonly maxActiveExecutions?: number;
-  readonly streamReadyTimeoutMs?: number;
   readonly recoveryTimeoutMs?: number;
 }
 
@@ -424,16 +415,15 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
     });
 
   let nativeSessions: RuntimeNativeSessionService = new UnavailableNativeSessionService();
+  let oarNativeSessions: OarNativeSessionService | undefined;
   if (store && options.dataRoot && options.secretReader && options.authorizer) {
-    nativeSessions = new RuntimeNativeSessionDispatcher({
+    oarNativeSessions = new OarNativeSessionService({
       store,
       dataRoot: options.dataRoot,
+      oarAdapter,
       ...(options.nativeDataDirectory === undefined
         ? {}
         : { nativeDataDirectory: options.nativeDataDirectory }),
-      ...(options.nativeProviderDefinitions === undefined
-        ? {}
-        : { nativeProviderDefinitions: options.nativeProviderDefinitions }),
       ...(options.codexHomeDirectory === undefined
         ? {}
         : { codexHomeDirectory: options.codexHomeDirectory }),
@@ -452,38 +442,18 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
       ...(options.piEnvironment === undefined
         ? {}
         : { piEnvironment: options.piEnvironment }),
+      ...(options.runtimeEnvironmentOverrides === undefined
+        ? {}
+        : { runtimeEnvironmentOverrides: options.runtimeEnvironmentOverrides }),
       secretReader: options.secretReader,
       ...(options.resourceReader === undefined
         ? {}
         : { resourceReader: options.resourceReader }),
       authorizer: options.authorizer,
-      ...(options.processSpawner === undefined ? {} : { processSpawner: options.processSpawner }),
-      ...(options.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl }),
       ...(options.clock === undefined ? {} : { now: options.clock }),
-      ...(options.idFactory === undefined ? {} : { idFactory: options.idFactory }),
-      ...(options.findFreePort === undefined ? {} : { findFreePort: options.findFreePort }),
-      ...(options.startupTimeoutMs === undefined
-        ? {}
-        : { startupTimeoutMs: options.startupTimeoutMs }),
-      ...(options.terminationGraceMs === undefined
-        ? {}
-        : { terminationGraceMs: options.terminationGraceMs }),
-      ...(options.terminationTimeoutMs === undefined
-        ? {}
-        : { terminationTimeoutMs: options.terminationTimeoutMs }),
-      ...(options.metadataTimeoutMs === undefined
-        ? {}
-        : { metadataTimeoutMs: options.metadataTimeoutMs }),
-      ...(options.metadataPollIntervalMs === undefined
-        ? {}
-        : { metadataPollIntervalMs: options.metadataPollIntervalMs }),
-      ...(options.moveConfirmTimeoutMs === undefined
-        ? {}
-        : { moveConfirmTimeoutMs: options.moveConfirmTimeoutMs }),
-      ...(options.moveConfirmIntervalMs === undefined
-        ? {}
-        : { moveConfirmIntervalMs: options.moveConfirmIntervalMs })
+      ...(options.idFactory === undefined ? {} : { idFactory: options.idFactory })
     });
+    nativeSessions = oarNativeSessions;
   }
 
   const modelInspectionService =
@@ -583,24 +553,19 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
 
   let executions: RuntimeExecutionGateway = new UnavailableExecutionGateway();
   let executionService: RuntimeExecutionService | undefined;
-  const portProvider =
-    nativeSessions instanceof RuntimeNativeSessionDispatcher
-      ? (nativeSessions as NativeExecutionPortProvider)
-      : undefined;
-  if (!options.executionGateway && store && portProvider) {
+  const portProvider: OarExecutionPortProvider | undefined = oarNativeSessions;
+  if (!options.executionGateway && store && portProvider && options.dataRoot) {
     executionService = new RuntimeExecutionService({
       store,
       nativeSessions,
       ports: portProvider,
+      dataRoot: options.dataRoot,
       authorizer: options.authorizer!,
       ...(options.clock === undefined ? {} : { now: options.clock }),
       ...(options.idFactory === undefined ? {} : { idFactory: options.idFactory }),
       ...(options.maxActiveExecutions === undefined
         ? {}
         : { maxActiveExecutions: options.maxActiveExecutions }),
-      ...(options.streamReadyTimeoutMs === undefined
-        ? {}
-        : { streamReadyTimeoutMs: options.streamReadyTimeoutMs }),
       ...(options.recoveryTimeoutMs === undefined
         ? {}
         : { recoveryTimeoutMs: options.recoveryTimeoutMs })

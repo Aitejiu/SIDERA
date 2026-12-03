@@ -11,8 +11,7 @@ import {
   type RuntimeDatabase,
   type RuntimeSecretReader
 } from '../src/index.js';
-import { codexEnvironment } from '../src/adapters/codex/client.js';
-import { piEnvironment } from '../src/adapters/pi/client.js';
+import { resolveOarRuntimeEnvironment } from '../src/oar/environment.js';
 
 import {
   trustedNodeProbeEnvironment,
@@ -120,16 +119,23 @@ describe('trusted host Node launch path', () => {
     });
   });
 
-  it('adds the trusted host Node directory to the actual Codex and Pi child environments', () => {
-    const env = codexEnvironment({ codexHome: '/tmp/codex-home', pathEnv: '/usr/bin:/bin' });
-    expect(env.PATH.split(':')[0]).toBe(path.dirname(process.execPath));
-    expect(env.PATH).toContain('/usr/bin:/bin');
-    expect(env).not.toHaveProperty('UNRELATED_SECRET');
-    const pi = piEnvironment({ agentDir: '/tmp/pi-agent', pathEnv: '/usr/bin:/bin' });
-    expect(pi.PATH.split(':')[0]).toBe(path.dirname(process.execPath));
-    expect(pi.PI_CODING_AGENT_DIR).toBe('/tmp/pi-agent');
-    expect(pi.PI_OFFLINE).toBe('1');
-    expect(pi).not.toHaveProperty('UNRELATED_SECRET');
+  it('prepends the trusted host Node directory to OAR Codex and Pi environments without leaking unrelated host keys', () => {
+    const codex = resolveOarRuntimeEnvironment('codex', {
+      codexHomeDirectory: '/tmp/codex-home',
+      codexEnvironment: { PATH: '/usr/bin:/bin' }
+    });
+    expect(codex.env.PATH?.split(':')[0]).toBe(path.dirname(process.execPath));
+    expect(codex.env.PATH).toContain('/usr/bin:/bin');
+    expect(codex.env.CODEX_HOME).toBe('/tmp/codex-home');
+    expect(codex.env).not.toHaveProperty('UNRELATED_SECRET');
+
+    const pi = resolveOarRuntimeEnvironment('pi', {
+      piAgentDirectory: '/tmp/pi-agent',
+      piEnvironment: { PATH: '/usr/bin:/bin' }
+    });
+    expect(pi.env.PATH?.split(':')[0]).toBe(path.dirname(process.execPath));
+    expect(pi.env.PI_CODING_AGENT_DIR).toBe('/tmp/pi-agent');
+    expect(pi.env).not.toHaveProperty('UNRELATED_SECRET');
   });
 
   it('keeps a standalone/native executable environment valid when Node is already on PATH', () => {

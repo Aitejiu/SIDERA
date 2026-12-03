@@ -1,6 +1,6 @@
 # Runtime 接入模块
 
-更新：2026-12-03（OAR-1 依赖接入、14 类 CLI 发现/登记与统一 OAR 原生状态/模型/配额检查；W08 A1/A2 与 S1 包外验证仍有效，Session/Execution 切至 OAR 留 OAR-2）。公共包 `@workbench/runtime`。
+更新：2026-12-04（OAR-2 全量完成：14 类 CLI 会话与执行统一切换至 `@botiverse/oar@0.143.0`、`SessionOptions.mcpServers` + `serveMcpTools` 按需 Skill 交付上线，并彻底删除旧四套手写协议/服务代码；`OAR-3` 留待服务端用量聚合与包外验证更新）。公共包 `@workbench/runtime`。
 
 ## 所有权
 
@@ -71,7 +71,15 @@ W01 默认 gateway 明确返回 `runtime_unavailable` / `not_implemented`，不�
 
 ## 原生适配
 
-W02 的 OpenCode 协议探针位于 `src/adapters/opencode`。探针代码和证据不放公共入口的默认导入路径，避免导入模块即探测安装。
+### OAR-2 统一 14 类运行时会话/执行驱动、通用 MCP 与按需 Skill 交付
+
+- **放开全部 14 类 OAR 可执行 CLI 能力声明（`src/installations.ts`）**：移除 OAR-1 过渡期 `oar_session_pending_cutover` 与 `openCodeAdapterVersionSupported` 限制。凡通过探测且满足版本下限（且非 Pi 缺少可选 SDK 的 `pi_sdk_dependency_missing` 降级）的全部 14 类运行时，均按 `@botiverse/oar/capabilities` 真实声明 `version`、`metadata`、`session`、`execution`（`steer`/`images` 约束）为 `supported`；`move` 仅对支持跨 `cwd` `resume` 的 `codex`、`claude` 声明 `supported`（`oar_cross_cwd_resume`），其余 12 类声明 `unsupported`（`oar_resume_cwd_unsupported`）；`approvals` 统一声明 `unsupported`（`oar_noninteractive_permissions`）；`resources` 按 `mcpTransports` 与 `refusedSessionOptions` 真实声明支持/拒绝约束；保留 `pi_sdk_dependency_missing` 与 `*_version_unsupported` 的副作用前拒绝门禁。
+- **统一 OAR 会话服务（`src/oar/session-service.ts`、`src/oar/adapter.ts`）**：`OarNativeSessionService` 取代已彻底删除的 `src/adapters/{opencode,codex,claude,pi}/**`、`native-service.ts`、`codex-service.ts`、`claude-service.ts`、`pi-service.ts`、`process.ts`、`native-facade.ts`、`resource-delivery.ts`、`mcp-stdio-launcher.ts`、`turn-snapshot.ts`、`session-permissions.ts`：
+  - `prepare()` 严格保持 `authorizer.authorize('prepare', ...)` 优先于安装能力门禁、资源校验与任何秘密读取。`native_current` 拒绝非空 `credentialIds`（`auth_source_conflict`）并剥离无关宿主环境变量；`workbench_credential` 按 OAR `credentials.env` 匹配目标环境变量名（不匹配报 `credential_env_unsupported`），仅在内存中通过 `secretReader.read`（`purpose: 'model-provider'` / `'mcp'`）注入 `SessionOptions.env` / `mcpServers`，绝不落盘到 SQLite、文件或 DTO；对 `pi` + `stdio` MCP 遵循 OAR 规范避免在 `SessionOptions.env` 中混合 `null` 删除项。
+  - 按目标运行时规范化模型标识（`opencode`/`pi`/`bottega`/`dsh` 传 `providerId/modelId`，其余 10 类传 `modelId`），将 `UnsupportedOptionError`、`ModelConfirmationError`、`SessionNotFoundError`、`SessionUnavailableError`、`ResumeCwdError` 映射为结构化 `RuntimeModuleError`。
+  - 角色 MCP（`workbench-mcp-v1`）在 `prepare()` 阶段核对 `mcpTransports` 与 `refusedSessionOptions.mcpServerCredentials`（不支持即 fail-closed 报 `mcp_transport_unsupported` / `mcp_credentials_unsupported`，禁用项零秘密且不挂载）；角色 Skill（`workbench-skill-v1`）在 `src/oar/skill-mcp-server.ts` 中通过 `appendSystemPrompt`（仅注入 `{ name, description }` 目录索引）+ 懒加载 `@botiverse/oar` `serveMcpTools`（`127.0.0.1` 随机端口 + 随机 Bearer Token，提供只读 `read_role_skill` / `read_role_skill_file`，严格基于已校验内存快照拒绝路径穿越）按需交付；`dispose()` / `RuntimeModule.close()` 保证并行释放所有活跃 OAR `Session` 与 `ServedMcpTools` 监听端口。
+  - `moveSessionForAttempt` / `verifyMove` 对 `codex`/`claude` 通过 OAR 跨 `cwd` `resume` 校验并原子落账，对其余运行时及 `ResumeCwdError` 诚实返回 `refused / oar_resume_cwd_unsupported`；`getPermissions` / `updatePermissions` 诚实抛出 `oar_noninteractive_permissions`。
+- **精简 OAR 执行网关（`src/execution-service.ts`、`src/execution-port.ts`）**：保留 `RuntimeStore` SQLite 账本（`operations`、`executions`、`execution_events`、`session_claims`、`pending_moves`）、`operationId` 幂等与冲突检测、会话并发 claim 互斥、启动孤儿对账（`reconcile` / `reconcileExisting`）、`W13-C1` 精确 `session_resume_not_found` 预提交事务结算与 `W13-B` 关闭状态保护（关闭时标 `unknown / runtime_closed` 而不伪造终态）。支持 PNG 图片受控 `0600` 临时文件投递与 `finally` 清理、`delivery: 'prompt' | 'steer' | 'queue'`、实时投影 `reply.delta` / `reasoning.delta` / `tool.start` / `tool.update` / `tool.result` / `usage`（含 `usage.tokens` 与顶层 Token 增量）/ `terminal`、`interrupt()` 复用仍存活内存会话 `session.abort()`（不被安装降级阻断）；`replyApproval` 诚实报 `oar_noninteractive_permissions`，`executionTurnSnapshot` 诚实报 `unsupported / native_adapter_unsupported`。
 
 ### OAR-1 统一 14 类运行时发现、显式登记、原生状态与模型检查
 

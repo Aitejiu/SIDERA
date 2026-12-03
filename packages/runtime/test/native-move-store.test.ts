@@ -8,13 +8,13 @@ import { describe, expect, it } from 'vitest';
 
 import {
   LocalOwnerRuntimeAuthorizer,
+  OarNativeSessionService,
   RUNTIME_SCHEMA_VERSION,
   RuntimeStore,
   runtimeMigrations
 } from '../src/index.js';
-import { RuntimeNativeSessionDispatcher } from '../src/native-service.js';
-import { FakeSpawner } from './native-fixtures.js';
 import type { RuntimeDatabase } from '../src/index.js';
+import { createScriptedOarAdapter, temporaryDirectory, workspace } from './oar-test-helpers.js';
 
 const SESSION_ID = 'ses_store_move_test';
 
@@ -565,69 +565,79 @@ describe('runtime session claims and terminal immutability', () => {
     expect(store.getPendingMove(SESSION_ID)?.attemptId).toBeUndefined();
   });
 
-  it('rejects unsupported move verification in the real dispatcher without Native I/O', async () => {
-    for (const kind of ['codex', 'claude', 'pi'] as const) {
-      const db = databaseThrough();
-      insertSession(db, '/old');
-      const store = new RuntimeStore(db as unknown as RuntimeDatabase);
-      store.createInstallation({
-        runtimeId: '11111111-1111-4111-8111-111111111111',
-        kind,
-        executablePath: `/tmp/fake-${kind}-dispatcher`,
-        version: 'fixture',
-        capabilities: {} as never,
-        registeredAt: '2026-11-12T00:00:00.000Z'
-      });
-      const spawner = new FakeSpawner();
-      let transportCalls = 0;
-      const dispatcher = new RuntimeNativeSessionDispatcher({
-        store,
-        dataRoot: '/tmp/runtime-dispatcher-test',
-        secretReader: {
-          async read(_context, credentialId) {
-            return { credentialId, version: 1, value: 'fixture' };
-          }
-        },
-        authorizer: new LocalOwnerRuntimeAuthorizer(),
-        processSpawner: spawner,
-        fetchImpl: async () => {
-          transportCalls += 1;
-          throw new Error('unexpected transport');
-        }
-      });
-      await expect(
-        dispatcher.verifyMove({
-          reference: {
-            runtimeId: '11111111-1111-4111-8111-111111111111',
-            sessionId: SESSION_ID
+  it('refuses unsupported cross-cwd move in OarNativeSessionService without OAR session I/O', async () => {
+    const root = temporaryDirectory('workbench-move-unsupported-');
+    const oldDir = workspace(root, 'old');
+    const newDir = workspace(root, 'new');
+    try {
+      for (const kind of ['opencode', 'pi', 'dsh'] as const) {
+        const db = databaseThrough();
+        insertSession(db, oldDir);
+        const store = new RuntimeStore(db as unknown as RuntimeDatabase);
+        store.createInstallation({
+          runtimeId: '11111111-1111-4111-8111-111111111111',
+          kind,
+          executablePath: `/tmp/fake-${kind}-oar`,
+          version: 'v2.4.3',
+          capabilities: {
+            session: { status: 'supported', reasonCode: 'oar_session', constraints: {} },
+            execution: { status: 'supported', reasonCode: 'oar_session', constraints: {} },
+            move: {
+              status: 'unsupported',
+              reasonCode: 'oar_resume_cwd_unsupported',
+              constraints: {}
+            }
           },
-          attemptId: randomUUID(),
-          fromDirectory: '/old',
-          targetDirectory: '/new'
-        })
-      ).resolves.toEqual({
-        status: 'rejected',
-        reasonCode: 'session_move_unsupported'
-      });
-      await expect(
-        dispatcher.moveSessionForAttempt(SESSION_ID, '/new', randomUUID())
-      ).resolves.toEqual({
-        status: 'refused',
-        reasonCode: 'session_move_unsupported'
-      });
-      expect(spawner.count).toBe(0);
-      expect(transportCalls).toBe(0);
-      expect(
-        db.prepare('SELECT COUNT(*) AS count FROM runtime_session_moves').get()
-      ).toEqual({ count: 0 });
-      expect(
-        db
-          .prepare(
-            'SELECT directory, last_move_receipt_json FROM runtime_sessions WHERE native_session_id = ?'
-          )
-          .get(SESSION_ID)
-      ).toEqual({ directory: '/old', last_move_receipt_json: null });
-      await dispatcher.dispose();
+          registeredAt: '2026-11-12T00:00:00.000Z'
+        });
+        const harness = createScriptedOarAdapter();
+        const service = new OarNativeSessionService({
+          store,
+          dataRoot: path.join(root, 'runtime'),
+          secretReader: {
+            async read(_context, credentialId) {
+              return { credentialId, version: 1, value: 'fixture' };
+            }
+          },
+          authorizer: new LocalOwnerRuntimeAuthorizer(),
+          oarAdapter: harness.adapter
+        });
+        await expect(
+          service.verifyMove({
+            reference: {
+              runtimeId: '11111111-1111-4111-8111-111111111111',
+              sessionId: SESSION_ID
+            },
+            attemptId: randomUUID(),
+            fromDirectory: oldDir,
+            targetDirectory: newDir
+          })
+        ).resolves.toEqual({
+          status: 'rejected',
+          reasonCode: 'session_move_not_confirmed'
+        });
+        await expect(
+          service.moveSessionForAttempt(SESSION_ID, newDir, randomUUID())
+        ).resolves.toEqual({
+          status: 'refused',
+          reasonCode: 'oar_resume_cwd_unsupported'
+        });
+        expect(harness.openedSessions).toHaveLength(0);
+        expect(
+          db.prepare('SELECT COUNT(*) AS count FROM runtime_session_moves').get()
+        ).toEqual({ count: 0 });
+        expect(
+          db
+            .prepare(
+              'SELECT directory, last_move_receipt_json FROM runtime_sessions WHERE native_session_id = ?'
+            )
+            .get(SESSION_ID)
+        ).toEqual({ directory: oldDir, last_move_receipt_json: null });
+        await service.dispose();
+        db.close();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 

@@ -41,5 +41,4 @@ export {
 } from './interactive-terminal/herdr-transport.js';
 export * from './module.js';
 export * from './store.js';
-export * from "./process.js";
-export * from "./resource-content.js";
+export * from './resource-content.js';
