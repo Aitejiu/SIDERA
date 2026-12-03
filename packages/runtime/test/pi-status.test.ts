@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -18,6 +19,7 @@ import {
   OarNativeStatusService,
   RuntimeModuleError,
   RuntimeStore,
+  createDefaultOarRuntimeAdapter,
   createRuntimeModule,
   runtimeMigrations,
   type OarRuntimeAdapter,
@@ -818,6 +820,9 @@ rl.on('line', (line) => {
         models: [
           // R2-02: Same provider/id as a built-in vision model, overridden by this Pi install to text-only!
           { provider: 'anthropic', id: 'claude-sonnet-4-5', name: 'Claude Sonnet Override', reasoning: false, input: ['text'] },
+          // R2-02 (Post-R3): Raw RPC id containing provider/ prefix ('openrouter/auto') MUST NOT collide with sibling 'auto'
+          { provider: 'openrouter', id: 'openrouter/auto', name: 'OpenRouter Auto Vision', reasoning: false, input: ['text', 'image'] },
+          { provider: 'openrouter', id: 'auto', name: 'OpenRouter Plain Auto Text', reasoning: false, input: ['text'] },
           { provider: 'rpc-ext', id: 'rpc-vision', name: 'RPC Vision', reasoning: false, input: ['text', 'image'] },
           { provider: 'rpc-ext', id: 'rpc-text', name: 'RPC Text', reasoning: false, input: ['text'] },
           { provider: 'rpc-ext', id: 'rpc-unknown', name: 'RPC Unknown', reasoning: false }
@@ -856,6 +861,9 @@ rl.on('line', (line) => {
 
       // R2-02: Built-in vision model key overridden to ['text'] by selected Pi MUST stay ['text'] (never inherit static built-in image!)
       expect(byKey.get('anthropic/claude-sonnet-4-5')?.input).toEqual(['text']);
+      // R2-02 (Post-R3): provider-prefixed native id ('openrouter/auto') and sibling 'auto' stay distinct without key collision
+      expect(byKey.get('openrouter/openrouter/auto')?.input).toEqual(['text', 'image']);
+      expect(byKey.get('openrouter/auto')?.input).toEqual(['text']);
       // Authoritative RPC modalities preserved
       expect(byKey.get('rpc-ext/rpc-vision')?.input).toEqual(['text', 'image']);
       expect(byKey.get('rpc-ext/rpc-text')?.input).toEqual(['text']);
@@ -873,6 +881,8 @@ rl.on('line', (line) => {
         inspected.models.map((m) => [`${m.providerId}/${m.modelId}`, m])
       );
       expect(inspectedByKey.get('anthropic/claude-sonnet-4-5')?.input).toEqual(['text']);
+      expect(inspectedByKey.get('openrouter/openrouter/auto')?.input).toEqual(['text', 'image']);
+      expect(inspectedByKey.get('openrouter/auto')?.input).toEqual(['text']);
       expect(inspectedByKey.get('rpc-ext/rpc-vision')?.input).toEqual(['text', 'image']);
       expect(inspectedByKey.get('rpc-ext/rpc-text')?.input).toEqual(['text']);
       expect(inspectedByKey.get('rpc-ext/rpc-unknown')?.input).toBeUndefined();
@@ -882,15 +892,16 @@ rl.on('line', (line) => {
     }
   });
 
-  it('R2-01: survives early child stdin close / EPIPE on modality RPC without uncaught errors, leaving modalities undefined and host operational', async () => {
+  it('R2-01: triggers a genuine async EPIPE on child.stdin and absorbs it cleanly with listenerCount > 0, leaving modalities undefined and host operational', async () => {
     const root = temp();
     const agentDir = path.join(root, 'pi-agent');
     mkdirSync(agentDir, { recursive: true });
 
     // Synthetic Pi CLI:
     // - When OAR_PI_RPC_DIRECTORY is set (1st OAR catalog RPC), returns models cleanly.
-    // - When OAR_PI_RPC_DIRECTORY is absent (2nd modality RPC), immediately closes stdin & exits 1
-    //   to exercise real broken-pipe / EPIPE handling on child.stdin.write().
+    // - When OAR_PI_RPC_DIRECTORY is absent (2nd modality RPC), closes ONLY fd 0 (stdin read end),
+    //   signals "stdin-closed\n" on stdout, and stays alive briefly so the parent's write triggers a
+    //   100% genuine OS-level kernel EPIPE error on child.stdin.
     const flakyPi = path.join(root, 'flaky-pi');
     writeFileSync(
       flakyPi,
@@ -911,9 +922,10 @@ if (!args.includes('--mode')) {
   process.exit(0);
 }
 if (!process.env.OAR_PI_RPC_DIRECTORY) {
-  // Immediately destroy stdin and exit non-zero to trigger async EPIPE on parent write.
-  try { process.stdin.destroy(); } catch {}
-  process.exit(1);
+  fs.closeSync(0);
+  process.stdout.write('stdin-closed\\n');
+  setTimeout(() => process.exit(1), 500);
+  return;
 }
 fs.writeFileSync(
   path.join(process.env.OAR_PI_RPC_DIRECTORY, 'ready'),
@@ -961,6 +973,48 @@ rl.on('line', (line) => {
     process.on('uncaughtException', onUncaught);
     process.on('unhandledRejection', onUnhandled);
 
+    let listenerCountBeforeWrite = 0;
+    const observedStdinErrorCodes: string[] = [];
+    const observedSpawn = ((command: string, args?: readonly string[], options?: Parameters<typeof spawn>[2]) => {
+      const child = spawn(command, args ?? [], options ?? {});
+      if (child.stdin !== null && child.stdout !== null) {
+        const stdin = child.stdin;
+        const origWrite = stdin.write.bind(stdin);
+        let readyForEpipeResolve: (() => void) | undefined;
+        const readyForEpipe = new Promise<void>((resolve) => {
+          readyForEpipeResolve = resolve;
+        });
+        child.stdout.on('data', (chunk: Buffer | string) => {
+          if (String(chunk).includes('stdin-closed')) {
+            readyForEpipeResolve?.();
+          }
+        });
+        stdin.write = ((chunk: unknown, encodingOrCb?: unknown, maybeCb?: unknown) => {
+          // Verify adapter attached error listener synchronously BEFORE calling write()
+          listenerCountBeforeWrite = stdin.listenerCount('error');
+          stdin.on('error', (err: NodeJS.ErrnoException) => {
+            if (typeof err.code === 'string') observedStdinErrorCodes.push(err.code);
+          });
+          // Wait until child has genuinely closed fd 0 at the OS level, then issue the real write -> genuine EPIPE!
+          void readyForEpipe.then(() => {
+            if (typeof encodingOrCb === 'function') {
+              origWrite(chunk as string, encodingOrCb as (err?: Error | null) => void);
+            } else if (typeof maybeCb === 'function') {
+              origWrite(
+                chunk as string,
+                encodingOrCb as BufferEncoding,
+                maybeCb as (err?: Error | null) => void
+              );
+            } else {
+              origWrite(chunk as string);
+            }
+          });
+          return true;
+        }) as typeof stdin.write;
+      }
+      return child;
+    }) as typeof spawn;
+
     const db = new Database(':memory:');
     for (const m of runtimeMigrations) {
       for (const s of m.statements) db.exec(s);
@@ -969,6 +1023,7 @@ rl.on('line', (line) => {
       database: db as unknown as RuntimeDatabase,
       dataRoot: path.join(root, 'runtime-data'),
       piAgentDirectory: agentDir,
+      oarAdapter: createDefaultOarRuntimeAdapter({ spawnPiRpc: observedSpawn }),
       secretReader: { async read() { throw new Error('unused'); } },
       authorizer: new LocalOwnerRuntimeAuthorizer()
     });
@@ -987,7 +1042,10 @@ rl.on('line', (line) => {
         (m) => m.providerId === 'anthropic' && m.modelId === 'claude-sonnet-4-5'
       );
       expect(sonnet).toBeDefined();
-      // Modality RPC exited early -> MUST stay undefined (fail-closed, never fall back to static table)
+      // Prove listener was attached before write AND real OS EPIPE fired and was absorbed
+      expect(listenerCountBeforeWrite).toBeGreaterThan(0);
+      expect(observedStdinErrorCodes).toContain('EPIPE');
+      // Modality RPC failed with EPIPE -> MUST stay undefined (fail-closed, never guess)
       expect(sonnet?.input).toBeUndefined();
 
       // Host remains healthy and responsive to subsequent requests

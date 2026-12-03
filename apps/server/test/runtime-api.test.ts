@@ -1358,6 +1358,8 @@ rl.on('line', (line) => {
         models: [
           { provider: 'local-gw', id: 'gw-vision', name: 'GW Vision', reasoning: false, input: ['text', 'image'] },
           { provider: 'anthropic', id: 'claude-sonnet-4-5', name: 'Overridden Sonnet Text Only', reasoning: false, input: ['text'] },
+          { provider: 'openrouter', id: 'openrouter/auto', name: 'OpenRouter Auto Vision', reasoning: false, input: ['text', 'image'] },
+          { provider: 'openrouter', id: 'auto', name: 'OpenRouter Plain Auto Text', reasoning: false, input: ['text'] },
           { provider: 'rpc-only', id: 'rpc-missing', name: 'RPC Missing', reasoning: false }
         ]
       }
@@ -1399,6 +1401,18 @@ rl.on('line', (line) => {
       instructions: 'overridden built-in vision key resolved as text-only by selected Pi',
       model: { providerId: 'anthropic', modelId: 'claude-sonnet-4-5' }
     });
+    const realPiOpenRouterAutoVisionRole = await realPiApp.modules.catalog.service.createRole({
+      name: 'real-pi-openrouter-auto-vision',
+      runtimeConfigId: realPiCfg.runtimeConfigId,
+      instructions: 'provider-prefixed native id openrouter/auto vision model',
+      model: { providerId: 'openrouter', modelId: 'openrouter/auto' }
+    });
+    const realPiOpenRouterPlainAutoTextRole = await realPiApp.modules.catalog.service.createRole({
+      name: 'real-pi-openrouter-plain-auto-text',
+      runtimeConfigId: realPiCfg.runtimeConfigId,
+      instructions: 'sibling plain auto text-only model under openrouter',
+      model: { providerId: 'openrouter', modelId: 'auto' }
+    });
     const realPiMissingRole = await realPiApp.modules.catalog.service.createRole({
       name: 'real-pi-missing',
       runtimeConfigId: realPiCfg.runtimeConfigId,
@@ -1411,6 +1425,14 @@ rl.on('line', (line) => {
       reasonCode: undefined
     });
     expect(await submitPngViaHttp(realPiApp, realPiOverrideTextRole.roleId)).toEqual({
+      status: 400,
+      reasonCode: 'attachment_image_unsupported'
+    });
+    expect(await submitPngViaHttp(realPiApp, realPiOpenRouterAutoVisionRole.roleId)).toEqual({
+      status: 202,
+      reasonCode: undefined
+    });
+    expect(await submitPngViaHttp(realPiApp, realPiOpenRouterPlainAutoTextRole.roleId)).toEqual({
       status: 400,
       reasonCode: 'attachment_image_unsupported'
     });

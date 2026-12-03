@@ -51,6 +51,7 @@ import {
 } from './oar/session-service.js';
 import {
   parseStrictIsoTimestamp,
+  resolveUsageWindow,
   type RuntimeExecutionEventRow,
   type RuntimeExecutionRow,
   type RuntimeOperationRow,
@@ -2738,7 +2739,8 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       );
     }
     const rawNow = request.now ?? this.#now();
-    const { normalizedIso: nowIso } = parseStrictIsoTimestamp(rawNow, 'now');
+    const parsedNow = parseStrictIsoTimestamp(rawNow, 'now');
+    resolveUsageWindow(days, parsedNow);
     this.#authorizer.authorize('runtime.usage', {
       actor: 'local-owner',
       scopeId: request.runtimeId,
@@ -2752,7 +2754,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         'runtime_not_registered'
       );
     }
-    return this.#store.summarizeRuntimeUsage(request.runtimeId, days, nowIso);
+    return this.#store.summarizeRuntimeUsage(request.runtimeId, days, parsedNow);
   }
 
   #execution(executionId: string): RuntimeExecutionRow {

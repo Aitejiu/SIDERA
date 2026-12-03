@@ -56,6 +56,8 @@ export interface OarSessionOpenContext extends Partial<SessionOpenContext> {
 
 export interface DefaultOarRuntimeAdapterOptions {
   readonly makeFifo?: MakeFifoFn;
+  /** Optional test seam for observing/injecting Pi RPC subprocess spawning. */
+  readonly spawnPiRpc?: typeof spawn;
 }
 
 export type OarModelInputModality = 'text' | 'image';
@@ -311,11 +313,13 @@ function wrapSessionWithFifoAndRedaction(
 export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
   readonly #runtimeCache = new Map<string, Promise<Runtime>>();
   readonly #makeFifo: MakeFifoFn | undefined;
+  readonly #spawnPiRpc: typeof spawn | undefined;
   readonly #pendingReleases = new Set<Promise<void>>();
   #releaseFailure: unknown = undefined;
 
   constructor(options: DefaultOarRuntimeAdapterOptions = {}) {
     this.#makeFifo = options.makeFifo;
+    this.#spawnPiRpc = options.spawnPiRpc;
   }
 
   #trackLateRelease(
@@ -732,7 +736,8 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
       return enrichPiListModelsResult(result, installation, {
         ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
         ...(oarEnv === undefined ? {} : { env: oarEnv }),
-        ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs })
+        ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+        ...(this.#spawnPiRpc === undefined ? {} : { spawnImpl: this.#spawnPiRpc })
       });
     }
     return result;
@@ -952,6 +957,7 @@ async function queryPiRpcModelModalities(
     readonly cwd?: string;
     readonly env?: Readonly<Record<string, string | null>>;
     readonly timeoutMs?: number;
+    readonly spawnImpl?: typeof spawn;
   }
 ): Promise<PiRpcModalitiesResult> {
   const modalities = new Map<string, readonly OarModelInputModality[]>();
@@ -970,7 +976,8 @@ async function queryPiRpcModelModalities(
   }
 
   const timeoutMs = Math.max(500, Math.min(options.timeoutMs ?? 15_000, 30_000));
-  const child = spawn(
+  const spawnFn = options.spawnImpl ?? spawn;
+  const child = spawnFn(
     executablePath,
     [
       '--mode',
@@ -1055,9 +1062,7 @@ async function queryPiRpcModelModalities(
             if (typeof item.provider !== 'string' || typeof item.id !== 'string') continue;
             const parsedModalities = normalizeModelInputModalities(item.input);
             if (parsedModalities !== undefined) {
-              const prefix = `${item.provider}/`;
-              const cleanId = item.id.startsWith(prefix) ? item.id.slice(prefix.length) : item.id;
-              modalities.set(`${item.provider}\0${cleanId || item.id}`, parsedModalities);
+              modalities.set(`${item.provider}\0${item.id}`, parsedModalities);
             }
           }
         }
@@ -1123,6 +1128,7 @@ async function enrichPiListModelsResult(
     readonly cwd?: string;
     readonly env?: Readonly<Record<string, string | null>>;
     readonly timeoutMs?: number;
+    readonly spawnImpl?: typeof spawn;
   }
 ): Promise<Extract<OarListModelsResult, { readonly kind: 'ok' }>> {
   if (result.models.length === 0) return result;

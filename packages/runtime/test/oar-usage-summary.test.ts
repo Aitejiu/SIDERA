@@ -806,6 +806,78 @@ describe('OAR-3 runtime summarizeUsage contract', () => {
           now: '0099-02-29T00:00:00Z'
         })
       ).rejects.toMatchObject({ reasonCode: 'invalid_request' });
+
+      // R2-04 (Post-R3): sub-millisecond boundary equality aligns SQLite strftime('%f') rounding with JS windowEnd
+      const boundaryScope = randomUUID();
+      const boundaryExec = randomUUID();
+      const boundaryTs = '2026-12-04T04:00:00.0009+08:00'; // rounds to 2026-12-03T20:00:00.001Z in both SQLite and JS
+      seedExecution(db, {
+        executionId: boundaryExec,
+        runtimeId: codex.runtimeId,
+        scopeId: boundaryScope,
+        state: 'succeeded',
+        requestedModel: { providerId: 'openai', modelId: 'gpt-5-codex' },
+        createdAt: boundaryTs,
+        updatedAt: boundaryTs
+      });
+      seedUsageEvent(db, {
+        executionId: boundaryExec,
+        sequence: 1,
+        occurredAt: boundaryTs,
+        data: { usage: { tokens: { input: 250, output: 100 } } }
+      });
+
+      const boundarySummary = await runtime.executions.summarizeUsage({
+        runtimeId: codex.runtimeId,
+        days: 1,
+        now: boundaryTs
+      });
+      expect(boundarySummary.windowEnd).toBe('2026-12-03T20:00:00.001Z');
+      expect(boundarySummary.totals.executions).toBe(3); // execPlus8 + execMinus5 + boundaryExec (all on 2026-12-03 UTC)
+      expect(boundarySummary.totals.totalTokens).toBe(1050);
+      expect(boundarySummary.lastActiveAt).toBe('2026-12-03T20:00:00.001Z');
+      expect(boundarySummary.daily).toEqual([
+        expect.objectContaining({
+          date: '2026-12-03',
+          executions: 3,
+          totalTokens: 1050
+        })
+      ]);
+      const boundaryScopeRow = boundarySummary.byScope.find((s) => s.scopeId === boundaryScope);
+      expect(boundaryScopeRow).toMatchObject({
+        scopeId: boundaryScope,
+        executions: 1,
+        totalTokens: 350,
+        lastUsedAt: '2026-12-03T20:00:00.001Z'
+      });
+
+      // R3-01 (Post-R3): year-zero single-day window succeeds with well-formed 4-digit YYYY-MM-DD key;
+      // negative BCE crossings (offset before 0000-01-01T00:00:00Z or days > 1 at 0000-01-01) reject with invalid_request.
+      const yearZeroOk = await runtime.executions.summarizeUsage({
+        runtimeId: codex.runtimeId,
+        days: 1,
+        now: '0000-01-01T12:00:00Z'
+      });
+      expect(yearZeroOk.windowStart).toBe('0000-01-01T00:00:00.000Z');
+      expect(yearZeroOk.windowEnd).toBe('0000-01-01T12:00:00.000Z');
+      expect(yearZeroOk.daily).toHaveLength(1);
+      expect(yearZeroOk.daily[0]?.date).toBe('0000-01-01');
+
+      await expect(
+        runtime.executions.summarizeUsage({
+          runtimeId: codex.runtimeId,
+          days: 1,
+          now: '0000-01-01T00:00:00+01:00'
+        })
+      ).rejects.toMatchObject({ reasonCode: 'invalid_request' });
+
+      await expect(
+        runtime.executions.summarizeUsage({
+          runtimeId: codex.runtimeId,
+          days: 2,
+          now: '0000-01-01T00:00:00Z'
+        })
+      ).rejects.toMatchObject({ reasonCode: 'invalid_request' });
     } finally {
       await runtime.close();
       db.close();

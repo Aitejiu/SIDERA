@@ -2692,19 +2692,10 @@ export class RuntimeStore {
   summarizeRuntimeUsage(
     runtimeId: string,
     days: number,
-    nowIso: string
+    now: ParsedIsoTimestamp | string
   ): RuntimeUsageSummary {
-    const { epochMs: endMs, normalizedIso: windowEnd } = parseStrictIsoTimestamp(nowIso, 'now');
-    const endDate = new Date(endMs);
-    const endDayDate = new Date(0);
-    endDayDate.setUTCFullYear(
-      endDate.getUTCFullYear(),
-      endDate.getUTCMonth(),
-      endDate.getUTCDate()
-    );
-    const endDayUtcStart = endDayDate.getTime();
-    const windowStartMs = endDayUtcStart - (days - 1) * 86_400_000;
-    const windowStart = formatUtcIso(windowStartMs);
+    const parsedNow = typeof now === 'string' ? parseStrictIsoTimestamp(now, 'now') : now;
+    const { windowStartMs, windowStart, windowEnd } = resolveUsageWindow(days, parsedNow);
 
     // Query 1a (executions table only): live claim counts & recency per scope across all history,
     // normalized to UTC instant via strftime('%Y-%m-%dT%H:%M:%fZ', ...) so offset timestamps sort accurately.
@@ -2746,6 +2737,7 @@ export class RuntimeStore {
       typeof rawLastActive === 'string' && rawLastActive !== '' ? rawLastActive : undefined;
 
     // Query 2 (window-bounded by true UTC instant): join ONLY the single latest MAX(sequence) usage event.
+    // Selects SQLite-normalized 24-char UTC strings so sub-ms rounding matches the WHERE bounds identically.
     const rows = this.#db
       .prepare(
         `SELECT
@@ -2754,8 +2746,8 @@ export class RuntimeStore {
            e.state,
            e.requested_model_json,
            e.reported_model_json,
-           e.created_at,
-           e.updated_at,
+           strftime('%Y-%m-%dT%H:%M:%fZ', e.created_at) AS created_at_utc,
+           strftime('%Y-%m-%dT%H:%M:%fZ', e.updated_at) AS updated_at_utc,
            u.data_json AS latest_usage_json
          FROM runtime_executions e
          LEFT JOIN runtime_execution_events u
@@ -2773,8 +2765,6 @@ export class RuntimeStore {
       )
       .all(runtimeId, windowStart, windowEnd);
 
-    const utcDateKey = (ms: number): string => formatUtcIso(ms).slice(0, 10);
-
     interface MutableDaily {
       readonly date: string;
       executions: number;
@@ -2791,7 +2781,7 @@ export class RuntimeStore {
     const dailyBuckets: MutableDaily[] = [];
     const dailyByDate = new Map<string, MutableDaily>();
     for (let offset = 0; offset < days; offset += 1) {
-      const date = utcDateKey(windowStartMs + offset * 86_400_000);
+      const date = formatUtcDateKey(windowStartMs + offset * 86_400_000);
       const bucket: MutableDaily = {
         date,
         executions: 0,
@@ -2817,7 +2807,6 @@ export class RuntimeStore {
       cacheReadTokens: number;
       cacheWriteTokens: number;
       lastUsedAt: string;
-      lastUsedMs: number;
     }
 
     interface MutableModel {
@@ -2850,12 +2839,13 @@ export class RuntimeStore {
       const row = record(rawRow);
       const scopeId = string(row.scope_id);
       const state = string(row.state);
-      const createdAt = string(row.created_at);
-      const updatedAt = string(row.updated_at);
-      const createdMs = Date.parse(createdAt);
-      const updatedMs = Date.parse(updatedAt);
+      const createdAtUtc = typeof row.created_at_utc === 'string' ? row.created_at_utc : '';
+      const updatedAtUtc =
+        typeof row.updated_at_utc === 'string' && row.updated_at_utc !== ''
+          ? row.updated_at_utc
+          : createdAtUtc;
 
-      if (!Number.isFinite(createdMs) || createdMs < windowStartMs || createdMs > endMs) {
+      if (createdAtUtc === '' || createdAtUtc < windowStart || createdAtUtc > windowEnd) {
         continue;
       }
 
@@ -2877,7 +2867,7 @@ export class RuntimeStore {
       totalCacheRead += tokens.cacheReadTokens;
       totalCacheWrite += tokens.cacheWriteTokens;
 
-      const dayBucket = dailyByDate.get(utcDateKey(createdMs));
+      const dayBucket = dailyByDate.get(createdAtUtc.slice(0, 10));
       if (dayBucket !== undefined) {
         dayBucket.executions += 1;
         if (state === 'succeeded') dayBucket.succeeded += 1;
@@ -2890,8 +2880,6 @@ export class RuntimeStore {
         dayBucket.cacheWriteTokens += tokens.cacheWriteTokens;
       }
 
-      const effectiveScopeMs = Number.isFinite(updatedMs) ? updatedMs : createdMs;
-      const effectiveScopeIso = formatUtcIso(effectiveScopeMs);
       let scopeEntry = scopeMap.get(scopeId);
       if (scopeEntry === undefined) {
         scopeEntry = {
@@ -2902,8 +2890,7 @@ export class RuntimeStore {
           reasoningTokens: 0,
           cacheReadTokens: 0,
           cacheWriteTokens: 0,
-          lastUsedAt: effectiveScopeIso,
-          lastUsedMs: effectiveScopeMs
+          lastUsedAt: updatedAtUtc
         };
         scopeMap.set(scopeId, scopeEntry);
       }
@@ -2913,9 +2900,8 @@ export class RuntimeStore {
       scopeEntry.reasoningTokens += tokens.reasoningTokens;
       scopeEntry.cacheReadTokens += tokens.cacheReadTokens;
       scopeEntry.cacheWriteTokens += tokens.cacheWriteTokens;
-      if (effectiveScopeMs >= scopeEntry.lastUsedMs) {
-        scopeEntry.lastUsedMs = effectiveScopeMs;
-        scopeEntry.lastUsedAt = effectiveScopeIso;
+      if (updatedAtUtc >= scopeEntry.lastUsedAt) {
+        scopeEntry.lastUsedAt = updatedAtUtc;
       }
 
       const model =
@@ -2992,11 +2978,8 @@ export class RuntimeStore {
           };
         }
         let lastUsedAt = entry.lastUsedAt;
-        if (active !== undefined) {
-          const activeMs = Date.parse(active.maxUpdatedAt);
-          if (Number.isFinite(activeMs) && activeMs > entry.lastUsedMs) {
-            lastUsedAt = active.maxUpdatedAt;
-          }
+        if (active !== undefined && active.maxUpdatedAt > lastUsedAt) {
+          lastUsedAt = active.maxUpdatedAt;
         }
         return {
           scopeId: entry.scopeId,
@@ -3088,6 +3071,25 @@ export class RuntimeStore {
 const STRICT_ISO_TIMESTAMP_PATTERN =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/;
 
+export interface ParsedIsoTimestamp {
+  readonly epochMs: number;
+  readonly normalizedIso: string;
+}
+
+const YEAR_ZERO_START_MS = (() => {
+  const d = new Date(0);
+  d.setUTCFullYear(0, 0, 1);
+  return d.getTime();
+})();
+
+function formatUtcDateKey(epochMs: number): string {
+  const date = new Date(epochMs);
+  const yyyy = String(date.getUTCFullYear()).padStart(4, '0');
+  const mm = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(date.getUTCDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
 function formatUtcIso(epochMs: number): string {
   const date = new Date(epochMs);
   const year = date.getUTCFullYear();
@@ -3103,13 +3105,56 @@ function formatUtcIso(epochMs: number): string {
 }
 
 /**
+ * Resolves the UTC window boundaries for `summarizeUsage` and enforces the
+ * `0000-01-01T00:00:00.000Z` lower bound so neither `now` nor `windowStart`
+ * crosses into negative BCE years.
+ */
+export function resolveUsageWindow(
+  days: number,
+  parsedNow: ParsedIsoTimestamp
+): {
+  readonly windowStartMs: number;
+  readonly windowStart: string;
+  readonly windowEnd: string;
+} {
+  if (parsedNow.epochMs < YEAR_ZERO_START_MS) {
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      'Usage summary window must stay on or after 0000-01-01T00:00:00.000Z.',
+      'invalid_request'
+    );
+  }
+  const endDate = new Date(parsedNow.epochMs);
+  const endDayDate = new Date(0);
+  endDayDate.setUTCFullYear(
+    endDate.getUTCFullYear(),
+    endDate.getUTCMonth(),
+    endDate.getUTCDate()
+  );
+  const windowStartMs = endDayDate.getTime() - (days - 1) * 86_400_000;
+  if (windowStartMs < YEAR_ZERO_START_MS) {
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      'Usage summary window must stay on or after 0000-01-01T00:00:00.000Z.',
+      'invalid_request'
+    );
+  }
+  return {
+    windowStartMs,
+    windowStart: formatUtcIso(windowStartMs),
+    windowEnd: parsedNow.normalizedIso
+  };
+}
+
+/**
  * Strictly validates an ISO-8601 timestamp carrying an explicit timezone (`Z` or `±HH:MM`)
  * and verifies that the calendar date (including low years `0000..0099`) and offset are real.
+ * Fractional seconds round to milliseconds identically to SQLite `strftime('%Y-%m-%dT%H:%M:%fZ', ...)`.
  */
 export function parseStrictIsoTimestamp(
   value: unknown,
   fieldName = 'now'
-): { readonly epochMs: number; readonly normalizedIso: string } {
+): ParsedIsoTimestamp {
   const fail = (): never => {
     throw new RuntimeModuleError(
       'runtime_unavailable',
@@ -3147,18 +3192,16 @@ export function parseStrictIsoTimestamp(
   }
 
   // Verify the calendar date exists using setUTCFullYear (avoids Date.UTC 00..99 -> 1900..1999 quirk).
-  const ms = fraction === '' ? 0 : Number(fraction.slice(0, 3).padEnd(3, '0'));
+  // Match SQLite strftime('%f') sub-ms rounding (half-up rounded to ms, clamped to 999ms within the second).
+  const ms =
+    fraction === '' ? 0 : Math.min(999, Math.round(Number(`0.${fraction}`) * 1000));
   const candidate = new Date(0);
   candidate.setUTCFullYear(year, month - 1, day);
   candidate.setUTCHours(hour, minute, second, ms);
   if (
     candidate.getUTCFullYear() !== year ||
     candidate.getUTCMonth() !== month - 1 ||
-    candidate.getUTCDate() !== day ||
-    candidate.getUTCHours() !== hour ||
-    candidate.getUTCMinutes() !== minute ||
-    candidate.getUTCSeconds() !== second ||
-    candidate.getUTCMilliseconds() !== ms
+    candidate.getUTCDate() !== day
   ) {
     fail();
   }
