@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -81,6 +82,7 @@ function harness(
     readonly fetchImpl?: (input: string | URL, init?: RequestInit) => Promise<Response>;
     readonly probeVersion?: () => Promise<string>;
     readonly nativeVersion?: string;
+    readonly nativeDataDirectory?: string;
   } = {}
 ): Harness {
   const db = database();
@@ -130,7 +132,10 @@ function harness(
       : { recoveryTimeoutMs: options.recoveryTimeoutMs }),
     ...(options.moveConfirmTimeoutMs === undefined
       ? {}
-      : { moveConfirmTimeoutMs: options.moveConfirmTimeoutMs })
+      : { moveConfirmTimeoutMs: options.moveConfirmTimeoutMs }),
+    ...(options.nativeDataDirectory === undefined
+      ? {}
+      : { nativeDataDirectory: options.nativeDataDirectory })
   });
   return { root, db, spawner, server, runtime, secretReads };
 }
@@ -1318,6 +1323,174 @@ describe('W04B persistent execution gateway', () => {
       variant: 'max'
     });
     await run.runtime.close();
+  });
+
+  it('rebinds a native_current owned Session with the real providerId after moving directories', async () => {
+    const root = temporaryDirectory();
+    temporaryDirectories.push(root);
+    const subA = path.join(root, 'sub-a');
+    const nativeDataDir = path.join(root, 'native-data');
+    mkdirSync(subA, { recursive: true });
+    mkdirSync(path.join(nativeDataDir, 'opencode'), { recursive: true });
+    writeFileSync(path.join(nativeDataDir, 'opencode', 'opencode.db'), '');
+
+    const switchedModels: Array<Record<string, unknown>> = [];
+    const nativeModelEntry = {
+      providerID: 'opencode-go',
+      id: 'deepseek-v4.1-flash',
+      modelID: 'deepseek-v4.1-flash',
+      name: 'DeepSeek V4.1 Flash',
+      status: 'active',
+      enabled: true,
+      variants: []
+    };
+    const run = harness(root, {
+      nativeDataDirectory: nativeDataDir,
+      probeVersion: async () => 'v2.4.3',
+      nativeVersion: '2.4.3',
+      hooks: {
+        providers: () => [
+          {
+            id: 'opencode-go',
+            canonical: 'opencode-go',
+            name: 'OpenCode Go',
+            activation: 'enabled'
+          }
+        ],
+        models: () => [nativeModelEntry],
+        defaultModel: () => nativeModelEntry
+      }
+    });
+    const baseFetch = run.server.fetchImpl;
+    const runtimeWithSpy = createRuntimeModule({
+      database: run.db as unknown as RuntimeDatabase,
+      dataRoot: root,
+      nativeDataDirectory: nativeDataDir,
+      probeVersion: async () => 'v2.4.3',
+      secretReader: {
+        async read() {
+          run.secretReads.count += 1;
+          throw new Error('native_current must not read Workbench credentials');
+        }
+      },
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      processSpawner: run.spawner,
+      findFreePort: async () => run.spawner.nextPort(),
+      fetchImpl: async (input, init = {}) => {
+        const url = new URL(String(input));
+        const method = (init.method ?? 'GET').toUpperCase();
+        const portIndex = Number(url.port) - run.spawner.portBase;
+        const envForPort = run.spawner.envs[portIndex];
+        const configPath = envForPort?.XDG_CONFIG_HOME
+          ? path.join(envForPort.XDG_CONFIG_HOME, 'opencode', 'opencode.jsonc')
+          : undefined;
+        if (method === 'GET' && url.pathname === '/api/config' && configPath !== undefined) {
+          const config = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+          return Response.json([{ type: 'document', path: configPath, info: config }]);
+        }
+        if (method === 'GET' && url.pathname === '/api/agent' && configPath !== undefined) {
+          const config = JSON.parse(readFileSync(configPath, 'utf8')) as {
+            agents?: Record<string, { mode?: string; system?: string; model?: { providerID: string; model: string; variant?: string } }>;
+          };
+          const agentId = Object.keys(config.agents ?? {})[0]!;
+          const agent = config.agents![agentId]!;
+          return Response.json({
+            location: { directory: url.searchParams.get('directory') ?? root },
+            data: [
+              {
+                id: agentId,
+                name: agentId,
+                mode: agent.mode,
+                system: agent.system,
+                ...(agent.model === undefined
+                  ? {}
+                  : {
+                      model: {
+                        providerID: agent.model.providerID,
+                        id: agent.model.model,
+                        ...(agent.model.variant === undefined ? {} : { variant: agent.model.variant })
+                      }
+                    }),
+                hidden: false
+              }
+            ]
+          });
+        }
+        if (method === 'POST' && /^\/api\/session\/[^/]+\/model$/.test(url.pathname)) {
+          const parsed = JSON.parse(String(init.body ?? '{}')) as { model?: Record<string, unknown> };
+          if (parsed.model) switchedModels.push(parsed.model);
+        }
+        const response = await baseFetch(input, init);
+        if (url.pathname === '/api/info' && response.ok) {
+          const info = (await response.clone().json()) as Record<string, unknown>;
+          return Response.json({ ...info, version: '2.4.3' });
+        }
+        return response;
+      },
+      metadataPollIntervalMs: 1,
+      moveConfirmIntervalMs: 1
+    });
+    await run.runtime.close();
+
+    const installation = await runtimeWithSpy.installations.register({
+      executablePath: '/tmp/opencode-w14a-native-rebind'
+    });
+    const nativeSettings = settings({
+      authSource: 'native_current',
+      credentialIds: [],
+      model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash' }
+    });
+    const first = await runtimeWithSpy.executions.start({
+      operationId: operationId(),
+      runtimeId: installation.runtimeId,
+      workspaceDirectory: root,
+      input: { text: 'turn 1 in root' },
+      settings: nativeSettings
+    });
+    expect(first.status).toBe('accepted');
+    await waitFor(async () => {
+      const value = await runtimeWithSpy.executions.observe(first.executionId!);
+      return value.state === 'succeeded' ? value : undefined;
+    });
+
+    await runtimeWithSpy.executions.moveSession(first.nativeSessionRef!, subA);
+
+    const second = await runtimeWithSpy.executions.start({
+      operationId: operationId(),
+      runtimeId: installation.runtimeId,
+      workspaceDirectory: subA,
+      input: { text: 'turn 2 in sub-a' },
+      settings: settings({
+        authSource: 'native_current',
+        credentialIds: [],
+        roleRevision: 2,
+        instructions: ['Updated native_current instructions in sub-a.'],
+        model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash' }
+      }),
+      nativeSessionRef: first.nativeSessionRef!
+    });
+    expect(second.status).toBe('accepted');
+    const secondFinal = await waitFor(async () => {
+      const value = await runtimeWithSpy.executions.observe(second.executionId!);
+      return value.state === 'succeeded' || value.state === 'failed' || value.state === 'unknown'
+        ? value
+        : undefined;
+    });
+    expect(secondFinal.state).toBe('succeeded');
+    expect(switchedModels).toHaveLength(1);
+    expect(switchedModels[0]).toMatchObject({
+      providerID: 'opencode-go',
+      id: 'deepseek-v4.1-flash'
+    });
+    expect(String(switchedModels[0]?.providerID ?? '')).not.toMatch(/^wb-/);
+    expect(run.secretReads.count).toBe(0);
+    expect(run.server.prompts).toHaveLength(2);
+    const session = run.server.sessions.get(first.nativeSessionRef!.sessionId)!;
+    expect(session.model).toMatchObject({
+      providerID: 'opencode-go',
+      id: 'deepseek-v4.1-flash'
+    });
+    await runtimeWithSpy.close();
   });
 
   it('classifies an exact pre-prompt SessionNotFoundError as session_resume_not_found', async () => {

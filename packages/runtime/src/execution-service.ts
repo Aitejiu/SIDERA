@@ -825,7 +825,12 @@ export class RuntimeExecutionService {
     } catch {
       return turnSnapshotStatus(executionId, 'unavailable', 'process_not_available');
     }
-    if (version.version !== '2.2.7') {
+    const liveVersion = version.version.replace(/^v/, '');
+    const registeredVersion = installation.version?.replace(/^v/, '');
+    if (
+      !/^2\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(liveVersion) ||
+      liveVersion !== registeredVersion
+    ) {
       return turnSnapshotStatus(executionId, 'unsupported', 'native_version_unsupported');
     }
 

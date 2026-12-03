@@ -2064,7 +2064,6 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         { runtimeId: row.runtimeId, sessionId: row.nativeSessionId }
       );
     };
-    const alias = providerAliasFor(preparation.snapshotHash);
     return {
       nativeSessionId,
       runtimeId: row.runtimeId,
@@ -2233,7 +2232,10 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         requireOriginalProcess();
         return this.#track(async () => {
           await client.switchModel(nativeSessionId, {
-            providerID: alias,
+            providerID:
+              preparation.authSource === 'native_current'
+                ? input.model.providerId
+                : providerAliasFor(preparation.snapshotHash),
             id: input.model.modelId,
             ...(input.model.variant === undefined ? {} : { variant: input.model.variant })
           });

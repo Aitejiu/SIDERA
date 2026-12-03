@@ -78,7 +78,8 @@ async function waitFor<T>(read: () => Promise<T | undefined | false>, timeoutMs 
 async function makeHarness(
   hooks: ExecutionFakeHooks = {},
   authorizer?: RuntimeAuthorizer,
-  lifecycle: 'complete' | 'running' = 'complete'
+  lifecycle: 'complete' | 'running' = 'complete',
+  registeredVersion = '2.2.7'
 ): Promise<Harness> {
   const root = temporaryDirectory();
   TEMP.push(root);
@@ -93,7 +94,7 @@ async function makeHarness(
   let messageGate: (() => Promise<void>) | undefined;
   let infoGate: (() => Promise<void>) | undefined;
   let infoGateUsed = false;
-  let infoVersion = '2.2.7';
+  let infoVersion = registeredVersion;
   const diffCalls: URL[] = [];
   const sessionReads: string[] = [];
   const fetchImpl = async (input: string | URL, init: RequestInit = {}): Promise<Response> => {
@@ -130,7 +131,7 @@ async function makeHarness(
   const runtime = createRuntimeModule({
     database: db as unknown as RuntimeDatabase,
     dataRoot: root,
-    probeVersion: async () => 'v2.2.7',
+    probeVersion: async () => `v${registeredVersion}`,
     secretReader: {
       async read(_context, credentialId) {
         return { credentialId, version: 1, value: 'fixture-secret' };
@@ -339,6 +340,49 @@ describe('W12 native turn snapshot', () => {
   it('stops at /api/info when the native version drifts', async () => {
     const run = await makeHarness();
     run.setInfoVersion('2.2.8');
+    const result = await run.runtime.executions.executionTurnSnapshot!(run.executionId);
+    expect(result).toMatchObject({
+      status: 'unsupported',
+      reasonCode: 'native_version_unsupported'
+    });
+    expect(run.diffCalls).toHaveLength(0);
+    expect(run.sessionReads).toHaveLength(0);
+    await run.runtime.close();
+  });
+
+  it('reads turn snapshots on a registered OpenCode 2.4.3 installation when /api/info matches', async () => {
+    const run = await makeHarness({}, undefined, 'complete', '2.4.3');
+    run.setDiff([
+      {
+        file: 'w14a-note.txt',
+        status: 'added',
+        additions: 1,
+        deletions: 0,
+        patch: '@@ -0,0 +1 @@\n+w14a-ok\n'
+      }
+    ]);
+    const result = await run.runtime.executions.executionTurnSnapshot!(run.executionId);
+    expect(result).toMatchObject({
+      executionId: run.executionId,
+      source: 'native-turn-snapshot',
+      status: 'ready',
+      files: [
+        {
+          file: 'w14a-note.txt',
+          status: 'added',
+          additions: 1,
+          deletions: 0,
+          patchStatus: 'available',
+          patch: '@@ -0,0 +1 @@\n+w14a-ok\n'
+        }
+      ]
+    });
+    expect(run.diffCalls).toHaveLength(1);
+    await run.runtime.close();
+  });
+
+  it('rejects non-2.x OpenCode versions such as 3.0.0 even when /api/info matches registration', async () => {
+    const run = await makeHarness({}, undefined, 'complete', '3.0.0');
     const result = await run.runtime.executions.executionTurnSnapshot!(run.executionId);
     expect(result).toMatchObject({
       status: 'unsupported',
