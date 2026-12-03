@@ -4,6 +4,7 @@ import { RefreshCw, ShieldCheck } from 'lucide-react';
 import type { PreparationResources, RoleSummary } from '../../chat/types.js';
 import { chatApi } from '../../../shared/api/client.js';
 import { ErrorNotice, StatusBadge, type StatusTone } from '../../config/layout.js';
+import { formatTimestampSafe } from '../../runtimes/runtimeCatalog.js';
 
 function preparationTone(status: PreparationResources['status']): StatusTone {
   if (status === 'ready') return 'complete';
@@ -122,7 +123,13 @@ export function PreparationStatusCard({ role }: { readonly role: RoleSummary }) 
           <div className="preparation-status__summary">
             <StatusBadge tone={preparationTone(result.status)}>{result.status}</StatusBadge>
             <span>{result.verified ? '已核验' : '未核验'}</span>
-            <span>观测 {new Date(result.observedAt).toLocaleString()}</span>
+            <span className="tabular-nums">
+              {result.observedAt !== undefined
+                ? `观测 ${formatTimestampSafe(result.observedAt) ?? result.observedAt}`
+                : result.inspectedAt !== undefined
+                  ? `未观察（检查于 ${formatTimestampSafe(result.inspectedAt) ?? result.inspectedAt}）`
+                  : '未观察'}
+            </span>
             <span className="config-mono">{result.snapshotHash}</span>
           </div>
           {result.resources.length === 0 ? (

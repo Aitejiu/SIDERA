@@ -102,9 +102,9 @@ export function SkillsPage({
   return (
     <section className="config-page skills-directory" aria-labelledby="skills-title">
       <PageHeader
-        title="Skills"
+        title="技能库"
         count={scoped.length}
-        description="本地完整 Skill 包；目录只显示 kind=skill 的公开元数据和归属、缺包、归档状态。"
+        description="本地完整技能包（SKILL.md、references、scripts）；目录只显示 kind=skill 的公开元数据和归属、缺包、归档状态。"
         actions={
           <>
             <button type="button" className="quiet-button" onClick={onRetry} disabled={loading}>

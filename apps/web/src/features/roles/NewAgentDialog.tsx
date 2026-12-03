@@ -20,6 +20,12 @@ import {
   writeCreateAgentForm
 } from './createAgentSession.js';
 import { RuntimeInstallGuide } from '../runtimes/RuntimeInstallGuide.js';
+import {
+  isExternalCredentialRuntime,
+  runtimeDisplayName,
+  summarizeRuntimeCapabilities,
+  supportsWorkbenchCredentialMode
+} from '../runtimes/runtimeCatalog.js';
 import { ErrorNotice, StatusBadge } from '../config/layout.js';
 
 interface NewAgentDialogProps {
@@ -85,7 +91,16 @@ function choices(
 }
 
 function authLabel(status: RuntimeNativeStatus | null, kind: string | undefined): string {
-  const runtimeName = kind === 'codex' ? 'Codex' : kind === 'claude' ? 'Claude Code' : kind === 'pi' ? 'Pi' : 'OpenCode';
+  const runtimeName =
+    kind === 'codex'
+      ? 'Codex'
+      : kind === 'claude'
+        ? 'Claude Code'
+        : kind === 'pi'
+          ? 'Pi'
+          : kind === undefined
+            ? 'OpenCode'
+            : runtimeDisplayName(kind);
   if (status?.auth === undefined) return '尚未检查';
   switch (status.auth.status) {
     case 'present':
@@ -105,6 +120,9 @@ function authLabel(status: RuntimeNativeStatus | null, kind: string | undefined)
       if (status.auth.reasonCode === 'native_provider_env_missing') {
         return `本机 Provider 需要环境变量 ${status.auth.requiredEnvKey ?? ''}（当前宿主未提供）`.trim();
       }
+      if (kind !== undefined && isExternalCredentialRuntime(kind)) {
+        return `${runtimeName} 通过外部环境变量提供凭据，请在宿主环境配置后重新检查`;
+      }
       return '未检测到该 Provider 的本机登录';
     case 'invalid':
       return '本机登录需要重新认证';
@@ -112,7 +130,7 @@ function authLabel(status: RuntimeNativeStatus | null, kind: string | undefined)
       return '本机账号状态无法确认';
     case 'unsupported':
       return status.auth.reasonCode?.endsWith('_version_unsupported') === true
-        ? '所选 OpenCode 版本未声明当前适配器所需的 --standalone/--format 参数；请升级或选择另一个安装。'
+        ? `所选 ${runtimeName} 版本低于当前适配器最低版本要求；请升级或选择另一个安装。`
         : '该 Runtime 不支持本机账号状态';
     default:
       return '尚未检查';
@@ -227,7 +245,8 @@ export function NewAgentDialog({
   );
   const selectedModel = models.find((model) => model.modelId === modelId);
   const efforts = selectedModel?.efforts ?? [];
-  const nativeOnlyRuntime = runtime?.kind === 'codex' || runtime?.kind === 'claude' || runtime?.kind === 'pi';
+  const nativeOnlyRuntime =
+    runtime !== null && !supportsWorkbenchCredentialMode(runtime.kind);
   const eligibleCredentials = credentials.filter(
     (credential) =>
       credential.status === 'active' &&
@@ -825,14 +844,19 @@ export function NewAgentDialog({
                   </select>
                 </label>
                 {runtime === null ? null : (
-                  <button
-                    type="button"
-                    className="quiet-button"
-                    onClick={() => void chooseRuntime()}
-                    disabled={busy || choice === undefined || statusLoading}
-                  >
-                    重新检查此安装
-                  </button>
+                  <>
+                    <p className="runtime-capability-strip">
+                      {summarizeRuntimeCapabilities(runtime)}
+                    </p>
+                    <button
+                      type="button"
+                      className="quiet-button"
+                      onClick={() => void chooseRuntime()}
+                      disabled={busy || choice === undefined || statusLoading}
+                    >
+                      重新检查此安装
+                    </button>
+                  </>
                 )}
               </>
                 ) : discovery !== null && discovery.status === 'complete' ? (

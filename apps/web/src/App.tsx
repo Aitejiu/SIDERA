@@ -726,8 +726,13 @@ export function App() {
           role={activeRole}
           roles={roles}
           configs={configs}
+          runtimes={runtimes}
           onChatChanged={handleChatChanged}
           onArchive={handleArchive}
+          onOpenTerminal={(terminal) =>
+            openObject('terminal', terminal.terminalId, formatTerminalTitle(terminal))
+          }
+          onOpenRuntimes={handleOpenRuntimes}
         />
       ) : route.kind === 'chat' && !loadingChats ? (
         <div className="chat-neutral" role="status">
@@ -818,6 +823,7 @@ export function App() {
           <RuntimesPage
             runtimes={runtimes}
             configs={configs}
+            credentials={credentials}
             loading={loadingRuntimes}
             error={runtimesError}
             discovery={runtimeDiscovery}
@@ -826,6 +832,9 @@ export function App() {
             onRetry={() => void refreshRuntimes()}
             onRefreshDiscovery={() => void refreshRuntimeDiscovery()}
             onOpenRuntime={(runtimeId) => openObject('runtime', runtimeId)}
+            onOpenRole={(roleId) => openObject('role', roleId)}
+            onOpenRuntimeConfig={(configId) => openObject('runtime-config', configId)}
+            onOpenRuntimeConfigs={handleOpenRuntimeConfigs}
             onChanged={() => {
               void refreshRuntimes();
               void refreshRuntimeDiscovery();
@@ -838,10 +847,14 @@ export function App() {
           <RuntimeDetailPage
             key={runtimeId}
             runtimeId={runtimeId}
+            runtimes={runtimes}
             configs={configs}
             credentials={credentials}
             onBack={handleOpenRuntimes}
+            onOpenRuntime={(id) => openObject('runtime', id)}
+            onOpenRole={(roleId) => openObject('role', roleId)}
             onOpenRuntimeConfig={(configId) => openObject('runtime-config', configId)}
+            onOpenRuntimeConfigs={handleOpenRuntimeConfigs}
             onObjectTitle={renameRuntimeTitle}
           />
         );
@@ -1004,12 +1017,11 @@ export function App() {
     <div className="app-shell">
       <Sidebar
         active={sidebarActive}
+        onNewChat={handleNewChat}
         onOpenChats={handleOpenChats}
         onOpenRoles={handleOpenRoles}
         onOpenSkills={handleOpenSkills}
         onOpenRuntimes={handleOpenRuntimes}
-        onOpenTerminals={handleOpenTerminals}
-        onOpenRuntimeConfigs={handleOpenRuntimeConfigs}
         onOpenConnections={handleOpenConnections}
       />
       {isChatSection ? (

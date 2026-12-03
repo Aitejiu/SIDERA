@@ -1,6 +1,6 @@
 # 产品界面 apps/web
 
-更新：2026-11-25（W11 E2 本机 `/help`、`/status` 命令 Web 及 R1 修复；完整视觉参考与用户人工体验仍未验）。Vite + React。
+更新：2026-12-04（OAR-4 全站 Warm Editorial Studio 五栏精简界面、14 类 OAR 运行时与真实用量看板、`>_ 项目终端` 抽屉与动态图片能力提示落地）。Vite + React。
 
 ## 所有权
 
@@ -129,6 +129,17 @@ Confirmation re-reads Chat, all inputs and records and binds one full `{operatio
 `chatRecords.ts` projects valid `chat.context_boundary` rows once per restart operation, keeps the old native reference only for internal matching, and never renders native IDs. Conflicting rows for one operation are excluded rather than letting a sequence-filtered row become proof; a valid boundary already observed is not replaced by a later malformed page for the same sequence. Settlement binds the unique boundary to the authoritative failed input's operation/execution and to the original native reference, plus the receipt when present; equal revision must show the paused/no-reference result, while a higher revision can settle the proven historical boundary without downgrading newer state. A boundary event refreshes inputs as well as Chat because C2 can fill the failed input's execution identity in the same commit. Otherwise the original intent remains pending. The boundary is placed against `input.submitted` anchors, preserves old turns/attachments, and does not synthesize success from malformed records.
 
 While a restart is submitting/unknown/awaiting readback, new ordinary/directory dispatch, retry, priority interrupt-and-send and resume are gated for that Chat only; drafts, navigation, local commands, read-only checks, Stop, approval and withdrawal remain available. The same local-work gate is applied before showing and confirming a new restart, so a pending submission in this tab cannot race a second write before the server observes it. An exact restart candidate with no continuable input disables an empty `继续队列`; after a proven boundary, empty or directory-first resume is disabled while an ordinary pending message can still be explicitly resumed, and the paused status states the visible reason. A definitive refusal clears only that operation; unknown results keep it and offer only read-only check or same-ID replay. Normal send/stop/resume/approval/priority/`/cd` and first-turn role-switch behavior are unchanged.
+
+## OAR-4 全站 Warm Editorial Studio 界面与 14 类运行时工作台
+
+- **五栏精简导航与深链全兼容（`Sidebar.tsx`、`App.tsx`）**：一级侧栏收口为 `对话`（`/chats`）、`智能体`（`/roles`）、`运行时`（`/runtimes`，在 `/runtime-configs*` 下同步高亮）、`连接与凭据`（`/connections`，保留 `/connections?view=memory` 回跳）、`技能库`（`/skills`）；同时在 `App.tsx` 与 `workspaceObjectTabs.ts` 完整保留 `/terminals`、`/terminals/:id`、`/runtime-configs`、`/runtime-configs/:id` 的深链路由、ObjectTab 与既有状态机行为。
+- **Warm Editorial Studio 令牌（`src/styles/tokens.css`、`src/styles/editorial-studio.css`）**：暖砂纸侧栏（`#f5f2eb`）、暖石灰岩主画布（`#fcf9f3`）、暖象牙单页表面（`#ffffff`）、赤陶主色（`#9a401b`）、鼠尾草绿（`#2d6444`）、赭石黄（`#c26d33`），纯本地字体（零外部字体/CDN 请求）与 `tabular-nums` 等宽数字对齐，无左侧粗竖条、无渐变字与卡片多层嵌套边框。
+- **14 类 OAR 运行时工作台与真实用量看板（`src/features/runtimes/`）**：
+  - `runtimeCatalog.ts` 与 `RuntimeBrandIcon.tsx` 覆盖全部 14 类 OAR 运行时（`opencode`、`codex`、`claude`、`pi`、`antigravity`、`kimi`、`grok`、`qwen`、`dsh`、`factory`、`qoder`、`codebuddy`、`devin`、`bottega`），将服务端返回的品牌 SVG 严格验证并编码为沙箱化 `data:image/svg+xml;utf8,...` `<img alt="" />`（零 `dangerouslySetInnerHTML`）；
+  - `/runtimes` 升级为本机分组分栏工作台，同类多路径安装保持独立安装身份切换而不按名称合并；被动发现初始加载不自动探测版本或账号，仅显式点击「检查账号与配额」时调用 `GET /api/runtimes/:id/auth-status` 展示登录态、`accountUsage` 订阅配额窗口与 `POST /login`（对 `dsh` / `bottega` 等外部环境变量凭据诚实展示无需登录向导说明）；
+  - `RuntimeUsageDashboard.tsx` 消费 `GET /api/runtimes/:runtimeId/usage?days=7|30|90`（带 `AbortController` 与请求序号防竞态），支持 `7天/30天/90天` 与 `按日/按周` 切换、真实总 Token/输入输出/缓存命中率（`null -> — / 未报告`）/执行次数与成功率 KPI（严禁虚构美元费用）、堆叠柱状趋势图（零用量时显示安静空态）、`按智能体/按模型` 构成切换及可折叠 `linkedRoles` 列表点击直达 `/roles/:roleId`。
+- **智能体工作台与快照安全（`src/features/roles/`）**：`RoleDetailPage` 收敛为 `近期活动` / `运行与模型` / `系统指令` / `能力挂载` 四组标签（完整保留 `?view=overview|work|settings|instructions|capabilities` 深链），在 `RoleSettings`、`RoleOverview` 与 `NewAgentDialog` 中支持全部 14 类运行时与基于真实 `capabilities` 的动态能力摘要行；`PreparationStatusCard.tsx` 适配可选 `observedAt?` 与 `inspectedAt?`，当 `observedAt === undefined` 时展示 `未观察（检查于 …）`，杜绝 `Invalid Date`。
+- **对话顶栏 `>_ 项目终端` 抽屉与动态图片门禁（`ChatWorkspace.tsx`、`ChatProjectTerminalDrawer.tsx`、`ChatComposer.tsx`）**：`>_ 项目终端` 抽屉默认收起（首次打开对话零额外终端请求）；展开后按需读取 `/api/interactive-terminals`，仅对支持 `interactiveTerminal` 的已登记 Codex 安装开放当前目录新建终端，支持抽屉内嵌入单写者围栏 `TerminalDetailPage` 或跳转 `/terminals/:terminalId`，关闭抽屉或切换对话只卸载视图与断开 SSE，绝不调用 `POST /close`。`ChatComposer` 与 `ChatWorkspace` 改为基于当前角色运行时 `capabilities.execution.constraints.images` 与模型模态动态提示 PNG 图片能力，100% 保留 `W06`–`W14-T2` 既有状态机。
 
 ## W14-T2 owned interactive terminal Web views
 

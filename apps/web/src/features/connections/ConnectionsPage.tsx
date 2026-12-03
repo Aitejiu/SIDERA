@@ -169,13 +169,13 @@ export function ConnectionsPage({
   const failedCount = credentials.filter((item) => item.status === 'failed').length;
 
   return (
-    <section className="config-page" aria-labelledby="connections-title">
+    <section className="config-page connections-sheet-wrap" aria-labelledby="connections-title">
       <PageHeader
-        title="连接"
+        title="连接与凭据"
         {...(view === 'credentials' ? { count: credentials.length } : {})}
         description={view === 'memory'
           ? '托管记忆连接与角色绑定入口；此页只读取/创建/归档连接，不启动引擎或读取正文。'
-          : '本机凭据引用与运行配置的使用关系。页面不会显示 Secret、可恢复 Key 片段或假 Native 账号。'}
+          : '本机 API 密钥引用与运行配置的使用关系。页面不会显示 Secret、可恢复 Key 片段或假 Native 账号。'}
         actions={view === 'credentials' ? (
           <>
             <button type="button" className="quiet-button" onClick={onRetry} disabled={loading}>
@@ -202,7 +202,7 @@ export function ConnectionsPage({
           data-connections-view="credentials"
           onClick={() => selectView('credentials')}
         >
-          凭据
+          API 密钥
         </button>
         <button
           type="button"

@@ -228,9 +228,9 @@ describe('connections secret lifecycle', () => {
     await screen.findByText('还没有凭据');
     await user.click(screen.getByRole('button', { name: '关闭并去列表核对' }));
     await waitFor(() => {
-      expect(document.activeElement).toBe(screen.getByRole('heading', { name: '连接' }));
+      expect(document.activeElement).toBe(screen.getByRole('heading', { name: '连接与凭据' }));
     });
-    expect(screen.getByRole('heading', { name: '连接' })).toHaveAttribute('tabindex', '-1');
+    expect(screen.getByRole('heading', { name: '连接与凭据' })).toHaveAttribute('tabindex', '-1');
   });
 
   it('keeps a known rotate failure on the original reference and clears the secret', async () => {

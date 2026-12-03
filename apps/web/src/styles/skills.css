@@ -133,7 +133,7 @@
   flex-direction: column;
   min-width: 0;
   border-right: 1px solid var(--line);
-  background: #fcfcfd;
+  background: var(--canvas);
 }
 
 .skills-file-main {
@@ -193,8 +193,9 @@
 }
 
 .skills-tree-row.is-active {
-  background: #eef3ff;
+  background: var(--selected);
   color: var(--ink);
+  font-weight: 500;
 }
 
 .skills-tree-row > span {

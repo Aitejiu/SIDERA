@@ -83,7 +83,7 @@
   max-width: 100%;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
-  background: #f7f7f8;
+  background: var(--inset);
 }
 
 .chat-code-block__toolbar {

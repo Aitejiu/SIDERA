@@ -16,7 +16,7 @@ import { ErrorNotice } from '../config/layout.js';
 import { isManagedMemoryResource } from './resources/resourceRefs.js';
 import { RoleResourcesPanel } from './resources/RoleResourcesPanel.js';
 
-type CapabilityView = 'instructions' | 'skills' | 'mcp' | 'memory';
+export type CapabilityView = 'instructions' | 'skills' | 'mcp' | 'memory';
 
 const CAPABILITIES: readonly { readonly key: CapabilityView; readonly label: string; readonly icon: typeof FileText }[] = [
   { key: 'instructions', label: '指令', icon: FileText },
@@ -42,6 +42,7 @@ interface RoleCapabilitiesProps {
   readonly onReload: () => void | Promise<RoleSummary | null>;
   readonly onOpenMemoryConnections?: () => void;
   readonly resourcesUnavailableReason?: string;
+  readonly initialView?: CapabilityView;
 }
 
 export function RoleCapabilities({
@@ -55,9 +56,13 @@ export function RoleCapabilities({
   onChanged,
   onReload,
   onOpenMemoryConnections,
-  resourcesUnavailableReason
+  resourcesUnavailableReason,
+  initialView = 'instructions'
 }: RoleCapabilitiesProps) {
-  const [view, setView] = useState<CapabilityView>('instructions');
+  const [view, setView] = useState<CapabilityView>(initialView);
+  useEffect(() => {
+    setView(initialView);
+  }, [initialView]);
   const [instructionMode, setInstructionMode] = useState<'edit' | 'preview'>('edit');
   const key = draftKey('role', role.roleId, 'capabilities');
   const stored = readDraft<InstructionDraft>(key);

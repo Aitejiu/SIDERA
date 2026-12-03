@@ -1,13 +1,10 @@
 import {
   Bot,
   Boxes,
-  ChevronDown,
+  Cpu,
   KeyRound,
   MessageSquare,
-  Settings,
-  SlidersHorizontal,
-  Terminal,
-  TerminalSquare
+  Plus
 } from 'lucide-react';
 
 export type SidebarSection =
@@ -22,12 +19,11 @@ export type SidebarSection =
 
 interface SidebarProps {
   readonly active: SidebarSection;
+  readonly onNewChat?: () => void;
   readonly onOpenChats: () => void;
   readonly onOpenRoles: () => void;
   readonly onOpenSkills: () => void;
   readonly onOpenRuntimes: () => void;
-  readonly onOpenTerminals: () => void;
-  readonly onOpenRuntimeConfigs: () => void;
   readonly onOpenConnections: () => void;
 }
 
@@ -37,37 +33,51 @@ function rowClass(active: boolean): string {
 
 export function Sidebar({
   active,
+  onNewChat,
   onOpenChats,
   onOpenRoles,
   onOpenSkills,
   onOpenRuntimes,
-  onOpenTerminals,
-  onOpenRuntimeConfigs,
   onOpenConnections
 }: SidebarProps) {
+  const chatsActive = active === 'chats' || active === 'terminals';
+  const runtimesActive = active === 'runtimes' || active === 'runtime-configs';
+
   return (
     <aside className="app-sidebar" aria-label="主导航">
-      <div className="brand-block">
-        <span className="brand-avatar" aria-hidden="true">A</span>
-        <div className="brand-copy">
-          <strong>Agent Workbench</strong>
-          <span>本地工作台</span>
+      <div className="sidebar-brand">
+        <span className="sidebar-brand__mark" aria-hidden="true">AW</span>
+        <div className="sidebar-brand__text">
+          <strong className="sidebar-brand__name">Agent Workbench</strong>
+          <span className="sidebar-brand__status">
+            <span className="sidebar-brand__dot" aria-hidden="true" />
+            本机引擎在线
+          </span>
         </div>
-        <ChevronDown size={15} aria-hidden="true" className="brand-chevron" />
       </div>
+
+      {onNewChat ? (
+        <button
+          type="button"
+          className="sidebar-new-chat"
+          onClick={onNewChat}
+        >
+          <Plus size={15} aria-hidden="true" />
+          <span>新建对话</span>
+        </button>
+      ) : null}
 
       <nav className="sidebar-nav" aria-label="工作台导航">
         <button
           type="button"
-          className={rowClass(active === 'chats')}
-          aria-current={active === 'chats' ? 'page' : undefined}
+          className={rowClass(chatsActive)}
+          aria-current={chatsActive ? 'page' : undefined}
           onClick={onOpenChats}
         >
           <MessageSquare size={17} aria-hidden="true" />
-          <span>聊天</span>
+          <span>对话</span>
         </button>
 
-        <p className="nav-group-label">AI 团队</p>
         <button
           type="button"
           className={rowClass(active === 'roles')}
@@ -77,35 +87,17 @@ export function Sidebar({
           <Bot size={17} aria-hidden="true" />
           <span>智能体</span>
         </button>
+
         <button
           type="button"
-          className={rowClass(active === 'skills')}
-          aria-current={active === 'skills' ? 'page' : undefined}
-          onClick={onOpenSkills}
-        >
-          <Boxes size={17} aria-hidden="true" />
-          <span>Skills</span>
-        </button>
-        <button
-          type="button"
-          className={rowClass(active === 'runtimes')}
-          aria-current={active === 'runtimes' ? 'page' : undefined}
+          className={rowClass(runtimesActive)}
+          aria-current={runtimesActive ? 'page' : undefined}
           onClick={onOpenRuntimes}
         >
-          <Terminal size={17} aria-hidden="true" />
+          <Cpu size={17} aria-hidden="true" />
           <span>运行时</span>
         </button>
-        <button
-          type="button"
-          className={rowClass(active === 'terminals')}
-          aria-current={active === 'terminals' ? 'page' : undefined}
-          onClick={onOpenTerminals}
-        >
-          <TerminalSquare size={17} aria-hidden="true" />
-          <span>交互终端</span>
-        </button>
 
-        <p className="nav-group-label">设置</p>
         <button
           type="button"
           className={rowClass(active === 'connections')}
@@ -113,25 +105,21 @@ export function Sidebar({
           onClick={onOpenConnections}
         >
           <KeyRound size={17} aria-hidden="true" />
-          <span>连接</span>
+          <span>连接与凭据</span>
         </button>
+
         <button
           type="button"
-          className={rowClass(active === 'runtime-configs')}
-          aria-current={active === 'runtime-configs' ? 'page' : undefined}
-          onClick={onOpenRuntimeConfigs}
+          className={rowClass(active === 'skills')}
+          aria-current={active === 'skills' ? 'page' : undefined}
+          onClick={onOpenSkills}
         >
-          <SlidersHorizontal size={17} aria-hidden="true" />
-          <span>运行配置</span>
+          <Boxes size={17} aria-hidden="true" />
+          <span>技能库</span>
         </button>
       </nav>
 
       <div className="sidebar-footer">
-        <button type="button" className="nav-row" disabled title="全局设置尚未开放" aria-label="全局设置，尚未开放">
-          <Settings size={17} aria-hidden="true" />
-          <span>全局设置</span>
-          <span className="nav-soon">即将</span>
-        </button>
         <p className="sidebar-note">仅监听本机回环地址</p>
       </div>
     </aside>

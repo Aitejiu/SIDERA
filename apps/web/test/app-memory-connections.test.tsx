@@ -130,7 +130,7 @@ describe('memory creation to role binding journey', () => {
   it('refreshes the resources catalog after creation and only binds through an explicit role PATCH', async () => {
     const user = userEvent.setup();
     render(<App />);
-    await screen.findByRole('heading', { name: '连接', exact: true });
+    await screen.findByRole('heading', { name: '连接与凭据', exact: true });
     await user.click(document.querySelector<HTMLElement>('[data-memory-action="create"]')!);
     await user.type(screen.getByLabelText('名称'), 'Created memory');
     await user.click(screen.getByRole('button', { name: '创建连接' }));

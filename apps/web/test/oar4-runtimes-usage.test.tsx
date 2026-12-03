@@ -1,0 +1,353 @@
+// @vitest-environment jsdom
+import '@testing-library/jest-dom/vitest';
+
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type {
+  RuntimeInstallation,
+  RuntimeNativeStatus,
+  RuntimeUsageSummaryWithRoles
+} from '../src/features/chat/types.js';
+import {
+  RUNTIME_KINDS,
+  brandIconDataUri
+} from '../src/features/runtimes/runtimeCatalog.js';
+
+const api = vi.hoisted(() => ({
+  runtimeUsage: vi.fn(),
+  nativeStatus: vi.fn(),
+  openRuntimeLogin: vi.fn(),
+  registerRuntime: vi.fn()
+}));
+
+vi.mock('../src/shared/api/client.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/shared/api/client.js')>();
+  return {
+    ...actual,
+    chatApi: {
+      ...actual.chatApi,
+      runtimeUsage: api.runtimeUsage,
+      nativeStatus: api.nativeStatus,
+      openRuntimeLogin: api.openRuntimeLogin,
+      registerRuntime: api.registerRuntime
+    }
+  };
+});
+
+const { RuntimesPage } = await import('../src/features/runtimes/RuntimesPage.js');
+
+const SAFE_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>';
+const UNSAFE_SVG = '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>';
+
+const opencodeA: RuntimeInstallation = {
+  runtimeId: '11111111-1111-4111-8111-111111111111',
+  kind: 'opencode',
+  executablePath: '/opt/homebrew/bin/opencode',
+  version: 'v1.20.0',
+  brand: { name: 'OpenCode', icon: SAFE_SVG, icons: { light: SAFE_SVG, dark: SAFE_SVG } },
+  suggestedMinVersion: '1.18.30',
+  capabilities: {
+    execution: { status: 'supported', reasonCode: 'oar-execution', constraints: { images: true, steer: true } },
+    move: { status: 'unsupported', reasonCode: 'oar_resume_cwd_unsupported', constraints: {} },
+    resources: { status: 'supported', reasonCode: 'oar_mcp_transports', constraints: { mcpTransports: ['stdio', 'http'] } },
+    approvals: { status: 'unsupported', reasonCode: 'oar_noninteractive_permissions', constraints: {} }
+  },
+  registeredAt: '2026-12-01T00:00:00.000Z'
+};
+
+const opencodeB: RuntimeInstallation = {
+  runtimeId: '22222222-2222-4222-8222-222222222222',
+  kind: 'opencode',
+  executablePath: '/usr/local/custom/opencode',
+  version: 'v1.21.0',
+  brand: { name: 'OpenCode', icon: SAFE_SVG },
+  capabilities: opencodeA.capabilities,
+  registeredAt: '2026-12-02T00:00:00.000Z'
+};
+
+const dshRuntime: RuntimeInstallation = {
+  runtimeId: '33333333-3333-4333-8333-333333333333',
+  kind: 'dsh',
+  executablePath: '/Users/dev/.local/bin/dsh',
+  version: 'v0.2.1',
+  brand: { name: 'DeepSeek CLI (dsh)', icon: UNSAFE_SVG },
+  capabilities: {
+    execution: { status: 'supported', reasonCode: 'oar-execution', constraints: { images: false } }
+  },
+  registeredAt: '2026-12-02T00:00:00.000Z'
+};
+
+function makeUsage(runtimeId: string, days: 7 | 30 | 90): RuntimeUsageSummaryWithRoles {
+  return {
+    contractVersion: 'workbench.v1',
+    runtimeId,
+    days,
+    windowStart: '2026-11-01T00:00:00.000Z',
+    windowEnd: '2026-12-01T00:00:00.000Z',
+    activeExecutions: 1,
+    totals: {
+      executions: days === 7 ? 5 : days === 90 ? 40 : 12,
+      succeeded: days === 7 ? 4 : days === 90 ? 38 : 11,
+      failed: 1,
+      interrupted: 0,
+      running: 1,
+      successRate: days === 7 ? 0.8 : 0.916,
+      inputTokens: days * 1000,
+      outputTokens: days * 400,
+      reasoningTokens: 0,
+      cacheReadTokens: days === 7 ? 0 : days * 250,
+      cacheWriteTokens: 0,
+      totalTokens: days * 1400,
+      cacheHitRate: days === 7 ? null : 0.2
+    },
+    daily: [
+      {
+        date: '2026-11-28',
+        executions: 4,
+        succeeded: 4,
+        failed: 0,
+        interrupted: 0,
+        inputTokens: 12000,
+        outputTokens: 4800,
+        reasoningTokens: 0,
+        cacheReadTokens: 3000,
+        cacheWriteTokens: 0,
+        totalTokens: 16800
+      },
+      {
+        date: '2026-11-29',
+        executions: 8,
+        succeeded: 7,
+        failed: 1,
+        interrupted: 0,
+        inputTokens: 18000,
+        outputTokens: 7200,
+        reasoningTokens: 0,
+        cacheReadTokens: 4500,
+        cacheWriteTokens: 0,
+        totalTokens: 25200
+      }
+    ],
+    byScope: [],
+    byModel: [
+      {
+        providerId: 'openai',
+        modelId: 'gpt-5.4',
+        executions: 12,
+        inputTokens: 30000,
+        outputTokens: 12000,
+        reasoningTokens: 0,
+        cacheReadTokens: 7500,
+        cacheWriteTokens: 0,
+        totalTokens: 42000
+      }
+    ],
+    linkedRoles: [
+      {
+        roleId: 'role-reviewer',
+        name: '代码审查员',
+        boundToRuntime: true,
+        authSource: 'native_current',
+        model: { providerId: 'openai', modelId: 'gpt-5.4' },
+        executions: 12,
+        activeExecutions: 1,
+        totalTokens: 42000,
+        tokenShare: 1
+      }
+    ]
+  };
+}
+
+beforeEach(() => {
+  api.runtimeUsage.mockImplementation(async (runtimeId: string, days: 7 | 30 | 90) =>
+    makeUsage(runtimeId, days)
+  );
+});
+
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+});
+
+describe('OAR-4 14-CLI runtimes catalog, safe brand SVG, multi-path & usage dashboard', () => {
+  it('covers all 14 OAR CLI kinds and encodes safe SVGs without dangerouslySetInnerHTML while rejecting script SVGs', () => {
+    expect(RUNTIME_KINDS).toHaveLength(14);
+    expect(RUNTIME_KINDS.map((entry) => entry.kind)).toEqual(
+      expect.arrayContaining([
+        'opencode',
+        'codex',
+        'claude',
+        'pi',
+        'antigravity',
+        'kimi',
+        'grok',
+        'qwen',
+        'dsh',
+        'factory',
+        'qoder',
+        'codebuddy',
+        'devin',
+        'bottega'
+      ])
+    );
+    expect(brandIconDataUri({ name: 'OpenCode', icon: SAFE_SVG })).toMatch(
+      /^data:image\/svg\+xml;utf8,/
+    );
+    expect(
+      brandIconDataUri({
+        name: 'Codex',
+        icon: `data:image/svg+xml,${encodeURIComponent(SAFE_SVG)}`
+      })
+    ).toMatch(/^data:image\/svg\+xml;utf8,/);
+    expect(
+      brandIconDataUri({
+        name: 'Pi',
+        icon: `data:image/svg+xml,${encodeURIComponent(`<?xml version="1.0" encoding="UTF-8"?>${SAFE_SVG}`)}`
+      })
+    ).toMatch(/^data:image\/svg\+xml;utf8,/);
+    expect(brandIconDataUri({ name: 'Bad', icon: UNSAFE_SVG })).toBeNull();
+    expect(
+      brandIconDataUri({
+        name: 'BadEncoded',
+        icon: `data:image/svg+xml,${encodeURIComponent(UNSAFE_SVG)}`
+      })
+    ).toBeNull();
+  });
+
+  it('keeps multi-path installations of the same kind separate, renders safe img data URIs, switches 7/30/90d usage, and navigates linkedRoles', async () => {
+    const user = userEvent.setup();
+    const onOpenRole = vi.fn();
+
+    render(
+      <RuntimesPage
+        runtimes={[opencodeA, opencodeB, dshRuntime]}
+        configs={[]}
+        credentials={[]}
+        loading={false}
+        error={null}
+        discovery={{ observedAt: '2026-12-03T00:00:00.000Z', status: 'complete', candidates: [] }}
+        discoveryLoading={false}
+        discoveryError={null}
+        onRetry={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onOpenRuntime={() => undefined}
+        onOpenRole={onOpenRole}
+        onChanged={() => undefined}
+      />
+    );
+
+    // Passive initial load: never calls nativeStatus or registerRuntime
+    expect(api.nativeStatus).not.toHaveBeenCalled();
+    expect(api.registerRuntime).not.toHaveBeenCalled();
+
+    // Two distinct OpenCode installations are NOT merged in the left rail
+    const railList = screen.getByRole('list', { name: '已登记运行时' });
+    expect(within(railList).getAllByText('OpenCode')).toHaveLength(2);
+    expect(within(railList).getByText('DeepSeek CLI (dsh)')).toBeVisible();
+
+    // Safe <img src="data:image/svg+xml;utf8,..."> is rendered for OpenCode, while unsafe SVG on dsh falls back to monogram "DS"
+    const brandImgs = document.querySelectorAll('img.runtime-brand-icon__img');
+    expect(brandImgs.length).toBeGreaterThanOrEqual(2);
+    for (const img of brandImgs) {
+      expect(img.getAttribute('src')).toMatch(/^data:image\/svg\+xml;utf8,/);
+    }
+    expect(within(railList).getByText('DS')).toBeVisible();
+
+    // Multi-path switcher lets user switch directly to second OpenCode path
+    expect(screen.getByText('/opt/homebrew/bin/opencode')).toBeVisible();
+    const switcher = screen.getByRole('group', { name: '同类型多路径安装切换' });
+    await user.click(within(switcher).getByRole('button', { name: /v1\.21\.0/ }));
+    expect(screen.getByText('/usr/local/custom/opencode')).toBeVisible();
+
+    // Usage dashboard loads 30d by default, switches to 7d (null cacheHitRate -> — / 未报告) and 90d, and never fabricates $ cost
+    await waitFor(() => expect(screen.getByText('20.0%')).toBeVisible());
+    expect(document.body.textContent).not.toMatch(/\$\d/);
+
+    await user.click(screen.getByRole('button', { name: '7天' }));
+    await waitFor(() =>
+      expect(api.runtimeUsage).toHaveBeenCalledWith(opencodeB.runtimeId, 7, expect.any(AbortSignal))
+    );
+    await waitFor(() => expect(screen.getByText('— / 未报告')).toBeVisible());
+
+    await user.click(screen.getByRole('button', { name: '按周' }));
+    expect(screen.getByText(/周 11-23/)).toBeVisible();
+
+    await user.click(screen.getByRole('button', { name: '按模型' }));
+    expect(screen.getByText('openai / gpt-5.4')).toBeVisible();
+
+    // Linked role click jumps straight to /roles/:roleId
+    const linkedButtons = screen.getAllByRole('button', { name: '代码审查员' });
+    await user.click(linkedButtons[0]!);
+    expect(onOpenRole).toHaveBeenCalledWith('role-reviewer');
+  });
+
+  it('only probes auth-status & accountUsage on explicit click and explains external credentials for dsh', async () => {
+    const user = userEvent.setup();
+    const statusWithQuota: RuntimeNativeStatus = {
+      runtimeId: opencodeA.runtimeId,
+      executablePath: opencodeA.executablePath,
+      executableVersion: opencodeA.version,
+      checkedAt: '2026-12-03T12:00:00.000Z',
+      models: [],
+      auth: { providerId: 'openai', status: 'present' },
+      accountUsage: {
+        status: 'available',
+        plan: 'Pro',
+        windows: [
+          {
+            id: '5h',
+            label: '5 小时窗口',
+            usedRatio: 0.42,
+            usedPercent: 42,
+            resetsAt: '2026-12-03T17:00:00.000Z'
+          }
+        ]
+      },
+      loginAction: { available: true, label: '打开官方登录' }
+    };
+    const dshStatus: RuntimeNativeStatus = {
+      runtimeId: dshRuntime.runtimeId,
+      executablePath: dshRuntime.executablePath,
+      executableVersion: dshRuntime.version,
+      checkedAt: '2026-12-03T12:00:00.000Z',
+      models: [],
+      auth: { providerId: 'deepseek', status: 'absent', requiredEnvKey: 'DEEPSEEK_API_KEY' },
+      accountUsage: { status: 'unsupported', windows: [] }
+    };
+    api.nativeStatus.mockImplementation(async (id: string) =>
+      id === dshRuntime.runtimeId ? dshStatus : statusWithQuota
+    );
+
+    render(
+      <RuntimesPage
+        runtimes={[opencodeA, dshRuntime]}
+        configs={[]}
+        credentials={[]}
+        loading={false}
+        error={null}
+        discovery={{ observedAt: '2026-12-03T00:00:00.000Z', status: 'complete', candidates: [] }}
+        discoveryLoading={false}
+        discoveryError={null}
+        onRetry={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onOpenRuntime={() => undefined}
+        onChanged={() => undefined}
+      />
+    );
+
+    expect(api.nativeStatus).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '检查账号与配额' }));
+    await waitFor(() => expect(screen.getByText('5 小时窗口')).toBeVisible());
+    expect(screen.getByText('已用 42%')).toBeVisible();
+    expect(screen.getByRole('button', { name: '打开官方登录' })).toBeVisible();
+
+    // Switch to dsh and explicitly check auth -> external credential explanation
+    await user.click(screen.getByRole('button', { name: /DeepSeek CLI \(dsh\)/ }));
+    await user.click(screen.getByRole('button', { name: '检查账号与配额' }));
+    await waitFor(() =>
+      expect(screen.getByText(/通过外部环境变量提供凭据（需要环境变量 DEEPSEEK_API_KEY）/)).toBeVisible()
+    );
+  });
+});

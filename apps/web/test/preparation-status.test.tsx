@@ -147,4 +147,35 @@ describe('existing preparation read-only status', () => {
     expect(await screen.findByText('快照读取失败')).toBeVisible();
     expect(screen.queryByText('快照 Skill')).not.toBeInTheDocument();
   });
+
+  it('renders unobserved preparation timestamps safely using inspectedAt without Invalid Date', async () => {
+    const user = userEvent.setup();
+    api.getPreparationResources.mockResolvedValue({
+      preparationId: result.preparationId,
+      runtimeId: result.runtimeId,
+      scopeId: result.scopeId,
+      snapshotHash: result.snapshotHash,
+      status: 'unverified',
+      verified: false,
+      inspectedAt: '2026-12-03T10:00:00.000Z',
+      resources: [
+        {
+          resourceId: skillId,
+          revision: 2,
+          kind: 'skill',
+          name: '快照 Skill',
+          nativeName: 'snapshot-skill',
+          sourceDigest: 'sha256:snapshot-skill',
+          status: 'not_reported',
+          observed: false,
+          verified: false
+        }
+      ]
+    });
+    render(<PreparationStatusCard role={role} />);
+    await user.type(screen.getByLabelText('Preparation ID'), result.preparationId);
+    await user.click(screen.getByRole('button', { name: '读取已有快照' }));
+    expect(await screen.findByText(/未观察（检查于/)).toBeVisible();
+    expect(document.body.textContent).not.toContain('Invalid Date');
+  });
 });

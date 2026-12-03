@@ -542,7 +542,7 @@ export interface PreparationResource {
   readonly status: string;
   readonly observed: boolean;
   readonly verified: boolean;
-  readonly observedAt: string;
+  readonly observedAt?: string;
   readonly reasonCode?: string;
 }
 
@@ -553,7 +553,8 @@ export interface PreparationResources {
   readonly snapshotHash: string;
   readonly status: 'ready' | 'unverified' | 'unavailable';
   readonly verified: boolean;
-  readonly observedAt: string;
+  readonly inspectedAt?: string;
+  readonly observedAt?: string;
   readonly resources: readonly PreparationResource[];
 }
 
@@ -579,11 +580,22 @@ export interface CapabilitySupport {
   readonly constraints: Readonly<Record<string, unknown>>;
 }
 
+export interface RuntimeBrandInfo {
+  readonly name: string;
+  readonly icon: string | null;
+  readonly icons?: {
+    readonly light?: string;
+    readonly dark?: string;
+  };
+}
+
 export interface RuntimeInstallation {
   readonly runtimeId: string;
   readonly kind: string;
   readonly executablePath: string;
   readonly version: string;
+  readonly brand?: RuntimeBrandInfo;
+  readonly suggestedMinVersion?: string;
   readonly capabilities: Readonly<Record<string, CapabilitySupport>>;
   readonly registeredAt: string;
 }
@@ -606,6 +618,8 @@ export interface RuntimeDiscoveryCandidate {
   readonly source: RuntimeDiscoverySource;
   readonly version: string | null;
   readonly adapter: RuntimeDiscoveryAdapter;
+  readonly brand?: RuntimeBrandInfo;
+  readonly suggestedMinVersion?: string;
   readonly linkedRuntimeId?: string;
 }
 
@@ -617,6 +631,32 @@ export type RuntimeNativeAuthStatus =
   | 'unknown'
   | 'unsupported';
 
+export interface RuntimeAccountUsageWindow {
+  readonly id?: string;
+  readonly label: string;
+  readonly usedRatio: number;
+  readonly usedPercent: number;
+  readonly resetsAt?: string;
+  readonly durationMs?: number;
+  readonly scope?:
+    | { readonly kind: 'account' }
+    | { readonly kind: 'model'; readonly name: string }
+    | { readonly kind: 'models'; readonly name: string };
+}
+
+export interface RuntimeAccountUsageSummary {
+  readonly status: 'available' | 'reauth_required' | 'unavailable' | 'unsupported';
+  readonly reasonCode?: string;
+  readonly plan?: string;
+  readonly rateLimited?: boolean;
+  readonly windows: readonly RuntimeAccountUsageWindow[];
+  readonly credits?: {
+    readonly available: boolean;
+    readonly unlimited?: boolean;
+    readonly balance?: string;
+  };
+}
+
 export interface RuntimeNativeStatus {
   readonly runtimeId: string;
   readonly nativeStore?: {
@@ -626,12 +666,14 @@ export interface RuntimeNativeStatus {
   readonly executablePath: string;
   readonly executableVersion: string;
   readonly checkedAt: string;
+  readonly brand?: RuntimeBrandInfo;
   readonly models: readonly {
     readonly providerId: string;
     readonly modelId: string;
     readonly displayName?: string;
     readonly defaultEffort?: string;
     readonly efforts?: readonly string[];
+    readonly input?: readonly string[];
     readonly catalogSource?: 'live' | 'bundled' | 'unconfirmed';
     readonly isDefault?: boolean;
   }[];
@@ -642,6 +684,7 @@ export interface RuntimeNativeStatus {
     readonly connectionCount?: number;
     readonly requiredEnvKey?: string;
   };
+  readonly accountUsage?: RuntimeAccountUsageSummary;
   readonly login?: {
     readonly executablePath: string;
     readonly argv: readonly string[];
@@ -653,6 +696,92 @@ export interface RuntimeNativeStatus {
     readonly label?: string;
     readonly reasonCode?: string;
   };
+}
+
+export type RuntimeUsageDays = 7 | 30 | 90;
+
+export interface RuntimeUsageTotals {
+  readonly executions: number;
+  readonly succeeded: number;
+  readonly failed: number;
+  readonly interrupted: number;
+  readonly running: number;
+  readonly successRate: number | null;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly reasoningTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  readonly totalTokens: number;
+  readonly cacheHitRate: number | null;
+}
+
+export interface RuntimeUsageDailyBucket {
+  readonly date: string;
+  readonly executions: number;
+  readonly succeeded: number;
+  readonly failed: number;
+  readonly interrupted: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly reasoningTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  readonly totalTokens: number;
+}
+
+export interface RuntimeUsageScopeBreakdown {
+  readonly scopeId: string;
+  readonly executions: number;
+  readonly activeExecutions: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly reasoningTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  readonly totalTokens: number;
+  readonly lastUsedAt: string;
+}
+
+export interface RuntimeUsageModelBreakdown {
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly variant?: string;
+  readonly executions: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly reasoningTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  readonly totalTokens: number;
+}
+
+export interface RuntimeUsageLinkedRole {
+  readonly roleId: string;
+  readonly name: string;
+  readonly boundToRuntime: boolean;
+  readonly authSource?: 'native_current' | 'workbench_credential';
+  readonly model?: ModelSelection;
+  readonly executions: number;
+  readonly activeExecutions: number;
+  readonly totalTokens: number;
+  readonly tokenShare: number | null;
+  readonly lastUsedAt?: string;
+}
+
+export interface RuntimeUsageSummaryWithRoles {
+  readonly contractVersion: string;
+  readonly runtimeId: string;
+  readonly days: number;
+  readonly windowStart: string;
+  readonly windowEnd: string;
+  readonly lastActiveAt?: string;
+  readonly activeExecutions: number;
+  readonly totals: RuntimeUsageTotals;
+  readonly daily: readonly RuntimeUsageDailyBucket[];
+  readonly byScope: readonly RuntimeUsageScopeBreakdown[];
+  readonly byModel: readonly RuntimeUsageModelBreakdown[];
+  readonly linkedRoles: readonly RuntimeUsageLinkedRole[];
 }
 
 export interface RuntimeLoginActionResult {
@@ -684,6 +813,7 @@ export interface RuntimeModelSummary {
   readonly variants: readonly string[];
   readonly enabled: boolean;
   readonly nativeStatus: string;
+  readonly input?: readonly ('text' | 'image')[];
 }
 export interface RuntimeModelSelection {
   readonly requestedModel: ModelSelection;

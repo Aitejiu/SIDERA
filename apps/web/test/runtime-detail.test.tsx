@@ -4,17 +4,25 @@ import '@testing-library/jest-dom/vitest';
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { RuntimeInstallation } from '../src/features/chat/types.js';
+import type {
+  RuntimeInstallation,
+  RuntimeUsageSummaryWithRoles
+} from '../src/features/chat/types.js';
 
 const api = vi.hoisted(() => ({
-  getRuntime: vi.fn()
+  getRuntime: vi.fn(),
+  runtimeUsage: vi.fn()
 }));
 
 vi.mock('../src/shared/api/client.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/shared/api/client.js')>();
   return {
     ...actual,
-    chatApi: { ...actual.chatApi, getRuntime: api.getRuntime }
+    chatApi: {
+      ...actual.chatApi,
+      getRuntime: api.getRuntime,
+      runtimeUsage: api.runtimeUsage
+    }
   };
 });
 
@@ -36,8 +44,37 @@ const runtime: RuntimeInstallation = {
   registeredAt: '2026-11-18T00:00:00.000Z'
 };
 
+const usage: RuntimeUsageSummaryWithRoles = {
+  contractVersion: 'workbench.v1',
+  runtimeId: runtime.runtimeId,
+  days: 30,
+  windowStart: '2026-11-01T00:00:00.000Z',
+  windowEnd: '2026-12-01T00:00:00.000Z',
+  activeExecutions: 0,
+  totals: {
+    executions: 0,
+    succeeded: 0,
+    failed: 0,
+    interrupted: 0,
+    running: 0,
+    successRate: null,
+    inputTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    totalTokens: 0,
+    cacheHitRate: null
+  },
+  daily: [],
+  byScope: [],
+  byModel: [],
+  linkedRoles: []
+};
+
 beforeEach(() => {
   api.getRuntime.mockResolvedValue(runtime);
+  api.runtimeUsage.mockResolvedValue(usage);
 });
 
 afterEach(() => {
@@ -46,7 +83,7 @@ afterEach(() => {
 });
 
 describe('runtime detail information boundary', () => {
-  it('shows readable capability and missing runtime facts without internal ids or raw constraint JSON', async () => {
+  it('shows readable capability and real usage facts without internal ids, raw constraint JSON, or fake dollar cost', async () => {
     render(
       <RuntimeDetailPage
         runtimeId={runtime.runtimeId}
@@ -57,7 +94,7 @@ describe('runtime detail information boundary', () => {
         onObjectTitle={() => undefined}
       />
     );
-    expect(await screen.findByRole('heading', { name: /opencode · v2\.2\.7/ })).toBeVisible();
+    expect(await screen.findByRole('heading', { name: /OpenCode · v2\.2\.7/ })).toBeVisible();
     expect(screen.getByText('版本探测')).toBeVisible();
     expect(screen.getByText('元数据')).toBeVisible();
     expect(screen.getByText('目录切换')).toBeVisible();
@@ -69,8 +106,8 @@ describe('runtime detail information boundary', () => {
     expect(screen.queryByText('w04a')).not.toBeInTheDocument();
     expect(screen.queryByText('w04b-pending')).not.toBeInTheDocument();
     expect(screen.queryByText(runtime.runtimeId)).not.toBeInTheDocument();
-    await waitFor(() => expect(screen.getByText('健康/在线')).toBeVisible());
-    expect(screen.getByText('实际负载')).toBeVisible();
-    expect(screen.getByText('费用')).toBeVisible();
+    await waitFor(() => expect(screen.getByText('— / 未报告')).toBeVisible());
+    expect(screen.getByText('近 30 天暂无执行用量')).toBeVisible();
+    expect(document.body.textContent).not.toMatch(/\$\d/);
   });
 });

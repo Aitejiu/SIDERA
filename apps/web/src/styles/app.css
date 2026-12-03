@@ -84,18 +84,18 @@
 }
 
 .nav-row:hover:not(:disabled) {
-  background: #e9e9eb;
+  background: var(--hover);
   color: var(--ink);
 }
 
 .nav-row.is-active {
-  background: #e7e7e9;
+  background: var(--selected);
   color: var(--ink);
   font-weight: 500;
 }
 
 .nav-row:disabled {
-  color: #a3a3ac;
+  color: var(--faint);
 }
 
 .nav-row .lucide {
@@ -1257,8 +1257,8 @@
 }
 
 .composer__send:disabled {
-  background: #e4e4e7;
-  color: #a1a1aa;
+  background: var(--selected);
+  color: var(--faint);
 }
 
 .composer__stop {
@@ -1286,18 +1286,18 @@
   gap: 4px;
   min-height: 28px;
   padding: 0 8px;
-  border: 1px solid #cdbdf2;
+  border: 1px solid var(--primary-line);
   border-radius: var(--radius-md);
-  background: #f5f0ff;
-  color: #4c3494;
+  background: var(--primary-soft);
+  color: var(--primary);
   font-size: 12px;
   white-space: nowrap;
   cursor: pointer;
 }
 
 .composer__priority:hover:not(:disabled) {
-  background: #ece3ff;
-  color: #3c267d;
+  background: #efd9cc;
+  color: var(--primary-hover);
 }
 
 .composer__priority:disabled {
@@ -1547,7 +1547,7 @@
 }
 
 .primary-button:hover:not(:disabled) {
-  background: #303035;
+  background: var(--primary-hover);
 }
 
 .primary-button:disabled,

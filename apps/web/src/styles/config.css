@@ -214,7 +214,7 @@
   height: 36px;
   padding: 0 12px;
   border-bottom: 1px solid var(--line);
-  background: #fafafa;
+  background: var(--canvas);
   color: var(--muted);
   text-align: left;
   font-size: 11px;
@@ -238,7 +238,7 @@
 }
 
 .config-table tbody tr:hover {
-  background: #fbfbfc;
+  background: var(--canvas);
 }
 
 .config-table td.config-nowrap {
@@ -430,20 +430,20 @@
 }
 
 .config-badge--complete {
-  border-color: #cfe8dc;
-  background: #f1f9f5;
+  border-color: var(--complete-line);
+  background: var(--complete-bg);
   color: var(--complete);
 }
 
 .config-badge--attention {
-  border-color: #f0dfc4;
-  background: #fdf8ef;
+  border-color: var(--attention-line);
+  background: var(--attention-bg);
   color: var(--attention);
 }
 
 .config-badge--blocked {
-  border-color: #f2d3d0;
-  background: #fdf3f2;
+  border-color: var(--blocked-line);
+  background: var(--blocked-bg);
   color: var(--blocked);
 }
 
@@ -495,14 +495,14 @@
 }
 
 .config-notice--error {
-  border-color: #f2d3d0;
-  background: #fdf3f2;
+  border-color: var(--blocked-line);
+  background: var(--blocked-bg);
   color: var(--blocked);
 }
 
 .config-notice--attention {
-  border-color: #f0dfc4;
-  background: #fdf8ef;
+  border-color: var(--attention-line);
+  background: var(--attention-bg);
   color: var(--attention);
 }
 
@@ -1548,20 +1548,20 @@
 }
 
 .config-status--observed {
-  border-color: #cfe8dc;
-  background: #f1f9f5;
+  border-color: var(--complete-line);
+  background: var(--complete-bg);
   color: var(--complete);
 }
 
 .config-status--unconfirmed {
-  border-color: #f0dfc4;
-  background: #fdf8ef;
+  border-color: var(--attention-line);
+  background: var(--attention-bg);
   color: var(--attention);
 }
 
 .config-status--unsupported {
-  border-color: #f2d3d0;
-  background: #fdf3f2;
+  border-color: var(--blocked-line);
+  background: var(--blocked-bg);
   color: var(--blocked);
 }
 

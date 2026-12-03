@@ -81,7 +81,7 @@ describe('memory connection Web surface', () => {
   it('shows a real memory list/tab, relative location, status and role binding without credentials', async () => {
     const user = userEvent.setup();
     renderPage();
-    expect(screen.getByRole('button', { name: '凭据' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'API 密钥' })).toHaveAttribute('aria-pressed', 'true');
     await user.click(screen.getByRole('button', { name: '记忆连接' }));
     expect(await screen.findByText('Local memory')).toBeVisible();
     expect(api.listMemoryConnections).toHaveBeenCalledWith(true);
@@ -183,7 +183,7 @@ describe('memory connection Web surface', () => {
     expect(within(pendingDialog).getByLabelText('名称')).toHaveValue('Team memory');
     expect(within(pendingDialog).getByLabelText('说明')).toHaveValue('kept local input');
 
-    await user.click(screen.getByRole('button', { name: '凭据' }));
+    await user.click(screen.getByRole('button', { name: 'API 密钥' }));
     await user.click(screen.getByRole('button', { name: '记忆连接' }));
     await screen.findByText('Local memory');
     expect(await screen.findByText(/上次创建结果未确认/)).toBeVisible();
@@ -247,7 +247,7 @@ describe('memory connection Web surface', () => {
     await user.type(screen.getByLabelText('名称'), 'Delayed 201');
     await user.click(screen.getByRole('button', { name: '创建连接' }));
     await waitFor(() => expect(api.createMemoryConnection).toHaveBeenCalledTimes(1));
-    await user.click(screen.getByRole('button', { name: '凭据' }));
+    await user.click(screen.getByRole('button', { name: 'API 密钥' }));
     await user.click(screen.getByRole('button', { name: '记忆连接' }));
     await screen.findByText('Local memory');
     await user.click(screen.getByRole('button', { name: '新建记忆连接' }));
@@ -275,7 +275,7 @@ describe('memory connection Web surface', () => {
     await user.type(screen.getByLabelText('说明'), 'kept description');
     await user.click(screen.getByRole('button', { name: '创建连接' }));
     await waitFor(() => expect(api.createMemoryConnection).toHaveBeenCalledTimes(1));
-    await user.click(screen.getByRole('button', { name: '凭据' }));
+    await user.click(screen.getByRole('button', { name: 'API 密钥' }));
     await user.click(screen.getByRole('button', { name: '记忆连接' }));
     await screen.findByText('Local memory');
     await user.click(screen.getByRole('button', { name: '新建记忆连接' }));
@@ -332,7 +332,7 @@ describe('memory connection Web surface', () => {
     await user.click(screen.getByRole('button', { name: '归档并保留数据' }));
     await screen.findByRole('dialog', { name: '核对归档结果' });
     await user.click(screen.getByRole('button', { name: '关闭' }));
-    await user.click(screen.getByRole('button', { name: '凭据' }));
+    await user.click(screen.getByRole('button', { name: 'API 密钥' }));
     await user.click(screen.getByRole('button', { name: '记忆连接' }));
     expect(await screen.findByText('Local memory')).toBeVisible();
     expect(await screen.findByRole('button', { name: '核对归档' })).toBeVisible();
@@ -385,7 +385,7 @@ describe('memory connection Web surface', () => {
     );
     await user.click(await screen.findByRole('button', { name: '核对归档' }));
     await user.click(within(screen.getByRole('dialog', { name: '核对归档结果' })).getByRole('button', { name: '读取列表核对' }));
-    await user.click(screen.getByRole('button', { name: '凭据' }));
+    await user.click(screen.getByRole('button', { name: 'API 密钥' }));
     await user.click(screen.getByRole('button', { name: '记忆连接' }));
     await screen.findByText('Local memory');
 
@@ -510,7 +510,7 @@ describe('memory connection Web surface', () => {
     await user.click(screen.getByRole('button', { name: '创建连接' }));
     await waitFor(() => expect(api.createMemoryConnection).toHaveBeenCalledTimes(1));
 
-    await user.click(screen.getByRole('button', { name: '凭据' }));
+    await user.click(screen.getByRole('button', { name: 'API 密钥' }));
     await user.click(screen.getByRole('button', { name: '记忆连接' }));
     expect(await screen.findByText(/上次创建仍在提交/)).toBeVisible();
     await user.click(screen.getByRole('button', { name: '新建记忆连接' }));

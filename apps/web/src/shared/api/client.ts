@@ -56,6 +56,8 @@ import type {
   RuntimeModelInspection,
   RuntimeLoginActionResult,
   RuntimeNativeStatus,
+  RuntimeUsageDays,
+  RuntimeUsageSummaryWithRoles,
   SkillPackageInput,
   SkillPackageRead,
   ThinkingSelection
@@ -695,6 +697,15 @@ export const chatApi = {
     ),
   getRuntime: (runtimeId: string) =>
     request<RuntimeInstallation>(`/api/runtimes/${encodeURIComponent(runtimeId)}`),
+  runtimeUsage: (
+    runtimeId: string,
+    days: RuntimeUsageDays = 30,
+    signal?: AbortSignal
+  ) =>
+    request<RuntimeUsageSummaryWithRoles>(
+      `/api/runtimes/${encodeURIComponent(runtimeId)}/usage?days=${days}`,
+      signal ? { signal } : {}
+    ),
   nativeStatus: (runtimeId: string, providerId?: string) =>
     request<RuntimeNativeStatus>(
       `/api/runtimes/${encodeURIComponent(runtimeId)}/auth-status${

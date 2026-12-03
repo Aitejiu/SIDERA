@@ -4,8 +4,7 @@ import {
   Bot,
   Plus,
   RefreshCw,
-  Search,
-  SlidersHorizontal
+  Search
 } from 'lucide-react';
 
 import type {
@@ -484,7 +483,6 @@ export function RolesPage({
       <p className="config-footnote">
         <Bot size={13} aria-hidden="true" />
         角色目录不会探测版本、读取凭据或启动模型。有效模型来自公开 resolve，不代表真实认证或可用性。
-        <SlidersHorizontal size={13} aria-hidden="true" />
       </p>
 
       </section>

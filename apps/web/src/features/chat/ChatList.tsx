@@ -45,7 +45,7 @@ export function ChatList({
   return (
     <aside className="chat-list" aria-label="聊天列表">
       <header className="chat-list__header">
-        <h1>聊天</h1>
+        <h1>对话</h1>
         <button
           type="button"
           className="icon-button"

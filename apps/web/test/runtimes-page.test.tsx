@@ -2,14 +2,28 @@
 import '@testing-library/jest-dom/vitest';
 
 import type { ComponentProps } from 'react';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type {
   RuntimeDiscoveryResult,
-  RuntimeInstallation
+  RuntimeInstallation,
+  RuntimeUsageSummaryWithRoles
 } from '../src/features/chat/types.js';
-import { RuntimesPage } from '../src/features/runtimes/RuntimesPage.js';
+
+const api = vi.hoisted(() => ({
+  runtimeUsage: vi.fn()
+}));
+
+vi.mock('../src/shared/api/client.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/shared/api/client.js')>();
+  return {
+    ...actual,
+    chatApi: { ...actual.chatApi, runtimeUsage: api.runtimeUsage }
+  };
+});
+
+const { RuntimesPage } = await import('../src/features/runtimes/RuntimesPage.js');
 
 const runtime: RuntimeInstallation = {
   runtimeId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
@@ -20,6 +34,34 @@ const runtime: RuntimeInstallation = {
     model_metadata: { status: 'supported', reasonCode: 'native_metadata', constraints: {} }
   },
   registeredAt: '2026-11-18T00:00:00.000Z'
+};
+
+const emptyUsage: RuntimeUsageSummaryWithRoles = {
+  contractVersion: 'workbench.v1',
+  runtimeId: runtime.runtimeId,
+  days: 30,
+  windowStart: '2026-11-01T00:00:00.000Z',
+  windowEnd: '2026-12-01T00:00:00.000Z',
+  activeExecutions: 0,
+  totals: {
+    executions: 0,
+    succeeded: 0,
+    failed: 0,
+    interrupted: 0,
+    running: 0,
+    successRate: null,
+    inputTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    totalTokens: 0,
+    cacheHitRate: null
+  },
+  daily: [],
+  byScope: [],
+  byModel: [],
+  linkedRoles: []
 };
 
 const discovery: RuntimeDiscoveryResult = {
@@ -64,7 +106,14 @@ function renderPage(overrides: Partial<ComponentProps<typeof RuntimesPage>> = {}
   );
 }
 
-afterEach(() => cleanup());
+beforeEach(() => {
+  api.runtimeUsage.mockResolvedValue(emptyUsage);
+});
+
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+});
 
 describe('runtime discovery', () => {
   it('shows discovered kinds separately from adapter availability and registration', () => {
@@ -80,12 +129,13 @@ describe('runtime discovery', () => {
         ]
       }
     });
-    expect(screen.getByText('发现的本机运行时')).toBeVisible();
-    expect(screen.getByText('OpenCode')).toBeVisible();
-    expect(screen.getByText('Codex CLI')).toBeVisible();
-    expect(screen.getByRole('button', { name: '已登记 · 打开' })).toBeVisible();
-    expect(screen.getByRole('button', { name: '暂不支持执行' })).toBeDisabled();
-    expect(screen.getByText('/opt/homebrew/bin/opencode')).toBeVisible();
+    const section = screen.getByRole('region', { name: '发现的本机运行时' });
+    expect(within(section).getByText('发现的本机运行时')).toBeVisible();
+    expect(within(section).getByText('OpenCode')).toBeVisible();
+    expect(within(section).getByText('Codex CLI')).toBeVisible();
+    expect(within(section).getByRole('button', { name: '已登记 · 打开' })).toBeVisible();
+    expect(within(section).getByRole('button', { name: '暂不支持执行' })).toBeDisabled();
+    expect(within(section).getByText('/opt/homebrew/bin/opencode')).toBeVisible();
   });
 
   it('opens an explicit registration dialog for an eligible candidate only', () => {
@@ -145,9 +195,10 @@ describe('runtime discovery', () => {
       },
       onRefreshDiscovery: onRefresh
     });
-    expect(screen.getByText(/登录 Shell 路径补全失败/)).toBeVisible();
-    expect(screen.getByText('OpenCode')).toBeVisible();
-    fireEvent.click(screen.getByRole('button', { name: '刷新发现' }));
+    const section = screen.getByRole('region', { name: '发现的本机运行时' });
+    expect(within(section).getByText(/登录 Shell 路径补全失败/)).toBeVisible();
+    expect(within(section).getByText('OpenCode')).toBeVisible();
+    fireEvent.click(within(section).getByRole('button', { name: '刷新发现' }));
     expect(onRefresh).toHaveBeenCalledTimes(1);
   });
 
@@ -164,30 +215,18 @@ describe('runtime discovery', () => {
   });
 });
 
-describe('runtime directory missing-value structure', () => {
-  it('keeps independent health/load/cost slots instead of omitting them', () => {
-    render(
-      <RuntimesPage
-        runtimes={[runtime]}
-        configs={[]}
-        loading={false}
-        error={null}
-        discovery={{
-          observedAt: '2026-11-21T00:00:00.000Z',
-          status: 'complete',
-          candidates: []
-        }}
-        discoveryLoading={false}
-        discoveryError={null}
-        onRetry={() => undefined}
-        onRefreshDiscovery={() => undefined}
-        onOpenRuntime={() => undefined}
-        onChanged={() => undefined}
-      />
-    );
-    expect(screen.getByRole('columnheader', { name: '健康' })).toBeVisible();
-    expect(screen.getByRole('columnheader', { name: '实际负载' })).toBeVisible();
-    expect(screen.getByRole('columnheader', { name: '费用' })).toBeVisible();
-    expect(screen.getAllByText('未提供').length).toBeGreaterThanOrEqual(3);
+describe('runtime split-pane studio and honest usage empty state', () => {
+  it('renders machine-grouped left rail and real usage dashboard with honest zero-usage state and no fake dollar costs', async () => {
+    renderPage({
+      discovery: {
+        observedAt: '2026-11-21T00:00:00.000Z',
+        status: 'complete',
+        candidates: []
+      }
+    });
+    expect(screen.getByText('本机 (macOS)')).toBeVisible();
+    await waitFor(() => expect(screen.getByText('— / 未报告')).toBeVisible());
+    expect(screen.getByText('近 30 天暂无执行用量')).toBeVisible();
+    expect(document.body.textContent).not.toMatch(/\$\d/);
   });
 });

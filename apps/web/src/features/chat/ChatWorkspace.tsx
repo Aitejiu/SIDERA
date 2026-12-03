@@ -36,6 +36,7 @@ import {
   putAttachmentBlob
 } from './attachmentStorage.js';
 import { ChatComposer } from './ChatComposer.js';
+import { ChatProjectTerminalDrawer } from './ChatProjectTerminalDrawer.js';
 import { TurnSnapshotPanel } from './TurnSnapshotPanel.js';
 import { ChatMarkdown, ChatCopyButton } from './ChatMarkdown.js';
 import type {
@@ -162,8 +163,11 @@ import type {
   ChatSummary,
   ExecutionSnapshot,
   RoleSummary,
-  RuntimeConfigSummary
+  RuntimeConfigSummary,
+  RuntimeInstallation
 } from './types.js';
+import type { InteractiveTerminalSnapshot } from '../terminals/types.js';
+import { describeRuntimeImageCapability } from '../runtimes/runtimeCatalog.js';
 
 
 function isRetryableAttachment(
@@ -365,8 +369,11 @@ interface ChatWorkspaceProps {
   readonly role: RoleSummary | undefined;
   readonly roles?: readonly RoleSummary[];
   readonly configs: readonly RuntimeConfigSummary[];
+  readonly runtimes?: readonly RuntimeInstallation[];
   readonly onChatChanged: (chat: ChatSummary) => void;
   readonly onArchive: (chat: ChatSummary) => Promise<void>;
+  readonly onOpenTerminal?: (terminal: InteractiveTerminalSnapshot) => void;
+  readonly onOpenRuntimes?: () => void;
 }
 
 function errorMessage(error: unknown): string {
@@ -541,7 +548,7 @@ function reasonLabel(reason: string | undefined): string | null {
     project_ref_line_out_of_range: '所选行号超出文件范围',
     project_ref_binary: '项目文件不是 UTF-8 文本',
     project_ref_changed: '项目文件在读取时发生变化',
-    attachment_image_unsupported: '所选模型不支持图片输入',
+    attachment_image_unsupported: '当前运行时或所选模型不支持图片输入',
     attachment_unsupported: '附件类型或内容不受支持',
     attachment_unavailable: '附件内容不可读取',
     attachment_conflict: '原 uploadId 已用于不同内容',
@@ -1855,9 +1862,25 @@ export function ChatWorkspace({
   role,
   roles = [],
   configs,
+  runtimes = [],
   onChatChanged,
-  onArchive
+  onArchive,
+  onOpenTerminal,
+  onOpenRuntimes
 }: ChatWorkspaceProps) {
+  const [terminalDrawerOpen, setTerminalDrawerOpen] = useState(false);
+  useEffect(() => {
+    setTerminalDrawerOpen(false);
+  }, [chat.chatId]);
+  const activeRuntime = useMemo(() => {
+    const config = configs.find((item) => item.runtimeConfigId === role?.runtimeConfigId);
+    if (!config?.runtimeId) return undefined;
+    return runtimes.find((item) => item.runtimeId === config.runtimeId);
+  }, [configs, role?.runtimeConfigId, runtimes]);
+  const imageCapabilityHint = useMemo(
+    () => describeRuntimeImageCapability(activeRuntime),
+    [activeRuntime]
+  );
   const handleChatChanged = useCallback(
     (next: ChatSummary) => {
       onChatChanged(next);
@@ -5469,7 +5492,21 @@ export function ChatWorkspace({
             </p>
           ) : null}
         </div>
-        <div className="chat-header__menu" ref={menuRef}>
+        <div className="chat-header__actions">
+          <button
+            type="button"
+            className={`chat-terminal-trigger${terminalDrawerOpen ? ' is-open' : ''}`}
+            aria-expanded={terminalDrawerOpen}
+            aria-label="项目终端"
+            title="打开或收起项目受管终端抽屉（关闭不会终止后台进程）"
+            onClick={() => setTerminalDrawerOpen((open) => !open)}
+          >
+            <span className="chat-terminal-trigger__code" aria-hidden="true">
+              &gt;_
+            </span>
+            <span>项目终端</span>
+          </button>
+          <div className="chat-header__menu" ref={menuRef}>
           <button
             ref={menuTriggerRef}
             type="button"
@@ -5566,8 +5603,19 @@ export function ChatWorkspace({
               </button>
             </div>
           ) : null}
+          </div>
         </div>
       </header>
+
+      {terminalDrawerOpen ? (
+        <ChatProjectTerminalDrawer
+          chatDirectory={data.chat.directory}
+          runtimes={runtimes}
+          onClose={() => setTerminalDrawerOpen(false)}
+          {...(onOpenTerminal === undefined ? {} : { onOpenTerminalFull: onOpenTerminal })}
+          {...(onOpenRuntimes === undefined ? {} : { onOpenRuntimes })}
+        />
+      ) : null}
 
       <div className="chat-notices">
         {data.error ? (
@@ -5960,6 +6008,7 @@ export function ChatWorkspace({
                 : null
         }
         roleName={role?.name ?? '这个角色'}
+        imageHint={imageCapabilityHint.message}
         allowLocalCommandsWhileBlocked={
           (roleSwitchIntent !== null || contextRestartIntent !== null) &&
           pendingSubmission === null

@@ -50,6 +50,7 @@ interface ChatComposerProps {
   /** Role-switch readback pauses ordinary sends, not Chat-local commands. */
   readonly allowLocalCommandsWhileBlocked?: boolean;
   readonly roleName: string;
+  readonly imageHint?: string;
 }
 
 interface DirectoryOption extends ChatDirectorySuggestion {
@@ -132,7 +133,8 @@ export function ChatComposer({
   error,
   blockedReason,
   allowLocalCommandsWhileBlocked = false,
-  roleName
+  roleName,
+  imageHint
 }: ChatComposerProps) {
   const composingRef = useRef(false);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -435,6 +437,11 @@ export function ChatComposer({
           草稿尚未保存到本页；可见文字仍在，恢复浏览器存储后可显式重试。
         </p>
       ) : null}
+      {imageHint && attachments.some((item) => item.contentType === 'image/png') ? (
+        <p className="composer-image-hint" role="status">
+          {imageHint}
+        </p>
+      ) : null}
       <div
         className={`composer${running ? ' composer--running' : ''}`}
         onDragOver={(event) => {
@@ -718,7 +725,10 @@ export function ChatComposer({
               type="button"
               className="composer__ref-toggle"
               aria-label="添加附件"
-              title="添加文本或 PNG 附件"
+              title={
+                imageHint ??
+                '添加文本或 PNG 附件（图片输入按当前运行时与模型模态动态核验）'
+              }
               disabled={disabled}
               onClick={() => fileRef.current?.click()}
             >

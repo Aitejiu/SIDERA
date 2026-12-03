@@ -22,18 +22,25 @@ import { RoleOverview } from './RoleOverview.js';
 import { RoleWork } from './RoleWork.js';
 import { RoleCapabilities } from './RoleCapabilities.js';
 import { RoleSettings } from './RoleSettings.js';
+import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
+import { runtimeDisplayName, summarizeRuntimeCapabilities } from '../runtimes/runtimeCatalog.js';
 
-type RoleView = 'overview' | 'work' | 'capabilities' | 'settings';
+type RoleView = 'overview' | 'work' | 'instructions' | 'capabilities' | 'settings';
 const VIEWS: readonly { readonly key: RoleView; readonly label: string }[] = [
-  { key: 'overview', label: '概览' },
-  { key: 'work', label: '工作' },
-  { key: 'capabilities', label: '能力' },
-  { key: 'settings', label: '设置' }
+  { key: 'overview', label: '近期活动' },
+  { key: 'settings', label: '运行与模型' },
+  { key: 'instructions', label: '系统指令' },
+  { key: 'capabilities', label: '能力挂载' }
 ];
 
 function readView(): RoleView {
   const raw = new URLSearchParams(window.location.search).get('view');
-  return raw === 'work' || raw === 'capabilities' || raw === 'settings' ? raw : 'overview';
+  return raw === 'work' ||
+    raw === 'instructions' ||
+    raw === 'capabilities' ||
+    raw === 'settings'
+    ? raw
+    : 'overview';
 }
 
 interface RoleDetailPageProps {
@@ -227,14 +234,26 @@ export function RoleDetailPage({
               <Bot size={13} aria-hidden="true" />
               {role.model ? `${role.model.providerId} / ${role.model.modelId}` : '模型跟随运行配置'}
             </span>
+            {roleRuntime ? (
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <RuntimeBrandIcon kind={roleRuntime.kind} brand={roleRuntime.brand} size={13} />
+                {runtimeDisplayName(roleRuntime.kind, roleRuntime.brand)}
+                {roleRuntime.version ? ` · ${roleRuntime.version}` : ''}
+              </span>
+            ) : null}
             <span>
               <SlidersHorizontal size={13} aria-hidden="true" />
               {configs.find((config) => config.runtimeConfigId === role.runtimeConfigId)?.name ||
                 '未关联运行配置'}
             </span>
-            <span>修订 {role.revision}</span>
-            <span>更新 {new Date(role.updatedAt).toLocaleString()}</span>
+            <span className="tabular-nums">修订 {role.revision}</span>
+            <span className="tabular-nums">更新 {new Date(role.updatedAt).toLocaleString()}</span>
           </div>
+          {roleRuntime ? (
+            <p className="runtime-capability-strip">
+              {summarizeRuntimeCapabilities(roleRuntime)}
+            </p>
+          ) : null}
         </div>
         <div className="config-detail-actions">
           <button type="button" className="quiet-button" onClick={() => void load()} disabled={loading}>
@@ -260,16 +279,20 @@ export function RoleDetailPage({
       </header>
 
       <nav className="config-subtabs" aria-label="角色视图">
-        {VIEWS.map((item) => (
-          <button
-            key={item.key}
-            type="button"
-            aria-current={view === item.key ? 'page' : undefined}
-            onClick={() => selectView(item.key)}
-          >
-            {item.label}
-          </button>
-        ))}
+        {VIEWS.map((item) => {
+          const active =
+            view === item.key || (item.key === 'overview' && view === 'work');
+          return (
+            <button
+              key={item.key}
+              type="button"
+              aria-current={active ? 'page' : undefined}
+              onClick={() => selectView(item.key)}
+            >
+              {item.label}
+            </button>
+          );
+        })}
       </nav>
 
       {actionError ? <ErrorNotice message={actionError} /> : null}
@@ -278,7 +301,7 @@ export function RoleDetailPage({
         <RoleOverview role={role} configs={configs} runtimes={runtimes} chats={roleChats} onOpenChat={onOpenChat} />
       ) : view === 'work' ? (
         <RoleWork role={role} chats={roleChats} onOpenChat={onOpenChat} />
-      ) : view === 'capabilities' ? (
+      ) : view === 'instructions' || view === 'capabilities' ? (
         <RoleCapabilities
           role={role}
           resources={resources}
@@ -289,6 +312,7 @@ export function RoleDetailPage({
           credentialsError={credentialsError}
           onChanged={changed}
           onReload={load}
+          initialView={view === 'capabilities' ? 'skills' : 'instructions'}
           {...(onOpenMemoryConnections === undefined ? {} : { onOpenMemoryConnections })}
           {...(resourcesUnavailableReason === undefined
             ? {}

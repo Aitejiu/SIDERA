@@ -22,6 +22,7 @@ import { beginObjectSave, completeObjectSave, useObjectSaving } from '../../app/
 import { missingLabel, modelLabel } from '../config/format.js';
 import { ErrorNotice, SettingsCard, SettingsRow, StatusBadge } from '../config/layout.js';
 import { ModelInspectionCard } from '../config/ModelInspectionCard.js';
+import { runtimeDisplayName, summarizeRuntimeCapabilities } from '../runtimes/runtimeCatalog.js';
 
 type Field = 'name' | 'description' | 'runtimeConfigId' | 'model' | 'thinking';
 
@@ -363,13 +364,39 @@ export function RoleSettings({
             </select>
           </SettingsRow>
           {selectedConfig ? (
-            <SettingsRow label="关联 Runtime">
-              <span className="config-readonly">
-                {linkedRuntime
-                  ? `${linkedRuntime.kind} · ${linkedRuntime.version || '版本未确认'} · ${selectedConfig.missing.length === 0 ? '配置完整' : '待补配置'}`
-                  : '运行配置引用的 Runtime 未找到'}
-              </span>
-            </SettingsRow>
+            <>
+              <SettingsRow label="关联 Runtime">
+                <div>
+                  <span className="config-readonly">
+                    {linkedRuntime
+                      ? `${runtimeDisplayName(linkedRuntime.kind, linkedRuntime.brand)} · ${linkedRuntime.version || '版本未确认'} · ${selectedConfig.missing.length === 0 ? '配置完整' : '待补配置'}`
+                      : '运行配置引用的 Runtime 未找到'}
+                  </span>
+                  {linkedRuntime ? (
+                    <p className="runtime-capability-strip">
+                      {summarizeRuntimeCapabilities(linkedRuntime)}
+                    </p>
+                  ) : null}
+                </div>
+              </SettingsRow>
+              <SettingsRow label="认证模式">
+                <StatusBadge
+                  tone={
+                    selectedConfig.authSource === 'native_current'
+                      ? 'complete'
+                      : selectedConfig.authSource === 'workbench_credential'
+                        ? 'neutral'
+                        : 'attention'
+                  }
+                >
+                  {selectedConfig.authSource === 'native_current'
+                    ? '沿用 CLI 本机登录'
+                    : selectedConfig.authSource === 'workbench_credential'
+                      ? '消费工作台 API Key'
+                      : '跟随运行配置旧版凭据'}
+                </StatusBadge>
+              </SettingsRow>
+            </>
           ) : null}
           {showOverrideNotice ? (
             <div className="config-notice config-notice--attention" role="status">
