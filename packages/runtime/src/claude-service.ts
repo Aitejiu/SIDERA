@@ -44,7 +44,7 @@ import {
 } from './adapters/claude/client.js';
 import type { RuntimeChildProcess, RuntimeProcessSpawner } from './process.js';
 import { RuntimeStore, type RuntimePreparationRow, type RuntimeSessionRow } from './store.js';
-import { accessibleWorkspace, agentIdFor, hash } from './native-service.js';
+import { accessibleWorkspace, agentIdFor, assertExecutionSupported, hash } from './native-service.js';
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -701,6 +701,7 @@ export class ClaudeNativeService implements RuntimeNativeSessionService, NativeE
       resourceRefs: []
     });
     const installation = this.#installation();
+    assertExecutionSupported(installation);
     const configDir = this.#configDir();
     await assertConfigDir(
       configDir,
@@ -784,6 +785,7 @@ export class ClaudeNativeService implements RuntimeNativeSessionService, NativeE
 
   async createSession(input: { readonly preparationId: string; readonly title?: string }): Promise<RuntimeNativeSession> {
     const preparation = this.#preparation(input.preparationId);
+    assertExecutionSupported(this.#installation());
     const nativeSessionId = this.#idFactory();
     const createdAt = this.#now();
     const title = input.title?.trim() || `workbench-${preparation.scopeId.slice(0, 8)}`;
@@ -939,12 +941,14 @@ export class ClaudeNativeService implements RuntimeNativeSessionService, NativeE
     if (row.runtimeId !== preparation.runtimeId || row.scopeId !== preparation.scopeId) {
       throw new RuntimeModuleError('runtime_unavailable', 'The preparation does not belong to the Session scope.', 'preparation_scope_mismatch');
     }
+    const installation = this.#installation();
+    assertExecutionSupported(installation);
     const instructions = await this.#readInstructions(preparation);
     return new ClaudeExecutionPort({
       store: this.#options.store,
       row,
       preparation,
-      executablePath: this.#installation().executablePath,
+      executablePath: installation.executablePath,
       configDir: this.#configDir(),
       environment: this.#environment(this.#configDir()),
       ...(instructions === undefined ? {} : { instructions }),
@@ -954,6 +958,7 @@ export class ClaudeNativeService implements RuntimeNativeSessionService, NativeE
   }
 
   async openRecoveryPort(): Promise<NativeRecoveryPort> {
+    assertExecutionSupported(this.#installation());
     throw new RuntimeModuleError('runtime_unavailable', 'Claude recovery is not implemented in this build.', 'claude_recovery_unsupported');
   }
   async dispose(): Promise<void> {

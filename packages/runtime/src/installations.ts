@@ -339,7 +339,14 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
     sdkDependencyMissing: boolean
   ): Promise<RuntimeInstallation['capabilities']> {
     let sessionCaps: SessionCapabilityDeclaration = {};
-    if (versionFailure === null && !sdkDependencyMissing) {
+    if (
+      versionFailure === null &&
+      !sdkDependencyMissing &&
+      (kind === 'codex' ||
+        kind === 'claude' ||
+        kind === 'pi' ||
+        (kind === 'opencode' && openCodeAdapterVersionSupported(version)))
+    ) {
       const available: AvailableInstallation = {
         kind: 'available',
         via: 'executable',

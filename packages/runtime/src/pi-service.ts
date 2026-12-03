@@ -47,7 +47,7 @@ import {
 import type { RuntimeProcessSpawner } from './process.js';
 import { PiRpcClient, PiRpcError, type PiCatalogModel } from './adapters/pi/client.js';
 import { RuntimeStore, type RuntimePreparationRow, type RuntimeSessionRow } from './store.js';
-import { accessibleWorkspace, agentIdFor, hash } from './native-service.js';
+import { accessibleWorkspace, agentIdFor, assertExecutionSupported, hash } from './native-service.js';
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -813,6 +813,7 @@ export class PiNativeService implements RuntimeNativeSessionService, NativeExecu
       resourceRefs: []
     });
     const installation = this.#installation();
+    assertExecutionSupported(installation);
     const agentDir = this.#agentDir();
     await assertPiAgentDirectory(agentDir);
     await fs.mkdir(this.#options.dataRoot, { recursive: true, mode: 0o700 });
@@ -896,6 +897,7 @@ export class PiNativeService implements RuntimeNativeSessionService, NativeExecu
 
   async createSession(input: { readonly preparationId: string; readonly title?: string }): Promise<RuntimeNativeSession> {
     const preparation = this.#preparation(input.preparationId);
+    assertExecutionSupported(this.#installation());
     const nativeSessionId = this.#idFactory();
     if (!SAFE_SESSION_ID.test(nativeSessionId)) {
       throw new RuntimeModuleError('runtime_unavailable', 'Pi session id is not path-safe.', 'invalid_session_id');
@@ -1069,12 +1071,14 @@ export class PiNativeService implements RuntimeNativeSessionService, NativeExecu
     if (row.runtimeId !== preparation.runtimeId || row.scopeId !== preparation.scopeId) {
       throw new RuntimeModuleError('runtime_unavailable', 'The preparation does not belong to the Session scope.', 'preparation_scope_mismatch');
     }
+    const installation = this.#installation();
+    assertExecutionSupported(installation);
     const instructions = await this.#readInstructions(preparation);
     return new PiExecutionPort({
       store: this.#options.store,
       row,
       preparation,
-      executablePath: this.#installation().executablePath,
+      executablePath: installation.executablePath,
       agentDir: this.#agentDir(),
       sessionDir: piSessionDirectory(this.#options.dataRoot, nativeSessionId),
       environment: this.#environment(this.#agentDir(), preparation.model.providerId),
@@ -1085,6 +1089,7 @@ export class PiNativeService implements RuntimeNativeSessionService, NativeExecu
   }
 
   async openRecoveryPort(): Promise<NativeRecoveryPort> {
+    assertExecutionSupported(this.#installation());
     throw new RuntimeModuleError('runtime_unavailable', 'Pi recovery is not implemented in this build.', 'pi_recovery_unsupported');
   }
   async dispose(): Promise<void> {

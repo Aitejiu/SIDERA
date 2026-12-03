@@ -351,6 +351,16 @@ describe('OAR-1 14-runtime registration and transitional capability projection',
       constraints: { oarSessionSupported: true }
     });
 
+    const adapter = stubAdapter();
+    const transitionalRegistry = new OarInstallationRegistry({
+      store: store(),
+      oarAdapter: adapter,
+      probeVersion: async (_exec, kind) => (kind === 'opencode' ? 'v1.19.5' : 'v1.0.0')
+    });
+    await transitionalRegistry.register({ executablePath: '/opt/opencode-v1-skip', kind: 'opencode' });
+    await transitionalRegistry.register({ executablePath: '/opt/dsh-skip', kind: 'dsh' });
+    expect(adapter.sessionCapabilities).not.toHaveBeenCalled();
+
     const v2Gap = await registry.register({ executablePath: '/opt/opencode-v2-gap', kind: 'opencode' });
     expect(v2Gap.capabilities.execution).toMatchObject({
       status: 'unsupported',

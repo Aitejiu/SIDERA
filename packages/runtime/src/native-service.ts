@@ -325,15 +325,13 @@ export interface SessionSwitchRelease {
   readonly released: boolean;
 }
 
-function assertExecutionSupported(installation: RuntimeInstallation): void {
-  if (
-    installation.kind === 'opencode' &&
-    !openCodeAdapterVersionSupported(installation.version)
-  ) {
+export function assertExecutionSupported(installation: RuntimeInstallation): void {
+  const session = installation.capabilities.session;
+  if (session?.status === 'unsupported') {
     throw new RuntimeModuleError(
       'runtime_unavailable',
-      'This OpenCode version does not declare the adapter protocol.',
-      'opencode_version_unsupported'
+      'The selected installation does not support native execution.',
+      session.reasonCode ?? 'execution_unsupported'
     );
   }
   const execution = installation.capabilities.execution;
@@ -342,6 +340,16 @@ function assertExecutionSupported(installation: RuntimeInstallation): void {
       'runtime_unavailable',
       'The selected installation does not support native execution.',
       execution.reasonCode ?? 'execution_unsupported'
+    );
+  }
+  if (
+    installation.kind === 'opencode' &&
+    !openCodeAdapterVersionSupported(installation.version)
+  ) {
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      'This OpenCode version does not declare the adapter protocol.',
+      'opencode_version_unsupported'
     );
   }
 }
@@ -1885,6 +1893,15 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
       preparationId: preparation.preparationId,
       workspaceDirectory: preparation.workspaceDirectory
     });
+    const installation = this.#store.getInstallation(this.#runtimeId);
+    if (!installation) {
+      throw new RuntimeModuleError(
+        'runtime_not_found',
+        'The runtime installation is not registered.',
+        'runtime_not_registered'
+      );
+    }
+    assertExecutionSupported(installation);
     const process = this.#processManager.getManaged(preparation.processId);
     if (!process) {
       throw new RuntimeModuleError(
@@ -2044,6 +2061,17 @@ export class RuntimeNativeService implements RuntimeNativeSessionService {
         'The preparation does not belong to the owned Session scope.',
         'preparation_scope_mismatch'
       );
+    }
+    if (!originalOnly) {
+      const installation = this.#store.getInstallation(this.#runtimeId);
+      if (!installation) {
+        throw new RuntimeModuleError(
+          'runtime_not_found',
+          'The runtime installation is not registered.',
+          'runtime_not_registered'
+        );
+      }
+      assertExecutionSupported(installation);
     }
     const process = this.#processManager.getManaged(preparation.processId);
     if (originalOnly && process === undefined) {
@@ -4217,6 +4245,7 @@ export class RuntimeNativeSessionDispatcher
       return codex;
     }
     if (installation.kind !== 'opencode') {
+      assertExecutionSupported(installation);
       throw new RuntimeModuleError(
         'runtime_unavailable',
         `Runtime kind '${installation.kind}' is not supported by this build.`,

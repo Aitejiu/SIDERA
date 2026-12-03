@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, promises as fsp, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -10,10 +10,12 @@ import { PiNativeService } from '../src/pi-service.js';
 import {
   LocalOwnerRuntimeAuthorizer,
   OarNativeStatusService,
+  RuntimeModuleError,
   RuntimeStore,
   createRuntimeModule,
   runtimeMigrations,
   type OarRuntimeAdapter,
+  type RuntimeAuthorizer,
   type RuntimeChildProcess,
   type RuntimeDatabase,
   type RuntimeInstallation,
@@ -925,5 +927,308 @@ describe('Pi transcript identity', () => {
       reasonCode: 'session_reconcile_not_found'
     });
     expect(records.some((args) => args.includes('--session'))).toBe(false);
+  });
+});
+
+describe('OAR1-R1-03 execution capability gate', () => {
+  it('rejects SDK-missing Pi at public nativeSessions.prepare with zero writes and zero spawns', async () => {
+    const root = temp();
+    const workspace = path.join(root, 'workspace');
+    const agent = path.join(root, 'agent');
+    const dataRoot = path.join(root, 'runtime-data');
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(agent, { recursive: true });
+
+    const db = new Database(':memory:');
+    for (const migration of runtimeMigrations) {
+      for (const statement of migration.statements) db.exec(statement);
+    }
+
+    let spawnCount = 0;
+    const spawner: RuntimeProcessSpawner = {
+      spawn(): RuntimeChildProcess {
+        spawnCount += 1;
+        throw new Error('must not spawn when Pi SDK dependency is missing');
+      }
+    };
+
+    let authorizations = 0;
+    const baseAuthorizer = new LocalOwnerRuntimeAuthorizer();
+    const authorizer: RuntimeAuthorizer = {
+      authorize(action, context) {
+        authorizations += 1;
+        baseAuthorizer.authorize(action, context);
+      }
+    };
+
+    const adapter = mockPiOarAdapter({
+      probeInstallation: vi.fn(async () => ({
+        kind: 'available' as const,
+        via: 'executable' as const,
+        command: '/opt/pi',
+        version: '1.5.2',
+        sdkDependencyMissing: true
+      }))
+    });
+
+    const runtime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot,
+      piAgentDirectory: agent,
+      piEnvironment: { HOME: root },
+      processSpawner: spawner,
+      secretReader: { async read() { throw new Error('unused'); } },
+      authorizer,
+      oarAdapter: adapter
+    });
+
+    const mkdirSpy = vi.spyOn(fsp, 'mkdir');
+    const mkdtempSpy = vi.spyOn(fsp, 'mkdtemp');
+    try {
+      const installation = await runtime.installations.register({
+        executablePath: '/opt/pi',
+        kind: 'pi'
+      });
+      expect(installation.capabilities.session).toMatchObject({
+        status: 'unsupported',
+        reasonCode: 'pi_sdk_dependency_missing'
+      });
+      expect(installation.capabilities.execution).toMatchObject({
+        status: 'unsupported',
+        reasonCode: 'pi_sdk_dependency_missing'
+      });
+
+      const preparePromise = runtime.nativeSessions.prepare({
+        runtimeId: installation.runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: workspace,
+        settings: {
+          roleRevision: 1,
+          scopeId: SCOPE_ID,
+          authSource: 'native_current',
+          model: { providerId: PROVIDER, modelId: MODEL, variant: 'high' },
+          thinking: { variant: 'high' },
+          instructions: ['PI_ROLE_TEST'],
+          skills: [],
+          mcp: []
+        }
+      });
+
+      await expect(preparePromise).rejects.toBeInstanceOf(RuntimeModuleError);
+      await expect(preparePromise).rejects.toMatchObject({
+        code: 'runtime_unavailable',
+        reasonCode: 'pi_sdk_dependency_missing'
+      });
+      expect(authorizations).toBe(1);
+      expect(mkdirSpy).not.toHaveBeenCalled();
+      expect(mkdtempSpy).not.toHaveBeenCalled();
+      expect(existsSync(dataRoot)).toBe(false);
+      expect(spawnCount).toBe(0);
+      expect(db.prepare('SELECT COUNT(*) AS count FROM runtime_preparations').get()).toEqual({ count: 0 });
+    } finally {
+      mkdirSpy.mockRestore();
+      mkdtempSpy.mockRestore();
+      await runtime.close();
+      db.close();
+    }
+  });
+
+  it('blocks createSession, openExecutionPort, and openRecoveryPort on degraded Pi without blocking dispose', async () => {
+    const root = temp();
+    const agent = path.join(root, 'agent');
+    const workspace = path.join(root, 'workspace');
+    mkdirSync(agent, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    const runtimeStore = store('pi');
+    const { spawner } = fakePi();
+    const native = new PiNativeService({
+      store: runtimeStore,
+      runtimeId: RUNTIME_ID,
+      dataRoot: path.join(root, 'runtime'),
+      piAgentDirectory: agent,
+      piEnvironment: { HOME: root },
+      processSpawner: spawner,
+      authorizer: new LocalOwnerRuntimeAuthorizer()
+    });
+
+    const preparation = await native.prepare({
+      runtimeId: RUNTIME_ID,
+      scopeId: SCOPE_ID,
+      workspaceDirectory: workspace,
+      settings: {
+        roleRevision: 1,
+        scopeId: SCOPE_ID,
+        authSource: 'native_current',
+        model: { providerId: PROVIDER, modelId: MODEL, variant: 'high' },
+        thinking: { variant: 'high' },
+        instructions: ['PI_ROLE_TEST'],
+        skills: [],
+        mcp: []
+      }
+    });
+    const session = await native.createSession({ preparationId: preparation.preparationId });
+
+    runtimeStore.updateInstallationVersion(RUNTIME_ID, 'v1.5.2', {
+      session: { status: 'unsupported', reasonCode: 'pi_sdk_dependency_missing', constraints: {} },
+      execution: { status: 'unsupported', reasonCode: 'pi_sdk_dependency_missing', constraints: {} }
+    });
+
+    await expect(
+      native.createSession({ preparationId: preparation.preparationId })
+    ).rejects.toMatchObject({
+      code: 'runtime_unavailable',
+      reasonCode: 'pi_sdk_dependency_missing'
+    });
+    await expect(
+      native.openExecutionPort(session.nativeSessionId, preparation.preparationId)
+    ).rejects.toMatchObject({
+      code: 'runtime_unavailable',
+      reasonCode: 'pi_sdk_dependency_missing'
+    });
+    await expect(native.openRecoveryPort()).rejects.toMatchObject({
+      code: 'runtime_unavailable',
+      reasonCode: 'pi_sdk_dependency_missing'
+    });
+    await expect(native.dispose()).resolves.toBeUndefined();
+  });
+
+  it('enforces unsupported capabilities consistently across codex, claude, and pending-cutover CLIs with zero writes', async () => {
+    const root = temp();
+    const workspace = path.join(root, 'workspace');
+    const dataRoot = path.join(root, 'runtime-data');
+    mkdirSync(workspace, { recursive: true });
+
+    const db = new Database(':memory:');
+    for (const migration of runtimeMigrations) {
+      for (const statement of migration.statements) db.exec(statement);
+    }
+
+    let spawnCount = 0;
+    const spawner: RuntimeProcessSpawner = {
+      spawn(): RuntimeChildProcess {
+        spawnCount += 1;
+        throw new Error('must not spawn for unsupported installation');
+      }
+    };
+
+    const adapter = mockPiOarAdapter({
+      probeInstallation: vi.fn(async (kind, executablePath) => {
+        if (kind === 'codex') {
+          return {
+            kind: 'unsupported' as const,
+            code: 'version_unsupported' as const,
+            via: 'executable' as const,
+            command: executablePath,
+            installedVersion: '0.100.0',
+            requiredVersion: '>=0.114.0',
+            reason: 'Codex 0.100.0 is below 0.114.0.'
+          };
+        }
+        if (kind === 'claude') {
+          return {
+            kind: 'unsupported' as const,
+            code: 'version_unsupported' as const,
+            via: 'executable' as const,
+            command: executablePath,
+            installedVersion: '1.0.0',
+            requiredVersion: '>=2.1.76',
+            reason: 'Claude 1.0.0 is below 2.1.76.'
+          };
+        }
+        return {
+          kind: 'available' as const,
+          via: 'executable' as const,
+          command: executablePath,
+          version: '1.0.0'
+        };
+      })
+    });
+
+    const runtime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot,
+      codexHomeDirectory: path.join(root, 'missing-codex-home'),
+      claudeConfigDirectory: path.join(root, 'missing-claude-config'),
+      claudeEnvironment: { ANTHROPIC_API_KEY: 'sk-ant-should-not-create-dir' },
+      processSpawner: spawner,
+      secretReader: { async read() { throw new Error('unused'); } },
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      oarAdapter: adapter
+    });
+
+    try {
+      const codex = await runtime.installations.register({ executablePath: '/opt/codex', kind: 'codex' });
+      const claude = await runtime.installations.register({ executablePath: '/opt/claude', kind: 'claude' });
+      const dsh = await runtime.installations.register({ executablePath: '/opt/dsh', kind: 'dsh' });
+
+      await expect(
+        runtime.nativeSessions.prepare({
+          runtimeId: codex.runtimeId,
+          scopeId: SCOPE_ID,
+          workspaceDirectory: workspace,
+          settings: {
+            roleRevision: 1,
+            scopeId: SCOPE_ID,
+            authSource: 'native_current',
+            model: { providerId: 'openai', modelId: 'gpt-5', variant: 'high' },
+            thinking: { variant: 'high' },
+            instructions: [],
+            skills: [],
+            mcp: []
+          }
+        })
+      ).rejects.toMatchObject({
+        code: 'runtime_unavailable',
+        reasonCode: 'codex_version_unsupported'
+      });
+
+      await expect(
+        runtime.nativeSessions.prepare({
+          runtimeId: claude.runtimeId,
+          scopeId: SCOPE_ID,
+          workspaceDirectory: workspace,
+          settings: {
+            roleRevision: 1,
+            scopeId: SCOPE_ID,
+            authSource: 'native_current',
+            model: { providerId: 'anthropic', modelId: 'claude-sonnet', variant: 'high' },
+            thinking: { variant: 'high' },
+            instructions: [],
+            skills: [],
+            mcp: []
+          }
+        })
+      ).rejects.toMatchObject({
+        code: 'runtime_unavailable',
+        reasonCode: 'claude_version_unsupported'
+      });
+
+      await expect(
+        runtime.nativeSessions.prepare({
+          runtimeId: dsh.runtimeId,
+          scopeId: SCOPE_ID,
+          workspaceDirectory: workspace,
+          settings: {
+            roleRevision: 1,
+            scopeId: SCOPE_ID,
+            authSource: 'native_current',
+            model: { providerId: 'deepseek', modelId: 'deepseek-chat' },
+            instructions: [],
+            skills: [],
+            mcp: []
+          }
+        })
+      ).rejects.toMatchObject({
+        code: 'runtime_unavailable',
+        reasonCode: 'oar_session_pending_cutover'
+      });
+
+      expect(existsSync(dataRoot)).toBe(false);
+      expect(existsSync(path.join(root, 'missing-claude-config'))).toBe(false);
+      expect(spawnCount).toBe(0);
+    } finally {
+      await runtime.close();
+      db.close();
+    }
   });
 });
