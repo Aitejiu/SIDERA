@@ -267,16 +267,248 @@ function stripFencedCodeBlocks(markdown: string): string {
 }
 
 function stripInlineCodeSpans(text: string): string {
-  return text
-    .split(/(\r?\n\s*\r?\n)/)
-    .map((chunk) =>
-      chunk.replace(/(?<!`)(`+)(?!`)([\s\S]*?)(?<!`)\1(?!`)/g, (match) => ' '.repeat(match.length))
-    )
-    .join('');
+  const chars = text.split('');
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === '\\') {
+      i += 2;
+      continue;
+    }
+    if (text[i] !== '`') {
+      i += 1;
+      continue;
+    }
+    let tickEnd = i;
+    while (tickEnd < text.length && text[tickEnd] === '`') tickEnd += 1;
+    const tickLen = tickEnd - i;
+    let j = tickEnd;
+    let closeStart = -1;
+    while (j < text.length) {
+      if (text[j] === '\n' && text[skipHorizontalSpaces(text, j + 1)] === '\n') break;
+      if (text[j] === '`') {
+        let runEnd = j;
+        while (runEnd < text.length && text[runEnd] === '`') runEnd += 1;
+        if (runEnd - j === tickLen) {
+          closeStart = j;
+          break;
+        }
+        j = runEnd;
+        continue;
+      }
+      j += 1;
+    }
+    if (closeStart >= 0) {
+      const spanEnd = closeStart + tickLen;
+      for (let k = i; k < spanEnd; k += 1) {
+        if (chars[k] !== '\n') chars[k] = ' ';
+      }
+      i = spanEnd;
+    } else {
+      i = tickEnd;
+    }
+  }
+  return chars.join('');
 }
 
 function normalizeRefLabel(label: string): string {
   return label.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function skipHorizontalSpaces(text: string, pos: number): number {
+  let i = pos;
+  while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i += 1;
+  return i;
+}
+
+function skipInlineWhitespace(text: string, pos: number): number {
+  let i = pos;
+  while (i < text.length) {
+    if (text[i] === ' ' || text[i] === '\t') {
+      i += 1;
+    } else if (text[i] === '\n') {
+      const afterNewline = skipHorizontalSpaces(text, i + 1);
+      if (text[afterNewline] === '\n') break;
+      i = afterNewline;
+    } else {
+      break;
+    }
+  }
+  return i;
+}
+
+function hasUnescapedBracket(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === '\\') {
+      i += 1;
+      continue;
+    }
+    if (text[i] === '[' || text[i] === ']') return true;
+  }
+  return false;
+}
+
+function scanLinkLabel(text: string, openIndex: number): { raw: string; end: number } | undefined {
+  if (text[openIndex] !== '[') return undefined;
+  let i = openIndex + 1;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === '[') return undefined;
+    if (ch === ']') return { raw: text.slice(openIndex + 1, i), end: i };
+    if (ch === '\n') {
+      const next = skipHorizontalSpaces(text, i + 1);
+      if (text[next] === '\n') return undefined;
+    }
+    i += 1;
+  }
+  return undefined;
+}
+
+function scanLinkDestination(
+  text: string,
+  start: number
+): { target: string; end: number } | undefined {
+  if (start >= text.length) return undefined;
+  if (text[start] === '<') {
+    let i = start + 1;
+    while (i < text.length) {
+      const ch = text[i]!;
+      if (ch === '\n' || ch === '<') return undefined;
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '>') return { target: text.slice(start + 1, i), end: i + 1 };
+      i += 1;
+    }
+    return undefined;
+  }
+
+  let i = start;
+  let parenDepth = 0;
+  while (i < text.length) {
+    const ch = text[i]!;
+    const code = ch.charCodeAt(0);
+    if (ch === ' ' || ch === '\t' || ch === '\n' || code < 0x20 || code === 0x7f) break;
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ')') {
+      if (parenDepth === 0) break;
+      parenDepth -= 1;
+      i += 1;
+      continue;
+    }
+    i += 1;
+  }
+  if (i === start || parenDepth !== 0) return undefined;
+  return { target: text.slice(start, i), end: i };
+}
+
+function scanLinkTitle(text: string, start: number): { end: number } | undefined {
+  const open = text[start];
+  if (open !== '"' && open !== "'" && open !== '(') return undefined;
+  const close = open === '(' ? ')' : open;
+  let i = start + 1;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (open === '(' && ch === '(') return undefined;
+    if (ch === '\n') {
+      const next = skipHorizontalSpaces(text, i + 1);
+      if (text[next] === '\n') return undefined;
+    }
+    if (ch === close) return { end: i + 1 };
+    i += 1;
+  }
+  return undefined;
+}
+
+function extractReferenceDefinitions(text: string): {
+  proseWithoutDefs: string;
+  refDefs: Map<string, string>;
+} {
+  const refDefs = new Map<string, string>();
+  const outParts: string[] = [];
+  let lineStart = 0;
+
+  while (lineStart < text.length) {
+    const rawLineEnd = text.indexOf('\n', lineStart);
+    const nextLineStart = rawLineEnd >= 0 ? rawLineEnd + 1 : text.length;
+
+    let p = lineStart;
+    while (p < text.length && p - lineStart < 3 && text[p] === ' ') p += 1;
+
+    let defEnd = -1;
+    let parsedLabel = '';
+    let parsedTarget = '';
+
+    if (text[p] === '[') {
+      const labelRes = scanLinkLabel(text, p);
+      if (labelRes !== undefined && text[labelRes.end + 1] === ':') {
+        const normalized = normalizeRefLabel(labelRes.raw);
+        if (normalized.length > 0) {
+          let cursor = skipHorizontalSpaces(text, labelRes.end + 2);
+          if (text[cursor] === '\n') {
+            cursor = skipHorizontalSpaces(text, cursor + 1);
+          }
+          const destRes = scanLinkDestination(text, cursor);
+          if (destRes !== undefined && destRes.target.trim().length > 0) {
+            const wsAfterDest = skipHorizontalSpaces(text, destRes.end);
+            if (wsAfterDest === text.length || text[wsAfterDest] === '\n') {
+              defEnd = wsAfterDest;
+              parsedLabel = normalized;
+              parsedTarget = destRes.target.trim();
+              if (text[wsAfterDest] === '\n') {
+                const titleStart = skipHorizontalSpaces(text, wsAfterDest + 1);
+                const titleRes = scanLinkTitle(text, titleStart);
+                if (titleRes !== undefined) {
+                  const afterTitle = skipHorizontalSpaces(text, titleRes.end);
+                  if (afterTitle === text.length || text[afterTitle] === '\n') {
+                    defEnd = afterTitle;
+                  }
+                }
+              }
+            } else if (wsAfterDest > destRes.end) {
+              const titleRes = scanLinkTitle(text, wsAfterDest);
+              if (titleRes !== undefined) {
+                const afterTitle = skipHorizontalSpaces(text, titleRes.end);
+                if (afterTitle === text.length || text[afterTitle] === '\n') {
+                  defEnd = afterTitle;
+                  parsedLabel = normalized;
+                  parsedTarget = destRes.target.trim();
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (defEnd >= 0) {
+      if (!refDefs.has(parsedLabel)) refDefs.set(parsedLabel, parsedTarget);
+      const advanceTo = defEnd < text.length && text[defEnd] === '\n' ? defEnd + 1 : defEnd;
+      outParts.push(text.slice(lineStart, advanceTo).replace(/[^\n]/g, ' '));
+      lineStart = advanceTo;
+    } else {
+      outParts.push(text.slice(lineStart, nextLineStart));
+      lineStart = nextLineStart;
+    }
+  }
+
+  return { proseWithoutDefs: outParts.join(''), refDefs };
 }
 
 function headingSlugs(markdown: string): Set<string> {
@@ -301,59 +533,116 @@ type ExtractedMarkdownLink =
 
 function extractMarkdownLinks(markdown: string): ExtractedMarkdownLink[] {
   const withoutFences = stripFencedCodeBlocks(markdown);
-  const refDefs = new Map<string, string>();
-  const proseLines: string[] = [];
-  const refDefPattern =
-    /^\s{0,3}\[([^\]]+)\]:\s*(?:<([^>\r\n]+)>|(\S+))(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*$/;
-
-  for (const line of withoutFences.split(/\r?\n/)) {
-    const defMatch = refDefPattern.exec(line);
-    if (defMatch) {
-      const label = normalizeRefLabel(defMatch[1]!);
-      const target = (defMatch[2] ?? defMatch[3]!).trim();
-      if (!refDefs.has(label)) refDefs.set(label, target);
-      proseLines.push('');
-    } else {
-      proseLines.push(line);
-    }
-  }
-
-  const prose = stripInlineCodeSpans(proseLines.join('\n'));
+  const { proseWithoutDefs, refDefs } = extractReferenceDefinitions(withoutFences);
+  const prose = stripInlineCodeSpans(proseWithoutDefs);
   const results: ExtractedMarkdownLink[] = [];
   const checkedDefLabels = new Set<string>();
+  const stack: Array<{ index: number; isImage: boolean; containsLink: boolean }> = [];
 
-  const inlinePattern =
-    /!?\[(?:[^\]\\]|\\.)*\]\(\s*(?:<([^>\r\n]+)>|([^\s)]+))(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g;
-  const afterInline = prose.replace(inlinePattern, (match, bracketed?: string, bare?: string) => {
-    const rawTarget = (bracketed ?? bare ?? '').trim();
-    if (rawTarget) results.push({ kind: 'target', rawTarget });
-    return ' '.repeat(match.length);
-  });
+  const markOuterContainsLink = (isImage: boolean): void => {
+    if (isImage) return;
+    for (const entry of stack) {
+      if (!entry.isImage) entry.containsLink = true;
+    }
+  };
 
-  const fullOrCollapsedRefPattern = /!?\[((?:[^\]\\]|\\.)+)\]\[((?:[^\]\\]|\\.)*)\]/g;
-  const afterFullRef = afterInline.replace(
-    fullOrCollapsedRefPattern,
-    (match, text: string, explicitRef: string) => {
-      const rawLabel = explicitRef.length > 0 ? explicitRef : text;
-      const normalized = normalizeRefLabel(rawLabel);
-      const resolved = refDefs.get(normalized);
-      if (resolved === undefined) {
-        results.push({ kind: 'undefined_ref', label: rawLabel });
+  for (let i = 0; i < prose.length; i += 1) {
+    const ch = prose[i]!;
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (ch === '\n') {
+      if (prose[skipHorizontalSpaces(prose, i + 1)] === '\n') stack.length = 0;
+      continue;
+    }
+    if (ch === '!' && prose[i + 1] === '[') {
+      stack.push({ index: i + 1, isImage: true, containsLink: false });
+      i += 1;
+      continue;
+    }
+    if (ch === '[') {
+      stack.push({ index: i, isImage: false, containsLink: false });
+      continue;
+    }
+    if (ch !== ']') continue;
+
+    const opener = stack.pop();
+    if (!opener) continue;
+    if (!opener.isImage && opener.containsLink) continue;
+
+    // 1. Inline link/image: [text](destination "optional title")
+    if (prose[i + 1] === '(') {
+      let p = skipInlineWhitespace(prose, i + 2);
+      let target = '';
+      let validInline = false;
+
+      if (prose[p] === ')') {
+        validInline = true;
       } else {
+        const destRes = scanLinkDestination(prose, p);
+        if (destRes !== undefined) {
+          target = destRes.target.trim();
+          const afterDest = skipInlineWhitespace(prose, destRes.end);
+          if (prose[afterDest] === ')') {
+            p = afterDest;
+            validInline = true;
+          } else if (afterDest > destRes.end) {
+            const titleRes = scanLinkTitle(prose, afterDest);
+            if (titleRes !== undefined) {
+              const afterTitle = skipInlineWhitespace(prose, titleRes.end);
+              if (prose[afterTitle] === ')') {
+                p = afterTitle;
+                validInline = true;
+              }
+            }
+          }
+        }
+      }
+
+      if (validInline) {
+        if (target) results.push({ kind: 'target', rawTarget: target });
+        markOuterContainsLink(opener.isImage);
+        i = p;
+        continue;
+      }
+    }
+
+    // 2. Full [text][ref] or collapsed [text][] reference link
+    if (prose[i + 1] === '[') {
+      const refLabelRes = scanLinkLabel(prose, i + 1);
+      if (refLabelRes !== undefined) {
+        const isCollapsed = refLabelRes.raw.length === 0;
+        const rawLabel = isCollapsed ? prose.slice(opener.index + 1, i) : refLabelRes.raw;
+        const normalized = normalizeRefLabel(rawLabel);
+        if (normalized.length > 0 && (!isCollapsed || !hasUnescapedBracket(rawLabel))) {
+          const resolved = refDefs.get(normalized);
+          if (resolved !== undefined) {
+            checkedDefLabels.add(normalized);
+            results.push({ kind: 'target', rawTarget: resolved });
+            markOuterContainsLink(opener.isImage);
+            i = refLabelRes.end;
+            continue;
+          }
+          if (prose[refLabelRes.end + 1] !== '(') {
+            results.push({ kind: 'undefined_ref', label: rawLabel });
+            i = refLabelRes.end;
+            continue;
+          }
+        }
+      }
+    }
+
+    // 3. Shortcut reference link [label]
+    const rawShortcut = prose.slice(opener.index + 1, i);
+    if (!hasUnescapedBracket(rawShortcut)) {
+      const normalized = normalizeRefLabel(rawShortcut);
+      const resolved = refDefs.get(normalized);
+      if (resolved !== undefined) {
         checkedDefLabels.add(normalized);
         results.push({ kind: 'target', rawTarget: resolved });
+        markOuterContainsLink(opener.isImage);
       }
-      return ' '.repeat(match.length);
-    }
-  );
-
-  const shortcutRefPattern = /!?\[((?:[^\]\\]|\\.)+)\]/g;
-  for (const match of afterFullRef.matchAll(shortcutRefPattern)) {
-    const normalized = normalizeRefLabel(match[1]!);
-    const resolved = refDefs.get(normalized);
-    if (resolved !== undefined) {
-      checkedDefLabels.add(normalized);
-      results.push({ kind: 'target', rawTarget: resolved });
     }
   }
 
@@ -518,5 +807,58 @@ describe('public documentation hygiene', () => {
       ])
     );
     expect(violations).toHaveLength(3);
+  });
+
+  it('handles nested brackets in inline links and multiline CommonMark reference definitions', () => {
+    const baseAttrs =
+      'docs/private export-ignore\nAGENTS.md export-ignore\nREVIEW.md export-ignore\n.gitattributes export-ignore\n';
+
+    // Case 1 (positive): multiline reference definition + reference link usage
+    const multilineValidRoot = mkdtempSync(path.join(os.tmpdir(), 'workbench-docs-multiline-ok-'));
+    temporaryDirectories.push(multilineValidRoot);
+    writeFixtureFile(multilineValidRoot, '.gitattributes', baseAttrs);
+    writeFixtureFile(multilineValidRoot, 'docs/api/README.md', '# API\n');
+    writeFixtureFile(
+      multilineValidRoot,
+      'README.md',
+      ['[guide]:', '  docs/api/README.md', '', 'See [API guide][guide].'].join('\n')
+    );
+    expect(auditPublicMarkdownHygiene(multilineValidRoot)).toEqual([]);
+
+    // Case 2 (negative): paired brackets inside inline link text pointing to export-ignored file
+    const pairedBracketRoot = mkdtempSync(path.join(os.tmpdir(), 'workbench-docs-paired-'));
+    temporaryDirectories.push(pairedBracketRoot);
+    writeFixtureFile(pairedBracketRoot, '.gitattributes', baseAttrs);
+    writeFixtureFile(pairedBracketRoot, 'REVIEW.md', '# Internal Review\n');
+    writeFixtureFile(pairedBracketRoot, 'README.md', '[See [review]](REVIEW.md)\n');
+    expect(auditPublicMarkdownHygiene(pairedBracketRoot)).toEqual([
+      "README.md links to export-ignored path 'REVIEW.md' via 'REVIEW.md'"
+    ]);
+
+    // Case 3 (negative): nested inline link pointing to export-ignored file (outer link must not swallow inner)
+    const nestedInlineRoot = mkdtempSync(path.join(os.tmpdir(), 'workbench-docs-nested-'));
+    temporaryDirectories.push(nestedInlineRoot);
+    writeFixtureFile(nestedInlineRoot, '.gitattributes', baseAttrs);
+    writeFixtureFile(nestedInlineRoot, 'REVIEW.md', '# Internal Review\n');
+    writeFixtureFile(nestedInlineRoot, 'README.md', '[Outer [inner](REVIEW.md)](README.md)\n');
+    expect(auditPublicMarkdownHygiene(nestedInlineRoot)).toEqual([
+      "README.md links to export-ignored path 'REVIEW.md' via 'REVIEW.md'"
+    ]);
+
+    // Case 4 (negative): multiline reference definition pointing to export-ignored file
+    const multilineBadRoot = mkdtempSync(path.join(os.tmpdir(), 'workbench-docs-multiline-bad-'));
+    temporaryDirectories.push(multilineBadRoot);
+    writeFixtureFile(multilineBadRoot, '.gitattributes', baseAttrs);
+    writeFixtureFile(multilineBadRoot, 'docs/private/progress.md', '# Private Progress\n');
+    writeFixtureFile(
+      multilineBadRoot,
+      'README.md',
+      ['[secret]:', '  docs/private/progress.md', '', '[Read][secret]'].join('\n')
+    );
+    expect(auditPublicMarkdownHygiene(multilineBadRoot)).toEqual(
+      expect.arrayContaining([
+        "README.md links to export-ignored path 'docs/private/progress.md' via 'docs/private/progress.md'"
+      ])
+    );
   });
 });
