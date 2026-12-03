@@ -9,7 +9,7 @@ import type {
 } from '../contracts.js';
 import type { RuntimeDatabase } from '../store.js';
 
-export const RUNTIME_SCHEMA_VERSION = 12;
+export const RUNTIME_SCHEMA_VERSION = 13;
 
 export const interactiveTerminalMigrations: readonly ModuleMigration[] = [
   {
@@ -62,9 +62,26 @@ export const interactiveTerminalMigrations: readonly ModuleMigration[] = [
   }
 ];
 
+export const runtimeInterruptOperationMigrations: readonly ModuleMigration[] = [
+  {
+    id: '0013-runtime-interrupt-operations',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS runtime_interrupt_operations (
+        operation_id TEXT PRIMARY KEY,
+        execution_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        receipt_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );`
+    ]
+  }
+];
+
 export const runtimeMigrations: readonly ModuleMigration[] = [
   ...baseRuntimeMigrations,
-  ...interactiveTerminalMigrations
+  ...interactiveTerminalMigrations,
+  ...runtimeInterruptOperationMigrations
 ];
 
 export type InteractiveTerminalOperationStatus = 'pending' | 'completed' | 'ambiguous';

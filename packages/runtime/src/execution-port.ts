@@ -13,4 +13,6 @@ export interface OarExecutionPortProvider {
   ): Promise<OarLiveSessionHandle>;
   getExistingLiveSession(nativeSessionId: string): OarLiveSessionHandle | undefined;
   getLiveSessionByHandleId(handleId: string): OarLiveSessionHandle | undefined;
+  /** Synchronously marks the session service closing and aborts pending session opens (`R2-09`). */
+  beginClose(): void;
 }

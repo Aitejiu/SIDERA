@@ -230,13 +230,46 @@ class DispatchOutcomeUnknownSettled extends Error {
   }
 }
 
+class DefiniteDispatchRejected extends Error {
+  readonly reasonCode: string;
+  readonly busy: boolean;
+  constructor(reasonCode: string, message: string, busy: boolean) {
+    super(message);
+    this.name = 'DefiniteDispatchRejected';
+    this.reasonCode = reasonCode;
+    this.busy = busy;
+  }
+}
+
+const DEFINITE_NON_DELIVERY_REJECTION_CODES = new Set<string>([
+  'aborted',
+  'busy',
+  'no_active_turn',
+  'not_queued',
+  'unsupported',
+  'runtime_refused',
+  'session_not_found'
+]);
+
 interface ExecutionHandleBinding {
   readonly handleId: string;
   readonly nativeSessionId: string;
   readonly nativeInputId: string;
+  readonly delivery: 'prompt' | 'steer' | 'queue';
   readonly afterSeq: number;
   readonly preparationId: string;
   readonly startedWhileSessionRunning: boolean;
+}
+
+interface InFlightDispatchEntry {
+  readonly promise: Promise<void>;
+  readonly resolve: () => void;
+  claimInfo?: {
+    readonly executionId: string;
+    readonly operationId: string;
+    readonly runtimeId: string;
+    nativeSessionId?: string;
+  };
 }
 
 interface ActiveExecutionRun {
@@ -359,6 +392,59 @@ function findTerminalOutcomeInRecords(
   return undefined;
 }
 
+/**
+ * R2-08: Proves from `session.records()` after `binding.afterSeq` whether the
+ * target execution's `nativeInputId` has actually become active (and has not yet
+ * reached a terminal outcome) on its bound handle. Used before `recoverExecution`
+ * may send a session-wide `abort()` so queued inputs never kill a predecessor turn.
+ */
+function isTargetInputActiveInRecords(
+  records: readonly OarRecord[],
+  binding: ExecutionHandleBinding
+): boolean {
+  const mustWaitForOwnAttribution =
+    binding.startedWhileSessionRunning || binding.delivery === 'queue';
+  let targetActive = false;
+  let observedPriorEnd = false;
+  let targetEnded = false;
+  for (const rec of records) {
+    if (rec.seq <= binding.afterSeq) continue;
+    if (rec.sessionId !== binding.nativeSessionId || rec.agentPath.length > 0) continue;
+    for (const body of eventsOf(rec)) {
+      if (body.kind === 'turn_active') {
+        const ids = eventInputIdsOf(body);
+        if (ids !== undefined) {
+          if (ids.includes(binding.nativeInputId)) {
+            targetActive = true;
+            targetEnded = false;
+          }
+        } else if (!mustWaitForOwnAttribution || observedPriorEnd) {
+          targetActive = true;
+          targetEnded = false;
+        }
+        continue;
+      }
+      if (body.kind === 'turn_ended' || body.kind === 'input_dropped') {
+        const ids = eventInputIdsOf(body);
+        if (ids !== undefined) {
+          if (ids.includes(binding.nativeInputId)) {
+            targetActive = false;
+            targetEnded = true;
+          } else if (mustWaitForOwnAttribution) {
+            observedPriorEnd = true;
+          }
+        } else if (mustWaitForOwnAttribution && !targetActive && !observedPriorEnd) {
+          observedPriorEnd = true;
+        } else {
+          targetActive = false;
+          targetEnded = true;
+        }
+      }
+    }
+  }
+  return targetActive && !targetEnded;
+}
+
 export interface ExecutionServiceOptions {
   readonly store: RuntimeStore;
   readonly nativeSessions: RuntimeNativeSessionService;
@@ -396,12 +482,10 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
   readonly #prompting = new Set<string>();
   readonly #pendingPreDispatchInterrupts = new Set<string>();
   readonly #ownedExecutions = new Set<string>();
-  readonly #inFlightDispatches = new Set<{
-    readonly promise: Promise<void>;
-    readonly resolve: () => void;
-  }>();
+  readonly #inFlightDispatches = new Set<InFlightDispatchEntry>();
   readonly #closeController = new AbortController();
   #closing = false;
+  #disposed = false;
 
   constructor(options: ExecutionServiceOptions) {
     this.#store = options.store;
@@ -429,16 +513,16 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     }
   }
 
-  async #trackDispatch<T>(fn: () => Promise<T>): Promise<T> {
+  async #trackDispatch<T>(fn: (entry: InFlightDispatchEntry) => Promise<T>): Promise<T> {
     this.#assertOpen();
     let resolve!: () => void;
     const promise = new Promise<void>((res) => {
       resolve = res;
     });
-    const entry = { promise, resolve };
+    const entry: InFlightDispatchEntry = { promise, resolve };
     this.#inFlightDispatches.add(entry);
     try {
-      return await fn();
+      return await fn(entry);
     } finally {
       this.#inFlightDispatches.delete(entry);
       resolve();
@@ -446,10 +530,13 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
   }
 
   async start(request: RuntimeExecutionRequest): Promise<ExecutionStartReceipt> {
-    return this.#trackDispatch(() => this.#start(request));
+    return this.#trackDispatch((entry) => this.#start(request, entry));
   }
 
-  async #start(request: RuntimeExecutionRequest): Promise<ExecutionStartReceipt> {
+  async #start(
+    request: RuntimeExecutionRequest,
+    inFlightEntry: InFlightDispatchEntry
+  ): Promise<ExecutionStartReceipt> {
     this.#assertOpen();
     assertUuid(request.operationId, 'operationId');
     assertUuid(request.runtimeId, 'runtimeId');
@@ -604,7 +691,15 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         });
         if (reopened.status === 'reopened') {
           this.#ownedExecutions.add(stored.executionId);
-          return this.#dispatchClaimed(stored.executionId, canonicalRequest);
+          inFlightEntry.claimInfo = {
+            executionId: stored.executionId,
+            operationId: request.operationId,
+            runtimeId: request.runtimeId,
+            ...(request.nativeSessionRef === undefined
+              ? {}
+              : { nativeSessionId: request.nativeSessionRef.sessionId })
+          };
+          return this.#dispatchClaimed(stored.executionId, canonicalRequest, inFlightEntry);
         }
         if (reopened.status === 'move_in_progress') {
           return this.#receipt(request.operationId, 'busy', {
@@ -623,6 +718,11 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       return stored;
     }
 
+    if (claim.status === 'operation_conflict') {
+      return this.#receipt(request.operationId, 'rejected', {
+        reasonCode: 'operation_conflict'
+      });
+    }
     if (claim.status === 'move_in_progress') {
       return this.#receipt(request.operationId, 'busy', {
         reasonCode: 'session_move_in_progress'
@@ -636,16 +736,41 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     }
 
     this.#ownedExecutions.add(executionId);
-    return this.#dispatchClaimed(executionId, canonicalRequest);
+    inFlightEntry.claimInfo = {
+      executionId,
+      operationId: request.operationId,
+      runtimeId: request.runtimeId,
+      ...(request.nativeSessionRef === undefined
+        ? {}
+        : { nativeSessionId: request.nativeSessionRef.sessionId })
+    };
+    return this.#dispatchClaimed(executionId, canonicalRequest, inFlightEntry);
   }
 
   async #dispatchClaimed(
     executionId: string,
-    request: RuntimeExecutionRequest
+    request: RuntimeExecutionRequest,
+    inFlightEntry: InFlightDispatchEntry
   ): Promise<ExecutionStartReceipt> {
     try {
-      return await this.#dispatch(executionId, request);
+      return await this.#dispatch(executionId, request, inFlightEntry);
     } catch (error) {
+      if (this.#disposed) {
+        this.#ownedExecutions.delete(executionId);
+        this.#executionHandles.delete(executionId);
+        return this.#receipt(request.operationId, 'unknown', {
+          executionId,
+          reasonCode: 'runtime_closed',
+          ...(inFlightEntry.claimInfo?.nativeSessionId === undefined
+            ? {}
+            : {
+                nativeSessionRef: {
+                  runtimeId: request.runtimeId,
+                  sessionId: inFlightEntry.claimInfo.nativeSessionId
+                }
+              })
+        });
+      }
       if (error instanceof SessionResumeNotFoundSettled) {
         const operation = this.#store.getOperation(request.operationId);
         if (operation === undefined || operation.receiptJson === undefined) {
@@ -656,16 +781,51 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
           );
         }
         this.#ownedExecutions.delete(executionId);
+        this.#executionHandles.delete(executionId);
         return this.#storedReceipt(operation);
       }
       if (error instanceof PreDispatchInterruptedSettled) {
         this.#ownedExecutions.delete(executionId);
+        this.#executionHandles.delete(executionId);
         this.#pendingPreDispatchInterrupts.delete(executionId);
         return error.receipt;
       }
       if (error instanceof DispatchOutcomeUnknownSettled) {
         this.#ownedExecutions.delete(executionId);
         return error.receipt;
+      }
+      if (error instanceof DefiniteDispatchRejected) {
+        const execution = this.#store.getExecution(executionId);
+        const ref =
+          execution?.nativeSessionId === undefined
+            ? request.nativeSessionRef
+            : { runtimeId: execution.runtimeId, sessionId: execution.nativeSessionId };
+        const receipt = this.#receipt(
+          request.operationId,
+          error.busy ? 'busy' : 'rejected',
+          {
+            reasonCode: error.reasonCode,
+            ...(execution === undefined ? {} : { executionId }),
+            ...(ref === undefined ? {} : { nativeSessionRef: ref })
+          }
+        );
+        const settled = this.#store.commitDispatchFailure({
+          executionId,
+          operationId: request.operationId,
+          operationStatus: error.busy ? 'busy' : 'failed',
+          executionState: 'failed',
+          reasonCode: error.reasonCode,
+          releaseClaim: true,
+          clearInputIntent: true,
+          receipt: receipt as unknown as Readonly<Record<string, unknown>>,
+          now: this.#now()
+        });
+        this.#ownedExecutions.delete(executionId);
+        this.#executionHandles.delete(executionId);
+        if (settled.status === 'winner') {
+          return this.#storedReceipt(settled.operation);
+        }
+        return receipt;
       }
       const rawReasonCode =
         error instanceof RuntimeModuleError
@@ -700,6 +860,9 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         now: this.#now()
       });
       this.#ownedExecutions.delete(executionId);
+      if (!closed) {
+        this.#executionHandles.delete(executionId);
+      }
       if (settled.status === 'winner') {
         return this.#storedReceipt(settled.operation);
       }
@@ -784,7 +947,8 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
 
   async #dispatch(
     executionId: string,
-    request: RuntimeExecutionRequest
+    request: RuntimeExecutionRequest,
+    inFlightEntry: InFlightDispatchEntry
   ): Promise<ExecutionStartReceipt> {
     const scopeId = request.settings.scopeId!;
     const resumeRef = request.nativeSessionRef;
@@ -939,6 +1103,10 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       }
     }
 
+    if (inFlightEntry.claimInfo !== undefined) {
+      inFlightEntry.claimInfo.nativeSessionId = live.nativeSessionId;
+    }
+
     const images = request.input.images ?? [];
     let oarImages: InputImage[] = [];
     let tempImageDir: string | undefined;
@@ -991,8 +1159,10 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       }
     }
 
-    await this.#assertNotInterruptedBeforeDispatch(executionId, request, cleanupPrePrompt);
-
+    // R2-05 & R2-07: Final pre-dispatch validation & durable `native_input_id`
+    // intent write run completely synchronously with ZERO `await` between gate
+    // check and `live.session.prompt/steer/queue`, eliminating any microtask gap
+    // where an interrupt or close could race past the check.
     const delivery = request.input.delivery ?? 'prompt';
     if (delivery === 'steer' && live.session.steer === undefined) {
       await cleanupImages();
@@ -1003,21 +1173,55 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       );
     }
 
+    if (
+      live.disposed ||
+      live.exited ||
+      live.session.records().some((rec) => rec.kind === 'response' && rec.body.kind === 'exited')
+    ) {
+      await cleanupPrePrompt();
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native session exited before input dispatch.',
+        'runtime_exited'
+      );
+    }
+
     const nativeInputId = this.#idFactory();
+    const intentRecorded =
+      !this.#closing &&
+      !this.#disposed &&
+      !this.#pendingPreDispatchInterrupts.has(executionId) &&
+      this.#store.tryRecordExecutionDispatchIntent({
+        executionId,
+        operationId: request.operationId,
+        nativeInputId,
+        now: this.#now()
+      });
+
+    if (!intentRecorded) {
+      await this.#assertNotInterruptedBeforeDispatch(executionId, request, cleanupPrePrompt);
+      await cleanupPrePrompt();
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Execution lost ownership before native dispatch.',
+        'execution_preparation_failed'
+      );
+    }
+
+    // Everything from here through invoking `prompt`/`steer`/`queue` executes in
+    // one unbroken synchronous turn (ZERO `await`s!).
     const recordsBefore = live.session.records();
     const afterSeq =
       recordsBefore.length > 0 ? recordsBefore[recordsBefore.length - 1]!.seq : -1;
     const baselineUsage = live.session.usage().value.total;
     const startedWhileSessionRunning = live.session.status().value.kind === 'running';
 
-    // R1-10 (R03): Persist nativeInputId intent BEFORE invoking prompt/steer/queue!
-    this.#store.updateExecutionInput(executionId, nativeInputId, undefined, this.#now());
-
-    // R1-13: Bind this execution strictly to this handleId & afterSeq.
+    // R1-13: Bind this execution strictly to this handleId, delivery & afterSeq.
     this.#executionHandles.set(executionId, {
       handleId: live.handleId,
       nativeSessionId: live.nativeSessionId,
       nativeInputId,
+      delivery,
       afterSeq,
       preparationId: preparation.preparationId,
       startedWhileSessionRunning
@@ -1043,7 +1247,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       settledPromise,
       resolveSettled,
       settled: false,
-      pendingInterrupt: this.#pendingPreDispatchInterrupts.delete(executionId),
+      pendingInterrupt: false,
       observedOwnTurnActive: false,
       observedPriorTurnEnded: false,
       accumulatedText: '',
@@ -1069,17 +1273,18 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     };
 
     this.#prompting.add(executionId);
+    const dispatchPromise =
+      delivery === 'steer'
+        ? live.session.steer!(request.input.text, inputOptions)
+        : delivery === 'queue'
+          ? live.session.queue(request.input.text, inputOptions)
+          : live.session.prompt(request.input.text, inputOptions);
+
     let outcome;
     try {
-      if (delivery === 'steer') {
-        outcome = await live.session.steer!(request.input.text, inputOptions);
-      } else if (delivery === 'queue') {
-        outcome = await live.session.queue(request.input.text, inputOptions);
-      } else {
-        outcome = await live.session.prompt(request.input.text, inputOptions);
-      }
+      outcome = await dispatchPromise;
     } catch {
-      // R1-10: Unclassified transport/exception after persisting nativeInputId cannot prove
+      // R1-10 / R2-07: Unclassified transport/exception after persisting nativeInputId cannot prove
       // the runtime did NOT receive the input -> preserve nativeInputId & session claim as unknown!
       this.#prompting.delete(executionId);
       activeRun.settled = true;
@@ -1089,12 +1294,15 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       activeRun.resolveSettled();
 
       const reasonCode = this.#closing ? 'runtime_closed' : 'dispatch_outcome_unknown';
-      const now = this.#now();
       const receipt = this.#receipt(request.operationId, 'unknown', {
         executionId,
         nativeSessionRef: { runtimeId: request.runtimeId, sessionId: live.nativeSessionId },
         reasonCode
       });
+      if (this.#disposed) {
+        throw new DispatchOutcomeUnknownSettled(receipt);
+      }
+      const now = this.#now();
       const settled = this.#store.commitDispatchFailure({
         executionId,
         operationId: request.operationId,
@@ -1116,38 +1324,72 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       activeRun.settled = true;
       activeRun.unsubscribe();
       this.#activeRuns.delete(executionId);
-      this.#executionHandles.delete(executionId);
       await activeRun.cleanupImages();
       activeRun.resolveSettled();
-      const reasonCode =
-        outcome.code === 'busy'
-          ? 'session_busy'
-          : outcome.code === 'unsupported' && oarImages.length > 0
-            ? 'image_input_unsupported'
-            : outcome.code === 'session_not_found'
-              ? 'session_resume_not_found'
-              : (outcome.failure ?? outcome.code);
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        redactText(outcome.reason),
+
+      // R2-07: Only proven pre-execution rejection codes may clear `native_input_id`
+      // and release the claim. Post-send disconnects (`runtime_exited`, `error`,
+      // `session_released`, `disposed`) cannot prove non-delivery and MUST stay unknown!
+      if (DEFINITE_NON_DELIVERY_REJECTION_CODES.has(outcome.code)) {
+        this.#executionHandles.delete(executionId);
+        const reasonCode =
+          outcome.code === 'busy'
+            ? 'session_busy'
+            : outcome.code === 'unsupported' && oarImages.length > 0
+              ? 'image_input_unsupported'
+              : outcome.code === 'session_not_found'
+                ? 'session_resume_not_found'
+                : (outcome.failure ?? outcome.code);
+        throw new DefiniteDispatchRejected(
+          reasonCode,
+          redactText(outcome.reason),
+          outcome.code === 'busy'
+        );
+      }
+
+      const reasonCode = this.#closing ? 'runtime_closed' : 'dispatch_outcome_unknown';
+      const receipt = this.#receipt(request.operationId, 'unknown', {
+        executionId,
+        nativeSessionRef: { runtimeId: request.runtimeId, sessionId: live.nativeSessionId },
         reasonCode
-      );
+      });
+      if (this.#disposed) {
+        throw new DispatchOutcomeUnknownSettled(receipt);
+      }
+      const now = this.#now();
+      const settled = this.#store.commitDispatchFailure({
+        executionId,
+        operationId: request.operationId,
+        operationStatus: 'unknown',
+        executionState: 'unknown',
+        reasonCode,
+        releaseClaim: false,
+        receipt: receipt as unknown as Readonly<Record<string, unknown>>,
+        now
+      });
+      if (settled.status === 'winner') {
+        throw new DispatchOutcomeUnknownSettled(this.#storedReceipt(settled.operation));
+      }
+      throw new DispatchOutcomeUnknownSettled(receipt);
     }
 
-    // R1-14: If close() started while prompt/steer/queue was in-flight, settle as
+    // R1-14 / R2-09: If close() started while prompt/steer/queue was in-flight, settle as
     // unknown/runtime_closed (keeping claim) and NEVER write accepted after close!
-    if (this.#closing) {
+    if (this.#closing || this.#disposed) {
       activeRun.settled = true;
       activeRun.unsubscribe();
       this.#activeRuns.delete(executionId);
       await activeRun.cleanupImages();
       activeRun.resolveSettled();
-      const now = this.#now();
       const receipt = this.#receipt(request.operationId, 'unknown', {
         executionId,
         nativeSessionRef: { runtimeId: request.runtimeId, sessionId: live.nativeSessionId },
         reasonCode: 'runtime_closed'
       });
+      if (this.#disposed) {
+        throw new DispatchOutcomeUnknownSettled(receipt);
+      }
+      const now = this.#now();
       const settled = this.#store.commitDispatchFailure({
         executionId,
         operationId: request.operationId,
@@ -1530,7 +1772,14 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     run.settled = true;
     run.unsubscribe();
     this.#activeRuns.delete(run.executionId);
+    this.#executionHandles.delete(run.executionId);
     this.#ownedExecutions.delete(run.executionId);
+    if (this.#disposed) {
+      void run.cleanupImages().finally(() => {
+        run.resolveSettled();
+      });
+      return;
+    }
     const now = this.#now();
     const won = this.#store.finishExecution(run.executionId, state, reasonCode, now);
     if (won) {
@@ -1550,27 +1799,27 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
   async getOperation(operationId: Uuid): Promise<ExecutionStartReceipt> {
     assertUuid(operationId, 'operationId');
     const operation = this.#store.getOperation(operationId);
-    if (!operation) {
+    const execution = this.#store.getExecutionByOperation(operationId);
+    // R2-06: Only owned start operations with an execution row are exposed here;
+    // authorization is ALWAYS enforced before returning any receipt.
+    if (!operation || execution === undefined) {
       throw new RuntimeModuleError(
         'runtime_not_found',
         `Operation '${operationId}' was not found.`,
         'operation_not_found'
       );
     }
-    const execution = this.#store.getExecutionByOperation(operationId);
-    if (execution !== undefined) {
-      this.#authorizer.authorize('execution.get', {
-        actor: 'local-owner',
-        scopeId: execution.scopeId,
-        runtimeId: execution.runtimeId,
-        executionId: execution.executionId,
-        operationId
-      });
-    }
+    this.#authorizer.authorize('execution.get', {
+      actor: 'local-owner',
+      scopeId: execution.scopeId,
+      runtimeId: execution.runtimeId,
+      executionId: execution.executionId,
+      operationId
+    });
     if (operation.receiptJson === undefined) {
       return this.#receipt(operationId, 'unknown', {
         reasonCode: 'operation_in_progress',
-        ...(execution === undefined ? {} : { executionId: execution.executionId })
+        executionId: execution.executionId
       });
     }
     return this.#storedReceipt(operation);
@@ -1701,6 +1950,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
           nativeEventId: `local:interrupted-before-dispatch:${operationId}`
         });
       }
+      this.#executionHandles.delete(executionId);
       this.#store.setInterruptIntent(executionId, operationId, 'stopped', now);
       return persistStop({ operationId, status: 'stopped' });
     }
@@ -1854,6 +2104,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
               nativeEventId: `oar:${executionId}:reconcile-terminal:${recordOutcome.state}`
             });
           }
+          this.#executionHandles.delete(executionId);
         }
         return this.#snapshot(this.#execution(executionId));
       }
@@ -1955,10 +2206,12 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         reasonCode: 'recovery_in_progress'
       };
     }
-    if (begun.status === 'execution_conflict') {
+    if (begun.status === 'operation_conflict' || begun.status === 'execution_conflict') {
       throw new RuntimeModuleError(
         'runtime_unavailable',
-        'A different recovery operation is already recorded for this execution.',
+        begun.status === 'operation_conflict'
+          ? `Operation '${request.operationId}' is already bound to a different operation type.`
+          : 'A different recovery operation is already recorded for this execution.',
         'operation_conflict'
       );
     }
@@ -2038,6 +2291,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
             nativeEventId: `oar:${executionId}:recovery-terminal:${alreadySettled.state}`
           });
         }
+        this.#executionHandles.delete(executionId);
       }
       const receipt: ExecutionRecoveryReceipt = {
         contractVersion: WORKBENCH_CONTRACT_VERSION,
@@ -2052,6 +2306,82 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         JSON.stringify(receipt),
         this.#now()
       );
+      return receipt;
+    }
+
+    const sessionRecords = live.session.records();
+    const targetInputActive = isTargetInputActiveInRecords(sessionRecords, binding);
+    const queuedOrPredecessorRunning =
+      binding.startedWhileSessionRunning || binding.delivery === 'queue';
+
+    // R2-08: When the target input was queued or opened onto an already-running
+    // session and has NOT yet entered `turn_active`, NEVER send session-wide
+    // `abort()` (which would kill the predecessor turn). Try `withdraw(nativeInputId)`
+    // first; otherwise reject safely without aborting.
+    if (queuedOrPredecessorRunning && !targetInputActive) {
+      if (typeof live.session.withdraw === 'function') {
+        try {
+          const withdrawn = await live.session.withdraw(binding.nativeInputId);
+          if (withdrawn.kind === 'accepted') {
+            const now = this.#now();
+            if (activeRun !== undefined) {
+              this.#settleRun(activeRun, 'interrupted', 'recovered_withdrawn', {
+                outcome: 'interrupted',
+                reasonCode: 'recovered_withdrawn'
+              });
+            } else {
+              const won = this.#store.finishExecution(
+                executionId,
+                'interrupted',
+                'recovered_withdrawn',
+                now
+              );
+              if (won) {
+                this.#store.appendExecutionEvent({
+                  executionId,
+                  kind: 'terminal',
+                  data: { outcome: 'interrupted', reasonCode: 'recovered_withdrawn' },
+                  occurredAt: now,
+                  nativeEventId: `oar:${executionId}:recovery-withdrawn`
+                });
+              }
+              this.#executionHandles.delete(executionId);
+            }
+            const receipt: ExecutionRecoveryReceipt = {
+              contractVersion: WORKBENCH_CONTRACT_VERSION,
+              operationId: request.operationId,
+              executionId,
+              status: 'resolved',
+              snapshot: this.#snapshot(this.#execution(executionId))
+            };
+            this.#store.setRecoveryReceipt(
+              request.operationId,
+              'resolved',
+              JSON.stringify(receipt),
+              this.#now()
+            );
+            return receipt;
+          }
+        } catch {
+          // Withdraw failed -> fall through to safe refusal without aborting predecessor.
+        }
+      }
+      const receipt: ExecutionRecoveryReceipt = {
+        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        operationId: request.operationId,
+        executionId,
+        status: 'rejected',
+        reasonCode: 'recovery_target_not_active'
+      };
+      this.#store.setRecoveryReceipt(
+        request.operationId,
+        'rejected',
+        JSON.stringify(receipt),
+        this.#now()
+      );
+      if (execution.nativeSessionId !== undefined) {
+        this.#store.releaseRecoveryClaim(execution.nativeSessionId, executionId);
+      }
       return receipt;
     }
 
@@ -2085,6 +2415,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       }
       const after = this.#execution(executionId);
       if (isTerminal(after.state)) {
+        this.#executionHandles.delete(executionId);
         const receipt: ExecutionRecoveryReceipt = {
           contractVersion: WORKBENCH_CONTRACT_VERSION,
           operationId: request.operationId,
@@ -2220,6 +2551,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
   async dispose(): Promise<void> {
     this.#closing = true;
     this.#closeController.abort();
+    this.#ports.beginClose();
 
     const runs = [...this.#activeRuns.values()];
     this.#activeRuns.clear();
@@ -2242,20 +2574,60 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       })
     );
 
-    // R1-14: Wait boundedly for any in-flight start() calls (prepare/image-write/dispatch)
+    // R1-14 / R2-09: Wait boundedly for any in-flight start() calls (prepare/image-write/dispatch)
     // to observe #closing and finish cleanup before disposing native sessions.
+    // If timeout expires while dispatches remain in-flight, persist their unsettled
+    // `unknown / runtime_closed` receipts while SQLite is still open, mark `#disposed = true`
+    // so late continuations never touch a closed DB, and report `runtime_release_incomplete`.
+    let timedOut = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
         Promise.allSettled([...this.#inFlightDispatches].map((item) => item.promise)),
         new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, this.#terminationTimeoutMs);
+          timer = setTimeout(() => {
+            timedOut = true;
+            resolve();
+          }, this.#terminationTimeoutMs);
           timer.unref?.();
         })
       ]);
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
+
+    const unsettledTimedOut = timedOut || this.#inFlightDispatches.size > 0;
+    if (unsettledTimedOut) {
+      const closeNow = this.#now();
+      for (const entry of this.#inFlightDispatches) {
+        const info = entry.claimInfo;
+        if (info === undefined) continue;
+        const receipt = this.#receipt(info.operationId, 'unknown', {
+          executionId: info.executionId,
+          reasonCode: 'runtime_closed',
+          ...(info.nativeSessionId === undefined
+            ? {}
+            : {
+                nativeSessionRef: {
+                  runtimeId: info.runtimeId,
+                  sessionId: info.nativeSessionId
+                }
+              })
+        });
+        this.#store.commitDispatchFailure({
+          executionId: info.executionId,
+          operationId: info.operationId,
+          operationStatus: 'unknown',
+          executionState: 'unknown',
+          reasonCode: 'runtime_closed',
+          releaseClaim: false,
+          receipt: receipt as unknown as Readonly<Record<string, unknown>>,
+          now: closeNow
+        });
+      }
+    }
+
+    this.#disposed = true;
 
     // Best-effort sweep of any temp input-images left by aborted in-flight writes.
     await fs
@@ -2266,6 +2638,14 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     this.#ownedExecutions.clear();
     this.#prompting.clear();
     this.#pendingPreDispatchInterrupts.clear();
+
+    if (unsettledTimedOut) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'In-flight execution dispatches did not finish before shutdown timeout.',
+        'runtime_release_incomplete'
+      );
+    }
   }
 
   #execution(executionId: string): RuntimeExecutionRow {

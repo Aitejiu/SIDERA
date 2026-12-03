@@ -503,8 +503,19 @@ describe('OAR-2 MCP delivery and fail-closed transport/credential checks', () =>
       // Secret never persisted in SQLite or returned DTO
       expect(JSON.stringify(prep)).not.toContain(`mcp-secret-${mcpCredId}`);
       const resources = await runtime.nativeSessions.getPreparationResources(prep.preparationId);
-      expect(resources.resources.find((r) => r.name === 'disabled-stdio')?.status).toBe('disabled');
-      expect(resources.resources.find((r) => r.name === 'docs-http')?.status).toBe('available');
+      expect(resources.status).toBe('unverified');
+      expect(resources.observedAt).toBeUndefined();
+      expect(resources.inspectedAt).toBeTruthy();
+      expect(resources.resources.find((r) => r.name === 'disabled-stdio')).toMatchObject({
+        status: 'not_reported',
+        observed: false,
+        verified: true
+      });
+      expect(resources.resources.find((r) => r.name === 'docs-http')).toMatchObject({
+        status: 'not_reported',
+        observed: false,
+        verified: true
+      });
     } finally {
       await runtime.close();
       db.close();

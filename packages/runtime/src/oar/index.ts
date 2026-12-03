@@ -34,12 +34,18 @@ export {
   formatOarModelSelection,
   probePiExecutableFallback,
   type ClassifiedOarError,
+  type DefaultOarRuntimeAdapterOptions,
   type OarEnvOverlay,
   type OarInstallationProbeResult,
   type OarRuntimeAdapter,
   type OarSessionOpenContext,
   type PiFallbackExecFile
 } from './adapter.js';
+export {
+  defaultMakeFifo,
+  probeStrictFifoAvailable,
+  type MakeFifoFn
+} from './fifo-mcp-handoff.js';
 export {
   OarNativeStatusService,
   normalizeOarModelIdentity,

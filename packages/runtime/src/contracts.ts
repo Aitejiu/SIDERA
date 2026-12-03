@@ -755,7 +755,10 @@ export interface RuntimePreparationResources {
   readonly snapshotHash: string;
   readonly status: 'ready' | 'unverified' | 'unavailable';
   readonly verified: boolean;
-  readonly observedAt: IsoDateTime;
+  /** Timestamp when this inspection response was computed (`R2-11`). */
+  readonly inspectedAt?: IsoDateTime;
+  /** Latest timestamp of a live runtime resource observation; omitted when unobserved (`R2-11`). */
+  readonly observedAt?: IsoDateTime;
   readonly resources: readonly RuntimePreparationResource[];
 }
 

@@ -27,6 +27,14 @@ import {
   getOarRuntimeCatalogEntry,
   type OarRuntimeKind
 } from './catalog.js';
+import {
+  createStrictFifoMcpHandoff,
+  extractMcpSensitiveValues,
+  optionsHasMcpCredentials,
+  redactErrorWithSecrets,
+  type MakeFifoFn,
+  type StrictFifoMcpHandoff
+} from './fifo-mcp-handoff.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -37,6 +45,14 @@ export type OarEnvOverlay = Readonly<Record<string, string | null | undefined>>;
 
 export interface OarSessionOpenContext extends Partial<SessionOpenContext> {
   readonly signal?: AbortSignal;
+  /** True for verification-only Codex/Claude opens (`moveSessionForAttempt`/`verifyMove`/`reconcileSession`). */
+  readonly verificationReadOnly?: boolean;
+  /** True when Claude/Qoder MCP config contains credentials and MUST use strict zero-file-fallback FIFO handoff. */
+  readonly strictMcpFifoRequired?: boolean;
+}
+
+export interface DefaultOarRuntimeAdapterOptions {
+  readonly makeFifo?: MakeFifoFn;
 }
 
 export type OarInstallationProbeResult = InstallationSnapshot & {
@@ -105,6 +121,9 @@ export interface OarRuntimeAdapter {
     installation: AvailableInstallation,
     options?: { readonly env?: OarEnvOverlay; readonly timeoutMs?: number }
   ): Promise<AccountUsageSnapshot | undefined>;
+
+  /** Wait for any aborted/in-flight native opens or late session disposals to settle (`R2-09`). */
+  dispose?(timeoutMs?: number): Promise<void>;
 }
 
 function toOarEnv(overlay?: OarEnvOverlay): Record<string, string | null> | undefined {
@@ -208,12 +227,78 @@ export async function probePiExecutableFallback(
   }
 }
 
+function wrapSessionWithFifoAndRedaction(
+  session: Session,
+  handoff: StrictFifoMcpHandoff | undefined,
+  secrets: readonly string[]
+): Session {
+  if (handoff === undefined && secrets.length === 0) return session;
+  const redactAsync = async <T>(fn: () => Promise<T>): Promise<T> => {
+    try {
+      return await fn();
+    } catch (error) {
+      throw redactErrorWithSecrets(error, secrets);
+    }
+  };
+  return {
+    ...session,
+    prompt: (input, opts) => redactAsync(() => session.prompt(input, opts)),
+    ...(session.steer === undefined
+      ? {}
+      : { steer: (input, opts) => redactAsync(() => session.steer!(input, opts)) }),
+    queue: (input, opts) => redactAsync(() => session.queue(input, opts)),
+    ...(session.withdraw === undefined
+      ? {}
+      : { withdraw: (inputId) => redactAsync(() => session.withdraw!(inputId)) }),
+    abort: () => redactAsync(() => session.abort()),
+    dispose: async () => {
+      try {
+        await redactAsync(() => session.dispose());
+      } finally {
+        handoff?.end();
+      }
+    }
+  };
+}
+
 /**
  * Default adapter backed by lazy-loaded `@botiverse/oar/runtimes/<kind>` subpaths.
  * Importing this module performs zero I/O and spawns no subprocesses.
  */
 export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
   readonly #runtimeCache = new Map<string, Promise<Runtime>>();
+  readonly #makeFifo: MakeFifoFn | undefined;
+  readonly #pendingReleases = new Set<Promise<void>>();
+  #releaseFailure: unknown = undefined;
+
+  constructor(options: DefaultOarRuntimeAdapterOptions = {}) {
+    this.#makeFifo = options.makeFifo;
+  }
+
+  #trackLateRelease(
+    openPromise: Promise<Session>,
+    handoff: StrictFifoMcpHandoff | undefined
+  ): void {
+    const release = openPromise
+      .then(
+        async (session) => {
+          try {
+            await session.dispose();
+          } catch (error) {
+            this.#releaseFailure ??= error;
+          } finally {
+            handoff?.end();
+          }
+        },
+        () => {
+          handoff?.end();
+        }
+      )
+      .finally(() => {
+        this.#pendingReleases.delete(release);
+      });
+    this.#pendingReleases.add(release);
+  }
 
   async #loadRuntime(kind: OarRuntimeKind, executablePath?: string): Promise<Runtime> {
     if (kind === 'pi') {
@@ -337,20 +422,85 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
         'runtime_closed'
       );
     }
+
+    // R2-02: For Claude/Qoder credential-bearing MCP configs, take over `--mcp-config`
+    // using our strict zero-file-fallback FIFO handoff so OAR's internal regular-file
+    // fallback (`shared/mcp-config-handoff.js`) can never execute.
+    let handoff: StrictFifoMcpHandoff | undefined;
+    let effectiveOptions: SessionOptions = options;
+    let sensitiveValues: readonly string[] = [];
+    if (
+      (kind === 'claude' || kind === 'qoder') &&
+      options.mcpServers !== undefined &&
+      options.mcpServers.length > 0 &&
+      (context?.strictMcpFifoRequired === true || optionsHasMcpCredentials(options.mcpServers))
+    ) {
+      sensitiveValues = extractMcpSensitiveValues(options.mcpServers);
+      handoff = await createStrictFifoMcpHandoff(kind, options.mcpServers, {
+        ...(this.#makeFifo === undefined ? {} : { makeFifo: this.#makeFifo })
+      });
+      if (signal?.aborted) {
+        handoff.end();
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'Runtime closed while opening native session.',
+          'runtime_closed'
+        );
+      }
+      const copy: Record<string, unknown> = { ...options };
+      delete copy.mcpServers;
+      copy.launchArgs = [...(options.launchArgs ?? []), '--mcp-config', handoff.path];
+      effectiveOptions = copy as unknown as SessionOptions;
+      handoff.start();
+    }
+
     const nativeContext: SessionOpenContext | undefined =
       context?.requested !== undefined && context?.placement !== undefined
         ? { requested: context.requested, placement: context.placement }
         : undefined;
-    const openPromise = runtime.session(installation, options, nativeContext);
-    if (!signal) {
-      return openPromise;
+
+    // R2-01: OAR's Codex session adapter synchronously reads `process.env.OAR_CODEX_SANDBOX`
+    // before its first `await` to compute both CLI overrides and `thread/resume` RPC `sandbox`.
+    // Bracket only the synchronous invocation so host env is restored in the exact same tick.
+    let openPromise: Promise<Session>;
+    try {
+      if (kind === 'codex' && context?.verificationReadOnly === true) {
+        const hadSandbox = Object.prototype.hasOwnProperty.call(process.env, 'OAR_CODEX_SANDBOX');
+        const prevSandbox = process.env.OAR_CODEX_SANDBOX;
+        process.env.OAR_CODEX_SANDBOX = 'read-only';
+        try {
+          openPromise = runtime.session(installation, effectiveOptions, nativeContext);
+        } finally {
+          if (!hadSandbox || prevSandbox === undefined) {
+            delete process.env.OAR_CODEX_SANDBOX;
+          } else {
+            process.env.OAR_CODEX_SANDBOX = prevSandbox;
+          }
+        }
+      } else {
+        openPromise = runtime.session(installation, effectiveOptions, nativeContext);
+      }
+    } catch (error) {
+      handoff?.end();
+      throw redactErrorWithSecrets(error, sensitiveValues);
     }
+
+    if (!signal) {
+      try {
+        const session = await openPromise;
+        return wrapSessionWithFifoAndRedaction(session, handoff, sensitiveValues);
+      } catch (error) {
+        handoff?.end();
+        throw redactErrorWithSecrets(error, sensitiveValues);
+      }
+    }
+
     return new Promise<Session>((resolve, reject) => {
+      let settled = false;
       const onAbort = () => {
-        void openPromise.then(
-          (session) => session.dispose().catch(() => undefined),
-          () => undefined
-        );
+        if (settled) return;
+        settled = true;
+        this.#trackLateRelease(openPromise, handoff);
         reject(
           new RuntimeModuleError(
             'runtime_unavailable',
@@ -367,8 +517,10 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
       openPromise.then(
         (session) => {
           signal.removeEventListener('abort', onAbort);
+          if (settled) return;
           if (signal.aborted) {
-            void session.dispose().catch(() => undefined);
+            settled = true;
+            this.#trackLateRelease(Promise.resolve(session), handoff);
             reject(
               new RuntimeModuleError(
                 'runtime_unavailable',
@@ -378,16 +530,60 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
             );
             return;
           }
-          resolve(session);
+          settled = true;
+          resolve(wrapSessionWithFifoAndRedaction(session, handoff, sensitiveValues));
         },
         (error: unknown) => {
           signal.removeEventListener('abort', onAbort);
-          if (!signal.aborted) {
-            reject(error);
-          }
+          if (settled) return;
+          settled = true;
+          handoff?.end();
+          reject(redactErrorWithSecrets(error, sensitiveValues));
         }
       );
     });
+  }
+
+  async dispose(timeoutMs?: number): Promise<void> {
+    if (this.#pendingReleases.size > 0) {
+      const pending = Promise.allSettled([...this.#pendingReleases]);
+      if (timeoutMs !== undefined && timeoutMs > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let timedOut = false;
+        const timeoutPromise = new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            resolve();
+          }, timeoutMs);
+          timer.unref?.();
+        });
+        try {
+          await Promise.race([pending.then(() => undefined), timeoutPromise]);
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
+        if (timedOut || this.#pendingReleases.size > 0) {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            'Pending native session open or disposal did not complete before shutdown timeout.',
+            'runtime_release_incomplete'
+          );
+        }
+      } else {
+        await pending;
+      }
+    }
+    if (this.#releaseFailure !== undefined) {
+      const failure = this.#releaseFailure;
+      this.#releaseFailure = undefined;
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        failure instanceof Error
+          ? failure.message
+          : 'Native session release failed during shutdown.',
+        'runtime_release_incomplete'
+      );
+    }
   }
 
   async credentialsOf(kind: OarRuntimeKind): Promise<RuntimeCredentials | undefined> {
@@ -508,8 +704,10 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
   }
 }
 
-export function createDefaultOarRuntimeAdapter(): OarRuntimeAdapter {
-  return new DefaultOarRuntimeAdapter();
+export function createDefaultOarRuntimeAdapter(
+  options?: DefaultOarRuntimeAdapterOptions
+): OarRuntimeAdapter {
+  return new DefaultOarRuntimeAdapter(options);
 }
 
 const PROVIDER_PREFIXED_MODEL_RUNTIMES = new Set<OarRuntimeKind>([

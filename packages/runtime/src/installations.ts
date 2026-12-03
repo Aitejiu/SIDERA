@@ -1,7 +1,27 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
-import type { AvailableInstallation, SessionCapabilityDeclaration } from '@botiverse/oar/capabilities';
+import {
+  installedSessionCapabilities,
+  type AvailableInstallation,
+  type SessionCapabilityDeclaration
+} from '@botiverse/oar/capabilities';
+import type { Runtime } from '@botiverse/oar';
+import { antigravityRuntime } from '@botiverse/oar/runtimes/antigravity';
+import { bottegaRuntime } from '@botiverse/oar/runtimes/bottega';
+import { claudeRuntime } from '@botiverse/oar/runtimes/claude';
+import { codebuddyRuntime } from '@botiverse/oar/runtimes/codebuddy';
+import { codexRuntime } from '@botiverse/oar/runtimes/codex';
+import { createCursorRuntime } from '@botiverse/oar/runtimes/cursor';
+import { devinRuntime } from '@botiverse/oar/runtimes/devin';
+import { dshRuntime } from '@botiverse/oar/runtimes/dsh';
+import { factoryRuntime } from '@botiverse/oar/runtimes/factory';
+import { grokRuntime } from '@botiverse/oar/runtimes/grok';
+import { kimiRuntime } from '@botiverse/oar/runtimes/kimi';
+import { opencodeRuntime } from '@botiverse/oar/runtimes/opencode';
+import { createPiRuntime } from '@botiverse/oar/runtimes/pi';
+import { qoderRuntime } from '@botiverse/oar/runtimes/qoder';
+import { qwenRuntime } from '@botiverse/oar/runtimes/qwen';
 
 import type {
   CapabilitySupport,
@@ -49,40 +69,69 @@ export function interactiveTerminalCapabilityFor(
   return capability('unsupported', 'protocol_adapter_no_pty');
 }
 
-const TRANSITIONAL_FALLBACK_MCP_KINDS = new Set<OarRuntimeKind>([
-  'opencode',
-  'codex',
-  'claude',
-  'pi',
-  'antigravity',
-  'kimi',
-  'grok',
-  'qwen',
-  'dsh',
-  'qoder'
-]);
+const STATIC_OAR_RUNTIMES: Readonly<Record<Exclude<OarRuntimeKind, 'pi'>, Runtime>> = {
+  opencode: opencodeRuntime,
+  codex: codexRuntime,
+  claude: claudeRuntime,
+  antigravity: antigravityRuntime,
+  kimi: kimiRuntime,
+  grok: grokRuntime,
+  qwen: qwenRuntime,
+  dsh: dshRuntime,
+  factory: factoryRuntime,
+  qoder: qoderRuntime,
+  codebuddy: codebuddyRuntime,
+  devin: devinRuntime,
+  bottega: bottegaRuntime
+};
 
-function transitionalSessionCapabilitiesFallback(
-  kind: OarRuntimeKind
+let cachedCursorSubprocessRuntime: Runtime | undefined;
+
+function getStaticCursorSubprocessRuntime(): Runtime {
+  cachedCursorSubprocessRuntime ??= createCursorRuntime({
+    execution: 'subprocess',
+    sdkModule: '@cursor/sdk'
+  });
+  return cachedCursorSubprocessRuntime;
+}
+
+/**
+ * Pure synchronous in-memory capability computation derived directly from pinned
+ * `@botiverse/oar@0.143.0` runtime definitions (zero subprocesses, zero I/O).
+ * Supports all 14 CLI runtimes plus legacy `'cursor'` rows (`R2-12`).
+ */
+function staticSessionCapabilitiesForInstallation(
+  kind: OarRuntimeKind | 'cursor',
+  executablePath: string,
+  version: string
 ): SessionCapabilityDeclaration {
-  return {
-    mcpTransports: TRANSITIONAL_FALLBACK_MCP_KINDS.has(kind) ? ['stdio', 'http'] : [],
-    refusedSessionOptions: {
-      ...(kind === 'antigravity' || kind === 'devin'
-        ? { mcpServerCredentials: 'OAR does not support MCP server credentials for this runtime.' }
-        : {}),
-      ...(kind === 'kimi' || kind === 'codebuddy' || kind === 'devin'
-        ? { appendSystemPrompt: 'OAR does not support appendSystemPrompt for this runtime.' }
-        : {})
-    }
+  const available: AvailableInstallation = {
+    kind: 'available',
+    via: 'executable',
+    command: executablePath,
+    version: stripLeadingV(version)
   };
+  if (kind === 'cursor') {
+    return installedSessionCapabilities(getStaticCursorSubprocessRuntime(), available);
+  }
+  if (kind === 'pi') {
+    const piSubprocessRuntime = createPiRuntime({
+      execution: 'subprocess',
+      command: executablePath,
+      projectTrusted: false,
+      allowProjectPackageInstall: false
+    });
+    return installedSessionCapabilities(piSubprocessRuntime, available);
+  }
+  return installedSessionCapabilities(STATIC_OAR_RUNTIMES[kind], available);
 }
 
 /**
  * Smoothly upgrades persisted OAR-1 installation rows carrying the transitional
- * `oar_session_pending_cutover` marker to truthful OAR-2 capabilities without
- * spawning any subprocesses, while strictly preserving `pi_sdk_dependency_missing`
- * and `evaluateOarVersionFloor` rejection gates (`R1-17`).
+ * `oar_session_pending_cutover` marker to truthful OAR-2 capabilities using the
+ * exact pinned OAR capability declarations without spawning subprocesses, while
+ * strictly preserving `pi_sdk_dependency_missing` and `evaluateOarVersionFloor`
+ * rejection gates (`R1-17`, `R2-12`).
  */
 export function upgradeTransitionalOarCapabilities(
   installation: RuntimeInstallation
@@ -91,17 +140,28 @@ export function upgradeTransitionalOarCapabilities(
     (entry) => entry?.reasonCode === 'oar_session_pending_cutover'
   );
   if (!hasPendingCutover) return installation;
-  if (!isOarRuntimeKind(installation.kind)) return installation;
+  if (!isOarRuntimeKind(installation.kind) && installation.kind !== 'cursor') {
+    return installation;
+  }
 
   const hasSdkMissing = Object.values(installation.capabilities).some(
     (entry) => entry?.reasonCode === 'pi_sdk_dependency_missing'
   );
   if (hasSdkMissing) return installation;
 
-  const versionFailure = evaluateOarVersionFloor(installation.kind, installation.version);
+  const versionFailure =
+    installation.kind === 'cursor'
+      ? null
+      : evaluateOarVersionFloor(installation.kind, installation.version);
   const upgraded = capabilitiesFromOar(
     installation.kind,
-    versionFailure === null ? transitionalSessionCapabilitiesFallback(installation.kind) : {},
+    versionFailure === null
+      ? staticSessionCapabilitiesForInstallation(
+          installation.kind,
+          installation.executablePath,
+          installation.version
+        )
+      : {},
     versionFailure,
     false
   );
@@ -145,7 +205,7 @@ export interface InstallationRegistryOptions {
 }
 
 function capabilitiesFromOar(
-  kind: OarRuntimeKind,
+  kind: OarRuntimeKind | 'cursor',
   sessionCaps: SessionCapabilityDeclaration,
   versionFailure: OarVersionCheckFailure | null,
   sdkDependencyMissing: boolean

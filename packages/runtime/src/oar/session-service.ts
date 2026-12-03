@@ -1,10 +1,6 @@
-import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
-import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 
 import type {
   AvailableInstallation,
@@ -42,7 +38,6 @@ import type {
 } from '../contracts.js';
 import { RuntimeModuleError } from '../errors.js';
 import type { OarExecutionPortProvider } from '../execution-port.js';
-import { trustedNodeProbeEnvironment } from '../host-node-path.js';
 import { upgradeTransitionalOarCapabilities } from '../installations.js';
 import {
   validateMcpDefinition,
@@ -64,6 +59,10 @@ import {
   type OarRuntimeAdapter
 } from './adapter.js';
 import {
+  optionsHasMcpCredentials,
+  probeStrictFifoAvailable
+} from './fifo-mcp-handoff.js';
+import {
   evaluateOarVersionFloor,
   getOarRuntimeCatalogEntry,
   isOarRuntimeKind,
@@ -83,8 +82,6 @@ import {
   startRoleSkillMcpServer,
   type PreparedRoleSkill
 } from './skill-mcp-server.js';
-
-const execFileAsync = promisify(execFile);
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -237,30 +234,11 @@ export function assertExecutionSupported(rawInstallation: RuntimeInstallation): 
 }
 
 /**
- * Probes whether POSIX `mkfifo -m 600` is available on the host so OAR's
- * `handOverMcpConfigFile` for Claude/Qoder delivers MCP credentials strictly
- * over a kernel FIFO without falling back to a plain disk file (`R1-03`).
+ * Probes whether POSIX `mkfifo -m 600` is available using the exact same
+ * `defaultMakeFifo` implementation used by `createStrictFifoMcpHandoff` (`R2-02`).
  */
 export async function defaultProbeFifoAvailable(): Promise<boolean> {
-  if (process.platform === 'win32') return false;
-  let dir: string | undefined;
-  try {
-    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'workbench-fifo-probe-'));
-    await fs.chmod(dir, 0o700);
-    const fifoPath = path.join(dir, 'probe.fifo');
-    await execFileAsync('mkfifo', ['-m', '600', fifoPath], {
-      timeout: 5_000,
-      windowsHide: true,
-      env: trustedNodeProbeEnvironment()
-    });
-    return true;
-  } catch {
-    return false;
-  } finally {
-    if (dir !== undefined) {
-      await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
-    }
-  }
+  return probeStrictFifoAvailable();
 }
 
 interface PreparedOarContext {
@@ -454,7 +432,14 @@ function buildControlledSessionEnv(
 /**
  * Tightens verification-only session opens (move / verifyMove / reconcileSession)
  * to minimal read-only / plan permissions without altering normal unattended
- * coding sessions (`R1-01`).
+ * coding sessions (`R1-01`, `R2-01`).
+ *
+ * For Codex, omit `-c sandbox_mode="read-only"` from `launchArgs` because OAR's
+ * `codexResumeSandboxParams` suppresses the `thread/resume` RPC `sandbox` field
+ * whenever `launchArgs` overrides `sandbox_mode`; instead `DefaultOarRuntimeAdapter`
+ * synchronously brackets `process.env.OAR_CODEX_SANDBOX = 'read-only'` via
+ * `context.verificationReadOnly = true` so OAR sends BOTH CLI `-c sandbox_mode="read-only"`
+ * AND `thread/resume` RPC `params.sandbox = "read-only"`.
  */
 function verificationOpenRestrictions(
   kind: OarRuntimeKind,
@@ -468,8 +453,7 @@ function verificationOpenRestrictions(
     return {
       ...(includeEnv
         ? { env: { ...baseEnv, OAR_CODEX_SANDBOX: 'read-only' } }
-        : {}),
-      launchArgs: ['-c', 'sandbox_mode="read-only"']
+        : {})
     };
   }
   if (kind === 'claude') {
@@ -535,7 +519,8 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
   readonly #now: () => string;
   readonly #idFactory: () => string;
   readonly #preparations = new Map<string, PreparedOarContext>();
-  readonly #observedResources = new Map<string, Map<string, ObservedResourceState>>();
+  readonly #observedResourcesByHandle = new Map<string, Map<string, ObservedResourceState>>();
+  readonly #hadLiveHandleForPreparation = new Set<string>();
   readonly #liveSessions = new Map<string, OarLiveSessionHandle>();
   readonly #handlesById = new Map<string, OarLiveSessionHandle>();
   readonly #inFlight = new Set<{ readonly promise: Promise<void>; readonly resolve: () => void }>();
@@ -562,7 +547,11 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       openLiveSession: (nativeSessionId, preparationId, openOptions) =>
         this.#openLiveSession(nativeSessionId, preparationId, openOptions),
       getExistingLiveSession: (nativeSessionId) => this.#getExistingLiveSession(nativeSessionId),
-      getLiveSessionByHandleId: (handleId) => this.#getLiveSessionByHandleId(handleId)
+      getLiveSessionByHandleId: (handleId) => this.#getLiveSessionByHandleId(handleId),
+      beginClose: () => {
+        this.#closing = true;
+        this.#closeController.abort();
+      }
     };
   }
 
@@ -616,15 +605,15 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     }
   }
 
-  #recordResourceObservation(
-    preparationId: string,
+  #recordHandleResourceObservation(
+    handleId: string,
     nativeName: string,
     state: ObservedResourceState
   ): void {
-    let map = this.#observedResources.get(preparationId);
+    let map = this.#observedResourcesByHandle.get(handleId);
     if (map === undefined) {
       map = new Map<string, ObservedResourceState>();
-      this.#observedResources.set(preparationId, map);
+      this.#observedResourcesByHandle.set(handleId, map);
     }
     map.set(nativeName, state);
   }
@@ -1265,8 +1254,8 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     });
     this.#evictSupersededPreparations(request.scopeId, preparationId);
 
-    // R1-15: At prepare() time, no session has opened yet. Report validated config
-    // (`verified: true`) honestly without fabricating runtime observation (`observed: false`).
+    // R1-15 / R2-11: At prepare() time, no session has opened yet. Report validated
+    // config (`verified: true`) honestly without fabricating runtime observation.
     const publicResources: readonly RuntimePreparationResource[] | undefined =
       resourceSnapshot === undefined
         ? undefined
@@ -1280,7 +1269,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
             ...(item.deliveryDigest === undefined ? {} : { deliveryDigest: item.deliveryDigest }),
             ...(item.transport === undefined ? {} : { transport: item.transport }),
             ...(item.enabled === undefined ? {} : { enabled: item.enabled }),
-            status: item.kind === 'mcp' && item.enabled === false ? 'disabled' : 'available',
+            status: 'not_reported',
             observed: false,
             verified: true
           }));
@@ -1405,11 +1394,17 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       };
 
       const signal = combineAbortSignals(this.#closeController.signal, options.signal);
+      const strictMcpFifoRequired =
+        (ctx.kind === 'claude' || ctx.kind === 'qoder') &&
+        optionsHasMcpCredentials(allMcpServers);
       const session = await this.#oarAdapter.openSession(
         ctx.kind,
         toAvailableInstallation(installation),
         sessionOptions,
-        { signal }
+        {
+          signal,
+          ...(strictMcpFifoRequired ? { strictMcpFifoRequired: true } : {})
+        }
       );
 
       // R1-08: Verify resumed session identity strictly before exposing/binding handle.
@@ -1438,11 +1433,14 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         );
       }
 
-      // R1-15: Record real runtime observation once session + skill MCP server are live.
+      const handleId = this.#idFactory();
+      this.#hadLiveHandleForPreparation.add(ctx.preparationId);
+
+      // R1-15 / R2-11: Record live skill MCP server startup scoped strictly to this handleId.
       if (skillServer !== undefined) {
         const observedAt = this.#now();
         for (const skill of ctx.skills) {
-          this.#recordResourceObservation(ctx.preparationId, skill.name, {
+          this.#recordHandleResourceObservation(handleId, skill.name, {
             status: 'available',
             observed: true,
             observedAt
@@ -1450,7 +1448,6 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         }
       }
 
-      const handleId = this.#idFactory();
       let disposePromise: Promise<void> | undefined;
       const handle: OarLiveSessionHandle = {
         handleId,
@@ -1467,6 +1464,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         dispose: () => {
           disposePromise ??= (async () => {
             handle.disposed = true;
+            this.#observedResourcesByHandle.delete(handle.handleId);
             this.#handlesById.delete(handle.handleId);
             if (this.#liveSessions.get(handle.nativeSessionId) === handle) {
               this.#liveSessions.delete(handle.nativeSessionId);
@@ -1487,8 +1485,10 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       session.events((event) => {
         if (event.kind === 'exited') {
           handle.exited = true;
+          this.#observedResourcesByHandle.delete(handle.handleId);
           return;
         }
+        if (handle.disposed || handle.exited) return;
         if (event.kind === 'mcp_server_startup') {
           const observedAt = this.#now();
           if (event.server === WORKBENCH_SKILLS_MCP_SERVER_NAME) {
@@ -1499,7 +1499,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
                   ? 'degraded'
                   : 'unavailable';
             for (const skill of ctx.skills) {
-              this.#recordResourceObservation(ctx.preparationId, skill.name, {
+              this.#recordHandleResourceObservation(handle.handleId, skill.name, {
                 status,
                 observed: event.status === 'ready',
                 observedAt
@@ -1512,7 +1512,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
                 : event.status === 'pending'
                   ? 'degraded'
                   : 'unavailable';
-            this.#recordResourceObservation(ctx.preparationId, event.server, {
+            this.#recordHandleResourceObservation(handle.handleId, event.server, {
               status,
               observed: event.status === 'ready',
               observedAt
@@ -1595,7 +1595,10 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         ...(restricted.env === undefined ? {} : { env: restricted.env }),
         ...(restricted.launchArgs === undefined ? {} : { launchArgs: restricted.launchArgs })
       },
-      { signal: this.#closeController.signal }
+      {
+        signal: this.#closeController.signal,
+        verificationReadOnly: true
+      }
     );
     const confirmedId = reopened.id;
     await reopened.dispose().catch(() => undefined);
@@ -1792,7 +1795,8 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       if (
         row.preparationId !== preparation.preparationId ||
         row.snapshotHash !== preparation.snapshotHash ||
-        row.directory !== preparation.workspaceDirectory
+        row.directory !== preparation.workspaceDirectory ||
+        row.authSource !== preparation.authSource
       ) {
         this.#store.updateSessionBinding(nativeSessionId, {
           preparationId: preparation.preparationId,
@@ -1800,6 +1804,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
           directory: preparation.workspaceDirectory,
           model: preparation.model,
           agentId: preparation.agentId,
+          ...(preparation.authSource === undefined ? {} : { authSource: preparation.authSource }),
           now: this.#now()
         });
       }
@@ -1836,15 +1841,29 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
   async reconcileSession(reference: string | NativeSessionRef): Promise<RuntimeNativeSession> {
     return this.#track(async () => {
       const row = this.#sessionRow(reference);
+      const pending = this.#store.getPendingMove(row.nativeSessionId);
+      const hasPending = pending !== undefined && pending.state === 'pending';
       this.#authorizer.authorize('session.get', {
         actor: 'local-owner',
         scopeId: row.scopeId,
         runtimeId: row.runtimeId,
         nativeSessionId: row.nativeSessionId,
-        workspaceDirectory: row.directory
+        workspaceDirectory: row.directory,
+        ...(hasPending ? { targetDirectory: pending.targetDirectory } : {})
       });
-      const pending = this.#store.getPendingMove(row.nativeSessionId);
-      if (pending !== undefined && pending.state === 'pending') {
+      if (hasPending) {
+        // R2-03: Authorize the pending move's target directory explicitly before
+        // opening any verification session against it.
+        if (pending.targetDirectory !== row.directory) {
+          this.#authorizer.authorize('session.get', {
+            actor: 'local-owner',
+            scopeId: row.scopeId,
+            runtimeId: row.runtimeId,
+            nativeSessionId: row.nativeSessionId,
+            workspaceDirectory: pending.targetDirectory,
+            targetDirectory: pending.targetDirectory
+          });
+        }
         await this.#reconcilePendingMove(row, pending);
         const refreshed = this.#store.getSession(row.nativeSessionId);
         if (refreshed !== undefined) return sessionFromRow(refreshed);
@@ -2042,6 +2061,17 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         pending.fromDirectory === request.fromDirectory &&
         pending.targetDirectory === request.targetDirectory
       ) {
+        // R2-03: Authorize pending target workspace before opening target verification session.
+        if (pending.targetDirectory !== row.directory) {
+          this.#authorizer.authorize('session.get', {
+            actor: 'local-owner',
+            scopeId: row.scopeId,
+            runtimeId: row.runtimeId,
+            nativeSessionId: row.nativeSessionId,
+            workspaceDirectory: pending.targetDirectory,
+            targetDirectory: pending.targetDirectory
+          });
+        }
         const outcome = await this.#reconcilePendingMove(row, pending);
         if (outcome === 'confirmed') {
           const updated = this.#store.getSession(row.nativeSessionId);
@@ -2135,29 +2165,77 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
               }))
             })
       });
-      const observedMap = this.#observedResources.get(preparation.preparationId);
-      if (snapshot === undefined) {
+      // R2-11: Separate inspection time (`inspectedAt`) from real runtime
+      // observation time (`observedAt`), and scope live observations strictly to
+      // a currently alive handle for this preparation.
+      const inspectedAt = this.#now();
+      const liveHandle = [...this.#handlesById.values()].find(
+        (handle) =>
+          handle.preparationId === preparation.preparationId && !handle.disposed && !handle.exited
+      );
+
+      if (liveHandle !== undefined) {
+        if (snapshot === undefined) {
+          return {
+            preparationId: preparation.preparationId,
+            runtimeId: preparation.runtimeId,
+            scopeId: preparation.scopeId,
+            snapshotHash: preparation.snapshotHash,
+            status: 'ready',
+            verified: true,
+            inspectedAt,
+            resources: []
+          };
+        }
+        const observedMap = this.#observedResourcesByHandle.get(liveHandle.handleId);
+        let latestObservedAt: string | undefined;
+        let allEnabledObservedAvailable = true;
+        const resources: RuntimePreparationResource[] = snapshot.resources.map((item) => {
+          const disabled = item.kind === 'mcp' && item.enabled === false;
+          const runtimeObs = disabled ? undefined : observedMap?.get(item.nativeName);
+          if (runtimeObs?.observedAt !== undefined) {
+            if (latestObservedAt === undefined || runtimeObs.observedAt > latestObservedAt) {
+              latestObservedAt = runtimeObs.observedAt;
+            }
+          }
+          if (!disabled && !(runtimeObs?.observed === true && runtimeObs.status === 'available')) {
+            allEnabledObservedAvailable = false;
+          }
+          return {
+            resourceId: item.resourceId,
+            revision: item.revision,
+            kind: item.kind,
+            name: item.name,
+            nativeName: item.nativeName,
+            sourceDigest: item.sourceDigest,
+            ...(item.deliveryDigest === undefined ? {} : { deliveryDigest: item.deliveryDigest }),
+            ...(item.transport === undefined ? {} : { transport: item.transport }),
+            ...(item.enabled === undefined ? {} : { enabled: item.enabled }),
+            status: disabled ? 'not_reported' : (runtimeObs?.status ?? 'not_reported'),
+            observed: disabled ? false : (runtimeObs?.observed ?? false),
+            verified: true,
+            ...(runtimeObs?.observedAt === undefined ? {} : { observedAt: runtimeObs.observedAt })
+          };
+        });
         return {
           preparationId: preparation.preparationId,
           runtimeId: preparation.runtimeId,
           scopeId: preparation.scopeId,
           snapshotHash: preparation.snapshotHash,
-          status: 'ready',
+          status: allEnabledObservedAvailable ? 'ready' : 'unverified',
           verified: true,
-          observedAt: this.#now(),
-          resources: []
+          inspectedAt,
+          ...(latestObservedAt === undefined ? {} : { observedAt: latestObservedAt }),
+          resources
         };
       }
-      let latestObservedAt: string | undefined;
-      const resources: RuntimePreparationResource[] = snapshot.resources.map((item) => {
-        const disabled = item.kind === 'mcp' && item.enabled === false;
-        const runtimeObs = disabled ? undefined : observedMap?.get(item.nativeName);
-        if (runtimeObs?.observedAt !== undefined) {
-          if (latestObservedAt === undefined || runtimeObs.observedAt > latestObservedAt) {
-            latestObservedAt = runtimeObs.observedAt;
-          }
-        }
-        return {
+
+      const neverOpenedYet =
+        !this.#hadLiveHandleForPreparation.has(preparation.preparationId) &&
+        this.#preparations.has(preparation.preparationId);
+
+      if (neverOpenedYet) {
+        const resources: RuntimePreparationResource[] = (snapshot?.resources ?? []).map((item) => ({
           resourceId: item.resourceId,
           revision: item.revision,
           kind: item.kind,
@@ -2167,21 +2245,49 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
           ...(item.deliveryDigest === undefined ? {} : { deliveryDigest: item.deliveryDigest }),
           ...(item.transport === undefined ? {} : { transport: item.transport }),
           ...(item.enabled === undefined ? {} : { enabled: item.enabled }),
-          status: disabled ? 'disabled' : (runtimeObs?.status ?? 'available'),
-          observed: disabled ? false : (runtimeObs?.observed ?? false),
+          status: 'not_reported',
+          observed: false,
+          verified: true
+        }));
+        return {
+          preparationId: preparation.preparationId,
+          runtimeId: preparation.runtimeId,
+          scopeId: preparation.scopeId,
+          snapshotHash: preparation.snapshotHash,
+          status: 'unverified',
           verified: true,
-          ...(runtimeObs?.observedAt === undefined ? {} : { observedAt: runtimeObs.observedAt })
+          inspectedAt,
+          resources
         };
-      });
+      }
+
+      // Handle exited/disposed or stale cross-process preparation with no live handle.
+      const unavailableResources: RuntimePreparationResource[] = (snapshot?.resources ?? []).map(
+        (item) => ({
+          resourceId: item.resourceId,
+          revision: item.revision,
+          kind: item.kind,
+          name: item.name,
+          nativeName: item.nativeName,
+          sourceDigest: item.sourceDigest,
+          ...(item.deliveryDigest === undefined ? {} : { deliveryDigest: item.deliveryDigest }),
+          ...(item.transport === undefined ? {} : { transport: item.transport }),
+          ...(item.enabled === undefined ? {} : { enabled: item.enabled }),
+          status: 'unavailable',
+          observed: false,
+          verified: false,
+          reasonCode: 'preparation_process_unavailable'
+        })
+      );
       return {
         preparationId: preparation.preparationId,
         runtimeId: preparation.runtimeId,
         scopeId: preparation.scopeId,
         snapshotHash: preparation.snapshotHash,
-        status: 'ready',
-        verified: true,
-        observedAt: latestObservedAt ?? this.#now(),
-        resources
+        status: 'unavailable',
+        verified: false,
+        inspectedAt,
+        resources: unavailableResources
       };
     });
   }
@@ -2194,6 +2300,8 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
   async #dispose(): Promise<void> {
     this.#closing = true;
     this.#closeController.abort();
+    const deadline = Date.now() + this.#terminationTimeoutMs;
+    const remainingBudgetMs = (): number => Math.max(10, deadline - Date.now());
 
     let timedOut = false;
     const boundedWait = async <T>(work: Promise<T>): Promise<T | undefined> => {
@@ -2205,7 +2313,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
             timer = setTimeout(() => {
               timedOut = true;
               resolve(undefined);
-            }, this.#terminationTimeoutMs);
+            }, remainingBudgetMs());
             timer.unref?.();
           })
         ]);
@@ -2221,17 +2329,32 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     this.#liveSessions.clear();
     this.#handlesById.clear();
     this.#preparations.clear();
-    this.#observedResources.clear();
+    this.#observedResourcesByHandle.clear();
 
     const results = await boundedWait(Promise.allSettled(handles.map((handle) => handle.dispose())));
     const failures =
       results === undefined ? [] : results.filter((item) => item.status === 'rejected');
-    if (timedOut || failures.length > 0) {
+
+    // R2-09: Also wait for any adapter-level aborted/pending opens and late disposals
+    // within the same shutdown budget.
+    let adapterReleaseError: unknown;
+    if (this.#oarAdapter.dispose !== undefined) {
+      try {
+        await this.#oarAdapter.dispose(remainingBudgetMs());
+      } catch (error) {
+        adapterReleaseError = error;
+      }
+    }
+
+    if (timedOut || failures.length > 0 || adapterReleaseError !== undefined) {
+      if (adapterReleaseError instanceof RuntimeModuleError) throw adapterReleaseError;
       throw new RuntimeModuleError(
         'runtime_unavailable',
         timedOut
           ? 'Timed out while releasing live OAR session resources.'
-          : `Failed to release ${failures.length} live OAR session(s).`,
+          : failures.length > 0
+            ? `Failed to release ${failures.length} live OAR session(s).`
+            : 'Adapter did not complete native resource release during shutdown.',
         'runtime_release_incomplete'
       );
     }

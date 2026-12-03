@@ -125,7 +125,9 @@ describe('OAR-2 R2 repairs (R1-01..R1-17)', () => {
       expect(codexMove.status).toBe('confirmed');
       const codexVerifyOpen = harness.openedSessions[1]!;
       expect(codexVerifyOpen.options.env?.OAR_CODEX_SANDBOX).toBe('read-only');
-      expect(codexVerifyOpen.options.launchArgs).toEqual(['-c', 'sandbox_mode="read-only"']);
+      // R2-01: Must omit `-c sandbox_mode` from launchArgs so OAR sends `sandbox: "read-only"` on thread/resume RPC
+      expect(codexVerifyOpen.options.launchArgs).toBeUndefined();
+      expect(codexVerifyOpen.context?.verificationReadOnly).toBe(true);
       expect(codexVerifyOpen.disposed).toBe(true);
 
       // Normal Claude coding session omits --permission-mode plan

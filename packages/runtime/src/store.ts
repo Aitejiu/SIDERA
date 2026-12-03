@@ -81,6 +81,15 @@ export interface RuntimeOperationRow {
   readonly updatedAt: string;
 }
 
+export interface RuntimeInterruptOperationRow {
+  readonly operationId: string;
+  readonly executionId: string;
+  readonly status: string;
+  readonly receiptJson?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
 export interface RuntimePermissionOperationRow {
   readonly operationId: string;
   readonly nativeSessionId: string;
@@ -501,28 +510,61 @@ export class RuntimeStore {
     );
   }
 
-  #hasActiveExecutionForSession(nativeSessionId: string, excludeExecutionId?: string): boolean {
+  #hasActiveExecutionForSession(nativeSessionId: string): boolean {
     if (!this.#tableExists('runtime_executions')) return false;
     const activeClause = this.#columnExists('runtime_executions', 'claim_active')
       ? 'claim_active = 1'
       : "state IN ('starting', 'running', 'waiting_approval', 'unknown')";
-    if (excludeExecutionId === undefined) {
-      return (
-        this.#db
-          .prepare(
-            `SELECT 1 AS present FROM runtime_executions
-             WHERE native_session_id = ? AND ${activeClause}`
-          )
-          .get(nativeSessionId) !== undefined
-      );
-    }
     return (
       this.#db
         .prepare(
           `SELECT 1 AS present FROM runtime_executions
-           WHERE native_session_id = ? AND ${activeClause} AND execution_id <> ?`
+           WHERE native_session_id = ? AND ${activeClause}`
         )
-        .get(nativeSessionId, excludeExecutionId) !== undefined
+        .get(nativeSessionId) !== undefined
+    );
+  }
+
+  #ensureInterruptOperationsTable(): void {
+    this.#db.exec(
+      `CREATE TABLE IF NOT EXISTS runtime_interrupt_operations (
+        operation_id TEXT PRIMARY KEY,
+        execution_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        receipt_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );`
+    );
+  }
+
+  getInterruptOperation(operationId: string): RuntimeInterruptOperationRow | undefined {
+    if (!this.#tableExists('runtime_interrupt_operations')) return undefined;
+    const row = this.#db
+      .prepare('SELECT * FROM runtime_interrupt_operations WHERE operation_id = ?')
+      .get(operationId);
+    if (!row) return undefined;
+    const value = record(row);
+    return {
+      operationId: string(value.operation_id),
+      executionId: string(value.execution_id),
+      status: string(value.status),
+      ...(value.receipt_json === null || value.receipt_json === undefined
+        ? {}
+        : { receiptJson: string(value.receipt_json) }),
+      createdAt: string(value.created_at),
+      updatedAt: string(value.updated_at)
+    };
+  }
+
+  #hasRecoveryOperation(operationId: string): boolean {
+    if (!this.#tableExists('runtime_execution_recoveries')) return false;
+    return (
+      this.#db
+        .prepare(
+          'SELECT 1 AS present FROM runtime_execution_recoveries WHERE recovery_operation_id = ?'
+        )
+        .get(operationId) !== undefined
     );
   }
 
@@ -664,13 +706,25 @@ export class RuntimeStore {
   }
 
   clearPendingMove(nativeSessionId: string, reservationId: string): boolean {
-    const result = this.#db
-      .prepare(
-        `DELETE FROM runtime_session_moves
-         WHERE native_session_id = ? AND reservation_id = ? AND state = 'pending'`
-      )
-      .run(nativeSessionId, reservationId);
-    return result.changes === 1;
+    return this.#db.transaction(() => {
+      const result = this.#db
+        .prepare(
+          `DELETE FROM runtime_session_moves
+           WHERE native_session_id = ? AND reservation_id = ? AND state = 'pending'`
+        )
+        .run(nativeSessionId, reservationId);
+      if (result.changes === 1 && this.#tableExists('runtime_session_claims')) {
+        // R2-04: Atomically clear any legacy OAR-1 `kind='move'` claim bound to
+        // this exact reservationId without touching foreign or execution claims.
+        this.#db
+          .prepare(
+            `DELETE FROM runtime_session_claims
+             WHERE native_session_id = ? AND claim_id = ? AND kind = 'move'`
+          )
+          .run(nativeSessionId, reservationId);
+      }
+      return result.changes === 1;
+    })();
   }
 
   /**
@@ -814,12 +868,19 @@ export class RuntimeStore {
   }):
     | { readonly status: 'accepted' }
     | { readonly status: 'operation_exists'; readonly operation: RuntimeOperationRow }
+    | { readonly status: 'operation_conflict' }
     | { readonly status: 'session_busy' }
     | { readonly status: 'move_in_progress' }
     | { readonly status: 'runtime_busy' } {
     const claim = this.#db.transaction(() => {
       const existing = this.getOperation(input.operationId);
       if (existing) return { status: 'operation_exists', operation: existing } as const;
+      if (
+        this.getInterruptOperation(input.operationId) !== undefined ||
+        this.#hasRecoveryOperation(input.operationId)
+      ) {
+        return { status: 'operation_conflict' } as const;
+      }
       if (input.nativeSessionId !== undefined) {
         if (this.#hasPendingMove(input.nativeSessionId)) {
           return { status: 'move_in_progress' } as const;
@@ -1156,6 +1217,7 @@ export class RuntimeStore {
     readonly executionState: 'failed' | 'unknown';
     readonly reasonCode: string;
     readonly releaseClaim: boolean;
+    readonly clearInputIntent?: boolean;
     readonly receipt: Readonly<Record<string, unknown>>;
     readonly now: string;
   }): { readonly status: 'written' } | { readonly status: 'winner'; readonly operation: RuntimeOperationRow } | { readonly status: 'stale' } {
@@ -1230,10 +1292,15 @@ export class RuntimeStore {
       if (executionOwned) {
         const updated = this.#db
           .prepare(
-            `UPDATE runtime_executions
-             SET state = ?, reason_code = ?, claim_active = ?, updated_at = ?
-             WHERE execution_id = ? AND operation_id = ?
-               AND state NOT IN ('succeeded','failed','interrupted')`
+            input.clearInputIntent === true
+              ? `UPDATE runtime_executions
+                 SET state = ?, reason_code = ?, claim_active = ?, native_input_id = NULL, updated_at = ?
+                 WHERE execution_id = ? AND operation_id = ?
+                   AND state NOT IN ('succeeded','failed','interrupted')`
+              : `UPDATE runtime_executions
+                 SET state = ?, reason_code = ?, claim_active = ?, updated_at = ?
+                 WHERE execution_id = ? AND operation_id = ?
+                   AND state NOT IN ('succeeded','failed','interrupted')`
           )
           .run(
             input.executionState,
@@ -1297,9 +1364,61 @@ export class RuntimeStore {
   }
 
   /**
-   * Atomically claim an interrupt `operationId` for `executionId` in
-   * `runtime_operations` so retries replay the persisted `StopReceipt` without
-   * duplicate `abort()` calls and cross-execution reuse is rejected (`R1-09`).
+   * R2-05: Synchronous final pre-dispatch gate + durable `native_input_id`
+   * intent write in one SQLite transaction. Executed on the exact same
+   * synchronous stack frame as `live.session.prompt/steer/queue` so no async
+   * interrupt can slip in between check and dispatch.
+   */
+  tryRecordExecutionDispatchIntent(input: {
+    readonly executionId: string;
+    readonly operationId: string;
+    readonly nativeInputId: string;
+    readonly now: string;
+  }): boolean {
+    return this.#db.transaction(() => {
+      const execution = this.getExecution(input.executionId);
+      if (
+        execution === undefined ||
+        execution.operationId !== input.operationId ||
+        execution.state !== 'preparing' ||
+        execution.claimActive !== true ||
+        execution.interruptStatus !== undefined ||
+        execution.interruptOperationId !== undefined
+      ) {
+        return false;
+      }
+      if (execution.nativeSessionId !== undefined) {
+        if (this.#hasPendingMove(execution.nativeSessionId)) return false;
+        if (this.#tableExists('runtime_session_claims')) {
+          const claim = this.#db
+            .prepare('SELECT claim_id, kind FROM runtime_session_claims WHERE native_session_id = ?')
+            .get(execution.nativeSessionId);
+          if (
+            claim === undefined ||
+            string(record(claim).claim_id) !== input.executionId ||
+            string(record(claim).kind) !== 'execution'
+          ) {
+            return false;
+          }
+        }
+      }
+      const updated = this.#db
+        .prepare(
+          `UPDATE runtime_executions
+           SET native_input_id = ?, updated_at = ?
+           WHERE execution_id = ? AND operation_id = ?
+             AND state = 'preparing' AND claim_active = 1
+             AND interrupt_status IS NULL AND interrupt_operation_id IS NULL`
+        )
+        .run(input.nativeInputId, input.now, input.executionId, input.operationId);
+      return updated.changes === 1;
+    })();
+  }
+
+  /**
+   * Atomically claim an interrupt `operationId` for `executionId` in dedicated
+   * `runtime_interrupt_operations` so `executions.getOperation` never leaks
+   * `StopReceipt` DTOs, while enforcing cross-table `operationId` uniqueness (`R2-06`).
    */
   tryBeginInterruptOperation(input: {
     readonly operationId: string;
@@ -1307,24 +1426,30 @@ export class RuntimeStore {
     readonly now: string;
   }):
     | { readonly status: 'accepted' }
-    | { readonly status: 'exists'; readonly operation: RuntimeOperationRow }
+    | { readonly status: 'exists'; readonly operation: RuntimeInterruptOperationRow }
     | { readonly status: 'conflict' } {
-    const requestHash = `interrupt:${input.executionId}`;
+    this.#ensureInterruptOperationsTable();
     return this.#db.transaction(() => {
-      const existing = this.getOperation(input.operationId);
+      if (
+        this.getOperation(input.operationId) !== undefined ||
+        this.#hasRecoveryOperation(input.operationId)
+      ) {
+        return { status: 'conflict' } as const;
+      }
+      const existing = this.getInterruptOperation(input.operationId);
       if (existing !== undefined) {
-        if (existing.requestHash !== requestHash) {
+        if (existing.executionId !== input.executionId) {
           return { status: 'conflict' } as const;
         }
         return { status: 'exists', operation: existing } as const;
       }
       this.#db
         .prepare(
-          `INSERT INTO runtime_operations
-           (operation_id, request_hash, status, receipt_json, created_at, updated_at)
+          `INSERT INTO runtime_interrupt_operations
+           (operation_id, execution_id, status, receipt_json, created_at, updated_at)
            VALUES (?, ?, 'interrupting', NULL, ?, ?)`
         )
-        .run(input.operationId, requestHash, input.now, input.now);
+        .run(input.operationId, input.executionId, input.now, input.now);
       return { status: 'accepted' } as const;
     })();
   }
@@ -1335,9 +1460,10 @@ export class RuntimeStore {
     receiptJson: string,
     now: string
   ): void {
+    this.#ensureInterruptOperationsTable();
     this.#db
       .prepare(
-        `UPDATE runtime_operations
+        `UPDATE runtime_interrupt_operations
          SET status = ?, receipt_json = ?, updated_at = ?
          WHERE operation_id = ?`
       )
@@ -1606,25 +1732,45 @@ export class RuntimeStore {
       readonly directory: string;
       readonly model: ModelSelection;
       readonly agentId: string;
+      readonly authSource?: string;
       readonly now: string;
     }
   ): boolean {
-    const result = this.#db
-      .prepare(
-        `UPDATE runtime_sessions
-         SET preparation_id = ?, snapshot_hash = ?, directory = ?, model_json = ?, agent_id = ?,
-             updated_at = ?
-         WHERE native_session_id = ?`
-      )
-      .run(
-        input.preparationId,
-        input.snapshotHash,
-        input.directory,
-        JSON.stringify(input.model),
-        input.agentId,
-        input.now,
-        nativeSessionId
-      );
+    const result =
+      input.authSource === undefined
+        ? this.#db
+            .prepare(
+              `UPDATE runtime_sessions
+               SET preparation_id = ?, snapshot_hash = ?, directory = ?, model_json = ?, agent_id = ?,
+                   updated_at = ?
+               WHERE native_session_id = ?`
+            )
+            .run(
+              input.preparationId,
+              input.snapshotHash,
+              input.directory,
+              JSON.stringify(input.model),
+              input.agentId,
+              input.now,
+              nativeSessionId
+            )
+        : this.#db
+            .prepare(
+              `UPDATE runtime_sessions
+               SET preparation_id = ?, snapshot_hash = ?, directory = ?, model_json = ?, agent_id = ?,
+                   auth_source = ?, updated_at = ?
+               WHERE native_session_id = ?`
+            )
+            .run(
+              input.preparationId,
+              input.snapshotHash,
+              input.directory,
+              JSON.stringify(input.model),
+              input.agentId,
+              input.authSource,
+              input.now,
+              nativeSessionId
+            );
     return result.changes === 1;
   }
 
@@ -2021,10 +2167,17 @@ export class RuntimeStore {
   }):
     | { readonly status: 'accepted'; readonly recovery: RuntimeRecoveryRow }
     | { readonly status: 'operation_exists'; readonly recovery: RuntimeRecoveryRow }
+    | { readonly status: 'operation_conflict' }
     | { readonly status: 'execution_conflict'; readonly recovery: RuntimeRecoveryRow }
     | { readonly status: 'busy'; readonly reasonCode: 'session_busy' | 'runtime_capacity' }
     | { readonly status: 'not_recoverable'; readonly reasonCode: string } {
     return this.#db.transaction(() => {
+      if (
+        this.getOperation(input.operationId) !== undefined ||
+        this.getInterruptOperation(input.operationId) !== undefined
+      ) {
+        return { status: 'operation_conflict' } as const;
+      }
       const byOperation = this.getRecoveryByOperation(input.operationId);
       if (byOperation) {
         if (
