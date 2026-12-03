@@ -53,18 +53,32 @@ describe('OAR-1 foundation invariants', () => {
     expect(getOarRuntimeCatalogEntry('codex')?.brand.icons?.dark).toMatch(/^data:image\/svg\+xml/);
   });
 
-  it('imports the @workbench/runtime root entry with zero subprocess spawns, writes, or secret reads', () => {
+  it('imports the @workbench/runtime root entry with zero subprocess spawns, writes, network calls, or secret reads', () => {
     const entryUrl = pathToFileURL(path.resolve(process.cwd(), 'packages/runtime/dist/index.js')).href;
     const probeScript = [
       "import childProcess from 'node:child_process';",
       "import fs from 'node:fs';",
+      "import http from 'node:http';",
+      "import https from 'node:https';",
       "const originalSpawn = childProcess.spawn;",
       "const originalExecFile = childProcess.execFile;",
       "const originalWriteFileSync = fs.writeFileSync;",
+      "const originalReadFileSync = fs.readFileSync;",
+      "const originalFetch = globalThis.fetch;",
+      "const originalHttpRequest = http.request;",
+      "const originalHttpsRequest = https.request;",
       "let sideEffects = [];",
       "childProcess.spawn = (...args) => { sideEffects.push('spawn'); return originalSpawn(...args); };",
       "childProcess.execFile = (...args) => { sideEffects.push('execFile'); return originalExecFile(...args); };",
       "fs.writeFileSync = (...args) => { sideEffects.push('writeFileSync'); return originalWriteFileSync(...args); };",
+      "fs.readFileSync = (filePath, ...rest) => {",
+      "  const s = String(filePath);",
+      "  if (/(?:auth\\.json|\\.codex|\\.claude|\\.pi|opencode\\.db|\\.env)/i.test(s)) sideEffects.push(`secretRead:${s}`);",
+      "  return originalReadFileSync(filePath, ...rest);",
+      "};",
+      "globalThis.fetch = (...args) => { sideEffects.push('fetch'); return originalFetch(...args); };",
+      "http.request = (...args) => { sideEffects.push('http.request'); return originalHttpRequest(...args); };",
+      "https.request = (...args) => { sideEffects.push('https.request'); return originalHttpsRequest(...args); };",
       `const mod = await import(${JSON.stringify(entryUrl)});`,
       "console.log(JSON.stringify({ kinds: mod.OAR_EXECUTABLE_RUNTIME_KINDS.length, sideEffects }));"
     ].join('\n');
@@ -186,8 +200,81 @@ describe('OAR-1 foundation invariants', () => {
         runtimeId: '00000000-0000-4000-8000-000000000001'
       });
       expect(loginPlan.argv).toEqual(['acp', '--login']);
-      expect(loginPlan.env.WORKBENCH_CUSTOM_FLAG).toBe('enabled');
+      expect(loginPlan.env).not.toHaveProperty('WORKBENCH_CUSTOM_FLAG');
       expect(loginPlan.env).not.toHaveProperty('GEMINI_API_KEY');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('OAR1-R1-05: does not infer auth.present from non-empty model catalogs for runtimes without authStatus/providers (DSH/Bottega)', async () => {
+    const root = tempDir();
+    const db = new Database(':memory:');
+    for (const migration of runtimeMigrations) {
+      for (const statement of migration.statements) db.exec(statement);
+    }
+    const store = new RuntimeStore(db as unknown as RuntimeDatabase);
+    store.createInstallation({
+      runtimeId: '11111111-1111-4111-8111-111111111111',
+      kind: 'dsh',
+      executablePath: '/opt/dsh',
+      version: 'v0.3.0',
+      capabilities: {},
+      registeredAt: '2026-12-03T00:00:00.000Z'
+    });
+    store.createInstallation({
+      runtimeId: '22222222-2222-4222-8222-222222222222',
+      kind: 'bottega',
+      executablePath: '/opt/bottega',
+      version: 'v0.4.0',
+      capabilities: {},
+      registeredAt: '2026-12-03T00:00:00.000Z'
+    });
+
+    const service = new OarNativeStatusService({
+      store,
+      dataRoot: path.join(root, 'runtime'),
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      oarAdapter: {
+        probeInstallation: vi.fn(),
+        sessionCapabilities: vi.fn(),
+        credentialsOf: vi.fn(),
+        authStatus: vi.fn(async () => undefined),
+        providers: vi.fn(async () => undefined),
+        listModels: vi.fn(async (kind) =>
+          kind === 'dsh'
+            ? {
+                kind: 'ok' as const,
+                models: [{ id: 'deepseek/deepseek-reasoner', displayName: 'DeepSeek Reasoner' }]
+              }
+            : { kind: 'unauthenticated' as const, detail: 'missing credentials' }
+        ),
+        accountUsage: vi.fn(async () => undefined)
+      }
+    });
+
+    try {
+      const dshStatus = await service.inspect({
+        runtimeId: '11111111-1111-4111-8111-111111111111',
+        providerId: 'deepseek'
+      });
+      expect(dshStatus.models).toHaveLength(1);
+      expect(dshStatus.auth).toEqual({
+        providerId: 'deepseek',
+        status: 'unknown',
+        reasonCode: 'native_auth_unconfirmed'
+      });
+
+      const bottegaStatus = await service.inspect({
+        runtimeId: '22222222-2222-4222-8222-222222222222',
+        providerId: 'anthropic'
+      });
+      expect(bottegaStatus.models).toEqual([]);
+      expect(bottegaStatus.auth).toEqual({
+        providerId: 'anthropic',
+        status: 'absent',
+        reasonCode: 'native_unauthenticated'
+      });
     } finally {
       db.close();
     }

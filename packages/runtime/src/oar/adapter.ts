@@ -19,21 +19,30 @@ import { trustedNodeProbeEnvironment } from '../host-node-path.js';
 import {
   evaluateOarVersionFloor,
   getOarRuntimeCatalogEntry,
-  normalizeRuntimeVersion,
-  stripLeadingV,
   type OarRuntimeKind
 } from './catalog.js';
 
 const execFileAsync = promisify(execFile);
 
+const PI_STRICT_VERSION_PATTERN =
+  /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[A-Za-z\d.-]+)?$/u;
+
 export type OarEnvOverlay = Readonly<Record<string, string | null | undefined>>;
+
+export type OarInstallationProbeResult = InstallationSnapshot & {
+  /**
+   * True when the Pi executable itself was verified by fallback probing but
+   * OAR's optional Pi RPC SDK packages are absent from the host.
+   */
+  readonly sdkDependencyMissing?: boolean;
+};
 
 export interface OarRuntimeAdapter {
   probeInstallation(
     kind: OarRuntimeKind,
     executablePath: string,
     env?: OarEnvOverlay
-  ): Promise<InstallationSnapshot>;
+  ): Promise<OarInstallationProbeResult>;
 
   sessionCapabilities(
     kind: OarRuntimeKind,
@@ -88,10 +97,26 @@ function toOarEnv(overlay?: OarEnvOverlay): Record<string, string | null> | unde
   return result;
 }
 
-async function probePiExecutableFallback(
+export type PiFallbackExecFile = (
+  file: string,
+  args: readonly string[],
+  options: { readonly timeout: number; readonly windowsHide: boolean; readonly env: NodeJS.ProcessEnv }
+) => Promise<{ readonly stdout: string; readonly stderr: string }>;
+
+/**
+ * Fallback probe used only when OAR's Pi runtime reports `dependency_missing`
+ * (missing `@earendil-works/pi-coding-agent` / `@earendil-works/pi-ai`).
+ *
+ * Aligns strictly with OAR's `parsePiVersion` (single-line bare semver) and
+ * confirms Pi RPC CLI identity via `--help` before accepting the executable.
+ * Preserves `sdkDependencyMissing: true` so registration marks metadata and
+ * execution capabilities unsupported rather than claiming full readiness.
+ */
+export async function probePiExecutableFallback(
   executablePath: string,
-  env?: OarEnvOverlay
-): Promise<InstallationSnapshot> {
+  env?: OarEnvOverlay,
+  execImpl: PiFallbackExecFile = execFileAsync
+): Promise<OarInstallationProbeResult> {
   const baseEnv = trustedNodeProbeEnvironment();
   const childEnv: NodeJS.ProcessEnv = { ...baseEnv };
   for (const [key, value] of Object.entries(env ?? {})) {
@@ -99,22 +124,38 @@ async function probePiExecutableFallback(
     else if (value !== undefined) childEnv[key] = value;
   }
   try {
-    const { stdout } = await execFileAsync(executablePath, ['--version'], {
+    const { stdout } = await execImpl(executablePath, ['--version'], {
       timeout: 15_000,
       windowsHide: true,
       env: childEnv
     });
-    const normalized = normalizeRuntimeVersion(stdout);
-    if (normalized === undefined) {
+    const bareVersion = stdout.trim();
+    if (!PI_STRICT_VERSION_PATTERN.test(bareVersion)) {
       return {
         kind: 'unsupported',
         code: 'unrecognized_executable',
         via: 'executable',
         command: executablePath,
-        reason: 'Pi executable did not report a readable semantic version.'
+        reason: 'Executable did not match Pi CLI bare semantic version format.'
       };
     }
-    const bareVersion = stripLeadingV(normalized);
+
+    const help = await execImpl(executablePath, ['--help'], {
+      timeout: 15_000,
+      windowsHide: true,
+      env: childEnv
+    });
+    const helpText = `${help.stdout}\n${help.stderr}`;
+    if (!/(?:^|[\s[\](),"'])--mode\b/i.test(helpText) || !/\brpc\b/i.test(helpText)) {
+      return {
+        kind: 'unsupported',
+        code: 'unrecognized_executable',
+        via: 'executable',
+        command: executablePath,
+        reason: 'Executable did not identify as a Pi RPC CLI in --help output.'
+      };
+    }
+
     const floorFailure = evaluateOarVersionFloor('pi', bareVersion);
     if (floorFailure !== null) {
       return {
@@ -131,7 +172,8 @@ async function probePiExecutableFallback(
       kind: 'available',
       via: 'executable',
       command: executablePath,
-      version: bareVersion
+      version: bareVersion,
+      sdkDependencyMissing: true
     };
   } catch (error) {
     return {
@@ -159,7 +201,9 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
         cached = import('@botiverse/oar/runtimes/pi').then((mod) =>
           mod.createPiRuntime({
             execution: 'subprocess',
-            command: executablePath ?? 'pi'
+            command: executablePath ?? 'pi',
+            projectTrusted: false,
+            allowProjectPackageInstall: false
           })
         );
         this.#runtimeCache.set(cacheKey, cached);
@@ -210,7 +254,7 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
     kind: OarRuntimeKind,
     executablePath: string,
     env?: OarEnvOverlay
-  ): Promise<InstallationSnapshot> {
+  ): Promise<OarInstallationProbeResult> {
     const catalog = getOarRuntimeCatalogEntry(kind);
     const runtime = await this.#loadRuntime(kind, executablePath);
     if (!runtime.installation) {

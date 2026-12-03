@@ -6,10 +6,13 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  LocalOwnerRuntimeAuthorizer,
   OAR_EXECUTABLE_RUNTIME_KINDS,
   OarInstallationRegistry,
+  OarNativeStatusService,
   OpenCodeInstallationRegistry,
   createRuntimeModule,
+  probePiExecutableFallback,
   runtimeMigrations,
   RuntimeStore,
   type OarRuntimeAdapter,
@@ -136,8 +139,8 @@ describe('explicit installation re-check', () => {
   });
 });
 
-describe('OAR-1 14-runtime registration and capability projection', () => {
-  it('registers all 14 OAR CLI kinds with brand metadata and truthful OAR capabilities', async () => {
+describe('OAR-1 14-runtime registration and transitional capability projection', () => {
+  it('registers all 14 OAR CLI kinds with brand metadata and truthful OAR-1 transitional host capabilities', async () => {
     const db = new Database(':memory:');
     for (const migration of runtimeMigrations) {
       for (const statement of migration.statements) db.exec(statement);
@@ -155,35 +158,48 @@ describe('OAR-1 14-runtime registration and capability projection', () => {
         expect(installed.kind).toBe(kind);
         expect(installed.version).toBe('v2.3.2');
         expect(installed.brand?.name).toBeTruthy();
-        expect(installed.capabilities.execution).toMatchObject({ status: 'supported' });
-        expect(installed.capabilities.session).toMatchObject({ status: 'supported' });
+        expect(installed.capabilities.version).toMatchObject({ status: 'supported' });
+        expect(installed.capabilities.metadata).toMatchObject({ status: 'supported' });
         expect(installed.capabilities.approvals).toEqual({
           status: 'unsupported',
           reasonCode: 'oar_noninteractive_permissions',
           constraints: {}
         });
-        if (kind === 'codex' || kind === 'claude') {
+
+        if (kind === 'opencode') {
+          expect(installed.capabilities.session).toMatchObject({ status: 'supported' });
+          expect(installed.capabilities.execution).toMatchObject({ status: 'supported' });
           expect(installed.capabilities.move).toMatchObject({
             status: 'supported',
-            reasonCode: 'oar_cross_cwd_resume'
+            reasonCode: 'opencode_native_session_move'
           });
-        } else {
-          expect(installed.capabilities.move).toMatchObject({
-            status: 'unsupported',
-            reasonCode: 'oar_resume_cwd_unsupported'
-          });
-        }
-        if (kind === 'dsh') {
-          expect(installed.capabilities.resources).toMatchObject({
-            status: 'unsupported',
-            reasonCode: 'oar_mcp_transports_unsupported'
-          });
-        } else {
           expect(installed.capabilities.resources).toMatchObject({
             status: 'supported',
             reasonCode: 'oar_mcp_transports'
           });
+        } else if (kind === 'codex' || kind === 'claude' || kind === 'pi') {
+          expect(installed.capabilities.session).toMatchObject({ status: 'supported' });
+          expect(installed.capabilities.execution).toMatchObject({ status: 'supported' });
+          expect(installed.capabilities.move).toMatchObject({
+            status: 'unsupported',
+            reasonCode: `${kind}_session_move_unsupported`
+          });
+          expect(installed.capabilities.resources).toMatchObject({
+            status: 'unsupported',
+            reasonCode: `${kind}_resources_unsupported`
+          });
+        } else {
+          const pendingCutover = {
+            status: 'unsupported',
+            reasonCode: 'oar_session_pending_cutover',
+            constraints: { oarSessionSupported: true }
+          };
+          expect(installed.capabilities.session).toEqual(pendingCutover);
+          expect(installed.capabilities.execution).toEqual(pendingCutover);
+          expect(installed.capabilities.move).toEqual(pendingCutover);
+          expect(installed.capabilities.resources).toEqual(pendingCutover);
         }
+
         if (kind !== 'codex') {
           expect(installed.capabilities.interactiveTerminal).toMatchObject({
             status: 'unsupported',
@@ -201,50 +217,62 @@ describe('OAR-1 14-runtime registration and capability projection', () => {
     }
   });
 
-  it('derives real OAR installedSessionCapabilities without mocking when probeVersion is used', async () => {
+  it('derives real OAR installedSessionCapabilities and honors OAR-1 host execution boundaries', async () => {
     const registry = new OarInstallationRegistry({
       store: store(),
       probeVersion: async (_exec, kind) => (kind === 'opencode' ? 'v2.3.2' : 'v2.5.0')
     });
+    const opencode = await registry.register({ executablePath: '/opt/opencode', kind: 'opencode' });
     const codex = await registry.register({ executablePath: '/opt/codex', kind: 'codex' });
     const dsh = await registry.register({ executablePath: '/opt/dsh', kind: 'dsh' });
-    const bottega = await registry.register({ executablePath: '/opt/bottega', kind: 'bottega' });
     const antigravity = await registry.register({
       executablePath: '/opt/agy',
       kind: 'antigravity'
     });
 
+    expect(opencode.brand?.name).toBe('OpenCode');
+    expect(opencode.capabilities.execution).toMatchObject({ status: 'supported' });
+    expect(opencode.capabilities.resources).toMatchObject({
+      status: 'supported',
+      reasonCode: 'oar_mcp_transports'
+    });
+    expect(opencode.capabilities.move).toMatchObject({
+      status: 'supported',
+      reasonCode: 'opencode_native_session_move'
+    });
+
     expect(codex.brand?.name).toBe('Codex');
     expect(codex.suggestedMinVersion).toBe('0.166.0');
-    expect(codex.capabilities.move).toMatchObject({ status: 'supported' });
-    expect(codex.capabilities.resources).toMatchObject({ status: 'supported' });
+    expect(codex.capabilities.execution).toMatchObject({ status: 'supported' });
+    expect(codex.capabilities.move).toMatchObject({
+      status: 'unsupported',
+      reasonCode: 'codex_session_move_unsupported',
+      constraints: { oarCrossCwdResume: true }
+    });
+    expect(codex.capabilities.resources).toMatchObject({
+      status: 'unsupported',
+      reasonCode: 'codex_resources_unsupported'
+    });
     expect(codex.capabilities.approvals).toMatchObject({
       status: 'unsupported',
       reasonCode: 'oar_noninteractive_permissions'
     });
 
     expect(dsh.brand?.name).toBe('DeepSeek Harness');
-    expect(dsh.capabilities.move).toMatchObject({
+    expect(dsh.capabilities.metadata).toMatchObject({ status: 'supported' });
+    expect(dsh.capabilities.execution).toEqual({
       status: 'unsupported',
-      reasonCode: 'oar_resume_cwd_unsupported'
-    });
-    expect(dsh.capabilities.resources).toMatchObject({
-      status: 'supported',
-      reasonCode: 'oar_mcp_transports'
-    });
-
-    expect(bottega.brand?.name).toBe('Bottega');
-    expect(bottega.capabilities.move).toMatchObject({
-      status: 'unsupported',
-      reasonCode: 'oar_resume_cwd_unsupported'
-    });
-    expect(bottega.capabilities.resources).toMatchObject({
-      status: 'unsupported',
-      reasonCode: 'oar_mcp_transports_unsupported'
+      reasonCode: 'oar_session_pending_cutover',
+      constraints: { oarSessionSupported: true }
     });
 
     expect(antigravity.brand?.name).toBe('Antigravity');
-    expect(antigravity.capabilities.execution).toMatchObject({ status: 'supported' });
+    expect(antigravity.capabilities.metadata).toMatchObject({ status: 'supported' });
+    expect(antigravity.capabilities.execution).toEqual({
+      status: 'unsupported',
+      reasonCode: 'oar_session_pending_cutover',
+      constraints: { oarSessionSupported: true }
+    });
   });
 
   it('maps OAR probeInstallation outcomes truthfully across available, unsupported, and not_found', async () => {
@@ -311,7 +339,17 @@ describe('OAR-1 14-runtime registration and capability projection', () => {
       }
     });
     const v1Ok = await registry.register({ executablePath: '/opt/opencode-v1-ok', kind: 'opencode' });
-    expect(v1Ok.capabilities.execution).toMatchObject({ status: 'supported' });
+    expect(v1Ok.capabilities.metadata).toMatchObject({ status: 'supported' });
+    expect(v1Ok.capabilities.execution).toEqual({
+      status: 'unsupported',
+      reasonCode: 'oar_session_pending_cutover',
+      constraints: { oarSessionSupported: true }
+    });
+    expect(v1Ok.capabilities.session).toEqual({
+      status: 'unsupported',
+      reasonCode: 'oar_session_pending_cutover',
+      constraints: { oarSessionSupported: true }
+    });
 
     const v2Gap = await registry.register({ executablePath: '/opt/opencode-v2-gap', kind: 'opencode' });
     expect(v2Gap.capabilities.execution).toMatchObject({
@@ -328,5 +366,87 @@ describe('OAR-1 14-runtime registration and capability projection', () => {
     await expect(
       registry.register({ executablePath: '/opt/unknown', kind: 'cursor' })
     ).rejects.toMatchObject({ reasonCode: 'unsupported_runtime_kind' });
+  });
+
+  it('OAR1-R1-04: rejects non-Pi executables in fallback probe and marks SDK-missing Pi metadata/execution unsupported', async () => {
+    // Non-Pi binary printing prefixed version string (e.g. git) is rejected.
+    const gitProbe = await probePiExecutableFallback('/usr/bin/git', undefined, async (_file, args) => {
+      if (args[0] === '--version') return { stdout: 'git version 2.45.0\n', stderr: '' };
+      return { stdout: 'usage: git ...\n', stderr: '' };
+    });
+    expect(gitProbe).toMatchObject({
+      kind: 'unsupported',
+      code: 'unrecognized_executable'
+    });
+
+    // Unrelated binary printing bare semver without Pi RPC --help markers is rejected.
+    const fakeBareProbe = await probePiExecutableFallback('/opt/fake-tool', undefined, async (_file, args) => {
+      if (args[0] === '--version') return { stdout: '2.0.0\n', stderr: '' };
+      return { stdout: 'Usage: fake-tool [options]\n', stderr: '' };
+    });
+    expect(fakeBareProbe).toMatchObject({
+      kind: 'unsupported',
+      code: 'unrecognized_executable'
+    });
+
+    // Authentic Pi CLI with missing optional host SDK preserves version and marks sdkDependencyMissing.
+    const validPiFallback = await probePiExecutableFallback('/opt/pi', undefined, async (_file, args) => {
+      if (args[0] === '--version') return { stdout: '1.5.2\n', stderr: '' };
+      return { stdout: 'Usage: pi [--mode <text|json|rpc>] [--no-session]\n', stderr: '' };
+    });
+    expect(validPiFallback).toMatchObject({
+      kind: 'available',
+      via: 'executable',
+      command: '/opt/pi',
+      version: '1.5.2',
+      sdkDependencyMissing: true
+    });
+
+    // Registering via fallback preserves the row & version while marking metadata/session/execution unsupported.
+    const registryStore = store();
+    const adapter = stubAdapter({
+      probeInstallation: vi.fn(async () => validPiFallback)
+    });
+    const registry = new OarInstallationRegistry({
+      store: registryStore,
+      oarAdapter: adapter
+    });
+    const installed = await registry.register({ executablePath: '/opt/pi', kind: 'pi' });
+    expect(installed.version).toBe('v1.5.2');
+    expect(installed.capabilities.version).toMatchObject({ status: 'supported' });
+    expect(installed.capabilities.metadata).toMatchObject({
+      status: 'unsupported',
+      reasonCode: 'pi_sdk_dependency_missing'
+    });
+    expect(installed.capabilities.session).toMatchObject({
+      status: 'unsupported',
+      reasonCode: 'pi_sdk_dependency_missing'
+    });
+    expect(installed.capabilities.execution).toMatchObject({
+      status: 'unsupported',
+      reasonCode: 'pi_sdk_dependency_missing'
+    });
+    expect(installed.capabilities.move).toMatchObject({
+      status: 'unsupported',
+      reasonCode: 'pi_sdk_dependency_missing'
+    });
+    expect(installed.capabilities.resources).toMatchObject({
+      status: 'unsupported',
+      reasonCode: 'pi_sdk_dependency_missing'
+    });
+
+    // Native status inspection also fails honestly without invoking broken Pi RPC SDK imports.
+    const statusService = new OarNativeStatusService({
+      store: registryStore,
+      dataRoot: temporaryDirectory(),
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      oarAdapter: adapter
+    });
+    const status = await statusService.inspect({ runtimeId: installed.runtimeId });
+    expect(status.nativeStore).toEqual({ status: 'unknown', reasonCode: 'pi_sdk_dependency_missing' });
+    expect(status.auth).toMatchObject({ status: 'unsupported', reasonCode: 'pi_sdk_dependency_missing' });
+    expect(status.models).toEqual([]);
+    expect(adapter.providers).not.toHaveBeenCalled();
+    expect(adapter.listModels).not.toHaveBeenCalled();
   });
 });

@@ -509,9 +509,9 @@ describe('Pi installation identity', () => {
         metadata: { status: 'supported' },
         session: { status: 'supported' },
         execution: { status: 'supported' },
-        move: { status: 'unsupported', reasonCode: 'oar_resume_cwd_unsupported' },
+        move: { status: 'unsupported', reasonCode: 'pi_session_move_unsupported' },
         approvals: { status: 'unsupported', reasonCode: 'oar_noninteractive_permissions' },
-        resources: { status: 'supported', reasonCode: 'oar_mcp_transports' }
+        resources: { status: 'unsupported', reasonCode: 'pi_resources_unsupported' }
       });
       await expect(
         runtime.installations.register({ executablePath: '/opt/other', kind: 'unknown-runtime' })

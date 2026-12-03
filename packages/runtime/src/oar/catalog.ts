@@ -44,6 +44,7 @@ export interface OarRuntimeCatalogEntry {
   readonly storeDirectoryEnv?: string;
   readonly supportsCrossCwdResume: boolean;
   readonly supportsNativeLoginCommand: boolean;
+  readonly supportsIsolatedCredentialInspection: boolean;
 }
 
 export interface OarKnownDiscoveryFile {
@@ -106,7 +107,8 @@ const CATALOG_ENTRIES: readonly OarRuntimeCatalogEntry[] = Object.freeze([
     credentialManagement: 'native',
     storeDirectoryEnv: 'XDG_DATA_HOME',
     supportsCrossCwdResume: false,
-    supportsNativeLoginCommand: true
+    supportsNativeLoginCommand: true,
+    supportsIsolatedCredentialInspection: true
   }),
   entry({
     kind: 'codex',
@@ -118,7 +120,8 @@ const CATALOG_ENTRIES: readonly OarRuntimeCatalogEntry[] = Object.freeze([
     credentialManagement: 'native',
     storeDirectoryEnv: 'CODEX_HOME',
     supportsCrossCwdResume: true,
-    supportsNativeLoginCommand: true
+    supportsNativeLoginCommand: true,
+    supportsIsolatedCredentialInspection: false
   }),
   entry({
     kind: 'claude',
@@ -130,7 +133,8 @@ const CATALOG_ENTRIES: readonly OarRuntimeCatalogEntry[] = Object.freeze([
     credentialManagement: 'native',
     storeDirectoryEnv: 'CLAUDE_CONFIG_DIR',
     supportsCrossCwdResume: true,
-    supportsNativeLoginCommand: true
+    supportsNativeLoginCommand: true,
+    supportsIsolatedCredentialInspection: true
   }),
   entry({
     kind: 'pi',
@@ -143,7 +147,8 @@ const CATALOG_ENTRIES: readonly OarRuntimeCatalogEntry[] = Object.freeze([
     credentialManagement: 'native',
     storeDirectoryEnv: 'PI_CODING_AGENT_DIR',
     supportsCrossCwdResume: false,
-    supportsNativeLoginCommand: true
+    supportsNativeLoginCommand: true,
+    supportsIsolatedCredentialInspection: true
   }),
   entry({
     kind: 'antigravity',
@@ -156,7 +161,8 @@ const CATALOG_ENTRIES: readonly OarRuntimeCatalogEntry[] = Object.freeze([
     credentialManagement: 'native',
     storeDirectoryEnv: 'GEMINI_HOME',
     supportsCrossCwdResume: false,
-    supportsNativeLoginCommand: true
+    supportsNativeLoginCommand: true,
+    supportsIsolatedCredentialInspection: false
   }),
   entry({
     kind: 'kimi',
@@ -168,7 +174,8 @@ const CATALOG_ENTRIES: readonly OarRuntimeCatalogEntry[] = Object.freeze([
     credentialManagement: 'native',
     storeDirectoryEnv: 'KIMI_CODE_HOME',
     supportsCrossCwdResume: false,
-    supportsNativeLoginCommand: true
+    supportsNativeLoginCommand: true,
+    supportsIsolatedCredentialInspection: false
   }),
   entry({
     kind: 'grok',
@@ -180,7 +187,8 @@ const CATALOG_ENTRIES: readonly OarRuntimeCatalogEntry[] = Object.freeze([
     credentialManagement: 'native',
     storeDirectoryEnv: 'GROK_HOME',
     supportsCrossCwdResume: false,
-    supportsNativeLoginCommand: true
+    supportsNativeLoginCommand: true,
+    supportsIsolatedCredentialInspection: false
   }),
   entry({
     kind: 'qwen',
@@ -192,7 +200,8 @@ const CATALOG_ENTRIES: readonly OarRuntimeCatalogEntry[] = Object.freeze([
     credentialManagement: 'native',
     storeDirectoryEnv: 'QWEN_HOME',
     supportsCrossCwdResume: false,
-    supportsNativeLoginCommand: true
+    supportsNativeLoginCommand: true,
+    supportsIsolatedCredentialInspection: false
   }),
   entry({
     kind: 'dsh',
@@ -205,7 +214,8 @@ const CATALOG_ENTRIES: readonly OarRuntimeCatalogEntry[] = Object.freeze([
     credentialManagement: 'external',
     storeDirectoryEnv: 'DSH_HOME',
     supportsCrossCwdResume: false,
-    supportsNativeLoginCommand: false
+    supportsNativeLoginCommand: false,
+    supportsIsolatedCredentialInspection: false
   }),
   entry({
     kind: 'factory',
@@ -217,7 +227,8 @@ const CATALOG_ENTRIES: readonly OarRuntimeCatalogEntry[] = Object.freeze([
     credentialManagement: 'native',
     storeDirectoryEnv: 'FACTORY_HOME_OVERRIDE',
     supportsCrossCwdResume: false,
-    supportsNativeLoginCommand: true
+    supportsNativeLoginCommand: true,
+    supportsIsolatedCredentialInspection: false
   }),
   entry({
     kind: 'qoder',
@@ -230,7 +241,8 @@ const CATALOG_ENTRIES: readonly OarRuntimeCatalogEntry[] = Object.freeze([
     credentialManagement: 'native',
     storeDirectoryEnv: 'QODER_HOME',
     supportsCrossCwdResume: false,
-    supportsNativeLoginCommand: true
+    supportsNativeLoginCommand: true,
+    supportsIsolatedCredentialInspection: false
   }),
   entry({
     kind: 'codebuddy',
@@ -242,7 +254,8 @@ const CATALOG_ENTRIES: readonly OarRuntimeCatalogEntry[] = Object.freeze([
     credentialManagement: 'native',
     storeDirectoryEnv: 'CODEBUDDY_CONFIG_DIR',
     supportsCrossCwdResume: false,
-    supportsNativeLoginCommand: true
+    supportsNativeLoginCommand: true,
+    supportsIsolatedCredentialInspection: false
   }),
   entry({
     kind: 'devin',
@@ -254,7 +267,8 @@ const CATALOG_ENTRIES: readonly OarRuntimeCatalogEntry[] = Object.freeze([
     credentialManagement: 'native',
     storeDirectoryEnv: 'XDG_DATA_HOME',
     supportsCrossCwdResume: false,
-    supportsNativeLoginCommand: true
+    supportsNativeLoginCommand: true,
+    supportsIsolatedCredentialInspection: false
   }),
   entry({
     kind: 'bottega',
@@ -267,7 +281,8 @@ const CATALOG_ENTRIES: readonly OarRuntimeCatalogEntry[] = Object.freeze([
     credentialManagement: 'external',
     storeDirectoryEnv: 'BOTTEGA_HOME',
     supportsCrossCwdResume: false,
-    supportsNativeLoginCommand: false
+    supportsNativeLoginCommand: false,
+    supportsIsolatedCredentialInspection: true
   })
 ]);
 

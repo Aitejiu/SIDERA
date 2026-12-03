@@ -30,8 +30,11 @@ export {
 export {
   DefaultOarRuntimeAdapter,
   createDefaultOarRuntimeAdapter,
+  probePiExecutableFallback,
   type OarEnvOverlay,
-  type OarRuntimeAdapter
+  type OarInstallationProbeResult,
+  type OarRuntimeAdapter,
+  type PiFallbackExecFile
 } from './adapter.js';
 export {
   OarNativeStatusService,

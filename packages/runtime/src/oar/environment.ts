@@ -39,9 +39,6 @@ const CLAUDE_AUTH_ENV_KEYS = [
   'CLAUDE_CODE_OAUTH_TOKEN'
 ] as const;
 
-const LOGIN_SECRET_ENV_PATTERN =
-  /(?:API_KEY|AUTH_TOKEN|ACCESS_TOKEN|OAUTH_TOKEN|REFRESH_TOKEN|SECRET|PASSWORD|PRIVATE_KEY|COOKIE|BEARER)/i;
-
 /**
  * The XDG_DATA_HOME root OpenCode consumes, not its `opencode` child.
  */
@@ -163,12 +160,11 @@ export function resolveOarRuntimeEnvironment(
     LC_ALL: 'C'
   };
   const env: Record<string, string> = { ...baseEnv, ...mergedExtra, PATH: pathEnv, HOME: home, TMPDIR: tmpDir };
+  // Strict non-secret allowlist for public login plans: base runtime keys plus
+  // the explicit runtime state directory variable only. Host overrides (which
+  // may carry provider API keys/tokens such as COPILOT_GITHUB_TOKEN or
+  // HF_TOKEN) are never copied into `loginEnv`.
   const loginEnv: Record<string, string> = { ...baseEnv };
-  for (const [key, value] of Object.entries(mergedExtra)) {
-    if (key === 'PATH' || key === 'HOME' || key === 'TMPDIR') continue;
-    if (LOGIN_SECRET_ENV_PATTERN.test(key)) continue;
-    loginEnv[key] = value;
-  }
 
   if (kind === 'opencode') {
     const dataDir =

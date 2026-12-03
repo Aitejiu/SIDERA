@@ -471,6 +471,45 @@ describe('OAR native OpenCode account metadata', () => {
       service.inspect({ runtimeId: '22222222-2222-4222-8222-222222222222' })
     ).rejects.toMatchObject({ reasonCode: 'runtime_not_registered' });
   });
+
+  it('OAR1-R1-05: keeps OpenCode v1 auth unknown even when listModels returns non-empty catalog without provider auth evidence', async () => {
+    const root = temporaryDirectory();
+    const service = new OarNativeStatusService({
+      store: store('v1.19.5'),
+      dataRoot: path.join(root, 'runtime'),
+      authorizer: authorizer(),
+      nativeDataDirectory: nativeData(root),
+      oarAdapter: mockAdapter({
+        authStatus: vi.fn(async () => undefined),
+        providers: vi.fn(async () => undefined),
+        listModels: vi.fn(async () => ({
+          kind: 'ok' as const,
+          models: [
+            { id: 'opencode-go/deepseek-v4.1-flash', displayName: 'DeepSeek' }
+          ]
+        }))
+      })
+    });
+
+    const status = await service.inspect({
+      runtimeId: '11111111-1111-4111-8111-111111111111',
+      providerId: 'opencode-go'
+    });
+    expect(status.models).toEqual([
+      {
+        providerId: 'opencode-go',
+        modelId: 'deepseek-v4.1-flash',
+        displayName: 'DeepSeek',
+        catalogSource: 'live'
+      }
+    ]);
+    expect(status.auth).toEqual({
+      providerId: 'opencode-go',
+      status: 'unknown',
+      reasonCode: 'native_auth_unconfirmed'
+    });
+    expect(status.login).toBeUndefined();
+  });
 });
 
 describe('native account store availability', () => {

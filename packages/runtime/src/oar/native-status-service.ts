@@ -342,7 +342,10 @@ function mapNativeAuth(options: {
     };
   }
 
-  // Runtimes without authStatus/providers (e.g. DSH, Bottega, OpenCode v1).
+  // Runtimes without authStatus/providers (e.g. OpenCode v1, DSH, Bottega):
+  // Never infer `auth.present` from a non-empty model catalog; keep `models`
+  // intact and leave auth `unknown` unless `listModels` explicitly reports
+  // `unauthenticated` or `version_unsupported`.
   if (listModels?.kind === 'unauthenticated') {
     return {
       providerId: authProvider,
@@ -357,27 +360,10 @@ function mapNativeAuth(options: {
       reasonCode: `${kind}_version_unsupported`
     };
   }
-  if (listModels?.kind === 'ok' && models.length > 0) {
-    if (
-      requestedProvider !== undefined &&
-      !models.some((model) => model.providerId === requestedProvider)
-    ) {
-      return {
-        providerId: requestedProvider,
-        status: 'unknown',
-        reasonCode: 'native_provider_unconfirmed'
-      };
-    }
-    return {
-      providerId: authProvider,
-      status: 'present',
-      reasonCode: 'native_models_available'
-    };
-  }
   return {
     providerId: authProvider,
     status: 'unknown',
-    reasonCode: 'native_auth_unknown'
+    reasonCode: 'native_auth_unconfirmed'
   };
 }
 
@@ -643,6 +629,23 @@ export class OarNativeStatusService implements RuntimeNativeStatusService {
           providerId: requestedProvider ?? catalog.defaultProviderId,
           status: 'unsupported',
           reasonCode: versionFailure.reasonCode
+        }
+      };
+    }
+
+    if (installation.capabilities.metadata?.reasonCode === 'pi_sdk_dependency_missing') {
+      return {
+        runtimeId: installation.runtimeId,
+        executablePath: installation.executablePath,
+        executableVersion: installation.version,
+        checkedAt: this.#now(),
+        brand: catalog.brand,
+        nativeStore: { status: 'unknown', reasonCode: 'pi_sdk_dependency_missing' },
+        models: [],
+        auth: {
+          providerId: requestedProvider ?? catalog.defaultProviderId,
+          status: 'unsupported',
+          reasonCode: 'pi_sdk_dependency_missing'
         }
       };
     }

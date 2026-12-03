@@ -147,9 +147,9 @@ describe('Codex installation identity', () => {
         metadata: { status: 'supported' },
         session: { status: 'supported' },
         execution: { status: 'supported' },
-        move: { status: 'supported', reasonCode: 'oar_cross_cwd_resume' },
+        move: { status: 'unsupported', reasonCode: 'codex_session_move_unsupported' },
         approvals: { status: 'unsupported', reasonCode: 'oar_noninteractive_permissions' },
-        resources: { status: 'supported', reasonCode: 'oar_mcp_transports' }
+        resources: { status: 'unsupported', reasonCode: 'codex_resources_unsupported' }
       });
       await expect(
         runtime.installations.register({ executablePath: '/opt/other', kind: 'unknown-runtime' })

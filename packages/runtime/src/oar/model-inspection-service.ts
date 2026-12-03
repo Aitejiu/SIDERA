@@ -1,4 +1,6 @@
 import { realpathSync, statSync } from 'node:fs';
+import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 
 import type {
@@ -342,6 +344,14 @@ export class OarModelInspectionService implements RuntimeModelInspectionService 
       );
     }
 
+    if (installation.capabilities.metadata?.reasonCode === 'pi_sdk_dependency_missing') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Pi optional RPC SDK packages are not installed in this host.',
+        'pi_sdk_dependency_missing'
+      );
+    }
+
     const envInfo = resolveOarRuntimeEnvironment(kind, this.#options);
     if (envInfo.opencodeDbUnsupported) {
       throw new RuntimeModuleError(
@@ -351,8 +361,15 @@ export class OarModelInspectionService implements RuntimeModelInspectionService 
       );
     }
 
-    const queryEnv: Record<string, string> = { ...envInfo.env };
+    let injectedSecret: { readonly envVarName: string; readonly value: string } | undefined;
     if (credentialId !== undefined) {
+      if (!catalog.supportsIsolatedCredentialInspection) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          `Runtime '${catalog.displayName}' does not support project-isolated credential model inspection.`,
+          'credential_inspection_unsupported'
+        );
+      }
       if (this.#options.secretReader === undefined) {
         throw new RuntimeModuleError(
           'runtime_unavailable',
@@ -373,7 +390,7 @@ export class OarModelInspectionService implements RuntimeModelInspectionService 
         { actor: 'local-owner', purpose: 'credential-check', scopeId },
         credentialId
       );
-      queryEnv[envVarName] = secret.value;
+      injectedSecret = { envVarName, value: secret.value };
     }
 
     if (this.#closing) {
@@ -400,10 +417,54 @@ export class OarModelInspectionService implements RuntimeModelInspectionService 
             ...(variant === undefined ? {} : { variant })
           };
 
+    let scratchRoot: string | undefined;
+    let listCwd = directory;
+    let queryEnv: Record<string, string> = { ...envInfo.env };
     let result: ListModelsResult | undefined;
     try {
+      if (injectedSecret !== undefined) {
+        scratchRoot = await fs.mkdtemp(path.join(os.tmpdir(), `wb-oar-inspect-${kind}-`));
+        await fs.chmod(scratchRoot, 0o700);
+        const scratchCwd = path.join(scratchRoot, 'cwd');
+        const scratchHome = path.join(scratchRoot, 'home');
+        const scratchTmp = path.join(scratchRoot, 'tmp');
+        const xdgConfig = path.join(scratchRoot, 'xdg-config');
+        const xdgCache = path.join(scratchRoot, 'xdg-cache');
+        const xdgState = path.join(scratchRoot, 'xdg-state');
+        const xdgData = path.join(scratchRoot, 'xdg-data');
+        const runtimeDirs = [scratchCwd, scratchHome, scratchTmp, xdgConfig, xdgCache, xdgState, xdgData];
+        if (kind === 'claude') runtimeDirs.push(path.join(scratchRoot, 'claude-config'));
+        if (kind === 'pi') runtimeDirs.push(path.join(scratchRoot, 'pi-agent'));
+        if (kind === 'bottega') runtimeDirs.push(path.join(scratchRoot, 'bottega-home'));
+        for (const dir of runtimeDirs) {
+          await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+        }
+        listCwd = scratchCwd;
+        queryEnv = {
+          PATH: envInfo.env.PATH ?? '',
+          HOME: scratchHome,
+          TMPDIR: scratchTmp,
+          LANG: 'C',
+          LC_ALL: 'C',
+          XDG_CONFIG_HOME: xdgConfig,
+          XDG_CACHE_HOME: xdgCache,
+          XDG_STATE_HOME: xdgState,
+          XDG_DATA_HOME: xdgData,
+          ...(kind === 'opencode' ? { OPENCODE_CONFIG_PROJECT_DISABLE: '1' } : {}),
+          ...(kind === 'claude' ? { CLAUDE_CONFIG_DIR: path.join(scratchRoot, 'claude-config') } : {}),
+          ...(kind === 'pi'
+            ? {
+                PI_CODING_AGENT_DIR: path.join(scratchRoot, 'pi-agent'),
+                OAR_PI_AGENT_DIR: path.join(scratchRoot, 'pi-agent')
+              }
+            : {}),
+          ...(kind === 'bottega' ? { BOTTEGA_HOME: path.join(scratchRoot, 'bottega-home') } : {}),
+          [injectedSecret.envVarName]: injectedSecret.value
+        };
+      }
+
       result = await this.#adapter.listModels(kind, oarInstallation, {
-        cwd: directory,
+        cwd: listCwd,
         env: queryEnv,
         timeoutMs: this.#timeoutMs
       });
@@ -425,6 +486,10 @@ export class OarModelInspectionService implements RuntimeModelInspectionService 
               }
             })
       };
+    } finally {
+      if (scratchRoot !== undefined) {
+        await fs.rm(scratchRoot, { recursive: true, force: true }).catch(() => undefined);
+      }
     }
 
     if (result === undefined || result.kind === 'unsupported') {

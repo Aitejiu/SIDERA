@@ -224,4 +224,56 @@ describe('OAR native login plans', () => {
       dbOverride.planLogin({ runtimeId: '11111111-1111-4111-8111-111111111111' })
     ).rejects.toMatchObject({ reasonCode: 'native_db_override_unsupported' });
   });
+
+  it('OAR1-R1-02: never leaks COPILOT_GITHUB_TOKEN, HF_TOKEN, or arbitrary host overrides into planLogin or inspect().login', async () => {
+    const syntheticCopilot = 'ghu_synthetic_copilot_token_never_leak_01';
+    const syntheticHf = 'hf_synthetic_token_never_leak_02';
+    const piDir = `${root}/pi-missing-profile-r1-02`;
+    const service = new OarNativeStatusService({
+      store: store('pi'),
+      dataRoot: '/tmp/runtime-data',
+      authorizer,
+      piAgentDirectory: piDir,
+      piEnvironment: {
+        HOME: '/tmp/pi-home',
+        COPILOT_GITHUB_TOKEN: syntheticCopilot,
+        HF_TOKEN: syntheticHf,
+        ARBITRARY_CUSTOM_VAR: 'should-not-appear-in-login-env'
+      },
+      runtimeEnvironmentOverrides: {
+        pi: {
+          COPILOT_GITHUB_TOKEN: syntheticCopilot,
+          HF_TOKEN: syntheticHf
+        }
+      }
+    });
+
+    const plan = await service.planLogin({
+      runtimeId: '11111111-1111-4111-8111-111111111111',
+      providerId: 'github-copilot'
+    });
+    expect(Object.keys(plan.env).sort()).toEqual([
+      'HOME',
+      'LANG',
+      'LC_ALL',
+      'PATH',
+      'PI_CODING_AGENT_DIR',
+      'TMPDIR'
+    ]);
+    expect(plan.env.PI_CODING_AGENT_DIR).toBe(piDir);
+    const planJson = JSON.stringify(plan);
+    expect(planJson).not.toContain(syntheticCopilot);
+    expect(planJson).not.toContain(syntheticHf);
+    expect(planJson).not.toContain('should-not-appear-in-login-env');
+
+    const status = await service.inspect({
+      runtimeId: '11111111-1111-4111-8111-111111111111',
+      providerId: 'github-copilot'
+    });
+    expect(status.login).toBeDefined();
+    const statusJson = JSON.stringify(status);
+    expect(statusJson).not.toContain(syntheticCopilot);
+    expect(statusJson).not.toContain(syntheticHf);
+    expect(statusJson).not.toContain('should-not-appear-in-login-env');
+  });
 });

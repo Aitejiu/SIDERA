@@ -197,6 +197,7 @@ describe('OAR unified model inspection', () => {
     mkdirSync(workspace, { recursive: true });
     const db = database();
     const order: string[] = [];
+    const observedCwds: string[] = [];
     const observedEnvs: Array<Readonly<Record<string, string | null | undefined>>> = [];
     const authorizer: RuntimeAuthorizer = {
       authorize(action, context) {
@@ -214,89 +215,184 @@ describe('OAR unified model inspection', () => {
       }
     };
     const adapter = createMockAdapter({
+        listModels: vi.fn(async (_kind, _inst, opts) => {
+          order.push('listModels');
+          observedCwds.push(opts?.cwd ?? '');
+          observedEnvs.push({ ...(opts?.env ?? {}) });
+          return {
+            kind: 'ok' as const,
+            models: [
+              {
+                id: 'claude-sonnet-5-5',
+                displayName: 'Claude Sonnet 5.5',
+                effortLevels: ['low', 'high', 'max']
+              }
+            ]
+          };
+        })
+      });
+      const runtime = createRuntimeModule({
+        database: db as unknown as RuntimeDatabase,
+        dataRoot: path.join(root, 'runtime-data'),
+        oarAdapter: adapter,
+        secretReader: reader,
+        authorizer
+      });
+      try {
+        const claude = await runtime.installations.register({
+          executablePath: '/opt/claude',
+          kind: 'claude'
+        });
+
+        const [first, second] = await Promise.all([
+          runtime.models.inspect({
+            runtimeId: claude.runtimeId,
+            workspaceDirectory: workspace,
+            scopeId: SCOPE_ID,
+            providerId: 'anthropic',
+            credentialId: CREDENTIAL_ID,
+            modelId: 'claude-sonnet-5-5',
+            variant: 'max'
+          }),
+          runtime.models.inspect({
+            runtimeId: claude.runtimeId,
+            workspaceDirectory: workspace,
+            scopeId: SCOPE_ID,
+            providerId: 'anthropic',
+            credentialId: SECOND_CREDENTIAL_ID,
+            modelId: 'claude-sonnet-5-5',
+            variant: 'high'
+          })
+        ]);
+
+        expect(order[0]).toBe(`authorize:model.inspect:${CREDENTIAL_ID}`);
+        expect(order.indexOf(`authorize:model.inspect:${CREDENTIAL_ID}`)).toBeLessThan(
+          order.indexOf(`secret:credential-check:${CREDENTIAL_ID}`)
+        );
+        expect(order.indexOf(`secret:credential-check:${CREDENTIAL_ID}`)).toBeLessThan(
+          order.indexOf('listModels')
+        );
+        expect(observedCwds).toHaveLength(2);
+        for (const cwd of observedCwds) {
+          expect(cwd).not.toBe(workspace);
+          expect(cwd).not.toContain(workspace);
+          expect(existsSync(cwd)).toBe(false);
+        }
+        expect(observedEnvs.map((env) => env.ANTHROPIC_API_KEY).sort()).toEqual([
+          'secret-alpha-111',
+          'secret-beta-222'
+        ]);
+        expect(first.selection).toEqual({
+          requestedModel: {
+            providerId: 'anthropic',
+            modelId: 'claude-sonnet-5-5',
+            variant: 'max'
+          },
+          status: 'matched'
+        });
+        expect(second.selection?.status).toBe('matched');
+        expect(JSON.stringify(first)).not.toContain('secret-alpha-111');
+        expect(JSON.stringify(second)).not.toContain('secret-beta-222');
+        expect(readdirSync(root)).toEqual(['workspace']);
+      } finally {
+        await runtime.close();
+        db.close();
+      }
+  });
+
+  it('OAR1-R1-01: isolates OpenCode credential-backed inspection from workspaceDirectory with OPENCODE_CONFIG_PROJECT_DISABLE and temp XDG dirs', async () => {
+    const root = tempDir();
+    const workspace = path.join(root, 'untrusted-workspace');
+    mkdirSync(workspace, { recursive: true });
+    const db = database();
+    const reader = createSecretReader();
+    let capturedCwd: string | undefined;
+    let capturedEnv: Readonly<Record<string, string | null | undefined>> | undefined;
+    let cwdExistedDuringCall = false;
+    const adapter = createMockAdapter({
       listModels: vi.fn(async (_kind, _inst, opts) => {
-        order.push('listModels');
-        observedEnvs.push({ ...(opts?.env ?? {}) });
+        capturedCwd = opts?.cwd;
+        capturedEnv = { ...(opts?.env ?? {}) };
+        cwdExistedDuringCall = capturedCwd !== undefined && existsSync(capturedCwd);
         return {
           kind: 'ok' as const,
-          models: [
-            {
-              id: 'claude-sonnet-5-5',
-              displayName: 'Claude Sonnet 5.5',
-              effortLevels: ['low', 'high', 'max']
-            }
-          ]
+          models: [{ id: 'opencode-go/deepseek-v4.1-flash', displayName: 'DeepSeek' }]
         };
       })
     });
     const runtime = createRuntimeModule({
       database: db as unknown as RuntimeDatabase,
       dataRoot: path.join(root, 'runtime-data'),
+      nativeDataDirectory: path.join(root, 'user-native-data'),
       oarAdapter: adapter,
       secretReader: reader,
-      authorizer
+      authorizer: new LocalOwnerRuntimeAuthorizer()
     });
     try {
-      const claude = await runtime.installations.register({
-        executablePath: '/opt/claude',
-        kind: 'claude'
+      const opencode = await runtime.installations.register({
+        executablePath: '/opt/opencode',
+        kind: 'opencode'
       });
 
-      const [first, second] = await Promise.all([
-        runtime.models.inspect({
-          runtimeId: claude.runtimeId,
-          workspaceDirectory: workspace,
-          scopeId: SCOPE_ID,
-          providerId: 'anthropic',
-          credentialId: CREDENTIAL_ID,
-          modelId: 'claude-sonnet-5-5',
-          variant: 'max'
-        }),
-        runtime.models.inspect({
-          runtimeId: claude.runtimeId,
-          workspaceDirectory: workspace,
-          scopeId: SCOPE_ID,
-          providerId: 'anthropic',
-          credentialId: SECOND_CREDENTIAL_ID,
-          modelId: 'claude-sonnet-5-5',
-          variant: 'high'
-        })
-      ]);
-
-      expect(order[0]).toBe(`authorize:model.inspect:${CREDENTIAL_ID}`);
-      expect(order.indexOf(`authorize:model.inspect:${CREDENTIAL_ID}`)).toBeLessThan(
-        order.indexOf(`secret:credential-check:${CREDENTIAL_ID}`)
-      );
-      expect(order.indexOf(`secret:credential-check:${CREDENTIAL_ID}`)).toBeLessThan(
-        order.indexOf('listModels')
-      );
-      expect(observedEnvs.map((env) => env.ANTHROPIC_API_KEY).sort()).toEqual([
-        'secret-alpha-111',
-        'secret-beta-222'
-      ]);
-      expect(first.selection).toEqual({
-        requestedModel: {
-          providerId: 'anthropic',
-          modelId: 'claude-sonnet-5-5',
-          variant: 'max'
-        },
-        status: 'matched'
+      const result = await runtime.models.inspect({
+        runtimeId: opencode.runtimeId,
+        workspaceDirectory: workspace,
+        scopeId: SCOPE_ID,
+        providerId: 'opencode-go',
+        credentialId: CREDENTIAL_ID,
+        modelId: 'deepseek-v4.1-flash'
       });
-      expect(second.selection?.status).toBe('matched');
-      expect(JSON.stringify(first)).not.toContain('secret-alpha-111');
-      expect(JSON.stringify(second)).not.toContain('secret-beta-222');
-      expect(readdirSync(root)).toEqual(['workspace']);
+
+      expect(result.status).toBe('observed');
+      expect(result.selection?.status).toBe('matched');
+      expect(cwdExistedDuringCall).toBe(true);
+      expect(capturedCwd).toBeDefined();
+      expect(capturedCwd).not.toBe(workspace);
+      expect(capturedCwd).not.toContain('untrusted-workspace');
+      expect(capturedEnv?.OPENCODE_CONFIG_PROJECT_DISABLE).toBe('1');
+      expect(capturedEnv?.OPENCODE_API_KEY).toBe(SYNTHETIC_SECRET);
+      expect(capturedEnv?.XDG_CONFIG_HOME).toBeTruthy();
+      expect(capturedEnv?.XDG_CACHE_HOME).toBeTruthy();
+      expect(capturedEnv?.XDG_STATE_HOME).toBeTruthy();
+      expect(capturedEnv?.XDG_DATA_HOME).toBeTruthy();
+      expect(capturedEnv?.XDG_DATA_HOME).not.toBe(path.join(root, 'user-native-data'));
+      // Temporary scratch root and all isolated XDG subdirectories are cleaned up in finally.
+      expect(existsSync(capturedCwd!)).toBe(false);
+      expect(existsSync(String(capturedEnv?.XDG_CONFIG_HOME))).toBe(false);
+      expect(JSON.stringify(result)).not.toContain(SYNTHETIC_SECRET);
     } finally {
       await runtime.close();
       db.close();
     }
   });
 
-  it('rejects credential_env_unsupported before calling secretReader', async () => {
+  it('OAR1-R1-01 & OAR1-R1-04: refuses credential-backed inspection on unisolated runtimes or SDK-missing Pi before calling secretReader', async () => {
     const root = tempDir();
     const db = database();
     const reader = createSecretReader();
-    const adapter = createMockAdapter();
+    const adapter = createMockAdapter({
+      probeInstallation: vi.fn(async (kind, executablePath) => ({
+        kind: 'available' as const,
+        via: 'executable' as const,
+        command: executablePath,
+        version: '2.3.2',
+        ...(kind === 'pi' ? { sdkDependencyMissing: true } : {})
+      })),
+      credentialsOf: vi.fn(async (kind) => {
+        if (kind === 'bottega') {
+          return {
+            scope: 'per_provider' as const,
+            management: 'external' as const,
+            env: []
+          };
+        }
+        return {
+          scope: 'single_account' as const,
+          management: 'native' as const,
+          env: [{ name: 'OPENAI_API_KEY', purpose: 'api_key' as const, secret: true, provider: 'openai' }]
+        };
+      })
+    });
     const runtime = createRuntimeModule({
       database: db as unknown as RuntimeDatabase,
       oarAdapter: adapter,
@@ -304,19 +400,53 @@ describe('OAR unified model inspection', () => {
       authorizer: new LocalOwnerRuntimeAuthorizer()
     });
     try {
-      const dsh = await runtime.installations.register({
-        executablePath: '/opt/dsh',
-        kind: 'dsh'
+      // Unisolated runtimes (e.g. codex, dsh, codebuddy, antigravity) fail closed BEFORE secretReader.read.
+      for (const kind of ['codex', 'dsh', 'codebuddy', 'antigravity'] as const) {
+        const installed = await runtime.installations.register({
+          executablePath: `/opt/${kind}`,
+          kind
+        });
+        await expect(
+          runtime.models.inspect({
+            runtimeId: installed.runtimeId,
+            workspaceDirectory: root,
+            scopeId: SCOPE_ID,
+            providerId: 'openai',
+            credentialId: CREDENTIAL_ID
+          })
+        ).rejects.toMatchObject({ reasonCode: 'credential_inspection_unsupported' });
+      }
+
+      // Isolated runtime (bottega) with no matching credential env fails with credential_env_unsupported BEFORE secretReader.read.
+      const bottega = await runtime.installations.register({
+        executablePath: '/opt/bottega',
+        kind: 'bottega'
       });
       await expect(
         runtime.models.inspect({
-          runtimeId: dsh.runtimeId,
+          runtimeId: bottega.runtimeId,
           workspaceDirectory: root,
           scopeId: SCOPE_ID,
-          providerId: 'dsh',
+          providerId: 'unknown-provider',
           credentialId: CREDENTIAL_ID
         })
       ).rejects.toMatchObject({ reasonCode: 'credential_env_unsupported' });
+
+      // Pi installed without optional SDK fails with pi_sdk_dependency_missing BEFORE secretReader.read.
+      const piMissingSdk = await runtime.installations.register({
+        executablePath: '/opt/pi',
+        kind: 'pi'
+      });
+      await expect(
+        runtime.models.inspect({
+          runtimeId: piMissingSdk.runtimeId,
+          workspaceDirectory: root,
+          scopeId: SCOPE_ID,
+          providerId: 'openai',
+          credentialId: CREDENTIAL_ID
+        })
+      ).rejects.toMatchObject({ reasonCode: 'pi_sdk_dependency_missing' });
+
       expect(reader.calls).not.toHaveBeenCalled();
       expect(adapter.listModels).not.toHaveBeenCalled();
     } finally {
@@ -528,6 +658,10 @@ describe('OAR unified model inspection', () => {
         executablePath: '/opt/agy',
         kind: 'antigravity'
       });
+      const claude = await runtime.installations.register({
+        executablePath: '/opt/claude',
+        kind: 'claude'
+      });
 
       const unauth = await runtime.models.inspect({
         runtimeId: antigravity.runtimeId,
@@ -558,12 +692,12 @@ describe('OAR unified model inspection', () => {
 
       mode = 'throw';
       const failed = await runtime.models.inspect({
-        runtimeId: antigravity.runtimeId,
+        runtimeId: claude.runtimeId,
         workspaceDirectory: root,
         scopeId: SCOPE_ID,
-        providerId: 'google',
+        providerId: 'anthropic',
         credentialId: CREDENTIAL_ID,
-        modelId: 'gemini-4-neon'
+        modelId: 'claude-sonnet-5-5'
       });
       expect(failed).toMatchObject({
         status: 'unconfirmed',

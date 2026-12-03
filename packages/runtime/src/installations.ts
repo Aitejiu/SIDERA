@@ -87,8 +87,10 @@ export function openCodeAdapterVersionSupported(version: string | undefined): bo
 
 function capabilitiesFromOar(
   kind: OarRuntimeKind,
+  version: string,
   sessionCaps: SessionCapabilityDeclaration,
-  versionFailure: OarVersionCheckFailure | null
+  versionFailure: OarVersionCheckFailure | null,
+  sdkDependencyMissing: boolean
 ): RuntimeInstallation['capabilities'] {
   if (versionFailure !== null) {
     const constraints = { requiredVersion: versionFailure.requiredVersion };
@@ -103,6 +105,18 @@ function capabilitiesFromOar(
     };
   }
 
+  if (sdkDependencyMissing) {
+    return {
+      version: capability('supported', 'version-probed'),
+      metadata: capability('unsupported', 'pi_sdk_dependency_missing'),
+      session: capability('unsupported', 'pi_sdk_dependency_missing'),
+      move: capability('unsupported', 'pi_sdk_dependency_missing'),
+      execution: capability('unsupported', 'pi_sdk_dependency_missing'),
+      approvals: capability('unsupported', 'oar_noninteractive_permissions'),
+      resources: capability('unsupported', 'pi_sdk_dependency_missing')
+    };
+  }
+
   const catalog = getOarRuntimeCatalogEntry(kind);
   const mcpTransports = sessionCaps.mcpTransports ?? [];
   const hasMcpTransports = mcpTransports.length > 0;
@@ -110,36 +124,74 @@ function capabilitiesFromOar(
     ...(sessionCaps.steer === undefined ? {} : { steer: sessionCaps.steer }),
     ...(sessionCaps.images === undefined ? {} : { images: sessionCaps.images })
   };
-  const resourceConstraints: Record<string, unknown> = hasMcpTransports
-    ? {
-        mcpTransports: [...mcpTransports],
-        ...(sessionCaps.refusedSessionOptions?.mcpServerCredentials === undefined
-          ? {}
-          : { mcpServerCredentialsRefused: true }),
-        ...(sessionCaps.refusedSessionOptions?.appendSystemPrompt === undefined
-          ? {}
-          : { appendSystemPromptRefused: true })
-      }
-    : {};
 
+  // OAR-1 transitional host capability boundary: only runtimes actually
+  // executable by the current NativeRuntimeService report session/execution
+  // supported. Newly discovered OAR CLIs and OpenCode v1 report metadata
+  // supported and session/execution/move/resources as pending OAR-2 cutover.
+  if (kind === 'opencode' && openCodeAdapterVersionSupported(version)) {
+    const resourceConstraints: Record<string, unknown> = hasMcpTransports
+      ? {
+          mcpTransports: [...mcpTransports],
+          ...(sessionCaps.refusedSessionOptions?.mcpServerCredentials === undefined
+            ? {}
+            : { mcpServerCredentialsRefused: true }),
+          ...(sessionCaps.refusedSessionOptions?.appendSystemPrompt === undefined
+            ? {}
+            : { appendSystemPromptRefused: true })
+        }
+      : {};
+    return {
+      version: capability('supported', 'version-probed'),
+      metadata: capability('supported', 'oar-native-metadata'),
+      session: capability('supported', 'oar-session'),
+      move: capability('supported', 'opencode_native_session_move'),
+      execution: capability('supported', 'oar-execution', executionConstraints),
+      approvals: capability('unsupported', 'oar_noninteractive_permissions'),
+      resources: hasMcpTransports
+        ? capability('supported', 'oar_mcp_transports', resourceConstraints)
+        : capability('unsupported', 'oar_mcp_transports_unsupported')
+    };
+  }
+
+  if (kind === 'codex' || kind === 'claude' || kind === 'pi') {
+    return {
+      version: capability('supported', 'version-probed'),
+      metadata: capability('supported', 'oar-native-metadata'),
+      session: capability('supported', 'oar-session'),
+      move: capability(
+        'unsupported',
+        `${kind}_session_move_unsupported`,
+        catalog?.supportsCrossCwdResume ? { oarCrossCwdResume: true } : {}
+      ),
+      execution: capability('supported', 'oar-execution', executionConstraints),
+      approvals: capability('unsupported', 'oar_noninteractive_permissions'),
+      resources: capability(
+        'unsupported',
+        `${kind}_resources_unsupported`,
+        hasMcpTransports ? { oarMcpTransports: [...mcpTransports] } : {}
+      )
+    };
+  }
+
+  const pendingCutover = capability('unsupported', 'oar_session_pending_cutover', {
+    oarSessionSupported: true
+  });
   return {
     version: capability('supported', 'version-probed'),
     metadata: capability('supported', 'oar-native-metadata'),
-    session: capability('supported', 'oar-session'),
-    move: catalog?.supportsCrossCwdResume
-      ? capability('supported', 'oar_cross_cwd_resume')
-      : capability('unsupported', 'oar_resume_cwd_unsupported'),
-    execution: capability('supported', 'oar-execution', executionConstraints),
+    session: pendingCutover,
+    move: pendingCutover,
+    execution: pendingCutover,
     approvals: capability('unsupported', 'oar_noninteractive_permissions'),
-    resources: hasMcpTransports
-      ? capability('supported', 'oar_mcp_transports', resourceConstraints)
-      : capability('unsupported', 'oar_mcp_transports_unsupported')
+    resources: pendingCutover
   };
 }
 
 interface ProbedInstallation {
   readonly version: string;
   readonly versionFailure: OarVersionCheckFailure | null;
+  readonly sdkDependencyMissing: boolean;
 }
 
 export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry {
@@ -188,7 +240,8 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
       }
       return {
         version,
-        versionFailure: evaluateOarVersionFloor(kind, version)
+        versionFailure: evaluateOarVersionFloor(kind, version),
+        sdkDependencyMissing: false
       };
     }
 
@@ -229,7 +282,8 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
       }
       return {
         version: normalized,
-        versionFailure: evaluateOarVersionFloor(kind, normalized)
+        versionFailure: evaluateOarVersionFloor(kind, normalized),
+        sdkDependencyMissing: snapshot.sdkDependencyMissing === true
       };
     }
 
@@ -252,7 +306,8 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
             reasonCode: `${kind}_version_unsupported`,
             requiredVersion: snapshot.requiredVersion ?? getOarRuntimeCatalogEntry(kind)?.minVersion ?? 'supported',
             reason: snapshot.reason
-          }
+          },
+          sdkDependencyMissing: false
         };
       }
       if (snapshot.code === 'unrecognized_executable') {
@@ -280,10 +335,11 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
     kind: OarRuntimeKind,
     executablePath: string,
     version: string,
-    versionFailure: OarVersionCheckFailure | null
+    versionFailure: OarVersionCheckFailure | null,
+    sdkDependencyMissing: boolean
   ): Promise<RuntimeInstallation['capabilities']> {
     let sessionCaps: SessionCapabilityDeclaration = {};
-    if (versionFailure === null) {
+    if (versionFailure === null && !sdkDependencyMissing) {
       const available: AvailableInstallation = {
         kind: 'available',
         via: 'executable',
@@ -293,7 +349,7 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
       sessionCaps = await this.#oarAdapter.sessionCapabilities(kind, available);
     }
     return {
-      ...capabilitiesFromOar(kind, sessionCaps, versionFailure),
+      ...capabilitiesFromOar(kind, version, sessionCaps, versionFailure, sdkDependencyMissing),
       interactiveTerminal: interactiveTerminalCapabilityFor(
         kind,
         this.#interactiveTerminalAvailable()
@@ -325,7 +381,7 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
     const existing = this.#store.findInstallationByPath(executablePath);
     // An explicit register is also the re-check point for a same-path upgrade.
     // Never return a cached version as if it had just been probed.
-    const { version, versionFailure } = await this.#probe(executablePath, kind);
+    const { version, versionFailure, sdkDependencyMissing } = await this.#probe(executablePath, kind);
     if (existing) {
       if (existing.kind !== kind) {
         throw new RuntimeModuleError(
@@ -334,7 +390,13 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
           'runtime_kind_conflict'
         );
       }
-      const capabilities = await this.#capabilitiesFor(kind, executablePath, version, versionFailure);
+      const capabilities = await this.#capabilitiesFor(
+        kind,
+        executablePath,
+        version,
+        versionFailure,
+        sdkDependencyMissing
+      );
       if (
         existing.version === version &&
         JSON.stringify(existing.capabilities) === JSON.stringify(capabilities)
@@ -348,7 +410,13 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
       );
       return this.#project(updated ?? existing);
     }
-    const capabilities = await this.#capabilitiesFor(kind, executablePath, version, versionFailure);
+    const capabilities = await this.#capabilitiesFor(
+      kind,
+      executablePath,
+      version,
+      versionFailure,
+      sdkDependencyMissing
+    );
     const installation: RuntimeInstallation = {
       runtimeId: this.#idFactory(),
       kind,
