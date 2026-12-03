@@ -308,13 +308,6 @@ export function registerRuntimeRoutes(
       );
     }
     const days = parseUsageDaysQuery(request.query);
-    if (runtime.executions.summarizeUsage === undefined) {
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        'Runtime usage summary is not available.',
-        'not_implemented'
-      );
-    }
     const summary = await runtime.executions.summarizeUsage({ runtimeId, days });
 
     const linkedRoles: RuntimeUsageLinkedRole[] = [];

@@ -1,4 +1,12 @@
-import { existsSync, mkdirSync, mkdtempSync, promises as fsp, rmSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  promises as fsp,
+  rmSync,
+  writeFileSync
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -742,6 +750,152 @@ describe('OAR1-R1-03 execution capability gate', () => {
       expect(existsSync(dataRoot)).toBe(false);
       expect(existsSync(path.join(root, 'missing-claude-config'))).toBe(false);
       expect(openSession).not.toHaveBeenCalled();
+    } finally {
+      await runtime.close();
+      db.close();
+    }
+  });
+});
+
+describe('OAR-3 R1-01 authoritative Pi model input modality projection', () => {
+  it('enriches Pi models through real DefaultOarRuntimeAdapter (models.json + built-in registry + RPC fallback) without fabricating missing modalities', async () => {
+    const root = temp();
+    const agentDir = path.join(root, 'pi-agent');
+    const workspaceDir = path.join(root, 'workspace');
+    mkdirSync(agentDir, { recursive: true });
+    mkdirSync(workspaceDir, { recursive: true });
+
+    // Source 1: models.json defines custom vision model AND overrides a custom text-only model
+    writeFileSync(
+      path.join(agentDir, 'models.json'),
+      JSON.stringify({
+        providers: {
+          'custom-gw': {
+            models: [
+              { id: 'cfg-vision', input: ['text', 'image'] },
+              { id: 'cfg-text', input: ['text'] }
+            ]
+          }
+        }
+      })
+    );
+
+    // Synthetic Pi RPC CLI: handles --version, --help, and --mode rpc (get_state + get_available_models)
+    const fakePi = path.join(root, 'fake-pi');
+    writeFileSync(
+      fakePi,
+      `#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+const args = process.argv.slice(2);
+if (args.includes('--version') || args.includes('-v')) {
+  process.stdout.write('1.5.2\\n');
+  process.exit(0);
+}
+if (args.includes('--help')) {
+  process.stdout.write('pi coding agent --mode rpc\\n');
+  process.exit(0);
+}
+if (!args.includes('--mode')) {
+  process.exit(0);
+}
+if (process.env.OAR_PI_RPC_DIRECTORY) {
+  fs.writeFileSync(
+    path.join(process.env.OAR_PI_RPC_DIRECTORY, 'ready'),
+    JSON.stringify({ version: '1.5.2', modelRegistered: false })
+  );
+}
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('close', () => process.exit(0));
+process.on('SIGTERM', () => process.exit(0));
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'get_state') {
+    process.stdout.write(JSON.stringify({
+      type: 'response',
+      id: msg.id,
+      command: 'get_state',
+      success: true,
+      data: { sessionId: 'fake-pi-session', thinkingLevel: 'off' }
+    }) + '\\n');
+    return;
+  }
+  if (msg.type === 'get_available_models') {
+    process.stdout.write(JSON.stringify({
+      type: 'response',
+      id: msg.id,
+      command: 'get_available_models',
+      success: true,
+      data: {
+        models: [
+          { provider: 'custom-gw', id: 'cfg-vision', name: 'Cfg Vision', reasoning: false },
+          { provider: 'custom-gw', id: 'cfg-text', name: 'Cfg Text', reasoning: false },
+          { provider: 'amazon-bedrock', id: 'amazon.nova-2-lite-v1:0', name: 'Nova 2 Lite', reasoning: false },
+          { provider: 'amazon-bedrock', id: 'amazon.nova-micro-v1:0', name: 'Nova Micro', reasoning: false },
+          { provider: 'rpc-ext', id: 'rpc-vision', name: 'RPC Vision', reasoning: false, input: ['text', 'image'] },
+          { provider: 'rpc-ext', id: 'rpc-text', name: 'RPC Text', reasoning: false, input: ['text'] },
+          { provider: 'rpc-ext', id: 'rpc-unknown', name: 'RPC Unknown', reasoning: false }
+        ]
+      }
+    }) + '\\n');
+  }
+});
+`,
+      { mode: 0o755 }
+    );
+    chmodSync(fakePi, 0o755);
+
+    const db = new Database(':memory:');
+    for (const m of runtimeMigrations) {
+      for (const s of m.statements) db.exec(s);
+    }
+    const runtime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'runtime-data'),
+      piAgentDirectory: agentDir,
+      secretReader: { async read() { throw new Error('unused'); } },
+      authorizer: new LocalOwnerRuntimeAuthorizer()
+    });
+
+    try {
+      const pi = await runtime.installations.register({
+        executablePath: fakePi,
+        kind: 'pi'
+      });
+      const status = await runtime.nativeStatus.inspect({
+        runtimeId: pi.runtimeId,
+        providerId: 'rpc-ext'
+      });
+      const byKey = new Map(status.models.map((m) => [`${m.providerId}/${m.modelId}`, m]));
+
+      // Source 1 (models.json)
+      expect(byKey.get('custom-gw/cfg-vision')?.input).toEqual(['text', 'image']);
+      expect(byKey.get('custom-gw/cfg-text')?.input).toEqual(['text']);
+      // Source 2 (built-in @earendil-works/pi-coding-agent ModelRegistry)
+      expect(byKey.get('amazon-bedrock/amazon.nova-2-lite-v1:0')?.input).toEqual(['text', 'image']);
+      expect(byKey.get('amazon-bedrock/amazon.nova-micro-v1:0')?.input).toEqual(['text']);
+      // Source 3 (Pi RPC get_available_models fallback)
+      expect(byKey.get('rpc-ext/rpc-vision')?.input).toEqual(['text', 'image']);
+      expect(byKey.get('rpc-ext/rpc-text')?.input).toEqual(['text']);
+      // Authoritatively absent modality stays undefined (NEVER guessed!)
+      expect(byKey.get('rpc-ext/rpc-unknown')?.input).toBeUndefined();
+
+      // Model inspection also preserves authoritative input modalities without fabricating
+      const inspected = await runtime.models.inspect({
+        runtimeId: pi.runtimeId,
+        workspaceDirectory: workspaceDir,
+        scopeId: SCOPE_ID,
+        providerId: 'rpc-ext'
+      });
+      expect(inspected.status).toBe('observed');
+      const inspectedByKey = new Map(
+        inspected.models.map((m) => [`${m.providerId}/${m.modelId}`, m])
+      );
+      expect(inspectedByKey.get('rpc-ext/rpc-vision')?.input).toEqual(['text', 'image']);
+      expect(inspectedByKey.get('rpc-ext/rpc-text')?.input).toEqual(['text']);
+      expect(inspectedByKey.get('rpc-ext/rpc-unknown')?.input).toBeUndefined();
     } finally {
       await runtime.close();
       db.close();

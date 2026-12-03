@@ -6,8 +6,6 @@ import path from 'node:path';
 import type {
   CredentialVariable,
   ExecutableInstallation,
-  ListModelsResult,
-  ModelEntry,
   RuntimeCredentials
 } from '@botiverse/oar';
 
@@ -27,6 +25,9 @@ import { RuntimeModuleError } from '../errors.js';
 import type { RuntimeStore } from '../store.js';
 import {
   createDefaultOarRuntimeAdapter,
+  normalizeModelInputModalities,
+  type OarListModelsResult,
+  type OarModelEntry,
   type OarRuntimeAdapter
 } from './adapter.js';
 import {
@@ -164,7 +165,7 @@ export function selectCredentialEnvName(
 function evaluateSelection(
   requested: ModelSelection,
   models: readonly RuntimeModelSummary[],
-  rawEntries: readonly { readonly providerId: string; readonly modelId: string; readonly entry: ModelEntry }[]
+  rawEntries: readonly { readonly providerId: string; readonly modelId: string; readonly entry: OarModelEntry }[]
 ): RuntimeModelSelection {
   const providerObserved = rawEntries.some((item) => item.providerId === requested.providerId);
   if (!providerObserved) {
@@ -420,7 +421,7 @@ export class OarModelInspectionService implements RuntimeModelInspectionService 
     let scratchRoot: string | undefined;
     let listCwd = directory;
     let queryEnv: Record<string, string> = { ...envInfo.env };
-    let result: ListModelsResult | undefined;
+    let result: OarListModelsResult | undefined;
     try {
       if (injectedSecret !== undefined) {
         scratchRoot = await fs.mkdtemp(path.join(os.tmpdir(), `wb-oar-inspect-${kind}-`));
@@ -564,13 +565,15 @@ export class OarModelInspectionService implements RuntimeModelInspectionService 
       }
       const key = `${item.providerId}\0${item.modelId}`;
       if (!modelMap.has(key)) {
+        const input = normalizeModelInputModalities(item.entry.input);
         modelMap.set(key, {
           providerId: item.providerId,
           modelId: item.modelId,
           name: item.entry.displayName ?? item.modelId,
           variants: item.entry.effortLevels ? [...item.entry.effortLevels] : [],
           enabled,
-          nativeStatus: enabled ? 'active' : 'disabled'
+          nativeStatus: enabled ? 'active' : 'disabled',
+          ...(input === undefined ? {} : { input })
         });
       }
     }

@@ -15,6 +15,7 @@ import type {
 } from './contracts.js';
 import {
   defaultOarKnownFiles,
+  getOarRuntimeCatalogEntry,
   isOarRuntimeKind,
   listOarRuntimeCatalog,
   oarRuntimeKindForCommand
@@ -368,6 +369,7 @@ export class LocalRuntimeDiscovery implements RuntimeDiscoveryService {
       .map((candidate) => {
         const key = `${candidate.kind}\0${candidate.executablePath}`;
         const linked = registrationGroups.get(key);
+        const catalog = getOarRuntimeCatalogEntry(candidate.kind);
         return {
           kind: candidate.kind,
           executablePath: candidate.executablePath,
@@ -375,6 +377,14 @@ export class LocalRuntimeDiscovery implements RuntimeDiscoveryService {
           source: candidate.source,
           version: null,
           adapter: adapterFor(candidate.kind),
+          ...(catalog === undefined
+            ? {}
+            : {
+                brand: catalog.brand,
+                ...(catalog.suggestedMinVersion === undefined
+                  ? {}
+                  : { suggestedMinVersion: catalog.suggestedMinVersion })
+              }),
           ...(linked?.length === 1 ? { linkedRuntimeId: linked[0]!.runtimeId } : {})
         };
       });

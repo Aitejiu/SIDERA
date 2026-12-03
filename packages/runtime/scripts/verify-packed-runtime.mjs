@@ -487,6 +487,14 @@ try {
   };
   if (host.status !== 0) throw new Error('package host journeys failed');
   result.host.result = JSON.parse(host.stdout.trim().split('\n').at(-1));
+  if (
+    !Array.isArray(result.host.result?.tempCleanup?.tempEntriesAfterClose) ||
+    result.host.result.tempCleanup.tempEntriesAfterClose.length !== 0
+  ) {
+    throw new Error(
+      `Expected empty tempEntriesAfterClose after runtime.close(), got: ${JSON.stringify(result.host.result?.tempCleanup)}`
+    );
+  }
   result.result = 'PASS';
 } catch (error) {
   result.result = 'FAIL';

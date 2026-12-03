@@ -358,6 +358,10 @@ class FakeGateway implements RuntimeExecutionGateway {
   async moveSession(reference: NativeSessionRef): Promise<NativeSessionRef> {
     return reference;
   }
+
+  async summarizeUsage(): Promise<never> {
+    throw new Error('summarizeUsage not implemented in test double');
+  }
 }
 
 const fakeCatalog = {

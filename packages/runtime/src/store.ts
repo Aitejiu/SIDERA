@@ -8,6 +8,7 @@ import {
   type RuntimeUsageScopeBreakdown,
   type RuntimeUsageSummary
 } from './contracts.js';
+import { RuntimeModuleError } from './errors.js';
 
 export interface RuntimeStatement {
   run(...params: unknown[]): { changes: number };
@@ -2693,7 +2694,7 @@ export class RuntimeStore {
     days: number,
     nowIso: string
   ): RuntimeUsageSummary {
-    const endMs = Date.parse(nowIso);
+    const { epochMs: endMs, normalizedIso: windowEnd } = parseStrictIsoTimestamp(nowIso, 'now');
     const endDate = new Date(endMs);
     const endDayUtcStart = Date.UTC(
       endDate.getUTCFullYear(),
@@ -2702,15 +2703,53 @@ export class RuntimeStore {
     );
     const windowStartMs = endDayUtcStart - (days - 1) * 86_400_000;
     const windowStart = new Date(windowStartMs).toISOString();
-    const windowEnd = endDate.toISOString();
 
+    // Query 1a (executions table only): live claim counts & recency per scope across all history.
+    const activeRows = this.#db
+      .prepare(
+        `SELECT
+           scope_id,
+           COUNT(*) AS active_count,
+           MAX(updated_at) AS max_updated_at
+         FROM runtime_executions
+         WHERE runtime_id = ? AND claim_active = 1
+         GROUP BY scope_id`
+      )
+      .all(runtimeId);
+
+    const activeByScope = new Map<string, { readonly count: number; readonly maxUpdatedAt: string }>();
+    let activeExecutions = 0;
+    for (const rawRow of activeRows) {
+      const row = record(rawRow);
+      const scopeId = string(row.scope_id);
+      const count = number(row.active_count);
+      const maxUpdatedAt = string(row.max_updated_at);
+      if (count > 0) {
+        activeExecutions += count;
+        activeByScope.set(scopeId, { count, maxUpdatedAt });
+      }
+    }
+
+    // Query 1b (executions table only): overall lastActiveAt up to windowEnd.
+    const lastActiveRow = this.#db
+      .prepare(
+        `SELECT MAX(updated_at) AS last_active_at
+         FROM runtime_executions
+         WHERE runtime_id = ? AND created_at <= ?`
+      )
+      .get(runtimeId, windowEnd);
+    const rawLastActive =
+      lastActiveRow !== undefined ? record(lastActiveRow).last_active_at : null;
+    const lastActiveAt =
+      typeof rawLastActive === 'string' && rawLastActive !== '' ? rawLastActive : undefined;
+
+    // Query 2 (window-bounded): join ONLY the single latest MAX(sequence) usage event per in-window execution.
     const rows = this.#db
       .prepare(
         `SELECT
            e.execution_id,
            e.scope_id,
            e.state,
-           e.claim_active,
            e.requested_model_json,
            e.reported_model_json,
            e.created_at,
@@ -2726,9 +2765,11 @@ export class RuntimeStore {
             WHERE ev.execution_id = e.execution_id
               AND ev.kind = 'usage'
           )
-         WHERE e.runtime_id = ?`
+         WHERE e.runtime_id = ?
+           AND e.created_at >= ?
+           AND e.created_at <= ?`
       )
-      .all(runtimeId);
+      .all(runtimeId, windowStart, windowEnd);
 
     const utcDateKey = (ms: number): string => new Date(ms).toISOString().slice(0, 10);
 
@@ -2768,7 +2809,6 @@ export class RuntimeStore {
     interface MutableScope {
       readonly scopeId: string;
       executions: number;
-      activeExecutions: number;
       inputTokens: number;
       outputTokens: number;
       reasoningTokens: number;
@@ -2791,12 +2831,7 @@ export class RuntimeStore {
     }
 
     const scopeMap = new Map<string, MutableScope>();
-    const activeByScope = new Map<string, number>();
     const modelMap = new Map<string, MutableModel>();
-
-    let activeExecutions = 0;
-    let lastActiveAt: string | undefined;
-    let lastActiveMs = -Infinity;
 
     let totalExecutions = 0;
     let totalSucceeded = 0;
@@ -2813,24 +2848,10 @@ export class RuntimeStore {
       const row = record(rawRow);
       const scopeId = string(row.scope_id);
       const state = string(row.state);
-      const claimActive = number(row.claim_active) === 1;
       const createdAt = string(row.created_at);
       const updatedAt = string(row.updated_at);
       const createdMs = Date.parse(createdAt);
       const updatedMs = Date.parse(updatedAt);
-
-      if (claimActive) {
-        activeExecutions += 1;
-        activeByScope.set(scopeId, (activeByScope.get(scopeId) ?? 0) + 1);
-      }
-
-      if (Number.isFinite(createdMs) && createdMs <= endMs) {
-        const effectiveUpdatedMs = Number.isFinite(updatedMs) ? updatedMs : createdMs;
-        if (effectiveUpdatedMs > lastActiveMs) {
-          lastActiveMs = effectiveUpdatedMs;
-          lastActiveAt = updatedAt;
-        }
-      }
 
       if (!Number.isFinite(createdMs) || createdMs < windowStartMs || createdMs > endMs) {
         continue;
@@ -2873,7 +2894,6 @@ export class RuntimeStore {
         scopeEntry = {
           scopeId,
           executions: 0,
-          activeExecutions: 0,
           inputTokens: 0,
           outputTokens: 0,
           reasoningTokens: 0,
@@ -2948,23 +2968,51 @@ export class RuntimeStore {
       totalTokens: bucket.inputTokens + bucket.outputTokens
     }));
 
-    const byScope: RuntimeUsageScopeBreakdown[] = [...scopeMap.values()]
-      .map((entry) => ({
-        scopeId: entry.scopeId,
-        executions: entry.executions,
-        activeExecutions: activeByScope.get(entry.scopeId) ?? 0,
-        inputTokens: entry.inputTokens,
-        outputTokens: entry.outputTokens,
-        reasoningTokens: entry.reasoningTokens,
-        cacheReadTokens: entry.cacheReadTokens,
-        cacheWriteTokens: entry.cacheWriteTokens,
-        totalTokens: entry.inputTokens + entry.outputTokens,
-        lastUsedAt: entry.lastUsedAt
-      }))
+    const allScopeIds = new Set<string>([...scopeMap.keys(), ...activeByScope.keys()]);
+    const byScope: RuntimeUsageScopeBreakdown[] = [...allScopeIds]
+      .map((scopeId) => {
+        const entry = scopeMap.get(scopeId);
+        const active = activeByScope.get(scopeId);
+        const activeCount = active?.count ?? 0;
+        if (entry === undefined) {
+          return {
+            scopeId,
+            executions: 0,
+            activeExecutions: activeCount,
+            inputTokens: 0,
+            outputTokens: 0,
+            reasoningTokens: 0,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            totalTokens: 0,
+            lastUsedAt: active!.maxUpdatedAt
+          };
+        }
+        let lastUsedAt = entry.lastUsedAt;
+        if (active !== undefined) {
+          const activeMs = Date.parse(active.maxUpdatedAt);
+          if (Number.isFinite(activeMs) && activeMs > entry.lastUsedMs) {
+            lastUsedAt = active.maxUpdatedAt;
+          }
+        }
+        return {
+          scopeId: entry.scopeId,
+          executions: entry.executions,
+          activeExecutions: activeCount,
+          inputTokens: entry.inputTokens,
+          outputTokens: entry.outputTokens,
+          reasoningTokens: entry.reasoningTokens,
+          cacheReadTokens: entry.cacheReadTokens,
+          cacheWriteTokens: entry.cacheWriteTokens,
+          totalTokens: entry.inputTokens + entry.outputTokens,
+          lastUsedAt
+        };
+      })
       .sort(
         (left, right) =>
           right.totalTokens - left.totalTokens ||
           right.executions - left.executions ||
+          right.activeExecutions - left.activeExecutions ||
           left.scopeId.localeCompare(right.scopeId)
       );
 
@@ -3032,6 +3080,72 @@ export class RuntimeStore {
       updatedAt: string(row.updated_at)
     };
   }
+}
+
+const STRICT_ISO_TIMESTAMP_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/;
+
+/**
+ * Strictly validates an ISO-8601 timestamp carrying an explicit timezone (`Z` or `±HH:MM`)
+ * and verifies that the calendar date and offset components are real.
+ */
+export function parseStrictIsoTimestamp(
+  value: unknown,
+  fieldName = 'now'
+): { readonly epochMs: number; readonly normalizedIso: string } {
+  const fail = (): never => {
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      `'${fieldName}' must be an ISO-8601 timestamp with an explicit timezone.`,
+      'invalid_request'
+    );
+  };
+  if (typeof value !== 'string') return fail();
+  const match = STRICT_ISO_TIMESTAMP_PATTERN.exec(value);
+  if (match === null) return fail();
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const fraction = match[7] ?? '';
+  const tzToken = match[8]!;
+  const tzSign = match[9];
+  const tzHour = match[10] === undefined ? 0 : Number(match[10]);
+  const tzMinute = match[11] === undefined ? 0 : Number(match[11]);
+
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59 ||
+    tzHour > 23 ||
+    tzMinute > 59
+  ) {
+    fail();
+  }
+
+  // Verify the calendar date exists (e.g. rejects 2026-02-30 or 2025-02-29).
+  const checkDate = new Date(Date.UTC(year, month - 1, day));
+  if (
+    checkDate.getUTCFullYear() !== year ||
+    checkDate.getUTCMonth() !== month - 1 ||
+    checkDate.getUTCDate() !== day
+  ) {
+    fail();
+  }
+
+  const ms = fraction === '' ? 0 : Number(fraction.slice(0, 3).padEnd(3, '0'));
+  const offsetMinutes =
+    tzToken === 'Z' ? 0 : (tzSign === '+' ? 1 : -1) * (tzHour * 60 + tzMinute);
+  const epochMs =
+    Date.UTC(year, month - 1, day, hour, minute, second, ms) - offsetMinutes * 60_000;
+  if (!Number.isFinite(epochMs)) fail();
+  return { epochMs, normalizedIso: new Date(epochMs).toISOString() };
 }
 
 function nonNegativeTokenCount(value: unknown): number {

@@ -220,7 +220,7 @@ describe('OAR-3 runtime summarizeUsage contract', () => {
         data: { usage: { tokens: { input: 5000, output: 2000 } } }
       });
 
-      const summary = await runtime.executions.summarizeUsage!({
+      const summary = await runtime.executions.summarizeUsage({
         runtimeId: codex.runtimeId,
         days: 7,
         now
@@ -444,7 +444,7 @@ describe('OAR-3 runtime summarizeUsage contract', () => {
       const usageEvents = eventsPage.events.filter((e) => e.kind === 'usage');
       expect(usageEvents).toHaveLength(3);
 
-      const summary = await runtime.executions.summarizeUsage!({
+      const summary = await runtime.executions.summarizeUsage({
         runtimeId: codex.runtimeId,
         days: 7
       });
@@ -546,28 +546,41 @@ describe('OAR-3 runtime summarizeUsage contract', () => {
     try {
       // Unavailable gateway without DB/authorizer
       await expect(
-        unavailable.executions.summarizeUsage!({ runtimeId: randomUUID() })
+        unavailable.executions.summarizeUsage({ runtimeId: randomUUID() })
       ).rejects.toMatchObject({ code: 'runtime_unavailable', reasonCode: 'not_implemented' });
 
       // Invalid UUID / days / now rejected before store lookup
       await expect(
-        okRuntime.executions.summarizeUsage!({ runtimeId: 'not-a-uuid' })
+        okRuntime.executions.summarizeUsage({ runtimeId: 'not-a-uuid' })
       ).rejects.toMatchObject({ reasonCode: 'invalid_request' });
       for (const badDays of [0, -1, 366, 1.5, Number.NaN]) {
         await expect(
-          okRuntime.executions.summarizeUsage!({ runtimeId: randomUUID(), days: badDays })
+          okRuntime.executions.summarizeUsage({ runtimeId: randomUUID(), days: badDays })
         ).rejects.toMatchObject({ reasonCode: 'invalid_request' });
       }
-      await expect(
-        okRuntime.executions.summarizeUsage!({ runtimeId: randomUUID(), now: 'not-a-date' })
-      ).rejects.toMatchObject({ reasonCode: 'invalid_request' });
+      // R1-04: strictly reject non-ISO, timezone-less, impossible calendar, and out-of-range offset strings
+      for (const badNow of [
+        'not-a-date',
+        'Dec 4, 2026',
+        '2026-12-04',
+        '2026-12-04T12:00:00',
+        '2026-02-30T00:00:00Z',
+        '2025-02-29T00:00:00Z',
+        '2026-12-04T25:00:00Z',
+        '2026-12-04T12:00:00+25:00'
+      ]) {
+        await expect(
+          okRuntime.executions.summarizeUsage({ runtimeId: randomUUID(), now: badNow }),
+          `expected invalid_request for now=${badNow}`
+        ).rejects.toMatchObject({ reasonCode: 'invalid_request' });
+      }
 
       // Authorization fails closed BEFORE unregistered lookup
       await expect(
-        deniedRuntime.executions.summarizeUsage!({ runtimeId: randomUUID() })
+        deniedRuntime.executions.summarizeUsage({ runtimeId: randomUUID() })
       ).rejects.toBeInstanceOf(RuntimeModuleError);
       await expect(
-        deniedRuntime.executions.summarizeUsage!({ runtimeId: randomUUID() })
+        deniedRuntime.executions.summarizeUsage({ runtimeId: randomUUID() })
       ).rejects.toMatchObject({
         code: 'runtime_unavailable',
         reasonCode: 'runtime_preparation_denied'
@@ -575,12 +588,94 @@ describe('OAR-3 runtime summarizeUsage contract', () => {
 
       // Unregistered runtimeId -> 404 runtime_not_registered
       await expect(
-        okRuntime.executions.summarizeUsage!({ runtimeId: randomUUID() })
+        okRuntime.executions.summarizeUsage({ runtimeId: randomUUID() })
       ).rejects.toMatchObject({ code: 'runtime_not_found', reasonCode: 'runtime_not_registered' });
     } finally {
       await deniedRuntime.close();
       await okRuntime.close();
       await unavailable.close();
+      db.close();
+    }
+  });
+
+  it('R1-03 & R1-04: preserves pre-window active claims in byScope with zero window totals and normalizes explicit timezone offsets to UTC daily buckets', async () => {
+    const root = trackedDir('workbench-oar-usage-r2-');
+    const db = createDb();
+    const harness = createScriptedOarAdapter();
+    const runtime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'runtime'),
+      secretReader: { async read() { throw new Error('unused'); } },
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      oarAdapter: harness.adapter
+    });
+
+    try {
+      const codex = await runtime.installations.register({
+        executablePath: '/opt/codex',
+        kind: 'codex'
+      });
+
+      const longRunningScope = randomUUID();
+      // Execution started 10 days before 2026-12-03 UTC and STILL holds claim_active = 1
+      const preWindowActiveExec = randomUUID();
+      seedExecution(db, {
+        executionId: preWindowActiveExec,
+        runtimeId: codex.runtimeId,
+        scopeId: longRunningScope,
+        state: 'running',
+        claimActive: 1,
+        requestedModel: { providerId: 'openai', modelId: 'gpt-5-codex' },
+        createdAt: '2026-11-20T08:00:00.000Z',
+        updatedAt: '2026-12-03T18:00:00.000Z'
+      });
+      seedUsageEvent(db, {
+        executionId: preWindowActiveExec,
+        sequence: 1,
+        occurredAt: '2026-11-20T08:01:00.000Z',
+        data: { usage: { tokens: { input: 9999, output: 8888 } } }
+      });
+
+      // Explicit +08:00 timestamp -> 2026-12-04T02:30:00+08:00 === 2026-12-03T18:30:00.000Z (previous UTC day!)
+      const summary = await runtime.executions.summarizeUsage({
+        runtimeId: codex.runtimeId,
+        days: 7,
+        now: '2026-12-04T02:30:00+08:00'
+      });
+
+      expect(summary.windowEnd).toBe('2026-12-03T18:30:00.000Z');
+      expect(summary.windowStart).toBe('2026-11-27T00:00:00.000Z');
+      expect(summary.daily.map((d) => d.date)).toEqual([
+        '2026-11-27',
+        '2026-11-28',
+        '2026-11-29',
+        '2026-11-30',
+        '2026-12-01',
+        '2026-12-02',
+        '2026-12-03'
+      ]);
+      // Window totals exclude pre-window execution and its tokens
+      expect(summary.totals.executions).toBe(0);
+      expect(summary.totals.totalTokens).toBe(0);
+      // Global and per-scope live activeExecutions preserve the pre-window claim honestly
+      expect(summary.activeExecutions).toBe(1);
+      expect(summary.lastActiveAt).toBe('2026-12-03T18:00:00.000Z');
+      expect(summary.byScope).toEqual([
+        {
+          scopeId: longRunningScope,
+          executions: 0,
+          activeExecutions: 1,
+          inputTokens: 0,
+          outputTokens: 0,
+          reasoningTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          totalTokens: 0,
+          lastUsedAt: '2026-12-03T18:00:00.000Z'
+        }
+      ]);
+    } finally {
+      await runtime.close();
       db.close();
     }
   });

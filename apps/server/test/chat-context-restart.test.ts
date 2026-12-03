@@ -300,6 +300,10 @@ class ScriptedGateway implements RuntimeExecutionGateway {
   ): Promise<RuntimeSessionMoveVerification> {
     return { status: 'rejected', reasonCode: 'not_used' };
   }
+
+  async summarizeUsage(): Promise<never> {
+    throw new Error('summarizeUsage not implemented in test double');
+  }
 }
 
 function catalogMissing(): string[] {

@@ -10,6 +10,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   writeFileSync
@@ -184,7 +185,13 @@ async function discoveryAndVersionFloorRun() {
     existsSync(execMarker) ||
     !discoveredKinds.includes('codex') ||
     !discoveredKinds.includes('claude') ||
-    discovered.candidates.some((c) => c.version !== null || c.adapter.status !== 'available') ||
+    discovered.candidates.some(
+      (c) =>
+        c.version !== null ||
+        c.adapter.status !== 'available' ||
+        typeof c.brand?.name !== 'string' ||
+        c.brand.name.length === 0
+    ) ||
     discovered.candidates.some((c) => c.executablePath === realpathSync(projectCodex))
   ) {
     throw new Error(`Discovery invariants failed: ${JSON.stringify(discovered)}`);
@@ -779,10 +786,57 @@ async function securityDeniedRun() {
   }
 }
 
+function assertRuntimeTempCleanup() {
+  const resultEntries = {
+    inputImagesDirsChecked: [],
+    tempEntriesAfterClose: []
+  };
+  for (const dataRootDir of [
+    path.join(root, 'codex-journey', 'data'),
+    path.join(root, 'claude-resources', 'data'),
+    path.join(root, 'security-denied', 'data')
+  ]) {
+    const inputImagesDir = path.join(dataRootDir, 'input-images');
+    const remaining = existsSync(inputImagesDir) ? readdirSync(inputImagesDir) : [];
+    if (remaining.length > 0) {
+      throw new Error(
+        `Runtime input-images temp directory not cleaned (${inputImagesDir}): ${JSON.stringify(remaining)}`
+      );
+    }
+    resultEntries.inputImagesDirsChecked.push({
+      dir: path.relative(root, inputImagesDir),
+      exists: existsSync(inputImagesDir),
+      remaining
+    });
+  }
+  const isolatedTmp = process.env.TMPDIR ?? tmpdir();
+  const resolvedRoot = realpathSync(root);
+  const residualTmp = existsSync(isolatedTmp)
+    ? readdirSync(isolatedTmp).filter((name) => {
+        if (!/^(?:workbench-|oar-.*-mcp-|oar-pi-rpc-)/i.test(name)) return false;
+        const full = path.join(isolatedTmp, name);
+        try {
+          if (realpathSync(full) === resolvedRoot) return false;
+        } catch {
+          // ignore race
+        }
+        return true;
+      })
+    : [];
+  resultEntries.tempEntriesAfterClose = residualTmp;
+  if (residualTmp.length > 0) {
+    throw new Error(
+      `Runtime left residual temporary entries in isolated TMPDIR (${isolatedTmp}): ${JSON.stringify(residualTmp)}`
+    );
+  }
+  return resultEntries;
+}
+
 await discoveryAndVersionFloorRun();
 await codexFullJourneyRun();
 await claudeResourcesJourneyRun();
 observerSelfTestRun();
 await securityDeniedRun();
+result.tempCleanup = assertRuntimeTempCleanup();
 
 console.log(JSON.stringify(result));

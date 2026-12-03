@@ -780,7 +780,20 @@ describe('W04A runtime installation API', () => {
 function createFakeOarAdapter(options?: {
   readonly accountUsageByKind?: Partial<Record<OarRuntimeKind, unknown>>;
   readonly authStatusByKind?: Partial<Record<OarRuntimeKind, unknown>>;
-  readonly modelsByKind?: Partial<Record<OarRuntimeKind, { kind: 'ok'; models: Array<{ id: string; displayName?: string }> }>>;
+  readonly modelsByKind?: Partial<
+    Record<
+      OarRuntimeKind,
+      {
+        kind: 'ok';
+        models: Array<{
+          id: string;
+          displayName?: string;
+          provider?: { id: string; displayName?: string };
+          input?: readonly ('text' | 'image')[];
+        }>;
+      }
+    >
+  >;
   readonly startedTurns?: Array<{ kind: OarRuntimeKind; text: string; images?: readonly unknown[] }>;
 }): OarRuntimeAdapter {
   const startedTurns = options?.startedTurns ?? [];
@@ -816,6 +829,9 @@ function createFakeOarAdapter(options?: {
         return { kind: 'unknown', reason: 'external_env_credentials' };
       }
       return { kind: 'logged_out', reason: 'not_logged_in' };
+    },
+    async providers() {
+      return [];
     },
     async listModels(kind) {
       if (options?.modelsByKind?.[kind] !== undefined) {
@@ -920,7 +936,11 @@ describe('OAR-3 server integration: 14 CLIs, dynamic images, accountUsage, login
         expect(match, `expected candidate for ${entry.kind}`).toMatchObject({
           kind: entry.kind,
           version: null,
-          adapter: { status: 'available' }
+          adapter: { status: 'available' },
+          brand: { name: entry.brand.name },
+          ...(entry.suggestedMinVersion === undefined
+            ? {}
+            : { suggestedMinVersion: entry.suggestedMinVersion })
         });
       }
 
@@ -1140,11 +1160,55 @@ describe('OAR-3 server integration: 14 CLIs, dynamic images, accountUsage, login
     expect(startedTurns.some((t) => t.kind === 'codex')).toBe(true);
     expect(startedTurns.some((t) => t.kind === 'qwen')).toBe(false);
 
-    // Pi & Claude per-model model.input checks via createWorkbenchModules
-    const dataDir2 = temporaryDirectory();
+    // Real OarNativeStatusService projection (ZERO mock on nativeStatus.inspect!) for Pi & Claude
+    const piAgentDir = path.join(temporaryDirectory(), 'pi-agent');
+    mkdirSync(piAgentDir, { recursive: true });
+    const piModalityAdapter = createFakeOarAdapter({
+      modelsByKind: {
+        pi: {
+          kind: 'ok',
+          models: [
+            {
+              id: 'openai/vision-model',
+              provider: { id: 'openai' },
+              displayName: 'Vision Model',
+              input: ['text', 'image']
+            },
+            {
+              id: 'openai/text-only',
+              provider: { id: 'openai' },
+              displayName: 'Text Only',
+              input: ['text']
+            },
+            {
+              id: 'openai/unreported-model',
+              provider: { id: 'openai' },
+              displayName: 'Unreported Model'
+            }
+          ]
+        },
+        claude: {
+          kind: 'ok',
+          models: [
+            {
+              id: 'claude-text-only',
+              provider: { id: 'anthropic' },
+              displayName: 'Claude Text Only',
+              input: ['text']
+            },
+            {
+              id: 'claude-default',
+              provider: { id: 'anthropic' },
+              displayName: 'Claude Default'
+            }
+          ]
+        }
+      }
+    });
     const wbDb = await createWorkbenchApp({
-      dataDir: dataDir2,
-      runtimeOarAdapter: adapter
+      dataDir: temporaryDirectory(),
+      runtimePiAgentDirectory: piAgentDir,
+      runtimeOarAdapter: piModalityAdapter
     });
     openApps.push(wbDb);
     const piReg = await wbDb.modules.runtime.installations.register({
@@ -1157,34 +1221,8 @@ describe('OAR-3 server integration: 14 CLIs, dynamic images, accountUsage, login
     });
     const piId = piReg.runtimeId;
     const claudeId = claudeReg.runtimeId;
-    const inspectedModels = new Map<string, Array<{ providerId: string; modelId: string; input?: string[] }>>([
-      [
-        piId,
-        [
-          { providerId: 'openai', modelId: 'vision-model', input: ['text', 'image'] },
-          { providerId: 'openai', modelId: 'text-only', input: ['text'] },
-          { providerId: 'openai', modelId: 'unreported-model' }
-        ]
-      ],
-      [
-        claudeId,
-        [
-          { providerId: 'anthropic', modelId: 'claude-text-only', input: ['text'] },
-          { providerId: 'anthropic', modelId: 'claude-default' }
-        ]
-      ]
-    ]);
-    vi.spyOn(wbDb.modules.runtime.nativeStatus, 'inspect').mockImplementation(
-      async ({ runtimeId: id }) => ({
-        runtimeId: id,
-        executablePath: id === piId ? '/opt/pi' : '/opt/claude',
-        executableVersion: '2.0.0',
-        checkedAt: '2026-12-04T00:00:00.000Z',
-        models: inspectedModels.get(id) ?? []
-      })
-    );
 
-    // Inspect chat capability through the real composed wbDb modules (Pi & Claude model.input branches)
+    // Inspect chat capability through real createWorkbenchModules + real OarNativeStatusService
     const piCfg = await wbDb.modules.catalog.service.createRuntimeConfig({
       name: 'pi-cfg',
       runtimeId: piId,
@@ -1221,33 +1259,173 @@ describe('OAR-3 server integration: 14 CLIs, dynamic images, accountUsage, login
       instructions: 'claude text'
     });
 
-    async function submitPngViaService(roleId: string): Promise<string> {
-      const chat = await wbDb.modules.chat.service.create({ roleId, title: 'cap-test' });
-      const att = await wbDb.modules.chat.service.stageAttachment(chat.chatId, {
-        clientUploadId: randomUUID(),
-        filename: 'pixel.png',
-        contentType: 'image/png',
-        body: (async function* () {
-          yield png;
-        })()
+    async function submitPngViaHttp(
+      targetApp: WorkbenchApp,
+      roleId: string
+    ): Promise<{ status: number; reasonCode?: string }> {
+      const chatRes = await inject(targetApp, 'POST', '/api/chats', { roleId, title: 'cap-http' });
+      expect(chatRes.statusCode).toBe(201);
+      const chatId = chatRes.json().data.chatId as string;
+      const upload = await targetApp.app.inject({
+        method: 'POST',
+        url: `/api/chats/${chatId}/attachments`,
+        headers: {
+          host: '127.0.0.1',
+          'content-type': 'application/octet-stream',
+          'x-client-upload-id': randomUUID(),
+          'x-filename': encodeURIComponent('pixel.png')
+        },
+        payload: png
       });
-      try {
-        await wbDb.modules.chat.service.submit(chat.chatId, {
-          inputId: randomUUID(),
-          kind: 'message',
-          text: '',
-          attachmentIds: [att.attachmentId]
-        });
-        return 'accepted';
-      } catch (error) {
-        return (error as { reasonCode?: string }).reasonCode ?? 'error';
-      }
+      expect(upload.statusCode).toBe(201);
+      const attachmentId = upload.json().data.attachmentId as string;
+      const res = await inject(targetApp, 'POST', `/api/chats/${chatId}/inputs`, {
+        inputId: randomUUID(),
+        kind: 'message',
+        text: '',
+        attachmentIds: [attachmentId]
+      });
+      const body = res.json();
+      return {
+        status: res.statusCode,
+        reasonCode: typeof body?.error === 'string' ? body.error : undefined
+      };
     }
 
-    expect(await submitPngViaService(piVisionRole.roleId)).toBe('accepted');
-    expect(await submitPngViaService(piTextRole.roleId)).toBe('attachment_image_unsupported');
-    expect(await submitPngViaService(piUnknownRole.roleId)).toBe('attachment_image_unsupported');
-    expect(await submitPngViaService(claudeTextRole.roleId)).toBe('attachment_image_unsupported');
+    expect(await submitPngViaHttp(wbDb, piVisionRole.roleId)).toEqual({
+      status: 202,
+      reasonCode: undefined
+    });
+    expect(await submitPngViaHttp(wbDb, piTextRole.roleId)).toEqual({
+      status: 400,
+      reasonCode: 'attachment_image_unsupported'
+    });
+    expect(await submitPngViaHttp(wbDb, piUnknownRole.roleId)).toEqual({
+      status: 400,
+      reasonCode: 'attachment_image_unsupported'
+    });
+    expect(await submitPngViaHttp(wbDb, claudeTextRole.roleId)).toEqual({
+      status: 400,
+      reasonCode: 'attachment_image_unsupported'
+    });
+
+    // End-to-end production DefaultOarRuntimeAdapter check (NO fake adapter, NO spy!) with synthetic Pi RPC CLI
+    const realPiRoot = temporaryDirectory();
+    const realPiAgentDir = path.join(realPiRoot, 'pi-agent');
+    mkdirSync(realPiAgentDir, { recursive: true });
+    writeFileSync(
+      path.join(realPiAgentDir, 'models.json'),
+      JSON.stringify({
+        providers: {
+          'local-gw': {
+            models: [{ id: 'gw-vision', input: ['text', 'image'] }]
+          }
+        }
+      })
+    );
+    const fakePiBin = path.join(realPiRoot, 'pi');
+    writeFileSync(
+      fakePiBin,
+      `#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+const args = process.argv.slice(2);
+if (args.includes('--version') || args.includes('-v')) { process.stdout.write('1.5.2\\n'); process.exit(0); }
+if (args.includes('--help')) { process.stdout.write('pi coding agent --mode rpc\\n'); process.exit(0); }
+if (!args.includes('--mode')) { process.exit(0); }
+if (process.env.OAR_PI_RPC_DIRECTORY) {
+  fs.writeFileSync(
+    path.join(process.env.OAR_PI_RPC_DIRECTORY, 'ready'),
+    JSON.stringify({ version: '1.5.2', modelRegistered: false })
+  );
+}
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('close', () => process.exit(0));
+process.on('SIGTERM', () => process.exit(0));
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'get_state') {
+    process.stdout.write(JSON.stringify({
+      type: 'response',
+      id: msg.id,
+      command: 'get_state',
+      success: true,
+      data: { sessionId: 'fake-pi-session', thinkingLevel: 'off' }
+    }) + '\\n');
+    return;
+  }
+  if (msg.type === 'get_available_models') {
+    process.stdout.write(JSON.stringify({
+      type: 'response',
+      id: msg.id,
+      command: 'get_available_models',
+      success: true,
+      data: {
+        models: [
+          { provider: 'local-gw', id: 'gw-vision', name: 'GW Vision', reasoning: false },
+          { provider: 'rpc-only', id: 'rpc-text', name: 'RPC Text', reasoning: false, input: ['text'] },
+          { provider: 'rpc-only', id: 'rpc-missing', name: 'RPC Missing', reasoning: false }
+        ]
+      }
+    }) + '\\n');
+  }
+});
+`,
+      { mode: 0o755 }
+    );
+    chmodSync(fakePiBin, 0o755);
+
+    const realPiApp = await createWorkbenchApp({
+      dataDir: path.join(realPiRoot, 'data'),
+      runtimePiAgentDirectory: realPiAgentDir
+    });
+    openApps.push(realPiApp);
+    const realPiReg = await inject(realPiApp, 'POST', '/api/runtimes', {
+      executablePath: fakePiBin,
+      kind: 'pi'
+    });
+    expect(realPiReg.statusCode).toBe(201);
+    const realPiId = realPiReg.json().data.runtimeId as string;
+
+    const realPiCfg = await realPiApp.modules.catalog.service.createRuntimeConfig({
+      name: 'real-pi-cfg',
+      runtimeId: realPiId,
+      authSource: 'native_current',
+      model: { providerId: 'local-gw', modelId: 'gw-vision' }
+    });
+    const realPiVisionRole = await realPiApp.modules.catalog.service.createRole({
+      name: 'real-pi-vision',
+      runtimeConfigId: realPiCfg.runtimeConfigId,
+      instructions: 'vision',
+      model: { providerId: 'local-gw', modelId: 'gw-vision' }
+    });
+    const realPiTextRole = await realPiApp.modules.catalog.service.createRole({
+      name: 'real-pi-text',
+      runtimeConfigId: realPiCfg.runtimeConfigId,
+      instructions: 'text',
+      model: { providerId: 'rpc-only', modelId: 'rpc-text' }
+    });
+    const realPiMissingRole = await realPiApp.modules.catalog.service.createRole({
+      name: 'real-pi-missing',
+      runtimeConfigId: realPiCfg.runtimeConfigId,
+      instructions: 'missing',
+      model: { providerId: 'rpc-only', modelId: 'rpc-missing' }
+    });
+
+    expect(await submitPngViaHttp(realPiApp, realPiVisionRole.roleId)).toEqual({
+      status: 202,
+      reasonCode: undefined
+    });
+    expect(await submitPngViaHttp(realPiApp, realPiTextRole.roleId)).toEqual({
+      status: 400,
+      reasonCode: 'attachment_image_unsupported'
+    });
+    expect(await submitPngViaHttp(realPiApp, realPiMissingRole.roleId)).toEqual({
+      status: 400,
+      reasonCode: 'attachment_image_unsupported'
+    });
   });
 
   it('serves GET /api/runtimes/:runtimeId/usage?days=7|30|90 with deduplicated tokens, linkedRoles (bound + active + historical), and strict 400/404 validation', async () => {
@@ -1487,5 +1665,101 @@ describe('OAR-3 server integration: 14 CLIs, dynamic images, accountUsage, login
     // Unregistered UUID -> 404
     const missing = await inject(workbench, 'GET', `/api/runtimes/${randomUUID()}/usage?days=7`);
     expect(missing.statusCode).toBe(404);
+  });
+
+  it('R1-03: reports pre-window active execution claim accurately in both byScope and linkedRoles with zero window totals', async () => {
+    const adapter = createFakeOarAdapter();
+    const workbench = await createWorkbenchApp({
+      dataDir: temporaryDirectory(),
+      runtimeOarAdapter: adapter
+    });
+    openApps.push(workbench);
+
+    const reg = await inject(workbench, 'POST', '/api/runtimes', {
+      executablePath: '/opt/codex',
+      kind: 'codex'
+    });
+    expect(reg.statusCode).toBe(201);
+    const runtimeId = reg.json().data.runtimeId as string;
+
+    const cfgRes = await inject(workbench, 'POST', '/api/runtime-configs', {
+      name: 'codex-long-run',
+      runtimeId,
+      authSource: 'native_current',
+      model: { providerId: 'openai', modelId: 'gpt-5-codex' }
+    });
+    expect(cfgRes.statusCode).toBe(201);
+    const runtimeConfigId = cfgRes.json().data.runtimeConfigId as string;
+
+    const roleRes = await inject(workbench, 'POST', '/api/roles', {
+      name: 'Long Runner',
+      runtimeConfigId,
+      instructions: 'long run'
+    });
+    expect(roleRes.statusCode).toBe(201);
+    const roleId = roleRes.json().data.roleId as string;
+
+    // Seed a single execution started 10 days ago that STILL holds claim_active = 1
+    const tenDaysAgo = new Date(Date.now() - 10 * 86_400_000).toISOString();
+    const recentlyUpdated = new Date(Date.now() - 60_000).toISOString();
+    const execId = randomUUID();
+    workbench.database.db
+      .prepare(
+        `INSERT INTO runtime_executions
+         (execution_id, operation_id, runtime_id, scope_id, state,
+          requested_model_json, reported_model_json, last_event_sequence, claim_active,
+          created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'running', ?, NULL, 1, 1, ?, ?)`
+      )
+      .run(
+        execId,
+        randomUUID(),
+        runtimeId,
+        roleId,
+        JSON.stringify({ providerId: 'openai', modelId: 'gpt-5-codex' }),
+        tenDaysAgo,
+        recentlyUpdated
+      );
+    workbench.database.db
+      .prepare(
+        `INSERT INTO runtime_execution_events (execution_id, sequence, kind, occurred_at, data_json)
+         VALUES (?, 1, 'usage', ?, ?)`
+      )
+      .run(execId, tenDaysAgo, JSON.stringify({ usage: { tokens: { input: 5000, output: 1000 } } }));
+
+    const res = await inject(workbench, 'GET', `/api/runtimes/${runtimeId}/usage?days=7`);
+    expect(res.statusCode).toBe(200);
+    const data = res.json().data;
+    expect(data.totals.executions).toBe(0);
+    expect(data.totals.totalTokens).toBe(0);
+    expect(data.activeExecutions).toBe(1);
+    expect(data.byScope).toEqual([
+      {
+        scopeId: roleId,
+        executions: 0,
+        activeExecutions: 1,
+        inputTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        totalTokens: 0,
+        lastUsedAt: recentlyUpdated
+      }
+    ]);
+    expect(data.linkedRoles).toEqual([
+      {
+        roleId,
+        name: 'Long Runner',
+        boundToRuntime: true,
+        authSource: 'native_current',
+        model: { providerId: 'openai', modelId: 'gpt-5-codex' },
+        executions: 0,
+        activeExecutions: 1,
+        totalTokens: 0,
+        tokenShare: null,
+        lastUsedAt: recentlyUpdated
+      }
+    ]);
   });
 });

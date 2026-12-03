@@ -126,7 +126,7 @@ export interface RuntimeExecutionGateway {
     request: RuntimeSessionMoveVerificationRequest
   ): Promise<RuntimeSessionMoveVerification>;
   /** Read-only per-runtime execution and token usage summary owned by Runtime. */
-  summarizeUsage?(request: RuntimeUsageSummaryRequest): Promise<RuntimeUsageSummary>;
+  summarizeUsage(request: RuntimeUsageSummaryRequest): Promise<RuntimeUsageSummary>;
 }
 
 export interface RuntimeModule {

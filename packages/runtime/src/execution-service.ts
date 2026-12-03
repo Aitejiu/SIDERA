@@ -49,11 +49,12 @@ import {
   stableHash,
   type OarLiveSessionHandle
 } from './oar/session-service.js';
-import type {
-  RuntimeExecutionEventRow,
-  RuntimeExecutionRow,
-  RuntimeOperationRow,
-  RuntimeStore
+import {
+  parseStrictIsoTimestamp,
+  type RuntimeExecutionEventRow,
+  type RuntimeExecutionRow,
+  type RuntimeOperationRow,
+  type RuntimeStore
 } from './store.js';
 
 const UUID_PATTERN =
@@ -2736,14 +2737,8 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         'invalid_request'
       );
     }
-    const nowIso = request.now ?? this.#now();
-    if (typeof nowIso !== 'string' || !Number.isFinite(Date.parse(nowIso))) {
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        "'now' must be a valid ISO timestamp.",
-        'invalid_request'
-      );
-    }
+    const rawNow = request.now ?? this.#now();
+    const { normalizedIso: nowIso } = parseStrictIsoTimestamp(rawNow, 'now');
     this.#authorizer.authorize('runtime.usage', {
       actor: 'local-owner',
       scopeId: request.runtimeId,

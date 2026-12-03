@@ -36,6 +36,9 @@ const usageRequestShape: RuntimeUsageSummaryRequest = {
   days: 30
 };
 const usageSummaryShape: RuntimeUsageSummary | undefined = undefined;
+const summarizeUsageFn: (
+  request: RuntimeUsageSummaryRequest
+) => Promise<RuntimeUsageSummary> = module.executions.summarizeUsage.bind(module.executions);
 const validatedSkill = validateSkillPackage({
   format: 'workbench-skill-v1',
   files: [
@@ -57,6 +60,7 @@ void database;
 void requestShape;
 void usageRequestShape;
 void usageSummaryShape;
+void summarizeUsageFn;
 console.log(JSON.stringify({
   version,
   schemaVersion,

@@ -543,8 +543,45 @@ describe('local runtime discovery', () => {
       kind: 'claude',
       source: 'mac_app_bundle',
       version: null,
-      adapter: { status: 'available' }
+      adapter: { status: 'available' },
+      brand: { name: 'Claude Code' }
     });
+    expect(claudeCandidate?.suggestedMinVersion).toBeTruthy();
+    expect(() => realpathSync(sentinel)).toThrow();
+  });
+
+  it('R1-02: projects static brand and suggestedMinVersion on passive discovery candidates without executing binaries', async () => {
+    const root = temporaryDirectory();
+    const home = path.join(root, 'home');
+    const bin = path.join(root, 'bin');
+    const sentinel = path.join(root, 'MUST_NOT_RUN');
+    mkdirSync(bin, { recursive: true });
+    for (const cmd of ['codex', 'claude', 'opencode', 'pi', 'dsh']) {
+      const target = path.join(bin, cmd);
+      writeFileSync(target, `#!/bin/sh\necho ran > ${JSON.stringify(sentinel)}\n`, { mode: 0o755 });
+      chmodSync(target, 0o755);
+    }
+
+    const result = await discovery({
+      platform: 'darwin',
+      homeDirectory: home,
+      projectDirectory: path.join(root, 'project'),
+      env: { HOME: home, PATH: bin },
+      knownLocations: [],
+      knownFiles: [],
+      loginShellResolver: async () => ({ paths: {}, attempted: false })
+    }).discover();
+
+    expect(result.status).toBe('complete');
+    for (const kind of ['codex', 'claude', 'opencode', 'pi', 'dsh'] as const) {
+      const found = result.candidates.find((item) => item.kind === kind);
+      expect(found, `candidate for ${kind}`).toBeDefined();
+      expect(found?.version).toBeNull();
+      expect(typeof found?.brand?.name).toBe('string');
+      expect(found!.brand!.name.length).toBeGreaterThan(0);
+    }
+    const codexCandidate = result.candidates.find((item) => item.kind === 'codex');
+    expect(codexCandidate?.suggestedMinVersion).toBeTruthy();
     expect(() => realpathSync(sentinel)).toThrow();
   });
 });

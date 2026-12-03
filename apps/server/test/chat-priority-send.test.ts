@@ -475,6 +475,10 @@ class PriorityGateway implements RuntimeExecutionGateway {
     }
     return { status: 'unresolved', reasonCode: 'fixture_move_unconfirmed' };
   }
+
+  async summarizeUsage(): Promise<never> {
+    throw new Error('summarizeUsage not implemented in test double');
+  }
 }
 
 async function app(

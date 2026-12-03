@@ -306,6 +306,10 @@ class ApprovalGateway implements RuntimeExecutionGateway {
   ): Promise<RuntimeSessionMoveVerification> {
     return { status: 'unresolved', reasonCode: 'not_used' };
   }
+
+  async summarizeUsage(): Promise<never> {
+    throw new Error('summarizeUsage not implemented in test double');
+  }
 }
 
 function openChatHandle(dataDir = temporaryDirectory()): DatabaseHandle {

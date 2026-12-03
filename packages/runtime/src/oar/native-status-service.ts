@@ -5,7 +5,6 @@ import type {
   AccountUsageSnapshot,
   AuthStatus,
   ExecutableInstallation,
-  ListModelsResult,
   ModelEntry,
   ProviderAuthStatus
 } from '@botiverse/oar';
@@ -28,6 +27,8 @@ import { authorizeNativeLogin } from '../login-authorization.js';
 import type { RuntimeStore } from '../store.js';
 import {
   createDefaultOarRuntimeAdapter,
+  normalizeModelInputModalities,
+  type OarListModelsResult,
   type OarRuntimeAdapter
 } from './adapter.js';
 import {
@@ -156,7 +157,7 @@ export function normalizeOarModelIdentity(
 }
 
 function projectNativeModels(
-  result: ListModelsResult | undefined,
+  result: OarListModelsResult | undefined,
   catalog: OarRuntimeCatalogEntry
 ): RuntimeNativeModel[] {
   if (result === undefined || result.kind !== 'ok') return [];
@@ -166,6 +167,7 @@ function projectNativeModels(
     const { providerId, modelId } = normalizeOarModelIdentity(entry, catalog.defaultProviderId);
     const key = `${providerId}\0${modelId}`;
     if (unique.has(key)) continue;
+    const input = normalizeModelInputModalities(entry.input);
     unique.set(key, {
       providerId,
       modelId,
@@ -174,6 +176,7 @@ function projectNativeModels(
       ...(entry.effortLevels !== undefined && entry.effortLevels.length > 0
         ? { efforts: [...entry.effortLevels] }
         : {}),
+      ...(input === undefined ? {} : { input }),
       catalogSource: 'live',
       ...(entry.default === true ? { isDefault: true } : {})
     });
@@ -195,7 +198,7 @@ function mapNativeAuth(options: {
   readonly authStatus?: AuthStatus;
   readonly providers?: readonly ProviderAuthStatus[];
   readonly providersFailed?: boolean;
-  readonly listModels?: ListModelsResult;
+  readonly listModels?: OarListModelsResult;
   readonly models: readonly RuntimeNativeModel[];
   readonly accountUsage?: AccountUsageSnapshot;
 }): RuntimeNativeAuthState {
@@ -743,7 +746,7 @@ export class OarNativeStatusService implements RuntimeNativeStatusService {
           : { kind: 'unknown', detail: 'auth_query_failed' };
       const providers: readonly ProviderAuthStatus[] | undefined =
         providersResult.status === 'fulfilled' ? providersResult.value : undefined;
-      const listModels: ListModelsResult | undefined =
+      const listModels: OarListModelsResult | undefined =
         modelsResult.status === 'fulfilled' ? modelsResult.value : undefined;
       const rawAccountUsage: AccountUsageSnapshot | undefined =
         usageResult.status === 'fulfilled' ? usageResult.value : undefined;

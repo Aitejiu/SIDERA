@@ -356,6 +356,10 @@ export interface RuntimeDiscoveryCandidate {
   /** Only a version actually verified by this operation; discovery does not run every binary. */
   readonly version: string | null;
   readonly adapter: RuntimeDiscoveryAdapter;
+  /** Static non-secret brand metadata from the runtime catalog (zero execution). */
+  readonly brand?: RuntimeBrandInfo;
+  /** Static non-secret suggested minimum version from the runtime catalog (zero execution). */
+  readonly suggestedMinVersion?: string;
   /** Set only when exactly one registered installation has this canonical path. */
   readonly linkedRuntimeId?: Uuid;
 }
@@ -520,6 +524,8 @@ export interface RuntimeModelSummary {
   readonly variants: readonly string[];
   readonly enabled: boolean;
   readonly nativeStatus: string;
+  /** Authoritative input modalities when reported by the runtime; omitted when unknown. */
+  readonly input?: readonly ('text' | 'image')[];
 }
 
 export interface RuntimeModelSelection {
