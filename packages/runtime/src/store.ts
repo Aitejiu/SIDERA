@@ -1,7 +1,12 @@
-import type {
-  ModelSelection,
-  RuntimeInstallation,
-  RuntimePreparationResourceSnapshot
+import {
+  WORKBENCH_CONTRACT_VERSION,
+  type ModelSelection,
+  type RuntimeInstallation,
+  type RuntimePreparationResourceSnapshot,
+  type RuntimeUsageDailyBucket,
+  type RuntimeUsageModelBreakdown,
+  type RuntimeUsageScopeBreakdown,
+  type RuntimeUsageSummary
 } from './contracts.js';
 
 export interface RuntimeStatement {
@@ -2676,6 +2681,344 @@ export class RuntimeStore {
     };
   }
 
+  /**
+   * OAR-3: Read-only per-runtime execution and token usage aggregation owned strictly
+   * by `@workbench/runtime`. For each `execution_id`, joins ONLY the single latest
+   * `kind = 'usage'` event (`MAX(sequence)`) so progressive cumulative usage events
+   * are never double-counted, and computes `totalTokens = inputTokens + outputTokens`
+   * per `@botiverse/oar` `TokenTotals` semantics.
+   */
+  summarizeRuntimeUsage(
+    runtimeId: string,
+    days: number,
+    nowIso: string
+  ): RuntimeUsageSummary {
+    const endMs = Date.parse(nowIso);
+    const endDate = new Date(endMs);
+    const endDayUtcStart = Date.UTC(
+      endDate.getUTCFullYear(),
+      endDate.getUTCMonth(),
+      endDate.getUTCDate()
+    );
+    const windowStartMs = endDayUtcStart - (days - 1) * 86_400_000;
+    const windowStart = new Date(windowStartMs).toISOString();
+    const windowEnd = endDate.toISOString();
+
+    const rows = this.#db
+      .prepare(
+        `SELECT
+           e.execution_id,
+           e.scope_id,
+           e.state,
+           e.claim_active,
+           e.requested_model_json,
+           e.reported_model_json,
+           e.created_at,
+           e.updated_at,
+           u.data_json AS latest_usage_json
+         FROM runtime_executions e
+         LEFT JOIN runtime_execution_events u
+           ON u.execution_id = e.execution_id
+          AND u.kind = 'usage'
+          AND u.sequence = (
+            SELECT MAX(ev.sequence)
+            FROM runtime_execution_events ev
+            WHERE ev.execution_id = e.execution_id
+              AND ev.kind = 'usage'
+          )
+         WHERE e.runtime_id = ?`
+      )
+      .all(runtimeId);
+
+    const utcDateKey = (ms: number): string => new Date(ms).toISOString().slice(0, 10);
+
+    interface MutableDaily {
+      readonly date: string;
+      executions: number;
+      succeeded: number;
+      failed: number;
+      interrupted: number;
+      inputTokens: number;
+      outputTokens: number;
+      reasoningTokens: number;
+      cacheReadTokens: number;
+      cacheWriteTokens: number;
+    }
+
+    const dailyBuckets: MutableDaily[] = [];
+    const dailyByDate = new Map<string, MutableDaily>();
+    for (let offset = 0; offset < days; offset += 1) {
+      const date = utcDateKey(windowStartMs + offset * 86_400_000);
+      const bucket: MutableDaily = {
+        date,
+        executions: 0,
+        succeeded: 0,
+        failed: 0,
+        interrupted: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0
+      };
+      dailyBuckets.push(bucket);
+      dailyByDate.set(date, bucket);
+    }
+
+    interface MutableScope {
+      readonly scopeId: string;
+      executions: number;
+      activeExecutions: number;
+      inputTokens: number;
+      outputTokens: number;
+      reasoningTokens: number;
+      cacheReadTokens: number;
+      cacheWriteTokens: number;
+      lastUsedAt: string;
+      lastUsedMs: number;
+    }
+
+    interface MutableModel {
+      readonly providerId: string;
+      readonly modelId: string;
+      readonly variant?: string;
+      executions: number;
+      inputTokens: number;
+      outputTokens: number;
+      reasoningTokens: number;
+      cacheReadTokens: number;
+      cacheWriteTokens: number;
+    }
+
+    const scopeMap = new Map<string, MutableScope>();
+    const activeByScope = new Map<string, number>();
+    const modelMap = new Map<string, MutableModel>();
+
+    let activeExecutions = 0;
+    let lastActiveAt: string | undefined;
+    let lastActiveMs = -Infinity;
+
+    let totalExecutions = 0;
+    let totalSucceeded = 0;
+    let totalFailed = 0;
+    let totalInterrupted = 0;
+    let totalRunning = 0;
+    let totalInput = 0;
+    let totalOutput = 0;
+    let totalReasoning = 0;
+    let totalCacheRead = 0;
+    let totalCacheWrite = 0;
+
+    for (const rawRow of rows) {
+      const row = record(rawRow);
+      const scopeId = string(row.scope_id);
+      const state = string(row.state);
+      const claimActive = number(row.claim_active) === 1;
+      const createdAt = string(row.created_at);
+      const updatedAt = string(row.updated_at);
+      const createdMs = Date.parse(createdAt);
+      const updatedMs = Date.parse(updatedAt);
+
+      if (claimActive) {
+        activeExecutions += 1;
+        activeByScope.set(scopeId, (activeByScope.get(scopeId) ?? 0) + 1);
+      }
+
+      if (Number.isFinite(createdMs) && createdMs <= endMs) {
+        const effectiveUpdatedMs = Number.isFinite(updatedMs) ? updatedMs : createdMs;
+        if (effectiveUpdatedMs > lastActiveMs) {
+          lastActiveMs = effectiveUpdatedMs;
+          lastActiveAt = updatedAt;
+        }
+      }
+
+      if (!Number.isFinite(createdMs) || createdMs < windowStartMs || createdMs > endMs) {
+        continue;
+      }
+
+      const tokens = parseUsageEventTokens(
+        typeof row.latest_usage_json === 'string' ? row.latest_usage_json : null
+      );
+
+      totalExecutions += 1;
+      if (state === 'succeeded') totalSucceeded += 1;
+      else if (state === 'failed') totalFailed += 1;
+      else if (state === 'interrupted') totalInterrupted += 1;
+      else if (state === 'preparing' || state === 'running' || state === 'waiting') {
+        totalRunning += 1;
+      }
+
+      totalInput += tokens.inputTokens;
+      totalOutput += tokens.outputTokens;
+      totalReasoning += tokens.reasoningTokens;
+      totalCacheRead += tokens.cacheReadTokens;
+      totalCacheWrite += tokens.cacheWriteTokens;
+
+      const dayBucket = dailyByDate.get(utcDateKey(createdMs));
+      if (dayBucket !== undefined) {
+        dayBucket.executions += 1;
+        if (state === 'succeeded') dayBucket.succeeded += 1;
+        else if (state === 'failed') dayBucket.failed += 1;
+        else if (state === 'interrupted') dayBucket.interrupted += 1;
+        dayBucket.inputTokens += tokens.inputTokens;
+        dayBucket.outputTokens += tokens.outputTokens;
+        dayBucket.reasoningTokens += tokens.reasoningTokens;
+        dayBucket.cacheReadTokens += tokens.cacheReadTokens;
+        dayBucket.cacheWriteTokens += tokens.cacheWriteTokens;
+      }
+
+      const effectiveScopeMs = Number.isFinite(updatedMs) ? updatedMs : createdMs;
+      let scopeEntry = scopeMap.get(scopeId);
+      if (scopeEntry === undefined) {
+        scopeEntry = {
+          scopeId,
+          executions: 0,
+          activeExecutions: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          reasoningTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          lastUsedAt: updatedAt,
+          lastUsedMs: effectiveScopeMs
+        };
+        scopeMap.set(scopeId, scopeEntry);
+      }
+      scopeEntry.executions += 1;
+      scopeEntry.inputTokens += tokens.inputTokens;
+      scopeEntry.outputTokens += tokens.outputTokens;
+      scopeEntry.reasoningTokens += tokens.reasoningTokens;
+      scopeEntry.cacheReadTokens += tokens.cacheReadTokens;
+      scopeEntry.cacheWriteTokens += tokens.cacheWriteTokens;
+      if (effectiveScopeMs >= scopeEntry.lastUsedMs) {
+        scopeEntry.lastUsedMs = effectiveScopeMs;
+        scopeEntry.lastUsedAt = updatedAt;
+      }
+
+      const model =
+        parseModelSelectionJson(
+          typeof row.reported_model_json === 'string' ? row.reported_model_json : null
+        ) ??
+        parseModelSelectionJson(
+          typeof row.requested_model_json === 'string' ? row.requested_model_json : null
+        );
+      if (model !== undefined) {
+        const modelKey = JSON.stringify([model.providerId, model.modelId, model.variant ?? null]);
+        let modelEntry = modelMap.get(modelKey);
+        if (modelEntry === undefined) {
+          modelEntry = {
+            providerId: model.providerId,
+            modelId: model.modelId,
+            ...(model.variant === undefined ? {} : { variant: model.variant }),
+            executions: 0,
+            inputTokens: 0,
+            outputTokens: 0,
+            reasoningTokens: 0,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0
+          };
+          modelMap.set(modelKey, modelEntry);
+        }
+        modelEntry.executions += 1;
+        modelEntry.inputTokens += tokens.inputTokens;
+        modelEntry.outputTokens += tokens.outputTokens;
+        modelEntry.reasoningTokens += tokens.reasoningTokens;
+        modelEntry.cacheReadTokens += tokens.cacheReadTokens;
+        modelEntry.cacheWriteTokens += tokens.cacheWriteTokens;
+      }
+    }
+
+    const totalTokens = totalInput + totalOutput;
+    const terminalCount = totalSucceeded + totalFailed + totalInterrupted;
+    const successRate = terminalCount > 0 ? totalSucceeded / terminalCount : null;
+    const cacheHitRate =
+      totalInput > 0 ? Math.min(1, Math.max(0, totalCacheRead / totalInput)) : null;
+
+    const daily: RuntimeUsageDailyBucket[] = dailyBuckets.map((bucket) => ({
+      date: bucket.date,
+      executions: bucket.executions,
+      succeeded: bucket.succeeded,
+      failed: bucket.failed,
+      interrupted: bucket.interrupted,
+      inputTokens: bucket.inputTokens,
+      outputTokens: bucket.outputTokens,
+      reasoningTokens: bucket.reasoningTokens,
+      cacheReadTokens: bucket.cacheReadTokens,
+      cacheWriteTokens: bucket.cacheWriteTokens,
+      totalTokens: bucket.inputTokens + bucket.outputTokens
+    }));
+
+    const byScope: RuntimeUsageScopeBreakdown[] = [...scopeMap.values()]
+      .map((entry) => ({
+        scopeId: entry.scopeId,
+        executions: entry.executions,
+        activeExecutions: activeByScope.get(entry.scopeId) ?? 0,
+        inputTokens: entry.inputTokens,
+        outputTokens: entry.outputTokens,
+        reasoningTokens: entry.reasoningTokens,
+        cacheReadTokens: entry.cacheReadTokens,
+        cacheWriteTokens: entry.cacheWriteTokens,
+        totalTokens: entry.inputTokens + entry.outputTokens,
+        lastUsedAt: entry.lastUsedAt
+      }))
+      .sort(
+        (left, right) =>
+          right.totalTokens - left.totalTokens ||
+          right.executions - left.executions ||
+          left.scopeId.localeCompare(right.scopeId)
+      );
+
+    const byModel: RuntimeUsageModelBreakdown[] = [...modelMap.values()]
+      .map((entry) => ({
+        providerId: entry.providerId,
+        modelId: entry.modelId,
+        ...(entry.variant === undefined ? {} : { variant: entry.variant }),
+        executions: entry.executions,
+        inputTokens: entry.inputTokens,
+        outputTokens: entry.outputTokens,
+        reasoningTokens: entry.reasoningTokens,
+        cacheReadTokens: entry.cacheReadTokens,
+        cacheWriteTokens: entry.cacheWriteTokens,
+        totalTokens: entry.inputTokens + entry.outputTokens
+      }))
+      .sort(
+        (left, right) =>
+          right.totalTokens - left.totalTokens ||
+          right.executions - left.executions ||
+          left.providerId.localeCompare(right.providerId) ||
+          left.modelId.localeCompare(right.modelId) ||
+          (left.variant ?? '').localeCompare(right.variant ?? '')
+      );
+
+    return {
+      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      runtimeId,
+      days,
+      windowStart,
+      windowEnd,
+      ...(lastActiveAt === undefined ? {} : { lastActiveAt }),
+      activeExecutions,
+      totals: {
+        executions: totalExecutions,
+        succeeded: totalSucceeded,
+        failed: totalFailed,
+        interrupted: totalInterrupted,
+        running: totalRunning,
+        successRate,
+        inputTokens: totalInput,
+        outputTokens: totalOutput,
+        reasoningTokens: totalReasoning,
+        cacheReadTokens: totalCacheRead,
+        cacheWriteTokens: totalCacheWrite,
+        totalTokens,
+        cacheHitRate
+      },
+      daily,
+      byScope,
+      byModel
+    };
+  }
+
   #approval(row: Record<string, unknown>): RuntimeApprovalRow {
     return {
       executionId: string(row.execution_id),
@@ -2688,6 +3031,101 @@ export class RuntimeStore {
       createdAt: string(row.created_at),
       updatedAt: string(row.updated_at)
     };
+  }
+}
+
+function nonNegativeTokenCount(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseUsageEventTokens(dataJson: string | null): {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly reasoningTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+} {
+  if (dataJson === null) {
+    return {
+      inputTokens: 0,
+      outputTokens: 0,
+      reasoningTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0
+    };
+  }
+  try {
+    const parsed: unknown = JSON.parse(dataJson);
+    if (!isPlainRecord(parsed)) {
+      return {
+        inputTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0
+      };
+    }
+    const nested =
+      isPlainRecord(parsed.usage) && isPlainRecord(parsed.usage.tokens)
+        ? parsed.usage.tokens
+        : undefined;
+    const nestedCache = nested !== undefined && isPlainRecord(nested.cache) ? nested.cache : undefined;
+    const legacyCache = isPlainRecord(parsed.cache) ? parsed.cache : undefined;
+    return {
+      inputTokens: nonNegativeTokenCount(nested?.input ?? parsed.input ?? parsed.inputTokens),
+      outputTokens: nonNegativeTokenCount(nested?.output ?? parsed.output ?? parsed.outputTokens),
+      reasoningTokens: nonNegativeTokenCount(
+        nested?.reasoning ?? parsed.reasoning ?? parsed.reasoningTokens
+      ),
+      cacheReadTokens: nonNegativeTokenCount(
+        nested?.cacheRead ??
+          nestedCache?.read ??
+          parsed.cacheRead ??
+          parsed.cacheReadTokens ??
+          legacyCache?.read
+      ),
+      cacheWriteTokens: nonNegativeTokenCount(
+        nested?.cacheWrite ??
+          nestedCache?.write ??
+          parsed.cacheWrite ??
+          parsed.cacheWriteTokens ??
+          legacyCache?.write
+      )
+    };
+  } catch {
+    return {
+      inputTokens: 0,
+      outputTokens: 0,
+      reasoningTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0
+    };
+  }
+}
+
+function parseModelSelectionJson(raw: string | null): ModelSelection | undefined {
+  if (raw === null) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isPlainRecord(parsed)) return undefined;
+    const providerId = typeof parsed.providerId === 'string' ? parsed.providerId.trim() : '';
+    const modelId = typeof parsed.modelId === 'string' ? parsed.modelId.trim() : '';
+    if (providerId === '' || modelId === '') return undefined;
+    const variant =
+      typeof parsed.variant === 'string' && parsed.variant.trim() !== ''
+        ? parsed.variant.trim()
+        : undefined;
+    return {
+      providerId,
+      modelId,
+      ...(variant === undefined ? {} : { variant })
+    };
+  } catch {
+    return undefined;
   }
 }
 

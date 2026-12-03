@@ -156,4 +156,64 @@ describe('foreground terminal login host', () => {
     });
     expect(spawn).not.toHaveBeenCalled();
   });
+
+  it('spawns OAR CLI login plans across multiple runtimes with only the scoped non-secret env', async () => {
+    const cases: RuntimeNativeLoginPlan[] = [
+      {
+        runtimeId: '33333333-3333-4333-8333-333333333333',
+        providerId: 'openai',
+        executablePath: '/opt/codex',
+        argv: ['login'],
+        env: { PATH: '/usr/bin:/bin', CODEX_HOME: '/tmp/codex-home' },
+        cwd: '/tmp',
+        display: "CODEX_HOME='/tmp/codex-home' '/opt/codex' login"
+      },
+      {
+        runtimeId: '44444444-4444-4444-8444-444444444444',
+        providerId: 'anthropic',
+        executablePath: '/opt/claude',
+        argv: ['auth', 'login'],
+        env: { PATH: '/usr/bin:/bin', CLAUDE_CONFIG_DIR: '/tmp/claude-cfg' },
+        cwd: '/tmp',
+        display: "CLAUDE_CONFIG_DIR='/tmp/claude-cfg' '/opt/claude' auth login"
+      },
+      {
+        runtimeId: '55555555-5555-4555-8555-555555555555',
+        providerId: 'moonshot',
+        executablePath: '/opt/kimi',
+        argv: ['login'],
+        env: { PATH: '/usr/bin:/bin', HOME: '/tmp/kimi-home' },
+        cwd: '/tmp',
+        display: "'/opt/kimi' login"
+      }
+    ];
+
+    for (const loginPlan of cases) {
+      const emitter = new EventEmitter();
+      const child = {
+        once: (event: string, listener: (...args: unknown[]) => void) => emitter.once(event, listener),
+        on: (event: string, listener: (...args: unknown[]) => void) => emitter.on(event, listener),
+        kill: vi.fn()
+      };
+      const spawn = vi.fn(() => child);
+      const host = new ForegroundTerminalLoginHost({
+        interactive: true,
+        spawnImpl: spawn as never
+      });
+      const opened = host.open(loginPlan);
+      setImmediate(() => emitter.emit('spawn'));
+      await expect(opened).resolves.toEqual({ status: 'opened' });
+      expect(spawn).toHaveBeenCalledWith(
+        loginPlan.executablePath,
+        loginPlan.argv,
+        expect.objectContaining({
+          env: loginPlan.env,
+          shell: false,
+          stdio: 'inherit'
+        })
+      );
+      emitter.emit('exit', 0);
+      await host.close();
+    }
+  });
 });

@@ -23,6 +23,7 @@ import {
   createRuntimeModule,
   LocalOwnerRuntimeAuthorizer,
   type HerdrCoreTransport,
+  type OarRuntimeAdapter,
   type RuntimeAdapter,
   type RuntimeAuthorizer,
   type RuntimeDatabase,
@@ -60,6 +61,8 @@ export interface CreateWorkbenchModulesOptions {
   readonly runtimeClaudeEnvironment?: Readonly<Record<string, string>>;
   readonly runtimePiAgentDirectory?: string;
   readonly runtimePiEnvironment?: Readonly<Record<string, string>>;
+  readonly runtimeEnvironmentOverrides?: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  readonly runtimeOarAdapter?: OarRuntimeAdapter;
   readonly runtimeHerdrCoreExecutablePath?: string | null;
   readonly runtimeInteractiveTerminalTransport?: HerdrCoreTransport;
   readonly runtimeInteractiveTerminalLeaseGraceMs?: number;
@@ -217,6 +220,12 @@ export function createWorkbenchModules(
     ...(options.runtimePiEnvironment === undefined
       ? {}
       : { piEnvironment: options.runtimePiEnvironment }),
+    ...(options.runtimeEnvironmentOverrides === undefined
+      ? {}
+      : { runtimeEnvironmentOverrides: options.runtimeEnvironmentOverrides }),
+    ...(options.runtimeOarAdapter === undefined
+      ? {}
+      : { oarAdapter: options.runtimeOarAdapter }),
     ...(options.runtimeHerdrCoreExecutablePath === undefined
       ? {}
       : { herdrCoreExecutablePath: options.runtimeHerdrCoreExecutablePath }),
@@ -279,20 +288,47 @@ export function createWorkbenchModules(
                 const installation = await runtime.installations.describe(
                   request.runtimeId
                 );
-                if (installation.kind !== 'pi') return 'unsupported' as const;
-                const status = await runtime.nativeStatus.inspect({
-                  runtimeId: request.runtimeId,
-                  providerId: request.providerId
-                });
-                const model = status.models.find(
-                  (candidate) =>
-                    candidate.providerId === request.providerId &&
-                    candidate.modelId === request.modelId
-                );
-                if (model?.input === undefined) return 'unknown' as const;
-                return model.input.includes('image')
-                  ? ('supported' as const)
-                  : ('unsupported' as const);
+                if (installation.capabilities.execution?.status !== 'supported') {
+                  return 'unsupported' as const;
+                }
+                const imagesCap = installation.capabilities.execution?.constraints?.images;
+                if (imagesCap !== true) {
+                  return 'unsupported' as const;
+                }
+                if (installation.kind === 'pi') {
+                  const status = await runtime.nativeStatus.inspect({
+                    runtimeId: request.runtimeId,
+                    providerId: request.providerId
+                  });
+                  const model = status.models.find(
+                    (candidate) =>
+                      candidate.providerId === request.providerId &&
+                      candidate.modelId === request.modelId
+                  );
+                  if (model?.input === undefined) return 'unknown' as const;
+                  return model.input.includes('image')
+                    ? ('supported' as const)
+                    : ('unsupported' as const);
+                }
+                try {
+                  const status = await runtime.nativeStatus.inspect({
+                    runtimeId: request.runtimeId,
+                    providerId: request.providerId
+                  });
+                  const model = status.models.find(
+                    (candidate) =>
+                      candidate.providerId === request.providerId &&
+                      candidate.modelId === request.modelId
+                  );
+                  if (model?.input !== undefined) {
+                    return model.input.includes('image')
+                      ? ('supported' as const)
+                      : ('unsupported' as const);
+                  }
+                } catch {
+                  // Fall back to runtime-level capability when model-level input metadata is unavailable.
+                }
+                return 'supported' as const;
               } catch {
                 return 'unknown' as const;
               }

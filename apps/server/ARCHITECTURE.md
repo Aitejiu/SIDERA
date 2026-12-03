@@ -1,6 +1,6 @@
 # 产品入口 apps/server
 
-更新：2026-11-28（W13-C2 Chat explicit context restart）。公共包 `@workbench/server`。
+更新：2026-12-04（OAR-3：动态图片能力装配、`GET /api/runtimes/:runtimeId/usage` 用量路由与 14 类 OAR CLI 联调）。公共包 `@workbench/server`。
 
 ## 所有权
 
@@ -8,7 +8,7 @@
 
 ## 装配
 
-`createWorkbenchModules()` 创建 runtime/catalog/chat 三个公开模块。Catalog 生产默认注入 `LocalOwnerResourceAuthorizer`，并把 `dataDir/catalog-resources` 作为 catalog-owned resourceRoot；未注入 root 的 headless 宿主仍可读元数据，正文操作明确 `resource_store_unavailable`。Catalog 生产默认按宿主平台选择本地凭据来源与适配器：Linux 使用显式 `linux_secret_service`/Secret Service，macOS 使用 `macos_keychain`；显式注入 `catalogSecretStore` 时保持旧 `macos_keychain` 默认，可用 `catalogLocalCredentialSource` 明确覆盖。基础 catalog 工厂本身不探测 OS 或打开后端。`createWorkbenchApp({ dataDir, webDistDir })`：
+`createWorkbenchModules()` 创建 runtime/catalog/chat 三个公开模块（支持可选透传 `runtimeEnvironmentOverrides` 与 `runtimeOarAdapter`，便于测试与嵌入式宿主注入受控环境或 OAR 适配桩）。Catalog 生产默认注入 `LocalOwnerResourceAuthorizer`，并把 `dataDir/catalog-resources` 作为 catalog-owned resourceRoot；未注入 root 的 headless 宿主仍可读元数据，正文操作明确 `resource_store_unavailable`。Catalog 生产默认按宿主平台选择本地凭据来源与适配器：Linux 使用显式 `linux_secret_service`/Secret Service，macOS 使用 `macos_keychain`；显式注入 `catalogSecretStore` 时保持旧 `macos_keychain` 默认，可用 `catalogLocalCredentialSource` 明确覆盖。基础 catalog 工厂本身不探测 OS 或打开后端。`createWorkbenchApp({ dataDir, webDistDir })`：
 
 1. 在独立 `workbench.service-lock.sqlite3` 上持有 SQLite EXCLUSIVE 事务作为单服务写入锁；忙即拒绝，进程退出由 SQLite/OS 释放，不做 PID 租约或陈旧文件抢占。
 2. 打开 `workbench.sqlite3`，先读取 `PRAGMA user_version` 做版本预检；较新版本直接拒绝，不改 journal 模式、schema、版本或数据。
@@ -29,14 +29,16 @@
 ## 配置/角色/凭据 HTTP
 
 Host 通过 `WORKBENCH_SHOW_PROJECT_ROOTS_IN_COMPOSER=1` 显式允许 composer 显示已配置项目根的绝对路径（默认关闭；只返回根，不枚举子目录/文件、不扩大移动或读授权）。`GET /api/chats/:chatId/directory-suggestions` 是其唯一只读暴露，响应 `cache-control: no-store`。
-聊天输入可带有序 `projectRefs: [{relativePath,lineStart?,lineEnd?}]` 与 `attachmentIds`（1 起始、包含两端；附件按选择顺序），服务在受理时读取并通过 `GET /api/chats/:chatId/project-context` 暴露该聊天是否有读授权。`kind: 'directory_command'` 复用同一个 `POST /api/chats/:chatId/inputs` 有序入口；HTTP 层不解析路径、不移动目录，只映射 Chat 公开 service。`POST /api/chats/:chatId/local-commands` 是 `/help`/`/status` 的薄 Chat 本地控制路由，接受且仅接受 `{commandId,text}`，不解析/派发 Runtime；查询、记录和幂等属于 Chat service，错误沿用同一 400/404/409/503 映射。`POST /api/chats/:chatId/context-restart` 是显式上下文分界的薄映射，只接受 `{operationId,expectedRevision,expectedNativeSessionRef,expectedDirectory,unavailableInputId}`；准入、Runtime/Catalog 只读核对、原子分界、幂等和错误都留在 Chat service，HTTP 不写 ref、不派发、不访问 Native。附件走精确的 `POST /api/chats/:chatId/attachments` octet-stream 路由，使用独立 100 MiB parser 和流计数；Chat 的 PNG 受理前能力检查复用 Runtime native status 的模型 input 事实；其他写路由仍只接受 JSON。POST/PATCH 的 `text` 必须是 JSON 字符串；显式 `''` 只与非空引用一起合法，缺失/null/number/object 在服务前拒绝。引用只在授权根与聊天目录的交集内解析，使用同 fd 的常规文件检查、O_NONBLOCK/O_NOFOLLOW_ANY 与字节预算；不接受绝对路径、目录、设备、管道、二进制或越界行号。
+聊天输入可带有序 `projectRefs: [{relativePath,lineStart?,lineEnd?}]` 与 `attachmentIds`（1 起始、包含两端；附件按选择顺序），服务在受理时读取并通过 `GET /api/chats/:chatId/project-context` 暴露该聊天是否有读授权。`kind: 'directory_command'` 复用同一个 `POST /api/chats/:chatId/inputs` 有序入口；HTTP 层不解析路径、不移动目录，只映射 Chat 公开 service。`POST /api/chats/:chatId/local-commands` 是 `/help`/`/status` 的薄 Chat 本地控制路由，接受且仅接受 `{commandId,text}`，不解析/派发 Runtime；查询、记录和幂等属于 Chat service，错误沿用同一 400/404/409/503 映射。`POST /api/chats/:chatId/context-restart` 是显式上下文分界的薄映射，只接受 `{operationId,expectedRevision,expectedNativeSessionRef,expectedDirectory,unavailableInputId}`；准入、Runtime/Catalog 只读核对、原子分界、幂等和错误都留在 Chat service，HTTP 不写 ref、不派发、不访问 Native。附件走精确的 `POST /api/chats/:chatId/attachments` octet-stream 路由，使用独立 100 MiB parser 和流计数；Chat 的 PNG 受理前能力检查动态读取所选安装的 `capabilities.execution.status` 与 `capabilities.execution.constraints.images`（未声明 `images: true` 的运行时直接拒绝；`pi` 保持逐模型 `model.input` 检查，其余 `images: true` 运行时优先匹配 `nativeStatus.inspect` 返回的 `model.input` 并在模型目录未提供细粒度 `input` 时按运行时能力放行）；其他写路由仍只接受 JSON。POST/PATCH 的 `text` 必须是 JSON 字符串；显式 `''` 只与非空引用一起合法，缺失/null/number/object 在服务前拒绝。引用只在授权根与聊天目录的交集内解析，使用同 fd 的常规文件检查、O_NONBLOCK/O_NOFOLLOW_ANY 与字节预算；不接受绝对路径、目录、设备、管道、二进制或越界行号。
 
 同源 `/api` 路由只映射 catalog 公开入口：
 
 - `/api/runtime-configs`、`/api/roles`、`/api/resources` 的列表、创建、读取、修改（`expectedRevision`）和归档。
 - `/api/roles/:id/resolve` 返回有效设置、来源、scopeId、配置修订与 missing。
 - `/api/credentials` 元数据列表/创建（含 immutable `usage: model-provider|mcp`）；`PUT /api/credentials/:id/secret` 轮换；`POST /api/credentials/:id/revoke`。Runtime secret-read 目的 `mcp` 先核对捕获 roleRevision、精确 resourceRef 和定义中的 credentialId，再读 vault。来源与宿主支持的本地来源不符时在元数据/后端操作前拒绝；响应和日志不含秘密原文。Linux 固定 Secret Service，不回退 keyutils/auto；真实宿主安装/解锁/持久读写在阶段 B 验证。
-- `/api/runtimes` 显式登记/列出/读取本机 OpenCode 安装；登记只探测版本，不拉起 server。Native preparation/Session 的 headless 入口在 runtime 包；W04B 执行、operation、events、停止/审批/核对/恢复及权限路由薄映射已实现，合同见 docs/api/runtime.md。
+- `/api/runtimes` 显式登记/列出/读取本机 14 类 OAR CLI 安装（含非秘密 `brand` 与 `suggestedMinVersion`）；登记只探测安装与版本，不拉起会话；`/api/runtimes/:runtimeId/auth-status` 透传非秘密状态、`accountUsage` 配额窗口及可选 `loginAction`（外部凭据型运行时如 `dsh` 无原生登录动作）。
+- `GET /api/runtimes/:runtimeId/usage?days=7|30|90` 是只读用量汇总薄映射：严守“一个事实一个所有者”，`apps/server` 不查询 `runtime_*` SQLite 表，只调用 `RuntimeExecutionGateway.summarizeUsage({ runtimeId, days })`（默认 `days = 30`，非法天数或未知查询参数返回 HTTP 400，未注册安装返回 HTTP 404），并在 `CatalogModule` 可用时仅经公开 `catalog.service.listRoles({ includeArchived: true })` 与 `catalog.service.listRuntimeConfigs({ includeArchived: true })` 投影 `linkedRoles`（包含当前绑定到该安装的角色及窗口内产生过执行的历史/重绑角色，附带 `boundToRuntime`、`authSource`、`model`、`executions`、`activeExecutions`、`totalTokens`、`tokenShare` 与 `lastUsedAt`）。
+- Native preparation/Session 的 headless 入口在 runtime 包；执行、operation、events、停止/审批/核对/恢复、用量汇总及权限路由薄映射已实现，合同见 [Runtime API](../../docs/api/runtime.md)。
 - `POST /api/runtimes/:runtimeId/model-inspection` 是 W07 A1 的显式 metadata 检查薄映射；body 只含 workspaceDirectory、scopeId、可选 provider/model/variant/credentialId，调用 Runtime `models.inspect`，不创建 Session/prompt，响应无 secret/原生原始字段。
 - `GET /api/preparations/:preparationId/resources` 是 W08 A2 的只读薄映射；调用 Runtime `nativeSessions.getPreparationResources`，只读已存在 preparation 的非秘密 snapshot 与仍 managed 的 owned Native metadata，不 reader/vault/spawn/reconnect。
 - 所有写请求要求真实的 loopback socket peer、精确 loopback Host；若带 Origin 必须是本机 loopback，且使用 `application/json`；跨站/非 JSON 写入在解析前拒绝。`X-Forwarded-For` 不参与判断；读取请求不受写入限制。

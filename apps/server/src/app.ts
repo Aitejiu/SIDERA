@@ -21,6 +21,7 @@ import {
   RuntimeModuleError,
   WORKBENCH_CONTRACT_VERSION,
   type HerdrCoreTransport,
+  type OarRuntimeAdapter,
   type RuntimeAdapter,
   type RuntimeDatabase,
   type RuntimeExecutionGateway
@@ -66,6 +67,8 @@ export interface CreateWorkbenchAppOptions {
   readonly runtimeClaudeEnvironment?: Readonly<Record<string, string>>;
   readonly runtimePiAgentDirectory?: string;
   readonly runtimePiEnvironment?: Readonly<Record<string, string>>;
+  readonly runtimeEnvironmentOverrides?: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  readonly runtimeOarAdapter?: OarRuntimeAdapter;
   readonly runtimeHerdrCoreExecutablePath?: string | null;
   readonly runtimeInteractiveTerminalTransport?: HerdrCoreTransport;
   readonly runtimeInteractiveTerminalLeaseGraceMs?: number;
@@ -325,6 +328,12 @@ export async function createWorkbenchApp(
         ...(options.runtimePiEnvironment === undefined
           ? {}
           : { runtimePiEnvironment: options.runtimePiEnvironment }),
+        ...(options.runtimeEnvironmentOverrides === undefined
+          ? {}
+          : { runtimeEnvironmentOverrides: options.runtimeEnvironmentOverrides }),
+        ...(options.runtimeOarAdapter === undefined
+          ? {}
+          : { runtimeOarAdapter: options.runtimeOarAdapter }),
         ...(options.runtimeHerdrCoreExecutablePath === undefined
           ? {}
           : { runtimeHerdrCoreExecutablePath: options.runtimeHerdrCoreExecutablePath }),
@@ -368,7 +377,8 @@ export async function createWorkbenchApp(
     registerRuntimeRoutes(
       app,
       openedModules.runtime,
-      loginHost
+      loginHost,
+      openedModules.catalog
     );
     registerExecutionRoutes(app, openedModules.runtime);
     interactiveTerminalStreams = registerInteractiveTerminalRoutes(app, openedModules.runtime);

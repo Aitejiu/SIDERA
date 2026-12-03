@@ -1,6 +1,6 @@
 # Runtime 接入模块
 
-更新：2026-12-04（OAR-2 全量完成：14 类 CLI 会话与执行统一切换至 `@botiverse/oar@0.143.0`、`SessionOptions.mcpServers` + `serveMcpTools` 按需 Skill 交付上线，并彻底删除旧四套手写协议/服务代码；`OAR-3` 留待服务端用量聚合与包外验证更新）。公共包 `@workbench/runtime`。
+更新：2026-12-04（OAR-3 完成：`@workbench/runtime` 只读 `summarizeUsage` 聚合能力上线、包外离线打包验证 `verify-packed-runtime.mjs` 适配 `@botiverse/oar@0.143.0` 全量传递依赖与 14 类 CLI 旅程、构建前清理旧 `dist` 并同步公开架构与 API 契约）。公共包 `@workbench/runtime`。
 
 ## 所有权
 
@@ -12,7 +12,7 @@
 
 - `createRuntimeModule(options)`：不打开数据库、不读凭据、不探测原生安装、不启动进程。
 - `RuntimeRegistry.list()` / `describe(runtimeId)`：静态注册的 Runtime 描述和能力。
-- `RuntimeExecutionGateway`：`start`、`getOperation`、`observe`、`events`、`interrupt`、`replyApproval`、`reconcile`、可选 `reconcileExisting`、`moveSession`、`verifySessionMove`。聊天与无聊天宿主共用这一个入口；`reconcileExisting` 是启动核对用的严格无启动路径，只使用当前 manager 中已核实存在且身份匹配的 owned 原进程，不创建 facade/进程/Session、不读凭据、不 prompt/stop/wake；无端口/身份不可证/持续读取失败保留原持久身份和 claim 并记 unknown，关闭或执行身份换代后的迟到响应不写入。显式 `reconcile` 与 HTTP 路由保持原语义。`moveSession` 保留 legacy 两参数入口；`moveSessionForAttempt` 把 Chat operationId 作为非授权 attempt 身份与独立 reservation 一起保存，Runtime 按真实 POST 前后阶段返回 confirmed/refused/unresolved。成功 completion 与目录、reservation 清理同事务写一条 latest move receipt；新 reservation 原子 supersede 旧 receipt。`verifySessionMove` 先授权，再只接受原 attempt 的精确 pending reservation 或精确 completion receipt，返回窄 move 事实；目录相等/同 from-target/旧无绑定行/迟到 attempt 都不能确认，不发送 mutation、不返回通用 Session DTO。
+- `RuntimeExecutionGateway`：`start`、`getOperation`、`observe`、`events`、`interrupt`、`replyApproval`、`reconcile`、可选 `reconcileExisting`、`summarizeUsage`、`moveSession`、`verifySessionMove`。聊天与无聊天宿主共用这一个入口；`summarizeUsage(request)` 是 OAR-3 新增的只读用量聚合入口（动作 `runtime.usage`，先授权、校验 `runtimeId` UUID 与 `days` 范围 `1..365`、核实安装已注册，再由 `RuntimeStore` 仅按单个 `execution_id` 内 `kind = 'usage'` 且 `MAX(sequence)` 的最新累计事件去重汇总，`totalTokens = inputTokens + outputTokens` 不重复加计 `reasoningTokens`/`cacheReadTokens`，`cacheHitRate` 在 `inputTokens > 0` 时钳位到 `[0, 1]` 否则 `null`，`successRate` 仅按终态计算否则 `null`，输出 UTC 零填充 `daily`、`byScope`、`byModel`、`activeExecutions` 与 `lastActiveAt`）。`reconcileExisting` 是启动核对用的严格无启动路径，只使用当前 manager 中已核实存在且身份匹配的 owned 原进程，不创建 facade/进程/Session、不读凭据、不 prompt/stop/wake；无端口/身份不可证/持续读取失败保留原持久身份和 claim 并记 unknown，关闭或执行身份换代后的迟到响应不写入。显式 `reconcile` 与 HTTP 路由保持原语义。`moveSession` 保留 legacy 两参数入口；`moveSessionForAttempt` 把 Chat operationId 作为非授权 attempt 身份与独立 reservation 一起保存，Runtime 按真实 POST 前后阶段返回 confirmed/refused/unresolved。成功 completion 与目录、reservation 清理同事务写一条 latest move receipt；新 reservation 原子 supersede 旧 receipt。`verifySessionMove` 先授权，再只接受原 attempt 的精确 pending reservation 或精确 completion receipt，返回窄 move 事实；目录相等/同 from-target/旧无绑定行/迟到 attempt 都不能确认，不发送 mutation、不返回通用 Session DTO。
 - `RuntimeNativeSessionService`：`prepare`、`createSession`、`getSession`、`reconcileSession`、`moveSession`、`verifyMove`、`dispose`。
 - `RuntimeModule.close()`：释放本模块 owned 的 native 进程；并发/重复调用共享同一结果，未配置 Native 时是无副作用 no-op。
 - `RuntimeModule.models.inspect(request)`：基于 `@botiverse/oar` 的统一显式 metadata inspection（`OarModelInspectionService`），覆盖全部 14 类可执行 CLI 运行时。先校验入参并授权 `model.inspect`（未注入 authorizer 时 fail-closed），再观察目标安装的 provider/model/variant snapshot 与可选三态 selection，不创建 Session、preparation 或 prompt。无 `credentialId` 时零 SecretReader；提供 `credentialId`（须同时指定 `providerId`）时仅允许经核验可隔离项目代码的运行时（`opencode`、`claude`、SDK 就绪的 `pi`、`bottega`），其余运行时在 `secretReader.read` 前 fail-closed 拒绝（`credential_inspection_unsupported`）；允许的运行时以 `purpose: 'credential-check'` 读取秘密并仅注入受控空白临时 `cwd`（绝不使用调用方 `workspaceDirectory`）与独立 `HOME`/XDG/store 目录（OpenCode 另设 `OPENCODE_CONFIG_PROJECT_DISABLE=1`），调用结束后在 `finally` 清理临时目录，秘密绝不落盘、入日志或进入 DTO。`RuntimeModule.close()` 排空在途 inspection 调用。
@@ -46,13 +46,18 @@ W01 默认 gateway 明确返回 `runtime_unavailable` / `not_implemented`，不�
 - `process-observer.ts` 是 manager/launcher 共用的内部观察入口：Linux 读取 `/proc`；Darwin 调用 helper，使用 `PROC_PIDTBSDINFO` 的微秒启动字段和 `KERN_PROCARGS2` 的 argv SHA-256。helper 只观察自有 PID，不发送信号，不读取/输出环境或原始 argv；权限、短读、畸形、超时和跨采样不一致均为 `unknown`。
 - 同代 argv 变化、活进程身份不完整或 helper 不可用不能作为释放或发信号依据；不同启动代次只说明旧进程退出。Mac 启用 stdio MCP 前校验 helper；launcher 在 spawn 前取得 owner/wrapper 身份，spawn 后活 target 身份不明时走既有有界关闭路径，不进入正常 stdio 服务。Linux 的既有 `/proc`、持久记录和 descriptor 语义不变。
 
-## S1 包外 Mac 验证
+## OAR-3 包外离线验证
 
-`scripts/verify-packed-runtime.mjs` 从固定源码构建、`npm pack --offline --ignore-scripts`，在仓库外临时消费者离线安装 tarball，只经根入口导入，检查 ESM、严格 NodeNext TypeScript、宿主自供 SQLite + `runtimeMigrations`，再运行合成协议。验证器只接受新证据路径并在构建前原子创建/认领；已存在路径（含并发第二个验证器）直接失败，不写 `verification.json` 或覆盖 tarball。消费者子进程使用受控环境：临时 HOME/TMPDIR、空 npm user/global 配置、全新离线 npm cache、清空 `NODE_OPTIONS`/`NODE_PATH`，并按真实路径断言消费者在源码树外；测试工具从仓库已安装 `node_modules` 打成锁定本地 tarball（`yaml@2.9.1`、`typescript@5.9.3`、`@types/node@24.19.2`、`undici-types@7.24.6`），不经 registry、个人 npm 配置或 workspace symlink。安装后的运行依赖只有锁定 `yaml@2.9.1`。
+`packages/runtime/package.json` 的 `build` 脚本在 `tsc -b` 之前先清空旧 `dist` 目录（避免历史残留产物进入发行 tarball），随后在 Darwin 上继续编译同目录只读 helper `dist/macos-process-observer`。
 
-`test/packed-runtime/` 是包外测试工具而非产品入口：`fixture-opencode.mjs` 是真实子进程 HTTP/SSE 对端，`fixture-codex.mjs` 是 stdio JSON-RPC app-server 对端，`fixture-mcp.mjs` 是受控 MCP target，`fixture-host.mjs` 用公开 `createRuntimeModule`/`RuntimeDatabase`/`RuntimeExecutionGateway` 组织执行。正常路径对 OpenCode/Codex 各做一次正式 `start`、事件/状态、重复 operation 同身份（关闭后原生 prompt/turn 计数仍为 1）和 `close`；断言精确回复、唯一 `outcome=succeeded` terminal、连续事件序列、精确原生 Session 身份，并检查自有 child PID 退出、无关 sentinel 存活。MCP 使用包内 `mcp-stdio-launcher.js`，核对包内 observer 的 owner/wrapper/target identity、日志/PID 对应、stdio 透传、尾帧和 target exit；另有 launcher 在 target summary 前退出、注入 `close()` 拒绝和 `close()` 超时三个有界失败收尾证明；MCP 判定输出前等待 `close` 事件而不是仅 `exit`。发现路径覆盖四类、三份真正不同 Codex、链接别名折叠、应用包精确路径/来源、零版本探针/登录 shell/执行，并保留稀疏 complete、shell 失败 partial 和空扫描 error 的状态/可信候选。拒绝授权核对预期 `RuntimeModuleError` 身份，证明零 spawn 标记/协议请求/prompt/secret 读取；Codex 不支持资源路径分别证明零 spawn/turn/read/secret。
+`scripts/verify-packed-runtime.mjs` 从固定源码构建、`npm pack --offline --ignore-scripts` 打包 `@workbench/runtime`（验证包含 `dist/macos-process-observer` 且彻底不含 OAR-2 已删除的旧文件），并从本仓已锁定的 `node_modules` 递归收集并打包 `@botiverse/oar@0.143.0`、`yaml@2.9.1` 及全部传递运行时依赖与非可选 peer 依赖（如 `zod`），连同严格类型检查工具链（`typescript@5.9.3`、`@types/node@24.19.2`、`undici-types@7.24.6`），在仓库外临时消费者目录使用隔离 HOME/TMPDIR/空 npm 配置与空离线缓存执行 `npm install --offline --omit=optional`（零网络、零 workspace symlink）。随后仅经根入口 `@workbench/runtime` 执行 ESM 导出/迁移核验（精确匹配当前 `runtimeMigrations.length` 与 `RUNTIME_SCHEMA_VERSION = 13`）、严格 NodeNext `tsc --skipLibCheck false` 校验与 `test/packed-runtime/fixture-host.mjs` 合成宿主验证：
 
-该验证是合成 Native/Provider 对端，不是真实账号、真实模型或人工体验；只覆盖 Darwin arm64。Linux/第二 Mac 架构/远程和发布签名仍须另验。生产 `src`、`native`、原 build 脚本和根依赖不在 S1 修复清单内。
+- 14 类被动发现与版本下限校验（OpenCode `1.0.0`）；
+- Codex 合成 app-server 端到端旅程：`nativeStatus.inspect`、`planLogin`、`models.inspect`、`executions.start`、多步递增 `usage` 事件防重算与 `summarizeUsage` 校验、`interrupt()` 及 `runtime.close()` 进程退出核对（同时确认无关 sentinel 存活）；
+- Claude 合成 stream-json 端到端旅程：严格 POSIX `mkfifo` `--mcp-config` 零普通文件回退、内存凭据注入且零 SQLite 持久化、`serveMcpTools` 按需 `read_role_skill` HTTP 调用、`getPreparationResources`、`executions.start` 与 `runtime.close()` 干净释放；
+- macOS `macos-process-observer --self-test` 与 `DenyAllRuntimeAuthorizer` 拒绝门禁零副作用校验。
+
+该验证使用合成 CLI 对端，不替代真实账号、真实模型或人工体验。
 
 ## 与 SIDERA 合同的语义映射
 
@@ -70,6 +75,13 @@ W01 默认 gateway 明确返回 `runtime_unavailable` / `not_implemented`，不�
 字段命名按新产品规范，不宣称与 SIDERA v1 已 wire 兼容；转换由未来宿主适配层显式完成。
 
 ## 原生适配
+
+### OAR-3 只读用量聚合契约（`summarizeUsage`）
+
+- 严格遵守“一个事实一个所有者”：`apps/server` 不查询 `runtime_executions` 或 `runtime_execution_events`，统一经 `RuntimeExecutionGateway.summarizeUsage(request)`（`RuntimeExecutionService` + `RuntimeStore.summarizeRuntimeUsage`）读取汇总结果。
+- 授权动作 `runtime.usage` 先于数据库查询执行；校验 `runtimeId` UUID、`days` 为 `1..365` 正整数（默认 `30`）及可选 `now` ISO 时间戳，未注册安装抛 `runtime_not_found / runtime_not_registered`。
+- 单个 `execution_id` 可能在多步工具调用期间写入多条自该轮 `baselineUsage` 起的累计 `kind = 'usage'` 事件：`RuntimeStore` 通过 `MAX(sequence)` 子查询仅取每条执行最新的单条 `usage` 事件，杜绝同一执行重复累加；同时兼容 `usage.tokens.{input,output,reasoning,cacheRead,cacheWrite}`、顶层键及历史 `usage.tokens.cache.{read,write}` 形态。
+- 严格遵循 `@botiverse/oar` `TokenTotals` 语义：`totalTokens = inputTokens + outputTokens`（`input` 已含 `cacheRead`/`cacheWrite`，`reasoning` 是 `output` 子集，绝不重复相加）；`cacheHitRate` 在 `inputTokens > 0` 时为 `clamp(cacheReadTokens / inputTokens, 0, 1)`、否则 `null`；`successRate` 在 `succeeded + failed + interrupted > 0` 时为 `succeeded / terminal`、否则 `null`；返回长度为 `days` 的 UTC 升序零填充 `daily`、按 `totalTokens` 降序的 `byScope` 与 `byModel`（优先 `reportedModel ?? requestedModel`）、全局 `activeExecutions`（`claim_active = 1`）与 `lastActiveAt`。
 
 ### OAR-2 统一 14 类运行时会话/执行驱动、通用 MCP 与按需 Skill 交付
 

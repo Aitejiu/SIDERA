@@ -33,6 +33,8 @@ import {
   type RuntimeSessionMoveSubmission,
   type RuntimeSessionMoveVerification,
   type RuntimeSessionMoveVerificationRequest,
+  type RuntimeUsageSummary,
+  type RuntimeUsageSummaryRequest,
   type StopReceipt,
   type Uuid
 } from './contracts.js';
@@ -2722,6 +2724,40 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         'runtime_release_incomplete'
       );
     }
+  }
+
+  async summarizeUsage(request: RuntimeUsageSummaryRequest): Promise<RuntimeUsageSummary> {
+    assertUuid(request.runtimeId, 'runtimeId');
+    const days = request.days ?? 30;
+    if (!Number.isInteger(days) || days < 1 || days > 365) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        "'days' must be an integer between 1 and 365.",
+        'invalid_request'
+      );
+    }
+    const nowIso = request.now ?? this.#now();
+    if (typeof nowIso !== 'string' || !Number.isFinite(Date.parse(nowIso))) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        "'now' must be a valid ISO timestamp.",
+        'invalid_request'
+      );
+    }
+    this.#authorizer.authorize('runtime.usage', {
+      actor: 'local-owner',
+      scopeId: request.runtimeId,
+      runtimeId: request.runtimeId
+    });
+    const installation = this.#store.getInstallation(request.runtimeId);
+    if (!installation) {
+      throw new RuntimeModuleError(
+        'runtime_not_found',
+        `Runtime '${request.runtimeId}' is not registered.`,
+        'runtime_not_registered'
+      );
+    }
+    return this.#store.summarizeRuntimeUsage(request.runtimeId, days, nowIso);
   }
 
   #execution(executionId: string): RuntimeExecutionRow {

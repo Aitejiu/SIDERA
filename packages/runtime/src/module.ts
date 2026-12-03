@@ -33,6 +33,8 @@ import {
   type RuntimeSecretReader,
   type RuntimeSessionPermissionPolicy,
   type RuntimeSessionPermissionReceipt,
+  type RuntimeUsageSummary,
+  type RuntimeUsageSummaryRequest,
   type StopReceipt,
   type Uuid
 } from './contracts.js';
@@ -123,6 +125,8 @@ export interface RuntimeExecutionGateway {
   verifySessionMove(
     request: RuntimeSessionMoveVerificationRequest
   ): Promise<RuntimeSessionMoveVerification>;
+  /** Read-only per-runtime execution and token usage summary owned by Runtime. */
+  summarizeUsage?(request: RuntimeUsageSummaryRequest): Promise<RuntimeUsageSummary>;
 }
 
 export interface RuntimeModule {
@@ -279,6 +283,10 @@ class UnavailableExecutionGateway implements RuntimeExecutionGateway {
   async verifySessionMove(
     _request: RuntimeSessionMoveVerificationRequest
   ): Promise<RuntimeSessionMoveVerification> {
+    throw this.#unavailable();
+  }
+
+  async summarizeUsage(_request: RuntimeUsageSummaryRequest): Promise<RuntimeUsageSummary> {
     throw this.#unavailable();
   }
 

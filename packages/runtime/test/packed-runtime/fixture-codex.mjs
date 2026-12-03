@@ -1,31 +1,42 @@
 #!/usr/bin/env node
 // Package-external synthetic Codex app-server (JSON-RPC over stdio). It never
 // invokes the user's Codex CLI or reads accounts; it only speaks the public
-// app-server shapes required by the installed Runtime package.
+// app-server shapes required by @botiverse/oar inside the installed Runtime package.
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 
-const stateFile = path.join(process.cwd(), 'codex-fixture-state.jsonl');
+const args = process.argv.slice(2);
+if (args.includes('--version') || args.includes('-V')) {
+  process.stdout.write('codex-cli 0.170.0\n');
+  process.exit(0);
+}
+if (args.includes('--help') || args.includes('-h')) {
+  process.stdout.write('Usage: codex app-server [OPTIONS]\n  --listen <URI>\n');
+  process.exit(0);
+}
+if (!args.includes('app-server')) {
+  console.error('fixture only supports app-server');
+  process.exit(2);
+}
+
+const stateDir = process.env.FIXTURE_CODEX_STATE_DIR || process.cwd();
+const stateFile = path.join(stateDir, 'codex-fixture-state.jsonl');
+const threadFile = path.join(stateDir, 'codex-fixture-thread.json');
+
 function persist(method = 'startup', extra = {}) {
   try {
-    appendFileSync(stateFile, `${JSON.stringify({ pid: process.pid, method, ...extra })}\n`, { mode: 0o600 });
+    appendFileSync(
+      stateFile,
+      `${JSON.stringify({ pid: process.pid, method, ...extra })}\n`,
+      { mode: 0o600 }
+    );
   } catch {
     // Fixture counters only.
   }
 }
 persist();
-const args = process.argv.slice(2);
-if (args.includes('--version')) {
-  console.log('0.170.0');
-  process.exit(0);
-}
-if (!(args.includes('app-server') && args.includes('stdio://'))) {
-  console.error('fixture only supports app-server --listen stdio://');
-  process.exit(2);
-}
 
-const threadFile = path.join(process.cwd(), 'codex-fixture-thread.json');
 function threadState() {
   try {
     return JSON.parse(readFileSync(threadFile, 'utf8'));
@@ -40,23 +51,9 @@ function saveThread(value) {
 function send(value) {
   process.stdout.write(`${JSON.stringify(value)}\n`);
 }
-function record(method, params) {
-  if (method === 'turn/start') return;
-  if (method === 'thread/start' && typeof params?.cwd === 'string') {
-    persist(method, { threadId: 'thread-fixture', cwd: params.cwd });
-  } else {
-    persist(method);
-  }
-}
-function thread(params) {
-  return {
-    id: 'thread-fixture',
-    cwd: params?.cwd,
-    model: params?.model,
-    modelProvider: params?.modelProvider,
-    reasoningEffort: params?.config?.model_reasoning_effort
-  };
-}
+
+let turnCounter = 0;
+let activeInterruptible = null;
 
 const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
 lines.on('line', (line) => {
@@ -68,18 +65,21 @@ lines.on('line', (line) => {
     return;
   }
   const id = message.id;
-  if (typeof id !== 'number') return;
+  if (typeof id !== 'number' && typeof id !== 'string') return;
   const method = String(message.method ?? '');
   const params = message.params ?? {};
-  record(method, params);
+  if (method !== 'turn/start') {
+    persist(method, method === 'thread/start' ? { cwd: params.cwd } : {});
+  }
+
   if (method === 'initialize') {
     send({
       id,
       result: {
-        userAgent: 'fixture-codex',
+        userAgent: 'fixture-codex/0.170.0',
         codexHome: process.env.CODEX_HOME ?? '',
         platformFamily: 'unix',
-        platformOs: 'darwin'
+        platformOs: process.platform === 'darwin' ? 'macos' : 'linux'
       }
     });
     return;
@@ -88,16 +88,38 @@ lines.on('line', (line) => {
     send({ id, result: { account: null, requiresOpenaiAuth: false } });
     return;
   }
+  if (method === 'account/rateLimits/read') {
+    send({
+      id,
+      result: {
+        rateLimits: {
+          limitId: 'codex',
+          limitName: 'Codex',
+          primary: { usedPercent: 25, windowDurationMins: 300, resetsAt: 1893456000 },
+          secondary: null,
+          planType: 'pro',
+          rateLimitReachedType: null
+        }
+      }
+    });
+    return;
+  }
+  if (method === 'config/read') {
+    send({ id, result: { config: {} } });
+    return;
+  }
   if (method === 'modelProvider/list') {
     send({
       id,
       result: {
-        data: [{
-          id: 'fixture-provider',
-          name: 'Fixture',
-          settings: { type: 'customGateway', auth: { mode: 'none' } }
-        }],
-        defaultProviderId: 'fixture-provider',
+        data: [
+          {
+            id: 'openai',
+            name: 'OpenAI',
+            settings: { type: 'customGateway', auth: { mode: 'none' } }
+          }
+        ],
+        defaultProviderId: 'openai',
         canChangeDefault: true
       }
     });
@@ -107,84 +129,98 @@ lines.on('line', (line) => {
     send({
       id,
       result: {
-        data: [{
-          id: 'fixture-model',
-          displayName: 'Fixture Model',
-          hidden: false,
-          defaultReasoningEffort: 'xhigh',
-          supportedReasoningEfforts: [{ reasoningEffort: 'xhigh' }],
-          isDefault: true
-        }]
+        data: [
+          {
+            id: 'gpt-5',
+            model: 'gpt-5',
+            displayName: 'GPT-5 Fixture',
+            hidden: false,
+            defaultReasoningEffort: 'high',
+            supportedReasoningEfforts: [
+              { reasoningEffort: 'medium' },
+              { reasoningEffort: 'high' },
+              { reasoningEffort: 'xhigh' }
+            ],
+            isDefault: true
+          }
+        ]
       }
     });
     return;
   }
   if (method === 'thread/start' || method === 'thread/resume') {
+    const reqEffort = params.config?.model_reasoning_effort ?? params.reasoningEffort ?? params.effort;
     if (method === 'thread/start') {
       saveThread({
         id: 'thread-fixture',
         cwd: params.cwd,
-        model: params.model,
-        modelProvider: params.modelProvider,
-        reasoningEffort: params.config?.model_reasoning_effort,
-        items: []
+        model: params.model ?? 'gpt-5',
+        modelProvider: params.modelProvider ?? 'openai',
+        reasoningEffort: reqEffort ?? 'high'
       });
     }
     const stored = threadState();
-    send({ id, result: { thread: {
-      id: 'thread-fixture',
-      cwd: stored.cwd ?? params.cwd,
-      model: stored.model ?? params.model,
-      modelProvider: stored.modelProvider ?? params.modelProvider,
-      reasoningEffort: stored.reasoningEffort ?? params.config?.model_reasoning_effort
-    } } });
-    return;
-  }
-  if (method === 'thread/read') {
-    const stored = threadState();
-    send({ id, result: { thread: {
-      id: 'thread-fixture',
-      cwd: stored.cwd,
-      model: stored.model,
-      modelProvider: stored.modelProvider,
-      reasoningEffort: stored.reasoningEffort
-    } } });
-    return;
-  }
-  if (method === 'thread/name/set') {
-    send({ id, result: {} });
-    return;
-  }
-  if (method === 'thread/turns/list') {
-    const stored = threadState();
-    const items = Array.isArray(stored.items) ? stored.items : [];
-    send({ id, result: { data: items.length === 0 ? [] : [{
-      id: 'turn-fixture',
-      status: 'completed',
-      completedAt: Math.floor(Date.now() / 1000),
-      items
-    }], nextCursor: null } });
+    const resolvedEffort = reqEffort ?? stored.reasoningEffort ?? 'high';
+    send({
+      id,
+      result: {
+        thread: {
+          id: params.threadId ?? stored.id ?? 'thread-fixture',
+          cwd: stored.cwd ?? params.cwd,
+          model: stored.model ?? params.model ?? 'gpt-5',
+          modelProvider: stored.modelProvider ?? params.modelProvider ?? 'openai'
+        },
+        model: stored.model ?? params.model ?? 'gpt-5',
+        reasoningEffort: resolvedEffort
+      }
+    });
     return;
   }
   if (method === 'turn/start') {
+    turnCounter += 1;
+    const turnId = `turn-fixture-${turnCounter}`;
+    const threadId = params.threadId ?? 'thread-fixture';
     const input = Array.isArray(params.input) ? params.input : [];
     const text = input.map((item) => item?.text ?? '').join('');
-    const inputId = params.clientUserMessageId ?? 'msg_fixture_user';
-    saveThread({
-      items: [
-        { type: 'userMessage', id: inputId, clientId: inputId, content: [{ type: 'text', text }] },
-        { type: 'agentMessage', id: 'msg_fixture_agent', text: 'fixture reply' }
-      ]
-    });
-    persist('turn/start', { turnId: 'turn-fixture' });
-    send({ id, result: { turn: { id: 'turn-fixture' } } });
-    const threadId = params.threadId ?? 'thread-fixture';
-    const itemId = 'msg_fixture_agent';
+    persist('turn/start', { turnId, text });
+    send({ id, result: { turn: { id: turnId } } });
+
+    if (text.includes('hang-for-interrupt')) {
+      activeInterruptible = { threadId, turnId };
+      setTimeout(() => {
+        send({
+          jsonrpc: '2.0',
+          method: 'turn/started',
+          params: { threadId, turn: { id: turnId } }
+        });
+      }, 10);
+      return;
+    }
+
+    const itemId = `msg-fixture-${turnCounter}`;
     setTimeout(() => {
       send({
         jsonrpc: '2.0',
         method: 'turn/started',
-        params: { threadId, turn: { id: 'turn-fixture' } }
+        params: { threadId, turn: { id: turnId } }
+      });
+      // Emit TWO progressive cumulative tokenUsage updates so summarizeUsage
+      // proves single-execution MAX(sequence) deduplication on real RPC frames.
+      send({
+        jsonrpc: '2.0',
+        method: 'thread/tokenUsage/updated',
+        params: {
+          threadId,
+          turnId,
+          tokenUsage: {
+            total: {
+              inputTokens: 100,
+              outputTokens: 20,
+              cachedInputTokens: 20,
+              reasoningOutputTokens: 5
+            }
+          }
+        }
       });
       send({
         jsonrpc: '2.0',
@@ -194,34 +230,65 @@ lines.on('line', (line) => {
       send({
         jsonrpc: '2.0',
         method: 'item/agentMessage/delta',
-        params: { threadId, itemId, delta: 'fixture ' }
+        params: { threadId, itemId, delta: 'packed ' }
       });
       send({
         jsonrpc: '2.0',
         method: 'item/agentMessage/delta',
-        params: { threadId, itemId, delta: 'reply' }
+        params: { threadId, itemId, delta: 'codex reply' }
       });
       send({
         jsonrpc: '2.0',
         method: 'item/completed',
         params: {
           threadId,
-          item: { type: 'agentMessage', id: itemId, text: 'fixture reply' }
+          item: { type: 'agentMessage', id: itemId, text: 'packed codex reply' }
+        }
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'thread/tokenUsage/updated',
+        params: {
+          threadId,
+          turnId,
+          tokenUsage: {
+            total: {
+              inputTokens: 250,
+              outputTokens: 80,
+              cachedInputTokens: 50,
+              cacheWriteInputTokens: 10,
+              reasoningOutputTokens: 30
+            }
+          }
         }
       });
       send({
         jsonrpc: '2.0',
         method: 'turn/completed',
-        params: { threadId, turn: { id: 'turn-fixture', status: 'completed' } }
+        params: { threadId, turn: { id: turnId, status: 'completed' } }
       });
     }, 10);
     return;
   }
   if (method === 'turn/interrupt') {
-    send({ id, result: { interrupted: true } });
+    send({ id, result: {} });
+    if (activeInterruptible !== null) {
+      const target = activeInterruptible;
+      activeInterruptible = null;
+      setTimeout(() => {
+        send({
+          jsonrpc: '2.0',
+          method: 'turn/completed',
+          params: {
+            threadId: target.threadId,
+            turn: { id: target.turnId, status: 'interrupted' }
+          }
+        });
+      }, 10);
+    }
     return;
   }
-  send({ id, error: { code: -32601, message: `unsupported ${method}` } });
+  send({ id, result: {} });
 });
 lines.on('close', () => process.exit(0));
 process.on('SIGTERM', () => process.exit(0));

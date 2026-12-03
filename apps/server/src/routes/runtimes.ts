@@ -1,9 +1,13 @@
 import type { FastifyInstance } from 'fastify';
 
+import type { CatalogModule } from '@workbench/catalog';
+
 import type { LoginHostLauncher } from '../login-host.js';
 
 import {
   RuntimeModuleError,
+  type ModelSelection,
+  type RuntimeAuthSource,
   type RuntimeModule,
   type RuntimeNativeStatus,
   type RuntimePermissionRule
@@ -41,10 +45,65 @@ function assertKeys(body: Record<string, unknown>): void {
   }
 }
 
+export interface RuntimeUsageLinkedRole {
+  readonly roleId: string;
+  readonly name: string;
+  readonly boundToRuntime: boolean;
+  readonly authSource?: RuntimeAuthSource;
+  readonly model?: ModelSelection;
+  readonly executions: number;
+  readonly activeExecutions: number;
+  readonly totalTokens: number;
+  readonly tokenShare: number | null;
+  readonly lastUsedAt?: string;
+}
+
+const ALLOWED_USAGE_DAYS = new Set([7, 30, 90]);
+
+function parseUsageDaysQuery(query: unknown): number {
+  if (query === undefined || query === null) return 30;
+  if (typeof query !== 'object' || Array.isArray(query)) {
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      'Invalid query parameters.',
+      'invalid_request'
+    );
+  }
+  const record = query as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (key !== 'days') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Query contains unknown parameter '${key}'.`,
+        'invalid_request'
+      );
+    }
+  }
+  const rawDays = record.days;
+  if (rawDays === undefined) return 30;
+  if (typeof rawDays === 'number') {
+    if (Number.isInteger(rawDays) && ALLOWED_USAGE_DAYS.has(rawDays)) return rawDays;
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      "'days' must be one of 7, 30, or 90.",
+      'invalid_request'
+    );
+  }
+  if (typeof rawDays === 'string' && /^(?:7|30|90)$/.test(rawDays)) {
+    return Number(rawDays);
+  }
+  throw new RuntimeModuleError(
+    'runtime_unavailable',
+    "'days' must be one of 7, 30, or 90.",
+    'invalid_request'
+  );
+}
+
 export function registerRuntimeRoutes(
   app: FastifyInstance,
   runtime: RuntimeModule,
-  loginHost: LoginHostLauncher
+  loginHost: LoginHostLauncher,
+  catalog?: CatalogModule
 ): void {
   app.get('/api/runtimes', async () => ({
     data: await runtime.installations.list()
@@ -235,6 +294,86 @@ export function registerRuntimeRoutes(
         ...(providerId === undefined ? {} : { providerId }),
         display: plan.display,
         ...(plan.hint === undefined ? {} : { hint: plan.hint })
+      }
+    };
+  });
+
+  app.get('/api/runtimes/:runtimeId/usage', async (request) => {
+    const runtimeId = (request.params as { runtimeId?: string }).runtimeId;
+    if (typeof runtimeId !== 'string' || runtimeId === '') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'A runtime id is required.',
+        'invalid_request'
+      );
+    }
+    const days = parseUsageDaysQuery(request.query);
+    if (runtime.executions.summarizeUsage === undefined) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Runtime usage summary is not available.',
+        'not_implemented'
+      );
+    }
+    const summary = await runtime.executions.summarizeUsage({ runtimeId, days });
+
+    const linkedRoles: RuntimeUsageLinkedRole[] = [];
+    if (catalog?.availability === 'available') {
+      const [roles, runtimeConfigs] = await Promise.all([
+        catalog.service.listRoles({ includeArchived: true }),
+        catalog.service.listRuntimeConfigs({ includeArchived: true })
+      ]);
+      const configById = new Map(
+        runtimeConfigs.map((config) => [config.runtimeConfigId, config])
+      );
+      const scopeById = new Map(summary.byScope.map((scope) => [scope.scopeId, scope]));
+
+      for (const role of roles) {
+        const config =
+          role.runtimeConfigId === undefined ? undefined : configById.get(role.runtimeConfigId);
+        const boundToRuntime =
+          !role.archived && config !== undefined && !config.archived && config.runtimeId === runtimeId;
+        const scope = scopeById.get(role.roleId);
+        if (!boundToRuntime && scope === undefined) continue;
+
+        const authSource: RuntimeAuthSource | undefined =
+          config?.authSource ??
+          (config !== undefined && config.credentialIds.length > 0
+            ? 'workbench_credential'
+            : undefined);
+        const model: ModelSelection | undefined = role.model ?? config?.model;
+        const roleTokens = scope?.totalTokens ?? 0;
+        const tokenShare =
+          summary.totals.totalTokens > 0 ? roleTokens / summary.totals.totalTokens : null;
+
+        linkedRoles.push({
+          roleId: role.roleId,
+          name: role.name,
+          boundToRuntime,
+          ...(authSource === undefined ? {} : { authSource }),
+          ...(model === undefined ? {} : { model }),
+          executions: scope?.executions ?? 0,
+          activeExecutions: scope?.activeExecutions ?? 0,
+          totalTokens: roleTokens,
+          tokenShare,
+          ...(scope?.lastUsedAt === undefined ? {} : { lastUsedAt: scope.lastUsedAt })
+        });
+      }
+
+      linkedRoles.sort(
+        (left, right) =>
+          right.totalTokens - left.totalTokens ||
+          right.executions - left.executions ||
+          Number(right.boundToRuntime) - Number(left.boundToRuntime) ||
+          left.name.localeCompare(right.name) ||
+          left.roleId.localeCompare(right.roleId)
+      );
+    }
+
+    return {
+      data: {
+        ...summary,
+        linkedRoles
       }
     };
   });

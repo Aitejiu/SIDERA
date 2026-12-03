@@ -1,4 +1,6 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -7,11 +9,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
 import { createWorkbenchModules } from '../src/composition.js';
+import { ForegroundTerminalLoginHost } from '../src/login-host.js';
 import {
   OarNativeStatusService,
   RuntimeModuleError,
   RuntimeStore,
+  getOarRuntimeCatalogEntry,
+  listOarRuntimeCatalog,
   runtimeMigrations,
+  type OarRuntimeAdapter,
+  type OarRuntimeKind,
   type RuntimeDatabase
 } from '@workbench/runtime';
 
@@ -767,5 +774,718 @@ describe('W04A runtime installation API', () => {
       surprise: true
     });
     expect(unknown.statusCode).toBe(400);
+  });
+});
+
+function createFakeOarAdapter(options?: {
+  readonly accountUsageByKind?: Partial<Record<OarRuntimeKind, unknown>>;
+  readonly authStatusByKind?: Partial<Record<OarRuntimeKind, unknown>>;
+  readonly modelsByKind?: Partial<Record<OarRuntimeKind, { kind: 'ok'; models: Array<{ id: string; displayName?: string }> }>>;
+  readonly startedTurns?: Array<{ kind: OarRuntimeKind; text: string; images?: readonly unknown[] }>;
+}): OarRuntimeAdapter {
+  const startedTurns = options?.startedTurns ?? [];
+  return {
+    async probeInstallation(kind, executablePath) {
+      const catalog = getOarRuntimeCatalogEntry(kind);
+      return {
+        kind: 'available',
+        via: 'executable',
+        command: executablePath,
+        version: catalog?.suggestedMinVersion ?? catalog?.minVersion ?? '1.0.0'
+      };
+    },
+    async sessionCapabilities(kind) {
+      const imageKinds = new Set<OarRuntimeKind>(['opencode', 'codex', 'claude', 'pi', 'grok', 'factory']);
+      return {
+        mcpTransports: kind === 'dsh' ? [] : ['stdio', 'http'],
+        steer: true,
+        images: imageKinds.has(kind)
+      };
+    },
+    async refusedSessionOptions() {
+      return {};
+    },
+    async credentialsOf() {
+      return undefined;
+    },
+    async authStatus(kind) {
+      if (options?.authStatusByKind?.[kind] !== undefined) {
+        return options.authStatusByKind[kind] as never;
+      }
+      if (kind === 'dsh') {
+        return { kind: 'unknown', reason: 'external_env_credentials' };
+      }
+      return { kind: 'logged_out', reason: 'not_logged_in' };
+    },
+    async listModels(kind) {
+      if (options?.modelsByKind?.[kind] !== undefined) {
+        return options.modelsByKind[kind];
+      }
+      return { kind: 'ok', models: [{ id: 'default-model', displayName: 'Default Model' }] };
+    },
+    async accountUsage(kind) {
+      if (options?.accountUsageByKind?.[kind] !== undefined) {
+        return options.accountUsageByKind[kind] as never;
+      }
+      return {
+        kind: 'available',
+        plan: 'Pro',
+        rateLimited: false,
+        windows: [{ id: '5h', label: '5-hour window', usedRatio: 0.25, durationMs: 18_000_000 }]
+      };
+    },
+    async openSession(kind) {
+      const sessionId = randomUUID();
+      const listeners = new Set<(event: Record<string, unknown>) => void>();
+      let seq = 0;
+      const emit = (event: Record<string, unknown>) => {
+        seq += 1;
+        const full = {
+          seq,
+          timestamp: Date.now(),
+          sessionId,
+          agentPath: [],
+          ...event
+        };
+        for (const listener of listeners) listener(full);
+      };
+      let currentTotals: Record<string, number> | undefined;
+      return {
+        id: sessionId,
+        capabilities: { images: true, steer: true },
+        records: () => [],
+        status: () => ({ value: { kind: 'idle' } }),
+        model: () => ({ value: 'gpt-5-codex' }),
+        effort: () => ({ value: undefined }),
+        usage: () => ({
+          value: currentTotals === undefined ? {} : { total: currentTotals }
+        }),
+        events(listener: (event: Record<string, unknown>) => void) {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+        async prompt(input: string, promptOpts?: { inputId?: string; images?: readonly unknown[] }) {
+          const inputId = promptOpts?.inputId ?? randomUUID();
+          startedTurns.push({ kind, text: input, images: promptOpts?.images });
+          queueMicrotask(() => {
+            emit({ kind: 'turn_active', inputIds: [inputId] });
+            emit({ kind: 'text_delta', text: `ok:${kind}` });
+            currentTotals = { input: 100, output: 20, reasoning: 5, cacheRead: 25, cacheWrite: 10 };
+            emit({ kind: 'usage', usage: { total: currentTotals } });
+            currentTotals = { input: 240, output: 60, reasoning: 15, cacheRead: 120, cacheWrite: 20 };
+            emit({ kind: 'usage', usage: { total: currentTotals } });
+            emit({ kind: 'turn_ended', outcome: { kind: 'completed' }, inputIds: [inputId] });
+          });
+          return { kind: 'accepted', seq: seq + 1, requestId: randomUUID() };
+        },
+        async abort() {
+          return { kind: 'accepted', seq: seq + 1, requestId: randomUUID() };
+        },
+        async dispose() {}
+      } as never;
+    }
+  };
+}
+
+describe('OAR-3 server integration: 14 CLIs, dynamic images, accountUsage, login, and usage API', () => {
+  it('exposes brand, suggestedMinVersion, and all 14 CLI kinds across discovery and registration', async () => {
+    const fixtureBin = temporaryDirectory();
+    const originalPath = process.env.PATH;
+    const expectedPaths = new Map<OarRuntimeKind, string>();
+    const catalogEntries = listOarRuntimeCatalog();
+    for (const entry of catalogEntries) {
+      const binPath = path.join(fixtureBin, entry.primaryCommand);
+      writeFileSync(binPath, '#!/bin/sh\necho 1.0.0\n');
+      chmodSync(binPath, 0o755);
+      expectedPaths.set(entry.kind, binPath);
+    }
+
+    process.env.PATH = `${fixtureBin}${path.delimiter}${originalPath ?? ''}`;
+    try {
+      const adapter = createFakeOarAdapter();
+      const workbench = await createWorkbenchApp({
+        dataDir: temporaryDirectory(),
+        runtimeOarAdapter: adapter
+      });
+      openApps.push(workbench);
+
+      const discovery = await inject(workbench, 'GET', '/api/runtime-discovery');
+      expect(discovery.statusCode).toBe(200);
+      const candidates = discovery.json().data.candidates as Array<Record<string, unknown>>;
+      for (const entry of catalogEntries) {
+        const canonical = realpathSync(expectedPaths.get(entry.kind)!);
+        const match = candidates.find(
+          (candidate) => candidate.kind === entry.kind && candidate.executablePath === canonical
+        );
+        expect(match, `expected candidate for ${entry.kind}`).toMatchObject({
+          kind: entry.kind,
+          version: null,
+          adapter: { status: 'available' }
+        });
+      }
+
+      // Register all 14 kinds and confirm brand + suggestedMinVersion on /api/runtimes
+      for (const entry of catalogEntries) {
+        const reg = await inject(workbench, 'POST', '/api/runtimes', {
+          executablePath: expectedPaths.get(entry.kind)!,
+          kind: entry.kind
+        });
+        expect(reg.statusCode, `register ${entry.kind}`).toBe(201);
+        expect(reg.json().data).toMatchObject({
+          kind: entry.kind,
+          brand: { name: entry.brand.name },
+          ...(entry.suggestedMinVersion === undefined
+            ? {}
+            : { suggestedMinVersion: entry.suggestedMinVersion })
+        });
+      }
+
+      const listed = await inject(workbench, 'GET', '/api/runtimes');
+      expect(listed.statusCode).toBe(200);
+      expect(listed.json().data).toHaveLength(14);
+    } finally {
+      process.env.PATH = originalPath;
+    }
+  });
+
+  it('passes through accountUsage, suppresses loginAction for external-credential dsh, and runs ForegroundTerminalLoginHost with non-secret planLogin env', async () => {
+    const adapter = createFakeOarAdapter({
+      accountUsageByKind: {
+        codex: {
+          kind: 'available',
+          plan: 'Plus',
+          rateLimited: false,
+          windows: [
+            { id: '5h', label: '5-hour window', usedRatio: 0.42, durationMs: 18_000_000 }
+          ]
+        }
+      },
+      authStatusByKind: {
+        codex: { kind: 'logged_out', reason: 'not_logged_in' },
+        dsh: { kind: 'unknown', reason: 'external_env_managed' }
+      }
+    });
+
+    const emitter = new EventEmitter();
+    const spawnCalls: Array<{ command: string; args: readonly string[]; env: Record<string, string> }> = [];
+    const spawnImpl = vi.fn((command: string, args: readonly string[], opts: { env: Record<string, string> }) => {
+      spawnCalls.push({ command, args, env: opts.env });
+      const child = {
+        once: (event: string, listener: (...a: unknown[]) => void) => emitter.once(event, listener),
+        on: (event: string, listener: (...a: unknown[]) => void) => emitter.on(event, listener),
+        kill: vi.fn()
+      };
+      setImmediate(() => emitter.emit('spawn'));
+      return child;
+    });
+    const loginHost = new ForegroundTerminalLoginHost({
+      interactive: true,
+      foregroundCheck: () => true,
+      spawnImpl: spawnImpl as never
+    });
+
+    const codexHome = path.join(temporaryDirectory(), 'codex-home');
+    mkdirSync(codexHome, { recursive: true });
+    const workbench = await createWorkbenchApp({
+      dataDir: temporaryDirectory(),
+      runtimeOarAdapter: adapter,
+      runtimeCodexHomeDirectory: codexHome,
+      runtimeEnvironmentOverrides: {
+        COPILOT_GITHUB_TOKEN: 'gho_secret_must_never_leak_into_login_env',
+        HF_TOKEN: 'hf_secret_must_never_leak'
+      },
+      runtimeLoginHost: loginHost
+    });
+    openApps.push(workbench);
+
+    const codexReg = await inject(workbench, 'POST', '/api/runtimes', {
+      executablePath: '/opt/codex',
+      kind: 'codex'
+    });
+    expect(codexReg.statusCode).toBe(201);
+    const codexId = codexReg.json().data.runtimeId as string;
+
+    const dshReg = await inject(workbench, 'POST', '/api/runtimes', {
+      executablePath: '/opt/dsh',
+      kind: 'dsh'
+    });
+    expect(dshReg.statusCode).toBe(201);
+    const dshId = dshReg.json().data.runtimeId as string;
+
+    // Codex auth-status carries accountUsage AND available loginAction
+    const codexStatus = await inject(
+      workbench,
+      'GET',
+      `/api/runtimes/${codexId}/auth-status?providerId=openai`
+    );
+    expect(codexStatus.statusCode).toBe(200);
+    expect(codexStatus.json().data.accountUsage).toMatchObject({
+      status: 'available',
+      plan: 'Plus',
+      rateLimited: false,
+      windows: [{ id: '5h', label: '5-hour window', usedRatio: 0.42, usedPercent: 42 }]
+    });
+    expect(codexStatus.json().data.loginAction).toMatchObject({ available: true });
+
+    // Triggering Codex login launches ForegroundTerminalLoginHost with non-secret allowlisted env only
+    const codexLogin = await inject(workbench, 'POST', `/api/runtimes/${codexId}/login`, {
+      providerId: 'openai'
+    });
+    expect(codexLogin.statusCode).toBe(200);
+    expect(codexLogin.json().data.status).toBe('opened');
+    expect(spawnCalls).toHaveLength(1);
+    expect(spawnCalls[0]!.env.CODEX_HOME).toBe(codexHome);
+    expect(spawnCalls[0]!.env.COPILOT_GITHUB_TOKEN).toBeUndefined();
+    expect(spawnCalls[0]!.env.HF_TOKEN).toBeUndefined();
+    emitter.emit('exit', 0);
+
+    // DSH (external env credentials) has NO native login action and refuses /login without spawning
+    const dshStatus = await inject(workbench, 'GET', `/api/runtimes/${dshId}/auth-status`);
+    expect(dshStatus.statusCode).toBe(200);
+    expect(dshStatus.json().data.login).toBeUndefined();
+    expect(dshStatus.json().data.loginAction).toBeUndefined();
+
+    const dshLogin = await inject(workbench, 'POST', `/api/runtimes/${dshId}/login`, {});
+    expect(dshLogin.statusCode).toBe(200);
+    expect(dshLogin.json().data.status).toBe('unsupported');
+    expect(spawnCalls).toHaveLength(1);
+  });
+
+  it('dynamically enforces PNG chat image capability from runtime execution constraints and model input metadata', async () => {
+    const startedTurns: Array<{ kind: OarRuntimeKind; text: string; images?: readonly unknown[] }> = [];
+    const adapter = createFakeOarAdapter({ startedTurns });
+    const workbench = await createWorkbenchApp({
+      dataDir: temporaryDirectory(),
+      runtimeOarAdapter: adapter
+    });
+    openApps.push(workbench);
+
+    const png = Buffer.concat([
+      Buffer.from('89504e470d0a1a0a', 'hex'),
+      Buffer.from('synthetic-png-bytes')
+    ]);
+
+    async function trySubmitPngForRuntime(
+      kind: OarRuntimeKind,
+      providerId: string,
+      modelId: string
+    ): Promise<number> {
+      const reg = await inject(workbench, 'POST', '/api/runtimes', {
+        executablePath: `/opt/${kind}`,
+        kind
+      });
+      expect(reg.statusCode).toBe(201);
+      const runtimeId = reg.json().data.runtimeId as string;
+
+      const cfgRes = await inject(workbench, 'POST', '/api/runtime-configs', {
+        name: `${kind}-cfg`,
+        runtimeId,
+        authSource: 'native_current',
+        model: { providerId, modelId }
+      });
+      expect(cfgRes.statusCode).toBe(201);
+      const runtimeConfigId = cfgRes.json().data.runtimeConfigId as string;
+
+      const roleRes = await inject(workbench, 'POST', '/api/roles', {
+        name: `${kind}-role`,
+        runtimeConfigId,
+        instructions: `${kind} instructions`
+      });
+      expect(roleRes.statusCode).toBe(201);
+      const roleId = roleRes.json().data.roleId as string;
+
+      const chatRes = await inject(workbench, 'POST', '/api/chats', {
+        roleId,
+        title: `${kind}-chat`
+      });
+      expect(chatRes.statusCode).toBe(201);
+      const chatId = chatRes.json().data.chatId as string;
+
+      const upload = await workbench.app.inject({
+        method: 'POST',
+        url: `/api/chats/${chatId}/attachments`,
+        headers: {
+          host: '127.0.0.1',
+          'content-type': 'application/octet-stream',
+          'x-client-upload-id': randomUUID(),
+          'x-filename': encodeURIComponent('pixel.png')
+        },
+        payload: png
+      });
+      expect(upload.statusCode).toBe(201);
+      const attachmentId = upload.json().data.attachmentId as string;
+
+      const submit = await inject(workbench, 'POST', `/api/chats/${chatId}/inputs`, {
+        inputId: randomUUID(),
+        kind: 'message',
+        text: 'describe image',
+        attachmentIds: [attachmentId]
+      });
+      return submit.statusCode;
+    }
+
+    // Codex declares images: true (no per-model input array) -> PNG accepted!
+    const codexStatus = await trySubmitPngForRuntime('codex', 'openai', 'gpt-5-codex');
+    expect(codexStatus).toBe(202);
+
+    // Qwen declares images: false -> PNG rejected before dispatch!
+    const qwenStatus = await trySubmitPngForRuntime('qwen', 'qwen', 'qwen3-coder');
+    expect(qwenStatus).toBe(400);
+
+    // Wait briefly for Codex turn dispatch and verify only Codex dispatched, never Qwen
+    const deadline = Date.now() + 3000;
+    while (startedTurns.length === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect(startedTurns.some((t) => t.kind === 'codex')).toBe(true);
+    expect(startedTurns.some((t) => t.kind === 'qwen')).toBe(false);
+
+    // Pi & Claude per-model model.input checks via createWorkbenchModules
+    const dataDir2 = temporaryDirectory();
+    const wbDb = await createWorkbenchApp({
+      dataDir: dataDir2,
+      runtimeOarAdapter: adapter
+    });
+    openApps.push(wbDb);
+    const piReg = await wbDb.modules.runtime.installations.register({
+      executablePath: '/opt/pi',
+      kind: 'pi'
+    });
+    const claudeReg = await wbDb.modules.runtime.installations.register({
+      executablePath: '/opt/claude',
+      kind: 'claude'
+    });
+    const piId = piReg.runtimeId;
+    const claudeId = claudeReg.runtimeId;
+    const inspectedModels = new Map<string, Array<{ providerId: string; modelId: string; input?: string[] }>>([
+      [
+        piId,
+        [
+          { providerId: 'openai', modelId: 'vision-model', input: ['text', 'image'] },
+          { providerId: 'openai', modelId: 'text-only', input: ['text'] },
+          { providerId: 'openai', modelId: 'unreported-model' }
+        ]
+      ],
+      [
+        claudeId,
+        [
+          { providerId: 'anthropic', modelId: 'claude-text-only', input: ['text'] },
+          { providerId: 'anthropic', modelId: 'claude-default' }
+        ]
+      ]
+    ]);
+    vi.spyOn(wbDb.modules.runtime.nativeStatus, 'inspect').mockImplementation(
+      async ({ runtimeId: id }) => ({
+        runtimeId: id,
+        executablePath: id === piId ? '/opt/pi' : '/opt/claude',
+        executableVersion: '2.0.0',
+        checkedAt: '2026-12-04T00:00:00.000Z',
+        models: inspectedModels.get(id) ?? []
+      })
+    );
+
+    // Inspect chat capability through the real composed wbDb modules (Pi & Claude model.input branches)
+    const piCfg = await wbDb.modules.catalog.service.createRuntimeConfig({
+      name: 'pi-cfg',
+      runtimeId: piId,
+      authSource: 'native_current',
+      model: { providerId: 'openai', modelId: 'vision-model' }
+    });
+    const piVisionRole = await wbDb.modules.catalog.service.createRole({
+      name: 'pi-vision',
+      runtimeConfigId: piCfg.runtimeConfigId,
+      instructions: 'pi vision',
+      model: { providerId: 'openai', modelId: 'vision-model' }
+    });
+    const piTextRole = await wbDb.modules.catalog.service.createRole({
+      name: 'pi-text',
+      runtimeConfigId: piCfg.runtimeConfigId,
+      instructions: 'pi text',
+      model: { providerId: 'openai', modelId: 'text-only' }
+    });
+    const piUnknownRole = await wbDb.modules.catalog.service.createRole({
+      name: 'pi-unknown',
+      runtimeConfigId: piCfg.runtimeConfigId,
+      instructions: 'pi unknown',
+      model: { providerId: 'openai', modelId: 'unreported-model' }
+    });
+    const claudeCfg = await wbDb.modules.catalog.service.createRuntimeConfig({
+      name: 'claude-cfg',
+      runtimeId: claudeId,
+      authSource: 'native_current',
+      model: { providerId: 'anthropic', modelId: 'claude-text-only' }
+    });
+    const claudeTextRole = await wbDb.modules.catalog.service.createRole({
+      name: 'claude-text',
+      runtimeConfigId: claudeCfg.runtimeConfigId,
+      instructions: 'claude text'
+    });
+
+    async function submitPngViaService(roleId: string): Promise<string> {
+      const chat = await wbDb.modules.chat.service.create({ roleId, title: 'cap-test' });
+      const att = await wbDb.modules.chat.service.stageAttachment(chat.chatId, {
+        clientUploadId: randomUUID(),
+        filename: 'pixel.png',
+        contentType: 'image/png',
+        body: (async function* () {
+          yield png;
+        })()
+      });
+      try {
+        await wbDb.modules.chat.service.submit(chat.chatId, {
+          inputId: randomUUID(),
+          kind: 'message',
+          text: '',
+          attachmentIds: [att.attachmentId]
+        });
+        return 'accepted';
+      } catch (error) {
+        return (error as { reasonCode?: string }).reasonCode ?? 'error';
+      }
+    }
+
+    expect(await submitPngViaService(piVisionRole.roleId)).toBe('accepted');
+    expect(await submitPngViaService(piTextRole.roleId)).toBe('attachment_image_unsupported');
+    expect(await submitPngViaService(piUnknownRole.roleId)).toBe('attachment_image_unsupported');
+    expect(await submitPngViaService(claudeTextRole.roleId)).toBe('attachment_image_unsupported');
+  });
+
+  it('serves GET /api/runtimes/:runtimeId/usage?days=7|30|90 with deduplicated tokens, linkedRoles (bound + active + historical), and strict 400/404 validation', async () => {
+    const adapter = createFakeOarAdapter();
+    const workbench = await createWorkbenchApp({
+      dataDir: temporaryDirectory(),
+      runtimeOarAdapter: adapter
+    });
+    openApps.push(workbench);
+
+    const codexReg = await inject(workbench, 'POST', '/api/runtimes', {
+      executablePath: '/opt/codex',
+      kind: 'codex'
+    });
+    expect(codexReg.statusCode).toBe(201);
+    const codexId = codexReg.json().data.runtimeId as string;
+
+    const otherReg = await inject(workbench, 'POST', '/api/runtimes', {
+      executablePath: '/opt/claude',
+      kind: 'claude'
+    });
+    expect(otherReg.statusCode).toBe(201);
+    const claudeId = otherReg.json().data.runtimeId as string;
+
+    const codexCfgRes = await inject(workbench, 'POST', '/api/runtime-configs', {
+      name: 'codex-default',
+      runtimeId: codexId,
+      authSource: 'native_current',
+      model: { providerId: 'openai', modelId: 'gpt-5-codex', variant: 'high' }
+    });
+    expect(codexCfgRes.statusCode).toBe(201);
+    const codexConfigId = codexCfgRes.json().data.runtimeConfigId as string;
+
+    const claudeCfgRes = await inject(workbench, 'POST', '/api/runtime-configs', {
+      name: 'claude-default',
+      runtimeId: claudeId,
+      authSource: 'native_current',
+      model: { providerId: 'anthropic', modelId: 'claude-sonnet-4-5' }
+    });
+    expect(claudeCfgRes.statusCode).toBe(201);
+    const claudeConfigId = claudeCfgRes.json().data.runtimeConfigId as string;
+
+    // Role 1: bound to codex WITH executions
+    const roleActiveRes = await inject(workbench, 'POST', '/api/roles', {
+      name: 'Alpha Coder',
+      runtimeConfigId: codexConfigId,
+      instructions: 'alpha'
+    });
+    expect(roleActiveRes.statusCode).toBe(201);
+    const roleActiveId = roleActiveRes.json().data.roleId as string;
+
+    // Role 2: bound to codex with ZERO executions
+    const roleIdleRes = await inject(workbench, 'POST', '/api/roles', {
+      name: 'Beta Standby',
+      runtimeConfigId: codexConfigId,
+      instructions: 'beta'
+    });
+    expect(roleIdleRes.statusCode).toBe(201);
+    const roleIdleId = roleIdleRes.json().data.roleId as string;
+
+    // Role 3: currently bound to claude, but had historical execution on codex in window
+    const roleMovedRes = await inject(workbench, 'POST', '/api/roles', {
+      name: 'Gamma Migrated',
+      runtimeConfigId: claudeConfigId,
+      instructions: 'gamma'
+    });
+    expect(roleMovedRes.statusCode).toBe(201);
+    const roleMovedId = roleMovedRes.json().data.roleId as string;
+
+    const nowIso = new Date().toISOString();
+    const exec1 = randomUUID();
+    const exec2 = randomUUID();
+    // Seed multi-step progressive usage on exec1 (roleActiveId): ONLY seq 6 (500+100=600) must count!
+    workbench.database.db
+      .prepare(
+        `INSERT INTO runtime_executions
+         (execution_id, operation_id, runtime_id, scope_id, state,
+          requested_model_json, reported_model_json, last_event_sequence, claim_active,
+          created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'succeeded', ?, ?, 6, 0, ?, ?)`
+      )
+      .run(
+        exec1,
+        randomUUID(),
+        codexId,
+        roleActiveId,
+        JSON.stringify({ providerId: 'openai', modelId: 'gpt-5' }),
+        JSON.stringify({ providerId: 'openai', modelId: 'gpt-5-codex', variant: 'high' }),
+        nowIso,
+        nowIso
+      );
+    workbench.database.db
+      .prepare(
+        `INSERT INTO runtime_execution_events (execution_id, sequence, kind, occurred_at, data_json)
+         VALUES (?, ?, 'usage', ?, ?)`
+      )
+      .run(exec1, 2, nowIso, JSON.stringify({ usage: { tokens: { input: 200, output: 50, reasoning: 20, cacheRead: 80 } } }));
+    workbench.database.db
+      .prepare(
+        `INSERT INTO runtime_execution_events (execution_id, sequence, kind, occurred_at, data_json)
+         VALUES (?, ?, 'usage', ?, ?)`
+      )
+      .run(exec1, 6, nowIso, JSON.stringify({ usage: { tokens: { input: 500, output: 100, reasoning: 40, cacheRead: 250, cacheWrite: 20 } } }));
+
+    // Seed exec2 for rebound role (roleMovedId): 300+100=400 tokens
+    workbench.database.db
+      .prepare(
+        `INSERT INTO runtime_executions
+         (execution_id, operation_id, runtime_id, scope_id, state,
+          requested_model_json, reported_model_json, last_event_sequence, claim_active,
+          created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'failed', ?, NULL, 2, 0, ?, ?)`
+      )
+      .run(
+        exec2,
+        randomUUID(),
+        codexId,
+        roleMovedId,
+        JSON.stringify({ providerId: 'openai', modelId: 'gpt-5-mini' }),
+        nowIso,
+        nowIso
+      );
+    workbench.database.db
+      .prepare(
+        `INSERT INTO runtime_execution_events (execution_id, sequence, kind, occurred_at, data_json)
+         VALUES (?, ?, 'usage', ?, ?)`
+      )
+      .run(exec2, 2, nowIso, JSON.stringify({ usage: { tokens: { input: 300, output: 100, cacheRead: 150 } } }));
+
+    // Default days (30)
+    const defaultRes = await inject(workbench, 'GET', `/api/runtimes/${codexId}/usage`);
+    expect(defaultRes.statusCode).toBe(200);
+    const defaultData = defaultRes.json().data;
+    expect(defaultData.days).toBe(30);
+    expect(defaultData.daily).toHaveLength(30);
+    expect(defaultData.totals).toEqual({
+      executions: 2,
+      succeeded: 1,
+      failed: 1,
+      interrupted: 0,
+      running: 0,
+      successRate: 0.5,
+      inputTokens: 800,
+      outputTokens: 200,
+      reasoningTokens: 40,
+      cacheReadTokens: 400,
+      cacheWriteTokens: 20,
+      totalTokens: 1000,
+      cacheHitRate: 0.5
+    });
+    expect(defaultData.byModel).toEqual([
+      {
+        providerId: 'openai',
+        modelId: 'gpt-5-codex',
+        variant: 'high',
+        executions: 1,
+        inputTokens: 500,
+        outputTokens: 100,
+        reasoningTokens: 40,
+        cacheReadTokens: 250,
+        cacheWriteTokens: 20,
+        totalTokens: 600
+      },
+      {
+        providerId: 'openai',
+        modelId: 'gpt-5-mini',
+        executions: 1,
+        inputTokens: 300,
+        outputTokens: 100,
+        reasoningTokens: 0,
+        cacheReadTokens: 150,
+        cacheWriteTokens: 0,
+        totalTokens: 400
+      }
+    ]);
+    expect(defaultData.linkedRoles).toEqual([
+      {
+        roleId: roleActiveId,
+        name: 'Alpha Coder',
+        boundToRuntime: true,
+        authSource: 'native_current',
+        model: { providerId: 'openai', modelId: 'gpt-5-codex', variant: 'high' },
+        executions: 1,
+        activeExecutions: 0,
+        totalTokens: 600,
+        tokenShare: 0.6,
+        lastUsedAt: nowIso
+      },
+      {
+        roleId: roleMovedId,
+        name: 'Gamma Migrated',
+        boundToRuntime: false,
+        authSource: 'native_current',
+        model: { providerId: 'anthropic', modelId: 'claude-sonnet-4-5' },
+        executions: 1,
+        activeExecutions: 0,
+        totalTokens: 400,
+        tokenShare: 0.4,
+        lastUsedAt: nowIso
+      },
+      {
+        roleId: roleIdleId,
+        name: 'Beta Standby',
+        boundToRuntime: true,
+        authSource: 'native_current',
+        model: { providerId: 'openai', modelId: 'gpt-5-codex', variant: 'high' },
+        executions: 0,
+        activeExecutions: 0,
+        totalTokens: 0,
+        tokenShare: 0
+      }
+    ]);
+
+    // Explicit days=7 and days=90
+    const res7 = await inject(workbench, 'GET', `/api/runtimes/${codexId}/usage?days=7`);
+    expect(res7.statusCode).toBe(200);
+    expect(res7.json().data.daily).toHaveLength(7);
+
+    const res90 = await inject(workbench, 'GET', `/api/runtimes/${codexId}/usage?days=90`);
+    expect(res90.statusCode).toBe(200);
+    expect(res90.json().data.daily).toHaveLength(90);
+
+    // Invalid query params & bad UUID -> 400
+    for (const badUrl of [
+      `/api/runtimes/${codexId}/usage?days=0`,
+      `/api/runtimes/${codexId}/usage?days=-5`,
+      `/api/runtimes/${codexId}/usage?days=15`,
+      `/api/runtimes/${codexId}/usage?days=abc`,
+      `/api/runtimes/${codexId}/usage?days=7&days=30`,
+      `/api/runtimes/${codexId}/usage?days=7&extra=1`,
+      `/api/runtimes/not-a-uuid/usage?days=7`
+    ]) {
+      const bad = await inject(workbench, 'GET', badUrl);
+      expect(bad.statusCode, `expected 400 for ${badUrl}`).toBe(400);
+    }
+
+    // Unregistered UUID -> 404
+    const missing = await inject(workbench, 'GET', `/api/runtimes/${randomUUID()}/usage?days=7`);
+    expect(missing.statusCode).toBe(404);
   });
 });

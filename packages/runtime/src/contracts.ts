@@ -618,6 +618,7 @@ export type RuntimeAuthorizedAction =
   | 'model.inspect'
   | 'native.status'
   | 'native.login'
+  | 'runtime.usage'
   | 'preparation.resources.get'
   | 'interactive_terminal.create'
   | 'interactive_terminal.observe'
@@ -1042,4 +1043,82 @@ export interface RuntimeInteractiveTerminalService {
   ): Promise<InteractiveTerminalSnapshot>;
   closeTerminal(terminalId: Uuid): Promise<InteractiveTerminalSnapshot>;
   dispose(): Promise<void>;
+}
+
+export interface RuntimeUsageSummaryRequest {
+  readonly runtimeId: Uuid;
+  /** Positive integer between 1 and 365; defaults to 30. */
+  readonly days?: number;
+  /** Optional UTC ISO reference timestamp; defaults to module clock. */
+  readonly now?: IsoDateTime;
+}
+
+export interface RuntimeUsageTotals {
+  readonly executions: number;
+  readonly succeeded: number;
+  readonly failed: number;
+  readonly interrupted: number;
+  readonly running: number;
+  readonly successRate: number | null;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly reasoningTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  readonly totalTokens: number;
+  readonly cacheHitRate: number | null;
+}
+
+export interface RuntimeUsageDailyBucket {
+  readonly date: string;
+  readonly executions: number;
+  readonly succeeded: number;
+  readonly failed: number;
+  readonly interrupted: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly reasoningTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  readonly totalTokens: number;
+}
+
+export interface RuntimeUsageScopeBreakdown {
+  readonly scopeId: Uuid;
+  readonly executions: number;
+  readonly activeExecutions: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly reasoningTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  readonly totalTokens: number;
+  readonly lastUsedAt: IsoDateTime;
+}
+
+export interface RuntimeUsageModelBreakdown {
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly variant?: string;
+  readonly executions: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly reasoningTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  readonly totalTokens: number;
+}
+
+export interface RuntimeUsageSummary {
+  readonly contractVersion: WorkbenchContractVersion;
+  readonly runtimeId: Uuid;
+  readonly days: number;
+  readonly windowStart: IsoDateTime;
+  readonly windowEnd: IsoDateTime;
+  readonly lastActiveAt?: IsoDateTime;
+  readonly activeExecutions: number;
+  readonly totals: RuntimeUsageTotals;
+  readonly daily: readonly RuntimeUsageDailyBucket[];
+  readonly byScope: readonly RuntimeUsageScopeBreakdown[];
+  readonly byModel: readonly RuntimeUsageModelBreakdown[];
 }

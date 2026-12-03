@@ -1,26 +1,25 @@
 #!/usr/bin/env node
 /**
- * Reproducible Mac package-external verification for @workbench/runtime.
+ * Reproducible offline package-external verification for @workbench/runtime (OAR-3).
  *
- * It builds the current fixed source, packs it, installs the tarball into a
- * fresh consumer outside the repo, runs a strict ESM/TS consumer, then executes
- * synthetic OpenCode/Codex protocols and the packaged MCP launcher through the
- * public root API. No repo source, workspace symlink, Chat/Catalog/Web or real
- * Native/account is used by the consumer.
- *
- * The consumer is exercised with an allowlisted environment, empty npm configs
- * and a fresh offline npm cache. The only packages installed are the freshly
- * packed Runtime tarball and locked test-tool tarballs packed from the repo's
- * installed node_modules; no registry or personal npm cache is used.
+ * Builds the fixed source after cleaning stale dist artifacts, packs
+ * @workbench/runtime and its locked transitive dependency closure from the
+ * repo's node_modules, installs 100% offline into a temporary consumer outside
+ * the repo (empty npmrc, empty cache, --omit=optional, zero network), verifies
+ * strict NodeNext ESM/TypeScript consumption, and executes package-external
+ * journeys (discovery, registration + version floor, nativeStatus/planLogin/models,
+ * prepare/createSession/getPreparationResources with role MCP + serveMcpTools skills,
+ * executions.start/events/observe/summarizeUsage/interrupt/close, macOS observer,
+ * and fail-closed authorization).
  */
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
-  lstatSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -37,8 +36,8 @@ const fixtureRoot = path.join(runtimeRoot, 'test', 'packed-runtime');
 const outIndex = process.argv.indexOf('--out');
 const outDir = outIndex >= 0
   ? path.resolve(repoRoot, process.argv[outIndex + 1])
-  : path.join(repoRoot, 'docs/private/evidence/runtime-package/s1-mac/run');
-const work = mkdtempSync(path.join(tmpdir(), 'workbench-s1-pack-'));
+  : path.join(repoRoot, 'docs/private/evidence/oar-3/packed-runtime-run');
+const work = mkdtempSync(path.join(tmpdir(), 'workbench-oar3-pack-'));
 const artifacts = path.join(work, 'artifacts');
 const consumer = path.join(work, 'consumer');
 const isolatedHome = path.join(work, 'home');
@@ -100,7 +99,7 @@ Object.assign(controlledEnv, {
 });
 
 const result = {
-  schema: 'workbench.runtime-package/s1-mac/verification/2',
+  schema: 'workbench.runtime-package/oar-3/verification/3',
   target: null,
   trackedTreeClean: null,
   platform: process.platform,
@@ -137,7 +136,6 @@ function inRepo(value) {
 function prepareOutDir() {
   mkdirSync(path.dirname(outDir), { recursive: true, mode: 0o700 });
   try {
-    // Atomic exclusive claim: two verifiers cannot both own the same run.
     mkdirSync(outDir, { mode: 0o700 });
   } catch (error) {
     if (error?.code === 'EEXIST') {
@@ -201,33 +199,73 @@ function copyFixture(name) {
   return target;
 }
 
-function packLocalPackage(name, source, expectedVersion) {
-  const manifestPath = path.join(source, 'package.json');
-  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
-  if (manifest.name !== name || manifest.version !== expectedVersion) {
-    throw new Error(`local toolchain mismatch for ${name}: ${manifest.name}@${manifest.version}`);
+function resolvePackageDir(name, fromDir) {
+  let current = fromDir;
+  for (;;) {
+    const candidate = path.join(current, 'node_modules', ...name.split('/'));
+    if (existsSync(path.join(candidate, 'package.json'))) return realpathSync(candidate);
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
   }
+}
+
+function collectTransitivePackages(seedNames) {
+  const byName = new Map();
+  const visited = new Set();
+  const walk = (name, fromDir) => {
+    const dir = resolvePackageDir(name, fromDir);
+    if (dir === null) {
+      throw new Error(`Unable to locate locked dependency '${name}' in node_modules from ${fromDir}`);
+    }
+    const manifest = JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8'));
+    const key = `${manifest.name}@${manifest.version}`;
+    if (visited.has(key)) return;
+    visited.add(key);
+    if (!byName.has(manifest.name)) {
+      byName.set(manifest.name, {
+        name: manifest.name,
+        version: manifest.version,
+        source: dir
+      });
+    }
+    for (const depName of Object.keys(manifest.dependencies ?? {})) {
+      walk(depName, dir);
+    }
+    for (const peerName of Object.keys(manifest.peerDependencies ?? {})) {
+      if (manifest.peerDependenciesMeta?.[peerName]?.optional === true) continue;
+      if (resolvePackageDir(peerName, dir) !== null) {
+        walk(peerName, dir);
+      }
+    }
+  };
+  for (const seed of seedNames) {
+    walk(seed, runtimeRoot);
+  }
+  return [...byName.values()];
+}
+
+function packLocalPackage(pkg) {
   const packed = run('npm', [
     'pack',
-    source,
+    pkg.source,
     '--json',
     '--ignore-scripts',
     '--pack-destination',
     artifacts
   ], runtimeRoot);
-  if (packed.status !== 0) throw new Error(`npm pack ${name} failed`);
+  if (packed.status !== 0) throw new Error(`npm pack ${pkg.name}@${pkg.version} failed`);
   const info = JSON.parse(packed.stdout)[0];
   const tarball = path.join(artifacts, info.filename);
-  const entry = {
-    name,
+  result.toolchain.push({
+    name: pkg.name,
     version: info.version,
     filename: info.filename,
     bytes: info.size,
     sha256: sha256File(tarball),
-    source: path.relative(repoRoot, source)
-  };
-  result.toolchain.push(entry);
-  return tarball;
+    source: path.relative(repoRoot, pkg.source)
+  });
+  return { name: pkg.name, version: info.version, tarball };
 }
 
 const preflight = prepareOutDir();
@@ -258,6 +296,10 @@ try {
   };
   if (build.status !== 0) throw new Error('runtime build failed');
 
+  const builtEntry = await import(pathToFileURL(path.join(runtimeRoot, 'dist', 'index.js')).href);
+  const expectedMigrations = builtEntry.runtimeMigrations.length;
+  const expectedSchemaVersion = builtEntry.RUNTIME_SCHEMA_VERSION;
+
   const packed = run('npm', [
     'pack',
     '--offline',
@@ -271,6 +313,12 @@ try {
   const tarball = path.join(artifacts, packInfo.filename);
   const evidenceTarball = path.join(outDir, packInfo.filename);
   cpSync(tarball, evidenceTarball);
+  const packedPaths = new Set(packInfo.files.map((entry) => entry.path));
+  const legacyDeletedAbsent =
+    !packedPaths.has('dist/mcp-stdio-launcher.js') &&
+    !packedPaths.has('dist/native-service.js') &&
+    !packedPaths.has('dist/process.js');
+  const observerIncluded = packedPaths.has('dist/macos-process-observer');
   result.pack = {
     id: packInfo.id,
     filename: packInfo.filename,
@@ -278,35 +326,66 @@ try {
     bytes: packInfo.size,
     sha256: sha256File(tarball),
     evidencePath: path.relative(repoRoot, evidenceTarball),
-    observerIncluded: packInfo.files.some((entry) => entry.path === 'dist/macos-process-observer'),
-    launcherIncluded: packInfo.files.some((entry) => entry.path === 'dist/mcp-stdio-launcher.js')
+    observerIncluded,
+    legacyDeletedAbsent
   };
+  if (process.platform === 'darwin' && !observerIncluded) {
+    throw new Error('dist/macos-process-observer missing from packed runtime tarball on darwin');
+  }
+  if (!legacyDeletedAbsent) {
+    throw new Error('stale pre-OAR-2 legacy dist artifact found in packed runtime tarball');
+  }
 
-  const toolchain = [
-    ['yaml', path.join(repoRoot, 'node_modules', 'yaml'), '2.9.1'],
-    ['typescript', path.join(repoRoot, 'node_modules', 'typescript'), '5.9.3'],
-    ['@types/node', path.join(repoRoot, 'node_modules', '@types', 'node'), '24.19.2'],
-    ['undici-types', path.join(repoRoot, 'node_modules', 'undici-types'), '7.24.6']
-  ].map(([name, source, version]) => packLocalPackage(name, source, version));
+  // Recursively collect and pack @botiverse/oar@0.143.0 + yaml@2.9.1 + all transitive
+  // runtime dependencies + strict TypeScript consumer toolchain from locked node_modules.
+  const runtimePkgJson = JSON.parse(readFileSync(path.join(runtimeRoot, 'package.json'), 'utf8'));
+  const seedPackages = [
+    ...Object.keys(runtimePkgJson.dependencies ?? {}),
+    'typescript',
+    '@types/node',
+    'undici-types'
+  ];
+  const localDeps = collectTransitivePackages(seedPackages);
+  const packedDeps = localDeps.map(packLocalPackage);
 
-  writeFileSync(path.join(consumer, 'package.json'), `${JSON.stringify({
-    name: 's1-package-consumer',
-    private: true,
-    type: 'module',
-    dependencies: {
-      '@workbench/runtime': `file:${tarball}`
-    }
-  }, null, 2)}\n`);
+  const overrides = {};
+  for (const dep of packedDeps) {
+    overrides[dep.name] = `file:${dep.tarball}`;
+  }
+  const depByName = new Map(packedDeps.map((dep) => [dep.name, dep]));
+
+  writeFileSync(
+    path.join(consumer, 'package.json'),
+    `${JSON.stringify(
+      {
+        name: 'oar3-package-consumer',
+        private: true,
+        type: 'module',
+        dependencies: {
+          '@workbench/runtime': `file:${tarball}`,
+          '@botiverse/oar': `file:${depByName.get('@botiverse/oar').tarball}`,
+          yaml: `file:${depByName.get('yaml').tarball}`
+        },
+        devDependencies: {
+          typescript: `file:${depByName.get('typescript').tarball}`,
+          '@types/node': `file:${depByName.get('@types/node').tarball}`,
+          'undici-types': `file:${depByName.get('undici-types').tarball}`
+        },
+        overrides
+      },
+      null,
+      2
+    )}\n`
+  );
+
   const install = run('npm', [
     'install',
     '--offline',
+    '--omit=optional',
     '--ignore-scripts',
     '--no-audit',
     '--no-fund',
-    '--no-package-lock',
-    '--no-save',
-    tarball,
-    ...toolchain
+    '--no-package-lock'
   ], consumer);
   const runtimeLink = path.join(consumer, 'node_modules', '@workbench', 'runtime');
   const installed = existsSync(runtimeLink);
@@ -325,23 +404,27 @@ try {
     packageJson: installedPackage?.name ?? null,
     runtimeDependencies: installedPackage?.dependencies ?? null,
     resolved: {
+      '@botiverse/oar': topLevelTool('@botiverse/oar')?.version ?? null,
       yaml: topLevelTool('yaml')?.version ?? null,
       typescript: topLevelTool('typescript')?.version ?? null,
       '@types/node': topLevelTool('@types/node')?.version ?? null,
       'undici-types': topLevelTool('undici-types')?.version ?? null
     },
-    nestedYaml: existsSync(path.join(runtimeLink, 'node_modules', 'yaml')),
+    packedDependencyCount: packedDeps.length,
     log: install.stdout.trim().slice(-2000),
     stderr: install.stderr.trim().slice(-2000)
   };
   if (install.status !== 0 || !installed || workspaceLink) {
     throw new Error('offline tarball install failed or used a workspace link');
   }
-  if (result.install.resolved.yaml !== '2.9.1' || result.install.nestedYaml) {
-    throw new Error('runtime dependency resolution did not use the locked yaml tarball');
+  if (
+    result.install.resolved['@botiverse/oar'] !== '0.143.0' ||
+    result.install.resolved.yaml !== '2.9.1'
+  ) {
+    throw new Error('runtime dependency resolution did not match locked @botiverse/oar@0.143.0 and yaml@2.9.1');
   }
 
-  for (const name of ['consumer.mts', 'fixture-host.mjs', 'fixture-opencode.mjs', 'fixture-codex.mjs', 'fixture-mcp.mjs']) {
+  for (const name of ['consumer.mts', 'fixture-host.mjs', 'fixture-codex.mjs', 'fixture-claude.mjs', 'fixture-mcp.mjs']) {
     copyFixture(name);
   }
   const esm = run(process.execPath, ['consumer.mts'], consumer);
@@ -358,8 +441,14 @@ try {
     throw new Error('ESM consumer did not print JSON');
   }
   const expectedEntry = pathToFileURL(path.join(realpathSync(runtimeLink), 'dist', 'index.js')).href;
-  if (parsedEsm.version !== 'workbench.v1' || parsedEsm.migrations !== 11) {
-    throw new Error('ESM consumer contract/migration mismatch');
+  if (
+    parsedEsm.version !== 'workbench.v1' ||
+    parsedEsm.migrations !== expectedMigrations ||
+    parsedEsm.schemaVersion !== expectedSchemaVersion
+  ) {
+    throw new Error(
+      `ESM consumer contract/migration mismatch (got migrations=${parsedEsm.migrations}, expected=${expectedMigrations})`
+    );
   }
   if (parsedEsm.entry !== expectedEntry || parsedEsm.entry.startsWith(pathToFileURL(repoRoot).href)) {
     throw new Error('ESM entry did not resolve to the installed package file');
@@ -387,8 +476,8 @@ try {
   const host = run(process.execPath, [
     'fixture-host.mjs',
     '--root', hostRoot,
-    '--opencode', path.join(consumer, 'fixture-opencode.mjs'),
     '--codex', path.join(consumer, 'fixture-codex.mjs'),
+    '--claude', path.join(consumer, 'fixture-claude.mjs'),
     '--mcp', path.join(consumer, 'fixture-mcp.mjs')
   ], consumer);
   result.host = {
@@ -409,14 +498,21 @@ try {
   console.log(JSON.stringify({
     result: result.result,
     target: result.target,
+    trackedTreeClean: result.trackedTreeClean,
     evidence,
     outDir: result.outDir,
     isolated: result.isolation,
-    pack: result.pack && { sha256: result.pack.sha256, entries: result.pack.entries },
+    pack: result.pack && {
+      sha256: result.pack.sha256,
+      entries: result.pack.entries,
+      observerIncluded: result.pack.observerIncluded,
+      legacyDeletedAbsent: result.pack.legacyDeletedAbsent
+    },
     install: result.install && {
       exit: result.install.exit,
       installed: result.install.installed,
       workspaceLink: result.install.workspaceLink,
+      packedDependencyCount: result.install.packedDependencyCount,
       resolved: result.install.resolved
     },
     esm: result.esm && { exit: result.esm.exit, entry: result.esm.entry },
