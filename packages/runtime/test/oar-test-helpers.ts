@@ -4,6 +4,7 @@ import path from 'node:path';
 
 import type {
   AvailableInstallation,
+  ControlOutcome,
   InputImage,
   RefusedSessionOptions,
   RuntimeCredentials,
@@ -16,7 +17,8 @@ import { scriptedRuntime, type ScriptedTurn } from '@botiverse/oar/testing';
 import {
   createDefaultOarRuntimeAdapter,
   type OarRuntimeAdapter,
-  type OarRuntimeKind
+  type OarRuntimeKind,
+  type OarSessionOpenContext
 } from '../src/index.js';
 
 export const SCOPE_ID = '22222222-2222-4222-8222-222222222222';
@@ -64,6 +66,7 @@ export interface RecordedSessionOpen {
   readonly kind: OarRuntimeKind;
   readonly installation: AvailableInstallation;
   readonly options: SessionOptions;
+  readonly context?: OarSessionOpenContext;
   readonly sessionId: string;
   disposed: boolean;
 }
@@ -92,8 +95,26 @@ export interface ScriptedOarAdapterOptions {
   readonly beforeOpenSession?: (
     kind: OarRuntimeKind,
     installation: AvailableInstallation,
-    options: SessionOptions
+    options: SessionOptions,
+    context?: OarSessionOpenContext
   ) => void | Promise<void>;
+  readonly overrideSessionId?: (
+    kind: OarRuntimeKind,
+    installation: AvailableInstallation,
+    options: SessionOptions,
+    defaultId: string
+  ) => string;
+  readonly onPrompt?: (
+    input: string,
+    inputOptions: Parameters<Session['prompt']>[1],
+    sessionId: string,
+    basePrompt: () => Promise<ControlOutcome>
+  ) => Promise<ControlOutcome>;
+  readonly onAbort?: (
+    sessionId: string,
+    baseAbort: () => Promise<ControlOutcome>
+  ) => Promise<ControlOutcome>;
+  readonly wrapSession?: (session: Session, index: number, options: SessionOptions) => Session;
   readonly turn?: (
     turn: ScriptedTurn,
     context: {
@@ -184,8 +205,8 @@ export function createScriptedOarAdapter(
     providers: async () => [],
     listModels: async () => ({ kind: 'ok', models: [] }),
     accountUsage: async () => undefined,
-    openSession: async (kind, installation, sessionOptions) => {
-      await options.beforeOpenSession?.(kind, installation, sessionOptions);
+    openSession: async (kind, installation, sessionOptions, context) => {
+      await options.beforeOpenSession?.(kind, installation, sessionOptions, context);
       const sessionIndex = openedSessions.length;
       const modelLabel =
         typeof options.reportedModel === 'function'
@@ -213,16 +234,22 @@ export function createScriptedOarAdapter(
           : (() => {
               const copy = { ...sessionOptions };
               delete (copy as { effort?: string }).effort;
+              delete (copy as { launchArgs?: readonly string[] }).launchArgs;
               return copy;
             })();
       const baseSession = await rt.session(rtInstall, forwardOptions);
+      const effectiveSessionId =
+        options.overrideSessionId !== undefined
+          ? options.overrideSessionId(kind, installation, sessionOptions, baseSession.id)
+          : baseSession.id;
 
       const record: RecordedSessionOpen = {
         index: sessionIndex,
         kind,
         installation,
         options: sessionOptions,
-        sessionId: baseSession.id,
+        ...(context === undefined ? {} : { context }),
+        sessionId: effectiveSessionId,
         disposed: false
       };
       openedSessions.push(record);
@@ -233,24 +260,29 @@ export function createScriptedOarAdapter(
       };
 
       const wrapped: Session = {
-        id: baseSession.id,
+        ...baseSession,
+        id: effectiveSessionId,
         capabilities: wrappedCapabilities,
         prompt: async (input, inputOptions) => {
           inputs.push({
-            sessionId: baseSession.id,
+            sessionId: effectiveSessionId,
             delivery: 'prompt',
             input,
             ...(inputOptions?.inputId === undefined ? {} : { inputId: inputOptions.inputId }),
             ...(inputOptions?.images === undefined ? {} : { images: inputOptions.images })
           });
-          return baseSession.prompt(input, inputOptions);
+          const runBase = () => baseSession.prompt(input, inputOptions);
+          if (options.onPrompt !== undefined) {
+            return options.onPrompt(input, inputOptions, effectiveSessionId, runBase);
+          }
+          return runBase();
         },
         ...(options.sessionSteer === false
-          ? {}
+          ? { steer: undefined }
           : {
               steer: async (input: string, inputOptions?: Parameters<NonNullable<Session['steer']>>[1]) => {
                 inputs.push({
-                  sessionId: baseSession.id,
+                  sessionId: effectiveSessionId,
                   delivery: 'steer',
                   input,
                   ...(inputOptions?.inputId === undefined ? {} : { inputId: inputOptions.inputId }),
@@ -261,7 +293,7 @@ export function createScriptedOarAdapter(
             }),
         queue: async (input, inputOptions) => {
           inputs.push({
-            sessionId: baseSession.id,
+            sessionId: effectiveSessionId,
             delivery: 'queue',
             input,
             ...(inputOptions?.inputId === undefined ? {} : { inputId: inputOptions.inputId }),
@@ -269,8 +301,11 @@ export function createScriptedOarAdapter(
           });
           return baseSession.queue(input, inputOptions);
         },
-        withdraw: (inputId) => baseSession.withdraw(inputId),
-        abort: () => baseSession.abort(),
+        withdraw: baseSession.withdraw ? (inputId) => baseSession.withdraw!(inputId) : undefined,
+        abort: () =>
+          options.onAbort !== undefined
+            ? options.onAbort(effectiveSessionId, () => baseSession.abort())
+            : baseSession.abort(),
         events: (observer, eventOptions) => baseSession.events(observer, eventOptions),
         rawEvents: (observer, cursor) => baseSession.rawEvents(observer, cursor),
         records: () => baseSession.records(),
@@ -279,25 +314,28 @@ export function createScriptedOarAdapter(
         usage: () => baseSession.usage(),
         model: () => baseSession.model(),
         effort: () => baseSession.effort(),
-        todos: () => baseSession.todos(),
         dispose: async () => {
           const baseDispose = async () => {
             await baseSession.dispose();
             record.disposed = true;
-            activeSessions.delete(baseSession.id);
+            activeSessions.delete(effectiveSessionId);
           };
           if (options.onDispose !== undefined) {
-            await options.onDispose(baseSession.id, sessionIndex, baseDispose);
+            await options.onDispose(effectiveSessionId, sessionIndex, baseDispose);
             record.disposed = true;
-            activeSessions.delete(baseSession.id);
+            activeSessions.delete(effectiveSessionId);
             return;
           }
           await baseDispose();
         }
       };
 
-      activeSessions.set(baseSession.id, wrapped);
-      return wrapped;
+      const finalSession =
+        options.wrapSession !== undefined
+          ? options.wrapSession(wrapped, sessionIndex, sessionOptions)
+          : wrapped;
+      activeSessions.set(effectiveSessionId, finalSession);
+      return finalSession;
     },
     ...options.overrides
   };

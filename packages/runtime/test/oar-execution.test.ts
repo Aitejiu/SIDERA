@@ -571,7 +571,10 @@ describe('OAR-2 error classification, W13-C1 missing-session durability, concurr
     const harness = createScriptedOarAdapter({
       beforeOpenSession: (_kind, _inst, opts) => {
         if (failResume && opts.resume !== undefined) {
-          throw new SessionNotFoundError('missing upstream session', opts.resume);
+          throw new SessionNotFoundError(opts.resume, 'missing upstream session', {
+            method: 'thread/resume',
+            native: {}
+          });
         }
       }
     });
@@ -792,10 +795,13 @@ describe('OAR-2 error classification, W13-C1 missing-session durability, concurr
       expect(await runtime.executions.start(req1)).toEqual(started);
       expect(harness.inputs).toHaveLength(1);
 
-      // Reusing operationId with different payload throws operation_conflict
-      await expect(
-        runtime.executions.start({ ...req1, input: { text: 'changed' } })
-      ).rejects.toMatchObject({ reasonCode: 'operation_conflict' });
+      // Reusing operationId with different payload returns rejected / operation_conflict receipt (R1-11)
+      const conflictReceipt = await runtime.executions.start({ ...req1, input: { text: 'changed' } });
+      expect(conflictReceipt).toMatchObject({
+        operationId: req1.operationId,
+        status: 'rejected',
+        reasonCode: 'operation_conflict'
+      });
 
       // Concurrent turn on same session returns busy / session_busy
       const busy = await runtime.executions.start({

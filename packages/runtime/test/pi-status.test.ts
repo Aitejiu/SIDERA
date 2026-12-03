@@ -514,16 +514,31 @@ describe('OAR1-R1-03 execution capability gate', () => {
     }
   });
 
-  it('blocks createSession and openLiveSession on degraded Pi while preserving existing live handles and dispose', async () => {
+  it('blocks new createSession/start on degraded Pi while preserving active execution interrupt and close (R1-05 & OAR1-R3-01)', async () => {
     const root = temp();
     const agent = path.join(root, 'agent');
     const workspaceDir = path.join(root, 'workspace');
     mkdirSync(agent, { recursive: true });
     mkdirSync(workspaceDir, { recursive: true });
-    const runtimeStore = store('pi');
-    const harness = createScriptedOarAdapter({ versions: { pi: '1.5.2' } });
-    const native = new OarNativeSessionService({
-      store: runtimeStore,
+    const db = new Database(':memory:');
+    for (const migration of runtimeMigrations) {
+      for (const statement of migration.statements) db.exec(statement);
+    }
+    const runtimeStore = new RuntimeStore(db as unknown as RuntimeDatabase);
+
+    let releaseTurn!: () => void;
+    const holdTurn = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+    const harness = createScriptedOarAdapter({
+      versions: { pi: '1.5.2' },
+      turn: async (turn) => {
+        await holdTurn;
+        turn.say('done');
+      }
+    });
+    const runtime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
       dataRoot: path.join(root, 'runtime'),
       piAgentDirectory: agent,
       piEnvironment: { HOME: root },
@@ -532,45 +547,75 @@ describe('OAR1-R1-03 execution capability gate', () => {
       oarAdapter: harness.adapter
     });
 
-    const preparation = await native.prepare({
-      runtimeId: RUNTIME_ID,
-      scopeId: SCOPE_ID,
-      workspaceDirectory: workspaceDir,
-      settings: {
-        roleRevision: 1,
-        scopeId: SCOPE_ID,
-        authSource: 'native_current',
-        model: { providerId: PROVIDER, modelId: MODEL, variant: 'high' },
-        thinking: { variant: 'high' },
-        instructions: ['PI_ROLE_TEST'],
-        skills: [],
-        mcp: []
-      }
-    });
-    const session = await native.createSession({ preparationId: preparation.preparationId });
-    expect(native.getExistingLiveSession(session.nativeSessionId)).toBeDefined();
+    try {
+      const installed = await runtime.installations.register({
+        executablePath: '/opt/pi',
+        kind: 'pi'
+      });
 
-    runtimeStore.updateInstallationVersion(RUNTIME_ID, 'v1.5.2', {
-      session: { status: 'unsupported', reasonCode: 'pi_sdk_dependency_missing', constraints: {} },
-      execution: { status: 'unsupported', reasonCode: 'pi_sdk_dependency_missing', constraints: {} }
-    });
+      // R1-05: public nativeSessions must not expose internal live-session bypasses
+      expect('openLiveSession' in runtime.nativeSessions).toBe(false);
+      expect('getExistingLiveSession' in runtime.nativeSessions).toBe(false);
 
-    await expect(
-      native.createSession({ preparationId: preparation.preparationId })
-    ).rejects.toMatchObject({
-      code: 'runtime_unavailable',
-      reasonCode: 'pi_sdk_dependency_missing'
-    });
-    await expect(
-      native.openLiveSession(session.nativeSessionId, preparation.preparationId)
-    ).rejects.toMatchObject({
-      code: 'runtime_unavailable',
-      reasonCode: 'pi_sdk_dependency_missing'
-    });
-    // Existing live session remains reachable for post-downgrade interrupt/reconcile (OAR1-R3-01)
-    expect(native.getExistingLiveSession(session.nativeSessionId)).toBeDefined();
-    await expect(native.dispose()).resolves.toBeUndefined();
-    expect(harness.openedSessions[0]?.disposed).toBe(true);
+      const started = await runtime.executions.start({
+        operationId: '11111111-1111-4111-8111-111111111101',
+        runtimeId: installed.runtimeId,
+        workspaceDirectory: workspaceDir,
+        input: { text: 'hold active pi turn' },
+        settings: {
+          roleRevision: 1,
+          scopeId: SCOPE_ID,
+          authSource: 'native_current',
+          model: { providerId: PROVIDER, modelId: MODEL, variant: 'high' },
+          thinking: { variant: 'high' },
+          instructions: ['PI_ROLE_TEST'],
+          skills: [],
+          mcp: []
+        }
+      });
+      expect(started.status).toBe('accepted');
+
+      // Downgrade Pi installation in SQLite while the active execution is still running
+      runtimeStore.updateInstallationVersion(installed.runtimeId, 'v1.5.2', {
+        session: { status: 'unsupported', reasonCode: 'pi_sdk_dependency_missing', constraints: {} },
+        execution: { status: 'unsupported', reasonCode: 'pi_sdk_dependency_missing', constraints: {} }
+      });
+
+      // New sessions / starts are blocked by pi_sdk_dependency_missing
+      await expect(
+        runtime.nativeSessions.prepare({
+          runtimeId: installed.runtimeId,
+          scopeId: SCOPE_ID,
+          workspaceDirectory: workspaceDir,
+          settings: {
+            roleRevision: 1,
+            scopeId: SCOPE_ID,
+            authSource: 'native_current',
+            model: { providerId: PROVIDER, modelId: MODEL, variant: 'high' },
+            instructions: ['PI_ROLE_TEST'],
+            skills: [],
+            mcp: []
+          }
+        })
+      ).rejects.toMatchObject({
+        code: 'runtime_unavailable',
+        reasonCode: 'pi_sdk_dependency_missing'
+      });
+
+      // Existing live session remains reachable for post-downgrade interrupt (OAR1-R3-01)
+      const stopReceipt = await runtime.executions.interrupt(
+        started.executionId!,
+        '11111111-1111-4111-8111-111111111102'
+      );
+      expect(stopReceipt.status).not.toBe('failed');
+
+      releaseTurn();
+      await expect(runtime.close()).resolves.toBeUndefined();
+      expect(harness.openedSessions[0]?.disposed).toBe(true);
+    } finally {
+      releaseTurn();
+      db.close();
+    }
   });
 
   it('enforces version-unsupported gates for codex and claude with zero writes while unlocking dsh in OAR-2', async () => {

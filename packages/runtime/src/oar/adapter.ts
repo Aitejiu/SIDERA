@@ -35,6 +35,10 @@ const PI_STRICT_VERSION_PATTERN =
 
 export type OarEnvOverlay = Readonly<Record<string, string | null | undefined>>;
 
+export interface OarSessionOpenContext extends Partial<SessionOpenContext> {
+  readonly signal?: AbortSignal;
+}
+
 export type OarInstallationProbeResult = InstallationSnapshot & {
   /**
    * True when the Pi executable itself was verified by fallback probing but
@@ -64,7 +68,7 @@ export interface OarRuntimeAdapter {
     kind: OarRuntimeKind,
     installation: AvailableInstallation,
     options: SessionOptions,
-    context?: SessionOpenContext
+    context?: OarSessionOpenContext
   ): Promise<Session>;
 
   credentialsOf(kind: OarRuntimeKind): Promise<RuntimeCredentials | undefined>;
@@ -314,11 +318,76 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
     kind: OarRuntimeKind,
     installation: AvailableInstallation,
     options: SessionOptions,
-    context?: SessionOpenContext
+    context?: OarSessionOpenContext
   ): Promise<Session> {
+    const signal = context?.signal;
+    if (signal?.aborted) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Runtime closed while opening native session.',
+        'runtime_closed'
+      );
+    }
     const command = installation.via === 'executable' ? installation.command : undefined;
     const runtime = await this.#loadRuntime(kind, command);
-    return runtime.session(installation, options, context);
+    if (signal?.aborted) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Runtime closed while opening native session.',
+        'runtime_closed'
+      );
+    }
+    const nativeContext: SessionOpenContext | undefined =
+      context?.requested !== undefined && context?.placement !== undefined
+        ? { requested: context.requested, placement: context.placement }
+        : undefined;
+    const openPromise = runtime.session(installation, options, nativeContext);
+    if (!signal) {
+      return openPromise;
+    }
+    return new Promise<Session>((resolve, reject) => {
+      const onAbort = () => {
+        void openPromise.then(
+          (session) => session.dispose().catch(() => undefined),
+          () => undefined
+        );
+        reject(
+          new RuntimeModuleError(
+            'runtime_unavailable',
+            'Runtime closed while opening native session.',
+            'runtime_closed'
+          )
+        );
+      };
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+      openPromise.then(
+        (session) => {
+          signal.removeEventListener('abort', onAbort);
+          if (signal.aborted) {
+            void session.dispose().catch(() => undefined);
+            reject(
+              new RuntimeModuleError(
+                'runtime_unavailable',
+                'Runtime closed while opening native session.',
+                'runtime_closed'
+              )
+            );
+            return;
+          }
+          resolve(session);
+        },
+        (error: unknown) => {
+          signal.removeEventListener('abort', onAbort);
+          if (!signal.aborted) {
+            reject(error);
+          }
+        }
+      );
+    });
   }
 
   async credentialsOf(kind: OarRuntimeKind): Promise<RuntimeCredentials | undefined> {
@@ -463,7 +532,7 @@ export function formatOarModelSelection(
   if (
     PROVIDER_PREFIXED_MODEL_RUNTIMES.has(kind) &&
     providerId !== '' &&
-    !modelId.includes('/')
+    !modelId.startsWith(`${providerId}/`)
   ) {
     return `${providerId}/${modelId}`;
   }
@@ -483,6 +552,7 @@ export interface ClassifiedOarError {
   readonly reasonCode: string;
   readonly message: string;
   readonly option?: string;
+  readonly sessionId?: string;
 }
 
 /**
@@ -511,13 +581,19 @@ export function classifyOarError(error: unknown): ClassifiedOarError {
       readonly option?: unknown;
       readonly reason?: unknown;
       readonly code?: unknown;
+      readonly sessionId?: unknown;
     };
     if (error.name === 'SessionNotFoundError') {
+      const sessionId =
+        typeof record.sessionId === 'string' && record.sessionId.trim() !== ''
+          ? record.sessionId.trim()
+          : undefined;
       return {
         kind: 'session_not_found',
         code: 'runtime_not_found',
         reasonCode: 'session_resume_not_found',
-        message: error.message
+        message: error.message,
+        ...(sessionId === undefined ? {} : { sessionId })
       };
     }
     if (error.name === 'SessionUnavailableError') {

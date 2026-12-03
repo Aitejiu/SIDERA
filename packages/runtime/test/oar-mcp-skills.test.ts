@@ -219,7 +219,7 @@ describe('OAR-2 authSource, in-memory secret isolation, and Pi+stdio MCP env bou
     }
   });
 
-  it('omits null env removals only for Pi + stdio MCP while stripping unrelated host env for Pi without stdio MCP', async () => {
+  it('strips unrelated ambient host env via null even for Pi + stdio MCP (R1-02)', async () => {
     const root = trackedDir('workbench-oar-pi-mcp-');
     const ws = workspace(root, 'project');
     const db = createDb();
@@ -272,7 +272,7 @@ describe('OAR-2 authSource, in-memory secret isolation, and Pi+stdio MCP env bou
         kind: 'pi'
       });
 
-      // Case 1: Pi + stdio MCP -> ZERO null values in SessionOptions.env
+      // Case 1: Pi + stdio MCP -> unrelated host sentinel IS stripped via null (R1-02)
       const prepStdio = await runtime.nativeSessions.prepare({
         runtimeId: pi.runtimeId,
         scopeId: SCOPE_ID,
@@ -298,7 +298,7 @@ describe('OAR-2 authSource, in-memory secret isolation, and Pi+stdio MCP env bou
       });
       await runtime.nativeSessions.createSession({ preparationId: prepStdio.preparationId });
       const stdioEnv = harness.openedSessions[0]!.options.env ?? {};
-      expect(Object.values(stdioEnv).some((v) => v === null)).toBe(false);
+      expect(stdioEnv.WB_PI_HOST_MARKER).toBeNull();
       expect(harness.openedSessions[0]!.options.mcpServers).toEqual([
         { name: 'local-stdio', command: '/usr/bin/env', args: ['echo'], env: { FOO: 'bar' } }
       ]);

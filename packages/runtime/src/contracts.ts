@@ -744,7 +744,7 @@ export interface RuntimePreparationResource {
   /** True only when the Native inventory actually reported this resource. */
   readonly observed: boolean;
   readonly verified: boolean;
-  readonly observedAt: IsoDateTime;
+  readonly observedAt?: IsoDateTime;
   readonly reasonCode?: string;
 }
 

@@ -44,11 +44,11 @@ import {
 } from './installations.js';
 import {
   OarModelInspectionService,
-  OarNativeSessionService,
   OarNativeStatusService,
   createDefaultOarRuntimeAdapter,
   type OarRuntimeAdapter
 } from './oar/index.js';
+import { createOarNativeSessionBundle } from './oar/session-service.js';
 import { type ModuleMigration } from './migrations.js';
 import {
   InteractiveTerminalStore,
@@ -168,6 +168,7 @@ export interface RuntimeModuleOptions {
   readonly piEnvironment?: Readonly<Record<string, string>>;
   readonly runtimeEnvironmentOverrides?: Readonly<Record<string, Readonly<Record<string, string>>>>;
   readonly oarAdapter?: OarRuntimeAdapter;
+  readonly probeFifoAvailable?: () => Promise<boolean>;
   readonly herdrCoreExecutablePath?: string | null;
   readonly interactiveTerminalTransport?: HerdrCoreTransport;
   readonly interactiveTerminalLeaseGraceMs?: number;
@@ -415,12 +416,18 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
     });
 
   let nativeSessions: RuntimeNativeSessionService = new UnavailableNativeSessionService();
-  let oarNativeSessions: OarNativeSessionService | undefined;
+  let portProvider: OarExecutionPortProvider | undefined;
   if (store && options.dataRoot && options.secretReader && options.authorizer) {
-    oarNativeSessions = new OarNativeSessionService({
+    const bundle = createOarNativeSessionBundle({
       store,
       dataRoot: options.dataRoot,
       oarAdapter,
+      ...(options.probeFifoAvailable === undefined
+        ? {}
+        : { probeFifoAvailable: options.probeFifoAvailable }),
+      ...(options.terminationTimeoutMs === undefined
+        ? {}
+        : { terminationTimeoutMs: options.terminationTimeoutMs }),
       ...(options.nativeDataDirectory === undefined
         ? {}
         : { nativeDataDirectory: options.nativeDataDirectory }),
@@ -453,7 +460,8 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
       ...(options.clock === undefined ? {} : { now: options.clock }),
       ...(options.idFactory === undefined ? {} : { idFactory: options.idFactory })
     });
-    nativeSessions = oarNativeSessions;
+    nativeSessions = bundle.nativeSessions;
+    portProvider = bundle.ports;
   }
 
   const modelInspectionService =
@@ -553,7 +561,6 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
 
   let executions: RuntimeExecutionGateway = new UnavailableExecutionGateway();
   let executionService: RuntimeExecutionService | undefined;
-  const portProvider: OarExecutionPortProvider | undefined = oarNativeSessions;
   if (!options.executionGateway && store && portProvider && options.dataRoot) {
     executionService = new RuntimeExecutionService({
       store,
@@ -568,7 +575,10 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
         : { maxActiveExecutions: options.maxActiveExecutions }),
       ...(options.recoveryTimeoutMs === undefined
         ? {}
-        : { recoveryTimeoutMs: options.recoveryTimeoutMs })
+        : { recoveryTimeoutMs: options.recoveryTimeoutMs }),
+      ...(options.terminationTimeoutMs === undefined
+        ? {}
+        : { terminationTimeoutMs: options.terminationTimeoutMs })
     });
     executions = executionService;
   }

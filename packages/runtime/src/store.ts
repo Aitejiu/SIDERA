@@ -475,13 +475,73 @@ export class RuntimeStore {
       .run(directory, new Date().toISOString(), nativeSessionId);
   }
 
+  #tableExists(name: string): boolean {
+    return (
+      this.#db
+        .prepare("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?")
+        .get(name) !== undefined
+    );
+  }
+
+  #columnExists(table: string, column: string): boolean {
+    if (!this.#tableExists(table)) return false;
+    const rows = this.#db.prepare(`PRAGMA table_info(${table})`).all() as readonly { name?: unknown }[];
+    return rows.some((row) => row.name === column);
+  }
+
+  #hasPendingMove(nativeSessionId: string): boolean {
+    if (!this.#tableExists('runtime_session_moves')) return false;
+    return (
+      this.#db
+        .prepare(
+          `SELECT 1 AS present FROM runtime_session_moves
+           WHERE native_session_id = ? AND state = 'pending'`
+        )
+        .get(nativeSessionId) !== undefined
+    );
+  }
+
+  #hasActiveExecutionForSession(nativeSessionId: string, excludeExecutionId?: string): boolean {
+    if (!this.#tableExists('runtime_executions')) return false;
+    const activeClause = this.#columnExists('runtime_executions', 'claim_active')
+      ? 'claim_active = 1'
+      : "state IN ('starting', 'running', 'waiting_approval', 'unknown')";
+    if (excludeExecutionId === undefined) {
+      return (
+        this.#db
+          .prepare(
+            `SELECT 1 AS present FROM runtime_executions
+             WHERE native_session_id = ? AND ${activeClause}`
+          )
+          .get(nativeSessionId) !== undefined
+      );
+    }
+    return (
+      this.#db
+        .prepare(
+          `SELECT 1 AS present FROM runtime_executions
+           WHERE native_session_id = ? AND ${activeClause} AND execution_id <> ?`
+        )
+        .get(nativeSessionId, excludeExecutionId) !== undefined
+    );
+  }
+
   /**
-   * Atomically reserve a Session move. An existing `pending` reservation is
-   * never overwritten; a recorded `rejected` row may become pending again.
-   * Returns false when another accepted move already owns the Session.
+   * Atomically reserve a Session move. An existing `pending` reservation, an
+   * active execution, or any existing Session claim blocks reservation in the
+   * same SQLite transaction (`R1-06`).
    */
   tryReserveMove(move: RuntimePendingMoveRow): boolean {
     return this.#db.transaction(() => {
+      if (this.#hasActiveExecutionForSession(move.nativeSessionId)) {
+        return false;
+      }
+      if (this.#tableExists('runtime_session_claims')) {
+        const claim = this.#db
+          .prepare('SELECT claim_id FROM runtime_session_claims WHERE native_session_id = ?')
+          .get(move.nativeSessionId);
+        if (claim !== undefined) return false;
+      }
       const result = this.#db
         .prepare(
           `INSERT INTO runtime_session_moves
@@ -654,14 +714,11 @@ export class RuntimeStore {
           throw new MoveTransitionConflict();
         }
 
-        // Validate the current claim before the first write. A completion may
-        // only proceed when the Session has no claim (legacy) or the claim is
-        // exactly this reservation's move claim.
-        const claimTable = this.#db
-          .prepare(
-            "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'runtime_session_claims'"
-          )
-          .get();
+        // Validate active executions and claims before the first write (`R1-06`).
+        if (this.#hasActiveExecutionForSession(nativeSessionId)) {
+          throw new MoveTransitionConflict();
+        }
+        const claimTable = this.#tableExists('runtime_session_claims');
         const claim = claimTable
           ? this.#db
               .prepare(
@@ -758,11 +815,15 @@ export class RuntimeStore {
     | { readonly status: 'accepted' }
     | { readonly status: 'operation_exists'; readonly operation: RuntimeOperationRow }
     | { readonly status: 'session_busy' }
+    | { readonly status: 'move_in_progress' }
     | { readonly status: 'runtime_busy' } {
     const claim = this.#db.transaction(() => {
       const existing = this.getOperation(input.operationId);
       if (existing) return { status: 'operation_exists', operation: existing } as const;
       if (input.nativeSessionId !== undefined) {
+        if (this.#hasPendingMove(input.nativeSessionId)) {
+          return { status: 'move_in_progress' } as const;
+        }
         const active = this.#db
           .prepare(
             `SELECT 1 AS present FROM runtime_executions
@@ -824,6 +885,9 @@ export class RuntimeStore {
       const existing = this.getOperation(input.operationId);
       if (existing) return { status: 'operation_exists', operation: existing } as const;
       if (input.nativeSessionId !== undefined) {
+        if (this.#hasPendingMove(input.nativeSessionId)) {
+          return { status: 'move_in_progress' } as const;
+        }
         const active = this.#db
           .prepare(
             `SELECT 1 AS present FROM runtime_executions
@@ -921,25 +985,35 @@ export class RuntimeStore {
   ): boolean {
     try {
       return this.#db.transaction(() => {
+        if (this.#hasPendingMove(nativeSessionId)) return false;
+        const existingClaim = this.#db
+          .prepare('SELECT claim_id, kind FROM runtime_session_claims WHERE native_session_id = ?')
+          .get(nativeSessionId);
+        if (existingClaim !== undefined) {
+          const value = record(existingClaim);
+          if (string(value.claim_id) !== executionId || string(value.kind) !== 'execution') {
+            return false;
+          }
+        }
         const result = this.#db
           .prepare(
             `UPDATE runtime_executions
              SET native_session_id = ?, preparation_id = ?, updated_at = ?
-             WHERE execution_id = ?`
+             WHERE execution_id = ?
+               AND state NOT IN ('succeeded','failed','interrupted')
+               AND claim_active = 1`
           )
           .run(nativeSessionId, preparationId, now, executionId);
         if (result.changes !== 1) return false;
-        this.#db
-          .prepare(
-            `INSERT INTO runtime_session_claims
-             (native_session_id, claim_id, kind, created_at) VALUES (?, ?, 'execution', ?)
-             ON CONFLICT(native_session_id) DO NOTHING`
-          )
-          .run(nativeSessionId, executionId, now);
-        const claim = this.#db
-          .prepare('SELECT claim_id FROM runtime_session_claims WHERE native_session_id = ?')
-          .get(nativeSessionId);
-        return claim !== undefined && string(record(claim).claim_id) === executionId;
+        if (existingClaim === undefined) {
+          this.#db
+            .prepare(
+              `INSERT INTO runtime_session_claims
+               (native_session_id, claim_id, kind, created_at) VALUES (?, ?, 'execution', ?)`
+            )
+            .run(nativeSessionId, executionId, now);
+        }
+        return true;
       })();
     } catch {
       return false;
@@ -1220,6 +1294,54 @@ export class RuntimeStore {
          WHERE execution_id = ?`
       )
       .run(operationId, status, now, executionId);
+  }
+
+  /**
+   * Atomically claim an interrupt `operationId` for `executionId` in
+   * `runtime_operations` so retries replay the persisted `StopReceipt` without
+   * duplicate `abort()` calls and cross-execution reuse is rejected (`R1-09`).
+   */
+  tryBeginInterruptOperation(input: {
+    readonly operationId: string;
+    readonly executionId: string;
+    readonly now: string;
+  }):
+    | { readonly status: 'accepted' }
+    | { readonly status: 'exists'; readonly operation: RuntimeOperationRow }
+    | { readonly status: 'conflict' } {
+    const requestHash = `interrupt:${input.executionId}`;
+    return this.#db.transaction(() => {
+      const existing = this.getOperation(input.operationId);
+      if (existing !== undefined) {
+        if (existing.requestHash !== requestHash) {
+          return { status: 'conflict' } as const;
+        }
+        return { status: 'exists', operation: existing } as const;
+      }
+      this.#db
+        .prepare(
+          `INSERT INTO runtime_operations
+           (operation_id, request_hash, status, receipt_json, created_at, updated_at)
+           VALUES (?, ?, 'interrupting', NULL, ?, ?)`
+        )
+        .run(input.operationId, requestHash, input.now, input.now);
+      return { status: 'accepted' } as const;
+    })();
+  }
+
+  completeInterruptOperation(
+    operationId: string,
+    status: string,
+    receiptJson: string,
+    now: string
+  ): void {
+    this.#db
+      .prepare(
+        `UPDATE runtime_operations
+         SET status = ?, receipt_json = ?, updated_at = ?
+         WHERE operation_id = ?`
+      )
+      .run(status, receiptJson, now, operationId);
   }
 
   appendExecutionEvent(input: {
@@ -1526,8 +1648,9 @@ export class RuntimeStore {
     | { readonly status: 'reopened' }
     | { readonly status: 'runtime_busy'; readonly operation?: RuntimeOperationRow }
     | { readonly status: 'session_busy'; readonly operation?: RuntimeOperationRow }
+    | { readonly status: 'move_in_progress'; readonly operation?: RuntimeOperationRow }
     | { readonly status: 'not_reopenable'; readonly operation?: RuntimeOperationRow } {
-    return this.#db.transaction((): { readonly status: 'reopened' } | { readonly status: 'runtime_busy'; readonly operation?: RuntimeOperationRow } | { readonly status: 'session_busy'; readonly operation?: RuntimeOperationRow } | { readonly status: 'not_reopenable'; readonly operation?: RuntimeOperationRow } => {
+    return this.#db.transaction((): { readonly status: 'reopened' } | { readonly status: 'runtime_busy'; readonly operation?: RuntimeOperationRow } | { readonly status: 'session_busy'; readonly operation?: RuntimeOperationRow } | { readonly status: 'move_in_progress'; readonly operation?: RuntimeOperationRow } | { readonly status: 'not_reopenable'; readonly operation?: RuntimeOperationRow } => {
       const operation =
         input.operationId === undefined ? undefined : this.getOperation(input.operationId);
       const operationGuard = input.operationId !== undefined;
@@ -1563,6 +1686,9 @@ export class RuntimeStore {
         return { status: 'runtime_busy', ...currentOperation } as const;
       }
       if (input.nativeSessionId !== undefined) {
+        if (this.#hasPendingMove(input.nativeSessionId)) {
+          return { status: 'move_in_progress', ...currentOperation } as const;
+        }
         const otherActive = this.#db
           .prepare(
             `SELECT 1 AS present FROM runtime_executions

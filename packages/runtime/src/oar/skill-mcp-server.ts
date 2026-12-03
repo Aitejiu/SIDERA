@@ -1,5 +1,3 @@
-import path from 'node:path';
-
 import type { HostTool, ServedMcpTools } from '@botiverse/oar';
 import { isMap, isScalar, parseDocument } from 'yaml';
 
@@ -101,11 +99,7 @@ function safeRelativeSkillPath(raw: unknown): string | undefined {
   if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
     return undefined;
   }
-  const normalized = path.posix.normalize(raw);
-  if (normalized === '.' || normalized === '..' || normalized.startsWith('../') || normalized.startsWith('/')) {
-    return undefined;
-  }
-  return normalized;
+  return raw;
 }
 
 /**

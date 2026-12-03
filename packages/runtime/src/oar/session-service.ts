@@ -1,6 +1,10 @@
+import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
+import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 
 import type {
   AvailableInstallation,
@@ -37,6 +41,9 @@ import type {
   SkillPin
 } from '../contracts.js';
 import { RuntimeModuleError } from '../errors.js';
+import type { OarExecutionPortProvider } from '../execution-port.js';
+import { trustedNodeProbeEnvironment } from '../host-node-path.js';
+import { upgradeTransitionalOarCapabilities } from '../installations.js';
 import {
   validateMcpDefinition,
   validateSkillPackage,
@@ -45,6 +52,7 @@ import {
   type ValidatedSkillPackage
 } from '../resource-content.js';
 import type {
+  RuntimePendingMoveRow,
   RuntimePreparationRow,
   RuntimeSessionRow,
   RuntimeStore
@@ -64,7 +72,8 @@ import {
 } from './catalog.js';
 import {
   resolveOarRuntimeEnvironment,
-  type OarRuntimeEnvironmentOptions
+  type OarRuntimeEnvironmentOptions,
+  type ResolvedOarRuntimeEnvironment
 } from './environment.js';
 import { selectCredentialEnvName } from './model-inspection-service.js';
 import {
@@ -75,9 +84,31 @@ import {
   type PreparedRoleSkill
 } from './skill-mcp-server.js';
 
+const execFileAsync = promisify(execFile);
+
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const OAR_DELIVERY_VERSION = 'oar-mcp-skills-v1';
+const MAX_CACHED_PREPARATIONS = 64;
+const DEFAULT_DISPOSE_TIMEOUT_MS = 15_000;
+const FIFO_MCP_RUNTIMES = new Set<OarRuntimeKind>(['claude', 'qoder']);
+const STORE_FINGERPRINT_ENV_KEYS = [
+  'HOME',
+  'XDG_DATA_HOME',
+  'XDG_CONFIG_HOME',
+  'CODEX_HOME',
+  'CLAUDE_CONFIG_DIR',
+  'PI_CODING_AGENT_DIR',
+  'GEMINI_HOME',
+  'KIMI_CODE_HOME',
+  'GROK_HOME',
+  'QWEN_HOME',
+  'DSH_HOME',
+  'FACTORY_HOME_OVERRIDE',
+  'QODER_HOME',
+  'CODEBUDDY_CONFIG_DIR',
+  'BOTTEGA_HOME'
+] as const;
 const RESERVED_MCP_NAMES = new Set([
   '__proto__',
   'constructor',
@@ -89,6 +120,8 @@ const RESERVED_MCP_NAMES = new Set([
   'propertyIsEnumerable',
   'toLocaleString'
 ]);
+
+const INTERNAL_PORTS_SYMBOL = Symbol('workbench.oar.internalPorts');
 
 function assertUuid(value: unknown, field: string): asserts value is string {
   if (typeof value !== 'string' || !UUID_PATTERN.test(value)) {
@@ -138,10 +171,38 @@ export function stableHash(value: unknown): string {
 }
 
 /**
+ * Computes a deterministic, non-secret fingerprint of the runtime's effective
+ * authSource + native account/session store directory (`R1-08`).
+ */
+export function computeStoreLocationFingerprint(
+  kind: OarRuntimeKind,
+  authSource: RuntimeAuthSource,
+  resolvedEnv: ResolvedOarRuntimeEnvironment
+): string {
+  const storeLocations: Record<string, string> = {};
+  for (const key of STORE_FINGERPRINT_ENV_KEYS) {
+    const val = resolvedEnv.env[key];
+    if (typeof val === 'string' && val.trim() !== '') {
+      storeLocations[key] = val;
+    }
+  }
+  const digest = stableHash({
+    kind,
+    authSource,
+    storeDir: resolvedEnv.storeDirectory ?? null,
+    storeLocations
+  });
+  return `oar-store:v1:${digest}`;
+}
+
+/**
  * Shared fail-closed capability gate enforced before any FS/DB/secret/spawn
  * side effects on prepare, createSession, or live session open/resume.
+ * Automatically upgrades persisted OAR-1 `oar_session_pending_cutover` markers
+ * while preserving version floors and `pi_sdk_dependency_missing` (`R1-17`).
  */
-export function assertExecutionSupported(installation: RuntimeInstallation): void {
+export function assertExecutionSupported(rawInstallation: RuntimeInstallation): void {
+  const installation = upgradeTransitionalOarCapabilities(rawInstallation);
   const session = installation.capabilities.session;
   if (session?.status === 'unsupported') {
     throw new RuntimeModuleError(
@@ -175,6 +236,33 @@ export function assertExecutionSupported(installation: RuntimeInstallation): voi
   }
 }
 
+/**
+ * Probes whether POSIX `mkfifo -m 600` is available on the host so OAR's
+ * `handOverMcpConfigFile` for Claude/Qoder delivers MCP credentials strictly
+ * over a kernel FIFO without falling back to a plain disk file (`R1-03`).
+ */
+export async function defaultProbeFifoAvailable(): Promise<boolean> {
+  if (process.platform === 'win32') return false;
+  let dir: string | undefined;
+  try {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'workbench-fifo-probe-'));
+    await fs.chmod(dir, 0o700);
+    const fifoPath = path.join(dir, 'probe.fifo');
+    await execFileAsync('mkfifo', ['-m', '600', fifoPath], {
+      timeout: 5_000,
+      windowsHide: true,
+      env: trustedNodeProbeEnvironment()
+    });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (dir !== undefined) {
+      await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+}
+
 interface PreparedOarContext {
   readonly preparationId: string;
   readonly runtimeId: string;
@@ -184,6 +272,7 @@ interface PreparedOarContext {
   readonly version: string;
   readonly workspaceDirectory: string;
   readonly authSource: RuntimeAuthSource;
+  readonly storeFingerprint: string;
   readonly model: ModelSelection;
   readonly oarModel: string;
   readonly oarEffort?: string;
@@ -198,7 +287,14 @@ interface PreparedOarContext {
   readonly refusedSessionOptions: RefusedSessionOptions;
 }
 
+interface ObservedResourceState {
+  readonly status: 'available' | 'degraded' | 'unavailable';
+  readonly observed: boolean;
+  readonly observedAt?: string;
+}
+
 export interface OarLiveSessionHandle {
+  readonly handleId: string;
   readonly nativeSessionId: string;
   readonly runtimeId: string;
   readonly scopeId: string;
@@ -219,6 +315,8 @@ export interface OarNativeSessionServiceOptions extends OarRuntimeEnvironmentOpt
   readonly resourceReader?: RuntimeResourceReader;
   readonly authorizer: RuntimeAuthorizer;
   readonly oarAdapter?: OarRuntimeAdapter;
+  readonly probeFifoAvailable?: () => Promise<boolean>;
+  readonly terminationTimeoutMs?: number;
   readonly now?: () => string;
   readonly idFactory?: () => string;
 }
@@ -238,6 +336,7 @@ function validatePinnedResourceRefs(
     readonly digest: string;
     readonly kind: 'skill' | 'mcp';
   }> = [];
+  const seenSkillKeys = new Set<string>();
   for (const pin of skills) {
     if (
       typeof pin.resourceId !== 'string' ||
@@ -254,6 +353,15 @@ function validatePinnedResourceRefs(
         'resource_pin_invalid'
       );
     }
+    const key = `${pin.resourceId}@${pin.revision}`;
+    if (seenSkillKeys.has(key)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Duplicate skill pin in preparation request.',
+        'resource_pin_invalid'
+      );
+    }
+    seenSkillKeys.add(key);
     refs.push({
       resourceId: pin.resourceId,
       revision: pin.revision,
@@ -261,6 +369,7 @@ function validatePinnedResourceRefs(
       kind: 'skill'
     });
   }
+  const seenMcpKeys = new Set<string>();
   for (const pin of mcp) {
     if (
       typeof pin.resourceId !== 'string' ||
@@ -277,6 +386,15 @@ function validatePinnedResourceRefs(
         'resource_pin_invalid'
       );
     }
+    const key = `${pin.resourceId}@${pin.revision}`;
+    if (seenMcpKeys.has(key)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Duplicate MCP pin in preparation request.',
+        'resource_pin_invalid'
+      );
+    }
+    seenMcpKeys.add(key);
     refs.push({
       resourceId: pin.resourceId,
       revision: pin.revision,
@@ -288,6 +406,13 @@ function validatePinnedResourceRefs(
 }
 
 function mcpHasCredentials(definition: McpDefinition): boolean {
+  if (definition.transport === 'stdio') {
+    return Object.values(definition.environment ?? {}).some((value) => value.kind === 'secret');
+  }
+  return Object.values(definition.headers ?? {}).some((value) => value.kind === 'secret');
+}
+
+function mcpHasAnyCredentialValues(definition: McpDefinition): boolean {
   if (definition.transport === 'stdio') {
     return Object.keys(definition.environment ?? {}).length > 0;
   }
@@ -303,19 +428,19 @@ function toAvailableInstallation(installation: RuntimeInstallation): AvailableIn
   };
 }
 
+/**
+ * Builds an isolated OAR `SessionOptions.env` overlay stripping every ambient
+ * host `process.env` key with `null` before applying the controlled runtime
+ * environment and optional in-memory secret (`R1-02`: applies unconditionally
+ * across all runtimes, including subprocess Pi + stdio MCP).
+ */
 function buildControlledSessionEnv(
-  kind: OarRuntimeKind,
   resolvedEnv: Readonly<Record<string, string>>,
-  hasStdioMcp: boolean,
   secretEntry?: readonly [string, string]
 ): Record<string, string | null> {
   const result: Record<string, string | null> = {};
-  // Pi's stdio MCP transport re-inherits the host environment and refuses
-  // explicit `null` removals when combined with stdio mcpServers.
-  if (!(kind === 'pi' && hasStdioMcp)) {
-    for (const key of Object.keys(process.env)) {
-      result[key] = null;
-    }
+  for (const key of Object.keys(process.env)) {
+    result[key] = null;
   }
   for (const [key, value] of Object.entries(resolvedEnv)) {
     result[key] = value;
@@ -324,6 +449,36 @@ function buildControlledSessionEnv(
     result[secretEntry[0]] = secretEntry[1];
   }
   return result;
+}
+
+/**
+ * Tightens verification-only session opens (move / verifyMove / reconcileSession)
+ * to minimal read-only / plan permissions without altering normal unattended
+ * coding sessions (`R1-01`).
+ */
+function verificationOpenRestrictions(
+  kind: OarRuntimeKind,
+  baseEnv: Readonly<Record<string, string | null>>,
+  includeEnv: boolean
+): {
+  readonly env?: Readonly<Record<string, string | null>>;
+  readonly launchArgs?: readonly string[];
+} {
+  if (kind === 'codex') {
+    return {
+      ...(includeEnv
+        ? { env: { ...baseEnv, OAR_CODEX_SANDBOX: 'read-only' } }
+        : {}),
+      launchArgs: ['-c', 'sandbox_mode="read-only"']
+    };
+  }
+  if (kind === 'claude') {
+    return {
+      ...(includeEnv ? { env: baseEnv } : {}),
+      launchArgs: ['--permission-mode', 'plan']
+    };
+  }
+  return includeEnv ? { env: baseEnv } : {};
 }
 
 function sessionFromRow(row: RuntimeSessionRow): RuntimeNativeSession {
@@ -342,11 +497,30 @@ function sessionFromRow(row: RuntimeSessionRow): RuntimeNativeSession {
   };
 }
 
+function combineAbortSignals(primary: AbortSignal, secondary?: AbortSignal): AbortSignal {
+  if (secondary === undefined) return primary;
+  if (typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([primary, secondary]);
+  }
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (primary.aborted || secondary.aborted) {
+    controller.abort();
+    return controller.signal;
+  }
+  primary.addEventListener('abort', abort, { once: true });
+  secondary.addEventListener('abort', abort, { once: true });
+  return controller.signal;
+}
+
 /**
  * Unified OAR session service backing all 14 executable CLI runtimes through
  * `@botiverse/oar@0.143.0` (`Session` + `serveMcpTools`), while preserving
  * `RuntimeStore` durability, authorization-first checks, in-memory secret
  * isolation, and bounded `dispose()`.
+ *
+ * Public surface exposes ONLY `RuntimeNativeSessionService` methods; internal
+ * execution ports are wired privately via `createOarNativeSessionBundle` (`R1-05`).
  */
 export class OarNativeSessionService implements RuntimeNativeSessionService {
   readonly #store: RuntimeStore;
@@ -356,13 +530,20 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
   readonly #authorizer: RuntimeAuthorizer;
   readonly #oarAdapter: OarRuntimeAdapter;
   readonly #envOptions: OarRuntimeEnvironmentOptions;
+  readonly #probeFifoAvailable: () => Promise<boolean>;
+  readonly #terminationTimeoutMs: number;
   readonly #now: () => string;
   readonly #idFactory: () => string;
   readonly #preparations = new Map<string, PreparedOarContext>();
+  readonly #observedResources = new Map<string, Map<string, ObservedResourceState>>();
   readonly #liveSessions = new Map<string, OarLiveSessionHandle>();
+  readonly #handlesById = new Map<string, OarLiveSessionHandle>();
   readonly #inFlight = new Set<{ readonly promise: Promise<void>; readonly resolve: () => void }>();
+  readonly #closeController = new AbortController();
   #closing = false;
   #disposePromise: Promise<void> | undefined;
+
+  readonly [INTERNAL_PORTS_SYMBOL]: OarExecutionPortProvider;
 
   constructor(options: OarNativeSessionServiceOptions) {
     this.#store = options.store;
@@ -372,8 +553,17 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     this.#authorizer = options.authorizer;
     this.#oarAdapter = options.oarAdapter ?? createDefaultOarRuntimeAdapter();
     this.#envOptions = options;
+    this.#probeFifoAvailable = options.probeFifoAvailable ?? defaultProbeFifoAvailable;
+    this.#terminationTimeoutMs = Math.max(50, options.terminationTimeoutMs ?? DEFAULT_DISPOSE_TIMEOUT_MS);
     this.#now = options.now ?? (() => new Date().toISOString());
     this.#idFactory = options.idFactory ?? randomUUID;
+
+    this[INTERNAL_PORTS_SYMBOL] = {
+      openLiveSession: (nativeSessionId, preparationId, openOptions) =>
+        this.#openLiveSession(nativeSessionId, preparationId, openOptions),
+      getExistingLiveSession: (nativeSessionId) => this.#getExistingLiveSession(nativeSessionId),
+      getLiveSessionByHandleId: (handleId) => this.#getLiveSessionByHandleId(handleId)
+    };
   }
 
   get dataRoot(): string {
@@ -406,6 +596,39 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     }
   }
 
+  #evictSupersededPreparations(scopeId: string, keepPreparationId: string): void {
+    const livePrepIds = new Set<string>();
+    for (const handle of this.#liveSessions.values()) {
+      if (!handle.disposed) livePrepIds.add(handle.preparationId);
+    }
+    for (const [id, ctx] of this.#preparations.entries()) {
+      if (id === keepPreparationId) continue;
+      if (ctx.scopeId === scopeId && !livePrepIds.has(id)) {
+        this.#preparations.delete(id);
+      }
+    }
+    if (this.#preparations.size > MAX_CACHED_PREPARATIONS) {
+      for (const id of this.#preparations.keys()) {
+        if (this.#preparations.size <= MAX_CACHED_PREPARATIONS) break;
+        if (id === keepPreparationId || livePrepIds.has(id)) continue;
+        this.#preparations.delete(id);
+      }
+    }
+  }
+
+  #recordResourceObservation(
+    preparationId: string,
+    nativeName: string,
+    state: ObservedResourceState
+  ): void {
+    let map = this.#observedResources.get(preparationId);
+    if (map === undefined) {
+      map = new Map<string, ObservedResourceState>();
+      this.#observedResources.set(preparationId, map);
+    }
+    map.set(nativeName, state);
+  }
+
   async prepare(request: RuntimePreparationRequest): Promise<RuntimePreparation> {
     return this.#track(() => this.#prepare(request));
   }
@@ -435,14 +658,15 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       resourceRefs
     });
 
-    const installation = this.#store.getInstallation(request.runtimeId);
-    if (!installation) {
+    const rawInstallation = this.#store.getInstallation(request.runtimeId);
+    if (!rawInstallation) {
       throw new RuntimeModuleError(
         'runtime_not_found',
         'The runtime installation is not registered.',
         'runtime_not_registered'
       );
     }
+    const installation = upgradeTransitionalOarCapabilities(rawInstallation);
     assertExecutionSupported(installation);
     const kind = installation.kind as OarRuntimeKind;
     const catalog = getOarRuntimeCatalogEntry(kind);
@@ -506,6 +730,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         'native_db_override_unsupported'
       );
     }
+    const storeFingerprint = computeStoreLocationFingerprint(kind, authSource, resolvedEnv);
 
     const availableInstallation = toAvailableInstallation(installation);
     const sessionCaps: SessionCapabilityDeclaration = await this.#oarAdapter.sessionCapabilities(
@@ -518,7 +743,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         : (sessionCaps.refusedSessionOptions ?? {});
     const mcpTransports = new Set(sessionCaps.mcpTransports ?? []);
 
-    // Validate and check compatibility for mounted Skills & MCP BEFORE reading secrets.
+    // Validate and bind returned resources strictly to authorized request pins BEFORE reading secrets (`R1-04`).
     const preparedSkills: PreparedRoleSkill[] = [];
     const validatedMcps: Array<{
       readonly pin: McpPin;
@@ -570,8 +795,29 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         );
       }
 
-      const seenSkills = new Set<string>();
+      const expectedSkills = new Map<string, SkillPin>(
+        request.settings.skills.map((pin) => [`${pin.resourceId!}@${pin.revision!}`, pin] as const)
+      );
+      const matchedSkillKeys = new Set<string>();
+      const seenSkillNames = new Set<string>();
+
       for (const item of readResult.skills) {
+        const key = `${item.pin?.resourceId ?? ''}@${item.pin?.revision ?? ''}`;
+        const authorizedPin = expectedSkills.get(key);
+        if (
+          authorizedPin === undefined ||
+          matchedSkillKeys.has(key) ||
+          item.pin.digest !== authorizedPin.digest ||
+          item.pin.name !== authorizedPin.name
+        ) {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            'The host resource reader returned an unauthorized or duplicate skill resource.',
+            'resource_read_failed'
+          );
+        }
+        matchedSkillKeys.add(key);
+
         let validated: ValidatedSkillPackage;
         try {
           validated = validateSkillPackage({
@@ -585,36 +831,64 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
             'resource_read_failed'
           );
         }
-        if (validated.manifest.packageHash !== item.pin.digest) {
+        if (validated.manifest.packageHash !== authorizedPin.digest) {
           throw new RuntimeModuleError(
             'runtime_unavailable',
-            'A pinned skill package digest did not match the validated content.',
+            'A pinned skill package digest did not match the authorized pin.',
             'resource_read_failed'
           );
         }
         const filesMap = new Map(validated.files.map((file) => [file.path, file] as const));
         const skillMd = filesMap.get('SKILL.md')?.content ?? '';
-        const meta = extractSkillFrontmatterMetadata(skillMd, item.pin.name);
-        if (seenSkills.has(meta.name)) {
+        const meta = extractSkillFrontmatterMetadata(skillMd, authorizedPin.name);
+        if (seenSkillNames.has(meta.name)) {
           throw new RuntimeModuleError(
             'runtime_unavailable',
             `Duplicate mounted skill name '${meta.name}'.`,
             'duplicate_skill_name'
           );
         }
-        seenSkills.add(meta.name);
+        seenSkillNames.add(meta.name);
         preparedSkills.push({
-          resourceId: item.pin.resourceId!,
-          revision: item.pin.revision!,
+          resourceId: authorizedPin.resourceId!,
+          revision: authorizedPin.revision!,
           name: meta.name,
           description: meta.description,
           sourceDigest: validated.manifest.packageHash,
           files: filesMap
         });
       }
+      if (matchedSkillKeys.size !== expectedSkills.size) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'Not all authorized skills were returned by the host resource reader.',
+          'resource_read_failed'
+        );
+      }
 
+      const expectedMcps = new Map<string, McpPin>(
+        request.settings.mcp.map((pin) => [`${pin.resourceId!}@${pin.revision!}`, pin] as const)
+      );
+      const matchedMcpKeys = new Set<string>();
       const seenMcps = new Set<string>();
+
       for (const item of readResult.mcp) {
+        const key = `${item.pin?.resourceId ?? ''}@${item.pin?.revision ?? ''}`;
+        const authorizedPin = expectedMcps.get(key);
+        if (
+          authorizedPin === undefined ||
+          matchedMcpKeys.has(key) ||
+          item.pin.digest !== authorizedPin.digest ||
+          item.pin.name !== authorizedPin.name
+        ) {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            'The host resource reader returned an unauthorized or duplicate MCP resource.',
+            'resource_read_failed'
+          );
+        }
+        matchedMcpKeys.add(key);
+
         let validated: ValidatedMcpDefinition;
         try {
           validated = validateMcpDefinition(item.definition.definition);
@@ -625,14 +899,14 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
             'resource_read_failed'
           );
         }
-        if (validated.digest !== item.pin.digest) {
+        if (validated.digest !== authorizedPin.digest) {
           throw new RuntimeModuleError(
             'runtime_unavailable',
-            'A pinned MCP definition digest did not match the validated content.',
+            'A pinned MCP definition digest did not match the authorized pin.',
             'resource_read_failed'
           );
         }
-        const name = item.pin.name.trim();
+        const name = authorizedPin.name.trim();
         if (
           name === '' ||
           RESERVED_MCP_NAMES.has(name) ||
@@ -646,11 +920,18 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
           );
         }
         seenMcps.add(name);
-        validatedMcps.push({ pin: item.pin, validated });
+        validatedMcps.push({ pin: authorizedPin, validated });
+      }
+      if (matchedMcpKeys.size !== expectedMcps.size) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'Not all authorized MCP definitions were returned by the host resource reader.',
+          'resource_read_failed'
+        );
       }
     }
 
-    // Fail-closed capability checks for enabled MCPs and mounted Skills.
+    // Fail-closed capability checks for enabled MCPs and mounted Skills BEFORE reading secrets.
     const enabledMcps = validatedMcps.filter((item) => item.validated.definition.enabled);
     for (const item of enabledMcps) {
       const def = item.validated.definition;
@@ -661,7 +942,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
           'mcp_transport_unsupported'
         );
       }
-      if (mcpHasCredentials(def) && refused.mcpServerCredentials !== undefined) {
+      if (mcpHasAnyCredentialValues(def) && refused.mcpServerCredentials !== undefined) {
         throw new RuntimeModuleError(
           'runtime_unavailable',
           `Runtime '${kind}' refuses MCP server credentials (${refused.mcpServerCredentials}).`,
@@ -681,6 +962,25 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
           `Runtime '${kind}' does not support on-demand role skill delivery.`,
           'skills_unsupported'
         );
+      }
+    }
+
+    // R1-03: Claude and Qoder hand over --mcp-config via handOverMcpConfigFile,
+    // which falls back to a plain 0600 file if `mkfifo -m 600` is unavailable.
+    // Pre-check POSIX FIFO support BEFORE reading any secrets.
+    if (FIFO_MCP_RUNTIMES.has(kind)) {
+      const hasSecretUserMcp = enabledMcps.some((item) =>
+        mcpHasCredentials(item.validated.definition)
+      );
+      if (hasSecretUserMcp || preparedSkills.length > 0) {
+        const fifoAvailable = await this.#probeFifoAvailable();
+        if (!fifoAvailable) {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            `Runtime '${kind}' requires POSIX FIFO (mkfifo) support to deliver MCP credentials without writing secrets to disk.`,
+            hasSecretUserMcp ? 'mcp_credentials_unsupported' : 'skills_unsupported'
+          );
+        }
       }
     }
 
@@ -829,14 +1129,15 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     }
 
     this.#assertOpen();
-    const currentInstallation = this.#store.getInstallation(request.runtimeId);
-    if (!currentInstallation) {
+    const rawCurrentInstallation = this.#store.getInstallation(request.runtimeId);
+    if (!rawCurrentInstallation) {
       throw new RuntimeModuleError(
         'runtime_not_found',
         'The runtime installation is not registered.',
         'runtime_not_registered'
       );
     }
+    const currentInstallation = upgradeTransitionalOarCapabilities(rawCurrentInstallation);
     assertExecutionSupported(currentInstallation);
     if (
       currentInstallation.version !== installation.version ||
@@ -856,13 +1157,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       ...(effectiveVariant === undefined ? {} : { variant: effectiveVariant })
     };
     const agentId = agentIdFor(request.scopeId);
-    const hasStdioMcp = mcpServers.some((server) => !('type' in server));
-    const sessionEnv = buildControlledSessionEnv(
-      kind,
-      resolvedEnv.env,
-      hasStdioMcp,
-      modelSecretEntry
-    );
+    const sessionEnv = buildControlledSessionEnv(resolvedEnv.env, modelSecretEntry);
     const appendSystemPrompt = buildRoleSkillSystemPrompt(
       request.settings.instructions,
       preparedSkills
@@ -877,6 +1172,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       scopeId: request.scopeId,
       workspaceDirectory,
       authSource,
+      storeFingerprint,
       model: selectedModel,
       instructions: request.settings.instructions,
       skills: preparedSkills.map((item) => ({
@@ -940,7 +1236,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       agentId,
       model: selectedModel,
       workspaceDirectory,
-      configPath: '',
+      configPath: storeFingerprint,
       createdAt,
       ...(resourceSnapshot === undefined ? {} : { resourceSnapshot })
     };
@@ -955,6 +1251,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       version: installation.version,
       workspaceDirectory,
       authSource,
+      storeFingerprint,
       model: selectedModel,
       oarModel: formatOarModelSelection(kind, selectedModel),
       ...(effectiveVariant === undefined ? {} : { oarEffort: effectiveVariant }),
@@ -966,7 +1263,10 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       skills: preparedSkills,
       refusedSessionOptions: refused
     });
+    this.#evictSupersededPreparations(request.scopeId, preparationId);
 
+    // R1-15: At prepare() time, no session has opened yet. Report validated config
+    // (`verified: true`) honestly without fabricating runtime observation (`observed: false`).
     const publicResources: readonly RuntimePreparationResource[] | undefined =
       resourceSnapshot === undefined
         ? undefined
@@ -981,9 +1281,8 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
             ...(item.transport === undefined ? {} : { transport: item.transport }),
             ...(item.enabled === undefined ? {} : { enabled: item.enabled }),
             status: item.kind === 'mcp' && item.enabled === false ? 'disabled' : 'available',
-            observed: item.kind === 'mcp' ? item.enabled !== false : true,
-            verified: true,
-            observedAt: createdAt
+            observed: false,
+            verified: true
           }));
 
     return {
@@ -1003,14 +1302,15 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
   #contextForPreparation(preparation: RuntimePreparationRow): PreparedOarContext {
     const cached = this.#preparations.get(preparation.preparationId);
     if (cached !== undefined) return cached;
-    const installation = this.#store.getInstallation(preparation.runtimeId);
-    if (!installation) {
+    const rawInstallation = this.#store.getInstallation(preparation.runtimeId);
+    if (!rawInstallation) {
       throw new RuntimeModuleError(
         'runtime_not_found',
         'The runtime installation is not registered.',
         'runtime_not_registered'
       );
     }
+    const installation = upgradeTransitionalOarCapabilities(rawInstallation);
     assertExecutionSupported(installation);
     const kind = installation.kind as OarRuntimeKind;
     if (
@@ -1024,6 +1324,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       );
     }
     const resolvedEnv = resolveOarRuntimeEnvironment(kind, this.#envOptions);
+    const storeFingerprint = computeStoreLocationFingerprint(kind, 'native_current', resolvedEnv);
     return {
       preparationId: preparation.preparationId,
       runtimeId: preparation.runtimeId,
@@ -1033,12 +1334,13 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       version: installation.version,
       workspaceDirectory: preparation.workspaceDirectory,
       authSource: 'native_current',
+      storeFingerprint,
       model: preparation.model,
       oarModel: formatOarModelSelection(kind, preparation.model),
       ...(preparation.model.variant === undefined ? {} : { oarEffort: preparation.model.variant }),
       agentId: preparation.agentId,
       snapshotHash: preparation.snapshotHash,
-      env: buildControlledSessionEnv(kind, resolvedEnv.env, false),
+      env: buildControlledSessionEnv(resolvedEnv.env),
       mcpServers: [],
       skills: [],
       refusedSessionOptions: {}
@@ -1051,6 +1353,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       readonly resume?: string;
       readonly cwdOverride?: string;
       readonly title?: string;
+      readonly signal?: AbortSignal;
     }
   ): Promise<OarLiveSessionHandle> {
     if (this.#oarAdapter.openSession === undefined) {
@@ -1060,14 +1363,15 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         'oar_session_unsupported'
       );
     }
-    const installation = this.#store.getInstallation(ctx.runtimeId);
-    if (!installation) {
+    const rawInstallation = this.#store.getInstallation(ctx.runtimeId);
+    if (!rawInstallation) {
       throw new RuntimeModuleError(
         'runtime_not_found',
         'The runtime installation is not registered.',
         'runtime_not_registered'
       );
     }
+    const installation = upgradeTransitionalOarCapabilities(rawInstallation);
     assertExecutionSupported(installation);
 
     let skillServer: ServedMcpTools | undefined;
@@ -1075,6 +1379,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       if (ctx.skills.length > 0) {
         skillServer = await startRoleSkillMcpServer(ctx.skills);
       }
+      this.#assertOpen();
       const allMcpServers: McpServer[] = [
         ...ctx.mcpServers,
         ...(skillServer === undefined ? [] : [skillServer.server])
@@ -1099,14 +1404,56 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         ...(allMcpServers.length === 0 ? {} : { mcpServers: allMcpServers })
       };
 
+      const signal = combineAbortSignals(this.#closeController.signal, options.signal);
       const session = await this.#oarAdapter.openSession(
         ctx.kind,
         toAvailableInstallation(installation),
-        sessionOptions
+        sessionOptions,
+        { signal }
       );
 
+      // R1-08: Verify resumed session identity strictly before exposing/binding handle.
+      if (options.resume !== undefined && session.id !== options.resume) {
+        await session.dispose().catch(() => undefined);
+        if (skillServer !== undefined) {
+          await skillServer.close().catch(() => undefined);
+        }
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The resumed OAR session returned a different session identity.',
+          'session_identity_mismatch',
+          { runtimeId: ctx.runtimeId, sessionId: options.resume }
+        );
+      }
+
+      if (this.#closing) {
+        await session.dispose().catch(() => undefined);
+        if (skillServer !== undefined) {
+          await skillServer.close().catch(() => undefined);
+        }
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The native runtime module is closing.',
+          'runtime_closed'
+        );
+      }
+
+      // R1-15: Record real runtime observation once session + skill MCP server are live.
+      if (skillServer !== undefined) {
+        const observedAt = this.#now();
+        for (const skill of ctx.skills) {
+          this.#recordResourceObservation(ctx.preparationId, skill.name, {
+            status: 'available',
+            observed: true,
+            observedAt
+          });
+        }
+      }
+
+      const handleId = this.#idFactory();
       let disposePromise: Promise<void> | undefined;
       const handle: OarLiveSessionHandle = {
+        handleId,
         nativeSessionId: session.id,
         runtimeId: ctx.runtimeId,
         scopeId: ctx.scopeId,
@@ -1120,6 +1467,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         dispose: () => {
           disposePromise ??= (async () => {
             handle.disposed = true;
+            this.#handlesById.delete(handle.handleId);
             if (this.#liveSessions.get(handle.nativeSessionId) === handle) {
               this.#liveSessions.delete(handle.nativeSessionId);
             }
@@ -1139,16 +1487,64 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       session.events((event) => {
         if (event.kind === 'exited') {
           handle.exited = true;
+          return;
+        }
+        if (event.kind === 'mcp_server_startup') {
+          const observedAt = this.#now();
+          if (event.server === WORKBENCH_SKILLS_MCP_SERVER_NAME) {
+            const status =
+              event.status === 'ready'
+                ? 'available'
+                : event.status === 'pending'
+                  ? 'degraded'
+                  : 'unavailable';
+            for (const skill of ctx.skills) {
+              this.#recordResourceObservation(ctx.preparationId, skill.name, {
+                status,
+                observed: event.status === 'ready',
+                observedAt
+              });
+            }
+          } else {
+            const status =
+              event.status === 'ready'
+                ? 'available'
+                : event.status === 'pending'
+                  ? 'degraded'
+                  : 'unavailable';
+            this.#recordResourceObservation(ctx.preparationId, event.server, {
+              status,
+              observed: event.status === 'ready',
+              observedAt
+            });
+          }
         }
       });
 
       this.#liveSessions.set(handle.nativeSessionId, handle);
+      this.#handlesById.set(handle.handleId, handle);
       return handle;
     } catch (error) {
       if (skillServer !== undefined) {
         await skillServer.close().catch(() => undefined);
       }
+      if (error instanceof RuntimeModuleError) throw error;
       const classified = classifyOarError(error);
+      // R1-08: If OAR reports SessionNotFoundError for a DIFFERENT sessionId,
+      // do not classify as a confirmed missing match for options.resume.
+      if (
+        classified.kind === 'session_not_found' &&
+        options.resume !== undefined &&
+        classified.sessionId !== undefined &&
+        classified.sessionId !== options.resume
+      ) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          classified.message,
+          'session_identity_mismatch',
+          { runtimeId: ctx.runtimeId, sessionId: options.resume }
+        );
+      }
       throw new RuntimeModuleError(
         classified.code,
         classified.message,
@@ -1158,6 +1554,126 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
           : { runtimeId: ctx.runtimeId, sessionId: options.resume }
       );
     }
+  }
+
+  /**
+   * Opens a short-lived verification-only session with minimal read-only / plan
+   * restrictions (`R1-01`), checks `reopened.id === nativeSessionId`, and
+   * immediately disposes it. Used by `moveSessionForAttempt`, `verifyMove`, and
+   * `reconcileSession`.
+   */
+  async #openVerificationSession(
+    installation: RuntimeInstallation,
+    nativeSessionId: string,
+    directory: string
+  ): Promise<{ readonly matched: boolean; readonly confirmedId: string }> {
+    if (this.#oarAdapter.openSession === undefined) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The configured OAR adapter does not support opening sessions.',
+        'oar_resume_cwd_unsupported'
+      );
+    }
+    const kind = installation.kind as OarRuntimeKind;
+    const available = toAvailableInstallation(installation);
+    const caps = await this.#oarAdapter.sessionCapabilities(kind, available);
+    const refused =
+      this.#oarAdapter.refusedSessionOptions !== undefined
+        ? await this.#oarAdapter.refusedSessionOptions(kind, available)
+        : (caps.refusedSessionOptions ?? {});
+    const resolvedEnv = resolveOarRuntimeEnvironment(kind, this.#envOptions);
+    const baseEnv = buildControlledSessionEnv(resolvedEnv.env);
+    const includeEnv = refused.env === undefined;
+    const restricted = verificationOpenRestrictions(kind, baseEnv, includeEnv);
+
+    const reopened = await this.#oarAdapter.openSession(
+      kind,
+      available,
+      {
+        cwd: directory,
+        resume: nativeSessionId,
+        ...(restricted.env === undefined ? {} : { env: restricted.env }),
+        ...(restricted.launchArgs === undefined ? {} : { launchArgs: restricted.launchArgs })
+      },
+      { signal: this.#closeController.signal }
+    );
+    const confirmedId = reopened.id;
+    await reopened.dispose().catch(() => undefined);
+    return { matched: confirmedId === nativeSessionId, confirmedId };
+  }
+
+  /**
+   * Read-only convergence of a `pending` move reservation (`R1-07`).
+   * Never mutates native state; only probes target (then source) with minimal
+   * read-only/plan permissions and settles the SQLite reservation accordingly.
+   */
+  async #reconcilePendingMove(
+    row: RuntimeSessionRow,
+    pending: RuntimePendingMoveRow
+  ): Promise<'confirmed' | 'rejected' | 'unresolved'> {
+    const rawInstallation = this.#store.getInstallation(row.runtimeId);
+    if (!rawInstallation) return 'unresolved';
+    const installation = upgradeTransitionalOarCapabilities(rawInstallation);
+    if (installation.capabilities.move?.status !== 'supported') return 'unresolved';
+    try {
+      assertExecutionSupported(installation);
+    } catch {
+      return 'unresolved';
+    }
+
+    try {
+      const targetCheck = await this.#openVerificationSession(
+        installation,
+        row.nativeSessionId,
+        pending.targetDirectory
+      );
+      if (targetCheck.matched) {
+        const completed = this.#store.completeMove(
+          row.nativeSessionId,
+          pending.reservationId,
+          pending.fromDirectory,
+          pending.targetDirectory,
+          {
+            attemptId: pending.attemptId ?? pending.reservationId,
+            reservationId: pending.reservationId,
+            fromDirectory: pending.fromDirectory,
+            targetDirectory: pending.targetDirectory,
+            completedAt: this.#now()
+          }
+        );
+        if (completed) {
+          this.#preparations.delete(row.preparationId);
+          return 'confirmed';
+        }
+        return 'unresolved';
+      }
+      // Target returned a mismatched ID -> verify original directory before clearing.
+    } catch (error) {
+      const classified = classifyOarError(error);
+      if (
+        classified.kind !== 'session_not_found' &&
+        classified.kind !== 'resume_cwd_unsupported' &&
+        classified.kind !== 'unsupported_option'
+      ) {
+        return 'unresolved';
+      }
+    }
+
+    // Probe original source directory read-only to confirm move did NOT land at target.
+    try {
+      const sourceCheck = await this.#openVerificationSession(
+        installation,
+        row.nativeSessionId,
+        pending.fromDirectory
+      );
+      if (sourceCheck.matched) {
+        const cleared = this.#store.clearPendingMove(row.nativeSessionId, pending.reservationId);
+        return cleared ? 'rejected' : 'unresolved';
+      }
+    } catch {
+      return 'unresolved';
+    }
+    return 'unresolved';
   }
 
   async createSession(input: {
@@ -1211,13 +1727,13 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
   }
 
   /**
-   * Opens or reuses a live OAR session for an already-registered Workbench
-   * session row. Enforces installation execution capability checks when
-   * opening/resuming a new session handle.
+   * Module-internal live session opener (exposed ONLY via `INTERNAL_PORTS_SYMBOL`
+   * to `RuntimeExecutionService`, never on the public service surface `R1-05`).
    */
-  async openLiveSession(
+  async #openLiveSession(
     nativeSessionId: string,
-    preparationId: string
+    preparationId: string,
+    openOptions?: { readonly signal?: AbortSignal }
   ): Promise<OarLiveSessionHandle> {
     return this.#track(async () => {
       const row = this.#store.getSession(nativeSessionId);
@@ -1243,14 +1759,15 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
           'preparation_scope_mismatch'
         );
       }
-      const installation = this.#store.getInstallation(row.runtimeId);
-      if (!installation) {
+      const rawInstallation = this.#store.getInstallation(row.runtimeId);
+      if (!rawInstallation) {
         throw new RuntimeModuleError(
           'runtime_not_found',
           'The runtime installation is not registered.',
           'runtime_not_registered'
         );
       }
+      const installation = upgradeTransitionalOarCapabilities(rawInstallation);
       assertExecutionSupported(installation);
 
       const existing = this.#liveSessions.get(nativeSessionId);
@@ -1268,7 +1785,10 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       }
 
       const ctx = this.#contextForPreparation(preparation);
-      const handle = await this.#openManagedSession(ctx, { resume: nativeSessionId });
+      const handle = await this.#openManagedSession(ctx, {
+        resume: nativeSessionId,
+        ...(openOptions?.signal === undefined ? {} : { signal: openOptions.signal })
+      });
       if (
         row.preparationId !== preparation.preparationId ||
         row.snapshotHash !== preparation.snapshotHash ||
@@ -1287,15 +1807,16 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     });
   }
 
-  /**
-   * Returns an already-live in-process OAR session without checking installation
-   * capability degradation and without ever spawning a new session (`R01` /
-   * `OAR1-R3-01` / `W13-A` startup reconcile contract).
-   */
-  getExistingLiveSession(nativeSessionId: string): OarLiveSessionHandle | undefined {
+  #getExistingLiveSession(nativeSessionId: string): OarLiveSessionHandle | undefined {
     const existing = this.#liveSessions.get(nativeSessionId);
     if (existing === undefined || existing.disposed) return undefined;
     return existing;
+  }
+
+  #getLiveSessionByHandleId(handleId: string): OarLiveSessionHandle | undefined {
+    const handle = this.#handlesById.get(handleId);
+    if (handle === undefined || handle.disposed) return undefined;
+    return handle;
   }
 
   async getSession(reference: string | NativeSessionRef): Promise<RuntimeNativeSession> {
@@ -1313,7 +1834,23 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
   }
 
   async reconcileSession(reference: string | NativeSessionRef): Promise<RuntimeNativeSession> {
-    return this.getSession(reference);
+    return this.#track(async () => {
+      const row = this.#sessionRow(reference);
+      this.#authorizer.authorize('session.get', {
+        actor: 'local-owner',
+        scopeId: row.scopeId,
+        runtimeId: row.runtimeId,
+        nativeSessionId: row.nativeSessionId,
+        workspaceDirectory: row.directory
+      });
+      const pending = this.#store.getPendingMove(row.nativeSessionId);
+      if (pending !== undefined && pending.state === 'pending') {
+        await this.#reconcilePendingMove(row, pending);
+        const refreshed = this.#store.getSession(row.nativeSessionId);
+        if (refreshed !== undefined) return sessionFromRow(refreshed);
+      }
+      return sessionFromRow(row);
+    });
   }
 
   async moveSession(
@@ -1356,10 +1893,11 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         targetDirectory
       });
 
-      const installation = this.#store.getInstallation(row.runtimeId);
-      if (!installation) {
+      const rawInstallation = this.#store.getInstallation(row.runtimeId);
+      if (!rawInstallation) {
         return { status: 'refused', reasonCode: 'runtime_not_registered' };
       }
+      const installation = upgradeTransitionalOarCapabilities(rawInstallation);
       if (installation.capabilities.move?.status !== 'supported') {
         return {
           status: 'refused',
@@ -1380,9 +1918,6 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       if (targetDirectory === row.directory) {
         return { status: 'refused', reasonCode: 'move_directory_unchanged' };
       }
-      if (this.#store.getActiveExecutionBySession(nativeSessionId) !== undefined) {
-        return { status: 'refused', reasonCode: 'session_busy' };
-      }
 
       const reservationId = this.#idFactory();
       const now = this.#now();
@@ -1399,7 +1934,11 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         updatedAt: now
       });
       if (!reserved) {
-        return { status: 'refused', reasonCode: 'session_move_in_progress' };
+        const pending = this.#store.getPendingMove(nativeSessionId);
+        if (pending?.state === 'pending') {
+          return { status: 'refused', reasonCode: 'session_move_in_progress' };
+        }
+        return { status: 'refused', reasonCode: 'session_busy' };
       }
 
       const existing = this.#liveSessions.get(nativeSessionId);
@@ -1408,32 +1947,13 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       }
 
       const preparation = this.#store.getPreparation(row.preparationId);
-      const kind = installation.kind as OarRuntimeKind;
-      const resolvedEnv = resolveOarRuntimeEnvironment(kind, this.#envOptions);
-      const env = buildControlledSessionEnv(kind, resolvedEnv.env, false);
-
       try {
-        if (this.#oarAdapter.openSession === undefined) {
-          this.#store.clearPendingMove(nativeSessionId, reservationId);
-          return { status: 'refused', reasonCode: 'oar_resume_cwd_unsupported' };
-        }
-        const caps = await this.#oarAdapter.sessionCapabilities(
-          kind,
-          toAvailableInstallation(installation)
+        const verified = await this.#openVerificationSession(
+          installation,
+          nativeSessionId,
+          targetDirectory
         );
-        const includeEnv = caps.refusedSessionOptions?.env === undefined;
-        const reopened = await this.#oarAdapter.openSession(
-          kind,
-          toAvailableInstallation(installation),
-          {
-            cwd: targetDirectory,
-            resume: nativeSessionId,
-            ...(includeEnv ? { env } : {})
-          }
-        );
-        const confirmedId = reopened.id;
-        await reopened.dispose().catch(() => undefined);
-        if (confirmedId !== nativeSessionId) {
+        if (!verified.matched) {
           this.#store.clearPendingMove(nativeSessionId, reservationId);
           return { status: 'refused', reasonCode: 'session_identity_mismatch' };
         }
@@ -1475,7 +1995,6 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
           this.#store.clearPendingMove(nativeSessionId, reservationId);
           return { status: 'refused', reasonCode: 'session_reconcile_not_found' };
         }
-        this.#store.updatePendingMoveState(nativeSessionId, reservationId, 'pending');
         return { status: 'unresolved', reasonCode: 'session_move_unresolved' };
       }
     });
@@ -1518,10 +2037,24 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       const pending = this.#store.getPendingMove(row.nativeSessionId);
       if (
         pending !== undefined &&
+        pending.state === 'pending' &&
         pending.attemptId === request.attemptId &&
         pending.fromDirectory === request.fromDirectory &&
         pending.targetDirectory === request.targetDirectory
       ) {
+        const outcome = await this.#reconcilePendingMove(row, pending);
+        if (outcome === 'confirmed') {
+          const updated = this.#store.getSession(row.nativeSessionId);
+          return {
+            status: 'confirmed',
+            runtimeId: row.runtimeId,
+            sessionId: row.nativeSessionId,
+            directory: updated?.directory ?? pending.targetDirectory
+          };
+        }
+        if (outcome === 'rejected') {
+          return { status: 'rejected', reasonCode: 'session_move_not_confirmed' };
+        }
         return { status: 'unresolved', reasonCode: 'session_move_pending' };
       }
       return { status: 'rejected', reasonCode: 'session_move_not_confirmed' };
@@ -1602,7 +2135,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
               }))
             })
       });
-      const observedAt = this.#now();
+      const observedMap = this.#observedResources.get(preparation.preparationId);
       if (snapshot === undefined) {
         return {
           preparationId: preparation.preparationId,
@@ -1611,25 +2144,35 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
           snapshotHash: preparation.snapshotHash,
           status: 'ready',
           verified: true,
-          observedAt,
+          observedAt: this.#now(),
           resources: []
         };
       }
-      const resources: RuntimePreparationResource[] = snapshot.resources.map((item) => ({
-        resourceId: item.resourceId,
-        revision: item.revision,
-        kind: item.kind,
-        name: item.name,
-        nativeName: item.nativeName,
-        sourceDigest: item.sourceDigest,
-        ...(item.deliveryDigest === undefined ? {} : { deliveryDigest: item.deliveryDigest }),
-        ...(item.transport === undefined ? {} : { transport: item.transport }),
-        ...(item.enabled === undefined ? {} : { enabled: item.enabled }),
-        status: item.kind === 'mcp' && item.enabled === false ? 'disabled' : 'available',
-        observed: item.kind === 'mcp' ? item.enabled !== false : true,
-        verified: true,
-        observedAt
-      }));
+      let latestObservedAt: string | undefined;
+      const resources: RuntimePreparationResource[] = snapshot.resources.map((item) => {
+        const disabled = item.kind === 'mcp' && item.enabled === false;
+        const runtimeObs = disabled ? undefined : observedMap?.get(item.nativeName);
+        if (runtimeObs?.observedAt !== undefined) {
+          if (latestObservedAt === undefined || runtimeObs.observedAt > latestObservedAt) {
+            latestObservedAt = runtimeObs.observedAt;
+          }
+        }
+        return {
+          resourceId: item.resourceId,
+          revision: item.revision,
+          kind: item.kind,
+          name: item.name,
+          nativeName: item.nativeName,
+          sourceDigest: item.sourceDigest,
+          ...(item.deliveryDigest === undefined ? {} : { deliveryDigest: item.deliveryDigest }),
+          ...(item.transport === undefined ? {} : { transport: item.transport }),
+          ...(item.enabled === undefined ? {} : { enabled: item.enabled }),
+          status: disabled ? 'disabled' : (runtimeObs?.status ?? 'available'),
+          observed: disabled ? false : (runtimeObs?.observed ?? false),
+          verified: true,
+          ...(runtimeObs?.observedAt === undefined ? {} : { observedAt: runtimeObs.observedAt })
+        };
+      });
       return {
         preparationId: preparation.preparationId,
         runtimeId: preparation.runtimeId,
@@ -1637,7 +2180,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         snapshotHash: preparation.snapshotHash,
         status: 'ready',
         verified: true,
-        observedAt,
+        observedAt: latestObservedAt ?? this.#now(),
         resources
       };
     });
@@ -1650,16 +2193,45 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
 
   async #dispose(): Promise<void> {
     this.#closing = true;
-    await Promise.allSettled([...this.#inFlight].map((item) => item.promise));
-    const handles = [...this.#liveSessions.values()];
+    this.#closeController.abort();
+
+    let timedOut = false;
+    const boundedWait = async <T>(work: Promise<T>): Promise<T | undefined> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          work,
+          new Promise<undefined>((resolve) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              resolve(undefined);
+            }, this.#terminationTimeoutMs);
+            timer.unref?.();
+          })
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    };
+
+    const inFlightWait = Promise.allSettled([...this.#inFlight].map((item) => item.promise));
+    await boundedWait(inFlightWait);
+
+    const handles = [...this.#handlesById.values()];
     this.#liveSessions.clear();
+    this.#handlesById.clear();
     this.#preparations.clear();
-    const results = await Promise.allSettled(handles.map((handle) => handle.dispose()));
-    const failures = results.filter((item) => item.status === 'rejected');
-    if (failures.length > 0) {
+    this.#observedResources.clear();
+
+    const results = await boundedWait(Promise.allSettled(handles.map((handle) => handle.dispose())));
+    const failures =
+      results === undefined ? [] : results.filter((item) => item.status === 'rejected');
+    if (timedOut || failures.length > 0) {
       throw new RuntimeModuleError(
         'runtime_unavailable',
-        `Failed to release ${failures.length} live OAR session(s).`,
+        timedOut
+          ? 'Timed out while releasing live OAR session resources.'
+          : `Failed to release ${failures.length} live OAR session(s).`,
         'runtime_release_incomplete'
       );
     }
@@ -1691,4 +2263,20 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     }
     return row;
   }
+}
+
+/**
+ * Module-internal assembly helper returning both the public
+ * `RuntimeNativeSessionService` and the unexported `OarExecutionPortProvider`
+ * bridge (`R1-05`). Never re-exported from `@workbench/runtime`.
+ */
+export function createOarNativeSessionBundle(options: OarNativeSessionServiceOptions): {
+  readonly nativeSessions: OarNativeSessionService;
+  readonly ports: OarExecutionPortProvider;
+} {
+  const nativeSessions = new OarNativeSessionService(options);
+  return {
+    nativeSessions,
+    ports: nativeSessions[INTERNAL_PORTS_SYMBOL]
+  };
 }

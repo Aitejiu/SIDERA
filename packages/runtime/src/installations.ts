@@ -49,20 +49,88 @@ export function interactiveTerminalCapabilityFor(
   return capability('unsupported', 'protocol_adapter_no_pty');
 }
 
+const TRANSITIONAL_FALLBACK_MCP_KINDS = new Set<OarRuntimeKind>([
+  'opencode',
+  'codex',
+  'claude',
+  'pi',
+  'antigravity',
+  'kimi',
+  'grok',
+  'qwen',
+  'dsh',
+  'qoder'
+]);
+
+function transitionalSessionCapabilitiesFallback(
+  kind: OarRuntimeKind
+): SessionCapabilityDeclaration {
+  return {
+    mcpTransports: TRANSITIONAL_FALLBACK_MCP_KINDS.has(kind) ? ['stdio', 'http'] : [],
+    refusedSessionOptions: {
+      ...(kind === 'antigravity' || kind === 'devin'
+        ? { mcpServerCredentials: 'OAR does not support MCP server credentials for this runtime.' }
+        : {}),
+      ...(kind === 'kimi' || kind === 'codebuddy' || kind === 'devin'
+        ? { appendSystemPrompt: 'OAR does not support appendSystemPrompt for this runtime.' }
+        : {})
+    }
+  };
+}
+
+/**
+ * Smoothly upgrades persisted OAR-1 installation rows carrying the transitional
+ * `oar_session_pending_cutover` marker to truthful OAR-2 capabilities without
+ * spawning any subprocesses, while strictly preserving `pi_sdk_dependency_missing`
+ * and `evaluateOarVersionFloor` rejection gates (`R1-17`).
+ */
+export function upgradeTransitionalOarCapabilities(
+  installation: RuntimeInstallation
+): RuntimeInstallation {
+  const hasPendingCutover = Object.values(installation.capabilities).some(
+    (entry) => entry?.reasonCode === 'oar_session_pending_cutover'
+  );
+  if (!hasPendingCutover) return installation;
+  if (!isOarRuntimeKind(installation.kind)) return installation;
+
+  const hasSdkMissing = Object.values(installation.capabilities).some(
+    (entry) => entry?.reasonCode === 'pi_sdk_dependency_missing'
+  );
+  if (hasSdkMissing) return installation;
+
+  const versionFailure = evaluateOarVersionFloor(installation.kind, installation.version);
+  const upgraded = capabilitiesFromOar(
+    installation.kind,
+    versionFailure === null ? transitionalSessionCapabilitiesFallback(installation.kind) : {},
+    versionFailure,
+    false
+  );
+  return {
+    ...installation,
+    capabilities: {
+      ...upgraded,
+      ...(installation.capabilities.interactiveTerminal === undefined
+        ? {}
+        : { interactiveTerminal: installation.capabilities.interactiveTerminal })
+    }
+  };
+}
+
 export function projectInteractiveTerminalCapability(
   installation: RuntimeInstallation,
   backendAvailable: boolean
 ): RuntimeInstallation {
-  const catalog = getOarRuntimeCatalogEntry(installation.kind);
+  const normalized = upgradeTransitionalOarCapabilities(installation);
+  const catalog = getOarRuntimeCatalogEntry(normalized.kind);
   return {
-    ...installation,
+    ...normalized,
     ...(catalog === undefined ? {} : { brand: catalog.brand }),
     ...(catalog?.suggestedMinVersion === undefined
       ? {}
       : { suggestedMinVersion: catalog.suggestedMinVersion }),
     capabilities: {
-      ...installation.capabilities,
-      interactiveTerminal: interactiveTerminalCapabilityFor(installation.kind, backendAvailable)
+      ...normalized.capabilities,
+      interactiveTerminal: interactiveTerminalCapabilityFor(normalized.kind, backendAvailable)
     }
   };
 }

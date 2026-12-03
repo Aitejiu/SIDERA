@@ -37,6 +37,7 @@ export {
   type OarEnvOverlay,
   type OarInstallationProbeResult,
   type OarRuntimeAdapter,
+  type OarSessionOpenContext,
   type PiFallbackExecFile
 } from './adapter.js';
 export {
@@ -61,7 +62,8 @@ export {
   accessibleWorkspace,
   agentIdFor,
   assertExecutionSupported,
+  computeStoreLocationFingerprint,
+  defaultProbeFifoAvailable,
   stableHash,
-  type OarLiveSessionHandle,
   type OarNativeSessionServiceOptions
 } from './session-service.js';
