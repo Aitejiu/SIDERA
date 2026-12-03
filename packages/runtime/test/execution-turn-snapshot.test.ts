@@ -24,7 +24,8 @@ import {
 } from './native-fixtures.js';
 import {
   createExecutionNativeServer,
-  type ExecutionFakeHooks
+  type ExecutionFakeHooks,
+  type PromptContext
 } from './execution-fixtures.js';
 
 const TEMP: string[] = [];
@@ -1277,5 +1278,122 @@ describe('W12 turn snapshot projection limits', () => {
     if (!parsed.ok) return;
     expect(parsed.value.files).toHaveLength(0);
     expect(parsed.value.truncated).toBe(true);
+  });
+});
+
+describe('OAR1-R3-01 post-downgrade live-process interrupt and reconcile reachability', () => {
+  it('reaches the still-live original OpenCode process for interrupt and reconcile after installation downgrade while still rejecting new starts', async () => {
+    const root = temporaryDirectory();
+    TEMP.push(root);
+    const db = new Database(':memory:');
+    for (const migration of runtimeMigrations) {
+      for (const statement of migration.statements) db.exec(statement);
+    }
+
+    const spawner = new FakeSpawner();
+    let currentVersion = 'v2.2.7';
+    let promptContext: PromptContext | undefined;
+    let interruptRequests = 0;
+
+    const server = createExecutionNativeServer(root, spawner, {
+      onPrompt(context) {
+        promptContext = context;
+        context.started();
+      },
+      onInterrupt() {
+        interruptRequests += 1;
+        return true;
+      }
+    });
+
+    let next = 0;
+    const runtime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot: root,
+      probeVersion: async () => currentVersion,
+      secretReader: {
+        async read(_context, credentialId) {
+          return { credentialId, version: 1, value: 'fixture-secret' };
+        }
+      },
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      processSpawner: spawner,
+      findFreePort: async () => spawner.nextPort(),
+      fetchImpl: server.fetchImpl,
+      metadataPollIntervalMs: 1,
+      idFactory: () => `00000000-0000-4000-8000-${String(++next).padStart(12, '0')}`
+    });
+
+    try {
+      const executablePath = '/tmp/opencode-oar1-r3-01';
+      const installation = await runtime.installations.register({ executablePath });
+      expect(installation.capabilities.execution).toMatchObject({ status: 'supported' });
+
+      const started = await runtime.executions.start({
+        operationId: randomUUID(),
+        runtimeId: installation.runtimeId,
+        workspaceDirectory: root,
+        input: { text: 'stay running across stream disconnect' },
+        settings: settings()
+      });
+      expect(started.status).toBe('accepted');
+      const executionId = started.executionId!;
+
+      await waitFor(async () => {
+        const snapshot = await runtime.executions.observe(executionId);
+        return snapshot.state === 'running' ? snapshot : undefined;
+      });
+      expect(promptContext).toBeDefined();
+      const spawnsBefore = spawner.count;
+      expect(spawnsBefore).toBe(1);
+
+      // Disconnect event stream before native execution finishes -> execution transitions to
+      // unknown and evicts the cached active port, while the original managed process stays alive.
+      server.closeSubscribers();
+      await waitFor(async () => {
+        const snapshot = await runtime.executions.observe(executionId);
+        return snapshot.state === 'unknown' ? snapshot : undefined;
+      });
+      expect(spawner.children[0]?.exited).toBe(false);
+
+      // Re-register the same executable path with a downgraded unsupported version.
+      currentVersion = 'v1.17.0';
+      const downgraded = await runtime.installations.register({ executablePath });
+      expect(downgraded.runtimeId).toBe(installation.runtimeId);
+      expect(downgraded.capabilities.execution).toMatchObject({
+        status: 'unsupported',
+        reasonCode: 'opencode_version_unsupported'
+      });
+
+      // 1) Public interrupt() must still reach the live original process with zero new spawns.
+      const stopReceipt = await runtime.executions.interrupt(executionId, randomUUID());
+      expect(stopReceipt.status).toBe('accepted');
+      expect(interruptRequests).toBe(1);
+      expect(spawner.count).toBe(spawnsBefore);
+
+      // 2) Explicit read-only reconcile() must read terminal state from the live original process
+      //    with zero new spawns.
+      promptContext!.complete('interrupted');
+      const reconciled = await runtime.executions.reconcile(executionId);
+      expect(reconciled.state).toBe('interrupted');
+      expect(spawner.count).toBe(spawnsBefore);
+
+      // 3) New executions.start() on the downgraded installation must remain strictly rejected.
+      const rejected = await runtime.executions.start({
+        operationId: randomUUID(),
+        runtimeId: installation.runtimeId,
+        workspaceDirectory: root,
+        input: { text: 'must not start on downgraded runtime' },
+        settings: settings()
+      });
+      expect(rejected).toMatchObject({
+        status: 'rejected',
+        reasonCode: 'opencode_version_unsupported'
+      });
+      expect(spawner.count).toBe(spawnsBefore);
+    } finally {
+      await runtime.close();
+      db.close();
+    }
   });
 });

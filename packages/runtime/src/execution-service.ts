@@ -1064,7 +1064,7 @@ export class RuntimeExecutionService {
 
     let port: NativeExecutionPort;
     try {
-      port = await this.#port(execution);
+      port = await this.#existingOrOpenPort(execution);
     } catch {
       this.#store.setInterruptIntent(executionId, operationId, 'unknown', now);
       return { operationId, status: 'unknown', reasonCode: 'interrupt_native_unavailable' };
@@ -1402,7 +1402,7 @@ export class RuntimeExecutionService {
       }
     } else {
       try {
-        port = await this.#port(execution);
+        port = await this.#existingOrOpenPort(execution);
       } catch {
         return this.#markReconcileUnknown(
           executionId,
@@ -4442,6 +4442,31 @@ export class RuntimeExecutionService {
         'The execution has no owned native Session yet.',
         'session_not_bound'
       );
+    }
+    return this.#ports.openExecutionPort(
+      execution.nativeSessionId,
+      execution.preparationId
+    );
+  }
+
+  async #existingOrOpenPort(execution: RuntimeExecutionRow): Promise<NativeExecutionPort> {
+    const active = this.#activePorts.get(execution.executionId);
+    if (active !== undefined) return active;
+    if (execution.nativeSessionId === undefined || execution.preparationId === undefined) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The execution has no owned native Session yet.',
+        'session_not_bound'
+      );
+    }
+    if (this.#ports.openExistingExecutionPort !== undefined) {
+      const existing = await this.#ports.openExistingExecutionPort(
+        execution.nativeSessionId,
+        execution.preparationId
+      );
+      if (existing !== undefined && existing.originalProcessAvailable !== false) {
+        return existing;
+      }
     }
     return this.#ports.openExecutionPort(
       execution.nativeSessionId,
