@@ -170,7 +170,7 @@ Changing the policy does not alter a running execution's request snapshot. Alway
 
 ### Native turn snapshot
 
-`executionTurnSnapshot` is optional on the gateway so existing injected gateways remain compatible. It authorizes the explicit `execution.turn-snapshot` action and uses only persisted execution/runtime/scope/preparation/nativeSession/nativeInput facts. `running`/`waiting` returns `pending`; `preparing`/`unknown`, missing native input/preparation/session, changed directory, pending move/claim, no original managed process, failed identity/idle checks, and closed runtime return fixed safe `unavailable` reasons. A non-2.2.7 or missing internal adapter returns `unsupported`. It never reconciles, prompts, spawns, or uses another preparation candidate.
+`executionTurnSnapshot` is optional on the gateway so existing injected gateways remain compatible. It authorizes the explicit `execution.turn-snapshot` action and uses only persisted execution/runtime/scope/preparation/nativeSession/nativeInput facts. `running`/`waiting` returns `pending`; `preparing`/`unknown`, missing native input/preparation/session, changed directory, pending move/claim, no original managed process, failed identity/idle checks, live `/api/info` version drift from the registered installation version, and closed runtime return fixed safe `unavailable` reasons. Registered OpenCode `2.x.y` installations (stable or prerelease, matching `/^2\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/`) whose live `/api/info` version equals the registered version are supported; a non-`2.x` installation or missing internal adapter returns `unsupported`. It never reconciles, prompts, spawns, or uses another preparation candidate.
 
 A ready read verifies the actual `/api/info` version/PID and the owned Session id/owner/scope/location plus the exact original user message and `idle >= input.createdAt`, then sends exactly one `GET /api/session/{id}/diff?from=<nativeInputId>` with no `to` or location. The body is capped at 512 KiB before JSON parsing; the result is strictly projected to safe relative `FileDiff.Info` fields, redacted before truncation, capped at 64 files/32 KiB per patch/256 KiB total, and returned as `{executionId, source:'native-turn-snapshot', status:'ready', observedAt, files, more, truncated}`. Empty/sensitive/binary/untracked or invalid patches are omitted or unknown, never filled with zero or treated as no change. A late close, ownership/claim/move/directory/process-generation change discards the result. No Native ID, cwd, headers, env, credential or raw error is returned.
 
@@ -259,7 +259,23 @@ Migration `0004` adds `runtime_executions`, `runtime_execution_events`, `runtime
 
 ## Owned interactive terminals (W14-T1)
 
-`RuntimeModule.interactiveTerminals` manages Workbench-owned interactive PTY terminals separately from protocol executions and Chat queues:
+`RuntimeModule.interactiveTerminals` (`RuntimeInteractiveTerminalService`) manages Workbench-owned interactive PTY terminals separately from protocol executions and Chat queues.
+
+### Service methods and DTOs
+
+| Method | Meaning |
+| --- | --- |
+| `list()` / `get(terminalId)` | Read persisted `InteractiveTerminalSnapshot` rows (`state`: `'live' \| 'finished' \| 'closed'`, `generation`, `identity: { coreId, address, pid, createdMs }`, `cols`, `rows`, `nativeStatus`, `turn`, `exitCode`, `signal`, `exitReason`, `control: InteractiveTerminalControlLease \| null`). |
+| `create({ runtimeId, directory, cols?, rows?, operationId? })` | Spawn an owned `codex --no-daemon` terminal on the isolated `herdr-core` instance (`generation: 1`, `control: null`), with optional `operationId` idempotency. |
+| `readScreen(terminalId)` | Passive read-only screen capture (`InteractiveTerminalScreenSnapshot`: `terminalId`, `generation`, `cols`, `rows`, `text`, `complete`, `how`, `why?`, `capturedAt`) with `lines: 0` and zero mutation. |
+| `subscribe(terminalId, { viewerId?, onEvent, onClose? })` | Passive stream delivering typed `InteractiveTerminalEvent` union (`snapshot` \| `output` \| `state` \| `lease`) starting with a same-generation initial `snapshot`. |
+| `acquireControl(terminalId, { viewerId, generation, expectedLeaseVersion? })` | Grant one exclusive `InteractiveTerminalControlLease` (`{ leaseId, viewerId, leaseVersion, acquiredAt }`) or fail with `409 terminal_control_held`. |
+| `releaseControl(terminalId, { viewerId, leaseId, generation })` | Release the matching active lease so `control` returns to `null`. |
+| `sendInput` / `sendKeys` / `interrupt` / `resize` | Double-fenced writes carrying `InteractiveTerminalWriteFence` (`{ generation, leaseId, viewerId, operationId }`), returning an idempotent `InteractiveTerminalWriteReceipt`. |
+| `recreate(terminalId, { expectedGeneration, operationId, cols?, rows? })` | Tear down the prior owned process, invalidate active leases, increment `generation`, and start a fresh `codex --no-daemon` process. |
+| `closeTerminal(terminalId)` | Explicitly terminate and close the owned interactive terminal (`state: 'closed'`). |
+
+### Behavioral invariants
 
 - **Capability boundary**: Only registered `codex` installations report `capabilities.interactiveTerminal.status === 'supported'` (`codex_interactive_herdr_core`) when an executable regular file for `herdr-core` (`hc`) is available. Protocol adapters (`opencode`, `claude`, `pi`) permanently report `unsupported` (`protocol_adapter_no_pty`) and creation fails with HTTP `409 protocol_adapter_no_pty` even when `hc` is unavailable on the host; Workbench never fabricates a PTY for protocol adapters.
 - **Process isolation**: The built-in `IsolatedHerdrCoreTransport` strips inherited `HC_TERMINAL_SOCKET`, `HC_TERMINAL_ID`, `HERDR_ENV`, `HC_SOCKET`, and `HC_SESSION`, allocates a short `0700` socket path (`/tmp/wb-hc-<shortId>/core.sock`) to stay under macOS `sun_path` limits, isolates `XDG_{CONFIG,DATA,STATE,CACHE}_HOME` under `<dataRoot>/herdr-core/<shortId>/`, writes `notes = false` to `herdr-core/config.toml`, starts an isolated core (`hc server start --json` verified via `hello` + `server.status`), and launches Codex with explicit `argv: [codexPath, '--no-daemon']`, `keep: false`, `no_parent: true`, and `no_notify: true`. It never scans or claims terminals from any developer Herdr session. Streaming handshakes (`attachObserve`, `subscribeEvents`, `resize`) reject promptly on pre-ready EOF or timeout, and line-delimited JSON streams buffer raw bytes before UTF-8 decoding.

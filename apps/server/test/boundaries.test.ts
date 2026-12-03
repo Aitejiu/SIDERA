@@ -1,11 +1,12 @@
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
 const scriptPath = fileURLToPath(new URL('../../../scripts/check-boundaries.mjs', import.meta.url));
 const temporaryDirectories: string[] = [];
 
@@ -179,5 +180,104 @@ describe('boundary checker', () => {
     );
     expect(fileDependency.status).toBe(1);
     expect(fileDependency.stderr).toContain('cross-repository');
+  });
+});
+
+function collectExportedPublicMarkdownFiles(root: string): string[] {
+  const candidates = [path.join(root, 'README.md'), path.join(root, 'ARCHITECTURE.md')];
+
+  const apiDir = path.join(root, 'docs', 'api');
+  if (existsSync(apiDir)) {
+    for (const entry of readdirSync(apiDir).sort()) {
+      if (entry.endsWith('.md')) candidates.push(path.join(apiDir, entry));
+    }
+  }
+
+  for (const parent of ['apps', 'packages'] as const) {
+    const parentDir = path.join(root, parent);
+    if (!existsSync(parentDir)) continue;
+    for (const child of readdirSync(parentDir).sort()) {
+      for (const name of ['ARCHITECTURE.md', 'README.md'] as const) {
+        const candidate = path.join(parentDir, child, name);
+        if (existsSync(candidate)) candidates.push(candidate);
+      }
+    }
+  }
+
+  return candidates.filter((filePath) => existsSync(filePath));
+}
+
+function headingSlugs(markdown: string): Set<string> {
+  const slugs = new Set<string>();
+  let inFence = false;
+  for (const line of markdown.split(/\r?\n/)) {
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const match = /^#{1,6}\s+(.+?)\s*$/.exec(line);
+    if (!match) continue;
+    const slug = match[1]!
+      .toLowerCase()
+      .replace(/[`*_~]/g, '')
+      .replace(/[^\p{L}\p{N}\s-]/gu, '')
+      .trim()
+      .replace(/\s+/g, '-');
+    if (slug) slugs.add(slug);
+  }
+  return slugs;
+}
+
+describe('public documentation hygiene', () => {
+  it('keeps exported public Markdown free of private references, personal paths, and broken relative links', () => {
+    const files = collectExportedPublicMarkdownFiles(repoRoot);
+    expect(files.map((f) => path.relative(repoRoot, f))).toEqual(
+      expect.arrayContaining([
+        'README.md',
+        'ARCHITECTURE.md',
+        'docs/api/README.md',
+        'docs/api/runtime.md',
+        'docs/api/catalog.md',
+        'docs/api/chat.md',
+        'docs/api/memory-connections.md'
+      ])
+    );
+
+    const personalPathPattern = new RegExp(`/${'Users'}/${'aitejiu'}`, 'i');
+    const privateRefPattern = /docs\/private/i;
+    const linkPattern = /\[[^\]]+\]\(([^)]+)\)/g;
+
+    for (const filePath of files) {
+      const rel = path.relative(repoRoot, filePath);
+      const content = readFileSync(filePath, 'utf8');
+
+      expect(content, `${rel} must not reference docs/private`).not.toMatch(privateRefPattern);
+      expect(content, `${rel} must not contain developer personal paths`).not.toMatch(
+        personalPathPattern
+      );
+
+      for (const match of content.matchAll(linkPattern)) {
+        const rawTarget = match[1]!.trim();
+        if (
+          rawTarget.startsWith('http://') ||
+          rawTarget.startsWith('https://') ||
+          rawTarget.startsWith('mailto:')
+        ) {
+          continue;
+        }
+        const [filePart, anchorPart] = rawTarget.split('#', 2);
+        const targetPath =
+          filePart === '' ? filePath : path.resolve(path.dirname(filePath), filePart!);
+        expect(existsSync(targetPath), `${rel} has broken relative link '${rawTarget}'`).toBe(true);
+        if (anchorPart) {
+          const targetSlugs = headingSlugs(readFileSync(targetPath, 'utf8'));
+          expect(
+            targetSlugs.has(anchorPart.toLowerCase()),
+            `${rel} has broken anchor '#${anchorPart}' in '${rawTarget}'`
+          ).toBe(true);
+        }
+      }
+    }
   });
 });

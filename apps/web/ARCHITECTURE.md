@@ -31,7 +31,7 @@
 - `src/features/chat/useChatData.ts`：公开 HTTP 历史分页、SSE 去重/断线补缺、记录与输入刷新；`directory.changed`/`directory.reconciled`（含首屏/刷新分页发现）也旋发现有权威 GET；Chat 读取先比较 revision/updatedAt，同版本再按请求顺序拒绝较早结果；不创建执行。
 - `src/features/chat/localCommandIntent.ts`：每 chat 每标签页一条最小本机命令身份，POST 前持久化；重载只读核对，不自动重发或换 ID。
 - `src/features/chat/chatRecords.ts`：记录到用户/助手时间线的纯投影；首次核对回复从 `status.gap=stream_gap` 的 `finalText` 展示一次，正常轮从 `reply.delta` 拼接且 reasoning 分离；`local_command` 行按 sequence 投影为独立紧凑条目，不从输入或助手轮伪造。
-- `src/features/chat/ChatMarkdown.tsx`、`ChatTable.tsx`、`ChatCopyButton.tsx`：从 SIDERA 固定来源迁入的 Markdown/表格/复制组件；来源与哈希见 `docs/private/evidence/w06/reuse-manifest.json`。
+- `src/features/chat/ChatMarkdown.tsx`、`ChatTable.tsx`、`ChatCopyButton.tsx`：从 SIDERA 固定来源迁入的 Markdown/表格/复制组件（保留原组件行为与对应回归测试，零跨仓运行时依赖）。
 - `src/styles/`：浅色 Multica 固定基线的本地 token、外壳、消息与迁移组件样式；`skills.css` 只作用 Skills 目录/文件树/编辑器（目录 48 头、36 表头、48 行、文件树 208、工具栏 40），`role-resources.css` 只作用角色资源/MCP/快照区块；Inter 字体在 `public/fonts/inter/`。
 - `apps/server/src/app.ts`：仅对 GET chats、roles、runtimes、runtime-configs、skills 及其单 id 深链和 `/connections` 做已批准 SPA fallback；`/api`、缺失资源、未批准路径和非 GET 仍 JSON/404。测试在 `apps/server/test/web-static.test.ts`。
 

@@ -38,7 +38,7 @@ catalog/runtime 提供不依赖 chat/Web/浏览器身份的公开能力和显式
 
 未来若支持角色 A 委托 B，宿主负责投递和验收，B 按自己的角色修订、项目范围和权限执行。收件、实际执行、结果被接受是三件事；重投同一委托不应生成第二个输入。这个设计不表示当前已有多角色调度器，也不要求共用原生会话。
 
-本轮保留迁入来源清单、合同映射和无聊天的 headless 宿主验证。后续接回时角色/Runtime真源只保留一套；历史与数据迁移另写计划，不现在双写或删除旧数据。细节见 docs/private/references/sidera-reuse-and-composition.md。
+本轮保留迁入来源清单、合同映射和无聊天的 headless 宿主验证。后续接回时角色/Runtime真源只保留一套；历史与数据迁移另写计划，不现在双写或删除旧数据。公开契约见 [公开模块 API](docs/api/README.md)。
 
 ## 核心不变量
 
@@ -59,7 +59,7 @@ catalog/runtime 提供不依赖 chat/Web/浏览器身份的公开能力和显式
 
 每个实现/修复任务写清归属、公开入口、写路径、保留行为及验证。模块新增补就近说明；合同变化同步说明与边界检查。职责、依赖方向或已确认产品行为有实质变化时，交 Main 带具体事实请用户决定；普通局部修复按已有授权继续。
 
-详细私有设计和顺序计划见 docs/private/specs/2026-11-11-agent-workbench-design.md 与 docs/private/plans/2026-11-11-agent-workbench-implementation.md；进度唯一入口 docs/private/progress.md。缺少私有文档的消费者仍可从本架构及未来公开 API 文档理解模块边界。
+内部设计稿、顺序计划与本地验证证据维护在非导出的本地私有目录，不随发行归档发布；外部消费者可直接从本架构文档与 [公开模块 API](docs/api/README.md) 理解全部模块边界。
 
 已实现接口说明见 [公开模块 API](docs/api/README.md)。文档只描述已接受的接口，不把配置记录或接口预留当成真实模型/页面验收。
 

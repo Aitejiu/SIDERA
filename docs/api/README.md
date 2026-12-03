@@ -4,7 +4,8 @@ The workbench exposes serializable `workbench.v1` contracts. The browser is one 
 
 - [Catalog and credential references](catalog.md)
 - [Managed memory connections](memory-connections.md)
-- [Runtime execution and owned Sessions](runtime.md)
+- [Runtime execution, owned Sessions, and interactive terminals](runtime.md)
+  - [Owned interactive terminals (`RuntimeModule.interactiveTerminals`)](runtime.md#owned-interactive-terminals-w14-t1)
 - [Chat queue and records](chat.md)
 - [Module ownership and dependency rules](../../ARCHITECTURE.md)
 

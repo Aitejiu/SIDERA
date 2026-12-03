@@ -1,0 +1,4 @@
+docs/private export-ignore
+AGENTS.md export-ignore
+REVIEW.md export-ignore
+.gitattributes export-ignore
