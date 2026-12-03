@@ -360,12 +360,6 @@ function createSyntheticOpenCodeStub(
     return out;
   };
 
-  const configFor = (url: URL) => {
-    const configDir = spawner.portToConfigDir.get(Number(url.port));
-    const entries = findConfigs();
-    return (configDir ? entries.find((e) => e.path.startsWith(configDir)) : undefined) ?? entries[0];
-  };
-
   const emit = (sessionID: string, event: Record<string, unknown>): void => {
     lastEventTime = Math.max(Date.now(), lastEventTime + 1);
     const created = lastEventTime;
@@ -398,8 +392,20 @@ function createSyntheticOpenCodeStub(
     const url = new URL(String(input));
     const method = (init.method ?? 'GET').toUpperCase();
     const parts = url.pathname.split('/').filter(Boolean);
-    const entry = configFor(url);
-    const config = entry?.config ?? {};
+    const port = Number(url.port);
+    const pid = spawner.portToPid.get(port);
+    if (pid === undefined) {
+      throw new Error(`Synthetic OpenCode stub received request for unregistered port ${url.port} (${method} ${url.pathname})`);
+    }
+    const configDir = spawner.portToConfigDir.get(port);
+    if (!configDir) {
+      throw new Error(`Synthetic OpenCode stub has no XDG_CONFIG_HOME bound for port ${url.port}`);
+    }
+    const entry = findConfigs().find((e) => e.path.startsWith(configDir));
+    if (!entry) {
+      throw new Error(`Synthetic OpenCode stub found no opencode.jsonc under ${configDir} for port ${url.port}`);
+    }
+    const config = entry.config;
     const directory = url.searchParams.get('location[directory]') ?? '';
 
     const models = (): Record<string, unknown>[] => {
@@ -443,7 +449,7 @@ function createSyntheticOpenCodeStub(
     };
 
     if (method === 'GET' && url.pathname === '/api/info') {
-      return Response.json({ version: '2.4.3', pid: spawner.portToPid.get(Number(url.port)) ?? 9101 });
+      return Response.json({ version: '2.4.3', pid });
     }
     if (method === 'GET' && url.pathname === '/api/provider') {
       const data = Object.keys(config.providers ?? {}).map((id) => ({
@@ -489,7 +495,7 @@ function createSyntheticOpenCodeStub(
       return Response.json({ location: { directory }, data });
     }
     if (method === 'GET' && url.pathname === '/api/config') {
-      return Response.json(entry ? [{ type: 'document', path: entry.path, info: config }] : []);
+      return Response.json([{ type: 'document', path: entry.path, info: config }]);
     }
     if (method === 'GET' && url.pathname.startsWith('/api/integration/')) {
       const id = decodeURIComponent(url.pathname.split('/')[3] ?? '');
@@ -765,7 +771,7 @@ describe('headless composition', () => {
     expect(event.contractVersion).toBe('workbench.v1');
   });
 
-  it('fails closed on unauthorized or missing-credential headless execution with zero side effects', async () => {
+  it('fails closed on omitted authorizer, explicit denial, or missing credential with zero side effects', async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), 'wb-headless-deny-'));
     temporaryDirectories.push(root);
     const workspaceDir = path.join(root, 'workspace');
@@ -776,83 +782,130 @@ describe('headless composition', () => {
     const stub = createSyntheticOpenCodeStub(root, spawner);
     let secretReadCount = 0;
 
-    // Default authorizer (omitted -> DenyAllRuntimeAuthorizer) rejects before reading secrets or spawning
-    const deniedRuntime = createRuntimeModule({
-      database: db as unknown as RuntimeDatabase,
-      dataRoot: path.join(root, 'runtime'),
-      probeVersion: async () => 'v2.4.3',
-      secretReader: {
-        async read(_ctx, credentialId) {
-          secretReadCount += 1;
-          return { credentialId, version: 1, value: 'unused-secret' };
-        }
-      },
-      authorizer: new DenyAllRuntimeAuthorizer(),
-      processSpawner: spawner,
-      findFreePort: async () => spawner.nextPort(),
-      fetchImpl: stub.fetchImpl
-    });
-
-    const installed = await deniedRuntime.installations.register({ executablePath: '/tmp/synthetic-opencode' });
-    await expect(
-      deniedRuntime.executions.start({
-        operationId: randomUUID(),
-        runtimeId: installed.runtimeId,
-        workspaceDirectory: workspaceDir,
-        input: { text: 'should be denied' },
-        settings: {
-          roleRevision: 1,
-          scopeId: randomUUID(),
-          model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash', variant: 'max' },
-          instructions: ['denied'],
-          skills: [],
-          mcp: [],
-          credentialIds: [randomUUID()]
-        }
-      })
-    ).rejects.toMatchObject({ reasonCode: 'runtime_preparation_denied' });
-
-    expect(secretReadCount).toBe(0);
-    expect(spawner.children).toHaveLength(0);
-    await deniedRuntime.close();
-
-    // Authorized runtime with missing credential fails closed before spawning any process
-    const missingSecretStore = new MemorySecretStore();
-    const authorizedRuntime = createRuntimeModule({
-      database: db as unknown as RuntimeDatabase,
-      dataRoot: path.join(root, 'runtime-missing-cred'),
-      probeVersion: async () => 'v2.4.3',
-      secretReader: {
-        async read(_ctx, credentialId) {
-          const value = await missingSecretStore.read({ credentialId });
-          return { credentialId, version: 1, value };
-        }
-      },
-      authorizer: new LocalOwnerRuntimeAuthorizer(),
-      processSpawner: spawner,
-      findFreePort: async () => spawner.nextPort(),
-      fetchImpl: stub.fetchImpl
-    });
-
-    const missingCredReceipt = await authorizedRuntime.executions.start({
-      operationId: randomUUID(),
-      runtimeId: installed.runtimeId,
-      workspaceDirectory: workspaceDir,
-      input: { text: 'missing secret' },
-      settings: {
+    try {
+      const makeSettings = () => ({
         roleRevision: 1,
         scopeId: randomUUID(),
         model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash', variant: 'max' },
-        instructions: ['missing cred'],
+        instructions: ['fail-closed'],
         skills: [],
         mcp: [],
         credentialIds: [randomUUID()]
-      }
-    });
-    expect(missingCredReceipt.status).toBe('rejected');
-    expect(spawner.children).toHaveLength(0);
-    await authorizedRuntime.close();
-    db.close();
+      });
+
+      // Branch 1: Omitted authorizer on real SQLite assembly leaves native session & execution services unconfigured
+      const unconfiguredRuntime = createRuntimeModule({
+        database: db as unknown as RuntimeDatabase,
+        dataRoot: path.join(root, 'runtime-no-authorizer'),
+        probeVersion: async () => 'v2.4.3',
+        secretReader: {
+          async read(_ctx, credentialId) {
+            secretReadCount += 1;
+            return { credentialId, version: 1, value: 'unused-secret' };
+          }
+        },
+        processSpawner: spawner,
+        findFreePort: async () => spawner.nextPort(),
+        fetchImpl: stub.fetchImpl
+      });
+      const installed = await unconfiguredRuntime.installations.register({
+        executablePath: '/tmp/synthetic-opencode'
+      });
+      expect(unconfiguredRuntime.availability.nativeSessions).toBe('not_implemented');
+      expect(unconfiguredRuntime.availability.execution).toBe('not_implemented');
+
+      await expect(
+        unconfiguredRuntime.nativeSessions.prepare({
+          runtimeId: installed.runtimeId,
+          scopeId: randomUUID(),
+          workspaceDirectory: workspaceDir,
+          settings: makeSettings()
+        })
+      ).rejects.toMatchObject({ code: 'runtime_unavailable', reasonCode: 'not_implemented' });
+
+      await expect(
+        unconfiguredRuntime.executions.start({
+          operationId: randomUUID(),
+          runtimeId: installed.runtimeId,
+          workspaceDirectory: workspaceDir,
+          input: { text: 'omitted authorizer' },
+          settings: makeSettings()
+        })
+      ).rejects.toMatchObject({ code: 'runtime_unavailable', reasonCode: 'not_implemented' });
+
+      expect(secretReadCount).toBe(0);
+      expect(spawner.children).toHaveLength(0);
+      await unconfiguredRuntime.close();
+
+      // Branch 2: Explicit DenyAllRuntimeAuthorizer rejects before SecretReader or child spawn
+      const deniedRuntime = createRuntimeModule({
+        database: db as unknown as RuntimeDatabase,
+        dataRoot: path.join(root, 'runtime-denied'),
+        probeVersion: async () => 'v2.4.3',
+        secretReader: {
+          async read(_ctx, credentialId) {
+            secretReadCount += 1;
+            return { credentialId, version: 1, value: 'unused-secret' };
+          }
+        },
+        authorizer: new DenyAllRuntimeAuthorizer(),
+        processSpawner: spawner,
+        findFreePort: async () => spawner.nextPort(),
+        fetchImpl: stub.fetchImpl
+      });
+      expect(deniedRuntime.availability.nativeSessions).toBe('available');
+      expect(deniedRuntime.availability.execution).toBe('available');
+
+      await expect(
+        deniedRuntime.executions.start({
+          operationId: randomUUID(),
+          runtimeId: installed.runtimeId,
+          workspaceDirectory: workspaceDir,
+          input: { text: 'should be denied' },
+          settings: makeSettings()
+        })
+      ).rejects.toMatchObject({
+        code: 'runtime_unavailable',
+        reasonCode: 'runtime_preparation_denied'
+      });
+
+      expect(secretReadCount).toBe(0);
+      expect(spawner.children).toHaveLength(0);
+      await deniedRuntime.close();
+
+      // Branch 3: Authorized runtime reaches SecretReader once and fails closed when the credential is missing
+      const missingSecretStore = new MemorySecretStore();
+      const authorizedRuntime = createRuntimeModule({
+        database: db as unknown as RuntimeDatabase,
+        dataRoot: path.join(root, 'runtime-missing-cred'),
+        probeVersion: async () => 'v2.4.3',
+        secretReader: {
+          async read(_ctx, credentialId) {
+            const value = await missingSecretStore.read({ credentialId });
+            return { credentialId, version: 1, value };
+          }
+        },
+        authorizer: new LocalOwnerRuntimeAuthorizer(),
+        processSpawner: spawner,
+        findFreePort: async () => spawner.nextPort(),
+        fetchImpl: stub.fetchImpl
+      });
+
+      const missingCredReceipt = await authorizedRuntime.executions.start({
+        operationId: randomUUID(),
+        runtimeId: installed.runtimeId,
+        workspaceDirectory: workspaceDir,
+        input: { text: 'missing secret' },
+        settings: makeSettings()
+      });
+      expect(missingCredReceipt.status).toBe('rejected');
+      expect(missingCredReceipt.reasonCode).toBe('model_credential_unavailable');
+      expect(missingSecretStore.reads).toBe(1);
+      expect(spawner.children).toHaveLength(0);
+      await authorizedRuntime.close();
+    } finally {
+      db.close();
+    }
   });
 
   it('composes real SQLite catalog + runtime without chat or web for pinned-revision start, idempotent getOperation, observe, events, interrupt and close', async () => {
@@ -1168,15 +1221,33 @@ describe('headless composition', () => {
         (snap) => snap.state === 'running'
       );
 
-      // Direction 2: External headless holds the single capacity slot -> Chat's next turn waits under the same pool
+      // Direction 2: External headless holds the single capacity slot -> Chat attempts dispatch,
+      // records input.busy/runtime_capacity, and waits until the headless execution releases the slot
       const secondChatInputId = randomUUID();
+      const secondChatText = 'Second chat turn waiting for headless to release shared capacity';
       await chat.service.submit(createdChat.chatId, {
         inputId: secondChatInputId,
         kind: 'message',
-        text: 'Second chat turn waiting for headless to release shared capacity'
+        text: secondChatText
       });
-      await new Promise((r) => setTimeout(r, 80));
-      expect(stub.promptCalls).toHaveLength(2); // No concurrent 3rd prompt while headless holds the slot!
+
+      const busyRecord = await waitFor(
+        async () => {
+          const page = await chat.service.records(createdChat.chatId, 0, 200);
+          return page.records.find(
+            (record) =>
+              record.kind === 'input.busy' &&
+              record.data.inputId === secondChatInputId &&
+              record.data.reasonCode === 'runtime_capacity'
+          );
+        },
+        (record) => record !== undefined
+      );
+      expect(busyRecord?.kind).toBe('input.busy');
+      expect(busyRecord?.data.inputId).toBe(secondChatInputId);
+      expect(busyRecord?.data.reasonCode).toBe('runtime_capacity');
+      expect(stub.promptCalls.filter((call) => call.text === secondChatText)).toHaveLength(0);
+      expect(stub.promptCalls).toHaveLength(2);
 
       // Release headless turn -> Chat automatically acquires capacity and finishes
       stub.heldTurns[1]!.complete('succeeded');

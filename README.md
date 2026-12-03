@@ -35,7 +35,9 @@ npm start
 
 - 服务默认**仅监听本机回环地址**（`127.0.0.1:4519`），拒绝非回环 `WORKBENCH_HOST`（如 `0.0.0.0`）以防外网暴露。
 - 端口被占用时可通过 `WORKBENCH_PORT=4520 npm start` 切换端口；启动校验会在绑定前拒绝非法端口或无效目录配置。
-- 在启动终端按 `Ctrl-C` 或向服务进程发送 `SIGTERM`，服务会有序关闭活跃流、回收工作台自有的受管子进程（含 OpenCode、MCP stdio 启动器及隔离的 `herdr-core` / Codex 交互终端）并以退出码 `0` 退出。
+- 空闲或常规运行态下，在启动终端按 `Ctrl-C` 或向服务进程发送 `SIGTERM`，服务会有序关闭活跃流、回收工作台自有的受管子进程（含 OpenCode、MCP stdio 启动器及隔离的 `herdr-core` / Codex 交互终端），并在确认全部回收成功后以退出码 `0` 退出。需注意两项例外：
+  1. 当服务前台终端正在运行原生 CLI 官方登录向导时，**首次 `Ctrl-C` 仅取消该登录向导**，HTTP 服务继续运行（再次在空闲态按 `Ctrl-C` 或发送 `SIGTERM` 才会关闭服务）；
+  2. 若关闭活跃流或核实受管子进程退出/清理过程中出现失败，服务会记录 `shutdown failed` 并以退出码 **`1`** 退出，不会伪装为 `0`。
 - 首次安装依赖需要网络；后续是否联网、是否产生模型费用取决于所选 CLI 工具及账号。导入或安装本仓库不会读取系统密钥，也不会自动发起任何模型调用。
 
 ## 日常使用指南
@@ -53,7 +55,8 @@ npm start
 
 - **角色与运行配置（`/roles`、`/runtime-configs`）**：在运行配置中绑定已登记的运行时、账号来源（`native_current` 或工作台凭据）与默认模型/思考强度；在角色中设置名称、指令与可选模型/思考覆盖。同一安装下可建立多个角色，保存角色不会发送模型请求。
 - **Skills 包（`/skills`）**：支持创建、导入多文件 `SKILL.md` 包（需保留合法 YAML frontmatter，如 `name` 与 `description`），可在文件树中编辑、新增辅助文件并保存新修订。角色绑定固定到精确修订号，需在角色「能力 → Skills」中显式升级保存，不会静默覆盖既有绑定。
-- **MCP 与托管记忆（`/connections`、角色「能力」）**：支持配置 `workbench-mcp-v1` 的 `stdio` / `http` MCP 定义，以及内置的托管记忆预设（固定封装 `@modelcontextprotocol/server-memory@2.1.1`，数据隔离保存于工作台数据目录，由角色显式绑定后按需交付）。
+- **普通 MCP 定义（角色详情「能力」页签）**：在角色详情页（`/roles/:roleId` →「能力」页签）创建、编辑与绑定 `workbench-mcp-v1` 的 `stdio` / `http` MCP 定义。
+- **托管记忆（`/connections?view=memory`）**：在 `/connections?view=memory` 创建与管理内置托管记忆连接（固定封装 `@modelcontextprotocol/server-memory@2.1.1`，数据隔离保存于工作台数据目录），随后在角色「能力」页签显式绑定；`/connections` 主视图用于管理受控凭据引用。
 
 ### 3. 对话、项目引用、附件与排队控制
 
