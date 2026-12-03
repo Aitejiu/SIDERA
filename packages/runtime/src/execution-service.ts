@@ -287,7 +287,8 @@ interface ActiveExecutionRun {
   readonly settledPromise: Promise<void>;
   readonly resolveSettled: () => void;
   settled: boolean;
-  pendingInterrupt: boolean;
+  dispatchAccepted: boolean;
+  exitedBeforeAcceptance?: { readonly code: number | null; readonly reason?: string };
   observedOwnTurnActive: boolean;
   observedPriorTurnEnded: boolean;
   accumulatedText: string;
@@ -393,10 +394,11 @@ function findTerminalOutcomeInRecords(
 }
 
 /**
- * R2-08: Proves from `session.records()` after `binding.afterSeq` whether the
+ * R2-08 / R3-03: Proves from `session.records()` after `binding.afterSeq` whether the
  * target execution's `nativeInputId` has actually become active (and has not yet
- * reached a terminal outcome) on its bound handle. Used before `recoverExecution`
- * may send a session-wide `abort()` so queued inputs never kill a predecessor turn.
+ * reached a terminal outcome) on its bound handle. When `startedWhileSessionRunning`
+ * or `delivery === 'queue'`, ONLY an explicit `inputIds` match on `turn_active`
+ * proves ownership — unattributed `turn_active` (as emitted by Codex) NEVER counts.
  */
 function isTargetInputActiveInRecords(
   records: readonly OarRecord[],
@@ -405,7 +407,6 @@ function isTargetInputActiveInRecords(
   const mustWaitForOwnAttribution =
     binding.startedWhileSessionRunning || binding.delivery === 'queue';
   let targetActive = false;
-  let observedPriorEnd = false;
   let targetEnded = false;
   for (const rec of records) {
     if (rec.seq <= binding.afterSeq) continue;
@@ -418,7 +419,7 @@ function isTargetInputActiveInRecords(
             targetActive = true;
             targetEnded = false;
           }
-        } else if (!mustWaitForOwnAttribution || observedPriorEnd) {
+        } else if (!mustWaitForOwnAttribution) {
           targetActive = true;
           targetEnded = false;
         }
@@ -430,12 +431,8 @@ function isTargetInputActiveInRecords(
           if (ids.includes(binding.nativeInputId)) {
             targetActive = false;
             targetEnded = true;
-          } else if (mustWaitForOwnAttribution) {
-            observedPriorEnd = true;
           }
-        } else if (mustWaitForOwnAttribution && !targetActive && !observedPriorEnd) {
-          observedPriorEnd = true;
-        } else {
+        } else if (!mustWaitForOwnAttribution && targetActive) {
           targetActive = false;
           targetEnded = true;
         }
@@ -479,7 +476,6 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
   readonly #terminationTimeoutMs: number;
   readonly #activeRuns = new Map<string, ActiveExecutionRun>();
   readonly #executionHandles = new Map<string, ExecutionHandleBinding>();
-  readonly #prompting = new Set<string>();
   readonly #pendingPreDispatchInterrupts = new Set<string>();
   readonly #ownedExecutions = new Set<string>();
   readonly #inFlightDispatches = new Set<InFlightDispatchEntry>();
@@ -1247,7 +1243,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       settledPromise,
       resolveSettled,
       settled: false,
-      pendingInterrupt: false,
+      dispatchAccepted: false,
       observedOwnTurnActive: false,
       observedPriorTurnEnded: false,
       accumulatedText: '',
@@ -1272,7 +1268,6 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       ...(oarImages.length === 0 ? {} : { images: oarImages })
     };
 
-    this.#prompting.add(executionId);
     const dispatchPromise =
       delivery === 'steer'
         ? live.session.steer!(request.input.text, inputOptions)
@@ -1286,7 +1281,6 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     } catch {
       // R1-10 / R2-07: Unclassified transport/exception after persisting nativeInputId cannot prove
       // the runtime did NOT receive the input -> preserve nativeInputId & session claim as unknown!
-      this.#prompting.delete(executionId);
       activeRun.settled = true;
       activeRun.unsubscribe();
       this.#activeRuns.delete(executionId);
@@ -1318,7 +1312,6 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       }
       throw new DispatchOutcomeUnknownSettled(receipt);
     }
-    this.#prompting.delete(executionId);
 
     if (outcome.kind === 'rejected') {
       activeRun.settled = true;
@@ -1406,6 +1399,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       throw new DispatchOutcomeUnknownSettled(receipt);
     }
 
+    activeRun.dispatchAccepted = true;
     const acceptedNow = this.#now();
     const current = this.#store.getExecution(executionId);
     if (current !== undefined && current.state === 'preparing') {
@@ -1422,8 +1416,16 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       acceptedNow
     );
 
-    if (activeRun.pendingInterrupt && !activeRun.settled) {
-      void live.session.abort().catch(() => undefined);
+    // R3-02: If the native process exited while `accepted` was already in flight (without
+    // emitting `turn_ended`), converge to `failed / runtime_exited` now that acceptance is recorded.
+    if (!activeRun.settled && activeRun.live.exited) {
+      const exitInfo = activeRun.exitedBeforeAcceptance;
+      this.#settleRun(activeRun, 'failed', 'runtime_exited', {
+        outcome: 'failed',
+        reasonCode: 'runtime_exited',
+        ...(exitInfo === undefined || exitInfo.code === null ? {} : { exitCode: exitInfo.code }),
+        ...(exitInfo?.reason === undefined ? {} : { message: redactText(exitInfo.reason) })
+      });
     }
 
     return receipt;
@@ -1749,6 +1751,16 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       case 'exited': {
         if (!isRoot) return;
         run.live.exited = true;
+        // R3-02: When `exited` arrives synchronously BEFORE dispatch returns `accepted`,
+        // NEVER mark the execution `failed` or release its session claim; defer to the
+        // awaiting dispatch path so `rejected / runtime_exited` persists `unknown` with claim held.
+        if (!run.dispatchAccepted) {
+          run.exitedBeforeAcceptance = {
+            code: event.code,
+            ...(event.reason === undefined ? {} : { reason: event.reason })
+          };
+          return;
+        }
         this.#settleRun(run, 'failed', 'runtime_exited', {
           outcome: 'failed',
           reasonCode: 'runtime_exited',
@@ -1926,15 +1938,6 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
 
     if (execution.nativeInputId === undefined) {
       this.#pendingPreDispatchInterrupts.add(executionId);
-      if (this.#prompting.has(executionId)) {
-        const activeRun = this.#activeRuns.get(executionId);
-        if (activeRun !== undefined) activeRun.pendingInterrupt = true;
-        return persistStop({
-          operationId,
-          status: 'accepted',
-          reasonCode: 'interrupt_pending_dispatch'
-        });
-      }
       const won = this.#store.finishExecution(
         executionId,
         'interrupted',
@@ -1970,6 +1973,91 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         status: 'unknown',
         reasonCode: 'interrupt_native_unavailable'
       });
+    }
+
+    const settleFromOutcome = (
+      state: 'succeeded' | 'failed' | 'interrupted',
+      reasonCode: string,
+      data: Readonly<Record<string, unknown>>,
+      nativeEventId: string
+    ): void => {
+      const settledAt = this.#now();
+      if (activeRun !== undefined) {
+        this.#settleRun(activeRun, state, reasonCode, data);
+      } else {
+        const won = this.#store.finishExecution(executionId, state, reasonCode, settledAt);
+        if (won) {
+          this.#store.appendExecutionEvent({
+            executionId,
+            kind: 'terminal',
+            data,
+            occurredAt: settledAt,
+            nativeEventId
+          });
+        }
+        this.#executionHandles.delete(executionId);
+      }
+    };
+
+    // R3-03: Share the exact same terminal-record & explicit-attribution gate as
+    // `recoverExecution` so `interrupt()` never aborts a still-running predecessor
+    // or an unattributed turn belonging to another input.
+    if (binding !== undefined) {
+      const initialRecords = live.session.records();
+      const alreadySettled = findTerminalOutcomeInRecords(initialRecords, binding);
+      if (alreadySettled !== undefined) {
+        settleFromOutcome(
+          alreadySettled.state,
+          alreadySettled.reasonCode,
+          alreadySettled.data,
+          `oar:${executionId}:interrupt-terminal:${alreadySettled.state}`
+        );
+        this.#store.setInterruptIntent(executionId, operationId, 'stopped', this.#now());
+        return persistStop({ operationId, status: 'stopped' });
+      }
+
+      const mustProveTargetActive =
+        binding.startedWhileSessionRunning || binding.delivery === 'queue';
+      if (mustProveTargetActive && !isTargetInputActiveInRecords(initialRecords, binding)) {
+        if (typeof live.session.withdraw === 'function') {
+          try {
+            const withdrawn = await live.session.withdraw(binding.nativeInputId);
+            if (withdrawn.kind === 'accepted') {
+              settleFromOutcome(
+                'interrupted',
+                'interrupted_before_turn',
+                { outcome: 'interrupted', reasonCode: 'interrupted_before_turn' },
+                `oar:${executionId}:interrupt-withdrawn:${operationId}`
+              );
+              this.#store.setInterruptIntent(executionId, operationId, 'stopped', this.#now());
+              return persistStop({ operationId, status: 'stopped' });
+            }
+          } catch {
+            // Withdraw unavailable or failed -> re-check records below before refusing.
+          }
+        }
+
+        const postRecords = live.session.records();
+        const postTerminal = findTerminalOutcomeInRecords(postRecords, binding);
+        if (postTerminal !== undefined) {
+          settleFromOutcome(
+            postTerminal.state,
+            postTerminal.reasonCode,
+            postTerminal.data,
+            `oar:${executionId}:interrupt-terminal:${postTerminal.state}`
+          );
+          this.#store.setInterruptIntent(executionId, operationId, 'stopped', this.#now());
+          return persistStop({ operationId, status: 'stopped' });
+        }
+        if (!isTargetInputActiveInRecords(postRecords, binding)) {
+          this.#store.setInterruptIntent(executionId, operationId, 'unknown', this.#now());
+          return persistStop({
+            operationId,
+            status: 'unknown',
+            reasonCode: 'interrupt_target_not_active'
+          });
+        }
+      }
     }
 
     try {
@@ -2242,14 +2330,10 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       activeRun?.live ??
       (binding === undefined ? undefined : this.#ports.getLiveSessionByHandleId(binding.handleId));
 
-    const cannotProveOwnership =
-      live === undefined ||
-      live.disposed ||
-      live.exited ||
-      binding === undefined ||
-      this.#hasOtherActiveRunOnHandle(live.handleId, executionId);
+    const handleUnavailable =
+      live === undefined || live.disposed || live.exited || binding === undefined;
 
-    if (cannotProveOwnership) {
+    if (handleUnavailable) {
       const receipt: ExecutionRecoveryReceipt = {
         contractVersion: WORKBENCH_CONTRACT_VERSION,
         operationId: request.operationId,
@@ -2269,26 +2353,24 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       return receipt;
     }
 
-    // Check if records() already contain a terminal outcome before sending abort().
-    const alreadySettled = findTerminalOutcomeInRecords(live.session.records(), binding);
-    if (alreadySettled !== undefined) {
-      const now = this.#now();
+    const resolveRecoveryFromOutcome = (
+      state: 'succeeded' | 'failed' | 'interrupted',
+      reasonCode: string,
+      data: Readonly<Record<string, unknown>>,
+      nativeEventId: string
+    ): ExecutionRecoveryReceipt => {
+      const settledAt = this.#now();
       if (activeRun !== undefined) {
-        this.#settleRun(activeRun, alreadySettled.state, alreadySettled.reasonCode, alreadySettled.data);
+        this.#settleRun(activeRun, state, reasonCode, data);
       } else {
-        const won = this.#store.finishExecution(
-          executionId,
-          alreadySettled.state,
-          alreadySettled.reasonCode,
-          now
-        );
+        const won = this.#store.finishExecution(executionId, state, reasonCode, settledAt);
         if (won) {
           this.#store.appendExecutionEvent({
             executionId,
             kind: 'terminal',
-            data: alreadySettled.data,
-            occurredAt: now,
-            nativeEventId: `oar:${executionId}:recovery-terminal:${alreadySettled.state}`
+            data,
+            occurredAt: settledAt,
+            nativeEventId
           });
         }
         this.#executionHandles.delete(executionId);
@@ -2307,6 +2389,17 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         this.#now()
       );
       return receipt;
+    };
+
+    // Check if records() already contain a terminal outcome before sending withdraw/abort.
+    const alreadySettled = findTerminalOutcomeInRecords(live.session.records(), binding);
+    if (alreadySettled !== undefined) {
+      return resolveRecoveryFromOutcome(
+        alreadySettled.state,
+        alreadySettled.reasonCode,
+        alreadySettled.data,
+        `oar:${executionId}:recovery-terminal:${alreadySettled.state}`
+      );
     }
 
     const sessionRecords = live.session.records();
@@ -2314,78 +2407,62 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     const queuedOrPredecessorRunning =
       binding.startedWhileSessionRunning || binding.delivery === 'queue';
 
-    // R2-08: When the target input was queued or opened onto an already-running
-    // session and has NOT yet entered `turn_active`, NEVER send session-wide
-    // `abort()` (which would kill the predecessor turn). Try `withdraw(nativeInputId)`
-    // first; otherwise reject safely without aborting.
+    // R2-08 / R3-03: When the target input was queued or opened onto an already-running
+    // session and does NOT have explicit `inputIds` proof in `turn_active`, NEVER send
+    // session-wide `abort()` (which could kill a predecessor or another turn). Try
+    // `withdraw(nativeInputId)` first, re-check records, and refuse safely if still unproven.
     if (queuedOrPredecessorRunning && !targetInputActive) {
       if (typeof live.session.withdraw === 'function') {
         try {
           const withdrawn = await live.session.withdraw(binding.nativeInputId);
           if (withdrawn.kind === 'accepted') {
-            const now = this.#now();
-            if (activeRun !== undefined) {
-              this.#settleRun(activeRun, 'interrupted', 'recovered_withdrawn', {
-                outcome: 'interrupted',
-                reasonCode: 'recovered_withdrawn'
-              });
-            } else {
-              const won = this.#store.finishExecution(
-                executionId,
-                'interrupted',
-                'recovered_withdrawn',
-                now
-              );
-              if (won) {
-                this.#store.appendExecutionEvent({
-                  executionId,
-                  kind: 'terminal',
-                  data: { outcome: 'interrupted', reasonCode: 'recovered_withdrawn' },
-                  occurredAt: now,
-                  nativeEventId: `oar:${executionId}:recovery-withdrawn`
-                });
-              }
-              this.#executionHandles.delete(executionId);
-            }
-            const receipt: ExecutionRecoveryReceipt = {
-              contractVersion: WORKBENCH_CONTRACT_VERSION,
-              operationId: request.operationId,
-              executionId,
-              status: 'resolved',
-              snapshot: this.#snapshot(this.#execution(executionId))
-            };
-            this.#store.setRecoveryReceipt(
-              request.operationId,
-              'resolved',
-              JSON.stringify(receipt),
-              this.#now()
+            return resolveRecoveryFromOutcome(
+              'interrupted',
+              'recovered_withdrawn',
+              { outcome: 'interrupted', reasonCode: 'recovered_withdrawn' },
+              `oar:${executionId}:recovery-withdrawn`
             );
-            return receipt;
           }
         } catch {
-          // Withdraw failed -> fall through to safe refusal without aborting predecessor.
+          // Withdraw failed -> re-check records below before refusing.
         }
       }
-      const receipt: ExecutionRecoveryReceipt = {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
-        operationId: request.operationId,
-        executionId,
-        status: 'rejected',
-        reasonCode: 'recovery_target_not_active'
-      };
-      this.#store.setRecoveryReceipt(
-        request.operationId,
-        'rejected',
-        JSON.stringify(receipt),
-        this.#now()
-      );
-      if (execution.nativeSessionId !== undefined) {
-        this.#store.releaseRecoveryClaim(execution.nativeSessionId, executionId);
+
+      const postRecords = live.session.records();
+      const postTerminal = findTerminalOutcomeInRecords(postRecords, binding);
+      if (postTerminal !== undefined) {
+        return resolveRecoveryFromOutcome(
+          postTerminal.state,
+          postTerminal.reasonCode,
+          postTerminal.data,
+          `oar:${executionId}:recovery-terminal:${postTerminal.state}`
+        );
       }
-      return receipt;
+      if (!isTargetInputActiveInRecords(postRecords, binding)) {
+        const receipt: ExecutionRecoveryReceipt = {
+          contractVersion: WORKBENCH_CONTRACT_VERSION,
+          operationId: request.operationId,
+          executionId,
+          status: 'rejected',
+          reasonCode: 'recovery_target_not_active'
+        };
+        this.#store.setRecoveryReceipt(
+          request.operationId,
+          'rejected',
+          JSON.stringify(receipt),
+          this.#now()
+        );
+        if (execution.nativeSessionId !== undefined) {
+          this.#store.releaseRecoveryClaim(execution.nativeSessionId, executionId);
+        }
+        return receipt;
+      }
     }
 
-    if (live.session.status().value.kind !== 'running') {
+    if (
+      this.#hasOtherActiveRunOnHandle(live.handleId, executionId) ||
+      live.session.status().value.kind !== 'running'
+    ) {
       const receipt: ExecutionRecoveryReceipt = {
         contractVersion: WORKBENCH_CONTRACT_VERSION,
         operationId: request.operationId,
@@ -2636,7 +2713,6 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
 
     this.#executionHandles.clear();
     this.#ownedExecutions.clear();
-    this.#prompting.clear();
     this.#pendingPreDispatchInterrupts.clear();
 
     if (unsettledTimedOut) {

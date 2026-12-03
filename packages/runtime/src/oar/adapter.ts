@@ -32,6 +32,7 @@ import {
   extractMcpSensitiveValues,
   optionsHasMcpCredentials,
   redactErrorWithSecrets,
+  redactValueWithSecrets,
   type MakeFifoFn,
   type StrictFifoMcpHandoff
 } from './fifo-mcp-handoff.js';
@@ -235,13 +236,22 @@ function wrapSessionWithFifoAndRedaction(
   if (handoff === undefined && secrets.length === 0) return session;
   const redactAsync = async <T>(fn: () => Promise<T>): Promise<T> => {
     try {
-      return await fn();
+      return redactValueWithSecrets(await fn(), secrets);
     } catch (error) {
       throw redactErrorWithSecrets(error, secrets);
     }
   };
   return {
     ...session,
+    events: (observer, opts) =>
+      session.events((event) => observer(redactValueWithSecrets(event, secrets)), opts),
+    ...(session.rawEvents === undefined
+      ? {}
+      : {
+          rawEvents: (observer, cursor) =>
+            session.rawEvents!((rec) => observer(redactValueWithSecrets(rec, secrets)), cursor)
+        }),
+    records: () => redactValueWithSecrets(session.records(), secrets),
     prompt: (input, opts) => redactAsync(() => session.prompt(input, opts)),
     ...(session.steer === undefined
       ? {}

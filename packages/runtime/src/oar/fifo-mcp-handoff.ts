@@ -101,9 +101,25 @@ export function extractMcpSensitiveValues(servers?: readonly McpServer[]): reado
   const add = (raw: string): void => {
     const trimmed = raw.trim();
     if (trimmed.length >= 4) values.add(trimmed);
-    const bearer = /^Bearer\s+(.+)$/iu.exec(trimmed);
-    if (bearer?.[1] && bearer[1].trim().length >= 4) {
-      values.add(bearer[1].trim());
+    const scheme = /^\s*\S+\s+(.+?)\s*$/u.exec(trimmed);
+    if (scheme?.[1] && scheme[1].trim().length >= 4) {
+      values.add(scheme[1].trim());
+    }
+    if (/^[a-z][a-z\d+.-]*:\/\//iu.test(trimmed)) {
+      try {
+        const parsed = new URL(trimmed);
+        if (parsed.password.length >= 4) {
+          values.add(parsed.password);
+          try {
+            const decoded = decodeURIComponent(parsed.password);
+            if (decoded.length >= 4) values.add(decoded);
+          } catch {
+            // Keep raw password registered even if percent-encoding is malformed.
+          }
+        }
+      } catch {
+        // Not a valid URL.
+      }
     }
   };
   for (const server of servers) {
@@ -115,33 +131,168 @@ export function extractMcpSensitiveValues(servers?: readonly McpServer[]): reado
       for (const value of Object.values(server.env)) add(value);
     }
   }
-  return [...values];
+  return [...values].sort((left, right) => right.length - left.length);
+}
+
+function orderSecretsDescending(secrets: readonly string[]): readonly string[] {
+  const unique = new Set<string>();
+  for (const secret of secrets) {
+    if (typeof secret === 'string' && secret.length > 0) {
+      unique.add(secret);
+    }
+  }
+  return [...unique].sort((left, right) => right.length - left.length);
+}
+
+function replaceExactSecrets(text: string, orderedSecrets: readonly string[]): string {
+  let result = text;
+  for (const secret of orderedSecrets) {
+    if (result.includes(secret)) {
+      result = result.split(secret).join('[redacted]');
+    }
+  }
+  return result;
+}
+
+/**
+ * R3-01: Recursively redacts exact non-empty secret values (longest first -> `'[redacted]'`)
+ * across strings, arrays, plain objects, and `Error` instances while preserving original
+ * references when no secret is present and skipping cyclic back-edges and immutable
+ * binary/built-in objects (such as `Uint8Array`, `ArrayBuffer`, `Date`, `RegExp`).
+ */
+export function redactValueWithSecrets<T>(value: T, secrets: readonly string[]): T {
+  const ordered = orderSecretsDescending(secrets);
+  if (ordered.length === 0) return value;
+
+  const hasMatch = (input: unknown, visited: Set<object>): boolean => {
+    if (typeof input === 'string') {
+      return ordered.some((secret) => input.includes(secret));
+    }
+    if (input === null || typeof input !== 'object') return false;
+    if (
+      ArrayBuffer.isView(input) ||
+      input instanceof ArrayBuffer ||
+      input instanceof Date ||
+      input instanceof RegExp
+    ) {
+      return false;
+    }
+    if (visited.has(input)) return false;
+    visited.add(input);
+    if (Array.isArray(input)) {
+      return input.some((item) => hasMatch(item, visited));
+    }
+    if (input instanceof Error) {
+      if (hasMatch(input.message, visited)) return true;
+      if (typeof input.stack === 'string' && hasMatch(input.stack, visited)) return true;
+      if ('cause' in input && hasMatch((input as { cause?: unknown }).cause, visited)) return true;
+      for (const key of Object.keys(input)) {
+        if (hasMatch(key, visited) || hasMatch((input as unknown as Record<string, unknown>)[key], visited)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    const proto = Object.getPrototypeOf(input);
+    if (proto !== Object.prototype && proto !== null) return false;
+    for (const [key, entry] of Object.entries(input)) {
+      if (hasMatch(key, visited) || hasMatch(entry, visited)) return true;
+    }
+    return false;
+  };
+
+  if (!hasMatch(value, new Set())) return value;
+
+  const cloned = new WeakMap<object, unknown>();
+  const clone = (input: unknown): unknown => {
+    if (typeof input === 'string') {
+      return replaceExactSecrets(input, ordered);
+    }
+    if (input === null || typeof input !== 'object') return input;
+    if (
+      ArrayBuffer.isView(input) ||
+      input instanceof ArrayBuffer ||
+      input instanceof Date ||
+      input instanceof RegExp
+    ) {
+      return input;
+    }
+    if (cloned.has(input)) return cloned.get(input);
+    if (Array.isArray(input)) {
+      const out: unknown[] = [];
+      cloned.set(input, out);
+      for (const item of input) {
+        out.push(clone(item));
+      }
+      return out;
+    }
+    if (input instanceof Error) {
+      const cleanMessage = replaceExactSecrets(input.message, ordered);
+      const out =
+        input instanceof RuntimeModuleError
+          ? new RuntimeModuleError(
+              input.code,
+              cleanMessage,
+              input.reasonCode,
+              input.nativeSessionRef
+            )
+          : new Error(cleanMessage);
+      if (!(input instanceof RuntimeModuleError)) {
+        out.name = input.name;
+      }
+      cloned.set(input, out);
+      if (typeof input.stack === 'string') {
+        out.stack = replaceExactSecrets(input.stack, ordered);
+      }
+      if ('cause' in input && (input as { cause?: unknown }).cause !== undefined) {
+        (out as { cause?: unknown }).cause = clone((input as { cause?: unknown }).cause);
+      }
+      for (const key of Object.keys(input)) {
+        if (key === 'name' || key === 'message' || key === 'stack' || key === 'cause') continue;
+        const cleanKey = replaceExactSecrets(key, ordered);
+        (out as unknown as Record<string, unknown>)[cleanKey] = clone(
+          (input as unknown as Record<string, unknown>)[key]
+        );
+      }
+      return out;
+    }
+    const proto = Object.getPrototypeOf(input);
+    if (proto !== Object.prototype && proto !== null) return input;
+    const out: Record<string, unknown> = proto === null ? Object.create(null) : {};
+    cloned.set(input, out);
+    for (const [key, entry] of Object.entries(input)) {
+      out[replaceExactSecrets(key, ordered)] = clone(entry);
+    }
+    return out;
+  };
+
+  return clone(value) as T;
 }
 
 export function redactSensitiveStrings(text: string, secrets: readonly string[]): string {
-  let result = text;
-  for (const secret of secrets) {
-    if (secret.length >= 4 && result.includes(secret)) {
-      result = result.split(secret).join('[REDACTED]');
-    }
-  }
-  return redactText(result);
+  const ordered = orderSecretsDescending(secrets);
+  return redactText(replaceExactSecrets(text, ordered));
 }
 
 export function redactErrorWithSecrets(error: unknown, secrets: readonly string[]): unknown {
-  if (secrets.length === 0 || !(error instanceof Error)) return error;
-  const cleanMessage = redactSensitiveStrings(error.message, secrets);
-  if (cleanMessage === error.message) return error;
-  if (error instanceof RuntimeModuleError) {
+  if (secrets.length === 0) return error;
+  const exactRedacted = redactValueWithSecrets(error, secrets);
+  if (!(exactRedacted instanceof Error)) return exactRedacted;
+  const cleanMessage = redactSensitiveStrings(exactRedacted.message, secrets);
+  if (cleanMessage === exactRedacted.message) return exactRedacted;
+  if (exactRedacted instanceof RuntimeModuleError) {
     return new RuntimeModuleError(
-      error.code,
+      exactRedacted.code,
       cleanMessage,
-      error.reasonCode,
-      error.nativeSessionRef
+      exactRedacted.reasonCode,
+      exactRedacted.nativeSessionRef
     );
   }
   const replacement = new Error(cleanMessage);
-  replacement.name = error.name;
+  replacement.name = exactRedacted.name;
+  if (typeof exactRedacted.stack === 'string') {
+    replacement.stack = redactSensitiveStrings(exactRedacted.stack, secrets);
+  }
   return replacement;
 }
 

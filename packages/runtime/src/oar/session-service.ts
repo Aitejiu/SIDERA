@@ -524,6 +524,8 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
   readonly #liveSessions = new Map<string, OarLiveSessionHandle>();
   readonly #handlesById = new Map<string, OarLiveSessionHandle>();
   readonly #inFlight = new Set<{ readonly promise: Promise<void>; readonly resolve: () => void }>();
+  readonly #pendingSessionDisposals = new Set<Promise<void>>();
+  #sessionDisposalError: unknown = undefined;
   readonly #closeController = new AbortController();
   #closing = false;
   #disposePromise: Promise<void> | undefined;
@@ -1409,7 +1411,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
 
       // R1-08: Verify resumed session identity strictly before exposing/binding handle.
       if (options.resume !== undefined && session.id !== options.resume) {
-        await session.dispose().catch(() => undefined);
+        await this.#disposeTransientSession(session);
         if (skillServer !== undefined) {
           await skillServer.close().catch(() => undefined);
         }
@@ -1422,7 +1424,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       }
 
       if (this.#closing) {
-        await session.dispose().catch(() => undefined);
+        await this.#disposeTransientSession(session);
         if (skillServer !== undefined) {
           await skillServer.close().catch(() => undefined);
         }
@@ -1449,6 +1451,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       }
 
       let disposePromise: Promise<void> | undefined;
+      let unsubscribeResourceEvents: (() => void) | undefined;
       const handle: OarLiveSessionHandle = {
         handleId,
         nativeSessionId: session.id,
@@ -1464,6 +1467,8 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         dispose: () => {
           disposePromise ??= (async () => {
             handle.disposed = true;
+            unsubscribeResourceEvents?.();
+            unsubscribeResourceEvents = undefined;
             this.#observedResourcesByHandle.delete(handle.handleId);
             this.#handlesById.delete(handle.handleId);
             if (this.#liveSessions.get(handle.nativeSessionId) === handle) {
@@ -1482,44 +1487,50 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         }
       };
 
-      session.events((event) => {
-        if (event.kind === 'exited') {
-          handle.exited = true;
-          this.#observedResourcesByHandle.delete(handle.handleId);
-          return;
-        }
-        if (handle.disposed || handle.exited) return;
-        if (event.kind === 'mcp_server_startup') {
-          const observedAt = this.#now();
-          if (event.server === WORKBENCH_SKILLS_MCP_SERVER_NAME) {
-            const status =
-              event.status === 'ready'
-                ? 'available'
-                : event.status === 'pending'
-                  ? 'degraded'
-                  : 'unavailable';
-            for (const skill of ctx.skills) {
-              this.#recordHandleResourceObservation(handle.handleId, skill.name, {
+      // R3-05: Replay retained startup records (`afterSeq: -1`) before following live
+      // events so `mcp_server_startup(ready)` and `exited` emitted during `openSession`
+      // are never skipped by OAR's default end-of-log cursor.
+      unsubscribeResourceEvents = session.events(
+        (event) => {
+          if (event.kind === 'exited') {
+            handle.exited = true;
+            this.#observedResourcesByHandle.delete(handle.handleId);
+            return;
+          }
+          if (handle.disposed || handle.exited) return;
+          if (event.kind === 'mcp_server_startup') {
+            const observedAt = this.#now();
+            if (event.server === WORKBENCH_SKILLS_MCP_SERVER_NAME) {
+              const status =
+                event.status === 'ready'
+                  ? 'available'
+                  : event.status === 'pending'
+                    ? 'degraded'
+                    : 'unavailable';
+              for (const skill of ctx.skills) {
+                this.#recordHandleResourceObservation(handle.handleId, skill.name, {
+                  status,
+                  observed: event.status === 'ready',
+                  observedAt
+                });
+              }
+            } else {
+              const status =
+                event.status === 'ready'
+                  ? 'available'
+                  : event.status === 'pending'
+                    ? 'degraded'
+                    : 'unavailable';
+              this.#recordHandleResourceObservation(handle.handleId, event.server, {
                 status,
                 observed: event.status === 'ready',
                 observedAt
               });
             }
-          } else {
-            const status =
-              event.status === 'ready'
-                ? 'available'
-                : event.status === 'pending'
-                  ? 'degraded'
-                  : 'unavailable';
-            this.#recordHandleResourceObservation(handle.handleId, event.server, {
-              status,
-              observed: event.status === 'ready',
-              observedAt
-            });
           }
-        }
-      });
+        },
+        { cursor: { sessionId: session.id, afterSeq: -1 } }
+      );
 
       this.#liveSessions.set(handle.nativeSessionId, handle);
       this.#handlesById.set(handle.handleId, handle);
@@ -1601,7 +1612,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       }
     );
     const confirmedId = reopened.id;
-    await reopened.dispose().catch(() => undefined);
+    await this.#disposeTransientSession(reopened);
     return { matched: confirmedId === nativeSessionId, confirmedId };
   }
 
@@ -1722,7 +1733,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       try {
         this.#store.addSession(row);
       } catch (error) {
-        await handle.dispose().catch(() => undefined);
+        await this.#disposeTransientSession(handle);
         throw error;
       }
       return sessionFromRow(row);
@@ -1784,7 +1795,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         return existing;
       }
       if (existing !== undefined) {
-        await existing.dispose().catch(() => undefined);
+        await this.#disposeTransientSession(existing);
       }
 
       const ctx = this.#contextForPreparation(preparation);
@@ -1962,7 +1973,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
 
       const existing = this.#liveSessions.get(nativeSessionId);
       if (existing !== undefined) {
-        await existing.dispose().catch(() => undefined);
+        await this.#disposeTransientSession(existing);
       }
 
       const preparation = this.#store.getPreparation(row.preparationId);
@@ -2292,6 +2303,24 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     });
   }
 
+  /**
+   * R3-04: Tracks disposal of transient/verification/replaced sessions so failures
+   * are never silently swallowed and shutdown waits within `#terminationTimeoutMs`
+   * before reporting `runtime_release_incomplete`.
+   */
+  #disposeTransientSession(disposable: { dispose(): Promise<void> }): Promise<void> {
+    const work = Promise.resolve()
+      .then(() => disposable.dispose())
+      .catch((error) => {
+        this.#sessionDisposalError ??= error;
+      })
+      .finally(() => {
+        this.#pendingSessionDisposals.delete(work);
+      });
+    this.#pendingSessionDisposals.add(work);
+    return work;
+  }
+
   dispose(): Promise<void> {
     this.#disposePromise ??= this.#dispose();
     return this.#disposePromise;
@@ -2335,18 +2364,28 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     const failures =
       results === undefined ? [] : results.filter((item) => item.status === 'rejected');
 
-    // R2-09: Also wait for any adapter-level aborted/pending opens and late disposals
-    // within the same shutdown budget.
-    let adapterReleaseError: unknown;
-    if (this.#oarAdapter.dispose !== undefined) {
-      try {
-        await this.#oarAdapter.dispose(remainingBudgetMs());
-      } catch (error) {
-        adapterReleaseError = error;
-      }
+    if (this.#pendingSessionDisposals.size > 0) {
+      await boundedWait(Promise.allSettled([...this.#pendingSessionDisposals]));
     }
 
-    if (timedOut || failures.length > 0 || adapterReleaseError !== undefined) {
+    // R2-09 / R3-04: Wait for adapter-level pending opens and late disposals strictly
+    // inside `boundedWait` so a hanging injected `oarAdapter.dispose()` cannot stall close().
+    let adapterReleaseError: unknown;
+    if (this.#oarAdapter.dispose !== undefined) {
+      const adapterDisposeWork = Promise.resolve()
+        .then(() => this.#oarAdapter.dispose!(remainingBudgetMs()))
+        .catch((error) => {
+          adapterReleaseError = error;
+        });
+      await boundedWait(adapterDisposeWork);
+    }
+
+    if (
+      timedOut ||
+      failures.length > 0 ||
+      this.#sessionDisposalError !== undefined ||
+      adapterReleaseError !== undefined
+    ) {
       if (adapterReleaseError instanceof RuntimeModuleError) throw adapterReleaseError;
       throw new RuntimeModuleError(
         'runtime_unavailable',
@@ -2354,7 +2393,9 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
           ? 'Timed out while releasing live OAR session resources.'
           : failures.length > 0
             ? `Failed to release ${failures.length} live OAR session(s).`
-            : 'Adapter did not complete native resource release during shutdown.',
+            : this.#sessionDisposalError !== undefined
+              ? 'A transient or verification OAR session failed to release cleanly.'
+              : 'Adapter did not complete native resource release during shutdown.',
         'runtime_release_incomplete'
       );
     }
