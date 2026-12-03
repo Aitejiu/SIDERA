@@ -1,6 +1,4 @@
 import { execFile, spawn } from 'node:child_process';
-import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
@@ -935,112 +933,19 @@ function piModelLookupKey(entry: ModelEntry): string {
   return `pi\0${entry.id}`;
 }
 
-async function readPiModelsJsonModalities(
-  env: Readonly<Record<string, string | null>> | undefined
-): Promise<ReadonlyMap<string, readonly OarModelInputModality[]>> {
-  const map = new Map<string, readonly OarModelInputModality[]>();
-  const rawAgentDir =
-    (typeof env?.OAR_PI_AGENT_DIR === 'string' && env.OAR_PI_AGENT_DIR.trim() !== ''
-      ? env.OAR_PI_AGENT_DIR.trim()
-      : undefined) ??
-    (typeof env?.PI_CODING_AGENT_DIR === 'string' && env.PI_CODING_AGENT_DIR.trim() !== ''
-      ? env.PI_CODING_AGENT_DIR.trim()
-      : undefined);
-  if (rawAgentDir === undefined) return map;
-  let text: string;
-  try {
-    text = await fs.readFile(path.join(rawAgentDir, 'models.json'), 'utf8');
-  } catch {
-    return map;
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text.replace(/^\uFEFF/, ''));
-  } catch {
-    return map;
-  }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return map;
-  const providers = (parsed as { providers?: unknown }).providers;
-  if (typeof providers !== 'object' || providers === null || Array.isArray(providers)) return map;
-  for (const [providerId, rawProvider] of Object.entries(providers as Record<string, unknown>)) {
-    if (typeof rawProvider !== 'object' || rawProvider === null || Array.isArray(rawProvider)) {
-      continue;
-    }
-    const providerCfg = rawProvider as { models?: unknown; modelOverrides?: unknown };
-    if (Array.isArray(providerCfg.models)) {
-      for (const rawModel of providerCfg.models) {
-        if (typeof rawModel !== 'object' || rawModel === null || Array.isArray(rawModel)) continue;
-        const model = rawModel as { id?: unknown; input?: unknown };
-        if (typeof model.id !== 'string' || model.id.trim() === '') continue;
-        const modalities = normalizeModelInputModalities(model.input);
-        if (modalities !== undefined) {
-          map.set(`${providerId}\0${model.id.trim()}`, modalities);
-        }
-      }
-    }
-    if (
-      typeof providerCfg.modelOverrides === 'object' &&
-      providerCfg.modelOverrides !== null &&
-      !Array.isArray(providerCfg.modelOverrides)
-    ) {
-      for (const [modelId, rawOverride] of Object.entries(
-        providerCfg.modelOverrides as Record<string, unknown>
-      )) {
-        if (typeof rawOverride !== 'object' || rawOverride === null || Array.isArray(rawOverride)) {
-          continue;
-        }
-        const modalities = normalizeModelInputModalities(
-          (rawOverride as { input?: unknown }).input
-        );
-        if (modalities !== undefined && modelId.trim() !== '') {
-          map.set(`${providerId}\0${modelId.trim()}`, modalities);
-        }
-      }
-    }
-  }
-  return map;
+interface PiRpcModalitiesResult {
+  readonly ok: boolean;
+  readonly modalities: ReadonlyMap<string, readonly OarModelInputModality[]>;
 }
 
-let cachedPiBuiltinModalities:
-  | Promise<ReadonlyMap<string, readonly OarModelInputModality[]>>
-  | undefined;
-
-function loadPiBuiltinModalities(): Promise<ReadonlyMap<string, readonly OarModelInputModality[]>> {
-  if (cachedPiBuiltinModalities !== undefined) return cachedPiBuiltinModalities;
-  cachedPiBuiltinModalities = (async () => {
-    const map = new Map<string, readonly OarModelInputModality[]>();
-    try {
-      const piPkg = '@earendil-works/pi-coding-agent';
-      const mod = (await import(piPkg)) as {
-        ModelRuntime?: {
-          create(options?: Record<string, unknown>): Promise<unknown>;
-        };
-        ModelRegistry?: new (runtime: unknown) => {
-          getAll(): readonly { readonly provider?: unknown; readonly id?: unknown; readonly input?: unknown }[];
-        };
-      };
-      if (!mod.ModelRuntime?.create || !mod.ModelRegistry) return map;
-      const runtime = await mod.ModelRuntime.create({
-        refreshOnCreate: false,
-        modelsPath: null,
-        authPath: path.join(os.tmpdir(), 'workbench-pi-builtin-no-auth.json')
-      });
-      const registry = new mod.ModelRegistry(runtime);
-      for (const item of registry.getAll()) {
-        if (typeof item.provider !== 'string' || typeof item.id !== 'string') continue;
-        const modalities = normalizeModelInputModalities(item.input);
-        if (modalities !== undefined) {
-          map.set(`${item.provider}\0${item.id}`, modalities);
-        }
-      }
-    } catch {
-      // Optional Pi SDK dependency may be absent; skip built-in registry without error.
-    }
-    return map;
-  })();
-  return cachedPiBuiltinModalities;
-}
-
+/**
+ * Queries the selected Pi executable's native read-only RPC `get_available_models`
+ * command as the single authoritative source of resolved input modalities.
+ *
+ * Never consults local static tables or writes temp auth files; binds stream/process
+ * error handlers synchronously after `spawn` so early child exit / `EPIPE` never
+ * becomes an uncaught exception.
+ */
 async function queryPiRpcModelModalities(
   executablePath: string,
   options: {
@@ -1048,8 +953,8 @@ async function queryPiRpcModelModalities(
     readonly env?: Readonly<Record<string, string | null>>;
     readonly timeoutMs?: number;
   }
-): Promise<ReadonlyMap<string, readonly OarModelInputModality[]>> {
-  const map = new Map<string, readonly OarModelInputModality[]>();
+): Promise<PiRpcModalitiesResult> {
+  const modalities = new Map<string, readonly OarModelInputModality[]>();
   const childEnv: Record<string, string> = {};
   if (options.env !== undefined) {
     for (const [key, value] of Object.entries(options.env)) {
@@ -1067,7 +972,17 @@ async function queryPiRpcModelModalities(
   const timeoutMs = Math.max(500, Math.min(options.timeoutMs ?? 15_000, 30_000));
   const child = spawn(
     executablePath,
-    ['--mode', 'rpc', '--no-approve', '--no-session', '--offline', '--no-mcp'],
+    [
+      '--mode',
+      'rpc',
+      '--no-approve',
+      '--no-session',
+      '--offline',
+      '--no-mcp',
+      '--no-skills',
+      '--no-prompt-templates',
+      '--no-themes'
+    ],
     {
       cwd: options.cwd,
       env: childEnv,
@@ -1076,7 +991,19 @@ async function queryPiRpcModelModalities(
     }
   );
 
+  // Synchronously bind error listeners before any I/O or await so early child exit / EPIPE
+  // on stdin write or finally teardown can never escape as an uncaught host exception.
+  let finishRef: (() => void) | undefined;
+  const onStreamOrChildError = (): void => {
+    finishRef?.();
+  };
+  child.stdin.on('error', onStreamOrChildError);
+  child.stdout.on('error', onStreamOrChildError);
+  child.on('error', onStreamOrChildError);
+
   const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  rl.on('error', onStreamOrChildError);
+
   const exitPromise = new Promise<void>((resolve) => {
     if (child.exitCode !== null || child.signalCode !== null) {
       resolve();
@@ -1086,15 +1013,17 @@ async function queryPiRpcModelModalities(
     child.once('error', () => resolve());
   });
 
+  let ok = false;
   try {
     await new Promise<void>((resolve) => {
       let done = false;
-      const finish = () => {
+      const finish = (): void => {
         if (done) return;
         done = true;
         clearTimeout(timer);
         resolve();
       };
+      finishRef = finish;
       const timer = setTimeout(finish, timeoutMs);
       timer.unref?.();
 
@@ -1117,34 +1046,39 @@ async function queryPiRpcModelModalities(
         if (msg.type !== 'response') return;
         if (msg.id !== '1' && msg.command !== 'get_available_models') return;
         if (msg.success === true && Array.isArray(msg.data?.models)) {
+          ok = true;
           for (const rawModel of msg.data.models) {
             if (typeof rawModel !== 'object' || rawModel === null || Array.isArray(rawModel)) {
               continue;
             }
             const item = rawModel as { provider?: unknown; id?: unknown; input?: unknown };
             if (typeof item.provider !== 'string' || typeof item.id !== 'string') continue;
-            const modalities = normalizeModelInputModalities(item.input);
-            if (modalities !== undefined) {
-              map.set(`${item.provider}\0${item.id}`, modalities);
+            const parsedModalities = normalizeModelInputModalities(item.input);
+            if (parsedModalities !== undefined) {
+              const prefix = `${item.provider}/`;
+              const cleanId = item.id.startsWith(prefix) ? item.id.slice(prefix.length) : item.id;
+              modalities.set(`${item.provider}\0${cleanId || item.id}`, parsedModalities);
             }
           }
         }
         finish();
       });
       rl.once('close', finish);
-      child.once('error', finish);
       child.once('close', finish);
 
       try {
-        child.stdin.write('{"id":"1","type":"get_available_models"}\n');
+        child.stdin.write('{"id":"1","type":"get_available_models"}\n', (err) => {
+          if (err !== null && err !== undefined) finish();
+        });
       } catch {
         finish();
       }
     });
   } finally {
+    finishRef = undefined;
     rl.close();
     try {
-      child.stdin.end();
+      child.stdin.destroy();
     } catch {
       // Ignore already-closed stdin.
     }
@@ -1179,7 +1113,7 @@ async function queryPiRpcModelModalities(
       ]);
     }
   }
-  return map;
+  return ok ? { ok: true, modalities } : { ok: false, modalities: new Map() };
 }
 
 async function enrichPiListModelsResult(
@@ -1192,36 +1126,27 @@ async function enrichPiListModelsResult(
   }
 ): Promise<Extract<OarListModelsResult, { readonly kind: 'ok' }>> {
   if (result.models.length === 0) return result;
-  const [customMap, builtinMap] = await Promise.all([
-    readPiModelsJsonModalities(options.env),
-    loadPiBuiltinModalities()
-  ]);
 
-  let hasUnresolved = false;
-  for (const entry of result.models) {
-    const existing = normalizeModelInputModalities((entry as OarModelEntry).input);
-    const key = piModelLookupKey(entry);
-    if (existing === undefined && !customMap.has(key) && !builtinMap.has(key)) {
-      hasUnresolved = true;
-      break;
-    }
-  }
+  const needsRpcLookup = result.models.some(
+    (entry) => normalizeModelInputModalities((entry as OarModelEntry).input) === undefined
+  );
 
-  let rpcMap: ReadonlyMap<string, readonly OarModelInputModality[]> = new Map();
-  if (hasUnresolved && installation.via === 'executable') {
-    rpcMap = await queryPiRpcModelModalities(installation.command, options).catch(
-      () => new Map<string, readonly OarModelInputModality[]>()
+  let rpcResult: PiRpcModalitiesResult = { ok: false, modalities: new Map() };
+  if (needsRpcLookup && installation.via === 'executable') {
+    rpcResult = await queryPiRpcModelModalities(installation.command, options).catch(
+      (): PiRpcModalitiesResult => ({ ok: false, modalities: new Map() })
     );
   }
 
   const enriched: OarModelEntry[] = result.models.map((entry) => {
-    const key = piModelLookupKey(entry);
-    const input =
-      normalizeModelInputModalities((entry as OarModelEntry).input) ??
-      customMap.get(key) ??
-      builtinMap.get(key) ??
-      rpcMap.get(key);
-    return input === undefined ? entry : { ...entry, input };
+    const explicit = normalizeModelInputModalities((entry as OarModelEntry).input);
+    if (explicit !== undefined) {
+      return { ...entry, input: explicit };
+    }
+    const authoritative = rpcResult.ok
+      ? rpcResult.modalities.get(piModelLookupKey(entry))
+      : undefined;
+    return authoritative === undefined ? entry : { ...entry, input: authoritative };
   });
 
   return { kind: 'ok', models: enriched };

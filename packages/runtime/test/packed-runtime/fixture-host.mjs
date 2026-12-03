@@ -38,9 +38,13 @@ function arg(name) {
 }
 const fixtureCodex = arg('--codex');
 const fixtureClaude = arg('--claude');
+const fixturePi = arg('--pi');
 const fixtureMcp = arg('--mcp');
 const root = arg('--root') ?? mkdtempSync(path.join(tmpdir(), 'workbench-oar3-host-'));
 mkdirSync(root, { recursive: true, mode: 0o700 });
+
+const isolatedTmpDir = process.env.TMPDIR ?? tmpdir();
+const initialTmpEntries = new Set(existsSync(isolatedTmpDir) ? readdirSync(isolatedTmpDir) : []);
 
 const result = {
   schema: 'workbench.runtime-package/oar-3-host/1',
@@ -52,6 +56,7 @@ const result = {
   versionFloor: null,
   codexJourney: null,
   claudeResourcesJourney: null,
+  piStatusJourney: null,
   observer: null,
   securityDenied: null
 };
@@ -786,6 +791,68 @@ async function securityDeniedRun() {
   }
 }
 
+async function piStatusJourneyRun() {
+  if (!fixturePi) {
+    throw new Error('Missing --pi fixture path for packed-runtime Pi journey');
+  }
+  const base = path.join(root, 'pi-status');
+  const agentDir = path.join(base, 'pi-agent');
+  const dataRoot = path.join(base, 'data');
+  mkdirSync(agentDir, { recursive: true, mode: 0o700 });
+  mkdirSync(dataRoot, { recursive: true, mode: 0o700 });
+
+  const { db } = openDatabase(path.join(base, 'runtime.sqlite'));
+  const runtime = createRuntimeModule({
+    database: db,
+    dataRoot,
+    piAgentDirectory: agentDir,
+    secretReader: {
+      async read() {
+        throw new Error('unused');
+      }
+    },
+    authorizer: new LocalOwnerRuntimeAuthorizer()
+  });
+
+  try {
+    const pi = await runtime.installations.register({
+      executablePath: fixturePi,
+      kind: 'pi'
+    });
+    if (pi.capabilities.metadata?.status !== 'supported') {
+      throw new Error(`Expected packed Pi metadata supported, got: ${JSON.stringify(pi.capabilities)}`);
+    }
+    const status = await runtime.nativeStatus.inspect({
+      runtimeId: pi.runtimeId,
+      providerId: 'packed-pi'
+    });
+    const byKey = new Map(status.models.map((m) => [`${m.providerId}/${m.modelId}`, m]));
+    const visionInput = byKey.get('packed-pi/pi-vision')?.input;
+    const textInput = byKey.get('packed-pi/pi-text')?.input;
+    const unknownInput = byKey.get('packed-pi/pi-unknown')?.input;
+    if (
+      JSON.stringify(visionInput) !== JSON.stringify(['text', 'image']) ||
+      JSON.stringify(textInput) !== JSON.stringify(['text']) ||
+      unknownInput !== undefined
+    ) {
+      throw new Error(
+        `Packed Pi modality projection mismatch: vision=${JSON.stringify(visionInput)} text=${JSON.stringify(textInput)} unknown=${JSON.stringify(unknownInput)} models=${JSON.stringify(status.models)}`
+      );
+    }
+    result.piStatusJourney = {
+      runtimeId: pi.runtimeId,
+      version: pi.version,
+      metadataStatus: pi.capabilities.metadata.status,
+      visionInput,
+      textInput,
+      unknownInputOmitted: unknownInput === undefined
+    };
+  } finally {
+    await runtime.close();
+    db.close();
+  }
+}
+
 function assertRuntimeTempCleanup() {
   const resultEntries = {
     inputImagesDirsChecked: [],
@@ -794,6 +861,7 @@ function assertRuntimeTempCleanup() {
   for (const dataRootDir of [
     path.join(root, 'codex-journey', 'data'),
     path.join(root, 'claude-resources', 'data'),
+    path.join(root, 'pi-status', 'data'),
     path.join(root, 'security-denied', 'data')
   ]) {
     const inputImagesDir = path.join(dataRootDir, 'input-images');
@@ -809,18 +877,19 @@ function assertRuntimeTempCleanup() {
       remaining
     });
   }
-  const isolatedTmp = process.env.TMPDIR ?? tmpdir();
+  const isolatedTmp = isolatedTmpDir;
   const resolvedRoot = realpathSync(root);
   const residualTmp = existsSync(isolatedTmp)
     ? readdirSync(isolatedTmp).filter((name) => {
-        if (!/^(?:workbench-|oar-.*-mcp-|oar-pi-rpc-)/i.test(name)) return false;
         const full = path.join(isolatedTmp, name);
         try {
           if (realpathSync(full) === resolvedRoot) return false;
         } catch {
           // ignore race
         }
-        return true;
+        const isRuntimeScopedName =
+          /^(?:workbench-|oar-.*-mcp-|oar-pi-rpc-)/i.test(name) || /pi.*auth/i.test(name);
+        return isRuntimeScopedName || !initialTmpEntries.has(name);
       })
     : [];
   resultEntries.tempEntriesAfterClose = residualTmp;
@@ -835,6 +904,7 @@ function assertRuntimeTempCleanup() {
 await discoveryAndVersionFloorRun();
 await codexFullJourneyRun();
 await claudeResourcesJourneyRun();
+await piStatusJourneyRun();
 observerSelfTestRun();
 await securityDeniedRun();
 result.tempCleanup = assertRuntimeTempCleanup();

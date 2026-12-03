@@ -757,30 +757,16 @@ describe('OAR1-R1-03 execution capability gate', () => {
   });
 });
 
-describe('OAR-3 R1-01 authoritative Pi model input modality projection', () => {
-  it('enriches Pi models through real DefaultOarRuntimeAdapter (models.json + built-in registry + RPC fallback) without fabricating missing modalities', async () => {
+describe('OAR-3 R1-01 / R2-01 / R2-02 authoritative Pi RPC model input modality projection', () => {
+  it('resolves Pi model input modalities solely from the selected Pi installation native RPC without static table conflicts or guessing', async () => {
     const root = temp();
     const agentDir = path.join(root, 'pi-agent');
     const workspaceDir = path.join(root, 'workspace');
     mkdirSync(agentDir, { recursive: true });
     mkdirSync(workspaceDir, { recursive: true });
 
-    // Source 1: models.json defines custom vision model AND overrides a custom text-only model
-    writeFileSync(
-      path.join(agentDir, 'models.json'),
-      JSON.stringify({
-        providers: {
-          'custom-gw': {
-            models: [
-              { id: 'cfg-vision', input: ['text', 'image'] },
-              { id: 'cfg-text', input: ['text'] }
-            ]
-          }
-        }
-      })
-    );
-
-    // Synthetic Pi RPC CLI: handles --version, --help, and --mode rpc (get_state + get_available_models)
+    // Even if models.json defines custom overrides or omits input on a built-in vision key,
+    // the selected Pi binary's own RPC get_available_models is the single authoritative source.
     const fakePi = path.join(root, 'fake-pi');
     writeFileSync(
       fakePi,
@@ -830,10 +816,8 @@ rl.on('line', (line) => {
       success: true,
       data: {
         models: [
-          { provider: 'custom-gw', id: 'cfg-vision', name: 'Cfg Vision', reasoning: false },
-          { provider: 'custom-gw', id: 'cfg-text', name: 'Cfg Text', reasoning: false },
-          { provider: 'amazon-bedrock', id: 'amazon.nova-2-lite-v1:0', name: 'Nova 2 Lite', reasoning: false },
-          { provider: 'amazon-bedrock', id: 'amazon.nova-micro-v1:0', name: 'Nova Micro', reasoning: false },
+          // R2-02: Same provider/id as a built-in vision model, overridden by this Pi install to text-only!
+          { provider: 'anthropic', id: 'claude-sonnet-4-5', name: 'Claude Sonnet Override', reasoning: false, input: ['text'] },
           { provider: 'rpc-ext', id: 'rpc-vision', name: 'RPC Vision', reasoning: false, input: ['text', 'image'] },
           { provider: 'rpc-ext', id: 'rpc-text', name: 'RPC Text', reasoning: false, input: ['text'] },
           { provider: 'rpc-ext', id: 'rpc-unknown', name: 'RPC Unknown', reasoning: false }
@@ -870,13 +854,9 @@ rl.on('line', (line) => {
       });
       const byKey = new Map(status.models.map((m) => [`${m.providerId}/${m.modelId}`, m]));
 
-      // Source 1 (models.json)
-      expect(byKey.get('custom-gw/cfg-vision')?.input).toEqual(['text', 'image']);
-      expect(byKey.get('custom-gw/cfg-text')?.input).toEqual(['text']);
-      // Source 2 (built-in @earendil-works/pi-coding-agent ModelRegistry)
-      expect(byKey.get('amazon-bedrock/amazon.nova-2-lite-v1:0')?.input).toEqual(['text', 'image']);
-      expect(byKey.get('amazon-bedrock/amazon.nova-micro-v1:0')?.input).toEqual(['text']);
-      // Source 3 (Pi RPC get_available_models fallback)
+      // R2-02: Built-in vision model key overridden to ['text'] by selected Pi MUST stay ['text'] (never inherit static built-in image!)
+      expect(byKey.get('anthropic/claude-sonnet-4-5')?.input).toEqual(['text']);
+      // Authoritative RPC modalities preserved
       expect(byKey.get('rpc-ext/rpc-vision')?.input).toEqual(['text', 'image']);
       expect(byKey.get('rpc-ext/rpc-text')?.input).toEqual(['text']);
       // Authoritatively absent modality stays undefined (NEVER guessed!)
@@ -886,17 +866,139 @@ rl.on('line', (line) => {
       const inspected = await runtime.models.inspect({
         runtimeId: pi.runtimeId,
         workspaceDirectory: workspaceDir,
-        scopeId: SCOPE_ID,
-        providerId: 'rpc-ext'
+        scopeId: SCOPE_ID
       });
       expect(inspected.status).toBe('observed');
       const inspectedByKey = new Map(
         inspected.models.map((m) => [`${m.providerId}/${m.modelId}`, m])
       );
+      expect(inspectedByKey.get('anthropic/claude-sonnet-4-5')?.input).toEqual(['text']);
       expect(inspectedByKey.get('rpc-ext/rpc-vision')?.input).toEqual(['text', 'image']);
       expect(inspectedByKey.get('rpc-ext/rpc-text')?.input).toEqual(['text']);
       expect(inspectedByKey.get('rpc-ext/rpc-unknown')?.input).toBeUndefined();
     } finally {
+      await runtime.close();
+      db.close();
+    }
+  });
+
+  it('R2-01: survives early child stdin close / EPIPE on modality RPC without uncaught errors, leaving modalities undefined and host operational', async () => {
+    const root = temp();
+    const agentDir = path.join(root, 'pi-agent');
+    mkdirSync(agentDir, { recursive: true });
+
+    // Synthetic Pi CLI:
+    // - When OAR_PI_RPC_DIRECTORY is set (1st OAR catalog RPC), returns models cleanly.
+    // - When OAR_PI_RPC_DIRECTORY is absent (2nd modality RPC), immediately closes stdin & exits 1
+    //   to exercise real broken-pipe / EPIPE handling on child.stdin.write().
+    const flakyPi = path.join(root, 'flaky-pi');
+    writeFileSync(
+      flakyPi,
+      `#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+const args = process.argv.slice(2);
+if (args.includes('--version') || args.includes('-v')) {
+  process.stdout.write('1.5.2\\n');
+  process.exit(0);
+}
+if (args.includes('--help')) {
+  process.stdout.write('pi coding agent --mode rpc\\n');
+  process.exit(0);
+}
+if (!args.includes('--mode')) {
+  process.exit(0);
+}
+if (!process.env.OAR_PI_RPC_DIRECTORY) {
+  // Immediately destroy stdin and exit non-zero to trigger async EPIPE on parent write.
+  try { process.stdin.destroy(); } catch {}
+  process.exit(1);
+}
+fs.writeFileSync(
+  path.join(process.env.OAR_PI_RPC_DIRECTORY, 'ready'),
+  JSON.stringify({ version: '1.5.2', modelRegistered: false })
+);
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('close', () => process.exit(0));
+process.on('SIGTERM', () => process.exit(0));
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'get_state') {
+    process.stdout.write(JSON.stringify({
+      type: 'response',
+      id: msg.id,
+      command: 'get_state',
+      success: true,
+      data: { sessionId: 'flaky-pi-session', thinkingLevel: 'off' }
+    }) + '\\n');
+    return;
+  }
+  if (msg.type === 'get_available_models') {
+    process.stdout.write(JSON.stringify({
+      type: 'response',
+      id: msg.id,
+      command: 'get_available_models',
+      success: true,
+      data: {
+        models: [
+          { provider: 'anthropic', id: 'claude-sonnet-4-5', name: 'Claude Sonnet', reasoning: false, input: ['text', 'image'] }
+        ]
+      }
+    }) + '\\n');
+  }
+});
+`,
+      { mode: 0o755 }
+    );
+    chmodSync(flakyPi, 0o755);
+
+    const uncaught: unknown[] = [];
+    const unhandled: unknown[] = [];
+    const onUncaught = (err: unknown) => uncaught.push(err);
+    const onUnhandled = (err: unknown) => unhandled.push(err);
+    process.on('uncaughtException', onUncaught);
+    process.on('unhandledRejection', onUnhandled);
+
+    const db = new Database(':memory:');
+    for (const m of runtimeMigrations) {
+      for (const s of m.statements) db.exec(s);
+    }
+    const runtime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'runtime-data'),
+      piAgentDirectory: agentDir,
+      secretReader: { async read() { throw new Error('unused'); } },
+      authorizer: new LocalOwnerRuntimeAuthorizer()
+    });
+
+    try {
+      const pi = await runtime.installations.register({
+        executablePath: flakyPi,
+        kind: 'pi'
+      });
+
+      const status = await runtime.nativeStatus.inspect({
+        runtimeId: pi.runtimeId,
+        providerId: 'anthropic'
+      });
+      const sonnet = status.models.find(
+        (m) => m.providerId === 'anthropic' && m.modelId === 'claude-sonnet-4-5'
+      );
+      expect(sonnet).toBeDefined();
+      // Modality RPC exited early -> MUST stay undefined (fail-closed, never fall back to static table)
+      expect(sonnet?.input).toBeUndefined();
+
+      // Host remains healthy and responsive to subsequent requests
+      const listed = await runtime.installations.list();
+      expect(listed.some((item) => item.runtimeId === pi.runtimeId)).toBe(true);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(uncaught).toEqual([]);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('uncaughtException', onUncaught);
+      process.off('unhandledRejection', onUnhandled);
       await runtime.close();
       db.close();
     }

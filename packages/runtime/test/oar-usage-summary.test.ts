@@ -679,4 +679,136 @@ describe('OAR-3 runtime summarizeUsage contract', () => {
       db.close();
     }
   });
+
+  it('R2-04: compares and orders offset-clock (+08:00 / -05:00) execution timestamps by true UTC instant in SQL and handles low-year ISO calendar validation', async () => {
+    const root = trackedDir('workbench-oar-usage-r3-');
+    const db = createDb();
+    const harness = createScriptedOarAdapter();
+    const runtime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'runtime'),
+      clock: () => '2026-12-04T03:30:00+08:00',
+      secretReader: { async read() { throw new Error('unused'); } },
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      oarAdapter: harness.adapter
+    });
+
+    try {
+      const codex = await runtime.installations.register({
+        executablePath: '/opt/codex',
+        kind: 'codex'
+      });
+
+      const scopeOffset = randomUUID();
+      // Execution 1: stored with +08:00 offset -> true UTC 2026-12-03T19:30:00.000Z (lexicographically > '2026-12-03T20:00:00.000Z'!)
+      const execPlus8 = randomUUID();
+      seedExecution(db, {
+        executionId: execPlus8,
+        runtimeId: codex.runtimeId,
+        scopeId: scopeOffset,
+        state: 'succeeded',
+        requestedModel: { providerId: 'openai', modelId: 'gpt-5-codex' },
+        createdAt: '2026-12-04T03:30:00+08:00',
+        updatedAt: '2026-12-04T03:35:00+08:00' // 2026-12-03T19:35:00.000Z
+      });
+      seedUsageEvent(db, {
+        executionId: execPlus8,
+        sequence: 1,
+        occurredAt: '2026-12-04T03:35:00+08:00',
+        data: { usage: { tokens: { input: 300, output: 120 } } }
+      });
+
+      // Execution 2: stored with -05:00 offset -> true UTC 2026-12-03T19:50:00.000Z (lexicographically < +08:00 string, but chronologically LATER!)
+      const execMinus5 = randomUUID();
+      seedExecution(db, {
+        executionId: execMinus5,
+        runtimeId: codex.runtimeId,
+        scopeId: scopeOffset,
+        state: 'running',
+        claimActive: 1,
+        requestedModel: { providerId: 'openai', modelId: 'gpt-5-codex' },
+        createdAt: '2026-12-03T14:40:00-05:00', // 2026-12-03T19:40:00.000Z
+        updatedAt: '2026-12-03T14:50:00-05:00'  // 2026-12-03T19:50:00.000Z
+      });
+      seedUsageEvent(db, {
+        executionId: execMinus5,
+        sequence: 1,
+        occurredAt: '2026-12-03T14:50:00-05:00',
+        data: { usage: { tokens: { input: 200, output: 80 } } }
+      });
+
+      const summary = await runtime.executions.summarizeUsage({
+        runtimeId: codex.runtimeId,
+        days: 7,
+        now: '2026-12-03T20:00:00.000Z'
+      });
+
+      expect(summary.totals.executions).toBe(2);
+      expect(summary.totals.inputTokens).toBe(500);
+      expect(summary.totals.outputTokens).toBe(200);
+      expect(summary.totals.totalTokens).toBe(700);
+      expect(summary.activeExecutions).toBe(1);
+      // True UTC max of 19:35Z (+08:00) and 19:50Z (-05:00) is 19:50Z (NOT raw text max '2026-12-04T03:35:00+08:00'!)
+      expect(summary.lastActiveAt).toBe('2026-12-03T19:50:00.000Z');
+      expect(summary.byScope).toEqual([
+        {
+          scopeId: scopeOffset,
+          executions: 2,
+          activeExecutions: 1,
+          inputTokens: 500,
+          outputTokens: 200,
+          reasoningTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          totalTokens: 700,
+          lastUsedAt: '2026-12-03T19:50:00.000Z'
+        }
+      ]);
+      const dec3 = summary.daily.find((d) => d.date === '2026-12-03');
+      expect(dec3).toMatchObject({
+        date: '2026-12-03',
+        executions: 2,
+        succeeded: 1,
+        inputTokens: 500,
+        outputTokens: 200,
+        totalTokens: 700
+      });
+
+      // Low-year calendar validation: 0099-01-02 (valid) & 0096-02-29 (leap year) pass; 0099-02-29 (non-leap) rejected
+      const lowYearSummary = await runtime.executions.summarizeUsage({
+        runtimeId: codex.runtimeId,
+        days: 7,
+        now: '0099-01-02T03:04:05Z'
+      });
+      expect(lowYearSummary.windowEnd).toBe('0099-01-02T03:04:05.000Z');
+      expect(lowYearSummary.windowStart).toBe('0098-12-27T00:00:00.000Z');
+      expect(lowYearSummary.daily.map((d) => d.date)).toEqual([
+        '0098-12-27',
+        '0098-12-28',
+        '0098-12-29',
+        '0098-12-30',
+        '0098-12-31',
+        '0099-01-01',
+        '0099-01-02'
+      ]);
+
+      const lowLeapSummary = await runtime.executions.summarizeUsage({
+        runtimeId: codex.runtimeId,
+        days: 1,
+        now: '0096-02-29T00:00:00Z'
+      });
+      expect(lowLeapSummary.windowEnd).toBe('0096-02-29T00:00:00.000Z');
+
+      await expect(
+        runtime.executions.summarizeUsage({
+          runtimeId: codex.runtimeId,
+          days: 7,
+          now: '0099-02-29T00:00:00Z'
+        })
+      ).rejects.toMatchObject({ reasonCode: 'invalid_request' });
+    } finally {
+      await runtime.close();
+      db.close();
+    }
+  });
 });

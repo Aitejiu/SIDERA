@@ -1310,19 +1310,11 @@ describe('OAR-3 server integration: 14 CLIs, dynamic images, accountUsage, login
     });
 
     // End-to-end production DefaultOarRuntimeAdapter check (NO fake adapter, NO spy!) with synthetic Pi RPC CLI
+    // Covers R2-02 same-key conflict: built-in vision key `anthropic/claude-sonnet-4-5` overridden to `['text']`
+    // by the selected Pi installation MUST be rejected (400) for PNG uploads, never inheriting static built-in `image`.
     const realPiRoot = temporaryDirectory();
     const realPiAgentDir = path.join(realPiRoot, 'pi-agent');
     mkdirSync(realPiAgentDir, { recursive: true });
-    writeFileSync(
-      path.join(realPiAgentDir, 'models.json'),
-      JSON.stringify({
-        providers: {
-          'local-gw': {
-            models: [{ id: 'gw-vision', input: ['text', 'image'] }]
-          }
-        }
-      })
-    );
     const fakePiBin = path.join(realPiRoot, 'pi');
     writeFileSync(
       fakePiBin,
@@ -1364,8 +1356,8 @@ rl.on('line', (line) => {
       success: true,
       data: {
         models: [
-          { provider: 'local-gw', id: 'gw-vision', name: 'GW Vision', reasoning: false },
-          { provider: 'rpc-only', id: 'rpc-text', name: 'RPC Text', reasoning: false, input: ['text'] },
+          { provider: 'local-gw', id: 'gw-vision', name: 'GW Vision', reasoning: false, input: ['text', 'image'] },
+          { provider: 'anthropic', id: 'claude-sonnet-4-5', name: 'Overridden Sonnet Text Only', reasoning: false, input: ['text'] },
           { provider: 'rpc-only', id: 'rpc-missing', name: 'RPC Missing', reasoning: false }
         ]
       }
@@ -1401,11 +1393,11 @@ rl.on('line', (line) => {
       instructions: 'vision',
       model: { providerId: 'local-gw', modelId: 'gw-vision' }
     });
-    const realPiTextRole = await realPiApp.modules.catalog.service.createRole({
-      name: 'real-pi-text',
+    const realPiOverrideTextRole = await realPiApp.modules.catalog.service.createRole({
+      name: 'real-pi-override-text',
       runtimeConfigId: realPiCfg.runtimeConfigId,
-      instructions: 'text',
-      model: { providerId: 'rpc-only', modelId: 'rpc-text' }
+      instructions: 'overridden built-in vision key resolved as text-only by selected Pi',
+      model: { providerId: 'anthropic', modelId: 'claude-sonnet-4-5' }
     });
     const realPiMissingRole = await realPiApp.modules.catalog.service.createRole({
       name: 'real-pi-missing',
@@ -1418,7 +1410,7 @@ rl.on('line', (line) => {
       status: 202,
       reasonCode: undefined
     });
-    expect(await submitPngViaHttp(realPiApp, realPiTextRole.roleId)).toEqual({
+    expect(await submitPngViaHttp(realPiApp, realPiOverrideTextRole.roleId)).toEqual({
       status: 400,
       reasonCode: 'attachment_image_unsupported'
     });
@@ -1759,6 +1751,90 @@ rl.on('line', (line) => {
         totalTokens: 0,
         tokenShare: null,
         lastUsedAt: recentlyUpdated
+      }
+    ]);
+  });
+
+  it('R2-04: serves GET /api/runtimes/:runtimeId/usage accurately when stored rows use +08:00 offset timestamps', async () => {
+    const adapter = createFakeOarAdapter();
+    const workbench = await createWorkbenchApp({
+      dataDir: temporaryDirectory(),
+      runtimeOarAdapter: adapter
+    });
+    openApps.push(workbench);
+
+    const reg = await inject(workbench, 'POST', '/api/runtimes', {
+      executablePath: '/opt/codex',
+      kind: 'codex'
+    });
+    expect(reg.statusCode).toBe(201);
+    const runtimeId = reg.json().data.runtimeId as string;
+
+    const cfgRes = await inject(workbench, 'POST', '/api/runtime-configs', {
+      name: 'codex-offset',
+      runtimeId,
+      authSource: 'native_current',
+      model: { providerId: 'openai', modelId: 'gpt-5-codex' }
+    });
+    const roleRes = await inject(workbench, 'POST', '/api/roles', {
+      name: 'Offset Clock Role',
+      runtimeConfigId: cfgRes.json().data.runtimeConfigId as string,
+      instructions: 'offset clock test'
+    });
+    const roleId = roleRes.json().data.roleId as string;
+
+    // Create a timestamp 1 hour ago formatted as explicit +08:00 (lexicographically ahead of UTC now!)
+    const oneHourAgoMs = Date.now() - 3_600_000;
+    const plus8 = new Date(oneHourAgoMs + 8 * 3_600_000);
+    const pad = (n: number, w = 2) => String(n).padStart(w, '0');
+    const offsetIso =
+      `${pad(plus8.getUTCFullYear(), 4)}-${pad(plus8.getUTCMonth() + 1)}-${pad(plus8.getUTCDate())}` +
+      `T${pad(plus8.getUTCHours())}:${pad(plus8.getUTCMinutes())}:${pad(plus8.getUTCSeconds())}+08:00`;
+    const expectedUtcIso = new Date(Math.floor(oneHourAgoMs / 1000) * 1000).toISOString();
+
+    const execId = randomUUID();
+    workbench.database.db
+      .prepare(
+        `INSERT INTO runtime_executions
+         (execution_id, operation_id, runtime_id, scope_id, state,
+          requested_model_json, reported_model_json, last_event_sequence, claim_active,
+          created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'succeeded', ?, NULL, 1, 0, ?, ?)`
+      )
+      .run(
+        execId,
+        randomUUID(),
+        runtimeId,
+        roleId,
+        JSON.stringify({ providerId: 'openai', modelId: 'gpt-5-codex' }),
+        offsetIso,
+        offsetIso
+      );
+    workbench.database.db
+      .prepare(
+        `INSERT INTO runtime_execution_events (execution_id, sequence, kind, occurred_at, data_json)
+         VALUES (?, 1, 'usage', ?, ?)`
+      )
+      .run(execId, offsetIso, JSON.stringify({ usage: { tokens: { input: 420, output: 80 } } }));
+
+    const res = await inject(workbench, 'GET', `/api/runtimes/${runtimeId}/usage?days=7`);
+    expect(res.statusCode).toBe(200);
+    const data = res.json().data;
+    expect(data.totals.executions).toBe(1);
+    expect(data.totals.totalTokens).toBe(500);
+    expect(data.lastActiveAt).toBe(expectedUtcIso);
+    expect(data.linkedRoles).toEqual([
+      {
+        roleId,
+        name: 'Offset Clock Role',
+        boundToRuntime: true,
+        authSource: 'native_current',
+        model: { providerId: 'openai', modelId: 'gpt-5-codex' },
+        executions: 1,
+        activeExecutions: 0,
+        totalTokens: 500,
+        tokenShare: 1,
+        lastUsedAt: expectedUtcIso
       }
     ]);
   });

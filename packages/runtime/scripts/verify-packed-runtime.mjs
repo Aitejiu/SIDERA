@@ -12,7 +12,7 @@
  * executions.start/events/observe/summarizeUsage/interrupt/close, macOS observer,
  * and fail-closed authorization).
  */
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   cpSync,
@@ -28,6 +28,9 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const runtimeRoot = path.resolve(scriptDir, '..');
@@ -245,17 +248,26 @@ function collectTransitivePackages(seedNames) {
   return [...byName.values()];
 }
 
-function packLocalPackage(pkg) {
-  const packed = run('npm', [
-    'pack',
-    pkg.source,
-    '--json',
-    '--ignore-scripts',
-    '--pack-destination',
-    artifacts
-  ], runtimeRoot);
-  if (packed.status !== 0) throw new Error(`npm pack ${pkg.name}@${pkg.version} failed`);
-  const info = JSON.parse(packed.stdout)[0];
+async function packLocalPackageAsync(pkg) {
+  const { stdout } = await execFileAsync(
+    'npm',
+    [
+      'pack',
+      pkg.source,
+      '--offline',
+      '--json',
+      '--ignore-scripts',
+      '--pack-destination',
+      artifacts
+    ],
+    {
+      cwd: runtimeRoot,
+      env: controlledEnv,
+      encoding: 'utf8',
+      maxBuffer: 10 * 1024 * 1024
+    }
+  );
+  const info = JSON.parse(stdout)[0];
   const tarball = path.join(artifacts, info.filename);
   result.toolchain.push({
     name: pkg.name,
@@ -266,6 +278,21 @@ function packLocalPackage(pkg) {
     source: path.relative(repoRoot, pkg.source)
   });
   return { name: pkg.name, version: info.version, tarball };
+}
+
+async function packLocalPackages(pkgs, concurrency = 12) {
+  const packed = new Array(pkgs.length);
+  let nextIndex = 0;
+  const workers = Array.from({ length: Math.min(concurrency, pkgs.length) }, async () => {
+    for (;;) {
+      const idx = nextIndex;
+      nextIndex += 1;
+      if (idx >= pkgs.length) return;
+      packed[idx] = await packLocalPackageAsync(pkgs[idx]);
+    }
+  });
+  await Promise.all(workers);
+  return packed;
 }
 
 const preflight = prepareOutDir();
@@ -346,7 +373,7 @@ try {
     'undici-types'
   ];
   const localDeps = collectTransitivePackages(seedPackages);
-  const packedDeps = localDeps.map(packLocalPackage);
+  const packedDeps = await packLocalPackages(localDeps);
 
   const overrides = {};
   for (const dep of packedDeps) {
@@ -424,7 +451,14 @@ try {
     throw new Error('runtime dependency resolution did not match locked @botiverse/oar@0.143.0 and yaml@2.9.1');
   }
 
-  for (const name of ['consumer.mts', 'fixture-host.mjs', 'fixture-codex.mjs', 'fixture-claude.mjs', 'fixture-mcp.mjs']) {
+  for (const name of [
+    'consumer.mts',
+    'fixture-host.mjs',
+    'fixture-codex.mjs',
+    'fixture-claude.mjs',
+    'fixture-pi.mjs',
+    'fixture-mcp.mjs'
+  ]) {
     copyFixture(name);
   }
   const esm = run(process.execPath, ['consumer.mts'], consumer);
@@ -472,12 +506,79 @@ try {
   };
   if (typecheck.status !== 0) throw new Error('strict NodeNext TypeScript failed');
 
+  // Install locked optional Pi SDK packages offline into the same consumer so
+  // fixture-host.mjs executes a real Pi RPC status journey with isolated TMPDIR checks
+  // after core --omit=optional ESM + strict TypeScript consumption has already passed.
+  const piSeedPackages = ['@earendil-works/pi-coding-agent', '@earendil-works/pi-ai'];
+  const allWithPiDeps = collectTransitivePackages([...seedPackages, ...piSeedPackages]);
+  const extraPiDeps = allWithPiDeps.filter((pkg) => !depByName.has(pkg.name));
+  const packedPiDeps = await packLocalPackages(extraPiDeps);
+  for (const dep of packedPiDeps) {
+    depByName.set(dep.name, dep);
+    overrides[dep.name] = `file:${dep.tarball}`;
+  }
+  writeFileSync(
+    path.join(consumer, 'package.json'),
+    `${JSON.stringify(
+      {
+        name: 'oar3-package-consumer',
+        private: true,
+        type: 'module',
+        dependencies: {
+          '@workbench/runtime': `file:${tarball}`,
+          '@botiverse/oar': `file:${depByName.get('@botiverse/oar').tarball}`,
+          yaml: `file:${depByName.get('yaml').tarball}`,
+          '@earendil-works/pi-coding-agent': `file:${depByName.get('@earendil-works/pi-coding-agent').tarball}`,
+          '@earendil-works/pi-ai': `file:${depByName.get('@earendil-works/pi-ai').tarball}`
+        },
+        devDependencies: {
+          typescript: `file:${depByName.get('typescript').tarball}`,
+          '@types/node': `file:${depByName.get('@types/node').tarball}`,
+          'undici-types': `file:${depByName.get('undici-types').tarball}`
+        },
+        overrides
+      },
+      null,
+      2
+    )}\n`
+  );
+  const piInstall = run('npm', [
+    'install',
+    '--offline',
+    '--omit=optional',
+    '--ignore-scripts',
+    '--no-audit',
+    '--no-fund',
+    '--no-package-lock'
+  ], consumer);
+  const piSdkLink = path.join(consumer, 'node_modules', '@earendil-works', 'pi-coding-agent');
+  const piAiLink = path.join(consumer, 'node_modules', '@earendil-works', 'pi-ai');
+  const piInstalled = existsSync(piSdkLink) && existsSync(piAiLink);
+  const piWorkspaceLink =
+    (existsSync(piSdkLink) && lstatSync(piSdkLink).isSymbolicLink()) ||
+    (existsSync(piAiLink) && lstatSync(piAiLink).isSymbolicLink()) ||
+    lstatSync(runtimeLink).isSymbolicLink();
+  result.piOptionalInstall = {
+    exit: piInstall.status,
+    installed: piInstalled,
+    workspaceLink: piWorkspaceLink,
+    extraPackedDependencyCount: packedPiDeps.length,
+    resolved: {
+      '@earendil-works/pi-coding-agent': topLevelTool('@earendil-works/pi-coding-agent')?.version ?? null,
+      '@earendil-works/pi-ai': topLevelTool('@earendil-works/pi-ai')?.version ?? null
+    }
+  };
+  if (piInstall.status !== 0 || !piInstalled || piWorkspaceLink) {
+    throw new Error('offline optional Pi SDK tarball install failed or used a workspace link');
+  }
+
   const hostRoot = path.join(work, 'host');
   const host = run(process.execPath, [
     'fixture-host.mjs',
     '--root', hostRoot,
     '--codex', path.join(consumer, 'fixture-codex.mjs'),
     '--claude', path.join(consumer, 'fixture-claude.mjs'),
+    '--pi', path.join(consumer, 'fixture-pi.mjs'),
     '--mcp', path.join(consumer, 'fixture-mcp.mjs')
   ], consumer);
   result.host = {
@@ -487,6 +588,15 @@ try {
   };
   if (host.status !== 0) throw new Error('package host journeys failed');
   result.host.result = JSON.parse(host.stdout.trim().split('\n').at(-1));
+  if (
+    JSON.stringify(result.host.result?.piStatusJourney?.visionInput) !== JSON.stringify(['text', 'image']) ||
+    JSON.stringify(result.host.result?.piStatusJourney?.textInput) !== JSON.stringify(['text']) ||
+    result.host.result?.piStatusJourney?.unknownInputOmitted !== true
+  ) {
+    throw new Error(
+      `Expected packed Pi status journey modalities to pass, got: ${JSON.stringify(result.host.result?.piStatusJourney)}`
+    );
+  }
   if (
     !Array.isArray(result.host.result?.tempCleanup?.tempEntriesAfterClose) ||
     result.host.result.tempCleanup.tempEntriesAfterClose.length !== 0
