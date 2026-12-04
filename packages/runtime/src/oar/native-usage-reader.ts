@@ -59,7 +59,22 @@ const MAX_SQLITE_MESSAGE_ROWS = 50_000;
 const MAX_SQLITE_PART_ROWS = 100_000;
 const MAX_SQLITE_SESSION_ROWS = 50_000;
 const MAX_SQLITE_WAL_SNAPSHOT_BYTES = 64 * 1024 * 1024;
+const MAX_SQLITE_IMMUTABLE_DB_BYTES = 4 * 1024 * 1024 * 1024;
 const MAX_SQLITE_SNAPSHOT_ATTEMPTS = 3;
+
+const OPENCODE_META_JSON_SELECT =
+  "CASE WHEN typeof(data) = 'text' AND json_valid(data) THEN json_object(" +
+  "'role', json_extract(data, '$.role'), " +
+  "'type', json_extract(data, '$.type'), " +
+  "'providerID', json_extract(data, '$.providerID'), " +
+  "'providerId', json_extract(data, '$.providerId'), " +
+  "'modelID', json_extract(data, '$.modelID'), " +
+  "'modelId', json_extract(data, '$.modelId'), " +
+  "'variant', json_extract(data, '$.variant'), " +
+  "'model', json_extract(data, '$.model'), " +
+  "'time', json_extract(data, '$.time'), " +
+  "'tokens', json_extract(data, '$.tokens')" +
+  ') END AS meta_json';
 
 export type SqliteSnapshotReadPhase = 'wal1' | 'main1' | 'main2' | 'wal2';
 export type SqliteSnapshotReadBytes = (
@@ -408,13 +423,15 @@ function mergeWalIntoMemory(
 type WalReadProbe =
   | { readonly kind: 'absent' }
   | { readonly kind: 'rejected' }
+  | { readonly kind: 'oversized' }
   | { readonly kind: 'present'; readonly buffer: Buffer };
 
 function probeAndReadWal(
   walPath: string,
   phase: 'wal1' | 'wal2',
   attempt: number,
-  readBytes: SqliteSnapshotReadBytes
+  readBytes: SqliteSnapshotReadBytes,
+  maxSnapshotBytes: number
 ): WalReadProbe {
   let rawStat: Stats;
   try {
@@ -425,11 +442,12 @@ function probeAndReadWal(
   }
   if (rawStat.isSymbolicLink() || !rawStat.isFile()) return { kind: 'rejected' };
   const check = verifyNoSymlinkPathChain(walPath, 'file');
-  if (!check.ok || check.size > MAX_SQLITE_WAL_SNAPSHOT_BYTES) return { kind: 'rejected' };
+  if (!check.ok) return { kind: 'rejected' };
+  if (check.size > maxSnapshotBytes) return { kind: 'oversized' };
   if (check.size === 0) return { kind: 'present', buffer: Buffer.alloc(0) };
   try {
     const buf = readBytes(walPath, phase, attempt);
-    if (buf.length > MAX_SQLITE_WAL_SNAPSHOT_BYTES) return { kind: 'rejected' };
+    if (buf.length > maxSnapshotBytes) return { kind: 'oversized' };
     return { kind: 'present', buffer: buf };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
@@ -448,45 +466,53 @@ function deserializeInMemory(buffer: Buffer): DatabaseSync | undefined {
   }
 }
 
+function openImmutableReadOnlyMainDb(dbPath: string, dbSize: number): DatabaseSync | undefined {
+  if (dbSize <= 0 || dbSize > MAX_SQLITE_IMMUTABLE_DB_BYTES) return undefined;
+  return new DatabaseSync(`${pathToFileURL(dbPath).href}?mode=ro&immutable=1`, {
+    readOnly: true,
+    timeout: 500
+  });
+}
+
 /**
  * Bounded 3-attempt ABA Seqlock snapshot reader (`wal1 -> main1 -> main2 -> wal2`).
  * Prevents cross-generation tearing if a live writer runs a WAL checkpoint/reset between
- * reading `opencode.db` and `opencode.db-wal`. Never writes to disk, never creates `-shm`,
- * and never silently falls back to a stale main DB when a non-empty valid WAL fails.
+ * reading `opencode.db` and `opencode.db-wal` for databases within `maxSnapshotBytes` (64 MiB).
+ * For large real-world databases (> 64 MiB, up to 4 GiB), safely opens the verified main DB
+ * with `?mode=ro&immutable=1` (zero disk writes, zero `-shm` creation, O(1) page cache memory).
+ * Never writes to disk, never creates `-shm`, and never silently falls back to a stale main DB
+ * when an in-budget non-empty WAL is corrupt or fails ABA convergence.
  */
 function openOpenCodeSqliteReadOnly(
   dbPath: string,
-  readBytes: SqliteSnapshotReadBytes = (filePath) => readFileSync(filePath)
+  readBytes: SqliteSnapshotReadBytes = (filePath) => readFileSync(filePath),
+  maxSnapshotBytes = MAX_SQLITE_WAL_SNAPSHOT_BYTES
 ): DatabaseSync | undefined {
   const walPath = `${dbPath}-wal`;
 
   for (let attempt = 0; attempt < MAX_SQLITE_SNAPSHOT_ATTEMPTS; attempt += 1) {
     const dbCheck1 = verifyNoSymlinkPathChain(dbPath, 'file');
-    if (!dbCheck1.ok) return undefined;
+    if (!dbCheck1.ok || dbCheck1.size > MAX_SQLITE_IMMUTABLE_DB_BYTES) return undefined;
+
+    // Large main DB (> maxSnapshotBytes): open immutable read-only directly without copying
+    // hundreds of megabytes into JS memory, even when a WAL sidecar is present.
+    if (dbCheck1.size > maxSnapshotBytes) {
+      return openImmutableReadOnlyMainDb(dbPath, dbCheck1.size);
+    }
 
     // Step A: wal1
-    const wal1 = probeAndReadWal(walPath, 'wal1', attempt, readBytes);
+    const wal1 = probeAndReadWal(walPath, 'wal1', attempt, readBytes, maxSnapshotBytes);
     if (wal1.kind === 'rejected') return undefined;
+    if (
+      wal1.kind === 'oversized' ||
+      (wal1.kind === 'present' && dbCheck1.size + wal1.buffer.length > maxSnapshotBytes)
+    ) {
+      return openImmutableReadOnlyMainDb(dbPath, dbCheck1.size);
+    }
     const wal1Header =
       wal1.kind === 'present' && wal1.buffer.length > 0 ? parseWalHeader(wal1.buffer) : null;
     if (wal1.kind === 'present' && wal1.buffer.length > 0 && wal1Header === null) {
       continue;
-    }
-
-    // Large main DB with no WAL: re-confirm WAL absence and open immutable read-only without copying >64 MiB.
-    if (wal1.kind === 'absent' && dbCheck1.size > MAX_SQLITE_WAL_SNAPSHOT_BYTES) {
-      const wal2 = probeAndReadWal(walPath, 'wal2', attempt, readBytes);
-      if (wal2.kind === 'rejected') return undefined;
-      if (wal2.kind !== 'absent') continue;
-      return new DatabaseSync(`${pathToFileURL(dbPath).href}?mode=ro&immutable=1`, {
-        readOnly: true,
-        timeout: 500
-      });
-    }
-
-    if (dbCheck1.size > MAX_SQLITE_WAL_SNAPSHOT_BYTES) return undefined;
-    if (wal1.kind === 'present' && dbCheck1.size + wal1.buffer.length > MAX_SQLITE_WAL_SNAPSHOT_BYTES) {
-      return undefined;
     }
 
     // Step B: main1
@@ -496,19 +522,27 @@ function openOpenCodeSqliteReadOnly(
     } catch {
       continue;
     }
-    if (main1.length > MAX_SQLITE_WAL_SNAPSHOT_BYTES) return undefined;
+    if (main1.length > maxSnapshotBytes) {
+      return openImmutableReadOnlyMainDb(dbPath, main1.length);
+    }
 
     // Step C: main2 + wal2
     const dbCheck2 = verifyNoSymlinkPathChain(dbPath, 'file');
-    if (!dbCheck2.ok || dbCheck2.size > MAX_SQLITE_WAL_SNAPSHOT_BYTES) return undefined;
+    if (!dbCheck2.ok || dbCheck2.size > MAX_SQLITE_IMMUTABLE_DB_BYTES) return undefined;
+    if (dbCheck2.size > maxSnapshotBytes) {
+      return openImmutableReadOnlyMainDb(dbPath, dbCheck2.size);
+    }
     let main2: Buffer;
     try {
       main2 = readBytes(dbPath, 'main2', attempt);
     } catch {
       continue;
     }
-    const wal2 = probeAndReadWal(walPath, 'wal2', attempt, readBytes);
+    const wal2 = probeAndReadWal(walPath, 'wal2', attempt, readBytes, maxSnapshotBytes);
     if (wal2.kind === 'rejected') return undefined;
+    if (wal2.kind === 'oversized') {
+      return openImmutableReadOnlyMainDb(dbPath, dbCheck2.size);
+    }
 
     // ABA consistency checks
     if (!main1.equals(main2)) continue;
@@ -523,13 +557,15 @@ function openOpenCodeSqliteReadOnly(
         if (wal2Header === null || wal1Header === null) continue;
         if (!wal1.buffer.subarray(0, 32).equals(wal2.buffer.subarray(0, 32))) continue;
         if (!wal2.buffer.subarray(0, wal1.buffer.length).equals(wal1.buffer)) continue;
-        if (main1.length + wal2.buffer.length > MAX_SQLITE_WAL_SNAPSHOT_BYTES) return undefined;
+        if (main1.length + wal2.buffer.length > maxSnapshotBytes) {
+          return openImmutableReadOnlyMainDb(dbPath, main1.length);
+        }
       }
     }
 
     // Snapshot is point-in-time consistent.
     if (wal2.kind === 'present' && wal2.buffer.length > 0) {
-      const merged = mergeWalIntoMemory(main1, wal2.buffer, MAX_SQLITE_WAL_SNAPSHOT_BYTES);
+      const merged = mergeWalIntoMemory(main1, wal2.buffer, maxSnapshotBytes);
       if (merged.kind === 'invalid') return undefined;
       if (merged.kind === 'merged') {
         return deserializeInMemory(merged.buffer);
@@ -732,9 +768,13 @@ function sqliteOrderByClause(columns: ReadonlySet<string>): string {
   return '';
 }
 
+function sqliteTimestampFilterExpr(col: string): string {
+  return `(CASE WHEN ${col} >= 100000000000 THEN ${col} ELSE ${col} * 1000 END) >= ?`;
+}
+
 function sqliteTableColumns(
   db: DatabaseSync,
-  tableName: 'message' | 'part' | 'session_message' | 'session'
+  tableName: 'message' | 'part' | 'session_message' | 'session' | 'session_v2'
 ): ReadonlySet<string> {
   try {
     const rows = db.prepare(`PRAGMA table_info("${tableName}")`).all() as Array<Record<string, unknown>>;
@@ -753,7 +793,7 @@ function extractOpenCodeModelFromData(data: Record<string, unknown>): ModelIdent
   const nestedModel = isPlainRecord(data.model) ? data.model : undefined;
   return parseModelIdentity(
     data.providerID ?? data.providerId ?? nestedModel?.providerID ?? nestedModel?.providerId,
-    data.modelID ?? data.modelId ?? nestedModel?.modelID ?? nestedModel?.modelId,
+    data.modelID ?? data.modelId ?? nestedModel?.modelID ?? nestedModel?.modelId ?? nestedModel?.id,
     data.variant ?? nestedModel?.variant,
     'opencode'
   );
@@ -761,21 +801,22 @@ function extractOpenCodeModelFromData(data: Record<string, unknown>): ModelIdent
 
 export async function readOpenCodeHistoricalUsage(
   options: ReadNativeHistoricalUsageOptions,
-  readBytes?: SqliteSnapshotReadBytes
+  readBytes?: SqliteSnapshotReadBytes,
+  maxSnapshotBytes = MAX_SQLITE_WAL_SNAPSHOT_BYTES
 ): Promise<readonly NativeHistoricalUsageRecord[]> {
   const { dbPath, legacyMessageDir } = resolveOpenCodePaths(options);
   const records: NativeHistoricalUsageRecord[] = [];
   const countedMessageIds = new Set<string>();
   const countedSessionIds = new Set<string>();
   const messageMetaById = new Map<string, { readonly model: ModelIdentity; readonly timestampMs?: number }>();
-  const windowStartSec = Math.floor(options.windowStartMs / 1000);
+  const windowStartMsFloor = Math.floor(options.windowStartMs);
 
   const dbCheck = verifyNoSymlinkPathChain(dbPath, 'file');
   if (dbCheck.ok) {
     let db: DatabaseSync | undefined;
     let scannedPayloadBytes = 0;
     try {
-      db = openOpenCodeSqliteReadOnly(dbPath, readBytes);
+      db = openOpenCodeSqliteReadOnly(dbPath, readBytes, maxSnapshotBytes);
       if (db !== undefined) {
       const tableRows = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -790,14 +831,14 @@ export async function readOpenCodeHistoricalUsage(
       if (tables.has('message') && scannedPayloadBytes < MAX_TOTAL_SCAN_BYTES) {
         const cols = sqliteTableColumns(db, 'message');
         if (cols.has('id') && cols.has('session_id') && cols.has('data')) {
-          const selectCols = ['id', 'session_id', 'data'];
+          const selectCols = ['id', 'session_id', OPENCODE_META_JSON_SELECT];
           const timeFilters: string[] = [];
           const params: number[] = [];
           for (const col of ['time_created', 'time_updated', 'created_at', 'updated_at'] as const) {
             if (cols.has(col)) {
               selectCols.push(col);
-              timeFilters.push(`${col} >= ?`);
-              params.push(windowStartSec);
+              timeFilters.push(sqliteTimestampFilterExpr(col));
+              params.push(windowStartMsFloor);
             }
           }
           const filters: string[] = ["typeof(data) = 'text' AND length(data) <= ?"];
@@ -812,15 +853,15 @@ export async function readOpenCodeHistoricalUsage(
 
           for (const rawRow of stmt.iterate(...params)) {
             const row = rawRow as Record<string, unknown>;
-            if (typeof row.data !== 'string' || row.data.length > MAX_JSONL_LINE_CHARS) continue;
-            scannedPayloadBytes += row.data.length;
+            if (typeof row.meta_json !== 'string' || row.meta_json.length > MAX_JSONL_LINE_CHARS) continue;
+            scannedPayloadBytes += row.meta_json.length;
             if (scannedPayloadBytes > MAX_TOTAL_SCAN_BYTES) break;
             const msgId = nonEmptyString(row.id);
             const sessionId = nonEmptyString(row.session_id);
             if (sessionId === undefined || options.knownWorkbenchSessionIds.has(sessionId)) continue;
             let data: unknown;
             try {
-              data = JSON.parse(row.data);
+              data = JSON.parse(row.meta_json);
             } catch {
               continue;
             }
@@ -869,15 +910,15 @@ export async function readOpenCodeHistoricalUsage(
       if (tables.has('part') && scannedPayloadBytes < MAX_TOTAL_SCAN_BYTES) {
         const cols = sqliteTableColumns(db, 'part');
         if (cols.has('session_id') && cols.has('data')) {
-          const selectCols = ['session_id', 'data'];
+          const selectCols = ['session_id', OPENCODE_META_JSON_SELECT];
           if (cols.has('message_id')) selectCols.push('message_id');
           const timeFilters: string[] = [];
           const params: number[] = [];
           for (const col of ['time_created', 'time_updated', 'created_at', 'updated_at'] as const) {
             if (cols.has(col)) {
               selectCols.push(col);
-              timeFilters.push(`${col} >= ?`);
-              params.push(windowStartSec);
+              timeFilters.push(sqliteTimestampFilterExpr(col));
+              params.push(windowStartMsFloor);
             }
           }
           const filters: string[] = ["typeof(data) = 'text' AND length(data) <= ?"];
@@ -892,8 +933,8 @@ export async function readOpenCodeHistoricalUsage(
 
           for (const rawRow of stmt.iterate(...params)) {
             const row = rawRow as Record<string, unknown>;
-            if (typeof row.data !== 'string' || row.data.length > MAX_JSONL_LINE_CHARS) continue;
-            scannedPayloadBytes += row.data.length;
+            if (typeof row.meta_json !== 'string' || row.meta_json.length > MAX_JSONL_LINE_CHARS) continue;
+            scannedPayloadBytes += row.meta_json.length;
             if (scannedPayloadBytes > MAX_TOTAL_SCAN_BYTES) break;
             const sessionId = nonEmptyString(row.session_id);
             if (sessionId === undefined || options.knownWorkbenchSessionIds.has(sessionId)) continue;
@@ -901,7 +942,7 @@ export async function readOpenCodeHistoricalUsage(
             if (msgId !== undefined && countedMessageIds.has(msgId)) continue;
             let data: unknown;
             try {
-              data = JSON.parse(row.data);
+              data = JSON.parse(row.meta_json);
             } catch {
               continue;
             }
@@ -955,13 +996,12 @@ export async function readOpenCodeHistoricalUsage(
         const cols = sqliteTableColumns(db, 'session_message');
         if (cols.has('session_id')) {
           const sessionsBeforeV2 = new Set(countedSessionIds);
-          const candidateCols = [
+          const selectCols = [
             'id',
             'message_id',
             'session_id',
             'role',
             'type',
-            'data',
             'tokens_json',
             'tokens_input',
             'tokens_output',
@@ -976,8 +1016,18 @@ export async function readOpenCodeHistoricalUsage(
             'created_at',
             'updated_at'
           ].filter((col) => cols.has(col));
+          if (cols.has('data')) {
+            selectCols.push(OPENCODE_META_JSON_SELECT);
+          }
           const filters: string[] = [];
           const params: number[] = [];
+          if (cols.has('type') && !cols.has('role')) {
+            filters.push("(type IS NULL OR type IN ('assistant', 'step-finish'))");
+          } else if (cols.has('type') && cols.has('role')) {
+            filters.push(
+              "(role = 'assistant' OR type IN ('assistant', 'step-finish') OR (role IS NULL AND type IS NULL))"
+            );
+          }
           if (cols.has('data')) {
             filters.push("(data IS NULL OR (typeof(data) = 'text' AND length(data) <= ?))");
             params.push(MAX_JSONL_LINE_CHARS);
@@ -991,8 +1041,8 @@ export async function readOpenCodeHistoricalUsage(
           const timeFilters: string[] = [];
           for (const col of ['time_created', 'time_updated', 'created_at', 'updated_at'] as const) {
             if (cols.has(col)) {
-              timeFilters.push(`${col} >= ?`);
-              params.push(windowStartSec);
+              timeFilters.push(sqliteTimestampFilterExpr(col));
+              params.push(windowStartMsFloor);
             }
           }
           if (timeFilters.length > 0) {
@@ -1001,13 +1051,13 @@ export async function readOpenCodeHistoricalUsage(
           const whereClause = filters.length > 0 ? `WHERE ${filters.join(' AND ')}` : '';
           const orderClause = sqliteOrderByClause(cols);
           const stmt = db.prepare(
-            `SELECT ${candidateCols.join(', ')} FROM session_message ${whereClause} ${orderClause} LIMIT ${MAX_SQLITE_MESSAGE_ROWS}`
+            `SELECT ${selectCols.join(', ')} FROM session_message ${whereClause} ${orderClause} LIMIT ${MAX_SQLITE_MESSAGE_ROWS}`
           );
 
           for (const rawRow of stmt.iterate(...params)) {
             const row = rawRow as Record<string, unknown>;
             const payloadSize =
-              (typeof row.data === 'string' ? row.data.length : 0) +
+              (typeof row.meta_json === 'string' ? row.meta_json.length : 0) +
               (typeof row.tokens_json === 'string' ? row.tokens_json.length : 0);
             scannedPayloadBytes += Math.max(64, payloadSize);
             if (scannedPayloadBytes > MAX_TOTAL_SCAN_BYTES) break;
@@ -1020,9 +1070,9 @@ export async function readOpenCodeHistoricalUsage(
               continue;
             }
             let data: Record<string, unknown> | undefined;
-            if (typeof row.data === 'string' && row.data.length <= MAX_JSONL_LINE_CHARS) {
+            if (typeof row.meta_json === 'string' && row.meta_json.length <= MAX_JSONL_LINE_CHARS) {
               try {
-                const parsed: unknown = JSON.parse(row.data);
+                const parsed: unknown = JSON.parse(row.meta_json);
                 if (isPlainRecord(parsed)) data = parsed;
               } catch {
                 // Fall back to flat columns if present.
@@ -1030,7 +1080,7 @@ export async function readOpenCodeHistoricalUsage(
             }
             const role = nonEmptyString(data?.role ?? row.role);
             const rowType = nonEmptyString(data?.type ?? row.type);
-            if (role !== 'assistant' && rowType !== 'step-finish') continue;
+            if (role !== 'assistant' && rowType !== 'assistant' && rowType !== 'step-finish') continue;
 
             const timeObj = data && isPlainRecord(data.time) ? data.time : undefined;
             const timestampMs = normalizeTimestampMs(
@@ -1073,10 +1123,16 @@ export async function readOpenCodeHistoricalUsage(
             const tokens = normalizeOpenCodeTokens(rawTokens);
             if (tokens === null) continue;
 
+            const dataModel = data !== undefined ? extractOpenCodeModelFromData(data) : undefined;
             const model =
-              data !== undefined
-                ? extractOpenCodeModelFromData(data)
-                : parseModelIdentity(row.provider_id, row.model_id, row.variant, 'opencode');
+              dataModel !== undefined && dataModel.modelId !== 'unknown'
+                ? dataModel
+                : parseModelIdentity(
+                    row.provider_id ?? dataModel?.providerId,
+                    row.model_id,
+                    row.variant ?? dataModel?.variant,
+                    'opencode'
+                  );
 
             records.push({
               sessionId,
@@ -1091,9 +1147,10 @@ export async function readOpenCodeHistoricalUsage(
         }
       }
 
-      // Layer 4: `session` summary column fallback for sessions with no message/part rows in window
-      if (tables.has('session') && scannedPayloadBytes < MAX_TOTAL_SCAN_BYTES) {
-        const cols = sqliteTableColumns(db, 'session');
+      // Layer 4: `session` / `session_v2` summary column fallback for sessions with no message/part rows in window
+      for (const sessionTable of ['session', 'session_v2'] as const) {
+        if (!tables.has(sessionTable) || scannedPayloadBytes >= MAX_TOTAL_SCAN_BYTES) continue;
+        const cols = sqliteTableColumns(db, sessionTable);
         if (cols.has('id') && cols.has('tokens_input') && cols.has('tokens_output')) {
           const selectCols = [
             'id',
@@ -1102,6 +1159,11 @@ export async function readOpenCodeHistoricalUsage(
             ...(cols.has('tokens_cache_read') ? ['tokens_cache_read'] : []),
             ...(cols.has('tokens_cache_write') ? ['tokens_cache_write'] : []),
             ...(cols.has('tokens_reasoning') ? ['tokens_reasoning'] : []),
+            ...(cols.has('model')
+              ? [
+                  `CASE WHEN typeof(model) = 'text' AND length(model) <= ${MAX_JSONL_LINE_CHARS} THEN model END AS model`
+                ]
+              : []),
             ...(cols.has('time_updated') ? ['time_updated'] : []),
             ...(cols.has('updated_at') ? ['updated_at'] : []),
             ...(cols.has('time_created') ? ['time_created'] : []),
@@ -1111,14 +1173,14 @@ export async function readOpenCodeHistoricalUsage(
           const params: number[] = [];
           for (const col of ['time_updated', 'updated_at', 'time_created', 'created_at'] as const) {
             if (cols.has(col)) {
-              timeFilters.push(`${col} >= ?`);
-              params.push(windowStartSec);
+              timeFilters.push(sqliteTimestampFilterExpr(col));
+              params.push(windowStartMsFloor);
             }
           }
           const whereClause = timeFilters.length > 0 ? `WHERE (${timeFilters.join(' OR ')})` : '';
           const orderClause = sqliteOrderByClause(cols);
           const stmt = db.prepare(
-            `SELECT ${selectCols.join(', ')} FROM session ${whereClause} ${orderClause} LIMIT ${MAX_SQLITE_SESSION_ROWS}`
+            `SELECT ${selectCols.join(', ')} FROM ${sessionTable} ${whereClause} ${orderClause} LIMIT ${MAX_SQLITE_SESSION_ROWS}`
           );
 
           for (const rawRow of stmt.iterate(...params)) {
@@ -1151,11 +1213,25 @@ export async function readOpenCodeHistoricalUsage(
               tokens_reasoning: row.tokens_reasoning
             });
             if (tokens === null) continue;
+            let model: ModelIdentity = { providerId: 'opencode', modelId: 'unknown' };
+            if (typeof row.model === 'string' && row.model.trim() !== '') {
+              try {
+                const parsedModel: unknown = JSON.parse(row.model);
+                if (isPlainRecord(parsedModel)) {
+                  model = extractOpenCodeModelFromData({ model: parsedModel });
+                } else if (typeof parsedModel === 'string') {
+                  model = parseModelIdentity(undefined, parsedModel, undefined, 'opencode');
+                }
+              } catch {
+                model = parseModelIdentity(undefined, row.model, undefined, 'opencode');
+              }
+            }
             records.push({
               sessionId,
               timestampMs,
-              providerId: 'opencode',
-              modelId: 'unknown',
+              providerId: model.providerId,
+              modelId: model.modelId,
+              ...(model.variant === undefined ? {} : { variant: model.variant }),
               ...tokens
             });
             countedSessionIds.add(sessionId);

@@ -1948,4 +1948,200 @@ describe('RUX-1 syncDiscovered, preferences, and native historical usage', () =>
     });
     expect(corruptRes.records).toEqual([]);
   });
+
+  it('Real OpenCode v2 schema & large-DB WAL immutable fallback: parses session_message type=assistant, data.model.id, session_v2, ms SQL filter, and >maxSnapshotBytes main DB with -wal without creating -shm', async () => {
+    const root = trackedDir('workbench-rux1-real-ocv2-');
+    const nowMs = Date.parse('2026-12-04T12:00:00.000Z');
+    const windowStartMs = nowMs - 30 * 86_400_000;
+    const inWindowMs1 = Date.parse('2026-12-03T10:00:00.000Z');
+    const inWindowMs2 = Date.parse('2026-12-04T09:00:00.000Z');
+    const oldMonthMs = Date.parse('2026-10-01T00:00:00.000Z');
+    const sha256 = (filePath: string): string =>
+      createHash('sha256').update(readFileSync(filePath)).digest('hex');
+
+    const stagingDir = path.join(root, 'staging');
+    const targetDir = path.join(root, 'large-wal-dir');
+    mkdirSync(stagingDir, { recursive: true });
+    mkdirSync(targetDir, { recursive: true });
+
+    const stagedDbPath = path.join(stagingDir, 'opencode.db');
+    const writer = new DatabaseSync(stagedDbPath);
+    try {
+      writer.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA wal_autocheckpoint = 0;
+        CREATE TABLE session_message (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          type TEXT NOT NULL,
+          time_created INTEGER NOT NULL,
+          time_updated INTEGER NOT NULL,
+          data TEXT NOT NULL
+        );
+        CREATE TABLE session_v2 (
+          id TEXT PRIMARY KEY,
+          model TEXT,
+          tokens_input INTEGER NOT NULL,
+          tokens_output INTEGER NOT NULL,
+          tokens_cache_read INTEGER NOT NULL,
+          tokens_cache_write INTEGER NOT NULL,
+          tokens_reasoning INTEGER NOT NULL,
+          time_created INTEGER NOT NULL,
+          time_updated INTEGER NOT NULL
+        );
+      `);
+      const insertSm = writer.prepare(
+        'INSERT INTO session_message (id, session_id, type, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)'
+      );
+      // Real OpenCode v2 assistant rows: NO role column, data has NO role, nested model.id, multi-KB content/snapshot
+      insertSm.run(
+        'sm_1',
+        'ses_v2_real_1',
+        'assistant',
+        inWindowMs1,
+        inWindowMs1,
+        JSON.stringify({
+          model: { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', variant: 'max' },
+          tokens: { total: 600, input: 100, output: 150, cache: { read: 300, write: 50 } },
+          content: 'A'.repeat(12_000),
+          snapshot: 'S'.repeat(8_000)
+        })
+      );
+      insertSm.run(
+        'sm_2',
+        'ses_v2_real_1',
+        'assistant',
+        inWindowMs2,
+        inWindowMs2,
+        JSON.stringify({
+          model: { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', variant: 'max' },
+          tokens: { total: 400, input: 200, output: 100, cache: { read: 100, write: 0 } },
+          content: 'B'.repeat(10_000)
+        })
+      );
+      // User row -> must be skipped
+      insertSm.run(
+        'sm_user',
+        'ses_v2_real_1',
+        'user',
+        inWindowMs2,
+        inWindowMs2,
+        JSON.stringify({ content: 'hello user prompt' })
+      );
+      // Old-month millisecond row -> must be excluded in SQL by millisecond-adaptive filter
+      insertSm.run(
+        'sm_old',
+        'ses_v2_old',
+        'assistant',
+        oldMonthMs,
+        oldMonthMs,
+        JSON.stringify({
+          model: { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', variant: 'max' },
+          tokens: { total: 9999, input: 9000, output: 999 },
+          content: 'OLD'.repeat(4_000)
+        })
+      );
+
+      // Layer 4 session_v2 rows: one duplicate of ses_v2_real_1 (SKIP), one unique fallback session (COUNT)
+      const insertS2 = writer.prepare(
+        'INSERT INTO session_v2 (id, model, tokens_input, tokens_output, tokens_cache_read, tokens_cache_write, tokens_reasoning, time_created, time_updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      );
+      insertS2.run(
+        'ses_v2_real_1',
+        JSON.stringify({ id: 'deepseek-v4.1-flash', providerID: 'opencode-go', variant: 'max' }),
+        9999,
+        9999,
+        0,
+        0,
+        0,
+        inWindowMs2,
+        inWindowMs2
+      );
+      insertS2.run(
+        'ses_v2_fallback_only',
+        JSON.stringify({ id: 'glm-5', providerID: 'opencode-go', variant: 'high' }),
+        250,
+        75,
+        100,
+        0,
+        10,
+        inWindowMs2,
+        inWindowMs2
+      );
+
+      // Checkpoint all rows above into main opencode.db, then write an uncheckpointed WAL row so -wal is non-empty
+      writer.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      insertSm.run(
+        'sm_wal_extra',
+        'ses_v2_wal_extra',
+        'assistant',
+        inWindowMs2 + 1000,
+        inWindowMs2 + 1000,
+        JSON.stringify({
+          model: { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', variant: 'max' },
+          tokens: { total: 200, input: 150, output: 50 }
+        })
+      );
+
+      copyFileSync(stagedDbPath, path.join(targetDir, 'opencode.db'));
+      copyFileSync(`${stagedDbPath}-wal`, path.join(targetDir, 'opencode.db-wal'));
+    } finally {
+      writer.close();
+    }
+
+    const dbPath = path.join(targetDir, 'opencode.db');
+    expect(readdirSync(targetDir).sort()).toEqual(['opencode.db', 'opencode.db-wal']);
+    const dbShaBefore = sha256(dbPath);
+    const walShaBefore = sha256(`${dbPath}-wal`);
+
+    // 1. In-budget read (default 64 MiB): reads main + WAL rows = 2 session_message + 1 WAL session_message + 1 session_v2 fallback = 4 records (1525 tokens)
+    const fullRes = await readNativeHistoricalUsage({
+      kind: 'opencode',
+      windowStartMs,
+      windowEndMs: nowMs,
+      knownWorkbenchSessionIds: new Set(),
+      homeDir: path.join(root, 'empty-home'),
+      env: { OPENCODE_DB: dbPath }
+    });
+    expect(fullRes.records).toHaveLength(4);
+    const realMsgRecords = fullRes.records.filter((r) => r.sessionId === 'ses_v2_real_1');
+    expect(realMsgRecords).toHaveLength(2);
+    for (const r of realMsgRecords) {
+      expect(r.providerId).toBe('opencode-go');
+      expect(r.modelId).toBe('deepseek-v4.1-flash');
+      expect(r.variant).toBe('max');
+    }
+    const fallbackRec = fullRes.records.find((r) => r.sessionId === 'ses_v2_fallback_only');
+    expect(fallbackRec).toMatchObject({
+      providerId: 'opencode-go',
+      modelId: 'glm-5',
+      variant: 'high',
+      inputTokens: 250,
+      outputTokens: 75,
+      cacheReadTokens: 100,
+      reasoningTokens: 10
+    });
+    expect(fullRes.records.some((r) => r.sessionId === 'ses_v2_old')).toBe(false);
+
+    // 2. Large-DB (> maxSnapshotBytes) with -wal present: safely falls back to ?mode=ro&immutable=1
+    //    reading all 3 checkpointed main-DB records (1325 tokens) without returning 0 or creating -shm!
+    const largeFallbackRecords = await readOpenCodeHistoricalUsage(
+      {
+        kind: 'opencode',
+        windowStartMs,
+        windowEndMs: nowMs,
+        knownWorkbenchSessionIds: new Set(),
+        homeDir: path.join(root, 'empty-home'),
+        env: { OPENCODE_DB: dbPath }
+      },
+      undefined,
+      1024
+    );
+    expect(largeFallbackRecords).toHaveLength(3);
+    const largeTotal = largeFallbackRecords.reduce((sum, r) => sum + r.inputTokens + r.outputTokens, 0);
+    expect(largeTotal).toBe(1325);
+    expect(readdirSync(targetDir).sort()).toEqual(['opencode.db', 'opencode.db-wal']);
+    expect(sha256(dbPath)).toBe(dbShaBefore);
+    expect(sha256(`${dbPath}-wal`)).toBe(walShaBefore);
+  });
 });
