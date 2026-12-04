@@ -82,6 +82,7 @@ export {
   NATIVE_HISTORICAL_USAGE_KINDS,
   NativeHistoricalUsageCache,
   readNativeHistoricalUsage,
+  selectOpenCodeSqliteRecordsForWindow,
   type CachedFileUsageEntry,
   type CachedOpenCodeSqliteEntry,
   type FileUsageFingerprint,
@@ -89,6 +90,9 @@ export {
   type NativeHistoricalUsageKind,
   type NativeHistoricalUsageReadResult,
   type NativeHistoricalUsageRecord,
+  type OpenCodeSqliteCandidateRecord,
   type OpenCodeSqliteFingerprint,
+  type OpenCodeSqliteLayer,
+  type OpenCodeSqliteScanResult,
   type ReadNativeHistoricalUsageOptions
 } from './native-usage-reader.js';

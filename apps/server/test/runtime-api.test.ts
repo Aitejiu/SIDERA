@@ -4,6 +4,7 @@ import fsSync, { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimes
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import workerThreads from 'node:worker_threads';
 
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -2457,7 +2458,12 @@ rl.on('line', (line) => {
     }
 
     const streamSpy = vi.spyOn(fsSync, 'createReadStream');
-    const readFileSyncSpy = vi.spyOn(fsSync, 'readFileSync');
+    const OriginalWorker = workerThreads.Worker;
+    const workerSpy = vi.spyOn(workerThreads, 'Worker').mockImplementation(
+      function (...args: ConstructorParameters<typeof OriginalWorker>) {
+        return new OriginalWorker(...args);
+      } as unknown as typeof OriginalWorker
+    );
 
     const launched = await launchWorkbench({
       dataDir: temporaryDirectory(),
@@ -2499,17 +2505,15 @@ rl.on('line', (line) => {
       const agyStreamWarmed = streamSpy.mock.calls.some(
         (call) => typeof call[0] === 'string' && call[0].endsWith('transcript.jsonl')
       );
-      const ocDbWarmed = readFileSyncSpy.mock.calls.some(
-        (call) => typeof call[0] === 'string' && call[0].endsWith('opencode.db')
-      );
-      if (agyStreamWarmed && ocDbWarmed) break;
+      const ocWorkerWarmed = workerSpy.mock.calls.length > 0;
+      if (agyStreamWarmed && ocWorkerWarmed) break;
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
     // Give the final warm-up write to cache a tick to settle
     await new Promise((resolve) => setTimeout(resolve, 40));
 
     streamSpy.mockClear();
-    readFileSyncSpy.mockClear();
+    workerSpy.mockClear();
 
     // Every subsequent HTTP window switch (7d / 30d / 90d) hits the warmed cache with 0 disk re-reads!
     const agy7 = await inject(launched, 'GET', '/api/runtimes/kinds/antigravity/usage?days=7');
@@ -2532,14 +2536,10 @@ rl.on('line', (line) => {
         (call) => typeof call[0] === 'string' && call[0].endsWith('transcript.jsonl')
       )
     ).toHaveLength(0);
-    expect(
-      readFileSyncSpy.mock.calls.filter(
-        (call) => typeof call[0] === 'string' && call[0].endsWith('opencode.db')
-      )
-    ).toHaveLength(0);
+    expect(workerSpy).toHaveBeenCalledTimes(0);
 
     streamSpy.mockRestore();
-    readFileSyncSpy.mockRestore();
+    workerSpy.mockRestore();
 
     // Mid-warmup close drain test: closing while first brand's warm-up is still in flight
     // must wait for that single in-flight call, skip remaining brands, and close DB cleanly!
@@ -2650,5 +2650,243 @@ rl.on('line', (line) => {
     await expect(closingPromise).resolves.toBeUndefined();
     // Only the first brand started before close; the second brand ('antigravity') was aborted by closing=true!
     expect(warmedKinds).toEqual(['opencode']);
+  });
+
+  it('RUX3-03: serves /api/health concurrently while cold multi-thousand-row OpenCode SQLite scan runs off-thread in worker_threads', async () => {
+    const homeDir = temporaryDirectory();
+    const ocDbPath = path.join(homeDir, '.local', 'share', 'opencode', 'opencode.db');
+    mkdirSync(path.dirname(ocDbPath), { recursive: true });
+    const nowMs = Date.now();
+    const rowCount = 12_000;
+    const ocDb = new DatabaseSync(ocDbPath);
+    try {
+      ocDb.exec(`
+        CREATE TABLE message (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          time_created INTEGER NOT NULL,
+          time_updated INTEGER NOT NULL,
+          data TEXT NOT NULL
+        );
+      `);
+      ocDb.exec('BEGIN');
+      const ins = ocDb.prepare(
+        'INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)'
+      );
+      const pad = 'x'.repeat(256);
+      for (let i = 0; i < rowCount; i += 1) {
+        const ts = nowMs - (i % 60) * 86_400_000;
+        ins.run(
+          `m-${i}`,
+          `s-${i % 200}`,
+          ts,
+          ts,
+          JSON.stringify({
+            role: 'assistant',
+            providerID: 'opencode-go',
+            modelID: 'deepseek-v4.1-flash',
+            time: { created: ts, completed: ts },
+            tokens: { input: 100, output: 20 },
+            pad
+          })
+        );
+      }
+      ocDb.exec('COMMIT');
+    } finally {
+      ocDb.close();
+    }
+
+    const launched = await launchWorkbench({
+      dataDir: temporaryDirectory(),
+      host: '127.0.0.1',
+      port: 0,
+      autoSyncRuntimesOnStart: false,
+      runtimeNativeHistoricalUsage: { enabled: true, homeDir, env: {} }
+    });
+    openApps.push(launched);
+
+    const address = launched.app.server.address();
+    expect(address && typeof address === 'object').toBe(true);
+    const baseUrl = `http://127.0.0.1:${(address as { port: number }).port}`;
+
+    let usageFinishedAt = 0;
+    let healthFinishedAt = 0;
+    const usagePromise = fetch(`${baseUrl}/api/runtimes/kinds/opencode/usage?days=90`).then(
+      async (res) => {
+        const body = (await res.json()) as { data: { totals: { totalTokens: number } } };
+        usageFinishedAt = performance.now();
+        return { status: res.status, body };
+      }
+    );
+    // Give the cold usage request a tiny head start so its worker thread is actively scanning SQLite
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const healthStart = performance.now();
+    const healthRes = await fetch(`${baseUrl}/api/health`);
+    healthFinishedAt = performance.now();
+    const healthLatencyMs = healthFinishedAt - healthStart;
+
+    const usageResult = await usagePromise;
+    expect(healthRes.status).toBe(200);
+    expect(usageResult.status).toBe(200);
+    expect(usageResult.body.data.totals.totalTokens).toBe(rowCount * 120);
+    // /api/health finished quickly and strictly before the cold worker scan completed!
+    expect(healthFinishedAt).toBeLessThan(usageFinishedAt);
+    expect(healthLatencyMs).toBeLessThan(200);
+  });
+
+  it('RUX3-06: direct workbench.app.close() sets closing in preClose to halt remaining brand warm-up while an HTTP request is still in flight', async () => {
+    const nowDate = new Date();
+    const day60Iso = new Date(nowDate.getTime() - 60 * 86_400_000).toISOString();
+    const { startWorkbenchStartupSync } = await import('../src/app.js');
+
+    const warmedKinds: string[] = [];
+    let releaseFirstWarmup!: () => void;
+    const firstWarmupGate = new Promise<void>((resolve) => {
+      releaseFirstWarmup = resolve;
+    });
+    let firstWarmupStarted!: () => void;
+    const firstWarmupStartedPromise = new Promise<void>((resolve) => {
+      firstWarmupStarted = resolve;
+    });
+    let releaseHttp!: () => void;
+    const httpGate = new Promise<void>((resolve) => {
+      releaseHttp = resolve;
+    });
+    let httpEntered!: () => void;
+    const httpEnteredPromise = new Promise<void>((resolve) => {
+      httpEntered = resolve;
+    });
+
+    const stubInstallations = [
+      {
+        runtimeId: randomUUID(),
+        kind: 'opencode',
+        executablePath: '/opt/bin/opencode',
+        version: '2.3.2',
+        capabilities: {},
+        registeredAt: nowDate.toISOString()
+      },
+      {
+        runtimeId: randomUUID(),
+        kind: 'antigravity',
+        executablePath: '/opt/bin/agy',
+        version: '1.5.20',
+        capabilities: {},
+        registeredAt: nowDate.toISOString()
+      }
+    ] as const;
+
+    const baseModules = createWorkbenchModules({
+      runtimeDiscovery: {
+        async discover() {
+          return { observedAt: nowDate.toISOString(), status: 'complete', candidates: [] };
+        }
+      }
+    });
+    const workbench = await createWorkbenchApp({
+      dataDir: temporaryDirectory(),
+      autoSyncRuntimesOnStart: false,
+      runtimeNativeHistoricalUsage: { enabled: true, homeDir: temporaryDirectory(), env: {} },
+      modules: {
+        ...baseModules,
+        runtime: {
+          ...baseModules.runtime,
+          availability: {
+            ...baseModules.runtime.availability,
+            installations: 'available',
+            execution: 'available'
+          },
+          installations: {
+            ...baseModules.runtime.installations,
+            list: async () => stubInstallations,
+            syncDiscovered: async () => ({
+              installations: stubInstallations,
+              preferences: {},
+              discoveryStatus: 'complete',
+              warnings: [],
+              syncedAt: nowDate.toISOString()
+            })
+          },
+          executions: {
+            ...baseModules.runtime.executions,
+            summarizeKindUsage: async (req) => {
+              if (req.kind === 'codex') {
+                httpEntered();
+                await httpGate;
+              } else {
+                warmedKinds.push(req.kind);
+                if (warmedKinds.length === 1) {
+                  firstWarmupStarted();
+                  await firstWarmupGate;
+                }
+              }
+              return {
+                contractVersion: 'workbench.v1',
+                runtimeId: '',
+                kind: req.kind,
+                days: req.days ?? 30,
+                windowStart: day60Iso,
+                windowEnd: nowDate.toISOString(),
+                activeExecutions: 0,
+                totals: {
+                  executions: 0,
+                  succeeded: 0,
+                  failed: 0,
+                  interrupted: 0,
+                  running: 0,
+                  successRate: null,
+                  inputTokens: 0,
+                  outputTokens: 0,
+                  reasoningTokens: 0,
+                  cacheReadTokens: 0,
+                  cacheWriteTokens: 0,
+                  totalTokens: 0,
+                  cacheHitRate: null
+                },
+                daily: [],
+                byScope: [],
+                byModel: []
+              };
+            }
+          }
+        }
+      }
+    });
+    openApps.push(workbench);
+
+    await workbench.app.listen({ host: '127.0.0.1', port: 0 });
+    const addr = workbench.app.server.address() as { port: number };
+    try {
+      startWorkbenchStartupSync(workbench);
+      await firstWarmupStartedPromise;
+
+      // Start an in-flight HTTP request that keeps Fastify paused between `preClose` and `onClose`
+      const inFlightHttp = fetch(
+        `http://127.0.0.1:${addr.port}/api/runtimes/kinds/codex/usage?days=7`,
+        { headers: { connection: 'close' } }
+      );
+      await httpEnteredPromise;
+
+      // Call `workbench.app.close()` DIRECTLY (bypassing `workbench.close()`):
+      // `preClose` must flip `closing = true` immediately, BEFORE `httpGate` resolves!
+      const appClosing = workbench.app.close();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // Release first warm-up brand while HTTP is STILL blocked (so `onClose` has NOT run yet!)
+      releaseFirstWarmup();
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      // Because `preClose` already set `closing = true`, second brand ('antigravity') MUST NOT start!
+      expect(warmedKinds).toEqual(['opencode']);
+
+      // Now release HTTP -> `app.close()` finishes draining and runs `onClose` cleanly!
+      releaseHttp();
+      const httpRes = await inFlightHttp;
+      await httpRes.text();
+      expect(httpRes.status).toBe(200);
+      await expect(appClosing).resolves.toBeUndefined();
+      expect(warmedKinds).toEqual(['opencode']);
+    } finally {
+      releaseFirstWarmup();
+      releaseHttp();
+    }
   });
 });

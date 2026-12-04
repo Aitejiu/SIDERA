@@ -597,6 +597,9 @@ export async function createWorkbenchApp(
         warmUsageCache
       });
     };
+    app.addHook('preClose', async () => {
+      closing = true;
+    });
     app.addHook('onClose', async () => {
       closing = true;
       if (startupSyncPromise !== undefined) {

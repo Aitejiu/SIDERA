@@ -2692,6 +2692,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
   async dispose(): Promise<void> {
     this.#closing = true;
     this.#closeController.abort();
+    this.#nativeUsageCache.close();
     this.#ports.beginClose();
 
     const runs = [...this.#activeRuns.values()];
@@ -2777,7 +2778,6 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     this.#executionHandles.clear();
     this.#ownedExecutions.clear();
     this.#pendingPreDispatchInterrupts.clear();
-    this.#nativeUsageCache.close();
 
     if (unsettledDispatches) {
       throw new RuntimeModuleError(

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import fsSync, {
+  chmodSync,
   mkdirSync,
   promises as fsPromises,
   rmSync,
@@ -10,6 +11,7 @@ import fsSync, {
 } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import workerThreads from 'node:worker_threads';
 
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -23,6 +25,7 @@ import {
   type RuntimeDatabase
 } from '../src/index.js';
 import {
+  openOpenCodeSqliteReadOnly,
   readOpenCodeHistoricalUsage,
   type SqliteSnapshotReadBytes
 } from '../src/oar/native-usage-reader.js';
@@ -49,6 +52,15 @@ const noopSecretReader = {
     return { credentialId, version: 1, value: 'unused' };
   }
 };
+
+function spyOnWorkerSpawns() {
+  const OriginalWorker = workerThreads.Worker;
+  return vi.spyOn(workerThreads, 'Worker').mockImplementation(
+    function (...args: ConstructorParameters<typeof OriginalWorker>) {
+      return new OriginalWorker(...args);
+    } as unknown as typeof OriginalWorker
+  );
+}
 
 function writeTranscript(
   brainDir: string,
@@ -559,7 +571,7 @@ describe('RUX-3 Antigravity native usage reader & incremental fingerprint cache'
 
     const streamSpy = vi.spyOn(fsSync, 'createReadStream');
     const readFileSpy = vi.spyOn(fsPromises, 'readFile');
-    const readFileSyncSpy = vi.spyOn(fsSync, 'readFileSync');
+    const workerSpy = spyOnWorkerSpawns();
 
     // --- Antigravity: 30d (populates 90d superset) -> 7d (0 reads) -> 90d (0 reads) ---
     const agy30 = await runtime.executions.summarizeKindUsage({ kind: 'antigravity', days: 30, now: nowIso });
@@ -589,19 +601,19 @@ describe('RUX-3 Antigravity native usage reader & incremental fingerprint cache'
     expect(claude7.totals.totalTokens).toBe(170);
     expect(claude90.totals.totalTokens).toBe(170 + 330 + 640);
 
-    // --- OpenCode SQLite + legacy JSON: 30d -> 7d -> 90d ---
+    // --- OpenCode SQLite (via worker_threads) + legacy JSON: 30d -> 7d -> 90d ---
     readFileSpy.mockClear();
-    readFileSyncSpy.mockClear();
+    workerSpy.mockClear();
     const oc30 = await runtime.executions.summarizeKindUsage({ kind: 'opencode', days: 30, now: nowIso });
     expect(oc30.totals.totalTokens).toBe(600 + 1200 + 100);
-    expect(readFileSyncSpy.mock.calls.length).toBeGreaterThan(0);
+    expect(workerSpy).toHaveBeenCalledTimes(1);
     expect(readFileSpy).toHaveBeenCalledTimes(1);
 
     readFileSpy.mockClear();
-    readFileSyncSpy.mockClear();
+    workerSpy.mockClear();
     const oc7 = await runtime.executions.summarizeKindUsage({ kind: 'opencode', days: 7, now: nowIso });
     const oc90 = await runtime.executions.summarizeKindUsage({ kind: 'opencode', days: 90, now: nowIso });
-    expect(readFileSyncSpy).toHaveBeenCalledTimes(0); // ZERO SQLite reads/opens!
+    expect(workerSpy).toHaveBeenCalledTimes(0); // ZERO SQLite worker spawns/re-opens!
     expect(readFileSpy).toHaveBeenCalledTimes(0); // ZERO legacy JSON reads!
     expect(oc7.totals.totalTokens).toBe(600 + 100);
     expect(oc90.totals.totalTokens).toBe(600 + 1200 + 2300 + 100);
@@ -912,11 +924,11 @@ describe('RUX-3 Antigravity native usage reader & incremental fingerprint cache'
     const r365 = await runtime.executions.summarizeKindUsage({ kind: 'opencode', days: 365, now: nowIso });
     expect(r365.totals.totalTokens).toBe(1350);
 
-    // Subsequent 90d and 365d queries hit the expanded 365d cache with 0 SQLite reads
-    const readFileSyncSpy = vi.spyOn(fsSync, 'readFileSync');
+    // Subsequent 90d and 365d queries hit the expanded 365d cache with 0 SQLite worker spawns
+    const workerSpy = spyOnWorkerSpawns();
     const r90 = await runtime.executions.summarizeKindUsage({ kind: 'opencode', days: 90, now: nowIso });
     const r365Again = await runtime.executions.summarizeKindUsage({ kind: 'opencode', days: 365, now: nowIso });
-    expect(readFileSyncSpy).toHaveBeenCalledTimes(0);
+    expect(workerSpy).toHaveBeenCalledTimes(0);
     expect(r90.totals.totalTokens).toBe(350);
     expect(r365Again.totals.totalTokens).toBe(1350);
 
@@ -1050,10 +1062,10 @@ describe('RUX-3 Antigravity native usage reader & incremental fingerprint cache'
       const wal1 = await runtime.executions.summarizeKindUsage({ kind: 'opencode', days: 30, now: nowIso });
       expect(wal1.totals.totalTokens).toBe(500);
 
-      const readFileSyncSpy = vi.spyOn(fsSync, 'readFileSync');
+      const workerSpy = spyOnWorkerSpawns();
       const wal1Cached = await runtime.executions.summarizeKindUsage({ kind: 'opencode', days: 7, now: nowIso });
       expect(wal1Cached.totals.totalTokens).toBe(500);
-      expect(readFileSyncSpy).toHaveBeenCalledTimes(0);
+      expect(workerSpy).toHaveBeenCalledTimes(0);
 
       // Commit second row into `-wal` without touching main db checkpoint
       insert.run(
@@ -1090,6 +1102,529 @@ describe('RUX-3 Antigravity native usage reader & incremental fingerprint cache'
       }
       await runtime.close();
       db.close();
+    }
+  });
+
+  it('RUX3-01: produces byte/record-identical cached vs uncached OpenCode fallback results across windows for mixed message/part/session_message/session/legacy sessions', async () => {
+    const homeDir = trackedDir('workbench-rux3-r2-01-');
+    const nowIso = '2026-12-04T12:00:00.000Z';
+    const nowMs = Date.parse(nowIso);
+    const day2Ms = Date.parse('2026-12-02T12:00:00.000Z');
+    const day20Ms = Date.parse('2026-11-14T12:00:00.000Z');
+    const window7StartMs = Date.parse('2026-11-28T00:00:00.000Z');
+    const window30StartMs = Date.parse('2026-11-05T00:00:00.000Z');
+    const horizon90StartMs = Date.parse('2026-09-06T00:00:00.000Z');
+
+    const dbPath = path.join(homeDir, '.local', 'share', 'opencode', 'opencode.db');
+    mkdirSync(path.dirname(dbPath), { recursive: true });
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE message (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          time_created INTEGER NOT NULL,
+          time_updated INTEGER NOT NULL,
+          data TEXT NOT NULL
+        );
+        CREATE TABLE part (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          message_id TEXT,
+          time_created INTEGER NOT NULL,
+          time_updated INTEGER NOT NULL,
+          data TEXT NOT NULL
+        );
+        CREATE TABLE session_message (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          role TEXT,
+          type TEXT,
+          provider_id TEXT,
+          model_id TEXT,
+          tokens_input INTEGER,
+          tokens_output INTEGER,
+          time_created INTEGER NOT NULL,
+          time_updated INTEGER NOT NULL
+        );
+        CREATE TABLE session (
+          id TEXT PRIMARY KEY,
+          model TEXT,
+          tokens_input INTEGER NOT NULL,
+          tokens_output INTEGER NOT NULL,
+          time_created INTEGER NOT NULL,
+          time_updated INTEGER NOT NULL
+        );
+      `);
+      const insMsg = db.prepare(
+        'INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)'
+      );
+      const makeMsgData = (ts: number, input: number, output: number) =>
+        JSON.stringify({
+          role: 'assistant',
+          providerID: 'opencode-go',
+          modelID: 'msg-model',
+          time: { created: ts, completed: ts },
+          tokens: { input, output }
+        });
+
+      // Case A: ses-msg-v2 has 20d message AND 2d session_message
+      insMsg.run('m-v2-old', 'ses-msg-v2', day20Ms, day20Ms, makeMsgData(day20Ms, 1000, 100));
+      db.prepare(
+        `INSERT INTO session_message
+         (id, session_id, role, type, provider_id, model_id, tokens_input, tokens_output, time_created, time_updated)
+         VALUES ('sm-1', 'ses-msg-v2', 'assistant', 'assistant', 'opencode-go', 'v2-model', 200, 50, ?, ?)`
+      ).run(day2Ms, day2Ms);
+
+      // Case B: ses-msg-sess has 20d message AND 2d session summary
+      insMsg.run('m-sess-old', 'ses-msg-sess', day20Ms, day20Ms, makeMsgData(day20Ms, 2000, 200));
+      db.prepare(
+        `INSERT INTO session (id, model, tokens_input, tokens_output, time_created, time_updated)
+         VALUES ('ses-msg-sess', 'opencode-go/summary-model', 300, 60, ?, ?)`
+      ).run(day2Ms, day2Ms);
+
+      // Case C: ses-msg-legacy has 20d message AND 2d legacy JSON file
+      insMsg.run('m-leg-old', 'ses-msg-legacy', day20Ms, day20Ms, makeMsgData(day20Ms, 3000, 300));
+
+      // Case D: ses-msg-part has 20d message (id=m-part-cross) AND 2d part referencing same message_id
+      insMsg.run('m-part-cross', 'ses-msg-part', day20Ms, day20Ms, makeMsgData(day20Ms, 4000, 400));
+      db.prepare(
+        `INSERT INTO part (id, session_id, message_id, time_created, time_updated, data)
+         VALUES ('p-cross-1', 'ses-msg-part', 'm-part-cross', ?, ?, ?)`
+      ).run(
+        day2Ms,
+        day2Ms,
+        JSON.stringify({
+          type: 'step-finish',
+          providerID: 'opencode-go',
+          modelID: 'part-model',
+          time: { end: day2Ms },
+          tokens: { input: 400, output: 80 }
+        })
+      );
+    } finally {
+      db.close();
+    }
+
+    // Legacy JSON for Case C (2d)
+    const legacyDir = path.join(homeDir, '.local', 'share', 'opencode', 'storage', 'message', 'ses-msg-legacy');
+    mkdirSync(legacyDir, { recursive: true });
+    const legacyFile = path.join(legacyDir, 'msg-2d.json');
+    writeFileSync(
+      legacyFile,
+      JSON.stringify({
+        role: 'assistant',
+        sessionID: 'ses-msg-legacy',
+        providerID: 'opencode-go',
+        modelID: 'legacy-model',
+        time: { completed: day2Ms },
+        tokens: { input: 500, output: 90 }
+      })
+    );
+    utimesSync(legacyFile, new Date(day2Ms), new Date(day2Ms));
+
+    const cache = new NativeHistoricalUsageCache();
+    // Populate 90d superset via days=30 query first
+    const cached30 = await readOpenCodeHistoricalUsage({
+      kind: 'opencode',
+      windowStartMs: window30StartMs,
+      windowEndMs: nowMs,
+      knownWorkbenchSessionIds: new Set(),
+      homeDir,
+      env: {},
+      cache,
+      cacheHorizonStartMs: horizon90StartMs
+    });
+    const uncached30 = await readOpenCodeHistoricalUsage({
+      kind: 'opencode',
+      windowStartMs: window30StartMs,
+      windowEndMs: nowMs,
+      knownWorkbenchSessionIds: new Set(),
+      homeDir,
+      env: {}
+    });
+
+    // Now slice 7d directly from cache (0 worker spawns!) and compare against uncached 7d
+    const workerSpy = spyOnWorkerSpawns();
+    const cached7 = await readOpenCodeHistoricalUsage({
+      kind: 'opencode',
+      windowStartMs: window7StartMs,
+      windowEndMs: nowMs,
+      knownWorkbenchSessionIds: new Set(),
+      homeDir,
+      env: {},
+      cache,
+      cacheHorizonStartMs: horizon90StartMs
+    });
+    expect(workerSpy).toHaveBeenCalledTimes(0);
+    const uncached7 = await readOpenCodeHistoricalUsage({
+      kind: 'opencode',
+      windowStartMs: window7StartMs,
+      windowEndMs: nowMs,
+      knownWorkbenchSessionIds: new Set(),
+      homeDir,
+      env: {}
+    });
+
+    // Exact record-for-record equality for both 30d and 7d!
+    expect(cached30).toEqual(uncached30);
+    expect(cached7).toEqual(uncached7);
+
+    // Explicitly verify 7d fallback records are ALL present (none swallowed by 20d message rows!)
+    expect(cached7.map((r) => `${r.sessionId}:${r.modelId}`).sort()).toEqual([
+      'ses-msg-legacy:legacy-model',
+      'ses-msg-part:part-model',
+      'ses-msg-sess:summary-model',
+      'ses-msg-v2:v2-model'
+    ]);
+    // Explicitly verify 30d records use higher-priority message layer (skipping session_message, session, legacy, duplicate part)
+    expect(cached30.map((r) => `${r.sessionId}:${r.modelId}`).sort()).toEqual([
+      'ses-msg-legacy:msg-model',
+      'ses-msg-part:msg-model',
+      'ses-msg-sess:msg-model',
+      'ses-msg-v2:msg-model'
+    ]);
+    cache.close();
+  });
+
+  it('RUX3-02: checks and fingerprints -wal on large (> maxSnapshotBytes) immutable DBs and rejects symlinked -wal', async () => {
+    const homeDir = trackedDir('workbench-rux3-r2-02-');
+    const nowMs = Date.parse('2026-12-04T12:00:00.000Z');
+    const day2Ms = Date.parse('2026-12-02T12:00:00.000Z');
+    const windowStartMs = Date.parse('2026-11-05T00:00:00.000Z');
+    const horizonStartMs = Date.parse('2026-09-06T00:00:00.000Z');
+
+    const dbPath = path.join(homeDir, '.local', 'share', 'opencode', 'opencode.db');
+    createOpenCodeMessageDb(dbPath, [
+      { id: 'big-1', sessionId: 'big-s1', createdMs: day2Ms, input: 700, output: 100 }
+    ]);
+    const dbSize = fsSync.statSync(dbPath).size;
+    // Force `dbSize > lowMaxSnapshotBytes` so reader enters the large immutable branch!
+    const lowMaxSnapshotBytes = Math.max(1024, Math.floor(dbSize / 2));
+    expect(dbSize).toBeGreaterThan(lowMaxSnapshotBytes);
+
+    const cache = new NativeHistoricalUsageCache();
+    const opts = {
+      kind: 'opencode',
+      windowStartMs,
+      windowEndMs: nowMs,
+      knownWorkbenchSessionIds: new Set<string>(),
+      homeDir,
+      env: {},
+      cache,
+      cacheHorizonStartMs: horizonStartMs
+    };
+
+    // Cold scan -> 1 worker spawn
+    const workerSpy = spyOnWorkerSpawns();
+    const r1 = await readOpenCodeHistoricalUsage(opts, undefined, lowMaxSnapshotBytes);
+    expect(r1).toHaveLength(1);
+    expect(workerSpy).toHaveBeenCalledTimes(1);
+
+    // Unchanged main DB & absent -wal -> cache hit (0 worker spawns)
+    workerSpy.mockClear();
+    const r2 = await readOpenCodeHistoricalUsage(opts, undefined, lowMaxSnapshotBytes);
+    expect(r2).toHaveLength(1);
+    expect(workerSpy).toHaveBeenCalledTimes(0);
+
+    // 1. Add a real -wal sidecar (main DB untouched!) -> cache invalidates & re-scans
+    const walPath = `${dbPath}-wal`;
+    writeFileSync(walPath, Buffer.alloc(64, 0));
+    workerSpy.mockClear();
+    const r3 = await readOpenCodeHistoricalUsage(opts, undefined, lowMaxSnapshotBytes);
+    expect(r3).toHaveLength(1);
+    expect(workerSpy).toHaveBeenCalledTimes(1);
+
+    // 2. Modify -wal (size & mtime change, main DB untouched!) -> cache invalidates & re-scans
+    writeFileSync(walPath, Buffer.alloc(128, 1));
+    utimesSync(walPath, new Date(day2Ms + 5_000), new Date(day2Ms + 5_000));
+    workerSpy.mockClear();
+    const r4 = await readOpenCodeHistoricalUsage(opts, undefined, lowMaxSnapshotBytes);
+    expect(r4).toHaveLength(1);
+    expect(workerSpy).toHaveBeenCalledTimes(1);
+
+    // 3. Delete -wal (main DB untouched!) -> cache invalidates & re-scans
+    unlinkSync(walPath);
+    workerSpy.mockClear();
+    const r5 = await readOpenCodeHistoricalUsage(opts, undefined, lowMaxSnapshotBytes);
+    expect(r5).toHaveLength(1);
+    expect(workerSpy).toHaveBeenCalledTimes(1);
+
+    // 4. Replace -wal with a symlink -> rejected, cache evicted, 0 records returned!
+    const outsideWal = path.join(trackedDir('workbench-rux3-r2-02-outside-'), 'evil-wal');
+    writeFileSync(outsideWal, 'evil');
+    symlinkSync(outsideWal, walPath);
+    workerSpy.mockClear();
+    const r6 = await readOpenCodeHistoricalUsage(opts, undefined, lowMaxSnapshotBytes);
+    expect(r6).toHaveLength(0);
+    expect(workerSpy).toHaveBeenCalledTimes(0);
+    expect(cache.getStats().cachedOpenCodeDbs).toBe(0);
+
+    // Direct openOpenCodeSqliteReadOnly on large DB also rejects symlinked -wal
+    expect(openOpenCodeSqliteReadOnly(dbPath, undefined, lowMaxSnapshotBytes)).toBeUndefined();
+    cache.close();
+  });
+
+  it('RUX3-03: coalesces concurrent cold OpenCode SQLite worker scans (singleflight) and terminates cleanly on cache.close()', async () => {
+    const homeDir = trackedDir('workbench-rux3-r2-03-');
+    const nowMs = Date.parse('2026-12-04T12:00:00.000Z');
+    const day2Ms = Date.parse('2026-12-02T12:00:00.000Z');
+    const window7StartMs = Date.parse('2026-11-28T00:00:00.000Z');
+    const window30StartMs = Date.parse('2026-11-05T00:00:00.000Z');
+    const horizon90StartMs = Date.parse('2026-09-06T00:00:00.000Z');
+
+    const dbPath = path.join(homeDir, '.local', 'share', 'opencode', 'opencode.db');
+    createOpenCodeMessageDb(dbPath, [
+      { id: 'sf-1', sessionId: 'sf-s1', createdMs: day2Ms, input: 1200, output: 300 }
+    ]);
+
+    const cache = new NativeHistoricalUsageCache();
+    const workerSpy = spyOnWorkerSpawns();
+    const [res30, res7] = await Promise.all([
+      readOpenCodeHistoricalUsage({
+        kind: 'opencode',
+        windowStartMs: window30StartMs,
+        windowEndMs: nowMs,
+        knownWorkbenchSessionIds: new Set(),
+        homeDir,
+        env: {},
+        cache,
+        cacheHorizonStartMs: horizon90StartMs
+      }),
+      readOpenCodeHistoricalUsage({
+        kind: 'opencode',
+        windowStartMs: window7StartMs,
+        windowEndMs: nowMs,
+        knownWorkbenchSessionIds: new Set(),
+        homeDir,
+        env: {},
+        cache,
+        cacheHorizonStartMs: horizon90StartMs
+      })
+    ]);
+
+    expect(res30).toHaveLength(1);
+    expect(res7).toHaveLength(1);
+    expect(workerSpy).toHaveBeenCalledTimes(1);
+    expect(cache.getStats().sqliteWorkerSpawns).toBe(1);
+    expect(cache.getStats().sqliteCoalesced).toBe(1);
+    cache.close();
+
+    // Immediate close() while a cold worker scan is in flight resolves cleanly without hanging/rejecting
+    const closingCache = new NativeHistoricalUsageCache();
+    const inFlight = readOpenCodeHistoricalUsage({
+      kind: 'opencode',
+      windowStartMs: window30StartMs,
+      windowEndMs: nowMs,
+      knownWorkbenchSessionIds: new Set(),
+      homeDir,
+      env: {},
+      cache: closingCache,
+      cacheHorizonStartMs: horizon90StartMs
+    });
+    closingCache.close();
+    await expect(inFlight).resolves.toEqual([]);
+  });
+
+  it('RUX3-04: filters Antigravity records to window before cross-directory step deduplication', async () => {
+    const homeDir = trackedDir('workbench-rux3-r2-04-');
+    const cliBrain = path.join(homeDir, '.gemini', 'antigravity-cli', 'brain');
+    const desktopBrain = path.join(homeDir, '.gemini', 'antigravity', 'brain');
+
+    const nowMs = Date.parse('2026-12-04T12:00:00.000Z');
+    const window7StartMs = Date.parse('2026-11-28T00:00:00.000Z');
+    const day2Iso = '2026-12-02T12:00:00.000Z';
+    const day20Iso = '2026-11-14T12:00:00.000Z';
+
+    // Desktop copy has NEWER file mtime (sorted first!) but step_index 1 has an OUT-OF-WINDOW created_at (20d ago)
+    writeTranscript(
+      desktopBrain,
+      'conv-cross-time',
+      [
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          status: 'DONE',
+          created_at: day20Iso,
+          model: 'gemini-4-neon-xhigh',
+          input_tokens: 999,
+          output_tokens: 1
+        })
+      ],
+      new Date('2026-12-04T11:00:00.000Z')
+    );
+
+    // CLI copy has OLDER file mtime (sorted second!) and step_index 1 has an IN-WINDOW created_at (2d ago)
+    writeTranscript(
+      cliBrain,
+      'conv-cross-time',
+      [
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          status: 'DONE',
+          created_at: day2Iso,
+          model: 'gemini-4-neon-xhigh',
+          input_tokens: 500,
+          cache_read_tokens: 300,
+          output_tokens: 100
+        })
+      ],
+      new Date('2026-12-03T11:00:00.000Z')
+    );
+
+    const res7 = await readNativeHistoricalUsage({
+      kind: 'antigravity',
+      windowStartMs: window7StartMs,
+      windowEndMs: nowMs,
+      knownWorkbenchSessionIds: new Set(),
+      homeDir,
+      env: {}
+    });
+
+    expect(res7.records).toHaveLength(1);
+    expect(res7.records[0]).toMatchObject({
+      sessionId: 'conv-cross-time',
+      providerId: 'google',
+      modelId: 'gemini-4-neon-xhigh',
+      inputTokens: 800,
+      outputTokens: 100,
+      cacheReadTokens: 300
+    });
+  });
+
+  it('RUX3-05: does not cache transient EACCES read failures for JSONL or legacy JSON and recovers with unchanged fingerprint', async () => {
+    if (typeof process.getuid === 'function' && process.getuid() === 0) {
+      return;
+    }
+    const homeDir = trackedDir('workbench-rux3-r2-05-');
+    const nowMs = Date.parse('2026-12-04T12:00:00.000Z');
+    const day2Iso = '2026-12-02T12:00:00.000Z';
+    const day2Date = new Date(day2Iso);
+    const windowStartMs = Date.parse('2026-11-05T00:00:00.000Z');
+    const horizonStartMs = Date.parse('2026-09-06T00:00:00.000Z');
+
+    const agyFile = writeTranscript(
+      path.join(homeDir, '.gemini', 'antigravity-cli', 'brain'),
+      'conv-eacces',
+      [
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          status: 'DONE',
+          created_at: day2Iso,
+          model: 'gemini-4-neon-xhigh',
+          input_tokens: 400,
+          cache_read_tokens: 600,
+          output_tokens: 100
+        })
+      ],
+      day2Date
+    );
+
+    const legacyDir = path.join(homeDir, '.local', 'share', 'opencode', 'storage', 'message', 'leg-eacces');
+    mkdirSync(legacyDir, { recursive: true });
+    const legacyFile = path.join(legacyDir, 'msg-1.json');
+    writeFileSync(
+      legacyFile,
+      JSON.stringify({
+        role: 'assistant',
+        sessionID: 'leg-eacces',
+        providerID: 'opencode-go',
+        modelID: 'deepseek-v4.1-flash',
+        time: { completed: Date.parse(day2Iso) },
+        tokens: { input: 250, output: 50 }
+      })
+    );
+    utimesSync(legacyFile, day2Date, day2Date);
+
+    const agyStatBefore = fsSync.lstatSync(agyFile);
+    const legStatBefore = fsSync.lstatSync(legacyFile);
+
+    const cache = new NativeHistoricalUsageCache();
+    try {
+      // Make both files unreadable (EACCES) while keeping (mtimeMs, size, ino) identical
+      chmodSync(agyFile, 0o000);
+      chmodSync(legacyFile, 0o000);
+
+      const agyFailed = await readNativeHistoricalUsage({
+        kind: 'antigravity',
+        windowStartMs,
+        windowEndMs: nowMs,
+        knownWorkbenchSessionIds: new Set(),
+        homeDir,
+        env: {},
+        cache,
+        cacheHorizonStartMs: horizonStartMs
+      });
+      const legFailed = await readNativeHistoricalUsage({
+        kind: 'opencode',
+        windowStartMs,
+        windowEndMs: nowMs,
+        knownWorkbenchSessionIds: new Set(),
+        homeDir,
+        env: {},
+        cache,
+        cacheHorizonStartMs: horizonStartMs
+      });
+      expect(agyFailed.records).toHaveLength(0);
+      expect(legFailed.records).toHaveLength(0);
+      expect(cache.getStats().cachedFiles).toBe(0); // transient failures must NOT populate cache!
+
+      // Restore read permission with exact same (mtimeMs, size, ino)
+      chmodSync(agyFile, 0o644);
+      chmodSync(legacyFile, 0o644);
+      const agyStatAfter = fsSync.lstatSync(agyFile);
+      const legStatAfter = fsSync.lstatSync(legacyFile);
+      expect({ mtimeMs: agyStatAfter.mtimeMs, size: agyStatAfter.size, ino: agyStatAfter.ino }).toEqual({
+        mtimeMs: agyStatBefore.mtimeMs,
+        size: agyStatBefore.size,
+        ino: agyStatBefore.ino
+      });
+      expect({ mtimeMs: legStatAfter.mtimeMs, size: legStatAfter.size, ino: legStatAfter.ino }).toEqual({
+        mtimeMs: legStatBefore.mtimeMs,
+        size: legStatBefore.size,
+        ino: legStatBefore.ino
+      });
+
+      // Next read recovers immediately even though fingerprint did not change!
+      const agyRecovered = await readNativeHistoricalUsage({
+        kind: 'antigravity',
+        windowStartMs,
+        windowEndMs: nowMs,
+        knownWorkbenchSessionIds: new Set(),
+        homeDir,
+        env: {},
+        cache,
+        cacheHorizonStartMs: horizonStartMs
+      });
+      const legRecovered = await readNativeHistoricalUsage({
+        kind: 'opencode',
+        windowStartMs,
+        windowEndMs: nowMs,
+        knownWorkbenchSessionIds: new Set(),
+        homeDir,
+        env: {},
+        cache,
+        cacheHorizonStartMs: horizonStartMs
+      });
+      expect(agyRecovered.records).toHaveLength(1);
+      expect(agyRecovered.records[0]!.inputTokens + agyRecovered.records[0]!.outputTokens).toBe(1100);
+      expect(legRecovered.records).toHaveLength(1);
+      expect(legRecovered.records[0]!.inputTokens + legRecovered.records[0]!.outputTokens).toBe(300);
+      expect(cache.getStats().cachedFiles).toBe(2);
+    } finally {
+      try {
+        chmodSync(agyFile, 0o644);
+      } catch {
+        // ignore
+      }
+      try {
+        chmodSync(legacyFile, 0o644);
+      } catch {
+        // ignore
+      }
+      cache.close();
     }
   });
 });
