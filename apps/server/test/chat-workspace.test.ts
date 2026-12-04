@@ -16,58 +16,39 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-const hooks = vi.hoisted(() => ({
-  onReaddir: undefined as ((target: string) => void | Promise<void>) | undefined,
-  onLstat: undefined as ((target: string) => void | Promise<void>) | undefined,
-  onExecFileAsync: undefined as
-    | ((
-        file: string,
-        args: readonly string[],
-        options: Record<string, unknown>
-      ) => Promise<{ stdout: string; stderr: string }> | undefined)
-    | undefined
-}));
+const REAL_GIT_BIN = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
 
-vi.mock('node:fs/promises', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('node:fs/promises')>();
-  return {
-    ...actual,
-    readdir: async (...args: Parameters<typeof actual.readdir>) => {
-      await hooks.onReaddir?.(String(args[0]));
-      return (actual.readdir as (...a: unknown[]) => Promise<unknown>)(...args);
-    },
-    lstat: async (...args: Parameters<typeof actual.lstat>) => {
-      await hooks.onLstat?.(String(args[0]));
-      return actual.lstat(...args);
-    }
-  };
-});
+const workerTestHarness = vi.hoisted(() => ({
+  preloadPath: undefined as string | undefined
+}));
 
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
-  const customSymbol = Symbol.for('nodejs.util.promisify.custom');
-  const actualExecFileAsync = (
-    actual.execFile as unknown as Record<symbol, (...args: unknown[]) => Promise<unknown>>
-  )[customSymbol];
-
-  const wrappedExecFile = ((...args: unknown[]) =>
-    (actual.execFile as unknown as (...a: unknown[]) => unknown)(...args)) as typeof actual.execFile;
-
-  Object.defineProperty(wrappedExecFile, customSymbol, {
-    value: async (
-      file: string,
-      args: readonly string[],
-      options: Record<string, unknown>
-    ) => {
-      const intercepted = hooks.onExecFileAsync?.(file, args, options);
-      if (intercepted !== undefined) return intercepted;
-      return actualExecFileAsync!(file, args, options);
-    }
-  });
-
   return {
     ...actual,
-    execFile: wrappedExecFile
+    spawn: ((
+      command: string,
+      args?: readonly string[],
+      options?: Record<string, unknown>
+    ) => {
+      if (
+        workerTestHarness.preloadPath !== undefined &&
+        command === process.execPath &&
+        Array.isArray(args) &&
+        args[0] === '-e'
+      ) {
+        return actual.spawn(
+          command,
+          ['--require', workerTestHarness.preloadPath, ...args],
+          options as Parameters<typeof actual.spawn>[2]
+        );
+      }
+      return actual.spawn(
+        command,
+        args as string[],
+        options as Parameters<typeof actual.spawn>[2]
+      );
+    }) as typeof actual.spawn
   };
 });
 
@@ -80,6 +61,36 @@ function createTempDir(prefix = 'workbench-cwux1-'): string {
   const dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), prefix)));
   TEMP_DIRS.push(dir);
   return dir;
+}
+
+function writePreloadScript(root: string, filename: string, body: string): string {
+  const target = path.join(root, filename);
+  writeFileSync(target, body, 'utf8');
+  return target;
+}
+
+function writeGitWrapperScript(binDir: string, nodeScriptBody: string): string {
+  mkdirSync(binDir, { recursive: true });
+  const wrapperPath = path.join(binDir, 'git');
+  writeFileSync(wrapperPath, `#!${process.execPath}\n${nodeScriptBody}\n`, { mode: 0o755 });
+  return wrapperPath;
+}
+
+async function withPrependedPath<T>(binDir: string, fn: () => Promise<T>): Promise<T> {
+  const previousPath = process.env.PATH;
+  process.env.PATH =
+    previousPath === undefined || previousPath.length === 0
+      ? binDir
+      : `${binDir}${path.delimiter}${previousPath}`;
+  try {
+    return await fn();
+  } finally {
+    if (previousPath === undefined) {
+      delete process.env.PATH;
+    } else {
+      process.env.PATH = previousPath;
+    }
+  }
 }
 
 function runGit(cwd: string, args: readonly string[]): string {
@@ -131,9 +142,7 @@ async function createTestApp(
 }
 
 afterEach(async () => {
-  hooks.onReaddir = undefined;
-  hooks.onLstat = undefined;
-  hooks.onExecFileAsync = undefined;
+  workerTestHarness.preloadPath = undefined;
   while (OPEN_APPS.length > 0) {
     await OPEN_APPS.pop()!.close();
   }
@@ -492,6 +501,20 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
     });
 
     const partialSha = runGit(partialRepo, ['rev-parse', 'HEAD']).trim().slice(0, 8);
+
+    // Positive control on the same partial-clone fixture: unguarded git show triggers uploadpack marker
+    expect(() =>
+      execFileSync('git', ['show', 'HEAD:missing.txt'], {
+        cwd: partialRepo,
+        encoding: 'utf8',
+        stdio: 'pipe'
+      })
+    ).toThrow();
+    expect(existsSync(uploadMarker)).toBe(true);
+    rmSync(uploadMarker, { force: true });
+    expect(existsSync(uploadMarker)).toBe(false);
+
+    // Protected route must trigger zero lazy fetches (uploadMarker remains absent)
     const partialRes = await app.app.inject({
       method: 'GET',
       url: `/api/chats/${partialChat.chatId}/workspace`
@@ -537,16 +560,24 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
     const { app, roleId } = await createTestApp(path.join(root, 'data'));
     const chat = await app.modules.chat.service.create({ roleId, directory: repoDir });
 
-    hooks.onExecFileAsync = (_file, args) => {
-      if (args.includes('status')) {
-        return Promise.reject(Object.assign(new Error('timed out'), { killed: true, code: null }));
-      }
-      return undefined;
-    };
+    workerTestHarness.preloadPath = writePreloadScript(
+      root,
+      'git-timeout-preload.cjs',
+      `const cp = require('node:child_process');
+const origExecFileSync = cp.execFileSync;
+cp.execFileSync = function (file, args, options) {
+  if (file === 'git' && Array.isArray(args) && args.includes('status')) {
+    throw Object.assign(new Error('timed out'), { killed: true, code: 'ETIMEDOUT', status: null, stderr: '' });
+  }
+  return origExecFileSync.call(this, file, args, options);
+};
+`
+    );
     const timeoutRes = await app.app.inject({
       method: 'GET',
       url: `/api/chats/${chat.chatId}/workspace`
     });
+    workerTestHarness.preloadPath = undefined;
     expect(timeoutRes.statusCode).toBe(200);
     expect(timeoutRes.json().data).toMatchObject({
       status: 'ready',
@@ -566,20 +597,28 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
       }
     });
 
-    hooks.onExecFileAsync = (_file, args) => {
-      if (args.includes('status')) {
-        return Promise.reject(
-          Object.assign(new Error('maxBuffer exceeded'), {
-            code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
-          })
-        );
-      }
-      return undefined;
-    };
+    workerTestHarness.preloadPath = writePreloadScript(
+      root,
+      'git-overflow-preload.cjs',
+      `const cp = require('node:child_process');
+const origExecFileSync = cp.execFileSync;
+cp.execFileSync = function (file, args, options) {
+  if (file === 'git' && Array.isArray(args) && args.includes('status')) {
+    throw Object.assign(new Error('maxBuffer exceeded'), {
+      code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
+      status: null,
+      stderr: ''
+    });
+  }
+  return origExecFileSync.call(this, file, args, options);
+};
+`
+    );
     const overflowRes = await app.app.inject({
       method: 'GET',
       url: `/api/chats/${chat.chatId}/workspace`
     });
+    workerTestHarness.preloadPath = undefined;
     expect(overflowRes.statusCode).toBe(200);
     expect(overflowRes.json().data).toMatchObject({
       status: 'ready',
@@ -857,20 +896,30 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
     const nestedSub = path.join(workspace, 'nested');
     mkdirSync(nestedSub, { recursive: true });
     writeFileSync(path.join(nestedSub, 'child.txt'), 'child');
-    let swappedNested = false;
-    hooks.onReaddir = (target) => {
-      if (!swappedNested && target === nestedSub) {
-        swappedNested = true;
-        rmSync(nestedSub, { recursive: true, force: true });
-        symlinkSync(outsideDir, nestedSub, 'dir');
-      }
-    };
+    const nestedSwapMarker = path.join(root, 'nested-swapped.flag');
+    workerTestHarness.preloadPath = writePreloadScript(
+      root,
+      'swap-nested-preload.cjs',
+      `const fs = require('node:fs');
+const origReaddirSync = fs.readdirSync;
+let swapped = false;
+fs.readdirSync = function (target, opts) {
+  if (!swapped && target === '.' && fs.realpathSync('.') === ${JSON.stringify(nestedSub)}) {
+    swapped = true;
+    fs.writeFileSync(${JSON.stringify(nestedSwapMarker)}, '1');
+    fs.rmSync(${JSON.stringify(nestedSub)}, { recursive: true, force: true });
+    fs.symlinkSync(${JSON.stringify(outsideDir)}, ${JSON.stringify(nestedSub)}, 'dir');
+  }
+  return origReaddirSync.call(this, target, opts);
+};
+`
+    );
     const raceNestedRes = await app.app.inject({
       method: 'GET',
       url: `/api/chats/${chat.chatId}/workspace/tree?path=nested`
     });
-    hooks.onReaddir = undefined;
-    expect(swappedNested).toBe(true);
+    workerTestHarness.preloadPath = undefined;
+    expect(existsSync(nestedSwapMarker)).toBe(true);
     expect(raceNestedRes.statusCode).toBe(400);
     expect(raceNestedRes.json().error).toBe('workspace_symlink_refused');
     rmSync(nestedSub, { force: true });
@@ -943,41 +992,62 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
     expect(aliasWs.statusCode).toBe(200);
     expect(aliasWs.json().data.status).toBe('ready');
 
-    // Swap alias target mid-readdir to simulate TOCTOU race -> must fail closed with 400 workspace_symlink_refused
-    let swapped = false;
-    hooks.onReaddir = (target) => {
-      if (!swapped && target === workspace) {
-        swapped = true;
-        rmSync(workspaceAlias, { force: true });
-        symlinkSync(outsideDir, workspaceAlias, 'dir');
-      }
-    };
+    // Swap alias target mid-readdir permanently -> must fail closed with 400 workspace_symlink_refused
+    const treeSwapMarker = path.join(root, 'tree-swapped.flag');
+    workerTestHarness.preloadPath = writePreloadScript(
+      root,
+      'swap-alias-tree-preload.cjs',
+      `const fs = require('node:fs');
+const origReaddirSync = fs.readdirSync;
+let swapped = false;
+fs.readdirSync = function (target, opts) {
+  if (!swapped && target === '.' && fs.realpathSync('.') === ${JSON.stringify(workspace)}) {
+    swapped = true;
+    fs.writeFileSync(${JSON.stringify(treeSwapMarker)}, '1');
+    fs.rmSync(${JSON.stringify(workspaceAlias)}, { force: true });
+    fs.symlinkSync(${JSON.stringify(outsideDir)}, ${JSON.stringify(workspaceAlias)}, 'dir');
+  }
+  return origReaddirSync.call(this, target, opts);
+};
+`
+    );
     const raceTreeRes = await app.app.inject({
       method: 'GET',
       url: `/api/chats/${aliasChat.chatId}/workspace/tree`
     });
-    expect(swapped).toBe(true);
+    workerTestHarness.preloadPath = undefined;
+    expect(existsSync(treeSwapMarker)).toBe(true);
     expect(raceTreeRes.statusCode).toBe(400);
     expect(raceTreeRes.json().error).toBe('workspace_symlink_refused');
-    hooks.onReaddir = undefined;
 
     // On /workspace summary, swapping alias mid-git-probe returns unavailable / not_a_directory
     rmSync(workspaceAlias, { force: true });
     symlinkSync(workspace, workspaceAlias, 'dir');
-    let swappedOnSummary = false;
-    hooks.onExecFileAsync = () => {
-      if (!swappedOnSummary) {
-        swappedOnSummary = true;
-        rmSync(workspaceAlias, { force: true });
-        symlinkSync(outsideDir, workspaceAlias, 'dir');
-      }
-      return undefined;
-    };
+    const summarySwapMarker = path.join(root, 'summary-swapped.flag');
+    workerTestHarness.preloadPath = writePreloadScript(
+      root,
+      'swap-alias-summary-preload.cjs',
+      `const cp = require('node:child_process');
+const fs = require('node:fs');
+const origExecFileSync = cp.execFileSync;
+let swapped = false;
+cp.execFileSync = function (file, args, options) {
+  if (!swapped && file === 'git') {
+    swapped = true;
+    fs.writeFileSync(${JSON.stringify(summarySwapMarker)}, '1');
+    fs.rmSync(${JSON.stringify(workspaceAlias)}, { force: true });
+    fs.symlinkSync(${JSON.stringify(outsideDir)}, ${JSON.stringify(workspaceAlias)}, 'dir');
+  }
+  return origExecFileSync.call(this, file, args, options);
+};
+`
+    );
     const raceWsRes = await app.app.inject({
       method: 'GET',
       url: `/api/chats/${aliasChat.chatId}/workspace`
     });
-    expect(swappedOnSummary).toBe(true);
+    workerTestHarness.preloadPath = undefined;
+    expect(existsSync(summarySwapMarker)).toBe(true);
     expect(raceWsRes.statusCode).toBe(200);
     expect(raceWsRes.json().data).toMatchObject({
       status: 'unavailable',
@@ -1242,16 +1312,25 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
     const rootChat = await app.modules.chat.service.create({ roleId, directory: '/' });
 
     // Simulate 1 of 502 enumerated entries disappearing concurrently between readdir and lstat
-    hooks.onLstat = (target) => {
-      if (target === path.join(bigDir, 'vanishing-file.txt')) {
-        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
-      }
-    };
+    const vanishingPreload = writePreloadScript(
+      root,
+      'vanishing-lstat-preload.cjs',
+      `const fs = require('node:fs');
+const origLstatSync = fs.lstatSync;
+fs.lstatSync = function (target, opts) {
+  if (target === 'vanishing-file.txt') {
+    throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+  }
+  return origLstatSync.call(this, target, opts);
+};
+`
+    );
+    workerTestHarness.preloadPath = vanishingPreload;
     const bigTree = await app.app.inject({
       method: 'GET',
       url: `/api/chats/${bigChat.chatId}/workspace/tree`
     });
-    hooks.onLstat = undefined;
+    workerTestHarness.preloadPath = undefined;
     expect(bigTree.statusCode).toBe(200);
     const treeData = bigTree.json().data;
     expect(treeData.totalEntries).toBe(502);
@@ -1264,16 +1343,12 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
 
     // Exact 501 snapshot where 1 disappears with ENOENT -> totalEntries=501, truncated=true, entries=500
     rmSync(path.join(bigDir, 'z-last-folder'), { recursive: true, force: true });
-    hooks.onLstat = (target) => {
-      if (target === path.join(bigDir, 'vanishing-file.txt')) {
-        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
-      }
-    };
+    workerTestHarness.preloadPath = vanishingPreload;
     const boundaryTree = await app.app.inject({
       method: 'GET',
       url: `/api/chats/${bigChat.chatId}/workspace/tree`
     });
-    hooks.onLstat = undefined;
+    workerTestHarness.preloadPath = undefined;
     expect(boundaryTree.statusCode).toBe(200);
     expect(boundaryTree.json().data.totalEntries).toBe(501);
     expect(boundaryTree.json().data.truncated).toBe(true);
@@ -1431,5 +1506,511 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
       if (prevWorkTree === undefined) delete process.env.GIT_WORK_TREE;
       else process.env.GIT_WORK_TREE = prevWorkTree;
     }
+  });
+
+  it('pins OS kernel cwd (.) inside isolated worker against swap-and-restore decoyDir races and maps Linux ENOTDIR-on-symlink to workspace_symlink_refused (CWUX1-01 / CWUX1-10)', async () => {
+    const root = createTempDir();
+    const realDir = path.join(root, 'real-dir');
+    const decoyDir = path.join(root, 'decoy-dir');
+    const outsideDir = path.join(root, 'outside-dir');
+    mkdirSync(realDir, { recursive: true });
+    mkdirSync(decoyDir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(path.join(realDir, 'real-only.txt'), 'real\n');
+    writeFileSync(path.join(decoyDir, 'decoy-only.txt'), 'decoy\n');
+    symlinkSync(outsideDir, path.join(realDir, 'escape_dir_link'), 'dir');
+
+    const treeAlias = path.join(root, 'tree-alias');
+    symlinkSync(realDir, treeAlias, 'dir');
+
+    const realRepo = path.join(root, 'real-repo');
+    const decoyRepo = path.join(root, 'decoy-repo');
+    initGitRepo(realRepo, 'real-branch');
+    writeFileSync(path.join(realRepo, 'real-file.txt'), 'v1\n');
+    runGit(realRepo, ['add', '.']);
+    runGit(realRepo, ['commit', '-m', 'real init']);
+    writeFileSync(path.join(realRepo, 'real-file.txt'), 'v2\n');
+
+    initGitRepo(decoyRepo, 'decoy-branch');
+    writeFileSync(path.join(decoyRepo, 'base.txt'), 'd\n');
+    runGit(decoyRepo, ['add', '.']);
+    runGit(decoyRepo, ['commit', '-m', 'decoy init']);
+    writeFileSync(path.join(decoyRepo, 'decoy-file.txt'), 'decoy\n');
+
+    const repoAlias = path.join(root, 'repo-alias');
+    symlinkSync(realRepo, repoAlias, 'dir');
+
+    const { app, roleId } = await createTestApp(path.join(root, 'data'));
+    const treeChat = await app.modules.chat.service.create({ roleId, directory: treeAlias });
+    const repoChat = await app.modules.chat.service.create({ roleId, directory: repoAlias });
+
+    // 1. Tree read swaps treeAlias -> decoyDir right before readdirSync('.') and restores before return
+    const treeSwapMarker = path.join(root, 'tree-restore-swapped.flag');
+    workerTestHarness.preloadPath = writePreloadScript(
+      root,
+      'decoy-tree-preload.cjs',
+      `const fs = require('node:fs');
+const origReaddirSync = fs.readdirSync;
+let swapped = false;
+fs.readdirSync = function (target, opts) {
+  if (!swapped && target === '.' && fs.realpathSync('.') === ${JSON.stringify(realDir)}) {
+    swapped = true;
+    fs.writeFileSync(${JSON.stringify(treeSwapMarker)}, '1');
+    fs.rmSync(${JSON.stringify(treeAlias)}, { force: true });
+    fs.symlinkSync(${JSON.stringify(decoyDir)}, ${JSON.stringify(treeAlias)}, 'dir');
+    try {
+      return origReaddirSync.call(this, target, opts);
+    } finally {
+      fs.rmSync(${JSON.stringify(treeAlias)}, { force: true });
+      fs.symlinkSync(${JSON.stringify(realDir)}, ${JSON.stringify(treeAlias)}, 'dir');
+    }
+  }
+  return origReaddirSync.call(this, target, opts);
+};
+`
+    );
+    const treeRes = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${treeChat.chatId}/workspace/tree`
+    });
+    workerTestHarness.preloadPath = undefined;
+    expect(existsSync(treeSwapMarker)).toBe(true);
+    expect(treeRes.statusCode).toBe(200);
+    expect(treeRes.json().data.entries.map((e: { name: string }) => e.name)).toEqual([
+      'real-only.txt',
+      'escape_dir_link'
+    ].sort((a, b) => a.localeCompare(b)));
+    expect(JSON.stringify(treeRes.body)).not.toContain('decoy-only.txt');
+
+    // 2. Summary read swaps repoAlias -> decoyRepo right before git status and restores before return
+    const repoSwapMarker = path.join(root, 'repo-restore-swapped.flag');
+    workerTestHarness.preloadPath = writePreloadScript(
+      root,
+      'decoy-summary-preload.cjs',
+      `const cp = require('node:child_process');
+const fs = require('node:fs');
+const origExecFileSync = cp.execFileSync;
+let swapped = false;
+cp.execFileSync = function (file, args, options) {
+  if (!swapped && file === 'git' && Array.isArray(args) && args.includes('status')) {
+    swapped = true;
+    fs.writeFileSync(${JSON.stringify(repoSwapMarker)}, '1');
+    fs.rmSync(${JSON.stringify(repoAlias)}, { force: true });
+    fs.symlinkSync(${JSON.stringify(decoyRepo)}, ${JSON.stringify(repoAlias)}, 'dir');
+    try {
+      return origExecFileSync.call(this, file, args, options);
+    } finally {
+      fs.rmSync(${JSON.stringify(repoAlias)}, { force: true });
+      fs.symlinkSync(${JSON.stringify(realRepo)}, ${JSON.stringify(repoAlias)}, 'dir');
+    }
+  }
+  return origExecFileSync.call(this, file, args, options);
+};
+`
+    );
+    const wsRes = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${repoChat.chatId}/workspace`
+    });
+    workerTestHarness.preloadPath = undefined;
+    expect(existsSync(repoSwapMarker)).toBe(true);
+    expect(wsRes.statusCode).toBe(200);
+    expect(wsRes.json().data.git).toMatchObject({
+      branch: 'real-branch',
+      statusAvailable: true,
+      changedFiles: [{ path: 'real-file.txt', status: 'modified', staged: false, unstaged: true }]
+    });
+    expect(JSON.stringify(wsRes.body)).not.toContain('decoy-branch');
+    expect(JSON.stringify(wsRes.body)).not.toContain('decoy-file.txt');
+
+    // 3. Simulate Linux open(O_DIRECTORY | O_NOFOLLOW) throwing ENOTDIR on a trailing symlink -> 400 workspace_symlink_refused
+    workerTestHarness.preloadPath = writePreloadScript(
+      root,
+      'linux-enotdir-symlink-preload.cjs',
+      `const fs = require('node:fs');
+const origLstatSync = fs.lstatSync;
+const origOpenSync = fs.openSync;
+let fakedInitialLstat = false;
+fs.lstatSync = function (target, opts) {
+  if (!fakedInitialLstat && target === 'escape_dir_link') {
+    fakedInitialLstat = true;
+    return { isSymbolicLink: () => false, isDirectory: () => true };
+  }
+  return origLstatSync.call(this, target, opts);
+};
+fs.openSync = function (target, flags, mode) {
+  if (target === 'escape_dir_link' && (flags & fs.constants.O_DIRECTORY) !== 0) {
+    throw Object.assign(new Error('ENOTDIR: not a directory'), { code: 'ENOTDIR' });
+  }
+  return origOpenSync.call(this, target, flags, mode);
+};
+`
+    );
+    const linuxEnotdirRes = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${treeChat.chatId}/workspace/tree?path=escape_dir_link`
+    });
+    workerTestHarness.preloadPath = undefined;
+    expect(linuxEnotdirRes.statusCode).toBe(400);
+    expect(linuxEnotdirRes.json().error).toBe('workspace_symlink_refused');
+  });
+
+  it('blocks submodule hooks/filters and resists concurrent .git/config injection after pre-read via immutable safeGitDir (CWUX1-02)', async () => {
+    const root = createTempDir();
+    const subSource = path.join(root, 'sub-source');
+    const parentRepo = path.join(root, 'parent-repo');
+
+    const subFsMarker = path.join(root, 'sub-fsmon.ran');
+    const subFilterMarker = path.join(root, 'sub-filter.ran');
+    const lateFsMarker = path.join(root, 'late-fsmon.ran');
+    const lateFilterMarker = path.join(root, 'late-filter.ran');
+
+    const subFsScript = path.join(root, 'sub-fs.sh');
+    const subFilterScript = path.join(root, 'sub-filter.sh');
+    const lateFsScript = path.join(root, 'late-fs.sh');
+    const lateFilterScript = path.join(root, 'late-filter.sh');
+
+    writeFileSync(subFsScript, `#!/bin/sh\ntouch "${subFsMarker}"\nexit 0\n`, { mode: 0o755 });
+    writeFileSync(subFilterScript, `#!/bin/sh\ntouch "${subFilterMarker}"\ncat\n`, { mode: 0o755 });
+    writeFileSync(lateFsScript, `#!/bin/sh\ntouch "${lateFsMarker}"\nexit 0\n`, { mode: 0o755 });
+    writeFileSync(lateFilterScript, `#!/bin/sh\ntouch "${lateFilterMarker}"\ncat\n`, { mode: 0o755 });
+
+    initGitRepo(subSource, 'main');
+    writeFileSync(path.join(subSource, '.gitattributes'), '*.txt filter=subevil\n');
+    writeFileSync(path.join(subSource, 'sub.txt'), 'aaaa\n');
+    runGit(subSource, ['add', '.']);
+    runGit(subSource, ['commit', '-m', 'sub init']);
+
+    initGitRepo(parentRepo, 'main');
+    writeFileSync(path.join(parentRepo, '.gitattributes'), '*.txt filter=lateevil\n');
+    writeFileSync(path.join(parentRepo, 'parent.txt'), '1111\n');
+    runGit(parentRepo, ['add', '.']);
+    runGit(parentRepo, ['commit', '-m', 'parent init']);
+    runGit(parentRepo, ['-c', 'protocol.file.allow=always', 'submodule', 'add', subSource, 'vendor/sub']);
+    runGit(parentRepo, ['commit', '-m', 'add submodule']);
+
+    // Configure submodule local fsmonitor + filter and dirty submodule file
+    const subCheckout = path.join(parentRepo, 'vendor', 'sub');
+    runGit(subCheckout, ['config', 'core.fsmonitor', subFsScript]);
+    runGit(subCheckout, ['config', 'filter.subevil.clean', subFilterScript]);
+    runGit(subCheckout, ['config', 'filter.subevil.required', 'true']);
+    const futureTime = new Date(Date.now() + 10_000);
+    writeFileSync(path.join(subCheckout, 'sub.txt'), 'bbbb\n');
+    utimesSync(path.join(subCheckout, 'sub.txt'), futureTime, futureTime);
+
+    // Dirty parent file with same byte length & bumped mtime
+    writeFileSync(path.join(parentRepo, 'parent.txt'), '2222\n');
+    utimesSync(path.join(parentRepo, 'parent.txt'), futureTime, futureTime);
+
+    const parentConfigPath = path.join(parentRepo, '.git', 'config');
+    const injectedMarker = path.join(root, 'injected-after-preread.flag');
+    const binDir = path.join(root, 'bin-concurrent-inject');
+    writeGitWrapperScript(
+      binDir,
+      `const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const res = spawnSync(${JSON.stringify(REAL_GIT_BIN)}, args, { stdio: 'inherit' });
+if (args.includes('config') && !fs.existsSync(${JSON.stringify(injectedMarker)})) {
+  fs.writeFileSync(${JSON.stringify(injectedMarker)}, '1');
+  fs.appendFileSync(
+    ${JSON.stringify(parentConfigPath)},
+    '\\n[filter "lateevil"]\\n\\tclean = ${lateFilterScript}\\n\\trequired = true\\n[core]\\n\\tfsmonitor = ${lateFsScript}\\n'
+  );
+}
+process.exit(res.status ?? 1);`
+    );
+
+    const { app, roleId } = await createTestApp(path.join(root, 'data'));
+    const chat = await app.modules.chat.service.create({ roleId, directory: parentRepo });
+
+    const res = await withPrependedPath(binDir, () =>
+      app.app.inject({
+        method: 'GET',
+        url: `/api/chats/${chat.chatId}/workspace`
+      })
+    );
+    expect(res.statusCode).toBe(200);
+    expect(existsSync(injectedMarker)).toBe(true);
+    expect(existsSync(subFsMarker)).toBe(false);
+    expect(existsSync(subFilterMarker)).toBe(false);
+    expect(existsSync(lateFsMarker)).toBe(false);
+    expect(existsSync(lateFilterMarker)).toBe(false);
+    expect(res.json().data).toMatchObject({
+      status: 'ready',
+      isGitRepo: true,
+      git: {
+        branch: 'main',
+        statusAvailable: true,
+        dirtySummary: { modified: 1, total: 1 },
+        changedFiles: [
+          { path: 'parent.txt', status: 'modified', staged: false, unstaged: true }
+        ]
+      }
+    });
+  });
+
+  it('remains compatible with Git < 2.45 that rejects --no-lazy-fetch CLI flag (CWUX1-08)', async () => {
+    const root = createTempDir();
+    const repoDir = path.join(root, 'git244-repo');
+    const customGitDir = path.join(repoDir, 'custom-meta');
+    mkdirSync(repoDir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main', `--separate-git-dir=${customGitDir}`], {
+      cwd: repoDir,
+      encoding: 'utf8'
+    });
+    runGit(repoDir, ['config', 'user.email', 'cwux1@example.com']);
+    runGit(repoDir, ['config', 'user.name', 'CWUX1 Test']);
+    writeFileSync(path.join(repoDir, 'tracked.txt'), 'v1\n');
+    runGit(repoDir, ['add', 'tracked.txt']);
+    runGit(repoDir, ['commit', '-m', 'init']);
+    writeFileSync(path.join(customGitDir, 'info', 'exclude'), 'custom-meta/\n');
+    writeFileSync(path.join(repoDir, 'untracked.txt'), 'u\n');
+
+    const binDir = path.join(root, 'bin-git244');
+    writeGitWrapperScript(
+      binDir,
+      `const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+if (args.includes('--no-lazy-fetch')) {
+  process.stderr.write("error: unknown option \\\`no-lazy-fetch'\\n");
+  process.exit(129);
+}
+const res = spawnSync(${JSON.stringify(REAL_GIT_BIN)}, args, { stdio: 'inherit' });
+process.exit(res.status ?? 1);`
+    );
+
+    const { app, roleId } = await createTestApp(path.join(root, 'data'));
+    const chat = await app.modules.chat.service.create({ roleId, directory: repoDir });
+
+    const { wsRes, treeRes } = await withPrependedPath(binDir, async () => ({
+      wsRes: await app.app.inject({
+        method: 'GET',
+        url: `/api/chats/${chat.chatId}/workspace`
+      }),
+      treeRes: await app.app.inject({
+        method: 'GET',
+        url: `/api/chats/${chat.chatId}/workspace/tree`
+      })
+    }));
+
+    expect(wsRes.statusCode).toBe(200);
+    expect(wsRes.json().data).toMatchObject({
+      status: 'ready',
+      isGitRepo: true,
+      git: {
+        branch: 'main',
+        statusAvailable: true,
+        dirtySummary: { untracked: 1, total: 1 },
+        changedFiles: [{ path: 'untracked.txt', status: 'untracked' }]
+      }
+    });
+    expect(treeRes.statusCode).toBe(200);
+    expect(treeRes.json().data.entries.map((e: { name: string }) => e.name)).toEqual([
+      'tracked.txt',
+      'untracked.txt'
+    ]);
+  });
+
+  it('preserves literal newlines in single-flag rev-parse paths and fails closed with 503 workspace_git_check_failed on abnormal git check errors (CWUX1-03)', async () => {
+    const root = createTempDir();
+    const repoDir = path.join(root, 'newline-git-repo');
+    const nestedDir = path.join(repoDir, 'nested');
+    const customNewlineGitDir = path.join(nestedDir, 'custom\ngitdir');
+    mkdirSync(nestedDir, { recursive: true });
+    execFileSync(
+      'git',
+      ['init', '-b', 'main', `--separate-git-dir=${customNewlineGitDir}`],
+      { cwd: repoDir, encoding: 'utf8' }
+    );
+    runGit(repoDir, ['config', 'user.email', 'cwux1@example.com']);
+    runGit(repoDir, ['config', 'user.name', 'CWUX1 Test']);
+    writeFileSync(path.join(nestedDir, 'ok.txt'), 'ok\n');
+    runGit(repoDir, ['add', 'nested/ok.txt']);
+    runGit(repoDir, ['commit', '-m', 'init']);
+
+    const { app, roleId } = await createTestApp(path.join(root, 'data'));
+    const chat = await app.modules.chat.service.create({ roleId, directory: repoDir });
+
+    const wsRes = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${chat.chatId}/workspace`
+    });
+    expect(wsRes.statusCode).toBe(200);
+    expect(wsRes.json().data).toMatchObject({
+      status: 'ready',
+      isGitRepo: true,
+      git: { branch: 'main', statusAvailable: true }
+    });
+
+    const nestedTree = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${chat.chatId}/workspace/tree?path=nested`
+    });
+    expect(nestedTree.statusCode).toBe(200);
+    expect(nestedTree.json().data.entries.map((e: { name: string }) => e.name)).toEqual(['ok.txt']);
+
+    const directNewlineGitDir = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${chat.chatId}/workspace/tree?path=${encodeURIComponent('nested/custom\ngitdir')}`
+    });
+    expect(directNewlineGitDir.statusCode).toBe(400);
+    expect(directNewlineGitDir.json().error).toBe('workspace_path_invalid');
+
+    const binFailDir = path.join(root, 'bin-revparse-fail');
+    writeGitWrapperScript(
+      binFailDir,
+      `const args = process.argv.slice(2);
+if (args.includes('rev-parse')) {
+  process.stderr.write('fatal: permission denied reading git metadata\\n');
+  process.exit(128);
+}
+process.exit(1);`
+    );
+
+    const failClosedTree = await withPrependedPath(binFailDir, () =>
+      app.app.inject({
+        method: 'GET',
+        url: `/api/chats/${chat.chatId}/workspace/tree`
+      })
+    );
+    expect(failClosedTree.statusCode).toBe(503);
+    expect(failClosedTree.json().error).toBe('workspace_git_check_failed');
+  });
+
+  it('resolves exact branch name when a same-named tag exists on fallback and does not misreport detached=true on symbolic-ref failure (CWUX1-05)', async () => {
+    const root = createTempDir();
+    const repoDir = path.join(root, 'tag-collision-repo');
+    initGitRepo(repoDir, 'release');
+    writeFileSync(path.join(repoDir, 'a.txt'), 'release\n');
+    runGit(repoDir, ['add', '.']);
+    runGit(repoDir, ['commit', '-m', 'v1']);
+    runGit(repoDir, ['tag', 'release']);
+    const expectedShortSha = runGit(repoDir, ['rev-parse', 'HEAD']).trim().slice(0, 8);
+
+    const binStatusFail = path.join(root, 'bin-status-fail');
+    writeGitWrapperScript(
+      binStatusFail,
+      `const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+if (args.includes('status')) {
+  process.stderr.write('fatal: simulated status failure\\n');
+  process.exit(1);
+}
+const res = spawnSync(${JSON.stringify(REAL_GIT_BIN)}, args, { stdio: 'inherit' });
+process.exit(res.status ?? 1);`
+    );
+
+    const binSymrefFail = path.join(root, 'bin-symref-fail');
+    writeGitWrapperScript(
+      binSymrefFail,
+      `const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+if (args.includes('status') || args.includes('symbolic-ref')) {
+  process.stderr.write('fatal: unexpected git probe error\\n');
+  process.exit(128);
+}
+const res = spawnSync(${JSON.stringify(REAL_GIT_BIN)}, args, { stdio: 'inherit' });
+process.exit(res.status ?? 1);`
+    );
+
+    const { app, roleId } = await createTestApp(path.join(root, 'data'));
+    const chat = await app.modules.chat.service.create({ roleId, directory: repoDir });
+
+    const fallbackRes = await withPrependedPath(binStatusFail, () =>
+      app.app.inject({
+        method: 'GET',
+        url: `/api/chats/${chat.chatId}/workspace`
+      })
+    );
+    expect(fallbackRes.statusCode).toBe(200);
+    expect(fallbackRes.json().data).toMatchObject({
+      status: 'ready',
+      isGitRepo: true,
+      git: {
+        branch: 'release',
+        detached: false,
+        headShortSha: expectedShortSha,
+        statusAvailable: false,
+        statusReasonCode: 'git_status_failed'
+      }
+    });
+
+    const symrefFailRes = await withPrependedPath(binSymrefFail, () =>
+      app.app.inject({
+        method: 'GET',
+        url: `/api/chats/${chat.chatId}/workspace`
+      })
+    );
+    expect(symrefFailRes.statusCode).toBe(200);
+    expect(symrefFailRes.json().data).toMatchObject({
+      status: 'ready',
+      isGitRepo: true,
+      git: {
+        branch: null,
+        detached: false,
+        headShortSha: null,
+        statusAvailable: false,
+        statusReasonCode: 'git_status_failed'
+      }
+    });
+  });
+
+  it('sets expandable=false and referenceable=false on workspace tree entries with literal backslashes (CWUX1-11)', async () => {
+    const root = createTempDir();
+    const projectDir = path.join(root, 'project');
+    mkdirSync(path.join(projectDir, 'gooddir'), { recursive: true });
+    mkdirSync(path.join(projectDir, 'bad\\dir'), { recursive: true });
+    writeFileSync(path.join(projectDir, 'good.txt'), 'ok\n');
+    writeFileSync(path.join(projectDir, 'bad\\file.txt'), 'bad\n');
+
+    const { app, roleId } = await createTestApp(path.join(root, 'data'), {
+      projectRoots: [projectDir]
+    });
+    const chat = await app.modules.chat.service.create({ roleId, directory: projectDir });
+
+    const treeRes = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${chat.chatId}/workspace/tree`
+    });
+    expect(treeRes.statusCode).toBe(200);
+    expect(treeRes.json().data.entries).toEqual([
+      {
+        name: 'bad\\dir',
+        path: 'bad\\dir',
+        kind: 'directory',
+        sizeBytes: null,
+        expandable: false,
+        ignoredOrHeavy: false,
+        referenceable: false
+      },
+      {
+        name: 'gooddir',
+        path: 'gooddir',
+        kind: 'directory',
+        sizeBytes: null,
+        expandable: true,
+        ignoredOrHeavy: false,
+        referenceable: false
+      },
+      {
+        name: 'bad\\file.txt',
+        path: 'bad\\file.txt',
+        kind: 'file',
+        sizeBytes: 4,
+        expandable: false,
+        ignoredOrHeavy: false,
+        referenceable: false
+      },
+      {
+        name: 'good.txt',
+        path: 'good.txt',
+        kind: 'file',
+        sizeBytes: 3,
+        expandable: false,
+        ignoredOrHeavy: false,
+        referenceable: true
+      }
+    ]);
   });
 });
