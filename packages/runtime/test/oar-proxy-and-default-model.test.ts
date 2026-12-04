@@ -1,7 +1,11 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { promises as fsPromises } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -19,7 +23,13 @@ import {
   type RuntimeDatabase,
   type RuntimeInstallation
 } from '../src/index.js';
-import { createScriptedOarAdapter, SCOPE_ID, workspace } from './oar-test-helpers.js';
+import {
+  extractProxySensitiveValues,
+  redactValueWithSecrets
+} from '../src/oar/fifo-mcp-handoff.js';
+import { createScriptedOarAdapter, SCOPE_ID, waitFor, workspace } from './oar-test-helpers.js';
+
+const execFileAsync = promisify(execFile);
 
 const tempDirs: string[] = [];
 
@@ -950,6 +960,696 @@ describe('RUX-4A: OpenCode read-only default model recognition', () => {
       expect(status.models.some((m) => m.isDefault)).toBe(false);
     } finally {
       db.close();
+    }
+  });
+});
+
+describe('RUX-4A R2 repairs: host-HTTP quota, proxy diagnostic redaction, TOCTOU identity, and loopback proof', () => {
+  it('RUX-4A-01: passes real OAR accountUsageEnvironment for factory and kimi under host proxy/TLS env while stripping unrelated secrets and failing closed on explicit proxy overrides', async () => {
+    const root = tempDir('workbench-rux4a-r2-01-');
+    const prevEnv = {
+      HTTPS_PROXY: process.env.HTTPS_PROXY,
+      HTTP_PROXY: process.env.HTTP_PROXY,
+      ALL_PROXY: process.env.ALL_PROXY,
+      NO_PROXY: process.env.NO_PROXY,
+      https_proxy: process.env.https_proxy,
+      http_proxy: process.env.http_proxy,
+      all_proxy: process.env.all_proxy,
+      no_proxy: process.env.no_proxy,
+      NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS,
+      OPENAI_API_KEY: process.env.OPENAI_API_KEY
+    };
+
+    try {
+      process.env.HTTPS_PROXY = 'http://127.0.0.1:7897';
+      delete process.env.HTTP_PROXY;
+      delete process.env.ALL_PROXY;
+      delete process.env.NO_PROXY;
+      delete process.env.https_proxy;
+      delete process.env.http_proxy;
+      delete process.env.all_proxy;
+      delete process.env.no_proxy;
+      process.env.NODE_EXTRA_CA_CERTS = path.join(root, 'corp-ca.pem');
+      process.env.OPENAI_API_KEY = 'sk-unrelated-must-be-stripped';
+
+      const fakeDroid = path.join(root, 'fake-droid');
+      writeFileSync(fakeDroid, '#!/bin/sh\necho "0.50.0"\n', { mode: 0o755 });
+      chmodSync(fakeDroid, 0o755);
+
+      const kimiDump = path.join(root, 'kimi-env.json');
+      const fakeKimi = path.join(root, 'fake-kimi');
+      writeFileSync(
+        fakeKimi,
+        [
+          '#!/usr/bin/env node',
+          'const fs = require("node:fs");',
+          `fs.writeFileSync(${JSON.stringify(kimiDump)}, JSON.stringify({`,
+          '  HTTPS_PROXY: process.env.HTTPS_PROXY ?? null,',
+          '  NO_PROXY: process.env.NO_PROXY ?? null,',
+          '  NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS ?? null,',
+          '  OPENAI_API_KEY: process.env.OPENAI_API_KEY ?? null',
+          '}));',
+          'process.exit(1);'
+        ].join('\n'),
+        { mode: 0o755 }
+      );
+      chmodSync(fakeKimi, 0o755);
+
+      const realAdapter = new DefaultOarRuntimeAdapter();
+
+      // 1. Factory without explicit proxy override: passes real OAR accountUsageEnvironment (returns reauth_required, NOT UnsupportedOptionError!)
+      const factoryEnv = resolveOarRuntimeEnvironment('factory', {
+        homeDirectory: root
+      });
+      // Subprocess env still gets loopback NO_PROXY protection
+      expect(factoryEnv.env.NO_PROXY).toBe('localhost,127.0.0.1,::1');
+      // Dedicated accountUsageEnv omits synthetic NO_PROXY
+      expect(factoryEnv.accountUsageEnv).toBeDefined();
+      expect(factoryEnv.accountUsageEnv).not.toHaveProperty('NO_PROXY');
+      expect(factoryEnv.accountUsageEnv).not.toHaveProperty('no_proxy');
+
+      const factoryUsage = await realAdapter.accountUsage(
+        'factory',
+        { kind: 'available', via: 'executable', command: fakeDroid, version: '0.50.0' },
+        { env: factoryEnv.accountUsageEnv, timeoutMs: 5_000 }
+      );
+      expect(factoryUsage?.kind).toBe('reauth_required');
+
+      // 2. Kimi without explicit proxy override: passes real OAR accountUsageEnvironment while stripping OPENAI_API_KEY
+      const kimiEnv = resolveOarRuntimeEnvironment('kimi', {
+        homeDirectory: root
+      });
+      expect(kimiEnv.accountUsageEnv).toBeDefined();
+      const kimiUsage = await realAdapter.accountUsage(
+        'kimi',
+        { kind: 'available', via: 'executable', command: fakeKimi, version: '1.5.0' },
+        { env: kimiEnv.accountUsageEnv, timeoutMs: 5_000 }
+      );
+      expect(kimiUsage?.kind).toBe('unsupported');
+      const observedKimiEnv = JSON.parse(await readFile(kimiDump, 'utf8')) as Record<
+        string,
+        string | null
+      >;
+      expect(observedKimiEnv).toEqual({
+        HTTPS_PROXY: 'http://127.0.0.1:7897',
+        NO_PROXY: null,
+        NODE_EXTRA_CA_CERTS: path.join(root, 'corp-ca.pem'),
+        OPENAI_API_KEY: null
+      });
+
+      // 3. Explicit runtimeEnvironmentOverrides proxy override is forwarded faithfully and rejected fail-closed by OAR
+      const overriddenFactoryEnv = resolveOarRuntimeEnvironment('factory', {
+        homeDirectory: root,
+        runtimeEnvironmentOverrides: {
+          factory: { HTTPS_PROXY: 'http://127.0.0.1:9999' }
+        }
+      });
+      expect(overriddenFactoryEnv.accountUsageEnv?.HTTPS_PROXY).toBe('http://127.0.0.1:9999');
+      await expect(
+        realAdapter.accountUsage(
+          'factory',
+          { kind: 'available', via: 'executable', command: fakeDroid, version: '0.50.0' },
+          { env: overriddenFactoryEnv.accountUsageEnv, timeoutMs: 5_000 }
+        )
+      ).rejects.toMatchObject({ name: 'UnsupportedOptionError' });
+
+      // 4. Explicit empty-string proxy clear is forwarded as null and rejected fail-closed by OAR
+      const clearedFactoryEnv = resolveOarRuntimeEnvironment('factory', {
+        homeDirectory: root,
+        runtimeEnvironmentOverrides: {
+          factory: { HTTPS_PROXY: '' }
+        }
+      });
+      expect(clearedFactoryEnv.accountUsageEnv?.HTTPS_PROXY).toBeNull();
+      await expect(
+        realAdapter.accountUsage(
+          'factory',
+          { kind: 'available', via: 'executable', command: fakeDroid, version: '0.50.0' },
+          { env: clearedFactoryEnv.accountUsageEnv, timeoutMs: 5_000 }
+        )
+      ).rejects.toMatchObject({ name: 'UnsupportedOptionError' });
+
+      // 5. Via OarNativeStatusService: normal host proxy succeeds (reauth_required), explicit override maps to account_usage_unavailable
+      const { db, store, runtimeId } = createStoreWithInstallation('factory', fakeDroid, 'v0.50.0');
+      try {
+        const normalStatus = await new OarNativeStatusService({
+          store,
+          dataRoot: path.join(root, 'status-normal'),
+          authorizer: new LocalOwnerRuntimeAuthorizer(),
+          homeDirectory: root,
+          oarAdapter: realAdapter
+        }).inspect({ runtimeId });
+        expect(normalStatus.accountUsage?.status).toBe('reauth_required');
+
+        const overrideStatus = await new OarNativeStatusService({
+          store,
+          dataRoot: path.join(root, 'status-override'),
+          authorizer: new LocalOwnerRuntimeAuthorizer(),
+          homeDirectory: root,
+          runtimeEnvironmentOverrides: {
+            factory: { HTTPS_PROXY: 'http://127.0.0.1:9999' }
+          },
+          oarAdapter: realAdapter
+        }).inspect({ runtimeId });
+        expect(overrideStatus.accountUsage).toEqual({
+          status: 'unavailable',
+          reasonCode: 'account_usage_unavailable',
+          windows: []
+        });
+      } finally {
+        db.close();
+      }
+    } finally {
+      for (const [key, value] of Object.entries(prevEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  it('RUX-4A-02: redacts username-only proxy URLs and short proxy passwords across adapter diagnostics, session streams, and execution terminal events', async () => {
+    const root = tempDir('workbench-rux4a-r2-02-');
+    const ws = workspace(root);
+    const usernameOnlyProxy = 'http://proxy_tok_only@127.0.0.1:7897';
+    const shortPasswordProxy = 'http://alice:p9x4@127.0.0.1:7897';
+
+    // 1. DefaultOarRuntimeAdapter.authStatus redacts username-only & short-password proxy leaks in returned diagnostics
+    const fakeAgy = path.join(root, 'fake-agy-leak');
+    writeFileSync(
+      fakeAgy,
+      [
+        '#!/usr/bin/env node',
+        `console.log("Proxy failed via ${usernameOnlyProxy} and ${shortPasswordProxy}; tok=proxy_tok_only pw=p9x4");`,
+        'process.exit(1);'
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+    chmodSync(fakeAgy, 0o755);
+
+    const realAdapter = new DefaultOarRuntimeAdapter();
+    const authDiag = await realAdapter.authStatus(
+      'antigravity',
+      { kind: 'available', via: 'executable', command: fakeAgy, version: '1.6.0' },
+      {
+        env: {
+          PATH: process.env.PATH ?? '/usr/bin:/bin',
+          HOME: root,
+          HTTP_PROXY: usernameOnlyProxy,
+          HTTPS_PROXY: shortPasswordProxy
+        },
+        timeoutMs: 5_000
+      }
+    );
+    const authJson = JSON.stringify(authDiag);
+    expect(authJson).not.toContain('proxy_tok_only');
+    expect(authJson).not.toContain('p9x4');
+    expect(authJson).not.toContain('alice:p9x4@');
+
+    // 2. extractProxySensitiveValues + redactValueWithSecrets unit checks (percent-decoded password, short alpha word boundary safety, and non-FIFO session stream)
+    const extracted = extractProxySensitiveValues({
+      HTTP_PROXY: usernameOnlyProxy,
+      HTTPS_PROXY: shortPasswordProxy,
+      ALL_PROXY: 'socks5h://alice:p%40x4@127.0.0.1:1080',
+      all_proxy: 'http://bob:for@127.0.0.1:1080'
+    });
+    expect(extracted).toContain(usernameOnlyProxy);
+    expect(extracted).toContain('proxy_tok_only@');
+    expect(extracted).toContain('proxy_tok_only');
+    expect(extracted).toContain(shortPasswordProxy);
+    expect(extracted).toContain('alice:p9x4@');
+    expect(extracted).toContain('p9x4');
+    expect(extracted).toContain('p@x4');
+    expect(extracted).toContain('for');
+
+    const redactedMsg = redactValueWithSecrets(
+      {
+        note: 'format remains intact while pw=for, pw2=p9x4, decoded=p@x4, user=proxy_tok_only',
+        rawUrl: 'socks5://extra_user:extra_pw@127.0.0.1:7897/v1'
+      },
+      extracted
+    );
+    expect(redactedMsg.note).toContain('format remains intact');
+    expect(redactedMsg.note).not.toContain('pw=for');
+    expect(redactedMsg.note).not.toContain('p9x4');
+    expect(redactedMsg.note).not.toContain('p@x4');
+    expect(redactedMsg.note).not.toContain('proxy_tok_only');
+    expect(redactedMsg.rawUrl).toBe('socks5://[redacted]@127.0.0.1:7897/v1');
+
+    // 2b. Non-FIFO real DefaultOarRuntimeAdapter.openSession with fake Codex app-server streaming events containing standalone short password & username token
+    const fakeCodexStream = path.join(root, 'fake-codex-stream');
+    writeFileSync(
+      fakeCodexStream,
+      [
+        '#!/usr/bin/env node',
+        'const args = process.argv.slice(2);',
+        'if (args.includes("--version") || args.includes("-V")) { console.log("codex-cli 0.170.0"); process.exit(0); }',
+        'if (args.includes("--help") || args.includes("-h")) { console.log("Usage: codex app-server [OPTIONS]\\n  --listen <URI>"); process.exit(0); }',
+        'const rl = require("node:readline").createInterface({ input: process.stdin });',
+        'const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");',
+        'rl.on("line", (line) => {',
+        '  if (!line.trim()) return;',
+        '  const msg = JSON.parse(line);',
+        '  if (msg.id === undefined) return;',
+        '  const p = msg.params ?? {};',
+        '  if (msg.method === "initialize") return send({ id: msg.id, result: { userAgent: "codex-cli 0.170.0" } });',
+        '  if (msg.method === "thread/start") return send({ id: msg.id, result: { thread: { id: "thr_proxy_redact_1", cwd: p.cwd, model: p.model ?? "gpt-6.2-sol", modelProvider: "openai" }, model: p.model ?? "gpt-6.2-sol", reasoningEffort: p.reasoningEffort ?? "high" } });',
+        '  if (msg.method === "turn/start") {',
+        '    send({ id: msg.id, result: { turn: { id: "turn_1" } } });',
+        '    setTimeout(() => {',
+        '      send({ jsonrpc: "2.0", method: "turn/started", params: { threadId: "thr_proxy_redact_1", turn: { id: "turn_1" } } });',
+        `      send({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId: "thr_proxy_redact_1", turnId: "turn_1", itemId: "item_1", delta: "proxy leak check ${usernameOnlyProxy} ${shortPasswordProxy} tok=proxy_tok_only pw=p9x4" } });`,
+        `      send({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: "thr_proxy_redact_1", turn: { id: "turn_1", status: "failed", error: { message: "upstream refused ${usernameOnlyProxy} pw=p9x4" } } } });`,
+        '    }, 10);',
+        '    return;',
+        '  }',
+        '  send({ id: msg.id, result: {} });',
+        '});',
+        'rl.on("close", () => process.exit(0));',
+        'process.on("SIGTERM", () => process.exit(0));'
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+    chmodSync(fakeCodexStream, 0o755);
+
+    const liveSession = await realAdapter.openSession(
+      'codex',
+      { kind: 'available', via: 'executable', command: fakeCodexStream, version: '0.170.0' },
+      {
+        cwd: ws,
+        env: {
+          PATH: process.env.PATH ?? '/usr/bin:/bin',
+          HOME: root,
+          HTTP_PROXY: usernameOnlyProxy,
+          HTTPS_PROXY: shortPasswordProxy
+        }
+      }
+    );
+    try {
+      const streamedEvents: unknown[] = [];
+      let done = false;
+      const unsub = liveSession.events((evt) => {
+        streamedEvents.push(evt);
+        if (evt.kind === 'turn_ended') done = true;
+      });
+      await liveSession.prompt('ping');
+      await waitFor(() => done, (v) => v === true, 5_000);
+      unsub();
+      const allSessionData = JSON.stringify({
+        events: streamedEvents,
+        records: liveSession.records()
+      });
+      expect(allSessionData).not.toContain('proxy_tok_only');
+      expect(allSessionData).not.toContain('p9x4');
+      expect(allSessionData).not.toContain('alice:p9x4@');
+    } finally {
+      await liveSession.dispose();
+    }
+
+    // 2c. DefaultOarRuntimeAdapter.openSession redacts thrown startup errors on non-FIFO sessions
+    const fakeCodexLeak = path.join(root, 'fake-codex-leak');
+    writeFileSync(
+      fakeCodexLeak,
+      [
+        '#!/usr/bin/env node',
+        `console.error("fatal proxy error ${usernameOnlyProxy} ${shortPasswordProxy} secret=p9x4 user=proxy_tok_only");`,
+        'process.exit(1);'
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+    chmodSync(fakeCodexLeak, 0o755);
+
+    let openErrText = '';
+    try {
+      await realAdapter.openSession(
+        'codex',
+        { kind: 'available', via: 'executable', command: fakeCodexLeak, version: '0.170.0' },
+        {
+          cwd: ws,
+          env: {
+            PATH: process.env.PATH ?? '/usr/bin:/bin',
+            HOME: root,
+            HTTP_PROXY: usernameOnlyProxy,
+            HTTPS_PROXY: shortPasswordProxy
+          }
+        }
+      );
+    } catch (error) {
+      openErrText = error instanceof Error ? `${error.message}\n${error.stack ?? ''}` : String(error);
+    }
+    expect(openErrText.length).toBeGreaterThan(0);
+    expect(openErrText).not.toContain('proxy_tok_only');
+    expect(openErrText).not.toContain('p9x4');
+    expect(openErrText).not.toContain('alice:p9x4@');
+
+    // 3. ExecutionService terminal failure event redacts URL userinfo even when emitted directly by an unredacted session,
+    //    AND full DefaultOarRuntimeAdapter + RuntimeExecutionService pipeline redacts standalone proxy_tok_only & p9x4 into SQLite events
+    const db = new Database(':memory:');
+    for (const migration of runtimeMigrations) {
+      for (const statement of migration.statements) db.exec(statement);
+    }
+    const harness = createScriptedOarAdapter({
+      turn: async () => {
+        throw new Error(
+          `upstream failed through ${usernameOnlyProxy} and ${shortPasswordProxy} (password=p9x4)`
+        );
+      }
+    });
+    const runtime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'exec-runtime'),
+      secretReader: { async read() { throw new Error('unused'); } },
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      oarAdapter: harness.adapter,
+      probeVersion: async () => 'v1.6.0'
+    });
+    try {
+      const installation = await runtime.installations.register({
+        executablePath: fakeAgy,
+        kind: 'antigravity'
+      });
+      const receipt = await runtime.executions.start({
+        operationId: '44444444-4444-4444-8444-444444444444',
+        runtimeId: installation.runtimeId,
+        workspaceDirectory: ws,
+        input: { text: 'trigger proxy failure' },
+        settings: {
+          roleRevision: 1,
+          scopeId: SCOPE_ID,
+          authSource: 'native_current',
+          model: { providerId: 'google', modelId: 'gemini-4-neon' },
+          instructions: [],
+          skills: [],
+          mcp: []
+        }
+      });
+      expect(receipt.status).toBe('accepted');
+      const snap = await waitFor(
+        () => runtime.executions.observe(receipt.executionId!),
+        (s) => s.state === 'failed'
+      );
+      expect(snap.state).toBe('failed');
+      const page = await runtime.executions.events(receipt.executionId!, 0, 100);
+      const eventsJson = JSON.stringify(page.events);
+      expect(eventsJson).not.toContain('proxy_tok_only@');
+      expect(eventsJson).not.toContain('alice:p9x4@');
+      expect(eventsJson).not.toContain('p9x4');
+      expect(eventsJson).toContain('http://[redacted]@127.0.0.1:7897');
+    } finally {
+      await runtime.close();
+      db.close();
+    }
+
+    // 3b. Full production pipeline (DefaultOarRuntimeAdapter + RuntimeExecutionService) with proxy credentials in env
+    const e2eDb = new Database(':memory:');
+    for (const migration of runtimeMigrations) {
+      for (const statement of migration.statements) e2eDb.exec(statement);
+    }
+    const e2eRuntime = createRuntimeModule({
+      database: e2eDb as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'exec-runtime-e2e'),
+      secretReader: { async read() { throw new Error('unused'); } },
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      oarAdapter: realAdapter,
+      probeVersion: async () => 'v0.170.0',
+      runtimeEnvironmentOverrides: {
+        codex: {
+          HTTP_PROXY: usernameOnlyProxy,
+          HTTPS_PROXY: shortPasswordProxy
+        }
+      }
+    });
+    try {
+      const installation = await e2eRuntime.installations.register({
+        executablePath: fakeCodexStream,
+        kind: 'codex'
+      });
+      const receipt = await e2eRuntime.executions.start({
+        operationId: '55555555-5555-4555-8555-555555555555',
+        runtimeId: installation.runtimeId,
+        workspaceDirectory: ws,
+        input: { text: 'trigger e2e proxy redaction' },
+        settings: {
+          roleRevision: 1,
+          scopeId: SCOPE_ID,
+          authSource: 'native_current',
+          model: { providerId: 'openai', modelId: 'gpt-6.2-sol' },
+          instructions: [],
+          skills: [],
+          mcp: []
+        }
+      });
+      expect(receipt.status).toBe('accepted');
+      const snap = await waitFor(
+        () => e2eRuntime.executions.observe(receipt.executionId!),
+        (s) => s.state === 'failed'
+      );
+      expect(snap.state).toBe('failed');
+      const page = await e2eRuntime.executions.events(receipt.executionId!, 0, 100);
+      const e2eEventsJson = JSON.stringify(page.events);
+      expect(e2eEventsJson).not.toContain('proxy_tok_only');
+      expect(e2eEventsJson).not.toContain('p9x4');
+      expect(e2eEventsJson).not.toContain('alice:p9x4@');
+    } finally {
+      await e2eRuntime.close();
+      e2eDb.close();
+    }
+  });
+
+  it('RUX-4A-03: silently skips OpenCode config when parent directory or file identity changes concurrently between verify and open', async () => {
+    const root = tempDir('workbench-rux4a-r2-03-');
+    const dataDir = createOpenCodeDataRoot(root);
+    const { db, store, runtimeId } = createStoreWithInstallation('opencode');
+    const adapter = createStatusMockAdapter({
+      listModels: vi.fn(async () => ({
+        kind: 'ok' as const,
+        models: [
+          { id: 'opencode-go/beam-contributor' },
+          { id: 'opencode-go/deepseek-v4.1-flash' }
+        ]
+      }))
+    });
+
+    try {
+      // Case 1: Parent directory swapped to symlink between pre-verify and fs.open
+      const home1 = path.join(root, 'home-dir-swap');
+      const opencodeDir1 = path.join(home1, '.config', 'opencode');
+      const target1 = path.join(opencodeDir1, 'opencode.jsonc');
+      const backupDir1 = path.join(root, 'backup-dir-1');
+      const evilDir1 = path.join(root, 'evil-dir-1');
+      mkdirSync(opencodeDir1, { recursive: true });
+      mkdirSync(evilDir1, { recursive: true });
+      writeFileSync(target1, '{"model":"opencode-go/beam-contributor"}');
+      writeFileSync(path.join(evilDir1, 'opencode.jsonc'), '{"model":"opencode-go/deepseek-v4.1-flash"}');
+
+      const originalOpen = fsPromises.open;
+      let swappedDir = false;
+      const openSpy1 = vi.spyOn(fsPromises, 'open').mockImplementation(async (filePath, flags, mode) => {
+        if (!swappedDir && String(filePath) === path.resolve(target1)) {
+          swappedDir = true;
+          renameSync(opencodeDir1, backupDir1);
+          symlinkSync(evilDir1, opencodeDir1);
+        }
+        return originalOpen(filePath, flags, mode);
+      });
+      try {
+        const status1 = await new OarNativeStatusService({
+          store,
+          dataRoot: path.join(root, 'runtime-1'),
+          authorizer: new LocalOwnerRuntimeAuthorizer(),
+          nativeDataDirectory: dataDir,
+          homeDirectory: home1,
+          hostEnv: { HOME: home1 },
+          oarAdapter: adapter
+        }).inspect({ runtimeId });
+        expect(swappedDir).toBe(true);
+        expect(status1.models[0]?.modelId).toBe('beam-contributor');
+        expect(status1.models.some((m) => m.isDefault)).toBe(false);
+      } finally {
+        openSpy1.mockRestore();
+      }
+
+      // Case 2: Regular file atomically replaced (new inode) between pre-verify and fs.open
+      const home2 = path.join(root, 'home-inode-swap');
+      const opencodeDir2 = path.join(home2, '.config', 'opencode');
+      const target2 = path.join(opencodeDir2, 'opencode.jsonc');
+      const replacement2 = path.join(opencodeDir2, 'opencode.jsonc.new');
+      mkdirSync(opencodeDir2, { recursive: true });
+      writeFileSync(target2, '{"model":"opencode-go/beam-contributor"}');
+
+      let swappedInode = false;
+      const openSpy2 = vi.spyOn(fsPromises, 'open').mockImplementation(async (filePath, flags, mode) => {
+        if (!swappedInode && String(filePath) === path.resolve(target2)) {
+          swappedInode = true;
+          writeFileSync(replacement2, '{"model":"opencode-go/deepseek-v4.1-flash"}');
+          renameSync(replacement2, target2);
+        }
+        return originalOpen(filePath, flags, mode);
+      });
+      try {
+        const status2 = await new OarNativeStatusService({
+          store,
+          dataRoot: path.join(root, 'runtime-2'),
+          authorizer: new LocalOwnerRuntimeAuthorizer(),
+          nativeDataDirectory: dataDir,
+          homeDirectory: home2,
+          hostEnv: { HOME: home2 },
+          oarAdapter: adapter
+        }).inspect({ runtimeId });
+        expect(swappedInode).toBe(true);
+        expect(status2.models[0]?.modelId).toBe('beam-contributor');
+        expect(status2.models.some((m) => m.isDefault)).toBe(false);
+      } finally {
+        openSpy2.mockRestore();
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it('proves real loopback HTTP requests bypass a local stub proxy (0 hits) while non-loopback requests route through it (>= 1 hit) under buildControlledSessionEnv', async () => {
+    const root = tempDir('workbench-rux4a-r2-loopback-');
+    const ws = workspace(root);
+    const prevEnv = {
+      HTTP_PROXY: process.env.HTTP_PROXY,
+      HTTPS_PROXY: process.env.HTTPS_PROXY,
+      ALL_PROXY: process.env.ALL_PROXY,
+      NO_PROXY: process.env.NO_PROXY,
+      http_proxy: process.env.http_proxy,
+      https_proxy: process.env.https_proxy,
+      all_proxy: process.env.all_proxy,
+      no_proxy: process.env.no_proxy
+    };
+
+    let proxyHits = 0;
+    const proxyTargets: string[] = [];
+    const proxyServer = http.createServer((req, res) => {
+      proxyHits += 1;
+      proxyTargets.push(req.url ?? '');
+      res.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
+      res.end(JSON.stringify({ via: 'stub-proxy', target: req.url }));
+    });
+    // Node 24 undici EnvHttpProxyAgent uses HTTP CONNECT tunnels even for plain HTTP proxy targets.
+    proxyServer.on('connect', (req, clientSocket) => {
+      proxyHits += 1;
+      proxyTargets.push(req.url ?? '');
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      clientSocket.once('data', () => {
+        const body = JSON.stringify({ via: 'stub-proxy', target: req.url });
+        clientSocket.end(
+          `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`
+        );
+      });
+    });
+    const targetServer = http.createServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
+      res.end(JSON.stringify({ via: 'loopback-target', path: req.url }));
+    });
+
+    await new Promise<void>((resolve) => proxyServer.listen(0, '127.0.0.1', resolve));
+    await new Promise<void>((resolve) => targetServer.listen(0, '127.0.0.1', resolve));
+    const proxyPort = (proxyServer.address() as { port: number }).port;
+    const targetPort = (targetServer.address() as { port: number }).port;
+
+    const db = new Database(':memory:');
+    for (const migration of runtimeMigrations) {
+      for (const statement of migration.statements) db.exec(statement);
+    }
+
+    try {
+      process.env.HTTP_PROXY = `http://127.0.0.1:${proxyPort}`;
+      process.env.HTTPS_PROXY = `http://127.0.0.1:${proxyPort}`;
+      delete process.env.ALL_PROXY;
+      delete process.env.NO_PROXY;
+      delete process.env.http_proxy;
+      delete process.env.https_proxy;
+      delete process.env.all_proxy;
+      delete process.env.no_proxy;
+
+      const fakeCli = path.join(root, 'fake-cli');
+      writeFileSync(fakeCli, '#!/bin/sh\necho "1.6.0"\n', { mode: 0o755 });
+      chmodSync(fakeCli, 0o755);
+
+      const harness = createScriptedOarAdapter();
+      const runtime = createRuntimeModule({
+        database: db as unknown as RuntimeDatabase,
+        dataRoot: path.join(root, 'runtime-loopback'),
+        secretReader: { async read() { throw new Error('unused'); } },
+        authorizer: new LocalOwnerRuntimeAuthorizer(),
+        oarAdapter: harness.adapter,
+        probeVersion: async () => 'v1.6.0'
+      });
+      let controlledOverlay: Readonly<Record<string, string | null>> | undefined;
+      try {
+        const installation = await runtime.installations.register({
+          executablePath: fakeCli,
+          kind: 'antigravity'
+        });
+        const prep = await runtime.nativeSessions.prepare({
+          runtimeId: installation.runtimeId,
+          scopeId: SCOPE_ID,
+          workspaceDirectory: ws,
+          settings: {
+            roleRevision: 1,
+            scopeId: SCOPE_ID,
+            authSource: 'native_current',
+            model: { providerId: 'google', modelId: 'gemini-4-neon' },
+            instructions: [],
+            skills: [],
+            mcp: []
+          }
+        });
+        await runtime.nativeSessions.createSession({
+          preparationId: prep.preparationId,
+          workspaceDirectory: ws
+        });
+        controlledOverlay = harness.openedSessions[0]!.options.env;
+      } finally {
+        await runtime.close();
+      }
+
+      const childEnv: NodeJS.ProcessEnv = { NODE_USE_ENV_PROXY: '1' };
+      for (const [k, v] of Object.entries(controlledOverlay ?? {})) {
+        if (typeof v === 'string') childEnv[k] = v;
+      }
+
+      const probeLoopback = await execFileAsync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `const r = await fetch(${JSON.stringify(`http://127.0.0.1:${targetPort}/ping`)}); console.log(JSON.stringify({ status: r.status, body: await r.json() }));`
+        ],
+        { encoding: 'utf8', env: childEnv, timeout: 10_000 }
+      );
+      expect(JSON.parse(probeLoopback.stdout.trim())).toEqual({
+        status: 200,
+        body: { via: 'loopback-target', path: '/ping' }
+      });
+      expect(proxyHits).toBe(0);
+
+      const probeExternal = await execFileAsync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `const r = await fetch("http://non-loopback.invalid/ping"); console.log(JSON.stringify({ status: r.status, body: await r.json() }));`
+        ],
+        { encoding: 'utf8', env: childEnv, timeout: 10_000 }
+      );
+      expect(JSON.parse(probeExternal.stdout.trim())).toMatchObject({
+        status: 200,
+        body: { via: 'stub-proxy' }
+      });
+      expect(proxyHits).toBeGreaterThanOrEqual(1);
+      expect(proxyTargets.some((t) => t.includes('non-loopback.invalid'))).toBe(true);
+    } finally {
+      proxyServer.close();
+      targetServer.close();
+      db.close();
+      for (const [key, value] of Object.entries(prevEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
     }
   });
 });

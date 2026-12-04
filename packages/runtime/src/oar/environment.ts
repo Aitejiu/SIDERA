@@ -22,8 +22,15 @@ export interface OarRuntimeEnvironmentOptions {
 
 export interface ResolvedOarRuntimeEnvironment {
   readonly home: string;
-  /** Controlled overlay passed to OAR runtime queries. */
+  /** Controlled overlay passed to OAR subprocess runtime queries. */
   readonly env: Record<string, string>;
+  /**
+   * Dedicated overlay for host-process HTTP `accountUsage` runtimes (`factory`, `kimi`).
+   * Omits synthesized loopback `NO_PROXY` and leaves unoverridden host HTTP/TLS keys
+   * unset so `toOarEnv` preserves `process.env` parity while forwarding explicit
+   * `runtimeEnvironmentOverrides` (mapping empty-string clears to `null`).
+   */
+  readonly accountUsageEnv?: Record<string, string | null>;
   /** Minimal non-secret environment for host login launch plans. */
   readonly loginEnv: Record<string, string>;
   readonly storeEnvName?: string;
@@ -54,6 +61,24 @@ const STANDARD_PROXY_ENV_KEYS = [
   ...STANDARD_PROXY_URL_ENV_KEYS,
   ...STANDARD_NO_PROXY_ENV_KEYS
 ] as const;
+
+export const OAR_HOST_HTTP_ENV_KEYS = [
+  ...STANDARD_PROXY_ENV_KEYS,
+  'NODE_EXTRA_CA_CERTS',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'NODE_TLS_REJECT_UNAUTHORIZED'
+] as const;
+
+const OAR_HOST_HTTP_ENV_KEY_SET = new Set<string>(OAR_HOST_HTTP_ENV_KEYS);
+
+export function isOarHostHttpEnvKey(key: string): boolean {
+  if (process.platform === 'win32') {
+    const upper = key.toUpperCase();
+    return OAR_HOST_HTTP_ENV_KEYS.some((entry) => entry.toUpperCase() === upper);
+  }
+  return OAR_HOST_HTTP_ENV_KEY_SET.has(key);
+}
 
 const LOOPBACK_NO_PROXY_ENTRIES = ['localhost', '127.0.0.1', '::1'] as const;
 
@@ -362,9 +387,24 @@ export function resolveOarRuntimeEnvironment(
     loginEnv[storeEnvName] = configuredStore;
   }
 
+  let accountUsageEnv: Record<string, string | null> | undefined;
+  if (kind === 'factory' || kind === 'kimi') {
+    accountUsageEnv = { ...baseEnv, ...mergedExtra, PATH: pathEnv, HOME: home, TMPDIR: tmpDir };
+    for (const key of Object.keys(mergedExtra)) {
+      if (isOarHostHttpEnvKey(key)) {
+        const override = mergedExtra[key]?.trim() ?? '';
+        accountUsageEnv[key] = override === '' ? null : override;
+      }
+    }
+    if (storeEnvName !== undefined && configuredStore !== undefined) {
+      accountUsageEnv[storeEnvName] = configuredStore;
+    }
+  }
+
   return {
     home,
     env,
+    ...(accountUsageEnv === undefined ? {} : { accountUsageEnv }),
     loginEnv,
     ...(storeEnvName === undefined ? {} : { storeEnvName }),
     ...(configuredStore === undefined ? {} : { storeDirectory: configuredStore }),

@@ -321,8 +321,8 @@ async function readBoundedUtf8FileNoSymlink(
   filePath: string,
   maxBytes: number
 ): Promise<string | undefined> {
-  const verified = verifyNoSymlinkPathChain(filePath, 'file');
-  if (!verified.ok || verified.size > maxBytes) {
+  const before = verifyNoSymlinkPathChain(filePath, 'file');
+  if (!before.ok || before.size > maxBytes) {
     return undefined;
   }
   const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
@@ -331,6 +331,17 @@ async function readBoundedUtf8FileNoSymlink(
     handle = await fs.open(filePath, flags);
     const stat = await handle.stat();
     if (!stat.isFile() || stat.size > maxBytes) {
+      return undefined;
+    }
+    const after = verifyNoSymlinkPathChain(filePath, 'file');
+    if (
+      !after.ok ||
+      after.size > maxBytes ||
+      stat.dev !== before.dev ||
+      stat.ino !== before.ino ||
+      stat.dev !== after.dev ||
+      stat.ino !== after.ino
+    ) {
       return undefined;
     }
     const chunks: Buffer[] = [];
@@ -411,7 +422,7 @@ async function readOpenCodeConfiguredDefaultModel(
 }
 
 function applyOpenCodeDefaultModel(
-  models: readonly RuntimeNativeModel[],
+  models: RuntimeNativeModel[],
   configuredDefault: OpenCodeDefaultModelRef
 ): RuntimeNativeModel[] {
   const matchIndex = models.findIndex(
@@ -419,7 +430,7 @@ function applyOpenCodeDefaultModel(
       model.providerId === configuredDefault.providerId &&
       model.modelId === configuredDefault.modelId
   );
-  if (matchIndex === -1) return [...models];
+  if (matchIndex === -1) return models;
   const matched: RuntimeNativeModel = {
     ...models[matchIndex]!,
     isDefault: true
@@ -989,7 +1000,7 @@ export class OarNativeStatusService implements RuntimeNativeStatusService {
           timeoutMs: this.#timeoutMs
         }),
         this.#adapter.accountUsage(kind, oarInstallation, {
-          env: queryEnv,
+          env: envInfo.accountUsageEnv ?? queryEnv,
           timeoutMs: this.#timeoutMs
         })
       ]);

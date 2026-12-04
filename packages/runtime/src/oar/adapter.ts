@@ -29,9 +29,11 @@ import {
   getOarRuntimeCatalogEntry,
   type OarRuntimeKind
 } from './catalog.js';
+import { isOarHostHttpEnvKey } from './environment.js';
 import {
   createStrictFifoMcpHandoff,
   extractMcpSensitiveValues,
+  extractProxySensitiveValues,
   optionsHasMcpCredentials,
   redactErrorWithSecrets,
   redactValueWithSecrets,
@@ -162,10 +164,20 @@ export interface OarRuntimeAdapter {
   dispose?(timeoutMs?: number): Promise<void>;
 }
 
-function toOarEnv(overlay?: OarEnvOverlay): Record<string, string | null> | undefined {
+function toOarEnv(
+  overlay?: OarEnvOverlay,
+  options?: { readonly preserveUnoverriddenHostHttp?: boolean }
+): Record<string, string | null> | undefined {
   if (!overlay) return undefined;
   const result: Record<string, string | null> = {};
   for (const key of Object.keys(process.env)) {
+    if (
+      options?.preserveUnoverriddenHostHttp === true &&
+      isOarHostHttpEnvKey(key) &&
+      !Object.prototype.hasOwnProperty.call(overlay, key)
+    ) {
+      continue;
+    }
     result[key] = null;
   }
   for (const [key, value] of Object.entries(overlay)) {
@@ -475,14 +487,14 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
     // fallback (`shared/mcp-config-handoff.js`) can never execute.
     let handoff: StrictFifoMcpHandoff | undefined;
     let effectiveOptions: SessionOptions = options;
-    let sensitiveValues: readonly string[] = [];
+    let sensitiveValues: readonly string[] = extractProxySensitiveValues(options.env);
     if (
       (kind === 'claude' || kind === 'qoder') &&
       options.mcpServers !== undefined &&
       options.mcpServers.length > 0 &&
       (context?.strictMcpFifoRequired === true || optionsHasMcpCredentials(options.mcpServers))
     ) {
-      sensitiveValues = extractMcpSensitiveValues(options.mcpServers);
+      sensitiveValues = [...extractMcpSensitiveValues(options.mcpServers), ...sensitiveValues];
       handoff = await createStrictFifoMcpHandoff(kind, options.mcpServers, {
         ...(this.#makeFifo === undefined ? {} : { makeFifo: this.#makeFifo })
       });
@@ -647,10 +659,16 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
     const runtime = await this.#loadRuntime(kind, command);
     if (!runtime.authStatus) return undefined;
     const oarEnv = toOarEnv(options?.env);
-    return runtime.authStatus(installation, {
-      ...(oarEnv === undefined ? {} : { env: oarEnv }),
-      ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs })
-    });
+    const proxySecrets = extractProxySensitiveValues(options?.env);
+    try {
+      const result = await runtime.authStatus(installation, {
+        ...(oarEnv === undefined ? {} : { env: oarEnv }),
+        ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs })
+      });
+      return redactValueWithSecrets(result, proxySecrets);
+    } catch (error) {
+      throw redactErrorWithSecrets(error, proxySecrets);
+    }
   }
 
   async providers(
@@ -664,6 +682,7 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
     }
   ): Promise<readonly ProviderAuthStatus[] | undefined> {
     const oarEnv = toOarEnv(options.env);
+    const proxySecrets = extractProxySensitiveValues(options.env);
     if (kind === 'opencode') {
       const mod = await import('@botiverse/oar/runtimes/opencode');
       let auth: Awaited<ReturnType<typeof mod.createOpencodeProviderAuth>> | undefined;
@@ -672,7 +691,10 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
           ...(oarEnv === undefined ? {} : { env: oarEnv }),
           ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs })
         });
-        return await auth.listProviders({ resolve: options.resolve });
+        return redactValueWithSecrets(
+          await auth.listProviders({ resolve: options.resolve }),
+          proxySecrets
+        );
       } catch (error) {
         if (
           error instanceof mod.OpencodeProviderAuthError &&
@@ -680,7 +702,7 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
         ) {
           return undefined;
         }
-        throw error;
+        throw redactErrorWithSecrets(error, proxySecrets);
       } finally {
         await auth?.close().catch(() => undefined);
       }
@@ -693,25 +715,37 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
         (typeof options.env?.PI_CODING_AGENT_DIR === 'string'
           ? options.env.PI_CODING_AGENT_DIR
           : undefined);
-      const auth = await mod.createPiProviderAuth(
-        agentDir === undefined
-          ? {}
-          : {
-              authPath: path.join(agentDir, 'auth.json'),
-              modelsPath: path.join(agentDir, 'models.json')
-            }
-      );
-      return auth.listProviders({ resolve: options.resolve });
+      try {
+        const auth = await mod.createPiProviderAuth(
+          agentDir === undefined
+            ? {}
+            : {
+                authPath: path.join(agentDir, 'auth.json'),
+                modelsPath: path.join(agentDir, 'models.json')
+              }
+        );
+        return redactValueWithSecrets(
+          await auth.listProviders({ resolve: options.resolve }),
+          proxySecrets
+        );
+      } catch (error) {
+        throw redactErrorWithSecrets(error, proxySecrets);
+      }
     }
 
     const command = installation.via === 'executable' ? installation.command : undefined;
     const runtime = await this.#loadRuntime(kind, command);
     if (!runtime.providers) return undefined;
-    return runtime.providers(installation, {
-      ...(oarEnv === undefined ? {} : { env: oarEnv }),
-      resolve: options.resolve,
-      ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs })
-    });
+    try {
+      const result = await runtime.providers(installation, {
+        ...(oarEnv === undefined ? {} : { env: oarEnv }),
+        resolve: options.resolve,
+        ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs })
+      });
+      return redactValueWithSecrets(result, proxySecrets);
+    } catch (error) {
+      throw redactErrorWithSecrets(error, proxySecrets);
+    }
   }
 
   async listModels(
@@ -727,20 +761,28 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
     const runtime = await this.#loadRuntime(kind, command);
     if (!runtime.listModels) return undefined;
     const oarEnv = toOarEnv(options?.env);
-    const result = await runtime.listModels(installation, {
-      ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
-      ...(oarEnv === undefined ? {} : { env: oarEnv }),
-      ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs })
-    });
-    if (kind === 'pi' && result?.kind === 'ok') {
-      return enrichPiListModelsResult(result, installation, {
+    const proxySecrets = extractProxySensitiveValues(options?.env);
+    try {
+      const result = await runtime.listModels(installation, {
         ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
         ...(oarEnv === undefined ? {} : { env: oarEnv }),
-        ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
-        ...(this.#spawnPiRpc === undefined ? {} : { spawnImpl: this.#spawnPiRpc })
+        ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs })
       });
+      if (kind === 'pi' && result?.kind === 'ok') {
+        return redactValueWithSecrets(
+          await enrichPiListModelsResult(result, installation, {
+            ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
+            ...(oarEnv === undefined ? {} : { env: oarEnv }),
+            ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+            ...(this.#spawnPiRpc === undefined ? {} : { spawnImpl: this.#spawnPiRpc })
+          }),
+          proxySecrets
+        );
+      }
+      return redactValueWithSecrets(result, proxySecrets);
+    } catch (error) {
+      throw redactErrorWithSecrets(error, proxySecrets);
     }
-    return result;
   }
 
   async accountUsage(
@@ -751,12 +793,21 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
     const command = installation.via === 'executable' ? installation.command : undefined;
     const runtime = await this.#loadRuntime(kind, command);
     if (!runtime.accountUsage) return undefined;
-    const oarEnv = toOarEnv(options?.env);
-    return runtime.accountUsage(installation, {
-      ...(oarEnv === undefined ? {} : { env: oarEnv }),
-      ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
-      limitResetDetails: false
-    });
+    const preserveUnoverriddenHostHttp = kind === 'factory' || kind === 'kimi';
+    const oarEnv = toOarEnv(options?.env, { preserveUnoverriddenHostHttp });
+    const proxySecrets = extractProxySensitiveValues(
+      preserveUnoverriddenHostHttp ? { ...process.env, ...oarEnv } : options?.env
+    );
+    try {
+      const result = await runtime.accountUsage(installation, {
+        ...(oarEnv === undefined ? {} : { env: oarEnv }),
+        ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+        limitResetDetails: false
+      });
+      return redactValueWithSecrets(result, proxySecrets);
+    } catch (error) {
+      throw redactErrorWithSecrets(error, proxySecrets);
+    }
   }
 }
 

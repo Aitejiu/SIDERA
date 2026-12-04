@@ -42,7 +42,12 @@ import {
 } from './contracts.js';
 import type { RuntimeExecutionGateway } from './module.js';
 import { RuntimeModuleError } from './errors.js';
-import { projectText, projectValue, redactText } from './event-projection.js';
+import {
+  projectText as baseProjectText,
+  projectValue,
+  redactText as baseRedactText
+} from './event-projection.js';
+import { redactProxyUrlUserinfo } from './oar/fifo-mcp-handoff.js';
 import type { OarExecutionPortProvider } from './execution-port.js';
 import { resolvePreferredRuntimeInstallation } from './installations.js';
 import { getOarRuntimeCatalogEntry, isOarRuntimeKind } from './oar/catalog.js';
@@ -67,6 +72,16 @@ import {
   type RuntimeOperationRow,
   type RuntimeStore
 } from './store.js';
+
+function redactText(value: string): string {
+  return baseRedactText(redactProxyUrlUserinfo(value));
+}
+
+function projectText(value: unknown): string | undefined {
+  return typeof value === 'string'
+    ? baseProjectText(redactProxyUrlUserinfo(value))
+    : baseProjectText(value);
+}
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;

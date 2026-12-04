@@ -59,6 +59,7 @@ export type SqliteSnapshotReadBytes = (
 
 export interface PathChainVerification {
   readonly ok: boolean;
+  readonly dev: number;
   readonly size: number;
   readonly mtimeMs: number;
   readonly ino: number;
@@ -311,7 +312,7 @@ export function verifyNoSymlinkPathChain(
   expectedKind: 'file' | 'directory',
   verifiedDirs?: Set<string>
 ): PathChainVerification {
-  const fail = { ok: false, size: 0, mtimeMs: 0, ino: 0 } as const;
+  const fail = { ok: false, dev: 0, size: 0, mtimeMs: 0, ino: 0 } as const;
   if (!path.isAbsolute(targetPath)) return fail;
 
   const normalized = normalizeDarwinSystemAlias(path.resolve(targetPath));
@@ -325,7 +326,13 @@ export function verifyNoSymlinkPathChain(
       const rootStat = fsSync.lstatSync(parsed.root);
       if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return fail;
       verifiedDirs?.add(parsed.root);
-      return { ok: true, size: rootStat.size, mtimeMs: rootStat.mtimeMs, ino: rootStat.ino };
+      return {
+        ok: true,
+        dev: rootStat.dev,
+        size: rootStat.size,
+        mtimeMs: rootStat.mtimeMs,
+        ino: rootStat.ino
+      };
     } catch {
       return fail;
     }
@@ -358,7 +365,13 @@ export function verifyNoSymlinkPathChain(
     if (!lastStat.isDirectory()) return fail;
     verifiedDirs?.add(current);
   }
-  return { ok: true, size: lastStat.size, mtimeMs: lastStat.mtimeMs, ino: lastStat.ino };
+  return {
+    ok: true,
+    dev: lastStat.dev,
+    size: lastStat.size,
+    mtimeMs: lastStat.mtimeMs,
+    ino: lastStat.ino
+  };
 }
 
 /**
