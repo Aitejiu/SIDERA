@@ -23,12 +23,20 @@ import {
   parseBuilderDraft,
   stripBuilderDraft,
   type AgentBuilderAvailableSkill,
-  type AgentBuilderDraftPayload
+  type AgentBuilderDraftPayload,
+  type AgentBuilderTargetRuntime
 } from '../builder-protocol.js';
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MAX_USER_REQUEST_CHARS = 16_000;
+const MAX_DRAFT_NAME_CHARS = 200;
+const MAX_DRAFT_DESCRIPTION_CHARS = 4_000;
+const MAX_DRAFT_INSTRUCTIONS_CHARS = 100_000;
+const MAX_DRAFT_SKILL_IDS = 100;
+const MAX_DRAFT_SKILL_ID_CHARS = 128;
+const MAX_TARGET_RUNTIME_LABEL_CHARS = 128;
+const MAX_TARGET_RUNTIME_MODEL_CHARS = 256;
 const MAX_COMPLETED_BUILDER_SESSIONS = 64;
 const EVENT_PAGE_LIMIT = 200;
 
@@ -53,8 +61,19 @@ export interface RegisterAgentBuilderRoutesOptions {
   readonly dataDir: string;
 }
 
-export interface AgentBuilderRouteController {
-  activeExecutionCount(): number;
+interface BuilderStartReceiptData {
+  readonly executionId: string;
+  readonly sessionId: string;
+  readonly state: ExecutionState;
+}
+
+type InFlightStartOutcome =
+  | { readonly kind: 'accepted'; readonly data: BuilderStartReceiptData }
+  | { readonly kind: 'busy' };
+
+interface InFlightStartEntry {
+  readonly sessionId: string;
+  readonly promise: Promise<InFlightStartOutcome>;
 }
 
 function isTerminalExecutionState(state: ExecutionState): boolean {
@@ -117,12 +136,14 @@ const START_ALLOWED_KEYS = new Set([
   'credentialId',
   'userRequest',
   'currentDraft',
+  'targetRuntime',
   'nativeSessionRef'
 ]);
 
 const MODEL_ALLOWED_KEYS = new Set(['providerId', 'modelId', 'variant']);
 const THINKING_ALLOWED_KEYS = new Set(['effort', 'variant']);
 const DRAFT_ALLOWED_KEYS = new Set(['name', 'description', 'instructions', 'skillIds']);
+const TARGET_RUNTIME_ALLOWED_KEYS = new Set(['kind', 'displayName', 'modelId', 'supportsSkills']);
 const SESSION_REF_ALLOWED_KEYS = new Set(['runtimeId', 'sessionId']);
 
 function parseModel(value: unknown): ModelSelection {
@@ -180,28 +201,53 @@ function parseCurrentDraft(value: unknown): AgentBuilderDraftPayload | undefined
   }
   const obj = value as Record<string, unknown>;
   assertAllowedKeys(obj, DRAFT_ALLOWED_KEYS, "'currentDraft'");
-  if (obj.name !== undefined && typeof obj.name !== 'string') {
-    throw invalidRequest("'currentDraft.name' must be a string.");
+  if (obj.name !== undefined) {
+    if (typeof obj.name !== 'string') {
+      throw invalidRequest("'currentDraft.name' must be a string.");
+    }
+    if (obj.name.length > MAX_DRAFT_NAME_CHARS) {
+      throw invalidRequest(`'currentDraft.name' must not exceed ${MAX_DRAFT_NAME_CHARS} characters.`);
+    }
   }
-  if (obj.description !== undefined && typeof obj.description !== 'string') {
-    throw invalidRequest("'currentDraft.description' must be a string.");
+  if (obj.description !== undefined) {
+    if (typeof obj.description !== 'string') {
+      throw invalidRequest("'currentDraft.description' must be a string.");
+    }
+    if (obj.description.length > MAX_DRAFT_DESCRIPTION_CHARS) {
+      throw invalidRequest(
+        `'currentDraft.description' must not exceed ${MAX_DRAFT_DESCRIPTION_CHARS} characters.`
+      );
+    }
   }
-  if (obj.instructions !== undefined && typeof obj.instructions !== 'string') {
-    throw invalidRequest("'currentDraft.instructions' must be a string.");
+  if (obj.instructions !== undefined) {
+    if (typeof obj.instructions !== 'string') {
+      throw invalidRequest("'currentDraft.instructions' must be a string.");
+    }
+    if (obj.instructions.length > MAX_DRAFT_INSTRUCTIONS_CHARS) {
+      throw invalidRequest(
+        `'currentDraft.instructions' must not exceed ${MAX_DRAFT_INSTRUCTIONS_CHARS} characters.`
+      );
+    }
   }
   let skillIds: string[] | undefined;
   if (obj.skillIds !== undefined) {
     if (!Array.isArray(obj.skillIds)) {
       throw invalidRequest("'currentDraft.skillIds' must be an array of strings.");
     }
+    if (obj.skillIds.length > MAX_DRAFT_SKILL_IDS) {
+      throw invalidRequest(`'currentDraft.skillIds' must not exceed ${MAX_DRAFT_SKILL_IDS} entries.`);
+    }
     skillIds = [];
     for (const entry of obj.skillIds) {
-      if (typeof entry !== 'string') {
-        throw invalidRequest("'currentDraft.skillIds' items must be strings.");
+      if (typeof entry !== 'string' || entry.trim() === '') {
+        throw invalidRequest("'currentDraft.skillIds' items must be non-empty strings.");
       }
-      if (entry.trim() !== '') {
-        skillIds.push(entry.trim());
+      if (entry.trim().length > MAX_DRAFT_SKILL_ID_CHARS) {
+        throw invalidRequest(
+          `'currentDraft.skillIds' items must not exceed ${MAX_DRAFT_SKILL_ID_CHARS} characters.`
+        );
       }
+      skillIds.push(entry.trim());
     }
   }
   return {
@@ -209,6 +255,45 @@ function parseCurrentDraft(value: unknown): AgentBuilderDraftPayload | undefined
     ...(obj.description === undefined ? {} : { description: obj.description }),
     ...(obj.instructions === undefined ? {} : { instructions: obj.instructions }),
     ...(skillIds === undefined ? {} : { skillIds })
+  };
+}
+
+function parseTargetRuntime(value: unknown): AgentBuilderTargetRuntime | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw invalidRequest("'targetRuntime' must be a JSON object.");
+  }
+  const obj = value as Record<string, unknown>;
+  assertAllowedKeys(obj, TARGET_RUNTIME_ALLOWED_KEYS, "'targetRuntime'");
+  const kind = requireNonEmptyString(obj.kind, 'targetRuntime.kind').trim();
+  if (kind.length > MAX_TARGET_RUNTIME_LABEL_CHARS) {
+    throw invalidRequest(
+      `'targetRuntime.kind' must not exceed ${MAX_TARGET_RUNTIME_LABEL_CHARS} characters.`
+    );
+  }
+  const displayName = requireNonEmptyString(obj.displayName, 'targetRuntime.displayName').trim();
+  if (displayName.length > MAX_TARGET_RUNTIME_LABEL_CHARS) {
+    throw invalidRequest(
+      `'targetRuntime.displayName' must not exceed ${MAX_TARGET_RUNTIME_LABEL_CHARS} characters.`
+    );
+  }
+  let modelId: string | undefined;
+  if (obj.modelId !== undefined) {
+    modelId = requireNonEmptyString(obj.modelId, 'targetRuntime.modelId').trim();
+    if (modelId.length > MAX_TARGET_RUNTIME_MODEL_CHARS) {
+      throw invalidRequest(
+        `'targetRuntime.modelId' must not exceed ${MAX_TARGET_RUNTIME_MODEL_CHARS} characters.`
+      );
+    }
+  }
+  if (typeof obj.supportsSkills !== 'boolean') {
+    throw invalidRequest("'targetRuntime.supportsSkills' must be a boolean.");
+  }
+  return {
+    kind,
+    displayName,
+    ...(modelId === undefined ? {} : { modelId }),
+    supportsSkills: obj.supportsSkills
   };
 }
 
@@ -401,11 +486,13 @@ export function registerAgentBuilderRoutes(
   runtime: RuntimeModule,
   catalog: CatalogModule,
   options: RegisterAgentBuilderRoutesOptions
-): AgentBuilderRouteController {
+): void {
   const sessions = new Map<string, BuilderSessionRecord>();
   const completedSessionOrder: string[] = [];
   const turnsByExecutionId = new Map<string, BuilderTurnRecord>();
   const turnsByOperationId = new Map<string, BuilderTurnRecord>();
+  const startingBySessionId = new Map<string, string>();
+  const inFlightByOperationId = new Map<string, InFlightStartEntry>();
 
   function touchCompletedSession(sessionId: string): void {
     const existingIdx = completedSessionOrder.indexOf(sessionId);
@@ -453,30 +540,18 @@ export function registerAgentBuilderRoutes(
       );
     }
     const currentDraft = parseCurrentDraft(body.currentDraft);
+    const targetRuntime = parseTargetRuntime(body.targetRuntime);
     const nativeSessionRef = parseNativeSessionRef(body.nativeSessionRef, runtimeId);
 
     if (authSource === 'workbench_credential') {
       if (credentialId === undefined) {
         throw invalidRequest("'credentialId' is required when authSource is 'workbench_credential'.");
       }
-      const credential = await catalog.service.getCredential(credentialId);
-      if (credential.status !== 'active') {
-        throw new CatalogModuleError(
-          'credential_source_unavailable',
-          `Credential '${credentialId}' is not active.`
-        );
-      }
-      if (credential.usage !== 'model-provider') {
-        throw new CatalogModuleError(
-          'credential_usage_mismatch',
-          `Credential '${credentialId}' cannot be used for model provider calls.`
-        );
-      }
     } else if (credentialId !== undefined) {
       throw invalidRequest("'credentialId' must not be set when authSource is 'native_current'.");
     }
 
-    // Idempotent replay check before busy/new dispatch
+    // Check completed operations by operationId before reserving concurrency locks
     const existingByOp = turnsByOperationId.get(operationId);
     if (existingByOp !== undefined) {
       if (existingByOp.sessionId !== sessionId) {
@@ -497,111 +572,192 @@ export function registerAgentBuilderRoutes(
       };
     }
 
-    // Verify runtime installation exists in this Workbench process
-    await runtime.installations.describe(runtimeId);
-
-    // Prevent concurrent in-flight turn on the same builder sessionId
-    const existingSession = sessions.get(sessionId);
-    if (existingSession?.activeExecutionId !== undefined) {
-      const prior = await runtime.executions.observe(existingSession.activeExecutionId);
-      if (!isTerminalExecutionState(prior.state)) {
+    // Coalesce overlapping in-flight requests carrying the exact same operationId BEFORE first await
+    const inFlightOp = inFlightByOperationId.get(operationId);
+    if (inFlightOp !== undefined) {
+      if (inFlightOp.sessionId !== sessionId) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'Operation id is already bound to another builder session.',
+          'operation_conflict'
+        );
+      }
+      const outcome = await inFlightOp.promise;
+      if (outcome.kind === 'busy') {
         reply.code(409);
         return {
           error: 'builder_turn_busy',
           message: '上一条 AI 构建请求仍在生成中，请等待完成或先停止生成。'
         };
       }
-      existingSession.activeExecutionId = undefined;
-      touchCompletedSession(sessionId);
+      reply.code(202);
+      return { data: outcome.data };
     }
 
-    const workspaceDir = await prepareIsolatedBuilderWorkspace(
-      options.dataDir,
-      sessionId,
-      existingSession === undefined
-    );
-
-    const allResources = await catalog.service.listResources({ includeArchived: false });
-    const availableSkills: AgentBuilderAvailableSkill[] = allResources
-      .filter((item) => !item.archived && item.ownership?.kind === 'shared' && item.kind === 'skill')
-      .map((item) => ({
-        id: item.resourceId,
-        name: item.name,
-        description: item.description
-      }));
-    const validSkillIds = new Set(availableSkills.map((s) => s.id));
-
-    const systemPrompt = buildAgentBuilderSystemPrompt(availableSkills);
-    const inputText = encodeBuilderInput(userRequest, currentDraft);
-
-    const receipt = await runtime.executions.start({
-      operationId,
-      runtimeId,
-      workspaceDirectory: workspaceDir,
-      input: { text: inputText },
-      settings: {
-        roleRevision: 1,
-        authSource,
-        scopeId: sessionId,
-        model,
-        ...(thinking === undefined ? {} : { thinking }),
-        instructions: [systemPrompt],
-        skills: [],
-        mcp: [],
-        ...(credentialId === undefined ? {} : { credentialIds: [credentialId] })
-      },
-      ...(nativeSessionRef === undefined ? {} : { nativeSessionRef })
-    });
-
-    if (receipt.status === 'busy') {
+    // Synchronously reserve session admission lock BEFORE first await to block overlapping starts
+    const startingOpId = startingBySessionId.get(sessionId);
+    if (startingOpId !== undefined) {
       reply.code(409);
       return {
         error: 'builder_turn_busy',
         message: '上一条 AI 构建请求仍在生成中，请等待完成或先停止生成。'
       };
     }
-    if (receipt.status !== 'accepted' || receipt.executionId === undefined) {
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        `AI builder execution could not start (${receipt.reasonCode ?? receipt.status}).`,
-        receipt.reasonCode ?? 'start_rejected'
+
+    startingBySessionId.set(sessionId, operationId);
+    const startTaskPromise = (async (): Promise<InFlightStartOutcome> => {
+      if (authSource === 'workbench_credential' && credentialId !== undefined) {
+        const credential = await catalog.service.getCredential(credentialId);
+        if (credential.status !== 'active') {
+          throw new CatalogModuleError(
+            'credential_source_unavailable',
+            `Credential '${credentialId}' is not active.`
+          );
+        }
+        if (credential.usage !== 'model-provider') {
+          throw new CatalogModuleError(
+            'credential_usage_mismatch',
+            `Credential '${credentialId}' cannot be used for model provider calls.`
+          );
+        }
+      }
+
+      // Verify runtime installation exists and explicitly supports read-only/plan builder execution
+      const installation = await runtime.installations.describe(runtimeId);
+      if (installation.capabilities.execution?.constraints?.builderReadOnly !== true) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          `Runtime '${installation.kind}' does not support read-only builder execution.`,
+          'builder_readonly_unsupported'
+        );
+      }
+
+      // Prevent concurrent in-flight turn on the same builder sessionId
+      const existingSession = sessions.get(sessionId);
+      if (existingSession?.activeExecutionId !== undefined) {
+        const prior = await runtime.executions.observe(existingSession.activeExecutionId);
+        if (!isTerminalExecutionState(prior.state)) {
+          return { kind: 'busy' };
+        }
+        existingSession.activeExecutionId = undefined;
+        touchCompletedSession(sessionId);
+      }
+
+      const workspaceDir = await prepareIsolatedBuilderWorkspace(
+        options.dataDir,
+        sessionId,
+        existingSession === undefined
       );
-    }
 
-    const executionId = receipt.executionId;
-    const record: BuilderTurnRecord = {
-      executionId,
-      sessionId,
-      operationId,
-      runtimeId,
-      validSkillIds,
-      ...(receipt.nativeSessionRef === undefined
-        ? {}
-        : { initialNativeSessionRef: receipt.nativeSessionRef })
-    };
-    turnsByExecutionId.set(executionId, record);
-    turnsByOperationId.set(operationId, record);
+      const supportsSkills = targetRuntime?.supportsSkills ?? true;
+      const allResources = supportsSkills
+        ? await catalog.service.listResources({ includeArchived: false })
+        : [];
+      const availableSkills: AgentBuilderAvailableSkill[] = supportsSkills
+        ? allResources
+            .filter((item) => !item.archived && item.ownership?.kind === 'shared' && item.kind === 'skill')
+            .map((item) => ({
+              id: item.resourceId,
+              name: item.name,
+              description: item.description
+            }))
+        : [];
+      const validSkillIds = new Set(availableSkills.map((s) => s.id));
 
-    const sessionRecord: BuilderSessionRecord = existingSession ?? {
-      sessionId,
-      workspaceDir,
-      executionIds: []
-    };
-    sessionRecord.activeExecutionId = executionId;
-    sessionRecord.executionIds.push(executionId);
-    if (receipt.nativeSessionRef !== undefined) {
-      sessionRecord.lastNativeSessionRef = receipt.nativeSessionRef;
-    }
-    sessions.set(sessionId, sessionRecord);
+      const systemPrompt = buildAgentBuilderSystemPrompt(availableSkills, targetRuntime);
+      const inputText = encodeBuilderInput(userRequest, currentDraft, {
+        availableSkills,
+        ...(targetRuntime === undefined ? {} : { targetRuntime })
+      });
 
-    reply.code(202);
-    return {
-      data: {
+      const receipt = await runtime.executions.start({
+        operationId,
+        runtimeId,
+        workspaceDirectory: workspaceDir,
+        input: { text: inputText },
+        settings: {
+          roleRevision: 1,
+          permissionProfile: 'builder_readonly',
+          authSource,
+          scopeId: sessionId,
+          model,
+          ...(thinking === undefined ? {} : { thinking }),
+          instructions: [systemPrompt],
+          skills: [],
+          mcp: [],
+          ...(credentialId === undefined ? {} : { credentialIds: [credentialId] })
+        },
+        ...(nativeSessionRef === undefined ? {} : { nativeSessionRef })
+      });
+
+      if (receipt.status === 'busy') {
+        return { kind: 'busy' };
+      }
+      if (receipt.status !== 'accepted' || receipt.executionId === undefined) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          `AI builder execution could not start (${receipt.reasonCode ?? receipt.status}).`,
+          receipt.reasonCode ?? 'start_rejected'
+        );
+      }
+
+      const executionId = receipt.executionId;
+      const record: BuilderTurnRecord = {
         executionId,
         sessionId,
-        state: 'preparing' as ExecutionState
+        operationId,
+        runtimeId,
+        validSkillIds,
+        ...(receipt.nativeSessionRef === undefined
+          ? {}
+          : { initialNativeSessionRef: receipt.nativeSessionRef })
+      };
+      turnsByExecutionId.set(executionId, record);
+      turnsByOperationId.set(operationId, record);
+
+      const sessionRecord: BuilderSessionRecord = existingSession ?? {
+        sessionId,
+        workspaceDir,
+        executionIds: []
+      };
+      sessionRecord.activeExecutionId = executionId;
+      sessionRecord.executionIds.push(executionId);
+      if (receipt.nativeSessionRef !== undefined) {
+        sessionRecord.lastNativeSessionRef = receipt.nativeSessionRef;
       }
-    };
+      sessions.set(sessionId, sessionRecord);
+
+      return {
+        kind: 'accepted',
+        data: {
+          executionId,
+          sessionId,
+          state: 'preparing' as ExecutionState
+        }
+      };
+    })();
+    const trackedStartPromise = startTaskPromise.finally(() => {
+      if (startingBySessionId.get(sessionId) === operationId) {
+        startingBySessionId.delete(sessionId);
+      }
+      const currentEntry = inFlightByOperationId.get(operationId);
+      if (currentEntry?.promise === trackedStartPromise) {
+        inFlightByOperationId.delete(operationId);
+      }
+    });
+    inFlightByOperationId.set(operationId, { sessionId, promise: trackedStartPromise });
+
+    const outcome = await trackedStartPromise;
+    if (outcome.kind === 'busy') {
+      reply.code(409);
+      return {
+        error: 'builder_turn_busy',
+        message: '上一条 AI 构建请求仍在生成中，请等待完成或先停止生成。'
+      };
+    }
+
+    reply.code(202);
+    return { data: outcome.data };
   });
 
   app.get('/api/agent-builder/turns/:executionId', async (request, reply) => {
@@ -664,7 +820,7 @@ export function registerAgentBuilderRoutes(
         sessionId: turn.sessionId,
         state: snapshot.state,
         replyText,
-        ...(draft === undefined ? {} : { draft }),
+        draft: draft ?? null,
         draftParseFailed,
         ...(nativeSessionRef === undefined ? {} : { nativeSessionRef }),
         ...(errorMessage === undefined ? {} : { errorMessage })
@@ -701,14 +857,4 @@ export function registerAgentBuilderRoutes(
     }
     return { data: receipt };
   });
-
-  return {
-    activeExecutionCount() {
-      let active = 0;
-      for (const s of sessions.values()) {
-        if (s.activeExecutionId !== undefined) active += 1;
-      }
-      return active;
-    }
-  };
 }

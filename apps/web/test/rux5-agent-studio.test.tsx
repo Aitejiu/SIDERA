@@ -11,6 +11,8 @@ import { clearAllObjectSaves } from '../src/app/objectSave.js';
 import { NewAgentDialog } from '../src/features/roles/NewAgentDialog.js';
 import { RoleDetailPage } from '../src/features/roles/RoleDetailPage.js';
 import { RoleSettings } from '../src/features/roles/RoleSettings.js';
+import { RuntimeWorkspacePane } from '../src/features/runtimes/RuntimeWorkspacePane.js';
+import { ApiError } from '../src/shared/api/client.js';
 import type {
   AgentBuilderTurnSnapshot,
   ResourceSummary,
@@ -26,6 +28,9 @@ const api = vi.hoisted(() => ({
   listRoles: vi.fn(),
   listRuntimeConfigs: vi.fn(),
   listRuntimesWithPreferences: vi.fn(),
+  syncRuntimes: vi.fn(),
+  runtimeUsage: vi.fn(),
+  runtimeKindUsage: vi.fn(),
   discoverRuntimes: vi.fn(),
   listCredentials: vi.fn(),
   listResources: vi.fn(),
@@ -69,6 +74,7 @@ const agyRuntime: RuntimeInstallation = {
   brand: { name: 'Antigravity', badge: 'IDE' },
   capabilities: {
     metadata: { status: 'supported' },
+    execution: { status: 'supported', reasonCode: 'oar-execution', constraints: {} },
     resources: {
       status: 'supported',
       constraints: {
@@ -88,7 +94,8 @@ const opencodeRuntime: RuntimeInstallation = {
   brand: { name: 'OpenCode' },
   capabilities: {
     metadata: { status: 'supported' },
-    resources: { status: 'supported' }
+    execution: { status: 'supported', reasonCode: 'oar-execution', constraints: {} },
+    resources: { status: 'supported', constraints: { mcpTransports: ['stdio', 'http'] } }
   },
   registeredAt: '2026-12-04T00:00:00.000Z'
 };
@@ -101,16 +108,41 @@ const codexRuntime: RuntimeInstallation = {
   brand: { name: 'Codex' },
   capabilities: {
     metadata: { status: 'supported' },
-    resources: { status: 'supported' }
+    execution: {
+      status: 'supported',
+      reasonCode: 'oar-execution',
+      constraints: { builderReadOnly: true }
+    },
+    resources: { status: 'supported', constraints: { mcpTransports: ['stdio', 'http'] } }
   },
   registeredAt: '2026-12-04T00:00:00.000Z'
 };
+
+const claudeRuntime: RuntimeInstallation = {
+  runtimeId: '33333333-3333-4333-8333-333333333334',
+  kind: 'claude',
+  executablePath: '/opt/homebrew/bin/claude',
+  version: 'v2.1.322',
+  brand: { name: 'Claude Code' },
+  capabilities: {
+    metadata: { status: 'supported' },
+    execution: {
+      status: 'supported',
+      reasonCode: 'oar-execution',
+      constraints: { builderReadOnly: true }
+    },
+    resources: { status: 'supported', constraints: { mcpTransports: ['stdio', 'http'] } }
+  },
+  registeredAt: '2026-12-04T00:00:00.000Z'
+};
+
+const freshCheckedAt = () => new Date().toISOString();
 
 const agyStatus: RuntimeNativeStatus = {
   runtimeId: agyRuntime.runtimeId,
   executablePath: agyRuntime.executablePath,
   executableVersion: agyRuntime.version,
-  checkedAt: '2026-12-04T00:00:00.000Z',
+  checkedAt: freshCheckedAt(),
   nativeStore: { status: 'ready' },
   models: [
     {
@@ -129,7 +161,7 @@ const ocStatus: RuntimeNativeStatus = {
   runtimeId: opencodeRuntime.runtimeId,
   executablePath: opencodeRuntime.executablePath,
   executableVersion: opencodeRuntime.version,
-  checkedAt: '2026-12-04T00:00:00.000Z',
+  checkedAt: freshCheckedAt(),
   nativeStore: { status: 'ready' },
   models: [
     {
@@ -146,7 +178,7 @@ const codexStatus: RuntimeNativeStatus = {
   runtimeId: codexRuntime.runtimeId,
   executablePath: codexRuntime.executablePath,
   executableVersion: codexRuntime.version,
-  checkedAt: '2026-12-04T00:00:00.000Z',
+  checkedAt: freshCheckedAt(),
   nativeStore: { status: 'ready' },
   models: [
     {
@@ -159,6 +191,24 @@ const codexStatus: RuntimeNativeStatus = {
     }
   ],
   auth: { providerId: 'openai', status: 'present', reasonCode: 'native_account_present' }
+};
+
+const claudeStatus: RuntimeNativeStatus = {
+  runtimeId: claudeRuntime.runtimeId,
+  executablePath: claudeRuntime.executablePath,
+  executableVersion: claudeRuntime.version,
+  checkedAt: freshCheckedAt(),
+  nativeStore: { status: 'ready' },
+  models: [
+    {
+      providerId: 'anthropic',
+      modelId: 'claude-sonnet-4-6',
+      displayName: 'Claude Sonnet 4.6',
+      isDefault: true,
+      efforts: ['medium', 'high']
+    }
+  ],
+  auth: { providerId: 'anthropic', status: 'present', reasonCode: 'native_account_present' }
 };
 
 const sharedSkill: ResourceSummary = {
@@ -418,7 +468,7 @@ describe('RUX-5 Agent Studio', () => {
       state: 'succeeded',
       replyText: '已为你拟好「架构审查员」草案。',
       draftParseFailed: false,
-      nativeSessionRef: { runtimeId: opencodeRuntime.runtimeId, sessionId: 'native-oc-1' },
+      nativeSessionRef: { runtimeId: codexRuntime.runtimeId, sessionId: 'native-codex-1' },
       draft: {
         name: '架构审查员',
         description: '排查回归风险与边界漏洞',
@@ -432,24 +482,44 @@ describe('RUX-5 Agent Studio', () => {
         sessionId: 'ses-ignored',
         state: 'running',
         replyText: '已为你拟好…',
+        draft: null,
         draftParseFailed: false
       })
       .mockResolvedValueOnce(turn1Done);
 
+    // OpenCode target borrows ready Codex read-only carrier cleanly with honest copy
+    expect(
+      screen.getByText(/空白隔离目录 · Codex 只读沙箱（禁止写入与命令修改） · 生成配置将绑定至 OpenCode/)
+    ).toBeVisible();
+
     await user.click(screen.getByRole('button', { name: '生成草稿' }));
+    expect(api.startAgentBuilderTurn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        runtimeId: codexRuntime.runtimeId,
+        targetRuntime: {
+          kind: 'opencode',
+          displayName: 'OpenCode',
+          modelId: 'deepseek-v4.1-flash',
+          supportsSkills: true
+        }
+      })
+    );
     await waitFor(() => expect(screen.getByRole('textbox', { name: '名称' })).toHaveValue('架构审查员'));
     expect(screen.getByRole('textbox', { name: '简介（可选）' })).toHaveValue('排查回归风险与边界漏洞');
     expect(screen.getByRole('textbox', { name: '系统指令（可选）' })).toHaveValue('## 检查列表\n- 测试覆盖');
     expect(screen.getByRole('button', { name: /Release Audit/ })).toHaveAttribute('aria-pressed', 'true');
 
-    // Switching runtime clears prior OpenCode nativeSessionRef before sending follow-up turn
+    // Switching target runtime clears prior carrier nativeSessionRef before sending follow-up turn
     await user.click(screen.getByRole('radio', { name: /Codex/ }));
+    expect(
+      screen.getByText(/^空白隔离目录 · Codex 只读沙箱（禁止写入与命令修改）$/)
+    ).toBeVisible();
     await user.clear(screen.getByRole('textbox', { name: '名称' }));
     await user.type(screen.getByRole('textbox', { name: '名称' }), '人工微调审查员');
     await user.clear(screen.getByRole('textbox', { name: '系统指令（可选）' }));
     await user.clear(screen.getByRole('textbox', { name: '简介（可选）' }));
 
-    // Next turn carries currentDraft cleanly and omits old OpenCode nativeSessionRef
+    // Next turn carries full 4-key currentDraft cleanly (with empty description & instructions)
     api.startAgentBuilderTurn.mockResolvedValueOnce({
       executionId: '88888888-8888-4888-8888-888888888802',
       sessionId: 'ses-ignored',
@@ -460,6 +530,7 @@ describe('RUX-5 Agent Studio', () => {
       sessionId: 'ses-ignored',
       state: 'running',
       replyText: '补充说明中…',
+      draft: null,
       draftParseFailed: false
     });
     await user.type(builderInput, '保持极简输出');
@@ -467,7 +538,18 @@ describe('RUX-5 Agent Studio', () => {
     expect(api.startAgentBuilderTurn).toHaveBeenLastCalledWith(
       expect.objectContaining({
         runtimeId: codexRuntime.runtimeId,
-        currentDraft: expect.objectContaining({ name: '人工微调审查员' })
+        currentDraft: {
+          name: '人工微调审查员',
+          description: '',
+          instructions: '',
+          skillIds: [sharedSkill.resourceId]
+        },
+        targetRuntime: {
+          kind: 'codex',
+          displayName: 'Codex CLI',
+          modelId: 'gpt-6.2-sol',
+          supportsSkills: true
+        }
       })
     );
     expect(api.startAgentBuilderTurn.mock.calls[1]![0].nativeSessionRef).toBeUndefined();
@@ -632,5 +714,309 @@ describe('RUX-5 Agent Studio', () => {
     );
     expect(api.registerRuntime).not.toHaveBeenCalled();
     expect(api.nativeStatus).not.toHaveBeenCalled();
+  });
+
+  it('RUX5-R1-01/05/06: handles missing read-only carrier, Claude carrier hint + Antigravity incompatible skill block, and polling retry/stop recovery', async () => {
+    const user = userEvent.setup();
+
+    // 1. No logged-in Codex/Claude carrier disables Builder inputs with honest message while allowing manual creation
+    const firstRender = render(
+      <NewAgentDialog
+        runtimes={[opencodeRuntime, agyRuntime]}
+        runtimeStatuses={{
+          [opencodeRuntime.runtimeId]: ocStatus,
+          [agyRuntime.runtimeId]: agyStatus
+        }}
+        resources={[sharedSkill]}
+        discovery={emptyDiscovery}
+        discoveryLoading={false}
+        discoveryError={null}
+        credentials={[]}
+        onClose={() => undefined}
+        onCreated={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onRuntimeRegistered={() => undefined}
+        onOpenConnections={() => undefined}
+        onOpenRuntimes={() => undefined}
+        onOpenRuntimeConfigs={() => undefined}
+      />
+    );
+    expect(
+      screen.getByText(/AI 草稿生成需要本机已登录的 Codex 或 Claude Code 提供只读\/Plan 受限执行环境/)
+    ).toBeVisible();
+    expect(screen.getByRole('textbox', { name: '告诉 AI 你想构建什么智能体' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '生成草稿' })).toBeDisabled();
+
+    // Select a shared skill while OpenCode is active, then switch to Antigravity -> retained & blocked!
+    await user.click(screen.getByRole('button', { name: /Release Audit/ }));
+    await user.type(screen.getByRole('textbox', { name: '名称' }), 'AGY 受阻测试');
+    await user.click(screen.getByRole('radio', { name: /Antigravity/ }));
+    expect(
+      screen.getByText(/当前所选 Runtime（Antigravity）不支持按需 Skill 投递；请先清空已选的 1 个 Skill/)
+    ).toBeVisible();
+    expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeDisabled();
+    expect(api.createRole).not.toHaveBeenCalled();
+
+    // Clicking 移除已选 Skills clears selection and unblocks submit
+    await user.click(screen.getByRole('button', { name: '移除已选 Skills' }));
+    expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeEnabled();
+    firstRender.unmount();
+    clearAllDrafts();
+
+    // 2. Claude borrowed carrier for Antigravity + transient polling error retry & stop recovery
+    render(
+      <NewAgentDialog
+        runtimes={[agyRuntime, claudeRuntime]}
+        runtimeStatuses={{
+          [agyRuntime.runtimeId]: agyStatus,
+          [claudeRuntime.runtimeId]: claudeStatus
+        }}
+        resources={[sharedSkill]}
+        discovery={emptyDiscovery}
+        discoveryLoading={false}
+        discoveryError={null}
+        credentials={[]}
+        onClose={() => undefined}
+        onCreated={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onRuntimeRegistered={() => undefined}
+        onOpenConnections={() => undefined}
+        onOpenRuntimes={() => undefined}
+        onOpenRuntimeConfigs={() => undefined}
+      />
+    );
+    await user.click(screen.getByRole('radio', { name: /Antigravity/ }));
+    expect(
+      screen.getByText(
+        /空白隔离目录 · Claude Plan 受限模式（已禁用读写与命令工具） · 生成配置将绑定至 Antigravity/
+      )
+    ).toBeVisible();
+
+    api.startAgentBuilderTurn.mockResolvedValueOnce({
+      executionId: '88888888-8888-4888-8888-888888888899',
+      sessionId: 'ses-99',
+      state: 'preparing'
+    });
+    api.getAgentBuilderTurn
+      .mockRejectedValueOnce(new Error('502 Bad Gateway'))
+      .mockResolvedValueOnce({
+        executionId: '88888888-8888-4888-8888-888888888899',
+        sessionId: 'ses-99',
+        state: 'succeeded',
+        replyText: '恢复观察并完成',
+        draftParseFailed: false,
+        draft: {
+          name: '恢复后的 AGY',
+          description: '通过恢复观察填入',
+          instructions: '按规则运行',
+          skillIds: []
+        }
+      });
+
+    await user.type(
+      screen.getByRole('textbox', { name: '告诉 AI 你想构建什么智能体' }),
+      '帮我创建 Antigravity 审查助手'
+    );
+    await user.click(screen.getByRole('button', { name: '生成草稿' }));
+
+    expect(api.startAgentBuilderTurn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        runtimeId: claudeRuntime.runtimeId,
+        targetRuntime: {
+          kind: 'antigravity',
+          displayName: 'Antigravity',
+          modelId: 'gemini-4-neon',
+          supportsSkills: false
+        }
+      })
+    );
+
+    // Transient poll failure keeps executionId & exposes both 重试继续观察 + 停止生成
+    await waitFor(() => expect(screen.getByText(/观察生成状态暂时中断：502 Bad Gateway/)).toBeVisible());
+    expect(screen.getByRole('button', { name: '重试继续观察' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '停止生成' })).toBeEnabled();
+
+    await user.click(screen.getByRole('button', { name: '重试继续观察' }));
+    await waitFor(() => expect(screen.getByRole('textbox', { name: '名称' })).toHaveValue('恢复后的 AGY'));
+
+    // 404 builder_turn_not_found DOES clear builderActiveTurn cleanly
+    api.startAgentBuilderTurn.mockResolvedValueOnce({
+      executionId: '88888888-8888-4888-8888-888888888898',
+      sessionId: 'ses-98',
+      state: 'preparing'
+    });
+    api.getAgentBuilderTurn.mockRejectedValueOnce(
+      new ApiError(404, 'builder_turn_not_found', 'missing turn')
+    );
+    await user.type(
+      screen.getByRole('textbox', { name: '告诉 AI 你想构建什么智能体' }),
+      '触发 404 清理'
+    );
+    await user.click(screen.getByRole('button', { name: '生成草稿' }));
+    await waitFor(() =>
+      expect(screen.getAllByRole('alert').some((el) => el.textContent?.includes('missing turn'))).toBe(true)
+    );
+    expect(screen.queryByRole('button', { name: '重试继续观察' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '生成草稿' })).toBeInTheDocument();
+  });
+
+  it('RUX5-R1-04: RuntimeWorkspacePane explicit check refreshes with refresh=true, syncs App runtimeStatuses, and evicts mismatched path/version + refreshes on syncRuntimes', async () => {
+    const user = userEvent.setup();
+    const onRuntimeStatusUpdated = vi.fn();
+    const emptyUsage = {
+      contractVersion: 'v1',
+      runtimeId: codexRuntime.runtimeId,
+      days: 30,
+      windowStart: freshCheckedAt(),
+      windowEnd: freshCheckedAt(),
+      activeExecutions: 0,
+      totals: {
+        executions: 0,
+        succeeded: 0,
+        failed: 0,
+        interrupted: 0,
+        running: 0,
+        successRate: null,
+        inputTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        totalTokens: 0,
+        cacheHitRate: null
+      },
+      daily: [],
+      byScope: [],
+      byModel: [],
+      linkedRoles: []
+    };
+    api.runtimeUsage.mockResolvedValue(emptyUsage);
+    api.runtimeKindUsage.mockResolvedValue({ ...emptyUsage, kind: 'codex' });
+
+    // 1. Direct RuntimeWorkspacePane test passes { refresh: true } & notifies parent
+    const pane = render(
+      <RuntimeWorkspacePane
+        runtime={codexRuntime}
+        configs={[]}
+        onRuntimeStatusUpdated={onRuntimeStatusUpdated}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: '检查账号与配额' }));
+    await waitFor(() =>
+      expect(api.nativeStatus).toHaveBeenCalledWith(codexRuntime.runtimeId, undefined, {
+        refresh: true
+      })
+    );
+    expect(onRuntimeStatusUpdated).toHaveBeenCalledWith(codexStatus);
+    pane.unmount();
+
+    // 2. Direct NewAgentDialog ignores mismatched executableVersion in runtimeStatuses prop
+    api.nativeStatus.mockClear();
+    const wrongVersionOc: RuntimeNativeStatus = { ...ocStatus, executableVersion: 'v9.9.9' };
+    api.nativeStatus.mockResolvedValueOnce(ocStatus);
+    const mismatchDialog = render(
+      <NewAgentDialog
+        runtimes={[opencodeRuntime]}
+        runtimeStatuses={{ [opencodeRuntime.runtimeId]: wrongVersionOc }}
+        discovery={emptyDiscovery}
+        discoveryLoading={false}
+        discoveryError={null}
+        credentials={[]}
+        onClose={() => undefined}
+        onCreated={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onRuntimeRegistered={() => undefined}
+        onOpenConnections={() => undefined}
+        onOpenRuntimes={() => undefined}
+        onOpenRuntimeConfigs={() => undefined}
+      />
+    );
+    await waitFor(() =>
+      expect(api.nativeStatus).toHaveBeenCalledWith(opencodeRuntime.runtimeId, undefined)
+    );
+    mismatchDialog.unmount();
+
+    // 3. App shell syncs explicit check from RuntimeWorkspacePane into App runtimeStatuses & refreshes after syncRuntimes
+    api.nativeStatus.mockClear();
+    const codexLoggedOut: RuntimeNativeStatus = {
+      ...codexStatus,
+      auth: { providerId: 'openai', status: 'absent', reasonCode: 'no_native_account' }
+    };
+    let codexNowLoggedIn = false;
+    api.nativeStatus.mockImplementation(async (id: string, _p?: string, opts?: { refresh?: boolean }) => {
+      if (id === codexRuntime.runtimeId) {
+        if (opts?.refresh === true) codexNowLoggedIn = true;
+        return codexNowLoggedIn ? { ...codexStatus, checkedAt: freshCheckedAt() } : codexLoggedOut;
+      }
+      if (id === agyRuntime.runtimeId) return agyStatus;
+      return ocStatus;
+    });
+    api.listRuntimesWithPreferences.mockResolvedValue({
+      installations: [codexRuntime, opencodeRuntime],
+      preferences: {}
+    });
+    api.syncRuntimes.mockResolvedValue({
+      installations: [codexRuntime, opencodeRuntime],
+      preferences: {},
+      discoveryStatus: 'complete',
+      warnings: [],
+      syncedAt: freshCheckedAt()
+    });
+
+    window.history.replaceState({}, '', '/runtimes');
+    render(<App />);
+    await waitFor(() =>
+      expect(api.nativeStatus).toHaveBeenCalledWith(codexRuntime.runtimeId)
+    );
+    expect(api.nativeStatus).toHaveBeenCalledWith(opencodeRuntime.runtimeId);
+
+    // Select Codex in runtimes rail, click explicit check -> passes { refresh: true } & updates App cache to present
+    const rail = await screen.findByRole('list', { name: '已安装运行时品牌' });
+    await user.click(within(rail).getByRole('button', { name: /Codex/ }));
+    await user.click(screen.getByRole('button', { name: '检查账号与配额' }));
+    await waitFor(() =>
+      expect(api.nativeStatus).toHaveBeenCalledWith(codexRuntime.runtimeId, undefined, {
+        refresh: true
+      })
+    );
+
+    // Navigate to Agents -> NewAgentDialog -> switching to Codex consumes synced App cache with zero new nativeStatus calls!
+    api.nativeStatus.mockClear();
+    await user.click(screen.getByRole('button', { name: '智能体' }));
+    const openCreateButtons = await screen.findAllByRole('button', { name: '新建智能体' });
+    await user.click(openCreateButtons[0]!);
+    await user.click(await screen.findByRole('radio', { name: /Codex/ }));
+    expect(screen.getByText('可用')).toBeVisible();
+    expect(api.nativeStatus).not.toHaveBeenCalled();
+
+    // Navigate back to Runtimes & click 同步本机运行时 -> triggers background { refresh: true }
+    // Even if returned status has an almost-expired checkedAt (299.85s old), App schedules automatic stale-while-revalidate!
+    const nearExpiryCodex: RuntimeNativeStatus = {
+      ...codexStatus,
+      checkedAt: new Date(Date.now() - 299_850).toISOString()
+    };
+    const revalidatedCodex: RuntimeNativeStatus = {
+      ...codexStatus,
+      checkedAt: new Date(Date.now() + 1_000).toISOString()
+    };
+    let syncRefreshCalls = 0;
+    api.nativeStatus.mockImplementation(async (id: string, _p?: string, opts?: { refresh?: boolean }) => {
+      if (id === codexRuntime.runtimeId && opts?.refresh === true) {
+        syncRefreshCalls += 1;
+        return syncRefreshCalls === 1 ? nearExpiryCodex : revalidatedCodex;
+      }
+      return id === codexRuntime.runtimeId ? codexStatus : ocStatus;
+    });
+
+    await user.click(screen.getByRole('button', { name: '运行时' }));
+    api.nativeStatus.mockClear();
+    await user.click(screen.getByRole('button', { name: '同步本机运行时' }));
+    await waitFor(() =>
+      expect(api.nativeStatus).toHaveBeenCalledWith(codexRuntime.runtimeId, undefined, {
+        refresh: true
+      })
+    );
+    // Automatic TTL expiry background refresh fires within ~250ms
+    await waitFor(() => expect(syncRefreshCalls).toBeGreaterThanOrEqual(2), { timeout: 2_000 });
   });
 });

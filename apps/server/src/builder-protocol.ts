@@ -11,6 +11,13 @@ export interface AgentBuilderAvailableSkill {
   readonly description: string;
 }
 
+export interface AgentBuilderTargetRuntime {
+  readonly kind: string;
+  readonly displayName: string;
+  readonly modelId?: string;
+  readonly supportsSkills: boolean;
+}
+
 export interface ParsedBuilderDraftResult {
   readonly draft?: AgentBuilderDraftPayload;
   readonly parseFailed: boolean;
@@ -25,13 +32,16 @@ function sanitizeInlineLine(value: string): string {
 }
 
 export function buildAgentBuilderSystemPrompt(
-  availableSkills: readonly AgentBuilderAvailableSkill[]
+  availableSkills: readonly AgentBuilderAvailableSkill[],
+  targetRuntime?: AgentBuilderTargetRuntime
 ): string {
+  const effectiveSkills =
+    targetRuntime?.supportsSkills === false ? [] : availableSkills;
   const lines: string[] = [
     '你是 Agent Workbench 的「AI 智能体构建助手」（Agent Builder）。',
     '',
     '## 运行环境与严格只读边界',
-    '- 你正运行在一个空白、隔离的规划工作目录中，仅用于通过自然对话帮用户设计或完善一个自定义智能体的配置草稿。',
+    '- 你正运行在一个空白、隔离的规划工作目录与受限只读/Plan 模式下，仅用于通过自然对话帮用户设计或完善一个自定义智能体的配置草稿。',
     '- **严禁探索、读取、修改任何本地代码仓库或用户项目文件**；**严禁执行任何写入、安装、网络修改或高风险命令**。请直接根据用户的文字需求与现有草稿状态作答。',
     '',
     '## 对话风格与产出节奏',
@@ -43,14 +53,33 @@ export function buildAgentBuilderSystemPrompt(
     '- `name`：简洁清晰的智能体名称（建议不超过 40 个字符）。',
     '- `description`：简短一句话职责说明（150 字以内）。',
     '- `instructions`：高质量、可执行的 Markdown 系统指令（说明定位、工作步骤、输出标准与边界；简练聚焦，不要堆砌空话）。',
-    '- `skillIds`：字符串数组，**只能**从下面列出的可用共享 Skills ID 中挑选与当前智能体职责高度匹配的项目；若无匹配或列表为空，设为 `[]`。'
+    '- `skillIds`：字符串数组，**只能**从下面列出的可用共享 Skills ID 中挑选与当前智能体职责高度匹配的项目；若无匹配、列表为空或目标 Runtime 不支持按需 Skill，设为 `[]`。'
   ];
 
-  if (availableSkills.length === 0) {
+  if (targetRuntime !== undefined) {
+    lines.push(
+      '',
+      '## 目标智能体运行环境',
+      `- 目标 Runtime：${sanitizeInlineLine(targetRuntime.displayName)}（${sanitizeInlineLine(targetRuntime.kind)}${
+        targetRuntime.modelId ? ` · 模型 ${sanitizeInlineLine(targetRuntime.modelId)}` : ''
+      }）`,
+      targetRuntime.supportsSkills
+        ? '- Skill 投递能力：支持按需挂载工作区共享 Skills。'
+        : '- Skill 投递能力：**不支持**按需 Skill 挂载；`skillIds` 必须返回 `[]`，相关约束请直接写入 `instructions`。'
+    );
+  }
+
+  if (targetRuntime?.supportsSkills === false) {
+    lines.push(
+      '',
+      '## 当前可用的共享 Skills',
+      '（目标智能体所选 Runtime 不支持按需 Skill 挂载；`skillIds` 请务必返回 `[]`。）'
+    );
+  } else if (effectiveSkills.length === 0) {
     lines.push('', '## 当前可用的共享 Skills', '（当前工作区暂无可用共享 Skill；`skillIds` 请返回 `[]`。）');
   } else {
     lines.push('', '## 当前可用的共享 Skills（仅可使用以下 ID）');
-    for (const skill of availableSkills) {
+    for (const skill of effectiveSkills) {
       const desc = sanitizeInlineLine(skill.description);
       lines.push(
         `- ID: \`${sanitizeInlineLine(skill.id)}\` | 名称: ${sanitizeInlineLine(skill.name)}${
@@ -76,30 +105,46 @@ export function buildAgentBuilderSystemPrompt(
   return lines.join('\n');
 }
 
+export interface EncodeBuilderInputOptions {
+  readonly availableSkills?: readonly AgentBuilderAvailableSkill[];
+  readonly targetRuntime?: AgentBuilderTargetRuntime;
+}
+
 export function encodeBuilderInput(
   userRequest: string,
-  currentDraft?: AgentBuilderDraftPayload
+  currentDraft?: AgentBuilderDraftPayload,
+  options?: EncodeBuilderInputOptions
 ): string {
-  if (currentDraft === undefined) {
-    return `[User Message]\n${userRequest}`;
-  }
-  const summary: Record<string, unknown> = {};
-  if (typeof currentDraft.name === 'string' && currentDraft.name.trim() !== '') {
-    summary.name = currentDraft.name.trim();
-  }
-  if (typeof currentDraft.description === 'string' && currentDraft.description.trim() !== '') {
-    summary.description = currentDraft.description.trim();
-  }
-  if (typeof currentDraft.instructions === 'string' && currentDraft.instructions.trim() !== '') {
-    summary.instructions = currentDraft.instructions;
-  }
-  if (Array.isArray(currentDraft.skillIds) && currentDraft.skillIds.length > 0) {
-    summary.skillIds = currentDraft.skillIds;
-  }
-  if (Object.keys(summary).length === 0) {
-    return `[User Message]\n${userRequest}`;
-  }
-  return `[Current Form State]\n${JSON.stringify(summary, null, 2)}\n\n[User Message]\n${userRequest}`;
+  const effectiveSkills =
+    options?.targetRuntime?.supportsSkills === false
+      ? []
+      : (options?.availableSkills ?? []);
+  const encodedState = {
+    user_request: userRequest,
+    current_draft: {
+      name: typeof currentDraft?.name === 'string' ? currentDraft.name.trim() : '',
+      description: typeof currentDraft?.description === 'string' ? currentDraft.description.trim() : '',
+      instructions: typeof currentDraft?.instructions === 'string' ? currentDraft.instructions : '',
+      skill_ids: Array.isArray(currentDraft?.skillIds) ? [...currentDraft.skillIds] : []
+    },
+    selected_runtime:
+      options?.targetRuntime === undefined
+        ? null
+        : {
+            kind: sanitizeInlineLine(options.targetRuntime.kind),
+            displayName: sanitizeInlineLine(options.targetRuntime.displayName),
+            ...(options.targetRuntime.modelId === undefined
+              ? {}
+              : { modelId: sanitizeInlineLine(options.targetRuntime.modelId) }),
+            supportsSkills: options.targetRuntime.supportsSkills
+          },
+    available_skills: effectiveSkills.map((skill) => ({
+      id: sanitizeInlineLine(skill.id),
+      name: sanitizeInlineLine(skill.name),
+      description: sanitizeInlineLine(skill.description)
+    }))
+  };
+  return `[Current Form State]\n${JSON.stringify(encodedState, null, 2)}\n\n[User Message]\n${userRequest}`;
 }
 
 /**

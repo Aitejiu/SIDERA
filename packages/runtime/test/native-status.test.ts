@@ -858,4 +858,150 @@ describe('RUX-5 OarNativeStatusService snapshot cache and coalescing', () => {
     expect(f2.models.map((m) => m.modelId)).toEqual(['ok-now']);
     expect(flakyModels).toHaveBeenCalledTimes(2);
   });
+
+  it('RUX5-R1-03: clears in-flight entry on ENOTDIR without unhandledRejection', async () => {
+    const root = temporaryDirectory();
+    const blockingFile = path.join(root, 'not-a-directory');
+    writeFileSync(blockingFile, 'occupied');
+
+    const service = new OarNativeStatusService({
+      store: store(),
+      dataRoot: blockingFile,
+      authorizer: authorizer(),
+      nativeDataDirectory: nativeData(root),
+      oarAdapter: mockAdapter()
+    });
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      await expect(
+        Promise.all([
+          service.inspect({ runtimeId: '11111111-1111-4111-8111-111111111111', providerId: 'a' }),
+          service.inspect({ runtimeId: '11111111-1111-4111-8111-111111111111', providerId: 'b' })
+        ])
+      ).rejects.toThrow();
+
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).toHaveLength(0);
+
+      // Re-invoking retries cleanly instead of clinging to a poisoned in-flight promise.
+      await expect(
+        service.inspect({ runtimeId: '11111111-1111-4111-8111-111111111111' })
+      ).rejects.toThrow();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('RUX5-R1-04: never caches absent, invalid, or unknown auth status so post-login inspect reflects present immediately', async () => {
+    const root = temporaryDirectory();
+    const data = nativeData(root);
+    let loggedIn = false;
+    let reauthRequired = false;
+
+    const codexDir = path.join(root, 'codex-home');
+    mkdirSync(codexDir, { recursive: true });
+    const prevCodexHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = codexDir;
+
+    const db = new Database(':memory:');
+    for (const migration of runtimeMigrations) {
+      for (const statement of migration.statements) db.exec(statement);
+    }
+    const runtimeStore = new RuntimeStore(db as unknown as RuntimeDatabase);
+    runtimeStore.createInstallation({
+      runtimeId: '22222222-2222-4222-8222-222222222222',
+      kind: 'codex',
+      executablePath: '/opt/codex',
+      version: 'v0.174.0',
+      capabilities: {},
+      registeredAt: '2026-12-04T00:00:00.000Z'
+    });
+    runtimeStore.createInstallation({
+      runtimeId: '33333333-3333-4333-8333-333333333333',
+      kind: 'opencode',
+      executablePath: '/opt/opencode',
+      version: 'v2.4.3',
+      capabilities: {},
+      registeredAt: '2026-12-04T00:00:00.000Z'
+    });
+
+    const codexAuthSpy = vi.fn(async () =>
+      loggedIn ? ({ kind: 'logged_in' } as const) : ({ kind: 'logged_out' } as const)
+    );
+    const codexUsageSpy = vi.fn(async () =>
+      reauthRequired
+        ? ({ kind: 'reauth_required', reason: 'credentials_rejected', windows: [] } as const)
+        : ({ kind: 'unavailable', reason: 'unsupported' } as const)
+    );
+
+    let openCodeConfigured = false;
+    const ocProvidersSpy = vi.fn(async () => [
+      { providerId: 'opencode-go', name: 'OpenCode Go', configured: openCodeConfigured, methods: [] }
+    ]);
+
+    const service = new OarNativeStatusService({
+      store: runtimeStore,
+      dataRoot: path.join(root, 'runtime-auth'),
+      authorizer: authorizer(),
+      nativeDataDirectory: data,
+      cacheTtlMs: 300_000,
+      oarAdapter: mockAdapter({
+        authStatus: async (kind) => (kind === 'codex' ? codexAuthSpy() : { kind: 'logged_in' }),
+        accountUsage: async (kind) => (kind === 'codex' ? codexUsageSpy() : { kind: 'unavailable', reason: 'unsupported' }),
+        providers: ocProvidersSpy,
+        listModels: vi.fn(async (kind) => ({
+          kind: 'ok' as const,
+          models: [
+            kind === 'codex'
+              ? { id: 'openai/gpt-6.2-sol', default: true }
+              : { id: 'opencode-go/minimax-m3', default: true }
+          ]
+        }))
+      })
+    });
+
+    try {
+      // 1. Codex logged_out -> absent -> NOT cached
+      const absentRes = await service.inspect({ runtimeId: '22222222-2222-4222-8222-222222222222' });
+      expect(absentRes.auth?.status).toBe('absent');
+
+      // 2. Codex reauth_required -> invalid -> NOT cached
+      loggedIn = true;
+      reauthRequired = true;
+      const invalidRes = await service.inspect({ runtimeId: '22222222-2222-4222-8222-222222222222' });
+      expect(invalidRes.auth?.status).toBe('invalid');
+
+      // 3. Codex fixed -> present -> NOW cached
+      reauthRequired = false;
+      const presentRes = await service.inspect({ runtimeId: '22222222-2222-4222-8222-222222222222' });
+      expect(presentRes.auth?.status).toBe('present');
+      expect(codexAuthSpy).toHaveBeenCalledTimes(3);
+
+      // 4. Subsequent plain read hits cache (0 extra adapter calls)
+      const cachedPresent = await service.inspect({
+        runtimeId: '22222222-2222-4222-8222-222222222222'
+      });
+      expect(cachedPresent.auth?.status).toBe('present');
+      expect(codexAuthSpy).toHaveBeenCalledTimes(3);
+
+      // 5. OpenCode unknown/unconfigured -> NOT cached until configured=true
+      const ocUnknown = await service.inspect({ runtimeId: '33333333-3333-4333-8333-333333333333' });
+      expect(ocUnknown.auth?.status).toBe('unknown');
+      openCodeConfigured = true;
+      const ocPresent = await service.inspect({ runtimeId: '33333333-3333-4333-8333-333333333333' });
+      expect(ocPresent.auth?.status).toBe('present');
+      expect(ocProvidersSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = prevCodexHome;
+      db.close();
+    }
+  });
 });

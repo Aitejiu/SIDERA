@@ -1106,20 +1106,20 @@ export class OarNativeStatusService implements RuntimeNativeStatusService {
     const inFlightKey = `${installation.runtimeId}\0${fingerprint}\0${probeGeneration}`;
     let probePromise = this.#inFlight.get(inFlightKey);
     if (probePromise === undefined) {
-      probePromise = this.#runStatusProbe({
+      const trackedPromise = this.#runStatusProbe({
         installation,
         kind,
         catalog,
         envInfo,
         fingerprint,
         probeGeneration
-      });
-      this.#inFlight.set(inFlightKey, probePromise);
-      void probePromise.finally(() => {
-        if (this.#inFlight.get(inFlightKey) === probePromise) {
+      }).finally(() => {
+        if (this.#inFlight.get(inFlightKey) === trackedPromise) {
           this.#inFlight.delete(inFlightKey);
         }
       });
+      this.#inFlight.set(inFlightKey, trackedPromise);
+      probePromise = trackedPromise;
     }
 
     const outcome = await probePromise;
@@ -1256,10 +1256,12 @@ export class OarNativeStatusService implements RuntimeNativeStatusService {
         ...(accountUsage === undefined ? {} : { accountUsage })
       };
 
+      const defaultProjection = projectStatusFromSnapshot(snapshot, undefined);
       const healthyForCache =
         authResult.status === 'fulfilled' &&
         modelsResult.status === 'fulfilled' &&
-        (catalog.credentialScope !== 'per_provider' || providersResult.status === 'fulfilled');
+        (catalog.credentialScope !== 'per_provider' || providersResult.status === 'fulfilled') &&
+        defaultProjection.auth?.status === 'present';
       const currentGen = this.#generations.get(installation.runtimeId) ?? 0;
       if (healthyForCache && currentGen === probeGeneration) {
         this.#snapshots.set(installation.runtimeId, snapshot);

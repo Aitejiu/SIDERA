@@ -78,6 +78,9 @@ class ScriptedBuilderGateway implements RuntimeExecutionGateway {
   }
 
   async start(request: RuntimeExecutionRequest): Promise<ExecutionStartReceipt> {
+    if (this.onStartGate !== undefined) {
+      await this.onStartGate(request);
+    }
     this.requests.push(request);
     const executionId = this.nextExecutionId;
     if (!this.snapshots.has(executionId)) {
@@ -91,6 +94,7 @@ class ScriptedBuilderGateway implements RuntimeExecutionGateway {
       nativeSessionRef: request.nativeSessionRef ?? this.nextNativeSessionRef
     };
   }
+  onStartGate?: (request: RuntimeExecutionRequest) => Promise<void>;
 
   async getOperation(operationId: Uuid): Promise<ExecutionStartReceipt> {
     return {
@@ -161,13 +165,15 @@ class ScriptedBuilderGateway implements RuntimeExecutionGateway {
 
 async function createBuilderTestApp(gateway: ScriptedBuilderGateway, dataDir = temporaryDirectory()) {
   const shimDir = temporaryDirectory();
+  const fakeCodex = path.join(shimDir, 'codex');
   const fakeOpenCode = path.join(shimDir, 'opencode');
+  writeFileSync(fakeCodex, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   writeFileSync(fakeOpenCode, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
 
   const workbench = await createWorkbenchApp({
     dataDir,
     runtimeExecutionGateway: gateway,
-    runtimeProbeVersion: async () => 'v2.3.2',
+    runtimeProbeVersion: async (_exec, kind) => (kind === 'codex' ? 'v0.174.0' : 'v2.3.2'),
     catalogSecretStore: {
       putNew: async () => undefined,
       replaceOwned: async () => undefined,
@@ -176,11 +182,20 @@ async function createBuilderTestApp(gateway: ScriptedBuilderGateway, dataDir = t
     }
   });
   openApps.push(workbench);
-  const installed = await workbench.modules.runtime.installations.register({
+  const codexInstalled = await workbench.modules.runtime.installations.register({
+    executablePath: fakeCodex,
+    kind: 'codex'
+  });
+  const opencodeInstalled = await workbench.modules.runtime.installations.register({
     executablePath: fakeOpenCode,
     kind: 'opencode'
   });
-  return { workbench, dataDir, runtimeId: installed.runtimeId };
+  return {
+    workbench,
+    dataDir,
+    runtimeId: codexInstalled.runtimeId,
+    opencodeRuntimeId: opencodeInstalled.runtimeId
+  };
 }
 
 function injectJson(
@@ -252,9 +267,39 @@ describe('builder-protocol pure helpers', () => {
     expect(prompt).toContain('Release Audit');
     expect(prompt).toContain('严禁探索、读取、修改任何本地代码仓库或用户项目文件');
 
-    expect(
-      encodeBuilderInput('加上安全扫描', { name: 'Sec Bot', skillIds: ['skill-1'] })
-    ).toContain('[Current Form State]');
+    const encodedCleared = encodeBuilderInput(
+      '请清空技能并重写',
+      { name: '', description: '', instructions: '', skillIds: [] },
+      {
+        availableSkills: [{ id: 'skill-1', name: 'Release Audit', description: 'Check release gates' }],
+        targetRuntime: {
+          kind: 'codex',
+          displayName: 'Codex',
+          modelId: 'gpt-6.2-sol',
+          supportsSkills: true
+        }
+      }
+    );
+    expect(encodedCleared).toContain('[Current Form State]');
+    const jsonBlock = JSON.parse(
+      encodedCleared.replace(/^\[Current Form State\]\n/, '').split('\n\n[User Message]\n')[0]!
+    );
+    expect(jsonBlock).toEqual({
+      user_request: '请清空技能并重写',
+      current_draft: {
+        name: '',
+        description: '',
+        instructions: '',
+        skill_ids: []
+      },
+      selected_runtime: {
+        kind: 'codex',
+        displayName: 'Codex',
+        modelId: 'gpt-6.2-sol',
+        supportsSkills: true
+      },
+      available_skills: [{ id: 'skill-1', name: 'Release Audit', description: 'Check release gates' }]
+    });
   });
 });
 
@@ -320,6 +365,7 @@ describe('RUX-5 isolated /api/agent-builder/turns API', () => {
     expect(readdirSync(expectedWorkspace)).toEqual([]);
     expect(execReq.settings.skills).toEqual([]);
     expect(execReq.settings.mcp).toEqual([]);
+    expect(execReq.settings.permissionProfile).toBe('builder_readonly');
     expect(execReq.settings.instructions[0]).toContain(sharedSkill.resourceId);
     expect(execReq.settings.instructions[0]).not.toContain(archivedShared.resourceId);
     expect(execReq.settings.instructions[0]).not.toContain(rolePrivateSkill.resourceId);
@@ -368,7 +414,8 @@ describe('RUX-5 isolated /api/agent-builder/turns API', () => {
     );
     expect(streamingGet.statusCode).toBe(200);
     expect(streamingGet.json().data.replyText).toBe('已为你设计完成。');
-    expect(streamingGet.json().data.draft).toBeUndefined();
+    expect('draft' in streamingGet.json().data).toBe(true);
+    expect(streamingGet.json().data.draft).toBeNull();
 
     // Terminal succeeded parses draft and filters out archived/private/hallucinated skillIds
     gateway.setExecutionState('22222222-2222-4222-8222-222222222222', 'succeeded', [
@@ -522,9 +569,10 @@ describe('RUX-5 isolated /api/agent-builder/turns API', () => {
     expect(gapGet.json().data).toMatchObject({
       state: 'succeeded',
       replyText: '先看自然语言说明。',
+      draft: null,
       draftParseFailed: true
     });
-    expect(gapGet.json().data.draft).toBeUndefined();
+    expect('draft' in gapGet.json().data).toBe(true);
 
     // Interrupt active turn cleanly
     const intSession = randomUUID();
@@ -549,5 +597,208 @@ describe('RUX-5 isolated /api/agent-builder/turns API', () => {
       executionId: '44444444-4444-4444-8444-444444444444',
       operationId: interruptOp
     });
+  });
+
+  it('RUX5-R1-01/02/05/07: enforces builderReadOnly 409, true concurrent admission locks, targetRuntime supportsSkills filtering, and draft length validation', async () => {
+    const gateway = new ScriptedBuilderGateway();
+    const { workbench, runtimeId, opencodeRuntimeId } = await createBuilderTestApp(gateway);
+    gateway.nextNativeSessionRef = { runtimeId, sessionId: 'ses_builder_ro' };
+
+    const sharedSkill = await workbench.modules.catalog.service.createResource({
+      kind: 'skill',
+      name: 'Audit Skill',
+      description: 'Checks audits',
+      ownership: { kind: 'shared' }
+    });
+
+    // RUX5-R1-01: opencode carrier does not support builder_readonly -> 409 builder_readonly_unsupported before start
+    const unsupportedCarrierRes = await injectJson(workbench, 'POST', '/api/agent-builder/turns', {
+      sessionId: randomUUID(),
+      operationId: randomUUID(),
+      runtimeId: opencodeRuntimeId,
+      model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash' },
+      authSource: 'native_current',
+      userRequest: '设计一个助手'
+    });
+    expect(unsupportedCarrierRes.statusCode).toBe(409);
+    expect(unsupportedCarrierRes.json().error).toBe('builder_readonly_unsupported');
+    expect(gateway.requests).toHaveLength(0);
+
+    // RUX5-R1-07: draft limit validation
+    for (const invalidDraft of [
+      { name: 'a'.repeat(201) },
+      { description: 'b'.repeat(4001) },
+      { instructions: 'c'.repeat(100_001) },
+      { skillIds: Array.from({ length: 101 }, () => 'id') },
+      { skillIds: ['   '] },
+      { skillIds: ['x'.repeat(129)] }
+    ]) {
+      const badDraftRes = await injectJson(workbench, 'POST', '/api/agent-builder/turns', {
+        sessionId: randomUUID(),
+        operationId: randomUUID(),
+        runtimeId,
+        model: { providerId: 'openai', modelId: 'gpt-6.2-sol' },
+        authSource: 'native_current',
+        userRequest: '校验草稿上限',
+        currentDraft: invalidDraft
+      });
+      expect(badDraftRes.statusCode).toBe(400);
+      expect(badDraftRes.json().error).toBe('invalid_request');
+    }
+
+    // RUX5-R1-02 Case A: true overlapping concurrent POSTs on same sessionId + distinct operationId
+    let releaseStartA!: () => void;
+    let enterStartA!: () => void;
+    const enteredA = new Promise<void>((resolve) => {
+      enterStartA = resolve;
+    });
+    const gateA = new Promise<void>((resolve) => {
+      releaseStartA = resolve;
+    });
+    gateway.onStartGate = async () => {
+      enterStartA();
+      await gateA;
+    };
+    const concurrentSessionA = randomUUID();
+    gateway.nextExecutionId = '55555555-5555-4555-8555-555555555555';
+
+    const reqA1Promise = injectJson(workbench, 'POST', '/api/agent-builder/turns', {
+      sessionId: concurrentSessionA,
+      operationId: randomUUID(),
+      runtimeId,
+      model: { providerId: 'openai', modelId: 'gpt-6.2-sol' },
+      authSource: 'native_current',
+      userRequest: '首轮并发 A1'
+    });
+    await enteredA;
+    const reqA2Promise = injectJson(workbench, 'POST', '/api/agent-builder/turns', {
+      sessionId: concurrentSessionA,
+      operationId: randomUUID(),
+      runtimeId,
+      model: { providerId: 'openai', modelId: 'gpt-6.2-sol' },
+      authSource: 'native_current',
+      userRequest: '首轮并发 A2'
+    });
+    releaseStartA();
+    const [resA1, resA2] = await Promise.all([reqA1Promise, reqA2Promise]);
+    expect(resA1.statusCode).toBe(202);
+    expect(resA2.statusCode).toBe(409);
+    expect(resA2.json().error).toBe('builder_turn_busy');
+    expect(gateway.requests).toHaveLength(1);
+
+    // RUX5-R1-02 Case B: true overlapping concurrent POSTs on same sessionId + identical operationId -> coalesce to identical 202
+    let releaseStartB!: () => void;
+    let enterStartB!: () => void;
+    const enteredB = new Promise<void>((resolve) => {
+      enterStartB = resolve;
+    });
+    const gateB = new Promise<void>((resolve) => {
+      releaseStartB = resolve;
+    });
+    gateway.onStartGate = async () => {
+      enterStartB();
+      await gateB;
+    };
+    const concurrentSessionB = randomUUID();
+    const sharedOpB = randomUUID();
+    gateway.nextExecutionId = '66666666-6666-4666-8666-666666666666';
+
+    const reqB1Promise = injectJson(workbench, 'POST', '/api/agent-builder/turns', {
+      sessionId: concurrentSessionB,
+      operationId: sharedOpB,
+      runtimeId,
+      model: { providerId: 'openai', modelId: 'gpt-6.2-sol' },
+      authSource: 'native_current',
+      userRequest: '幂等重叠 B1'
+    });
+    await enteredB;
+    const reqB2Promise = injectJson(workbench, 'POST', '/api/agent-builder/turns', {
+      sessionId: concurrentSessionB,
+      operationId: sharedOpB,
+      runtimeId,
+      model: { providerId: 'openai', modelId: 'gpt-6.2-sol' },
+      authSource: 'native_current',
+      userRequest: '幂等重叠 B2'
+    });
+    releaseStartB();
+    const [resB1, resB2] = await Promise.all([reqB1Promise, reqB2Promise]);
+    expect(resB1.statusCode).toBe(202);
+    expect(resB2.statusCode).toBe(202);
+    expect(resB1.json().data.executionId).toBe('66666666-6666-4666-8666-666666666666');
+    expect(resB2.json().data.executionId).toBe('66666666-6666-4666-8666-666666666666');
+    expect(gateway.requests).toHaveLength(2);
+    gateway.onStartGate = undefined;
+
+    // RUX5-R1-05: targetRuntime.supportsSkills === false omits availableSkills and strips skillIds to []
+    const noSkillSession = randomUUID();
+    gateway.nextExecutionId = '77777777-7777-4777-8777-777777777777';
+    const noSkillStart = await injectJson(workbench, 'POST', '/api/agent-builder/turns', {
+      sessionId: noSkillSession,
+      operationId: randomUUID(),
+      runtimeId,
+      model: { providerId: 'openai', modelId: 'gpt-6.2-sol' },
+      authSource: 'native_current',
+      userRequest: '创建 Antigravity 助手',
+      targetRuntime: {
+        kind: 'antigravity',
+        displayName: 'Antigravity',
+        modelId: 'gemini-4-neon',
+        supportsSkills: false
+      }
+    });
+    expect(noSkillStart.statusCode).toBe(202);
+    const req3 = gateway.requests[2]!;
+    expect(req3.settings.instructions[0]).not.toContain(sharedSkill.resourceId);
+    expect(req3.input.text).toContain('"supportsSkills": false');
+    expect(req3.input.text).toContain('"available_skills": []');
+
+    gateway.setExecutionState('77777777-7777-4777-8777-777777777777', 'succeeded', [
+      {
+        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        executionId: '77777777-7777-4777-8777-777777777777',
+        sequence: 1,
+        kind: 'reply.delta',
+        occurredAt: '2026-12-04T00:00:03.000Z',
+        data: {
+          delta:
+            '已完成草案。\n<agent_draft>' +
+            JSON.stringify({
+              name: 'AGY 助手',
+              description: '测试',
+              instructions: '直接回复',
+              skillIds: [sharedSkill.resourceId]
+            }) +
+            '</agent_draft>'
+        }
+      }
+    ]);
+    const noSkillGet = await injectJson(
+      workbench,
+      'GET',
+      '/api/agent-builder/turns/77777777-7777-4777-8777-777777777777'
+    );
+    expect(noSkillGet.statusCode).toBe(200);
+    expect(noSkillGet.json().data.draft.skillIds).toEqual([]);
+
+    // /api/runtimes/:runtimeId/executions validates settings.permissionProfile strictly
+    const badProfileExec = await injectJson(
+      workbench,
+      'POST',
+      `/api/runtimes/${runtimeId}/executions`,
+      {
+        operationId: randomUUID(),
+        workspaceDirectory: temporaryDirectory(),
+        input: { text: 'test' },
+        settings: {
+          roleRevision: 1,
+          permissionProfile: 'escalated',
+          instructions: [],
+          skills: [],
+          mcp: []
+        }
+      }
+    );
+    expect(badProfileExec.statusCode).toBe(400);
+    expect(badProfileExec.json().error).toBe('invalid_request');
   });
 });

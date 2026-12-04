@@ -402,6 +402,46 @@ export function releaseInteractiveTerminalControlKeepalive(
   }
 }
 
+export const RUNTIME_STATUS_CACHE_TTL_MS = 300_000;
+
+export function isMatchingCachedRuntimeStatus(
+  cached: RuntimeNativeStatus | undefined | null,
+  runtime: Pick<RuntimeInstallation, 'runtimeId' | 'executablePath' | 'version'> | undefined | null
+): cached is RuntimeNativeStatus {
+  if (!cached || !runtime) return false;
+  return (
+    cached.runtimeId === runtime.runtimeId &&
+    cached.executablePath === runtime.executablePath &&
+    cached.executableVersion === runtime.version
+  );
+}
+
+export function isCachedRuntimeStatusExpired(
+  cached: Pick<RuntimeNativeStatus, 'checkedAt'>,
+  nowMs = Date.now()
+): boolean {
+  const checkedMs = Date.parse(cached.checkedAt);
+  return !Number.isFinite(checkedMs) || nowMs - checkedMs >= RUNTIME_STATUS_CACHE_TTL_MS;
+}
+
+type RuntimeNativeStatusListener = (status: RuntimeNativeStatus) => void;
+const runtimeNativeStatusListeners = new Set<RuntimeNativeStatusListener>();
+
+export function publishRuntimeNativeStatus(status: RuntimeNativeStatus): void {
+  for (const listener of runtimeNativeStatusListeners) {
+    listener(status);
+  }
+}
+
+export function subscribeRuntimeNativeStatus(
+  listener: RuntimeNativeStatusListener
+): () => void {
+  runtimeNativeStatusListeners.add(listener);
+  return () => {
+    runtimeNativeStatusListeners.delete(listener);
+  };
+}
+
 export const chatApi = {
   runLocalCommand: (
     chatId: string,

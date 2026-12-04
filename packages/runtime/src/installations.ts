@@ -175,11 +175,34 @@ export function upgradeTransitionalOarCapabilities(
   );
   return {
     ...installation,
-    capabilities: {
+    capabilities: withBuilderReadOnlyConstraint(installation.kind, {
       ...upgraded,
       ...(installation.capabilities.interactiveTerminal === undefined
         ? {}
         : { interactiveTerminal: installation.capabilities.interactiveTerminal })
+    })
+  };
+}
+
+function withBuilderReadOnlyConstraint(
+  kind: string,
+  capabilities: RuntimeInstallation['capabilities']
+): RuntimeInstallation['capabilities'] {
+  if (kind !== 'codex' && kind !== 'claude') {
+    return capabilities;
+  }
+  const execution = capabilities.execution;
+  if (execution?.status !== 'supported' || execution.constraints?.builderReadOnly === true) {
+    return capabilities;
+  }
+  return {
+    ...capabilities,
+    execution: {
+      ...execution,
+      constraints: {
+        ...execution.constraints,
+        builderReadOnly: true
+      }
     }
   };
 }
@@ -190,16 +213,17 @@ export function projectInteractiveTerminalCapability(
 ): RuntimeInstallation {
   const normalized = upgradeTransitionalOarCapabilities(installation);
   const catalog = getOarRuntimeCatalogEntry(normalized.kind);
+  const capabilities = withBuilderReadOnlyConstraint(normalized.kind, {
+    ...normalized.capabilities,
+    interactiveTerminal: interactiveTerminalCapabilityFor(normalized.kind, backendAvailable)
+  });
   return {
     ...normalized,
     ...(catalog === undefined ? {} : { brand: catalog.brand }),
     ...(catalog?.suggestedMinVersion === undefined
       ? {}
       : { suggestedMinVersion: catalog.suggestedMinVersion }),
-    capabilities: {
-      ...normalized.capabilities,
-      interactiveTerminal: interactiveTerminalCapabilityFor(normalized.kind, backendAvailable)
-    }
+    capabilities
   };
 }
 
@@ -350,7 +374,8 @@ function capabilitiesFromOar(
   const hasMcpTransports = mcpTransports.length > 0;
   const executionConstraints: Record<string, unknown> = {
     ...(sessionCaps.steer === undefined ? {} : { steer: sessionCaps.steer }),
-    ...(sessionCaps.images === undefined ? {} : { images: sessionCaps.images })
+    ...(sessionCaps.images === undefined ? {} : { images: sessionCaps.images }),
+    ...(kind === 'codex' || kind === 'claude' ? { builderReadOnly: true } : {})
   };
   const resourceConstraints: Record<string, unknown> = hasMcpTransports
     ? {

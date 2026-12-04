@@ -16,7 +16,7 @@ import type {
   RuntimeInstallation,
   RuntimeNativeStatus
 } from '../chat/types.js';
-import { chatApi } from '../../shared/api/client.js';
+import { chatApi, publishRuntimeNativeStatus } from '../../shared/api/client.js';
 import { missingLabel } from '../config/format.js';
 import { ErrorNotice, StatusBadge, type StatusTone } from '../config/layout.js';
 import { RuntimeBrandIcon } from './RuntimeBrandIcon.js';
@@ -44,6 +44,7 @@ interface RuntimeWorkspacePaneProps {
   readonly onOpenRuntimeConfig?: (runtimeConfigId: string) => void;
   readonly onOpenRuntimeConfigs?: () => void;
   readonly onRefreshDetail?: () => void;
+  readonly onRuntimeStatusUpdated?: (status: RuntimeNativeStatus) => void;
   readonly refreshing?: boolean;
 }
 
@@ -139,6 +140,7 @@ export function RuntimeWorkspacePane({
   onOpenRuntimeConfig,
   onOpenRuntimeConfigs,
   onRefreshDetail,
+  onRuntimeStatusUpdated,
   refreshing = false
 }: RuntimeWorkspacePaneProps) {
   const [authStatus, setAuthStatus] = useState<RuntimeNativeStatus | null>(null);
@@ -195,7 +197,7 @@ export function RuntimeWorkspacePane({
     setLoginNotice(null);
     setShowLoginCommand(false);
     try {
-      const next = await chatApi.nativeStatus(targetRuntimeId);
+      const next = await chatApi.nativeStatus(targetRuntimeId, undefined, { refresh: true });
       if (
         !mountedRef.current ||
         activeRuntimeIdRef.current !== targetRuntimeId ||
@@ -204,6 +206,8 @@ export function RuntimeWorkspacePane({
         return;
       }
       setAuthStatus(next);
+      onRuntimeStatusUpdated?.(next);
+      publishRuntimeNativeStatus(next);
     } catch (checkError) {
       if (
         !mountedRef.current ||

@@ -731,6 +731,9 @@ export function runtimeErrorStatus(error: RuntimeModuleError): number {
     case 'interrupt_pending':
     case 'execution_terminal':
     case 'session_route_mismatch':
+    case 'builder_turn_busy':
+    case 'builder_readonly_unsupported':
+    case 'builder_readonly_resources_disallowed':
       return 409;
     default:
       return 503;

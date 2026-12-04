@@ -11,7 +11,12 @@ import type {
   RuntimeNativeStatus,
   ThinkingSelection
 } from '../chat/types.js';
-import { chatApi, listAllInputs } from '../../shared/api/client.js';
+import {
+  chatApi,
+  isMatchingCachedRuntimeStatus,
+  listAllInputs,
+  publishRuntimeNativeStatus
+} from '../../shared/api/client.js';
 import {
   bumpObjectEditVersion,
   clearDraft,
@@ -663,12 +668,14 @@ export function RoleSettings({
   const [thinkingVariant, setThinkingVariant] = useState(initial.thinkingVariant);
   const [dirty, setDirty] = useState<ReadonlySet<Field>>(new Set(initial.dirty));
 
-  const [nativeStatus, setNativeStatus] = useState<RuntimeNativeStatus | null>(
-    () =>
-      initial.selectedRuntimeId !== ''
-        ? (runtimeStatuses[initial.selectedRuntimeId] ?? null)
-        : null
+  const initialMatchedRuntime = runtimes.find(
+    (item) => item.runtimeId === initial.selectedRuntimeId
   );
+  const [nativeStatus, setNativeStatus] = useState<RuntimeNativeStatus | null>(() => {
+    const candidate =
+      initial.selectedRuntimeId !== '' ? runtimeStatuses[initial.selectedRuntimeId] : undefined;
+    return isMatchingCachedRuntimeStatus(candidate, initialMatchedRuntime) ? candidate : null;
+  });
   const [nativeLoading, setNativeLoading] = useState(false);
   const [nativeError, setNativeError] = useState<string | null>(null);
   const runtimeStatusesRef = useRef(runtimeStatuses);
@@ -933,7 +940,11 @@ export function RoleSettings({
       }
       const seq = ++statusSeqRef.current;
       const forceRefresh = options?.refresh === true;
-      const cached = !forceRefresh ? runtimeStatusesRef.current[targetRuntimeId] : undefined;
+      const matchedRuntime = runtimes.find((item) => item.runtimeId === targetRuntimeId);
+      const rawCached = !forceRefresh ? runtimeStatusesRef.current[targetRuntimeId] : undefined;
+      const cached = isMatchingCachedRuntimeStatus(rawCached, matchedRuntime)
+        ? rawCached
+        : undefined;
 
       if (cached !== undefined) {
         setNativeError(null);
@@ -947,6 +958,7 @@ export function RoleSettings({
           if (!mountedRef.current || seq !== statusSeqRef.current) return;
           setNativeStatus(withAuth);
           onRuntimeStatusUpdated?.(withAuth);
+          publishRuntimeNativeStatus(withAuth);
         } catch {
           // Keep cached models rendered if background provider auth projection fails.
         }
@@ -965,6 +977,7 @@ export function RoleSettings({
         );
         if (!mountedRef.current || seq !== statusSeqRef.current) return;
         onRuntimeStatusUpdated?.(result);
+        publishRuntimeNativeStatus(result);
         const effectiveProvider = applyNativeCatalogResult(result, targetRuntimeId, options);
 
         if (
@@ -975,6 +988,7 @@ export function RoleSettings({
           if (!mountedRef.current || seq !== statusSeqRef.current) return;
           setNativeStatus(withAuth);
           onRuntimeStatusUpdated?.(withAuth);
+          publishRuntimeNativeStatus(withAuth);
         }
       } catch (err) {
         if (!mountedRef.current || seq !== statusSeqRef.current) return;

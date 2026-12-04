@@ -13,6 +13,7 @@ import type {
 } from '@botiverse/oar';
 
 import type {
+  ExecutionPermissionProfile,
   McpPin,
   ModelSelection,
   NativeSessionRef,
@@ -241,6 +242,22 @@ export async function defaultProbeFifoAvailable(): Promise<boolean> {
   return probeStrictFifoAvailable();
 }
 
+const BUILDER_READONLY_DISALLOWED_CLAUDE_TOOLS: readonly string[] = [
+  'Bash',
+  'Edit',
+  'Write',
+  'NotebookEdit',
+  'Read',
+  'Glob',
+  'Grep',
+  'LS',
+  'Task',
+  'Agent',
+  'WebFetch',
+  'WebSearch',
+  'TodoWrite'
+];
+
 interface PreparedOarContext {
   readonly preparationId: string;
   readonly runtimeId: string;
@@ -249,6 +266,7 @@ interface PreparedOarContext {
   readonly executablePath: string;
   readonly version: string;
   readonly workspaceDirectory: string;
+  readonly permissionProfile: ExecutionPermissionProfile;
   readonly authSource: RuntimeAuthSource;
   readonly storeFingerprint: string;
   readonly model: ModelSelection;
@@ -667,6 +685,32 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         `Runtime kind '${installation.kind}' is not supported by this build.`,
         'unsupported_runtime_kind'
       );
+    }
+
+    const rawProfile = request.settings.permissionProfile;
+    if (rawProfile !== undefined && rawProfile !== 'standard' && rawProfile !== 'builder_readonly') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Invalid execution permission profile '${String(rawProfile)}'.`,
+        'invalid_request'
+      );
+    }
+    const permissionProfile: ExecutionPermissionProfile = rawProfile ?? 'standard';
+    if (permissionProfile === 'builder_readonly') {
+      if (kind !== 'codex' && kind !== 'claude') {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          `Runtime '${kind}' does not support read-only builder execution.`,
+          'builder_readonly_unsupported'
+        );
+      }
+      if (request.settings.skills.length > 0 || request.settings.mcp.length > 0) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'Read-only builder execution cannot mount skills or MCP servers.',
+          'builder_readonly_resources_disallowed'
+        );
+      }
     }
 
     const model = request.settings.model;
@@ -1162,6 +1206,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       runtimeVersion: installation.version,
       scopeId: request.scopeId,
       workspaceDirectory,
+      ...(permissionProfile === 'standard' ? {} : { permissionProfile }),
       authSource,
       storeFingerprint,
       model: selectedModel,
@@ -1241,6 +1286,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       executablePath: installation.executablePath,
       version: installation.version,
       workspaceDirectory,
+      permissionProfile,
       authSource,
       storeFingerprint,
       model: selectedModel,
@@ -1324,6 +1370,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       executablePath: installation.executablePath,
       version: installation.version,
       workspaceDirectory: preparation.workspaceDirectory,
+      permissionProfile: 'standard',
       authSource: 'native_current',
       storeFingerprint,
       model: preparation.model,
@@ -1382,6 +1429,17 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         options.title.trim() !== '' &&
         ctx.refusedSessionOptions.name === undefined;
 
+      const isBuilderReadOnly = ctx.permissionProfile === 'builder_readonly';
+      if (isBuilderReadOnly && ctx.kind !== 'codex' && ctx.kind !== 'claude') {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          `Runtime '${ctx.kind}' does not support read-only builder execution.`,
+          'builder_readonly_unsupported'
+        );
+      }
+      const claudeBuilderReadOnly = isBuilderReadOnly && ctx.kind === 'claude';
+      const codexBuilderReadOnly = isBuilderReadOnly && ctx.kind === 'codex';
+
       const sessionOptions: SessionOptions = {
         cwd: options.cwdOverride ?? ctx.workspaceDirectory,
         model: ctx.oarModel,
@@ -1392,7 +1450,14 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
           ? {}
           : { appendSystemPrompt: ctx.appendSystemPrompt }),
         ...(includeEnv ? { env: ctx.env } : {}),
-        ...(allMcpServers.length === 0 ? {} : { mcpServers: allMcpServers })
+        ...(allMcpServers.length === 0 ? {} : { mcpServers: allMcpServers }),
+        ...(claudeBuilderReadOnly
+          ? {
+              userConfiguration: 'exclude' as const,
+              launchArgs: ['--permission-mode', 'plan'],
+              disallowedTools: [...BUILDER_READONLY_DISALLOWED_CLAUDE_TOOLS]
+            }
+          : {})
       };
 
       const signal = combineAbortSignals(this.#closeController.signal, options.signal);
@@ -1405,7 +1470,8 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         sessionOptions,
         {
           signal,
-          ...(strictMcpFifoRequired ? { strictMcpFifoRequired: true } : {})
+          ...(strictMcpFifoRequired ? { strictMcpFifoRequired: true } : {}),
+          ...(codexBuilderReadOnly ? { verificationReadOnly: true } : {})
         }
       );
 

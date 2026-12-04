@@ -51,13 +51,13 @@ export function createBuilderUuid(): string {
 
 export function buildCurrentDraftSnapshot(
   form: AgentBuilderFormFields
-): AgentBuilderDraftPayload | undefined {
-  const payload: Record<string, unknown> = {};
-  if (form.name.trim() !== '') payload.name = form.name.trim();
-  if (form.description.trim() !== '') payload.description = form.description.trim();
-  if (form.instructions.trim() !== '') payload.instructions = form.instructions;
-  if (form.skillIds.length > 0) payload.skillIds = [...form.skillIds];
-  return Object.keys(payload).length === 0 ? undefined : (payload as AgentBuilderDraftPayload);
+): AgentBuilderDraftPayload {
+  return {
+    name: form.name.trim(),
+    description: form.description.trim(),
+    instructions: form.instructions,
+    skillIds: [...form.skillIds]
+  };
 }
 
 export function mergeBuilderDraft(

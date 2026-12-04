@@ -894,6 +894,12 @@ export interface AgentBuilderTurnStartRequest {
   readonly credentialId?: string;
   readonly userRequest: string;
   readonly currentDraft?: AgentBuilderDraftPayload;
+  readonly targetRuntime?: {
+    readonly kind: string;
+    readonly displayName: string;
+    readonly modelId?: string;
+    readonly supportsSkills: boolean;
+  };
   readonly nativeSessionRef?: {
     readonly runtimeId: string;
     readonly sessionId: string;
@@ -911,7 +917,7 @@ export interface AgentBuilderTurnSnapshot {
   readonly sessionId: string;
   readonly state: ExecutionSnapshot['state'];
   readonly replyText: string;
-  readonly draft?: AgentBuilderDraftPayload;
+  readonly draft: AgentBuilderDraftPayload | null;
   readonly draftParseFailed: boolean;
   readonly nativeSessionRef?: {
     readonly runtimeId: string;

@@ -25,7 +25,12 @@ import type {
   RuntimeNativeModel,
   RuntimeNativeStatus
 } from '../chat/types.js';
-import { ApiError, chatApi } from '../../shared/api/client.js';
+import {
+  ApiError,
+  chatApi,
+  isMatchingCachedRuntimeStatus,
+  publishRuntimeNativeStatus
+} from '../../shared/api/client.js';
 import { ChatMarkdown } from '../chat/ChatMarkdown.js';
 import { beginObjectSave, completeObjectSave, useObjectSaving } from '../../app/objectSave.js';
 import {
@@ -148,6 +153,71 @@ function findMatchingRegisteredRuntime(
       item.executablePath === targetChoice.path &&
       item.kind === targetChoice.kind
   );
+}
+
+function isBuilderReadOnlyRuntime(installation: RuntimeInstallation | null): boolean {
+  if (installation === null) return false;
+  return (
+    installation.capabilities.execution?.status === 'supported' &&
+    installation.capabilities.execution?.constraints?.builderReadOnly === true
+  );
+}
+
+function doesRuntimeSupportSkills(installation: RuntimeInstallation | null): boolean {
+  if (installation === null) return false;
+  const resourcesCap = installation.capabilities.resources;
+  if (resourcesCap?.status !== 'supported') return false;
+  if (
+    resourcesCap.constraints?.mcpServerCredentialsRefused === true ||
+    resourcesCap.constraints?.appendSystemPromptRefused === true
+  ) {
+    return false;
+  }
+  const transports = resourcesCap.constraints?.mcpTransports;
+  if (Array.isArray(transports) && !transports.includes('http')) {
+    return false;
+  }
+  return true;
+}
+
+function resolveReadyBorrowedCarrier(
+  runtimes: readonly RuntimeInstallation[],
+  runtimePreferences: Readonly<Record<string, string>>,
+  runtimeStatuses: Readonly<Record<string, RuntimeNativeStatus>>
+): {
+  readonly runtime: RuntimeInstallation;
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly effort: string;
+} | null {
+  const priorityOrder = (kind: string): number =>
+    kind === 'codex' ? 0 : kind === 'claude' ? 1 : 2;
+  const candidates = runtimes
+    .filter((inst) => isBuilderReadOnlyRuntime(inst))
+    .sort((left, right) => {
+      const leftPreferred = runtimePreferences[left.kind] === left.runtimeId ? 0 : 1;
+      const rightPreferred = runtimePreferences[right.kind] === right.runtimeId ? 0 : 1;
+      if (leftPreferred !== rightPreferred) return leftPreferred - rightPreferred;
+      const leftKindOrder = priorityOrder(left.kind);
+      const rightKindOrder = priorityOrder(right.kind);
+      if (leftKindOrder !== rightKindOrder) return leftKindOrder - rightKindOrder;
+      return left.runtimeId.localeCompare(right.runtimeId);
+    });
+
+  for (const candidate of candidates) {
+    const cached = runtimeStatuses[candidate.runtimeId];
+    if (!isMatchingCachedRuntimeStatus(cached, candidate)) continue;
+    if (cached.auth?.status !== 'present') continue;
+    const picked = pickDefaultRuntimeModel(cached.models, cached.auth.providerId);
+    if (picked.providerId === '' || picked.model === undefined) continue;
+    return {
+      runtime: candidate,
+      providerId: picked.providerId,
+      modelId: picked.model.modelId,
+      effort: picked.effort
+    };
+  }
+  return null;
 }
 
 function resolveModelSelectionFromStatus(
@@ -308,8 +378,11 @@ export function NewAgentDialog({
 
   const initialOption = availableChoices.find((item) => item.key === initialChoiceKey);
   const initialRegistered = findMatchingRegisteredRuntime(initialOption, runtimes);
-  const initialCachedStatus =
-    initialRegistered !== undefined ? (runtimeStatuses[initialRegistered.runtimeId] ?? null) : null;
+  const rawInitialCachedStatus =
+    initialRegistered !== undefined ? runtimeStatuses[initialRegistered.runtimeId] : undefined;
+  const initialCachedStatus = isMatchingCachedRuntimeStatus(rawInitialCachedStatus, initialRegistered)
+    ? rawInitialCachedStatus
+    : null;
   const initialResolvedSelection =
     initialCachedStatus !== null && initialOption !== undefined
       ? resolveModelSelectionFromStatus(initialCachedStatus, {
@@ -377,10 +450,15 @@ export function NewAgentDialog({
   const [builderActiveTurn, setBuilderActiveTurn] = useState<{
     readonly executionId: string;
     readonly operationId: string;
+    readonly assistantMessageId: string;
+    readonly carrierRuntimeId: string;
+    readonly modelKey: string;
   } | null>(null);
+  const [builderObserveError, setBuilderObserveError] = useState<string | null>(null);
   const [builderError, setBuilderError] = useState<string | null>(null);
   const builderNativeSessionRef = useRef<{
-    readonly runtimeId: string;
+    readonly carrierRuntimeId: string;
+    readonly targetRuntimeId: string;
     readonly sessionId: string;
     readonly modelKey: string;
   } | null>(null);
@@ -479,8 +557,15 @@ export function NewAgentDialog({
     (credential) => credential.credentialId === credentialId
   );
 
+  const targetRuntimeSupportsSkills = useMemo(
+    () => doesRuntimeSupportSkills(runtime),
+    [runtime]
+  );
+  const hasIncompatibleSkills =
+    runtime !== null && skillIds.length > 0 && !targetRuntimeSupportsSkills;
+
   const skillDeliveryNotice = useMemo(() => {
-    if (runtime === null) return undefined;
+    if (runtime === null || doesRuntimeSupportSkills(runtime)) return undefined;
     const resourcesCap = runtime.capabilities.resources;
     if (resourcesCap?.status === 'unsupported') {
       return `当前 Runtime（${runtimeDisplayName(runtime.kind, runtime.brand)}）不支持会话级 Skill 挂载；可直接将规范写入「系统指令」。`;
@@ -488,7 +573,7 @@ export function NewAgentDialog({
     if (resourcesCap?.constraints?.mcpServerCredentialsRefused === true) {
       return '当前 Runtime（如 Antigravity）暂不支持会话级按需 Skill 投递；可切换至 OpenCode / Codex / Claude Code / Pi，或直接写入「系统指令」。';
     }
-    return undefined;
+    return `当前 Runtime（${runtimeDisplayName(runtime.kind, runtime.brand)}）暂不支持会话级按需 Skill 投递；可直接写入「系统指令」。`;
   }, [runtime]);
 
   useEffect(() => {
@@ -499,16 +584,6 @@ export function NewAgentDialog({
       setCredentialId('');
     }
   }, [credentialId, eligibleCredentials]);
-
-  // Clear stale native builder session ref cleanly when runtime/model changes.
-  useEffect(() => {
-    const ref = builderNativeSessionRef.current;
-    if (ref === null) return;
-    const currentModelKey = `${runtime?.runtimeId ?? ''}|${providerId}|${modelId}`;
-    if (runtime === null || ref.runtimeId !== runtime.runtimeId || ref.modelKey !== currentModelKey) {
-      builderNativeSessionRef.current = null;
-    }
-  }, [modelId, providerId, runtime]);
 
   const applyResolvedStatus = useCallback(
     (
@@ -576,6 +651,7 @@ export function NewAgentDialog({
           return;
         }
         onRuntimeStatusUpdated?.(next);
+        publishRuntimeNativeStatus(next);
         const resolvedProvider = applyResolvedStatus(target, next, {
           ...(selectedProvider === undefined ? {} : { selectedProvider }),
           ...(options?.preserveCurrent === undefined ? {} : { preserveCurrent: options.preserveCurrent }),
@@ -592,6 +668,7 @@ export function NewAgentDialog({
             return;
           }
           onRuntimeStatusUpdated?.(withAuth);
+          publishRuntimeNativeStatus(withAuth);
           setStatus(withAuth);
         }
       } catch (inspectionError) {
@@ -660,7 +737,10 @@ export function NewAgentDialog({
         setRegisteringChoice(false);
         setRuntime(registeredMatch);
         currentRuntimeId.current = registeredMatch.runtimeId;
-        const cached = runtimeStatusesRef.current[registeredMatch.runtimeId];
+        const rawCached = runtimeStatusesRef.current[registeredMatch.runtimeId];
+        const cached = isMatchingCachedRuntimeStatus(rawCached, registeredMatch)
+          ? rawCached
+          : undefined;
         if (cached !== undefined) {
           setStatusLoading(false);
           const resolvedProvider = applyResolvedStatus(registeredMatch, cached, {
@@ -774,8 +854,9 @@ export function NewAgentDialog({
     ) {
       return;
     }
-    const cached = runtimeStatuses[runtime.runtimeId];
-    if (cached === undefined) return;
+    const rawCached = runtimeStatuses[runtime.runtimeId];
+    if (!isMatchingCachedRuntimeStatus(rawCached, runtime)) return;
+    const cached = rawCached;
     inspectSequence.current += 1;
     setStatusLoading(false);
     const resolvedProvider = applyResolvedStatus(runtime, cached, {
@@ -925,21 +1006,88 @@ export function NewAgentDialog({
         status.runtimeId === runtime.runtimeId &&
         status.auth?.providerId === providerId;
 
-  const canSendBuilder =
+  const directCarrierReady =
     runtime !== null &&
+    isBuilderReadOnlyRuntime(runtime) &&
     !registeringChoice &&
     !statusLoading &&
     providerId !== '' &&
     modelId !== '' &&
     authReady;
 
+  const borrowedCarrier = useMemo(
+    () => resolveReadyBorrowedCarrier(runtimes, runtimePreferences, runtimeStatuses),
+    [runtimePreferences, runtimes, runtimeStatuses]
+  );
+
+  const effectiveBuilderCarrier = useMemo(() => {
+    if (runtime !== null && isBuilderReadOnlyRuntime(runtime)) {
+      if (!directCarrierReady) return null;
+      return {
+        kind: 'direct' as const,
+        runtime,
+        providerId,
+        modelId,
+        ...(efforts.length > 0 && effort.trim() !== '' ? { effort: effort.trim() } : {}),
+        authSource: authMode,
+        ...(authMode === 'workbench_credential' && selectedCredential !== undefined
+          ? { credentialId: selectedCredential.credentialId }
+          : {})
+      };
+    }
+    if (runtime !== null && borrowedCarrier !== null) {
+      return {
+        kind: 'borrowed' as const,
+        runtime: borrowedCarrier.runtime,
+        providerId: borrowedCarrier.providerId,
+        modelId: borrowedCarrier.modelId,
+        ...(borrowedCarrier.effort !== '' ? { effort: borrowedCarrier.effort } : {}),
+        authSource: 'native_current' as const
+      };
+    }
+    return null;
+  }, [
+    authMode,
+    borrowedCarrier,
+    directCarrierReady,
+    effort,
+    efforts.length,
+    modelId,
+    providerId,
+    runtime,
+    selectedCredential
+  ]);
+
+  const canSendBuilder = effectiveBuilderCarrier !== null;
+  const noReadOnlyCarrierAvailable =
+    runtime !== null && !isBuilderReadOnlyRuntime(runtime) && borrowedCarrier === null;
+  const builderCarrierKey =
+    effectiveBuilderCarrier === null
+      ? ''
+      : `${effectiveBuilderCarrier.runtime.runtimeId}|${effectiveBuilderCarrier.providerId}|${effectiveBuilderCarrier.modelId}|${runtime?.runtimeId ?? ''}|${providerId}|${modelId}`;
+
+  useEffect(() => {
+    const ref = builderNativeSessionRef.current;
+    if (ref === null) return;
+    if (
+      effectiveBuilderCarrier === null ||
+      runtime === null ||
+      ref.carrierRuntimeId !== effectiveBuilderCarrier.runtime.runtimeId ||
+      ref.targetRuntimeId !== runtime.runtimeId ||
+      ref.modelKey !== builderCarrierKey
+    ) {
+      builderNativeSessionRef.current = null;
+    }
+  }, [builderCarrierKey, effectiveBuilderCarrier, runtime]);
+
   const pollBuilderTurn = useCallback(
-    (
-      executionId: string,
-      assistantMessageId: string,
-      startedRuntimeId: string,
-      startedModelKey: string
-    ) => {
+    (turn: {
+      readonly executionId: string;
+      readonly assistantMessageId: string;
+      readonly carrierRuntimeId: string;
+      readonly targetRuntimeId: string;
+      readonly modelKey: string;
+    }) => {
       if (builderPollTimerRef.current !== null) {
         window.clearTimeout(builderPollTimerRef.current);
         builderPollTimerRef.current = null;
@@ -947,29 +1095,33 @@ export function NewAgentDialog({
       builderAbortRef.current?.abort();
       const controller = new AbortController();
       builderAbortRef.current = controller;
+      setBuilderObserveError(null);
 
       const step = async () => {
         try {
-          const snap = await chatApi.getAgentBuilderTurn(executionId, controller.signal);
+          const snap = await chatApi.getAgentBuilderTurn(turn.executionId, controller.signal);
           if (!mountedRef.current || controller.signal.aborted) return;
+          setBuilderObserveError(null);
 
           if (snap.state === 'succeeded') {
             if (
               snap.nativeSessionRef !== undefined &&
-              snap.nativeSessionRef.runtimeId === startedRuntimeId
+              snap.nativeSessionRef.runtimeId === turn.carrierRuntimeId
             ) {
               builderNativeSessionRef.current = {
-                runtimeId: snap.nativeSessionRef.runtimeId,
+                carrierRuntimeId: snap.nativeSessionRef.runtimeId,
+                targetRuntimeId: turn.targetRuntimeId,
                 sessionId: snap.nativeSessionRef.sessionId,
-                modelKey: startedModelKey
+                modelKey: turn.modelKey
               };
             }
             let draftApplied = false;
-            if (snap.draft !== undefined) {
+            const resolvedDraft = snap.draft ?? undefined;
+            if (resolvedDraft !== undefined) {
               const merged = mergeBuilderDraft(
                 latestFormFieldsRef.current,
-                snap.draft,
-                validSharedSkillIdsRef.current
+                resolvedDraft,
+                targetRuntimeSupportsSkills ? validSharedSkillIdsRef.current : new Set<string>()
               );
               if (merged.changedFields.length > 0) {
                 draftApplied = true;
@@ -984,13 +1136,13 @@ export function NewAgentDialog({
             }
             setBuilderMessages((prev) =>
               prev.map((msg) =>
-                msg.id === assistantMessageId
+                msg.id === turn.assistantMessageId
                   ? {
                       ...msg,
                       text:
                         snap.replyText !== ''
                           ? snap.replyText
-                          : snap.draft !== undefined
+                          : resolvedDraft !== undefined
                             ? '已为你生成智能体草稿，并在右侧同步更新。'
                             : '已完成。',
                       status: 'done',
@@ -1000,6 +1152,7 @@ export function NewAgentDialog({
                   : msg
               )
             );
+            setBuilderObserveError(null);
             setBuilderActiveTurn(null);
             return;
           }
@@ -1007,7 +1160,7 @@ export function NewAgentDialog({
           if (snap.state === 'interrupted') {
             setBuilderMessages((prev) =>
               prev.map((msg) =>
-                msg.id === assistantMessageId
+                msg.id === turn.assistantMessageId
                   ? {
                       ...msg,
                       text: snap.replyText || msg.text || '已停止生成。',
@@ -1016,6 +1169,7 @@ export function NewAgentDialog({
                   : msg
               )
             );
+            setBuilderObserveError(null);
             setBuilderActiveTurn(null);
             return;
           }
@@ -1025,7 +1179,7 @@ export function NewAgentDialog({
             setBuilderError(msgText);
             setBuilderMessages((prev) =>
               prev.map((msg) =>
-                msg.id === assistantMessageId
+                msg.id === turn.assistantMessageId
                   ? {
                       ...msg,
                       text: snap.replyText || msg.text,
@@ -1035,6 +1189,7 @@ export function NewAgentDialog({
                   : msg
               )
             );
+            setBuilderObserveError(null);
             setBuilderActiveTurn(null);
             return;
           }
@@ -1042,7 +1197,7 @@ export function NewAgentDialog({
           // Non-terminal: update streamed text and schedule next poll
           setBuilderMessages((prev) =>
             prev.map((msg) =>
-              msg.id === assistantMessageId ? { ...msg, text: snap.replyText } : msg
+              msg.id === turn.assistantMessageId ? { ...msg, text: snap.replyText } : msg
             )
           );
           builderPollTimerRef.current = window.setTimeout(() => {
@@ -1051,41 +1206,54 @@ export function NewAgentDialog({
         } catch (pollError) {
           if (!mountedRef.current || controller.signal.aborted) return;
           const message = pollError instanceof Error ? pollError.message : String(pollError);
-          setBuilderError(message);
-          setBuilderMessages((prev) =>
-            prev.map((msg) =>
-              msg.id === assistantMessageId
-                ? { ...msg, status: 'error', errorMessage: message }
-                : msg
-            )
-          );
-          setBuilderActiveTurn(null);
+          if (pollError instanceof ApiError && pollError.status === 404) {
+            setBuilderError(message);
+            setBuilderObserveError(null);
+            setBuilderMessages((prev) =>
+              prev.map((msg) =>
+                msg.id === turn.assistantMessageId
+                  ? { ...msg, status: 'error', errorMessage: message }
+                  : msg
+              )
+            );
+            setBuilderActiveTurn(null);
+            return;
+          }
+          // Transient polling/5xx error: preserve builderActiveTurn & executionId for retry or stop
+          builderPollTimerRef.current = null;
+          setBuilderObserveError(message);
         }
       };
 
       void step();
     },
-    []
+    [targetRuntimeSupportsSkills]
   );
 
   const sendBuilderMessage = async () => {
     const trimmed = builderInput.trim();
     if (trimmed === '' || builderActiveTurn !== null || busy) return;
-    if (!canSendBuilder || runtime === null) {
-      setBuilderError('请先在右侧选择一个可用本机 Runtime、模型并确认账号已就绪，再使用 AI 帮我写。');
+    if (effectiveBuilderCarrier === null || runtime === null) {
+      setBuilderError(
+        noReadOnlyCarrierAvailable
+          ? 'AI 草稿生成需要本机已登录的 Codex 或 Claude Code 提供只读/Plan 受限执行环境；你仍可在右侧完整自定义所有配置并创建智能体。'
+          : '请先在右侧选择一个可用本机 Runtime、模型并确认账号已就绪，再使用 AI 帮我写。'
+      );
       return;
     }
 
     const operationId = createBuilderUuid();
     const userMessageId = createBuilderUuid();
     const assistantMessageId = createBuilderUuid();
-    const currentModelKey = `${runtime.runtimeId}|${providerId}|${modelId}`;
+    const carrierRuntimeId = effectiveBuilderCarrier.runtime.runtimeId;
+    const targetRuntimeId = runtime.runtimeId;
     const matchingRef =
       builderNativeSessionRef.current !== null &&
-      builderNativeSessionRef.current.runtimeId === runtime.runtimeId &&
-      builderNativeSessionRef.current.modelKey === currentModelKey
+      builderNativeSessionRef.current.carrierRuntimeId === carrierRuntimeId &&
+      builderNativeSessionRef.current.targetRuntimeId === targetRuntimeId &&
+      builderNativeSessionRef.current.modelKey === builderCarrierKey
         ? {
-            runtimeId: builderNativeSessionRef.current.runtimeId,
+            runtimeId: builderNativeSessionRef.current.carrierRuntimeId,
             sessionId: builderNativeSessionRef.current.sessionId
           }
         : undefined;
@@ -1097,6 +1265,7 @@ export function NewAgentDialog({
     });
 
     setBuilderError(null);
+    setBuilderObserveError(null);
     setBuilderInput('');
     setBuilderMessages((prev) => [
       ...prev,
@@ -1108,22 +1277,45 @@ export function NewAgentDialog({
       const receipt = await chatApi.startAgentBuilderTurn({
         sessionId: builderSessionIdRef.current,
         operationId,
-        runtimeId: runtime.runtimeId,
-        model: { providerId, modelId },
-        ...(efforts.length > 0 && effort.trim() !== ''
-          ? { thinking: { variant: effort.trim() } }
+        runtimeId: carrierRuntimeId,
+        model: {
+          providerId: effectiveBuilderCarrier.providerId,
+          modelId: effectiveBuilderCarrier.modelId
+        },
+        ...(effectiveBuilderCarrier.effort !== undefined
+          ? { thinking: { variant: effectiveBuilderCarrier.effort } }
           : {}),
-        authSource: authMode,
-        ...(authMode === 'workbench_credential' && selectedCredential !== undefined
-          ? { credentialId: selectedCredential.credentialId }
+        authSource: effectiveBuilderCarrier.authSource,
+        ...(effectiveBuilderCarrier.authSource === 'workbench_credential' &&
+        effectiveBuilderCarrier.credentialId !== undefined
+          ? { credentialId: effectiveBuilderCarrier.credentialId }
           : {}),
         userRequest: trimmed,
-        ...(currentDraft === undefined ? {} : { currentDraft }),
+        currentDraft,
+        targetRuntime: {
+          kind: runtime.kind,
+          displayName: runtimeDisplayName(runtime.kind, runtime.brand),
+          ...(modelId.trim() !== '' ? { modelId: modelId.trim() } : {}),
+          supportsSkills: targetRuntimeSupportsSkills
+        },
         ...(matchingRef === undefined ? {} : { nativeSessionRef: matchingRef })
       });
       if (!mountedRef.current) return;
-      setBuilderActiveTurn({ executionId: receipt.executionId, operationId });
-      pollBuilderTurn(receipt.executionId, assistantMessageId, runtime.runtimeId, currentModelKey);
+      const nextTurn = {
+        executionId: receipt.executionId,
+        operationId,
+        assistantMessageId,
+        carrierRuntimeId,
+        modelKey: builderCarrierKey
+      };
+      setBuilderActiveTurn(nextTurn);
+      pollBuilderTurn({
+        executionId: receipt.executionId,
+        assistantMessageId,
+        carrierRuntimeId,
+        targetRuntimeId,
+        modelKey: builderCarrierKey
+      });
     } catch (startError) {
       if (!mountedRef.current) return;
       const message = startError instanceof Error ? startError.message : String(startError);
@@ -1143,6 +1335,17 @@ export function NewAgentDialog({
     if (builderActiveTurn === null) return;
     try {
       await chatApi.interruptAgentBuilderTurn(builderActiveTurn.executionId, createBuilderUuid());
+      if (!mountedRef.current) return;
+      setBuilderObserveError(null);
+      if (runtime !== null) {
+        pollBuilderTurn({
+          executionId: builderActiveTurn.executionId,
+          assistantMessageId: builderActiveTurn.assistantMessageId,
+          carrierRuntimeId: builderActiveTurn.carrierRuntimeId,
+          targetRuntimeId: runtime.runtimeId,
+          modelKey: builderActiveTurn.modelKey
+        });
+      }
     } catch (stopError) {
       setBuilderError(stopError instanceof Error ? stopError.message : String(stopError));
     }
@@ -1190,6 +1393,13 @@ export function NewAgentDialog({
     }
     if (authMode === 'workbench_credential' && selectedCredential === undefined) {
       setError('工作台凭据模式需要选择一个已有的模型 Key。');
+      return;
+    }
+    if (hasIncompatibleSkills) {
+      setError(
+        `当前所选 Runtime（${previewBrandName ?? runtime?.kind ?? ''}）不支持按需 Skill 投递；请先点击「移除已选 Skills」或切换到支持 Skill 的 Runtime。`
+      );
+      setStudioTab('manual');
       return;
     }
 
@@ -1331,7 +1541,8 @@ export function NewAgentDialog({
     !statusLoading &&
     providerId !== '' &&
     modelId !== '' &&
-    authReady;
+    authReady &&
+    !hasIncompatibleSkills;
 
   const previewBrandName =
     selectedBrandGroup?.displayName ??
@@ -1343,6 +1554,35 @@ export function NewAgentDialog({
     status !== null &&
     status.auth !== undefined &&
     status.auth.status !== 'present';
+
+  const builderCarrierHint = (() => {
+    if (effectiveBuilderCarrier === null) {
+      return noReadOnlyCarrierAvailable
+        ? '需本机已登录的 Codex 或 Claude Code 提供只读/Plan 受限载体'
+        : '请先就绪 Codex / Claude Code 只读/Plan 执行载体';
+    }
+    const base =
+      effectiveBuilderCarrier.runtime.kind === 'claude'
+        ? '空白隔离目录 · Claude Plan 受限模式（已禁用读写与命令工具）'
+        : '空白隔离目录 · Codex 只读沙箱（禁止写入与命令修改）';
+    return effectiveBuilderCarrier.kind === 'borrowed' && previewBrandName
+      ? `${base} · 生成配置将绑定至 ${previewBrandName}`
+      : base;
+  })();
+
+  const builderHeaderRuntimeLabel = (() => {
+    if (effectiveBuilderCarrier?.kind === 'borrowed') {
+      const carrierLabel = runtimeDisplayName(
+        effectiveBuilderCarrier.runtime.kind,
+        effectiveBuilderCarrier.runtime.brand
+      );
+      return `${carrierLabel} 只读载体 · 目标：${previewBrandName ?? ''}`;
+    }
+    if (previewBrandName) {
+      return `${previewBrandName}${previewModelName ? ` · ${previewModelName}` : ''}`;
+    }
+    return '请先在右侧选中 Runtime';
+  })();
 
   return (
     <section className="config-page create-workspace" aria-labelledby="create-agent-title">
@@ -1437,18 +1677,26 @@ export function NewAgentDialog({
                   AI 帮我写
                 </span>
                 <span className="create-builder-pane__runtime">
-                  {previewBrandName
-                    ? `${previewBrandName}${previewModelName ? ` · ${previewModelName}` : ''}`
-                    : '请先在右侧选中 Runtime'}
+                  {builderHeaderRuntimeLabel}
                 </span>
               </header>
 
               <div className="create-builder-pane__messages">
+                {noReadOnlyCarrierAvailable ? (
+                  <div className="config-notice config-notice--attention" role="status">
+                    <AlertTriangle size={15} aria-hidden="true" />
+                    <span>
+                      AI 草稿生成需要本机已登录的 Codex 或 Claude Code
+                      提供只读/Plan 受限执行环境；你仍可在右侧完整自定义所有配置并创建智能体。
+                    </span>
+                  </div>
+                ) : null}
+
                 {builderMessages.length === 0 ? (
                   <div className="create-builder-empty">
                     <h2>✨ 让 AI 帮你从一句话生成智能体</h2>
                     <p>
-                      描述你想要的能力、审查规范或协作风格；AI 会通过只读规划直接把名称、简介、系统指令和推荐 Skills 填入右侧表单。
+                      描述你想要的能力、审查规范或协作风格；AI 会通过受限只读/Plan 规划直接把名称、简介、系统指令和可用 Skills 填入右侧表单。
                     </p>
                     <div className="create-builder-pills" role="group" aria-label="灵感快捷提示">
                       {BUILDER_INSPIRATION_PROMPTS.map((item) => (
@@ -1456,6 +1704,7 @@ export function NewAgentDialog({
                           key={item.label}
                           type="button"
                           className="create-builder-pill"
+                          disabled={!canSendBuilder || busy}
                           onClick={() => {
                             setBuilderInput(item.prompt);
                             builderInputRef.current?.focus();
@@ -1503,7 +1752,35 @@ export function NewAgentDialog({
                 <div ref={builderListEndRef} />
               </div>
 
-              {builderError ? (
+              {builderObserveError !== null && builderActiveTurn !== null ? (
+                <div className="config-notice config-notice--attention" role="alert">
+                  <AlertTriangle size={15} aria-hidden="true" />
+                  <span>观察生成状态暂时中断：{builderObserveError}</span>
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    onClick={() => {
+                      if (runtime === null) return;
+                      pollBuilderTurn({
+                        executionId: builderActiveTurn.executionId,
+                        assistantMessageId: builderActiveTurn.assistantMessageId,
+                        carrierRuntimeId: builderActiveTurn.carrierRuntimeId,
+                        targetRuntimeId: runtime.runtimeId,
+                        modelKey: builderActiveTurn.modelKey
+                      });
+                    }}
+                  >
+                    重试继续观察
+                  </button>
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    onClick={() => void stopBuilderTurn()}
+                  >
+                    停止生成
+                  </button>
+                </div>
+              ) : builderError ? (
                 <p className="create-builder-inline-error" role="alert">
                   {builderError}
                 </p>
@@ -1518,12 +1795,14 @@ export function NewAgentDialog({
                     placeholder={
                       canSendBuilder
                         ? '例如：帮我创建一个严谨的前端架构与可访问性审查专家…'
-                        : '请先等待右侧 Runtime 与模型账号就绪，或选好模型后再对话…'
+                        : noReadOnlyCarrierAvailable
+                          ? '本机暂无已登录就绪的 Codex / Claude Code 只读载体…'
+                          : '请先等待右侧 Runtime 与模型账号就绪，或选好模型后再对话…'
                     }
                     value={builderInput}
                     rows={3}
                     maxLength={16000}
-                    disabled={busy}
+                    disabled={!canSendBuilder || busy}
                     onChange={(event) => {
                       setBuilderInput(event.target.value);
                       if (builderError !== null) setBuilderError(null);
@@ -1542,9 +1821,9 @@ export function NewAgentDialog({
                 </label>
                 <div className="create-builder-pane__actions">
                   <span className="create-builder-pane__hint">
-                    只读空白规划目录 · 不读取也不改动本地代码
+                    {builderCarrierHint}
                   </span>
-                  {builderActiveTurn !== null ? (
+                  {builderActiveTurn !== null && builderObserveError === null ? (
                     <button
                       type="button"
                       className="quiet-button"
@@ -1557,7 +1836,12 @@ export function NewAgentDialog({
                     <button
                       type="button"
                       className="primary-button"
-                      disabled={builderInput.trim() === '' || busy}
+                      disabled={
+                        !canSendBuilder ||
+                        builderInput.trim() === '' ||
+                        busy ||
+                        builderActiveTurn !== null
+                      }
                       onClick={() => void sendBuilderMessage()}
                     >
                       <Send size={13} aria-hidden="true" />
@@ -1677,7 +1961,7 @@ export function NewAgentDialog({
                   </small>
                 </div>
 
-                {sharedSkills.length > 0 ? (
+                {sharedSkills.length > 0 || skillIds.length > 0 ? (
                   <div className="create-skills-field">
                     <div className="create-skills-field__header">
                       <span>
@@ -1686,25 +1970,48 @@ export function NewAgentDialog({
                       </span>
                       <small>{skillIds.length} 项已选</small>
                     </div>
-                    <div className="create-skills-list" role="group" aria-label="选择共享 Skills">
-                      {sharedSkills.map((skill) => {
-                        const checked = skillIds.includes(skill.resourceId);
-                        return (
-                          <button
-                            key={skill.resourceId}
-                            type="button"
-                            className={`create-skill-chip${checked ? ' is-selected' : ''}`}
-                            aria-pressed={checked}
-                            disabled={busy || writeUncertain !== null}
-                            onClick={() => toggleSkill(skill.resourceId)}
-                          >
-                            {checked ? <Check size={12} aria-hidden="true" /> : null}
-                            <span>{skill.name || skill.resourceId}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                    {skillDeliveryNotice !== undefined ? (
+                    {sharedSkills.length > 0 ? (
+                      <div className="create-skills-list" role="group" aria-label="选择共享 Skills">
+                        {sharedSkills.map((skill) => {
+                          const checked = skillIds.includes(skill.resourceId);
+                          return (
+                            <button
+                              key={skill.resourceId}
+                              type="button"
+                              className={`create-skill-chip${checked ? ' is-selected' : ''}`}
+                              aria-pressed={checked}
+                              disabled={busy || writeUncertain !== null}
+                              onClick={() => toggleSkill(skill.resourceId)}
+                            >
+                              {checked ? <Check size={12} aria-hidden="true" /> : null}
+                              <span>{skill.name || skill.resourceId}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                    {hasIncompatibleSkills ? (
+                      <div className="config-notice config-notice--attention" role="alert">
+                        <AlertTriangle size={15} aria-hidden="true" />
+                        <span>
+                          当前所选 Runtime（
+                          {previewBrandName ??
+                            (runtime ? runtimeDisplayName(runtime.kind, runtime.brand) : '')}
+                          ）不支持按需 Skill 投递；请先清空已选的 {skillIds.length} 个 Skill，或切换到支持 Skill 的 Runtime（如 OpenCode / Codex / Claude Code / Pi）。
+                        </span>
+                        <button
+                          type="button"
+                          className="quiet-button"
+                          disabled={busy || writeUncertain !== null}
+                          onClick={() => {
+                            setSkillIds([]);
+                            if (error !== null) setError(null);
+                          }}
+                        >
+                          移除已选 Skills
+                        </button>
+                      </div>
+                    ) : skillDeliveryNotice !== undefined ? (
                       <small className="create-instructions-hint" role="status">
                         {skillDeliveryNotice}
                       </small>

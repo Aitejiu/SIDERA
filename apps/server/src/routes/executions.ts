@@ -76,6 +76,17 @@ function settingsFrom(value: unknown): ResolvedExecutionSettings {
       'invalid_request'
     );
   }
+  if (
+    settings.permissionProfile !== undefined &&
+    settings.permissionProfile !== 'standard' &&
+    settings.permissionProfile !== 'builder_readonly'
+  ) {
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      "'settings.permissionProfile' must be 'standard' or 'builder_readonly'.",
+      'invalid_request'
+    );
+  }
   if (settings.model !== undefined) {
     if (typeof settings.model !== 'object' || settings.model === null) {
       throw new RuntimeModuleError(

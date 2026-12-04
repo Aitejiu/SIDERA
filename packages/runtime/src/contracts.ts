@@ -136,9 +136,12 @@ export interface McpPin {
  * A running execution keeps this snapshot even when role/revision changes.
  */
 export type RuntimeAuthSource = 'native_current' | 'workbench_credential';
+export type ExecutionPermissionProfile = 'standard' | 'builder_readonly';
 
 export interface ResolvedExecutionSettings {
   readonly roleRevision: number;
+  /** Explicit execution permission profile; omitted equates to 'standard'. */
+  readonly permissionProfile?: ExecutionPermissionProfile;
   /** New explicit discriminator; omitted keeps legacy credentialIds semantics. */
   readonly authSource?: RuntimeAuthSource;
   readonly runtimeConfigRevision?: number;

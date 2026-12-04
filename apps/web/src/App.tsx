@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MessageSquare } from 'lucide-react';
 
-import { chatApi } from './shared/api/client.js';
+import {
+  RUNTIME_STATUS_CACHE_TTL_MS,
+  chatApi,
+  isCachedRuntimeStatusExpired,
+  isMatchingCachedRuntimeStatus,
+  subscribeRuntimeNativeStatus
+} from './shared/api/client.js';
 import { ChatList } from './features/chat/ChatList.js';
 import { ChatWorkspace } from './features/chat/ChatWorkspace.js';
 import { NewChat } from './features/chat/NewChat.js';
@@ -243,13 +249,66 @@ export function App() {
   const lastPrefMutationSeqByKindRef = useRef(new Map<string, number>());
   const inFlightPrefPutByKindRef = useRef(new Set<string>());
   const prefetchedRuntimeSignaturesRef = useRef(new Map<string, string>());
+  const lastForcedRevalidateRef = useRef(
+    new Map<string, { readonly checkedAt: string; readonly atMs: number }>()
+  );
+  const mountedRef = useRef(true);
+  const runtimesRef = useRef(runtimes);
+  runtimesRef.current = runtimes;
+  const runtimeStatusesRef = useRef(runtimeStatuses);
+  runtimeStatusesRef.current = runtimeStatuses;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const handleRuntimeStatusUpdated = useCallback((next: RuntimeNativeStatus) => {
+    if (!next || typeof next.runtimeId !== 'string') return;
+    const matched = runtimesRef.current.find((item) => item.runtimeId === next.runtimeId);
+    if (matched !== undefined && !isMatchingCachedRuntimeStatus(next, matched)) {
+      return;
+    }
     setRuntimeStatuses((current) => ({
       ...current,
       [next.runtimeId]: next
     }));
   }, []);
+
+  useEffect(
+    () => subscribeRuntimeNativeStatus(handleRuntimeStatusUpdated),
+    [handleRuntimeStatusUpdated]
+  );
+
+  const backgroundRefreshRuntimeStatus = useCallback(
+    (installation: RuntimeInstallation, forceRefresh: boolean, priorCheckedAt?: string) => {
+      if (installation.capabilities?.metadata?.status !== 'supported') return;
+      const signature = `${installation.executablePath}\0${installation.version}`;
+      prefetchedRuntimeSignaturesRef.current.set(installation.runtimeId, signature);
+      if (forceRefresh && priorCheckedAt !== undefined) {
+        lastForcedRevalidateRef.current.set(installation.runtimeId, {
+          checkedAt: priorCheckedAt,
+          atMs: Date.now()
+        });
+      }
+      const req = forceRefresh
+        ? chatApi.nativeStatus(installation.runtimeId, undefined, { refresh: true })
+        : chatApi.nativeStatus(installation.runtimeId);
+      void Promise.resolve(req)
+        .then((result) => {
+          if (!mountedRef.current || !result) return;
+          handleRuntimeStatusUpdated(result);
+        })
+        .catch(() => {
+          if (prefetchedRuntimeSignaturesRef.current.get(installation.runtimeId) === signature) {
+            prefetchedRuntimeSignaturesRef.current.delete(installation.runtimeId);
+          }
+        });
+    },
+    [handleRuntimeStatusUpdated]
+  );
 
   const refreshChats = useCallback(async () => {
     try {
@@ -358,6 +417,11 @@ export function App() {
         setLastRuntimeSyncedAt(result.syncedAt);
         setRuntimesError(null);
         setLoadingRuntimes(false);
+        prefetchedRuntimeSignaturesRef.current.clear();
+        const syncedGroups = groupRuntimesByKind(result.installations, result.preferences);
+        for (const group of syncedGroups) {
+          backgroundRefreshRuntimeStatus(group.preferred, true);
+        }
       }
     } catch (error) {
       setRuntimeSyncError(error instanceof Error ? error.message : String(error));
@@ -436,11 +500,12 @@ export function App() {
     void refreshResources();
   }, [refreshChats, refreshConfigs, refreshCredentials, refreshResources, refreshRoles, refreshRuntimes]);
 
-  // Silent non-blocking prefetch of preferred supported runtimes once runtimes settle.
+  // Silent non-blocking prefetch & stale-while-revalidate of preferred supported runtimes.
   useEffect(() => {
     if (runtimes.length === 0) {
       prefetchedRuntimeSignaturesRef.current.clear();
-      setRuntimeStatuses({});
+      lastForcedRevalidateRef.current.clear();
+      setRuntimeStatuses((current) => (Object.keys(current).length === 0 ? current : {}));
       return;
     }
     const activeById = new Map(runtimes.map((item) => [item.runtimeId, item]));
@@ -449,11 +514,7 @@ export function App() {
       const next: Record<string, RuntimeNativeStatus> = {};
       for (const [id, cached] of Object.entries(current)) {
         const matched = activeById.get(id);
-        if (
-          matched !== undefined &&
-          matched.executablePath === cached.executablePath &&
-          matched.version === cached.executableVersion
-        ) {
+        if (isMatchingCachedRuntimeStatus(cached, matched)) {
           next[id] = cached;
         } else {
           changed = true;
@@ -462,27 +523,70 @@ export function App() {
       return changed ? next : current;
     });
 
+    const nowMs = Date.now();
+    let earliestRemainingMs: number | undefined;
     const groups = groupRuntimesByKind(runtimes, runtimePreferences);
     for (const group of groups) {
       const preferred = group.preferred;
       if (preferred.capabilities?.metadata?.status !== 'supported') continue;
       const signature = `${preferred.executablePath}\0${preferred.version}`;
-      if (prefetchedRuntimeSignaturesRef.current.get(preferred.runtimeId) === signature) {
+      const existingStatus = runtimeStatusesRef.current[preferred.runtimeId];
+      const hasMatchingCache = isMatchingCachedRuntimeStatus(existingStatus, preferred);
+
+      if (!hasMatchingCache) {
+        if (prefetchedRuntimeSignaturesRef.current.get(preferred.runtimeId) !== signature) {
+          backgroundRefreshRuntimeStatus(preferred, false);
+        }
         continue;
       }
-      prefetchedRuntimeSignaturesRef.current.set(preferred.runtimeId, signature);
-      void chatApi
-        .nativeStatus(preferred.runtimeId)
-        .then((result) => {
-          handleRuntimeStatusUpdated(result);
-        })
-        .catch(() => {
-          if (prefetchedRuntimeSignaturesRef.current.get(preferred.runtimeId) === signature) {
-            prefetchedRuntimeSignaturesRef.current.delete(preferred.runtimeId);
+
+      const expired = isCachedRuntimeStatusExpired(existingStatus, nowMs);
+      const lastForced = lastForcedRevalidateRef.current.get(preferred.runtimeId);
+      const suppressedSameCheckedAt =
+        lastForced !== undefined &&
+        lastForced.checkedAt === existingStatus.checkedAt &&
+        nowMs - lastForced.atMs < RUNTIME_STATUS_CACHE_TTL_MS;
+      if (expired && !suppressedSameCheckedAt) {
+        backgroundRefreshRuntimeStatus(preferred, true, existingStatus.checkedAt);
+      } else if (!expired) {
+        const checkedMs = Date.parse(existingStatus.checkedAt);
+        if (Number.isFinite(checkedMs)) {
+          const remaining = Math.max(0, checkedMs + RUNTIME_STATUS_CACHE_TTL_MS - nowMs);
+          if (earliestRemainingMs === undefined || remaining < earliestRemainingMs) {
+            earliestRemainingMs = remaining;
           }
-        });
+        }
+      }
     }
-  }, [handleRuntimeStatusUpdated, runtimePreferences, runtimes]);
+
+    if (earliestRemainingMs === undefined) return;
+    const timer = window.setTimeout(() => {
+      if (!mountedRef.current) return;
+      const tickNow = Date.now();
+      for (const group of groupRuntimesByKind(runtimesRef.current, runtimePreferences)) {
+        const preferred = group.preferred;
+        const cached = runtimeStatusesRef.current[preferred.runtimeId];
+        if (!isMatchingCachedRuntimeStatus(cached, preferred)) continue;
+        const lastForced = lastForcedRevalidateRef.current.get(preferred.runtimeId);
+        const suppressed =
+          lastForced !== undefined &&
+          lastForced.checkedAt === cached.checkedAt &&
+          tickNow - lastForced.atMs < RUNTIME_STATUS_CACHE_TTL_MS;
+        if (isCachedRuntimeStatusExpired(cached, tickNow) && !suppressed) {
+          backgroundRefreshRuntimeStatus(preferred, true, cached.checkedAt);
+        }
+      }
+    }, Math.max(50, earliestRemainingMs));
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [
+    backgroundRefreshRuntimeStatus,
+    route.kind,
+    runtimePreferences,
+    runtimeStatuses,
+    runtimes
+  ]);
 
   useEffect(() => {
     if (route.kind !== 'roles' || runtimeDiscoveryLoaded.current) return;
@@ -1077,6 +1181,16 @@ export function App() {
                     )
                   : [runtime, ...current]
               );
+              setRuntimeStatuses((current) => {
+                const cached = current[runtime.runtimeId];
+                if (cached === undefined || isMatchingCachedRuntimeStatus(cached, runtime)) {
+                  return current;
+                }
+                const next = { ...current };
+                delete next[runtime.runtimeId];
+                return next;
+              });
+              backgroundRefreshRuntimeStatus(runtime, true);
               void refreshRuntimeDiscovery();
             }}
             onOpenConnections={handleOpenConnections}
