@@ -102,6 +102,27 @@ function gitBranchLabel(summary: ChatWorkspaceSummary | null): string {
   return '初始分支';
 }
 
+function pruneLoadingDirStates(
+  prev: Readonly<Record<string, TreeDirectoryState>>,
+  onlyPath?: string
+): Readonly<Record<string, TreeDirectoryState>> {
+  if (onlyPath !== undefined) {
+    if (prev[onlyPath]?.status !== 'loading') return prev;
+    const { [onlyPath]: _removed, ...rest } = prev;
+    return rest;
+  }
+  let changed = false;
+  const next: Record<string, TreeDirectoryState> = {};
+  for (const [key, entry] of Object.entries(prev)) {
+    if (entry.status === 'loading') {
+      changed = true;
+      continue;
+    }
+    next[key] = entry;
+  }
+  return changed ? next : prev;
+}
+
 export function ChatWorkspaceDrawer({
   chatId,
   chatDirectory,
@@ -140,18 +161,7 @@ export function ChatWorkspaceDrawer({
       controller.abort();
     }
     treeControllersRef.current.clear();
-    setDirStates((prev) => {
-      let changed = false;
-      const next: Record<string, TreeDirectoryState> = {};
-      for (const [key, entry] of Object.entries(prev)) {
-        if (entry.status === 'loading') {
-          changed = true;
-          continue;
-        }
-        next[key] = entry;
-      }
-      return changed ? next : prev;
-    });
+    setDirStates((prev) => pruneLoadingDirStates(prev));
   }, []);
 
   const fetchTreeDir = useCallback(
@@ -190,11 +200,7 @@ export function ChatWorkspaceDrawer({
             (!treeControllersRef.current.has(relativePath) ||
               treeControllersRef.current.get(relativePath) === controller)
           ) {
-            setDirStates((prev) => {
-              if (prev[relativePath]?.status !== 'loading') return prev;
-              const { [relativePath]: _removed, ...rest } = prev;
-              return rest;
-            });
+            setDirStates((prev) => pruneLoadingDirStates(prev, relativePath));
           }
           return;
         }
@@ -215,11 +221,7 @@ export function ChatWorkspaceDrawer({
             (!treeControllersRef.current.has(relativePath) ||
               treeControllersRef.current.get(relativePath) === controller)
           ) {
-            setDirStates((prev) => {
-              if (prev[relativePath]?.status !== 'loading') return prev;
-              const { [relativePath]: _removed, ...rest } = prev;
-              return rest;
-            });
+            setDirStates((prev) => pruneLoadingDirStates(prev, relativePath));
           }
           return;
         }

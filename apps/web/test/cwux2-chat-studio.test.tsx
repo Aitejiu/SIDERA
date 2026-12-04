@@ -1180,6 +1180,50 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     await user.click(slashToggle);
     expect(ta.value).toBe('/he');
     expect(screen.getByRole('listbox', { name: '斜杠命令与技能' })).toBeVisible();
+
+    cleanup();
+    function SpaceSlashHarness() {
+      const [val, setVal] = useState('  /');
+      return (
+        <ChatComposer
+          value={val}
+          onChange={setVal}
+          projectRefs={[]}
+          onProjectRefsChange={vi.fn()}
+          projectContext={{ chatId: VALID_UUID_1, authorized: true }}
+          mountedSkills={[]}
+          directorySuggestions={[]}
+          directorySuggestionsState="idle"
+          directorySuggestionContext={`${VALID_UUID_1}\u0000`}
+          draftUnsaved={false}
+          attachments={[]}
+          onFiles={vi.fn()}
+          onRemoveAttachment={vi.fn()}
+          onCheckAttachment={vi.fn()}
+          onRetryAttachment={vi.fn()}
+          onSend={vi.fn().mockResolvedValue(undefined)}
+          onSendOrdinary={vi.fn().mockResolvedValue(undefined)}
+          onStop={vi.fn().mockResolvedValue(undefined)}
+          sending={false}
+          stopping={false}
+          running={false}
+          disabled={false}
+          error={null}
+          blockedReason={null}
+          roleName="代码助手"
+        />
+      );
+    }
+    render(<SpaceSlashHarness />);
+    const taSpace = screen.getByLabelText('给 代码助手 发消息') as HTMLTextAreaElement;
+    const spaceBtn = screen.getByRole('button', { name: '斜杠命令' });
+    expect(screen.getByRole('listbox', { name: '斜杠命令与技能' })).toBeVisible();
+    await user.click(spaceBtn);
+    expect(taSpace.value).toBe('  /');
+    expect(screen.queryByRole('listbox', { name: '斜杠命令与技能' })).toBeNull();
+    await user.click(spaceBtn);
+    expect(taSpace.value).toBe('  /');
+    expect(screen.getByRole('listbox', { name: '斜杠命令与技能' })).toBeVisible();
   });
 
   it('clears workspace summary immediately on directory change and blocks writes from stale directory drawer rows (CWUX2-02)', async () => {
@@ -1713,5 +1757,201 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
       );
     });
     expect(screen.queryByText(/请求值（未核验）/)).toBeNull();
+  });
+
+  it('drops workspace summary whose server workspaceDirectory does not match current chat directory (CWUX2-02)', async () => {
+    const user = userEvent.setup();
+    const mismatchChatId = '33333333-3333-4333-8333-333333333333';
+    const chatA = makeChat({ chatId: mismatchChatId, directory: '/repo-a' });
+    setupChatDataMocks(chatA);
+    chatApiMock.getChatWorkspace.mockResolvedValue({
+      chatId: mismatchChatId,
+      status: 'ready',
+      workspaceDirectory: '/repo-b',
+      directoryName: 'repo-b',
+      projectContextAuthorized: true,
+      isGitRepo: true,
+      git: {
+        branch: 'wrong-dir-b',
+        detached: false,
+        headShortSha: '99999999',
+        ahead: 0,
+        behind: 0,
+        worktreeRoot: '/repo-b',
+        repoRoot: '/repo-b',
+        isWorktree: false,
+        statusAvailable: true,
+        dirtySummary: { modified: 1, added: 0, deleted: 0, renamed: 0, untracked: 0, conflicted: 0, total: 1 },
+        changedFiles: [
+          { path: 'b-only.ts', status: 'modified', staged: false, unstaged: true, referenceable: true }
+        ],
+        changedFilesTruncated: false
+      }
+    });
+
+    render(
+      <ChatWorkspace
+        chat={chatA}
+        role={{ ...BASE_ROLE, resources: [] }}
+        roles={[{ ...BASE_ROLE, resources: [] }]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+
+    await waitFor(() => {
+      expect(chatApiMock.getChatWorkspace).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.queryByText('wrong-dir-b')).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: '工作区文件' }));
+    const drawer = await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
+    await user.click(within(drawer).getByRole('tab', { name: /Git 变更/ }));
+    expect(within(drawer).queryByText('b-only.ts')).toBeNull();
+    expect(within(drawer).queryByRole('button', { name: '插入路径' })).toBeNull();
+    expect(within(drawer).queryByRole('button', { name: /@ 引用/ })).toBeNull();
+  });
+
+  it('resolves pinned v1 skill even when latest catalog resource v2 is unrunnable/renamed, and fails closed on duplicates (CWUX2-05)', async () => {
+    const user = userEvent.setup();
+    const pinnedRole: RoleSummary = {
+      ...BASE_ROLE,
+      revision: 9,
+      resources: [{ resourceId: 'skill-versioned', revision: 1 }]
+    };
+    const latestCatalogList: readonly ResourceSummary[] = [
+      {
+        resourceId: 'skill-versioned',
+        kind: 'mcp',
+        name: 'v2-now-mcp-unrunnable',
+        description: 'Latest v2 changed',
+        revision: 2,
+        createdAt: '2026-12-05T00:00:00.000Z',
+        updatedAt: '2026-12-05T00:00:00.000Z',
+        archived: false,
+        ownership: { kind: 'shared' },
+        configuration: {},
+        missing: ['engine'],
+        runnable: false
+      }
+    ];
+    const pinnedChatId = '44444444-4444-4444-8444-444444444444';
+    const chat = makeChat({ chatId: pinnedChatId });
+    setupChatDataMocks(chat);
+    chatApiMock.getChatWorkspace.mockResolvedValue({
+      chatId: pinnedChatId,
+      status: 'no_directory',
+      workspaceDirectory: null,
+      directoryName: null,
+      projectContextAuthorized: false,
+      isGitRepo: false,
+      git: null
+    });
+    chatApiMock.getResource.mockImplementation(async (resourceId: string, revision?: number) => {
+      if (resourceId === 'skill-versioned' && revision === 1) {
+        return {
+          resourceId: 'skill-versioned',
+          kind: 'skill',
+          name: 'Pinned V1 Display',
+          description: 'Runnable v1',
+          revision: 1,
+          createdAt: '2026-12-05T00:00:00.000Z',
+          updatedAt: '2026-12-05T00:00:00.000Z',
+          archived: false,
+          ownership: { kind: 'shared' },
+          configuration: {},
+          missing: [],
+          runnable: true
+        };
+      }
+      return {
+        resourceId,
+        kind: 'skill',
+        name: 'Duplicate Skill Display',
+        description: 'Duplicate slug at v1',
+        revision: revision ?? 1,
+        createdAt: '2026-12-05T00:00:00.000Z',
+        updatedAt: '2026-12-05T00:00:00.000Z',
+        archived: false,
+        ownership: { kind: 'shared' },
+        configuration: {},
+        missing: [],
+        runnable: true
+      };
+    });
+    chatApiMock.getSkillPackage.mockResolvedValue({
+      manifest: { format: 'workbench-skill-v1', root: 'SKILL.md', files: [], totalBytes: 10, packageHash: 'hv1' },
+      files: [
+        {
+          path: 'SKILL.md',
+          encoding: 'utf8',
+          content: '---\nname: v1-pinned-skill\ndescription: "Pinned runnable skill"\n---\n\n# V1\n'
+        }
+      ]
+    });
+
+    const { rerender } = render(
+      <ChatWorkspace
+        chat={chat}
+        role={pinnedRole}
+        roles={[pinnedRole]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        resources={latestCatalogList}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '斜杠命令' })).toBeEnabled();
+      expect(chatApiMock.getSkillPackage).toHaveBeenCalledWith(
+        'skill-versioned',
+        1,
+        pinnedRole.roleId,
+        expect.anything()
+      );
+    });
+    await user.click(screen.getByRole('button', { name: '斜杠命令' }));
+    await waitFor(() => {
+      expect(screen.getByRole('option', { name: /\/skill:v1-pinned-skill/ })).toBeVisible();
+    });
+
+    fireEvent.change(screen.getByLabelText('给 前端工程师 发消息'), { target: { value: '' } });
+
+    const dupPinnedRole: RoleSummary = {
+      ...pinnedRole,
+      revision: 10,
+      resources: [
+        { resourceId: 'skill-versioned', revision: 1 },
+        { resourceId: 'skill-dup-v1', revision: 1 }
+      ]
+    };
+    rerender(
+      <ChatWorkspace
+        chat={chat}
+        role={dupPinnedRole}
+        roles={[dupPinnedRole]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        resources={latestCatalogList}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+    await waitFor(() => {
+      expect(chatApiMock.getSkillPackage).toHaveBeenCalledWith(
+        'skill-dup-v1',
+        1,
+        dupPinnedRole.roleId,
+        expect.anything()
+      );
+    });
+    await user.click(screen.getByRole('button', { name: '斜杠命令' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('option', { name: /\/skill:/ })).toBeNull();
+    });
   });
 });

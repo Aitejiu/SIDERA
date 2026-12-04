@@ -9,6 +9,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   utimesSync,
   writeFileSync
@@ -2563,5 +2564,124 @@ if (args.includes('status')) {
         (e) => e.referenceable === false
       )
     ).toBe(true);
+  });
+
+  it('pins every parent directory via stepIntoDirectorySegmentNoFollow and never passes multi-segment paths to file openSync under Linux O_DIRECTORY|O_NOFOLLOW semantics (CWUX2-04)', async () => {
+    const root = createTempDir();
+    const repoDir = path.join(root, 'repo');
+    const outsideDir = path.join(root, 'outside');
+    mkdirSync(path.join(repoDir, 'nested', 'good'), { recursive: true });
+    mkdirSync(path.join(repoDir, 'nested', 'sub'), { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(path.join(outsideDir, 'secret.ts'), 'export const outside = true;\n');
+
+    initGitRepo(repoDir, 'main');
+    writeFileSync(path.join(repoDir, 'ok.ts'), 'export const ok = 1;\n');
+    writeFileSync(path.join(repoDir, 'nested', 'good', 'keep.ts'), 'export const keep = 1;\n');
+    writeFileSync(path.join(repoDir, 'nested', 'sub', 'secret.ts'), 'export const secret = 1;\n');
+    runGit(repoDir, ['add', '.']);
+    runGit(repoDir, ['commit', '-m', 'init']);
+
+    // Dirties all three files so porcelain changedFiles includes nested/sub/secret.ts, nested/good/keep.ts, and ok.ts
+    writeFileSync(path.join(repoDir, 'ok.ts'), 'export const ok = 2;\n');
+    writeFileSync(path.join(repoDir, 'nested', 'good', 'keep.ts'), 'export const keep = 2;\n');
+    writeFileSync(path.join(repoDir, 'nested', 'sub', 'secret.ts'), 'export const secret = 2;\n');
+
+    const rootStat = statSync(repoDir);
+    const goodStat = statSync(path.join(repoDir, 'nested', 'good'));
+    const subPath = path.join(repoDir, 'nested', 'sub');
+    const subBackupPath = path.join(root, 'nested-sub-real');
+    const openLogPath = path.join(root, 'linux-open-log.ndjson');
+
+    const { app, roleId } = await createTestApp(path.join(root, 'data'), {
+      projectRoots: [repoDir]
+    });
+    const chat = await app.modules.chat.service.create({ roleId, directory: repoDir });
+
+    workerTestHarness.preloadPath = writePreloadScript(
+      root,
+      'cwux2-04-linux-pin-preload.cjs',
+      `const fs = require('node:fs');
+const path = require('node:path');
+Object.defineProperty(process, 'platform', { value: 'linux' });
+const origOpenSync = fs.openSync;
+let swappedSub = false;
+fs.openSync = function (target, flags, mode) {
+  const isDirOpen = (flags & fs.constants.O_DIRECTORY) !== 0;
+  if (
+    isDirOpen &&
+    !swappedSub &&
+    target === 'sub' &&
+    path.basename(process.cwd()) === 'nested'
+  ) {
+    swappedSub = true;
+    fs.renameSync(${JSON.stringify(subPath)}, ${JSON.stringify(subBackupPath)});
+    fs.symlinkSync(${JSON.stringify(outsideDir)}, ${JSON.stringify(subPath)}, 'dir');
+    throw Object.assign(new Error('ENOTDIR: not a directory'), { code: 'ENOTDIR' });
+  }
+  if (!isDirOpen && typeof target === 'string') {
+    const cwdNow = process.cwd();
+    const withinRepo = cwdNow === ${JSON.stringify(repoDir)} || cwdNow.startsWith(${JSON.stringify(repoDir)} + path.sep);
+    const isInternal = target.includes('.git') || target.includes('cwux-');
+    if (withinRepo && !isInternal) {
+      const cwdStat = fs.statSync('.');
+      fs.appendFileSync(
+        ${JSON.stringify(openLogPath)},
+        JSON.stringify({
+          target,
+          hasSlash: target.includes('/'),
+          dev: Number(cwdStat.dev),
+          ino: Number(cwdStat.ino)
+        }) + '\\n'
+      );
+    }
+  }
+  return origOpenSync.call(this, target, flags, mode);
+};
+`
+    );
+
+    const wsRes = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${chat.chatId}/workspace`
+    });
+    // Restore nested/sub cleanly before tree check on nested/good
+    const treeRes = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${chat.chatId}/workspace/tree?path=nested/good`
+    });
+    workerTestHarness.preloadPath = undefined;
+
+    expect(wsRes.statusCode).toBe(200);
+    const gitByPath = new Map(
+      (wsRes.json().data.git.changedFiles as Array<{ path: string; referenceable: boolean }>).map(
+        (f) => [f.path, f]
+      )
+    );
+    expect(gitByPath.get('nested/sub/secret.ts')).toMatchObject({ referenceable: false });
+    expect(gitByPath.get('nested/good/keep.ts')).toMatchObject({ referenceable: true });
+    expect(gitByPath.get('ok.ts')).toMatchObject({ referenceable: true });
+
+    expect(treeRes.statusCode).toBe(200);
+    expect(treeRes.json().data.entries).toEqual([
+      expect.objectContaining({ path: 'nested/good/keep.ts', referenceable: true })
+    ]);
+
+    const loggedOpens = readFileSync(openLogPath, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { target: string; hasSlash: boolean; dev: number; ino: number });
+    expect(loggedOpens.length).toBeGreaterThanOrEqual(3);
+    expect(loggedOpens.every((entry) => entry.hasSlash === false)).toBe(true);
+    expect(loggedOpens.some((entry) => entry.target === 'secret.ts')).toBe(false);
+    expect(loggedOpens.filter((entry) => entry.target === 'ok.ts')).toEqual([
+      expect.objectContaining({ dev: Number(rootStat.dev), ino: Number(rootStat.ino) })
+    ]);
+    expect(loggedOpens.filter((entry) => entry.target === 'keep.ts')).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ dev: Number(goodStat.dev), ino: Number(goodStat.ino) })
+      ])
+    );
   });
 });

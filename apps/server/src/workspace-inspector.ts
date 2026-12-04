@@ -364,7 +364,7 @@ function stepIntoDirectorySegmentNoFollow(segment) {
     process.chdir(segment);
     const cwdStat = fs.statSync('.');
     if (!cwdStat.isDirectory() || !sameFileIdentity(cwdStat, fdStat)) {
-      return { ok: false, reason: 'identity_changed' };
+      return { ok: false, reason: 'identity_changed', entered: true };
     }
     return { ok: true, stat: cwdStat };
   } finally {
@@ -782,7 +782,8 @@ function parsePorcelainV2Status(
   canonicalRoot,
   repoRoot,
   isWorktree,
-  projectContextAuthorized
+  projectContextAuthorized,
+  rootIdentityCheck
 ) {
   let branch = null;
   let detached = false;
@@ -798,6 +799,7 @@ function parsePorcelainV2Status(
   let conflicted = 0;
   let total = 0;
   let hasOmittedChangedFiles = false;
+  let rootInvalidated = false;
   const changedFiles = [];
 
   const recordChange = (projected, status, xy, originalPath) => {
@@ -831,10 +833,22 @@ function parsePorcelainV2Status(
     if (changedFiles.length < MAX_CHANGED_FILES) {
       const x = xy[0] ?? '.';
       const y = xy[1] ?? '.';
-      const referenceable =
-        projectContextAuthorized === true && status !== 'deleted'
-          ? isProjectRefEligibleFileFromRoot(canonicalRoot, projected.relativePath)
-          : false;
+      let referenceable = false;
+      if (projectContextAuthorized === true && status !== 'deleted' && !rootInvalidated) {
+        const check = isProjectRefEligibleFileFromRoot(
+          canonicalRoot,
+          rootIdentityCheck.rootStat,
+          projected.relativePath,
+          rootIdentityCheck.gitInternalDirs,
+          rootIdentityCheck.directory,
+          rootIdentityCheck.authorizedRoots
+        );
+        if (check.rootInvalid) {
+          rootInvalidated = true;
+        } else {
+          referenceable = check.referenceable;
+        }
+      }
       changedFiles.push({
         path: projected.relativePath,
         status,
@@ -1359,13 +1373,21 @@ function inspectGitRepository(canonicalRoot, options) {
       return unavailableGitStatusInfo(headInfo, realWorktreeRoot, repoRoot, isWorktree, 'failed');
     }
 
+    const gitInternalDirs =
+      realGitDir === realGitCommonDir ? [realGitDir] : [realGitDir, realGitCommonDir];
     const parsed = parsePorcelainV2Status(
       statusRes.stdout,
       realWorktreeRoot,
       canonicalRoot,
       repoRoot,
       isWorktree,
-      options.projectContextAuthorized
+      options.projectContextAuthorized,
+      {
+        rootStat: options.rootStat,
+        directory: options.directory,
+        authorizedRoots: options.authorizedRoots,
+        gitInternalDirs
+      }
     );
 
     if (
@@ -1590,57 +1612,139 @@ function isFdEligibleProjectRef(fd, expectedStat) {
   }
 }
 
-function isProjectRefEligibleFileFromRoot(canonicalRoot, relativePath) {
-  if (!isSafeProjectRefRelativePath(relativePath)) return false;
-  const segments = relativePath.split('/');
-  try {
-    for (let i = 0; i < segments.length - 1; i += 1) {
-      const dirRel = segments.slice(0, i + 1).join('/');
-      const dirLstat = fs.lstatSync(dirRel);
-      if (dirLstat.isSymbolicLink() || !dirLstat.isDirectory()) {
-        return false;
-      }
+function isGitInternalChildEntryName(parentDir, name, gitInternalDirs) {
+  const lower = name.toLowerCase();
+  if (lower === '.git') return true;
+  for (const gitDir of gitInternalDirs) {
+    if (gitDir !== parentDir && path.dirname(gitDir) === parentDir && path.basename(gitDir).toLowerCase() === lower) {
+      return true;
     }
-    const fileLstat = fs.lstatSync(relativePath);
-    if (
-      fileLstat.isSymbolicLink() ||
-      !fileLstat.isFile() ||
-      fileLstat.size > MAX_PROJECT_REF_BYTES
-    ) {
-      return false;
-    }
-    const resolved = fs.realpathSync(relativePath);
-    if (
-      !isWithinDirectory(canonicalRoot, resolved) ||
-      hasCaseInsensitiveGitSegment(canonicalRoot, resolved)
-    ) {
-      return false;
-    }
-    const fd = fs.openSync(relativePath, fileOpenNoFollowReadFlags());
-    try {
-      return isFdEligibleProjectRef(fd, fileLstat);
-    } finally {
-      try {
-        fs.closeSync(fd);
-      } catch {}
-    }
-  } catch {
-    return false;
   }
+  return false;
 }
 
-function isCurrentDirFileProjectRefEligible(canonicalRoot, entryPath, name, entryStat) {
-  if (!isSafeProjectRefRelativePath(entryPath) || entryStat.size > MAX_PROJECT_REF_BYTES) {
+function isProjectRefEligibleFileFromRoot(
+  canonicalRoot,
+  rootStat,
+  relativePath,
+  gitInternalDirs,
+  directory,
+  authorizedRoots
+) {
+  if (!isSafeProjectRefRelativePath(relativePath)) {
+    return { referenceable: false, rootInvalid: false };
+  }
+  let entryCwdStat;
+  try {
+    entryCwdStat = fs.statSync('.');
+  } catch {
+    return { referenceable: false, rootInvalid: true };
+  }
+  if (!entryCwdStat.isDirectory() || !sameFileIdentity(entryCwdStat, rootStat)) {
+    return { referenceable: false, rootInvalid: true };
+  }
+
+  const segments = relativePath.split('/');
+  const parentSegments = segments.slice(0, -1);
+  const fileName = segments[segments.length - 1];
+  if (!fileName || fileName.includes('/')) {
+    return { referenceable: false, rootInvalid: false };
+  }
+
+  let steppedDepth = 0;
+  let eligible = false;
+  let rootInvalid = false;
+
+  try {
+    let parentOk = true;
+    for (const segment of parentSegments) {
+      const step = stepIntoDirectorySegmentNoFollow(segment);
+      if (step.entered) {
+        steppedDepth += 1;
+      }
+      if (!step.ok) {
+        parentOk = false;
+        break;
+      }
+      steppedDepth += 1;
+      const cwdReal = fs.realpathSync('.');
+      if (
+        !isWithinDirectory(canonicalRoot, cwdReal) ||
+        hasCaseInsensitiveGitSegment(canonicalRoot, cwdReal) ||
+        isInsideAnyDirectory(cwdReal, gitInternalDirs)
+      ) {
+        parentOk = false;
+        break;
+      }
+    }
+
+    if (parentOk) {
+      const parentReal = parentSegments.length === 0 ? canonicalRoot : fs.realpathSync('.');
+      if (
+        isWithinDirectory(canonicalRoot, parentReal) &&
+        !hasCaseInsensitiveGitSegment(canonicalRoot, parentReal) &&
+        !isInsideAnyDirectory(parentReal, gitInternalDirs) &&
+        !isGitInternalChildEntryName(parentReal, fileName, gitInternalDirs)
+      ) {
+        const fileLstat = fs.lstatSync(fileName);
+        if (
+          !fileLstat.isSymbolicLink() &&
+          fileLstat.isFile() &&
+          fileLstat.size <= MAX_PROJECT_REF_BYTES
+        ) {
+          const fd = fs.openSync(fileName, fileOpenNoFollowReadFlags());
+          try {
+            eligible = isFdEligibleProjectRef(fd, fileLstat);
+          } finally {
+            try {
+              fs.closeSync(fd);
+            } catch {}
+          }
+        }
+      }
+    }
+  } catch {
+    eligible = false;
+  } finally {
+    let restored = false;
+    try {
+      for (let i = 0; i < steppedDepth; i += 1) {
+        process.chdir('..');
+      }
+      const restoredStat = fs.statSync('.');
+      restored = restoredStat.isDirectory() && sameFileIdentity(restoredStat, rootStat);
+    } catch {
+      restored = false;
+    }
+    if (!restored && directory !== undefined && authorizedRoots !== undefined) {
+      try {
+        const repin = resolveAndPinWorkspaceRootWithAuthorization(directory, authorizedRoots);
+        restored =
+          repin.ok &&
+          repin.canonicalRoot === canonicalRoot &&
+          sameFileIdentity(repin.rootStat, rootStat) &&
+          (!authorizedRoots.hasExplicitProjectRoots || repin.projectContextAuthorized);
+      } catch {
+        restored = false;
+      }
+    }
+    if (!restored) {
+      rootInvalid = true;
+    }
+  }
+
+  return { referenceable: eligible && !rootInvalid, rootInvalid };
+}
+
+function isCurrentDirFileProjectRefEligible(entryPath, name, entryStat) {
+  if (
+    name.includes('/') ||
+    !isSafeProjectRefRelativePath(entryPath) ||
+    entryStat.size > MAX_PROJECT_REF_BYTES
+  ) {
     return false;
   }
   try {
-    const resolved = fs.realpathSync(name);
-    if (
-      !isWithinDirectory(canonicalRoot, resolved) ||
-      hasCaseInsensitiveGitSegment(canonicalRoot, resolved)
-    ) {
-      return false;
-    }
     const fd = fs.openSync(name, fileOpenNoFollowReadFlags());
     try {
       return isFdEligibleProjectRef(fd, entryStat);
@@ -1782,7 +1886,6 @@ function readTreeEntriesFromPinnedCwd(
     return {
       ...entry,
       referenceable: isCurrentDirFileProjectRefEligible(
-        canonicalRoot,
         entry.path,
         entry.name,
         fileStat
@@ -1814,6 +1917,9 @@ function handleSummary(payload) {
   }
 
   const git = inspectGitRepository(rootPin.canonicalRoot, {
+    rootStat: rootPin.rootStat,
+    directory: payload.directory,
+    authorizedRoots: payload.authorizedRoots,
     matchedRoot: rootPin.matchedRoot,
     enforceAuthorizedRoots: payload.authorizedRoots.hasExplicitProjectRoots,
     projectContextAuthorized: rootPin.projectContextAuthorized,

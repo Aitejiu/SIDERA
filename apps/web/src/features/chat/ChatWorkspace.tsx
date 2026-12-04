@@ -1931,7 +1931,6 @@ export function ChatWorkspace({
   const [workspaceTab, setWorkspaceTab] = useState<'tree' | 'git'>('tree');
   const [workspaceRefreshToken, setWorkspaceRefreshToken] = useState(0);
   const workspaceToggleRef = useRef<HTMLButtonElement | null>(null);
-  const workspaceMainRef = useRef<HTMLDivElement | null>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [isOverlayViewport, setIsOverlayViewport] = useState(() => {
     if (typeof window === 'undefined') return false;
@@ -1955,25 +1954,13 @@ export function ChatWorkspace({
       }
     };
     update();
-    if (mq) {
-      mq.addEventListener?.('change', update);
-      mq.addListener?.(update);
-    }
+    mq?.addEventListener?.('change', update);
     window.addEventListener('resize', update);
     return () => {
-      if (mq) {
-        mq.removeEventListener?.('change', update);
-        mq.removeListener?.(update);
-      }
+      mq?.removeEventListener?.('change', update);
       window.removeEventListener('resize', update);
     };
   }, []);
-
-  useEffect(() => {
-    const el = workspaceMainRef.current as (HTMLDivElement & { inert?: boolean }) | null;
-    if (!el) return;
-    el.inert = workspaceDrawerOpen && isOverlayViewport;
-  }, [isOverlayViewport, workspaceDrawerOpen]);
 
   useEffect(() => {
     setTerminalDrawerOpen(false);
@@ -2427,15 +2414,14 @@ export function ChatWorkspace({
     );
   }, [authoritativeActiveRuntime, authoritativeRole]);
 
-  const skillCatalogSnapshotKey = useMemo(() => {
+  // Only the global `archived` bit applies across all revisions of a resource;
+  // type (`kind`), `runnable`, and content come strictly from the role-pinned revision.
+  const skillArchivedSnapshotKey = useMemo(() => {
     if (!authoritativeRole) return '';
     const pinIds = new Set(authoritativeRole.resources.map((item) => item.resourceId));
     return resources
       .filter((item) => pinIds.has(item.resourceId))
-      .map(
-        (item) =>
-          `${item.resourceId}@${item.revision}:${item.kind ?? ''}:${item.archived ? '1' : '0'}:${item.runnable ? '1' : '0'}`
-      )
+      .map((item) => `${item.resourceId}:${item.archived ? '1' : '0'}`)
       .sort()
       .join(',');
   }, [authoritativeRole, resources]);
@@ -2445,8 +2431,8 @@ export function ChatWorkspace({
     const pinsKey = authoritativeRole.resources
       .map((item) => `${item.resourceId}@${item.revision}`)
       .join('|');
-    return `${authoritativeRole.roleId}#${authoritativeRole.revision}::${pinsKey}::${skillCatalogSnapshotKey}`;
-  }, [authoritativeRole, runtimeSupportsMountedSkills, skillCatalogSnapshotKey]);
+    return `${authoritativeRole.roleId}#${authoritativeRole.revision}::${pinsKey}::${skillArchivedSnapshotKey}`;
+  }, [authoritativeRole, runtimeSupportsMountedSkills, skillArchivedSnapshotKey]);
 
   const latestAuthoritativeRoleRef = useRef(authoritativeRole);
   latestAuthoritativeRoleRef.current = authoritativeRole;
@@ -2491,11 +2477,7 @@ export function ChatWorkspace({
 
         const cacheKey = `${roleId}\0${pin.resourceId}\0${pin.revision}`;
         const catalogLatest = resourcesSnapshot.find((item) => item.resourceId === pin.resourceId);
-        if (catalogLatest && catalogLatest.kind !== undefined && catalogLatest.kind !== 'skill') {
-          verifiedSkillCacheRef.current.set(cacheKey, 'non_skill');
-          continue;
-        }
-        if (catalogLatest && (catalogLatest.archived || !catalogLatest.runnable)) {
+        if (catalogLatest?.archived === true) {
           verifiedSkillCacheRef.current.delete(cacheKey);
           continue;
         }
@@ -2508,10 +2490,11 @@ export function ChatWorkspace({
         }
 
         try {
-          const [pinnedResource, pkg] = await Promise.all([
-            chatApi.getResource(pin.resourceId, pin.revision, controller.signal),
-            chatApi.getSkillPackage(pin.resourceId, pin.revision, roleId, controller.signal)
-          ]);
+          const pinnedResource = await chatApi.getResource(
+            pin.resourceId,
+            pin.revision,
+            controller.signal
+          );
           if (cancelled || controller.signal.aborted) return;
 
           if (pinnedResource.kind !== 'skill') {
@@ -2529,8 +2512,17 @@ export function ChatWorkspace({
             pinnedResource.name.trim() === '' ||
             !ownershipAllowed
           ) {
+            verifiedSkillCacheRef.current.delete(cacheKey);
             continue;
           }
+          const pkg = await chatApi.getSkillPackage(
+            pin.resourceId,
+            pin.revision,
+            roleId,
+            controller.signal
+          );
+          if (cancelled || controller.signal.aborted) return;
+
           const skillMdFile = pkg?.files.find(
             (file) => file.path === 'SKILL.md' && file.encoding === 'utf8'
           );
@@ -2620,11 +2612,14 @@ export function ChatWorkspace({
 
     try {
       const result = await chatApi.getChatWorkspace(targetChatId, controller.signal);
+      // Verify server-returned workspaceDirectory matches targetDir (tree endpoints carry no
+      // directory field and rely strictly on client generation + AbortController isolation).
       if (
         controller.signal.aborted ||
         seq !== workspaceSummarySeqRef.current ||
         result.chatId !== workspaceLatestContextRef.current.chatId ||
-        targetDir !== workspaceLatestContextRef.current.directory
+        targetDir !== workspaceLatestContextRef.current.directory ||
+        result.workspaceDirectory !== targetDir
       ) {
         return;
       }
@@ -6509,7 +6504,6 @@ export function ChatWorkspace({
         }`}
       >
         <div
-          ref={workspaceMainRef}
           className="chat-workspace-main"
           inert={workspaceDrawerOpen && isOverlayViewport ? true : undefined}
         >

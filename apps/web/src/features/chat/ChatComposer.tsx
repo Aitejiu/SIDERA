@@ -996,7 +996,7 @@ export function ChatComposer({
                 if (value === '') {
                   handleValueChange('/');
                   setSlashDismissed(false);
-                } else if (value.trim() === '/') {
+                } else if (value === '/') {
                   handleValueChange('');
                   setSlashDismissed(false);
                 } else if (slashMenuOpen) {
