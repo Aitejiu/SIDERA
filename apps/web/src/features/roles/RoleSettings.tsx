@@ -70,6 +70,8 @@ interface PendingCreatedConfigReceipt {
   readonly configRevision: number;
   readonly runtimeId: string;
   readonly intent: string;
+  readonly submittedDirty: readonly Field[];
+  readonly submittedValues: RoleSettingsFormValues;
   readonly partialError?: string | null;
   readonly invalidatedReason?: string | null;
 }
@@ -105,6 +107,11 @@ const pendingReceiptListeners = new Map<string, Set<() => void>>();
 
 type RoleStoreEvent =
   | { readonly type: 'save_error'; readonly message: string }
+  | {
+      readonly type: 'save_notice';
+      readonly message: string;
+      readonly config?: RuntimeConfigSummary;
+    }
   | {
       readonly type: 'save_committed';
       readonly config?: RuntimeConfigSummary;
@@ -317,7 +324,6 @@ function settleCommittedDraft(params: {
   readonly syncedConfig: RuntimeConfigSummary | undefined;
   readonly submittedDirty: ReadonlySet<Field>;
   readonly submittedValues: RoleSettingsFormValues;
-  readonly editedSince: boolean;
   readonly fallbackCurrent: RoleSettingsFormValues;
   readonly fallbackDirty: ReadonlySet<Field>;
   readonly fallbackManualRuntimeId: string | null;
@@ -330,11 +336,8 @@ function settleCommittedDraft(params: {
   const latestValues = storedLatest ? formValuesFromDraft(storedLatest) : params.fallbackCurrent;
   const latestDirty = storedLatest ? new Set<Field>(storedLatest.dirty) : params.fallbackDirty;
 
-  if (!params.editedSince) {
-    clearDraft(params.draftKey);
-    return { syncedForm: committedBase, remainingDraft: null };
-  }
-
+  // R2-02: Always strip only fields that belonged to submittedDirty and were not modified after submit,
+  // preserving any pre-existing or concurrent unsubmitted dirty fields (e.g. name edited before preferred switch).
   const remainingDirtyList: Field[] = [];
   let merged = { ...committedBase };
   for (const field of latestDirty) {
@@ -371,13 +374,17 @@ function settleCommittedDraft(params: {
 function hasUnlandedIdentityOrOverrideDiff(
   liveSelf: RoleSummary,
   submittedDirty: ReadonlySet<Field>,
-  submittedValues: RoleSettingsFormValues
+  submittedValues: RoleSettingsFormValues,
+  source: 'save' | 'preferred_switch'
 ): boolean {
   if (submittedDirty.has('name') && liveSelf.name !== submittedValues.name) return true;
   if (submittedDirty.has('description') && liveSelf.description !== submittedValues.description) {
     return true;
   }
-  if (liveSelf.model !== undefined || liveSelf.thinking !== undefined) return true;
+  // R3-01: preferred_switch preserves existing role.model/thinking overrides; only save clears overrides.
+  if (source === 'save' && (liveSelf.model !== undefined || liveSelf.thinking !== undefined)) {
+    return true;
+  }
   return false;
 }
 
@@ -735,6 +742,14 @@ export function RoleSettings({
       if (!mountedRef.current) return;
       if (event.type === 'save_error') {
         setError(event.message);
+        return;
+      }
+      if (event.type === 'save_notice') {
+        if (event.config !== undefined) {
+          lastCommittedConfigRef.current = event.config;
+        }
+        setError(null);
+        setNotice(event.message);
         return;
       }
       if (event.config !== undefined) {
@@ -1581,18 +1596,15 @@ export function RoleSettings({
         return;
       }
 
-      // Check R1-05 ambiguous Step 2 outcome FIRST: if the role on server is ALREADY bound to receipt.configId,
-      // settle cleanly (zero duplicate PATCH / createRuntimeConfig) as long as no unlanded identity diffs remain.
-      if (
-        storedReceipt !== null &&
-        storedReceipt.source === source &&
-        liveSelf.runtimeConfigId === storedReceipt.configId
-      ) {
+      // Check R1-05 / R3-01 ambiguous Step 2 outcome FIRST (before already-preferred early returns!):
+      // if the role on server is ALREADY bound to storedReceipt.configId:
+      if (storedReceipt !== null && liveSelf.runtimeConfigId === storedReceipt.configId) {
         const boundCfg =
           (await chatApi.getRuntimeConfig(storedReceipt.configId).catch(() => null)) ??
           configs.find((c) => c.runtimeConfigId === storedReceipt.configId);
         if (boundCfg !== undefined && boundCfg !== null) {
           onConfigChanged?.(boundCfg);
+          lastCommittedConfigRef.current = boundCfg;
         }
         const pendingMatchesBound =
           boundCfg === undefined ||
@@ -1601,79 +1613,118 @@ export function RoleSettings({
             boundCfg.revision === storedReceipt.configRevision &&
             intentFromRuntimeConfig(boundCfg) === storedReceipt.intent);
         if (pendingMatchesBound) {
-          if (!hasUnlandedIdentityOrOverrideDiff(liveSelf, submittedDirty, submittedValues)) {
-            clearPendingReceipt(expectedRole.roleId);
-            const settlement = completeObjectSave(token);
-            settled = true;
-            const successMessage = `检测到待绑定配置「${storedReceipt.configName}」已在服务端绑定，已完成同步，未重复写入。`;
-            const { syncedForm, remainingDraft } = settleCommittedDraft({
-              draftKey: roleKey,
-              finalRole: liveSelf,
-              syncedConfig: boundCfg ?? undefined,
-              submittedDirty,
-              submittedValues,
-              editedSince: settlement.editedSince,
-              fallbackCurrent: latest.current,
-              fallbackDirty: dirtyRef.current,
-              fallbackManualRuntimeId: submittedManualFallbackRuntimeId
+          let currentMatchesReceiptIntent = false;
+          if (source === 'preferred_switch') {
+            currentMatchesReceiptIntent = storedReceipt.source === 'preferred_switch';
+          } else {
+            const candidateSpec = buildSpec({
+              liveSelf,
+              liveConfig: liveConfig ?? boundCfg ?? null
             });
-            if (boundCfg !== undefined && boundCfg !== null) {
-              lastCommittedConfigRef.current = boundCfg;
-            }
-            const fullNotice =
-              remainingDraft === null ? successMessage : `${successMessage} 你之后的编辑仍保留，未提交。`;
-            emitRoleStoreEvent(roleKey, {
-              type: 'save_committed',
-              ...(boundCfg ? { config: boundCfg } : {}),
-              notice: fullNotice,
-              syncedForm,
-              remainingDraft
-            });
-            onChanged(liveSelf);
-            if (mountedRef.current) void resolve(liveSelf.revision);
-            return;
+            currentMatchesReceiptIntent =
+              candidateSpec.ok && candidateSpec.intent === storedReceipt.intent;
           }
-          // Binding landed during uncertain Step 2, while user added/kept unlanded identity diffs:
-          if (liveSelf.revision !== expectedRole.revision) {
+
+          if (!currentMatchesReceiptIntent) {
+            // R1-05 (B vs A): Previously created config A already landed on server, while user switched to new intent B.
+            // Clear expired receipt for A (zero duplicate PATCH on A), preserve B's draft & dirty completely intact!
             clearPendingReceipt(expectedRole.roleId);
-            const primaryOnlySubmitted = new Set<Field>(
-              Array.from(submittedDirty).filter((f) => PRIMARY_FIELDS.includes(f))
-            );
-            completeObjectSave(token);
-            settled = true;
-            const infoMsg = `检测到待绑定配置「${storedReceipt.configName}」已在服务端生效（已刷新修订 ${liveSelf.revision}）；剩余未提交修改已保留，请再次点击保存提交。`;
-            const { syncedForm, remainingDraft } = settleCommittedDraft({
-              draftKey: roleKey,
-              finalRole: liveSelf,
-              syncedConfig: boundCfg ?? undefined,
-              submittedDirty: primaryOnlySubmitted,
-              submittedValues,
-              editedSince: true,
-              fallbackCurrent: latest.current,
-              fallbackDirty: dirtyRef.current,
-              fallbackManualRuntimeId: submittedManualFallbackRuntimeId
-            });
-            if (boundCfg !== undefined && boundCfg !== null) {
-              lastCommittedConfigRef.current = boundCfg;
+            if (liveSelf.revision !== expectedRole.revision) {
+              completeObjectSave(token);
+              settled = true;
+              const syncNotice = `检测到先前配置「${storedReceipt.configName}」已在服务端绑定（已同步最新修订 ${liveSelf.revision}）；当前新修改的草稿已保留，请再次点击保存提交新配置。`;
+              emitRoleStoreEvent(roleKey, {
+                type: 'save_notice',
+                ...(boundCfg ? { config: boundCfg } : {}),
+                message: syncNotice
+              });
+              if (mountedRef.current) setNotice(syncNotice);
+              onChanged(liveSelf);
+              if (mountedRef.current) void resolve(liveSelf.revision);
+              return;
             }
-            emitRoleStoreEvent(roleKey, {
-              type: 'save_committed',
-              ...(boundCfg ? { config: boundCfg } : {}),
-              notice: infoMsg,
-              syncedForm,
-              remainingDraft
-            });
-            onChanged(liveSelf);
-            if (mountedRef.current) void resolve(liveSelf.revision);
-            return;
+            // Revision already up-to-date -> fall through cleanly to create & bind new selection B!
+          } else {
+            const origSubmittedDirty = new Set<Field>(storedReceipt.submittedDirty);
+            const origSubmittedValues = storedReceipt.submittedValues;
+            const hasOrigUnlanded = hasUnlandedIdentityOrOverrideDiff(
+              liveSelf,
+              origSubmittedDirty,
+              origSubmittedValues,
+              storedReceipt.source
+            );
+            const hasRetryUnlanded =
+              hasOrigUnlanded ||
+              hasUnlandedIdentityOrOverrideDiff(
+                liveSelf,
+                submittedDirty,
+                submittedValues,
+                source
+              );
+
+            if (!hasRetryUnlanded) {
+              clearPendingReceipt(expectedRole.roleId);
+              completeObjectSave(token);
+              settled = true;
+              const successMessage = `检测到待绑定配置「${storedReceipt.configName}」已在服务端绑定，已完成同步，未重复写入。`;
+              const { syncedForm, remainingDraft } = settleCommittedDraft({
+                draftKey: roleKey,
+                finalRole: liveSelf,
+                syncedConfig: boundCfg ?? undefined,
+                submittedDirty: origSubmittedDirty,
+                submittedValues: origSubmittedValues,
+                fallbackCurrent: latest.current,
+                fallbackDirty: dirtyRef.current,
+                fallbackManualRuntimeId: submittedManualFallbackRuntimeId
+              });
+              const fullNotice =
+                remainingDraft === null ? successMessage : `${successMessage} 你之后的编辑仍保留，未提交。`;
+              emitRoleStoreEvent(roleKey, {
+                type: 'save_committed',
+                ...(boundCfg ? { config: boundCfg } : {}),
+                notice: fullNotice,
+                syncedForm,
+                remainingDraft
+              });
+              onChanged(liveSelf);
+              if (mountedRef.current) void resolve(liveSelf.revision);
+              return;
+            }
+            // Binding landed during uncertain Step 2, while user added/kept unlanded identity diffs:
+            if (liveSelf.revision !== expectedRole.revision) {
+              clearPendingReceipt(expectedRole.roleId);
+              const primaryOnlySubmitted = new Set<Field>(
+                Array.from(origSubmittedDirty).filter((f) => PRIMARY_FIELDS.includes(f))
+              );
+              completeObjectSave(token);
+              settled = true;
+              const infoMsg = `检测到待绑定配置「${storedReceipt.configName}」已在服务端生效（已刷新修订 ${liveSelf.revision}）；剩余未提交修改已保留，请再次点击保存提交。`;
+              const { syncedForm, remainingDraft } = settleCommittedDraft({
+                draftKey: roleKey,
+                finalRole: liveSelf,
+                syncedConfig: boundCfg ?? undefined,
+                submittedDirty: primaryOnlySubmitted,
+                submittedValues: origSubmittedValues,
+                fallbackCurrent: latest.current,
+                fallbackDirty: dirtyRef.current,
+                fallbackManualRuntimeId: submittedManualFallbackRuntimeId
+              });
+              emitRoleStoreEvent(roleKey, {
+                type: 'save_committed',
+                ...(boundCfg ? { config: boundCfg } : {}),
+                notice: infoMsg,
+                syncedForm,
+                remainingDraft
+              });
+              onChanged(liveSelf);
+              if (mountedRef.current) void resolve(liveSelf.revision);
+              return;
+            }
           }
         } else {
           // Bound on server, but target config itself has since been modified/archived externally
           clearPendingReceipt(expectedRole.roleId);
           onChanged(liveSelf);
-          if (boundCfg !== undefined && boundCfg !== null) {
-            onConfigChanged?.(boundCfg);
-          }
           reportError(
             `检测到智能体已绑定配置「${storedReceipt.configName}」，但该配置已被外部修改或归档；已刷新最新状态并保留你的草稿，请核对后再操作。`
           );
@@ -1741,7 +1792,7 @@ export function RoleSettings({
       let targetConfigName: string;
       let targetConfigRevision: number;
       let activeReceipt: PendingCreatedConfigReceipt;
-      let targetConfigObj: RuntimeConfigSummary | undefined;
+      let targetConfigObj: RuntimeConfigSummary;
 
       if (reusableReceipt !== null) {
         // R2-01: Verify the pending created config still exists, is unarchived, matches revision, and has not drifted externally.
@@ -1811,6 +1862,8 @@ export function RoleSettings({
           configRevision: targetConfigRevision,
           runtimeId: spec.runtimeId,
           intent: spec.intent,
+          submittedDirty: Array.from(submittedDirty),
+          submittedValues,
           partialError: null,
           invalidatedReason: null
         };
@@ -1841,21 +1894,17 @@ export function RoleSettings({
 
       // Clean settlement across unmounted / remounted instances (R1-05, R2-02)
       clearPendingReceipt(expectedRole.roleId);
-      const settlement = completeObjectSave(token);
+      completeObjectSave(token);
       settled = true;
 
-      const syncedConfig =
-        targetConfigObj ?? configs.find((item) => item.runtimeConfigId === targetConfigId);
-      if (syncedConfig !== undefined) {
-        lastCommittedConfigRef.current = syncedConfig;
-      }
+      const syncedConfig = targetConfigObj;
+      lastCommittedConfigRef.current = syncedConfig;
       const { syncedForm, remainingDraft } = settleCommittedDraft({
         draftKey: roleKey,
         finalRole,
         syncedConfig,
         submittedDirty,
         submittedValues,
-        editedSince: settlement.editedSince,
         fallbackCurrent: latest.current,
         fallbackDirty: dirtyRef.current,
         fallbackManualRuntimeId: submittedManualFallbackRuntimeId
@@ -1864,7 +1913,7 @@ export function RoleSettings({
         remainingDraft === null ? spec.successMessage : `${spec.successMessage} 你之后的编辑仍保留，未提交。`;
       emitRoleStoreEvent(roleKey, {
         type: 'save_committed',
-        ...(syncedConfig ? { config: syncedConfig } : {}),
+        config: syncedConfig,
         notice: fullNotice,
         syncedForm,
         remainingDraft
@@ -1921,7 +1970,7 @@ export function RoleSettings({
         return;
       }
       const preferredTarget = runtimes.find((r) => r.runtimeId === latestReceipt.runtimeId);
-      if (!preferredTarget || !effectiveSavedConfig) {
+      if (!preferredTarget) {
         setError('无法定位待绑定首选版本对应的 Runtime 安装，请先放弃回执或重新选择。');
         return;
       }
@@ -2070,7 +2119,7 @@ export function RoleSettings({
     setNotice(null);
     try {
       const next = await chatApi.updateRole(role.roleId, role.revision, patch as never);
-      const settlement = completeObjectSave(token);
+      completeObjectSave(token);
       settled = true;
       const nextConfig =
         configs.find((c) => c.runtimeConfigId === next.runtimeConfigId) ??
@@ -2083,7 +2132,6 @@ export function RoleSettings({
         syncedConfig: nextConfig,
         submittedDirty: snapshotDirty,
         submittedValues: snapshotValues,
-        editedSince: settlement.editedSince,
         fallbackCurrent: latest.current,
         fallbackDirty: dirtyRef.current,
         fallbackManualRuntimeId: snapshotManualFallbackRuntimeId
