@@ -16,6 +16,7 @@ interface RuntimeDetailPageProps {
   readonly runtimeId: string;
   readonly runtimes?: readonly RuntimeInstallation[];
   readonly runtimePreferences?: Readonly<Record<string, string>>;
+  readonly settingPreferredKinds?: ReadonlySet<string>;
   readonly configs: readonly RuntimeConfigSummary[];
   readonly credentials: readonly CredentialSummary[];
   readonly onBack: () => void;
@@ -31,6 +32,7 @@ export function RuntimeDetailPage({
   runtimeId,
   runtimes = [],
   runtimePreferences = {},
+  settingPreferredKinds,
   configs,
   credentials,
   onBack,
@@ -123,6 +125,7 @@ export function RuntimeDetailPage({
         runtime={runtime}
         sameKindRuntimes={brandGroup?.installations ?? [runtime]}
         preferredRuntimeId={brandGroup?.preferred.runtimeId ?? runtime.runtimeId}
+        settingPreferred={settingPreferredKinds?.has(runtime.kind) ?? false}
         configs={configs}
         credentials={credentials}
         headingLevel="h1"

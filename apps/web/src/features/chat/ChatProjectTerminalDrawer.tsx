@@ -174,6 +174,7 @@ export function ChatProjectTerminalDrawer({
   const [selectedRuntimeId, setSelectedRuntimeId] = useState<string>(
     () => drawerCreateRecords.get(pendingKey)?.runtimeId ?? ''
   );
+  const [showVersionSwitcher, setShowVersionSwitcher] = useState(false);
   const requestSeq = useRef(0);
   const mountedRef = useRef(true);
   const committedPendingKeyRef = useRef(pendingKey);
@@ -244,13 +245,17 @@ export function ChatProjectTerminalDrawer({
     () => groupRuntimesByKind(runtimes, runtimePreferences),
     [runtimePreferences, runtimes]
   );
-  const preferredIdSet = useMemo(
-    () => new Set(brandGroups.map((group) => group.preferred.runtimeId)),
-    [brandGroups]
+  const supportedBrandGroups = useMemo(
+    () =>
+      groupRuntimesByKind(
+        runtimes.filter(isInteractiveSupported),
+        runtimePreferences
+      ),
+    [runtimePreferences, runtimes]
   );
   const supportedRuntimes = useMemo(
-    () => brandGroups.flatMap((group) => group.installations).filter(isInteractiveSupported),
-    [brandGroups]
+    () => supportedBrandGroups.flatMap((group) => group.installations),
+    [supportedBrandGroups]
   );
   const unsupportedRuntimes = useMemo(
     () =>
@@ -259,19 +264,31 @@ export function ChatProjectTerminalDrawer({
         .map((group) => group.preferred),
     [brandGroups]
   );
+  const activeBrandGroup = useMemo(
+    () =>
+      supportedBrandGroups.find((group) =>
+        group.installations.some((item) => item.runtimeId === selectedRuntimeId)
+      ) ?? supportedBrandGroups[0] ?? null,
+    [selectedRuntimeId, supportedBrandGroups]
+  );
+  const selectedRuntime =
+    activeBrandGroup?.installations.find((item) => item.runtimeId === selectedRuntimeId) ??
+    activeBrandGroup?.preferred ??
+    null;
 
   useEffect(() => {
     if (createRecord !== null) {
       setSelectedRuntimeId(createRecord.runtimeId);
+      setShowVersionSwitcher(false);
       return;
     }
     setSelectedRuntimeId((current) => {
       if (current !== '' && supportedRuntimes.some((item) => item.runtimeId === current)) {
         return current;
       }
-      return supportedRuntimes[0]?.runtimeId ?? '';
+      return supportedBrandGroups[0]?.preferred.runtimeId ?? '';
     });
-  }, [createRecord, supportedRuntimes]);
+  }, [createRecord, supportedBrandGroups, supportedRuntimes]);
 
   const loadTerminals = useCallback((signal?: AbortSignal) => {
     const seq = ++requestSeq.current;
@@ -397,23 +414,68 @@ export function ChatProjectTerminalDrawer({
                 <RefreshCw size={12} className={loading ? 'spin' : undefined} aria-hidden="true" />
                 刷新
               </button>
-              {supportedRuntimes.length > 1 ? (
+              {supportedBrandGroups.length > 1 ? (
                 <select
-                  aria-label="选择支持交互终端的 Codex 运行时"
-                  value={selectedRuntimeId}
-                  onChange={(event) => setSelectedRuntimeId(event.target.value)}
+                  aria-label="选择支持交互终端的 CLI 品牌"
+                  value={activeBrandGroup?.kind ?? ''}
+                  onChange={(event) => {
+                    const nextGroup = supportedBrandGroups.find(
+                      (group) => group.kind === event.target.value
+                    );
+                    if (nextGroup) {
+                      setSelectedRuntimeId(nextGroup.preferred.runtimeId);
+                      setShowVersionSwitcher(false);
+                    }
+                  }}
                   disabled={createLocked}
                   style={{ minHeight: 28, fontSize: 12 }}
                 >
-                  {supportedRuntimes.map((runtime) => (
-                    <option key={runtime.runtimeId} value={runtime.runtimeId}>
-                      {runtimeDisplayName(runtime.kind, runtime.brand)} ·{' '}
-                      {formatRuntimeVersion(runtime.version)} ·{' '}
-                      {classifyInstallationOrigin(runtime.executablePath).label}
-                      {preferredIdSet.has(runtime.runtimeId) ? ' · 首选' : ''}
+                  {supportedBrandGroups.map((group) => (
+                    <option key={group.kind} value={group.kind}>
+                      {group.displayName} · {formatRuntimeVersion(group.preferred.version)} ·{' '}
+                      {classifyInstallationOrigin(group.preferred.executablePath).label}
                     </option>
                   ))}
                 </select>
+              ) : selectedRuntime !== null ? (
+                <span className="config-badge tabular-nums">
+                  {runtimeDisplayName(selectedRuntime.kind, selectedRuntime.brand)} ·{' '}
+                  {formatRuntimeVersion(selectedRuntime.version)} ·{' '}
+                  {classifyInstallationOrigin(selectedRuntime.executablePath).label}
+                </span>
+              ) : null}
+              {activeBrandGroup !== null && activeBrandGroup.installations.length > 1 ? (
+                <>
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    aria-expanded={showVersionSwitcher}
+                    disabled={createLocked}
+                    onClick={() => setShowVersionSwitcher((open) => !open)}
+                    style={{ minHeight: 28, padding: '0 8px', fontSize: 12 }}
+                  >
+                    {showVersionSwitcher ? '收起版本' : '切换版本'}
+                  </button>
+                  {showVersionSwitcher ? (
+                    <select
+                      aria-label="选择该品牌交互终端版本"
+                      value={selectedRuntimeId}
+                      onChange={(event) => setSelectedRuntimeId(event.target.value)}
+                      disabled={createLocked}
+                      style={{ minHeight: 28, fontSize: 12 }}
+                    >
+                      {activeBrandGroup.installations.map((runtime) => (
+                        <option key={runtime.runtimeId} value={runtime.runtimeId}>
+                          {formatRuntimeVersion(runtime.version)} ·{' '}
+                          {classifyInstallationOrigin(runtime.executablePath).label}
+                          {runtime.runtimeId === activeBrandGroup.preferred.runtimeId
+                            ? ' · 首选'
+                            : ''}
+                        </option>
+                      ))}
+                    </select>
+                  ) : null}
+                </>
               ) : null}
               <button
                 type="button"

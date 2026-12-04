@@ -195,7 +195,7 @@
   color: var(--ink);
   font-size: 15px;
   font-weight: 600;
-  line-height: 20px;
+  line-height: 28px;
   letter-spacing: -0.01em;
 }
 
@@ -1053,8 +1053,8 @@
 }
 
 .composer-image-hint {
-  max-width: 896px;
-  margin: 0 auto 6px;
+  max-width: min(896px, var(--stage-max-width));
+  margin: 0 0 6px;
   color: var(--muted);
   font-size: 11px;
   line-height: 16px;

@@ -15,8 +15,7 @@ import {
 } from './runtimeCatalog.js';
 
 interface RuntimeUsageDashboardProps {
-  readonly kind?: string;
-  readonly runtimeId?: string;
+  readonly kind: string;
   readonly preferredRuntimeId?: string;
   readonly onOpenRole?: (roleId: string) => void;
 }
@@ -35,7 +34,7 @@ interface AggregatedBucket {
 }
 
 interface LoadedSummaryState {
-  readonly targetKey: string;
+  readonly kind: string;
   readonly days: RuntimeUsageDays;
   readonly data: RuntimeUsageSummaryWithRoles;
 }
@@ -113,7 +112,6 @@ function aggregateBuckets(
 
 export function RuntimeUsageDashboard({
   kind,
-  runtimeId,
   preferredRuntimeId,
   onOpenRole
 }: RuntimeUsageDashboardProps) {
@@ -128,41 +126,28 @@ export function RuntimeUsageDashboard({
   const [refreshCounter, setRefreshCounter] = useState(0);
   const requestSeq = useRef(0);
 
-  const normalizedKind = kind?.trim() || undefined;
-  const targetKey = normalizedKind ? `kind:${normalizedKind}` : `runtime:${runtimeId ?? ''}`;
-
   useEffect(() => {
     setBreakdownTouched(false);
-  }, [targetKey]);
+  }, [kind]);
 
   useEffect(() => {
-    if (!normalizedKind && !runtimeId) {
-      setLoaded(null);
-      setLoading(false);
-      return;
-    }
     const seq = ++requestSeq.current;
     const controller = new AbortController();
     setLoading(true);
     setError(null);
 
-    const requestPromise = normalizedKind
-      ? chatApi.runtimeKindUsage(normalizedKind, days, controller.signal)
-      : chatApi.runtimeUsage(runtimeId!, days, controller.signal);
-
-    void requestPromise
+    void chatApi
+      .runtimeKindUsage(kind, days, controller.signal)
       .then((next) => {
-        if (seq !== requestSeq.current || controller.signal.aborted) {
+        if (
+          seq !== requestSeq.current ||
+          controller.signal.aborted ||
+          (next.kind !== undefined && next.kind !== kind) ||
+          next.days !== days
+        ) {
           return;
         }
-        if (normalizedKind) {
-          if ((next.kind !== undefined && next.kind !== normalizedKind) || next.days !== days) {
-            return;
-          }
-        } else if (next.runtimeId !== runtimeId || next.days !== days) {
-          return;
-        }
-        setLoaded({ targetKey, days, data: next });
+        setLoaded({ kind, days, data: next });
         setError(null);
       })
       .catch((loadError: unknown) => {
@@ -179,12 +164,10 @@ export function RuntimeUsageDashboard({
     return () => {
       controller.abort();
     };
-  }, [days, normalizedKind, refreshCounter, runtimeId, targetKey]);
+  }, [days, kind, refreshCounter]);
 
   const activeSummary =
-    loaded !== null && loaded.targetKey === targetKey && loaded.days === days
-      ? loaded.data
-      : null;
+    loaded !== null && loaded.kind === kind && loaded.days === days ? loaded.data : null;
 
   const effectiveBreakdown: BreakdownTab = useMemo(() => {
     if (breakdownTouched || activeSummary === null) return breakdown;

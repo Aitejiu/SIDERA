@@ -1,7 +1,8 @@
-import { useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { chatApi } from '../../shared/api/client.js';
 import type { CredentialSummary, ModelSelection, RuntimeModelInspection } from '../chat/types.js';
+import { filterCredentialsForProvider } from '../runtimes/runtimeCatalog.js';
 
 interface ModelInspectionCardProps {
   readonly runtimeId: string | undefined;
@@ -28,6 +29,25 @@ export function ModelInspectionCard({
   const [error, setError] = useState<string | null>(null);
   const editVersion = useRef(0);
 
+  const normalizedProvider = providerId.trim() || undefined;
+  const filteredCredentials = useMemo(
+    () =>
+      filterCredentialsForProvider(
+        credentials.filter((item) => item.source !== 'native_account'),
+        normalizedProvider
+      ),
+    [credentials, normalizedProvider]
+  );
+
+  useEffect(() => {
+    if (
+      credentialId !== '' &&
+      !filteredCredentials.visible.some((item) => item.credentialId === credentialId)
+    ) {
+      setCredentialId('');
+    }
+  }, [credentialId, filteredCredentials.visible]);
+
   const update = (apply: () => void) => {
     editVersion.current += 1;
     setResult(null);
@@ -37,6 +57,11 @@ export function ModelInspectionCard({
 
   const check = async () => {
     if (!runtimeId || directory.trim() === '' || busy) return;
+    const allowedCredentialId =
+      credentialId !== '' &&
+      filteredCredentials.visible.some((item) => item.credentialId === credentialId)
+        ? credentialId
+        : '';
     const version = editVersion.current;
     setBusy(true);
     setError(null);
@@ -46,7 +71,7 @@ export function ModelInspectionCard({
         workspaceDirectory: directory.trim(),
         scopeId,
         ...(providerId.trim() ? { providerId: providerId.trim() } : {}),
-        ...(credentialId ? { credentialId } : {}),
+        ...(allowedCredentialId ? { credentialId: allowedCredentialId } : {}),
         ...(modelId.trim() && providerId.trim() ? { modelId: modelId.trim() } : {}),
         ...(variant.trim() && modelId.trim() && providerId.trim() ? { variant: variant.trim() } : {})
       });
@@ -103,15 +128,29 @@ export function ModelInspectionCard({
         </label>
         <label className="field">
           <span>凭据（可选）</span>
-          <select value={credentialId} onChange={(event) => {
-            const next = event.target.value;
-            update(() => setCredentialId(next));
-          }}>
+          <select
+            value={
+              filteredCredentials.visible.some((item) => item.credentialId === credentialId)
+                ? credentialId
+                : ''
+            }
+            onChange={(event) => {
+              const next = event.target.value;
+              update(() => setCredentialId(next));
+            }}
+          >
             <option value="">不读取凭据</option>
-            {credentials.filter((item) => item.status === 'active' && item.usage !== 'mcp').map((item) => (
-              <option key={item.credentialId} value={item.credentialId}>{item.alias} · V{item.version}</option>
+            {filteredCredentials.visible.map((item) => (
+              <option key={item.credentialId} value={item.credentialId}>
+                {item.alias} · V{item.version} · {item.providerId ? item.providerId : '未限定供应商'}
+              </option>
             ))}
           </select>
+          {filteredCredentials.hiddenCount > 0 && normalizedProvider !== undefined ? (
+            <small role="status">
+              已按 {normalizedProvider} 过滤，共隐藏 {filteredCredentials.hiddenCount} 个其它供应商密钥。
+            </small>
+          ) : null}
         </label>
       </div>
       <div className="config-actions">

@@ -214,6 +214,10 @@ export function App() {
   const [loadingRoles, setLoadingRoles] = useState(true);
   const [loadingConfigs, setLoadingConfigs] = useState(true);
   const [loadingRuntimes, setLoadingRuntimes] = useState(true);
+  const [runtimesLoadedOk, setRuntimesLoadedOk] = useState(false);
+  const [settingPreferredKinds, setSettingPreferredKinds] = useState<ReadonlySet<string>>(
+    () => new Set()
+  );
   const [loadingRuntimeDiscovery, setLoadingRuntimeDiscovery] = useState(true);
   const [loadingCredentials, setLoadingCredentials] = useState(true);
   const [loadingResources, setLoadingResources] = useState(true);
@@ -222,6 +226,11 @@ export function App() {
   const resourceRequest = useRef(0);
   const runtimeDiscoveryLoaded = useRef(false);
   const runtimeSyncInFlight = useRef(false);
+  const autoSyncAttemptedRef = useRef(false);
+  const runtimeListSeqRef = useRef(0);
+  const prefMutationSeqRef = useRef(0);
+  const lastPrefMutationSeqByKindRef = useRef(new Map<string, number>());
+  const inFlightPrefPutByKindRef = useRef(new Set<string>());
 
   const refreshChats = useCallback(async () => {
     try {
@@ -262,42 +271,88 @@ export function App() {
     }
   }, []);
 
+  const mergeRuntimePreferences = useCallback(
+    (incoming: Readonly<Record<string, string>>, requestStartSeq: number) => {
+      setRuntimePreferences((current) => {
+        const merged: Record<string, string> = { ...incoming };
+        const inFlight = inFlightPrefPutByKindRef.current;
+        const lastByKind = lastPrefMutationSeqByKindRef.current;
+        const trackedKinds = new Set([
+          ...Object.keys(current),
+          ...inFlight,
+          ...lastByKind.keys()
+        ]);
+        for (const kind of trackedKinds) {
+          const mutatedAfterStart = (lastByKind.get(kind) ?? 0) > requestStartSeq;
+          if (inFlight.has(kind) || mutatedAfterStart) {
+            if (current[kind] !== undefined) merged[kind] = current[kind]!;
+            else delete merged[kind];
+          }
+        }
+        return merged;
+      });
+    },
+    []
+  );
+
   const refreshRuntimes = useCallback(async () => {
+    const listSeq = ++runtimeListSeqRef.current;
+    const prefStartSeq = prefMutationSeqRef.current;
     setLoadingRuntimes(true);
     try {
       const next = await chatApi.listRuntimesWithPreferences();
+      if (listSeq < runtimeListSeqRef.current) return;
       setRuntimes(next.installations);
-      setRuntimePreferences(next.preferences);
+      mergeRuntimePreferences(next.preferences, prefStartSeq);
       setRuntimesError(null);
+      setRuntimesLoadedOk(true);
     } catch (error) {
+      if (listSeq < runtimeListSeqRef.current) return;
       setRuntimesError(error instanceof Error ? error.message : String(error));
     } finally {
-      setLoadingRuntimes(false);
+      if (listSeq === runtimeListSeqRef.current) setLoadingRuntimes(false);
     }
-  }, []);
+  }, [mergeRuntimePreferences]);
 
   const syncRuntimes = useCallback(async () => {
     if (runtimeSyncInFlight.current) return;
     runtimeSyncInFlight.current = true;
+    const listSeq = ++runtimeListSeqRef.current;
+    const prefStartSeq = prefMutationSeqRef.current;
     setSyncingRuntimes(true);
     setRuntimeSyncError(null);
     try {
       const result = await chatApi.syncRuntimes();
-      setRuntimes(result.installations);
-      setRuntimePreferences(result.preferences);
-      setLastRuntimeSyncedAt(result.syncedAt);
-      setRuntimesError(null);
+      if (listSeq >= runtimeListSeqRef.current) {
+        setRuntimes(result.installations);
+        mergeRuntimePreferences(result.preferences, prefStartSeq);
+        setLastRuntimeSyncedAt(result.syncedAt);
+        setRuntimesError(null);
+        setRuntimesLoadedOk(true);
+      }
     } catch (error) {
       setRuntimeSyncError(error instanceof Error ? error.message : String(error));
     } finally {
       runtimeSyncInFlight.current = false;
       setSyncingRuntimes(false);
     }
-  }, []);
+  }, [mergeRuntimePreferences]);
 
   const handleSetPreferredRuntime = useCallback(async (kind: string, runtimeId: string) => {
-    const updated = await chatApi.setPreferredRuntime(kind, runtimeId);
-    setRuntimePreferences((current) => ({ ...current, [updated.kind]: updated.runtimeId }));
+    if (inFlightPrefPutByKindRef.current.has(kind)) return;
+    inFlightPrefPutByKindRef.current.add(kind);
+    const startSeq = ++prefMutationSeqRef.current;
+    lastPrefMutationSeqByKindRef.current.set(kind, startSeq);
+    setSettingPreferredKinds(new Set(inFlightPrefPutByKindRef.current));
+    try {
+      const updated = await chatApi.setPreferredRuntime(kind, runtimeId);
+      const commitSeq = ++prefMutationSeqRef.current;
+      lastPrefMutationSeqByKindRef.current.set(updated.kind, commitSeq);
+      setRuntimePreferences((current) => ({ ...current, [updated.kind]: updated.runtimeId }));
+    } finally {
+      inFlightPrefPutByKindRef.current.delete(kind);
+      setSettingPreferredKinds(new Set(inFlightPrefPutByKindRef.current));
+    }
   }, []);
 
   const refreshRuntimeDiscovery = useCallback(async () => {
@@ -357,6 +412,31 @@ export function App() {
     runtimeDiscoveryLoaded.current = true;
     void refreshRuntimeDiscovery();
   }, [refreshRuntimeDiscovery, route.kind]);
+
+  // App-owned one-shot cold-start auto-sync when initial GET /api/runtimes succeeded with an empty list.
+  useEffect(() => {
+    if (
+      route.kind !== 'runtimes' ||
+      !runtimesLoadedOk ||
+      loadingRuntimes ||
+      syncingRuntimes ||
+      runtimesError !== null ||
+      runtimes.length > 0 ||
+      autoSyncAttemptedRef.current
+    ) {
+      return;
+    }
+    autoSyncAttemptedRef.current = true;
+    void syncRuntimes();
+  }, [
+    loadingRuntimes,
+    route.kind,
+    runtimes.length,
+    runtimesError,
+    runtimesLoadedOk,
+    syncRuntimes,
+    syncingRuntimes
+  ]);
 
   useEffect(() => {
     saveTabs(tabs);
@@ -858,6 +938,7 @@ export function App() {
           <RuntimesPage
             runtimes={runtimes}
             runtimePreferences={runtimePreferences}
+            settingPreferredKinds={settingPreferredKinds}
             configs={configs}
             credentials={credentials}
             loading={loadingRuntimes}
@@ -885,6 +966,7 @@ export function App() {
             runtimeId={runtimeId}
             runtimes={runtimes}
             runtimePreferences={runtimePreferences}
+            settingPreferredKinds={settingPreferredKinds}
             configs={configs}
             credentials={credentials}
             onBack={handleOpenRuntimes}

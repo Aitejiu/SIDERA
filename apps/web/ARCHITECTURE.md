@@ -1,6 +1,6 @@
 # 产品界面 apps/web
 
-更新：2026-12-04（RUX-2 全站运行时品牌归并、本机原生用量看板、凭据 Provider 对齐与跨屏幕一致壳体布局落地）。Vite + React。
+更新：2026-12-04（OAR-4 Warm Editorial Studio 界面与跨屏幕一致壳体布局规范落地）。Vite + React。
 
 ## 所有权
 
@@ -136,25 +136,17 @@ While a restart is submitting/unknown/awaiting readback, new ordinary/directory 
 - **Warm Editorial Studio 令牌（`src/styles/tokens.css`、`src/styles/editorial-studio.css`）**：暖砂纸侧栏（`#f5f2eb`）、暖石灰岩主画布（`#fcf9f3`）、暖象牙单页表面（`#ffffff`）、赤陶主色（`#9a401b`）、鼠尾草绿（`#2d6444`）、赭石黄（`#c26d33`），纯本地字体（零外部字体/CDN 请求）与 `tabular-nums` 等宽数字对齐，无左侧粗竖条、无渐变字与卡片多层嵌套边框。
 - **14 类 OAR 运行时工作台与真实用量看板（`src/features/runtimes/`）**：
   - `runtimeCatalog.ts` 与 `RuntimeBrandIcon.tsx` 覆盖全部 14 类 OAR 运行时（`opencode`、`codex`、`claude`、`pi`、`antigravity`、`kimi`、`grok`、`qwen`、`dsh`、`factory`、`qoder`、`codebuddy`、`devin`、`bottega`），将服务端返回的品牌 SVG 严格验证并编码为沙箱化 `data:image/svg+xml;utf8,...` `<img alt="" />`（零 `dangerouslySetInnerHTML`）；
-  - `/runtimes` 升级为本机分组分栏工作台，同类多路径安装保持独立安装身份切换而不按名称合并；被动发现初始加载不自动探测版本或账号，仅显式点击「检查账号与配额」时调用 `GET /api/runtimes/:id/auth-status` 展示登录态、`accountUsage` 订阅配额窗口与 `POST /login`（对 `dsh` / `bottega` 等外部环境变量凭据诚实展示无需登录向导说明）；
+  - `/runtimes` 提供本机分组分栏工作台，同品牌多安装按品牌入口呈现并保留各自独立安装身份；初始加载不自动探测账号，仅显式点击「检查账号与配额」时调用 `GET /api/runtimes/:id/auth-status` 展示登录态、`accountUsage` 订阅配额窗口与 `POST /login`（对 `dsh` / `bottega` 等外部环境变量凭据诚实展示无需登录向导说明）；
   - `RuntimeUsageDashboard.tsx` 消费 `GET /api/runtimes/:runtimeId/usage?days=7|30|90`（带 `AbortController` 与请求序号防竞态），支持 `7天/30天/90天` 与 `按日/按周` 切换、真实总 Token/输入输出/缓存命中率（`null -> — / 未报告`）/执行次数与成功率 KPI（严禁虚构美元费用）、堆叠柱状趋势图（零用量时显示安静空态）、`按智能体/按模型` 构成切换及可折叠 `linkedRoles` 列表点击直达 `/roles/:roleId`。
 - **智能体工作台与快照安全（`src/features/roles/`）**：`RoleDetailPage` 收敛为 `近期活动` / `运行与模型` / `系统指令` / `能力挂载` 四组标签（在 `近期活动` 顶部提供 `活动概览` / `工作队列与审批` 切换直达 `RoleWork`，完整保留 `?view=overview|work|settings|instructions|capabilities` 深链），在 `RoleSettings`、`RoleOverview` 与 `NewAgentDialog` 中支持全部 14 类运行时、按 OAR 权威 `credentials.env` 映射开放匹配的工作台模型 Key 以及基于真实 `capabilities` 的动态能力摘要行；`PreparationStatusCard.tsx` 适配可选 `observedAt?` 与 `inspectedAt?`，当 `observedAt === undefined` 时展示 `未观察（检查于 …）`，杜绝 `Invalid Date`。
 - **对话顶栏 `>_ 项目终端` 抽屉与动态图片门禁（`ChatWorkspace.tsx`、`ChatProjectTerminalDrawer.tsx`、`ChatComposer.tsx`）**：`>_ 项目终端` 抽屉默认收起（首次打开对话零额外终端请求）；展开后按需读取 `/api/interactive-terminals`，仅对支持 `interactiveTerminal` 的已登记 Codex 安装开放当前目录新建终端，支持抽屉内嵌入单写者围栏 `TerminalDetailPage` 或跳转 `/terminals/:terminalId`，关闭抽屉或切换对话只卸载视图与断开 SSE，绝不调用 `POST /close`。`ChatComposer` 与 `ChatWorkspace` 改为基于当前角色运行时 `capabilities.execution.constraints.images` 与模型模态动态提示 PNG 图片能力，100% 保留 `W06`–`W14-T2` 既有状态机。
 
-## RUX-2 全站运行时品牌归并、本机原生用量看板与跨屏幕布局规范
+## 跨屏幕尺寸一致壳体与内容区布局规范
 
-- **运行时品牌归并与友好来源标签（`runtimeCatalog.ts`、`App.tsx`、`RuntimesPage.tsx`、`RuntimeWorkspacePane.tsx`）**：
-  - `chatApi` 新增 `listRuntimesWithPreferences()`、`syncRuntimes()`、`setPreferredRuntime(kind, runtimeId)` 与 `runtimeKindUsage(kind, days, signal)`，保留既有 `listRuntimes()` 与 `runtimeUsage()` 向后兼容。
-  - `classifyInstallationOrigin(executablePath)` 与 `groupRuntimesByKind(installations, preferences)` 与后端首选优先级同构，将同品牌多安装收敛为「1 CLI 品牌 = 1 项」，常规视图统一展示 `品牌名 · 版本号 · 来源标签`（如 `Homebrew`、`桌面应用内置`、`Node (nvm)`、`官方安装`），不再默认暴露裸文件路径。
-  - `/runtimes` 在初始空列表时自动触发一次带防重入锁的 `POST /api/runtimes/sync`，右侧详情保持三层信息架构：第 1 层精简 Hero 卡与同品牌多版本切换/「设为首选版本」、第 2 层品牌级真实用量看板、第 3 层默认折叠的「诊断与安装能力」（展开后方呈现完整安装路径+复制按钮、Capabilities 矩阵与关联运行配置；`/runtimes` 与 `/runtimes/:id` 不再挂载低频 `ModelInspectionCard`）。
-  - `RuntimeUsageDashboard.tsx` 消费 `GET /api/runtimes/kinds/:kind/usage?days=7|30|90`（带 `AbortController` 与请求序号防竞态），完整呈现本机 CLI 原生历史 Token/轮次/会话与工作台记录的去重汇总；即使工作台执行次数为 0，只要存在本机原生用量亦完整渲染趋势图、KPI 与模型构成（并标注 `本机 CLI`）。
-- **凭据 Provider 对齐与全站选择器收口（`ConnectionsPage.tsx`、`NewAgentDialog.tsx`、`RoleSettings.tsx`、`RoleDetailPage.tsx`、`RuntimeConfigDetailPage.tsx`、`ChatProjectTerminalDrawer.tsx`、`TerminalsListPage.tsx`）**：
-  - `/connections` 顶部增加「本机 CLI 登录 vs 工作台 API 密钥」协同横幅，新建模型凭据支持可选 `适用模型供应商（Provider）` 并在列表展示 Provider 与本机兼容 CLI 提示。
-  - `NewAgentDialog`、`TerminalsListPage`、`ChatProjectTerminalDrawer` 按 CLI 品牌归并并默认使用品牌首选版本（多版本品牌提供轻量展开切换）；`NewAgentDialog` 与 `RoleSettings` 按所选模型 `providerId` 优先匹配对应密钥、保留旧版未限定供应商密钥并折叠提示隐藏的其它供应商密钥数量。
-  - 切换品牌全局首选版本绝不静默改写既有智能体绑定的 `runtimeId`；`RoleSettings` 检测到智能体绑定了同品牌非首选版本时，提供温和提示与显式「切换至首选版本」按钮。
-- **跨屏幕一致壳体与内容区布局规范（`tokens.css`、`app.css`、`config.css`、`editorial-studio.css`）**：
-  - 统一定义并消费 5 个壳体令牌：`--sidebar-width: clamp(216px, 16vw, 252px)`、`--rail-width: clamp(244px, 19vw, 280px)`、`--stage-pad-x: clamp(18px, 2.2vw, 32px)`、`--stage-pad-y: clamp(16px, 1.8vw, 22px)`、`--stage-max-width: 1280px`。
-  - 所有页面共享一致的一级侧栏宽度与顶边基线；双栏目录页（`/chats`、`/runtimes`）共享相同的二级列表宽度 `--rail-width`；所有主舞台内容区采用左锚定（`margin: 0`）并上限 `--stage-max-width`，确保在 `1280×800`、`1440×900`、`1920×1080` 全分辨率下无横向溢出与视觉跳变。
+- **统一壳体与舞台令牌（`src/styles/tokens.css`、`app.css`、`config.css`、`editorial-studio.css`）**：
+  - 全站定义并消费 5 个共享布局令牌：`--sidebar-width: clamp(216px, 16vw, 252px)`、`--rail-width: clamp(244px, 19vw, 280px)`、`--stage-pad-x: clamp(18px, 2.2vw, 32px)`、`--stage-pad-y: clamp(16px, 1.8vw, 22px)`、`--stage-max-width: 1280px`。
+  - 所有页面共享一致的一级侧栏宽度 `--sidebar-width` 与顶边基线 `--stage-pad-y`；含二级列表的双栏页（`/chats`、`/runtimes`）共享同一二级栏宽度 `--rail-width`。
+  - 所有主舞台内容区（含聊天消息区与输入框、运行时工作台、目录与设置页）采用左锚定布局（`margin-inline: 0`，左内距统一 `--stage-pad-x`，可读宽度受控于 `--stage-max-width` 而不使用居中漂移），在 `1280×800`、`1440×900`、`1920×1080` 三档桌面视口下保持无横向溢出与一致视觉节奏。
 
 ## W14-T2 owned interactive terminal Web views
 

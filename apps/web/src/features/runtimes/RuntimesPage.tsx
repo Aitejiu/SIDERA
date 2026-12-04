@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Plus, RefreshCw, Search } from 'lucide-react';
 
 import type {
@@ -25,6 +25,7 @@ import { RuntimeWorkspacePane } from './RuntimeWorkspacePane.js';
 interface RuntimesPageProps {
   readonly runtimes: readonly RuntimeInstallation[];
   readonly runtimePreferences?: Readonly<Record<string, string>>;
+  readonly settingPreferredKinds?: ReadonlySet<string>;
   readonly configs: readonly RuntimeConfigSummary[];
   readonly credentials?: readonly CredentialSummary[];
   readonly loading: boolean;
@@ -42,22 +43,6 @@ interface RuntimesPageProps {
   readonly onChanged: () => void;
 }
 
-export function capabilityCounts(runtime: RuntimeInstallation): {
-  readonly supported: number;
-  readonly unconfirmed: number;
-  readonly unsupported: number;
-} {
-  let supported = 0;
-  let unconfirmed = 0;
-  let unsupported = 0;
-  for (const capability of Object.values(runtime.capabilities)) {
-    if (capability.status === 'supported') supported += 1;
-    else if (capability.status === 'unsupported') unsupported += 1;
-    else unconfirmed += 1;
-  }
-  return { supported, unconfirmed, unsupported };
-}
-
 export function runtimeTitle(runtime: RuntimeInstallation): string {
   return `${runtimeDisplayName(runtime.kind, runtime.brand)} · ${formatRuntimeVersion(runtime.version)}`;
 }
@@ -65,6 +50,7 @@ export function runtimeTitle(runtime: RuntimeInstallation): string {
 export function RuntimesPage({
   runtimes,
   runtimePreferences = {},
+  settingPreferredKinds,
   configs,
   credentials = [],
   loading,
@@ -89,28 +75,11 @@ export function RuntimesPage({
   const [registerOpen, setRegisterOpen] = useState(false);
   const [registerPath, setRegisterPath] = useState('');
   const [registerKind, setRegisterKind] = useState(DEFAULT_RUNTIME_KIND);
-  const autoSyncTriggeredRef = useRef(false);
 
   const brandGroups = useMemo(
     () => groupRuntimesByKind(runtimes, runtimePreferences),
     [runtimePreferences, runtimes]
   );
-
-  // Auto-sync once when the initial runtime list is empty (with re-entrancy & unmount safety).
-  useEffect(() => {
-    if (
-      loading ||
-      syncing ||
-      error !== null ||
-      runtimes.length > 0 ||
-      autoSyncTriggeredRef.current ||
-      !onSyncRuntimes
-    ) {
-      return;
-    }
-    autoSyncTriggeredRef.current = true;
-    void onSyncRuntimes();
-  }, [error, loading, onSyncRuntimes, runtimes.length, syncing]);
 
   useEffect(() => {
     if (brandGroups.length === 0) {
@@ -302,6 +271,7 @@ export function RuntimesPage({
             runtime={selectedRuntime}
             sameKindRuntimes={selectedGroup.installations}
             preferredRuntimeId={selectedGroup.preferred.runtimeId}
+            settingPreferred={settingPreferredKinds?.has(selectedGroup.kind) ?? false}
             configs={configs}
             credentials={credentials}
             headingLevel="h2"

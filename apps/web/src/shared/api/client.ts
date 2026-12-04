@@ -711,31 +711,39 @@ export const chatApi = {
   listRuntimesWithPreferences: async (): Promise<RuntimeListWithPreferences> => {
     const { response, parsed } = await send('/api/runtimes');
     if (!response.ok) throw responseError(response, parsed);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      const record = parsed as { data?: unknown; preferences?: unknown };
-      const installations = Array.isArray(record.data)
-        ? (record.data as readonly RuntimeInstallation[])
-        : [];
-      const preferences: Record<string, string> = {};
-      if (
-        record.preferences &&
-        typeof record.preferences === 'object' &&
-        !Array.isArray(record.preferences)
-      ) {
-        for (const [kind, runtimeId] of Object.entries(
-          record.preferences as Record<string, unknown>
-        )) {
-          if (typeof runtimeId === 'string' && runtimeId.trim() !== '') {
-            preferences[kind] = runtimeId.trim();
-          }
+    if (Array.isArray(parsed)) {
+      return {
+        installations: parsed as readonly RuntimeInstallation[],
+        preferences: {}
+      };
+    }
+    if (
+      parsed === null ||
+      typeof parsed !== 'object' ||
+      !Array.isArray((parsed as { data?: unknown }).data)
+    ) {
+      throw new ApiError(
+        response.status,
+        'runtimes_response_invalid',
+        '运行时目录响应缺少合法的 data 数组。'
+      );
+    }
+    const record = parsed as { data: readonly RuntimeInstallation[]; preferences?: unknown };
+    const preferences: Record<string, string> = {};
+    if (
+      record.preferences &&
+      typeof record.preferences === 'object' &&
+      !Array.isArray(record.preferences)
+    ) {
+      for (const [kind, runtimeId] of Object.entries(
+        record.preferences as Record<string, unknown>
+      )) {
+        if (typeof runtimeId === 'string' && runtimeId.trim() !== '') {
+          preferences[kind] = runtimeId.trim();
         }
       }
-      return { installations, preferences };
     }
-    return {
-      installations: Array.isArray(parsed) ? (parsed as readonly RuntimeInstallation[]) : [],
-      preferences: {}
-    };
+    return { installations: record.data, preferences };
   },
   syncRuntimes: () =>
     request<RuntimeSyncResult>('/api/runtimes/sync', { method: 'POST' }, {}),

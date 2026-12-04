@@ -89,17 +89,19 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-describe('runtimes studio auto-sync, manual registration and honest zero-usage state', () => {
-  it('auto-syncs once when initial runtimes list is empty and shows install guide + manual registration', () => {
+describe('runtimes studio empty state, manual registration and honest zero-usage state', () => {
+  it('shows install guide, sync action and manual absolute-path registration when runtimes list is empty', () => {
     const onSync = vi.fn();
     renderPage({
       runtimes: [],
       onSyncRuntimes: onSync
     });
-    expect(onSync).toHaveBeenCalledTimes(1);
     expect(screen.getByText('暂未检测到本机 CLI 运行时')).toBeVisible();
     expect(screen.getByText('还没有可用的本机运行时')).toBeVisible();
     expect(screen.getByRole('link', { name: /OpenCode/ })).toBeVisible();
+
+    fireEvent.click(screen.getByRole('button', { name: '同步本机 CLI' }));
+    expect(onSync).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByRole('button', { name: '手动登记路径' }));
     expect(screen.getByRole('dialog')).toBeVisible();

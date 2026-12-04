@@ -33,10 +33,10 @@ interface RuntimeWorkspacePaneProps {
   readonly runtime: RuntimeInstallation;
   readonly sameKindRuntimes?: readonly RuntimeInstallation[];
   readonly preferredRuntimeId?: string;
+  readonly settingPreferred?: boolean;
   readonly configs: readonly RuntimeConfigSummary[];
   readonly credentials?: readonly CredentialSummary[];
   readonly headingLevel?: 'h1' | 'h2';
-  readonly defaultDetailsOpen?: boolean;
   readonly onSelectRuntime?: (runtimeId: string) => void;
   readonly onSetPreferredRuntime?: (kind: string, runtimeId: string) => Promise<void> | void;
   readonly onOpenRuntimeDetail?: (runtimeId: string) => void;
@@ -129,9 +129,9 @@ export function RuntimeWorkspacePane({
   runtime,
   sameKindRuntimes = [],
   preferredRuntimeId,
+  settingPreferred = false,
   configs,
   headingLevel = 'h2',
-  defaultDetailsOpen = false,
   onSelectRuntime,
   onSetPreferredRuntime,
   onOpenRuntimeDetail,
@@ -146,10 +146,11 @@ export function RuntimeWorkspacePane({
   const [authError, setAuthError] = useState<string | null>(null);
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginNotice, setLoginNotice] = useState<string | null>(null);
-  const [preferBusy, setPreferBusy] = useState(false);
+  const [showLoginCommand, setShowLoginCommand] = useState(false);
+  const [localPreferBusy, setLocalPreferBusy] = useState(false);
   const [preferError, setPreferError] = useState<string | null>(null);
   const [pathCopied, setPathCopied] = useState(false);
-  const [detailsOpen, setDetailsOpen] = useState(defaultDetailsOpen);
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const authRequestSeq = useRef(0);
   const loginActionSeq = useRef(0);
   const loginNoticeSeq = useRef(0);
@@ -157,6 +158,7 @@ export function RuntimeWorkspacePane({
   const activeRuntimeIdRef = useRef(runtime.runtimeId);
   const mountedRef = useRef(true);
   activeRuntimeIdRef.current = runtime.runtimeId;
+  const preferBusy = settingPreferred || localPreferBusy;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -179,7 +181,7 @@ export function RuntimeWorkspacePane({
     setAuthError(null);
     setLoginBusy(false);
     setLoginNotice(null);
-    setPreferBusy(false);
+    setShowLoginCommand(false);
     setPreferError(null);
     setPathCopied(false);
   }, [runtime.runtimeId]);
@@ -191,6 +193,7 @@ export function RuntimeWorkspacePane({
     setAuthLoading(true);
     setAuthError(null);
     setLoginNotice(null);
+    setShowLoginCommand(false);
     try {
       const next = await chatApi.nativeStatus(targetRuntimeId);
       if (
@@ -249,7 +252,7 @@ export function RuntimeWorkspacePane({
       } else if (result.status === 'not_needed') {
         setLoginNotice('当前账号状态已无需重新登录。');
       } else if (result.display) {
-        setLoginNotice(`当前环境无法自动拉起终端，请手动执行：${result.display}`);
+        setLoginNotice('当前环境无法自动拉起终端，请点击「复制命令」或展开下方完整登录命令在终端执行。');
       } else {
         setLoginNotice('该运行时未提供交互式官方登录动作，请按下方说明配置凭据。');
       }
@@ -316,7 +319,7 @@ export function RuntimeWorkspacePane({
     if (!onSetPreferredRuntime || preferBusy) return;
     const targetRuntimeId = runtime.runtimeId;
     const seq = ++preferSeq.current;
-    setPreferBusy(true);
+    setLocalPreferBusy(true);
     setPreferError(null);
     try {
       await onSetPreferredRuntime(runtime.kind, targetRuntimeId);
@@ -329,12 +332,8 @@ export function RuntimeWorkspacePane({
         setPreferError(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      if (
-        mountedRef.current &&
-        activeRuntimeIdRef.current === targetRuntimeId &&
-        seq === preferSeq.current
-      ) {
-        setPreferBusy(false);
+      if (mountedRef.current) {
+        setLocalPreferBusy(false);
       }
     }
   };
@@ -583,12 +582,29 @@ export function RuntimeWorkspacePane({
               {authStatus.login?.display ? (
                 <div className="runtime-login-command">
                   <div>
-                    <code>{authStatus.login.display}</code>
+                    <span>
+                      可在终端运行 {displayName} 官方登录命令，或点击右侧直接复制完整命令。
+                    </span>
                     {authStatus.login.hint ? (
                       <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 2 }}>
                         {authStatus.login.hint}
                       </div>
                     ) : null}
+                    <div style={{ marginTop: 6 }}>
+                      <button
+                        type="button"
+                        className="config-link"
+                        aria-expanded={showLoginCommand}
+                        onClick={() => setShowLoginCommand((open) => !open)}
+                      >
+                        {showLoginCommand ? '收起完整登录命令' : '查看完整登录命令'}
+                      </button>
+                      {showLoginCommand ? (
+                        <div style={{ marginTop: 6 }}>
+                          <code>{authStatus.login.display}</code>
+                        </div>
+                      ) : null}
+                    </div>
                   </div>
                   <button
                     type="button"

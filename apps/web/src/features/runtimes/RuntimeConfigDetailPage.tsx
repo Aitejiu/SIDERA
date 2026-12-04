@@ -22,6 +22,7 @@ import { ErrorNotice, LoadingState, SettingsCard, SettingsRow, StatusBadge } fro
 import { ModelInspectionCard } from '../config/ModelInspectionCard.js';
 import { runtimeTitle } from './RuntimesPage.js';
 import {
+  filterCredentialsForProvider,
   formatInstallationFriendlyLabel,
   groupRuntimesByKind
 } from './runtimeCatalog.js';
@@ -523,7 +524,29 @@ export function RuntimeConfigDetailPage({
                   <span>Provider</span>
                   <input value={providerId} onChange={(event) => {
                     const next = event.target.value;
-                    update('model', () => setProviderId(next), { providerId: next });
+                    const normalizedNext = next.trim().toLowerCase();
+                    const compatibleIds =
+                      normalizedNext === ''
+                        ? credentialIds
+                        : credentialIds.filter((id) => {
+                            const found = credentials.find((c) => c.credentialId === id);
+                            const credProvider = found?.providerId?.trim().toLowerCase();
+                            return !credProvider || credProvider === normalizedNext;
+                          });
+                    if (compatibleIds.length !== credentialIds.length) {
+                      bumpObjectEditVersion(key);
+                      setProviderId(next);
+                      setCredentialIds(compatibleIds);
+                      const nextDirty = new Set(dirty).add('model').add('credentialIds');
+                      setDirty(nextDirty);
+                      saveDraft(nextDirty, {
+                        ...draftValues,
+                        providerId: next,
+                        credentialIds: compatibleIds
+                      });
+                    } else {
+                      update('model', () => setProviderId(next), { providerId: next });
+                    }
                   }} placeholder="例如 opencode-go" spellCheck={false} />
                 </label>
                 <label className="field">
@@ -594,36 +617,93 @@ export function RuntimeConfigDetailPage({
             ) : credentials.length === 0 ? (
               <p className="config-muted-block" role="status">还没有可引用的凭据。连接页可手工新建；Native 账号导入当前不支持。</p>
             ) : (
-              <ul className="credential-choice-list">
-                {credentials.filter((credential) => credential.usage !== 'mcp').map((credential) => {
-                  const checked = credentialIds.includes(credential.credentialId);
-                  const unavailable = credential.status !== 'active' || credential.source === 'native_account';
-                  return (
-                    <li key={credential.credentialId}>
-                      <label className="config-check">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={(event) => toggleCredential(credential.credentialId, event.target.checked)}
-                        />
-                        <span>
-                          <strong>{credential.alias}</strong>
-                          <small>
-                            {sourceLabel(credential.source)} · V{credential.version} · {statusLabel(credential.status)}
-                            {unavailable ? ' · 不可用于执行' : ''}
-                          </small>
-                        </span>
-                      </label>
-                      {credential.status === 'revoked' ? (
-                        <span className="config-warning">已撤销：执行前需换用或重新写入凭据。</span>
-                      ) : null}
-                      {credential.failureCode ? (
-                        <span className="config-warning">失败原因：{credential.failureCode}</span>
-                      ) : null}
-                    </li>
-                  );
-                })}
-              </ul>
+              (() => {
+                const effectiveProvider = modelOverride
+                  ? providerId.trim() || undefined
+                  : config.nativeDefaults?.model?.providerId;
+                const normalizedEffective = effectiveProvider?.toLowerCase();
+                const nonMcp = credentials.filter((credential) => credential.usage !== 'mcp');
+                const providerFilter = filterCredentialsForProvider(
+                  nonMcp.filter((c) => c.source !== 'native_account'),
+                  effectiveProvider
+                );
+                const visibleActiveIds = new Set(
+                  providerFilter.visible.map((c) => c.credentialId)
+                );
+                const listedCredentials = [
+                  ...providerFilter.visible,
+                  ...nonMcp.filter(
+                    (credential) =>
+                      !visibleActiveIds.has(credential.credentialId) &&
+                      (credentialIds.includes(credential.credentialId) ||
+                        credential.status !== 'active' ||
+                        credential.source === 'native_account') &&
+                      (!normalizedEffective ||
+                        !credential.providerId ||
+                        credential.providerId.trim().toLowerCase() === normalizedEffective ||
+                        credentialIds.includes(credential.credentialId))
+                  )
+                ];
+                return (
+                  <>
+                    <ul className="credential-choice-list">
+                      {listedCredentials.map((credential) => {
+                        const checked = credentialIds.includes(credential.credentialId);
+                        const unavailable =
+                          credential.status !== 'active' || credential.source === 'native_account';
+                        const providerMismatch =
+                          normalizedEffective !== undefined &&
+                          credential.providerId !== undefined &&
+                          credential.providerId.trim() !== '' &&
+                          credential.providerId.trim().toLowerCase() !== normalizedEffective;
+                        return (
+                          <li key={credential.credentialId}>
+                            <label className="config-check">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(event) =>
+                                  toggleCredential(credential.credentialId, event.target.checked)
+                                }
+                              />
+                              <span>
+                                <strong>{credential.alias}</strong>
+                                <small>
+                                  {sourceLabel(credential.source)} · V{credential.version} ·{' '}
+                                  {credential.providerId ? credential.providerId : '未限定供应商'} ·{' '}
+                                  {statusLabel(credential.status)}
+                                  {unavailable ? ' · 不可用于执行' : ''}
+                                </small>
+                              </span>
+                            </label>
+                            {providerMismatch ? (
+                              <span className="config-warning">
+                                供应商不匹配（{credential.providerId} ≠ {effectiveProvider}）：建议取消勾选或换用兼容密钥。
+                              </span>
+                            ) : null}
+                            {credential.status === 'revoked' ? (
+                              <span className="config-warning">
+                                已撤销：执行前需换用或重新写入凭据。
+                              </span>
+                            ) : null}
+                            {credential.failureCode ? (
+                              <span className="config-warning">
+                                失败原因：{credential.failureCode}
+                              </span>
+                            ) : null}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                    {providerFilter.hiddenCount > 0 && effectiveProvider !== undefined ? (
+                      <p className="config-footnote" role="status" style={{ marginTop: 8 }}>
+                        已按 {effectiveProvider} 过滤，共隐藏 {providerFilter.hiddenCount}{' '}
+                        个其它供应商密钥。
+                      </p>
+                    ) : null}
+                  </>
+                );
+              })()
             )}
             {!credentialsLoading && !credentialsError && missingCredentials.length > 0 ? (
               <div className="config-notice config-notice--attention" role="status">

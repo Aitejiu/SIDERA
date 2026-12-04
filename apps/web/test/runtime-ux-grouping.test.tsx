@@ -25,7 +25,9 @@ const api = vi.hoisted(() => ({
   registerRuntime: vi.fn(),
   nativeStatus: vi.fn(),
   resolveRole: vi.fn(),
-  updateRuntimeConfig: vi.fn()
+  updateRuntimeConfig: vi.fn(),
+  listChats: vi.fn(),
+  listRoles: vi.fn()
 }));
 
 vi.mock('../src/shared/api/client.js', async (importOriginal) => {
@@ -39,7 +41,9 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
       registerRuntime: api.registerRuntime,
       nativeStatus: api.nativeStatus,
       resolveRole: api.resolveRole,
-      updateRuntimeConfig: api.updateRuntimeConfig
+      updateRuntimeConfig: api.updateRuntimeConfig,
+      listChats: api.listChats,
+      listRoles: api.listRoles
     }
   };
 });
@@ -199,6 +203,8 @@ beforeEach(() => {
     runnable: true,
     missing: []
   });
+  api.listChats.mockResolvedValue([]);
+  api.listRoles.mockResolvedValue([]);
 });
 
 afterEach(() => {
@@ -422,7 +428,7 @@ describe('RUX-2 /connections Provider alignment, NewAgentDialog filtering & Role
     );
 
     expect(screen.getByText('本机 CLI 登录 vs 工作台 API 密钥')).toBeVisible();
-    expect(screen.getByText('本机 CLI 2 个已就绪')).toBeVisible();
+    expect(screen.getByText('已登记 2 个本机 CLI 品牌')).toBeVisible();
     await user.click(screen.getByRole('button', { name: '前往运行时' }));
     expect(onOpenRuntimes).toHaveBeenCalledTimes(1);
 
@@ -593,7 +599,9 @@ describe('RUX-2 /connections Provider alignment, NewAgentDialog filtering & Role
     expect(
       screen.getByText(/当前绑定 v1\.20\.0（桌面应用内置），本机首选为 v1\.21\.0（Homebrew）/)
     ).toBeVisible();
-    await user.click(screen.getByRole('button', { name: '切换至首选版本' }));
+    const upgradeBtn = await screen.findByRole('button', { name: '切换至首选版本' });
+    await waitFor(() => expect(upgradeBtn).toBeEnabled());
+    await user.click(upgradeBtn);
     await waitFor(() =>
       expect(api.updateRuntimeConfig).toHaveBeenCalledWith('cfg-1', 3, {
         runtimeId: opencodeBrewNew.runtimeId

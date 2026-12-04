@@ -249,16 +249,16 @@ export function ConnectionsPage({
             <h2>本机 CLI 登录 vs 工作台 API 密钥</h2>
             <p>
               {installedBrands.length > 0
-                ? `当前已同步 ${installedBrands.length} 个本机 CLI 品牌（${installedBrands
+                ? `当前已登记 ${installedBrands.length} 个本机 CLI 品牌（${installedBrands
                     .slice(0, 4)
                     .map((brand) => brand.displayName)
-                    .join('、')}${installedBrands.length > 4 ? ' 等' : ''}），智能体默认可直接沿用 CLI 本机登录，无需重复录入 API Key。仅当需要为指定模型供应商注入独立密钥或配置 MCP 凭据时，才需在此处管理。`
-                : '本机 CLI 运行时（如 OpenCode / Codex / Claude Code）默认可直接沿用各自的本机原生登录；仅当需要为特定模型供应商注入自定义 API Key 或配置 MCP 密钥时，才需在此处录入工作台凭据。'}
+                    .join('、')}${installedBrands.length > 4 ? ' 等' : ''}）。已在终端完成本机登录的 CLI 可在智能体中直接沿用账号，无需在此重复填写 API Key；仅当需要为指定模型供应商注入独立密钥或配置 MCP 凭据时，才需在此处管理。`
+                : '已在终端完成本机登录的 CLI（如 OpenCode / Codex / Claude Code）可在智能体中直接沿用账号，无需在此重复填写 API Key；仅当需要为特定模型供应商注入自定义 API Key 或配置 MCP 密钥时，才需在此处录入工作台凭据。'}
             </p>
           </div>
           <div className="connections-auth-banner__actions">
-            <StatusBadge tone={installedBrands.length > 0 ? 'complete' : 'neutral'}>
-              本机 CLI {installedBrands.length} 个已就绪
+            <StatusBadge tone="neutral">
+              已登记 {installedBrands.length} 个本机 CLI 品牌
             </StatusBadge>
             {onOpenRuntimes ? (
               <button type="button" className="quiet-button" onClick={onOpenRuntimes}>

@@ -374,13 +374,6 @@ export function formatRatePercent(ratio: number | null | undefined, emptyText = 
   return `${(clamped * 100).toFixed(1)}%`;
 }
 
-export function formatPathCompact(fullPath: string): string {
-  if (fullPath.length <= 44) return fullPath;
-  const parts = fullPath.split('/').filter(Boolean);
-  if (parts.length <= 3) return fullPath;
-  return `…/${parts.slice(-3).join('/')}`;
-}
-
 export function formatTimestampSafe(iso: string | undefined): string | null {
   if (!iso) return null;
   const parsed = Date.parse(iso);
@@ -401,59 +394,95 @@ export interface RuntimeInstallationOrigin {
     | 'system'
     | 'custom';
   readonly label: string;
-  /** Mirrors backend installationOriginTier (3 > 2 > 1). */
+  /** Strictly mirrors backend packages/runtime/src/installations.ts installationOriginTier (3 > 2 > 1). */
   readonly tier: 1 | 2 | 3;
 }
 
-export function classifyInstallationOrigin(
-  executablePath: string
-): RuntimeInstallationOrigin {
+/**
+ * Exact mirror of backend `installationOriginTier` for deterministic sorting
+ * isomorphism, kept independent of the user-facing Chinese display label.
+ */
+export function installationOriginTier(executablePath: string): 1 | 2 | 3 {
   const normalized = executablePath.replace(/\\/g, '/');
   if (
     normalized.includes('.app/Contents/') ||
     normalized.startsWith('/Applications/') ||
     normalized.includes('/Application Support/Claude/')
   ) {
-    return { code: 'desktop_app', label: '桌面应用内置', tier: 1 };
-  }
-  if (normalized.includes('/.nvm/')) {
-    return { code: 'nvm', label: 'Node (nvm)', tier: 2 };
-  }
-  if (normalized.includes('/.fnm/')) {
-    return { code: 'fnm', label: 'Node (fnm)', tier: 2 };
-  }
-  if (normalized.includes('/.volta/')) {
-    return { code: 'volta', label: 'Node (Volta)', tier: 2 };
+    return 1;
   }
   if (
-    /\/(?:\.asdf|\.mise|\.nodenv|\.n|\.npm-global|\.bun)\//.test(normalized) ||
+    /\/(?:\.nvm|\.fnm|\.volta|\.asdf|\.mise|\.nodenv|\.n|\.npm-global|\.bun)\//.test(normalized) ||
     normalized.includes('/pnpm/') ||
     normalized.includes('/.local/share/pnpm/')
   ) {
-    return { code: 'version_manager', label: '版本管理器', tier: 2 };
+    return 2;
+  }
+  return 3;
+}
+
+export function classifyInstallationOrigin(
+  executablePath: string
+): RuntimeInstallationOrigin {
+  const normalized = executablePath.replace(/\\/g, '/');
+  const tier = installationOriginTier(executablePath);
+
+  if (
+    normalized.includes('.app/Contents/') ||
+    normalized.startsWith('/Applications/') ||
+    normalized.startsWith('~/Applications/') ||
+    /^\/(?:Users|home)\/[^/]+\/Applications\//.test(normalized) ||
+    normalized.includes('/Application Support/Claude/')
+  ) {
+    return { code: 'desktop_app', label: '桌面应用内置', tier };
   }
   if (
     normalized.startsWith('/opt/homebrew/') ||
     normalized.startsWith('/usr/local/Cellar/') ||
-    normalized.includes('/homebrew/')
+    normalized.includes('/homebrew/') ||
+    normalized.includes('linuxbrew')
   ) {
-    return { code: 'homebrew', label: 'Homebrew', tier: 3 };
+    return { code: 'homebrew', label: 'Homebrew', tier };
+  }
+  if (normalized.includes('/.nvm/')) {
+    return { code: 'nvm', label: 'Node (nvm)', tier };
+  }
+  if (normalized.includes('/.fnm/') || normalized.includes('/fnm_multishells/')) {
+    return { code: 'fnm', label: 'Node (fnm)', tier };
+  }
+  if (normalized.includes('/.volta/')) {
+    return { code: 'volta', label: 'Node (Volta)', tier };
   }
   if (
-    /\/(?:\.opencode|\.claude|\.codex|\.antigravity|\.kimi|\.qwen|\.pi|\.droid)\//.test(
+    /\/(?:\.asdf|\.mise|\.nodenv|\.n|\.npm-global)\//.test(normalized) ||
+    normalized.includes('/pnpm/') ||
+    normalized.includes('/.local/share/pnpm/')
+  ) {
+    return { code: 'version_manager', label: '版本管理器', tier };
+  }
+  if (
+    /\/(?:\.opencode|\.claude|\.codex|\.cursor|\.bun|\.antigravity|\.kimi|\.qwen|\.pi|\.droid)\//.test(
       normalized
     ) ||
+    normalized.includes('/.cargo/bin/') ||
     normalized.includes('/.local/share/claude/')
   ) {
-    return { code: 'official', label: '官方安装', tier: 3 };
+    return { code: 'official', label: '官方安装', tier };
   }
-  if (normalized.includes('/.local/bin/')) {
-    return { code: 'user_local', label: '用户本地命令', tier: 3 };
+  if (
+    normalized.includes('/.local/bin/') ||
+    /^(?:~\/|\/(?:Users|home)\/[^/]+\/)bin\//.test(normalized)
+  ) {
+    return { code: 'user_local', label: '用户本地命令', tier };
   }
-  if (normalized.startsWith('/usr/local/bin/') || normalized.startsWith('/usr/bin/')) {
-    return { code: 'system', label: '系统环境', tier: 3 };
+  if (
+    normalized.startsWith('/usr/local/bin/') ||
+    normalized.startsWith('/usr/bin/') ||
+    normalized.startsWith('/bin/')
+  ) {
+    return { code: 'system', label: '系统环境', tier };
   }
-  return { code: 'custom', label: '自定义安装', tier: 3 };
+  return { code: 'custom', label: '自定义安装', tier };
 }
 
 export function formatRuntimeVersion(version: string): string {
@@ -475,48 +504,57 @@ interface ParsedSemver {
   readonly major: number;
   readonly minor: number;
   readonly patch: number;
-  readonly prerelease: readonly string[];
+  readonly prerelease: readonly (number | string)[];
 }
 
+const SEMVER_PATTERN =
+  /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$/;
+
 function parseSemver(raw: string): ParsedSemver | null {
-  const cleaned = raw.trim().replace(/^[vV]/, '').split('+')[0] ?? '';
-  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(cleaned);
+  const match = SEMVER_PATTERN.exec(raw.trim());
   if (!match) return null;
+  const prerelease =
+    match[4]?.split('.').map((part) => (/^\d+$/.test(part) ? Number(part) : part)) ?? [];
   return {
     major: Number(match[1]),
     minor: Number(match[2]),
     patch: Number(match[3]),
-    prerelease: match[4] ? match[4].split('.') : []
+    prerelease
   };
 }
 
-function compareSemverDescending(leftVersion: string, rightVersion: string): number {
-  const left = parseSemver(leftVersion);
-  const right = parseSemver(rightVersion);
-  if (left === null && right === null) return 0;
-  if (left === null) return 1;
-  if (right === null) return -1;
-  if (right.major !== left.major) return right.major - left.major;
-  if (right.minor !== left.minor) return right.minor - left.minor;
-  if (right.patch !== left.patch) return right.patch - left.patch;
-  if (left.prerelease.length === 0 && right.prerelease.length === 0) return 0;
-  if (left.prerelease.length === 0) return -1;
-  if (right.prerelease.length === 0) return 1;
-  const maxLen = Math.max(left.prerelease.length, right.prerelease.length);
-  for (let i = 0; i < maxLen; i += 1) {
-    const a = left.prerelease[i];
-    const b = right.prerelease[i];
-    if (a === undefined) return 1;
-    if (b === undefined) return -1;
-    if (a === b) continue;
-    const aNum = /^\d+$/.test(a);
-    const bNum = /^\d+$/.test(b);
-    if (aNum && bNum) return Number(b) - Number(a);
-    if (aNum) return 1;
-    if (bNum) return -1;
-    return b.localeCompare(a);
+function compareSemver(left: string, right: string): number | null {
+  const a = parseSemver(left);
+  const b = parseSemver(right);
+  if (!a || !b) return null;
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  if (a.patch !== b.patch) return a.patch - b.patch;
+  if (a.prerelease.length === 0 && b.prerelease.length === 0) return 0;
+  if (a.prerelease.length === 0) return 1;
+  if (b.prerelease.length === 0) return -1;
+  const count = Math.min(a.prerelease.length, b.prerelease.length);
+  for (let index = 0; index < count; index += 1) {
+    const leftId = a.prerelease[index]!;
+    const rightId = b.prerelease[index]!;
+    if (leftId === rightId) continue;
+    if (typeof leftId === 'number' && typeof rightId === 'number') return leftId - rightId;
+    if (typeof leftId === 'number') return -1;
+    if (typeof rightId === 'number') return 1;
+    return leftId < rightId ? -1 : 1;
   }
-  return 0;
+  return a.prerelease.length - b.prerelease.length;
+}
+
+function compareSemverDescending(leftVersion: string, rightVersion: string): number {
+  const left = leftVersion.trim().replace(/^V/, 'v');
+  const right = rightVersion.trim().replace(/^V/, 'v');
+  const cmp = compareSemver(left, right);
+  if (cmp !== null) return -cmp;
+  const leftValid = parseSemver(left) !== null;
+  const rightValid = parseSemver(right) !== null;
+  if (leftValid === rightValid) return 0;
+  return leftValid ? -1 : 1;
 }
 
 function compareIsoDescending(left: string, right: string): number {
@@ -542,8 +580,7 @@ function compareInstallationsForPreference(
   if (semverDiff !== 0) return semverDiff;
 
   const tierDiff =
-    classifyInstallationOrigin(right.executablePath).tier -
-    classifyInstallationOrigin(left.executablePath).tier;
+    installationOriginTier(right.executablePath) - installationOriginTier(left.executablePath);
   if (tierDiff !== 0) return tierDiff;
 
   const regDiff = compareIsoDescending(left.registeredAt, right.registeredAt);

@@ -357,6 +357,7 @@ export function RoleDetailPage({
       ) : (
         <RoleSettings
           role={role}
+          roles={roles}
           configs={configs}
           runtimes={runtimes}
           runtimePreferences={runtimePreferences}

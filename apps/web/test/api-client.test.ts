@@ -320,3 +320,35 @@ describe('Chat context restart HTTP contract', () => {
     ).rejects.toMatchObject({ status: 409, reasonCode: 'control_pending' });
   });
 });
+
+describe('Runtimes list HTTP contract', () => {
+  it('parses the standard { data, preferences } envelope', async () => {
+    respondWith(200, {
+      data: [{ runtimeId: 'codex-1', kind: 'codex', name: 'Codex' }],
+      preferences: { codex: 'codex-1' }
+    });
+    const res = await chatApi.listRuntimesWithPreferences();
+    expect(res.installations).toHaveLength(1);
+    expect(res.preferences).toEqual({ codex: 'codex-1' });
+  });
+
+  it('accepts legacy top-level array payload without preferences', async () => {
+    respondWith(200, [{ runtimeId: 'codex-1', kind: 'codex', name: 'Codex' }]);
+    const res = await chatApi.listRuntimesWithPreferences();
+    expect(res.installations).toHaveLength(1);
+    expect(res.preferences).toEqual({});
+  });
+
+  it.each([
+    { ok: true },
+    { data: { notAnArray: true } },
+    null,
+    'unexpected-string'
+  ])('rejects malformed 200 payload %j instead of returning an empty list', async (body) => {
+    respondWith(200, body);
+    await expect(chatApi.listRuntimesWithPreferences()).rejects.toMatchObject({
+      status: 200,
+      reasonCode: 'runtimes_response_invalid'
+    });
+  });
+});
