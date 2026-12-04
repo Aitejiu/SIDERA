@@ -1504,7 +1504,10 @@ describe('RUX-4B Agent UX Redesign', () => {
     };
     api.nativeStatus.mockImplementation(async (runtimeId: string, providerId?: string) => ({
       ...agyStatus(providerId),
-      runtimeId
+      runtimeId,
+      ...(runtimeId === olderAgy.runtimeId
+        ? { executablePath: olderAgy.executablePath, executableVersion: olderAgy.version }
+        : {})
     }));
     api.getRuntimeConfig.mockResolvedValue(legacyConfig);
 

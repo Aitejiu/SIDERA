@@ -265,17 +265,47 @@ export function App() {
     };
   }, []);
 
-  const handleRuntimeStatusUpdated = useCallback((next: RuntimeNativeStatus) => {
-    if (!next || typeof next.runtimeId !== 'string') return;
-    const matched = runtimesRef.current.find((item) => item.runtimeId === next.runtimeId);
-    if (matched !== undefined && !isMatchingCachedRuntimeStatus(next, matched)) {
-      return;
-    }
-    setRuntimeStatuses((current) => ({
-      ...current,
-      [next.runtimeId]: next
-    }));
-  }, []);
+  const applyRuntimeStatusUpdate = useCallback(
+    (next: RuntimeNativeStatus, force = false) => {
+      if (!next || typeof next.runtimeId !== 'string') return;
+      const matched = runtimesRef.current.find((item) => item.runtimeId === next.runtimeId);
+      if (matched !== undefined && !isMatchingCachedRuntimeStatus(next, matched)) {
+        return;
+      }
+      setRuntimeStatuses((current) => {
+        if (!force) {
+          const existing = current[next.runtimeId];
+          if (
+            existing !== undefined &&
+            existing.executablePath === next.executablePath &&
+            existing.executableVersion === next.executableVersion
+          ) {
+            const nextMs = Date.parse(next.checkedAt);
+            const existingMs = Date.parse(existing.checkedAt);
+            const isOlder =
+              Number.isFinite(nextMs) && Number.isFinite(existingMs)
+                ? nextMs < existingMs
+                : next.checkedAt < existing.checkedAt;
+            if (isOlder) {
+              return current;
+            }
+          }
+        }
+        return {
+          ...current,
+          [next.runtimeId]: next
+        };
+      });
+    },
+    []
+  );
+
+  const handleRuntimeStatusUpdated = useCallback(
+    (next: RuntimeNativeStatus) => {
+      applyRuntimeStatusUpdate(next, false);
+    },
+    [applyRuntimeStatusUpdate]
+  );
 
   useEffect(
     () => subscribeRuntimeNativeStatus(handleRuntimeStatusUpdated),
@@ -299,7 +329,7 @@ export function App() {
       void Promise.resolve(req)
         .then((result) => {
           if (!mountedRef.current || !result) return;
-          handleRuntimeStatusUpdated(result);
+          applyRuntimeStatusUpdate(result, forceRefresh);
         })
         .catch(() => {
           if (prefetchedRuntimeSignaturesRef.current.get(installation.runtimeId) === signature) {
@@ -307,7 +337,7 @@ export function App() {
           }
         });
     },
-    [handleRuntimeStatusUpdated]
+    [applyRuntimeStatusUpdate]
   );
 
   const refreshChats = useCallback(async () => {

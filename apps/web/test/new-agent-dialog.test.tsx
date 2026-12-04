@@ -562,7 +562,8 @@ describe('new agent local-login flow', () => {
       ...runtime,
       runtimeId: '44444444-1111-4111-8111-111111111111',
       kind: 'codex',
-      executablePath: '/Users/test/.codex/bin/codex'
+      executablePath: '/Users/test/.codex/bin/codex',
+      version: 'v0.170.0'
     };
     api.registerRuntime.mockResolvedValue(codexRuntime);
     api.nativeStatus.mockImplementation(async (_runtimeId: string, providerId?: string) => ({
@@ -633,7 +634,8 @@ describe('new agent local-login flow', () => {
       ...runtime,
       runtimeId: '55555555-1111-4111-8111-111111111111',
       kind: 'codex',
-      executablePath: '/Users/test/.codex/bin/codex'
+      executablePath: '/Users/test/.codex/bin/codex',
+      version: 'v0.170.0'
     };
     api.registerRuntime.mockResolvedValue(codexRuntime);
     api.nativeStatus.mockImplementation(async (_runtimeId: string, providerId?: string) => ({
@@ -689,7 +691,8 @@ describe('new agent local-login flow', () => {
       ...runtime,
       runtimeId: '66666666-1111-4111-8111-111111111111',
       kind: 'claude',
-      executablePath: '/Users/test/.local/bin/claude'
+      executablePath: '/Users/test/.local/bin/claude',
+      version: 'v2.1.322'
     };
     api.registerRuntime.mockResolvedValue(claudeRuntime);
     api.nativeStatus.mockImplementation(async (_runtimeId: string, providerId?: string) => ({
@@ -743,7 +746,8 @@ describe('new agent local-login flow', () => {
       ...runtime,
       runtimeId: '77777777-1111-4111-8111-111111111111',
       kind: 'pi',
-      executablePath: '/Users/test/.nvm/versions/node/v24.19.0/bin/pi'
+      executablePath: '/Users/test/.nvm/versions/node/v24.19.0/bin/pi',
+      version: 'v1.5.2'
     };
     api.registerRuntime.mockResolvedValue(piRuntime);
     api.nativeStatus.mockImplementation(async (_runtimeId: string, providerId?: string) => ({
@@ -1078,7 +1082,8 @@ describe('new agent local-login flow', () => {
       ...runtime,
       runtimeId: '88888888-1111-4111-8111-111111111111',
       kind: 'codex',
-      executablePath: '/Users/test/.codex/bin/codex'
+      executablePath: '/Users/test/.codex/bin/codex',
+      version: 'v0.170.0'
     };
     api.registerRuntime.mockResolvedValue(codexRuntime);
     api.nativeStatus.mockImplementation(async (_runtimeId: string, providerId?: string) => ({
@@ -1144,7 +1149,8 @@ describe('new agent local-login flow', () => {
       ...runtime,
       runtimeId: 'bbbbbbbb-1111-4111-8111-111111111111',
       kind: 'codex',
-      executablePath: '/Users/test/.codex/bin/codex'
+      executablePath: '/Users/test/.codex/bin/codex',
+      version: 'v0.170.0'
     };
     api.registerRuntime.mockResolvedValue(codexRuntime);
     api.nativeStatus.mockImplementation(async (_runtimeId: string, providerId?: string) => ({
@@ -1210,7 +1216,8 @@ describe('new agent local-login flow', () => {
       ...runtime,
       runtimeId: '88888888-1111-4111-8111-111111111111',
       kind: 'codex',
-      executablePath: '/Users/test/.codex/bin/codex'
+      executablePath: '/Users/test/.codex/bin/codex',
+      version: 'v0.104.0'
     };
     const modelKeyCredential = {
       credentialId: '99999999-1111-4111-8111-111111111111',
@@ -1291,7 +1298,8 @@ describe('new agent local-login flow', () => {
       ...runtime,
       runtimeId: '77777777-1111-4111-8111-111111111111',
       kind: 'pi',
-      executablePath: '/Users/test/.local/bin/pi'
+      executablePath: '/Users/test/.local/bin/pi',
+      version: 'v0.65.0'
     };
     const modelKeyCredential = {
       credentialId: '99999999-1111-4111-8111-111111111111',

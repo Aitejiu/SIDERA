@@ -1549,13 +1549,31 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       const strictMcpFifoRequired =
         (ctx.kind === 'claude' || ctx.kind === 'qoder') &&
         optionsHasMcpCredentials(allMcpServers);
+      const builderCodexHome =
+        isBuilderReadOnly && ctx.kind === 'codex'
+          ? path.join(
+              this.#dataRoot,
+              'codex-builder-homes',
+              createHash('sha256').update(ctx.scopeId).digest('hex').slice(0, 32)
+            )
+          : undefined;
       const session = await this.#oarAdapter.openSession(
         ctx.kind,
         toAvailableInstallation(installation),
         sessionOptions,
         {
           signal,
-          ...(isBuilderReadOnly ? { builderReadOnly: true } : {}),
+          ...(isBuilderReadOnly
+            ? {
+                builderReadOnly: true,
+                ...(builderCodexHome === undefined
+                  ? {}
+                  : {
+                      builderCodexHome,
+                      builderCopyNativeAuth: ctx.authSource === 'native_current'
+                    })
+              }
+            : {}),
           ...(strictMcpFifoRequired ? { strictMcpFifoRequired: true } : {})
         }
       );

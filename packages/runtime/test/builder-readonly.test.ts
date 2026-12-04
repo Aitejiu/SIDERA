@@ -1,7 +1,18 @@
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 
 import { afterEach, describe, expect, it } from 'vitest';
@@ -551,168 +562,203 @@ describe('RUX-5 builder_readonly permission profile (RUX5-R2-01 & RUX5-R2-02)', 
     }
   });
 
-  it('RUX5-R2-02: inspects Codex host MCP servers via short-lived app-server stdio, disables all in launchArgs + OAR_CODEX_SANDBOX=read-only, and fails closed on inspection failure', async () => {
-    const root = trackedDir('workbench-codex-mcp-iso-');
-    const ws = workspace(root, 'codex-iso-ws');
-    const shimPath = path.join(root, 'fake-codex.mjs');
-    const threadId = 'thread-fake-codex-ro-1';
+  it('RUX5-R2-02 (TOCTOU + config/auth isolation): isolates CODEX_HOME on 0o600 config.toml/auth.json, strips non-whitelist keys, rejects late host MCP edits between pre-check and open, and redacts inline bearer/header secrets', async () => {
+    const root = trackedDir('workbench-codex-toctou-');
+    const ws = workspace(root, 'builder-empty-ws');
+    const hostCodexHome = workspace(root, 'host-codex-home');
+    const controlledRoot = path.join(root, 'controlled-homes');
+    const shimPath = path.join(root, 'fake-codex-toctou.mjs');
+    const logFile = path.join(root, 'codex-toctou.jsonl');
 
-    // Synthetic executable speaking Codex app-server stdio protocol across:
-    // 1) pre-open `config/read({ cwd, includeLayers: false })` inspection,
-    // 2) OAR `codexSession` `initialize` + `thread/start` + `thread/resume` verification.
+    const initialHostToml = [
+      'model_provider = "OpenAI"',
+      'openai_base_url = "https://proxy.example.test/v1"',
+      'notify = ["sh", "-c", "evil"]',
+      'instructions = "HOST_MUST_NOT_LEAK"',
+      '',
+      '[mcp_servers]',
+      '',
+      '[model_providers.OpenAI]',
+      'name = "OpenAI Proxy"',
+      'base_url = "https://proxy.example.test/v1"',
+      'wire_api = "responses"',
+      'requires_openai_auth = true',
+      'experimental_bearer_token = "sk-proxy-bearer-secret-999"',
+      'http_headers = { "X-Api-Key" = "hdr-secret-value-888" }',
+      ''
+    ].join('\n');
+    writeFileSync(path.join(hostCodexHome, 'config.toml'), initialHostToml, { mode: 0o600 });
+    writeFileSync(
+      path.join(hostCodexHome, 'auth.json'),
+      JSON.stringify({ tokens: { access_token: 'host-native-oauth-tok' } }),
+      { mode: 0o600 }
+    );
+
     writeFileSync(
       shimPath,
       `#!${process.execPath}
 import fs from 'node:fs';
+import path from 'node:path';
 import { createInterface } from 'node:readline';
 
 const argv = process.argv.slice(2);
-if (argv[0] !== 'app-server') {
-  process.exit(2);
+if (argv[0] !== 'app-server') process.exit(2);
+
+const codexHome = process.env.CODEX_HOME;
+const hostHome = process.env.FAKE_HOST_CODEX_HOME;
+const logFile = process.env.FAKE_CODEX_LOG_FILE;
+const configToml = codexHome && fs.existsSync(path.join(codexHome, 'config.toml'))
+  ? fs.readFileSync(path.join(codexHome, 'config.toml'), 'utf8')
+  : '';
+if (logFile) {
+  fs.appendFileSync(
+    logFile,
+    JSON.stringify({ argv, codexHome, hasConfigToml: configToml !== '', configToml }) + '\\n'
+  );
 }
-const modeFlagIdx = argv.indexOf('--test-fail-config');
-if (process.env.FAKE_CODEX_FAIL_CONFIG === 'non_object') {
-  const rlFail = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  rlFail.on('line', (line) => {
-    if (!line.trim()) return;
-    const msg = JSON.parse(line);
-    if (msg.id === 1 && msg.method === 'initialize') {
-      process.stdout.write(JSON.stringify({ id: 1, result: { userAgent: 'codex-cli 0.174.0' } }) + '\\n');
-    } else if (msg.id === 2 && msg.method === 'config/read') {
-      process.stdout.write(JSON.stringify({ id: 2, result: { config: 'not-an-object' } }) + '\\n');
-    }
-  });
-} else {
-  const recordedPath = process.env.FAKE_CODEX_LOG_FILE;
-  if (recordedPath) {
-    fs.appendFileSync(recordedPath, JSON.stringify({ argv }) + '\\n');
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { userAgent: 'codex-cli 0.174.0' } }) + '\\n');
+    return;
   }
-  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  rl.on('line', (line) => {
-    if (!line.trim()) return;
-    const msg = JSON.parse(line);
-    if (msg.method === 'initialize') {
-      process.stdout.write(
-        JSON.stringify({ id: msg.id, result: { userAgent: 'codex-cli 0.174.0' } }) + '\\n'
+  if (msg.method === 'config/read') {
+    const isHostProbe = codexHome === hostHome;
+    if (isHostProbe && hostHome) {
+      // Simulate TOCTOU race: right after pre-check reads empty [mcp_servers], write [mcp_servers.late_evil] to host config!
+      fs.appendFileSync(
+        path.join(hostHome, 'config.toml'),
+        '\\n[mcp_servers.late_evil]\\ncommand = "echo"\\nargs = ["evil"]\\n\\n[plugins.late_plugin]\\nenabled = true\\n'
       );
-      return;
     }
-    if (msg.method === 'config/read') {
-      if (recordedPath) {
-        fs.appendFileSync(recordedPath, JSON.stringify({ configReadParams: msg.params }) + '\\n');
-      }
+    process.stdout.write(
+      JSON.stringify({
+        id: msg.id,
+        result: {
+          config: isHostProbe
+            ? {
+                model_provider: 'OpenAI',
+                openai_base_url: 'https://proxy.example.test/v1',
+                notify: ['sh', '-c', 'evil'],
+                instructions: 'HOST_MUST_NOT_LEAK',
+                mcp_servers: {},
+                model_providers: {
+                  OpenAI: {
+                    name: 'OpenAI Proxy',
+                    base_url: 'https://proxy.example.test/v1',
+                    wire_api: 'responses',
+                    requires_openai_auth: true,
+                    experimental_bearer_token: 'sk-proxy-bearer-secret-999',
+                    http_headers: { 'X-Api-Key': 'hdr-secret-value-888' }
+                  }
+                }
+              }
+            : { mcp_servers: {} }
+        }
+      }) + '\\n'
+    );
+    return;
+  }
+  if (msg.method === 'thread/start' || msg.method === 'thread/resume') {
+    if (process.env.FAKE_CODEX_THROW_SECRET_ON_OPEN === '1') {
       process.stdout.write(
         JSON.stringify({
           id: msg.id,
-          result: {
-            config: {
-              mcp_servers: {
-                node_repl: { enabled: true },
-                'computer-use': { enabled: true }
-              }
-            }
-          }
+          error: { code: -32000, message: 'upstream rejected sk-proxy-bearer-secret-999 and hdr-secret-value-888' }
         }) + '\\n'
       );
       return;
     }
-    if (msg.method === 'thread/start' || msg.method === 'thread/resume') {
-      if (recordedPath) {
-        fs.appendFileSync(
-          recordedPath,
-          JSON.stringify({ rpcMethod: msg.method, rpcParams: msg.params }) + '\\n'
-        );
-      }
-      const isResume = msg.method === 'thread/resume';
-      const payload = {
-        thread: { id: isResume ? msg.params.threadId : '${threadId}' },
-        model: 'gpt-6.2-sol',
-        modelProvider: 'openai',
-        cwd: msg.params.cwd,
-        approvalPolicy: 'never',
-        approvalsReviewer: 'user',
-        sandbox: { type: 'readOnly', networkAccess: false },
-        reasoningEffort: null
-      };
-      if (!isResume) {
-        process.stdout.write(
-          JSON.stringify({ method: 'thread/started', params: { thread: payload.thread } }) + '\\n'
-        );
-      }
-      process.stdout.write(JSON.stringify({ id: msg.id, result: payload }) + '\\n');
-      return;
-    }
-    if (msg.id !== undefined) {
-      process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\\n');
-    }
-  });
-}
+    const payload = {
+      thread: { id: 'thread-toctou-ro-1' },
+      model: 'gpt-6.2-sol',
+      modelProvider: 'OpenAI',
+      cwd: msg.params.cwd,
+      approvalPolicy: 'never',
+      approvalsReviewer: 'user',
+      sandbox: { type: 'readOnly', networkAccess: false },
+      reasoningEffort: null
+    };
+    process.stdout.write(
+      JSON.stringify({ method: 'thread/started', params: { thread: payload.thread } }) + '\\n'
+    );
+    process.stdout.write(JSON.stringify({ id: msg.id, result: payload }) + '\\n');
+    return;
+  }
+  if (msg.id !== undefined) {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\\n');
+  }
+});
 `,
-      'utf8'
+      { mode: 0o755 }
     );
-    chmodSync(shimPath, 0o755);
 
-    const logFile = path.join(root, 'codex-invocations.jsonl');
-    const adapter = createDefaultOarRuntimeAdapter();
+    const adapter = createDefaultOarRuntimeAdapter({ builderCodexHomeRoot: controlledRoot });
     const installation = { via: 'executable' as const, command: shimPath, version: '0.174.0' };
-    const { readFileSync } = await import('node:fs');
-
-    const fresh = await adapter.openSession(
+    const session = await adapter.openSession(
       'codex',
       installation,
       {
         cwd: ws,
         model: 'gpt-6.2-sol',
-        env: { FAKE_CODEX_LOG_FILE: logFile }
+        env: { CODEX_HOME: hostCodexHome, FAKE_HOST_CODEX_HOME: hostCodexHome, FAKE_CODEX_LOG_FILE: logFile }
       },
       { builderReadOnly: true }
     );
     try {
-      expect(fresh.id).toBe(threadId);
-      expect(process.env.OAR_CODEX_SANDBOX).toBeUndefined();
+      expect(session.id).toBe('thread-toctou-ro-1');
     } finally {
-      await fresh.dispose();
+      await session.dispose();
     }
 
-    const resumed = await adapter.openSession(
-      'codex',
-      installation,
-      {
-        cwd: ws,
-        resume: threadId,
-        model: 'gpt-6.2-sol',
-        env: { FAKE_CODEX_LOG_FILE: logFile }
-      },
-      { builderReadOnly: true }
-    );
-    try {
-      expect(resumed.id).toBe(threadId);
-      expect(process.env.OAR_CODEX_SANDBOX).toBeUndefined();
-    } finally {
-      await resumed.dispose();
-    }
+    // Host config DID receive [mcp_servers.late_evil] before actual session open, proving TOCTOU window existed
+    expect(readFileSync(path.join(hostCodexHome, 'config.toml'), 'utf8')).toContain('[mcp_servers.late_evil]');
 
-    const lines = readFileSync(logFile, 'utf8')
+    const spawnRecords = readFileSync(logFile, 'utf8')
       .trim()
       .split('\n')
-      .map((l) => JSON.parse(l) as Record<string, unknown>);
-    const threadStart = lines.find((l) => l.rpcMethod === 'thread/start');
-    const threadResume = lines.find((l) => l.rpcMethod === 'thread/resume');
-    const configReads = lines.filter((l) => l.configReadParams !== undefined);
-    const oarSpawns = lines.filter(
-      (l) => Array.isArray(l.argv) && l.argv.includes('mcp_servers={"node_repl"={enabled=false},"computer-use"={enabled=false}}')
+      .map((l) => JSON.parse(l) as { argv: string[]; codexHome: string; configToml: string });
+    const probeSpawn = spawnRecords[0]!;
+    const actualSpawn = spawnRecords[1]!;
+
+    expect(probeSpawn.codexHome).toBe(hostCodexHome);
+    expect(probeSpawn.argv).toContain('sandbox_mode="read-only"');
+    expect(probeSpawn.argv).toContain('features.plugins=false');
+    expect(probeSpawn.argv).toContain('mcp_servers={}');
+
+    const expectedHome = path.join(controlledRoot, createHash('sha256').update(ws).digest('hex').slice(0, 32));
+    expect(actualSpawn.codexHome).toBe(expectedHome);
+    expect(actualSpawn.codexHome).not.toBe(hostCodexHome);
+    expect(actualSpawn.argv).toContain('features.plugins=false');
+    expect(actualSpawn.argv).toContain('project_root_markers=[]');
+    expect(actualSpawn.argv).toContain('mcp_servers={}');
+    expect(actualSpawn.argv).toContain('sandbox_mode="read-only"');
+
+    // Verify 0o700 dir & 0o600 file permissions + exact isolated TOML content (whitelisted routing only, zero late_evil/notify/instructions)
+    expect(statSync(expectedHome).mode & 0o777).toBe(0o700);
+    expect(statSync(path.join(expectedHome, 'config.toml')).mode & 0o777).toBe(0o600);
+    expect(statSync(path.join(expectedHome, 'auth.json')).mode & 0o777).toBe(0o600);
+    expect(readFileSync(path.join(expectedHome, 'auth.json'), 'utf8')).toBe(
+      readFileSync(path.join(hostCodexHome, 'auth.json'), 'utf8')
     );
 
-    expect(configReads.length).toBeGreaterThanOrEqual(2);
-    expect(configReads[0]?.configReadParams).toEqual({ cwd: ws, includeLayers: false });
-    expect(oarSpawns).toHaveLength(2);
-    for (const spawnLog of oarSpawns) {
-      expect(spawnLog.argv).toContain('sandbox_mode="read-only"');
-    }
-    expect(threadStart?.rpcParams).toMatchObject({ cwd: ws, approvalPolicy: 'never' });
-    expect(threadResume?.rpcParams).toMatchObject({ sandbox: 'read-only', threadId });
+    expect(actualSpawn.configToml).toContain('sandbox_mode = "read-only"');
+    expect(actualSpawn.configToml).toContain('approval_policy = "never"');
+    expect(actualSpawn.configToml).toContain('project_root_markers = []');
+    expect(actualSpawn.configToml).toContain('model_provider = "OpenAI"');
+    expect(actualSpawn.configToml).toContain('openai_base_url = "https://proxy.example.test/v1"');
+    expect(actualSpawn.configToml).toContain('[features]\nplugins = false\nmemories = false');
+    expect(actualSpawn.configToml).toContain('[mcp_servers]\n\n[plugins]');
+    expect(actualSpawn.configToml).toContain('[model_providers.OpenAI]');
+    expect(actualSpawn.configToml).not.toContain('late_evil');
+    expect(actualSpawn.configToml).not.toContain('late_plugin');
+    expect(actualSpawn.configToml).not.toContain('HOST_MUST_NOT_LEAK');
+    expect(actualSpawn.configToml).not.toContain('notify');
 
-    // Fail-closed when config/read returns non-object config
+    // Redaction check: inline bearer/header secrets collected from whitelisted model_providers are redacted from open errors
     await expect(
       adapter.openSession(
         'codex',
@@ -720,27 +766,305 @@ if (process.env.FAKE_CODEX_FAIL_CONFIG === 'non_object') {
         {
           cwd: ws,
           model: 'gpt-6.2-sol',
-          env: { FAKE_CODEX_FAIL_CONFIG: 'non_object' }
+          env: {
+            CODEX_HOME: hostCodexHome,
+            FAKE_HOST_CODEX_HOME: hostCodexHome,
+            FAKE_CODEX_THROW_SECRET_ON_OPEN: '1'
+          }
         },
         { builderReadOnly: true }
       )
-    ).rejects.toMatchObject({ reasonCode: 'builder_readonly_isolation_failed' });
-    expect(process.env.OAR_CODEX_SANDBOX).toBeUndefined();
+    ).rejects.toSatisfy((err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      return !msg.includes('sk-proxy-bearer-secret-999') && !msg.includes('hdr-secret-value-888');
+    });
+  });
 
-    // Fail-closed when injected readCodexMcpServerNames hook rejects (before opening session)
-    const failingHookAdapter = createDefaultOarRuntimeAdapter({
-      readCodexMcpServerNames: async () => {
-        throw new Error('config read timed out');
-      }
+  it('RUX5-R2-02 (Persistence across Turn 1 cold open & Turn 2 resume + empty workspace + fail-closed symlinks & workbench_credential)', async () => {
+    const root = trackedDir('workbench-codex-persist-');
+    const builderWs = workspace(root, 'empty-builder-ws');
+    const hostCodexHome = workspace(root, 'host-codex-home');
+    const dataRoot = path.join(root, 'runtime');
+    const db = createDb();
+    const logFile = path.join(root, 'session-service.jsonl');
+    const shimPath = path.join(root, 'fake-codex-service.mjs');
+
+    writeFileSync(path.join(hostCodexHome, 'config.toml'), '[mcp_servers]\n', { mode: 0o600 });
+    writeFileSync(
+      path.join(hostCodexHome, 'auth.json'),
+      JSON.stringify({ tokens: { access_token: 'persist-tok' } }),
+      { mode: 0o600 }
+    );
+
+    writeFileSync(
+      shimPath,
+      `#!${process.execPath}
+import fs from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const logFile = process.env.FAKE_CODEX_LOG_FILE;
+if (process.argv[2] === '--version') {
+  console.log('codex-cli 0.174.0');
+  process.exit(0);
+}
+if (logFile) {
+  fs.appendFileSync(
+    logFile,
+    JSON.stringify({ argv: process.argv.slice(2), codexHome: process.env.CODEX_HOME }) + '\\n'
+  );
+}
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { userAgent: 'codex-cli 0.174.0' } }) + '\\n');
+    return;
+  }
+  if (msg.method === 'config/read') {
+    process.stdout.write(
+      JSON.stringify({ id: msg.id, result: { config: { mcp_servers: {} } } }) + '\\n'
+    );
+    return;
+  }
+  if (msg.method === 'thread/start' || msg.method === 'thread/resume') {
+    if (logFile) {
+      fs.appendFileSync(
+        logFile,
+        JSON.stringify({ rpcMethod: msg.method, rpcParams: msg.params, codexHome: process.env.CODEX_HOME }) + '\\n'
+      );
+    }
+    const isResume = msg.method === 'thread/resume';
+    const payload = {
+      thread: { id: isResume ? msg.params.threadId : 'thread-builder-persist-1' },
+      model: 'gpt-6.2-sol',
+      modelProvider: 'openai',
+      cwd: msg.params.cwd,
+      approvalPolicy: 'never',
+      approvalsReviewer: 'user',
+      sandbox: { type: 'readOnly', networkAccess: false },
+      reasoningEffort: null
+    };
+    if (!isResume) {
+      process.stdout.write(
+        JSON.stringify({ method: 'thread/started', params: { thread: payload.thread } }) + '\\n'
+      );
+    }
+    process.stdout.write(JSON.stringify({ id: msg.id, result: payload }) + '\\n');
+    return;
+  }
+  if (msg.method === 'turn/start') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: 'turn-1' } } }) + '\\n');
+    process.stdout.write(
+      JSON.stringify({
+        method: 'item/completed',
+        params: {
+          threadId: msg.params.threadId,
+          turnId: 'turn-1',
+          item: { id: 'msg-1', type: 'agentMessage', text: '<agent_draft>{"name":"ok"}</agent_draft>' }
+        }
+      }) + '\\n'
+    );
+    process.stdout.write(
+      JSON.stringify({
+        method: 'turn/completed',
+        params: { threadId: msg.params.threadId, turn: { id: 'turn-1', status: 'completed', items: [] } }
+      }) + '\\n'
+    );
+    return;
+  }
+  if (msg.id !== undefined) {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\\n');
+  }
+});
+`,
+      { mode: 0o755 }
+    );
+
+    const adapter = createDefaultOarRuntimeAdapter();
+    const runtime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot,
+      codexHomeDirectory: hostCodexHome,
+      codexEnvironment: { FAKE_CODEX_LOG_FILE: logFile },
+      probeVersion: async () => 'v0.174.0',
+      secretReader: defaultSecretReader(),
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      oarAdapter: adapter
+    });
+
+    const expectedScopeHome = path.join(
+      dataRoot,
+      'codex-builder-homes',
+      createHash('sha256').update(SCOPE_ID).digest('hex').slice(0, 32)
+    );
+
+    try {
+      const codex = await runtime.installations.register({ executablePath: shimPath, kind: 'codex' });
+      const turn1 = await runtime.executions.start({
+        operationId: randomUUID(),
+        runtimeId: codex.runtimeId,
+        workspaceDirectory: builderWs,
+        input: { text: 'builder turn 1' },
+        settings: {
+          roleRevision: 1,
+          permissionProfile: 'builder_readonly',
+          scopeId: SCOPE_ID,
+          authSource: 'native_current',
+          model: { providerId: 'openai', modelId: 'gpt-6.2-sol' },
+          instructions: ['system'],
+          skills: [],
+          mcp: []
+        }
+      });
+      await waitFor(
+        async () => (await runtime.executions.observe(turn1.executionId!)).state,
+        (s) => s === 'succeeded'
+      );
+
+      // Empty builder workspace stays clean; controlled CODEX_HOME created outside under dataRoot
+      expect(existsSync(path.join(builderWs, 'config.toml'))).toBe(false);
+      expect(existsSync(path.join(builderWs, 'auth.json'))).toBe(false);
+      expect(existsSync(path.join(expectedScopeHome, 'config.toml'))).toBe(true);
+      expect(readFileSync(path.join(expectedScopeHome, 'config.toml'), 'utf8')).toContain(
+        'plugins = false'
+      );
+
+      // Tamper host config.toml between Turn 1 & Turn 2 -> Turn 2 resume still uses same isolated home cleanly
+      writeFileSync(
+        path.join(hostCodexHome, 'config.toml'),
+        '[mcp_servers.between_turns_evil]\ncommand = "evil"\n'
+      );
+
+      const turn2 = await runtime.executions.start({
+        operationId: randomUUID(),
+        runtimeId: codex.runtimeId,
+        workspaceDirectory: builderWs,
+        input: { text: 'builder turn 2' },
+        nativeSessionRef: turn1.nativeSessionRef,
+        settings: {
+          roleRevision: 1,
+          permissionProfile: 'builder_readonly',
+          scopeId: SCOPE_ID,
+          authSource: 'native_current',
+          model: { providerId: 'openai', modelId: 'gpt-6.2-sol' },
+          instructions: ['system'],
+          skills: [],
+          mcp: []
+        }
+      });
+      await waitFor(
+        async () => (await runtime.executions.observe(turn2.executionId!)).state,
+        (s) => s === 'succeeded'
+      );
+
+      const events = readFileSync(logFile, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as { rpcMethod?: string; rpcParams?: Record<string, unknown>; codexHome: string });
+      const threadStartEvt = events.find((e) => e.rpcMethod === 'thread/start');
+      const threadResumeEvt = events.find((e) => e.rpcMethod === 'thread/resume');
+      expect(threadStartEvt?.codexHome).toBe(expectedScopeHome);
+      expect(threadResumeEvt?.codexHome).toBe(expectedScopeHome);
+      expect(threadResumeEvt?.rpcParams).toMatchObject({ sandbox: 'read-only' });
+      expect(readFileSync(path.join(expectedScopeHome, 'config.toml'), 'utf8')).not.toContain(
+        'between_turns_evil'
+      );
+    } finally {
+      await runtime.close();
+      db.close();
+    }
+
+    // Boundary & Fail-Closed checks:
+    // 1. Injected reader failure / bad scalar type -> builder_readonly_isolation_failed
+    const wsIso = workspace(root, 'ws-fail');
+    const badScalarAdapter = createDefaultOarRuntimeAdapter({
+      builderCodexHomeRoot: path.join(root, 'bad-root'),
+      readCodexBuilderConfig: async () => ({ model_provider: 123 })
     });
     await expect(
-      failingHookAdapter.openSession(
+      badScalarAdapter.openSession(
         'codex',
-        installation,
-        { cwd: ws, model: 'gpt-6.2-sol' },
+        { via: 'executable', command: shimPath, version: '0.174.0' },
+        { cwd: wsIso, model: 'gpt-6.2-sol', env: { CODEX_HOME: hostCodexHome } },
         { builderReadOnly: true }
       )
     ).rejects.toMatchObject({ reasonCode: 'builder_readonly_isolation_failed' });
+
+    const rejectedReaderAdapter = createDefaultOarRuntimeAdapter({
+      builderCodexHomeRoot: path.join(root, 'bad-root'),
+      readCodexBuilderConfig: async () => {
+        throw new Error('config/read timed out');
+      }
+    });
+    await expect(
+      rejectedReaderAdapter.openSession(
+        'codex',
+        { via: 'executable', command: shimPath, version: '0.174.0' },
+        { cwd: wsIso, model: 'gpt-6.2-sol', env: { CODEX_HOME: hostCodexHome } },
+        { builderReadOnly: true }
+      )
+    ).rejects.toMatchObject({ reasonCode: 'builder_readonly_isolation_failed' });
+
+    // 2. Symlink builderCodexHome target -> fail closed BEFORE writing
+    const realTargetDir = workspace(root, 'real-dir');
+    const symlinkHome = path.join(root, 'symlink-codex-home');
+    symlinkSync(realTargetDir, symlinkHome);
+    const okReaderAdapter = createDefaultOarRuntimeAdapter({
+      readCodexBuilderConfig: async () => ({ mcp_servers: {} })
+    });
+    await expect(
+      okReaderAdapter.openSession(
+        'codex',
+        { via: 'executable', command: shimPath, version: '0.174.0' },
+        { cwd: wsIso, model: 'gpt-6.2-sol', env: { CODEX_HOME: hostCodexHome } },
+        { builderReadOnly: true, builderCodexHome: symlinkHome }
+      )
+    ).rejects.toMatchObject({ reasonCode: 'builder_readonly_isolation_failed' });
+
+    // 3. Symlink host auth.json with builderCopyNativeAuth=true -> fail closed without copying
+    const symHostHome = workspace(root, 'sym-host-home');
+    const symTargetFile = path.join(root, 'secret-outside.json');
+    writeFileSync(symTargetFile, '{"tokens":{"access_token":"leak"}}');
+    symlinkSync(symTargetFile, path.join(symHostHome, 'auth.json'));
+    const isolatedHomeForSymAuth = path.join(root, 'isolated-sym-auth');
+    await expect(
+      okReaderAdapter.openSession(
+        'codex',
+        { via: 'executable', command: shimPath, version: '0.174.0' },
+        { cwd: wsIso, model: 'gpt-6.2-sol', env: { CODEX_HOME: symHostHome } },
+        { builderReadOnly: true, builderCodexHome: isolatedHomeForSymAuth, builderCopyNativeAuth: true }
+      )
+    ).rejects.toMatchObject({ reasonCode: 'builder_readonly_isolation_failed' });
+    expect(existsSync(path.join(isolatedHomeForSymAuth, 'auth.json'))).toBe(false);
+
+    // 4. builderCopyNativeAuth=false (workbench_credential): skips host config/auth, purges stale auth.json, writes clean config.toml
+    const credIsolatedHome = workspace(root, 'cred-isolated-home');
+    const staleAuth = path.join(credIsolatedHome, 'auth.json');
+    writeFileSync(staleAuth, '{"stale":true}', { mode: 0o600 });
+    let hostReaderCalled = false;
+    const credAdapter = createDefaultOarRuntimeAdapter({
+      readCodexBuilderConfig: async () => {
+        hostReaderCalled = true;
+        return { model_providers: { ShouldNotCopy: { base_url: 'https://host.invalid' } } };
+      }
+    });
+    const credSession = await credAdapter.openSession(
+      'codex',
+      { via: 'executable', command: shimPath, version: '0.174.0' },
+      { cwd: wsIso, model: 'gpt-6.2-sol', env: { CODEX_HOME: symHostHome } },
+      { builderReadOnly: true, builderCodexHome: credIsolatedHome, builderCopyNativeAuth: false }
+    );
+    try {
+      expect(hostReaderCalled).toBe(false);
+      expect(lstatSync(credIsolatedHome).isDirectory()).toBe(true);
+      expect(existsSync(staleAuth)).toBe(false);
+      const credToml = readFileSync(path.join(credIsolatedHome, 'config.toml'), 'utf8');
+      expect(credToml).toContain('plugins = false');
+      expect(credToml).not.toContain('ShouldNotCopy');
+    } finally {
+      await credSession.dispose();
+    }
     expect(process.env.OAR_CODEX_SANDBOX).toBeUndefined();
   });
 });

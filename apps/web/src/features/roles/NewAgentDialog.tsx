@@ -474,9 +474,19 @@ export function NewAgentDialog({
   const inspectSequence = useRef(0);
   const choiceSequence = useRef(0);
   const currentRuntimeId = useRef<string | null>(initialRegistered?.runtimeId ?? null);
+  const currentRuntimeRef = useRef<RuntimeInstallation | null>(initialRegistered ?? null);
+  currentRuntimeRef.current = runtime;
+  const currentStatusRef = useRef<RuntimeNativeStatus | null>(initialCachedStatus);
+  currentStatusRef.current = status;
   const currentProviderId = useRef<string>(
     initialResolvedSelection?.providerId ?? storedForm?.providerId ?? ''
   );
+  const currentModelIdRef = useRef<string>(modelId);
+  currentModelIdRef.current = modelId;
+  const currentEffortRef = useRef<string>(effort);
+  currentEffortRef.current = effort;
+  const runtimesRef = useRef(runtimes);
+  runtimesRef.current = runtimes;
   const runtimeStatusesRef = useRef(runtimeStatuses);
   runtimeStatusesRef.current = runtimeStatuses;
   const autoPreselectSuppressed = useRef(false);
@@ -600,6 +610,87 @@ export function NewAgentDialog({
     }
   }, [credentialId, eligibleCredentials]);
 
+  const commitStatusSnapshot = useCallback((next: RuntimeNativeStatus | null) => {
+    currentStatusRef.current = next;
+    setStatus(next);
+  }, []);
+
+  const commitModelSelection = useCallback(
+    (nextProviderId: string, nextModelId: string, nextEffort: string) => {
+      currentProviderId.current = nextProviderId;
+      currentModelIdRef.current = nextModelId;
+      currentEffortRef.current = nextEffort;
+      setProviderId(nextProviderId);
+      setModelId(nextModelId);
+      setEffort(nextEffort);
+    },
+    []
+  );
+
+  const isStrictlyOlderCheckedAt = (incomingCheckedAt: string, existingCheckedAt: string): boolean => {
+    const nextMs = Date.parse(incomingCheckedAt);
+    const currMs = Date.parse(existingCheckedAt);
+    return Number.isFinite(nextMs) && Number.isFinite(currMs)
+      ? nextMs < currMs
+      : incomingCheckedAt < existingCheckedAt;
+  };
+
+  const shouldCommitInspectResponse = useCallback(
+    (
+      target: RuntimeInstallation,
+      token: number,
+      candidate: RuntimeNativeStatus,
+      options?: {
+        readonly expectedProvider?: string;
+        readonly silentIfCached?: boolean;
+        readonly forceRefresh?: boolean;
+      }
+    ): boolean => {
+      if (
+        !mountedRef.current ||
+        token !== inspectSequence.current ||
+        currentRuntimeId.current !== target.runtimeId
+      ) {
+        return false;
+      }
+      const liveTarget =
+        runtimesRef.current.find((item) => item.runtimeId === target.runtimeId) ??
+        currentRuntimeRef.current ??
+        target;
+      if (!isMatchingCachedRuntimeStatus(candidate, liveTarget)) {
+        return false;
+      }
+      if (
+        options?.expectedProvider !== undefined &&
+        options.expectedProvider !== '' &&
+        (options?.silentIfCached === true || options?.forceRefresh !== true) &&
+        currentProviderId.current !== options.expectedProvider
+      ) {
+        return false;
+      }
+      if (options?.forceRefresh !== true) {
+        const curLocal = currentStatusRef.current;
+        if (
+          curLocal !== null &&
+          curLocal.runtimeId === target.runtimeId &&
+          isMatchingCachedRuntimeStatus(curLocal, liveTarget) &&
+          isStrictlyOlderCheckedAt(candidate.checkedAt, curLocal.checkedAt)
+        ) {
+          return false;
+        }
+        const curApp = runtimeStatusesRef.current[target.runtimeId];
+        if (
+          isMatchingCachedRuntimeStatus(curApp, liveTarget) &&
+          isStrictlyOlderCheckedAt(candidate.checkedAt, curApp.checkedAt)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    },
+    []
+  );
+
   const applyResolvedStatus = useCallback(
     (
       target: RuntimeInstallation,
@@ -610,13 +701,13 @@ export function NewAgentDialog({
         readonly restoreDraftKey?: string;
       }
     ) => {
-      setStatus(next);
+      commitStatusSnapshot(next);
       const resolved = resolveModelSelectionFromStatus(next, {
         ...(options?.selectedProvider === undefined ? {} : { selectedProvider: options.selectedProvider }),
         ...(options?.preserveCurrent === undefined ? {} : { preserveCurrent: options.preserveCurrent }),
         previousProviderId: currentProviderId.current,
-        previousModelId: modelId,
-        previousEffort: effort,
+        previousModelId: currentModelIdRef.current,
+        previousEffort: currentEffortRef.current,
         storedForm,
         ...(options?.restoreDraftKey === undefined ? {} : { restoreDraftKey: options.restoreDraftKey }),
         draftAlreadyRestored: hydratedDraftSelectionRef.current
@@ -625,13 +716,11 @@ export function NewAgentDialog({
       if (resolved.selectionNotice !== undefined) {
         setNotice(resolved.selectionNotice);
       }
-      setProviderId(resolved.providerId);
-      setModelId(resolved.modelId);
-      setEffort(resolved.effort);
+      commitModelSelection(resolved.providerId, resolved.modelId, resolved.effort);
       return resolved.providerId;
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [effort, modelId]
+    [commitModelSelection, commitStatusSnapshot]
   );
 
   const inspect = useCallback(
@@ -647,8 +736,10 @@ export function NewAgentDialog({
     ) => {
       const token = ++inspectSequence.current;
       const forceRefresh = options?.refresh === true;
+      const silentIfCached = options?.silentIfCached === true;
       currentRuntimeId.current = target.runtimeId;
-      if (options?.silentIfCached !== true) {
+      currentRuntimeRef.current = target;
+      if (!silentIfCached) {
         setStatusLoading(true);
       }
       setStatusError(null);
@@ -659,9 +750,11 @@ export function NewAgentDialog({
           ...(forceRefresh ? ([{ refresh: true }] as const) : ([] as const))
         );
         if (
-          !mountedRef.current ||
-          token !== inspectSequence.current ||
-          currentRuntimeId.current !== target.runtimeId
+          !shouldCommitInspectResponse(target, token, next, {
+            ...(selectedProvider === undefined ? {} : { expectedProvider: selectedProvider }),
+            silentIfCached,
+            forceRefresh
+          })
         ) {
           return;
         }
@@ -675,14 +768,16 @@ export function NewAgentDialog({
         if (selectedProvider === undefined && resolvedProvider !== '' && next.auth?.providerId !== resolvedProvider) {
           const withAuth = await chatApi.nativeStatus(target.runtimeId, resolvedProvider);
           if (
-            !mountedRef.current ||
-            token !== inspectSequence.current ||
-            currentRuntimeId.current !== target.runtimeId
+            !shouldCommitInspectResponse(target, token, withAuth, {
+              expectedProvider: resolvedProvider,
+              silentIfCached,
+              forceRefresh: false
+            })
           ) {
             return;
           }
           notifyRuntimeStatusUpdated(withAuth);
-          setStatus(withAuth);
+          commitStatusSnapshot(withAuth);
         }
       } catch (inspectionError) {
         if (
@@ -692,13 +787,11 @@ export function NewAgentDialog({
         ) {
           return;
         }
-        if (options?.silentIfCached === true) {
+        if (silentIfCached) {
           return;
         }
-        setStatus(null);
-        setProviderId('');
-        setModelId('');
-        setEffort('');
+        commitStatusSnapshot(null);
+        commitModelSelection('', '', '');
         setStatusError(
           inspectionError instanceof Error ? inspectionError.message : String(inspectionError)
         );
@@ -712,7 +805,7 @@ export function NewAgentDialog({
         }
       }
     },
-    [applyResolvedStatus, notifyRuntimeStatusUpdated]
+    [applyResolvedStatus, commitModelSelection, commitStatusSnapshot, notifyRuntimeStatusUpdated, shouldCommitInspectResponse]
   );
 
   // When mount had a synchronous cached status whose default provider didn't match auth.providerId,
@@ -729,7 +822,7 @@ export function NewAgentDialog({
     const bgKey = `${initialRegistered.runtimeId}:${providerId}`;
     if (backgroundAuthKeyRef.current === bgKey) return;
     backgroundAuthKeyRef.current = bgKey;
-    void inspect(initialRegistered, providerId, { silentIfCached: true });
+    void inspect(initialRegistered, providerId, { preserveCurrent: true, silentIfCached: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -757,6 +850,7 @@ export function NewAgentDialog({
           setNotice(null);
           setLoginFallback(null);
           setRegisteringChoice(false);
+          currentRuntimeRef.current = registeredMatch;
           setRuntime(registeredMatch);
           currentRuntimeId.current = registeredMatch.runtimeId;
           if (cached !== undefined) {
@@ -765,10 +859,8 @@ export function NewAgentDialog({
               ...(options?.restoreDraft === true ? { restoreDraftKey: targetChoice.key } : {})
             });
           } else {
-            setStatus(null);
-            setProviderId('');
-            setModelId('');
-            setEffort('');
+            commitStatusSnapshot(null);
+            commitModelSelection('', '', '');
             setStatusLoading(true);
           }
         };
@@ -782,7 +874,10 @@ export function NewAgentDialog({
             resolvedProviderForBgInspect !== '' &&
             cached.auth?.providerId !== resolvedProviderForBgInspect
           ) {
-            void inspect(registeredMatch, resolvedProviderForBgInspect, { silentIfCached: true });
+            void inspect(registeredMatch, resolvedProviderForBgInspect, {
+              preserveCurrent: true,
+              silentIfCached: true
+            });
           }
           return;
         }
@@ -801,11 +896,10 @@ export function NewAgentDialog({
       // Passive unregistered discovery candidate: explicitly register first.
       setRegisteringChoice(true);
       setStatusLoading(true);
+      currentRuntimeRef.current = null;
       setRuntime(null);
-      setStatus(null);
-      setProviderId('');
-      setModelId('');
-      setEffort('');
+      commitStatusSnapshot(null);
+      commitModelSelection('', '', '');
       currentRuntimeId.current = null;
 
       try {
@@ -820,6 +914,7 @@ export function NewAgentDialog({
             `安装版本已从 ${targetChoice.version} 重新核对为 ${registered.version}；保留原安装登记。`
           );
         }
+        currentRuntimeRef.current = registered;
         setRuntime(registered);
         setRegisteringChoice(false);
         await inspect(registered, undefined, {
@@ -827,8 +922,9 @@ export function NewAgentDialog({
         });
       } catch (registrationError) {
         if (!mountedRef.current || selectSeq !== choiceSequence.current) return;
+        currentRuntimeRef.current = null;
         setRuntime(null);
-        setStatus(null);
+        commitStatusSnapshot(null);
         setRegisteringChoice(false);
         setStatusLoading(false);
         setStatusError(
@@ -836,7 +932,7 @@ export function NewAgentDialog({
         );
       }
     },
-    [applyResolvedStatus, busy, inspect, onRuntimeRegistered, runtimes]
+    [applyResolvedStatus, busy, commitModelSelection, commitStatusSnapshot, inspect, onRuntimeRegistered, runtimes]
   );
 
   useEffect(() => {
@@ -853,15 +949,14 @@ export function NewAgentDialog({
       choiceSequence.current += 1;
       inspectSequence.current += 1;
       currentRuntimeId.current = null;
+      currentRuntimeRef.current = null;
       setChoiceKey('');
       setRuntime(null);
-      setStatus(null);
+      commitStatusSnapshot(null);
       setRegisteringChoice(false);
       setStatusLoading(false);
       setStatusError(null);
-      setProviderId('');
-      setModelId('');
-      setEffort('');
+      commitModelSelection('', '', '');
       return;
     }
 
@@ -894,14 +989,8 @@ export function NewAgentDialog({
     ) {
       return;
     }
-    if (status !== null) {
-      const nextMs = Date.parse(rawCached.checkedAt);
-      const currMs = Date.parse(status.checkedAt);
-      if (Number.isFinite(nextMs) && Number.isFinite(currMs)) {
-        if (nextMs < currMs) return;
-      } else if (rawCached.checkedAt < status.checkedAt) {
-        return;
-      }
+    if (status !== null && isStrictlyOlderCheckedAt(rawCached.checkedAt, status.checkedAt)) {
+      return;
     }
     reconciledAppStatusRef.current = rawCached;
     inspectSequence.current += 1;
@@ -912,7 +1001,7 @@ export function NewAgentDialog({
         : applyResolvedStatus(runtime, rawCached, { preserveCurrent: true });
     if (resolvedProvider !== '' && rawCached.auth?.providerId !== resolvedProvider) {
       void inspect(runtime, resolvedProvider, {
-        ...(status !== null ? { preserveCurrent: true } : {}),
+        preserveCurrent: true,
         silentIfCached: true
       });
     }
@@ -1014,6 +1103,9 @@ export function NewAgentDialog({
       ? loginFallback
       : null;
   const loginOwned = providerId === '' || status?.auth?.providerId === providerId;
+  const ownedAuth = status !== null && loginOwned ? status.auth : undefined;
+  const ownedStatus =
+    status === null ? null : loginOwned ? status : { ...status, auth: undefined, login: undefined };
   const login = status?.login;
   const loginDisplay = selectedLoginFallback?.display ?? (loginOwned ? login?.display : undefined);
   const loginHint = selectedLoginFallback?.hint ?? (loginOwned ? login?.hint : undefined);
@@ -1647,9 +1739,8 @@ export function NewAgentDialog({
   const previewEffort = efforts.length > 0 && effort ? formatEffortLabel(effort) : undefined;
   const nativeAuthNeedsAttention =
     authMode === 'native_current' &&
-    status !== null &&
-    status.auth !== undefined &&
-    status.auth.status !== 'present';
+    ownedAuth !== undefined &&
+    ownedAuth.status !== 'present';
 
   const builderCarrierHint = (() => {
     if (effectiveBuilderCarrier === null) {
@@ -2293,14 +2384,26 @@ export function NewAgentDialog({
                           if (runtime === null) return;
                           const picked = pickDefaultRuntimeModel(status?.models ?? [], nextProvider);
                           setLoginFallback(null);
-                          setProviderId(nextProvider);
-                          setModelId(picked.model?.modelId ?? '');
-                          setEffort(picked.effort);
-                          void inspect(runtime, nextProvider);
+                          commitModelSelection(
+                            nextProvider,
+                            picked.model?.modelId ?? '',
+                            picked.effort
+                          );
+                          void inspect(runtime, nextProvider, {
+                            preserveCurrent: true,
+                            ...(status !== null ? { silentIfCached: true } : {})
+                          });
                         }}
                         onSelectModel={(nextModel) => {
-                          setModelId(nextModel.modelId);
-                          setEffort(reconcileEffortForModel(effort, nextModel));
+                          const nextEffort = reconcileEffortForModel(
+                            currentEffortRef.current,
+                            nextModel
+                          );
+                          commitModelSelection(
+                            currentProviderId.current,
+                            nextModel.modelId,
+                            nextEffort
+                          );
                         }}
                         emptyMessage={
                           status?.nativeStore?.status === 'ready'
@@ -2326,7 +2429,10 @@ export function NewAgentDialog({
                               ? {}
                               : { defaultEffort: selectedModel.defaultEffort })}
                             disabled={busy || writeUncertain !== null}
-                            onChange={setEffort}
+                            onChange={(nextEffort) => {
+                              currentEffortRef.current = nextEffort;
+                              setEffort(nextEffort);
+                            }}
                           />
                         </div>
                       ) : null}
@@ -2338,11 +2444,11 @@ export function NewAgentDialog({
                             <div className="create-account-bar__summary" role="status">
                               {authMode === 'native_current' ? (
                                 <>
-                                  <span>{authLabel(status, runtime.kind)}</span>
-                                  {status?.auth?.status === 'present' ? (
+                                  <span>{authLabel(ownedStatus, runtime.kind)}</span>
+                                  {ownedAuth?.status === 'present' ? (
                                     <StatusBadge tone="complete">可用</StatusBadge>
-                                  ) : status?.auth?.status === 'absent' ||
-                                    status?.auth?.status === 'invalid' ? (
+                                  ) : ownedAuth?.status === 'absent' ||
+                                    ownedAuth?.status === 'invalid' ? (
                                     <StatusBadge tone="attention">需登录</StatusBadge>
                                   ) : (
                                     <StatusBadge tone="neutral">未确认</StatusBadge>
@@ -2381,14 +2487,14 @@ export function NewAgentDialog({
                             ) : null}
                           </div>
 
-                          {nativeAuthNeedsAttention && status?.auth?.status === 'absent' ? (
+                          {nativeAuthNeedsAttention && ownedAuth?.status === 'absent' ? (
                             <div className="config-notice" role="status">
                               <Terminal size={15} aria-hidden="true" />
-                              {status.auth.reasonCode === 'native_provider_env_missing' ? (
+                              {ownedAuth.reasonCode === 'native_provider_env_missing' ? (
                                 <span>
                                   当前宿主未提供环境变量{' '}
-                                  {status.auth.requiredEnvKey ? (
-                                    <code>{status.auth.requiredEnvKey}</code>
+                                  {ownedAuth.requiredEnvKey ? (
+                                    <code>{ownedAuth.requiredEnvKey}</code>
                                   ) : null}
                                   。请在宿主环境中配置后重新检查。
                                 </span>
@@ -2397,7 +2503,7 @@ export function NewAgentDialog({
                                   <span>需要在终端完成官方登录，工作台不会收集账号密码。</span>
                                   {loginDisplay ? <code>{loginDisplay}</code> : null}
                                   {loginHint ? <span>{loginHint}</span> : null}
-                                  {login ? loginHandoffButton(providerId, true) : null}
+                                  {loginOwned && login ? loginHandoffButton(providerId, true) : null}
                                 </>
                               )}
                               <button
@@ -2410,20 +2516,20 @@ export function NewAgentDialog({
                                   })
                                 }
                               >
-                                {status.auth.reasonCode === 'native_provider_env_missing'
+                                {ownedAuth.reasonCode === 'native_provider_env_missing'
                                   ? '重新检查'
                                   : '已登录，重新检查'}
                               </button>
                             </div>
                           ) : null}
 
-                          {nativeAuthNeedsAttention && status?.auth?.status === 'invalid' ? (
+                          {nativeAuthNeedsAttention && ownedAuth?.status === 'invalid' ? (
                             <div className="config-notice" role="status">
                               <AlertTriangle size={15} aria-hidden="true" />
                               <span>本机登录需要重新认证；完成官方登录后重新检查。</span>
                               {loginDisplay ? <code>{loginDisplay}</code> : null}
                               {loginHint ? <span>{loginHint}</span> : null}
-                              {login ? loginHandoffButton(providerId, true) : null}
+                              {loginOwned && login ? loginHandoffButton(providerId, true) : null}
                               <button
                                 type="button"
                                 className="quiet-button"
@@ -2439,12 +2545,12 @@ export function NewAgentDialog({
                             </div>
                           ) : null}
 
-                          {nativeAuthNeedsAttention && status?.auth?.status === 'unknown' ? (
+                          {nativeAuthNeedsAttention && ownedAuth?.status === 'unknown' ? (
                             <div className="config-notice" role="status">
                               <AlertTriangle size={15} aria-hidden="true" />
                               <span>无法确认本机账号状态；不会把它当作未登录要求新密钥。</span>
                               {loginDisplay ? <code>{loginDisplay}</code> : null}
-                              {login ? loginHandoffButton(providerId, false) : null}
+                              {loginOwned && login ? loginHandoffButton(providerId, false) : null}
                               <button
                                 type="button"
                                 className="quiet-button"
@@ -2460,7 +2566,7 @@ export function NewAgentDialog({
                             </div>
                           ) : null}
 
-                          {authMode === 'native_current' && status?.auth === undefined ? (
+                          {authMode === 'native_current' && ownedAuth === undefined ? (
                             <div className="config-notice" role="status">
                               <span>缺少该 Provider 的账号状态，请点击重新检查。</span>
                             </div>

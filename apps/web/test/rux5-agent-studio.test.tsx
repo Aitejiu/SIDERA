@@ -1311,4 +1311,287 @@ describe('RUX-5 Agent Studio', () => {
     await user.click(screen.getByRole('button', { name: '刷新模型目录' }));
     await waitFor(() => expect(settingsOnStatusUpdated).toHaveBeenCalledTimes(1));
   });
+
+  it('RUX5-R2-04 (Post-R3 regression): drops stale RoleSettings/NewAgentDialog provider responses and preserves user model/effort edits made during silent revalidation', async () => {
+    const user = userEvent.setup();
+    const createDeferred = <T,>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+
+    // Part A: RoleSettings late providerA response must NOT overwrite newer T2 snapshot OR user's switch to providerB
+    const multiProviderT1: RuntimeNativeStatus = {
+      ...codexStatus,
+      checkedAt: '2026-12-05T01:00:00.000Z',
+      models: [
+        {
+          providerId: 'openai',
+          modelId: 'gpt-6.2-sol',
+          displayName: 'GPT 6.2 Sol (T1)',
+          isDefault: true,
+          efforts: ['medium', 'high'],
+          defaultEffort: 'medium'
+        },
+        {
+          providerId: 'openrouter',
+          modelId: 'gpt-6.2-or',
+          displayName: 'GPT 6.2 OpenRouter',
+          isDefault: false,
+          efforts: ['low', 'high'],
+          defaultEffort: 'low'
+        }
+      ],
+      auth: { providerId: 'other-provider', status: 'absent', reasonCode: 'auth_absent' }
+    };
+    const multiProviderT2: RuntimeNativeStatus = {
+      ...multiProviderT1,
+      checkedAt: '2026-12-05T02:00:00.000Z',
+      models: [
+        ...multiProviderT1.models,
+        {
+          providerId: 'openai',
+          modelId: 'gpt-6.2-sol-v2',
+          displayName: 'GPT 6.2 Sol V2 (T2)',
+          isDefault: false,
+          efforts: ['medium', 'high'],
+          defaultEffort: 'medium'
+        }
+      ],
+      auth: { providerId: 'openai', status: 'present', reasonCode: 'native_account_present' }
+    };
+    const staleLateT1OpenAi: RuntimeNativeStatus = {
+      ...multiProviderT1,
+      checkedAt: '2026-12-05T01:00:00.000Z',
+      auth: { providerId: 'openai', status: 'absent', reasonCode: 'auth_absent' }
+    };
+
+    const settingsCfg: RuntimeConfigSummary = {
+      ...baseConfig,
+      runtimeId: codexRuntime.runtimeId,
+      model: { providerId: 'openai', modelId: 'gpt-6.2-sol' },
+      thinking: { variant: 'medium' }
+    };
+    const settingsRole: RoleSummary = {
+      roleId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1',
+      name: 'Post-R3 竞态角色',
+      description: '',
+      instructions: '',
+      revision: 1,
+      archived: false,
+      runtimeConfigId: settingsCfg.runtimeConfigId,
+      resources: [],
+      runnable: true,
+      missing: []
+    };
+
+    const pendingRoleAuth = createDeferred<RuntimeNativeStatus>();
+    api.nativeStatus.mockReturnValueOnce(pendingRoleAuth.promise);
+    const onSettingsStatusUpdated = vi.fn();
+
+    const roleView = render(
+      <RoleSettings
+        role={settingsRole}
+        roles={[settingsRole]}
+        configs={[settingsCfg]}
+        runtimes={[codexRuntime]}
+        runtimeStatuses={{ [codexRuntime.runtimeId]: multiProviderT1 }}
+        onRuntimeStatusUpdated={onSettingsStatusUpdated}
+        credentials={[]}
+        onChanged={() => undefined}
+      />
+    );
+    await waitFor(() => expect(api.nativeStatus).toHaveBeenCalledWith(codexRuntime.runtimeId, 'openai'));
+
+    // Newer T2 arrives from App while old openai auth query is still pending
+    roleView.rerender(
+      <RoleSettings
+        role={settingsRole}
+        roles={[settingsRole]}
+        configs={[settingsCfg]}
+        runtimes={[codexRuntime]}
+        runtimeStatuses={{ [codexRuntime.runtimeId]: multiProviderT2 }}
+        onRuntimeStatusUpdated={onSettingsStatusUpdated}
+        credentials={[]}
+        onChanged={() => undefined}
+      />
+    );
+    await waitFor(() => expect(screen.getByRole('option', { name: /GPT 6\.2 Sol V2 \(T2\)/ })).toBeVisible());
+
+    // Settle old pending T1 response -> must be discarded cleanly (T2 remains and T1 not published)
+    pendingRoleAuth.resolve(staleLateT1OpenAi);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(screen.getByRole('option', { name: /GPT 6\.2 Sol V2 \(T2\)/ })).toBeVisible();
+    expect(onSettingsStatusUpdated).not.toHaveBeenCalledWith(staleLateT1OpenAi);
+
+    // Part B: Switch RoleSettings provider to openrouter while a provider probe for openai is pending
+    const pendingSwitchAuth = createDeferred<RuntimeNativeStatus>();
+    const openRouterT3: RuntimeNativeStatus = {
+      ...multiProviderT2,
+      checkedAt: '2026-12-05T03:00:00.000Z',
+      auth: { providerId: 'openrouter', status: 'present', reasonCode: 'native_account_present' }
+    };
+    api.nativeStatus
+      .mockReturnValueOnce(pendingSwitchAuth.promise)
+      .mockResolvedValueOnce(openRouterT3);
+    const olderT2ForMismatch: RuntimeNativeStatus = {
+      ...multiProviderT2,
+      checkedAt: '2026-12-05T02:30:00.000Z',
+      auth: { providerId: 'openai', status: 'present', reasonCode: 'native_account_present' }
+    };
+    // Trigger background fetch when auth.providerId !== 'openai' via provider switch back & forth
+    const providerGroup = screen.getByRole('radiogroup', { name: 'Provider' });
+    await user.click(within(providerGroup).getByRole('radio', { name: /openrouter/i }));
+    await waitFor(() =>
+      expect(within(providerGroup).getByRole('radio', { name: /openrouter/i })).toHaveAttribute(
+        'aria-checked',
+        'true'
+      )
+    );
+    await user.click(within(providerGroup).getByRole('radio', { name: /^openai/i }));
+    await user.click(within(providerGroup).getByRole('radio', { name: /openrouter/i }));
+    pendingSwitchAuth.resolve(olderT2ForMismatch);
+    await waitFor(() => expect(screen.getByRole('option', { name: /GPT 6\.2 OpenRouter/ })).toHaveAttribute('aria-selected', 'true'));
+    expect(onSettingsStatusUpdated).not.toHaveBeenCalledWith(olderT2ForMismatch);
+    roleView.unmount();
+
+    // Part C: NewAgentDialog keeps user's manual M2 + high selection made while silent background inspect is pending
+    // AND ignores stale T1 response after newer T2 arrives
+    clearAllDrafts();
+    api.nativeStatus.mockReset();
+    const pendingDialogBg = createDeferred<RuntimeNativeStatus>();
+    const dialogT1: RuntimeNativeStatus = {
+      runtimeId: codexRuntime.runtimeId,
+      executablePath: codexRuntime.executablePath,
+      executableVersion: codexRuntime.version,
+      checkedAt: '2026-12-05T01:00:00.000Z',
+      nativeStore: { status: 'ready' },
+      models: [
+        {
+          providerId: 'openai',
+          modelId: 'gpt-m1',
+          displayName: 'Model M1 Default',
+          isDefault: true,
+          efforts: ['low', 'medium', 'high'],
+          defaultEffort: 'medium'
+        },
+        {
+          providerId: 'openai',
+          modelId: 'gpt-m2',
+          displayName: 'Model M2 Custom',
+          isDefault: false,
+          efforts: ['low', 'medium', 'high'],
+          defaultEffort: 'medium'
+        },
+        {
+          providerId: 'openrouter',
+          modelId: 'gpt-or',
+          displayName: 'Model OpenRouter',
+          isDefault: false
+        }
+      ],
+      auth: { providerId: 'other-provider', status: 'absent', reasonCode: 'auth_absent' }
+    };
+    const dialogT1Resolved: RuntimeNativeStatus = {
+      ...dialogT1,
+      checkedAt: '2026-12-05T01:00:00.000Z',
+      auth: { providerId: 'openai', status: 'present', reasonCode: 'native_account_present' }
+    };
+
+    api.nativeStatus.mockReturnValueOnce(pendingDialogBg.promise);
+    const onDialogStatusUpdated = vi.fn();
+    const dialogView = render(
+      <NewAgentDialog
+        runtimes={[codexRuntime]}
+        runtimeStatuses={{ [codexRuntime.runtimeId]: dialogT1 }}
+        onRuntimeStatusUpdated={onDialogStatusUpdated}
+        resources={[]}
+        discovery={emptyDiscovery}
+        discoveryLoading={false}
+        discoveryError={null}
+        credentials={[]}
+        onClose={() => undefined}
+        onCreated={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onRuntimeRegistered={() => undefined}
+        onOpenConnections={() => undefined}
+        onOpenRuntimes={() => undefined}
+        onOpenRuntimeConfigs={() => undefined}
+      />
+    );
+    await waitFor(() => expect(api.nativeStatus).toHaveBeenCalledWith(codexRuntime.runtimeId, 'openai'));
+    expect(screen.getByRole('option', { name: /Model M1 Default/ })).toHaveAttribute('aria-selected', 'true');
+
+    // User manually switches to Model M2 Custom + high effort WHILE silent background probe is pending
+    await user.click(screen.getByRole('option', { name: /Model M2 Custom/ }));
+    await user.click(screen.getByRole('radio', { name: /高.*high/ }));
+    expect(screen.getByRole('option', { name: /Model M2 Custom/ })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('radio', { name: /高.*high/ })).toHaveAttribute('aria-checked', 'true');
+
+    // Now delayed background response resolves -> MUST preserve M2 + high!
+    pendingDialogBg.resolve(dialogT1Resolved);
+    await waitFor(() => expect(onDialogStatusUpdated).toHaveBeenCalledWith(dialogT1Resolved));
+    expect(screen.getByRole('option', { name: /Model M2 Custom/ })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('radio', { name: /高.*high/ })).toHaveAttribute('aria-checked', 'true');
+
+    // Part D: When newer T2 arrives while an older non-refresh inspect is in flight, stale T1 is dropped
+    onDialogStatusUpdated.mockClear();
+    const pendingSuperseded = createDeferred<RuntimeNativeStatus>();
+    api.nativeStatus.mockReturnValueOnce(pendingSuperseded.promise);
+    const dialogProviderGroup = screen.getByRole('radiogroup', { name: 'Provider' });
+    await user.click(within(dialogProviderGroup).getByRole('radio', { name: /openrouter/i }));
+    await waitFor(() => expect(api.nativeStatus).toHaveBeenCalledWith(codexRuntime.runtimeId, 'openrouter'));
+    const dialogT2Newer: RuntimeNativeStatus = {
+      ...dialogT1Resolved,
+      checkedAt: '2026-12-05T04:00:00.000Z',
+      models: [
+        ...dialogT1Resolved.models,
+        {
+          providerId: 'openai',
+          modelId: 'gpt-m3-t2',
+          displayName: 'Model M3 T2',
+          isDefault: false,
+          efforts: ['medium', 'high'],
+          defaultEffort: 'medium'
+        }
+      ]
+    };
+    const olderT1Stale: RuntimeNativeStatus = {
+      ...dialogT1Resolved,
+      checkedAt: '2026-12-05T01:05:00.000Z',
+      auth: { providerId: 'openrouter', status: 'absent', reasonCode: 'auth_absent' }
+    };
+    await user.click(within(dialogProviderGroup).getByRole('radio', { name: /^openai/i }));
+    await user.click(screen.getByRole('option', { name: /Model M2 Custom/ }));
+    dialogView.rerender(
+      <NewAgentDialog
+        runtimes={[codexRuntime]}
+        runtimeStatuses={{ [codexRuntime.runtimeId]: dialogT2Newer }}
+        onRuntimeStatusUpdated={onDialogStatusUpdated}
+        resources={[]}
+        discovery={emptyDiscovery}
+        discoveryLoading={false}
+        discoveryError={null}
+        credentials={[]}
+        onClose={() => undefined}
+        onCreated={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onRuntimeRegistered={() => undefined}
+        onOpenConnections={() => undefined}
+        onOpenRuntimes={() => undefined}
+        onOpenRuntimeConfigs={() => undefined}
+      />
+    );
+    await waitFor(() => expect(screen.getByRole('option', { name: /Model M3 T2/ })).toBeVisible());
+    pendingSuperseded.resolve(olderT1Stale);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(screen.getByRole('option', { name: /Model M3 T2/ })).toBeVisible();
+    expect(screen.getByRole('option', { name: /Model M2 Custom/ })).toHaveAttribute('aria-selected', 'true');
+    expect(onDialogStatusUpdated).not.toHaveBeenCalledWith(olderT1Stale);
+    dialogView.unmount();
+  });
 });

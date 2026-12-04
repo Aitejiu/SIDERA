@@ -1,4 +1,15 @@
 import { execFile, spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync
+} from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
@@ -55,29 +66,41 @@ export interface OarSessionOpenContext extends Partial<SessionOpenContext> {
   readonly signal?: AbortSignal;
   /** True for verification-only Codex/Claude opens (`moveSessionForAttempt`/`verifyMove`/`reconcileSession`). */
   readonly verificationReadOnly?: boolean;
-  /** True for read-only AI Builder sessions (disables Codex host MCP servers & forces read-only sandbox). */
+  /** True for read-only AI Builder sessions (uses isolated Codex home + read-only sandbox / Claude plan exclusion). */
   readonly builderReadOnly?: boolean;
+  /** Explicit per-scope isolated CODEX_HOME directory for Codex builder sessions. */
+  readonly builderCodexHome?: string;
+  /** Whether Codex builder isolation may copy host native `auth.json` and whitelisted provider routing (`false` for `workbench_credential`). */
+  readonly builderCopyNativeAuth?: boolean;
   /** True when Claude/Qoder MCP config contains credentials and MUST use strict zero-file-fallback FIFO handoff. */
   readonly strictMcpFifoRequired?: boolean;
 }
 
-export interface CodexMcpIsolationQuery {
+export interface CodexBuilderRoutingQuery {
   readonly command: string;
   readonly cwd: string;
   readonly env?: Readonly<Record<string, string | null>>;
   readonly signal?: AbortSignal;
 }
 
-export type CodexMcpServerNamesReader = (
-  query: CodexMcpIsolationQuery
-) => Promise<readonly string[]>;
+export interface CodexBuilderRoutingConfig {
+  readonly scalars: Readonly<Record<string, string>>;
+  readonly modelProviders: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+  readonly sensitiveValues: readonly string[];
+}
+
+export type CodexBuilderRoutingReader = (
+  query: CodexBuilderRoutingQuery
+) => Promise<Readonly<Record<string, unknown>>>;
 
 export interface DefaultOarRuntimeAdapterOptions {
   readonly makeFifo?: MakeFifoFn;
   /** Optional test seam for observing/injecting Pi RPC subprocess spawning. */
   readonly spawnPiRpc?: typeof spawn;
-  /** Optional test seam for enumerating host-inherited Codex MCP server names before builder opens. */
-  readonly readCodexMcpServerNames?: CodexMcpServerNamesReader;
+  /** Optional root directory for synthesized Codex builder isolated `CODEX_HOME` when caller omits `context.builderCodexHome`. */
+  readonly builderCodexHomeRoot?: string;
+  /** Optional test seam for returning raw `config/read.result.config` objects before materializing controlled `CODEX_HOME`. */
+  readonly readCodexBuilderConfig?: CodexBuilderRoutingReader;
 }
 
 export type OarModelInputModality = 'text' | 'image';
@@ -454,14 +477,16 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
   readonly #runtimeCache = new Map<string, Promise<Runtime>>();
   readonly #makeFifo: MakeFifoFn | undefined;
   readonly #spawnPiRpc: typeof spawn | undefined;
-  readonly #readCodexMcpServerNames: CodexMcpServerNamesReader | undefined;
+  readonly #builderCodexHomeRoot: string | undefined;
+  readonly #readCodexBuilderConfig: CodexBuilderRoutingReader | undefined;
   readonly #pendingReleases = new Set<Promise<void>>();
   #releaseFailure: unknown = undefined;
 
   constructor(options: DefaultOarRuntimeAdapterOptions = {}) {
     this.#makeFifo = options.makeFifo;
     this.#spawnPiRpc = options.spawnPiRpc;
-    this.#readCodexMcpServerNames = options.readCodexMcpServerNames;
+    this.#builderCodexHomeRoot = options.builderCodexHomeRoot;
+    this.#readCodexBuilderConfig = options.readCodexBuilderConfig;
   }
 
   #trackLateRelease(
@@ -619,61 +644,41 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
     let effectiveOptions: SessionOptions = options;
     let sensitiveValues: readonly string[] = extractProxySensitiveValues(options.env);
     if (kind === 'codex' && context?.builderReadOnly === true) {
-      let mcpNames: readonly string[];
-      try {
-        if (this.#readCodexMcpServerNames !== undefined) {
-          mcpNames = await this.#readCodexMcpServerNames({
-            command: command ?? 'codex',
-            cwd: options.cwd,
-            ...(options.env === undefined ? {} : { env: options.env }),
-            ...(signal === undefined ? {} : { signal })
-          });
-        } else {
-          if (command === undefined) {
-            throw new RuntimeModuleError(
-              'runtime_unavailable',
-              'Failed to inspect Codex host MCP configuration for read-only builder isolation.',
-              'builder_readonly_isolation_failed'
-            );
-          }
-          mcpNames = await inspectCodexMcpServerNames({
-            command,
-            cwd: options.cwd,
-            ...(options.env === undefined ? {} : { env: options.env }),
-            ...(signal === undefined ? {} : { signal })
-          });
-        }
-        if (!Array.isArray(mcpNames) || !mcpNames.every((name) => typeof name === 'string')) {
-          throw new RuntimeModuleError(
-            'runtime_unavailable',
-            'Failed to inspect Codex host MCP configuration for read-only builder isolation.',
-            'builder_readonly_isolation_failed'
-          );
-        }
-      } catch (error) {
-        if (
-          error instanceof RuntimeModuleError &&
-          error.reasonCode === 'builder_readonly_isolation_failed'
-        ) {
-          throw error;
-        }
-        throw new RuntimeModuleError(
-          'runtime_unavailable',
-          'Failed to inspect Codex host MCP configuration for read-only builder isolation.',
-          'builder_readonly_isolation_failed'
-        );
+      const isolation = await prepareIsolatedCodexBuilderHome({
+        command,
+        cwd: options.cwd,
+        ...(effectiveOptions.env === undefined ? {} : { env: effectiveOptions.env }),
+        ...(context.builderCodexHome === undefined
+          ? {}
+          : { builderCodexHome: context.builderCodexHome }),
+        ...(this.#builderCodexHomeRoot === undefined
+          ? {}
+          : { defaultHomeRoot: this.#builderCodexHomeRoot }),
+        copyNativeAuth: context.builderCopyNativeAuth !== false,
+        ...(signal === undefined ? {} : { signal }),
+        ...(this.#readCodexBuilderConfig === undefined
+          ? {}
+          : { readCodexBuilderConfig: this.#readCodexBuilderConfig })
+      });
+      if (isolation.sensitiveValues.length > 0) {
+        sensitiveValues = [...isolation.sensitiveValues, ...sensitiveValues];
       }
-
-      const uniqueNames = [...new Set(mcpNames)];
-      if (uniqueNames.length > 0) {
-        const mcpDisableOverride = `mcp_servers={${uniqueNames
-          .map((name) => `${JSON.stringify(name)}={enabled=false}`)
-          .join(',')}}`;
-        effectiveOptions = {
-          ...effectiveOptions,
-          launchArgs: [...(effectiveOptions.launchArgs ?? []), '-c', mcpDisableOverride]
-        };
-      }
+      effectiveOptions = {
+        ...effectiveOptions,
+        env: {
+          ...(effectiveOptions.env ?? {}),
+          CODEX_HOME: isolation.builderCodexHome
+        },
+        launchArgs: [
+          ...(effectiveOptions.launchArgs ?? []),
+          '-c',
+          'features.plugins=false',
+          '-c',
+          'project_root_markers=[]',
+          '-c',
+          'mcp_servers={}'
+        ]
+      };
     }
 
     if (
@@ -1402,8 +1407,336 @@ async function enrichPiListModelsResult(
 
 const CODEX_MCP_INSPECTION_TIMEOUT_MS = 5_000;
 
+const CODEX_BUILDER_TOP_SCALAR_KEYS = [
+  'model_provider',
+  'openai_base_url',
+  'chatgpt_base_url',
+  'forced_chatgpt_workspace_id',
+  'forced_login_method',
+  'cli_auth_credentials_store',
+  'service_tier'
+] as const;
+
+const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const DISALLOWED_TOML_STRING_CONTROL_CHARS = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/u;
+const TOML_BARE_KEY_PATTERN = /^[A-Za-z0-9_-]+$/u;
+
+function isolationFailedError(message: string): RuntimeModuleError {
+  return new RuntimeModuleError(
+    'runtime_unavailable',
+    message,
+    'builder_readonly_isolation_failed'
+  );
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function sha256Hex(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function formatTomlString(value: string, label: string): string {
+  if (DISALLOWED_TOML_STRING_CONTROL_CHARS.test(value)) {
+    throw isolationFailedError(
+      `Invalid control characters encountered while serializing Codex builder ${label}.`
+    );
+  }
+  return JSON.stringify(value);
+}
+
+function formatTomlKey(key: string): string {
+  if (key === '' || FORBIDDEN_RECORD_KEYS.has(key) || DISALLOWED_TOML_STRING_CONTROL_CHARS.test(key)) {
+    throw isolationFailedError('Encountered unsafe key while serializing Codex builder config.');
+  }
+  return TOML_BARE_KEY_PATTERN.test(key) ? key : JSON.stringify(key);
+}
+
+function errorCode(error: unknown): string | undefined {
+  return typeof error === 'object' && error !== null && 'code' in error
+    ? String((error as { code?: unknown }).code)
+    : undefined;
+}
+
+/**
+ * Ensures `<builderCodexHome>` and its direct container directory are real,
+ * non-symlink `0o700` directories; fails closed if either is a symlink or file.
+ */
+function ensureSafeCodexBuilderDirectory(builderCodexHome: string): void {
+  const parentDir = path.dirname(builderCodexHome);
+  const resolvedTmp = path.resolve(os.tmpdir());
+  const dirsToVerify = [
+    { dirPath: parentDir, enforceChmod: parentDir !== resolvedTmp && path.dirname(resolvedTmp) !== parentDir },
+    { dirPath: builderCodexHome, enforceChmod: true }
+  ];
+  for (const { dirPath, enforceChmod } of dirsToVerify) {
+    let existed = true;
+    let existingUid: number | undefined;
+    try {
+      const existingStat = lstatSync(dirPath);
+      if (existingStat.isSymbolicLink() || !existingStat.isDirectory()) {
+        throw isolationFailedError(
+          `Codex builder home directory '${dirPath}' is a symlink or non-directory.`
+        );
+      }
+      existingUid = existingStat.uid;
+    } catch (error) {
+      if (
+        error instanceof RuntimeModuleError &&
+        error.reasonCode === 'builder_readonly_isolation_failed'
+      ) {
+        throw error;
+      }
+      if (errorCode(error) !== 'ENOENT') {
+        throw isolationFailedError(
+          `Unable to verify Codex builder home directory '${dirPath}'.`
+        );
+      }
+      existed = false;
+    }
+    if (!existed) {
+      try {
+        mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+      } catch {
+        throw isolationFailedError(
+          `Unable to create Codex builder home directory '${dirPath}'.`
+        );
+      }
+    }
+    let afterStat;
+    try {
+      afterStat = lstatSync(dirPath);
+    } catch {
+      throw isolationFailedError(`Unable to stat Codex builder home directory '${dirPath}'.`);
+    }
+    if (afterStat.isSymbolicLink() || !afterStat.isDirectory()) {
+      throw isolationFailedError(
+        `Codex builder home directory '${dirPath}' became a symlink or non-directory.`
+      );
+    }
+    const uidMatches =
+      typeof process.getuid !== 'function' || afterStat.uid === process.getuid();
+    if (enforceChmod && (!existed || existingUid === undefined || uidMatches)) {
+      try {
+        chmodSync(dirPath, 0o700);
+      } catch {
+        throw isolationFailedError(
+          `Unable to enforce 0o700 permissions on Codex builder home directory '${dirPath}'.`
+        );
+      }
+    }
+  }
+}
+
+function assertDestinationNotSymlink(destPath: string, label: string): void {
+  try {
+    const st = lstatSync(destPath);
+    if (st.isSymbolicLink() || st.isDirectory()) {
+      throw isolationFailedError(`Controlled Codex builder ${label} target is unsafe (symlink/directory).`);
+    }
+  } catch (error) {
+    if (
+      error instanceof RuntimeModuleError &&
+      error.reasonCode === 'builder_readonly_isolation_failed'
+    ) {
+      throw error;
+    }
+    if (errorCode(error) !== 'ENOENT') {
+      throw isolationFailedError(`Unable to inspect Codex builder ${label} destination.`);
+    }
+  }
+}
+
+function atomicWritePrivateFile(destPath: string, content: string | Buffer, label: string): void {
+  assertDestinationNotSymlink(destPath, label);
+  const tmpPath = path.join(path.dirname(destPath), `.${path.basename(destPath)}.tmp-${randomUUID()}`);
+  try {
+    writeFileSync(tmpPath, content, { encoding: typeof content === 'string' ? 'utf8' : undefined, mode: 0o600, flag: 'wx' });
+    chmodSync(tmpPath, 0o600);
+    assertDestinationNotSymlink(destPath, label);
+    renameSync(tmpPath, destPath);
+    chmodSync(destPath, 0o600);
+  } catch (error) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Ignore temp file cleanup failure.
+    }
+    if (
+      error instanceof RuntimeModuleError &&
+      error.reasonCode === 'builder_readonly_isolation_failed'
+    ) {
+      throw error;
+    }
+    throw isolationFailedError(`Failed writing controlled Codex builder ${label}.`);
+  }
+}
+
+function removeStaleNonSymlinkFile(filePath: string, label: string): void {
+  try {
+    const st = lstatSync(filePath);
+    if (st.isSymbolicLink() || st.isDirectory()) {
+      throw isolationFailedError(`Controlled Codex builder ${label} target is unsafe (symlink/directory).`);
+    }
+    unlinkSync(filePath);
+  } catch (error) {
+    if (
+      error instanceof RuntimeModuleError &&
+      error.reasonCode === 'builder_readonly_isolation_failed'
+    ) {
+      throw error;
+    }
+    if (errorCode(error) !== 'ENOENT') {
+      throw isolationFailedError(`Failed cleaning stale Codex builder ${label}.`);
+    }
+  }
+}
+
+function extractWhitelistedCodexRouting(rawConfig: unknown): CodexBuilderRoutingConfig {
+  if (!isPlainRecord(rawConfig)) {
+    throw isolationFailedError(
+      'Failed to inspect Codex host MCP configuration for read-only builder isolation.'
+    );
+  }
+  const scalars: Record<string, string> = {};
+  for (const key of CODEX_BUILDER_TOP_SCALAR_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(rawConfig, key)) continue;
+    const rawVal = rawConfig[key];
+    if (rawVal === undefined || rawVal === null) continue;
+    if (typeof rawVal !== 'string') {
+      throw isolationFailedError(`Codex routing field '${key}' must be a string.`);
+    }
+    if (DISALLOWED_TOML_STRING_CONTROL_CHARS.test(rawVal)) {
+      throw isolationFailedError(`Codex routing field '${key}' contains invalid control characters.`);
+    }
+    scalars[key] = rawVal;
+  }
+
+  const sensitiveValues: string[] = [];
+  const rawProviders = rawConfig.model_providers;
+  const modelProviders: Record<string, Record<string, unknown>> = {};
+  if (rawProviders !== undefined && rawProviders !== null) {
+    if (!isPlainRecord(rawProviders)) {
+      throw isolationFailedError('Codex config.model_providers must be an object table.');
+    }
+    for (const [providerName, providerEntry] of Object.entries(rawProviders)) {
+      if (providerEntry === undefined || providerEntry === null) continue;
+      formatTomlKey(providerName);
+      if (!isPlainRecord(providerEntry)) {
+        throw isolationFailedError(`Codex model_providers['${providerName}'] must be an object table.`);
+      }
+      const sanitizedEntry: Record<string, unknown> = {};
+      for (const [fieldKey, fieldValue] of Object.entries(providerEntry)) {
+        if (fieldValue === undefined || fieldValue === null) continue;
+        formatTomlKey(fieldKey);
+        if (typeof fieldValue === 'string') {
+          formatTomlString(fieldValue, fieldKey);
+          sanitizedEntry[fieldKey] = fieldValue;
+          if (fieldValue !== '' && /(?:token|secret|password|api_key|bearer)/iu.test(fieldKey)) {
+            sensitiveValues.push(fieldValue);
+          }
+          continue;
+        }
+        if (typeof fieldValue === 'number') {
+          if (!Number.isFinite(fieldValue)) {
+            throw isolationFailedError(`Non-finite numeric value in Codex model_providers['${providerName}'].${fieldKey}.`);
+          }
+          sanitizedEntry[fieldKey] = fieldValue;
+          continue;
+        }
+        if (typeof fieldValue === 'boolean') {
+          sanitizedEntry[fieldKey] = fieldValue;
+          continue;
+        }
+        if (Array.isArray(fieldValue)) {
+          const items: string[] = [];
+          for (const item of fieldValue) {
+            if (typeof item !== 'string') {
+              throw isolationFailedError(
+                `Array elements in Codex model_providers['${providerName}'].${fieldKey} must be strings.`
+              );
+            }
+            formatTomlString(item, `${fieldKey}[]`);
+            items.push(item);
+          }
+          sanitizedEntry[fieldKey] = items;
+          continue;
+        }
+        if (isPlainRecord(fieldValue)) {
+          const flatTable: Record<string, string> = {};
+          for (const [subKey, subVal] of Object.entries(fieldValue)) {
+            if (subVal === undefined || subVal === null) continue;
+            formatTomlKey(subKey);
+            if (typeof subVal !== 'string') {
+              throw isolationFailedError(
+                `Nested inline table value in Codex model_providers['${providerName}'].${fieldKey}.${subKey} must be a string.`
+              );
+            }
+            formatTomlString(subVal, `${fieldKey}.${subKey}`);
+            flatTable[subKey] = subVal;
+            if (
+              subVal !== '' &&
+              (fieldKey === 'http_headers' || /(?:token|secret|password|api_key|auth)/iu.test(subKey))
+            ) {
+              sensitiveValues.push(subVal);
+            }
+          }
+          sanitizedEntry[fieldKey] = flatTable;
+          continue;
+        }
+        throw isolationFailedError(
+          `Unsupported structure in Codex model_providers['${providerName}'].${fieldKey}.`
+        );
+      }
+      modelProviders[providerName] = sanitizedEntry;
+    }
+  }
+
+  return { scalars, modelProviders, sensitiveValues };
+}
+
+function serializeCodexBuilderToml(routing: CodexBuilderRoutingConfig): string {
+  const lines: string[] = [
+    'sandbox_mode = "read-only"',
+    'approval_policy = "never"',
+    'project_root_markers = []'
+  ];
+
+  for (const key of CODEX_BUILDER_TOP_SCALAR_KEYS) {
+    const val = routing.scalars[key];
+    if (val !== undefined) {
+      lines.push(`${key} = ${formatTomlString(val, key)}`);
+    }
+  }
+
+  lines.push('', '[features]', 'plugins = false', 'memories = false', '', '[mcp_servers]', '', '[plugins]');
+
+  for (const [providerName, entry] of Object.entries(routing.modelProviders)) {
+    lines.push('', `[model_providers.${formatTomlKey(providerName)}]`);
+    for (const [fieldKey, fieldValue] of Object.entries(entry)) {
+      const k = formatTomlKey(fieldKey);
+      if (typeof fieldValue === 'string') {
+        lines.push(`${k} = ${formatTomlString(fieldValue, fieldKey)}`);
+      } else if (typeof fieldValue === 'number') {
+        lines.push(`${k} = ${String(fieldValue)}`);
+      } else if (typeof fieldValue === 'boolean') {
+        lines.push(`${k} = ${fieldValue ? 'true' : 'false'}`);
+      } else if (Array.isArray(fieldValue)) {
+        const serializedItems = (fieldValue as readonly string[]).map((item) =>
+          formatTomlString(item, `${fieldKey}[]`)
+        );
+        lines.push(`${k} = [${serializedItems.join(', ')}]`);
+      } else if (isPlainRecord(fieldValue)) {
+        const pairs = Object.entries(fieldValue as Record<string, string>).map(
+          ([subKey, subVal]) => `${formatTomlKey(subKey)} = ${formatTomlString(subVal, `${fieldKey}.${subKey}`)}`
+        );
+        lines.push(`${k} = { ${pairs.join(', ')} }`);
+      }
+    }
+  }
+
+  return `${lines.join('\n')}\n`;
 }
 
 function buildCodexInspectionEnv(
@@ -1431,28 +1764,54 @@ function buildCodexInspectionEnv(
   return env;
 }
 
+function resolveHostCodexHome(
+  cwd: string,
+  overlay?: Readonly<Record<string, string | null>>
+): string {
+  const childEnv = buildCodexInspectionEnv(overlay);
+  const configured = childEnv.CODEX_HOME;
+  if (typeof configured === 'string' && configured !== '') {
+    return path.resolve(cwd, configured);
+  }
+  const userHome =
+    typeof childEnv.HOME === 'string' && childEnv.HOME !== '' ? childEnv.HOME : os.homedir();
+  return path.resolve(cwd, path.join(userHome, '.codex'));
+}
+
 /**
- * Fail-closed pre-open inspection of Codex host-inherited MCP server names via a
- * short-lived `codex app-server --listen stdio://` subprocess (`initialize` ->
- * `config/read({ cwd, includeLayers: false })`), guaranteed killed in `finally`.
+ * Fail-closed pre-open inspection of Codex `config/read({ cwd, includeLayers: false })` via
+ * a short-lived `codex app-server -c sandbox_mode="read-only" -c features.plugins=false -c mcp_servers={} --listen stdio://`
+ * subprocess, guaranteed terminated in `finally`.
  */
-async function inspectCodexMcpServerNames(
-  query: CodexMcpIsolationQuery
-): Promise<readonly string[]> {
+async function inspectCodexBuilderConfig(
+  query: CodexBuilderRoutingQuery
+): Promise<Readonly<Record<string, unknown>>> {
   if (query.signal?.aborted) {
-    throw new RuntimeModuleError(
-      'runtime_unavailable',
-      'Failed to inspect Codex host MCP configuration for read-only builder isolation.',
-      'builder_readonly_isolation_failed'
+    throw isolationFailedError(
+      'Failed to inspect Codex host MCP configuration for read-only builder isolation.'
     );
   }
 
-  const child = spawn(query.command, ['app-server', '--listen', 'stdio://'], {
-    cwd: query.cwd,
-    env: buildCodexInspectionEnv(query.env),
-    stdio: ['pipe', 'pipe', 'ignore'],
-    windowsHide: true
-  });
+  const child = spawn(
+    query.command,
+    [
+      'app-server',
+      '-c',
+      'sandbox_mode="read-only"',
+      '-c',
+      'features.plugins=false',
+      '-c',
+      'mcp_servers={}',
+      '--listen',
+      'stdio://'
+    ],
+    {
+      cwd: query.cwd,
+      env: buildCodexInspectionEnv(query.env),
+      stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true
+    }
+  );
 
   let rejectRef: ((error: unknown) => void) | undefined;
   const onError = (error: unknown): void => {
@@ -1475,7 +1834,7 @@ async function inspectCodexMcpServerNames(
   });
 
   try {
-    return await new Promise<readonly string[]>((resolve, reject) => {
+    return await new Promise<Readonly<Record<string, unknown>>>((resolve, reject) => {
       let settled = false;
       let initialized = false;
 
@@ -1487,19 +1846,17 @@ async function inspectCodexMcpServerNames(
           reason instanceof RuntimeModuleError &&
             reason.reasonCode === 'builder_readonly_isolation_failed'
             ? reason
-            : new RuntimeModuleError(
-                'runtime_unavailable',
-                'Failed to inspect Codex host MCP configuration for read-only builder isolation.',
-                'builder_readonly_isolation_failed'
+            : isolationFailedError(
+                'Failed to inspect Codex host MCP configuration for read-only builder isolation.'
               )
         );
       };
 
-      const succeed = (names: readonly string[]): void => {
+      const succeed = (rawConfig: Readonly<Record<string, unknown>>): void => {
         if (settled) return;
         settled = true;
         cleanupListeners();
-        resolve(names);
+        resolve(rawConfig);
       };
 
       const onAbort = (): void => fail();
@@ -1558,16 +1915,7 @@ async function inspectCodexMcpServerNames(
             fail();
             return;
           }
-          const rawMcpServers = parsed.result.config.mcp_servers;
-          if (rawMcpServers === undefined || rawMcpServers === null) {
-            succeed([]);
-            return;
-          }
-          if (!isPlainRecord(rawMcpServers)) {
-            fail();
-            return;
-          }
-          succeed(Object.keys(rawMcpServers));
+          succeed(parsed.result.config);
         }
       });
 
@@ -1622,4 +1970,125 @@ async function inspectCodexMcpServerNames(
       ]);
     }
   }
+}
+
+async function prepareIsolatedCodexBuilderHome(options: {
+  readonly command: string | undefined;
+  readonly cwd: string;
+  readonly env?: Readonly<Record<string, string | null>>;
+  readonly builderCodexHome?: string;
+  readonly defaultHomeRoot?: string;
+  readonly copyNativeAuth: boolean;
+  readonly signal?: AbortSignal;
+  readonly readCodexBuilderConfig?: CodexBuilderRoutingReader;
+}): Promise<{
+  readonly builderCodexHome: string;
+  readonly sensitiveValues: readonly string[];
+}> {
+  if (options.signal?.aborted) {
+    throw isolationFailedError(
+      'Failed to inspect Codex host MCP configuration for read-only builder isolation.'
+    );
+  }
+
+  const builderCodexHome =
+    options.builderCodexHome !== undefined && options.builderCodexHome !== ''
+      ? path.resolve(options.builderCodexHome)
+      : path.join(
+          options.defaultHomeRoot !== undefined && options.defaultHomeRoot !== ''
+            ? path.resolve(options.defaultHomeRoot)
+            : path.join(os.tmpdir(), 'workbench-codex-builder-homes'),
+          sha256Hex(path.resolve(options.cwd)).slice(0, 32)
+        );
+
+  const hostCodexHome = resolveHostCodexHome(options.cwd, options.env);
+  if (builderCodexHome === hostCodexHome) {
+    throw isolationFailedError(
+      'Controlled Codex builder home cannot resolve to the host CODEX_HOME directory.'
+    );
+  }
+
+  ensureSafeCodexBuilderDirectory(builderCodexHome);
+
+  let routing: CodexBuilderRoutingConfig = {
+    scalars: {},
+    modelProviders: {},
+    sensitiveValues: []
+  };
+  if (options.copyNativeAuth) {
+    let rawConfig: unknown;
+    try {
+      if (options.readCodexBuilderConfig !== undefined) {
+        rawConfig = await options.readCodexBuilderConfig({
+          command: options.command ?? 'codex',
+          cwd: options.cwd,
+          ...(options.env === undefined ? {} : { env: options.env }),
+          ...(options.signal === undefined ? {} : { signal: options.signal })
+        });
+      } else {
+        if (options.command === undefined) {
+          throw isolationFailedError(
+            'Failed to inspect Codex host MCP configuration for read-only builder isolation.'
+          );
+        }
+        rawConfig = await inspectCodexBuilderConfig({
+          command: options.command,
+          cwd: options.cwd,
+          ...(options.env === undefined ? {} : { env: options.env }),
+          ...(options.signal === undefined ? {} : { signal: options.signal })
+        });
+      }
+    } catch (error) {
+      if (
+        error instanceof RuntimeModuleError &&
+        error.reasonCode === 'builder_readonly_isolation_failed'
+      ) {
+        throw error;
+      }
+      throw isolationFailedError(
+        'Failed to inspect Codex host MCP configuration for read-only builder isolation.'
+      );
+    }
+    routing = extractWhitelistedCodexRouting(rawConfig);
+  }
+
+  const configToml = serializeCodexBuilderToml(routing);
+  atomicWritePrivateFile(path.join(builderCodexHome, 'config.toml'), configToml, 'config.toml');
+
+  const destAuthPath = path.join(builderCodexHome, 'auth.json');
+  if (options.copyNativeAuth) {
+    const hostAuthPath = path.join(hostCodexHome, 'auth.json');
+    let hostAuthBytes: Buffer | undefined;
+    try {
+      const hostAuthStat = lstatSync(hostAuthPath);
+      if (hostAuthStat.isSymbolicLink() || !hostAuthStat.isFile()) {
+        throw isolationFailedError(
+          `Host Codex auth file '${hostAuthPath}' is a symlink or non-regular file.`
+        );
+      }
+      hostAuthBytes = readFileSync(hostAuthPath);
+    } catch (error) {
+      if (
+        error instanceof RuntimeModuleError &&
+        error.reasonCode === 'builder_readonly_isolation_failed'
+      ) {
+        throw error;
+      }
+      if (errorCode(error) !== 'ENOENT') {
+        throw isolationFailedError(`Unable to inspect host Codex auth file '${hostAuthPath}'.`);
+      }
+    }
+    if (hostAuthBytes !== undefined) {
+      atomicWritePrivateFile(destAuthPath, hostAuthBytes, 'auth.json');
+    } else {
+      removeStaleNonSymlinkFile(destAuthPath, 'auth.json');
+    }
+  } else {
+    removeStaleNonSymlinkFile(destAuthPath, 'auth.json');
+  }
+
+  return {
+    builderCodexHome,
+    sensitiveValues: routing.sensitiveValues
+  };
 }

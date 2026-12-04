@@ -675,6 +675,14 @@ export function RoleSettings({
       initial.selectedRuntimeId !== '' ? runtimeStatuses[initial.selectedRuntimeId] : undefined;
     return isMatchingCachedRuntimeStatus(candidate, initialMatchedRuntime) ? candidate : null;
   });
+  const latestNativeStatusRef = useRef<RuntimeNativeStatus | null>(nativeStatus);
+  latestNativeStatusRef.current = nativeStatus;
+  const commitNativeStatus = useCallback((next: RuntimeNativeStatus | null) => {
+    latestNativeStatusRef.current = next;
+    setNativeStatus(next);
+  }, []);
+  const runtimesRef = useRef(runtimes);
+  runtimesRef.current = runtimes;
   const [nativeLoading, setNativeLoading] = useState(false);
   const [nativeError, setNativeError] = useState<string | null>(null);
   const runtimeStatusesRef = useRef(runtimeStatuses);
@@ -838,6 +846,55 @@ export function RoleSettings({
     ? runtimeChoiceKey(activeRuntime.kind, activeRuntime.executablePath)
     : '';
 
+  const isStrictlyOlderCheckedAt = (incomingCheckedAt: string, existingCheckedAt: string): boolean => {
+    const nextMs = Date.parse(incomingCheckedAt);
+    const currMs = Date.parse(existingCheckedAt);
+    return Number.isFinite(nextMs) && Number.isFinite(currMs)
+      ? nextMs < currMs
+      : incomingCheckedAt < existingCheckedAt;
+  };
+
+  const shouldCommitNativeStatus = useCallback(
+    (
+      targetRuntimeId: string,
+      seq: number,
+      candidate: RuntimeNativeStatus,
+      options?: { readonly expectedProvider?: string; readonly forceRefresh?: boolean }
+    ): boolean => {
+      if (!mountedRef.current || seq !== statusSeqRef.current) return false;
+      if (latest.current.selectedRuntimeId !== targetRuntimeId) return false;
+      const liveRuntime = runtimesRef.current.find((item) => item.runtimeId === targetRuntimeId);
+      if (!isMatchingCachedRuntimeStatus(candidate, liveRuntime)) return false;
+      if (
+        options?.expectedProvider !== undefined &&
+        options.expectedProvider !== '' &&
+        latest.current.selectedProviderId !== options.expectedProvider
+      ) {
+        return false;
+      }
+      if (options?.forceRefresh !== true) {
+        const currentLocal = latestNativeStatusRef.current;
+        if (
+          currentLocal !== null &&
+          currentLocal.runtimeId === targetRuntimeId &&
+          isMatchingCachedRuntimeStatus(currentLocal, liveRuntime) &&
+          isStrictlyOlderCheckedAt(candidate.checkedAt, currentLocal.checkedAt)
+        ) {
+          return false;
+        }
+        const currentApp = runtimeStatusesRef.current[targetRuntimeId];
+        if (
+          isMatchingCachedRuntimeStatus(currentApp, liveRuntime) &&
+          isStrictlyOlderCheckedAt(candidate.checkedAt, currentApp.checkedAt)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    },
+    []
+  );
+
   const applyNativeCatalogResult = useCallback(
     (
       result: RuntimeNativeStatus,
@@ -848,7 +905,7 @@ export function RoleSettings({
         readonly nextKind?: string;
       }
     ): string => {
-      setNativeStatus(result);
+      commitNativeStatus(result);
 
       let effectiveProvider = options?.providerHint ?? latest.current.selectedProviderId;
       if (options?.autoSelectDefault === true) {
@@ -882,6 +939,15 @@ export function RoleSettings({
               ? latest.current.selectedCredentialId
               : '';
 
+        latest.current = {
+          ...latest.current,
+          selectedRuntimeId: targetRuntimeId,
+          selectedProviderId: effectiveProvider,
+          selectedModelId: nextModelId,
+          selectedEffort: nextEffort,
+          selectedAuthSource: nextAuthSource,
+          selectedCredentialId: nextCredId
+        };
         setSelectedProviderId(effectiveProvider);
         setSelectedModelId(nextModelId);
         setSelectedEffort(nextEffort);
@@ -920,6 +986,12 @@ export function RoleSettings({
       ) {
         const picked = pickDefaultRuntimeModel(result.models);
         effectiveProvider = picked.providerId;
+        latest.current = {
+          ...latest.current,
+          selectedProviderId: picked.providerId,
+          selectedModelId: picked.model?.modelId ?? '',
+          selectedEffort: picked.effort
+        };
         setSelectedProviderId(picked.providerId);
         setSelectedModelId(picked.model?.modelId ?? '');
         setSelectedEffort(picked.effort);
@@ -927,7 +999,7 @@ export function RoleSettings({
       return effectiveProvider;
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [credentials, runtimes]
+    [commitNativeStatus, credentials, runtimes]
   );
 
   const loadNativeCatalog = useCallback(
@@ -941,14 +1013,14 @@ export function RoleSettings({
       }
     ) => {
       if (targetRuntimeId === '') {
-        setNativeStatus(null);
+        commitNativeStatus(null);
         setNativeLoading(false);
         setNativeError(null);
         return;
       }
       const seq = ++statusSeqRef.current;
       const forceRefresh = options?.refresh === true;
-      const matchedRuntime = runtimes.find((item) => item.runtimeId === targetRuntimeId);
+      const matchedRuntime = runtimesRef.current.find((item) => item.runtimeId === targetRuntimeId);
       const rawCached = !forceRefresh ? runtimeStatusesRef.current[targetRuntimeId] : undefined;
       const cached = isMatchingCachedRuntimeStatus(rawCached, matchedRuntime)
         ? rawCached
@@ -963,8 +1035,14 @@ export function RoleSettings({
         }
         try {
           const withAuth = await chatApi.nativeStatus(targetRuntimeId, effectiveProvider);
-          if (!mountedRef.current || seq !== statusSeqRef.current) return;
-          setNativeStatus(withAuth);
+          if (
+            !shouldCommitNativeStatus(targetRuntimeId, seq, withAuth, {
+              expectedProvider: effectiveProvider
+            })
+          ) {
+            return;
+          }
+          commitNativeStatus(withAuth);
           notifyRuntimeStatusUpdated(withAuth);
         } catch {
           // Keep cached models rendered if background provider auth projection fails.
@@ -982,7 +1060,14 @@ export function RoleSettings({
           providerHint,
           ...(forceRefresh ? ([{ refresh: true }] as const) : ([] as const))
         );
-        if (!mountedRef.current || seq !== statusSeqRef.current) return;
+        if (
+          !shouldCommitNativeStatus(targetRuntimeId, seq, result, {
+            ...(providerHint === undefined ? {} : { expectedProvider: providerHint }),
+            forceRefresh
+          })
+        ) {
+          return;
+        }
         notifyRuntimeStatusUpdated(result);
         const effectiveProvider = applyNativeCatalogResult(result, targetRuntimeId, options);
 
@@ -991,13 +1076,25 @@ export function RoleSettings({
           result.auth?.providerId !== effectiveProvider
         ) {
           const withAuth = await chatApi.nativeStatus(targetRuntimeId, effectiveProvider);
-          if (!mountedRef.current || seq !== statusSeqRef.current) return;
-          setNativeStatus(withAuth);
+          if (
+            !shouldCommitNativeStatus(targetRuntimeId, seq, withAuth, {
+              expectedProvider: effectiveProvider
+            })
+          ) {
+            return;
+          }
+          commitNativeStatus(withAuth);
           notifyRuntimeStatusUpdated(withAuth);
         }
       } catch (err) {
-        if (!mountedRef.current || seq !== statusSeqRef.current) return;
-        setNativeStatus(null);
+        if (
+          !mountedRef.current ||
+          seq !== statusSeqRef.current ||
+          latest.current.selectedRuntimeId !== targetRuntimeId
+        ) {
+          return;
+        }
+        commitNativeStatus(null);
         setNativeError(err instanceof Error ? err.message : String(err));
       } finally {
         if (mountedRef.current && seq === statusSeqRef.current) {
@@ -1006,13 +1103,13 @@ export function RoleSettings({
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [applyNativeCatalogResult, notifyRuntimeStatusUpdated]
+    [applyNativeCatalogResult, commitNativeStatus, notifyRuntimeStatusUpdated, shouldCommitNativeStatus]
   );
 
   // Automatically fetch native models & auth whenever selectedRuntimeId or runtimes change (StrictMode-safe).
   useEffect(() => {
     if (selectedRuntimeId === '' || !runtimes.some((r) => r.runtimeId === selectedRuntimeId)) {
-      setNativeStatus(null);
+      commitNativeStatus(null);
       setNativeLoading(false);
       setNativeError(null);
       return;
@@ -1056,16 +1153,11 @@ export function RoleSettings({
     ) {
       return;
     }
-    if (nativeStatus !== null) {
-      const nextMs = Date.parse(rawCached.checkedAt);
-      const currMs = Date.parse(nativeStatus.checkedAt);
-      if (Number.isFinite(nextMs) && Number.isFinite(currMs)) {
-        if (nextMs < currMs) return;
-      } else if (rawCached.checkedAt < nativeStatus.checkedAt) {
-        return;
-      }
+    if (nativeStatus !== null && isStrictlyOlderCheckedAt(rawCached.checkedAt, nativeStatus.checkedAt)) {
+      return;
     }
     reconciledAppStatusRef.current = rawCached;
+    statusSeqRef.current += 1;
     setNativeError(null);
 
     const curProvider = latest.current.selectedProviderId;
@@ -1080,6 +1172,7 @@ export function RoleSettings({
       if (keptModel !== undefined) {
         const nextEffort = reconcileEffortForModel(curEffort, keptModel);
         if (nextEffort !== curEffort) {
+          latest.current = { ...latest.current, selectedEffort: nextEffort };
           setSelectedEffort(nextEffort);
         }
       } else {
@@ -1088,11 +1181,18 @@ export function RoleSettings({
           curProvider !== '' ? curProvider : undefined
         );
         effectiveProvider = picked.providerId;
+        const nextModelId = picked.model?.modelId ?? '';
+        latest.current = {
+          ...latest.current,
+          selectedProviderId: picked.providerId,
+          selectedModelId: nextModelId,
+          selectedEffort: picked.effort
+        };
         setSelectedProviderId(picked.providerId);
-        setSelectedModelId(picked.model?.modelId ?? '');
+        setSelectedModelId(nextModelId);
         setSelectedEffort(picked.effort);
       }
-      setNativeStatus(rawCached);
+      commitNativeStatus(rawCached);
     } else {
       effectiveProvider = applyNativeCatalogResult(rawCached, selectedRuntimeId, {
         ...(curProvider !== '' ? { providerHint: curProvider } : {}),
@@ -1102,17 +1202,18 @@ export function RoleSettings({
 
     if (effectiveProvider !== '' && rawCached.auth?.providerId !== effectiveProvider) {
       const capturedSeq = statusSeqRef.current;
+      const targetRuntimeId = selectedRuntimeId;
       void chatApi
-        .nativeStatus(selectedRuntimeId, effectiveProvider)
+        .nativeStatus(targetRuntimeId, effectiveProvider)
         .then((withAuth) => {
           if (
-            !mountedRef.current ||
-            capturedSeq !== statusSeqRef.current ||
-            latest.current.selectedRuntimeId !== selectedRuntimeId
+            !shouldCommitNativeStatus(targetRuntimeId, capturedSeq, withAuth, {
+              expectedProvider: effectiveProvider
+            })
           ) {
             return;
           }
-          setNativeStatus(withAuth);
+          commitNativeStatus(withAuth);
           notifyRuntimeStatusUpdated(withAuth);
         })
         .catch(() => undefined);
@@ -1121,11 +1222,13 @@ export function RoleSettings({
     activeRuntime,
     applyNativeCatalogResult,
     busy,
+    commitNativeStatus,
     nativeLoading,
     nativeStatus,
     notifyRuntimeStatusUpdated,
     runtimeStatuses,
-    selectedRuntimeId
+    selectedRuntimeId,
+    shouldCommitNativeStatus
   ]);
 
   const resolve = async (revision: number) => {
@@ -1361,6 +1464,14 @@ export function RoleSettings({
           ? selectedCredentialId
           : '';
 
+    latest.current = {
+      ...latest.current,
+      selectedProviderId: nextProvider,
+      selectedModelId: nextModelId,
+      selectedEffort: nextEffort,
+      selectedAuthSource: nextAuthSource,
+      selectedCredentialId: nextCredId
+    };
     setSelectedProviderId(nextProvider);
     setSelectedModelId(nextModelId);
     setSelectedEffort(nextEffort);
@@ -1400,6 +1511,12 @@ export function RoleSettings({
   const handleSelectPrimaryModel = (nextModel: NonNullable<typeof selectedModelEntry>) => {
     bumpObjectEditVersion(key);
     const nextEffort = reconcileEffortForModel(selectedEffort, nextModel);
+    latest.current = {
+      ...latest.current,
+      selectedProviderId: nextModel.providerId,
+      selectedModelId: nextModel.modelId,
+      selectedEffort: nextEffort
+    };
     setSelectedProviderId(nextModel.providerId);
     setSelectedModelId(nextModel.modelId);
     setSelectedEffort(nextEffort);
