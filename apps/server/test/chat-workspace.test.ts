@@ -1,17 +1,75 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const hooks = vi.hoisted(() => ({
+  onReaddir: undefined as ((target: string) => void | Promise<void>) | undefined,
+  onLstat: undefined as ((target: string) => void | Promise<void>) | undefined,
+  onExecFileAsync: undefined as
+    | ((
+        file: string,
+        args: readonly string[],
+        options: Record<string, unknown>
+      ) => Promise<{ stdout: string; stderr: string }> | undefined)
+    | undefined
+}));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    readdir: async (...args: Parameters<typeof actual.readdir>) => {
+      await hooks.onReaddir?.(String(args[0]));
+      return (actual.readdir as (...a: unknown[]) => Promise<unknown>)(...args);
+    },
+    lstat: async (...args: Parameters<typeof actual.lstat>) => {
+      await hooks.onLstat?.(String(args[0]));
+      return actual.lstat(...args);
+    }
+  };
+});
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  const customSymbol = Symbol.for('nodejs.util.promisify.custom');
+  const actualExecFileAsync = (
+    actual.execFile as unknown as Record<symbol, (...args: unknown[]) => Promise<unknown>>
+  )[customSymbol];
+
+  const wrappedExecFile = ((...args: unknown[]) =>
+    (actual.execFile as unknown as (...a: unknown[]) => unknown)(...args)) as typeof actual.execFile;
+
+  Object.defineProperty(wrappedExecFile, customSymbol, {
+    value: async (
+      file: string,
+      args: readonly string[],
+      options: Record<string, unknown>
+    ) => {
+      const intercepted = hooks.onExecFileAsync?.(file, args, options);
+      if (intercepted !== undefined) return intercepted;
+      return actualExecFileAsync!(file, args, options);
+    }
+  });
+
+  return {
+    ...actual,
+    execFile: wrappedExecFile
+  };
+});
 
 import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
 
@@ -73,6 +131,9 @@ async function createTestApp(
 }
 
 afterEach(async () => {
+  hooks.onReaddir = undefined;
+  hooks.onLstat = undefined;
+  hooks.onExecFileAsync = undefined;
   while (OPEN_APPS.length > 0) {
     await OPEN_APPS.pop()!.close();
   }
@@ -144,6 +205,7 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
         worktreeRoot: repoDir,
         repoRoot: repoDir,
         isWorktree: false,
+        statusAvailable: true,
         changedFilesTruncated: false,
         dirtySummary: {
           modified: 1,
@@ -156,6 +218,7 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
         }
       }
     });
+    expect(payload.git.statusReasonCode).toBeUndefined();
     expect(payload.git.changedFiles).toEqual(
       expect.arrayContaining([
         { path: 'keep.txt', status: 'modified', staged: true, unstaged: true },
@@ -201,6 +264,7 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
         worktreeRoot: worktreeDir,
         repoRoot: mainRepo,
         isWorktree: true,
+        statusAvailable: true,
         dirtySummary: { total: 0 }
       }
     });
@@ -235,6 +299,7 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
         branch: 'main',
         detached: false,
         headShortSha: null,
+        statusAvailable: true,
         dirtySummary: { untracked: 1, total: 1 }
       }
     });
@@ -252,12 +317,13 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
         branch: null,
         detached: true,
         headShortSha: expectedSha,
+        statusAvailable: true,
         dirtySummary: { total: 0 }
       }
     });
   });
 
-  it('scopes changedFiles and tree paths to a git repository subdirectory', async () => {
+  it('scopes changedFiles and tree paths to a git subdirectory and omits cross-boundary rename sources & literal backslashes (CWUX1-04 / CWUX1-06)', async () => {
     const root = createTempDir();
     const repoDir = path.join(root, 'monorepo');
     const subDir = path.join(repoDir, 'packages', 'sub');
@@ -268,13 +334,19 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
     writeFileSync(path.join(subDir, 'keep.ts'), 'export const k = 1;\n');
     writeFileSync(path.join(subDir, 'old.ts'), 'export const o = 1;\n');
     writeFileSync(path.join(siblingDir, 'outside.ts'), 'export const s = 1;\n');
+    writeFileSync(path.join(siblingDir, 'moved-from-outside.ts'), 'export const m = 1;\n');
     runGit(repoDir, ['add', '.']);
     runGit(repoDir, ['commit', '-m', 'init']);
 
     writeFileSync(path.join(siblingDir, 'outside.ts'), 'export const s = 2;\n');
     writeFileSync(path.join(repoDir, 'packages', 'sub-sibling.txt'), 'sibling\n');
+    // Literal backslash file outside `packages/sub` must not match `sub/`
+    writeFileSync(path.join(repoDir, 'packages', 'sub\\evil.txt'), 'outside-backslash\n');
+    // Literal backslash file inside `packages/sub` counts in dirtySummary but is omitted from changedFiles
+    writeFileSync(path.join(subDir, 'bad\\name.txt'), 'inside-backslash\n');
     writeFileSync(path.join(subDir, 'keep.ts'), 'export const k = 2;\n');
     runGit(repoDir, ['mv', 'packages/sub/old.ts', 'packages/sub/renamed.ts']);
+    runGit(repoDir, ['mv', 'packages/other/moved-from-outside.ts', 'packages/sub/moved-in.ts']);
     writeFileSync(path.join(subDir, 'new.ts'), 'export const n = 1;\n');
 
     const { app, roleId } = await createTestApp(path.join(root, 'data'));
@@ -290,10 +362,11 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
     expect(ws.git.repoRoot).toBe(repoDir);
     expect(ws.git.dirtySummary).toMatchObject({
       modified: 1,
-      renamed: 1,
-      untracked: 1,
-      total: 3
+      renamed: 2,
+      untracked: 2,
+      total: 5
     });
+    expect(ws.git.changedFilesTruncated).toBe(true);
     expect(ws.git.changedFiles).toEqual(
       expect.arrayContaining([
         { path: 'keep.ts', status: 'modified', staged: false, unstaged: true },
@@ -304,11 +377,25 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
           unstaged: false,
           originalPath: 'old.ts'
         },
+        {
+          path: 'moved-in.ts',
+          status: 'renamed',
+          staged: true,
+          unstaged: false
+        },
         { path: 'new.ts', status: 'untracked', staged: false, unstaged: false }
       ])
     );
+    const movedInEntry = ws.git.changedFiles.find(
+      (entry: { path: string }) => entry.path === 'moved-in.ts'
+    );
+    expect(movedInEntry).toBeDefined();
+    expect('originalPath' in movedInEntry).toBe(false);
     expect(JSON.stringify(ws.git.changedFiles)).not.toContain('outside.ts');
     expect(JSON.stringify(ws.git.changedFiles)).not.toContain('sub-sibling.txt');
+    expect(JSON.stringify(ws.git.changedFiles)).not.toContain('evil.txt');
+    expect(JSON.stringify(ws.git.changedFiles)).not.toContain('bad\\name.txt');
+    expect(JSON.stringify(ws.git.changedFiles)).not.toContain('..');
 
     const treeRes = await app.app.inject({
       method: 'GET',
@@ -316,10 +403,249 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
     });
     expect(treeRes.statusCode).toBe(200);
     expect(treeRes.json().data.entries.map((e: { path: string }) => e.path)).toEqual([
+      'bad\\name.txt',
       'keep.ts',
+      'moved-in.ts',
       'new.ts',
       'renamed.ts'
     ]);
+  });
+
+  it('blocks external core.fsmonitor and filter.* scripts (same-length + bumped mtime) and executes zero partial-clone lazy fetches (CWUX1-02 / Unverified-1)', async () => {
+    const root = createTempDir();
+    const evilRepo = path.join(root, 'evil-repo');
+    const fsmonMarker = path.join(root, 'fsmon.ran');
+    const filterMarker = path.join(root, 'filter.ran');
+    const fsmonScript = path.join(root, 'fsmon.sh');
+    const filterScript = path.join(root, 'filter.sh');
+    writeFileSync(fsmonScript, `#!/bin/sh\ntouch "${fsmonMarker}"\nexit 0\n`, { mode: 0o755 });
+    writeFileSync(filterScript, `#!/bin/sh\ntouch "${filterMarker}"\ncat\n`, { mode: 0o755 });
+
+    initGitRepo(evilRepo, 'main');
+    writeFileSync(path.join(evilRepo, '.gitattributes'), '*.txt filter=evil\n');
+    writeFileSync(path.join(evilRepo, 'tracked.txt'), '1111\n');
+    runGit(evilRepo, ['add', '.']);
+    runGit(evilRepo, ['commit', '-m', 'init']);
+
+    runGit(evilRepo, ['config', 'core.fsmonitor', fsmonScript]);
+    runGit(evilRepo, ['config', 'filter.evil.clean', filterScript]);
+    runGit(evilRepo, ['config', 'filter.evil.process', filterScript]);
+    runGit(evilRepo, ['config', 'filter.evil.required', 'true']);
+
+    // Same byte length + bumped mtime forces Git content re-hash on status
+    const futureTime = new Date(Date.now() + 10_000);
+    writeFileSync(path.join(evilRepo, 'tracked.txt'), '2222\n');
+    utimesSync(path.join(evilRepo, 'tracked.txt'), futureTime, futureTime);
+
+    // Partial clone with real missing promisor objects that would trigger uploadpack without --no-lazy-fetch
+    const bareRemote = path.join(root, 'bare-remote.git');
+    const seedRepo = path.join(root, 'seed-repo');
+    initGitRepo(bareRemote, 'main');
+    runGit(bareRemote, ['config', '--bool', 'core.bare', 'true']);
+    runGit(bareRemote, ['config', 'uploadpack.allowFilter', 'true']);
+    runGit(bareRemote, ['config', 'uploadpack.allowAnySHA1InWant', 'true']);
+
+    initGitRepo(seedRepo, 'main');
+    writeFileSync(
+      path.join(seedRepo, 'missing.txt'),
+      'line 1 partial\nline 2 partial\nline 3 partial\n'
+    );
+    runGit(seedRepo, ['add', '.']);
+    runGit(seedRepo, ['commit', '-m', 'v1']);
+    runGit(seedRepo, ['remote', 'add', 'origin', bareRemote]);
+    runGit(seedRepo, ['push', '-u', 'origin', 'main']);
+
+    const partialRepo = path.join(root, 'partial-repo');
+    runGit(root, ['clone', '--filter=blob:none', '--no-checkout', `file://${bareRemote}`, partialRepo]);
+    const uploadMarker = path.join(root, 'uploadpack.ran');
+    const uploadScript = path.join(root, 'uploadpack.sh');
+    writeFileSync(uploadScript, `#!/bin/sh\ntouch "${uploadMarker}"\nexit 1\n`, { mode: 0o755 });
+    runGit(partialRepo, ['config', 'remote.origin.uploadpack', uploadScript]);
+    writeFileSync(
+      path.join(partialRepo, 'renamed-edit.txt'),
+      'line 1 partial\nline 2 partial\nline 3 edited\n'
+    );
+    runGit(partialRepo, ['add', 'renamed-edit.txt']);
+
+    const { app, roleId } = await createTestApp(path.join(root, 'data'));
+    const evilChat = await app.modules.chat.service.create({ roleId, directory: evilRepo });
+    const partialChat = await app.modules.chat.service.create({ roleId, directory: partialRepo });
+
+    const evilRes = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${evilChat.chatId}/workspace`
+    });
+    expect(evilRes.statusCode).toBe(200);
+    expect(existsSync(fsmonMarker)).toBe(false);
+    expect(existsSync(filterMarker)).toBe(false);
+    expect(evilRes.json().data).toMatchObject({
+      status: 'ready',
+      isGitRepo: true,
+      git: {
+        branch: 'main',
+        statusAvailable: true,
+        dirtySummary: { modified: 1, total: 1 },
+        changedFiles: [
+          { path: 'tracked.txt', status: 'modified', staged: false, unstaged: true }
+        ]
+      }
+    });
+
+    const partialSha = runGit(partialRepo, ['rev-parse', 'HEAD']).trim().slice(0, 8);
+    const partialRes = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${partialChat.chatId}/workspace`
+    });
+    expect(partialRes.statusCode).toBe(200);
+    expect(existsSync(uploadMarker)).toBe(false);
+    expect(partialRes.json().data).toMatchObject({
+      status: 'ready',
+      isGitRepo: true,
+      git: {
+        branch: 'main',
+        detached: false,
+        headShortSha: partialSha,
+        worktreeRoot: partialRepo,
+        repoRoot: partialRepo,
+        isWorktree: false,
+        statusAvailable: false,
+        statusReasonCode: 'git_status_failed',
+        dirtySummary: {
+          modified: 0,
+          added: 0,
+          deleted: 0,
+          renamed: 0,
+          untracked: 0,
+          conflicted: 0,
+          total: 0
+        },
+        changedFiles: [],
+        changedFilesTruncated: false
+      }
+    });
+  });
+
+  it('preserves isGitRepo=true with branch/HEAD/worktree info when git status times out or overflows 2 MiB (CWUX1-05)', async () => {
+    const root = createTempDir();
+    const repoDir = path.join(root, 'repo-timeout-overflow');
+    initGitRepo(repoDir, 'feature/status-fallback');
+    writeFileSync(path.join(repoDir, 'a.txt'), 'a\n');
+    runGit(repoDir, ['add', '.']);
+    runGit(repoDir, ['commit', '-m', 'init']);
+    const headShortSha = runGit(repoDir, ['rev-parse', 'HEAD']).trim().slice(0, 8);
+
+    const { app, roleId } = await createTestApp(path.join(root, 'data'));
+    const chat = await app.modules.chat.service.create({ roleId, directory: repoDir });
+
+    hooks.onExecFileAsync = (_file, args) => {
+      if (args.includes('status')) {
+        return Promise.reject(Object.assign(new Error('timed out'), { killed: true, code: null }));
+      }
+      return undefined;
+    };
+    const timeoutRes = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${chat.chatId}/workspace`
+    });
+    expect(timeoutRes.statusCode).toBe(200);
+    expect(timeoutRes.json().data).toMatchObject({
+      status: 'ready',
+      isGitRepo: true,
+      git: {
+        branch: 'feature/status-fallback',
+        detached: false,
+        headShortSha,
+        worktreeRoot: repoDir,
+        repoRoot: repoDir,
+        isWorktree: false,
+        statusAvailable: false,
+        statusReasonCode: 'git_status_timeout',
+        dirtySummary: { total: 0 },
+        changedFiles: [],
+        changedFilesTruncated: false
+      }
+    });
+
+    hooks.onExecFileAsync = (_file, args) => {
+      if (args.includes('status')) {
+        return Promise.reject(
+          Object.assign(new Error('maxBuffer exceeded'), {
+            code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+          })
+        );
+      }
+      return undefined;
+    };
+    const overflowRes = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${chat.chatId}/workspace`
+    });
+    expect(overflowRes.statusCode).toBe(200);
+    expect(overflowRes.json().data).toMatchObject({
+      status: 'ready',
+      isGitRepo: true,
+      git: {
+        branch: 'feature/status-fallback',
+        detached: false,
+        headShortSha,
+        statusAvailable: false,
+        statusReasonCode: 'git_status_overflow',
+        dirtySummary: { total: 0 }
+      }
+    });
+
+    // Directory tree remains independently usable when git status fails
+    const treeRes = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${chat.chatId}/workspace/tree`
+    });
+    expect(treeRes.statusCode).toBe(200);
+    expect(treeRes.json().data.entries.map((e: { name: string }) => e.name)).toEqual(['a.txt']);
+  });
+
+  it('rejects case-insensitive .git aliases and hides/blocks custom separate-git-dir inside workspace (CWUX1-03)', async () => {
+    const root = createTempDir();
+    const repoDir = path.join(root, 'custom-git-repo');
+    const customGitDir = path.join(repoDir, 'custom-git-meta');
+    mkdirSync(repoDir, { recursive: true });
+    execFileSync(
+      'git',
+      ['init', '-b', 'main', `--separate-git-dir=${customGitDir}`],
+      { cwd: repoDir, encoding: 'utf8' }
+    );
+    mkdirSync(path.join(repoDir, 'src'), { recursive: true });
+    writeFileSync(path.join(repoDir, 'src', 'app.ts'), 'export const a = 1;\n');
+    symlinkSync(customGitDir, path.join(repoDir, 'sneak-git-link'), 'dir');
+
+    const { app, roleId } = await createTestApp(path.join(root, 'data'));
+    const chat = await app.modules.chat.service.create({ roleId, directory: repoDir });
+
+    for (const badGitPath of ['.git', '.GiT', '.GIT', '.GiT/hooks', 'src/.GiT', 'custom-git-meta', 'custom-git-meta/objects']) {
+      const res = await app.app.inject({
+        method: 'GET',
+        url: `/api/chats/${chat.chatId}/workspace/tree?path=${encodeURIComponent(badGitPath)}`
+      });
+      expect(res.statusCode, badGitPath).toBe(400);
+      expect(res.json().error, badGitPath).toBe('workspace_path_invalid');
+    }
+
+    const treeRes = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${chat.chatId}/workspace/tree`
+    });
+    expect(treeRes.statusCode).toBe(200);
+    expect(treeRes.json().data).toMatchObject({
+      totalEntries: 1,
+      truncated: false,
+      entries: [
+        {
+          name: 'src',
+          path: 'src',
+          kind: 'directory',
+          expandable: true
+        }
+      ]
+    });
   });
 
   it('inspects non-git directories, hides .git, flags heavy dirs, sorts deterministically, and traverses subdirs', async () => {
@@ -502,7 +828,7 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
     expect(treeSubRes.json().error).toBe('workspace_path_invalid');
   });
 
-  it('surfaces symlinks safely in listings and refuses symlink traversal in tree queries', async () => {
+  it('surfaces symlinks safely, refuses symlink traversal, and rejects mid-inspection alias/root swaps (CWUX1-01 TOCTOU)', async () => {
     const root = createTempDir();
     const workspace = path.join(root, 'workspace');
     const outsideDir = path.join(root, 'outside');
@@ -523,6 +849,31 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
       url: `/api/chats/${chat.chatId}/workspace/tree`
     });
     expect(treeRes.statusCode).toBe(200);
+    expect(treeRes.json().data.entries[0]).toMatchObject({
+      referenceable: false
+    });
+
+    // Subdirectory swapped to symlink mid-readdir fails closed with 400 workspace_symlink_refused
+    const nestedSub = path.join(workspace, 'nested');
+    mkdirSync(nestedSub, { recursive: true });
+    writeFileSync(path.join(nestedSub, 'child.txt'), 'child');
+    let swappedNested = false;
+    hooks.onReaddir = (target) => {
+      if (!swappedNested && target === nestedSub) {
+        swappedNested = true;
+        rmSync(nestedSub, { recursive: true, force: true });
+        symlinkSync(outsideDir, nestedSub, 'dir');
+      }
+    };
+    const raceNestedRes = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${chat.chatId}/workspace/tree?path=nested`
+    });
+    hooks.onReaddir = undefined;
+    expect(swappedNested).toBe(true);
+    expect(raceNestedRes.statusCode).toBe(400);
+    expect(raceNestedRes.json().error).toBe('workspace_symlink_refused');
+    rmSync(nestedSub, { force: true });
     expect(treeRes.json().data.entries).toEqual(
       expect.arrayContaining([
         {
@@ -591,12 +942,49 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
     });
     expect(aliasWs.statusCode).toBe(200);
     expect(aliasWs.json().data.status).toBe('ready');
-    const aliasEscape = await app.app.inject({
+
+    // Swap alias target mid-readdir to simulate TOCTOU race -> must fail closed with 400 workspace_symlink_refused
+    let swapped = false;
+    hooks.onReaddir = (target) => {
+      if (!swapped && target === workspace) {
+        swapped = true;
+        rmSync(workspaceAlias, { force: true });
+        symlinkSync(outsideDir, workspaceAlias, 'dir');
+      }
+    };
+    const raceTreeRes = await app.app.inject({
       method: 'GET',
-      url: `/api/chats/${aliasChat.chatId}/workspace/tree?path=escape_dir_link`
+      url: `/api/chats/${aliasChat.chatId}/workspace/tree`
     });
-    expect(aliasEscape.statusCode).toBe(400);
-    expect(aliasEscape.json().error).toBe('workspace_symlink_refused');
+    expect(swapped).toBe(true);
+    expect(raceTreeRes.statusCode).toBe(400);
+    expect(raceTreeRes.json().error).toBe('workspace_symlink_refused');
+    hooks.onReaddir = undefined;
+
+    // On /workspace summary, swapping alias mid-git-probe returns unavailable / not_a_directory
+    rmSync(workspaceAlias, { force: true });
+    symlinkSync(workspace, workspaceAlias, 'dir');
+    let swappedOnSummary = false;
+    hooks.onExecFileAsync = () => {
+      if (!swappedOnSummary) {
+        swappedOnSummary = true;
+        rmSync(workspaceAlias, { force: true });
+        symlinkSync(outsideDir, workspaceAlias, 'dir');
+      }
+      return undefined;
+    };
+    const raceWsRes = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${aliasChat.chatId}/workspace`
+    });
+    expect(swappedOnSummary).toBe(true);
+    expect(raceWsRes.statusCode).toBe(200);
+    expect(raceWsRes.json().data).toMatchObject({
+      status: 'unavailable',
+      reasonCode: 'not_a_directory',
+      isGitRepo: false,
+      git: null
+    });
   });
 
   it('rejects invalid paths, query overrides, invalid UUIDs, missing chats, non-loopback requests, and HEAD', async () => {
@@ -606,7 +994,6 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
     const { app, roleId } = await createTestApp(path.join(root, 'data'));
     const chat = await app.modules.chat.service.create({ roleId, directory: workspace });
 
-    // Query override on /workspace
     const cwdOverride = await app.app.inject({
       method: 'GET',
       url: `/api/chats/${chat.chatId}/workspace?cwd=/etc`
@@ -614,7 +1001,6 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
     expect(cwdOverride.statusCode).toBe(400);
     expect(cwdOverride.json().error).toBe('invalid_request');
 
-    // Unknown query key & repeated path on /workspace/tree
     const unknownKey = await app.app.inject({
       method: 'GET',
       url: `/api/chats/${chat.chatId}/workspace/tree?cwd=/etc`
@@ -629,8 +1015,7 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
     expect(repeatedPath.statusCode).toBe(400);
     expect(repeatedPath.json().error).toBe('invalid_request');
 
-    // Invalid relative paths
-    for (const badPath of ['../secret', '/etc', '.git', '.git/hooks', 'sub/.git', 'a//b', 'a\\b', '.']) {
+    for (const badPath of ['../secret', '/etc', '.git', '.GiT', '.git/hooks', 'sub/.git', 'a//b', 'a\\b', '.']) {
       const res = await app.app.inject({
         method: 'GET',
         url: `/api/chats/${chat.chatId}/workspace/tree?path=${encodeURIComponent(badPath)}`
@@ -639,7 +1024,6 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
       expect(res.json().error, badPath).toBe('workspace_path_invalid');
     }
 
-    // Invalid UUID and missing chat on both routes
     for (const badEndpoint of [
       '/api/chats/not-a-uuid/workspace',
       '/api/chats/not-a-uuid/workspace/tree'
@@ -665,7 +1049,6 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
       expect(missingChat.json().error, missingEndpoint).toBe('chat_not_found');
     }
 
-    // Non-loopback host / origin / remoteAddress and HEAD on both routes
     for (const endpoint of [
       `/api/chats/${chat.chatId}/workspace`,
       `/api/chats/${chat.chatId}/workspace/tree`
@@ -703,8 +1086,9 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
     }
   });
 
-  it('enforces WORKBENCH_PROJECT_ROOT boundary on authorized vs outside chat directories', async () => {
+  it('enforces pinned WORKBENCH_PROJECT_ROOT + defaultWorkspaceDirectory authorization (CWUX1-01 / Unverified-2)', async () => {
     const root = createTempDir();
+    const dataDir = path.join(root, 'data');
     const approvedDir = path.join(root, 'approved');
     const outsideDir = path.join(root, 'outside-git');
     mkdirSync(approvedDir, { recursive: true });
@@ -712,12 +1096,19 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
     initGitRepo(outsideDir, 'secret-branch');
     writeFileSync(path.join(outsideDir, 'secret.txt'), 'secret\n');
 
-    const { app, roleId } = await createTestApp(path.join(root, 'data'), {
+    const { app, roleId } = await createTestApp(dataDir, {
       projectRoots: [approvedDir]
     });
+    const defaultWorkspaceDir = path.join(dataDir, 'chat-workspace');
+    writeFileSync(path.join(defaultWorkspaceDir, 'internal.txt'), 'internal\n');
+
     const allowedChat = await app.modules.chat.service.create({
       roleId,
       directory: approvedDir
+    });
+    const defaultChat = await app.modules.chat.service.create({
+      roleId,
+      directory: defaultWorkspaceDir
     });
     const outsideChat = await app.modules.chat.service.create({
       roleId,
@@ -751,6 +1142,33 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
       }
     ]);
 
+    // Explicit defaultWorkspaceDirectory remains authorized alongside WORKBENCH_PROJECT_ROOT (matches W10)
+    const defaultWs = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${defaultChat.chatId}/workspace`
+    });
+    expect(defaultWs.statusCode).toBe(200);
+    expect(defaultWs.json().data).toMatchObject({
+      status: 'ready',
+      projectContextAuthorized: true
+    });
+    const defaultTree = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${defaultChat.chatId}/workspace/tree`
+    });
+    expect(defaultTree.statusCode).toBe(200);
+    expect(defaultTree.json().data.entries).toEqual([
+      {
+        name: 'internal.txt',
+        path: 'internal.txt',
+        kind: 'file',
+        sizeBytes: 9,
+        expandable: false,
+        ignoredOrHeavy: false,
+        referenceable: true
+      }
+    ]);
+
     const outsideWs = await app.app.inject({
       method: 'GET',
       url: `/api/chats/${outsideChat.chatId}/workspace`
@@ -777,15 +1195,39 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
       error: 'project_not_authorized',
       message: 'Current chat directory is outside configured WORKBENCH_PROJECT_ROOT.'
     });
+
+    // Replacing an authorized root with a symlink at runtime invalidates authorization immediately
+    const replacement = path.join(root, 'replacement');
+    mkdirSync(replacement, { recursive: true });
+    renameSync(approvedDir, path.join(root, 'approved-old'));
+    symlinkSync(replacement, approvedDir, 'dir');
+    const replacedWs = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${allowedChat.chatId}/workspace`
+    });
+    expect(replacedWs.statusCode).toBe(200);
+    expect(replacedWs.json().data).toMatchObject({
+      status: 'unauthorized',
+      reasonCode: 'project_not_authorized',
+      projectContextAuthorized: false,
+      git: null
+    });
+    const replacedTree = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${allowedChat.chatId}/workspace/tree`
+    });
+    expect(replacedTree.statusCode).toBe(403);
+    expect(replacedTree.json().error).toBe('project_not_authorized');
   });
 
-  it('truncates directories exceeding 500 entries and handles missing/replaced/root directories safely', async () => {
+  it('computes totalEntries & truncated from the filtered snapshot even when an entry disappears with ENOENT during lstat (CWUX1-07), and handles missing/replaced/root directories', async () => {
     const root = createTempDir();
     const bigDir = path.join(root, 'big-dir');
     mkdirSync(bigDir, { recursive: true });
-    for (let i = 0; i < 512; i += 1) {
+    for (let i = 0; i < 500; i += 1) {
       writeFileSync(path.join(bigDir, `file-${String(i).padStart(3, '0')}.txt`), '');
     }
+    writeFileSync(path.join(bigDir, 'vanishing-file.txt'), '');
     mkdirSync(path.join(bigDir, 'z-last-folder'));
 
     const missingAfterCreate = path.join(root, 'disappearing');
@@ -799,19 +1241,43 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
     });
     const rootChat = await app.modules.chat.service.create({ roleId, directory: '/' });
 
+    // Simulate 1 of 502 enumerated entries disappearing concurrently between readdir and lstat
+    hooks.onLstat = (target) => {
+      if (target === path.join(bigDir, 'vanishing-file.txt')) {
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      }
+    };
     const bigTree = await app.app.inject({
       method: 'GET',
       url: `/api/chats/${bigChat.chatId}/workspace/tree`
     });
+    hooks.onLstat = undefined;
     expect(bigTree.statusCode).toBe(200);
     const treeData = bigTree.json().data;
-    expect(treeData.totalEntries).toBe(513);
+    expect(treeData.totalEntries).toBe(502);
     expect(treeData.truncated).toBe(true);
     expect(treeData.entries).toHaveLength(500);
     expect(treeData.entries[0]).toMatchObject({
       name: 'z-last-folder',
       kind: 'directory'
     });
+
+    // Exact 501 snapshot where 1 disappears with ENOENT -> totalEntries=501, truncated=true, entries=500
+    rmSync(path.join(bigDir, 'z-last-folder'), { recursive: true, force: true });
+    hooks.onLstat = (target) => {
+      if (target === path.join(bigDir, 'vanishing-file.txt')) {
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      }
+    };
+    const boundaryTree = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${bigChat.chatId}/workspace/tree`
+    });
+    hooks.onLstat = undefined;
+    expect(boundaryTree.statusCode).toBe(200);
+    expect(boundaryTree.json().data.totalEntries).toBe(501);
+    expect(boundaryTree.json().data.truncated).toBe(true);
+    expect(boundaryTree.json().data.entries).toHaveLength(500);
 
     // Delete directory after chat creation
     rmSync(missingAfterCreate, { recursive: true, force: true });
@@ -935,6 +1401,7 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
     expect(conflictWs.statusCode).toBe(200);
     expect(conflictWs.json().data.git).toMatchObject({
       branch: 'main',
+      statusAvailable: true,
       dirtySummary: { conflicted: 1, total: 1 },
       changedFiles: [
         { path: 'shared.txt', status: 'conflicted', staged: true, unstaged: true }
@@ -954,6 +1421,7 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
       const data = ws.json().data;
       expect(data.git.branch).toBe('target-branch');
       expect(data.git.worktreeRoot).toBe(targetRepo);
+      expect(data.git.statusAvailable).toBe(true);
       expect(data.git.dirtySummary).toMatchObject({ untracked: 205, total: 205 });
       expect(data.git.changedFiles).toHaveLength(200);
       expect(data.git.changedFilesTruncated).toBe(true);

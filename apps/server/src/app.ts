@@ -611,7 +611,8 @@ export async function createWorkbenchApp(
     interactiveTerminalStreams = registerInteractiveTerminalRoutes(app, openedModules.runtime);
     registerChatRoutes(app, openedModules.chat);
     registerChatWorkspaceRoutes(app, openedModules.chat, {
-      ...(options.projectRoots === undefined ? {} : { projectRoots: options.projectRoots })
+      ...(options.projectRoots === undefined ? {} : { projectRoots: options.projectRoots }),
+      defaultWorkspaceDirectory: path.join(options.dataDir, 'chat-workspace')
     });
     registerMemoryConnectionRoutes(app, openedModules.memoryConnections);
     const startedAt = new Date().toISOString();

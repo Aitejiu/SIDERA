@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
-import { lstat, readdir, realpath, stat } from 'node:fs/promises';
+import { constants, lstatSync, realpathSync, statSync, type Stats } from 'node:fs';
+import { lstat, open, readdir, realpath, stat, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
@@ -12,6 +13,9 @@ const MAX_TREE_ENTRIES = 500;
 const GIT_COMMAND_TIMEOUT_MS = 2_500;
 const GIT_MAX_BUFFER_BYTES = 2 * 1024 * 1024;
 const LSTAT_CONCURRENCY = 64;
+
+/** Darwin's O_NOFOLLOW_ANY; Node does not export a named constant for it. */
+const DARWIN_O_NOFOLLOW_ANY = 0x20000000;
 
 const HEAVY_DIRECTORY_NAMES = new Set([
   'node_modules',
@@ -31,6 +35,19 @@ const SAFE_GIT_ENV_KEYS = [
   'LC_CTYPE',
   'TMPDIR',
   'SYSTEMROOT'
+] as const;
+
+const SAFE_GIT_ARGS_PREFIX = [
+  '--no-optional-locks',
+  '--no-lazy-fetch',
+  '-c',
+  'core.fsmonitor=false',
+  '-c',
+  'protocol.allow=never',
+  '-c',
+  'core.sshCommand=false',
+  '-c',
+  'diff.external='
 ] as const;
 
 export interface ChatWorkspaceGitDirtySummary {
@@ -60,6 +77,11 @@ export interface ChatWorkspaceChangedFile {
   readonly originalPath?: string;
 }
 
+export type ChatWorkspaceGitStatusReasonCode =
+  | 'git_status_timeout'
+  | 'git_status_overflow'
+  | 'git_status_failed';
+
 export interface ChatWorkspaceGitInfo {
   readonly branch: string | null;
   readonly detached: boolean;
@@ -72,6 +94,8 @@ export interface ChatWorkspaceGitInfo {
   readonly repoRoot: string;
   /** True when `gitDir` and `gitCommonDir` resolve to different directories. */
   readonly isWorktree: boolean;
+  readonly statusAvailable: boolean;
+  readonly statusReasonCode?: ChatWorkspaceGitStatusReasonCode;
   readonly dirtySummary: ChatWorkspaceGitDirtySummary;
   readonly changedFiles: readonly ChatWorkspaceChangedFile[];
   readonly changedFilesTruncated: boolean;
@@ -126,7 +150,69 @@ export class WorkspaceInspectorError extends Error {
   }
 }
 
-export type ChatWorkspaceServicePort = Pick<ChatService, 'read' | 'projectContext'>;
+export type ChatWorkspaceServicePort = Pick<ChatService, 'read'>;
+
+export interface PinnedAuthorizedRoot {
+  readonly canonicalPath: string;
+  readonly dev: number;
+  readonly ino: number;
+}
+
+export interface WorkspaceAuthorizedRoots {
+  readonly hasExplicitProjectRoots: boolean;
+  readonly pinnedRoots: readonly PinnedAuthorizedRoot[];
+}
+
+function pinDirectoryIdentitySync(rawPath: string): PinnedAuthorizedRoot | undefined {
+  try {
+    const canonicalPath = realpathSync(rawPath);
+    const lstatInfo = lstatSync(canonicalPath);
+    if (lstatInfo.isSymbolicLink() || !lstatInfo.isDirectory()) return undefined;
+    const statInfo = statSync(canonicalPath);
+    if (!statInfo.isDirectory()) return undefined;
+    return {
+      canonicalPath,
+      dev: statInfo.dev,
+      ino: statInfo.ino
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Snapshot authorized roots at app/route construction time to match
+ * `ChatService.#projectRootsNow()`: explicit `projectRoots` plus the
+ * server-owned `defaultWorkspaceDirectory`.
+ */
+export function createWorkspaceAuthorizedRoots(options: {
+  readonly projectRoots?: readonly string[];
+  readonly defaultWorkspaceDirectory?: string;
+}): WorkspaceAuthorizedRoots {
+  const configured = options.projectRoots ?? [];
+  const pinnedRoots: PinnedAuthorizedRoot[] = [];
+  const seen = new Set<string>();
+
+  for (const raw of configured) {
+    const pinned = pinDirectoryIdentitySync(raw);
+    if (pinned && !seen.has(pinned.canonicalPath)) {
+      seen.add(pinned.canonicalPath);
+      pinnedRoots.push(pinned);
+    }
+  }
+  if (options.defaultWorkspaceDirectory !== undefined) {
+    const pinnedDefault = pinDirectoryIdentitySync(options.defaultWorkspaceDirectory);
+    if (pinnedDefault && !seen.has(pinnedDefault.canonicalPath)) {
+      seen.add(pinnedDefault.canonicalPath);
+      pinnedRoots.push(pinnedDefault);
+    }
+  }
+
+  return {
+    hasExplicitProjectRoots: configured.length > 0,
+    pinnedRoots
+  };
+}
 
 function errorCode(error: unknown): string | undefined {
   return typeof error === 'object' && error !== null && 'code' in error
@@ -138,18 +224,78 @@ function directoryDisplayName(directory: string): string {
   return path.basename(directory) || directory;
 }
 
-type WorkspaceRootResolution =
-  | { readonly ok: true; readonly canonicalRoot: string }
-  | {
-      readonly ok: false;
-      readonly reasonCode: 'directory_missing' | 'not_a_directory' | 'filesystem_root_refused';
-      readonly message: string;
-    };
+function directoryOpenFlags(): number {
+  return (
+    constants.O_RDONLY |
+    constants.O_DIRECTORY |
+    (process.platform === 'darwin' ? DARWIN_O_NOFOLLOW_ANY : constants.O_NOFOLLOW)
+  );
+}
 
-async function resolveWorkspaceRoot(directory: string): Promise<WorkspaceRootResolution> {
-  let entryStat;
+function sameFileIdentity(
+  left: Pick<Stats, 'dev' | 'ino'>,
+  right: Pick<Stats, 'dev' | 'ino'>
+): boolean {
+  return left.dev === right.dev && left.ino === right.ino;
+}
+
+function isWithinDirectory(root: string, candidate: string): boolean {
+  const rel = path.relative(root, candidate);
+  return (
+    rel === '' ||
+    (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel))
+  );
+}
+
+async function isPinnedRootValid(pinned: PinnedAuthorizedRoot): Promise<boolean> {
   try {
-    entryStat = await lstat(directory);
+    const entryLstat = await lstat(pinned.canonicalPath);
+    if (entryLstat.isSymbolicLink() || !entryLstat.isDirectory()) return false;
+    const resolved = await realpath(pinned.canonicalPath);
+    if (resolved !== pinned.canonicalPath) return false;
+    const currentStat = await stat(pinned.canonicalPath);
+    return currentStat.isDirectory() && sameFileIdentity(currentStat, pinned);
+  } catch {
+    return false;
+  }
+}
+
+async function findValidMatchingPinnedRoot(
+  canonicalTarget: string,
+  targetStat: Stats,
+  authorizedRoots: WorkspaceAuthorizedRoots
+): Promise<PinnedAuthorizedRoot | undefined> {
+  for (const pinned of authorizedRoots.pinnedRoots) {
+    if (!isWithinDirectory(pinned.canonicalPath, canonicalTarget)) continue;
+    if (canonicalTarget === pinned.canonicalPath && !sameFileIdentity(targetStat, pinned)) {
+      continue;
+    }
+    if (await isPinnedRootValid(pinned)) {
+      return pinned;
+    }
+  }
+  return undefined;
+}
+
+interface OpenedWorkspaceRoot {
+  readonly ok: true;
+  readonly canonicalRoot: string;
+  readonly rootHandle: FileHandle;
+  readonly rootStat: Stats;
+}
+
+interface FailedWorkspaceRoot {
+  readonly ok: false;
+  readonly reasonCode: 'directory_missing' | 'not_a_directory' | 'filesystem_root_refused';
+  readonly message: string;
+}
+
+async function resolveAndOpenWorkspaceRoot(
+  directory: string
+): Promise<OpenedWorkspaceRoot | FailedWorkspaceRoot> {
+  let entryLstat: Stats;
+  try {
+    entryLstat = await lstat(directory);
   } catch (error) {
     const code = errorCode(error);
     if (code === 'ENOENT') {
@@ -169,7 +315,7 @@ async function resolveWorkspaceRoot(directory: string): Promise<WorkspaceRootRes
     throw error;
   }
 
-  if (!entryStat.isDirectory() && !entryStat.isSymbolicLink()) {
+  if (!entryLstat.isDirectory() && !entryLstat.isSymbolicLink()) {
     return {
       ok: false,
       reasonCode: 'not_a_directory',
@@ -199,9 +345,17 @@ async function resolveWorkspaceRoot(directory: string): Promise<WorkspaceRootRes
     throw error;
   }
 
-  let canonicalStat;
+  if (path.dirname(canonicalRoot) === canonicalRoot) {
+    return {
+      ok: false,
+      reasonCode: 'filesystem_root_refused',
+      message: 'Inspecting the filesystem root is not allowed.'
+    };
+  }
+
+  let rootHandle: FileHandle;
   try {
-    canonicalStat = await stat(canonicalRoot);
+    rootHandle = await open(canonicalRoot, directoryOpenFlags());
   } catch (error) {
     const code = errorCode(error);
     if (code === 'ENOENT') {
@@ -211,7 +365,7 @@ async function resolveWorkspaceRoot(directory: string): Promise<WorkspaceRootRes
         message: 'Chat workspace directory does not exist.'
       };
     }
-    if (code === 'ENOTDIR') {
+    if (code === 'ENOTDIR' || code === 'ELOOP') {
       return {
         ok: false,
         reasonCode: 'not_a_directory',
@@ -221,29 +375,87 @@ async function resolveWorkspaceRoot(directory: string): Promise<WorkspaceRootRes
     throw error;
   }
 
-  if (!canonicalStat.isDirectory()) {
-    return {
-      ok: false,
-      reasonCode: 'not_a_directory',
-      message: 'Chat workspace path is not a directory.'
-    };
-  }
+  try {
+    const rootStat = await rootHandle.stat();
+    if (!rootStat.isDirectory()) {
+      await rootHandle.close().catch(() => {});
+      return {
+        ok: false,
+        reasonCode: 'not_a_directory',
+        message: 'Chat workspace path is not a directory.'
+      };
+    }
 
-  if (path.dirname(canonicalRoot) === canonicalRoot) {
-    return {
-      ok: false,
-      reasonCode: 'filesystem_root_refused',
-      message: 'Inspecting the filesystem root is not allowed.'
-    };
-  }
+    const dirStat = await stat(directory);
+    if (!dirStat.isDirectory() || !sameFileIdentity(dirStat, rootStat)) {
+      await rootHandle.close().catch(() => {});
+      return {
+        ok: false,
+        reasonCode: 'not_a_directory',
+        message: 'Chat workspace directory identity changed during inspection.'
+      };
+    }
 
-  return { ok: true, canonicalRoot };
+    return { ok: true, canonicalRoot, rootHandle, rootStat };
+  } catch (error) {
+    await rootHandle.close().catch(() => {});
+    const code = errorCode(error);
+    if (code === 'ENOENT') {
+      return {
+        ok: false,
+        reasonCode: 'directory_missing',
+        message: 'Chat workspace directory does not exist.'
+      };
+    }
+    if (code === 'ENOTDIR' || code === 'ELOOP') {
+      return {
+        ok: false,
+        reasonCode: 'not_a_directory',
+        message: 'Chat workspace path is not a directory.'
+      };
+    }
+    throw error;
+  }
 }
 
-function buildSanitizedGitEnv(): NodeJS.ProcessEnv {
+async function verifyWorkspaceRootIdentity(
+  directory: string,
+  canonicalRoot: string,
+  rootStat: Stats,
+  matchedPinnedRoot: PinnedAuthorizedRoot | undefined
+): Promise<'ok' | 'missing' | 'changed'> {
+  try {
+    const [currentDirStat, currentCanonicalLstat] = await Promise.all([
+      stat(directory),
+      lstat(canonicalRoot)
+    ]);
+    if (
+      !currentDirStat.isDirectory() ||
+      !sameFileIdentity(currentDirStat, rootStat) ||
+      currentCanonicalLstat.isSymbolicLink() ||
+      !currentCanonicalLstat.isDirectory() ||
+      !sameFileIdentity(currentCanonicalLstat, rootStat)
+    ) {
+      return 'changed';
+    }
+    if (matchedPinnedRoot !== undefined && !(await isPinnedRootValid(matchedPinnedRoot))) {
+      return 'changed';
+    }
+    return 'ok';
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return 'missing';
+    return 'changed';
+  }
+}
+
+function buildSanitizedGitEnv(extraEnv?: Readonly<Record<string, string>>): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     GIT_TERMINAL_PROMPT: '0',
-    GIT_OPTIONAL_LOCKS: '0'
+    GIT_OPTIONAL_LOCKS: '0',
+    GIT_NO_LAZY_FETCH: '1',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_ATTR_NOSYSTEM: '1'
   };
   for (const key of SAFE_GIT_ENV_KEYS) {
     const value = process.env[key];
@@ -251,23 +463,66 @@ function buildSanitizedGitEnv(): NodeJS.ProcessEnv {
       env[key] = value;
     }
   }
+  if (extraEnv !== undefined) {
+    Object.assign(env, extraEnv);
+  }
   return env;
 }
 
-async function runGit(cwd: string, args: readonly string[]): Promise<string | null> {
+type GitRunResult =
+  | { readonly ok: true; readonly stdout: string }
+  | { readonly ok: false; readonly reason: 'timeout' | 'overflow' | 'failed' };
+
+async function runGit(
+  cwd: string,
+  args: readonly string[],
+  extraEnv?: Readonly<Record<string, string>>
+): Promise<GitRunResult> {
   try {
-    const { stdout } = await execFileAsync('git', args, {
+    const { stdout } = await execFileAsync('git', [...SAFE_GIT_ARGS_PREFIX, ...args], {
       cwd,
-      env: buildSanitizedGitEnv(),
+      env: buildSanitizedGitEnv(extraEnv),
       timeout: GIT_COMMAND_TIMEOUT_MS,
       maxBuffer: GIT_MAX_BUFFER_BYTES,
       windowsHide: true,
       encoding: 'utf8'
     });
-    return stdout;
-  } catch {
-    return null;
+    return { ok: true, stdout };
+  } catch (error) {
+    const err = error as { code?: unknown; killed?: unknown };
+    if (err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+      return { ok: false, reason: 'overflow' };
+    }
+    if (err.killed === true || err.code === 'ETIMEDOUT') {
+      return { ok: false, reason: 'timeout' };
+    }
+    return { ok: false, reason: 'failed' };
   }
+}
+
+function statusReasonFromGitFailure(
+  reason: 'timeout' | 'overflow' | 'failed'
+): ChatWorkspaceGitStatusReasonCode {
+  switch (reason) {
+    case 'timeout':
+      return 'git_status_timeout';
+    case 'overflow':
+      return 'git_status_overflow';
+    case 'failed':
+      return 'git_status_failed';
+  }
+}
+
+function emptyDirtySummary(): ChatWorkspaceGitDirtySummary {
+  return {
+    modified: 0,
+    added: 0,
+    deleted: 0,
+    renamed: 0,
+    untracked: 0,
+    conflicted: 0,
+    total: 0
+  };
 }
 
 function extractPorcelainPath(record: string, fieldsBeforePath: number): string | null {
@@ -289,6 +544,50 @@ function classifyGitStatus(recordType: string, xy: string): ChatWorkspaceGitFile
   return 'modified';
 }
 
+type ProjectedGitPath =
+  | { readonly kind: 'outside' }
+  | { readonly kind: 'unrepresentable' }
+  | { readonly kind: 'valid'; readonly relativePath: string };
+
+function projectWorktreeGitPath(
+  worktreeRoot: string,
+  canonicalRoot: string,
+  gitRelPath: string
+): ProjectedGitPath {
+  if (gitRelPath.length === 0) return { kind: 'outside' };
+  const rawSegments = gitRelPath.split('/');
+  const absFilePath = path.join(worktreeRoot, ...rawSegments);
+  const relFromCanonical = path.relative(canonicalRoot, absFilePath);
+  if (
+    relFromCanonical === '' ||
+    relFromCanonical === '..' ||
+    relFromCanonical.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relFromCanonical)
+  ) {
+    return { kind: 'outside' };
+  }
+
+  const relPosix =
+    path.sep === '/' ? relFromCanonical : relFromCanonical.split(path.sep).join('/');
+  if (
+    relPosix.includes('\\') ||
+    relPosix.includes('\0') ||
+    relPosix
+      .split('/')
+      .some(
+        (segment) =>
+          segment === '' ||
+          segment === '.' ||
+          segment === '..' ||
+          segment.toLowerCase() === '.git'
+      )
+  ) {
+    return { kind: 'unrepresentable' };
+  }
+
+  return { kind: 'valid', relativePath: relPosix };
+}
+
 function parsePorcelainV2Status(
   statusStdout: string,
   worktreeRoot: string,
@@ -296,25 +595,9 @@ function parsePorcelainV2Status(
   repoRoot: string,
   isWorktree: boolean
 ): ChatWorkspaceGitInfo | null {
-  const relativeToWorktree = path.relative(worktreeRoot, canonicalRoot);
-  if (
-    relativeToWorktree === '..' ||
-    relativeToWorktree.startsWith(`..${path.sep}`) ||
-    path.isAbsolute(relativeToWorktree)
-  ) {
+  if (!isWithinDirectory(worktreeRoot, canonicalRoot)) {
     return null;
   }
-  const workspaceSubdirPosix =
-    relativeToWorktree === '' ? '' : relativeToWorktree.split(path.sep).join('/');
-  const workspaceSubdirPrefix = workspaceSubdirPosix === '' ? '' : `${workspaceSubdirPosix}/`;
-
-  const toWorkspaceRelative = (worktreeRelPath: string): string | undefined => {
-    const normalized = worktreeRelPath.replaceAll('\\', '/');
-    if (workspaceSubdirPrefix === '') return normalized;
-    if (!normalized.startsWith(workspaceSubdirPrefix)) return undefined;
-    const rel = normalized.slice(workspaceSubdirPrefix.length);
-    return rel.length > 0 ? rel : undefined;
-  };
 
   let branch: string | null = null;
   let detached = false;
@@ -329,14 +612,16 @@ function parsePorcelainV2Status(
   let untracked = 0;
   let conflicted = 0;
   let total = 0;
+  let hasOmittedChangedFiles = false;
   const changedFiles: ChatWorkspaceChangedFile[] = [];
 
   const recordChange = (
-    relPath: string,
+    projected: ProjectedGitPath,
     status: ChatWorkspaceGitFileStatus,
     xy: string,
     originalPath?: string
   ): void => {
+    if (projected.kind === 'outside') return;
     total += 1;
     switch (status) {
       case 'modified':
@@ -358,16 +643,23 @@ function parsePorcelainV2Status(
         conflicted += 1;
         break;
     }
+
+    if (projected.kind === 'unrepresentable') {
+      hasOmittedChangedFiles = true;
+      return;
+    }
     if (changedFiles.length < MAX_CHANGED_FILES) {
       const x = xy[0] ?? '.';
       const y = xy[1] ?? '.';
       changedFiles.push({
-        path: relPath,
+        path: projected.relativePath,
         status,
         staged: x !== '.' && x !== '?',
         unstaged: y !== '.' && y !== '?',
         ...(originalPath === undefined ? {} : { originalPath })
       });
+    } else {
+      hasOmittedChangedFiles = true;
     }
   };
 
@@ -407,17 +699,15 @@ function parsePorcelainV2Status(
       const xy = record.slice(2, 4);
       const rawPath = extractPorcelainPath(record, 9);
       if (!rawPath) continue;
-      const relPath = toWorkspaceRelative(rawPath);
-      if (relPath === undefined) continue;
-      const origNormalized =
-        rawOriginalPath === undefined ? '' : rawOriginalPath.replaceAll('\\', '/');
+      const projectedTarget = projectWorktreeGitPath(worktreeRoot, canonicalRoot, rawPath);
+      if (projectedTarget.kind === 'outside') continue;
+      const projectedOrigin =
+        rawOriginalPath === undefined
+          ? { kind: 'outside' as const }
+          : projectWorktreeGitPath(worktreeRoot, canonicalRoot, rawOriginalPath);
       const originalPath =
-        origNormalized.length === 0
-          ? undefined
-          : workspaceSubdirPosix === ''
-            ? origNormalized
-            : path.posix.relative(workspaceSubdirPosix, origNormalized);
-      recordChange(relPath, classifyGitStatus('2', xy), xy, originalPath);
+        projectedOrigin.kind === 'valid' ? projectedOrigin.relativePath : undefined;
+      recordChange(projectedTarget, classifyGitStatus('2', xy), xy, originalPath);
       continue;
     }
 
@@ -437,9 +727,11 @@ function parsePorcelainV2Status(
     }
 
     if (!rawPath) continue;
-    const relPath = toWorkspaceRelative(rawPath);
-    if (relPath === undefined) continue;
-    recordChange(relPath, classifyGitStatus(tag, xy), xy);
+    recordChange(
+      projectWorktreeGitPath(worktreeRoot, canonicalRoot, rawPath),
+      classifyGitStatus(tag, xy),
+      xy
+    );
   }
 
   return {
@@ -451,6 +743,7 @@ function parsePorcelainV2Status(
     worktreeRoot,
     repoRoot,
     isWorktree,
+    statusAvailable: true,
     dirtySummary: {
       modified,
       added,
@@ -461,22 +754,98 @@ function parsePorcelainV2Status(
       total
     },
     changedFiles,
-    changedFilesTruncated: total > MAX_CHANGED_FILES
+    changedFilesTruncated: total > MAX_CHANGED_FILES || hasOmittedChangedFiles
   };
 }
 
+async function readLightweightHeadInfo(canonicalRoot: string): Promise<{
+  readonly branch: string | null;
+  readonly detached: boolean;
+  readonly headShortSha: string | null;
+}> {
+  const [branchRes, headRes] = await Promise.all([
+    runGit(canonicalRoot, ['symbolic-ref', '--quiet', '--short', 'HEAD']),
+    runGit(canonicalRoot, ['rev-parse', '--verify', '--quiet', 'HEAD'])
+  ]);
+  const branchText = branchRes.ok ? branchRes.stdout.trim() : '';
+  const detached = !branchRes.ok || branchText.length === 0;
+  const branch = detached ? null : branchText;
+  const oidText = headRes.ok ? headRes.stdout.trim() : '';
+  const headShortSha = oidText.length > 0 ? oidText.slice(0, 8) : null;
+  return { branch, detached, headShortSha };
+}
+
+async function unavailableGitStatusInfo(
+  canonicalRoot: string,
+  worktreeRoot: string,
+  repoRoot: string,
+  isWorktree: boolean,
+  failureReason: 'timeout' | 'overflow' | 'failed'
+): Promise<ChatWorkspaceGitInfo> {
+  const headInfo = await readLightweightHeadInfo(canonicalRoot);
+  return {
+    branch: headInfo.branch,
+    detached: headInfo.detached,
+    headShortSha: headInfo.headShortSha,
+    ahead: 0,
+    behind: 0,
+    worktreeRoot,
+    repoRoot,
+    isWorktree,
+    statusAvailable: false,
+    statusReasonCode: statusReasonFromGitFailure(failureReason),
+    dirtySummary: emptyDirtySummary(),
+    changedFiles: [],
+    changedFilesTruncated: false
+  };
+}
+
+function buildFilterSuppressionEnv(configListStdout: string): Record<string, string> | null {
+  const filterNames = new Set<string>();
+  for (const entry of configListStdout.split('\0')) {
+    if (entry.length === 0) continue;
+    const newlineIndex = entry.indexOf('\n');
+    const key = newlineIndex >= 0 ? entry.slice(0, newlineIndex) : entry;
+    const match = /^filter\.(.+)\.(?:clean|smudge|process)$/isu.exec(key);
+    if (match?.[1]) {
+      filterNames.add(match[1]);
+    }
+  }
+
+  if (filterNames.size === 0) return {};
+
+  const pairs: Array<readonly [string, string]> = [];
+  for (const name of filterNames) {
+    if (name.includes('\n') || name.includes('\0')) {
+      return null;
+    }
+    pairs.push([`filter.${name}.clean`, '']);
+    pairs.push([`filter.${name}.smudge`, '']);
+    pairs.push([`filter.${name}.process`, '']);
+    pairs.push([`filter.${name}.required`, 'false']);
+  }
+
+  const env: Record<string, string> = {
+    GIT_CONFIG_COUNT: String(pairs.length)
+  };
+  pairs.forEach(([key, value], index) => {
+    env[`GIT_CONFIG_KEY_${index}`] = key;
+    env[`GIT_CONFIG_VALUE_${index}`] = value;
+  });
+  return env;
+}
+
 async function inspectGitRepository(canonicalRoot: string): Promise<ChatWorkspaceGitInfo | null> {
-  const revParseStdout = await runGit(canonicalRoot, [
-    '--no-optional-locks',
+  const revParseRes = await runGit(canonicalRoot, [
     'rev-parse',
     '--path-format=absolute',
     '--show-toplevel',
     '--git-dir',
     '--git-common-dir'
   ]);
-  if (revParseStdout === null) return null;
+  if (!revParseRes.ok) return null;
 
-  const lines = revParseStdout.replace(/\r?\n$/, '').split(/\r?\n/);
+  const lines = revParseRes.stdout.replace(/\r?\n$/, '').split(/\r?\n/);
   if (lines.length !== 3 || lines.some((line) => line.length === 0)) return null;
   const [worktreeRootRaw, gitDirRaw, gitCommonDirRaw] = lines as [string, string, string];
 
@@ -493,29 +862,97 @@ async function inspectGitRepository(canonicalRoot: string): Promise<ChatWorkspac
     return null;
   }
 
+  if (!isWithinDirectory(realWorktreeRoot, canonicalRoot)) {
+    return null;
+  }
+
   const isWorktree = realGitDir !== realGitCommonDir;
   const repoRoot =
     path.basename(realGitCommonDir) === '.git'
       ? path.dirname(realGitCommonDir)
       : realWorktreeRoot;
 
-  const statusStdout = await runGit(canonicalRoot, [
-    '--no-optional-locks',
-    'status',
-    '--porcelain=v2',
-    '--branch',
-    '-z',
-    '-uall'
-  ]);
-  if (statusStdout === null) return null;
+  const configRes = await runGit(canonicalRoot, ['config', '--list', '-z']);
+  if (!configRes.ok) {
+    return unavailableGitStatusInfo(
+      canonicalRoot,
+      realWorktreeRoot,
+      repoRoot,
+      isWorktree,
+      configRes.reason
+    );
+  }
+
+  const filterSuppressionEnv = buildFilterSuppressionEnv(configRes.stdout);
+  if (filterSuppressionEnv === null) {
+    return unavailableGitStatusInfo(
+      canonicalRoot,
+      realWorktreeRoot,
+      repoRoot,
+      isWorktree,
+      'failed'
+    );
+  }
+
+  const statusRes = await runGit(
+    canonicalRoot,
+    ['status', '--porcelain=v2', '--branch', '-z', '-uall'],
+    filterSuppressionEnv
+  );
+  if (!statusRes.ok) {
+    return unavailableGitStatusInfo(
+      canonicalRoot,
+      realWorktreeRoot,
+      repoRoot,
+      isWorktree,
+      statusRes.reason
+    );
+  }
 
   return parsePorcelainV2Status(
-    statusStdout,
+    statusRes.stdout,
     realWorktreeRoot,
     canonicalRoot,
     repoRoot,
     isWorktree
   );
+}
+
+async function readGitInternalDirs(canonicalRoot: string): Promise<readonly string[]> {
+  const revParseRes = await runGit(canonicalRoot, [
+    'rev-parse',
+    '--path-format=absolute',
+    '--git-dir',
+    '--git-common-dir'
+  ]);
+  if (!revParseRes.ok) return [];
+
+  const lines = revParseRes.stdout.replace(/\r?\n$/, '').split(/\r?\n/);
+  const dirs: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of lines) {
+    if (raw.length === 0) continue;
+    try {
+      const resolved = await realpath(raw);
+      if (!seen.has(resolved)) {
+        seen.add(resolved);
+        dirs.push(resolved);
+      }
+    } catch {
+      // Ignore unresolvable metadata dir entries.
+    }
+  }
+  return dirs;
+}
+
+function isInsideAnyDirectory(candidate: string, directories: readonly string[]): boolean {
+  return directories.some((dir) => isWithinDirectory(dir, candidate));
+}
+
+function hasCaseInsensitiveGitSegment(root: string, target: string): boolean {
+  const rel = path.relative(root, target);
+  if (rel === '') return false;
+  return rel.split(path.sep).some((segment) => segment.toLowerCase() === '.git');
 }
 
 export function validateTreeRelativePath(rawPath: string): string {
@@ -530,7 +967,11 @@ export function validateTreeRelativePath(rawPath: string): string {
   const segments = rawPath.split('/');
   if (
     segments.some(
-      (segment) => segment === '' || segment === '.' || segment === '..' || segment === '.git'
+      (segment) =>
+        segment === '' ||
+        segment === '.' ||
+        segment === '..' ||
+        segment.toLowerCase() === '.git'
     )
   ) {
     throw new WorkspaceInspectorError(
@@ -542,58 +983,129 @@ export function validateTreeRelativePath(rawPath: string): string {
   return rawPath;
 }
 
-async function resolveSafeTreeDirectory(
+interface OpenedTargetDirectory {
+  readonly targetDir: string;
+  readonly targetHandle: FileHandle;
+  readonly targetStat: Stats;
+  readonly ownsHandle: boolean;
+}
+
+async function resolveAndOpenSafeTreeDirectory(
   canonicalRoot: string,
-  relativePath: string
-): Promise<string> {
-  if (relativePath === '') return canonicalRoot;
-
-  const segments = relativePath.split('/');
-  let currentDir = canonicalRoot;
-  for (const segment of segments) {
-    currentDir = path.join(currentDir, segment);
-    let entryStat;
-    try {
-      entryStat = await lstat(currentDir);
-    } catch (error) {
-      const code = errorCode(error);
-      if (code === 'ENOENT') {
-        throw new WorkspaceInspectorError(
-          404,
-          'workspace_path_not_found',
-          'Requested workspace directory does not exist.'
-        );
-      }
-      if (code === 'ENOTDIR') {
-        throw new WorkspaceInspectorError(
-          400,
-          'workspace_not_a_directory',
-          'Requested workspace path is not a directory.'
-        );
-      }
-      throw error;
-    }
-
-    if (entryStat.isSymbolicLink()) {
+  rootHandle: FileHandle,
+  rootStat: Stats,
+  relativePath: string,
+  gitInternalDirs: readonly string[]
+): Promise<OpenedTargetDirectory> {
+  if (relativePath === '') {
+    if (isInsideAnyDirectory(canonicalRoot, gitInternalDirs)) {
       throw new WorkspaceInspectorError(
         400,
-        'workspace_symlink_refused',
-        'Symbolic links cannot be traversed in workspace tree inspection.'
+        'workspace_path_invalid',
+        'Git internal directories cannot be inspected.'
       );
     }
-    if (!entryStat.isDirectory()) {
-      throw new WorkspaceInspectorError(
-        400,
-        'workspace_not_a_directory',
-        'Requested workspace path is not a directory.'
-      );
-    }
+    return {
+      targetDir: canonicalRoot,
+      targetHandle: rootHandle,
+      targetStat: rootStat,
+      ownsHandle: false
+    };
   }
 
-  let resolvedTarget: string;
+  const segments = relativePath.split('/');
+  const flags = directoryOpenFlags();
+  let currentDir = canonicalRoot;
+  let finalHandle: FileHandle | undefined;
+  let finalStat: Stats | undefined;
+
   try {
-    resolvedTarget = await realpath(currentDir);
+    for (let i = 0; i < segments.length; i += 1) {
+      const segment = segments[i]!;
+      currentDir = path.join(currentDir, segment);
+
+      let segHandle: FileHandle;
+      try {
+        segHandle = await open(currentDir, flags);
+      } catch (error) {
+        const code = errorCode(error);
+        if (code === 'ENOENT') {
+          throw new WorkspaceInspectorError(
+            404,
+            'workspace_path_not_found',
+            'Requested workspace directory does not exist.'
+          );
+        }
+        if (code === 'ELOOP') {
+          throw new WorkspaceInspectorError(
+            400,
+            'workspace_symlink_refused',
+            'Symbolic links cannot be traversed in workspace tree inspection.'
+          );
+        }
+        if (code === 'ENOTDIR') {
+          throw new WorkspaceInspectorError(
+            400,
+            'workspace_not_a_directory',
+            'Requested workspace path is not a directory.'
+          );
+        }
+        throw error;
+      }
+
+      const isLast = i === segments.length - 1;
+      try {
+        const segStat = await segHandle.stat();
+        if (!segStat.isDirectory()) {
+          throw new WorkspaceInspectorError(
+            400,
+            'workspace_not_a_directory',
+            'Requested workspace path is not a directory.'
+          );
+        }
+
+        const segReal = await realpath(currentDir);
+        if (!isWithinDirectory(canonicalRoot, segReal)) {
+          throw new WorkspaceInspectorError(
+            400,
+            'workspace_symlink_refused',
+            'Target directory resolves outside the workspace root.'
+          );
+        }
+        const realStat = await stat(segReal);
+        if (!sameFileIdentity(realStat, segStat)) {
+          throw new WorkspaceInspectorError(
+            400,
+            'workspace_symlink_refused',
+            'Target directory identity changed during resolution.'
+          );
+        }
+        if (
+          hasCaseInsensitiveGitSegment(canonicalRoot, segReal) ||
+          isInsideAnyDirectory(segReal, gitInternalDirs)
+        ) {
+          throw new WorkspaceInspectorError(
+            400,
+            'workspace_path_invalid',
+            'Git internal directories cannot be inspected.'
+          );
+        }
+
+        if (isLast) {
+          finalHandle = segHandle;
+          finalStat = segStat;
+          currentDir = segReal;
+        }
+      } finally {
+        if (!isLast || finalHandle !== segHandle) {
+          await segHandle.close().catch(() => {});
+        }
+      }
+    }
   } catch (error) {
+    if (finalHandle !== undefined) {
+      await finalHandle.close().catch(() => {});
+    }
     if (errorCode(error) === 'ENOENT') {
       throw new WorkspaceInspectorError(
         404,
@@ -604,15 +1116,28 @@ async function resolveSafeTreeDirectory(
     throw error;
   }
 
-  if (resolvedTarget !== canonicalRoot && !resolvedTarget.startsWith(`${canonicalRoot}${path.sep}`)) {
-    throw new WorkspaceInspectorError(
-      400,
-      'workspace_symlink_refused',
-      'Target directory resolves outside the workspace root.'
-    );
-  }
+  return {
+    targetDir: currentDir,
+    targetHandle: finalHandle!,
+    targetStat: finalStat!,
+    ownsHandle: true
+  };
+}
 
-  return resolvedTarget;
+async function verifyTargetDirectoryStillValid(
+  targetDir: string,
+  targetStat: Stats
+): Promise<boolean> {
+  try {
+    const currentLstat = await lstat(targetDir);
+    return (
+      !currentLstat.isSymbolicLink() &&
+      currentLstat.isDirectory() &&
+      sameFileIdentity(currentLstat, targetStat)
+    );
+  } catch {
+    return false;
+  }
 }
 
 function compareTreeEntries(a: ChatWorkspaceTreeEntry, b: ChatWorkspaceTreeEntry): number {
@@ -629,82 +1154,146 @@ function compareTreeEntries(a: ChatWorkspaceTreeEntry, b: ChatWorkspaceTreeEntry
   return 0;
 }
 
-async function mapDirectoryEntries(
+type MappedEntryOutcome =
+  | { readonly kind: 'hidden_git' }
+  | { readonly kind: 'enoent' }
+  | { readonly kind: 'entry'; readonly entry: ChatWorkspaceTreeEntry };
+
+async function readTreeEntries(
   targetDir: string,
   relativePath: string,
   names: readonly string[],
-  projectContextAuthorized: boolean
-): Promise<ChatWorkspaceTreeEntry[]> {
-  const entries: ChatWorkspaceTreeEntry[] = [];
+  projectContextAuthorized: boolean,
+  gitInternalDirs: readonly string[]
+): Promise<{ readonly entries: ChatWorkspaceTreeEntry[]; readonly totalEntries: number }> {
+  const childGitNames = new Set<string>();
+  for (const gitDir of gitInternalDirs) {
+    if (gitDir !== targetDir && path.dirname(gitDir) === targetDir) {
+      childGitNames.add(path.basename(gitDir).toLowerCase());
+    }
+  }
+
+  const candidateNames = names.filter((name) => {
+    const lower = name.toLowerCase();
+    return lower !== '.git' && !childGitNames.has(lower);
+  });
+
+  const outcomes: MappedEntryOutcome[] = new Array(candidateNames.length);
   let cursor = 0;
 
   const worker = async (): Promise<void> => {
-    while (cursor < names.length) {
+    while (cursor < candidateNames.length) {
       const index = cursor;
       cursor += 1;
-      const name = names[index]!;
-      let entryStat;
+      const name = candidateNames[index]!;
+      const fullPath = path.join(targetDir, name);
+
+      let entryStat: Stats;
       try {
-        entryStat = await lstat(path.join(targetDir, name));
+        entryStat = await lstat(fullPath);
       } catch (error) {
-        if (errorCode(error) === 'ENOENT') continue;
+        if (errorCode(error) === 'ENOENT') {
+          outcomes[index] = { kind: 'enoent' };
+          continue;
+        }
         throw error;
+      }
+
+      if (
+        gitInternalDirs.length > 0 &&
+        (entryStat.isDirectory() || entryStat.isSymbolicLink())
+      ) {
+        try {
+          const resolved = await realpath(fullPath);
+          if (isInsideAnyDirectory(resolved, gitInternalDirs)) {
+            outcomes[index] = { kind: 'hidden_git' };
+            continue;
+          }
+        } catch {
+          // Broken symlinks remain visible as non-expandable symlink entries.
+        }
       }
 
       const entryPath = relativePath === '' ? name : `${relativePath}/${name}`;
       if (entryStat.isSymbolicLink()) {
-        entries.push({
-          name,
-          path: entryPath,
-          kind: 'symlink',
-          sizeBytes: null,
-          expandable: false,
-          ignoredOrHeavy: false,
-          referenceable: false
-        });
+        outcomes[index] = {
+          kind: 'entry',
+          entry: {
+            name,
+            path: entryPath,
+            kind: 'symlink',
+            sizeBytes: null,
+            expandable: false,
+            ignoredOrHeavy: false,
+            referenceable: false
+          }
+        };
       } else if (entryStat.isDirectory()) {
-        entries.push({
-          name,
-          path: entryPath,
-          kind: 'directory',
-          sizeBytes: null,
-          expandable: true,
-          ignoredOrHeavy: HEAVY_DIRECTORY_NAMES.has(name),
-          referenceable: false
-        });
+        outcomes[index] = {
+          kind: 'entry',
+          entry: {
+            name,
+            path: entryPath,
+            kind: 'directory',
+            sizeBytes: null,
+            expandable: true,
+            ignoredOrHeavy: HEAVY_DIRECTORY_NAMES.has(name),
+            referenceable: false
+          }
+        };
       } else if (entryStat.isFile()) {
-        entries.push({
-          name,
-          path: entryPath,
-          kind: 'file',
-          sizeBytes: entryStat.size,
-          expandable: false,
-          ignoredOrHeavy: false,
-          referenceable: projectContextAuthorized
-        });
+        outcomes[index] = {
+          kind: 'entry',
+          entry: {
+            name,
+            path: entryPath,
+            kind: 'file',
+            sizeBytes: entryStat.size,
+            expandable: false,
+            ignoredOrHeavy: false,
+            referenceable: projectContextAuthorized
+          }
+        };
       } else {
-        entries.push({
-          name,
-          path: entryPath,
-          kind: 'other',
-          sizeBytes: null,
-          expandable: false,
-          ignoredOrHeavy: false,
-          referenceable: false
-        });
+        outcomes[index] = {
+          kind: 'entry',
+          entry: {
+            name,
+            path: entryPath,
+            kind: 'other',
+            sizeBytes: null,
+            expandable: false,
+            ignoredOrHeavy: false,
+            referenceable: false
+          }
+        };
       }
     }
   };
 
-  const workerCount = Math.min(LSTAT_CONCURRENCY, names.length);
+  const workerCount = Math.min(LSTAT_CONCURRENCY, candidateNames.length);
   await Promise.all(Array.from({ length: workerCount }, () => worker()));
-  return entries;
+
+  let totalEntries = 0;
+  const entries: ChatWorkspaceTreeEntry[] = [];
+  for (const outcome of outcomes) {
+    if (outcome.kind === 'hidden_git') continue;
+    totalEntries += 1;
+    if (outcome.kind === 'entry') {
+      entries.push(outcome.entry);
+    }
+  }
+  entries.sort(compareTreeEntries);
+  return {
+    entries: entries.slice(0, MAX_TREE_ENTRIES),
+    totalEntries
+  };
 }
 
 export async function inspectChatWorkspace(
   chat: ChatWorkspaceServicePort,
   chatId: string,
-  configuredProjectRoots: readonly string[]
+  authorizedRoots: WorkspaceAuthorizedRoots
 ): Promise<ChatWorkspaceSummary> {
   const summary = await chat.read(chatId);
   if (summary.directory === undefined) {
@@ -719,14 +1308,13 @@ export async function inspectChatWorkspace(
     };
   }
 
-  const projectCtx = await chat.projectContext(chatId);
   const directoryName = directoryDisplayName(summary.directory);
-
-  if (configuredProjectRoots.length > 0 && !projectCtx.authorized) {
+  const rootResolution = await resolveAndOpenWorkspaceRoot(summary.directory);
+  if (!rootResolution.ok) {
     return {
       chatId: summary.chatId,
-      status: 'unauthorized',
-      reasonCode: 'project_not_authorized',
+      status: 'unavailable',
+      reasonCode: rootResolution.reasonCode,
       workspaceDirectory: summary.directory,
       directoryName,
       projectContextAuthorized: false,
@@ -735,37 +1323,66 @@ export async function inspectChatWorkspace(
     };
   }
 
-  const rootResolution = await resolveWorkspaceRoot(summary.directory);
-  if (!rootResolution.ok) {
+  try {
+    const matchedRoot = await findValidMatchingPinnedRoot(
+      rootResolution.canonicalRoot,
+      rootResolution.rootStat,
+      authorizedRoots
+    );
+    const projectContextAuthorized = matchedRoot !== undefined;
+
+    if (authorizedRoots.hasExplicitProjectRoots && !projectContextAuthorized) {
+      return {
+        chatId: summary.chatId,
+        status: 'unauthorized',
+        reasonCode: 'project_not_authorized',
+        workspaceDirectory: summary.directory,
+        directoryName,
+        projectContextAuthorized: false,
+        isGitRepo: false,
+        git: null
+      };
+    }
+
+    const git = await inspectGitRepository(rootResolution.canonicalRoot);
+    const validity = await verifyWorkspaceRootIdentity(
+      summary.directory,
+      rootResolution.canonicalRoot,
+      rootResolution.rootStat,
+      matchedRoot
+    );
+    if (validity !== 'ok') {
+      return {
+        chatId: summary.chatId,
+        status: 'unavailable',
+        reasonCode: validity === 'missing' ? 'directory_missing' : 'not_a_directory',
+        workspaceDirectory: summary.directory,
+        directoryName,
+        projectContextAuthorized: false,
+        isGitRepo: false,
+        git: null
+      };
+    }
+
     return {
       chatId: summary.chatId,
-      status: 'unavailable',
-      reasonCode: rootResolution.reasonCode,
+      status: 'ready',
       workspaceDirectory: summary.directory,
       directoryName,
-      projectContextAuthorized: projectCtx.authorized,
-      isGitRepo: false,
-      git: null
+      projectContextAuthorized,
+      isGitRepo: git !== null,
+      git
     };
+  } finally {
+    await rootResolution.rootHandle.close().catch(() => {});
   }
-
-  const git = await inspectGitRepository(rootResolution.canonicalRoot);
-  return {
-    chatId: summary.chatId,
-    status: 'ready',
-    workspaceDirectory: summary.directory,
-    directoryName,
-    projectContextAuthorized: projectCtx.authorized,
-    isGitRepo: git !== null,
-    git
-  };
 }
 
 export async function readChatWorkspaceTree(
   chat: ChatWorkspaceServicePort,
   chatId: string,
   rawPath: string,
-  configuredProjectRoots: readonly string[]
+  authorizedRoots: WorkspaceAuthorizedRoots
 ): Promise<ChatWorkspaceTreeResult> {
   const relativePath = validateTreeRelativePath(rawPath);
   const summary = await chat.read(chatId);
@@ -787,59 +1404,97 @@ export async function readChatWorkspaceTree(
     };
   }
 
-  const projectCtx = await chat.projectContext(chatId);
-  if (configuredProjectRoots.length > 0 && !projectCtx.authorized) {
-    throw new WorkspaceInspectorError(
-      403,
-      'project_not_authorized',
-      'Current chat directory is outside configured WORKBENCH_PROJECT_ROOT.'
-    );
-  }
-
-  const rootResolution = await resolveWorkspaceRoot(summary.directory);
+  const rootResolution = await resolveAndOpenWorkspaceRoot(summary.directory);
   if (!rootResolution.ok) {
     throw new WorkspaceInspectorError(409, rootResolution.reasonCode, rootResolution.message);
   }
 
-  const targetDir = await resolveSafeTreeDirectory(rootResolution.canonicalRoot, relativePath);
-  let names: string[];
+  let openedTarget: OpenedTargetDirectory | undefined;
   try {
-    names = await readdir(targetDir);
-  } catch (error) {
-    const code = errorCode(error);
-    if (code === 'ENOENT') {
+    const matchedRoot = await findValidMatchingPinnedRoot(
+      rootResolution.canonicalRoot,
+      rootResolution.rootStat,
+      authorizedRoots
+    );
+    const projectContextAuthorized = matchedRoot !== undefined;
+
+    if (authorizedRoots.hasExplicitProjectRoots && !projectContextAuthorized) {
       throw new WorkspaceInspectorError(
-        404,
-        'workspace_path_not_found',
-        'Requested workspace directory does not exist.'
+        403,
+        'project_not_authorized',
+        'Current chat directory is outside configured WORKBENCH_PROJECT_ROOT.'
       );
     }
-    if (code === 'ENOTDIR') {
+
+    const gitInternalDirs = await readGitInternalDirs(rootResolution.canonicalRoot);
+    openedTarget = await resolveAndOpenSafeTreeDirectory(
+      rootResolution.canonicalRoot,
+      rootResolution.rootHandle,
+      rootResolution.rootStat,
+      relativePath,
+      gitInternalDirs
+    );
+
+    let names: string[];
+    try {
+      names = await readdir(openedTarget.targetDir);
+    } catch (error) {
+      const code = errorCode(error);
+      if (code === 'ENOENT') {
+        throw new WorkspaceInspectorError(
+          404,
+          'workspace_path_not_found',
+          'Requested workspace directory does not exist.'
+        );
+      }
+      if (code === 'ENOTDIR') {
+        throw new WorkspaceInspectorError(
+          400,
+          'workspace_not_a_directory',
+          'Requested workspace path is not a directory.'
+        );
+      }
+      throw error;
+    }
+
+    const { entries, totalEntries } = await readTreeEntries(
+      openedTarget.targetDir,
+      relativePath,
+      names,
+      projectContextAuthorized,
+      gitInternalDirs
+    );
+
+    const rootValidity = await verifyWorkspaceRootIdentity(
+      summary.directory,
+      rootResolution.canonicalRoot,
+      rootResolution.rootStat,
+      matchedRoot
+    );
+    const targetValid = await verifyTargetDirectoryStillValid(
+      openedTarget.targetDir,
+      openedTarget.targetStat
+    );
+    if (rootValidity !== 'ok' || !targetValid) {
       throw new WorkspaceInspectorError(
         400,
-        'workspace_not_a_directory',
-        'Requested workspace path is not a directory.'
+        'workspace_symlink_refused',
+        'Workspace directory changed or became a symbolic link during inspection.'
       );
     }
-    throw error;
+
+    return {
+      chatId: summary.chatId,
+      status: 'ready',
+      relativePath,
+      entries,
+      totalEntries,
+      truncated: totalEntries > MAX_TREE_ENTRIES
+    };
+  } finally {
+    if (openedTarget?.ownsHandle) {
+      await openedTarget.targetHandle.close().catch(() => {});
+    }
+    await rootResolution.rootHandle.close().catch(() => {});
   }
-
-  const visibleNames = names.filter((name) => name !== '.git');
-  const resolvedEntries = await mapDirectoryEntries(
-    targetDir,
-    relativePath,
-    visibleNames,
-    projectCtx.authorized
-  );
-  resolvedEntries.sort(compareTreeEntries);
-
-  const totalEntries = resolvedEntries.length;
-  return {
-    chatId: summary.chatId,
-    status: 'ready',
-    relativePath,
-    entries: resolvedEntries.slice(0, MAX_TREE_ENTRIES),
-    totalEntries,
-    truncated: totalEntries > MAX_TREE_ENTRIES
-  };
 }

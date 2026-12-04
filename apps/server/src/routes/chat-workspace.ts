@@ -5,6 +5,7 @@ import type { ChatModule } from '@workbench/chat';
 import { localRequestBoundaryError } from '../config.js';
 import {
   WorkspaceInspectorError,
+  createWorkspaceAuthorizedRoots,
   inspectChatWorkspace,
   readChatWorkspaceTree
 } from '../workspace-inspector.js';
@@ -13,6 +14,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 
 export interface RegisterChatWorkspaceRoutesOptions {
   readonly projectRoots?: readonly string[];
+  readonly defaultWorkspaceDirectory?: string;
 }
 
 function beginWorkspaceRequest(request: FastifyRequest, reply: FastifyReply): string | null {
@@ -41,29 +43,15 @@ function beginWorkspaceRequest(request: FastifyRequest, reply: FastifyReply): st
   return chatId;
 }
 
-async function withWorkspaceErrors<T>(
-  reply: FastifyReply,
-  run: () => Promise<T>
-): Promise<{ readonly data: T } | FastifyReply> {
-  try {
-    return { data: await run() };
-  } catch (error) {
-    if (error instanceof WorkspaceInspectorError) {
-      return reply.code(error.status).send({
-        error: error.code,
-        message: error.message
-      });
-    }
-    throw error;
-  }
-}
-
 export function registerChatWorkspaceRoutes(
   app: FastifyInstance,
   chat: ChatModule,
   options: RegisterChatWorkspaceRoutesOptions = {}
 ): void {
-  const configuredProjectRoots = options.projectRoots ?? [];
+  const authorizedRoots = createWorkspaceAuthorizedRoots({
+    projectRoots: options.projectRoots,
+    defaultWorkspaceDirectory: options.defaultWorkspaceDirectory
+  });
 
   app.get(
     '/api/chats/:chatId/workspace',
@@ -80,9 +68,9 @@ export function registerChatWorkspaceRoutes(
         });
       }
 
-      return withWorkspaceErrors(reply, () =>
-        inspectChatWorkspace(chat.service, chatId, configuredProjectRoots)
-      );
+      return {
+        data: await inspectChatWorkspace(chat.service, chatId, authorizedRoots)
+      };
     }
   );
 
@@ -110,9 +98,19 @@ export function registerChatWorkspaceRoutes(
       }
 
       const rawPath = query.path ?? '';
-      return withWorkspaceErrors(reply, () =>
-        readChatWorkspaceTree(chat.service, chatId, rawPath, configuredProjectRoots)
-      );
+      try {
+        return {
+          data: await readChatWorkspaceTree(chat.service, chatId, rawPath, authorizedRoots)
+        };
+      } catch (error) {
+        if (error instanceof WorkspaceInspectorError) {
+          return reply.code(error.status).send({
+            error: error.code,
+            message: error.message
+          });
+        }
+        throw error;
+      }
     }
   );
 }
