@@ -129,6 +129,25 @@ describe('RUX-1 catalog credential providerId metadata', () => {
     expect(mcpCred.usage).toBe('mcp');
     expect(mcpCred.providerId).toBeUndefined();
 
+    // RUX1-09: explicit providerId: null is treated identically to omitted on both usages
+    const nullModelCred = await catalog.createCredential({
+      alias: 'Null Provider Model Key',
+      usage: 'model-provider',
+      providerId: null,
+      secret: 'sk-null-provider'
+    });
+    expect(nullModelCred.providerId).toBeUndefined();
+    expect('providerId' in nullModelCred).toBe(false);
+
+    const nullMcpCred = await catalog.createCredential({
+      alias: 'Null Provider MCP Key',
+      usage: 'mcp',
+      providerId: null,
+      secret: 'mcp-null-provider'
+    });
+    expect(nullMcpCred.providerId).toBeUndefined();
+    expect('providerId' in nullMcpCred).toBe(false);
+
     db.close();
   });
 

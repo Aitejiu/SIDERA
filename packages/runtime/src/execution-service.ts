@@ -513,6 +513,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
   readonly #pendingPreDispatchInterrupts = new Set<string>();
   readonly #ownedExecutions = new Set<string>();
   readonly #inFlightDispatches = new Set<InFlightDispatchEntry>();
+  readonly #inFlightUsageSummaries = new Set<Promise<unknown>>();
   readonly #closeController = new AbortController();
   #closing = false;
   #disposed = false;
@@ -559,7 +560,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
   }
 
   #assertOpen(): void {
-    if (this.#closing) {
+    if (this.#closing || this.#disposed) {
       throw new RuntimeModuleError(
         'runtime_unavailable',
         'The runtime execution gateway is closing.',
@@ -2719,7 +2720,10 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
-        Promise.allSettled([...this.#inFlightDispatches].map((item) => item.promise)),
+        Promise.allSettled([
+          ...[...this.#inFlightDispatches].map((item) => item.promise),
+          ...this.#inFlightUsageSummaries
+        ]),
         new Promise<void>((resolve) => {
           timer = setTimeout(() => {
             timedOut = true;
@@ -2732,7 +2736,8 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       if (timer !== undefined) clearTimeout(timer);
     }
 
-    const unsettledTimedOut = timedOut || this.#inFlightDispatches.size > 0;
+    const unsettledTimedOut =
+      timedOut || this.#inFlightDispatches.size > 0 || this.#inFlightUsageSummaries.size > 0;
     if (unsettledTimedOut) {
       const closeNow = this.#now();
       for (const entry of this.#inFlightDispatches) {
@@ -2806,6 +2811,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
   }
 
   async summarizeUsage(request: RuntimeUsageSummaryRequest): Promise<RuntimeUsageSummary> {
+    this.#assertOpen();
     assertUuid(request.runtimeId, 'runtimeId');
     const days = request.days ?? 30;
     if (!Number.isInteger(days) || days < 1 || days > 365) {
@@ -2817,7 +2823,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     }
     const rawNow = request.now ?? this.#now();
     const parsedNow = parseStrictIsoTimestamp(rawNow, 'now');
-    const window = resolveUsageWindow(days, parsedNow);
+    resolveUsageWindow(days, parsedNow);
     this.#authorizer.authorize('runtime.usage', {
       actor: 'local-owner',
       scopeId: request.runtimeId,
@@ -2831,15 +2837,13 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         'runtime_not_registered'
       );
     }
-    const nativeUsage = await this.#readNativeHistoricalUsage(
-      installation.kind,
-      window.windowStartMs,
-      parsedNow.epochMs
-    );
-    return this.#store.summarizeRuntimeUsage(request.runtimeId, days, parsedNow, nativeUsage);
+    // RUX1-03: Single-installation usage remains strictly isolated to this runtimeId's
+    // workbench executions and never scans cross-installation native disk history.
+    return this.#store.summarizeRuntimeUsage(request.runtimeId, days, parsedNow);
   }
 
   async summarizeKindUsage(request: RuntimeKindUsageSummaryRequest): Promise<RuntimeUsageSummary> {
+    this.#assertOpen();
     const normalizedKind = typeof request.kind === 'string' ? request.kind.trim() : '';
     if (!isOarRuntimeKind(normalizedKind)) {
       throw new RuntimeModuleError(
@@ -2863,26 +2867,32 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       actor: 'local-owner',
       scopeId: GLOBAL_USAGE_SCOPE_ID
     });
-    const kindInstallations = this.#store.listInstallationsByKind(normalizedKind);
-    const preferences = this.#store.getKindPreferences();
-    const preferred = resolvePreferredRuntimeInstallation(
-      normalizedKind,
-      kindInstallations,
-      preferences[normalizedKind]
-    );
-    const nativeUsage = await this.#readNativeHistoricalUsage(
-      normalizedKind,
-      window.windowStartMs,
-      parsedNow.epochMs
-    );
-    return this.#store.summarizeKindUsage(
-      normalizedKind,
-      preferred?.runtimeId ?? '',
-      kindInstallations.map((item) => item.runtimeId),
-      days,
-      parsedNow,
-      nativeUsage
-    );
+    const run = (async (): Promise<RuntimeUsageSummary> => {
+      const nativeUsage = await this.#readNativeHistoricalUsage(
+        normalizedKind,
+        window.windowStartMs,
+        parsedNow.epochMs
+      );
+      this.#assertOpen();
+      return this.#store.summarizeKindUsage(
+        normalizedKind,
+        (installations, preferences) =>
+          resolvePreferredRuntimeInstallation(
+            normalizedKind,
+            installations,
+            preferences[normalizedKind]
+          )?.runtimeId ?? '',
+        days,
+        parsedNow,
+        nativeUsage
+      );
+    })();
+    this.#inFlightUsageSummaries.add(run);
+    try {
+      return await run;
+    } finally {
+      this.#inFlightUsageSummaries.delete(run);
+    }
   }
 
   #execution(executionId: string): RuntimeExecutionRow {

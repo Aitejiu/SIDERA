@@ -42,10 +42,12 @@ import {
   type OarRuntimeAdapter
 } from './oar/adapter.js';
 import {
+  compareSemver,
   evaluateOarVersionFloor,
   getOarRuntimeCatalogEntry,
   isOarRuntimeKind,
   normalizeRuntimeVersion,
+  parseSemver,
   stripLeadingV,
   type OarRuntimeKind,
   type OarVersionCheckFailure
@@ -228,51 +230,15 @@ const FAIL_CLOSED_INSTALLATION_AUTHORIZER: RuntimeAuthorizer = {
   }
 };
 
-interface ParsedSemver {
-  readonly major: number;
-  readonly minor: number;
-  readonly patch: number;
-  readonly prerelease: readonly string[];
-}
-
-function parseSemver(version: string): ParsedSemver | undefined {
-  const trimmed = version.trim().replace(/^[vV]/, '');
-  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(trimmed);
-  if (!match) return undefined;
-  return {
-    major: Number(match[1]),
-    minor: Number(match[2]),
-    patch: Number(match[3]),
-    prerelease: match[4] ? match[4].split('.') : []
-  };
-}
-
 function compareSemverDescending(leftVersion: string, rightVersion: string): number {
-  const left = parseSemver(leftVersion);
-  const right = parseSemver(rightVersion);
-  if (left === undefined && right === undefined) return 0;
-  if (left === undefined) return 1;
-  if (right === undefined) return -1;
-  if (right.major !== left.major) return right.major - left.major;
-  if (right.minor !== left.minor) return right.minor - left.minor;
-  if (right.patch !== left.patch) return right.patch - left.patch;
-  const leftStable = left.prerelease.length === 0;
-  const rightStable = right.prerelease.length === 0;
-  if (leftStable !== rightStable) return leftStable ? -1 : 1;
-  const maxLen = Math.max(left.prerelease.length, right.prerelease.length);
-  for (let i = 0; i < maxLen; i += 1) {
-    const a = left.prerelease[i];
-    const b = right.prerelease[i];
-    if (a === undefined) return 1;
-    if (b === undefined) return -1;
-    if (a === b) continue;
-    const aNumeric = /^\d+$/.test(a);
-    const bNumeric = /^\d+$/.test(b);
-    if (aNumeric && bNumeric) return Number(b) - Number(a);
-    if (aNumeric !== bNumeric) return aNumeric ? 1 : -1;
-    return b < a ? -1 : 1;
-  }
-  return 0;
+  const left = leftVersion.trim().replace(/^V/, 'v');
+  const right = rightVersion.trim().replace(/^V/, 'v');
+  const cmp = compareSemver(left, right);
+  if (cmp !== null) return -cmp;
+  const leftValid = parseSemver(left) !== null;
+  const rightValid = parseSemver(right) !== null;
+  if (leftValid === rightValid) return 0;
+  return leftValid ? -1 : 1;
 }
 
 function installationOriginTier(executablePath: string): number {
@@ -621,39 +587,17 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
       );
     }
     const existing = this.#store.findInstallationByPath(executablePath);
+    if (existing !== undefined && existing.kind !== kind) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `The executable at '${executablePath}' is already registered as '${existing.kind}'.`,
+        'runtime_kind_conflict'
+      );
+    }
     // An explicit register is also the re-check point for a same-path upgrade.
     // Never return a cached version as if it had just been probed.
     const { version, versionFailure, sdkDependencyMissing } = await this.#probe(executablePath, kind);
     this.#assertOpen();
-    if (existing) {
-      if (existing.kind !== kind) {
-        throw new RuntimeModuleError(
-          'runtime_unavailable',
-          `The executable at '${executablePath}' is already registered as '${existing.kind}'.`,
-          'runtime_kind_conflict'
-        );
-      }
-      const capabilities = await this.#capabilitiesFor(
-        kind,
-        executablePath,
-        version,
-        versionFailure,
-        sdkDependencyMissing
-      );
-      this.#assertOpen();
-      if (
-        existing.version === version &&
-        JSON.stringify(existing.capabilities) === JSON.stringify(capabilities)
-      ) {
-        return this.#project(existing);
-      }
-      const updated = this.#store.updateInstallationVersion(
-        existing.runtimeId,
-        version,
-        capabilities
-      );
-      return this.#project(updated ?? existing);
-    }
     const capabilities = await this.#capabilitiesFor(
       kind,
       executablePath,
@@ -662,15 +606,25 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
       sdkDependencyMissing
     );
     this.#assertOpen();
-    const installation: RuntimeInstallation = {
+    // Re-converge synchronously by canonical executablePath inside a SQLite
+    // transaction so concurrent syncDiscovered() and manual register() calls
+    // never insert duplicate runtimeIds for the same executablePath.
+    const upserted = this.#store.upsertInstallationByPath({
       runtimeId: this.#idFactory(),
       kind,
       executablePath,
       version,
       capabilities,
       registeredAt: this.#now()
-    };
-    return this.#project(this.#store.createInstallation(installation));
+    });
+    if ('conflictKind' in upserted) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `The executable at '${executablePath}' is already registered as '${upserted.conflictKind}'.`,
+        'runtime_kind_conflict'
+      );
+    }
+    return this.#project(upserted.installation);
   }
 
   async describe(runtimeId: string): Promise<RuntimeInstallation> {

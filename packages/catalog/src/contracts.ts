@@ -176,8 +176,8 @@ export interface CredentialSummary {
 export interface CredentialDraft {
   readonly alias?: string;
   readonly usage?: CredentialUsage;
-  /** Optional provider identifier (1-120 chars, /^[a-z0-9][a-z0-9._-]*$/); only for model-provider usage. */
-  readonly providerId?: string;
+  /** Optional provider identifier (1-120 chars, /^[a-z0-9][a-z0-9._-]*$/); only for model-provider usage; null/undefined treated as omitted. */
+  readonly providerId?: string | null;
   readonly source?: CredentialSource;
   /** Accepted on create/rotate only; never stored in SQLite or returned in DTOs. */
   readonly secret?: string;

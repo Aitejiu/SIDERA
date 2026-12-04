@@ -967,6 +967,8 @@ async function syncAndNativeUsageRun() {
       syncRes.installations.length !== 1 ||
       syncRes.installations[0].kind !== 'codex' ||
       syncRes.warnings.length !== 1 ||
+      ocUsage.totals.executions !== 0 ||
+      ocUsage.totals.successRate !== null ||
       ocUsage.totals.totalTokens !== 400 ||
       ocUsage.nativeUsage?.supported !== true ||
       ocUsage.nativeUsage?.sessions !== 1 ||

@@ -1,8 +1,9 @@
-import { createReadStream, lstatSync, promises as fs } from 'node:fs';
+import { createReadStream, existsSync, lstatSync, promises as fs, type Stats } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 
 import {
   defaultClaudeConfigDir,
@@ -48,9 +49,8 @@ export interface ReadNativeHistoricalUsageOptions {
   readonly runtimeEnvironmentOverrides?: Readonly<Record<string, Readonly<Record<string, string>>>>;
 }
 
-const SUPPORTED_NATIVE_USAGE_KINDS = new Set(['opencode', 'claude', 'codex', 'pi']);
-
 const MAX_SCAN_DEPTH = 8;
+const MAX_VISITED_DIR_ENTRIES = 5_000;
 const MAX_FILES_PER_KIND = 500;
 const MAX_SINGLE_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_TOTAL_SCAN_BYTES = 256 * 1024 * 1024;
@@ -208,27 +208,134 @@ function normalizeOpenCodeTokens(raw: Record<string, unknown>): NormalizedTokenC
   };
 }
 
-function isRegularNonSymlinkFile(filePath: string): { readonly ok: boolean; readonly size: number; readonly mtimeMs: number } {
-  try {
-    const stat = lstatSync(filePath);
-    if (stat.isSymbolicLink() || !stat.isFile()) {
-      return { ok: false, size: 0, mtimeMs: 0 };
+function isPathInsideOrEqual(ancestorDir: string, targetPath: string): boolean {
+  const rel = path.relative(ancestorDir, targetPath);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function normalizeDarwinSystemAlias(targetPath: string): string {
+  if (process.platform !== 'darwin') return targetPath;
+  for (const prefix of ['/var', '/tmp', '/etc'] as const) {
+    if (targetPath === prefix || targetPath.startsWith(`${prefix}/`)) {
+      return `/private${targetPath}`;
     }
-    return { ok: true, size: stat.size, mtimeMs: stat.mtimeMs };
-  } catch {
-    return { ok: false, size: 0, mtimeMs: 0 };
   }
+  return targetPath;
+}
+
+/**
+ * Verifies via `lstat` that `targetPath` and every intermediate component from
+ * `anchorDir` (or from the filesystem root when outside `anchorDir`) are real,
+ * non-symlink directories, and that `targetPath` itself is a non-symlink entry
+ * of `expectedKind`. Rejects symlinked anchors as well.
+ */
+function verifyNoSymlinkPathChain(
+  targetPath: string,
+  expectedKind: 'file' | 'directory',
+  anchorDir?: string
+): { readonly ok: boolean; readonly size: number; readonly mtimeMs: number } {
+  const fail = { ok: false, size: 0, mtimeMs: 0 } as const;
+  if (!path.isAbsolute(targetPath)) return fail;
+
+  const resolvedTarget = path.resolve(targetPath);
+  const resolvedAnchor =
+    anchorDir !== undefined && path.isAbsolute(anchorDir) ? path.resolve(anchorDir) : undefined;
+
+  let startDir: string;
+  let relativeSegments: string[];
+  let checkStart = true;
+
+  if (resolvedAnchor !== undefined && isPathInsideOrEqual(resolvedAnchor, resolvedTarget)) {
+    startDir = resolvedAnchor;
+    const rel = path.relative(resolvedAnchor, resolvedTarget);
+    relativeSegments = rel === '' ? [] : rel.split(path.sep).filter((seg) => seg !== '');
+  } else {
+    const normalized = normalizeDarwinSystemAlias(resolvedTarget);
+    const parsed = path.parse(normalized);
+    startDir = parsed.root;
+    const rel = normalized.slice(parsed.root.length);
+    relativeSegments = rel === '' ? [] : rel.split(path.sep).filter((seg) => seg !== '');
+    checkStart = false;
+  }
+
+  let current = startDir;
+  let lastStat: Stats | undefined;
+
+  if (checkStart) {
+    try {
+      const stat = lstatSync(current);
+      if (stat.isSymbolicLink()) return fail;
+      if (relativeSegments.length > 0 && !stat.isDirectory()) return fail;
+      lastStat = stat;
+    } catch {
+      return fail;
+    }
+  }
+
+  for (let i = 0; i < relativeSegments.length; i += 1) {
+    current = path.join(current, relativeSegments[i]!);
+    try {
+      const stat = lstatSync(current);
+      if (stat.isSymbolicLink()) return fail;
+      const isLast = i === relativeSegments.length - 1;
+      if (!isLast && !stat.isDirectory()) return fail;
+      lastStat = stat;
+    } catch {
+      return fail;
+    }
+  }
+
+  if (lastStat === undefined) return fail;
+  if (expectedKind === 'file' && !lastStat.isFile()) return fail;
+  if (expectedKind === 'directory' && !lastStat.isDirectory()) return fail;
+  return { ok: true, size: lastStat.size, mtimeMs: lastStat.mtimeMs };
+}
+
+function compareCandidateFilesDesc(left: CandidateFile, right: CandidateFile): number {
+  return right.mtimeMs - left.mtimeMs || left.filePath.localeCompare(right.filePath);
 }
 
 async function collectRecentFiles(
   rootDir: string,
   extension: string,
-  windowStartMs: number
+  windowStartMs: number,
+  anchorDir?: string
 ): Promise<readonly CandidateFile[]> {
-  const candidates: CandidateFile[] = [];
+  if (!verifyNoSymlinkPathChain(rootDir, 'directory', anchorDir).ok) {
+    return [];
+  }
+
+  // Bounded top-N collection: never stores more than MAX_FILES_PER_KIND entries in memory.
+  const topFiles: CandidateFile[] = [];
+  let worstIndex = -1;
+  let visitedEntries = 0;
+
+  const findWorstIndex = (): number => {
+    let idx = 0;
+    for (let i = 1; i < topFiles.length; i += 1) {
+      if (compareCandidateFilesDesc(topFiles[i]!, topFiles[idx]!) > 0) {
+        idx = i;
+      }
+    }
+    return idx;
+  };
+
+  const considerFile = (candidate: CandidateFile): void => {
+    if (topFiles.length < MAX_FILES_PER_KIND) {
+      topFiles.push(candidate);
+      if (topFiles.length === MAX_FILES_PER_KIND) {
+        worstIndex = findWorstIndex();
+      }
+      return;
+    }
+    if (compareCandidateFilesDesc(candidate, topFiles[worstIndex]!) < 0) {
+      topFiles[worstIndex] = candidate;
+      worstIndex = findWorstIndex();
+    }
+  };
 
   const walk = async (dir: string, depth: number): Promise<void> => {
-    if (depth > MAX_SCAN_DEPTH) return;
+    if (depth > MAX_SCAN_DEPTH || visitedEntries >= MAX_VISITED_DIR_ENTRIES) return;
     let dirStat;
     try {
       dirStat = await fs.lstat(dir);
@@ -245,6 +352,8 @@ async function collectRecentFiles(
     }
 
     for (const entry of entries) {
+      if (visitedEntries >= MAX_VISITED_DIR_ENTRIES) break;
+      visitedEntries += 1;
       if (entry.isSymbolicLink()) continue;
       const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory()) {
@@ -255,7 +364,7 @@ async function collectRecentFiles(
           if (stat.isSymbolicLink() || !stat.isFile()) continue;
           if (stat.size <= 0 || stat.size > MAX_SINGLE_FILE_BYTES) continue;
           if (stat.mtimeMs < windowStartMs) continue;
-          candidates.push({ filePath: fullPath, mtimeMs: stat.mtimeMs, size: stat.size });
+          considerFile({ filePath: fullPath, mtimeMs: stat.mtimeMs, size: stat.size });
         } catch {
           // Ignore disappeared or unreadable files.
         }
@@ -264,12 +373,11 @@ async function collectRecentFiles(
   };
 
   await walk(rootDir, 0);
-  candidates.sort((left, right) => right.mtimeMs - left.mtimeMs || left.filePath.localeCompare(right.filePath));
+  topFiles.sort(compareCandidateFilesDesc);
 
   const bounded: CandidateFile[] = [];
   let totalBytes = 0;
-  for (const item of candidates) {
-    if (bounded.length >= MAX_FILES_PER_KIND) break;
+  for (const item of topFiles) {
     if (totalBytes + item.size > MAX_TOTAL_SCAN_BYTES) continue;
     bounded.push(item);
     totalBytes += item.size;
@@ -316,6 +424,7 @@ function resolveHomeDir(options: ReadNativeHistoricalUsageOptions): string {
 }
 
 function resolveOpenCodePaths(options: ReadNativeHistoricalUsageOptions): {
+  readonly home: string;
   readonly opencodeDir: string;
   readonly dbPath: string;
   readonly legacyMessageDir: string;
@@ -329,20 +438,19 @@ function resolveOpenCodePaths(options: ReadNativeHistoricalUsageOptions): {
       ? overrideXdg
       : defaultNativeDataDirectory(env, process.platform, home));
   const opencodeDir = path.join(dataRoot, 'opencode');
+  const rawDbOverride =
+    options.runtimeEnvironmentOverrides?.opencode?.OPENCODE_DB?.trim() ??
+    env.OPENCODE_DB?.trim();
+  const dbPath =
+    rawDbOverride !== undefined && rawDbOverride !== '' && path.isAbsolute(rawDbOverride)
+      ? path.resolve(rawDbOverride)
+      : path.join(opencodeDir, 'opencode.db');
   return {
+    home,
     opencodeDir,
-    dbPath: path.join(opencodeDir, 'opencode.db'),
+    dbPath,
     legacyMessageDir: path.join(opencodeDir, 'storage', 'message')
   };
-}
-
-function isRegularNonSymlinkDirectory(dirPath: string): boolean {
-  try {
-    const stat = lstatSync(dirPath);
-    return !stat.isSymbolicLink() && stat.isDirectory();
-  } catch {
-    return false;
-  }
 }
 
 function sqliteOrderByClause(columns: ReadonlySet<string>): string {
@@ -382,20 +490,27 @@ function extractOpenCodeModelFromData(data: Record<string, unknown>): ModelIdent
 async function readOpenCodeHistoricalUsage(
   options: ReadNativeHistoricalUsageOptions
 ): Promise<readonly NativeHistoricalUsageRecord[]> {
-  const { opencodeDir, dbPath, legacyMessageDir } = resolveOpenCodePaths(options);
+  const { home, dbPath, legacyMessageDir } = resolveOpenCodePaths(options);
   const records: NativeHistoricalUsageRecord[] = [];
   const countedMessageIds = new Set<string>();
   const countedSessionIds = new Set<string>();
   const messageMetaById = new Map<string, { readonly model: ModelIdentity; readonly timestampMs?: number }>();
   const windowStartSec = Math.floor(options.windowStartMs / 1000);
 
-  const dbCheck = isRegularNonSymlinkDirectory(opencodeDir)
-    ? isRegularNonSymlinkFile(dbPath)
-    : { ok: false, size: 0, mtimeMs: 0 };
+  const dbAnchor = isPathInsideOrEqual(home, dbPath) ? home : undefined;
+  const dbCheck = verifyNoSymlinkPathChain(dbPath, 'file', dbAnchor);
   if (dbCheck.ok) {
     let db: DatabaseSync | undefined;
+    let scannedPayloadBytes = 0;
     try {
-      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 500 });
+      const hasActiveSidecar =
+        existsSync(`${dbPath}-wal`) ||
+        existsSync(`${dbPath}-shm`) ||
+        existsSync(`${dbPath}-journal`);
+      const sqliteTarget = hasActiveSidecar
+        ? dbPath
+        : `${pathToFileURL(dbPath).href}?mode=ro&immutable=1`;
+      db = new DatabaseSync(sqliteTarget, { readOnly: true, timeout: 500 });
       const tableRows = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
         .all() as Array<Record<string, unknown>>;
@@ -406,7 +521,7 @@ async function readOpenCodeHistoricalUsage(
       }
 
       // Layer 1: `message` table (OpenCode v1 & v2)
-      if (tables.has('message')) {
+      if (tables.has('message') && scannedPayloadBytes < MAX_TOTAL_SCAN_BYTES) {
         const cols = sqliteTableColumns(db, 'message');
         if (cols.has('id') && cols.has('session_id') && cols.has('data')) {
           const selectCols = ['id', 'session_id', 'data'];
@@ -419,19 +534,24 @@ async function readOpenCodeHistoricalUsage(
               params.push(windowStartSec);
             }
           }
-          const whereClause = timeFilters.length > 0 ? `WHERE (${timeFilters.join(' OR ')})` : '';
+          const filters: string[] = ["typeof(data) = 'text' AND length(data) <= ?"];
+          params.unshift(MAX_JSONL_LINE_CHARS);
+          if (timeFilters.length > 0) {
+            filters.push(`(${timeFilters.join(' OR ')})`);
+          }
           const orderClause = sqliteOrderByClause(cols);
-          const rows = db
-            .prepare(
-              `SELECT ${selectCols.join(', ')} FROM message ${whereClause} ${orderClause} LIMIT ${MAX_SQLITE_MESSAGE_ROWS}`
-            )
-            .all(...params) as Array<Record<string, unknown>>;
+          const stmt = db.prepare(
+            `SELECT ${selectCols.join(', ')} FROM message WHERE ${filters.join(' AND ')} ${orderClause} LIMIT ${MAX_SQLITE_MESSAGE_ROWS}`
+          );
 
-          for (const row of rows) {
+          for (const rawRow of stmt.iterate(...params)) {
+            const row = rawRow as Record<string, unknown>;
+            if (typeof row.data !== 'string' || row.data.length > MAX_JSONL_LINE_CHARS) continue;
+            scannedPayloadBytes += row.data.length;
+            if (scannedPayloadBytes > MAX_TOTAL_SCAN_BYTES) break;
             const msgId = nonEmptyString(row.id);
             const sessionId = nonEmptyString(row.session_id);
             if (sessionId === undefined || options.knownWorkbenchSessionIds.has(sessionId)) continue;
-            if (typeof row.data !== 'string' || row.data.length > MAX_JSONL_LINE_CHARS) continue;
             let data: unknown;
             try {
               data = JSON.parse(row.data);
@@ -480,7 +600,7 @@ async function readOpenCodeHistoricalUsage(
       }
 
       // Layer 2: `part` table `step-finish` records ONLY for messages not already counted in `message`
-      if (tables.has('part')) {
+      if (tables.has('part') && scannedPayloadBytes < MAX_TOTAL_SCAN_BYTES) {
         const cols = sqliteTableColumns(db, 'part');
         if (cols.has('session_id') && cols.has('data')) {
           const selectCols = ['session_id', 'data'];
@@ -494,20 +614,25 @@ async function readOpenCodeHistoricalUsage(
               params.push(windowStartSec);
             }
           }
-          const whereClause = timeFilters.length > 0 ? `WHERE (${timeFilters.join(' OR ')})` : '';
+          const filters: string[] = ["typeof(data) = 'text' AND length(data) <= ?"];
+          params.unshift(MAX_JSONL_LINE_CHARS);
+          if (timeFilters.length > 0) {
+            filters.push(`(${timeFilters.join(' OR ')})`);
+          }
           const orderClause = sqliteOrderByClause(cols);
-          const rows = db
-            .prepare(
-              `SELECT ${selectCols.join(', ')} FROM part ${whereClause} ${orderClause} LIMIT ${MAX_SQLITE_PART_ROWS}`
-            )
-            .all(...params) as Array<Record<string, unknown>>;
+          const stmt = db.prepare(
+            `SELECT ${selectCols.join(', ')} FROM part WHERE ${filters.join(' AND ')} ${orderClause} LIMIT ${MAX_SQLITE_PART_ROWS}`
+          );
 
-          for (const row of rows) {
+          for (const rawRow of stmt.iterate(...params)) {
+            const row = rawRow as Record<string, unknown>;
+            if (typeof row.data !== 'string' || row.data.length > MAX_JSONL_LINE_CHARS) continue;
+            scannedPayloadBytes += row.data.length;
+            if (scannedPayloadBytes > MAX_TOTAL_SCAN_BYTES) break;
             const sessionId = nonEmptyString(row.session_id);
             if (sessionId === undefined || options.knownWorkbenchSessionIds.has(sessionId)) continue;
             const msgId = nonEmptyString(row.message_id);
             if (msgId !== undefined && countedMessageIds.has(msgId)) continue;
-            if (typeof row.data !== 'string' || row.data.length > MAX_JSONL_LINE_CHARS) continue;
             let data: unknown;
             try {
               data = JSON.parse(row.data);
@@ -560,7 +685,7 @@ async function readOpenCodeHistoricalUsage(
       }
 
       // Layer 3: `session_message` table (OpenCode v2), skipping sessions already counted via `message`/`part`
-      if (tables.has('session_message')) {
+      if (tables.has('session_message') && scannedPayloadBytes < MAX_TOTAL_SCAN_BYTES) {
         const cols = sqliteTableColumns(db, 'session_message');
         if (cols.has('session_id')) {
           const sessionsBeforeV2 = new Set(countedSessionIds);
@@ -585,23 +710,41 @@ async function readOpenCodeHistoricalUsage(
             'created_at',
             'updated_at'
           ].filter((col) => cols.has(col));
-          const timeFilters: string[] = [];
+          const filters: string[] = [];
           const params: number[] = [];
+          if (cols.has('data')) {
+            filters.push("(data IS NULL OR (typeof(data) = 'text' AND length(data) <= ?))");
+            params.push(MAX_JSONL_LINE_CHARS);
+          }
+          if (cols.has('tokens_json')) {
+            filters.push(
+              "(tokens_json IS NULL OR (typeof(tokens_json) = 'text' AND length(tokens_json) <= ?))"
+            );
+            params.push(MAX_JSONL_LINE_CHARS);
+          }
+          const timeFilters: string[] = [];
           for (const col of ['time_created', 'time_updated', 'created_at', 'updated_at'] as const) {
             if (cols.has(col)) {
               timeFilters.push(`${col} >= ?`);
               params.push(windowStartSec);
             }
           }
-          const whereClause = timeFilters.length > 0 ? `WHERE (${timeFilters.join(' OR ')})` : '';
+          if (timeFilters.length > 0) {
+            filters.push(`(${timeFilters.join(' OR ')})`);
+          }
+          const whereClause = filters.length > 0 ? `WHERE ${filters.join(' AND ')}` : '';
           const orderClause = sqliteOrderByClause(cols);
-          const rows = db
-            .prepare(
-              `SELECT ${candidateCols.join(', ')} FROM session_message ${whereClause} ${orderClause} LIMIT ${MAX_SQLITE_MESSAGE_ROWS}`
-            )
-            .all(...params) as Array<Record<string, unknown>>;
+          const stmt = db.prepare(
+            `SELECT ${candidateCols.join(', ')} FROM session_message ${whereClause} ${orderClause} LIMIT ${MAX_SQLITE_MESSAGE_ROWS}`
+          );
 
-          for (const row of rows) {
+          for (const rawRow of stmt.iterate(...params)) {
+            const row = rawRow as Record<string, unknown>;
+            const payloadSize =
+              (typeof row.data === 'string' ? row.data.length : 0) +
+              (typeof row.tokens_json === 'string' ? row.tokens_json.length : 0);
+            scannedPayloadBytes += Math.max(64, payloadSize);
+            if (scannedPayloadBytes > MAX_TOTAL_SCAN_BYTES) break;
             const sessionId = nonEmptyString(row.session_id);
             if (
               sessionId === undefined ||
@@ -683,7 +826,7 @@ async function readOpenCodeHistoricalUsage(
       }
 
       // Layer 4: `session` summary column fallback for sessions with no message/part rows in window
-      if (tables.has('session')) {
+      if (tables.has('session') && scannedPayloadBytes < MAX_TOTAL_SCAN_BYTES) {
         const cols = sqliteTableColumns(db, 'session');
         if (cols.has('id') && cols.has('tokens_input') && cols.has('tokens_output')) {
           const selectCols = [
@@ -708,13 +851,14 @@ async function readOpenCodeHistoricalUsage(
           }
           const whereClause = timeFilters.length > 0 ? `WHERE (${timeFilters.join(' OR ')})` : '';
           const orderClause = sqliteOrderByClause(cols);
-          const rows = db
-            .prepare(
-              `SELECT ${selectCols.join(', ')} FROM session ${whereClause} ${orderClause} LIMIT ${MAX_SQLITE_SESSION_ROWS}`
-            )
-            .all(...params) as Array<Record<string, unknown>>;
+          const stmt = db.prepare(
+            `SELECT ${selectCols.join(', ')} FROM session ${whereClause} ${orderClause} LIMIT ${MAX_SQLITE_SESSION_ROWS}`
+          );
 
-          for (const row of rows) {
+          for (const rawRow of stmt.iterate(...params)) {
+            const row = rawRow as Record<string, unknown>;
+            scannedPayloadBytes += 64;
+            if (scannedPayloadBytes > MAX_TOTAL_SCAN_BYTES) break;
             const sessionId = nonEmptyString(row.id);
             if (
               sessionId === undefined ||
@@ -765,7 +909,13 @@ async function readOpenCodeHistoricalUsage(
 
   // Layer 5: Legacy JSON storage `<opencodeDir>/storage/message/` (skip sessions already in SQLite)
   const sqliteSessionIds = new Set(countedSessionIds);
-  const legacyFiles = await collectRecentFiles(legacyMessageDir, '.json', options.windowStartMs);
+  const legacyAnchor = isPathInsideOrEqual(home, legacyMessageDir) ? home : undefined;
+  const legacyFiles = await collectRecentFiles(
+    legacyMessageDir,
+    '.json',
+    options.windowStartMs,
+    legacyAnchor
+  );
   for (const file of legacyFiles) {
     try {
       const content = await fs.readFile(file.filePath, 'utf8');
@@ -826,8 +976,8 @@ async function readClaudeHistoricalUsage(
       ? overrideDir
       : defaultClaudeConfigDir(env, home);
   const projectsDir = path.join(configDir, 'projects');
-
-  const files = await collectRecentFiles(projectsDir, '.jsonl', options.windowStartMs);
+  const anchorDir = isPathInsideOrEqual(home, projectsDir) ? home : undefined;
+  const files = await collectRecentFiles(projectsDir, '.jsonl', options.windowStartMs, anchorDir);
   const records: NativeHistoricalUsageRecord[] = [];
 
   for (const file of files) {
@@ -939,8 +1089,8 @@ async function readCodexHistoricalUsage(
       ? overrideDir
       : defaultCodexHome(env, home);
   const sessionsDir = path.join(codexHome, 'sessions');
-
-  const files = await collectRecentFiles(sessionsDir, '.jsonl', options.windowStartMs);
+  const anchorDir = isPathInsideOrEqual(home, sessionsDir) ? home : undefined;
+  const files = await collectRecentFiles(sessionsDir, '.jsonl', options.windowStartMs, anchorDir);
   const records: NativeHistoricalUsageRecord[] = [];
 
   for (const file of files) {
@@ -1105,11 +1255,12 @@ function resolvePiAgentDirForUsage(options: ReadNativeHistoricalUsageOptions): s
 async function readPiHistoricalUsage(
   options: ReadNativeHistoricalUsageOptions
 ): Promise<readonly NativeHistoricalUsageRecord[]> {
+  const home = resolveHomeDir(options);
   const agentDir = resolvePiAgentDirForUsage(options);
   if (agentDir === undefined) return [];
   const sessionsDir = path.join(agentDir, 'sessions');
-
-  const files = await collectRecentFiles(sessionsDir, '.jsonl', options.windowStartMs);
+  const anchorDir = isPathInsideOrEqual(home, sessionsDir) ? home : undefined;
+  const files = await collectRecentFiles(sessionsDir, '.jsonl', options.windowStartMs, anchorDir);
   const records: NativeHistoricalUsageRecord[] = [];
 
   for (const file of files) {
@@ -1217,22 +1368,27 @@ async function readPiHistoricalUsage(
 export async function readNativeHistoricalUsage(
   options: ReadNativeHistoricalUsageOptions
 ): Promise<NativeHistoricalUsageReadResult> {
-  if (!SUPPORTED_NATIVE_USAGE_KINDS.has(options.kind)) {
-    return { supported: false, records: [] };
+  let reader:
+    | ((opts: ReadNativeHistoricalUsageOptions) => Promise<readonly NativeHistoricalUsageRecord[]>)
+    | undefined;
+  switch (options.kind) {
+    case 'opencode':
+      reader = readOpenCodeHistoricalUsage;
+      break;
+    case 'claude':
+      reader = readClaudeHistoricalUsage;
+      break;
+    case 'codex':
+      reader = readCodexHistoricalUsage;
+      break;
+    case 'pi':
+      reader = readPiHistoricalUsage;
+      break;
+    default:
+      return { supported: false, records: [] };
   }
   try {
-    switch (options.kind) {
-      case 'opencode':
-        return { supported: true, records: await readOpenCodeHistoricalUsage(options) };
-      case 'claude':
-        return { supported: true, records: await readClaudeHistoricalUsage(options) };
-      case 'codex':
-        return { supported: true, records: await readCodexHistoricalUsage(options) };
-      case 'pi':
-        return { supported: true, records: await readPiHistoricalUsage(options) };
-      default:
-        return { supported: false, records: [] };
-    }
+    return { supported: true, records: await reader(options) };
   } catch {
     return { supported: true, records: [] };
   }

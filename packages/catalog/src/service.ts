@@ -1661,7 +1661,7 @@ export class SqliteCatalogService implements CatalogService {
   }
 
   #readProviderId(value: unknown, usage: CredentialUsage): string | undefined {
-    if (value === undefined) return undefined;
+    if (value === undefined || value === null) return undefined;
     if (typeof value !== 'string') {
       throw new CatalogModuleError(
         'invalid_request',

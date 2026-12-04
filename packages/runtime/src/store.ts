@@ -262,6 +262,38 @@ export class RuntimeStore {
     return this.getInstallation(runtimeId);
   }
 
+  /**
+   * Synchronously converges an installation registration by canonical
+   * `executablePath` inside a single SQLite transaction so concurrent
+   * `syncDiscovered()` and manual `register()` calls never create duplicate
+   * `runtimeId`s for the same binary.
+   */
+  upsertInstallationByPath(
+    candidate: RuntimeInstallation
+  ): { readonly installation: RuntimeInstallation } | { readonly conflictKind: string } {
+    return this.#db.transaction(() => {
+      const existing = this.findInstallationByPath(candidate.executablePath);
+      if (existing !== undefined) {
+        if (existing.kind !== candidate.kind) {
+          return { conflictKind: existing.kind };
+        }
+        if (
+          existing.version === candidate.version &&
+          JSON.stringify(existing.capabilities) === JSON.stringify(candidate.capabilities)
+        ) {
+          return { installation: existing };
+        }
+        const updated = this.updateInstallationVersion(
+          existing.runtimeId,
+          candidate.version,
+          candidate.capabilities
+        );
+        return { installation: updated ?? existing };
+      }
+      return { installation: this.createInstallation(candidate) };
+    })();
+  }
+
   getInstallation(runtimeId: string): RuntimeInstallation | undefined {
     const row = this.#db
       .prepare('SELECT * FROM runtime_installations WHERE runtime_id = ?')
@@ -2745,48 +2777,58 @@ export class RuntimeStore {
   }
 
   /**
-   * OAR-3 / RUX-1: Read-only per-runtime execution and token usage aggregation owned strictly
-   * by `@workbench/runtime`. For each `execution_id`, joins ONLY the single latest
-   * `kind = 'usage'` event (`MAX(sequence)`) so progressive cumulative usage events
-   * are never double-counted, computes `totalTokens = inputTokens + outputTokens`
-   * per `@botiverse/oar` `TokenTotals` semantics, and optionally merges deduplicated
-   * native CLI historical usage.
+   * OAR-3 / RUX-1: Read-only per-runtime execution and token usage summary.
+   * Strictly scoped to workbench executions owned by `runtimeId` (never reads
+   * cross-installation native disk history). Joins ONLY the single latest
+   * `kind = 'usage'` event (`MAX(sequence)`) per execution and computes
+   * `totalTokens = inputTokens + outputTokens`.
    */
   summarizeRuntimeUsage(
     runtimeId: string,
     days: number,
-    now: ParsedIsoTimestamp | string,
-    nativeUsage?: NativeHistoricalUsageReadResult
+    now: ParsedIsoTimestamp | string
   ): RuntimeUsageSummary {
     return this.#summarizeUsageForRuntimeIds({
       runtimeId,
       runtimeIds: [runtimeId],
       days,
-      now,
-      ...(nativeUsage === undefined ? {} : { nativeUsage })
+      now
     });
   }
 
   /**
    * RUX-1: Brand-level read-only usage aggregation across all registered installations
    * of `kind`, merging at most a single scan of that brand's native historical usage.
+   * Re-reads installations, preferences, known workbench `native_session_id`s, and
+   * executions within a single SQLite transaction snapshot so sessions bound during
+   * an async native disk scan are never double-counted.
    */
   summarizeKindUsage(
     kind: string,
-    runtimeId: string,
-    runtimeIds: readonly string[],
+    selectPreferredRuntimeId: (
+      installations: readonly RuntimeInstallation[],
+      preferences: Readonly<Record<string, string>>
+    ) => string,
     days: number,
     now: ParsedIsoTimestamp | string,
     nativeUsage?: NativeHistoricalUsageReadResult
   ): RuntimeUsageSummary {
-    return this.#summarizeUsageForRuntimeIds({
-      kind,
-      runtimeId,
-      runtimeIds,
-      days,
-      now,
-      ...(nativeUsage === undefined ? {} : { nativeUsage })
-    });
+    return this.#db.transaction(() => {
+      const installations = this.listInstallationsByKind(kind);
+      const preferences = this.getKindPreferences();
+      const runtimeId = selectPreferredRuntimeId(installations, preferences);
+      const knownWorkbenchSessionIds =
+        nativeUsage === undefined ? undefined : this.listKnownNativeSessionIdsForKind(kind);
+      return this.#summarizeUsageForRuntimeIds({
+        kind,
+        runtimeId,
+        runtimeIds: installations.map((item) => item.runtimeId),
+        days,
+        now,
+        ...(nativeUsage === undefined ? {} : { nativeUsage }),
+        ...(knownWorkbenchSessionIds === undefined ? {} : { knownWorkbenchSessionIds })
+      });
+    })();
   }
 
   #summarizeUsageForRuntimeIds(options: {
@@ -2796,8 +2838,17 @@ export class RuntimeStore {
     readonly days: number;
     readonly now: ParsedIsoTimestamp | string;
     readonly nativeUsage?: NativeHistoricalUsageReadResult;
+    readonly knownWorkbenchSessionIds?: ReadonlySet<string>;
   }): RuntimeUsageSummary {
-    const { kind, runtimeId, runtimeIds, days, now, nativeUsage } = options;
+    const {
+      kind,
+      runtimeId,
+      runtimeIds,
+      days,
+      now,
+      nativeUsage,
+      knownWorkbenchSessionIds
+    } = options;
     const parsedNow = typeof now === 'string' ? parseStrictIsoTimestamp(now, 'now') : now;
     const { windowStartMs, windowStart, windowEnd } = resolveUsageWindow(days, parsedNow);
 
@@ -2943,7 +2994,8 @@ export class RuntimeStore {
         readonly reasoningTokens: number;
         readonly cacheReadTokens: number;
         readonly cacheWriteTokens: number;
-      }
+      },
+      countExecution: boolean
     ): void => {
       const modelKey = JSON.stringify([model.providerId, model.modelId, model.variant ?? null]);
       let modelEntry = modelMap.get(modelKey);
@@ -2961,7 +3013,9 @@ export class RuntimeStore {
         };
         modelMap.set(modelKey, modelEntry);
       }
-      modelEntry.executions += 1;
+      if (countExecution) {
+        modelEntry.executions += 1;
+      }
       modelEntry.inputTokens += tokens.inputTokens;
       modelEntry.outputTokens += tokens.outputTokens;
       modelEntry.reasoningTokens += tokens.reasoningTokens;
@@ -3057,7 +3111,7 @@ export class RuntimeStore {
           typeof row.requested_model_json === 'string' ? row.requested_model_json : null
         );
       if (model !== undefined) {
-        addModelTokens(model, tokens);
+        addModelTokens(model, tokens, true);
       }
     }
 
@@ -3068,6 +3122,9 @@ export class RuntimeStore {
       let nativeTotalTokens = 0;
 
       for (const rec of nativeUsage.records) {
+        if (knownWorkbenchSessionIds?.has(rec.sessionId) === true) {
+          continue;
+        }
         if (rec.timestampMs < windowStartMs || rec.timestampMs > parsedNow.epochMs) {
           continue;
         }
@@ -3080,8 +3137,7 @@ export class RuntimeStore {
         nativeTurns += 1;
         nativeTotalTokens += rec.inputTokens + rec.outputTokens;
 
-        totalExecutions += 1;
-        totalSucceeded += 1;
+        // RUX1-07: Native CLI token logs do not prove Workbench execution count or success outcome.
         totalInput += rec.inputTokens;
         totalOutput += rec.outputTokens;
         totalReasoning += rec.reasoningTokens;
@@ -3090,8 +3146,6 @@ export class RuntimeStore {
 
         const dayBucket = dailyByDate.get(timestampIso.slice(0, 10));
         if (dayBucket !== undefined) {
-          dayBucket.executions += 1;
-          dayBucket.succeeded += 1;
           dayBucket.inputTokens += rec.inputTokens;
           dayBucket.outputTokens += rec.outputTokens;
           dayBucket.reasoningTokens += rec.reasoningTokens;
@@ -3105,7 +3159,8 @@ export class RuntimeStore {
             modelId: rec.modelId,
             ...(rec.variant === undefined ? {} : { variant: rec.variant })
           },
-          rec
+          rec,
+          false
         );
       }
 

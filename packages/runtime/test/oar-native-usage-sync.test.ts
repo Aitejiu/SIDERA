@@ -1,5 +1,14 @@
-import { randomUUID } from 'node:crypto';
-import { mkdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  mkdirSync,
+  promises as fsPromises,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync
+} from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -12,8 +21,10 @@ import {
   RUNTIME_SCHEMA_VERSION,
   RuntimeModuleError,
   createRuntimeModule,
+  readNativeHistoricalUsage,
   resolvePreferredRuntimeInstallation,
   runtimeMigrations,
+  type RuntimeAuthorizer,
   type RuntimeDatabase,
   type RuntimeDiscoveryService,
   type RuntimeInstallation
@@ -880,13 +891,28 @@ describe('RUX-1 syncDiscovered, preferences, and native historical usage', () =>
         turns: 5,
         totalTokens: 1515
       });
+      // RUX1-07: Only the 2 real workbench executions count in totals.executions / succeeded!
+      expect(ocSummary.totals.executions).toBe(2);
+      expect(ocSummary.totals.succeeded).toBe(2);
+      expect(ocSummary.totals.successRate).toBe(1);
       expect(ocSummary.totals.inputTokens).toBe(1450);
       expect(ocSummary.totals.outputTokens).toBe(515);
       expect(ocSummary.totals.totalTokens).toBe(1965);
       expect(ocSummary.totals.cacheReadTokens).toBeLessThanOrEqual(ocSummary.totals.inputTokens);
       expect(ocSummary.byScope).toHaveLength(2);
 
+      // RUX1-03: Single-installation summarizeUsage stays strictly scoped to ocA's workbench executions only
+      const singleOcUsage = await runtime.executions.summarizeUsage({
+        runtimeId: ocA.runtimeId,
+        days: 7,
+        now
+      });
+      expect(singleOcUsage.nativeUsage).toBeUndefined();
+      expect(singleOcUsage.totals.executions).toBe(1);
+      expect(singleOcUsage.totals.totalTokens).toBe(150);
+
       // Claude summary: 1 session, 1 turn (deduped from 2 streaming lines), 300 in + 80 out = 380
+      // RUX1-07: Native-only brand has totals.executions === 0 and successRate === null
       const claudeSummary = await runtime.executions.summarizeKindUsage({
         kind: 'claude',
         days: 7,
@@ -898,11 +924,15 @@ describe('RUX-1 syncDiscovered, preferences, and native historical usage', () =>
         turns: 1,
         totalTokens: 380
       });
+      expect(claudeSummary.totals.executions).toBe(0);
+      expect(claudeSummary.totals.succeeded).toBe(0);
+      expect(claudeSummary.totals.successRate).toBeNull();
       expect(claudeSummary.totals.inputTokens).toBe(300);
       expect(claudeSummary.totals.outputTokens).toBe(80);
       expect(claudeSummary.totals.cacheReadTokens).toBe(200);
       expect(claudeSummary.totals.cacheWriteTokens).toBe(50);
       expect(claudeSummary.totals.totalTokens).toBe(380);
+      expect(claudeSummary.byModel[0]?.executions).toBe(0);
 
       // Codex summary: 2 sessions, 3 turns
       //   thread-1: (500+100) + (300+50) = 950 (duplicate skipped!)
@@ -919,6 +949,8 @@ describe('RUX-1 syncDiscovered, preferences, and native historical usage', () =>
         turns: 3,
         totalTokens: 1410
       });
+      expect(codexSummary.totals.executions).toBe(0);
+      expect(codexSummary.totals.successRate).toBeNull();
       expect(codexSummary.totals.inputTokens).toBe(1200);
       expect(codexSummary.totals.outputTokens).toBe(210);
       expect(codexSummary.totals.reasoningTokens).toBe(40);
@@ -941,6 +973,8 @@ describe('RUX-1 syncDiscovered, preferences, and native historical usage', () =>
         turns: 1,
         totalTokens: 360
       });
+      expect(piSummary.totals.executions).toBe(0);
+      expect(piSummary.totals.successRate).toBeNull();
       expect(piSummary.totals.inputTokens).toBe(300);
       expect(piSummary.totals.outputTokens).toBe(60);
       expect(piSummary.totals.cacheReadTokens).toBe(150);
@@ -968,5 +1002,527 @@ describe('RUX-1 syncDiscovered, preferences, and native historical usage', () =>
       await runtime.close();
       db.close();
     }
+  });
+
+  it('RUX1-01: converges concurrent syncDiscovered() and manual register() on the same path into one runtimeId', async () => {
+    const root = trackedDir('workbench-rux1-race-reg-');
+    const db = createRuntimeDb();
+    let releaseProbes!: () => void;
+    const probeGate = new Promise<void>((resolve) => {
+      releaseProbes = resolve;
+    });
+    let startedCount = 0;
+    let bothStarted!: () => void;
+    const bothStartedPromise = new Promise<void>((resolve) => {
+      bothStarted = resolve;
+    });
+
+    const runtime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'data'),
+      discovery: {
+        async discover() {
+          return {
+            observedAt: '2026-12-04T12:00:00.000Z',
+            status: 'complete',
+            candidates: [
+              {
+                kind: 'codex',
+                executablePath: '/opt/homebrew/bin/codex',
+                observedPath: '/opt/homebrew/bin/codex',
+                source: 'path',
+                version: null,
+                adapter: { status: 'available', reasonCode: 'codex_adapter' }
+              }
+            ]
+          };
+        }
+      },
+      probeVersion: async () => {
+        startedCount += 1;
+        if (startedCount === 2) bothStarted();
+        await probeGate;
+        return 'v0.170.0';
+      },
+      authorizer: new LocalOwnerRuntimeAuthorizer()
+    });
+
+    try {
+      const syncPromise = runtime.installations.syncDiscovered();
+      const manualPromise = runtime.installations.register({
+        kind: 'codex',
+        executablePath: '/opt/homebrew/bin/codex'
+      });
+      await bothStartedPromise;
+      releaseProbes();
+
+      const [syncResult, manualResult] = await Promise.all([syncPromise, manualPromise]);
+      const all = await runtime.installations.list();
+      expect(all).toHaveLength(1);
+      expect(syncResult.installations).toHaveLength(1);
+      expect(syncResult.installations[0]!.runtimeId).toBe(manualResult.runtimeId);
+    } finally {
+      await runtime.close();
+      db.close();
+    }
+  });
+
+  it('RUX1-02 & Main Decision #1/#2: rejects ancestor/intermediate directory symlinks, honors valid OPENCODE_DB, and preserves WAL opencode.db bytes identically', async () => {
+    const root = trackedDir('workbench-rux1-sec-wal-');
+    const now = '2026-12-04T12:00:00.000Z';
+    const nowMs = Date.parse(now);
+    const windowStartMs = nowMs - 7 * 86_400_000;
+    const inWindowMs = Date.parse('2026-12-04T09:00:00.000Z');
+    const sha256 = (filePath: string): string =>
+      createHash('sha256').update(readFileSync(filePath)).digest('hex');
+
+    // 1. Directory symlink escape fixtures:
+    //    (a) <homeDir>/.claude -> externalDir (contains real projects/p1/s1.jsonl)
+    //    (b) <homeDir>/.local/share/opencode/storage -> externalStorage (contains real message/s1/m1.json)
+    const homeWithSymlinks = path.join(root, 'home-sym');
+    const externalClaude = path.join(root, 'external-claude');
+    const externalStorage = path.join(root, 'external-storage');
+    mkdirSync(path.join(externalClaude, 'projects', 'p1'), { recursive: true });
+    const extClaudeFile = path.join(externalClaude, 'projects', 'p1', 's1.jsonl');
+    writeFileSync(
+      extClaudeFile,
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'ext-claude-sess',
+        timestamp: '2026-12-04T09:00:00.000Z',
+        message: {
+          id: 'm1',
+          role: 'assistant',
+          model: 'claude-sonnet-4-5',
+          usage: { input_tokens: 500, output_tokens: 100 }
+        }
+      }) + '\n'
+    );
+    utimesSync(extClaudeFile, new Date(inWindowMs), new Date(inWindowMs));
+
+    mkdirSync(path.join(externalStorage, 'message', 'ses_ext'), { recursive: true });
+    const extLegacyFile = path.join(externalStorage, 'message', 'ses_ext', 'm1.json');
+    writeFileSync(
+      extLegacyFile,
+      JSON.stringify({
+        role: 'assistant',
+        sessionID: 'ses_ext',
+        providerID: 'opencode-go',
+        modelID: 'gpt-5',
+        time: { completed: inWindowMs },
+        tokens: { total: 300, input: 200, output: 100 }
+      })
+    );
+    utimesSync(extLegacyFile, new Date(inWindowMs), new Date(inWindowMs));
+
+    mkdirSync(path.join(homeWithSymlinks, '.local', 'share', 'opencode'), { recursive: true });
+    symlinkSync(externalClaude, path.join(homeWithSymlinks, '.claude'));
+    symlinkSync(
+      externalStorage,
+      path.join(homeWithSymlinks, '.local', 'share', 'opencode', 'storage')
+    );
+
+    const claudeSymlinkRes = await readNativeHistoricalUsage({
+      kind: 'claude',
+      windowStartMs,
+      windowEndMs: nowMs,
+      knownWorkbenchSessionIds: new Set(),
+      homeDir: homeWithSymlinks,
+      env: {}
+    });
+    expect(claudeSymlinkRes.records).toEqual([]);
+
+    const ocStorageSymlinkRes = await readNativeHistoricalUsage({
+      kind: 'opencode',
+      windowStartMs,
+      windowEndMs: nowMs,
+      knownWorkbenchSessionIds: new Set(),
+      homeDir: homeWithSymlinks,
+      env: {}
+    });
+    expect(ocStorageSymlinkRes.records).toEqual([]);
+
+    // 2. Valid OPENCODE_DB (non-symlink) vs symlinked parent directory OPENCODE_DB
+    const customDbDir = path.join(root, 'custom-oc-db');
+    mkdirSync(customDbDir, { recursive: true });
+    const customDbPath = path.join(customDbDir, 'opencode.db');
+    const walDb = new DatabaseSync(customDbPath);
+    walDb.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE message (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        time_created INTEGER NOT NULL,
+        time_updated INTEGER NOT NULL,
+        data TEXT NOT NULL
+      );
+    `);
+    walDb
+      .prepare('INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)')
+      .run(
+        'msg_wal_1',
+        'ses_wal_1',
+        inWindowMs,
+        inWindowMs,
+        JSON.stringify({
+          role: 'assistant',
+          providerID: 'opencode-go',
+          modelID: 'deepseek-v4.1-flash',
+          tokens: { total: 500, input: 400, output: 100, cache: { read: 100, write: 0 } }
+        })
+      );
+    walDb.close();
+
+    // Symlinked ancestor for OPENCODE_DB must be rejected
+    const symCustomParent = path.join(root, 'sym-custom-oc');
+    symlinkSync(customDbDir, symCustomParent);
+    const symEnvDbRes = await readNativeHistoricalUsage({
+      kind: 'opencode',
+      windowStartMs,
+      windowEndMs: nowMs,
+      knownWorkbenchSessionIds: new Set(),
+      homeDir: path.join(root, 'empty-home'),
+      env: { OPENCODE_DB: path.join(symCustomParent, 'opencode.db') }
+    });
+    expect(symEnvDbRes.records).toEqual([]);
+
+    // 3a. Idle WAL-mode DB (after writer closed): byte SHA-256 and directory entries MUST remain identical
+    const idleFilesBefore = readdirSync(customDbDir).sort();
+    const idleDbShaBefore = sha256(customDbPath);
+    const validEnvDbRes = await readNativeHistoricalUsage({
+      kind: 'opencode',
+      windowStartMs,
+      windowEndMs: nowMs,
+      knownWorkbenchSessionIds: new Set(),
+      homeDir: path.join(root, 'empty-home'),
+      env: { OPENCODE_DB: customDbPath }
+    });
+    expect(validEnvDbRes.records).toHaveLength(1);
+    expect(validEnvDbRes.records[0]!.inputTokens + validEnvDbRes.records[0]!.outputTokens).toBe(500);
+    expect(readdirSync(customDbDir).sort()).toEqual(idleFilesBefore);
+    expect(sha256(customDbPath)).toBe(idleDbShaBefore);
+
+    // 3b. Active WAL-mode DB with uncheckpointed -wal frame: reads new WAL row while leaving DB & -wal bytes untouched
+    const liveWriter = new DatabaseSync(customDbPath);
+    try {
+      liveWriter.exec('PRAGMA wal_autocheckpoint = 0;');
+      liveWriter
+        .prepare('INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)')
+        .run(
+          'msg_wal_2',
+          'ses_wal_2',
+          inWindowMs + 1000,
+          inWindowMs + 1000,
+          JSON.stringify({
+            role: 'assistant',
+            providerID: 'opencode-go',
+            modelID: 'deepseek-v4.1-flash',
+            tokens: { total: 250, input: 200, output: 50, cache: { read: 0, write: 0 } }
+          })
+        );
+      const liveFilesBefore = readdirSync(customDbDir).sort();
+      expect(liveFilesBefore).toContain('opencode.db-wal');
+      const liveDbShaBefore = sha256(customDbPath);
+      const liveWalShaBefore = sha256(`${customDbPath}-wal`);
+
+      const liveRes = await readNativeHistoricalUsage({
+        kind: 'opencode',
+        windowStartMs,
+        windowEndMs: nowMs,
+        knownWorkbenchSessionIds: new Set(),
+        homeDir: path.join(root, 'empty-home'),
+        env: { OPENCODE_DB: customDbPath }
+      });
+      expect(liveRes.records).toHaveLength(2);
+      const liveTotal = liveRes.records.reduce((acc, r) => acc + r.inputTokens + r.outputTokens, 0);
+      expect(liveTotal).toBe(750);
+      expect(readdirSync(customDbDir).sort()).toEqual(liveFilesBefore);
+      expect(sha256(customDbPath)).toBe(liveDbShaBefore);
+      expect(sha256(`${customDbPath}-wal`)).toBe(liveWalShaBefore);
+    } finally {
+      liveWriter.close();
+    }
+  });
+
+  it('RUX1-03, RUX1-04 & RUX1-05: enforces single-install scope isolation, closes mid-scan dedup race, and drains cleanly on close()', async () => {
+    const root = trackedDir('workbench-rux1-iso-race-');
+    const homeDir = path.join(root, 'home');
+    const now = '2026-12-04T12:00:00.000Z';
+    const inWindowMs = Date.parse('2026-12-04T10:00:00.000Z');
+
+    const claudeProj = path.join(homeDir, '.claude', 'projects', 'p1');
+    mkdirSync(claudeProj, { recursive: true });
+    const claudeFile = path.join(claudeProj, 'race.jsonl');
+    writeFileSync(
+      claudeFile,
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'ses_race_bind',
+        timestamp: '2026-12-04T10:00:00.000Z',
+        message: {
+          id: 'm_race',
+          role: 'assistant',
+          model: 'claude-sonnet-4-5',
+          usage: { input_tokens: 400, output_tokens: 100 }
+        }
+      }) + '\n'
+    );
+    utimesSync(claudeFile, new Date(inWindowMs), new Date(inWindowMs));
+
+    const db = createRuntimeDb();
+    const harness = createScriptedOarAdapter();
+
+    // RUX1-03: Custom headless authorizer allowing ONLY one specific runtimeId (denying global brand scope)
+    let allowedRuntimeId = '';
+    const singleInstallAuthorizer: RuntimeAuthorizer = {
+      authorize(action, context) {
+        if (action === 'runtime.usage' && context.scopeId !== allowedRuntimeId) {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            'Brand-wide usage denied by host policy.',
+            'runtime_preparation_denied'
+          );
+        }
+      }
+    };
+
+    const scopedRuntime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'scoped-data'),
+      secretReader: { async read() { throw new Error('unused'); } },
+      authorizer: singleInstallAuthorizer,
+      oarAdapter: harness.adapter,
+      nativeHistoricalUsage: { enabled: true, homeDir, env: {} }
+    });
+    const claudeInst = await scopedRuntime.installations.register({
+      executablePath: '/opt/homebrew/bin/claude',
+      kind: 'claude'
+    });
+    allowedRuntimeId = claudeInst.runtimeId;
+
+    // Single-install usage succeeds and NEVER leaks brand native history
+    const scopedSingle = await scopedRuntime.executions.summarizeUsage({
+      runtimeId: claudeInst.runtimeId,
+      days: 7,
+      now
+    });
+    expect(scopedSingle.nativeUsage).toBeUndefined();
+    expect(scopedSingle.totals.totalTokens).toBe(0);
+    // Brand-level usage is denied
+    await expect(
+      scopedRuntime.executions.summarizeKindUsage({ kind: 'claude', days: 7, now })
+    ).rejects.toMatchObject({ reasonCode: 'runtime_preparation_denied' });
+    await scopedRuntime.close();
+
+    // RUX1-04: Mid-scan workbench session binding race must NOT double-count ses_race_bind
+    const raceRuntime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'race-data'),
+      secretReader: { async read() { throw new Error('unused'); } },
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      oarAdapter: harness.adapter,
+      nativeHistoricalUsage: { enabled: true, homeDir, env: {} }
+    });
+
+    const origReaddir = fsPromises.readdir.bind(fsPromises);
+    let pauseOnProjects = true;
+    let releaseScan!: () => void;
+    const scanGate = new Promise<void>((resolve) => {
+      releaseScan = resolve;
+    });
+    let scanPaused!: () => void;
+    const scanPausedPromise = new Promise<void>((resolve) => {
+      scanPaused = resolve;
+    });
+
+    const readdirSpy = vi.spyOn(fsPromises, 'readdir').mockImplementation((async (
+      dir: Parameters<typeof fsPromises.readdir>[0],
+      opts?: Parameters<typeof fsPromises.readdir>[1]
+    ) => {
+      if (pauseOnProjects && String(dir) === path.join(homeDir, '.claude', 'projects')) {
+        pauseOnProjects = false;
+        scanPaused();
+        await scanGate;
+      }
+      return origReaddir(dir, opts as never);
+    }) as typeof fsPromises.readdir);
+
+    try {
+      const summaryPromise = raceRuntime.executions.summarizeKindUsage({
+        kind: 'claude',
+        days: 7,
+        now
+      });
+      await scanPausedPromise;
+      // While native disk scan is paused, bind ses_race_bind in Workbench SQLite!
+      const scopeId = randomUUID();
+      seedWorkbenchSession(db, {
+        nativeSessionId: 'ses_race_bind',
+        runtimeId: claudeInst.runtimeId,
+        scopeId,
+        createdAt: '2026-12-04T10:00:00.000Z'
+      });
+      seedWorkbenchExecution(db, {
+        runtimeId: claudeInst.runtimeId,
+        scopeId,
+        nativeSessionId: 'ses_race_bind',
+        state: 'succeeded',
+        requestedModel: { providerId: 'anthropic', modelId: 'claude-sonnet-4-5' },
+        createdAt: '2026-12-04T10:00:00.000Z',
+        tokens: { input: 400, output: 100 }
+      });
+      releaseScan();
+
+      const summary = await summaryPromise;
+      expect(summary.totals.executions).toBe(1);
+      expect(summary.totals.totalTokens).toBe(500);
+      expect(summary.nativeUsage).toEqual({
+        supported: true,
+        sessions: 0,
+        turns: 0,
+        totalTokens: 0
+      });
+
+      // RUX1-05: Closing runtime while summarizeKindUsage is mid-scan drains cleanly without touching closed DB
+      let releaseCloseGate!: () => void;
+      const closeGate = new Promise<void>((resolve) => {
+        releaseCloseGate = resolve;
+      });
+      let closeScanPaused!: () => void;
+      const closeScanPausedPromise = new Promise<void>((resolve) => {
+        closeScanPaused = resolve;
+      });
+      let pauseForClose = true;
+      readdirSpy.mockImplementation((async (
+        dir: Parameters<typeof fsPromises.readdir>[0],
+        opts?: Parameters<typeof fsPromises.readdir>[1]
+      ) => {
+        if (pauseForClose && String(dir) === path.join(homeDir, '.claude', 'projects')) {
+          pauseForClose = false;
+          closeScanPaused();
+          await closeGate;
+        }
+        return origReaddir(dir, opts as never);
+      }) as typeof fsPromises.readdir);
+
+      const inFlightUsage = raceRuntime.executions
+        .summarizeKindUsage({ kind: 'claude', days: 7, now })
+        .catch((err) => err);
+      await closeScanPausedPromise;
+      const closing = raceRuntime.close();
+      releaseCloseGate();
+      await closing;
+      db.close();
+
+      const usageOutcome = await inFlightUsage;
+      expect(usageOutcome).toMatchObject({
+        code: 'runtime_unavailable',
+        reasonCode: 'runtime_closed'
+      });
+      await expect(
+        raceRuntime.executions.summarizeUsage({ runtimeId: claudeInst.runtimeId, days: 7, now })
+      ).rejects.toMatchObject({ reasonCode: 'runtime_closed' });
+      await expect(
+        raceRuntime.executions.summarizeKindUsage({ kind: 'claude', days: 7, now })
+      ).rejects.toMatchObject({ reasonCode: 'runtime_closed' });
+    } finally {
+      readdirSpy.mockRestore();
+      if (db.open) db.close();
+    }
+  });
+
+  it('RUX1-06: enforces SQL-level oversized payload filtering and bounded file count budgets', async () => {
+    const root = trackedDir('workbench-rux1-budget-');
+    const homeDir = path.join(root, 'home');
+    const nowMs = Date.parse('2026-12-04T12:00:00.000Z');
+    const windowStartMs = nowMs - 7 * 86_400_000;
+    const inWindowMs = Date.parse('2026-12-04T10:00:00.000Z');
+
+    // 1. OpenCode DB containing one >2MiB data row and one valid row -> SQL WHERE skips oversized row cleanly
+    const ocDir = path.join(homeDir, '.local', 'share', 'opencode');
+    mkdirSync(ocDir, { recursive: true });
+    const ocDb = new DatabaseSync(path.join(ocDir, 'opencode.db'));
+    ocDb.exec(`
+      CREATE TABLE message (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        time_created INTEGER NOT NULL,
+        time_updated INTEGER NOT NULL,
+        data TEXT NOT NULL
+      );
+    `);
+    const hugeBlob = JSON.stringify({
+      role: 'assistant',
+      providerID: 'opencode-go',
+      modelID: 'gpt-5',
+      padding: 'x'.repeat(2 * 1024 * 1024 + 512),
+      tokens: { total: 9999, input: 9000, output: 999 }
+    });
+    ocDb
+      .prepare('INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)')
+      .run('msg_huge', 'ses_huge', inWindowMs, inWindowMs, hugeBlob);
+    ocDb
+      .prepare('INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)')
+      .run(
+        'msg_small',
+        'ses_small',
+        inWindowMs,
+        inWindowMs,
+        JSON.stringify({
+          role: 'assistant',
+          providerID: 'opencode-go',
+          modelID: 'gpt-5',
+          tokens: { total: 120, input: 100, output: 20 }
+        })
+      );
+    ocDb.close();
+
+    const ocBudgetRes = await readNativeHistoricalUsage({
+      kind: 'opencode',
+      windowStartMs,
+      windowEndMs: nowMs,
+      knownWorkbenchSessionIds: new Set(),
+      homeDir,
+      env: {}
+    });
+    expect(ocBudgetRes.records).toHaveLength(1);
+    expect(ocBudgetRes.records[0]!.sessionId).toBe('ses_small');
+
+    // 2. Claude directory with 520 JSONL files -> bounded to at most 500 newest files
+    const claudeProj = path.join(homeDir, '.claude', 'projects', 'many');
+    mkdirSync(claudeProj, { recursive: true });
+    for (let i = 0; i < 520; i += 1) {
+      const filePath = path.join(claudeProj, `sess-${String(i).padStart(4, '0')}.jsonl`);
+      const tsMs = inWindowMs + i * 1000;
+      writeFileSync(
+        filePath,
+        JSON.stringify({
+          type: 'assistant',
+          sessionId: `c-sess-${i}`,
+          timestamp: new Date(tsMs).toISOString(),
+          message: {
+            id: `m-${i}`,
+            role: 'assistant',
+            model: 'claude-sonnet-4-5',
+            usage: { input_tokens: 10, output_tokens: 5 }
+          }
+        }) + '\n'
+      );
+      utimesSync(filePath, new Date(tsMs), new Date(tsMs));
+    }
+
+    const claudeBudgetRes = await readNativeHistoricalUsage({
+      kind: 'claude',
+      windowStartMs,
+      windowEndMs: nowMs,
+      knownWorkbenchSessionIds: new Set(),
+      homeDir,
+      env: {}
+    });
+    expect(claudeBudgetRes.records).toHaveLength(500);
+    // Newest session (519) MUST be retained while oldest (0) was evicted
+    const ids = new Set(claudeBudgetRes.records.map((r) => r.sessionId));
+    expect(ids.has('c-sess-519')).toBe(true);
+    expect(ids.has('c-sess-0')).toBe(false);
   });
 });

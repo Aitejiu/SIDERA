@@ -2049,6 +2049,7 @@ rl.on('line', (line) => {
     const kindUsage = await inject(workbench, 'GET', '/api/runtimes/kinds/opencode/usage?days=7');
     expect(kindUsage.statusCode).toBe(200);
     const kindData = kindUsage.json().data;
+    expect(kindData.totals.executions).toBe(1);
     expect(kindData.totals.totalTokens).toBe(1000);
     expect(kindData.nativeUsage).toEqual({
       supported: true,
@@ -2188,6 +2189,8 @@ rl.on('line', (line) => {
 
     const piUsage = await inject(launched, 'GET', '/api/runtimes/kinds/pi/usage?days=7');
     expect(piUsage.statusCode).toBe(200);
+    expect(piUsage.json().data.totals.executions).toBe(0);
+    expect(piUsage.json().data.totals.successRate).toBeNull();
     expect(piUsage.json().data.nativeUsage).toEqual({
       supported: true,
       sessions: 1,
@@ -2195,28 +2198,101 @@ rl.on('line', (line) => {
       totalTokens: 100
     });
 
-    // Also verify launchWorkbench default (without explicit runtimeNativeHistoricalUsage) enables native historical usage,
-    // whereas createWorkbenchApp default keeps native historical usage disabled (pure dataDir isolation).
+    // RUX1-08: Verify launchWorkbench default (without explicit runtimeNativeHistoricalUsage)
+    // enables native historical usage using isolated temp HOME / PI_CODING_AGENT_DIR (never host HOME!),
+    // whereas createWorkbenchApp default keeps native historical usage disabled.
     const defaultApp = await createWorkbenchApp({ dataDir: temporaryDirectory() });
     openApps.push(defaultApp);
     const isolatedUsage = await inject(defaultApp, 'GET', '/api/runtimes/kinds/pi/usage?days=7');
     expect(isolatedUsage.statusCode).toBe(200);
     expect(isolatedUsage.json().data.nativeUsage).toBeUndefined();
 
-    const defaultLaunched = await launchWorkbench({
+    const isolatedHome = temporaryDirectory();
+    const isolatedPiAgentDir = path.join(isolatedHome, '.pi', 'agent');
+    const isolatedPiSessionsDir = path.join(isolatedPiAgentDir, 'sessions', '--isolated--');
+    mkdirSync(isolatedPiSessionsDir, { recursive: true });
+    const isolatedPiFile = path.join(isolatedPiSessionsDir, 'default-launch.jsonl');
+    writeFileSync(
+      isolatedPiFile,
+      [
+        JSON.stringify({ type: 'session', id: 'pi-default-launch-sess', timestamp: nowIso }),
+        JSON.stringify({
+          type: 'message',
+          timestamp: nowIso,
+          message: {
+            role: 'assistant',
+            provider: 'openai',
+            model: 'gpt-5',
+            usage: { input: 120, output: 30, cacheRead: 0, cacheWrite: 0 }
+          }
+        })
+      ].join('\n') + '\n'
+    );
+    utimesSync(isolatedPiFile, new Date(), new Date());
+
+    const prevHome = process.env.HOME;
+    const prevPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const prevOpenCodeDb = process.env.OPENCODE_DB;
+    process.env.HOME = isolatedHome;
+    process.env.PI_CODING_AGENT_DIR = isolatedPiAgentDir;
+    delete process.env.OPENCODE_DB;
+    try {
+      const defaultLaunched = await launchWorkbench({
+        dataDir: temporaryDirectory(),
+        host: '127.0.0.1',
+        port: 0,
+        autoSyncRuntimesOnStart: false
+      });
+      openApps.push(defaultLaunched);
+      const defaultLaunchedUsage = await inject(
+        defaultLaunched,
+        'GET',
+        '/api/runtimes/kinds/pi/usage?days=7'
+      );
+      expect(defaultLaunchedUsage.statusCode).toBe(200);
+      expect(defaultLaunchedUsage.json().data.totals.executions).toBe(0);
+      expect(defaultLaunchedUsage.json().data.totals.successRate).toBeNull();
+      expect(defaultLaunchedUsage.json().data.nativeUsage).toEqual({
+        supported: true,
+        sessions: 1,
+        turns: 1,
+        totalTokens: 150
+      });
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevPiAgentDir;
+      if (prevOpenCodeDb === undefined) delete process.env.OPENCODE_DB;
+      else process.env.OPENCODE_DB = prevOpenCodeDb;
+    }
+
+    // RUX1-08: launchWorkbench production entry with default autoSyncRuntimesOnStart=true
+    // drains an in-flight startup probe cleanly on workbench.close() without closed-DB errors.
+    let releaseLaunchProbe!: () => void;
+    const launchProbeGate = new Promise<void>((resolve) => {
+      releaseLaunchProbe = resolve;
+    });
+    let launchProbeStarted!: () => void;
+    const launchProbeStartedPromise = new Promise<void>((resolve) => {
+      launchProbeStarted = resolve;
+    });
+    const launchedWithInFlightSync = await launchWorkbench({
       dataDir: temporaryDirectory(),
       host: '127.0.0.1',
       port: 0,
-      autoSyncRuntimesOnStart: false
+      runtimeDiscovery: discovery,
+      runtimeProbeVersion: async () => {
+        launchProbeStarted();
+        await launchProbeGate;
+        return 'v0.170.0';
+      },
+      runtimeNativeHistoricalUsage: { enabled: false }
     });
-    openApps.push(defaultLaunched);
-    const defaultLaunchedUsage = await inject(
-      defaultLaunched,
-      'GET',
-      '/api/runtimes/kinds/pi/usage?days=7'
-    );
-    expect(defaultLaunchedUsage.statusCode).toBe(200);
-    expect(defaultLaunchedUsage.json().data.nativeUsage?.supported).toBe(true);
+    await launchProbeStartedPromise;
+    const launchClosing = launchedWithInFlightSync.close();
+    releaseLaunchProbe();
+    await expect(launchClosing).resolves.toBeUndefined();
   });
 
   it('RUX-1: POST /api/credentials accepts optional providerId and rejects invalid or mcp providerId with HTTP 400', async () => {
@@ -2269,5 +2345,25 @@ rl.on('line', (line) => {
       secret: 'mcp-secret'
     });
     expect(badMcp.statusCode).toBe(400);
+
+    // RUX1-09: providerId: null is treated as omitted on HTTP POST /api/credentials
+    const nullModelProvider = await inject(workbench, 'POST', '/api/credentials', {
+      alias: 'Null Provider Model',
+      usage: 'model-provider',
+      providerId: null,
+      secret: 'sk-null-ok'
+    });
+    expect(nullModelProvider.statusCode).toBe(201);
+    expect(nullModelProvider.json().data.providerId).toBeUndefined();
+    expect('providerId' in nullModelProvider.json().data).toBe(false);
+
+    const nullMcpProvider = await inject(workbench, 'POST', '/api/credentials', {
+      alias: 'Null Provider MCP',
+      usage: 'mcp',
+      providerId: null,
+      secret: 'mcp-null-ok'
+    });
+    expect(nullMcpProvider.statusCode).toBe(201);
+    expect(nullMcpProvider.json().data.providerId).toBeUndefined();
   });
 });
