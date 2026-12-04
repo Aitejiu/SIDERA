@@ -51,6 +51,7 @@ import {
   registerChatRoutes,
   sendChatError
 } from './routes/chats.js';
+import { registerChatWorkspaceRoutes } from './routes/chat-workspace.js';
 import { registerMemoryConnectionRoutes } from './routes/memory-connections.js';
 import { MemoryConnectionError } from './memory/errors.js';
 import { acquireServiceLock, type ServiceLock } from './storage/lock.js';
@@ -609,6 +610,9 @@ export async function createWorkbenchApp(
     registerExecutionRoutes(app, openedModules.runtime);
     interactiveTerminalStreams = registerInteractiveTerminalRoutes(app, openedModules.runtime);
     registerChatRoutes(app, openedModules.chat);
+    registerChatWorkspaceRoutes(app, openedModules.chat, {
+      ...(options.projectRoots === undefined ? {} : { projectRoots: options.projectRoots })
+    });
     registerMemoryConnectionRoutes(app, openedModules.memoryConnections);
     const startedAt = new Date().toISOString();
     const healthModules = moduleStates(openedModules);
