@@ -8,16 +8,19 @@ import type {
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
 import { ErrorNotice, LoadingState } from '../config/layout.js';
+import { groupRuntimesByKind } from './runtimeCatalog.js';
 import { runtimeTitle } from './RuntimesPage.js';
 import { RuntimeWorkspacePane } from './RuntimeWorkspacePane.js';
 
 interface RuntimeDetailPageProps {
   readonly runtimeId: string;
   readonly runtimes?: readonly RuntimeInstallation[];
+  readonly runtimePreferences?: Readonly<Record<string, string>>;
   readonly configs: readonly RuntimeConfigSummary[];
   readonly credentials: readonly CredentialSummary[];
   readonly onBack: () => void;
   readonly onOpenRuntime?: (runtimeId: string) => void;
+  readonly onSetPreferredRuntime?: (kind: string, runtimeId: string) => Promise<void> | void;
   readonly onOpenRole?: (roleId: string) => void;
   readonly onOpenRuntimeConfig: (runtimeConfigId: string) => void;
   readonly onOpenRuntimeConfigs?: () => void;
@@ -27,10 +30,12 @@ interface RuntimeDetailPageProps {
 export function RuntimeDetailPage({
   runtimeId,
   runtimes = [],
+  runtimePreferences = {},
   configs,
   credentials,
   onBack,
   onOpenRuntime,
+  onSetPreferredRuntime,
   onOpenRole,
   onOpenRuntimeConfig,
   onOpenRuntimeConfigs,
@@ -68,13 +73,18 @@ export function RuntimeDetailPage({
     };
   }, [load]);
 
-  const sameKindRuntimes = useMemo(
-    () =>
-      runtime === null
-        ? []
-        : runtimes.filter((candidate) => candidate.kind === runtime.kind),
-    [runtime, runtimes]
-  );
+  const brandGroup = useMemo(() => {
+    if (runtime === null) return null;
+    const pool = runtimes.some((item) => item.runtimeId === runtime.runtimeId)
+      ? runtimes
+      : [runtime, ...runtimes];
+    return (
+      groupRuntimesByKind(
+        pool.filter((item) => item.kind === runtime.kind),
+        runtimePreferences
+      )[0] ?? null
+    );
+  }, [runtime, runtimePreferences, runtimes]);
 
   if (loading) {
     return (
@@ -111,12 +121,13 @@ export function RuntimeDetailPage({
 
       <RuntimeWorkspacePane
         runtime={runtime}
-        sameKindRuntimes={sameKindRuntimes}
+        sameKindRuntimes={brandGroup?.installations ?? [runtime]}
+        preferredRuntimeId={brandGroup?.preferred.runtimeId ?? runtime.runtimeId}
         configs={configs}
         credentials={credentials}
         headingLevel="h1"
-        defaultDetailsOpen
         {...(onOpenRuntime === undefined ? {} : { onSelectRuntime: onOpenRuntime })}
+        {...(onSetPreferredRuntime === undefined ? {} : { onSetPreferredRuntime })}
         {...(onOpenRole === undefined ? {} : { onOpenRole })}
         onOpenRuntimeConfig={onOpenRuntimeConfig}
         {...(onOpenRuntimeConfigs === undefined ? {} : { onOpenRuntimeConfigs })}

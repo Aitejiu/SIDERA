@@ -1,4 +1,5 @@
 import type {
+  CredentialSummary,
   RuntimeBrandInfo,
   RuntimeInstallation
 } from '../chat/types.js';
@@ -196,6 +197,7 @@ const WORKBENCH_CREDENTIAL_PROVIDERS: ReadonlyMap<string, ReadonlySet<string>> =
       'openrouter',
       'requesty',
       'dashscope',
+      'qwen',
       'qwencloud',
       'moonshot',
       'moonshotai',
@@ -384,4 +386,308 @@ export function formatTimestampSafe(iso: string | undefined): string | null {
   const parsed = Date.parse(iso);
   if (Number.isNaN(parsed)) return null;
   return new Date(parsed).toLocaleString();
+}
+
+export interface RuntimeInstallationOrigin {
+  readonly code:
+    | 'desktop_app'
+    | 'homebrew'
+    | 'nvm'
+    | 'fnm'
+    | 'volta'
+    | 'version_manager'
+    | 'official'
+    | 'user_local'
+    | 'system'
+    | 'custom';
+  readonly label: string;
+  /** Mirrors backend installationOriginTier (3 > 2 > 1). */
+  readonly tier: 1 | 2 | 3;
+}
+
+export function classifyInstallationOrigin(
+  executablePath: string
+): RuntimeInstallationOrigin {
+  const normalized = executablePath.replace(/\\/g, '/');
+  if (
+    normalized.includes('.app/Contents/') ||
+    normalized.startsWith('/Applications/') ||
+    normalized.includes('/Application Support/Claude/')
+  ) {
+    return { code: 'desktop_app', label: '桌面应用内置', tier: 1 };
+  }
+  if (normalized.includes('/.nvm/')) {
+    return { code: 'nvm', label: 'Node (nvm)', tier: 2 };
+  }
+  if (normalized.includes('/.fnm/')) {
+    return { code: 'fnm', label: 'Node (fnm)', tier: 2 };
+  }
+  if (normalized.includes('/.volta/')) {
+    return { code: 'volta', label: 'Node (Volta)', tier: 2 };
+  }
+  if (
+    /\/(?:\.asdf|\.mise|\.nodenv|\.n|\.npm-global|\.bun)\//.test(normalized) ||
+    normalized.includes('/pnpm/') ||
+    normalized.includes('/.local/share/pnpm/')
+  ) {
+    return { code: 'version_manager', label: '版本管理器', tier: 2 };
+  }
+  if (
+    normalized.startsWith('/opt/homebrew/') ||
+    normalized.startsWith('/usr/local/Cellar/') ||
+    normalized.includes('/homebrew/')
+  ) {
+    return { code: 'homebrew', label: 'Homebrew', tier: 3 };
+  }
+  if (
+    /\/(?:\.opencode|\.claude|\.codex|\.antigravity|\.kimi|\.qwen|\.pi|\.droid)\//.test(
+      normalized
+    ) ||
+    normalized.includes('/.local/share/claude/')
+  ) {
+    return { code: 'official', label: '官方安装', tier: 3 };
+  }
+  if (normalized.includes('/.local/bin/')) {
+    return { code: 'user_local', label: '用户本地命令', tier: 3 };
+  }
+  if (normalized.startsWith('/usr/local/bin/') || normalized.startsWith('/usr/bin/')) {
+    return { code: 'system', label: '系统环境', tier: 3 };
+  }
+  return { code: 'custom', label: '自定义安装', tier: 3 };
+}
+
+export function formatRuntimeVersion(version: string): string {
+  const trimmed = version.trim();
+  if (trimmed === '') return '未知版本';
+  if (/^[vV]\d/.test(trimmed)) return `v${trimmed.slice(1)}`;
+  if (/^\d/.test(trimmed)) return `v${trimmed}`;
+  return trimmed;
+}
+
+export function formatInstallationFriendlyLabel(runtime: RuntimeInstallation): string {
+  const name = runtimeDisplayName(runtime.kind, runtime.brand);
+  const version = formatRuntimeVersion(runtime.version);
+  const origin = classifyInstallationOrigin(runtime.executablePath).label;
+  return `${name} · ${version} · ${origin}`;
+}
+
+interface ParsedSemver {
+  readonly major: number;
+  readonly minor: number;
+  readonly patch: number;
+  readonly prerelease: readonly string[];
+}
+
+function parseSemver(raw: string): ParsedSemver | null {
+  const cleaned = raw.trim().replace(/^[vV]/, '').split('+')[0] ?? '';
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(cleaned);
+  if (!match) return null;
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    prerelease: match[4] ? match[4].split('.') : []
+  };
+}
+
+function compareSemverDescending(leftVersion: string, rightVersion: string): number {
+  const left = parseSemver(leftVersion);
+  const right = parseSemver(rightVersion);
+  if (left === null && right === null) return 0;
+  if (left === null) return 1;
+  if (right === null) return -1;
+  if (right.major !== left.major) return right.major - left.major;
+  if (right.minor !== left.minor) return right.minor - left.minor;
+  if (right.patch !== left.patch) return right.patch - left.patch;
+  if (left.prerelease.length === 0 && right.prerelease.length === 0) return 0;
+  if (left.prerelease.length === 0) return -1;
+  if (right.prerelease.length === 0) return 1;
+  const maxLen = Math.max(left.prerelease.length, right.prerelease.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    const a = left.prerelease[i];
+    const b = right.prerelease[i];
+    if (a === undefined) return 1;
+    if (b === undefined) return -1;
+    if (a === b) continue;
+    const aNum = /^\d+$/.test(a);
+    const bNum = /^\d+$/.test(b);
+    if (aNum && bNum) return Number(b) - Number(a);
+    if (aNum) return 1;
+    if (bNum) return -1;
+    return b.localeCompare(a);
+  }
+  return 0;
+}
+
+function compareIsoDescending(left: string, right: string): number {
+  const leftMs = Date.parse(left);
+  const rightMs = Date.parse(right);
+  const leftValid = Number.isFinite(leftMs);
+  const rightValid = Number.isFinite(rightMs);
+  if (leftValid && rightValid && rightMs !== leftMs) return rightMs - leftMs;
+  if (leftValid !== rightValid) return leftValid ? -1 : 1;
+  if (left === right) return 0;
+  return right < left ? -1 : 1;
+}
+
+function compareInstallationsForPreference(
+  left: RuntimeInstallation,
+  right: RuntimeInstallation
+): number {
+  const leftSupported = left.capabilities.execution?.status === 'supported' ? 1 : 0;
+  const rightSupported = right.capabilities.execution?.status === 'supported' ? 1 : 0;
+  if (rightSupported !== leftSupported) return rightSupported - leftSupported;
+
+  const semverDiff = compareSemverDescending(left.version, right.version);
+  if (semverDiff !== 0) return semverDiff;
+
+  const tierDiff =
+    classifyInstallationOrigin(right.executablePath).tier -
+    classifyInstallationOrigin(left.executablePath).tier;
+  if (tierDiff !== 0) return tierDiff;
+
+  const regDiff = compareIsoDescending(left.registeredAt, right.registeredAt);
+  if (regDiff !== 0) return regDiff;
+
+  if (left.executablePath !== right.executablePath) {
+    return left.executablePath < right.executablePath ? -1 : 1;
+  }
+  if (left.runtimeId !== right.runtimeId) {
+    return left.runtimeId < right.runtimeId ? -1 : 1;
+  }
+  return 0;
+}
+
+export interface RuntimeBrandGroup {
+  readonly kind: string;
+  readonly displayName: string;
+  readonly shortBadge: string;
+  readonly brand?: RuntimeBrandInfo;
+  readonly preferred: RuntimeInstallation;
+  readonly isPinnedPreferred: boolean;
+  readonly installations: readonly RuntimeInstallation[];
+}
+
+const KIND_ORDER = new Map<string, number>(
+  RUNTIME_KINDS.map((entry, index) => [entry.kind, index])
+);
+
+export function groupRuntimesByKind(
+  installations: readonly RuntimeInstallation[],
+  preferences: Readonly<Record<string, string>> = {}
+): readonly RuntimeBrandGroup[] {
+  const byKind = new Map<string, RuntimeInstallation[]>();
+  for (const installation of installations) {
+    const bucket = byKind.get(installation.kind);
+    if (bucket) {
+      bucket.push(installation);
+    } else {
+      byKind.set(installation.kind, [installation]);
+    }
+  }
+
+  const groups: RuntimeBrandGroup[] = [];
+  for (const [kind, items] of byKind.entries()) {
+    const sorted = [...items].sort(compareInstallationsForPreference);
+    const pinnedId = preferences[kind];
+    const pinned =
+      pinnedId === undefined ? undefined : sorted.find((item) => item.runtimeId === pinnedId);
+    const preferred = pinned ?? sorted[0]!;
+    const ordered =
+      pinned === undefined
+        ? sorted
+        : [pinned, ...sorted.filter((item) => item.runtimeId !== pinned.runtimeId)];
+    groups.push({
+      kind,
+      displayName: runtimeDisplayName(kind, preferred.brand),
+      shortBadge: runtimeShortBadge(kind, preferred.brand),
+      brand: preferred.brand,
+      preferred,
+      isPinnedPreferred: pinned !== undefined,
+      installations: ordered
+    });
+  }
+
+  groups.sort((left, right) => {
+    const leftOrder = KIND_ORDER.get(left.kind) ?? Number.MAX_SAFE_INTEGER;
+    const rightOrder = KIND_ORDER.get(right.kind) ?? Number.MAX_SAFE_INTEGER;
+    if (leftOrder !== rightOrder) return leftOrder - rightOrder;
+    return left.displayName.localeCompare(right.displayName) || left.kind.localeCompare(right.kind);
+  });
+
+  return groups;
+}
+
+export interface StandardCredentialProvider {
+  readonly id: string;
+  readonly label: string;
+}
+
+export const STANDARD_CREDENTIAL_PROVIDERS: readonly StandardCredentialProvider[] = [
+  { id: 'openai', label: 'OpenAI (openai)' },
+  { id: 'anthropic', label: 'Anthropic (anthropic)' },
+  { id: 'deepseek', label: 'DeepSeek (deepseek)' },
+  { id: 'google', label: 'Google Gemini (google)' },
+  { id: 'openrouter', label: 'OpenRouter (openrouter)' },
+  { id: 'xai', label: 'xAI / Grok (xai)' },
+  { id: 'kimi', label: 'Kimi / Moonshot (kimi)' },
+  { id: 'qwen', label: 'Qwen (qwen)' },
+  { id: 'dashscope', label: 'DashScope / 阿里云百炼 (dashscope)' },
+  { id: 'mistral', label: 'Mistral (mistral)' },
+  { id: 'groq', label: 'Groq (groq)' }
+];
+
+export function compatibleRuntimeBrandsForProvider(
+  providerId: string | undefined,
+  runtimes: readonly RuntimeInstallation[],
+  preferences: Readonly<Record<string, string>> = {}
+): readonly RuntimeBrandGroup[] {
+  const groups = groupRuntimesByKind(runtimes, preferences);
+  const trimmed = providerId?.trim();
+  if (!trimmed) return groups;
+  return groups.filter((group) => supportsWorkbenchCredentialMode(group.kind, trimmed));
+}
+
+export interface FilteredCredentialsResult {
+  readonly matched: readonly CredentialSummary[];
+  readonly unscoped: readonly CredentialSummary[];
+  readonly visible: readonly CredentialSummary[];
+  readonly hiddenCount: number;
+}
+
+export function filterCredentialsForProvider(
+  credentials: readonly CredentialSummary[],
+  selectedProviderId: string | undefined
+): FilteredCredentialsResult {
+  const activeModelCreds = credentials.filter(
+    (c) => c.status === 'active' && (c.usage ?? 'model-provider') === 'model-provider'
+  );
+  const normalized = selectedProviderId?.trim().toLowerCase();
+  if (!normalized) {
+    return {
+      matched: [],
+      unscoped: activeModelCreds,
+      visible: activeModelCreds,
+      hiddenCount: 0
+    };
+  }
+  const matched: CredentialSummary[] = [];
+  const unscoped: CredentialSummary[] = [];
+  let hiddenCount = 0;
+  for (const cred of activeModelCreds) {
+    const credProvider = cred.providerId?.trim().toLowerCase();
+    if (!credProvider) {
+      unscoped.push(cred);
+    } else if (credProvider === normalized) {
+      matched.push(cred);
+    } else {
+      hiddenCount += 1;
+    }
+  }
+  return {
+    matched,
+    unscoped,
+    visible: [...matched, ...unscoped],
+    hiddenCount
+  };
 }

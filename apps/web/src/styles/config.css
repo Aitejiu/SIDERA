@@ -16,14 +16,19 @@
   box-sizing: border-box;
   flex: 1;
   width: 100%;
-  max-width: 1440px;
+  max-width: none;
   min-width: 0;
   min-height: 0;
-  margin-inline: auto;
-  padding: 20px 24px 40px;
+  margin: 0;
+  padding: var(--stage-pad-y) var(--stage-pad-x) 40px;
   overflow-y: auto;
   scrollbar-width: thin;
   scrollbar-color: var(--control-border) var(--canvas);
+}
+
+.config-page:not(.create-workspace) > * {
+  max-width: var(--stage-max-width);
+  margin-left: 0;
 }
 
 .config-page__header {

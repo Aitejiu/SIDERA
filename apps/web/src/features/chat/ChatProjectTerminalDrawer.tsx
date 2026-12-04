@@ -4,7 +4,12 @@ import { ExternalLink, Plus, RefreshCw, TerminalSquare, X } from 'lucide-react';
 import type { RuntimeInstallation } from './types.js';
 import { chatApi } from '../../shared/api/client.js';
 import { ErrorNotice, LoadingState, StatusBadge } from '../config/layout.js';
-import { runtimeDisplayName } from '../runtimes/runtimeCatalog.js';
+import {
+  classifyInstallationOrigin,
+  formatRuntimeVersion,
+  groupRuntimesByKind,
+  runtimeDisplayName
+} from '../runtimes/runtimeCatalog.js';
 import { TerminalDetailPage } from '../terminals/TerminalDetailPage.js';
 import {
   formatTerminalTitle,
@@ -129,6 +134,7 @@ interface ChatProjectTerminalDrawerProps {
   readonly chatId?: string;
   readonly chatDirectory: string | undefined;
   readonly runtimes: readonly RuntimeInstallation[];
+  readonly runtimePreferences?: Readonly<Record<string, string>>;
   readonly onClose: () => void;
   readonly onOpenTerminalFull?: (terminal: InteractiveTerminalSnapshot) => void;
   readonly onOpenRuntimes?: () => void;
@@ -150,6 +156,7 @@ export function ChatProjectTerminalDrawer({
   chatId,
   chatDirectory,
   runtimes,
+  runtimePreferences = {},
   onClose,
   onOpenTerminalFull,
   onOpenRuntimes
@@ -233,13 +240,24 @@ export function ChatProjectTerminalDrawer({
   const pendingCreate = createRecord?.phase === 'unresolved' ? createRecord : null;
   const createLocked = createRecord !== null;
 
+  const brandGroups = useMemo(
+    () => groupRuntimesByKind(runtimes, runtimePreferences),
+    [runtimePreferences, runtimes]
+  );
+  const preferredIdSet = useMemo(
+    () => new Set(brandGroups.map((group) => group.preferred.runtimeId)),
+    [brandGroups]
+  );
   const supportedRuntimes = useMemo(
-    () => runtimes.filter(isInteractiveSupported),
-    [runtimes]
+    () => brandGroups.flatMap((group) => group.installations).filter(isInteractiveSupported),
+    [brandGroups]
   );
   const unsupportedRuntimes = useMemo(
-    () => runtimes.filter((runtime) => !isInteractiveSupported(runtime)),
-    [runtimes]
+    () =>
+      brandGroups
+        .filter((group) => !group.installations.some(isInteractiveSupported))
+        .map((group) => group.preferred),
+    [brandGroups]
   );
 
   useEffect(() => {
@@ -390,7 +408,9 @@ export function ChatProjectTerminalDrawer({
                   {supportedRuntimes.map((runtime) => (
                     <option key={runtime.runtimeId} value={runtime.runtimeId}>
                       {runtimeDisplayName(runtime.kind, runtime.brand)} ·{' '}
-                      {runtime.version || '未确认'}
+                      {formatRuntimeVersion(runtime.version)} ·{' '}
+                      {classifyInstallationOrigin(runtime.executablePath).label}
+                      {preferredIdSet.has(runtime.runtimeId) ? ' · 首选' : ''}
                     </option>
                   ))}
                 </select>

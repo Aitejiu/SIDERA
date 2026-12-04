@@ -18,7 +18,7 @@ import {
 } from '../src/features/runtimes/runtimeCatalog.js';
 
 const api = vi.hoisted(() => ({
-  runtimeUsage: vi.fn(),
+  runtimeKindUsage: vi.fn(),
   nativeStatus: vi.fn(),
   openRuntimeLogin: vi.fn(),
   registerRuntime: vi.fn()
@@ -30,7 +30,7 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
     ...actual,
     chatApi: {
       ...actual.chatApi,
-      runtimeUsage: api.runtimeUsage,
+      runtimeKindUsage: api.runtimeKindUsage,
       nativeStatus: api.nativeStatus,
       openRuntimeLogin: api.openRuntimeLogin,
       registerRuntime: api.registerRuntime
@@ -81,10 +81,11 @@ const dshRuntime: RuntimeInstallation = {
   registeredAt: '2026-12-02T00:00:00.000Z'
 };
 
-function makeUsage(runtimeId: string, days: 7 | 30 | 90): RuntimeUsageSummaryWithRoles {
+function makeUsage(kind: string, days: 7 | 30 | 90): RuntimeUsageSummaryWithRoles {
   return {
     contractVersion: 'workbench.v1',
-    runtimeId,
+    runtimeId: kind === 'dsh' ? dshRuntime.runtimeId : opencodeB.runtimeId,
+    kind,
     days,
     windowStart: '2026-11-01T00:00:00.000Z',
     windowEnd: '2026-12-01T00:00:00.000Z',
@@ -163,8 +164,8 @@ function makeUsage(runtimeId: string, days: 7 | 30 | 90): RuntimeUsageSummaryWit
 }
 
 beforeEach(() => {
-  api.runtimeUsage.mockImplementation(async (runtimeId: string, days: 7 | 30 | 90) =>
-    makeUsage(runtimeId, days)
+  api.runtimeKindUsage.mockImplementation(async (kind: string, days: 7 | 30 | 90) =>
+    makeUsage(kind, days)
   );
 });
 
@@ -173,7 +174,7 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-describe('OAR-4 14-CLI runtimes catalog, safe brand SVG, multi-path & usage dashboard', () => {
+describe('OAR-4 + RUX-2 14-CLI runtimes catalog, safe brand SVG, brand grouping & usage dashboard', () => {
   it('covers all 14 OAR CLI kinds and encodes safe SVGs without dangerouslySetInnerHTML while rejecting script SVGs', () => {
     expect(RUNTIME_KINDS).toHaveLength(14);
     expect(RUNTIME_KINDS.map((entry) => entry.kind)).toEqual(
@@ -218,7 +219,7 @@ describe('OAR-4 14-CLI runtimes catalog, safe brand SVG, multi-path & usage dash
     ).toBeNull();
   });
 
-  it('keeps multi-path installations of the same kind separate, renders safe img data URIs, switches 7/30/90d usage, and navigates linkedRoles', async () => {
+  it('groups same-brand versions into one rail row, renders safe img data URIs, switches versions & 7/30/90d usage, and navigates linkedRoles', async () => {
     const user = userEvent.setup();
     const onOpenRole = vi.fn();
 
@@ -229,11 +230,7 @@ describe('OAR-4 14-CLI runtimes catalog, safe brand SVG, multi-path & usage dash
         credentials={[]}
         loading={false}
         error={null}
-        discovery={{ observedAt: '2026-12-03T00:00:00.000Z', status: 'complete', candidates: [] }}
-        discoveryLoading={false}
-        discoveryError={null}
         onRetry={() => undefined}
-        onRefreshDiscovery={() => undefined}
         onOpenRuntime={() => undefined}
         onOpenRole={onOpenRole}
         onChanged={() => undefined}
@@ -244,9 +241,10 @@ describe('OAR-4 14-CLI runtimes catalog, safe brand SVG, multi-path & usage dash
     expect(api.nativeStatus).not.toHaveBeenCalled();
     expect(api.registerRuntime).not.toHaveBeenCalled();
 
-    // Two distinct OpenCode installations are NOT merged in the left rail
-    const railList = screen.getByRole('list', { name: '已登记运行时' });
-    expect(within(railList).getAllByText('OpenCode')).toHaveLength(2);
+    // Two OpenCode installations collapse into 1 brand row in the left rail with a "2 个版本" badge
+    const railList = screen.getByRole('list', { name: '已安装运行时品牌' });
+    expect(within(railList).getAllByText('OpenCode')).toHaveLength(1);
+    expect(within(railList).getByText('2 个版本')).toBeVisible();
     expect(within(railList).getByText('DeepSeek CLI (dsh)')).toBeVisible();
 
     // Safe <img src="data:image/svg+xml;utf8,..."> is rendered for OpenCode, while unsafe SVG on dsh falls back to monogram "DS"
@@ -257,19 +255,23 @@ describe('OAR-4 14-CLI runtimes catalog, safe brand SVG, multi-path & usage dash
     }
     expect(within(railList).getByText('DS')).toBeVisible();
 
-    // Multi-path switcher lets user switch directly to second OpenCode path
-    expect(screen.getByText('/opt/homebrew/bin/opencode')).toBeVisible();
-    const switcher = screen.getByRole('group', { name: '同类型多路径安装切换' });
-    await user.click(within(switcher).getByRole('button', { name: /v1\.21\.0/ }));
-    expect(screen.getByText('/usr/local/custom/opencode')).toBeVisible();
+    // Default collapsed view shows zero raw file paths
+    expect(screen.queryByText('/opt/homebrew/bin/opencode')).not.toBeInTheDocument();
+    expect(screen.queryByText('/usr/local/custom/opencode')).not.toBeInTheDocument();
 
-    // Usage dashboard loads 30d by default, switches to 7d (null cacheHitRate -> — / 未报告) and 90d, and never fabricates $ cost
+    // Preferred higher SemVer v1.21.0 is active by default; version switcher switches to v1.20.0 (Homebrew)
+    expect(screen.getByRole('heading', { name: 'OpenCode · v1.21.0' })).toBeVisible();
+    const switcher = screen.getByRole('group', { name: '同品牌已安装版本切换' });
+    await user.click(within(switcher).getByRole('button', { name: /v1\.20\.0 · Homebrew/ }));
+    expect(screen.getByRole('heading', { name: 'OpenCode · v1.20.0' })).toBeVisible();
+
+    // Brand-level usage dashboard loads 30d by default, switches to 7d (null cacheHitRate -> — / 未报告), weekly & model breakdown
     await waitFor(() => expect(screen.getByText('20.0%')).toBeVisible());
     expect(document.body.textContent).not.toMatch(/\$\d/);
 
     await user.click(screen.getByRole('button', { name: '7天' }));
     await waitFor(() =>
-      expect(api.runtimeUsage).toHaveBeenCalledWith(opencodeB.runtimeId, 7, expect.any(AbortSignal))
+      expect(api.runtimeKindUsage).toHaveBeenCalledWith('opencode', 7, expect.any(AbortSignal))
     );
     await waitFor(() => expect(screen.getByText('— / 未报告')).toBeVisible());
 
@@ -329,11 +331,7 @@ describe('OAR-4 14-CLI runtimes catalog, safe brand SVG, multi-path & usage dash
         credentials={[]}
         loading={false}
         error={null}
-        discovery={{ observedAt: '2026-12-03T00:00:00.000Z', status: 'complete', candidates: [] }}
-        discoveryLoading={false}
-        discoveryError={null}
         onRetry={() => undefined}
-        onRefreshDiscovery={() => undefined}
         onOpenRuntime={() => undefined}
         onChanged={() => undefined}
       />
@@ -353,13 +351,13 @@ describe('OAR-4 14-CLI runtimes catalog, safe brand SVG, multi-path & usage dash
     );
   });
 
-  it('isolates model inspection state and discards late login receipts when switching installations (OAR4-R1-02)', async () => {
+  it('discards late login receipts when switching installations and omits ModelInspectionCard', async () => {
     const user = userEvent.setup();
-    let resolveLoginA!: (value: { status: 'unavailable'; runtimeId: string; display: string }) => void;
+    let resolveLoginB!: (value: { status: 'unavailable'; runtimeId: string; display: string }) => void;
     api.nativeStatus.mockResolvedValueOnce({
-      runtimeId: opencodeA.runtimeId,
-      executablePath: opencodeA.executablePath,
-      executableVersion: opencodeA.version,
+      runtimeId: opencodeB.runtimeId,
+      executablePath: opencodeB.executablePath,
+      executableVersion: opencodeB.version,
       checkedAt: '2026-12-04T00:00:00.000Z',
       models: [],
       auth: { providerId: 'openai', status: 'absent' },
@@ -368,7 +366,7 @@ describe('OAR-4 14-CLI runtimes catalog, safe brand SVG, multi-path & usage dash
     api.openRuntimeLogin.mockImplementationOnce(
       () =>
         new Promise((resolve) => {
-          resolveLoginA = resolve;
+          resolveLoginB = resolve;
         })
     );
 
@@ -379,75 +377,63 @@ describe('OAR-4 14-CLI runtimes catalog, safe brand SVG, multi-path & usage dash
         credentials={[]}
         loading={false}
         error={null}
-        discovery={{ observedAt: '2026-12-04T00:00:00.000Z', status: 'complete', candidates: [] }}
-        discoveryLoading={false}
-        discoveryError={null}
         onRetry={() => undefined}
-        onRefreshDiscovery={() => undefined}
         onOpenRuntime={() => undefined}
         onChanged={() => undefined}
       />
     );
 
-    // Expand details on installation A and type into ModelInspectionCard workspace directory
-    await user.click(screen.getByRole('button', { name: /安装能力、运行配置与显式模型检查/ }));
-    const dirInputA = screen.getByPlaceholderText('/absolute/project/path');
-    await user.type(dirInputA, '/tmp/only-for-install-a');
+    // Expand diagnostics on preferred installation B -> reveals path, NO ModelInspectionCard
+    await user.click(screen.getByRole('button', { name: /诊断与安装能力/ }));
+    expect(screen.getByText('/usr/local/custom/opencode')).toBeVisible();
+    expect(screen.queryByPlaceholderText('/absolute/project/path')).not.toBeInTheDocument();
 
-    // Start native login on installation A (stays pending)
+    // Start native login on installation B (stays pending)
     await user.click(screen.getByRole('button', { name: '检查账号与配额' }));
     await user.click(await screen.findByRole('button', { name: '打开官方登录' }));
 
-    // Immediately switch to installation B before A's login resolves
-    const switcher = screen.getByRole('group', { name: '同类型多路径安装切换' });
-    await user.click(within(switcher).getByRole('button', { name: /v1\.21\.0/ }));
-    expect(screen.getByText('/usr/local/custom/opencode')).toBeVisible();
+    // Immediately switch to installation A before B's login resolves
+    const switcher = screen.getByRole('group', { name: '同品牌已安装版本切换' });
+    await user.click(within(switcher).getByRole('button', { name: /v1\.20\.0/ }));
+    expect(screen.getByText('/opt/homebrew/bin/opencode')).toBeVisible();
 
-    // Expand details on B -> ModelInspectionCard must NOT inherit A's workspace input
-    await user.click(screen.getByRole('button', { name: /安装能力、运行配置与显式模型检查/ }));
-    expect(screen.getByPlaceholderText('/absolute/project/path')).toHaveValue('');
-
-    // Resolve A's delayed login receipt -> B must NOT display A's notice or manual command
-    resolveLoginA({
+    // Resolve B's delayed login receipt -> A must NOT display B's notice or manual command
+    resolveLoginB({
       status: 'unavailable',
-      runtimeId: opencodeA.runtimeId,
-      display: "'/opt/homebrew/bin/opencode' auth login"
+      runtimeId: opencodeB.runtimeId,
+      display: "'/usr/local/custom/opencode' auth login"
     });
     await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(screen.queryByText(/\/opt\/homebrew\/bin\/opencode' auth login/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/\/usr\/local\/custom\/opencode' auth login/)).not.toBeInTheDocument();
   });
 
-  it('shows loading state while switching usage window or runtime and discards stale out-of-order responses (OAR4-R1-04)', async () => {
+  it('shows loading state while switching usage window or brand and discards stale out-of-order responses', async () => {
     const user = userEvent.setup();
     let resolve90d!: (value: RuntimeUsageSummaryWithRoles) => void;
-    let resolveInstallB!: (value: RuntimeUsageSummaryWithRoles) => void;
+    let resolveDsh!: (value: RuntimeUsageSummaryWithRoles) => void;
 
-    api.runtimeUsage.mockImplementation((runtimeId: string, days: 7 | 30 | 90) => {
-      if (runtimeId === opencodeA.runtimeId && days === 30) {
-        return Promise.resolve(makeUsage(opencodeA.runtimeId, 30));
+    api.runtimeKindUsage.mockImplementation((kind: string, days: 7 | 30 | 90) => {
+      if (kind === 'opencode' && days === 30) {
+        return Promise.resolve(makeUsage('opencode', 30));
       }
-      if (runtimeId === opencodeA.runtimeId && days === 90) {
+      if (kind === 'opencode' && days === 90) {
         return new Promise<RuntimeUsageSummaryWithRoles>((resolve) => {
           resolve90d = resolve;
         });
       }
       return new Promise<RuntimeUsageSummaryWithRoles>((resolve) => {
-        resolveInstallB = resolve;
+        resolveDsh = resolve;
       });
     });
 
     render(
       <RuntimesPage
-        runtimes={[opencodeA, opencodeB]}
+        runtimes={[opencodeA, dshRuntime]}
         configs={[]}
         credentials={[]}
         loading={false}
         error={null}
-        discovery={{ observedAt: '2026-12-04T00:00:00.000Z', status: 'complete', candidates: [] }}
-        discoveryLoading={false}
-        discoveryError={null}
         onRetry={() => undefined}
-        onRefreshDiscovery={() => undefined}
         onOpenRuntime={() => undefined}
         onChanged={() => undefined}
       />
@@ -463,26 +449,25 @@ describe('OAR-4 14-CLI runtimes catalog, safe brand SVG, multi-path & usage dash
     expect(screen.getByText('正在读取近 90 天真实运行记录…')).toBeVisible();
     expect(screen.queryByText('42.0K')).not.toBeInTheDocument();
 
-    // Switch to installation B while 90d for A is still in flight
-    const switcher = screen.getByRole('group', { name: '同类型多路径安装切换' });
-    await user.click(within(switcher).getByRole('button', { name: /v1\.21\.0/ }));
+    // Switch to dsh brand while 90d for opencode is still in flight
+    await user.click(screen.getByRole('button', { name: /DeepSeek CLI \(dsh\)/ }));
     expect(screen.getByText('正在读取近 30 天真实运行记录…')).toBeVisible();
 
-    // Resolving A's delayed 90d response must be discarded by B
-    resolve90d(makeUsage(opencodeA.runtimeId, 90));
+    // Resolving opencode's delayed 90d response must be discarded by dsh
+    resolve90d(makeUsage('opencode', 90));
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(screen.getByText('正在读取近 30 天真实运行记录…')).toBeVisible();
 
-    // Resolving B's 30d response renders cleanly
-    resolveInstallB(makeUsage(opencodeB.runtimeId, 30));
+    // Resolving dsh's 30d response renders cleanly
+    resolveDsh(makeUsage('dsh', 30));
     await waitFor(() =>
       expect(within(screen.getByLabelText('关键用量指标')).getByText('42.0K')).toBeVisible()
     );
   });
 
   it('scales bar height strictly by totalTokens without double-counting cacheReadTokens (OAR4-R1-05)', async () => {
-    api.runtimeUsage.mockResolvedValue({
-      ...makeUsage(opencodeA.runtimeId, 30),
+    api.runtimeKindUsage.mockResolvedValue({
+      ...makeUsage('opencode', 30),
       totals: {
         executions: 2,
         succeeded: 2,
@@ -535,11 +520,7 @@ describe('OAR-4 14-CLI runtimes catalog, safe brand SVG, multi-path & usage dash
         credentials={[]}
         loading={false}
         error={null}
-        discovery={{ observedAt: '2026-12-04T00:00:00.000Z', status: 'complete', candidates: [] }}
-        discoveryLoading={false}
-        discoveryError={null}
         onRetry={() => undefined}
-        onRefreshDiscovery={() => undefined}
         onOpenRuntime={() => undefined}
         onChanged={() => undefined}
       />
@@ -631,11 +612,7 @@ describe('OAR-4 14-CLI runtimes catalog, safe brand SVG, multi-path & usage dash
         credentials={[]}
         loading={false}
         error={null}
-        discovery={{ observedAt: '2026-12-04T00:00:00.000Z', status: 'complete', candidates: [] }}
-        discoveryLoading={false}
-        discoveryError={null}
         onRetry={() => undefined}
-        onRefreshDiscovery={() => undefined}
         onOpenRuntime={() => undefined}
         onChanged={() => undefined}
       />
@@ -645,7 +622,6 @@ describe('OAR-4 14-CLI runtimes catalog, safe brand SVG, multi-path & usage dash
     const loginBtn = await screen.findByRole('button', { name: '打开官方登录' });
     const copyBtn = screen.getByRole('button', { name: '复制命令' });
 
-    // 1) Resolve path: click login -> busy -> click copy -> resolve login -> busy clears & notice updates
     await user.click(loginBtn);
     expect(screen.getByRole('button', { name: '正在打开…' })).toBeDisabled();
 
@@ -662,7 +638,6 @@ describe('OAR-4 14-CLI runtimes catalog, safe brand SVG, multi-path & usage dash
     await waitFor(() => expect(screen.getByRole('button', { name: '打开官方登录' })).toBeEnabled());
     expect(screen.getByText(/已在终端打开官方登录流程/)).toBeVisible();
 
-    // 2) Reject path: click login -> busy -> click copy -> reject login -> busy clears & error shows
     await user.click(screen.getByRole('button', { name: '打开官方登录' }));
     expect(screen.getByRole('button', { name: '正在打开…' })).toBeDisabled();
 
@@ -675,8 +650,8 @@ describe('OAR-4 14-CLI runtimes catalog, safe brand SVG, multi-path & usage dash
   });
 
   it('draws low-usage bars with exact totalTokens/maxTotalTokens percentages without 4% clamping or rounding (OAR4-R1-05)', async () => {
-    api.runtimeUsage.mockResolvedValue({
-      ...makeUsage(opencodeA.runtimeId, 30),
+    api.runtimeKindUsage.mockResolvedValue({
+      ...makeUsage('opencode', 30),
       totals: {
         executions: 3,
         succeeded: 3,
@@ -742,11 +717,7 @@ describe('OAR-4 14-CLI runtimes catalog, safe brand SVG, multi-path & usage dash
         credentials={[]}
         loading={false}
         error={null}
-        discovery={{ observedAt: '2026-12-04T00:00:00.000Z', status: 'complete', candidates: [] }}
-        discoveryLoading={false}
-        discoveryError={null}
         onRetry={() => undefined}
-        onRefreshDiscovery={() => undefined}
         onOpenRuntime={() => undefined}
         onChanged={() => undefined}
       />

@@ -42,6 +42,7 @@ interface RolesPageProps {
   readonly chatsLoading?: boolean;
   readonly chatsError?: string | null;
   readonly runtimes: readonly RuntimeInstallation[];
+  readonly runtimePreferences?: Readonly<Record<string, string>>;
   readonly discovery: RuntimeDiscoveryResult | null;
   readonly discoveryLoading: boolean;
   readonly discoveryError: string | null;
@@ -73,6 +74,7 @@ export function RolesPage({
   chatsLoading = false,
   chatsError = null,
   runtimes,
+  runtimePreferences = {},
   discovery,
   discoveryLoading,
   discoveryError,
@@ -489,6 +491,7 @@ export function RolesPage({
       {createOpen ? (
         <NewAgentDialog
           runtimes={runtimes}
+          runtimePreferences={runtimePreferences}
           discovery={discovery}
           discoveryLoading={discoveryLoading}
           discoveryError={discoveryError}

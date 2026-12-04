@@ -5,6 +5,12 @@ import type { RuntimeInstallation } from '../chat/types.js';
 import { ApiError, chatApi } from '../../shared/api/client.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
 import {
+  classifyInstallationOrigin,
+  formatRuntimeVersion,
+  groupRuntimesByKind,
+  runtimeDisplayName
+} from '../runtimes/runtimeCatalog.js';
+import {
   EmptyState,
   ErrorNotice,
   LoadingState,
@@ -21,13 +27,6 @@ const MIN_COLS = 20;
 const MAX_COLS = 500;
 const MIN_ROWS = 5;
 const MAX_ROWS = 200;
-
-const RUNTIME_KIND_LABELS: Readonly<Record<string, string>> = {
-  opencode: 'OpenCode',
-  codex: 'Codex CLI',
-  claude: 'Claude Code',
-  pi: 'Pi'
-};
 
 export function formatTerminalTitle(terminal: InteractiveTerminalSnapshot): string {
   const dirName =
@@ -69,8 +68,7 @@ function controlSummary(terminal: InteractiveTerminalSnapshot): {
 }
 
 function runtimeDisplayLabel(runtime: RuntimeInstallation): string {
-  const kindLabel = RUNTIME_KIND_LABELS[runtime.kind] ?? runtime.kind;
-  return `${kindLabel} · ${runtime.version || '版本未确认'}`;
+  return `${runtimeDisplayName(runtime.kind, runtime.brand)} · ${formatRuntimeVersion(runtime.version)}`;
 }
 
 export function isAmbiguousCreateError(error: unknown): boolean {
@@ -87,12 +85,14 @@ export function isAmbiguousCreateError(error: unknown): boolean {
 
 interface TerminalsListPageProps {
   readonly runtimes: readonly RuntimeInstallation[];
+  readonly runtimePreferences?: Readonly<Record<string, string>>;
   readonly onOpenTerminal: (terminal: InteractiveTerminalSnapshot) => void;
   readonly onOpenRuntimes: () => void;
 }
 
 export function TerminalsListPage({
   runtimes,
+  runtimePreferences = {},
   onOpenTerminal,
   onOpenRuntimes
 }: TerminalsListPageProps) {
@@ -263,6 +263,7 @@ export function TerminalsListPage({
       {createOpen ? (
         <CreateTerminalDialog
           runtimes={runtimes}
+          runtimePreferences={runtimePreferences}
           onClose={() => setCreateOpen(false)}
           onOpenRuntimes={() => {
             setCreateOpen(false);
@@ -284,6 +285,7 @@ export function TerminalsListPage({
 
 interface CreateTerminalDialogProps {
   readonly runtimes: readonly RuntimeInstallation[];
+  readonly runtimePreferences?: Readonly<Record<string, string>>;
   readonly onClose: () => void;
   readonly onOpenRuntimes: () => void;
   readonly onCreated: (terminal: InteractiveTerminalSnapshot) => void;
@@ -291,13 +293,18 @@ interface CreateTerminalDialogProps {
 
 function CreateTerminalDialog({
   runtimes,
+  runtimePreferences = {},
   onClose,
   onOpenRuntimes,
   onCreated
 }: CreateTerminalDialogProps) {
+  const brandGroups = useMemo(
+    () => groupRuntimesByKind(runtimes, runtimePreferences),
+    [runtimePreferences, runtimes]
+  );
   const supportedRuntimes = useMemo(
-    () => runtimes.filter(isInteractiveSupported),
-    [runtimes]
+    () => brandGroups.flatMap((group) => group.installations).filter(isInteractiveSupported),
+    [brandGroups]
   );
   const [selectedRuntimeId, setSelectedRuntimeId] = useState<string>(
     () => supportedRuntimes[0]?.runtimeId ?? ''
@@ -485,22 +492,30 @@ function CreateTerminalDialog({
             </div>
           ) : (
             <div className="terminal-runtime-options">
-              {runtimes.map((runtime) => {
-                const supported = isInteractiveSupported(runtime);
-                const label = runtimeDisplayLabel(runtime);
+              {brandGroups.map((group) => {
+                const supportedInBrand = group.installations.filter(isInteractiveSupported);
+                const supported = supportedInBrand.length > 0;
+                const defaultChoice = supportedInBrand[0] ?? group.preferred;
+                const activeInBrand =
+                  supportedInBrand.find((item) => item.runtimeId === selectedRuntimeId) ??
+                  defaultChoice;
+                const isBrandSelected =
+                  supported && supportedInBrand.some((item) => item.runtimeId === selectedRuntimeId);
+                const label = runtimeDisplayLabel(activeInBrand);
+                const originLabel = classifyInstallationOrigin(activeInBrand.executablePath).label;
                 return (
                   <label
-                    key={runtime.runtimeId}
+                    key={group.kind}
                     className={`terminal-runtime-option${supported ? '' : ' is-disabled'}`}
                   >
                     <input
                       type="radio"
                       name="interactive-terminal-runtime"
-                      value={runtime.runtimeId}
-                      checked={supported && selectedRuntimeId === runtime.runtimeId}
+                      value={activeInBrand.runtimeId}
+                      checked={isBrandSelected}
                       disabled={!supported || formLocked}
                       onChange={() => {
-                        setSelectedRuntimeId(runtime.runtimeId);
+                        setSelectedRuntimeId(activeInBrand.runtimeId);
                         clearErrorOnEdit();
                       }}
                     />
@@ -511,12 +526,36 @@ function CreateTerminalDialog({
                           {supported ? '支持交互终端' : '不支持交互终端'}
                         </StatusBadge>
                       </div>
-                      <span className="config-subline config-mono">
-                        {runtime.executablePath}
+                      <span className="config-subline">
+                        {originLabel}
+                        {activeInBrand.runtimeId === group.preferred.runtimeId ? ' · 首选' : ''}
+                        {group.installations.length > 1
+                          ? ` · 共 ${group.installations.length} 个版本`
+                          : ''}
                       </span>
+                      {supportedInBrand.length > 1 && isBrandSelected ? (
+                        <select
+                          aria-label={`选择 ${group.displayName} 版本`}
+                          value={activeInBrand.runtimeId}
+                          disabled={formLocked}
+                          onChange={(event) => {
+                            setSelectedRuntimeId(event.target.value);
+                            clearErrorOnEdit();
+                          }}
+                          style={{ marginTop: 6, maxWidth: 280 }}
+                        >
+                          {supportedInBrand.map((inst) => (
+                            <option key={inst.runtimeId} value={inst.runtimeId}>
+                              {formatRuntimeVersion(inst.version)} ·{' '}
+                              {classifyInstallationOrigin(inst.executablePath).label}
+                              {inst.runtimeId === group.preferred.runtimeId ? ' · 首选' : ''}
+                            </option>
+                          ))}
+                        </select>
+                      ) : null}
                       {!supported ? (
                         <span className="terminal-runtime-option__reason">
-                          {unsupportedReasonText(runtime)}
+                          {unsupportedReasonText(activeInBrand)}
                         </span>
                       ) : null}
                     </div>

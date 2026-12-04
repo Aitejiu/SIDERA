@@ -22,7 +22,14 @@ import { beginObjectSave, completeObjectSave, useObjectSaving } from '../../app/
 import { missingLabel, modelLabel } from '../config/format.js';
 import { ErrorNotice, SettingsCard, SettingsRow, StatusBadge } from '../config/layout.js';
 import { ModelInspectionCard } from '../config/ModelInspectionCard.js';
-import { runtimeDisplayName, summarizeRuntimeCapabilities } from '../runtimes/runtimeCatalog.js';
+import {
+  classifyInstallationOrigin,
+  filterCredentialsForProvider,
+  formatRuntimeVersion,
+  groupRuntimesByKind,
+  runtimeDisplayName,
+  summarizeRuntimeCapabilities
+} from '../runtimes/runtimeCatalog.js';
 
 type Field = 'name' | 'description' | 'runtimeConfigId' | 'model' | 'thinking';
 
@@ -43,8 +50,11 @@ interface RoleSettingsProps {
   readonly role: RoleSummary;
   readonly configs: readonly RuntimeConfigSummary[];
   readonly runtimes: readonly RuntimeInstallation[];
+  readonly runtimePreferences?: Readonly<Record<string, string>>;
   readonly credentials: readonly CredentialSummary[];
   readonly onChanged: (role: RoleSummary) => void;
+  readonly onConfigChanged?: (config: RuntimeConfigSummary) => void;
+  readonly onOpenConnections?: () => void;
 }
 
 function formFromRole(role: RoleSummary) {
@@ -88,8 +98,11 @@ export function RoleSettings({
   role,
   configs,
   runtimes,
+  runtimePreferences = {},
   credentials,
-  onChanged
+  onChanged,
+  onConfigChanged,
+  onOpenConnections
 }: RoleSettingsProps) {
   const key = draftKey('role', role.roleId, 'settings');
   const stored = readDraft<RoleSettingsDraft>(key);
@@ -111,6 +124,14 @@ export function RoleSettings({
   const [resolution, setResolution] = useState<ResolvedExecutionAssignment | null>(null);
   const [resolveError, setResolveError] = useState<string | null>(null);
   const [resolveLoading, setResolveLoading] = useState(false);
+  const [switchPreferredBusy, setSwitchPreferredBusy] = useState(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const saving = useObjectSaving(key);
   const busy = localBusy || saving;
 
@@ -293,6 +314,59 @@ export function RoleSettings({
   const linkedRuntime = selectedConfig === undefined
     ? undefined
     : runtimes.find((runtime) => runtime.runtimeId === selectedConfig.runtimeId);
+  const linkedBrandGroup =
+    linkedRuntime === undefined
+      ? undefined
+      : groupRuntimesByKind(
+          runtimes.filter((item) => item.kind === linkedRuntime.kind),
+          runtimePreferences
+        )[0];
+  const preferredForLinkedBrand =
+    linkedBrandGroup !== undefined &&
+    linkedRuntime !== undefined &&
+    linkedBrandGroup.preferred.runtimeId !== linkedRuntime.runtimeId
+      ? linkedBrandGroup.preferred
+      : undefined;
+  const effectiveProviderId = modelOverride
+    ? providerId.trim() || undefined
+    : selectedConfig?.model?.providerId;
+  const providerCredentialSummary = filterCredentialsForProvider(
+    credentials.filter((credential) => credential.source !== 'native_account'),
+    effectiveProviderId
+  );
+
+  const switchToPreferredRuntime = async () => {
+    if (
+      !selectedConfig ||
+      selectedConfig.archived ||
+      !preferredForLinkedBrand ||
+      switchPreferredBusy ||
+      busy
+    ) {
+      return;
+    }
+    setSwitchPreferredBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await chatApi.updateRuntimeConfig(
+        selectedConfig.runtimeConfigId,
+        selectedConfig.revision,
+        { runtimeId: preferredForLinkedBrand.runtimeId }
+      );
+      if (!mountedRef.current) return;
+      onConfigChanged?.(updated);
+      setNotice(
+        `运行配置已切换至本机首选版本 ${formatRuntimeVersion(preferredForLinkedBrand.version)}（${classifyInstallationOrigin(preferredForLinkedBrand.executablePath).label}）。`
+      );
+      void resolve(role.revision);
+    } catch (switchError) {
+      if (!mountedRef.current) return;
+      setError(switchError instanceof Error ? switchError.message : String(switchError));
+    } finally {
+      if (mountedRef.current) setSwitchPreferredBusy(false);
+    }
+  };
   const configChanged = configSelection !== (role.runtimeConfigId ?? '');
   const showOverrideNotice =
     configChanged && modelOverride && configNoticeFor !== configSelection;
@@ -369,7 +443,7 @@ export function RoleSettings({
                 <div>
                   <span className="config-readonly">
                     {linkedRuntime
-                      ? `${runtimeDisplayName(linkedRuntime.kind, linkedRuntime.brand)} · ${linkedRuntime.version || '版本未确认'} · ${selectedConfig.missing.length === 0 ? '配置完整' : '待补配置'}`
+                      ? `${runtimeDisplayName(linkedRuntime.kind, linkedRuntime.brand)} · ${formatRuntimeVersion(linkedRuntime.version)} · ${classifyInstallationOrigin(linkedRuntime.executablePath).label} · ${selectedConfig.missing.length === 0 ? '配置完整' : '待补配置'}`
                       : '运行配置引用的 Runtime 未找到'}
                   </span>
                   {linkedRuntime ? (
@@ -377,24 +451,64 @@ export function RoleSettings({
                       {summarizeRuntimeCapabilities(linkedRuntime)}
                     </p>
                   ) : null}
+                  {linkedRuntime && preferredForLinkedBrand && !selectedConfig.archived ? (
+                    <div className="config-notice" role="status" style={{ marginTop: 8 }}>
+                      <span>
+                        当前绑定 {formatRuntimeVersion(linkedRuntime.version)}（
+                        {classifyInstallationOrigin(linkedRuntime.executablePath).label}），本机首选为{' '}
+                        {formatRuntimeVersion(preferredForLinkedBrand.version)}（
+                        {classifyInstallationOrigin(preferredForLinkedBrand.executablePath).label}）
+                      </span>
+                      <button
+                        type="button"
+                        className="quiet-button"
+                        onClick={() => void switchToPreferredRuntime()}
+                        disabled={switchPreferredBusy || busy}
+                      >
+                        {switchPreferredBusy ? '切换中…' : '切换至首选版本'}
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
               </SettingsRow>
               <SettingsRow label="认证模式">
-                <StatusBadge
-                  tone={
-                    selectedConfig.authSource === 'native_current'
-                      ? 'complete'
+                <div>
+                  <StatusBadge
+                    tone={
+                      selectedConfig.authSource === 'native_current'
+                        ? 'complete'
+                        : selectedConfig.authSource === 'workbench_credential'
+                          ? 'neutral'
+                          : 'attention'
+                    }
+                  >
+                    {selectedConfig.authSource === 'native_current'
+                      ? '沿用 CLI 本机登录'
                       : selectedConfig.authSource === 'workbench_credential'
-                        ? 'neutral'
-                        : 'attention'
-                  }
-                >
-                  {selectedConfig.authSource === 'native_current'
-                    ? '沿用 CLI 本机登录'
-                    : selectedConfig.authSource === 'workbench_credential'
-                      ? '消费工作台 API Key'
-                      : '跟随运行配置旧版凭据'}
-                </StatusBadge>
+                        ? '消费工作台 API Key'
+                        : '跟随运行配置旧版凭据'}
+                  </StatusBadge>
+                  {selectedConfig.authSource === 'workbench_credential' &&
+                  effectiveProviderId &&
+                  providerCredentialSummary.hiddenCount > 0 ? (
+                    <p className="config-footnote" style={{ marginTop: 6 }}>
+                      已按 {effectiveProviderId} 过滤，共隐藏 {providerCredentialSummary.hiddenCount}{' '}
+                      个其它供应商密钥。
+                      {onOpenConnections ? (
+                        <>
+                          {' '}
+                          <button
+                            type="button"
+                            className="config-link"
+                            onClick={onOpenConnections}
+                          >
+                            管理连接与凭据
+                          </button>
+                        </>
+                      ) : null}
+                    </p>
+                  ) : null}
+                </div>
               </SettingsRow>
             </>
           ) : null}

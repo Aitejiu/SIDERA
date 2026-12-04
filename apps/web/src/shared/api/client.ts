@@ -53,9 +53,12 @@ import type {
   RuntimeConfigSummary,
   RuntimeDiscoveryResult,
   RuntimeInstallation,
+  RuntimeListWithPreferences,
   RuntimeModelInspection,
   RuntimeLoginActionResult,
   RuntimeNativeStatus,
+  RuntimePreferenceUpdateResult,
+  RuntimeSyncResult,
   RuntimeUsageDays,
   RuntimeUsageSummaryWithRoles,
   SkillPackageInput,
@@ -594,7 +597,26 @@ export const chatApi = {
     source?: string;
     secret?: string;
     usage?: CredentialUsage;
-  }) => request<CredentialSummary>('/api/credentials', { method: 'POST' }, draft),
+    providerId?: string;
+  }) => {
+    const trimmedProvider = draft.providerId?.trim();
+    const payload =
+      trimmedProvider === undefined || trimmedProvider === ''
+        ? {
+            alias: draft.alias,
+            ...(draft.source === undefined ? {} : { source: draft.source }),
+            ...(draft.secret === undefined ? {} : { secret: draft.secret }),
+            ...(draft.usage === undefined ? {} : { usage: draft.usage })
+          }
+        : {
+            alias: draft.alias,
+            ...(draft.source === undefined ? {} : { source: draft.source }),
+            ...(draft.secret === undefined ? {} : { secret: draft.secret }),
+            ...(draft.usage === undefined ? {} : { usage: draft.usage }),
+            providerId: trimmedProvider
+          };
+    return request<CredentialSummary>('/api/credentials', { method: 'POST' }, payload);
+  },
   rotateCredential: (credentialId: string, expectedVersion: number, secret: string) =>
     request<CredentialSummary>(
       `/api/credentials/${encodeURIComponent(credentialId)}/secret`,
@@ -686,6 +708,43 @@ export const chatApi = {
       `/api/preparations/${encodeURIComponent(preparationId)}/resources`
     ),
   listRuntimes: () => request<readonly RuntimeInstallation[]>('/api/runtimes'),
+  listRuntimesWithPreferences: async (): Promise<RuntimeListWithPreferences> => {
+    const { response, parsed } = await send('/api/runtimes');
+    if (!response.ok) throw responseError(response, parsed);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const record = parsed as { data?: unknown; preferences?: unknown };
+      const installations = Array.isArray(record.data)
+        ? (record.data as readonly RuntimeInstallation[])
+        : [];
+      const preferences: Record<string, string> = {};
+      if (
+        record.preferences &&
+        typeof record.preferences === 'object' &&
+        !Array.isArray(record.preferences)
+      ) {
+        for (const [kind, runtimeId] of Object.entries(
+          record.preferences as Record<string, unknown>
+        )) {
+          if (typeof runtimeId === 'string' && runtimeId.trim() !== '') {
+            preferences[kind] = runtimeId.trim();
+          }
+        }
+      }
+      return { installations, preferences };
+    }
+    return {
+      installations: Array.isArray(parsed) ? (parsed as readonly RuntimeInstallation[]) : [],
+      preferences: {}
+    };
+  },
+  syncRuntimes: () =>
+    request<RuntimeSyncResult>('/api/runtimes/sync', { method: 'POST' }, {}),
+  setPreferredRuntime: (kind: string, runtimeId: string) =>
+    request<RuntimePreferenceUpdateResult>(
+      `/api/runtimes/preferences/${encodeURIComponent(kind)}`,
+      { method: 'PUT' },
+      { runtimeId }
+    ),
   discoverRuntimes: () => request<RuntimeDiscoveryResult>('/api/runtime-discovery'),
   registerRuntime: (executablePath: string, kind?: string) =>
     request<RuntimeInstallation>(
@@ -704,6 +763,15 @@ export const chatApi = {
   ) =>
     request<RuntimeUsageSummaryWithRoles>(
       `/api/runtimes/${encodeURIComponent(runtimeId)}/usage?days=${days}`,
+      signal ? { signal } : {}
+    ),
+  runtimeKindUsage: (
+    kind: string,
+    days: RuntimeUsageDays = 30,
+    signal?: AbortSignal
+  ) =>
+    request<RuntimeUsageSummaryWithRoles>(
+      `/api/runtimes/kinds/${encodeURIComponent(kind)}/usage?days=${days}`,
       signal ? { signal } : {}
     ),
   nativeStatus: (runtimeId: string, providerId?: string) =>

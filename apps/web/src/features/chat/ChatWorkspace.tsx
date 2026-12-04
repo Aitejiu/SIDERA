@@ -370,6 +370,7 @@ interface ChatWorkspaceProps {
   readonly roles?: readonly RoleSummary[];
   readonly configs: readonly RuntimeConfigSummary[];
   readonly runtimes?: readonly RuntimeInstallation[];
+  readonly runtimePreferences?: Readonly<Record<string, string>>;
   readonly onChatChanged: (chat: ChatSummary) => void;
   readonly onArchive: (chat: ChatSummary) => Promise<void>;
   readonly onOpenTerminal?: (terminal: InteractiveTerminalSnapshot) => void;
@@ -1863,6 +1864,7 @@ export function ChatWorkspace({
   roles = [],
   configs,
   runtimes = [],
+  runtimePreferences = {},
   onChatChanged,
   onArchive,
   onOpenTerminal,
@@ -5614,6 +5616,7 @@ export function ChatWorkspace({
           chatId={data.chat.chatId}
           chatDirectory={data.chat.directory}
           runtimes={runtimes}
+          runtimePreferences={runtimePreferences}
           onClose={() => {
             setTerminalDrawerOpen(false);
             terminalToggleRef.current?.focus();

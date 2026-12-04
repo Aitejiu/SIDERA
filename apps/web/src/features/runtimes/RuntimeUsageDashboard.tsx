@@ -8,10 +8,16 @@ import type {
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
 import { ErrorNotice, LoadingState, StatusBadge } from '../config/layout.js';
-import { formatCompactTokens, formatRatePercent } from './runtimeCatalog.js';
+import {
+  formatCompactTokens,
+  formatRatePercent,
+  formatRuntimeVersion
+} from './runtimeCatalog.js';
 
 interface RuntimeUsageDashboardProps {
-  readonly runtimeId: string;
+  readonly kind?: string;
+  readonly runtimeId?: string;
+  readonly preferredRuntimeId?: string;
   readonly onOpenRole?: (roleId: string) => void;
 }
 
@@ -26,6 +32,12 @@ interface AggregatedBucket {
   readonly outputTokens: number;
   readonly cacheReadTokens: number;
   readonly totalTokens: number;
+}
+
+interface LoadedSummaryState {
+  readonly targetKey: string;
+  readonly days: RuntimeUsageDays;
+  readonly data: RuntimeUsageSummaryWithRoles;
 }
 
 function isoWeekStart(dateStr: string): string {
@@ -100,42 +112,62 @@ function aggregateBuckets(
 }
 
 export function RuntimeUsageDashboard({
+  kind,
   runtimeId,
+  preferredRuntimeId,
   onOpenRole
 }: RuntimeUsageDashboardProps) {
   const [days, setDays] = useState<RuntimeUsageDays>(30);
   const [granularity, setGranularity] = useState<Granularity>('daily');
-  const [breakdown, setBreakdown] = useState<BreakdownTab>('roles');
+  const [breakdown, setBreakdown] = useState<BreakdownTab>('models');
+  const [breakdownTouched, setBreakdownTouched] = useState(false);
   const [rolesExpanded, setRolesExpanded] = useState(true);
-  const [summary, setSummary] = useState<RuntimeUsageSummaryWithRoles | null>(null);
+  const [loaded, setLoaded] = useState<LoadedSummaryState | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refreshCounter, setRefreshCounter] = useState(0);
   const requestSeq = useRef(0);
 
+  const normalizedKind = kind?.trim() || undefined;
+  const targetKey = normalizedKind ? `kind:${normalizedKind}` : `runtime:${runtimeId ?? ''}`;
+
   useEffect(() => {
+    setBreakdownTouched(false);
+  }, [targetKey]);
+
+  useEffect(() => {
+    if (!normalizedKind && !runtimeId) {
+      setLoaded(null);
+      setLoading(false);
+      return;
+    }
     const seq = ++requestSeq.current;
     const controller = new AbortController();
     setLoading(true);
     setError(null);
 
-    void chatApi
-      .runtimeUsage(runtimeId, days, controller.signal)
+    const requestPromise = normalizedKind
+      ? chatApi.runtimeKindUsage(normalizedKind, days, controller.signal)
+      : chatApi.runtimeUsage(runtimeId!, days, controller.signal);
+
+    void requestPromise
       .then((next) => {
-        if (
-          seq !== requestSeq.current ||
-          controller.signal.aborted ||
-          next.runtimeId !== runtimeId ||
-          next.days !== days
-        ) {
+        if (seq !== requestSeq.current || controller.signal.aborted) {
           return;
         }
-        setSummary(next);
+        if (normalizedKind) {
+          if ((next.kind !== undefined && next.kind !== normalizedKind) || next.days !== days) {
+            return;
+          }
+        } else if (next.runtimeId !== runtimeId || next.days !== days) {
+          return;
+        }
+        setLoaded({ targetKey, days, data: next });
         setError(null);
       })
       .catch((loadError: unknown) => {
         if (seq !== requestSeq.current || controller.signal.aborted) return;
-        setSummary(null);
+        setLoaded(null);
         setError(loadError instanceof Error ? loadError.message : String(loadError));
       })
       .finally(() => {
@@ -147,12 +179,19 @@ export function RuntimeUsageDashboard({
     return () => {
       controller.abort();
     };
-  }, [days, refreshCounter, runtimeId]);
+  }, [days, normalizedKind, refreshCounter, runtimeId, targetKey]);
 
   const activeSummary =
-    summary !== null && summary.runtimeId === runtimeId && summary.days === days
-      ? summary
+    loaded !== null && loaded.targetKey === targetKey && loaded.days === days
+      ? loaded.data
       : null;
+
+  const effectiveBreakdown: BreakdownTab = useMemo(() => {
+    if (breakdownTouched || activeSummary === null) return breakdown;
+    if (activeSummary.byModel.length > 0) return 'models';
+    if (activeSummary.linkedRoles.length > 0) return 'roles';
+    return 'models';
+  }, [activeSummary, breakdown, breakdownTouched]);
 
   const buckets = useMemo(
     () => (activeSummary ? aggregateBuckets(activeSummary.daily, granularity) : []),
@@ -168,10 +207,19 @@ export function RuntimeUsageDashboard({
     return max;
   }, [buckets]);
 
+  const nativeUsage = activeSummary?.nativeUsage;
+  const nativeTurns = nativeUsage?.turns ?? 0;
+  const nativeSessions = nativeUsage?.sessions ?? 0;
+  const hasNativeHistory = Boolean(
+    nativeUsage?.supported && (nativeUsage.turns > 0 || nativeUsage.totalTokens > 0)
+  );
+
   const hasChartData =
     activeSummary !== null &&
-    (activeSummary.totals.executions > 0 ||
-      activeSummary.totals.totalTokens > 0 ||
+    (activeSummary.totals.totalTokens > 0 ||
+      activeSummary.totals.executions > 0 ||
+      activeSummary.totals.running > 0 ||
+      nativeTurns > 0 ||
       maxTotalTokens > 0);
 
   const modelTotalTokens = useMemo(() => {
@@ -185,6 +233,9 @@ export function RuntimeUsageDashboard({
     '--bar-gap': barGap
   } as CSSProperties;
 
+  const totalActiveTurns =
+    activeSummary === null ? 0 : activeSummary.totals.executions + nativeTurns;
+
   return (
     <section className="editorial-sheet" aria-label="用量分析看板">
       <div className="editorial-sheet__section">
@@ -192,7 +243,9 @@ export function RuntimeUsageDashboard({
           <div>
             <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>真实 Token 用量与执行统计</h2>
             <p style={{ margin: '3px 0 0', fontSize: 12, color: 'var(--muted)' }}>
-              按本机执行事件去重汇总；不捏造或估算美元账单金额。
+              {nativeUsage?.supported
+                ? '已汇总本机 CLI 原生会话与工作台智能体记录（自动去重）；不捏造或估算美元账单金额。'
+                : '按本机执行事件去重汇总；不捏造或估算美元账单金额。'}
             </p>
           </div>
           <div className="usage-header__controls">
@@ -259,6 +312,30 @@ export function RuntimeUsageDashboard({
               </div>
 
               <div className="usage-kpi">
+                <span className="usage-kpi__label">活跃轮次</span>
+                <strong className="usage-kpi__value">
+                  {hasNativeHistory
+                    ? `${totalActiveTurns.toLocaleString()} 轮`
+                    : `${activeSummary.totals.executions.toLocaleString()} 次`}
+                </strong>
+                <span className="usage-kpi__sub">
+                  {hasNativeHistory ? (
+                    <>
+                      本机 CLI {nativeTurns.toLocaleString()} 轮（{nativeSessions.toLocaleString()}{' '}
+                      会话）
+                      {activeSummary.totals.executions > 0
+                        ? ` · 工作台 ${activeSummary.totals.executions.toLocaleString()} 次`
+                        : ''}
+                    </>
+                  ) : activeSummary.activeExecutions > 0 ? (
+                    `运行中 ${activeSummary.activeExecutions}`
+                  ) : (
+                    `完成 ${activeSummary.totals.succeeded} / 失败 ${activeSummary.totals.failed}`
+                  )}
+                </span>
+              </div>
+
+              <div className="usage-kpi">
                 <span className="usage-kpi__label">缓存命中率</span>
                 <strong className="usage-kpi__value">
                   {formatRatePercent(activeSummary.totals.cacheHitRate, '— / 未报告')}
@@ -272,15 +349,18 @@ export function RuntimeUsageDashboard({
               </div>
 
               <div className="usage-kpi">
-                <span className="usage-kpi__label">执行次数与成功率</span>
+                <span className="usage-kpi__label">工作台成功率</span>
                 <strong className="usage-kpi__value">
-                  {activeSummary.totals.executions.toLocaleString()} 次
+                  {activeSummary.totals.executions === 0
+                    ? '—'
+                    : formatRatePercent(activeSummary.totals.successRate, '—')}
                 </strong>
                 <span className="usage-kpi__sub">
-                  成功率 {formatRatePercent(activeSummary.totals.successRate, '—')}
-                  {activeSummary.activeExecutions > 0
-                    ? ` · 运行中 ${activeSummary.activeExecutions}`
-                    : ` · 完成 ${activeSummary.totals.succeeded} / 失败 ${activeSummary.totals.failed}`}
+                  {activeSummary.totals.executions === 0
+                    ? '仅统计工作台任务'
+                    : activeSummary.activeExecutions > 0
+                      ? `运行中 ${activeSummary.activeExecutions} · 完成 ${activeSummary.totals.succeeded}`
+                      : `完成 ${activeSummary.totals.succeeded} / 失败 ${activeSummary.totals.failed}`}
                 </span>
               </div>
             </div>
@@ -288,8 +368,8 @@ export function RuntimeUsageDashboard({
             <div className="usage-chart-wrap">
               {!hasChartData ? (
                 <div className="usage-empty" role="status">
-                  <strong>近 {days} 天暂无执行用量</strong>
-                  此运行时在所选统计窗口内尚无真实执行记录；发起对话后将按日汇总 Token 与缓存命中情况。
+                  <strong>近 {days} 天暂无用量记录</strong>
+                  该 CLI 品牌在所选窗口内尚无本机历史会话或工作台执行记录；发起对话后将按日汇总 Token 与缓存命中情况。
                 </div>
               ) : (
                 <>
@@ -316,7 +396,7 @@ export function RuntimeUsageDashboard({
                     className="usage-bars"
                     style={barsStyle}
                     role="img"
-                    aria-label={`近 ${days} 天 Token 趋势图，共 ${activeSummary.totals.executions} 次执行，总计 ${formatCompactTokens(activeSummary.totals.totalTokens)} Token`}
+                    aria-label={`近 ${days} 天 Token 趋势图，共 ${totalActiveTurns} 轮活跃，总计 ${formatCompactTokens(activeSummary.totals.totalTokens)} Token`}
                   >
                     {buckets.map((bucket) => {
                       const total = Math.max(0, bucket.totalTokens);
@@ -335,7 +415,13 @@ export function RuntimeUsageDashboard({
                         segmentDenom > 0 ? (cachedInput / segmentDenom) * 100 : 0;
                       const outputPct =
                         segmentDenom > 0 ? (output / segmentDenom) * 100 : 0;
-                      const tooltip = `${bucket.label}：${bucket.executions} 次执行 · 总计 ${bucket.totalTokens.toLocaleString()}（输入 ${bucket.inputTokens.toLocaleString()} [含缓存读 ${bucket.cacheReadTokens.toLocaleString()}] / 输出 ${bucket.outputTokens.toLocaleString()}）`;
+                      const countText =
+                        bucket.executions > 0
+                          ? `${bucket.executions} 次工作台执行`
+                          : total > 0
+                            ? '本机 CLI 活跃'
+                            : '无活跃';
+                      const tooltip = `${bucket.label}：${countText} · 总计 ${bucket.totalTokens.toLocaleString()}（输入 ${bucket.inputTokens.toLocaleString()} [含缓存读 ${bucket.cacheReadTokens.toLocaleString()}] / 输出 ${bucket.outputTokens.toLocaleString()}）`;
                       return (
                         <div className="usage-bar-col" key={bucket.key} title={tooltip}>
                           {heightPct > 0 ? (
@@ -400,25 +486,31 @@ export function RuntimeUsageDashboard({
               <div className="usage-pill-group" role="group" aria-label="用量构成维度">
                 <button
                   type="button"
-                  aria-pressed={breakdown === 'roles'}
-                  onClick={() => setBreakdown('roles')}
+                  aria-pressed={effectiveBreakdown === 'models'}
+                  onClick={() => {
+                    setBreakdownTouched(true);
+                    setBreakdown('models');
+                  }}
                 >
-                  按智能体
+                  按模型
                 </button>
                 <button
                   type="button"
-                  aria-pressed={breakdown === 'models'}
-                  onClick={() => setBreakdown('models')}
+                  aria-pressed={effectiveBreakdown === 'roles'}
+                  onClick={() => {
+                    setBreakdownTouched(true);
+                    setBreakdown('roles');
+                  }}
                 >
-                  按模型
+                  按智能体
                 </button>
               </div>
             </div>
 
-            {breakdown === 'roles' ? (
+            {effectiveBreakdown === 'roles' ? (
               activeSummary.linkedRoles.length === 0 ? (
                 <p className="config-muted-block" role="status">
-                  近 {days} 天没有智能体在此运行时产生执行或绑定。
+                  近 {days} 天没有智能体在此运行时品牌产生执行或绑定。
                 </p>
               ) : (
                 <ul className="usage-breakdown-list">
@@ -467,7 +559,7 @@ export function RuntimeUsageDashboard({
               )
             ) : activeSummary.byModel.length === 0 ? (
               <p className="config-muted-block" role="status">
-                近 {days} 天暂无模型维度执行记录。
+                近 {days} 天暂无模型维度用量记录。
               </p>
             ) : (
               <ul className="usage-breakdown-list">
@@ -475,6 +567,7 @@ export function RuntimeUsageDashboard({
                   const key = `${row.providerId}/${row.modelId}${row.variant ? `:${row.variant}` : ''}`;
                   const ratio = modelTotalTokens > 0 ? row.totalTokens / modelTotalTokens : null;
                   const sharePct = ratio === null ? 0 : Math.max(0, Math.min(100, ratio * 100));
+                  const isNativeOnlyModel = row.executions === 0 && row.totalTokens > 0;
                   return (
                     <li key={key}>
                       <div className="usage-row">
@@ -484,9 +577,16 @@ export function RuntimeUsageDashboard({
                               {row.providerId} / {row.modelId}
                               {row.variant ? ` · ${row.variant}` : ''}
                             </span>
+                            {isNativeOnlyModel ? (
+                              <StatusBadge tone="neutral">本机 CLI</StatusBadge>
+                            ) : null}
                           </div>
                           <div className="usage-row__stats">
-                            <span>{row.executions.toLocaleString()} 次</span>
+                            {isNativeOnlyModel ? (
+                              <span>本机历史</span>
+                            ) : (
+                              <span>{row.executions.toLocaleString()} 次</span>
+                            )}
                             <strong>{formatCompactTokens(row.totalTokens)}</strong>
                             <span>{formatRatePercent(ratio, '—')}</span>
                           </div>
@@ -527,57 +627,69 @@ export function RuntimeUsageDashboard({
             {rolesExpanded ? (
               activeSummary.linkedRoles.length === 0 ? (
                 <p className="config-muted-block" style={{ marginTop: 10 }} role="status">
-                  尚无智能体绑定到此运行时，或在近 {days} 天内运行过。
+                  尚无智能体绑定到此运行时品牌，或在近 {days} 天内运行过。
                 </p>
               ) : (
                 <ul className="usage-breakdown-list" style={{ marginTop: 12 }}>
-                  {activeSummary.linkedRoles.map((role) => (
-                    <li key={role.roleId}>
-                      <div className="usage-row__top">
-                        <div className="usage-row__identity">
-                          {onOpenRole ? (
-                            <button
-                              type="button"
-                              className="usage-row__link"
-                              onClick={() => onOpenRole(role.roleId)}
+                  {activeSummary.linkedRoles.map((role) => {
+                    const isNonPreferredVersion =
+                      preferredRuntimeId !== undefined &&
+                      role.runtimeId !== undefined &&
+                      role.runtimeId !== preferredRuntimeId;
+                    return (
+                      <li key={role.roleId}>
+                        <div className="usage-row__top">
+                          <div className="usage-row__identity">
+                            {onOpenRole ? (
+                              <button
+                                type="button"
+                                className="usage-row__link"
+                                onClick={() => onOpenRole(role.roleId)}
+                              >
+                                {role.name}
+                              </button>
+                            ) : (
+                              <span className="usage-row__link">{role.name}</span>
+                            )}
+                            <StatusBadge
+                              tone={
+                                role.activeExecutions > 0
+                                  ? 'complete'
+                                  : role.boundToRuntime
+                                    ? 'neutral'
+                                    : 'attention'
+                              }
                             >
-                              {role.name}
-                            </button>
-                          ) : (
-                            <span className="usage-row__link">{role.name}</span>
-                          )}
-                          <StatusBadge
-                            tone={
-                              role.activeExecutions > 0
-                                ? 'complete'
+                              {role.activeExecutions > 0
+                                ? `运行中 · ${role.activeExecutions}`
                                 : role.boundToRuntime
-                                  ? 'neutral'
-                                  : 'attention'
-                            }
-                          >
-                            {role.activeExecutions > 0
-                              ? `运行中 · ${role.activeExecutions}`
-                              : role.boundToRuntime
-                                ? '空闲'
-                                : '历史执行'}
-                          </StatusBadge>
-                          {role.authSource ? (
-                            <span className="usage-row__meta">
-                              {role.authSource === 'native_current' ? 'CLI 本机登录' : '工作台 API Key'}
-                            </span>
-                          ) : null}
+                                  ? '空闲'
+                                  : '历史执行'}
+                            </StatusBadge>
+                            {role.runtimeVersion ? (
+                              <span className="usage-row__meta tabular-nums">
+                                {formatRuntimeVersion(role.runtimeVersion)}
+                                {isNonPreferredVersion ? ' · 非首选' : ''}
+                              </span>
+                            ) : null}
+                            {role.authSource ? (
+                              <span className="usage-row__meta">
+                                {role.authSource === 'native_current' ? 'CLI 本机登录' : '工作台 API Key'}
+                              </span>
+                            ) : null}
+                          </div>
+                          <div className="usage-row__stats">
+                            {role.model ? (
+                              <span className="usage-row__meta config-mono">
+                                {role.model.modelId}
+                              </span>
+                            ) : null}
+                            <span>{formatCompactTokens(role.totalTokens)} Token</span>
+                          </div>
                         </div>
-                        <div className="usage-row__stats">
-                          {role.model ? (
-                            <span className="usage-row__meta config-mono">
-                              {role.model.modelId}
-                            </span>
-                          ) : null}
-                          <span>{formatCompactTokens(role.totalTokens)} Token</span>
-                        </div>
-                      </div>
-                    </li>
-                  ))}
+                      </li>
+                    );
+                  })}
                 </ul>
               )
             ) : null}

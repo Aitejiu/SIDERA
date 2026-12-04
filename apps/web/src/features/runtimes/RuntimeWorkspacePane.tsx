@@ -6,7 +6,8 @@ import {
   ExternalLink,
   KeyRound,
   RefreshCw,
-  ShieldCheck
+  ShieldCheck,
+  Star
 } from 'lucide-react';
 
 import type {
@@ -18,25 +19,26 @@ import type {
 import { chatApi } from '../../shared/api/client.js';
 import { missingLabel } from '../config/format.js';
 import { ErrorNotice, StatusBadge, type StatusTone } from '../config/layout.js';
-import { ModelInspectionCard } from '../config/ModelInspectionCard.js';
 import { RuntimeBrandIcon } from './RuntimeBrandIcon.js';
 import {
-  formatPathCompact,
+  classifyInstallationOrigin,
+  formatRuntimeVersion,
   formatTimestampSafe,
   isExternalCredentialRuntime,
-  runtimeDisplayName,
-  summarizeRuntimeCapabilities
+  runtimeDisplayName
 } from './runtimeCatalog.js';
 import { RuntimeUsageDashboard } from './RuntimeUsageDashboard.js';
 
 interface RuntimeWorkspacePaneProps {
   readonly runtime: RuntimeInstallation;
   readonly sameKindRuntimes?: readonly RuntimeInstallation[];
+  readonly preferredRuntimeId?: string;
   readonly configs: readonly RuntimeConfigSummary[];
-  readonly credentials: readonly CredentialSummary[];
+  readonly credentials?: readonly CredentialSummary[];
   readonly headingLevel?: 'h1' | 'h2';
   readonly defaultDetailsOpen?: boolean;
   readonly onSelectRuntime?: (runtimeId: string) => void;
+  readonly onSetPreferredRuntime?: (kind: string, runtimeId: string) => Promise<void> | void;
   readonly onOpenRuntimeDetail?: (runtimeId: string) => void;
   readonly onOpenRole?: (roleId: string) => void;
   readonly onOpenRuntimeConfig?: (runtimeConfigId: string) => void;
@@ -126,11 +128,12 @@ function authStatusLabel(status: string | undefined): {
 export function RuntimeWorkspacePane({
   runtime,
   sameKindRuntimes = [],
+  preferredRuntimeId,
   configs,
-  credentials,
   headingLevel = 'h2',
   defaultDetailsOpen = false,
   onSelectRuntime,
+  onSetPreferredRuntime,
   onOpenRuntimeDetail,
   onOpenRole,
   onOpenRuntimeConfig,
@@ -143,11 +146,14 @@ export function RuntimeWorkspacePane({
   const [authError, setAuthError] = useState<string | null>(null);
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginNotice, setLoginNotice] = useState<string | null>(null);
+  const [preferBusy, setPreferBusy] = useState(false);
+  const [preferError, setPreferError] = useState<string | null>(null);
+  const [pathCopied, setPathCopied] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(defaultDetailsOpen);
-  const [scopeId] = useState(() => crypto.randomUUID());
   const authRequestSeq = useRef(0);
   const loginActionSeq = useRef(0);
   const loginNoticeSeq = useRef(0);
+  const preferSeq = useRef(0);
   const activeRuntimeIdRef = useRef(runtime.runtimeId);
   const mountedRef = useRef(true);
   activeRuntimeIdRef.current = runtime.runtimeId;
@@ -159,6 +165,7 @@ export function RuntimeWorkspacePane({
       authRequestSeq.current += 1;
       loginActionSeq.current += 1;
       loginNoticeSeq.current += 1;
+      preferSeq.current += 1;
     };
   }, []);
 
@@ -166,11 +173,15 @@ export function RuntimeWorkspacePane({
     authRequestSeq.current += 1;
     loginActionSeq.current += 1;
     loginNoticeSeq.current += 1;
+    preferSeq.current += 1;
     setAuthStatus(null);
     setAuthLoading(false);
     setAuthError(null);
     setLoginBusy(false);
     setLoginNotice(null);
+    setPreferBusy(false);
+    setPreferError(null);
+    setPathCopied(false);
   }, [runtime.runtimeId]);
 
   const checkAuthAndQuota = async () => {
@@ -288,6 +299,46 @@ export function RuntimeWorkspacePane({
     }
   };
 
+  const copyExecutablePath = async () => {
+    try {
+      await navigator.clipboard.writeText(runtime.executablePath);
+      if (mountedRef.current && activeRuntimeIdRef.current === runtime.runtimeId) {
+        setPathCopied(true);
+      }
+    } catch {
+      if (mountedRef.current && activeRuntimeIdRef.current === runtime.runtimeId) {
+        setPathCopied(false);
+      }
+    }
+  };
+
+  const handleSetPreferred = async () => {
+    if (!onSetPreferredRuntime || preferBusy) return;
+    const targetRuntimeId = runtime.runtimeId;
+    const seq = ++preferSeq.current;
+    setPreferBusy(true);
+    setPreferError(null);
+    try {
+      await onSetPreferredRuntime(runtime.kind, targetRuntimeId);
+    } catch (err) {
+      if (
+        mountedRef.current &&
+        activeRuntimeIdRef.current === targetRuntimeId &&
+        seq === preferSeq.current
+      ) {
+        setPreferError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (
+        mountedRef.current &&
+        activeRuntimeIdRef.current === targetRuntimeId &&
+        seq === preferSeq.current
+      ) {
+        setPreferBusy(false);
+      }
+    }
+  };
+
   const linkedConfigs = useMemo(
     () => configs.filter((config) => config.runtimeId === runtime.runtimeId),
     [configs, runtime.runtimeId]
@@ -302,14 +353,18 @@ export function RuntimeWorkspacePane({
   );
 
   const displayName = runtimeDisplayName(runtime.kind, runtime.brand);
-  const titleText = `${displayName} · ${runtime.version || '版本未确认'}`;
-  const capabilitySummary = summarizeRuntimeCapabilities(runtime);
+  const versionText = formatRuntimeVersion(runtime.version);
+  const titleText = `${displayName} · ${versionText}`;
+  const origin = classifyInstallationOrigin(runtime.executablePath);
+  const resolvedPreferredId =
+    preferredRuntimeId ?? sameKindRuntimes[0]?.runtimeId ?? runtime.runtimeId;
+  const isPreferred = runtime.runtimeId === resolvedPreferredId;
   const externalCredRuntime = isExternalCredentialRuntime(runtime.kind);
   const Heading = headingLevel;
 
   return (
     <div className="runtimes-stage__inner">
-      {/* 1. Hero & Explicit Account/Quota Check */}
+      {/* Layer 1: Clean Hero & Explicit Account/Quota Check */}
       <section className="editorial-sheet" aria-label="运行时概览">
         <div className="editorial-sheet__section">
           <div className="runtime-hero">
@@ -320,19 +375,29 @@ export function RuntimeWorkspacePane({
                   <Heading id={headingLevel === 'h1' ? 'runtime-title' : undefined}>
                     {titleText}
                   </Heading>
-                  <StatusBadge tone="complete">{runtime.kind}</StatusBadge>
+                  <StatusBadge tone="neutral">{origin.label}</StatusBadge>
+                  {isPreferred ? <StatusBadge tone="complete">首选</StatusBadge> : null}
                   {runtime.suggestedMinVersion ? (
                     <span className="config-badge tabular-nums">
                       建议 ≥ {runtime.suggestedMinVersion}
                     </span>
                   ) : null}
                 </div>
-                <p className="runtime-hero__path">{runtime.executablePath}</p>
-                <p className="runtime-hero__caps">{capabilitySummary}</p>
               </div>
             </div>
 
             <div className="runtime-hero__actions">
+              {sameKindRuntimes.length > 1 && !isPreferred && onSetPreferredRuntime ? (
+                <button
+                  type="button"
+                  className="quiet-button"
+                  onClick={() => void handleSetPreferred()}
+                  disabled={preferBusy}
+                >
+                  <Star size={13} aria-hidden="true" />
+                  {preferBusy ? '设置中…' : '设为首选版本'}
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="primary-button"
@@ -366,24 +431,38 @@ export function RuntimeWorkspacePane({
             </div>
           </div>
 
+          {preferError ? (
+            <div style={{ marginTop: 12 }}>
+              <ErrorNotice message={`设置首选版本失败：${preferError}`} />
+            </div>
+          ) : null}
+
           {sameKindRuntimes.length > 1 && onSelectRuntime ? (
-            <div className="runtime-multi-switcher" role="group" aria-label="同类型多路径安装切换">
+            <div className="runtime-multi-switcher" role="group" aria-label="同品牌已安装版本切换">
               <span className="runtime-multi-switcher__label">
-                本机检测到 {sameKindRuntimes.length} 份 {displayName} 安装（独立登记）：
+                本机检测到 {sameKindRuntimes.length} 个 {displayName} 版本：
               </span>
-              {sameKindRuntimes.map((candidate) => (
-                <button
-                  key={candidate.runtimeId}
-                  type="button"
-                  className={`runtime-multi-pill${
-                    candidate.runtimeId === runtime.runtimeId ? ' is-active' : ''
-                  }`}
-                  onClick={() => onSelectRuntime(candidate.runtimeId)}
-                  title={candidate.executablePath}
-                >
-                  {candidate.version || '未确认'} · {formatPathCompact(candidate.executablePath)}
-                </button>
-              ))}
+              {sameKindRuntimes.map((candidate) => {
+                const candidateOrigin = classifyInstallationOrigin(candidate.executablePath);
+                const candidatePreferred = candidate.runtimeId === resolvedPreferredId;
+                const pillText = `${formatRuntimeVersion(candidate.version)} · ${candidateOrigin.label}${
+                  candidatePreferred ? ' · 首选' : ''
+                }`;
+                return (
+                  <button
+                    key={candidate.runtimeId}
+                    type="button"
+                    className={`runtime-multi-pill${
+                      candidate.runtimeId === runtime.runtimeId ? ' is-active' : ''
+                    }`}
+                    aria-pressed={candidate.runtimeId === runtime.runtimeId}
+                    onClick={() => onSelectRuntime(candidate.runtimeId)}
+                    title={`${displayName} · ${pillText}`}
+                  >
+                    {pillText}
+                  </button>
+                );
+              })}
             </div>
           ) : null}
 
@@ -532,14 +611,15 @@ export function RuntimeWorkspacePane({
         </div>
       </section>
 
-      {/* 2. Real Usage Dashboard */}
+      {/* Layer 2: Brand-Level Real Usage Dashboard */}
       <RuntimeUsageDashboard
-        runtimeId={runtime.runtimeId}
+        kind={runtime.kind}
+        preferredRuntimeId={resolvedPreferredId}
         {...(onOpenRole === undefined ? {} : { onOpenRole })}
       />
 
-      {/* 3. Capabilities, Linked Runtime Configs & Explicit Model Inspection */}
-      <section className="editorial-sheet" aria-label="能力、运行配置与模型核验">
+      {/* Layer 3: Collapsed Diagnostics & Installation Capabilities (Default Collapsed) */}
+      <section className="editorial-sheet" aria-label="诊断与安装能力">
         <div className="editorial-sheet__section">
           <button
             type="button"
@@ -553,7 +633,7 @@ export function RuntimeWorkspacePane({
               ) : (
                 <ChevronRight size={15} aria-hidden="true" />
               )}
-              安装能力、运行配置与显式模型检查
+              诊断与安装能力
               <small>
                 {capabilityEntries.length} 项能力 · {linkedConfigs.length} 个运行配置
               </small>
@@ -567,12 +647,37 @@ export function RuntimeWorkspacePane({
             <div className="editorial-sheet__section">
               <div className="editorial-sheet__header">
                 <div>
-                  <h2>公开 Capabilities</h2>
-                  <p>来自登记时的实际探测；未提供的能力不会推测为支持。</p>
+                  <h2>安装位置与来源</h2>
+                  <p>当前选中安装实例的完整本机路径，仅在展开诊断面板时显示。</p>
                 </div>
                 <span className="config-section__hint tabular-nums">
                   登记于 {formatTimestampSafe(runtime.registeredAt) ?? runtime.registeredAt}
                 </span>
+              </div>
+              <div className="runtime-login-command">
+                <div>
+                  <code>{runtime.executablePath}</code>
+                  <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 2 }}>
+                    来源：{origin.label} · 类型：{runtime.kind}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="quiet-button"
+                  onClick={() => void copyExecutablePath()}
+                >
+                  <Copy size={12} aria-hidden="true" />
+                  {pathCopied ? '已复制路径' : '复制路径'}
+                </button>
+              </div>
+            </div>
+
+            <div className="editorial-sheet__section">
+              <div className="editorial-sheet__header">
+                <div>
+                  <h2>公开 Capabilities</h2>
+                  <p>来自登记时的实际探测；未提供的能力不会推测为支持。</p>
+                </div>
               </div>
               {capabilityEntries.length === 0 ? (
                 <p className="config-muted-block" role="status">
@@ -599,7 +704,7 @@ export function RuntimeWorkspacePane({
               <div className="editorial-sheet__header">
                 <div>
                   <h2>关联运行配置</h2>
-                  <p>按公开 runtimeId 关联；修改不会静默重绑到其他安装路径。</p>
+                  <p>按公开 runtimeId 关联；切换品牌首选版本不会静默修改已有智能体绑定。</p>
                 </div>
                 {onOpenRuntimeConfigs ? (
                   <button
@@ -640,18 +745,6 @@ export function RuntimeWorkspacePane({
                   ))}
                 </ul>
               )}
-            </div>
-
-            <div className="editorial-sheet__section">
-              <ModelInspectionCard
-                key={runtime.runtimeId}
-                runtimeId={runtime.runtimeId}
-                scopeId={scopeId}
-                credentials={credentials}
-              />
-              <p className="config-footnote" style={{ marginTop: 8 }}>
-                临时检查 scope 仅用于本次只读模型核验，不会写入角色或聊天；检查只在显式点击后执行。
-              </p>
             </div>
           </>
         ) : null}

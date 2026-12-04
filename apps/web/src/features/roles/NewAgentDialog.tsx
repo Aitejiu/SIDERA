@@ -21,6 +21,10 @@ import {
 } from './createAgentSession.js';
 import { RuntimeInstallGuide } from '../runtimes/RuntimeInstallGuide.js';
 import {
+  classifyInstallationOrigin,
+  filterCredentialsForProvider,
+  formatRuntimeVersion,
+  groupRuntimesByKind,
   isExternalCredentialRuntime,
   runtimeDisplayName,
   summarizeRuntimeCapabilities,
@@ -30,6 +34,7 @@ import { ErrorNotice, StatusBadge } from '../config/layout.js';
 
 interface NewAgentDialogProps {
   readonly runtimes: readonly RuntimeInstallation[];
+  readonly runtimePreferences?: Readonly<Record<string, string>>;
   readonly discovery: RuntimeDiscoveryResult | null;
   readonly discoveryLoading: boolean;
   readonly discoveryError: string | null;
@@ -48,46 +53,116 @@ interface InstallationChoice {
   readonly kind: string;
   readonly path: string;
   readonly label: string;
+  readonly versionLabel: string;
+  readonly isPreferred: boolean;
   readonly runtimeId?: string;
   readonly version?: string;
+}
+
+interface BrandChoiceGroup {
+  readonly kind: string;
+  readonly displayName: string;
+  readonly preferredChoice: InstallationChoice;
+  readonly choices: readonly InstallationChoice[];
 }
 
 function choiceKeyFor(kind: string, executablePath: string): string {
   return `path:${kind}:${executablePath}`;
 }
 
-function choices(
+function buildBrandChoiceGroups(
   runtimes: readonly RuntimeInstallation[],
+  runtimePreferences: Readonly<Record<string, string>>,
   discovery: RuntimeDiscoveryResult | null
-): readonly InstallationChoice[] {
-  const result: InstallationChoice[] = [];
-  const seen = new Set<string>();
-  for (const runtime of runtimes) {
-    const key = choiceKeyFor(runtime.kind, runtime.executablePath);
-    seen.add(key);
-    result.push({
-      key,
-      kind: runtime.kind,
-      path: runtime.executablePath,
-      label: `${runtime.kind} · ${runtime.version || '版本未确认'} · ${runtime.executablePath}`,
-      runtimeId: runtime.runtimeId,
-      version: runtime.version
+): {
+  readonly brandGroups: readonly BrandChoiceGroup[];
+  readonly allChoices: readonly InstallationChoice[];
+} {
+  const grouped = groupRuntimesByKind(runtimes, runtimePreferences);
+  const byKind = new Map<
+    string,
+    {
+      displayName: string;
+      preferredKey: string;
+      choices: InstallationChoice[];
+      seenKeys: Set<string>;
+    }
+  >();
+
+  for (const group of grouped) {
+    const seenKeys = new Set<string>();
+    const groupChoices: InstallationChoice[] = [];
+    for (const inst of group.installations) {
+      const key = choiceKeyFor(inst.kind, inst.executablePath);
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      const origin = classifyInstallationOrigin(inst.executablePath).label;
+      const versionText = formatRuntimeVersion(inst.version);
+      const isPreferred = inst.runtimeId === group.preferred.runtimeId;
+      groupChoices.push({
+        key,
+        kind: inst.kind,
+        path: inst.executablePath,
+        label: `${group.displayName} · ${versionText} · ${origin}`,
+        versionLabel: `${versionText} · ${origin}${isPreferred ? ' · 首选' : ''}`,
+        isPreferred,
+        runtimeId: inst.runtimeId,
+        version: inst.version
+      });
+    }
+    byKind.set(group.kind, {
+      displayName: group.displayName,
+      preferredKey: choiceKeyFor(group.preferred.kind, group.preferred.executablePath),
+      choices: groupChoices,
+      seenKeys
     });
   }
+
   for (const candidate of discovery?.candidates ?? []) {
     if (candidate.adapter.status !== 'available') continue;
     if (candidate.linkedRuntimeId !== undefined) continue;
     const key = choiceKeyFor(candidate.kind, candidate.executablePath);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    result.push({
+    const existing = byKind.get(candidate.kind);
+    if (existing?.seenKeys.has(key)) continue;
+    const displayName = existing?.displayName ?? runtimeDisplayName(candidate.kind, candidate.brand);
+    const origin = classifyInstallationOrigin(candidate.executablePath).label;
+    const versionPart = candidate.version ? `${formatRuntimeVersion(candidate.version)} · ` : '';
+    const isFirstForKind = existing === undefined;
+    const item: InstallationChoice = {
       key,
       kind: candidate.kind,
       path: candidate.executablePath,
-      label: `${candidate.kind} · ${candidate.executablePath}（发现，登记后使用）`
-    });
+      label: `${displayName} · ${versionPart}${origin}（发现，登记后使用）`,
+      versionLabel: `${versionPart}${origin}（未登记，继续时登记）`,
+      isPreferred: isFirstForKind
+    };
+    if (existing) {
+      existing.seenKeys.add(key);
+      existing.choices.push(item);
+    } else {
+      byKind.set(candidate.kind, {
+        displayName,
+        preferredKey: key,
+        choices: [item],
+        seenKeys: new Set([key])
+      });
+    }
   }
-  return result;
+
+  const brandGroups: BrandChoiceGroup[] = [];
+  const allChoices: InstallationChoice[] = [];
+  for (const [kind, entry] of byKind.entries()) {
+    const preferredChoice =
+      entry.choices.find((item) => item.key === entry.preferredKey) ?? entry.choices[0]!;
+    brandGroups.push({
+      kind,
+      displayName: entry.displayName,
+      preferredChoice,
+      choices: entry.choices
+    });
+    allChoices.push(...entry.choices);
+  }
+  return { brandGroups, allChoices };
 }
 
 function authLabel(status: RuntimeNativeStatus | null, kind: string | undefined): string {
@@ -139,6 +214,7 @@ function authLabel(status: RuntimeNativeStatus | null, kind: string | undefined)
 
 export function NewAgentDialog({
   runtimes,
+  runtimePreferences = {},
   discovery,
   discoveryLoading,
   discoveryError,
@@ -151,16 +227,20 @@ export function NewAgentDialog({
   onOpenRuntimes,
   onOpenRuntimeConfigs
 }: NewAgentDialogProps) {
-  const availableChoices = useMemo(() => choices(runtimes, discovery), [discovery, runtimes]);
+  const { brandGroups, allChoices: availableChoices } = useMemo(
+    () => buildBrandChoiceGroups(runtimes, runtimePreferences, discovery),
+    [discovery, runtimePreferences, runtimes]
+  );
   const storedForm = useRef(readCreateAgentForm()).current;
   const storedSave = useRef(readCreateAgentSave()).current;
   const [choiceKey, setChoiceKey] = useState(() =>
     storedForm?.choiceKey !== undefined && storedForm.choiceKey !== ''
       ? storedForm.choiceKey
-      : availableChoices.length === 1
-        ? availableChoices[0]!.key
+      : brandGroups.length === 1
+        ? brandGroups[0]!.preferredChoice.key
         : ''
   );
+  const [showVersionPicker, setShowVersionPicker] = useState(false);
   const [runtime, setRuntime] = useState<RuntimeInstallation | null>(null);
   const [status, setStatus] = useState<RuntimeNativeStatus | null>(null);
   const [statusLoading, setStatusLoading] = useState(false);
@@ -233,6 +313,8 @@ export function NewAgentDialog({
   ]);
 
   const choice = availableChoices.find((item) => item.key === choiceKey);
+  const selectedBrandGroup =
+    choice === undefined ? undefined : brandGroups.find((group) => group.kind === choice.kind);
   currentChoiceKey.current = choice?.key ?? '';
   currentProviderId.current = providerId;
   const providers = useMemo(
@@ -247,15 +329,27 @@ export function NewAgentDialog({
   const efforts = selectedModel?.efforts ?? [];
   const nativeOnlyRuntime =
     runtime !== null && !supportsWorkbenchCredentialMode(runtime.kind, providerId || undefined);
-  const eligibleCredentials = credentials.filter(
-    (credential) =>
-      credential.status === 'active' &&
-      credential.source !== 'native_account' &&
-      (credential.usage === undefined || credential.usage === 'model-provider')
+  const filteredCredentials = useMemo(
+    () =>
+      filterCredentialsForProvider(
+        credentials.filter((credential) => credential.source !== 'native_account'),
+        providerId
+      ),
+    [credentials, providerId]
   );
+  const eligibleCredentials = filteredCredentials.visible;
   const selectedCredential = eligibleCredentials.find(
     (credential) => credential.credentialId === credentialId
   );
+
+  useEffect(() => {
+    if (
+      credentialId !== '' &&
+      !eligibleCredentials.some((credential) => credential.credentialId === credentialId)
+    ) {
+      setCredentialId('');
+    }
+  }, [credentialId, eligibleCredentials]);
 
   const inspect = async (target: RuntimeInstallation, selectedProvider?: string) => {
     const token = ++inspectSequence.current;
@@ -381,11 +475,11 @@ export function NewAgentDialog({
     if (
       choiceKey === '' &&
       !autoPreselectSuppressed.current &&
-      availableChoices.length === 1
+      brandGroups.length === 1
     ) {
-      setChoiceKey(availableChoices[0]!.key);
+      setChoiceKey(brandGroups[0]!.preferredChoice.key);
     }
-  }, [availableChoices, choiceKey]);
+  }, [availableChoices, brandGroups, choiceKey]);
 
 
   const openNativeLogin = async (target: RuntimeInstallation, selectedProvider: string) => {
@@ -812,19 +906,21 @@ export function NewAgentDialog({
                     </button>
                   </div>
                 ) : null}
-                {availableChoices.length > 0 ? (
+                {brandGroups.length > 0 ? (
                   <>
                 <label className="field">
-                  <span>选择 Runtime 安装</span>
+                  <span>选择 CLI 运行时</span>
                   <select
                     aria-label="本机 Runtime 安装"
-                    value={choiceKey}
+                    value={selectedBrandGroup?.preferredChoice.key ?? ''}
                     disabled={busy || statusLoading}
                     onChange={(event) => {
+                      const nextKey = event.target.value;
                       inspectSequence.current += 1;
                       currentRuntimeId.current = null;
-                      autoPreselectSuppressed.current = event.target.value === '';
-                      setChoiceKey(event.target.value);
+                      autoPreselectSuppressed.current = nextKey === '';
+                      setShowVersionPicker(false);
+                      setChoiceKey(nextKey);
                       setRuntime(null);
                       setStatus(null);
                       setStatusLoading(false);
@@ -835,14 +931,61 @@ export function NewAgentDialog({
                       setLoginFallback(null);
                     }}
                   >
-                    {availableChoices.length !== 1 || choice === undefined ? (
+                    {brandGroups.length !== 1 || selectedBrandGroup === undefined ? (
                       <option value="">选择本机安装</option>
                     ) : null}
-                    {availableChoices.map((item) => (
-                      <option key={item.key} value={item.key}>{item.label}</option>
+                    {brandGroups.map((group) => (
+                      <option key={group.kind} value={group.preferredChoice.key}>
+                        {group.preferredChoice.label}
+                        {group.choices.length > 1 ? `（共 ${group.choices.length} 个版本）` : ''}
+                      </option>
                     ))}
                   </select>
                 </label>
+                {selectedBrandGroup !== undefined && selectedBrandGroup.choices.length > 1 ? (
+                  <div style={{ marginTop: 6 }}>
+                    <button
+                      type="button"
+                      className="config-link"
+                      onClick={() => setShowVersionPicker((open) => !open)}
+                      disabled={busy || statusLoading}
+                      aria-expanded={showVersionPicker}
+                    >
+                      {showVersionPicker
+                        ? `收起 ${selectedBrandGroup.displayName} 版本列表`
+                        : `切换该品牌其它已装版本（当前：${choice?.versionLabel ?? ''}，共 ${selectedBrandGroup.choices.length} 个）`}
+                    </button>
+                    {showVersionPicker ? (
+                      <label className="field" style={{ marginTop: 8 }}>
+                        <span>{selectedBrandGroup.displayName} 已安装版本</span>
+                        <select
+                          aria-label="该品牌已安装版本"
+                          value={choiceKey}
+                          disabled={busy || statusLoading}
+                          onChange={(event) => {
+                            inspectSequence.current += 1;
+                            currentRuntimeId.current = null;
+                            setChoiceKey(event.target.value);
+                            setRuntime(null);
+                            setStatus(null);
+                            setStatusLoading(false);
+                            setStatusError(null);
+                            setProviderId('');
+                            setModelId('');
+                            setEffort('');
+                            setLoginFallback(null);
+                          }}
+                        >
+                          {selectedBrandGroup.choices.map((item) => (
+                            <option key={item.key} value={item.key}>
+                              {item.versionLabel}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    ) : null}
+                  </div>
+                ) : null}
                 {runtime === null ? null : (
                   <>
                     <p className="runtime-capability-strip">
@@ -1108,29 +1251,50 @@ export function NewAgentDialog({
                       <>
                         {eligibleCredentials.length === 0 ? (
                           <div className="config-notice" role="status">
-                            还没有可用的工作台 Key。此路径保留原有 Keychain/Secret Service 流程。
+                            {filteredCredentials.hiddenCount > 0 && providerId !== ''
+                              ? `当前没有适用于 ${providerId} 的工作台 Key（已隐藏 ${filteredCredentials.hiddenCount} 个其它供应商密钥）。`
+                              : '还没有可用的工作台 Key。此路径保留原有 Keychain/Secret Service 流程。'}
                             <button type="button" className="quiet-button" onClick={onOpenConnections}>
                               打开连接
                             </button>
                           </div>
                         ) : (
-                          <label className="field">
-                            <span>工作台模型凭据</span>
-                            <select
-                              aria-label="工作台模型凭据"
-                              value={credentialId}
-                              onChange={(event) => {
-                                setCredentialId(event.target.value);
-                                        }}
-                            >
-                              <option value="">选择凭据</option>
-                              {eligibleCredentials.map((credential) => (
-                                <option key={credential.credentialId} value={credential.credentialId}>
-                                  {credential.alias} · v{credential.version}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
+                          <>
+                            <label className="field">
+                              <span>工作台模型凭据</span>
+                              <select
+                                aria-label="工作台模型凭据"
+                                value={credentialId}
+                                onChange={(event) => {
+                                  setCredentialId(event.target.value);
+                                }}
+                              >
+                                <option value="">选择凭据</option>
+                                {eligibleCredentials.map((credential) => (
+                                  <option key={credential.credentialId} value={credential.credentialId}>
+                                    {credential.alias} ·{' '}
+                                    {credential.providerId
+                                      ? credential.providerId
+                                      : '未限定供应商'}{' '}
+                                    · v{credential.version}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            {filteredCredentials.hiddenCount > 0 && providerId !== '' ? (
+                              <p className="config-footnote" role="status">
+                                已按 {providerId} 过滤，共隐藏 {filteredCredentials.hiddenCount}{' '}
+                                个其它供应商密钥。{' '}
+                                <button
+                                  type="button"
+                                  className="config-link"
+                                  onClick={onOpenConnections}
+                                >
+                                  管理连接与凭据
+                                </button>
+                              </p>
+                            ) : null}
+                          </>
                         )}
                       </>
                     ) : null}

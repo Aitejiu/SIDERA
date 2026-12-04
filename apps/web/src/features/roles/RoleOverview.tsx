@@ -8,7 +8,13 @@ import type {
 } from '../chat/types.js';
 import { missingLabel, statusLabel } from '../config/format.js';
 import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
-import { runtimeDisplayName, summarizeRuntimeCapabilities } from '../runtimes/runtimeCatalog.js';
+import {
+  classifyInstallationOrigin,
+  formatInstallationFriendlyLabel,
+  formatRuntimeVersion,
+  runtimeDisplayName,
+  summarizeRuntimeCapabilities
+} from '../runtimes/runtimeCatalog.js';
 
 interface RoleOverviewProps {
   readonly role: RoleSummary;
@@ -108,13 +114,14 @@ export function RoleOverview({ role, configs, runtimes, chats, onOpenChat }: Rol
             <dd>
               {runtime ? (
                 <span
-                  title={runtime.executablePath}
+                  title={formatInstallationFriendlyLabel(runtime)}
                   style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
                 >
                   <RuntimeBrandIcon kind={runtime.kind} brand={runtime.brand} size={14} />
                   <span>
                     {runtimeDisplayName(runtime.kind, runtime.brand)} ·{' '}
-                    {runtime.version || '版本未确认'}
+                    {formatRuntimeVersion(runtime.version)} ·{' '}
+                    {classifyInstallationOrigin(runtime.executablePath).label}
                   </span>
                 </span>
               ) : (

@@ -23,7 +23,12 @@ import { RoleWork } from './RoleWork.js';
 import { RoleCapabilities } from './RoleCapabilities.js';
 import { RoleSettings } from './RoleSettings.js';
 import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
-import { runtimeDisplayName, summarizeRuntimeCapabilities } from '../runtimes/runtimeCatalog.js';
+import {
+  classifyInstallationOrigin,
+  formatRuntimeVersion,
+  runtimeDisplayName,
+  summarizeRuntimeCapabilities
+} from '../runtimes/runtimeCatalog.js';
 
 type RoleView = 'overview' | 'work' | 'instructions' | 'capabilities' | 'settings';
 const VIEWS: readonly { readonly key: RoleView; readonly label: string }[] = [
@@ -48,6 +53,7 @@ interface RoleDetailPageProps {
   readonly configs: readonly RuntimeConfigSummary[];
   readonly roles: readonly RoleSummary[];
   readonly runtimes: readonly RuntimeInstallation[];
+  readonly runtimePreferences?: Readonly<Record<string, string>>;
   readonly credentials: readonly CredentialSummary[];
   readonly credentialsLoading?: boolean;
   readonly credentialsError?: string | null;
@@ -59,6 +65,8 @@ interface RoleDetailPageProps {
   readonly onOpenChat: (chatId: string) => void;
   readonly onChatWithRole: (roleId: string) => void;
   readonly onRoleChanged: (role: RoleSummary) => void;
+  readonly onConfigChanged?: (config: RuntimeConfigSummary) => void;
+  readonly onOpenConnections?: () => void;
   readonly onOpenMemoryConnections?: () => void;
   readonly onObjectTitle: (title: string) => void;
 }
@@ -68,6 +76,7 @@ export function RoleDetailPage({
   configs,
   roles,
   runtimes,
+  runtimePreferences = {},
   credentials,
   credentialsLoading = false,
   credentialsError = null,
@@ -79,6 +88,8 @@ export function RoleDetailPage({
   onOpenChat,
   onChatWithRole,
   onRoleChanged,
+  onConfigChanged,
+  onOpenConnections,
   onOpenMemoryConnections,
   onObjectTitle
 }: RoleDetailPageProps) {
@@ -237,8 +248,9 @@ export function RoleDetailPage({
             {roleRuntime ? (
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                 <RuntimeBrandIcon kind={roleRuntime.kind} brand={roleRuntime.brand} size={13} />
-                {runtimeDisplayName(roleRuntime.kind, roleRuntime.brand)}
-                {roleRuntime.version ? ` · ${roleRuntime.version}` : ''}
+                {runtimeDisplayName(roleRuntime.kind, roleRuntime.brand)} ·{' '}
+                {formatRuntimeVersion(roleRuntime.version)} ·{' '}
+                {classifyInstallationOrigin(roleRuntime.executablePath).label}
               </span>
             ) : null}
             <span>
@@ -347,8 +359,11 @@ export function RoleDetailPage({
           role={role}
           configs={configs}
           runtimes={runtimes}
+          runtimePreferences={runtimePreferences}
           credentials={credentials}
           onChanged={changed}
+          {...(onConfigChanged === undefined ? {} : { onConfigChanged })}
+          {...(onOpenConnections === undefined ? {} : { onOpenConnections })}
         />
       )}
     </section>

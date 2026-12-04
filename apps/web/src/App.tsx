@@ -188,6 +188,7 @@ export function App() {
   const [roles, setRoles] = useState<readonly RoleSummary[]>([]);
   const [configs, setConfigs] = useState<readonly RuntimeConfigSummary[]>([]);
   const [runtimes, setRuntimes] = useState<readonly RuntimeInstallation[]>([]);
+  const [runtimePreferences, setRuntimePreferences] = useState<Readonly<Record<string, string>>>({});
   const [runtimeDiscovery, setRuntimeDiscovery] = useState<RuntimeDiscoveryResult | null>(null);
   const [credentials, setCredentials] = useState<readonly CredentialSummary[]>([]);
   const [resources, setResources] = useState<readonly ResourceSummary[]>([]);
@@ -205,6 +206,9 @@ export function App() {
   const [rolesLoaded, setRolesLoaded] = useState(false);
   const [configsError, setConfigsError] = useState<string | null>(null);
   const [runtimesError, setRuntimesError] = useState<string | null>(null);
+  const [syncingRuntimes, setSyncingRuntimes] = useState(false);
+  const [runtimeSyncError, setRuntimeSyncError] = useState<string | null>(null);
+  const [lastRuntimeSyncedAt, setLastRuntimeSyncedAt] = useState<string | null>(null);
   const [runtimeDiscoveryError, setRuntimeDiscoveryError] = useState<string | null>(null);
   const [credentialsError, setCredentialsError] = useState<string | null>(null);
   const [loadingRoles, setLoadingRoles] = useState(true);
@@ -217,6 +221,7 @@ export function App() {
   const [createError, setCreateError] = useState<string | null>(null);
   const resourceRequest = useRef(0);
   const runtimeDiscoveryLoaded = useRef(false);
+  const runtimeSyncInFlight = useRef(false);
 
   const refreshChats = useCallback(async () => {
     try {
@@ -260,14 +265,39 @@ export function App() {
   const refreshRuntimes = useCallback(async () => {
     setLoadingRuntimes(true);
     try {
-      const next = await chatApi.listRuntimes();
-      setRuntimes(next);
+      const next = await chatApi.listRuntimesWithPreferences();
+      setRuntimes(next.installations);
+      setRuntimePreferences(next.preferences);
       setRuntimesError(null);
     } catch (error) {
       setRuntimesError(error instanceof Error ? error.message : String(error));
     } finally {
       setLoadingRuntimes(false);
     }
+  }, []);
+
+  const syncRuntimes = useCallback(async () => {
+    if (runtimeSyncInFlight.current) return;
+    runtimeSyncInFlight.current = true;
+    setSyncingRuntimes(true);
+    setRuntimeSyncError(null);
+    try {
+      const result = await chatApi.syncRuntimes();
+      setRuntimes(result.installations);
+      setRuntimePreferences(result.preferences);
+      setLastRuntimeSyncedAt(result.syncedAt);
+      setRuntimesError(null);
+    } catch (error) {
+      setRuntimeSyncError(error instanceof Error ? error.message : String(error));
+    } finally {
+      runtimeSyncInFlight.current = false;
+      setSyncingRuntimes(false);
+    }
+  }, []);
+
+  const handleSetPreferredRuntime = useCallback(async (kind: string, runtimeId: string) => {
+    const updated = await chatApi.setPreferredRuntime(kind, runtimeId);
+    setRuntimePreferences((current) => ({ ...current, [updated.kind]: updated.runtimeId }));
   }, []);
 
   const refreshRuntimeDiscovery = useCallback(async () => {
@@ -323,7 +353,7 @@ export function App() {
   }, [refreshChats, refreshConfigs, refreshCredentials, refreshResources, refreshRoles, refreshRuntimes]);
 
   useEffect(() => {
-    if ((route.kind !== 'runtimes' && route.kind !== 'roles') || runtimeDiscoveryLoaded.current) return;
+    if (route.kind !== 'roles' || runtimeDiscoveryLoaded.current) return;
     runtimeDiscoveryLoaded.current = true;
     void refreshRuntimeDiscovery();
   }, [refreshRuntimeDiscovery, route.kind]);
@@ -727,6 +757,7 @@ export function App() {
           roles={roles}
           configs={configs}
           runtimes={runtimes}
+          runtimePreferences={runtimePreferences}
           onChatChanged={handleChatChanged}
           onArchive={handleArchive}
           onOpenTerminal={(terminal) =>
@@ -768,6 +799,7 @@ export function App() {
             chatsLoading={loadingChats}
             chatsError={chatError}
             runtimes={runtimes}
+            runtimePreferences={runtimePreferences}
             discovery={runtimeDiscovery}
             discoveryLoading={loadingRuntimeDiscovery}
             discoveryError={runtimeDiscoveryError}
@@ -802,6 +834,7 @@ export function App() {
             configs={configs}
             roles={roles}
             runtimes={runtimes}
+            runtimePreferences={runtimePreferences}
             credentials={credentials}
             credentialsLoading={loadingCredentials}
             credentialsError={credentialsError}
@@ -813,6 +846,8 @@ export function App() {
             onOpenChat={handleOpenChat}
             onChatWithRole={handleChatWithRole}
             onRoleChanged={handleRoleChanged}
+            onConfigChanged={handleConfigChanged}
+            onOpenConnections={handleOpenConnections}
             onOpenMemoryConnections={handleOpenMemoryConnections}
             onObjectTitle={renameRoleTitle}
           />
@@ -822,22 +857,23 @@ export function App() {
         return (
           <RuntimesPage
             runtimes={runtimes}
+            runtimePreferences={runtimePreferences}
             configs={configs}
             credentials={credentials}
             loading={loadingRuntimes}
             error={runtimesError}
-            discovery={runtimeDiscovery}
-            discoveryLoading={loadingRuntimeDiscovery}
-            discoveryError={runtimeDiscoveryError}
+            syncing={syncingRuntimes}
+            syncError={runtimeSyncError}
+            lastSyncedAt={lastRuntimeSyncedAt}
             onRetry={() => void refreshRuntimes()}
-            onRefreshDiscovery={() => void refreshRuntimeDiscovery()}
+            onSyncRuntimes={syncRuntimes}
+            onSetPreferredRuntime={handleSetPreferredRuntime}
             onOpenRuntime={(runtimeId) => openObject('runtime', runtimeId)}
             onOpenRole={(roleId) => openObject('role', roleId)}
             onOpenRuntimeConfig={(configId) => openObject('runtime-config', configId)}
             onOpenRuntimeConfigs={handleOpenRuntimeConfigs}
             onChanged={() => {
               void refreshRuntimes();
-              void refreshRuntimeDiscovery();
             }}
           />
         );
@@ -848,10 +884,12 @@ export function App() {
             key={runtimeId}
             runtimeId={runtimeId}
             runtimes={runtimes}
+            runtimePreferences={runtimePreferences}
             configs={configs}
             credentials={credentials}
             onBack={handleOpenRuntimes}
             onOpenRuntime={(id) => openObject('runtime', id)}
+            onSetPreferredRuntime={handleSetPreferredRuntime}
             onOpenRole={(roleId) => openObject('role', roleId)}
             onOpenRuntimeConfig={(configId) => openObject('runtime-config', configId)}
             onOpenRuntimeConfigs={handleOpenRuntimeConfigs}
@@ -883,6 +921,7 @@ export function App() {
             runtimeConfigId={configId}
             configs={configs}
             runtimes={runtimes}
+            runtimePreferences={runtimePreferences}
             credentials={credentials}
             credentialsLoading={loadingCredentials}
             credentialsError={credentialsError}
@@ -924,6 +963,7 @@ export function App() {
         return (
           <TerminalsListPage
             runtimes={runtimes}
+            runtimePreferences={runtimePreferences}
             onOpenTerminal={(terminal) =>
               openObject('terminal', terminal.terminalId, formatTerminalTitle(terminal))
             }
@@ -947,11 +987,14 @@ export function App() {
             credentials={credentials}
             configs={configs}
             configsError={configsError}
+            runtimes={runtimes}
+            runtimePreferences={runtimePreferences}
             loading={loadingCredentials}
             error={credentialsError}
             onRetry={() => void refreshCredentials()}
             onChanged={handleCredentialsChanged}
             onMemoryChanged={handleResourcesChanged}
+            onOpenRuntimes={handleOpenRuntimes}
             roles={roles}
             rolesLoading={loadingRoles}
             rolesError={roleError}

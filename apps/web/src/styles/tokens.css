@@ -52,6 +52,12 @@
   --radius-md: 6px;
   --radius-lg: 8px;
   --radius-xl: 12px;
+  /* Cross-viewport Shell & Stage Layout Tokens */
+  --sidebar-width: clamp(216px, 16vw, 252px);
+  --rail-width: clamp(244px, 19vw, 280px);
+  --stage-pad-x: clamp(18px, 2.2vw, 32px);
+  --stage-pad-y: clamp(16px, 1.8vw, 22px);
+  --stage-max-width: 1280px;
   font-family: var(--font-ui);
   font-synthesis: none;
   text-rendering: optimizeLegibility;

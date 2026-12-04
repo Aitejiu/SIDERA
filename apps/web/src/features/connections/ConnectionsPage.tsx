@@ -9,11 +9,22 @@ import {
   Search
 } from 'lucide-react';
 
-import type { CredentialSummary, CredentialUsage, RoleSummary, RuntimeConfigSummary } from '../chat/types.js';
+import type {
+  CredentialSummary,
+  CredentialUsage,
+  RoleSummary,
+  RuntimeConfigSummary,
+  RuntimeInstallation
+} from '../chat/types.js';
 import { ApiError, chatApi } from '../../shared/api/client.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
 import { sourceLabel, statusLabel } from '../config/format.js';
 import { MemoryConnectionsPanel } from './MemoryConnectionsPanel.js';
+import {
+  STANDARD_CREDENTIAL_PROVIDERS,
+  compatibleRuntimeBrandsForProvider,
+  groupRuntimesByKind
+} from '../runtimes/runtimeCatalog.js';
 import {
   EmptyState,
   ErrorNotice,
@@ -27,11 +38,14 @@ interface ConnectionsPageProps {
   readonly credentials: readonly CredentialSummary[];
   readonly configs: readonly RuntimeConfigSummary[];
   readonly configsError?: string | null;
+  readonly runtimes?: readonly RuntimeInstallation[];
+  readonly runtimePreferences?: Readonly<Record<string, string>>;
   readonly loading: boolean;
   readonly error: string | null;
   readonly onRetry: () => void;
   readonly onChanged: () => void;
   readonly onMemoryChanged?: () => void;
+  readonly onOpenRuntimes?: () => void;
   readonly roles?: readonly RoleSummary[];
   readonly rolesLoading?: boolean;
   readonly rolesError?: string | null;
@@ -117,11 +131,14 @@ export function ConnectionsPage({
   credentials,
   configs,
   configsError = null,
+  runtimes = [],
+  runtimePreferences = {},
   loading,
   error,
   onRetry,
   onChanged,
   onMemoryChanged,
+  onOpenRuntimes,
   roles,
   rolesLoading = false,
   rolesError = null
@@ -150,6 +167,10 @@ export function ConnectionsPage({
     }
   };
 
+  const installedBrands = useMemo(
+    () => groupRuntimesByKind(runtimes, runtimePreferences),
+    [runtimePreferences, runtimes]
+  );
   const current = useMemo(() => credentials.filter((item) => item.status !== 'revoked'), [credentials]);
   const revoked = useMemo(() => credentials.filter((item) => item.status === 'revoked'), [credentials]);
   const scoped = scope === 'revoked' ? revoked : current;
@@ -159,8 +180,8 @@ export function ConnectionsPage({
       query === ''
         ? scoped
         : scoped.filter((credential) =>
-            [credential.alias, credential.source, credential.status].some((value) =>
-              value.toLocaleLowerCase().includes(query)
+            [credential.alias, credential.source, credential.status, credential.providerId ?? ''].some(
+              (value) => value.toLocaleLowerCase().includes(query)
             )
           ),
     [query, scoped]
@@ -223,6 +244,30 @@ export function ConnectionsPage({
         />
       ) : (
         <>
+        <section className="native-import-note connections-auth-banner" aria-label="认证方式协同说明">
+          <div>
+            <h2>本机 CLI 登录 vs 工作台 API 密钥</h2>
+            <p>
+              {installedBrands.length > 0
+                ? `当前已同步 ${installedBrands.length} 个本机 CLI 品牌（${installedBrands
+                    .slice(0, 4)
+                    .map((brand) => brand.displayName)
+                    .join('、')}${installedBrands.length > 4 ? ' 等' : ''}），智能体默认可直接沿用 CLI 本机登录，无需重复录入 API Key。仅当需要为指定模型供应商注入独立密钥或配置 MCP 凭据时，才需在此处管理。`
+                : '本机 CLI 运行时（如 OpenCode / Codex / Claude Code）默认可直接沿用各自的本机原生登录；仅当需要为特定模型供应商注入自定义 API Key 或配置 MCP 密钥时，才需在此处录入工作台凭据。'}
+            </p>
+          </div>
+          <div className="connections-auth-banner__actions">
+            <StatusBadge tone={installedBrands.length > 0 ? 'complete' : 'neutral'}>
+              本机 CLI {installedBrands.length} 个已就绪
+            </StatusBadge>
+            {onOpenRuntimes ? (
+              <button type="button" className="quiet-button" onClick={onOpenRuntimes}>
+                前往运行时
+              </button>
+            ) : null}
+          </div>
+        </section>
+
         <div className="connection-summary">
           <span><KeyRound size={14} aria-hidden="true" />可用 {activeCount}</span>
           <span>待处理/失败 {current.length - activeCount}</span>
@@ -287,6 +332,7 @@ export function ConnectionsPage({
                   <th scope="col">Alias</th>
                   <th scope="col">来源</th>
                   <th scope="col">用途</th>
+                  <th scope="col">适用供应商 (Provider)</th>
                   <th scope="col">状态</th>
                   <th scope="col">版本</th>
                   <th scope="col">使用关系</th>
@@ -297,6 +343,15 @@ export function ConnectionsPage({
               <tbody>
                 {visible.map((credential) => {
                   const usage = usageLabel(credential, configs);
+                  const isMcp = credential.usage === 'mcp';
+                  const compatibleBrands =
+                    !isMcp && credential.providerId
+                      ? compatibleRuntimeBrandsForProvider(
+                          credential.providerId,
+                          runtimes,
+                          runtimePreferences
+                        )
+                      : [];
                   return (
                     <tr key={credential.credentialId}>
                       <td>
@@ -312,6 +367,22 @@ export function ConnectionsPage({
                       </td>
                       <td>{sourceLabel(credential.source)}</td>
                       <td>{credentialUsageLabel(credential.usage)}</td>
+                      <td>
+                        {isMcp ? (
+                          <span className="config-muted">—</span>
+                        ) : credential.providerId ? (
+                          <div>
+                            <StatusBadge tone="neutral">{credential.providerId}</StatusBadge>
+                            {compatibleBrands.length > 0 ? (
+                              <span className="config-subline">
+                                兼容：{compatibleBrands.map((b) => b.displayName).join('、')}
+                              </span>
+                            ) : null}
+                          </div>
+                        ) : (
+                          <StatusBadge tone="neutral">通用（未限定）</StatusBadge>
+                        )}
+                      </td>
                       <td>
                         <StatusBadge tone={credentialTone(credential.status)}>
                           {statusLabel(credential.status)}
@@ -394,6 +465,8 @@ export function ConnectionsPage({
 
       {view === 'credentials' && dialog?.kind === 'create' ? (
         <CreateCredentialDialog
+          runtimes={runtimes}
+          runtimePreferences={runtimePreferences}
           onClose={() => setDialog(null)}
           onRefresh={onRetry}
           fallbackFocus={() => credentialActionTarget('create', '')}
@@ -465,12 +538,16 @@ function credentialActionTarget(action: string, credentialId: string): HTMLEleme
 }
 
 function CreateCredentialDialog({
+  runtimes,
+  runtimePreferences,
   onClose,
   onRefresh,
   onCreated,
   onError,
   fallbackFocus
 }: {
+  readonly runtimes: readonly RuntimeInstallation[];
+  readonly runtimePreferences: Readonly<Record<string, string>>;
   readonly onClose: () => void;
   readonly onRefresh: () => void;
   readonly onCreated: () => void;
@@ -480,10 +557,19 @@ function CreateCredentialDialog({
   const [alias, setAlias] = useState('');
   const [secret, setSecret] = useState('');
   const [usage, setUsage] = useState<CredentialUsage>('model-provider');
+  const [providerId, setProviderId] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [failedRef, setFailedRef] = useState<CredentialFailureRef | null>(null);
   const [failed, setFailed] = useState(false);
+
+  const compatibleBrands = useMemo(
+    () =>
+      usage === 'model-provider' && providerId !== ''
+        ? compatibleRuntimeBrandsForProvider(providerId, runtimes, runtimePreferences)
+        : [],
+    [providerId, runtimePreferences, runtimes, usage]
+  );
 
   const close = () => {
     setSecret('');
@@ -495,7 +581,12 @@ function CreateCredentialDialog({
     setBusy(true);
     setError(null);
     try {
-      await chatApi.createCredential({ alias: alias.trim(), secret, usage });
+      await chatApi.createCredential({
+        alias: alias.trim(),
+        secret,
+        usage,
+        ...(usage === 'model-provider' && providerId !== '' ? { providerId } : {})
+      });
       setSecret('');
       onCreated();
     } catch (createError) {
@@ -559,7 +650,11 @@ function CreateCredentialDialog({
           <span>用途</span>
           <select
             value={usage}
-            onChange={(event) => setUsage(event.target.value as CredentialUsage)}
+            onChange={(event) => {
+              const nextUsage = event.target.value as CredentialUsage;
+              setUsage(nextUsage);
+              if (nextUsage === 'mcp') setProviderId('');
+            }}
             disabled={failed || busy}
             aria-label="凭据用途"
           >
@@ -568,6 +663,31 @@ function CreateCredentialDialog({
           </select>
           <small>用途创建后固定；轮换/撤销不会改变用途。</small>
         </label>
+        {usage === 'model-provider' ? (
+          <label className="field">
+            <span>适用模型供应商（Provider）</span>
+            <select
+              value={providerId}
+              onChange={(event) => setProviderId(event.target.value)}
+              disabled={failed || busy}
+              aria-label="适用模型供应商"
+            >
+              <option value="">通用 / 不限（留空）</option>
+              {STANDARD_CREDENTIAL_PROVIDERS.map((provider) => (
+                <option key={provider.id} value={provider.id}>
+                  {provider.label}
+                </option>
+              ))}
+            </select>
+            <small>
+              {providerId === ''
+                ? '留空时作为通用密钥，所有模型供应商下均可见；指定后在新建智能体时按所选供应商自动过滤。'
+                : compatibleBrands.length > 0
+                  ? `本机已安装且兼容该供应商的 CLI：${compatibleBrands.map((b) => b.displayName).join('、')}。`
+                  : '选定供应商后，将在新建智能体与角色配置中按该供应商自动匹配。'}
+            </small>
+          </label>
+        ) : null}
         {failedRef ? (
           <dl className="config-facts config-facts--inline">
             <div><dt>已创建引用</dt><dd className="config-mono">{failedRef.credentialId}</dd></div>

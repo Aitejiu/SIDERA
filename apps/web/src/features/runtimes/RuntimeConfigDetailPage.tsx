@@ -21,6 +21,10 @@ import { missingLabel, modelLabel, sourceLabel, statusLabel } from '../config/fo
 import { ErrorNotice, LoadingState, SettingsCard, SettingsRow, StatusBadge } from '../config/layout.js';
 import { ModelInspectionCard } from '../config/ModelInspectionCard.js';
 import { runtimeTitle } from './RuntimesPage.js';
+import {
+  formatInstallationFriendlyLabel,
+  groupRuntimesByKind
+} from './runtimeCatalog.js';
 
 type Field = 'name' | 'description' | 'runtimeId' | 'model' | 'thinking' | 'credentialIds';
 
@@ -42,6 +46,7 @@ interface RuntimeConfigDetailPageProps {
   readonly runtimeConfigId: string;
   readonly configs: readonly RuntimeConfigSummary[];
   readonly runtimes: readonly RuntimeInstallation[];
+  readonly runtimePreferences?: Readonly<Record<string, string>>;
   readonly credentials: readonly CredentialSummary[];
   readonly credentialsLoading?: boolean;
   readonly credentialsError?: string | null;
@@ -95,6 +100,7 @@ export function RuntimeConfigDetailPage({
   runtimeConfigId,
   configs,
   runtimes,
+  runtimePreferences = {},
   credentials,
   credentialsLoading = false,
   credentialsError = null,
@@ -467,17 +473,22 @@ export function RuntimeConfigDetailPage({
                 }}
               >
                 <option value="">未选择</option>
-                {runtimes.map((runtime) => (
-                  <option key={runtime.runtimeId} value={runtime.runtimeId}>
-                    {runtimeTitle(runtime)}
-                  </option>
-                ))}
+                {groupRuntimesByKind(runtimes, runtimePreferences).flatMap((group) =>
+                  group.installations.map((runtime) => (
+                    <option key={runtime.runtimeId} value={runtime.runtimeId}>
+                      {formatInstallationFriendlyLabel(runtime)}
+                      {runtime.runtimeId === group.preferred.runtimeId ? ' · 首选' : ''}
+                    </option>
+                  ))
+                )}
               </select>
             </SettingsRow>
             {selectedRuntime ? (
               <SettingsRow label="已登记安装">
                 <div className="config-inline">
-                  <span className="config-mono config-truncate">{selectedRuntime.executablePath}</span>
+                  <span className="config-truncate">
+                    {formatInstallationFriendlyLabel(selectedRuntime)}
+                  </span>
                   <button type="button" className="quiet-button" onClick={() => onOpenRuntime(selectedRuntime.runtimeId)}>
                     打开运行时
                   </button>

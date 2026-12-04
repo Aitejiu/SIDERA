@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type {
@@ -11,7 +11,7 @@ import type {
 
 const api = vi.hoisted(() => ({
   getRuntime: vi.fn(),
-  runtimeUsage: vi.fn()
+  runtimeKindUsage: vi.fn()
 }));
 
 vi.mock('../src/shared/api/client.js', async (importOriginal) => {
@@ -21,7 +21,7 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
     chatApi: {
       ...actual.chatApi,
       getRuntime: api.getRuntime,
-      runtimeUsage: api.runtimeUsage
+      runtimeKindUsage: api.runtimeKindUsage
     }
   };
 });
@@ -47,6 +47,7 @@ const runtime: RuntimeInstallation = {
 const usage: RuntimeUsageSummaryWithRoles = {
   contractVersion: 'workbench.v1',
   runtimeId: runtime.runtimeId,
+  kind: runtime.kind,
   days: 30,
   windowStart: '2026-11-01T00:00:00.000Z',
   windowEnd: '2026-12-01T00:00:00.000Z',
@@ -74,7 +75,7 @@ const usage: RuntimeUsageSummaryWithRoles = {
 
 beforeEach(() => {
   api.getRuntime.mockResolvedValue(runtime);
-  api.runtimeUsage.mockResolvedValue(usage);
+  api.runtimeKindUsage.mockResolvedValue(usage);
 });
 
 afterEach(() => {
@@ -83,7 +84,7 @@ afterEach(() => {
 });
 
 describe('runtime detail information boundary', () => {
-  it('shows readable capability and real usage facts without internal ids, raw constraint JSON, or fake dollar cost', async () => {
+  it('hides raw path and capabilities inside default-collapsed diagnostics and shows real usage without internal ids or fake dollar cost', async () => {
     render(
       <RuntimeDetailPage
         runtimeId={runtime.runtimeId}
@@ -95,6 +96,13 @@ describe('runtime detail information boundary', () => {
       />
     );
     expect(await screen.findByRole('heading', { name: /OpenCode · v2\.2\.7/ })).toBeVisible();
+    // Default collapsed: raw executablePath & ModelInspectionCard are absent
+    expect(screen.queryByText('/usr/local/bin/opencode')).not.toBeInTheDocument();
+    expect(screen.queryByPlaceholderText('/absolute/project/path')).not.toBeInTheDocument();
+
+    // Expand diagnostics & installation capabilities
+    fireEvent.click(screen.getByRole('button', { name: /诊断与安装能力/ }));
+    expect(screen.getByText('/usr/local/bin/opencode')).toBeVisible();
     expect(screen.getByText('版本探测')).toBeVisible();
     expect(screen.getByText('元数据')).toBeVisible();
     expect(screen.getByText('目录切换')).toBeVisible();
@@ -107,7 +115,7 @@ describe('runtime detail information boundary', () => {
     expect(screen.queryByText('w04b-pending')).not.toBeInTheDocument();
     expect(screen.queryByText(runtime.runtimeId)).not.toBeInTheDocument();
     await waitFor(() => expect(screen.getByText('— / 未报告')).toBeVisible());
-    expect(screen.getByText('近 30 天暂无执行用量')).toBeVisible();
+    expect(screen.getByText('近 30 天暂无用量记录')).toBeVisible();
     expect(document.body.textContent).not.toMatch(/\$\d/);
   });
 });

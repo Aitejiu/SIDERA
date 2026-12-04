@@ -565,6 +565,7 @@ export interface CredentialSummary {
   readonly credentialId: string;
   readonly alias: string;
   readonly usage?: CredentialUsage;
+  readonly providerId?: string;
   readonly source: CredentialSource;
   readonly status: CredentialStatus;
   readonly version: number;
@@ -760,6 +761,8 @@ export interface RuntimeUsageLinkedRole {
   readonly roleId: string;
   readonly name: string;
   readonly boundToRuntime: boolean;
+  readonly runtimeId?: string;
+  readonly runtimeVersion?: string;
   readonly authSource?: 'native_current' | 'workbench_credential';
   readonly model?: ModelSelection;
   readonly executions: number;
@@ -769,9 +772,17 @@ export interface RuntimeUsageLinkedRole {
   readonly lastUsedAt?: string;
 }
 
+export interface RuntimeNativeUsageSummary {
+  readonly supported: boolean;
+  readonly sessions: number;
+  readonly turns: number;
+  readonly totalTokens: number;
+}
+
 export interface RuntimeUsageSummaryWithRoles {
   readonly contractVersion: string;
   readonly runtimeId: string;
+  readonly kind?: string;
   readonly days: number;
   readonly windowStart: string;
   readonly windowEnd: string;
@@ -782,6 +793,32 @@ export interface RuntimeUsageSummaryWithRoles {
   readonly byScope: readonly RuntimeUsageScopeBreakdown[];
   readonly byModel: readonly RuntimeUsageModelBreakdown[];
   readonly linkedRoles: readonly RuntimeUsageLinkedRole[];
+  readonly nativeUsage?: RuntimeNativeUsageSummary;
+}
+
+export interface RuntimeSyncWarning {
+  readonly kind: string;
+  readonly executablePath: string;
+  readonly reasonCode: string;
+  readonly message: string;
+}
+
+export interface RuntimeSyncResult {
+  readonly installations: readonly RuntimeInstallation[];
+  readonly preferences: Readonly<Record<string, string>>;
+  readonly discoveryStatus: RuntimeDiscoveryResult['status'];
+  readonly warnings: readonly RuntimeSyncWarning[];
+  readonly syncedAt: string;
+}
+
+export interface RuntimeListWithPreferences {
+  readonly installations: readonly RuntimeInstallation[];
+  readonly preferences: Readonly<Record<string, string>>;
+}
+
+export interface RuntimePreferenceUpdateResult {
+  readonly kind: string;
+  readonly runtimeId: string;
 }
 
 export interface RuntimeLoginActionResult {
