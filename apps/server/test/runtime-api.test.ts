@@ -15,6 +15,7 @@ import { ForegroundTerminalLoginHost } from '../src/login-host.js';
 import { launchWorkbench } from '../src/main.js';
 import type { CredentialRef, SecretStore } from '@workbench/catalog';
 import {
+  LocalOwnerRuntimeAuthorizer,
   NativeHistoricalUsageCache,
   OarNativeStatusService,
   RuntimeModuleError,
@@ -2939,6 +2940,123 @@ rl.on('line', (line) => {
     } finally {
       releaseFirstWarmup();
       releaseHttp();
+    }
+  });
+
+  it('RUX-4A: exposes OpenCode isDefault first via GET /api/runtimes/:runtimeId/auth-status without leaking opencode apiKey or proxy credentials', async () => {
+    const root = temporaryDirectory();
+    const xdgData = path.join(root, 'xdg-data');
+    const xdgConfig = path.join(root, 'xdg-config');
+    mkdirSync(path.join(xdgData, 'opencode'), { recursive: true });
+    mkdirSync(path.join(xdgConfig, 'opencode'), { recursive: true });
+    writeFileSync(path.join(xdgData, 'opencode', 'opencode.db'), '');
+    writeFileSync(
+      path.join(xdgConfig, 'opencode', 'opencode.jsonc'),
+      `{
+        // User default model
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "provider": {
+          "opencode-go": { "options": { "apiKey": "sk-route-secret-never-leak" } },
+        },
+      }`
+    );
+
+    const db = new Database(':memory:');
+    for (const migration of runtimeMigrations) {
+      for (const statement of migration.statements) db.exec(statement);
+    }
+    const runtimeStore = new RuntimeStore(db as unknown as RuntimeDatabase);
+    const runtimeId = '66666666-6666-4666-8666-666666666666';
+    runtimeStore.createInstallation({
+      runtimeId,
+      kind: 'opencode',
+      executablePath: '/opt/opencode/bin/opencode',
+      version: 'v2.4.3',
+      capabilities: {},
+      registeredAt: '2026-12-04T00:00:00.000Z'
+    });
+
+    const authProxy = 'http://alice:proxysecret@127.0.0.1:7897';
+    let capturedQueryEnv: Readonly<Record<string, string | null | undefined>> | undefined;
+    const statusService = new OarNativeStatusService({
+      store: runtimeStore,
+      dataRoot: path.join(root, 'runtime-data'),
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      nativeDataDirectory: xdgData,
+      homeDirectory: root,
+      hostEnv: {
+        HOME: root,
+        XDG_CONFIG_HOME: xdgConfig,
+        HTTPS_PROXY: authProxy
+      },
+      oarAdapter: {
+        probeInstallation: vi.fn(),
+        sessionCapabilities: vi.fn(),
+        credentialsOf: vi.fn(),
+        authStatus: vi.fn(async () => undefined),
+        providers: vi.fn(async () => [
+          {
+            providerId: 'opencode-go',
+            name: 'OpenCode Go',
+            configured: true,
+            methods: [{ type: 'api_key' as const, label: 'API key' }]
+          }
+        ]),
+        listModels: vi.fn(async (_kind, _inst, opts) => {
+          capturedQueryEnv = opts?.env;
+          return {
+            kind: 'ok' as const,
+            models: [
+              { id: 'opencode-go/beam-contributor', displayName: 'Beam Contributor' },
+              { id: 'opencode-go/deepseek-v4.1-flash', displayName: 'DeepSeek v4.1 Flash' }
+            ]
+          };
+        }),
+        accountUsage: vi.fn(async () => undefined)
+      }
+    });
+
+    const base = createWorkbenchModules();
+    const workbench = await createWorkbenchApp({
+      dataDir: path.join(root, 'app-data'),
+      modules: {
+        ...base,
+        runtime: {
+          ...base.runtime,
+          nativeStatus: statusService
+        }
+      }
+    });
+    openApps.push(workbench);
+
+    try {
+      const response = await inject(workbench, 'GET', `/api/runtimes/${runtimeId}/auth-status`);
+      expect(response.statusCode).toBe(200);
+      const body = response.json();
+      expect(body.data.models).toEqual([
+        {
+          providerId: 'opencode-go',
+          modelId: 'deepseek-v4.1-flash',
+          displayName: 'DeepSeek v4.1 Flash',
+          catalogSource: 'live',
+          isDefault: true
+        },
+        {
+          providerId: 'opencode-go',
+          modelId: 'beam-contributor',
+          displayName: 'Beam Contributor',
+          catalogSource: 'live'
+        }
+      ]);
+      expect(capturedQueryEnv?.HTTPS_PROXY).toBe(authProxy);
+      expect(capturedQueryEnv?.NO_PROXY).toBe('localhost,127.0.0.1,::1');
+      expect(capturedQueryEnv?.no_proxy).toBe('localhost,127.0.0.1,::1');
+      const rawJson = JSON.stringify(body);
+      expect(rawJson).not.toContain('sk-route-secret-never-leak');
+      expect(rawJson).not.toContain('proxysecret');
+      expect(rawJson).not.toContain('alice');
+    } finally {
+      db.close();
     }
   });
 });

@@ -39,6 +39,98 @@ const CLAUDE_AUTH_ENV_KEYS = [
   'CLAUDE_CODE_OAUTH_TOKEN'
 ] as const;
 
+const STANDARD_PROXY_URL_ENV_KEYS = [
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'all_proxy'
+] as const;
+
+const STANDARD_NO_PROXY_ENV_KEYS = ['NO_PROXY', 'no_proxy'] as const;
+
+const STANDARD_PROXY_ENV_KEYS = [
+  ...STANDARD_PROXY_URL_ENV_KEYS,
+  ...STANDARD_NO_PROXY_ENV_KEYS
+] as const;
+
+const LOOPBACK_NO_PROXY_ENTRIES = ['localhost', '127.0.0.1', '::1'] as const;
+
+function ensureLoopbackNoProxy(raw: string | undefined): string {
+  const entries: string[] = [];
+  const seen = new Set<string>();
+  if (raw !== undefined) {
+    for (const part of raw.split(',')) {
+      const trimmed = part.trim();
+      if (trimmed === '') continue;
+      const normalized = trimmed.toLowerCase();
+      if (seen.has(normalized)) continue;
+      seen.add(normalized);
+      entries.push(trimmed);
+    }
+  }
+  for (const loopback of LOOPBACK_NO_PROXY_ENTRIES) {
+    if (!seen.has(loopback)) {
+      seen.add(loopback);
+      entries.push(loopback);
+    }
+  }
+  return entries.join(',');
+}
+
+/**
+ * Safely forwards the 8 standard proxy variables from `hostEnv` into the
+ * internal OAR execution environment (`resolvedEnv.env`), honoring overrides and
+ * empty-string clearing in `mergedExtra`. When any proxy URL variable is active,
+ * ensures both `NO_PROXY` and `no_proxy` include loopback addresses so internal
+ * local HTTP / MCP services (`127.0.0.1`, `localhost`, `::1`) never route
+ * through external proxies. Never touches `loginEnv`.
+ */
+function applyOarProxyEnvironment(
+  env: Record<string, string>,
+  hostEnv: NodeJS.ProcessEnv,
+  mergedExtra: Readonly<Record<string, string>>
+): void {
+  for (const key of STANDARD_PROXY_ENV_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(mergedExtra, key)) {
+      const override = mergedExtra[key]?.trim() ?? '';
+      if (override === '') {
+        delete env[key];
+      } else {
+        env[key] = override;
+      }
+    } else {
+      const inherited = hostEnv[key]?.trim() ?? '';
+      if (inherited !== '') {
+        env[key] = inherited;
+      }
+    }
+  }
+
+  const hasActiveProxy = STANDARD_PROXY_URL_ENV_KEYS.some((key) => {
+    const value = env[key];
+    return typeof value === 'string' && value !== '';
+  });
+  if (!hasActiveProxy) return;
+
+  const upperCleared =
+    Object.prototype.hasOwnProperty.call(mergedExtra, 'NO_PROXY') &&
+    (mergedExtra.NO_PROXY?.trim() ?? '') === '';
+  const lowerCleared =
+    Object.prototype.hasOwnProperty.call(mergedExtra, 'no_proxy') &&
+    (mergedExtra.no_proxy?.trim() ?? '') === '';
+
+  const existingUpper = env.NO_PROXY;
+  const existingLower = env.no_proxy;
+  env.NO_PROXY = ensureLoopbackNoProxy(
+    existingUpper ?? (upperCleared ? undefined : existingLower)
+  );
+  env.no_proxy = ensureLoopbackNoProxy(
+    existingLower ?? (lowerCleared ? undefined : existingUpper)
+  );
+}
+
 /**
  * The XDG_DATA_HOME root OpenCode consumes, not its `opencode` child.
  */
@@ -160,10 +252,12 @@ export function resolveOarRuntimeEnvironment(
     LC_ALL: 'C'
   };
   const env: Record<string, string> = { ...baseEnv, ...mergedExtra, PATH: pathEnv, HOME: home, TMPDIR: tmpDir };
+  applyOarProxyEnvironment(env, hostEnv, mergedExtra);
   // Strict non-secret allowlist for public login plans: base runtime keys plus
   // the explicit runtime state directory variable only. Host overrides (which
   // may carry provider API keys/tokens such as COPILOT_GITHUB_TOKEN or
-  // HF_TOKEN) are never copied into `loginEnv`.
+  // HF_TOKEN) and proxy URLs (which may embed user:pass credentials) are never
+  // copied into `loginEnv`.
   const loginEnv: Record<string, string> = { ...baseEnv };
 
   if (kind === 'opencode') {

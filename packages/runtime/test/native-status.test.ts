@@ -485,6 +485,8 @@ describe('OAR native OpenCode account metadata', () => {
       dataRoot: path.join(root, 'runtime'),
       authorizer: authorizer(),
       nativeDataDirectory: nativeData(root),
+      homeDirectory: root,
+      hostEnv: { HOME: root },
       oarAdapter: mockAdapter({
         authStatus: vi.fn(async () => undefined),
         providers: vi.fn(async () => undefined),

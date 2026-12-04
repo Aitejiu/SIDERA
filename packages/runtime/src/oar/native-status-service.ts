@@ -45,10 +45,12 @@ import {
   type OarRuntimeEnvironmentOptions,
   type ResolvedOarRuntimeEnvironment
 } from './environment.js';
+import { verifyNoSymlinkPathChain } from './native-usage-sqlite-worker.js';
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const DEFAULT_STATUS_TIMEOUT_MS = 15_000;
+const MAX_OPENCODE_CONFIG_BYTES = 256 * 1024;
 
 export interface OarNativeStatusServiceOptions extends OarRuntimeEnvironmentOptions {
   readonly store: RuntimeStore;
@@ -182,6 +184,258 @@ function projectNativeModels(
     });
   }
   return [...unique.values()];
+}
+
+function stripJsoncComments(input: string): string | undefined {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  let i = 0;
+  while (i < input.length) {
+    const ch = input[i]!;
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && input[i + 1] === '/') {
+      i += 2;
+      while (i < input.length && input[i] !== '\n' && input[i] !== '\r') {
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && input[i + 1] === '*') {
+      const end = input.indexOf('*/', i + 2);
+      if (end === -1) return undefined;
+      out += ' ';
+      i = end + 2;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function stripJsonTrailingCommas(input: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  let lastNonWs = '';
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]!;
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+        lastNonWs = '"';
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (
+      ch === ',' &&
+      lastNonWs !== '' &&
+      lastNonWs !== ',' &&
+      lastNonWs !== '{' &&
+      lastNonWs !== '['
+    ) {
+      let lookahead = i + 1;
+      while (
+        lookahead < input.length &&
+        (input[lookahead] === ' ' ||
+          input[lookahead] === '\t' ||
+          input[lookahead] === '\n' ||
+          input[lookahead] === '\r')
+      ) {
+        lookahead += 1;
+      }
+      if (input[lookahead] === '}' || input[lookahead] === ']') {
+        continue;
+      }
+    }
+    out += ch;
+    if (ch !== ' ' && ch !== '\t' && ch !== '\n' && ch !== '\r') {
+      lastNonWs = ch;
+    }
+  }
+  return out;
+}
+
+interface OpenCodeDefaultModelRef {
+  readonly providerId: string;
+  readonly modelId: string;
+}
+
+function parseOpenCodeConfigDefaultModel(rawText: string): OpenCodeDefaultModelRef | undefined {
+  const withoutBom = rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText;
+  const withoutComments = stripJsoncComments(withoutBom);
+  if (withoutComments === undefined) return undefined;
+  const normalizedJson = stripJsonTrailingCommas(withoutComments);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(normalizedJson);
+  } catch {
+    return undefined;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return undefined;
+  }
+  if (!Object.prototype.hasOwnProperty.call(parsed, 'model')) {
+    return undefined;
+  }
+  const rawModel = (parsed as Record<string, unknown>).model;
+  if (typeof rawModel !== 'string') return undefined;
+  const trimmed = rawModel.trim();
+  const slash = trimmed.indexOf('/');
+  if (slash <= 0 || slash >= trimmed.length - 1) return undefined;
+  const providerId = trimmed.slice(0, slash).trim();
+  const modelId = trimmed.slice(slash + 1).trim();
+  if (providerId === '' || modelId === '') return undefined;
+  return { providerId, modelId };
+}
+
+async function readBoundedUtf8FileNoSymlink(
+  filePath: string,
+  maxBytes: number
+): Promise<string | undefined> {
+  const verified = verifyNoSymlinkPathChain(filePath, 'file');
+  if (!verified.ok || verified.size > maxBytes) {
+    return undefined;
+  }
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  let handle: fs.FileHandle | undefined;
+  try {
+    handle = await fs.open(filePath, flags);
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size > maxBytes) {
+      return undefined;
+    }
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    const readBuf = Buffer.allocUnsafe(Math.min(Math.max(stat.size, 1), maxBytes) + 1);
+    while (true) {
+      const { bytesRead } = await handle.read(readBuf, 0, readBuf.length, null);
+      if (bytesRead === 0) break;
+      totalBytes += bytesRead;
+      if (totalBytes > maxBytes) {
+        return undefined;
+      }
+      chunks.push(Buffer.from(readBuf.subarray(0, bytesRead)));
+    }
+    return Buffer.concat(chunks, totalBytes).toString('utf8');
+  } catch {
+    return undefined;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+function resolveOpenCodeConfigCandidates(
+  envInfo: ResolvedOarRuntimeEnvironment,
+  hostEnv: NodeJS.ProcessEnv
+): readonly string[] {
+  const pickAbsolutePath = (key: string): string | undefined => {
+    const raw = Object.prototype.hasOwnProperty.call(envInfo.env, key)
+      ? envInfo.env[key]
+      : hostEnv[key];
+    const trimmed = raw?.trim();
+    if (trimmed === undefined || trimmed === '' || !path.isAbsolute(trimmed)) {
+      return undefined;
+    }
+    return trimmed;
+  };
+
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const add = (candidatePath: string): void => {
+    const resolved = path.resolve(candidatePath);
+    if (seen.has(resolved)) return;
+    seen.add(resolved);
+    candidates.push(resolved);
+  };
+
+  const explicitConfig = pickAbsolutePath('OPENCODE_CONFIG');
+  if (explicitConfig !== undefined) {
+    add(explicitConfig);
+  }
+
+  const explicitConfigDir = pickAbsolutePath('OPENCODE_CONFIG_DIR');
+  if (explicitConfigDir !== undefined) {
+    add(path.join(explicitConfigDir, 'opencode.jsonc'));
+    add(path.join(explicitConfigDir, 'opencode.json'));
+  }
+
+  const xdgConfigHome = pickAbsolutePath('XDG_CONFIG_HOME');
+  const configBase = xdgConfigHome ?? path.join(envInfo.home, '.config');
+  add(path.join(configBase, 'opencode', 'opencode.jsonc'));
+  add(path.join(configBase, 'opencode', 'opencode.json'));
+
+  return candidates;
+}
+
+async function readOpenCodeConfiguredDefaultModel(
+  envInfo: ResolvedOarRuntimeEnvironment,
+  hostEnv: NodeJS.ProcessEnv
+): Promise<OpenCodeDefaultModelRef | undefined> {
+  const candidates = resolveOpenCodeConfigCandidates(envInfo, hostEnv);
+  for (const candidatePath of candidates) {
+    const rawText = await readBoundedUtf8FileNoSymlink(candidatePath, MAX_OPENCODE_CONFIG_BYTES);
+    if (rawText === undefined) continue;
+    const model = parseOpenCodeConfigDefaultModel(rawText);
+    if (model !== undefined) return model;
+  }
+  return undefined;
+}
+
+function applyOpenCodeDefaultModel(
+  models: readonly RuntimeNativeModel[],
+  configuredDefault: OpenCodeDefaultModelRef
+): RuntimeNativeModel[] {
+  const matchIndex = models.findIndex(
+    (model) =>
+      model.providerId === configuredDefault.providerId &&
+      model.modelId === configuredDefault.modelId
+  );
+  if (matchIndex === -1) return [...models];
+  const matched: RuntimeNativeModel = {
+    ...models[matchIndex]!,
+    isDefault: true
+  };
+  const rest: RuntimeNativeModel[] = [];
+  for (let i = 0; i < models.length; i += 1) {
+    if (i === matchIndex) continue;
+    const item = models[i]!;
+    if (item.isDefault) {
+      const { isDefault: _ignored, ...withoutDefault } = item;
+      rest.push(withoutDefault);
+    } else {
+      rest.push(item);
+    }
+  }
+  return [matched, ...rest];
 }
 
 function storePrefixFor(envInfo: ResolvedOarRuntimeEnvironment): Readonly<Record<string, string>> | undefined {
@@ -761,7 +1015,16 @@ export class OarNativeStatusService implements RuntimeNativeStatusService {
             ? undefined
             : sanitizeAccountUsage(rawAccountUsage);
 
-      const models = projectNativeModels(listModels, catalog);
+      let models = projectNativeModels(listModels, catalog);
+      if (kind === 'opencode' && models.length > 0) {
+        const configuredDefault = await readOpenCodeConfiguredDefaultModel(
+          envInfo,
+          this.#options.hostEnv ?? process.env
+        );
+        if (configuredDefault !== undefined) {
+          models = applyOpenCodeDefaultModel(models, configuredDefault);
+        }
+      }
       const auth = mapNativeAuth({
         kind,
         catalog,
