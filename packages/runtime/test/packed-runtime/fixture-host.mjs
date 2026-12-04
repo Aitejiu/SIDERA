@@ -19,6 +19,7 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { Worker } from 'node:worker_threads';
 
 import {
   DenyAllRuntimeAuthorizer,
@@ -957,6 +958,50 @@ async function syncAndNativeUsageRun() {
   const ocDbShaBefore = sha256File(ocDbPath);
   const ocWalShaBefore = sha256File(ocWalPath);
 
+  // RUX3-07: Verify that an ordinary host Node Worker importing the packed @workbench/runtime
+  // (even with colliding workerData fields matching OpenCode SQLite scanner keys) emits ZERO
+  // unexpected messages to parentPort and never opens opencode.db or creates -shm.
+  const runtimeEntryUrl = import.meta.resolve('@workbench/runtime');
+  const collidingHostData = {
+    dbPath: ocDbPath,
+    scanStartMs: 0,
+    maxSnapshotBytes: 64 * 1024 * 1024
+  };
+  const hostWorkerImportCheck = await new Promise((resolve, reject) => {
+    const messages = [];
+    const w = new Worker(
+      `import { parentPort, workerData } from 'node:worker_threads';
+       const rt = await import(${JSON.stringify(runtimeEntryUrl)});
+       parentPort.postMessage({
+         hostReady: true,
+         contractVersion: rt.WORKBENCH_CONTRACT_VERSION,
+         seenDbPath: workerData.dbPath
+       });`,
+      { eval: true, workerData: collidingHostData }
+    );
+    w.on('message', (msg) => messages.push(msg));
+    w.once('error', reject);
+    w.once('exit', (exitCode) => resolve({ exitCode, messages }));
+  });
+  const ocDirEntriesAfterHostWorker = readdirSync(opencodeDir).sort();
+  if (
+    hostWorkerImportCheck.exitCode !== 0 ||
+    hostWorkerImportCheck.messages.length !== 1 ||
+    hostWorkerImportCheck.messages[0]?.hostReady !== true ||
+    hostWorkerImportCheck.messages[0]?.contractVersion !== WORKBENCH_CONTRACT_VERSION ||
+    hostWorkerImportCheck.messages[0]?.seenDbPath !== ocDbPath ||
+    JSON.stringify(ocDirEntriesAfterHostWorker) !== JSON.stringify(['opencode.db', 'opencode.db-wal']) ||
+    sha256File(ocDbPath) !== ocDbShaBefore ||
+    sha256File(ocWalPath) !== ocWalShaBefore
+  ) {
+    throw new Error(
+      `Host Worker import safety check (RUX3-07) failed: ${JSON.stringify({
+        hostWorkerImportCheck,
+        ocDirEntriesAfterHostWorker
+      })}`
+    );
+  }
+
   const { db } = openDatabase(path.join(base, 'runtime.sqlite'));
   const runtime = createRuntimeModule({
     database: db,
@@ -1066,6 +1111,11 @@ async function syncAndNativeUsageRun() {
     result.syncAndNativeUsage = {
       syncedCount: syncRes.installations.length,
       warningsCount: syncRes.warnings.length,
+      hostWorkerImportSafe: {
+        exitCode: hostWorkerImportCheck.exitCode,
+        messageCount: hostWorkerImportCheck.messages.length,
+        messages: hostWorkerImportCheck.messages
+      },
       nativeUsage: ocUsage.nativeUsage,
       antigravityNativeUsage: agyUsage.nativeUsage,
       walOnlyNoShmVerified: true,

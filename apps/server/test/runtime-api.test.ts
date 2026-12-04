@@ -15,6 +15,7 @@ import { ForegroundTerminalLoginHost } from '../src/login-host.js';
 import { launchWorkbench } from '../src/main.js';
 import type { CredentialRef, SecretStore } from '@workbench/catalog';
 import {
+  NativeHistoricalUsageCache,
   OarNativeStatusService,
   RuntimeModuleError,
   RuntimeStore,
@@ -2657,7 +2658,7 @@ rl.on('line', (line) => {
     const ocDbPath = path.join(homeDir, '.local', 'share', 'opencode', 'opencode.db');
     mkdirSync(path.dirname(ocDbPath), { recursive: true });
     const nowMs = Date.now();
-    const rowCount = 12_000;
+    const rowCount = 25_000;
     const ocDb = new DatabaseSync(ocDbPath);
     try {
       ocDb.exec(`
@@ -2673,7 +2674,7 @@ rl.on('line', (line) => {
       const ins = ocDb.prepare(
         'INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)'
       );
-      const pad = 'x'.repeat(256);
+      const pad = 'x'.repeat(512);
       for (let i = 0; i < rowCount; i += 1) {
         const ts = nowMs - (i % 60) * 86_400_000;
         ins.run(
@@ -2696,42 +2697,86 @@ rl.on('line', (line) => {
       ocDb.close();
     }
 
-    const launched = await launchWorkbench({
-      dataDir: temporaryDirectory(),
-      host: '127.0.0.1',
-      port: 0,
-      autoSyncRuntimesOnStart: false,
-      runtimeNativeHistoricalUsage: { enabled: true, homeDir, env: {} }
+    let observedCache: NativeHistoricalUsageCache | undefined;
+    let resolveScanStarted!: () => void;
+    const scanStartedPromise = new Promise<void>((resolve) => {
+      resolveScanStarted = resolve;
     });
-    openApps.push(launched);
+    const origRunScan = NativeHistoricalUsageCache.prototype.runOpenCodeSqliteScan;
+    const runScanSpy = vi
+      .spyOn(NativeHistoricalUsageCache.prototype, 'runOpenCodeSqliteScan')
+      .mockImplementation(function (
+        this: NativeHistoricalUsageCache,
+        fingerprint,
+        horizonStartMs,
+        maxSnapshotBytes,
+        runner
+      ) {
+        observedCache = this;
+        return origRunScan.call(
+          this,
+          fingerprint,
+          horizonStartMs,
+          maxSnapshotBytes,
+          (registerWorker, unregisterWorker, onScanStarted, onScanCompleted) =>
+            runner(
+              registerWorker,
+              unregisterWorker,
+              () => {
+                onScanStarted();
+                resolveScanStarted();
+              },
+              onScanCompleted
+            )
+        );
+      });
 
-    const address = launched.app.server.address();
-    expect(address && typeof address === 'object').toBe(true);
-    const baseUrl = `http://127.0.0.1:${(address as { port: number }).port}`;
+    try {
+      const launched = await launchWorkbench({
+        dataDir: temporaryDirectory(),
+        host: '127.0.0.1',
+        port: 0,
+        autoSyncRuntimesOnStart: false,
+        runtimeNativeHistoricalUsage: { enabled: true, homeDir, env: {} }
+      });
+      openApps.push(launched);
 
-    let usageFinishedAt = 0;
-    let healthFinishedAt = 0;
-    const usagePromise = fetch(`${baseUrl}/api/runtimes/kinds/opencode/usage?days=90`).then(
-      async (res) => {
-        const body = (await res.json()) as { data: { totals: { totalTokens: number } } };
-        usageFinishedAt = performance.now();
-        return { status: res.status, body };
-      }
-    );
-    // Give the cold usage request a tiny head start so its worker thread is actively scanning SQLite
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    const healthStart = performance.now();
-    const healthRes = await fetch(`${baseUrl}/api/health`);
-    healthFinishedAt = performance.now();
-    const healthLatencyMs = healthFinishedAt - healthStart;
+      const address = launched.app.server.address();
+      expect(address && typeof address === 'object').toBe(true);
+      const baseUrl = `http://127.0.0.1:${(address as { port: number }).port}`;
 
-    const usageResult = await usagePromise;
-    expect(healthRes.status).toBe(200);
-    expect(usageResult.status).toBe(200);
-    expect(usageResult.body.data.totals.totalTokens).toBe(rowCount * 120);
-    // /api/health finished quickly and strictly before the cold worker scan completed!
-    expect(healthFinishedAt).toBeLessThan(usageFinishedAt);
-    expect(healthLatencyMs).toBeLessThan(200);
+      const usagePromise = fetch(`${baseUrl}/api/runtimes/kinds/opencode/usage?days=90`).then(
+        async (res) => {
+          const body = (await res.json()) as { data: { totals: { totalTokens: number } } };
+          return { status: res.status, body };
+        }
+      );
+
+      // Wait deterministically until the worker thread reports phase='started' before scanOpenCodeSqliteCandidates
+      await scanStartedPromise;
+      expect(observedCache).toBeDefined();
+      const statsBeforeHealth = observedCache!.getStats();
+      expect(statsBeforeHealth.sqliteScansStarted).toBeGreaterThanOrEqual(1);
+      expect(statsBeforeHealth.sqliteScansCompleted).toBe(0);
+
+      // Fire /api/health while the SQLite worker scan is actively running and assert exact overlap on 200 OK
+      const healthStart = performance.now();
+      const healthRes = await fetch(`${baseUrl}/api/health`);
+      const healthLatencyMs = performance.now() - healthStart;
+      const statsAtHealthReturn = observedCache!.getStats();
+      expect(healthRes.status).toBe(200);
+      expect(statsAtHealthReturn.sqliteScansStarted).toBeGreaterThanOrEqual(1);
+      expect(statsAtHealthReturn.sqliteScansCompleted).toBe(0);
+      expect(healthLatencyMs).toBeLessThan(200);
+
+      // Finally wait for the cold worker scan HTTP request to complete and verify completion counter + exact tokens
+      const usageResult = await usagePromise;
+      expect(usageResult.status).toBe(200);
+      expect(usageResult.body.data.totals.totalTokens).toBe(rowCount * 120);
+      expect(observedCache!.getStats().sqliteScansCompleted).toBeGreaterThanOrEqual(1);
+    } finally {
+      runScanSpy.mockRestore();
+    }
   });
 
   it('RUX3-06: direct workbench.app.close() sets closing in preClose to halt remaining brand warm-up while an HTTP request is still in flight', async () => {

@@ -66,6 +66,9 @@ const setPreferredFn: (kind: string, runtimeId: string) => Promise<void> =
   module.installations.setPreferred.bind(module.installations);
 const resolvedPreferred = resolvePreferredRuntimeInstallation('codex', []);
 const usageCache = new NativeHistoricalUsageCache();
+const usageCacheStats = usageCache.getStats();
+const sqliteScansStartedCount: number = usageCacheStats.sqliteScansStarted;
+const sqliteScansCompletedCount: number = usageCacheStats.sqliteScansCompleted;
 const supportedNativeKindsCount: number = NATIVE_HISTORICAL_USAGE_KINDS.length;
 usageCache.close();
 const validatedSkill = validateSkillPackage({
@@ -98,6 +101,8 @@ void syncDiscoveredFn;
 void getPreferencesFn;
 void setPreferredFn;
 void resolvedPreferred;
+void sqliteScansStartedCount;
+void sqliteScansCompletedCount;
 console.log(JSON.stringify({
   version,
   schemaVersion,

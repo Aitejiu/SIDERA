@@ -72,6 +72,22 @@ export const MAX_SQLITE_SESSION_ROWS = 50_000;
 export const MAX_SQLITE_WAL_SNAPSHOT_BYTES = 64 * 1024 * 1024;
 export const MAX_SQLITE_IMMUTABLE_DB_BYTES = 4 * 1024 * 1024 * 1024;
 const MAX_SQLITE_SNAPSHOT_ATTEMPTS = 3;
+export const OPENCODE_SQLITE_WORKER_MARKER = '__agent_workbench_opencode_sqlite_worker_v1__';
+
+export interface OpenCodeSqliteWorkerInput {
+  readonly marker: typeof OPENCODE_SQLITE_WORKER_MARKER;
+  readonly dbPath: string;
+  readonly scanStartMs: number;
+  readonly maxSnapshotBytes: number;
+}
+
+export type OpenCodeSqliteWorkerMessage =
+  | { readonly marker: typeof OPENCODE_SQLITE_WORKER_MARKER; readonly phase: 'started' }
+  | {
+      readonly marker: typeof OPENCODE_SQLITE_WORKER_MARKER;
+      readonly phase: 'result';
+      readonly result: OpenCodeSqliteScanResult;
+    };
 
 const OPENCODE_META_JSON_SELECT =
   "CASE WHEN typeof(data) = 'text' AND json_valid(data) THEN json_object(" +
@@ -278,10 +294,15 @@ function normalizeDarwinSystemAlias(targetPath: string): string {
  * Verifies via `lstat` that every ancestor component from the filesystem root
  * down to `targetPath` is a real, non-symlink directory, and that `targetPath`
  * itself is a non-symlink entry of `expectedKind`.
+ *
+ * When `verifiedDirs` is supplied (scoped strictly to a single read call, never
+ * shared across queries), already-verified ancestor directories are not re-`lstat`ed
+ * repeatedly, while the leaf target itself is always freshly `lstat`ed.
  */
 export function verifyNoSymlinkPathChain(
   targetPath: string,
-  expectedKind: 'file' | 'directory'
+  expectedKind: 'file' | 'directory',
+  verifiedDirs?: Set<string>
 ): PathChainVerification {
   const fail = { ok: false, size: 0, mtimeMs: 0, ino: 0 } as const;
   if (!path.isAbsolute(targetPath)) return fail;
@@ -296,6 +317,7 @@ export function verifyNoSymlinkPathChain(
     try {
       const rootStat = fsSync.lstatSync(parsed.root);
       if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return fail;
+      verifiedDirs?.add(parsed.root);
       return { ok: true, size: rootStat.size, mtimeMs: rootStat.mtimeMs, ino: rootStat.ino };
     } catch {
       return fail;
@@ -306,11 +328,17 @@ export function verifyNoSymlinkPathChain(
   let lastStat: Stats | undefined;
   for (let i = 0; i < relativeSegments.length; i += 1) {
     current = path.join(current, relativeSegments[i]!);
+    const isLast = i === relativeSegments.length - 1;
+    if (!isLast && verifiedDirs?.has(current)) {
+      continue;
+    }
     try {
       const stat = fsSync.lstatSync(current);
       if (stat.isSymbolicLink()) return fail;
-      const isLast = i === relativeSegments.length - 1;
-      if (!isLast && !stat.isDirectory()) return fail;
+      if (!isLast) {
+        if (!stat.isDirectory()) return fail;
+        verifiedDirs?.add(current);
+      }
       lastStat = stat;
     } catch {
       return fail;
@@ -319,7 +347,10 @@ export function verifyNoSymlinkPathChain(
 
   if (lastStat === undefined) return fail;
   if (expectedKind === 'file' && !lastStat.isFile()) return fail;
-  if (expectedKind === 'directory' && !lastStat.isDirectory()) return fail;
+  if (expectedKind === 'directory') {
+    if (!lastStat.isDirectory()) return fail;
+    verifiedDirs?.add(current);
+  }
   return { ok: true, size: lastStat.size, mtimeMs: lastStat.mtimeMs, ino: lastStat.ino };
 }
 
@@ -1118,7 +1149,6 @@ export function selectOpenCodeSqliteRecordsForWindow(
   const records: NativeHistoricalUsageRecord[] = [];
   const countedMessageIds = new Set<string>();
   const sessionsAfterLayer12 = new Set<string>();
-  const sessionsAfterLayer123 = new Set<string>();
   const sessionsAfterSession = new Set<string>();
   const windowSqliteSessionIds = new Set<string>();
 
@@ -1133,7 +1163,6 @@ export function selectOpenCodeSqliteRecordsForWindow(
     records.push(item.record);
     if (item.messageId !== undefined) countedMessageIds.add(item.messageId);
     sessionsAfterLayer12.add(item.record.sessionId);
-    sessionsAfterLayer123.add(item.record.sessionId);
     sessionsAfterSession.add(item.record.sessionId);
     windowSqliteSessionIds.add(item.record.sessionId);
   }
@@ -1144,7 +1173,6 @@ export function selectOpenCodeSqliteRecordsForWindow(
     if (item.messageId !== undefined && countedMessageIds.has(item.messageId)) continue;
     records.push(item.record);
     sessionsAfterLayer12.add(item.record.sessionId);
-    sessionsAfterLayer123.add(item.record.sessionId);
     sessionsAfterSession.add(item.record.sessionId);
     windowSqliteSessionIds.add(item.record.sessionId);
   }
@@ -1154,7 +1182,6 @@ export function selectOpenCodeSqliteRecordsForWindow(
     if (item.layer !== 'session_message' || !matchesWindow(item.record)) continue;
     if (sessionsAfterLayer12.has(item.record.sessionId)) continue;
     records.push(item.record);
-    sessionsAfterLayer123.add(item.record.sessionId);
     sessionsAfterSession.add(item.record.sessionId);
     windowSqliteSessionIds.add(item.record.sessionId);
   }
@@ -1179,23 +1206,40 @@ export function selectOpenCodeSqliteRecordsForWindow(
   return { records, windowSqliteSessionIds };
 }
 
-interface SqliteWorkerInput {
-  readonly dbPath: string;
-  readonly scanStartMs: number;
-  readonly maxSnapshotBytes: number;
+function isOpenCodeSqliteWorkerInput(value: unknown): value is OpenCodeSqliteWorkerInput {
+  return (
+    isPlainRecord(value) &&
+    value.marker === OPENCODE_SQLITE_WORKER_MARKER &&
+    typeof value.dbPath === 'string' &&
+    typeof value.scanStartMs === 'number' &&
+    Number.isFinite(value.scanStartMs) &&
+    typeof value.maxSnapshotBytes === 'number' &&
+    Number.isFinite(value.maxSnapshotBytes)
+  );
 }
 
-if (!isMainThread && parentPort !== null) {
-  const input = workerData as SqliteWorkerInput;
+if (!isMainThread && parentPort !== null && isOpenCodeSqliteWorkerInput(workerData)) {
+  parentPort.postMessage({
+    marker: OPENCODE_SQLITE_WORKER_MARKER,
+    phase: 'started'
+  } satisfies OpenCodeSqliteWorkerMessage);
   try {
     const result = scanOpenCodeSqliteCandidates(
-      input.dbPath,
-      input.scanStartMs,
+      workerData.dbPath,
+      workerData.scanStartMs,
       undefined,
-      input.maxSnapshotBytes
+      workerData.maxSnapshotBytes
     );
-    parentPort.postMessage(result);
+    parentPort.postMessage({
+      marker: OPENCODE_SQLITE_WORKER_MARKER,
+      phase: 'result',
+      result
+    } satisfies OpenCodeSqliteWorkerMessage);
   } catch {
-    parentPort.postMessage({ ok: false, candidates: [] } satisfies OpenCodeSqliteScanResult);
+    parentPort.postMessage({
+      marker: OPENCODE_SQLITE_WORKER_MARKER,
+      phase: 'result',
+      result: { ok: false, candidates: [] }
+    } satisfies OpenCodeSqliteWorkerMessage);
   }
 }

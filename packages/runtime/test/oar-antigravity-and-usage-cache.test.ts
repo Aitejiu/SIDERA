@@ -22,6 +22,9 @@ import {
   createRuntimeModule,
   readNativeHistoricalUsage,
   runtimeMigrations,
+  type OpenCodeSqliteCandidateRecord,
+  type OpenCodeSqliteFingerprint,
+  type OpenCodeSqliteScanResult,
   type RuntimeDatabase
 } from '../src/index.js';
 import {
@@ -1625,6 +1628,219 @@ describe('RUX-3 Antigravity native usage reader & incremental fingerprint cache'
         // ignore
       }
       cache.close();
+    }
+  });
+
+  it('RUX3-07: ordinary host Node Worker importing runtime or worker module emits zero side-effect messages and never opens DB even with colliding workerData', async () => {
+    const homeDir = trackedDir('workbench-rux3-r3-07-');
+    const nowMs = Date.parse('2026-12-04T12:00:00.000Z');
+    const day2Ms = Date.parse('2026-12-02T12:00:00.000Z');
+    const opencodeDbPath = path.join(homeDir, '.local', 'share', 'opencode', 'opencode.db');
+    createOpenCodeMessageDb(
+      opencodeDbPath,
+      [{ id: 'm-07', sessionId: 's-07', createdMs: day2Ms, input: 300, output: 100 }],
+      false
+    );
+
+    const workerModuleUrl = new URL('../src/oar/native-usage-sqlite-worker.ts', import.meta.url).href;
+    const runHostWorker = (hostWorkerData: unknown) =>
+      new Promise<{ readonly exitCode: number; readonly messages: readonly unknown[] }>(
+        (resolve, reject) => {
+          const messages: unknown[] = [];
+          const w = new workerThreads.Worker(
+            `import { parentPort, workerData } from 'node:worker_threads';
+             const mod = await import(${JSON.stringify(workerModuleUrl)});
+             parentPort.postMessage({
+               hostReady: true,
+               hasHelper: typeof mod.selectOpenCodeSqliteRecordsForWindow === 'function',
+               seenWorkerData: workerData
+             });`,
+            { eval: true, workerData: hostWorkerData }
+          );
+          w.on('message', (msg) => messages.push(msg));
+          w.once('error', reject);
+          w.once('exit', (exitCode) => resolve({ exitCode, messages }));
+        }
+      );
+
+    // Case A: host Worker with colliding workerData fields (dbPath, scanStartMs, maxSnapshotBytes) but NO internal marker
+    const collidingData = {
+      dbPath: opencodeDbPath,
+      scanStartMs: 0,
+      maxSnapshotBytes: 64 * 1024 * 1024
+    };
+    const hostResultA = await runHostWorker(collidingData);
+    expect(hostResultA.exitCode).toBe(0);
+    expect(hostResultA.messages).toEqual([
+      { hostReady: true, hasHelper: true, seenWorkerData: collidingData }
+    ]);
+
+    // Case B: host Worker with undefined workerData
+    const hostResultB = await runHostWorker(undefined);
+    expect(hostResultB.exitCode).toBe(0);
+    expect(hostResultB.messages).toEqual([
+      { hostReady: true, hasHelper: true, seenWorkerData: undefined }
+    ]);
+
+    // Case C: dedicated internal OpenCode SQLite worker scan still executes normally and tracks started/completed stats
+    const cache = new NativeHistoricalUsageCache();
+    try {
+      const records = await readOpenCodeHistoricalUsage({
+        kind: 'opencode',
+        windowStartMs: Date.parse('2026-11-05T00:00:00.000Z'),
+        windowEndMs: nowMs,
+        knownWorkbenchSessionIds: new Set(),
+        homeDir,
+        env: {},
+        cache,
+        cacheHorizonStartMs: Date.parse('2026-09-06T00:00:00.000Z')
+      });
+      expect(records).toHaveLength(1);
+      expect(records[0]!.inputTokens + records[0]!.outputTokens).toBe(400);
+      expect(cache.getStats().sqliteWorkerSpawns).toBe(1);
+      expect(cache.getStats().sqliteScansStarted).toBe(1);
+      expect(cache.getStats().sqliteScansCompleted).toBe(1);
+    } finally {
+      cache.close();
+    }
+  });
+
+  it('RUX3-08: monotonic scanSeq prevents narrow horizon downgrade, stale fingerprint overwrite, and late failure deletion', async () => {
+    const dbPath = path.join(trackedDir('workbench-rux3-r3-08-'), 'opencode.db');
+    const maxSnap = 64 * 1024 * 1024;
+    const nowMs = Date.parse('2026-12-04T12:00:00.000Z');
+    const horizon90 = nowMs - 90 * 86_400_000;
+    const horizon365 = nowMs - 365 * 86_400_000;
+
+    const makeFp = (mtimeMs: number, size: number): OpenCodeSqliteFingerprint => ({
+      dbPath,
+      mode: 'snapshot',
+      dbMtimeMs: mtimeMs,
+      dbSize: size,
+      dbIno: 101,
+      walPresent: false,
+      walMtimeMs: 0,
+      walSize: 0,
+      walIno: 0
+    });
+    const makeCandidate = (id: string, ts: number, input: number): OpenCodeSqliteCandidateRecord => ({
+      layer: 'message',
+      messageId: id,
+      record: {
+        sessionId: `sess-${id}`,
+        timestampMs: ts,
+        providerId: 'opencode-go',
+        modelId: 'deepseek-v4.1-flash',
+        inputTokens: input,
+        outputTokens: 10,
+        reasoningTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0
+      }
+    });
+    const deferred = () => {
+      let resolve!: (value: OpenCodeSqliteScanResult) => void;
+      const promise = new Promise<OpenCodeSqliteScanResult>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+
+    const fp1 = makeFp(1_000, 4096);
+    const fp2 = makeFp(2_000, 8192);
+    const cand90 = [makeCandidate('m-90', nowMs - 10 * 86_400_000, 100)];
+    const cand365 = [
+      makeCandidate('m-90', nowMs - 10 * 86_400_000, 100),
+      makeCandidate('m-200', nowMs - 200 * 86_400_000, 500)
+    ];
+    const candFp2 = [makeCandidate('m-fp2', nowMs - 1_000, 900)];
+
+    // 1. Same fingerprint: concurrent 365d + 90d where 365d finishes first and 90d finishes second
+    //    -> 365d cache must NOT be downgraded to 90d (subsequent 365d lookup hits cache with 0 rescan)
+    const cache1 = new NativeHistoricalUsageCache();
+    try {
+      const d365 = deferred();
+      const d90 = deferred();
+      const p365 = cache1.runOpenCodeSqliteScan(fp1, horizon365, maxSnap, () => d365.promise);
+      const p90 = cache1.runOpenCodeSqliteScan(fp1, horizon90, maxSnap, () => d90.promise);
+
+      d365.resolve({ ok: true, candidates: cand365 });
+      await p365;
+      d90.resolve({ ok: true, candidates: cand90 });
+      await p90;
+
+      const hit365 = cache1.getOpenCodeSqlite(dbPath, fp1, horizon365, maxSnap);
+      expect(hit365).toBeDefined();
+      expect(hit365!.horizonStartMs).toBe(horizon365);
+      expect(hit365!.candidates).toEqual(cand365);
+      expect(cache1.getStats().sqliteHits).toBe(1);
+    } finally {
+      cache1.close();
+    }
+
+    // 2. Different fingerprints F1 (older) vs F2 (newer): F2 succeeds first, then late F1 FAILS
+    //    -> F2 cache must remain intact and NOT be deleted
+    const cache2 = new NativeHistoricalUsageCache();
+    try {
+      const dF1 = deferred();
+      const dF2 = deferred();
+      const pF1 = cache2.runOpenCodeSqliteScan(fp1, horizon90, maxSnap, () => dF1.promise);
+      const pF2 = cache2.runOpenCodeSqliteScan(fp2, horizon90, maxSnap, () => dF2.promise);
+
+      dF2.resolve({ ok: true, candidates: candFp2 });
+      await pF2;
+      dF1.resolve({ ok: false, candidates: [] });
+      await pF1;
+
+      const hitF2 = cache2.getOpenCodeSqlite(dbPath, fp2, horizon90, maxSnap);
+      expect(hitF2).toBeDefined();
+      expect(hitF2!.candidates).toEqual(candFp2);
+    } finally {
+      cache2.close();
+    }
+
+    // 3. Different fingerprints F1 (older) vs F2 (newer): F2 succeeds first, then late F1 SUCCEEDS
+    //    -> F2 cache must remain intact and NOT be overwritten by stale F1
+    const cache3 = new NativeHistoricalUsageCache();
+    try {
+      const dF1 = deferred();
+      const dF2 = deferred();
+      const pF1 = cache3.runOpenCodeSqliteScan(fp1, horizon90, maxSnap, () => dF1.promise);
+      const pF2 = cache3.runOpenCodeSqliteScan(fp2, horizon90, maxSnap, () => dF2.promise);
+
+      dF2.resolve({ ok: true, candidates: candFp2 });
+      await pF2;
+      dF1.resolve({ ok: true, candidates: cand90 });
+      await pF1;
+
+      const hitF2 = cache3.getOpenCodeSqlite(dbPath, fp2, horizon90, maxSnap);
+      expect(hitF2).toBeDefined();
+      expect(hitF2!.candidates).toEqual(candFp2);
+    } finally {
+      cache3.close();
+    }
+
+    // 4. Same fingerprint valid 90d cache preserved if a wider 365d scan fails transiently;
+    //    newer fingerprint F2 failure DOES evict stale F1 cache
+    const cache4 = new NativeHistoricalUsageCache();
+    try {
+      await cache4.runOpenCodeSqliteScan(fp1, horizon90, maxSnap, async () => ({
+        ok: true,
+        candidates: cand90
+      }));
+      await cache4.runOpenCodeSqliteScan(fp1, horizon365, maxSnap, async () => ({
+        ok: false,
+        candidates: []
+      }));
+      expect(cache4.getOpenCodeSqlite(dbPath, fp1, horizon90, maxSnap)?.candidates).toEqual(cand90);
+
+      await cache4.runOpenCodeSqliteScan(fp2, horizon90, maxSnap, async () => ({
+        ok: false,
+        candidates: []
+      }));
+      expect(cache4.getStats().cachedOpenCodeDbs).toBe(0);
+    } finally {
+      cache4.close();
     }
   });
 });
