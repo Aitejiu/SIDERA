@@ -17,7 +17,7 @@
 
 ### 环境要求
 
-- **Node.js `>= 24`** 与 **npm**（已在 Node 24 / npm 11 验证）。
+- **Node.js `>= 24.16.0`**（Node 24 LTS）与 **npm**（已在 Node 24.19 / npm 11 验证）。
 - **macOS 从源码构建**需要 Xcode Command Line Tools（可运行 `xcrun --find clang` 检查，用于编译本机进程身份观测辅助程序与原生依赖）。
 - **使用交互终端（`/terminals`）**需要本机已安装 `hc`（`herdr-core`）及 Codex CLI；工作台默认按 `WORKBENCH_HERDR_CORE_PATH` → `~/.local/bin/hc` → `PATH` 顺序定位可执行文件，不会扫描或接管开发者自己正在使用的 Herdr 终端。
 

@@ -59,6 +59,14 @@ const MAX_SQLITE_MESSAGE_ROWS = 50_000;
 const MAX_SQLITE_PART_ROWS = 100_000;
 const MAX_SQLITE_SESSION_ROWS = 50_000;
 const MAX_SQLITE_WAL_SNAPSHOT_BYTES = 64 * 1024 * 1024;
+const MAX_SQLITE_SNAPSHOT_ATTEMPTS = 3;
+
+export type SqliteSnapshotReadPhase = 'wal1' | 'main1' | 'main2' | 'wal2';
+export type SqliteSnapshotReadBytes = (
+  filePath: string,
+  phase: SqliteSnapshotReadPhase,
+  attempt: number
+) => Buffer;
 
 interface NormalizedTokenCounts {
   readonly inputTokens: number;
@@ -286,18 +294,17 @@ function walChecksum(
   return [s0, s1];
 }
 
-/**
- * Pure-memory SQLite WAL frame validator and merger (per https://sqlite.org/walformat.html).
- * Applies only valid committed transactions (`dbPages > 0`) onto `mainBuf` and patches the
- * SQLite file header format versions from WAL (`2`) to rollback (`1`) so the merged buffer
- * can be queried via `DatabaseSync(':memory:').deserialize(...)` with zero filesystem writes
- * and zero `-shm` creation in the native CLI directory.
- */
-function mergeWalIntoMemory(
-  mainBuf: Buffer,
-  walBuf: Buffer,
-  maxOutputBytes: number
-): Buffer | null {
+interface WalHeaderInfo {
+  readonly magic: number;
+  readonly bigEndian: boolean;
+  readonly pageSize: number;
+  readonly checkpointSeq: number;
+  readonly salt1: number;
+  readonly salt2: number;
+  readonly headerChecksum: readonly [number, number];
+}
+
+function parseWalHeader(walBuf: Buffer): WalHeaderInfo | null {
   if (walBuf.length < 32) return null;
   const magic = walBuf.readUInt32BE(0);
   if (magic !== 0x377f0682 && magic !== 0x377f0683) return null;
@@ -306,15 +313,38 @@ function mergeWalIntoMemory(
   if (formatVersion !== 3007000) return null;
   const pageSize = walBuf.readUInt32BE(8);
   if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) !== 0) return null;
-
+  const checkpointSeq = walBuf.readUInt32BE(12);
   const salt1 = walBuf.readUInt32BE(16);
   const salt2 = walBuf.readUInt32BE(20);
   const hdrCk0 = walBuf.readUInt32BE(24);
   const hdrCk1 = walBuf.readUInt32BE(28);
-  const computedHdrCk = walChecksum(walBuf, 0, 24, bigEndian, [0, 0]);
-  if (computedHdrCk[0] !== hdrCk0 || computedHdrCk[1] !== hdrCk1) return null;
+  const headerChecksum = walChecksum(walBuf, 0, 24, bigEndian, [0, 0]);
+  if (headerChecksum[0] !== hdrCk0 || headerChecksum[1] !== hdrCk1) return null;
+  return { magic, bigEndian, pageSize, checkpointSeq, salt1, salt2, headerChecksum };
+}
 
-  let cksum: readonly [number, number] = computedHdrCk;
+type WalMergeResult =
+  | { readonly kind: 'merged'; readonly buffer: Buffer }
+  | { readonly kind: 'no_committed_frames' }
+  | { readonly kind: 'invalid' };
+
+/**
+ * Pure-memory SQLite WAL frame validator and merger (per https://sqlite.org/walformat.html).
+ * Applies only valid committed transactions (`dbPages > 0`) onto `mainBuf` and patches the
+ * SQLite file header format versions from WAL (`2`) to rollback (`1`) so the merged buffer
+ * can be queried via `DatabaseSync(':memory:').deserialize(...)` (Node >= 24.16.0) with zero
+ * filesystem writes and zero `-shm` creation in the native CLI directory.
+ */
+function mergeWalIntoMemory(
+  mainBuf: Buffer,
+  walBuf: Buffer,
+  maxOutputBytes: number
+): WalMergeResult {
+  const header = parseWalHeader(walBuf);
+  if (header === null) return { kind: 'invalid' };
+
+  const { bigEndian, pageSize, salt1, salt2 } = header;
+  let cksum: readonly [number, number] = header.headerChecksum;
   const frameSize = 24 + pageSize;
   const committedPages = new Map<number, number>();
   let pending: Array<{ readonly pgno: number; readonly payloadOffset: number }> = [];
@@ -349,10 +379,10 @@ function mergeWalIntoMemory(
     }
   }
 
-  if (committedDbPages <= 0) return null;
+  if (committedDbPages <= 0) return { kind: 'no_committed_frames' };
   const targetBytes = committedDbPages * pageSize;
-  if (!Number.isSafeInteger(targetBytes) || targetBytes < 100 || targetBytes > maxOutputBytes) {
-    return null;
+  if (targetBytes > maxOutputBytes) {
+    return { kind: 'invalid' };
   }
 
   const merged = Buffer.alloc(targetBytes);
@@ -365,40 +395,160 @@ function mergeWalIntoMemory(
     }
   }
 
-  if (merged.subarray(0, 16).toString('utf8') !== 'SQLite format 3\0') return null;
+  if (merged.subarray(0, 16).toString('utf8') !== 'SQLite format 3\0') {
+    return { kind: 'invalid' };
+  }
   if (merged[18] === 2) merged[18] = 1;
   if (merged[19] === 2) merged[19] = 1;
   merged.writeUInt32BE(committedDbPages, 28);
   merged.writeUInt32BE(merged.readUInt32BE(24), 92);
-  return merged;
+  return { kind: 'merged', buffer: merged };
 }
 
-function openOpenCodeSqliteReadOnly(dbPath: string, dbSize: number): DatabaseSync | undefined {
-  const walPath = `${dbPath}-wal`;
-  const walCheck = verifyNoSymlinkPathChain(walPath, 'file');
-  if (walCheck.ok && walCheck.size > 0 && dbSize + walCheck.size <= MAX_SQLITE_WAL_SNAPSHOT_BYTES) {
-    try {
-      const mainBuf = dbSize > 0 ? readFileSync(dbPath) : Buffer.alloc(0);
-      const walBuf = readFileSync(walPath);
-      const merged = mergeWalIntoMemory(mainBuf, walBuf, MAX_SQLITE_WAL_SNAPSHOT_BYTES);
-      if (merged !== null) {
-        const memDb = new DatabaseSync(':memory:');
-        try {
-          memDb.deserialize(merged);
-          return memDb;
-        } catch {
-          memDb.close();
-        }
-      }
-    } catch {
-      // Fall back to immutable read-only main DB open below.
-    }
+type WalReadProbe =
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'rejected' }
+  | { readonly kind: 'present'; readonly buffer: Buffer };
+
+function probeAndReadWal(
+  walPath: string,
+  phase: 'wal1' | 'wal2',
+  attempt: number,
+  readBytes: SqliteSnapshotReadBytes
+): WalReadProbe {
+  let rawStat: Stats;
+  try {
+    rawStat = lstatSync(walPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    return code === 'ENOENT' || code === 'ENOTDIR' ? { kind: 'absent' } : { kind: 'rejected' };
   }
-  if (dbSize <= 0) return undefined;
-  return new DatabaseSync(`${pathToFileURL(dbPath).href}?mode=ro&immutable=1`, {
-    readOnly: true,
-    timeout: 500
-  });
+  if (rawStat.isSymbolicLink() || !rawStat.isFile()) return { kind: 'rejected' };
+  const check = verifyNoSymlinkPathChain(walPath, 'file');
+  if (!check.ok || check.size > MAX_SQLITE_WAL_SNAPSHOT_BYTES) return { kind: 'rejected' };
+  if (check.size === 0) return { kind: 'present', buffer: Buffer.alloc(0) };
+  try {
+    const buf = readBytes(walPath, phase, attempt);
+    if (buf.length > MAX_SQLITE_WAL_SNAPSHOT_BYTES) return { kind: 'rejected' };
+    return { kind: 'present', buffer: buf };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    return code === 'ENOENT' ? { kind: 'absent' } : { kind: 'rejected' };
+  }
+}
+
+function deserializeInMemory(buffer: Buffer): DatabaseSync | undefined {
+  const memDb = new DatabaseSync(':memory:');
+  try {
+    memDb.deserialize(buffer);
+    return memDb;
+  } catch {
+    memDb.close();
+    return undefined;
+  }
+}
+
+/**
+ * Bounded 3-attempt ABA Seqlock snapshot reader (`wal1 -> main1 -> main2 -> wal2`).
+ * Prevents cross-generation tearing if a live writer runs a WAL checkpoint/reset between
+ * reading `opencode.db` and `opencode.db-wal`. Never writes to disk, never creates `-shm`,
+ * and never silently falls back to a stale main DB when a non-empty valid WAL fails.
+ */
+function openOpenCodeSqliteReadOnly(
+  dbPath: string,
+  readBytes: SqliteSnapshotReadBytes = (filePath) => readFileSync(filePath)
+): DatabaseSync | undefined {
+  const walPath = `${dbPath}-wal`;
+
+  for (let attempt = 0; attempt < MAX_SQLITE_SNAPSHOT_ATTEMPTS; attempt += 1) {
+    const dbCheck1 = verifyNoSymlinkPathChain(dbPath, 'file');
+    if (!dbCheck1.ok) return undefined;
+
+    // Step A: wal1
+    const wal1 = probeAndReadWal(walPath, 'wal1', attempt, readBytes);
+    if (wal1.kind === 'rejected') return undefined;
+    const wal1Header =
+      wal1.kind === 'present' && wal1.buffer.length > 0 ? parseWalHeader(wal1.buffer) : null;
+    if (wal1.kind === 'present' && wal1.buffer.length > 0 && wal1Header === null) {
+      continue;
+    }
+
+    // Large main DB with no WAL: re-confirm WAL absence and open immutable read-only without copying >64 MiB.
+    if (wal1.kind === 'absent' && dbCheck1.size > MAX_SQLITE_WAL_SNAPSHOT_BYTES) {
+      const wal2 = probeAndReadWal(walPath, 'wal2', attempt, readBytes);
+      if (wal2.kind === 'rejected') return undefined;
+      if (wal2.kind !== 'absent') continue;
+      return new DatabaseSync(`${pathToFileURL(dbPath).href}?mode=ro&immutable=1`, {
+        readOnly: true,
+        timeout: 500
+      });
+    }
+
+    if (dbCheck1.size > MAX_SQLITE_WAL_SNAPSHOT_BYTES) return undefined;
+    if (wal1.kind === 'present' && dbCheck1.size + wal1.buffer.length > MAX_SQLITE_WAL_SNAPSHOT_BYTES) {
+      return undefined;
+    }
+
+    // Step B: main1
+    let main1: Buffer;
+    try {
+      main1 = readBytes(dbPath, 'main1', attempt);
+    } catch {
+      continue;
+    }
+    if (main1.length > MAX_SQLITE_WAL_SNAPSHOT_BYTES) return undefined;
+
+    // Step C: main2 + wal2
+    const dbCheck2 = verifyNoSymlinkPathChain(dbPath, 'file');
+    if (!dbCheck2.ok || dbCheck2.size > MAX_SQLITE_WAL_SNAPSHOT_BYTES) return undefined;
+    let main2: Buffer;
+    try {
+      main2 = readBytes(dbPath, 'main2', attempt);
+    } catch {
+      continue;
+    }
+    const wal2 = probeAndReadWal(walPath, 'wal2', attempt, readBytes);
+    if (wal2.kind === 'rejected') return undefined;
+
+    // ABA consistency checks
+    if (!main1.equals(main2)) continue;
+    if (wal1.kind !== wal2.kind) continue;
+
+    if (wal1.kind === 'present' && wal2.kind === 'present') {
+      if (wal1.buffer.length === 0) {
+        if (wal2.buffer.length > 0) continue;
+      } else {
+        if (wal2.buffer.length < wal1.buffer.length) continue;
+        const wal2Header = parseWalHeader(wal2.buffer);
+        if (wal2Header === null || wal1Header === null) continue;
+        if (!wal1.buffer.subarray(0, 32).equals(wal2.buffer.subarray(0, 32))) continue;
+        if (!wal2.buffer.subarray(0, wal1.buffer.length).equals(wal1.buffer)) continue;
+        if (main1.length + wal2.buffer.length > MAX_SQLITE_WAL_SNAPSHOT_BYTES) return undefined;
+      }
+    }
+
+    // Snapshot is point-in-time consistent.
+    if (wal2.kind === 'present' && wal2.buffer.length > 0) {
+      const merged = mergeWalIntoMemory(main1, wal2.buffer, MAX_SQLITE_WAL_SNAPSHOT_BYTES);
+      if (merged.kind === 'invalid') return undefined;
+      if (merged.kind === 'merged') {
+        return deserializeInMemory(merged.buffer);
+      }
+      // merged.kind === 'no_committed_frames': valid WAL header with 0 committed frames;
+      // safe to read the checkpointed main1 snapshot directly below.
+    }
+
+    if (main1.length < 100 || main1.subarray(0, 16).toString('utf8') !== 'SQLite format 3\0') {
+      return undefined;
+    }
+    const normMain = Buffer.from(main1);
+    if (normMain[18] === 2) normMain[18] = 1;
+    if (normMain[19] === 2) normMain[19] = 1;
+    return deserializeInMemory(normMain);
+  }
+
+  // Concurrent checkpoint/WAL reset did not settle within bounded attempts: skip safely.
+  return undefined;
 }
 
 function compareCandidateFilesDesc(left: CandidateFile, right: CandidateFile): number {
@@ -609,8 +759,9 @@ function extractOpenCodeModelFromData(data: Record<string, unknown>): ModelIdent
   );
 }
 
-async function readOpenCodeHistoricalUsage(
-  options: ReadNativeHistoricalUsageOptions
+export async function readOpenCodeHistoricalUsage(
+  options: ReadNativeHistoricalUsageOptions,
+  readBytes?: SqliteSnapshotReadBytes
 ): Promise<readonly NativeHistoricalUsageRecord[]> {
   const { dbPath, legacyMessageDir } = resolveOpenCodePaths(options);
   const records: NativeHistoricalUsageRecord[] = [];
@@ -624,7 +775,7 @@ async function readOpenCodeHistoricalUsage(
     let db: DatabaseSync | undefined;
     let scannedPayloadBytes = 0;
     try {
-      db = openOpenCodeSqliteReadOnly(dbPath, dbCheck.size);
+      db = openOpenCodeSqliteReadOnly(dbPath, readBytes);
       if (db !== undefined) {
       const tableRows = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")

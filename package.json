@@ -8,7 +8,7 @@
   "type": "module",
   "description": "Local agent workbench: reusable roles, runtime adapters, chats and a desktop web UI.",
   "engines": {
-    "node": ">=24"
+    "node": ">=24.16.0"
   },
   "workspaces": [
     "packages/*",

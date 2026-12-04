@@ -7,6 +7,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -889,37 +890,72 @@ async function syncAndNativeUsageRun() {
   const dataRoot = path.join(base, 'data');
   const homeDir = path.join(base, 'home');
   const opencodeDir = path.join(homeDir, '.local', 'share', 'opencode');
+  const walStagingDir = path.join(base, 'wal-staging');
   mkdirSync(dataRoot, { recursive: true, mode: 0o700 });
   mkdirSync(opencodeDir, { recursive: true, mode: 0o700 });
+  mkdirSync(walStagingDir, { recursive: true, mode: 0o700 });
 
+  // Build an isolated WAL-mode opencode.db with both checkpointed and uncheckpointed WAL rows,
+  // then copy ONLY opencode.db + opencode.db-wal (NO -shm) into the writable opencodeDir to
+  // prove packed tarball reads uncheckpointed WAL tokens with zero -shm creation or byte mutation.
   const nowMs = Date.now();
-  const ocDb = new DatabaseSync(path.join(opencodeDir, 'opencode.db'));
-  ocDb.exec(`
-    CREATE TABLE message (
-      id TEXT PRIMARY KEY,
-      session_id TEXT NOT NULL,
-      time_created INTEGER NOT NULL,
-      time_updated INTEGER NOT NULL,
-      data TEXT NOT NULL
-    );
-  `);
-  ocDb
-    .prepare(
+  const stagedDbPath = path.join(walStagingDir, 'opencode.db');
+  const ocDb = new DatabaseSync(stagedDbPath);
+  try {
+    ocDb.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA wal_autocheckpoint = 0;
+      CREATE TABLE message (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        time_created INTEGER NOT NULL,
+        time_updated INTEGER NOT NULL,
+        data TEXT NOT NULL
+      );
+    `);
+    const insertMsg = ocDb.prepare(
       'INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)'
-    )
-    .run(
+    );
+    insertMsg.run(
       'msg_packed_1',
       'ses_packed_native',
-      nowMs - 5000,
-      nowMs - 5000,
+      nowMs - 10_000,
+      nowMs - 10_000,
       JSON.stringify({
         role: 'assistant',
         providerID: 'opencode-go',
         modelID: 'gpt-5',
-        tokens: { total: 400, input: 100, output: 100, cache: { read: 200, write: 0 } }
+        tokens: { total: 250, input: 100, output: 50, cache: { read: 100, write: 0 } }
       })
     );
-  ocDb.close();
+    ocDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    insertMsg.run(
+      'msg_packed_2',
+      'ses_packed_native',
+      nowMs - 5_000,
+      nowMs - 5_000,
+      JSON.stringify({
+        role: 'assistant',
+        providerID: 'opencode-go',
+        modelID: 'gpt-5',
+        tokens: { total: 150, input: 50, output: 50, cache: { read: 50, write: 0 } }
+      })
+    );
+    copyFileSync(stagedDbPath, path.join(opencodeDir, 'opencode.db'));
+    copyFileSync(`${stagedDbPath}-wal`, path.join(opencodeDir, 'opencode.db-wal'));
+  } finally {
+    ocDb.close();
+  }
+
+  const ocDbPath = path.join(opencodeDir, 'opencode.db');
+  const ocWalPath = `${ocDbPath}-wal`;
+  const sha256File = (p) => createHash('sha256').update(readFileSync(p)).digest('hex');
+  const ocDirEntriesBefore = readdirSync(opencodeDir).sort();
+  if (JSON.stringify(ocDirEntriesBefore) !== JSON.stringify(['opencode.db', 'opencode.db-wal'])) {
+    throw new Error(`Expected WAL-only opencodeDir without -shm, got: ${JSON.stringify(ocDirEntriesBefore)}`);
+  }
+  const ocDbShaBefore = sha256File(ocDbPath);
+  const ocWalShaBefore = sha256File(ocWalPath);
 
   const { db } = openDatabase(path.join(base, 'runtime.sqlite'));
   const runtime = createRuntimeModule({
@@ -963,6 +999,9 @@ async function syncAndNativeUsageRun() {
   try {
     const syncRes = await runtime.installations.syncDiscovered({ concurrency: 2 });
     const ocUsage = await runtime.executions.summarizeKindUsage({ kind: 'opencode', days: 7 });
+    const ocDirEntriesAfter = readdirSync(opencodeDir).sort();
+    const ocDbShaAfter = sha256File(ocDbPath);
+    const ocWalShaAfter = sha256File(ocWalPath);
     if (
       syncRes.installations.length !== 1 ||
       syncRes.installations[0].kind !== 'codex' ||
@@ -972,16 +1011,30 @@ async function syncAndNativeUsageRun() {
       ocUsage.totals.totalTokens !== 400 ||
       ocUsage.nativeUsage?.supported !== true ||
       ocUsage.nativeUsage?.sessions !== 1 ||
-      ocUsage.nativeUsage?.totalTokens !== 400
+      ocUsage.nativeUsage?.turns !== 2 ||
+      ocUsage.nativeUsage?.totalTokens !== 400 ||
+      JSON.stringify(ocDirEntriesAfter) !== JSON.stringify(['opencode.db', 'opencode.db-wal']) ||
+      ocDbShaAfter !== ocDbShaBefore ||
+      ocWalShaAfter !== ocWalShaBefore
     ) {
       throw new Error(
-        `syncAndNativeUsageRun mismatch: ${JSON.stringify({ syncRes, ocUsage })}`
+        `syncAndNativeUsageRun mismatch: ${JSON.stringify({
+          syncRes,
+          ocUsage,
+          ocDirEntriesAfter,
+          dbUnchanged: ocDbShaAfter === ocDbShaBefore,
+          walUnchanged: ocWalShaAfter === ocWalShaBefore
+        })}`
       );
     }
     result.syncAndNativeUsage = {
       syncedCount: syncRes.installations.length,
       warningsCount: syncRes.warnings.length,
-      nativeUsage: ocUsage.nativeUsage
+      nativeUsage: ocUsage.nativeUsage,
+      walOnlyNoShmVerified: true,
+      ocDirEntriesAfter,
+      dbBytesUnchanged: ocDbShaAfter === ocDbShaBefore,
+      walBytesUnchanged: ocWalShaAfter === ocWalShaBefore
     };
   } finally {
     await runtime.close();

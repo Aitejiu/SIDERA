@@ -31,6 +31,10 @@ import {
   type RuntimeInstallation
 } from '../src/index.js';
 import {
+  readOpenCodeHistoricalUsage,
+  type SqliteSnapshotReadBytes
+} from '../src/oar/native-usage-reader.js';
+import {
   createScriptedOarAdapter,
   temporaryDirectory
 } from './oar-test-helpers.js';
@@ -1732,5 +1736,216 @@ describe('RUX-1 syncDiscovered, preferences, and native historical usage', () =>
     } finally {
       opendirSpy.mockRestore();
     }
+  });
+
+  it('RUX1-M03: retries and recovers exact 700 tokens on concurrent checkpoint + WAL reset instead of returning phantom 500', async () => {
+    const root = trackedDir('workbench-rux1-aba-recover-');
+    const nowMs = Date.parse('2026-12-04T12:00:00.000Z');
+    const windowStartMs = nowMs - 7 * 86_400_000;
+    const inWindowMs = Date.parse('2026-12-04T10:00:00.000Z');
+
+    const dbDir = path.join(root, 'oc');
+    mkdirSync(dbDir, { recursive: true });
+    const dbPath = path.join(dbDir, 'opencode.db');
+    const writer = new DatabaseSync(dbPath);
+    try {
+      writer.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA wal_autocheckpoint = 0;
+        CREATE TABLE message (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          time_created INTEGER NOT NULL,
+          time_updated INTEGER NOT NULL,
+          data TEXT NOT NULL
+        );
+      `);
+      const insertMsg = writer.prepare(
+        'INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)'
+      );
+      // tx1 (100 tokens) checkpointed into main DB
+      insertMsg.run(
+        'msg_tx1',
+        'ses_tx1',
+        inWindowMs,
+        inWindowMs,
+        JSON.stringify({
+          role: 'assistant',
+          providerID: 'opencode-go',
+          modelID: 'gpt-5',
+          tokens: { total: 100, input: 80, output: 20 }
+        })
+      );
+      writer.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+
+      // tx2 (200 tokens) uncheckpointed in WAL
+      insertMsg.run(
+        'msg_tx2',
+        'ses_tx2',
+        inWindowMs + 1000,
+        inWindowMs + 1000,
+        JSON.stringify({
+          role: 'assistant',
+          providerID: 'opencode-go',
+          modelID: 'gpt-5',
+          tokens: { total: 200, input: 150, output: 50 }
+        })
+      );
+
+      const seenAttempts = new Set<number>();
+      let injectedReset = false;
+      const readBytes: SqliteSnapshotReadBytes = (filePath, phase, attempt) => {
+        seenAttempts.add(attempt);
+        const bytes = readFileSync(filePath);
+        if (!injectedReset && attempt === 0 && phase === 'main1') {
+          injectedReset = true;
+          // After main1 (containing only tx1=100) was read, checkpoint tx2 into main DB,
+          // reset the WAL salt/generation, and commit tx3=400 into the new WAL generation.
+          // Without ABA validation, stale main1 + new WAL would compute phantom 100 + 400 = 500!
+          writer.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+          insertMsg.run(
+            'msg_tx3',
+            'ses_tx3',
+            inWindowMs + 2000,
+            inWindowMs + 2000,
+            JSON.stringify({
+              role: 'assistant',
+              providerID: 'opencode-go',
+              modelID: 'gpt-5',
+              tokens: { total: 400, input: 300, output: 100 }
+            })
+          );
+        }
+        return bytes;
+      };
+
+      const records = await readOpenCodeHistoricalUsage(
+        {
+          kind: 'opencode',
+          windowStartMs,
+          windowEndMs: nowMs,
+          knownWorkbenchSessionIds: new Set(),
+          homeDir: path.join(root, 'empty-home'),
+          env: { OPENCODE_DB: dbPath }
+        },
+        readBytes
+      );
+
+      expect([...seenAttempts].sort((a, b) => a - b)).toEqual([0, 1]);
+      expect(records).toHaveLength(3);
+      const totalTokens = records.reduce((sum, r) => sum + r.inputTokens + r.outputTokens, 0);
+      expect(totalTokens).toBe(700);
+    } finally {
+      writer.close();
+    }
+  });
+
+  it('RUX1-M03 & RUX1-M02: aborts cleanly with 0 records after 3 persistent concurrent WAL resets or corrupt non-empty WAL (never silently falling back to stale main DB)', async () => {
+    const root = trackedDir('workbench-rux1-aba-exhaust-');
+    const nowMs = Date.parse('2026-12-04T12:00:00.000Z');
+    const windowStartMs = nowMs - 7 * 86_400_000;
+    const inWindowMs = Date.parse('2026-12-04T10:00:00.000Z');
+
+    const dbDir = path.join(root, 'oc');
+    mkdirSync(dbDir, { recursive: true });
+    const dbPath = path.join(dbDir, 'opencode.db');
+    const writer = new DatabaseSync(dbPath);
+    try {
+      writer.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA wal_autocheckpoint = 0;
+        CREATE TABLE message (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          time_created INTEGER NOT NULL,
+          time_updated INTEGER NOT NULL,
+          data TEXT NOT NULL
+        );
+      `);
+      const insertMsg = writer.prepare(
+        'INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)'
+      );
+      insertMsg.run(
+        'msg_base',
+        'ses_base',
+        inWindowMs,
+        inWindowMs,
+        JSON.stringify({
+          role: 'assistant',
+          providerID: 'opencode-go',
+          modelID: 'gpt-5',
+          tokens: { total: 100, input: 80, output: 20 }
+        })
+      );
+      writer.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      insertMsg.run(
+        'msg_wal_init',
+        'ses_wal_init',
+        inWindowMs + 1000,
+        inWindowMs + 1000,
+        JSON.stringify({
+          role: 'assistant',
+          providerID: 'opencode-go',
+          modelID: 'gpt-5',
+          tokens: { total: 200, input: 150, output: 50 }
+        })
+      );
+
+      const seenAttempts = new Set<number>();
+      const readBytes: SqliteSnapshotReadBytes = (filePath, phase, attempt) => {
+        seenAttempts.add(attempt);
+        const bytes = readFileSync(filePath);
+        if (phase === 'main1') {
+          writer.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+          insertMsg.run(
+            `msg_reset_${attempt}`,
+            `ses_reset_${attempt}`,
+            inWindowMs + 2000 + attempt * 1000,
+            inWindowMs + 2000 + attempt * 1000,
+            JSON.stringify({
+              role: 'assistant',
+              providerID: 'opencode-go',
+              modelID: 'gpt-5',
+              tokens: { total: 400, input: 300, output: 100 }
+            })
+          );
+        }
+        return bytes;
+      };
+
+      const records = await readOpenCodeHistoricalUsage(
+        {
+          kind: 'opencode',
+          windowStartMs,
+          windowEndMs: nowMs,
+          knownWorkbenchSessionIds: new Set(),
+          homeDir: path.join(root, 'empty-home'),
+          env: { OPENCODE_DB: dbPath }
+        },
+        readBytes
+      );
+
+      expect([...seenAttempts].sort((a, b) => a - b)).toEqual([0, 1, 2]);
+      expect(records).toEqual([]);
+    } finally {
+      writer.close();
+    }
+
+    // RUX1-M02: Corrupt non-empty -wal MUST NOT silently fall back to stale main DB
+    const corruptDir = path.join(root, 'corrupt-wal');
+    mkdirSync(corruptDir, { recursive: true });
+    const corruptDbPath = path.join(corruptDir, 'opencode.db');
+    copyFileSync(dbPath, corruptDbPath);
+    writeFileSync(`${corruptDbPath}-wal`, Buffer.from('not-a-valid-sqlite-wal-header-bytes-0123456789'));
+
+    const corruptRes = await readNativeHistoricalUsage({
+      kind: 'opencode',
+      windowStartMs,
+      windowEndMs: nowMs,
+      knownWorkbenchSessionIds: new Set(),
+      homeDir: path.join(root, 'empty-home'),
+      env: { OPENCODE_DB: corruptDbPath }
+    });
+    expect(corruptRes.records).toEqual([]);
   });
 });
