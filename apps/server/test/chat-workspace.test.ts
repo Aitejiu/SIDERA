@@ -4,6 +4,8 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
+  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -2012,5 +2014,447 @@ process.exit(res.status ?? 1);`
         referenceable: true
       }
     ]);
+  });
+
+  it('binds authorized subdirectories via symlink-free ancestor descent and downgrades statusAvailable when GIT_WORK_TREE exceeds projectRoots or changes identity (CWUX1-01)', async () => {
+    const root = createTempDir();
+
+    // 1. Authorized ancestor descent & out-of-scope GIT_WORK_TREE downgrade
+    const repoRoot = path.join(root, 'monorepo');
+    const subDir = path.join(repoRoot, 'packages', 'sub');
+    initGitRepo(repoRoot, 'main');
+    mkdirSync(subDir, { recursive: true });
+    writeFileSync(path.join(repoRoot, 'root-secret.txt'), 'secret\n');
+    writeFileSync(path.join(subDir, 'sub.txt'), 'sub\n');
+    runGit(repoRoot, ['add', '.']);
+    runGit(repoRoot, ['commit', '-m', 'init']);
+    writeFileSync(path.join(subDir, 'sub.txt'), 'sub-dirty\n');
+
+    const { app: ancestorApp, roleId: ancestorRoleId } = await createTestApp(
+      path.join(root, 'data-ancestor'),
+      { projectRoots: [repoRoot] }
+    );
+    const { app: subOnlyApp, roleId: subOnlyRoleId } = await createTestApp(
+      path.join(root, 'data-subonly'),
+      { projectRoots: [subDir] }
+    );
+
+    const ancestorSubChat = await ancestorApp.modules.chat.service.create({
+      roleId: ancestorRoleId,
+      directory: subDir
+    });
+    const ancestorWs = await ancestorApp.app.inject({
+      method: 'GET',
+      url: `/api/chats/${ancestorSubChat.chatId}/workspace`
+    });
+    expect(ancestorWs.statusCode).toBe(200);
+    expect(ancestorWs.json().data).toMatchObject({
+      status: 'ready',
+      projectContextAuthorized: true,
+      isGitRepo: true,
+      git: {
+        branch: 'main',
+        worktreeRoot: repoRoot,
+        statusAvailable: true,
+        dirtySummary: { modified: 1, total: 1 },
+        changedFiles: [{ path: 'sub.txt', status: 'modified' }]
+      }
+    });
+    const ancestorTree = await ancestorApp.app.inject({
+      method: 'GET',
+      url: `/api/chats/${ancestorSubChat.chatId}/workspace/tree`
+    });
+    expect(ancestorTree.statusCode).toBe(200);
+    expect(ancestorTree.json().data.entries[0]).toMatchObject({
+      name: 'sub.txt',
+      referenceable: true
+    });
+
+    // Only subDir is authorized in projectRoots (repoRoot sits outside) -> statusAvailable: false, 0 out-of-scope git status
+    const subOnlyChat = await subOnlyApp.modules.chat.service.create({
+      roleId: subOnlyRoleId,
+      directory: subDir
+    });
+    const outOfScopeStatusMarker = path.join(root, 'out-of-scope-status.ran');
+    const binStatusSpy = path.join(root, 'bin-status-spy');
+    writeGitWrapperScript(
+      binStatusSpy,
+      `const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args.includes('status')) {
+  fs.writeFileSync(${JSON.stringify(outOfScopeStatusMarker)}, '1');
+}
+const res = spawnSync(${JSON.stringify(REAL_GIT_BIN)}, args, { stdio: 'inherit' });
+process.exit(res.status ?? 1);`
+    );
+
+    const subOnlyWs = await withPrependedPath(binStatusSpy, () =>
+      subOnlyApp.app.inject({
+        method: 'GET',
+        url: `/api/chats/${subOnlyChat.chatId}/workspace`
+      })
+    );
+    expect(existsSync(outOfScopeStatusMarker)).toBe(false);
+    expect(subOnlyWs.statusCode).toBe(200);
+    expect(subOnlyWs.json().data).toMatchObject({
+      status: 'ready',
+      projectContextAuthorized: true,
+      isGitRepo: true,
+      git: {
+        branch: 'main',
+        detached: false,
+        worktreeRoot: repoRoot,
+        statusAvailable: false,
+        statusReasonCode: 'git_status_failed',
+        dirtySummary: { total: 0 },
+        changedFiles: []
+      }
+    });
+
+    // 2. Identity of realWorktreeRoot changes during git status -> discard status output and return statusAvailable: false
+    const worktreeSwapMarker = path.join(root, 'worktree-post-stat-swapped.flag');
+    workerTestHarness.preloadPath = writePreloadScript(
+      root,
+      'worktree-post-status-mismatch.cjs',
+      `const cp = require('node:child_process');
+const fs = require('node:fs');
+const origExecFileSync = cp.execFileSync;
+const origStatSync = fs.statSync;
+let statusCompleted = false;
+let fakedOnce = false;
+cp.execFileSync = function (file, args, options) {
+  const out = origExecFileSync.call(this, file, args, options);
+  if (file === 'git' && Array.isArray(args) && args.includes('status')) {
+    statusCompleted = true;
+  }
+  return out;
+};
+fs.statSync = function (target, opts) {
+  const st = origStatSync.call(this, target, opts);
+  if (statusCompleted && !fakedOnce && target === ${JSON.stringify(repoRoot)}) {
+    fakedOnce = true;
+    fs.writeFileSync(${JSON.stringify(worktreeSwapMarker)}, '1');
+    return { dev: st.dev, ino: st.ino + 999999, isDirectory: () => true };
+  }
+  return st;
+};
+`
+    );
+    const worktreeRaceWs = await ancestorApp.app.inject({
+      method: 'GET',
+      url: `/api/chats/${ancestorSubChat.chatId}/workspace`
+    });
+    workerTestHarness.preloadPath = undefined;
+    expect(existsSync(worktreeSwapMarker)).toBe(true);
+    expect(worktreeRaceWs.statusCode).toBe(200);
+    expect(worktreeRaceWs.json().data).toMatchObject({
+      status: 'ready',
+      projectContextAuthorized: true,
+      isGitRepo: true,
+      git: {
+        branch: 'main',
+        worktreeRoot: repoRoot,
+        statusAvailable: false,
+        statusReasonCode: 'git_status_failed',
+        dirtySummary: { total: 0 },
+        changedFiles: []
+      }
+    });
+
+    // 3. When intermediate ancestor becomes a symlink before descent under enforce mode -> 403 / unauthorized
+    const outsidePackages = path.join(root, 'outside-packages');
+    mkdirSync(outsidePackages, { recursive: true });
+    const descendSwapMarker = path.join(root, 'ancestor-descend-swapped.flag');
+    workerTestHarness.preloadPath = writePreloadScript(
+      root,
+      'ancestor-descent-swap.cjs',
+      `const fs = require('node:fs');
+const path = require('node:path');
+const origOpenSync = fs.openSync;
+let swapped = false;
+fs.openSync = function (target, flags, mode) {
+  if (!swapped && target === 'packages' && fs.realpathSync('.') === ${JSON.stringify(repoRoot)}) {
+    swapped = true;
+    fs.writeFileSync(${JSON.stringify(descendSwapMarker)}, '1');
+    fs.rmSync(${JSON.stringify(path.join(repoRoot, 'packages'))}, { recursive: true, force: true });
+    fs.symlinkSync(${JSON.stringify(outsidePackages)}, ${JSON.stringify(path.join(repoRoot, 'packages'))}, 'dir');
+  }
+  return origOpenSync.call(this, target, flags, mode);
+};
+`
+    );
+    const swappedAncestorTree = await ancestorApp.app.inject({
+      method: 'GET',
+      url: `/api/chats/${ancestorSubChat.chatId}/workspace/tree`
+    });
+    workerTestHarness.preloadPath = undefined;
+    expect(existsSync(descendSwapMarker)).toBe(true);
+    expect(swappedAncestorTree.statusCode).toBe(403);
+    expect(swappedAncestorTree.json().error).toBe('project_not_authorized');
+  });
+
+  it('refuses git status when git version < 2.36.0 to prevent legacy core.fsmonitor=false hook execution (CWUX1-02)', async () => {
+    const root = createTempDir();
+    const repoDir = path.join(root, 'legacy-git-repo');
+    initGitRepo(repoDir, 'legacy-branch');
+    writeFileSync(path.join(repoDir, 'file.txt'), 'v1\n');
+    runGit(repoDir, ['add', 'file.txt']);
+    runGit(repoDir, ['commit', '-m', 'init']);
+
+    const hookOrStatusMarker = path.join(root, 'legacy-status-or-hook.ran');
+    const binDir = path.join(root, 'bin-git235');
+    mkdirSync(binDir, { recursive: true });
+    // Hook named 'false' on PATH if legacy Git or wrapper ever tried invoking it
+    writeFileSync(
+      path.join(binDir, 'false'),
+      `#!/bin/sh\ntouch "${hookOrStatusMarker}"\nexit 0\n`,
+      { mode: 0o755 }
+    );
+    writeGitWrapperScript(
+      binDir,
+      `const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args.includes('core.fsmonitor=false') || args.includes('status')) {
+  fs.writeFileSync(${JSON.stringify(hookOrStatusMarker)}, '1');
+  process.exit(1);
+}
+if (args.includes('--version')) {
+  process.stdout.write('git version 2.35.1\\n');
+  process.exit(0);
+}
+const res = spawnSync(${JSON.stringify(REAL_GIT_BIN)}, args, { stdio: 'inherit' });
+process.exit(res.status ?? 1);`
+    );
+
+    const { app, roleId } = await createTestApp(path.join(root, 'data'));
+    const chat = await app.modules.chat.service.create({ roleId, directory: repoDir });
+
+    const res = await withPrependedPath(binDir, () =>
+      app.app.inject({
+        method: 'GET',
+        url: `/api/chats/${chat.chatId}/workspace`
+      })
+    );
+    expect(res.statusCode).toBe(200);
+    expect(existsSync(hookOrStatusMarker)).toBe(false);
+    expect(res.json().data).toMatchObject({
+      status: 'ready',
+      isGitRepo: true,
+      git: {
+        branch: 'legacy-branch',
+        detached: false,
+        worktreeRoot: repoDir,
+        repoRoot: repoDir,
+        statusAvailable: false,
+        statusReasonCode: 'git_status_failed',
+        dirtySummary: { total: 0 },
+        changedFiles: []
+      }
+    });
+  });
+
+  it('forces LC_ALL=C / LANG=C against translated locales and preserves trailing CR in POSIX directory names (CWUX1-03)', async () => {
+    const root = createTempDir();
+    const plainDir = path.join(root, 'non-git-locale');
+    mkdirSync(plainDir, { recursive: true });
+    writeFileSync(path.join(plainDir, 'plain.txt'), 'hello\n');
+
+    const crRepoDir = path.join(root, 'repo-cr\r');
+    initGitRepo(crRepoDir, 'cr-branch');
+    writeFileSync(path.join(crRepoDir, 'file.txt'), 'v1\n');
+    runGit(crRepoDir, ['add', 'file.txt']);
+    runGit(crRepoDir, ['commit', '-m', 'cr init']);
+    writeFileSync(path.join(crRepoDir, 'file.txt'), 'v2\n');
+
+    const binLocaleDir = path.join(root, 'bin-locale-check');
+    const badLocaleMarker = path.join(root, 'non-c-locale.seen');
+    writeGitWrapperScript(
+      binLocaleDir,
+      `const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (process.env.LC_ALL !== 'C' || process.env.LANG !== 'C' || process.env.LANGUAGE !== undefined) {
+  fs.writeFileSync(${JSON.stringify(badLocaleMarker)}, JSON.stringify({
+    LC_ALL: process.env.LC_ALL,
+    LANG: process.env.LANG,
+    LANGUAGE: process.env.LANGUAGE
+  }));
+  process.stderr.write('fatal: 不是 git 仓库（或者任何父目录）：.git\\n');
+  process.exit(128);
+}
+const res = spawnSync(${JSON.stringify(REAL_GIT_BIN)}, args, { stdio: 'inherit' });
+process.exit(res.status ?? 1);`
+    );
+
+    const { app, roleId } = await createTestApp(path.join(root, 'data'));
+    const plainChat = await app.modules.chat.service.create({ roleId, directory: plainDir });
+    const crChat = await app.modules.chat.service.create({ roleId, directory: crRepoDir });
+
+    const prevLcAll = process.env.LC_ALL;
+    const prevLang = process.env.LANG;
+    const prevLanguage = process.env.LANGUAGE;
+    process.env.LC_ALL = 'zh_CN.UTF-8';
+    process.env.LANG = 'zh_CN.UTF-8';
+    process.env.LANGUAGE = 'zh_CN';
+
+    try {
+      const { plainWs, plainTree } = await withPrependedPath(binLocaleDir, async () => ({
+        plainWs: await app.app.inject({
+          method: 'GET',
+          url: `/api/chats/${plainChat.chatId}/workspace`
+        }),
+        plainTree: await app.app.inject({
+          method: 'GET',
+          url: `/api/chats/${plainChat.chatId}/workspace/tree`
+        })
+      }));
+      expect(existsSync(badLocaleMarker)).toBe(false);
+      expect(plainWs.statusCode).toBe(200);
+      expect(plainWs.json().data).toMatchObject({ status: 'ready', isGitRepo: false, git: null });
+      expect(plainTree.statusCode).toBe(200);
+      expect(plainTree.json().data.entries.map((e: { name: string }) => e.name)).toEqual(['plain.txt']);
+    } finally {
+      if (prevLcAll === undefined) delete process.env.LC_ALL;
+      else process.env.LC_ALL = prevLcAll;
+      if (prevLang === undefined) delete process.env.LANG;
+      else process.env.LANG = prevLang;
+      if (prevLanguage === undefined) delete process.env.LANGUAGE;
+      else process.env.LANGUAGE = prevLanguage;
+    }
+
+    const crWs = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${crChat.chatId}/workspace`
+    });
+    expect(crWs.statusCode).toBe(200);
+    expect(crWs.json().data).toMatchObject({
+      status: 'ready',
+      isGitRepo: true,
+      git: {
+        branch: 'cr-branch',
+        worktreeRoot: crRepoDir,
+        statusAvailable: true,
+        dirtySummary: { modified: 1, total: 1 }
+      }
+    });
+    const crTree = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${crChat.chatId}/workspace/tree`
+    });
+    expect(crTree.statusCode).toBe(200);
+    expect(crTree.json().data.entries.map((e: { name: string }) => e.name)).toEqual(['file.txt']);
+  });
+
+  it('reaps worker process group and scratch dirs on SIGKILL timeout and prepareSafeGitDir failures (CWUX1-13)', async () => {
+    const root = createTempDir();
+    const isolatedTmp = path.join(root, 'tmp-isolated');
+    mkdirSync(isolatedTmp, { recursive: true });
+
+    const repoDir = path.join(root, 'hang-repo');
+    initGitRepo(repoDir, 'main');
+    writeFileSync(path.join(repoDir, 'a.txt'), 'a\n');
+    runGit(repoDir, ['add', 'a.txt']);
+    runGit(repoDir, ['commit', '-m', 'init']);
+
+    const { app, roleId } = await createTestApp(path.join(root, 'data'));
+    const chat = await app.modules.chat.service.create({ roleId, directory: repoDir });
+
+    const prevTmpdir = process.env.TMPDIR;
+    process.env.TMPDIR = isolatedTmp;
+
+    try {
+      // 1. Mid-initialization failure inside prepareSafeGitDir cleans up safeGitDir cleanly
+      workerTestHarness.preloadPath = writePreloadScript(
+        root,
+        'prepare-safe-git-fail.cjs',
+        `const fs = require('node:fs');
+const origSymlinkSync = fs.symlinkSync;
+fs.symlinkSync = function (target, p, type) {
+  if (String(p).includes('cwux-safe-git-')) {
+    throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+  }
+  return origSymlinkSync.call(this, target, p, type);
+};
+`
+      );
+      const partialFailRes = await app.app.inject({
+        method: 'GET',
+        url: `/api/chats/${chat.chatId}/workspace`
+      });
+      workerTestHarness.preloadPath = undefined;
+      expect(partialFailRes.statusCode).toBe(200);
+      expect(partialFailRes.json().data).toMatchObject({
+        status: 'ready',
+        isGitRepo: true,
+        git: { branch: 'main', statusAvailable: false, statusReasonCode: 'git_status_failed' }
+      });
+      expect(readdirSync(isolatedTmp).filter((n) => n.startsWith('cwux-'))).toEqual([]);
+
+      // 2. Worker timeout SIGKILL kills entire detached process group (including hanging grandchild git) and cleans workerScratchDir
+      const grandchildPidFile = path.join(root, 'grandchild-git.pid');
+      const scratchSeenFile = path.join(root, 'scratch-seen.txt');
+      const binHang = path.join(root, 'bin-hang-git');
+      writeGitWrapperScript(
+        binHang,
+        `const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args.includes('status')) {
+  process.on('SIGTERM', () => {});
+  fs.writeFileSync(${JSON.stringify(scratchSeenFile)}, String(process.env.GIT_DIR || ''));
+  fs.writeFileSync(${JSON.stringify(grandchildPidFile)}, String(process.pid));
+  setInterval(() => {}, 1000);
+} else {
+  const res = spawnSync(${JSON.stringify(REAL_GIT_BIN)}, args, { stdio: 'inherit' });
+  process.exit(res.status ?? 1);
+}`
+      );
+
+      // Accelerate ONLY the 10_000ms worker watchdog once the grandchild git status PID is recorded
+      const realSetTimeout = globalThis.setTimeout;
+      const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+        handler: (...a: unknown[]) => void,
+        delay?: number,
+        ...args: unknown[]
+      ) => {
+        if (delay === 10_000) {
+          let elapsed = 0;
+          const poll = (): void => {
+            if (existsSync(grandchildPidFile) || elapsed >= 4_000) {
+              handler(...args);
+              return;
+            }
+            elapsed += 25;
+            realSetTimeout(poll, 25);
+          };
+          return realSetTimeout(poll, 25) as unknown as ReturnType<typeof setTimeout>;
+        }
+        return realSetTimeout(handler as TimerHandler, delay, ...args);
+      }) as typeof setTimeout);
+
+      try {
+        const timeoutErrRes = await withPrependedPath(binHang, () =>
+          app.app.inject({
+            method: 'GET',
+            url: `/api/chats/${chat.chatId}/workspace`
+          })
+        );
+        expect(timeoutErrRes.statusCode).toBe(500);
+      } finally {
+        setTimeoutSpy.mockRestore();
+      }
+
+      expect(existsSync(grandchildPidFile)).toBe(true);
+      const grandchildPid = Number(readFileSync(grandchildPidFile, 'utf8').trim());
+      expect(grandchildPid).toBeGreaterThan(0);
+      expect(readFileSync(scratchSeenFile, 'utf8')).toContain('cwux-worker-');
+      expect(() => process.kill(grandchildPid, 0)).toThrow();
+      expect(readdirSync(isolatedTmp).filter((n) => n.startsWith('cwux-'))).toEqual([]);
+    } finally {
+      if (prevTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = prevTmpdir;
+    }
   });
 });
