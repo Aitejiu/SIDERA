@@ -335,6 +335,173 @@ describe('OAR-4 5-item sidebar, chat project terminal drawer & dynamic image gui
     expect(secondOpId).not.toBe(firstOpId);
   });
 
+  it('keeps in-flight create locked across drawer close/reopen and delivers late 409 unresolved state with original operationId (OAR4-R1-01)', async () => {
+    const user = userEvent.setup();
+    const onOpenTerminal = vi.fn();
+    api.listInteractiveTerminals.mockResolvedValue([]);
+    let rejectFirstCreate!: (err: unknown) => void;
+    api.createInteractiveTerminal
+      .mockImplementationOnce(
+        () =>
+          new Promise<InteractiveTerminalSnapshot>((_resolve, reject) => {
+            rejectFirstCreate = reject;
+          })
+      )
+      .mockResolvedValueOnce(terminalSnapshot);
+
+    render(
+      <ChatWorkspace
+        chat={chat}
+        role={role}
+        roles={[role]}
+        configs={[config]}
+        runtimes={[codexRuntime]}
+        onChatChanged={() => undefined}
+        onArchive={async () => undefined}
+        onOpenTerminal={onOpenTerminal}
+      />
+    );
+
+    await waitFor(() => expect(api.getChat).toHaveBeenCalled());
+    const trigger = screen.getByRole('button', { name: '项目终端' });
+    await user.click(trigger);
+    await waitFor(() => expect(api.listInteractiveTerminals).toHaveBeenCalledTimes(1));
+
+    // Start create while POST stays pending
+    await user.click(screen.getByRole('button', { name: '新建 Codex 终端' }));
+    expect(api.createInteractiveTerminal).toHaveBeenCalledTimes(1);
+    const firstCall = api.createInteractiveTerminal.mock.calls[0]![0] as {
+      runtimeId: string;
+      directory: string;
+      operationId: string;
+    };
+    expect(screen.getByRole('button', { name: '正在启动…' })).toBeDisabled();
+
+    // Close and immediately reopen drawer while POST is still in flight
+    await user.click(screen.getByRole('button', { name: '收起项目终端抽屉' }));
+    expect(api.closeInteractiveTerminal).not.toHaveBeenCalled();
+    await user.click(trigger);
+
+    // Reopened drawer must stay locked in-flight without allowing a second create or early abandon
+    const lockedBtn = await screen.findByRole('button', { name: '正在启动…' });
+    expect(lockedBtn).toBeDisabled();
+    expect(screen.queryByRole('button', { name: '放弃未决创建' })).not.toBeInTheDocument();
+    expect(api.createInteractiveTerminal).toHaveBeenCalledTimes(1);
+
+    // Now reject the original in-flight request with 409 operation_in_progress
+    rejectFirstCreate(new ApiError(409, 'operation_in_progress', '同一操作仍在执行中'));
+
+    // Reopened drawer automatically switches to unresolved banner holding the original operationId
+    const retryBtn = await screen.findByRole('button', { name: '用原操作重试' });
+    expect(retryBtn).toBeEnabled();
+    await user.click(retryBtn);
+
+    await waitFor(() => expect(api.createInteractiveTerminal).toHaveBeenCalledTimes(2));
+    expect(api.createInteractiveTerminal.mock.calls[1]![0]).toEqual(firstCall);
+    await waitFor(() => expect(screen.getByRole('button', { name: '独立视图' })).toBeVisible());
+    await user.click(screen.getByRole('button', { name: '独立视图' }));
+    expect(onOpenTerminal).toHaveBeenCalledWith(terminalSnapshot);
+    expect(api.closeInteractiveTerminal).not.toHaveBeenCalled();
+  });
+
+  it('activates created terminal on reopened drawer when in-flight create resolves directly (OAR4-R1-01)', async () => {
+    const user = userEvent.setup();
+    const onOpenTerminal = vi.fn();
+    api.listInteractiveTerminals.mockResolvedValue([]);
+    let resolveFirstCreate!: (snapshot: InteractiveTerminalSnapshot) => void;
+    api.createInteractiveTerminal.mockImplementationOnce(
+      () =>
+        new Promise<InteractiveTerminalSnapshot>((resolve) => {
+          resolveFirstCreate = resolve;
+        })
+    );
+
+    render(
+      <ChatWorkspace
+        chat={chat}
+        role={role}
+        roles={[role]}
+        configs={[config]}
+        runtimes={[codexRuntime]}
+        onChatChanged={() => undefined}
+        onArchive={async () => undefined}
+        onOpenTerminal={onOpenTerminal}
+      />
+    );
+
+    await waitFor(() => expect(api.getChat).toHaveBeenCalled());
+    const trigger = screen.getByRole('button', { name: '项目终端' });
+    await user.click(trigger);
+    await waitFor(() => expect(api.listInteractiveTerminals).toHaveBeenCalledTimes(1));
+
+    await user.click(screen.getByRole('button', { name: '新建 Codex 终端' }));
+    await user.click(screen.getByRole('button', { name: '收起项目终端抽屉' }));
+    await user.click(trigger);
+    expect(await screen.findByRole('button', { name: '正在启动…' })).toBeDisabled();
+
+    resolveFirstCreate(terminalSnapshot);
+
+    await waitFor(() => expect(screen.getByRole('button', { name: '独立视图' })).toBeVisible());
+    await user.click(screen.getByRole('button', { name: '独立视图' }));
+    expect(onOpenTerminal).toHaveBeenCalledWith(terminalSnapshot);
+    expect(screen.queryByRole('button', { name: '正在启动…' })).not.toBeInTheDocument();
+    expect(api.closeInteractiveTerminal).not.toHaveBeenCalled();
+  });
+
+  it('does not auto-adopt another live terminal in the same directory when refreshing an unresolved create (OAR4-R2-01)', async () => {
+    const user = userEvent.setup();
+    const onOpenTerminal = vi.fn();
+    const otherTerminal: InteractiveTerminalSnapshot = {
+      ...terminalSnapshot,
+      terminalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      identity: { coreId: 'core-1', address: 't-other', pid: 8888, createdMs: 1700000001000 }
+    };
+    api.listInteractiveTerminals
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([otherTerminal]);
+    api.createInteractiveTerminal
+      .mockRejectedValueOnce(new ApiError(409, 'operation_in_progress', '同一操作仍在执行中'))
+      .mockResolvedValueOnce(terminalSnapshot);
+
+    render(
+      <ChatWorkspace
+        chat={chat}
+        role={role}
+        roles={[role]}
+        configs={[config]}
+        runtimes={[codexRuntime]}
+        onChatChanged={() => undefined}
+        onArchive={async () => undefined}
+        onOpenTerminal={onOpenTerminal}
+      />
+    );
+
+    await waitFor(() => expect(api.getChat).toHaveBeenCalled());
+    await user.click(screen.getByRole('button', { name: '项目终端' }));
+    await waitFor(() => expect(api.listInteractiveTerminals).toHaveBeenCalledTimes(1));
+
+    await user.click(screen.getByRole('button', { name: '新建 Codex 终端' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '刷新列表核对' })).toBeVisible());
+    const firstCall = api.createInteractiveTerminal.mock.calls[0]![0] as {
+      runtimeId: string;
+      directory: string;
+      operationId: string;
+    };
+
+    // Refresh shows another live terminal in the exact same directory + runtimeId
+    await user.click(screen.getByRole('button', { name: '刷新列表核对' }));
+    await waitFor(() => expect(screen.getByText(/workspace-oar4 · t-other/)).toBeVisible());
+
+    // Must NOT auto-adopt otherTerminal or drop the original unresolved operationId
+    expect(screen.queryByRole('button', { name: '独立视图' })).not.toBeInTheDocument();
+    const retryBtn = screen.getByRole('button', { name: '用原操作重试' });
+    expect(retryBtn).toBeVisible();
+
+    await user.click(retryBtn);
+    await waitFor(() => expect(api.createInteractiveTerminal).toHaveBeenCalledTimes(2));
+    expect(api.createInteractiveTerminal.mock.calls[1]![0]).toEqual(firstCall);
+  });
+
   it('updates image attachment title dynamically from runtime capabilities instead of hardcoding Pi-only copy', async () => {
     const { rerender } = render(
       <ChatWorkspace

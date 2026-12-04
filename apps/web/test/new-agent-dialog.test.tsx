@@ -1290,4 +1290,66 @@ describe('new agent local-login flow', () => {
       })
     );
   });
+
+  it('hides Workbench model key for Pi custom uppercase providerId OPENAI (exact case match, OAR4-R1-03)', async () => {
+    const piRuntime: RuntimeInstallation = {
+      ...runtime,
+      runtimeId: '77777777-1111-4111-8111-111111111111',
+      kind: 'pi',
+      executablePath: '/Users/test/.local/bin/pi'
+    };
+    const modelKeyCredential = {
+      credentialId: '99999999-1111-4111-8111-111111111111',
+      alias: 'OpenAI Key',
+      usage: 'model-provider' as const,
+      source: 'macos_keychain' as const,
+      status: 'active' as const,
+      version: 1,
+      createdAt: '2026-12-04T00:00:00.000Z',
+      updatedAt: '2026-12-04T00:00:00.000Z'
+    };
+    api.registerRuntime.mockResolvedValue(piRuntime);
+    api.nativeStatus.mockImplementation(async (_runtimeId: string, providerId?: string) => ({
+      runtimeId: piRuntime.runtimeId,
+      executablePath: piRuntime.executablePath,
+      executableVersion: 'v0.65.0',
+      checkedAt: '2026-12-04T00:00:00.000Z',
+      models: [
+        {
+          providerId: 'OPENAI',
+          modelId: 'custom-gateway-model'
+        }
+      ],
+      ...(providerId === undefined
+        ? {}
+        : {
+            auth: {
+              providerId,
+              status: 'absent' as const
+            }
+          })
+    }));
+    const user = userEvent.setup();
+    render(
+      <NewAgentDialog
+        runtimes={[piRuntime]}
+        discovery={{ observedAt: '2026-12-04T00:00:00.000Z', status: 'complete', candidates: [] }}
+        discoveryLoading={false}
+        discoveryError={null}
+        credentials={[modelKeyCredential]}
+        onClose={() => undefined}
+        onCreated={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onRuntimeRegistered={() => undefined}
+        onOpenConnections={() => undefined}
+        onOpenRuntimes={() => undefined}
+        onOpenRuntimeConfigs={() => undefined}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: '继续' }));
+    await waitFor(() => expect(screen.getByText('未检测到该 Provider 的本机登录')).toBeVisible());
+    expect(
+      screen.queryByRole('radio', { name: '改用一个工作台管理的模型 Key' })
+    ).not.toBeInTheDocument();
+  });
 });

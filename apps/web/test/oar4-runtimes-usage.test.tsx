@@ -567,11 +567,14 @@ describe('OAR-4 14-CLI runtimes catalog, safe brand SVG, multi-path & usage dash
     expect(parseFloat(segOutput.style.height)).toBeCloseTo((500 / 1500) * 100, 2);
   });
 
-  it('matches OAR workbench credential providers per (kind, providerId) and returns direct image capability text (OAR4-R1-03 + ablation)', () => {
+  it('matches OAR workbench credential providers per (kind, providerId) with exact case and returns direct image capability text (OAR4-R1-03 + ablation)', () => {
     expect(supportsWorkbenchCredentialMode('codex', 'openai')).toBe(true);
+    expect(supportsWorkbenchCredentialMode('codex', 'OpenAI')).toBe(false);
     expect(supportsWorkbenchCredentialMode('codex', 'wbfixture')).toBe(false);
     expect(supportsWorkbenchCredentialMode('claude', 'anthropic')).toBe(true);
     expect(supportsWorkbenchCredentialMode('claude', 'amazon-bedrock')).toBe(true);
+    expect(supportsWorkbenchCredentialMode('pi', 'openai')).toBe(true);
+    expect(supportsWorkbenchCredentialMode('pi', 'OPENAI')).toBe(false);
     expect(supportsWorkbenchCredentialMode('pi', 'openrouter')).toBe(true);
     expect(supportsWorkbenchCredentialMode('pi', 'workbench-probe')).toBe(false);
     expect(supportsWorkbenchCredentialMode('dsh', 'deepseek')).toBe(true);
@@ -580,5 +583,187 @@ describe('OAR-4 14-CLI runtimes catalog, safe brand SVG, multi-path & usage dash
     expect(supportsWorkbenchCredentialMode('kimi', 'kimi')).toBe(true);
     expect(typeof describeRuntimeImageCapability(opencodeA)).toBe('string');
     expect(describeRuntimeImageCapability(dshRuntime)).toContain('不支持图片输入');
+  });
+
+  it('does not strand loginBusy when clicking copy command while openRuntimeLogin is pending (OAR4-R2-02)', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText }
+    });
+
+    api.nativeStatus.mockResolvedValue({
+      runtimeId: opencodeA.runtimeId,
+      executablePath: opencodeA.executablePath,
+      executableVersion: opencodeA.version,
+      checkedAt: '2026-12-04T00:00:00.000Z',
+      models: [],
+      auth: { providerId: 'openai', status: 'absent' },
+      login: {
+        executablePath: opencodeA.executablePath,
+        argv: ['auth', 'login'],
+        display: "'/opt/homebrew/bin/opencode' auth login"
+      },
+      loginAction: { available: true, label: '打开官方登录' }
+    });
+
+    let resolveLogin!: (value: { status: 'opened'; runtimeId: string; display: string }) => void;
+    let rejectLogin!: (error: unknown) => void;
+    api.openRuntimeLogin
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveLogin = resolve;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectLogin = reject;
+          })
+      );
+
+    render(
+      <RuntimesPage
+        runtimes={[opencodeA]}
+        configs={[]}
+        credentials={[]}
+        loading={false}
+        error={null}
+        discovery={{ observedAt: '2026-12-04T00:00:00.000Z', status: 'complete', candidates: [] }}
+        discoveryLoading={false}
+        discoveryError={null}
+        onRetry={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onOpenRuntime={() => undefined}
+        onChanged={() => undefined}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: '检查账号与配额' }));
+    const loginBtn = await screen.findByRole('button', { name: '打开官方登录' });
+    const copyBtn = screen.getByRole('button', { name: '复制命令' });
+
+    // 1) Resolve path: click login -> busy -> click copy -> resolve login -> busy clears & notice updates
+    await user.click(loginBtn);
+    expect(screen.getByRole('button', { name: '正在打开…' })).toBeDisabled();
+
+    await user.click(copyBtn);
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    expect(screen.getByText(/登录命令已复制/)).toBeVisible();
+    expect(screen.getByRole('button', { name: '正在打开…' })).toBeDisabled();
+
+    resolveLogin({
+      status: 'opened',
+      runtimeId: opencodeA.runtimeId,
+      display: "'/opt/homebrew/bin/opencode' auth login"
+    });
+    await waitFor(() => expect(screen.getByRole('button', { name: '打开官方登录' })).toBeEnabled());
+    expect(screen.getByText(/已在终端打开官方登录流程/)).toBeVisible();
+
+    // 2) Reject path: click login -> busy -> click copy -> reject login -> busy clears & error shows
+    await user.click(screen.getByRole('button', { name: '打开官方登录' }));
+    expect(screen.getByRole('button', { name: '正在打开…' })).toBeDisabled();
+
+    await user.click(copyBtn);
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
+
+    rejectLogin(new Error('无法打开前台登录终端'));
+    await waitFor(() => expect(screen.getByRole('button', { name: '打开官方登录' })).toBeEnabled());
+    expect(screen.getByText('无法打开前台登录终端')).toBeVisible();
+  });
+
+  it('draws low-usage bars with exact totalTokens/maxTotalTokens percentages without 4% clamping or rounding (OAR4-R1-05)', async () => {
+    api.runtimeUsage.mockResolvedValue({
+      ...makeUsage(opencodeA.runtimeId, 30),
+      totals: {
+        executions: 3,
+        succeeded: 3,
+        failed: 0,
+        interrupted: 0,
+        running: 0,
+        successRate: 1,
+        inputTokens: 10400,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        totalTokens: 10400,
+        cacheHitRate: 0
+      },
+      daily: [
+        {
+          date: '2026-12-01',
+          executions: 1,
+          succeeded: 1,
+          failed: 0,
+          interrupted: 0,
+          inputTokens: 100,
+          outputTokens: 0,
+          reasoningTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          totalTokens: 100
+        },
+        {
+          date: '2026-12-02',
+          executions: 1,
+          succeeded: 1,
+          failed: 0,
+          interrupted: 0,
+          inputTokens: 300,
+          outputTokens: 0,
+          reasoningTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          totalTokens: 300
+        },
+        {
+          date: '2026-12-03',
+          executions: 1,
+          succeeded: 1,
+          failed: 0,
+          interrupted: 0,
+          inputTokens: 10000,
+          outputTokens: 0,
+          reasoningTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          totalTokens: 10000
+        }
+      ]
+    });
+
+    render(
+      <RuntimesPage
+        runtimes={[opencodeA]}
+        configs={[]}
+        credentials={[]}
+        loading={false}
+        error={null}
+        discovery={{ observedAt: '2026-12-04T00:00:00.000Z', status: 'complete', candidates: [] }}
+        discoveryLoading={false}
+        discoveryError={null}
+        onRetry={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onOpenRuntime={() => undefined}
+        onChanged={() => undefined}
+      />
+    );
+
+    await waitFor(() =>
+      expect(document.querySelector('[data-bucket-date="2026-12-01"]')).not.toBeNull()
+    );
+    const bar100 = document.querySelector('[data-bucket-date="2026-12-01"]') as HTMLElement;
+    const bar300 = document.querySelector('[data-bucket-date="2026-12-02"]') as HTMLElement;
+    const bar10k = document.querySelector('[data-bucket-date="2026-12-03"]') as HTMLElement;
+
+    expect(bar100.style.height).toBe('1%');
+    expect(bar300.style.height).toBe('3%');
+    expect(bar10k.style.height).toBe('100%');
+    expect(bar100.getAttribute('data-height-pct')).toBe('1');
+    expect(bar300.getAttribute('data-height-pct')).toBe('3');
+    expect(bar10k.getAttribute('data-height-pct')).toBe('100');
   });
 });

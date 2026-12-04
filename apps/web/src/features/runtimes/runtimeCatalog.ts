@@ -243,7 +243,7 @@ export function supportsWorkbenchCredentialMode(kind: string, providerId?: strin
   if (providerId === undefined || providerId.trim() === '') {
     return providers.size > 0;
   }
-  return providers.has(providerId.trim().toLowerCase());
+  return providers.has(providerId.trim());
 }
 
 /**

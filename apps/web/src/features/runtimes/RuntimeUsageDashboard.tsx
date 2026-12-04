@@ -321,9 +321,7 @@ export function RuntimeUsageDashboard({
                     {buckets.map((bucket) => {
                       const total = Math.max(0, bucket.totalTokens);
                       const heightPct =
-                        maxTotalTokens > 0 && total > 0
-                          ? Math.max(4, Math.round((total / maxTotalTokens) * 100))
-                          : 0;
+                        maxTotalTokens > 0 && total > 0 ? (total / maxTotalTokens) * 100 : 0;
                       const cachedInput = Math.min(
                         Math.max(0, bucket.inputTokens),
                         Math.max(0, bucket.cacheReadTokens)

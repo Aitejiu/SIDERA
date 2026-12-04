@@ -146,7 +146,8 @@ export function RuntimeWorkspacePane({
   const [detailsOpen, setDetailsOpen] = useState(defaultDetailsOpen);
   const [scopeId] = useState(() => crypto.randomUUID());
   const authRequestSeq = useRef(0);
-  const loginRequestSeq = useRef(0);
+  const loginActionSeq = useRef(0);
+  const loginNoticeSeq = useRef(0);
   const activeRuntimeIdRef = useRef(runtime.runtimeId);
   const mountedRef = useRef(true);
   activeRuntimeIdRef.current = runtime.runtimeId;
@@ -156,13 +157,15 @@ export function RuntimeWorkspacePane({
     return () => {
       mountedRef.current = false;
       authRequestSeq.current += 1;
-      loginRequestSeq.current += 1;
+      loginActionSeq.current += 1;
+      loginNoticeSeq.current += 1;
     };
   }, []);
 
   useEffect(() => {
     authRequestSeq.current += 1;
-    loginRequestSeq.current += 1;
+    loginActionSeq.current += 1;
+    loginNoticeSeq.current += 1;
     setAuthStatus(null);
     setAuthLoading(false);
     setAuthError(null);
@@ -173,6 +176,7 @@ export function RuntimeWorkspacePane({
   const checkAuthAndQuota = async () => {
     const targetRuntimeId = runtime.runtimeId;
     const seq = ++authRequestSeq.current;
+    loginNoticeSeq.current += 1;
     setAuthLoading(true);
     setAuthError(null);
     setLoginNotice(null);
@@ -210,7 +214,8 @@ export function RuntimeWorkspacePane({
   const launchNativeLogin = async () => {
     if (loginBusy) return;
     const targetRuntimeId = runtime.runtimeId;
-    const seq = ++loginRequestSeq.current;
+    const actionSeq = ++loginActionSeq.current;
+    loginNoticeSeq.current += 1;
     setLoginBusy(true);
     setLoginNotice(null);
     try {
@@ -221,10 +226,11 @@ export function RuntimeWorkspacePane({
       if (
         !mountedRef.current ||
         activeRuntimeIdRef.current !== targetRuntimeId ||
-        seq !== loginRequestSeq.current
+        actionSeq !== loginActionSeq.current
       ) {
         return;
       }
+      loginNoticeSeq.current += 1;
       if (result.status === 'opened') {
         setLoginNotice('已在终端打开官方登录流程；完成登录后请再次点击「检查账号与配额」。');
       } else if (result.status === 'busy') {
@@ -240,16 +246,17 @@ export function RuntimeWorkspacePane({
       if (
         !mountedRef.current ||
         activeRuntimeIdRef.current !== targetRuntimeId ||
-        seq !== loginRequestSeq.current
+        actionSeq !== loginActionSeq.current
       ) {
         return;
       }
+      loginNoticeSeq.current += 1;
       setLoginNotice(loginError instanceof Error ? loginError.message : String(loginError));
     } finally {
       if (
         mountedRef.current &&
         activeRuntimeIdRef.current === targetRuntimeId &&
-        seq === loginRequestSeq.current
+        actionSeq === loginActionSeq.current
       ) {
         setLoginBusy(false);
       }
@@ -258,13 +265,13 @@ export function RuntimeWorkspacePane({
 
   const copyCommand = async (command: string) => {
     const targetRuntimeId = runtime.runtimeId;
-    const seq = ++loginRequestSeq.current;
+    const noticeSeq = ++loginNoticeSeq.current;
     try {
       await navigator.clipboard.writeText(command);
       if (
         !mountedRef.current ||
         activeRuntimeIdRef.current !== targetRuntimeId ||
-        seq !== loginRequestSeq.current
+        noticeSeq !== loginNoticeSeq.current
       ) {
         return;
       }
@@ -273,7 +280,7 @@ export function RuntimeWorkspacePane({
       if (
         !mountedRef.current ||
         activeRuntimeIdRef.current !== targetRuntimeId ||
-        seq !== loginRequestSeq.current
+        noticeSeq !== loginNoticeSeq.current
       ) {
         return;
       }
