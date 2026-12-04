@@ -375,7 +375,23 @@ interface ChatWorkspaceProps {
   readonly onArchive: (chat: ChatSummary) => Promise<void>;
   readonly onOpenTerminal?: (terminal: InteractiveTerminalSnapshot) => void;
   readonly onOpenRuntimes?: () => void;
+  readonly onOpenRoleSettings?: (roleId: string) => void;
 }
+
+const SETTINGS_RECOVERY_PAUSE_REASONS: ReadonlySet<string> = new Set([
+  'runnable_missing',
+  'chat_not_runnable',
+  'route_mismatch',
+  'runtime_closed',
+  'runtime_preparation_denied',
+  'auth_required',
+  'auth_failed',
+  'credential_missing',
+  'runtime_unavailable',
+  'model_unavailable',
+  'execution_unknown',
+  'reconcile_native_unavailable'
+]);
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -1868,7 +1884,8 @@ export function ChatWorkspace({
   onChatChanged,
   onArchive,
   onOpenTerminal,
-  onOpenRuntimes
+  onOpenRuntimes,
+  onOpenRoleSettings
 }: ChatWorkspaceProps) {
   const [terminalDrawerOpen, setTerminalDrawerOpen] = useState(false);
   const terminalToggleRef = useRef<HTMLButtonElement | null>(null);
@@ -5669,6 +5686,19 @@ export function ChatWorkspace({
             >
               {resuming ? '继续中…' : '继续队列'}
             </button>
+            {role &&
+            onOpenRoleSettings &&
+            (!role.runnable ||
+              (timeline.pausedReason !== null &&
+                SETTINGS_RECOVERY_PAUSE_REASONS.has(timeline.pausedReason))) ? (
+              <button
+                type="button"
+                className="quiet-button"
+                onClick={() => onOpenRoleSettings(role.roleId)}
+              >
+                调整智能体设置
+              </button>
+            ) : null}
             {contextRestartCandidate.status === 'available' &&
             contextRestartIntent === null &&
             !contextRestartLocalWork ? (

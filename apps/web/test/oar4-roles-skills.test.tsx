@@ -125,7 +125,7 @@ afterEach(() => {
 });
 
 describe('OAR-4 R2 RoleDetailPage work toggle & SkillDetailPage directory path titles', () => {
-  it('provides discoverable 活动概览 / 工作队列与审批 toggle inside 近期活动 and syncs ?view=work (OAR4-R1-07)', async () => {
+  it('provides flat 概览 / 工作队列 tabs in RoleDetailPage and syncs ?view=work (OAR4-R1-07)', async () => {
     const user = userEvent.setup();
     render(
       <RoleDetailPage
@@ -145,19 +145,19 @@ describe('OAR-4 R2 RoleDetailPage work toggle & SkillDetailPage directory path t
       />
     );
 
-    expect(await screen.findByText('当前工作')).toBeVisible();
-    const overviewBtn = screen.getByRole('button', { name: '活动概览' });
-    const workBtn = screen.getByRole('button', { name: '工作队列与审批' });
-    expect(overviewBtn).toHaveAttribute('aria-pressed', 'true');
-    expect(workBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(await screen.findByRole('heading', { name: '最近对话' })).toBeVisible();
+    const overviewBtn = screen.getByRole('button', { name: '概览' });
+    const workBtn = screen.getByRole('button', { name: '工作队列' });
+    expect(overviewBtn).toHaveAttribute('aria-current', 'page');
+    expect(workBtn).not.toHaveAttribute('aria-current');
 
     await user.click(workBtn);
     await waitFor(() => expect(screen.getByLabelText('搜索角色工作')).toBeVisible());
     expect(window.location.search).toBe('?view=work');
-    expect(workBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(workBtn).toHaveAttribute('aria-current', 'page');
 
     await user.click(overviewBtn);
-    await waitFor(() => expect(screen.getByText('当前工作')).toBeVisible());
+    await waitFor(() => expect(screen.getByRole('heading', { name: '最近对话' })).toBeVisible());
     expect(window.location.search).toBe('');
   });
 

@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ArrowLeft, RefreshCw, Terminal } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, ArrowLeft, KeyRound, MessageSquare, RefreshCw, Terminal } from 'lucide-react';
 
 import type {
   CredentialSummary,
   ModelSelection,
   RoleSummary,
+  RuntimeConfigSummary,
   RuntimeDiscoveryResult,
   RuntimeInstallation,
   RuntimeNativeStatus
@@ -20,17 +21,29 @@ import {
   writeCreateAgentForm
 } from './createAgentSession.js';
 import { RuntimeInstallGuide } from '../runtimes/RuntimeInstallGuide.js';
+import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
 import {
-  classifyInstallationOrigin,
   filterCredentialsForProvider,
-  formatRuntimeVersion,
-  groupRuntimesByKind,
   isExternalCredentialRuntime,
   runtimeDisplayName,
-  summarizeRuntimeCapabilities,
   supportsWorkbenchCredentialMode
 } from '../runtimes/runtimeCatalog.js';
 import { ErrorNotice, StatusBadge } from '../config/layout.js';
+import {
+  RuntimeBrandPicker,
+  SearchableModelPicker,
+  ThinkingEffortPills,
+  buildRuntimeBrandGroups,
+  formatEffortLabel,
+  pickDefaultRuntimeModel,
+  reconcileEffortForModel,
+  type RuntimeInstallationOption
+} from './RuntimeModelSelectors.js';
+
+export interface RoleCreatedOptions {
+  readonly startChat?: boolean;
+  readonly config?: RuntimeConfigSummary;
+}
 
 interface NewAgentDialogProps {
   readonly runtimes: readonly RuntimeInstallation[];
@@ -40,129 +53,12 @@ interface NewAgentDialogProps {
   readonly discoveryError: string | null;
   readonly credentials: readonly CredentialSummary[];
   readonly onClose: () => void;
-  readonly onCreated: (role: RoleSummary) => void;
+  readonly onCreated: (role: RoleSummary, options?: RoleCreatedOptions) => void;
   readonly onRefreshDiscovery: () => void;
   readonly onRuntimeRegistered: (runtime: RuntimeInstallation) => void;
   readonly onOpenConnections: () => void;
   readonly onOpenRuntimes: () => void;
   readonly onOpenRuntimeConfigs: () => void;
-}
-
-interface InstallationChoice {
-  readonly key: string;
-  readonly kind: string;
-  readonly path: string;
-  readonly label: string;
-  readonly versionLabel: string;
-  readonly isPreferred: boolean;
-  readonly runtimeId?: string;
-  readonly version?: string;
-}
-
-interface BrandChoiceGroup {
-  readonly kind: string;
-  readonly displayName: string;
-  readonly preferredChoice: InstallationChoice;
-  readonly choices: readonly InstallationChoice[];
-}
-
-function choiceKeyFor(kind: string, executablePath: string): string {
-  return `path:${kind}:${executablePath}`;
-}
-
-function buildBrandChoiceGroups(
-  runtimes: readonly RuntimeInstallation[],
-  runtimePreferences: Readonly<Record<string, string>>,
-  discovery: RuntimeDiscoveryResult | null
-): {
-  readonly brandGroups: readonly BrandChoiceGroup[];
-  readonly allChoices: readonly InstallationChoice[];
-} {
-  const grouped = groupRuntimesByKind(runtimes, runtimePreferences);
-  const byKind = new Map<
-    string,
-    {
-      displayName: string;
-      preferredKey: string;
-      choices: InstallationChoice[];
-      seenKeys: Set<string>;
-    }
-  >();
-
-  for (const group of grouped) {
-    const seenKeys = new Set<string>();
-    const groupChoices: InstallationChoice[] = [];
-    for (const inst of group.installations) {
-      const key = choiceKeyFor(inst.kind, inst.executablePath);
-      if (seenKeys.has(key)) continue;
-      seenKeys.add(key);
-      const origin = classifyInstallationOrigin(inst.executablePath).label;
-      const versionText = formatRuntimeVersion(inst.version);
-      const isPreferred = inst.runtimeId === group.preferred.runtimeId;
-      groupChoices.push({
-        key,
-        kind: inst.kind,
-        path: inst.executablePath,
-        label: `${group.displayName} · ${versionText} · ${origin}`,
-        versionLabel: `${versionText} · ${origin}${isPreferred ? ' · 首选' : ''}`,
-        isPreferred,
-        runtimeId: inst.runtimeId,
-        version: inst.version
-      });
-    }
-    byKind.set(group.kind, {
-      displayName: group.displayName,
-      preferredKey: choiceKeyFor(group.preferred.kind, group.preferred.executablePath),
-      choices: groupChoices,
-      seenKeys
-    });
-  }
-
-  for (const candidate of discovery?.candidates ?? []) {
-    if (candidate.adapter.status !== 'available') continue;
-    if (candidate.linkedRuntimeId !== undefined) continue;
-    const key = choiceKeyFor(candidate.kind, candidate.executablePath);
-    const existing = byKind.get(candidate.kind);
-    if (existing?.seenKeys.has(key)) continue;
-    const displayName = existing?.displayName ?? runtimeDisplayName(candidate.kind, candidate.brand);
-    const origin = classifyInstallationOrigin(candidate.executablePath).label;
-    const versionPart = candidate.version ? `${formatRuntimeVersion(candidate.version)} · ` : '';
-    const isFirstForKind = existing === undefined;
-    const item: InstallationChoice = {
-      key,
-      kind: candidate.kind,
-      path: candidate.executablePath,
-      label: `${displayName} · ${versionPart}${origin}（发现，登记后使用）`,
-      versionLabel: `${versionPart}${origin}（未登记，继续时登记）`,
-      isPreferred: isFirstForKind
-    };
-    if (existing) {
-      existing.seenKeys.add(key);
-      existing.choices.push(item);
-    } else {
-      byKind.set(candidate.kind, {
-        displayName,
-        preferredKey: key,
-        choices: [item],
-        seenKeys: new Set([key])
-      });
-    }
-  }
-
-  const brandGroups: BrandChoiceGroup[] = [];
-  const allChoices: InstallationChoice[] = [];
-  for (const [kind, entry] of byKind.entries()) {
-    const preferredChoice =
-      entry.choices.find((item) => item.key === entry.preferredKey) ?? entry.choices[0]!;
-    brandGroups.push({
-      kind,
-      displayName: entry.displayName,
-      preferredChoice,
-      choices: entry.choices
-    });
-    allChoices.push(...entry.choices);
-  }
-  return { brandGroups, allChoices };
 }
 
 function authLabel(status: RuntimeNativeStatus | null, kind: string | undefined): string {
@@ -189,23 +85,23 @@ function authLabel(status: RuntimeNativeStatus | null, kind: string | undefined)
         return '本机 Provider 已配置，不需要 OpenAI 账号';
       }
       return status.auth.connectionCount !== undefined && status.auth.connectionCount > 1
-        ? `检测到 ${status.auth.connectionCount} 条本机凭据，由 ${runtimeName} 选择当前账号`
+        ? `使用 ${runtimeName} 本机当前账号（检测到 ${status.auth.connectionCount} 条本机凭据）`
         : `使用 ${runtimeName} 本机当前账号`;
     case 'absent':
       if (status.auth.reasonCode === 'native_provider_env_missing') {
-        return `本机 Provider 需要环境变量 ${status.auth.requiredEnvKey ?? ''}（当前宿主未提供）`.trim();
+        return `需要宿主环境变量 ${status.auth.requiredEnvKey ?? ''}`.trim();
       }
       if (kind !== undefined && isExternalCredentialRuntime(kind)) {
-        return `${runtimeName} 通过外部环境变量提供凭据，请在宿主环境配置后重新检查`;
+        return `${runtimeName} 需通过宿主环境变量配置凭据`;
       }
-      return '未检测到该 Provider 的本机登录';
+      return '未检测到本机登录';
     case 'invalid':
       return '本机登录需要重新认证';
     case 'unknown':
       return '本机账号状态无法确认';
     case 'unsupported':
       return status.auth.reasonCode?.endsWith('_version_unsupported') === true
-        ? `所选 ${runtimeName} 版本低于当前适配器最低版本要求；请升级或选择另一个安装。`
+        ? `所选 ${runtimeName} 版本低于适配器最低要求；请升级或切换安装。`
         : '该 Runtime 不支持本机账号状态';
     default:
       return '尚未检查';
@@ -227,22 +123,24 @@ export function NewAgentDialog({
   onOpenRuntimes,
   onOpenRuntimeConfigs
 }: NewAgentDialogProps) {
-  const { brandGroups, allChoices: availableChoices } = useMemo(
-    () => buildBrandChoiceGroups(runtimes, runtimePreferences, discovery),
+  const { brandGroups, allOptions: availableChoices } = useMemo(
+    () => buildRuntimeBrandGroups(runtimes, runtimePreferences, discovery),
     [discovery, runtimePreferences, runtimes]
   );
+
   const storedForm = useRef(readCreateAgentForm()).current;
   const storedSave = useRef(readCreateAgentSave()).current;
+
   const [choiceKey, setChoiceKey] = useState(() =>
     storedForm?.choiceKey !== undefined && storedForm.choiceKey !== ''
       ? storedForm.choiceKey
       : brandGroups.length === 1
-        ? brandGroups[0]!.preferredChoice.key
+        ? brandGroups[0]!.preferred.key
         : ''
   );
-  const [showVersionPicker, setShowVersionPicker] = useState(false);
   const [runtime, setRuntime] = useState<RuntimeInstallation | null>(null);
   const [status, setStatus] = useState<RuntimeNativeStatus | null>(null);
+  const [registeringChoice, setRegisteringChoice] = useState(false);
   const [statusLoading, setStatusLoading] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [providerId, setProviderId] = useState(storedForm?.providerId ?? '');
@@ -255,7 +153,8 @@ export function NewAgentDialog({
   const [name, setName] = useState(storedForm?.name ?? '');
   const [description, setDescription] = useState(storedForm?.description ?? '');
   const [instructions, setInstructions] = useState(storedForm?.instructions ?? '');
-  const [localBusy, setBusy] = useState(false);
+  const [localBusy, setLocalBusy] = useState(false);
+  const [submitMode, setSubmitMode] = useState<'chat' | 'only' | null>(null);
   const saving = useObjectSaving(CREATE_AGENT_TASK_KEY);
   const busy = localBusy || saving;
   const [error, setError] = useState<string | null>(storedSave?.error ?? null);
@@ -265,6 +164,7 @@ export function NewAgentDialog({
   const [createdConfigIntent, setCreatedConfigIntent] = useState<string | null>(
     storedSave?.createdConfigIntent ?? null
   );
+  const [createdConfigObj, setCreatedConfigObj] = useState<RuntimeConfigSummary | null>(null);
   const [notice, setNotice] = useState<string | null>(storedSave?.notice ?? null);
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginFallback, setLoginFallback] = useState<{
@@ -276,18 +176,28 @@ export function NewAgentDialog({
   const [writeUncertain, setWriteUncertain] = useState<'config' | 'role' | null>(
     storedSave?.writeUncertain ?? null
   );
+
   const inspectSequence = useRef(0);
+  const choiceSequence = useRef(0);
   const currentRuntimeId = useRef<string | null>(null);
   const currentChoiceKey = useRef<string>('');
-  const autoPreselectSuppressed = useRef(false);
   const currentProviderId = useRef<string>('');
+  const autoPreselectSuppressed = useRef(false);
+  const hydratedDraftSelectionRef = useRef(false);
+  const activatedKeyRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      choiceSequence.current += 1;
+      inspectSequence.current += 1;
+      activatedKeyRef.current = null;
     };
   }, []);
+
   useEffect(() => {
     writeCreateAgentForm({
       choiceKey,
@@ -317,10 +227,7 @@ export function NewAgentDialog({
     choice === undefined ? undefined : brandGroups.find((group) => group.kind === choice.kind);
   currentChoiceKey.current = choice?.key ?? '';
   currentProviderId.current = providerId;
-  const providers = useMemo(
-    () => [...new Set((status?.models ?? []).map((model) => model.providerId))],
-    [status]
-  );
+
   const models = useMemo(
     () => (status?.models ?? []).filter((model) => model.providerId === providerId),
     [providerId, status]
@@ -351,109 +258,190 @@ export function NewAgentDialog({
     }
   }, [credentialId, eligibleCredentials]);
 
-  const inspect = async (target: RuntimeInstallation, selectedProvider?: string) => {
-    const token = ++inspectSequence.current;
-    const previousStatus = status;
-    const previousRuntimeId = runtime?.runtimeId;
-    const previousProviderId = providerId;
-    const previousModelId = modelId;
-    const previousEffort = effort;
-    const preserveSelection =
-      previousStatus !== null &&
-      previousRuntimeId === target.runtimeId &&
-      (selectedProvider === undefined || selectedProvider === previousProviderId);
-    currentRuntimeId.current = target.runtimeId;
-    setStatusLoading(true);
-    setStatusError(null);
-    try {
-      const next = await chatApi.nativeStatus(target.runtimeId, selectedProvider);
-      if (token !== inspectSequence.current || currentRuntimeId.current !== target.runtimeId) return;
-      setStatus(next);
-      const nextProviders = [...new Set(next.models.map((model) => model.providerId))];
-      const nextProvider =
-        selectedProvider !== undefined && nextProviders.includes(selectedProvider)
-          ? selectedProvider
-          : preserveSelection && nextProviders.includes(previousProviderId)
-            ? previousProviderId
-            : nextProviders[0] ?? '';
-      setProviderId(nextProvider);
-      const nextModels = next.models.filter((model) => model.providerId === nextProvider);
-      const preservedModel = preserveSelection
-        ? nextModels.find((model) => model.modelId === previousModelId)
-        : undefined;
-      const nextModel = preservedModel ?? nextModels[0];
-      setModelId(nextModel?.modelId ?? '');
-      const preservedEffort =
-        preservedModel !== undefined &&
-        (previousEffort === '' || preservedModel.efforts?.includes(previousEffort) === true)
-          ? previousEffort
-          : undefined;
-      if (preserveSelection && preservedModel === undefined) {
-        setNotice('之前选择的模型不再受当前安装支持，已重置为该 Provider 的首个模型。');
-      } else if (
-        preserveSelection &&
-        previousEffort !== '' &&
-        preservedModel !== undefined &&
-        preservedModel.efforts?.includes(previousEffort) !== true
-      ) {
-        setNotice('之前选择的推理强度不再受当前模型支持，已重置为默认值。');
+  const inspect = useCallback(
+    async (
+      target: RuntimeInstallation,
+      selectedProvider?: string,
+      options?: { readonly preserveCurrent?: boolean; readonly restoreDraftKey?: string }
+    ) => {
+      const token = ++inspectSequence.current;
+      const preserveSelection = options?.preserveCurrent === true;
+      const previousProviderId = currentProviderId.current;
+      const previousModelId = modelId;
+      const previousEffort = effort;
+      currentRuntimeId.current = target.runtimeId;
+      setStatusLoading(true);
+      setStatusError(null);
+      try {
+        const next = await chatApi.nativeStatus(target.runtimeId, selectedProvider);
+        if (
+          !mountedRef.current ||
+          token !== inspectSequence.current ||
+          currentRuntimeId.current !== target.runtimeId
+        ) {
+          return;
+        }
+        setStatus(next);
+
+        let nextProvider = '';
+        let nextModel = undefined as (typeof next.models)[number] | undefined;
+        let nextEffort = '';
+
+        // Restore stored form draft once on mount if it belongs to this exact installation.
+        if (
+          !hydratedDraftSelectionRef.current &&
+          options?.restoreDraftKey !== undefined &&
+          storedForm?.choiceKey === options.restoreDraftKey &&
+          storedForm.providerId !== '' &&
+          storedForm.modelId !== ''
+        ) {
+          hydratedDraftSelectionRef.current = true;
+          const draftModel = next.models.find(
+            (item) =>
+              item.providerId === storedForm.providerId && item.modelId === storedForm.modelId
+          );
+          if (draftModel !== undefined) {
+            nextProvider = draftModel.providerId;
+            nextModel = draftModel;
+            nextEffort = reconcileEffortForModel(storedForm.effort, draftModel);
+          }
+        }
+
+        if (nextModel === undefined) {
+          const targetProvider = selectedProvider ?? (preserveSelection ? previousProviderId : '');
+          if (preserveSelection && targetProvider !== '') {
+            const inPrevProvider = next.models.filter(
+              (item) => item.providerId === targetProvider
+            );
+            if (inPrevProvider.length > 0) {
+              nextProvider = targetProvider;
+              const kept = inPrevProvider.find((item) => item.modelId === previousModelId);
+              if (kept !== undefined) {
+                nextModel = kept;
+                nextEffort = reconcileEffortForModel(previousEffort, kept);
+                if (
+                  previousEffort !== '' &&
+                  kept.efforts?.includes(previousEffort) !== true
+                ) {
+                  setNotice('之前选择的思考强度不再受当前模型支持，已重置为默认值。');
+                }
+              } else {
+                const picked = pickDefaultRuntimeModel(next.models, targetProvider);
+                nextModel = picked.model;
+                nextEffort = picked.effort;
+                setNotice('之前选择的模型不再受当前安装支持，已重置为默认可用模型。');
+              }
+            }
+          } else if (selectedProvider !== undefined) {
+            const picked = pickDefaultRuntimeModel(next.models, selectedProvider);
+            nextProvider = picked.providerId;
+            nextModel = picked.model;
+            nextEffort = picked.effort;
+          }
+        }
+
+        if (nextModel === undefined && next.models.length > 0) {
+          const picked = pickDefaultRuntimeModel(next.models, selectedProvider);
+          nextProvider = picked.providerId;
+          nextModel = picked.model;
+          nextEffort = picked.effort;
+        }
+
+        setProviderId(nextProvider);
+        setModelId(nextModel?.modelId ?? '');
+        setEffort(nextEffort);
+
+        if (selectedProvider === undefined && nextProvider !== '') {
+          const withAuth = await chatApi.nativeStatus(target.runtimeId, nextProvider);
+          if (
+            !mountedRef.current ||
+            token !== inspectSequence.current ||
+            currentRuntimeId.current !== target.runtimeId
+          ) {
+            return;
+          }
+          setStatus(withAuth);
+        }
+      } catch (inspectionError) {
+        if (
+          !mountedRef.current ||
+          token !== inspectSequence.current ||
+          currentRuntimeId.current !== target.runtimeId
+        ) {
+          return;
+        }
+        setStatus(null);
+        setProviderId('');
+        setModelId('');
+        setEffort('');
+        setStatusError(
+          inspectionError instanceof Error ? inspectionError.message : String(inspectionError)
+        );
+      } finally {
+        if (
+          mountedRef.current &&
+          token === inspectSequence.current &&
+          currentRuntimeId.current === target.runtimeId
+        ) {
+          setStatusLoading(false);
+        }
       }
-      setEffort(
-        preservedEffort ??
-          nextModel?.defaultEffort ??
-          nextModel?.efforts?.[0] ??
-          ''
-      );
-      if (selectedProvider === undefined && nextProvider !== '') {
-        const withAuth = await chatApi.nativeStatus(target.runtimeId, nextProvider);
-        if (token !== inspectSequence.current || currentRuntimeId.current !== target.runtimeId) return;
-        setStatus(withAuth);
-      }
-    } catch (inspectionError) {
-      if (token !== inspectSequence.current || currentRuntimeId.current !== target.runtimeId) return;
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [effort, modelId]
+  );
+
+  const activateChoice = useCallback(
+    async (targetChoice: RuntimeInstallationOption, options?: { readonly restoreDraft?: boolean }) => {
+      if (busy) return;
+      const selectSeq = ++choiceSequence.current;
+      inspectSequence.current += 1;
+      currentChoiceKey.current = targetChoice.key;
+      activatedKeyRef.current = targetChoice.key;
+      setChoiceKey(targetChoice.key);
+      setRegisteringChoice(true);
+      setStatusLoading(true);
+      setStatusError(null);
+      setError(null);
+      setNotice(null);
+      setLoginFallback(null);
+      setRuntime(null);
       setStatus(null);
       setProviderId('');
       setModelId('');
-      setStatusError(
-        inspectionError instanceof Error ? inspectionError.message : String(inspectionError)
-      );
-    } finally {
-      if (token === inspectSequence.current && currentRuntimeId.current === target.runtimeId) {
-        setStatusLoading(false);
-      }
-    }
-  };
+      setEffort('');
+      currentRuntimeId.current = null;
 
-  const chooseRuntime = async () => {
-    if (choice === undefined || busy) return;
-    setBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const registered = await chatApi.registerRuntime(choice.path, choice.kind);
-      if (choice.runtimeId !== undefined && registered.runtimeId !== choice.runtimeId) {
-        throw new Error('所选安装路径已解析为另一个安装记录；不会静默重绑。');
+      try {
+        const registered = await chatApi.registerRuntime(targetChoice.path, targetChoice.kind);
+        if (!mountedRef.current || selectSeq !== choiceSequence.current) return;
+        if (targetChoice.runtimeId !== undefined && registered.runtimeId !== targetChoice.runtimeId) {
+          throw new Error('所选安装路径已解析为另一个安装记录；不会静默重绑。');
+        }
+        onRuntimeRegistered(registered);
+        if (targetChoice.version !== undefined && targetChoice.version !== registered.version) {
+          setNotice(
+            `安装版本已从 ${targetChoice.version} 重新核对为 ${registered.version}；保留原安装登记。`
+          );
+        }
+        setRuntime(registered);
+        setRegisteringChoice(false);
+        await inspect(registered, undefined, {
+          ...(options?.restoreDraft === true ? { restoreDraftKey: targetChoice.key } : {})
+        });
+      } catch (registrationError) {
+        if (!mountedRef.current || selectSeq !== choiceSequence.current) return;
+        setRuntime(null);
+        setStatus(null);
+        setRegisteringChoice(false);
+        setStatusLoading(false);
+        setStatusError(
+          registrationError instanceof Error ? registrationError.message : String(registrationError)
+        );
       }
-      if (currentChoiceKey.current !== choice.key) return;
-      onRuntimeRegistered(registered);
-      if (choice.version !== undefined && choice.version !== registered.version) {
-        setNotice(`安装版本已从 ${choice.version} 重新核对为 ${registered.version}；保留原安装登记。`);
-      } else if (choice.runtimeId === undefined) {
-        setNotice(`已登记 ${choice.kind}，后续只复用这个安装。`);
-      }
-      setRuntime(registered);
-      await inspect(registered);
-    } catch (registrationError) {
-      setRuntime(null);
-      setStatus(null);
-      setStatusLoading(false);
-      setError(
-        registrationError instanceof Error ? registrationError.message : String(registrationError)
-      );
-    } finally {
-      setBusy(false);
-    }
-  };
+    },
+    [busy, inspect, onRuntimeRegistered]
+  );
 
   useEffect(() => {
     if (nativeOnlyRuntime && authMode !== 'native_current') {
@@ -461,26 +449,57 @@ export function NewAgentDialog({
     }
   }, [authMode, nativeOnlyRuntime, providerId, runtime]);
 
+  // Keep choice synchronized with available installations and auto-inspect on single brand or restored draft.
   useEffect(() => {
     if (choiceKey !== '' && !availableChoices.some((item) => item.key === choiceKey)) {
       autoPreselectSuppressed.current = true;
+      activatedKeyRef.current = null;
+      choiceSequence.current += 1;
+      inspectSequence.current += 1;
+      currentRuntimeId.current = null;
       setChoiceKey('');
       setRuntime(null);
       setStatus(null);
+      setRegisteringChoice(false);
+      setStatusLoading(false);
+      setStatusError(null);
       setProviderId('');
       setModelId('');
       setEffort('');
       return;
     }
-    if (
-      choiceKey === '' &&
-      !autoPreselectSuppressed.current &&
-      brandGroups.length === 1
-    ) {
-      setChoiceKey(brandGroups[0]!.preferredChoice.key);
-    }
-  }, [availableChoices, brandGroups, choiceKey]);
 
+    if (choiceKey === '' && !autoPreselectSuppressed.current && brandGroups.length === 1) {
+      const onlyChoice = brandGroups[0]!.preferred;
+      if (activatedKeyRef.current !== onlyChoice.key) {
+        void activateChoice(onlyChoice, { restoreDraft: true });
+      }
+      return;
+    }
+
+    if (choice !== undefined && activatedKeyRef.current !== choice.key) {
+      void activateChoice(choice, { restoreDraft: true });
+    }
+  }, [activateChoice, availableChoices, brandGroups, choice, choiceKey]);
+
+  useEffect(() => {
+    if (saving) return;
+    const latest = readCreateAgentSave();
+    if (latest === undefined) return;
+    setCreatedConfigId(latest.createdConfigId);
+    setCreatedConfigIntent(latest.createdConfigIntent);
+    setWriteUncertain(latest.writeUncertain);
+    setError(latest.error);
+    setNotice(latest.notice);
+  }, [saving]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !busy) onClose();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [busy, onClose]);
 
   const openNativeLogin = async (target: RuntimeInstallation, selectedProvider: string) => {
     if (loginBusy) return;
@@ -491,17 +510,21 @@ export function NewAgentDialog({
     try {
       const result = await chatApi.openRuntimeLogin(target.runtimeId, selectedProvider);
       if (
+        !mountedRef.current ||
         currentRuntimeId.current !== capturedRuntimeId ||
         currentProviderId.current !== capturedProviderId
       ) {
         return;
       }
       if (result.status === 'opened') {
-        setNotice('已在前台终端打开官方登录；请在该终端完成登录后点击“重新检查”，工作台不会自动把打开动作当成已登录。');
+        setNotice(
+          '已在前台终端打开官方登录；请在该终端完成登录后点击“重新检查”，工作台不会自动把打开动作当成已登录。'
+        );
       } else if (result.status === 'busy') {
         setNotice('当前选择已有一个登录动作在运行；请先完成或关闭该终端，再重新检查。');
       } else if (result.status === 'unavailable') {
-        const ownedLogin = capturedProviderId === '' || status?.auth?.providerId === capturedProviderId;
+        const ownedLogin =
+          capturedProviderId === '' || status?.auth?.providerId === capturedProviderId;
         setLoginFallback({
           runtimeId: capturedRuntimeId,
           providerId: capturedProviderId,
@@ -518,12 +541,14 @@ export function NewAgentDialog({
       }
     } catch (loginError) {
       if (
+        !mountedRef.current ||
         currentRuntimeId.current !== capturedRuntimeId ||
         currentProviderId.current !== capturedProviderId
       ) {
         return;
       }
-      const ownedLogin = capturedProviderId === '' || status?.auth?.providerId === capturedProviderId;
+      const ownedLogin =
+        capturedProviderId === '' || status?.auth?.providerId === capturedProviderId;
       setLoginFallback({
         runtimeId: capturedRuntimeId,
         providerId: capturedProviderId,
@@ -532,7 +557,7 @@ export function NewAgentDialog({
       });
       setNotice(loginError instanceof Error ? loginError.message : String(loginError));
     } finally {
-      setLoginBusy(false);
+      if (mountedRef.current) setLoginBusy(false);
     }
   };
 
@@ -553,6 +578,10 @@ export function NewAgentDialog({
       ? loginFallback
       : null;
   const loginOwned = providerId === '' || status?.auth?.providerId === providerId;
+  const login = status?.login;
+  const loginDisplay = selectedLoginFallback?.display ?? (loginOwned ? login?.display : undefined);
+  const loginHint = selectedLoginFallback?.hint ?? (loginOwned ? login?.hint : undefined);
+
   const loginHandoffButton = (selectedProvider: string, allowLaunch: boolean) =>
     allowLaunch &&
     !statusLoading &&
@@ -571,9 +600,12 @@ export function NewAgentDialog({
       <button
         type="button"
         className="quiet-button"
-        disabled={loginBusy || statusLoading || !loginOwned || (!selectedLoginFallback && !status?.login)}
+        disabled={
+          loginBusy || statusLoading || !loginOwned || (!selectedLoginFallback && !status?.login)
+        }
         onClick={() => {
-          const command = selectedLoginFallback?.display ?? (loginOwned ? status?.login?.display : undefined);
+          const command =
+            selectedLoginFallback?.display ?? (loginOwned ? status?.login?.display : undefined);
           if (command) void copyLoginCommand(command);
         }}
       >
@@ -581,18 +613,19 @@ export function NewAgentDialog({
       </button>
     );
 
-  const submit = async () => {
+  const submit = async (startChat: boolean) => {
     if (busy || writeUncertain !== null) return;
     if (choice === undefined) {
-      setError('没有可用的本机安装。');
+      setError('请先选择一个本机 Runtime 安装。');
       return;
     }
     if (name.trim() === '') {
-      setError('请填写角色名称。');
+      setError('请填写智能体名称。');
+      nameInputRef.current?.focus();
       return;
     }
-    if (providerId === '' || modelId === '' || statusLoading) {
-      setError('需要选择一个实际可用且检查完成的 Provider 与模型。');
+    if (providerId === '' || modelId === '' || statusLoading || registeringChoice) {
+      setError('需要等待所选 Runtime 检查完成并选择一个可用模型。');
       return;
     }
     const statusBound =
@@ -611,12 +644,15 @@ export function NewAgentDialog({
       setError('工作台凭据模式需要选择一个已有的模型 Key。');
       return;
     }
+
     const token = beginObjectSave(CREATE_AGENT_TASK_KEY);
     if (token === null) return;
-    setBusy(true);
+    setLocalBusy(true);
+    setSubmitMode(startChat ? 'chat' : 'only');
     setError(null);
     setNotice(null);
     patchCreateAgentSave({ error: null, notice: null, roleId: null, roleName: null });
+
     const submittedIntent = JSON.stringify({
       runtimeId: choice.runtimeId ?? runtime?.runtimeId ?? '',
       providerId,
@@ -633,6 +669,11 @@ export function NewAgentDialog({
         ? createdConfigId
         : null;
     let configReceipt = reusableConfigId;
+    let resolvedConfig: RuntimeConfigSummary | undefined =
+      reusableConfigId !== null && createdConfigObj?.runtimeConfigId === reusableConfigId
+        ? createdConfigObj
+        : undefined;
+
     try {
       const target = runtime;
       if (target === null) {
@@ -667,8 +708,10 @@ export function NewAgentDialog({
         });
         configId = config.runtimeConfigId;
         configReceipt = config.runtimeConfigId;
+        resolvedConfig = config;
         setCreatedConfigId(config.runtimeConfigId);
         setCreatedConfigIntent(submittedIntent);
+        setCreatedConfigObj(config);
         setNotice('运行配置已创建，后续保存失败会复用这个配置。');
         patchCreateAgentSave({
           createdConfigId: config.runtimeConfigId,
@@ -690,7 +733,10 @@ export function NewAgentDialog({
       });
       if (mountedRef.current) {
         clearCreateAgentSession();
-        onCreated(role);
+        onCreated(role, {
+          startChat,
+          ...(resolvedConfig === undefined ? {} : { config: resolvedConfig })
+        });
       }
     } catch (submitError) {
       const definiteRejection =
@@ -714,649 +760,600 @@ export function NewAgentDialog({
       }
     } finally {
       completeObjectSave(token);
-      setBusy(false);
+      if (mountedRef.current) {
+        setLocalBusy(false);
+        setSubmitMode(null);
+      }
     }
   };
 
-  const login = status?.login;
-  const loginDisplay = selectedLoginFallback?.display ?? (loginOwned ? login?.display : undefined);
-  const loginHint = selectedLoginFallback?.hint ?? (loginOwned ? login?.hint : undefined);
-  const step = runtime === null ? 1 : 2;
-  const authReady = authMode === 'workbench_credential'
-    ? selectedCredential !== undefined
-    : status?.auth?.status === 'present' &&
-      runtime !== null &&
-      status.runtimeId === runtime.runtimeId &&
-      status.auth?.providerId === providerId;
+  const authReady =
+    authMode === 'workbench_credential'
+      ? selectedCredential !== undefined
+      : status?.auth?.status === 'present' &&
+        runtime !== null &&
+        status.runtimeId === runtime.runtimeId &&
+        status.auth?.providerId === providerId;
 
-  const workspaceRef = useRef<HTMLElement | null>(null);
-  useEffect(() => {
-    if (step === 1) workspaceRef.current?.focus();
-  }, [step]);
-  useEffect(() => {
-    if (saving) return;
-    const latest = readCreateAgentSave();
-    if (latest === undefined) return;
-    setCreatedConfigId(latest.createdConfigId);
-    setCreatedConfigIntent(latest.createdConfigIntent);
-    setWriteUncertain(latest.writeUncertain);
-    setError(latest.error);
-    setNotice(latest.notice);
-  }, [saving]);
+  const canSubmit =
+    !busy &&
+    writeUncertain === null &&
+    choice !== undefined &&
+    runtime !== null &&
+    !registeringChoice &&
+    !statusLoading &&
+    providerId !== '' &&
+    modelId !== '' &&
+    authReady;
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !busy) onClose();
-    };
-    document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
-  }, [busy, onClose]);
-
-  const backToSelection = () => {
-    inspectSequence.current += 1;
-    currentRuntimeId.current = null;
-    setRuntime(null);
-    setStatus(null);
-    setStatusLoading(false);
-    setStatusError(null);
-    setProviderId('');
-    setModelId('');
-    setEffort('');
-    setLoginFallback(null);
-  };
-
-  const footer = (
-        <>
-          <button type="button" className="quiet-button" onClick={onClose} disabled={busy}>
-            取消
-          </button>
-          {step === 1 ? (
-            <button
-              type="button"
-              className="primary-button"
-              onClick={() => void chooseRuntime()}
-              disabled={busy || statusLoading || choice === undefined}
-            >
-              继续
-            </button>
-          ) : (
-    <>
-      <button
-                type="button"
-                className="quiet-button"
-        onClick={() => {
-                  inspectSequence.current += 1;
-                  currentRuntimeId.current = null;
-                  setRuntime(null);
-                  setStatus(null);
-                  setStatusLoading(false);
-                  setStatusError(null);
-                  setProviderId('');
-                  setModelId('');
-                  setEffort('');
-                  setLoginFallback(null);
-                }}
-                disabled={busy}
-              >
-                返回选择安装
-              </button>
-      <button
-                type="button"
-                className="primary-button"
-                onClick={() => void submit()}
-                disabled={busy || writeUncertain !== null || choice === undefined || !authReady}
-              >
-                {busy ? '正在保存…' : '创建智能体'}
-              </button>
-    </>
-          )}
-        </>
-  );
+  const previewBrandName =
+    selectedBrandGroup?.displayName ??
+    (runtime ? runtimeDisplayName(runtime.kind, runtime.brand) : undefined);
+  const previewModelName = selectedModel?.displayName ?? (modelId || undefined);
+  const previewEffort = efforts.length > 0 && effort ? formatEffortLabel(effort) : undefined;
+  const nativeAuthNeedsAttention =
+    authMode === 'native_current' &&
+    status !== null &&
+    status.auth !== undefined &&
+    status.auth.status !== 'present';
 
   return (
-    <section
-      className="config-page create-workspace"
-      aria-labelledby="create-agent-title"
-      ref={workspaceRef}
-      tabIndex={-1}
-    >
+    <section className="config-page create-workspace" aria-labelledby="create-agent-title">
       <header className="create-workspace__header">
         <button
           type="button"
           className="quiet-button create-workspace__back"
-          onClick={step === 1 ? onClose : backToSelection}
+          onClick={onClose}
           disabled={busy}
-          aria-label={step === 1 ? '取消新建智能体' : '返回上一步'}
+          aria-label="取消新建智能体"
         >
           <ArrowLeft size={16} aria-hidden="true" />
         </button>
         <div className="create-workspace__title">
           <h1 id="create-agent-title">新建智能体</h1>
+          <p>填写身份、点选本机 Runtime 与模型，创建后可直接开始对话。</p>
         </div>
-        <p className="config-step-label create-workspace__step" role="status">
-          {step === 1 ? '步骤 1 / 2 · 选择本机安装' : '步骤 2 / 2 · 账号、模型与角色内容'}
-        </p>
       </header>
+
       <div className="create-workspace__body">
-        <div
-          className={`create-workspace__inner${step === 2 ? ' create-workspace__inner--config' : ''}`}
-        >
-      <div className="config-form">
-        {error ? <ErrorNotice message={error} /> : null}
-        {writeUncertain !== null ? (
-          <div className="config-notice config-notice--attention" role="status">
-            <AlertTriangle size={15} aria-hidden="true" />
-            <span>写入结果未确认，已锁住同一个创建动作；不会自动重试。</span>
-            {writeUncertain === 'config' ? (
-              <button type="button" className="quiet-button" onClick={onOpenRuntimeConfigs}>
-                核对运行配置
+        <div className="create-workspace__inner create-workspace__inner--studio">
+          {error ? <ErrorNotice message={error} /> : null}
+          {writeUncertain !== null ? (
+            <div className="config-notice config-notice--attention" role="status">
+              <AlertTriangle size={15} aria-hidden="true" />
+              <span>写入结果未确认，已锁住同一个创建动作；不会自动重试。</span>
+              {writeUncertain === 'config' ? (
+                <button type="button" className="quiet-button" onClick={onOpenRuntimeConfigs}>
+                  核对运行配置
+                </button>
+              ) : (
+                <button type="button" className="quiet-button" onClick={onClose}>
+                  关闭并核对角色目录
+                </button>
+              )}
+              <button
+                type="button"
+                className="quiet-button"
+                onClick={() => {
+                  setWriteUncertain(null);
+                  if (writeUncertain === 'config') {
+                    setCreatedConfigId(null);
+                    setCreatedConfigObj(null);
+                  }
+                  setCreatedConfigIntent(writeUncertain === 'config' ? null : createdConfigIntent);
+                  setError(null);
+                  patchCreateAgentSave({
+                    writeUncertain: null,
+                    error: null,
+                    ...(writeUncertain === 'config'
+                      ? { createdConfigId: null, createdConfigIntent: null }
+                      : {})
+                  });
+                }}
+              >
+                确认未创建，以新意图重试
               </button>
-            ) : (
-              <button type="button" className="quiet-button" onClick={onClose}>
-                关闭并核对角色目录
-              </button>
-            )}
-            <button
-              type="button"
-              className="quiet-button"
-              onClick={() => {
-                setWriteUncertain(null);
-                if (writeUncertain === 'config') setCreatedConfigId(null);
-                setCreatedConfigIntent(writeUncertain === 'config' ? null : createdConfigIntent);
-                setError(null);
-                patchCreateAgentSave({
-                  writeUncertain: null,
-                  error: null,
-                  ...(writeUncertain === 'config'
-                    ? { createdConfigId: null, createdConfigIntent: null }
-                    : {})
-                });
-              }}
-            >
-              确认未创建，以新意图重试
-            </button>
-          </div>
-        ) : null}
-        {notice ? <p className="config-success" role="status">{notice}</p> : null}
-
-        <section className="settings-card">
-          <header className="settings-card__header">
-            <div>
-              <h2>本机安装</h2>
-              <p>发现结果只代表文件存在；安装、适配器、登录和执行能力分别判断。</p>
             </div>
-            <button type="button" className="quiet-button" onClick={onRefreshDiscovery} disabled={discoveryLoading}>
-              <RefreshCw size={13} aria-hidden="true" />
-              重新发现
-            </button>
-          </header>
-          <div className="settings-card__body">
-            {discoveryLoading ? (
-              <p role="status">正在发现本机运行时…</p>
-            ) : discoveryError ? (
-              <ErrorNotice message={discoveryError} onRetry={onRefreshDiscovery} />
-            ) : (
-              <>
-                {discovery !== null && discovery.status !== 'complete' ? (
-                  <div className="config-notice" role="status">
-                    <AlertTriangle size={15} aria-hidden="true" />
-                    <span>本机运行时发现未完成或部分失败；已知安装仍可选择，请重新发现确认真实结果。</span>
-                    <button type="button" className="quiet-button" onClick={onRefreshDiscovery}>
-                      重新发现
-                    </button>
-                  </div>
-                ) : null}
-                {brandGroups.length > 0 ? (
-                  <>
-                <label className="field">
-                  <span>选择 CLI 运行时</span>
-                  <select
-                    aria-label="本机 Runtime 安装"
-                    value={selectedBrandGroup?.preferredChoice.key ?? ''}
-                    disabled={busy || statusLoading}
-                    onChange={(event) => {
-                      const nextKey = event.target.value;
-                      inspectSequence.current += 1;
-                      currentRuntimeId.current = null;
-                      autoPreselectSuppressed.current = nextKey === '';
-                      setShowVersionPicker(false);
-                      setChoiceKey(nextKey);
-                      setRuntime(null);
-                      setStatus(null);
-                      setStatusLoading(false);
-                      setStatusError(null);
-                      setProviderId('');
-                      setModelId('');
-                      setEffort('');
-                      setLoginFallback(null);
-                    }}
-                  >
-                    {brandGroups.length !== 1 || selectedBrandGroup === undefined ? (
-                      <option value="">选择本机安装</option>
-                    ) : null}
-                    {brandGroups.map((group) => (
-                      <option key={group.kind} value={group.preferredChoice.key}>
-                        {group.preferredChoice.label}
-                        {group.choices.length > 1 ? `（共 ${group.choices.length} 个版本）` : ''}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                {selectedBrandGroup !== undefined && selectedBrandGroup.choices.length > 1 ? (
-                  <div style={{ marginTop: 6 }}>
-                    <button
-                      type="button"
-                      className="config-link"
-                      onClick={() => setShowVersionPicker((open) => !open)}
-                      disabled={busy || statusLoading}
-                      aria-expanded={showVersionPicker}
-                    >
-                      {showVersionPicker
-                        ? `收起 ${selectedBrandGroup.displayName} 版本列表`
-                        : `切换该品牌其它已装版本（当前：${choice?.versionLabel ?? ''}，共 ${selectedBrandGroup.choices.length} 个）`}
-                    </button>
-                    {showVersionPicker ? (
-                      <label className="field" style={{ marginTop: 8 }}>
-                        <span>{selectedBrandGroup.displayName} 已安装版本</span>
-                        <select
-                          aria-label="该品牌已安装版本"
-                          value={choiceKey}
-                          disabled={busy || statusLoading}
-                          onChange={(event) => {
-                            inspectSequence.current += 1;
-                            currentRuntimeId.current = null;
-                            setChoiceKey(event.target.value);
-                            setRuntime(null);
-                            setStatus(null);
-                            setStatusLoading(false);
-                            setStatusError(null);
-                            setProviderId('');
-                            setModelId('');
-                            setEffort('');
-                            setLoginFallback(null);
-                          }}
-                        >
-                          {selectedBrandGroup.choices.map((item) => (
-                            <option key={item.key} value={item.key}>
-                              {item.versionLabel}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                    ) : null}
-                  </div>
-                ) : null}
-                {runtime === null ? null : (
-                  <>
-                    <p className="runtime-capability-strip">
-                      {summarizeRuntimeCapabilities(runtime)}
-                    </p>
-                    <button
-                      type="button"
-                      className="quiet-button"
-                      onClick={() => void chooseRuntime()}
-                      disabled={busy || choice === undefined || statusLoading}
-                    >
-                      重新检查此安装
-                    </button>
-                  </>
-                )}
-              </>
-                ) : discovery !== null && discovery.status === 'complete' ? (
-                  <div className="config-notice" role="status">
-                    <AlertTriangle size={15} aria-hidden="true" />
-                    <RuntimeInstallGuide />
-                    <span>没有发现可用安装。可在运行时目录查看检测结果或手动登记。</span>
-                    <button type="button" className="quiet-button" onClick={onOpenRuntimes}>
-                      打开运行时目录
-                    </button>
-                    <button type="button" className="quiet-button" onClick={onOpenConnections}>
-                      打开连接
-                    </button>
-                  </div>
-                ) : null}
-              </>
-            )}
-          </div>
-        </section>
+          ) : null}
+          {notice ? (
+            <p className="config-success" role="status">
+              {notice}
+            </p>
+          ) : null}
 
-        {runtime !== null ? (
-          <section className="settings-card">
-            <header className="settings-card__header">
-              <div>
-                <h2>账号与模型</h2>
-                <p>Provider 与模型来自所选安装的实际目录；默认选择本机当前账号。</p>
+          <div className="editorial-sheet create-studio-sheet">
+            {/* Section 1: 基本身份 */}
+            <section className="editorial-sheet__section" aria-labelledby="create-step-identity">
+              <header className="editorial-sheet__header">
+                <div className="create-step-heading">
+                  <span className="create-step-index" aria-hidden="true">
+                    1
+                  </span>
+                  <div>
+                    <h2 id="create-step-identity">基本身份</h2>
+                    <p>为智能体起一个易于辨识的名称，并可选补充角色简介与系统指令。</p>
+                  </div>
+                </div>
+              </header>
+
+              <div className="create-identity-row">
+                <span className="create-identity-avatar" aria-hidden="true">
+                  {name.trim().charAt(0) || '?'}
+                </span>
+                <div className="create-identity-fields">
+                  <label className="field">
+                    <span>名称</span>
+                    <input
+                      ref={nameInputRef}
+                      aria-label="名称"
+                      placeholder="例如：代码审查专家、架构顾问"
+                      value={name}
+                      disabled={busy || writeUncertain !== null}
+                      maxLength={200}
+                      onChange={(event) => setName(event.target.value)}
+                      autoFocus
+                    />
+                  </label>
+                  <label className="field">
+                    <span>简介（可选）</span>
+                    <input
+                      aria-label="简介（可选）"
+                      placeholder="一句话说明它擅长什么…"
+                      value={description}
+                      disabled={busy || writeUncertain !== null}
+                      maxLength={4000}
+                      onChange={(event) => setDescription(event.target.value)}
+                    />
+                  </label>
+                </div>
               </div>
-            </header>
-            <div className="settings-card__body">
-              {statusLoading ? (
-                <p role="status">正在读取账号与模型元数据…</p>
-              ) : statusError ? (
-                <ErrorNotice message={statusError} onRetry={() => void inspect(runtime, providerId || undefined)} />
+
+              <label className="field create-instructions-field">
+                <span>系统指令（可选）</span>
+                <textarea
+                  aria-label="系统指令（可选）"
+                  placeholder="定义智能体的工作风格、规范或默认约束，创建后也可随时调整…"
+                  value={instructions}
+                  disabled={busy || writeUncertain !== null}
+                  rows={3}
+                  onChange={(event) => setInstructions(event.target.value)}
+                />
+              </label>
+            </section>
+
+            {/* Section 2: 选择 Runtime */}
+            <section className="editorial-sheet__section" aria-labelledby="create-step-runtime">
+              <header className="editorial-sheet__header">
+                <div className="create-step-heading">
+                  <span className="create-step-index" aria-hidden="true">
+                    2
+                  </span>
+                  <div>
+                    <h2 id="create-step-runtime">选择 Runtime</h2>
+                    <p>点选本机可用的 CLI 品牌，自动登记并检查可用模型与账号状态。</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="quiet-button"
+                  onClick={onRefreshDiscovery}
+                  disabled={discoveryLoading || busy}
+                >
+                  <RefreshCw size={13} aria-hidden="true" />
+                  重新发现
+                </button>
+              </header>
+
+              {discoveryLoading ? (
+                <p className="create-inline-status" role="status">
+                  正在发现本机运行时…
+                </p>
+              ) : discoveryError ? (
+                <ErrorNotice message={discoveryError} onRetry={onRefreshDiscovery} />
               ) : (
                 <>
-                  {status !== null && status.nativeStore !== undefined && status.nativeStore.status !== 'ready' ? (
-                    <div className="config-notice" role="status">
+                  {discovery !== null && discovery.status !== 'complete' ? (
+                    <div className="config-notice" role="status" style={{ marginBottom: 12 }}>
                       <AlertTriangle size={15} aria-hidden="true" />
                       <span>
-                        {status.nativeStore.status === 'missing'
-                          ? status.auth?.status === 'present'
-                            ? '所选本机 Profile 尚未创建；保存角色不会创建它。首次执行只会在该选定 Profile 初始化会话目录。'
-                            : '本机尚无该 Runtime 的账号库。请由你在终端完成官方登录，然后无需 Provider 直接刷新。'
-                          : status.nativeStore.status === 'unreadable'
-                            ? '本机账号库不可读；不会把它当作未登录，也不会创建另一份数据库。'
-                            : '无法确认本机账号库；不会猜测账号状态。'}
+                        本机运行时发现未完成或部分失败；已知安装仍可选择，请重新发现确认真实结果。
                       </span>
-                      {status.nativeStore.status === 'missing' && login ? (
-                        <>
-                          <code>{loginDisplay}</code>
-                          {loginHint ? <span>{loginHint}</span> : null}
-                          {loginHandoffButton(providerId, true)}
-                        </>
-                      ) : null}
-                      <button
-                        type="button"
-                        className="quiet-button"
-                        onClick={() => void inspect(runtime)}
-                      >
-                        刷新登录状态
+                      <button type="button" className="quiet-button" onClick={onRefreshDiscovery}>
+                        重新发现
                       </button>
                     </div>
                   ) : null}
-                  {providers.length === 0 && status?.nativeStore?.status === 'ready' ? (
-                    <p className="form-error" role="alert">
-                      该安装未报告可用模型；不能把它标成可运行。
-                    </p>
-                  ) : null}
-                  {providers.length > 0 ? (
-                  <div className="config-form config-form--grid">
-                    <label className="field">
-                      <span>Provider</span>
-                      <select
-                        aria-label="Provider"
-                        disabled={busy || statusLoading}
-                        value={providerId}
-                        onChange={(event) => {
-                          const nextModel = status?.models.find(
-                            (model) => model.providerId === event.target.value
-                          );
-                          setStatus(null);
-                          setLoginFallback(null);
-                          setProviderId(event.target.value);
-                          setModelId(nextModel?.modelId ?? '');
-                          setEffort(nextModel?.defaultEffort ?? nextModel?.efforts?.[0] ?? '');
-                              void inspect(runtime, event.target.value);
-                        }}
-                      >
-                        {providers.map((provider) => (
-                          <option key={provider} value={provider}>{provider}</option>
-                        ))}
-                      </select>
-                    </label>
-                    <label className="field">
-                      <span>模型</span>
-                      <select
-                        aria-label="模型"
-                        disabled={busy || statusLoading}
-                        value={modelId}
-                        onChange={(event) => {
-                          const next = models.find((model) => model.modelId === event.target.value);
-                          setModelId(event.target.value);
-                          setEffort(next?.defaultEffort ?? next?.efforts?.[0] ?? '');
-                            }}
-                      >
-                        {models.map((model) => (
-                          <option key={model.modelId} value={model.modelId}>
-                            {model.displayName ?? model.modelId}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    {selectedModel?.catalogSource === 'bundled' ? (
-                      <div className="config-notice" role="status">
-                        该模型目录来自所选安装的离线快照，未确认当前账号的可用范围。
-                      </div>
-                    ) : null}
-                    {efforts.length > 0 ? (
-                      <label className="field">
-                        <span>推理强度</span>
-                        <select
-                          aria-label="推理强度"
-                          disabled={busy || statusLoading}
-                          value={effort}
-                          onChange={(event) => {
-                            setEffort(event.target.value);
-                                }}
-                        >
-                          {efforts.map((value) => (
-                            <option key={value} value={value}>{value}</option>
-                          ))}
-                        </select>
-                      </label>
-                    ) : null}
-                  </div>
-                  ) : null}
 
-                  <div className="config-form">
-                    <label className="config-check">
-                      <input
-                        type="radio"
-                        name="auth-mode"
-                        disabled={busy || writeUncertain !== null}
-                        checked={authMode === 'native_current'}
-                        onChange={() => {
-                          setAuthMode('native_current');
-                            }}
-                      />
-                      <span>使用本机当前账号</span>
-                    </label>
-                    {authMode === 'native_current' ? (
-                      <div className="config-readonly" role="status">
-                        {authLabel(status, runtime?.kind)}
-                        {status?.auth?.reasonCode === 'multiple_native_connections'
-                          ? '（不猜测第一条；由该 Runtime 解析当前账号）'
-                          : ''}
+                  {brandGroups.length > 0 ? (
+                    <RuntimeBrandPicker
+                      brandGroups={brandGroups}
+                      selectedKey={choiceKey}
+                      disabled={busy || writeUncertain !== null}
+                      ariaLabel="选择本机 Runtime"
+                      onSelectOption={(option) => {
+                        autoPreselectSuppressed.current = false;
+                        void activateChoice(option);
+                      }}
+                    />
+                  ) : discovery !== null && discovery.status === 'complete' ? (
+                    <div className="config-notice" role="status">
+                      <AlertTriangle size={15} aria-hidden="true" />
+                      <RuntimeInstallGuide />
+                      <span>没有发现可用安装。可在运行时目录查看检测结果或手动登记。</span>
+                      <button type="button" className="quiet-button" onClick={onOpenRuntimes}>
+                        打开运行时目录
+                      </button>
+                      <button type="button" className="quiet-button" onClick={onOpenConnections}>
+                        打开连接
+                      </button>
+                    </div>
+                  ) : null}
+                </>
+              )}
+            </section>
+
+            {/* Section 3: 模型、思考强度与账号 */}
+            {choice !== undefined ? (
+              <section className="editorial-sheet__section" aria-labelledby="create-step-model">
+                <header className="editorial-sheet__header">
+                  <div className="create-step-heading">
+                    <span className="create-step-index" aria-hidden="true">
+                      3
+                    </span>
+                    <div>
+                      <h2 id="create-step-model">模型、思考强度与账号</h2>
+                      <p>
+                        {selectedBrandGroup?.displayName ?? choice.kind} · 自动优先选中默认模型与真实思考档位。
+                      </p>
+                    </div>
+                  </div>
+                  {runtime !== null ? (
+                    <button
+                      type="button"
+                      className="quiet-button"
+                      disabled={busy || statusLoading || registeringChoice}
+                      onClick={() =>
+                        void inspect(runtime, undefined, { preserveCurrent: true })
+                      }
+                    >
+                      <RefreshCw size={13} aria-hidden="true" />
+                      重新检查
+                    </button>
+                  ) : null}
+                </header>
+
+                {registeringChoice ? (
+                  <p className="create-inline-status" role="status">
+                    正在登记并连接 {selectedBrandGroup?.displayName ?? choice.kind}…
+                  </p>
+                ) : (
+                  <div className="create-model-stack">
+                    {status !== null &&
+                    status.nativeStore !== undefined &&
+                    status.nativeStore.status !== 'ready' ? (
+                      <div className="config-notice" role="status">
+                        <AlertTriangle size={15} aria-hidden="true" />
+                        <span>
+                          {status.nativeStore.status === 'missing'
+                            ? status.auth?.status === 'present'
+                              ? '所选本机 Profile 尚未创建；首次执行时会自动初始化会话目录。'
+                              : '本机尚无该 Runtime 的账号库。请在终端完成官方登录后刷新。'
+                            : status.nativeStore.status === 'unreadable'
+                              ? '本机账号库不可读；不会把它当作未登录，也不会创建另一份数据库。'
+                              : '无法确认本机账号库；不会猜测账号状态。'}
+                        </span>
+                        {status.nativeStore.status === 'missing' && login ? (
+                          <>
+                            <code>{loginDisplay}</code>
+                            {loginHint ? <span>{loginHint}</span> : null}
+                            {loginHandoffButton(providerId, true)}
+                          </>
+                        ) : null}
+                        {runtime !== null ? (
+                          <button
+                            type="button"
+                            className="quiet-button"
+                            onClick={() => void inspect(runtime)}
+                          >
+                            刷新登录状态
+                          </button>
+                        ) : null}
                       </div>
                     ) : null}
-                    {authMode === 'native_current' && status?.auth?.status === 'present' ? (
-                      <StatusBadge tone="complete">本机账号可用</StatusBadge>
+
+                    <SearchableModelPicker
+                      models={status?.models ?? []}
+                      providerId={providerId}
+                      modelId={modelId}
+                      disabled={busy || writeUncertain !== null}
+                      loading={statusLoading}
+                      error={statusError}
+                      onRetry={() => {
+                        if (runtime !== null) {
+                          void inspect(runtime, providerId || undefined, { preserveCurrent: true });
+                        } else if (choice !== undefined) {
+                          void activateChoice(choice);
+                        }
+                      }}
+                      onSelectProvider={(nextProvider) => {
+                        if (runtime === null) return;
+                        const picked = pickDefaultRuntimeModel(status?.models ?? [], nextProvider);
+                        setLoginFallback(null);
+                        setProviderId(nextProvider);
+                        setModelId(picked.model?.modelId ?? '');
+                        setEffort(picked.effort);
+                        void inspect(runtime, nextProvider);
+                      }}
+                      onSelectModel={(nextModel) => {
+                        setModelId(nextModel.modelId);
+                        setEffort(reconcileEffortForModel(effort, nextModel));
+                      }}
+                      emptyMessage={
+                        status?.nativeStore?.status === 'ready'
+                          ? '该安装未报告可用模型；请检查账号登录或切换其它安装。'
+                          : '暂无可显示的模型目录。'
+                      }
+                    />
+
+                    {efforts.length > 0 && !statusLoading && !statusError ? (
+                      <div className="create-subblock">
+                        <div className="create-subblock__label">
+                          <span>思考强度</span>
+                          {selectedModel?.defaultEffort ? (
+                            <small>
+                              模型默认：{formatEffortLabel(selectedModel.defaultEffort)}
+                            </small>
+                          ) : null}
+                        </div>
+                        <ThinkingEffortPills
+                          efforts={efforts}
+                          value={effort}
+                          {...(selectedModel?.defaultEffort === undefined
+                            ? {}
+                            : { defaultEffort: selectedModel.defaultEffort })}
+                          disabled={busy || writeUncertain !== null}
+                          onChange={setEffort}
+                        />
+                      </div>
                     ) : null}
-                    {authMode === 'native_current' && status?.auth?.status === 'absent' ? (
-                      <div className="config-notice" role="status">
-                        <Terminal size={15} aria-hidden="true" />
-                        {status.auth.reasonCode === 'native_provider_env_missing' ? (
-                          <span>
-                            当前工作台宿主未向 Codex 子进程提供 Provider 需要的环境变量{' '}
-                            {status.auth.requiredEnvKey ? (
-                              <code>{status.auth.requiredEnvKey}</code>
-                            ) : null}
-                            。可在启动工作台的宿主环境中设置，或由宿主显式注入后重新检查；不会改用 OpenAI 登录。
-                          </span>
-                        ) : (
-                          <>
-                            <span>需要在终端完成官方登录，工作台不会代替你登录或收集密码。</span>
+
+                    {/* Compact Account Strip */}
+                    {!statusLoading && !statusError && runtime !== null && providerId !== '' ? (
+                      <div className="create-account-block">
+                        <div className="create-account-bar">
+                          <div className="create-account-bar__summary" role="status">
+                            {authMode === 'native_current' ? (
+                              <>
+                                <span>{authLabel(status, runtime.kind)}</span>
+                                {status?.auth?.status === 'present' ? (
+                                  <StatusBadge tone="complete">可用</StatusBadge>
+                                ) : status?.auth?.status === 'absent' ||
+                                  status?.auth?.status === 'invalid' ? (
+                                  <StatusBadge tone="attention">需登录</StatusBadge>
+                                ) : (
+                                  <StatusBadge tone="neutral">未确认</StatusBadge>
+                                )}
+                              </>
+                            ) : (
+                              <>
+                                <KeyRound size={14} aria-hidden="true" />
+                                <span>使用工作台 API Key</span>
+                                {selectedCredential ? (
+                                  <StatusBadge tone="complete">{selectedCredential.alias}</StatusBadge>
+                                ) : (
+                                  <StatusBadge tone="attention">待选择密钥</StatusBadge>
+                                )}
+                              </>
+                            )}
+                          </div>
+
+                          {!nativeOnlyRuntime ? (
+                            <button
+                              type="button"
+                              className="config-link"
+                              disabled={busy || writeUncertain !== null}
+                              onClick={() =>
+                                setAuthMode((mode) =>
+                                  mode === 'native_current'
+                                    ? 'workbench_credential'
+                                    : 'native_current'
+                                )
+                              }
+                            >
+                              {authMode === 'native_current'
+                                ? '改用工作台 API Key'
+                                : '改回本机当前账号'}
+                            </button>
+                          ) : null}
+                        </div>
+
+                        {nativeAuthNeedsAttention && status?.auth?.status === 'absent' ? (
+                          <div className="config-notice" role="status">
+                            <Terminal size={15} aria-hidden="true" />
+                            {status.auth.reasonCode === 'native_provider_env_missing' ? (
+                              <span>
+                                当前宿主未提供环境变量{' '}
+                                {status.auth.requiredEnvKey ? (
+                                  <code>{status.auth.requiredEnvKey}</code>
+                                ) : null}
+                                。请在宿主环境中配置后重新检查。
+                              </span>
+                            ) : (
+                              <>
+                                <span>需要在终端完成官方登录，工作台不会收集账号密码。</span>
+                                {loginDisplay ? <code>{loginDisplay}</code> : null}
+                                {loginHint ? <span>{loginHint}</span> : null}
+                                {login ? loginHandoffButton(providerId, true) : null}
+                              </>
+                            )}
+                            <button
+                              type="button"
+                              className="quiet-button"
+                              onClick={() =>
+                                void inspect(runtime, providerId, { preserveCurrent: true })
+                              }
+                            >
+                              {status.auth.reasonCode === 'native_provider_env_missing'
+                                ? '重新检查'
+                                : '已登录，重新检查'}
+                            </button>
+                          </div>
+                        ) : null}
+
+                        {nativeAuthNeedsAttention && status?.auth?.status === 'invalid' ? (
+                          <div className="config-notice" role="status">
+                            <AlertTriangle size={15} aria-hidden="true" />
+                            <span>本机登录需要重新认证；完成官方登录后重新检查。</span>
                             {loginDisplay ? <code>{loginDisplay}</code> : null}
                             {loginHint ? <span>{loginHint}</span> : null}
                             {login ? loginHandoffButton(providerId, true) : null}
-                          </>
-                        )}
-                        <button
-                          type="button"
-                          className="quiet-button"
-                          onClick={() => void inspect(runtime, providerId)}
-                        >
-                          {status.auth.reasonCode === 'native_provider_env_missing'
-                            ? '重新检查'
-                            : '已登录，重新检查'}
-                        </button>
-                      </div>
-                    ) : null}
-                    {authMode === 'native_current' && status?.auth?.status === 'invalid' ? (
-                      <div className="config-notice" role="status">
-                        <AlertTriangle size={15} aria-hidden="true" />
-                        <span>本机登录需要重新认证；完成官方登录后再检查。</span>
-                        {loginDisplay ? <code>{loginDisplay}</code> : null}
-                        {loginHint ? <span>{loginHint}</span> : null}
-                        {login ? loginHandoffButton(providerId, true) : null}
-                        <button
-                          type="button"
-                          className="quiet-button"
-                          onClick={() => void inspect(runtime, providerId)}
-                        >
-                          重新检查
-                        </button>
-                      </div>
-                    ) : null}
-                    {authMode === 'native_current' && status?.auth?.status === 'unknown' ? (
-                      <div className="config-notice" role="status">
-                        <AlertTriangle size={15} aria-hidden="true" />
-                        <span>无法确认本机账号状态；不会把它当作“没有登录”并要求新 Key。</span>
-                        {login ? (
-                          <span>
-                            若尚未登录，可自行在终端运行 <code>{loginDisplay}</code>，然后重新检查。
-                            {loginHint ? ` ${loginHint}` : ''}
-                          </span>
-                        ) : null}
-                        {login ? loginHandoffButton(providerId, false) : null}
-                        <button
-                          type="button"
-                          className="quiet-button"
-                          onClick={() => void inspect(runtime, providerId)}
-                        >
-                          重新检查
-                        </button>
-                      </div>
-                    ) : null}
-                    {authMode === 'native_current' && status?.auth === undefined ? (
-                      <div className="config-notice" role="status">
-                        缺少该 Provider 的账号元数据；先重新检查。
-                      </div>
-                    ) : null}
-
-                    {!nativeOnlyRuntime ? (
-                    <label className="config-check">
-                      <input
-                        type="radio"
-                        name="auth-mode"
-                        disabled={busy || writeUncertain !== null}
-                        checked={authMode === 'workbench_credential'}
-                        onChange={() => {
-                          setAuthMode('workbench_credential');
-                            }}
-                      />
-                      <span>改用一个工作台管理的模型 Key</span>
-                    </label>
-                    ) : null}
-                    {!nativeOnlyRuntime && authMode === 'workbench_credential' ? (
-                      <>
-                        {eligibleCredentials.length === 0 ? (
-                          <div className="config-notice" role="status">
-                            {filteredCredentials.hiddenCount > 0 && providerId !== ''
-                              ? `当前没有适用于 ${providerId} 的工作台 Key（已隐藏 ${filteredCredentials.hiddenCount} 个其它供应商密钥）。`
-                              : '还没有可用的工作台 Key。此路径保留原有 Keychain/Secret Service 流程。'}
-                            <button type="button" className="quiet-button" onClick={onOpenConnections}>
-                              打开连接
+                            <button
+                              type="button"
+                              className="quiet-button"
+                              onClick={() =>
+                                void inspect(runtime, providerId, { preserveCurrent: true })
+                              }
+                            >
+                              重新检查
                             </button>
                           </div>
-                        ) : (
-                          <>
-                            <label className="field">
-                              <span>工作台模型凭据</span>
-                              <select
-                                aria-label="工作台模型凭据"
-                                value={credentialId}
-                                onChange={(event) => {
-                                  setCredentialId(event.target.value);
-                                }}
-                              >
-                                <option value="">选择凭据</option>
-                                {eligibleCredentials.map((credential) => (
-                                  <option key={credential.credentialId} value={credential.credentialId}>
-                                    {credential.alias} ·{' '}
-                                    {credential.providerId
-                                      ? credential.providerId
-                                      : '未限定供应商'}{' '}
-                                    · v{credential.version}
-                                  </option>
-                                ))}
-                              </select>
-                            </label>
-                            {filteredCredentials.hiddenCount > 0 && providerId !== '' ? (
-                              <p className="config-footnote" role="status">
-                                已按 {providerId} 过滤，共隐藏 {filteredCredentials.hiddenCount}{' '}
-                                个其它供应商密钥。{' '}
+                        ) : null}
+
+                        {nativeAuthNeedsAttention && status?.auth?.status === 'unknown' ? (
+                          <div className="config-notice" role="status">
+                            <AlertTriangle size={15} aria-hidden="true" />
+                            <span>无法确认本机账号状态；不会把它当作未登录要求新密钥。</span>
+                            {loginDisplay ? <code>{loginDisplay}</code> : null}
+                            {login ? loginHandoffButton(providerId, false) : null}
+                            <button
+                              type="button"
+                              className="quiet-button"
+                              onClick={() =>
+                                void inspect(runtime, providerId, { preserveCurrent: true })
+                              }
+                            >
+                              重新检查
+                            </button>
+                          </div>
+                        ) : null}
+
+                        {authMode === 'native_current' && status?.auth === undefined ? (
+                          <div className="config-notice" role="status">
+                            <span>缺少该 Provider 的账号状态，请点击重新检查。</span>
+                          </div>
+                        ) : null}
+
+                        {!nativeOnlyRuntime && authMode === 'workbench_credential' ? (
+                          <div className="create-credential-box">
+                            {eligibleCredentials.length === 0 ? (
+                              <div className="config-notice" role="status">
+                                <span>
+                                  {filteredCredentials.hiddenCount > 0 && providerId !== ''
+                                    ? `当前没有适用于 ${providerId} 的工作台 Key（已隐藏 ${filteredCredentials.hiddenCount} 个其它供应商密钥）。`
+                                    : '还没有可用的工作台 Key。'}
+                                </span>
                                 <button
                                   type="button"
-                                  className="config-link"
+                                  className="quiet-button"
                                   onClick={onOpenConnections}
                                 >
-                                  管理连接与凭据
+                                  打开连接
                                 </button>
-                              </p>
-                            ) : null}
-                          </>
-                        )}
-                      </>
+                              </div>
+                            ) : (
+                              <>
+                                <label className="field">
+                                  <span>工作台模型凭据</span>
+                                  <select
+                                    aria-label="工作台模型凭据"
+                                    value={credentialId}
+                                    disabled={busy || writeUncertain !== null}
+                                    onChange={(event) => setCredentialId(event.target.value)}
+                                  >
+                                    <option value="">选择凭据</option>
+                                    {eligibleCredentials.map((credential) => (
+                                      <option
+                                        key={credential.credentialId}
+                                        value={credential.credentialId}
+                                      >
+                                        {credential.alias} ·{' '}
+                                        {credential.providerId
+                                          ? credential.providerId
+                                          : '未限定供应商'}{' '}
+                                        · v{credential.version}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </label>
+                                {filteredCredentials.hiddenCount > 0 && providerId !== '' ? (
+                                  <p className="config-footnote" role="status">
+                                    已按 {providerId} 过滤，共隐藏 {filteredCredentials.hiddenCount}{' '}
+                                    个其它供应商密钥。{' '}
+                                    <button
+                                      type="button"
+                                      className="config-link"
+                                      onClick={onOpenConnections}
+                                    >
+                                      管理连接与凭据
+                                    </button>
+                                  </p>
+                                ) : null}
+                              </>
+                            )}
+                          </div>
+                        ) : null}
+                      </div>
                     ) : null}
                   </div>
-                </>
-              )}
-            </div>
-          </section>
-        ) : null}
-
-        {runtime !== null ? (
-        <section className="settings-card">
-          <header className="settings-card__header">
-            <div>
-              <h2>角色内容</h2>
-              <p>保存只写角色与运行配置，不创建 Session、Chat 或模型请求。</p>
-            </div>
-          </header>
-          <div className="settings-card__body">
-            <label className="field">
-              <span>名称</span>
-              <input
-                value={name}
-                disabled={busy || writeUncertain !== null}
-                maxLength={200}
-                onChange={(event) => {
-                  setName(event.target.value);
-                }}
-                autoFocus
-              />
-            </label>
-            <label className="field">
-              <span>说明（可选）</span>
-              <textarea
-                value={description}
-                disabled={busy || writeUncertain !== null}
-                rows={2}
-                maxLength={4000}
-                onChange={(event) => {
-                  setDescription(event.target.value);
-                }}
-              />
-            </label>
-            <label className="field">
-              <span>指令（可选）</span>
-              <textarea
-                value={instructions}
-                disabled={busy || writeUncertain !== null}
-                rows={4}
-                onChange={(event) => setInstructions(event.target.value)}
-              />
-            </label>
-            <p className="config-footnote">
-              名称/说明变更会重建运行配置；失败后不会删除已成功的配置或清空当前草稿。
-            </p>
+                )}
+              </section>
+            ) : null}
           </div>
-        </section>
-        ) : null}
-      </div>
         </div>
       </div>
-      <footer className="create-workspace__footer">{footer}</footer>
+
+      <footer className="create-workspace__footer create-workspace__footer--studio">
+        <div className="create-footer-preview" aria-live="polite">
+          {selectedBrandGroup ? (
+            <>
+              <RuntimeBrandIcon
+                kind={selectedBrandGroup.kind}
+                brand={selectedBrandGroup.brand}
+                size={16}
+              />
+              <span className="create-footer-preview__text">
+                <strong>{previewBrandName}</strong>
+                {previewModelName ? ` · ${previewModelName}` : statusLoading ? ' · 检查模型中…' : ''}
+                {previewEffort ? ` · 思考：${previewEffort}` : ''}
+              </span>
+            </>
+          ) : (
+            <span className="create-footer-preview__empty">请选择一个本机 Runtime 品牌</span>
+          )}
+        </div>
+        <div className="create-footer-actions">
+          <button type="button" className="quiet-button" onClick={onClose} disabled={busy}>
+            取消
+          </button>
+          <button
+            type="button"
+            className="quiet-button"
+            onClick={() => void submit(false)}
+            disabled={!canSubmit}
+          >
+            {busy && submitMode === 'only' ? '正在创建…' : '仅创建'}
+          </button>
+          <button
+            type="button"
+            className="primary-button"
+            onClick={() => void submit(true)}
+            disabled={!canSubmit}
+          >
+            <MessageSquare size={14} aria-hidden="true" />
+            {busy && submitMode === 'chat' ? '正在创建并打开对话…' : '创建并开始对话'}
+          </button>
+        </div>
+      </footer>
     </section>
   );
 }

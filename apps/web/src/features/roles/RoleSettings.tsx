@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertTriangle, RefreshCw } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, ChevronRight, KeyRound, RefreshCw } from 'lucide-react';
 
 import type {
   CredentialSummary,
@@ -8,6 +8,7 @@ import type {
   RoleSummary,
   RuntimeConfigSummary,
   RuntimeInstallation,
+  RuntimeNativeStatus,
   ThinkingSelection
 } from '../chat/types.js';
 import { chatApi, listAllInputs } from '../../shared/api/client.js';
@@ -28,14 +29,39 @@ import {
   formatRuntimeVersion,
   groupRuntimesByKind,
   runtimeDisplayName,
-  summarizeRuntimeCapabilities
+  supportsWorkbenchCredentialMode
 } from '../runtimes/runtimeCatalog.js';
+import {
+  RuntimeBrandPicker,
+  SearchableModelPicker,
+  ThinkingEffortPills,
+  buildRuntimeBrandGroups,
+  formatEffortLabel,
+  pickDefaultRuntimeModel,
+  reconcileEffortForModel,
+  runtimeChoiceKey
+} from './RuntimeModelSelectors.js';
 
-type Field = 'name' | 'description' | 'runtimeConfigId' | 'model' | 'thinking';
+type Field =
+  | 'name'
+  | 'description'
+  | 'runtime'
+  | 'primaryModel'
+  | 'primaryThinking'
+  | 'auth'
+  | 'runtimeConfigId'
+  | 'model'
+  | 'thinking';
 
 interface RoleSettingsDraft {
   readonly name: string;
   readonly description: string;
+  readonly selectedRuntimeId: string;
+  readonly selectedProviderId: string;
+  readonly selectedModelId: string;
+  readonly selectedEffort: string;
+  readonly selectedAuthSource: 'native_current' | 'workbench_credential';
+  readonly selectedCredentialId: string;
   readonly configSelection: string;
   readonly modelOverride: boolean;
   readonly providerId: string;
@@ -53,6 +79,8 @@ interface RoleSettingsProps {
   readonly runtimes: readonly RuntimeInstallation[];
   readonly runtimePreferences?: Readonly<Record<string, string>>;
   readonly credentials: readonly CredentialSummary[];
+  readonly credentialsLoading?: boolean;
+  readonly credentialsError?: string | null;
   readonly onChanged: (role: RoleSummary) => void;
   readonly onConfigChanged?: (config: RuntimeConfigSummary) => void;
   readonly onOpenConnections?: () => void;
@@ -101,10 +129,29 @@ async function checkRoleIdleLive(roleId: string): Promise<'idle' | 'busy' | 'unc
   }
 }
 
-function formFromRole(role: RoleSummary) {
+function formFromRoleAndConfig(
+  role: RoleSummary,
+  savedConfig: RuntimeConfigSummary | undefined
+) {
+  const effectiveModel =
+    role.model ?? savedConfig?.model ?? savedConfig?.nativeDefaults?.model;
+  const effectiveThinking =
+    role.thinking?.variant ??
+    savedConfig?.thinking?.variant ??
+    savedConfig?.nativeDefaults?.thinking?.variant ??
+    '';
   return {
     name: role.name,
     description: role.description,
+    selectedRuntimeId: savedConfig?.runtimeId ?? '',
+    selectedProviderId: effectiveModel?.providerId ?? '',
+    selectedModelId: effectiveModel?.modelId ?? '',
+    selectedEffort: effectiveThinking,
+    selectedAuthSource:
+      savedConfig?.authSource === 'workbench_credential'
+        ? ('workbench_credential' as const)
+        : ('native_current' as const),
+    selectedCredentialId: savedConfig?.credentialIds[0] ?? '',
     configSelection: role.runtimeConfigId ?? '',
     modelOverride: role.model !== undefined,
     providerId: role.model?.providerId ?? '',
@@ -138,6 +185,23 @@ function thinkingOf(form: {
   return variant === '' ? undefined : { variant };
 }
 
+function nativeAuthBadge(status: RuntimeNativeStatus | null): {
+  readonly tone: 'complete' | 'attention' | 'neutral';
+  readonly label: string;
+} {
+  if (status?.auth === undefined) return { tone: 'neutral', label: '未检查' };
+  switch (status.auth.status) {
+    case 'present':
+      return { tone: 'complete', label: '本机账号可用' };
+    case 'absent':
+      return { tone: 'attention', label: '未登录' };
+    case 'invalid':
+      return { tone: 'attention', label: '需重新认证' };
+    default:
+      return { tone: 'neutral', label: '状态未确认' };
+  }
+}
+
 export function RoleSettings({
   role,
   roles = [],
@@ -145,15 +209,28 @@ export function RoleSettings({
   runtimes,
   runtimePreferences = {},
   credentials,
+  credentialsLoading = false,
+  credentialsError = null,
   onChanged,
   onConfigChanged,
   onOpenConnections
 }: RoleSettingsProps) {
   const key = draftKey('role', role.roleId, 'settings');
+  const savedConfig = configs.find((config) => config.runtimeConfigId === role.runtimeConfigId);
   const stored = readDraft<RoleSettingsDraft>(key);
-  const initial = stored ?? { ...formFromRole(role), dirty: [] };
+  const initial = stored ?? { ...formFromRoleAndConfig(role, savedConfig), dirty: [] };
+
   const [name, setName] = useState(initial.name);
   const [description, setDescription] = useState(initial.description);
+  const [selectedRuntimeId, setSelectedRuntimeId] = useState(initial.selectedRuntimeId);
+  const [selectedProviderId, setSelectedProviderId] = useState(initial.selectedProviderId);
+  const [selectedModelId, setSelectedModelId] = useState(initial.selectedModelId);
+  const [selectedEffort, setSelectedEffort] = useState(initial.selectedEffort);
+  const [selectedAuthSource, setSelectedAuthSource] = useState<
+    'native_current' | 'workbench_credential'
+  >(initial.selectedAuthSource);
+  const [selectedCredentialId, setSelectedCredentialId] = useState(initial.selectedCredentialId);
+
   const [configSelection, setConfigSelection] = useState(initial.configSelection);
   const [modelOverride, setModelOverride] = useState(initial.modelOverride);
   const [providerId, setProviderId] = useState(initial.providerId);
@@ -162,6 +239,12 @@ export function RoleSettings({
   const [thinkingOverride, setThinkingOverride] = useState(initial.thinkingOverride);
   const [thinkingVariant, setThinkingVariant] = useState(initial.thinkingVariant);
   const [dirty, setDirty] = useState<ReadonlySet<Field>>(new Set(initial.dirty));
+
+  const [nativeStatus, setNativeStatus] = useState<RuntimeNativeStatus | null>(null);
+  const [nativeLoading, setNativeLoading] = useState(false);
+  const [nativeError, setNativeError] = useState<string | null>(null);
+  const [manualFallbackOpen, setManualFallbackOpen] = useState(false);
+
   const [localBusy, setLocalBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -171,21 +254,31 @@ export function RoleSettings({
   const [resolveLoading, setResolveLoading] = useState(false);
   const [switchPreferredBusy, setSwitchPreferredBusy] = useState(false);
   const [idleStatus, setIdleStatus] = useState<RoleIdleStatus>('checking');
+
   const idleCheckSeqRef = useRef(0);
+  const statusSeqRef = useRef(0);
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       idleCheckSeqRef.current += 1;
+      statusSeqRef.current += 1;
     };
   }, []);
+
   const saving = useObjectSaving(key);
   const busy = localBusy || switchPreferredBusy || saving;
 
   const form = {
     name,
     description,
+    selectedRuntimeId,
+    selectedProviderId,
+    selectedModelId,
+    selectedEffort,
+    selectedAuthSource,
+    selectedCredentialId,
     configSelection,
     modelOverride,
     providerId,
@@ -210,9 +303,15 @@ export function RoleSettings({
 
   useEffect(() => {
     if (readDraft<RoleSettingsDraft>(key) !== undefined || dirty.size > 0) return;
-    const next = formFromRole(role);
+    const next = formFromRoleAndConfig(role, savedConfig);
     setName(next.name);
     setDescription(next.description);
+    setSelectedRuntimeId(next.selectedRuntimeId);
+    setSelectedProviderId(next.selectedProviderId);
+    setSelectedModelId(next.selectedModelId);
+    setSelectedEffort(next.selectedEffort);
+    setSelectedAuthSource(next.selectedAuthSource);
+    setSelectedCredentialId(next.selectedCredentialId);
     setConfigSelection(next.configSelection);
     setModelOverride(next.modelOverride);
     setProviderId(next.providerId);
@@ -221,150 +320,198 @@ export function RoleSettings({
     setThinkingOverride(next.thinkingOverride);
     setThinkingVariant(next.thinkingVariant);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, role.revision]);
+  }, [key, role.revision, savedConfig?.runtimeConfigId, savedConfig?.revision]);
+
+  const { brandGroups } = useMemo(
+    () => buildRuntimeBrandGroups(runtimes, runtimePreferences, null),
+    [runtimePreferences, runtimes]
+  );
+
+  const activeRuntime = useMemo(
+    () => runtimes.find((item) => item.runtimeId === selectedRuntimeId),
+    [runtimes, selectedRuntimeId]
+  );
+  const selectedChoiceKey = activeRuntime
+    ? runtimeChoiceKey(activeRuntime.kind, activeRuntime.executablePath)
+    : '';
+
+  const loadNativeCatalog = useCallback(
+    async (
+      targetRuntimeId: string,
+      options?: {
+        readonly providerHint?: string;
+        readonly autoSelectDefault?: boolean;
+        readonly nextKind?: string;
+      }
+    ) => {
+      if (targetRuntimeId === '') {
+        setNativeStatus(null);
+        setNativeLoading(false);
+        setNativeError(null);
+        return;
+      }
+      const seq = ++statusSeqRef.current;
+      setNativeLoading(true);
+      setNativeError(null);
+      try {
+        const result = await chatApi.nativeStatus(
+          targetRuntimeId,
+          options?.providerHint && options.providerHint !== '' ? options.providerHint : undefined
+        );
+        if (!mountedRef.current || seq !== statusSeqRef.current) return;
+        setNativeStatus(result);
+
+        let effectiveProvider = options?.providerHint ?? latest.current.selectedProviderId;
+        if (options?.autoSelectDefault === true) {
+          const picked = pickDefaultRuntimeModel(result.models);
+          effectiveProvider = picked.providerId;
+          const nextModelId = picked.model?.modelId ?? '';
+          const nextEffort = picked.effort;
+          const nextKind =
+            options.nextKind ??
+            runtimes.find((r) => r.runtimeId === targetRuntimeId)?.kind;
+          const supportsCred =
+            nextKind === undefined ||
+            supportsWorkbenchCredentialMode(nextKind, effectiveProvider || undefined);
+          const nextAuthSource = supportsCred
+            ? latest.current.selectedAuthSource
+            : 'native_current';
+          const eligibleCreds = filterCredentialsForProvider(
+            credentials.filter((c) => c.source !== 'native_account'),
+            effectiveProvider
+          ).visible;
+          const nextCredId =
+            nextAuthSource === 'workbench_credential' &&
+            eligibleCreds.some((c) => c.credentialId === latest.current.selectedCredentialId)
+              ? latest.current.selectedCredentialId
+              : '';
+
+          setSelectedProviderId(effectiveProvider);
+          setSelectedModelId(nextModelId);
+          setSelectedEffort(nextEffort);
+          setSelectedAuthSource(nextAuthSource);
+          setSelectedCredentialId(nextCredId);
+          setDirty((prev) => {
+            const next = new Set(prev);
+            next.add('runtime');
+            next.add('primaryModel');
+            next.add('primaryThinking');
+            if (!supportsCred || nextCredId !== latest.current.selectedCredentialId) {
+              next.add('auth');
+            }
+            saveDraft(next, {
+              ...latest.current,
+              selectedRuntimeId: targetRuntimeId,
+              selectedProviderId: effectiveProvider,
+              selectedModelId: nextModelId,
+              selectedEffort: nextEffort,
+              selectedAuthSource: nextAuthSource,
+              selectedCredentialId: nextCredId
+            });
+            return next;
+          });
+        } else if (
+          effectiveProvider === '' &&
+          latest.current.selectedModelId === '' &&
+          result.models.length > 0
+        ) {
+          const picked = pickDefaultRuntimeModel(result.models);
+          effectiveProvider = picked.providerId;
+          setSelectedProviderId(picked.providerId);
+          setSelectedModelId(picked.model?.modelId ?? '');
+          setSelectedEffort(picked.effort);
+        }
+
+        if (
+          effectiveProvider !== '' &&
+          result.auth?.providerId !== effectiveProvider
+        ) {
+          const withAuth = await chatApi.nativeStatus(targetRuntimeId, effectiveProvider);
+          if (!mountedRef.current || seq !== statusSeqRef.current) return;
+          setNativeStatus(withAuth);
+        }
+      } catch (err) {
+        if (!mountedRef.current || seq !== statusSeqRef.current) return;
+        setNativeStatus(null);
+        setNativeError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (mountedRef.current && seq === statusSeqRef.current) {
+          setNativeLoading(false);
+        }
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [credentials, runtimes]
+  );
+
+  // Automatically fetch native models & auth for the selected runtime whenever it changes on mount or save.
+  const initialLoadedRuntimeRef = useRef<string>('');
+  useEffect(() => {
+    if (selectedRuntimeId === '' || !runtimes.some((r) => r.runtimeId === selectedRuntimeId)) {
+      setNativeStatus(null);
+      setNativeLoading(false);
+      setNativeError(null);
+      return;
+    }
+    if (initialLoadedRuntimeRef.current === selectedRuntimeId) return;
+    initialLoadedRuntimeRef.current = selectedRuntimeId;
+    void loadNativeCatalog(selectedRuntimeId, {
+      providerHint: selectedProviderId || undefined,
+      autoSelectDefault: false
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [runtimes, selectedRuntimeId]);
 
   const resolve = async (revision: number) => {
     setResolveLoading(true);
     try {
       const next = await chatApi.resolveRole(role.roleId, revision);
+      if (!mountedRef.current) return;
       setResolution(next);
       setResolveError(null);
     } catch (resolveFailure) {
+      if (!mountedRef.current) return;
       setResolution(null);
-      setResolveError(resolveFailure instanceof Error ? resolveFailure.message : String(resolveFailure));
+      setResolveError(
+        resolveFailure instanceof Error ? resolveFailure.message : String(resolveFailure)
+      );
     } finally {
-      setResolveLoading(false);
+      if (mountedRef.current) setResolveLoading(false);
     }
   };
 
   useEffect(() => {
     void resolve(role.revision);
-    // Resolution is a public read of the saved revision, not a model call.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [role.roleId, role.revision]);
 
-  const value = {
-    name,
-    description,
-    configSelection,
-    modelOverride,
-    providerId,
-    modelId,
-    variant,
-    thinkingOverride,
-    thinkingVariant
-  };
+  const selectedModelEntry = useMemo(
+    () =>
+      (nativeStatus?.models ?? []).find(
+        (m) => m.providerId === selectedProviderId && m.modelId === selectedModelId
+      ),
+    [nativeStatus, selectedModelId, selectedProviderId]
+  );
+  const selectedModelEfforts = selectedModelEntry?.efforts ?? [];
 
-  const changeConfig = (next: string) => {
-    bumpObjectEditVersion(key);
-    setConfigSelection(next);
-    setConfigNoticeFor(null);
-    const nextDirty = new Set(dirty).add('runtimeConfigId');
-    setDirty(nextDirty);
-    saveDraft(nextDirty, { ...value, configSelection: next });
-  };
+  const nativeOnlyTarget =
+    activeRuntime !== undefined &&
+    !supportsWorkbenchCredentialMode(activeRuntime.kind, selectedProviderId || undefined);
 
-  const save = async () => {
-    if (busy || dirty.size === 0) return;
-    const model = modelOverride ? modelOf(form) : null;
-    const thinking = thinkingOverride ? thinkingOf(form) : null;
-    if (modelOverride && model === undefined) {
-      setError('模型覆盖需要同时填写 providerId 与 modelId；或取消覆盖让角色跟随运行配置。');
-      return;
-    }
-    if (thinkingOverride && thinking === undefined) {
-      setError('思考覆盖需要填写 variant；或取消覆盖让角色跟随运行配置。');
-      return;
-    }
-    const patch: Record<string, unknown> = {};
-    if (dirty.has('name')) patch.name = name;
-    if (dirty.has('description')) patch.description = description;
-    if (dirty.has('runtimeConfigId')) {
-      patch.runtimeConfigId = configSelection === '' ? null : configSelection;
-    }
-    if (dirty.has('model')) patch.model = model ?? null;
-    if (dirty.has('thinking')) patch.thinking = thinking ?? null;
-    if (Object.keys(patch).length === 0) return;
-
-    const token = beginObjectSave(key);
-    if (token === null) {
-      setError('保存正在进行中，请稍候。');
-      return;
-    }
-    let settled = false;
-    setLocalBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const next = await chatApi.updateRole(role.roleId, role.revision, patch as never);
-      onChanged(next);
-      const settlement = completeObjectSave(token);
-      settled = true;
-      if (!settlement.editedSince) {
-        const synced = formFromRole(next);
-        setName(synced.name);
-        setDescription(synced.description);
-        setConfigSelection(synced.configSelection);
-        setModelOverride(synced.modelOverride);
-        setProviderId(synced.providerId);
-        setModelId(synced.modelId);
-        setVariant(synced.variant);
-        setThinkingOverride(synced.thinkingOverride);
-        setThinkingVariant(synced.thinkingVariant);
-        setDirty(new Set());
-        clearDraft(key);
-        setNotice(`已保存修订 ${next.revision}。`);
-      } else {
-        const current = formFromRole(next);
-        const now = latest.current;
-        const nextDirty = new Set<Field>();
-        if (now.name !== current.name) nextDirty.add('name');
-        if (now.description !== current.description) nextDirty.add('description');
-        if (now.configSelection !== current.configSelection) nextDirty.add('runtimeConfigId');
-        const currentModel = modelOf(current);
-        const draftModel = modelOf(now);
-        if ((currentModel === undefined) !== (draftModel === undefined) ||
-          (currentModel && draftModel &&
-            (currentModel.providerId !== draftModel.providerId ||
-              currentModel.modelId !== draftModel.modelId ||
-              currentModel.variant !== draftModel.variant))) {
-          nextDirty.add('model');
-        }
-        if (current.thinkingOverride !== now.thinkingOverride ||
-          current.thinkingVariant !== now.thinkingVariant) {
-          nextDirty.add('thinking');
-        }
-        setDirty(nextDirty);
-        // Later edits already own the shared draft; never overwrite or clear it
-        // from this submit's stale instance.
-        setNotice(`已保存提交时的修订 ${next.revision}；你之后的编辑仍保留，未提交。`);
-      }
-      void resolve(next.revision);
-    } catch (saveError) {
-      if (!settled) completeObjectSave(token);
-      setError(saveError instanceof Error ? saveError.message : String(saveError));
-    } finally {
-      setLocalBusy(false);
-    }
-  };
-
-  const reload = async () => {
-    try {
-      const next = await chatApi.getRole(role.roleId);
-      onChanged(next);
-      setNotice(`已读取当前修订 ${next.revision}；你的未保存输入仍保留，请核对后再保存。`);
-    } catch (reloadError) {
-      setError(reloadError instanceof Error ? reloadError.message : String(reloadError));
-    }
-  };
-
-  const selectedConfig = configs.find((config) => config.runtimeConfigId === configSelection);
-  const linkedRuntime = selectedConfig === undefined
-    ? undefined
-    : runtimes.find((runtime) => runtime.runtimeId === selectedConfig.runtimeId);
+  const primaryCredentialSummary = useMemo(
+    () =>
+      filterCredentialsForProvider(
+        credentials.filter((credential) => credential.source !== 'native_account'),
+        selectedProviderId || undefined
+      ),
+    [credentials, selectedProviderId]
+  );
+  const eligiblePrimaryCredentials = primaryCredentialSummary.visible;
+  const selectedPrimaryCredential = eligiblePrimaryCredentials.find(
+    (c) => c.credentialId === selectedCredentialId
+  );
 
   // Preferred-version upgrade strictly anchors to the SAVED role binding, never unsaved form draft.
-  const savedConfig = configs.find((config) => config.runtimeConfigId === role.runtimeConfigId);
   const savedRuntime =
     savedConfig === undefined
       ? undefined
@@ -414,13 +561,450 @@ export function RoleSettings({
     savedConfig?.runtimeConfigId
   ]);
 
-  const effectiveProviderId = modelOverride
-    ? providerId.trim() || undefined
-    : selectedConfig?.model?.providerId;
-  const providerCredentialSummary = filterCredentialsForProvider(
-    credentials.filter((credential) => credential.source !== 'native_account'),
-    effectiveProviderId
-  );
+  const hasPrimaryRuntimeModelDirty =
+    dirty.has('runtime') ||
+    dirty.has('primaryModel') ||
+    dirty.has('primaryThinking') ||
+    dirty.has('auth');
+
+  const changeConfig = (next: string) => {
+    bumpObjectEditVersion(key);
+    setConfigSelection(next);
+    setConfigNoticeFor(null);
+    const nextDirty = new Set(dirty).add('runtimeConfigId');
+    nextDirty.delete('runtime');
+    nextDirty.delete('primaryModel');
+    nextDirty.delete('primaryThinking');
+    nextDirty.delete('auth');
+    setDirty(nextDirty);
+    saveDraft(nextDirty, { ...form, configSelection: next });
+  };
+
+  const handleSelectRuntimeBrand = (nextRuntimeId: string, nextKind: string) => {
+    if (nextRuntimeId === selectedRuntimeId) return;
+    bumpObjectEditVersion(key);
+    initialLoadedRuntimeRef.current = nextRuntimeId;
+    setSelectedRuntimeId(nextRuntimeId);
+    setError(null);
+    setNotice(null);
+    const nextDirty = new Set(dirty);
+    nextDirty.add('runtime');
+    nextDirty.add('primaryModel');
+    nextDirty.add('primaryThinking');
+    setDirty(nextDirty);
+    saveDraft(nextDirty, { ...form, selectedRuntimeId: nextRuntimeId });
+    void loadNativeCatalog(nextRuntimeId, { autoSelectDefault: true, nextKind });
+  };
+
+  const handleSelectPrimaryProvider = (nextProvider: string) => {
+    bumpObjectEditVersion(key);
+    const picked = pickDefaultRuntimeModel(nativeStatus?.models ?? [], nextProvider);
+    const nextModelId = picked.model?.modelId ?? '';
+    const nextEffort = picked.effort;
+    const supportsCred =
+      activeRuntime === undefined ||
+      supportsWorkbenchCredentialMode(activeRuntime.kind, nextProvider || undefined);
+    const nextAuthSource = supportsCred ? selectedAuthSource : 'native_current';
+    const nextCreds = filterCredentialsForProvider(
+      credentials.filter((c) => c.source !== 'native_account'),
+      nextProvider
+    ).visible;
+    const nextCredId =
+      nextAuthSource === 'workbench_credential' &&
+      nextCreds.some((c) => c.credentialId === selectedCredentialId)
+        ? selectedCredentialId
+        : '';
+
+    setSelectedProviderId(nextProvider);
+    setSelectedModelId(nextModelId);
+    setSelectedEffort(nextEffort);
+    setSelectedAuthSource(nextAuthSource);
+    setSelectedCredentialId(nextCredId);
+    const nextDirty = new Set(dirty);
+    nextDirty.add('primaryModel');
+    nextDirty.add('primaryThinking');
+    if (nextAuthSource !== selectedAuthSource || nextCredId !== selectedCredentialId) {
+      nextDirty.add('auth');
+    }
+    setDirty(nextDirty);
+    saveDraft(nextDirty, {
+      ...form,
+      selectedProviderId: nextProvider,
+      selectedModelId: nextModelId,
+      selectedEffort: nextEffort,
+      selectedAuthSource: nextAuthSource,
+      selectedCredentialId: nextCredId
+    });
+    if (selectedRuntimeId !== '') {
+      void loadNativeCatalog(selectedRuntimeId, {
+        providerHint: nextProvider,
+        autoSelectDefault: false
+      });
+    }
+  };
+
+  const handleSelectPrimaryModel = (nextModel: NonNullable<typeof selectedModelEntry>) => {
+    bumpObjectEditVersion(key);
+    const nextEffort = reconcileEffortForModel(selectedEffort, nextModel);
+    setSelectedProviderId(nextModel.providerId);
+    setSelectedModelId(nextModel.modelId);
+    setSelectedEffort(nextEffort);
+    const nextDirty = new Set(dirty);
+    nextDirty.add('primaryModel');
+    if (nextEffort !== selectedEffort) {
+      nextDirty.add('primaryThinking');
+    }
+    setDirty(nextDirty);
+    saveDraft(nextDirty, {
+      ...form,
+      selectedProviderId: nextModel.providerId,
+      selectedModelId: nextModel.modelId,
+      selectedEffort: nextEffort
+    });
+  };
+
+  const handleSelectPrimaryEffort = (nextEffort: string) => {
+    bumpObjectEditVersion(key);
+    setSelectedEffort(nextEffort);
+    const nextDirty = new Set(dirty).add('primaryThinking');
+    setDirty(nextDirty);
+    saveDraft(nextDirty, { ...form, selectedEffort: nextEffort });
+  };
+
+  const save = async () => {
+    if (busy || dirty.size === 0) return;
+
+    // Path 1: Primary Runtime / Model / Thinking / Auth mutation (two-stage verification + shared isolation)
+    if (hasPrimaryRuntimeModelDirty) {
+      if (selectedRuntimeId === '' || activeRuntime === undefined) {
+        setError('请先选择一个已登记的 Runtime 安装。');
+        return;
+      }
+      const trimmedProvider = selectedProviderId.trim();
+      const trimmedModel = selectedModelId.trim();
+      if (trimmedProvider === '' || trimmedModel === '') {
+        setError('请选择或填写有效的 Provider 与模型。');
+        return;
+      }
+
+      const authOrCredModified =
+        dirty.has('auth') ||
+        selectedAuthSource === 'workbench_credential' ||
+        (savedConfig?.authSource === 'workbench_credential' &&
+          (dirty.has('runtime') || dirty.has('primaryModel')));
+      if (authOrCredModified && credentialsLoading) {
+        setError('凭据元数据仍在加载，已阻止凭据相关保存；请稍候再试。');
+        return;
+      }
+      if (authOrCredModified && credentialsError !== null) {
+        setError('凭据元数据读取失败，已阻止修改凭据配置；请先恢复连接目录后再试。');
+        return;
+      }
+      if (
+        selectedAuthSource === 'workbench_credential' &&
+        !supportsWorkbenchCredentialMode(activeRuntime.kind, trimmedProvider)
+      ) {
+        setError('当前 Runtime 或 Provider 不支持工作台 API Key 模式，请改用本机当前账号。');
+        return;
+      }
+      if (
+        selectedAuthSource === 'workbench_credential' &&
+        selectedPrimaryCredential === undefined
+      ) {
+        setError('工作台 API Key 模式需要选择一个适用于当前 Provider 的有效密钥。');
+        return;
+      }
+
+      const token = beginObjectSave(key);
+      if (token === null) {
+        setError('保存或切换正在进行中，请稍候。');
+        return;
+      }
+      let settled = false;
+      setLocalBusy(true);
+      setError(null);
+      setNotice(null);
+      try {
+        // Stage 1: Slow live idle verification first
+        const liveIdle = await checkRoleIdleLive(role.roleId);
+        if (!mountedRef.current) return;
+        setIdleStatus(liveIdle);
+        if (liveIdle !== 'idle') {
+          setError(
+            '当前智能体存在进行中或待处理的工作（或空闲状态未确认），请待空闲后再保存运行与模型变更。'
+          );
+          return;
+        }
+
+        // Stage 2: Fresh role binding/revision & config read immediately before writing
+        const [liveRoles, liveConfig] = await Promise.all([
+          chatApi.listRoles(true).catch(() => null),
+          role.runtimeConfigId !== undefined
+            ? chatApi.getRuntimeConfig(role.runtimeConfigId).catch(() => null)
+            : Promise.resolve(null)
+        ]);
+        if (!mountedRef.current) return;
+
+        if (liveRoles === null) {
+          setError('无法确认当前智能体与运行配置的最新绑定状态，已阻止写入；请稍后重试。');
+          return;
+        }
+        const liveSelf = liveRoles.find((candidate) => candidate.roleId === role.roleId);
+        if (
+          liveSelf === undefined ||
+          liveSelf.archived ||
+          liveSelf.runtimeConfigId !== role.runtimeConfigId ||
+          liveSelf.revision !== role.revision
+        ) {
+          if (liveSelf !== undefined) onChanged(liveSelf);
+          setError('当前智能体绑定或修订已变更，已刷新最新状态，请核对后再试。');
+          return;
+        }
+        if (role.runtimeConfigId !== undefined && liveConfig === null) {
+          setError('无法读取当前运行配置的最新修订，已阻止写入；请稍后重试。');
+          return;
+        }
+        if (
+          liveConfig !== null &&
+          savedConfig !== undefined &&
+          liveConfig.runtimeId !== savedConfig.runtimeId
+        ) {
+          onConfigChanged?.(liveConfig);
+          setError('当前运行配置的运行时绑定已变更，已刷新最新状态，请核对后再试。');
+          return;
+        }
+
+        const liveShared =
+          liveConfig === null
+            ? []
+            : liveRoles.filter(
+                (candidate) =>
+                  !candidate.archived &&
+                  candidate.roleId !== role.roleId &&
+                  candidate.runtimeConfigId === liveConfig.runtimeConfigId
+              );
+
+        const nextModel: ModelSelection = {
+          providerId: trimmedProvider,
+          modelId: trimmedModel
+        };
+        const nextThinking: ThinkingSelection | null =
+          selectedEffort.trim() !== '' ? { variant: selectedEffort.trim() } : null;
+        const nextAuthSource: 'native_current' | 'workbench_credential' =
+          supportsWorkbenchCredentialMode(activeRuntime.kind, trimmedProvider)
+            ? selectedAuthSource
+            : 'native_current';
+        const nextCredentialIds =
+          nextAuthSource === 'workbench_credential' && selectedPrimaryCredential !== undefined
+            ? [selectedPrimaryCredential.credentialId]
+            : [];
+
+        const identityPatch: Record<string, unknown> = {};
+        if (dirty.has('name')) identityPatch.name = name;
+        if (dirty.has('description')) identityPatch.description = description;
+        if (liveSelf.model !== undefined) identityPatch.model = null;
+        if (liveSelf.thinking !== undefined) identityPatch.thinking = null;
+
+        let finalRole = liveSelf;
+        let finalConfig: RuntimeConfigSummary;
+        let successMessage: string;
+
+        if (liveConfig !== null && !liveConfig.archived && liveShared.length === 0) {
+          // Exclusive unarchived config: update in-place + clear any legacy role overrides
+          finalConfig = await chatApi.updateRuntimeConfig(
+            liveConfig.runtimeConfigId,
+            liveConfig.revision,
+            {
+              runtimeId: selectedRuntimeId,
+              model: nextModel,
+              thinking: nextThinking,
+              authSource: nextAuthSource,
+              credentialIds: nextCredentialIds
+            }
+          );
+          if (!mountedRef.current) return;
+          onConfigChanged?.(finalConfig);
+
+          if (Object.keys(identityPatch).length > 0) {
+            finalRole = await chatApi.updateRole(
+              liveSelf.roleId,
+              liveSelf.revision,
+              identityPatch as never
+            );
+            if (!mountedRef.current) return;
+            onChanged(finalRole);
+          }
+          successMessage = `已保存运行与模型设置（${runtimeDisplayName(activeRuntime.kind, activeRuntime.brand)} · ${nextModel.providerId} / ${nextModel.modelId}${nextThinking ? ` · 思考：${formatEffortLabel(nextThinking.variant)}` : ''}）。`;
+        } else {
+          // Shared / archived / unlinked config: clone an isolated config so sibling roles are never affected
+          const clonedName = `${(dirty.has('name') ? name : liveSelf.name).trim() || '智能体'} · ${runtimeDisplayName(activeRuntime.kind, activeRuntime.brand)}`.slice(
+            0,
+            200
+          );
+          finalConfig = await chatApi.createRuntimeConfig({
+            name: clonedName,
+            description: (dirty.has('description') ? description : liveSelf.description).trim(),
+            runtimeId: selectedRuntimeId,
+            model: nextModel,
+            ...(nextThinking === null ? {} : { thinking: nextThinking }),
+            authSource: nextAuthSource,
+            ...(nextCredentialIds.length > 0 ? { credentialIds: nextCredentialIds } : {})
+          });
+          if (!mountedRef.current) return;
+          onConfigChanged?.(finalConfig);
+
+          finalRole = await chatApi.updateRole(liveSelf.roleId, liveSelf.revision, {
+            ...identityPatch,
+            runtimeConfigId: finalConfig.runtimeConfigId
+          } as never);
+          if (!mountedRef.current) return;
+          onChanged(finalRole);
+          successMessage =
+            liveShared.length > 0
+              ? `已为本智能体创建独立运行配置并保存切换（${runtimeDisplayName(activeRuntime.kind, activeRuntime.brand)} · ${nextModel.providerId} / ${nextModel.modelId}）；共享原配置的其它智能体不受影响。`
+              : `已创建运行配置并绑定至 ${runtimeDisplayName(activeRuntime.kind, activeRuntime.brand)} · ${nextModel.providerId} / ${nextModel.modelId}。`;
+        }
+
+        const settlement = completeObjectSave(token);
+        settled = true;
+        if (!settlement.editedSince) {
+          const synced = formFromRoleAndConfig(finalRole, finalConfig);
+          setName(synced.name);
+          setDescription(synced.description);
+          setSelectedRuntimeId(synced.selectedRuntimeId);
+          setSelectedProviderId(synced.selectedProviderId);
+          setSelectedModelId(synced.selectedModelId);
+          setSelectedEffort(synced.selectedEffort);
+          setSelectedAuthSource(synced.selectedAuthSource);
+          setSelectedCredentialId(synced.selectedCredentialId);
+          setConfigSelection(synced.configSelection);
+          setModelOverride(synced.modelOverride);
+          setProviderId(synced.providerId);
+          setModelId(synced.modelId);
+          setVariant(synced.variant);
+          setThinkingOverride(synced.thinkingOverride);
+          setThinkingVariant(synced.thinkingVariant);
+          setDirty(new Set());
+          clearDraft(key);
+          setNotice(successMessage);
+        } else {
+          setNotice(`${successMessage} 你之后的编辑仍保留，未提交。`);
+        }
+        void resolve(finalRole.revision);
+      } catch (saveError) {
+        if (!settled) completeObjectSave(token);
+        if (mountedRef.current) {
+          setError(saveError instanceof Error ? saveError.message : String(saveError));
+        }
+      } finally {
+        if (!settled) completeObjectSave(token);
+        if (mountedRef.current) setLocalBusy(false);
+      }
+      return;
+    }
+
+    // Path 2: Role-only edits (identity and/or advanced shared-config/override fields)
+    const model = modelOverride ? modelOf(form) : null;
+    const thinking = thinkingOverride ? thinkingOf(form) : null;
+    if (dirty.has('model') && modelOverride && model === undefined) {
+      setError('模型覆盖需要同时填写 providerId 与 modelId；或取消覆盖让角色跟随运行配置。');
+      return;
+    }
+    if (dirty.has('thinking') && thinkingOverride && thinking === undefined) {
+      setError('思考覆盖需要填写 variant；或取消覆盖让角色跟随运行配置。');
+      return;
+    }
+    const patch: Record<string, unknown> = {};
+    if (dirty.has('name')) patch.name = name;
+    if (dirty.has('description')) patch.description = description;
+    if (dirty.has('runtimeConfigId')) {
+      patch.runtimeConfigId = configSelection === '' ? null : configSelection;
+    }
+    if (dirty.has('model')) patch.model = model ?? null;
+    if (dirty.has('thinking')) patch.thinking = thinking ?? null;
+    if (Object.keys(patch).length === 0) return;
+
+    const token = beginObjectSave(key);
+    if (token === null) {
+      setError('保存正在进行中，请稍候。');
+      return;
+    }
+    let settled = false;
+    setLocalBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const next = await chatApi.updateRole(role.roleId, role.revision, patch as never);
+      onChanged(next);
+      const settlement = completeObjectSave(token);
+      settled = true;
+      const nextConfig = configs.find((c) => c.runtimeConfigId === next.runtimeConfigId);
+      if (!settlement.editedSince) {
+        const synced = formFromRoleAndConfig(next, nextConfig);
+        setName(synced.name);
+        setDescription(synced.description);
+        setSelectedRuntimeId(synced.selectedRuntimeId);
+        setSelectedProviderId(synced.selectedProviderId);
+        setSelectedModelId(synced.selectedModelId);
+        setSelectedEffort(synced.selectedEffort);
+        setSelectedAuthSource(synced.selectedAuthSource);
+        setSelectedCredentialId(synced.selectedCredentialId);
+        setConfigSelection(synced.configSelection);
+        setModelOverride(synced.modelOverride);
+        setProviderId(synced.providerId);
+        setModelId(synced.modelId);
+        setVariant(synced.variant);
+        setThinkingOverride(synced.thinkingOverride);
+        setThinkingVariant(synced.thinkingVariant);
+        setDirty(new Set());
+        clearDraft(key);
+        setNotice(`已保存修订 ${next.revision}。`);
+      } else {
+        const current = formFromRoleAndConfig(next, nextConfig);
+        const now = latest.current;
+        const nextDirty = new Set<Field>();
+        if (now.name !== current.name) nextDirty.add('name');
+        if (now.description !== current.description) nextDirty.add('description');
+        if (now.configSelection !== current.configSelection) nextDirty.add('runtimeConfigId');
+        const currentModel = modelOf(current);
+        const draftModel = modelOf(now);
+        if (
+          (currentModel === undefined) !== (draftModel === undefined) ||
+          (currentModel &&
+            draftModel &&
+            (currentModel.providerId !== draftModel.providerId ||
+              currentModel.modelId !== draftModel.modelId ||
+              currentModel.variant !== draftModel.variant))
+        ) {
+          nextDirty.add('model');
+        }
+        if (
+          current.thinkingOverride !== now.thinkingOverride ||
+          current.thinkingVariant !== now.thinkingVariant
+        ) {
+          nextDirty.add('thinking');
+        }
+        setDirty(nextDirty);
+        setNotice(`已保存提交时的修订 ${next.revision}；你之后的编辑仍保留，未提交。`);
+      }
+      void resolve(next.revision);
+    } catch (saveError) {
+      if (!settled) completeObjectSave(token);
+      setError(saveError instanceof Error ? saveError.message : String(saveError));
+    } finally {
+      setLocalBusy(false);
+    }
+  };
+
+  const reload = async () => {
+    try {
+      const next = await chatApi.getRole(role.roleId);
+      onChanged(next);
+      setNotice(`已读取当前修订 ${next.revision}；你的未保存输入仍保留，请核对后再保存。`);
+    } catch (reloadError) {
+      setError(reloadError instanceof Error ? reloadError.message : String(reloadError));
+    }
+  };
 
   const switchToPreferredRuntime = async () => {
     if (
@@ -443,10 +1027,6 @@ export function RoleSettings({
     setError(null);
     setNotice(null);
     try {
-      // Front-end two-stage pre-write verification + optimistic revision concurrency protection:
-      // Stage 1 completes the slower idle probe first; Stage 2 then reads live role binding/revision
-      // and runtime config right before mutating so a binding change during the idle wait cannot
-      // slip past with a stale roles snapshot (does not claim cross-client transaction atomicity).
       const liveIdle = await checkRoleIdleLive(role.roleId);
       if (!mountedRef.current) return;
       setIdleStatus(liveIdle);
@@ -517,6 +1097,7 @@ export function RoleSettings({
         );
         if (!mountedRef.current) return;
         onConfigChanged?.(updated);
+        setSelectedRuntimeId(updated.runtimeId ?? '');
         setNotice(
           `运行配置已切换至本机首选版本 ${formatRuntimeVersion(preferredForSavedBrand.version)}（${classifyInstallationOrigin(preferredForSavedBrand.executablePath).label}）。`
         );
@@ -552,6 +1133,7 @@ export function RoleSettings({
           settled = true;
           if (!settlement.editedSince) {
             setConfigSelection(created.runtimeConfigId);
+            setSelectedRuntimeId(created.runtimeId ?? '');
           }
           setNotice(
             `已为本智能体创建独立运行配置并切换至本机首选版本 ${formatRuntimeVersion(preferredForSavedBrand.version)}（${classifyInstallationOrigin(preferredForSavedBrand.executablePath).label}）；共享原配置的其它智能体不受影响。`
@@ -572,26 +1154,41 @@ export function RoleSettings({
       if (mountedRef.current) setSwitchPreferredBusy(false);
     }
   };
+
+  const selectedConfig = configs.find((config) => config.runtimeConfigId === configSelection);
   const configChanged = configSelection !== (role.runtimeConfigId ?? '');
   const showOverrideNotice =
     configChanged && modelOverride && configNoticeFor !== configSelection;
-  const inspectionModel = modelOf({ modelOverride, providerId, modelId, variant });
-  const inspectionThinking = thinkingOf({ thinkingOverride, thinkingVariant });
+  const inspectionModel =
+    selectedProviderId.trim() !== '' && selectedModelId.trim() !== ''
+      ? { providerId: selectedProviderId.trim(), modelId: selectedModelId.trim() }
+      : modelOf({ modelOverride, providerId, modelId, variant });
+  const inspectionThinking =
+    selectedEffort.trim() !== ''
+      ? { variant: selectedEffort.trim() }
+      : thinkingOf({ thinkingOverride, thinkingVariant });
   const inspectionKey = [
-    selectedConfig?.runtimeId ?? '',
+    selectedRuntimeId || selectedConfig?.runtimeId || '',
     inspectionModel?.providerId ?? '',
     inspectionModel?.modelId ?? '',
-    inspectionModel?.variant ?? '',
     inspectionThinking?.variant ?? ''
   ].join('|');
+
+  const authBadge = nativeAuthBadge(nativeStatus);
+  const defaultAdvancedOpen =
+    runtimes.length === 0 || role.model !== undefined || role.thinking !== undefined;
 
   return (
     <div className="settings-layout">
       <div className="settings-layout__main">
         {error ? <ErrorNotice message={error} /> : null}
-        {notice ? <p className="config-success" role="status">{notice}</p> : null}
+        {notice ? (
+          <p className="config-success" role="status">
+            {notice}
+          </p>
+        ) : null}
 
-        <SettingsCard title="身份" description="角色名称与说明只影响本角色，不改共用运行配置。">
+        <SettingsCard title="基本身份" description="智能体名称与简介仅影响当前智能体。">
           <SettingsRow label="名称" hint="最多 200 字符">
             <input
               aria-label="名称"
@@ -602,7 +1199,7 @@ export function RoleSettings({
                 setName(event.target.value);
                 const nextDirty = new Set(dirty).add('name');
                 setDirty(nextDirty);
-                saveDraft(nextDirty, { ...value, name: event.target.value });
+                saveDraft(nextDirty, { ...form, name: event.target.value });
               }}
             />
           </SettingsRow>
@@ -611,287 +1208,543 @@ export function RoleSettings({
               aria-label="说明"
               value={description}
               maxLength={4000}
-              rows={3}
+              rows={2}
               onChange={(event) => {
                 bumpObjectEditVersion(key);
                 setDescription(event.target.value);
                 const nextDirty = new Set(dirty).add('description');
                 setDirty(nextDirty);
-                saveDraft(nextDirty, { ...value, description: event.target.value });
+                saveDraft(nextDirty, { ...form, description: event.target.value });
               }}
             />
           </SettingsRow>
         </SettingsCard>
 
+        {/* Unified Runtime, Model, Thinking & Auth Card */}
         <SettingsCard
-          title="运行配置"
-          description="角色可以跟随运行配置，也可以保留自己的模型/思考覆盖。字段各自独立。"
+          title="运行时与模型"
+          description="自由切换本机 Runtime、模型与思考强度。独占配置原地更新，共享配置自动克隆隔离。"
+          actions={
+            selectedRuntimeId !== '' ? (
+              <button
+                type="button"
+                className="quiet-button"
+                disabled={nativeLoading || busy}
+                onClick={() =>
+                  void loadNativeCatalog(selectedRuntimeId, {
+                    providerHint: selectedProviderId || undefined,
+                    autoSelectDefault: false
+                  })
+                }
+              >
+                <RefreshCw size={13} aria-hidden="true" />
+                刷新模型目录
+              </button>
+            ) : undefined
+          }
         >
-          <SettingsRow label="运行配置" hint="切换不会自动改写模型或思考覆盖">
-            <select
-              aria-label="角色运行配置"
-              value={configSelection}
-              onChange={(event) => changeConfig(event.target.value)}
-            >
-              <option value="">不关联（缺少运行配置）</option>
-              {configs.map((config) => (
-                <option key={config.runtimeConfigId} value={config.runtimeConfigId}>
-                  {config.name || config.runtimeConfigId}
-                  {config.archived ? '（已归档）' : ''}
-                </option>
-              ))}
-            </select>
-          </SettingsRow>
-          {selectedConfig ? (
-            <>
-              <SettingsRow label="关联 Runtime">
-                <div>
-                  <span className="config-readonly">
-                    {linkedRuntime
-                      ? `${runtimeDisplayName(linkedRuntime.kind, linkedRuntime.brand)} · ${formatRuntimeVersion(linkedRuntime.version)} · ${classifyInstallationOrigin(linkedRuntime.executablePath).label} · ${selectedConfig.missing.length === 0 ? '配置完整' : '待补配置'}`
-                      : '运行配置引用的 Runtime 未找到'}
-                  </span>
-                  {linkedRuntime ? (
-                    <p className="runtime-capability-strip">
-                      {summarizeRuntimeCapabilities(linkedRuntime)}
-                    </p>
-                  ) : null}
-                  {savedRuntime && preferredForSavedBrand && savedConfig && !savedConfig.archived ? (
-                    <div className="config-notice" role="status" style={{ marginTop: 8 }}>
-                      <span>
-                        {hasUnsavedConfigChange
-                          ? '请先保存或放弃运行配置更改后再切换运行时版本。'
-                          : idleStatus === 'busy' || idleStatus === 'unconfirmed'
-                            ? '当前智能体存在进行中或待处理的工作（或空闲状态未确认），请待空闲后再切换运行时版本。'
-                            : sharedByOtherRoles.length > 0
-                              ? `当前运行配置被其它智能体共享，切换将为本智能体创建独立运行配置并绑定首选版本 ${formatRuntimeVersion(preferredForSavedBrand.version)}（${classifyInstallationOrigin(preferredForSavedBrand.executablePath).label}）。`
-                              : `当前绑定 ${formatRuntimeVersion(savedRuntime.version)}（${classifyInstallationOrigin(savedRuntime.executablePath).label}），本机首选为 ${formatRuntimeVersion(preferredForSavedBrand.version)}（${classifyInstallationOrigin(preferredForSavedBrand.executablePath).label}）`}
-                      </span>
-                      {!hasUnsavedConfigChange &&
-                      (idleStatus === 'busy' || idleStatus === 'unconfirmed') ? (
-                        <button
-                          type="button"
-                          className="quiet-button"
-                          onClick={() => void recheckIdle()}
-                          disabled={busy}
-                        >
-                          重新核验空闲状态
-                        </button>
-                      ) : null}
+          <div className="settings-runtime-stack">
+            {savedRuntime && preferredForSavedBrand && savedConfig && !savedConfig.archived ? (
+              <div className="config-notice" role="status">
+                <span>
+                  {hasUnsavedConfigChange
+                    ? '请先保存或放弃运行配置更改后再切换运行时版本。'
+                    : idleStatus === 'busy' || idleStatus === 'unconfirmed'
+                      ? '当前智能体存在进行中或待处理的工作（或空闲状态未确认），请待空闲后再切换运行时版本。'
+                      : sharedByOtherRoles.length > 0
+                        ? `当前运行配置被其它智能体共享，切换将为本智能体创建独立运行配置并绑定首选版本 ${formatRuntimeVersion(preferredForSavedBrand.version)}（${classifyInstallationOrigin(preferredForSavedBrand.executablePath).label}）。`
+                        : `当前绑定 ${formatRuntimeVersion(savedRuntime.version)}（${classifyInstallationOrigin(savedRuntime.executablePath).label}），本机首选为 ${formatRuntimeVersion(preferredForSavedBrand.version)}（${classifyInstallationOrigin(preferredForSavedBrand.executablePath).label}）`}
+                </span>
+                {!hasUnsavedConfigChange &&
+                (idleStatus === 'busy' || idleStatus === 'unconfirmed') ? (
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    onClick={() => void recheckIdle()}
+                    disabled={busy}
+                  >
+                    重新核验空闲状态
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="quiet-button"
+                  onClick={() => void switchToPreferredRuntime()}
+                  disabled={
+                    switchPreferredBusy ||
+                    busy ||
+                    hasUnsavedConfigChange ||
+                    idleStatus !== 'idle'
+                  }
+                >
+                  {switchPreferredBusy
+                    ? '切换中…'
+                    : idleStatus === 'checking'
+                      ? '核验空闲态…'
+                      : sharedByOtherRoles.length > 0
+                        ? '为本智能体切换至首选版本'
+                        : '切换至首选版本'}
+                </button>
+              </div>
+            ) : null}
+
+            {hasPrimaryRuntimeModelDirty &&
+            (idleStatus === 'busy' || idleStatus === 'unconfirmed') ? (
+              <div className="config-notice config-notice--attention" role="status">
+                <AlertTriangle size={15} aria-hidden="true" />
+                <span>
+                  当前智能体存在进行中或待处理的工作（或空闲状态未确认），请待空闲后再保存运行与模型变更。
+                </span>
+                <button
+                  type="button"
+                  className="quiet-button"
+                  onClick={() => void recheckIdle()}
+                  disabled={busy}
+                >
+                  重新核验空闲状态
+                </button>
+              </div>
+            ) : null}
+
+            {sharedByOtherRoles.length > 0 && hasPrimaryRuntimeModelDirty ? (
+              <div className="config-notice" role="status">
+                <span>
+                  当前运行配置与 {sharedByOtherRoles.length} 个其它智能体共享；保存时将自动为本智能体创建独立配置，不会影响其它智能体。
+                </span>
+              </div>
+            ) : null}
+
+            {brandGroups.length > 0 ? (
+              <div className="settings-subblock">
+                <span className="settings-subblock__label">Runtime</span>
+                <RuntimeBrandPicker
+                  brandGroups={brandGroups}
+                  selectedKey={selectedChoiceKey}
+                  disabled={busy}
+                  ariaLabel="切换智能体 Runtime"
+                  onSelectOption={(option) => {
+                    if (option.runtimeId) {
+                      handleSelectRuntimeBrand(option.runtimeId, option.kind);
+                    }
+                  }}
+                />
+              </div>
+            ) : (
+              <p className="config-muted-block" role="status">
+                暂无已登记的本机 Runtime；可在“运行时”目录登记，或在下方“高级选项”选择运行配置。
+              </p>
+            )}
+
+            {selectedRuntimeId !== '' ? (
+              <>
+                <div className="settings-subblock">
+                  <div className="settings-subblock__head">
+                    <span className="settings-subblock__label">模型</span>
+                    {(nativeError !== null || (!nativeLoading && (nativeStatus?.models.length ?? 0) === 0)) ? (
                       <button
                         type="button"
-                        className="quiet-button"
-                        onClick={() => void switchToPreferredRuntime()}
-                        disabled={
-                          switchPreferredBusy ||
-                          busy ||
-                          hasUnsavedConfigChange ||
-                          idleStatus !== 'idle'
-                        }
+                        className="config-link"
+                        onClick={() => setManualFallbackOpen((open) => !open)}
                       >
-                        {switchPreferredBusy
-                          ? '切换中…'
-                          : idleStatus === 'checking'
-                            ? '核验空闲态…'
-                            : sharedByOtherRoles.length > 0
-                              ? '为本智能体切换至首选版本'
-                              : '切换至首选版本'}
+                        {manualFallbackOpen ? '收起手动填写' : '手动填写模型 / 思考'}
                       </button>
+                    ) : null}
+                  </div>
+                  <SearchableModelPicker
+                    models={nativeStatus?.models ?? []}
+                    providerId={selectedProviderId}
+                    modelId={selectedModelId}
+                    disabled={busy}
+                    loading={nativeLoading}
+                    error={nativeError}
+                    onRetry={() =>
+                      void loadNativeCatalog(selectedRuntimeId, {
+                        providerHint: selectedProviderId || undefined,
+                        autoSelectDefault: false
+                      })
+                    }
+                    onSelectProvider={handleSelectPrimaryProvider}
+                    onSelectModel={handleSelectPrimaryModel}
+                    emptyMessage="当前 Runtime 未返回可用模型目录，可展开手动填写兜底。"
+                  />
+
+                  {manualFallbackOpen ? (
+                    <div className="config-form config-form--grid" style={{ marginTop: 10 }}>
+                      <label className="field">
+                        <span>手动 Provider</span>
+                        <input
+                          aria-label="手动 Provider"
+                          value={selectedProviderId}
+                          disabled={busy}
+                          spellCheck={false}
+                          onChange={(event) => {
+                            bumpObjectEditVersion(key);
+                            setSelectedProviderId(event.target.value);
+                            const nextDirty = new Set(dirty).add('primaryModel');
+                            setDirty(nextDirty);
+                            saveDraft(nextDirty, { ...form, selectedProviderId: event.target.value });
+                          }}
+                        />
+                      </label>
+                      <label className="field">
+                        <span>手动 Model</span>
+                        <input
+                          aria-label="手动 Model"
+                          value={selectedModelId}
+                          disabled={busy}
+                          spellCheck={false}
+                          onChange={(event) => {
+                            bumpObjectEditVersion(key);
+                            setSelectedModelId(event.target.value);
+                            const nextDirty = new Set(dirty).add('primaryModel');
+                            setDirty(nextDirty);
+                            saveDraft(nextDirty, { ...form, selectedModelId: event.target.value });
+                          }}
+                        />
+                      </label>
+                      <label className="field">
+                        <span>手动思考档位（可选）</span>
+                        <input
+                          aria-label="手动思考档位"
+                          value={selectedEffort}
+                          disabled={busy}
+                          spellCheck={false}
+                          onChange={(event) => handleSelectPrimaryEffort(event.target.value)}
+                        />
+                      </label>
                     </div>
                   ) : null}
                 </div>
-              </SettingsRow>
-              <SettingsRow label="认证模式">
-                <div>
-                  <StatusBadge
-                    tone={
-                      selectedConfig.authSource === 'native_current'
-                        ? 'complete'
-                        : selectedConfig.authSource === 'workbench_credential'
-                          ? 'neutral'
-                          : 'attention'
-                    }
-                  >
-                    {selectedConfig.authSource === 'native_current'
-                      ? '沿用 CLI 本机登录'
-                      : selectedConfig.authSource === 'workbench_credential'
-                        ? '消费工作台 API Key'
-                        : '跟随运行配置旧版凭据'}
-                  </StatusBadge>
-                  {selectedConfig.authSource === 'workbench_credential' &&
-                  effectiveProviderId &&
-                  providerCredentialSummary.hiddenCount > 0 ? (
-                    <p className="config-footnote" style={{ marginTop: 6 }}>
-                      已按 {effectiveProviderId} 过滤，共隐藏 {providerCredentialSummary.hiddenCount}{' '}
-                      个其它供应商密钥。
-                      {onOpenConnections ? (
-                        <>
-                          {' '}
-                          <button
-                            type="button"
-                            className="config-link"
-                            onClick={onOpenConnections}
-                          >
-                            管理连接与凭据
-                          </button>
-                        </>
+
+                {selectedModelEfforts.length > 0 && !nativeLoading ? (
+                  <div className="settings-subblock">
+                    <div className="settings-subblock__head">
+                      <span className="settings-subblock__label">思考强度</span>
+                      {selectedModelEntry?.defaultEffort ? (
+                        <small className="config-muted">
+                          模型默认：{formatEffortLabel(selectedModelEntry.defaultEffort)}
+                        </small>
                       ) : null}
-                    </p>
+                    </div>
+                    <ThinkingEffortPills
+                      efforts={selectedModelEfforts}
+                      value={selectedEffort}
+                      {...(selectedModelEntry?.defaultEffort === undefined
+                        ? {}
+                        : { defaultEffort: selectedModelEntry.defaultEffort })}
+                      disabled={busy}
+                      onChange={handleSelectPrimaryEffort}
+                    />
+                  </div>
+                ) : null}
+
+                {/* Auth Mode & Credentials */}
+                <div className="settings-subblock">
+                  <span className="settings-subblock__label">认证方式</span>
+                  <div className="settings-auth-row">
+                    <div className="segmented" role="radiogroup" aria-label="认证方式">
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={selectedAuthSource === 'native_current'}
+                        disabled={busy}
+                        onClick={() => {
+                          bumpObjectEditVersion(key);
+                          setSelectedAuthSource('native_current');
+                          setSelectedCredentialId('');
+                          const nextDirty = new Set(dirty).add('auth');
+                          setDirty(nextDirty);
+                          saveDraft(nextDirty, {
+                            ...form,
+                            selectedAuthSource: 'native_current',
+                            selectedCredentialId: ''
+                          });
+                        }}
+                      >
+                        沿用 CLI 本机登录
+                      </button>
+                      {!nativeOnlyTarget ? (
+                        <button
+                          type="button"
+                          role="radio"
+                          aria-checked={selectedAuthSource === 'workbench_credential'}
+                          disabled={busy}
+                          onClick={() => {
+                            bumpObjectEditVersion(key);
+                            setSelectedAuthSource('workbench_credential');
+                            const nextDirty = new Set(dirty).add('auth');
+                            setDirty(nextDirty);
+                            saveDraft(nextDirty, {
+                              ...form,
+                              selectedAuthSource: 'workbench_credential'
+                            });
+                          }}
+                        >
+                          使用工作台 API Key
+                        </button>
+                      ) : null}
+                    </div>
+                    {selectedAuthSource === 'native_current' ? (
+                      <StatusBadge tone={authBadge.tone}>{authBadge.label}</StatusBadge>
+                    ) : null}
+                  </div>
+
+                  {selectedAuthSource === 'workbench_credential' && !nativeOnlyTarget ? (
+                    <div className="settings-credential-panel">
+                      {credentialsLoading ? (
+                        <p className="config-notice" role="status">
+                          正在加载凭据元数据；完成前禁止保存凭据变更。
+                        </p>
+                      ) : credentialsError ? (
+                        <ErrorNotice
+                          message={`凭据元数据读取失败（已阻止修改凭据）：${credentialsError}`}
+                        />
+                      ) : eligiblePrimaryCredentials.length === 0 ? (
+                        <div className="config-notice" role="status">
+                          <KeyRound size={14} aria-hidden="true" />
+                          <span>
+                            {primaryCredentialSummary.hiddenCount > 0 && selectedProviderId !== ''
+                              ? `当前没有适用于 ${selectedProviderId} 的工作台 API Key（已隐藏 ${primaryCredentialSummary.hiddenCount} 个其它供应商密钥）。`
+                              : '还没有可用的工作台 API Key。'}
+                          </span>
+                          {onOpenConnections ? (
+                            <button
+                              type="button"
+                              className="quiet-button"
+                              onClick={onOpenConnections}
+                            >
+                              管理连接与凭据
+                            </button>
+                          ) : null}
+                        </div>
+                      ) : (
+                        <>
+                          <label className="field">
+                            <span>工作台 API Key</span>
+                            <select
+                              aria-label="工作台 API Key"
+                              value={selectedCredentialId}
+                              disabled={busy}
+                              onChange={(event) => {
+                                bumpObjectEditVersion(key);
+                                setSelectedCredentialId(event.target.value);
+                                const nextDirty = new Set(dirty).add('auth');
+                                setDirty(nextDirty);
+                                saveDraft(nextDirty, {
+                                  ...form,
+                                  selectedCredentialId: event.target.value
+                                });
+                              }}
+                            >
+                              <option value="">选择凭据</option>
+                              {eligiblePrimaryCredentials.map((credential) => (
+                                <option
+                                  key={credential.credentialId}
+                                  value={credential.credentialId}
+                                >
+                                  {credential.alias} ·{' '}
+                                  {credential.providerId ?? '未限定供应商'} · v{credential.version}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          {primaryCredentialSummary.hiddenCount > 0 && selectedProviderId !== '' ? (
+                            <p className="config-footnote">
+                              已按 {selectedProviderId} 过滤，共隐藏{' '}
+                              {primaryCredentialSummary.hiddenCount} 个其它供应商密钥。
+                              {onOpenConnections ? (
+                                <>
+                                  {' '}
+                                  <button
+                                    type="button"
+                                    className="config-link"
+                                    onClick={onOpenConnections}
+                                  >
+                                    管理连接与凭据
+                                  </button>
+                                </>
+                              ) : null}
+                            </p>
+                          ) : null}
+                        </>
+                      )}
+                    </div>
                   ) : null}
                 </div>
+              </>
+            ) : null}
+          </div>
+        </SettingsCard>
+
+        {/* Advanced Collapsible Section: Shared RuntimeConfig, Manual Overrides, Model Inspection */}
+        <details className="settings-advanced" open={defaultAdvancedOpen || undefined}>
+          <summary className="settings-advanced__summary">
+            <ChevronRight size={14} className="settings-advanced__chevron" aria-hidden="true" />
+            <span>高级选项：复用共享运行配置、手动覆写与模型检查</span>
+          </summary>
+          <div className="settings-advanced__body">
+            <SettingsCard
+              title="共享运行配置与覆写"
+              description="可直接切换绑定的共享运行配置，或管理角色级模型/思考覆写。"
+            >
+              <SettingsRow label="运行配置" hint="切换不会自动改写模型或思考覆盖">
+                <select
+                  aria-label="角色运行配置"
+                  value={configSelection}
+                  onChange={(event) => changeConfig(event.target.value)}
+                >
+                  <option value="">不关联（缺少运行配置）</option>
+                  {configs.map((config) => (
+                    <option key={config.runtimeConfigId} value={config.runtimeConfigId}>
+                      {config.name || config.runtimeConfigId}
+                      {config.archived ? '（已归档）' : ''}
+                    </option>
+                  ))}
+                </select>
               </SettingsRow>
-            </>
-          ) : null}
-          {showOverrideNotice ? (
-            <div className="config-notice config-notice--attention" role="status">
-              <AlertTriangle size={15} aria-hidden="true" />
-              <span>
-                已切换到另一个运行配置；当前模型覆盖仍保留。新配置下是否兼容尚未核验。
-              </span>
-              <button
-                type="button"
-                className="quiet-button"
-                onClick={() => setConfigNoticeFor(configSelection)}
-              >
-                保留覆盖
-              </button>
-              <button
-                type="button"
-                className="quiet-button"
-                onClick={() => {
-                  bumpObjectEditVersion(key);
-                  setModelOverride(false);
-                  const nextDirty = new Set(dirty).add('model');
-                  setDirty(nextDirty);
-                  saveDraft(nextDirty, { ...value, modelOverride: false, configSelection });
-                  setConfigNoticeFor(configSelection);
-                }}
-              >
-                清除覆盖
-              </button>
-            </div>
-          ) : null}
-        </SettingsCard>
+              {showOverrideNotice ? (
+                <div className="config-notice config-notice--attention" role="status">
+                  <AlertTriangle size={15} aria-hidden="true" />
+                  <span>
+                    已切换到另一个运行配置；当前模型覆盖仍保留。新配置下是否兼容尚未核验。
+                  </span>
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    onClick={() => setConfigNoticeFor(configSelection)}
+                  >
+                    保留覆盖
+                  </button>
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    onClick={() => {
+                      bumpObjectEditVersion(key);
+                      setModelOverride(false);
+                      const nextDirty = new Set(dirty).add('model');
+                      setDirty(nextDirty);
+                      saveDraft(nextDirty, { ...form, modelOverride: false, configSelection });
+                      setConfigNoticeFor(configSelection);
+                    }}
+                  >
+                    清除覆盖
+                  </button>
+                </div>
+              ) : null}
 
-        <SettingsCard
-          title="模型与思考"
-          description="显式覆盖会写入角色修订；取消覆盖会清除该字段，让保存后的角色跟随运行配置。"
-        >
-          <SettingsRow label="模型覆盖">
-            <label className="config-check">
-              <input
-                type="checkbox"
-                checked={modelOverride}
-                onChange={(event) => {
-                  bumpObjectEditVersion(key);
-                  setModelOverride(event.target.checked);
-                  const nextDirty = new Set(dirty).add('model');
-                  setDirty(nextDirty);
-                  saveDraft(nextDirty, { ...value, modelOverride: event.target.checked });
-                }}
-              />
-              <span>显式覆盖模型（不使用运行配置的模型）</span>
-            </label>
-          </SettingsRow>
-          {modelOverride ? (
-            <div className="config-form config-form--grid">
-              <label className="field">
-                <span>Provider</span>
-                <input
-                  value={providerId}
-                  onChange={(event) => {
-                    bumpObjectEditVersion(key);
-                    setProviderId(event.target.value);
-                    const nextDirty = new Set(dirty).add('model');
-                    setDirty(nextDirty);
-                    saveDraft(nextDirty, { ...value, providerId: event.target.value });
-                  }}
-                  placeholder="例如 opencode-go"
-                  spellCheck={false}
-                />
-              </label>
-              <label className="field">
-                <span>Model</span>
-                <input
-                  value={modelId}
-                  onChange={(event) => {
-                    bumpObjectEditVersion(key);
-                    setModelId(event.target.value);
-                    const nextDirty = new Set(dirty).add('model');
-                    setDirty(nextDirty);
-                    saveDraft(nextDirty, { ...value, modelId: event.target.value });
-                  }}
-                  placeholder="例如 deepseek-v4.1-flash"
-                  spellCheck={false}
-                />
-              </label>
-              <label className="field">
-                <span>Variant（可选）</span>
-                <input
-                  value={variant}
-                  onChange={(event) => {
-                    bumpObjectEditVersion(key);
-                    setVariant(event.target.value);
-                    const nextDirty = new Set(dirty).add('model');
-                    setDirty(nextDirty);
-                    saveDraft(nextDirty, { ...value, variant: event.target.value });
-                  }}
-                  placeholder="例如 max"
-                  spellCheck={false}
-                />
-              </label>
-            </div>
-          ) : (
-            <SettingsRow label="保存行为">
-              <span className="config-readonly">模型字段将保持跟随运行配置（不在本角色写 override）。</span>
-            </SettingsRow>
-          )}
+              <SettingsRow label="模型覆盖">
+                <label className="config-check">
+                  <input
+                    type="checkbox"
+                    checked={modelOverride}
+                    onChange={(event) => {
+                      bumpObjectEditVersion(key);
+                      setModelOverride(event.target.checked);
+                      const nextDirty = new Set(dirty).add('model');
+                      setDirty(nextDirty);
+                      saveDraft(nextDirty, { ...form, modelOverride: event.target.checked });
+                    }}
+                  />
+                  <span>显式覆盖模型（不使用运行配置的模型）</span>
+                </label>
+              </SettingsRow>
+              {modelOverride ? (
+                <div className="config-form config-form--grid">
+                  <label className="field">
+                    <span>Provider</span>
+                    <input
+                      value={providerId}
+                      onChange={(event) => {
+                        bumpObjectEditVersion(key);
+                        setProviderId(event.target.value);
+                        const nextDirty = new Set(dirty).add('model');
+                        setDirty(nextDirty);
+                        saveDraft(nextDirty, { ...form, providerId: event.target.value });
+                      }}
+                      placeholder="例如 opencode-go"
+                      spellCheck={false}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Model</span>
+                    <input
+                      value={modelId}
+                      onChange={(event) => {
+                        bumpObjectEditVersion(key);
+                        setModelId(event.target.value);
+                        const nextDirty = new Set(dirty).add('model');
+                        setDirty(nextDirty);
+                        saveDraft(nextDirty, { ...form, modelId: event.target.value });
+                      }}
+                      placeholder="例如 deepseek-v4.1-flash"
+                      spellCheck={false}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Variant（可选）</span>
+                    <input
+                      value={variant}
+                      onChange={(event) => {
+                        bumpObjectEditVersion(key);
+                        setVariant(event.target.value);
+                        const nextDirty = new Set(dirty).add('model');
+                        setDirty(nextDirty);
+                        saveDraft(nextDirty, { ...form, variant: event.target.value });
+                      }}
+                      placeholder="例如 max"
+                      spellCheck={false}
+                    />
+                  </label>
+                </div>
+              ) : null}
 
-          <SettingsRow label="思考覆盖">
-            <label className="config-check">
-              <input
-                type="checkbox"
-                checked={thinkingOverride}
-                onChange={(event) => {
-                  bumpObjectEditVersion(key);
-                  setThinkingOverride(event.target.checked);
-                  const nextDirty = new Set(dirty).add('thinking');
-                  setDirty(nextDirty);
-                  saveDraft(nextDirty, { ...value, thinkingOverride: event.target.checked });
-                }}
-              />
-              <span>显式覆盖思考 variant</span>
-            </label>
-          </SettingsRow>
-          {thinkingOverride ? (
-            <div className="config-form config-form--grid">
-              <label className="field">
-                <span>Thinking variant</span>
-                <input
-                  value={thinkingVariant}
-                  onChange={(event) => {
-                    bumpObjectEditVersion(key);
-                    setThinkingVariant(event.target.value);
-                    const nextDirty = new Set(dirty).add('thinking');
-                    setDirty(nextDirty);
-                    saveDraft(nextDirty, { ...value, thinkingVariant: event.target.value });
-                  }}
-                  placeholder="例如 max"
-                  spellCheck={false}
-                />
-              </label>
-            </div>
-          ) : null}
-        </SettingsCard>
+              <SettingsRow label="思考覆盖">
+                <label className="config-check">
+                  <input
+                    type="checkbox"
+                    checked={thinkingOverride}
+                    onChange={(event) => {
+                      bumpObjectEditVersion(key);
+                      setThinkingOverride(event.target.checked);
+                      const nextDirty = new Set(dirty).add('thinking');
+                      setDirty(nextDirty);
+                      saveDraft(nextDirty, { ...form, thinkingOverride: event.target.checked });
+                    }}
+                  />
+                  <span>显式覆盖思考 variant</span>
+                </label>
+              </SettingsRow>
+              {thinkingOverride ? (
+                <div className="config-form config-form--grid">
+                  <label className="field">
+                    <span>Thinking variant</span>
+                    <input
+                      value={thinkingVariant}
+                      onChange={(event) => {
+                        bumpObjectEditVersion(key);
+                        setThinkingVariant(event.target.value);
+                        const nextDirty = new Set(dirty).add('thinking');
+                        setDirty(nextDirty);
+                        saveDraft(nextDirty, { ...form, thinkingVariant: event.target.value });
+                      }}
+                      placeholder="例如 max"
+                      spellCheck={false}
+                    />
+                  </label>
+                </div>
+              ) : null}
+            </SettingsCard>
 
-        <ModelInspectionCard
-          key={inspectionKey}
-          runtimeId={selectedConfig?.runtimeId}
-          scopeId={role.roleId}
-          credentials={credentials}
-          initialModel={inspectionModel}
-          initialThinking={inspectionThinking?.variant}
-        />
+            <ModelInspectionCard
+              key={inspectionKey}
+              runtimeId={selectedRuntimeId || selectedConfig?.runtimeId}
+              scopeId={role.roleId}
+              credentials={credentials}
+              initialModel={inspectionModel}
+              initialThinking={inspectionThinking?.variant}
+            />
+          </div>
+        </details>
 
         <div className="config-actions config-actions--sticky">
           <span className="config-dirty-note" role="status">
@@ -901,9 +1754,15 @@ export function RoleSettings({
             type="button"
             className="quiet-button"
             onClick={() => {
-              const next = formFromRole(role);
+              const next = formFromRoleAndConfig(role, savedConfig);
               setName(next.name);
               setDescription(next.description);
+              setSelectedRuntimeId(next.selectedRuntimeId);
+              setSelectedProviderId(next.selectedProviderId);
+              setSelectedModelId(next.selectedModelId);
+              setSelectedEffort(next.selectedEffort);
+              setSelectedAuthSource(next.selectedAuthSource);
+              setSelectedCredentialId(next.selectedCredentialId);
               setConfigSelection(next.configSelection);
               setModelOverride(next.modelOverride);
               setProviderId(next.providerId);
@@ -919,7 +1778,12 @@ export function RoleSettings({
           >
             放弃未保存修改
           </button>
-          <button type="button" className="primary-button" onClick={() => void save()} disabled={busy || dirty.size === 0}>
+          <button
+            type="button"
+            className="primary-button"
+            onClick={() => void save()}
+            disabled={busy || dirty.size === 0 || role.archived}
+          >
             {busy ? '正在保存…' : '保存角色设置'}
           </button>
         </div>
@@ -927,16 +1791,19 @@ export function RoleSettings({
 
       <aside className="settings-layout__aside" aria-label="有效设置">
         <h2 className="config-section__title">有效设置</h2>
-        <p className="config-section__hint">来自已保存修订的公开 resolve；未保存表单不算有效运行值。</p>
+        <p className="config-section__hint">来自已保存修订的公开 resolve；未保存更改在点击保存后生效。</p>
         {resolveLoading ? (
           <p role="status">正在读取有效设置…</p>
         ) : resolveError ? (
-          <ErrorNotice message={`有效设置未核验：${resolveError}`} onRetry={() => void resolve(role.revision)} />
+          <ErrorNotice
+            message={`有效设置未核验：${resolveError}`}
+            onRetry={() => void resolve(role.revision)}
+          />
         ) : resolution ? (
           <dl className="config-facts">
             <div>
               <dt>模型</dt>
-              <dd>{modelLabel(resolution.settings.model)}</dd>
+              <dd className="config-mono">{modelLabel(resolution.settings.model)}</dd>
             </div>
             <div>
               <dt>模型来源</dt>
@@ -944,7 +1811,11 @@ export function RoleSettings({
             </div>
             <div>
               <dt>思考</dt>
-              <dd>{resolution.settings.thinking?.variant ?? '未提供'}</dd>
+              <dd>
+                {resolution.settings.thinking?.variant
+                  ? formatEffortLabel(resolution.settings.thinking.variant)
+                  : '默认'}
+              </dd>
             </div>
             <div>
               <dt>思考来源</dt>
@@ -954,21 +1825,17 @@ export function RoleSettings({
               <dt>认证来源</dt>
               <dd>
                 {resolution.settings.authSource === 'native_current'
-                  ? 'Runtime 本机当前 Provider/账号'
+                  ? 'CLI 本机当前账号'
                   : resolution.settings.authSource === 'workbench_credential'
-                    ? '工作台凭据'
+                    ? '工作台 API Key'
                     : '旧版配置（未声明）'}
               </dd>
             </div>
             <div>
-              <dt>凭据引用</dt>
-              <dd>{resolution.settings.credentialIds?.length ?? 0} 个</dd>
-            </div>
-            <div>
-              <dt>可运行</dt>
+              <dt>状态</dt>
               <dd>
                 <StatusBadge tone={resolution.runnable ? 'complete' : 'attention'}>
-                  {resolution.runnable ? '配置完整' : '待补配置'}
+                  {resolution.runnable ? '已就绪' : '待补配置'}
                 </StatusBadge>
               </dd>
             </div>
@@ -984,9 +1851,6 @@ export function RoleSettings({
           <RefreshCw size={13} aria-hidden="true" />
           重新读取当前修订
         </button>
-        <p className="config-footnote">
-          保存与选择配置不会调用模型或读取凭据。模型检查只在下方卡片显式点击后发生。
-        </p>
       </aside>
     </div>
   );
@@ -996,9 +1860,13 @@ function fieldLabel(field: Field): string {
   const labels: Record<Field, string> = {
     name: '名称',
     description: '说明',
+    runtime: 'Runtime',
+    primaryModel: '模型',
+    primaryThinking: '思考强度',
+    auth: '认证方式',
     runtimeConfigId: '运行配置',
-    model: '模型',
-    thinking: '思考'
+    model: '模型覆盖',
+    thinking: '思考覆盖'
   };
   return labels[field];
 }

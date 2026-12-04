@@ -524,10 +524,11 @@ describe('RUX-2 /connections Provider alignment, NewAgentDialog filtering & Role
       />
     );
 
-    // 1 brand option auto-selected (preferred Homebrew v1.21.0), zero raw paths in visible text
-    const select = screen.getByLabelText('本机 Runtime 安装') as HTMLSelectElement;
-    expect(select.options).toHaveLength(1);
-    expect(select.options[0]!.textContent).toContain('OpenCode · v1.21.0 · Homebrew');
+    // 1 brand card auto-selected (preferred Homebrew v1.21.0), zero raw paths in visible text
+    const brandCard = screen.getByRole('radio', { name: /OpenCode/ });
+    expect(brandCard).toHaveAttribute('aria-checked', 'true');
+    expect(brandCard.textContent).toContain('v1.21.0');
+    expect(brandCard.textContent).toContain('Homebrew');
     expect(document.body.textContent).not.toContain('/opt/homebrew/bin/opencode');
 
     // Collapsible version switcher lets user inspect other versions of same brand
@@ -535,10 +536,11 @@ describe('RUX-2 /connections Provider alignment, NewAgentDialog filtering & Role
     const versionSelect = screen.getByLabelText('该品牌已安装版本') as HTMLSelectElement;
     expect(versionSelect.options).toHaveLength(2);
 
-    // Proceed to step 2 and switch to Workbench Credential mode
-    await user.click(screen.getByRole('button', { name: '继续' }));
-    await waitFor(() => expect(screen.getByLabelText('Provider')).toBeVisible());
-    await user.click(screen.getByLabelText('改用一个工作台管理的模型 Key'));
+    // Single-page progressive flow auto-inspects models; switch to Workbench API Key mode
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '改用工作台 API Key' })).toBeVisible()
+    );
+    await user.click(screen.getByRole('button', { name: '改用工作台 API Key' }));
 
     const credSelect = screen.getByLabelText('工作台模型凭据') as HTMLSelectElement;
     const optionTexts = Array.from(credSelect.options).map((opt) => opt.textContent ?? '');

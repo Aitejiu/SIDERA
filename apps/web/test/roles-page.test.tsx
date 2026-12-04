@@ -202,11 +202,10 @@ describe('create flow lifetime', () => {
     );
     const user = userEvent.setup();
     const first = renderCreatePage();
-    await user.click(screen.getAllByRole('button', { name: '新建角色' })[0]!);
-    await user.click(screen.getByRole('button', { name: '继续' }));
-    await waitFor(() => expect(screen.getByText('步骤 2 / 2 · 账号、模型与角色内容')).toBeVisible());
+    await user.click(screen.getAllByRole('button', { name: '新建智能体' })[0]!);
+    await waitFor(() => expect(screen.getByRole('button', { name: '仅创建' })).toBeEnabled());
     await user.type(screen.getByRole('textbox', { name: '名称' }), '跨页角色');
-    await user.click(screen.getByRole('button', { name: '创建智能体' }));
+    await user.click(screen.getByRole('button', { name: '仅创建' }));
     await waitFor(() => expect(api.createRole).toHaveBeenCalledTimes(1));
     first.unmount();
     resolveRole({ ...role, name: '跨页角色' });
@@ -228,17 +227,16 @@ describe('create flow lifetime', () => {
     );
     const user = userEvent.setup();
     const first = renderCreatePage();
-    await user.click(screen.getAllByRole('button', { name: '新建角色' })[0]!);
-    await user.click(screen.getByRole('button', { name: '继续' }));
-    await waitFor(() => expect(screen.getByText('步骤 2 / 2 · 账号、模型与角色内容')).toBeVisible());
+    await user.click(screen.getAllByRole('button', { name: '新建智能体' })[0]!);
+    await waitFor(() => expect(screen.getByRole('button', { name: '仅创建' })).toBeEnabled());
     await user.type(screen.getByRole('textbox', { name: '名称' }), '待结算角色');
-    await user.click(screen.getByRole('button', { name: '创建智能体' }));
+    await user.click(screen.getByRole('button', { name: '仅创建' }));
     await waitFor(() => expect(api.createRole).toHaveBeenCalledTimes(1));
     first.unmount();
 
     const second = renderCreatePage();
     expect(await screen.findByText(/上次创建仍在保存/)).toBeVisible();
-    for (const trigger of screen.getAllByRole('button', { name: '新建角色' })) {
+    for (const trigger of screen.getAllByRole('button', { name: '新建智能体' })) {
       expect(trigger).toBeDisabled();
     }
     expect(screen.getByRole('button', { name: '继续未完成创建' })).toBeDisabled();
@@ -250,10 +248,10 @@ describe('create flow lifetime', () => {
     expect(api.createRole).toHaveBeenCalledTimes(1);
     expect(second.onOpenRole).not.toHaveBeenCalled();
 
-    await user.click(screen.getAllByRole('button', { name: '新建角色' })[0]!);
+    await user.click(screen.getAllByRole('button', { name: '新建智能体' })[0]!);
     expect(await screen.findByRole('heading', { name: '新建智能体' })).toBeVisible();
     expect(readCreateAgentForm()?.name ?? '').toBe('');
-    expect(screen.queryByRole('textbox', { name: '名称' })).not.toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: '名称' })).toHaveValue('');
   });
 
   it('keeps an unknown config write locked across leaving and returning without retrying', async () => {
@@ -265,11 +263,10 @@ describe('create flow lifetime', () => {
     );
     const user = userEvent.setup();
     const first = renderCreatePage();
-    await user.click(screen.getAllByRole('button', { name: '新建角色' })[0]!);
-    await user.click(screen.getByRole('button', { name: '继续' }));
-    await waitFor(() => expect(screen.getByText('步骤 2 / 2 · 账号、模型与角色内容')).toBeVisible());
+    await user.click(screen.getAllByRole('button', { name: '新建智能体' })[0]!);
+    await waitFor(() => expect(screen.getByRole('button', { name: '仅创建' })).toBeEnabled());
     await user.type(screen.getByRole('textbox', { name: '名称' }), '未确认配置');
-    await user.click(screen.getByRole('button', { name: '创建智能体' }));
+    await user.click(screen.getByRole('button', { name: '仅创建' }));
     await waitFor(() => expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1));
     first.unmount();
     rejectConfig(new TypeError('response lost after commit'));
@@ -292,11 +289,10 @@ describe('create flow lifetime', () => {
     );
     const user = userEvent.setup();
     const first = renderCreatePage();
-    await user.click(screen.getAllByRole('button', { name: '新建角色' })[0]!);
-    await user.click(screen.getByRole('button', { name: '继续' }));
-    await waitFor(() => expect(screen.getByText('步骤 2 / 2 · 账号、模型与角色内容')).toBeVisible());
+    await user.click(screen.getAllByRole('button', { name: '新建智能体' })[0]!);
+    await waitFor(() => expect(screen.getByRole('button', { name: '仅创建' })).toBeEnabled());
     await user.type(screen.getByRole('textbox', { name: '名称' }), '未确认角色');
-    await user.click(screen.getByRole('button', { name: '创建智能体' }));
+    await user.click(screen.getByRole('button', { name: '仅创建' }));
     await waitFor(() => expect(api.createRole).toHaveBeenCalledTimes(1));
     first.unmount();
     rejectRole(new TypeError('response lost after commit'));
@@ -306,7 +302,8 @@ describe('create flow lifetime', () => {
     expect(await screen.findByText(/上次写入结果未确认/)).toBeVisible();
     await user.click(screen.getByRole('button', { name: '继续未完成创建' }));
     expect(screen.getByText(/写入结果未确认，已锁住同一个创建动作/)).toBeVisible();
-    expect(screen.queryByRole('button', { name: '创建智能体' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '仅创建' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeDisabled();
     expect(api.createRole).toHaveBeenCalledTimes(1);
     expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1);
     expect(second.onOpenRole).not.toHaveBeenCalled();
@@ -318,9 +315,9 @@ describe('role directory interactions', () => {
     const user = userEvent.setup();
     const onOpenRole = renderPage();
     const row = await screen.findByRole('row', { name: '打开 目录角色' });
-    expect(screen.getByRole('columnheader', { name: '运行' })).toBeVisible();
-    expect(screen.getByRole('columnheader', { name: '使用量' })).toBeVisible();
-    expect(screen.getAllByText('未提供').length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByRole('columnheader', { name: 'Runtime' })).toBeVisible();
+    expect(screen.getByRole('columnheader', { name: '有效模型' })).toBeVisible();
+    expect(screen.queryByRole('columnheader', { name: '使用量' })).not.toBeInTheDocument();
     await user.click(row);
     expect(onOpenRole).toHaveBeenCalledWith(role.roleId);
   });
@@ -328,7 +325,7 @@ describe('role directory interactions', () => {
   it('replaces the directory with the create workspace and restores trigger focus on cancel', async () => {
     const user = userEvent.setup();
     renderPage();
-    const trigger = screen.getByRole('button', { name: '新建角色' });
+    const trigger = screen.getByRole('button', { name: '新建智能体' });
     await user.click(trigger);
     expect(screen.getByRole('heading', { name: '新建智能体' })).toBeVisible();
     expect(screen.queryByRole('heading', { name: '智能体', level: 1 })).not.toBeInTheDocument();

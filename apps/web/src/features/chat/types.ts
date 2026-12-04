@@ -658,6 +658,17 @@ export interface RuntimeAccountUsageSummary {
   };
 }
 
+export interface RuntimeNativeModel {
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly displayName?: string;
+  readonly defaultEffort?: string;
+  readonly efforts?: readonly string[];
+  readonly input?: readonly string[];
+  readonly catalogSource?: 'live' | 'bundled' | 'unconfirmed';
+  readonly isDefault?: boolean;
+}
+
 export interface RuntimeNativeStatus {
   readonly runtimeId: string;
   readonly nativeStore?: {
@@ -668,16 +679,7 @@ export interface RuntimeNativeStatus {
   readonly executableVersion: string;
   readonly checkedAt: string;
   readonly brand?: RuntimeBrandInfo;
-  readonly models: readonly {
-    readonly providerId: string;
-    readonly modelId: string;
-    readonly displayName?: string;
-    readonly defaultEffort?: string;
-    readonly efforts?: readonly string[];
-    readonly input?: readonly string[];
-    readonly catalogSource?: 'live' | 'bundled' | 'unconfirmed';
-    readonly isDefault?: boolean;
-  }[];
+  readonly models: readonly RuntimeNativeModel[];
   readonly auth?: {
     readonly providerId: string;
     readonly status: RuntimeNativeAuthStatus;

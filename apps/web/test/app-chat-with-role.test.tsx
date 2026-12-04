@@ -68,14 +68,11 @@ afterEach(() => {
 });
 
 describe('chat with the selected role', () => {
-  it('preserves a non-first role id through navigation and uses it for creation', async () => {
+  it('starts a chat directly with the selected runnable role without detouring through NewChat', async () => {
     const user = userEvent.setup();
     render(<App />);
     await screen.findByRole('heading', { name: '第二个角色' });
-    await user.click(screen.getByRole('button', { name: '与它聊天' }));
-    expect(await screen.findByRole('radio', { name: /第二个角色/ })).toHaveAttribute('aria-checked', 'true');
-    expect(screen.getByRole('radio', { name: /第一个角色/ })).toHaveAttribute('aria-checked', 'false');
-    await user.click(screen.getByRole('button', { name: '创建聊天' }));
+    await user.click(screen.getByRole('button', { name: '开始对话' }));
     await waitFor(() => expect(api.createChat).toHaveBeenCalledWith({ roleId: second.roleId }));
   });
 });

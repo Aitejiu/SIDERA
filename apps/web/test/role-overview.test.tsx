@@ -40,20 +40,19 @@ const chat: ChatSummary = {
 afterEach(() => cleanup());
 
 describe('role overview', () => {
-  it('keeps the 320-side summary and shows honest empty states without fake usage', () => {
+  it('keeps the 320-side summary and shows honest empty states without fake 30-day usage', () => {
     render(
       <RoleOverview role={role} configs={[]} runtimes={[]} chats={[]} onOpenChat={() => undefined} />
     );
-    const aside = screen.getByRole('complementary', { name: '角色配置摘要' });
+    const aside = screen.getByRole('complementary', { name: '当前配置' });
     expect(aside).toBeVisible();
-    expect(screen.getByText('当前工作')).toBeVisible();
-    expect(screen.getByText(/这个角色当前没有正在运行的聊天或执行/)).toBeVisible();
-    expect(screen.getByText(/还没有属于这个角色的聊天/)).toBeVisible();
-    expect(screen.getByText('指令长度')).toBeVisible();
+    expect(screen.getByRole('heading', { name: '最近对话' })).toBeVisible();
+    expect(screen.getByText('还没有和这个智能体的对话')).toBeVisible();
+    expect(screen.getByText('系统指令')).toBeVisible();
     expect(screen.getByText('5 字符')).toBeVisible();
     expect(screen.getByText('仍需补齐')).toBeVisible();
-    expect(screen.getByRole('heading', { name: '近 30 天' })).toBeVisible();
-    expect(screen.getAllByText('未提供').length).toBeGreaterThanOrEqual(3);
+    expect(screen.queryByRole('heading', { name: '近 30 天' })).not.toBeInTheDocument();
+    expect(screen.queryByText('未提供')).not.toBeInTheDocument();
     expect(screen.queryByText('成本')).not.toBeInTheDocument();
   });
 

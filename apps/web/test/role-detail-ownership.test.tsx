@@ -94,7 +94,7 @@ describe('role route object ownership', () => {
       return Promise.resolve(roleB);
     });
     const view = render(<RoleDetailPage roleId={roleA.roleId} {...props} />);
-    expect(screen.getByText('正在读取角色…')).toBeVisible();
+    expect(screen.getByText('正在读取智能体…')).toBeVisible();
     view.rerender(<RoleDetailPage roleId={roleB.roleId} {...props} />);
     expect(await screen.findByRole('heading', { name: '角色 B' })).toBeVisible();
     await act(async () => {
@@ -117,7 +117,7 @@ describe('role route object ownership', () => {
       />
     );
     expect(await screen.findByRole('heading', { name: '角色 B 新修订' })).toBeVisible();
-    expect(screen.getByText('修订 2')).toBeVisible();
+    expect(screen.queryByRole('heading', { name: '角色 B' })).not.toBeInTheDocument();
   });
 
   it('syncs the visible role subview back to the URL when navigation clears the query', async () => {
@@ -129,7 +129,7 @@ describe('role route object ownership', () => {
     act(() => {
       window.dispatchEvent(new Event('workbench:navigate'));
     });
-    await waitFor(() => expect(screen.getByText('当前工作')).toBeVisible());
+    await waitFor(() => expect(screen.getByRole('heading', { name: '最近对话' })).toBeVisible());
     expect(screen.queryByText('有效设置')).not.toBeInTheDocument();
   });
 });

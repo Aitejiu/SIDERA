@@ -1,11 +1,20 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AlertCircle } from 'lucide-react';
 
-import type { RoleSummary } from './types.js';
+import type {
+  RoleSummary,
+  RuntimeConfigSummary,
+  RuntimeInstallation
+} from './types.js';
 import { missingLabel } from '../config/format.js';
+import { formatEffortLabel } from '../roles/RuntimeModelSelectors.js';
+import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
+import { runtimeDisplayName } from '../runtimes/runtimeCatalog.js';
 
 interface NewChatProps {
   readonly roles: readonly RoleSummary[];
+  readonly configs?: readonly RuntimeConfigSummary[];
+  readonly runtimes?: readonly RuntimeInstallation[];
   readonly initialRoleId?: string;
   readonly loading: boolean;
   readonly error: string | null;
@@ -17,6 +26,8 @@ interface NewChatProps {
 
 export function NewChat({
   roles,
+  configs = [],
+  runtimes = [],
   initialRoleId,
   loading,
   error,
@@ -94,6 +105,18 @@ export function NewChat({
           <div className="role-picker" role="radiogroup" aria-label="选择角色">
             {available.map((role) => {
               const selected = role.roleId === roleId;
+              const config = configs.find((item) => item.runtimeConfigId === role.runtimeConfigId);
+              const runtime = config?.runtimeId
+                ? runtimes.find((item) => item.runtimeId === config.runtimeId)
+                : undefined;
+              const effectiveModel = role.model ?? config?.model ?? config?.nativeDefaults?.model;
+              const effectiveThinking =
+                role.thinking?.variant ??
+                config?.thinking?.variant ??
+                config?.nativeDefaults?.thinking?.variant;
+              const runtimeName = runtime
+                ? runtimeDisplayName(runtime.kind, runtime.brand)
+                : config?.name;
               return (
                 <button
                   key={role.roleId}
@@ -109,14 +132,24 @@ export function NewChat({
                   <span className="role-option__body">
                     <strong>{role.name}</strong>
                     <span>{role.description || '未提供角色说明'}</span>
-                    {role.model ? (
-                      <small>
-                        {role.model.providerId} / {role.model.modelId}
-                        {role.model.variant ? ` · ${role.model.variant}` : ''}
-                      </small>
-                    ) : (
-                      <small>模型未核验</small>
-                    )}
+                    <small className="role-option__runtime-meta">
+                      {runtime ? (
+                        <RuntimeBrandIcon kind={runtime.kind} brand={runtime.brand} size={14} />
+                      ) : null}
+                      <span>
+                        {[
+                          runtimeName,
+                          effectiveModel
+                            ? `${effectiveModel.providerId} / ${effectiveModel.modelId}${effectiveModel.variant ? ` · ${effectiveModel.variant}` : ''}`
+                            : config
+                              ? '沿用运行时默认模型'
+                              : '尚未绑定模型',
+                          effectiveThinking ? `思考：${formatEffortLabel(effectiveThinking)}` : null
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </span>
+                    </small>
                   </span>
                 </button>
               );

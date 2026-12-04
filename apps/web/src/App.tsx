@@ -34,6 +34,7 @@ import type {
 } from './features/chat/types.js';
 import { RolesPage } from './features/roles/RolesPage.js';
 import { RoleDetailPage } from './features/roles/RoleDetailPage.js';
+import type { RoleCreatedOptions } from './features/roles/NewAgentDialog.js';
 import { RuntimesPage } from './features/runtimes/RuntimesPage.js';
 import { RuntimeDetailPage } from './features/runtimes/RuntimeDetailPage.js';
 import { RuntimeConfigsPage } from './features/runtimes/RuntimeConfigsPage.js';
@@ -158,7 +159,8 @@ const PLACEHOLDER_TITLES: Readonly<Record<ObjectKind, string>> = {
 };
 
 function navigate(path: string): void {
-  if (window.location.pathname !== path || window.location.search !== '') {
+  const current = `${window.location.pathname}${window.location.search}`;
+  if (current !== path) {
     window.history.pushState({}, '', path);
   }
   window.dispatchEvent(new Event('workbench:navigate'));
@@ -554,7 +556,7 @@ export function App() {
   );
 
   const openObject = useCallback(
-    (kind: ObjectKind, id: string, title?: string) => {
+    (kind: ObjectKind, id: string, title?: string, search?: string) => {
       setTabs((current) => {
         if (title === undefined) {
           const key = objectTabKey(kind, id);
@@ -565,9 +567,18 @@ export function App() {
         }
         return openObjectTab(current, { kind, id, title });
       });
-      go(objectPath(kind, id), routeForObject(kind, id));
+      const basePath = objectPath(kind, id);
+      go(search ? `${basePath}${search}` : basePath, routeForObject(kind, id));
     },
     [go]
+  );
+
+  const handleOpenRoleSettings = useCallback(
+    (roleId: string) => {
+      const target = roles.find((item) => item.roleId === roleId);
+      openObject('role', roleId, target?.name || undefined, '?view=settings');
+    },
+    [openObject, roles]
   );
 
   const handleSelectChat = useCallback(
@@ -597,14 +608,81 @@ export function App() {
     setNewChatOpen(true);
   }, [go]);
 
+  const startDirectChat = useCallback(
+    async (roleId: string, fallbackToNewChat: boolean): Promise<boolean> => {
+      if (createBusy) return false;
+      setCreateBusy(true);
+      setCreateError(null);
+      try {
+        const chat = await chatApi.createChat({ roleId });
+        setChats((current) => [
+          chat,
+          ...current.filter((item) => item.chatId !== chat.chatId)
+        ]);
+        setNewChatOpen(false);
+        setNewChatRoleId(undefined);
+        setTabs((current) =>
+          openObjectTab(current, { kind: 'chat', id: chat.chatId, title: chat.title })
+        );
+        go(`/chats/${encodeURIComponent(chat.chatId)}`, { kind: 'chat', id: chat.chatId });
+        return true;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (fallbackToNewChat) {
+          go('/chats', { kind: 'chat-list' });
+          setNewChatRoleId(roleId);
+          setNewChatOpen(true);
+        }
+        setCreateError(message);
+        return false;
+      } finally {
+        setCreateBusy(false);
+      }
+    },
+    [createBusy, go]
+  );
+
   const handleChatWithRole = useCallback(
     (roleId: string) => {
+      const target = roles.find((item) => item.roleId === roleId);
+      if (target !== undefined && target.runnable && !target.archived) {
+        void startDirectChat(roleId, true);
+        return;
+      }
       setCreateError(null);
       go('/chats', { kind: 'chat-list' });
       setNewChatRoleId(roleId);
       setNewChatOpen(true);
     },
-    [go]
+    [go, roles, startDirectChat]
+  );
+
+  const handleRoleCreated = useCallback(
+    async (role: RoleSummary, options?: RoleCreatedOptions) => {
+      setRoles((current) =>
+        current.some((item) => item.roleId === role.roleId)
+          ? current.map((item) => (item.roleId === role.roleId ? role : item))
+          : [role, ...current]
+      );
+      if (options?.config) {
+        const createdConfig = options.config;
+        setConfigs((current) =>
+          current.some((item) => item.runtimeConfigId === createdConfig.runtimeConfigId)
+            ? current.map((item) =>
+                item.runtimeConfigId === createdConfig.runtimeConfigId ? createdConfig : item
+              )
+            : [createdConfig, ...current]
+        );
+      }
+      void refreshRoles();
+      void refreshConfigs();
+      if (options?.startChat === true && role.runnable && !role.archived) {
+        await startDirectChat(role.roleId, true);
+        return;
+      }
+      openObject('role', role.roleId, role.name || '未命名角色');
+    },
+    [openObject, refreshConfigs, refreshRoles, startDirectChat]
   );
 
   const renameObject = useCallback((kind: ObjectKind, id: string, title: string) => {
@@ -828,6 +906,8 @@ export function App() {
       {newChatOpen ? (
         <NewChat
           roles={roles}
+          configs={configs}
+          runtimes={runtimes}
           initialRoleId={newChatRoleId}
           loading={!rolesLoaded}
           error={roleError}
@@ -855,6 +935,7 @@ export function App() {
             openObject('terminal', terminal.terminalId, formatTerminalTitle(terminal))
           }
           onOpenRuntimes={handleOpenRuntimes}
+          onOpenRoleSettings={handleOpenRoleSettings}
         />
       ) : route.kind === 'chat' && !loadingChats ? (
         <div className="chat-neutral" role="status">
@@ -899,6 +980,10 @@ export function App() {
             error={roleError}
             onRetry={() => void refreshRoles()}
             onOpenRole={(roleId) => openObject('role', roleId)}
+            onChatWithRole={handleChatWithRole}
+            onRoleCreated={(role, options) => {
+              void handleRoleCreated(role, options);
+            }}
             onRolesChanged={handleRolesChanged}
             onRefreshDiscovery={() => void refreshRuntimeDiscovery()}
             onRuntimeRegistered={(runtime) => {

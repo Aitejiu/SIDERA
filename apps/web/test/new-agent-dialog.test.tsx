@@ -177,21 +177,23 @@ describe('new agent local-login flow', () => {
     for (const name of ['OpenCode', 'Codex CLI', 'Claude Code', 'Pi coding agent']) {
       expect(screen.getByRole('link', { name: new RegExp(name) })).toHaveAttribute('href', expect.stringMatching(/^https:\/\//));
     }
-    expect(screen.getByRole('button', { name: '继续' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '仅创建' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeDisabled();
   });
 
   it('treats two native records as present and creates one explicit native role', async () => {
     const user = userEvent.setup();
     const onCreated = renderDialog();
-    await user.click(screen.getByRole('button', { name: '继续' }));
     await waitFor(() => expect(screen.getByText(/检测到 2 条本机凭据/)).toBeVisible());
     expect(screen.queryByText(/需要在终端完成官方登录/)).not.toBeInTheDocument();
-    expect(screen.queryByText(/未检测到该 Provider 的本机登录/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/未检测到本机登录/)).not.toBeInTheDocument();
 
     await user.type(screen.getByRole('textbox', { name: '名称' }), '新智能体');
-    await user.type(screen.getByRole('textbox', { name: '指令（可选）' }), 'prompt');
-    await user.click(screen.getByRole('button', { name: '创建智能体' }));
-    await waitFor(() => expect(onCreated).toHaveBeenCalledWith(role));
+    await user.type(screen.getByRole('textbox', { name: '系统指令（可选）' }), 'prompt');
+    await user.click(screen.getByRole('button', { name: '仅创建' }));
+    await waitFor(() =>
+      expect(onCreated).toHaveBeenCalledWith(role, expect.objectContaining({ startChat: false }))
+    );
     expect(api.createRuntimeConfig).toHaveBeenCalledWith(
       expect.objectContaining({
         authSource: 'native_current',
@@ -230,10 +232,9 @@ describe('new agent local-login flow', () => {
         />
       </StrictMode>
     );
-    await user.click(screen.getByRole('button', { name: '继续' }));
-    await waitFor(() => expect(screen.getByText('步骤 2 / 2 · 账号、模型与角色内容')).toBeVisible());
+    await waitFor(() => expect(screen.getByRole('button', { name: '仅创建' })).toBeEnabled());
     await user.type(screen.getByRole('textbox', { name: '名称' }), 'StrictMode 角色');
-    await user.click(screen.getByRole('button', { name: '创建智能体' }));
+    await user.click(screen.getByRole('button', { name: '仅创建' }));
     await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
     expect(onCreated.mock.calls[0]?.[0]).toMatchObject({ name: '新智能体' });
   });
@@ -242,12 +243,11 @@ describe('new agent local-login flow', () => {
     api.nativeStatus.mockImplementation(async (_runtimeId: string, providerId?: string) =>
       status(providerId, 'absent')
     );
-    const user = userEvent.setup();
     renderDialog();
-    await user.click(screen.getByRole('button', { name: '继续' }));
     await waitFor(() => expect(screen.getByText(/需要在终端完成官方登录/)).toBeVisible());
     expect(screen.getByText(/opencode.*auth login/)).toBeVisible();
-    expect(screen.getByRole('button', { name: '创建智能体' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '仅创建' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeDisabled();
   });
 
   it('does not turn an unconfirmed or malformed account state into a missing-key instruction', async () => {
@@ -258,12 +258,10 @@ describe('new agent local-login flow', () => {
         : { providerId, status: 'unknown', reasonCode: 'native_connections_invalid' },
       login: undefined
     }));
-    const user = userEvent.setup();
     renderDialog();
-    await user.click(screen.getByRole('button', { name: '继续' }));
     await waitFor(() => expect(screen.getByText(/无法确认本机账号状态/)).toBeVisible());
     expect(screen.queryByText(/需要在终端完成官方登录/)).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '创建智能体' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '仅创建' })).toBeDisabled();
   });
 
   it('guides official login from a missing store without provider options or a native launch', async () => {
@@ -282,11 +280,10 @@ describe('new agent local-login flow', () => {
     });
     const user = userEvent.setup();
     renderDialog();
-    await user.click(screen.getByRole('button', { name: '继续' }));
     await waitFor(() => expect(screen.getByText(/本机尚无该 Runtime 的账号库/)).toBeVisible());
     expect(screen.getByText(/auth login/)).toBeVisible();
-    expect(screen.queryByRole('combobox', { name: 'Provider' })).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '创建智能体' })).toBeDisabled();
+    expect(screen.queryByRole('radiogroup', { name: 'Provider' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '仅创建' })).toBeDisabled();
     await user.click(screen.getByRole('button', { name: '刷新登录状态' }));
     expect(api.nativeStatus).toHaveBeenLastCalledWith(runtime.runtimeId, undefined);
   });
@@ -313,28 +310,37 @@ describe('new agent local-login flow', () => {
     });
     const user = userEvent.setup();
     renderDialog();
-    await user.click(screen.getByRole('button', { name: '继续' }));
     await waitFor(() => expect(screen.getByText(/本机尚无该 Runtime 的账号库/)).toBeVisible());
-    expect(screen.getByRole('button', { name: '创建智能体' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '仅创建' })).toBeDisabled();
     await user.click(screen.getByRole('button', { name: '打开官方登录（前台终端）' }));
     expect(api.openRuntimeLogin).toHaveBeenCalledWith(runtime.runtimeId, '');
   });
 
-  it('disables selection while checking and ignores an obsolete observation after a forced choice change', async () => {
-    let resolvePending: (value: RuntimeNativeStatus) => void = () => undefined;
-    const pending = new Promise<RuntimeNativeStatus>((resolve) => {
-      resolvePending = resolve;
-    });
-    api.nativeStatus.mockImplementationOnce(async () => pending);
-    const secondRuntime: RuntimeInstallation = {
+  it('ignores an obsolete observation after switching runtime brand during a pending check', async () => {
+    let resolveFirst: (value: RuntimeNativeStatus) => void = () => undefined;
+    const codexRuntime: RuntimeInstallation = {
       ...runtime,
       runtimeId: '22222222-1111-4111-8111-111111111111',
-      executablePath: '/Users/test/other/opencode'
+      kind: 'codex',
+      executablePath: '/Users/test/.codex/bin/codex',
+      version: 'v0.170.0'
     };
+    api.registerRuntime.mockImplementation(async (_path: string, kind: string) =>
+      kind === 'codex' ? codexRuntime : runtime
+    );
+    api.nativeStatus.mockImplementation(async (runtimeId: string) => {
+      if (runtimeId === runtime.runtimeId) {
+        return new Promise<RuntimeNativeStatus>((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return new Promise<RuntimeNativeStatus>(() => undefined);
+    });
+    const user = userEvent.setup();
     const onCreated = vi.fn();
     render(
       <NewAgentDialog
-        runtimes={[runtime, secondRuntime]}
+        runtimes={[runtime, codexRuntime]}
         discovery={{ observedAt: '2026-11-21T00:00:00.000Z', status: 'complete', candidates: [] }}
         discoveryLoading={false}
         discoveryError={null}
@@ -348,54 +354,73 @@ describe('new agent local-login flow', () => {
         onOpenRuntimeConfigs={() => undefined}
       />
     );
-    const select = screen.getByRole('combobox', { name: '本机 Runtime 安装' });
-    fireEvent.change(select, { target: { value: `path:${runtime.kind}:${runtime.executablePath}` } });
-    fireEvent.click(screen.getByRole('button', { name: '继续' }));
-    expect(select).toBeDisabled();
-    fireEvent.change(select, { target: { value: `path:${secondRuntime.kind}:${secondRuntime.executablePath}` } });
-    resolvePending(status('opencode-go'));
-    await waitFor(() => expect(screen.queryByRole('combobox', { name: 'Provider' })).not.toBeInTheDocument());
-    expect(screen.getByText(/步骤 1 \/ 2/)).toBeVisible();
-    expect(screen.queryByRole('button', { name: '创建智能体' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('radio', { name: /OpenCode/ }));
+    await waitFor(() => expect(api.nativeStatus).toHaveBeenCalledWith(runtime.runtimeId, undefined));
+    await user.click(screen.getByRole('radio', { name: /Codex/ }));
+    resolveFirst(status('opencode-go'));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByRole('option', { name: /deepseek-v4.1-flash/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '仅创建' })).toBeDisabled();
     expect(onCreated).not.toHaveBeenCalled();
   });
 
-  it('does not leave step 1 locked when returning during a pending recheck', async () => {
+  it('does not leave brand selection locked while a provider recheck is pending', async () => {
     let resolvePending: (value: RuntimeNativeStatus) => void = () => undefined;
+    const codexRuntime: RuntimeInstallation = {
+      ...runtime,
+      runtimeId: '22222222-1111-4111-8111-111111111111',
+      kind: 'codex',
+      executablePath: '/Users/test/.codex/bin/codex',
+      version: 'v0.170.0'
+    };
+    api.registerRuntime.mockImplementation(async (_path: string, kind: string) =>
+      kind === 'codex' ? codexRuntime : runtime
+    );
     const user = userEvent.setup();
-    renderDialog();
-    await user.click(screen.getByRole('button', { name: '继续' }));
-    await waitFor(() => expect(screen.getByText('步骤 2 / 2 · 账号、模型与角色内容')).toBeVisible());
+    render(
+      <NewAgentDialog
+        runtimes={[runtime, codexRuntime]}
+        discovery={{ observedAt: '2026-11-21T00:00:00.000Z', status: 'complete', candidates: [] }}
+        discoveryLoading={false}
+        discoveryError={null}
+        credentials={[]}
+        onClose={() => undefined}
+        onCreated={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onRuntimeRegistered={() => undefined}
+        onOpenConnections={() => undefined}
+        onOpenRuntimes={() => undefined}
+        onOpenRuntimeConfigs={() => undefined}
+      />
+    );
+    await user.click(screen.getByRole('radio', { name: /OpenCode/ }));
+    await waitFor(() => expect(screen.getByRole('radio', { name: /^opencode\s*1$/ })).toBeVisible());
     api.nativeStatus.mockImplementationOnce(
       async () =>
         new Promise<RuntimeNativeStatus>((resolve) => {
           resolvePending = resolve;
         })
     );
-    await user.selectOptions(screen.getByLabelText('Provider'), 'opencode');
-    await waitFor(() => expect(screen.getByRole('button', { name: '返回选择安装' })).toBeEnabled());
-    await user.click(screen.getByRole('button', { name: '返回选择安装' }));
-    await waitFor(() => expect(screen.getByText(/步骤 1 \/ 2/)).toBeVisible());
-    expect(screen.getByRole('button', { name: '继续' })).toBeEnabled();
-    resolvePending(status('opencode-go'));
-    await waitFor(() => expect(api.nativeStatus).toHaveBeenCalled());
-    await waitFor(() => expect(screen.getByText(/步骤 1 \/ 2/)).toBeVisible());
-    expect(screen.getByRole('button', { name: '继续' })).toBeEnabled();
+    await user.click(screen.getByRole('radio', { name: /^opencode\s*1$/ }));
+    expect(screen.getByRole('radio', { name: /Codex/ })).toBeEnabled();
+    await user.click(screen.getByRole('radio', { name: /Codex/ }));
+    resolvePending(status('opencode'));
+    await waitFor(() => expect(api.registerRuntime).toHaveBeenCalledWith(codexRuntime.executablePath, 'codex'));
+    expect(screen.getByRole('radio', { name: /Codex/ })).toHaveAttribute('aria-checked', 'true');
   });
 
   it('locks a config write whose response is lost instead of creating a second config', async () => {
     api.createRuntimeConfig.mockRejectedValueOnce(new TypeError('response lost after commit'));
     const user = userEvent.setup();
     renderDialog();
-    await user.click(screen.getByRole('button', { name: '继续' }));
     await waitFor(() => expect(screen.getByText(/检测到 2 条本机凭据/)).toBeVisible());
     await user.type(screen.getByRole('textbox', { name: '名称' }), '新智能体');
-    await user.click(screen.getByRole('button', { name: '创建智能体' }));
+    await user.click(screen.getByRole('button', { name: '仅创建' }));
     await waitFor(() => expect(screen.getByRole('textbox', { name: '名称' })).toBeDisabled());
     await waitFor(() => expect(screen.getByText(/运行配置写入结果未确认/)).toBeVisible());
     expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole('button', { name: '创建智能体' })).toBeDisabled();
-    fireEvent.click(screen.getByRole('button', { name: '创建智能体' }));
+    expect(screen.getByRole('button', { name: '仅创建' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: '仅创建' }));
     expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1);
   });
 
@@ -403,23 +428,21 @@ describe('new agent local-login flow', () => {
     api.createRole.mockRejectedValueOnce(new TypeError('response lost after commit'));
     const user = userEvent.setup();
     renderDialog();
-    await user.click(screen.getByRole('button', { name: '继续' }));
     await waitFor(() => expect(screen.getByText(/检测到 2 条本机凭据/)).toBeVisible());
     await user.type(screen.getByRole('textbox', { name: '名称' }), '新智能体');
-    await user.click(screen.getByRole('button', { name: '创建智能体' }));
+    await user.click(screen.getByRole('button', { name: '仅创建' }));
     await waitFor(() => expect(screen.getByText(/角色写入结果未确认/)).toBeVisible());
     expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1);
     expect(api.createRole).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole('button', { name: '创建智能体' })).toBeDisabled();
-    fireEvent.click(screen.getByRole('button', { name: '创建智能体' }));
+    expect(screen.getByRole('button', { name: '仅创建' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: '仅创建' }));
     expect(api.createRole).toHaveBeenCalledTimes(1);
     api.createRole.mockResolvedValueOnce(role);
     await user.click(screen.getByRole('button', { name: '确认未创建，以新意图重试' }));
-    await user.click(screen.getByRole('button', { name: '创建智能体' }));
+    await user.click(screen.getByRole('button', { name: '仅创建' }));
     await waitFor(() => expect(api.createRole).toHaveBeenCalledTimes(2));
     expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1);
   });
-
 
   it('freezes fields while the config ACK is pending and reuses the acknowledged config after a role rejection', async () => {
     let resolveConfig: (value: {
@@ -445,13 +468,12 @@ describe('new agent local-login flow', () => {
     api.createRole.mockRejectedValueOnce(new ApiError(422, 'role_invalid', '角色被拒绝'));
     const user = userEvent.setup();
     renderDialog();
-    await user.click(screen.getByRole('button', { name: '继续' }));
     await waitFor(() => expect(screen.getByText(/检测到 2 条本机凭据/)).toBeVisible());
     await user.type(screen.getByRole('textbox', { name: '名称' }), '新智能体');
-    await user.click(screen.getByRole('button', { name: '创建智能体' }));
+    await user.click(screen.getByRole('button', { name: '仅创建' }));
     expect(screen.getByRole('textbox', { name: '名称' })).toBeDisabled();
-    expect(screen.getByRole('textbox', { name: '说明（可选）' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: '正在保存…' })).toBeDisabled();
+    expect(screen.getByRole('textbox', { name: '简介（可选）' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '正在创建…' })).toBeDisabled();
     resolveConfig({
       runtimeConfigId: '33333333-3333-4333-8333-333333333333',
       name: '新智能体',
@@ -469,7 +491,7 @@ describe('new agent local-login flow', () => {
     await waitFor(() => expect(api.createRole).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(screen.getByText('角色被拒绝')).toBeVisible());
     expect(screen.getByRole('textbox', { name: '名称' })).toBeEnabled();
-    await user.click(screen.getByRole('button', { name: '创建智能体' }));
+    await user.click(screen.getByRole('button', { name: '仅创建' }));
     await waitFor(() => expect(api.createRole).toHaveBeenCalledTimes(2));
     expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1);
   });
@@ -478,14 +500,13 @@ describe('new agent local-login flow', () => {
     api.createRole.mockRejectedValueOnce(new ApiError(422, 'role_invalid', '角色被拒绝'));
     const user = userEvent.setup();
     renderDialog();
-    await user.click(screen.getByRole('button', { name: '继续' }));
     await waitFor(() => expect(screen.getByText(/检测到 2 条本机凭据/)).toBeVisible());
     await user.type(screen.getByRole('textbox', { name: '名称' }), '新智能体');
-    await user.click(screen.getByRole('button', { name: '创建智能体' }));
+    await user.click(screen.getByRole('button', { name: '仅创建' }));
     await waitFor(() => expect(screen.getByText('角色被拒绝')).toBeVisible());
-    const description = screen.getByRole('textbox', { name: '说明（可选）' });
+    const description = screen.getByRole('textbox', { name: '简介（可选）' });
     await user.type(description, ' ');
-    await user.click(screen.getByRole('button', { name: '创建智能体' }));
+    await user.click(screen.getByRole('button', { name: '仅创建' }));
     await waitFor(() => expect(api.createRole).toHaveBeenCalledTimes(2));
     expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1);
   });
@@ -494,13 +515,12 @@ describe('new agent local-login flow', () => {
     api.createRole.mockRejectedValueOnce(new ApiError(422, 'role_invalid', '角色被拒绝'));
     const user = userEvent.setup();
     renderDialog();
-    await user.click(screen.getByRole('button', { name: '继续' }));
     await waitFor(() => expect(screen.getByText(/检测到 2 条本机凭据/)).toBeVisible());
     await user.type(screen.getByRole('textbox', { name: '名称' }), '新智能体');
-    await user.click(screen.getByRole('button', { name: '创建智能体' }));
+    await user.click(screen.getByRole('button', { name: '仅创建' }));
     await waitFor(() => expect(screen.getByText('角色被拒绝')).toBeVisible());
-    await user.type(screen.getByRole('textbox', { name: '说明（可选）' }), '新的说明');
-    await user.click(screen.getByRole('button', { name: '创建智能体' }));
+    await user.type(screen.getByRole('textbox', { name: '简介（可选）' }), '新的说明');
+    await user.click(screen.getByRole('button', { name: '仅创建' }));
     await waitFor(() => expect(api.createRole).toHaveBeenCalledTimes(2));
     expect(api.createRuntimeConfig).toHaveBeenCalledTimes(2);
   });
@@ -518,19 +538,20 @@ describe('new agent local-login flow', () => {
     api.createRole.mockRejectedValueOnce(new ApiError(422, 'role_invalid', '角色被拒绝'));
     const user = userEvent.setup();
     renderDialog();
-    await user.click(screen.getByRole('button', { name: '继续' }));
     await waitFor(() => expect(screen.getByText(/检测到 2 条本机凭据/)).toBeVisible());
-    await user.selectOptions(screen.getByLabelText('模型'), 'second');
+    await user.click(screen.getByRole('option', { name: /second/ }));
     await user.type(screen.getByRole('textbox', { name: '名称' }), '新智能体');
-    await user.click(screen.getByRole('button', { name: '创建智能体' }));
+    await user.click(screen.getByRole('button', { name: '仅创建' }));
     await waitFor(() => expect(screen.getByText('角色被拒绝')).toBeVisible());
     phase = 1;
-    await user.click(screen.getByRole('button', { name: '重新检查此安装' }));
-    await waitFor(() => expect(screen.getByLabelText('模型')).toHaveValue('first'));
+    await user.click(screen.getByRole('button', { name: '重新检查' }));
+    await waitFor(() =>
+      expect(screen.getByRole('option', { name: /first/ })).toHaveAttribute('aria-selected', 'true')
+    );
     await waitFor(() =>
       expect(screen.getByText(/之前选择的模型不再受当前安装支持/)).toBeVisible()
     );
-    await user.click(screen.getByRole('button', { name: '创建智能体' }));
+    await user.click(screen.getByRole('button', { name: '仅创建' }));
     await waitFor(() => expect(api.createRole).toHaveBeenCalledTimes(2));
     expect(api.createRuntimeConfig).toHaveBeenCalledTimes(2);
   });
@@ -543,7 +564,7 @@ describe('new agent local-login flow', () => {
       executablePath: '/Users/test/.codex/bin/codex'
     };
     api.registerRuntime.mockResolvedValue(codexRuntime);
-    const codexStatus = (providerId?: string): RuntimeNativeStatus => ({
+    api.nativeStatus.mockImplementation(async (_runtimeId: string, providerId?: string) => ({
       runtimeId: codexRuntime.runtimeId,
       executablePath: codexRuntime.executablePath,
       executableVersion: 'v0.170.0',
@@ -566,13 +587,10 @@ describe('new agent local-login flow', () => {
             auth: {
               providerId,
               status: 'present' as const,
-              reasonCode: 'native_account_present'
+              reasonCode: 'native_provider_no_openai_auth'
             }
           })
-    });
-    api.nativeStatus.mockImplementation(async (_runtimeId: string, providerId?: string) =>
-      codexStatus(providerId)
-    );
+    }));
     const user = userEvent.setup();
     render(
       <NewAgentDialog
@@ -590,25 +608,14 @@ describe('new agent local-login flow', () => {
         onOpenRuntimeConfigs={() => undefined}
       />
     );
-    api.nativeStatus.mockImplementation(async (_runtimeId: string, providerId?: string) => ({
-      ...codexStatus(providerId),
-      ...(providerId === undefined
-        ? {}
-        : {
-            auth: {
-              providerId,
-              status: 'present' as const,
-              reasonCode: 'native_provider_no_openai_auth'
-            }
-          })
-    }));
-    await user.click(screen.getByRole('button', { name: '继续' }));
-    await waitFor(() => expect(screen.getByRole('combobox', { name: '推理强度' })).toHaveValue('low'));
+    await waitFor(() =>
+      expect(screen.getByRole('radio', { name: /低\s*low/ })).toHaveAttribute('aria-checked', 'true')
+    );
     expect(screen.getByText('本机 Provider 已配置，不需要 OpenAI 账号')).toBeVisible();
-    expect(screen.getByText('改用一个工作台管理的模型 Key')).toBeVisible();
-    await user.selectOptions(screen.getByRole('combobox', { name: '推理强度' }), 'high');
+    expect(screen.getByRole('button', { name: '改用工作台 API Key' })).toBeVisible();
+    await user.click(screen.getByRole('radio', { name: /高\s*high/ }));
     await user.type(screen.getByRole('textbox', { name: '名称' }), 'Codex Agent');
-    await user.click(screen.getByRole('button', { name: '创建智能体' }));
+    await user.click(screen.getByRole('button', { name: '仅创建' }));
     await waitFor(() => expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1));
     expect(api.createRuntimeConfig).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -619,7 +626,6 @@ describe('new agent local-login flow', () => {
     );
     expect((api.createRuntimeConfig.mock.calls[0]![0] as Record<string, unknown>).credentialIds).toBeUndefined();
   });
-
 
   it('shows a custom Codex provider env-var requirement instead of an OpenAI login', async () => {
     const codexRuntime: RuntimeInstallation = {
@@ -655,7 +661,6 @@ describe('new agent local-login flow', () => {
             }
           })
     }));
-    const user = userEvent.setup();
     render(
       <NewAgentDialog
         runtimes={[codexRuntime]}
@@ -672,11 +677,10 @@ describe('new agent local-login flow', () => {
         onOpenRuntimeConfigs={() => undefined}
       />
     );
-    await user.click(screen.getByRole('button', { name: '继续' }));
-    await waitFor(() => expect(document.body.textContent).toContain('本机 Provider 需要环境变量'));
-    expect(document.body.textContent).toContain('WB_FIXTURE_API_KEY');
+    await waitFor(() => expect(document.body.textContent).toContain('WB_FIXTURE_API_KEY'));
+    expect(document.body.textContent).toContain('环境变量');
     expect(screen.queryByText(/需要在终端完成官方登录/)).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '创建智能体' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '仅创建' })).toBeDisabled();
   });
 
   it('shows a missing Claude profile without calling it a login when native env auth is present', async () => {
@@ -710,7 +714,6 @@ describe('new agent local-login flow', () => {
             }
           })
     }));
-    const user = userEvent.setup();
     render(
       <NewAgentDialog
         runtimes={[claudeRuntime]}
@@ -727,12 +730,11 @@ describe('new agent local-login flow', () => {
         onOpenRuntimeConfigs={() => undefined}
       />
     );
-    await user.click(screen.getByRole('button', { name: '继续' }));
     await waitFor(() => expect(document.body.textContent).toContain('所选本机 Profile 尚未创建'));
     expect(document.body.textContent).not.toContain('需要在终端完成官方登录');
-    expect(document.querySelector('select[aria-label="推理强度"]')).toBeTruthy();
-    expect(screen.getByRole('button', { name: '创建智能体' })).not.toBeDisabled();
-    expect(screen.getByText('改用一个工作台管理的模型 Key')).toBeVisible();
+    expect(screen.getByRole('radiogroup', { name: '思考强度' })).toBeVisible();
+    expect(screen.getByRole('button', { name: '仅创建' })).not.toBeDisabled();
+    expect(screen.getByRole('button', { name: '改用工作台 API Key' })).toBeVisible();
   });
 
   it('shows Pi as a native-current runtime with model efforts and no Workbench-key mode', async () => {
@@ -767,7 +769,6 @@ describe('new agent local-login flow', () => {
             }
           })
     }));
-    const user = userEvent.setup();
     render(
       <NewAgentDialog
         runtimes={[piRuntime]}
@@ -784,11 +785,10 @@ describe('new agent local-login flow', () => {
         onOpenRuntimeConfigs={() => undefined}
       />
     );
-    await user.click(screen.getByRole('button', { name: '继续' }));
     await waitFor(() => expect(document.body.textContent).toContain('使用 Pi 本机当前账号'));
-    expect(document.querySelector('select[aria-label="推理强度"]')).toBeTruthy();
-    expect(screen.getByRole('button', { name: '创建智能体' })).not.toBeDisabled();
-    expect(screen.queryByText('改用一个工作台管理的模型 Key')).not.toBeInTheDocument();
+    expect(screen.getByRole('radiogroup', { name: '思考强度' })).toBeVisible();
+    expect(screen.getByRole('button', { name: '仅创建' })).not.toBeDisabled();
+    expect(screen.queryByRole('button', { name: '改用工作台 API Key' })).not.toBeInTheDocument();
   });
 
   it('does not reuse the previous provider auth while the new provider check is pending', async () => {
@@ -810,24 +810,22 @@ describe('new agent local-login flow', () => {
     });
     const user = userEvent.setup();
     renderDialog();
-    await user.click(screen.getByRole('button', { name: '继续' }));
-    await waitFor(() => expect(screen.getByRole('button', { name: '创建智能体' })).not.toBeDisabled());
-    await user.selectOptions(screen.getByLabelText('Provider'), 'provider-b');
-    expect(screen.getByRole('button', { name: '创建智能体' })).toBeDisabled();
-    await user.click(screen.getByRole('button', { name: '创建智能体' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '仅创建' })).not.toBeDisabled());
+    await user.click(screen.getByRole('radio', { name: /provider-b/ }));
+    expect(screen.getByRole('button', { name: '仅创建' })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: '仅创建' }));
     expect(api.createRuntimeConfig).not.toHaveBeenCalled();
     resolveB({
       ...status('provider-b'),
       models: [{ providerId: 'provider-b', modelId: 'b-model', efforts: ['high'] }],
       auth: { providerId: 'provider-b', status: 'present', reasonCode: 'native_account_present' }
     });
-    await waitFor(() => expect(screen.getByLabelText('Provider')).toHaveValue('provider-b'));
+    await waitFor(() => expect(screen.getByRole('button', { name: '仅创建' })).toBeEnabled());
   });
 
   it('re-probes an explicitly used registered installation while preserving runtimeId', async () => {
     const refreshed: RuntimeInstallation = { ...runtime, version: 'v2.4.0' };
     api.registerRuntime.mockResolvedValue(refreshed);
-    const user = userEvent.setup();
     render(
       <NewAgentDialog
         runtimes={[runtime]}
@@ -844,7 +842,6 @@ describe('new agent local-login flow', () => {
         onOpenRuntimeConfigs={() => undefined}
       />
     );
-    await user.click(screen.getByRole('button', { name: '继续' }));
     await waitFor(() => expect(api.registerRuntime).toHaveBeenCalledWith(runtime.executablePath, runtime.kind));
     expect(api.nativeStatus).toHaveBeenCalledWith(runtime.runtimeId, undefined);
     expect(refreshed.runtimeId).toBe(runtime.runtimeId);
@@ -881,10 +878,9 @@ describe('new agent local-login flow', () => {
     });
     const user = userEvent.setup();
     renderDialog();
-    await user.click(screen.getByRole('button', { name: '继续' }));
     await waitFor(() => expect(screen.getByRole('button', { name: '复制登录命令' })).toBeEnabled());
     expect(document.body.textContent).toContain('old-provider-login');
-    await user.selectOptions(screen.getByLabelText('Provider'), 'provider-b');
+    await user.click(screen.getByRole('radio', { name: /provider-b/ }));
     await waitFor(() => expect(screen.queryByRole('button', { name: '复制登录命令' })).not.toBeInTheDocument());
     expect(document.body.textContent).not.toContain('old-provider-login');
     expect(screen.queryByRole('button', { name: '打开官方登录（前台终端）' })).not.toBeInTheDocument();
@@ -893,7 +889,7 @@ describe('new agent local-login flow', () => {
       models: [{ providerId: 'provider-b', modelId: 'b-model', efforts: ['high'] }],
       auth: { providerId: 'provider-b', status: 'present', reasonCode: 'native_account_present' }
     });
-    await waitFor(() => expect(screen.getByLabelText('Provider')).toHaveValue('provider-b'));
+    await waitFor(() => expect(screen.getByRole('button', { name: '仅创建' })).toBeEnabled());
     expect(screen.queryByRole('button', { name: '复制登录命令' })).not.toBeInTheDocument();
   });
 
@@ -907,14 +903,15 @@ describe('new agent local-login flow', () => {
     }));
     const user = userEvent.setup();
     renderDialog();
-    await user.click(screen.getByRole('button', { name: '继续' }));
-    await waitFor(() => expect(screen.getByLabelText('模型')).toHaveValue('first'));
-    await user.selectOptions(screen.getByLabelText('模型'), 'second');
-    await user.selectOptions(screen.getByLabelText('推理强度'), 'high');
-    await user.click(screen.getByRole('button', { name: '重新检查此安装' }));
+    await waitFor(() =>
+      expect(screen.getByRole('option', { name: /first/ })).toHaveAttribute('aria-selected', 'true')
+    );
+    await user.click(screen.getByRole('option', { name: /second/ }));
+    await user.click(screen.getByRole('radio', { name: /高\s*high/ }));
+    await user.click(screen.getByRole('button', { name: '重新检查' }));
     await waitFor(() => expect(api.nativeStatus.mock.calls.length).toBeGreaterThanOrEqual(4));
-    expect(screen.getByLabelText('模型')).toHaveValue('second');
-    expect(screen.getByLabelText('推理强度')).toHaveValue('high');
+    expect(screen.getByRole('option', { name: /second/ })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('radio', { name: /高\s*high/ })).toHaveAttribute('aria-checked', 'true');
   });
 
   it('does not present a failed discovery as zero installations', async () => {
@@ -986,12 +983,13 @@ describe('new agent local-login flow', () => {
       />
     );
     expect(screen.getByText(/本机运行时发现未完成或部分失败/)).toBeVisible();
-    const select = screen.getByLabelText('本机 Runtime 安装') as HTMLSelectElement;
-    expect(select).toBeVisible();
-    expect(select.value).toBe('');
-    expect(screen.getByRole('button', { name: '继续' })).toBeDisabled();
-    await user.selectOptions(select, `path:opencode:${candidates[0]!.executablePath}`);
-    expect(screen.getByRole('button', { name: '继续' })).toBeEnabled();
+    const opencodeCard = screen.getByRole('radio', { name: /OpenCode/ });
+    expect(opencodeCard).toBeVisible();
+    expect(opencodeCard).toHaveAttribute('aria-checked', 'false');
+    expect(screen.getByRole('button', { name: '仅创建' })).toBeDisabled();
+    await user.click(opencodeCard);
+    expect(opencodeCard).toHaveAttribute('aria-checked', 'true');
+    await waitFor(() => expect(screen.getByRole('button', { name: '仅创建' })).toBeEnabled());
   });
 
   it('requires an explicit choice when several installations are available and never auto-switches after a loss', async () => {
@@ -1009,6 +1007,9 @@ describe('new agent local-login flow', () => {
       executablePath: '/Users/test/.pi/bin/pi',
       version: 'v1.5.2'
     };
+    api.registerRuntime.mockImplementation(async (_path: string, kind: string) =>
+      kind === 'codex' ? second : kind === 'pi' ? third : runtime
+    );
     const emptyDiscovery = { observedAt: '2026-11-21T00:00:00.000Z', status: 'complete' as const, candidates: [] };
     const user = userEvent.setup();
     const rendered = render(
@@ -1027,17 +1028,13 @@ describe('new agent local-login flow', () => {
         onOpenRuntimeConfigs={() => undefined}
       />
     );
-    const select = screen.getByLabelText('本机 Runtime 安装') as HTMLSelectElement;
-    expect(select.value).toBe('');
-    expect(screen.getByRole('option', { name: '选择本机安装' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '继续' })).toBeDisabled();
+    expect(screen.getByRole('radio', { name: /OpenCode/ })).toHaveAttribute('aria-checked', 'false');
+    expect(screen.getByRole('radio', { name: /Codex/ })).toHaveAttribute('aria-checked', 'false');
+    expect(screen.getByRole('button', { name: '仅创建' })).toBeDisabled();
     expect(api.nativeStatus).not.toHaveBeenCalled();
 
-    await user.selectOptions(select, `path:${runtime.kind}:${runtime.executablePath}`);
-    expect(screen.getByRole('button', { name: '继续' })).not.toBeDisabled();
-    expect(api.nativeStatus).not.toHaveBeenCalled();
-
-    await user.selectOptions(select, `path:${second.kind}:${second.executablePath}`);
+    await user.click(screen.getByRole('radio', { name: /Codex/ }));
+    expect(screen.getByRole('radio', { name: /Codex/ })).toHaveAttribute('aria-checked', 'true');
     rendered.rerender(
       <NewAgentDialog
         runtimes={[runtime, second, third]}
@@ -1054,8 +1051,9 @@ describe('new agent local-login flow', () => {
         onOpenRuntimeConfigs={() => undefined}
       />
     );
-    expect((screen.getByLabelText('本机 Runtime 安装') as HTMLSelectElement).value).toBe(`path:${second.kind}:${second.executablePath}`);
+    expect(screen.getByRole('radio', { name: /Codex/ })).toHaveAttribute('aria-checked', 'true');
 
+    api.nativeStatus.mockClear();
     rendered.rerender(
       <NewAgentDialog
         runtimes={[runtime, third]}
@@ -1072,9 +1070,9 @@ describe('new agent local-login flow', () => {
         onOpenRuntimeConfigs={() => undefined}
       />
     );
-    expect((screen.getByLabelText('本机 Runtime 安装') as HTMLSelectElement).value).toBe('');
-    expect(screen.getByRole('option', { name: '选择本机安装' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '继续' })).toBeDisabled();
+    expect(screen.getByRole('radio', { name: /OpenCode/ })).toHaveAttribute('aria-checked', 'false');
+    expect(screen.getByRole('radio', { name: /Pi/ })).toHaveAttribute('aria-checked', 'false');
+    expect(screen.getByRole('button', { name: '仅创建' })).toBeDisabled();
     expect(api.nativeStatus).not.toHaveBeenCalled();
   });
 
@@ -1133,7 +1131,6 @@ describe('new agent local-login flow', () => {
         onOpenRuntimeConfigs={() => undefined}
       />
     );
-    await user.click(screen.getByRole('button', { name: '继续' }));
     const handoff = await screen.findByRole('button', { name: '打开官方登录（前台终端）' });
     await user.click(handoff);
     await waitFor(() => expect(api.openRuntimeLogin).toHaveBeenCalledWith(
@@ -1141,7 +1138,7 @@ describe('new agent local-login flow', () => {
       'openai'
     ));
     await waitFor(() => expect(document.body.textContent).toContain('已在前台终端打开官方登录'));
-    expect(screen.getByRole('button', { name: '创建智能体' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '仅创建' })).toBeDisabled();
     expect(api.nativeStatus).toHaveBeenCalledTimes(2);
   });
 
@@ -1188,7 +1185,6 @@ describe('new agent local-login flow', () => {
         onOpenRuntimeConfigs={() => undefined}
       />
     );
-    await user.click(screen.getByRole('button', { name: '继续' }));
     await user.click(await screen.findByRole('button', { name: '打开官方登录（前台终端）' }));
     await waitFor(() => expect(screen.getByRole('button', { name: '复制登录命令' })).toBeVisible());
     expect(screen.queryByRole('button', { name: '打开官方登录（前台终端）' })).not.toBeInTheDocument();
@@ -1199,15 +1195,16 @@ describe('new agent local-login flow', () => {
     api.createRole.mockRejectedValueOnce(new ApiError(400, 'invalid_request', 'role write failed'));
     const user = userEvent.setup();
     const onCreated = renderDialog();
-    await user.click(screen.getByRole('button', { name: '继续' }));
     await waitFor(() => expect(screen.getByText(/检测到 2 条本机凭据/)).toBeVisible());
     await user.type(screen.getByRole('textbox', { name: '名称' }), '新智能体');
-    await user.click(screen.getByRole('button', { name: '创建智能体' }));
+    await user.click(screen.getByRole('button', { name: '仅创建' }));
     await waitFor(() => expect(screen.getByText('role write failed')).toBeVisible());
     expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1);
     api.createRole.mockResolvedValueOnce(role);
-    await user.click(screen.getByRole('button', { name: '创建智能体' }));
-    await waitFor(() => expect(onCreated).toHaveBeenCalledWith(role));
+    await user.click(screen.getByRole('button', { name: '仅创建' }));
+    await waitFor(() =>
+      expect(onCreated).toHaveBeenCalledWith(role, expect.objectContaining({ startChat: false }))
+    );
     expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1);
   });
 
@@ -1269,18 +1266,19 @@ describe('new agent local-login flow', () => {
         onOpenRuntimeConfigs={() => undefined}
       />
     );
-    await user.click(screen.getByRole('button', { name: '继续' }));
-    await waitFor(() => expect(screen.getByText('未检测到该 Provider 的本机登录')).toBeVisible());
-    expect(screen.getByRole('button', { name: '创建智能体' })).toBeDisabled();
-    await user.click(screen.getByRole('radio', { name: '改用一个工作台管理的模型 Key' }));
+    await waitFor(() => expect(screen.getByText('未检测到本机登录')).toBeVisible());
+    expect(screen.getByRole('button', { name: '仅创建' })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: '改用工作台 API Key' }));
     await user.selectOptions(
       screen.getByRole('combobox', { name: '工作台模型凭据' }),
       modelKeyCredential.credentialId
     );
     await user.type(screen.getByRole('textbox', { name: '名称' }), 'Codex Key Agent');
-    expect(screen.getByRole('button', { name: '创建智能体' })).toBeEnabled();
-    await user.click(screen.getByRole('button', { name: '创建智能体' }));
-    await waitFor(() => expect(onCreated).toHaveBeenCalledWith(role));
+    expect(screen.getByRole('button', { name: '仅创建' })).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: '仅创建' }));
+    await waitFor(() =>
+      expect(onCreated).toHaveBeenCalledWith(role, expect.objectContaining({ startChat: false }))
+    );
     expect(api.createRuntimeConfig).toHaveBeenCalledWith(
       expect.objectContaining({
         runtimeId: codexRuntime.runtimeId,
@@ -1329,7 +1327,6 @@ describe('new agent local-login flow', () => {
             }
           })
     }));
-    const user = userEvent.setup();
     render(
       <NewAgentDialog
         runtimes={[piRuntime]}
@@ -1346,10 +1343,9 @@ describe('new agent local-login flow', () => {
         onOpenRuntimeConfigs={() => undefined}
       />
     );
-    await user.click(screen.getByRole('button', { name: '继续' }));
-    await waitFor(() => expect(screen.getByText('未检测到该 Provider 的本机登录')).toBeVisible());
+    await waitFor(() => expect(screen.getByText('未检测到本机登录')).toBeVisible());
     expect(
-      screen.queryByRole('radio', { name: '改用一个工作台管理的模型 Key' })
+      screen.queryByRole('button', { name: '改用工作台 API Key' })
     ).not.toBeInTheDocument();
   });
 });
