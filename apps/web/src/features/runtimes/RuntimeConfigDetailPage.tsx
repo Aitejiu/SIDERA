@@ -97,6 +97,29 @@ function thinkingOf(form: {
     : undefined;
 }
 
+function resolveEffectiveConfigProviderId(
+  isOverride: boolean,
+  draftProviderText: string,
+  cfg: RuntimeConfigSummary | null
+): string | undefined {
+  const raw = isOverride ? draftProviderText : cfg?.nativeDefaults?.model?.providerId;
+  const normalized = raw?.trim().toLowerCase();
+  return normalized === undefined || normalized === '' ? undefined : normalized;
+}
+
+function filterCompatibleCredentialIds(
+  ids: readonly string[],
+  effectiveProv: string | undefined,
+  allCreds: readonly CredentialSummary[]
+): string[] {
+  if (effectiveProv === undefined) return [...ids];
+  return ids.filter((id) => {
+    const found = allCreds.find((c) => c.credentialId === id);
+    const credProvider = found?.providerId?.trim().toLowerCase();
+    return !credProvider || credProvider === effectiveProv;
+  });
+}
+
 export function RuntimeConfigDetailPage({
   runtimeConfigId,
   configs,
@@ -251,13 +274,33 @@ export function RuntimeConfigDetailPage({
       setError('思考覆盖需要填写 variant；或取消覆盖。');
       return;
     }
+    const finalEffectiveProv = resolveEffectiveConfigProviderId(modelOverride, providerId, config);
+    const sanitizedIds = filterCompatibleCredentialIds(
+      credentialIds,
+      finalEffectiveProv,
+      credentials
+    );
+    const prunedAgainstDraft = sanitizedIds.length !== credentialIds.length;
+    const differsFromSaved =
+      sanitizedIds.length !== config.credentialIds.length ||
+      sanitizedIds.some((id, index) => config.credentialIds[index] !== id);
+    if (prunedAgainstDraft) {
+      setCredentialIds(sanitizedIds);
+    }
+
     const patch: Record<string, unknown> = {};
     if (dirty.has('name')) patch.name = name;
     if (dirty.has('description')) patch.description = description;
     if (dirty.has('runtimeId')) patch.runtimeId = runtimeSelection === '' ? null : runtimeSelection;
     if (dirty.has('model')) patch.model = model ?? null;
     if (dirty.has('thinking')) patch.thinking = thinking ?? null;
-    if (dirty.has('credentialIds')) patch.credentialIds = credentialIds;
+    if (
+      dirty.has('credentialIds') ||
+      prunedAgainstDraft ||
+      (dirty.has('model') && differsFromSaved)
+    ) {
+      patch.credentialIds = sanitizedIds;
+    }
     if (Object.keys(patch).length === 0) return;
 
     const token = beginObjectSave(key);
@@ -512,7 +555,30 @@ export function RuntimeConfigDetailPage({
                   checked={modelOverride}
                   onChange={(event) => {
                     const next = event.target.checked;
-                    update('model', () => setModelOverride(next), { modelOverride: next });
+                    const nextEffectiveProv = resolveEffectiveConfigProviderId(
+                      next,
+                      providerId,
+                      config
+                    );
+                    const compatibleIds = filterCompatibleCredentialIds(
+                      credentialIds,
+                      nextEffectiveProv,
+                      credentials
+                    );
+                    if (compatibleIds.length !== credentialIds.length) {
+                      bumpObjectEditVersion(key);
+                      setModelOverride(next);
+                      setCredentialIds(compatibleIds);
+                      const nextDirty = new Set(dirty).add('model').add('credentialIds');
+                      setDirty(nextDirty);
+                      saveDraft(nextDirty, {
+                        ...draftValues,
+                        modelOverride: next,
+                        credentialIds: compatibleIds
+                      });
+                    } else {
+                      update('model', () => setModelOverride(next), { modelOverride: next });
+                    }
                   }}
                 />
                 <span>显式写入模型</span>
@@ -524,15 +590,16 @@ export function RuntimeConfigDetailPage({
                   <span>Provider</span>
                   <input value={providerId} onChange={(event) => {
                     const next = event.target.value;
-                    const normalizedNext = next.trim().toLowerCase();
-                    const compatibleIds =
-                      normalizedNext === ''
-                        ? credentialIds
-                        : credentialIds.filter((id) => {
-                            const found = credentials.find((c) => c.credentialId === id);
-                            const credProvider = found?.providerId?.trim().toLowerCase();
-                            return !credProvider || credProvider === normalizedNext;
-                          });
+                    const nextEffectiveProv = resolveEffectiveConfigProviderId(
+                      true,
+                      next,
+                      config
+                    );
+                    const compatibleIds = filterCompatibleCredentialIds(
+                      credentialIds,
+                      nextEffectiveProv,
+                      credentials
+                    );
                     if (compatibleIds.length !== credentialIds.length) {
                       bumpObjectEditVersion(key);
                       setProviderId(next);

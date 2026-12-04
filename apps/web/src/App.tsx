@@ -214,7 +214,7 @@ export function App() {
   const [loadingRoles, setLoadingRoles] = useState(true);
   const [loadingConfigs, setLoadingConfigs] = useState(true);
   const [loadingRuntimes, setLoadingRuntimes] = useState(true);
-  const [runtimesLoadedOk, setRuntimesLoadedOk] = useState(false);
+  const [initialGetEmptyEligible, setInitialGetEmptyEligible] = useState(false);
   const [settingPreferredKinds, setSettingPreferredKinds] = useState<ReadonlySet<string>>(
     () => new Set()
   );
@@ -227,7 +227,9 @@ export function App() {
   const runtimeDiscoveryLoaded = useRef(false);
   const runtimeSyncInFlight = useRef(false);
   const autoSyncAttemptedRef = useRef(false);
-  const runtimeListSeqRef = useRef(0);
+  const initialRuntimeGetSettledRef = useRef(false);
+  const runtimeGetReqIdRef = useRef(0);
+  const runtimeSnapshotSeqRef = useRef(0);
   const prefMutationSeqRef = useRef(0);
   const lastPrefMutationSeqByKindRef = useRef(new Map<string, number>());
   const inFlightPrefPutByKindRef = useRef(new Set<string>());
@@ -277,11 +279,7 @@ export function App() {
         const merged: Record<string, string> = { ...incoming };
         const inFlight = inFlightPrefPutByKindRef.current;
         const lastByKind = lastPrefMutationSeqByKindRef.current;
-        const trackedKinds = new Set([
-          ...Object.keys(current),
-          ...inFlight,
-          ...lastByKind.keys()
-        ]);
+        const trackedKinds = new Set([...inFlight, ...lastByKind.keys()]);
         for (const kind of trackedKinds) {
           const mutatedAfterStart = (lastByKind.get(kind) ?? 0) > requestStartSeq;
           if (inFlight.has(kind) || mutatedAfterStart) {
@@ -296,39 +294,53 @@ export function App() {
   );
 
   const refreshRuntimes = useCallback(async () => {
-    const listSeq = ++runtimeListSeqRef.current;
+    const getReqId = ++runtimeGetReqIdRef.current;
+    const snapSeq = ++runtimeSnapshotSeqRef.current;
     const prefStartSeq = prefMutationSeqRef.current;
     setLoadingRuntimes(true);
     try {
       const next = await chatApi.listRuntimesWithPreferences();
-      if (listSeq < runtimeListSeqRef.current) return;
+      if (snapSeq < runtimeSnapshotSeqRef.current) return;
       setRuntimes(next.installations);
       mergeRuntimePreferences(next.preferences, prefStartSeq);
       setRuntimesError(null);
-      setRuntimesLoadedOk(true);
+      if (!initialRuntimeGetSettledRef.current) {
+        initialRuntimeGetSettledRef.current = true;
+        setInitialGetEmptyEligible(
+          next.installations.length === 0 && !autoSyncAttemptedRef.current
+        );
+      } else if (next.installations.length > 0) {
+        setInitialGetEmptyEligible(false);
+      }
     } catch (error) {
-      if (listSeq < runtimeListSeqRef.current) return;
+      if (snapSeq < runtimeSnapshotSeqRef.current) return;
+      if (!initialRuntimeGetSettledRef.current) {
+        initialRuntimeGetSettledRef.current = true;
+        setInitialGetEmptyEligible(false);
+      }
       setRuntimesError(error instanceof Error ? error.message : String(error));
     } finally {
-      if (listSeq === runtimeListSeqRef.current) setLoadingRuntimes(false);
+      if (getReqId === runtimeGetReqIdRef.current) setLoadingRuntimes(false);
     }
   }, [mergeRuntimePreferences]);
 
   const syncRuntimes = useCallback(async () => {
     if (runtimeSyncInFlight.current) return;
     runtimeSyncInFlight.current = true;
-    const listSeq = ++runtimeListSeqRef.current;
+    autoSyncAttemptedRef.current = true;
+    setInitialGetEmptyEligible(false);
+    const snapSeq = ++runtimeSnapshotSeqRef.current;
     const prefStartSeq = prefMutationSeqRef.current;
     setSyncingRuntimes(true);
     setRuntimeSyncError(null);
     try {
       const result = await chatApi.syncRuntimes();
-      if (listSeq >= runtimeListSeqRef.current) {
+      if (snapSeq >= runtimeSnapshotSeqRef.current) {
         setRuntimes(result.installations);
         mergeRuntimePreferences(result.preferences, prefStartSeq);
         setLastRuntimeSyncedAt(result.syncedAt);
         setRuntimesError(null);
-        setRuntimesLoadedOk(true);
+        setLoadingRuntimes(false);
       }
     } catch (error) {
       setRuntimeSyncError(error instanceof Error ? error.message : String(error));
@@ -413,11 +425,11 @@ export function App() {
     void refreshRuntimeDiscovery();
   }, [refreshRuntimeDiscovery, route.kind]);
 
-  // App-owned one-shot cold-start auto-sync when initial GET /api/runtimes succeeded with an empty list.
+  // App-owned one-shot cold-start auto-sync strictly when the FIRST GET /api/runtimes succeeded with [].
   useEffect(() => {
     if (
       route.kind !== 'runtimes' ||
-      !runtimesLoadedOk ||
+      !initialGetEmptyEligible ||
       loadingRuntimes ||
       syncingRuntimes ||
       runtimesError !== null ||
@@ -427,13 +439,14 @@ export function App() {
       return;
     }
     autoSyncAttemptedRef.current = true;
+    setInitialGetEmptyEligible(false);
     void syncRuntimes();
   }, [
+    initialGetEmptyEligible,
     loadingRuntimes,
     route.kind,
     runtimes.length,
     runtimesError,
-    runtimesLoadedOk,
     syncRuntimes,
     syncingRuntimes
   ]);

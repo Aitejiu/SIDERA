@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, RefreshCw } from 'lucide-react';
 
 import type {
@@ -181,7 +181,7 @@ export function RoleSettings({
     };
   }, []);
   const saving = useObjectSaving(key);
-  const busy = localBusy || saving;
+  const busy = localBusy || switchPreferredBusy || saving;
 
   const form = {
     name,
@@ -393,17 +393,26 @@ export function RoleSettings({
             candidate.runtimeConfigId === savedConfig.runtimeConfigId
         );
 
+  const recheckIdle = useCallback(async () => {
+    const seq = ++idleCheckSeqRef.current;
+    setIdleStatus('checking');
+    const status = await checkRoleIdleLive(role.roleId);
+    if (!mountedRef.current || seq !== idleCheckSeqRef.current) return status;
+    setIdleStatus(status);
+    return status;
+  }, [role.roleId]);
+
   useEffect(() => {
     if (!savedConfig || savedConfig.archived || !preferredForSavedBrand) {
       return;
     }
-    const seq = ++idleCheckSeqRef.current;
-    setIdleStatus('checking');
-    void checkRoleIdleLive(role.roleId).then((status) => {
-      if (!mountedRef.current || seq !== idleCheckSeqRef.current) return;
-      setIdleStatus(status);
-    });
-  }, [preferredForSavedBrand?.runtimeId, role.roleId, savedConfig?.archived, savedConfig?.runtimeConfigId]);
+    void recheckIdle();
+  }, [
+    preferredForSavedBrand?.runtimeId,
+    recheckIdle,
+    savedConfig?.archived,
+    savedConfig?.runtimeConfigId
+  ]);
 
   const effectiveProviderId = modelOverride
     ? providerId.trim() || undefined
@@ -424,14 +433,65 @@ export function RoleSettings({
     ) {
       return;
     }
+    const token = beginObjectSave(key);
+    if (token === null) {
+      setError('保存或切换正在进行中，请稍候。');
+      return;
+    }
+    let settled = false;
     setSwitchPreferredBusy(true);
     setError(null);
     setNotice(null);
     try {
-      // 1. Live idle verification right before any mutation.
-      const liveIdle = await checkRoleIdleLive(role.roleId);
+      // Front-end pre-write verification + optimistic revision concurrency protection:
+      // re-verifies live role binding/revision, runtime config revision/runtimeId, sharing,
+      // and idle state right before mutating (does not claim cross-client transaction atomicity).
+      const [liveIdle, liveRoles, liveConfig] = await Promise.all([
+        checkRoleIdleLive(role.roleId),
+        chatApi.listRoles(true).catch(() => null),
+        chatApi.getRuntimeConfig(savedConfig.runtimeConfigId).catch(() => null)
+      ]);
       if (!mountedRef.current) return;
       setIdleStatus(liveIdle);
+
+      if (latest.current.configSelection !== (role.runtimeConfigId ?? '')) {
+        setError('运行配置草稿已修改，请先保存或放弃更改后再切换运行时版本。');
+        return;
+      }
+      if (liveRoles === null) {
+        setError('无法确认当前智能体与运行配置的最新绑定状态，已阻止写入；请稍后重试。');
+        return;
+      }
+      const liveSelf = liveRoles.find((candidate) => candidate.roleId === role.roleId);
+      if (
+        liveSelf === undefined ||
+        liveSelf.archived ||
+        liveSelf.runtimeConfigId !== savedConfig.runtimeConfigId ||
+        liveSelf.revision !== role.revision
+      ) {
+        if (liveSelf !== undefined) onChanged(liveSelf);
+        setError('当前智能体绑定或修订已变更，已刷新最新状态，请核对后再试。');
+        return;
+      }
+      if (liveConfig === null) {
+        setError('无法读取当前运行配置的最新修订，已阻止写入；请稍后重试。');
+        return;
+      }
+      if (liveConfig.archived) {
+        onConfigChanged?.(liveConfig);
+        setError('当前运行配置已归档，无法切换运行时版本。');
+        return;
+      }
+      if (liveConfig.runtimeId === preferredForSavedBrand.runtimeId) {
+        onConfigChanged?.(liveConfig);
+        setNotice('当前运行配置已指向本机首选版本。');
+        return;
+      }
+      if (liveConfig.runtimeId !== savedConfig.runtimeId) {
+        onConfigChanged?.(liveConfig);
+        setError('当前运行配置的运行时绑定已变更，已刷新最新状态，请核对后再试。');
+        return;
+      }
       if (liveIdle !== 'idle') {
         setError(
           '当前智能体存在进行中或待处理的工作（或空闲状态未确认），请待空闲后再切换运行时版本。'
@@ -439,27 +499,17 @@ export function RoleSettings({
         return;
       }
 
-      // 2. Live sharing check so a shared RuntimeConfig is never mutated in place by one role.
-      let liveRoles: readonly RoleSummary[];
-      try {
-        liveRoles = await chatApi.listRoles(true);
-      } catch {
-        if (!mountedRef.current) return;
-        setError('无法确认当前运行配置是否被其它智能体共享，已阻止写入；请稍后重试。');
-        return;
-      }
-      if (!mountedRef.current) return;
       const liveShared = liveRoles.filter(
         (candidate) =>
           !candidate.archived &&
           candidate.roleId !== role.roleId &&
-          candidate.runtimeConfigId === savedConfig.runtimeConfigId
+          candidate.runtimeConfigId === liveConfig.runtimeConfigId
       );
 
       if (liveShared.length === 0) {
         const updated = await chatApi.updateRuntimeConfig(
-          savedConfig.runtimeConfigId,
-          savedConfig.revision,
+          liveConfig.runtimeConfigId,
+          liveConfig.revision,
           { runtimeId: preferredForSavedBrand.runtimeId }
         );
         if (!mountedRef.current) return;
@@ -467,35 +517,39 @@ export function RoleSettings({
         setNotice(
           `运行配置已切换至本机首选版本 ${formatRuntimeVersion(preferredForSavedBrand.version)}（${classifyInstallationOrigin(preferredForSavedBrand.executablePath).label}）。`
         );
-        void resolve(role.revision);
+        void resolve(liveSelf.revision);
       } else {
-        const clonedName = `${role.name || savedConfig.name || '智能体'} · ${runtimeDisplayName(preferredForSavedBrand.kind, preferredForSavedBrand.brand)} ${formatRuntimeVersion(preferredForSavedBrand.version)}`.slice(
+        const clonedName = `${liveSelf.name || liveConfig.name || '智能体'} · ${runtimeDisplayName(preferredForSavedBrand.kind, preferredForSavedBrand.brand)} ${formatRuntimeVersion(preferredForSavedBrand.version)}`.slice(
           0,
           200
         );
         const created = await chatApi.createRuntimeConfig({
           name: clonedName,
-          description: savedConfig.description,
+          description: liveConfig.description,
           runtimeId: preferredForSavedBrand.runtimeId,
-          ...(savedConfig.model === undefined ? {} : { model: savedConfig.model }),
-          ...(savedConfig.thinking === undefined ? {} : { thinking: savedConfig.thinking }),
-          ...(savedConfig.authSource === undefined ? {} : { authSource: savedConfig.authSource }),
-          ...(savedConfig.credentialIds.length > 0
-            ? { credentialIds: [...savedConfig.credentialIds] }
+          ...(liveConfig.model === undefined ? {} : { model: liveConfig.model }),
+          ...(liveConfig.thinking === undefined ? {} : { thinking: liveConfig.thinking }),
+          ...(liveConfig.authSource === undefined ? {} : { authSource: liveConfig.authSource }),
+          ...(liveConfig.credentialIds.length > 0
+            ? { credentialIds: [...liveConfig.credentialIds] }
             : {}),
-          ...(savedConfig.nativeDefaults === undefined
+          ...(liveConfig.nativeDefaults === undefined
             ? {}
-            : { nativeDefaults: savedConfig.nativeDefaults })
+            : { nativeDefaults: liveConfig.nativeDefaults })
         });
         if (!mountedRef.current) return;
         onConfigChanged?.(created);
         try {
-          const updatedRole = await chatApi.updateRole(role.roleId, role.revision, {
+          const updatedRole = await chatApi.updateRole(liveSelf.roleId, liveSelf.revision, {
             runtimeConfigId: created.runtimeConfigId
           });
           if (!mountedRef.current) return;
           onChanged(updatedRole);
-          setConfigSelection(created.runtimeConfigId);
+          const settlement = completeObjectSave(token);
+          settled = true;
+          if (!settlement.editedSince) {
+            setConfigSelection(created.runtimeConfigId);
+          }
           setNotice(
             `已为本智能体创建独立运行配置并切换至本机首选版本 ${formatRuntimeVersion(preferredForSavedBrand.version)}（${classifyInstallationOrigin(preferredForSavedBrand.executablePath).label}）；共享原配置的其它智能体不受影响。`
           );
@@ -511,6 +565,7 @@ export function RoleSettings({
       if (!mountedRef.current) return;
       setError(switchError instanceof Error ? switchError.message : String(switchError));
     } finally {
+      if (!settled) completeObjectSave(token);
       if (mountedRef.current) setSwitchPreferredBusy(false);
     }
   };
@@ -609,6 +664,17 @@ export function RoleSettings({
                               ? `当前运行配置被其它智能体共享，切换将为本智能体创建独立运行配置并绑定首选版本 ${formatRuntimeVersion(preferredForSavedBrand.version)}（${classifyInstallationOrigin(preferredForSavedBrand.executablePath).label}）。`
                               : `当前绑定 ${formatRuntimeVersion(savedRuntime.version)}（${classifyInstallationOrigin(savedRuntime.executablePath).label}），本机首选为 ${formatRuntimeVersion(preferredForSavedBrand.version)}（${classifyInstallationOrigin(preferredForSavedBrand.executablePath).label}）`}
                       </span>
+                      {!hasUnsavedConfigChange &&
+                      (idleStatus === 'busy' || idleStatus === 'unconfirmed') ? (
+                        <button
+                          type="button"
+                          className="quiet-button"
+                          onClick={() => void recheckIdle()}
+                          disabled={busy}
+                        >
+                          重新核验空闲状态
+                        </button>
+                      ) : null}
                       <button
                         type="button"
                         className="quiet-button"

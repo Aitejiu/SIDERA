@@ -334,6 +334,8 @@ describe('RUX2-R1-01: RoleSettings safe preferred upgrade (saved binding, idle c
     };
     api.listChats.mockResolvedValueOnce([]).mockResolvedValueOnce([idleChat]);
     api.listInputs.mockResolvedValueOnce([pendingInput]);
+    api.listRoles.mockResolvedValue([roleA]);
+    api.getRuntimeConfig.mockResolvedValue(sharedCfg);
 
     render(
       <RoleSettings
@@ -359,6 +361,7 @@ describe('RUX2-R1-01: RoleSettings safe preferred upgrade (saved binding, idle c
     const user = userEvent.setup();
     api.listChats.mockResolvedValue([]);
     api.listRoles.mockResolvedValue([roleA, roleB]);
+    api.getRuntimeConfig.mockResolvedValue(sharedCfg);
     const clonedCfg: RuntimeConfigSummary = {
       ...sharedCfg,
       runtimeConfigId: 'cfg-cloned-a',

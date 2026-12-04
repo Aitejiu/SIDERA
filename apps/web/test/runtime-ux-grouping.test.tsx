@@ -26,6 +26,7 @@ const api = vi.hoisted(() => ({
   nativeStatus: vi.fn(),
   resolveRole: vi.fn(),
   updateRuntimeConfig: vi.fn(),
+  getRuntimeConfig: vi.fn(),
   listChats: vi.fn(),
   listRoles: vi.fn()
 }));
@@ -42,6 +43,7 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
       nativeStatus: api.nativeStatus,
       resolveRole: api.resolveRole,
       updateRuntimeConfig: api.updateRuntimeConfig,
+      getRuntimeConfig: api.getRuntimeConfig,
       listChats: api.listChats,
       listRoles: api.listRoles
     }
@@ -581,6 +583,9 @@ describe('RUX-2 /connections Provider alignment, NewAgentDialog filtering & Role
       runtimeId: opencodeBrewNew.runtimeId,
       revision: 4
     };
+    api.listChats.mockResolvedValue([]);
+    api.listRoles.mockResolvedValue([role]);
+    api.getRuntimeConfig.mockResolvedValue(cfg);
     api.updateRuntimeConfig.mockResolvedValue(updatedCfg);
     const onConfigChanged = vi.fn();
 
