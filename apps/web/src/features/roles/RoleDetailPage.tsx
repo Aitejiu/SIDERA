@@ -297,6 +297,30 @@ export function RoleDetailPage({
 
       {actionError ? <ErrorNotice message={actionError} /> : null}
 
+      {view === 'overview' || view === 'work' ? (
+        <div
+          className="segmented role-activity-subtabs"
+          role="group"
+          aria-label="活动视图切换"
+          style={{ marginBottom: 14 }}
+        >
+          <button
+            type="button"
+            aria-pressed={view === 'overview'}
+            onClick={() => selectView('overview')}
+          >
+            活动概览
+          </button>
+          <button
+            type="button"
+            aria-pressed={view === 'work'}
+            onClick={() => selectView('work')}
+          >
+            工作队列与审批
+          </button>
+        </div>
+      ) : null}
+
       {view === 'overview' ? (
         <RoleOverview role={role} configs={configs} runtimes={runtimes} chats={roleChats} onOpenChat={onOpenChat} />
       ) : view === 'work' ? (

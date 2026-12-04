@@ -146,9 +146,23 @@ export function RuntimeWorkspacePane({
   const [detailsOpen, setDetailsOpen] = useState(defaultDetailsOpen);
   const [scopeId] = useState(() => crypto.randomUUID());
   const authRequestSeq = useRef(0);
+  const loginRequestSeq = useRef(0);
+  const activeRuntimeIdRef = useRef(runtime.runtimeId);
+  const mountedRef = useRef(true);
+  activeRuntimeIdRef.current = runtime.runtimeId;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      authRequestSeq.current += 1;
+      loginRequestSeq.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     authRequestSeq.current += 1;
+    loginRequestSeq.current += 1;
     setAuthStatus(null);
     setAuthLoading(false);
     setAuthError(null);
@@ -157,32 +171,60 @@ export function RuntimeWorkspacePane({
   }, [runtime.runtimeId]);
 
   const checkAuthAndQuota = async () => {
+    const targetRuntimeId = runtime.runtimeId;
     const seq = ++authRequestSeq.current;
     setAuthLoading(true);
     setAuthError(null);
     setLoginNotice(null);
     try {
-      const next = await chatApi.nativeStatus(runtime.runtimeId);
-      if (seq !== authRequestSeq.current) return;
+      const next = await chatApi.nativeStatus(targetRuntimeId);
+      if (
+        !mountedRef.current ||
+        activeRuntimeIdRef.current !== targetRuntimeId ||
+        seq !== authRequestSeq.current
+      ) {
+        return;
+      }
       setAuthStatus(next);
     } catch (checkError) {
-      if (seq !== authRequestSeq.current) return;
+      if (
+        !mountedRef.current ||
+        activeRuntimeIdRef.current !== targetRuntimeId ||
+        seq !== authRequestSeq.current
+      ) {
+        return;
+      }
       setAuthStatus(null);
       setAuthError(checkError instanceof Error ? checkError.message : String(checkError));
     } finally {
-      if (seq === authRequestSeq.current) setAuthLoading(false);
+      if (
+        mountedRef.current &&
+        activeRuntimeIdRef.current === targetRuntimeId &&
+        seq === authRequestSeq.current
+      ) {
+        setAuthLoading(false);
+      }
     }
   };
 
   const launchNativeLogin = async () => {
     if (loginBusy) return;
+    const targetRuntimeId = runtime.runtimeId;
+    const seq = ++loginRequestSeq.current;
     setLoginBusy(true);
     setLoginNotice(null);
     try {
       const result = await chatApi.openRuntimeLogin(
-        runtime.runtimeId,
+        targetRuntimeId,
         authStatus?.auth?.providerId
       );
+      if (
+        !mountedRef.current ||
+        activeRuntimeIdRef.current !== targetRuntimeId ||
+        seq !== loginRequestSeq.current
+      ) {
+        return;
+      }
       if (result.status === 'opened') {
         setLoginNotice('已在终端打开官方登录流程；完成登录后请再次点击「检查账号与配额」。');
       } else if (result.status === 'busy') {
@@ -195,17 +237,46 @@ export function RuntimeWorkspacePane({
         setLoginNotice('该运行时未提供交互式官方登录动作，请按下方说明配置凭据。');
       }
     } catch (loginError) {
+      if (
+        !mountedRef.current ||
+        activeRuntimeIdRef.current !== targetRuntimeId ||
+        seq !== loginRequestSeq.current
+      ) {
+        return;
+      }
       setLoginNotice(loginError instanceof Error ? loginError.message : String(loginError));
     } finally {
-      setLoginBusy(false);
+      if (
+        mountedRef.current &&
+        activeRuntimeIdRef.current === targetRuntimeId &&
+        seq === loginRequestSeq.current
+      ) {
+        setLoginBusy(false);
+      }
     }
   };
 
   const copyCommand = async (command: string) => {
+    const targetRuntimeId = runtime.runtimeId;
+    const seq = ++loginRequestSeq.current;
     try {
       await navigator.clipboard.writeText(command);
+      if (
+        !mountedRef.current ||
+        activeRuntimeIdRef.current !== targetRuntimeId ||
+        seq !== loginRequestSeq.current
+      ) {
+        return;
+      }
       setLoginNotice('登录命令已复制；在终端执行完成后点击「检查账号与配额」。');
     } catch {
+      if (
+        !mountedRef.current ||
+        activeRuntimeIdRef.current !== targetRuntimeId ||
+        seq !== loginRequestSeq.current
+      ) {
+        return;
+      }
       setLoginNotice('复制失败，请手动选中命令复制。');
     }
   };
@@ -566,6 +637,7 @@ export function RuntimeWorkspacePane({
 
             <div className="editorial-sheet__section">
               <ModelInspectionCard
+                key={runtime.runtimeId}
                 runtimeId={runtime.runtimeId}
                 scopeId={scopeId}
                 credentials={credentials}

@@ -355,6 +355,7 @@ export function RuntimesPage({
           <LoadingState label="正在读取已登记运行时…" />
         ) : selectedRuntime !== null ? (
           <RuntimeWorkspacePane
+            key={selectedRuntime.runtimeId}
             runtime={selectedRuntime}
             sameKindRuntimes={sameKindRuntimes}
             configs={configs}

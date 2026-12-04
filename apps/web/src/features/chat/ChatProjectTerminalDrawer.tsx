@@ -2,15 +2,37 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ExternalLink, Plus, RefreshCw, TerminalSquare, X } from 'lucide-react';
 
 import type { RuntimeInstallation } from './types.js';
-import { ApiError, chatApi } from '../../shared/api/client.js';
+import { chatApi } from '../../shared/api/client.js';
 import { ErrorNotice, LoadingState, StatusBadge } from '../config/layout.js';
 import { runtimeDisplayName } from '../runtimes/runtimeCatalog.js';
 import { TerminalDetailPage } from '../terminals/TerminalDetailPage.js';
-import { formatTerminalTitle } from '../terminals/TerminalsListPage.js';
+import {
+  formatTerminalTitle,
+  isAmbiguousCreateError
+} from '../terminals/TerminalsListPage.js';
 import type { InteractiveTerminalSnapshot } from '../terminals/types.js';
 import { createOperationId } from '../terminals/viewerId.js';
 
+interface PendingDrawerTerminalCreate {
+  readonly operationId: string;
+  readonly runtimeId: string;
+  readonly directory: string;
+  readonly errorMessage: string;
+  readonly baselineTerminalIds: readonly string[];
+}
+
+const pendingDrawerCreates = new Map<string, PendingDrawerTerminalCreate>();
+
+export function clearPendingDrawerTerminalCreates(): void {
+  pendingDrawerCreates.clear();
+}
+
+function pendingCreateKey(chatId: string | undefined, chatDirectory: string | undefined): string {
+  return chatId ? `chat:${chatId}:${chatDirectory ?? ''}` : `dir:${chatDirectory ?? ''}`;
+}
+
 interface ChatProjectTerminalDrawerProps {
+  readonly chatId?: string;
   readonly chatDirectory: string | undefined;
   readonly runtimes: readonly RuntimeInstallation[];
   readonly onClose: () => void;
@@ -31,12 +53,14 @@ function unsupportedReason(runtime: RuntimeInstallation): string {
 }
 
 export function ChatProjectTerminalDrawer({
+  chatId,
   chatDirectory,
   runtimes,
   onClose,
   onOpenTerminalFull,
   onOpenRuntimes
 }: ChatProjectTerminalDrawerProps) {
+  const pendingKey = pendingCreateKey(chatId, chatDirectory);
   const [terminals, setTerminals] = useState<readonly InteractiveTerminalSnapshot[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -44,9 +68,32 @@ export function ChatProjectTerminalDrawer({
   const [activeTerminalId, setActiveTerminalId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
-  const [selectedRuntimeId, setSelectedRuntimeId] = useState<string>('');
+  const [pendingCreate, setPendingCreate] = useState<PendingDrawerTerminalCreate | null>(
+    () => pendingDrawerCreates.get(pendingKey) ?? null
+  );
+  const [selectedRuntimeId, setSelectedRuntimeId] = useState<string>(
+    () => pendingDrawerCreates.get(pendingKey)?.runtimeId ?? ''
+  );
   const requestSeq = useRef(0);
-  const createOpIdRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const pendingKeyRef = useRef(pendingKey);
+  pendingKeyRef.current = pendingKey;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const saved = pendingDrawerCreates.get(pendingKey) ?? null;
+    setPendingCreate(saved);
+    setCreateError(null);
+    if (saved !== null) {
+      setSelectedRuntimeId(saved.runtimeId);
+    }
+  }, [pendingKey]);
 
   const supportedRuntimes = useMemo(
     () => runtimes.filter(isInteractiveSupported),
@@ -58,31 +105,55 @@ export function ChatProjectTerminalDrawer({
   );
 
   useEffect(() => {
+    if (pendingCreate !== null) {
+      setSelectedRuntimeId(pendingCreate.runtimeId);
+      return;
+    }
     setSelectedRuntimeId((current) => {
       if (current !== '' && supportedRuntimes.some((item) => item.runtimeId === current)) {
         return current;
       }
       return supportedRuntimes[0]?.runtimeId ?? '';
     });
-  }, [supportedRuntimes]);
+  }, [pendingCreate, supportedRuntimes]);
 
-  const loadTerminals = useCallback((signal?: AbortSignal) => {
+  const loadTerminals = useCallback((signal?: AbortSignal, reconcilePending = false) => {
     const seq = ++requestSeq.current;
+    const keyAtStart = pendingKeyRef.current;
     setLoading(true);
     setError(null);
     return chatApi
       .listInteractiveTerminals(signal)
       .then((next) => {
-        if (seq !== requestSeq.current || signal?.aborted) return;
+        if (!mountedRef.current || seq !== requestSeq.current || signal?.aborted) return;
         setTerminals(next);
         setError(null);
+        if (reconcilePending) {
+          const pending = pendingDrawerCreates.get(keyAtStart);
+          if (pending !== undefined) {
+            const baseline = new Set(pending.baselineTerminalIds);
+            const matched = next.find(
+              (terminal) =>
+                !baseline.has(terminal.terminalId) &&
+                terminal.runtimeId === pending.runtimeId &&
+                terminal.workspaceDirectory === pending.directory &&
+                terminal.state === 'live'
+            );
+            if (matched !== undefined) {
+              pendingDrawerCreates.delete(keyAtStart);
+              setPendingCreate(null);
+              setCreateError(null);
+              setActiveTerminalId(matched.terminalId);
+            }
+          }
+        }
       })
       .catch((loadError: unknown) => {
-        if (seq !== requestSeq.current || signal?.aborted) return;
+        if (!mountedRef.current || seq !== requestSeq.current || signal?.aborted) return;
         setError(loadError instanceof Error ? loadError.message : String(loadError));
       })
       .finally(() => {
-        if (seq === requestSeq.current && !signal?.aborted) {
+        if (mountedRef.current && seq === requestSeq.current && !signal?.aborted) {
           setLoading(false);
         }
       });
@@ -90,7 +161,7 @@ export function ChatProjectTerminalDrawer({
 
   useEffect(() => {
     const controller = new AbortController();
-    void loadTerminals(controller.signal);
+    void loadTerminals(controller.signal, false);
     return () => {
       // Closing drawer or switching chat ONLY aborts read and unmounts view;
       // NEVER calls POST /close on any background interactive terminal!
@@ -111,36 +182,80 @@ export function ChatProjectTerminalDrawer({
 
   const canCreateHere =
     !creating &&
+    pendingCreate === null &&
     Boolean(chatDirectory) &&
     selectedRuntimeId !== '' &&
     supportedRuntimes.some((item) => item.runtimeId === selectedRuntimeId);
 
-  const handleCreate = async () => {
-    if (!canCreateHere || !chatDirectory) return;
+  const submitCreate = async (params: {
+    readonly operationId: string;
+    readonly runtimeId: string;
+    readonly directory: string;
+    readonly baselineTerminalIds: readonly string[];
+  }) => {
+    const keyAtSubmit = pendingKeyRef.current;
     setCreating(true);
     setCreateError(null);
-    const operationId = createOpIdRef.current ?? createOperationId();
-    createOpIdRef.current = operationId;
     try {
       const created = await chatApi.createInteractiveTerminal({
-        runtimeId: selectedRuntimeId,
-        directory: chatDirectory,
-        operationId
+        runtimeId: params.runtimeId,
+        directory: params.directory,
+        operationId: params.operationId
       });
-      createOpIdRef.current = null;
+      pendingDrawerCreates.delete(keyAtSubmit);
+      if (!mountedRef.current || pendingKeyRef.current !== keyAtSubmit) return;
+      setPendingCreate(null);
       setTerminals((current) => [
         created,
         ...current.filter((item) => item.terminalId !== created.terminalId)
       ]);
       setActiveTerminalId(created.terminalId);
     } catch (err) {
-      if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
-        createOpIdRef.current = null;
+      const message = err instanceof Error ? err.message : String(err);
+      if (isAmbiguousCreateError(err)) {
+        const unresolved: PendingDrawerTerminalCreate = {
+          operationId: params.operationId,
+          runtimeId: params.runtimeId,
+          directory: params.directory,
+          errorMessage: message,
+          baselineTerminalIds: params.baselineTerminalIds
+        };
+        pendingDrawerCreates.set(keyAtSubmit, unresolved);
+        if (mountedRef.current && pendingKeyRef.current === keyAtSubmit) {
+          setPendingCreate(unresolved);
+        }
+      } else {
+        pendingDrawerCreates.delete(keyAtSubmit);
+        if (mountedRef.current && pendingKeyRef.current === keyAtSubmit) {
+          setPendingCreate(null);
+          setCreateError(message);
+        }
       }
-      setCreateError(err instanceof Error ? err.message : String(err));
     } finally {
-      setCreating(false);
+      if (mountedRef.current) setCreating(false);
     }
+  };
+
+  const handleCreate = async () => {
+    if (!canCreateHere || !chatDirectory) return;
+    await submitCreate({
+      operationId: createOperationId(),
+      runtimeId: selectedRuntimeId,
+      directory: chatDirectory,
+      baselineTerminalIds: terminals.map((item) => item.terminalId)
+    });
+  };
+
+  const handleRetryPending = async () => {
+    if (creating || pendingCreate === null) return;
+    await submitCreate(pendingCreate);
+  };
+
+  const handleAbandonPending = () => {
+    if (creating) return;
+    pendingDrawerCreates.delete(pendingKey);
+    setPendingCreate(null);
+    setCreateError(null);
   };
 
   return (
@@ -184,7 +299,7 @@ export function ChatProjectTerminalDrawer({
               <button
                 type="button"
                 className="quiet-button"
-                onClick={() => void loadTerminals()}
+                onClick={() => void loadTerminals(undefined, pendingCreate !== null)}
                 disabled={loading}
               >
                 <RefreshCw size={12} className={loading ? 'spin' : undefined} aria-hidden="true" />
@@ -195,7 +310,7 @@ export function ChatProjectTerminalDrawer({
                   aria-label="选择支持交互终端的 Codex 运行时"
                   value={selectedRuntimeId}
                   onChange={(event) => setSelectedRuntimeId(event.target.value)}
-                  disabled={creating}
+                  disabled={creating || pendingCreate !== null}
                   style={{ minHeight: 28, fontSize: 12 }}
                 >
                   {supportedRuntimes.map((runtime) => (
@@ -212,11 +327,13 @@ export function ChatProjectTerminalDrawer({
                 onClick={() => void handleCreate()}
                 disabled={!canCreateHere}
                 title={
-                  !chatDirectory
-                    ? '当前对话未关联项目目录，请先用 /cd 设定目录'
-                    : supportedRuntimes.length === 0
-                      ? '当前没有支持交互终端的已登记 Codex 运行时'
-                      : '在当前对话目录下新建受管 Codex 交互终端'
+                  pendingCreate !== null
+                    ? '已有未决终端创建正在核对中，请先用原操作重试或显式放弃'
+                    : !chatDirectory
+                      ? '当前对话未关联项目目录，请先用 /cd 设定目录'
+                      : supportedRuntimes.length === 0
+                        ? '当前没有支持交互终端的已登记 Codex 运行时'
+                        : '在当前对话目录下新建受管 Codex 交互终端'
                 }
                 style={{ minHeight: 28, padding: '0 10px', fontSize: 12 }}
               >
@@ -238,16 +355,47 @@ export function ChatProjectTerminalDrawer({
       </div>
 
       <div className="chat-terminal-drawer__body">
+        {pendingCreate !== null ? (
+          <div className="config-notice config-notice--attention" role="alert" style={{ marginTop: 0 }}>
+            <span>
+              终端创建结果未决（{pendingCreate.errorMessage}）。已锁定原请求参数与操作身份，避免重复启动新终端；请核对列表或使用原操作重试。
+            </span>
+            <button
+              type="button"
+              className="quiet-button"
+              onClick={() => void loadTerminals(undefined, true)}
+              disabled={loading || creating}
+            >
+              刷新列表核对
+            </button>
+            <button
+              type="button"
+              className="primary-button"
+              onClick={() => void handleRetryPending()}
+              disabled={creating}
+            >
+              {creating ? '重试中…' : '用原操作重试'}
+            </button>
+            <button
+              type="button"
+              className="quiet-button"
+              onClick={handleAbandonPending}
+              disabled={creating}
+            >
+              放弃未决创建
+            </button>
+          </div>
+        ) : null}
         {createError ? <ErrorNotice message={createError} /> : null}
         {error ? (
-          <ErrorNotice message={error} onRetry={() => void loadTerminals()} />
+          <ErrorNotice message={error} onRetry={() => void loadTerminals(undefined, pendingCreate !== null)} />
         ) : activeTerminalId !== null ? (
           <div className="chat-terminal-drawer__embedded">
             <TerminalDetailPage
               terminalId={activeTerminalId}
               onBack={() => {
                 setActiveTerminalId(null);
-                void loadTerminals();
+                void loadTerminals(undefined, false);
               }}
             />
           </div>

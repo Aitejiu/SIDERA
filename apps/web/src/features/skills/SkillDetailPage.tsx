@@ -975,6 +975,7 @@ function SkillFileTree({
               className="skills-tree-row skills-tree-row--directory"
               style={{ paddingLeft: `${8 + depth * 14}px` }}
               onClick={() => toggle(node.path)}
+              title={node.path}
             >
               {open ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
               {open ? <FolderOpen size={14} aria-hidden="true" /> : <Folder size={14} aria-hidden="true" />}

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { ChevronDown, ChevronRight, RefreshCw } from 'lucide-react';
 
 import type {
@@ -7,7 +7,7 @@ import type {
   RuntimeUsageSummaryWithRoles
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
-import { ErrorNotice, StatusBadge } from '../config/layout.js';
+import { ErrorNotice, LoadingState, StatusBadge } from '../config/layout.js';
 import { formatCompactTokens, formatRatePercent } from './runtimeCatalog.js';
 
 interface RuntimeUsageDashboardProps {
@@ -122,7 +122,14 @@ export function RuntimeUsageDashboard({
     void chatApi
       .runtimeUsage(runtimeId, days, controller.signal)
       .then((next) => {
-        if (seq !== requestSeq.current || controller.signal.aborted) return;
+        if (
+          seq !== requestSeq.current ||
+          controller.signal.aborted ||
+          next.runtimeId !== runtimeId ||
+          next.days !== days
+        ) {
+          return;
+        }
         setSummary(next);
         setError(null);
       })
@@ -142,28 +149,41 @@ export function RuntimeUsageDashboard({
     };
   }, [days, refreshCounter, runtimeId]);
 
+  const activeSummary =
+    summary !== null && summary.runtimeId === runtimeId && summary.days === days
+      ? summary
+      : null;
+
   const buckets = useMemo(
-    () => (summary ? aggregateBuckets(summary.daily, granularity) : []),
-    [granularity, summary]
+    () => (activeSummary ? aggregateBuckets(activeSummary.daily, granularity) : []),
+    [activeSummary, granularity]
   );
 
-  const maxStackTotal = useMemo(() => {
+  // Public usage contract: totalTokens = inputTokens + outputTokens (cacheReadTokens is a subset of inputTokens).
+  const maxTotalTokens = useMemo(() => {
     let max = 0;
     for (const bucket of buckets) {
-      const stack = bucket.inputTokens + bucket.outputTokens + bucket.cacheReadTokens;
-      if (stack > max) max = stack;
+      if (bucket.totalTokens > max) max = bucket.totalTokens;
     }
     return max;
   }, [buckets]);
 
   const hasChartData =
-    summary !== null &&
-    (summary.totals.executions > 0 || summary.totals.totalTokens > 0 || maxStackTotal > 0);
+    activeSummary !== null &&
+    (activeSummary.totals.executions > 0 ||
+      activeSummary.totals.totalTokens > 0 ||
+      maxTotalTokens > 0);
 
   const modelTotalTokens = useMemo(() => {
-    if (!summary) return 0;
-    return summary.byModel.reduce((acc, row) => acc + row.totalTokens, 0);
-  }, [summary]);
+    if (!activeSummary) return 0;
+    return activeSummary.byModel.reduce((acc, row) => acc + row.totalTokens, 0);
+  }, [activeSummary]);
+
+  const barGap = buckets.length > 60 ? '1px' : buckets.length > 31 ? '2px' : '4px';
+  const barsStyle = {
+    '--bar-count': String(Math.max(1, buckets.length)),
+    '--bar-gap': barGap
+  } as CSSProperties;
 
   return (
     <section className="editorial-sheet" aria-label="用量分析看板">
@@ -222,33 +242,31 @@ export function RuntimeUsageDashboard({
             message={`用量统计读取失败：${error}`}
             onRetry={() => setRefreshCounter((count) => count + 1)}
           />
-        ) : loading && summary === null ? (
-          <p className="config-loading" role="status">
-            正在读取近 {days} 天用量统计…
-          </p>
-        ) : summary !== null ? (
+        ) : activeSummary === null ? (
+          <LoadingState label={`正在读取近 ${days} 天真实运行记录…`} />
+        ) : (
           <>
             <div className="usage-kpi-grid" aria-label="关键用量指标">
               <div className="usage-kpi">
                 <span className="usage-kpi__label">总 Token（输入 + 输出）</span>
                 <strong className="usage-kpi__value">
-                  {formatCompactTokens(summary.totals.totalTokens)}
+                  {formatCompactTokens(activeSummary.totals.totalTokens)}
                 </strong>
                 <span className="usage-kpi__sub">
-                  输入 {formatCompactTokens(summary.totals.inputTokens)} · 输出{' '}
-                  {formatCompactTokens(summary.totals.outputTokens)}
+                  输入 {formatCompactTokens(activeSummary.totals.inputTokens)} · 输出{' '}
+                  {formatCompactTokens(activeSummary.totals.outputTokens)}
                 </span>
               </div>
 
               <div className="usage-kpi">
                 <span className="usage-kpi__label">缓存命中率</span>
                 <strong className="usage-kpi__value">
-                  {formatRatePercent(summary.totals.cacheHitRate, '— / 未报告')}
+                  {formatRatePercent(activeSummary.totals.cacheHitRate, '— / 未报告')}
                 </strong>
                 <span className="usage-kpi__sub">
-                  缓存读取 {formatCompactTokens(summary.totals.cacheReadTokens)}
-                  {summary.totals.cacheWriteTokens > 0
-                    ? ` · 写入 ${formatCompactTokens(summary.totals.cacheWriteTokens)}`
+                  缓存读取 {formatCompactTokens(activeSummary.totals.cacheReadTokens)}
+                  {activeSummary.totals.cacheWriteTokens > 0
+                    ? ` · 写入 ${formatCompactTokens(activeSummary.totals.cacheWriteTokens)}`
                     : ''}
                 </span>
               </div>
@@ -256,13 +274,13 @@ export function RuntimeUsageDashboard({
               <div className="usage-kpi">
                 <span className="usage-kpi__label">执行次数与成功率</span>
                 <strong className="usage-kpi__value">
-                  {summary.totals.executions.toLocaleString()} 次
+                  {activeSummary.totals.executions.toLocaleString()} 次
                 </strong>
                 <span className="usage-kpi__sub">
-                  成功率 {formatRatePercent(summary.totals.successRate, '—')}
-                  {summary.activeExecutions > 0
-                    ? ` · 运行中 ${summary.activeExecutions}`
-                    : ` · 完成 ${summary.totals.succeeded} / 失败 ${summary.totals.failed}`}
+                  成功率 {formatRatePercent(activeSummary.totals.successRate, '—')}
+                  {activeSummary.activeExecutions > 0
+                    ? ` · 运行中 ${activeSummary.activeExecutions}`
+                    : ` · 完成 ${activeSummary.totals.succeeded} / 失败 ${activeSummary.totals.failed}`}
                 </span>
               </div>
             </div>
@@ -282,58 +300,72 @@ export function RuntimeUsageDashboard({
                     <div className="usage-chart-legend__items">
                       <span className="usage-chart-legend__item">
                         <span className="usage-swatch usage-swatch--input" aria-hidden="true" />
-                        输入
+                        未缓存输入
+                      </span>
+                      <span className="usage-chart-legend__item">
+                        <span className="usage-swatch usage-swatch--cache" aria-hidden="true" />
+                        输入（缓存读取）
                       </span>
                       <span className="usage-chart-legend__item">
                         <span className="usage-swatch usage-swatch--output" aria-hidden="true" />
                         输出
                       </span>
-                      <span className="usage-chart-legend__item">
-                        <span className="usage-swatch usage-swatch--cache" aria-hidden="true" />
-                        缓存读取
-                      </span>
                     </div>
                   </div>
                   <div
                     className="usage-bars"
+                    style={barsStyle}
                     role="img"
-                    aria-label={`近 ${days} 天 Token 趋势图，共 ${summary.totals.executions} 次执行，总计 ${formatCompactTokens(summary.totals.totalTokens)} Token`}
+                    aria-label={`近 ${days} 天 Token 趋势图，共 ${activeSummary.totals.executions} 次执行，总计 ${formatCompactTokens(activeSummary.totals.totalTokens)} Token`}
                   >
                     {buckets.map((bucket) => {
-                      const stackTotal =
-                        bucket.inputTokens + bucket.outputTokens + bucket.cacheReadTokens;
+                      const total = Math.max(0, bucket.totalTokens);
                       const heightPct =
-                        maxStackTotal > 0 && stackTotal > 0
-                          ? Math.max(4, Math.round((stackTotal / maxStackTotal) * 100))
+                        maxTotalTokens > 0 && total > 0
+                          ? Math.max(4, Math.round((total / maxTotalTokens) * 100))
                           : 0;
-                      const inputRatio = stackTotal > 0 ? (bucket.inputTokens / stackTotal) * 100 : 0;
-                      const outputRatio = stackTotal > 0 ? (bucket.outputTokens / stackTotal) * 100 : 0;
-                      const cacheRatio =
-                        stackTotal > 0 ? (bucket.cacheReadTokens / stackTotal) * 100 : 0;
-                      const tooltip = `${bucket.label}：${bucket.executions} 次执行 · 总计 ${bucket.totalTokens.toLocaleString()}（输入 ${bucket.inputTokens.toLocaleString()} / 输出 ${bucket.outputTokens.toLocaleString()} / 缓存读 ${bucket.cacheReadTokens.toLocaleString()}）`;
+                      const cachedInput = Math.min(
+                        Math.max(0, bucket.inputTokens),
+                        Math.max(0, bucket.cacheReadTokens)
+                      );
+                      const uncachedInput = Math.max(0, bucket.inputTokens - cachedInput);
+                      const output = Math.max(0, bucket.outputTokens);
+                      const segmentDenom = uncachedInput + cachedInput + output;
+                      const uncachedPct =
+                        segmentDenom > 0 ? (uncachedInput / segmentDenom) * 100 : 0;
+                      const cachedPct =
+                        segmentDenom > 0 ? (cachedInput / segmentDenom) * 100 : 0;
+                      const outputPct =
+                        segmentDenom > 0 ? (output / segmentDenom) * 100 : 0;
+                      const tooltip = `${bucket.label}：${bucket.executions} 次执行 · 总计 ${bucket.totalTokens.toLocaleString()}（输入 ${bucket.inputTokens.toLocaleString()} [含缓存读 ${bucket.cacheReadTokens.toLocaleString()}] / 输出 ${bucket.outputTokens.toLocaleString()}）`;
                       return (
                         <div className="usage-bar-col" key={bucket.key} title={tooltip}>
                           {heightPct > 0 ? (
                             <div
                               className="usage-bar-stack"
+                              data-bucket-date={bucket.key}
+                              data-height-pct={heightPct}
                               style={{ height: `${heightPct}%` }}
                             >
-                              {inputRatio > 0 ? (
+                              {uncachedPct > 0 ? (
                                 <div
                                   className="usage-bar-seg--input"
-                                  style={{ height: `${inputRatio}%` }}
+                                  data-segment="uncached-input"
+                                  style={{ height: `${uncachedPct}%` }}
                                 />
                               ) : null}
-                              {outputRatio > 0 ? (
-                                <div
-                                  className="usage-bar-seg--output"
-                                  style={{ height: `${outputRatio}%` }}
-                                />
-                              ) : null}
-                              {cacheRatio > 0 ? (
+                              {cachedPct > 0 ? (
                                 <div
                                   className="usage-bar-seg--cache"
-                                  style={{ height: `${cacheRatio}%` }}
+                                  data-segment="cached-input"
+                                  style={{ height: `${cachedPct}%` }}
+                                />
+                              ) : null}
+                              {outputPct > 0 ? (
+                                <div
+                                  className="usage-bar-seg--output"
+                                  data-segment="output"
+                                  style={{ height: `${outputPct}%` }}
                                 />
                               ) : null}
                             </div>
@@ -357,10 +389,10 @@ export function RuntimeUsageDashboard({
               )}
             </div>
           </>
-        ) : null}
+        )}
       </div>
 
-      {summary !== null ? (
+      {activeSummary !== null ? (
         <>
           <div className="editorial-sheet__section">
             <div className="usage-breakdown-head">
@@ -386,13 +418,13 @@ export function RuntimeUsageDashboard({
             </div>
 
             {breakdown === 'roles' ? (
-              summary.linkedRoles.length === 0 ? (
+              activeSummary.linkedRoles.length === 0 ? (
                 <p className="config-muted-block" role="status">
                   近 {days} 天没有智能体在此运行时产生执行或绑定。
                 </p>
               ) : (
                 <ul className="usage-breakdown-list">
-                  {summary.linkedRoles.map((role) => {
+                  {activeSummary.linkedRoles.map((role) => {
                     const sharePct =
                       role.tokenShare === null ? 0 : Math.max(0, Math.min(100, role.tokenShare * 100));
                     return (
@@ -435,13 +467,13 @@ export function RuntimeUsageDashboard({
                   })}
                 </ul>
               )
-            ) : summary.byModel.length === 0 ? (
+            ) : activeSummary.byModel.length === 0 ? (
               <p className="config-muted-block" role="status">
                 近 {days} 天暂无模型维度执行记录。
               </p>
             ) : (
               <ul className="usage-breakdown-list">
-                {summary.byModel.map((row) => {
+                {activeSummary.byModel.map((row) => {
                   const key = `${row.providerId}/${row.modelId}${row.variant ? `:${row.variant}` : ''}`;
                   const ratio = modelTotalTokens > 0 ? row.totalTokens / modelTotalTokens : null;
                   const sharePct = ratio === null ? 0 : Math.max(0, Math.min(100, ratio * 100));
@@ -489,19 +521,19 @@ export function RuntimeUsageDashboard({
                   <ChevronRight size={15} aria-hidden="true" />
                 )}
                 关联智能体
-                <small>{summary.linkedRoles.length} 个</small>
+                <small>{activeSummary.linkedRoles.length} 个</small>
               </span>
               <small>{rolesExpanded ? '收起' : '展开'}</small>
             </button>
 
             {rolesExpanded ? (
-              summary.linkedRoles.length === 0 ? (
+              activeSummary.linkedRoles.length === 0 ? (
                 <p className="config-muted-block" style={{ marginTop: 10 }} role="status">
                   尚无智能体绑定到此运行时，或在近 {days} 天内运行过。
                 </p>
               ) : (
                 <ul className="usage-breakdown-list" style={{ marginTop: 12 }}>
-                  {summary.linkedRoles.map((role) => (
+                  {activeSummary.linkedRoles.map((role) => (
                     <li key={role.roleId}>
                       <div className="usage-row__top">
                         <div className="usage-row__identity">

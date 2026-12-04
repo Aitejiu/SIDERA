@@ -45,20 +45,9 @@
 }
 
 .sidebar-brand__status {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
   color: var(--muted);
   font-size: 11px;
   line-height: 15px;
-}
-
-.sidebar-brand__dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--complete);
-  flex: 0 0 auto;
 }
 
 .sidebar-new-chat {
@@ -689,23 +678,25 @@
 }
 
 .usage-bars {
-  display: flex;
-  align-items: flex-end;
-  gap: 4px;
+  display: grid;
+  grid-template-columns: repeat(var(--bar-count, 30), minmax(0, 1fr));
+  align-items: end;
+  gap: var(--bar-gap, 4px);
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   height: 148px;
   padding: 10px 4px 0;
   border-bottom: 1px solid var(--line);
 }
 
 .usage-bar-col {
-  flex: 1 1 0;
-  min-width: 6px;
+  min-width: 0;
   height: 100%;
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
   align-items: stretch;
-  gap: 4px;
 }
 
 .usage-bar-stack {
@@ -735,7 +726,9 @@
   display: flex;
   justify-content: space-between;
   gap: 8px;
-  padding-top: 6px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 4px 0;
   color: var(--faint);
   font-size: 10px;
   font-variant-numeric: tabular-nums;

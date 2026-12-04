@@ -49,10 +49,7 @@ export function Sidebar({
         <span className="sidebar-brand__mark" aria-hidden="true">AW</span>
         <div className="sidebar-brand__text">
           <strong className="sidebar-brand__name">Agent Workbench</strong>
-          <span className="sidebar-brand__status">
-            <span className="sidebar-brand__dot" aria-hidden="true" />
-            本机引擎在线
-          </span>
+          <span className="sidebar-brand__status">本地工作台</span>
         </div>
       </div>
 

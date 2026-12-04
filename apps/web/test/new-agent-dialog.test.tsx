@@ -605,7 +605,7 @@ describe('new agent local-login flow', () => {
     await user.click(screen.getByRole('button', { name: '继续' }));
     await waitFor(() => expect(screen.getByRole('combobox', { name: '推理强度' })).toHaveValue('low'));
     expect(screen.getByText('本机 Provider 已配置，不需要 OpenAI 账号')).toBeVisible();
-    expect(screen.queryByText('改用一个工作台管理的模型 Key')).not.toBeInTheDocument();
+    expect(screen.getByText('改用一个工作台管理的模型 Key')).toBeVisible();
     await user.selectOptions(screen.getByRole('combobox', { name: '推理强度' }), 'high');
     await user.type(screen.getByRole('textbox', { name: '名称' }), 'Codex Agent');
     await user.click(screen.getByRole('button', { name: '创建智能体' }));
@@ -732,7 +732,7 @@ describe('new agent local-login flow', () => {
     expect(document.body.textContent).not.toContain('需要在终端完成官方登录');
     expect(document.querySelector('select[aria-label="推理强度"]')).toBeTruthy();
     expect(screen.getByRole('button', { name: '创建智能体' })).not.toBeDisabled();
-    expect(screen.queryByText('改用一个工作台管理的模型 Key')).not.toBeInTheDocument();
+    expect(screen.getByText('改用一个工作台管理的模型 Key')).toBeVisible();
   });
 
   it('shows Pi as a native-current runtime with model efforts and no Workbench-key mode', async () => {
@@ -1209,5 +1209,85 @@ describe('new agent local-login flow', () => {
     await user.click(screen.getByRole('button', { name: '创建智能体' }));
     await waitFor(() => expect(onCreated).toHaveBeenCalledWith(role));
     expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows Codex (openai) without native login to create an agent using a matching Workbench model credential', async () => {
+    const codexRuntime: RuntimeInstallation = {
+      ...runtime,
+      runtimeId: '88888888-1111-4111-8111-111111111111',
+      kind: 'codex',
+      executablePath: '/Users/test/.codex/bin/codex'
+    };
+    const modelKeyCredential = {
+      credentialId: '99999999-1111-4111-8111-111111111111',
+      alias: 'OpenAI Key',
+      usage: 'model-provider' as const,
+      source: 'macos_keychain' as const,
+      status: 'active' as const,
+      version: 1,
+      createdAt: '2026-12-04T00:00:00.000Z',
+      updatedAt: '2026-12-04T00:00:00.000Z'
+    };
+    api.registerRuntime.mockResolvedValue(codexRuntime);
+    api.nativeStatus.mockImplementation(async (_runtimeId: string, providerId?: string) => ({
+      runtimeId: codexRuntime.runtimeId,
+      executablePath: codexRuntime.executablePath,
+      executableVersion: 'v0.104.0',
+      checkedAt: '2026-12-04T00:00:00.000Z',
+      models: [
+        {
+          providerId: 'openai',
+          modelId: 'gpt-6.2-sol',
+          defaultEffort: 'high',
+          efforts: ['low', 'high']
+        }
+      ],
+      ...(providerId === undefined
+        ? {}
+        : {
+            auth: {
+              providerId,
+              status: 'absent' as const
+            }
+          })
+    }));
+    const user = userEvent.setup();
+    const onCreated = vi.fn();
+    render(
+      <NewAgentDialog
+        runtimes={[codexRuntime]}
+        discovery={{ observedAt: '2026-12-04T00:00:00.000Z', status: 'complete', candidates: [] }}
+        discoveryLoading={false}
+        discoveryError={null}
+        credentials={[modelKeyCredential]}
+        onClose={() => undefined}
+        onCreated={onCreated}
+        onRefreshDiscovery={() => undefined}
+        onRuntimeRegistered={() => undefined}
+        onOpenConnections={() => undefined}
+        onOpenRuntimes={() => undefined}
+        onOpenRuntimeConfigs={() => undefined}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: '继续' }));
+    await waitFor(() => expect(screen.getByText('未检测到该 Provider 的本机登录')).toBeVisible());
+    expect(screen.getByRole('button', { name: '创建智能体' })).toBeDisabled();
+    await user.click(screen.getByRole('radio', { name: '改用一个工作台管理的模型 Key' }));
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: '工作台模型凭据' }),
+      modelKeyCredential.credentialId
+    );
+    await user.type(screen.getByRole('textbox', { name: '名称' }), 'Codex Key Agent');
+    expect(screen.getByRole('button', { name: '创建智能体' })).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: '创建智能体' }));
+    await waitFor(() => expect(onCreated).toHaveBeenCalledWith(role));
+    expect(api.createRuntimeConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        runtimeId: codexRuntime.runtimeId,
+        authSource: 'workbench_credential',
+        credentialIds: [modelKeyCredential.credentialId],
+        model: { providerId: 'openai', modelId: 'gpt-6.2-sol' }
+      })
+    );
   });
 });

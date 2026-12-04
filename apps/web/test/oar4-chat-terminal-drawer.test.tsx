@@ -12,7 +12,9 @@ import type {
   RuntimeInstallation
 } from '../src/features/chat/types.js';
 import type { InteractiveTerminalSnapshot } from '../src/features/terminals/types.js';
+import { ApiError } from '../src/shared/api/client.js';
 import { Sidebar } from '../src/app/Sidebar.js';
+import { clearPendingDrawerTerminalCreates } from '../src/features/chat/ChatProjectTerminalDrawer.js';
 
 const api = vi.hoisted(() => ({
   getChat: vi.fn(),
@@ -153,6 +155,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  clearPendingDrawerTerminalCreates();
   vi.unstubAllGlobals();
   vi.clearAllMocks();
 });
@@ -178,6 +181,10 @@ describe('OAR-4 5-item sidebar, chat project terminal drawer & dynamic image gui
     expect(screen.getByRole('button', { name: '技能库' })).toBeVisible();
     expect(screen.queryByRole('button', { name: '交互终端' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '运行配置' })).not.toBeInTheDocument();
+    // OAR4-R1-08: honest static subtitle, no fabricated live online green dot or copy
+    expect(screen.getByText('本地工作台')).toBeVisible();
+    expect(screen.queryByText('本机引擎在线')).not.toBeInTheDocument();
+    expect(document.querySelector('.sidebar-brand__dot')).toBeNull();
 
     rerender(
       <Sidebar
@@ -225,11 +232,107 @@ describe('OAR-4 5-item sidebar, chat project terminal drawer & dynamic image gui
     await user.click(screen.getByRole('button', { name: '完整视图' }));
     expect(onOpenTerminal).toHaveBeenCalledWith(terminalSnapshot);
 
-    // Collapsing drawer and unmounting workspace must NEVER call POST /close
+    // Collapsing drawer and unmounting workspace must NEVER call POST /close,
+    // and closing via drawer close button restores focus to the trigger button (OAR4-R1-10)
     await user.click(screen.getByRole('button', { name: '收起项目终端抽屉' }));
     expect(screen.queryByRole('region', { name: '项目终端抽屉' })).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(trigger);
     unmount();
     expect(api.closeInteractiveTerminal).not.toHaveBeenCalled();
+  });
+
+  it('preserves pending create operationId across 409 operation_in_progress, 502, and drawer close/reopen until retry or explicit abandon (OAR4-R1-01)', async () => {
+    const user = userEvent.setup();
+    api.listInteractiveTerminals.mockResolvedValue([]);
+    api.createInteractiveTerminal
+      .mockRejectedValueOnce(new ApiError(409, 'operation_in_progress', '同一操作仍在执行中'))
+      .mockRejectedValueOnce(new ApiError(502, 'interactive_terminal_unavailable', '终端后端暂时不可用'))
+      .mockResolvedValueOnce(terminalSnapshot);
+
+    render(
+      <ChatWorkspace
+        chat={chat}
+        role={role}
+        roles={[role]}
+        configs={[config]}
+        runtimes={[codexRuntime]}
+        onChatChanged={() => undefined}
+        onArchive={async () => undefined}
+      />
+    );
+
+    await waitFor(() => expect(api.getChat).toHaveBeenCalled());
+    const trigger = screen.getByRole('button', { name: '项目终端' });
+    await user.click(trigger);
+    await waitFor(() => expect(api.listInteractiveTerminals).toHaveBeenCalledTimes(1));
+
+    await user.click(screen.getByRole('button', { name: '新建 Codex 终端' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '用原操作重试' })).toBeVisible());
+    expect(screen.getByRole('button', { name: '新建 Codex 终端' })).toBeDisabled();
+
+    const firstCall = api.createInteractiveTerminal.mock.calls[0]![0] as {
+      runtimeId: string;
+      directory: string;
+      operationId: string;
+    };
+    expect(firstCall.runtimeId).toBe(codexRuntime.runtimeId);
+    expect(firstCall.directory).toBe(chat.directory);
+    expect(firstCall.operationId).toBeTruthy();
+
+    // Retry once -> 502 keeps exact same operationId
+    await user.click(screen.getByRole('button', { name: '用原操作重试' }));
+    await waitFor(() => expect(api.createInteractiveTerminal).toHaveBeenCalledTimes(2));
+    expect(api.createInteractiveTerminal.mock.calls[1]![0]).toEqual(firstCall);
+
+    // Close drawer -> focus returns to trigger, NEVER calls POST /close
+    await user.click(screen.getByRole('button', { name: '收起项目终端抽屉' }));
+    expect(document.activeElement).toBe(trigger);
+    expect(api.closeInteractiveTerminal).not.toHaveBeenCalled();
+
+    // Reopen drawer -> unresolved state and exact operationId are restored
+    await user.click(trigger);
+    expect(await screen.findByRole('button', { name: '用原操作重试' })).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '用原操作重试' }));
+    await waitFor(() => expect(api.createInteractiveTerminal).toHaveBeenCalledTimes(3));
+    expect(api.createInteractiveTerminal.mock.calls[2]![0]).toEqual(firstCall);
+    expect(api.closeInteractiveTerminal).not.toHaveBeenCalled();
+  });
+
+  it('allocates a fresh operationId only after explicit abandon of an unresolved create', async () => {
+    const user = userEvent.setup();
+    api.listInteractiveTerminals.mockResolvedValue([]);
+    api.createInteractiveTerminal
+      .mockRejectedValueOnce(new ApiError(409, 'terminal_operation_ambiguous', '操作结果未决'))
+      .mockResolvedValueOnce(terminalSnapshot);
+
+    render(
+      <ChatWorkspace
+        chat={chat}
+        role={role}
+        roles={[role]}
+        configs={[config]}
+        runtimes={[codexRuntime]}
+        onChatChanged={() => undefined}
+        onArchive={async () => undefined}
+      />
+    );
+
+    await waitFor(() => expect(api.getChat).toHaveBeenCalled());
+    await user.click(screen.getByRole('button', { name: '项目终端' }));
+    await waitFor(() => expect(api.listInteractiveTerminals).toHaveBeenCalledTimes(1));
+
+    await user.click(screen.getByRole('button', { name: '新建 Codex 终端' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '放弃未决创建' })).toBeVisible());
+    const firstOpId = (api.createInteractiveTerminal.mock.calls[0]![0] as { operationId: string }).operationId;
+
+    await user.click(screen.getByRole('button', { name: '放弃未决创建' }));
+    expect(screen.queryByRole('button', { name: '用原操作重试' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '新建 Codex 终端' })).toBeEnabled();
+
+    await user.click(screen.getByRole('button', { name: '新建 Codex 终端' }));
+    await waitFor(() => expect(api.createInteractiveTerminal).toHaveBeenCalledTimes(2));
+    const secondOpId = (api.createInteractiveTerminal.mock.calls[1]![0] as { operationId: string }).operationId;
+    expect(secondOpId).not.toBe(firstOpId);
   });
 
   it('updates image attachment title dynamically from runtime capabilities instead of hardcoding Pi-only copy', async () => {

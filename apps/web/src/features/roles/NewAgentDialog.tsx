@@ -246,7 +246,7 @@ export function NewAgentDialog({
   const selectedModel = models.find((model) => model.modelId === modelId);
   const efforts = selectedModel?.efforts ?? [];
   const nativeOnlyRuntime =
-    runtime !== null && !supportsWorkbenchCredentialMode(runtime.kind);
+    runtime !== null && !supportsWorkbenchCredentialMode(runtime.kind, providerId || undefined);
   const eligibleCredentials = credentials.filter(
     (credential) =>
       credential.status === 'active' &&
@@ -365,7 +365,7 @@ export function NewAgentDialog({
     if (nativeOnlyRuntime && authMode !== 'native_current') {
       setAuthMode('native_current');
     }
-  }, [authMode, nativeOnlyRuntime, runtime]);
+  }, [authMode, nativeOnlyRuntime, providerId, runtime]);
 
   useEffect(() => {
     if (choiceKey !== '' && !availableChoices.some((item) => item.key === choiceKey)) {

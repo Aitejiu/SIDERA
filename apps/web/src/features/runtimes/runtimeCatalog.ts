@@ -9,8 +9,6 @@ export interface RuntimeKindMeta {
   readonly shortBadge: string;
   readonly primaryCommand: string;
   readonly credentialManagement: 'native' | 'external';
-  readonly supportsWorkbenchCredential: boolean;
-  readonly docUrl?: string;
 }
 
 interface RuntimeKindSpec {
@@ -18,101 +16,81 @@ interface RuntimeKindSpec {
   readonly shortBadge: string;
   readonly primaryCommand?: string;
   readonly credentialManagement: 'native' | 'external';
-  readonly supportsWorkbenchCredential: boolean;
-  readonly docUrl?: string;
 }
 
 const RUNTIME_KIND_SPECS: Readonly<Record<string, RuntimeKindSpec>> = {
   opencode: {
     displayName: 'OpenCode',
     shortBadge: 'OC',
-    credentialManagement: 'native',
-    supportsWorkbenchCredential: true,
-    docUrl: 'https://opencode.ai/en/docs'
+    credentialManagement: 'native'
   },
   codex: {
     displayName: 'Codex CLI',
     shortBadge: 'CX',
-    credentialManagement: 'native',
-    supportsWorkbenchCredential: false,
-    docUrl: 'https://developers.openai.com/codex/cli/'
+    credentialManagement: 'native'
   },
   claude: {
     displayName: 'Claude Code',
     shortBadge: 'CC',
-    credentialManagement: 'native',
-    supportsWorkbenchCredential: false,
-    docUrl: 'https://code.claude.com/docs/en/quickstart'
+    credentialManagement: 'native'
   },
   pi: {
     displayName: 'Pi coding agent',
     shortBadge: 'PI',
-    credentialManagement: 'native',
-    supportsWorkbenchCredential: false,
-    docUrl: 'https://github.com/earendil-works/pi'
+    credentialManagement: 'native'
   },
   antigravity: {
     displayName: 'Antigravity',
     shortBadge: 'AG',
     primaryCommand: 'agy',
-    credentialManagement: 'native',
-    supportsWorkbenchCredential: false
+    credentialManagement: 'native'
   },
   kimi: {
     displayName: 'Kimi Code',
     shortBadge: 'KM',
-    credentialManagement: 'native',
-    supportsWorkbenchCredential: false
+    credentialManagement: 'native'
   },
   grok: {
     displayName: 'Grok CLI',
     shortBadge: 'GK',
-    credentialManagement: 'native',
-    supportsWorkbenchCredential: false
+    credentialManagement: 'native'
   },
   qwen: {
     displayName: 'Qwen Code',
     shortBadge: 'QW',
-    credentialManagement: 'native',
-    supportsWorkbenchCredential: false
+    credentialManagement: 'native'
   },
   dsh: {
     displayName: 'DeepSeek CLI (dsh)',
     shortBadge: 'DS',
-    credentialManagement: 'external',
-    supportsWorkbenchCredential: false
+    credentialManagement: 'external'
   },
   factory: {
     displayName: 'Factory Droid',
     shortBadge: 'FD',
     primaryCommand: 'droid',
-    credentialManagement: 'native',
-    supportsWorkbenchCredential: false
+    credentialManagement: 'native'
   },
   qoder: {
     displayName: 'Qoder CLI',
     shortBadge: 'QD',
     primaryCommand: 'qodercli',
-    credentialManagement: 'native',
-    supportsWorkbenchCredential: false
+    credentialManagement: 'native'
   },
   codebuddy: {
     displayName: 'CodeBuddy',
     shortBadge: 'CB',
-    credentialManagement: 'native',
-    supportsWorkbenchCredential: false
+    credentialManagement: 'native'
   },
   devin: {
     displayName: 'Devin CLI',
     shortBadge: 'DV',
-    credentialManagement: 'native',
-    supportsWorkbenchCredential: false
+    credentialManagement: 'native'
   },
   bottega: {
     displayName: 'Bottega',
     shortBadge: 'BT',
-    credentialManagement: 'external',
-    supportsWorkbenchCredential: true
+    credentialManagement: 'external'
   }
 };
 
@@ -123,9 +101,7 @@ export const RUNTIME_KINDS: readonly RuntimeKindMeta[] = Object.entries(
   displayName: spec.displayName,
   shortBadge: spec.shortBadge,
   primaryCommand: spec.primaryCommand ?? kind,
-  credentialManagement: spec.credentialManagement,
-  supportsWorkbenchCredential: spec.supportsWorkbenchCredential,
-  ...(spec.docUrl === undefined ? {} : { docUrl: spec.docUrl })
+  credentialManagement: spec.credentialManagement
 }));
 
 export const DEFAULT_RUNTIME_KIND: string = RUNTIME_KINDS[0]!.kind;
@@ -134,14 +110,115 @@ const META_BY_KIND = new Map<string, RuntimeKindMeta>(
   RUNTIME_KINDS.map((entry) => [entry.kind, entry])
 );
 
-export function runtimeKindMeta(kind: string): RuntimeKindMeta | undefined {
-  return META_BY_KIND.get(kind);
-}
+const DEFAULT_KIND_PROVIDER_GO = `${DEFAULT_RUNTIME_KIND}-go`;
+
+const PI_AND_BOTTEGA_PROVIDERS: readonly string[] = [
+  'anthropic',
+  'github-copilot',
+  'ant-ling',
+  'qwen-token-plan',
+  'qwen-token-plan-cn',
+  'qwen-token-plan-individual',
+  'qwen-token-plan-individual-cn',
+  'openai',
+  'azure',
+  'nvidia',
+  'deepseek',
+  'google',
+  'gemini',
+  'google-vertex',
+  'groq',
+  'cerebras',
+  'xai',
+  'grok',
+  'typesafe',
+  'radius',
+  'openrouter',
+  'vercel-ai-gateway',
+  'zai',
+  'zai-coding-cn',
+  'mistral',
+  'minimax',
+  'minimax-cn',
+  'moonshotai',
+  'moonshot',
+  'huggingface',
+  'fireworks',
+  'together',
+  'togetherai',
+  'baseten',
+  DEFAULT_RUNTIME_KIND,
+  DEFAULT_KIND_PROVIDER_GO,
+  'kimi-coding',
+  'meta',
+  'cloudflare-workers-ai',
+  'xiaomi',
+  'xiaomi-token-plan-cn',
+  'xiaomi-token-plan-ams',
+  'xiaomi-token-plan-sgp',
+  'amazon-bedrock'
+];
+
+// Mirrors the backend OAR credentials.env secret provider mappings + aliases.
+const WORKBENCH_CREDENTIAL_PROVIDERS: ReadonlyMap<string, ReadonlySet<string>> = new Map(
+  Object.entries({
+    opencode: [
+      DEFAULT_RUNTIME_KIND,
+      DEFAULT_KIND_PROVIDER_GO,
+      'openai',
+      'anthropic',
+      'google',
+      'gemini',
+      'openrouter',
+      'deepseek',
+      'xai',
+      'grok',
+      'groq',
+      'mistral',
+      'cerebras',
+      'together',
+      'togetherai',
+      'azure',
+      'amazon-bedrock'
+    ],
+    codex: ['openai'],
+    claude: ['anthropic', 'amazon-bedrock', 'azure-foundry'],
+    pi: PI_AND_BOTTEGA_PROVIDERS,
+    antigravity: ['google', 'gemini'],
+    kimi: ['kimi'],
+    grok: ['xai', 'grok'],
+    qwen: [
+      'openai',
+      'anthropic',
+      'gemini',
+      'google',
+      'bailian',
+      'openrouter',
+      'requesty',
+      'dashscope',
+      'qwencloud',
+      'moonshot',
+      'moonshotai',
+      'idealab',
+      'modelscope',
+      'minimax',
+      'zai',
+      'deepseek',
+      'xai',
+      'grok'
+    ],
+    dsh: ['deepseek'],
+    factory: ['factory'],
+    qoder: ['qoder'],
+    codebuddy: ['codebuddy'],
+    devin: ['devin'],
+    bottega: PI_AND_BOTTEGA_PROVIDERS
+  }).map(([kind, providers]) => [kind, new Set(providers)])
+);
 
 export function runtimeDisplayName(kind: string, brand?: RuntimeBrandInfo): string {
   const catalogName = META_BY_KIND.get(kind)?.displayName;
   if (brand?.name && brand.name.trim() !== '') {
-    // Keep established friendly names for core four when brand returns short slug
     if (kind === 'codex' && brand.name.toLowerCase() === 'codex') return 'Codex CLI';
     if (kind === 'pi' && brand.name.toLowerCase() === 'pi') return 'Pi coding agent';
     return brand.name;
@@ -160,9 +237,13 @@ export function isExternalCredentialRuntime(kind: string): boolean {
   return META_BY_KIND.get(kind)?.credentialManagement === 'external';
 }
 
-export function supportsWorkbenchCredentialMode(kind: string): boolean {
-  const meta = META_BY_KIND.get(kind);
-  return meta ? meta.supportsWorkbenchCredential : true;
+export function supportsWorkbenchCredentialMode(kind: string, providerId?: string): boolean {
+  const providers = WORKBENCH_CREDENTIAL_PROVIDERS.get(kind);
+  if (providers === undefined) return true;
+  if (providerId === undefined || providerId.trim() === '') {
+    return providers.size > 0;
+  }
+  return providers.has(providerId.trim().toLowerCase());
 }
 
 /**
@@ -254,46 +335,26 @@ export function summarizeRuntimeCapabilities(runtime: RuntimeInstallation): stri
   return parts.join(' · ');
 }
 
-export interface ImageCapabilityHint {
-  readonly status: 'supported' | 'model-dependent' | 'unsupported' | 'unknown';
-  readonly message: string;
-}
-
 export function describeRuntimeImageCapability(
   runtime: RuntimeInstallation | undefined
-): ImageCapabilityHint {
+): string {
   if (runtime === undefined) {
-    return {
-      status: 'unknown',
-      message: '支持文本与 PNG 图片附件；图片是否放行按当前角色运行时与模型模态自动核验。'
-    };
+    return '支持文本与 PNG 图片附件；图片是否放行按当前角色运行时与模型模态自动核验。';
   }
   const execCap = runtime.capabilities.execution;
   const imagesConstraint = execCap?.constraints?.images;
   const displayName = runtimeDisplayName(runtime.kind, runtime.brand);
 
   if (imagesConstraint === false) {
-    return {
-      status: 'unsupported',
-      message: `${displayName} 当前安装不支持图片输入；发送 PNG 将被安全拒绝并保留草稿。`
-    };
+    return `${displayName} 当前安装不支持图片输入；发送 PNG 将被安全拒绝并保留草稿。`;
   }
   if (runtime.kind === 'pi') {
-    return {
-      status: 'model-dependent',
-      message: `${displayName} 按所选模型原生模态动态核验 PNG 图片输入；文本模型将拒绝并保留草稿。`
-    };
+    return `${displayName} 按所选模型原生模态动态核验 PNG 图片输入；文本模型将拒绝并保留草稿。`;
   }
   if (imagesConstraint === true) {
-    return {
-      status: 'supported',
-      message: `${displayName} 支持 PNG 图片输入（如所选模型不支持视觉，发送前将提示并保留草稿）。`
-    };
+    return `${displayName} 支持 PNG 图片输入（如所选模型不支持视觉，发送前将提示并保留草稿）。`;
   }
-  return {
-    status: 'unknown',
-    message: `${displayName} 图片输入能力由运行时与所选模型模态动态校验。`
-  };
+  return `${displayName} 图片输入能力由运行时与所选模型模态动态校验。`;
 }
 
 export function formatCompactTokens(value: number): string {

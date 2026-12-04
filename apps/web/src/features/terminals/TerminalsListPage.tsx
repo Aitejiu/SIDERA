@@ -73,7 +73,7 @@ function runtimeDisplayLabel(runtime: RuntimeInstallation): string {
   return `${kindLabel} · ${runtime.version || '版本未确认'}`;
 }
 
-function isAmbiguousCreateError(error: unknown): boolean {
+export function isAmbiguousCreateError(error: unknown): boolean {
   if (!(error instanceof ApiError)) return true;
   return (
     error.status >= 500 ||

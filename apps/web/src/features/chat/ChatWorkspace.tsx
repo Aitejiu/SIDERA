@@ -1869,6 +1869,7 @@ export function ChatWorkspace({
   onOpenRuntimes
 }: ChatWorkspaceProps) {
   const [terminalDrawerOpen, setTerminalDrawerOpen] = useState(false);
+  const terminalToggleRef = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
     setTerminalDrawerOpen(false);
   }, [chat.chatId]);
@@ -5494,6 +5495,7 @@ export function ChatWorkspace({
         </div>
         <div className="chat-header__actions">
           <button
+            ref={terminalToggleRef}
             type="button"
             className={`chat-terminal-trigger${terminalDrawerOpen ? ' is-open' : ''}`}
             aria-expanded={terminalDrawerOpen}
@@ -5609,9 +5611,13 @@ export function ChatWorkspace({
 
       {terminalDrawerOpen ? (
         <ChatProjectTerminalDrawer
+          chatId={data.chat.chatId}
           chatDirectory={data.chat.directory}
           runtimes={runtimes}
-          onClose={() => setTerminalDrawerOpen(false)}
+          onClose={() => {
+            setTerminalDrawerOpen(false);
+            terminalToggleRef.current?.focus();
+          }}
           {...(onOpenTerminal === undefined ? {} : { onOpenTerminalFull: onOpenTerminal })}
           {...(onOpenRuntimes === undefined ? {} : { onOpenRuntimes })}
         />
@@ -6008,7 +6014,7 @@ export function ChatWorkspace({
                 : null
         }
         roleName={role?.name ?? '这个角色'}
-        imageHint={imageCapabilityHint.message}
+        imageHint={imageCapabilityHint}
         allowLocalCommandsWhileBlocked={
           (roleSwitchIntent !== null || contextRestartIntent !== null) &&
           pendingSubmission === null

@@ -12,7 +12,9 @@ import type {
 } from '../src/features/chat/types.js';
 import {
   RUNTIME_KINDS,
-  brandIconDataUri
+  brandIconDataUri,
+  describeRuntimeImageCapability,
+  supportsWorkbenchCredentialMode
 } from '../src/features/runtimes/runtimeCatalog.js';
 
 const api = vi.hoisted(() => ({
@@ -349,5 +351,234 @@ describe('OAR-4 14-CLI runtimes catalog, safe brand SVG, multi-path & usage dash
     await waitFor(() =>
       expect(screen.getByText(/通过外部环境变量提供凭据（需要环境变量 DEEPSEEK_API_KEY）/)).toBeVisible()
     );
+  });
+
+  it('isolates model inspection state and discards late login receipts when switching installations (OAR4-R1-02)', async () => {
+    const user = userEvent.setup();
+    let resolveLoginA!: (value: { status: 'unavailable'; runtimeId: string; display: string }) => void;
+    api.nativeStatus.mockResolvedValueOnce({
+      runtimeId: opencodeA.runtimeId,
+      executablePath: opencodeA.executablePath,
+      executableVersion: opencodeA.version,
+      checkedAt: '2026-12-04T00:00:00.000Z',
+      models: [],
+      auth: { providerId: 'openai', status: 'absent' },
+      loginAction: { available: true, label: '打开官方登录' }
+    });
+    api.openRuntimeLogin.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveLoginA = resolve;
+        })
+    );
+
+    render(
+      <RuntimesPage
+        runtimes={[opencodeA, opencodeB]}
+        configs={[]}
+        credentials={[]}
+        loading={false}
+        error={null}
+        discovery={{ observedAt: '2026-12-04T00:00:00.000Z', status: 'complete', candidates: [] }}
+        discoveryLoading={false}
+        discoveryError={null}
+        onRetry={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onOpenRuntime={() => undefined}
+        onChanged={() => undefined}
+      />
+    );
+
+    // Expand details on installation A and type into ModelInspectionCard workspace directory
+    await user.click(screen.getByRole('button', { name: /安装能力、运行配置与显式模型检查/ }));
+    const dirInputA = screen.getByPlaceholderText('/absolute/project/path');
+    await user.type(dirInputA, '/tmp/only-for-install-a');
+
+    // Start native login on installation A (stays pending)
+    await user.click(screen.getByRole('button', { name: '检查账号与配额' }));
+    await user.click(await screen.findByRole('button', { name: '打开官方登录' }));
+
+    // Immediately switch to installation B before A's login resolves
+    const switcher = screen.getByRole('group', { name: '同类型多路径安装切换' });
+    await user.click(within(switcher).getByRole('button', { name: /v1\.21\.0/ }));
+    expect(screen.getByText('/usr/local/custom/opencode')).toBeVisible();
+
+    // Expand details on B -> ModelInspectionCard must NOT inherit A's workspace input
+    await user.click(screen.getByRole('button', { name: /安装能力、运行配置与显式模型检查/ }));
+    expect(screen.getByPlaceholderText('/absolute/project/path')).toHaveValue('');
+
+    // Resolve A's delayed login receipt -> B must NOT display A's notice or manual command
+    resolveLoginA({
+      status: 'unavailable',
+      runtimeId: opencodeA.runtimeId,
+      display: "'/opt/homebrew/bin/opencode' auth login"
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByText(/\/opt\/homebrew\/bin\/opencode' auth login/)).not.toBeInTheDocument();
+  });
+
+  it('shows loading state while switching usage window or runtime and discards stale out-of-order responses (OAR4-R1-04)', async () => {
+    const user = userEvent.setup();
+    let resolve90d!: (value: RuntimeUsageSummaryWithRoles) => void;
+    let resolveInstallB!: (value: RuntimeUsageSummaryWithRoles) => void;
+
+    api.runtimeUsage.mockImplementation((runtimeId: string, days: 7 | 30 | 90) => {
+      if (runtimeId === opencodeA.runtimeId && days === 30) {
+        return Promise.resolve(makeUsage(opencodeA.runtimeId, 30));
+      }
+      if (runtimeId === opencodeA.runtimeId && days === 90) {
+        return new Promise<RuntimeUsageSummaryWithRoles>((resolve) => {
+          resolve90d = resolve;
+        });
+      }
+      return new Promise<RuntimeUsageSummaryWithRoles>((resolve) => {
+        resolveInstallB = resolve;
+      });
+    });
+
+    render(
+      <RuntimesPage
+        runtimes={[opencodeA, opencodeB]}
+        configs={[]}
+        credentials={[]}
+        loading={false}
+        error={null}
+        discovery={{ observedAt: '2026-12-04T00:00:00.000Z', status: 'complete', candidates: [] }}
+        discoveryLoading={false}
+        discoveryError={null}
+        onRetry={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onOpenRuntime={() => undefined}
+        onChanged={() => undefined}
+      />
+    );
+
+    // 30d loaded -> displays 42.0K total tokens (30 * 1400)
+    await waitFor(() =>
+      expect(within(screen.getByLabelText('关键用量指标')).getByText('42.0K')).toBeVisible()
+    );
+
+    // Switch to 90d while pending -> must show loading state, NOT stale 30d KPI 42.0K
+    await user.click(screen.getByRole('button', { name: '90天' }));
+    expect(screen.getByText('正在读取近 90 天真实运行记录…')).toBeVisible();
+    expect(screen.queryByText('42.0K')).not.toBeInTheDocument();
+
+    // Switch to installation B while 90d for A is still in flight
+    const switcher = screen.getByRole('group', { name: '同类型多路径安装切换' });
+    await user.click(within(switcher).getByRole('button', { name: /v1\.21\.0/ }));
+    expect(screen.getByText('正在读取近 30 天真实运行记录…')).toBeVisible();
+
+    // Resolving A's delayed 90d response must be discarded by B
+    resolve90d(makeUsage(opencodeA.runtimeId, 90));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.getByText('正在读取近 30 天真实运行记录…')).toBeVisible();
+
+    // Resolving B's 30d response renders cleanly
+    resolveInstallB(makeUsage(opencodeB.runtimeId, 30));
+    await waitFor(() =>
+      expect(within(screen.getByLabelText('关键用量指标')).getByText('42.0K')).toBeVisible()
+    );
+  });
+
+  it('scales bar height strictly by totalTokens without double-counting cacheReadTokens (OAR4-R1-05)', async () => {
+    api.runtimeUsage.mockResolvedValue({
+      ...makeUsage(opencodeA.runtimeId, 30),
+      totals: {
+        executions: 2,
+        succeeded: 2,
+        failed: 0,
+        interrupted: 0,
+        running: 0,
+        successRate: 1,
+        inputTokens: 2500,
+        outputTokens: 500,
+        reasoningTokens: 0,
+        cacheReadTokens: 800,
+        cacheWriteTokens: 0,
+        totalTokens: 3000,
+        cacheHitRate: 0.32
+      },
+      daily: [
+        {
+          date: '2026-12-01',
+          executions: 1,
+          succeeded: 1,
+          failed: 0,
+          interrupted: 0,
+          inputTokens: 1000,
+          outputTokens: 500,
+          reasoningTokens: 0,
+          cacheReadTokens: 800,
+          cacheWriteTokens: 0,
+          totalTokens: 1500
+        },
+        {
+          date: '2026-12-02',
+          executions: 1,
+          succeeded: 1,
+          failed: 0,
+          interrupted: 0,
+          inputTokens: 1500,
+          outputTokens: 0,
+          reasoningTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          totalTokens: 1500
+        }
+      ]
+    });
+
+    render(
+      <RuntimesPage
+        runtimes={[opencodeA]}
+        configs={[]}
+        credentials={[]}
+        loading={false}
+        error={null}
+        discovery={{ observedAt: '2026-12-04T00:00:00.000Z', status: 'complete', candidates: [] }}
+        discoveryLoading={false}
+        discoveryError={null}
+        onRetry={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onOpenRuntime={() => undefined}
+        onChanged={() => undefined}
+      />
+    );
+
+    await waitFor(() =>
+      expect(document.querySelector('[data-bucket-date="2026-12-01"]')).not.toBeNull()
+    );
+    const bar1 = document.querySelector('[data-bucket-date="2026-12-01"]') as HTMLElement;
+    const bar2 = document.querySelector('[data-bucket-date="2026-12-02"]') as HTMLElement;
+    expect(bar1.getAttribute('data-height-pct')).toBe('100');
+    expect(bar2.getAttribute('data-height-pct')).toBe('100');
+
+    // Day 1 inner segments sum to 100%: uncached 200/1500, cached 800/1500, output 500/1500
+    const segUncached = bar1.querySelector('[data-segment="uncached-input"]') as HTMLElement;
+    const segCached = bar1.querySelector('[data-segment="cached-input"]') as HTMLElement;
+    const segOutput = bar1.querySelector('[data-segment="output"]') as HTMLElement;
+    const sum =
+      parseFloat(segUncached.style.height) +
+      parseFloat(segCached.style.height) +
+      parseFloat(segOutput.style.height);
+    expect(sum).toBeCloseTo(100, 3);
+    expect(parseFloat(segUncached.style.height)).toBeCloseTo((200 / 1500) * 100, 2);
+    expect(parseFloat(segCached.style.height)).toBeCloseTo((800 / 1500) * 100, 2);
+    expect(parseFloat(segOutput.style.height)).toBeCloseTo((500 / 1500) * 100, 2);
+  });
+
+  it('matches OAR workbench credential providers per (kind, providerId) and returns direct image capability text (OAR4-R1-03 + ablation)', () => {
+    expect(supportsWorkbenchCredentialMode('codex', 'openai')).toBe(true);
+    expect(supportsWorkbenchCredentialMode('codex', 'wbfixture')).toBe(false);
+    expect(supportsWorkbenchCredentialMode('claude', 'anthropic')).toBe(true);
+    expect(supportsWorkbenchCredentialMode('claude', 'amazon-bedrock')).toBe(true);
+    expect(supportsWorkbenchCredentialMode('pi', 'openrouter')).toBe(true);
+    expect(supportsWorkbenchCredentialMode('pi', 'workbench-probe')).toBe(false);
+    expect(supportsWorkbenchCredentialMode('dsh', 'deepseek')).toBe(true);
+    expect(supportsWorkbenchCredentialMode('antigravity', 'gemini')).toBe(true);
+    expect(supportsWorkbenchCredentialMode('grok', 'xai')).toBe(true);
+    expect(supportsWorkbenchCredentialMode('kimi', 'kimi')).toBe(true);
+    expect(typeof describeRuntimeImageCapability(opencodeA)).toBe('string');
+    expect(describeRuntimeImageCapability(dshRuntime)).toContain('不支持图片输入');
   });
 });
