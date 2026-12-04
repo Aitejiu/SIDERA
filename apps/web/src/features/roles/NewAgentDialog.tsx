@@ -180,7 +180,6 @@ export function NewAgentDialog({
   const inspectSequence = useRef(0);
   const choiceSequence = useRef(0);
   const currentRuntimeId = useRef<string | null>(null);
-  const currentChoiceKey = useRef<string>('');
   const currentProviderId = useRef<string>('');
   const autoPreselectSuppressed = useRef(false);
   const hydratedDraftSelectionRef = useRef(false);
@@ -225,7 +224,6 @@ export function NewAgentDialog({
   const choice = availableChoices.find((item) => item.key === choiceKey);
   const selectedBrandGroup =
     choice === undefined ? undefined : brandGroups.find((group) => group.kind === choice.kind);
-  currentChoiceKey.current = choice?.key ?? '';
   currentProviderId.current = providerId;
 
   const models = useMemo(
@@ -396,7 +394,6 @@ export function NewAgentDialog({
       if (busy) return;
       const selectSeq = ++choiceSequence.current;
       inspectSequence.current += 1;
-      currentChoiceKey.current = targetChoice.key;
       activatedKeyRef.current = targetChoice.key;
       setChoiceKey(targetChoice.key);
       setRegisteringChoice(true);
@@ -624,6 +621,10 @@ export function NewAgentDialog({
       nameInputRef.current?.focus();
       return;
     }
+    if (startChat && instructions.trim() === '') {
+      setError('填写系统指令后才能直接开始对话；留空可先点击「仅创建」保存为草稿。');
+      return;
+    }
     if (providerId === '' || modelId === '' || statusLoading || registeringChoice) {
       setError('需要等待所选 Runtime 检查完成并选择一个可用模型。');
       return;
@@ -785,6 +786,8 @@ export function NewAgentDialog({
     providerId !== '' &&
     modelId !== '' &&
     authReady;
+  const hasInstructions = instructions.trim() !== '';
+  const canCreateAndChat = canSubmit && hasInstructions;
 
   const previewBrandName =
     selectedBrandGroup?.displayName ??
@@ -918,6 +921,11 @@ export function NewAgentDialog({
                   rows={3}
                   onChange={(event) => setInstructions(event.target.value)}
                 />
+                {!hasInstructions ? (
+                  <small className="create-instructions-hint" role="status">
+                    填写系统指令后即可创建并直接开始对话；留空可先点「仅创建」保存草稿。
+                  </small>
+                ) : null}
               </label>
             </section>
 
@@ -1150,7 +1158,7 @@ export function NewAgentDialog({
                           {!nativeOnlyRuntime ? (
                             <button
                               type="button"
-                              className="config-link"
+                              className="create-account-bar__switch"
                               disabled={busy || writeUncertain !== null}
                               onClick={() =>
                                 setAuthMode((mode) =>
@@ -1347,7 +1355,12 @@ export function NewAgentDialog({
             type="button"
             className="primary-button"
             onClick={() => void submit(true)}
-            disabled={!canSubmit}
+            disabled={!canCreateAndChat}
+            title={
+              !hasInstructions
+                ? '填写系统指令后即可创建并直接开始对话；留空可先点「仅创建」保存草稿'
+                : undefined
+            }
           >
             <MessageSquare size={14} aria-hidden="true" />
             {busy && submitMode === 'chat' ? '正在创建并打开对话…' : '创建并开始对话'}

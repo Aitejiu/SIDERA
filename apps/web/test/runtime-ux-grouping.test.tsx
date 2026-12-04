@@ -25,7 +25,9 @@ const api = vi.hoisted(() => ({
   registerRuntime: vi.fn(),
   nativeStatus: vi.fn(),
   resolveRole: vi.fn(),
+  createRuntimeConfig: vi.fn(),
   updateRuntimeConfig: vi.fn(),
+  updateRole: vi.fn(),
   getRuntimeConfig: vi.fn(),
   listChats: vi.fn(),
   listRoles: vi.fn()
@@ -42,7 +44,9 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
       registerRuntime: api.registerRuntime,
       nativeStatus: api.nativeStatus,
       resolveRole: api.resolveRole,
+      createRuntimeConfig: api.createRuntimeConfig,
       updateRuntimeConfig: api.updateRuntimeConfig,
+      updateRole: api.updateRole,
       getRuntimeConfig: api.getRuntimeConfig,
       listChats: api.listChats,
       listRoles: api.listRoles
@@ -580,15 +584,23 @@ describe('RUX-2 /connections Provider alignment, NewAgentDialog filtering & Role
       missing: [],
       runnable: true
     };
-    const updatedCfg: RuntimeConfigSummary = {
+    const clonedCfg: RuntimeConfigSummary = {
       ...cfg,
+      runtimeConfigId: 'cfg-cloned-1',
       runtimeId: opencodeBrewNew.runtimeId,
-      revision: 4
+      revision: 1
+    };
+    const updatedRole: RoleSummary = {
+      ...role,
+      runtimeConfigId: clonedCfg.runtimeConfigId,
+      revision: 2
     };
     api.listChats.mockResolvedValue([]);
     api.listRoles.mockResolvedValue([role]);
     api.getRuntimeConfig.mockResolvedValue(cfg);
-    api.updateRuntimeConfig.mockResolvedValue(updatedCfg);
+    api.createRuntimeConfig.mockResolvedValue(clonedCfg);
+    api.updateRole.mockResolvedValue(updatedRole);
+    const onChanged = vi.fn();
     const onConfigChanged = vi.fn();
 
     render(
@@ -598,7 +610,7 @@ describe('RUX-2 /connections Provider alignment, NewAgentDialog filtering & Role
         runtimes={[opencodeDesktopOld, opencodeBrewNew]}
         runtimePreferences={{}}
         credentials={[]}
-        onChanged={() => undefined}
+        onChanged={onChanged}
         onConfigChanged={onConfigChanged}
       />
     );
@@ -610,10 +622,19 @@ describe('RUX-2 /connections Provider alignment, NewAgentDialog filtering & Role
     await waitFor(() => expect(upgradeBtn).toBeEnabled());
     await user.click(upgradeBtn);
     await waitFor(() =>
-      expect(api.updateRuntimeConfig).toHaveBeenCalledWith('cfg-1', 3, {
-        runtimeId: opencodeBrewNew.runtimeId
+      expect(api.createRuntimeConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          runtimeId: opencodeBrewNew.runtimeId
+        })
+      )
+    );
+    expect(api.updateRuntimeConfig).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(api.updateRole).toHaveBeenCalledWith(role.roleId, role.revision, {
+        runtimeConfigId: clonedCfg.runtimeConfigId
       })
     );
-    expect(onConfigChanged).toHaveBeenCalledWith(updatedCfg);
+    expect(onConfigChanged).toHaveBeenCalledWith(clonedCfg);
+    expect(onChanged).toHaveBeenCalledWith(updatedRole);
   });
 });

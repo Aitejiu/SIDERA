@@ -53,6 +53,17 @@ type Field =
   | 'model'
   | 'thinking';
 
+type PrimaryAuthMode = 'native_current' | 'workbench_credential' | 'legacy';
+
+const PRIMARY_FIELDS: readonly Field[] = ['runtime', 'primaryModel', 'primaryThinking', 'auth'];
+const ADVANCED_FIELDS: readonly Field[] = ['runtimeConfigId', 'model', 'thinking'];
+
+interface PendingCreatedConfigReceipt {
+  readonly configId: string;
+  readonly configName: string;
+  readonly intent: string;
+}
+
 interface RoleSettingsDraft {
   readonly name: string;
   readonly description: string;
@@ -60,8 +71,12 @@ interface RoleSettingsDraft {
   readonly selectedProviderId: string;
   readonly selectedModelId: string;
   readonly selectedEffort: string;
-  readonly selectedAuthSource: 'native_current' | 'workbench_credential';
+  readonly selectedAuthSource: PrimaryAuthMode;
   readonly selectedCredentialId: string;
+  readonly manualFallbackDirtyForRuntimeId?: string | null;
+  readonly pendingCreatedConfigId?: string;
+  readonly pendingCreatedConfigName?: string;
+  readonly pendingIntent?: string;
   readonly configSelection: string;
   readonly modelOverride: boolean;
   readonly providerId: string;
@@ -129,6 +144,18 @@ async function checkRoleIdleLive(roleId: string): Promise<'idle' | 'busy' | 'unc
   }
 }
 
+function hasLegacyCredentials(config: RuntimeConfigSummary | undefined | null): boolean {
+  return config !== undefined && config !== null && config.authSource === undefined && config.credentialIds.length > 0;
+}
+
+function configUsesCredentials(config: RuntimeConfigSummary | undefined | null): boolean {
+  return (
+    config !== undefined &&
+    config !== null &&
+    (config.authSource === 'workbench_credential' || config.credentialIds.length > 0)
+  );
+}
+
 function formFromRoleAndConfig(
   role: RoleSummary,
   savedConfig: RuntimeConfigSummary | undefined
@@ -140,6 +167,12 @@ function formFromRoleAndConfig(
     savedConfig?.thinking?.variant ??
     savedConfig?.nativeDefaults?.thinking?.variant ??
     '';
+  const selectedAuthSource: PrimaryAuthMode =
+    savedConfig?.authSource === 'workbench_credential'
+      ? 'workbench_credential'
+      : hasLegacyCredentials(savedConfig)
+        ? 'legacy'
+        : 'native_current';
   return {
     name: role.name,
     description: role.description,
@@ -147,10 +180,7 @@ function formFromRoleAndConfig(
     selectedProviderId: effectiveModel?.providerId ?? '',
     selectedModelId: effectiveModel?.modelId ?? '',
     selectedEffort: effectiveThinking,
-    selectedAuthSource:
-      savedConfig?.authSource === 'workbench_credential'
-        ? ('workbench_credential' as const)
-        : ('native_current' as const),
+    selectedAuthSource,
     selectedCredentialId: savedConfig?.credentialIds[0] ?? '',
     configSelection: role.runtimeConfigId ?? '',
     modelOverride: role.model !== undefined,
@@ -226,10 +256,23 @@ export function RoleSettings({
   const [selectedProviderId, setSelectedProviderId] = useState(initial.selectedProviderId);
   const [selectedModelId, setSelectedModelId] = useState(initial.selectedModelId);
   const [selectedEffort, setSelectedEffort] = useState(initial.selectedEffort);
-  const [selectedAuthSource, setSelectedAuthSource] = useState<
-    'native_current' | 'workbench_credential'
-  >(initial.selectedAuthSource);
+  const [selectedAuthSource, setSelectedAuthSource] = useState<PrimaryAuthMode>(
+    initial.selectedAuthSource
+  );
   const [selectedCredentialId, setSelectedCredentialId] = useState(initial.selectedCredentialId);
+  const [manualFallbackDirtyForRuntimeId, setManualFallbackDirtyForRuntimeId] = useState<
+    string | null
+  >(stored?.manualFallbackDirtyForRuntimeId ?? null);
+  const [pendingCreatedConfig, setPendingCreatedConfig] =
+    useState<PendingCreatedConfigReceipt | null>(() =>
+      stored?.pendingCreatedConfigId && stored.pendingIntent
+        ? {
+            configId: stored.pendingCreatedConfigId,
+            configName: stored.pendingCreatedConfigName ?? stored.pendingCreatedConfigId,
+            intent: stored.pendingIntent
+          }
+        : null
+    );
 
   const [configSelection, setConfigSelection] = useState(initial.configSelection);
   const [modelOverride, setModelOverride] = useState(initial.modelOverride);
@@ -257,6 +300,9 @@ export function RoleSettings({
 
   const idleCheckSeqRef = useRef(0);
   const statusSeqRef = useRef(0);
+  const pendingAutoSelectRef = useRef<{ readonly runtimeId: string; readonly kind: string } | null>(
+    null
+  );
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -264,6 +310,7 @@ export function RoleSettings({
       mountedRef.current = false;
       idleCheckSeqRef.current += 1;
       statusSeqRef.current += 1;
+      setNativeLoading(false);
     };
   }, []);
 
@@ -291,14 +338,39 @@ export function RoleSettings({
   latest.current = form;
   const dirtyList = Array.from(dirty);
 
-  const saveDraft = (nextDirty: ReadonlySet<Field>, values = form) => {
+  const saveDraft = (
+    nextDirty: ReadonlySet<Field>,
+    values = form,
+    extras?: {
+      readonly manualFallbackDirtyForRuntimeId?: string | null;
+      readonly pendingCreatedConfig?: PendingCreatedConfigReceipt | null;
+    }
+  ) => {
     const list = Array.from(nextDirty);
-    if (list.length === 0) clearDraft(key);
-    else
-      writeDraft(key, {
-        ...values,
-        dirty: list
-      } satisfies RoleSettingsDraft);
+    const nextFallbackRuntime =
+      extras && 'manualFallbackDirtyForRuntimeId' in extras
+        ? extras.manualFallbackDirtyForRuntimeId ?? null
+        : manualFallbackDirtyForRuntimeId;
+    const nextPending =
+      extras && 'pendingCreatedConfig' in extras
+        ? extras.pendingCreatedConfig ?? null
+        : pendingCreatedConfig;
+    if (list.length === 0 && nextPending === null) {
+      clearDraft(key);
+      return;
+    }
+    writeDraft(key, {
+      ...values,
+      manualFallbackDirtyForRuntimeId: nextFallbackRuntime,
+      ...(nextPending === null
+        ? {}
+        : {
+            pendingCreatedConfigId: nextPending.configId,
+            pendingCreatedConfigName: nextPending.configName,
+            pendingIntent: nextPending.intent
+          }),
+      dirty: list
+    } satisfies RoleSettingsDraft);
   };
 
   useEffect(() => {
@@ -363,6 +435,7 @@ export function RoleSettings({
 
         let effectiveProvider = options?.providerHint ?? latest.current.selectedProviderId;
         if (options?.autoSelectDefault === true) {
+          pendingAutoSelectRef.current = null;
           const picked = pickDefaultRuntimeModel(result.models);
           effectiveProvider = picked.providerId;
           const nextModelId = picked.model?.modelId ?? '';
@@ -373,9 +446,13 @@ export function RoleSettings({
           const supportsCred =
             nextKind === undefined ||
             supportsWorkbenchCredentialMode(nextKind, effectiveProvider || undefined);
-          const nextAuthSource = supportsCred
-            ? latest.current.selectedAuthSource
-            : 'native_current';
+          // Preserve legacy mode so R1-03 compatibility checks run cleanly at save time.
+          const nextAuthSource: PrimaryAuthMode =
+            latest.current.selectedAuthSource === 'legacy'
+              ? 'legacy'
+              : supportsCred
+                ? latest.current.selectedAuthSource
+                : 'native_current';
           const eligibleCreds = filterCredentialsForProvider(
             credentials.filter((c) => c.source !== 'native_account'),
             effectiveProvider
@@ -384,30 +461,40 @@ export function RoleSettings({
             nextAuthSource === 'workbench_credential' &&
             eligibleCreds.some((c) => c.credentialId === latest.current.selectedCredentialId)
               ? latest.current.selectedCredentialId
-              : '';
+              : nextAuthSource === 'legacy'
+                ? latest.current.selectedCredentialId
+                : '';
 
           setSelectedProviderId(effectiveProvider);
           setSelectedModelId(nextModelId);
           setSelectedEffort(nextEffort);
           setSelectedAuthSource(nextAuthSource);
           setSelectedCredentialId(nextCredId);
+          setManualFallbackDirtyForRuntimeId(null);
           setDirty((prev) => {
             const next = new Set(prev);
             next.add('runtime');
             next.add('primaryModel');
             next.add('primaryThinking');
-            if (!supportsCred || nextCredId !== latest.current.selectedCredentialId) {
+            if (
+              latest.current.selectedAuthSource !== 'legacy' &&
+              (!supportsCred || nextCredId !== latest.current.selectedCredentialId)
+            ) {
               next.add('auth');
             }
-            saveDraft(next, {
-              ...latest.current,
-              selectedRuntimeId: targetRuntimeId,
-              selectedProviderId: effectiveProvider,
-              selectedModelId: nextModelId,
-              selectedEffort: nextEffort,
-              selectedAuthSource: nextAuthSource,
-              selectedCredentialId: nextCredId
-            });
+            saveDraft(
+              next,
+              {
+                ...latest.current,
+                selectedRuntimeId: targetRuntimeId,
+                selectedProviderId: effectiveProvider,
+                selectedModelId: nextModelId,
+                selectedEffort: nextEffort,
+                selectedAuthSource: nextAuthSource,
+                selectedCredentialId: nextCredId
+              },
+              { manualFallbackDirtyForRuntimeId: null }
+            );
             return next;
           });
         } else if (
@@ -444,8 +531,7 @@ export function RoleSettings({
     [credentials, runtimes]
   );
 
-  // Automatically fetch native models & auth for the selected runtime whenever it changes on mount or save.
-  const initialLoadedRuntimeRef = useRef<string>('');
+  // Automatically fetch native models & auth whenever selectedRuntimeId or runtimes change (StrictMode-safe).
   useEffect(() => {
     if (selectedRuntimeId === '' || !runtimes.some((r) => r.runtimeId === selectedRuntimeId)) {
       setNativeStatus(null);
@@ -453,12 +539,22 @@ export function RoleSettings({
       setNativeError(null);
       return;
     }
-    if (initialLoadedRuntimeRef.current === selectedRuntimeId) return;
-    initialLoadedRuntimeRef.current = selectedRuntimeId;
-    void loadNativeCatalog(selectedRuntimeId, {
-      providerHint: selectedProviderId || undefined,
-      autoSelectDefault: false
-    });
+    const pendingAuto = pendingAutoSelectRef.current;
+    if (pendingAuto !== null && pendingAuto.runtimeId === selectedRuntimeId) {
+      void loadNativeCatalog(selectedRuntimeId, {
+        autoSelectDefault: true,
+        nextKind: pendingAuto.kind
+      });
+    } else {
+      void loadNativeCatalog(selectedRuntimeId, {
+        providerHint: latest.current.selectedProviderId || undefined,
+        autoSelectDefault: false
+      });
+    }
+    return () => {
+      statusSeqRef.current += 1;
+      setNativeLoading(false);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runtimes, selectedRuntimeId]);
 
@@ -561,30 +657,94 @@ export function RoleSettings({
     savedConfig?.runtimeConfigId
   ]);
 
-  const hasPrimaryRuntimeModelDirty =
-    dirty.has('runtime') ||
-    dirty.has('primaryModel') ||
-    dirty.has('primaryThinking') ||
-    dirty.has('auth');
+  const hasPrimaryRuntimeModelDirty = PRIMARY_FIELDS.some((field) => dirty.has(field));
+  const hasPrimaryCatalogDirty =
+    dirty.has('runtime') || dirty.has('primaryModel') || dirty.has('primaryThinking');
+  const hasAdvancedConfigDirty = ADVANCED_FIELDS.some((field) => dirty.has(field));
+  const hasPrimaryAdvancedConflict = hasPrimaryRuntimeModelDirty && hasAdvancedConfigDirty;
 
   const changeConfig = (next: string) => {
     bumpObjectEditVersion(key);
     setConfigSelection(next);
     setConfigNoticeFor(null);
     const nextDirty = new Set(dirty).add('runtimeConfigId');
-    nextDirty.delete('runtime');
-    nextDirty.delete('primaryModel');
-    nextDirty.delete('primaryThinking');
-    nextDirty.delete('auth');
     setDirty(nextDirty);
     saveDraft(nextDirty, { ...form, configSelection: next });
+  };
+
+  const discardAdvancedChanges = () => {
+    bumpObjectEditVersion(key);
+    const baseline = formFromRoleAndConfig(role, savedConfig);
+    setConfigSelection(baseline.configSelection);
+    setModelOverride(baseline.modelOverride);
+    setProviderId(baseline.providerId);
+    setModelId(baseline.modelId);
+    setVariant(baseline.variant);
+    setThinkingOverride(baseline.thinkingOverride);
+    setThinkingVariant(baseline.thinkingVariant);
+    setConfigNoticeFor(null);
+    const nextDirty = new Set(dirty);
+    for (const field of ADVANCED_FIELDS) nextDirty.delete(field);
+    setDirty(nextDirty);
+    setError(null);
+    saveDraft(nextDirty, {
+      ...form,
+      configSelection: baseline.configSelection,
+      modelOverride: baseline.modelOverride,
+      providerId: baseline.providerId,
+      modelId: baseline.modelId,
+      variant: baseline.variant,
+      thinkingOverride: baseline.thinkingOverride,
+      thinkingVariant: baseline.thinkingVariant
+    });
+  };
+
+  const discardPrimaryChanges = () => {
+    bumpObjectEditVersion(key);
+    const baseline = formFromRoleAndConfig(role, savedConfig);
+    pendingAutoSelectRef.current = null;
+    setSelectedRuntimeId(baseline.selectedRuntimeId);
+    setSelectedProviderId(baseline.selectedProviderId);
+    setSelectedModelId(baseline.selectedModelId);
+    setSelectedEffort(baseline.selectedEffort);
+    setSelectedAuthSource(baseline.selectedAuthSource);
+    setSelectedCredentialId(baseline.selectedCredentialId);
+    setManualFallbackOpen(false);
+    setManualFallbackDirtyForRuntimeId(null);
+    setPendingCreatedConfig(null);
+    const nextDirty = new Set(dirty);
+    for (const field of PRIMARY_FIELDS) nextDirty.delete(field);
+    setDirty(nextDirty);
+    setError(null);
+    saveDraft(
+      nextDirty,
+      {
+        ...form,
+        selectedRuntimeId: baseline.selectedRuntimeId,
+        selectedProviderId: baseline.selectedProviderId,
+        selectedModelId: baseline.selectedModelId,
+        selectedEffort: baseline.selectedEffort,
+        selectedAuthSource: baseline.selectedAuthSource,
+        selectedCredentialId: baseline.selectedCredentialId
+      },
+      { manualFallbackDirtyForRuntimeId: null, pendingCreatedConfig: null }
+    );
   };
 
   const handleSelectRuntimeBrand = (nextRuntimeId: string, nextKind: string) => {
     if (nextRuntimeId === selectedRuntimeId) return;
     bumpObjectEditVersion(key);
-    initialLoadedRuntimeRef.current = nextRuntimeId;
+    // R1-02: Immediately invalidate stale model/provider/effort/status before probing the new runtime.
+    pendingAutoSelectRef.current = { runtimeId: nextRuntimeId, kind: nextKind };
     setSelectedRuntimeId(nextRuntimeId);
+    setSelectedProviderId('');
+    setSelectedModelId('');
+    setSelectedEffort('');
+    setNativeStatus(null);
+    setNativeError(null);
+    setNativeLoading(true);
+    setManualFallbackOpen(false);
+    setManualFallbackDirtyForRuntimeId(null);
     setError(null);
     setNotice(null);
     const nextDirty = new Set(dirty);
@@ -592,8 +752,17 @@ export function RoleSettings({
     nextDirty.add('primaryModel');
     nextDirty.add('primaryThinking');
     setDirty(nextDirty);
-    saveDraft(nextDirty, { ...form, selectedRuntimeId: nextRuntimeId });
-    void loadNativeCatalog(nextRuntimeId, { autoSelectDefault: true, nextKind });
+    saveDraft(
+      nextDirty,
+      {
+        ...form,
+        selectedRuntimeId: nextRuntimeId,
+        selectedProviderId: '',
+        selectedModelId: '',
+        selectedEffort: ''
+      },
+      { manualFallbackDirtyForRuntimeId: null }
+    );
   };
 
   const handleSelectPrimaryProvider = (nextProvider: string) => {
@@ -604,7 +773,12 @@ export function RoleSettings({
     const supportsCred =
       activeRuntime === undefined ||
       supportsWorkbenchCredentialMode(activeRuntime.kind, nextProvider || undefined);
-    const nextAuthSource = supportsCred ? selectedAuthSource : 'native_current';
+    const nextAuthSource: PrimaryAuthMode =
+      selectedAuthSource === 'legacy'
+        ? 'legacy'
+        : supportsCred
+          ? selectedAuthSource
+          : 'native_current';
     const nextCreds = filterCredentialsForProvider(
       credentials.filter((c) => c.source !== 'native_account'),
       nextProvider
@@ -613,28 +787,38 @@ export function RoleSettings({
       nextAuthSource === 'workbench_credential' &&
       nextCreds.some((c) => c.credentialId === selectedCredentialId)
         ? selectedCredentialId
-        : '';
+        : nextAuthSource === 'legacy'
+          ? selectedCredentialId
+          : '';
 
     setSelectedProviderId(nextProvider);
     setSelectedModelId(nextModelId);
     setSelectedEffort(nextEffort);
     setSelectedAuthSource(nextAuthSource);
     setSelectedCredentialId(nextCredId);
+    setManualFallbackDirtyForRuntimeId(null);
     const nextDirty = new Set(dirty);
     nextDirty.add('primaryModel');
     nextDirty.add('primaryThinking');
-    if (nextAuthSource !== selectedAuthSource || nextCredId !== selectedCredentialId) {
+    if (
+      selectedAuthSource !== 'legacy' &&
+      (nextAuthSource !== selectedAuthSource || nextCredId !== selectedCredentialId)
+    ) {
       nextDirty.add('auth');
     }
     setDirty(nextDirty);
-    saveDraft(nextDirty, {
-      ...form,
-      selectedProviderId: nextProvider,
-      selectedModelId: nextModelId,
-      selectedEffort: nextEffort,
-      selectedAuthSource: nextAuthSource,
-      selectedCredentialId: nextCredId
-    });
+    saveDraft(
+      nextDirty,
+      {
+        ...form,
+        selectedProviderId: nextProvider,
+        selectedModelId: nextModelId,
+        selectedEffort: nextEffort,
+        selectedAuthSource: nextAuthSource,
+        selectedCredentialId: nextCredId
+      },
+      { manualFallbackDirtyForRuntimeId: null }
+    );
     if (selectedRuntimeId !== '') {
       void loadNativeCatalog(selectedRuntimeId, {
         providerHint: nextProvider,
@@ -649,18 +833,23 @@ export function RoleSettings({
     setSelectedProviderId(nextModel.providerId);
     setSelectedModelId(nextModel.modelId);
     setSelectedEffort(nextEffort);
+    setManualFallbackDirtyForRuntimeId(null);
     const nextDirty = new Set(dirty);
     nextDirty.add('primaryModel');
     if (nextEffort !== selectedEffort) {
       nextDirty.add('primaryThinking');
     }
     setDirty(nextDirty);
-    saveDraft(nextDirty, {
-      ...form,
-      selectedProviderId: nextModel.providerId,
-      selectedModelId: nextModel.modelId,
-      selectedEffort: nextEffort
-    });
+    saveDraft(
+      nextDirty,
+      {
+        ...form,
+        selectedProviderId: nextModel.providerId,
+        selectedModelId: nextModel.modelId,
+        selectedEffort: nextEffort
+      },
+      { manualFallbackDirtyForRuntimeId: null }
+    );
   };
 
   const handleSelectPrimaryEffort = (nextEffort: string) => {
@@ -672,35 +861,81 @@ export function RoleSettings({
   };
 
   const save = async () => {
-    if (busy || dirty.size === 0) return;
+    if (busy || dirty.size === 0 || role.archived) return;
 
-    // Path 1: Primary Runtime / Model / Thinking / Auth mutation (two-stage verification + shared isolation)
+    // R1-06: Block ambiguous mixed edits across primary Runtime/Model form and advanced overrides.
+    if (hasPrimaryAdvancedConflict) {
+      setError('主表单（运行时与模型）与高级选项同时存在未保存修改，请先放弃其中一侧修改后再保存。');
+      return;
+    }
+
+    // Path 1: Primary Runtime / Model / Thinking / Auth mutation
+    // R1-01 (Main architectural decision): Always create a dedicated RuntimeConfig and optimistically rebind this role.
     if (hasPrimaryRuntimeModelDirty) {
       if (selectedRuntimeId === '' || activeRuntime === undefined) {
         setError('请先选择一个已登记的 Runtime 安装。');
         return;
       }
-      const trimmedProvider = selectedProviderId.trim();
-      const trimmedModel = selectedModelId.trim();
-      if (trimmedProvider === '' || trimmedModel === '') {
-        setError('请选择或填写有效的 Provider 与模型。');
+
+      // R1-02: Never save while catalog is loading or with stale/unverified values from a previous runtime.
+      if (hasPrimaryCatalogDirty && nativeLoading) {
+        setError('正在加载当前 Runtime 的模型目录，请等待加载完成后再保存。');
         return;
       }
 
-      const authOrCredModified =
+      const trimmedProvider = selectedProviderId.trim();
+      const trimmedModel = selectedModelId.trim();
+      const trimmedEffort = selectedEffort.trim();
+      if (trimmedProvider === '' || trimmedModel === '') {
+        setError('请选择或填写当前 Runtime 有效的 Provider 与模型。');
+        return;
+      }
+
+      if (hasPrimaryCatalogDirty) {
+        const verifiedCatalogModel =
+          nativeStatus !== null && nativeStatus.runtimeId === selectedRuntimeId
+            ? nativeStatus.models.find(
+                (item) => item.providerId === trimmedProvider && item.modelId === trimmedModel
+              )
+            : undefined;
+        const catalogEffortValid =
+          verifiedCatalogModel !== undefined &&
+          (trimmedEffort === '' ||
+            (verifiedCatalogModel.efforts ?? []).includes(trimmedEffort));
+        const catalogUnavailableForTarget =
+          nativeError !== null ||
+          (nativeStatus !== null &&
+            nativeStatus.runtimeId === selectedRuntimeId &&
+            nativeStatus.models.length === 0);
+        const explicitManualFallbackValid =
+          catalogUnavailableForTarget &&
+          manualFallbackDirtyForRuntimeId === selectedRuntimeId;
+        if (!catalogEffortValid && !explicitManualFallbackValid) {
+          setError(
+            catalogUnavailableForTarget
+              ? '当前 Runtime 模型目录不可用；请展开「手动填写模型 / 思考」并显式填写目标 Provider 与模型后再保存。'
+              : '所选模型或思考强度尚未匹配当前 Runtime 的实时目录；请等待目录核对或重新选择。'
+          );
+          return;
+        }
+      }
+
+      // R1-03: Fail-closed whenever credentials are involved (including legacy authSource===undefined with credentialIds).
+      const involvesCredentials =
         dirty.has('auth') ||
         selectedAuthSource === 'workbench_credential' ||
-        (savedConfig?.authSource === 'workbench_credential' &&
-          (dirty.has('runtime') || dirty.has('primaryModel')));
-      if (authOrCredModified && credentialsLoading) {
+        selectedAuthSource === 'legacy' ||
+        configUsesCredentials(savedConfig);
+      if (involvesCredentials && credentialsLoading) {
         setError('凭据元数据仍在加载，已阻止凭据相关保存；请稍候再试。');
         return;
       }
-      if (authOrCredModified && credentialsError !== null) {
-        setError('凭据元数据读取失败，已阻止修改凭据配置；请先恢复连接目录后再试。');
+      if (involvesCredentials && credentialsError !== null) {
+        setError('凭据元数据读取失败，已阻止凭据相关保存；请先恢复连接目录后再试。');
         return;
       }
       if (
+        dirty.has('auth') &&
         selectedAuthSource === 'workbench_credential' &&
         !supportsWorkbenchCredentialMode(activeRuntime.kind, trimmedProvider)
       ) {
@@ -708,6 +943,7 @@ export function RoleSettings({
         return;
       }
       if (
+        dirty.has('auth') &&
         selectedAuthSource === 'workbench_credential' &&
         selectedPrimaryCredential === undefined
       ) {
@@ -725,28 +961,30 @@ export function RoleSettings({
       setError(null);
       setNotice(null);
       try {
-        // Stage 1: Slow live idle verification first
+        // Stage 1: Frontend best-effort UX idle check before writing
         const liveIdle = await checkRoleIdleLive(role.roleId);
-        if (!mountedRef.current) return;
-        setIdleStatus(liveIdle);
+        if (mountedRef.current) setIdleStatus(liveIdle);
         if (liveIdle !== 'idle') {
-          setError(
-            '当前智能体存在进行中或待处理的工作（或空闲状态未确认），请待空闲后再保存运行与模型变更。'
-          );
+          if (mountedRef.current) {
+            setError(
+              '当前智能体存在进行中或待处理的工作（或空闲状态未确认），请待空闲后再保存运行与模型变更。'
+            );
+          }
           return;
         }
 
-        // Stage 2: Fresh role binding/revision & config read immediately before writing
+        // Stage 2: Fresh role binding/revision & config revision read immediately before writing
         const [liveRoles, liveConfig] = await Promise.all([
           chatApi.listRoles(true).catch(() => null),
           role.runtimeConfigId !== undefined
             ? chatApi.getRuntimeConfig(role.runtimeConfigId).catch(() => null)
             : Promise.resolve(null)
         ]);
-        if (!mountedRef.current) return;
 
         if (liveRoles === null) {
-          setError('无法确认当前智能体与运行配置的最新绑定状态，已阻止写入；请稍后重试。');
+          if (mountedRef.current) {
+            setError('无法确认当前智能体与运行配置的最新绑定状态，已阻止写入；请稍后重试。');
+          }
           return;
         }
         const liveSelf = liveRoles.find((candidate) => candidate.roleId === role.roleId);
@@ -757,47 +995,116 @@ export function RoleSettings({
           liveSelf.revision !== role.revision
         ) {
           if (liveSelf !== undefined) onChanged(liveSelf);
-          setError('当前智能体绑定或修订已变更，已刷新最新状态，请核对后再试。');
+          if (mountedRef.current) {
+            setError('当前智能体绑定或修订已变更，已刷新最新状态并保留你的未保存草稿，请核对后再试。');
+          }
           return;
         }
         if (role.runtimeConfigId !== undefined && liveConfig === null) {
-          setError('无法读取当前运行配置的最新修订，已阻止写入；请稍后重试。');
+          if (mountedRef.current) {
+            setError('无法读取当前运行配置的最新修订，已阻止写入；请稍后重试。');
+          }
           return;
         }
+        // R1-03: Check full liveConfig.revision drift (not just runtimeId!) so concurrent auth/credential/model updates block & preserve draft.
         if (
           liveConfig !== null &&
           savedConfig !== undefined &&
-          liveConfig.runtimeId !== savedConfig.runtimeId
+          (liveConfig.revision !== savedConfig.revision ||
+            liveConfig.runtimeId !== savedConfig.runtimeId)
         ) {
           onConfigChanged?.(liveConfig);
-          setError('当前运行配置的运行时绑定已变更，已刷新最新状态，请核对后再试。');
+          if (mountedRef.current) {
+            setError('当前运行配置已被其它操作更新（修订已变更），已刷新最新状态并保留你的未保存草稿，请核对后再保存。');
+          }
           return;
         }
 
-        const liveShared =
-          liveConfig === null
-            ? []
-            : liveRoles.filter(
-                (candidate) =>
-                  !candidate.archived &&
-                  candidate.roleId !== role.roleId &&
-                  candidate.runtimeConfigId === liveConfig.runtimeConfigId
+        // Re-check credentials fail-closed against fresh liveConfig
+        if (configUsesCredentials(liveConfig) && (credentialsLoading || credentialsError !== null)) {
+          if (mountedRef.current) {
+            setError('凭据元数据未就绪或读取失败，已阻止涉及凭据的配置保存；请先恢复连接目录后再试。');
+          }
+          return;
+        }
+
+        // Resolve authSource & credentialIds preserving legacy semantics when auth was not edited (R1-03).
+        let resolvedAuthSource: 'native_current' | 'workbench_credential' | undefined;
+        let resolvedCredentialIds: readonly string[] = [];
+        const targetSupportsCred = supportsWorkbenchCredentialMode(
+          activeRuntime.kind,
+          trimmedProvider
+        );
+
+        if (dirty.has('auth')) {
+          if (selectedAuthSource === 'workbench_credential') {
+            if (!targetSupportsCred) {
+              if (mountedRef.current) {
+                setError('当前 Runtime 或 Provider 不支持工作台 API Key 模式，请改用本机当前账号。');
+              }
+              return;
+            }
+            if (selectedPrimaryCredential === undefined) {
+              if (mountedRef.current) {
+                setError('工作台 API Key 模式需要选择一个适用于当前 Provider 的有效密钥。');
+              }
+              return;
+            }
+            resolvedAuthSource = 'workbench_credential';
+            resolvedCredentialIds = [selectedPrimaryCredential.credentialId];
+          } else {
+            resolvedAuthSource = 'native_current';
+            resolvedCredentialIds = [];
+          }
+        } else if (liveConfig === null) {
+          resolvedAuthSource = 'native_current';
+          resolvedCredentialIds = [];
+        } else if (liveConfig.authSource === 'native_current') {
+          resolvedAuthSource = 'native_current';
+          resolvedCredentialIds = [];
+        } else if (
+          liveConfig.authSource === 'workbench_credential' ||
+          hasLegacyCredentials(liveConfig)
+        ) {
+          const sameRuntimeAndProvider =
+            liveConfig.runtimeId === selectedRuntimeId &&
+            (liveConfig.model?.providerId ?? '') === trimmedProvider;
+          if (!sameRuntimeAndProvider && !targetSupportsCred) {
+            if (mountedRef.current) {
+              setError('目标 Runtime 或 Provider 不支持原凭据模式，请在「认证方式」显式选择新的认证方式后再保存。');
+            }
+            return;
+          }
+          const compatibleCredSet = new Set(
+            filterCredentialsForProvider(
+              credentials.filter((c) => c.source !== 'native_account'),
+              trimmedProvider
+            ).visible.map((c) => c.credentialId)
+          );
+          const allCompatible =
+            sameRuntimeAndProvider ||
+            liveConfig.credentialIds.every((id) => compatibleCredSet.has(id));
+          if (!allCompatible) {
+            if (mountedRef.current) {
+              setError(
+                `原有凭据与目标 Provider（${trimmedProvider}）不兼容；请在「认证方式」显式重新选择凭据或切换为本机登录。`
               );
+            }
+            return;
+          }
+          resolvedAuthSource = liveConfig.authSource; // Preserves undefined for legacy configs!
+          resolvedCredentialIds = [...liveConfig.credentialIds];
+        } else {
+          resolvedAuthSource = undefined;
+          resolvedCredentialIds = [];
+        }
 
         const nextModel: ModelSelection = {
           providerId: trimmedProvider,
           modelId: trimmedModel
         };
         const nextThinking: ThinkingSelection | null =
-          selectedEffort.trim() !== '' ? { variant: selectedEffort.trim() } : null;
-        const nextAuthSource: 'native_current' | 'workbench_credential' =
-          supportsWorkbenchCredentialMode(activeRuntime.kind, trimmedProvider)
-            ? selectedAuthSource
-            : 'native_current';
-        const nextCredentialIds =
-          nextAuthSource === 'workbench_credential' && selectedPrimaryCredential !== undefined
-            ? [selectedPrimaryCredential.credentialId]
-            : [];
+          trimmedEffort !== '' ? { variant: trimmedEffort } : null;
 
         const identityPatch: Record<string, unknown> = {};
         if (dirty.has('name')) identityPatch.name = name;
@@ -805,92 +1112,121 @@ export function RoleSettings({
         if (liveSelf.model !== undefined) identityPatch.model = null;
         if (liveSelf.thinking !== undefined) identityPatch.thinking = null;
 
-        let finalRole = liveSelf;
-        let finalConfig: RuntimeConfigSummary;
-        let successMessage: string;
+        // Canonical intent for R1-05 partial-success config reuse across 409 / retries.
+        const submittedIntent = JSON.stringify({
+          runtimeId: selectedRuntimeId,
+          providerId: trimmedProvider,
+          modelId: trimmedModel,
+          effort: trimmedEffort,
+          authSource: resolvedAuthSource ?? null,
+          credentialIds: resolvedCredentialIds
+        });
 
-        if (liveConfig !== null && !liveConfig.archived && liveShared.length === 0) {
-          // Exclusive unarchived config: update in-place + clear any legacy role overrides
-          finalConfig = await chatApi.updateRuntimeConfig(
-            liveConfig.runtimeConfigId,
-            liveConfig.revision,
-            {
-              runtimeId: selectedRuntimeId,
-              model: nextModel,
-              thinking: nextThinking,
-              authSource: nextAuthSource,
-              credentialIds: nextCredentialIds
-            }
-          );
-          if (!mountedRef.current) return;
-          onConfigChanged?.(finalConfig);
+        const reusableReceipt =
+          pendingCreatedConfig !== null && pendingCreatedConfig.intent === submittedIntent
+            ? pendingCreatedConfig
+            : null;
 
-          if (Object.keys(identityPatch).length > 0) {
-            finalRole = await chatApi.updateRole(
-              liveSelf.roleId,
-              liveSelf.revision,
-              identityPatch as never
-            );
-            if (!mountedRef.current) return;
-            onChanged(finalRole);
-          }
-          successMessage = `已保存运行与模型设置（${runtimeDisplayName(activeRuntime.kind, activeRuntime.brand)} · ${nextModel.providerId} / ${nextModel.modelId}${nextThinking ? ` · 思考：${formatEffortLabel(nextThinking.variant)}` : ''}）。`;
+        let targetConfigId: string;
+        let targetConfigName: string;
+        let createdConfigObj: RuntimeConfigSummary | undefined;
+
+        if (reusableReceipt !== null) {
+          targetConfigId = reusableReceipt.configId;
+          targetConfigName = reusableReceipt.configName;
         } else {
-          // Shared / archived / unlinked config: clone an isolated config so sibling roles are never affected
+          // Step 1: Always create a dedicated isolated RuntimeConfig (R1-01)
           const clonedName = `${(dirty.has('name') ? name : liveSelf.name).trim() || '智能体'} · ${runtimeDisplayName(activeRuntime.kind, activeRuntime.brand)}`.slice(
             0,
             200
           );
-          finalConfig = await chatApi.createRuntimeConfig({
+          const created = await chatApi.createRuntimeConfig({
             name: clonedName,
             description: (dirty.has('description') ? description : liveSelf.description).trim(),
             runtimeId: selectedRuntimeId,
             model: nextModel,
             ...(nextThinking === null ? {} : { thinking: nextThinking }),
-            authSource: nextAuthSource,
-            ...(nextCredentialIds.length > 0 ? { credentialIds: nextCredentialIds } : {})
+            ...(resolvedAuthSource === undefined ? {} : { authSource: resolvedAuthSource }),
+            ...(resolvedCredentialIds.length > 0
+              ? { credentialIds: [...resolvedCredentialIds] }
+              : {})
           });
-          if (!mountedRef.current) return;
-          onConfigChanged?.(finalConfig);
+          createdConfigObj = created;
+          targetConfigId = created.runtimeConfigId;
+          targetConfigName = created.name || created.runtimeConfigId;
 
+          const receipt: PendingCreatedConfigReceipt = {
+            configId: targetConfigId,
+            configName: targetConfigName,
+            intent: submittedIntent
+          };
+          // Persist partial-success receipt immediately in draft before Step 2 (R1-05)
+          saveDraft(dirty, latest.current, { pendingCreatedConfig: receipt });
+          if (mountedRef.current) setPendingCreatedConfig(receipt);
+          onConfigChanged?.(created);
+        }
+
+        // Step 2 (R1-05): Proceed unconditionally even if component unmounted (e.g. switched tabs)!
+        let finalRole: RoleSummary;
+        try {
           finalRole = await chatApi.updateRole(liveSelf.roleId, liveSelf.revision, {
             ...identityPatch,
-            runtimeConfigId: finalConfig.runtimeConfigId
+            runtimeConfigId: targetConfigId
           } as never);
-          if (!mountedRef.current) return;
-          onChanged(finalRole);
-          successMessage =
-            liveShared.length > 0
-              ? `已为本智能体创建独立运行配置并保存切换（${runtimeDisplayName(activeRuntime.kind, activeRuntime.brand)} · ${nextModel.providerId} / ${nextModel.modelId}）；共享原配置的其它智能体不受影响。`
-              : `已创建运行配置并绑定至 ${runtimeDisplayName(activeRuntime.kind, activeRuntime.brand)} · ${nextModel.providerId} / ${nextModel.modelId}。`;
+        } catch (roleUpdateError) {
+          const errMsg =
+            roleUpdateError instanceof Error ? roleUpdateError.message : String(roleUpdateError);
+          const partialMsg = `已创建独立运行配置「${targetConfigName}」，但更新智能体绑定失败（${errMsg}）。请点击「重新读取当前修订」核对后再次保存，届时将直接复用该已建配置完成绑定，不会重复创建。`;
+          if (mountedRef.current) {
+            setError(partialMsg);
+          }
+          return;
         }
 
+        onChanged(finalRole);
         const settlement = completeObjectSave(token);
         settled = true;
+        const successMessage = `已为本智能体创建独立运行配置并保存切换（${runtimeDisplayName(activeRuntime.kind, activeRuntime.brand)} · ${nextModel.providerId} / ${nextModel.modelId}${nextThinking ? ` · 思考：${formatEffortLabel(nextThinking.variant)}` : ''}）。`;
+
+        const syncedConfig =
+          createdConfigObj ??
+          configs.find((item) => item.runtimeConfigId === targetConfigId);
+
         if (!settlement.editedSince) {
-          const synced = formFromRoleAndConfig(finalRole, finalConfig);
-          setName(synced.name);
-          setDescription(synced.description);
-          setSelectedRuntimeId(synced.selectedRuntimeId);
-          setSelectedProviderId(synced.selectedProviderId);
-          setSelectedModelId(synced.selectedModelId);
-          setSelectedEffort(synced.selectedEffort);
-          setSelectedAuthSource(synced.selectedAuthSource);
-          setSelectedCredentialId(synced.selectedCredentialId);
-          setConfigSelection(synced.configSelection);
-          setModelOverride(synced.modelOverride);
-          setProviderId(synced.providerId);
-          setModelId(synced.modelId);
-          setVariant(synced.variant);
-          setThinkingOverride(synced.thinkingOverride);
-          setThinkingVariant(synced.thinkingVariant);
-          setDirty(new Set());
           clearDraft(key);
-          setNotice(successMessage);
+          if (mountedRef.current) {
+            const synced = formFromRoleAndConfig(finalRole, syncedConfig);
+            setName(synced.name);
+            setDescription(synced.description);
+            setSelectedRuntimeId(synced.selectedRuntimeId);
+            setSelectedProviderId(synced.selectedProviderId);
+            setSelectedModelId(synced.selectedModelId);
+            setSelectedEffort(synced.selectedEffort);
+            setSelectedAuthSource(synced.selectedAuthSource);
+            setSelectedCredentialId(synced.selectedCredentialId);
+            setManualFallbackDirtyForRuntimeId(null);
+            setPendingCreatedConfig(null);
+            setConfigSelection(synced.configSelection);
+            setModelOverride(synced.modelOverride);
+            setProviderId(synced.providerId);
+            setModelId(synced.modelId);
+            setVariant(synced.variant);
+            setThinkingOverride(synced.thinkingOverride);
+            setThinkingVariant(synced.thinkingVariant);
+            setDirty(new Set());
+            setNotice(successMessage);
+          }
         } else {
-          setNotice(`${successMessage} 你之后的编辑仍保留，未提交。`);
+          // Clear consumed pending receipt while preserving post-submit edits
+          saveDraft(dirty, latest.current, { pendingCreatedConfig: null });
+          if (mountedRef.current) {
+            setPendingCreatedConfig(null);
+            setNotice(`${successMessage} 你之后的编辑仍保留，未提交。`);
+          }
         }
-        void resolve(finalRole.revision);
+        if (mountedRef.current) {
+          void resolve(finalRole.revision);
+        }
       } catch (saveError) {
         if (!settled) completeObjectSave(token);
         if (mountedRef.current) {
@@ -1076,73 +1412,59 @@ export function RoleSettings({
         setNotice('当前运行配置已指向本机首选版本。');
         return;
       }
-      if (liveConfig.runtimeId !== savedConfig.runtimeId) {
+      if (
+        liveConfig.revision !== savedConfig.revision ||
+        liveConfig.runtimeId !== savedConfig.runtimeId
+      ) {
         onConfigChanged?.(liveConfig);
-        setError('当前运行配置的运行时绑定已变更，已刷新最新状态，请核对后再试。');
+        if (mountedRef.current) {
+          setError('当前运行配置已被其它操作更新，已刷新最新状态，请核对后再试。');
+        }
         return;
       }
 
-      const liveShared = liveRoles.filter(
-        (candidate) =>
-          !candidate.archived &&
-          candidate.roleId !== role.roleId &&
-          candidate.runtimeConfigId === liveConfig.runtimeConfigId
+      // R1-01: Always clone a dedicated RuntimeConfig & optimistically rebind this role (never in-place PATCH existing RuntimeConfig).
+      const clonedName = `${liveSelf.name || liveConfig.name || '智能体'} · ${runtimeDisplayName(preferredForSavedBrand.kind, preferredForSavedBrand.brand)} ${formatRuntimeVersion(preferredForSavedBrand.version)}`.slice(
+        0,
+        200
       );
-
-      if (liveShared.length === 0) {
-        const updated = await chatApi.updateRuntimeConfig(
-          liveConfig.runtimeConfigId,
-          liveConfig.revision,
-          { runtimeId: preferredForSavedBrand.runtimeId }
-        );
-        if (!mountedRef.current) return;
-        onConfigChanged?.(updated);
-        setSelectedRuntimeId(updated.runtimeId ?? '');
-        setNotice(
-          `运行配置已切换至本机首选版本 ${formatRuntimeVersion(preferredForSavedBrand.version)}（${classifyInstallationOrigin(preferredForSavedBrand.executablePath).label}）。`
-        );
-        void resolve(liveSelf.revision);
-      } else {
-        const clonedName = `${liveSelf.name || liveConfig.name || '智能体'} · ${runtimeDisplayName(preferredForSavedBrand.kind, preferredForSavedBrand.brand)} ${formatRuntimeVersion(preferredForSavedBrand.version)}`.slice(
-          0,
-          200
-        );
-        const created = await chatApi.createRuntimeConfig({
-          name: clonedName,
-          description: liveConfig.description,
-          runtimeId: preferredForSavedBrand.runtimeId,
-          ...(liveConfig.model === undefined ? {} : { model: liveConfig.model }),
-          ...(liveConfig.thinking === undefined ? {} : { thinking: liveConfig.thinking }),
-          ...(liveConfig.authSource === undefined ? {} : { authSource: liveConfig.authSource }),
-          ...(liveConfig.credentialIds.length > 0
-            ? { credentialIds: [...liveConfig.credentialIds] }
-            : {}),
-          ...(liveConfig.nativeDefaults === undefined
-            ? {}
-            : { nativeDefaults: liveConfig.nativeDefaults })
+      const created = await chatApi.createRuntimeConfig({
+        name: clonedName,
+        description: liveConfig.description,
+        runtimeId: preferredForSavedBrand.runtimeId,
+        ...(liveConfig.model === undefined ? {} : { model: liveConfig.model }),
+        ...(liveConfig.thinking === undefined ? {} : { thinking: liveConfig.thinking }),
+        ...(liveConfig.authSource === undefined ? {} : { authSource: liveConfig.authSource }),
+        ...(liveConfig.credentialIds.length > 0
+          ? { credentialIds: [...liveConfig.credentialIds] }
+          : {}),
+        ...(liveConfig.nativeDefaults === undefined
+          ? {}
+          : { nativeDefaults: liveConfig.nativeDefaults })
+      });
+      onConfigChanged?.(created);
+      // R1-05: Never abort Step 2 on unmount; complete role rebind and settle save token cleanly.
+      try {
+        const updatedRole = await chatApi.updateRole(liveSelf.roleId, liveSelf.revision, {
+          runtimeConfigId: created.runtimeConfigId
         });
-        if (!mountedRef.current) return;
-        onConfigChanged?.(created);
-        try {
-          const updatedRole = await chatApi.updateRole(liveSelf.roleId, liveSelf.revision, {
-            runtimeConfigId: created.runtimeConfigId
-          });
-          if (!mountedRef.current) return;
-          onChanged(updatedRole);
-          const settlement = completeObjectSave(token);
-          settled = true;
+        onChanged(updatedRole);
+        const settlement = completeObjectSave(token);
+        settled = true;
+        if (mountedRef.current) {
           if (!settlement.editedSince) {
             setConfigSelection(created.runtimeConfigId);
             setSelectedRuntimeId(created.runtimeId ?? '');
           }
           setNotice(
-            `已为本智能体创建独立运行配置并切换至本机首选版本 ${formatRuntimeVersion(preferredForSavedBrand.version)}（${classifyInstallationOrigin(preferredForSavedBrand.executablePath).label}）；共享原配置的其它智能体不受影响。`
+            `已为本智能体创建独立运行配置并切换至本机首选版本 ${formatRuntimeVersion(preferredForSavedBrand.version)}（${classifyInstallationOrigin(preferredForSavedBrand.executablePath).label}）；其它智能体不受影响。`
           );
           void resolve(updatedRole.revision);
-        } catch (roleUpdateError) {
-          if (!mountedRef.current) return;
+        }
+      } catch (roleUpdateError) {
+        if (mountedRef.current) {
           setError(
-            `已创建独立运行配置「${created.name}」，但更新本智能体绑定失败：${roleUpdateError instanceof Error ? roleUpdateError.message : String(roleUpdateError)}（原共享配置未被修改）。`
+            `已创建独立运行配置「${created.name}」，但更新本智能体绑定失败：${roleUpdateError instanceof Error ? roleUpdateError.message : String(roleUpdateError)}（原配置未被修改）。`
           );
         }
       }
@@ -1182,6 +1504,22 @@ export function RoleSettings({
     <div className="settings-layout">
       <div className="settings-layout__main">
         {error ? <ErrorNotice message={error} /> : null}
+        {pendingCreatedConfig !== null ? (
+          <div className="config-notice config-notice--attention" role="status">
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span>
+              已创建待绑定运行配置「{pendingCreatedConfig.configName}」；核对或重新读取当前修订后再次点击保存，将直接复用此配置完成绑定，不会重复创建。
+            </span>
+            <button
+              type="button"
+              className="quiet-button"
+              disabled={busy}
+              onClick={() => void reload()}
+            >
+              重新读取当前修订
+            </button>
+          </div>
+        ) : null}
         {notice ? (
           <p className="config-success" role="status">
             {notice}
@@ -1223,7 +1561,7 @@ export function RoleSettings({
         {/* Unified Runtime, Model, Thinking & Auth Card */}
         <SettingsCard
           title="运行时与模型"
-          description="自由切换本机 Runtime、模型与思考强度。独占配置原地更新，共享配置自动克隆隔离。"
+          description="自由切换本机 Runtime、模型与思考强度。保存更改会为当前智能体生成独立运行配置并安全切换，不影响其它智能体。"
           actions={
             selectedRuntimeId !== '' ? (
               <button
@@ -1380,9 +1718,14 @@ export function RoleSettings({
                           onChange={(event) => {
                             bumpObjectEditVersion(key);
                             setSelectedProviderId(event.target.value);
+                            setManualFallbackDirtyForRuntimeId(selectedRuntimeId);
                             const nextDirty = new Set(dirty).add('primaryModel');
                             setDirty(nextDirty);
-                            saveDraft(nextDirty, { ...form, selectedProviderId: event.target.value });
+                            saveDraft(
+                              nextDirty,
+                              { ...form, selectedProviderId: event.target.value },
+                              { manualFallbackDirtyForRuntimeId: selectedRuntimeId }
+                            );
                           }}
                         />
                       </label>
@@ -1396,9 +1739,14 @@ export function RoleSettings({
                           onChange={(event) => {
                             bumpObjectEditVersion(key);
                             setSelectedModelId(event.target.value);
+                            setManualFallbackDirtyForRuntimeId(selectedRuntimeId);
                             const nextDirty = new Set(dirty).add('primaryModel');
                             setDirty(nextDirty);
-                            saveDraft(nextDirty, { ...form, selectedModelId: event.target.value });
+                            saveDraft(
+                              nextDirty,
+                              { ...form, selectedModelId: event.target.value },
+                              { manualFallbackDirtyForRuntimeId: selectedRuntimeId }
+                            );
                           }}
                         />
                       </label>
@@ -1409,7 +1757,24 @@ export function RoleSettings({
                           value={selectedEffort}
                           disabled={busy}
                           spellCheck={false}
-                          onChange={(event) => handleSelectPrimaryEffort(event.target.value)}
+                          onChange={(event) => {
+                            bumpObjectEditVersion(key);
+                            setSelectedEffort(event.target.value);
+                            const nextDirty = new Set(dirty).add('primaryThinking');
+                            setDirty(nextDirty);
+                            const markFallback =
+                              !dirty.has('runtime') && !dirty.has('primaryModel')
+                                ? selectedRuntimeId
+                                : manualFallbackDirtyForRuntimeId;
+                            if (markFallback !== manualFallbackDirtyForRuntimeId) {
+                              setManualFallbackDirtyForRuntimeId(markFallback);
+                            }
+                            saveDraft(
+                              nextDirty,
+                              { ...form, selectedEffort: event.target.value },
+                              { manualFallbackDirtyForRuntimeId: markFallback }
+                            );
+                          }}
                         />
                       </label>
                     </div>
@@ -1486,6 +1851,10 @@ export function RoleSettings({
                     </div>
                     {selectedAuthSource === 'native_current' ? (
                       <StatusBadge tone={authBadge.tone}>{authBadge.label}</StatusBadge>
+                    ) : selectedAuthSource === 'legacy' ? (
+                      <StatusBadge tone="neutral">
+                        沿用旧版凭据配置（{savedConfig?.credentialIds.length ?? 0} 个凭据）
+                      </StatusBadge>
                     ) : null}
                   </div>
 
@@ -1746,6 +2115,31 @@ export function RoleSettings({
           </div>
         </details>
 
+        {hasPrimaryAdvancedConflict ? (
+          <div className="config-notice config-notice--attention" role="alert">
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span>
+              主表单（运行时与模型）与高级选项（共享运行配置或覆写）同时存在未保存修改，无法混合提交。请先放弃其中一侧修改后再保存。
+            </span>
+            <button
+              type="button"
+              className="quiet-button"
+              disabled={busy}
+              onClick={discardAdvancedChanges}
+            >
+              放弃高级项修改
+            </button>
+            <button
+              type="button"
+              className="quiet-button"
+              disabled={busy}
+              onClick={discardPrimaryChanges}
+            >
+              放弃主表单修改
+            </button>
+          </div>
+        ) : null}
+
         <div className="config-actions config-actions--sticky">
           <span className="config-dirty-note" role="status">
             {dirty.size === 0 ? '没有未保存修改' : `未保存字段：${dirtyList.map(fieldLabel).join('、')}`}
@@ -1755,6 +2149,7 @@ export function RoleSettings({
             className="quiet-button"
             onClick={() => {
               const next = formFromRoleAndConfig(role, savedConfig);
+              pendingAutoSelectRef.current = null;
               setName(next.name);
               setDescription(next.description);
               setSelectedRuntimeId(next.selectedRuntimeId);
@@ -1763,6 +2158,9 @@ export function RoleSettings({
               setSelectedEffort(next.selectedEffort);
               setSelectedAuthSource(next.selectedAuthSource);
               setSelectedCredentialId(next.selectedCredentialId);
+              setManualFallbackOpen(false);
+              setManualFallbackDirtyForRuntimeId(null);
+              setPendingCreatedConfig(null);
               setConfigSelection(next.configSelection);
               setModelOverride(next.modelOverride);
               setProviderId(next.providerId);
@@ -1774,7 +2172,7 @@ export function RoleSettings({
               clearDraft(key);
               setError(null);
             }}
-            disabled={busy || dirty.size === 0}
+            disabled={busy || (dirty.size === 0 && pendingCreatedConfig === null)}
           >
             放弃未保存修改
           </button>
@@ -1782,7 +2180,13 @@ export function RoleSettings({
             type="button"
             className="primary-button"
             onClick={() => void save()}
-            disabled={busy || dirty.size === 0 || role.archived}
+            disabled={
+              busy ||
+              dirty.size === 0 ||
+              role.archived ||
+              hasPrimaryAdvancedConflict ||
+              (hasPrimaryCatalogDirty && nativeLoading)
+            }
           >
             {busy ? '正在保存…' : '保存角色设置'}
           </button>

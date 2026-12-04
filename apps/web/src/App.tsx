@@ -225,6 +225,10 @@ export function App() {
   const [loadingResources, setLoadingResources] = useState(true);
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  const [roleLaunchError, setRoleLaunchError] = useState<{
+    readonly roleId: string;
+    readonly message: string;
+  } | null>(null);
   const resourceRequest = useRef(0);
   const runtimeDiscoveryLoaded = useRef(false);
   const runtimeSyncInFlight = useRef(false);
@@ -608,38 +612,49 @@ export function App() {
     setNewChatOpen(true);
   }, [go]);
 
+  const commitCreatedChat = useCallback(
+    (chat: ChatSummary) => {
+      setChats((current) => [
+        chat,
+        ...current.filter((item) => item.chatId !== chat.chatId)
+      ]);
+      setNewChatOpen(false);
+      setNewChatRoleId(undefined);
+      setRoleLaunchError(null);
+      setTabs((current) =>
+        openObjectTab(current, { kind: 'chat', id: chat.chatId, title: chat.title })
+      );
+      go(`/chats/${encodeURIComponent(chat.chatId)}`, { kind: 'chat', id: chat.chatId });
+    },
+    [go]
+  );
+
   const startDirectChat = useCallback(
-    async (roleId: string, fallbackToNewChat: boolean): Promise<boolean> => {
-      if (createBusy) return false;
+    async (
+      roleId: string,
+      fallbackToNewChat: boolean
+    ): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: string }> => {
+      if (createBusy) return { ok: false, error: '已有建聊请求正在进行中' };
       setCreateBusy(true);
       setCreateError(null);
       try {
         const chat = await chatApi.createChat({ roleId });
-        setChats((current) => [
-          chat,
-          ...current.filter((item) => item.chatId !== chat.chatId)
-        ]);
-        setNewChatOpen(false);
-        setNewChatRoleId(undefined);
-        setTabs((current) =>
-          openObjectTab(current, { kind: 'chat', id: chat.chatId, title: chat.title })
-        );
-        go(`/chats/${encodeURIComponent(chat.chatId)}`, { kind: 'chat', id: chat.chatId });
-        return true;
+        commitCreatedChat(chat);
+        return { ok: true };
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (fallbackToNewChat) {
           go('/chats', { kind: 'chat-list' });
           setNewChatRoleId(roleId);
           setNewChatOpen(true);
+          setCreateError(message);
         }
-        setCreateError(message);
-        return false;
+        return { ok: false, error: message };
       } finally {
         setCreateBusy(false);
       }
     },
-    [createBusy, go]
+    [commitCreatedChat, createBusy, go]
   );
 
   const handleChatWithRole = useCallback(
@@ -676,10 +691,25 @@ export function App() {
       }
       void refreshRoles();
       void refreshConfigs();
-      if (options?.startChat === true && role.runnable && !role.archived) {
-        await startDirectChat(role.roleId, true);
+      if (options?.startChat === true) {
+        if (role.runnable && !role.archived) {
+          const result = await startDirectChat(role.roleId, false);
+          if (result.ok) return;
+          openObject('role', role.roleId, role.name || '未命名角色');
+          setRoleLaunchError({
+            roleId: role.roleId,
+            message: `智能体已创建，但自动开始对话失败：${result.error}；可直接点击上方「开始对话」重试。`
+          });
+          return;
+        }
+        openObject('role', role.roleId, role.name || '未命名角色');
+        setRoleLaunchError({
+          roleId: role.roleId,
+          message: '智能体已创建，但尚未满足直接开始对话条件；请先补齐系统指令或配置后再点击上方「开始对话」。'
+        });
         return;
       }
+      setRoleLaunchError(null);
       openObject('role', role.roleId, role.name || '未命名角色');
     },
     [openObject, refreshConfigs, refreshRoles, startDirectChat]
@@ -784,23 +814,14 @@ export function App() {
       setCreateError(null);
       try {
         const chat = await chatApi.createChat({ roleId, ...(directory ? { directory } : {}) });
-        setChats((current) => [
-          chat,
-          ...current.filter((item) => item.chatId !== chat.chatId)
-        ]);
-        setNewChatOpen(false);
-        setNewChatRoleId(undefined);
-        setTabs((current) =>
-          openObjectTab(current, { kind: 'chat', id: chat.chatId, title: chat.title })
-        );
-        go(`/chats/${encodeURIComponent(chat.chatId)}`, { kind: 'chat', id: chat.chatId });
+        commitCreatedChat(chat);
       } catch (error) {
         setCreateError(error instanceof Error ? error.message : String(error));
       } finally {
         setCreateBusy(false);
       }
     },
-    [go]
+    [commitCreatedChat]
   );
 
   const handleArchive = useCallback(
@@ -1026,6 +1047,8 @@ export function App() {
             onOpenConnections={handleOpenConnections}
             onOpenMemoryConnections={handleOpenMemoryConnections}
             onObjectTitle={renameRoleTitle}
+            launchError={roleLaunchError?.roleId === roleId ? roleLaunchError.message : null}
+            onDismissLaunchError={() => setRoleLaunchError(null)}
           />
         );
       }

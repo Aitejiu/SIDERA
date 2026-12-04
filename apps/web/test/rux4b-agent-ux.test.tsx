@@ -1,14 +1,17 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { StrictMode } from 'react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { ApiError } from '../src/shared/api/client.js';
 import { clearAllDrafts } from '../src/app/objectDrafts.js';
 import { clearAllObjectSaves } from '../src/app/objectSave.js';
 import type {
   ChatSummary,
+  CredentialSummary,
   RoleSummary,
   RuntimeConfigSummary,
   RuntimeInstallation,
@@ -290,8 +293,11 @@ describe('RUX-4B Agent UX Redesign', () => {
     expect(screen.getByRole('radio', { name: /高\s*high/ })).toHaveAttribute('aria-checked', 'true');
     await user.click(screen.getByRole('radio', { name: /超高\s*xhigh/ }));
 
-    // Fill name & click primary CTA "创建并开始对话"
+    // Fill name & instructions -> primary CTA "创建并开始对话" enables and passes startChat: true
     await user.type(screen.getByRole('textbox', { name: '名称' }), 'Neon 专家');
+    expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeDisabled();
+    await user.type(screen.getByRole('textbox', { name: '系统指令（可选）' }), '专注架构审查。');
+    expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeEnabled();
     await user.click(screen.getByRole('button', { name: '创建并开始对话' }));
 
     await waitFor(() =>
@@ -310,28 +316,30 @@ describe('RUX-4B Agent UX Redesign', () => {
     );
   });
 
-  it('allows cross-brand Runtime switch in RoleSettings for exclusive config, reconciles efforts, and clears legacy role overrides', async () => {
+  it('R1-01: always creates a dedicated RuntimeConfig and optimistically rebinds the role on cross-brand switch without in-place PATCH', async () => {
     const user = userEvent.setup();
     const roleWithLegacyOverride: RoleSummary = {
       ...baseRole,
       model: { providerId: 'opencode-go', modelId: 'glm-5' },
       thinking: { variant: 'low' }
     };
-    const updatedCfg: RuntimeConfigSummary = {
+    const clonedCfg: RuntimeConfigSummary = {
       ...baseConfig,
+      runtimeConfigId: '77770000-0000-4000-8000-000000000001',
       runtimeId: agyRuntime.runtimeId,
       model: { providerId: 'google', modelId: 'gemini-4-flash' },
       thinking: { variant: 'medium' },
-      revision: 2
+      revision: 1
     };
     const updatedRole: RoleSummary = {
       ...roleWithLegacyOverride,
+      runtimeConfigId: clonedCfg.runtimeConfigId,
       model: undefined,
       thinking: undefined,
       revision: 2
     };
     api.listRoles.mockResolvedValue([roleWithLegacyOverride]);
-    api.updateRuntimeConfig.mockResolvedValue(updatedCfg);
+    api.createRuntimeConfig.mockResolvedValue(clonedCfg);
     api.updateRole.mockResolvedValue(updatedRole);
     const onChanged = vi.fn();
     const onConfigChanged = vi.fn();
@@ -369,15 +377,14 @@ describe('RUX-4B Agent UX Redesign', () => {
     expect(screen.getByRole('radio', { name: /中\s*medium/ })).toHaveAttribute('aria-checked', 'true');
     expect(screen.queryByRole('radio', { name: /超高\s*xhigh/ })).not.toBeInTheDocument();
 
-    // Save: two-stage pre-write check -> in-place updateRuntimeConfig + clears legacy role overrides with null
+    // Save: two-stage pre-write check -> always createRuntimeConfig + optimistic updateRole (never updateRuntimeConfig)
     await user.click(screen.getByRole('button', { name: '保存角色设置' }));
-    await waitFor(() => expect(api.updateRuntimeConfig).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1));
+    expect(api.updateRuntimeConfig).not.toHaveBeenCalled();
     expect(api.listChats).toHaveBeenCalled();
     expect(api.listRoles).toHaveBeenCalledWith(true);
     expect(api.getRuntimeConfig).toHaveBeenCalledWith(baseConfig.runtimeConfigId);
-    expect(api.updateRuntimeConfig).toHaveBeenCalledWith(
-      baseConfig.runtimeConfigId,
-      baseConfig.revision,
+    expect(api.createRuntimeConfig).toHaveBeenCalledWith(
       expect.objectContaining({
         runtimeId: agyRuntime.runtimeId,
         model: { providerId: 'google', modelId: 'gemini-4-flash' },
@@ -389,12 +396,13 @@ describe('RUX-4B Agent UX Redesign', () => {
         roleWithLegacyOverride.roleId,
         roleWithLegacyOverride.revision,
         expect.objectContaining({
+          runtimeConfigId: clonedCfg.runtimeConfigId,
           model: null,
           thinking: null
         })
       )
     );
-    expect(onConfigChanged).toHaveBeenCalledWith(updatedCfg);
+    expect(onConfigChanged).toHaveBeenCalledWith(clonedCfg);
     expect(onChanged).toHaveBeenCalledWith(updatedRole);
   });
 
@@ -654,10 +662,10 @@ describe('RUX-4B Agent UX Redesign', () => {
     render(<App />);
     await user.click(await screen.findByRole('button', { name: '新建智能体' }));
     await user.click(await screen.findByRole('radio', { name: /OpenCode/ }));
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeEnabled()
-    );
+    await waitFor(() => expect(screen.getByRole('button', { name: '仅创建' })).toBeEnabled());
     await user.type(screen.getByRole('textbox', { name: '名称' }), '直达对话助手');
+    await user.type(screen.getByRole('textbox', { name: '系统指令（可选）' }), '保持简洁回答。');
+    expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeEnabled();
     await user.click(screen.getByRole('button', { name: '创建并开始对话' }));
 
     await waitFor(() =>
@@ -751,5 +759,477 @@ describe('RUX-4B Agent UX Redesign', () => {
 
     await screen.findByText(/用户停止/);
     expect(screen.queryByRole('button', { name: '调整智能体设置' })).not.toBeInTheDocument();
+  });
+
+  // =========================================================================
+  // RUX-4B R2 Mandatory Regression Tests (R1-02 .. R1-07)
+  // =========================================================================
+
+  it('R1-02: clears stale model/effort on Runtime switch, blocks save while catalog loads, and requires explicit manual fallback when catalog fails', async () => {
+    const user = userEvent.setup();
+    let rejectAgy: (err: Error) => void = () => undefined;
+    api.nativeStatus.mockImplementation(async (runtimeId: string, providerId?: string) => {
+      if (runtimeId === agyRuntime.runtimeId) {
+        return new Promise<RuntimeNativeStatus>((_resolve, reject) => {
+          rejectAgy = reject;
+        });
+      }
+      return opencodeStatus(providerId);
+    });
+
+    render(
+      <RoleSettings
+        role={baseRole}
+        configs={[baseConfig]}
+        roles={[baseRole]}
+        runtimes={[opencodeRuntime, agyRuntime]}
+        runtimePreferences={{}}
+        credentials={[]}
+        onChanged={() => undefined}
+      />
+    );
+
+    await waitFor(() =>
+      expect(screen.getByRole('option', { name: /DeepSeek V4\.1 Flash/ })).toHaveAttribute(
+        'aria-selected',
+        'true'
+      )
+    );
+
+    // Switch Runtime to Antigravity while catalog request is still pending
+    await user.click(screen.getByRole('radio', { name: /Antigravity/ }));
+    expect(screen.getByRole('button', { name: '保存角色设置' })).toBeDisabled();
+    expect(api.createRuntimeConfig).not.toHaveBeenCalled();
+
+    // Reject Antigravity catalog -> old OpenCode model was cleared, cannot save until user enters new target fallback
+    await act(async () => {
+      rejectAgy(new Error('目录探查失败'));
+    });
+    await waitFor(() => expect(screen.getByText('目录探查失败')).toBeVisible());
+    await user.click(screen.getByRole('button', { name: '保存角色设置' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Provider 与模型/);
+    expect(api.createRuntimeConfig).not.toHaveBeenCalled();
+
+    // Expand manual fallback -> verify old values are cleared ('') and explicit input enables clean save
+    await user.click(screen.getByRole('button', { name: '手动填写模型 / 思考' }));
+    const providerInput = screen.getByLabelText('手动 Provider');
+    const modelInput = screen.getByLabelText('手动 Model');
+    expect(providerInput).toHaveValue('');
+    expect(modelInput).toHaveValue('');
+
+    const fallbackCfg: RuntimeConfigSummary = {
+      ...baseConfig,
+      runtimeConfigId: '77770000-0000-4000-8000-000000000002',
+      runtimeId: agyRuntime.runtimeId,
+      model: { providerId: 'google', modelId: 'gemini-4-custom' }
+    };
+    api.createRuntimeConfig.mockResolvedValue(fallbackCfg);
+    api.updateRole.mockResolvedValue({
+      ...baseRole,
+      runtimeConfigId: fallbackCfg.runtimeConfigId,
+      revision: 2
+    });
+
+    await user.type(providerInput, 'google');
+    await user.type(modelInput, 'gemini-4-custom');
+    await user.click(screen.getByRole('button', { name: '保存角色设置' }));
+
+    await waitFor(() =>
+      expect(api.createRuntimeConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          runtimeId: agyRuntime.runtimeId,
+          model: { providerId: 'google', modelId: 'gemini-4-custom' }
+        })
+      )
+    );
+  });
+
+  it('R1-03: blocks legacy credential config under credentialsError and preserves legacy authSource/credentialIds when healthy', async () => {
+    const user = userEvent.setup();
+    const legacyConfig: RuntimeConfigSummary = {
+      ...baseConfig,
+      runtimeId: agyRuntime.runtimeId,
+      model: { providerId: 'google', modelId: 'gemini-4-neon' },
+      thinking: { variant: 'high' },
+      authSource: undefined,
+      credentialIds: ['cred-legacy-1']
+    };
+    const legacyCred: CredentialSummary = {
+      credentialId: 'cred-legacy-1',
+      alias: 'Legacy Google Key',
+      usage: 'model-provider',
+      providerId: 'google',
+      source: 'macos_keychain',
+      status: 'active',
+      version: 1,
+      createdAt: '2026-12-04T00:00:00.000Z',
+      updatedAt: '2026-12-04T00:00:00.000Z'
+    };
+    api.getRuntimeConfig.mockResolvedValue(legacyConfig);
+
+    // 1. Under credentialsError -> changing thinking MUST fail-closed
+    const firstView = render(
+      <RoleSettings
+        role={baseRole}
+        configs={[legacyConfig]}
+        roles={[baseRole]}
+        runtimes={[agyRuntime]}
+        runtimePreferences={{}}
+        credentials={[]}
+        credentialsError="钥匙串不可用"
+        onChanged={() => undefined}
+      />
+    );
+    await waitFor(() => expect(screen.getByRole('radio', { name: /超高\s*xhigh/ })).toBeVisible());
+    await user.click(screen.getByRole('radio', { name: /超高\s*xhigh/ }));
+    await user.click(screen.getByRole('button', { name: '保存角色设置' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/凭据元数据读取失败/);
+    expect(api.createRuntimeConfig).not.toHaveBeenCalled();
+    firstView.unmount();
+    clearAllDrafts();
+
+    // 2. When credentials metadata is healthy -> changing thinking preserves authSource=undefined & credentialIds=['cred-legacy-1']
+    const createdLegacy: RuntimeConfigSummary = {
+      ...legacyConfig,
+      runtimeConfigId: '77770000-0000-4000-8000-000000000003',
+      thinking: { variant: 'xhigh' }
+    };
+    api.createRuntimeConfig.mockResolvedValue(createdLegacy);
+    api.updateRole.mockResolvedValue({
+      ...baseRole,
+      runtimeConfigId: createdLegacy.runtimeConfigId,
+      revision: 2
+    });
+
+    render(
+      <RoleSettings
+        role={baseRole}
+        configs={[legacyConfig]}
+        roles={[baseRole]}
+        runtimes={[agyRuntime]}
+        runtimePreferences={{}}
+        credentials={[legacyCred]}
+        onChanged={() => undefined}
+      />
+    );
+    await waitFor(() => expect(screen.getByRole('radio', { name: /超高\s*xhigh/ })).toBeVisible());
+    await user.click(screen.getByRole('radio', { name: /超高\s*xhigh/ }));
+    await user.click(screen.getByRole('button', { name: '保存角色设置' }));
+
+    await waitFor(() => expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1));
+    const createdPayload = api.createRuntimeConfig.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(createdPayload).not.toHaveProperty('authSource');
+    expect(createdPayload.credentialIds).toEqual(['cred-legacy-1']);
+    expect(createdPayload.thinking).toEqual({ variant: 'xhigh' });
+  });
+
+  it('R1-03: blocks save and preserves draft when same-runtime liveConfig.revision drifted concurrently', async () => {
+    const user = userEvent.setup();
+    const driftedConfig: RuntimeConfigSummary = {
+      ...baseConfig,
+      runtimeId: agyRuntime.runtimeId,
+      model: { providerId: 'google', modelId: 'gemini-4-neon' },
+      thinking: { variant: 'high' },
+      revision: 2
+    };
+    const savedAgyConfig: RuntimeConfigSummary = {
+      ...driftedConfig,
+      revision: 1
+    };
+    api.getRuntimeConfig.mockResolvedValue(driftedConfig);
+    const onConfigChanged = vi.fn();
+
+    render(
+      <RoleSettings
+        role={baseRole}
+        configs={[savedAgyConfig]}
+        roles={[baseRole]}
+        runtimes={[agyRuntime]}
+        runtimePreferences={{}}
+        credentials={[]}
+        onChanged={() => undefined}
+        onConfigChanged={onConfigChanged}
+      />
+    );
+    await waitFor(() => expect(screen.getByRole('radio', { name: /超高\s*xhigh/ })).toBeVisible());
+    await user.click(screen.getByRole('radio', { name: /超高\s*xhigh/ }));
+    await user.click(screen.getByRole('button', { name: '保存角色设置' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/修订已变更/);
+    expect(onConfigChanged).toHaveBeenCalledWith(driftedConfig);
+    expect(api.createRuntimeConfig).not.toHaveBeenCalled();
+    expect(screen.getByRole('radio', { name: /超高\s*xhigh/ })).toHaveAttribute('aria-checked', 'true');
+  });
+
+  it('R1-04: disables 创建并开始对话 when instructions are empty (allowing 仅创建) and falls back to role detail with dismissible error on createChat failure', async () => {
+    const user = userEvent.setup();
+    // Part A: Empty instructions in NewAgentDialog
+    const onCreated = vi.fn();
+    const dialogView = render(
+      <NewAgentDialog
+        runtimes={[opencodeRuntime]}
+        runtimePreferences={{}}
+        discovery={emptyDiscovery}
+        discoveryLoading={false}
+        discoveryError={null}
+        credentials={[]}
+        onClose={() => undefined}
+        onCreated={onCreated}
+        onRefreshDiscovery={() => undefined}
+        onRuntimeRegistered={() => undefined}
+        onOpenConnections={() => undefined}
+        onOpenRuntimes={() => undefined}
+        onOpenRuntimeConfigs={() => undefined}
+      />
+    );
+    await waitFor(() => expect(screen.getByRole('button', { name: '仅创建' })).toBeEnabled());
+    expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeDisabled();
+    expect(screen.getByText(/填写系统指令后即可创建并直接开始对话/)).toBeVisible();
+    dialogView.unmount();
+    clearAllDrafts();
+
+    // Part B: App handleRoleCreated opens role detail with dismissible error when createChat fails (never NewChat)
+    window.history.replaceState({}, '', '/roles');
+    const createdConfig: RuntimeConfigSummary = {
+      ...baseConfig,
+      runtimeConfigId: 'aaaa1111-1111-4111-8111-111111111119'
+    };
+    const createdRole: RoleSummary = {
+      ...baseRole,
+      roleId: 'bbbb2222-2222-4222-8222-222222222229',
+      name: '建聊失败回退助手',
+      instructions: '先给结论',
+      runtimeConfigId: createdConfig.runtimeConfigId
+    };
+    api.createRuntimeConfig.mockResolvedValue(createdConfig);
+    api.createRole.mockResolvedValue(createdRole);
+    api.getRole.mockResolvedValue(createdRole);
+    api.createChat.mockRejectedValueOnce(new Error('服务暂时不可用'));
+
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: '新建智能体' }));
+    await user.click(await screen.findByRole('radio', { name: /OpenCode/ }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '仅创建' })).toBeEnabled());
+    await user.type(screen.getByRole('textbox', { name: '名称' }), '建聊失败回退助手');
+    await user.type(screen.getByRole('textbox', { name: '系统指令（可选）' }), '先给结论');
+    await user.click(screen.getByRole('button', { name: '创建并开始对话' }));
+
+    await waitFor(() =>
+      expect(window.location.pathname).toBe(`/roles/${createdRole.roleId}`)
+    );
+    expect(await screen.findByRole('heading', { name: '建聊失败回退助手' })).toBeVisible();
+    expect(screen.queryByRole('heading', { name: '选择一个角色' })).not.toBeInTheDocument();
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/智能体已创建，但自动开始对话失败：服务暂时不可用/);
+    await user.click(within(alert).getByRole('button', { name: '关闭' }));
+    expect(screen.queryByText(/自动开始对话失败/)).not.toBeInTheDocument();
+  });
+
+  it('R1-05: finishes Step 2 updateRole across unmount and reuses Step 1 created config after Step 2 409', async () => {
+    const user = userEvent.setup();
+
+    // Part A: Unmount between Step 1 (createRuntimeConfig) and Step 2 (updateRole)
+    let resolveCreate: (cfg: RuntimeConfigSummary) => void = () => undefined;
+    api.createRuntimeConfig.mockImplementationOnce(
+      () =>
+        new Promise<RuntimeConfigSummary>((resolve) => {
+          resolveCreate = resolve;
+        })
+    );
+    const createdCfg: RuntimeConfigSummary = {
+      ...baseConfig,
+      runtimeConfigId: '77770000-0000-4000-8000-000000000005',
+      runtimeId: agyRuntime.runtimeId,
+      model: { providerId: 'google', modelId: 'gemini-4-neon' },
+      thinking: { variant: 'high' }
+    };
+    const reboundRole: RoleSummary = {
+      ...baseRole,
+      runtimeConfigId: createdCfg.runtimeConfigId,
+      revision: 2
+    };
+    api.updateRole.mockResolvedValueOnce(reboundRole);
+    const onChanged = vi.fn();
+    const onConfigChanged = vi.fn();
+
+    const mounted = render(
+      <RoleSettings
+        role={baseRole}
+        configs={[baseConfig]}
+        roles={[baseRole]}
+        runtimes={[opencodeRuntime, agyRuntime]}
+        runtimePreferences={{}}
+        credentials={[]}
+        onChanged={onChanged}
+        onConfigChanged={onConfigChanged}
+      />
+    );
+    await waitFor(() => expect(screen.getByRole('radio', { name: /Antigravity/ })).toBeVisible());
+    await user.click(screen.getByRole('radio', { name: /Antigravity/ }));
+    await waitFor(() =>
+      expect(screen.getByRole('option', { name: /Gemini 4 Neon/ })).toHaveAttribute(
+        'aria-selected',
+        'true'
+      )
+    );
+    await user.click(screen.getByRole('button', { name: '保存角色设置' }));
+    await waitFor(() => expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1));
+
+    // User switches away to Overview tab (unmounting RoleSettings) before Step 1 settles!
+    mounted.unmount();
+    await act(async () => {
+      resolveCreate(createdCfg);
+    });
+    await waitFor(() => expect(api.updateRole).toHaveBeenCalledTimes(1));
+    expect(onConfigChanged).toHaveBeenCalledWith(createdCfg);
+    expect(onChanged).toHaveBeenCalledWith(reboundRole);
+
+    // Part B: Step 2 returns 409 -> shows partial-success banner and reuses created config on retry after reload
+    clearAllDrafts();
+    clearAllObjectSaves();
+    vi.clearAllMocks();
+    api.listChats.mockResolvedValue([]);
+    api.listRoles.mockResolvedValue([baseRole]);
+    api.getRuntimeConfig.mockResolvedValue(baseConfig);
+    api.nativeStatus.mockImplementation(async (runtimeId: string, providerId?: string) =>
+      runtimeId === agyRuntime.runtimeId ? agyStatus(providerId) : opencodeStatus(providerId)
+    );
+    api.resolveRole.mockResolvedValue({
+      role: { roleId: baseRole.roleId, revision: baseRole.revision },
+      scopeId: baseRole.roleId,
+      settings: { model: baseConfig.model },
+      fieldSources: { model: 'runtime-config' },
+      runnable: true,
+      missing: []
+    });
+    api.createRuntimeConfig.mockResolvedValue(createdCfg);
+    api.updateRole.mockRejectedValueOnce(
+      new ApiError(409, 'revision_conflict', '角色修订已变化')
+    );
+    const freshRole: RoleSummary = { ...baseRole, revision: 2 };
+    api.getRole.mockResolvedValue(freshRole);
+
+    const view = render(
+      <RoleSettings
+        role={baseRole}
+        configs={[baseConfig]}
+        roles={[baseRole]}
+        runtimes={[opencodeRuntime, agyRuntime]}
+        runtimePreferences={{}}
+        credentials={[]}
+        onChanged={(next) => {
+          view.rerender(
+            <RoleSettings
+              role={next}
+              configs={[baseConfig, createdCfg]}
+              roles={[next]}
+              runtimes={[opencodeRuntime, agyRuntime]}
+              runtimePreferences={{}}
+              credentials={[]}
+              onChanged={() => undefined}
+            />
+          );
+        }}
+      />
+    );
+    await waitFor(() => expect(screen.getByRole('radio', { name: /Antigravity/ })).toBeVisible());
+    await user.click(screen.getByRole('radio', { name: /Antigravity/ }));
+    await waitFor(() =>
+      expect(screen.getByRole('option', { name: /Gemini 4 Neon/ })).toHaveAttribute(
+        'aria-selected',
+        'true'
+      )
+    );
+    await user.click(screen.getByRole('button', { name: '保存角色设置' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/已创建独立运行配置.*不会重复创建/);
+    expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1);
+    expect(api.updateRole).toHaveBeenCalledTimes(1);
+
+    // Reload fresh revision & retry save -> reuses createdCfg without calling createRuntimeConfig again
+    api.listRoles.mockResolvedValue([freshRole]);
+    api.updateRole.mockResolvedValueOnce({
+      ...freshRole,
+      runtimeConfigId: createdCfg.runtimeConfigId,
+      revision: 3
+    });
+    await user.click(screen.getAllByRole('button', { name: '重新读取当前修订' })[0]!);
+    await waitFor(() => expect(api.getRole).toHaveBeenCalledWith(baseRole.roleId));
+    await user.click(screen.getByRole('button', { name: '保存角色设置' }));
+
+    await waitFor(() => expect(api.updateRole).toHaveBeenCalledTimes(2));
+    expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1);
+    expect(api.updateRole).toHaveBeenLastCalledWith(
+      freshRole.roleId,
+      2,
+      expect.objectContaining({ runtimeConfigId: createdCfg.runtimeConfigId })
+    );
+  });
+
+  it('R1-06: blocks mixed edits across primary model and advanced override until user discards one side', async () => {
+    const user = userEvent.setup();
+    const createdCfg: RuntimeConfigSummary = {
+      ...baseConfig,
+      runtimeConfigId: '77770000-0000-4000-8000-000000000006',
+      model: { providerId: 'opencode-go', modelId: 'glm-5' }
+    };
+    api.createRuntimeConfig.mockResolvedValue(createdCfg);
+    api.updateRole.mockResolvedValue({
+      ...baseRole,
+      runtimeConfigId: createdCfg.runtimeConfigId,
+      revision: 2
+    });
+
+    render(
+      <RoleSettings
+        role={baseRole}
+        configs={[baseConfig]}
+        roles={[baseRole]}
+        runtimes={[opencodeRuntime]}
+        runtimePreferences={{}}
+        credentials={[]}
+        onChanged={() => undefined}
+      />
+    );
+    await waitFor(() => expect(screen.getByRole('option', { name: /GLM-5/ })).toBeVisible());
+    await user.click(screen.getByRole('option', { name: /GLM-5/ }));
+    await user.click(screen.getByRole('checkbox', { name: /显式覆盖思考 variant/ }));
+
+    expect(screen.getByRole('alert')).toHaveTextContent(/主表单.*高级选项.*同时存在未保存修改/);
+    expect(screen.getByRole('button', { name: '保存角色设置' })).toBeDisabled();
+
+    // Discard advanced side -> primary model change stays intact and saves cleanly
+    await user.click(screen.getByRole('button', { name: '放弃高级项修改' }));
+    expect(screen.getByRole('button', { name: '保存角色设置' })).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: '保存角色设置' }));
+
+    await waitFor(() =>
+      expect(api.createRuntimeConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          model: { providerId: 'opencode-go', modelId: 'glm-5' }
+        })
+      )
+    );
+  });
+
+  it('R1-07: completes initial native model catalog probe under React.StrictMode double-mount', async () => {
+    render(
+      <StrictMode>
+        <RoleSettings
+          role={baseRole}
+          configs={[baseConfig]}
+          roles={[baseRole]}
+          runtimes={[opencodeRuntime]}
+          runtimePreferences={{}}
+          credentials={[]}
+          onChanged={() => undefined}
+        />
+      </StrictMode>
+    );
+
+    expect(
+      await screen.findByRole('option', { name: /DeepSeek V4\.1 Flash.*默认/ })
+    ).toBeVisible();
+    expect(screen.queryByText(/正在读取模型目录/)).not.toBeInTheDocument();
   });
 });

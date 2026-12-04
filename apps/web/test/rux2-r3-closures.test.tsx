@@ -234,18 +234,30 @@ describe('RUX2-R1-01 (R3): RoleSettings write mutex, live self binding/revision 
     api.listRoles.mockResolvedValue([roleA]);
     const liveCfgA = { ...cfgA, revision: 5 };
     api.getRuntimeConfig.mockResolvedValue(liveCfgA);
-    const updatedCfg = { ...liveCfgA, runtimeId: rtBrewNew.runtimeId, revision: 6 };
-    api.updateRuntimeConfig.mockResolvedValue(updatedCfg);
+    const clonedCfg = {
+      ...liveCfgA,
+      runtimeConfigId: 'cfg-a-cloned',
+      runtimeId: rtBrewNew.runtimeId,
+      revision: 1
+    };
+    const updatedRoleA = {
+      ...roleA,
+      runtimeConfigId: clonedCfg.runtimeConfigId,
+      revision: roleA.revision + 1
+    };
+    api.createRuntimeConfig.mockResolvedValue(clonedCfg);
+    api.updateRole.mockResolvedValue(updatedRoleA);
+    const onChanged = vi.fn();
     const onConfigChanged = vi.fn();
 
     render(
       <RoleSettings
         role={roleA}
         roles={[roleA]}
-        configs={[cfgA]}
+        configs={[liveCfgA]}
         runtimes={[rtDesktopOld, rtBrewNew]}
         credentials={[]}
-        onChanged={() => undefined}
+        onChanged={onChanged}
         onConfigChanged={onConfigChanged}
       />
     );
@@ -260,11 +272,20 @@ describe('RUX2-R1-01 (R3): RoleSettings write mutex, live self binding/revision 
 
     await user.click(switchBtn);
     await waitFor(() =>
-      expect(api.updateRuntimeConfig).toHaveBeenCalledWith('cfg-a', 5, {
-        runtimeId: rtBrewNew.runtimeId
+      expect(api.createRuntimeConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          runtimeId: rtBrewNew.runtimeId
+        })
+      )
+    );
+    expect(api.updateRuntimeConfig).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(api.updateRole).toHaveBeenCalledWith(roleA.roleId, roleA.revision, {
+        runtimeConfigId: clonedCfg.runtimeConfigId
       })
     );
-    expect(onConfigChanged).toHaveBeenCalledWith(updatedCfg);
+    expect(onConfigChanged).toHaveBeenCalledWith(clonedCfg);
+    expect(onChanged).toHaveBeenCalledWith(updatedRoleA);
   });
 });
 

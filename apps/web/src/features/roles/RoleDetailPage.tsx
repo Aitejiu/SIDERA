@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Archive,
   ArrowLeft,
   MessageSquare,
@@ -70,6 +71,8 @@ interface RoleDetailPageProps {
   readonly onOpenConnections?: () => void;
   readonly onOpenMemoryConnections?: () => void;
   readonly onObjectTitle: (title: string) => void;
+  readonly launchError?: string | null;
+  readonly onDismissLaunchError?: () => void;
 }
 
 export function RoleDetailPage({
@@ -92,7 +95,9 @@ export function RoleDetailPage({
   onConfigChanged,
   onOpenConnections,
   onOpenMemoryConnections,
-  onObjectTitle
+  onObjectTitle,
+  launchError = null,
+  onDismissLaunchError
 }: RoleDetailPageProps) {
   const [role, setRole] = useState<RoleSummary | null>(null);
   const [loading, setLoading] = useState(true);
@@ -234,6 +239,22 @@ export function RoleDetailPage({
         <span aria-hidden="true">/</span>
         <span title={role.name}>{role.name || '未命名智能体'}</span>
       </div>
+
+      {launchError ? (
+        <div className="config-notice config-notice--attention role-launch-error" role="alert">
+          <AlertTriangle size={15} aria-hidden="true" />
+          <span>{launchError}</span>
+          {onDismissLaunchError ? (
+            <button
+              type="button"
+              className="quiet-button"
+              onClick={onDismissLaunchError}
+            >
+              关闭
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
       <header className="role-detail-header">
         <span className="role-detail-avatar" aria-hidden="true">
