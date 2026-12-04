@@ -13,7 +13,7 @@ import {
   createWorkbenchApp,
   SERVICE_NAME,
   SERVICE_VERSION,
-  startRuntimeAutoSync,
+  startWorkbenchStartupSync,
   type WorkbenchApp
 } from './app.js';
 import { ForegroundTerminalLoginHost, type LoginHostLauncher } from './login-host.js';
@@ -71,7 +71,7 @@ export async function launchWorkbench(options: LaunchWorkbenchOptions): Promise<
   try {
     await workbench.app.listen({ host: options.host, port: options.port });
     if (options.autoSyncRuntimesOnStart ?? true) {
-      void startRuntimeAutoSync(workbench.modules.runtime, workbench.app.log);
+      startWorkbenchStartupSync(workbench);
     }
     return workbench;
   } catch (error) {

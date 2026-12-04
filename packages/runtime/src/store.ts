@@ -3384,6 +3384,24 @@ export function resolveUsageWindow(
 }
 
 /**
+ * Computes a superset lower bound (`>= YEAR_ZERO_START_MS`) covering at least
+ * `Math.max(days, minHorizonDays)` UTC days so switching between `7 / 30 / 90`
+ * day windows hits the in-memory file-fingerprint cache without disk re-reads.
+ */
+export function resolveUsageCacheHorizonStartMs(
+  days: number,
+  parsedNow: ParsedIsoTimestamp,
+  minHorizonDays = 90
+): number {
+  const window = resolveUsageWindow(days, parsedNow);
+  const horizonDays = Math.max(days, minHorizonDays);
+  return Math.max(
+    YEAR_ZERO_START_MS,
+    window.windowStartMs - (horizonDays - days) * 86_400_000
+  );
+}
+
+/**
  * Strictly validates an ISO-8601 timestamp carrying an explicit timezone (`Z` or `±HH:MM`)
  * and verifies that the calendar date (including low years `0000..0099`) and offset are real.
  * Fractional seconds round to milliseconds identically to SQLite `strftime('%Y-%m-%dT%H:%M:%fZ', ...)`.

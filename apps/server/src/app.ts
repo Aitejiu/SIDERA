@@ -17,6 +17,8 @@ import {
 } from '@workbench/catalog';
 import { ChatModuleError, chatMigrations, type ChatDatabase } from '@workbench/chat';
 import {
+  DEFAULT_NATIVE_USAGE_CACHE_WINDOW_DAYS,
+  NATIVE_HISTORICAL_USAGE_KINDS,
   runtimeMigrations,
   RuntimeModuleError,
   WORKBENCH_CONTRACT_VERSION,
@@ -262,22 +264,40 @@ function isWebPagePath(pathname: string): boolean {
   );
 }
 
+export interface StartRuntimeAutoSyncOptions {
+  readonly isClosing?: () => boolean;
+  readonly warmUsageCache?: boolean;
+}
+
+const workbenchStartupSyncStarters = new WeakMap<WorkbenchApp, () => void>();
+
+/**
+ * Triggers the deferred startup runtime auto-sync and native usage cache warm-up
+ * owned by a `WorkbenchApp` instance (used by `launchWorkbench` once listening so
+ * the task shares the app's `closing` gate and `app.close()` drain lifecycle).
+ */
+export function startWorkbenchStartupSync(workbench: WorkbenchApp): void {
+  workbenchStartupSyncStarters.get(workbench)?.();
+}
+
 export function startRuntimeAutoSync(
   runtime: RuntimeModule,
-  logger: FastifyInstance['log']
+  logger: FastifyInstance['log'],
+  options?: StartRuntimeAutoSyncOptions
 ): Promise<void> | undefined {
   if (runtime.availability.installations !== 'available') return undefined;
-  return runtime.installations
-    .syncDiscovered()
-    .then((result) => {
+  if (options?.isClosing?.() === true) return undefined;
+
+  return (async () => {
+    try {
+      const result = await runtime.installations.syncDiscovered();
       if (result.warnings.length > 0) {
         logger.warn(
           { warnings: result.warnings },
           'startup runtime auto-sync finished with warnings'
         );
       }
-    })
-    .catch((error: unknown) => {
+    } catch (error: unknown) {
       if (error instanceof RuntimeModuleError && error.reasonCode === 'runtime_closed') {
         return;
       }
@@ -285,7 +305,57 @@ export function startRuntimeAutoSync(
         { error: error instanceof Error ? error.message : String(error) },
         'startup runtime auto-sync failed'
       );
-    });
+    }
+
+    if (
+      options?.warmUsageCache !== true ||
+      options?.isClosing?.() === true ||
+      runtime.availability.execution !== 'available'
+    ) {
+      return;
+    }
+
+    let registeredKinds: Set<string>;
+    try {
+      const installations = await runtime.installations.list();
+      registeredKinds = new Set(installations.map((item) => item.kind));
+    } catch (error: unknown) {
+      if (error instanceof RuntimeModuleError && error.reasonCode === 'runtime_closed') {
+        return;
+      }
+      logger.warn(
+        { error: error instanceof Error ? error.message : String(error) },
+        'startup usage cache warm-up skipped: could not list installations'
+      );
+      return;
+    }
+
+    const kindsToWarm = NATIVE_HISTORICAL_USAGE_KINDS.filter((kind) =>
+      registeredKinds.has(kind)
+    );
+    for (const kind of kindsToWarm) {
+      if (options?.isClosing?.() === true) break;
+      await new Promise<void>((resolve) => {
+        const timer = setImmediate(resolve);
+        timer.unref?.();
+      });
+      if (options?.isClosing?.() === true) break;
+      try {
+        await runtime.executions.summarizeKindUsage({
+          kind,
+          days: DEFAULT_NATIVE_USAGE_CACHE_WINDOW_DAYS
+        });
+      } catch (error: unknown) {
+        if (error instanceof RuntimeModuleError && error.reasonCode === 'runtime_closed') {
+          break;
+        }
+        logger.warn(
+          { kind, error: error instanceof Error ? error.message : String(error) },
+          'startup usage cache warm-up failed for runtime kind'
+        );
+      }
+    }
+  })();
 }
 
 export async function createWorkbenchApp(
@@ -517,8 +587,18 @@ export async function createWorkbenchApp(
       return { error: 'not_found' };
     });
 
+    let closing = false;
     let startupSyncPromise: Promise<void> | undefined;
+    const warmUsageCache = options.runtimeNativeHistoricalUsage?.enabled === true;
+    const startBackgroundSyncAndWarmup = (): void => {
+      if (closing || startupSyncPromise !== undefined) return;
+      startupSyncPromise = startRuntimeAutoSync(openedModules.runtime, app!.log, {
+        isClosing: () => closing,
+        warmUsageCache
+      });
+    };
     app.addHook('onClose', async () => {
+      closing = true;
       if (startupSyncPromise !== undefined) {
         await startupSyncPromise;
       }
@@ -526,7 +606,7 @@ export async function createWorkbenchApp(
 
     await app.ready();
     if (options.autoSyncRuntimesOnStart === true) {
-      startupSyncPromise = startRuntimeAutoSync(openedModules.runtime, app.log);
+      startBackgroundSyncAndWarmup();
     }
     let closePromise: Promise<void> | undefined;
     const handle: WorkbenchApp = {
@@ -535,6 +615,7 @@ export async function createWorkbenchApp(
       database: openedDatabase,
       startedAt,
       close(): Promise<void> {
+        closing = true;
         closePromise ??= closeResources(
           app,
           openedModules,
@@ -546,6 +627,7 @@ export async function createWorkbenchApp(
         return closePromise;
       }
     };
+    workbenchStartupSyncStarters.set(handle, startBackgroundSyncAndWarmup);
     return handle;
   } catch (error) {
     try {

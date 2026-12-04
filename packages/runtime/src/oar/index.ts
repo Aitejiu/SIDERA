@@ -78,8 +78,17 @@ export {
   type OarNativeSessionServiceOptions
 } from './session-service.js';
 export {
+  DEFAULT_NATIVE_USAGE_CACHE_WINDOW_DAYS,
+  NATIVE_HISTORICAL_USAGE_KINDS,
+  NativeHistoricalUsageCache,
   readNativeHistoricalUsage,
+  type CachedFileUsageEntry,
+  type CachedOpenCodeSqliteEntry,
+  type FileUsageFingerprint,
+  type NativeHistoricalUsageCacheStats,
+  type NativeHistoricalUsageKind,
   type NativeHistoricalUsageReadResult,
   type NativeHistoricalUsageRecord,
+  type OpenCodeSqliteFingerprint,
   type ReadNativeHistoricalUsageOptions
 } from './native-usage-reader.js';

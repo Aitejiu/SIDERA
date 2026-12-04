@@ -1,4 +1,4 @@
-import { createReadStream, lstatSync, promises as fs, readFileSync, type Stats } from 'node:fs';
+import fsSync, { promises as fs, type Stats } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -10,6 +10,18 @@ import {
   defaultCodexHome,
   defaultNativeDataDirectory
 } from './environment.js';
+
+export const NATIVE_HISTORICAL_USAGE_KINDS = [
+  'opencode',
+  'codex',
+  'claude',
+  'pi',
+  'antigravity'
+] as const;
+
+export type NativeHistoricalUsageKind = (typeof NATIVE_HISTORICAL_USAGE_KINDS)[number];
+
+export const DEFAULT_NATIVE_USAGE_CACHE_WINDOW_DAYS = 90;
 
 export interface NativeHistoricalUsageRecord {
   readonly sessionId: string;
@@ -47,11 +59,64 @@ export interface ReadNativeHistoricalUsageOptions {
   readonly piAgentDirectory?: string;
   readonly piEnvironment?: Readonly<Record<string, string>>;
   readonly runtimeEnvironmentOverrides?: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  /** Optional per-instance bounded file-fingerprint cache (never shared globally). */
+  readonly cache?: NativeHistoricalUsageCache;
+  /** Optional wider lower bound (<= windowStartMs) used when populating `cache` for superset windows. */
+  readonly cacheHorizonStartMs?: number;
+}
+
+export interface NativeHistoricalUsageCacheStats {
+  readonly fileHits: number;
+  readonly fileMisses: number;
+  readonly sqliteHits: number;
+  readonly sqliteMisses: number;
+  readonly cachedFiles: number;
+  readonly cachedRecords: number;
+  readonly cachedOpenCodeDbs: number;
+}
+
+export interface FileUsageFingerprint {
+  readonly mtimeMs: number;
+  readonly size: number;
+  readonly ino: number;
+}
+
+export interface CachedFileUsageEntry extends FileUsageFingerprint {
+  readonly filePath: string;
+  readonly records: readonly NativeHistoricalUsageRecord[];
+  /** Optional per-record dedup keys aligned 1:1 with `records` (e.g. Antigravity cross-dir dedup). */
+  readonly dedupKeys?: readonly string[];
+  lastAccessSeq: number;
+}
+
+export interface OpenCodeSqliteFingerprint {
+  readonly dbPath: string;
+  readonly mode: 'snapshot' | 'immutable';
+  readonly dbMtimeMs: number;
+  readonly dbSize: number;
+  readonly dbIno: number;
+  readonly walPresent: boolean;
+  readonly walMtimeMs: number;
+  readonly walSize: number;
+  readonly walIno: number;
+}
+
+export interface CachedOpenCodeSqliteEntry {
+  readonly fingerprint: OpenCodeSqliteFingerprint;
+  readonly horizonStartMs: number;
+  readonly maxSnapshotBytes: number;
+  readonly records: readonly NativeHistoricalUsageRecord[];
+  readonly sqliteSessionIds: ReadonlySet<string>;
+  lastAccessSeq: number;
 }
 
 const MAX_SCAN_DEPTH = 8;
 const MAX_VISITED_DIR_ENTRIES = 5_000;
 const MAX_FILES_PER_KIND = 500;
+const MAX_CACHED_FILES_PER_KIND = MAX_FILES_PER_KIND;
+const MAX_CACHED_RECORDS_PER_KIND = 100_000;
+const MAX_CACHED_RECORDS_TOTAL = 250_000;
+const MAX_CACHED_OPENCODE_DBS = 8;
 const MAX_SINGLE_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_TOTAL_SCAN_BYTES = 256 * 1024 * 1024;
 const MAX_JSONL_LINE_CHARS = 2 * 1024 * 1024;
@@ -61,6 +126,287 @@ const MAX_SQLITE_SESSION_ROWS = 50_000;
 const MAX_SQLITE_WAL_SNAPSHOT_BYTES = 64 * 1024 * 1024;
 const MAX_SQLITE_IMMUTABLE_DB_BYTES = 4 * 1024 * 1024 * 1024;
 const MAX_SQLITE_SNAPSHOT_ATTEMPTS = 3;
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+
+function openCodeSqliteFingerprintsEqual(
+  left: OpenCodeSqliteFingerprint,
+  right: OpenCodeSqliteFingerprint
+): boolean {
+  return (
+    left.dbPath === right.dbPath &&
+    left.mode === right.mode &&
+    left.dbMtimeMs === right.dbMtimeMs &&
+    left.dbSize === right.dbSize &&
+    left.dbIno === right.dbIno &&
+    left.walPresent === right.walPresent &&
+    left.walMtimeMs === right.walMtimeMs &&
+    left.walSize === right.walSize &&
+    left.walIno === right.walIno
+  );
+}
+
+/**
+ * Instance-scoped bounded file-fingerprint incremental cache for native CLI historical usage.
+ *
+ * Inspired by CC Switch (`session_log_sync`) and Magpie (`heat-digests`), unchanged `.jsonl`/`.json`
+ * files and `opencode.db`/`-wal` snapshots are reused with zero file content reads when their
+ * `(mtimeMs, size, ino)` fingerprints match and the requested window stays within the cached
+ * horizon. Never caches `knownWorkbenchSessionIds` filtering or symlink validation: both are
+ * re-evaluated dynamically on every query.
+ */
+export class NativeHistoricalUsageCache {
+  readonly #filesByKind = new Map<string, Map<string, CachedFileUsageEntry>>();
+  readonly #recordCountByKind = new Map<string, number>();
+  readonly #openCodeSqliteByPath = new Map<string, CachedOpenCodeSqliteEntry>();
+  #totalCachedRecords = 0;
+  #accessSeq = 0;
+  #fileHits = 0;
+  #fileMisses = 0;
+  #sqliteHits = 0;
+  #sqliteMisses = 0;
+  #closed = false;
+
+  getFile(
+    kind: string,
+    filePath: string,
+    fingerprint: FileUsageFingerprint
+  ): CachedFileUsageEntry | undefined {
+    if (this.#closed) return undefined;
+    const key = path.resolve(filePath);
+    const entry = this.#filesByKind.get(kind)?.get(key);
+    if (
+      entry !== undefined &&
+      entry.mtimeMs === fingerprint.mtimeMs &&
+      entry.size === fingerprint.size &&
+      entry.ino === fingerprint.ino
+    ) {
+      this.#accessSeq += 1;
+      entry.lastAccessSeq = this.#accessSeq;
+      this.#fileHits += 1;
+      return entry;
+    }
+    this.#fileMisses += 1;
+    return undefined;
+  }
+
+  setFile(kind: string, entry: Omit<CachedFileUsageEntry, 'lastAccessSeq'>): void {
+    if (this.#closed) return;
+    const key = path.resolve(entry.filePath);
+    this.deleteFile(kind, key);
+
+    if (entry.records.length > MAX_CACHED_RECORDS_PER_KIND) {
+      return;
+    }
+
+    let kindMap = this.#filesByKind.get(kind);
+    if (kindMap === undefined) {
+      kindMap = new Map();
+      this.#filesByKind.set(kind, kindMap);
+    }
+
+    this.#accessSeq += 1;
+    const stored: CachedFileUsageEntry = {
+      ...entry,
+      filePath: key,
+      lastAccessSeq: this.#accessSeq
+    };
+    kindMap.set(key, stored);
+    const nextKindCount = (this.#recordCountByKind.get(kind) ?? 0) + stored.records.length;
+    this.#recordCountByKind.set(kind, nextKindCount);
+    this.#totalCachedRecords += stored.records.length;
+
+    this.#evictKindIfNeeded(kind);
+    this.#evictGlobalIfNeeded();
+  }
+
+  deleteFile(kind: string, filePath: string): void {
+    const key = path.resolve(filePath);
+    const kindMap = this.#filesByKind.get(kind);
+    if (kindMap === undefined) return;
+    const existing = kindMap.get(key);
+    if (existing === undefined) return;
+    kindMap.delete(key);
+    const nextKindCount = Math.max(0, (this.#recordCountByKind.get(kind) ?? 0) - existing.records.length);
+    if (kindMap.size === 0) {
+      this.#filesByKind.delete(kind);
+      this.#recordCountByKind.delete(kind);
+    } else {
+      this.#recordCountByKind.set(kind, nextKindCount);
+    }
+    this.#totalCachedRecords = Math.max(0, this.#totalCachedRecords - existing.records.length);
+  }
+
+  pruneKindFiles(kind: string, rootDirs: readonly string[], validPaths: ReadonlySet<string>): void {
+    const kindMap = this.#filesByKind.get(kind);
+    if (kindMap === undefined || kindMap.size === 0) return;
+    const prefixes = rootDirs.map((dir) => {
+      const resolved = path.resolve(dir);
+      return resolved.endsWith(path.sep) ? resolved : `${resolved}${path.sep}`;
+    });
+    for (const filePath of [...kindMap.keys()]) {
+      const underRoots =
+        prefixes.length === 0 || prefixes.some((prefix) => filePath.startsWith(prefix));
+      if (underRoots && !validPaths.has(filePath)) {
+        this.deleteFile(kind, filePath);
+      }
+    }
+  }
+
+  getOpenCodeSqlite(
+    dbPath: string,
+    fingerprint: OpenCodeSqliteFingerprint,
+    requiredWindowStartMs: number,
+    maxSnapshotBytes: number
+  ): CachedOpenCodeSqliteEntry | undefined {
+    if (this.#closed) return undefined;
+    const key = path.resolve(dbPath);
+    const entry = this.#openCodeSqliteByPath.get(key);
+    if (
+      entry !== undefined &&
+      entry.maxSnapshotBytes === maxSnapshotBytes &&
+      requiredWindowStartMs >= entry.horizonStartMs &&
+      openCodeSqliteFingerprintsEqual(entry.fingerprint, fingerprint)
+    ) {
+      this.#accessSeq += 1;
+      entry.lastAccessSeq = this.#accessSeq;
+      this.#sqliteHits += 1;
+      return entry;
+    }
+    this.#sqliteMisses += 1;
+    return undefined;
+  }
+
+  setOpenCodeSqlite(entry: Omit<CachedOpenCodeSqliteEntry, 'lastAccessSeq'>): void {
+    if (this.#closed) return;
+    const key = path.resolve(entry.fingerprint.dbPath);
+    this.deleteOpenCodeSqlite(key);
+
+    if (entry.records.length > MAX_CACHED_RECORDS_PER_KIND) {
+      return;
+    }
+
+    this.#accessSeq += 1;
+    this.#openCodeSqliteByPath.set(key, {
+      ...entry,
+      lastAccessSeq: this.#accessSeq
+    });
+    this.#totalCachedRecords += entry.records.length;
+
+    while (this.#openCodeSqliteByPath.size > MAX_CACHED_OPENCODE_DBS) {
+      this.#evictOldestOpenCodeSqlite();
+    }
+    this.#evictGlobalIfNeeded();
+  }
+
+  deleteOpenCodeSqlite(dbPath: string): void {
+    const key = path.resolve(dbPath);
+    const existing = this.#openCodeSqliteByPath.get(key);
+    if (existing === undefined) return;
+    this.#openCodeSqliteByPath.delete(key);
+    this.#totalCachedRecords = Math.max(0, this.#totalCachedRecords - existing.records.length);
+  }
+
+  clear(): void {
+    this.#filesByKind.clear();
+    this.#recordCountByKind.clear();
+    this.#openCodeSqliteByPath.clear();
+    this.#totalCachedRecords = 0;
+    this.#accessSeq = 0;
+    this.#fileHits = 0;
+    this.#fileMisses = 0;
+    this.#sqliteHits = 0;
+    this.#sqliteMisses = 0;
+  }
+
+  close(): void {
+    this.#closed = true;
+    this.clear();
+  }
+
+  getStats(): NativeHistoricalUsageCacheStats {
+    let cachedFiles = 0;
+    for (const kindMap of this.#filesByKind.values()) {
+      cachedFiles += kindMap.size;
+    }
+    return {
+      fileHits: this.#fileHits,
+      fileMisses: this.#fileMisses,
+      sqliteHits: this.#sqliteHits,
+      sqliteMisses: this.#sqliteMisses,
+      cachedFiles,
+      cachedRecords: this.#totalCachedRecords,
+      cachedOpenCodeDbs: this.#openCodeSqliteByPath.size
+    };
+  }
+
+  #evictKindIfNeeded(kind: string): void {
+    const kindMap = this.#filesByKind.get(kind);
+    if (kindMap === undefined) return;
+    while (
+      kindMap.size > MAX_CACHED_FILES_PER_KIND ||
+      (this.#recordCountByKind.get(kind) ?? 0) > MAX_CACHED_RECORDS_PER_KIND
+    ) {
+      let oldestKey: string | undefined;
+      let oldestSeq = Number.POSITIVE_INFINITY;
+      for (const [key, item] of kindMap) {
+        if (item.lastAccessSeq < oldestSeq) {
+          oldestSeq = item.lastAccessSeq;
+          oldestKey = key;
+        }
+      }
+      if (oldestKey === undefined) break;
+      this.deleteFile(kind, oldestKey);
+      if (!this.#filesByKind.has(kind)) break;
+    }
+  }
+
+  #evictOldestOpenCodeSqlite(): boolean {
+    let oldestKey: string | undefined;
+    let oldestSeq = Number.POSITIVE_INFINITY;
+    for (const [key, item] of this.#openCodeSqliteByPath) {
+      if (item.lastAccessSeq < oldestSeq) {
+        oldestSeq = item.lastAccessSeq;
+        oldestKey = key;
+      }
+    }
+    if (oldestKey === undefined) return false;
+    this.deleteOpenCodeSqlite(oldestKey);
+    return true;
+  }
+
+  #evictGlobalIfNeeded(): void {
+    while (this.#totalCachedRecords > MAX_CACHED_RECORDS_TOTAL) {
+      let oldestKind: string | undefined;
+      let oldestFileKey: string | undefined;
+      let oldestSeq = Number.POSITIVE_INFINITY;
+      for (const [kind, kindMap] of this.#filesByKind) {
+        for (const [key, item] of kindMap) {
+          if (item.lastAccessSeq < oldestSeq) {
+            oldestSeq = item.lastAccessSeq;
+            oldestKind = kind;
+            oldestFileKey = key;
+          }
+        }
+      }
+      let oldestDbKey: string | undefined;
+      for (const [key, item] of this.#openCodeSqliteByPath) {
+        if (item.lastAccessSeq < oldestSeq) {
+          oldestSeq = item.lastAccessSeq;
+          oldestKind = undefined;
+          oldestFileKey = undefined;
+          oldestDbKey = key;
+        }
+      }
+      if (oldestKind !== undefined && oldestFileKey !== undefined) {
+        this.deleteFile(oldestKind, oldestFileKey);
+      } else if (oldestDbKey !== undefined) {
+        this.deleteOpenCodeSqlite(oldestDbKey);
+      } else {
+        break;
+      }
+    }
+  }
+}
 
 const OPENCODE_META_JSON_SELECT =
   "CASE WHEN typeof(data) = 'text' AND json_valid(data) THEN json_object(" +
@@ -101,6 +447,8 @@ interface CandidateFile {
   readonly filePath: string;
   readonly mtimeMs: number;
   readonly size: number;
+  readonly ino: number;
+  readonly sessionIdHint?: string;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -250,8 +598,8 @@ function normalizeDarwinSystemAlias(targetPath: string): string {
 function verifyNoSymlinkPathChain(
   targetPath: string,
   expectedKind: 'file' | 'directory'
-): { readonly ok: boolean; readonly size: number; readonly mtimeMs: number } {
-  const fail = { ok: false, size: 0, mtimeMs: 0 } as const;
+): { readonly ok: boolean; readonly size: number; readonly mtimeMs: number; readonly ino: number } {
+  const fail = { ok: false, size: 0, mtimeMs: 0, ino: 0 } as const;
   if (!path.isAbsolute(targetPath)) return fail;
 
   const normalized = normalizeDarwinSystemAlias(path.resolve(targetPath));
@@ -262,9 +610,9 @@ function verifyNoSymlinkPathChain(
   if (relativeSegments.length === 0) {
     if (expectedKind !== 'directory') return fail;
     try {
-      const rootStat = lstatSync(parsed.root);
+      const rootStat = fsSync.lstatSync(parsed.root);
       if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return fail;
-      return { ok: true, size: rootStat.size, mtimeMs: rootStat.mtimeMs };
+      return { ok: true, size: rootStat.size, mtimeMs: rootStat.mtimeMs, ino: rootStat.ino };
     } catch {
       return fail;
     }
@@ -275,7 +623,7 @@ function verifyNoSymlinkPathChain(
   for (let i = 0; i < relativeSegments.length; i += 1) {
     current = path.join(current, relativeSegments[i]!);
     try {
-      const stat = lstatSync(current);
+      const stat = fsSync.lstatSync(current);
       if (stat.isSymbolicLink()) return fail;
       const isLast = i === relativeSegments.length - 1;
       if (!isLast && !stat.isDirectory()) return fail;
@@ -288,7 +636,7 @@ function verifyNoSymlinkPathChain(
   if (lastStat === undefined) return fail;
   if (expectedKind === 'file' && !lastStat.isFile()) return fail;
   if (expectedKind === 'directory' && !lastStat.isDirectory()) return fail;
-  return { ok: true, size: lastStat.size, mtimeMs: lastStat.mtimeMs };
+  return { ok: true, size: lastStat.size, mtimeMs: lastStat.mtimeMs, ino: lastStat.ino };
 }
 
 function walChecksum(
@@ -435,7 +783,7 @@ function probeAndReadWal(
 ): WalReadProbe {
   let rawStat: Stats;
   try {
-    rawStat = lstatSync(walPath);
+    rawStat = fsSync.lstatSync(walPath);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
     return code === 'ENOENT' || code === 'ENOTDIR' ? { kind: 'absent' } : { kind: 'rejected' };
@@ -483,9 +831,9 @@ function openImmutableReadOnlyMainDb(dbPath: string, dbSize: number): DatabaseSy
  * Never writes to disk, never creates `-shm`, and never silently falls back to a stale main DB
  * when an in-budget non-empty WAL is corrupt or fails ABA convergence.
  */
-function openOpenCodeSqliteReadOnly(
+export function openOpenCodeSqliteReadOnly(
   dbPath: string,
-  readBytes: SqliteSnapshotReadBytes = (filePath) => readFileSync(filePath),
+  readBytes: SqliteSnapshotReadBytes = (filePath) => fsSync.readFileSync(filePath),
   maxSnapshotBytes = MAX_SQLITE_WAL_SNAPSHOT_BYTES
 ): DatabaseSync | undefined {
   const walPath = `${dbPath}-wal`;
@@ -664,7 +1012,12 @@ async function collectRecentFiles(
             if (stat.isSymbolicLink() || !stat.isFile()) continue;
             if (stat.size <= 0 || stat.size > MAX_SINGLE_FILE_BYTES) continue;
             if (stat.mtimeMs < windowStartMs) continue;
-            considerFile({ filePath: fullPath, mtimeMs: stat.mtimeMs, size: stat.size });
+            considerFile({
+              filePath: fullPath,
+              mtimeMs: stat.mtimeMs,
+              size: stat.size,
+              ino: stat.ino
+            });
           } catch {
             // Ignore disappeared or unreadable files.
           }
@@ -699,7 +1052,7 @@ async function forEachJsonlLine(
   filePath: string,
   onLine: (line: string, lineIndex: number) => boolean | void
 ): Promise<void> {
-  const stream = createReadStream(filePath, { encoding: 'utf8' });
+  const stream = fsSync.createReadStream(filePath, { encoding: 'utf8' });
   const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
   let lineIndex = 0;
   try {
@@ -799,6 +1152,576 @@ function extractOpenCodeModelFromData(data: Record<string, unknown>): ModelIdent
   );
 }
 
+function resolveEffectiveScanStartMs(options: ReadNativeHistoricalUsageOptions): number {
+  if (options.cache !== undefined && options.cacheHorizonStartMs !== undefined) {
+    return Math.min(options.windowStartMs, options.cacheHorizonStartMs);
+  }
+  return options.windowStartMs;
+}
+
+function probeOpenCodeSqliteFingerprint(
+  dbPath: string,
+  dbCheck: { readonly size: number; readonly mtimeMs: number; readonly ino: number },
+  maxSnapshotBytes: number
+):
+  | { readonly ok: true; readonly fingerprint: OpenCodeSqliteFingerprint }
+  | { readonly ok: false } {
+  if (dbCheck.size > MAX_SQLITE_IMMUTABLE_DB_BYTES) {
+    return { ok: false };
+  }
+  const resolvedDbPath = path.resolve(dbPath);
+  if (dbCheck.size > maxSnapshotBytes) {
+    return {
+      ok: true,
+      fingerprint: {
+        dbPath: resolvedDbPath,
+        mode: 'immutable',
+        dbMtimeMs: dbCheck.mtimeMs,
+        dbSize: dbCheck.size,
+        dbIno: dbCheck.ino,
+        walPresent: false,
+        walMtimeMs: 0,
+        walSize: 0,
+        walIno: 0
+      }
+    };
+  }
+  const walPath = `${dbPath}-wal`;
+  let walPresent = false;
+  let walMtimeMs = 0;
+  let walSize = 0;
+  let walIno = 0;
+  try {
+    const rawStat = fsSync.lstatSync(walPath);
+    if (rawStat.isSymbolicLink() || !rawStat.isFile()) {
+      return { ok: false };
+    }
+    const walCheck = verifyNoSymlinkPathChain(walPath, 'file');
+    if (!walCheck.ok) {
+      return { ok: false };
+    }
+    walPresent = true;
+    walMtimeMs = walCheck.mtimeMs;
+    walSize = walCheck.size;
+    walIno = walCheck.ino;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+      return { ok: false };
+    }
+  }
+  return {
+    ok: true,
+    fingerprint: {
+      dbPath: resolvedDbPath,
+      mode: 'snapshot',
+      dbMtimeMs: dbCheck.mtimeMs,
+      dbSize: dbCheck.size,
+      dbIno: dbCheck.ino,
+      walPresent,
+      walMtimeMs,
+      walSize,
+      walIno
+    }
+  };
+}
+
+function scanOpenCodeSqliteRecords(
+  dbPath: string,
+  scanStartMs: number,
+  scanEndMs: number,
+  knownWorkbenchSessionIds: ReadonlySet<string>,
+  readBytes?: SqliteSnapshotReadBytes,
+  maxSnapshotBytes = MAX_SQLITE_WAL_SNAPSHOT_BYTES
+): {
+  readonly ok: boolean;
+  readonly records: readonly NativeHistoricalUsageRecord[];
+  readonly sqliteSessionIds: ReadonlySet<string>;
+} {
+  const records: NativeHistoricalUsageRecord[] = [];
+  const countedMessageIds = new Set<string>();
+  const countedSessionIds = new Set<string>();
+  const messageMetaById = new Map<string, { readonly model: ModelIdentity; readonly timestampMs?: number }>();
+  const windowStartMsFloor = Math.floor(scanStartMs);
+
+  let db: DatabaseSync | undefined;
+  let scannedPayloadBytes = 0;
+  try {
+    db = openOpenCodeSqliteReadOnly(dbPath, readBytes, maxSnapshotBytes);
+    if (db === undefined) {
+      return { ok: false, records: [], sqliteSessionIds: countedSessionIds };
+    }
+    const tableRows = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+      .all() as Array<Record<string, unknown>>;
+    const tables = new Set<string>();
+    for (const row of tableRows) {
+      const name = nonEmptyString(row.name);
+      if (name !== undefined) tables.add(name);
+    }
+
+    // Layer 1: `message` table (OpenCode v1 & v2)
+    if (tables.has('message') && scannedPayloadBytes < MAX_TOTAL_SCAN_BYTES) {
+      const cols = sqliteTableColumns(db, 'message');
+      if (cols.has('id') && cols.has('session_id') && cols.has('data')) {
+        const selectCols = ['id', 'session_id', OPENCODE_META_JSON_SELECT];
+        const timeFilters: string[] = [];
+        const params: number[] = [];
+        for (const col of ['time_created', 'time_updated', 'created_at', 'updated_at'] as const) {
+          if (cols.has(col)) {
+            selectCols.push(col);
+            timeFilters.push(sqliteTimestampFilterExpr(col));
+            params.push(windowStartMsFloor);
+          }
+        }
+        const filters: string[] = ["typeof(data) = 'text' AND length(data) <= ?"];
+        params.unshift(MAX_JSONL_LINE_CHARS);
+        if (timeFilters.length > 0) {
+          filters.push(`(${timeFilters.join(' OR ')})`);
+        }
+        const orderClause = sqliteOrderByClause(cols);
+        const stmt = db.prepare(
+          `SELECT ${selectCols.join(', ')} FROM message WHERE ${filters.join(' AND ')} ${orderClause} LIMIT ${MAX_SQLITE_MESSAGE_ROWS}`
+        );
+
+        for (const rawRow of stmt.iterate(...params)) {
+          const row = rawRow as Record<string, unknown>;
+          if (typeof row.meta_json !== 'string' || row.meta_json.length > MAX_JSONL_LINE_CHARS) continue;
+          scannedPayloadBytes += row.meta_json.length;
+          if (scannedPayloadBytes > MAX_TOTAL_SCAN_BYTES) break;
+          const msgId = nonEmptyString(row.id);
+          const sessionId = nonEmptyString(row.session_id);
+          if (sessionId === undefined || knownWorkbenchSessionIds.has(sessionId)) continue;
+          let data: unknown;
+          try {
+            data = JSON.parse(row.meta_json);
+          } catch {
+            continue;
+          }
+          if (!isPlainRecord(data)) continue;
+          if (data.role !== 'assistant') continue;
+
+          const timeObj = isPlainRecord(data.time) ? data.time : undefined;
+          const timestampMs = normalizeTimestampMs(
+            timeObj?.completed ??
+              timeObj?.created ??
+              row.time_updated ??
+              row.time_created ??
+              row.updated_at ??
+              row.created_at
+          );
+          const model = extractOpenCodeModelFromData(data);
+          if (msgId !== undefined) {
+            messageMetaById.set(msgId, { model, timestampMs });
+          }
+          if (
+            timestampMs === undefined ||
+            timestampMs < scanStartMs ||
+            timestampMs > scanEndMs
+          ) {
+            continue;
+          }
+          if (!isPlainRecord(data.tokens)) continue;
+          const tokens = normalizeOpenCodeTokens(data.tokens);
+          if (tokens === null) continue;
+
+          records.push({
+            sessionId,
+            timestampMs,
+            providerId: model.providerId,
+            modelId: model.modelId,
+            ...(model.variant === undefined ? {} : { variant: model.variant }),
+            ...tokens
+          });
+          if (msgId !== undefined) countedMessageIds.add(msgId);
+          countedSessionIds.add(sessionId);
+        }
+      }
+    }
+
+    // Layer 2: `part` table `step-finish` records ONLY for messages not already counted in `message`
+    if (tables.has('part') && scannedPayloadBytes < MAX_TOTAL_SCAN_BYTES) {
+      const cols = sqliteTableColumns(db, 'part');
+      if (cols.has('session_id') && cols.has('data')) {
+        const selectCols = ['session_id', OPENCODE_META_JSON_SELECT];
+        if (cols.has('message_id')) selectCols.push('message_id');
+        const timeFilters: string[] = [];
+        const params: number[] = [];
+        for (const col of ['time_created', 'time_updated', 'created_at', 'updated_at'] as const) {
+          if (cols.has(col)) {
+            selectCols.push(col);
+            timeFilters.push(sqliteTimestampFilterExpr(col));
+            params.push(windowStartMsFloor);
+          }
+        }
+        const filters: string[] = ["typeof(data) = 'text' AND length(data) <= ?"];
+        params.unshift(MAX_JSONL_LINE_CHARS);
+        if (timeFilters.length > 0) {
+          filters.push(`(${timeFilters.join(' OR ')})`);
+        }
+        const orderClause = sqliteOrderByClause(cols);
+        const stmt = db.prepare(
+          `SELECT ${selectCols.join(', ')} FROM part WHERE ${filters.join(' AND ')} ${orderClause} LIMIT ${MAX_SQLITE_PART_ROWS}`
+        );
+
+        for (const rawRow of stmt.iterate(...params)) {
+          const row = rawRow as Record<string, unknown>;
+          if (typeof row.meta_json !== 'string' || row.meta_json.length > MAX_JSONL_LINE_CHARS) continue;
+          scannedPayloadBytes += row.meta_json.length;
+          if (scannedPayloadBytes > MAX_TOTAL_SCAN_BYTES) break;
+          const sessionId = nonEmptyString(row.session_id);
+          if (sessionId === undefined || knownWorkbenchSessionIds.has(sessionId)) continue;
+          const msgId = nonEmptyString(row.message_id);
+          if (msgId !== undefined && countedMessageIds.has(msgId)) continue;
+          let data: unknown;
+          try {
+            data = JSON.parse(row.meta_json);
+          } catch {
+            continue;
+          }
+          if (!isPlainRecord(data)) continue;
+          if (data.type !== 'step-finish' || !isPlainRecord(data.tokens)) continue;
+
+          const timeObj = isPlainRecord(data.time) ? data.time : undefined;
+          const msgMeta = msgId === undefined ? undefined : messageMetaById.get(msgId);
+          const timestampMs = normalizeTimestampMs(
+            timeObj?.end ??
+              timeObj?.completed ??
+              timeObj?.created ??
+              row.time_updated ??
+              row.time_created ??
+              row.updated_at ??
+              row.created_at ??
+              msgMeta?.timestampMs
+          );
+          if (
+            timestampMs === undefined ||
+            timestampMs < scanStartMs ||
+            timestampMs > scanEndMs
+          ) {
+            continue;
+          }
+          const tokens = normalizeOpenCodeTokens(data.tokens);
+          if (tokens === null) continue;
+
+          const partHasModel =
+            nonEmptyString(data.modelID ?? data.modelId) !== undefined ||
+            isPlainRecord(data.model);
+          const model = partHasModel
+            ? extractOpenCodeModelFromData(data)
+            : (msgMeta?.model ?? extractOpenCodeModelFromData(data));
+
+          records.push({
+            sessionId,
+            timestampMs,
+            providerId: model.providerId,
+            modelId: model.modelId,
+            ...(model.variant === undefined ? {} : { variant: model.variant }),
+            ...tokens
+          });
+          countedSessionIds.add(sessionId);
+        }
+      }
+    }
+
+    // Layer 3: `session_message` table (OpenCode v2), skipping sessions already counted via `message`/`part`
+    if (tables.has('session_message') && scannedPayloadBytes < MAX_TOTAL_SCAN_BYTES) {
+      const cols = sqliteTableColumns(db, 'session_message');
+      if (cols.has('session_id')) {
+        const sessionsBeforeV2 = new Set(countedSessionIds);
+        const selectCols = [
+          'id',
+          'message_id',
+          'session_id',
+          'role',
+          'type',
+          'tokens_json',
+          'tokens_input',
+          'tokens_output',
+          'tokens_cache_read',
+          'tokens_cache_write',
+          'tokens_reasoning',
+          'provider_id',
+          'model_id',
+          'variant',
+          'time_created',
+          'time_updated',
+          'created_at',
+          'updated_at'
+        ].filter((col) => cols.has(col));
+        if (cols.has('data')) {
+          selectCols.push(OPENCODE_META_JSON_SELECT);
+        }
+        const filters: string[] = [];
+        const params: number[] = [];
+        if (cols.has('type') && !cols.has('role')) {
+          filters.push("(type IS NULL OR type IN ('assistant', 'step-finish'))");
+        } else if (cols.has('type') && cols.has('role')) {
+          filters.push(
+            "(role = 'assistant' OR type IN ('assistant', 'step-finish') OR (role IS NULL AND type IS NULL))"
+          );
+        }
+        if (cols.has('data')) {
+          filters.push("(data IS NULL OR (typeof(data) = 'text' AND length(data) <= ?))");
+          params.push(MAX_JSONL_LINE_CHARS);
+        }
+        if (cols.has('tokens_json')) {
+          filters.push(
+            "(tokens_json IS NULL OR (typeof(tokens_json) = 'text' AND length(tokens_json) <= ?))"
+          );
+          params.push(MAX_JSONL_LINE_CHARS);
+        }
+        const timeFilters: string[] = [];
+        for (const col of ['time_created', 'time_updated', 'created_at', 'updated_at'] as const) {
+          if (cols.has(col)) {
+            timeFilters.push(sqliteTimestampFilterExpr(col));
+            params.push(windowStartMsFloor);
+          }
+        }
+        if (timeFilters.length > 0) {
+          filters.push(`(${timeFilters.join(' OR ')})`);
+        }
+        const whereClause = filters.length > 0 ? `WHERE ${filters.join(' AND ')}` : '';
+        const orderClause = sqliteOrderByClause(cols);
+        const stmt = db.prepare(
+          `SELECT ${selectCols.join(', ')} FROM session_message ${whereClause} ${orderClause} LIMIT ${MAX_SQLITE_MESSAGE_ROWS}`
+        );
+
+        for (const rawRow of stmt.iterate(...params)) {
+          const row = rawRow as Record<string, unknown>;
+          const payloadSize =
+            (typeof row.meta_json === 'string' ? row.meta_json.length : 0) +
+            (typeof row.tokens_json === 'string' ? row.tokens_json.length : 0);
+          scannedPayloadBytes += Math.max(64, payloadSize);
+          if (scannedPayloadBytes > MAX_TOTAL_SCAN_BYTES) break;
+          const sessionId = nonEmptyString(row.session_id);
+          if (
+            sessionId === undefined ||
+            knownWorkbenchSessionIds.has(sessionId) ||
+            sessionsBeforeV2.has(sessionId)
+          ) {
+            continue;
+          }
+          let data: Record<string, unknown> | undefined;
+          if (typeof row.meta_json === 'string' && row.meta_json.length <= MAX_JSONL_LINE_CHARS) {
+            try {
+              const parsed: unknown = JSON.parse(row.meta_json);
+              if (isPlainRecord(parsed)) data = parsed;
+            } catch {
+              // Fall back to flat columns if present.
+            }
+          }
+          const role = nonEmptyString(data?.role ?? row.role);
+          const rowType = nonEmptyString(data?.type ?? row.type);
+          if (role !== 'assistant' && rowType !== 'assistant' && rowType !== 'step-finish') continue;
+
+          const timeObj = data && isPlainRecord(data.time) ? data.time : undefined;
+          const timestampMs = normalizeTimestampMs(
+            timeObj?.completed ??
+              timeObj?.end ??
+              timeObj?.created ??
+              row.time_updated ??
+              row.time_created ??
+              row.updated_at ??
+              row.created_at
+          );
+          if (
+            timestampMs === undefined ||
+            timestampMs < scanStartMs ||
+            timestampMs > scanEndMs
+          ) {
+            continue;
+          }
+
+          let rawTokens: Record<string, unknown> | undefined;
+          if (data && isPlainRecord(data.tokens)) {
+            rawTokens = data.tokens;
+          } else if (typeof row.tokens_json === 'string') {
+            try {
+              const parsed: unknown = JSON.parse(row.tokens_json);
+              if (isPlainRecord(parsed)) rawTokens = parsed;
+            } catch {
+              // ignore malformed tokens_json
+            }
+          } else if (cols.has('tokens_input') || cols.has('tokens_output')) {
+            rawTokens = {
+              tokens_input: row.tokens_input,
+              tokens_output: row.tokens_output,
+              tokens_cache_read: row.tokens_cache_read,
+              tokens_cache_write: row.tokens_cache_write,
+              tokens_reasoning: row.tokens_reasoning
+            };
+          }
+          if (rawTokens === undefined) continue;
+          const tokens = normalizeOpenCodeTokens(rawTokens);
+          if (tokens === null) continue;
+
+          const dataModel = data !== undefined ? extractOpenCodeModelFromData(data) : undefined;
+          const model =
+            dataModel !== undefined && dataModel.modelId !== 'unknown'
+              ? dataModel
+              : parseModelIdentity(
+                  row.provider_id ?? dataModel?.providerId,
+                  row.model_id,
+                  row.variant ?? dataModel?.variant,
+                  'opencode'
+                );
+
+          records.push({
+            sessionId,
+            timestampMs,
+            providerId: model.providerId,
+            modelId: model.modelId,
+            ...(model.variant === undefined ? {} : { variant: model.variant }),
+            ...tokens
+          });
+          countedSessionIds.add(sessionId);
+        }
+      }
+    }
+
+    // Layer 4: `session` / `session_v2` summary column fallback for sessions with no message/part rows in window
+    for (const sessionTable of ['session', 'session_v2'] as const) {
+      if (!tables.has(sessionTable) || scannedPayloadBytes >= MAX_TOTAL_SCAN_BYTES) continue;
+      const cols = sqliteTableColumns(db, sessionTable);
+      if (cols.has('id') && cols.has('tokens_input') && cols.has('tokens_output')) {
+        const selectCols = [
+          'id',
+          'tokens_input',
+          'tokens_output',
+          ...(cols.has('tokens_cache_read') ? ['tokens_cache_read'] : []),
+          ...(cols.has('tokens_cache_write') ? ['tokens_cache_write'] : []),
+          ...(cols.has('tokens_reasoning') ? ['tokens_reasoning'] : []),
+          ...(cols.has('model')
+            ? [
+                `CASE WHEN typeof(model) = 'text' AND length(model) <= ${MAX_JSONL_LINE_CHARS} THEN model END AS model`
+              ]
+            : []),
+          ...(cols.has('time_updated') ? ['time_updated'] : []),
+          ...(cols.has('updated_at') ? ['updated_at'] : []),
+          ...(cols.has('time_created') ? ['time_created'] : []),
+          ...(cols.has('created_at') ? ['created_at'] : [])
+        ];
+        const timeFilters: string[] = [];
+        const params: number[] = [];
+        for (const col of ['time_updated', 'updated_at', 'time_created', 'created_at'] as const) {
+          if (cols.has(col)) {
+            timeFilters.push(sqliteTimestampFilterExpr(col));
+            params.push(windowStartMsFloor);
+          }
+        }
+        const whereClause = timeFilters.length > 0 ? `WHERE (${timeFilters.join(' OR ')})` : '';
+        const orderClause = sqliteOrderByClause(cols);
+        const stmt = db.prepare(
+          `SELECT ${selectCols.join(', ')} FROM ${sessionTable} ${whereClause} ${orderClause} LIMIT ${MAX_SQLITE_SESSION_ROWS}`
+        );
+
+        for (const rawRow of stmt.iterate(...params)) {
+          const row = rawRow as Record<string, unknown>;
+          scannedPayloadBytes += 64;
+          if (scannedPayloadBytes > MAX_TOTAL_SCAN_BYTES) break;
+          const sessionId = nonEmptyString(row.id);
+          if (
+            sessionId === undefined ||
+            knownWorkbenchSessionIds.has(sessionId) ||
+            countedSessionIds.has(sessionId)
+          ) {
+            continue;
+          }
+          const timestampMs = normalizeTimestampMs(
+            row.time_updated ?? row.updated_at ?? row.time_created ?? row.created_at
+          );
+          if (
+            timestampMs === undefined ||
+            timestampMs < scanStartMs ||
+            timestampMs > scanEndMs
+          ) {
+            continue;
+          }
+          const tokens = normalizeOpenCodeTokens({
+            tokens_input: row.tokens_input,
+            tokens_output: row.tokens_output,
+            tokens_cache_read: row.tokens_cache_read,
+            tokens_cache_write: row.tokens_cache_write,
+            tokens_reasoning: row.tokens_reasoning
+          });
+          if (tokens === null) continue;
+          let model: ModelIdentity = { providerId: 'opencode', modelId: 'unknown' };
+          if (typeof row.model === 'string' && row.model.trim() !== '') {
+            try {
+              const parsedModel: unknown = JSON.parse(row.model);
+              if (isPlainRecord(parsedModel)) {
+                model = extractOpenCodeModelFromData({ model: parsedModel });
+              } else if (typeof parsedModel === 'string') {
+                model = parseModelIdentity(undefined, parsedModel, undefined, 'opencode');
+              }
+            } catch {
+              model = parseModelIdentity(undefined, row.model, undefined, 'opencode');
+            }
+          }
+          records.push({
+            sessionId,
+            timestampMs,
+            providerId: model.providerId,
+            modelId: model.modelId,
+            ...(model.variant === undefined ? {} : { variant: model.variant }),
+            ...tokens
+          });
+          countedSessionIds.add(sessionId);
+        }
+      }
+    }
+
+    return { ok: true, records, sqliteSessionIds: countedSessionIds };
+  } catch {
+    // Corrupt/locked SQLite database degrades cleanly to legacy JSON fallback.
+    return { ok: false, records: [], sqliteSessionIds: countedSessionIds };
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Ignore close error on broken handle.
+    }
+  }
+}
+
+async function parseOpenCodeLegacyJsonFile(
+  filePath: string,
+  mtimeMs: number
+): Promise<readonly NativeHistoricalUsageRecord[]> {
+  try {
+    const content = await fs.readFile(filePath, 'utf8');
+    if (content.length > MAX_JSONL_LINE_CHARS) return [];
+    const parsed: unknown = JSON.parse(content);
+    if (!isPlainRecord(parsed) || parsed.role !== 'assistant' || !isPlainRecord(parsed.tokens)) {
+      return [];
+    }
+    const sessionId =
+      nonEmptyString(parsed.sessionID ?? parsed.sessionId) ??
+      path.basename(path.dirname(filePath));
+    if (sessionId === '') return [];
+    const timeObj = isPlainRecord(parsed.time) ? parsed.time : undefined;
+    const timestampMs = normalizeTimestampMs(timeObj?.completed ?? timeObj?.created ?? mtimeMs);
+    if (timestampMs === undefined) return [];
+    const tokens = normalizeOpenCodeTokens(parsed.tokens);
+    if (tokens === null) return [];
+    const model = extractOpenCodeModelFromData(parsed);
+    return [
+      {
+        sessionId,
+        timestampMs,
+        providerId: model.providerId,
+        modelId: model.modelId,
+        ...(model.variant === undefined ? {} : { variant: model.variant }),
+        ...tokens
+      }
+    ];
+  } catch {
+    // Ignore malformed JSON files.
+    return [];
+  }
+}
+
 export async function readOpenCodeHistoricalUsage(
   options: ReadNativeHistoricalUsageOptions,
   readBytes?: SqliteSnapshotReadBytes,
@@ -806,501 +1729,193 @@ export async function readOpenCodeHistoricalUsage(
 ): Promise<readonly NativeHistoricalUsageRecord[]> {
   const { dbPath, legacyMessageDir } = resolveOpenCodePaths(options);
   const records: NativeHistoricalUsageRecord[] = [];
-  const countedMessageIds = new Set<string>();
-  const countedSessionIds = new Set<string>();
-  const messageMetaById = new Map<string, { readonly model: ModelIdentity; readonly timestampMs?: number }>();
-  const windowStartMsFloor = Math.floor(options.windowStartMs);
+  const sqliteSessionIds = new Set<string>();
+  const effectiveScanStartMs = resolveEffectiveScanStartMs(options);
 
   const dbCheck = verifyNoSymlinkPathChain(dbPath, 'file');
-  if (dbCheck.ok) {
-    let db: DatabaseSync | undefined;
-    let scannedPayloadBytes = 0;
-    try {
-      db = openOpenCodeSqliteReadOnly(dbPath, readBytes, maxSnapshotBytes);
-      if (db !== undefined) {
-      const tableRows = db
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-        .all() as Array<Record<string, unknown>>;
-      const tables = new Set<string>();
-      for (const row of tableRows) {
-        const name = nonEmptyString(row.name);
-        if (name !== undefined) tables.add(name);
-      }
-
-      // Layer 1: `message` table (OpenCode v1 & v2)
-      if (tables.has('message') && scannedPayloadBytes < MAX_TOTAL_SCAN_BYTES) {
-        const cols = sqliteTableColumns(db, 'message');
-        if (cols.has('id') && cols.has('session_id') && cols.has('data')) {
-          const selectCols = ['id', 'session_id', OPENCODE_META_JSON_SELECT];
-          const timeFilters: string[] = [];
-          const params: number[] = [];
-          for (const col of ['time_created', 'time_updated', 'created_at', 'updated_at'] as const) {
-            if (cols.has(col)) {
-              selectCols.push(col);
-              timeFilters.push(sqliteTimestampFilterExpr(col));
-              params.push(windowStartMsFloor);
-            }
-          }
-          const filters: string[] = ["typeof(data) = 'text' AND length(data) <= ?"];
-          params.unshift(MAX_JSONL_LINE_CHARS);
-          if (timeFilters.length > 0) {
-            filters.push(`(${timeFilters.join(' OR ')})`);
-          }
-          const orderClause = sqliteOrderByClause(cols);
-          const stmt = db.prepare(
-            `SELECT ${selectCols.join(', ')} FROM message WHERE ${filters.join(' AND ')} ${orderClause} LIMIT ${MAX_SQLITE_MESSAGE_ROWS}`
-          );
-
-          for (const rawRow of stmt.iterate(...params)) {
-            const row = rawRow as Record<string, unknown>;
-            if (typeof row.meta_json !== 'string' || row.meta_json.length > MAX_JSONL_LINE_CHARS) continue;
-            scannedPayloadBytes += row.meta_json.length;
-            if (scannedPayloadBytes > MAX_TOTAL_SCAN_BYTES) break;
-            const msgId = nonEmptyString(row.id);
-            const sessionId = nonEmptyString(row.session_id);
-            if (sessionId === undefined || options.knownWorkbenchSessionIds.has(sessionId)) continue;
-            let data: unknown;
-            try {
-              data = JSON.parse(row.meta_json);
-            } catch {
-              continue;
-            }
-            if (!isPlainRecord(data)) continue;
-            if (data.role !== 'assistant') continue;
-
-            const timeObj = isPlainRecord(data.time) ? data.time : undefined;
-            const timestampMs = normalizeTimestampMs(
-              timeObj?.completed ??
-                timeObj?.created ??
-                row.time_updated ??
-                row.time_created ??
-                row.updated_at ??
-                row.created_at
-            );
-            const model = extractOpenCodeModelFromData(data);
-            if (msgId !== undefined) {
-              messageMetaById.set(msgId, { model, timestampMs });
-            }
-            if (
-              timestampMs === undefined ||
-              timestampMs < options.windowStartMs ||
-              timestampMs > options.windowEndMs
-            ) {
-              continue;
-            }
-            if (!isPlainRecord(data.tokens)) continue;
-            const tokens = normalizeOpenCodeTokens(data.tokens);
-            if (tokens === null) continue;
-
-            records.push({
-              sessionId,
-              timestampMs,
-              providerId: model.providerId,
-              modelId: model.modelId,
-              ...(model.variant === undefined ? {} : { variant: model.variant }),
-              ...tokens
-            });
-            if (msgId !== undefined) countedMessageIds.add(msgId);
-            countedSessionIds.add(sessionId);
+  if (!dbCheck.ok) {
+    options.cache?.deleteOpenCodeSqlite(dbPath);
+  } else {
+    const probe = probeOpenCodeSqliteFingerprint(dbPath, dbCheck, maxSnapshotBytes);
+    if (!probe.ok) {
+      options.cache?.deleteOpenCodeSqlite(dbPath);
+    } else if (options.cache !== undefined) {
+      const cached = options.cache.getOpenCodeSqlite(
+        dbPath,
+        probe.fingerprint,
+        options.windowStartMs,
+        maxSnapshotBytes
+      );
+      if (cached !== undefined) {
+        for (const sid of cached.sqliteSessionIds) {
+          sqliteSessionIds.add(sid);
+        }
+        for (const rec of cached.records) {
+          if (
+            !options.knownWorkbenchSessionIds.has(rec.sessionId) &&
+            rec.timestampMs >= options.windowStartMs &&
+            rec.timestampMs <= options.windowEndMs
+          ) {
+            records.push(rec);
           }
         }
-      }
-
-      // Layer 2: `part` table `step-finish` records ONLY for messages not already counted in `message`
-      if (tables.has('part') && scannedPayloadBytes < MAX_TOTAL_SCAN_BYTES) {
-        const cols = sqliteTableColumns(db, 'part');
-        if (cols.has('session_id') && cols.has('data')) {
-          const selectCols = ['session_id', OPENCODE_META_JSON_SELECT];
-          if (cols.has('message_id')) selectCols.push('message_id');
-          const timeFilters: string[] = [];
-          const params: number[] = [];
-          for (const col of ['time_created', 'time_updated', 'created_at', 'updated_at'] as const) {
-            if (cols.has(col)) {
-              selectCols.push(col);
-              timeFilters.push(sqliteTimestampFilterExpr(col));
-              params.push(windowStartMsFloor);
-            }
+      } else {
+        const scanned = scanOpenCodeSqliteRecords(
+          dbPath,
+          effectiveScanStartMs,
+          Number.POSITIVE_INFINITY,
+          EMPTY_STRING_SET,
+          readBytes,
+          maxSnapshotBytes
+        );
+        if (scanned.ok) {
+          options.cache.setOpenCodeSqlite({
+            fingerprint: probe.fingerprint,
+            horizonStartMs: effectiveScanStartMs,
+            maxSnapshotBytes,
+            records: scanned.records,
+            sqliteSessionIds: scanned.sqliteSessionIds
+          });
+          for (const sid of scanned.sqliteSessionIds) {
+            sqliteSessionIds.add(sid);
           }
-          const filters: string[] = ["typeof(data) = 'text' AND length(data) <= ?"];
-          params.unshift(MAX_JSONL_LINE_CHARS);
-          if (timeFilters.length > 0) {
-            filters.push(`(${timeFilters.join(' OR ')})`);
-          }
-          const orderClause = sqliteOrderByClause(cols);
-          const stmt = db.prepare(
-            `SELECT ${selectCols.join(', ')} FROM part WHERE ${filters.join(' AND ')} ${orderClause} LIMIT ${MAX_SQLITE_PART_ROWS}`
-          );
-
-          for (const rawRow of stmt.iterate(...params)) {
-            const row = rawRow as Record<string, unknown>;
-            if (typeof row.meta_json !== 'string' || row.meta_json.length > MAX_JSONL_LINE_CHARS) continue;
-            scannedPayloadBytes += row.meta_json.length;
-            if (scannedPayloadBytes > MAX_TOTAL_SCAN_BYTES) break;
-            const sessionId = nonEmptyString(row.session_id);
-            if (sessionId === undefined || options.knownWorkbenchSessionIds.has(sessionId)) continue;
-            const msgId = nonEmptyString(row.message_id);
-            if (msgId !== undefined && countedMessageIds.has(msgId)) continue;
-            let data: unknown;
-            try {
-              data = JSON.parse(row.meta_json);
-            } catch {
-              continue;
-            }
-            if (!isPlainRecord(data)) continue;
-            if (data.type !== 'step-finish' || !isPlainRecord(data.tokens)) continue;
-
-            const timeObj = isPlainRecord(data.time) ? data.time : undefined;
-            const msgMeta = msgId === undefined ? undefined : messageMetaById.get(msgId);
-            const timestampMs = normalizeTimestampMs(
-              timeObj?.end ??
-                timeObj?.completed ??
-                timeObj?.created ??
-                row.time_updated ??
-                row.time_created ??
-                row.updated_at ??
-                row.created_at ??
-                msgMeta?.timestampMs
-            );
+          for (const rec of scanned.records) {
             if (
-              timestampMs === undefined ||
-              timestampMs < options.windowStartMs ||
-              timestampMs > options.windowEndMs
+              !options.knownWorkbenchSessionIds.has(rec.sessionId) &&
+              rec.timestampMs >= options.windowStartMs &&
+              rec.timestampMs <= options.windowEndMs
             ) {
-              continue;
+              records.push(rec);
             }
-            const tokens = normalizeOpenCodeTokens(data.tokens);
-            if (tokens === null) continue;
-
-            const partHasModel =
-              nonEmptyString(data.modelID ?? data.modelId) !== undefined ||
-              isPlainRecord(data.model);
-            const model = partHasModel
-              ? extractOpenCodeModelFromData(data)
-              : (msgMeta?.model ?? extractOpenCodeModelFromData(data));
-
-            records.push({
-              sessionId,
-              timestampMs,
-              providerId: model.providerId,
-              modelId: model.modelId,
-              ...(model.variant === undefined ? {} : { variant: model.variant }),
-              ...tokens
-            });
-            countedSessionIds.add(sessionId);
           }
+        } else {
+          options.cache.deleteOpenCodeSqlite(dbPath);
         }
       }
-
-      // Layer 3: `session_message` table (OpenCode v2), skipping sessions already counted via `message`/`part`
-      if (tables.has('session_message') && scannedPayloadBytes < MAX_TOTAL_SCAN_BYTES) {
-        const cols = sqliteTableColumns(db, 'session_message');
-        if (cols.has('session_id')) {
-          const sessionsBeforeV2 = new Set(countedSessionIds);
-          const selectCols = [
-            'id',
-            'message_id',
-            'session_id',
-            'role',
-            'type',
-            'tokens_json',
-            'tokens_input',
-            'tokens_output',
-            'tokens_cache_read',
-            'tokens_cache_write',
-            'tokens_reasoning',
-            'provider_id',
-            'model_id',
-            'variant',
-            'time_created',
-            'time_updated',
-            'created_at',
-            'updated_at'
-          ].filter((col) => cols.has(col));
-          if (cols.has('data')) {
-            selectCols.push(OPENCODE_META_JSON_SELECT);
-          }
-          const filters: string[] = [];
-          const params: number[] = [];
-          if (cols.has('type') && !cols.has('role')) {
-            filters.push("(type IS NULL OR type IN ('assistant', 'step-finish'))");
-          } else if (cols.has('type') && cols.has('role')) {
-            filters.push(
-              "(role = 'assistant' OR type IN ('assistant', 'step-finish') OR (role IS NULL AND type IS NULL))"
-            );
-          }
-          if (cols.has('data')) {
-            filters.push("(data IS NULL OR (typeof(data) = 'text' AND length(data) <= ?))");
-            params.push(MAX_JSONL_LINE_CHARS);
-          }
-          if (cols.has('tokens_json')) {
-            filters.push(
-              "(tokens_json IS NULL OR (typeof(tokens_json) = 'text' AND length(tokens_json) <= ?))"
-            );
-            params.push(MAX_JSONL_LINE_CHARS);
-          }
-          const timeFilters: string[] = [];
-          for (const col of ['time_created', 'time_updated', 'created_at', 'updated_at'] as const) {
-            if (cols.has(col)) {
-              timeFilters.push(sqliteTimestampFilterExpr(col));
-              params.push(windowStartMsFloor);
-            }
-          }
-          if (timeFilters.length > 0) {
-            filters.push(`(${timeFilters.join(' OR ')})`);
-          }
-          const whereClause = filters.length > 0 ? `WHERE ${filters.join(' AND ')}` : '';
-          const orderClause = sqliteOrderByClause(cols);
-          const stmt = db.prepare(
-            `SELECT ${selectCols.join(', ')} FROM session_message ${whereClause} ${orderClause} LIMIT ${MAX_SQLITE_MESSAGE_ROWS}`
-          );
-
-          for (const rawRow of stmt.iterate(...params)) {
-            const row = rawRow as Record<string, unknown>;
-            const payloadSize =
-              (typeof row.meta_json === 'string' ? row.meta_json.length : 0) +
-              (typeof row.tokens_json === 'string' ? row.tokens_json.length : 0);
-            scannedPayloadBytes += Math.max(64, payloadSize);
-            if (scannedPayloadBytes > MAX_TOTAL_SCAN_BYTES) break;
-            const sessionId = nonEmptyString(row.session_id);
-            if (
-              sessionId === undefined ||
-              options.knownWorkbenchSessionIds.has(sessionId) ||
-              sessionsBeforeV2.has(sessionId)
-            ) {
-              continue;
-            }
-            let data: Record<string, unknown> | undefined;
-            if (typeof row.meta_json === 'string' && row.meta_json.length <= MAX_JSONL_LINE_CHARS) {
-              try {
-                const parsed: unknown = JSON.parse(row.meta_json);
-                if (isPlainRecord(parsed)) data = parsed;
-              } catch {
-                // Fall back to flat columns if present.
-              }
-            }
-            const role = nonEmptyString(data?.role ?? row.role);
-            const rowType = nonEmptyString(data?.type ?? row.type);
-            if (role !== 'assistant' && rowType !== 'assistant' && rowType !== 'step-finish') continue;
-
-            const timeObj = data && isPlainRecord(data.time) ? data.time : undefined;
-            const timestampMs = normalizeTimestampMs(
-              timeObj?.completed ??
-                timeObj?.end ??
-                timeObj?.created ??
-                row.time_updated ??
-                row.time_created ??
-                row.updated_at ??
-                row.created_at
-            );
-            if (
-              timestampMs === undefined ||
-              timestampMs < options.windowStartMs ||
-              timestampMs > options.windowEndMs
-            ) {
-              continue;
-            }
-
-            let rawTokens: Record<string, unknown> | undefined;
-            if (data && isPlainRecord(data.tokens)) {
-              rawTokens = data.tokens;
-            } else if (typeof row.tokens_json === 'string') {
-              try {
-                const parsed: unknown = JSON.parse(row.tokens_json);
-                if (isPlainRecord(parsed)) rawTokens = parsed;
-              } catch {
-                // ignore malformed tokens_json
-              }
-            } else if (cols.has('tokens_input') || cols.has('tokens_output')) {
-              rawTokens = {
-                tokens_input: row.tokens_input,
-                tokens_output: row.tokens_output,
-                tokens_cache_read: row.tokens_cache_read,
-                tokens_cache_write: row.tokens_cache_write,
-                tokens_reasoning: row.tokens_reasoning
-              };
-            }
-            if (rawTokens === undefined) continue;
-            const tokens = normalizeOpenCodeTokens(rawTokens);
-            if (tokens === null) continue;
-
-            const dataModel = data !== undefined ? extractOpenCodeModelFromData(data) : undefined;
-            const model =
-              dataModel !== undefined && dataModel.modelId !== 'unknown'
-                ? dataModel
-                : parseModelIdentity(
-                    row.provider_id ?? dataModel?.providerId,
-                    row.model_id,
-                    row.variant ?? dataModel?.variant,
-                    'opencode'
-                  );
-
-            records.push({
-              sessionId,
-              timestampMs,
-              providerId: model.providerId,
-              modelId: model.modelId,
-              ...(model.variant === undefined ? {} : { variant: model.variant }),
-              ...tokens
-            });
-            countedSessionIds.add(sessionId);
-          }
-        }
+    } else {
+      const scanned = scanOpenCodeSqliteRecords(
+        dbPath,
+        options.windowStartMs,
+        options.windowEndMs,
+        options.knownWorkbenchSessionIds,
+        readBytes,
+        maxSnapshotBytes
+      );
+      for (const sid of scanned.sqliteSessionIds) {
+        sqliteSessionIds.add(sid);
       }
-
-      // Layer 4: `session` / `session_v2` summary column fallback for sessions with no message/part rows in window
-      for (const sessionTable of ['session', 'session_v2'] as const) {
-        if (!tables.has(sessionTable) || scannedPayloadBytes >= MAX_TOTAL_SCAN_BYTES) continue;
-        const cols = sqliteTableColumns(db, sessionTable);
-        if (cols.has('id') && cols.has('tokens_input') && cols.has('tokens_output')) {
-          const selectCols = [
-            'id',
-            'tokens_input',
-            'tokens_output',
-            ...(cols.has('tokens_cache_read') ? ['tokens_cache_read'] : []),
-            ...(cols.has('tokens_cache_write') ? ['tokens_cache_write'] : []),
-            ...(cols.has('tokens_reasoning') ? ['tokens_reasoning'] : []),
-            ...(cols.has('model')
-              ? [
-                  `CASE WHEN typeof(model) = 'text' AND length(model) <= ${MAX_JSONL_LINE_CHARS} THEN model END AS model`
-                ]
-              : []),
-            ...(cols.has('time_updated') ? ['time_updated'] : []),
-            ...(cols.has('updated_at') ? ['updated_at'] : []),
-            ...(cols.has('time_created') ? ['time_created'] : []),
-            ...(cols.has('created_at') ? ['created_at'] : [])
-          ];
-          const timeFilters: string[] = [];
-          const params: number[] = [];
-          for (const col of ['time_updated', 'updated_at', 'time_created', 'created_at'] as const) {
-            if (cols.has(col)) {
-              timeFilters.push(sqliteTimestampFilterExpr(col));
-              params.push(windowStartMsFloor);
-            }
-          }
-          const whereClause = timeFilters.length > 0 ? `WHERE (${timeFilters.join(' OR ')})` : '';
-          const orderClause = sqliteOrderByClause(cols);
-          const stmt = db.prepare(
-            `SELECT ${selectCols.join(', ')} FROM ${sessionTable} ${whereClause} ${orderClause} LIMIT ${MAX_SQLITE_SESSION_ROWS}`
-          );
-
-          for (const rawRow of stmt.iterate(...params)) {
-            const row = rawRow as Record<string, unknown>;
-            scannedPayloadBytes += 64;
-            if (scannedPayloadBytes > MAX_TOTAL_SCAN_BYTES) break;
-            const sessionId = nonEmptyString(row.id);
-            if (
-              sessionId === undefined ||
-              options.knownWorkbenchSessionIds.has(sessionId) ||
-              countedSessionIds.has(sessionId)
-            ) {
-              continue;
-            }
-            const timestampMs = normalizeTimestampMs(
-              row.time_updated ?? row.updated_at ?? row.time_created ?? row.created_at
-            );
-            if (
-              timestampMs === undefined ||
-              timestampMs < options.windowStartMs ||
-              timestampMs > options.windowEndMs
-            ) {
-              continue;
-            }
-            const tokens = normalizeOpenCodeTokens({
-              tokens_input: row.tokens_input,
-              tokens_output: row.tokens_output,
-              tokens_cache_read: row.tokens_cache_read,
-              tokens_cache_write: row.tokens_cache_write,
-              tokens_reasoning: row.tokens_reasoning
-            });
-            if (tokens === null) continue;
-            let model: ModelIdentity = { providerId: 'opencode', modelId: 'unknown' };
-            if (typeof row.model === 'string' && row.model.trim() !== '') {
-              try {
-                const parsedModel: unknown = JSON.parse(row.model);
-                if (isPlainRecord(parsedModel)) {
-                  model = extractOpenCodeModelFromData({ model: parsedModel });
-                } else if (typeof parsedModel === 'string') {
-                  model = parseModelIdentity(undefined, parsedModel, undefined, 'opencode');
-                }
-              } catch {
-                model = parseModelIdentity(undefined, row.model, undefined, 'opencode');
-              }
-            }
-            records.push({
-              sessionId,
-              timestampMs,
-              providerId: model.providerId,
-              modelId: model.modelId,
-              ...(model.variant === undefined ? {} : { variant: model.variant }),
-              ...tokens
-            });
-            countedSessionIds.add(sessionId);
-          }
-        }
-      }
-      }
-    } catch {
-      // Corrupt/locked SQLite database degrades cleanly to legacy JSON fallback.
-    } finally {
-      try {
-        db?.close();
-      } catch {
-        // Ignore close error on broken handle.
+      for (const rec of scanned.records) {
+        records.push(rec);
       }
     }
   }
 
   // Layer 5: Legacy JSON storage `<opencodeDir>/storage/message/` (skip sessions already in SQLite)
-  const sqliteSessionIds = new Set(countedSessionIds);
   const legacyFiles = await collectRecentFiles(
     legacyMessageDir,
     '.json',
-    options.windowStartMs
+    effectiveScanStartMs
   );
+  const validLegacyPaths = new Set<string>();
   for (const file of legacyFiles) {
-    try {
-      const content = await fs.readFile(file.filePath, 'utf8');
-      if (content.length > MAX_JSONL_LINE_CHARS) continue;
-      const parsed: unknown = JSON.parse(content);
-      if (!isPlainRecord(parsed) || parsed.role !== 'assistant' || !isPlainRecord(parsed.tokens)) {
-        continue;
-      }
-      const sessionId =
-        nonEmptyString(parsed.sessionID ?? parsed.sessionId) ??
-        path.basename(path.dirname(file.filePath));
-      if (
-        sessionId === '' ||
-        options.knownWorkbenchSessionIds.has(sessionId) ||
-        sqliteSessionIds.has(sessionId)
-      ) {
-        continue;
-      }
-      const timeObj = isPlainRecord(parsed.time) ? parsed.time : undefined;
-      const timestampMs = normalizeTimestampMs(timeObj?.completed ?? timeObj?.created ?? file.mtimeMs);
-      if (
-        timestampMs === undefined ||
-        timestampMs < options.windowStartMs ||
-        timestampMs > options.windowEndMs
-      ) {
-        continue;
-      }
-      const tokens = normalizeOpenCodeTokens(parsed.tokens);
-      if (tokens === null) continue;
-      const model = extractOpenCodeModelFromData(parsed);
-      records.push({
-        sessionId,
-        timestampMs,
-        providerId: model.providerId,
-        modelId: model.modelId,
-        ...(model.variant === undefined ? {} : { variant: model.variant }),
-        ...tokens
+    const check = verifyNoSymlinkPathChain(file.filePath, 'file');
+    if (!check.ok) {
+      options.cache?.deleteFile('opencode:legacy', file.filePath);
+      continue;
+    }
+    validLegacyPaths.add(path.resolve(file.filePath));
+    const cached = options.cache?.getFile('opencode:legacy', file.filePath, check);
+    const fileRecords =
+      cached !== undefined
+        ? cached.records
+        : await parseOpenCodeLegacyJsonFile(file.filePath, check.mtimeMs);
+    if (cached === undefined) {
+      options.cache?.setFile('opencode:legacy', {
+        filePath: file.filePath,
+        mtimeMs: check.mtimeMs,
+        size: check.size,
+        ino: check.ino,
+        records: fileRecords
       });
-    } catch {
-      // Ignore malformed JSON files.
+    }
+    for (const rec of fileRecords) {
+      if (
+        options.knownWorkbenchSessionIds.has(rec.sessionId) ||
+        sqliteSessionIds.has(rec.sessionId) ||
+        rec.timestampMs < options.windowStartMs ||
+        rec.timestampMs > options.windowEndMs
+      ) {
+        continue;
+      }
+      records.push(rec);
     }
   }
+  options.cache?.pruneKindFiles('opencode:legacy', [legacyMessageDir], validLegacyPaths);
 
   return records;
+}
+
+async function parseClaudeJsonlFile(
+  filePath: string,
+  mtimeMs: number
+): Promise<readonly NativeHistoricalUsageRecord[]> {
+  const fileSessionFallback = path.basename(filePath, '.jsonl');
+  const deduped = new Map<string, NativeHistoricalUsageRecord>();
+
+  await forEachJsonlLine(filePath, (line, lineIndex) => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (!isPlainRecord(parsed)) return;
+    const message = isPlainRecord(parsed.message) ? parsed.message : undefined;
+    if (parsed.type !== 'assistant' && message?.role !== 'assistant') return;
+    const usage = isPlainRecord(message?.usage)
+      ? message.usage
+      : isPlainRecord(parsed.usage)
+        ? parsed.usage
+        : undefined;
+    if (usage === undefined) return;
+
+    const sessionId =
+      nonEmptyString(parsed.sessionId ?? parsed.session_id) ?? fileSessionFallback;
+    if (sessionId === '') return;
+
+    const rawInput = nonNegativeNumber(usage.input_tokens);
+    const cacheRead = nonNegativeNumber(usage.cache_read_input_tokens);
+    const cacheWrite = nonNegativeNumber(usage.cache_creation_input_tokens);
+    const outputTokens = nonNegativeNumber(usage.output_tokens);
+    const inputTokens = rawInput + cacheRead + cacheWrite;
+    if (inputTokens + outputTokens <= 0) return;
+
+    const timestampMs = normalizeTimestampMs(
+      parsed.timestamp ?? message?.timestamp ?? mtimeMs
+    );
+    if (timestampMs === undefined) return;
+
+    const model = parseModelIdentity(undefined, message?.model ?? parsed.model, undefined, 'anthropic');
+    const msgKey =
+      nonEmptyString(message?.id) ??
+      nonEmptyString(parsed.requestId ?? parsed.request_id) ??
+      String(lineIndex);
+
+    // Retain only the last snapshot per `${sessionId}\0${msgKey}` to collapse streaming duplicates.
+    deduped.set(`${sessionId}\0${msgKey}`, {
+      sessionId,
+      timestampMs,
+      providerId: model.providerId,
+      modelId: model.modelId,
+      inputTokens,
+      outputTokens,
+      reasoningTokens: 0,
+      cacheReadTokens: Math.min(inputTokens, cacheRead),
+      cacheWriteTokens: cacheWrite
+    });
+  });
+
+  return [...deduped.values()];
 }
 
 async function readClaudeHistoricalUsage(
@@ -1317,72 +1932,44 @@ async function readClaudeHistoricalUsage(
       ? overrideDir
       : defaultClaudeConfigDir(env, home);
   const projectsDir = path.join(configDir, 'projects');
-  const files = await collectRecentFiles(projectsDir, '.jsonl', options.windowStartMs);
+  const effectiveScanStartMs = resolveEffectiveScanStartMs(options);
+  const files = await collectRecentFiles(projectsDir, '.jsonl', effectiveScanStartMs);
   const records: NativeHistoricalUsageRecord[] = [];
+  const validPaths = new Set<string>();
 
   for (const file of files) {
-    const fileSessionFallback = path.basename(file.filePath, '.jsonl');
-    const deduped = new Map<string, NativeHistoricalUsageRecord>();
-
-    await forEachJsonlLine(file.filePath, (line, lineIndex) => {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        return;
-      }
-      if (!isPlainRecord(parsed)) return;
-      const message = isPlainRecord(parsed.message) ? parsed.message : undefined;
-      if (parsed.type !== 'assistant' && message?.role !== 'assistant') return;
-      const usage = isPlainRecord(message?.usage)
-        ? message.usage
-        : isPlainRecord(parsed.usage)
-          ? parsed.usage
-          : undefined;
-      if (usage === undefined) return;
-
-      const sessionId =
-        nonEmptyString(parsed.sessionId ?? parsed.session_id) ?? fileSessionFallback;
-      if (sessionId === '' || options.knownWorkbenchSessionIds.has(sessionId)) return;
-
-      const rawInput = nonNegativeNumber(usage.input_tokens);
-      const cacheRead = nonNegativeNumber(usage.cache_read_input_tokens);
-      const cacheWrite = nonNegativeNumber(usage.cache_creation_input_tokens);
-      const outputTokens = nonNegativeNumber(usage.output_tokens);
-      const inputTokens = rawInput + cacheRead + cacheWrite;
-      if (inputTokens + outputTokens <= 0) return;
-
-      const timestampMs = normalizeTimestampMs(
-        parsed.timestamp ?? message?.timestamp ?? file.mtimeMs
-      );
-      if (timestampMs === undefined) return;
-
-      const model = parseModelIdentity(undefined, message?.model ?? parsed.model, undefined, 'anthropic');
-      const msgKey =
-        nonEmptyString(message?.id) ??
-        nonEmptyString(parsed.requestId ?? parsed.request_id) ??
-        String(lineIndex);
-
-      // Retain only the last snapshot per `${sessionId}\0${msgKey}` to collapse streaming duplicates.
-      deduped.set(`${sessionId}\0${msgKey}`, {
-        sessionId,
-        timestampMs,
-        providerId: model.providerId,
-        modelId: model.modelId,
-        inputTokens,
-        outputTokens,
-        reasoningTokens: 0,
-        cacheReadTokens: Math.min(inputTokens, cacheRead),
-        cacheWriteTokens: cacheWrite
+    const check = verifyNoSymlinkPathChain(file.filePath, 'file');
+    if (!check.ok) {
+      options.cache?.deleteFile('claude', file.filePath);
+      continue;
+    }
+    validPaths.add(path.resolve(file.filePath));
+    const cached = options.cache?.getFile('claude', file.filePath, check);
+    const fileRecords =
+      cached !== undefined
+        ? cached.records
+        : await parseClaudeJsonlFile(file.filePath, check.mtimeMs);
+    if (cached === undefined) {
+      options.cache?.setFile('claude', {
+        filePath: file.filePath,
+        mtimeMs: check.mtimeMs,
+        size: check.size,
+        ino: check.ino,
+        records: fileRecords
       });
-    });
+    }
 
-    for (const item of deduped.values()) {
-      if (item.timestampMs >= options.windowStartMs && item.timestampMs <= options.windowEndMs) {
+    for (const item of fileRecords) {
+      if (
+        !options.knownWorkbenchSessionIds.has(item.sessionId) &&
+        item.timestampMs >= options.windowStartMs &&
+        item.timestampMs <= options.windowEndMs
+      ) {
         records.push(item);
       }
     }
   }
+  options.cache?.pruneKindFiles('claude', [projectsDir], validPaths);
 
   return records;
 }
@@ -1415,6 +2002,129 @@ function codexCountsEqual(left: CodexRawCounts, right: CodexRawCounts): boolean 
   );
 }
 
+async function parseCodexJsonlFile(
+  filePath: string,
+  mtimeMs: number
+): Promise<readonly NativeHistoricalUsageRecord[]> {
+  let sessionId = path.basename(filePath, '.jsonl');
+  let currentModel: ModelIdentity = { providerId: 'openai', modelId: 'codex' };
+  let previousTotal: CodexRawCounts | undefined;
+  const fileRecords: NativeHistoricalUsageRecord[] = [];
+
+  await forEachJsonlLine(filePath, (line) => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (!isPlainRecord(parsed)) return;
+
+    const payload = isPlainRecord(parsed.payload) ? parsed.payload : undefined;
+    if (parsed.type === 'session_meta' && payload !== undefined) {
+      const metaId = nonEmptyString(payload.id);
+      if (metaId !== undefined) {
+        sessionId = metaId;
+      }
+      const metaModel = nonEmptyString(payload.model);
+      const metaProvider = nonEmptyString(payload.model_provider);
+      if (metaModel !== undefined) {
+        currentModel = parseModelIdentity(metaProvider, metaModel, undefined, 'openai');
+      }
+      return;
+    }
+
+    if (parsed.type === 'turn_context' && payload !== undefined) {
+      const threadId = nonEmptyString(payload.thread_id ?? payload.session_id);
+      if (threadId !== undefined) {
+        sessionId = threadId;
+      }
+      const turnModel = nonEmptyString(payload.model);
+      if (turnModel !== undefined) {
+        currentModel = parseModelIdentity(
+          payload.model_provider,
+          turnModel,
+          payload.effort,
+          'openai'
+        );
+      }
+      return;
+    }
+
+    if (parsed.type !== 'event_msg' || payload === undefined || payload.type !== 'token_count') {
+      return;
+    }
+    const info = isPlainRecord(payload.info) ? payload.info : undefined;
+    if (info === undefined) return;
+
+    const totalUsage = isPlainRecord(info.total_token_usage)
+      ? parseCodexRawCounts(info.total_token_usage)
+      : null;
+    const lastUsage = isPlainRecord(info.last_token_usage)
+      ? parseCodexRawCounts(info.last_token_usage)
+      : null;
+    if (totalUsage === null && lastUsage === null) return;
+
+    // Suppress duplicate re-emissions of identical cumulative totals.
+    if (totalUsage !== null && previousTotal !== undefined && codexCountsEqual(totalUsage, previousTotal)) {
+      return;
+    }
+
+    let delta: CodexRawCounts;
+    if (lastUsage !== null) {
+      delta = lastUsage;
+    } else {
+      const currentTotal = totalUsage!;
+      if (
+        previousTotal !== undefined &&
+        currentTotal.input >= previousTotal.input &&
+        currentTotal.output >= previousTotal.output
+      ) {
+        delta = {
+          input: currentTotal.input - previousTotal.input,
+          cachedInput: Math.max(0, currentTotal.cachedInput - previousTotal.cachedInput),
+          cacheWrite: Math.max(0, currentTotal.cacheWrite - previousTotal.cacheWrite),
+          output: currentTotal.output - previousTotal.output,
+          reasoning: Math.max(0, currentTotal.reasoning - previousTotal.reasoning)
+        };
+      } else {
+        delta = currentTotal;
+      }
+    }
+
+    // Always advance cumulative baseline even for pre-window events so subsequent in-window turns
+    // only count their own incremental delta.
+    if (totalUsage !== null) {
+      previousTotal = totalUsage;
+    }
+
+    const timestampMs = normalizeTimestampMs(parsed.timestamp ?? mtimeMs);
+    if (timestampMs === undefined) {
+      return;
+    }
+
+    // Codex `input_tokens` already includes `cached_input_tokens`.
+    const inputTokens = Math.max(delta.input, delta.cachedInput);
+    const outputTokens = delta.output;
+    if (inputTokens + outputTokens <= 0) return;
+
+    fileRecords.push({
+      sessionId,
+      timestampMs,
+      providerId: currentModel.providerId,
+      modelId: currentModel.modelId,
+      ...(currentModel.variant === undefined ? {} : { variant: currentModel.variant }),
+      inputTokens,
+      outputTokens,
+      reasoningTokens: delta.reasoning,
+      cacheReadTokens: Math.min(inputTokens, delta.cachedInput),
+      cacheWriteTokens: delta.cacheWrite
+    });
+  });
+
+  return fileRecords.map((rec) => (rec.sessionId === sessionId ? rec : { ...rec, sessionId }));
+}
+
 async function readCodexHistoricalUsage(
   options: ReadNativeHistoricalUsageOptions
 ): Promise<readonly NativeHistoricalUsageRecord[]> {
@@ -1429,147 +2139,44 @@ async function readCodexHistoricalUsage(
       ? overrideDir
       : defaultCodexHome(env, home);
   const sessionsDir = path.join(codexHome, 'sessions');
-  const files = await collectRecentFiles(sessionsDir, '.jsonl', options.windowStartMs);
+  const effectiveScanStartMs = resolveEffectiveScanStartMs(options);
+  const files = await collectRecentFiles(sessionsDir, '.jsonl', effectiveScanStartMs);
   const records: NativeHistoricalUsageRecord[] = [];
+  const validPaths = new Set<string>();
 
   for (const file of files) {
-    let sessionId = path.basename(file.filePath, '.jsonl');
-    let skipSession = options.knownWorkbenchSessionIds.has(sessionId);
-    if (skipSession) continue;
-
-    let currentModel: ModelIdentity = { providerId: 'openai', modelId: 'codex' };
-    let previousTotal: CodexRawCounts | undefined;
-    const fileRecords: NativeHistoricalUsageRecord[] = [];
-
-    await forEachJsonlLine(file.filePath, (line) => {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        return;
-      }
-      if (!isPlainRecord(parsed)) return;
-
-      const payload = isPlainRecord(parsed.payload) ? parsed.payload : undefined;
-      if (parsed.type === 'session_meta' && payload !== undefined) {
-        const metaId = nonEmptyString(payload.id);
-        if (metaId !== undefined) {
-          sessionId = metaId;
-          if (options.knownWorkbenchSessionIds.has(sessionId)) {
-            skipSession = true;
-            return false;
-          }
-        }
-        const metaModel = nonEmptyString(payload.model);
-        const metaProvider = nonEmptyString(payload.model_provider);
-        if (metaModel !== undefined) {
-          currentModel = parseModelIdentity(metaProvider, metaModel, undefined, 'openai');
-        }
-        return;
-      }
-
-      if (parsed.type === 'turn_context' && payload !== undefined) {
-        const threadId = nonEmptyString(payload.thread_id ?? payload.session_id);
-        if (threadId !== undefined) {
-          sessionId = threadId;
-          if (options.knownWorkbenchSessionIds.has(sessionId)) {
-            skipSession = true;
-            return false;
-          }
-        }
-        const turnModel = nonEmptyString(payload.model);
-        if (turnModel !== undefined) {
-          currentModel = parseModelIdentity(
-            payload.model_provider,
-            turnModel,
-            payload.effort,
-            'openai'
-          );
-        }
-        return;
-      }
-
-      if (parsed.type !== 'event_msg' || payload === undefined || payload.type !== 'token_count') {
-        return;
-      }
-      const info = isPlainRecord(payload.info) ? payload.info : undefined;
-      if (info === undefined) return;
-
-      const totalUsage = isPlainRecord(info.total_token_usage)
-        ? parseCodexRawCounts(info.total_token_usage)
-        : null;
-      const lastUsage = isPlainRecord(info.last_token_usage)
-        ? parseCodexRawCounts(info.last_token_usage)
-        : null;
-      if (totalUsage === null && lastUsage === null) return;
-
-      // Suppress duplicate re-emissions of identical cumulative totals.
-      if (totalUsage !== null && previousTotal !== undefined && codexCountsEqual(totalUsage, previousTotal)) {
-        return;
-      }
-
-      let delta: CodexRawCounts;
-      if (lastUsage !== null) {
-        delta = lastUsage;
-      } else {
-        const currentTotal = totalUsage!;
-        if (
-          previousTotal !== undefined &&
-          currentTotal.input >= previousTotal.input &&
-          currentTotal.output >= previousTotal.output
-        ) {
-          delta = {
-            input: currentTotal.input - previousTotal.input,
-            cachedInput: Math.max(0, currentTotal.cachedInput - previousTotal.cachedInput),
-            cacheWrite: Math.max(0, currentTotal.cacheWrite - previousTotal.cacheWrite),
-            output: currentTotal.output - previousTotal.output,
-            reasoning: Math.max(0, currentTotal.reasoning - previousTotal.reasoning)
-          };
-        } else {
-          delta = currentTotal;
-        }
-      }
-
-      // Always advance cumulative baseline even for pre-window events so subsequent in-window turns
-      // only count their own incremental delta.
-      if (totalUsage !== null) {
-        previousTotal = totalUsage;
-      }
-
-      const timestampMs = normalizeTimestampMs(parsed.timestamp ?? file.mtimeMs);
-      if (
-        timestampMs === undefined ||
-        timestampMs < options.windowStartMs ||
-        timestampMs > options.windowEndMs
-      ) {
-        return;
-      }
-
-      // Codex `input_tokens` already includes `cached_input_tokens`.
-      const inputTokens = Math.max(delta.input, delta.cachedInput);
-      const outputTokens = delta.output;
-      if (inputTokens + outputTokens <= 0) return;
-
-      fileRecords.push({
-        sessionId,
-        timestampMs,
-        providerId: currentModel.providerId,
-        modelId: currentModel.modelId,
-        ...(currentModel.variant === undefined ? {} : { variant: currentModel.variant }),
-        inputTokens,
-        outputTokens,
-        reasoningTokens: delta.reasoning,
-        cacheReadTokens: Math.min(inputTokens, delta.cachedInput),
-        cacheWriteTokens: delta.cacheWrite
+    const check = verifyNoSymlinkPathChain(file.filePath, 'file');
+    if (!check.ok) {
+      options.cache?.deleteFile('codex', file.filePath);
+      continue;
+    }
+    validPaths.add(path.resolve(file.filePath));
+    const cached = options.cache?.getFile('codex', file.filePath, check);
+    const fileRecords =
+      cached !== undefined
+        ? cached.records
+        : await parseCodexJsonlFile(file.filePath, check.mtimeMs);
+    if (cached === undefined) {
+      options.cache?.setFile('codex', {
+        filePath: file.filePath,
+        mtimeMs: check.mtimeMs,
+        size: check.size,
+        ino: check.ino,
+        records: fileRecords
       });
-    });
+    }
 
-    if (!skipSession) {
-      for (const rec of fileRecords) {
-        records.push({ ...rec, sessionId });
+    for (const rec of fileRecords) {
+      if (
+        !options.knownWorkbenchSessionIds.has(rec.sessionId) &&
+        rec.timestampMs >= options.windowStartMs &&
+        rec.timestampMs <= options.windowEndMs
+      ) {
+        records.push(rec);
       }
     }
   }
+  options.cache?.pruneKindFiles('codex', [sessionsDir], validPaths);
 
   return records;
 }
@@ -1591,110 +2198,393 @@ function resolvePiAgentDirForUsage(options: ReadNativeHistoricalUsageOptions): s
   return undefined;
 }
 
+async function parsePiJsonlFile(
+  filePath: string,
+  mtimeMs: number
+): Promise<readonly NativeHistoricalUsageRecord[]> {
+  let sessionId = path.basename(filePath, '.jsonl');
+  let currentModel: ModelIdentity = { providerId: 'pi', modelId: 'unknown' };
+  const fileRecords: NativeHistoricalUsageRecord[] = [];
+
+  await forEachJsonlLine(filePath, (line) => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (!isPlainRecord(parsed)) return;
+
+    if (parsed.type === 'session') {
+      const headerId = nonEmptyString(parsed.id);
+      if (headerId !== undefined) {
+        sessionId = headerId;
+      }
+      return;
+    }
+
+    if (parsed.type === 'model_change') {
+      const provider = nonEmptyString(parsed.provider);
+      const modelId = nonEmptyString(parsed.modelId ?? parsed.model);
+      if (modelId !== undefined) {
+        currentModel = parseModelIdentity(provider, modelId, undefined, 'pi');
+      }
+      return;
+    }
+
+    if (parsed.type !== 'message') return;
+    const message = isPlainRecord(parsed.message) ? parsed.message : undefined;
+    if (message === undefined || message.role !== 'assistant') return;
+    const usage = isPlainRecord(message.usage) ? message.usage : undefined;
+    if (usage === undefined) return;
+
+    const timestampMs = normalizeTimestampMs(
+      parsed.timestamp ?? message.timestamp ?? mtimeMs
+    );
+    if (timestampMs === undefined) return;
+
+    // Per OAR pi/projection.js, Pi's `input` excludes cacheRead and cacheWrite.
+    const rawInput = nonNegativeNumber(usage.input);
+    const cacheRead = nonNegativeNumber(usage.cacheRead);
+    const cacheWrite = nonNegativeNumber(usage.cacheWrite);
+    const outputTokens = nonNegativeNumber(usage.output);
+    const reasoningTokens = nonNegativeNumber(usage.reasoning);
+    const inputTokens = rawInput + cacheRead + cacheWrite;
+    if (inputTokens + outputTokens <= 0) return;
+
+    const msgModel =
+      nonEmptyString(message.model) !== undefined
+        ? parseModelIdentity(message.provider, message.model, undefined, currentModel.providerId)
+        : currentModel;
+
+    fileRecords.push({
+      sessionId,
+      timestampMs,
+      providerId: msgModel.providerId,
+      modelId: msgModel.modelId,
+      inputTokens,
+      outputTokens,
+      reasoningTokens,
+      cacheReadTokens: Math.min(inputTokens, cacheRead),
+      cacheWriteTokens: cacheWrite
+    });
+  });
+
+  return fileRecords.map((rec) => (rec.sessionId === sessionId ? rec : { ...rec, sessionId }));
+}
+
 async function readPiHistoricalUsage(
   options: ReadNativeHistoricalUsageOptions
 ): Promise<readonly NativeHistoricalUsageRecord[]> {
   const agentDir = resolvePiAgentDirForUsage(options);
   if (agentDir === undefined) return [];
   const sessionsDir = path.join(agentDir, 'sessions');
-  const files = await collectRecentFiles(sessionsDir, '.jsonl', options.windowStartMs);
+  const effectiveScanStartMs = resolveEffectiveScanStartMs(options);
+  const files = await collectRecentFiles(sessionsDir, '.jsonl', effectiveScanStartMs);
   const records: NativeHistoricalUsageRecord[] = [];
+  const validPaths = new Set<string>();
 
   for (const file of files) {
-    let sessionId = path.basename(file.filePath, '.jsonl');
-    let skipSession = options.knownWorkbenchSessionIds.has(sessionId);
-    if (skipSession) continue;
-
-    let currentModel: ModelIdentity = { providerId: 'pi', modelId: 'unknown' };
-    const fileRecords: NativeHistoricalUsageRecord[] = [];
-
-    await forEachJsonlLine(file.filePath, (line) => {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        return;
-      }
-      if (!isPlainRecord(parsed)) return;
-
-      if (parsed.type === 'session') {
-        const headerId = nonEmptyString(parsed.id);
-        if (headerId !== undefined) {
-          sessionId = headerId;
-          if (options.knownWorkbenchSessionIds.has(sessionId)) {
-            skipSession = true;
-            return false;
-          }
-        }
-        return;
-      }
-
-      if (parsed.type === 'model_change') {
-        const provider = nonEmptyString(parsed.provider);
-        const modelId = nonEmptyString(parsed.modelId ?? parsed.model);
-        if (modelId !== undefined) {
-          currentModel = parseModelIdentity(provider, modelId, undefined, 'pi');
-        }
-        return;
-      }
-
-      if (parsed.type !== 'message') return;
-      const message = isPlainRecord(parsed.message) ? parsed.message : undefined;
-      if (message === undefined || message.role !== 'assistant') return;
-      const usage = isPlainRecord(message.usage) ? message.usage : undefined;
-      if (usage === undefined) return;
-
-      const timestampMs = normalizeTimestampMs(
-        parsed.timestamp ?? message.timestamp ?? file.mtimeMs
-      );
-      if (
-        timestampMs === undefined ||
-        timestampMs < options.windowStartMs ||
-        timestampMs > options.windowEndMs
-      ) {
-        return;
-      }
-
-      // Per OAR pi/projection.js, Pi's `input` excludes cacheRead and cacheWrite.
-      const rawInput = nonNegativeNumber(usage.input);
-      const cacheRead = nonNegativeNumber(usage.cacheRead);
-      const cacheWrite = nonNegativeNumber(usage.cacheWrite);
-      const outputTokens = nonNegativeNumber(usage.output);
-      const reasoningTokens = nonNegativeNumber(usage.reasoning);
-      const inputTokens = rawInput + cacheRead + cacheWrite;
-      if (inputTokens + outputTokens <= 0) return;
-
-      const msgModel =
-        nonEmptyString(message.model) !== undefined
-          ? parseModelIdentity(message.provider, message.model, undefined, currentModel.providerId)
-          : currentModel;
-
-      fileRecords.push({
-        sessionId,
-        timestampMs,
-        providerId: msgModel.providerId,
-        modelId: msgModel.modelId,
-        inputTokens,
-        outputTokens,
-        reasoningTokens,
-        cacheReadTokens: Math.min(inputTokens, cacheRead),
-        cacheWriteTokens: cacheWrite
+    const check = verifyNoSymlinkPathChain(file.filePath, 'file');
+    if (!check.ok) {
+      options.cache?.deleteFile('pi', file.filePath);
+      continue;
+    }
+    validPaths.add(path.resolve(file.filePath));
+    const cached = options.cache?.getFile('pi', file.filePath, check);
+    const fileRecords =
+      cached !== undefined
+        ? cached.records
+        : await parsePiJsonlFile(file.filePath, check.mtimeMs);
+    if (cached === undefined) {
+      options.cache?.setFile('pi', {
+        filePath: file.filePath,
+        mtimeMs: check.mtimeMs,
+        size: check.size,
+        ino: check.ino,
+        records: fileRecords
       });
-    });
+    }
 
-    if (!skipSession) {
-      for (const rec of fileRecords) {
-        records.push({ ...rec, sessionId });
+    for (const rec of fileRecords) {
+      if (
+        !options.knownWorkbenchSessionIds.has(rec.sessionId) &&
+        rec.timestampMs >= options.windowStartMs &&
+        rec.timestampMs <= options.windowEndMs
+      ) {
+        records.push(rec);
       }
     }
   }
+  options.cache?.pruneKindFiles('pi', [sessionsDir], validPaths);
+
+  return records;
+}
+
+function resolveAntigravityGeminiRoot(options: ReadNativeHistoricalUsageOptions): string {
+  const home = resolveHomeDir(options);
+  const env = options.env ?? {};
+  const overrideDir =
+    options.runtimeEnvironmentOverrides?.antigravity?.GEMINI_HOME?.trim() ??
+    env.GEMINI_HOME?.trim();
+  if (overrideDir !== undefined && overrideDir !== '' && path.isAbsolute(overrideDir)) {
+    return path.resolve(overrideDir);
+  }
+  return path.join(home, '.gemini');
+}
+
+function parseAntigravityModelIdentity(rawModel: unknown): ModelIdentity {
+  const modelStr = nonEmptyString(rawModel);
+  if (modelStr === undefined) {
+    return { providerId: 'antigravity', modelId: 'unknown' };
+  }
+  const slash = modelStr.indexOf('/');
+  if (slash > 0 && slash < modelStr.length - 1) {
+    return {
+      providerId: modelStr.slice(0, slash),
+      modelId: modelStr.slice(slash + 1)
+    };
+  }
+  const lower = modelStr.toLowerCase();
+  if (lower.startsWith('claude-') || lower.startsWith('claude_')) {
+    return { providerId: 'anthropic', modelId: modelStr };
+  }
+  if (lower.startsWith('gemini-') || lower.startsWith('gemini_')) {
+    return { providerId: 'google', modelId: modelStr };
+  }
+  return { providerId: 'google', modelId: modelStr };
+}
+
+/**
+ * Enumerates `<brainDir>/<conversationId>/.system_generated/logs/transcript.jsonl`
+ * directly without traversing large conversation artifact subdirectories, verifying
+ * every path component from `/` via `verifyNoSymlinkPathChain`.
+ */
+async function collectAntigravityTranscriptFiles(
+  brainDirs: readonly string[],
+  windowStartMs: number
+): Promise<readonly CandidateFile[]> {
+  const topFiles: CandidateFile[] = [];
+  let worstIndex = -1;
+  let visitedEntries = 0;
+
+  const findWorstIndex = (): number => {
+    let idx = 0;
+    for (let i = 1; i < topFiles.length; i += 1) {
+      if (compareCandidateFilesDesc(topFiles[i]!, topFiles[idx]!) > 0) {
+        idx = i;
+      }
+    }
+    return idx;
+  };
+
+  const considerFile = (candidate: CandidateFile): void => {
+    if (topFiles.length < MAX_FILES_PER_KIND) {
+      topFiles.push(candidate);
+      if (topFiles.length === MAX_FILES_PER_KIND) {
+        worstIndex = findWorstIndex();
+      }
+      return;
+    }
+    if (compareCandidateFilesDesc(candidate, topFiles[worstIndex]!) < 0) {
+      topFiles[worstIndex] = candidate;
+      worstIndex = findWorstIndex();
+    }
+  };
+
+  for (const brainDir of brainDirs) {
+    if (visitedEntries >= MAX_VISITED_DIR_ENTRIES) break;
+    if (!verifyNoSymlinkPathChain(brainDir, 'directory').ok) continue;
+
+    let dirHandle;
+    try {
+      dirHandle = await fs.opendir(brainDir, { bufferSize: 64 });
+    } catch {
+      continue;
+    }
+
+    try {
+      while (visitedEntries < MAX_VISITED_DIR_ENTRIES) {
+        const entry = await dirHandle.read();
+        if (entry === null) break;
+        visitedEntries += 1;
+        if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+        const sessionId = entry.name.trim();
+        if (sessionId === '' || sessionId === '.' || sessionId === '..') continue;
+        const transcriptPath = path.join(
+          brainDir,
+          entry.name,
+          '.system_generated',
+          'logs',
+          'transcript.jsonl'
+        );
+        const check = verifyNoSymlinkPathChain(transcriptPath, 'file');
+        if (!check.ok) continue;
+        if (check.size <= 0 || check.size > MAX_SINGLE_FILE_BYTES) continue;
+        if (check.mtimeMs < windowStartMs) continue;
+        considerFile({
+          filePath: transcriptPath,
+          mtimeMs: check.mtimeMs,
+          size: check.size,
+          ino: check.ino,
+          sessionIdHint: sessionId
+        });
+      }
+    } catch {
+      // Ignore unreadable or vanished directory mid-scan.
+    } finally {
+      await dirHandle.close().catch(() => undefined);
+    }
+  }
+
+  topFiles.sort(compareCandidateFilesDesc);
+
+  const bounded: CandidateFile[] = [];
+  let totalBytes = 0;
+  for (const item of topFiles) {
+    if (totalBytes + item.size > MAX_TOTAL_SCAN_BYTES) continue;
+    bounded.push(item);
+    totalBytes += item.size;
+  }
+  return bounded;
+}
+
+async function parseAntigravityTranscriptFile(
+  filePath: string,
+  sessionId: string,
+  mtimeMs: number
+): Promise<{
+  readonly records: readonly NativeHistoricalUsageRecord[];
+  readonly dedupKeys: readonly string[];
+}> {
+  const deduped = new Map<string, NativeHistoricalUsageRecord>();
+
+  await forEachJsonlLine(filePath, (line, lineIndex) => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (!isPlainRecord(parsed)) return;
+    if (parsed.source !== 'MODEL') return;
+    if (parsed.status !== undefined && parsed.status !== 'DONE') return;
+
+    // Antigravity `input_tokens` excludes cached tokens; normalize to Workbench's strict
+    // TokenTotals invariant: inputTokens = rawInput + cacheRead + cacheWrite.
+    const rawInput = nonNegativeNumber(parsed.input_tokens);
+    const rawCacheRead = nonNegativeNumber(parsed.cache_read_tokens);
+    const rawCacheWrite = nonNegativeNumber(
+      parsed.cache_write_tokens ?? parsed.cache_creation_tokens
+    );
+    const outputTokens = nonNegativeNumber(parsed.output_tokens);
+    const reasoningTokens = nonNegativeNumber(parsed.thinking_tokens);
+    const inputTokens = rawInput + rawCacheRead + rawCacheWrite;
+    if (inputTokens + outputTokens <= 0) return;
+
+    const timestampMs = normalizeTimestampMs(parsed.created_at ?? mtimeMs);
+    if (timestampMs === undefined) return;
+
+    const model = parseAntigravityModelIdentity(parsed.model);
+    const stepKey =
+      typeof parsed.step_index === 'number' && Number.isFinite(parsed.step_index)
+        ? String(parsed.step_index)
+        : (nonEmptyString(parsed.step_index) ?? String(lineIndex));
+    const dedupKey = `${sessionId}\0${stepKey}`;
+
+    deduped.set(dedupKey, {
+      sessionId,
+      timestampMs,
+      providerId: model.providerId,
+      modelId: model.modelId,
+      ...(model.variant === undefined ? {} : { variant: model.variant }),
+      inputTokens,
+      outputTokens,
+      reasoningTokens,
+      cacheReadTokens: Math.min(inputTokens, rawCacheRead),
+      cacheWriteTokens: rawCacheWrite
+    });
+  });
+
+  return {
+    records: [...deduped.values()],
+    dedupKeys: [...deduped.keys()]
+  };
+}
+
+async function readAntigravityHistoricalUsage(
+  options: ReadNativeHistoricalUsageOptions
+): Promise<readonly NativeHistoricalUsageRecord[]> {
+  const geminiRoot = resolveAntigravityGeminiRoot(options);
+  const brainDirs = [
+    path.join(geminiRoot, 'antigravity-cli', 'brain'),
+    path.join(geminiRoot, 'antigravity', 'brain'),
+    path.join(geminiRoot, 'brain')
+  ];
+  const effectiveScanStartMs = resolveEffectiveScanStartMs(options);
+  const files = await collectAntigravityTranscriptFiles(brainDirs, effectiveScanStartMs);
+  const records: NativeHistoricalUsageRecord[] = [];
+  const validPaths = new Set<string>();
+  const seenStepKeys = new Set<string>();
+
+  for (const file of files) {
+    const check = verifyNoSymlinkPathChain(file.filePath, 'file');
+    if (!check.ok) {
+      options.cache?.deleteFile('antigravity', file.filePath);
+      continue;
+    }
+    validPaths.add(path.resolve(file.filePath));
+    const sessionId =
+      file.sessionIdHint ??
+      path.basename(path.dirname(path.dirname(path.dirname(file.filePath))));
+
+    const cached = options.cache?.getFile('antigravity', file.filePath, check);
+    let fileRecords: readonly NativeHistoricalUsageRecord[];
+    let fileDedupKeys: readonly string[];
+    if (cached !== undefined && cached.dedupKeys !== undefined) {
+      fileRecords = cached.records;
+      fileDedupKeys = cached.dedupKeys;
+    } else {
+      const parsed = await parseAntigravityTranscriptFile(
+        file.filePath,
+        sessionId,
+        check.mtimeMs
+      );
+      fileRecords = parsed.records;
+      fileDedupKeys = parsed.dedupKeys;
+      options.cache?.setFile('antigravity', {
+        filePath: file.filePath,
+        mtimeMs: check.mtimeMs,
+        size: check.size,
+        ino: check.ino,
+        records: fileRecords,
+        dedupKeys: fileDedupKeys
+      });
+    }
+
+    for (let i = 0; i < fileRecords.length; i += 1) {
+      const dedupKey = fileDedupKeys[i]!;
+      if (seenStepKeys.has(dedupKey)) continue;
+      seenStepKeys.add(dedupKey);
+      const rec = fileRecords[i]!;
+      if (
+        !options.knownWorkbenchSessionIds.has(rec.sessionId) &&
+        rec.timestampMs >= options.windowStartMs &&
+        rec.timestampMs <= options.windowEndMs
+      ) {
+        records.push(rec);
+      }
+    }
+  }
+  options.cache?.pruneKindFiles('antigravity', brainDirs, validPaths);
 
   return records;
 }
 
 /**
  * Pure read-only historical token usage reader for native local CLI stores
- * (OpenCode SQLite + legacy JSON, Claude Code JSONL, Codex JSONL, Pi JSONL).
+ * (OpenCode SQLite + legacy JSON, Claude Code JSONL, Codex JSONL, Pi JSONL,
+ * Antigravity transcript JSONL).
  *
  * Guarantees:
  * - Zero child processes, zero network calls, zero secret/auth table reads.
@@ -1720,6 +2610,9 @@ export async function readNativeHistoricalUsage(
       break;
     case 'pi':
       reader = readPiHistoricalUsage;
+      break;
+    case 'antigravity':
+      reader = readAntigravityHistoricalUsage;
       break;
     default:
       return { supported: false, records: [] };

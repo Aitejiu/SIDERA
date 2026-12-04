@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import fsSync, { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -2365,5 +2365,290 @@ rl.on('line', (line) => {
     });
     expect(nullMcpProvider.statusCode).toBe(201);
     expect(nullMcpProvider.json().data.providerId).toBeUndefined();
+  });
+
+  it('RUX-3: launchWorkbench warms 90-day native usage cache after startup auto-sync (0 disk re-reads on 7/30/90d switches) and drains cleanly on mid-warmup close', async () => {
+    const homeDir = temporaryDirectory();
+    const nowDate = new Date();
+    const day2Iso = new Date(nowDate.getTime() - 2 * 86_400_000).toISOString();
+    const day25Iso = new Date(nowDate.getTime() - 25 * 86_400_000).toISOString();
+    const day60Iso = new Date(nowDate.getTime() - 60 * 86_400_000).toISOString();
+
+    const agyLogs1 = path.join(homeDir, '.gemini', 'antigravity-cli', 'brain', 'agy-warm-1', '.system_generated', 'logs');
+    mkdirSync(agyLogs1, { recursive: true });
+    const agyFile1 = path.join(agyLogs1, 'transcript.jsonl');
+    writeFileSync(
+      agyFile1,
+      `${JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: day2Iso,
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 300,
+        cache_read_tokens: 700,
+        output_tokens: 100
+      })}\n`
+    );
+    utimesSync(agyFile1, new Date(day2Iso), new Date(day2Iso));
+
+    const agyLogs2 = path.join(homeDir, '.gemini', 'antigravity', 'brain', 'agy-warm-2', '.system_generated', 'logs');
+    mkdirSync(agyLogs2, { recursive: true });
+    const agyFile2 = path.join(agyLogs2, 'transcript.jsonl');
+    writeFileSync(
+      agyFile2,
+      `${JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: day60Iso,
+        model: 'claude-sonnet-5-5-high',
+        input_tokens: 500,
+        cache_read_tokens: 1500,
+        output_tokens: 200
+      })}\n`
+    );
+    utimesSync(agyFile2, new Date(day60Iso), new Date(day60Iso));
+
+    const ocDbPath = path.join(homeDir, '.local', 'share', 'opencode', 'opencode.db');
+    mkdirSync(path.dirname(ocDbPath), { recursive: true });
+    const ocDb = new DatabaseSync(ocDbPath);
+    try {
+      ocDb.exec(`
+        CREATE TABLE message (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          time_created INTEGER NOT NULL,
+          time_updated INTEGER NOT NULL,
+          data TEXT NOT NULL
+        );
+      `);
+      const ins = ocDb.prepare(
+        'INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)'
+      );
+      ins.run(
+        'oc-w1',
+        'oc-warm-s1',
+        Date.parse(day2Iso),
+        Date.parse(day2Iso),
+        JSON.stringify({
+          role: 'assistant',
+          providerID: 'opencode-go',
+          modelID: 'deepseek-v4.1-flash',
+          time: { completed: Date.parse(day2Iso) },
+          tokens: { input: 400, output: 100 }
+        })
+      );
+      ins.run(
+        'oc-w2',
+        'oc-warm-s2',
+        Date.parse(day25Iso),
+        Date.parse(day25Iso),
+        JSON.stringify({
+          role: 'assistant',
+          providerID: 'opencode-go',
+          modelID: 'deepseek-v4.1-flash',
+          time: { completed: Date.parse(day25Iso) },
+          tokens: { input: 800, output: 200 }
+        })
+      );
+    } finally {
+      ocDb.close();
+    }
+
+    const streamSpy = vi.spyOn(fsSync, 'createReadStream');
+    const readFileSyncSpy = vi.spyOn(fsSync, 'readFileSync');
+
+    const launched = await launchWorkbench({
+      dataDir: temporaryDirectory(),
+      host: '127.0.0.1',
+      port: 0,
+      runtimeDiscovery: {
+        async discover() {
+          return {
+            observedAt: nowDate.toISOString(),
+            status: 'complete',
+            candidates: [
+              {
+                kind: 'antigravity',
+                executablePath: '/opt/homebrew/bin/agy',
+                observedPath: '/opt/homebrew/bin/agy',
+                source: 'path',
+                version: null,
+                adapter: { status: 'available', reasonCode: 'antigravity_adapter' }
+              },
+              {
+                kind: 'opencode',
+                executablePath: '/opt/homebrew/bin/opencode',
+                observedPath: '/opt/homebrew/bin/opencode',
+                source: 'path',
+                version: null,
+                adapter: { status: 'available', reasonCode: 'opencode_adapter' }
+              }
+            ]
+          };
+        }
+      },
+      runtimeProbeVersion: async (_exe, kind) => (kind === 'opencode' ? 'v2.3.2' : 'v1.5.20'),
+      runtimeNativeHistoricalUsage: { enabled: true, homeDir, env: {} }
+    });
+    openApps.push(launched);
+
+    // Wait for background startup auto-sync + sequential 90d warm-up to touch both brands
+    for (let i = 0; i < 80; i += 1) {
+      const agyStreamWarmed = streamSpy.mock.calls.some(
+        (call) => typeof call[0] === 'string' && call[0].endsWith('transcript.jsonl')
+      );
+      const ocDbWarmed = readFileSyncSpy.mock.calls.some(
+        (call) => typeof call[0] === 'string' && call[0].endsWith('opencode.db')
+      );
+      if (agyStreamWarmed && ocDbWarmed) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    // Give the final warm-up write to cache a tick to settle
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    streamSpy.mockClear();
+    readFileSyncSpy.mockClear();
+
+    // Every subsequent HTTP window switch (7d / 30d / 90d) hits the warmed cache with 0 disk re-reads!
+    const agy7 = await inject(launched, 'GET', '/api/runtimes/kinds/antigravity/usage?days=7');
+    const agy30 = await inject(launched, 'GET', '/api/runtimes/kinds/antigravity/usage?days=30');
+    const agy90 = await inject(launched, 'GET', '/api/runtimes/kinds/antigravity/usage?days=90');
+    const oc7 = await inject(launched, 'GET', '/api/runtimes/kinds/opencode/usage?days=7');
+    const oc30 = await inject(launched, 'GET', '/api/runtimes/kinds/opencode/usage?days=30');
+    const oc90 = await inject(launched, 'GET', '/api/runtimes/kinds/opencode/usage?days=90');
+
+    expect(agy7.statusCode).toBe(200);
+    expect(agy7.json().data.totals.totalTokens).toBe(1100);
+    expect(agy30.json().data.totals.totalTokens).toBe(1100);
+    expect(agy90.json().data.totals.totalTokens).toBe(1100 + 2200);
+    expect(oc7.json().data.totals.totalTokens).toBe(500);
+    expect(oc30.json().data.totals.totalTokens).toBe(1500);
+    expect(oc90.json().data.totals.totalTokens).toBe(1500);
+
+    expect(
+      streamSpy.mock.calls.filter(
+        (call) => typeof call[0] === 'string' && call[0].endsWith('transcript.jsonl')
+      )
+    ).toHaveLength(0);
+    expect(
+      readFileSyncSpy.mock.calls.filter(
+        (call) => typeof call[0] === 'string' && call[0].endsWith('opencode.db')
+      )
+    ).toHaveLength(0);
+
+    streamSpy.mockRestore();
+    readFileSyncSpy.mockRestore();
+
+    // Mid-warmup close drain test: closing while first brand's warm-up is still in flight
+    // must wait for that single in-flight call, skip remaining brands, and close DB cleanly!
+    const baseModules = createWorkbenchModules({
+      runtimeDiscovery: {
+        async discover() {
+          return { observedAt: nowDate.toISOString(), status: 'complete', candidates: [] };
+        }
+      }
+    });
+    const warmedKinds: string[] = [];
+    let releaseFirstWarmup!: () => void;
+    const firstWarmupGate = new Promise<void>((resolve) => {
+      releaseFirstWarmup = resolve;
+    });
+    let firstWarmupStarted!: () => void;
+    const firstWarmupStartedPromise = new Promise<void>((resolve) => {
+      firstWarmupStarted = resolve;
+    });
+
+    const stubInstallations = [
+      {
+        runtimeId: randomUUID(),
+        kind: 'opencode',
+        executablePath: '/opt/bin/opencode',
+        version: '2.3.2',
+        capabilities: {},
+        registeredAt: nowDate.toISOString()
+      },
+      {
+        runtimeId: randomUUID(),
+        kind: 'antigravity',
+        executablePath: '/opt/bin/agy',
+        version: '1.5.20',
+        capabilities: {},
+        registeredAt: nowDate.toISOString()
+      }
+    ] as const;
+
+    const appClosingMidWarmup = await createWorkbenchApp({
+      dataDir: temporaryDirectory(),
+      autoSyncRuntimesOnStart: true,
+      runtimeNativeHistoricalUsage: { enabled: true, homeDir, env: {} },
+      modules: {
+        ...baseModules,
+        runtime: {
+          ...baseModules.runtime,
+          availability: {
+            ...baseModules.runtime.availability,
+            installations: 'available',
+            execution: 'available'
+          },
+          installations: {
+            ...baseModules.runtime.installations,
+            list: async () => stubInstallations,
+            syncDiscovered: async () => ({
+              installations: stubInstallations,
+              preferences: {},
+              discoveryStatus: 'complete',
+              warnings: [],
+              syncedAt: nowDate.toISOString()
+            })
+          },
+          executions: {
+            ...baseModules.runtime.executions,
+            summarizeKindUsage: async (req) => {
+              warmedKinds.push(req.kind);
+              if (warmedKinds.length === 1) {
+                firstWarmupStarted();
+                await firstWarmupGate;
+              }
+              return {
+                contractVersion: 'workbench.v1',
+                runtimeId: '',
+                kind: req.kind,
+                days: req.days ?? 30,
+                windowStart: day60Iso,
+                windowEnd: nowDate.toISOString(),
+                activeExecutions: 0,
+                totals: {
+                  executions: 0,
+                  succeeded: 0,
+                  failed: 0,
+                  interrupted: 0,
+                  running: 0,
+                  successRate: null,
+                  inputTokens: 0,
+                  outputTokens: 0,
+                  reasoningTokens: 0,
+                  cacheReadTokens: 0,
+                  cacheWriteTokens: 0,
+                  totalTokens: 0,
+                  cacheHitRate: null
+                },
+                daily: [],
+                byScope: [],
+                byModel: []
+              };
+            }
+          }
+        }
+      }
+    });
+
+    await firstWarmupStartedPromise;
+    const closingPromise = appClosingMidWarmup.close();
+    releaseFirstWarmup();
+    await expect(closingPromise).resolves.toBeUndefined();
+    // Only the first brand started before close; the second brand ('antigravity') was aborted by closing=true!
+    expect(warmedKinds).toEqual(['opencode']);
   });
 });

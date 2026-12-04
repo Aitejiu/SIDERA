@@ -1,6 +1,6 @@
 # 产品入口 apps/server
 
-更新：2026-12-04（RUX-1：启动后台非阻塞运行时自动同步、品牌默认偏好路由、品牌级用量与只读 native 历史聚合路由、凭据可选 `providerId` 透传）。公共包 `@workbench/server`。
+更新：2026-12-04（RUX-3：启动自动同步完成后对已登记支持原生历史用量的 5 品牌顺序后台预热 90 天用量缓存并纳入 `app.close()` 排空；保留 RUX-1 品牌默认偏好与品牌级用量路由）。公共包 `@workbench/server`。
 
 ## 所有权
 
@@ -8,7 +8,7 @@
 
 ## 装配
 
-`createWorkbenchModules()` 创建 runtime/catalog/chat 三个公开模块（支持可选透传 `runtimeDiscovery`、`runtimeNativeHistoricalUsage`、`runtimeEnvironmentOverrides` 与 `runtimeOarAdapter`，便于测试与嵌入式宿主注入受控环境或 OAR 适配桩；`runtimeNativeHistoricalUsage` 在 `createWorkbenchModules` 与 `createWorkbenchApp` 中默认 `{ enabled: false }` 以保持纯 `dataDir` 隔离，而在生产/开发 CLI 入口 `launchWorkbench` 中默认启用只读本机历史聚合 `{ enabled: true, homeDir: os.homedir(), env: process.env }`）。Catalog 生产默认注入 `LocalOwnerResourceAuthorizer`，并把 `dataDir/catalog-resources` 作为 catalog-owned resourceRoot；未注入 root 的 headless 宿主仍可读元数据，正文操作明确 `resource_store_unavailable`。Catalog 生产默认按宿主平台选择本地凭据来源与适配器：Linux 使用显式 `linux_secret_service`/Secret Service，macOS 使用 `macos_keychain`；显式注入 `catalogSecretStore` 时保持旧 `macos_keychain` 默认，可用 `catalogLocalCredentialSource` 明确覆盖。基础 catalog 工厂本身不探测 OS 或打开后端。`createWorkbenchApp({ dataDir, webDistDir, autoSyncRuntimesOnStart? })`（`autoSyncRuntimesOnStart` 默认 `false`，在 `launchWorkbench` 绑定监听成功后默认 `true` 后台非阻塞触发 `syncDiscovered()` 并在 `onClose` 与 `modules.runtime.close()` 安全排空，绝不在关库后写入）：
+`createWorkbenchModules()` 创建 runtime/catalog/chat 三个公开模块（支持可选透传 `runtimeDiscovery`、`runtimeNativeHistoricalUsage`、`runtimeEnvironmentOverrides` 与 `runtimeOarAdapter`，便于测试与嵌入式宿主注入受控环境或 OAR 适配桩；`runtimeNativeHistoricalUsage` 在 `createWorkbenchModules` 与 `createWorkbenchApp` 中默认 `{ enabled: false }` 以保持纯 `dataDir` 隔离，而在生产/开发 CLI 入口 `launchWorkbench` 中默认启用只读本机历史聚合 `{ enabled: true, homeDir: os.homedir(), env: process.env }`）。Catalog 生产默认注入 `LocalOwnerResourceAuthorizer`，并把 `dataDir/catalog-resources` 作为 catalog-owned resourceRoot；未注入 root 的 headless 宿主仍可读元数据，正文操作明确 `resource_store_unavailable`。Catalog 生产默认按宿主平台选择本地凭据来源与适配器：Linux 使用显式 `linux_secret_service`/Secret Service，macOS 使用 `macos_keychain`；显式注入 `catalogSecretStore` 时保持旧 `macos_keychain` 默认，可用 `catalogLocalCredentialSource` 明确覆盖。基础 catalog 工厂本身不探测 OS 或打开后端。`createWorkbenchApp({ dataDir, webDistDir, autoSyncRuntimesOnStart? })`（`autoSyncRuntimesOnStart` 默认 `false`，在 `launchWorkbench` 绑定监听成功后默认 `true` 后台非阻塞触发 `syncDiscovered()`，并在同步完成后且服务未关闭时按低优先级顺序为已登记的支持原生历史用量品牌（`opencode`、`codex`、`claude`、`pi`、`antigravity`）预热一次 90 天缓存，全程受同一 `closing` 门禁与启动后台任务引用管控并在 `onClose` 与 `modules.runtime.close()` 安全排空，绝不在关库后写入）：
 
 1. 在独立 `workbench.service-lock.sqlite3` 上持有 SQLite EXCLUSIVE 事务作为单服务写入锁；忙即拒绝，进程退出由 SQLite/OS 释放，不做 PID 租约或陈旧文件抢占。
 2. 打开 `workbench.sqlite3`，先读取 `PRAGMA user_version` 做版本预检；较新版本直接拒绝，不改 journal 模式、schema、版本或数据。

@@ -1,6 +1,8 @@
 // Strict ESM/TypeScript consumer of the packed package root. It imports no
 // workspace sibling, source tree path or private subpath.
 import {
+  NATIVE_HISTORICAL_USAGE_KINDS,
+  NativeHistoricalUsageCache,
   RUNTIME_SCHEMA_VERSION,
   WORKBENCH_CONTRACT_VERSION,
   createRuntimeModule,
@@ -63,6 +65,9 @@ const getPreferencesFn: () => Promise<Readonly<Record<string, string>>> =
 const setPreferredFn: (kind: string, runtimeId: string) => Promise<void> =
   module.installations.setPreferred.bind(module.installations);
 const resolvedPreferred = resolvePreferredRuntimeInstallation('codex', []);
+const usageCache = new NativeHistoricalUsageCache();
+const supportedNativeKindsCount: number = NATIVE_HISTORICAL_USAGE_KINDS.length;
+usageCache.close();
 const validatedSkill = validateSkillPackage({
   format: 'workbench-skill-v1',
   files: [
@@ -98,6 +103,7 @@ console.log(JSON.stringify({
   schemaVersion,
   migrations,
   runtimes: module.registry.list().length,
+  supportedNativeKindsCount,
   availability: module.availability,
   skillHash: validatedSkill.manifest.packageHash,
   mcpDigest: validatedMcp.digest,

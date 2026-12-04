@@ -47,6 +47,8 @@ import type { OarExecutionPortProvider } from './execution-port.js';
 import { resolvePreferredRuntimeInstallation } from './installations.js';
 import { getOarRuntimeCatalogEntry, isOarRuntimeKind } from './oar/catalog.js';
 import {
+  DEFAULT_NATIVE_USAGE_CACHE_WINDOW_DAYS,
+  NativeHistoricalUsageCache,
   readNativeHistoricalUsage,
   type NativeHistoricalUsageReadResult
 } from './oar/native-usage-reader.js';
@@ -58,6 +60,7 @@ import {
 } from './oar/session-service.js';
 import {
   parseStrictIsoTimestamp,
+  resolveUsageCacheHorizonStartMs,
   resolveUsageWindow,
   type RuntimeExecutionEventRow,
   type RuntimeExecutionRow,
@@ -514,6 +517,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
   readonly #ownedExecutions = new Set<string>();
   readonly #inFlightDispatches = new Set<InFlightDispatchEntry>();
   readonly #inFlightUsageSummaries = new Set<Promise<unknown>>();
+  readonly #nativeUsageCache = new NativeHistoricalUsageCache();
   readonly #closeController = new AbortController();
   #closing = false;
   #disposed = false;
@@ -2773,6 +2777,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     this.#executionHandles.clear();
     this.#ownedExecutions.clear();
     this.#pendingPreDispatchInterrupts.clear();
+    this.#nativeUsageCache.close();
 
     if (unsettledDispatches) {
       throw new RuntimeModuleError(
@@ -2786,7 +2791,8 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
   async #readNativeHistoricalUsage(
     kind: string,
     windowStartMs: number,
-    windowEndMs: number
+    windowEndMs: number,
+    cacheHorizonStartMs: number
   ): Promise<NativeHistoricalUsageReadResult | undefined> {
     if (!this.#nativeHistoricalUsage.enabled) return undefined;
     const knownWorkbenchSessionIds = this.#store.listKnownNativeSessionIdsForKind(kind);
@@ -2795,6 +2801,8 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       windowStartMs,
       windowEndMs,
       knownWorkbenchSessionIds,
+      cache: this.#nativeUsageCache,
+      cacheHorizonStartMs,
       ...(this.#nativeHistoricalUsage.homeDir === undefined
         ? {}
         : { homeDir: this.#nativeHistoricalUsage.homeDir }),
@@ -2858,6 +2866,11 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     const rawNow = request.now ?? this.#now();
     const parsedNow = parseStrictIsoTimestamp(rawNow, 'now');
     const window = resolveUsageWindow(days, parsedNow);
+    const cacheHorizonStartMs = resolveUsageCacheHorizonStartMs(
+      days,
+      parsedNow,
+      DEFAULT_NATIVE_USAGE_CACHE_WINDOW_DAYS
+    );
     this.#authorizer.authorize('runtime.usage', {
       actor: 'local-owner',
       scopeId: GLOBAL_USAGE_SCOPE_ID
@@ -2866,7 +2879,8 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       const nativeUsage = await this.#readNativeHistoricalUsage(
         normalizedKind,
         window.windowStartMs,
-        parsedNow.epochMs
+        parsedNow.epochMs,
+        cacheHorizonStartMs
       );
       this.#assertOpen();
       return this.#store.summarizeKindUsage(

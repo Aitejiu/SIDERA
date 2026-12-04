@@ -997,8 +997,35 @@ async function syncAndNativeUsageRun() {
   });
 
   try {
+    const agyLogsDir = path.join(
+      homeDir,
+      '.gemini',
+      'antigravity-cli',
+      'brain',
+      'agy-packed-conv',
+      '.system_generated',
+      'logs'
+    );
+    mkdirSync(agyLogsDir, { recursive: true, mode: 0o700 });
+    writeFileSync(
+      path.join(agyLogsDir, 'transcript.jsonl'),
+      `${JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: new Date().toISOString(),
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 200,
+        cache_read_tokens: 800,
+        output_tokens: 150
+      })}\n`
+    );
+
     const syncRes = await runtime.installations.syncDiscovered({ concurrency: 2 });
     const ocUsage = await runtime.executions.summarizeKindUsage({ kind: 'opencode', days: 7 });
+    const ocUsage30 = await runtime.executions.summarizeKindUsage({ kind: 'opencode', days: 30 });
+    const agyUsage = await runtime.executions.summarizeKindUsage({ kind: 'antigravity', days: 30 });
+    const agyUsage7 = await runtime.executions.summarizeKindUsage({ kind: 'antigravity', days: 7 });
     const ocDirEntriesAfter = readdirSync(opencodeDir).sort();
     const ocDbShaAfter = sha256File(ocDbPath);
     const ocWalShaAfter = sha256File(ocWalPath);
@@ -1009,10 +1036,16 @@ async function syncAndNativeUsageRun() {
       ocUsage.totals.executions !== 0 ||
       ocUsage.totals.successRate !== null ||
       ocUsage.totals.totalTokens !== 400 ||
+      ocUsage30.totals.totalTokens !== 400 ||
       ocUsage.nativeUsage?.supported !== true ||
       ocUsage.nativeUsage?.sessions !== 1 ||
       ocUsage.nativeUsage?.turns !== 2 ||
       ocUsage.nativeUsage?.totalTokens !== 400 ||
+      agyUsage.nativeUsage?.supported !== true ||
+      agyUsage.nativeUsage?.sessions !== 1 ||
+      agyUsage.nativeUsage?.turns !== 1 ||
+      agyUsage.nativeUsage?.totalTokens !== 1150 ||
+      agyUsage7.totals.totalTokens !== 1150 ||
       JSON.stringify(ocDirEntriesAfter) !== JSON.stringify(['opencode.db', 'opencode.db-wal']) ||
       ocDbShaAfter !== ocDbShaBefore ||
       ocWalShaAfter !== ocWalShaBefore
@@ -1021,6 +1054,9 @@ async function syncAndNativeUsageRun() {
         `syncAndNativeUsageRun mismatch: ${JSON.stringify({
           syncRes,
           ocUsage,
+          ocUsage30,
+          agyUsage,
+          agyUsage7,
           ocDirEntriesAfter,
           dbUnchanged: ocDbShaAfter === ocDbShaBefore,
           walUnchanged: ocWalShaAfter === ocWalShaBefore
@@ -1031,6 +1067,7 @@ async function syncAndNativeUsageRun() {
       syncedCount: syncRes.installations.length,
       warningsCount: syncRes.warnings.length,
       nativeUsage: ocUsage.nativeUsage,
+      antigravityNativeUsage: agyUsage.nativeUsage,
       walOnlyNoShmVerified: true,
       ocDirEntriesAfter,
       dbBytesUnchanged: ocDbShaAfter === ocDbShaBefore,
