@@ -293,9 +293,9 @@ describe('RUX-4B Agent UX Redesign', () => {
     expect(screen.getByRole('radio', { name: /高\s*high/ })).toHaveAttribute('aria-checked', 'true');
     await user.click(screen.getByRole('radio', { name: /超高\s*xhigh/ }));
 
-    // Fill name & instructions -> primary CTA "创建并开始对话" enables and passes startChat: true
+    // Fill name -> primary CTA "创建并开始对话" enables immediately even with empty instructions, and passes startChat: true
     await user.type(screen.getByRole('textbox', { name: '名称' }), 'Neon 专家');
-    expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeEnabled();
     await user.type(screen.getByRole('textbox', { name: '系统指令（可选）' }), '专注架构审查。');
     expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeEnabled();
     await user.click(screen.getByRole('button', { name: '创建并开始对话' }));
@@ -589,11 +589,12 @@ describe('RUX-4B Agent UX Redesign', () => {
     expect(screen.getAllByText(/google \/ gemini-4-neon/).length).toBeGreaterThan(0);
     expect(screen.getAllByText(/超高/).length).toBeGreaterThan(0);
 
-    // Flat 5 tabs without nested sub-toggle
+    // Flat 7 single-level tabs without nested sub-toggle
     const nav = screen.getByRole('navigation', { name: '智能体视图' });
-    for (const label of ['概览', '运行与模型', '系统指令', '能力挂载', '工作队列']) {
-      expect(within(nav).getByRole('button', { name: label })).toBeVisible();
+    for (const pattern of [/^概览$/, /^运行与模型$/, /^系统指令$/, /^Skills/, /^MCP/, /^记忆/, /^工作队列$/]) {
+      expect(within(nav).getByRole('button', { name: pattern })).toBeVisible();
     }
+    expect(screen.queryByRole('button', { name: '能力挂载' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '活动概览' })).not.toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: '近 30 天' })).not.toBeInTheDocument();
 
@@ -967,9 +968,9 @@ describe('RUX-4B Agent UX Redesign', () => {
     expect(screen.getByRole('radio', { name: /超高\s*xhigh/ })).toHaveAttribute('aria-checked', 'true');
   });
 
-  it('R1-04: disables 创建并开始对话 when instructions are empty (allowing 仅创建) and falls back to role detail with dismissible error on createChat failure', async () => {
+  it('R1-04: keeps 创建并开始对话 enabled when instructions are empty and falls back to role detail with dismissible error on createChat failure', async () => {
     const user = userEvent.setup();
-    // Part A: Empty instructions in NewAgentDialog
+    // Part A: Empty instructions in NewAgentDialog still enables 创建并开始对话
     const onCreated = vi.fn();
     const dialogView = render(
       <NewAgentDialog
@@ -989,8 +990,8 @@ describe('RUX-4B Agent UX Redesign', () => {
       />
     );
     await waitFor(() => expect(screen.getByRole('button', { name: '仅创建' })).toBeEnabled());
-    expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeDisabled();
-    expect(screen.getByText(/填写系统指令后即可创建并直接开始对话/)).toBeVisible();
+    expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeEnabled();
+    expect(screen.getByText(/系统指令与简介均可留空/)).toBeVisible();
     dialogView.unmount();
     clearAllDrafts();
 

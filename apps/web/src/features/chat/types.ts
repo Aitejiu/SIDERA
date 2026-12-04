@@ -876,3 +876,46 @@ export interface ModelInspectionRequest {
   readonly modelId?: string;
   readonly variant?: string;
 }
+
+export interface AgentBuilderDraftPayload {
+  readonly name?: string;
+  readonly description?: string;
+  readonly instructions?: string;
+  readonly skillIds?: readonly string[];
+}
+
+export interface AgentBuilderTurnStartRequest {
+  readonly sessionId: string;
+  readonly operationId: string;
+  readonly runtimeId: string;
+  readonly model: ModelSelection;
+  readonly thinking?: ThinkingSelection;
+  readonly authSource: 'native_current' | 'workbench_credential';
+  readonly credentialId?: string;
+  readonly userRequest: string;
+  readonly currentDraft?: AgentBuilderDraftPayload;
+  readonly nativeSessionRef?: {
+    readonly runtimeId: string;
+    readonly sessionId: string;
+  };
+}
+
+export interface AgentBuilderTurnStartReceipt {
+  readonly executionId: string;
+  readonly sessionId: string;
+  readonly state: ExecutionSnapshot['state'];
+}
+
+export interface AgentBuilderTurnSnapshot {
+  readonly executionId: string;
+  readonly sessionId: string;
+  readonly state: ExecutionSnapshot['state'];
+  readonly replyText: string;
+  readonly draft?: AgentBuilderDraftPayload;
+  readonly draftParseFailed: boolean;
+  readonly nativeSessionRef?: {
+    readonly runtimeId: string;
+    readonly sessionId: string;
+  };
+  readonly errorMessage?: string;
+}

@@ -365,7 +365,6 @@ export class SqliteCatalogService implements CatalogService {
   ): EffectiveRole {
     const missing: string[] = [];
     if (role.name.trim() === '') missing.push('name');
-    if (role.instructions.trim() === '') missing.push('instructions');
 
     const runtimeConfig =
       role.runtimeConfigId === undefined

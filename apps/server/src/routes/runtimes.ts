@@ -8,6 +8,7 @@ import {
   RuntimeModuleError,
   type ModelSelection,
   type RuntimeAuthSource,
+  type RuntimeInstallation,
   type RuntimeModule,
   type RuntimeNativeStatus,
   type RuntimePermissionRule
@@ -101,11 +102,27 @@ function parseUsageDaysQuery(query: unknown): number {
   );
 }
 
+function parseRefreshQuery(value: unknown): boolean {
+  if (value === undefined) return false;
+  if (value === '1' || value === 'true' || value === true) return true;
+  if (value === '0' || value === 'false' || value === false) return false;
+  throw new RuntimeModuleError(
+    'runtime_unavailable',
+    "'refresh' must be 1, 0, true, or false.",
+    'invalid_request'
+  );
+}
+
+export interface RegisterRuntimeRoutesOptions {
+  readonly onRuntimesMutated?: (targets: readonly RuntimeInstallation[]) => void;
+}
+
 export function registerRuntimeRoutes(
   app: FastifyInstance,
   runtime: RuntimeModule,
   loginHost: LoginHostLauncher,
-  catalog?: CatalogModule
+  catalog?: CatalogModule,
+  options?: RegisterRuntimeRoutesOptions
 ): void {
   app.get('/api/runtimes', async () => {
     const [installations, preferences] = await Promise.all([
@@ -135,6 +152,7 @@ export function registerRuntimeRoutes(
     }
     const result = await runtime.installations.syncDiscovered();
     const preferences = await runtime.installations.getPreferences();
+    options?.onRuntimesMutated?.(result.installations);
     return {
       data: {
         installations: result.installations,
@@ -288,6 +306,7 @@ export function registerRuntimeRoutes(
       executablePath: body.executablePath,
       ...(body.kind === undefined ? {} : { kind: String(body.kind) })
     });
+    options?.onRuntimesMutated?.([installation]);
     reply.code(201);
     return { data: installation };
   });
@@ -297,15 +316,22 @@ export function registerRuntimeRoutes(
     if (typeof runtimeId !== 'string' || runtimeId === '') {
       throw new RuntimeModuleError('runtime_unavailable', 'A runtime id is required.', 'invalid_request');
     }
-    const rawProvider = (request.query as { providerId?: unknown } | undefined)?.providerId;
+    const query = request.query;
+    const queryRecord =
+      query !== undefined && query !== null && typeof query === 'object' && !Array.isArray(query)
+        ? (query as Record<string, unknown>)
+        : {};
+    const rawProvider = queryRecord.providerId;
     if (rawProvider !== undefined && typeof rawProvider !== 'string') {
       throw new RuntimeModuleError('runtime_unavailable', "'providerId' must be a string.", 'invalid_request');
     }
+    const refresh = parseRefreshQuery(queryRecord.refresh);
     const status = await runtime.nativeStatus.inspect({
       runtimeId,
       ...(typeof rawProvider === 'string' && rawProvider.trim() !== ''
         ? { providerId: rawProvider.trim() }
-        : {})
+        : {}),
+      ...(refresh ? { refresh: true } : {})
     });
     const providerId = typeof rawProvider === 'string' && rawProvider.trim() !== ''
       ? rawProvider.trim()

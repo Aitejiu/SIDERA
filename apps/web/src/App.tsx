@@ -30,8 +30,10 @@ import type {
   RoleSummary,
   RuntimeConfigSummary,
   RuntimeDiscoveryResult,
-  RuntimeInstallation
+  RuntimeInstallation,
+  RuntimeNativeStatus
 } from './features/chat/types.js';
+import { groupRuntimesByKind } from './features/runtimes/runtimeCatalog.js';
 import { RolesPage } from './features/roles/RolesPage.js';
 import { RoleDetailPage } from './features/roles/RoleDetailPage.js';
 import type { RoleCreatedOptions } from './features/roles/NewAgentDialog.js';
@@ -191,6 +193,7 @@ export function App() {
   const [configs, setConfigs] = useState<readonly RuntimeConfigSummary[]>([]);
   const [runtimes, setRuntimes] = useState<readonly RuntimeInstallation[]>([]);
   const [runtimePreferences, setRuntimePreferences] = useState<Readonly<Record<string, string>>>({});
+  const [runtimeStatuses, setRuntimeStatuses] = useState<Readonly<Record<string, RuntimeNativeStatus>>>({});
   const [runtimeDiscovery, setRuntimeDiscovery] = useState<RuntimeDiscoveryResult | null>(null);
   const [credentials, setCredentials] = useState<readonly CredentialSummary[]>([]);
   const [resources, setResources] = useState<readonly ResourceSummary[]>([]);
@@ -239,6 +242,14 @@ export function App() {
   const prefMutationSeqRef = useRef(0);
   const lastPrefMutationSeqByKindRef = useRef(new Map<string, number>());
   const inFlightPrefPutByKindRef = useRef(new Set<string>());
+  const prefetchedRuntimeSignaturesRef = useRef(new Map<string, string>());
+
+  const handleRuntimeStatusUpdated = useCallback((next: RuntimeNativeStatus) => {
+    setRuntimeStatuses((current) => ({
+      ...current,
+      [next.runtimeId]: next
+    }));
+  }, []);
 
   const refreshChats = useCallback(async () => {
     try {
@@ -424,6 +435,54 @@ export function App() {
     void refreshCredentials();
     void refreshResources();
   }, [refreshChats, refreshConfigs, refreshCredentials, refreshResources, refreshRoles, refreshRuntimes]);
+
+  // Silent non-blocking prefetch of preferred supported runtimes once runtimes settle.
+  useEffect(() => {
+    if (runtimes.length === 0) {
+      prefetchedRuntimeSignaturesRef.current.clear();
+      setRuntimeStatuses({});
+      return;
+    }
+    const activeById = new Map(runtimes.map((item) => [item.runtimeId, item]));
+    setRuntimeStatuses((current) => {
+      let changed = false;
+      const next: Record<string, RuntimeNativeStatus> = {};
+      for (const [id, cached] of Object.entries(current)) {
+        const matched = activeById.get(id);
+        if (
+          matched !== undefined &&
+          matched.executablePath === cached.executablePath &&
+          matched.version === cached.executableVersion
+        ) {
+          next[id] = cached;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+
+    const groups = groupRuntimesByKind(runtimes, runtimePreferences);
+    for (const group of groups) {
+      const preferred = group.preferred;
+      if (preferred.capabilities?.metadata?.status !== 'supported') continue;
+      const signature = `${preferred.executablePath}\0${preferred.version}`;
+      if (prefetchedRuntimeSignaturesRef.current.get(preferred.runtimeId) === signature) {
+        continue;
+      }
+      prefetchedRuntimeSignaturesRef.current.set(preferred.runtimeId, signature);
+      void chatApi
+        .nativeStatus(preferred.runtimeId)
+        .then((result) => {
+          handleRuntimeStatusUpdated(result);
+        })
+        .catch(() => {
+          if (prefetchedRuntimeSignaturesRef.current.get(preferred.runtimeId) === signature) {
+            prefetchedRuntimeSignaturesRef.current.delete(preferred.runtimeId);
+          }
+        });
+    }
+  }, [handleRuntimeStatusUpdated, runtimePreferences, runtimes]);
 
   useEffect(() => {
     if (route.kind !== 'roles' || runtimeDiscoveryLoaded.current) return;
@@ -705,7 +764,7 @@ export function App() {
         openObject('role', role.roleId, role.name || '未命名角色');
         setRoleLaunchError({
           roleId: role.roleId,
-          message: '智能体已创建，但尚未满足直接开始对话条件；请先补齐系统指令或配置后再点击上方「开始对话」。'
+          message: '智能体已创建，但尚未满足直接开始对话条件；请先补齐配置后再点击上方「开始对话」。'
         });
         return;
       }
@@ -993,6 +1052,9 @@ export function App() {
             chatsError={chatError}
             runtimes={runtimes}
             runtimePreferences={runtimePreferences}
+            runtimeStatuses={runtimeStatuses}
+            onRuntimeStatusUpdated={handleRuntimeStatusUpdated}
+            resources={resources}
             discovery={runtimeDiscovery}
             discoveryLoading={loadingRuntimeDiscovery}
             discoveryError={runtimeDiscoveryError}
@@ -1032,6 +1094,8 @@ export function App() {
             roles={roles}
             runtimes={runtimes}
             runtimePreferences={runtimePreferences}
+            runtimeStatuses={runtimeStatuses}
+            onRuntimeStatusUpdated={handleRuntimeStatusUpdated}
             credentials={credentials}
             credentialsLoading={loadingCredentials}
             credentialsError={credentialsError}

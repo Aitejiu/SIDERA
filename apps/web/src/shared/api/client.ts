@@ -19,6 +19,9 @@ import {
   parseInteractiveTerminalWriteReceipt
 } from '../../features/terminals/decoders.js';
 import type {
+  AgentBuilderTurnSnapshot,
+  AgentBuilderTurnStartReceipt,
+  AgentBuilderTurnStartRequest,
   ChatApprovalReplyReceipt,
   ChatAttachment,
   ChatContextRestartReceipt,
@@ -782,13 +785,39 @@ export const chatApi = {
       `/api/runtimes/kinds/${encodeURIComponent(kind)}/usage?days=${days}`,
       signal ? { signal } : {}
     ),
-  nativeStatus: (runtimeId: string, providerId?: string) =>
-    request<RuntimeNativeStatus>(
-      `/api/runtimes/${encodeURIComponent(runtimeId)}/auth-status${
-        providerId === undefined || providerId.trim() === ''
-          ? ''
-          : `?providerId=${encodeURIComponent(providerId.trim())}`
-      }`
+  nativeStatus: (
+    runtimeId: string,
+    providerId?: string,
+    options?: { readonly refresh?: boolean }
+  ) => {
+    const params = new URLSearchParams();
+    if (providerId !== undefined && providerId.trim() !== '') {
+      params.set('providerId', providerId.trim());
+    }
+    if (options?.refresh === true) {
+      params.set('refresh', '1');
+    }
+    const qs = params.toString();
+    return request<RuntimeNativeStatus>(
+      `/api/runtimes/${encodeURIComponent(runtimeId)}/auth-status${qs === '' ? '' : `?${qs}`}`
+    );
+  },
+  startAgentBuilderTurn: (input: AgentBuilderTurnStartRequest) =>
+    request<AgentBuilderTurnStartReceipt>(
+      '/api/agent-builder/turns',
+      { method: 'POST' },
+      input
+    ),
+  getAgentBuilderTurn: (executionId: string, signal?: AbortSignal) =>
+    request<AgentBuilderTurnSnapshot>(
+      `/api/agent-builder/turns/${encodeURIComponent(executionId)}`,
+      signal ? { signal } : {}
+    ),
+  interruptAgentBuilderTurn: (executionId: string, operationId: string) =>
+    request<unknown>(
+      `/api/agent-builder/turns/${encodeURIComponent(executionId)}/interrupt`,
+      { method: 'POST' },
+      { operationId }
     ),
   openRuntimeLogin: (runtimeId: string, providerId?: string) =>
     request<RuntimeLoginActionResult>(

@@ -699,16 +699,19 @@
 
 .config-subtabs {
   display: flex;
-  gap: 24px;
+  flex-wrap: wrap;
+  gap: 4px 20px;
   margin-bottom: 20px;
-  overflow-x: auto;
   border-bottom: 1px solid var(--line);
 }
 
 .config-subtabs > button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   flex: 0 0 auto;
-  min-height: 42px;
-  padding: 8px 0;
+  min-height: 40px;
+  padding: 6px 2px;
   border: 0;
   border-bottom: 2px solid transparent;
   background: transparent;
@@ -716,6 +719,21 @@
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
+}
+
+.config-subtab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--inset);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
 }
 
 .config-subtabs > button[aria-current="page"] {
@@ -1142,6 +1160,17 @@
 
 .capabilities-pane {
   min-width: 0;
+}
+
+.capabilities-pane--flat {
+  display: grid;
+  gap: 14px;
+  width: 100%;
+}
+
+.capabilities-pane--flat .instruction-card {
+  max-width: none;
+  padding-inline: 0;
 }
 
 .config-char-count {

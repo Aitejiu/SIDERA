@@ -14,11 +14,13 @@ import type {
   ResourceSummary,
   RoleSummary,
   RuntimeConfigSummary,
-  RuntimeInstallation
+  RuntimeInstallation,
+  RuntimeNativeStatus
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
 import { ErrorNotice, LoadingState, StatusBadge } from '../config/layout.js';
 import { RowMenu } from '../config/RowMenu.js';
+import { isManagedMemoryResource } from './resources/resourceRefs.js';
 import { RoleOverview } from './RoleOverview.js';
 import { RoleWork } from './RoleWork.js';
 import { RoleCapabilities } from './RoleCapabilities.js';
@@ -30,21 +32,26 @@ import {
   runtimeDisplayName
 } from '../runtimes/runtimeCatalog.js';
 
-type RoleView = 'overview' | 'settings' | 'instructions' | 'capabilities' | 'work';
+type RoleView = 'overview' | 'settings' | 'instructions' | 'skills' | 'mcp' | 'memory' | 'work';
 
 const VIEWS: readonly { readonly key: RoleView; readonly label: string }[] = [
   { key: 'overview', label: '概览' },
   { key: 'settings', label: '运行与模型' },
   { key: 'instructions', label: '系统指令' },
-  { key: 'capabilities', label: '能力挂载' },
+  { key: 'skills', label: 'Skills' },
+  { key: 'mcp', label: 'MCP' },
+  { key: 'memory', label: '记忆' },
   { key: 'work', label: '工作队列' }
 ];
 
 function readView(): RoleView {
   const raw = new URLSearchParams(window.location.search).get('view');
+  if (raw === 'capabilities') return 'skills';
   return raw === 'work' ||
     raw === 'instructions' ||
-    raw === 'capabilities' ||
+    raw === 'skills' ||
+    raw === 'mcp' ||
+    raw === 'memory' ||
     raw === 'settings'
     ? raw
     : 'overview';
@@ -56,6 +63,8 @@ interface RoleDetailPageProps {
   readonly roles: readonly RoleSummary[];
   readonly runtimes: readonly RuntimeInstallation[];
   readonly runtimePreferences?: Readonly<Record<string, string>>;
+  readonly runtimeStatuses?: Readonly<Record<string, RuntimeNativeStatus>>;
+  readonly onRuntimeStatusUpdated?: (status: RuntimeNativeStatus) => void;
   readonly credentials: readonly CredentialSummary[];
   readonly credentialsLoading?: boolean;
   readonly credentialsError?: string | null;
@@ -81,6 +90,8 @@ export function RoleDetailPage({
   roles,
   runtimes,
   runtimePreferences = {},
+  runtimeStatuses = {},
+  onRuntimeStatusUpdated,
   credentials,
   credentialsLoading = false,
   credentialsError = null,
@@ -229,6 +240,39 @@ export function RoleDetailPage({
         ? '所选 Runtime 版本不支持当前适配器的 Skill、MCP 或记忆资源绑定；请升级或选择另一个安装。'
         : `${roleRuntime?.kind ?? '该'} 适配器未实现 Skill、MCP 或记忆资源绑定。`
       : undefined;
+  const mcpCredentialsRefused =
+    resourcesCapability?.status === 'supported' &&
+    resourcesCapability.constraints?.mcpServerCredentialsRefused === true;
+  const skillUnavailableReason =
+    resourcesUnavailableReason ??
+    (mcpCredentialsRefused
+      ? '当前 Runtime（如 Antigravity）暂不支持工作台会话级按需 Skill 投递；可切换至 OpenCode / Codex / Claude Code / Pi 使用 Skill 挂载，或将规则直接写入「系统指令」。'
+      : undefined);
+  const mcpInfoNotice =
+    resourcesUnavailableReason === undefined && mcpCredentialsRefused
+      ? '当前 Runtime 不支持携带环境变量或请求头凭据的会话级 MCP；无凭据的本地 stdio / HTTP MCP 仍可正常使用。'
+      : undefined;
+
+  const resourceById = new Map(resources.map((item) => [item.resourceId, item]));
+  let skillsCount = 0;
+  let mcpCount = 0;
+  let memoryCount = 0;
+  for (const ref of role.resources) {
+    const res = resourceById.get(ref.resourceId);
+    if (res === undefined) continue;
+    if (isManagedMemoryResource(res)) {
+      memoryCount += 1;
+    } else if (res.kind === 'skill') {
+      skillsCount += 1;
+    } else if (res.kind === 'mcp') {
+      mcpCount += 1;
+    }
+  }
+  const countByView: Partial<Readonly<Record<RoleView, number>>> = {
+    skills: skillsCount,
+    mcp: mcpCount,
+    memory: memoryCount
+  };
 
   return (
     <section className="config-page role-detail" aria-labelledby="role-title">
@@ -348,6 +392,7 @@ export function RoleDetailPage({
       <nav className="config-subtabs" aria-label="智能体视图">
         {VIEWS.map((item) => {
           const active = view === item.key;
+          const badgeCount = countByView[item.key];
           return (
             <button
               key={item.key}
@@ -355,7 +400,10 @@ export function RoleDetailPage({
               aria-current={active ? 'page' : undefined}
               onClick={() => selectView(item.key)}
             >
-              {item.label}
+              <span>{item.label}</span>
+              {badgeCount !== undefined ? (
+                <small className="config-subtab-count tabular-nums">{badgeCount}</small>
+              ) : null}
             </button>
           );
         })}
@@ -375,7 +423,7 @@ export function RoleDetailPage({
         />
       ) : view === 'work' ? (
         <RoleWork role={role} chats={roleChats} onOpenChat={onOpenChat} />
-      ) : view === 'instructions' || view === 'capabilities' ? (
+      ) : view === 'instructions' || view === 'skills' || view === 'mcp' || view === 'memory' ? (
         <RoleCapabilities
           role={role}
           resources={resources}
@@ -386,11 +434,14 @@ export function RoleDetailPage({
           credentialsError={credentialsError}
           onChanged={changed}
           onReload={load}
-          initialView={view === 'capabilities' ? 'skills' : 'instructions'}
+          view={view}
           {...(onOpenMemoryConnections === undefined ? {} : { onOpenMemoryConnections })}
-          {...(resourcesUnavailableReason === undefined
-            ? {}
-            : { resourcesUnavailableReason })}
+          {...(view === 'skills' && skillUnavailableReason !== undefined
+            ? { resourcesUnavailableReason: skillUnavailableReason }
+            : resourcesUnavailableReason !== undefined
+              ? { resourcesUnavailableReason }
+              : {})}
+          {...(view === 'mcp' && mcpInfoNotice !== undefined ? { mcpNotice: mcpInfoNotice } : {})}
         />
       ) : (
         <RoleSettings
@@ -399,6 +450,8 @@ export function RoleDetailPage({
           configs={configs}
           runtimes={runtimes}
           runtimePreferences={runtimePreferences}
+          runtimeStatuses={runtimeStatuses}
+          {...(onRuntimeStatusUpdated === undefined ? {} : { onRuntimeStatusUpdated })}
           credentials={credentials}
           credentialsLoading={credentialsLoading}
           credentialsError={credentialsError}

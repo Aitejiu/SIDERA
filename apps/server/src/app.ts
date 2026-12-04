@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import path from 'node:path';
 
 import fastifyStatic from '@fastify/static';
@@ -28,6 +29,7 @@ import {
   type RuntimeDatabase,
   type RuntimeDiscoveryService,
   type RuntimeExecutionGateway,
+  type RuntimeInstallation,
   type RuntimeModule,
   type RuntimeNativeHistoricalUsageOptions
 } from '@workbench/runtime';
@@ -35,6 +37,7 @@ import {
 import { createWorkbenchModules, type WorkbenchModules } from './composition.js';
 import { localRequestBoundaryError } from './config.js';
 import { catalogErrorStatus, registerCatalogRoutes, sendCatalogError } from './routes/catalog.js';
+import { registerAgentBuilderRoutes } from './routes/agent-builder.js';
 import { registerRuntimeRoutes, runtimeErrorStatus } from './routes/runtimes.js';
 import { UnavailableLoginHost, type LoginHostLauncher } from './login-host.js';
 import { registerExecutionRoutes } from './routes/executions.js';
@@ -175,7 +178,8 @@ async function closeResources(
   database: DatabaseHandle | undefined,
   lock: ServiceLock,
   loginHost: LoginHostLauncher | undefined = undefined,
-  interactiveTerminalStreams: InteractiveTerminalStreamController | undefined = undefined
+  interactiveTerminalStreams: InteractiveTerminalStreamController | undefined = undefined,
+  builderWorkspaceRoot: string | undefined = undefined
 ): Promise<void> {
   let primaryError: unknown;
 
@@ -219,6 +223,14 @@ async function closeResources(
   if (modules) {
     try {
       await modules.runtime.close();
+    } catch (error) {
+      primaryError ??= error;
+    }
+  }
+
+  if (builderWorkspaceRoot !== undefined) {
+    try {
+      await rm(builderWorkspaceRoot, { recursive: true, force: true });
     } catch (error) {
       primaryError ??= error;
     }
@@ -280,6 +292,78 @@ export function startWorkbenchStartupSync(workbench: WorkbenchApp): void {
   workbenchStartupSyncStarters.get(workbench)?.();
 }
 
+function yieldToEventLoop(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const timer = setImmediate(resolve);
+    timer.unref?.();
+  });
+}
+
+async function warmRuntimeNativeStatuses(
+  runtime: RuntimeModule,
+  logger: FastifyInstance['log'],
+  options?: {
+    readonly isClosing?: () => boolean;
+    readonly targets?: readonly RuntimeInstallation[];
+  }
+): Promise<void> {
+  if (
+    options?.isClosing?.() === true ||
+    runtime.availability?.nativeStatus !== 'available' ||
+    typeof runtime.nativeStatus?.inspect !== 'function'
+  ) {
+    return;
+  }
+
+  await yieldToEventLoop();
+  if (options?.isClosing?.() === true) return;
+
+  let installations: readonly RuntimeInstallation[];
+  if (options?.targets !== undefined) {
+    installations = options.targets;
+  } else {
+    if (runtime.availability?.installations !== 'available') return;
+    try {
+      installations = await runtime.installations.list();
+    } catch (error: unknown) {
+      if (error instanceof RuntimeModuleError && error.reasonCode === 'runtime_closed') {
+        return;
+      }
+      logger.warn(
+        { error: error instanceof Error ? error.message : String(error) },
+        'nativeStatus warm-up skipped: could not list installations'
+      );
+      return;
+    }
+  }
+
+  const supported = installations.filter(
+    (item) => item.capabilities?.metadata?.status === 'supported'
+  );
+  if (supported.length === 0 || options?.isClosing?.() === true) return;
+
+  await Promise.allSettled(
+    supported.map(async (item) => {
+      if (options?.isClosing?.() === true) return;
+      try {
+        await runtime.nativeStatus.inspect({ runtimeId: item.runtimeId });
+      } catch (error: unknown) {
+        if (error instanceof RuntimeModuleError && error.reasonCode === 'runtime_closed') {
+          return;
+        }
+        logger.warn(
+          {
+            runtimeId: item.runtimeId,
+            kind: item.kind,
+            error: error instanceof Error ? error.message : String(error)
+          },
+          'background nativeStatus warm-up failed'
+        );
+      }
+    })
+  );
+}
+
 export function startRuntimeAutoSync(
   runtime: RuntimeModule,
   logger: FastifyInstance['log'],
@@ -289,8 +373,10 @@ export function startRuntimeAutoSync(
   if (options?.isClosing?.() === true) return undefined;
 
   return (async () => {
+    let syncedInstallations: readonly RuntimeInstallation[] | undefined;
     try {
       const result = await runtime.installations.syncDiscovered();
+      syncedInstallations = result.installations;
       if (result.warnings.length > 0) {
         logger.warn(
           { warnings: result.warnings },
@@ -307,54 +393,59 @@ export function startRuntimeAutoSync(
       );
     }
 
+    const nativeStatusWarmup = warmRuntimeNativeStatuses(runtime, logger, {
+      isClosing: options?.isClosing,
+      ...(syncedInstallations === undefined ? {} : { targets: syncedInstallations })
+    });
+
     if (
-      options?.warmUsageCache !== true ||
-      options?.isClosing?.() === true ||
-      runtime.availability.execution !== 'available'
+      options?.warmUsageCache === true &&
+      options?.isClosing?.() !== true &&
+      runtime.availability.execution === 'available'
     ) {
-      return;
-    }
-
-    let registeredKinds: Set<string>;
-    try {
-      const installations = await runtime.installations.list();
-      registeredKinds = new Set(installations.map((item) => item.kind));
-    } catch (error: unknown) {
-      if (error instanceof RuntimeModuleError && error.reasonCode === 'runtime_closed') {
-        return;
-      }
-      logger.warn(
-        { error: error instanceof Error ? error.message : String(error) },
-        'startup usage cache warm-up skipped: could not list installations'
-      );
-      return;
-    }
-
-    const kindsToWarm = NATIVE_HISTORICAL_USAGE_KINDS.filter((kind) =>
-      registeredKinds.has(kind)
-    );
-    for (const kind of kindsToWarm) {
-      if (options?.isClosing?.() === true) break;
-      await new Promise<void>((resolve) => {
-        const timer = setImmediate(resolve);
-        timer.unref?.();
-      });
-      if (options?.isClosing?.() === true) break;
+      let registeredKinds: Set<string> | undefined;
       try {
-        await runtime.executions.summarizeKindUsage({
-          kind,
-          days: DEFAULT_NATIVE_USAGE_CACHE_WINDOW_DAYS
-        });
+        const installations =
+          syncedInstallations ?? (await runtime.installations.list());
+        registeredKinds = new Set(installations.map((item) => item.kind));
       } catch (error: unknown) {
         if (error instanceof RuntimeModuleError && error.reasonCode === 'runtime_closed') {
-          break;
+          registeredKinds = undefined;
+        } else {
+          logger.warn(
+            { error: error instanceof Error ? error.message : String(error) },
+            'startup usage cache warm-up skipped: could not list installations'
+          );
         }
-        logger.warn(
-          { kind, error: error instanceof Error ? error.message : String(error) },
-          'startup usage cache warm-up failed for runtime kind'
+      }
+
+      if (registeredKinds !== undefined) {
+        const kindsToWarm = NATIVE_HISTORICAL_USAGE_KINDS.filter((kind) =>
+          registeredKinds.has(kind)
         );
+        for (const kind of kindsToWarm) {
+          if (options?.isClosing?.() === true) break;
+          await yieldToEventLoop();
+          if (options?.isClosing?.() === true) break;
+          try {
+            await runtime.executions.summarizeKindUsage({
+              kind,
+              days: DEFAULT_NATIVE_USAGE_CACHE_WINDOW_DAYS
+            });
+          } catch (error: unknown) {
+            if (error instanceof RuntimeModuleError && error.reasonCode === 'runtime_closed') {
+              break;
+            }
+            logger.warn(
+              { kind, error: error instanceof Error ? error.message : String(error) },
+              'startup usage cache warm-up failed for runtime kind'
+            );
+          }
+        }
       }
     }
+
+    await nativeStatusWarmup;
   })();
 }
 
@@ -479,15 +570,41 @@ export async function createWorkbenchApp(
       });
     const openedModules = modules;
 
+    let closing = false;
+    let startupSyncPromise: Promise<void> | undefined;
+    const backgroundWarmups = new Set<Promise<void>>();
+    const scheduleNativeStatusWarmup = (targets: readonly RuntimeInstallation[]): void => {
+      if (
+        closing ||
+        openedModules.runtime.availability?.nativeStatus !== 'available' ||
+        targets.length === 0
+      ) {
+        return;
+      }
+      let task: Promise<void>;
+      task = warmRuntimeNativeStatuses(openedModules.runtime, app!.log, {
+        isClosing: () => closing,
+        targets
+      }).finally(() => {
+        backgroundWarmups.delete(task);
+      });
+      backgroundWarmups.add(task);
+    };
+
     app = Fastify({ logger: options.logger ?? false });
     registerLocalWriteGuard(app);
     registerChatAttachmentUploadParser(app);
+    const builderWorkspaceRoot = path.join(path.resolve(options.dataDir), 'agent-builder');
     registerCatalogRoutes(app, openedModules.catalog);
+    registerAgentBuilderRoutes(app, openedModules.runtime, openedModules.catalog, {
+      dataDir: options.dataDir
+    });
     registerRuntimeRoutes(
       app,
       openedModules.runtime,
       loginHost,
-      openedModules.catalog
+      openedModules.catalog,
+      { onRuntimesMutated: scheduleNativeStatusWarmup }
     );
     registerExecutionRoutes(app, openedModules.runtime);
     interactiveTerminalStreams = registerInteractiveTerminalRoutes(app, openedModules.runtime);
@@ -587,8 +704,6 @@ export async function createWorkbenchApp(
       return { error: 'not_found' };
     });
 
-    let closing = false;
-    let startupSyncPromise: Promise<void> | undefined;
     const warmUsageCache = options.runtimeNativeHistoricalUsage?.enabled === true;
     const startBackgroundSyncAndWarmup = (): void => {
       if (closing || startupSyncPromise !== undefined) return;
@@ -604,6 +719,9 @@ export async function createWorkbenchApp(
       closing = true;
       if (startupSyncPromise !== undefined) {
         await startupSyncPromise;
+      }
+      if (backgroundWarmups.size > 0) {
+        await Promise.allSettled([...backgroundWarmups]);
       }
     });
 
@@ -625,7 +743,8 @@ export async function createWorkbenchApp(
           openedDatabase,
           lock,
           loginHost,
-          interactiveTerminalStreams
+          interactiveTerminalStreams,
+          builderWorkspaceRoot
         );
         return closePromise;
       }

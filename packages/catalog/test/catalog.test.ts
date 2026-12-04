@@ -214,8 +214,9 @@ describe('catalog persistence and revisions', () => {
     const draft = await service.createRole({});
     expect(draft.runnable).toBe(false);
     expect(draft.missing).toEqual(
-      expect.arrayContaining(['name', 'instructions', 'runtime-config', 'model'])
+      expect.arrayContaining(['name', 'runtime-config', 'model'])
     );
+    expect(draft.missing).not.toContain('instructions');
 
     const draftConfig = await service.createRuntimeConfig({ name: 'Draft config' });
     expect(draftConfig.runnable).toBe(false);
@@ -619,5 +620,36 @@ describe('runtime config auth source', () => {
     expect(resolved.settings.credentialIds).toBeUndefined();
     expect(resolved.runnable).toBe(true);
     expect(secrets.readCount).toBe(0);
+  });
+});
+
+describe('RUX-5 optional instructions and description', () => {
+  it('treats roles with empty instructions and empty description as runnable and resolves instructions to []', async () => {
+    const db = createDatabase();
+    const secrets = new FakeSecretStore();
+    const service = makeService(db, secrets);
+
+    const config = await service.createRuntimeConfig({
+      name: 'Minimal config',
+      runtimeId: RUNTIME_ID,
+      model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash' },
+      authSource: 'native_current'
+    });
+    const minimalRole = await service.createRole({
+      name: '零指令助手',
+      description: '   ',
+      instructions: '   ',
+      runtimeConfigId: config.runtimeConfigId
+    });
+    expect(minimalRole.runnable).toBe(true);
+    expect(minimalRole.missing).toEqual([]);
+
+    const resolved = await service.resolveExecution({
+      roleRef: { roleId: minimalRole.roleId, revision: minimalRole.revision }
+    });
+    expect(resolved.runnable).toBe(true);
+    expect(resolved.missing).toEqual([]);
+    expect(resolved.settings.instructions).toEqual([]);
+    db.close();
   });
 });

@@ -665,3 +665,197 @@ describe('OPENCODE_DB selection', () => {
     }
   });
 });
+
+describe('RUX-5 OarNativeStatusService snapshot cache and coalescing', () => {
+  it('caches healthy snapshots across providerId projections, coalesces concurrent probes, invalidates on fingerprint/TTL, and supports refresh', async () => {
+    const root = temporaryDirectory();
+    const dataDir = nativeData(root);
+    let executablePath = '/opt/test bin/opencode';
+    let version = 'v2.2.7';
+    let nowIso = '2026-12-04T00:00:00.000Z';
+    let modelSuffix = 'first';
+
+    const storeStub: RuntimeStore = {
+      getInstallation(runtimeId: string) {
+        if (runtimeId !== '11111111-1111-4111-8111-111111111111') return undefined;
+        return {
+          runtimeId,
+          kind: 'opencode',
+          executablePath,
+          version,
+          capabilities: { metadata: { status: 'supported' } },
+          registeredAt: '2026-12-04T00:00:00.000Z',
+          updatedAt: '2026-12-04T00:00:00.000Z',
+          source: 'manual'
+        };
+      }
+    } as unknown as RuntimeStore;
+
+    let releaseListModels: (() => void) | undefined;
+    const listModelsSpy = vi.fn(async () => {
+      if (releaseListModels !== undefined) {
+        const wait = releaseListModels;
+        releaseListModels = undefined;
+        await new Promise<void>((resolve) => {
+          wait();
+          setTimeout(resolve, 20);
+        });
+      }
+      return {
+        kind: 'ok' as const,
+        models: [
+          { id: `synth-a/model-${modelSuffix}`, displayName: 'Synth A', default: true },
+          { id: `synth-b/model-${modelSuffix}`, displayName: 'Synth B' }
+        ]
+      };
+    });
+    const providersSpy = vi.fn(async () => [
+      { providerId: 'synth-a', name: 'Synth A', configured: true, methods: [] },
+      { providerId: 'synth-b', name: 'Synth B', configured: false, methods: [] }
+    ]);
+    const adapter = mockAdapter({
+      providers: providersSpy,
+      listModels: listModelsSpy
+    });
+
+    const service = new OarNativeStatusService({
+      store: storeStub,
+      dataRoot: path.join(root, 'runtime'),
+      authorizer: authorizer(),
+      nativeDataDirectory: dataDir,
+      cacheTtlMs: 60_000,
+      now: () => nowIso,
+      oarAdapter: adapter
+    });
+
+    // 1. Concurrent in-flight calls coalesce into 1 subprocess set while projecting distinct providerId
+    let startedBarrier!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      startedBarrier = resolve;
+    });
+    releaseListModels = startedBarrier;
+    const [p1, p2] = await Promise.all([
+      service.inspect({ runtimeId: '11111111-1111-4111-8111-111111111111', providerId: 'synth-a' }),
+      service.inspect({ runtimeId: '11111111-1111-4111-8111-111111111111', providerId: 'synth-b' })
+    ]);
+    await gate;
+    expect(listModelsSpy).toHaveBeenCalledTimes(1);
+    expect(providersSpy).toHaveBeenCalledTimes(1);
+    expect(p1.auth?.status).toBe('present');
+    expect(p2.auth?.status).toBe('absent');
+
+    // 2. Subsequent call (even with another providerId or omitted providerId) hits cache with 0 adapter calls
+    nowIso = '2026-12-04T00:00:30.000Z';
+    const cachedHit = await service.inspect({
+      runtimeId: '11111111-1111-4111-8111-111111111111',
+      providerId: 'synth-b'
+    });
+    expect(listModelsSpy).toHaveBeenCalledTimes(1);
+    expect(cachedHit.checkedAt).toBe('2026-12-04T00:00:00.000Z');
+    expect(cachedHit.auth?.status).toBe('absent');
+
+    // 3. TTL expiry invalidates snapshot
+    nowIso = '2026-12-04T00:01:01.000Z';
+    modelSuffix = 'second';
+    const afterTtl = await service.inspect({ runtimeId: '11111111-1111-4111-8111-111111111111' });
+    expect(listModelsSpy).toHaveBeenCalledTimes(2);
+    expect(afterTtl.checkedAt).toBe('2026-12-04T00:01:01.000Z');
+    expect(afterTtl.models[0]?.modelId).toBe('model-second');
+
+    // 4. Fingerprint change (installation version bump) invalidates immediately
+    version = 'v2.2.8';
+    modelSuffix = 'third';
+    const afterFingerprint = await service.inspect({
+      runtimeId: '11111111-1111-4111-8111-111111111111'
+    });
+    expect(listModelsSpy).toHaveBeenCalledTimes(3);
+    expect(afterFingerprint.models[0]?.modelId).toBe('model-third');
+
+    // 5. refresh: true bypasses valid cache and prevents stale earlier in-flight probe from overwriting snapshot
+    let resolveStale!: () => void;
+    let resolveFresh!: () => void;
+    let callNum = 0;
+    const raceAdapter = mockAdapter({
+      providers: vi.fn(async () => [
+        { providerId: 'synth-a', name: 'Synth A', configured: true, methods: [] }
+      ]),
+      listModels: vi.fn(async () => {
+        callNum += 1;
+        if (callNum === 1) {
+          await new Promise<void>((resolve) => {
+            resolveStale = resolve;
+          });
+          return { kind: 'ok' as const, models: [{ id: 'synth-a/stale-model' }] };
+        }
+        await new Promise<void>((resolve) => {
+          resolveFresh = resolve;
+        });
+        return { kind: 'ok' as const, models: [{ id: 'synth-a/fresh-model' }] };
+      })
+    });
+    const raceService = new OarNativeStatusService({
+      store: storeStub,
+      dataRoot: path.join(root, 'runtime-race'),
+      authorizer: authorizer(),
+      nativeDataDirectory: dataDir,
+      now: () => nowIso,
+      oarAdapter: raceAdapter
+    });
+    const staleCall = raceService.inspect({ runtimeId: '11111111-1111-4111-8111-111111111111' });
+    await vi.waitFor(() => expect(resolveStale).toBeTypeOf('function'));
+    const freshCall = raceService.inspect({
+      runtimeId: '11111111-1111-4111-8111-111111111111',
+      refresh: true
+    });
+    await vi.waitFor(() => expect(resolveFresh).toBeTypeOf('function'));
+    resolveFresh();
+    expect((await freshCall).models[0]?.modelId).toBe('fresh-model');
+    resolveStale();
+    await staleCall;
+    const preserved = await raceService.inspect({
+      runtimeId: '11111111-1111-4111-8111-111111111111'
+    });
+    expect(preserved.models[0]?.modelId).toBe('fresh-model');
+  });
+
+  it('does not cache preflight earlyReturn or rejected probe results', async () => {
+    const root = temporaryDirectory();
+    const missingDataDir = path.join(root, 'missing-xdg');
+    const missingAdapter = mockAdapter();
+    const earlyService = new OarNativeStatusService({
+      store: store(),
+      dataRoot: path.join(root, 'runtime-early'),
+      authorizer: authorizer(),
+      nativeDataDirectory: missingDataDir,
+      oarAdapter: missingAdapter
+    });
+    const r1 = await earlyService.inspect({ runtimeId: '11111111-1111-4111-8111-111111111111' });
+    expect(r1.nativeStore?.status).toBe('missing');
+    // Create the store on disk now — because earlyReturn wasn't cached, next inspect runs live probes
+    mkdirSync(path.join(missingDataDir, 'opencode'), { recursive: true });
+    writeFileSync(path.join(missingDataDir, 'opencode', 'opencode.db'), '');
+    const r2 = await earlyService.inspect({ runtimeId: '11111111-1111-4111-8111-111111111111' });
+    expect(r2.nativeStore?.status).toBe('ready');
+    expect(missingAdapter.listModels).toHaveBeenCalledTimes(1);
+
+    // Rejected modelsResult must not cache
+    let shouldFail = true;
+    const flakyModels = vi.fn(async () => {
+      if (shouldFail) throw new Error('temporary failure');
+      return { kind: 'ok' as const, models: [{ id: 'synth-native/ok-now' }] };
+    });
+    const flakyService = new OarNativeStatusService({
+      store: store(),
+      dataRoot: path.join(root, 'runtime-flaky'),
+      authorizer: authorizer(),
+      nativeDataDirectory: nativeData(root),
+      oarAdapter: mockAdapter({ listModels: flakyModels })
+    });
+    const f1 = await flakyService.inspect({ runtimeId: '11111111-1111-4111-8111-111111111111' });
+    expect(f1.models).toEqual([]);
+    shouldFail = false;
+    const f2 = await flakyService.inspect({ runtimeId: '11111111-1111-4111-8111-111111111111' });
+    expect(f2.models.map((m) => m.modelId)).toEqual(['ok-now']);
+    expect(flakyModels).toHaveBeenCalledTimes(2);
+  });
+});

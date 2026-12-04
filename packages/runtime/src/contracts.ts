@@ -470,6 +470,7 @@ export interface RuntimeNativeStatus {
 export interface RuntimeNativeStatusRequest {
   readonly runtimeId: Uuid;
   readonly providerId?: string;
+  readonly refresh?: boolean;
 }
 
 export interface RuntimeNativeStatusService {

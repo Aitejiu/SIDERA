@@ -472,6 +472,8 @@ interface RoleSettingsProps {
   readonly configs: readonly RuntimeConfigSummary[];
   readonly runtimes: readonly RuntimeInstallation[];
   readonly runtimePreferences?: Readonly<Record<string, string>>;
+  readonly runtimeStatuses?: Readonly<Record<string, RuntimeNativeStatus>>;
+  readonly onRuntimeStatusUpdated?: (status: RuntimeNativeStatus) => void;
   readonly credentials: readonly CredentialSummary[];
   readonly credentialsLoading?: boolean;
   readonly credentialsError?: string | null;
@@ -617,6 +619,8 @@ export function RoleSettings({
   configs,
   runtimes,
   runtimePreferences = {},
+  runtimeStatuses = {},
+  onRuntimeStatusUpdated,
   credentials,
   credentialsLoading = false,
   credentialsError = null,
@@ -659,9 +663,16 @@ export function RoleSettings({
   const [thinkingVariant, setThinkingVariant] = useState(initial.thinkingVariant);
   const [dirty, setDirty] = useState<ReadonlySet<Field>>(new Set(initial.dirty));
 
-  const [nativeStatus, setNativeStatus] = useState<RuntimeNativeStatus | null>(null);
+  const [nativeStatus, setNativeStatus] = useState<RuntimeNativeStatus | null>(
+    () =>
+      initial.selectedRuntimeId !== ''
+        ? (runtimeStatuses[initial.selectedRuntimeId] ?? null)
+        : null
+  );
   const [nativeLoading, setNativeLoading] = useState(false);
   const [nativeError, setNativeError] = useState<string | null>(null);
+  const runtimeStatusesRef = useRef(runtimeStatuses);
+  runtimeStatusesRef.current = runtimeStatuses;
   const [manualFallbackOpen, setManualFallbackOpen] = useState(false);
 
   const [localBusy, setLocalBusy] = useState(false);
@@ -812,6 +823,98 @@ export function RoleSettings({
     ? runtimeChoiceKey(activeRuntime.kind, activeRuntime.executablePath)
     : '';
 
+  const applyNativeCatalogResult = useCallback(
+    (
+      result: RuntimeNativeStatus,
+      targetRuntimeId: string,
+      options?: {
+        readonly providerHint?: string;
+        readonly autoSelectDefault?: boolean;
+        readonly nextKind?: string;
+      }
+    ): string => {
+      setNativeStatus(result);
+
+      let effectiveProvider = options?.providerHint ?? latest.current.selectedProviderId;
+      if (options?.autoSelectDefault === true) {
+        pendingAutoSelectRef.current = null;
+        const picked = pickDefaultRuntimeModel(result.models);
+        effectiveProvider = picked.providerId;
+        const nextModelId = picked.model?.modelId ?? '';
+        const nextEffort = picked.effort;
+        const nextKind =
+          options.nextKind ??
+          runtimes.find((r) => r.runtimeId === targetRuntimeId)?.kind;
+        const supportsCred =
+          nextKind === undefined ||
+          supportsWorkbenchCredentialMode(nextKind, effectiveProvider || undefined);
+        // Preserve legacy mode so R1-03 compatibility checks run cleanly at save time.
+        const nextAuthSource: PrimaryAuthMode =
+          latest.current.selectedAuthSource === 'legacy'
+            ? 'legacy'
+            : supportsCred
+              ? latest.current.selectedAuthSource
+              : 'native_current';
+        const eligibleCreds = filterCredentialsForProvider(
+          credentials.filter((c) => c.source !== 'native_account'),
+          effectiveProvider
+        ).visible;
+        const nextCredId =
+          nextAuthSource === 'workbench_credential' &&
+          eligibleCreds.some((c) => c.credentialId === latest.current.selectedCredentialId)
+            ? latest.current.selectedCredentialId
+            : nextAuthSource === 'legacy'
+              ? latest.current.selectedCredentialId
+              : '';
+
+        setSelectedProviderId(effectiveProvider);
+        setSelectedModelId(nextModelId);
+        setSelectedEffort(nextEffort);
+        setSelectedAuthSource(nextAuthSource);
+        setSelectedCredentialId(nextCredId);
+        setManualFallbackDirtyForRuntimeId(null);
+        const prevDirty = dirtyRef.current;
+        const nextDirty = new Set(prevDirty);
+        nextDirty.add('runtime');
+        nextDirty.add('primaryModel');
+        nextDirty.add('primaryThinking');
+        if (
+          latest.current.selectedAuthSource !== 'legacy' &&
+          (!supportsCred || nextCredId !== latest.current.selectedCredentialId)
+        ) {
+          nextDirty.add('auth');
+        }
+        setDirty(nextDirty);
+        saveDraft(
+          nextDirty,
+          {
+            ...latest.current,
+            selectedRuntimeId: targetRuntimeId,
+            selectedProviderId: effectiveProvider,
+            selectedModelId: nextModelId,
+            selectedEffort: nextEffort,
+            selectedAuthSource: nextAuthSource,
+            selectedCredentialId: nextCredId
+          },
+          { manualFallbackDirtyForRuntimeId: null }
+        );
+      } else if (
+        effectiveProvider === '' &&
+        latest.current.selectedModelId === '' &&
+        result.models.length > 0
+      ) {
+        const picked = pickDefaultRuntimeModel(result.models);
+        effectiveProvider = picked.providerId;
+        setSelectedProviderId(picked.providerId);
+        setSelectedModelId(picked.model?.modelId ?? '');
+        setSelectedEffort(picked.effort);
+      }
+      return effectiveProvider;
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [credentials, runtimes]
+  );
+
   const loadNativeCatalog = useCallback(
     async (
       targetRuntimeId: string,
@@ -819,6 +922,7 @@ export function RoleSettings({
         readonly providerHint?: string;
         readonly autoSelectDefault?: boolean;
         readonly nextKind?: string;
+        readonly refresh?: boolean;
       }
     ) => {
       if (targetRuntimeId === '') {
@@ -828,90 +932,40 @@ export function RoleSettings({
         return;
       }
       const seq = ++statusSeqRef.current;
+      const forceRefresh = options?.refresh === true;
+      const cached = !forceRefresh ? runtimeStatusesRef.current[targetRuntimeId] : undefined;
+
+      if (cached !== undefined) {
+        setNativeError(null);
+        setNativeLoading(false);
+        const effectiveProvider = applyNativeCatalogResult(cached, targetRuntimeId, options);
+        if (effectiveProvider === '' || cached.auth?.providerId === effectiveProvider) {
+          return;
+        }
+        try {
+          const withAuth = await chatApi.nativeStatus(targetRuntimeId, effectiveProvider);
+          if (!mountedRef.current || seq !== statusSeqRef.current) return;
+          setNativeStatus(withAuth);
+          onRuntimeStatusUpdated?.(withAuth);
+        } catch {
+          // Keep cached models rendered if background provider auth projection fails.
+        }
+        return;
+      }
+
       setNativeLoading(true);
       setNativeError(null);
       try {
+        const providerHint =
+          options?.providerHint && options.providerHint !== '' ? options.providerHint : undefined;
         const result = await chatApi.nativeStatus(
           targetRuntimeId,
-          options?.providerHint && options.providerHint !== '' ? options.providerHint : undefined
+          providerHint,
+          ...(forceRefresh ? ([{ refresh: true }] as const) : ([] as const))
         );
         if (!mountedRef.current || seq !== statusSeqRef.current) return;
-        setNativeStatus(result);
-
-        let effectiveProvider = options?.providerHint ?? latest.current.selectedProviderId;
-        if (options?.autoSelectDefault === true) {
-          pendingAutoSelectRef.current = null;
-          const picked = pickDefaultRuntimeModel(result.models);
-          effectiveProvider = picked.providerId;
-          const nextModelId = picked.model?.modelId ?? '';
-          const nextEffort = picked.effort;
-          const nextKind =
-            options.nextKind ??
-            runtimes.find((r) => r.runtimeId === targetRuntimeId)?.kind;
-          const supportsCred =
-            nextKind === undefined ||
-            supportsWorkbenchCredentialMode(nextKind, effectiveProvider || undefined);
-          // Preserve legacy mode so R1-03 compatibility checks run cleanly at save time.
-          const nextAuthSource: PrimaryAuthMode =
-            latest.current.selectedAuthSource === 'legacy'
-              ? 'legacy'
-              : supportsCred
-                ? latest.current.selectedAuthSource
-                : 'native_current';
-          const eligibleCreds = filterCredentialsForProvider(
-            credentials.filter((c) => c.source !== 'native_account'),
-            effectiveProvider
-          ).visible;
-          const nextCredId =
-            nextAuthSource === 'workbench_credential' &&
-            eligibleCreds.some((c) => c.credentialId === latest.current.selectedCredentialId)
-              ? latest.current.selectedCredentialId
-              : nextAuthSource === 'legacy'
-                ? latest.current.selectedCredentialId
-                : '';
-
-          setSelectedProviderId(effectiveProvider);
-          setSelectedModelId(nextModelId);
-          setSelectedEffort(nextEffort);
-          setSelectedAuthSource(nextAuthSource);
-          setSelectedCredentialId(nextCredId);
-          setManualFallbackDirtyForRuntimeId(null);
-          const prevDirty = dirtyRef.current;
-          const nextDirty = new Set(prevDirty);
-          nextDirty.add('runtime');
-          nextDirty.add('primaryModel');
-          nextDirty.add('primaryThinking');
-          if (
-            latest.current.selectedAuthSource !== 'legacy' &&
-            (!supportsCred || nextCredId !== latest.current.selectedCredentialId)
-          ) {
-            nextDirty.add('auth');
-          }
-          setDirty(nextDirty);
-          saveDraft(
-            nextDirty,
-            {
-              ...latest.current,
-              selectedRuntimeId: targetRuntimeId,
-              selectedProviderId: effectiveProvider,
-              selectedModelId: nextModelId,
-              selectedEffort: nextEffort,
-              selectedAuthSource: nextAuthSource,
-              selectedCredentialId: nextCredId
-            },
-            { manualFallbackDirtyForRuntimeId: null }
-          );
-        } else if (
-          effectiveProvider === '' &&
-          latest.current.selectedModelId === '' &&
-          result.models.length > 0
-        ) {
-          const picked = pickDefaultRuntimeModel(result.models);
-          effectiveProvider = picked.providerId;
-          setSelectedProviderId(picked.providerId);
-          setSelectedModelId(picked.model?.modelId ?? '');
-          setSelectedEffort(picked.effort);
-        }
+        onRuntimeStatusUpdated?.(result);
+        const effectiveProvider = applyNativeCatalogResult(result, targetRuntimeId, options);
 
         if (
           effectiveProvider !== '' &&
@@ -920,6 +974,7 @@ export function RoleSettings({
           const withAuth = await chatApi.nativeStatus(targetRuntimeId, effectiveProvider);
           if (!mountedRef.current || seq !== statusSeqRef.current) return;
           setNativeStatus(withAuth);
+          onRuntimeStatusUpdated?.(withAuth);
         }
       } catch (err) {
         if (!mountedRef.current || seq !== statusSeqRef.current) return;
@@ -932,7 +987,7 @@ export function RoleSettings({
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [credentials, runtimes]
+    [applyNativeCatalogResult, onRuntimeStatusUpdated]
   );
 
   // Automatically fetch native models & auth whenever selectedRuntimeId or runtimes change (StrictMode-safe).
@@ -2355,7 +2410,8 @@ export function RoleSettings({
                 onClick={() =>
                   void loadNativeCatalog(selectedRuntimeId, {
                     providerHint: selectedProviderId || undefined,
-                    autoSelectDefault: false
+                    autoSelectDefault: false,
+                    refresh: true
                   })
                 }
               >
@@ -2482,7 +2538,8 @@ export function RoleSettings({
                     onRetry={() =>
                       void loadNativeCatalog(selectedRuntimeId, {
                         providerHint: selectedProviderId || undefined,
-                        autoSelectDefault: false
+                        autoSelectDefault: false,
+                        refresh: true
                       })
                     }
                     onSelectProvider={handleSelectPrimaryProvider}

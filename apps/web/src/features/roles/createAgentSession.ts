@@ -14,6 +14,7 @@ export interface CreateAgentFormDraft {
   readonly name: string;
   readonly description: string;
   readonly instructions: string;
+  readonly skillIds?: readonly string[];
 }
 
 export interface CreateAgentSaveDraft {

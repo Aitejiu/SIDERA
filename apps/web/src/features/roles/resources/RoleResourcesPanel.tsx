@@ -86,6 +86,7 @@ interface RoleResourcesProps {
   readonly onReloadRole: () => void | Promise<RoleSummary | null>;
   readonly onOpenMemoryConnections?: () => void;
   readonly unavailableReason?: string;
+  readonly infoNotice?: string;
 }
 
 interface RoleResourcesDraft {
@@ -108,7 +109,8 @@ export function RoleResourcesPanel({
   onRoleChanged,
   onReloadRole,
   onOpenMemoryConnections,
-  unavailableReason
+  unavailableReason,
+  infoNotice
 }: RoleResourcesProps) {
   const kind = view === 'skills' ? 'skill' : 'mcp';
   const memoryView = view === 'memory';
@@ -460,6 +462,11 @@ export function RoleResourcesPanel({
           message={`资源元数据不可用：${resourcesError}`}
           {...(onReloadResources === undefined ? {} : { onRetry: onReloadResources })}
         />
+      ) : null}
+      {unavailableReason === undefined && infoNotice !== undefined ? (
+        <div className="config-notice" role="status">
+          <span>{infoNotice}</span>
+        </div>
       ) : null}
       {memoryView && memoryStatusError ? (
         <ErrorNotice message={`记忆连接状态不可用：${memoryStatusError}；已有绑定仍可移除，但不能新增。`} />

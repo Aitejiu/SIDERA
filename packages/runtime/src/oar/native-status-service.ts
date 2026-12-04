@@ -13,7 +13,6 @@ import type {
   RuntimeAccountUsageSummary,
   RuntimeAccountUsageWindow,
   RuntimeAuthorizer,
-  RuntimeLoginGuidance,
   RuntimeNativeAuthState,
   RuntimeNativeLoginPlan,
   RuntimeNativeModel,
@@ -50,6 +49,7 @@ import { verifyNoSymlinkPathChain } from './native-usage-sqlite-worker.js';
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const DEFAULT_STATUS_TIMEOUT_MS = 15_000;
+const DEFAULT_STATUS_CACHE_TTL_MS = 300_000;
 const MAX_OPENCODE_CONFIG_BYTES = 256 * 1024;
 
 export interface OarNativeStatusServiceOptions extends OarRuntimeEnvironmentOptions {
@@ -58,7 +58,163 @@ export interface OarNativeStatusServiceOptions extends OarRuntimeEnvironmentOpti
   readonly authorizer?: RuntimeAuthorizer;
   readonly oarAdapter?: OarRuntimeAdapter;
   readonly timeoutMs?: number;
+  readonly cacheTtlMs?: number;
   readonly now?: () => string;
+}
+
+interface CachedStatusSnapshot {
+  readonly runtimeId: string;
+  readonly kind: OarRuntimeKind;
+  readonly catalog: OarRuntimeCatalogEntry;
+  readonly executablePath: string;
+  readonly executableVersion: string;
+  readonly checkedAt: string;
+  readonly cachedAtMs: number;
+  readonly fingerprint: string;
+  readonly generation: number;
+  readonly envPrefix?: Readonly<Record<string, string>>;
+  readonly nativeStore: RuntimeNativeStoreState;
+  readonly models: readonly RuntimeNativeModel[];
+  readonly authStatus?: AuthStatus;
+  readonly providers?: readonly ProviderAuthStatus[];
+  readonly providersFailed: boolean;
+  readonly listModels?: OarListModelsResult;
+  readonly rawAccountUsage?: AccountUsageSnapshot;
+  readonly accountUsage?: RuntimeAccountUsageSummary;
+}
+
+interface EarlyReturnStatusData {
+  readonly runtimeId: string;
+  readonly kind: OarRuntimeKind;
+  readonly executablePath: string;
+  readonly executableVersion: string;
+  readonly checkedAt: string;
+  readonly envPrefix?: Readonly<Record<string, string>>;
+  readonly nativeStore: RuntimeNativeStoreState;
+  readonly includeLogin: boolean;
+  readonly brand: RuntimeNativeStatus['brand'];
+}
+
+type ProbeOutcome =
+  | { readonly kind: 'snapshot'; readonly snapshot: CachedStatusSnapshot }
+  | { readonly kind: 'early_return'; readonly earlyResult: EarlyReturnStatusData };
+
+function parseIsoTimestampMs(iso: string): number {
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : Date.now();
+}
+
+function sortedEnvPairs(
+  env: Readonly<Record<string, string | null>> | undefined
+): readonly [string, string | null][] | null {
+  if (env === undefined) return null;
+  return Object.entries(env).sort(([left], [right]) => left.localeCompare(right));
+}
+
+function buildStatusFingerprint(
+  installation: {
+    readonly executablePath: string;
+    readonly version: string;
+    readonly kind: string;
+    readonly capabilities: { readonly metadata?: { readonly reasonCode?: string } };
+  },
+  envInfo: ResolvedOarRuntimeEnvironment
+): string {
+  return JSON.stringify({
+    executablePath: installation.executablePath,
+    version: installation.version,
+    kind: installation.kind,
+    metadataReason: installation.capabilities.metadata?.reasonCode ?? null,
+    storeDirectory: envInfo.storeDirectory ?? null,
+    claudeEnvAuthPresent: envInfo.claudeEnvAuthPresent ?? false,
+    opencodeDbUnsupported: envInfo.opencodeDbUnsupported ?? false,
+    env: sortedEnvPairs(envInfo.env),
+    accountUsageEnv: sortedEnvPairs(envInfo.accountUsageEnv)
+  });
+}
+
+function projectEarlyReturnStatus(
+  earlyResult: EarlyReturnStatusData,
+  requestedProvider: string | undefined
+): RuntimeNativeStatus {
+  const catalog = getOarRuntimeCatalogEntry(earlyResult.kind)!;
+  const login = earlyResult.includeLogin
+    ? buildOarLoginGuidance({
+        kind: earlyResult.kind,
+        executablePath: earlyResult.executablePath,
+        ...(requestedProvider === undefined ? {} : { providerId: requestedProvider }),
+        ...(earlyResult.envPrefix === undefined ? {} : { envPrefix: earlyResult.envPrefix })
+      })
+    : undefined;
+  const omitAuthWhenNoProvider =
+    earlyResult.kind === 'opencode' && requestedProvider === undefined;
+  const authReason =
+    earlyResult.nativeStore.reasonCode === 'native_store_missing' ||
+    earlyResult.nativeStore.reasonCode === 'native_store_unreadable' ||
+    earlyResult.nativeStore.reasonCode === 'native_store_unknown'
+      ? 'native_store_unavailable'
+      : earlyResult.nativeStore.reasonCode;
+  return {
+    runtimeId: earlyResult.runtimeId,
+    executablePath: earlyResult.executablePath,
+    executableVersion: earlyResult.executableVersion,
+    checkedAt: earlyResult.checkedAt,
+    brand: earlyResult.brand,
+    nativeStore: earlyResult.nativeStore,
+    models: [],
+    ...(omitAuthWhenNoProvider
+      ? {}
+      : {
+          auth: {
+            providerId: requestedProvider ?? catalog.defaultProviderId,
+            status: 'unknown' as const,
+            ...(authReason === undefined ? {} : { reasonCode: authReason })
+          }
+        }),
+    ...(login === undefined ? {} : { login })
+  };
+}
+
+function projectStatusFromSnapshot(
+  snapshot: CachedStatusSnapshot,
+  requestedProvider: string | undefined
+): RuntimeNativeStatus {
+  const auth = mapNativeAuth({
+    kind: snapshot.kind,
+    catalog: snapshot.catalog,
+    ...(requestedProvider === undefined ? {} : { requestedProvider }),
+    ...(snapshot.authStatus === undefined ? {} : { authStatus: snapshot.authStatus }),
+    ...(snapshot.providers === undefined ? {} : { providers: snapshot.providers }),
+    ...(snapshot.providersFailed ? { providersFailed: true } : {}),
+    ...(snapshot.listModels === undefined ? {} : { listModels: snapshot.listModels }),
+    models: snapshot.models,
+    ...(snapshot.rawAccountUsage === undefined ? {} : { accountUsage: snapshot.rawAccountUsage })
+  });
+  const needsLogin =
+    auth.status === 'absent' ||
+    auth.status === 'invalid' ||
+    (snapshot.nativeStore.status === 'missing' && auth.status === 'unknown');
+  const login = needsLogin
+    ? buildOarLoginGuidance({
+        kind: snapshot.kind,
+        executablePath: snapshot.executablePath,
+        ...(requestedProvider === undefined ? {} : { providerId: requestedProvider }),
+        ...(snapshot.envPrefix === undefined ? {} : { envPrefix: snapshot.envPrefix })
+      })
+    : undefined;
+
+  return {
+    runtimeId: snapshot.runtimeId,
+    executablePath: snapshot.executablePath,
+    executableVersion: snapshot.executableVersion,
+    checkedAt: snapshot.checkedAt,
+    brand: snapshot.catalog.brand,
+    nativeStore: snapshot.nativeStore,
+    models: [...snapshot.models],
+    auth,
+    ...(snapshot.accountUsage === undefined ? {} : { accountUsage: snapshot.accountUsage }),
+    ...(login === undefined ? {} : { login })
+  };
 }
 
 const FAIL_CLOSED_AUTHORIZER: RuntimeAuthorizer = {
@@ -748,13 +904,18 @@ export class OarNativeStatusService implements RuntimeNativeStatusService {
   readonly #authorizer: RuntimeAuthorizer;
   readonly #adapter: OarRuntimeAdapter;
   readonly #timeoutMs: number;
+  readonly #cacheTtlMs: number;
   readonly #now: () => string;
+  readonly #snapshots = new Map<string, CachedStatusSnapshot>();
+  readonly #generations = new Map<string, number>();
+  readonly #inFlight = new Map<string, Promise<ProbeOutcome>>();
 
   constructor(options: OarNativeStatusServiceOptions) {
     this.#options = options;
     this.#authorizer = options.authorizer ?? FAIL_CLOSED_AUTHORIZER;
     this.#adapter = options.oarAdapter ?? createDefaultOarRuntimeAdapter();
     this.#timeoutMs = options.timeoutMs ?? DEFAULT_STATUS_TIMEOUT_MS;
+    this.#cacheTtlMs = options.cacheTtlMs ?? DEFAULT_STATUS_CACHE_TTL_MS;
     this.#now = options.now ?? (() => new Date().toISOString());
   }
 
@@ -920,44 +1081,79 @@ export class OarNativeStatusService implements RuntimeNativeStatusService {
     }
 
     const envInfo = resolveOarRuntimeEnvironment(kind, this.#options);
-    const envPrefix = storePrefixFor(envInfo);
-    const loginFor = (provider?: string): RuntimeLoginGuidance | undefined =>
-      buildOarLoginGuidance({
-        kind,
-        executablePath: installation.executablePath,
-        ...(provider === undefined ? {} : { providerId: provider }),
-        ...(envPrefix === undefined ? {} : { envPrefix })
-      });
+    const fingerprint = buildStatusFingerprint(installation, envInfo);
 
+    let probeGeneration = this.#generations.get(installation.runtimeId) ?? 0;
+    if (request.refresh === true) {
+      probeGeneration += 1;
+      this.#generations.set(installation.runtimeId, probeGeneration);
+      this.#snapshots.delete(installation.runtimeId);
+    } else {
+      const cached = this.#snapshots.get(installation.runtimeId);
+      if (
+        cached !== undefined &&
+        cached.fingerprint === fingerprint &&
+        cached.generation === probeGeneration
+      ) {
+        const nowMs = parseIsoTimestampMs(this.#now());
+        if (nowMs >= cached.cachedAtMs && nowMs - cached.cachedAtMs < this.#cacheTtlMs) {
+          return projectStatusFromSnapshot(cached, requestedProvider);
+        }
+        this.#snapshots.delete(installation.runtimeId);
+      }
+    }
+
+    const inFlightKey = `${installation.runtimeId}\0${fingerprint}\0${probeGeneration}`;
+    let probePromise = this.#inFlight.get(inFlightKey);
+    if (probePromise === undefined) {
+      probePromise = this.#runStatusProbe({
+        installation,
+        kind,
+        catalog,
+        envInfo,
+        fingerprint,
+        probeGeneration
+      });
+      this.#inFlight.set(inFlightKey, probePromise);
+      void probePromise.finally(() => {
+        if (this.#inFlight.get(inFlightKey) === probePromise) {
+          this.#inFlight.delete(inFlightKey);
+        }
+      });
+    }
+
+    const outcome = await probePromise;
+    if (outcome.kind === 'early_return') {
+      return projectEarlyReturnStatus(outcome.earlyResult, requestedProvider);
+    }
+    return projectStatusFromSnapshot(outcome.snapshot, requestedProvider);
+  }
+
+  async #runStatusProbe(input: {
+    readonly installation: NonNullable<ReturnType<RuntimeStore['getInstallation']>>;
+    readonly kind: OarRuntimeKind;
+    readonly catalog: OarRuntimeCatalogEntry;
+    readonly envInfo: ResolvedOarRuntimeEnvironment;
+    readonly fingerprint: string;
+    readonly probeGeneration: number;
+  }): Promise<ProbeOutcome> {
+    const { installation, kind, catalog, envInfo, fingerprint, probeGeneration } = input;
+    const envPrefix = storePrefixFor(envInfo);
     const preflight = await preflightStore(kind, envInfo);
     if (preflight.earlyReturn) {
-      const login = preflight.includeLogin ? loginFor(requestedProvider) : undefined;
-      const omitAuthWhenNoProvider =
-        kind === 'opencode' && requestedProvider === undefined;
-      const authReason =
-        preflight.state.reasonCode === 'native_store_missing' ||
-        preflight.state.reasonCode === 'native_store_unreadable' ||
-        preflight.state.reasonCode === 'native_store_unknown'
-          ? 'native_store_unavailable'
-          : preflight.state.reasonCode;
       return {
-        runtimeId: installation.runtimeId,
-        executablePath: installation.executablePath,
-        executableVersion: installation.version,
-        checkedAt: this.#now(),
-        brand: catalog.brand,
-        nativeStore: preflight.state,
-        models: [],
-        ...(omitAuthWhenNoProvider
-          ? {}
-          : {
-              auth: {
-                providerId: requestedProvider ?? catalog.defaultProviderId,
-                status: 'unknown' as const,
-                ...(authReason === undefined ? {} : { reasonCode: authReason })
-              }
-            }),
-        ...(login === undefined ? {} : { login })
+        kind: 'early_return',
+        earlyResult: {
+          runtimeId: installation.runtimeId,
+          kind,
+          executablePath: installation.executablePath,
+          executableVersion: installation.version,
+          checkedAt: this.#now(),
+          ...(envPrefix === undefined ? {} : { envPrefix }),
+          nativeStore: preflight.state,
+          includeLogin: Boolean(preflight.includeLogin),
+          brand: catalog.brand
+        }
       };
     }
 
@@ -1037,36 +1233,39 @@ export class OarNativeStatusService implements RuntimeNativeStatusService {
           models = applyOpenCodeDefaultModel(models, configuredDefault);
         }
       }
-      const auth = mapNativeAuth({
+
+      const checkedAt = this.#now();
+      const snapshot: CachedStatusSnapshot = {
+        runtimeId: installation.runtimeId,
         kind,
         catalog,
-        ...(requestedProvider === undefined ? {} : { requestedProvider }),
-        ...(authStatus === undefined ? {} : { authStatus }),
-        ...(providers === undefined ? {} : { providers }),
-        ...(providersResult.status === 'rejected' ? { providersFailed: true } : {}),
-        ...(listModels === undefined ? {} : { listModels }),
-        models,
-        ...(rawAccountUsage === undefined ? {} : { accountUsage: rawAccountUsage })
-      });
-
-      const needsLogin =
-        auth.status === 'absent' ||
-        auth.status === 'invalid' ||
-        (preflight.state.status === 'missing' && auth.status === 'unknown');
-      const login = needsLogin ? loginFor(requestedProvider) : undefined;
-
-      return {
-        runtimeId: installation.runtimeId,
         executablePath: installation.executablePath,
         executableVersion: installation.version,
-        checkedAt: this.#now(),
-        brand: catalog.brand,
+        checkedAt,
+        cachedAtMs: parseIsoTimestampMs(checkedAt),
+        fingerprint,
+        generation: probeGeneration,
+        ...(envPrefix === undefined ? {} : { envPrefix }),
         nativeStore: preflight.state,
         models,
-        auth,
-        ...(accountUsage === undefined ? {} : { accountUsage }),
-        ...(login === undefined ? {} : { login })
+        ...(authStatus === undefined ? {} : { authStatus }),
+        ...(providers === undefined ? {} : { providers }),
+        providersFailed: providersResult.status === 'rejected',
+        ...(listModels === undefined ? {} : { listModels }),
+        ...(rawAccountUsage === undefined ? {} : { rawAccountUsage }),
+        ...(accountUsage === undefined ? {} : { accountUsage })
       };
+
+      const healthyForCache =
+        authResult.status === 'fulfilled' &&
+        modelsResult.status === 'fulfilled' &&
+        (catalog.credentialScope !== 'per_provider' || providersResult.status === 'fulfilled');
+      const currentGen = this.#generations.get(installation.runtimeId) ?? 0;
+      if (healthyForCache && currentGen === probeGeneration) {
+        this.#snapshots.set(installation.runtimeId, snapshot);
+      }
+
+      return { kind: 'snapshot', snapshot };
     } finally {
       await fs.rm(scratchCwd, { recursive: true, force: true }).catch(() => undefined);
       if (scratchConfigDir !== undefined) {

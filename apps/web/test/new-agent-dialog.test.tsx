@@ -285,7 +285,7 @@ describe('new agent local-login flow', () => {
     expect(screen.queryByRole('radiogroup', { name: 'Provider' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '仅创建' })).toBeDisabled();
     await user.click(screen.getByRole('button', { name: '刷新登录状态' }));
-    expect(api.nativeStatus).toHaveBeenLastCalledWith(runtime.runtimeId, undefined);
+    expect(api.nativeStatus).toHaveBeenLastCalledWith(runtime.runtimeId, undefined, { refresh: true });
   });
 
   it('opens the foreground login for a supported missing store without a provider', async () => {
@@ -405,7 +405,8 @@ describe('new agent local-login flow', () => {
     expect(screen.getByRole('radio', { name: /Codex/ })).toBeEnabled();
     await user.click(screen.getByRole('radio', { name: /Codex/ }));
     resolvePending(status('opencode'));
-    await waitFor(() => expect(api.registerRuntime).toHaveBeenCalledWith(codexRuntime.executablePath, 'codex'));
+    await waitFor(() => expect(api.nativeStatus).toHaveBeenCalledWith(codexRuntime.runtimeId, undefined));
+    expect(api.registerRuntime).not.toHaveBeenCalled();
     expect(screen.getByRole('radio', { name: /Codex/ })).toHaveAttribute('aria-checked', 'true');
   });
 
@@ -823,9 +824,7 @@ describe('new agent local-login flow', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: '仅创建' })).toBeEnabled());
   });
 
-  it('re-probes an explicitly used registered installation while preserving runtimeId', async () => {
-    const refreshed: RuntimeInstallation = { ...runtime, version: 'v2.4.0' };
-    api.registerRuntime.mockResolvedValue(refreshed);
+  it('uses an already-registered installation without re-calling POST /api/runtimes while still checking nativeStatus', async () => {
     render(
       <NewAgentDialog
         runtimes={[runtime]}
@@ -842,9 +841,8 @@ describe('new agent local-login flow', () => {
         onOpenRuntimeConfigs={() => undefined}
       />
     );
-    await waitFor(() => expect(api.registerRuntime).toHaveBeenCalledWith(runtime.executablePath, runtime.kind));
-    expect(api.nativeStatus).toHaveBeenCalledWith(runtime.runtimeId, undefined);
-    expect(refreshed.runtimeId).toBe(runtime.runtimeId);
+    await waitFor(() => expect(api.nativeStatus).toHaveBeenCalledWith(runtime.runtimeId, undefined));
+    expect(api.registerRuntime).not.toHaveBeenCalled();
   });
 
   it('does not offer the previous provider login command while the new provider check is pending', async () => {
@@ -992,7 +990,7 @@ describe('new agent local-login flow', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: '仅创建' })).toBeEnabled());
   });
 
-  it('requires an explicit choice when several installations are available and never auto-switches after a loss', async () => {
+  it('auto-selects the first preferred registered brand on open and never auto-switches after losing a selected runtime', async () => {
     const second: RuntimeInstallation = {
       ...runtime,
       runtimeId: '99999999-1111-4111-8111-111111111111',
@@ -1028,10 +1026,9 @@ describe('new agent local-login flow', () => {
         onOpenRuntimeConfigs={() => undefined}
       />
     );
-    expect(screen.getByRole('radio', { name: /OpenCode/ })).toHaveAttribute('aria-checked', 'false');
+    expect(screen.getByRole('radio', { name: /OpenCode/ })).toHaveAttribute('aria-checked', 'true');
     expect(screen.getByRole('radio', { name: /Codex/ })).toHaveAttribute('aria-checked', 'false');
-    expect(screen.getByRole('button', { name: '仅创建' })).toBeDisabled();
-    expect(api.nativeStatus).not.toHaveBeenCalled();
+    await waitFor(() => expect(api.nativeStatus).toHaveBeenCalledWith(runtime.runtimeId, undefined));
 
     await user.click(screen.getByRole('radio', { name: /Codex/ }));
     expect(screen.getByRole('radio', { name: /Codex/ })).toHaveAttribute('aria-checked', 'true');
@@ -1139,7 +1136,7 @@ describe('new agent local-login flow', () => {
     ));
     await waitFor(() => expect(document.body.textContent).toContain('已在前台终端打开官方登录'));
     expect(screen.getByRole('button', { name: '仅创建' })).toBeDisabled();
-    expect(api.nativeStatus).toHaveBeenCalledTimes(2);
+    expect(api.nativeStatus).toHaveBeenCalledTimes(1);
   });
 
   it('falls back to the scoped copy command when POST login is unavailable', async () => {

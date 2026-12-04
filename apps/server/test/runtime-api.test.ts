@@ -3059,4 +3059,121 @@ rl.on('line', (line) => {
       db.close();
     }
   });
+
+  it('RUX-5: passes refresh=1|true to nativeStatus.inspect, rejects invalid refresh values with 400, and warms supported runtimes in background', async () => {
+    const supportedId = randomUUID();
+    const unsupportedId = randomUUID();
+    const inspectedCalls: Array<{ readonly runtimeId: string; readonly providerId?: string; readonly refresh?: boolean }> = [];
+    let installationsList: Array<Record<string, unknown>> = [
+      {
+        runtimeId: supportedId,
+        kind: 'codex',
+        executablePath: '/opt/bin/codex',
+        version: 'v0.170.0',
+        capabilities: { metadata: { status: 'supported' } },
+        registeredAt: '2026-12-04T00:00:00.000Z'
+      },
+      {
+        runtimeId: unsupportedId,
+        kind: 'codex',
+        executablePath: '/opt/old/codex',
+        version: 'v0.10.0',
+        capabilities: { metadata: { status: 'unsupported', reasonCode: 'codex_version_unsupported' } },
+        registeredAt: '2026-12-04T00:00:00.000Z'
+      }
+    ];
+    let releaseWarmup!: () => void;
+    let warmupStarted!: () => void;
+    const warmupStartedPromise = new Promise<void>((resolve) => {
+      warmupStarted = resolve;
+    });
+    const warmupGate = new Promise<void>((resolve) => {
+      releaseWarmup = resolve;
+    });
+
+    const base = createWorkbenchModules();
+    const workbench = await createWorkbenchApp({
+      dataDir: temporaryDirectory(),
+      modules: {
+        ...base,
+        runtime: {
+          ...base.runtime,
+          availability: {
+            ...base.runtime.availability,
+            installations: 'available',
+            nativeStatus: 'available'
+          },
+          installations: {
+            ...base.runtime.installations,
+            list: vi.fn(async () => installationsList as never),
+            getPreferences: vi.fn(async () => ({})),
+            register: vi.fn(async () => installationsList[0] as never),
+            syncDiscovered: vi.fn(async () => ({
+              installations: installationsList as never,
+              discoveryStatus: 'complete' as const,
+              warnings: [],
+              syncedAt: '2026-12-04T00:00:00.000Z'
+            }))
+          },
+          nativeStatus: {
+            inspect: vi.fn(async (req) => {
+              inspectedCalls.push(req);
+              if (req.refresh !== true && req.providerId === undefined) {
+                warmupStarted();
+                await warmupGate;
+              }
+              return {
+                runtimeId: req.runtimeId,
+                executablePath: '/opt/bin/codex',
+                executableVersion: 'v0.170.0',
+                checkedAt: '2026-12-04T00:00:00.000Z',
+                nativeStore: { status: 'ready' as const },
+                models: [],
+                auth: {
+                  providerId: req.providerId ?? 'openai',
+                  status: 'present' as const
+                }
+              };
+            })
+          }
+        }
+      }
+    });
+    openApps.push(workbench);
+
+    // Invalid ?refresh returns 400 invalid_request
+    const badRefresh = await inject(workbench, 'GET', `/api/runtimes/${supportedId}/auth-status?refresh=maybe`);
+    expect(badRefresh.statusCode).toBe(400);
+    expect(badRefresh.json()).toMatchObject({ error: 'invalid_request' });
+
+    // ?refresh=1 and ?refresh=true pass refresh: true; omitted does not include refresh property
+    const rTrue = await inject(
+      workbench,
+      'GET',
+      `/api/runtimes/${supportedId}/auth-status?providerId=openai&refresh=true`
+    );
+    expect(rTrue.statusCode).toBe(200);
+    const rOne = await inject(
+      workbench,
+      'GET',
+      `/api/runtimes/${supportedId}/auth-status?providerId=openai&refresh=1`
+    );
+    expect(rOne.statusCode).toBe(200);
+    expect(inspectedCalls.slice(0, 2)).toEqual([
+      { runtimeId: supportedId, providerId: 'openai', refresh: true },
+      { runtimeId: supportedId, providerId: 'openai', refresh: true }
+    ]);
+
+    // POST /api/runtimes/sync returns immediately while warming only supported installations in background
+    const syncRes = await inject(workbench, 'POST', '/api/runtimes/sync', {});
+    expect(syncRes.statusCode).toBe(200);
+    await warmupStartedPromise;
+    expect(inspectedCalls.some((call) => call.runtimeId === supportedId && call.refresh === undefined)).toBe(true);
+    expect(inspectedCalls.some((call) => call.runtimeId === unsupportedId)).toBe(false);
+
+    // app.close() waits for in-flight warmup to drain cleanly before resolving
+    const closePromise = workbench.close();
+    releaseWarmup();
+    await expect(closePromise).resolves.toBeUndefined();
+  });
 });

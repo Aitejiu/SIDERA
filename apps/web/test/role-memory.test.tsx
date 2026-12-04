@@ -329,7 +329,7 @@ describe('role memory bindings', () => {
     expect(screen.getByText(/MCP · 托管记忆 · 共享库/)).toBeVisible();
   });
 
-  it('renders the memory capability rail through RoleResourcesPanel and retains the management link', async () => {
+  it('renders the memory panel directly through RoleResourcesPanel without nested sidebar and retains the management link', async () => {
     const user = userEvent.setup();
     const open = vi.fn();
     render(
@@ -341,9 +341,10 @@ describe('role memory bindings', () => {
         onChanged={() => undefined}
         onReload={() => undefined}
         onOpenMemoryConnections={open}
+        view="memory"
       />
     );
-    await user.click(screen.getByRole('button', { name: /记忆/ }));
+    expect(document.querySelector('.capabilities-nav')).toBeNull();
     expect(screen.getByRole('heading', { name: '记忆绑定' })).toBeVisible();
     expect(screen.getByText('还没有绑定记忆连接。')).toBeVisible();
     await user.click(screen.getByRole('button', { name: '打开记忆连接' }));

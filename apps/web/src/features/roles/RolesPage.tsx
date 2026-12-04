@@ -11,10 +11,12 @@ import type {
   ChatSummary,
   CredentialSummary,
   ResolvedExecutionAssignment,
+  ResourceSummary,
   RoleSummary,
   RuntimeConfigSummary,
   RuntimeDiscoveryResult,
-  RuntimeInstallation
+  RuntimeInstallation,
+  RuntimeNativeStatus
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
 import { useObjectSaving } from '../../app/objectSave.js';
@@ -46,6 +48,9 @@ interface RolesPageProps {
   readonly chatsError?: string | null;
   readonly runtimes: readonly RuntimeInstallation[];
   readonly runtimePreferences?: Readonly<Record<string, string>>;
+  readonly runtimeStatuses?: Readonly<Record<string, RuntimeNativeStatus>>;
+  readonly onRuntimeStatusUpdated?: (status: RuntimeNativeStatus) => void;
+  readonly resources?: readonly ResourceSummary[];
   readonly discovery: RuntimeDiscoveryResult | null;
   readonly discoveryLoading: boolean;
   readonly discoveryError: string | null;
@@ -80,6 +85,9 @@ export function RolesPage({
   chatsError = null,
   runtimes,
   runtimePreferences = {},
+  runtimeStatuses = {},
+  onRuntimeStatusUpdated,
+  resources = [],
   discovery,
   discoveryLoading,
   discoveryError,
@@ -538,6 +546,9 @@ export function RolesPage({
         <NewAgentDialog
           runtimes={runtimes}
           runtimePreferences={runtimePreferences}
+          runtimeStatuses={runtimeStatuses}
+          {...(onRuntimeStatusUpdated === undefined ? {} : { onRuntimeStatusUpdated })}
+          resources={resources}
           discovery={discovery}
           discoveryLoading={discoveryLoading}
           discoveryError={discoveryError}
