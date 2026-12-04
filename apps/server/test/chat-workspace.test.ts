@@ -2684,4 +2684,155 @@ fs.openSync = function (target, flags, mode) {
       ])
     );
   });
+
+  it('aborts immediately before git rev-list and fails closed when root restoration and repin fail after nested/leaf.ts check (CWUX2-10)', async () => {
+    const root = createTempDir('cwux2-10-');
+    const remoteDir = path.join(root, 'remote.git');
+    const repoDir = path.join(root, 'repo');
+    initGitRepo(remoteDir, 'main');
+    runGit(remoteDir, ['config', '--bool', 'core.bare', 'true']);
+
+    initGitRepo(repoDir, 'main');
+    mkdirSync(path.join(repoDir, 'nested'), { recursive: true });
+    writeFileSync(path.join(repoDir, 'nested', 'leaf.ts'), 'export const leaf = 1;\n');
+    runGit(repoDir, ['add', '.']);
+    runGit(repoDir, ['commit', '-m', 'initial']);
+    runGit(repoDir, ['remote', 'add', 'origin', remoteDir]);
+    runGit(repoDir, ['push', '-u', 'origin', 'main']);
+
+    // Create a clean dirty modification inside nested/leaf.ts; HEAD matches origin/main (ahead=0, behind=0)
+    // so rev-list --left-right --count HEAD...refs/remotes/origin/main runs unless aborted by rootInvalidated.
+    writeFileSync(path.join(repoDir, 'nested', 'leaf.ts'), 'export const leaf = 2;\n');
+
+    const { app, roleId } = await createTestApp(path.join(root, 'data'), {
+      projectRoots: [repoDir]
+    });
+    const chat = await app.modules.chat.service.create({ roleId, directory: repoDir });
+
+    const controlGitLogPath = path.join(root, 'control-git.ndjson');
+    workerTestHarness.preloadPath = writePreloadScript(
+      root,
+      'cwux2-10-control-preload.cjs',
+      `const cp = require('node:child_process');
+const fs = require('node:fs');
+const logCall = (fnName, file, args) => {
+  fs.appendFileSync(
+    ${JSON.stringify(controlGitLogPath)},
+    JSON.stringify({ fn: fnName, file, args: Array.isArray(args) ? args : [] }) + '\\n'
+  );
+};
+const origExecFileSync = cp.execFileSync;
+cp.execFileSync = function (file, args, options) {
+  logCall('execFileSync', file, args);
+  return origExecFileSync.call(this, file, args, options);
+};
+const origSpawnSync = cp.spawnSync;
+cp.spawnSync = function (file, args, options) {
+  logCall('spawnSync', file, args);
+  return origSpawnSync.call(this, file, args, options);
+};
+`
+    );
+
+    const baselineRes = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${chat.chatId}/workspace`
+    });
+    workerTestHarness.preloadPath = undefined;
+    expect(baselineRes.statusCode).toBe(200);
+    expect(baselineRes.json().data).toMatchObject({
+      status: 'ready',
+      isGitRepo: true,
+      git: {
+        branch: 'main',
+        ahead: 0,
+        behind: 0,
+        statusAvailable: true,
+        changedFiles: [{ path: 'nested/leaf.ts', referenceable: true }]
+      }
+    });
+    const baselineCalls = readFileSync(controlGitLogPath, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { fn: string; file: string; args: string[] });
+    expect(baselineCalls.some((entry) => entry.args.includes('rev-list'))).toBe(true);
+
+    const blockedGitLogPath = path.join(root, 'blocked-git.ndjson');
+    workerTestHarness.preloadPath = writePreloadScript(
+      root,
+      'cwux2-10-root-invalidation-preload.cjs',
+      `const cp = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+const logCall = (fnName, file, args) => {
+  fs.appendFileSync(
+    ${JSON.stringify(blockedGitLogPath)},
+    JSON.stringify({ fn: fnName, file, args: Array.isArray(args) ? args : [] }) + '\\n'
+  );
+};
+const origExecFileSync = cp.execFileSync;
+cp.execFileSync = function (file, args, options) {
+  logCall('execFileSync', file, args);
+  return origExecFileSync.call(this, file, args, options);
+};
+const origSpawnSync = cp.spawnSync;
+cp.spawnSync = function (file, args, options) {
+  logCall('spawnSync', file, args);
+  return origSpawnSync.call(this, file, args, options);
+};
+let checkedLeaf = false;
+let failedChdirParent = false;
+let failedRepin = false;
+const origOpenSync = fs.openSync;
+fs.openSync = function (target, flags, mode) {
+  const fd = origOpenSync.call(this, target, flags, mode);
+  if (target === 'leaf.ts' && path.basename(process.cwd()) === 'nested') {
+    checkedLeaf = true;
+  }
+  return fd;
+};
+const origChdir = process.chdir;
+process.chdir = function (target) {
+  if (checkedLeaf && !failedChdirParent && target === '..' && path.basename(process.cwd()) === 'nested') {
+    failedChdirParent = true;
+    throw Object.assign(new Error('ENOENT: simulated parent chdir failure'), { code: 'ENOENT' });
+  }
+  return origChdir.call(this, target);
+};
+const origLstatSync = fs.lstatSync;
+fs.lstatSync = function (target, options) {
+  if (failedChdirParent && !failedRepin && target === ${JSON.stringify(repoDir)}) {
+    failedRepin = true;
+    throw Object.assign(new Error('ENOTDIR: simulated repin failure'), { code: 'ENOTDIR' });
+  }
+  return origLstatSync.call(this, target, options);
+};
+`
+    );
+
+    const blockedRes = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${chat.chatId}/workspace`
+    });
+    workerTestHarness.preloadPath = undefined;
+
+    expect(blockedRes.statusCode).toBe(200);
+    expect(blockedRes.json().data).toMatchObject({
+      chatId: chat.chatId,
+      status: 'unavailable',
+      reasonCode: 'not_a_directory',
+      projectContextAuthorized: false,
+      isGitRepo: false,
+      git: null
+    });
+
+    const blockedCalls = readFileSync(blockedGitLogPath, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { fn: string; file: string; args: string[] });
+    expect(blockedCalls.some((entry) => entry.args.includes('status'))).toBe(true);
+    expect(blockedCalls.some((entry) => entry.args.includes('rev-list'))).toBe(false);
+  });
 });

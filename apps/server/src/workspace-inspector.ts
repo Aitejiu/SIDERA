@@ -563,7 +563,13 @@ function resolveAndPinWorkspaceRootWithAuthorization(directory, authorizedRoots)
   };
 }
 
-function verifyWorkspaceRootIdentity(directory, canonicalRoot, rootStat, matchedPinnedRoot) {
+function verifyWorkspaceRootIdentity(
+  directory,
+  canonicalRoot,
+  rootStat,
+  matchedPinnedRoot,
+  expectedCwdStat
+) {
   try {
     const currentDirStat = fs.statSync(directory);
     const currentCanonicalLstat = fs.lstatSync(canonicalRoot);
@@ -575,6 +581,16 @@ function verifyWorkspaceRootIdentity(directory, canonicalRoot, rootStat, matched
       !sameFileIdentity(currentCanonicalLstat, rootStat)
     ) {
       return 'changed';
+    }
+    if (expectedCwdStat !== undefined) {
+      try {
+        const currentCwdStat = fs.statSync('.');
+        if (!currentCwdStat.isDirectory() || !sameFileIdentity(currentCwdStat, expectedCwdStat)) {
+          return 'changed';
+        }
+      } catch {
+        return 'changed';
+      }
     }
     if (matchedPinnedRoot !== undefined && !isPinnedRootValidSync(matchedPinnedRoot)) {
       return 'changed';
@@ -934,26 +950,29 @@ function parsePorcelainV2Status(
   }
 
   return {
-    branch,
-    detached,
-    headShortSha,
-    ahead,
-    behind,
-    worktreeRoot,
-    repoRoot,
-    isWorktree,
-    statusAvailable: true,
-    dirtySummary: {
-      modified,
-      added,
-      deleted,
-      renamed,
-      untracked,
-      conflicted,
-      total
+    gitInfo: {
+      branch,
+      detached,
+      headShortSha,
+      ahead,
+      behind,
+      worktreeRoot,
+      repoRoot,
+      isWorktree,
+      statusAvailable: true,
+      dirtySummary: {
+        modified,
+        added,
+        deleted,
+        renamed,
+        untracked,
+        conflicted,
+        total
+      },
+      changedFiles,
+      changedFilesTruncated: hasOmittedChangedFiles
     },
-    changedFiles,
-    changedFilesTruncated: hasOmittedChangedFiles
+    rootInvalidated
   };
 }
 
@@ -1375,7 +1394,7 @@ function inspectGitRepository(canonicalRoot, options) {
 
     const gitInternalDirs =
       realGitDir === realGitCommonDir ? [realGitDir] : [realGitDir, realGitCommonDir];
-    const parsed = parsePorcelainV2Status(
+    const parsedResult = parsePorcelainV2Status(
       statusRes.stdout,
       realWorktreeRoot,
       canonicalRoot,
@@ -1389,6 +1408,10 @@ function inspectGitRepository(canonicalRoot, options) {
         gitInternalDirs
       }
     );
+    if (parsedResult.rootInvalidated) {
+      return unavailableGitStatusInfo(headInfo, realWorktreeRoot, repoRoot, isWorktree, 'failed');
+    }
+    const parsed = parsedResult.gitInfo;
 
     if (
       !parsed.detached &&
@@ -1929,7 +1952,8 @@ function handleSummary(payload) {
     payload.directory,
     rootPin.canonicalRoot,
     rootPin.rootStat,
-    rootPin.matchedRoot
+    rootPin.matchedRoot,
+    rootPin.rootStat
   );
   if (validity !== 'ok') {
     return {

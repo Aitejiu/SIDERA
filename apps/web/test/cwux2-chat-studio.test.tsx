@@ -1789,7 +1789,7 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
       }
     });
 
-    render(
+    const { container } = render(
       <ChatWorkspace
         chat={chatA}
         role={{ ...BASE_ROLE, resources: [] }}
@@ -1808,10 +1808,132 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
 
     await user.click(screen.getByRole('button', { name: '工作区文件' }));
     const drawer = await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
+    expect(within(drawer).getByText(/工作区目录已变更，请刷新重试。/)).toBeVisible();
+    expect(within(drawer).getByRole('button', { name: '重试' })).toBeVisible();
+    expect(within(drawer).getByRole('button', { name: '刷新工作区' })).not.toBeDisabled();
+    expect(container.querySelector('.notice.notice-error')).toBeNull();
+
     await user.click(within(drawer).getByRole('tab', { name: /Git 变更/ }));
     expect(within(drawer).queryByText('b-only.ts')).toBeNull();
     expect(within(drawer).queryByRole('button', { name: '插入路径' })).toBeNull();
     expect(within(drawer).queryByRole('button', { name: /@ 引用/ })).toBeNull();
+    expect(within(drawer).getByText(/工作区目录已变更，请刷新重试。/)).toBeVisible();
+  });
+
+  it('clears previously cached /repo-a summary and exits loading with local retry when refresh returns /repo-b (CWUX2-02 Post-R3)', async () => {
+    const user = userEvent.setup();
+    const chatId = '44444444-4444-4444-8444-444444444444';
+    const chatA = makeChat({ chatId, directory: '/repo-a' });
+    setupChatDataMocks(chatA);
+    chatApiMock.getChatWorkspaceTree.mockResolvedValue({
+      chatId,
+      status: 'ready',
+      relativePath: '',
+      totalEntries: 1,
+      truncated: false,
+      entries: [
+        { name: 'a-only.ts', path: 'a-only.ts', kind: 'file', gitStatus: 'modified', referenceable: true }
+      ]
+    });
+    chatApiMock.getChatWorkspace
+      .mockResolvedValueOnce({
+        chatId,
+        status: 'ready',
+        workspaceDirectory: '/repo-a',
+        directoryName: 'repo-a',
+        projectContextAuthorized: true,
+        isGitRepo: true,
+        git: {
+          branch: 'branch-a',
+          detached: false,
+          headShortSha: '1111aaaa',
+          ahead: 0,
+          behind: 0,
+          worktreeRoot: '/repo-a',
+          repoRoot: '/repo-a',
+          isWorktree: false,
+          statusAvailable: true,
+          dirtySummary: { modified: 1, added: 0, deleted: 0, renamed: 0, untracked: 0, conflicted: 0, total: 1 },
+          changedFiles: [
+            { path: 'a-only.ts', status: 'modified', staged: false, unstaged: true, referenceable: true }
+          ],
+          changedFilesTruncated: false
+        }
+      })
+      .mockResolvedValueOnce({
+        chatId,
+        status: 'ready',
+        workspaceDirectory: '/repo-b',
+        directoryName: 'repo-b',
+        projectContextAuthorized: true,
+        isGitRepo: true,
+        git: {
+          branch: 'wrong-dir-b',
+          detached: false,
+          headShortSha: '2222bbbb',
+          ahead: 0,
+          behind: 0,
+          worktreeRoot: '/repo-b',
+          repoRoot: '/repo-b',
+          isWorktree: false,
+          statusAvailable: true,
+          dirtySummary: { modified: 1, added: 0, deleted: 0, renamed: 0, untracked: 0, conflicted: 0, total: 1 },
+          changedFiles: [
+            { path: 'b-only.ts', status: 'modified', staged: false, unstaged: true, referenceable: true }
+          ],
+          changedFilesTruncated: false
+        }
+      });
+
+    const { container } = render(
+      <ChatWorkspace
+        chat={chatA}
+        role={{ ...BASE_ROLE, resources: [] }}
+        roles={[{ ...BASE_ROLE, resources: [] }]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getAllByText('branch-a').length).toBeGreaterThanOrEqual(1);
+    });
+
+    await user.click(screen.getByRole('button', { name: '工作区文件' }));
+    const drawer = await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
+    await user.click(within(drawer).getByRole('tab', { name: /Git 变更/ }));
+    expect(within(drawer).getByText('a-only.ts')).toBeVisible();
+    expect(within(drawer).getByRole('button', { name: '插入路径' })).toBeEnabled();
+    expect(within(drawer).getByRole('button', { name: /@ 引用/ })).toBeEnabled();
+
+    await user.click(within(drawer).getByRole('button', { name: '刷新工作区' }));
+    await waitFor(() => {
+      expect(chatApiMock.getChatWorkspace).toHaveBeenCalledTimes(2);
+    });
+
+    // 1. Wrong directory (/repo-b) branch and entries are never rendered
+    expect(screen.queryByText('wrong-dir-b')).toBeNull();
+    expect(within(drawer).queryByText('b-only.ts')).toBeNull();
+
+    // 2. Previously cached /repo-a summary and actions are immediately cleared
+    expect(screen.queryByText('branch-a')).toBeNull();
+    expect(within(drawer).queryByText('a-only.ts')).toBeNull();
+    expect(within(drawer).queryByRole('button', { name: '插入路径' })).toBeNull();
+    expect(within(drawer).queryByRole('button', { name: /@ 引用/ })).toBeNull();
+
+    // 3. Loading ends cleanly, refresh button is re-enabled, drawer shows local error & retry
+    const refreshButton = within(drawer).getByRole('button', { name: '刷新工作区' }) as HTMLButtonElement;
+    expect(refreshButton.disabled).toBe(false);
+    expect(within(drawer).getByText(/工作区目录已变更，请刷新重试。/)).toBeVisible();
+    expect(within(drawer).getByRole('button', { name: '重试' })).toBeVisible();
+
+    // File tree tab also stays cleared behind drawer error without polluting main notice banner
+    await user.click(within(drawer).getByRole('tab', { name: '文件树' }));
+    expect(within(drawer).queryByText('a-only.ts')).toBeNull();
+    expect(within(drawer).getByText(/工作区目录已变更，请刷新重试。/)).toBeVisible();
+    expect(container.querySelector('.notice.notice-error')).toBeNull();
   });
 
   it('resolves pinned v1 skill even when latest catalog resource v2 is unrunnable/renamed, and fails closed on duplicates (CWUX2-05)', async () => {

@@ -2612,15 +2612,20 @@ export function ChatWorkspace({
 
     try {
       const result = await chatApi.getChatWorkspace(targetChatId, controller.signal);
-      // Verify server-returned workspaceDirectory matches targetDir (tree endpoints carry no
-      // directory field and rely strictly on client generation + AbortController isolation).
       if (
         controller.signal.aborted ||
         seq !== workspaceSummarySeqRef.current ||
-        result.chatId !== workspaceLatestContextRef.current.chatId ||
-        targetDir !== workspaceLatestContextRef.current.directory ||
-        result.workspaceDirectory !== targetDir
+        targetChatId !== workspaceLatestContextRef.current.chatId ||
+        targetDir !== workspaceLatestContextRef.current.directory
       ) {
+        return;
+      }
+      // Verify server-returned identity/workspaceDirectory matches targetDir (tree endpoints carry no
+      // directory field and rely strictly on client generation + AbortController isolation).
+      if (result.chatId !== targetChatId || result.workspaceDirectory !== targetDir) {
+        setWorkspaceRecord(null);
+        setWorkspaceSummaryState('error');
+        setWorkspaceSummaryError('工作区目录已变更，请刷新重试。');
         return;
       }
       setWorkspaceRecord({
