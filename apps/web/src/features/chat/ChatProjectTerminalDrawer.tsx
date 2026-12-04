@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ExternalLink, Plus, RefreshCw, TerminalSquare, X } from 'lucide-react';
 
 import type { RuntimeInstallation } from './types.js';
@@ -101,28 +101,24 @@ function executeDrawerCreate(
     }
   };
 
-  let request: Promise<InteractiveTerminalSnapshot>;
-  try {
-    request = chatApi.createInteractiveTerminal({
-      runtimeId: params.runtimeId,
-      directory: params.directory,
-      operationId: params.operationId
-    });
-  } catch (err: unknown) {
-    onRejected(err);
-    return Promise.resolve();
-  }
-
-  return request.then((created) => {
-    const current = drawerCreateRecords.get(key);
-    if (!current || current.operationId !== params.operationId) return;
-    drawerCreateRecords.delete(key);
-    notifyDrawerCreateListeners({
-      type: 'resolved',
-      key,
-      terminal: created
-    });
-  }, onRejected);
+  return Promise.resolve()
+    .then(() =>
+      chatApi.createInteractiveTerminal({
+        runtimeId: params.runtimeId,
+        directory: params.directory,
+        operationId: params.operationId
+      })
+    )
+    .then((created) => {
+      const current = drawerCreateRecords.get(key);
+      if (!current || current.operationId !== params.operationId) return;
+      drawerCreateRecords.delete(key);
+      notifyDrawerCreateListeners({
+        type: 'resolved',
+        key,
+        terminal: created
+      });
+    }, onRejected);
 }
 
 function pendingCreateKey(chatId: string | undefined, chatDirectory: string | undefined): string {
@@ -173,24 +169,36 @@ export function ChatProjectTerminalDrawer({
   );
   const requestSeq = useRef(0);
   const mountedRef = useRef(true);
+  const committedPendingKeyRef = useRef(pendingKey);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
     };
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const switchedKey = committedPendingKeyRef.current !== pendingKey;
+    committedPendingKeyRef.current = pendingKey;
     const saved = drawerCreateRecords.get(pendingKey) ?? null;
     setCreateRecord(saved);
     setCreateError(null);
+    if (switchedKey) {
+      setActiveTerminalId(null);
+    }
     if (saved !== null) {
       setSelectedRuntimeId(saved.runtimeId);
     }
 
     const listener = (event: DrawerCreateEvent) => {
-      if (event.key !== pendingKey) return;
+      if (
+        !mountedRef.current ||
+        event.key !== pendingKey ||
+        committedPendingKeyRef.current !== pendingKey
+      ) {
+        return;
+      }
       if (event.type === 'record_changed') {
         const next = drawerCreateRecords.get(pendingKey) ?? null;
         setCreateRecord(next);

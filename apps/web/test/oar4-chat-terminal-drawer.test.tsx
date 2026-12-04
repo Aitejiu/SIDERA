@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
+import { useLayoutEffect } from 'react';
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -53,6 +54,7 @@ class FakeEventSource {
   }
 }
 
+const { ChatProjectTerminalDrawer } = await import('../src/features/chat/ChatProjectTerminalDrawer.js');
 const { ChatWorkspace } = await import('../src/features/chat/ChatWorkspace.js');
 
 const chat: ChatSummary = {
@@ -500,6 +502,117 @@ describe('OAR-4 5-item sidebar, chat project terminal drawer & dynamic image gui
     await user.click(retryBtn);
     await waitFor(() => expect(api.createInteractiveTerminal).toHaveBeenCalledTimes(2));
     expect(api.createInteractiveTerminal.mock.calls[1]![0]).toEqual(firstCall);
+  });
+
+  it('switches subscription ownership at commit phase on /cd directory change so late dir-a resolution never activates in dir-b while cleanly settling dir-a (OAR4-R3-01)', async () => {
+    const user = userEvent.setup();
+    const onOpenTerminalFull = vi.fn();
+    const terminalA: InteractiveTerminalSnapshot = {
+      ...terminalSnapshot,
+      terminalId: 'aaaa1111-1111-4111-8111-111111111111',
+      workspaceDirectory: '/workspace/dir-a',
+      identity: { coreId: 'core-1', address: 't-dir-a', pid: 5001, createdMs: 1700000001000 }
+    };
+    const terminalB: InteractiveTerminalSnapshot = {
+      ...terminalSnapshot,
+      terminalId: 'bbbb2222-2222-4222-8222-222222222222',
+      workspaceDirectory: '/workspace/dir-b',
+      identity: { coreId: 'core-1', address: 't-dir-b', pid: 5002, createdMs: 1700000002000 }
+    };
+
+    let resolveDirA!: (snapshot: InteractiveTerminalSnapshot) => void;
+    api.listInteractiveTerminals.mockResolvedValue([]);
+    api.createInteractiveTerminal
+      .mockImplementationOnce(
+        () =>
+          new Promise<InteractiveTerminalSnapshot>((resolve) => {
+            resolveDirA = resolve;
+          })
+      )
+      .mockResolvedValueOnce(terminalB);
+
+    let triggerDirAResolveOnCommit = false;
+    function CommitTrigger() {
+      useLayoutEffect(() => {
+        if (triggerDirAResolveOnCommit) {
+          triggerDirAResolveOnCommit = false;
+          resolveDirA(terminalA);
+        }
+      });
+      return null;
+    }
+
+    const { rerender } = render(
+      <>
+        <ChatProjectTerminalDrawer
+          chatId="chat-cd-1"
+          chatDirectory="/workspace/dir-a"
+          runtimes={[codexRuntime]}
+          onClose={() => undefined}
+          onOpenTerminalFull={onOpenTerminalFull}
+        />
+        <CommitTrigger />
+      </>
+    );
+
+    await waitFor(() => expect(api.listInteractiveTerminals).toHaveBeenCalledTimes(1));
+
+    // Start in-flight create in /workspace/dir-a
+    await user.click(screen.getByRole('button', { name: '新建 Codex 终端' }));
+    await waitFor(() => expect(api.createInteractiveTerminal).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole('button', { name: '正在启动…' })).toBeDisabled();
+
+    // Simulate /cd /workspace/dir-b on the SAME mounted drawer instance and resolve dir-a
+    // during the React commit phase (before passive useEffect cleanup would have run)
+    triggerDirAResolveOnCommit = true;
+    rerender(
+      <>
+        <ChatProjectTerminalDrawer
+          chatId="chat-cd-1"
+          chatDirectory="/workspace/dir-b"
+          runtimes={[codexRuntime]}
+          onClose={() => undefined}
+          onOpenTerminalFull={onOpenTerminalFull}
+        />
+        <CommitTrigger />
+      </>
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // dir-b drawer must NOT activate terminalA, must show no error, and must allow independent create
+    expect(screen.queryByRole('button', { name: '独立视图' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    const createInDirB = screen.getByRole('button', { name: '新建 Codex 终端' });
+    expect(createInDirB).toBeEnabled();
+
+    await user.click(createInDirB);
+    await waitFor(() => expect(api.createInteractiveTerminal).toHaveBeenCalledTimes(2));
+    expect(api.createInteractiveTerminal.mock.calls[1]![0]).toMatchObject({
+      runtimeId: codexRuntime.runtimeId,
+      directory: '/workspace/dir-b'
+    });
+    await waitFor(() => expect(screen.getByRole('button', { name: '独立视图' })).toBeVisible());
+    await user.click(screen.getByRole('button', { name: '独立视图' }));
+    expect(onOpenTerminalFull).toHaveBeenCalledWith(terminalB);
+
+    // Switching back to /workspace/dir-a clears dir-b's active view and shows dir-a settled cleanly (not stuck in_flight)
+    rerender(
+      <>
+        <ChatProjectTerminalDrawer
+          chatId="chat-cd-1"
+          chatDirectory="/workspace/dir-a"
+          runtimes={[codexRuntime]}
+          onClose={() => undefined}
+          onOpenTerminalFull={onOpenTerminalFull}
+        />
+        <CommitTrigger />
+      </>
+    );
+    expect(screen.queryByRole('button', { name: '独立视图' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '正在启动…' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '新建 Codex 终端' })).toBeEnabled();
+    expect(api.closeInteractiveTerminal).not.toHaveBeenCalled();
   });
 
   it('updates image attachment title dynamically from runtime capabilities instead of hardcoding Pi-only copy', async () => {
