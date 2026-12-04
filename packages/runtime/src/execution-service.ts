@@ -45,6 +45,7 @@ import { RuntimeModuleError } from './errors.js';
 import {
   projectText as baseProjectText,
   projectValue,
+  redactSecrets as baseRedactSecrets,
   redactText as baseRedactText
 } from './event-projection.js';
 import { redactProxyUrlUserinfo } from './oar/fifo-mcp-handoff.js';
@@ -72,6 +73,10 @@ import {
   type RuntimeOperationRow,
   type RuntimeStore
 } from './store.js';
+
+function redactSecrets(value: string): string {
+  return baseRedactSecrets(redactProxyUrlUserinfo(value));
+}
 
 function redactText(value: string): string {
   return baseRedactText(redactProxyUrlUserinfo(value));
@@ -1784,7 +1789,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         if (event.outcome.kind === 'completed') {
           this.#settleRun(run, 'succeeded', 'completed', {
             outcome: 'succeeded',
-            ...(run.accumulatedText === '' ? {} : { text: redactText(run.accumulatedText) })
+            ...(run.accumulatedText === '' ? {} : { text: redactSecrets(run.accumulatedText) })
           });
         } else if (event.outcome.kind === 'aborted') {
           this.#settleRun(run, 'interrupted', 'interrupted', {

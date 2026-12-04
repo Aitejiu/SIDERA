@@ -40,6 +40,7 @@ import {
   redactErrorWithSecrets,
   redactProtocolValueWithSecrets,
   type MakeFifoFn,
+  type StreamingTextSecretRedactor,
   type StrictFifoMcpHandoff
 } from './fifo-mcp-handoff.js';
 
@@ -286,7 +287,7 @@ interface PendingStreamBuffer {
   readonly streamKey: string;
   readonly mode: 'text_delta' | 'reasoning';
   template: StreamableTextDeltaEvent | StreamableReasoningTextEvent;
-  buffer: string;
+  readonly streamRedactor: StreamingTextSecretRedactor;
 }
 
 function buildStreamEmission(pending: PendingStreamBuffer, text: string): Event {
@@ -301,17 +302,6 @@ function buildStreamEmission(pending: PendingStreamBuffer, text: string): Event 
       text
     }
   };
-}
-
-function safeUtf16SplitIndex(text: string, keepTail: number): number {
-  let splitAt = text.length - keepTail;
-  if (splitAt > 0 && splitAt < text.length) {
-    const prevCode = text.charCodeAt(splitAt - 1);
-    if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
-      splitAt -= 1;
-    }
-  }
-  return splitAt;
 }
 
 export function wrapSessionWithFifoAndRedaction(
@@ -341,7 +331,7 @@ export function wrapSessionWithFifoAndRedaction(
         if (pending === undefined) return;
         const current = pending;
         pending = undefined;
-        const finalText = redactor.redactText(current.buffer, false);
+        const finalText = current.streamRedactor.flush();
         if (finalText !== '' && !unsubscribed) {
           observer(buildStreamEmission(current, finalText));
         }
@@ -358,28 +348,18 @@ export function wrapSessionWithFifoAndRedaction(
           if (unsubscribed) return;
         }
         if (pending === undefined) {
-          pending = { streamKey, mode, template, buffer: chunk };
+          pending = {
+            streamKey,
+            mode,
+            template,
+            streamRedactor: redactor.createStreamingTextRedactor()
+          };
         } else {
           pending.template = template;
-          pending.buffer += chunk;
         }
-        if (pending.buffer.length <= redactor.keepTail) {
-          return;
-        }
-        const redacted = redactor.redactText(pending.buffer, true);
-        if (redacted.length <= redactor.keepTail) {
-          pending.buffer = redacted;
-          return;
-        }
-        const splitAt = safeUtf16SplitIndex(redacted, redactor.keepTail);
-        if (splitAt <= 0) {
-          pending.buffer = redacted;
-          return;
-        }
-        const safePrefix = redacted.slice(0, splitAt);
-        pending.buffer = redacted.slice(splitAt);
-        if (!unsubscribed) {
-          observer(buildStreamEmission(pending, safePrefix));
+        const emitted = pending.streamRedactor.push(chunk);
+        if (emitted !== '' && !unsubscribed) {
+          observer(buildStreamEmission(pending, emitted));
         }
       };
 

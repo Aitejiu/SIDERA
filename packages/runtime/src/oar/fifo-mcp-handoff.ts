@@ -248,7 +248,7 @@ interface CompiledSecretSet {
 }
 
 const REDACTED_MARKER = '[redacted]';
-const MAX_STREAM_KEEP_TAIL = 511;
+const PARTIAL_PROXY_URL_TAIL = /(?:https?|socks[45]h?):\/\/[^/\s@"']{0,2048}$/i;
 
 const PROTOCOL_PRESERVED_KEYS = new Set<string>([
   'kind',
@@ -345,6 +345,10 @@ const ACCOUNT_USAGE_REASON_CODES = new Set<string>([
   'endpoint_unavailable',
   'quota_unavailable'
 ]);
+
+function isFreeformSubtreeKey(parent: Record<string, unknown>, key: string): boolean {
+  return FREEFORM_REDACT_KEYS.has(key) || (parent.type === 'other' && key === 'value');
+}
 
 function isStringArray(value: unknown): value is readonly string[] {
   return Array.isArray(value) && value.every((item) => typeof item === 'string');
@@ -501,7 +505,7 @@ function redactStructuredValue<T>(
         const entry = record[key];
         if (!freeform && shouldPreserveProtocolField(record, key, entry)) continue;
         if (freeform && hasMatch(key, true)) return true;
-        const childFreeform = freeform || FREEFORM_REDACT_KEYS.has(key);
+        const childFreeform = freeform || isFreeformSubtreeKey(record, key);
         if (hasMatch(entry, childFreeform)) return true;
       }
       return false;
@@ -512,7 +516,7 @@ function redactStructuredValue<T>(
     for (const [key, entry] of Object.entries(record)) {
       if (!freeform && shouldPreserveProtocolField(record, key, entry)) continue;
       if (freeform && hasMatch(key, true)) return true;
-      const childFreeform = freeform || FREEFORM_REDACT_KEYS.has(key);
+      const childFreeform = freeform || isFreeformSubtreeKey(record, key);
       if (hasMatch(entry, childFreeform)) return true;
     }
     return false;
@@ -575,7 +579,7 @@ function redactStructuredValue<T>(
           continue;
         }
         const cleanKey = freeform ? replaceExactSecrets(key, compiled) : key;
-        const childFreeform = freeform || FREEFORM_REDACT_KEYS.has(key);
+        const childFreeform = freeform || isFreeformSubtreeKey(record, key);
         (out as unknown as Record<string, unknown>)[cleanKey] = clone(entry, childFreeform);
       }
       return out;
@@ -591,7 +595,7 @@ function redactStructuredValue<T>(
         continue;
       }
       const cleanKey = freeform ? replaceExactSecrets(key, compiled) : key;
-      const childFreeform = freeform || FREEFORM_REDACT_KEYS.has(key);
+      const childFreeform = freeform || isFreeformSubtreeKey(record, key);
       out[cleanKey] = clone(entry, childFreeform);
     }
     return out;
@@ -620,11 +624,136 @@ export function redactProtocolValueWithSecrets<T>(value: T, secrets: readonly st
   return redactStructuredValue(value, compileSecretSet(secrets), false);
 }
 
+export interface StreamingTextSecretRedactor {
+  push(delta: string): string;
+  flush(): string;
+}
+
 export interface CompiledProtocolSecretRedactor {
   readonly keepTail: number;
-  redactText(text: string, streaming: boolean): string;
+  createStreamingTextRedactor(): StreamingTextSecretRedactor;
   redactProtocolValue<T>(value: T): T;
   redactError(error: unknown): unknown;
+}
+
+interface RawSecretMatch {
+  readonly start: number;
+  readonly end: number;
+  readonly replacement: string;
+}
+
+function findNextRawSecretMatch(
+  haystack: string,
+  fromIndex: number,
+  compiled: CompiledSecretSet,
+  final: boolean
+): RawSecretMatch | undefined {
+  let best: RawSecretMatch | undefined;
+  const secretPattern = final ? compiled.replacePattern : compiled.streamingReplacePattern;
+  if (secretPattern !== undefined) {
+    secretPattern.lastIndex = fromIndex;
+    const match = secretPattern.exec(haystack);
+    if (match !== null) {
+      best = {
+        start: match.index,
+        end: match.index + match[0].length,
+        replacement: REDACTED_MARKER
+      };
+    }
+  }
+  PROXY_URL_USERINFO_REPLACE.lastIndex = fromIndex;
+  const urlMatch = PROXY_URL_USERINFO_REPLACE.exec(haystack);
+  if (urlMatch !== null) {
+    const candidate: RawSecretMatch = {
+      start: urlMatch.index,
+      end: urlMatch.index + urlMatch[0].length,
+      replacement: `${urlMatch[1]}://${REDACTED_MARKER}@`
+    };
+    if (
+      best === undefined ||
+      candidate.start < best.start ||
+      (candidate.start === best.start && candidate.end > best.end)
+    ) {
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+function createStreamingTextSecretRedactor(
+  compiled: CompiledSecretSet,
+  keepTail: number
+): StreamingTextSecretRedactor {
+  let pendingRaw = '';
+  let prevRawChar = '';
+
+  const consume = (final: boolean): string => {
+    if (pendingRaw === '') return '';
+    let safeLimit = final ? pendingRaw.length : pendingRaw.length - keepTail;
+    if (!final) {
+      const partialUrl = PARTIAL_PROXY_URL_TAIL.exec(pendingRaw);
+      if (partialUrl !== null && partialUrl.index < safeLimit) {
+        safeLimit = partialUrl.index;
+      }
+      if (safeLimit <= 0) return '';
+    }
+
+    const offset = prevRawChar.length;
+    const haystack = offset === 0 ? pendingRaw : `${prevRawChar}${pendingRaw}`;
+    let rawPos = 0;
+    let out = '';
+
+    while (rawPos < safeLimit) {
+      const match = findNextRawSecretMatch(haystack, offset + rawPos, compiled, final);
+      if (match === undefined) break;
+      const matchStart = match.start - offset;
+      const matchEnd = match.end - offset;
+      if (!final && matchStart >= safeLimit) break;
+      if (matchStart > rawPos) {
+        out += pendingRaw.slice(rawPos, matchStart);
+      }
+      out += match.replacement;
+      rawPos = matchEnd;
+      prevRawChar = match.replacement[match.replacement.length - 1] ?? '';
+    }
+
+    if (final) {
+      if (rawPos < pendingRaw.length) {
+        out += pendingRaw.slice(rawPos);
+        prevRawChar = pendingRaw[pendingRaw.length - 1] ?? prevRawChar;
+      }
+      pendingRaw = '';
+      return out;
+    }
+
+    if (rawPos < safeLimit) {
+      let emitEnd = safeLimit;
+      if (emitEnd > rawPos && emitEnd < pendingRaw.length) {
+        const prevCode = pendingRaw.charCodeAt(emitEnd - 1);
+        if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
+          emitEnd -= 1;
+        }
+      }
+      if (emitEnd > rawPos) {
+        out += pendingRaw.slice(rawPos, emitEnd);
+        prevRawChar = pendingRaw[emitEnd - 1] ?? prevRawChar;
+        rawPos = emitEnd;
+      }
+    }
+    pendingRaw = pendingRaw.slice(rawPos);
+    return out;
+  };
+
+  return {
+    push(delta: string): string {
+      if (delta === '') return '';
+      pendingRaw += delta;
+      return consume(false);
+    },
+    flush(): string {
+      return consume(true);
+    }
+  };
 }
 
 export function createProtocolSecretRedactor(
@@ -642,14 +771,11 @@ export function createProtocolSecretRedactor(
   const keepTail =
     maxSecretLen === 0
       ? 0
-      : Math.min(
-          Math.max(maxSecretLen - 1, maxShortAlphaLen > 0 ? maxShortAlphaLen + 1 : 0),
-          MAX_STREAM_KEEP_TAIL
-        );
+      : Math.max(maxSecretLen - 1, maxShortAlphaLen > 0 ? maxShortAlphaLen + 1 : 0);
 
   return {
     keepTail,
-    redactText: (text: string, streaming: boolean) => replaceExactSecrets(text, compiled, streaming),
+    createStreamingTextRedactor: () => createStreamingTextSecretRedactor(compiled, keepTail),
     redactProtocolValue: <T>(value: T): T => redactStructuredValue(value, compiled, false),
     redactError: (error: unknown): unknown => redactErrorWithCompiledSet(error, compiled)
   };

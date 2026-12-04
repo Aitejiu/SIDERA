@@ -2282,3 +2282,384 @@ describe('RUX-4A R3 repairs: protocol-aware redaction, cross-delta streaming red
     }
   });
 });
+
+describe('RUX-4A Post-R3 closure: unbounded streaming redactor with atomic [redacted], tool other.value freeform redaction, and full terminal.text without 8192 truncation', () => {
+  it('RUX-4A-02: redacts 513-code-unit proxy passwords split across adjacent deltas and emits atomic [redacted] when proxy password is literally redacted', async () => {
+    const root = tempDir('workbench-rux4a-postr3-02-');
+    const ws = workspace(root);
+    const longPassword = `p9x${'k'.repeat(507)}z7q`;
+    expect(longPassword.length).toBe(513);
+    const longProxy = `http://alice:${longPassword}@127.0.0.1:7897`;
+    const leadPrefix = 'X'.repeat(600);
+    const tailSuffix = 'Y'.repeat(600);
+
+    // 1. 513-code-unit password split across two adjacent text_delta chunks through full
+    //    DefaultOarRuntimeAdapter + RuntimeExecutionService pipeline
+    const fakeCodexLongPw = path.join(root, 'fake-codex-long-pw');
+    writeFileSync(
+      fakeCodexLongPw,
+      [
+        '#!/usr/bin/env node',
+        'const args = process.argv.slice(2);',
+        'if (args.includes("--version") || args.includes("-V")) { console.log("codex-cli 0.170.0"); process.exit(0); }',
+        'if (args.includes("--help") || args.includes("-h")) { console.log("Usage: codex app-server [OPTIONS]\\n  --listen <URI>"); process.exit(0); }',
+        'const rl = require("node:readline").createInterface({ input: process.stdin });',
+        'const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");',
+        'rl.on("line", (line) => {',
+        '  if (!line.trim()) return;',
+        '  const msg = JSON.parse(line);',
+        '  if (msg.id === undefined) return;',
+        '  const p = msg.params ?? {};',
+        '  if (msg.method === "initialize") return send({ id: msg.id, result: { userAgent: "codex-cli 0.170.0" } });',
+        '  if (msg.method === "thread/start") return send({ id: msg.id, result: { thread: { id: "thr_longpw_1", cwd: p.cwd, model: p.model ?? "gpt-6.2-sol", modelProvider: "openai" }, model: p.model ?? "gpt-6.2-sol", reasoningEffort: p.reasoningEffort ?? "high" } });',
+        '  if (msg.method === "turn/start") {',
+        '    send({ id: msg.id, result: { turn: { id: "turn_longpw_1" } } });',
+        '    setTimeout(() => {',
+        '      send({ jsonrpc: "2.0", method: "turn/started", params: { threadId: "thr_longpw_1", turn: { id: "turn_longpw_1" } } });',
+        `      send({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId: "thr_longpw_1", turnId: "turn_longpw_1", itemId: "item_1", delta: ${JSON.stringify(`${leadPrefix} ${longPassword.slice(0, 512)}`)} } });`,
+        `      send({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId: "thr_longpw_1", turnId: "turn_longpw_1", itemId: "item_1", delta: ${JSON.stringify(`${longPassword.slice(512)} ${tailSuffix}`)} } });`,
+        '      send({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: "thr_longpw_1", turn: { id: "turn_longpw_1", status: "completed" } } });',
+        '    }, 10);',
+        '    return;',
+        '  }',
+        '  send({ id: msg.id, result: {} });',
+        '});',
+        'rl.on("close", () => process.exit(0));',
+        'process.on("SIGTERM", () => process.exit(0));'
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+    chmodSync(fakeCodexLongPw, 0o755);
+
+    const db = new Database(':memory:');
+    for (const migration of runtimeMigrations) {
+      for (const statement of migration.statements) db.exec(statement);
+    }
+    const runtime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'exec-runtime-longpw'),
+      secretReader: { async read() { throw new Error('unused'); } },
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      oarAdapter: new DefaultOarRuntimeAdapter(),
+      probeVersion: async () => 'v0.170.0',
+      runtimeEnvironmentOverrides: {
+        codex: { HTTPS_PROXY: longProxy }
+      }
+    });
+    try {
+      const installation = await runtime.installations.register({
+        executablePath: fakeCodexLongPw,
+        kind: 'codex'
+      });
+      const receipt = await runtime.executions.start({
+        operationId: '88888888-8888-4888-8888-888888888881',
+        runtimeId: installation.runtimeId,
+        workspaceDirectory: ws,
+        input: { text: 'stream 513-char password' },
+        settings: {
+          roleRevision: 1,
+          scopeId: SCOPE_ID,
+          authSource: 'native_current',
+          model: { providerId: 'openai', modelId: 'gpt-6.2-sol' },
+          instructions: [],
+          skills: [],
+          mcp: []
+        }
+      });
+      expect(receipt.status).toBe('accepted');
+      const snap = await waitFor(
+        () => runtime.executions.observe(receipt.executionId!),
+        (s) => s.state === 'succeeded'
+      );
+      expect(snap.state).toBe('succeeded');
+
+      const page = await runtime.executions.events(receipt.executionId!, 0, 200);
+      const replyText = page.events
+        .filter((e) => e.kind === 'reply.delta')
+        .map((e) => String(e.data.delta ?? ''))
+        .join('');
+      const terminalEvent = page.events.find((e) => e.kind === 'terminal');
+      const terminalText = String(terminalEvent?.data.text ?? '');
+
+      expect(replyText).toBe(`${leadPrefix} [redacted] ${tailSuffix}`);
+      expect(replyText).not.toContain(longPassword);
+      expect(replyText).not.toContain('p9xkkk');
+      expect(terminalText).toBe(`${leadPrefix} [redacted] ${tailSuffix}`);
+      expect(terminalText).not.toContain(longPassword);
+    } finally {
+      await runtime.close();
+      db.close();
+    }
+
+    // 2. Proxy password === 'redacted' across chunk boundaries where a naive tail slice would
+    //    split '[redacted]' in half and re-redact into '[[redacted]]'
+    const emittedChunks: string[] = [];
+    const baseSession = {
+      id: 'sess-atomic-redacted',
+      events: (observer: (evt: unknown) => void) => {
+        // Chunk 1 has length 71 after redaction ('A'*34 + '[redacted] ' + 'B'*26 = 71; keepTail=35 -> splitAt=36),
+        // which in a naive redacted-tail buffer splits '[' from 'redacted] ' and triggers '[[redacted]]' on chunk 2.
+        const chunks = [
+          `${'A'.repeat(34)}redacted ${'B'.repeat(26)}`,
+          ' mid redac',
+          'ted tail'
+        ];
+        chunks.forEach((text, idx) => {
+          observer({
+            kind: 'text_delta',
+            sessionId: 'sess-atomic-redacted',
+            agentPath: [],
+            seq: idx + 1,
+            receivedAt: idx + 1,
+            text
+          });
+        });
+        observer({
+          kind: 'turn_ended',
+          sessionId: 'sess-atomic-redacted',
+          agentPath: [],
+          seq: chunks.length + 1,
+          receivedAt: chunks.length + 1,
+          outcome: { kind: 'completed' }
+        });
+        return () => undefined;
+      },
+      records: () => [],
+      prompt: async () => ({ kind: 'accepted' }),
+      queue: async () => ({ kind: 'accepted' }),
+      abort: async () => ({ kind: 'accepted' }),
+      dispose: async () => undefined
+    } as unknown as Parameters<typeof wrapSessionWithFifoAndRedaction>[0];
+
+    const wrapped = wrapSessionWithFifoAndRedaction(
+      baseSession,
+      undefined,
+      extractProxySensitiveValues({ HTTPS_PROXY: 'http://alice:redacted@127.0.0.1:7897' })
+    );
+    wrapped.events((evt) => {
+      if (evt.kind === 'text_delta') emittedChunks.push(evt.text);
+    });
+
+    // Every emitted chunk must emit '[redacted]' atomically (never split '[redac' / 'ted]')
+    for (const chunk of emittedChunks) {
+      expect(chunk).not.toContain('[[redacted]]');
+      const stripped = chunk.split('[redacted]').join('');
+      expect(stripped).not.toContain('[redac');
+      expect(stripped).not.toContain('cted]');
+    }
+    expect(emittedChunks.join('')).toBe(
+      `${'A'.repeat(34)}[redacted] ${'B'.repeat(26)} mid [redacted] tail`
+    );
+  });
+
+  it('RUX-4A-04: redacts OAR ToolOutputPart other.value subtree as freeform while preserving outer type: other through execution-service projection', async () => {
+    const root = tempDir('workbench-rux4a-postr3-04-');
+    const ws = workspace(root);
+    const proxyPw = 'p9x4_other_secret';
+    const proxyUrl = `http://alice:${proxyPw}@127.0.0.1:7897`;
+
+    const fakeCli = path.join(root, 'fake-cli-other-tool');
+    writeFileSync(fakeCli, '#!/bin/sh\necho "1.6.0"\n', { mode: 0o755 });
+    chmodSync(fakeCli, 0o755);
+
+    const db = new Database(':memory:');
+    for (const migration of runtimeMigrations) {
+      for (const statement of migration.statements) db.exec(statement);
+    }
+
+    const baseHarness = createScriptedOarAdapter({
+      turn: async (turn) => {
+        turn.say('tool done');
+      }
+    });
+    const wrappingAdapter: OarRuntimeAdapter = {
+      ...baseHarness.adapter,
+      openSession: async (kind, installation, options, context) => {
+        const rawSession = await baseHarness.adapter.openSession(kind, installation, options, context);
+        const origEvents = rawSession.events.bind(rawSession);
+        const patchedSession = {
+          ...rawSession,
+          events: (observer: Parameters<typeof rawSession.events>[0], opts?: Parameters<typeof rawSession.events>[1]) =>
+            origEvents((evt) => {
+              if (evt.kind === 'turn_ended') {
+                observer({
+                  kind: 'tool_call_started',
+                  sessionId: evt.sessionId,
+                  agentPath: evt.agentPath,
+                  seq: evt.seq,
+                  receivedAt: evt.receivedAt,
+                  callId: 'call_other_1',
+                  tool: 'custom_tool',
+                  toolName: 'custom_tool'
+                });
+                observer({
+                  kind: 'tool_call_ended',
+                  sessionId: evt.sessionId,
+                  agentPath: evt.agentPath,
+                  seq: evt.seq,
+                  receivedAt: evt.receivedAt,
+                  callId: 'call_other_1',
+                  result: 'ok',
+                  content: [
+                    {
+                      type: 'other',
+                      value: {
+                        status: proxyPw,
+                        nested: {
+                          code: proxyPw,
+                          kind: proxyPw
+                        }
+                      }
+                    }
+                  ]
+                });
+              }
+              observer(evt);
+            }, opts)
+        };
+        return wrapSessionWithFifoAndRedaction(
+          patchedSession,
+          undefined,
+          extractProxySensitiveValues(options.env)
+        );
+      }
+    };
+
+    const runtime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'exec-runtime-other-tool'),
+      secretReader: { async read() { throw new Error('unused'); } },
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      oarAdapter: wrappingAdapter,
+      probeVersion: async () => 'v1.6.0',
+      runtimeEnvironmentOverrides: {
+        antigravity: { HTTPS_PROXY: proxyUrl }
+      }
+    });
+    try {
+      const installation = await runtime.installations.register({
+        executablePath: fakeCli,
+        kind: 'antigravity'
+      });
+      const receipt = await runtime.executions.start({
+        operationId: '88888888-8888-4888-8888-888888888882',
+        runtimeId: installation.runtimeId,
+        workspaceDirectory: ws,
+        input: { text: 'run custom tool' },
+        settings: {
+          roleRevision: 1,
+          scopeId: SCOPE_ID,
+          authSource: 'native_current',
+          model: { providerId: 'google', modelId: 'gemini-4-neon' },
+          instructions: [],
+          skills: [],
+          mcp: []
+        }
+      });
+      expect(receipt.status).toBe('accepted');
+      const snap = await waitFor(
+        () => runtime.executions.observe(receipt.executionId!),
+        (s) => s.state === 'succeeded'
+      );
+      expect(snap.state).toBe('succeeded');
+
+      const page = await runtime.executions.events(receipt.executionId!, 0, 100);
+      const toolResultEvent = page.events.find((e) => e.kind === 'tool.result');
+      expect(toolResultEvent).toBeDefined();
+      const content = toolResultEvent?.data.content as Array<{
+        type?: unknown;
+        value?: { status?: unknown; nested?: { code?: unknown; kind?: unknown } };
+      }>;
+      expect(content[0]?.type).toBe('other');
+      expect(content[0]?.value?.status).toBe('[redacted]');
+      expect(content[0]?.value?.nested?.code).toBe('[redacted]');
+      expect(content[0]?.value?.nested?.kind).toBe('[redacted]');
+      expect(JSON.stringify(page.events)).not.toContain(proxyPw);
+    } finally {
+      await runtime.close();
+      db.close();
+    }
+  });
+
+  it('RUX-4A-05: preserves full multi-delta >9000-byte body in terminal.text without 8192-byte truncation while still redacting secrets', async () => {
+    const root = tempDir('workbench-rux4a-postr3-05-');
+    const ws = workspace(root);
+    const fakeCli = path.join(root, 'fake-cli-long-text');
+    writeFileSync(fakeCli, '#!/bin/sh\necho "1.6.0"\n', { mode: 0o755 });
+    chmodSync(fakeCli, 0o755);
+
+    const db = new Database(':memory:');
+    for (const migration of runtimeMigrations) {
+      for (const statement of migration.statements) db.exec(statement);
+    }
+
+    const chunk1 = `CHUNK1_${'a'.repeat(3200)} via http://bob:sec`;
+    const chunk2 = `ret9@127.0.0.1:7897 CHUNK2_${'b'.repeat(3200)} Bearer tok_live_secret_12345 `;
+    const chunk3 = `CHUNK3_${'c'.repeat(3200)}_FINAL_SUFFIX_OVER_9000`;
+
+    const harness = createScriptedOarAdapter({
+      turn: async (turn) => {
+        turn.say(chunk1);
+        turn.say(chunk2);
+        turn.say(chunk3);
+      }
+    });
+    const runtime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'exec-runtime-long-text'),
+      secretReader: { async read() { throw new Error('unused'); } },
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      oarAdapter: harness.adapter,
+      probeVersion: async () => 'v1.6.0'
+    });
+    try {
+      const installation = await runtime.installations.register({
+        executablePath: fakeCli,
+        kind: 'antigravity'
+      });
+      const receipt = await runtime.executions.start({
+        operationId: '88888888-8888-4888-8888-888888888883',
+        runtimeId: installation.runtimeId,
+        workspaceDirectory: ws,
+        input: { text: 'produce >9000 byte reply' },
+        settings: {
+          roleRevision: 1,
+          scopeId: SCOPE_ID,
+          authSource: 'native_current',
+          model: { providerId: 'google', modelId: 'gemini-4-neon' },
+          instructions: [],
+          skills: [],
+          mcp: []
+        }
+      });
+      expect(receipt.status).toBe('accepted');
+      const snap = await waitFor(
+        () => runtime.executions.observe(receipt.executionId!),
+        (s) => s.state === 'succeeded'
+      );
+      expect(snap.state).toBe('succeeded');
+
+      const page = await runtime.executions.events(receipt.executionId!, 0, 100);
+      const replyText = page.events
+        .filter((e) => e.kind === 'reply.delta')
+        .map((e) => String(e.data.delta ?? ''))
+        .join('');
+      const terminalEvent = page.events.find((e) => e.kind === 'terminal');
+      const terminalText = String(terminalEvent?.data.text ?? '');
+
+      expect(Buffer.byteLength(replyText, 'utf8')).toBeGreaterThan(9_000);
+      expect(replyText).toContain('FINAL_SUFFIX_OVER_9000');
+      expect(replyText).not.toContain('…[truncated]');
+
+      expect(Buffer.byteLength(terminalText, 'utf8')).toBeGreaterThan(9_000);
+      expect(terminalText).toContain('FINAL_SUFFIX_OVER_9000');
+      expect(terminalText).not.toContain('…[truncated]');
+      expect(terminalText).toContain('http://[redacted]@127.0.0.1:7897');
+      expect(terminalText).not.toContain('bob:secret9@');
+      expect(terminalText).not.toContain('tok_live_secret_12345');
+    } finally {
+      await runtime.close();
+      db.close();
+    }
+  });
+});
