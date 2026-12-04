@@ -39,7 +39,11 @@ import {
 import { ChatComposer } from './ChatComposer.js';
 import { ChatProjectTerminalDrawer } from './ChatProjectTerminalDrawer.js';
 import { ChatWorkspaceDrawer } from './ChatWorkspaceDrawer.js';
-import { appendWorkspacePathToDraft, type MountedSkillOption } from './slashCommands.js';
+import {
+  appendWorkspacePathToDraft,
+  extractSkillFrontmatterMetadata,
+  type MountedSkillOption
+} from './slashCommands.js';
 import { TurnActivityTimeline } from './TurnActivityTimeline.js';
 import { TurnSnapshotPanel } from './TurnSnapshotPanel.js';
 import { ChatMarkdown, ChatCopyButton } from './ChatMarkdown.js';
@@ -1624,7 +1628,10 @@ function ChatMessages({
 
               {assistant ? (() => {
                 const turnSnapshot = executionModels[assistant.executionId];
-                const displayModel = turnSnapshot?.reportedModel ?? turnSnapshot?.requestedModel;
+                const verifiedModel = turnSnapshot?.reportedModel;
+                const fallbackRequestedModel =
+                  verifiedModel === undefined ? turnSnapshot?.requestedModel : undefined;
+                const displayModel = verifiedModel ?? fallbackRequestedModel;
                 return (
                 <article className="turn turn--assistant" aria-label="助手回复">
                   <span
@@ -1656,6 +1663,7 @@ function ChatMessages({
                         <span className="assistant-role__model">
                           {displayModel.providerId} / {displayModel.modelId}
                           {displayModel.variant ? ` · ${displayModel.variant}` : ''}
+                          {fallbackRequestedModel !== undefined ? ' · 请求值（未核验）' : ''}
                         </span>
                       ) : null}
                     </p>
@@ -1897,14 +1905,19 @@ function ChatMessages({
   );
 }
 
+const EMPTY_ROLES: readonly RoleSummary[] = [];
+const EMPTY_RUNTIMES: readonly RuntimeInstallation[] = [];
+const EMPTY_RUNTIME_PREFS: Readonly<Record<string, string>> = {};
+const EMPTY_RESOURCES: readonly ResourceSummary[] = [];
+
 export function ChatWorkspace({
   chat,
   role,
-  roles = [],
+  roles = EMPTY_ROLES,
   configs,
-  runtimes = [],
-  runtimePreferences = {},
-  resources = [],
+  runtimes = EMPTY_RUNTIMES,
+  runtimePreferences = EMPTY_RUNTIME_PREFS,
+  resources = EMPTY_RESOURCES,
   onChatChanged,
   onArchive,
   onStartNewChat,
@@ -1918,7 +1931,50 @@ export function ChatWorkspace({
   const [workspaceTab, setWorkspaceTab] = useState<'tree' | 'git'>('tree');
   const [workspaceRefreshToken, setWorkspaceRefreshToken] = useState(0);
   const workspaceToggleRef = useRef<HTMLButtonElement | null>(null);
+  const workspaceMainRef = useRef<HTMLDivElement | null>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [isOverlayViewport, setIsOverlayViewport] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    if (typeof window.matchMedia === 'function') {
+      return window.matchMedia('(max-width: 1119px)').matches;
+    }
+    return window.innerWidth > 0 && window.innerWidth < 1120;
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const mq =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia('(max-width: 1119px)')
+        : null;
+    const update = () => {
+      if (mq) {
+        setIsOverlayViewport(mq.matches);
+      } else {
+        setIsOverlayViewport(window.innerWidth > 0 && window.innerWidth < 1120);
+      }
+    };
+    update();
+    if (mq) {
+      mq.addEventListener?.('change', update);
+      mq.addListener?.(update);
+    }
+    window.addEventListener('resize', update);
+    return () => {
+      if (mq) {
+        mq.removeEventListener?.('change', update);
+        mq.removeListener?.(update);
+      }
+      window.removeEventListener('resize', update);
+    };
+  }, []);
+
+  useEffect(() => {
+    const el = workspaceMainRef.current as (HTMLDivElement & { inert?: boolean }) | null;
+    if (!el) return;
+    el.inert = workspaceDrawerOpen && isOverlayViewport;
+  }, [isOverlayViewport, workspaceDrawerOpen]);
+
   useEffect(() => {
     setTerminalDrawerOpen(false);
     setWorkspaceDrawerOpen(false);
@@ -2309,7 +2365,11 @@ export function ChatWorkspace({
     data.chat.currentExecutionId !== undefined &&
     currentState !== undefined &&
     ['preparing', 'waiting', 'running'].includes(currentState);
-  const [workspaceSummary, setWorkspaceSummary] = useState<ChatWorkspaceSummary | null>(null);
+  const [workspaceRecord, setWorkspaceRecord] = useState<{
+    readonly chatId: string;
+    readonly directory: string | undefined;
+    readonly summary: ChatWorkspaceSummary;
+  } | null>(null);
   const [workspaceSummaryState, setWorkspaceSummaryState] = useState<
     'idle' | 'loading' | 'ready' | 'error'
   >('idle');
@@ -2324,7 +2384,201 @@ export function ChatWorkspace({
     chatId: data.chat.chatId,
     directory: data.chat.directory
   };
+  const effectiveWorkspaceSummary =
+    workspaceRecord !== null &&
+    workspaceRecord.chatId === data.chat.chatId &&
+    workspaceRecord.directory === data.chat.directory
+      ? workspaceRecord.summary
+      : null;
+  const effectiveWorkspaceSummaryRef = useRef<ChatWorkspaceSummary | null>(null);
+  effectiveWorkspaceSummaryRef.current = effectiveWorkspaceSummary;
   const prevRunningRef = useRef(running);
+
+  const authoritativeRole = useMemo(
+    () =>
+      roles.find((item) => item.roleId === data.chat.roleId) ??
+      (role?.roleId === data.chat.roleId ? role : undefined),
+    [data.chat.roleId, role, roles]
+  );
+  const authoritativeActiveRuntime = useMemo(() => {
+    const config = configs.find(
+      (item) => item.runtimeConfigId === authoritativeRole?.runtimeConfigId
+    );
+    if (!config?.runtimeId) return undefined;
+    return runtimes.find((item) => item.runtimeId === config.runtimeId);
+  }, [authoritativeRole?.runtimeConfigId, configs, runtimes]);
+
+  const runtimeSupportsMountedSkills = useMemo(() => {
+    if (
+      authoritativeRole === undefined ||
+      authoritativeRole.archived ||
+      !authoritativeRole.runnable ||
+      authoritativeActiveRuntime === undefined
+    ) {
+      return false;
+    }
+    const resourcesCap = authoritativeActiveRuntime.capabilities.resources;
+    if (resourcesCap?.status !== 'supported') return false;
+    const constraints = resourcesCap.constraints ?? {};
+    if (constraints.mcpServerCredentialsRefused === true) return false;
+    if (constraints.appendSystemPromptRefused === true) return false;
+    return (
+      Array.isArray(constraints.mcpTransports) && constraints.mcpTransports.includes('http')
+    );
+  }, [authoritativeActiveRuntime, authoritativeRole]);
+
+  const skillCatalogSnapshotKey = useMemo(() => {
+    if (!authoritativeRole) return '';
+    const pinIds = new Set(authoritativeRole.resources.map((item) => item.resourceId));
+    return resources
+      .filter((item) => pinIds.has(item.resourceId))
+      .map(
+        (item) =>
+          `${item.resourceId}@${item.revision}:${item.kind ?? ''}:${item.archived ? '1' : '0'}:${item.runnable ? '1' : '0'}`
+      )
+      .sort()
+      .join(',');
+  }, [authoritativeRole, resources]);
+
+  const skillContextKey = useMemo(() => {
+    if (!runtimeSupportsMountedSkills || !authoritativeRole) return null;
+    const pinsKey = authoritativeRole.resources
+      .map((item) => `${item.resourceId}@${item.revision}`)
+      .join('|');
+    return `${authoritativeRole.roleId}#${authoritativeRole.revision}::${pinsKey}::${skillCatalogSnapshotKey}`;
+  }, [authoritativeRole, runtimeSupportsMountedSkills, skillCatalogSnapshotKey]);
+
+  const latestAuthoritativeRoleRef = useRef(authoritativeRole);
+  latestAuthoritativeRoleRef.current = authoritativeRole;
+  const latestResourcesRef = useRef(resources);
+  latestResourcesRef.current = resources;
+
+  const [mountedSkillsRecord, setMountedSkillsRecord] = useState<{
+    readonly contextKey: string;
+    readonly skills: readonly MountedSkillOption[];
+  } | null>(null);
+  const verifiedSkillCacheRef = useRef<Map<string, MountedSkillOption | 'non_skill'>>(new Map());
+
+  useEffect(() => {
+    const roleSnapshot = latestAuthoritativeRoleRef.current;
+    if (skillContextKey === null || !roleSnapshot) {
+      setMountedSkillsRecord((prev) => (prev === null ? prev : null));
+      return;
+    }
+    if (roleSnapshot.resources.length === 0) {
+      setMountedSkillsRecord((prev) =>
+        prev !== null && prev.contextKey === skillContextKey && prev.skills.length === 0
+          ? prev
+          : { contextKey: skillContextKey, skills: [] }
+      );
+      return;
+    }
+
+    const controller = new AbortController();
+    let cancelled = false;
+    const roleId = roleSnapshot.roleId;
+    const pins = roleSnapshot.resources;
+    const resourcesSnapshot = latestResourcesRef.current;
+    const contextKeySnapshot = skillContextKey;
+
+    void (async () => {
+      const resolved: MountedSkillOption[] = [];
+      const seenResourceIds = new Set<string>();
+      for (const pin of pins) {
+        if (cancelled || controller.signal.aborted) return;
+        if (seenResourceIds.has(pin.resourceId)) continue;
+        seenResourceIds.add(pin.resourceId);
+
+        const cacheKey = `${roleId}\0${pin.resourceId}\0${pin.revision}`;
+        const catalogLatest = resourcesSnapshot.find((item) => item.resourceId === pin.resourceId);
+        if (catalogLatest && catalogLatest.kind !== undefined && catalogLatest.kind !== 'skill') {
+          verifiedSkillCacheRef.current.set(cacheKey, 'non_skill');
+          continue;
+        }
+        if (catalogLatest && (catalogLatest.archived || !catalogLatest.runnable)) {
+          verifiedSkillCacheRef.current.delete(cacheKey);
+          continue;
+        }
+
+        const cached = verifiedSkillCacheRef.current.get(cacheKey);
+        if (cached === 'non_skill') continue;
+        if (cached !== undefined) {
+          resolved.push(cached);
+          continue;
+        }
+
+        try {
+          const [pinnedResource, pkg] = await Promise.all([
+            chatApi.getResource(pin.resourceId, pin.revision, controller.signal),
+            chatApi.getSkillPackage(pin.resourceId, pin.revision, roleId, controller.signal)
+          ]);
+          if (cancelled || controller.signal.aborted) return;
+
+          if (pinnedResource.kind !== 'skill') {
+            verifiedSkillCacheRef.current.set(cacheKey, 'non_skill');
+            continue;
+          }
+          const ownership = pinnedResource.ownership;
+          const ownershipAllowed =
+            ownership === undefined ||
+            ownership.kind === 'shared' ||
+            (ownership.kind === 'role' && ownership.roleId === roleId);
+          if (
+            pinnedResource.archived ||
+            !pinnedResource.runnable ||
+            pinnedResource.name.trim() === '' ||
+            !ownershipAllowed
+          ) {
+            continue;
+          }
+          const skillMdFile = pkg?.files.find(
+            (file) => file.path === 'SKILL.md' && file.encoding === 'utf8'
+          );
+          if (!skillMdFile) {
+            continue;
+          }
+          const meta = extractSkillFrontmatterMetadata(skillMdFile.content, pinnedResource.name);
+          const option: MountedSkillOption = {
+            resourceId: pinnedResource.resourceId,
+            name: meta.name,
+            description: meta.description,
+            displayName: pinnedResource.name
+          };
+          verifiedSkillCacheRef.current.set(cacheKey, option);
+          resolved.push(option);
+        } catch {
+          // Ignore unverified / unmocked package errors silently; never show unverified names.
+        }
+      }
+
+      if (cancelled || controller.signal.aborted) return;
+      const seenRegisteredNames = new Set<string>();
+      for (const skill of resolved) {
+        if (seenRegisteredNames.has(skill.name)) {
+          setMountedSkillsRecord((prev) =>
+            prev !== null && prev.contextKey === contextKeySnapshot && prev.skills.length === 0
+              ? prev
+              : { contextKey: contextKeySnapshot, skills: [] }
+          );
+          return;
+        }
+        seenRegisteredNames.add(skill.name);
+      }
+      setMountedSkillsRecord({ contextKey: contextKeySnapshot, skills: resolved });
+    })();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [skillContextKey]);
+
+  const authoritativeMountedSkills =
+    skillContextKey !== null &&
+    mountedSkillsRecord !== null &&
+    mountedSkillsRecord.contextKey === skillContextKey
+      ? mountedSkillsRecord.skills
+      : [];
 
   const fetchWorkspaceSummary = useCallback(async () => {
     const targetChatId = data.chat.chatId;
@@ -2334,14 +2588,18 @@ export function ChatWorkspace({
     workspaceSummaryAbortRef.current = null;
 
     if (targetDir === undefined) {
-      setWorkspaceSummary({
+      setWorkspaceRecord({
         chatId: targetChatId,
-        status: 'no_directory',
-        workspaceDirectory: null,
-        directoryName: null,
-        projectContextAuthorized: false,
-        isGitRepo: false,
-        git: null
+        directory: undefined,
+        summary: {
+          chatId: targetChatId,
+          status: 'no_directory',
+          workspaceDirectory: null,
+          directoryName: null,
+          projectContextAuthorized: false,
+          isGitRepo: false,
+          git: null
+        }
       });
       setWorkspaceSummaryState('ready');
       setWorkspaceSummaryError(null);
@@ -2349,7 +2607,7 @@ export function ChatWorkspace({
     }
 
     if (!isWorkspaceUuid(targetChatId)) {
-      setWorkspaceSummary(null);
+      setWorkspaceRecord(null);
       setWorkspaceSummaryState('idle');
       setWorkspaceSummaryError(null);
       return;
@@ -2370,14 +2628,19 @@ export function ChatWorkspace({
       ) {
         return;
       }
-      setWorkspaceSummary(result);
+      setWorkspaceRecord({
+        chatId: targetChatId,
+        directory: targetDir,
+        summary: result
+      });
       setWorkspaceSummaryState('ready');
       setWorkspaceSummaryError(null);
     } catch (error) {
       if (
         controller.signal.aborted ||
         seq !== workspaceSummarySeqRef.current ||
-        targetChatId !== workspaceLatestContextRef.current.chatId
+        targetChatId !== workspaceLatestContextRef.current.chatId ||
+        targetDir !== workspaceLatestContextRef.current.directory
       ) {
         return;
       }
@@ -2420,22 +2683,41 @@ export function ChatWorkspace({
 
   const insertPathFromDrawer = useCallback(
     (relativePath: string) => {
-      const currentText = loadChatDraft(chat.chatId).text;
+      const currentSummary = effectiveWorkspaceSummaryRef.current;
+      if (
+        currentSummary === null ||
+        currentSummary.status !== 'ready' ||
+        currentSummary.chatId !== workspaceLatestContextRef.current.chatId
+      ) {
+        return;
+      }
+      const targetChatId = currentSummary.chatId;
+      const currentText = loadChatDraft(targetChatId).text;
       const nextText = appendWorkspacePathToDraft(currentText, relativePath);
-      const floor = getPendingSubmission(chat.chatId)?.draftRevision ?? 0;
-      const stored = updateChatDraft(chat.chatId, nextText, undefined, floor);
+      const floor = getPendingSubmission(targetChatId)?.draftRevision ?? 0;
+      const stored = updateChatDraft(targetChatId, nextText, undefined, floor);
       draftRevisionRef.current = stored.revision;
       setDraft(nextText);
-      setDraftUnsaved(!isChatDraftPersisted(chat.chatId));
+      setDraftUnsaved(!isChatDraftPersisted(targetChatId));
       if (sendError) setSendError(null);
       composerTextareaRef.current?.focus();
     },
-    [chat.chatId, sendError]
+    [sendError]
   );
 
   const addProjectRefFromDrawer = useCallback(
     (relativePath: string) => {
-      const current = loadChatDraft(chat.chatId);
+      const currentSummary = effectiveWorkspaceSummaryRef.current;
+      if (
+        currentSummary === null ||
+        currentSummary.status !== 'ready' ||
+        !currentSummary.projectContextAuthorized ||
+        currentSummary.chatId !== workspaceLatestContextRef.current.chatId
+      ) {
+        return;
+      }
+      const targetChatId = currentSummary.chatId;
+      const current = loadChatDraft(targetChatId);
       if (current.projectRefs.length >= 20) return;
       if (
         current.projectRefs.some(
@@ -2451,19 +2733,19 @@ export function ChatWorkspace({
         ...current.projectRefs,
         { relativePath }
       ];
-      const floor = getPendingSubmission(chat.chatId)?.draftRevision ?? 0;
+      const floor = getPendingSubmission(targetChatId)?.draftRevision ?? 0;
       const stored = updateChatDraft(
-        chat.chatId,
+        targetChatId,
         current.text,
         nextRefs,
         floor
       );
       draftRevisionRef.current = stored.revision;
       setDraftRefs(nextRefs);
-      setDraftUnsaved(!isChatDraftPersisted(chat.chatId));
+      setDraftUnsaved(!isChatDraftPersisted(targetChatId));
       if (sendError) setSendError(null);
     },
-    [chat.chatId, sendError]
+    [sendError]
   );
   const unknown = currentState === 'unknown' || timeline.hasUnknown;
   const archived = data.chat.status === 'archived';
@@ -5722,25 +6004,25 @@ export function ChatWorkspace({
             <span>{thinkingLabel(data.chat, role, configs)}</span>
             <span>当前目录：{data.chat.directory ?? '未关联项目目录'}</span>
           </p>
-          {workspaceSummary?.isGitRepo && workspaceSummary.git ? (
+          {effectiveWorkspaceSummary?.isGitRepo && effectiveWorkspaceSummary.git ? (
             <div className="chat-header__git" aria-label="Git 仓库状态">
               <span className="chat-git-pill">
                 <GitBranch size={12} aria-hidden="true" />
-                {headerGitBranchLabel(workspaceSummary.git)}
+                {headerGitBranchLabel(effectiveWorkspaceSummary.git)}
               </span>
-              {workspaceSummary.git.isWorktree ? (
+              {effectiveWorkspaceSummary.git.isWorktree ? (
                 <span
                   className="chat-git-pill chat-git-pill--worktree"
-                  title={`独立 Git Worktree · 主仓库：${workspaceSummary.git.repoRoot}`}
+                  title={`独立 Git Worktree · 主仓库：${effectiveWorkspaceSummary.git.repoRoot}`}
                 >
                   worktree
                 </span>
               ) : null}
-              {!workspaceSummary.git.statusAvailable ? (
+              {!effectiveWorkspaceSummary.git.statusAvailable ? (
                 <span className="chat-git-pill chat-git-pill--muted">状态暂不可用</span>
-              ) : workspaceSummary.git.dirtySummary.total > 0 ? (
+              ) : effectiveWorkspaceSummary.git.dirtySummary.total > 0 ? (
                 <span className="chat-git-pill chat-git-pill--dirty">
-                  {workspaceSummary.git.dirtySummary.total} 项变更
+                  {effectiveWorkspaceSummary.git.dirtySummary.total} 项变更
                 </span>
               ) : (
                 <span className="chat-git-pill chat-git-pill--clean">工作区干净</span>
@@ -6226,7 +6508,11 @@ export function ChatWorkspace({
           workspaceDrawerOpen ? ' chat-workspace-body--drawer-open' : ''
         }`}
       >
-        <div className="chat-workspace-main">
+        <div
+          ref={workspaceMainRef}
+          className="chat-workspace-main"
+          inert={workspaceDrawerOpen && isOverlayViewport ? true : undefined}
+        >
           <ChatMessages
             chat={data.chat}
             records={visibleRecords}
@@ -6262,7 +6548,7 @@ export function ChatWorkspace({
             projectRefs={draftRefs}
             onProjectRefsChange={updateProjectRefs}
             projectContext={projectContext}
-            mountedSkills={mountedSkills}
+            mountedSkills={authoritativeMountedSkills}
             onOpenSettings={
               roleSwitchIntent === null && !roleSwitchBusy
                 ? () => setSettingsOpen(true)
@@ -6327,10 +6613,11 @@ export function ChatWorkspace({
         <ChatWorkspaceDrawer
           chatId={data.chat.chatId}
           chatDirectory={data.chat.directory}
-          workspaceSummary={workspaceSummary}
+          workspaceSummary={effectiveWorkspaceSummary}
           summaryState={workspaceSummaryState}
           summaryError={workspaceSummaryError}
           open={workspaceDrawerOpen}
+          isOverlay={isOverlayViewport}
           activeTab={workspaceTab}
           onTabChange={setWorkspaceTab}
           onRefresh={handleRefreshWorkspace}

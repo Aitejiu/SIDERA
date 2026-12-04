@@ -232,17 +232,18 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
     expect(payload.git.statusReasonCode).toBeUndefined();
     expect(payload.git.changedFiles).toEqual(
       expect.arrayContaining([
-        { path: 'keep.txt', status: 'modified', staged: true, unstaged: true },
-        { path: 'staged-add.txt', status: 'added', staged: true, unstaged: false },
-        { path: 'remove.txt', status: 'deleted', staged: false, unstaged: true },
+        { path: 'keep.txt', status: 'modified', staged: true, unstaged: true, referenceable: false },
+        { path: 'staged-add.txt', status: 'added', staged: true, unstaged: false, referenceable: false },
+        { path: 'remove.txt', status: 'deleted', staged: false, unstaged: true, referenceable: false },
         {
           path: 'src/new name.ts',
           status: 'renamed',
           staged: true,
           unstaged: false,
+          referenceable: false,
           originalPath: 'src/old name.ts'
         },
-        { path: 'new untracked.txt', status: 'untracked', staged: false, unstaged: false }
+        { path: 'new untracked.txt', status: 'untracked', staged: false, unstaged: false, referenceable: false }
       ])
     );
   });
@@ -380,21 +381,23 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
     expect(ws.git.changedFilesTruncated).toBe(true);
     expect(ws.git.changedFiles).toEqual(
       expect.arrayContaining([
-        { path: 'keep.ts', status: 'modified', staged: false, unstaged: true },
+        { path: 'keep.ts', status: 'modified', staged: false, unstaged: true, referenceable: false },
         {
           path: 'renamed.ts',
           status: 'renamed',
           staged: true,
           unstaged: false,
+          referenceable: false,
           originalPath: 'old.ts'
         },
         {
           path: 'moved-in.ts',
           status: 'renamed',
           staged: true,
-          unstaged: false
+          unstaged: false,
+          referenceable: false
         },
-        { path: 'new.ts', status: 'untracked', staged: false, unstaged: false }
+        { path: 'new.ts', status: 'untracked', staged: false, unstaged: false, referenceable: false }
       ])
     );
     const movedInEntry = ws.git.changedFiles.find(
@@ -2456,5 +2459,109 @@ if (args.includes('status')) {
       if (prevTmpdir === undefined) delete process.env.TMPDIR;
       else process.env.TMPDIR = prevTmpdir;
     }
+  });
+
+  it('computes authoritative single-file referenceable across Git changedFiles and tree entries matching projectRefs eligibility (CWUX2-04)', async () => {
+    const root = createTempDir();
+    const repoDir = path.join(root, 'authorized-repo');
+    const outsideDir = path.join(root, 'outside-symlink-target');
+    const symlinkSubTarget = path.join(root, 'symlink-sub-target');
+    mkdirSync(outsideDir, { recursive: true });
+    mkdirSync(symlinkSubTarget, { recursive: true });
+    writeFileSync(path.join(outsideDir, 'secret.txt'), 'secret-outside\n');
+    writeFileSync(path.join(symlinkSubTarget, 'inside.txt'), 'inside-symlink-dir\n');
+
+    initGitRepo(repoDir, 'main');
+    writeFileSync(path.join(repoDir, 'deleted.txt'), 'will be deleted\n');
+    writeFileSync(path.join(repoDir, 'ok.txt'), 'base\n');
+    runGit(repoDir, ['add', '.']);
+    runGit(repoDir, ['commit', '-m', 'init']);
+
+    // Mutate workspace entries covering every eligibility boundary
+    writeFileSync(path.join(repoDir, 'ok.txt'), 'valid utf-8 text\n');
+    writeFileSync(path.join(repoDir, 'exact-256k.txt'), Buffer.alloc(256 * 1024, 0x61));
+    writeFileSync(path.join(repoDir, 'over-256k.txt'), Buffer.alloc(256 * 1024 + 1, 0x61));
+    writeFileSync(path.join(repoDir, 'nul-binary.bin'), Buffer.from([0x61, 0x00, 0x62]));
+    writeFileSync(path.join(repoDir, 'bad-utf8.bin'), Buffer.from([0xff, 0xfe, 0x80]));
+    rmSync(path.join(repoDir, 'deleted.txt'));
+    symlinkSync(path.join(outsideDir, 'secret.txt'), path.join(repoDir, 'link-file.txt'));
+    symlinkSync(symlinkSubTarget, path.join(repoDir, 'link-dir'), 'dir');
+
+    const { app, roleId } = await createTestApp(path.join(root, 'data-auth'), {
+      projectRoots: [repoDir]
+    });
+    const chat = await app.modules.chat.service.create({ roleId, directory: repoDir });
+
+    const wsRes = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${chat.chatId}/workspace`
+    });
+    expect(wsRes.statusCode).toBe(200);
+    const ws = wsRes.json().data;
+    expect(ws.projectContextAuthorized).toBe(true);
+    const gitByPath = new Map(
+      (ws.git.changedFiles as Array<{ path: string; status: string; referenceable: boolean }>).map(
+        (f) => [f.path, f]
+      )
+    );
+    expect(gitByPath.get('ok.txt')).toMatchObject({ status: 'modified', referenceable: true });
+    expect(gitByPath.get('exact-256k.txt')).toMatchObject({ status: 'untracked', referenceable: true });
+    expect(gitByPath.get('over-256k.txt')).toMatchObject({ status: 'untracked', referenceable: false });
+    expect(gitByPath.get('nul-binary.bin')).toMatchObject({ status: 'untracked', referenceable: false });
+    expect(gitByPath.get('bad-utf8.bin')).toMatchObject({ status: 'untracked', referenceable: false });
+    expect(gitByPath.get('deleted.txt')).toMatchObject({ status: 'deleted', referenceable: false });
+    expect(gitByPath.get('link-file.txt')).toMatchObject({ status: 'untracked', referenceable: false });
+    if (gitByPath.has('link-dir')) {
+      expect(gitByPath.get('link-dir')).toMatchObject({ referenceable: false });
+    }
+    if (gitByPath.has('link-dir/inside.txt')) {
+      expect(gitByPath.get('link-dir/inside.txt')).toMatchObject({ referenceable: false });
+    }
+
+    const treeRes = await app.app.inject({
+      method: 'GET',
+      url: `/api/chats/${chat.chatId}/workspace/tree`
+    });
+    expect(treeRes.statusCode).toBe(200);
+    const treeByPath = new Map(
+      (treeRes.json().data.entries as Array<{ path: string; kind: string; referenceable: boolean }>).map(
+        (e) => [e.path, e]
+      )
+    );
+    expect(treeByPath.get('ok.txt')).toMatchObject({ kind: 'file', referenceable: true });
+    expect(treeByPath.get('exact-256k.txt')).toMatchObject({ kind: 'file', referenceable: true });
+    expect(treeByPath.get('over-256k.txt')).toMatchObject({ kind: 'file', referenceable: false });
+    expect(treeByPath.get('nul-binary.bin')).toMatchObject({ kind: 'file', referenceable: false });
+    expect(treeByPath.get('bad-utf8.bin')).toMatchObject({ kind: 'file', referenceable: false });
+    expect(treeByPath.get('link-file.txt')).toMatchObject({ kind: 'symlink', referenceable: false });
+    expect(treeByPath.get('link-dir')).toMatchObject({ kind: 'symlink', referenceable: false });
+
+    // Without WORKBENCH_PROJECT_ROOT -> all entries and changedFiles must report referenceable=false
+    const { app: unauthApp, roleId: unauthRole } = await createTestApp(path.join(root, 'data-unauth'));
+    const unauthChat = await unauthApp.modules.chat.service.create({
+      roleId: unauthRole,
+      directory: repoDir
+    });
+    const unauthWs = await unauthApp.app.inject({
+      method: 'GET',
+      url: `/api/chats/${unauthChat.chatId}/workspace`
+    });
+    expect(unauthWs.statusCode).toBe(200);
+    expect(unauthWs.json().data.projectContextAuthorized).toBe(false);
+    expect(
+      (unauthWs.json().data.git.changedFiles as Array<{ referenceable: boolean }>).every(
+        (f) => f.referenceable === false
+      )
+    ).toBe(true);
+    const unauthTree = await unauthApp.app.inject({
+      method: 'GET',
+      url: `/api/chats/${unauthChat.chatId}/workspace/tree`
+    });
+    expect(unauthTree.statusCode).toBe(200);
+    expect(
+      (unauthTree.json().data.entries as Array<{ referenceable: boolean }>).every(
+        (e) => e.referenceable === false
+      )
+    ).toBe(true);
   });
 });

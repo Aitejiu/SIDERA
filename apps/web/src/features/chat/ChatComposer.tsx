@@ -983,16 +983,26 @@ export function ChatComposer({
               className={`composer__ref-toggle${slashMenuOpen ? ' is-active' : ''}`}
               aria-label="斜杠命令"
               aria-expanded={slashMenuOpen}
-              title="打开 / 斜杠命令与已挂载技能菜单"
-              disabled={disabled}
+              title={
+                value !== '' && slashQuery === null
+                  ? '草稿为空时可快捷打开斜杠命令；也可在空行首输入 /'
+                  : '打开 / 斜杠命令与已挂载技能菜单'
+              }
+              disabled={disabled || (value !== '' && slashQuery === null)}
               onClick={() => {
-                if (value.trim() === '/') {
+                if (value !== '' && slashQuery === null) {
+                  return;
+                }
+                if (value === '') {
+                  handleValueChange('/');
+                  setSlashDismissed(false);
+                } else if (value.trim() === '/') {
                   handleValueChange('');
+                  setSlashDismissed(false);
                 } else if (slashMenuOpen) {
                   setSlashDismissed(true);
                   setActiveSlashIndex(-1);
                 } else {
-                  handleValueChange('/');
                   setSlashDismissed(false);
                 }
                 textareaRef.current?.focus();

@@ -713,9 +713,10 @@ export const chatApi = {
     ),
   createResource: (draft: ResourceDraftInput) =>
     request<ResourceSummary>('/api/resources', { method: 'POST' }, draft),
-  getResource: (resourceId: string, revision?: number) =>
+  getResource: (resourceId: string, revision?: number, signal?: AbortSignal) =>
     request<ResourceSummary>(
-      `/api/resources/${encodeURIComponent(resourceId)}${revision === undefined ? '' : `?revision=${revision}`}`
+      `/api/resources/${encodeURIComponent(resourceId)}${revision === undefined ? '' : `?revision=${revision}`}`,
+      signal ? { signal } : undefined
     ),
   archiveResource: (resourceId: string, expectedRevision: number) =>
     request<ResourceSummary>(
@@ -723,11 +724,17 @@ export const chatApi = {
       { method: 'POST' },
       { expectedRevision }
     ),
-  getSkillPackage: (resourceId: string, revision: number, roleId?: string) => {
+  getSkillPackage: (
+    resourceId: string,
+    revision: number,
+    roleId?: string,
+    signal?: AbortSignal
+  ) => {
     const query = new URLSearchParams({ revision: String(revision) });
     if (roleId !== undefined) query.set('roleId', roleId);
     return request<SkillPackageRead>(
-      `/api/resources/${encodeURIComponent(resourceId)}/package?${query.toString()}`
+      `/api/resources/${encodeURIComponent(resourceId)}/package?${query.toString()}`,
+      signal ? { signal } : undefined
     );
   },
   saveSkillPackage: (

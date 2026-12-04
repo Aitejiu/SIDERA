@@ -950,6 +950,7 @@ export interface ChatWorkspaceChangedFile {
   readonly staged: boolean;
   readonly unstaged: boolean;
   readonly originalPath?: string;
+  readonly referenceable: boolean;
 }
 
 export type ChatWorkspaceGitStatusReasonCode =

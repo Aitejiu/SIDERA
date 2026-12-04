@@ -313,7 +313,7 @@ function classifySingleTool(tool: TraceTool): SemanticToolStep {
   }
 
   return {
-    key: tool.toolCallId ?? tool.key,
+    key: tool.key,
     tool,
     category,
     categoryLabel: CATEGORY_LABELS[category],

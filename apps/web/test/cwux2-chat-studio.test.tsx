@@ -10,12 +10,13 @@ import { summarizeTurnActivity } from '../src/features/chat/activitySummary.js';
 import {
   appendWorkspacePathToDraft,
   buildSlashCommandItems,
+  extractSkillFrontmatterMetadata,
   extractSlashMenuQuery,
-  filterSlashCommands,
-  type MountedSkillOption
+  filterSlashCommands
 } from '../src/features/chat/slashCommands.js';
 import type { ExecutionTrace, TracePreview, TraceTool } from '../src/features/chat/trace.js';
 import type {
+  ChatInput,
   ChatProjectRef,
   ChatRecord,
   ChatSummary,
@@ -34,6 +35,8 @@ const chatApiMock = vi.hoisted(() => ({
   getProjectContext: vi.fn(),
   getDirectorySuggestions: vi.fn(),
   getExecution: vi.fn(),
+  getResource: vi.fn(),
+  getSkillPackage: vi.fn(),
   getChatWorkspace: vi.fn(),
   getChatWorkspaceTree: vi.fn(),
   runLocalCommand: vi.fn(),
@@ -53,11 +56,19 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
       getProjectContext: chatApiMock.getProjectContext,
       getDirectorySuggestions: chatApiMock.getDirectorySuggestions,
       getExecution: chatApiMock.getExecution,
+      getResource: chatApiMock.getResource,
+      getSkillPackage: chatApiMock.getSkillPackage,
       getChatWorkspace: chatApiMock.getChatWorkspace,
       getChatWorkspaceTree: chatApiMock.getChatWorkspaceTree,
       runLocalCommand: chatApiMock.runLocalCommand,
       submitInput: chatApiMock.submitInput,
       listInteractiveTerminals: chatApiMock.listInteractiveTerminals
+    },
+    listAllInputs: (chatId: string, signal?: AbortSignal) =>
+      chatApiMock.listInputs(chatId, 0, 200, signal),
+    listAllRecords: async (chatId: string, signal?: AbortSignal) => {
+      const page = await chatApiMock.getRecords(chatId, 0, 200, signal);
+      return page.records;
     }
   };
 });
@@ -168,7 +179,10 @@ const CODEX_RUNTIME: RuntimeInstallation = {
   executablePath: '/usr/local/bin/codex',
   version: '0.50.0',
   capabilities: {
-    resources: { status: 'supported' },
+    resources: {
+      status: 'supported',
+      constraints: { mcpTransports: ['http'] }
+    },
     execution: { status: 'supported' }
   },
   registeredAt: '2026-12-05T00:00:00.000Z'
@@ -182,7 +196,7 @@ const AGY_RUNTIME: RuntimeInstallation = {
   capabilities: {
     resources: {
       status: 'supported',
-      constraints: { mcpServerCredentialsRefused: true }
+      constraints: { mcpServerCredentialsRefused: true, mcpTransports: ['http'] }
     },
     execution: { status: 'supported' }
   },
@@ -247,10 +261,29 @@ function makeChat(overrides: Partial<ChatSummary> = {}): ChatSummary {
   };
 }
 
+function setViewportState(width: number, overlayMatches: boolean) {
+  Object.defineProperty(window, 'innerWidth', {
+    configurable: true,
+    writable: true,
+    value: width
+  });
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    matches: query.includes('1119px') ? overlayMatches : false,
+    media: query,
+    onchange: null,
+    addListener: vi.fn(),
+    removeListener: vi.fn(),
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+    dispatchEvent: vi.fn()
+  }));
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   sessionStorage.clear();
   vi.stubGlobal('EventSource', FakeEventSource);
+  setViewportState(1280, false);
   Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
     configurable: true,
     value: vi.fn()
@@ -266,6 +299,11 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  Object.defineProperty(window, 'innerWidth', {
+    configurable: true,
+    writable: true,
+    value: 1024
+  });
 });
 
 describe('CWUX-2 pure activitySummary & TurnActivityTimeline', () => {
@@ -665,13 +703,14 @@ describe('CWUX-2 slashCommands & ChatComposer integration', () => {
 
 describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime skills gate, and race safety', () => {
   function setupChatDataMocks(chat: ChatSummary, options: {
+    readonly inputs?: readonly ChatInput[];
     readonly records?: readonly ChatRecord[];
   } = {}) {
     chatApiMock.getChat.mockResolvedValue(chat);
-    chatApiMock.listInputs.mockResolvedValue([]);
+    chatApiMock.listInputs.mockResolvedValue(options.inputs ?? []);
     chatApiMock.getRecords.mockResolvedValue({
       records: options.records ?? [],
-      nextAfterSequence: 0,
+      nextSequence: options.records?.at(-1)?.sequence ?? 0,
       hasMore: false
     });
     chatApiMock.getProjectContext.mockResolvedValue({
@@ -742,8 +781,8 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
           total: 2
         },
         changedFiles: [
-          { path: 'src/index.ts', status: 'modified', staged: false, unstaged: true },
-          { path: 'notes.txt', status: 'untracked', staged: false, unstaged: false }
+          { path: 'src/index.ts', status: 'modified', staged: false, unstaged: true, referenceable: true },
+          { path: 'notes.txt', status: 'untracked', staged: false, unstaged: false, referenceable: true }
         ],
         changedFilesTruncated: false
       }
@@ -827,6 +866,27 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     chatApiMock.getChatWorkspaceTree.mockImplementation(
       async (_chatId: string, relPath: string) => (relPath === 'src' ? srcTree : rootTree)
     );
+    chatApiMock.getResource.mockImplementation(async (resourceId: string) => {
+      const found = RESOURCES_FIXTURE.find((item) => item.resourceId === resourceId);
+      if (!found) throw new Error(`Missing resource ${resourceId}`);
+      return found;
+    });
+    chatApiMock.getSkillPackage.mockResolvedValue({
+      manifest: {
+        format: 'workbench-skill-v1',
+        root: 'SKILL.md',
+        files: [{ path: 'SKILL.md', size: 80, sha256: 'abc' }],
+        totalBytes: 80,
+        packageHash: 'pkg-1'
+      },
+      files: [
+        {
+          path: 'SKILL.md',
+          encoding: 'utf8',
+          content: '---\nname: code-review\ndescription: "独立只读代码与 spec 审查"\n---\n\n# Review\n'
+        }
+      ]
+    });
 
     const { rerender } = render(
       <ChatWorkspace
@@ -852,9 +912,11 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     // Zero tree fetch while drawer is closed
     expect(chatApiMock.getChatWorkspaceTree).not.toHaveBeenCalled();
 
-    // Runtime gate: Codex supports skill -> /skill:code-review visible in slash menu
+    // Runtime gate: Codex supports skill -> /skill:code-review visible once pinned package resolves
     await user.click(screen.getByRole('button', { name: '斜杠命令' }));
-    expect(screen.getByRole('option', { name: /\/skill:code-review/ })).toBeVisible();
+    await waitFor(() => {
+      expect(screen.getByRole('option', { name: /\/skill:code-review/ })).toBeVisible();
+    });
     expect(screen.queryByRole('option', { name: /\/skill:old-archived-skill/ })).toBeNull();
     fireEvent.change(screen.getByLabelText('给 前端工程师 发消息'), { target: { value: '' } });
 
@@ -901,7 +963,7 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
       <ChatWorkspace
         chat={settledChat}
         role={{ ...BASE_ROLE, runtimeConfigId: 'rc-agy' }}
-        roles={[BASE_ROLE]}
+        roles={[{ ...BASE_ROLE, runtimeConfigId: 'rc-agy' }]}
         configs={[CODEX_CONFIG, AGY_CONFIG]}
         runtimes={[CODEX_RUNTIME, AGY_RUNTIME]}
         resources={RESOURCES_FIXTURE}
@@ -1033,5 +1095,623 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     expect(within(drawer).queryByRole('button', { name: /@ 引用/ })).toBeNull();
     expect(within(drawer).getByText(/可在启动服务时配置/)).toBeVisible();
     expect(within(drawer).getByText('WORKBENCH_PROJECT_ROOT')).toBeVisible();
+  });
+
+  it('protects non-empty ordinary drafts from toolbar / 命令 click and toggles dismissed slash query safely (CWUX2-01)', async () => {
+    const user = userEvent.setup();
+    render(
+      <ChatComposer
+        value="请保留这段已编辑正文"
+        onChange={vi.fn()}
+        projectRefs={[]}
+        onProjectRefsChange={vi.fn()}
+        projectContext={{ chatId: VALID_UUID_1, authorized: true }}
+        mountedSkills={[]}
+        directorySuggestions={[]}
+        directorySuggestionsState="idle"
+        directorySuggestionContext={`${VALID_UUID_1}\u0000`}
+        draftUnsaved={true}
+        attachments={[]}
+        onFiles={vi.fn()}
+        onRemoveAttachment={vi.fn()}
+        onCheckAttachment={vi.fn()}
+        onRetryAttachment={vi.fn()}
+        onSend={vi.fn().mockResolvedValue(undefined)}
+        onSendOrdinary={vi.fn().mockResolvedValue(undefined)}
+        onStop={vi.fn().mockResolvedValue(undefined)}
+        sending={false}
+        stopping={false}
+        running={false}
+        disabled={false}
+        error={null}
+        blockedReason={null}
+        roleName="代码助手"
+      />
+    );
+    const slashBtn = screen.getByRole('button', { name: '斜杠命令' });
+    expect(slashBtn).toBeDisabled();
+    await user.click(slashBtn);
+    expect((screen.getByLabelText('给 代码助手 发消息') as HTMLTextAreaElement).value).toBe('请保留这段已编辑正文');
+
+    cleanup();
+    const { StatefulComposer } = (() => {
+      function Harness() {
+        const [val, setVal] = useState('/he');
+        return (
+          <ChatComposer
+            value={val}
+            onChange={setVal}
+            projectRefs={[]}
+            onProjectRefsChange={vi.fn()}
+            projectContext={{ chatId: VALID_UUID_1, authorized: true }}
+            mountedSkills={[]}
+            directorySuggestions={[]}
+            directorySuggestionsState="idle"
+            directorySuggestionContext={`${VALID_UUID_1}\u0000`}
+            draftUnsaved={false}
+            attachments={[]}
+            onFiles={vi.fn()}
+            onRemoveAttachment={vi.fn()}
+            onCheckAttachment={vi.fn()}
+            onRetryAttachment={vi.fn()}
+            onSend={vi.fn().mockResolvedValue(undefined)}
+            onSendOrdinary={vi.fn().mockResolvedValue(undefined)}
+            onStop={vi.fn().mockResolvedValue(undefined)}
+            sending={false}
+            stopping={false}
+            running={false}
+            disabled={false}
+            error={null}
+            blockedReason={null}
+            roleName="代码助手"
+          />
+        );
+      }
+      return { StatefulComposer: Harness };
+    })();
+
+    render(<StatefulComposer />);
+    const ta = screen.getByLabelText('给 代码助手 发消息') as HTMLTextAreaElement;
+    expect(screen.getByRole('listbox', { name: '斜杠命令与技能' })).toBeVisible();
+    fireEvent.keyDown(ta, { key: 'Escape' });
+    expect(screen.queryByRole('listbox', { name: '斜杠命令与技能' })).toBeNull();
+    const slashToggle = screen.getByRole('button', { name: '斜杠命令' });
+    expect(slashToggle).toBeEnabled();
+    await user.click(slashToggle);
+    expect(ta.value).toBe('/he');
+    expect(screen.getByRole('listbox', { name: '斜杠命令与技能' })).toBeVisible();
+  });
+
+  it('clears workspace summary immediately on directory change and blocks writes from stale directory drawer rows (CWUX2-02)', async () => {
+    const user = userEvent.setup();
+    const chatDir1 = makeChat({ chatId: VALID_UUID_1, directory: '/repo/one' });
+    const chatDir2 = makeChat({ chatId: VALID_UUID_1, directory: '/repo/two', revision: 2 });
+    setupChatDataMocks(chatDir1);
+
+    let resolveSecond!: (value: ChatWorkspaceSummary) => void;
+    const secondPromise = new Promise<ChatWorkspaceSummary>((resolve) => {
+      resolveSecond = resolve;
+    });
+
+    chatApiMock.getChatWorkspace
+      .mockResolvedValueOnce({
+        chatId: VALID_UUID_1,
+        status: 'ready',
+        workspaceDirectory: '/repo/one',
+        directoryName: 'one',
+        projectContextAuthorized: true,
+        isGitRepo: true,
+        git: {
+          branch: 'branch-one',
+          detached: false,
+          headShortSha: '11111111',
+          ahead: 0,
+          behind: 0,
+          worktreeRoot: '/repo/one',
+          repoRoot: '/repo/one',
+          isWorktree: false,
+          statusAvailable: true,
+          dirtySummary: { modified: 1, added: 0, deleted: 0, renamed: 0, untracked: 0, conflicted: 0, total: 1 },
+          changedFiles: [
+            { path: 'old-only.ts', status: 'modified', staged: false, unstaged: true, referenceable: true }
+          ],
+          changedFilesTruncated: false
+        }
+      })
+      .mockReturnValueOnce(secondPromise);
+    chatApiMock.getChatWorkspaceTree.mockResolvedValue({
+      chatId: VALID_UUID_1,
+      status: 'ready',
+      relativePath: '',
+      totalEntries: 0,
+      truncated: false,
+      entries: []
+    });
+
+    const { rerender } = render(
+      <ChatWorkspace
+        chat={chatDir1}
+        role={{ ...BASE_ROLE, resources: [] }}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(screen.getByText('branch-one')).toBeVisible());
+    await user.click(screen.getByRole('button', { name: '工作区文件' }));
+    const drawer = await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
+    await user.click(within(drawer).getByRole('tab', { name: /Git 变更/ }));
+    expect(within(drawer).getByText('old-only.ts')).toBeVisible();
+
+    setupChatDataMocks(chatDir2);
+    chatApiMock.getChat.mockResolvedValue(chatDir2);
+    rerender(
+      <ChatWorkspace
+        chat={chatDir2}
+        role={{ ...BASE_ROLE, resources: [] }}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+
+    // Must clear immediately in the same render cycle while /repo/two summary is still pending
+    expect(screen.queryByText('branch-one')).toBeNull();
+    expect(within(drawer).queryByText('old-only.ts')).toBeNull();
+
+    resolveSecond({
+      chatId: VALID_UUID_1,
+      status: 'ready',
+      workspaceDirectory: '/repo/two',
+      directoryName: 'two',
+      projectContextAuthorized: true,
+      isGitRepo: true,
+      git: {
+        branch: 'branch-two',
+        detached: false,
+        headShortSha: '22222222',
+        ahead: 0,
+        behind: 0,
+        worktreeRoot: '/repo/two',
+        repoRoot: '/repo/two',
+        isWorktree: false,
+        statusAvailable: true,
+        dirtySummary: { modified: 0, added: 0, deleted: 0, renamed: 0, untracked: 0, conflicted: 0, total: 0 },
+        changedFiles: [],
+        changedFilesTruncated: false
+      }
+    });
+    await waitFor(() => expect(screen.getAllByText('branch-two').length).toBeGreaterThan(0));
+  });
+
+  it('recovers aborted loading tree directories on tab switch and hides Git @ 引用 when file.referenceable=false (CWUX2-03 & CWUX2-04)', async () => {
+    const user = userEvent.setup();
+    const chat = makeChat();
+    setupChatDataMocks(chat);
+    chatApiMock.getChatWorkspace.mockResolvedValue({
+      chatId: VALID_UUID_1,
+      status: 'ready',
+      workspaceDirectory: chat.directory!,
+      directoryName: 'feat-cwux2',
+      projectContextAuthorized: true,
+      isGitRepo: true,
+      git: {
+        branch: 'feat/abort-recover',
+        detached: false,
+        headShortSha: 'abcdef01',
+        ahead: 0,
+        behind: 0,
+        worktreeRoot: chat.directory!,
+        repoRoot: '/repo',
+        isWorktree: true,
+        statusAvailable: true,
+        dirtySummary: { modified: 1, added: 0, deleted: 0, renamed: 0, untracked: 1, conflicted: 0, total: 2 },
+        changedFiles: [
+          { path: 'symlink-hello.ts', status: 'untracked', staged: false, unstaged: false, referenceable: false },
+          { path: 'src/ok.ts', status: 'modified', staged: false, unstaged: true, referenceable: true }
+        ],
+        changedFilesTruncated: false
+      }
+    });
+
+    let rootAttempts = 0;
+    chatApiMock.getChatWorkspaceTree.mockImplementation(
+      (_id: string, relPath: string, signal?: AbortSignal) => {
+        if (relPath === '') {
+          rootAttempts += 1;
+          if (rootAttempts === 1) {
+            return new Promise<ChatWorkspaceTreeResult>((_resolve, reject) => {
+              signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+            });
+          }
+          return Promise.resolve({
+            chatId: VALID_UUID_1,
+            status: 'ready',
+            relativePath: '',
+            totalEntries: 1,
+            truncated: false,
+            entries: [
+              {
+                name: 'src',
+                path: 'src',
+                kind: 'directory',
+                sizeBytes: null,
+                expandable: true,
+                ignoredOrHeavy: false,
+                referenceable: false
+              }
+            ]
+          });
+        }
+        return Promise.resolve({
+          chatId: VALID_UUID_1,
+          status: 'ready',
+          relativePath: 'src',
+          totalEntries: 1,
+          truncated: false,
+          entries: [
+            {
+              name: 'ok.ts',
+              path: 'src/ok.ts',
+              kind: 'file',
+              sizeBytes: 32,
+              expandable: false,
+              ignoredOrHeavy: false,
+              referenceable: true
+            }
+          ]
+        });
+      }
+    );
+
+    render(
+      <ChatWorkspace
+        chat={chat}
+        role={{ ...BASE_ROLE, resources: [] }}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(screen.getByText('feat/abort-recover')).toBeVisible());
+    await user.click(screen.getByRole('button', { name: '工作区文件' }));
+    const drawer = await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
+    expect(within(drawer).getByText('正在读取目录…')).toBeVisible();
+
+    // Abort in-flight root request by switching to Git tab -> verify CWUX2-04 symlink vs regular file @ 引用
+    await user.click(within(drawer).getByRole('tab', { name: /Git 变更/ }));
+    const symRow = within(drawer).getByText('symlink-hello.ts').closest('.workspace-git__file') as HTMLElement;
+    const okRow = within(drawer).getByText('src/ok.ts').closest('.workspace-git__file') as HTMLElement;
+    expect(within(symRow).getByRole('button', { name: '插入路径' })).toBeVisible();
+    expect(within(symRow).queryByRole('button', { name: /@ 引用/ })).toBeNull();
+    expect(within(okRow).getByRole('button', { name: '@ 引用' })).toBeVisible();
+
+    // Switch back to 文件树 -> must NOT remain stuck on loading; auto-retries and renders `src`
+    await user.click(within(drawer).getByRole('tab', { name: '文件树' }));
+    await waitFor(() => {
+      expect(within(drawer).getByText('src')).toBeVisible();
+    });
+    expect(rootAttempts).toBe(2);
+  });
+
+  it('binds mounted skills strictly to verified runtime capability, pinned SKILL.md frontmatter name, and fails closed on duplicates (CWUX2-05)', async () => {
+    const user = userEvent.setup();
+    expect(
+      extractSkillFrontmatterMetadata('---\nname: registered-slug\ndescription: "Real spec"\n---\n# Body\n', 'Display')
+    ).toEqual({ name: 'registered-slug', description: 'Real spec' });
+
+    const roleWithRenamedSkill: RoleSummary = {
+      ...BASE_ROLE,
+      resources: [{ resourceId: 'skill-review', revision: 4 }]
+    };
+    const chat = makeChat();
+    setupChatDataMocks(chat);
+    chatApiMock.getChatWorkspace.mockResolvedValue({
+      chatId: VALID_UUID_1,
+      status: 'ready',
+      workspaceDirectory: chat.directory!,
+      directoryName: 'feat-cwux2',
+      projectContextAuthorized: false,
+      isGitRepo: false,
+      git: null
+    });
+    chatApiMock.getResource.mockResolvedValue({
+      resourceId: 'skill-review',
+      kind: 'skill',
+      name: 'Display Name Differs',
+      description: 'Catalog desc',
+      revision: 4,
+      createdAt: '2026-12-05T00:00:00.000Z',
+      updatedAt: '2026-12-05T00:00:00.000Z',
+      archived: false,
+      ownership: { kind: 'shared' },
+      configuration: {},
+      missing: [],
+      runnable: true
+    });
+    chatApiMock.getSkillPackage.mockResolvedValue({
+      manifest: { format: 'workbench-skill-v1', root: 'SKILL.md', files: [], totalBytes: 10, packageHash: 'h1' },
+      files: [
+        {
+          path: 'SKILL.md',
+          encoding: 'utf8',
+          content: '---\nname: cwux2-registered-slug\ndescription: "Frontmatter desc"\n---\n\n# Spec\n'
+        }
+      ]
+    });
+
+    // 1. activeRuntime missing -> fail closed ([])
+    const { rerender } = render(
+      <ChatWorkspace
+        chat={chat}
+        role={roleWithRenamedSkill}
+        roles={[roleWithRenamedSkill]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: '斜杠命令' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('option', { name: /\/skill:/ })).toBeNull();
+    });
+    fireEvent.change(screen.getByLabelText('给 前端工程师 发消息'), { target: { value: '' } });
+
+    // 2. Supported runtime -> advertises frontmatter name (`cwux2-registered-slug`), not display name
+    rerender(
+      <ChatWorkspace
+        chat={chat}
+        role={roleWithRenamedSkill}
+        roles={[roleWithRenamedSkill]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: '斜杠命令' }));
+    await waitFor(() => {
+      expect(screen.getByRole('option', { name: /\/skill:cwux2-registered-slug/ })).toBeVisible();
+    });
+    expect(screen.queryByRole('option', { name: /\/skill:Display Name Differs/ })).toBeNull();
+    await user.click(screen.getByRole('option', { name: /\/skill:cwux2-registered-slug/ }));
+    expect((screen.getByLabelText('给 前端工程师 发消息') as HTMLTextAreaElement).value).toBe(
+      '请使用已挂载技能「cwux2-registered-slug」处理：'
+    );
+    fireEvent.change(screen.getByLabelText('给 前端工程师 发消息'), { target: { value: '' } });
+
+    // 3. Duplicate frontmatter skill name across two pins -> fail closed ([])
+    const roleDuplicateSkills: RoleSummary = {
+      ...roleWithRenamedSkill,
+      revision: 4,
+      resources: [
+        { resourceId: 'skill-review', revision: 4 },
+        { resourceId: 'skill-dup', revision: 1 }
+      ]
+    };
+    chatApiMock.getResource.mockResolvedValue({
+      resourceId: 'skill-dup',
+      kind: 'skill',
+      name: 'Second Display',
+      description: '',
+      revision: 1,
+      createdAt: '2026-12-05T00:00:00.000Z',
+      updatedAt: '2026-12-05T00:00:00.000Z',
+      archived: false,
+      ownership: { kind: 'shared' },
+      configuration: {},
+      missing: [],
+      runnable: true
+    });
+    rerender(
+      <ChatWorkspace
+        chat={chat}
+        role={roleDuplicateSkills}
+        roles={[roleDuplicateSkills]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+    await waitFor(() => {
+      expect(chatApiMock.getSkillPackage).toHaveBeenCalledWith(
+        'skill-dup',
+        1,
+        roleDuplicateSkills.roleId,
+        expect.anything()
+      );
+    });
+    await user.click(screen.getByRole('button', { name: '斜杠命令' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('option', { name: /\/skill:/ })).toBeNull();
+    });
+  });
+
+  it('acts as modal dialog with focus handover, inert background, focus trap, and immediate Escape focus restoration on narrow overlay viewports (CWUX2-06)', async () => {
+    setViewportState(390, true);
+    const user = userEvent.setup();
+    const chat = makeChat();
+    setupChatDataMocks(chat);
+    chatApiMock.getChatWorkspace.mockResolvedValue({
+      chatId: VALID_UUID_1,
+      status: 'ready',
+      workspaceDirectory: chat.directory!,
+      directoryName: 'feat-cwux2',
+      projectContextAuthorized: false,
+      isGitRepo: false,
+      git: null
+    });
+    chatApiMock.getChatWorkspaceTree.mockResolvedValue({
+      chatId: VALID_UUID_1,
+      status: 'ready',
+      relativePath: '',
+      totalEntries: 0,
+      truncated: false,
+      entries: []
+    });
+
+    render(
+      <ChatWorkspace
+        chat={chat}
+        role={{ ...BASE_ROLE, resources: [] }}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+
+    const toggleBtn = screen.getByRole('button', { name: '工作区文件' });
+    await user.click(toggleBtn);
+    const dialog = await screen.findByRole('dialog', { name: '工作区文件与 Git 变更' });
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    const closeBtn = within(dialog).getByRole('button', { name: '关闭工作区抽屉' });
+    expect(closeBtn).toHaveFocus();
+    const mainColumn = document.querySelector('.chat-workspace-main') as HTMLElement;
+    expect(mainColumn.hasAttribute('inert')).toBe(true);
+
+    // External stray focus gets pulled back inside dialog
+    const outsider = document.querySelector('.chat-header__title') as HTMLElement;
+    fireEvent.focusIn(outsider);
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    // Immediate Escape closes overlay dialog and returns focus to '工作区文件' toggle button
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: '工作区文件与 Git 变更' })).toBeNull();
+    expect(mainColumn.hasAttribute('inert')).toBe(false);
+    expect(toggleBtn).toHaveFocus();
+  });
+
+  it('uses TraceTool.key for unique step keys and marks unverified requestedModel in assistant header (CWUX2-07 & CWUX2-08)', async () => {
+    const duplicateIdTools: readonly TraceTool[] = [
+      makeTool({ key: 'row-1', toolCallId: 'shared-call', name: 'read_file' }),
+      makeTool({ key: 'row-2', toolCallId: 'shared-call', name: 'bash' })
+    ];
+    const summary = summarizeTurnActivity({
+      tools: duplicateIdTools,
+      reasoning: '',
+      isRunning: false,
+      hasReplyText: true
+    });
+    expect(summary.steps.map((step) => step.key)).toEqual(['row-1', 'row-2']);
+
+    const chat = makeChat();
+    const inputs: readonly ChatInput[] = [
+      {
+        inputId: 'in-m',
+        chatId: VALID_UUID_1,
+        kind: 'message',
+        text: 'check model badge',
+        status: 'succeeded',
+        queueOrder: 1,
+        revision: 1,
+        executionId: 'exec-model-check',
+        responsibleRole: { roleId: BASE_ROLE.roleId, roleRevision: 3, runtimeId: 'rt-codex' },
+        createdAt: '2026-12-05T00:00:00.000Z',
+        updatedAt: '2026-12-05T00:00:02.000Z'
+      }
+    ];
+    const records: readonly ChatRecord[] = [
+      {
+        chatId: VALID_UUID_1,
+        sequence: 1,
+        kind: 'input.accepted',
+        executionId: 'exec-model-check',
+        data: {
+          inputId: 'in-m',
+          text: 'check model badge',
+          responsibleRole: { roleId: BASE_ROLE.roleId, roleRevision: 3, runtimeId: 'rt-codex' }
+        },
+        createdAt: '2026-12-05T00:00:00.000Z'
+      },
+      {
+        chatId: VALID_UUID_1,
+        sequence: 2,
+        kind: 'assistant',
+        executionId: 'exec-model-check',
+        data: { text: 'done' },
+        createdAt: '2026-12-05T00:00:01.000Z'
+      },
+      {
+        chatId: VALID_UUID_1,
+        sequence: 3,
+        kind: 'terminal',
+        executionId: 'exec-model-check',
+        data: { outcome: 'completed' },
+        createdAt: '2026-12-05T00:00:02.000Z'
+      }
+    ];
+    setupChatDataMocks(chat, { inputs, records });
+    chatApiMock.getChatWorkspace.mockResolvedValue({
+      chatId: VALID_UUID_1,
+      status: 'no_directory',
+      workspaceDirectory: null,
+      directoryName: null,
+      projectContextAuthorized: false,
+      isGitRepo: false,
+      git: null
+    });
+    chatApiMock.getExecution.mockResolvedValueOnce({
+      executionId: 'exec-model-check',
+      runtimeId: 'rt-codex',
+      state: 'completed',
+      outcome: 'completed',
+      requestedModel: { providerId: 'openai', modelId: 'gpt-6.2-sol', variant: 'low' },
+      events: [],
+      startedAt: '2026-12-05T00:00:00.000Z',
+      updatedAt: '2026-12-05T00:00:02.000Z'
+    });
+
+    const { unmount } = render(
+      <ChatWorkspace
+        chat={chat}
+        role={{ ...BASE_ROLE, resources: [] }}
+        roles={[{ ...BASE_ROLE, resources: [] }]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+    await waitFor(() => {
+      expect(document.querySelector('.assistant-role__model')?.textContent).toBe(
+        'openai / gpt-6.2-sol · low · 请求值（未核验）'
+      );
+    });
+    unmount();
+
+    chatApiMock.getExecution.mockResolvedValueOnce({
+      executionId: 'exec-model-check',
+      runtimeId: 'rt-codex',
+      state: 'completed',
+      outcome: 'completed',
+      requestedModel: { providerId: 'openai', modelId: 'gpt-6.2-sol', variant: 'low' },
+      reportedModel: { providerId: 'openai', modelId: 'gpt-6.2-sol', variant: 'low' },
+      events: [],
+      startedAt: '2026-12-05T00:00:00.000Z',
+      updatedAt: '2026-12-05T00:00:02.000Z'
+    });
+    render(
+      <ChatWorkspace
+        chat={chat}
+        role={{ ...BASE_ROLE, resources: [] }}
+        roles={[{ ...BASE_ROLE, resources: [] }]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+    await waitFor(() => {
+      expect(document.querySelector('.assistant-role__model')?.textContent).toBe(
+        'openai / gpt-6.2-sol · low'
+      );
+    });
+    expect(screen.queryByText(/请求值（未核验）/)).toBeNull();
   });
 });

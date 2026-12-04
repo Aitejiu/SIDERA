@@ -29,6 +29,7 @@ interface ChatWorkspaceDrawerProps {
   readonly summaryState: 'idle' | 'loading' | 'ready' | 'error';
   readonly summaryError: string | null;
   readonly open: boolean;
+  readonly isOverlay?: boolean;
   readonly activeTab: 'tree' | 'git';
   readonly onTabChange: (tab: 'tree' | 'git') => void;
   readonly onRefresh: () => void;
@@ -37,6 +38,16 @@ interface ChatWorkspaceDrawerProps {
   readonly onInsertPath: (relativePath: string) => void;
   readonly onAddProjectRef: (relativePath: string) => void;
   readonly onClose: (restoreFocus?: boolean) => void;
+}
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  const candidates = container.querySelectorAll<HTMLElement>(
+    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+  );
+  return [...candidates].filter((el) => {
+    const style = window.getComputedStyle(el);
+    return style.display !== 'none' && style.visibility !== 'hidden';
+  });
 }
 
 interface TreeDirectoryState {
@@ -98,6 +109,7 @@ export function ChatWorkspaceDrawer({
   summaryState,
   summaryError,
   open,
+  isOverlay = false,
   activeTab,
   onTabChange,
   onRefresh,
@@ -108,6 +120,15 @@ export function ChatWorkspaceDrawer({
   onClose
 }: ChatWorkspaceDrawerProps) {
   const drawerRef = useRef<HTMLElement>(null);
+  const closeBtnRef = useRef<HTMLButtonElement>(null);
+  const closingRef = useRef(false);
+  const requestClose = useCallback(
+    (restoreFocus = false) => {
+      closingRef.current = true;
+      onClose(restoreFocus);
+    },
+    [onClose]
+  );
   const [expandedDirs, setExpandedDirs] = useState<ReadonlySet<string>>(() => new Set());
   const [dirStates, setDirStates] = useState<Readonly<Record<string, TreeDirectoryState>>>({});
   const treeControllersRef = useRef<Map<string, AbortController>>(new Map());
@@ -119,6 +140,18 @@ export function ChatWorkspaceDrawer({
       controller.abort();
     }
     treeControllersRef.current.clear();
+    setDirStates((prev) => {
+      let changed = false;
+      const next: Record<string, TreeDirectoryState> = {};
+      for (const [key, entry] of Object.entries(prev)) {
+        if (entry.status === 'loading') {
+          changed = true;
+          continue;
+        }
+        next[key] = entry;
+      }
+      return changed ? next : prev;
+    });
   }, []);
 
   const fetchTreeDir = useCallback(
@@ -151,6 +184,18 @@ export function ChatWorkspaceDrawer({
           result.chatId !== chatId ||
           result.relativePath !== relativePath
         ) {
+          if (
+            controller.signal.aborted &&
+            expectedGeneration === treeGenerationRef.current &&
+            (!treeControllersRef.current.has(relativePath) ||
+              treeControllersRef.current.get(relativePath) === controller)
+          ) {
+            setDirStates((prev) => {
+              if (prev[relativePath]?.status !== 'loading') return prev;
+              const { [relativePath]: _removed, ...rest } = prev;
+              return rest;
+            });
+          }
           return;
         }
         setDirStates((prev) => ({
@@ -164,6 +209,18 @@ export function ChatWorkspaceDrawer({
         }));
       } catch (err) {
         if (controller.signal.aborted || expectedGeneration !== treeGenerationRef.current) {
+          if (
+            controller.signal.aborted &&
+            expectedGeneration === treeGenerationRef.current &&
+            (!treeControllersRef.current.has(relativePath) ||
+              treeControllersRef.current.get(relativePath) === controller)
+          ) {
+            setDirStates((prev) => {
+              if (prev[relativePath]?.status !== 'loading') return prev;
+              const { [relativePath]: _removed, ...rest } = prev;
+              return rest;
+            });
+          }
           return;
         }
         const message = err instanceof Error ? err.message : String(err);
@@ -197,31 +254,78 @@ export function ChatWorkspaceDrawer({
     setDirStates({});
   }, [abortAllTreeRequests, chatDirectory, chatId, refreshToken]);
 
-  // Lazy load root directory ONLY when drawer is open AND tree tab is active AND directory is ready
+  // Lazy load root and recover any aborted expanded dirs ONLY when drawer is open AND tree tab is active AND directory is ready
   useEffect(() => {
     if (!open || activeTab !== 'tree') {
       abortAllTreeRequests();
       return;
     }
-    if (
-      chatDirectory === undefined ||
-      workspaceSummary?.status !== 'ready' ||
-      dirStates[''] !== undefined
-    ) {
+    if (chatDirectory === undefined || workspaceSummary?.status !== 'ready') {
       return;
     }
-    void fetchTreeDir('', treeGenerationRef.current);
+    const gen = treeGenerationRef.current;
+    if (dirStates[''] === undefined && !treeControllersRef.current.has('')) {
+      void fetchTreeDir('', gen);
+    }
+    for (const expandedDir of expandedDirs) {
+      if (dirStates[expandedDir] === undefined && !treeControllersRef.current.has(expandedDir)) {
+        void fetchTreeDir(expandedDir, gen);
+      }
+    }
   }, [
     abortAllTreeRequests,
     activeTab,
     chatDirectory,
     dirStates,
+    expandedDirs,
     fetchTreeDir,
     open,
     workspaceSummary?.status
   ]);
 
   useEffect(() => () => abortAllTreeRequests(), [abortAllTreeRequests]);
+
+  // Global Escape handler while open + overlay focus handover & focusin containment (CWUX2-06)
+  useEffect(() => {
+    if (!open) return;
+    const handleDocKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const activeDialog = activeEl?.closest?.('[role="dialog"]');
+      if (activeDialog && activeDialog !== drawerRef.current) return;
+      event.preventDefault();
+      event.stopPropagation();
+      requestClose(true);
+    };
+    document.addEventListener('keydown', handleDocKeyDown);
+    return () => {
+      document.removeEventListener('keydown', handleDocKeyDown);
+    };
+  }, [open, requestClose]);
+
+  useEffect(() => {
+    if (!open || !isOverlay) {
+      closingRef.current = false;
+      return;
+    }
+    closingRef.current = false;
+    const target = closeBtnRef.current ?? drawerRef.current;
+    target?.focus();
+    const handleFocusIn = (event: FocusEvent) => {
+      if (closingRef.current) return;
+      const container = drawerRef.current;
+      if (!container) return;
+      const focusTarget = event.target as HTMLElement | null;
+      if (focusTarget === null || container.contains(focusTarget)) return;
+      const otherDialog = focusTarget.closest?.('[role="dialog"]');
+      if (otherDialog && otherDialog !== container) return;
+      (closeBtnRef.current ?? container).focus();
+    };
+    document.addEventListener('focusin', handleFocusIn);
+    return () => {
+      document.removeEventListener('focusin', handleFocusIn);
+    };
+  }, [isOverlay, open]);
 
   const gitChangedByPath = useMemo(() => {
     const map = new Map<string, ChatWorkspaceChangedFile>();
@@ -421,17 +525,40 @@ export function ChatWorkspaceDrawer({
       <div
         className="chat-workspace-backdrop"
         aria-hidden="true"
-        onClick={() => onClose(true)}
+        onClick={() => requestClose(true)}
       />
       <aside
         ref={drawerRef}
         className="chat-workspace-drawer"
         aria-label="工作区文件与 Git 变更"
+        {...(isOverlay ? { role: 'dialog', 'aria-modal': true } : {})}
         tabIndex={-1}
         onKeyDown={(event) => {
           if (event.key === 'Escape') {
+            event.preventDefault();
             event.stopPropagation();
-            onClose(true);
+            requestClose(true);
+            return;
+          }
+          if (event.key === 'Tab' && isOverlay && drawerRef.current) {
+            const focusable = getFocusableElements(drawerRef.current);
+            if (focusable.length === 0) {
+              event.preventDefault();
+              drawerRef.current.focus();
+              return;
+            }
+            const first = focusable[0]!;
+            const last = focusable[focusable.length - 1]!;
+            const active = document.activeElement as HTMLElement | null;
+            if (event.shiftKey) {
+              if (!active || !drawerRef.current.contains(active) || active === first) {
+                event.preventDefault();
+                last.focus();
+              }
+            } else if (!active || !drawerRef.current.contains(active) || active === last) {
+              event.preventDefault();
+              first.focus();
+            }
           }
         }}
       >
@@ -457,11 +584,12 @@ export function ChatWorkspaceDrawer({
                 />
               </button>
               <button
+                ref={closeBtnRef}
                 type="button"
                 className="workspace-drawer__icon-btn"
                 aria-label="关闭工作区抽屉"
                 title="关闭工作区抽屉"
-                onClick={() => onClose(true)}
+                onClick={() => requestClose(true)}
               >
                 <X size={14} aria-hidden="true" />
               </button>
@@ -671,7 +799,7 @@ export function ChatWorkspaceDrawer({
                                 插入路径
                               </button>
                             ) : null}
-                            {projectAuthorized && file.status !== 'deleted' && canInsert ? (
+                            {file.referenceable ? (
                               <button
                                 type="button"
                                 className="workspace-tree__action-btn"

@@ -3,12 +3,58 @@
  * Preserves W11 /cd directory suggestions (`directorySuggestionPrefix(value) !== null`),
  * unknown /command opt-in, and IME safety.
  */
+import { isMap, isScalar, parseDocument } from 'yaml';
+
 import { directorySuggestionPrefix } from './directorySuggestions.js';
 
 export interface MountedSkillOption {
   readonly resourceId: string;
   readonly name: string;
   readonly description: string;
+  readonly displayName?: string;
+}
+
+function normalizeFrontmatterLines(markdown: string): string | undefined {
+  const normalized = markdown.replace(/\r\n/g, '\n');
+  if (!normalized.startsWith('---\n')) return undefined;
+  const endIndex = normalized.indexOf('\n---', 4);
+  if (endIndex < 0) return undefined;
+  return normalized.slice(4, endIndex);
+}
+
+/**
+ * Extracts `name` and `description` from a validated `SKILL.md` YAML
+ * frontmatter block identically to `packages/runtime/src/oar/skill-mcp-server.ts`.
+ */
+export function extractSkillFrontmatterMetadata(
+  skillMdContent: string,
+  fallbackName: string
+): { readonly name: string; readonly description: string } {
+  const raw = normalizeFrontmatterLines(skillMdContent);
+  if (raw === undefined) {
+    return { name: fallbackName, description: '' };
+  }
+  try {
+    const doc = parseDocument(raw, { strict: false });
+    if (isMap(doc.contents)) {
+      let name = fallbackName;
+      let description = '';
+      for (const pair of doc.contents.items) {
+        if (!isScalar(pair.key) || !isScalar(pair.value)) continue;
+        const key = String(pair.key.value);
+        const value = pair.value.value;
+        if (key === 'name' && typeof value === 'string' && value.trim() !== '') {
+          name = value.trim();
+        } else if (key === 'description' && typeof value === 'string') {
+          description = value.trim();
+        }
+      }
+      return { name, description };
+    }
+  } catch {
+    // Fall back to the validated pin name if frontmatter parsing yields no map.
+  }
+  return { name: fallbackName, description: '' };
 }
 
 export type SlashCommandItem =
@@ -96,14 +142,23 @@ export function buildSlashCommandItems(options: {
 
   for (const skill of options.mountedSkills) {
     const label = `/skill:${skill.name}`;
+    const displaySuffix =
+      skill.displayName !== undefined && skill.displayName !== skill.name
+        ? `显示名：${skill.displayName}`
+        : '';
+    const description = skill.description
+      ? displaySuffix
+        ? `${skill.description}（${displaySuffix}）`
+        : skill.description
+      : displaySuffix || '调用当前智能体已挂载技能';
     items.push({
       key: `skill:${skill.resourceId}`,
       group: 'skill',
       skillName: skill.name,
       label,
-      description: skill.description || '调用当前智能体已挂载技能',
+      description,
       insertText: `请使用已挂载技能「${skill.name}」处理：`,
-      filterText: `skill:${skill.name} ${skill.description}`.toLowerCase()
+      filterText: `skill:${skill.name} ${skill.displayName ?? ''} ${skill.description}`.toLowerCase()
     });
   }
 

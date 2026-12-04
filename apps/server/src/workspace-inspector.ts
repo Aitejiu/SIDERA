@@ -43,6 +43,8 @@ export interface ChatWorkspaceChangedFile {
   readonly staged: boolean;
   readonly unstaged: boolean;
   readonly originalPath?: string;
+  /** True only when `projectContextAuthorized`, non-deleted, non-symlink regular file <= 256 KiB valid UTF-8 without NUL. */
+  readonly referenceable: boolean;
 }
 
 export type ChatWorkspaceGitStatusReasonCode =
@@ -93,7 +95,7 @@ export interface ChatWorkspaceTreeEntry {
   readonly expandable: boolean;
   /** True for heavy build/dependency folders (`node_modules`, `dist`, `build`, `.next`, `coverage`, `.turbo`, `target`). */
   readonly ignoredOrHeavy: boolean;
-  /** True only when `kind === 'file'`, `projectContextAuthorized === true`, and entry path is valid for tree & `projectRefs`. */
+  /** True only when `kind === 'file'`, `projectContextAuthorized === true`, valid path, non-symlink regular file <= 256 KiB valid UTF-8 without NUL. */
   readonly referenceable: boolean;
 }
 
@@ -232,10 +234,12 @@ const path = require('node:path');
 const MAX_CHANGED_FILES = 200;
 const MAX_TREE_ENTRIES = ${MAX_TREE_ENTRIES};
 const MAX_TREE_ENTRY_PATH_LENGTH = 1024;
+const MAX_PROJECT_REF_BYTES = 256 * 1024;
 const GIT_COMMAND_TIMEOUT_MS = 2500;
 const GIT_MAX_BUFFER_BYTES = 2 * 1024 * 1024;
 const MAX_HEAD_FILE_BYTES = 4096;
 const DARWIN_O_NOFOLLOW_ANY = 0x20000000;
+const strictUtf8Decoder = new TextDecoder('utf-8', { fatal: true });
 
 const HEAVY_DIRECTORY_NAMES = new Set([
   'node_modules',
@@ -772,7 +776,14 @@ function projectWorktreeGitPath(worktreeRoot, canonicalRoot, gitRelPath) {
   return { kind: 'valid', relativePath: relPosix };
 }
 
-function parsePorcelainV2Status(statusStdout, worktreeRoot, canonicalRoot, repoRoot, isWorktree) {
+function parsePorcelainV2Status(
+  statusStdout,
+  worktreeRoot,
+  canonicalRoot,
+  repoRoot,
+  isWorktree,
+  projectContextAuthorized
+) {
   let branch = null;
   let detached = false;
   let headShortSha = null;
@@ -820,11 +831,16 @@ function parsePorcelainV2Status(statusStdout, worktreeRoot, canonicalRoot, repoR
     if (changedFiles.length < MAX_CHANGED_FILES) {
       const x = xy[0] ?? '.';
       const y = xy[1] ?? '.';
+      const referenceable =
+        projectContextAuthorized === true && status !== 'deleted'
+          ? isProjectRefEligibleFileFromRoot(canonicalRoot, projected.relativePath)
+          : false;
       changedFiles.push({
         path: projected.relativePath,
         status,
         staged: x !== '.' && x !== '?',
         unstaged: y !== '.' && y !== '?',
+        referenceable,
         ...(originalPath === undefined ? {} : { originalPath })
       });
     } else {
@@ -1348,7 +1364,8 @@ function inspectGitRepository(canonicalRoot, options) {
       realWorktreeRoot,
       canonicalRoot,
       repoRoot,
-      isWorktree
+      isWorktree,
+      options.projectContextAuthorized
     );
 
     if (
@@ -1517,6 +1534,126 @@ function isTreeEntryPathUsable(name, entryPath) {
   return !name.includes('\\\\') && entryPath.length <= MAX_TREE_ENTRY_PATH_LENGTH;
 }
 
+function isSafeProjectRefRelativePath(relativePath) {
+  if (
+    typeof relativePath !== 'string' ||
+    relativePath.length === 0 ||
+    relativePath.length > MAX_TREE_ENTRY_PATH_LENGTH ||
+    relativePath.includes('\\0') ||
+    relativePath.includes('\\\\') ||
+    relativePath.startsWith('/')
+  ) {
+    return false;
+  }
+  const segments = relativePath.split('/');
+  return !segments.some(
+    (segment) =>
+      segment === '' ||
+      segment === '.' ||
+      segment === '..' ||
+      segment.toLowerCase() === '.git'
+  );
+}
+
+function fileOpenNoFollowReadFlags() {
+  return (
+    fs.constants.O_RDONLY |
+    fs.constants.O_NONBLOCK |
+    (process.platform === 'darwin' ? DARWIN_O_NOFOLLOW_ANY : fs.constants.O_NOFOLLOW)
+  );
+}
+
+function isFdEligibleProjectRef(fd, expectedStat) {
+  const fdStat = fs.fstatSync(fd);
+  if (
+    !fdStat.isFile() ||
+    (expectedStat !== undefined && !sameFileIdentity(fdStat, expectedStat)) ||
+    fdStat.size > MAX_PROJECT_REF_BYTES
+  ) {
+    return false;
+  }
+  const buffer = Buffer.alloc(fdStat.size + 1);
+  let total = 0;
+  while (total < buffer.length) {
+    const bytesRead = fs.readSync(fd, buffer, total, buffer.length - total, total);
+    if (bytesRead === 0) break;
+    total += bytesRead;
+  }
+  if (total > fdStat.size) return false;
+  const bytes = buffer.subarray(0, total);
+  if (bytes.includes(0)) return false;
+  try {
+    strictUtf8Decoder.decode(bytes);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isProjectRefEligibleFileFromRoot(canonicalRoot, relativePath) {
+  if (!isSafeProjectRefRelativePath(relativePath)) return false;
+  const segments = relativePath.split('/');
+  try {
+    for (let i = 0; i < segments.length - 1; i += 1) {
+      const dirRel = segments.slice(0, i + 1).join('/');
+      const dirLstat = fs.lstatSync(dirRel);
+      if (dirLstat.isSymbolicLink() || !dirLstat.isDirectory()) {
+        return false;
+      }
+    }
+    const fileLstat = fs.lstatSync(relativePath);
+    if (
+      fileLstat.isSymbolicLink() ||
+      !fileLstat.isFile() ||
+      fileLstat.size > MAX_PROJECT_REF_BYTES
+    ) {
+      return false;
+    }
+    const resolved = fs.realpathSync(relativePath);
+    if (
+      !isWithinDirectory(canonicalRoot, resolved) ||
+      hasCaseInsensitiveGitSegment(canonicalRoot, resolved)
+    ) {
+      return false;
+    }
+    const fd = fs.openSync(relativePath, fileOpenNoFollowReadFlags());
+    try {
+      return isFdEligibleProjectRef(fd, fileLstat);
+    } finally {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  } catch {
+    return false;
+  }
+}
+
+function isCurrentDirFileProjectRefEligible(canonicalRoot, entryPath, name, entryStat) {
+  if (!isSafeProjectRefRelativePath(entryPath) || entryStat.size > MAX_PROJECT_REF_BYTES) {
+    return false;
+  }
+  try {
+    const resolved = fs.realpathSync(name);
+    if (
+      !isWithinDirectory(canonicalRoot, resolved) ||
+      hasCaseInsensitiveGitSegment(canonicalRoot, resolved)
+    ) {
+      return false;
+    }
+    const fd = fs.openSync(name, fileOpenNoFollowReadFlags());
+    try {
+      return isFdEligibleProjectRef(fd, entryStat);
+    } finally {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  } catch {
+    return false;
+  }
+}
+
 function compareTreeEntries(a, b) {
   const groupA = a.kind === 'directory' ? 0 : 1;
   const groupB = b.kind === 'directory' ? 0 : 1;
@@ -1532,6 +1669,7 @@ function compareTreeEntries(a, b) {
 }
 
 function readTreeEntriesFromPinnedCwd(
+  canonicalRoot,
   targetDir,
   relativePath,
   names,
@@ -1551,7 +1689,7 @@ function readTreeEntriesFromPinnedCwd(
   });
 
   let totalEntries = 0;
-  const entries = [];
+  const rows = [];
 
   for (const name of candidateNames) {
     let entryStat;
@@ -1584,51 +1722,75 @@ function readTreeEntriesFromPinnedCwd(
     const eligible = isTreeEntryPathUsable(name, entryPath);
 
     if (entryStat.isSymbolicLink()) {
-      entries.push({
-        name,
-        path: entryPath,
-        kind: 'symlink',
-        sizeBytes: null,
-        expandable: false,
-        ignoredOrHeavy: false,
-        referenceable: false
+      rows.push({
+        entry: {
+          name,
+          path: entryPath,
+          kind: 'symlink',
+          sizeBytes: null,
+          expandable: false,
+          ignoredOrHeavy: false,
+          referenceable: false
+        },
+        fileStat: null
       });
     } else if (entryStat.isDirectory()) {
-      entries.push({
-        name,
-        path: entryPath,
-        kind: 'directory',
-        sizeBytes: null,
-        expandable: eligible,
-        ignoredOrHeavy: HEAVY_DIRECTORY_NAMES.has(name),
-        referenceable: false
+      rows.push({
+        entry: {
+          name,
+          path: entryPath,
+          kind: 'directory',
+          sizeBytes: null,
+          expandable: eligible,
+          ignoredOrHeavy: HEAVY_DIRECTORY_NAMES.has(name),
+          referenceable: false
+        },
+        fileStat: null
       });
     } else if (entryStat.isFile()) {
-      entries.push({
-        name,
-        path: entryPath,
-        kind: 'file',
-        sizeBytes: entryStat.size,
-        expandable: false,
-        ignoredOrHeavy: false,
-        referenceable: projectContextAuthorized && eligible
+      rows.push({
+        entry: {
+          name,
+          path: entryPath,
+          kind: 'file',
+          sizeBytes: entryStat.size,
+          expandable: false,
+          ignoredOrHeavy: false,
+          referenceable: false
+        },
+        fileStat: eligible && projectContextAuthorized === true ? entryStat : null
       });
     } else {
-      entries.push({
-        name,
-        path: entryPath,
-        kind: 'other',
-        sizeBytes: null,
-        expandable: false,
-        ignoredOrHeavy: false,
-        referenceable: false
+      rows.push({
+        entry: {
+          name,
+          path: entryPath,
+          kind: 'other',
+          sizeBytes: null,
+          expandable: false,
+          ignoredOrHeavy: false,
+          referenceable: false
+        },
+        fileStat: null
       });
     }
   }
 
-  entries.sort(compareTreeEntries);
+  rows.sort((a, b) => compareTreeEntries(a.entry, b.entry));
+  const entries = rows.slice(0, MAX_TREE_ENTRIES).map(({ entry, fileStat }) => {
+    if (fileStat === null) return entry;
+    return {
+      ...entry,
+      referenceable: isCurrentDirFileProjectRefEligible(
+        canonicalRoot,
+        entry.path,
+        entry.name,
+        fileStat
+      )
+    };
+  });
   return {
-    entries: entries.slice(0, MAX_TREE_ENTRIES),
+    entries,
     totalEntries
   };
 }
@@ -1654,6 +1816,7 @@ function handleSummary(payload) {
   const git = inspectGitRepository(rootPin.canonicalRoot, {
     matchedRoot: rootPin.matchedRoot,
     enforceAuthorizedRoots: payload.authorizedRoots.hasExplicitProjectRoots,
+    projectContextAuthorized: rootPin.projectContextAuthorized,
     scratchDir: payload.scratchDir
   });
   const validity = verifyWorkspaceRootIdentity(
@@ -1723,6 +1886,7 @@ function handleTree(payload) {
   }
 
   const treeData = readTreeEntriesFromPinnedCwd(
+    rootPin.canonicalRoot,
     openedTarget.targetDir,
     payload.relativePath,
     names,
