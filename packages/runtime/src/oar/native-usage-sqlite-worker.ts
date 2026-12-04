@@ -82,11 +82,17 @@ export interface OpenCodeSqliteWorkerInput {
 }
 
 export type OpenCodeSqliteWorkerMessage =
-  | { readonly marker: typeof OPENCODE_SQLITE_WORKER_MARKER; readonly phase: 'started' }
+  | {
+      readonly marker: typeof OPENCODE_SQLITE_WORKER_MARKER;
+      readonly phase: 'started';
+      readonly scanStartedNs: bigint;
+    }
   | {
       readonly marker: typeof OPENCODE_SQLITE_WORKER_MARKER;
       readonly phase: 'result';
       readonly result: OpenCodeSqliteScanResult;
+      readonly scanStartedNs: bigint;
+      readonly scanFinishedNs: bigint;
     };
 
 const OPENCODE_META_JSON_SELECT =
@@ -295,9 +301,10 @@ function normalizeDarwinSystemAlias(targetPath: string): string {
  * down to `targetPath` is a real, non-symlink directory, and that `targetPath`
  * itself is a non-symlink entry of `expectedKind`.
  *
- * When `verifiedDirs` is supplied (scoped strictly to a single read call, never
- * shared across queries), already-verified ancestor directories are not re-`lstat`ed
- * repeatedly, while the leaf target itself is always freshly `lstat`ed.
+ * When `verifiedDirs` is supplied (scoped strictly to a synchronous segment with no
+ * intervening `await`, never shared across queries or async yields), already-verified
+ * ancestor directories are not re-`lstat`ed repeatedly, while the leaf target itself
+ * is always freshly `lstat`ed.
  */
 export function verifyNoSymlinkPathChain(
   targetPath: string,
@@ -1219,9 +1226,11 @@ function isOpenCodeSqliteWorkerInput(value: unknown): value is OpenCodeSqliteWor
 }
 
 if (!isMainThread && parentPort !== null && isOpenCodeSqliteWorkerInput(workerData)) {
+  const scanStartedNs = process.hrtime.bigint();
   parentPort.postMessage({
     marker: OPENCODE_SQLITE_WORKER_MARKER,
-    phase: 'started'
+    phase: 'started',
+    scanStartedNs
   } satisfies OpenCodeSqliteWorkerMessage);
   try {
     const result = scanOpenCodeSqliteCandidates(
@@ -1230,16 +1239,22 @@ if (!isMainThread && parentPort !== null && isOpenCodeSqliteWorkerInput(workerDa
       undefined,
       workerData.maxSnapshotBytes
     );
+    const scanFinishedNs = process.hrtime.bigint();
     parentPort.postMessage({
       marker: OPENCODE_SQLITE_WORKER_MARKER,
       phase: 'result',
-      result
+      result,
+      scanStartedNs,
+      scanFinishedNs
     } satisfies OpenCodeSqliteWorkerMessage);
   } catch {
+    const scanFinishedNs = process.hrtime.bigint();
     parentPort.postMessage({
       marker: OPENCODE_SQLITE_WORKER_MARKER,
       phase: 'result',
-      result: { ok: false, candidates: [] }
+      result: { ok: false, candidates: [] },
+      scanStartedNs,
+      scanFinishedNs
     } satisfies OpenCodeSqliteWorkerMessage);
   }
 }

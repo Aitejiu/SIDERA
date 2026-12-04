@@ -3,6 +3,7 @@ import fsSync, {
   chmodSync,
   mkdirSync,
   promises as fsPromises,
+  renameSync,
   rmSync,
   symlinkSync,
   unlinkSync,
@@ -1842,5 +1843,223 @@ describe('RUX-3 Antigravity native usage reader & incremental fingerprint cache'
     } finally {
       cache4.close();
     }
+  });
+
+  it('RUX3-09: clears verifiedDirs across await boundaries so an ancestor directory swapped to a symlink mid-query rejects subsequent files and evicts prior cache', async () => {
+    const homeDir = trackedDir('workbench-rux3-r3-09-home-');
+    const outsideDir = trackedDir('workbench-rux3-r3-09-outside-');
+    const cliBrain = path.join(homeDir, '.gemini', 'antigravity-cli', 'brain');
+    const movedBrain = path.join(homeDir, '.gemini', 'antigravity-cli', 'brain-moved');
+    const outsideBrain = path.join(outsideDir, 'outside-brain');
+
+    const nowMs = Date.parse('2026-12-04T12:00:00.000Z');
+    const windowStartMs = Date.parse('2026-11-05T00:00:00.000Z');
+    const horizonStartMs = Date.parse('2026-09-06T00:00:00.000Z');
+    const day2Iso = '2026-12-02T12:00:00.000Z';
+    const day2Date = new Date(day2Iso);
+
+    const firstFile = writeTranscript(
+      cliBrain,
+      'conv-first',
+      [
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          status: 'DONE',
+          created_at: day2Iso,
+          model: 'gemini-4-neon-xhigh',
+          input_tokens: 100,
+          output_tokens: 20
+        })
+      ],
+      new Date(day2Date.getTime() + 10_000)
+    );
+    const secondFile = writeTranscript(
+      cliBrain,
+      'conv-second',
+      [
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          status: 'DONE',
+          created_at: day2Iso,
+          model: 'gemini-4-neon-xhigh',
+          input_tokens: 500,
+          output_tokens: 50
+        })
+      ],
+      day2Date
+    );
+
+    // Prepare outside brain with a real regular file at the exact relative path of conv-second
+    writeTranscript(
+      outsideBrain,
+      'conv-second',
+      [
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          status: 'DONE',
+          created_at: day2Iso,
+          model: 'gemini-4-neon-xhigh',
+          input_tokens: 9999,
+          output_tokens: 1111
+        })
+      ],
+      day2Date
+    );
+
+    const cache = new NativeHistoricalUsageCache();
+    try {
+      // T1: Prime cache with both real conversations
+      const initial = await readNativeHistoricalUsage({
+        kind: 'antigravity',
+        windowStartMs,
+        windowEndMs: nowMs,
+        knownWorkbenchSessionIds: new Set(),
+        homeDir,
+        env: {},
+        cache,
+        cacheHorizonStartMs: horizonStartMs
+      });
+      expect(initial.records).toHaveLength(2);
+      expect(cache.getStats().cachedFiles).toBe(2);
+
+      // Update conv-first so T2 triggers an async cache-miss read for conv-first while conv-second is pre-cached
+      writeFileSync(
+        firstFile,
+        `${JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          status: 'DONE',
+          created_at: day2Iso,
+          model: 'gemini-4-neon-xhigh',
+          input_tokens: 200,
+          output_tokens: 40
+        })}\n`
+      );
+      const newerMtime = new Date(day2Date.getTime() + 20_000);
+      utimesSync(firstFile, newerMtime, newerMtime);
+
+      // During the async gap while conv-first is being streamed, swap the shared ancestor `cliBrain`
+      // (which was just verified for conv-first!) to a symlink pointing to `outsideBrain`.
+      let swapped = false;
+      const origCreateReadStream = fsSync.createReadStream;
+      const streamSpy = vi.spyOn(fsSync, 'createReadStream').mockImplementation((...args) => {
+        const stream = origCreateReadStream(...args);
+        if (!swapped && String(args[0]) === firstFile) {
+          stream.once('open', () => {
+            if (!swapped) {
+              swapped = true;
+              renameSync(cliBrain, movedBrain);
+              symlinkSync(outsideBrain, cliBrain);
+            }
+          });
+        }
+        return stream;
+      });
+
+      const afterSwap = await readNativeHistoricalUsage({
+        kind: 'antigravity',
+        windowStartMs,
+        windowEndMs: nowMs,
+        knownWorkbenchSessionIds: new Set(),
+        homeDir,
+        env: {},
+        cache,
+        cacheHorizonStartMs: horizonStartMs
+      });
+
+      expect(swapped).toBe(true);
+      // Only conv-first (read before swap) is returned; conv-second MUST be rejected despite shared ancestor
+      // having been verified before the await, and conv-second's cached entry MUST be evicted!
+      expect(afterSwap.records).toHaveLength(1);
+      expect(afterSwap.records[0]!.sessionId).toBe('conv-first');
+      expect(afterSwap.records[0]!.inputTokens + afterSwap.records[0]!.outputTokens).toBe(240);
+      expect(streamSpy.mock.calls.some((call) => String(call[0]) === secondFile)).toBe(false);
+      expect(cache.getStats().cachedFiles).toBe(1);
+    } finally {
+      cache.close();
+    }
+  });
+
+  it('RUX3-10: strictly enforces MAX_VISITED_DIR_ENTRIES (5,000) across 8 concurrent directory workers', async () => {
+    const homeDir = trackedDir('workbench-rux3-r3-10-');
+    const sessionsDir = path.join(homeDir, '.codex', 'sessions');
+    mkdirSync(sessionsDir, { recursive: true });
+    for (let i = 0; i < 8; i += 1) {
+      mkdirSync(path.join(sessionsDir, `d-${i}`), { recursive: true });
+    }
+
+    let syntheticFileLstats = 0;
+    const origOpendir = fsPromises.opendir;
+    const origLstat = fsPromises.lstat;
+
+    const makeDirent = (name: string, kind: 'dir' | 'file') => ({
+      name,
+      isSymbolicLink: () => false,
+      isDirectory: () => kind === 'dir',
+      isFile: () => kind === 'file'
+    });
+
+    vi.spyOn(fsPromises, 'opendir').mockImplementation(async (dirPath, ...rest) => {
+      const resolved = path.resolve(String(dirPath));
+      if (resolved === path.resolve(sessionsDir)) {
+        const entries = Array.from({ length: 8 }, (_, i) => makeDirent(`d-${i}`, 'dir'));
+        let idx = 0;
+        return {
+          async read() {
+            await Promise.resolve();
+            return idx < entries.length ? entries[idx++] : null;
+          },
+          async close() {}
+        } as unknown as Awaited<ReturnType<typeof origOpendir>>;
+      }
+      if (path.dirname(resolved) === path.resolve(sessionsDir)) {
+        let idx = 0;
+        return {
+          async read() {
+            await Promise.resolve();
+            if (idx >= 700) return null;
+            const name = `f-${idx++}.jsonl`;
+            return makeDirent(name, 'file');
+          },
+          async close() {}
+        } as unknown as Awaited<ReturnType<typeof origOpendir>>;
+      }
+      return origOpendir(dirPath, ...rest);
+    });
+
+    vi.spyOn(fsPromises, 'lstat').mockImplementation(async (targetPath, ...rest) => {
+      const targetStr = String(targetPath);
+      if (targetStr.startsWith(sessionsDir) && targetStr.endsWith('.jsonl')) {
+        syntheticFileLstats += 1;
+        // Return old mtime so files are counted as visited without requiring real disk files
+        return {
+          isSymbolicLink: () => false,
+          isFile: () => true,
+          isDirectory: () => false,
+          size: 128,
+          mtimeMs: 1,
+          ino: syntheticFileLstats
+        } as unknown as Awaited<ReturnType<typeof origLstat>>;
+      }
+      return origLstat(targetPath, ...rest);
+    });
+
+    const nowMs = Date.parse('2026-12-04T12:00:00.000Z');
+    const res = await readNativeHistoricalUsage({
+      kind: 'codex',
+      windowStartMs: nowMs - 7 * 86_400_000,
+      windowEndMs: nowMs,
+      knownWorkbenchSessionIds: new Set(),
+      homeDir,
+      env: {}
+    });
+
+    expect(res.supported).toBe(true);
+    // 8 subdirectory entries in root + accepted file entries across 8 concurrent workers must never exceed 5,000!
+    expect(8 + syntheticFileLstats).toBeLessThanOrEqual(5_000);
+    expect(8 + syntheticFileLstats).toBe(5_000);
   });
 });

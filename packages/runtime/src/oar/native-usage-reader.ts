@@ -89,6 +89,8 @@ export interface NativeHistoricalUsageCacheStats {
   readonly sqliteCoalesced: number;
   readonly sqliteScansStarted: number;
   readonly sqliteScansCompleted: number;
+  readonly lastSqliteScanStartedNs?: bigint;
+  readonly lastSqliteScanFinishedNs?: bigint;
   readonly cachedFiles: number;
   readonly cachedRecords: number;
   readonly cachedOpenCodeDbs: number;
@@ -190,6 +192,8 @@ export class NativeHistoricalUsageCache {
   #sqliteCoalesced = 0;
   #sqliteScansStarted = 0;
   #sqliteScansCompleted = 0;
+  #lastSqliteScanStartedNs: bigint | undefined;
+  #lastSqliteScanFinishedNs: bigint | undefined;
   #closed = false;
 
   get isClosed(): boolean {
@@ -362,8 +366,8 @@ export class NativeHistoricalUsageCache {
     runner: (
       registerWorker: (worker: Worker) => boolean,
       unregisterWorker: (worker: Worker) => void,
-      onScanStarted: () => void,
-      onScanCompleted: () => void
+      onScanStarted: (scanStartedNs?: bigint) => void,
+      onScanCompleted: (scanStartedNs?: bigint, scanFinishedNs?: bigint) => void
     ) => Promise<OpenCodeSqliteScanResult>
   ): Promise<OpenCodeSqliteScanResult> {
     if (this.#closed) {
@@ -393,15 +397,24 @@ export class NativeHistoricalUsageCache {
     };
     let startedCounted = false;
     let completedCounted = false;
-    const onScanStarted = (): void => {
+    const onScanStarted = (scanStartedNs?: bigint): void => {
       if (this.#closed || startedCounted) return;
       startedCounted = true;
       this.#sqliteScansStarted += 1;
+      if (typeof scanStartedNs === 'bigint') {
+        this.#lastSqliteScanStartedNs = scanStartedNs;
+      }
     };
-    const onScanCompleted = (): void => {
+    const onScanCompleted = (scanStartedNs?: bigint, scanFinishedNs?: bigint): void => {
       if (this.#closed || !startedCounted || completedCounted) return;
       completedCounted = true;
       this.#sqliteScansCompleted += 1;
+      if (typeof scanStartedNs === 'bigint') {
+        this.#lastSqliteScanStartedNs = scanStartedNs;
+      }
+      if (typeof scanFinishedNs === 'bigint') {
+        this.#lastSqliteScanFinishedNs = scanFinishedNs;
+      }
     };
 
     const run = runner(registerWorker, unregisterWorker, onScanStarted, onScanCompleted)
@@ -476,6 +489,8 @@ export class NativeHistoricalUsageCache {
     this.#sqliteCoalesced = 0;
     this.#sqliteScansStarted = 0;
     this.#sqliteScansCompleted = 0;
+    this.#lastSqliteScanStartedNs = undefined;
+    this.#lastSqliteScanFinishedNs = undefined;
   }
 
   close(): void {
@@ -502,6 +517,12 @@ export class NativeHistoricalUsageCache {
       sqliteCoalesced: this.#sqliteCoalesced,
       sqliteScansStarted: this.#sqliteScansStarted,
       sqliteScansCompleted: this.#sqliteScansCompleted,
+      ...(this.#lastSqliteScanStartedNs === undefined
+        ? {}
+        : { lastSqliteScanStartedNs: this.#lastSqliteScanStartedNs }),
+      ...(this.#lastSqliteScanFinishedNs === undefined
+        ? {}
+        : { lastSqliteScanFinishedNs: this.#lastSqliteScanFinishedNs }),
       cachedFiles,
       cachedRecords: this.#totalCachedRecords,
       cachedOpenCodeDbs: this.#openCodeSqliteByPath.size
@@ -656,10 +677,9 @@ function compareCandidateFilesDesc(left: CandidateFile, right: CandidateFile): n
 async function collectRecentFiles(
   rootDir: string,
   extension: string,
-  windowStartMs: number,
-  verifiedDirs?: Set<string>
+  windowStartMs: number
 ): Promise<readonly CandidateFile[]> {
-  if (!verifyNoSymlinkPathChain(rootDir, 'directory', verifiedDirs).ok) {
+  if (!verifyNoSymlinkPathChain(rootDir, 'directory').ok) {
     return [];
   }
 
@@ -719,6 +739,7 @@ async function collectRecentFiles(
       while (visitedEntries < MAX_VISITED_DIR_ENTRIES) {
         const entry = await dirHandle.read();
         if (entry === null) break;
+        if (visitedEntries >= MAX_VISITED_DIR_ENTRIES) break;
         visitedEntries += 1;
         if (entry.isSymbolicLink()) continue;
         const fullPath = path.join(dir, entry.name);
@@ -902,17 +923,18 @@ function runOpenCodeSqliteCandidateScan(
   maxSnapshotBytes: number,
   registerWorker?: (worker: Worker) => boolean,
   unregisterWorker?: (worker: Worker) => void,
-  onScanStarted?: () => void,
-  onScanCompleted?: () => void
+  onScanStarted?: (scanStartedNs?: bigint) => void,
+  onScanCompleted?: (scanStartedNs?: bigint, scanFinishedNs?: bigint) => void
 ): Promise<OpenCodeSqliteScanResult> {
   if (readBytes !== undefined) {
-    onScanStarted?.();
+    const scanStartedNs = process.hrtime.bigint();
+    onScanStarted?.(scanStartedNs);
     try {
       return Promise.resolve(
         scanOpenCodeSqliteCandidates(dbPath, scanStartMs, readBytes, maxSnapshotBytes)
       );
     } finally {
-      onScanCompleted?.();
+      onScanCompleted?.(scanStartedNs, process.hrtime.bigint());
     }
   }
 
@@ -939,6 +961,7 @@ function runOpenCodeSqliteCandidateScan(
 
     let settled = false;
     let scanStarted = false;
+    let workerScanStartedNs: bigint | undefined;
     const onMessage = (payload: unknown): void => {
       if (!isPlainRecord(payload) || payload.marker !== OPENCODE_SQLITE_WORKER_MARKER) {
         return;
@@ -946,7 +969,9 @@ function runOpenCodeSqliteCandidateScan(
       if (payload.phase === 'started') {
         if (!scanStarted) {
           scanStarted = true;
-          onScanStarted?.();
+          workerScanStartedNs =
+            typeof payload.scanStartedNs === 'bigint' ? payload.scanStartedNs : undefined;
+          onScanStarted?.(workerScanStartedNs);
         }
         return;
       }
@@ -956,17 +981,25 @@ function runOpenCodeSqliteCandidateScan(
         typeof payload.result.ok === 'boolean' &&
         Array.isArray(payload.result.candidates)
       ) {
-        finish(payload.result as unknown as OpenCodeSqliteScanResult);
+        const startedNs =
+          typeof payload.scanStartedNs === 'bigint' ? payload.scanStartedNs : workerScanStartedNs;
+        const finishedNs =
+          typeof payload.scanFinishedNs === 'bigint' ? payload.scanFinishedNs : undefined;
+        finish(payload.result as unknown as OpenCodeSqliteScanResult, startedNs, finishedNs);
         return;
       }
       finish({ ok: false, candidates: [] });
     };
 
-    const finish = (result: OpenCodeSqliteScanResult): void => {
+    const finish = (
+      result: OpenCodeSqliteScanResult,
+      scanStartedNs?: bigint,
+      scanFinishedNs?: bigint
+    ): void => {
       if (settled) return;
       settled = true;
       if (scanStarted) {
-        onScanCompleted?.();
+        onScanCompleted?.(scanStartedNs ?? workerScanStartedNs, scanFinishedNs);
       }
       worker.off('message', onMessage);
       unregisterWorker?.(worker);
@@ -1109,14 +1142,9 @@ export async function readOpenCodeHistoricalUsage(
 
   // Layer 5: Legacy JSON storage `<opencodeDir>/storage/message/`
   // Skips ONLY sessions present in SQLite for the requested window (never wider-horizon sessions).
-  const verifiedLegacyDirs = new Set<string>();
-  const legacyFiles = await collectRecentFiles(
-    legacyMessageDir,
-    '.json',
-    effectiveScanStartMs,
-    verifiedLegacyDirs
-  );
+  const legacyFiles = await collectRecentFiles(legacyMessageDir, '.json', effectiveScanStartMs);
   const validLegacyPaths = new Set<string>();
+  const verifiedLegacyDirs = new Set<string>();
   for (const file of legacyFiles) {
     const check = verifyNoSymlinkPathChain(file.filePath, 'file', verifiedLegacyDirs);
     if (!check.ok) {
@@ -1130,6 +1158,7 @@ export async function readOpenCodeHistoricalUsage(
       fileRecords = cached.records;
     } else {
       const parsed = await parseOpenCodeLegacyJsonFile(file.filePath, check.mtimeMs);
+      verifiedLegacyDirs.clear();
       fileRecords = parsed.records;
       if (parsed.complete) {
         options.cache?.setFile('opencode:legacy', {
@@ -1239,10 +1268,10 @@ async function readClaudeHistoricalUsage(
       : defaultClaudeConfigDir(env, home);
   const projectsDir = path.join(configDir, 'projects');
   const effectiveScanStartMs = resolveEffectiveScanStartMs(options);
-  const verifiedDirs = new Set<string>();
-  const files = await collectRecentFiles(projectsDir, '.jsonl', effectiveScanStartMs, verifiedDirs);
+  const files = await collectRecentFiles(projectsDir, '.jsonl', effectiveScanStartMs);
   const records: NativeHistoricalUsageRecord[] = [];
   const validPaths = new Set<string>();
+  const verifiedDirs = new Set<string>();
 
   for (const file of files) {
     const check = verifyNoSymlinkPathChain(file.filePath, 'file', verifiedDirs);
@@ -1257,6 +1286,7 @@ async function readClaudeHistoricalUsage(
       fileRecords = cached.records;
     } else {
       const parsed = await parseClaudeJsonlFile(file.filePath, check.mtimeMs);
+      verifiedDirs.clear();
       fileRecords = parsed.records;
       if (parsed.complete) {
         options.cache?.setFile('claude', {
@@ -1453,10 +1483,10 @@ async function readCodexHistoricalUsage(
       : defaultCodexHome(env, home);
   const sessionsDir = path.join(codexHome, 'sessions');
   const effectiveScanStartMs = resolveEffectiveScanStartMs(options);
-  const verifiedDirs = new Set<string>();
-  const files = await collectRecentFiles(sessionsDir, '.jsonl', effectiveScanStartMs, verifiedDirs);
+  const files = await collectRecentFiles(sessionsDir, '.jsonl', effectiveScanStartMs);
   const records: NativeHistoricalUsageRecord[] = [];
   const validPaths = new Set<string>();
+  const verifiedDirs = new Set<string>();
 
   for (const file of files) {
     const check = verifyNoSymlinkPathChain(file.filePath, 'file', verifiedDirs);
@@ -1471,6 +1501,7 @@ async function readCodexHistoricalUsage(
       fileRecords = cached.records;
     } else {
       const parsed = await parseCodexJsonlFile(file.filePath, check.mtimeMs);
+      verifiedDirs.clear();
       fileRecords = parsed.records;
       if (parsed.complete) {
         options.cache?.setFile('codex', {
@@ -1603,10 +1634,10 @@ async function readPiHistoricalUsage(
   if (agentDir === undefined) return [];
   const sessionsDir = path.join(agentDir, 'sessions');
   const effectiveScanStartMs = resolveEffectiveScanStartMs(options);
-  const verifiedDirs = new Set<string>();
-  const files = await collectRecentFiles(sessionsDir, '.jsonl', effectiveScanStartMs, verifiedDirs);
+  const files = await collectRecentFiles(sessionsDir, '.jsonl', effectiveScanStartMs);
   const records: NativeHistoricalUsageRecord[] = [];
   const validPaths = new Set<string>();
+  const verifiedDirs = new Set<string>();
 
   for (const file of files) {
     const check = verifyNoSymlinkPathChain(file.filePath, 'file', verifiedDirs);
@@ -1621,6 +1652,7 @@ async function readPiHistoricalUsage(
       fileRecords = cached.records;
     } else {
       const parsed = await parsePiJsonlFile(file.filePath, check.mtimeMs);
+      verifiedDirs.clear();
       fileRecords = parsed.records;
       if (parsed.complete) {
         options.cache?.setFile('pi', {
@@ -1686,8 +1718,7 @@ function parseAntigravityModelIdentity(rawModel: unknown): ModelIdentity {
  */
 async function collectAntigravityTranscriptFiles(
   brainDirs: readonly string[],
-  windowStartMs: number,
-  verifiedDirs?: Set<string>
+  windowStartMs: number
 ): Promise<readonly CandidateFile[]> {
   const topFiles: CandidateFile[] = [];
   let worstIndex = -1;
@@ -1719,7 +1750,7 @@ async function collectAntigravityTranscriptFiles(
 
   for (const brainDir of brainDirs) {
     if (visitedEntries >= MAX_VISITED_DIR_ENTRIES) break;
-    if (!verifyNoSymlinkPathChain(brainDir, 'directory', verifiedDirs).ok) continue;
+    if (!verifyNoSymlinkPathChain(brainDir, 'directory').ok) continue;
 
     let dirHandle;
     try {
@@ -1743,7 +1774,7 @@ async function collectAntigravityTranscriptFiles(
           'logs',
           'transcript.jsonl'
         );
-        const check = verifyNoSymlinkPathChain(transcriptPath, 'file', verifiedDirs);
+        const check = verifyNoSymlinkPathChain(transcriptPath, 'file');
         if (!check.ok) continue;
         if (check.size <= 0 || check.size > MAX_SINGLE_FILE_BYTES) continue;
         if (check.mtimeMs < windowStartMs) continue;
@@ -1849,15 +1880,11 @@ async function readAntigravityHistoricalUsage(
     path.join(geminiRoot, 'brain')
   ];
   const effectiveScanStartMs = resolveEffectiveScanStartMs(options);
-  const verifiedDirs = new Set<string>();
-  const files = await collectAntigravityTranscriptFiles(
-    brainDirs,
-    effectiveScanStartMs,
-    verifiedDirs
-  );
+  const files = await collectAntigravityTranscriptFiles(brainDirs, effectiveScanStartMs);
   const records: NativeHistoricalUsageRecord[] = [];
   const validPaths = new Set<string>();
   const seenStepKeys = new Set<string>();
+  const verifiedDirs = new Set<string>();
 
   for (const file of files) {
     const check = verifyNoSymlinkPathChain(file.filePath, 'file', verifiedDirs);
@@ -1882,6 +1909,7 @@ async function readAntigravityHistoricalUsage(
         sessionId,
         check.mtimeMs
       );
+      verifiedDirs.clear();
       fileRecords = parsed.records;
       fileDedupKeys = parsed.dedupKeys;
       if (parsed.complete) {

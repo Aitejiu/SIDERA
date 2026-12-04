@@ -2722,8 +2722,8 @@ rl.on('line', (line) => {
             runner(
               registerWorker,
               unregisterWorker,
-              () => {
-                onScanStarted();
+              (scanStartedNs) => {
+                onScanStarted(scanStartedNs);
                 resolveScanStarted();
               },
               onScanCompleted
@@ -2759,9 +2759,10 @@ rl.on('line', (line) => {
       expect(statsBeforeHealth.sqliteScansStarted).toBeGreaterThanOrEqual(1);
       expect(statsBeforeHealth.sqliteScansCompleted).toBe(0);
 
-      // Fire /api/health while the SQLite worker scan is actively running and assert exact overlap on 200 OK
+      // Fire /api/health while the SQLite worker scan is actively running and record process-wide monotonic timestamp
       const healthStart = performance.now();
       const healthRes = await fetch(`${baseUrl}/api/health`);
+      const healthReturnedNs = process.hrtime.bigint();
       const healthLatencyMs = performance.now() - healthStart;
       const statsAtHealthReturn = observedCache!.getStats();
       expect(healthRes.status).toBe(200);
@@ -2769,11 +2770,17 @@ rl.on('line', (line) => {
       expect(statsAtHealthReturn.sqliteScansCompleted).toBe(0);
       expect(healthLatencyMs).toBeLessThan(200);
 
-      // Finally wait for the cold worker scan HTTP request to complete and verify completion counter + exact tokens
+      // Finally wait for the cold worker scan HTTP request to complete and verify exact monotonic interval overlap
       const usageResult = await usagePromise;
       expect(usageResult.status).toBe(200);
       expect(usageResult.body.data.totals.totalTokens).toBe(rowCount * 120);
-      expect(observedCache!.getStats().sqliteScansCompleted).toBeGreaterThanOrEqual(1);
+      const finalStats = observedCache!.getStats();
+      expect(finalStats.sqliteScansCompleted).toBeGreaterThanOrEqual(1);
+      expect(finalStats.lastSqliteScanStartedNs).toBeTypeOf('bigint');
+      expect(finalStats.lastSqliteScanFinishedNs).toBeTypeOf('bigint');
+      expect(finalStats.lastSqliteScanStartedNs!).toBeGreaterThan(0n);
+      expect(healthReturnedNs).toBeGreaterThan(finalStats.lastSqliteScanStartedNs!);
+      expect(healthReturnedNs).toBeLessThan(finalStats.lastSqliteScanFinishedNs!);
     } finally {
       runScanSpy.mockRestore();
     }
