@@ -1,4 +1,4 @@
-import { createReadStream, existsSync, lstatSync, promises as fs, type Stats } from 'node:fs';
+import { createReadStream, lstatSync, promises as fs, readFileSync, type Stats } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -58,6 +58,7 @@ const MAX_JSONL_LINE_CHARS = 2 * 1024 * 1024;
 const MAX_SQLITE_MESSAGE_ROWS = 50_000;
 const MAX_SQLITE_PART_ROWS = 100_000;
 const MAX_SQLITE_SESSION_ROWS = 50_000;
+const MAX_SQLITE_WAL_SNAPSHOT_BYTES = 64 * 1024 * 1024;
 
 interface NormalizedTokenCounts {
   readonly inputTokens: number;
@@ -208,11 +209,6 @@ function normalizeOpenCodeTokens(raw: Record<string, unknown>): NormalizedTokenC
   };
 }
 
-function isPathInsideOrEqual(ancestorDir: string, targetPath: string): boolean {
-  const rel = path.relative(ancestorDir, targetPath);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-}
-
 function normalizeDarwinSystemAlias(targetPath: string): string {
   if (process.platform !== 'darwin') return targetPath;
   for (const prefix of ['/var', '/tmp', '/etc'] as const) {
@@ -224,54 +220,35 @@ function normalizeDarwinSystemAlias(targetPath: string): string {
 }
 
 /**
- * Verifies via `lstat` that `targetPath` and every intermediate component from
- * `anchorDir` (or from the filesystem root when outside `anchorDir`) are real,
- * non-symlink directories, and that `targetPath` itself is a non-symlink entry
- * of `expectedKind`. Rejects symlinked anchors as well.
+ * Verifies via `lstat` that every ancestor component from the filesystem root
+ * down to `targetPath` is a real, non-symlink directory, and that `targetPath`
+ * itself is a non-symlink entry of `expectedKind`.
  */
 function verifyNoSymlinkPathChain(
   targetPath: string,
-  expectedKind: 'file' | 'directory',
-  anchorDir?: string
+  expectedKind: 'file' | 'directory'
 ): { readonly ok: boolean; readonly size: number; readonly mtimeMs: number } {
   const fail = { ok: false, size: 0, mtimeMs: 0 } as const;
   if (!path.isAbsolute(targetPath)) return fail;
 
-  const resolvedTarget = path.resolve(targetPath);
-  const resolvedAnchor =
-    anchorDir !== undefined && path.isAbsolute(anchorDir) ? path.resolve(anchorDir) : undefined;
+  const normalized = normalizeDarwinSystemAlias(path.resolve(targetPath));
+  const parsed = path.parse(normalized);
+  const rel = normalized.slice(parsed.root.length);
+  const relativeSegments = rel === '' ? [] : rel.split(path.sep).filter((seg) => seg !== '');
 
-  let startDir: string;
-  let relativeSegments: string[];
-  let checkStart = true;
-
-  if (resolvedAnchor !== undefined && isPathInsideOrEqual(resolvedAnchor, resolvedTarget)) {
-    startDir = resolvedAnchor;
-    const rel = path.relative(resolvedAnchor, resolvedTarget);
-    relativeSegments = rel === '' ? [] : rel.split(path.sep).filter((seg) => seg !== '');
-  } else {
-    const normalized = normalizeDarwinSystemAlias(resolvedTarget);
-    const parsed = path.parse(normalized);
-    startDir = parsed.root;
-    const rel = normalized.slice(parsed.root.length);
-    relativeSegments = rel === '' ? [] : rel.split(path.sep).filter((seg) => seg !== '');
-    checkStart = false;
-  }
-
-  let current = startDir;
-  let lastStat: Stats | undefined;
-
-  if (checkStart) {
+  if (relativeSegments.length === 0) {
+    if (expectedKind !== 'directory') return fail;
     try {
-      const stat = lstatSync(current);
-      if (stat.isSymbolicLink()) return fail;
-      if (relativeSegments.length > 0 && !stat.isDirectory()) return fail;
-      lastStat = stat;
+      const rootStat = lstatSync(parsed.root);
+      if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return fail;
+      return { ok: true, size: rootStat.size, mtimeMs: rootStat.mtimeMs };
     } catch {
       return fail;
     }
   }
 
+  let current = parsed.root;
+  let lastStat: Stats | undefined;
   for (let i = 0; i < relativeSegments.length; i += 1) {
     current = path.join(current, relativeSegments[i]!);
     try {
@@ -291,6 +268,139 @@ function verifyNoSymlinkPathChain(
   return { ok: true, size: lastStat.size, mtimeMs: lastStat.mtimeMs };
 }
 
+function walChecksum(
+  buf: Buffer,
+  offset: number,
+  length: number,
+  bigEndian: boolean,
+  seed: readonly [number, number]
+): readonly [number, number] {
+  let s0 = seed[0] >>> 0;
+  let s1 = seed[1] >>> 0;
+  for (let i = 0; i < length; i += 8) {
+    const w0 = bigEndian ? buf.readUInt32BE(offset + i) : buf.readUInt32LE(offset + i);
+    const w1 = bigEndian ? buf.readUInt32BE(offset + i + 4) : buf.readUInt32LE(offset + i + 4);
+    s0 = (s0 + w0 + s1) >>> 0;
+    s1 = (s1 + w1 + s0) >>> 0;
+  }
+  return [s0, s1];
+}
+
+/**
+ * Pure-memory SQLite WAL frame validator and merger (per https://sqlite.org/walformat.html).
+ * Applies only valid committed transactions (`dbPages > 0`) onto `mainBuf` and patches the
+ * SQLite file header format versions from WAL (`2`) to rollback (`1`) so the merged buffer
+ * can be queried via `DatabaseSync(':memory:').deserialize(...)` with zero filesystem writes
+ * and zero `-shm` creation in the native CLI directory.
+ */
+function mergeWalIntoMemory(
+  mainBuf: Buffer,
+  walBuf: Buffer,
+  maxOutputBytes: number
+): Buffer | null {
+  if (walBuf.length < 32) return null;
+  const magic = walBuf.readUInt32BE(0);
+  if (magic !== 0x377f0682 && magic !== 0x377f0683) return null;
+  const bigEndian = magic === 0x377f0683;
+  const formatVersion = walBuf.readUInt32BE(4);
+  if (formatVersion !== 3007000) return null;
+  const pageSize = walBuf.readUInt32BE(8);
+  if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) !== 0) return null;
+
+  const salt1 = walBuf.readUInt32BE(16);
+  const salt2 = walBuf.readUInt32BE(20);
+  const hdrCk0 = walBuf.readUInt32BE(24);
+  const hdrCk1 = walBuf.readUInt32BE(28);
+  const computedHdrCk = walChecksum(walBuf, 0, 24, bigEndian, [0, 0]);
+  if (computedHdrCk[0] !== hdrCk0 || computedHdrCk[1] !== hdrCk1) return null;
+
+  let cksum: readonly [number, number] = computedHdrCk;
+  const frameSize = 24 + pageSize;
+  const committedPages = new Map<number, number>();
+  let pending: Array<{ readonly pgno: number; readonly payloadOffset: number }> = [];
+  let committedDbPages = 0;
+
+  for (let offset = 32; offset + frameSize <= walBuf.length; offset += frameSize) {
+    const pgno = walBuf.readUInt32BE(offset);
+    if (pgno === 0) break;
+    const dbPages = walBuf.readUInt32BE(offset + 4);
+    const fSalt1 = walBuf.readUInt32BE(offset + 8);
+    const fSalt2 = walBuf.readUInt32BE(offset + 12);
+    if (fSalt1 !== salt1 || fSalt2 !== salt2) break;
+
+    const fCk0 = walBuf.readUInt32BE(offset + 16);
+    const fCk1 = walBuf.readUInt32BE(offset + 20);
+    cksum = walChecksum(walBuf, offset, 8, bigEndian, cksum);
+    cksum = walChecksum(walBuf, offset + 24, pageSize, bigEndian, cksum);
+    if (cksum[0] !== fCk0 || cksum[1] !== fCk1) break;
+
+    pending.push({ pgno, payloadOffset: offset + 24 });
+    if (dbPages > 0) {
+      committedDbPages = dbPages;
+      for (const frame of pending) {
+        committedPages.set(frame.pgno, frame.payloadOffset);
+      }
+      pending = [];
+      for (const existingPgno of committedPages.keys()) {
+        if (existingPgno > committedDbPages) {
+          committedPages.delete(existingPgno);
+        }
+      }
+    }
+  }
+
+  if (committedDbPages <= 0) return null;
+  const targetBytes = committedDbPages * pageSize;
+  if (!Number.isSafeInteger(targetBytes) || targetBytes < 100 || targetBytes > maxOutputBytes) {
+    return null;
+  }
+
+  const merged = Buffer.alloc(targetBytes);
+  if (mainBuf.length > 0) {
+    mainBuf.copy(merged, 0, 0, Math.min(mainBuf.length, targetBytes));
+  }
+  for (const [pgno, payloadOffset] of committedPages) {
+    if (pgno >= 1 && pgno <= committedDbPages) {
+      walBuf.copy(merged, (pgno - 1) * pageSize, payloadOffset, payloadOffset + pageSize);
+    }
+  }
+
+  if (merged.subarray(0, 16).toString('utf8') !== 'SQLite format 3\0') return null;
+  if (merged[18] === 2) merged[18] = 1;
+  if (merged[19] === 2) merged[19] = 1;
+  merged.writeUInt32BE(committedDbPages, 28);
+  merged.writeUInt32BE(merged.readUInt32BE(24), 92);
+  return merged;
+}
+
+function openOpenCodeSqliteReadOnly(dbPath: string, dbSize: number): DatabaseSync | undefined {
+  const walPath = `${dbPath}-wal`;
+  const walCheck = verifyNoSymlinkPathChain(walPath, 'file');
+  if (walCheck.ok && walCheck.size > 0 && dbSize + walCheck.size <= MAX_SQLITE_WAL_SNAPSHOT_BYTES) {
+    try {
+      const mainBuf = dbSize > 0 ? readFileSync(dbPath) : Buffer.alloc(0);
+      const walBuf = readFileSync(walPath);
+      const merged = mergeWalIntoMemory(mainBuf, walBuf, MAX_SQLITE_WAL_SNAPSHOT_BYTES);
+      if (merged !== null) {
+        const memDb = new DatabaseSync(':memory:');
+        try {
+          memDb.deserialize(merged);
+          return memDb;
+        } catch {
+          memDb.close();
+        }
+      }
+    } catch {
+      // Fall back to immutable read-only main DB open below.
+    }
+  }
+  if (dbSize <= 0) return undefined;
+  return new DatabaseSync(`${pathToFileURL(dbPath).href}?mode=ro&immutable=1`, {
+    readOnly: true,
+    timeout: 500
+  });
+}
+
 function compareCandidateFilesDesc(left: CandidateFile, right: CandidateFile): number {
   return right.mtimeMs - left.mtimeMs || left.filePath.localeCompare(right.filePath);
 }
@@ -298,10 +408,9 @@ function compareCandidateFilesDesc(left: CandidateFile, right: CandidateFile): n
 async function collectRecentFiles(
   rootDir: string,
   extension: string,
-  windowStartMs: number,
-  anchorDir?: string
+  windowStartMs: number
 ): Promise<readonly CandidateFile[]> {
-  if (!verifyNoSymlinkPathChain(rootDir, 'directory', anchorDir).ok) {
+  if (!verifyNoSymlinkPathChain(rootDir, 'directory').ok) {
     return [];
   }
 
@@ -344,31 +453,46 @@ async function collectRecentFiles(
     }
     if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
 
-    let entries;
+    let dirHandle;
     try {
-      entries = await fs.readdir(dir, { withFileTypes: true });
+      dirHandle = await fs.opendir(dir, { bufferSize: 64 });
     } catch {
       return;
     }
 
-    for (const entry of entries) {
-      if (visitedEntries >= MAX_VISITED_DIR_ENTRIES) break;
-      visitedEntries += 1;
-      if (entry.isSymbolicLink()) continue;
-      const fullPath = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        await walk(fullPath, depth + 1);
-      } else if (entry.isFile() && entry.name.endsWith(extension)) {
-        try {
-          const stat = await fs.lstat(fullPath);
-          if (stat.isSymbolicLink() || !stat.isFile()) continue;
-          if (stat.size <= 0 || stat.size > MAX_SINGLE_FILE_BYTES) continue;
-          if (stat.mtimeMs < windowStartMs) continue;
-          considerFile({ filePath: fullPath, mtimeMs: stat.mtimeMs, size: stat.size });
-        } catch {
-          // Ignore disappeared or unreadable files.
+    const subdirs: string[] = [];
+    try {
+      while (visitedEntries < MAX_VISITED_DIR_ENTRIES) {
+        const entry = await dirHandle.read();
+        if (entry === null) break;
+        visitedEntries += 1;
+        if (entry.isSymbolicLink()) continue;
+        const fullPath = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (depth < MAX_SCAN_DEPTH && subdirs.length < MAX_VISITED_DIR_ENTRIES - visitedEntries) {
+            subdirs.push(fullPath);
+          }
+        } else if (entry.isFile() && entry.name.endsWith(extension)) {
+          try {
+            const stat = await fs.lstat(fullPath);
+            if (stat.isSymbolicLink() || !stat.isFile()) continue;
+            if (stat.size <= 0 || stat.size > MAX_SINGLE_FILE_BYTES) continue;
+            if (stat.mtimeMs < windowStartMs) continue;
+            considerFile({ filePath: fullPath, mtimeMs: stat.mtimeMs, size: stat.size });
+          } catch {
+            // Ignore disappeared or unreadable files.
+          }
         }
       }
+    } catch {
+      // Ignore unreadable or vanished directory mid-scan.
+    } finally {
+      await dirHandle.close().catch(() => undefined);
+    }
+
+    for (const subdir of subdirs) {
+      if (visitedEntries >= MAX_VISITED_DIR_ENTRIES) break;
+      await walk(subdir, depth + 1);
     }
   };
 
@@ -424,7 +548,6 @@ function resolveHomeDir(options: ReadNativeHistoricalUsageOptions): string {
 }
 
 function resolveOpenCodePaths(options: ReadNativeHistoricalUsageOptions): {
-  readonly home: string;
   readonly opencodeDir: string;
   readonly dbPath: string;
   readonly legacyMessageDir: string;
@@ -446,7 +569,6 @@ function resolveOpenCodePaths(options: ReadNativeHistoricalUsageOptions): {
       ? path.resolve(rawDbOverride)
       : path.join(opencodeDir, 'opencode.db');
   return {
-    home,
     opencodeDir,
     dbPath,
     legacyMessageDir: path.join(opencodeDir, 'storage', 'message')
@@ -490,27 +612,20 @@ function extractOpenCodeModelFromData(data: Record<string, unknown>): ModelIdent
 async function readOpenCodeHistoricalUsage(
   options: ReadNativeHistoricalUsageOptions
 ): Promise<readonly NativeHistoricalUsageRecord[]> {
-  const { home, dbPath, legacyMessageDir } = resolveOpenCodePaths(options);
+  const { dbPath, legacyMessageDir } = resolveOpenCodePaths(options);
   const records: NativeHistoricalUsageRecord[] = [];
   const countedMessageIds = new Set<string>();
   const countedSessionIds = new Set<string>();
   const messageMetaById = new Map<string, { readonly model: ModelIdentity; readonly timestampMs?: number }>();
   const windowStartSec = Math.floor(options.windowStartMs / 1000);
 
-  const dbAnchor = isPathInsideOrEqual(home, dbPath) ? home : undefined;
-  const dbCheck = verifyNoSymlinkPathChain(dbPath, 'file', dbAnchor);
+  const dbCheck = verifyNoSymlinkPathChain(dbPath, 'file');
   if (dbCheck.ok) {
     let db: DatabaseSync | undefined;
     let scannedPayloadBytes = 0;
     try {
-      const hasActiveSidecar =
-        existsSync(`${dbPath}-wal`) ||
-        existsSync(`${dbPath}-shm`) ||
-        existsSync(`${dbPath}-journal`);
-      const sqliteTarget = hasActiveSidecar
-        ? dbPath
-        : `${pathToFileURL(dbPath).href}?mode=ro&immutable=1`;
-      db = new DatabaseSync(sqliteTarget, { readOnly: true, timeout: 500 });
+      db = openOpenCodeSqliteReadOnly(dbPath, dbCheck.size);
+      if (db !== undefined) {
       const tableRows = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
         .all() as Array<Record<string, unknown>>;
@@ -896,6 +1011,7 @@ async function readOpenCodeHistoricalUsage(
           }
         }
       }
+      }
     } catch {
       // Corrupt/locked SQLite database degrades cleanly to legacy JSON fallback.
     } finally {
@@ -909,12 +1025,10 @@ async function readOpenCodeHistoricalUsage(
 
   // Layer 5: Legacy JSON storage `<opencodeDir>/storage/message/` (skip sessions already in SQLite)
   const sqliteSessionIds = new Set(countedSessionIds);
-  const legacyAnchor = isPathInsideOrEqual(home, legacyMessageDir) ? home : undefined;
   const legacyFiles = await collectRecentFiles(
     legacyMessageDir,
     '.json',
-    options.windowStartMs,
-    legacyAnchor
+    options.windowStartMs
   );
   for (const file of legacyFiles) {
     try {
@@ -976,8 +1090,7 @@ async function readClaudeHistoricalUsage(
       ? overrideDir
       : defaultClaudeConfigDir(env, home);
   const projectsDir = path.join(configDir, 'projects');
-  const anchorDir = isPathInsideOrEqual(home, projectsDir) ? home : undefined;
-  const files = await collectRecentFiles(projectsDir, '.jsonl', options.windowStartMs, anchorDir);
+  const files = await collectRecentFiles(projectsDir, '.jsonl', options.windowStartMs);
   const records: NativeHistoricalUsageRecord[] = [];
 
   for (const file of files) {
@@ -1089,8 +1202,7 @@ async function readCodexHistoricalUsage(
       ? overrideDir
       : defaultCodexHome(env, home);
   const sessionsDir = path.join(codexHome, 'sessions');
-  const anchorDir = isPathInsideOrEqual(home, sessionsDir) ? home : undefined;
-  const files = await collectRecentFiles(sessionsDir, '.jsonl', options.windowStartMs, anchorDir);
+  const files = await collectRecentFiles(sessionsDir, '.jsonl', options.windowStartMs);
   const records: NativeHistoricalUsageRecord[] = [];
 
   for (const file of files) {
@@ -1255,12 +1367,10 @@ function resolvePiAgentDirForUsage(options: ReadNativeHistoricalUsageOptions): s
 async function readPiHistoricalUsage(
   options: ReadNativeHistoricalUsageOptions
 ): Promise<readonly NativeHistoricalUsageRecord[]> {
-  const home = resolveHomeDir(options);
   const agentDir = resolvePiAgentDirForUsage(options);
   if (agentDir === undefined) return [];
   const sessionsDir = path.join(agentDir, 'sessions');
-  const anchorDir = isPathInsideOrEqual(home, sessionsDir) ? home : undefined;
-  const files = await collectRecentFiles(sessionsDir, '.jsonl', options.windowStartMs, anchorDir);
+  const files = await collectRecentFiles(sessionsDir, '.jsonl', options.windowStartMs);
   const records: NativeHistoricalUsageRecord[] = [];
 
   for (const file of files) {

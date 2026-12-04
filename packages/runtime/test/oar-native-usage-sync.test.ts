@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  copyFileSync,
   mkdirSync,
   promises as fsPromises,
   readdirSync,
@@ -1186,6 +1187,51 @@ describe('RUX-1 syncDiscovered, preferences, and native historical usage', () =>
     });
     expect(symEnvDbRes.records).toEqual([]);
 
+    // RUX1-02: Symlinked ancestor ABOVE homeDir must ALSO be rejected for both default and explicit OPENCODE_DB paths
+    const realParent = path.join(root, 'real-parent');
+    const realHome = path.join(realParent, 'home');
+    const realHomeDefaultOcDir = path.join(realHome, '.local', 'share', 'opencode');
+    mkdirSync(realHomeDefaultOcDir, { recursive: true });
+    const realHomeDefaultDb = path.join(realHomeDefaultOcDir, 'opencode.db');
+    const realHomeCustomDb = path.join(realHome, 'custom-opencode.db');
+    copyFileSync(customDbPath, realHomeDefaultDb);
+    copyFileSync(customDbPath, realHomeCustomDb);
+
+    const linkedParent = path.join(root, 'linked-parent');
+    symlinkSync(realParent, linkedParent);
+    const homeUnderLinkedParent = path.join(linkedParent, 'home');
+
+    const linkedParentDefaultRes = await readNativeHistoricalUsage({
+      kind: 'opencode',
+      windowStartMs,
+      windowEndMs: nowMs,
+      knownWorkbenchSessionIds: new Set(),
+      homeDir: homeUnderLinkedParent,
+      env: {}
+    });
+    expect(linkedParentDefaultRes.records).toEqual([]);
+
+    const linkedParentExplicitRes = await readNativeHistoricalUsage({
+      kind: 'opencode',
+      windowStartMs,
+      windowEndMs: nowMs,
+      knownWorkbenchSessionIds: new Set(),
+      homeDir: homeUnderLinkedParent,
+      env: { OPENCODE_DB: path.join(homeUnderLinkedParent, 'custom-opencode.db') }
+    });
+    expect(linkedParentExplicitRes.records).toEqual([]);
+
+    // Positive control on real (non-symlink) parent chain succeeds
+    const realParentExplicitRes = await readNativeHistoricalUsage({
+      kind: 'opencode',
+      windowStartMs,
+      windowEndMs: nowMs,
+      knownWorkbenchSessionIds: new Set(),
+      homeDir: realHome,
+      env: { OPENCODE_DB: realHomeCustomDb }
+    });
+    expect(realParentExplicitRes.records).toHaveLength(1);
+
     // 3a. Idle WAL-mode DB (after writer closed): byte SHA-256 and directory entries MUST remain identical
     const idleFilesBefore = readdirSync(customDbDir).sort();
     const idleDbShaBefore = sha256(customDbPath);
@@ -1239,6 +1285,33 @@ describe('RUX-1 syncDiscovered, preferences, and native historical usage', () =>
       expect(readdirSync(customDbDir).sort()).toEqual(liveFilesBefore);
       expect(sha256(customDbPath)).toBe(liveDbShaBefore);
       expect(sha256(`${customDbPath}-wal`)).toBe(liveWalShaBefore);
+
+      // 3c. RUX1-M02: Closed writer with ONLY opencode.db + opencode.db-wal (NO -shm) in a writable directory:
+      // MUST read uncheckpointed WAL tokens via pure-memory merge while NEVER creating opencode.db-shm
+      // and keeping both opencode.db and opencode.db-wal SHA-256 hashes 100% identical!
+      const walOnlyDir = path.join(root, 'wal-only-no-shm');
+      mkdirSync(walOnlyDir, { recursive: true });
+      const walOnlyDbPath = path.join(walOnlyDir, 'opencode.db');
+      copyFileSync(customDbPath, walOnlyDbPath);
+      copyFileSync(`${customDbPath}-wal`, `${walOnlyDbPath}-wal`);
+      expect(readdirSync(walOnlyDir).sort()).toEqual(['opencode.db', 'opencode.db-wal']);
+      const walOnlyDbShaBefore = sha256(walOnlyDbPath);
+      const walOnlyWalShaBefore = sha256(`${walOnlyDbPath}-wal`);
+
+      const walOnlyRes = await readNativeHistoricalUsage({
+        kind: 'opencode',
+        windowStartMs,
+        windowEndMs: nowMs,
+        knownWorkbenchSessionIds: new Set(),
+        homeDir: path.join(root, 'empty-home'),
+        env: { OPENCODE_DB: walOnlyDbPath }
+      });
+      expect(walOnlyRes.records).toHaveLength(2);
+      const walOnlyTotal = walOnlyRes.records.reduce((acc, r) => acc + r.inputTokens + r.outputTokens, 0);
+      expect(walOnlyTotal).toBe(750);
+      expect(readdirSync(walOnlyDir).sort()).toEqual(['opencode.db', 'opencode.db-wal']);
+      expect(sha256(walOnlyDbPath)).toBe(walOnlyDbShaBefore);
+      expect(sha256(`${walOnlyDbPath}-wal`)).toBe(walOnlyWalShaBefore);
     } finally {
       liveWriter.close();
     }
@@ -1324,7 +1397,7 @@ describe('RUX-1 syncDiscovered, preferences, and native historical usage', () =>
       nativeHistoricalUsage: { enabled: true, homeDir, env: {} }
     });
 
-    const origReaddir = fsPromises.readdir.bind(fsPromises);
+    const origOpendir = fsPromises.opendir.bind(fsPromises);
     let pauseOnProjects = true;
     let releaseScan!: () => void;
     const scanGate = new Promise<void>((resolve) => {
@@ -1335,17 +1408,17 @@ describe('RUX-1 syncDiscovered, preferences, and native historical usage', () =>
       scanPaused = resolve;
     });
 
-    const readdirSpy = vi.spyOn(fsPromises, 'readdir').mockImplementation((async (
-      dir: Parameters<typeof fsPromises.readdir>[0],
-      opts?: Parameters<typeof fsPromises.readdir>[1]
+    const opendirSpy = vi.spyOn(fsPromises, 'opendir').mockImplementation((async (
+      dir: Parameters<typeof fsPromises.opendir>[0],
+      opts?: Parameters<typeof fsPromises.opendir>[1]
     ) => {
       if (pauseOnProjects && String(dir) === path.join(homeDir, '.claude', 'projects')) {
         pauseOnProjects = false;
         scanPaused();
         await scanGate;
       }
-      return origReaddir(dir, opts as never);
-    }) as typeof fsPromises.readdir);
+      return origOpendir(dir, opts);
+    }) as typeof fsPromises.opendir);
 
     try {
       const summaryPromise = raceRuntime.executions.summarizeKindUsage({
@@ -1383,7 +1456,7 @@ describe('RUX-1 syncDiscovered, preferences, and native historical usage', () =>
         totalTokens: 0
       });
 
-      // RUX1-05: Closing runtime while summarizeKindUsage is mid-scan drains cleanly without touching closed DB
+      // RUX1-05 (graceful drain): Closing runtime while summarizeKindUsage is mid-scan drains cleanly without touching closed DB
       let releaseCloseGate!: () => void;
       const closeGate = new Promise<void>((resolve) => {
         releaseCloseGate = resolve;
@@ -1393,17 +1466,17 @@ describe('RUX-1 syncDiscovered, preferences, and native historical usage', () =>
         closeScanPaused = resolve;
       });
       let pauseForClose = true;
-      readdirSpy.mockImplementation((async (
-        dir: Parameters<typeof fsPromises.readdir>[0],
-        opts?: Parameters<typeof fsPromises.readdir>[1]
+      opendirSpy.mockImplementation((async (
+        dir: Parameters<typeof fsPromises.opendir>[0],
+        opts?: Parameters<typeof fsPromises.opendir>[1]
       ) => {
         if (pauseForClose && String(dir) === path.join(homeDir, '.claude', 'projects')) {
           pauseForClose = false;
           closeScanPaused();
           await closeGate;
         }
-        return origReaddir(dir, opts as never);
-      }) as typeof fsPromises.readdir);
+        return origOpendir(dir, opts);
+      }) as typeof fsPromises.opendir);
 
       const inFlightUsage = raceRuntime.executions
         .summarizeKindUsage({ kind: 'claude', days: 7, now })
@@ -1426,7 +1499,93 @@ describe('RUX-1 syncDiscovered, preferences, and native historical usage', () =>
         raceRuntime.executions.summarizeKindUsage({ kind: 'claude', days: 7, now })
       ).rejects.toMatchObject({ reasonCode: 'runtime_closed' });
     } finally {
-      readdirSpy.mockRestore();
+      opendirSpy.mockRestore();
+      if (db.open) db.close();
+    }
+  });
+
+  it('RUX1-05: resolves close() cleanly without runtime_release_incomplete when only a read-only usage scan exceeds terminationTimeoutMs', async () => {
+    const root = trackedDir('workbench-rux1-close-timeout-');
+    const homeDir = path.join(root, 'home');
+    const now = '2026-12-04T12:00:00.000Z';
+    const inWindowMs = Date.parse('2026-12-04T10:00:00.000Z');
+
+    const claudeProj = path.join(homeDir, '.claude', 'projects', 'slow');
+    mkdirSync(claudeProj, { recursive: true });
+    const claudeFile = path.join(claudeProj, 'slow.jsonl');
+    writeFileSync(
+      claudeFile,
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'ses_slow_scan',
+        timestamp: '2026-12-04T10:00:00.000Z',
+        message: {
+          id: 'm_slow',
+          role: 'assistant',
+          model: 'claude-sonnet-4-5',
+          usage: { input_tokens: 100, output_tokens: 50 }
+        }
+      }) + '\n'
+    );
+    utimesSync(claudeFile, new Date(inWindowMs), new Date(inWindowMs));
+
+    const db = createRuntimeDb();
+    const harness = createScriptedOarAdapter();
+    const runtime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'runtime-data'),
+      secretReader: { async read() { throw new Error('unused'); } },
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      oarAdapter: harness.adapter,
+      terminationTimeoutMs: 30,
+      nativeHistoricalUsage: { enabled: true, homeDir, env: {} }
+    });
+
+    const origOpendir = fsPromises.opendir.bind(fsPromises);
+    let releaseSlowScan!: () => void;
+    const slowScanGate = new Promise<void>((resolve) => {
+      releaseSlowScan = resolve;
+    });
+    let scanEntered!: () => void;
+    const scanEnteredPromise = new Promise<void>((resolve) => {
+      scanEntered = resolve;
+    });
+    let pauseOnce = true;
+
+    const opendirSpy = vi.spyOn(fsPromises, 'opendir').mockImplementation((async (
+      dir: Parameters<typeof fsPromises.opendir>[0],
+      opts?: Parameters<typeof fsPromises.opendir>[1]
+    ) => {
+      if (pauseOnce && String(dir) === path.join(homeDir, '.claude', 'projects')) {
+        pauseOnce = false;
+        scanEntered();
+        await slowScanGate;
+      }
+      return origOpendir(dir, opts);
+    }) as typeof fsPromises.opendir);
+
+    try {
+      const slowUsagePromise = runtime.executions
+        .summarizeKindUsage({ kind: 'claude', days: 7, now })
+        .catch((err) => err);
+      await scanEnteredPromise;
+
+      // No in-flight dispatches exist: close() MUST resolve cleanly after terminationTimeoutMs
+      // rather than throwing runtime_release_incomplete.
+      await expect(runtime.close()).resolves.toBeUndefined();
+      db.close();
+
+      // When the abandoned read-only scan later completes, it MUST reject cleanly with runtime_closed
+      // and NEVER touch the closed SQLite database.
+      releaseSlowScan();
+      const slowOutcome = await slowUsagePromise;
+      expect(slowOutcome).toMatchObject({
+        code: 'runtime_unavailable',
+        reasonCode: 'runtime_closed'
+      });
+    } finally {
+      releaseSlowScan();
+      opendirSpy.mockRestore();
       if (db.open) db.close();
     }
   });
@@ -1524,5 +1683,54 @@ describe('RUX-1 syncDiscovered, preferences, and native historical usage', () =>
     const ids = new Set(claudeBudgetRes.records.map((r) => r.sessionId));
     expect(ids.has('c-sess-519')).toBe(true);
     expect(ids.has('c-sess-0')).toBe(false);
+
+    // 3. RUX1-06: Single oversized directory (>5,000 entries) stops streaming opendir.read()
+    //    at MAX_VISITED_DIR_ENTRIES without enumerating remaining entries and closes handle.
+    const hugeHome = path.join(root, 'huge-home');
+    const hugeDir = path.join(hugeHome, '.claude', 'projects', 'huge');
+    mkdirSync(hugeDir, { recursive: true });
+    for (let i = 0; i < 5_050; i += 1) {
+      writeFileSync(path.join(hugeDir, `entry-${String(i).padStart(4, '0')}.txt`), '');
+    }
+
+    const origOpendir = fsPromises.opendir.bind(fsPromises);
+    let hugeDirReadCalls = 0;
+    let hugeDirClosed = false;
+    const opendirSpy = vi.spyOn(fsPromises, 'opendir').mockImplementation((async (
+      dir: Parameters<typeof fsPromises.opendir>[0],
+      opts?: Parameters<typeof fsPromises.opendir>[1]
+    ) => {
+      const handle = await origOpendir(dir, opts);
+      if (String(dir) === hugeDir) {
+        const origRead = handle.read.bind(handle);
+        const origClose = handle.close.bind(handle);
+        handle.read = (async () => {
+          hugeDirReadCalls += 1;
+          return origRead();
+        }) as typeof handle.read;
+        handle.close = (async () => {
+          hugeDirClosed = true;
+          return origClose();
+        }) as typeof handle.close;
+      }
+      return handle;
+    }) as typeof fsPromises.opendir);
+
+    try {
+      const hugeRes = await readNativeHistoricalUsage({
+        kind: 'claude',
+        windowStartMs,
+        windowEndMs: nowMs,
+        knownWorkbenchSessionIds: new Set(),
+        homeDir: hugeHome,
+        env: {}
+      });
+      expect(hugeRes.records).toEqual([]);
+      expect(hugeDirReadCalls).toBeLessThanOrEqual(5_000);
+      expect(hugeDirReadCalls).toBeLessThan(5_050);
+      expect(hugeDirClosed).toBe(true);
+    } finally {
+      opendirSpy.mockRestore();
+    }
   });
 });

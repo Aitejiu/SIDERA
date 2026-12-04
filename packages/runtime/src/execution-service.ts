@@ -2711,12 +2711,11 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       })
     );
 
-    // R1-14 / R2-09: Wait boundedly for any in-flight start() calls (prepare/image-write/dispatch)
-    // to observe #closing and finish cleanup before disposing native sessions.
-    // If timeout expires while dispatches remain in-flight, persist their unsettled
-    // `unknown / runtime_closed` receipts while SQLite is still open, mark `#disposed = true`
-    // so late continuations never touch a closed DB, and report `runtime_release_incomplete`.
-    let timedOut = false;
+    // R1-14 / R2-09 / RUX1-05: Wait boundedly for in-flight start() calls and read-only
+    // usage scans before disposing native sessions. Only unsettled execution dispatches
+    // trigger `unknown / runtime_closed` receipts and `runtime_release_incomplete`; slow
+    // read-only usage scans are abandoned cleanly and reject with `runtime_closed` once
+    // `#disposed = true` is observed after their async disk scan resolves.
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
@@ -2725,10 +2724,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
           ...this.#inFlightUsageSummaries
         ]),
         new Promise<void>((resolve) => {
-          timer = setTimeout(() => {
-            timedOut = true;
-            resolve();
-          }, this.#terminationTimeoutMs);
+          timer = setTimeout(resolve, this.#terminationTimeoutMs);
           timer.unref?.();
         })
       ]);
@@ -2736,9 +2732,8 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       if (timer !== undefined) clearTimeout(timer);
     }
 
-    const unsettledTimedOut =
-      timedOut || this.#inFlightDispatches.size > 0 || this.#inFlightUsageSummaries.size > 0;
-    if (unsettledTimedOut) {
+    const unsettledDispatches = this.#inFlightDispatches.size > 0;
+    if (unsettledDispatches) {
       const closeNow = this.#now();
       for (const entry of this.#inFlightDispatches) {
         const info = entry.claimInfo;
@@ -2779,7 +2774,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     this.#ownedExecutions.clear();
     this.#pendingPreDispatchInterrupts.clear();
 
-    if (unsettledTimedOut) {
+    if (unsettledDispatches) {
       throw new RuntimeModuleError(
         'runtime_unavailable',
         'In-flight execution dispatches did not finish before shutdown timeout.',
