@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -431,9 +431,10 @@ describe('RUX-5 Agent Studio', () => {
 
     render(
       <NewAgentDialog
-        runtimes={[opencodeRuntime, codexRuntime]}
+        runtimes={[opencodeRuntime, claudeRuntime, codexRuntime]}
         runtimeStatuses={{
           [opencodeRuntime.runtimeId]: ocStatus,
+          [claudeRuntime.runtimeId]: claudeStatus,
           [codexRuntime.runtimeId]: codexStatus
         }}
         resources={[sharedSkill]}
@@ -449,6 +450,18 @@ describe('RUX-5 Agent Studio', () => {
         onOpenRuntimes={() => undefined}
         onOpenRuntimeConfigs={() => undefined}
       />
+    );
+
+    // Synchronous 0ms DOM commit via flushSync on cached brand click (before any await or rAF)
+    fireEvent.click(screen.getByRole('radio', { name: /Codex/ }));
+    expect(screen.getByRole('option', { name: /GPT 6\.2 Sol/ })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    );
+    fireEvent.click(screen.getByRole('radio', { name: /OpenCode/ }));
+    expect(screen.getByRole('option', { name: /DeepSeek V4\.1 Flash/ })).toHaveAttribute(
+      'aria-selected',
+      'true'
     );
 
     // Clicking an inspiration prompt populates the builder composer
@@ -487,9 +500,11 @@ describe('RUX-5 Agent Studio', () => {
       })
       .mockResolvedValueOnce(turn1Done);
 
-    // OpenCode target borrows ready Codex read-only carrier cleanly with honest copy
+    // OpenCode target borrows ready Codex read-only carrier ahead of Claude with honest copy
     expect(
-      screen.getByText(/空白隔离目录 · Codex 只读沙箱（禁止写入与命令修改） · 生成配置将绑定至 OpenCode/)
+      screen.getByText(
+        /空白隔离目录 · Codex 只读沙箱（已禁用宿主继承 MCP 与写入修改） · 生成配置将绑定至 OpenCode/
+      )
     ).toBeVisible();
 
     await user.click(screen.getByRole('button', { name: '生成草稿' }));
@@ -509,10 +524,16 @@ describe('RUX-5 Agent Studio', () => {
     expect(screen.getByRole('textbox', { name: '系统指令（可选）' })).toHaveValue('## 检查列表\n- 测试覆盖');
     expect(screen.getByRole('button', { name: /Release Audit/ })).toHaveAttribute('aria-pressed', 'true');
 
-    // Switching target runtime clears prior carrier nativeSessionRef before sending follow-up turn
-    await user.click(screen.getByRole('radio', { name: /Codex/ }));
+    // Switching target runtime to Claude Code keeps Codex carrier by default (with 1-click switch to Claude direct)
+    await user.click(screen.getByRole('radio', { name: /Claude Code/ }));
     expect(
-      screen.getByText(/^空白隔离目录 · Codex 只读沙箱（禁止写入与命令修改）$/)
+      screen.getByText(
+        /空白隔离目录 · Codex 只读沙箱（已禁用宿主继承 MCP 与写入修改） · 生成配置将绑定至 Claude Code/
+      )
+    ).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '改用 Claude Code' }));
+    expect(
+      screen.getByText(/^空白隔离目录 · Claude Plan 受限模式（已禁用读写、命令与宿主配置）$/)
     ).toBeVisible();
     await user.clear(screen.getByRole('textbox', { name: '名称' }));
     await user.type(screen.getByRole('textbox', { name: '名称' }), '人工微调审查员');
@@ -537,7 +558,7 @@ describe('RUX-5 Agent Studio', () => {
     await user.click(screen.getByRole('button', { name: '生成草稿' }));
     expect(api.startAgentBuilderTurn).toHaveBeenLastCalledWith(
       expect.objectContaining({
-        runtimeId: codexRuntime.runtimeId,
+        runtimeId: claudeRuntime.runtimeId,
         currentDraft: {
           name: '人工微调审查员',
           description: '',
@@ -545,9 +566,9 @@ describe('RUX-5 Agent Studio', () => {
           skillIds: [sharedSkill.resourceId]
         },
         targetRuntime: {
-          kind: 'codex',
-          displayName: 'Codex CLI',
-          modelId: 'gpt-6.2-sol',
+          kind: 'claude',
+          displayName: 'Claude Code',
+          modelId: 'claude-sonnet-4-6',
           supportsSkills: true
         }
       })
@@ -719,12 +740,16 @@ describe('RUX-5 Agent Studio', () => {
   it('RUX5-R1-01/05/06: handles missing read-only carrier, Claude carrier hint + Antigravity incompatible skill block, and polling retry/stop recovery', async () => {
     const user = userEvent.setup();
 
-    // 1. No logged-in Codex/Claude carrier disables Builder inputs with honest message while allowing manual creation
+    // 1. With no ready Codex or Claude carrier, Builder inputs are disabled with honest read-only carrier notice while manual creation stays enabled
     const firstRender = render(
       <NewAgentDialog
-        runtimes={[opencodeRuntime, agyRuntime]}
+        runtimes={[opencodeRuntime, codexRuntime, agyRuntime]}
         runtimeStatuses={{
           [opencodeRuntime.runtimeId]: ocStatus,
+          [codexRuntime.runtimeId]: {
+            ...codexStatus,
+            auth: { providerId: 'openai', status: 'absent', reasonCode: 'auth_absent' }
+          },
           [agyRuntime.runtimeId]: agyStatus
         }}
         resources={[sharedSkill]}
@@ -742,7 +767,9 @@ describe('RUX-5 Agent Studio', () => {
       />
     );
     expect(
-      screen.getByText(/AI 草稿生成需要本机已登录的 Codex 或 Claude Code 提供只读\/Plan 受限执行环境/)
+      screen.getByText(
+        /AI 草稿生成需要本机已登录的 Codex CLI 或 Claude Code 提供只读\/Plan 受限并隔离宿主配置的执行环境/
+      )
     ).toBeVisible();
     expect(screen.getByRole('textbox', { name: '告诉 AI 你想构建什么智能体' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '生成草稿' })).toBeDisabled();
@@ -788,7 +815,7 @@ describe('RUX-5 Agent Studio', () => {
     await user.click(screen.getByRole('radio', { name: /Antigravity/ }));
     expect(
       screen.getByText(
-        /空白隔离目录 · Claude Plan 受限模式（已禁用读写与命令工具） · 生成配置将绑定至 Antigravity/
+        /空白隔离目录 · Claude Plan 受限模式（已禁用读写、命令与宿主配置） · 生成配置将绑定至 Antigravity/
       )
     ).toBeVisible();
 
@@ -1018,5 +1045,270 @@ describe('RUX-5 Agent Studio', () => {
     );
     // Automatic TTL expiry background refresh fires within ~250ms
     await waitFor(() => expect(syncRefreshCalls).toBeGreaterThanOrEqual(2), { timeout: 2_000 });
+  });
+
+  it('RUX5-R2-04/05/06: updates open forms from App.runtimeStatuses preserving user selections, retains incompatible skills on Builder merge, and handles unknown/404/retry/stop independently', async () => {
+    const user = userEvent.setup();
+
+    // 1. RUX5-R2-04 (NewAgentDialog): open dialog reacts to fresher App.runtimeStatuses without losing chosen non-default model/effort
+    const codexLoggedOutMultiModel: RuntimeNativeStatus = {
+      ...codexStatus,
+      checkedAt: '2026-12-04T00:00:00.000Z',
+      auth: { providerId: 'openai', status: 'absent', reasonCode: 'no_native_account' },
+      models: [
+        ...codexStatus.models,
+        {
+          providerId: 'openai',
+          modelId: 'gpt-6.2-custom',
+          displayName: 'GPT 6.2 Custom',
+          efforts: ['low', 'xhigh'],
+          defaultEffort: 'low'
+        }
+      ]
+    };
+    const codexLoggedInSameModels: RuntimeNativeStatus = {
+      ...codexLoggedOutMultiModel,
+      checkedAt: '2026-12-04T00:05:00.000Z',
+      auth: { providerId: 'openai', status: 'present', reasonCode: 'native_account_present' }
+    };
+    const dialogView = render(
+      <NewAgentDialog
+        runtimes={[codexRuntime, claudeRuntime, opencodeRuntime, agyRuntime]}
+        runtimeStatuses={{
+          [codexRuntime.runtimeId]: codexLoggedOutMultiModel,
+          [claudeRuntime.runtimeId]: claudeStatus,
+          [opencodeRuntime.runtimeId]: ocStatus,
+          [agyRuntime.runtimeId]: agyStatus
+        }}
+        resources={[sharedSkill]}
+        discovery={emptyDiscovery}
+        discoveryLoading={false}
+        discoveryError={null}
+        credentials={[]}
+        onClose={() => undefined}
+        onCreated={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onRuntimeRegistered={() => undefined}
+        onOpenConnections={() => undefined}
+        onOpenRuntimes={() => undefined}
+        onOpenRuntimeConfigs={() => undefined}
+      />
+    );
+    await user.click(screen.getByRole('radio', { name: /Codex/ }));
+    await user.click(screen.getByRole('option', { name: /GPT 6\.2 Custom/ }));
+    await user.click(screen.getByRole('radio', { name: /xhigh/i }));
+    expect(screen.getByText(/未检测到本机登录/)).toBeVisible();
+
+    dialogView.rerender(
+      <NewAgentDialog
+        runtimes={[codexRuntime, claudeRuntime, opencodeRuntime, agyRuntime]}
+        runtimeStatuses={{
+          [codexRuntime.runtimeId]: codexLoggedInSameModels,
+          [claudeRuntime.runtimeId]: claudeStatus,
+          [opencodeRuntime.runtimeId]: ocStatus,
+          [agyRuntime.runtimeId]: agyStatus
+        }}
+        resources={[sharedSkill]}
+        discovery={emptyDiscovery}
+        discoveryLoading={false}
+        discoveryError={null}
+        credentials={[]}
+        onClose={() => undefined}
+        onCreated={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onRuntimeRegistered={() => undefined}
+        onOpenConnections={() => undefined}
+        onOpenRuntimes={() => undefined}
+        onOpenRuntimeConfigs={() => undefined}
+      />
+    );
+    await waitFor(() =>
+      expect(screen.getByText(/使用 Codex 本机当前账号/)).toBeVisible()
+    );
+    expect(screen.getByRole('option', { name: /GPT 6\.2 Custom/ })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    );
+    expect(screen.getByRole('radio', { name: /xhigh/i })).toHaveAttribute('aria-checked', 'true');
+
+    // 2. RUX5-R2-05: Select shared Skill on Codex -> switch to Antigravity -> Builder returns skillIds:[] -> selected Skill remains preserved and submission stays blocked!
+    await user.click(screen.getByRole('button', { name: /Release Audit/ }));
+    await user.click(screen.getByRole('radio', { name: /Antigravity/ }));
+    expect(screen.getByText('1 项已选')).toBeVisible();
+    expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeDisabled();
+
+    api.startAgentBuilderTurn.mockResolvedValueOnce({
+      executionId: '88888888-8888-4888-8888-888888888901',
+      sessionId: 'ses-r205',
+      state: 'preparing'
+    });
+    api.getAgentBuilderTurn.mockResolvedValueOnce({
+      executionId: '88888888-8888-4888-8888-888888888901',
+      sessionId: 'ses-r205',
+      state: 'succeeded',
+      replyText: '已生成 Antigravity 草案。',
+      draftParseFailed: false,
+      draft: {
+        name: '保留技能校验助手',
+        description: '验证不兼容 skill 不被静默抹除',
+        instructions: '遵守系统规范',
+        skillIds: []
+      }
+    });
+    await user.type(
+      screen.getByRole('textbox', { name: '告诉 AI 你想构建什么智能体' }),
+      '帮我填一份草案'
+    );
+    await user.click(screen.getByRole('button', { name: '生成草稿' }));
+    await waitFor(() =>
+      expect(screen.getByRole('textbox', { name: '名称' })).toHaveValue('保留技能校验助手')
+    );
+    expect(screen.getByText('1 项已选')).toBeVisible();
+    expect(
+      screen.getByText(/当前所选 Runtime（Antigravity）不支持按需 Skill 投递；请先清空已选的 1 个 Skill/)
+    ).toBeVisible();
+    expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeDisabled();
+
+    // 3. RUX5-R2-06: state='unknown' stays active & polling, generic non-builder_turn_not_found 404 enters recoverable error,
+    //    retry & stop work even when target choice temporarily resolves runtime=null, AND stop error + observe error show together!
+    api.startAgentBuilderTurn.mockResolvedValueOnce({
+      executionId: '88888888-8888-4888-8888-888888888902',
+      sessionId: 'ses-r206',
+      state: 'preparing'
+    });
+    api.getAgentBuilderTurn
+      .mockResolvedValueOnce({
+        executionId: '88888888-8888-4888-8888-888888888902',
+        sessionId: 'ses-r206',
+        state: 'unknown',
+        replyText: '状态短暂不明…',
+        draft: null,
+        draftParseFailed: false
+      })
+      .mockRejectedValueOnce(new ApiError(404, 'route_not_found', 'proxy 404'))
+      .mockResolvedValueOnce({
+        executionId: '88888888-8888-4888-8888-888888888902',
+        sessionId: 'ses-r206',
+        state: 'succeeded',
+        replyText: '穿越 unknown 与瞬时 404 完成',
+        draftParseFailed: false,
+        draft: {
+          name: '韧性恢复助手',
+          description: '',
+          instructions: '',
+          skillIds: []
+        }
+      });
+    api.interruptAgentBuilderTurn.mockRejectedValueOnce(new Error('停止通道暂时不可用'));
+
+    await user.type(
+      screen.getByRole('textbox', { name: '告诉 AI 你想构建什么智能体' }),
+      '验证恢复与停止共显'
+    );
+    await user.click(screen.getByRole('button', { name: '生成草稿' }));
+
+    // Passes through unknown without clearing active turn, then hits generic 404 -> enters recoverable error banner
+    await waitFor(() =>
+      expect(screen.getByText(/观察生成状态暂时中断：proxy 404/)).toBeVisible()
+    );
+    expect(screen.getByRole('button', { name: '生成草稿' })).toBeDisabled();
+
+    // Even when target installation becomes null (runtime missing from runtimes list), Retry & Stop remain active AND show stop error alongside observe error!
+    dialogView.rerender(
+      <NewAgentDialog
+        runtimes={[claudeRuntime, codexRuntime, opencodeRuntime]}
+        runtimeStatuses={{
+          [claudeRuntime.runtimeId]: claudeStatus,
+          [codexRuntime.runtimeId]: codexStatus,
+          [opencodeRuntime.runtimeId]: ocStatus
+        }}
+        resources={[sharedSkill]}
+        discovery={emptyDiscovery}
+        discoveryLoading={false}
+        discoveryError={null}
+        credentials={[]}
+        onClose={() => undefined}
+        onCreated={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onRuntimeRegistered={() => undefined}
+        onOpenConnections={() => undefined}
+        onOpenRuntimes={() => undefined}
+        onOpenRuntimeConfigs={() => undefined}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: '停止生成' }));
+    await waitFor(() => expect(screen.getByText('停止通道暂时不可用')).toBeVisible());
+    expect(screen.getByText(/观察生成状态暂时中断：proxy 404/)).toBeVisible();
+
+    // Retry observe succeeds even while runtime===null
+    await user.click(screen.getByRole('button', { name: '重试继续观察' }));
+    await waitFor(() =>
+      expect(screen.getByText('穿越 unknown 与瞬时 404 完成')).toBeVisible()
+    );
+    dialogView.unmount();
+
+    // 4. RUX5-R2-04 (RoleSettings): open RoleSettings consumes updated App.runtimeStatuses preserving selected non-default model/effort & single callback count
+    const customConfig: RuntimeConfigSummary = {
+      ...baseConfig,
+      runtimeId: codexRuntime.runtimeId,
+      model: { providerId: 'openai', modelId: 'gpt-6.2-custom' },
+      thinking: { variant: 'xhigh' }
+    };
+    const roleForSettings: RoleSummary = {
+      roleId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa9',
+      name: '设置实时刷新角色',
+      description: '',
+      instructions: '',
+      revision: 1,
+      archived: false,
+      runtimeConfigId: customConfig.runtimeConfigId,
+      resources: [],
+      runnable: true,
+      missing: []
+    };
+    const settingsOnStatusUpdated = vi.fn();
+    api.nativeStatus.mockResolvedValueOnce(codexLoggedInSameModels);
+    const settingsView = render(
+      <RoleSettings
+        role={roleForSettings}
+        roles={[roleForSettings]}
+        configs={[customConfig]}
+        runtimes={[codexRuntime]}
+        runtimeStatuses={{ [codexRuntime.runtimeId]: codexLoggedOutMultiModel }}
+        onRuntimeStatusUpdated={settingsOnStatusUpdated}
+        credentials={[]}
+        onChanged={() => undefined}
+      />
+    );
+    expect(screen.getByRole('option', { name: /GPT 6\.2 Custom/ })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    );
+    expect(screen.getByRole('radio', { name: /xhigh/i })).toHaveAttribute('aria-checked', 'true');
+
+    settingsView.rerender(
+      <RoleSettings
+        role={roleForSettings}
+        roles={[roleForSettings]}
+        configs={[customConfig]}
+        runtimes={[codexRuntime]}
+        runtimeStatuses={{ [codexRuntime.runtimeId]: codexLoggedInSameModels }}
+        onRuntimeStatusUpdated={settingsOnStatusUpdated}
+        credentials={[]}
+        onChanged={() => undefined}
+      />
+    );
+    await waitFor(() => expect(screen.getByText('本机账号可用')).toBeVisible());
+    expect(screen.getByRole('option', { name: /GPT 6\.2 Custom/ })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    );
+    expect(screen.getByRole('radio', { name: /xhigh/i })).toHaveAttribute('aria-checked', 'true');
+
+    // Explicit re-inspect invokes onRuntimeStatusUpdated exactly once (single notification path)
+    settingsOnStatusUpdated.mockClear();
+    await user.click(screen.getByRole('button', { name: '刷新模型目录' }));
+    await waitFor(() => expect(settingsOnStatusUpdated).toHaveBeenCalledTimes(1));
   });
 });

@@ -206,8 +206,11 @@ export function RuntimeWorkspacePane({
         return;
       }
       setAuthStatus(next);
-      onRuntimeStatusUpdated?.(next);
-      publishRuntimeNativeStatus(next);
+      if (onRuntimeStatusUpdated !== undefined) {
+        onRuntimeStatusUpdated(next);
+      } else {
+        publishRuntimeNativeStatus(next);
+      }
     } catch (checkError) {
       if (
         !mountedRef.current ||

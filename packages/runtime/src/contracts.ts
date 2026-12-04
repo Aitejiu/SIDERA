@@ -802,6 +802,8 @@ export interface RuntimePreparationResourceSnapshot {
   readonly deliveryVersion: string;
   readonly workspaceDirectory?: string;
   readonly authSource?: RuntimeAuthSource;
+  readonly permissionProfile?: ExecutionPermissionProfile;
+  readonly instructions?: readonly string[];
   readonly modelCredential?: {
     readonly credentialId: Uuid;
     readonly version: number;

@@ -147,7 +147,15 @@ export function upgradeTransitionalOarCapabilities(
   const hasPendingCutover = Object.values(installation.capabilities).some(
     (entry) => entry?.reasonCode === 'oar_session_pending_cutover'
   );
-  if (!hasPendingCutover) return installation;
+  if (!hasPendingCutover) {
+    const normalized = stripUnsupportedBuilderReadOnly(
+      installation.kind,
+      installation.capabilities
+    );
+    return normalized === installation.capabilities
+      ? installation
+      : { ...installation, capabilities: normalized };
+  }
   if (!isOarRuntimeKind(installation.kind) && installation.kind !== 'cursor') {
     return installation;
   }
@@ -175,28 +183,58 @@ export function upgradeTransitionalOarCapabilities(
   );
   return {
     ...installation,
-    capabilities: withBuilderReadOnlyConstraint(installation.kind, {
+    capabilities: {
       ...upgraded,
       ...(installation.capabilities.interactiveTerminal === undefined
         ? {}
         : { interactiveTerminal: installation.capabilities.interactiveTerminal })
-    })
+    }
+  };
+}
+
+function stripUnsupportedBuilderReadOnly(
+  kind: string,
+  capabilities: RuntimeInstallation['capabilities']
+): RuntimeInstallation['capabilities'] {
+  const execution = capabilities.execution;
+  if (kind === 'claude' || kind === 'codex' || execution?.constraints?.builderReadOnly === undefined) {
+    return capabilities;
+  }
+  const restConstraints = { ...execution.constraints };
+  delete restConstraints.builderReadOnly;
+  return {
+    ...capabilities,
+    execution: {
+      ...execution,
+      constraints: restConstraints
+    }
   };
 }
 
 function withBuilderReadOnlyConstraint(
   kind: string,
-  capabilities: RuntimeInstallation['capabilities']
+  capabilities: RuntimeInstallation['capabilities'],
+  options?: { readonly addClaudeIfMissing?: boolean }
 ): RuntimeInstallation['capabilities'] {
+  const stripped = stripUnsupportedBuilderReadOnly(kind, capabilities);
   if (kind !== 'codex' && kind !== 'claude') {
-    return capabilities;
+    return stripped;
   }
-  const execution = capabilities.execution;
+  if (kind === 'claude' && options?.addClaudeIfMissing === false) {
+    return stripped;
+  }
+  const execution = stripped.execution;
   if (execution?.status !== 'supported' || execution.constraints?.builderReadOnly === true) {
-    return capabilities;
+    return stripped;
+  }
+  if (kind === 'claude') {
+    const staticCaps = staticSessionCapabilitiesForInstallation('claude', '/usr/bin/claude', '2.0.0');
+    if (staticCaps.refusedSessionOptions?.userConfiguration !== undefined) {
+      return stripped;
+    }
   }
   return {
-    ...capabilities,
+    ...stripped,
     execution: {
       ...execution,
       constraints: {
@@ -209,14 +247,19 @@ function withBuilderReadOnlyConstraint(
 
 export function projectInteractiveTerminalCapability(
   installation: RuntimeInstallation,
-  backendAvailable: boolean
+  backendAvailable: boolean,
+  options?: { readonly addClaudeIfMissing?: boolean }
 ): RuntimeInstallation {
   const normalized = upgradeTransitionalOarCapabilities(installation);
   const catalog = getOarRuntimeCatalogEntry(normalized.kind);
-  const capabilities = withBuilderReadOnlyConstraint(normalized.kind, {
-    ...normalized.capabilities,
-    interactiveTerminal: interactiveTerminalCapabilityFor(normalized.kind, backendAvailable)
-  });
+  const capabilities = withBuilderReadOnlyConstraint(
+    normalized.kind,
+    {
+      ...normalized.capabilities,
+      interactiveTerminal: interactiveTerminalCapabilityFor(normalized.kind, backendAvailable)
+    },
+    options
+  );
   return {
     ...normalized,
     ...(catalog === undefined ? {} : { brand: catalog.brand }),
@@ -375,7 +418,10 @@ function capabilitiesFromOar(
   const executionConstraints: Record<string, unknown> = {
     ...(sessionCaps.steer === undefined ? {} : { steer: sessionCaps.steer }),
     ...(sessionCaps.images === undefined ? {} : { images: sessionCaps.images }),
-    ...(kind === 'codex' || kind === 'claude' ? { builderReadOnly: true } : {})
+    ...(kind === 'codex' ||
+    (kind === 'claude' && sessionCaps.refusedSessionOptions?.userConfiguration === undefined)
+      ? { builderReadOnly: true }
+      : {})
   };
   const resourceConstraints: Record<string, unknown> = hasMcpTransports
     ? {
@@ -416,6 +462,7 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
   readonly #authorizer: RuntimeAuthorizer;
   readonly #probeVersion: ((executablePath: string, kind?: string) => Promise<string>) | undefined;
   readonly #oarAdapter: OarRuntimeAdapter;
+  readonly #hasCustomOarAdapter: boolean;
   readonly #idFactory: () => string;
   readonly #now: () => string;
   readonly #interactiveTerminalAvailable: () => boolean;
@@ -427,6 +474,7 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
     this.#discovery = options.discovery;
     this.#authorizer = options.authorizer ?? FAIL_CLOSED_INSTALLATION_AUTHORIZER;
     this.#probeVersion = options.probeVersion;
+    this.#hasCustomOarAdapter = options.oarAdapter !== undefined;
     this.#oarAdapter = options.oarAdapter ?? createDefaultOarRuntimeAdapter();
     this.#idFactory = options.idFactory ?? randomUUID;
     this.#now = options.now ?? (() => new Date().toISOString());
@@ -446,7 +494,8 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
   #project(installation: RuntimeInstallation): RuntimeInstallation {
     return projectInteractiveTerminalCapability(
       installation,
-      this.#interactiveTerminalAvailable()
+      this.#interactiveTerminalAvailable(),
+      { addClaudeIfMissing: !this.#hasCustomOarAdapter }
     );
   }
 

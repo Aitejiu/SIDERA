@@ -46,6 +46,7 @@ interface BuilderTurnRecord {
   readonly operationId: string;
   readonly runtimeId: string;
   readonly validSkillIds: ReadonlySet<string>;
+  readonly initialReceipt: BuilderStartReceiptData;
   readonly initialNativeSessionRef?: NativeSessionRef;
 }
 
@@ -77,12 +78,7 @@ interface InFlightStartEntry {
 }
 
 function isTerminalExecutionState(state: ExecutionState): boolean {
-  return (
-    state === 'succeeded' ||
-    state === 'failed' ||
-    state === 'interrupted' ||
-    state === 'unknown'
-  );
+  return state === 'succeeded' || state === 'failed' || state === 'interrupted';
 }
 
 function invalidRequest(message: string, reasonCode = 'invalid_request'): RuntimeModuleError {
@@ -239,15 +235,19 @@ function parseCurrentDraft(value: unknown): AgentBuilderDraftPayload | undefined
     }
     skillIds = [];
     for (const entry of obj.skillIds) {
-      if (typeof entry !== 'string' || entry.trim() === '') {
+      if (typeof entry !== 'string') {
         throw invalidRequest("'currentDraft.skillIds' items must be non-empty strings.");
       }
-      if (entry.trim().length > MAX_DRAFT_SKILL_ID_CHARS) {
+      if (entry.length > MAX_DRAFT_SKILL_ID_CHARS) {
         throw invalidRequest(
           `'currentDraft.skillIds' items must not exceed ${MAX_DRAFT_SKILL_ID_CHARS} characters.`
         );
       }
-      skillIds.push(entry.trim());
+      const trimmed = entry.trim();
+      if (trimmed === '') {
+        throw invalidRequest("'currentDraft.skillIds' items must be non-empty strings.");
+      }
+      skillIds.push(trimmed);
     }
   }
   return {
@@ -561,14 +561,9 @@ export function registerAgentBuilderRoutes(
           'operation_conflict'
         );
       }
-      const liveSnapshot = await runtime.executions.observe(existingByOp.executionId);
       reply.code(202);
       return {
-        data: {
-          executionId: existingByOp.executionId,
-          sessionId: existingByOp.sessionId,
-          state: liveSnapshot.state
-        }
+        data: existingByOp.initialReceipt
       };
     }
 
@@ -702,12 +697,18 @@ export function registerAgentBuilderRoutes(
       }
 
       const executionId = receipt.executionId;
+      const initialReceipt: BuilderStartReceiptData = {
+        executionId,
+        sessionId,
+        state: 'preparing'
+      };
       const record: BuilderTurnRecord = {
         executionId,
         sessionId,
         operationId,
         runtimeId,
         validSkillIds,
+        initialReceipt,
         ...(receipt.nativeSessionRef === undefined
           ? {}
           : { initialNativeSessionRef: receipt.nativeSessionRef })
@@ -729,11 +730,7 @@ export function registerAgentBuilderRoutes(
 
       return {
         kind: 'accepted',
-        data: {
-          executionId,
-          sessionId,
-          state: 'preparing' as ExecutionState
-        }
+        data: initialReceipt
       };
     })();
     const trackedStartPromise = startTaskPromise.finally(() => {

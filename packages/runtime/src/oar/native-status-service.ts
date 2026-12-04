@@ -1097,9 +1097,13 @@ export class OarNativeStatusService implements RuntimeNativeStatusService {
       ) {
         const nowMs = parseIsoTimestampMs(this.#now());
         if (nowMs >= cached.cachedAtMs && nowMs - cached.cachedAtMs < this.#cacheTtlMs) {
-          return projectStatusFromSnapshot(cached, requestedProvider);
+          const projected = projectStatusFromSnapshot(cached, requestedProvider);
+          if (projected.auth?.status === 'present') {
+            return projected;
+          }
+        } else {
+          this.#snapshots.delete(installation.runtimeId);
         }
-        this.#snapshots.delete(installation.runtimeId);
       }
     }
 
@@ -1260,6 +1264,7 @@ export class OarNativeStatusService implements RuntimeNativeStatusService {
       const healthyForCache =
         authResult.status === 'fulfilled' &&
         modelsResult.status === 'fulfilled' &&
+        usageResult.status === 'fulfilled' &&
         (catalog.credentialScope !== 'per_provider' || providersResult.status === 'fulfilled') &&
         defaultProjection.auth?.status === 'present';
       const currentGen = this.#generations.get(installation.runtimeId) ?? 0;

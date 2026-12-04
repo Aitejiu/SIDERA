@@ -11,6 +11,7 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import diagnosticsChannel from 'node:diagnostics_channel';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -165,15 +166,26 @@ class ScriptedBuilderGateway implements RuntimeExecutionGateway {
 
 async function createBuilderTestApp(gateway: ScriptedBuilderGateway, dataDir = temporaryDirectory()) {
   const shimDir = temporaryDirectory();
+  const fakeClaude = path.join(shimDir, 'claude');
   const fakeCodex = path.join(shimDir, 'codex');
   const fakeOpenCode = path.join(shimDir, 'opencode');
+  const fakeAgy = path.join(shimDir, 'agy');
+  writeFileSync(fakeClaude, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   writeFileSync(fakeCodex, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   writeFileSync(fakeOpenCode, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  writeFileSync(fakeAgy, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
 
   const workbench = await createWorkbenchApp({
     dataDir,
     runtimeExecutionGateway: gateway,
-    runtimeProbeVersion: async (_exec, kind) => (kind === 'codex' ? 'v0.174.0' : 'v2.3.2'),
+    runtimeProbeVersion: async (_exec, kind) =>
+      kind === 'claude'
+        ? 'v2.1.322'
+        : kind === 'codex'
+          ? 'v0.174.0'
+          : kind === 'antigravity'
+            ? 'v1.5.24'
+            : 'v2.3.2',
     catalogSecretStore: {
       putNew: async () => undefined,
       replaceOwned: async () => undefined,
@@ -182,6 +194,10 @@ async function createBuilderTestApp(gateway: ScriptedBuilderGateway, dataDir = t
     }
   });
   openApps.push(workbench);
+  const claudeInstalled = await workbench.modules.runtime.installations.register({
+    executablePath: fakeClaude,
+    kind: 'claude'
+  });
   const codexInstalled = await workbench.modules.runtime.installations.register({
     executablePath: fakeCodex,
     kind: 'codex'
@@ -190,11 +206,17 @@ async function createBuilderTestApp(gateway: ScriptedBuilderGateway, dataDir = t
     executablePath: fakeOpenCode,
     kind: 'opencode'
   });
+  const agyInstalled = await workbench.modules.runtime.installations.register({
+    executablePath: fakeAgy,
+    kind: 'antigravity'
+  });
   return {
     workbench,
     dataDir,
-    runtimeId: codexInstalled.runtimeId,
-    opencodeRuntimeId: opencodeInstalled.runtimeId
+    runtimeId: claudeInstalled.runtimeId,
+    codexRuntimeId: codexInstalled.runtimeId,
+    opencodeRuntimeId: opencodeInstalled.runtimeId,
+    antigravityRuntimeId: agyInstalled.runtimeId
   };
 }
 
@@ -372,7 +394,7 @@ describe('RUX-5 isolated /api/agent-builder/turns API', () => {
     expect(execReq.input.text).toContain('[Current Form State]');
     expect(execReq.input.text).toContain('版本发布审核专家');
 
-    // Idempotent replay with same operationId + sessionId returns 202 without starting second run
+    // Idempotent replay with same operationId + sessionId after turn finishes still returns exact initialReceipt (state: 'preparing')
     const replayRes = await injectJson(workbench, 'POST', '/api/agent-builder/turns', {
       sessionId,
       operationId,
@@ -382,6 +404,7 @@ describe('RUX-5 isolated /api/agent-builder/turns API', () => {
       userRequest: '帮我做一个版本发布审核专家'
     });
     expect(replayRes.statusCode).toBe(202);
+    expect(replayRes.json()).toEqual(startRes.json());
     expect(gateway.requests).toHaveLength(1);
 
     // Concurrent turn on same sessionId returns 409 builder_turn_busy while active
@@ -463,6 +486,18 @@ describe('RUX-5 isolated /api/agent-builder/turns API', () => {
         skillIds: [sharedSkill.resourceId]
       }
     });
+
+    // RUX5-R2-07: Replay AFTER execution reaches terminal 'succeeded' still returns exact immutable initialReceipt ('preparing')
+    const terminalReplayRes = await injectJson(workbench, 'POST', '/api/agent-builder/turns', {
+      sessionId,
+      operationId,
+      runtimeId,
+      model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash' },
+      authSource: 'native_current',
+      userRequest: '帮我做一个版本发布审核专家'
+    });
+    expect(terminalReplayRes.statusCode).toBe(202);
+    expect(terminalReplayRes.json()).toEqual(startRes.json());
 
     // Zero rows leaked into roles or chats tables
     expect((await injectJson(workbench, 'GET', '/api/roles')).json().data.length).toBe(rolesBefore);
@@ -599,9 +634,10 @@ describe('RUX-5 isolated /api/agent-builder/turns API', () => {
     });
   });
 
-  it('RUX5-R1-01/02/05/07: enforces builderReadOnly 409, true concurrent admission locks, targetRuntime supportsSkills filtering, and draft length validation', async () => {
+  it('RUX5-R2-01/02/07/08: enforces codex+claude builderReadOnly and 409 for unsupported carriers, deterministic concurrent route admission, raw skillId length limit, and targetRuntime supportsSkills filtering', async () => {
     const gateway = new ScriptedBuilderGateway();
-    const { workbench, runtimeId, opencodeRuntimeId } = await createBuilderTestApp(gateway);
+    const { workbench, runtimeId, codexRuntimeId, opencodeRuntimeId, antigravityRuntimeId } =
+      await createBuilderTestApp(gateway);
     gateway.nextNativeSessionRef = { runtimeId, sessionId: 'ses_builder_ro' };
 
     const sharedSkill = await workbench.modules.catalog.service.createResource({
@@ -611,33 +647,49 @@ describe('RUX-5 isolated /api/agent-builder/turns API', () => {
       ownership: { kind: 'shared' }
     });
 
-    // RUX5-R1-01: opencode carrier does not support builder_readonly -> 409 builder_readonly_unsupported before start
-    const unsupportedCarrierRes = await injectJson(workbench, 'POST', '/api/agent-builder/turns', {
-      sessionId: randomUUID(),
-      operationId: randomUUID(),
-      runtimeId: opencodeRuntimeId,
-      model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash' },
-      authSource: 'native_current',
-      userRequest: '设计一个助手'
-    });
-    expect(unsupportedCarrierRes.statusCode).toBe(409);
-    expect(unsupportedCarrierRes.json().error).toBe('builder_readonly_unsupported');
+    // RUX5-R2-02: opencode and antigravity fail closed with 409 builder_readonly_unsupported before start;
+    // codex is accepted with permissionProfile='builder_readonly'
+    for (const unsupportedRuntimeId of [opencodeRuntimeId, antigravityRuntimeId]) {
+      const unsupportedCarrierRes = await injectJson(workbench, 'POST', '/api/agent-builder/turns', {
+        sessionId: randomUUID(),
+        operationId: randomUUID(),
+        runtimeId: unsupportedRuntimeId,
+        model: { providerId: 'openai', modelId: 'gpt-6.2-sol' },
+        authSource: 'native_current',
+        userRequest: '设计一个助手'
+      });
+      expect(unsupportedCarrierRes.statusCode).toBe(409);
+      expect(unsupportedCarrierRes.json().error).toBe('builder_readonly_unsupported');
+    }
     expect(gateway.requests).toHaveLength(0);
 
-    // RUX5-R1-07: draft limit validation
+    const codexAcceptedRes = await injectJson(workbench, 'POST', '/api/agent-builder/turns', {
+      sessionId: randomUUID(),
+      operationId: randomUUID(),
+      runtimeId: codexRuntimeId,
+      model: { providerId: 'openai', modelId: 'gpt-6.2-sol' },
+      authSource: 'native_current',
+      userRequest: '用 Codex 只读载体设计助手'
+    });
+    expect(codexAcceptedRes.statusCode).toBe(202);
+    expect(gateway.requests[0]?.settings.permissionProfile).toBe('builder_readonly');
+    gateway.requests.length = 0;
+
+    // RUX5-R1-07 & RUX5-R2-08: draft limit validation including raw length > 128 before trim
     for (const invalidDraft of [
       { name: 'a'.repeat(201) },
       { description: 'b'.repeat(4001) },
       { instructions: 'c'.repeat(100_001) },
       { skillIds: Array.from({ length: 101 }, () => 'id') },
       { skillIds: ['   '] },
-      { skillIds: ['x'.repeat(129)] }
+      { skillIds: ['x'.repeat(129)] },
+      { skillIds: [`  ${'x'.repeat(127)}`] }
     ]) {
       const badDraftRes = await injectJson(workbench, 'POST', '/api/agent-builder/turns', {
         sessionId: randomUUID(),
         operationId: randomUUID(),
         runtimeId,
-        model: { providerId: 'openai', modelId: 'gpt-6.2-sol' },
+        model: { providerId: 'anthropic', modelId: 'claude-sonnet-4-6' },
         authSource: 'native_current',
         userRequest: '校验草稿上限',
         currentDraft: invalidDraft
@@ -646,7 +698,7 @@ describe('RUX-5 isolated /api/agent-builder/turns API', () => {
       expect(badDraftRes.json().error).toBe('invalid_request');
     }
 
-    // RUX5-R1-02 Case A: true overlapping concurrent POSTs on same sessionId + distinct operationId
+    // RUX5-R2 deterministic Case A: same sessionId + distinct operationId -> await req 2 BEFORE releasing gate!
     let releaseStartA!: () => void;
     let enterStartA!: () => void;
     const enteredA = new Promise<void>((resolve) => {
@@ -666,27 +718,28 @@ describe('RUX-5 isolated /api/agent-builder/turns API', () => {
       sessionId: concurrentSessionA,
       operationId: randomUUID(),
       runtimeId,
-      model: { providerId: 'openai', modelId: 'gpt-6.2-sol' },
+      model: { providerId: 'anthropic', modelId: 'claude-sonnet-4-6' },
       authSource: 'native_current',
       userRequest: '首轮并发 A1'
     });
     await enteredA;
-    const reqA2Promise = injectJson(workbench, 'POST', '/api/agent-builder/turns', {
+    // Proof: reqA2 completes synchronously with 409 builder_turn_busy WHILE reqA1 is still suspended inside gateA
+    const resA2 = await injectJson(workbench, 'POST', '/api/agent-builder/turns', {
       sessionId: concurrentSessionA,
       operationId: randomUUID(),
       runtimeId,
-      model: { providerId: 'openai', modelId: 'gpt-6.2-sol' },
+      model: { providerId: 'anthropic', modelId: 'claude-sonnet-4-6' },
       authSource: 'native_current',
       userRequest: '首轮并发 A2'
     });
-    releaseStartA();
-    const [resA1, resA2] = await Promise.all([reqA1Promise, reqA2Promise]);
-    expect(resA1.statusCode).toBe(202);
     expect(resA2.statusCode).toBe(409);
     expect(resA2.json().error).toBe('builder_turn_busy');
+    releaseStartA();
+    const resA1 = await reqA1Promise;
+    expect(resA1.statusCode).toBe(202);
     expect(gateway.requests).toHaveLength(1);
 
-    // RUX5-R1-02 Case B: true overlapping concurrent POSTs on same sessionId + identical operationId -> coalesce to identical 202
+    // RUX5-R2 deterministic Case B: same sessionId + identical operationId -> confirm req 2 has entered handler and suspended on inFlightOp.promise via Fastify tracing channel BEFORE releasing gate!
     let releaseStartB!: () => void;
     let enterStartB!: () => void;
     const enteredB = new Promise<void>((resolve) => {
@@ -707,25 +760,54 @@ describe('RUX-5 isolated /api/agent-builder/turns API', () => {
       sessionId: concurrentSessionB,
       operationId: sharedOpB,
       runtimeId,
-      model: { providerId: 'openai', modelId: 'gpt-6.2-sol' },
+      model: { providerId: 'anthropic', modelId: 'claude-sonnet-4-6' },
       authSource: 'native_current',
       userRequest: '幂等重叠 B1'
     });
     await enteredB;
-    const reqB2Promise = injectJson(workbench, 'POST', '/api/agent-builder/turns', {
-      sessionId: concurrentSessionB,
-      operationId: sharedOpB,
-      runtimeId,
-      model: { providerId: 'openai', modelId: 'gpt-6.2-sol' },
-      authSource: 'native_current',
-      userRequest: '幂等重叠 B2'
+    let resolveB2Suspended!: () => void;
+    const reqB2SuspendedOnInFlight = new Promise<void>((resolve) => {
+      resolveB2Suspended = resolve;
     });
+    const onHandlerSyncSuspend = (msg: unknown) => {
+      const req = (msg as { request?: { method?: string; url?: string } })?.request;
+      if (req?.method === 'POST' && req?.url === '/api/agent-builder/turns') {
+        resolveB2Suspended();
+      }
+    };
+    diagnosticsChannel.subscribe('tracing:fastify.request.handler:end', onHandlerSyncSuspend);
+    const reqB2SettledEarly = { flag: false };
+    let reqB2Promise!: ReturnType<typeof injectJson>;
+    try {
+      reqB2Promise = injectJson(workbench, 'POST', '/api/agent-builder/turns', {
+        sessionId: concurrentSessionB,
+        operationId: sharedOpB,
+        runtimeId,
+        model: { providerId: 'anthropic', modelId: 'claude-sonnet-4-6' },
+        authSource: 'native_current',
+        userRequest: '幂等重叠 B2'
+      }).then((res) => {
+        reqB2SettledEarly.flag = true;
+        return res;
+      });
+      await reqB2SuspendedOnInFlight;
+    } finally {
+      diagnosticsChannel.unsubscribe(
+        'tracing:fastify.request.handler:end',
+        onHandlerSyncSuspend
+      );
+    }
+    expect(reqB2SettledEarly.flag).toBe(false);
     releaseStartB();
     const [resB1, resB2] = await Promise.all([reqB1Promise, reqB2Promise]);
     expect(resB1.statusCode).toBe(202);
     expect(resB2.statusCode).toBe(202);
-    expect(resB1.json().data.executionId).toBe('66666666-6666-4666-8666-666666666666');
-    expect(resB2.json().data.executionId).toBe('66666666-6666-4666-8666-666666666666');
+    expect(resB1.json()).toEqual(resB2.json());
+    expect(resB1.json().data).toEqual({
+      executionId: '66666666-6666-4666-8666-666666666666',
+      sessionId: concurrentSessionB,
+      state: 'preparing'
+    });
     expect(gateway.requests).toHaveLength(2);
     gateway.onStartGate = undefined;
 

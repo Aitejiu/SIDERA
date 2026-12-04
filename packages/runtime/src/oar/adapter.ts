@@ -55,14 +55,29 @@ export interface OarSessionOpenContext extends Partial<SessionOpenContext> {
   readonly signal?: AbortSignal;
   /** True for verification-only Codex/Claude opens (`moveSessionForAttempt`/`verifyMove`/`reconcileSession`). */
   readonly verificationReadOnly?: boolean;
+  /** True for read-only AI Builder sessions (disables Codex host MCP servers & forces read-only sandbox). */
+  readonly builderReadOnly?: boolean;
   /** True when Claude/Qoder MCP config contains credentials and MUST use strict zero-file-fallback FIFO handoff. */
   readonly strictMcpFifoRequired?: boolean;
 }
+
+export interface CodexMcpIsolationQuery {
+  readonly command: string;
+  readonly cwd: string;
+  readonly env?: Readonly<Record<string, string | null>>;
+  readonly signal?: AbortSignal;
+}
+
+export type CodexMcpServerNamesReader = (
+  query: CodexMcpIsolationQuery
+) => Promise<readonly string[]>;
 
 export interface DefaultOarRuntimeAdapterOptions {
   readonly makeFifo?: MakeFifoFn;
   /** Optional test seam for observing/injecting Pi RPC subprocess spawning. */
   readonly spawnPiRpc?: typeof spawn;
+  /** Optional test seam for enumerating host-inherited Codex MCP server names before builder opens. */
+  readonly readCodexMcpServerNames?: CodexMcpServerNamesReader;
 }
 
 export type OarModelInputModality = 'text' | 'image';
@@ -439,12 +454,14 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
   readonly #runtimeCache = new Map<string, Promise<Runtime>>();
   readonly #makeFifo: MakeFifoFn | undefined;
   readonly #spawnPiRpc: typeof spawn | undefined;
+  readonly #readCodexMcpServerNames: CodexMcpServerNamesReader | undefined;
   readonly #pendingReleases = new Set<Promise<void>>();
   #releaseFailure: unknown = undefined;
 
   constructor(options: DefaultOarRuntimeAdapterOptions = {}) {
     this.#makeFifo = options.makeFifo;
     this.#spawnPiRpc = options.spawnPiRpc;
+    this.#readCodexMcpServerNames = options.readCodexMcpServerNames;
   }
 
   #trackLateRelease(
@@ -601,6 +618,64 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
     let handoff: StrictFifoMcpHandoff | undefined;
     let effectiveOptions: SessionOptions = options;
     let sensitiveValues: readonly string[] = extractProxySensitiveValues(options.env);
+    if (kind === 'codex' && context?.builderReadOnly === true) {
+      let mcpNames: readonly string[];
+      try {
+        if (this.#readCodexMcpServerNames !== undefined) {
+          mcpNames = await this.#readCodexMcpServerNames({
+            command: command ?? 'codex',
+            cwd: options.cwd,
+            ...(options.env === undefined ? {} : { env: options.env }),
+            ...(signal === undefined ? {} : { signal })
+          });
+        } else {
+          if (command === undefined) {
+            throw new RuntimeModuleError(
+              'runtime_unavailable',
+              'Failed to inspect Codex host MCP configuration for read-only builder isolation.',
+              'builder_readonly_isolation_failed'
+            );
+          }
+          mcpNames = await inspectCodexMcpServerNames({
+            command,
+            cwd: options.cwd,
+            ...(options.env === undefined ? {} : { env: options.env }),
+            ...(signal === undefined ? {} : { signal })
+          });
+        }
+        if (!Array.isArray(mcpNames) || !mcpNames.every((name) => typeof name === 'string')) {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            'Failed to inspect Codex host MCP configuration for read-only builder isolation.',
+            'builder_readonly_isolation_failed'
+          );
+        }
+      } catch (error) {
+        if (
+          error instanceof RuntimeModuleError &&
+          error.reasonCode === 'builder_readonly_isolation_failed'
+        ) {
+          throw error;
+        }
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'Failed to inspect Codex host MCP configuration for read-only builder isolation.',
+          'builder_readonly_isolation_failed'
+        );
+      }
+
+      const uniqueNames = [...new Set(mcpNames)];
+      if (uniqueNames.length > 0) {
+        const mcpDisableOverride = `mcp_servers={${uniqueNames
+          .map((name) => `${JSON.stringify(name)}={enabled=false}`)
+          .join(',')}}`;
+        effectiveOptions = {
+          ...effectiveOptions,
+          launchArgs: [...(effectiveOptions.launchArgs ?? []), '-c', mcpDisableOverride]
+        };
+      }
+    }
+
     if (
       (kind === 'claude' || kind === 'qoder') &&
       options.mcpServers !== undefined &&
@@ -619,9 +694,9 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
           'runtime_closed'
         );
       }
-      const copy: Record<string, unknown> = { ...options };
+      const copy: Record<string, unknown> = { ...effectiveOptions };
       delete copy.mcpServers;
-      copy.launchArgs = [...(options.launchArgs ?? []), '--mcp-config', handoff.path];
+      copy.launchArgs = [...(effectiveOptions.launchArgs ?? []), '--mcp-config', handoff.path];
       effectiveOptions = copy as unknown as SessionOptions;
       handoff.start();
     }
@@ -631,12 +706,15 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
         ? { requested: context.requested, placement: context.placement }
         : undefined;
 
-    // R2-01: OAR's Codex session adapter synchronously reads `process.env.OAR_CODEX_SANDBOX`
+    // R2-01 / R3-02: OAR's Codex session adapter synchronously reads `process.env.OAR_CODEX_SANDBOX`
     // before its first `await` to compute both CLI overrides and `thread/resume` RPC `sandbox`.
     // Bracket only the synchronous invocation so host env is restored in the exact same tick.
     let openPromise: Promise<Session>;
     try {
-      if (kind === 'codex' && context?.verificationReadOnly === true) {
+      if (
+        kind === 'codex' &&
+        (context?.verificationReadOnly === true || context?.builderReadOnly === true)
+      ) {
         const hadSandbox = Object.prototype.hasOwnProperty.call(process.env, 'OAR_CODEX_SANDBOX');
         const prevSandbox = process.env.OAR_CODEX_SANDBOX;
         process.env.OAR_CODEX_SANDBOX = 'read-only';
@@ -1320,4 +1398,228 @@ async function enrichPiListModelsResult(
   });
 
   return { kind: 'ok', models: enriched };
+}
+
+const CODEX_MCP_INSPECTION_TIMEOUT_MS = 5_000;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function buildCodexInspectionEnv(
+  overlay?: Readonly<Record<string, string | null>>
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (overlay === undefined) {
+    return env;
+  }
+  for (const [key, value] of Object.entries(overlay)) {
+    if (process.platform === 'win32') {
+      const upper = key.toUpperCase();
+      for (const existing of Object.keys(env)) {
+        if (existing.toUpperCase() === upper) {
+          delete env[existing];
+        }
+      }
+    }
+    if (value === null) {
+      delete env[key];
+    } else if (value !== undefined) {
+      env[key] = value;
+    }
+  }
+  return env;
+}
+
+/**
+ * Fail-closed pre-open inspection of Codex host-inherited MCP server names via a
+ * short-lived `codex app-server --listen stdio://` subprocess (`initialize` ->
+ * `config/read({ cwd, includeLayers: false })`), guaranteed killed in `finally`.
+ */
+async function inspectCodexMcpServerNames(
+  query: CodexMcpIsolationQuery
+): Promise<readonly string[]> {
+  if (query.signal?.aborted) {
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      'Failed to inspect Codex host MCP configuration for read-only builder isolation.',
+      'builder_readonly_isolation_failed'
+    );
+  }
+
+  const child = spawn(query.command, ['app-server', '--listen', 'stdio://'], {
+    cwd: query.cwd,
+    env: buildCodexInspectionEnv(query.env),
+    stdio: ['pipe', 'pipe', 'ignore'],
+    windowsHide: true
+  });
+
+  let rejectRef: ((error: unknown) => void) | undefined;
+  const onError = (error: unknown): void => {
+    rejectRef?.(error);
+  };
+  child.stdin.on('error', onError);
+  child.stdout.on('error', onError);
+  child.on('error', onError);
+
+  const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  rl.on('error', onError);
+
+  const exitPromise = new Promise<void>((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      resolve();
+      return;
+    }
+    child.once('close', () => resolve());
+    child.once('error', () => resolve());
+  });
+
+  try {
+    return await new Promise<readonly string[]>((resolve, reject) => {
+      let settled = false;
+      let initialized = false;
+
+      const fail = (reason?: unknown): void => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        reject(
+          reason instanceof RuntimeModuleError &&
+            reason.reasonCode === 'builder_readonly_isolation_failed'
+            ? reason
+            : new RuntimeModuleError(
+                'runtime_unavailable',
+                'Failed to inspect Codex host MCP configuration for read-only builder isolation.',
+                'builder_readonly_isolation_failed'
+              )
+        );
+      };
+
+      const succeed = (names: readonly string[]): void => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        resolve(names);
+      };
+
+      const onAbort = (): void => fail();
+      const timer = setTimeout(fail, CODEX_MCP_INSPECTION_TIMEOUT_MS);
+      timer.unref?.();
+      query.signal?.addEventListener('abort', onAbort, { once: true });
+
+      const cleanupListeners = (): void => {
+        rejectRef = undefined;
+        clearTimeout(timer);
+        query.signal?.removeEventListener('abort', onAbort);
+      };
+      rejectRef = fail;
+
+      const writeLine = (payload: Record<string, unknown>): void => {
+        try {
+          child.stdin.write(`${JSON.stringify(payload)}\n`, (err) => {
+            if (err !== null && err !== undefined) fail(err);
+          });
+        } catch (error) {
+          fail(error);
+        }
+      };
+
+      rl.on('line', (line) => {
+        if (settled || line.trim() === '') return;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          return;
+        }
+        if (!isPlainRecord(parsed)) return;
+
+        if (!initialized && parsed.id === 1) {
+          if (parsed.error !== undefined && parsed.error !== null) {
+            fail();
+            return;
+          }
+          initialized = true;
+          writeLine({ method: 'initialized', params: {} });
+          writeLine({
+            id: 2,
+            method: 'config/read',
+            params: { cwd: query.cwd, includeLayers: false }
+          });
+          return;
+        }
+
+        if (initialized && parsed.id === 2) {
+          if (parsed.error !== undefined && parsed.error !== null) {
+            fail();
+            return;
+          }
+          if (!isPlainRecord(parsed.result) || !isPlainRecord(parsed.result.config)) {
+            fail();
+            return;
+          }
+          const rawMcpServers = parsed.result.config.mcp_servers;
+          if (rawMcpServers === undefined || rawMcpServers === null) {
+            succeed([]);
+            return;
+          }
+          if (!isPlainRecord(rawMcpServers)) {
+            fail();
+            return;
+          }
+          succeed(Object.keys(rawMcpServers));
+        }
+      });
+
+      rl.once('close', () => fail());
+      child.once('close', () => fail());
+
+      writeLine({
+        id: 1,
+        method: 'initialize',
+        params: {
+          clientInfo: { name: 'workbench-builder-isolation', version: '0.1.0' },
+          capabilities: { experimentalApi: true }
+        }
+      });
+    });
+  } finally {
+    rejectRef = undefined;
+    rl.close();
+    try {
+      child.stdin.destroy();
+    } catch {
+      // Ignore already-closed stdin.
+    }
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // Ignore already-exited child.
+      }
+      await Promise.race([
+        exitPromise,
+        new Promise<void>((resolve) => {
+          const killTimer = setTimeout(() => {
+            if (child.exitCode === null && child.signalCode === null) {
+              try {
+                child.kill('SIGKILL');
+              } catch {
+                // Ignore already-exited child.
+              }
+            }
+            resolve();
+          }, 500);
+          killTimer.unref?.();
+        })
+      ]);
+      await Promise.race([
+        exitPromise,
+        new Promise<void>((resolve) => {
+          const finalTimer = setTimeout(resolve, 500);
+          finalTimer.unref?.();
+        })
+      ]);
+    }
+  }
 }

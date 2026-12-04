@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -28,8 +29,7 @@ import type {
 import {
   ApiError,
   chatApi,
-  isMatchingCachedRuntimeStatus,
-  publishRuntimeNativeStatus
+  isMatchingCachedRuntimeStatus
 } from '../../shared/api/client.js';
 import { ChatMarkdown } from '../chat/ChatMarkdown.js';
 import { beginObjectSave, completeObjectSave, useObjectSaving } from '../../app/objectSave.js';
@@ -183,24 +183,24 @@ function doesRuntimeSupportSkills(installation: RuntimeInstallation | null): boo
 function resolveReadyBorrowedCarrier(
   runtimes: readonly RuntimeInstallation[],
   runtimePreferences: Readonly<Record<string, string>>,
-  runtimeStatuses: Readonly<Record<string, RuntimeNativeStatus>>
+  runtimeStatuses: Readonly<Record<string, RuntimeNativeStatus>>,
+  onlyKind?: 'codex' | 'claude'
 ): {
   readonly runtime: RuntimeInstallation;
   readonly providerId: string;
   readonly modelId: string;
   readonly effort: string;
 } | null {
-  const priorityOrder = (kind: string): number =>
+  const carrierPriority = (kind: string): number =>
     kind === 'codex' ? 0 : kind === 'claude' ? 1 : 2;
   const candidates = runtimes
-    .filter((inst) => isBuilderReadOnlyRuntime(inst))
+    .filter((inst) => isBuilderReadOnlyRuntime(inst) && (onlyKind === undefined || inst.kind === onlyKind))
     .sort((left, right) => {
+      const priorityDiff = carrierPriority(left.kind) - carrierPriority(right.kind);
+      if (priorityDiff !== 0) return priorityDiff;
       const leftPreferred = runtimePreferences[left.kind] === left.runtimeId ? 0 : 1;
       const rightPreferred = runtimePreferences[right.kind] === right.runtimeId ? 0 : 1;
       if (leftPreferred !== rightPreferred) return leftPreferred - rightPreferred;
-      const leftKindOrder = priorityOrder(left.kind);
-      const rightKindOrder = priorityOrder(right.kind);
-      if (leftKindOrder !== rightKindOrder) return leftKindOrder - rightKindOrder;
       return left.runtimeId.localeCompare(right.runtimeId);
     });
 
@@ -452,10 +452,14 @@ export function NewAgentDialog({
     readonly operationId: string;
     readonly assistantMessageId: string;
     readonly carrierRuntimeId: string;
+    readonly targetRuntimeId: string;
     readonly modelKey: string;
   } | null>(null);
   const [builderObserveError, setBuilderObserveError] = useState<string | null>(null);
   const [builderError, setBuilderError] = useState<string | null>(null);
+  const [claudeTargetCarrierMode, setClaudeTargetCarrierMode] = useState<'codex' | 'direct'>(
+    'codex'
+  );
   const builderNativeSessionRef = useRef<{
     readonly carrierRuntimeId: string;
     readonly targetRuntimeId: string;
@@ -488,6 +492,15 @@ export function NewAgentDialog({
   latestFormFieldsRef.current = { name, description, instructions, skillIds };
   const validSharedSkillIdsRef = useRef(validSharedSkillIds);
   validSharedSkillIdsRef.current = validSharedSkillIds;
+  const lastPublishedStatusRef = useRef<RuntimeNativeStatus | undefined>(undefined);
+  const reconciledAppStatusRef = useRef<RuntimeNativeStatus | undefined>(undefined);
+  const notifyRuntimeStatusUpdated = useCallback(
+    (next: RuntimeNativeStatus) => {
+      lastPublishedStatusRef.current = next;
+      onRuntimeStatusUpdated?.(next);
+    },
+    [onRuntimeStatusUpdated]
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -561,6 +574,8 @@ export function NewAgentDialog({
     () => doesRuntimeSupportSkills(runtime),
     [runtime]
   );
+  const targetRuntimeSupportsSkillsRef = useRef(targetRuntimeSupportsSkills);
+  targetRuntimeSupportsSkillsRef.current = targetRuntimeSupportsSkills;
   const hasIncompatibleSkills =
     runtime !== null && skillIds.length > 0 && !targetRuntimeSupportsSkills;
 
@@ -650,8 +665,7 @@ export function NewAgentDialog({
         ) {
           return;
         }
-        onRuntimeStatusUpdated?.(next);
-        publishRuntimeNativeStatus(next);
+        notifyRuntimeStatusUpdated(next);
         const resolvedProvider = applyResolvedStatus(target, next, {
           ...(selectedProvider === undefined ? {} : { selectedProvider }),
           ...(options?.preserveCurrent === undefined ? {} : { preserveCurrent: options.preserveCurrent }),
@@ -667,8 +681,7 @@ export function NewAgentDialog({
           ) {
             return;
           }
-          onRuntimeStatusUpdated?.(withAuth);
-          publishRuntimeNativeStatus(withAuth);
+          notifyRuntimeStatusUpdated(withAuth);
           setStatus(withAuth);
         }
       } catch (inspectionError) {
@@ -699,7 +712,7 @@ export function NewAgentDialog({
         }
       }
     },
-    [applyResolvedStatus, onRuntimeStatusUpdated]
+    [applyResolvedStatus, notifyRuntimeStatusUpdated]
   );
 
   // When mount had a synchronous cached status whose default provider didn't match auth.providerId,
@@ -721,47 +734,69 @@ export function NewAgentDialog({
   }, []);
 
   const activateChoice = useCallback(
-    async (targetChoice: RuntimeInstallationOption, options?: { readonly restoreDraft?: boolean }) => {
+    async (
+      targetChoice: RuntimeInstallationOption,
+      options?: { readonly restoreDraft?: boolean; readonly flushSyncRender?: boolean }
+    ) => {
       if (busy) return;
       const selectSeq = ++choiceSequence.current;
       inspectSequence.current += 1;
       activatedKeyRef.current = targetChoice.key;
-      setChoiceKey(targetChoice.key);
-      setStatusError(null);
-      setError(null);
-      setNotice(null);
-      setLoginFallback(null);
 
       const registeredMatch = findMatchingRegisteredRuntime(targetChoice, runtimes);
       if (registeredMatch !== undefined) {
-        setRegisteringChoice(false);
-        setRuntime(registeredMatch);
-        currentRuntimeId.current = registeredMatch.runtimeId;
         const rawCached = runtimeStatusesRef.current[registeredMatch.runtimeId];
         const cached = isMatchingCachedRuntimeStatus(rawCached, registeredMatch)
           ? rawCached
           : undefined;
+        let resolvedProviderForBgInspect = '';
+        const commitCached = () => {
+          setChoiceKey(targetChoice.key);
+          setStatusError(null);
+          setError(null);
+          setNotice(null);
+          setLoginFallback(null);
+          setRegisteringChoice(false);
+          setRuntime(registeredMatch);
+          currentRuntimeId.current = registeredMatch.runtimeId;
+          if (cached !== undefined) {
+            setStatusLoading(false);
+            resolvedProviderForBgInspect = applyResolvedStatus(registeredMatch, cached, {
+              ...(options?.restoreDraft === true ? { restoreDraftKey: targetChoice.key } : {})
+            });
+          } else {
+            setStatus(null);
+            setProviderId('');
+            setModelId('');
+            setEffort('');
+            setStatusLoading(true);
+          }
+        };
+        if (options?.flushSyncRender === true) {
+          flushSync(commitCached);
+        } else {
+          commitCached();
+        }
         if (cached !== undefined) {
-          setStatusLoading(false);
-          const resolvedProvider = applyResolvedStatus(registeredMatch, cached, {
-            ...(options?.restoreDraft === true ? { restoreDraftKey: targetChoice.key } : {})
-          });
-          if (resolvedProvider !== '' && cached.auth?.providerId !== resolvedProvider) {
-            void inspect(registeredMatch, resolvedProvider, { silentIfCached: true });
+          if (
+            resolvedProviderForBgInspect !== '' &&
+            cached.auth?.providerId !== resolvedProviderForBgInspect
+          ) {
+            void inspect(registeredMatch, resolvedProviderForBgInspect, { silentIfCached: true });
           }
           return;
         }
-
-        setStatus(null);
-        setProviderId('');
-        setModelId('');
-        setEffort('');
-        setStatusLoading(true);
         await inspect(registeredMatch, undefined, {
           ...(options?.restoreDraft === true ? { restoreDraftKey: targetChoice.key } : {})
         });
         return;
       }
+
+      setChoiceKey(targetChoice.key);
+      setStatusError(null);
+      setError(null);
+      setNotice(null);
+      setLoginFallback(null);
 
       // Passive unregistered discovery candidate: explicitly register first.
       setRegisteringChoice(true);
@@ -844,28 +879,44 @@ export function NewAgentDialog({
     }
   }, [activateChoice, availableChoices, brandGroups, choice, choiceKey]);
 
-  // If cached status arrives asynchronously from App prefetch while still loading initial status, hydrate instantly.
+  // Synchronize matching App.runtimeStatuses updates (both initial hydration when status===null
+  // and newer background/workspace updates while already open, preserving valid user selections).
   useEffect(() => {
-    if (
-      runtime === null ||
-      choice === undefined ||
-      status !== null ||
-      registeringChoice
-    ) {
+    if (runtime === null || choice === undefined || registeringChoice || statusLoading || busy) {
       return;
     }
     const rawCached = runtimeStatuses[runtime.runtimeId];
     if (!isMatchingCachedRuntimeStatus(rawCached, runtime)) return;
-    const cached = rawCached;
+    if (
+      rawCached === status ||
+      rawCached === lastPublishedStatusRef.current ||
+      reconciledAppStatusRef.current === rawCached
+    ) {
+      return;
+    }
+    if (status !== null) {
+      const nextMs = Date.parse(rawCached.checkedAt);
+      const currMs = Date.parse(status.checkedAt);
+      if (Number.isFinite(nextMs) && Number.isFinite(currMs)) {
+        if (nextMs < currMs) return;
+      } else if (rawCached.checkedAt < status.checkedAt) {
+        return;
+      }
+    }
+    reconciledAppStatusRef.current = rawCached;
     inspectSequence.current += 1;
     setStatusLoading(false);
-    const resolvedProvider = applyResolvedStatus(runtime, cached, {
-      restoreDraftKey: choice.key
-    });
-    if (resolvedProvider !== '' && cached.auth?.providerId !== resolvedProvider) {
-      void inspect(runtime, resolvedProvider, { silentIfCached: true });
+    const resolvedProvider =
+      status === null
+        ? applyResolvedStatus(runtime, rawCached, { restoreDraftKey: choice.key })
+        : applyResolvedStatus(runtime, rawCached, { preserveCurrent: true });
+    if (resolvedProvider !== '' && rawCached.auth?.providerId !== resolvedProvider) {
+      void inspect(runtime, resolvedProvider, {
+        ...(status !== null ? { preserveCurrent: true } : {}),
+        silentIfCached: true
+      });
     }
-  }, [applyResolvedStatus, choice, inspect, registeringChoice, runtime, runtimeStatuses, status]);
+  }, [applyResolvedStatus, busy, choice, inspect, registeringChoice, runtime, runtimeStatuses, status, statusLoading]);
 
   useEffect(() => {
     if (saving) return;
@@ -1015,13 +1066,35 @@ export function NewAgentDialog({
     modelId !== '' &&
     authReady;
 
+  const readyCodexCarrier = useMemo(
+    () => resolveReadyBorrowedCarrier(runtimes, runtimePreferences, runtimeStatuses, 'codex'),
+    [runtimePreferences, runtimes, runtimeStatuses]
+  );
+
   const borrowedCarrier = useMemo(
     () => resolveReadyBorrowedCarrier(runtimes, runtimePreferences, runtimeStatuses),
     [runtimePreferences, runtimes, runtimeStatuses]
   );
 
+  const showClaudeCarrierSwitch =
+    runtime?.kind === 'claude' && readyCodexCarrier !== null && directCarrierReady;
+
   const effectiveBuilderCarrier = useMemo(() => {
     if (runtime !== null && isBuilderReadOnlyRuntime(runtime)) {
+      if (
+        runtime.kind === 'claude' &&
+        readyCodexCarrier !== null &&
+        (claudeTargetCarrierMode === 'codex' || !directCarrierReady)
+      ) {
+        return {
+          kind: 'borrowed' as const,
+          runtime: readyCodexCarrier.runtime,
+          providerId: readyCodexCarrier.providerId,
+          modelId: readyCodexCarrier.modelId,
+          ...(readyCodexCarrier.effort !== '' ? { effort: readyCodexCarrier.effort } : {}),
+          authSource: 'native_current' as const
+        };
+      }
       if (!directCarrierReady) return null;
       return {
         kind: 'direct' as const,
@@ -1049,11 +1122,13 @@ export function NewAgentDialog({
   }, [
     authMode,
     borrowedCarrier,
+    claudeTargetCarrierMode,
     directCarrierReady,
     effort,
     efforts.length,
     modelId,
     providerId,
+    readyCodexCarrier,
     runtime,
     selectedCredential
   ]);
@@ -1118,17 +1193,31 @@ export function NewAgentDialog({
             let draftApplied = false;
             const resolvedDraft = snap.draft ?? undefined;
             if (resolvedDraft !== undefined) {
+              const allowSkills = targetRuntimeSupportsSkillsRef.current;
+              const draftForMerge = allowSkills
+                ? resolvedDraft
+                : {
+                    ...(resolvedDraft.name === undefined ? {} : { name: resolvedDraft.name }),
+                    ...(resolvedDraft.description === undefined
+                      ? {}
+                      : { description: resolvedDraft.description }),
+                    ...(resolvedDraft.instructions === undefined
+                      ? {}
+                      : { instructions: resolvedDraft.instructions })
+                  };
               const merged = mergeBuilderDraft(
                 latestFormFieldsRef.current,
-                resolvedDraft,
-                targetRuntimeSupportsSkills ? validSharedSkillIdsRef.current : new Set<string>()
+                draftForMerge,
+                validSharedSkillIdsRef.current
               );
               if (merged.changedFields.length > 0) {
                 draftApplied = true;
                 setName(merged.next.name);
                 setDescription(merged.next.description);
                 setInstructions(merged.next.instructions);
-                setSkillIds(merged.next.skillIds);
+                if (allowSkills) {
+                  setSkillIds(merged.next.skillIds);
+                }
                 setNotice(
                   `AI 已自动填入：${merged.changedFields.join('、')}；右侧可继续自由修改或补充。`
                 );
@@ -1174,7 +1263,7 @@ export function NewAgentDialog({
             return;
           }
 
-          if (snap.state === 'failed' || snap.state === 'unknown') {
+          if (snap.state === 'failed') {
             const msgText = snap.errorMessage ?? terminalBuilderErrorFallback(snap.state);
             setBuilderError(msgText);
             setBuilderMessages((prev) =>
@@ -1194,10 +1283,12 @@ export function NewAgentDialog({
             return;
           }
 
-          // Non-terminal: update streamed text and schedule next poll
+          // Non-terminal ('preparing' / 'running' / 'unknown'): preserve active turn, update text, keep polling
           setBuilderMessages((prev) =>
             prev.map((msg) =>
-              msg.id === turn.assistantMessageId ? { ...msg, text: snap.replyText } : msg
+              msg.id === turn.assistantMessageId
+                ? { ...msg, text: snap.replyText || msg.text }
+                : msg
             )
           );
           builderPollTimerRef.current = window.setTimeout(() => {
@@ -1206,7 +1297,11 @@ export function NewAgentDialog({
         } catch (pollError) {
           if (!mountedRef.current || controller.signal.aborted) return;
           const message = pollError instanceof Error ? pollError.message : String(pollError);
-          if (pollError instanceof ApiError && pollError.status === 404) {
+          if (
+            pollError instanceof ApiError &&
+            pollError.status === 404 &&
+            pollError.reasonCode === 'builder_turn_not_found'
+          ) {
             setBuilderError(message);
             setBuilderObserveError(null);
             setBuilderMessages((prev) =>
@@ -1219,7 +1314,7 @@ export function NewAgentDialog({
             setBuilderActiveTurn(null);
             return;
           }
-          // Transient polling/5xx error: preserve builderActiveTurn & executionId for retry or stop
+          // Transient error or non-builder_turn_not_found HTTP failure: keep builderActiveTurn for retry/stop
           builderPollTimerRef.current = null;
           setBuilderObserveError(message);
         }
@@ -1227,7 +1322,7 @@ export function NewAgentDialog({
 
       void step();
     },
-    [targetRuntimeSupportsSkills]
+    []
   );
 
   const sendBuilderMessage = async () => {
@@ -1306,6 +1401,7 @@ export function NewAgentDialog({
         operationId,
         assistantMessageId,
         carrierRuntimeId,
+        targetRuntimeId,
         modelKey: builderCarrierKey
       };
       setBuilderActiveTurn(nextTurn);
@@ -1336,17 +1432,17 @@ export function NewAgentDialog({
     try {
       await chatApi.interruptAgentBuilderTurn(builderActiveTurn.executionId, createBuilderUuid());
       if (!mountedRef.current) return;
+      setBuilderError(null);
       setBuilderObserveError(null);
-      if (runtime !== null) {
-        pollBuilderTurn({
-          executionId: builderActiveTurn.executionId,
-          assistantMessageId: builderActiveTurn.assistantMessageId,
-          carrierRuntimeId: builderActiveTurn.carrierRuntimeId,
-          targetRuntimeId: runtime.runtimeId,
-          modelKey: builderActiveTurn.modelKey
-        });
-      }
+      pollBuilderTurn({
+        executionId: builderActiveTurn.executionId,
+        assistantMessageId: builderActiveTurn.assistantMessageId,
+        carrierRuntimeId: builderActiveTurn.carrierRuntimeId,
+        targetRuntimeId: builderActiveTurn.targetRuntimeId,
+        modelKey: builderActiveTurn.modelKey
+      });
     } catch (stopError) {
+      if (!mountedRef.current) return;
       setBuilderError(stopError instanceof Error ? stopError.message : String(stopError));
     }
   };
@@ -1558,13 +1654,13 @@ export function NewAgentDialog({
   const builderCarrierHint = (() => {
     if (effectiveBuilderCarrier === null) {
       return noReadOnlyCarrierAvailable
-        ? '需本机已登录的 Codex 或 Claude Code 提供只读/Plan 受限载体'
-        : '请先就绪 Codex / Claude Code 只读/Plan 执行载体';
+        ? '需本机已登录的 Codex CLI 或 Claude Code 提供只读构建载体'
+        : '请先就绪 Codex CLI 或 Claude Code（只读构建载体）';
     }
     const base =
-      effectiveBuilderCarrier.runtime.kind === 'claude'
-        ? '空白隔离目录 · Claude Plan 受限模式（已禁用读写与命令工具）'
-        : '空白隔离目录 · Codex 只读沙箱（禁止写入与命令修改）';
+      effectiveBuilderCarrier.runtime.kind === 'codex'
+        ? '空白隔离目录 · Codex 只读沙箱（已禁用宿主继承 MCP 与写入修改）'
+        : '空白隔离目录 · Claude Plan 受限模式（已禁用读写、命令与宿主配置）';
     return effectiveBuilderCarrier.kind === 'borrowed' && previewBrandName
       ? `${base} · 生成配置将绑定至 ${previewBrandName}`
       : base;
@@ -1679,6 +1775,20 @@ export function NewAgentDialog({
                 <span className="create-builder-pane__runtime">
                   {builderHeaderRuntimeLabel}
                 </span>
+                {showClaudeCarrierSwitch ? (
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    disabled={busy || builderActiveTurn !== null}
+                    onClick={() =>
+                      setClaudeTargetCarrierMode((current) =>
+                        current === 'codex' ? 'direct' : 'codex'
+                      )
+                    }
+                  >
+                    {claudeTargetCarrierMode === 'codex' ? '改用 Claude Code' : '切回 Codex 只读载体'}
+                  </button>
+                ) : null}
               </header>
 
               <div className="create-builder-pane__messages">
@@ -1686,8 +1796,8 @@ export function NewAgentDialog({
                   <div className="config-notice config-notice--attention" role="status">
                     <AlertTriangle size={15} aria-hidden="true" />
                     <span>
-                      AI 草稿生成需要本机已登录的 Codex 或 Claude Code
-                      提供只读/Plan 受限执行环境；你仍可在右侧完整自定义所有配置并创建智能体。
+                      AI 草稿生成需要本机已登录的 Codex CLI 或 Claude Code
+                      提供只读/Plan 受限并隔离宿主配置的执行环境；你仍可在右侧完整自定义所有配置并创建智能体。
                     </span>
                   </div>
                 ) : null}
@@ -1760,12 +1870,13 @@ export function NewAgentDialog({
                     type="button"
                     className="quiet-button"
                     onClick={() => {
-                      if (runtime === null) return;
+                      if (builderActiveTurn === null) return;
+                      setBuilderError(null);
                       pollBuilderTurn({
                         executionId: builderActiveTurn.executionId,
                         assistantMessageId: builderActiveTurn.assistantMessageId,
                         carrierRuntimeId: builderActiveTurn.carrierRuntimeId,
-                        targetRuntimeId: runtime.runtimeId,
+                        targetRuntimeId: builderActiveTurn.targetRuntimeId,
                         modelKey: builderActiveTurn.modelKey
                       });
                     }}
@@ -1780,7 +1891,8 @@ export function NewAgentDialog({
                     停止生成
                   </button>
                 </div>
-              ) : builderError ? (
+              ) : null}
+              {builderError ? (
                 <p className="create-builder-inline-error" role="alert">
                   {builderError}
                 </p>
@@ -1796,7 +1908,7 @@ export function NewAgentDialog({
                       canSendBuilder
                         ? '例如：帮我创建一个严谨的前端架构与可访问性审查专家…'
                         : noReadOnlyCarrierAvailable
-                          ? '本机暂无已登录就绪的 Codex / Claude Code 只读载体…'
+                          ? '本机暂无已登录就绪的 Codex CLI 或 Claude Code（只读构建载体）…'
                           : '请先等待右侧 Runtime 与模型账号就绪，或选好模型后再对话…'
                     }
                     value={builderInput}
@@ -2071,7 +2183,7 @@ export function NewAgentDialog({
                         ariaLabel="选择本机 Runtime"
                         onSelectOption={(option) => {
                           autoPreselectSuppressed.current = false;
-                          void activateChoice(option);
+                          void activateChoice(option, { flushSyncRender: true });
                         }}
                       />
                     ) : discovery !== null && discovery.status === 'complete' ? (

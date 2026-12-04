@@ -247,6 +247,7 @@ const BUILDER_READONLY_DISALLOWED_CLAUDE_TOOLS: readonly string[] = [
   'Edit',
   'Write',
   'NotebookEdit',
+  'MultiEdit',
   'Read',
   'Glob',
   'Grep',
@@ -776,6 +777,13 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       this.#oarAdapter.refusedSessionOptions !== undefined
         ? await this.#oarAdapter.refusedSessionOptions(kind, availableInstallation)
         : (sessionCaps.refusedSessionOptions ?? {});
+    if (permissionProfile === 'builder_readonly' && kind === 'claude' && refused.userConfiguration !== undefined) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Runtime '${kind}' does not support read-only builder execution (${refused.userConfiguration}).`,
+        'builder_readonly_unsupported'
+      );
+    }
     const mcpTransports = new Set(sessionCaps.mcpTransports ?? []);
 
     // Validate and bind returned resources strictly to authorized request pins BEFORE reading secrets (`R1-04`).
@@ -1229,12 +1237,18 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       deliveryVersion: OAR_DELIVERY_VERSION
     });
 
-    const resourceSnapshot: RuntimePreparationResourceSnapshot | undefined = hasResources
+    const persistResourceSnapshot =
+      hasResources || permissionProfile !== 'standard' || request.settings.instructions.length > 0;
+    const resourceSnapshot: RuntimePreparationResourceSnapshot | undefined = persistResourceSnapshot
       ? {
           schema: 'workbench.runtime-preparation-resources-v1',
           deliveryVersion: OAR_DELIVERY_VERSION,
           workspaceDirectory,
           authSource,
+          permissionProfile,
+          ...(request.settings.instructions.length === 0
+            ? {}
+            : { instructions: [...request.settings.instructions] }),
           ...(modelCredentialFact === undefined ? {} : { modelCredential: modelCredentialFact }),
           mcpCredentials: mcpCredentialFacts,
           resources: [
@@ -1305,7 +1319,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     // R1-15 / R2-11: At prepare() time, no session has opened yet. Report validated
     // config (`verified: true`) honestly without fabricating runtime observation.
     const publicResources: readonly RuntimePreparationResource[] | undefined =
-      resourceSnapshot === undefined
+      resourceSnapshot === undefined || resourceSnapshot.resources.length === 0
         ? undefined
         : resourceSnapshot.resources.map((item) => ({
             resourceId: item.resourceId,
@@ -1362,6 +1376,62 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     }
     const resolvedEnv = resolveOarRuntimeEnvironment(kind, this.#envOptions);
     const storeFingerprint = computeStoreLocationFingerprint(kind, 'native_current', resolvedEnv);
+    const rawPersistedProfile = preparation.resourceSnapshot?.permissionProfile;
+    if (
+      rawPersistedProfile !== undefined &&
+      rawPersistedProfile !== 'standard' &&
+      rawPersistedProfile !== 'builder_readonly'
+    ) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Persisted preparation context cannot be reconstructed verbatim; re-prepare before opening.',
+        'preparation_context_unavailable'
+      );
+    }
+    const permissionProfile: ExecutionPermissionProfile = rawPersistedProfile ?? 'standard';
+    if (permissionProfile === 'builder_readonly' && kind !== 'claude' && kind !== 'codex') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Runtime '${kind}' does not support read-only builder execution.`,
+        'builder_readonly_unsupported'
+      );
+    }
+    const rawInstructions = preparation.resourceSnapshot?.instructions;
+    if (
+      rawInstructions !== undefined &&
+      (!Array.isArray(rawInstructions) || !rawInstructions.every((entry) => typeof entry === 'string'))
+    ) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Persisted preparation context cannot be reconstructed verbatim; re-prepare before opening.',
+        'preparation_context_unavailable'
+      );
+    }
+    const persistedInstructions: readonly string[] = rawInstructions ?? [];
+    const reconstructedHash = stableHash({
+      runtimeId: preparation.runtimeId,
+      kind,
+      runtimeVersion: installation.version,
+      scopeId: preparation.scopeId,
+      workspaceDirectory: preparation.workspaceDirectory,
+      ...(permissionProfile === 'standard' ? {} : { permissionProfile }),
+      authSource: 'native_current',
+      storeFingerprint,
+      model: preparation.model,
+      instructions: persistedInstructions,
+      skills: [],
+      mcp: [],
+      mcpCredentials: [],
+      deliveryVersion: OAR_DELIVERY_VERSION
+    });
+    if (reconstructedHash !== preparation.snapshotHash) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Persisted preparation context cannot be reconstructed verbatim; re-prepare before opening.',
+        'preparation_context_unavailable'
+      );
+    }
+    const appendSystemPrompt = buildRoleSkillSystemPrompt(persistedInstructions, []);
     return {
       preparationId: preparation.preparationId,
       runtimeId: preparation.runtimeId,
@@ -1370,7 +1440,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       executablePath: installation.executablePath,
       version: installation.version,
       workspaceDirectory: preparation.workspaceDirectory,
-      permissionProfile: 'standard',
+      permissionProfile,
       authSource: 'native_current',
       storeFingerprint,
       model: preparation.model,
@@ -1378,6 +1448,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       ...(preparation.model.variant === undefined ? {} : { oarEffort: preparation.model.variant }),
       agentId: preparation.agentId,
       snapshotHash: preparation.snapshotHash,
+      ...(appendSystemPrompt === undefined ? {} : { appendSystemPrompt }),
       env: buildControlledSessionEnv(resolvedEnv.env),
       mcpServers: [],
       skills: [],
@@ -1430,15 +1501,29 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         ctx.refusedSessionOptions.name === undefined;
 
       const isBuilderReadOnly = ctx.permissionProfile === 'builder_readonly';
-      if (isBuilderReadOnly && ctx.kind !== 'codex' && ctx.kind !== 'claude') {
-        throw new RuntimeModuleError(
-          'runtime_unavailable',
-          `Runtime '${ctx.kind}' does not support read-only builder execution.`,
-          'builder_readonly_unsupported'
-        );
+      if (isBuilderReadOnly) {
+        if (ctx.kind === 'claude') {
+          const availableInst = toAvailableInstallation(installation);
+          const liveRefused =
+            this.#oarAdapter.refusedSessionOptions !== undefined
+              ? await this.#oarAdapter.refusedSessionOptions(ctx.kind, availableInst)
+              : (await this.#oarAdapter.sessionCapabilities(ctx.kind, availableInst))
+                  .refusedSessionOptions ?? {};
+          if (liveRefused.userConfiguration !== undefined) {
+            throw new RuntimeModuleError(
+              'runtime_unavailable',
+              `Runtime '${ctx.kind}' does not support read-only builder execution.`,
+              'builder_readonly_unsupported'
+            );
+          }
+        } else if (ctx.kind !== 'codex') {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            `Runtime '${ctx.kind}' does not support read-only builder execution.`,
+            'builder_readonly_unsupported'
+          );
+        }
       }
-      const claudeBuilderReadOnly = isBuilderReadOnly && ctx.kind === 'claude';
-      const codexBuilderReadOnly = isBuilderReadOnly && ctx.kind === 'codex';
 
       const sessionOptions: SessionOptions = {
         cwd: options.cwdOverride ?? ctx.workspaceDirectory,
@@ -1451,7 +1536,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
           : { appendSystemPrompt: ctx.appendSystemPrompt }),
         ...(includeEnv ? { env: ctx.env } : {}),
         ...(allMcpServers.length === 0 ? {} : { mcpServers: allMcpServers }),
-        ...(claudeBuilderReadOnly
+        ...(isBuilderReadOnly && ctx.kind === 'claude'
           ? {
               userConfiguration: 'exclude' as const,
               launchArgs: ['--permission-mode', 'plan'],
@@ -1470,8 +1555,8 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         sessionOptions,
         {
           signal,
-          ...(strictMcpFifoRequired ? { strictMcpFifoRequired: true } : {}),
-          ...(codexBuilderReadOnly ? { verificationReadOnly: true } : {})
+          ...(isBuilderReadOnly ? { builderReadOnly: true } : {}),
+          ...(strictMcpFifoRequired ? { strictMcpFifoRequired: true } : {})
         }
       );
 
@@ -2231,7 +2316,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         runtimeId: preparation.runtimeId,
         preparationId: preparation.preparationId,
         workspaceDirectory: preparation.workspaceDirectory,
-        ...(snapshot === undefined
+        ...(snapshot === undefined || snapshot.resources.length === 0
           ? {}
           : {
               resourceRefs: snapshot.resources.map((item) => ({
@@ -2252,7 +2337,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       );
 
       if (liveHandle !== undefined) {
-        if (snapshot === undefined) {
+        if (snapshot === undefined || snapshot.resources.length === 0) {
           return {
             preparationId: preparation.preparationId,
             runtimeId: preparation.runtimeId,

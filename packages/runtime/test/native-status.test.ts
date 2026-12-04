@@ -744,15 +744,15 @@ describe('RUX-5 OarNativeStatusService snapshot cache and coalescing', () => {
     expect(p1.auth?.status).toBe('present');
     expect(p2.auth?.status).toBe('absent');
 
-    // 2. Subsequent call (even with another providerId or omitted providerId) hits cache with 0 adapter calls
+    // 2. Subsequent call for authenticated provider-a (or omitted default) hits cache with 0 adapter calls
     nowIso = '2026-12-04T00:00:30.000Z';
     const cachedHit = await service.inspect({
       runtimeId: '11111111-1111-4111-8111-111111111111',
-      providerId: 'synth-b'
+      providerId: 'synth-a'
     });
     expect(listModelsSpy).toHaveBeenCalledTimes(1);
     expect(cachedHit.checkedAt).toBe('2026-12-04T00:00:00.000Z');
-    expect(cachedHit.auth?.status).toBe('absent');
+    expect(cachedHit.auth?.status).toBe('present');
 
     // 3. TTL expiry invalidates snapshot
     nowIso = '2026-12-04T00:01:01.000Z';
@@ -1001,6 +1001,104 @@ describe('RUX-5 OarNativeStatusService snapshot cache and coalescing', () => {
     } finally {
       if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
       else process.env.CODEX_HOME = prevCodexHome;
+      db.close();
+    }
+  });
+
+  it('RUX5-R2-03: refuses cache hit when requested provider auth is not present and skips cache when accountUsage rejects', async () => {
+    const root = temporaryDirectory();
+    const data = nativeData(root);
+
+    let secondaryConfigured = false;
+    let rejectUsage = true;
+    const providersSpy = vi.fn(async () => [
+      { providerId: 'provider-a', name: 'Provider A', configured: true, methods: [] },
+      { providerId: 'provider-b', name: 'Provider B', configured: secondaryConfigured, methods: [] }
+    ]);
+    const usageSpy = vi.fn(async () => {
+      if (rejectUsage) throw new Error('temporary usage failure');
+      return { kind: 'unavailable' as const, reason: 'unsupported' };
+    });
+
+    const db = new Database(':memory:');
+    for (const migration of runtimeMigrations) {
+      for (const statement of migration.statements) db.exec(statement);
+    }
+    const runtimeStore = new RuntimeStore(db as unknown as RuntimeDatabase);
+    runtimeStore.createInstallation({
+      runtimeId: '44444444-4444-4444-8444-444444444444',
+      kind: 'opencode',
+      executablePath: '/opt/opencode',
+      version: 'v2.4.3',
+      capabilities: {},
+      registeredAt: '2026-12-04T00:00:00.000Z'
+    });
+
+    const service = new OarNativeStatusService({
+      store: runtimeStore,
+      dataRoot: path.join(root, 'runtime-r203'),
+      authorizer: authorizer(),
+      nativeDataDirectory: data,
+      cacheTtlMs: 300_000,
+      oarAdapter: mockAdapter({
+        providers: providersSpy,
+        accountUsage: usageSpy,
+        listModels: vi.fn(async () => ({
+          kind: 'ok' as const,
+          models: [
+            { id: 'provider-a/model-1', default: true },
+            { id: 'provider-b/model-2' }
+          ]
+        }))
+      })
+    });
+
+    try {
+      // 1. Rejected usageResult MUST skip cache even when provider-a auth is present
+      const firstProbe = await service.inspect({
+        runtimeId: '44444444-4444-4444-8444-444444444444',
+        providerId: 'provider-a'
+      });
+      expect(firstProbe.auth?.status).toBe('present');
+      expect(firstProbe.accountUsage?.status).toBe('unavailable');
+      expect(providersSpy).toHaveBeenCalledTimes(1);
+
+      rejectUsage = false;
+      const secondProbe = await service.inspect({
+        runtimeId: '44444444-4444-4444-8444-444444444444',
+        providerId: 'provider-a'
+      });
+      expect(secondProbe.auth?.status).toBe('present');
+      // Probed again instead of hitting stale snapshot
+      expect(providersSpy).toHaveBeenCalledTimes(2);
+
+      // 2. Now snapshot IS cached with provider-a=present, provider-b=absent:
+      // provider-a hits memory cache (0 extra probes)
+      const cachedA = await service.inspect({
+        runtimeId: '44444444-4444-4444-8444-444444444444',
+        providerId: 'provider-a'
+      });
+      expect(cachedA.auth?.status).toBe('present');
+      expect(providersSpy).toHaveBeenCalledTimes(2);
+
+      // User logs into provider-b in terminal -> requesting provider-b MUST NOT serve cached absent!
+      secondaryConfigured = true;
+      const freshB = await service.inspect({
+        runtimeId: '44444444-4444-4444-8444-444444444444',
+        providerId: 'provider-b'
+      });
+      expect(freshB.auth?.status).toBe('present');
+      expect(freshB.auth?.providerId).toBe('provider-b');
+      expect(providersSpy).toHaveBeenCalledTimes(3);
+
+      // Subsequent provider-b & provider-a both serve directly from updated cache
+      const cachedB = await service.inspect({
+        runtimeId: '44444444-4444-4444-8444-444444444444',
+        providerId: 'provider-b'
+      });
+      expect(cachedB.auth?.status).toBe('present');
+      expect(providersSpy).toHaveBeenCalledTimes(3);
+    } finally {
       db.close();
     }
   });

@@ -14,8 +14,7 @@ import type {
 import {
   chatApi,
   isMatchingCachedRuntimeStatus,
-  listAllInputs,
-  publishRuntimeNativeStatus
+  listAllInputs
 } from '../../shared/api/client.js';
 import {
   bumpObjectEditVersion,
@@ -694,6 +693,15 @@ export function RoleSettings({
 
   const idleCheckSeqRef = useRef(0);
   const statusSeqRef = useRef(0);
+  const lastPublishedStatusRef = useRef<RuntimeNativeStatus | undefined>(undefined);
+  const reconciledAppStatusRef = useRef<RuntimeNativeStatus | undefined>(undefined);
+  const notifyRuntimeStatusUpdated = useCallback(
+    (next: RuntimeNativeStatus) => {
+      lastPublishedStatusRef.current = next;
+      onRuntimeStatusUpdated?.(next);
+    },
+    [onRuntimeStatusUpdated]
+  );
   const pendingAutoSelectRef = useRef<{ readonly runtimeId: string; readonly kind: string } | null>(
     null
   );
@@ -957,8 +965,7 @@ export function RoleSettings({
           const withAuth = await chatApi.nativeStatus(targetRuntimeId, effectiveProvider);
           if (!mountedRef.current || seq !== statusSeqRef.current) return;
           setNativeStatus(withAuth);
-          onRuntimeStatusUpdated?.(withAuth);
-          publishRuntimeNativeStatus(withAuth);
+          notifyRuntimeStatusUpdated(withAuth);
         } catch {
           // Keep cached models rendered if background provider auth projection fails.
         }
@@ -976,8 +983,7 @@ export function RoleSettings({
           ...(forceRefresh ? ([{ refresh: true }] as const) : ([] as const))
         );
         if (!mountedRef.current || seq !== statusSeqRef.current) return;
-        onRuntimeStatusUpdated?.(result);
-        publishRuntimeNativeStatus(result);
+        notifyRuntimeStatusUpdated(result);
         const effectiveProvider = applyNativeCatalogResult(result, targetRuntimeId, options);
 
         if (
@@ -987,8 +993,7 @@ export function RoleSettings({
           const withAuth = await chatApi.nativeStatus(targetRuntimeId, effectiveProvider);
           if (!mountedRef.current || seq !== statusSeqRef.current) return;
           setNativeStatus(withAuth);
-          onRuntimeStatusUpdated?.(withAuth);
-          publishRuntimeNativeStatus(withAuth);
+          notifyRuntimeStatusUpdated(withAuth);
         }
       } catch (err) {
         if (!mountedRef.current || seq !== statusSeqRef.current) return;
@@ -1001,7 +1006,7 @@ export function RoleSettings({
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [applyNativeCatalogResult, onRuntimeStatusUpdated]
+    [applyNativeCatalogResult, notifyRuntimeStatusUpdated]
   );
 
   // Automatically fetch native models & auth whenever selectedRuntimeId or runtimes change (StrictMode-safe).
@@ -1030,6 +1035,98 @@ export function RoleSettings({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runtimes, selectedRuntimeId]);
+
+  // Reflect fresher App.runtimeStatuses snapshots while RoleSettings stays open, preserving valid user model/effort selections.
+  useEffect(() => {
+    if (
+      selectedRuntimeId === '' ||
+      activeRuntime === undefined ||
+      nativeLoading ||
+      busy ||
+      pendingAutoSelectRef.current !== null
+    ) {
+      return;
+    }
+    const rawCached = runtimeStatuses[selectedRuntimeId];
+    if (!isMatchingCachedRuntimeStatus(rawCached, activeRuntime)) return;
+    if (
+      rawCached === nativeStatus ||
+      rawCached === lastPublishedStatusRef.current ||
+      reconciledAppStatusRef.current === rawCached
+    ) {
+      return;
+    }
+    if (nativeStatus !== null) {
+      const nextMs = Date.parse(rawCached.checkedAt);
+      const currMs = Date.parse(nativeStatus.checkedAt);
+      if (Number.isFinite(nextMs) && Number.isFinite(currMs)) {
+        if (nextMs < currMs) return;
+      } else if (rawCached.checkedAt < nativeStatus.checkedAt) {
+        return;
+      }
+    }
+    reconciledAppStatusRef.current = rawCached;
+    setNativeError(null);
+
+    const curProvider = latest.current.selectedProviderId;
+    const curModelId = latest.current.selectedModelId;
+    const curEffort = latest.current.selectedEffort;
+    let effectiveProvider = curProvider;
+
+    if (curModelId !== '' && rawCached.models.length > 0) {
+      const keptModel = rawCached.models.find(
+        (m) => m.providerId === curProvider && m.modelId === curModelId
+      );
+      if (keptModel !== undefined) {
+        const nextEffort = reconcileEffortForModel(curEffort, keptModel);
+        if (nextEffort !== curEffort) {
+          setSelectedEffort(nextEffort);
+        }
+      } else {
+        const picked = pickDefaultRuntimeModel(
+          rawCached.models,
+          curProvider !== '' ? curProvider : undefined
+        );
+        effectiveProvider = picked.providerId;
+        setSelectedProviderId(picked.providerId);
+        setSelectedModelId(picked.model?.modelId ?? '');
+        setSelectedEffort(picked.effort);
+      }
+      setNativeStatus(rawCached);
+    } else {
+      effectiveProvider = applyNativeCatalogResult(rawCached, selectedRuntimeId, {
+        ...(curProvider !== '' ? { providerHint: curProvider } : {}),
+        autoSelectDefault: false
+      });
+    }
+
+    if (effectiveProvider !== '' && rawCached.auth?.providerId !== effectiveProvider) {
+      const capturedSeq = statusSeqRef.current;
+      void chatApi
+        .nativeStatus(selectedRuntimeId, effectiveProvider)
+        .then((withAuth) => {
+          if (
+            !mountedRef.current ||
+            capturedSeq !== statusSeqRef.current ||
+            latest.current.selectedRuntimeId !== selectedRuntimeId
+          ) {
+            return;
+          }
+          setNativeStatus(withAuth);
+          notifyRuntimeStatusUpdated(withAuth);
+        })
+        .catch(() => undefined);
+    }
+  }, [
+    activeRuntime,
+    applyNativeCatalogResult,
+    busy,
+    nativeLoading,
+    nativeStatus,
+    notifyRuntimeStatusUpdated,
+    runtimeStatuses,
+    selectedRuntimeId
+  ]);
 
   const resolve = async (revision: number) => {
     setResolveLoading(true);
