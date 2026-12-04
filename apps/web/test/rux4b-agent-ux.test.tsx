@@ -801,16 +801,18 @@ describe('RUX-4B Agent UX Redesign', () => {
     expect(screen.getByRole('button', { name: '保存角色设置' })).toBeDisabled();
     expect(api.createRuntimeConfig).not.toHaveBeenCalled();
 
-    // Reject Antigravity catalog -> old OpenCode model was cleared, cannot save until user enters new target fallback
+    // Reject Antigravity catalog -> old OpenCode model was cleared, save button disabled with visible reason until explicit manual fallback
     await act(async () => {
       rejectAgy(new Error('目录探查失败'));
     });
     await waitFor(() => expect(screen.getByText('目录探查失败')).toBeVisible());
-    await user.click(screen.getByRole('button', { name: '保存角色设置' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent(/Provider 与模型/);
+    expect(screen.getByRole('button', { name: '保存角色设置' })).toBeDisabled();
+    expect(
+      screen.getByText(/当前 Runtime 模型目录不可用或为空；请展开「手动填写模型 \/ 思考」/)
+    ).toBeVisible();
     expect(api.createRuntimeConfig).not.toHaveBeenCalled();
 
-    // Expand manual fallback -> verify old values are cleared ('') and explicit input enables clean save
+    // Expand manual fallback -> verify old values are cleared (''), partial Provider-only stays disabled, full explicit input enables clean save
     await user.click(screen.getByRole('button', { name: '手动填写模型 / 思考' }));
     const providerInput = screen.getByLabelText('手动 Provider');
     const modelInput = screen.getByLabelText('手动 Model');
@@ -831,7 +833,11 @@ describe('RUX-4B Agent UX Redesign', () => {
     });
 
     await user.type(providerInput, 'google');
+    expect(screen.getByRole('button', { name: '保存角色设置' })).toBeDisabled();
+    expect(screen.getByText(/请选择或填写当前 Runtime 有效的 Provider 与模型/)).toBeVisible();
+
     await user.type(modelInput, 'gemini-4-custom');
+    expect(screen.getByRole('button', { name: '保存角色设置' })).toBeEnabled();
     await user.click(screen.getByRole('button', { name: '保存角色设置' }));
 
     await waitFor(() =>
@@ -1090,7 +1096,9 @@ describe('RUX-4B Agent UX Redesign', () => {
     vi.clearAllMocks();
     api.listChats.mockResolvedValue([]);
     api.listRoles.mockResolvedValue([baseRole]);
-    api.getRuntimeConfig.mockResolvedValue(baseConfig);
+    api.getRuntimeConfig.mockImplementation(async (configId: string) =>
+      configId === createdCfg.runtimeConfigId ? createdCfg : baseConfig
+    );
     api.nativeStatus.mockImplementation(async (runtimeId: string, providerId?: string) =>
       runtimeId === agyRuntime.runtimeId ? agyStatus(providerId) : opencodeStatus(providerId)
     );
@@ -1231,5 +1239,546 @@ describe('RUX-4B Agent UX Redesign', () => {
       await screen.findByRole('option', { name: /DeepSeek V4\.1 Flash.*默认/ })
     ).toBeVisible();
     expect(screen.queryByText(/正在读取模型目录/)).not.toBeInTheDocument();
+  });
+
+  // =========================================================================
+  // RUX-4B R3 Final Closure Regression Tests (R1-05 / R1-03 / R2-01 / R2-02)
+  // =========================================================================
+
+  it('R1-05 (R3): syncs pendingCreatedConfig and partialError in real time across unmount before Step 1 returns and reuses on retry', async () => {
+    const user = userEvent.setup();
+    let resolveCreate: (cfg: RuntimeConfigSummary) => void = () => undefined;
+    api.createRuntimeConfig.mockImplementationOnce(
+      () =>
+        new Promise<RuntimeConfigSummary>((resolve) => {
+          resolveCreate = resolve;
+        })
+    );
+    const createdCfg: RuntimeConfigSummary = {
+      ...baseConfig,
+      runtimeConfigId: '77770000-0000-4000-8000-000000000105',
+      name: '代码助手 · Antigravity',
+      runtimeId: agyRuntime.runtimeId,
+      model: { providerId: 'google', modelId: 'gemini-4-neon' },
+      thinking: { variant: 'high' }
+    };
+    api.updateRole.mockRejectedValueOnce(
+      new ApiError(409, 'revision_conflict', '角色修订冲突')
+    );
+    const freshRole: RoleSummary = { ...baseRole, revision: 2 };
+    api.getRole.mockResolvedValue(freshRole);
+
+    const first = render(
+      <RoleSettings
+        role={baseRole}
+        configs={[baseConfig]}
+        roles={[baseRole]}
+        runtimes={[opencodeRuntime, agyRuntime]}
+        runtimePreferences={{}}
+        credentials={[]}
+        onChanged={() => undefined}
+      />
+    );
+    await waitFor(() => expect(screen.getByRole('radio', { name: /Antigravity/ })).toBeVisible());
+    await user.click(screen.getByRole('radio', { name: /Antigravity/ }));
+    await waitFor(() =>
+      expect(screen.getByRole('option', { name: /Gemini 4 Neon/ })).toHaveAttribute(
+        'aria-selected',
+        'true'
+      )
+    );
+    await user.click(screen.getByRole('button', { name: '保存角色设置' }));
+    await waitFor(() => expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1));
+
+    // Unmount first instance BEFORE Step 1 returns and IMMEDIATELY mount a fresh instance
+    first.unmount();
+    let currentRole = baseRole;
+    const second = render(
+      <RoleSettings
+        role={currentRole}
+        configs={[baseConfig]}
+        roles={[currentRole]}
+        runtimes={[opencodeRuntime, agyRuntime]}
+        runtimePreferences={{}}
+        credentials={[]}
+        onChanged={(next) => {
+          currentRole = next;
+          second.rerender(
+            <RoleSettings
+              role={currentRole}
+              configs={[baseConfig, createdCfg]}
+              roles={[currentRole]}
+              runtimes={[opencodeRuntime, agyRuntime]}
+              runtimePreferences={{}}
+              credentials={[]}
+              onChanged={() => undefined}
+            />
+          );
+        }}
+      />
+    );
+    expect(screen.getByRole('button', { name: '正在保存…' })).toBeDisabled();
+
+    // Now resolve Step 1 -> old instance writes receipt, then Step 2 rejects with 409
+    await act(async () => {
+      resolveCreate(createdCfg);
+    });
+
+    // Newly mounted instance receives receipt and partialError in real time via external store!
+    expect(await screen.findByText(/已创建待绑定运行配置「代码助手 · Antigravity」/)).toBeVisible();
+    expect(await screen.findByRole('alert')).toHaveTextContent(/更新智能体绑定失败/);
+
+    // Reload fresh revision & retry save on new instance -> validates & reuses createdCfg without duplicate createRuntimeConfig
+    api.listRoles.mockResolvedValue([freshRole]);
+    api.getRuntimeConfig.mockImplementation(async (configId: string) =>
+      configId === createdCfg.runtimeConfigId ? createdCfg : baseConfig
+    );
+    api.updateRole.mockResolvedValueOnce({
+      ...freshRole,
+      runtimeConfigId: createdCfg.runtimeConfigId,
+      revision: 3
+    });
+    await user.click(screen.getAllByRole('button', { name: '重新读取当前修订' })[0]!);
+    await waitFor(() => expect(api.getRole).toHaveBeenCalledWith(baseRole.roleId));
+    await user.click(screen.getByRole('button', { name: '保存角色设置' }));
+
+    await waitFor(() => expect(api.updateRole).toHaveBeenCalledTimes(2));
+    expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1);
+    expect(api.getRuntimeConfig).toHaveBeenCalledWith(createdCfg.runtimeConfigId);
+  });
+
+  it('R1-05 (R3): persists receipt on switchToPreferredRuntime Step 2 409 and reuses it on retry without duplicate creation', async () => {
+    const user = userEvent.setup();
+    const olderOpenCode: RuntimeInstallation = {
+      ...opencodeRuntime,
+      runtimeId: '11111111-1111-4111-8111-111111111110',
+      executablePath: '/Applications/OpenCode.app/Contents/MacOS/opencode',
+      version: 'v1.3.0'
+    };
+    const oldCfg: RuntimeConfigSummary = {
+      ...baseConfig,
+      runtimeId: olderOpenCode.runtimeId
+    };
+    const clonedPreferredCfg: RuntimeConfigSummary = {
+      ...oldCfg,
+      runtimeConfigId: '77770000-0000-4000-8000-000000000205',
+      name: '代码助手 · OpenCode v1.4.2',
+      runtimeId: opencodeRuntime.runtimeId,
+      revision: 1
+    };
+    api.listRoles.mockResolvedValue([baseRole]);
+    api.getRuntimeConfig.mockImplementation(async (id: string) =>
+      id === clonedPreferredCfg.runtimeConfigId ? clonedPreferredCfg : oldCfg
+    );
+    api.createRuntimeConfig.mockResolvedValueOnce(clonedPreferredCfg);
+    api.updateRole.mockRejectedValueOnce(
+      new ApiError(409, 'revision_conflict', '修订已变更')
+    );
+    const freshRole: RoleSummary = { ...baseRole, revision: 2 };
+    api.getRole.mockResolvedValue(freshRole);
+
+    const view = render(
+      <RoleSettings
+        role={baseRole}
+        configs={[oldCfg]}
+        roles={[baseRole]}
+        runtimes={[olderOpenCode, opencodeRuntime]}
+        runtimePreferences={{}}
+        credentials={[]}
+        onChanged={(next) => {
+          view.rerender(
+            <RoleSettings
+              role={next}
+              configs={[oldCfg, clonedPreferredCfg]}
+              roles={[next]}
+              runtimes={[olderOpenCode, opencodeRuntime]}
+              runtimePreferences={{}}
+              credentials={[]}
+              onChanged={() => undefined}
+            />
+          );
+        }}
+      />
+    );
+
+    const switchBtn = await screen.findByRole('button', { name: '切换至首选版本' });
+    await waitFor(() => expect(switchBtn).toBeEnabled());
+    await user.click(switchBtn);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/更新智能体绑定失败/);
+    expect(screen.getByText(/已创建待绑定运行配置「代码助手 · OpenCode v1\.4\.2」/)).toBeVisible();
+    expect(screen.getByRole('button', { name: '保存角色设置' })).toBeEnabled();
+    expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1);
+
+    // Reload and retry preferred switch -> reuses clonedPreferredCfg cleanly (createRuntimeConfig still called ONCE)
+    api.listRoles.mockResolvedValue([freshRole]);
+    api.updateRole.mockResolvedValueOnce({
+      ...freshRole,
+      runtimeConfigId: clonedPreferredCfg.runtimeConfigId,
+      revision: 3
+    });
+    await user.click(screen.getAllByRole('button', { name: '重新读取当前修订' })[0]!);
+    await waitFor(() => expect(api.getRole).toHaveBeenCalledWith(baseRole.roleId));
+    await user.click(screen.getByRole('button', { name: '切换至首选版本' }));
+
+    await waitFor(() => expect(api.updateRole).toHaveBeenCalledTimes(2));
+    expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1);
+    expect(api.updateRole).toHaveBeenLastCalledWith(
+      freshRole.roleId,
+      2,
+      { runtimeConfigId: clonedPreferredCfg.runtimeConfigId }
+    );
+  });
+
+  it('R1-05 (R3): resolves cleanly with zero duplicate PATCH when ambiguous Step 2 network error actually bound receipt.configId on server', async () => {
+    const user = userEvent.setup();
+    const createdCfg: RuntimeConfigSummary = {
+      ...baseConfig,
+      runtimeConfigId: '77770000-0000-4000-8000-000000000305',
+      runtimeId: agyRuntime.runtimeId,
+      model: { providerId: 'google', modelId: 'gemini-4-neon' },
+      thinking: { variant: 'high' }
+    };
+    const serverBoundRole: RoleSummary = {
+      ...baseRole,
+      runtimeConfigId: createdCfg.runtimeConfigId,
+      revision: 2
+    };
+    api.createRuntimeConfig.mockResolvedValueOnce(createdCfg);
+    api.updateRole.mockRejectedValueOnce(new Error('Failed to fetch'));
+    api.getRuntimeConfig.mockImplementation(async (id: string) =>
+      id === createdCfg.runtimeConfigId ? createdCfg : baseConfig
+    );
+    const onChanged = vi.fn();
+
+    render(
+      <RoleSettings
+        role={baseRole}
+        configs={[baseConfig]}
+        roles={[baseRole]}
+        runtimes={[opencodeRuntime, agyRuntime]}
+        runtimePreferences={{}}
+        credentials={[]}
+        onChanged={onChanged}
+      />
+    );
+    await waitFor(() => expect(screen.getByRole('radio', { name: /Antigravity/ })).toBeVisible());
+    await user.click(screen.getByRole('radio', { name: /Antigravity/ }));
+    await waitFor(() =>
+      expect(screen.getByRole('option', { name: /Gemini 4 Neon/ })).toHaveAttribute(
+        'aria-selected',
+        'true'
+      )
+    );
+    await user.click(screen.getByRole('button', { name: '保存角色设置' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Failed to fetch/);
+    expect(api.updateRole).toHaveBeenCalledTimes(1);
+
+    // On retry, server listRoles reveals role is ALREADY bound to receipt.configId!
+    api.listRoles.mockResolvedValue([serverBoundRole]);
+    await user.click(screen.getByRole('button', { name: '保存角色设置' }));
+
+    await waitFor(() => expect(onChanged).toHaveBeenCalledWith(serverBoundRole));
+    expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1);
+    expect(api.updateRole).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText(/已在服务端绑定，已完成同步，未重复写入/)).toBeVisible();
+  });
+
+  it('R1-03 (R3): blocks switchToPreferredRuntime under credentialsLoading/credentialsError and blocks same-Runtime same-Provider model change on legacy config under credentialsError', async () => {
+    const user = userEvent.setup();
+    const olderAgy: RuntimeInstallation = {
+      ...agyRuntime,
+      runtimeId: '22222222-2222-4222-8222-222222222220',
+      executablePath: '/Applications/Antigravity.app/Contents/MacOS/agy',
+      version: 'v1.9.0'
+    };
+    const legacyConfig: RuntimeConfigSummary = {
+      ...baseConfig,
+      runtimeId: olderAgy.runtimeId,
+      model: { providerId: 'google', modelId: 'gemini-4-neon' },
+      thinking: { variant: 'high' },
+      authSource: undefined,
+      credentialIds: ['cred-legacy-1']
+    };
+    api.nativeStatus.mockImplementation(async (runtimeId: string, providerId?: string) => ({
+      ...agyStatus(providerId),
+      runtimeId
+    }));
+    api.getRuntimeConfig.mockResolvedValue(legacyConfig);
+
+    // 1. switchToPreferredRuntime blocked when credentialsLoading=true
+    const view1 = render(
+      <RoleSettings
+        role={baseRole}
+        configs={[legacyConfig]}
+        roles={[baseRole]}
+        runtimes={[olderAgy, agyRuntime]}
+        runtimePreferences={{}}
+        credentials={[]}
+        credentialsLoading={true}
+        onChanged={() => undefined}
+      />
+    );
+    const switchBtn1 = await screen.findByRole('button', { name: '切换至首选版本' });
+    await waitFor(() => expect(switchBtn1).toBeEnabled());
+    await user.click(switchBtn1);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/凭据元数据仍在加载/);
+    expect(api.createRuntimeConfig).not.toHaveBeenCalled();
+    view1.unmount();
+
+    // 2. switchToPreferredRuntime + same-Runtime same-Provider model switch both fail-closed when credentialsError!=null
+    const workbenchConfig: RuntimeConfigSummary = {
+      ...legacyConfig,
+      authSource: 'workbench_credential'
+    };
+    const view2 = render(
+      <RoleSettings
+        role={baseRole}
+        configs={[workbenchConfig]}
+        roles={[baseRole]}
+        runtimes={[olderAgy, agyRuntime]}
+        runtimePreferences={{}}
+        credentials={[]}
+        credentialsError="凭据存储不可用"
+        onChanged={() => undefined}
+      />
+    );
+    const switchBtn2 = await screen.findByRole('button', { name: '切换至首选版本' });
+    await waitFor(() => expect(switchBtn2).toBeEnabled());
+    await user.click(switchBtn2);
+    await waitFor(() =>
+      expect(
+        screen
+          .getAllByRole('alert')
+          .some((el) => /凭据元数据读取失败，已阻止涉及凭据的运行时版本切换/.test(el.textContent ?? ''))
+      ).toBe(true)
+    );
+    expect(api.createRuntimeConfig).not.toHaveBeenCalled();
+    view2.unmount();
+
+    // 3. Legacy config (authSource: undefined, credentialIds: ['cred-legacy-1']):
+    // same-Runtime, same-Provider model change (gemini-4-neon -> gemini-4-flash) MUST fail-closed under credentialsError!
+    render(
+      <RoleSettings
+        role={baseRole}
+        configs={[legacyConfig]}
+        roles={[baseRole]}
+        runtimes={[olderAgy]}
+        runtimePreferences={{}}
+        credentials={[]}
+        credentialsError="钥匙串不可用"
+        onChanged={() => undefined}
+      />
+    );
+    const flashOption = await screen.findByRole('option', { name: /Gemini 4 Flash/ });
+    await user.click(flashOption);
+    await user.click(screen.getByRole('button', { name: '保存角色设置' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/凭据元数据读取失败/);
+    expect(api.createRuntimeConfig).not.toHaveBeenCalled();
+    expect(api.updateRole).not.toHaveBeenCalled();
+  });
+
+  it('R2-01 (R3): validates pendingCreatedConfig against fresh GET before reuse and blocks external drift/archival until user confirms recreation', async () => {
+    const user = userEvent.setup();
+    const createdCfg: RuntimeConfigSummary = {
+      ...baseConfig,
+      runtimeConfigId: '77770000-0000-4000-8000-000000000405',
+      name: '代码助手 · Antigravity',
+      runtimeId: agyRuntime.runtimeId,
+      model: { providerId: 'google', modelId: 'gemini-4-neon' },
+      thinking: { variant: 'high' },
+      revision: 1
+    };
+    const mutatedCfg: RuntimeConfigSummary = {
+      ...createdCfg,
+      model: { providerId: 'google', modelId: 'gemini-4-flash' },
+      revision: 2
+    };
+    const freshRole: RoleSummary = { ...baseRole, revision: 2 };
+    api.createRuntimeConfig.mockResolvedValueOnce(createdCfg);
+    api.updateRole.mockRejectedValueOnce(new ApiError(409, 'revision_conflict', '修订冲突'));
+    api.getRole.mockResolvedValue(freshRole);
+    api.getRuntimeConfig.mockResolvedValue(baseConfig);
+
+    const view = render(
+      <RoleSettings
+        role={baseRole}
+        configs={[baseConfig]}
+        roles={[baseRole]}
+        runtimes={[opencodeRuntime, agyRuntime]}
+        runtimePreferences={{}}
+        credentials={[]}
+        onChanged={(next) => {
+          view.rerender(
+            <RoleSettings
+              role={next}
+              configs={[baseConfig, createdCfg]}
+              roles={[next]}
+              runtimes={[opencodeRuntime, agyRuntime]}
+              runtimePreferences={{}}
+              credentials={[]}
+              onChanged={() => undefined}
+            />
+          );
+        }}
+      />
+    );
+    await waitFor(() => expect(screen.getByRole('radio', { name: /Antigravity/ })).toBeVisible());
+    await user.click(screen.getByRole('radio', { name: /Antigravity/ }));
+    await waitFor(() =>
+      expect(screen.getByRole('option', { name: /Gemini 4 Neon/ })).toHaveAttribute(
+        'aria-selected',
+        'true'
+      )
+    );
+    await user.click(screen.getByRole('button', { name: '保存角色设置' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/更新智能体绑定失败/);
+    expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1);
+    expect(api.updateRole).toHaveBeenCalledTimes(1);
+
+    // Reload fresh role revision, while another tab mutated createdCfg on server!
+    api.listRoles.mockResolvedValue([freshRole]);
+    api.getRuntimeConfig.mockImplementation(async (id: string) =>
+      id === createdCfg.runtimeConfigId ? mutatedCfg : baseConfig
+    );
+    await user.click(screen.getAllByRole('button', { name: '重新读取当前修订' })[0]!);
+    await waitFor(() => expect(api.getRole).toHaveBeenCalledWith(baseRole.roleId));
+    await user.click(screen.getByRole('button', { name: '保存角色设置' }));
+
+    // Must block binding mutated config AND refuse blind second createRuntimeConfig!
+    expect(await screen.findByRole('alert')).toHaveTextContent(/已被其它操作改写/);
+    expect(api.updateRole).toHaveBeenCalledTimes(1);
+    expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1);
+
+    // Confirm recreation clears invalidated receipt and also verify archived external config blocks cleanly before next Step 2
+    const confirmRecreateBtn = screen.getByRole('button', { name: '确认以当前设置重新创建新配置' });
+    await user.click(confirmRecreateBtn);
+    expect(screen.getByRole('button', { name: '保存角色设置' })).toBeEnabled();
+
+    const recreatedCfg: RuntimeConfigSummary = {
+      ...createdCfg,
+      runtimeConfigId: '77770000-0000-4000-8000-000000000406'
+    };
+    const archivedCfg: RuntimeConfigSummary = { ...recreatedCfg, archived: true };
+    api.createRuntimeConfig.mockResolvedValueOnce(recreatedCfg);
+    api.updateRole.mockRejectedValueOnce(new ApiError(409, 'revision_conflict', '再次冲突'));
+    await user.click(screen.getByRole('button', { name: '保存角色设置' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/更新智能体绑定失败/);
+    expect(api.createRuntimeConfig).toHaveBeenCalledTimes(2);
+    expect(api.updateRole).toHaveBeenCalledTimes(2);
+
+    api.getRuntimeConfig.mockImplementation(async (id: string) =>
+      id === recreatedCfg.runtimeConfigId ? archivedCfg : baseConfig
+    );
+    await user.click(screen.getByRole('button', { name: '保存角色设置' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/已被归档/);
+    expect(api.updateRole).toHaveBeenCalledTimes(2);
+    expect(api.createRuntimeConfig).toHaveBeenCalledTimes(2);
+
+    // Confirm recreation one more time and complete cleanly
+    await user.click(screen.getByRole('button', { name: '确认以当前设置重新创建新配置' }));
+    const finalCfg: RuntimeConfigSummary = {
+      ...createdCfg,
+      runtimeConfigId: '77770000-0000-4000-8000-000000000407'
+    };
+    api.createRuntimeConfig.mockResolvedValueOnce(finalCfg);
+    api.updateRole.mockResolvedValueOnce({
+      ...freshRole,
+      runtimeConfigId: finalCfg.runtimeConfigId,
+      revision: 3
+    });
+    await user.click(screen.getByRole('button', { name: '保存角色设置' }));
+
+    await waitFor(() => expect(api.createRuntimeConfig).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(api.updateRole).toHaveBeenCalledTimes(3));
+    expect(api.updateRole).toHaveBeenLastCalledWith(
+      freshRole.roleId,
+      2,
+      { runtimeConfigId: finalCfg.runtimeConfigId }
+    );
+  });
+
+  it('R2-02 (R3): preserves post-submit name edits and name dirty flag across unmount/remount after Step 1+2 commit model', async () => {
+    const user = userEvent.setup();
+    let resolveCreate: (cfg: RuntimeConfigSummary) => void = () => undefined;
+    api.createRuntimeConfig.mockImplementationOnce(
+      () =>
+        new Promise<RuntimeConfigSummary>((resolve) => {
+          resolveCreate = resolve;
+        })
+    );
+    const createdCfg: RuntimeConfigSummary = {
+      ...baseConfig,
+      runtimeConfigId: '77770000-0000-4000-8000-000000000505',
+      model: { providerId: 'opencode-go', modelId: 'glm-5' },
+      revision: 1
+    };
+    const reboundRole: RoleSummary = {
+      ...baseRole,
+      runtimeConfigId: createdCfg.runtimeConfigId,
+      revision: 2
+    };
+    api.updateRole.mockResolvedValueOnce(reboundRole);
+
+    const view = render(
+      <RoleSettings
+        role={baseRole}
+        configs={[baseConfig]}
+        roles={[baseRole]}
+        runtimes={[opencodeRuntime]}
+        runtimePreferences={{}}
+        credentials={[]}
+        onChanged={() => undefined}
+      />
+    );
+    await waitFor(() => expect(screen.getByRole('option', { name: /GLM-5/ })).toBeVisible());
+    await user.click(screen.getByRole('option', { name: /GLM-5/ }));
+    await user.click(screen.getByRole('button', { name: '保存角色设置' }));
+    await waitFor(() => expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1));
+
+    // Edit role name WHILE save request is still in-flight!
+    const nameInput = screen.getByLabelText('名称');
+    await user.clear(nameInput);
+    await user.type(nameInput, '保存期间新名称');
+
+    // Unmount before Step 1 settles, resolve both Step 1 & Step 2 while unmounted, then remount
+    view.unmount();
+    await act(async () => {
+      resolveCreate(createdCfg);
+    });
+    await waitFor(() => expect(api.updateRole).toHaveBeenCalledTimes(1));
+
+    render(
+      <RoleSettings
+        role={reboundRole}
+        configs={[baseConfig, createdCfg]}
+        roles={[reboundRole]}
+        runtimes={[opencodeRuntime]}
+        runtimePreferences={{}}
+        credentials={[]}
+        onChanged={() => undefined}
+      />
+    );
+
+    expect(screen.getByLabelText('名称')).toHaveValue('保存期间新名称');
+    expect(screen.getByText(/未保存字段：名称$/)).toBeVisible();
+    expect(screen.getByRole('button', { name: '保存角色设置' })).toBeEnabled();
+
+    api.updateRole.mockResolvedValueOnce({
+      ...reboundRole,
+      name: '保存期间新名称',
+      revision: 3
+    });
+    await user.click(screen.getByRole('button', { name: '保存角色设置' }));
+
+    await waitFor(() =>
+      expect(api.updateRole).toHaveBeenLastCalledWith(
+        reboundRole.roleId,
+        2,
+        { name: '保存期间新名称' }
+      )
+    );
   });
 });
