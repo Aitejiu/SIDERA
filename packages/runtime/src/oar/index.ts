@@ -77,3 +77,9 @@ export {
   stableHash,
   type OarNativeSessionServiceOptions
 } from './session-service.js';
+export {
+  readNativeHistoricalUsage,
+  type NativeHistoricalUsageReadResult,
+  type NativeHistoricalUsageRecord,
+  type ReadNativeHistoricalUsageOptions
+} from './native-usage-reader.js';

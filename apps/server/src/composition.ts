@@ -27,8 +27,10 @@ import {
   type RuntimeAdapter,
   type RuntimeAuthorizer,
   type RuntimeDatabase,
+  type RuntimeDiscoveryService,
   type RuntimeExecutionGateway,
   type RuntimeModule,
+  type RuntimeNativeHistoricalUsageOptions,
   type RuntimeResourceReader,
   type RuntimeSecretReader
 } from '@workbench/runtime';
@@ -46,6 +48,7 @@ export interface WorkbenchModules {
 
 export interface CreateWorkbenchModulesOptions {
   readonly runtimeAdapters?: readonly RuntimeAdapter[];
+  readonly runtimeDiscovery?: RuntimeDiscoveryService;
   readonly runtimeExecutionGateway?: RuntimeExecutionGateway;
   readonly runtimeDatabase?: RuntimeDatabase;
   readonly runtimeDataRoot?: string;
@@ -53,6 +56,7 @@ export interface CreateWorkbenchModulesOptions {
   readonly runtimeResourceReader?: RuntimeResourceReader;
   readonly runtimeAuthorizer?: RuntimeAuthorizer;
   readonly runtimeProbeVersion?: (executablePath: string, kind?: string) => Promise<string>;
+  readonly runtimeNativeHistoricalUsage?: RuntimeNativeHistoricalUsageOptions;
   readonly runtimeNativeDataDirectory?: string;
   readonly runtimeNativeProviderDefinitions?: Readonly<Record<string, unknown>>;
   readonly runtimeCodexHomeDirectory?: string;
@@ -188,6 +192,7 @@ export function createWorkbenchModules(
 
   const runtime = createRuntimeModule({
     adapters: options.runtimeAdapters,
+    ...(options.runtimeDiscovery === undefined ? {} : { discovery: options.runtimeDiscovery }),
     executionGateway: options.runtimeExecutionGateway,
     ...(options.runtimeDatabase === undefined
       ? {}
@@ -196,6 +201,9 @@ export function createWorkbenchModules(
     ...(options.runtimeProbeVersion === undefined
       ? {}
       : { probeVersion: options.runtimeProbeVersion }),
+    ...(options.runtimeNativeHistoricalUsage === undefined
+      ? {}
+      : { nativeHistoricalUsage: options.runtimeNativeHistoricalUsage }),
     ...(options.runtimeNativeDataDirectory === undefined
       ? {}
       : { nativeDataDirectory: options.runtimeNativeDataDirectory }),

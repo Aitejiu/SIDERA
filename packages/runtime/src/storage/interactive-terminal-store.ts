@@ -9,7 +9,7 @@ import type {
 } from '../contracts.js';
 import type { RuntimeDatabase } from '../store.js';
 
-export const RUNTIME_SCHEMA_VERSION = 13;
+export const RUNTIME_SCHEMA_VERSION = 14;
 
 export const interactiveTerminalMigrations: readonly ModuleMigration[] = [
   {
@@ -78,10 +78,24 @@ export const runtimeInterruptOperationMigrations: readonly ModuleMigration[] = [
   }
 ];
 
+export const runtimeKindPreferenceMigrations: readonly ModuleMigration[] = [
+  {
+    id: '0014-runtime-kind-preferences',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS runtime_kind_preferences (
+        kind TEXT PRIMARY KEY,
+        runtime_id TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );`
+    ]
+  }
+];
+
 export const runtimeMigrations: readonly ModuleMigration[] = [
   ...baseRuntimeMigrations,
   ...interactiveTerminalMigrations,
-  ...runtimeInterruptOperationMigrations
+  ...runtimeInterruptOperationMigrations,
+  ...runtimeKindPreferenceMigrations
 ];
 
 export type InteractiveTerminalOperationStatus = 'pending' | 'completed' | 'ambiguous';

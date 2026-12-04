@@ -117,6 +117,10 @@ class FakeGateway implements RuntimeExecutionGateway {
     throw new Error('summarizeUsage not implemented in test double');
   }
 
+  async summarizeKindUsage(): Promise<never> {
+    throw new Error('summarizeKindUsage not implemented in test double');
+  }
+
   snapshot(): ExecutionSnapshot {
     return {
       contractVersion: WORKBENCH_CONTRACT_VERSION,

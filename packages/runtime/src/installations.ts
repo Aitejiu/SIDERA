@@ -26,8 +26,14 @@ import { qwenRuntime } from '@botiverse/oar/runtimes/qwen';
 import type {
   CapabilitySupport,
   RegisterInstallationRequest,
+  RuntimeAuthorizer,
+  RuntimeDiscoveryService,
   RuntimeInstallation,
-  RuntimeInstallationRegistry
+  RuntimeInstallationRegistry,
+  RuntimeSyncOptions,
+  RuntimeSyncResult,
+  RuntimeSyncWarning,
+  Uuid
 } from './contracts.js';
 import { RuntimeModuleError } from './errors.js';
 import { trustedNodeProbeEnvironment } from './host-node-path.js';
@@ -197,11 +203,149 @@ export function projectInteractiveTerminalCapability(
 
 export interface InstallationRegistryOptions {
   readonly store: RuntimeStore;
+  readonly discovery?: RuntimeDiscoveryService;
+  readonly authorizer?: RuntimeAuthorizer;
   readonly probeVersion?: (executablePath: string, kind?: string) => Promise<string>;
   readonly oarAdapter?: OarRuntimeAdapter;
   readonly idFactory?: () => string;
   readonly now?: () => string;
   readonly interactiveTerminalAvailable?: () => boolean;
+}
+
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const GLOBAL_INSTALLATION_SCOPE_ID = '00000000-0000-4000-8000-000000000000';
+const DEFAULT_SYNC_CONCURRENCY = 4;
+const MAX_SYNC_CONCURRENCY = 16;
+
+const FAIL_CLOSED_INSTALLATION_AUTHORIZER: RuntimeAuthorizer = {
+  authorize() {
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      'Runtime installation mutation is not authorized for this caller.',
+      'runtime_preparation_denied'
+    );
+  }
+};
+
+interface ParsedSemver {
+  readonly major: number;
+  readonly minor: number;
+  readonly patch: number;
+  readonly prerelease: readonly string[];
+}
+
+function parseSemver(version: string): ParsedSemver | undefined {
+  const trimmed = version.trim().replace(/^[vV]/, '');
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(trimmed);
+  if (!match) return undefined;
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    prerelease: match[4] ? match[4].split('.') : []
+  };
+}
+
+function compareSemverDescending(leftVersion: string, rightVersion: string): number {
+  const left = parseSemver(leftVersion);
+  const right = parseSemver(rightVersion);
+  if (left === undefined && right === undefined) return 0;
+  if (left === undefined) return 1;
+  if (right === undefined) return -1;
+  if (right.major !== left.major) return right.major - left.major;
+  if (right.minor !== left.minor) return right.minor - left.minor;
+  if (right.patch !== left.patch) return right.patch - left.patch;
+  const leftStable = left.prerelease.length === 0;
+  const rightStable = right.prerelease.length === 0;
+  if (leftStable !== rightStable) return leftStable ? -1 : 1;
+  const maxLen = Math.max(left.prerelease.length, right.prerelease.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    const a = left.prerelease[i];
+    const b = right.prerelease[i];
+    if (a === undefined) return 1;
+    if (b === undefined) return -1;
+    if (a === b) continue;
+    const aNumeric = /^\d+$/.test(a);
+    const bNumeric = /^\d+$/.test(b);
+    if (aNumeric && bNumeric) return Number(b) - Number(a);
+    if (aNumeric !== bNumeric) return aNumeric ? 1 : -1;
+    return b < a ? -1 : 1;
+  }
+  return 0;
+}
+
+function installationOriginTier(executablePath: string): number {
+  const normalized = executablePath.replace(/\\/g, '/');
+  // Tier 1: Desktop application embedded binaries
+  if (
+    normalized.includes('.app/Contents/') ||
+    normalized.startsWith('/Applications/') ||
+    normalized.includes('/Application Support/Claude/')
+  ) {
+    return 1;
+  }
+  // Tier 2: Node version managers and package-manager global bins
+  if (
+    /\/(?:\.nvm|\.fnm|\.volta|\.asdf|\.mise|\.nodenv|\.n|\.npm-global|\.bun)\//.test(normalized) ||
+    normalized.includes('/pnpm/') ||
+    normalized.includes('/.local/share/pnpm/')
+  ) {
+    return 2;
+  }
+  // Tier 3: Homebrew, system paths, official standalone installers, user local bin
+  return 3;
+}
+
+function compareIsoDescending(left: string, right: string): number {
+  const leftMs = Date.parse(left);
+  const rightMs = Date.parse(right);
+  const leftValid = Number.isFinite(leftMs);
+  const rightValid = Number.isFinite(rightMs);
+  if (leftValid && rightValid && rightMs !== leftMs) return rightMs - leftMs;
+  if (leftValid !== rightValid) return leftValid ? -1 : 1;
+  if (left === right) return 0;
+  return right < left ? -1 : 1;
+}
+
+/**
+ * Deterministic preferred installation selector for a runtime brand (`kind`).
+ * Order: explicit pinned `runtimeId` > execution supported > semver descending
+ * (stable over prerelease) > installation origin tier (Homebrew/system >
+ * version managers > desktop-embedded) > newest `registeredAt` > `executablePath`
+ * > `runtimeId`.
+ */
+export function resolvePreferredRuntimeInstallation(
+  kind: string,
+  installations: readonly RuntimeInstallation[],
+  pinnedRuntimeId?: Uuid
+): RuntimeInstallation | undefined {
+  const matching = installations.filter((item) => item.kind === kind);
+  if (matching.length === 0) return undefined;
+  if (pinnedRuntimeId !== undefined) {
+    const pinned = matching.find((item) => item.runtimeId === pinnedRuntimeId);
+    if (pinned !== undefined) return pinned;
+  }
+  const sorted = [...matching].sort((left, right) => {
+    const leftSupported = left.capabilities.execution?.status === 'supported' ? 1 : 0;
+    const rightSupported = right.capabilities.execution?.status === 'supported' ? 1 : 0;
+    if (rightSupported !== leftSupported) return rightSupported - leftSupported;
+    const semverDiff = compareSemverDescending(left.version, right.version);
+    if (semverDiff !== 0) return semverDiff;
+    const tierDiff =
+      installationOriginTier(right.executablePath) - installationOriginTier(left.executablePath);
+    if (tierDiff !== 0) return tierDiff;
+    const regDiff = compareIsoDescending(left.registeredAt, right.registeredAt);
+    if (regDiff !== 0) return regDiff;
+    if (left.executablePath !== right.executablePath) {
+      return left.executablePath < right.executablePath ? -1 : 1;
+    }
+    if (left.runtimeId !== right.runtimeId) {
+      return left.runtimeId < right.runtimeId ? -1 : 1;
+    }
+    return 0;
+  });
+  return sorted[0];
 }
 
 function capabilitiesFromOar(
@@ -277,19 +421,35 @@ interface ProbedInstallation {
 
 export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry {
   readonly #store: RuntimeStore;
+  readonly #discovery: RuntimeDiscoveryService | undefined;
+  readonly #authorizer: RuntimeAuthorizer;
   readonly #probeVersion: ((executablePath: string, kind?: string) => Promise<string>) | undefined;
   readonly #oarAdapter: OarRuntimeAdapter;
   readonly #idFactory: () => string;
   readonly #now: () => string;
   readonly #interactiveTerminalAvailable: () => boolean;
+  #closing = false;
+  #inFlightSync: Promise<RuntimeSyncResult> | undefined;
 
   constructor(options: InstallationRegistryOptions) {
     this.#store = options.store;
+    this.#discovery = options.discovery;
+    this.#authorizer = options.authorizer ?? FAIL_CLOSED_INSTALLATION_AUTHORIZER;
     this.#probeVersion = options.probeVersion;
     this.#oarAdapter = options.oarAdapter ?? createDefaultOarRuntimeAdapter();
     this.#idFactory = options.idFactory ?? randomUUID;
     this.#now = options.now ?? (() => new Date().toISOString());
     this.#interactiveTerminalAvailable = options.interactiveTerminalAvailable ?? (() => false);
+  }
+
+  #assertOpen(): void {
+    if (this.#closing) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The runtime installation registry is closing.',
+        'runtime_closed'
+      );
+    }
   }
 
   #project(installation: RuntimeInstallation): RuntimeInstallation {
@@ -443,6 +603,7 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
   }
 
   async register(request: RegisterInstallationRequest): Promise<RuntimeInstallation> {
+    this.#assertOpen();
     if (!path.isAbsolute(request.executablePath)) {
       throw new RuntimeModuleError(
         'runtime_unavailable',
@@ -463,6 +624,7 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
     // An explicit register is also the re-check point for a same-path upgrade.
     // Never return a cached version as if it had just been probed.
     const { version, versionFailure, sdkDependencyMissing } = await this.#probe(executablePath, kind);
+    this.#assertOpen();
     if (existing) {
       if (existing.kind !== kind) {
         throw new RuntimeModuleError(
@@ -478,6 +640,7 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
         versionFailure,
         sdkDependencyMissing
       );
+      this.#assertOpen();
       if (
         existing.version === version &&
         JSON.stringify(existing.capabilities) === JSON.stringify(capabilities)
@@ -498,6 +661,7 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
       versionFailure,
       sdkDependencyMissing
     );
+    this.#assertOpen();
     const installation: RuntimeInstallation = {
       runtimeId: this.#idFactory(),
       kind,
@@ -519,6 +683,168 @@ export class OpenCodeInstallationRegistry implements RuntimeInstallationRegistry
       );
     }
     return this.#project(installation);
+  }
+
+  async syncDiscovered(options?: RuntimeSyncOptions): Promise<RuntimeSyncResult> {
+    this.#assertOpen();
+    this.#authorizer.authorize('register_installation', {
+      actor: 'local-owner',
+      scopeId: GLOBAL_INSTALLATION_SCOPE_ID
+    });
+    const rawConcurrency = options?.concurrency ?? DEFAULT_SYNC_CONCURRENCY;
+    if (
+      !Number.isInteger(rawConcurrency) ||
+      rawConcurrency < 1 ||
+      rawConcurrency > MAX_SYNC_CONCURRENCY
+    ) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `'concurrency' must be an integer between 1 and ${MAX_SYNC_CONCURRENCY}.`,
+        'invalid_request'
+      );
+    }
+    if (this.#discovery === undefined) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Runtime discovery is not configured.',
+        'not_implemented'
+      );
+    }
+    if (this.#inFlightSync !== undefined) {
+      return this.#inFlightSync;
+    }
+    const run = this.#runSyncDiscovered(rawConcurrency);
+    this.#inFlightSync = run;
+    try {
+      return await run;
+    } finally {
+      if (this.#inFlightSync === run) {
+        this.#inFlightSync = undefined;
+      }
+    }
+  }
+
+  async #runSyncDiscovered(concurrency: number): Promise<RuntimeSyncResult> {
+    const discoveryResult = await this.#discovery!.discover();
+    this.#assertOpen();
+
+    const seen = new Set<string>();
+    const candidates: Array<{ readonly kind: OarRuntimeKind; readonly executablePath: string }> = [];
+    for (const candidate of discoveryResult.candidates) {
+      if (candidate.adapter.status !== 'available') continue;
+      if (!isOarRuntimeKind(candidate.kind)) continue;
+      if (!path.isAbsolute(candidate.executablePath)) continue;
+      const resolvedPath = path.resolve(candidate.executablePath);
+      const dedupeKey = `${candidate.kind}\0${resolvedPath}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      candidates.push({ kind: candidate.kind, executablePath: resolvedPath });
+    }
+
+    const warnings: RuntimeSyncWarning[] = [];
+    let nextIndex = 0;
+    const workerCount = Math.min(concurrency, candidates.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (!this.#closing) {
+        const index = nextIndex;
+        nextIndex += 1;
+        if (index >= candidates.length) break;
+        const candidate = candidates[index]!;
+        try {
+          await this.register({
+            kind: candidate.kind,
+            executablePath: candidate.executablePath
+          });
+        } catch (error) {
+          if (
+            this.#closing ||
+            (error instanceof RuntimeModuleError && error.reasonCode === 'runtime_closed')
+          ) {
+            break;
+          }
+          warnings.push({
+            kind: candidate.kind,
+            executablePath: candidate.executablePath,
+            reasonCode:
+              error instanceof RuntimeModuleError && error.reasonCode !== undefined
+                ? error.reasonCode
+                : 'installation_sync_failed',
+            message: error instanceof Error ? error.message : String(error)
+          });
+        }
+      }
+    });
+    await Promise.all(workers);
+    this.#assertOpen();
+
+    warnings.sort(
+      (left, right) =>
+        (left.kind < right.kind ? -1 : left.kind > right.kind ? 1 : 0) ||
+        (left.executablePath < right.executablePath
+          ? -1
+          : left.executablePath > right.executablePath
+            ? 1
+            : 0)
+    );
+    const installations = await this.list();
+    return {
+      installations,
+      discoveryStatus: discoveryResult.status,
+      warnings,
+      syncedAt: this.#now()
+    };
+  }
+
+  async getPreferences(): Promise<Readonly<Record<string, Uuid>>> {
+    return this.#store.getKindPreferences();
+  }
+
+  async setPreferred(kind: string, runtimeId: Uuid): Promise<void> {
+    this.#assertOpen();
+    const normalizedKind = typeof kind === 'string' ? kind.trim() : '';
+    if (!isOarRuntimeKind(normalizedKind)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Runtime kind '${String(kind)}' is not supported by this build.`,
+        'invalid_request'
+      );
+    }
+    if (typeof runtimeId !== 'string' || !UUID_PATTERN.test(runtimeId)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        "'runtimeId' must be a UUID.",
+        'invalid_request'
+      );
+    }
+    this.#authorizer.authorize('register_installation', {
+      actor: 'local-owner',
+      scopeId: runtimeId,
+      runtimeId
+    });
+    const installation = this.#store.getInstallation(runtimeId);
+    if (!installation) {
+      throw new RuntimeModuleError(
+        'runtime_not_found',
+        `Runtime installation '${runtimeId}' is not registered.`,
+        'runtime_not_registered'
+      );
+    }
+    if (installation.kind !== normalizedKind) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Runtime installation '${runtimeId}' has kind '${installation.kind}', not '${normalizedKind}'.`,
+        'invalid_request'
+      );
+    }
+    this.#store.setKindPreference(normalizedKind, runtimeId, this.#now());
+  }
+
+  async dispose(): Promise<void> {
+    this.#closing = true;
+    const pending = this.#inFlightSync;
+    if (pending !== undefined) {
+      await pending.catch(() => undefined);
+    }
   }
 }
 

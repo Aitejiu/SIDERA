@@ -2,6 +2,7 @@ import {
   WORKBENCH_CONTRACT_VERSION,
   type ModelSelection,
   type RuntimeInstallation,
+  type RuntimeNativeHistoricalUsageInfo,
   type RuntimePreparationResourceSnapshot,
   type RuntimeUsageDailyBucket,
   type RuntimeUsageModelBreakdown,
@@ -9,6 +10,7 @@ import {
   type RuntimeUsageSummary
 } from './contracts.js';
 import { RuntimeModuleError } from './errors.js';
+import type { NativeHistoricalUsageReadResult } from './oar/native-usage-reader.js';
 
 export interface RuntimeStatement {
   run(...params: unknown[]): { changes: number };
@@ -272,6 +274,66 @@ export class RuntimeStore {
       .prepare('SELECT * FROM runtime_installations ORDER BY registered_at')
       .all()
       .map((row) => this.#installation(record(row)));
+  }
+
+  listInstallationsByKind(kind: string): readonly RuntimeInstallation[] {
+    return this.#db
+      .prepare('SELECT * FROM runtime_installations WHERE kind = ? ORDER BY registered_at')
+      .all(kind)
+      .map((row) => this.#installation(record(row)));
+  }
+
+  getKindPreferences(): Readonly<Record<string, string>> {
+    const rows = this.#db
+      .prepare(
+        `SELECT p.kind, p.runtime_id
+         FROM runtime_kind_preferences p
+         INNER JOIN runtime_installations i
+           ON i.runtime_id = p.runtime_id AND i.kind = p.kind
+         ORDER BY p.kind ASC`
+      )
+      .all();
+    const preferences: Record<string, string> = {};
+    for (const raw of rows) {
+      const row = record(raw);
+      preferences[string(row.kind)] = string(row.runtime_id);
+    }
+    return Object.freeze(preferences);
+  }
+
+  setKindPreference(kind: string, runtimeId: string, updatedAt: string): void {
+    this.#db
+      .prepare(
+        `INSERT INTO runtime_kind_preferences (kind, runtime_id, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(kind) DO UPDATE SET
+           runtime_id = excluded.runtime_id,
+           updated_at = excluded.updated_at`
+      )
+      .run(kind, runtimeId, updatedAt);
+  }
+
+  listKnownNativeSessionIdsForKind(kind: string): ReadonlySet<string> {
+    const rows = this.#db
+      .prepare(
+        `SELECT DISTINCT s.native_session_id AS session_id
+         FROM runtime_sessions s
+         INNER JOIN runtime_installations i ON i.runtime_id = s.runtime_id
+         WHERE i.kind = ? AND s.native_session_id IS NOT NULL AND s.native_session_id != ''
+         UNION
+         SELECT DISTINCT e.native_session_id AS session_id
+         FROM runtime_executions e
+         INNER JOIN runtime_installations i ON i.runtime_id = e.runtime_id
+         WHERE i.kind = ? AND e.native_session_id IS NOT NULL AND e.native_session_id != ''`
+      )
+      .all(kind, kind);
+    const ids = new Set<string>();
+    for (const raw of rows) {
+      const row = record(raw);
+      const id = typeof row.session_id === 'string' ? row.session_id.trim() : '';
+      if (id !== '') ids.add(id);
+    }
+    return ids;
   }
 
   #installation(row: Record<string, unknown>): RuntimeInstallation {
@@ -2683,87 +2745,136 @@ export class RuntimeStore {
   }
 
   /**
-   * OAR-3: Read-only per-runtime execution and token usage aggregation owned strictly
+   * OAR-3 / RUX-1: Read-only per-runtime execution and token usage aggregation owned strictly
    * by `@workbench/runtime`. For each `execution_id`, joins ONLY the single latest
    * `kind = 'usage'` event (`MAX(sequence)`) so progressive cumulative usage events
-   * are never double-counted, and computes `totalTokens = inputTokens + outputTokens`
-   * per `@botiverse/oar` `TokenTotals` semantics.
+   * are never double-counted, computes `totalTokens = inputTokens + outputTokens`
+   * per `@botiverse/oar` `TokenTotals` semantics, and optionally merges deduplicated
+   * native CLI historical usage.
    */
   summarizeRuntimeUsage(
     runtimeId: string,
     days: number,
-    now: ParsedIsoTimestamp | string
+    now: ParsedIsoTimestamp | string,
+    nativeUsage?: NativeHistoricalUsageReadResult
   ): RuntimeUsageSummary {
+    return this.#summarizeUsageForRuntimeIds({
+      runtimeId,
+      runtimeIds: [runtimeId],
+      days,
+      now,
+      ...(nativeUsage === undefined ? {} : { nativeUsage })
+    });
+  }
+
+  /**
+   * RUX-1: Brand-level read-only usage aggregation across all registered installations
+   * of `kind`, merging at most a single scan of that brand's native historical usage.
+   */
+  summarizeKindUsage(
+    kind: string,
+    runtimeId: string,
+    runtimeIds: readonly string[],
+    days: number,
+    now: ParsedIsoTimestamp | string,
+    nativeUsage?: NativeHistoricalUsageReadResult
+  ): RuntimeUsageSummary {
+    return this.#summarizeUsageForRuntimeIds({
+      kind,
+      runtimeId,
+      runtimeIds,
+      days,
+      now,
+      ...(nativeUsage === undefined ? {} : { nativeUsage })
+    });
+  }
+
+  #summarizeUsageForRuntimeIds(options: {
+    readonly kind?: string;
+    readonly runtimeId: string;
+    readonly runtimeIds: readonly string[];
+    readonly days: number;
+    readonly now: ParsedIsoTimestamp | string;
+    readonly nativeUsage?: NativeHistoricalUsageReadResult;
+  }): RuntimeUsageSummary {
+    const { kind, runtimeId, runtimeIds, days, now, nativeUsage } = options;
     const parsedNow = typeof now === 'string' ? parseStrictIsoTimestamp(now, 'now') : now;
     const { windowStartMs, windowStart, windowEnd } = resolveUsageWindow(days, parsedNow);
 
-    // Query 1a (executions table only): live claim counts & recency per scope across all history,
-    // normalized to UTC instant via strftime('%Y-%m-%dT%H:%M:%fZ', ...) so offset timestamps sort accurately.
-    const activeRows = this.#db
-      .prepare(
-        `SELECT
-           scope_id,
-           COUNT(*) AS active_count,
-           MAX(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at)) AS max_updated_at
-         FROM runtime_executions
-         WHERE runtime_id = ? AND claim_active = 1
-         GROUP BY scope_id`
-      )
-      .all(runtimeId);
-
     const activeByScope = new Map<string, { readonly count: number; readonly maxUpdatedAt: string }>();
     let activeExecutions = 0;
-    for (const rawRow of activeRows) {
-      const row = record(rawRow);
-      const scopeId = string(row.scope_id);
-      const count = number(row.active_count);
-      const maxUpdatedAt = string(row.max_updated_at);
-      activeExecutions += count;
-      activeByScope.set(scopeId, { count, maxUpdatedAt });
+    let lastActiveAt: string | undefined;
+    let rows: unknown[] = [];
+
+    if (runtimeIds.length > 0) {
+      const placeholders = runtimeIds.map(() => '?').join(', ');
+
+      // Query 1a (executions table only): live claim counts & recency per scope across all history,
+      // normalized to UTC instant via strftime('%Y-%m-%dT%H:%M:%fZ', ...) so offset timestamps sort accurately.
+      const activeRows = this.#db
+        .prepare(
+          `SELECT
+             scope_id,
+             COUNT(*) AS active_count,
+             MAX(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at)) AS max_updated_at
+           FROM runtime_executions
+           WHERE runtime_id IN (${placeholders}) AND claim_active = 1
+           GROUP BY scope_id`
+        )
+        .all(...runtimeIds);
+
+      for (const rawRow of activeRows) {
+        const row = record(rawRow);
+        const scopeId = string(row.scope_id);
+        const count = number(row.active_count);
+        const maxUpdatedAt = string(row.max_updated_at);
+        activeExecutions += count;
+        activeByScope.set(scopeId, { count, maxUpdatedAt });
+      }
+
+      // Query 1b (executions table only): overall lastActiveAt up to windowEnd by true UTC instant.
+      const lastActiveRow = this.#db
+        .prepare(
+          `SELECT MAX(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at)) AS last_active_at
+           FROM runtime_executions
+           WHERE runtime_id IN (${placeholders})
+             AND strftime('%Y-%m-%dT%H:%M:%fZ', created_at) <= ?`
+        )
+        .get(...runtimeIds, windowEnd);
+      const rawLastActive =
+        lastActiveRow !== undefined ? record(lastActiveRow).last_active_at : null;
+      lastActiveAt =
+        typeof rawLastActive === 'string' && rawLastActive !== '' ? rawLastActive : undefined;
+
+      // Query 2 (window-bounded by true UTC instant): join ONLY the single latest MAX(sequence) usage event.
+      // Selects SQLite-normalized 24-char UTC strings so sub-ms rounding matches the WHERE bounds identically.
+      rows = this.#db
+        .prepare(
+          `SELECT
+             e.execution_id,
+             e.scope_id,
+             e.state,
+             e.requested_model_json,
+             e.reported_model_json,
+             strftime('%Y-%m-%dT%H:%M:%fZ', e.created_at) AS created_at_utc,
+             strftime('%Y-%m-%dT%H:%M:%fZ', e.updated_at) AS updated_at_utc,
+             u.data_json AS latest_usage_json
+           FROM runtime_executions e
+           LEFT JOIN runtime_execution_events u
+             ON u.execution_id = e.execution_id
+            AND u.kind = 'usage'
+            AND u.sequence = (
+              SELECT MAX(ev.sequence)
+              FROM runtime_execution_events ev
+              WHERE ev.execution_id = e.execution_id
+                AND ev.kind = 'usage'
+            )
+           WHERE e.runtime_id IN (${placeholders})
+             AND strftime('%Y-%m-%dT%H:%M:%fZ', e.created_at) >= ?
+             AND strftime('%Y-%m-%dT%H:%M:%fZ', e.created_at) <= ?`
+        )
+        .all(...runtimeIds, windowStart, windowEnd);
     }
-
-    // Query 1b (executions table only): overall lastActiveAt up to windowEnd by true UTC instant.
-    const lastActiveRow = this.#db
-      .prepare(
-        `SELECT MAX(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at)) AS last_active_at
-         FROM runtime_executions
-         WHERE runtime_id = ?
-           AND strftime('%Y-%m-%dT%H:%M:%fZ', created_at) <= ?`
-      )
-      .get(runtimeId, windowEnd);
-    const rawLastActive =
-      lastActiveRow !== undefined ? record(lastActiveRow).last_active_at : null;
-    const lastActiveAt =
-      typeof rawLastActive === 'string' && rawLastActive !== '' ? rawLastActive : undefined;
-
-    // Query 2 (window-bounded by true UTC instant): join ONLY the single latest MAX(sequence) usage event.
-    // Selects SQLite-normalized 24-char UTC strings so sub-ms rounding matches the WHERE bounds identically.
-    const rows = this.#db
-      .prepare(
-        `SELECT
-           e.execution_id,
-           e.scope_id,
-           e.state,
-           e.requested_model_json,
-           e.reported_model_json,
-           strftime('%Y-%m-%dT%H:%M:%fZ', e.created_at) AS created_at_utc,
-           strftime('%Y-%m-%dT%H:%M:%fZ', e.updated_at) AS updated_at_utc,
-           u.data_json AS latest_usage_json
-         FROM runtime_executions e
-         LEFT JOIN runtime_execution_events u
-           ON u.execution_id = e.execution_id
-          AND u.kind = 'usage'
-          AND u.sequence = (
-            SELECT MAX(ev.sequence)
-            FROM runtime_execution_events ev
-            WHERE ev.execution_id = e.execution_id
-              AND ev.kind = 'usage'
-          )
-         WHERE e.runtime_id = ?
-           AND strftime('%Y-%m-%dT%H:%M:%fZ', e.created_at) >= ?
-           AND strftime('%Y-%m-%dT%H:%M:%fZ', e.created_at) <= ?`
-      )
-      .all(runtimeId, windowStart, windowEnd);
 
     interface MutableDaily {
       readonly date: string;
@@ -2823,6 +2934,40 @@ export class RuntimeStore {
 
     const scopeMap = new Map<string, MutableScope>();
     const modelMap = new Map<string, MutableModel>();
+
+    const addModelTokens = (
+      model: ModelSelection,
+      tokens: {
+        readonly inputTokens: number;
+        readonly outputTokens: number;
+        readonly reasoningTokens: number;
+        readonly cacheReadTokens: number;
+        readonly cacheWriteTokens: number;
+      }
+    ): void => {
+      const modelKey = JSON.stringify([model.providerId, model.modelId, model.variant ?? null]);
+      let modelEntry = modelMap.get(modelKey);
+      if (modelEntry === undefined) {
+        modelEntry = {
+          providerId: model.providerId,
+          modelId: model.modelId,
+          ...(model.variant === undefined ? {} : { variant: model.variant }),
+          executions: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          reasoningTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0
+        };
+        modelMap.set(modelKey, modelEntry);
+      }
+      modelEntry.executions += 1;
+      modelEntry.inputTokens += tokens.inputTokens;
+      modelEntry.outputTokens += tokens.outputTokens;
+      modelEntry.reasoningTokens += tokens.reasoningTokens;
+      modelEntry.cacheReadTokens += tokens.cacheReadTokens;
+      modelEntry.cacheWriteTokens += tokens.cacheWriteTokens;
+    };
 
     let totalExecutions = 0;
     let totalSucceeded = 0;
@@ -2912,29 +3057,64 @@ export class RuntimeStore {
           typeof row.requested_model_json === 'string' ? row.requested_model_json : null
         );
       if (model !== undefined) {
-        const modelKey = JSON.stringify([model.providerId, model.modelId, model.variant ?? null]);
-        let modelEntry = modelMap.get(modelKey);
-        if (modelEntry === undefined) {
-          modelEntry = {
-            providerId: model.providerId,
-            modelId: model.modelId,
-            ...(model.variant === undefined ? {} : { variant: model.variant }),
-            executions: 0,
-            inputTokens: 0,
-            outputTokens: 0,
-            reasoningTokens: 0,
-            cacheReadTokens: 0,
-            cacheWriteTokens: 0
-          };
-          modelMap.set(modelKey, modelEntry);
-        }
-        modelEntry.executions += 1;
-        modelEntry.inputTokens += tokens.inputTokens;
-        modelEntry.outputTokens += tokens.outputTokens;
-        modelEntry.reasoningTokens += tokens.reasoningTokens;
-        modelEntry.cacheReadTokens += tokens.cacheReadTokens;
-        modelEntry.cacheWriteTokens += tokens.cacheWriteTokens;
+        addModelTokens(model, tokens);
       }
+    }
+
+    let nativeUsageInfo: RuntimeNativeHistoricalUsageInfo | undefined;
+    if (nativeUsage !== undefined) {
+      const nativeSessions = new Set<string>();
+      let nativeTurns = 0;
+      let nativeTotalTokens = 0;
+
+      for (const rec of nativeUsage.records) {
+        if (rec.timestampMs < windowStartMs || rec.timestampMs > parsedNow.epochMs) {
+          continue;
+        }
+        const timestampIso = formatUtcIso(rec.timestampMs);
+        if (lastActiveAt === undefined || timestampIso > lastActiveAt) {
+          lastActiveAt = timestampIso;
+        }
+
+        nativeSessions.add(rec.sessionId);
+        nativeTurns += 1;
+        nativeTotalTokens += rec.inputTokens + rec.outputTokens;
+
+        totalExecutions += 1;
+        totalSucceeded += 1;
+        totalInput += rec.inputTokens;
+        totalOutput += rec.outputTokens;
+        totalReasoning += rec.reasoningTokens;
+        totalCacheRead += rec.cacheReadTokens;
+        totalCacheWrite += rec.cacheWriteTokens;
+
+        const dayBucket = dailyByDate.get(timestampIso.slice(0, 10));
+        if (dayBucket !== undefined) {
+          dayBucket.executions += 1;
+          dayBucket.succeeded += 1;
+          dayBucket.inputTokens += rec.inputTokens;
+          dayBucket.outputTokens += rec.outputTokens;
+          dayBucket.reasoningTokens += rec.reasoningTokens;
+          dayBucket.cacheReadTokens += rec.cacheReadTokens;
+          dayBucket.cacheWriteTokens += rec.cacheWriteTokens;
+        }
+
+        addModelTokens(
+          {
+            providerId: rec.providerId,
+            modelId: rec.modelId,
+            ...(rec.variant === undefined ? {} : { variant: rec.variant })
+          },
+          rec
+        );
+      }
+
+      nativeUsageInfo = {
+        supported: nativeUsage.supported,
+        sessions: nativeSessions.size,
+        turns: nativeTurns,
+        totalTokens: nativeTotalTokens
+      };
     }
 
     const totalTokens = totalInput + totalOutput;
@@ -3027,6 +3207,7 @@ export class RuntimeStore {
     return {
       contractVersion: WORKBENCH_CONTRACT_VERSION,
       runtimeId,
+      ...(kind === undefined ? {} : { kind }),
       days,
       windowStart,
       windowEnd,
@@ -3049,7 +3230,8 @@ export class RuntimeStore {
       },
       daily,
       byScope,
-      byModel
+      byModel,
+      ...(nativeUsageInfo === undefined ? {} : { nativeUsage: nativeUsageInfo })
     };
   }
 

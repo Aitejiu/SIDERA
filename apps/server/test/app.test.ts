@@ -27,7 +27,14 @@ function modulesWithRuntime(close: () => Promise<void>): WorkbenchModules {
   };
   const runtime = {
     registry: { list: () => [], describe: unavailable },
-    installations: { list: async () => [], register: unavailable, describe: unavailable },
+    installations: {
+      list: async () => [],
+      register: unavailable,
+      describe: unavailable,
+      syncDiscovered: unavailable,
+      getPreferences: async () => ({}),
+      setPreferred: unavailable
+    },
     executions: {
       start: unavailable,
       observe: unavailable,
@@ -35,7 +42,9 @@ function modulesWithRuntime(close: () => Promise<void>): WorkbenchModules {
       interrupt: unavailable,
       replyApproval: unavailable,
       reconcile: unavailable,
-      moveSession: unavailable
+      moveSession: unavailable,
+      summarizeUsage: unavailable,
+      summarizeKindUsage: unavailable
     },
     nativeSessions: {
       prepare: unavailable,

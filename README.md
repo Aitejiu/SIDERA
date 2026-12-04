@@ -44,12 +44,12 @@ npm start
 
 ### 1. 登记运行时与检查账号状态
 
-1. 打开「运行时」（`/runtimes`）或直接进入「智能体」（`/roles`）点击「新建角色」，工作台会自动列出本机发现的候选安装路径。同一工具的多份安装按规范路径区分，不会静默合并；新装工具后点击「刷新发现」即可更新列表。
-2. 选中候选路径显式「登记此安装」后，工作台才会探测该安装的版本与真实能力矩阵（发现列表本身不执行二进制、不查登录、不启会话）。
+1. 通过 `npm start` 启动后，工作台会在后台自动扫描并登记本机可用的 Agent CLI 安装（不阻塞端口启动；单条坏路径隔离到告警）。同一工具的多份安装按规范路径独立保留，并可通过 `PUT /api/runtimes/preferences/:kind` 指定该品牌的默认版本；新装工具后可随时触发 `POST /api/runtimes/sync` 重新扫描。
+2. 被动发现列表（`GET /api/runtime-discovery`）仍保持零执行、不查登录、不启会话；也可继续通过 `POST /api/runtimes` 按绝对路径显式登记任意安装。
 3. **优先沿用本机登录（`native_current`）**：工作台通过对应适配器提供的只读命令检查当前登录与原生配置目录状态。已登录时直接沿用，无需再次粘贴 API Key。
    - 「未登录」与「无法确认」分开提示，「无法确认」不等于没有账号。
    - 若明确未登录且界面提示支持，可在前台服务终端打开该 CLI 的官方登录向导，或复制界面给出的带作用域命令在自己的终端执行，完成后再回工作台重新检查。
-4. **可选工作台受控凭据（`/connections`）**：对于支持工作台凭据模式的适配器（如 OpenCode 模型凭据或 MCP 密钥），可通过「连接」页登记凭据引用，密钥写入系统受控存储（macOS Keychain / Linux Secret Service），不落盘到 SQLite、普通接口响应或日志中。**切勿在聊天输入框、项目文件或命令行参数里粘贴密钥。**
+4. **可选工作台受控凭据（`/connections`）**：对于支持工作台凭据模式的适配器（如 OpenCode 模型凭据或 MCP 密钥），可通过「连接」页登记凭据引用（模型凭据支持可选 `providerId` 标识以辅助按厂商归类），密钥写入系统受控存储（macOS Keychain / Linux Secret Service），不落盘到 SQLite、普通接口响应或日志中。**切勿在聊天输入框、项目文件或命令行参数里粘贴密钥。**
 
 ### 2. 创建角色、Skills、MCP 与托管记忆
 
@@ -84,7 +84,7 @@ npm start
   - 正常编码会话采用 OAR 无人值守工具执行模型（`oar_noninteractive_permissions`），不提供虚假交互审批流；跨目录迁移/只读核验打开时则自动收紧为最小只读/plan 核验模式。
 - **执行记录（Trace）、运行用量汇总与上下文重启**：
   - 每轮助手回复下可展开「执行记录」，查看持久化的请求/实际模型、原生用量（原生未提供时诚实标缺）、公开思考与可展开的工具调用详情（调用 ID、记录片段、输入/输出/错误预览）。
-  - `GET /api/runtimes/:runtimeId/usage?days=7|30|90` 提供基于 SQLite 持久化记录的运行时真实用量聚合（按单次执行最新 `usage` 事件去重、`totalTokens = inputTokens + outputTokens`、UTC 逐日零填充统计、按角色与模型拆分及绑定角色清单）。
+  - `GET /api/runtimes/:runtimeId/usage?days=7|30|90` 与品牌级 `GET /api/runtimes/kinds/:kind/usage?days=7|30|90` 提供真实运行用量聚合（按单次执行最新 `usage` 事件去重、`totalTokens = inputTokens + outputTokens`、UTC 逐日零填充统计、按角色与模型拆分及绑定角色清单；在 `npm start` 启动模式下同步只读汇总 OpenCode/Claude Code/Codex/Pi 本机原生 CLI 历史用量并与工作台会话严格去重）。
   - 若旧原生会话在底层丢失并触发精确的 `session_resume_not_found`，聊天会暂停队列并提示用户显式「开启新上下文」，旧历史原样保留，新会话仅在下一次显式发送消息后建立。
 
 ### 4. 交互终端（`/terminals`）

@@ -59,7 +59,7 @@ Resources keep the existing UUID and explicit append-only revision. `ResourceDra
 
 Ordinary `listResources`/`getResource`/`resolveExecution` only expose ownership, readiness and a Skill manifest summary or MCP transport/enabled/digest/credentialIds. They do not return Skill content, MCP command/environment/headers or host package paths. Legacy `configuration.path/packageHash/configurationHash` remains readable for compatibility but is not a trusted body and does not make a Skill/MCP runnable.
 
-`createCredential` accepts optional `usage: 'model-provider'|'mcp'` (default `model-provider`). Usage is immutable across rotation/revocation. Model execution/credential-check reads require `model-provider`; MCP-purpose reads require `mcp` and, before the vault, verify the captured role revision, exact resource ref, enabled definition and the credential reference inside that definition.
+`createCredential` accepts optional `usage: 'model-provider'|'mcp'` (default `model-provider`) and optional `providerId` (lowercase identifier `1..120` chars matching `/^[a-z0-9][a-z0-9._-]*$/`, stored in migration `0004`, `CATALOG_SCHEMA_VERSION = 4`). `providerId` is accepted only for `model-provider` credentials (rejected with `invalid_request` / `invalid_provider_id` on invalid format or `usage === 'mcp'`), remains `undefined` on legacy pre-0004 rows, and is preserved immutably across rotation, failed rotation, and revocation. Usage is immutable across rotation/revocation. Model execution/credential-check reads require `model-provider`; MCP-purpose reads require `mcp` and, before the vault, verify the captured role revision, exact resource ref, enabled definition and the credential reference inside that definition.
 
 ## Local HTTP mapping
 

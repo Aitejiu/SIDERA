@@ -29,6 +29,8 @@ import {
   type RuntimeAuthorizer,
   type RuntimeExecutionRequest,
   type RuntimeInputImage,
+  type RuntimeKindUsageSummaryRequest,
+  type RuntimeNativeHistoricalUsageOptions,
   type RuntimeNativeSessionService,
   type RuntimeSessionMoveSubmission,
   type RuntimeSessionMoveVerification,
@@ -42,7 +44,12 @@ import type { RuntimeExecutionGateway } from './module.js';
 import { RuntimeModuleError } from './errors.js';
 import { projectText, projectValue, redactText } from './event-projection.js';
 import type { OarExecutionPortProvider } from './execution-port.js';
-import { getOarRuntimeCatalogEntry } from './oar/catalog.js';
+import { resolvePreferredRuntimeInstallation } from './installations.js';
+import { getOarRuntimeCatalogEntry, isOarRuntimeKind } from './oar/catalog.js';
+import {
+  readNativeHistoricalUsage,
+  type NativeHistoricalUsageReadResult
+} from './oar/native-usage-reader.js';
 import { normalizeOarModelIdentity } from './oar/native-status-service.js';
 import {
   accessibleWorkspace,
@@ -65,6 +72,7 @@ const MAX_INPUT_IMAGES = 16;
 const MAX_INPUT_IMAGE_TOTAL_BYTES = 8 * 1024 * 1024;
 const TERMINAL_STATES = new Set<ExecutionState>(['succeeded', 'failed', 'interrupted']);
 const DEFAULT_DISPOSE_TIMEOUT_MS = 15_000;
+const GLOBAL_USAGE_SCOPE_ID = '00000000-0000-4000-8000-000000000000';
 
 function assertUuid(value: unknown, field: string): asserts value is string {
   if (typeof value !== 'string' || !UUID_PATTERN.test(value)) {
@@ -452,6 +460,15 @@ export interface ExecutionServiceOptions {
   readonly ports: OarExecutionPortProvider;
   readonly dataRoot: string;
   readonly authorizer: RuntimeAuthorizer;
+  readonly nativeHistoricalUsage?: RuntimeNativeHistoricalUsageOptions;
+  readonly nativeDataDirectory?: string;
+  readonly codexHomeDirectory?: string;
+  readonly codexEnvironment?: Readonly<Record<string, string>>;
+  readonly claudeConfigDirectory?: string;
+  readonly claudeEnvironment?: Readonly<Record<string, string>>;
+  readonly piAgentDirectory?: string;
+  readonly piEnvironment?: Readonly<Record<string, string>>;
+  readonly runtimeEnvironmentOverrides?: Readonly<Record<string, Readonly<Record<string, string>>>>;
   readonly now?: () => string;
   readonly idFactory?: () => string;
   readonly maxActiveExecutions?: number;
@@ -473,6 +490,19 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
   readonly #ports: OarExecutionPortProvider;
   readonly #dataRoot: string;
   readonly #authorizer: RuntimeAuthorizer;
+  readonly #nativeHistoricalUsage: RuntimeNativeHistoricalUsageOptions;
+  readonly #nativeUsageOverrides: {
+    readonly nativeDataDirectory?: string;
+    readonly codexHomeDirectory?: string;
+    readonly codexEnvironment?: Readonly<Record<string, string>>;
+    readonly claudeConfigDirectory?: string;
+    readonly claudeEnvironment?: Readonly<Record<string, string>>;
+    readonly piAgentDirectory?: string;
+    readonly piEnvironment?: Readonly<Record<string, string>>;
+    readonly runtimeEnvironmentOverrides?: Readonly<
+      Record<string, Readonly<Record<string, string>>>
+    >;
+  };
   readonly #now: () => string;
   readonly #idFactory: () => string;
   readonly #maxActiveExecutions: number;
@@ -493,6 +523,31 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     this.#ports = options.ports;
     this.#dataRoot = options.dataRoot;
     this.#authorizer = options.authorizer;
+    this.#nativeHistoricalUsage = options.nativeHistoricalUsage ?? { enabled: false };
+    this.#nativeUsageOverrides = {
+      ...(options.nativeDataDirectory === undefined
+        ? {}
+        : { nativeDataDirectory: options.nativeDataDirectory }),
+      ...(options.codexHomeDirectory === undefined
+        ? {}
+        : { codexHomeDirectory: options.codexHomeDirectory }),
+      ...(options.codexEnvironment === undefined
+        ? {}
+        : { codexEnvironment: options.codexEnvironment }),
+      ...(options.claudeConfigDirectory === undefined
+        ? {}
+        : { claudeConfigDirectory: options.claudeConfigDirectory }),
+      ...(options.claudeEnvironment === undefined
+        ? {}
+        : { claudeEnvironment: options.claudeEnvironment }),
+      ...(options.piAgentDirectory === undefined
+        ? {}
+        : { piAgentDirectory: options.piAgentDirectory }),
+      ...(options.piEnvironment === undefined ? {} : { piEnvironment: options.piEnvironment }),
+      ...(options.runtimeEnvironmentOverrides === undefined
+        ? {}
+        : { runtimeEnvironmentOverrides: options.runtimeEnvironmentOverrides })
+    };
     this.#now = options.now ?? (() => new Date().toISOString());
     this.#idFactory = options.idFactory ?? randomUUID;
     this.#maxActiveExecutions = Math.max(1, options.maxActiveExecutions ?? 8);
@@ -2728,6 +2783,28 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     }
   }
 
+  async #readNativeHistoricalUsage(
+    kind: string,
+    windowStartMs: number,
+    windowEndMs: number
+  ): Promise<NativeHistoricalUsageReadResult | undefined> {
+    if (!this.#nativeHistoricalUsage.enabled) return undefined;
+    const knownWorkbenchSessionIds = this.#store.listKnownNativeSessionIdsForKind(kind);
+    return readNativeHistoricalUsage({
+      kind,
+      windowStartMs,
+      windowEndMs,
+      knownWorkbenchSessionIds,
+      ...(this.#nativeHistoricalUsage.homeDir === undefined
+        ? {}
+        : { homeDir: this.#nativeHistoricalUsage.homeDir }),
+      ...(this.#nativeHistoricalUsage.env === undefined
+        ? {}
+        : { env: this.#nativeHistoricalUsage.env }),
+      ...this.#nativeUsageOverrides
+    });
+  }
+
   async summarizeUsage(request: RuntimeUsageSummaryRequest): Promise<RuntimeUsageSummary> {
     assertUuid(request.runtimeId, 'runtimeId');
     const days = request.days ?? 30;
@@ -2740,7 +2817,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     }
     const rawNow = request.now ?? this.#now();
     const parsedNow = parseStrictIsoTimestamp(rawNow, 'now');
-    resolveUsageWindow(days, parsedNow);
+    const window = resolveUsageWindow(days, parsedNow);
     this.#authorizer.authorize('runtime.usage', {
       actor: 'local-owner',
       scopeId: request.runtimeId,
@@ -2754,7 +2831,58 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         'runtime_not_registered'
       );
     }
-    return this.#store.summarizeRuntimeUsage(request.runtimeId, days, parsedNow);
+    const nativeUsage = await this.#readNativeHistoricalUsage(
+      installation.kind,
+      window.windowStartMs,
+      parsedNow.epochMs
+    );
+    return this.#store.summarizeRuntimeUsage(request.runtimeId, days, parsedNow, nativeUsage);
+  }
+
+  async summarizeKindUsage(request: RuntimeKindUsageSummaryRequest): Promise<RuntimeUsageSummary> {
+    const normalizedKind = typeof request.kind === 'string' ? request.kind.trim() : '';
+    if (!isOarRuntimeKind(normalizedKind)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Runtime kind '${String(request.kind)}' is not supported by this build.`,
+        'invalid_request'
+      );
+    }
+    const days = request.days ?? 30;
+    if (!Number.isInteger(days) || days < 1 || days > 365) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        "'days' must be an integer between 1 and 365.",
+        'invalid_request'
+      );
+    }
+    const rawNow = request.now ?? this.#now();
+    const parsedNow = parseStrictIsoTimestamp(rawNow, 'now');
+    const window = resolveUsageWindow(days, parsedNow);
+    this.#authorizer.authorize('runtime.usage', {
+      actor: 'local-owner',
+      scopeId: GLOBAL_USAGE_SCOPE_ID
+    });
+    const kindInstallations = this.#store.listInstallationsByKind(normalizedKind);
+    const preferences = this.#store.getKindPreferences();
+    const preferred = resolvePreferredRuntimeInstallation(
+      normalizedKind,
+      kindInstallations,
+      preferences[normalizedKind]
+    );
+    const nativeUsage = await this.#readNativeHistoricalUsage(
+      normalizedKind,
+      window.windowStartMs,
+      parsedNow.epochMs
+    );
+    return this.#store.summarizeKindUsage(
+      normalizedKind,
+      preferred?.runtimeId ?? '',
+      kindInstallations.map((item) => item.runtimeId),
+      days,
+      parsedNow,
+      nativeUsage
+    );
   }
 
   #execution(executionId: string): RuntimeExecutionRow {

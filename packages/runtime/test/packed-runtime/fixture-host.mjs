@@ -26,6 +26,7 @@ import {
   RuntimeModuleError,
   WORKBENCH_CONTRACT_VERSION,
   createRuntimeModule,
+  resolvePreferredRuntimeInstallation,
   runtimeMigrations,
   validateMcpDefinition,
   validateSkillPackage
@@ -375,6 +376,22 @@ async function codexFullJourneyRun() {
       usage.byScope[0].scopeId !== scopeId
     ) {
       throw new Error(`summarizeUsage mismatch: ${JSON.stringify(usage)}`);
+    }
+
+    // 3b. preferences & summarizeKindUsage across brand
+    await runtime.installations.setPreferred('codex', codex.runtimeId);
+    const prefs = await runtime.installations.getPreferences();
+    const resolvedPref = resolvePreferredRuntimeInstallation('codex', [codex], prefs.codex);
+    const kindUsage = await runtime.executions.summarizeKindUsage({ kind: 'codex', days: 7 });
+    if (
+      prefs.codex !== codex.runtimeId ||
+      resolvedPref?.runtimeId !== codex.runtimeId ||
+      kindUsage.kind !== 'codex' ||
+      kindUsage.totals.totalTokens !== 330
+    ) {
+      throw new Error(
+        `preferences/summarizeKindUsage mismatch: ${JSON.stringify({ prefs, kindUsage })}`
+      );
     }
 
     // 4. interrupt() on an active turn
@@ -776,12 +793,26 @@ async function securityDeniedRun() {
     } catch (error) {
       deniedCode = error instanceof RuntimeModuleError ? error.reasonCode : null;
     }
+    let syncDeniedCode = null;
+    try {
+      await runtime.installations.syncDiscovered();
+    } catch (error) {
+      syncDeniedCode = error instanceof RuntimeModuleError ? error.reasonCode : null;
+    }
     const spawnFile = path.join(workspace, 'codex-fixture-state.jsonl');
-    if (deniedCode !== 'runtime_preparation_denied' || secretReads !== 0 || existsSync(spawnFile)) {
-      throw new Error(`DenyAll authorizer check failed: deniedCode=${deniedCode}, secretReads=${secretReads}`);
+    if (
+      deniedCode !== 'runtime_preparation_denied' ||
+      syncDeniedCode !== 'runtime_preparation_denied' ||
+      secretReads !== 0 ||
+      existsSync(spawnFile)
+    ) {
+      throw new Error(
+        `DenyAll authorizer check failed: deniedCode=${deniedCode}, syncDeniedCode=${syncDeniedCode}, secretReads=${secretReads}`
+      );
     }
     result.securityDenied = {
       deniedCode,
+      syncDeniedCode,
       secretReads,
       spawned: existsSync(spawnFile)
     };
@@ -853,6 +884,109 @@ async function piStatusJourneyRun() {
   }
 }
 
+async function syncAndNativeUsageRun() {
+  const base = path.join(root, 'sync-native-usage');
+  const dataRoot = path.join(base, 'data');
+  const homeDir = path.join(base, 'home');
+  const opencodeDir = path.join(homeDir, '.local', 'share', 'opencode');
+  mkdirSync(dataRoot, { recursive: true, mode: 0o700 });
+  mkdirSync(opencodeDir, { recursive: true, mode: 0o700 });
+
+  const nowMs = Date.now();
+  const ocDb = new DatabaseSync(path.join(opencodeDir, 'opencode.db'));
+  ocDb.exec(`
+    CREATE TABLE message (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      time_created INTEGER NOT NULL,
+      time_updated INTEGER NOT NULL,
+      data TEXT NOT NULL
+    );
+  `);
+  ocDb
+    .prepare(
+      'INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)'
+    )
+    .run(
+      'msg_packed_1',
+      'ses_packed_native',
+      nowMs - 5000,
+      nowMs - 5000,
+      JSON.stringify({
+        role: 'assistant',
+        providerID: 'opencode-go',
+        modelID: 'gpt-5',
+        tokens: { total: 400, input: 100, output: 100, cache: { read: 200, write: 0 } }
+      })
+    );
+  ocDb.close();
+
+  const { db } = openDatabase(path.join(base, 'runtime.sqlite'));
+  const runtime = createRuntimeModule({
+    database: db,
+    dataRoot,
+    discovery: {
+      async discover() {
+        return {
+          observedAt: new Date().toISOString(),
+          status: 'complete',
+          candidates: [
+            {
+              kind: 'codex',
+              executablePath: fixtureCodex,
+              observedPath: fixtureCodex,
+              source: 'path',
+              version: null,
+              adapter: { status: 'available', reasonCode: 'codex_adapter' }
+            },
+            {
+              kind: 'claude',
+              executablePath: path.join(base, 'missing-claude'),
+              observedPath: path.join(base, 'missing-claude'),
+              source: 'known_location',
+              version: null,
+              adapter: { status: 'available', reasonCode: 'claude_adapter' }
+            }
+          ]
+        };
+      }
+    },
+    nativeHistoricalUsage: { enabled: true, homeDir, env: {} },
+    secretReader: {
+      async read() {
+        throw new Error('unused');
+      }
+    },
+    authorizer: new LocalOwnerRuntimeAuthorizer()
+  });
+
+  try {
+    const syncRes = await runtime.installations.syncDiscovered({ concurrency: 2 });
+    const ocUsage = await runtime.executions.summarizeKindUsage({ kind: 'opencode', days: 7 });
+    if (
+      syncRes.installations.length !== 1 ||
+      syncRes.installations[0].kind !== 'codex' ||
+      syncRes.warnings.length !== 1 ||
+      ocUsage.totals.totalTokens !== 400 ||
+      ocUsage.nativeUsage?.supported !== true ||
+      ocUsage.nativeUsage?.sessions !== 1 ||
+      ocUsage.nativeUsage?.totalTokens !== 400
+    ) {
+      throw new Error(
+        `syncAndNativeUsageRun mismatch: ${JSON.stringify({ syncRes, ocUsage })}`
+      );
+    }
+    result.syncAndNativeUsage = {
+      syncedCount: syncRes.installations.length,
+      warningsCount: syncRes.warnings.length,
+      nativeUsage: ocUsage.nativeUsage
+    };
+  } finally {
+    await runtime.close();
+    db.close();
+  }
+}
+
 function assertRuntimeTempCleanup() {
   const resultEntries = {
     inputImagesDirsChecked: [],
@@ -862,6 +996,7 @@ function assertRuntimeTempCleanup() {
     path.join(root, 'codex-journey', 'data'),
     path.join(root, 'claude-resources', 'data'),
     path.join(root, 'pi-status', 'data'),
+    path.join(root, 'sync-native-usage', 'data'),
     path.join(root, 'security-denied', 'data')
   ]) {
     const inputImagesDir = path.join(dataRootDir, 'input-images');
@@ -905,6 +1040,7 @@ await discoveryAndVersionFloorRun();
 await codexFullJourneyRun();
 await claudeResourcesJourneyRun();
 await piStatusJourneyRun();
+await syncAndNativeUsageRun();
 observerSelfTestRun();
 await securityDeniedRun();
 result.tempCleanup = assertRuntimeTempCleanup();

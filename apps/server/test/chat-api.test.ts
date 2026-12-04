@@ -362,6 +362,10 @@ class FakeGateway implements RuntimeExecutionGateway {
   async summarizeUsage(): Promise<never> {
     throw new Error('summarizeUsage not implemented in test double');
   }
+
+  async summarizeKindUsage(): Promise<never> {
+    throw new Error('summarizeKindUsage not implemented in test double');
+  }
 }
 
 const fakeCatalog = {

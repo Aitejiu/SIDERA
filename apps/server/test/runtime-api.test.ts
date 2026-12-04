@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -10,6 +11,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
 import { createWorkbenchModules } from '../src/composition.js';
 import { ForegroundTerminalLoginHost } from '../src/login-host.js';
+import { launchWorkbench } from '../src/main.js';
+import type { CredentialRef, SecretStore } from '@workbench/catalog';
 import {
   OarNativeStatusService,
   RuntimeModuleError,
@@ -19,7 +22,8 @@ import {
   runtimeMigrations,
   type OarRuntimeAdapter,
   type OarRuntimeKind,
-  type RuntimeDatabase
+  type RuntimeDatabase,
+  type RuntimeDiscoveryService
 } from '@workbench/runtime';
 
 const temporaryDirectories: string[] = [];
@@ -42,7 +46,7 @@ async function app(): Promise<WorkbenchApp> {
 
 function inject(
   workbench: WorkbenchApp,
-  method: 'GET' | 'POST',
+  method: 'GET' | 'POST' | 'PUT',
   url: string,
   payload?: unknown
 ) {
@@ -1859,5 +1863,411 @@ rl.on('line', (line) => {
         lastUsedAt: expectedUtcIso
       }
     ]);
+  });
+
+  it('RUX-1: serves POST /api/runtimes/sync, PUT /api/runtimes/preferences/:kind, GET /api/runtimes with preferences, and GET /api/runtimes/kinds/:kind/usage with native history', async () => {
+    const homeDir = temporaryDirectory();
+    const opencodeDir = path.join(homeDir, '.local', 'share', 'opencode');
+    mkdirSync(opencodeDir, { recursive: true });
+    const nowMs = Date.now();
+    const ocDb = new DatabaseSync(path.join(opencodeDir, 'opencode.db'));
+    ocDb.exec(`
+      CREATE TABLE message (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        time_created INTEGER NOT NULL,
+        time_updated INTEGER NOT NULL,
+        data TEXT NOT NULL
+      );
+    `);
+    ocDb
+      .prepare('INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)')
+      .run(
+        'msg_native_1',
+        'ses_native_terminal',
+        nowMs - 10_000,
+        nowMs - 10_000,
+        JSON.stringify({
+          role: 'assistant',
+          providerID: 'opencode-go',
+          modelID: 'deepseek-v4.1-flash',
+          tokens: { total: 700, input: 100, output: 200, cache: { read: 400, write: 0 } }
+        })
+      );
+    ocDb.close();
+
+    const discovery: RuntimeDiscoveryService = {
+      async discover() {
+        return {
+          observedAt: new Date().toISOString(),
+          status: 'complete',
+          candidates: [
+            {
+              kind: 'opencode',
+              executablePath: '/opt/homebrew/bin/opencode',
+              observedPath: '/opt/homebrew/bin/opencode',
+              source: 'path',
+              version: null,
+              adapter: { status: 'available', reasonCode: 'opencode_adapter' }
+            },
+            {
+              kind: 'opencode',
+              executablePath: '/Users/dev/.opencode/bin/opencode',
+              observedPath: '/Users/dev/.opencode/bin/opencode',
+              source: 'known_location',
+              version: null,
+              adapter: { status: 'available', reasonCode: 'opencode_adapter' }
+            },
+            {
+              kind: 'claude',
+              executablePath: '/opt/broken/claude',
+              observedPath: '/opt/broken/claude',
+              source: 'known_location',
+              version: null,
+              adapter: { status: 'available', reasonCode: 'claude_adapter' }
+            }
+          ]
+        };
+      }
+    };
+
+    const workbench = await createWorkbenchApp({
+      dataDir: temporaryDirectory(),
+      runtimeDiscovery: discovery,
+      runtimeProbeVersion: async (execPath) => {
+        if (execPath === '/opt/broken/claude') throw new Error('broken binary');
+        if (execPath.includes('homebrew')) return 'v2.3.2';
+        return 'v2.2.7';
+      },
+      runtimeNativeHistoricalUsage: {
+        enabled: true,
+        homeDir,
+        env: {}
+      }
+    });
+    openApps.push(workbench);
+
+    // POST /api/runtimes/sync converges healthy installs and reports broken candidate in warnings
+    const syncRes = await inject(workbench, 'POST', '/api/runtimes/sync', {});
+    expect(syncRes.statusCode).toBe(200);
+    const syncData = syncRes.json().data;
+    expect(syncData.discoveryStatus).toBe('complete');
+    expect(syncData.installations).toHaveLength(2);
+    expect(syncData.preferences).toEqual({});
+    expect(syncData.warnings).toHaveLength(1);
+    expect(syncData.warnings[0]).toMatchObject({
+      kind: 'claude',
+      executablePath: '/opt/broken/claude'
+    });
+    expect(typeof syncData.syncedAt).toBe('string');
+
+    // Reject unknown fields on POST /api/runtimes/sync
+    const badSync = await inject(workbench, 'POST', '/api/runtimes/sync', { extra: true });
+    expect(badSync.statusCode).toBe(400);
+
+    const ocOld = (syncData.installations as Array<{ runtimeId: string; version: string }>).find(
+      (item) => item.version === 'v2.2.7'
+    )!;
+    const ocNew = (syncData.installations as Array<{ runtimeId: string; version: string }>).find(
+      (item) => item.version === 'v2.3.2'
+    )!;
+
+    // PUT /api/runtimes/preferences/:kind persists preferred runtime and rejects invalid payloads
+    const prefBadExtra = await inject(workbench, 'PUT', '/api/runtimes/preferences/opencode', {
+      runtimeId: ocOld.runtimeId,
+      extra: 1
+    });
+    expect(prefBadExtra.statusCode).toBe(400);
+    const prefMissing = await inject(workbench, 'PUT', '/api/runtimes/preferences/opencode', {
+      runtimeId: randomUUID()
+    });
+    expect(prefMissing.statusCode).toBe(404);
+
+    const prefSet = await inject(workbench, 'PUT', '/api/runtimes/preferences/opencode', {
+      runtimeId: ocOld.runtimeId
+    });
+    expect(prefSet.statusCode).toBe(200);
+    expect(prefSet.json().data).toEqual({ kind: 'opencode', runtimeId: ocOld.runtimeId });
+
+    // GET /api/runtimes preserves .data array and includes preferences map
+    const listRes = await inject(workbench, 'GET', '/api/runtimes');
+    expect(listRes.statusCode).toBe(200);
+    expect(listRes.json().data).toHaveLength(2);
+    expect(listRes.json().preferences).toEqual({ opencode: ocOld.runtimeId });
+
+    // Bind roles to BOTH OpenCode installs and seed workbench execution on ocNew
+    const cfg1 = await inject(workbench, 'POST', '/api/runtime-configs', {
+      name: 'oc-new-cfg',
+      runtimeId: ocNew.runtimeId,
+      authSource: 'native_current',
+      model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash' }
+    });
+    const cfg2 = await inject(workbench, 'POST', '/api/runtime-configs', {
+      name: 'oc-old-cfg',
+      runtimeId: ocOld.runtimeId,
+      authSource: 'native_current',
+      model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash' }
+    });
+    const role1 = await inject(workbench, 'POST', '/api/roles', {
+      name: 'OC New Role',
+      runtimeConfigId: cfg1.json().data.runtimeConfigId,
+      instructions: 'new'
+    });
+    const role2 = await inject(workbench, 'POST', '/api/roles', {
+      name: 'OC Old Role',
+      runtimeConfigId: cfg2.json().data.runtimeConfigId,
+      instructions: 'old'
+    });
+
+    const nowIso = new Date().toISOString();
+    const execId = randomUUID();
+    workbench.database.db
+      .prepare(
+        `INSERT INTO runtime_executions
+         (execution_id, operation_id, runtime_id, scope_id, native_session_id, state,
+          requested_model_json, reported_model_json, last_event_sequence, claim_active,
+          created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'ses_wb_1', 'succeeded', ?, NULL, 1, 0, ?, ?)`
+      )
+      .run(
+        execId,
+        randomUUID(),
+        ocNew.runtimeId,
+        role1.json().data.roleId,
+        JSON.stringify({ providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash' }),
+        nowIso,
+        nowIso
+      );
+    workbench.database.db
+      .prepare(
+        `INSERT INTO runtime_execution_events (execution_id, sequence, kind, occurred_at, data_json)
+         VALUES (?, 1, 'usage', ?, ?)`
+      )
+      .run(execId, nowIso, JSON.stringify({ usage: { tokens: { input: 250, output: 50 } } }));
+
+    // GET /api/runtimes/kinds/opencode/usage?days=7 merges both installs + 1x native opencode.db (300 + 700 = 1000)
+    const kindUsage = await inject(workbench, 'GET', '/api/runtimes/kinds/opencode/usage?days=7');
+    expect(kindUsage.statusCode).toBe(200);
+    const kindData = kindUsage.json().data;
+    expect(kindData.totals.totalTokens).toBe(1000);
+    expect(kindData.nativeUsage).toEqual({
+      supported: true,
+      sessions: 1,
+      turns: 1,
+      totalTokens: 700
+    });
+    expect(kindData.linkedRoles).toEqual([
+      expect.objectContaining({
+        roleId: role1.json().data.roleId,
+        boundToRuntime: true,
+        runtimeId: ocNew.runtimeId,
+        runtimeVersion: 'v2.3.2',
+        totalTokens: 300,
+        tokenShare: 0.3
+      }),
+      expect.objectContaining({
+        roleId: role2.json().data.roleId,
+        boundToRuntime: true,
+        runtimeId: ocOld.runtimeId,
+        runtimeVersion: 'v2.2.7',
+        totalTokens: 0,
+        tokenShare: 0
+      })
+    ]);
+
+    // Invalid kind or days -> 400
+    expect((await inject(workbench, 'GET', '/api/runtimes/kinds/unknown-cli/usage?days=7')).statusCode).toBe(400);
+    expect((await inject(workbench, 'GET', '/api/runtimes/kinds/opencode/usage?days=15')).statusCode).toBe(400);
+  });
+
+  it('RUX-1: runs non-blocking startup auto-sync cleanly on createWorkbenchApp(autoSyncRuntimesOnStart=true) and launchWorkbench default, draining safely on close', async () => {
+    let releaseProbe!: () => void;
+    const probeGate = new Promise<void>((resolve) => {
+      releaseProbe = resolve;
+    });
+    let probeStarted!: () => void;
+    const probeStartedPromise = new Promise<void>((resolve) => {
+      probeStarted = resolve;
+    });
+
+    const discovery: RuntimeDiscoveryService = {
+      async discover() {
+        return {
+          observedAt: new Date().toISOString(),
+          status: 'complete',
+          candidates: [
+            {
+              kind: 'codex',
+              executablePath: '/opt/homebrew/bin/codex',
+              observedPath: '/opt/homebrew/bin/codex',
+              source: 'path',
+              version: null,
+              adapter: { status: 'available', reasonCode: 'codex_adapter' }
+            }
+          ]
+        };
+      }
+    };
+
+    const appWithAutoSync = await createWorkbenchApp({
+      dataDir: temporaryDirectory(),
+      autoSyncRuntimesOnStart: true,
+      runtimeDiscovery: discovery,
+      runtimeProbeVersion: async () => {
+        probeStarted();
+        await probeGate;
+        return 'v0.170.0';
+      }
+    });
+    await probeStartedPromise;
+    // Close while startup sync is still in flight -> must drain before closing DB (zero errors)
+    const closing = appWithAutoSync.close();
+    releaseProbe();
+    await expect(closing).resolves.toBeUndefined();
+
+    // Verify launchWorkbench defaults BOTH autoSyncRuntimesOnStart=true and nativeHistoricalUsage enabled
+    const homeDir = temporaryDirectory();
+    const piDir = path.join(homeDir, '.pi', 'agent', 'sessions', '--tmp--');
+    mkdirSync(piDir, { recursive: true });
+    const piSession = path.join(piDir, 'pi-launch.jsonl');
+    const nowIso = new Date().toISOString();
+    writeFileSync(
+      piSession,
+      [
+        JSON.stringify({ type: 'session', id: 'pi-launch-sess', timestamp: nowIso }),
+        JSON.stringify({
+          type: 'message',
+          timestamp: nowIso,
+          message: {
+            role: 'assistant',
+            provider: 'openai',
+            model: 'gpt-5',
+            usage: { input: 90, output: 10, cacheRead: 0, cacheWrite: 0 }
+          }
+        })
+      ].join('\n') + '\n'
+    );
+    utimesSync(piSession, new Date(), new Date());
+
+    const launched = await launchWorkbench({
+      dataDir: temporaryDirectory(),
+      host: '127.0.0.1',
+      port: 0,
+      runtimeDiscovery: {
+        async discover() {
+          return {
+            observedAt: nowIso,
+            status: 'complete',
+            candidates: [
+              {
+                kind: 'pi',
+                executablePath: '/opt/homebrew/bin/pi',
+                observedPath: '/opt/homebrew/bin/pi',
+                source: 'path',
+                version: null,
+                adapter: { status: 'available', reasonCode: 'pi_adapter' }
+              }
+            ]
+          };
+        }
+      },
+      runtimeProbeVersion: async () => 'v1.6.0',
+      runtimeNativeHistoricalUsage: { enabled: true, homeDir, env: {} }
+    });
+    openApps.push(launched);
+
+    // Wait briefly for background startup sync to register pi automatically
+    let syncedInstalls: unknown[] = [];
+    for (let i = 0; i < 40; i += 1) {
+      const listed = await inject(launched, 'GET', '/api/runtimes');
+      syncedInstalls = listed.json().data as unknown[];
+      if (syncedInstalls.length > 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect(syncedInstalls).toHaveLength(1);
+
+    const piUsage = await inject(launched, 'GET', '/api/runtimes/kinds/pi/usage?days=7');
+    expect(piUsage.statusCode).toBe(200);
+    expect(piUsage.json().data.nativeUsage).toEqual({
+      supported: true,
+      sessions: 1,
+      turns: 1,
+      totalTokens: 100
+    });
+
+    // Also verify launchWorkbench default (without explicit runtimeNativeHistoricalUsage) enables native historical usage,
+    // whereas createWorkbenchApp default keeps native historical usage disabled (pure dataDir isolation).
+    const defaultApp = await createWorkbenchApp({ dataDir: temporaryDirectory() });
+    openApps.push(defaultApp);
+    const isolatedUsage = await inject(defaultApp, 'GET', '/api/runtimes/kinds/pi/usage?days=7');
+    expect(isolatedUsage.statusCode).toBe(200);
+    expect(isolatedUsage.json().data.nativeUsage).toBeUndefined();
+
+    const defaultLaunched = await launchWorkbench({
+      dataDir: temporaryDirectory(),
+      host: '127.0.0.1',
+      port: 0,
+      autoSyncRuntimesOnStart: false
+    });
+    openApps.push(defaultLaunched);
+    const defaultLaunchedUsage = await inject(
+      defaultLaunched,
+      'GET',
+      '/api/runtimes/kinds/pi/usage?days=7'
+    );
+    expect(defaultLaunchedUsage.statusCode).toBe(200);
+    expect(defaultLaunchedUsage.json().data.nativeUsage?.supported).toBe(true);
+  });
+
+  it('RUX-1: POST /api/credentials accepts optional providerId and rejects invalid or mcp providerId with HTTP 400', async () => {
+    const secrets = new Map<string, string>();
+    const secretStore: SecretStore = {
+      async putNew(ref: CredentialRef, secret: string) {
+        secrets.set(ref.credentialId, secret);
+      },
+      async replaceOwned(ref: CredentialRef, secret: string) {
+        secrets.set(ref.credentialId, secret);
+      },
+      async read(ref: CredentialRef) {
+        return secrets.get(ref.credentialId) ?? '';
+      },
+      async deleteOwned(ref: CredentialRef) {
+        secrets.delete(ref.credentialId);
+      }
+    };
+    const workbench = await createWorkbenchApp({
+      dataDir: temporaryDirectory(),
+      catalogSecretStore: secretStore
+    });
+    openApps.push(workbench);
+
+    const created = await inject(workbench, 'POST', '/api/credentials', {
+      alias: 'Anthropic Prod',
+      usage: 'model-provider',
+      providerId: 'anthropic',
+      secret: 'sk-ant-test'
+    });
+    expect(created.statusCode).toBe(201);
+    expect(created.json().data.providerId).toBe('anthropic');
+
+    const listed = await inject(workbench, 'GET', '/api/credentials');
+    expect(listed.statusCode).toBe(200);
+    expect(listed.json().data[0].providerId).toBe('anthropic');
+
+    const badFormat = await inject(workbench, 'POST', '/api/credentials', {
+      alias: 'Bad',
+      usage: 'model-provider',
+      providerId: 'BAD PROVIDER',
+      secret: 'sk-test'
+    });
+    expect(badFormat.statusCode).toBe(400);
+
+    const badMcp = await inject(workbench, 'POST', '/api/credentials', {
+      alias: 'Bad MCP',
+      usage: 'mcp',
+      providerId: 'openai',
+      secret: 'mcp-secret'
+    });
+    expect(badMcp.statusCode).toBe(400);
   });
 });

@@ -24,7 +24,10 @@ import {
   type OarRuntimeAdapter,
   type RuntimeAdapter,
   type RuntimeDatabase,
-  type RuntimeExecutionGateway
+  type RuntimeDiscoveryService,
+  type RuntimeExecutionGateway,
+  type RuntimeModule,
+  type RuntimeNativeHistoricalUsageOptions
 } from '@workbench/runtime';
 
 import { createWorkbenchModules, type WorkbenchModules } from './composition.js';
@@ -57,8 +60,12 @@ export interface CreateWorkbenchAppOptions {
   readonly logger?: FastifyServerOptions['logger'];
   readonly modules?: WorkbenchModules;
   readonly runtimeAdapters?: readonly RuntimeAdapter[];
+  readonly runtimeDiscovery?: RuntimeDiscoveryService;
   readonly runtimeExecutionGateway?: RuntimeExecutionGateway;
   readonly runtimeProbeVersion?: (executablePath: string, kind?: string) => Promise<string>;
+  readonly runtimeNativeHistoricalUsage?: RuntimeNativeHistoricalUsageOptions;
+  /** Non-blocking runtime auto-sync on start; defaults to false here (true in launchWorkbench). */
+  readonly autoSyncRuntimesOnStart?: boolean;
   readonly runtimeNativeDataDirectory?: string;
   readonly runtimeNativeProviderDefinitions?: Readonly<Record<string, unknown>>;
   readonly runtimeCodexHomeDirectory?: string;
@@ -255,6 +262,32 @@ function isWebPagePath(pathname: string): boolean {
   );
 }
 
+export function startRuntimeAutoSync(
+  runtime: RuntimeModule,
+  logger: FastifyInstance['log']
+): Promise<void> | undefined {
+  if (runtime.availability.installations !== 'available') return undefined;
+  return runtime.installations
+    .syncDiscovered()
+    .then((result) => {
+      if (result.warnings.length > 0) {
+        logger.warn(
+          { warnings: result.warnings },
+          'startup runtime auto-sync finished with warnings'
+        );
+      }
+    })
+    .catch((error: unknown) => {
+      if (error instanceof RuntimeModuleError && error.reasonCode === 'runtime_closed') {
+        return;
+      }
+      logger.warn(
+        { error: error instanceof Error ? error.message : String(error) },
+        'startup runtime auto-sync failed'
+      );
+    });
+}
+
 export async function createWorkbenchApp(
   options: CreateWorkbenchAppOptions
 ): Promise<WorkbenchApp> {
@@ -296,6 +329,9 @@ export async function createWorkbenchApp(
       options.modules ??
       createWorkbenchModules({
         runtimeAdapters: options.runtimeAdapters,
+        ...(options.runtimeDiscovery === undefined
+          ? {}
+          : { runtimeDiscovery: options.runtimeDiscovery }),
         ...(options.runtimeExecutionGateway === undefined
           ? {}
           : { runtimeExecutionGateway: options.runtimeExecutionGateway }),
@@ -304,6 +340,9 @@ export async function createWorkbenchApp(
         ...(options.runtimeProbeVersion === undefined
           ? {}
           : { runtimeProbeVersion: options.runtimeProbeVersion }),
+        ...(options.runtimeNativeHistoricalUsage === undefined
+          ? {}
+          : { runtimeNativeHistoricalUsage: options.runtimeNativeHistoricalUsage }),
         ...(options.runtimeNativeDataDirectory === undefined
           ? {}
           : { runtimeNativeDataDirectory: options.runtimeNativeDataDirectory }),
@@ -478,7 +517,17 @@ export async function createWorkbenchApp(
       return { error: 'not_found' };
     });
 
+    let startupSyncPromise: Promise<void> | undefined;
+    app.addHook('onClose', async () => {
+      if (startupSyncPromise !== undefined) {
+        await startupSyncPromise;
+      }
+    });
+
     await app.ready();
+    if (options.autoSyncRuntimesOnStart === true) {
+      startupSyncPromise = startRuntimeAutoSync(openedModules.runtime, app.log);
+    }
     let closePromise: Promise<void> | undefined;
     const handle: WorkbenchApp = {
       app,

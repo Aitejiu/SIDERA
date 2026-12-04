@@ -4,12 +4,17 @@ import {
   RUNTIME_SCHEMA_VERSION,
   WORKBENCH_CONTRACT_VERSION,
   createRuntimeModule,
+  resolvePreferredRuntimeInstallation,
   runtimeMigrations,
   validateMcpDefinition,
   validateSkillPackage,
   type RuntimeDatabase,
   type RuntimeExecutionRequest,
+  type RuntimeKindUsageSummaryRequest,
   type RuntimeModule,
+  type RuntimeNativeHistoricalUsageOptions,
+  type RuntimeSyncOptions,
+  type RuntimeSyncResult,
   type RuntimeUsageSummary,
   type RuntimeUsageSummaryRequest
 } from '@workbench/runtime';
@@ -35,10 +40,29 @@ const usageRequestShape: RuntimeUsageSummaryRequest = {
   runtimeId: '00000000-0000-4000-8000-000000000001',
   days: 30
 };
+const kindUsageRequestShape: RuntimeKindUsageSummaryRequest = {
+  kind: 'opencode',
+  days: 7
+};
+const nativeUsageOptionsShape: RuntimeNativeHistoricalUsageOptions = {
+  enabled: false
+};
+const syncOptionsShape: RuntimeSyncOptions = { concurrency: 4 };
 const usageSummaryShape: RuntimeUsageSummary | undefined = undefined;
 const summarizeUsageFn: (
   request: RuntimeUsageSummaryRequest
 ) => Promise<RuntimeUsageSummary> = module.executions.summarizeUsage.bind(module.executions);
+const summarizeKindUsageFn: (
+  request: RuntimeKindUsageSummaryRequest
+) => Promise<RuntimeUsageSummary> = module.executions.summarizeKindUsage.bind(module.executions);
+const syncDiscoveredFn: (
+  options?: RuntimeSyncOptions
+) => Promise<RuntimeSyncResult> = module.installations.syncDiscovered.bind(module.installations);
+const getPreferencesFn: () => Promise<Readonly<Record<string, string>>> =
+  module.installations.getPreferences.bind(module.installations);
+const setPreferredFn: (kind: string, runtimeId: string) => Promise<void> =
+  module.installations.setPreferred.bind(module.installations);
+const resolvedPreferred = resolvePreferredRuntimeInstallation('codex', []);
 const validatedSkill = validateSkillPackage({
   format: 'workbench-skill-v1',
   files: [
@@ -59,8 +83,16 @@ const validatedMcp = validateMcpDefinition({
 void database;
 void requestShape;
 void usageRequestShape;
+void kindUsageRequestShape;
+void nativeUsageOptionsShape;
+void syncOptionsShape;
 void usageSummaryShape;
 void summarizeUsageFn;
+void summarizeKindUsageFn;
+void syncDiscoveredFn;
+void getPreferencesFn;
+void setPreferredFn;
+void resolvedPreferred;
 console.log(JSON.stringify({
   version,
   schemaVersion,

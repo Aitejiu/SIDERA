@@ -548,10 +548,32 @@ export interface RuntimeModelInspectionService {
   inspect(request: RuntimeModelInspectionRequest): Promise<RuntimeModelInspection>;
 }
 
+export interface RuntimeSyncWarning {
+  readonly kind: string;
+  readonly executablePath: string;
+  readonly reasonCode: string;
+  readonly message: string;
+}
+
+export interface RuntimeSyncOptions {
+  /** Bounded probe concurrency (default 4). */
+  readonly concurrency?: number;
+}
+
+export interface RuntimeSyncResult {
+  readonly installations: readonly RuntimeInstallation[];
+  readonly discoveryStatus: RuntimeDiscoveryResult['status'];
+  readonly warnings: readonly RuntimeSyncWarning[];
+  readonly syncedAt: IsoDateTime;
+}
+
 export interface RuntimeInstallationRegistry {
   list(): Promise<readonly RuntimeInstallation[]>;
   register(request: RegisterInstallationRequest): Promise<RuntimeInstallation>;
   describe(runtimeId: Uuid): Promise<RuntimeInstallation>;
+  syncDiscovered(options?: RuntimeSyncOptions): Promise<RuntimeSyncResult>;
+  getPreferences(): Promise<Readonly<Record<string, Uuid>>>;
+  setPreferred(kind: string, runtimeId: Uuid): Promise<void>;
 }
 
 export interface RuntimeSecretReadContext {
@@ -606,6 +628,7 @@ export interface RuntimeResourceReader {
 }
 
 export type RuntimeAuthorizedAction =
+  | 'register_installation'
   | 'prepare'
   | 'session.create'
   | 'session.get'
@@ -1051,8 +1074,29 @@ export interface RuntimeInteractiveTerminalService {
   dispose(): Promise<void>;
 }
 
+export interface RuntimeNativeHistoricalUsageOptions {
+  readonly enabled: boolean;
+  readonly homeDir?: string;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+export interface RuntimeNativeHistoricalUsageInfo {
+  readonly supported: boolean;
+  readonly sessions: number;
+  readonly turns: number;
+  readonly totalTokens: number;
+}
+
 export interface RuntimeUsageSummaryRequest {
   readonly runtimeId: Uuid;
+  /** Positive integer between 1 and 365; defaults to 30. */
+  readonly days?: number;
+  /** Optional UTC ISO reference timestamp; defaults to module clock. */
+  readonly now?: IsoDateTime;
+}
+
+export interface RuntimeKindUsageSummaryRequest {
+  readonly kind: string;
   /** Positive integer between 1 and 365; defaults to 30. */
   readonly days?: number;
   /** Optional UTC ISO reference timestamp; defaults to module clock. */
@@ -1118,6 +1162,7 @@ export interface RuntimeUsageModelBreakdown {
 export interface RuntimeUsageSummary {
   readonly contractVersion: WorkbenchContractVersion;
   readonly runtimeId: Uuid;
+  readonly kind?: string;
   readonly days: number;
   readonly windowStart: IsoDateTime;
   readonly windowEnd: IsoDateTime;
@@ -1127,4 +1172,5 @@ export interface RuntimeUsageSummary {
   readonly daily: readonly RuntimeUsageDailyBucket[];
   readonly byScope: readonly RuntimeUsageScopeBreakdown[];
   readonly byModel: readonly RuntimeUsageModelBreakdown[];
+  readonly nativeUsage?: RuntimeNativeHistoricalUsageInfo;
 }

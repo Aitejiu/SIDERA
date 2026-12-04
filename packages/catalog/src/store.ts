@@ -93,6 +93,7 @@ export interface ResourceRecord extends ResourceFields {
 export interface CredentialFields {
   readonly alias: string;
   readonly usage?: CredentialUsage;
+  readonly providerId?: string;
   readonly source: CredentialSource;
   readonly status: CredentialStatus;
   readonly replacesId?: string;
@@ -231,11 +232,13 @@ function resourceFromRow(row: JoinedRow): ResourceRecord {
 }
 
 function credentialFromRow(row: JoinedRow): CredentialRecord {
+  const providerId = optionalString(row.provider_id);
   return {
     credentialId: String(row.credential_id),
     version: numberValue(row.version),
     alias: String(row.alias),
     usage: (optionalString(row.usage) === 'mcp' ? 'mcp' : 'model-provider') as CredentialUsage,
+    ...(providerId === undefined ? {} : { providerId }),
     source: row.source as CredentialSource,
     status: row.status as CredentialStatus,
     createdAt: String(row.created_at),
@@ -629,13 +632,14 @@ export class CatalogStore {
       this.#db
         .prepare(
           `INSERT INTO catalog_credentials
-           (credential_id, version, alias, usage, source, status, created_at, updated_at, replaces_id, failure_code)
-           VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`
+           (credential_id, version, alias, usage, provider_id, source, status, created_at, updated_at, replaces_id, failure_code)
+           VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           credentialId,
           fields.alias,
           fields.usage ?? 'model-provider',
+          fields.providerId ?? null,
           fields.source,
           fields.status,
           now,
@@ -666,7 +670,7 @@ export class CatalogStore {
       this.#db
         .prepare(
           `UPDATE catalog_credentials
-           SET version = ?, alias = ?, usage = ?, source = ?, status = ?, updated_at = ?,
+           SET version = ?, alias = ?, usage = ?, provider_id = ?, source = ?, status = ?, updated_at = ?,
                replaces_id = ?, failure_code = ?
            WHERE credential_id = ?`
         )
@@ -674,6 +678,7 @@ export class CatalogStore {
           next,
           fields.alias,
           fields.usage ?? 'model-provider',
+          fields.providerId ?? null,
           fields.source,
           fields.status,
           now,
@@ -695,14 +700,15 @@ export class CatalogStore {
     this.#db
       .prepare(
         `INSERT INTO catalog_credential_revisions
-         (credential_id, version, alias, usage, source, status, created_at, replaces_id, failure_code)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (credential_id, version, alias, usage, provider_id, source, status, created_at, replaces_id, failure_code)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         credentialId,
         version,
         fields.alias,
         fields.usage ?? 'model-provider',
+        fields.providerId ?? null,
         fields.source,
         fields.status,
         now,

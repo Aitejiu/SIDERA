@@ -1,6 +1,6 @@
 # 产品入口 apps/server
 
-更新：2026-12-04（OAR-3：动态图片能力装配、`GET /api/runtimes/:runtimeId/usage` 用量路由与 14 类 OAR CLI 联调）。公共包 `@workbench/server`。
+更新：2026-12-04（RUX-1：启动后台非阻塞运行时自动同步、品牌默认偏好路由、品牌级用量与只读 native 历史聚合路由、凭据可选 `providerId` 透传）。公共包 `@workbench/server`。
 
 ## 所有权
 
@@ -8,7 +8,7 @@
 
 ## 装配
 
-`createWorkbenchModules()` 创建 runtime/catalog/chat 三个公开模块（支持可选透传 `runtimeEnvironmentOverrides` 与 `runtimeOarAdapter`，便于测试与嵌入式宿主注入受控环境或 OAR 适配桩）。Catalog 生产默认注入 `LocalOwnerResourceAuthorizer`，并把 `dataDir/catalog-resources` 作为 catalog-owned resourceRoot；未注入 root 的 headless 宿主仍可读元数据，正文操作明确 `resource_store_unavailable`。Catalog 生产默认按宿主平台选择本地凭据来源与适配器：Linux 使用显式 `linux_secret_service`/Secret Service，macOS 使用 `macos_keychain`；显式注入 `catalogSecretStore` 时保持旧 `macos_keychain` 默认，可用 `catalogLocalCredentialSource` 明确覆盖。基础 catalog 工厂本身不探测 OS 或打开后端。`createWorkbenchApp({ dataDir, webDistDir })`：
+`createWorkbenchModules()` 创建 runtime/catalog/chat 三个公开模块（支持可选透传 `runtimeDiscovery`、`runtimeNativeHistoricalUsage`、`runtimeEnvironmentOverrides` 与 `runtimeOarAdapter`，便于测试与嵌入式宿主注入受控环境或 OAR 适配桩；`runtimeNativeHistoricalUsage` 在 `createWorkbenchModules` 与 `createWorkbenchApp` 中默认 `{ enabled: false }` 以保持纯 `dataDir` 隔离，而在生产/开发 CLI 入口 `launchWorkbench` 中默认启用只读本机历史聚合 `{ enabled: true, homeDir: os.homedir(), env: process.env }`）。Catalog 生产默认注入 `LocalOwnerResourceAuthorizer`，并把 `dataDir/catalog-resources` 作为 catalog-owned resourceRoot；未注入 root 的 headless 宿主仍可读元数据，正文操作明确 `resource_store_unavailable`。Catalog 生产默认按宿主平台选择本地凭据来源与适配器：Linux 使用显式 `linux_secret_service`/Secret Service，macOS 使用 `macos_keychain`；显式注入 `catalogSecretStore` 时保持旧 `macos_keychain` 默认，可用 `catalogLocalCredentialSource` 明确覆盖。基础 catalog 工厂本身不探测 OS 或打开后端。`createWorkbenchApp({ dataDir, webDistDir, autoSyncRuntimesOnStart? })`（`autoSyncRuntimesOnStart` 默认 `false`，在 `launchWorkbench` 绑定监听成功后默认 `true` 后台非阻塞触发 `syncDiscovered()` 并在 `onClose` 与 `modules.runtime.close()` 安全排空，绝不在关库后写入）：
 
 1. 在独立 `workbench.service-lock.sqlite3` 上持有 SQLite EXCLUSIVE 事务作为单服务写入锁；忙即拒绝，进程退出由 SQLite/OS 释放，不做 PID 租约或陈旧文件抢占。
 2. 打开 `workbench.sqlite3`，先读取 `PRAGMA user_version` 做版本预检；较新版本直接拒绝，不改 journal 模式、schema、版本或数据。
@@ -35,9 +35,9 @@ Host 通过 `WORKBENCH_SHOW_PROJECT_ROOTS_IN_COMPOSER=1` 显式允许 composer �
 
 - `/api/runtime-configs`、`/api/roles`、`/api/resources` 的列表、创建、读取、修改（`expectedRevision`）和归档。
 - `/api/roles/:id/resolve` 返回有效设置、来源、scopeId、配置修订与 missing。
-- `/api/credentials` 元数据列表/创建（含 immutable `usage: model-provider|mcp`）；`PUT /api/credentials/:id/secret` 轮换；`POST /api/credentials/:id/revoke`。Runtime secret-read 目的 `mcp` 先核对捕获 roleRevision、精确 resourceRef 和定义中的 credentialId，再读 vault。来源与宿主支持的本地来源不符时在元数据/后端操作前拒绝；响应和日志不含秘密原文。Linux 固定 Secret Service，不回退 keyutils/auto；真实宿主安装/解锁/持久读写在阶段 B 验证。
-- `/api/runtime-discovery` 与 `/api/runtimes` 均投影本机 14 类 OAR CLI 的静态非秘密 `brand` 与 `suggestedMinVersion`（发现态保持零执行、`version: null`）；登记只探测安装与版本，不拉起会话；`/api/runtimes/:runtimeId/auth-status` 透传非秘密状态、Pi 权威模型 `input` 模态、`accountUsage` 配额窗口及可选 `loginAction`（外部凭据型运行时如 `dsh` 无原生登录动作）。
-- `GET /api/runtimes/:runtimeId/usage?days=7|30|90` 是只读用量汇总薄映射：严守“一个事实一个所有者”，`apps/server` 不查询 `runtime_*` SQLite 表，直接调用必选公开方法 `RuntimeExecutionGateway.summarizeUsage({ runtimeId, days })`（默认 `days = 30`，非法天数或未知查询参数返回 HTTP 400，未注册安装返回 HTTP 404），并在 `CatalogModule` 可用时仅经公开 `catalog.service.listRoles({ includeArchived: true })` 与 `catalog.service.listRuntimeConfigs({ includeArchived: true })` 投影 `linkedRoles`（包含当前绑定到该安装的角色、跨窗仍持有活跃锁的角色及窗口内产生过执行的历史/重绑角色，附带 `boundToRuntime`、`authSource`、`model`、`executions`、`activeExecutions`、`totalTokens`、`tokenShare` 与 `lastUsedAt`）。
+- `/api/credentials` 元数据列表/创建（含 immutable `usage: model-provider|mcp` 与可选 `providerId`）；`PUT /api/credentials/:id/secret` 轮换；`POST /api/credentials/:id/revoke`。Runtime secret-read 目的 `mcp` 先核对捕获 roleRevision、精确 resourceRef 和定义中的 credentialId，再读 vault。来源与宿主支持的本地来源不符时在元数据/后端操作前拒绝；响应和日志不含秘密原文。Linux 固定 Secret Service，不回退 keyutils/auto；真实宿主安装/解锁/持久读写在阶段 B 验证。
+- `/api/runtime-discovery` 与 `/api/runtimes` 均投影本机 14 类 OAR CLI 的静态非秘密 `brand` 与 `suggestedMinVersion`（发现态保持零执行、`version: null`）；`GET /api/runtimes` 保持 `.data` 数组并额外返回 `preferences` 品牌默认版本映射；`POST /api/runtimes/sync` 映射 `installations.syncDiscovered()`（拒绝未知字段返回 400，返回 `{ installations, preferences, discoveryStatus, warnings, syncedAt }`）；`PUT /api/runtimes/preferences/:kind` 严格接受 `{ runtimeId }` 并持久化品牌默认安装；登记只探测安装与版本，不拉起会话；`/api/runtimes/:runtimeId/auth-status` 透传非秘密状态、Pi 权威模型 `input` 模态、`accountUsage` 配额窗口及可选 `loginAction`（外部凭据型运行时如 `dsh` 无原生登录动作）。
+- `GET /api/runtimes/:runtimeId/usage?days=7|30|90` 与品牌级聚合路由 `GET /api/runtimes/kinds/:kind/usage?days=7|30|90` 均为只读用量汇总薄映射：严守“一个事实一个所有者”，`apps/server` 不查询 `runtime_*` SQLite 表，分别调用必选公开方法 `RuntimeExecutionGateway.summarizeUsage({ runtimeId, days })` 与 `summarizeKindUsage({ kind, days })`（默认 `days = 30`，非法 kind/天数或未知查询参数返回 HTTP 400，未注册安装返回 HTTP 404），并在 `CatalogModule` 可用时仅经公开 `catalog.service.listRoles({ includeArchived: true })` 与 `catalog.service.listRuntimeConfigs({ includeArchived: true })` 投影 `linkedRoles`（品牌级聚合同时附带绑定安装的 `runtimeId` 与 `runtimeVersion`）。
 - Native preparation/Session 的 headless 入口在 runtime 包；执行、operation、events、停止/审批/核对/恢复、用量汇总及权限路由薄映射已实现，合同见 [Runtime API](../../docs/api/runtime.md)。
 - `POST /api/runtimes/:runtimeId/model-inspection` 是 W07 A1 的显式 metadata 检查薄映射；body 只含 workspaceDirectory、scopeId、可选 provider/model/variant/credentialId，调用 Runtime `models.inspect`，不创建 Session/prompt，响应无 secret/原生原始字段。
 - `GET /api/preparations/:preparationId/resources` 是 W08 A2 的只读薄映射；调用 Runtime `nativeSessions.getPreparationResources`，只读已存在 preparation 的非秘密 snapshot 与仍 managed 的 owned Native metadata，不 reader/vault/spawn/reconnect。

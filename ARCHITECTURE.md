@@ -6,7 +6,7 @@
 
 ## 目标与职责
 
-Mac / Linux 用户从角色页或运行时页开始：工作台通过统一底层适配层 `@botiverse/oar@0.143.0` 被动发现本机的 14 类主流 Agent CLI 安装（`opencode`、`codex`、`claude`、`pi`、`antigravity`、`kimi`、`grok`、`qwen`、`dsh`、`factory`、`qoder`、`codebuddy`、`devin`、`bottega`）。多份安装由用户选择，不因同名而合并。发现安装不等于检查账号，更不等于启动登录或创建聊天。用户项目仍在原目录工作；SIDERA 的任务控制面和数据库不是依赖。
+Mac / Linux 用户从角色页或运行时页开始：工作台通过统一底层适配层 `@botiverse/oar@0.143.0` 被动发现本机的 14 类主流 Agent CLI 安装（`opencode`、`codex`、`claude`、`pi`、`antigravity`、`kimi`、`grok`、`qwen`、`dsh`、`factory`、`qoder`、`codebuddy`、`devin`、`bottega`），并在产品服务启动后后台自动收敛登记可用安装（`syncDiscovered`），同时保留每个规范路径的独立安装记录与显式品牌默认版本偏好（`runtime_kind_preferences`）。多份安装不因同名而静默覆盖；被动发现接口仍保持零执行。发现或登记安装不等于检查账号，更不等于启动登录或创建聊天。用户项目仍在原目录工作；SIDERA 的任务控制面和数据库不是依赖。
 
 选定安装后，工作台通过该适配器支持的接口检查账号状态。使用原生账号（`native_current`）时，已可用就沿用，无需再录一份 Key。状态未知不等于未登录；只有确实适用且用户主动选择时，才打开原生登录向导或给出对应配置目录的命令。登录后重新检查，不以向导启动作为登录成功。工作台管理的凭据是单独的可选路径，仅适用于支持它的适配器。见[本机发现](docs/api/runtime.md#local-runtime-discovery)与[原生账号状态](docs/api/runtime.md#native-account-metadata)。
 

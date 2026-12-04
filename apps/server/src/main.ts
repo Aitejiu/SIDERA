@@ -1,9 +1,21 @@
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import type { FastifyServerOptions } from 'fastify';
+import type {
+  OarRuntimeAdapter,
+  RuntimeDiscoveryService,
+  RuntimeNativeHistoricalUsageOptions
+} from '@workbench/runtime';
 
-import { createWorkbenchApp, SERVICE_NAME, SERVICE_VERSION, type WorkbenchApp } from './app.js';
+import {
+  createWorkbenchApp,
+  SERVICE_NAME,
+  SERVICE_VERSION,
+  startRuntimeAutoSync,
+  type WorkbenchApp
+} from './app.js';
 import { ForegroundTerminalLoginHost, type LoginHostLauncher } from './login-host.js';
 import { resolveServerConfig } from './config.js';
 
@@ -16,6 +28,13 @@ export interface LaunchWorkbenchOptions {
   readonly showProjectRootsInComposer?: boolean;
   readonly logger?: FastifyServerOptions['logger'];
   readonly loginHost?: LoginHostLauncher;
+  /** Defaults to true in launchWorkbench (started non-blocking once listening). */
+  readonly autoSyncRuntimesOnStart?: boolean;
+  /** Defaults to enabled with os.homedir() / process.env in launchWorkbench. */
+  readonly runtimeNativeHistoricalUsage?: RuntimeNativeHistoricalUsageOptions;
+  readonly runtimeDiscovery?: RuntimeDiscoveryService;
+  readonly runtimeOarAdapter?: OarRuntimeAdapter;
+  readonly runtimeProbeVersion?: (executablePath: string, kind?: string) => Promise<string>;
 }
 
 /**
@@ -31,11 +50,29 @@ export async function launchWorkbench(options: LaunchWorkbenchOptions): Promise<
       ? {}
       : { showProjectRootsInComposer: options.showProjectRootsInComposer }),
     ...(options.loginHost === undefined ? {} : { runtimeLoginHost: options.loginHost }),
+    ...(options.runtimeDiscovery === undefined
+      ? {}
+      : { runtimeDiscovery: options.runtimeDiscovery }),
+    ...(options.runtimeOarAdapter === undefined
+      ? {}
+      : { runtimeOarAdapter: options.runtimeOarAdapter }),
+    ...(options.runtimeProbeVersion === undefined
+      ? {}
+      : { runtimeProbeVersion: options.runtimeProbeVersion }),
+    autoSyncRuntimesOnStart: false,
+    runtimeNativeHistoricalUsage: options.runtimeNativeHistoricalUsage ?? {
+      enabled: true,
+      homeDir: os.homedir(),
+      env: process.env
+    },
     logger: options.logger ?? false
   });
 
   try {
     await workbench.app.listen({ host: options.host, port: options.port });
+    if (options.autoSyncRuntimesOnStart ?? true) {
+      void startRuntimeAutoSync(workbench.modules.runtime, workbench.app.log);
+    }
     return workbench;
   } catch (error) {
     try {

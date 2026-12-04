@@ -49,6 +49,8 @@ export interface RuntimeUsageLinkedRole {
   readonly roleId: string;
   readonly name: string;
   readonly boundToRuntime: boolean;
+  readonly runtimeId?: string;
+  readonly runtimeVersion?: string;
   readonly authSource?: RuntimeAuthSource;
   readonly model?: ModelSelection;
   readonly executions: number;
@@ -105,15 +107,172 @@ export function registerRuntimeRoutes(
   loginHost: LoginHostLauncher,
   catalog?: CatalogModule
 ): void {
-  app.get('/api/runtimes', async () => ({
-    data: await runtime.installations.list()
-  }));
+  app.get('/api/runtimes', async () => {
+    const [installations, preferences] = await Promise.all([
+      runtime.installations.list(),
+      runtime.installations.getPreferences()
+    ]);
+    return {
+      data: installations,
+      preferences
+    };
+  });
 
   // Companion read-only discovery route. It accepts no caller-supplied search
   // path or executable, does not probe versions, and never registers anything.
   app.get('/api/runtime-discovery', async () => ({
     data: await runtime.discovery.discover()
   }));
+
+  app.post('/api/runtimes/sync', async (request) => {
+    const body = request.body === undefined ? {} : bodyObject(request.body);
+    for (const key of Object.keys(body)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Request contains unknown field '${key}'.`,
+        'invalid_request'
+      );
+    }
+    const result = await runtime.installations.syncDiscovered();
+    const preferences = await runtime.installations.getPreferences();
+    return {
+      data: {
+        installations: result.installations,
+        preferences,
+        discoveryStatus: result.discoveryStatus,
+        warnings: result.warnings,
+        syncedAt: result.syncedAt
+      }
+    };
+  });
+
+  app.put('/api/runtimes/preferences/:kind', async (request) => {
+    const rawKind = (request.params as { kind?: string }).kind;
+    if (typeof rawKind !== 'string' || rawKind.trim() === '') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'A runtime kind is required.',
+        'invalid_request'
+      );
+    }
+    const body = bodyObject(request.body);
+    for (const key of Object.keys(body)) {
+      if (key !== 'runtimeId') {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          `Request contains unknown field '${key}'.`,
+          'invalid_request'
+        );
+      }
+    }
+    if (typeof body.runtimeId !== 'string' || body.runtimeId.trim() === '') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        "'runtimeId' must be a UUID.",
+        'invalid_request'
+      );
+    }
+    const kind = rawKind.trim();
+    const runtimeId = body.runtimeId.trim();
+    await runtime.installations.setPreferred(kind, runtimeId);
+    return {
+      data: {
+        kind,
+        runtimeId
+      }
+    };
+  });
+
+  app.get('/api/runtimes/kinds/:kind/usage', async (request) => {
+    const rawKind = (request.params as { kind?: string }).kind;
+    if (typeof rawKind !== 'string' || rawKind.trim() === '') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'A runtime kind is required.',
+        'invalid_request'
+      );
+    }
+    const kind = rawKind.trim();
+    const days = parseUsageDaysQuery(request.query);
+    const summary = await runtime.executions.summarizeKindUsage({ kind, days });
+
+    const linkedRoles: RuntimeUsageLinkedRole[] = [];
+    if (catalog?.availability === 'available') {
+      const [installations, roles, runtimeConfigs] = await Promise.all([
+        runtime.installations.list(),
+        catalog.service.listRoles({ includeArchived: true }),
+        catalog.service.listRuntimeConfigs({ includeArchived: true })
+      ]);
+      const kindInstallById = new Map(
+        installations
+          .filter((item) => item.kind === kind)
+          .map((item) => [item.runtimeId, item])
+      );
+      const configById = new Map(
+        runtimeConfigs.map((config) => [config.runtimeConfigId, config])
+      );
+      const scopeById = new Map(summary.byScope.map((scope) => [scope.scopeId, scope]));
+
+      for (const role of roles) {
+        const config =
+          role.runtimeConfigId === undefined ? undefined : configById.get(role.runtimeConfigId);
+        const boundInstallation =
+          config?.runtimeId === undefined ? undefined : kindInstallById.get(config.runtimeId);
+        const boundToRuntime =
+          !role.archived &&
+          config !== undefined &&
+          !config.archived &&
+          boundInstallation !== undefined;
+        const scope = scopeById.get(role.roleId);
+        if (!boundToRuntime && scope === undefined) continue;
+
+        const authSource: RuntimeAuthSource | undefined =
+          config?.authSource ??
+          (config !== undefined && config.credentialIds.length > 0
+            ? 'workbench_credential'
+            : undefined);
+        const model: ModelSelection | undefined = role.model ?? config?.model;
+        const roleTokens = scope?.totalTokens ?? 0;
+        const tokenShare =
+          summary.totals.totalTokens > 0 ? roleTokens / summary.totals.totalTokens : null;
+
+        linkedRoles.push({
+          roleId: role.roleId,
+          name: role.name,
+          boundToRuntime,
+          ...(boundInstallation === undefined
+            ? {}
+            : {
+                runtimeId: boundInstallation.runtimeId,
+                runtimeVersion: boundInstallation.version
+              }),
+          ...(authSource === undefined ? {} : { authSource }),
+          ...(model === undefined ? {} : { model }),
+          executions: scope?.executions ?? 0,
+          activeExecutions: scope?.activeExecutions ?? 0,
+          totalTokens: roleTokens,
+          tokenShare,
+          ...(scope?.lastUsedAt === undefined ? {} : { lastUsedAt: scope.lastUsedAt })
+        });
+      }
+
+      linkedRoles.sort(
+        (left, right) =>
+          right.totalTokens - left.totalTokens ||
+          right.executions - left.executions ||
+          Number(right.boundToRuntime) - Number(left.boundToRuntime) ||
+          left.name.localeCompare(right.name) ||
+          left.roleId.localeCompare(right.roleId)
+      );
+    }
+
+    return {
+      data: {
+        ...summary,
+        linkedRoles
+      }
+    };
+  });
 
   app.post('/api/runtimes', async (request, reply) => {
     const body = bodyObject(request.body);

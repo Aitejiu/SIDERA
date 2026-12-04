@@ -19,6 +19,8 @@ import {
   type RuntimeInstallation,
   type RuntimeInstallationRegistry,
   type RuntimeInteractiveTerminalService,
+  type RuntimeKindUsageSummaryRequest,
+  type RuntimeNativeHistoricalUsageOptions,
   type RuntimeNativeSession,
   type RuntimeNativeStatusService,
   type RuntimeModelInspectionService,
@@ -33,6 +35,8 @@ import {
   type RuntimeSecretReader,
   type RuntimeSessionPermissionPolicy,
   type RuntimeSessionPermissionReceipt,
+  type RuntimeSyncOptions,
+  type RuntimeSyncResult,
   type RuntimeUsageSummary,
   type RuntimeUsageSummaryRequest,
   type StopReceipt,
@@ -127,6 +131,8 @@ export interface RuntimeExecutionGateway {
   ): Promise<RuntimeSessionMoveVerification>;
   /** Read-only per-runtime execution and token usage summary owned by Runtime. */
   summarizeUsage(request: RuntimeUsageSummaryRequest): Promise<RuntimeUsageSummary>;
+  /** Read-only brand-level execution and token usage summary across all installations of a kind. */
+  summarizeKindUsage(request: RuntimeKindUsageSummaryRequest): Promise<RuntimeUsageSummary>;
 }
 
 export interface RuntimeModule {
@@ -171,6 +177,7 @@ export interface RuntimeModuleOptions {
   readonly piAgentDirectory?: string;
   readonly piEnvironment?: Readonly<Record<string, string>>;
   readonly runtimeEnvironmentOverrides?: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  readonly nativeHistoricalUsage?: RuntimeNativeHistoricalUsageOptions;
   readonly oarAdapter?: OarRuntimeAdapter;
   readonly probeFifoAvailable?: () => Promise<boolean>;
   readonly herdrCoreExecutablePath?: string | null;
@@ -189,6 +196,8 @@ export interface RuntimeModuleOptions {
   readonly maxActiveExecutions?: number;
   readonly recoveryTimeoutMs?: number;
 }
+
+export type CreateRuntimeModuleOptions = RuntimeModuleOptions;
 
 class DescriptorRegistry implements RuntimeRegistry {
   readonly #byId = new Map<Uuid, RuntimeDescriptor>();
@@ -290,6 +299,10 @@ class UnavailableExecutionGateway implements RuntimeExecutionGateway {
     throw this.#unavailable();
   }
 
+  async summarizeKindUsage(_request: RuntimeKindUsageSummaryRequest): Promise<RuntimeUsageSummary> {
+    throw this.#unavailable();
+  }
+
   #unavailable(): RuntimeModuleError {
     return new RuntimeModuleError(
       'runtime_unavailable',
@@ -309,6 +322,18 @@ class UnavailableInstallationRegistry implements RuntimeInstallationRegistry {
   }
 
   async describe(_runtimeId: Uuid): Promise<RuntimeInstallation> {
+    throw this.#unavailable();
+  }
+
+  async syncDiscovered(_options?: RuntimeSyncOptions): Promise<RuntimeSyncResult> {
+    throw this.#unavailable();
+  }
+
+  async getPreferences(): Promise<Readonly<Record<string, Uuid>>> {
+    throw this.#unavailable();
+  }
+
+  async setPreferred(_kind: string, _runtimeId: Uuid): Promise<void> {
     throw this.#unavailable();
   }
 
@@ -406,22 +431,26 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
       };
     })
   );
-  const installations = store
-    ? new OpenCodeInstallationRegistry({
-        store,
-        oarAdapter,
-        interactiveTerminalAvailable: () => interactiveTerminalBackendAvailable,
-        ...(options.probeVersion === undefined ? {} : { probeVersion: options.probeVersion }),
-        ...(options.idFactory === undefined ? {} : { idFactory: options.idFactory }),
-        ...(options.clock === undefined ? {} : { now: options.clock })
-      })
-    : new UnavailableInstallationRegistry();
   const discovery =
     options.discovery ??
     new LocalRuntimeDiscovery({
       registeredInstallations: () => store?.listInstallations() ?? [],
       ...(options.clock === undefined ? {} : { now: options.clock })
     });
+  const installationsRegistry = store
+    ? new OpenCodeInstallationRegistry({
+        store,
+        discovery,
+        ...(options.authorizer === undefined ? {} : { authorizer: options.authorizer }),
+        oarAdapter,
+        interactiveTerminalAvailable: () => interactiveTerminalBackendAvailable,
+        ...(options.probeVersion === undefined ? {} : { probeVersion: options.probeVersion }),
+        ...(options.idFactory === undefined ? {} : { idFactory: options.idFactory }),
+        ...(options.clock === undefined ? {} : { now: options.clock })
+      })
+    : undefined;
+  const installations: RuntimeInstallationRegistry =
+    installationsRegistry ?? new UnavailableInstallationRegistry();
 
   let nativeSessions: RuntimeNativeSessionService = new UnavailableNativeSessionService();
   let portProvider: OarExecutionPortProvider | undefined;
@@ -576,6 +605,31 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
       ports: portProvider,
       dataRoot: options.dataRoot,
       authorizer: options.authorizer!,
+      ...(options.nativeHistoricalUsage === undefined
+        ? {}
+        : { nativeHistoricalUsage: options.nativeHistoricalUsage }),
+      ...(options.nativeDataDirectory === undefined
+        ? {}
+        : { nativeDataDirectory: options.nativeDataDirectory }),
+      ...(options.codexHomeDirectory === undefined
+        ? {}
+        : { codexHomeDirectory: options.codexHomeDirectory }),
+      ...(options.codexEnvironment === undefined
+        ? {}
+        : { codexEnvironment: options.codexEnvironment }),
+      ...(options.claudeConfigDirectory === undefined
+        ? {}
+        : { claudeConfigDirectory: options.claudeConfigDirectory }),
+      ...(options.claudeEnvironment === undefined
+        ? {}
+        : { claudeEnvironment: options.claudeEnvironment }),
+      ...(options.piAgentDirectory === undefined
+        ? {}
+        : { piAgentDirectory: options.piAgentDirectory }),
+      ...(options.piEnvironment === undefined ? {} : { piEnvironment: options.piEnvironment }),
+      ...(options.runtimeEnvironmentOverrides === undefined
+        ? {}
+        : { runtimeEnvironmentOverrides: options.runtimeEnvironmentOverrides }),
       ...(options.clock === undefined ? {} : { now: options.clock }),
       ...(options.idFactory === undefined ? {} : { idFactory: options.idFactory }),
       ...(options.maxActiveExecutions === undefined
@@ -670,9 +724,14 @@ export function createRuntimeModule(options: RuntimeModuleOptions = {}): Runtime
       closePromise ??= (async () => {
         let failure: unknown;
         try {
-          await (executionService?.dispose() ?? Promise.resolve());
+          await (installationsRegistry?.dispose() ?? Promise.resolve());
         } catch (error) {
           failure = error;
+        }
+        try {
+          await (executionService?.dispose() ?? Promise.resolve());
+        } catch (error) {
+          failure ??= error;
         }
         try {
           await interactiveTerminals.dispose();

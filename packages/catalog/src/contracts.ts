@@ -162,6 +162,8 @@ export interface CredentialSummary {
   readonly credentialId: Uuid;
   readonly alias: string;
   readonly usage?: CredentialUsage;
+  /** Optional provider identifier (e.g. 'anthropic', 'openai', 'openrouter') for model-provider credentials. */
+  readonly providerId?: string;
   readonly source: CredentialSource;
   readonly status: CredentialStatus;
   readonly version: number;
@@ -174,10 +176,14 @@ export interface CredentialSummary {
 export interface CredentialDraft {
   readonly alias?: string;
   readonly usage?: CredentialUsage;
+  /** Optional provider identifier (1-120 chars, /^[a-z0-9][a-z0-9._-]*$/); only for model-provider usage. */
+  readonly providerId?: string;
   readonly source?: CredentialSource;
   /** Accepted on create/rotate only; never stored in SQLite or returned in DTOs. */
   readonly secret?: string;
 }
+
+export type CreateCredentialInput = CredentialDraft;
 
 export interface CredentialReadContext {
   readonly actor: 'local-owner';

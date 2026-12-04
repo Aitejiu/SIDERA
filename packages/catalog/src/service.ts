@@ -97,7 +97,8 @@ const RUNTIME_CONFIG_DRAFT_KEYS = [
   'nativeDefaults'
 ] as const;
 const RESOURCE_DRAFT_KEYS = ['kind', 'name', 'description', 'ownership', 'configuration'] as const;
-const CREDENTIAL_DRAFT_KEYS = ['alias', 'usage', 'source', 'secret'] as const;
+const CREDENTIAL_DRAFT_KEYS = ['alias', 'usage', 'providerId', 'source', 'secret'] as const;
+const CREDENTIAL_PROVIDER_ID_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
 
 const RESOURCE_KINDS = new Set<ResourceKind>(['skill', 'mcp', 'integration', 'memory']);
 
@@ -1407,6 +1408,7 @@ export class SqliteCatalogService implements CatalogService {
       );
     }
     const usage = this.#readUsage(record.usage);
+    const providerId = this.#readProviderId(record.providerId, usage);
     const secret = record.secret === undefined ? undefined : readSecret(record.secret, 'secret');
     const credentialId = this.#idFactory();
     const ref: CredentialRef = { credentialId };
@@ -1417,6 +1419,7 @@ export class SqliteCatalogService implements CatalogService {
       const pending = this.#store.createCredential(credentialId, {
         alias,
         usage,
+        ...(providerId === undefined ? {} : { providerId }),
         source,
         status: 'pending'
       });
@@ -1432,7 +1435,13 @@ export class SqliteCatalogService implements CatalogService {
       const result = this.#applyCredentialState(
         credentialId,
         pending.version,
-        { alias, usage, source, status: 'active' },
+        {
+          alias,
+          usage,
+          ...(providerId === undefined ? {} : { providerId }),
+          source,
+          status: 'active'
+        },
         pending.version,
         true
       );
@@ -1461,6 +1470,7 @@ export class SqliteCatalogService implements CatalogService {
       const pendingResult = this.#store.updateCredential(id, expected, {
         alias: current.alias,
         usage: current.usage,
+        ...(current.providerId === undefined ? {} : { providerId: current.providerId }),
         source: current.source,
         status: 'pending',
         ...(current.replacesId === undefined ? {} : { replacesId: current.replacesId })
@@ -1486,6 +1496,7 @@ export class SqliteCatalogService implements CatalogService {
         {
           alias: current.alias,
           usage: current.usage,
+          ...(current.providerId === undefined ? {} : { providerId: current.providerId }),
           source: current.source,
           status: 'active',
           ...(current.replacesId === undefined ? {} : { replacesId: current.replacesId })
@@ -1513,6 +1524,7 @@ export class SqliteCatalogService implements CatalogService {
       const pendingResult = this.#store.updateCredential(id, expected, {
         alias: current.alias,
         usage: current.usage,
+        ...(current.providerId === undefined ? {} : { providerId: current.providerId }),
         source: current.source,
         status: 'pending',
         ...(current.replacesId === undefined ? {} : { replacesId: current.replacesId })
@@ -1538,6 +1550,7 @@ export class SqliteCatalogService implements CatalogService {
         {
           alias: current.alias,
           usage: current.usage,
+          ...(current.providerId === undefined ? {} : { providerId: current.providerId }),
           source: current.source,
           status: 'revoked',
           ...(current.replacesId === undefined ? {} : { replacesId: current.replacesId })
@@ -1578,6 +1591,7 @@ export class SqliteCatalogService implements CatalogService {
     fields: {
       alias: string;
       usage?: CredentialUsage;
+      providerId?: string;
       source: CredentialRecord['source'];
       status: CredentialRecord['status'];
       replacesId?: string;
@@ -1601,6 +1615,7 @@ export class SqliteCatalogService implements CatalogService {
       const result = this.#store.updateCredential(current.credentialId, current.version, {
         alias: current.alias,
         usage: current.usage,
+        ...(current.providerId === undefined ? {} : { providerId: current.providerId }),
         source: current.source,
         status: 'failed',
         failureCode,
@@ -1643,6 +1658,40 @@ export class SqliteCatalogService implements CatalogService {
     if (value === undefined) return 'model-provider';
     if (value === 'model-provider' || value === 'mcp') return value;
     invalid("'usage' must be 'model-provider' or 'mcp'.", { field: 'usage' });
+  }
+
+  #readProviderId(value: unknown, usage: CredentialUsage): string | undefined {
+    if (value === undefined) return undefined;
+    if (typeof value !== 'string') {
+      throw new CatalogModuleError(
+        'invalid_request',
+        "'providerId' must be a lowercase identifier (1-120 chars matching /^[a-z0-9][a-z0-9._-]*$/).",
+        'invalid_provider_id',
+        { field: 'providerId' }
+      );
+    }
+    const trimmed = value.trim();
+    if (
+      trimmed.length === 0 ||
+      trimmed.length > 120 ||
+      !CREDENTIAL_PROVIDER_ID_PATTERN.test(trimmed)
+    ) {
+      throw new CatalogModuleError(
+        'invalid_request',
+        "'providerId' must be 1-120 characters matching /^[a-z0-9][a-z0-9._-]*$/.",
+        'invalid_provider_id',
+        { field: 'providerId' }
+      );
+    }
+    if (usage === 'mcp') {
+      throw new CatalogModuleError(
+        'invalid_request',
+        "'providerId' is only supported for 'model-provider' credentials.",
+        'invalid_provider_id',
+        { field: 'providerId', usage }
+      );
+    }
+    return trimmed;
   }
 
   async #assertMcpCredentialBinding(
@@ -1702,6 +1751,7 @@ export class SqliteCatalogService implements CatalogService {
       credentialId: credential.credentialId,
       alias: credential.alias,
       usage: credential.usage,
+      ...(credential.providerId === undefined ? {} : { providerId: credential.providerId }),
       source: credential.source,
       status: credential.status,
       version: credential.version,

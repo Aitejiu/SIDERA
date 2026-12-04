@@ -1,6 +1,6 @@
 # 配置目录模块
 
-更新：2026-11-18（W08 A1 资源持久基础）。公共包 `@workbench/catalog`。
+更新：2026-12-04（RUX-1：凭据可选 `providerId` 元数据与迁移 `0004`）。公共包 `@workbench/catalog`。
 
 ## 所有权
 
@@ -16,7 +16,7 @@
   - 运行配置：`listRuntimeConfigs`、`getRuntimeConfig`、`createRuntimeConfig`、`updateRuntimeConfig`、`archiveRuntimeConfig`。
   - 资源：`listResources`、`getResource`、`createResource`、`updateResource`、`archiveResource`；`saveResourcePackage` 追加完整 Skill 包或严格 MCP 定义，`readResourcePackage` 读取精确修订的授权正文。普通摘要只带 ownership、manifest 或 MCP transport/enabled/digest 摘要。
   - 解析：`resolveExecution` 输出 `roleRef`、`runtimeConfig` 修订、解析快照的 `runtimeId`、`scopeId`（v1 为 roleId）、可序列化 settings、`configHash`、`fieldSources`、`runnable`、`missing`。默认按请求的历史 revision 解析；仅 `requireCurrentRoleRevision: true` opt-in 时，从当前 head 读取并要求 revision 仍在 head、未归档，再用同一次同步读取解析当前有效配置/安装；revision 已换为 `revision_conflict`，归档为 `role_archived`，未找到仍为 `role_not_found`。
-  - 凭据元数据：`listCredentials`、`getCredential`、`createCredential`、`setCredentialSecret`、`revokeCredential`；`usage` 固定为 `model-provider` 或 `mcp`，轮换/撤销不改变用途。
+  - 凭据元数据：`listCredentials`、`getCredential`、`createCredential`、`setCredentialSecret`、`revokeCredential`；`usage` 固定为 `model-provider` 或 `mcp`，可选 `providerId`（1–120 字符，匹配 `/^[a-z0-9][a-z0-9._-]*$/`，仅允许用于 `model-provider`，`mcp` 凭据拒绝非空 `providerId`），轮换、失败轮换与撤销均不可变保留 `usage` 与 `providerId`。
 - `CatalogModule.secrets: SecretReader`：先授权、再读元数据与 Keychain；`read` 返回字符串，`readWithVersion` 返回受控内部 `{credentialId, version, value}`，不开放 HTTP。未显式注入 authorizer 时默认 `DenyAll`；只有产品 composition 显式注入 `LocalOwnerSecretAuthorizer`。MCP purpose 还会核对捕获 roleRevision、精确 resourceRef、启用状态和定义中的 credentialId，拒绝先于 vault。
 - `catalogMigrations`：catalog 自有表的迁移语句；SQL 只在 catalog 内。
 - `CatalogModuleOptions.localCredentialSource`：宿主显式选择的本地来源 `macos_keychain` 或 `linux_secret_service`；省略保持旧 `macos_keychain` 默认。基础工厂不探测 OS/秘密。
@@ -28,14 +28,14 @@
 
 ## 存储
 
-`catalog` 模块自己的表（通过 server 注入的现有 SQLite 连接；schema version 2）：
+`catalog` 模块自己的表（通过 server 注入的现有 SQLite 连接；schema version 4）：
 
 - `catalog_roles` / `catalog_role_revisions`
 - `catalog_runtime_configs` / `catalog_runtime_config_revisions`
 - `catalog_resources` / `catalog_resource_revisions`：head ownership；revision body kind/JSON/digest、commitId、totalBytes/fileCount。
-- `catalog_credentials` / `catalog_credential_revisions`：immutable usage。
+- `catalog_credentials` / `catalog_credential_revisions`：immutable `usage` 与可选 `provider_id`。
 
-migration `0002-resource-packages-and-credential-usage` 只追加列；旧资源默认 shared 且无可信 body，旧凭据默认 `model-provider`。旧 path/hash 元数据仍可查看，但不会生成有效执行 pin。
+migration `0002-resource-packages-and-credential-usage`、`0003-runtime-config-auth-source` 与 `0004-credential-provider-id` 只追加列；旧资源默认 shared 且无可信 body，旧凭据默认 `model-provider` 且 `providerId: undefined`。旧 path/hash 元数据仍可查看，但不会生成有效执行 pin。
 
 server 只应用迁移和注入连接，不直接查询这些表。草稿允许缺少名称、指令、运行配置或模型，`missing` 明确列出；资源/运行配置引用在保存时校验存在性，避免悬挂引用。保存不探测安装、不读秘密、不启动模型。
 

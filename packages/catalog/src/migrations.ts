@@ -1,6 +1,6 @@
 import type { ModuleMigration } from './contracts.js';
 
-export const CATALOG_SCHEMA_VERSION = 3;
+export const CATALOG_SCHEMA_VERSION = 4;
 
 export const catalogMigrations: readonly ModuleMigration[] = [
   {
@@ -110,6 +110,13 @@ export const catalogMigrations: readonly ModuleMigration[] = [
     id: '0003-runtime-config-auth-source',
     statements: [
       `ALTER TABLE catalog_runtime_config_revisions ADD COLUMN auth_source TEXT;`
+    ]
+  },
+  {
+    id: '0004-credential-provider-id',
+    statements: [
+      `ALTER TABLE catalog_credentials ADD COLUMN provider_id TEXT;`,
+      `ALTER TABLE catalog_credential_revisions ADD COLUMN provider_id TEXT;`
     ]
   }
 ];
