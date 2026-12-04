@@ -37,6 +37,8 @@ import type {
   ChatRoleSwitchReceipt,
   ChatSummary,
   ChatTurnSnapshot,
+  ChatWorkspaceSummary,
+  ChatWorkspaceTreeResult,
   CredentialSummary,
   CredentialUsage,
   ExecutionSnapshot,
@@ -484,6 +486,23 @@ export const chatApi = {
       `/api/chats/${chatId}/directory-suggestions`,
       { signal }
     ),
+  getChatWorkspace: (chatId: string, signal?: AbortSignal) =>
+    request<ChatWorkspaceSummary>(
+      `/api/chats/${encodeURIComponent(chatId)}/workspace`,
+      { signal }
+    ),
+  getChatWorkspaceTree: (
+    chatId: string,
+    relativePath = '',
+    signal?: AbortSignal
+  ) => {
+    const query =
+      relativePath === '' ? '' : `?path=${encodeURIComponent(relativePath)}`;
+    return request<ChatWorkspaceTreeResult>(
+      `/api/chats/${encodeURIComponent(chatId)}/workspace/tree${query}`,
+      { signal }
+    );
+  },
   uploadAttachment: (
     chatId: string,
     input: { clientUploadId: string; filename: string; blob: Blob }

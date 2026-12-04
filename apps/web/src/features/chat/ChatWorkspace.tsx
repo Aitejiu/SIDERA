@@ -14,6 +14,8 @@ import {
   AlertCircle,
   Check,
   ChevronDown,
+  FolderTree,
+  GitBranch,
   LoaderCircle,
   MoreHorizontal,
   Pause,
@@ -23,7 +25,6 @@ import {
   Terminal,
   Trash2,
   Users,
-  Wrench,
   Zap
 } from 'lucide-react';
 
@@ -37,6 +38,9 @@ import {
 } from './attachmentStorage.js';
 import { ChatComposer } from './ChatComposer.js';
 import { ChatProjectTerminalDrawer } from './ChatProjectTerminalDrawer.js';
+import { ChatWorkspaceDrawer } from './ChatWorkspaceDrawer.js';
+import { appendWorkspacePathToDraft, type MountedSkillOption } from './slashCommands.js';
+import { TurnActivityTimeline } from './TurnActivityTimeline.js';
 import { TurnSnapshotPanel } from './TurnSnapshotPanel.js';
 import { ChatMarkdown, ChatCopyButton } from './ChatMarkdown.js';
 import type {
@@ -161,12 +165,15 @@ import type {
   ChatProjectRef,
   ChatRoleSwitchReceipt,
   ChatSummary,
+  ChatWorkspaceSummary,
   ExecutionSnapshot,
+  ResourceSummary,
   RoleSummary,
   RuntimeConfigSummary,
   RuntimeInstallation
 } from './types.js';
 import type { InteractiveTerminalSnapshot } from '../terminals/types.js';
+import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
 import { describeRuntimeImageCapability } from '../runtimes/runtimeCatalog.js';
 
 
@@ -364,6 +371,21 @@ function priorityReceiptMatches(
   );
 }
 
+const WORKSPACE_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function isWorkspaceUuid(value: string): boolean {
+  return WORKSPACE_UUID_RE.test(value);
+}
+
+function headerGitBranchLabel(git: NonNullable<ChatWorkspaceSummary['git']>): string {
+  if (git.branch !== null) return git.branch;
+  if (git.detached) {
+    return git.headShortSha ? `HEAD@${git.headShortSha}` : 'Detached HEAD';
+  }
+  return '初始分支';
+}
+
 interface ChatWorkspaceProps {
   readonly chat: ChatSummary;
   readonly role: RoleSummary | undefined;
@@ -371,8 +393,10 @@ interface ChatWorkspaceProps {
   readonly configs: readonly RuntimeConfigSummary[];
   readonly runtimes?: readonly RuntimeInstallation[];
   readonly runtimePreferences?: Readonly<Record<string, string>>;
+  readonly resources?: readonly ResourceSummary[];
   readonly onChatChanged: (chat: ChatSummary) => void;
   readonly onArchive: (chat: ChatSummary) => Promise<void>;
+  readonly onStartNewChat?: () => void;
   readonly onOpenTerminal?: (terminal: InteractiveTerminalSnapshot) => void;
   readonly onOpenRuntimes?: () => void;
   readonly onOpenRoleSettings?: (roleId: string) => void;
@@ -1199,6 +1223,8 @@ function ChatMessages({
   turns,
   role,
   roles = [],
+  configs = [],
+  runtimes = [],
   onApprove,
   onCheckApproval,
   onEditPending,
@@ -1216,6 +1242,8 @@ function ChatMessages({
   readonly turns: readonly ChatTurn[];
   readonly role: RoleSummary | undefined;
   readonly roles?: readonly RoleSummary[];
+  readonly configs?: readonly RuntimeConfigSummary[];
+  readonly runtimes?: readonly RuntimeInstallation[];
   readonly onApprove: (
     turn: ChatTurn,
     decision: 'once' | 'reject',
@@ -1358,6 +1386,14 @@ function ChatMessages({
             responsible === undefined
               ? undefined
               : roles.find((candidate) => candidate.roleId === responsible.roleId);
+          const turnConfig =
+            turnRole?.runtimeConfigId === undefined
+              ? undefined
+              : configs.find((candidate) => candidate.runtimeConfigId === turnRole.runtimeConfigId);
+          const turnRuntime =
+            turnConfig?.runtimeId === undefined
+              ? undefined
+              : runtimes.find((candidate) => candidate.runtimeId === turnConfig.runtimeId);
           const pending = turn.input.status === 'pending';
           const approvalIntents = assistant
             ? getApprovalReplyIntents(chat.chatId).filter(
@@ -1586,7 +1622,10 @@ function ChatMessages({
                 ) : null}
               </article>
 
-              {assistant ? (
+              {assistant ? (() => {
+                const turnSnapshot = executionModels[assistant.executionId];
+                const displayModel = turnSnapshot?.reportedModel ?? turnSnapshot?.requestedModel;
+                return (
                 <article className="turn turn--assistant" aria-label="助手回复">
                   <span
                     className="assistant-avatar"
@@ -1601,9 +1640,24 @@ function ChatMessages({
                   </span>
                   <div className="assistant-body">
                     <p className="assistant-role">
-                      {responsible === undefined
-                        ? '助手 · 历史未记录负责智能体'
-                        : `${turnRole?.name ?? '已记录智能体'} · r${responsible.roleRevision}`}
+                      {turnRuntime ? (
+                        <RuntimeBrandIcon
+                          kind={turnRuntime.kind}
+                          brand={turnRuntime.brand}
+                          size={14}
+                        />
+                      ) : null}
+                      <span>
+                        {responsible === undefined
+                          ? '助手 · 历史未记录负责智能体'
+                          : `${turnRole?.name ?? '已记录智能体'} · r${responsible.roleRevision}`}
+                      </span>
+                      {displayModel ? (
+                        <span className="assistant-role__model">
+                          {displayModel.providerId} / {displayModel.modelId}
+                          {displayModel.variant ? ` · ${displayModel.variant}` : ''}
+                        </span>
+                      ) : null}
                     </p>
                     {assistant.fromStreamGap ? (
                       <p className="stream-gap-note">
@@ -1611,6 +1665,12 @@ function ChatMessages({
                         已通过核对补全首次回复
                       </p>
                     ) : null}
+                    <TurnActivityTimeline
+                      trace={traceView ?? assistant.trace}
+                      reasoning={assistant.reasoning}
+                      isRunning={assistant.isRunning}
+                      hasReplyText={Boolean(assistant.text)}
+                    />
                     {assistant.text ? (
                       <ChatMarkdown source={assistant.text} />
                     ) : assistant.isRunning ? (
@@ -1618,44 +1678,6 @@ function ChatMessages({
                         <LoaderCircle size={15} className="spin" aria-hidden="true" />
                         正在生成…
                       </p>
-                    ) : null}
-
-                    {assistant.reasoning ? (
-                      <details className="activity-block">
-                        <summary>思考过程</summary>
-                        <pre>{assistant.reasoning}</pre>
-                      </details>
-                    ) : null}
-
-                    {traceView !== null && traceView.tools.length > 0 ? (
-                      <details className="activity-block">
-                        <summary>
-                          <Wrench size={14} aria-hidden="true" />
-                          工具活动 · {traceView.tools.length}
-                        </summary>
-                        <ul className="tool-list">
-                          {traceView.tools.slice(0, 6).map((tool) => (
-                            <li key={tool.toolCallId ?? tool.key}>
-                              <span>{tool.name}</span>
-                              <small>
-                                {tool.status === 'unknown'
-                                  ? '状态未知'
-                                  : tool.ok === true || tool.status === 'completed'
-                                    ? '成功'
-                                    : tool.ok === false || tool.status === 'failed'
-                                      ? '失败'
-                                      : '进行中'}
-                              </small>
-                            </li>
-                          ))}
-                          {traceView.tools.length > 6 ? (
-                            <li className="tool-list__more">
-                              <span>还有 {traceView.tools.length - 6} 个工具</span>
-                              <small>在「执行记录」中查看</small>
-                            </li>
-                          ) : null}
-                        </ul>
-                      </details>
                     ) : null}
 
                     {assistant !== null &&
@@ -1828,7 +1850,8 @@ function ChatMessages({
                     />
                   </div>
                 </article>
-              ) : null}
+                );
+              })() : null}
               </div>
             </Fragment>
           );
@@ -1881,22 +1904,59 @@ export function ChatWorkspace({
   configs,
   runtimes = [],
   runtimePreferences = {},
+  resources = [],
   onChatChanged,
   onArchive,
+  onStartNewChat,
   onOpenTerminal,
   onOpenRuntimes,
   onOpenRoleSettings
 }: ChatWorkspaceProps) {
   const [terminalDrawerOpen, setTerminalDrawerOpen] = useState(false);
   const terminalToggleRef = useRef<HTMLButtonElement | null>(null);
+  const [workspaceDrawerOpen, setWorkspaceDrawerOpen] = useState(false);
+  const [workspaceTab, setWorkspaceTab] = useState<'tree' | 'git'>('tree');
+  const [workspaceRefreshToken, setWorkspaceRefreshToken] = useState(0);
+  const workspaceToggleRef = useRef<HTMLButtonElement | null>(null);
+  const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   useEffect(() => {
     setTerminalDrawerOpen(false);
+    setWorkspaceDrawerOpen(false);
+    setWorkspaceTab('tree');
   }, [chat.chatId]);
   const activeRuntime = useMemo(() => {
     const config = configs.find((item) => item.runtimeConfigId === role?.runtimeConfigId);
     if (!config?.runtimeId) return undefined;
     return runtimes.find((item) => item.runtimeId === config.runtimeId);
   }, [configs, role?.runtimeConfigId, runtimes]);
+  const mountedSkills = useMemo<readonly MountedSkillOption[]>(() => {
+    if (!role || resources.length === 0) return [];
+    const resourcesCap = activeRuntime?.capabilities.resources;
+    const runtimeSupportsSkills =
+      activeRuntime === undefined ||
+      (resourcesCap?.status === 'supported' &&
+        resourcesCap.constraints?.mcpServerCredentialsRefused !== true);
+    if (!runtimeSupportsSkills) return [];
+
+    const byId = new Map(resources.map((item) => [item.resourceId, item]));
+    const seen = new Set<string>();
+    const result: MountedSkillOption[] = [];
+    for (const ref of role.resources) {
+      if (seen.has(ref.resourceId)) continue;
+      const resource = byId.get(ref.resourceId);
+      if (!resource || resource.archived) continue;
+      const isSkill =
+        resource.kind === 'skill' || resource.package?.format === 'workbench-skill-v1';
+      if (!isSkill) continue;
+      seen.add(ref.resourceId);
+      result.push({
+        resourceId: resource.resourceId,
+        name: resource.name,
+        description: resource.description
+      });
+    }
+    return result;
+  }, [activeRuntime, resources, role]);
   const imageCapabilityHint = useMemo(
     () => describeRuntimeImageCapability(activeRuntime),
     [activeRuntime]
@@ -2249,6 +2309,162 @@ export function ChatWorkspace({
     data.chat.currentExecutionId !== undefined &&
     currentState !== undefined &&
     ['preparing', 'waiting', 'running'].includes(currentState);
+  const [workspaceSummary, setWorkspaceSummary] = useState<ChatWorkspaceSummary | null>(null);
+  const [workspaceSummaryState, setWorkspaceSummaryState] = useState<
+    'idle' | 'loading' | 'ready' | 'error'
+  >('idle');
+  const [workspaceSummaryError, setWorkspaceSummaryError] = useState<string | null>(null);
+  const workspaceSummarySeqRef = useRef(0);
+  const workspaceSummaryAbortRef = useRef<AbortController | null>(null);
+  const workspaceLatestContextRef = useRef({
+    chatId: data.chat.chatId,
+    directory: data.chat.directory
+  });
+  workspaceLatestContextRef.current = {
+    chatId: data.chat.chatId,
+    directory: data.chat.directory
+  };
+  const prevRunningRef = useRef(running);
+
+  const fetchWorkspaceSummary = useCallback(async () => {
+    const targetChatId = data.chat.chatId;
+    const targetDir = data.chat.directory;
+    const seq = ++workspaceSummarySeqRef.current;
+    workspaceSummaryAbortRef.current?.abort();
+    workspaceSummaryAbortRef.current = null;
+
+    if (targetDir === undefined) {
+      setWorkspaceSummary({
+        chatId: targetChatId,
+        status: 'no_directory',
+        workspaceDirectory: null,
+        directoryName: null,
+        projectContextAuthorized: false,
+        isGitRepo: false,
+        git: null
+      });
+      setWorkspaceSummaryState('ready');
+      setWorkspaceSummaryError(null);
+      return;
+    }
+
+    if (!isWorkspaceUuid(targetChatId)) {
+      setWorkspaceSummary(null);
+      setWorkspaceSummaryState('idle');
+      setWorkspaceSummaryError(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    workspaceSummaryAbortRef.current = controller;
+    setWorkspaceSummaryState('loading');
+    setWorkspaceSummaryError(null);
+
+    try {
+      const result = await chatApi.getChatWorkspace(targetChatId, controller.signal);
+      if (
+        controller.signal.aborted ||
+        seq !== workspaceSummarySeqRef.current ||
+        result.chatId !== workspaceLatestContextRef.current.chatId ||
+        targetDir !== workspaceLatestContextRef.current.directory
+      ) {
+        return;
+      }
+      setWorkspaceSummary(result);
+      setWorkspaceSummaryState('ready');
+      setWorkspaceSummaryError(null);
+    } catch (error) {
+      if (
+        controller.signal.aborted ||
+        seq !== workspaceSummarySeqRef.current ||
+        targetChatId !== workspaceLatestContextRef.current.chatId
+      ) {
+        return;
+      }
+      setWorkspaceSummaryState('error');
+      setWorkspaceSummaryError(errorMessage(error));
+    } finally {
+      if (workspaceSummaryAbortRef.current === controller) {
+        workspaceSummaryAbortRef.current = null;
+      }
+    }
+  }, [data.chat.chatId, data.chat.directory]);
+
+  useEffect(() => {
+    void fetchWorkspaceSummary();
+    return () => {
+      workspaceSummaryAbortRef.current?.abort();
+    };
+  }, [fetchWorkspaceSummary]);
+
+  useEffect(() => {
+    const wasRunning = prevRunningRef.current;
+    prevRunningRef.current = running;
+    if (wasRunning && !running && data.chat.directory !== undefined) {
+      void fetchWorkspaceSummary();
+      setWorkspaceRefreshToken((count) => count + 1);
+    }
+  }, [data.chat.directory, fetchWorkspaceSummary, running]);
+
+  const handleRefreshWorkspace = useCallback(() => {
+    void fetchWorkspaceSummary();
+    setWorkspaceRefreshToken((count) => count + 1);
+  }, [fetchWorkspaceSummary]);
+
+  const closeWorkspaceDrawer = useCallback((restoreFocus = false) => {
+    setWorkspaceDrawerOpen(false);
+    if (restoreFocus) {
+      workspaceToggleRef.current?.focus();
+    }
+  }, []);
+
+  const insertPathFromDrawer = useCallback(
+    (relativePath: string) => {
+      const currentText = loadChatDraft(chat.chatId).text;
+      const nextText = appendWorkspacePathToDraft(currentText, relativePath);
+      const floor = getPendingSubmission(chat.chatId)?.draftRevision ?? 0;
+      const stored = updateChatDraft(chat.chatId, nextText, undefined, floor);
+      draftRevisionRef.current = stored.revision;
+      setDraft(nextText);
+      setDraftUnsaved(!isChatDraftPersisted(chat.chatId));
+      if (sendError) setSendError(null);
+      composerTextareaRef.current?.focus();
+    },
+    [chat.chatId, sendError]
+  );
+
+  const addProjectRefFromDrawer = useCallback(
+    (relativePath: string) => {
+      const current = loadChatDraft(chat.chatId);
+      if (current.projectRefs.length >= 20) return;
+      if (
+        current.projectRefs.some(
+          (ref) =>
+            ref.relativePath === relativePath &&
+            ref.lineStart === undefined &&
+            ref.lineEnd === undefined
+        )
+      ) {
+        return;
+      }
+      const nextRefs: readonly ChatProjectRef[] = [
+        ...current.projectRefs,
+        { relativePath }
+      ];
+      const floor = getPendingSubmission(chat.chatId)?.draftRevision ?? 0;
+      const stored = updateChatDraft(
+        chat.chatId,
+        current.text,
+        nextRefs,
+        floor
+      );
+      draftRevisionRef.current = stored.revision;
+      setDraftRefs(nextRefs);
+      setDraftUnsaved(!isChatDraftPersisted(chat.chatId));
+      if (sendError) setSendError(null);
+    },
+    [chat.chatId, sendError]
+  );
   const unknown = currentState === 'unknown' || timeline.hasUnknown;
   const archived = data.chat.status === 'archived';
   const activeTurn =
@@ -5506,6 +5722,31 @@ export function ChatWorkspace({
             <span>{thinkingLabel(data.chat, role, configs)}</span>
             <span>当前目录：{data.chat.directory ?? '未关联项目目录'}</span>
           </p>
+          {workspaceSummary?.isGitRepo && workspaceSummary.git ? (
+            <div className="chat-header__git" aria-label="Git 仓库状态">
+              <span className="chat-git-pill">
+                <GitBranch size={12} aria-hidden="true" />
+                {headerGitBranchLabel(workspaceSummary.git)}
+              </span>
+              {workspaceSummary.git.isWorktree ? (
+                <span
+                  className="chat-git-pill chat-git-pill--worktree"
+                  title={`独立 Git Worktree · 主仓库：${workspaceSummary.git.repoRoot}`}
+                >
+                  worktree
+                </span>
+              ) : null}
+              {!workspaceSummary.git.statusAvailable ? (
+                <span className="chat-git-pill chat-git-pill--muted">状态暂不可用</span>
+              ) : workspaceSummary.git.dirtySummary.total > 0 ? (
+                <span className="chat-git-pill chat-git-pill--dirty">
+                  {workspaceSummary.git.dirtySummary.total} 项变更
+                </span>
+              ) : (
+                <span className="chat-git-pill chat-git-pill--clean">工作区干净</span>
+              )}
+            </div>
+          ) : null}
           {renameError ? (
             <p className="chat-header__error" role="alert">
               {renameError}
@@ -5513,6 +5754,18 @@ export function ChatWorkspace({
           ) : null}
         </div>
         <div className="chat-header__actions">
+          <button
+            ref={workspaceToggleRef}
+            type="button"
+            className={`chat-terminal-trigger${workspaceDrawerOpen ? ' is-open' : ''}`}
+            aria-expanded={workspaceDrawerOpen}
+            aria-label="工作区文件"
+            title="打开或收起工作区文件树与 Git 变更抽屉"
+            onClick={() => setWorkspaceDrawerOpen((open) => !open)}
+          >
+            <FolderTree size={14} aria-hidden="true" />
+            <span>工作区文件</span>
+          </button>
           <button
             ref={terminalToggleRef}
             type="button"
@@ -5968,91 +6221,126 @@ export function ChatWorkspace({
         ) : null}
       </div>
 
-      <ChatMessages
-        chat={data.chat}
-        records={visibleRecords}
-        turns={timeline.turns}
-        role={role}
-        roles={roles}
-        onApprove={approve}
-        onCheckApproval={checkApproval}
-        onEditPending={editPending}
-        onWithdrawPending={withdrawPending}
-        onInterruptPending={interruptPending}
-        pendingBusy={pendingBusy}
-        checkingApprovalKey={checkingApprovalKey}
-        executionModels={executionModels}
-        interruptEligible={
-          activeTurn &&
-          pendingSubmission === null &&
-          priorityIntent === null &&
-          !priorityBusy &&
-          !selectedPriority &&
-          contextRestartIntent === null &&
-          !contextRestartBusy
-        }
-        priorityBusy={priorityBusy}
-        priorityCancellations={priorityCancellations}
-      />
+      <div
+        className={`chat-workspace-body${
+          workspaceDrawerOpen ? ' chat-workspace-body--drawer-open' : ''
+        }`}
+      >
+        <div className="chat-workspace-main">
+          <ChatMessages
+            chat={data.chat}
+            records={visibleRecords}
+            turns={timeline.turns}
+            role={role}
+            roles={roles}
+            configs={configs}
+            runtimes={runtimes}
+            onApprove={approve}
+            onCheckApproval={checkApproval}
+            onEditPending={editPending}
+            onWithdrawPending={withdrawPending}
+            onInterruptPending={interruptPending}
+            pendingBusy={pendingBusy}
+            checkingApprovalKey={checkingApprovalKey}
+            executionModels={executionModels}
+            interruptEligible={
+              activeTurn &&
+              pendingSubmission === null &&
+              priorityIntent === null &&
+              !priorityBusy &&
+              !selectedPriority &&
+              contextRestartIntent === null &&
+              !contextRestartBusy
+            }
+            priorityBusy={priorityBusy}
+            priorityCancellations={priorityCancellations}
+          />
 
-      <ChatComposer
-        value={draft}
-        onChange={updateDraft}
-        projectRefs={draftRefs}
-        onProjectRefsChange={updateProjectRefs}
-        projectContext={projectContext}
-        directorySuggestions={directorySuggestions}
-        directorySuggestionsState={directorySuggestionsState}
-        directorySuggestionContext={directorySuggestionContext}
-        onRequestDirectorySuggestions={() => void requestDirectorySuggestions()}
-        onCloseDirectorySuggestions={closeDirectorySuggestions}
-        draftUnsaved={draftUnsaved}
-        attachments={draftAttachments}
-        onFiles={addFiles}
-        onRemoveAttachment={removeAttachment}
-        onCheckAttachment={checkAttachment}
-        onRetryAttachment={retryAttachment}
-        onSend={send}
-        onSendOrdinary={sendOrdinary}
-        onInterruptAndSend={interruptDraft}
-        onStop={stop}
-        sending={sending || localCommandBusy}
-        interrupting={priorityBusy || (sending && priorityIntent !== null)}
-        stopping={stopping}
-        running={running}
-        interruptEligible={
-          activeTurn &&
-          pendingSubmission === null &&
-          priorityIntent === null &&
-          !archived &&
-          !selectedPriority &&
-          contextRestartIntent === null &&
-          !contextRestartBusy
-        }
-        disabled={archived}
-        error={sendError}
-        blockedReason={
-          contextRestartBusy || contextRestartIntent
-            ? contextRestartIntent?.phase === 'submitting'
-              ? '正在重新开始上下文，普通消息和继续队列暂不可用；草稿、本机命令和只读核对仍可用'
-              : '重新开始上下文待核对，普通消息和继续队列暂不可用；草稿、本机命令和只读核对仍可用'
-            : roleSwitchIntent
-              ? roleSwitchIntent.phase === 'submitting' && roleSwitchBusy
-                ? '正在更换智能体，普通消息暂不能发送；草稿和本机命令仍可用'
-                : '更换智能体待核对，普通消息和模型/思考设置暂不可用；草稿和本机命令仍可用'
-              : pendingSubmission
-                ? pendingSubmission.phase === 'submitting'
-                  ? '原提交仍在处理中，请等待结果'
-                  : '上次发送结果未确认，请先核对原提交'
-                : null
-        }
-        roleName={role?.name ?? '这个角色'}
-        imageHint={imageCapabilityHint}
-        allowLocalCommandsWhileBlocked={
-          (roleSwitchIntent !== null || contextRestartIntent !== null) &&
-          pendingSubmission === null
-        }
-      />
+          <ChatComposer
+            value={draft}
+            onChange={updateDraft}
+            projectRefs={draftRefs}
+            onProjectRefsChange={updateProjectRefs}
+            projectContext={projectContext}
+            mountedSkills={mountedSkills}
+            onOpenSettings={
+              roleSwitchIntent === null && !roleSwitchBusy
+                ? () => setSettingsOpen(true)
+                : undefined
+            }
+            onStartNewChat={onStartNewChat}
+            externalTextareaRef={composerTextareaRef}
+            directorySuggestions={directorySuggestions}
+            directorySuggestionsState={directorySuggestionsState}
+            directorySuggestionContext={directorySuggestionContext}
+            onRequestDirectorySuggestions={() => void requestDirectorySuggestions()}
+            onCloseDirectorySuggestions={closeDirectorySuggestions}
+            draftUnsaved={draftUnsaved}
+            attachments={draftAttachments}
+            onFiles={addFiles}
+            onRemoveAttachment={removeAttachment}
+            onCheckAttachment={checkAttachment}
+            onRetryAttachment={retryAttachment}
+            onSend={send}
+            onSendOrdinary={sendOrdinary}
+            onInterruptAndSend={interruptDraft}
+            onStop={stop}
+            sending={sending || localCommandBusy}
+            interrupting={priorityBusy || (sending && priorityIntent !== null)}
+            stopping={stopping}
+            running={running}
+            interruptEligible={
+              activeTurn &&
+              pendingSubmission === null &&
+              priorityIntent === null &&
+              !archived &&
+              !selectedPriority &&
+              contextRestartIntent === null &&
+              !contextRestartBusy
+            }
+            disabled={archived}
+            error={sendError}
+            blockedReason={
+              contextRestartBusy || contextRestartIntent
+                ? contextRestartIntent?.phase === 'submitting'
+                  ? '正在重新开始上下文，普通消息和继续队列暂不可用；草稿、本机命令和只读核对仍可用'
+                  : '重新开始上下文待核对，普通消息和继续队列暂不可用；草稿、本机命令和只读核对仍可用'
+                : roleSwitchIntent
+                  ? roleSwitchIntent.phase === 'submitting' && roleSwitchBusy
+                    ? '正在更换智能体，普通消息暂不能发送；草稿和本机命令仍可用'
+                    : '更换智能体待核对，普通消息和模型/思考设置暂不可用；草稿和本机命令仍可用'
+                  : pendingSubmission
+                    ? pendingSubmission.phase === 'submitting'
+                      ? '原提交仍在处理中，请等待结果'
+                      : '上次发送结果未确认，请先核对原提交'
+                    : null
+            }
+            roleName={role?.name ?? '这个角色'}
+            imageHint={imageCapabilityHint}
+            allowLocalCommandsWhileBlocked={
+              (roleSwitchIntent !== null || contextRestartIntent !== null) &&
+              pendingSubmission === null
+            }
+          />
+        </div>
+
+        <ChatWorkspaceDrawer
+          chatId={data.chat.chatId}
+          chatDirectory={data.chat.directory}
+          workspaceSummary={workspaceSummary}
+          summaryState={workspaceSummaryState}
+          summaryError={workspaceSummaryError}
+          open={workspaceDrawerOpen}
+          activeTab={workspaceTab}
+          onTabChange={setWorkspaceTab}
+          onRefresh={handleRefreshWorkspace}
+          refreshToken={workspaceRefreshToken}
+          projectRefs={draftRefs}
+          onInsertPath={insertPathFromDrawer}
+          onAddProjectRef={addProjectRefFromDrawer}
+          onClose={closeWorkspaceDrawer}
+        />
+      </div>
 
       {rolePickerOpen ? (
         <ChatRolePicker

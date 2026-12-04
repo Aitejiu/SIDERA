@@ -1143,8 +1143,14 @@ export function App() {
           configs={configs}
           runtimes={runtimes}
           runtimePreferences={runtimePreferences}
+          resources={resources}
           onChatChanged={handleChatChanged}
           onArchive={handleArchive}
+          onStartNewChat={
+            activeChat.roleId
+              ? () => handleChatWithRole(activeChat.roleId)
+              : handleNewChat
+          }
           onOpenTerminal={(terminal) =>
             openObject('terminal', terminal.terminalId, formatTerminalTitle(terminal))
           }

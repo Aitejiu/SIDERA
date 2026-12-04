@@ -1,0 +1,409 @@
+/**
+ * Pure, dependency-free tool classification and turn activity summary selector.
+ * Shared across CWUX turn timeline and future TWUX project worktree status cards.
+ */
+import type { TracePreview, TraceTool, TraceToolStatus } from './trace.js';
+
+export type ToolActivityCategory =
+  | 'read'
+  | 'edit'
+  | 'search'
+  | 'command'
+  | 'skill'
+  | 'mcp'
+  | 'web'
+  | 'subagent'
+  | 'other';
+
+export interface SemanticToolStep {
+  readonly key: string;
+  readonly tool: TraceTool;
+  readonly category: ToolActivityCategory;
+  readonly categoryLabel: string;
+  readonly headline: string;
+  readonly detailTarget: string | null;
+  readonly rawName: string;
+  readonly status: TraceToolStatus;
+}
+
+export interface TurnActivitySummary {
+  readonly hasActivity: boolean;
+  readonly hasReasoning: boolean;
+  readonly steps: readonly SemanticToolStep[];
+  readonly countsByCategory: Readonly<Record<ToolActivityCategory, number>>;
+  readonly completedCount: number;
+  readonly failedCount: number;
+  readonly unknownCount: number;
+  readonly inProgressCount: number;
+  readonly activeHeadline: string | null;
+  readonly settledSummaryLabel: string;
+}
+
+const CATEGORY_ORDER: readonly ToolActivityCategory[] = [
+  'read',
+  'edit',
+  'search',
+  'command',
+  'skill',
+  'mcp',
+  'web',
+  'subagent',
+  'other'
+];
+
+const CATEGORY_LABELS: Readonly<Record<ToolActivityCategory, string>> = {
+  read: '读取',
+  edit: '编辑',
+  search: '搜索',
+  command: '命令',
+  skill: '技能',
+  mcp: 'MCP',
+  web: '网页',
+  subagent: '子任务',
+  other: '工具'
+};
+
+const READ_TOOLS = new Set(['read', 'read_file', 'view_file', 'view_file_outline', 'view_code_item']);
+const EDIT_TOOLS = new Set([
+  'edit',
+  'edit_file',
+  'write',
+  'write_file',
+  'create_file',
+  'multi_edit',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'write_to_file',
+  'apply_patch',
+  'apply_diff',
+  'str_replace_editor',
+  'patch',
+  'filechange',
+  'file_edit'
+]);
+const SEARCH_TOOLS = new Set([
+  'grep',
+  'search',
+  'glob',
+  'find_by_name',
+  'grep_search',
+  'codebase_search',
+  'ls',
+  'list_dir',
+  'find'
+]);
+const COMMAND_TOOLS = new Set([
+  'bash',
+  'run_command',
+  'shell',
+  'exec_command',
+  'execute_command',
+  'execute_shell',
+  'run_shell_command',
+  'commandexecution',
+  'terminal'
+]);
+const WEB_TOOLS = new Set([
+  'web_search',
+  'search_web',
+  'websearch',
+  'web_fetch',
+  'webfetch',
+  'read_url_content',
+  'fetch_url'
+]);
+const SUBAGENT_TOOLS = new Set([
+  'task',
+  'invoke_subagent',
+  'spawn_agent',
+  'collabtoolcall',
+  'subagent',
+  'delegate'
+]);
+
+function nonEmptyString(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function firstStringField(
+  obj: Readonly<Record<string, unknown>>,
+  keys: readonly string[]
+): string | null {
+  for (const key of keys) {
+    const val = nonEmptyString(obj[key]);
+    if (val !== null) return val;
+  }
+  return null;
+}
+
+function parseInputFields(preview: TracePreview): Readonly<Record<string, string>> {
+  const raw = preview.text;
+  if (raw === null || raw.trim() === '') return {};
+
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const rec = parsed as Readonly<Record<string, unknown>>;
+      const out: Record<string, string> = {};
+      const path = firstStringField(rec, [
+        'file_path',
+        'path',
+        'Path',
+        'target_file',
+        'TargetFile',
+        'file',
+        'directory',
+        'DirectoryPath',
+        'SearchDirectory'
+      ]);
+      const command = firstStringField(rec, ['command', 'CommandLine', 'cmd']);
+      const query = firstStringField(rec, ['pattern', 'query', 'Query', 'regex', 'glob']);
+      const url = firstStringField(rec, ['url', 'Url']);
+      const skill = firstStringField(rec, ['skill', 'skillName', 'name']);
+      if (path !== null) out.path = path;
+      if (command !== null) out.command = command;
+      if (query !== null) out.query = query;
+      if (url !== null) out.url = url;
+      if (skill !== null) out.skill = skill;
+      return out;
+    }
+  } catch {
+    // Input preview may be truncated JSON (`…[truncated]`); fall back cleanly below.
+  }
+
+  const out: Record<string, string> = {};
+  const fallbackKeys: readonly (readonly [string, string])[] = [
+    ['file_path', 'path'],
+    ['path', 'path'],
+    ['Path', 'path'],
+    ['TargetFile', 'path'],
+    ['command', 'command'],
+    ['CommandLine', 'command'],
+    ['cmd', 'command'],
+    ['pattern', 'query'],
+    ['query', 'query'],
+    ['Query', 'query'],
+    ['url', 'url'],
+    ['skill', 'skill'],
+    ['name', 'skill']
+  ];
+  for (const [jsonKey, targetKey] of fallbackKeys) {
+    if (out[targetKey] !== undefined) continue;
+    const match = new RegExp(`"${jsonKey}"\\s*:\\s*"([^"\\\\]*(?:\\\\.[^"\\\\]*)*)"`).exec(raw);
+    if (match?.[1]) {
+      const cleaned = match[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\').trim();
+      if (cleaned.length > 0) out[targetKey] = cleaned;
+    }
+  }
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+    out.rawText = trimmed;
+  }
+  return out;
+}
+
+function basenameOf(rawPath: string): string {
+  const parts = rawPath.split(/[/\\]+/).filter(Boolean);
+  return parts.at(-1) ?? rawPath;
+}
+
+function truncateText(text: string, maxChars = 48): string {
+  return text.length <= maxChars ? text : `${text.slice(0, maxChars - 1)}…`;
+}
+
+function compactCommandHeadline(command: string): string {
+  const firstLine = command.split(/\r?\n/, 1)[0]?.trim() ?? command;
+  const shellUnwrapped = /^\/(?:bin|usr\/bin)\/(?:z|ba)?sh\s+-(?:l?c)\s+(['"])(.+)\1$/.exec(firstLine);
+  return truncateText((shellUnwrapped?.[2] ?? firstLine).trim(), 48);
+}
+
+function compactUrlTarget(urlOrQuery: string): string {
+  try {
+    const parsed = new URL(urlOrQuery);
+    return parsed.hostname || truncateText(urlOrQuery, 40);
+  } catch {
+    return truncateText(urlOrQuery, 40);
+  }
+}
+
+function stripNamespacePrefix(rawName: string): string {
+  const colonIdx = rawName.lastIndexOf(':');
+  const dotIdx = rawName.lastIndexOf('.');
+  const cut = Math.max(colonIdx, dotIdx);
+  return cut >= 0 && cut < rawName.length - 1 ? rawName.slice(cut + 1) : rawName;
+}
+
+function classifySingleTool(tool: TraceTool): SemanticToolStep {
+  const rawName = tool.name.trim() || 'tool';
+  const lower = rawName.toLowerCase();
+  const shortLower = stripNamespacePrefix(rawName).toLowerCase();
+  const fields = parseInputFields(tool.input);
+
+  let category: ToolActivityCategory;
+  let headline: string;
+  let detailTarget: string | null = null;
+
+  if (
+    lower.startsWith('workbench_skills__') ||
+    shortLower === 'skill' ||
+    shortLower === 'load_skill' ||
+    shortLower === 'read_role_skill' ||
+    shortLower === 'list_role_skills'
+  ) {
+    category = 'skill';
+    if (shortLower === 'list_role_skills') {
+      headline = '查看已挂载技能';
+      detailTarget = null;
+    } else {
+      const skillName = lower.startsWith('workbench_skills__')
+        ? rawName.slice('workbench_skills__'.length)
+        : (fields.skill ?? rawName);
+      headline = `调用技能 ${truncateText(skillName, 36)}`;
+      detailTarget = skillName;
+    }
+  } else if (lower.startsWith('mcp__') || shortLower === 'mcptoolcall') {
+    category = 'mcp';
+    const mcpParts = lower.startsWith('mcp__')
+      ? rawName.slice('mcp__'.length).split('__').filter(Boolean)
+      : [];
+    const display =
+      mcpParts.length >= 2
+        ? `${mcpParts[0]}/${mcpParts.slice(1).join('_')}`
+        : lower.startsWith('mcp__')
+          ? rawName.slice('mcp__'.length)
+          : (fields.skill ?? fields.path ?? fields.command ?? (fields.rawText ? truncateText(fields.rawText, 40) : 'MCP 工具'));
+    headline = `调用 MCP ${truncateText(display, 40)}`;
+    detailTarget = display;
+  } else if (WEB_TOOLS.has(shortLower)) {
+    category = 'web';
+    const rawTarget = fields.query ?? fields.url ?? (fields.rawText && !fields.rawText.includes('\n') ? fields.rawText : undefined);
+    const summaryTarget =
+      rawTarget !== undefined ? (fields.url !== undefined ? compactUrlTarget(rawTarget) : truncateText(rawTarget, 40)) : null;
+    headline = summaryTarget ? `检索网页 ${summaryTarget}` : '检索网页';
+    detailTarget = fields.url ?? fields.query ?? fields.rawText ?? null;
+  } else if (READ_TOOLS.has(shortLower)) {
+    category = 'read';
+    detailTarget = fields.path ?? (fields.rawText && !fields.rawText.includes('\n') ? fields.rawText : null);
+    headline = detailTarget ? `读取 ${truncateText(basenameOf(detailTarget), 40)}` : '读取文件';
+  } else if (EDIT_TOOLS.has(shortLower)) {
+    category = 'edit';
+    detailTarget = fields.path ?? (fields.rawText && !fields.rawText.includes('\n') ? fields.rawText : null);
+    headline = detailTarget ? `编辑 ${truncateText(basenameOf(detailTarget), 40)}` : '编辑文件';
+  } else if (SEARCH_TOOLS.has(shortLower)) {
+    category = 'search';
+    const target = fields.query ?? fields.path ?? (fields.rawText && !fields.rawText.includes('\n') ? fields.rawText : null);
+    detailTarget = target;
+    headline = target ? `搜索 ${truncateText(target, 40)}` : '检索工作区';
+  } else if (COMMAND_TOOLS.has(shortLower)) {
+    category = 'command';
+    const rawCmd = fields.command ?? fields.rawText ?? null;
+    const cmd = rawCmd ? compactCommandHeadline(rawCmd) : null;
+    detailTarget = rawCmd;
+    headline = cmd ? `运行 ${cmd}` : '运行命令';
+  } else if (SUBAGENT_TOOLS.has(shortLower)) {
+    category = 'subagent';
+    detailTarget = fields.skill ?? fields.query ?? fields.rawText ?? null;
+    headline = '委派子任务';
+  } else {
+    category = 'other';
+    detailTarget = fields.path ?? fields.command ?? fields.query ?? null;
+    headline = `调用 ${truncateText(rawName, 40)}`;
+  }
+
+  return {
+    key: tool.toolCallId ?? tool.key,
+    tool,
+    category,
+    categoryLabel: CATEGORY_LABELS[category],
+    headline,
+    detailTarget,
+    rawName,
+    status: tool.status
+  };
+}
+
+export function summarizeTurnActivity(input: {
+  readonly tools: readonly TraceTool[];
+  readonly reasoning: string;
+  readonly isRunning: boolean;
+  readonly hasReplyText?: boolean;
+}): TurnActivitySummary {
+  const hasReasoning = input.reasoning.trim().length > 0;
+  const steps = input.tools.map(classifySingleTool);
+
+  const countsByCategory: Record<ToolActivityCategory, number> = {
+    read: 0,
+    edit: 0,
+    search: 0,
+    command: 0,
+    skill: 0,
+    mcp: 0,
+    web: 0,
+    subagent: 0,
+    other: 0
+  };
+  let completedCount = 0;
+  let failedCount = 0;
+  let unknownCount = 0;
+  let inProgressCount = 0;
+
+  for (const step of steps) {
+    countsByCategory[step.category] += 1;
+    if (step.status === 'completed') {
+      completedCount += 1;
+    } else if (step.status === 'failed') {
+      failedCount += 1;
+    } else if (step.status === 'unknown') {
+      unknownCount += 1;
+    } else {
+      inProgressCount += 1;
+    }
+  }
+
+  const hasActivity = hasReasoning || steps.length > 0;
+
+  let activeHeadline: string | null = null;
+  if (input.isRunning) {
+    let activeStep: SemanticToolStep | undefined;
+    for (let i = steps.length - 1; i >= 0; i -= 1) {
+      const candidate = steps[i];
+      if (candidate && (candidate.status === 'in_progress' || candidate.status === 'pending')) {
+        activeStep = candidate;
+        break;
+      }
+    }
+    if (activeStep !== undefined) {
+      activeHeadline = `正在${activeStep.headline}…`;
+    } else if (hasReasoning && !input.hasReplyText) {
+      activeHeadline = '正在思考…';
+    } else {
+      activeHeadline = '正在生成回复…';
+    }
+  }
+
+  const parts: string[] = [];
+  if (hasReasoning) {
+    parts.push('已思考');
+  }
+  if (steps.length > 0) {
+    const breakdown = CATEGORY_ORDER.filter((cat) => countsByCategory[cat] > 0).map(
+      (cat) => `${CATEGORY_LABELS[cat]} ${countsByCategory[cat]}`
+    );
+    parts.push(`执行了 ${steps.length} 个步骤（${breakdown.join(' · ')}）`);
+  }
+
+  return {
+    hasActivity,
+    hasReasoning,
+    steps,
+    countsByCategory,
+    completedCount,
+    failedCount,
+    unknownCount,
+    inProgressCount,
+    activeHeadline,
+    settledSummaryLabel: parts.join(' · ')
+  };
+}

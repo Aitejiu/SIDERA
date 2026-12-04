@@ -199,6 +199,15 @@ beforeEach(() => {
     hasMore: false
   }));
   vi.spyOn(chatApi, 'getProjectContext').mockResolvedValue({ authorized: false });
+  vi.spyOn(chatApi, 'getChatWorkspace').mockResolvedValue({
+    chatId,
+    status: 'ready',
+    workspaceDirectory: '/tmp/work',
+    directoryName: 'work',
+    projectContextAuthorized: false,
+    isGitRepo: false,
+    git: null
+  });
   vi.spyOn(chatApi, 'restartContext').mockImplementation(async (id, request) => {
     restartCalls.push({ chatId: id, request });
     return receipt();

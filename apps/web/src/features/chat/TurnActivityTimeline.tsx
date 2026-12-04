@@ -1,0 +1,272 @@
+import { useId, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  FileText,
+  GitBranch,
+  Globe,
+  LoaderCircle,
+  Pencil,
+  Plug,
+  Search,
+  Sparkles,
+  Terminal,
+  Wrench
+} from 'lucide-react';
+
+import {
+  summarizeTurnActivity,
+  type SemanticToolStep,
+  type ToolActivityCategory
+} from './activitySummary.js';
+import { ChatCopyButton } from './ChatCopyButton.js';
+import type { ExecutionTrace, TracePreview, TraceToolStatus } from './trace.js';
+
+interface TurnActivityTimelineProps {
+  readonly trace: ExecutionTrace;
+  readonly reasoning: string;
+  readonly isRunning: boolean;
+  readonly hasReplyText: boolean;
+}
+
+function previewStateLabel(state: TracePreview['state']): string {
+  switch (state) {
+    case 'available':
+      return '可用';
+    case 'truncated':
+      return '已截断';
+    case 'omitted':
+      return '已省略';
+    case 'redacted':
+      return '已脱敏';
+    default:
+      return '未提供';
+  }
+}
+
+function stepStatusLabel(status: TraceToolStatus): string {
+  switch (status) {
+    case 'completed':
+      return '成功';
+    case 'failed':
+      return '失败';
+    case 'in_progress':
+      return '进行中';
+    case 'pending':
+      return '等待中';
+    default:
+      return '状态未知';
+  }
+}
+
+function CategoryIcon({ category }: { readonly category: ToolActivityCategory }) {
+  switch (category) {
+    case 'read':
+      return <FileText size={13} aria-hidden="true" />;
+    case 'edit':
+      return <Pencil size={13} aria-hidden="true" />;
+    case 'search':
+      return <Search size={13} aria-hidden="true" />;
+    case 'command':
+      return <Terminal size={13} aria-hidden="true" />;
+    case 'skill':
+      return <Sparkles size={13} aria-hidden="true" />;
+    case 'mcp':
+      return <Plug size={13} aria-hidden="true" />;
+    case 'web':
+      return <Globe size={13} aria-hidden="true" />;
+    case 'subagent':
+      return <GitBranch size={13} aria-hidden="true" />;
+    default:
+      return <Wrench size={13} aria-hidden="true" />;
+  }
+}
+
+function StepPreviewBlock({
+  label,
+  preview
+}: {
+  readonly label: string;
+  readonly preview: TracePreview;
+}) {
+  return (
+    <div className="turn-activity__preview">
+      <div className="turn-activity__preview-head">
+        <span>{label}</span>
+        <span className="turn-activity__preview-state">{previewStateLabel(preview.state)}</span>
+        {preview.format === 'json' && preview.state === 'available' ? (
+          <span className="turn-activity__preview-format">JSON</span>
+        ) : null}
+        {preview.text !== null ? <ChatCopyButton source={preview.text} kind="code" label="复制" /> : null}
+      </div>
+      {preview.text === null ? (
+        <p className="turn-activity__preview-empty">
+          {preview.state === 'omitted'
+            ? `内容已省略${preview.reason === 'content_limit_exceeded' ? '（超出展示限制）' : ''}`
+            : preview.state === 'redacted'
+              ? '内容已脱敏'
+              : '未提供'}
+        </p>
+      ) : (
+        <pre className="turn-activity__preview-pre">{preview.text}</pre>
+      )}
+    </div>
+  );
+}
+
+function StepRow({ step }: { readonly step: SemanticToolStep }) {
+  const [stepOpen, setStepOpen] = useState(false);
+  const detailId = useId();
+  const { tool } = step;
+
+  return (
+    <li className={`turn-activity__step turn-activity__step--${step.status}`}>
+      <div className="turn-activity__step-node" aria-hidden="true">
+        {step.status === 'in_progress' || step.status === 'pending' ? (
+          <LoaderCircle size={12} className="spin" />
+        ) : step.status === 'failed' ? (
+          <AlertTriangle size={12} />
+        ) : step.status === 'completed' ? (
+          <Check size={12} />
+        ) : (
+          <CategoryIcon category={step.category} />
+        )}
+      </div>
+      <div className="turn-activity__step-main">
+        <button
+          type="button"
+          className="turn-activity__step-toggle"
+          aria-expanded={stepOpen}
+          aria-controls={detailId}
+          onClick={() => setStepOpen((open) => !open)}
+        >
+          <span className="turn-activity__step-cat" aria-hidden="true">
+            <CategoryIcon category={step.category} />
+          </span>
+          <span className="turn-activity__step-headline" title={step.detailTarget ?? step.headline}>
+            {step.headline}
+          </span>
+          <code className="turn-activity__step-raw">{step.rawName}</code>
+          <span className={`turn-activity__step-status turn-activity__step-status--${step.status}`}>
+            {stepStatusLabel(step.status)}
+          </span>
+          {stepOpen ? (
+            <ChevronDown size={13} aria-hidden="true" />
+          ) : (
+            <ChevronRight size={13} aria-hidden="true" />
+          )}
+        </button>
+        {stepOpen ? (
+          <div id={detailId} className="turn-activity__step-detail">
+            {tool.startMissing ? (
+              <p className="turn-activity__note">开始记录缺失；仅展示已持久化的结果片段。</p>
+            ) : null}
+            {tool.resultMissing ? (
+              <p className="turn-activity__note">结果尚未提供；状态仅反映已观察记录。</p>
+            ) : null}
+            <StepPreviewBlock label="输入参数" preview={tool.input} />
+            <StepPreviewBlock label="输出结果" preview={tool.output} />
+            {tool.error.state !== 'missing' || step.status === 'failed' ? (
+              <StepPreviewBlock label="错误信息" preview={tool.error} />
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    </li>
+  );
+}
+
+export function TurnActivityTimeline({
+  trace,
+  reasoning,
+  isRunning,
+  hasReplyText
+}: TurnActivityTimelineProps) {
+  const [expanded, setExpanded] = useState(false);
+  const panelId = useId();
+  const summary = useMemo(
+    () =>
+      summarizeTurnActivity({
+        tools: trace.tools,
+        reasoning,
+        isRunning,
+        hasReplyText
+      }),
+    [trace.tools, reasoning, isRunning, hasReplyText]
+  );
+
+  if (!summary.hasActivity) return null;
+
+  return (
+    <div
+      className={`turn-activity${isRunning ? ' is-running' : ''}${
+        summary.failedCount > 0 ? ' has-failed' : ''
+      }${summary.unknownCount > 0 ? ' has-unknown' : ''}`}
+    >
+      <button
+        type="button"
+        className="turn-activity__trigger"
+        aria-expanded={expanded}
+        aria-controls={panelId}
+        onClick={() => setExpanded((open) => !open)}
+      >
+        <span className="turn-activity__lead">
+          {isRunning ? (
+            <LoaderCircle size={14} className="spin" aria-hidden="true" />
+          ) : expanded ? (
+            <ChevronDown size={14} aria-hidden="true" />
+          ) : (
+            <ChevronRight size={14} aria-hidden="true" />
+          )}
+          <span className="turn-activity__summary-text">
+            {isRunning
+              ? (summary.activeHeadline ?? '正在生成回复…')
+              : summary.settledSummaryLabel}
+          </span>
+        </span>
+        <span className="turn-activity__badges">
+          {isRunning && summary.steps.length > 0 ? (
+            <span className="turn-activity__badge">
+              {summary.completedCount}/{summary.steps.length} 步
+            </span>
+          ) : null}
+          {summary.failedCount > 0 ? (
+            <span className="turn-activity__badge turn-activity__badge--failed">
+              <AlertTriangle size={12} aria-hidden="true" />
+              含 {summary.failedCount} 项失败
+            </span>
+          ) : null}
+          {summary.unknownCount > 0 ? (
+            <span className="turn-activity__badge turn-activity__badge--unknown">
+              含 {summary.unknownCount} 项状态未知
+            </span>
+          ) : null}
+        </span>
+      </button>
+
+      {expanded ? (
+        <div id={panelId} className="turn-activity__panel">
+          {summary.hasReasoning ? (
+            <div className="turn-activity__reasoning">
+              <div className="turn-activity__reasoning-head">
+                <strong>思考过程</strong>
+                <ChatCopyButton source={reasoning} kind="code" label="复制" />
+              </div>
+              <pre className="turn-activity__reasoning-body">{reasoning}</pre>
+            </div>
+          ) : null}
+
+          {summary.steps.length > 0 ? (
+            <ol className="turn-activity__steps" aria-label="工具执行步骤">
+              {summary.steps.map((step) => (
+                <StepRow key={step.key} step={step} />
+              ))}
+            </ol>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}

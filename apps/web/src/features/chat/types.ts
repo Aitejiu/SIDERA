@@ -925,3 +925,84 @@ export interface AgentBuilderTurnSnapshot {
   };
   readonly errorMessage?: string;
 }
+
+export interface ChatWorkspaceGitDirtySummary {
+  readonly modified: number;
+  readonly added: number;
+  readonly deleted: number;
+  readonly renamed: number;
+  readonly untracked: number;
+  readonly conflicted: number;
+  readonly total: number;
+}
+
+export type ChatWorkspaceGitFileStatus =
+  | 'modified'
+  | 'added'
+  | 'deleted'
+  | 'renamed'
+  | 'untracked'
+  | 'conflicted';
+
+export interface ChatWorkspaceChangedFile {
+  readonly path: string;
+  readonly status: ChatWorkspaceGitFileStatus;
+  readonly staged: boolean;
+  readonly unstaged: boolean;
+  readonly originalPath?: string;
+}
+
+export type ChatWorkspaceGitStatusReasonCode =
+  | 'git_status_timeout'
+  | 'git_status_overflow'
+  | 'git_status_failed';
+
+export interface ChatWorkspaceGitInfo {
+  readonly branch: string | null;
+  readonly detached: boolean;
+  readonly headShortSha: string | null;
+  readonly ahead: number;
+  readonly behind: number;
+  readonly worktreeRoot: string;
+  readonly repoRoot: string;
+  readonly isWorktree: boolean;
+  readonly statusAvailable: boolean;
+  readonly statusReasonCode?: ChatWorkspaceGitStatusReasonCode;
+  readonly dirtySummary: ChatWorkspaceGitDirtySummary;
+  readonly changedFiles: readonly ChatWorkspaceChangedFile[];
+  readonly changedFilesTruncated: boolean;
+}
+
+export interface ChatWorkspaceSummary {
+  readonly chatId: string;
+  readonly status: 'ready' | 'no_directory' | 'unauthorized' | 'unavailable';
+  readonly reasonCode?:
+    | 'project_not_authorized'
+    | 'directory_missing'
+    | 'not_a_directory'
+    | 'filesystem_root_refused';
+  readonly workspaceDirectory: string | null;
+  readonly directoryName: string | null;
+  readonly projectContextAuthorized: boolean;
+  readonly isGitRepo: boolean;
+  readonly git: ChatWorkspaceGitInfo | null;
+}
+
+export interface ChatWorkspaceTreeEntry {
+  readonly name: string;
+  readonly path: string;
+  readonly kind: 'directory' | 'file' | 'symlink' | 'other';
+  readonly sizeBytes: number | null;
+  readonly expandable: boolean;
+  readonly ignoredOrHeavy: boolean;
+  readonly referenceable: boolean;
+}
+
+export interface ChatWorkspaceTreeResult {
+  readonly chatId: string;
+  readonly status: 'ready' | 'no_directory';
+  readonly relativePath: string;
+  readonly entries: readonly ChatWorkspaceTreeEntry[];
+  readonly totalEntries: number;
+  readonly truncated: boolean;
+}
