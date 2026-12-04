@@ -237,27 +237,199 @@ export function extractProxySensitiveValues(
 
 interface CompiledSecretMatcher {
   readonly raw: string;
+  readonly isShortAlpha: boolean;
   readonly boundaryPattern?: RegExp;
 }
 
-function compileSecretMatchers(secrets: readonly string[]): readonly CompiledSecretMatcher[] {
-  return orderSecretsDescending(secrets).map((secret) => {
-    if (secret.length <= SHORT_ALPHA_SECRET_MAX_LENGTH && /^[A-Za-z]+$/.test(secret)) {
-      return {
-        raw: secret,
-        boundaryPattern: new RegExp(
-          `(?<![A-Za-z0-9])${escapeRegexLiteral(secret)}(?![A-Za-z0-9])`,
-          'g'
-        )
-      };
-    }
-    return { raw: secret };
-  });
+interface CompiledSecretSet {
+  readonly matchers: readonly CompiledSecretMatcher[];
+  readonly replacePattern?: RegExp;
+  readonly streamingReplacePattern?: RegExp;
 }
 
-function textMatchesSecret(text: string, matchers: readonly CompiledSecretMatcher[]): boolean {
-  if (PROXY_URL_USERINFO_TEST.test(text)) return true;
+const REDACTED_MARKER = '[redacted]';
+const MAX_STREAM_KEEP_TAIL = 511;
+
+const PROTOCOL_PRESERVED_KEYS = new Set<string>([
+  'kind',
+  'type',
+  'code',
+  'status',
+  'failure',
+  'phase',
+  'role',
+  'action',
+  'direction',
+  'result',
+  'via',
+  'origin',
+  'admission',
+  'queued',
+  'method',
+  'credential',
+  'metering',
+  'option',
+  'reasonCode',
+  'nativeSessionRef',
+  'id',
+  'resolvedId',
+  'sessionId',
+  'inputId',
+  'inputIds',
+  'messageId',
+  'callId',
+  'toolCallId',
+  'turnId',
+  'requestId',
+  'compactionId',
+  'taskId',
+  'spanId',
+  'accountId',
+  'providerId',
+  'modelId',
+  'model',
+  'provider',
+  'effort',
+  'effortLevels',
+  'defaultEffort',
+  'variant',
+  'serviceTier',
+  'serviceTiers',
+  'defaultServiceTier',
+  'cursor',
+  'seq',
+  'sequence',
+  'timestamp',
+  'occurredAt',
+  'createdAt',
+  'receivedAt',
+  'resetsAt',
+  'grantedAt',
+  'expiresAt',
+  'name',
+  'toolName',
+  'tool',
+  'server',
+  'agentPath',
+  'parent',
+  'child',
+  'forkAnchor',
+  'responseTo',
+  'carries',
+  'installedVersion',
+  'requiredVersion',
+  'source',
+  'configured'
+]);
+
+const FREEFORM_REDACT_KEYS = new Set<string>([
+  'raw',
+  'native',
+  'args',
+  'structuredOutput',
+  'input'
+]);
+
+const ACCOUNT_USAGE_REASON_CODES = new Set<string>([
+  'access_token_expired',
+  'not_authenticated',
+  'credentials_missing',
+  'scope_missing',
+  'credentials_rejected',
+  'version_unsupported',
+  'capability_unavailable',
+  'unsupported_installation',
+  'unsupported_auth_mode',
+  'unsupported_auth_storage',
+  'auth_configuration_unavailable',
+  'endpoint_unavailable',
+  'quota_unavailable'
+]);
+
+function isStringArray(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string');
+}
+
+function isModelInputModalityArray(value: unknown): boolean {
+  return Array.isArray(value) && value.every((item) => item === 'text' || item === 'image');
+}
+
+function shouldPreserveProtocolField(
+  parent: Record<string, unknown>,
+  key: string,
+  value: unknown
+): boolean {
+  if (PROTOCOL_PRESERVED_KEYS.has(key)) {
+    return typeof value === 'string' || isStringArray(value);
+  }
+  if (key === 'outcome' && typeof value === 'string') {
+    return true;
+  }
+  if (key === 'reason' && typeof value === 'string') {
+    if (parent.kind === 'input_dropped') return true;
+    if (
+      (parent.kind === 'unavailable' ||
+        parent.kind === 'reauth_required' ||
+        parent.kind === 'unsupported') &&
+      ACCOUNT_USAGE_REASON_CODES.has(value)
+    ) {
+      return true;
+    }
+    return false;
+  }
+  if (key === 'input' && typeof parent.id === 'string' && isModelInputModalityArray(value)) {
+    return true;
+  }
+  return false;
+}
+
+function buildCombinedReplacePattern(
+  matchers: readonly CompiledSecretMatcher[],
+  streaming: boolean
+): RegExp | undefined {
+  if (matchers.length === 0) return undefined;
+  const toFragment = (matcher: CompiledSecretMatcher): string => {
+    const escaped = escapeRegexLiteral(matcher.raw);
+    if (!matcher.isShortAlpha) return escaped;
+    return streaming
+      ? `(?<![A-Za-z0-9])${escaped}(?![A-Za-z0-9]|$)`
+      : `(?<![A-Za-z0-9])${escaped}(?![A-Za-z0-9])`;
+  };
+  const longer: string[] = [];
+  const shorterOrEqual: string[] = [];
   for (const matcher of matchers) {
+    if (matcher.raw.length > REDACTED_MARKER.length) {
+      longer.push(toFragment(matcher));
+    } else {
+      shorterOrEqual.push(toFragment(matcher));
+    }
+  }
+  const parts = [...longer, escapeRegexLiteral(REDACTED_MARKER), ...shorterOrEqual];
+  return new RegExp(parts.join('|'), 'g');
+}
+
+function compileSecretSet(secrets: readonly string[]): CompiledSecretSet {
+  const matchers: CompiledSecretMatcher[] = orderSecretsDescending(secrets).map((secret) => {
+    if (secret.length <= SHORT_ALPHA_SECRET_MAX_LENGTH && /^[A-Za-z]+$/.test(secret)) {
+      const escaped = escapeRegexLiteral(secret);
+      return {
+        raw: secret,
+        isShortAlpha: true,
+        boundaryPattern: new RegExp(`(?<![A-Za-z0-9])${escaped}(?![A-Za-z0-9])`, 'g')
+      };
+    }
+    return { raw: secret, isShortAlpha: false };
+  });
+  return {
+    matchers,
+    replacePattern: buildCombinedReplacePattern(matchers, false),
+    streamingReplacePattern: buildCombinedReplacePattern(matchers, true)
+  };
+}
+
+function textMatchesSecret(text: string, compiled: CompiledSecretSet): boolean {
+  if (PROXY_URL_USERINFO_TEST.test(text)) return true;
+  for (const matcher of compiled.matchers) {
     if (matcher.boundaryPattern !== undefined) {
       matcher.boundaryPattern.lastIndex = 0;
       if (matcher.boundaryPattern.test(text)) return true;
@@ -278,31 +450,31 @@ function orderSecretsDescending(secrets: readonly string[]): readonly string[] {
   return [...unique].sort((left, right) => right.length - left.length);
 }
 
-function replaceExactSecrets(text: string, matchers: readonly CompiledSecretMatcher[]): string {
-  let result = text;
-  for (const matcher of matchers) {
-    if (matcher.boundaryPattern !== undefined) {
-      matcher.boundaryPattern.lastIndex = 0;
-      result = result.replace(matcher.boundaryPattern, '[redacted]');
-    } else if (result.includes(matcher.raw)) {
-      result = result.split(matcher.raw).join('[redacted]');
-    }
+function replaceExactSecrets(
+  text: string,
+  compiled: CompiledSecretSet,
+  streaming = false
+): string {
+  const pattern = streaming ? compiled.streamingReplacePattern : compiled.replacePattern;
+  if (pattern === undefined) {
+    return redactProxyUrlUserinfo(text);
   }
+  pattern.lastIndex = 0;
+  const result = text.replace(pattern, REDACTED_MARKER);
   return redactProxyUrlUserinfo(result);
 }
 
-/**
- * R3-01 / RUX-4A-02: Recursively redacts exact non-empty secret values (longest first -> `'[redacted]'`)
- * and proxy URL userinfo patterns across strings, arrays, plain objects, and `Error` instances while
- * preserving original references when no secret is present and skipping cyclic back-edges and immutable
- * binary/built-in objects (such as `Uint8Array`, `ArrayBuffer`, `Date`, `RegExp`).
- */
-export function redactValueWithSecrets<T>(value: T, secrets: readonly string[]): T {
-  const matchers = compileSecretMatchers(secrets);
+function redactStructuredValue<T>(
+  value: T,
+  compiled: CompiledSecretSet,
+  initialFreeform: boolean
+): T {
+  const visitedProtocol = new Set<object>();
+  const visitedFreeform = new Set<object>();
 
-  const hasMatch = (input: unknown, visited: Set<object>): boolean => {
+  const hasMatch = (input: unknown, freeform: boolean): boolean => {
     if (typeof input === 'string') {
-      return textMatchesSecret(input, matchers);
+      return textMatchesSecret(input, compiled);
     }
     if (input === null || typeof input !== 'object') return false;
     if (
@@ -313,36 +485,46 @@ export function redactValueWithSecrets<T>(value: T, secrets: readonly string[]):
     ) {
       return false;
     }
+    const visited = freeform ? visitedFreeform : visitedProtocol;
     if (visited.has(input)) return false;
     visited.add(input);
     if (Array.isArray(input)) {
-      return input.some((item) => hasMatch(item, visited));
+      return input.some((item) => hasMatch(item, freeform));
     }
     if (input instanceof Error) {
-      if (hasMatch(input.message, visited)) return true;
-      if (typeof input.stack === 'string' && hasMatch(input.stack, visited)) return true;
-      if ('cause' in input && hasMatch((input as { cause?: unknown }).cause, visited)) return true;
+      if (hasMatch(input.message, true)) return true;
+      if (typeof input.stack === 'string' && hasMatch(input.stack, true)) return true;
+      if ('cause' in input && hasMatch((input as { cause?: unknown }).cause, freeform)) return true;
+      const record = input as unknown as Record<string, unknown>;
       for (const key of Object.keys(input)) {
-        if (hasMatch(key, visited) || hasMatch((input as unknown as Record<string, unknown>)[key], visited)) {
-          return true;
-        }
+        if (key === 'name' || key === 'message' || key === 'stack' || key === 'cause') continue;
+        const entry = record[key];
+        if (!freeform && shouldPreserveProtocolField(record, key, entry)) continue;
+        if (freeform && hasMatch(key, true)) return true;
+        const childFreeform = freeform || FREEFORM_REDACT_KEYS.has(key);
+        if (hasMatch(entry, childFreeform)) return true;
       }
       return false;
     }
     const proto = Object.getPrototypeOf(input);
     if (proto !== Object.prototype && proto !== null) return false;
-    for (const [key, entry] of Object.entries(input)) {
-      if (hasMatch(key, visited) || hasMatch(entry, visited)) return true;
+    const record = input as Record<string, unknown>;
+    for (const [key, entry] of Object.entries(record)) {
+      if (!freeform && shouldPreserveProtocolField(record, key, entry)) continue;
+      if (freeform && hasMatch(key, true)) return true;
+      const childFreeform = freeform || FREEFORM_REDACT_KEYS.has(key);
+      if (hasMatch(entry, childFreeform)) return true;
     }
     return false;
   };
 
-  if (!hasMatch(value, new Set())) return value;
+  if (!hasMatch(value, initialFreeform)) return value;
 
-  const cloned = new WeakMap<object, unknown>();
-  const clone = (input: unknown): unknown => {
+  const clonedProtocol = new WeakMap<object, unknown>();
+  const clonedFreeform = new WeakMap<object, unknown>();
+  const clone = (input: unknown, freeform: boolean): unknown => {
     if (typeof input === 'string') {
-      return replaceExactSecrets(input, matchers);
+      return replaceExactSecrets(input, compiled);
     }
     if (input === null || typeof input !== 'object') return input;
     if (
@@ -353,17 +535,18 @@ export function redactValueWithSecrets<T>(value: T, secrets: readonly string[]):
     ) {
       return input;
     }
+    const cloned = freeform ? clonedFreeform : clonedProtocol;
     if (cloned.has(input)) return cloned.get(input);
     if (Array.isArray(input)) {
       const out: unknown[] = [];
       cloned.set(input, out);
       for (const item of input) {
-        out.push(clone(item));
+        out.push(clone(item, freeform));
       }
       return out;
     }
     if (input instanceof Error) {
-      const cleanMessage = replaceExactSecrets(input.message, matchers);
+      const cleanMessage = replaceExactSecrets(input.message, compiled);
       const out =
         input instanceof RuntimeModuleError
           ? new RuntimeModuleError(
@@ -378,17 +561,22 @@ export function redactValueWithSecrets<T>(value: T, secrets: readonly string[]):
       }
       cloned.set(input, out);
       if (typeof input.stack === 'string') {
-        out.stack = replaceExactSecrets(input.stack, matchers);
+        out.stack = replaceExactSecrets(input.stack, compiled);
       }
       if ('cause' in input && (input as { cause?: unknown }).cause !== undefined) {
-        (out as { cause?: unknown }).cause = clone((input as { cause?: unknown }).cause);
+        (out as { cause?: unknown }).cause = clone((input as { cause?: unknown }).cause, freeform);
       }
+      const record = input as unknown as Record<string, unknown>;
       for (const key of Object.keys(input)) {
         if (key === 'name' || key === 'message' || key === 'stack' || key === 'cause') continue;
-        const cleanKey = replaceExactSecrets(key, matchers);
-        (out as unknown as Record<string, unknown>)[cleanKey] = clone(
-          (input as unknown as Record<string, unknown>)[key]
-        );
+        const entry = record[key];
+        if (!freeform && shouldPreserveProtocolField(record, key, entry)) {
+          (out as unknown as Record<string, unknown>)[key] = entry;
+          continue;
+        }
+        const cleanKey = freeform ? replaceExactSecrets(key, compiled) : key;
+        const childFreeform = freeform || FREEFORM_REDACT_KEYS.has(key);
+        (out as unknown as Record<string, unknown>)[cleanKey] = clone(entry, childFreeform);
       }
       return out;
     }
@@ -396,27 +584,92 @@ export function redactValueWithSecrets<T>(value: T, secrets: readonly string[]):
     if (proto !== Object.prototype && proto !== null) return input;
     const out: Record<string, unknown> = proto === null ? Object.create(null) : {};
     cloned.set(input, out);
-    for (const [key, entry] of Object.entries(input)) {
-      out[replaceExactSecrets(key, matchers)] = clone(entry);
+    const record = input as Record<string, unknown>;
+    for (const [key, entry] of Object.entries(record)) {
+      if (!freeform && shouldPreserveProtocolField(record, key, entry)) {
+        out[key] = entry;
+        continue;
+      }
+      const cleanKey = freeform ? replaceExactSecrets(key, compiled) : key;
+      const childFreeform = freeform || FREEFORM_REDACT_KEYS.has(key);
+      out[cleanKey] = clone(entry, childFreeform);
     }
     return out;
   };
 
-  return clone(value) as T;
+  return clone(value, initialFreeform) as T;
+}
+
+/**
+ * R3-01 / RUX-4A-02: Recursively redacts exact non-empty secret values (longest first -> `'[redacted]'`)
+ * and proxy URL userinfo patterns across strings, arrays, plain objects, and `Error` instances while
+ * preserving original references when no secret is present and skipping cyclic back-edges and immutable
+ * binary/built-in objects (such as `Uint8Array`, `ArrayBuffer`, `Date`, `RegExp`).
+ */
+export function redactValueWithSecrets<T>(value: T, secrets: readonly string[]): T {
+  return redactStructuredValue(value, compileSecretSet(secrets), true);
+}
+
+/**
+ * RUX-4A-04: Protocol-aware redaction for OAR events, records, control outcomes,
+ * and status snapshots. Preserves protocol discriminators, control codes, statuses,
+ * and correlation IDs verbatim while redacting diagnostic text, public text, URLs,
+ * and free-form payload subtrees (`raw`, `native`, `args`, `structuredOutput`, tool `input`).
+ */
+export function redactProtocolValueWithSecrets<T>(value: T, secrets: readonly string[]): T {
+  return redactStructuredValue(value, compileSecretSet(secrets), false);
+}
+
+export interface CompiledProtocolSecretRedactor {
+  readonly keepTail: number;
+  redactText(text: string, streaming: boolean): string;
+  redactProtocolValue<T>(value: T): T;
+  redactError(error: unknown): unknown;
+}
+
+export function createProtocolSecretRedactor(
+  secrets: readonly string[]
+): CompiledProtocolSecretRedactor {
+  const compiled = compileSecretSet(secrets);
+  let maxSecretLen = 0;
+  let maxShortAlphaLen = 0;
+  for (const matcher of compiled.matchers) {
+    if (matcher.raw.length > maxSecretLen) maxSecretLen = matcher.raw.length;
+    if (matcher.isShortAlpha && matcher.raw.length > maxShortAlphaLen) {
+      maxShortAlphaLen = matcher.raw.length;
+    }
+  }
+  const keepTail =
+    maxSecretLen === 0
+      ? 0
+      : Math.min(
+          Math.max(maxSecretLen - 1, maxShortAlphaLen > 0 ? maxShortAlphaLen + 1 : 0),
+          MAX_STREAM_KEEP_TAIL
+        );
+
+  return {
+    keepTail,
+    redactText: (text: string, streaming: boolean) => replaceExactSecrets(text, compiled, streaming),
+    redactProtocolValue: <T>(value: T): T => redactStructuredValue(value, compiled, false),
+    redactError: (error: unknown): unknown => redactErrorWithCompiledSet(error, compiled)
+  };
 }
 
 export function redactSensitiveStrings(text: string, secrets: readonly string[]): string {
-  const matchers = compileSecretMatchers(secrets);
-  return redactText(replaceExactSecrets(text, matchers));
+  const compiled = compileSecretSet(secrets);
+  return redactText(replaceExactSecrets(text, compiled));
 }
 
-export function redactErrorWithSecrets(error: unknown, secrets: readonly string[]): unknown {
-  const exactRedacted = redactValueWithSecrets(error, secrets);
+function redactErrorWithCompiledSet(
+  error: unknown,
+  compiled: CompiledSecretSet
+): unknown {
+  const exactRedacted = redactStructuredValue(error, compiled, false);
   if (!(exactRedacted instanceof Error)) return exactRedacted;
-  const cleanMessage = redactSensitiveStrings(exactRedacted.message, secrets);
+  const cleanMessage = redactText(replaceExactSecrets(exactRedacted.message, compiled));
   const cleanStack =
     typeof exactRedacted.stack === 'string'
-      ? redactSensitiveStrings(exactRedacted.stack, secrets)
+      ? redactText(replaceExactSecrets(exactRedacted.stack, compiled))
       : undefined;
   if (cleanMessage === exactRedacted.message && cleanStack === exactRedacted.stack) {
     return exactRedacted;
@@ -437,9 +690,9 @@ export function redactErrorWithSecrets(error: unknown, secrets: readonly string[
     replacement.stack = cleanStack;
   }
   if ('cause' in exactRedacted && (exactRedacted as { cause?: unknown }).cause !== undefined) {
-    (replacement as { cause?: unknown }).cause = redactErrorWithSecrets(
+    (replacement as { cause?: unknown }).cause = redactErrorWithCompiledSet(
       (exactRedacted as { cause?: unknown }).cause,
-      secrets
+      compiled
     );
   }
   for (const key of Object.keys(exactRedacted)) {
@@ -449,6 +702,10 @@ export function redactErrorWithSecrets(error: unknown, secrets: readonly string[
     )[key];
   }
   return replacement;
+}
+
+export function redactErrorWithSecrets(error: unknown, secrets: readonly string[]): unknown {
+  return redactErrorWithCompiledSet(error, compileSecretSet(secrets));
 }
 
 function buildClaudeOrQoderMcpDocument(servers: readonly McpServer[]): string {

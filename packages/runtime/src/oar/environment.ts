@@ -392,8 +392,10 @@ export function resolveOarRuntimeEnvironment(
     accountUsageEnv = { ...baseEnv, ...mergedExtra, PATH: pathEnv, HOME: home, TMPDIR: tmpDir };
     for (const key of Object.keys(mergedExtra)) {
       if (isOarHostHttpEnvKey(key)) {
-        const override = mergedExtra[key]?.trim() ?? '';
-        accountUsageEnv[key] = override === '' ? null : override;
+        const override = mergedExtra[key];
+        if (override !== undefined) {
+          accountUsageEnv[key] = override === '' ? null : override;
+        }
       }
     }
     if (storeEnvName !== undefined && configuredStore !== undefined) {

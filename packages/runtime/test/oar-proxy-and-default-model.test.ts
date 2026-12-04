@@ -17,14 +17,17 @@ import {
   RuntimeStore,
   computeStoreLocationFingerprint,
   createRuntimeModule,
+  defaultMakeFifo,
   resolveOarRuntimeEnvironment,
   runtimeMigrations,
   type OarRuntimeAdapter,
   type RuntimeDatabase,
   type RuntimeInstallation
 } from '../src/index.js';
+import { wrapSessionWithFifoAndRedaction } from '../src/oar/adapter.js';
 import {
   extractProxySensitiveValues,
+  redactProtocolValueWithSecrets,
   redactValueWithSecrets
 } from '../src/oar/fifo-mcp-handoff.js';
 import { createScriptedOarAdapter, SCOPE_ID, waitFor, workspace } from './oar-test-helpers.js';
@@ -1650,6 +1653,632 @@ describe('RUX-4A R2 repairs: host-HTTP quota, proxy diagnostic redaction, TOCTOU
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;
       }
+    }
+  });
+});
+
+describe('RUX-4A R3 repairs: protocol-aware redaction, cross-delta streaming redaction, raw accountUsage HTTP/TLS overrides, and non-blocking FIFO safety', () => {
+  it('RUX-4A-04: preserves protocol discriminators/codes (busy) while redacting proxy URL/password in diagnostic reason/message across adapter and RuntimeExecutionService', async () => {
+    const root = tempDir('workbench-rux4a-r3-04-');
+    const ws = workspace(root);
+    const busyProxy = 'http://alice:busy@127.0.0.1:7897';
+    const busySecrets = extractProxySensitiveValues({ HTTPS_PROXY: busyProxy });
+    expect(busySecrets).toContain('busy');
+
+    // 1. Real DefaultOarRuntimeAdapter.openSession('codex') with proxy password === 'busy':
+    //    when a turn is active, OAR returns { kind: 'rejected', code: 'busy', reason: 'busy' }.
+    //    Protocol field `code` MUST remain 'busy' while diagnostic `reason` is redacted.
+    const fakeCodexBusy = path.join(root, 'fake-codex-busy');
+    writeFileSync(
+      fakeCodexBusy,
+      [
+        '#!/usr/bin/env node',
+        'const args = process.argv.slice(2);',
+        'if (args.includes("--version") || args.includes("-V")) { console.log("codex-cli 0.170.0"); process.exit(0); }',
+        'if (args.includes("--help") || args.includes("-h")) { console.log("Usage: codex app-server [OPTIONS]\\n  --listen <URI>"); process.exit(0); }',
+        'const rl = require("node:readline").createInterface({ input: process.stdin });',
+        'const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");',
+        'rl.on("line", (line) => {',
+        '  if (!line.trim()) return;',
+        '  const msg = JSON.parse(line);',
+        '  if (msg.id === undefined) return;',
+        '  const p = msg.params ?? {};',
+        '  if (msg.method === "initialize") return send({ id: msg.id, result: { userAgent: "codex-cli 0.170.0" } });',
+        '  if (msg.method === "thread/start") return send({ id: msg.id, result: { thread: { id: "thr_busy_1", cwd: p.cwd, model: p.model ?? "gpt-6.2-sol", modelProvider: "openai" }, model: p.model ?? "gpt-6.2-sol", reasoningEffort: p.reasoningEffort ?? "high" } });',
+        '  if (msg.method === "turn/start") {',
+        '    send({ id: msg.id, result: { turn: { id: "turn_busy_1" } } });',
+        '    send({ jsonrpc: "2.0", method: "turn/started", params: { threadId: "thr_busy_1", turn: { id: "turn_busy_1" } } });',
+        '    return;',
+        '  }',
+        '  send({ id: msg.id, result: {} });',
+        '});',
+        'rl.on("close", () => process.exit(0));',
+        'process.on("SIGTERM", () => process.exit(0));'
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+    chmodSync(fakeCodexBusy, 0o755);
+
+    const realAdapter = new DefaultOarRuntimeAdapter();
+    const liveSession = await realAdapter.openSession(
+      'codex',
+      { kind: 'available', via: 'executable', command: fakeCodexBusy, version: '0.170.0' },
+      {
+        cwd: ws,
+        env: {
+          PATH: process.env.PATH ?? '/usr/bin:/bin',
+          HOME: root,
+          HTTPS_PROXY: busyProxy
+        }
+      }
+    );
+    try {
+      const firstOutcome = await liveSession.prompt('hold turn open');
+      expect(firstOutcome.kind).toBe('accepted');
+      const secondOutcome = await liveSession.prompt('hit busy');
+      expect(secondOutcome.kind).toBe('rejected');
+      if (secondOutcome.kind === 'rejected') {
+        expect(secondOutcome.code).toBe('busy');
+        expect(secondOutcome.reason).toBe('[redacted]');
+        expect(secondOutcome.response.body.kind).toBe('rejected');
+        if (secondOutcome.response.body.kind === 'rejected') {
+          expect(secondOutcome.response.body.code).toBe('busy');
+          expect(secondOutcome.response.body.reason).toBe('[redacted]');
+        }
+      }
+    } finally {
+      await liveSession.dispose();
+    }
+
+    // 2. Full RuntimeExecutionService dispatch with wrapSessionWithFifoAndRedaction when
+    //    OAR rejects with { kind: 'rejected', code: 'busy', reason/message containing busy + proxy URL }:
+    //    execution-service MUST classify as retryable session_busy (NOT dispatch_outcome_unknown),
+    //    release the claim so a subsequent retry succeeds, and redact reason/message.
+    const db = new Database(':memory:');
+    for (const migration of runtimeMigrations) {
+      for (const statement of migration.statements) db.exec(statement);
+    }
+    let rejectFirstAsBusy = true;
+    let observedWrappedOutcome: Record<string, unknown> | undefined;
+    const baseHarness = createScriptedOarAdapter({
+      turn: async (turn) => {
+        turn.say('retry succeeded');
+      }
+    });
+    const wrappingAdapter: OarRuntimeAdapter = {
+      ...baseHarness.adapter,
+      openSession: async (kind, installation, options, context) => {
+        const rawSession = await baseHarness.adapter.openSession(kind, installation, options, context);
+        const origPrompt = rawSession.prompt.bind(rawSession);
+        const patchedSession = {
+          ...rawSession,
+          prompt: async (input: string, opts?: Parameters<typeof rawSession.prompt>[1]) => {
+            if (rejectFirstAsBusy) {
+              rejectFirstAsBusy = false;
+              const rawRejected = {
+                kind: 'rejected' as const,
+                seq: 2,
+                requestId: 'req-busy-1',
+                code: 'busy' as const,
+                reason: `busy: proxy ${busyProxy} failed`,
+                message: `busy: proxy ${busyProxy} failed`,
+                failure: 'runtime' as const,
+                request: {
+                  kind: 'request' as const,
+                  id: 'req-busy-1',
+                  seq: 1,
+                  receivedAt: Date.now(),
+                  sessionId: rawSession.id,
+                  agentPath: [] as readonly string[],
+                  direction: 'toRuntime' as const,
+                  body: { kind: 'prompt' as const, input }
+                },
+                response: {
+                  kind: 'response' as const,
+                  requestId: 'req-busy-1',
+                  seq: 2,
+                  receivedAt: Date.now(),
+                  sessionId: rawSession.id,
+                  agentPath: [] as readonly string[],
+                  body: {
+                    kind: 'rejected' as const,
+                    code: 'busy' as const,
+                    reason: `busy: proxy ${busyProxy} failed`
+                  }
+                }
+              };
+              return rawRejected as unknown as Awaited<ReturnType<typeof rawSession.prompt>>;
+            }
+            return origPrompt(input, opts);
+          }
+        };
+        const wrapped = wrapSessionWithFifoAndRedaction(
+          patchedSession,
+          undefined,
+          extractProxySensitiveValues(options.env)
+        );
+        const wrappedPrompt = wrapped.prompt.bind(wrapped);
+        return {
+          ...wrapped,
+          prompt: async (input, opts) => {
+            const outcome = await wrappedPrompt(input, opts);
+            if (observedWrappedOutcome === undefined) {
+              observedWrappedOutcome = outcome as unknown as Record<string, unknown>;
+            }
+            return outcome;
+          }
+        };
+      }
+    };
+    const runtime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'exec-runtime-busy'),
+      secretReader: { async read() { throw new Error('unused'); } },
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      oarAdapter: wrappingAdapter,
+      probeVersion: async () => 'v0.170.0',
+      runtimeEnvironmentOverrides: {
+        codex: { HTTPS_PROXY: busyProxy }
+      }
+    });
+    try {
+      const installation = await runtime.installations.register({
+        executablePath: fakeCodexBusy,
+        kind: 'codex'
+      });
+      const busyReceipt = await runtime.executions.start({
+        operationId: '66666666-6666-4666-8666-666666666661',
+        runtimeId: installation.runtimeId,
+        workspaceDirectory: ws,
+        input: { text: 'first attempt hits busy' },
+        settings: {
+          roleRevision: 1,
+          scopeId: SCOPE_ID,
+          authSource: 'native_current',
+          model: { providerId: 'openai', modelId: 'gpt-6.2-sol' },
+          instructions: [],
+          skills: [],
+          mcp: []
+        }
+      });
+
+      // Must be retryable session_busy, NOT unknown / dispatch_outcome_unknown
+      expect(busyReceipt.status).toBe('busy');
+      expect(busyReceipt.reasonCode).toBe('session_busy');
+
+      // Wrapped outcome preserved protocol code while redacting reason & message
+      expect(observedWrappedOutcome?.kind).toBe('rejected');
+      expect(observedWrappedOutcome?.code).toBe('busy');
+      expect(String(observedWrappedOutcome?.reason)).not.toContain('alice:busy@');
+      expect(String(observedWrappedOutcome?.reason)).not.toMatch(/\bbusy\b/);
+      expect(String(observedWrappedOutcome?.message)).not.toContain('alice:busy@');
+      expect(String(observedWrappedOutcome?.message)).not.toMatch(/\bbusy\b/);
+
+      // No claim left locked in SQLite; immediate retry succeeds cleanly
+      const claimRow = db
+        .prepare('SELECT COUNT(*) AS count FROM runtime_session_claims')
+        .get() as { count: number };
+      expect(claimRow.count).toBe(0);
+
+      const retryReceipt = await runtime.executions.start({
+        operationId: '66666666-6666-4666-8666-666666666662',
+        runtimeId: installation.runtimeId,
+        workspaceDirectory: ws,
+        nativeSessionRef: busyReceipt.nativeSessionRef,
+        input: { text: 'retry after busy' },
+        settings: {
+          roleRevision: 1,
+          scopeId: SCOPE_ID,
+          authSource: 'native_current',
+          model: { providerId: 'openai', modelId: 'gpt-6.2-sol' },
+          instructions: [],
+          skills: [],
+          mcp: []
+        }
+      });
+      expect(retryReceipt.status).toBe('accepted');
+      const retrySnap = await waitFor(
+        () => runtime.executions.observe(retryReceipt.executionId!),
+        (s) => s.state === 'succeeded'
+      );
+      expect(retrySnap.state).toBe('succeeded');
+
+      // 3. Protocol-aware redaction also preserves event discriminators (input_dropped.reason,
+      //    turn_ended.outcome.kind/failure, tool_call_started.callId/toolName) while redacting
+      //    diagnostic messages and free-form tool inputs even when proxy password matches a keyword.
+      const keywordSecrets = extractProxySensitiveValues({
+        HTTP_PROXY: 'http://alice:turn_interrupted@127.0.0.1:7897',
+        HTTPS_PROXY: busyProxy
+      });
+      const redactedInputDropped = redactProtocolValueWithSecrets(
+        {
+          kind: 'input_dropped',
+          sessionId: 'busy',
+          agentPath: [],
+          seq: 10,
+          receivedAt: 1,
+          reason: 'turn_interrupted',
+          message: 'dropped via http://alice:turn_interrupted@127.0.0.1:7897'
+        },
+        keywordSecrets
+      );
+      expect(redactedInputDropped.kind).toBe('input_dropped');
+      expect(redactedInputDropped.sessionId).toBe('busy');
+      expect(redactedInputDropped.reason).toBe('turn_interrupted');
+      expect(redactedInputDropped.message).not.toContain('turn_interrupted');
+
+      const redactedToolStart = redactProtocolValueWithSecrets(
+        {
+          kind: 'tool_call_started',
+          sessionId: 'busy',
+          agentPath: [],
+          seq: 11,
+          receivedAt: 2,
+          callId: 'busy',
+          tool: 'bash',
+          toolName: 'busy',
+          input: { code: 'busy', command: `curl ${busyProxy}` }
+        },
+        keywordSecrets
+      );
+      expect(redactedToolStart.callId).toBe('busy');
+      expect(redactedToolStart.toolName).toBe('busy');
+      expect(redactedToolStart.input.code).toBe('[redacted]');
+      expect(redactedToolStart.input.command).not.toContain('alice:busy@');
+      expect(redactedToolStart.input.command).not.toMatch(/\bbusy\b/);
+    } finally {
+      await runtime.close();
+      db.close();
+    }
+  });
+
+  it('RUX-4A-02: redacts proxy credentials split across adjacent text_delta and reasoning chunks in both persisted reply.delta replay and terminal.text', async () => {
+    const root = tempDir('workbench-rux4a-r3-02-');
+    const ws = workspace(root);
+    const splitProxy = 'http://alice:p9x4@127.0.0.1:7897';
+    const longPrefix = 'L'.repeat(48);
+
+    // 1. Full DefaultOarRuntimeAdapter + RuntimeExecutionService with fake Codex peer emitting
+    //    2-chunk split, 3-chunk split, long-prefix split, and split reasoning deltas
+    const fakeCodexSplit = path.join(root, 'fake-codex-split');
+    writeFileSync(
+      fakeCodexSplit,
+      [
+        '#!/usr/bin/env node',
+        'const args = process.argv.slice(2);',
+        'if (args.includes("--version") || args.includes("-V")) { console.log("codex-cli 0.170.0"); process.exit(0); }',
+        'if (args.includes("--help") || args.includes("-h")) { console.log("Usage: codex app-server [OPTIONS]\\n  --listen <URI>"); process.exit(0); }',
+        'const rl = require("node:readline").createInterface({ input: process.stdin });',
+        'const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");',
+        'rl.on("line", (line) => {',
+        '  if (!line.trim()) return;',
+        '  const msg = JSON.parse(line);',
+        '  if (msg.id === undefined) return;',
+        '  const p = msg.params ?? {};',
+        '  if (msg.method === "initialize") return send({ id: msg.id, result: { userAgent: "codex-cli 0.170.0" } });',
+        '  if (msg.method === "thread/start") return send({ id: msg.id, result: { thread: { id: "thr_split_1", cwd: p.cwd, model: p.model ?? "gpt-6.2-sol", modelProvider: "openai" }, model: p.model ?? "gpt-6.2-sol", reasoningEffort: p.reasoningEffort ?? "high" } });',
+        '  if (msg.method === "turn/start") {',
+        '    send({ id: msg.id, result: { turn: { id: "turn_split_1" } } });',
+        '    setTimeout(() => {',
+        '      send({ jsonrpc: "2.0", method: "turn/started", params: { threadId: "thr_split_1", turn: { id: "turn_split_1" } } });',
+        '      send({ jsonrpc: "2.0", method: "rawResponseItem/completed", params: { threadId: "thr_split_1", item: { type: "reasoning", summary: [{ text: "think p9" }] } } });',
+        '      send({ jsonrpc: "2.0", method: "rawResponseItem/completed", params: { threadId: "thr_split_1", item: { type: "reasoning", summary: [{ text: "x4 done" }] } } });',
+        `      send({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId: "thr_split_1", turnId: "turn_split_1", itemId: "item_1", delta: ${JSON.stringify(`${longPrefix} prefix p9`)} } });`,
+        '      send({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId: "thr_split_1", turnId: "turn_split_1", itemId: "item_1", delta: "x4 suffix | tri p" } });',
+        '      send({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId: "thr_split_1", turnId: "turn_split_1", itemId: "item_1", delta: "9x" } });',
+        '      send({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId: "thr_split_1", turnId: "turn_split_1", itemId: "item_1", delta: "4 end" } });',
+        '      send({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: "thr_split_1", turn: { id: "turn_split_1", status: "completed" } } });',
+        '    }, 10);',
+        '    return;',
+        '  }',
+        '  send({ id: msg.id, result: {} });',
+        '});',
+        'rl.on("close", () => process.exit(0));',
+        'process.on("SIGTERM", () => process.exit(0));'
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+    chmodSync(fakeCodexSplit, 0o755);
+
+    const db = new Database(':memory:');
+    for (const migration of runtimeMigrations) {
+      for (const statement of migration.statements) db.exec(statement);
+    }
+    const realAdapter = new DefaultOarRuntimeAdapter();
+    const runtime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'exec-runtime-split'),
+      secretReader: { async read() { throw new Error('unused'); } },
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      oarAdapter: realAdapter,
+      probeVersion: async () => 'v0.170.0',
+      runtimeEnvironmentOverrides: {
+        codex: { HTTPS_PROXY: splitProxy }
+      }
+    });
+    try {
+      const installation = await runtime.installations.register({
+        executablePath: fakeCodexSplit,
+        kind: 'codex'
+      });
+      const receipt = await runtime.executions.start({
+        operationId: '77777777-7777-4777-8777-777777777771',
+        runtimeId: installation.runtimeId,
+        workspaceDirectory: ws,
+        input: { text: 'stream split proxy secret' },
+        settings: {
+          roleRevision: 1,
+          scopeId: SCOPE_ID,
+          authSource: 'native_current',
+          model: { providerId: 'openai', modelId: 'gpt-6.2-sol' },
+          instructions: [],
+          skills: [],
+          mcp: []
+        }
+      });
+      expect(receipt.status).toBe('accepted');
+      const snap = await waitFor(
+        () => runtime.executions.observe(receipt.executionId!),
+        (s) => s.state === 'succeeded'
+      );
+      expect(snap.state).toBe('succeeded');
+
+      const page = await runtime.executions.events(receipt.executionId!, 0, 200);
+      const replyText = page.events
+        .filter((e) => e.kind === 'reply.delta')
+        .map((e) => String(e.data.delta ?? ''))
+        .join('');
+      const reasoningText = page.events
+        .filter((e) => e.kind === 'reasoning.delta')
+        .map((e) => String(e.data.delta ?? ''))
+        .join('');
+      const terminalEvent = page.events.find((e) => e.kind === 'terminal');
+      const terminalText = String(terminalEvent?.data.text ?? '');
+
+      expect(replyText).toBe(`${longPrefix} prefix [redacted] suffix | tri [redacted] end`);
+      expect(replyText).not.toContain('p9x4');
+      expect(terminalText).toBe(`${longPrefix} prefix [redacted] suffix | tri [redacted] end`);
+      expect(terminalText).not.toContain('p9x4');
+      expect(reasoningText).toBe('think [redacted] done');
+      expect(reasoningText).not.toContain('p9x4');
+    } finally {
+      await runtime.close();
+      db.close();
+    }
+
+    // 2. Defense-in-depth in execution-service.ts: even if an unredacted adapter splits a proxy URL
+    //    across text_delta chunks, persisted terminal.text still redacts URL userinfo via redactText().
+    const db2 = new Database(':memory:');
+    for (const migration of runtimeMigrations) {
+      for (const statement of migration.statements) db2.exec(statement);
+    }
+    const fakeCli = path.join(root, 'fake-cli-unredacted');
+    writeFileSync(fakeCli, '#!/bin/sh\necho "1.6.0"\n', { mode: 0o755 });
+    chmodSync(fakeCli, 0o755);
+    const harness = createScriptedOarAdapter({
+      turn: async (turn) => {
+        turn.say('via http://bob:sec');
+        turn.say('ret9@127.0.0.1:7897 ok');
+      }
+    });
+    const runtime2 = createRuntimeModule({
+      database: db2 as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'exec-runtime-terminal-redact'),
+      secretReader: { async read() { throw new Error('unused'); } },
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      oarAdapter: harness.adapter,
+      probeVersion: async () => 'v1.6.0'
+    });
+    try {
+      const installation = await runtime2.installations.register({
+        executablePath: fakeCli,
+        kind: 'antigravity'
+      });
+      const receipt = await runtime2.executions.start({
+        operationId: '77777777-7777-4777-8777-777777777772',
+        runtimeId: installation.runtimeId,
+        workspaceDirectory: ws,
+        input: { text: 'split url in terminal' },
+        settings: {
+          roleRevision: 1,
+          scopeId: SCOPE_ID,
+          authSource: 'native_current',
+          model: { providerId: 'google', modelId: 'gemini-4-neon' },
+          instructions: [],
+          skills: [],
+          mcp: []
+        }
+      });
+      expect(receipt.status).toBe('accepted');
+      const snap = await waitFor(
+        () => runtime2.executions.observe(receipt.executionId!),
+        (s) => s.state === 'succeeded'
+      );
+      expect(snap.state).toBe('succeeded');
+      const page = await runtime2.executions.events(receipt.executionId!, 0, 100);
+      const terminalEvent = page.events.find((e) => e.kind === 'terminal');
+      expect(String(terminalEvent?.data.text ?? '')).toBe('via http://[redacted]@127.0.0.1:7897 ok');
+    } finally {
+      await runtime2.close();
+      db2.close();
+    }
+
+    // 3. Streaming idempotency & short-alpha boundary safety:
+    //    - proxy password === 'redacted' never causes recursive [[redacted]] blowup across chunks;
+    //    - short alpha password === 'busy' preserves 'busyness' across chunk boundaries while redacting standalone 'busy'.
+    const emitted: string[] = [];
+    const baseSession = {
+      id: 'sess-stream-edge',
+      events: (observer: (evt: unknown) => void) => {
+        const send = (evt: unknown) => observer(evt);
+        send({ kind: 'text_delta', sessionId: 'sess-stream-edge', agentPath: [], seq: 1, receivedAt: 1, text: `${'A'.repeat(40)} redacted ` });
+        send({ kind: 'text_delta', sessionId: 'sess-stream-edge', agentPath: [], seq: 2, receivedAt: 2, text: 'hello busy' });
+        send({ kind: 'text_delta', sessionId: 'sess-stream-edge', agentPath: [], seq: 3, receivedAt: 3, text: 'ness and busy' });
+        send({ kind: 'turn_ended', sessionId: 'sess-stream-edge', agentPath: [], seq: 4, receivedAt: 4, outcome: { kind: 'completed' } });
+        return () => undefined;
+      },
+      records: () => [],
+      prompt: async () => ({ kind: 'accepted' }),
+      queue: async () => ({ kind: 'accepted' }),
+      abort: async () => ({ kind: 'accepted' }),
+      dispose: async () => undefined
+    } as unknown as Parameters<typeof wrapSessionWithFifoAndRedaction>[0];
+    const edgeWrapped = wrapSessionWithFifoAndRedaction(
+      baseSession,
+      undefined,
+      extractProxySensitiveValues({
+        HTTP_PROXY: 'http://alice:redacted@127.0.0.1:7897',
+        HTTPS_PROXY: 'http://bob:busy@127.0.0.1:7897'
+      })
+    );
+    edgeWrapped.events((evt) => {
+      if (evt.kind === 'text_delta') emitted.push(evt.text);
+    });
+    expect(emitted.join('')).toBe(`${'A'.repeat(40)} [redacted] hello busyness and [redacted]`);
+  });
+
+  it('RUX-4A-01: forwards explicit HTTP/TLS overrides to factory/kimi accountUsageEnv without .trim() so trailing-space paths fail closed in OAR', async () => {
+    const root = tempDir('workbench-rux4a-r3-01-');
+    const prevCert = process.env.SSL_CERT_FILE;
+    const baseCertPath = path.join(root, 'cert.pem');
+    const trailingSpaceCertPath = `${baseCertPath} `;
+
+    try {
+      process.env.SSL_CERT_FILE = baseCertPath;
+
+      const factoryResolved = resolveOarRuntimeEnvironment('factory', {
+        homeDirectory: root,
+        runtimeEnvironmentOverrides: {
+          factory: { SSL_CERT_FILE: trailingSpaceCertPath }
+        }
+      });
+      expect(factoryResolved.accountUsageEnv?.SSL_CERT_FILE).toBe(trailingSpaceCertPath);
+
+      const kimiResolved = resolveOarRuntimeEnvironment('kimi', {
+        homeDirectory: root,
+        runtimeEnvironmentOverrides: {
+          kimi: { SSL_CERT_FILE: trailingSpaceCertPath }
+        }
+      });
+      expect(kimiResolved.accountUsageEnv?.SSL_CERT_FILE).toBe(trailingSpaceCertPath);
+
+      const whitespaceOnlyResolved = resolveOarRuntimeEnvironment('factory', {
+        homeDirectory: root,
+        runtimeEnvironmentOverrides: {
+          factory: { SSL_CERT_FILE: ' ' }
+        }
+      });
+      expect(whitespaceOnlyResolved.accountUsageEnv?.SSL_CERT_FILE).toBe(' ');
+
+      const exactEmptyResolved = resolveOarRuntimeEnvironment('factory', {
+        homeDirectory: root,
+        runtimeEnvironmentOverrides: {
+          factory: { SSL_CERT_FILE: '' }
+        }
+      });
+      expect(exactEmptyResolved.accountUsageEnv?.SSL_CERT_FILE).toBeNull();
+
+      const fakeDroid = path.join(root, 'fake-droid');
+      writeFileSync(fakeDroid, '#!/bin/sh\necho "0.50.0"\n', { mode: 0o755 });
+      chmodSync(fakeDroid, 0o755);
+
+      const realAdapter = new DefaultOarRuntimeAdapter();
+      await expect(
+        realAdapter.accountUsage(
+          'factory',
+          { kind: 'available', via: 'executable', command: fakeDroid, version: '0.50.0' },
+          { env: factoryResolved.accountUsageEnv, timeoutMs: 5_000 }
+        )
+      ).rejects.toMatchObject({ name: 'UnsupportedOptionError' });
+    } finally {
+      if (prevCert === undefined) delete process.env.SSL_CERT_FILE;
+      else process.env.SSL_CERT_FILE = prevCert;
+    }
+  });
+
+  it('RUX-4A-03: returns undefined non-blockingly when opencode.jsonc is a writerless POSIX FIFO (both direct and swapped after pre-verify)', async () => {
+    if (process.platform === 'win32') return;
+    const root = tempDir('workbench-rux4a-r3-03-');
+    const dataDir = createOpenCodeDataRoot(root);
+    const { db, store, runtimeId } = createStoreWithInstallation('opencode');
+    const adapter = createStatusMockAdapter({
+      listModels: vi.fn(async () => ({
+        kind: 'ok' as const,
+        models: [
+          { id: 'opencode-go/beam-contributor' },
+          { id: 'opencode-go/deepseek-v4.1-flash' }
+        ]
+      }))
+    });
+
+    try {
+      // Case 1: Direct writerless POSIX FIFO at opencode.jsonc
+      const directHome = path.join(root, 'home-direct-fifo');
+      const directConfigDir = path.join(directHome, '.config', 'opencode');
+      const directFifo = path.join(directConfigDir, 'opencode.jsonc');
+      mkdirSync(directConfigDir, { recursive: true });
+      expect(await defaultMakeFifo(directFifo)).toBe(true);
+
+      const directStatus = await new OarNativeStatusService({
+        store,
+        dataRoot: path.join(root, 'runtime-direct-fifo'),
+        authorizer: new LocalOwnerRuntimeAuthorizer(),
+        nativeDataDirectory: dataDir,
+        homeDirectory: directHome,
+        hostEnv: { HOME: directHome },
+        oarAdapter: adapter
+      }).inspect({ runtimeId });
+      expect(directStatus.models[0]?.modelId).toBe('beam-contributor');
+      expect(directStatus.models.some((m) => m.isDefault)).toBe(false);
+
+      // Case 2: Regular file replaced by a writerless POSIX FIFO between pre-verify and fs.open
+      const swapHome = path.join(root, 'home-swap-fifo');
+      const swapConfigDir = path.join(swapHome, '.config', 'opencode');
+      const swapTarget = path.join(swapConfigDir, 'opencode.jsonc');
+      const stagedFifo = path.join(swapConfigDir, 'opencode.jsonc.fifo');
+      mkdirSync(swapConfigDir, { recursive: true });
+      writeFileSync(swapTarget, '{"model":"opencode-go/deepseek-v4.1-flash"}');
+      expect(await defaultMakeFifo(stagedFifo)).toBe(true);
+
+      const originalOpen = fsPromises.open;
+      let swappedToFifo = false;
+      const openSpy = vi.spyOn(fsPromises, 'open').mockImplementation(async (filePath, flags, mode) => {
+        if (!swappedToFifo && String(filePath) === path.resolve(swapTarget)) {
+          swappedToFifo = true;
+          renameSync(stagedFifo, swapTarget);
+        }
+        return originalOpen(filePath, flags, mode);
+      });
+      try {
+        const inspectPromise = new OarNativeStatusService({
+          store,
+          dataRoot: path.join(root, 'runtime-swap-fifo'),
+          authorizer: new LocalOwnerRuntimeAuthorizer(),
+          nativeDataDirectory: dataDir,
+          homeDirectory: swapHome,
+          hostEnv: { HOME: swapHome },
+          oarAdapter: adapter
+        }).inspect({ runtimeId });
+
+        const swapStatus = await Promise.race([
+          inspectPromise,
+          new Promise<never>((_, reject) => {
+            const timer = setTimeout(
+              () => reject(new Error('readBoundedUtf8FileNoSymlink blocked on writerless FIFO')),
+              2_000
+            );
+            timer.unref?.();
+          })
+        ]);
+
+        expect(swappedToFifo).toBe(true);
+        expect(swapStatus.models[0]?.modelId).toBe('beam-contributor');
+        expect(swapStatus.models.some((m) => m.isDefault)).toBe(false);
+      } finally {
+        openSpy.mockRestore();
+      }
+    } finally {
+      db.close();
     }
   });
 });

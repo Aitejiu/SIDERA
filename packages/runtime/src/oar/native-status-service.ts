@@ -325,7 +325,8 @@ async function readBoundedUtf8FileNoSymlink(
   if (!before.ok || before.size > maxBytes) {
     return undefined;
   }
-  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  const flags =
+    fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
   let handle: fs.FileHandle | undefined;
   try {
     handle = await fs.open(filePath, flags);

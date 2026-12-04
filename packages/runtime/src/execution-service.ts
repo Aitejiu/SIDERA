@@ -1784,7 +1784,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         if (event.outcome.kind === 'completed') {
           this.#settleRun(run, 'succeeded', 'completed', {
             outcome: 'succeeded',
-            ...(run.accumulatedText === '' ? {} : { text: run.accumulatedText })
+            ...(run.accumulatedText === '' ? {} : { text: redactText(run.accumulatedText) })
           });
         } else if (event.outcome.kind === 'aborted') {
           this.#settleRun(run, 'interrupted', 'interrupted', {

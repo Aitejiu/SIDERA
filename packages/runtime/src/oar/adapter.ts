@@ -7,6 +7,7 @@ import type {
   AccountUsageSnapshot,
   AuthStatus,
   AvailableInstallation,
+  Event,
   InstallationSnapshot,
   ListModelsResult,
   ModelEntry,
@@ -31,12 +32,13 @@ import {
 } from './catalog.js';
 import { isOarHostHttpEnvKey } from './environment.js';
 import {
+  createProtocolSecretRedactor,
   createStrictFifoMcpHandoff,
   extractMcpSensitiveValues,
   extractProxySensitiveValues,
   optionsHasMcpCredentials,
   redactErrorWithSecrets,
-  redactValueWithSecrets,
+  redactProtocolValueWithSecrets,
   type MakeFifoFn,
   type StrictFifoMcpHandoff
 } from './fifo-mcp-handoff.js';
@@ -275,30 +277,161 @@ export async function probePiExecutableFallback(
   }
 }
 
-function wrapSessionWithFifoAndRedaction(
+type StreamableTextDeltaEvent = Extract<Event, { readonly kind: 'text_delta' }>;
+type StreamableReasoningTextEvent = Extract<Event, { readonly kind: 'reasoning' }> & {
+  readonly content: { readonly kind: 'text'; readonly text: string };
+};
+
+interface PendingStreamBuffer {
+  readonly streamKey: string;
+  readonly mode: 'text_delta' | 'reasoning';
+  template: StreamableTextDeltaEvent | StreamableReasoningTextEvent;
+  buffer: string;
+}
+
+function buildStreamEmission(pending: PendingStreamBuffer, text: string): Event {
+  if (pending.mode === 'text_delta') {
+    return { ...(pending.template as StreamableTextDeltaEvent), text };
+  }
+  const reasoning = pending.template as StreamableReasoningTextEvent;
+  return {
+    ...reasoning,
+    content: {
+      ...reasoning.content,
+      text
+    }
+  };
+}
+
+function safeUtf16SplitIndex(text: string, keepTail: number): number {
+  let splitAt = text.length - keepTail;
+  if (splitAt > 0 && splitAt < text.length) {
+    const prevCode = text.charCodeAt(splitAt - 1);
+    if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
+      splitAt -= 1;
+    }
+  }
+  return splitAt;
+}
+
+export function wrapSessionWithFifoAndRedaction(
   session: Session,
   handoff: StrictFifoMcpHandoff | undefined,
   secrets: readonly string[]
 ): Session {
   if (handoff === undefined && secrets.length === 0) return session;
+  const redactor = createProtocolSecretRedactor(secrets);
   const redactAsync = async <T>(fn: () => Promise<T>): Promise<T> => {
     try {
-      return redactValueWithSecrets(await fn(), secrets);
+      return redactor.redactProtocolValue(await fn());
     } catch (error) {
-      throw redactErrorWithSecrets(error, secrets);
+      throw redactor.redactError(error);
     }
   };
   return {
     ...session,
-    events: (observer, opts) =>
-      session.events((event) => observer(redactValueWithSecrets(event, secrets)), opts),
+    events: (observer, opts) => {
+      if (redactor.keepTail === 0) {
+        return session.events((event) => observer(redactor.redactProtocolValue(event)), opts);
+      }
+      let unsubscribed = false;
+      let pending: PendingStreamBuffer | undefined;
+
+      const flushPending = (): void => {
+        if (pending === undefined) return;
+        const current = pending;
+        pending = undefined;
+        const finalText = redactor.redactText(current.buffer, false);
+        if (finalText !== '' && !unsubscribed) {
+          observer(buildStreamEmission(current, finalText));
+        }
+      };
+
+      const pushStreamChunk = (
+        streamKey: string,
+        mode: 'text_delta' | 'reasoning',
+        template: StreamableTextDeltaEvent | StreamableReasoningTextEvent,
+        chunk: string
+      ): void => {
+        if (pending !== undefined && pending.streamKey !== streamKey) {
+          flushPending();
+          if (unsubscribed) return;
+        }
+        if (pending === undefined) {
+          pending = { streamKey, mode, template, buffer: chunk };
+        } else {
+          pending.template = template;
+          pending.buffer += chunk;
+        }
+        if (pending.buffer.length <= redactor.keepTail) {
+          return;
+        }
+        const redacted = redactor.redactText(pending.buffer, true);
+        if (redacted.length <= redactor.keepTail) {
+          pending.buffer = redacted;
+          return;
+        }
+        const splitAt = safeUtf16SplitIndex(redacted, redactor.keepTail);
+        if (splitAt <= 0) {
+          pending.buffer = redacted;
+          return;
+        }
+        const safePrefix = redacted.slice(0, splitAt);
+        pending.buffer = redacted.slice(splitAt);
+        if (!unsubscribed) {
+          observer(buildStreamEmission(pending, safePrefix));
+        }
+      };
+
+      const rawUnsub = session.events((event) => {
+        if (unsubscribed) return;
+        if (event.kind === 'text_delta') {
+          const streamKey = JSON.stringify([
+            'text_delta',
+            event.sessionId,
+            event.messageId ?? null,
+            event.phase ?? null,
+            event.agentPath
+          ]);
+          const template = redactor.redactProtocolValue({
+            ...event,
+            text: ''
+          }) as StreamableTextDeltaEvent;
+          pushStreamChunk(streamKey, 'text_delta', template, event.text);
+          return;
+        }
+        if (event.kind === 'reasoning' && event.content.kind === 'text') {
+          const streamKey = JSON.stringify([
+            'reasoning',
+            event.sessionId,
+            event.messageId ?? null,
+            event.agentPath
+          ]);
+          const template = redactor.redactProtocolValue({
+            ...event,
+            content: { ...event.content, text: '' }
+          }) as StreamableReasoningTextEvent;
+          pushStreamChunk(streamKey, 'reasoning', template, event.content.text);
+          return;
+        }
+        flushPending();
+        if (unsubscribed) return;
+        observer(redactor.redactProtocolValue(event));
+      }, opts);
+
+      return () => {
+        unsubscribed = true;
+        pending = undefined;
+        rawUnsub();
+      };
+    },
     ...(session.rawEvents === undefined
       ? {}
       : {
           rawEvents: (observer, cursor) =>
-            session.rawEvents!((rec) => observer(redactValueWithSecrets(rec, secrets)), cursor)
+            session.rawEvents!((rec) => observer(redactor.redactProtocolValue(rec)), cursor)
         }),
-    records: () => redactValueWithSecrets(session.records(), secrets),
+    records: () => redactor.redactProtocolValue(session.records()),
     prompt: (input, opts) => redactAsync(() => session.prompt(input, opts)),
     ...(session.steer === undefined
       ? {}
@@ -665,7 +798,7 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
         ...(oarEnv === undefined ? {} : { env: oarEnv }),
         ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs })
       });
-      return redactValueWithSecrets(result, proxySecrets);
+      return redactProtocolValueWithSecrets(result, proxySecrets);
     } catch (error) {
       throw redactErrorWithSecrets(error, proxySecrets);
     }
@@ -691,7 +824,7 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
           ...(oarEnv === undefined ? {} : { env: oarEnv }),
           ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs })
         });
-        return redactValueWithSecrets(
+        return redactProtocolValueWithSecrets(
           await auth.listProviders({ resolve: options.resolve }),
           proxySecrets
         );
@@ -724,7 +857,7 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
                 modelsPath: path.join(agentDir, 'models.json')
               }
         );
-        return redactValueWithSecrets(
+        return redactProtocolValueWithSecrets(
           await auth.listProviders({ resolve: options.resolve }),
           proxySecrets
         );
@@ -742,7 +875,7 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
         resolve: options.resolve,
         ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs })
       });
-      return redactValueWithSecrets(result, proxySecrets);
+      return redactProtocolValueWithSecrets(result, proxySecrets);
     } catch (error) {
       throw redactErrorWithSecrets(error, proxySecrets);
     }
@@ -769,7 +902,7 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
         ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs })
       });
       if (kind === 'pi' && result?.kind === 'ok') {
-        return redactValueWithSecrets(
+        return redactProtocolValueWithSecrets(
           await enrichPiListModelsResult(result, installation, {
             ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
             ...(oarEnv === undefined ? {} : { env: oarEnv }),
@@ -779,7 +912,7 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
           proxySecrets
         );
       }
-      return redactValueWithSecrets(result, proxySecrets);
+      return redactProtocolValueWithSecrets(result, proxySecrets);
     } catch (error) {
       throw redactErrorWithSecrets(error, proxySecrets);
     }
@@ -804,7 +937,7 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
         ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
         limitResetDetails: false
       });
-      return redactValueWithSecrets(result, proxySecrets);
+      return redactProtocolValueWithSecrets(result, proxySecrets);
     } catch (error) {
       throw redactErrorWithSecrets(error, proxySecrets);
     }
