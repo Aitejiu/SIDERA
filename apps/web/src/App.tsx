@@ -438,8 +438,6 @@ export function App() {
     ) {
       return;
     }
-    autoSyncAttemptedRef.current = true;
-    setInitialGetEmptyEligible(false);
     void syncRuntimes();
   }, [
     initialGetEmptyEligible,

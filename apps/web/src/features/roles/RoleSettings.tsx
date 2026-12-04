@@ -443,16 +443,25 @@ export function RoleSettings({
     setError(null);
     setNotice(null);
     try {
-      // Front-end pre-write verification + optimistic revision concurrency protection:
-      // re-verifies live role binding/revision, runtime config revision/runtimeId, sharing,
-      // and idle state right before mutating (does not claim cross-client transaction atomicity).
-      const [liveIdle, liveRoles, liveConfig] = await Promise.all([
-        checkRoleIdleLive(role.roleId),
+      // Front-end two-stage pre-write verification + optimistic revision concurrency protection:
+      // Stage 1 completes the slower idle probe first; Stage 2 then reads live role binding/revision
+      // and runtime config right before mutating so a binding change during the idle wait cannot
+      // slip past with a stale roles snapshot (does not claim cross-client transaction atomicity).
+      const liveIdle = await checkRoleIdleLive(role.roleId);
+      if (!mountedRef.current) return;
+      setIdleStatus(liveIdle);
+      if (liveIdle !== 'idle') {
+        setError(
+          '当前智能体存在进行中或待处理的工作（或空闲状态未确认），请待空闲后再切换运行时版本。'
+        );
+        return;
+      }
+
+      const [liveRoles, liveConfig] = await Promise.all([
         chatApi.listRoles(true).catch(() => null),
         chatApi.getRuntimeConfig(savedConfig.runtimeConfigId).catch(() => null)
       ]);
       if (!mountedRef.current) return;
-      setIdleStatus(liveIdle);
 
       if (latest.current.configSelection !== (role.runtimeConfigId ?? '')) {
         setError('运行配置草稿已修改，请先保存或放弃更改后再切换运行时版本。');
@@ -490,12 +499,6 @@ export function RoleSettings({
       if (liveConfig.runtimeId !== savedConfig.runtimeId) {
         onConfigChanged?.(liveConfig);
         setError('当前运行配置的运行时绑定已变更，已刷新最新状态，请核对后再试。');
-        return;
-      }
-      if (liveIdle !== 'idle') {
-        setError(
-          '当前智能体存在进行中或待处理的工作（或空闲状态未确认），请待空闲后再切换运行时版本。'
-        );
         return;
       }
 
