@@ -458,8 +458,8 @@
   display: grid;
   gap: 8px;
   width: 100%;
-  max-width: min(var(--chat-measure-max, 768px), 100%);
-  margin: 0 0 20px;
+  max-width: min(var(--chat-measure-max, 800px), 100%);
+  margin: 0 auto 20px;
 }
 
 .context-boundary {

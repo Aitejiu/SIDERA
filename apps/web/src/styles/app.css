@@ -609,7 +609,7 @@
   padding: var(--stage-pad-y) var(--stage-pad-x) 24px;
   overflow-y: auto;
   overscroll-behavior: contain;
-  scrollbar-gutter: stable;
+  scrollbar-gutter: stable both-edges;
 }
 
 .chat-welcome {
@@ -715,8 +715,8 @@
   display: grid;
   gap: 16px;
   width: 100%;
-  max-width: min(var(--chat-measure-max, 768px), 100%);
-  margin: 0 0 28px;
+  max-width: min(var(--chat-measure-max, 800px), 100%);
+  margin: 0 auto 28px;
 }
 
 .turn-group:last-child {
@@ -727,8 +727,8 @@
   display: grid;
   gap: 8px;
   width: 100%;
-  max-width: min(var(--chat-measure-max, 768px), 100%);
-  margin: 0 0 20px;
+  max-width: min(var(--chat-measure-max, 800px), 100%);
+  margin: 0 auto 20px;
 }
 
 .local-command {
@@ -878,8 +878,8 @@
 }
 
 .status-succeeded {
-  color: var(--complete);
-  background: var(--complete-bg);
+  color: var(--secondary);
+  background: var(--inset);
 }
 
 .status-failed,
@@ -1249,8 +1249,8 @@
 .messages-end {
   display: flex;
   justify-content: flex-start;
-  max-width: min(var(--chat-measure-max, 768px), 100%);
-  margin: 0;
+  max-width: min(var(--chat-measure-max, 800px), 100%);
+  margin-inline: auto;
   padding-top: 4px;
 }
 
@@ -1282,8 +1282,8 @@
   position: relative;
   overflow: visible;
   width: 100%;
-  max-width: min(var(--chat-measure-max, 768px), 100%);
-  margin: 0;
+  max-width: min(var(--chat-measure-max, 800px), 100%);
+  margin-inline: auto;
   padding: 9px 10px 8px 13px;
   border: 1px solid var(--control-border);
   border-radius: var(--radius-xl);
@@ -1485,16 +1485,16 @@
 }
 
 .composer-error {
-  max-width: min(var(--chat-measure-max, 768px), 100%);
-  margin: 0 0 6px;
+  max-width: min(var(--chat-measure-max, 800px), 100%);
+  margin: 0 auto 6px;
   color: var(--blocked);
   font-size: 12px;
   line-height: 18px;
 }
 
 .composer-hint {
-  max-width: min(var(--chat-measure-max, 768px), 100%);
-  margin: 0 0 6px;
+  max-width: min(var(--chat-measure-max, 800px), 100%);
+  margin: 0 auto 6px;
   color: var(--attention);
   font-size: 12px;
   line-height: 18px;

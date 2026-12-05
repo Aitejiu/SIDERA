@@ -443,7 +443,7 @@ describe('WBX-1 three-column shell & unified agent sidebar', () => {
     expect(document.querySelector('.workbench-sidebar')).toBeInTheDocument();
 
     const nav = screen.getByRole('navigation', { name: '主导航' });
-    const navButtons = nav.querySelectorAll('button');
+    const navButtons = nav.querySelectorAll('.global-sidebar__item');
     expect(navButtons).toHaveLength(5);
     expect(within(nav).getByRole('button', { name: '对话' })).toHaveAttribute('aria-current', 'page');
     expect(within(nav).getByRole('button', { name: '智能体' })).toBeVisible();
@@ -456,6 +456,8 @@ describe('WBX-1 three-column shell & unified agent sidebar', () => {
     const user = userEvent.setup();
     render(<App />);
 
+    const grouping = await screen.findByRole('group', { name: '会话分组方式' });
+    await user.click(within(grouping).getByRole('button', { name: '智能体' }));
     await screen.findByText('架构设计师');
     expect(screen.getByText('代码审查员')).toBeVisible();
     expect(screen.queryByText('已归档助手')).not.toBeInTheDocument();
@@ -494,8 +496,12 @@ describe('WBX-1 three-column shell & unified agent sidebar', () => {
     expect(screen.getByText('历史归档会话')).toBeVisible();
 
     // Switch to recent mode
-    await user.click(screen.getByRole('button', { name: '按最近' }));
-    expect(screen.getByRole('button', { name: '按最近' })).toHaveAttribute('aria-pressed', 'true');
+    const groupingBar = screen.getByRole('group', { name: '会话分组方式' });
+    await user.click(within(groupingBar).getByRole('button', { name: '最近' }));
+    expect(within(groupingBar).getByRole('button', { name: '最近' })).toHaveAttribute(
+      'aria-pressed',
+      'true'
+    );
     expect(screen.getByText('重构三列工作台')).toBeVisible();
     expect(screen.getByText('历史归档会话')).toBeVisible();
   });
@@ -504,6 +510,8 @@ describe('WBX-1 three-column shell & unified agent sidebar', () => {
     const user = userEvent.setup();
     render(<App />);
 
+    const grouping = await screen.findByRole('group', { name: '会话分组方式' });
+    await user.click(within(grouping).getByRole('button', { name: '智能体' }));
     await screen.findByText('点击发起新对话');
     await user.click(screen.getByRole('button', { name: '点击发起新对话' }));
     await waitFor(() =>
@@ -626,6 +634,8 @@ describe('WBX-1 three-column shell & unified agent sidebar', () => {
     render(<App />);
 
     await screen.findByText('会话列表读取失败');
+    const grouping = screen.getByRole('group', { name: '会话分组方式' });
+    await user.click(within(grouping).getByRole('button', { name: '智能体' }));
     expect(screen.getByText('架构设计师')).toBeVisible();
     expect(screen.getByRole('button', { name: '使用 代码审查员 新建对话' })).toBeVisible();
     expect(screen.getByRole('button', { name: '配置 架构设计师' })).toBeVisible();
@@ -638,6 +648,8 @@ describe('WBX-1 three-column shell & unified agent sidebar', () => {
     await screen.findByText('智能体列表读取失败');
     expect(screen.queryByText('还没有活跃智能体或对话。')).not.toBeInTheDocument();
     expect(screen.getByText('重构三列工作台')).toBeVisible();
+    const errorGrouping = screen.getByRole('group', { name: '会话分组方式' });
+    await user.click(within(errorGrouping).getByRole('button', { name: '智能体' }));
     await user.click(screen.getByRole('button', { name: '重试' }));
     await waitFor(() => expect(screen.getByText('架构设计师')).toBeVisible());
   });

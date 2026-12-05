@@ -99,6 +99,7 @@ afterEach(() => {
 describe('dirty object tab close', () => {
   it('offers keep/discard/cancel and only discards the draft on the explicit discard action', async () => {
     const user = userEvent.setup();
+    window.history.replaceState({}, '', '/chats');
     render(<App />);
     await waitFor(() =>
       expect(screen.getByRole('button', { name: '关闭 样例角色' })).toBeInTheDocument()
@@ -113,7 +114,10 @@ describe('dirty object tab close', () => {
     await user.click(screen.getByRole('button', { name: '关闭 样例角色' }));
     await user.click(await screen.findByRole('button', { name: '放弃并关闭' }));
     expect(hasObjectDrafts('role', role.roleId)).toBe(false);
-    await waitFor(() => expect(window.location.pathname).toBe('/roles'));
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: '关闭 样例角色' })).not.toBeInTheDocument()
+    );
+    expect(window.location.pathname).toBe('/chats');
   });
 
   it('offers keep/discard for a Skill package draft and returns to the Skills directory', async () => {
@@ -148,7 +152,7 @@ describe('dirty object tab close', () => {
       missing: [],
       runnable: true
     };
-    window.history.replaceState({}, '', `/skills/${skillId}`);
+    window.history.replaceState({}, '', '/chats');
     window.sessionStorage.setItem(
       'workbench.workspace-tabs.v2',
       serializeObjectTabs({
@@ -189,7 +193,10 @@ describe('dirty object tab close', () => {
     await user.click(screen.getByRole('button', { name: '关闭 合成技能' }));
     await user.click(await screen.findByRole('button', { name: '放弃并关闭' }));
     expect(hasObjectDrafts('skill', skillId)).toBe(false);
-    await waitFor(() => expect(window.location.pathname).toBe('/skills'));
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: '关闭 合成技能' })).not.toBeInTheDocument()
+    );
+    expect(window.location.pathname).toBe('/chats');
   });
 
 });

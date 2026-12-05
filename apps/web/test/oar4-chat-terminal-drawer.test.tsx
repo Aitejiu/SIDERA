@@ -2,7 +2,7 @@
 import '@testing-library/jest-dom/vitest';
 
 import { useLayoutEffect } from 'react';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -628,8 +628,9 @@ describe('OAR-4 5-item sidebar, chat project terminal drawer & dynamic image gui
       />
     );
     await waitFor(() => expect(api.getChat).toHaveBeenCalled());
-    const attachButton = screen.getByRole('button', { name: '添加附件' });
-    expect(attachButton.getAttribute('title')).toContain('Codex CLI 支持 PNG 图片输入');
+    fireEvent.click(screen.getByRole('button', { name: '添加附件或引用' }));
+    const attachItem = screen.getByRole('menuitem', { name: /上传附件/ });
+    expect(attachItem.getAttribute('title')).toContain('Codex CLI 支持 PNG 图片输入');
 
     rerender(
       <ChatWorkspace
@@ -642,6 +643,8 @@ describe('OAR-4 5-item sidebar, chat project terminal drawer & dynamic image gui
         onArchive={async () => undefined}
       />
     );
-    expect(attachButton.getAttribute('title')).toContain('不支持图片输入');
+    expect(
+      screen.getByRole('menuitem', { name: /上传附件/ }).getAttribute('title')
+    ).toContain('不支持图片输入');
   });
 });

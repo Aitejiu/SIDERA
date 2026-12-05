@@ -1,4 +1,4 @@
-import type { RefObject } from 'react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
 import {
   Bot,
   Boxes,
@@ -7,7 +7,8 @@ import {
   MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
-  SlidersHorizontal
+  SlidersHorizontal,
+  X
 } from 'lucide-react';
 
 export type SidebarSection =
@@ -20,9 +21,26 @@ export type SidebarSection =
   | 'connections'
   | 'none';
 
+export interface SidebarActivityItem {
+  readonly chatId: string;
+  readonly title: string;
+  readonly project: string;
+  readonly status: string;
+  readonly kind: 'running' | 'attention' | 'completed';
+}
+
+export interface SidebarActivity {
+  readonly runningCount: number;
+  readonly attentionCount: number;
+  readonly completedCount: number;
+  readonly items: readonly SidebarActivityItem[];
+}
+
 export interface SidebarProps {
   readonly active: SidebarSection;
   readonly collapsed?: boolean;
+  readonly activity?: SidebarActivity;
+  readonly onOpenActiveChat?: (chatId: string) => void;
   readonly onToggleCollapsed?: () => void;
   readonly onOpenChats: () => void;
   readonly onOpenRoles: () => void;
@@ -42,9 +60,18 @@ interface PrimaryNavItem {
   readonly icon: typeof MessageSquare;
 }
 
+function activityTone(activity: SidebarActivity): 'running' | 'attention' | 'completed' | 'none' {
+  if (activity.runningCount > 0) return 'running';
+  if (activity.attentionCount > 0) return 'attention';
+  if (activity.completedCount > 0) return 'completed';
+  return 'none';
+}
+
 export function Sidebar({
   active,
   collapsed = false,
+  activity,
+  onOpenActiveChat,
   onToggleCollapsed,
   onOpenChats,
   onOpenRoles,
@@ -57,6 +84,69 @@ export function Sidebar({
 }: SidebarProps) {
   const chatsActive = active === 'chats' || active === 'terminals' || active === 'none';
   const runtimesActive = active === 'runtimes' || active === 'runtime-configs';
+  const [peekOpen, setPeekOpen] = useState(false);
+  const [peekPinned, setPeekPinned] = useState(false);
+  const peekAnchorRef = useRef<HTMLDivElement | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
+  const tone = activity === undefined ? 'none' : activityTone(activity);
+  const activityItems = activity?.items ?? [];
+
+  const clearCloseTimer = () => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  };
+
+  const openPeek = (pinned: boolean) => {
+    clearCloseTimer();
+    setPeekOpen(true);
+    if (pinned) setPeekPinned(true);
+  };
+
+  const closePeek = (force = false) => {
+    clearCloseTimer();
+    if (peekPinned && !force) return;
+    setPeekOpen(false);
+    setPeekPinned(false);
+  };
+
+  const scheduleClose = () => {
+    if (peekPinned) return;
+    clearCloseTimer();
+    closeTimerRef.current = window.setTimeout(() => {
+      peekClose();
+    }, 140);
+  };
+
+  const peekClose = () => {
+    setPeekOpen(false);
+    setPeekPinned(false);
+    closeTimerRef.current = null;
+  };
+
+  useEffect(() => () => clearCloseTimer(), []);
+
+  useEffect(() => {
+    if (!peekOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (target === null) return;
+      if (peekAnchorRef.current?.contains(target)) return;
+      peekClose();
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      event.preventDefault();
+      peekClose();
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [peekOpen]);
 
   const navItems: readonly PrimaryNavItem[] = [
     {
@@ -140,19 +230,103 @@ export function Sidebar({
       <nav className="global-sidebar__nav" aria-label="主导航">
         {navItems.map((item) => {
           const Icon = item.icon;
+          const isChats = item.key === 'chats';
+          const badge = isChats && tone !== 'none' && activity !== undefined;
           return (
-            <button
+            <div
               key={item.key}
-              type="button"
-              className={`global-sidebar__item${item.active ? ' is-active' : ''}`}
-              aria-label={item.label}
-              aria-current={item.active ? 'page' : undefined}
-              title={item.label}
-              onClick={item.onClick}
+              ref={isChats ? peekAnchorRef : undefined}
+              className="global-sidebar__nav-row"
+              onMouseEnter={() => {
+                if (badge) openPeek(false);
+              }}
+              onMouseLeave={() => {
+                if (badge) scheduleClose();
+              }}
             >
-              <Icon size={16} aria-hidden="true" />
-              {!collapsed ? <span>{item.label}</span> : null}
-            </button>
+              <button
+                type="button"
+                className={`global-sidebar__item${item.active ? ' is-active' : ''}`}
+                aria-label={item.label}
+                aria-current={item.active ? 'page' : undefined}
+                title={item.label}
+                onClick={item.onClick}
+              >
+                <Icon size={16} aria-hidden="true" />
+                {!collapsed ? <span>{item.label}</span> : null}
+                {badge && !collapsed ? (
+                  <span className={`global-sidebar__activity-tone is-${tone}`} aria-hidden="true" />
+                ) : null}
+              </button>
+              {badge ? (
+                <button
+                  type="button"
+                  className={`global-sidebar__activity is-${tone}`}
+                  aria-label={`查看后台对话活动（${activity?.runningCount ?? 0} 个运行中，${activity?.attentionCount ?? 0} 个待处理）`}
+                  aria-expanded={peekOpen}
+                  aria-haspopup="dialog"
+                  title="查看后台对话"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    openPeek(true);
+                  }}
+                >
+                  {(activity?.runningCount ?? 0) > 0 ? (
+                    <span className="global-sidebar__activity-count tabular-nums">
+                      {activity?.runningCount}
+                    </span>
+                  ) : null}
+                </button>
+              ) : null}
+
+              {isChats && peekOpen && activity !== undefined ? (
+                <div
+                  className="global-sidebar__activity-popover"
+                  role="dialog"
+                  aria-label="活跃对话速览"
+                  onMouseEnter={() => openPeek(false)}
+                  onMouseLeave={() => scheduleClose()}
+                >
+                  <div className="global-sidebar__activity-head">
+                    <strong>活跃对话</strong>
+                    <button
+                      type="button"
+                      className="global-sidebar__activity-close"
+                      aria-label="关闭活跃对话速览"
+                      onClick={() => closePeek(true)}
+                    >
+                      <X size={13} aria-hidden="true" />
+                    </button>
+                  </div>
+                  {activityItems.length === 0 ? (
+                    <p className="global-sidebar__activity-empty">暂无后台活动。</p>
+                  ) : (
+                    <ul className="global-sidebar__activity-list">
+                      {activityItems.map((entry) => (
+                        <li key={`${entry.kind}:${entry.chatId}`}>
+                          <button
+                            type="button"
+                            className={`global-sidebar__activity-item is-${entry.kind}`}
+                            onClick={() => {
+                              closePeek(true);
+                              if (onOpenActiveChat) onOpenActiveChat(entry.chatId);
+                            }}
+                          >
+                            <span className="global-sidebar__activity-dot" aria-hidden="true" />
+                            <span className="global-sidebar__activity-body">
+                              <strong>{entry.title}</strong>
+                              <span>
+                                {entry.project} · {entry.status}
+                              </span>
+                            </span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              ) : null}
+            </div>
           );
         })}
       </nav>

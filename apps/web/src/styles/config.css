@@ -435,9 +435,9 @@
 }
 
 .config-badge--complete {
-  border-color: var(--complete-line);
-  background: var(--complete-bg);
-  color: var(--complete);
+  border-color: var(--line);
+  background: var(--surface-subtle);
+  color: var(--secondary);
 }
 
 .config-badge--attention {

@@ -180,6 +180,7 @@ export function WorkbenchAppearancePopover({
   ];
 
   const groupingOptions: ReadonlyArray<{ readonly value: WorkbenchSidebarGrouping; readonly label: string }> = [
+    { value: 'by-project', label: '按项目' },
     { value: 'by-agent', label: '按智能体' },
     { value: 'recent', label: '按最近' }
   ];

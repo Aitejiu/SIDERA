@@ -336,7 +336,8 @@ describe('chat composer', () => {
 
   it('adds a relative line selection and sends it with the message', async () => {
     const { onSend, onProjectRefsChange } = renderComposer({ value: '请说明这段' });
-    fireEvent.click(screen.getByRole('button', { name: '引用项目文件' }));
+    fireEvent.click(screen.getByRole('button', { name: '添加附件或引用' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /引用工作区文件/ }));
     fireEvent.change(screen.getByLabelText('项目相对路径'), {
       target: { value: 'src/app.ts' }
     });
@@ -355,7 +356,8 @@ describe('chat composer', () => {
     fireEvent.click(screen.getByRole('button', { name: '发送消息' }));
     await waitFor(() => expect(onSend).toHaveBeenCalledWith('', refs));
 
-    fireEvent.click(screen.getByRole('button', { name: '引用项目文件' }));
+    fireEvent.click(screen.getByRole('button', { name: '添加附件或引用' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /引用工作区文件/ }));
     fireEvent.change(screen.getByLabelText('项目相对路径'), {
       target: { value: '/etc/passwd' }
     });
@@ -487,7 +489,8 @@ describe('chat composer', () => {
   it('disables project selection when the host has not authorized a root', () => {
     renderComposer({ value: '普通文本', projectContext: { authorized: false, reasonCode: 'project_not_authorized' } });
     expect(screen.getByText(/项目文件读取未授权/)).toBeVisible();
-    expect(screen.getByRole('button', { name: '引用项目文件' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: '添加附件或引用' }));
+    expect(screen.getByRole('menuitem', { name: /引用工作区文件/ })).toBeDisabled();
   });
 
   it('ignores keyCode 229 IME confirmation Enter for both sending and directory suggestion selection (W14A-F02)', () => {

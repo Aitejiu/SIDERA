@@ -1,8 +1,8 @@
 :root,
 [data-theme="light"] {
   color-scheme: light;
-  --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC",
-    "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
   --font-mono: ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono",
     monospace;
 
@@ -16,7 +16,7 @@
   --hover: #eaeaef;
   --selected: #e4e4e7;
 
-  --ink: #09090b;
+  --ink: #18181b;
   --secondary: #3f3f46;
   --muted: #52525b;
   --faint: #71717a;
@@ -72,7 +72,7 @@
   /* Customizable Three-Column Workbench Tokens */
   --left-sidebar-width: 264px;
   --right-panel-width: 324px;
-  --chat-measure-max: 768px;
+  --chat-measure-max: 800px;
   --right-terminal-ratio: 0.42;
   --sidebar-width: var(--left-sidebar-width);
   --rail-width: clamp(244px, 19vw, 280px);
@@ -91,22 +91,22 @@
   color-scheme: dark;
 
   /* Precision Zinc Studio · Dark */
-  --app-shell: #0d0d10;
-  --canvas: #141417;
-  --surface: #1b1b20;
-  --surface-subtle: #17171b;
-  --surface-raised: #202026;
-  --inset: #222228;
-  --hover: #232329;
-  --selected: #2b2b33;
+  --app-shell: #16171a;
+  --canvas: #0f1012;
+  --surface: #1b1c20;
+  --surface-subtle: #17181b;
+  --surface-raised: #202126;
+  --inset: #222329;
+  --hover: #24252b;
+  --selected: #2b2c33;
 
   --ink: #f4f4f5;
   --secondary: #d4d4d8;
   --muted: #a1a1aa;
   --faint: #7c7c86;
 
-  --line: #26262c;
-  --control-border: #363640;
+  --line: #27272a;
+  --control-border: #37373d;
 
   --primary: #f4f4f5;
   --primary-hover: #e4e4e7;

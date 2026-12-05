@@ -9,6 +9,7 @@ import {
 } from 'react';
 import {
   ArrowUp,
+  AtSign,
   Check,
   ChevronDown,
   FileText,
@@ -59,7 +60,7 @@ import {
   parsePermissionSlashCommand,
   permissionModeLabel
 } from './PermissionModeMenu.js';
-import { WorkspaceDirectoryPicker } from './WorkspaceDirectoryPicker.js';
+import { useContainedPopoverStyle } from './useContainedPopoverStyle.js';
 
 interface ChatComposerProps {
   readonly chatId?: string;
@@ -76,6 +77,7 @@ interface ChatComposerProps {
   readonly mentionLoading?: boolean;
   readonly onRequestMentionCandidates?: () => void | Promise<void>;
   readonly modelSummaryLabel?: string;
+  readonly modelSummaryTitle?: string;
   readonly onOpenSettings?: () => void;
   readonly onStartNewChat?: () => void;
   readonly workspaceDirectory?: string;
@@ -216,11 +218,9 @@ export function ChatComposer({
   mentionLoading = false,
   onRequestMentionCandidates,
   modelSummaryLabel,
+  modelSummaryTitle,
   onOpenSettings,
   onStartNewChat,
-  workspaceDirectory,
-  directorySwitchBlockedReason = null,
-  onSelectDirectory,
   permissionMode,
   permissionModeIsOverride = false,
   permissionSupportedModes = null,
@@ -296,12 +296,53 @@ export function ChatComposer({
   const [atDismissed, setAtDismissed] = useState(false);
   const [activeAtIndex, setActiveAtIndex] = useState(0);
   const [refsOpen, setRefsOpen] = useState(false);
+  const [plusOpen, setPlusOpen] = useState(false);
+  const plusTriggerRef = useRef<HTMLButtonElement>(null);
+  const plusMenuRef = useRef<HTMLDivElement>(null);
+  const plusMenuStyle = useContainedPopoverStyle(plusTriggerRef, plusOpen, 236, 'start', 'up');
   const [refPath, setRefPath] = useState('');
   const [refStart, setRefStart] = useState('');
   const [refEnd, setRefEnd] = useState('');
   const [refsError, setRefsError] = useState<string | null>(null);
   const [permissionOpenSignal, setPermissionOpenSignal] = useState(0);
   const [commandFeedback, setCommandFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!plusOpen) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (target === null) return;
+      if (plusMenuRef.current?.contains(target) || plusTriggerRef.current?.contains(target)) {
+        return;
+      }
+      setPlusOpen(false);
+    };
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      event.preventDefault();
+      setPlusOpen(false);
+      plusTriggerRef.current?.focus();
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [plusOpen]);
+
+  const insertAtMention = () => {
+    const next = value === '' || /\s$/.test(value) ? `${value}@` : `${value} @`;
+    onChange(next);
+    setPlusOpen(false);
+    void onRequestMentionCandidates?.();
+    window.requestAnimationFrame(() => {
+      const box = textareaRef.current;
+      if (box === null) return;
+      box.focus();
+      box.setSelectionRange?.(next.length, next.length);
+    });
+  };
   const trimmed = value.trim();
   const directoryIntent = parseDirectoryCommandInput(value);
   const localIntent = parseLocalCommandInput(value);
@@ -1576,48 +1617,76 @@ export function ChatComposer({
                 if (files.length > 0) void onFiles(files);
               }}
             />
-            <button
-              type="button"
-              className="composer__ref-toggle"
-              aria-label="添加附件"
-              title={
-                imageHint ??
-                '添加文本或 PNG 附件（图片输入按当前运行时与模型模态动态核验）'
-              }
-              disabled={disabled}
-              onClick={() => fileRef.current?.click()}
-            >
-              <Paperclip size={13} aria-hidden="true" />
-              <span>附件</span>
-            </button>
-            <button
-              type="button"
-              className="composer__ref-toggle"
-              aria-expanded={refsOpen}
-              aria-label="引用项目文件"
-              title={
-                canReference
-                  ? '引用授权项目内的文本行段'
-                  : '项目文件读取未授权'
-              }
-              disabled={disabled || !canReference}
-              onClick={() => {
-                setRefsOpen((open) => !open);
-                setRefsError(null);
-              }}
-            >
-              <Plus size={13} aria-hidden="true" />
-              <span>项目引用</span>
-            </button>
-            {onSelectDirectory !== undefined ? (
-              <WorkspaceDirectoryPicker
-                value={workspaceDirectory}
+            <div className="composer-plus-anchor">
+              <button
+                ref={plusTriggerRef}
+                type="button"
+                className={`composer-plus${plusOpen ? ' is-open' : ''}`}
+                aria-label="添加附件或引用"
+                aria-haspopup="menu"
+                aria-expanded={plusOpen}
+                title="添加附件或引用"
                 disabled={disabled}
-                blockedReason={directorySwitchBlockedReason}
-                busy={sending || compacting}
-                onSelect={onSelectDirectory}
-              />
-            ) : null}
+                onClick={() => setPlusOpen((open) => !open)}
+              >
+                <Plus size={16} aria-hidden="true" />
+              </button>
+              {plusOpen ? (
+                <div
+                  ref={plusMenuRef}
+                  className="composer-popover composer-plus-menu"
+                  role="menu"
+                  aria-label="添加附件或引用"
+                  style={plusMenuStyle}
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={disabled}
+                    title={imageHint ?? '文本或 PNG 附件'}
+                    onClick={() => {
+                      setPlusOpen(false);
+                      fileRef.current?.click();
+                    }}
+                  >
+                    <Paperclip size={15} aria-hidden="true" />
+                    <span>
+                      <strong>上传附件</strong>
+                      <small>{imageHint ?? '文本或 PNG 附件'}</small>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={disabled || !canReference}
+                    title={canReference ? undefined : '项目文件读取未授权'}
+                    onClick={() => {
+                      setPlusOpen(false);
+                      setRefsOpen(true);
+                      setRefsError(null);
+                    }}
+                  >
+                    <FileText size={15} aria-hidden="true" />
+                    <span>
+                      <strong>引用工作区文件</strong>
+                      <small>相对路径与可选行号</small>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={disabled}
+                    onClick={insertAtMention}
+                  >
+                    <AtSign size={15} aria-hidden="true" />
+                    <span>
+                      <strong>提及工作区文件</strong>
+                      <small>输入 @ 快速选择文件</small>
+                    </span>
+                  </button>
+                </div>
+              ) : null}
+            </div>
             {onChangePermissionMode !== undefined && permissionMode !== undefined ? (
               <PermissionModeMenu
                 value={permissionMode}
@@ -1629,33 +1698,21 @@ export function ChatComposer({
                 externalOpenSignal={permissionOpenSignal}
                 onSelect={onChangePermissionMode}
                 onReturnFocus={() => textareaRef.current?.focus()}
+                buttonClassName="composer-ghost-pill"
               />
             ) : null}
             {onOpenSettings ? (
               <button
                 type="button"
-                className="composer__model-pill"
+                className="composer__model-pill composer-ghost-pill"
                 aria-label="模型与思考设置"
-                title="调整当前对话的模型与思考强度"
+                title={modelSummaryTitle ?? '调整当前对话的模型与思考强度'}
                 onClick={onOpenSettings}
               >
                 <span>{modelSummaryLabel ?? '模型与思考'}</span>
                 <ChevronDown size={12} aria-hidden="true" />
               </button>
             ) : null}
-            <span className="composer__hint">
-              {compacting
-                ? '正在压缩上下文…'
-                : running
-                  ? '当前轮进行中；发送会进入真实队列。'
-                  : !attachmentsReady
-                    ? '附件尚未暂存完成；可先停止当前轮，不会阻止 Stop。'
-                    : activeSkill !== null && trimmed === ''
-                      ? `直接 Enter 执行 /${activeSkill}，或补充任务说明`
-                      : trimmed === '' && (projectRefs.length > 0 || attachments.length > 0)
-                        ? '仅发送所选内容，不附加消息正文。'
-                        : 'Enter 发送 · Shift+Enter 换行'}
-            </span>
           </div>
           <div className="composer__actions">
             {onCompactContext !== undefined ? (

@@ -579,7 +579,8 @@ describe('W10 D1 draft recovery boundaries', () => {
     }));
     const user = userEvent.setup();
     renderWorkspace();
-    await user.click(screen.getByRole('button', { name: '引用项目文件' }));
+    await user.click(screen.getByRole('button', { name: '添加附件或引用' }));
+    await user.click(screen.getByRole('menuitem', { name: /引用工作区文件/ }));
     await user.type(screen.getByLabelText('项目相对路径'), 'src/app.ts');
     await user.type(screen.getByLabelText('起始行（可选）'), '2');
     await user.type(screen.getByLabelText('结束行（可选）'), '4');

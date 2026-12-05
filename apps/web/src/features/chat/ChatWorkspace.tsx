@@ -9,7 +9,8 @@ import {
   useState,
   useSyncExternalStore,
   type KeyboardEvent as ReactKeyboardEvent,
-  type ReactNode
+  type ReactNode,
+  type RefObject
 } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -22,6 +23,7 @@ import {
   FolderTree,
   GitBranch,
   LoaderCircle,
+  Menu,
   Minimize2,
   MoreHorizontal,
   Pause,
@@ -215,7 +217,8 @@ import type {
   ResourceSummary,
   RoleSummary,
   RuntimeConfigSummary,
-  RuntimeInstallation
+  RuntimeInstallation,
+  RuntimeNativeStatus
 } from './types.js';
 import type { InteractiveTerminalSnapshot } from '../terminals/types.js';
 import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
@@ -445,8 +448,13 @@ interface ChatWorkspaceProps {
   readonly configs: readonly RuntimeConfigSummary[];
   readonly runtimes?: readonly RuntimeInstallation[];
   readonly runtimePreferences?: Readonly<Record<string, string>>;
+  readonly runtimeStatuses?: Readonly<Record<string, RuntimeNativeStatus>>;
   readonly resources?: readonly ResourceSummary[];
   readonly tabsSlot?: ReactNode;
+  readonly onFirstUserMessage?: (chatId: string, text: string) => void;
+  readonly onWorkspaceSummary?: (chatId: string, summary: ChatWorkspaceSummary) => void;
+  readonly mobileMenuButtonRef?: RefObject<HTMLButtonElement | null>;
+  readonly onOpenMobileSidebar?: () => void;
   readonly rightPanelWidth?: number;
   readonly rightPanelMaxWidth?: number;
   readonly rightPanelLayout?: WorkbenchRightPanelLayout;
@@ -484,7 +492,7 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function modelLabel(
+function resolvedModelLabel(
   chat: ChatSummary,
   role: RoleSummary | undefined,
   configs: readonly RuntimeConfigSummary[]
@@ -495,6 +503,20 @@ function modelLabel(
   const model = chat.settings.model ?? role?.model ?? inherited?.model;
   return model
     ? `${model.providerId} / ${model.modelId}${model.variant ? ` · ${model.variant}` : ''}`
+    : '模型未核验';
+}
+
+function modelLabel(
+  chat: ChatSummary,
+  role: RoleSummary | undefined,
+  configs: readonly RuntimeConfigSummary[]
+): string {
+  const inherited = configs.find(
+    (item) => item.runtimeConfigId === role?.runtimeConfigId
+  );
+  const model = chat.settings.model ?? role?.model ?? inherited?.model;
+  return model
+    ? `${model.modelId}${model.variant ? ` · ${model.variant}` : ''}`
     : '模型未核验';
 }
 
@@ -619,6 +641,7 @@ function reasonLabel(reason: string | undefined): string | null {
   const map: Record<string, string> = {
     event_stream_failed: '首次流式连接中断',
     runtime_closed: '运行时已关闭',
+    completed: '已完成',
     native_succeeded: '原生执行完成',
     native_interrupted: '当前轮已中断',
     reconciled_message_terminal: '已通过核对补全',
@@ -1760,7 +1783,8 @@ function ChatMessages({
                         ? directoryStatusLabel(turn.input)
                         : statusLabel(turn.input)}
                     </span>
-                    {reasonLabel(turn.input.reasonCode) ? (
+                    {turn.input.status !== 'succeeded' &&
+                    reasonLabel(turn.input.reasonCode) ? (
                       <span className="turn__note">{reasonLabel(turn.input.reasonCode)}</span>
                     ) : null}
                     <time dateTime={turn.input.createdAt}>{formatTime(turn.input.createdAt)}</time>
@@ -2147,7 +2171,12 @@ function ChatWorkspaceSession({
   configs,
   runtimes = EMPTY_RUNTIMES,
   runtimePreferences = EMPTY_RUNTIME_PREFS,
+  runtimeStatuses = {},
   resources = EMPTY_RESOURCES,
+  onFirstUserMessage,
+  onWorkspaceSummary,
+  mobileMenuButtonRef,
+  onOpenMobileSidebar,
   rightPanelWidth,
   rightPanelMaxWidth,
   rightPanelLayout,
@@ -2168,6 +2197,12 @@ function ChatWorkspaceSession({
   onOpenRoleSettings
 }: ChatWorkspaceSessionProps) {
   const workspaceRef = useRef<HTMLDivElement | null>(null);
+  const reportedFirstMessageRef = useRef<string | null>(null);
+  const reportedWorkspaceSummaryRef = useRef<string | null>(null);
+  const onFirstUserMessageRef = useRef(onFirstUserMessage);
+  onFirstUserMessageRef.current = onFirstUserMessage;
+  const onWorkspaceSummaryRef = useRef(onWorkspaceSummary);
+  onWorkspaceSummaryRef.current = onWorkspaceSummary;
   const terminalToggleRef = useRef<HTMLButtonElement | null>(null);
   const [workspaceDrawerOpen, setWorkspaceDrawerOpen] = useState(false);
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceDrawerTab>('tree');
@@ -2332,6 +2367,18 @@ function ChatWorkspaceSession({
     [onChatChanged]
   );
   const data = useChatData(chat.chatId, chat, handleChatChanged);
+
+  useEffect(() => {
+    if (onFirstUserMessageRef.current === undefined) return;
+    const first = data.inputs.find(
+      (input) => input.kind === 'message' && input.text.trim() !== ''
+    );
+    if (first === undefined) return;
+    const key = `${data.chat.chatId}\0${first.inputId}`;
+    if (reportedFirstMessageRef.current === key) return;
+    reportedFirstMessageRef.current = key;
+    onFirstUserMessageRef.current(data.chat.chatId, first.text);
+  }, [data.chat.chatId, data.inputs]);
   const [draft, setDraft] = useState(() => loadChatDraft(chat.chatId).text);
   const [draftRefs, setDraftRefs] = useState<readonly ChatProjectRef[]>(
     () => loadChatDraft(chat.chatId).projectRefs
@@ -3025,6 +3072,11 @@ function ChatWorkspaceSession({
       });
       setWorkspaceSummaryState('ready');
       setWorkspaceSummaryError(null);
+      const summaryKey = `${targetChatId}\0${targetDir}\0${result.git?.branch ?? ''}\0${result.git?.isWorktree === true ? '1' : '0'}`;
+      if (reportedWorkspaceSummaryRef.current !== summaryKey) {
+        reportedWorkspaceSummaryRef.current = summaryKey;
+        onWorkspaceSummaryRef.current?.(targetChatId, result);
+      }
     } catch (error) {
       if (
         controller.signal.aborted ||
@@ -7033,6 +7085,18 @@ function ChatWorkspaceSession({
       <div ref={workspaceRef} className="chat-workspace-session" style={{ display: 'contents' }}>
       <header className="chat-header">
         <div className="chat-header__left">
+          {onOpenMobileSidebar ? (
+            <button
+              ref={mobileMenuButtonRef}
+              type="button"
+              className="workbench-sidebar__icon-btn chat-header__mobile-menu"
+              aria-label="打开工作台侧栏"
+              title="打开工作台侧栏"
+              onClick={onOpenMobileSidebar}
+            >
+              <Menu size={15} aria-hidden="true" />
+            </button>
+          ) : null}
           <span className="chat-header__brand" aria-hidden="true">
             {headerRuntime ? (
               <RuntimeBrandIcon
@@ -7045,8 +7109,12 @@ function ChatWorkspaceSession({
             )}
           </span>
           <div className="chat-header__breadcrumb">
-            <span className="chat-header__role">{role?.name ?? '未识别角色'}</span>
-            <span className="chat-header__sep" aria-hidden="true">/</span>
+            {role?.name !== data.chat.title ? (
+              <>
+                <span className="chat-header__role">{role?.name ?? '未识别角色'}</span>
+                <span className="chat-header__sep" aria-hidden="true">/</span>
+              </>
+            ) : null}
             {renaming ? (
               <input
                 ref={renameRef}
@@ -7103,7 +7171,12 @@ function ChatWorkspaceSession({
               aria-label="切换工作区目录"
               aria-haspopup="dialog"
               aria-expanded={dirPopoverOpen}
-              title={data.chat.directory ?? '选择或切换工作区目录'}
+              disabled={dirSwitchBlockedReason !== null}
+              title={
+                dirSwitchBlockedReason ??
+                data.chat.directory ??
+                '选择或切换工作区目录'
+              }
               onClick={() => {
                 setDirPopoverOpen((open) => !open);
                 setDirPopoverError(null);
@@ -7115,7 +7188,7 @@ function ChatWorkspaceSession({
             </button>
 
             {data.chat.directory !== undefined ? (
-              <OpenInAppButton chatId={data.chat.chatId} />
+              <OpenInAppButton chatId={data.chat.chatId} compact />
             ) : null}
 
             {dirPopoverOpen ? (
@@ -7831,6 +7904,7 @@ function ChatWorkspaceSession({
             mentionLoading={mentionLoading}
             onRequestMentionCandidates={ensureMentionCandidates}
             modelSummaryLabel={`${modelLabel(data.chat, role, configs)} · ${thinkingLabel(data.chat, role, configs)}`}
+            modelSummaryTitle={`${resolvedModelLabel(data.chat, role, configs)} · ${thinkingLabel(data.chat, role, configs)}`}
             onOpenSettings={
               roleSwitchIntent === null && !roleSwitchBusy
                 ? () => setSettingsOpen(true)
@@ -8005,6 +8079,12 @@ function ChatWorkspaceSession({
           chat={data.chat}
           role={role}
           configs={configs}
+          runtime={headerRuntime}
+          nativeModels={
+            headerRuntime === undefined
+              ? []
+              : runtimeStatuses[headerRuntime.runtimeId]?.models ?? []
+          }
           onClose={() => setSettingsOpen(false)}
           onSaved={onChatChanged}
           returnFocusRef={menuTriggerRef}

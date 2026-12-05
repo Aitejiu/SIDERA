@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Menu, MessageSquare, Plus, SlidersHorizontal } from 'lucide-react';
+import { Menu, MessageSquare, Plus, SlidersHorizontal, X } from 'lucide-react';
 
 import {
   RUNTIME_STATUS_CACHE_TTL_MS,
@@ -50,6 +50,7 @@ import {
 import { clearObjectDrafts, hasAnyDrafts, hasObjectDrafts } from './app/objectDrafts.js';
 import type {
   ChatSummary,
+  ChatWorkspaceSummary,
   CredentialSummary,
   ExecutionPermissionMode,
   ResourceSummary,
@@ -59,6 +60,14 @@ import type {
   RuntimeInstallation,
   RuntimeNativeStatus
 } from './features/chat/types.js';
+import {
+  chatProjectPath,
+  chatStatusLabel,
+  deriveChatTaskTitle,
+  isChatAttention,
+  isChatRunning,
+  projectNameFromPath
+} from './features/chat/chatOverview.js';
 import { groupRuntimesByKind } from './features/runtimes/runtimeCatalog.js';
 import { RolesPage } from './features/roles/RolesPage.js';
 import { RoleDetailPage } from './features/roles/RoleDetailPage.js';
@@ -77,6 +86,24 @@ import { ErrorNotice } from './features/config/layout.js';
 
 const TAB_STORAGE_KEY = 'workbench.workspace-tabs.v2';
 const LEGACY_TAB_STORAGE_KEY = 'workbench.chat-tabs.v1';
+const LAST_ACTIVE_CHAT_STORAGE_KEY = 'workbench.last-active-chat.v1';
+
+function readLastActiveChatId(): string | null {
+  try {
+    return window.sessionStorage.getItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function saveLastActiveChatId(chatId: string | null): void {
+  try {
+    if (chatId === null) window.sessionStorage.removeItem(LAST_ACTIVE_CHAT_STORAGE_KEY);
+    else window.sessionStorage.setItem(LAST_ACTIVE_CHAT_STORAGE_KEY, chatId);
+  } catch {
+    // Session storage can be unavailable in hardened browser profiles.
+  }
+}
 
 type Route =
   | { readonly kind: 'chat-list' }
@@ -341,7 +368,23 @@ export function App() {
   const [route, setRoute] = useState<Route>(readRoute);
   const [newChatOpen, setNewChatOpen] = useState(false);
   const [newChatRoleId, setNewChatRoleId] = useState<string | undefined>(undefined);
+  const [newChatDirectory, setNewChatDirectory] = useState<string | undefined>(undefined);
+  const [lastActiveChatId, setLastActiveChatId] = useState<string | null>(readLastActiveChatId);
   const [closePrompt, setClosePrompt] = useState<ObjectTab | null>(null);
+  const [firstMessageByChatId, setFirstMessageByChatId] = useState<
+    Readonly<Record<string, string>>
+  >({});
+  const [workspaceByChatId, setWorkspaceByChatId] = useState<
+    Readonly<Record<string, ChatWorkspaceSummary>>
+  >({});
+  const [recentlyCompletedIds, setRecentlyCompletedIds] = useState<ReadonlySet<string>>(
+    () => new Set()
+  );
+  const [activityToast, setActivityToast] = useState<{
+    readonly chatId: string;
+    readonly title: string;
+    readonly kind: 'failed' | 'paused';
+  } | null>(null);
 
   const [loadingChats, setLoadingChats] = useState(true);
   const [chatError, setChatError] = useState<string | null>(null);
@@ -385,6 +428,12 @@ export function App() {
     new Map<string, { readonly checkedAt: string; readonly atMs: number }>()
   );
   const mountedRef = useRef(true);
+  const previousRunningIdsRef = useRef<ReadonlySet<string>>(new Set());
+  const previousAttentionIdsRef = useRef<ReadonlySet<string>>(new Set());
+  const chatActivityBaselineReadyRef = useRef(false);
+  const viewedChatIdRef = useRef<string | null>(null);
+  const firstMessageRequestedRef = useRef<Set<string>>(new Set());
+  const workspaceSummaryRequestedRef = useRef<Set<string>>(new Set());
   const runtimesRef = useRef(runtimes);
   runtimesRef.current = runtimes;
   const runtimeStatusesRef = useRef(runtimeStatuses);
@@ -472,17 +521,69 @@ export function App() {
     [applyRuntimeStatusUpdate]
   );
 
+  const applyChatList = useCallback((incoming: readonly ChatSummary[]) => {
+    const sorted = [...incoming].sort((left, right) =>
+      right.updatedAt.localeCompare(left.updatedAt)
+    );
+    const runningNow = new Set(
+      sorted.filter((chat) => isChatRunning(chat)).map((chat) => chat.chatId)
+    );
+    const attentionNow = new Set(
+      sorted.filter((chat) => isChatAttention(chat)).map((chat) => chat.chatId)
+    );
+
+    if (chatActivityBaselineReadyRef.current) {
+      const completed = new Set<string>();
+      const toastCandidates: ChatSummary[] = [];
+      for (const chat of sorted) {
+        if (viewedChatIdRef.current === chat.chatId) continue;
+        if (!previousRunningIdsRef.current.has(chat.chatId)) continue;
+        if (!runningNow.has(chat.chatId) && chat.currentExecutionState === 'succeeded') {
+          completed.add(chat.chatId);
+        }
+        if (
+          !previousAttentionIdsRef.current.has(chat.chatId) &&
+          attentionNow.has(chat.chatId)
+        ) {
+          toastCandidates.push(chat);
+        }
+      }
+      if (completed.size > 0) {
+        setRecentlyCompletedIds((current) => {
+          const next = new Set(current);
+          for (const chatId of completed) next.add(chatId);
+          return next;
+        });
+      }
+      const toast = toastCandidates[0];
+      if (toast !== undefined) {
+        setActivityToast({
+          chatId: toast.chatId,
+          title: toast.title.trim() || '后台对话',
+          kind: toast.currentExecutionState === 'failed' || toast.currentExecutionState === 'unknown'
+            ? 'failed'
+            : 'paused'
+        });
+      }
+    }
+
+    previousRunningIdsRef.current = runningNow;
+    previousAttentionIdsRef.current = attentionNow;
+    chatActivityBaselineReadyRef.current = true;
+    setChats(sorted);
+  }, []);
+
   const refreshChats = useCallback(async () => {
     try {
       const next = await chatApi.listChats();
-      setChats([...next].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)));
+      applyChatList(next);
       setChatError(null);
     } catch (error) {
       setChatError(error instanceof Error ? error.message : String(error));
     } finally {
       setLoadingChats(false);
     }
-  }, []);
+  }, [applyChatList]);
 
   const refreshRoles = useCallback(async () => {
     setLoadingRoles(true);
@@ -661,6 +762,114 @@ export function App() {
     void refreshCredentials();
     void refreshResources();
   }, [refreshChats, refreshConfigs, refreshCredentials, refreshResources, refreshRoles, refreshRuntimes]);
+
+  useEffect(() => {
+    viewedChatIdRef.current = route.kind === 'chat' ? route.id : null;
+    if (route.kind !== 'chat') return;
+    setLastActiveChatId(route.id);
+    setRecentlyCompletedIds((current) => {
+      if (!current.has(route.id)) return current;
+      const next = new Set(current);
+      next.delete(route.id);
+      return next;
+    });
+    setActivityToast((current) => (current?.chatId === route.id ? null : current));
+  }, [route]);
+
+  useEffect(() => {
+    saveLastActiveChatId(lastActiveChatId);
+  }, [lastActiveChatId]);
+
+  useEffect(() => {
+    if (!activityToast) return;
+    const timer = window.setTimeout(() => setActivityToast(null), 10_000);
+    return () => window.clearTimeout(timer);
+  }, [activityToast]);
+
+  useEffect(() => {
+    if (route.kind === 'chat-list' || route.kind === 'chat') return;
+    if (tabs.tabs.length === 0) return;
+    let cancelled = false;
+    let polling = false;
+    const tick = async () => {
+      if (polling || document.visibilityState !== 'visible') return;
+      polling = true;
+      try {
+        const next = await chatApi.listChats();
+        if (!cancelled) applyChatList(next);
+      } catch {
+        // Background observation is best-effort; the visible list keeps its last fact.
+      } finally {
+        polling = false;
+      }
+    };
+    const timer = window.setInterval(() => {
+      void tick();
+    }, 4_000);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') void tick();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    void tick();
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [applyChatList, route.kind, tabs.tabs.length]);
+
+  useEffect(() => {
+    if (loadingRoles && roles.length === 0) return;
+    const candidates = chats
+      .filter((chat) => chat.status === 'active')
+      .slice(0, 10);
+    for (const chat of candidates) {
+      if (firstMessageRequestedRef.current.has(chat.chatId)) continue;
+      const roleName = roles.find((role) => role.roleId === chat.roleId)?.name;
+      const currentTitle = chat.title.trim();
+      const looksDefault =
+        currentTitle === '' ||
+        currentTitle === roleName ||
+        currentTitle === 'Untitled chat' ||
+        currentTitle === '未命名聊天';
+      firstMessageRequestedRef.current.add(chat.chatId);
+      if (!looksDefault) continue;
+      void chatApi
+        .listInputs(chat.chatId, 0, 20)
+        .then((inputs) => {
+          if (!mountedRef.current) return;
+          const first = inputs.find(
+            (input) => input.kind === 'message' && input.text.trim() !== ''
+          );
+          if (first === undefined) return;
+          setFirstMessageByChatId((current) =>
+            current[chat.chatId] === undefined
+              ? { ...current, [chat.chatId]: first.text }
+              : current
+          );
+        })
+        .catch(() => undefined);
+    }
+  }, [chats, loadingRoles, roles]);
+
+  useEffect(() => {
+    if (route.kind !== 'chat' && route.kind !== 'chat-list') return;
+    const candidates = chats
+      .filter((chat) => chat.status === 'active' && chat.directory !== undefined)
+      .slice(0, 6);
+    for (const chat of candidates) {
+      if (workspaceSummaryRequestedRef.current.has(chat.chatId)) continue;
+      workspaceSummaryRequestedRef.current.add(chat.chatId);
+      void chatApi
+        .getChatWorkspace(chat.chatId)
+        .then((result) => {
+          if (!mountedRef.current || result === undefined || result === null) return;
+          if (result.chatId !== chat.chatId) return;
+          setWorkspaceByChatId((current) => ({ ...current, [chat.chatId]: result }));
+        })
+        .catch(() => undefined);
+    }
+  }, [chats, route.kind]);
 
   // Silent non-blocking prefetch & stale-while-revalidate of preferred supported runtimes.
   useEffect(() => {
@@ -865,12 +1074,35 @@ export function App() {
     setRoute(next);
     setNewChatOpen(false);
     setNewChatRoleId(undefined);
+    setNewChatDirectory(undefined);
     setClosePrompt(null);
     setCreateError(null);
     setMobileSidebarOpen(false);
   }, []);
 
-  const handleOpenChats = useCallback(() => go('/chats', { kind: 'chat-list' }), [go]);
+  const handleOpenChats = useCallback(() => {
+    const remembered =
+      lastActiveChatId === null
+        ? undefined
+        : chats.find(
+            (chat) => chat.chatId === lastActiveChatId && chat.status === 'active'
+          );
+    if (remembered !== undefined) {
+      setTabs((current) =>
+        openObjectTab(current, {
+          kind: 'chat',
+          id: remembered.chatId,
+          title: remembered.title
+        })
+      );
+      go(`/chats/${encodeURIComponent(remembered.chatId)}`, {
+        kind: 'chat',
+        id: remembered.chatId
+      });
+      return;
+    }
+    go('/chats', { kind: 'chat-list' });
+  }, [chats, go, lastActiveChatId]);
   const handleOpenRoles = useCallback(() => go('/roles', { kind: 'roles' }), [go]);
   const handleOpenRuntimes = useCallback(() => go('/runtimes', { kind: 'runtimes' }), [go]);
   const handleOpenRuntimeConfigs = useCallback(
@@ -935,8 +1167,21 @@ export function App() {
     go('/chats', { kind: 'chat-list' });
     setTabs((current) => ({ ...current, activeKey: null }));
     setNewChatRoleId(undefined);
+    setNewChatDirectory(undefined);
     setNewChatOpen(true);
   }, [go]);
+
+  const handleNewChatInProject = useCallback(
+    (directory: string) => {
+      setCreateError(null);
+      go('/chats', { kind: 'chat-list' });
+      setTabs((current) => ({ ...current, activeKey: null }));
+      setNewChatRoleId(undefined);
+      setNewChatDirectory(directory);
+      setNewChatOpen(true);
+    },
+    [go]
+  );
 
   const handleOpenRoleNewChat = useCallback(
     (roleId: string) => {
@@ -944,6 +1189,7 @@ export function App() {
       go('/chats', { kind: 'chat-list' });
       setTabs((current) => ({ ...current, activeKey: null }));
       setNewChatRoleId(roleId);
+      setNewChatDirectory(undefined);
       setNewChatOpen(true);
     },
     [go]
@@ -957,6 +1203,7 @@ export function App() {
       ]);
       setNewChatOpen(false);
       setNewChatRoleId(undefined);
+      setNewChatDirectory(undefined);
       setRoleLaunchError(null);
       setTabs((current) =>
         openObjectTab(current, { kind: 'chat', id: chat.chatId, title: chat.title })
@@ -1259,6 +1506,53 @@ export function App() {
                   ? 'connections'
                   : 'none';
 
+  const runningChats = useMemo(() => chats.filter((chat) => isChatRunning(chat)), [chats]);
+  const attentionChats = useMemo(
+    () => chats.filter((chat) => isChatAttention(chat) && !isChatRunning(chat)),
+    [chats]
+  );
+  const completedChats = useMemo(
+    () =>
+      chats.filter(
+        (chat) =>
+          recentlyCompletedIds.has(chat.chatId) &&
+          !isChatRunning(chat) &&
+          !isChatAttention(chat)
+      ),
+    [chats, recentlyCompletedIds]
+  );
+  const sidebarActivity = useMemo(() => {
+    const describe = (chat: ChatSummary, kind: 'running' | 'attention' | 'completed') => {
+      const roleName = roles.find((role) => role.roleId === chat.roleId)?.name;
+      return {
+        chatId: chat.chatId,
+        title: deriveChatTaskTitle(chat, roleName, firstMessageByChatId[chat.chatId]),
+        project: projectNameFromPath(
+          chatProjectPath(chat, workspaceByChatId[chat.chatId])
+        ),
+        status: chatStatusLabel(chat),
+        kind
+      };
+    };
+    return {
+      runningCount: runningChats.length,
+      attentionCount: attentionChats.length,
+      completedCount: completedChats.length,
+      items: [
+        ...runningChats.map((chat) => describe(chat, 'running')),
+        ...attentionChats.map((chat) => describe(chat, 'attention')),
+        ...completedChats.map((chat) => describe(chat, 'completed'))
+      ].slice(0, 8)
+    };
+  }, [
+    attentionChats,
+    completedChats,
+    firstMessageByChatId,
+    roles,
+    runningChats,
+    workspaceByChatId
+  ]);
+
   const isChatSection = route.kind === 'chat-list' || route.kind === 'chat';
   const showGlobalSidebar = !isNarrowViewport;
   const globalRailWidth = showGlobalSidebar
@@ -1270,7 +1564,8 @@ export function App() {
     !isNarrowViewport && isChatSection && layoutPrefs.leftSidebarOpen;
   const showChatLeftMiniRail =
     !isNarrowViewport && isChatSection && !layoutPrefs.leftSidebarOpen;
-  const showUtilityBar = isNarrowViewport;
+  const showUtilityBar =
+    isNarrowViewport && !(isChatSection && activeChat !== undefined && !newChatOpen);
   const rightDocked =
     isChatSection && !newChatOpen && activeChat !== undefined && chatRightDrawerDocked;
   const rightMiniRailVisible =
@@ -1438,6 +1733,7 @@ export function App() {
           configs={configs}
           runtimes={runtimes}
           initialRoleId={newChatRoleId}
+          initialDirectory={newChatDirectory}
           loading={!rolesLoaded}
           error={roleError}
           busy={createBusy}
@@ -1457,8 +1753,19 @@ export function App() {
           configs={configs}
           runtimes={runtimes}
           runtimePreferences={runtimePreferences}
+          runtimeStatuses={runtimeStatuses}
           resources={resources}
+          onFirstUserMessage={(chatId, text) =>
+            setFirstMessageByChatId((current) =>
+              current[chatId] === undefined ? { ...current, [chatId]: text } : current
+            )
+          }
+          onWorkspaceSummary={(chatId, summary) =>
+            setWorkspaceByChatId((current) => ({ ...current, [chatId]: summary }))
+          }
           tabsSlot={objectTabsBar}
+          mobileMenuButtonRef={mobileMenuBtnRef}
+          onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
           rightPanelWidth={effectiveWidths.rightWidth}
           rightPanelMaxWidth={effectiveWidths.maxRight}
           rightPanelLayout={layoutPrefs.rightPanelLayout}
@@ -1833,6 +2140,9 @@ export function App() {
       onOpenSkills={handleOpenSkills}
       onOpenRuntimes={handleOpenRuntimes}
       onOpenConnections={handleOpenConnections}
+      workspaceByChatId={workspaceByChatId}
+      firstMessageByChatId={firstMessageByChatId}
+      onNewChatInProject={handleNewChatInProject}
       onSelectChat={handleSelectChat}
       onChatWithRole={handleChatWithRole}
       onOpenRoleSettings={handleOpenRoleSettings}
@@ -1872,6 +2182,8 @@ export function App() {
         <Sidebar
           active={sidebarActive}
           collapsed={layoutPrefs.globalSidebarCollapsed}
+          activity={sidebarActivity}
+          onOpenActiveChat={(chatId) => handleOpenChat(chatId)}
           onToggleCollapsed={() =>
             updateLayoutPrefs({
               globalSidebarCollapsed: !layoutPrefs.globalSidebarCollapsed
@@ -1978,15 +2290,7 @@ export function App() {
         {isChatSection ? (
           <main className="chat-panel">{chatPanel}</main>
         ) : (
-          <main className="config-main">
-            <ObjectTabs
-              state={tabs}
-              activeKey={activeKey}
-              onActivate={handleActivateTab}
-              onClose={handleCloseTab}
-            />
-            {configContent}
-          </main>
+          <main className="config-main">{configContent}</main>
         )}
       </div>
 
@@ -1999,6 +2303,35 @@ export function App() {
         onClose={() => setAppearanceOpen(false)}
       />
       {closePromptDialog}
+      {activityToast !== null ? (
+        <div className={`workbench-activity-toast is-${activityToast.kind}`} role="status">
+          <span className="workbench-activity-toast__text">
+            <strong>{activityToast.title}</strong>
+            <span>
+              {activityToast.kind === 'failed' ? '执行失败，等待查看' : '队列暂停，等待处理'}
+            </span>
+          </span>
+          <button
+            type="button"
+            className="quiet-button"
+            onClick={() => {
+              const target = activityToast.chatId;
+              setActivityToast(null);
+              handleOpenChat(target);
+            }}
+          >
+            查看
+          </button>
+          <button
+            type="button"
+            className="workbench-activity-toast__close"
+            aria-label="关闭后台提示"
+            onClick={() => setActivityToast(null)}
+          >
+            <X size={13} aria-hidden="true" />
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }

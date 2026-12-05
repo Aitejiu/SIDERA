@@ -419,10 +419,17 @@ describe('W14-T2 closing terminal ObjectTab never calls /close', () => {
       });
     });
 
+    await user.click(screen.getByRole('button', { name: '对话' }));
+    await waitFor(() => expect(window.location.pathname).toBe('/chats'));
     const closeTabButton = await screen.findByRole('button', { name: /关闭 .*t1|关闭 交互终端/ });
     await user.click(closeTabButton);
 
-    await waitFor(() => expect(window.location.pathname).toBe('/terminals'));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('button', { name: /关闭 .*t1|关闭 交互终端/ })
+      ).not.toBeInTheDocument()
+    );
+    expect(window.location.pathname).toBe('/chats');
     expect(closeSpy).not.toHaveBeenCalled();
   });
 });

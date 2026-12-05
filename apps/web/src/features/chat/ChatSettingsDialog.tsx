@@ -1,26 +1,36 @@
-import { useEffect, useRef, useState, type RefObject } from 'react';
-import { X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { Check, Search, X } from 'lucide-react';
 
 import { chatApi } from '../../shared/api/client.js';
 import type {
   ChatSummary,
   RoleSummary,
-  RuntimeConfigSummary
+  RuntimeConfigSummary,
+  RuntimeInstallation,
+  RuntimeNativeModel
 } from './types.js';
 
 interface ChatSettingsDialogProps {
   readonly chat: ChatSummary;
   readonly role: RoleSummary | undefined;
   readonly configs: readonly RuntimeConfigSummary[];
+  readonly runtime?: RuntimeInstallation;
+  readonly nativeModels?: readonly RuntimeNativeModel[];
   readonly onClose: () => void;
   readonly onSaved: (chat: ChatSummary) => void;
   readonly returnFocusRef?: RefObject<HTMLElement | null>;
+}
+
+function modelKey(model: { providerId: string; modelId: string }): string {
+  return `${model.providerId}\0${model.modelId}`;
 }
 
 export function ChatSettingsDialog({
   chat,
   role,
   configs,
+  runtime,
+  nativeModels = [],
   onClose,
   onSaved,
   returnFocusRef
@@ -42,6 +52,8 @@ export function ChatSettingsDialog({
   const [thinkingVariant, setThinkingVariant] = useState(
     initialThinking?.variant ?? roleThinking?.variant ?? ''
   );
+  const [searchQuery, setSearchQuery] = useState('');
+  const [advancedOpen, setAdvancedOpen] = useState(nativeModels.length === 0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const dialogRef = useRef<HTMLElement>(null);
@@ -71,25 +83,29 @@ export function ChatSettingsDialog({
       }
       const focusable = [
         ...dialog.querySelectorAll<HTMLElement>(
-          'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href]'
+          'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [href]'
         )
-      ];
+      ].filter((element) => {
+        if (element.tagName === 'SUMMARY' && busyRef.current) return false;
+        const details = element.closest('details');
+        return details === null || details.open;
+      });
       if (focusable.length === 0) {
         event.preventDefault();
         dialog.focus();
         return;
       }
-      const first = focusable[0]!;
+      const firstFocusable = focusable[0]!;
       const last = focusable[focusable.length - 1]!;
       if (document.activeElement === dialog) {
         event.preventDefault();
-        (event.shiftKey ? last : first).focus();
-      } else if (event.shiftKey && document.activeElement === first) {
+        (event.shiftKey ? last : firstFocusable).focus();
+      } else if (event.shiftKey && document.activeElement === firstFocusable) {
         event.preventDefault();
         last.focus();
       } else if (!event.shiftKey && document.activeElement === last) {
         event.preventDefault();
-        first.focus();
+        firstFocusable.focus();
       }
     };
     document.addEventListener('keydown', onKey);
@@ -108,6 +124,43 @@ export function ChatSettingsDialog({
     if (busy) dialogRef.current?.focus();
   }, [busy]);
 
+  const selectedNativeModel = useMemo(
+    () =>
+      nativeModels.find(
+        (model) => model.providerId === providerId && model.modelId === modelId
+      ),
+    [modelId, nativeModels, providerId]
+  );
+
+  const thinkingOptions = useMemo(() => {
+    const options = new Set<string>();
+    for (const effort of selectedNativeModel?.efforts ?? []) {
+      if (effort.trim() !== '') options.add(effort);
+    }
+    if (selectedNativeModel?.defaultEffort !== undefined) {
+      options.add(selectedNativeModel.defaultEffort);
+    }
+    if (thinkingVariant.trim() !== '') options.add(thinkingVariant.trim());
+    if (roleThinking?.variant !== undefined) options.add(roleThinking.variant);
+    return [...options];
+  }, [roleThinking?.variant, selectedNativeModel, thinkingVariant]);
+
+  const filteredModels = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+    if (query === '') return nativeModels;
+    return nativeModels.filter((model) => {
+      const haystack = [
+        model.displayName ?? '',
+        model.providerId,
+        model.modelId,
+        ...(model.efforts ?? [])
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(query);
+    });
+  }, [nativeModels, searchQuery]);
+
   const modelChanged =
     modelFollow !== (initialModel === undefined) ||
     (!modelFollow &&
@@ -119,6 +172,20 @@ export function ChatSettingsDialog({
     (!thinkingFollow &&
       thinkingVariant.trim() !==
         (initialThinking?.variant ?? roleThinking?.variant ?? ''));
+
+  const chooseModel = (model: RuntimeNativeModel) => {
+    setModelFollow(false);
+    setProviderId(model.providerId);
+    setModelId(model.modelId);
+    setVariant('');
+    setError(null);
+  };
+
+  const chooseThinking = (effort: string) => {
+    setThinkingFollow(false);
+    setThinkingVariant(effort);
+    setError(null);
+  };
 
   const save = async () => {
     if (modelChanged) {
@@ -166,6 +233,12 @@ export function ChatSettingsDialog({
     }
   };
 
+  const selectedLabel = modelFollow
+    ? roleModel === undefined
+      ? '跟随角色（角色未提供默认模型）'
+      : `${roleModel.modelId}${roleModel.variant ? ` · ${roleModel.variant}` : ''}`
+    : `${modelId || '未选择模型'}${variant ? ` · ${variant}` : ''}`;
+
   return (
     <div
       className="dialog-backdrop"
@@ -176,7 +249,7 @@ export function ChatSettingsDialog({
     >
       <section
         ref={dialogRef}
-        className="settings-dialog"
+        className="settings-dialog settings-dialog--model-picker"
         role="dialog"
         aria-modal="true"
         aria-busy={busy}
@@ -185,8 +258,10 @@ export function ChatSettingsDialog({
       >
         <header className="settings-dialog__heading">
           <div>
-            <p className="overline">本轮设置</p>
             <h2 id="settings-heading">模型与思考覆盖</h2>
+            <p className="settings-dialog__subhead">
+              {runtime?.kind ?? '当前运行时'} · {selectedLabel}
+            </p>
           </div>
           <button
             type="button"
@@ -201,80 +276,217 @@ export function ChatSettingsDialog({
         </header>
 
         <p className="settings-dialog__note">
-          只影响下一轮；不会改写已有聊天的目录、角色配置或运行中的执行。模型与 Thinking 可以分别跟随或覆盖。
+          只影响下一轮；不会改写已有聊天的目录、角色配置或运行中的执行。
         </p>
 
-        <fieldset className="settings-section">
+        <div className="settings-picker-actions">
+          <button
+            type="button"
+            className="quiet-button"
+            disabled={busy}
+            onClick={() => {
+              setModelFollow(true);
+              setThinkingFollow(true);
+              setError(null);
+            }}
+          >
+            恢复跟随智能体默认
+          </button>
+        </div>
+
+        <fieldset className="settings-section settings-model-section">
           <legend>模型</legend>
-          <label className="checkbox-row">
-            <input
-              type="checkbox"
-              checked={modelFollow}
-              onChange={(event) => {
-                setModelFollow(event.target.checked);
-                setError(null);
-              }}
-              disabled={busy}
-            />
-            <span>跟随角色 / 运行配置</span>
-          </label>
-          <div className={`settings-fields${modelFollow ? ' is-disabled' : ''}`}>
-            <label className="field">
-              <span>Provider</span>
-              <input
-                value={providerId}
-                onChange={(event) => setProviderId(event.target.value)}
-                disabled={modelFollow || busy}
-                placeholder={roleModel?.providerId ?? '未提供'}
-              />
-            </label>
-            <label className="field">
-              <span>Model</span>
-              <input
-                value={modelId}
-                onChange={(event) => setModelId(event.target.value)}
-                disabled={modelFollow || busy}
-                placeholder={roleModel?.modelId ?? '未提供'}
-              />
-            </label>
-            <label className="field">
-              <span>Variant（可选）</span>
-              <input
-                value={variant}
-                onChange={(event) => setVariant(event.target.value)}
-                disabled={modelFollow || busy}
-                placeholder={roleModel?.variant ?? '未提供'}
-              />
-            </label>
-          </div>
+          {nativeModels.length === 0 ? (
+            <p className="settings-dialog__status" role="status">
+              当前 CLI 未返回可用模型列表；可在下方高级项手动填写。
+            </p>
+          ) : (
+            <>
+              <label className="settings-model-search">
+                <Search size={14} aria-hidden="true" />
+                <input
+                  type="search"
+                  aria-label="搜索模型"
+                  placeholder="搜索模型名称或标识…"
+                  value={searchQuery}
+                  onChange={(event) => setSearchQuery(event.target.value)}
+                  disabled={busy}
+                />
+              </label>
+              <button
+                type="button"
+                className={`settings-model-follow${modelFollow ? ' is-selected' : ''}`}
+                aria-pressed={modelFollow}
+                disabled={busy}
+                onClick={() => setModelFollow(true)}
+              >
+                <span>
+                  <strong>跟随角色 / 运行配置</strong>
+                  <small>
+                    {roleModel === undefined
+                      ? '角色未提供默认模型'
+                      : `${roleModel.providerId} / ${roleModel.modelId}`}
+                  </small>
+                </span>
+                {modelFollow ? <Check size={14} aria-hidden="true" /> : null}
+              </button>
+              <div className="settings-model-list" role="listbox" aria-label="可用模型">
+                {filteredModels.length === 0 ? (
+                  <p className="settings-dialog__status" role="status">
+                    没有匹配的模型。
+                  </p>
+                ) : (
+                  filteredModels.map((model) => {
+                    const selected =
+                      !modelFollow &&
+                      model.providerId === providerId &&
+                      model.modelId === modelId;
+                    return (
+                      <button
+                        key={modelKey(model)}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        className={`settings-model-option${selected ? ' is-selected' : ''}`}
+                        disabled={busy}
+                        onClick={() => chooseModel(model)}
+                      >
+                        <span className="settings-model-option__main">
+                          <strong>{model.displayName ?? model.modelId}</strong>
+                          <small>
+                            {model.providerId} / {model.modelId}
+                          </small>
+                        </span>
+                        <span className="settings-model-option__meta">
+                          {model.efforts !== undefined && model.efforts.length > 0 ? (
+                            <small>{model.efforts.join(' · ')}</small>
+                          ) : null}
+                          {selected ? <Check size={14} aria-hidden="true" /> : null}
+                        </span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </>
+          )}
         </fieldset>
 
         <fieldset className="settings-section">
-          <legend>Thinking</legend>
-          <label className="checkbox-row">
-            <input
-              type="checkbox"
-              checked={thinkingFollow}
-              onChange={(event) => {
-                setThinkingFollow(event.target.checked);
-                setError(null);
-              }}
-              disabled={busy}
-            />
-            <span>跟随角色 / 运行配置</span>
-          </label>
-          <div className={`settings-fields${thinkingFollow ? ' is-disabled' : ''}`}>
-            <label className="field">
-              <span>Thinking variant</span>
-              <input
-                value={thinkingVariant}
-                onChange={(event) => setThinkingVariant(event.target.value)}
-                disabled={thinkingFollow || busy}
-                placeholder={roleThinking?.variant ?? '未提供'}
-              />
-            </label>
-          </div>
+          <legend>思考强度</legend>
+          {thinkingOptions.length > 0 ? (
+            <div className="settings-effort-row" role="group" aria-label="思考强度">
+              <button
+                type="button"
+                className={`settings-effort${thinkingFollow ? ' is-selected' : ''}`}
+                aria-pressed={thinkingFollow}
+                disabled={busy}
+                onClick={() => {
+                  setThinkingFollow(true);
+                  setError(null);
+                }}
+              >
+                跟随默认
+              </button>
+              {thinkingOptions.map((effort) => (
+                <button
+                  key={effort}
+                  type="button"
+                  className={`settings-effort${
+                    !thinkingFollow && thinkingVariant === effort ? ' is-selected' : ''
+                  }`}
+                  aria-pressed={!thinkingFollow && thinkingVariant === effort}
+                  disabled={busy}
+                  onClick={() => chooseThinking(effort)}
+                >
+                  {effort}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <p className="settings-dialog__status" role="status">
+              当前模型未返回思考档位；可在下方高级项手动填写。
+            </p>
+          )}
         </fieldset>
+
+        <details
+          className="settings-advanced"
+          open={advancedOpen}
+          onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}
+        >
+          <summary>手动输入模型标识（高级）</summary>
+          <fieldset className="settings-section">
+            <legend>模型覆盖</legend>
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={modelFollow}
+                onChange={(event) => {
+                  setModelFollow(event.target.checked);
+                  setError(null);
+                }}
+                disabled={busy}
+              />
+              <span>跟随角色 / 运行配置</span>
+            </label>
+            <div className={`settings-fields${modelFollow ? ' is-disabled' : ''}`}>
+              <label className="field">
+                <span>Provider</span>
+                <input
+                  value={providerId}
+                  onChange={(event) => setProviderId(event.target.value)}
+                  disabled={modelFollow || busy}
+                  placeholder={roleModel?.providerId ?? '未提供'}
+                />
+              </label>
+              <label className="field">
+                <span>Model</span>
+                <input
+                  value={modelId}
+                  onChange={(event) => setModelId(event.target.value)}
+                  disabled={modelFollow || busy}
+                  placeholder={roleModel?.modelId ?? '未提供'}
+                />
+              </label>
+              <label className="field">
+                <span>Variant（可选）</span>
+                <input
+                  value={variant}
+                  onChange={(event) => setVariant(event.target.value)}
+                  disabled={modelFollow || busy}
+                  placeholder={roleModel?.variant ?? '未提供'}
+                />
+              </label>
+            </div>
+          </fieldset>
+          <fieldset className="settings-section">
+            <legend>思考覆盖</legend>
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={thinkingFollow}
+                onChange={(event) => {
+                  setThinkingFollow(event.target.checked);
+                  setError(null);
+                }}
+                disabled={busy}
+              />
+              <span>跟随角色 / 运行配置</span>
+            </label>
+            <div className={`settings-fields${thinkingFollow ? ' is-disabled' : ''}`}>
+              <label className="field">
+                <span>Thinking variant</span>
+                <input
+                  value={thinkingVariant}
+                  onChange={(event) => setThinkingVariant(event.target.value)}
+                  disabled={thinkingFollow || busy}
+                  placeholder={roleThinking?.variant ?? '未提供'}
+                />
+              </label>
+            </div>
+          </fieldset>
+        </details>
 
         <dl className="settings-facts">
           <div>
@@ -288,7 +500,7 @@ export function ChatSettingsDialog({
           <div>
             <dt>当前覆盖</dt>
             <dd>
-              模型：{initialModel ? '聊天覆盖' : '跟随角色'} · Thinking：
+              模型：{initialModel ? '聊天覆盖' : '跟随角色'} · 思考：
               {initialThinking ? '聊天覆盖' : '跟随角色'}
             </dd>
           </div>

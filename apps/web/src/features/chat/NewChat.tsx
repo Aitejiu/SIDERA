@@ -22,6 +22,7 @@ interface NewChatProps {
   readonly configs?: readonly RuntimeConfigSummary[];
   readonly runtimes?: readonly RuntimeInstallation[];
   readonly initialRoleId?: string;
+  readonly initialDirectory?: string;
   readonly loading: boolean;
   readonly error: string | null;
   readonly busy: boolean;
@@ -39,6 +40,7 @@ export function NewChat({
   configs = [],
   runtimes = [],
   initialRoleId,
+  initialDirectory,
   loading,
   error,
   busy,
@@ -59,7 +61,7 @@ export function NewChat({
   const [roleId, setRoleId] = useState(
     initialBlocked ? '' : available[0]?.roleId ?? ''
   );
-  const [directory, setDirectory] = useState<string | undefined>(undefined);
+  const [directory, setDirectory] = useState<string | undefined>(initialDirectory);
   const [permissionOverride, setPermissionOverride] = useState<ExecutionPermissionMode | null>(
     null
   );
@@ -67,6 +69,10 @@ export function NewChat({
   useEffect(() => {
     setPermissionOverride(null);
   }, [roleId]);
+
+  useEffect(() => {
+    setDirectory(initialDirectory);
+  }, [initialDirectory]);
 
   const selectedRole = useMemo(
     () => available.find((role) => role.roleId === roleId),

@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   Cpu,
+  GitBranch,
   KeyRound,
   MessageSquare,
   PanelLeftClose,
@@ -22,10 +23,18 @@ import type { SidebarSection } from './Sidebar.js';
 import type { WorkbenchSidebarGrouping } from './workbenchLayoutPrefs.js';
 import type {
   ChatSummary,
+  ChatWorkspaceSummary,
   RoleSummary,
   RuntimeConfigSummary,
   RuntimeInstallation
 } from '../features/chat/types.js';
+import {
+  chatBranchLabel,
+  chatIsWorktree,
+  chatProjectPath,
+  deriveChatTaskTitle,
+  projectNameFromPath
+} from '../features/chat/chatOverview.js';
 import { RuntimeBrandIcon } from '../features/runtimes/RuntimeBrandIcon.js';
 
 export interface WorkbenchSidebarProps {
@@ -35,6 +44,8 @@ export interface WorkbenchSidebarProps {
   readonly roles?: readonly RoleSummary[];
   readonly configs?: readonly RuntimeConfigSummary[];
   readonly runtimes?: readonly RuntimeInstallation[];
+  readonly workspaceByChatId?: Readonly<Record<string, ChatWorkspaceSummary>>;
+  readonly firstMessageByChatId?: Readonly<Record<string, string>>;
   readonly loadingChats?: boolean;
   readonly chatError?: string | null;
   readonly loadingRoles?: boolean;
@@ -42,6 +53,7 @@ export interface WorkbenchSidebarProps {
   readonly grouping?: WorkbenchSidebarGrouping;
   readonly onGroupingChange?: (next: WorkbenchSidebarGrouping) => void;
   readonly onNewChat?: () => void;
+  readonly onNewChatInProject?: (directory: string) => void;
   readonly onOpenChats: () => void;
   readonly onOpenRoles: () => void;
   readonly onOpenSkills: () => void;
@@ -263,13 +275,16 @@ export function WorkbenchSidebar({
   roles = [],
   configs = [],
   runtimes = [],
+  workspaceByChatId = {},
+  firstMessageByChatId = {},
   loadingChats = false,
   chatError = null,
   loadingRoles = false,
   roleError = null,
-  grouping = 'by-agent',
+  grouping = 'by-project',
   onGroupingChange,
   onNewChat,
+  onNewChatInProject,
   onOpenChats,
   onOpenRoles,
   onOpenSkills,
@@ -290,6 +305,9 @@ export function WorkbenchSidebar({
   const asideRef = useRef<HTMLElement>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [collapsedRoleIds, setCollapsedRoleIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [collapsedProjectKeys, setCollapsedProjectKeys] = useState<ReadonlySet<string>>(
+    () => new Set()
+  );
   const [otherCollapsed, setOtherCollapsed] = useState(false);
 
   useEffect(() => {
@@ -345,6 +363,12 @@ export function WorkbenchSidebar({
 
   const matchesChat = (chat: ChatSummary, role: RoleSummary | undefined): boolean => {
     if (normalizedQuery === '') return true;
+    const title = deriveChatTaskTitle(
+      chat,
+      role?.name,
+      firstMessageByChatId[chat.chatId]
+    );
+    if (title.toLowerCase().includes(normalizedQuery)) return true;
     if ((chat.title || '未命名聊天').toLowerCase().includes(normalizedQuery)) return true;
     if ((chat.directory ?? '').toLowerCase().includes(normalizedQuery)) return true;
     if ((role?.name ?? '').toLowerCase().includes(normalizedQuery)) return true;
@@ -396,11 +420,75 @@ export function WorkbenchSidebar({
     return chats.filter((chat) => matchesChat(chat, roleById.get(chat.roleId)));
   }, [chats, normalizedQuery, roleById]);
 
+  const projectGroups = useMemo(() => {
+    const groups = new Map<
+      string,
+      {
+        key: string;
+        path: string | null;
+        label: string;
+        chats: ChatSummary[];
+        latestAt: string;
+      }
+    >();
+    for (const chat of chats) {
+      const path = chatProjectPath(chat, workspaceByChatId[chat.chatId]);
+      const key = path ?? '__temporary__';
+      const existing = groups.get(key);
+      if (existing === undefined) {
+        groups.set(key, {
+          key,
+          path,
+          label: projectNameFromPath(path),
+          chats: [chat],
+          latestAt: chat.updatedAt
+        });
+      } else {
+        existing.chats.push(chat);
+        if (chat.updatedAt.localeCompare(existing.latestAt) > 0) {
+          existing.latestAt = chat.updatedAt;
+        }
+      }
+    }
+    return [...groups.values()]
+      .map((group) => {
+        const filtered =
+          normalizedQuery === ''
+            ? group.chats
+            : group.chats.filter((chat) => {
+                const role = roleById.get(chat.roleId);
+                return (
+                  matchesChat(chat, role) ||
+                  group.label.toLowerCase().includes(normalizedQuery) ||
+                  (group.path ?? '').toLowerCase().includes(normalizedQuery)
+                );
+              });
+        return { ...group, chats: filtered };
+      })
+      .filter((group) => normalizedQuery === '' || group.chats.length > 0)
+      .sort((left, right) => right.latestAt.localeCompare(left.latestAt));
+  }, [
+    chats,
+    firstMessageByChatId,
+    normalizedQuery,
+    roleById,
+    workspaceByChatId
+  ]);
+
   const toggleRoleCollapse = (roleId: string) => {
     setCollapsedRoleIds((current) => {
       const next = new Set(current);
       if (next.has(roleId)) next.delete(roleId);
       else next.add(roleId);
+      return next;
+    });
+  };
+
+  const toggleProjectCollapse = (projectKey: string) => {
+    setCollapsedProjectKeys((current) => {
+      const next = new Set(current);
+      if (next.has(projectKey)) next.delete(projectKey);
+      else next.add(projectKey);
       return next;
     });
   };
@@ -437,6 +525,67 @@ export function WorkbenchSidebar({
 
   const renderRuntimeAvatar = (role: RoleSummary | undefined, size: number) =>
     renderRoleRuntimeAvatar(resolveRuntimeForRole(role), size);
+
+  const renderTaskTitle = (chat: ChatSummary, role: RoleSummary | undefined): string =>
+    deriveChatTaskTitle(chat, role?.name, firstMessageByChatId[chat.chatId]);
+
+  const renderTaskMeta = (chat: ChatSummary, role: RoleSummary | undefined) => {
+    const workspace = workspaceByChatId[chat.chatId];
+    const branch = chatBranchLabel(workspace);
+    const isWorktree = chatIsWorktree(workspace);
+    return (
+      <span className="workbench-project-row__sub">
+        {chat.currentExecutionState === 'running' ? (
+          <span className="workbench-session-dot" aria-label="生成中" />
+        ) : chat.queuePaused ? (
+          <Pause size={11} aria-label="队列已暂停" />
+        ) : chat.currentExecutionState === 'failed' ? (
+          <AlertCircle size={11} aria-label="执行失败" />
+        ) : null}
+        {isWorktree ? (
+          <span className="workbench-project-row__worktree">worktree</span>
+        ) : null}
+        {branch !== null ? (
+          <span className="workbench-project-row__branch" title={workspace?.git?.repoRoot}>
+            <GitBranch size={10} aria-hidden="true" />
+            {branch}
+          </span>
+        ) : null}
+        {role !== undefined ? (
+          <span
+            className="workbench-project-row__agent-mark"
+            title={role.name}
+            aria-label={role.name}
+          >
+            {renderRuntimeAvatar(role, 12)}
+          </span>
+        ) : null}
+      </span>
+    );
+  };
+
+  const renderProjectRow = (chat: ChatSummary, role: RoleSummary | undefined) => {
+    const isActive = chat.chatId === activeChatId;
+    const title = renderTaskTitle(chat, role);
+    return (
+      <button
+        key={chat.chatId}
+        type="button"
+        className={`workbench-project-row${isActive ? ' is-active' : ''}`}
+        aria-current={isActive ? 'page' : undefined}
+        onClick={() => onSelectChat?.(chat)}
+        title={chat.directory ? `${title} · ${chat.directory}` : title}
+      >
+        <span className="workbench-project-row__body">
+          <span className="workbench-project-row__title">{title}</span>
+          {renderTaskMeta(chat, role)}
+        </span>
+        <time className="workbench-project-row__time tabular-nums" dateTime={chat.updatedAt}>
+          {updatedLabel(chat.updatedAt)}
+        </time>
+      </button>
+    );
+  };
 
   const renderChatRow = (chat: ChatSummary, role: RoleSummary | undefined, variant: 'tree' | 'recent') => {
     const isActive = chat.chatId === activeChatId;
@@ -665,17 +814,24 @@ export function WorkbenchSidebar({
               >
                 <button
                   type="button"
+                  aria-pressed={grouping === 'by-project'}
+                  onClick={() => onGroupingChange?.('by-project')}
+                >
+                  项目
+                </button>
+                <button
+                  type="button"
                   aria-pressed={grouping === 'by-agent'}
                   onClick={() => onGroupingChange?.('by-agent')}
                 >
-                  按智能体
+                  智能体
                 </button>
                 <button
                   type="button"
                   aria-pressed={grouping === 'recent'}
                   onClick={() => onGroupingChange?.('recent')}
                 >
-                  按最近
+                  最近
                 </button>
               </div>
               <span className="workbench-sidebar__counts tabular-nums">
@@ -717,6 +873,75 @@ export function WorkbenchSidebar({
 
             {loadingChats && chats.length === 0 && activeRoles.length === 0 && !roleError && !chatError ? (
               <p className="workbench-sidebar__state">正在读取对话…</p>
+            ) : null}
+
+            {grouping === 'by-project' ? (
+              projectGroups.length === 0 ? (
+                !loadingChats && !chatError ? (
+                  <div className="workbench-sidebar__state">
+                    <p>{normalizedQuery !== '' ? '未找到匹配的项目或任务。' : '还没有对话。'}</p>
+                    {normalizedQuery === '' && onNewChat ? (
+                      <button type="button" className="quiet-button" onClick={onNewChat}>
+                        新建对话
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null
+              ) : (
+                <div className="workbench-project-tree">
+                  {projectGroups.map((group) => {
+                    const expanded =
+                      normalizedQuery !== '' || !collapsedProjectKeys.has(group.key);
+                    return (
+                      <section key={group.key} className="workbench-project-group">
+                        <div className="workbench-project-group__header">
+                          <button
+                            type="button"
+                            className="workbench-project-group__toggle"
+                            aria-expanded={expanded}
+                            onClick={() => toggleProjectCollapse(group.key)}
+                          >
+                            {expanded ? (
+                              <ChevronDown size={13} aria-hidden="true" />
+                            ) : (
+                              <ChevronRight size={13} aria-hidden="true" />
+                            )}
+                            <span
+                              className="workbench-project-group__name"
+                              title={group.path ?? '临时对话'}
+                            >
+                              {group.label}
+                            </span>
+                            <span className="workbench-project-group__count tabular-nums">
+                              {group.chats.length}
+                            </span>
+                          </button>
+                          {group.path !== null && onNewChatInProject ? (
+                            <div className="workbench-project-group__actions">
+                              <button
+                                type="button"
+                                className="workbench-project-group__action-btn"
+                                aria-label={`在 ${group.label} 新建对话`}
+                                title={`在 ${group.label} 新建对话`}
+                                onClick={() => onNewChatInProject(group.path!)}
+                              >
+                                <Plus size={12} aria-hidden="true" />
+                              </button>
+                            </div>
+                          ) : null}
+                        </div>
+                        {expanded ? (
+                          <div className="workbench-project-group__sessions">
+                            {group.chats.map((chat) =>
+                              renderProjectRow(chat, roleById.get(chat.roleId))
+                            )}
+                          </div>
+                        ) : null}
+                      </section>
+                    );
+                  })}
+                </div>
+              )
             ) : null}
 
             {grouping === 'by-agent' ? (

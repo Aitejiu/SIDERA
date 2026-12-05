@@ -363,7 +363,8 @@ describe('DSX-2 global collapsible sidebar, chat mini-rails & non-chat isolation
     expect(stored.globalSidebarCollapsed).toBe(true);
 
     // Non-chat routes (智能体 / 运行时 / 连接 / 技能库) preserve global rail and render ZERO chat rails/drawers
-    await user.click(screen.getByRole('button', { name: '智能体' }));
+    const primaryNav = screen.getByRole('navigation', { name: '主导航' });
+    await user.click(within(primaryNav).getByRole('button', { name: '智能体' }));
     await waitFor(() => expect(window.location.pathname).toBe('/roles'));
     expect(document.querySelector('#global-sidebar')).toBeInTheDocument();
     expect(document.querySelector('#workbench-sidebar')).toBeNull();
@@ -864,7 +865,7 @@ describe('DSX-2 WorkspaceDirectoryPicker, PermissionModeMenu, ContextUsageRing &
       />
     );
 
-    const dirBtn = await screen.findByRole('button', { name: '选择工作区目录' });
+    const dirBtn = await screen.findByRole('button', { name: '切换工作区目录' });
     expect(dirBtn).toBeDisabled();
     expect(dirBtn).toHaveAttribute(
       'title',
@@ -900,7 +901,7 @@ describe('DSX-2 WorkspaceDirectoryPicker, PermissionModeMenu, ContextUsageRing &
     );
 
     await waitFor(() =>
-      expect(screen.getByRole('button', { name: '选择工作区目录' })).toBeEnabled()
+      expect(screen.getByRole('button', { name: '切换工作区目录' })).toBeEnabled()
     );
 
     let resolveCompact!: (value: unknown) => void;
@@ -914,8 +915,8 @@ describe('DSX-2 WorkspaceDirectoryPicker, PermissionModeMenu, ContextUsageRing &
     const ctxDialog = await screen.findByRole('dialog', { name: '上下文占用' });
     await user.click(within(ctxDialog).getByRole('button', { name: /立即压缩上下文/ }));
 
-    expect(screen.getByRole('button', { name: '选择工作区目录' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: '选择工作区目录' })).toHaveAttribute(
+    expect(screen.getByRole('button', { name: '切换工作区目录' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '切换工作区目录' })).toHaveAttribute(
       'title',
       '正在压缩上下文，请稍候再切换工作区目录。'
     );
@@ -927,7 +928,7 @@ describe('DSX-2 WorkspaceDirectoryPicker, PermissionModeMenu, ContextUsageRing &
       nativeSessionRef: { runtimeId: CODEX_RUNTIME.runtimeId, sessionId: 'sess-dsx2' }
     });
     await waitFor(() =>
-      expect(screen.getByRole('button', { name: '选择工作区目录' })).toBeEnabled()
+      expect(screen.getByRole('button', { name: '切换工作区目录' })).toBeEnabled()
     );
   });
 

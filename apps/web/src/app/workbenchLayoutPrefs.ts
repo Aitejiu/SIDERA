@@ -1,7 +1,7 @@
 export type WorkbenchTheme = 'light' | 'dark' | 'system';
 export type WorkbenchFrameStyle = 'flush' | 'islands';
 export type WorkbenchChatWidth = 'standard' | 'wide' | 'full';
-export type WorkbenchSidebarGrouping = 'by-agent' | 'recent';
+export type WorkbenchSidebarGrouping = 'by-project' | 'by-agent' | 'recent';
 export type WorkbenchRightPanelLayout = 'tabs' | 'split-terminal';
 
 export interface WorkbenchLayoutPrefs {
@@ -42,7 +42,7 @@ export const DEFAULT_WORKBENCH_LAYOUT_PREFS: WorkbenchLayoutPrefs = Object.freez
   theme: 'light',
   frameStyle: 'flush',
   chatWidth: 'standard',
-  sidebarGrouping: 'by-agent',
+  sidebarGrouping: 'by-project',
   globalSidebarCollapsed: false,
   leftSidebarOpen: true,
   leftSidebarWidth: LEFT_SIDEBAR_WIDTH_DEFAULT,
@@ -54,7 +54,11 @@ export const DEFAULT_WORKBENCH_LAYOUT_PREFS: WorkbenchLayoutPrefs = Object.freez
 const THEMES: ReadonlySet<string> = new Set(['light', 'dark', 'system']);
 const FRAME_STYLES: ReadonlySet<string> = new Set(['flush', 'islands']);
 const CHAT_WIDTHS: ReadonlySet<string> = new Set(['standard', 'wide', 'full']);
-const SIDEBAR_GROUPINGS: ReadonlySet<string> = new Set(['by-agent', 'recent']);
+const SIDEBAR_GROUPINGS: ReadonlySet<string> = new Set([
+  'by-project',
+  'by-agent',
+  'recent'
+]);
 const RIGHT_PANEL_LAYOUTS: ReadonlySet<string> = new Set(['tabs', 'split-terminal']);
 
 function clampInteger(value: unknown, min: number, max: number, fallback: number): number {
