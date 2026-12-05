@@ -12,6 +12,7 @@ import {
   activeContextUsageFromRecords,
   compactedEntries
 } from '../src/features/chat/chatRecords.js';
+import { clearChatDraft } from '../src/features/chat/draft.js';
 import type {
   ChatRecord,
   ChatSummary,
@@ -75,6 +76,10 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
 const { App } = await import('../src/App.js');
 const { ChatWorkspace } = await import('../src/features/chat/ChatWorkspace.js');
 const { NewChat } = await import('../src/features/chat/NewChat.js');
+const { PermissionModeMenu } = await import('../src/features/chat/PermissionModeMenu.js');
+const { WorkspaceDirectoryPicker } = await import(
+  '../src/features/chat/WorkspaceDirectoryPicker.js'
+);
 
 const SAFE_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>';
@@ -246,6 +251,7 @@ function stubViewport(width = 1440) {
 beforeEach(() => {
   localStorage.clear();
   sessionStorage.clear();
+  clearChatDraft(CHAT_ID_1);
   window.history.replaceState({}, '', '/chats');
   stubViewport(1440);
   vi.stubGlobal(
@@ -746,5 +752,362 @@ describe('DSX-2 WorkspaceDirectoryPicker, PermissionModeMenu, ContextUsageRing &
     ).toBeVisible();
     expect((composer as HTMLTextAreaElement).value).toBe('保留未发送草稿');
     expect(screen.queryByText('已压缩上下文')).toBeNull();
+  });
+
+  it('DSX2-R1-01: blocks ordinary and slash-as-ordinary sends while permission update settles, preserves draft, and handles success & failure rollback', async () => {
+    const baseChat = makeChat({ settings: {} });
+    api.getChat.mockResolvedValue(baseChat);
+    let resolvePerm!: (chat: ChatSummary) => void;
+    let rejectPerm!: (err: Error) => void;
+    api.updateSettings.mockImplementationOnce(
+      () =>
+        new Promise<ChatSummary>((resolve) => {
+          resolvePerm = resolve;
+        })
+    );
+
+    const user = userEvent.setup();
+    render(
+      <ChatWorkspace
+        chat={baseChat}
+        role={CODEX_ROLE}
+        roles={[CODEX_ROLE, CLAUDE_ROLE]}
+        configs={[CODEX_CONFIG, CLAUDE_CONFIG]}
+        runtimes={[CODEX_RUNTIME, CLAUDE_RESTRICTED_RUNTIME]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+
+    const composer = await screen.findByLabelText('给 全栈架构师 发消息');
+    await user.type(composer, '待切换权限后再发送的普通消息');
+
+    await user.click(screen.getByRole('button', { name: '权限模式' }));
+    const menu = await screen.findByRole('menu', { name: '权限模式选择' });
+    await user.click(within(menu).getByRole('menuitemradio', { name: /只读规划/ }));
+
+    expect(
+      await screen.findByText(/正在更新权限模式，确认完成前暂不可发送新消息/)
+    ).toBeVisible();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+    await user.keyboard('{Enter}');
+    expect(api.submitInput).not.toHaveBeenCalled();
+    expect((composer as HTMLTextAreaElement).value).toBe('待切换权限后再发送的普通消息');
+
+    // Unknown slash + "作为普通消息发送" must also stay gated while permission update is in flight
+    await user.clear(composer);
+    await user.type(composer, '/unknowncmd');
+    const ordinaryBtn = await screen.findByRole('button', { name: '作为普通消息发送' });
+    expect(ordinaryBtn).toBeDisabled();
+    await user.click(ordinaryBtn);
+    expect(api.submitInput).not.toHaveBeenCalled();
+
+    // Deferred settlement unlocks send and reflects authoritative mode
+    const updatedChat = makeChat({ revision: 4, settings: { permissionMode: 'plan' } });
+    api.getChat.mockResolvedValue(updatedChat);
+    resolvePerm(updatedChat);
+
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '权限模式' })).toHaveTextContent('只读规划')
+    );
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '作为普通消息发送' })).toBeEnabled()
+    );
+
+    // Failed update rolls back display, reports error, and releases gate without losing draft
+    api.updateSettings.mockImplementationOnce(
+      () =>
+        new Promise<ChatSummary>((_resolve, reject) => {
+          rejectPerm = reject;
+        })
+    );
+    await user.clear(composer);
+    await user.type(composer, '权限失败也保留这段草稿');
+    await user.click(screen.getByRole('button', { name: '权限模式' }));
+    const menu2 = await screen.findByRole('menu', { name: '权限模式选择' });
+    await user.click(within(menu2).getByRole('menuitemradio', { name: /智能批准/ }));
+
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+    rejectPerm(new Error('network_timeout'));
+
+    expect(await screen.findByText(/权限模式更新失败：network_timeout/)).toBeVisible();
+    expect(screen.getByRole('button', { name: '权限模式' })).toHaveTextContent('只读规划');
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '发送消息' })).toBeEnabled()
+    );
+    expect((composer as HTMLTextAreaElement).value).toBe('权限失败也保留这段草稿');
+  });
+
+  it('DSX2-R1-02: disables bottom WorkspaceDirectoryPicker during running turn and compaction with explicit busy reasons', async () => {
+    const runningChat = makeChat({
+      currentInputId: 'in-run-1',
+      currentExecutionId: 'ex-run-1',
+      currentExecutionState: 'running'
+    });
+    api.getChat.mockResolvedValue(runningChat);
+
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <ChatWorkspace
+        chat={runningChat}
+        role={CODEX_ROLE}
+        roles={[CODEX_ROLE]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+
+    const dirBtn = await screen.findByRole('button', { name: '选择工作区目录' });
+    expect(dirBtn).toBeDisabled();
+    expect(dirBtn).toHaveAttribute(
+      'title',
+      '当前对话正在执行中，请等待本轮结束后切换目录。'
+    );
+
+    // Settle turn -> directory picker re-enables; starting compaction disables it again
+    const idleChat = makeChat();
+    api.getChat.mockResolvedValue(idleChat);
+    api.getRecords.mockResolvedValue({
+      records: [
+        {
+          chatId: CHAT_ID_1,
+          sequence: 1,
+          kind: 'usage',
+          data: { contextTokens: 10000, contextWindow: 100000 },
+          createdAt: '2026-12-05T01:01:00.000Z'
+        }
+      ],
+      hasMore: false,
+      nextSequence: 1
+    });
+    rerender(
+      <ChatWorkspace
+        chat={idleChat}
+        role={CODEX_ROLE}
+        roles={[CODEX_ROLE]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '选择工作区目录' })).toBeEnabled()
+    );
+
+    let resolveCompact!: (value: unknown) => void;
+    api.compactChat.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveCompact = resolve;
+        })
+    );
+    await user.click(await screen.findByRole('button', { name: '上下文占用与压缩' }));
+    const ctxDialog = await screen.findByRole('dialog', { name: '上下文占用' });
+    await user.click(within(ctxDialog).getByRole('button', { name: /立即压缩上下文/ }));
+
+    expect(screen.getByRole('button', { name: '选择工作区目录' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '选择工作区目录' })).toHaveAttribute(
+      'title',
+      '正在压缩上下文，请稍候再切换工作区目录。'
+    );
+
+    resolveCompact({
+      operationId: 'op-done',
+      chatId: CHAT_ID_1,
+      status: 'completed',
+      nativeSessionRef: { runtimeId: CODEX_RUNTIME.runtimeId, sessionId: 'sess-dsx2' }
+    });
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '选择工作区目录' })).toBeEnabled()
+    );
+  });
+
+  it('DSX2-R1-03: fails closed on unknown runtime permissionModes capability until capabilities load', async () => {
+    const partialRuntime: RuntimeInstallation = {
+      ...CODEX_RUNTIME,
+      capabilities: {}
+    };
+    const onSelect = vi.fn();
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <NewChat
+        roles={[{ ...CODEX_ROLE, permissionMode: 'plan' }]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[]}
+        loading={false}
+        error={null}
+        busy={false}
+        submitError={null}
+        onCreate={vi.fn()}
+        onCancel={vi.fn()}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: '权限模式' }));
+    let menu = await screen.findByRole('menu', { name: '权限模式选择' });
+    expect(within(menu).getByRole('menuitemradio', { name: /全自动/ })).toBeEnabled();
+    expect(within(menu).getByRole('menuitemradio', { name: /智能批准/ })).toBeDisabled();
+    expect(within(menu).getByRole('menuitemradio', { name: /自动接受编辑/ })).toBeDisabled();
+    const planItem = within(menu).getByRole('menuitemradio', { name: /只读规划/ });
+    expect(planItem).toBeDisabled();
+    expect(planItem).toHaveAttribute('aria-checked', 'true');
+    expect(
+      within(menu).getAllByText('正在加载或未确认运行时权限能力').length
+    ).toBeGreaterThanOrEqual(4);
+
+    // Partial runtime omitting capabilities.permissionModes also stays conservative
+    rerender(
+      <PermissionModeMenu
+        value="full-access"
+        supportedModes={null}
+        onSelect={onSelect}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: '权限模式' }));
+    menu = await screen.findByRole('menu', { name: '权限模式选择' });
+    expect(within(menu).getByRole('menuitemradio', { name: /自动接受编辑/ })).toBeDisabled();
+    await user.click(within(menu).getByRole('menuitemradio', { name: /自动接受编辑/ }));
+    expect(onSelect).not.toHaveBeenCalled();
+
+    // Settled capabilities unlock verified modes
+    const resolvedChat = makeChat();
+    api.getChat.mockResolvedValue(resolvedChat);
+    rerender(
+      <ChatWorkspace
+        chat={resolvedChat}
+        role={CODEX_ROLE}
+        roles={[CODEX_ROLE]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[partialRuntime]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+    const input = await screen.findByLabelText('给 全栈架构师 发消息');
+    await user.type(input, '/permission plan{Enter}');
+    expect(
+      await screen.findByText('正在加载或未确认运行时权限能力，暂无法切换该权限模式。')
+    ).toBeVisible();
+    expect(api.updateSettings).not.toHaveBeenCalled();
+  });
+
+  it('DSX2-R1-04: disables /compact inside slash menu with inline reason and preserves draft on click or Enter', async () => {
+    const claudeChat = makeChat({ roleId: CLAUDE_ROLE.roleId, nativeSessionRef: undefined });
+    api.getChat.mockResolvedValue(claudeChat);
+
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <ChatWorkspace
+        chat={claudeChat}
+        role={CLAUDE_ROLE}
+        roles={[CODEX_ROLE, CLAUDE_ROLE]}
+        configs={[CODEX_CONFIG, CLAUDE_CONFIG]}
+        runtimes={[CODEX_RUNTIME, CLAUDE_RESTRICTED_RUNTIME]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+
+    const input = (await screen.findByLabelText('给 独立审校员 发消息')) as HTMLTextAreaElement;
+    await user.type(input, '/com');
+    const compactOption = await screen.findByRole('option', { name: /\/compact/ });
+    expect(compactOption).toHaveAttribute('aria-disabled', 'true');
+    expect(within(compactOption).getByText('当前运行时不支持手动压缩')).toBeVisible();
+
+    await user.click(compactOption);
+    await user.keyboard('{Enter}');
+    expect(input.value).toBe('/com');
+    expect(api.compactChat).not.toHaveBeenCalled();
+
+    // Supported runtime without nativeSessionRef yet shows the session-missing reason
+    const freshCodexChatId = '99999999-9999-4999-8999-999999999999';
+    clearChatDraft(freshCodexChatId);
+    const freshCodexChat = makeChat({
+      chatId: freshCodexChatId,
+      roleId: CODEX_ROLE.roleId,
+      nativeSessionRef: undefined
+    });
+    api.getChat.mockResolvedValue(freshCodexChat);
+    rerender(
+      <ChatWorkspace
+        chat={freshCodexChat}
+        role={CODEX_ROLE}
+        roles={[CODEX_ROLE, CLAUDE_ROLE]}
+        configs={[CODEX_CONFIG, CLAUDE_CONFIG]}
+        runtimes={[CODEX_RUNTIME, CLAUDE_RESTRICTED_RUNTIME]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+
+    const codexInput = (await screen.findByLabelText('给 全栈架构师 发消息')) as HTMLTextAreaElement;
+    await user.type(codexInput, '/com');
+    const freshOption = await screen.findByRole('option', { name: /\/compact/ });
+    expect(freshOption).toHaveAttribute('aria-disabled', 'true');
+    expect(within(freshOption).getByText('发送首轮消息后可压缩上下文')).toBeVisible();
+    await user.keyboard('{Tab}');
+    expect(codexInput.value).toBe('/com');
+  });
+
+  it('DSX2-R1-05: constrains directory and permission popovers within narrow stage & composer bounds', async () => {
+    const origInnerWidth = window.innerWidth;
+    const origInnerHeight = window.innerHeight;
+    window.innerWidth = 390;
+    window.innerHeight = 844;
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function mockRect(this: HTMLElement) {
+        if (this.classList.contains('chat-workspace-stage')) {
+          return new DOMRect(0, 0, 390, 844);
+        }
+        if (this.classList.contains('composer')) {
+          return new DOMRect(18, 680, 354, 120);
+        }
+        if (this.classList.contains('composer-picker-anchor')) {
+          return new DOMRect(210, 748, 86, 28);
+        }
+        return new DOMRect(0, 0, 0, 0);
+      });
+
+    try {
+      const user = userEvent.setup();
+      render(
+        <div className="chat-workspace-stage">
+          <div className="composer">
+            <WorkspaceDirectoryPicker value="/repos/workbench" onSelect={vi.fn()} />
+            <PermissionModeMenu
+              value="auto"
+              supportedModes={new Set(['full-access', 'auto'])}
+              onSelect={vi.fn()}
+            />
+          </div>
+        </div>
+      );
+
+      await user.click(screen.getByRole('button', { name: '选择工作区目录' }));
+      const dirPopover = await screen.findByRole('dialog', { name: '工作区目录选择' });
+      const dirLeft = Number.parseFloat(dirPopover.style.left);
+      const dirWidth = Number.parseFloat(dirPopover.style.width);
+      // anchor.left (210) + offsetLeft must stay within stage+inset (18..372)
+      expect(210 + dirLeft).toBeGreaterThanOrEqual(18);
+      expect(210 + dirLeft + dirWidth).toBeLessThanOrEqual(372);
+      expect(dirWidth).toBeLessThanOrEqual(354);
+
+      await user.click(screen.getByRole('button', { name: '关闭目录选择' }));
+      await user.click(screen.getByRole('button', { name: '权限模式' }));
+      const permMenu = await screen.findByRole('menu', { name: '权限模式选择' });
+      const permLeft = Number.parseFloat(permMenu.style.left);
+      const permWidth = Number.parseFloat(permMenu.style.width);
+      expect(210 + permLeft).toBeGreaterThanOrEqual(18);
+      expect(210 + permLeft + permWidth).toBeLessThanOrEqual(372);
+    } finally {
+      rectSpy.mockRestore();
+      window.innerWidth = origInnerWidth;
+      window.innerHeight = origInnerHeight;
+    }
   });
 });

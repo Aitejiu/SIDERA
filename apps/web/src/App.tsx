@@ -320,20 +320,6 @@ export function App() {
         mobileMenuBtnRef.current?.focus();
       }
     }
-    return () => {
-      if (restoreMobileMenuFocusRef.current) {
-        restoreMobileMenuFocusRef.current = false;
-      }
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!mobileSidebarOpen && restoreMobileMenuFocusRef.current) {
-      restoreMobileMenuFocusRef.current = false;
-      if (isNarrowViewport) {
-        mobileMenuBtnRef.current?.focus();
-      }
-    }
   }, [isNarrowViewport, mobileSidebarOpen]);
 
   const toggleAppearance = useCallback((trigger: HTMLButtonElement | null) => {

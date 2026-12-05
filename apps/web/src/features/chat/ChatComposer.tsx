@@ -55,6 +55,7 @@ import type {
 import { ContextUsageRing, type ActiveContextUsage } from './ContextUsageRing.js';
 import {
   PermissionModeMenu,
+  isPermissionModeSelectable,
   parsePermissionSlashCommand,
   permissionModeLabel
 } from './PermissionModeMenu.js';
@@ -322,16 +323,32 @@ export function ChatComposer({
     localIntent.kind === 'unknown' && typedSkillInvocation === null && !specialSlash;
   const suggestionPrefix = directorySuggestionPrefix(value);
   const slashQuery = disabled ? null : extractSlashMenuQuery(value);
+  const effectiveCompactDisabledReason =
+    onCompactContext === undefined
+      ? null
+      : !manualCompactionSupported
+        ? manualCompactionDisabledReason ?? '当前运行时不支持手动压缩'
+        : manualCompactionDisabledReason;
   const allSlashItems = useMemo(
     () =>
       buildSlashCommandItems({
         hasSettings: onOpenSettings !== undefined,
         hasNewChat: onStartNewChat !== undefined,
         hasPermission: onChangePermissionMode !== undefined,
+        permissionDisabledReason,
         hasCompact: onCompactContext !== undefined,
+        compactDisabledReason: effectiveCompactDisabledReason,
         mountedSkills
       }),
-    [mountedSkills, onChangePermissionMode, onCompactContext, onOpenSettings, onStartNewChat]
+    [
+      effectiveCompactDisabledReason,
+      mountedSkills,
+      onChangePermissionMode,
+      onCompactContext,
+      onOpenSettings,
+      onStartNewChat,
+      permissionDisabledReason
+    ]
   );
   const slashOptions = useMemo(
     () => filterSlashCommands(allSlashItems, slashQuery),
@@ -379,10 +396,17 @@ export function ChatComposer({
     (mountedSkillsReady && mountedSkills.some((skill) => skill.name === activeSkill));
   const skillBlocked = activeSkill !== null && !activeSkillVerified;
   const baseSendable =
-    !disabled && !sending && blockedReason === null && attachmentsReady;
+    !disabled &&
+    !sending &&
+    !compacting &&
+    !permissionBusy &&
+    blockedReason === null &&
+    attachmentsReady;
   const canSendLocal =
     !disabled &&
     !sending &&
+    !compacting &&
+    !permissionBusy &&
     attachmentsReady &&
     !localCommandConflict &&
     (blockedReason === null || allowLocalCommandsWhileBlocked);
@@ -395,7 +419,7 @@ export function ChatComposer({
     localCommand !== null
       ? canSendLocal
       : specialSlash
-        ? !disabled && !sending && !compacting && blockedReason === null
+        ? !disabled && !sending && !compacting && !permissionBusy && blockedReason === null
         : baseSendable &&
           !skillBlocked &&
           (directoryIntent.kind === 'invalid'
@@ -558,6 +582,11 @@ export function ChatComposer({
   };
 
   const selectSlashItem = (item: SlashCommandItem) => {
+    if (item.group === 'command' && item.disabled) {
+      textareaRef.current?.focus();
+      return;
+    }
+
     setSlashDismissed(true);
     setActiveSlashIndex(0);
 
@@ -727,12 +756,8 @@ export function ChatComposer({
   const submit = async () => {
     if (!canSend || (localCommand === null && !specialSlash && skillBlocked)) return;
     if (isCompactSlash) {
-      if (!manualCompactionSupported) {
-        setCommandFeedback('当前运行时不支持手动压缩上下文。');
-        return;
-      }
-      if (manualCompactionDisabledReason !== null) {
-        setCommandFeedback(manualCompactionDisabledReason);
+      if (effectiveCompactDisabledReason !== null) {
+        setCommandFeedback(effectiveCompactDisabledReason);
         return;
       }
       onChange('');
@@ -764,12 +789,11 @@ export function ChatComposer({
         setCommandFeedback(permissionDisabledReason);
         return;
       }
-      if (
-        permissionSupportedModes !== null &&
-        !permissionSupportedModes.has(permissionSlash.mode)
-      ) {
+      if (!isPermissionModeSelectable(permissionSlash.mode, permissionSupportedModes)) {
         setCommandFeedback(
-          `当前运行时不支持「${permissionModeLabel(permissionSlash.mode)}」权限模式。`
+          permissionSupportedModes === null
+            ? '正在加载或未确认运行时权限能力，暂无法切换该权限模式。'
+            : `当前运行时不支持「${permissionModeLabel(permissionSlash.mode)}」权限模式。`
         );
         return;
       }
@@ -941,7 +965,9 @@ export function ChatComposer({
         const enterOption = slashOptions[idx];
         if (enterOption) {
           event.preventDefault();
-          enterSelectionGuardRef.current = true;
+          if (!(enterOption.group === 'command' && enterOption.disabled)) {
+            enterSelectionGuardRef.current = true;
+          }
           selectSlashItem(enterOption);
           return;
         }
@@ -1310,6 +1336,7 @@ export function ChatComposer({
                       const showSkillHeader =
                         item.group === 'skill' && (prev === undefined || prev.group !== 'skill');
                       const isActive = index === activeSlashIndex;
+                      const itemDisabled = item.group === 'command' && item.disabled === true;
                       return (
                         <div key={item.key}>
                           {showSkillHeader && skillItems.length > 0 ? (
@@ -1325,9 +1352,10 @@ export function ChatComposer({
                             type="button"
                             role="option"
                             aria-selected={isActive}
+                            aria-disabled={itemDisabled || undefined}
                             className={`composer-suggestion composer-slash__option${
                               isActive ? ' is-active' : ''
-                            }`}
+                            }${itemDisabled ? ' is-disabled' : ''}`}
                             onMouseDown={(event) => event.preventDefault()}
                             onClick={() => selectSlashItem(item)}
                           >
@@ -1337,7 +1365,14 @@ export function ChatComposer({
                               <Terminal size={14} aria-hidden="true" />
                             )}
                             <span className="composer-suggestion__text">
-                              <span className="composer-suggestion__label">{item.label}</span>
+                              <span className="composer-suggestion__label-row">
+                                <span className="composer-suggestion__label">{item.label}</span>
+                                {itemDisabled && item.disabledReason ? (
+                                  <span className="composer-slash__disabled-reason">
+                                    {item.disabledReason}
+                                  </span>
+                                ) : null}
+                              </span>
                               <span className="composer-suggestion__path">
                                 {item.description}
                               </span>

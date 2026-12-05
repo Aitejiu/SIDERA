@@ -2559,6 +2559,7 @@ function ChatWorkspaceSession({
   const [actionError, setActionError] = useState<string | null>(null);
   const [permissionBusy, setPermissionBusy] = useState(false);
   const permissionBusyRef = useRef(false);
+  const permissionUpdateSeqRef = useRef(0);
   const [compacting, setCompacting] = useState(false);
   const compactingRef = useRef(false);
   const [compactionError, setCompactionError] = useState<string | null>(null);
@@ -3658,6 +3659,7 @@ function ChatWorkspaceSession({
     setStopNotice(null);
     setActionError(null);
     setCompactionError(null);
+    permissionUpdateSeqRef.current += 1;
     permissionBusyRef.current = false;
     setPermissionBusy(false);
     compactingRef.current = false;
@@ -5037,6 +5039,10 @@ function ChatWorkspaceSession({
       setSendError('正在压缩上下文，请等待压缩完成后再发送。');
       return false;
     }
+    if (permissionBusyRef.current) {
+      setSendError('正在更新权限模式，确认完成前暂不可发送。');
+      return false;
+    }
     const commandIntent = options.ordinary
       ? ({ kind: 'none' } as const)
       : parseDirectoryCommandInput(text);
@@ -5162,10 +5168,6 @@ function ChatWorkspaceSession({
     setStopNotice(null);
     setActionError(null);
     setCompactionError(null);
-    permissionBusyRef.current = false;
-    setPermissionBusy(false);
-    compactingRef.current = false;
-    setCompacting(false);
     try {
       const receipt = await chatApi.submitInput(chat.chatId, {
         inputId,
@@ -6076,6 +6078,7 @@ function ChatWorkspaceSession({
     priorityIntent !== null ||
     stopping ||
     compacting ||
+    permissionBusy ||
     contextRestartBusy ||
     contextRestartIntent !== null;
 
@@ -6610,19 +6613,33 @@ function ChatWorkspaceSession({
     }
   };
 
+  const turnBusyForDirSwitch =
+    running ||
+    stopping ||
+    priorityBusy ||
+    priorityIntent !== null ||
+    (activeTurn &&
+      (currentState === undefined ||
+        !['succeeded', 'failed', 'interrupted'].includes(currentState)));
   const dirSwitchBlockedReason = archived
     ? '归档聊天不能切换工作区目录。'
-    : draftRefs.length > 0 || draftAttachments.length > 0
-      ? '草稿中包含未清空的 @ 引用或附件，请先发送或移除后再切换目录。'
-      : contextRestartBusy || contextRestartIntent !== null
-        ? '重新开始上下文待核对，暂不能切换工作区目录。'
-        : roleSwitchBusy || roleSwitchIntent !== null
-          ? '更换智能体待核对，暂不能切换工作区目录。'
-          : pendingSubmission !== null
-            ? '仍有待确认的输入提交，请先核对原提交后再切换目录。'
-            : sending || localCommandBusy
-              ? '当前有输入正在发送，请稍候再切换目录。'
-              : null;
+    : compacting
+      ? '正在压缩上下文，请稍候再切换工作区目录。'
+      : permissionBusy
+        ? '正在更新权限模式，请稍候再切换工作区目录。'
+        : contextRestartBusy || contextRestartIntent !== null
+          ? '重新开始上下文待核对，暂不能切换工作区目录。'
+          : roleSwitchBusy || roleSwitchIntent !== null
+            ? '更换智能体待核对，暂不能切换工作区目录。'
+            : pendingSubmission !== null
+              ? '仍有待确认的输入提交，请先核对原提交后再切换目录。'
+              : sending || localCommandBusy
+                ? '当前有输入正在发送，请稍候再切换目录。'
+                : turnBusyForDirSwitch
+                  ? '当前对话正在执行中，请等待本轮结束后切换目录。'
+                  : draftRefs.length > 0 || draftAttachments.length > 0
+                    ? '草稿中包含未清空的 @ 引用或附件，请先发送或移除后再切换目录。'
+                    : null;
 
   useEffect(() => {
     if (!dirPopoverOpen) return;
@@ -6753,20 +6770,29 @@ function ChatWorkspaceSession({
     mode: ExecutionPermissionMode | null
   ): Promise<void> => {
     if (permissionBusyRef.current || permissionDisabledReason !== null) return;
+    const targetChatId = data.chat.chatId;
+    const seq = ++permissionUpdateSeqRef.current;
     permissionBusyRef.current = true;
     setPermissionBusy(true);
     setActionError(null);
-    const targetChatId = data.chat.chatId;
     try {
       const updated = await chatApi.updateSettings(targetChatId, {
         expectedRevision: data.chat.revision,
         permissionMode: mode
       });
-      if (mountedRef.current && activeChatIdRef.current === targetChatId) {
+      if (
+        mountedRef.current &&
+        activeChatIdRef.current === targetChatId &&
+        permissionUpdateSeqRef.current === seq
+      ) {
         data.applyAuthoritativeChat(updated);
       }
     } catch (error) {
-      if (mountedRef.current && activeChatIdRef.current === targetChatId) {
+      if (
+        mountedRef.current &&
+        activeChatIdRef.current === targetChatId &&
+        permissionUpdateSeqRef.current === seq
+      ) {
         if (error instanceof ApiError) {
           setActionError(reasonLabel(error.reasonCode) ?? error.message);
         } else {
@@ -6774,7 +6800,11 @@ function ChatWorkspaceSession({
         }
       }
     } finally {
-      if (mountedRef.current && activeChatIdRef.current === targetChatId) {
+      if (
+        mountedRef.current &&
+        activeChatIdRef.current === targetChatId &&
+        permissionUpdateSeqRef.current === seq
+      ) {
         permissionBusyRef.current = false;
         setPermissionBusy(false);
       }
@@ -6786,16 +6816,18 @@ function ChatWorkspaceSession({
   const manualCompactionDisabledReason = archived
     ? '归档聊天不能压缩上下文。'
     : !manualCompactionSupported
-      ? '当前运行时不支持手动压缩上下文。'
+      ? '当前运行时不支持手动压缩'
       : data.chat.nativeSessionRef === undefined
-        ? '尚未建立原生会话，发送第一条消息后可压缩。'
+        ? '发送首轮消息后可压缩上下文'
         : running
           ? '当前轮仍在执行，请等待结束后再压缩上下文。'
           : compacting
             ? '正在压缩上下文…'
-            : hasChatWriteInFlight()
-              ? '当前有控制或消息提交在进行，请稍后再压缩。'
-              : null;
+            : permissionBusy
+              ? '正在更新权限模式，请稍候再压缩。'
+              : hasChatWriteInFlight()
+                ? '当前有控制或消息提交在进行，请稍后再压缩。'
+                : null;
 
   const handleCompactContext = async (): Promise<void> => {
     if (compactingRef.current || manualCompactionDisabledReason !== null) return;
@@ -7692,9 +7724,7 @@ function ChatWorkspaceSession({
             }
             onStartNewChat={onStartNewChat}
             workspaceDirectory={data.chat.directory}
-            directorySwitchBlockedReason={
-              compacting ? '正在压缩上下文，暂不能切换工作区目录。' : dirSwitchBlockedReason
-            }
+            directorySwitchBlockedReason={dirSwitchBlockedReason}
             onSelectDirectory={selectComposerDirectory}
             permissionMode={effectivePermissionMode}
             permissionModeIsOverride={permissionModeIsOverride}
@@ -7731,6 +7761,7 @@ function ChatWorkspaceSession({
             interruptEligible={
               activeTurn &&
               !compacting &&
+              !permissionBusy &&
               pendingSubmission === null &&
               priorityIntent === null &&
               !archived &&
@@ -7743,25 +7774,29 @@ function ChatWorkspaceSession({
             blockedReason={
               compacting
                 ? '正在压缩上下文，压缩完成前暂不可发送新消息'
-                : contextRestartBusy || contextRestartIntent
-                  ? contextRestartIntent?.phase === 'submitting'
-                    ? '正在重新开始上下文，普通消息和继续队列暂不可用；草稿、本机命令和只读核对仍可用'
-                    : '重新开始上下文待核对，普通消息和继续队列暂不可用；草稿、本机命令和只读核对仍可用'
-                  : roleSwitchIntent
-                    ? roleSwitchIntent.phase === 'submitting' && roleSwitchBusy
-                      ? '正在更换智能体，普通消息暂不能发送；草稿和本机命令仍可用'
-                      : '更换智能体待核对，普通消息和模型/思考设置暂不可用；草稿和本机命令仍可用'
-                    : pendingSubmission
-                      ? pendingSubmission.phase === 'submitting'
-                        ? '原提交仍在处理中，请等待结果'
-                        : '上次发送结果未确认，请先核对原提交'
-                      : null
+                : permissionBusy
+                  ? '正在更新权限模式，确认完成前暂不可发送新消息'
+                  : contextRestartBusy || contextRestartIntent
+                    ? contextRestartIntent?.phase === 'submitting'
+                      ? '正在重新开始上下文，普通消息和继续队列暂不可用；草稿、本机命令和只读核对仍可用'
+                      : '重新开始上下文待核对，普通消息和继续队列暂不可用；草稿、本机命令和只读核对仍可用'
+                    : roleSwitchIntent
+                      ? roleSwitchIntent.phase === 'submitting' && roleSwitchBusy
+                        ? '正在更换智能体，普通消息暂不能发送；草稿和本机命令仍可用'
+                        : '更换智能体待核对，普通消息和模型/思考设置暂不可用；草稿和本机命令仍可用'
+                      : pendingSubmission
+                        ? pendingSubmission.phase === 'submitting'
+                          ? '原提交仍在处理中，请等待结果'
+                          : '上次发送结果未确认，请先核对原提交'
+                        : null
             }
             roleName={role?.name ?? '这个角色'}
             imageHint={imageCapabilityHint}
             allowLocalCommandsWhileBlocked={
               (roleSwitchIntent !== null || contextRestartIntent !== null) &&
-              pendingSubmission === null
+              pendingSubmission === null &&
+              !compacting &&
+              !permissionBusy
             }
           />
           </div>

@@ -11,6 +11,7 @@ import {
 import { chatApi } from '../../shared/api/client.js';
 import { isComposingKey } from '../../shared/ui/imeGuard.js';
 import type { WorkspaceDirectoriesBrowseResult } from './types.js';
+import { useContainedPopoverStyle } from './useContainedPopoverStyle.js';
 
 export function directoryLeafName(dirPath: string | undefined): string {
   if (!dirPath) return '选择工作区';
@@ -54,6 +55,7 @@ export function WorkspaceDirectoryPicker({
   const abortRef = useRef<AbortController | null>(null);
   const valueRef = useRef(value);
   valueRef.current = value;
+  const popoverStyle = useContainedPopoverStyle(triggerRef, open, 360, 'start');
 
   const loadDirectory = useCallback((targetPath?: string) => {
     const seq = ++requestSeqRef.current;
@@ -168,6 +170,7 @@ export function WorkspaceDirectoryPicker({
           className="composer-popover composer-dir-popover"
           role="dialog"
           aria-label="工作区目录选择"
+          style={popoverStyle}
         >
           <div className="composer-popover__head">
             <strong>选择工作区目录</strong>

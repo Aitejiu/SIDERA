@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { Minimize2, X } from 'lucide-react';
 
+import { useContainedPopoverStyle } from './useContainedPopoverStyle.js';
+
 export interface ActiveContextUsage {
   readonly contextTokens: number;
   readonly contextWindow: number;
@@ -28,6 +30,7 @@ export function ContextUsageRing({
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const popoverStyle = useContainedPopoverStyle(triggerRef, open, 300, 'end');
 
   useEffect(() => {
     if (!open) return;
@@ -133,6 +136,7 @@ export function ContextUsageRing({
           className="composer-popover composer-context-popover"
           role="dialog"
           aria-label="上下文占用"
+          style={popoverStyle}
         >
           <div className="composer-popover__head">
             <strong>上下文占用</strong>

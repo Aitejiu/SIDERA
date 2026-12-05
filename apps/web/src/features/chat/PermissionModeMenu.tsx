@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Check, ChevronDown, Lock, Shield, ShieldCheck } from 'lucide-react';
 
 import type { ExecutionPermissionMode, RuntimeInstallation } from './types.js';
+import { useContainedPopoverStyle } from './useContainedPopoverStyle.js';
 
 export interface PermissionModeOption {
   readonly mode: ExecutionPermissionMode;
@@ -62,9 +63,9 @@ export function permissionModeShortLabel(mode?: ExecutionPermissionMode): string
 }
 
 /**
- * Returns `null` only when the runtime omits the `permissionModes` capability
- * contract (e.g. partial fixtures), allowing graceful fallback; when present,
- * strictly restricts selectable modes to `constraints.supportedModes`.
+ * Returns `null` when runtime metadata or its `permissionModes` capability is
+ * unavailable/loading so consumers fail closed for unverified presets instead
+ * of assuming support. When present, restricts modes to `constraints.supportedModes`.
  */
 export function resolveSupportedPermissionModes(
   runtime?: RuntimeInstallation
@@ -84,6 +85,21 @@ export function resolveSupportedPermissionModes(
     }
   }
   return supported;
+}
+
+/**
+ * Shared capability gate: when runtime capability discovery has not yet
+ * settled (`supportedModes === null`), only `'full-access'` is treated as
+ * verified selectable; unconfirmed modes stay conservatively disabled.
+ */
+export function isPermissionModeSelectable(
+  mode: ExecutionPermissionMode,
+  supportedModes: ReadonlySet<ExecutionPermissionMode> | null | undefined
+): boolean {
+  if (supportedModes === null || supportedModes === undefined) {
+    return mode === 'full-access';
+  }
+  return supportedModes.has(mode);
 }
 
 export type PermissionSlashParseResult =
@@ -132,6 +148,7 @@ export function PermissionModeMenu({
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const lastSignalRef = useRef(externalOpenSignal);
+  const popoverStyle = useContainedPopoverStyle(triggerRef, open, 312, 'start');
 
   useEffect(() => {
     if (externalOpenSignal !== lastSignalRef.current) {
@@ -197,6 +214,7 @@ export function PermissionModeMenu({
           className="composer-popover composer-permission-menu"
           role="menu"
           aria-label="权限模式选择"
+          style={popoverStyle}
         >
           <div className="composer-popover__head">
             <strong>执行权限模式</strong>
@@ -207,8 +225,12 @@ export function PermissionModeMenu({
 
           <div className="composer-permission-menu__list">
             {PERMISSION_MODE_OPTIONS.map((option) => {
-              const supported = supportedModes === null || supportedModes.has(option.mode);
+              const capabilityUnknown = supportedModes === null;
+              const supported = isPermissionModeSelectable(option.mode, supportedModes);
               const selected = value === option.mode;
+              const unsupportedLabel = capabilityUnknown
+                ? '正在加载或未确认运行时权限能力'
+                : '当前运行时不支持';
               return (
                 <button
                   key={option.mode}
@@ -226,13 +248,14 @@ export function PermissionModeMenu({
                 >
                   <span className="composer-permission-menu__row-top">
                     <span className="composer-permission-menu__label">{option.label}</span>
-                    {!supported ? (
-                      <span className="composer-permission-menu__unsupported">
-                        当前运行时不支持
-                      </span>
-                    ) : selected ? (
-                      <Check size={13} aria-hidden="true" />
-                    ) : null}
+                    <span className="composer-permission-menu__badges">
+                      {!supported ? (
+                        <span className="composer-permission-menu__unsupported">
+                          {unsupportedLabel}
+                        </span>
+                      ) : null}
+                      {selected ? <Check size={13} aria-hidden="true" /> : null}
+                    </span>
                   </span>
                   <span className="composer-permission-menu__desc">{option.description}</span>
                 </button>

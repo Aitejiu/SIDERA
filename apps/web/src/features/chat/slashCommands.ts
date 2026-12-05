@@ -65,6 +65,8 @@ export type SlashCommandItem =
       readonly label: string;
       readonly description: string;
       readonly filterText: string;
+      readonly disabled?: boolean;
+      readonly disabledReason?: string;
     }
   | {
       readonly key: string;
@@ -89,7 +91,9 @@ export function buildSlashCommandItems(options: {
   readonly hasSettings: boolean;
   readonly hasNewChat: boolean;
   readonly hasPermission?: boolean;
+  readonly permissionDisabledReason?: string | null;
   readonly hasCompact?: boolean;
+  readonly compactDisabledReason?: string | null;
   readonly mountedSkills: readonly MountedSkillOption[];
 }): readonly SlashCommandItem[] {
   const items: SlashCommandItem[] = [
@@ -131,24 +135,32 @@ export function buildSlashCommandItems(options: {
   }
 
   if (options.hasPermission) {
+    const permissionReason = options.permissionDisabledReason ?? null;
     items.push({
       key: 'cmd:permission',
       group: 'command',
       commandId: 'permission',
       label: '/permission',
       description: '切换当前对话安全权限模式（或 /permission auto）',
-      filterText: 'permission mode'
+      filterText: 'permission mode',
+      ...(permissionReason !== null
+        ? { disabled: true, disabledReason: permissionReason }
+        : {})
     });
   }
 
   if (options.hasCompact) {
+    const compactReason = options.compactDisabledReason ?? null;
     items.push({
       key: 'cmd:compact',
       group: 'command',
       commandId: 'compact',
       label: '/compact',
       description: '压缩当前对话上下文，释放上下文窗口',
-      filterText: 'compact'
+      filterText: 'compact',
+      ...(compactReason !== null
+        ? { disabled: true, disabledReason: compactReason }
+        : {})
     });
   }
 

@@ -3112,6 +3112,25 @@
   letter-spacing: 0.04em;
 }
 
+.composer-slash__option.is-disabled {
+  cursor: not-allowed;
+  opacity: 0.56;
+}
+
+.composer-suggestion__label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.composer-slash__disabled-reason {
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 400;
+  white-space: nowrap;
+}
+
 .composer__ref-toggle.is-active {
   border-color: var(--primary-line);
   background: var(--primary-soft);
@@ -5198,8 +5217,13 @@
   bottom: calc(100% + 8px);
   z-index: 65;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   width: min(360px, calc(100vw - 32px));
+  max-width: calc(100vw - 16px);
+  box-sizing: border-box;
+  overflow-x: hidden;
+  overflow-y: auto;
   padding: 12px;
   border: 1px solid var(--control-border);
   border-radius: var(--radius-lg);
@@ -5295,12 +5319,16 @@
 
 .composer-dir-popover__browser {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
+  min-width: 0;
 }
 
 .composer-dir-popover__current {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
+  min-width: 0;
   padding: 8px;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
@@ -5395,6 +5423,11 @@
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+}
+
+.composer-dir-popover__manual .quiet-button {
+  flex: 0 0 auto;
 }
 
 .composer-dir-popover__input {
@@ -5461,6 +5494,13 @@
 .composer-permission-menu__label {
   font-size: 12px;
   font-weight: 600;
+}
+
+.composer-permission-menu__badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .composer-permission-menu__unsupported {
