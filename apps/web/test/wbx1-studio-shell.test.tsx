@@ -45,7 +45,8 @@ const api = vi.hoisted(() => ({
   listInputs: vi.fn(),
   getRecords: vi.fn(),
   getProjectContext: vi.fn(),
-  getChatWorkspace: vi.fn()
+  getChatWorkspace: vi.fn(),
+  submitInput: vi.fn()
 }));
 
 vi.mock('../src/shared/api/client.js', async (importOriginal) => {
@@ -888,10 +889,70 @@ describe('WBX-1 R3 regression closures', () => {
 
     const drawerToggle = await screen.findByRole('button', { name: '工作区文件' });
     await user.click(drawerToggle);
-    await screen.findByRole('heading', { name: /文件树/ }).catch(() => null);
+    await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
 
     expect(
       screen.queryByRole('separator', { name: '调整右侧工作区面板宽度' })
     ).not.toBeInTheDocument();
+  });
+
+  it('does not let a late settlement from an unmounted chat steal focus into another session composer when focus falls to body (WBX1-R3-01)', async () => {
+    const chatBeta: ChatSummary = {
+      ...chatAlpha,
+      chatId: 'chat-beta',
+      roleId: reviewerRole.roleId,
+      title: '防串扰目标会话'
+    };
+    api.listChats.mockResolvedValue([chatAlpha, chatBeta]);
+    api.getChat.mockImplementation(async (chatId: string) =>
+      chatId === chatBeta.chatId ? chatBeta : chatAlpha
+    );
+
+    let resolveSubmit!: (value: unknown) => void;
+    let capturedInputId = '';
+    api.submitInput.mockImplementationOnce(
+      (_chatId: string, payload: { inputId: string }) =>
+        new Promise((resolve) => {
+          capturedInputId = payload.inputId;
+          resolveSubmit = resolve;
+        })
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    // Open Chat A then Chat B in tabs, and switch back to Chat A
+    await user.click(await screen.findByRole('button', { name: /重构三列工作台/ }));
+    await screen.findByRole('tab', { name: chatAlpha.title });
+    await user.click(screen.getByRole('button', { name: /防串扰目标会话/ }));
+    await screen.findByRole('tab', { name: chatBeta.title });
+    await user.click(screen.getByRole('tab', { name: chatAlpha.title }));
+
+    const composerA = await screen.findByLabelText(/给 架构设计师 发消息/);
+    await user.type(composerA, '/unknowncmd');
+    const ordinaryBtn = await screen.findByRole('button', { name: '作为普通消息发送' });
+    ordinaryBtn.focus();
+    await user.keyboard('{Enter}');
+
+    await waitFor(() => expect(api.submitInput).toHaveBeenCalledTimes(1));
+
+    // Switch to Chat B while Chat A submit is still in flight, then move focus to body
+    await user.click(screen.getByRole('tab', { name: chatBeta.title }));
+    const composerB = await screen.findByLabelText(/给 代码审查员 发消息/);
+    expect(composerB).toBeInTheDocument();
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    document.body.focus();
+    expect(document.activeElement).toBe(document.body);
+
+    // Late resolution for unmounted Chat A must not steal focus to Chat B composer
+    resolveSubmit({
+      inputId: capturedInputId,
+      chatId: chatAlpha.chatId,
+      status: 'accepted'
+    });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    expect(document.activeElement).toBe(document.body);
+    expect(document.activeElement).not.toBe(composerB);
   });
 });

@@ -9,8 +9,7 @@ import {
   useState,
   useSyncExternalStore,
   type KeyboardEvent as ReactKeyboardEvent,
-  type ReactNode,
-  type RefObject
+  type ReactNode
 } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -1928,10 +1927,9 @@ const EMPTY_RESOURCES: readonly ResourceSummary[] = [];
 export function ChatWorkspace(props: ChatWorkspaceProps) {
   const [drawerOpenForShell, setDrawerOpenForShell] = useState(false);
   const [rightDockHost, setRightDockHost] = useState<HTMLDivElement | null>(null);
-  const workspaceRef = useRef<HTMLElement | null>(null);
 
   return (
-    <section ref={workspaceRef} className="chat-workspace" aria-label={props.chat.title}>
+    <section className="chat-workspace" aria-label={props.chat.title}>
       <div
         className={`chat-workspace-body${
           drawerOpenForShell ? ' chat-workspace-body--drawer-open' : ''
@@ -1942,7 +1940,6 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
           <ChatWorkspaceSession
             key={props.chat.chatId}
             {...props}
-            workspaceRef={workspaceRef}
             rightDockHost={rightDockHost}
             onDrawerOpenChange={setDrawerOpenForShell}
           />
@@ -1954,7 +1951,6 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
 }
 
 interface ChatWorkspaceSessionProps extends Omit<ChatWorkspaceProps, 'tabsSlot'> {
-  readonly workspaceRef: RefObject<HTMLElement | null>;
   readonly rightDockHost: HTMLDivElement | null;
   readonly onDrawerOpenChange: (open: boolean) => void;
 }
@@ -1972,7 +1968,6 @@ function ChatWorkspaceSession({
   onRightPanelWidthChange,
   onRightPanelWidthReset,
   onRightDrawerDockedChange,
-  workspaceRef,
   rightDockHost,
   onDrawerOpenChange,
   onChatChanged,
@@ -1982,6 +1977,7 @@ function ChatWorkspaceSession({
   onOpenRuntimes,
   onOpenRoleSettings
 }: ChatWorkspaceSessionProps) {
+  const workspaceRef = useRef<HTMLDivElement | null>(null);
   const [terminalDrawerOpen, setTerminalDrawerOpen] = useState(false);
   const terminalToggleRef = useRef<HTMLButtonElement | null>(null);
   const [workspaceDrawerOpen, setWorkspaceDrawerOpen] = useState(false);
@@ -6017,6 +6013,7 @@ function ChatWorkspaceSession({
 
   return (
     <>
+      <div ref={workspaceRef} className="chat-workspace-session" style={{ display: 'contents' }}>
       <header className="chat-header">
         <span className="chat-header__avatar" aria-hidden="true">
           {role?.name.trim().charAt(0) || 'A'}
@@ -6673,6 +6670,7 @@ function ChatWorkspaceSession({
             }
           />
           </div>
+      </div>
 
       {rightDockHost
         ? createPortal(
