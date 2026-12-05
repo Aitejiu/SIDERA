@@ -9,7 +9,7 @@ import type {
 } from '../contracts.js';
 import type { RuntimeDatabase } from '../store.js';
 
-export const RUNTIME_SCHEMA_VERSION = 15;
+export const RUNTIME_SCHEMA_VERSION = 16;
 
 export const interactiveTerminalMigrations: readonly ModuleMigration[] = [
   {
@@ -108,12 +108,34 @@ export const runtimeTurnSnapshotMigrations: readonly ModuleMigration[] = [
   }
 ];
 
+export const runtimeCompactionOperationMigrations: readonly ModuleMigration[] = [
+  {
+    id: '0016-runtime-compaction-operations',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS runtime_compaction_operations (
+        operation_id TEXT PRIMARY KEY,
+        runtime_id TEXT NOT NULL,
+        native_session_id TEXT NOT NULL,
+        request_hash TEXT NOT NULL,
+        status TEXT NOT NULL,
+        reason_code TEXT,
+        receipt_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );`,
+      `CREATE INDEX IF NOT EXISTS runtime_compaction_operations_session
+       ON runtime_compaction_operations(native_session_id, created_at);`
+    ]
+  }
+];
+
 export const runtimeMigrations: readonly ModuleMigration[] = [
   ...baseRuntimeMigrations,
   ...interactiveTerminalMigrations,
   ...runtimeInterruptOperationMigrations,
   ...runtimeKindPreferenceMigrations,
-  ...runtimeTurnSnapshotMigrations
+  ...runtimeTurnSnapshotMigrations,
+  ...runtimeCompactionOperationMigrations
 ];
 
 export type InteractiveTerminalOperationStatus = 'pending' | 'completed' | 'ambiguous';

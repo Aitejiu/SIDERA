@@ -326,4 +326,261 @@ describe('DSX-1 Chat permissionMode precedence & manual compaction', () => {
       mod.service.compact(chatA.chatId, { operationId: randomUUID() })
     ).rejects.toMatchObject({ code: 'chat_archived' });
   });
+
+  it('DSX1-R1-03 & DSX1-R1-04: preserves unconfirmed compaction, recovers crashed locks, enforces archive/restart/role/move exclusion, and rejects stale completion', async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'wb-chat-dsx1-r2-'));
+    tempDirs.push(root);
+    const ws = path.join(root, 'ws');
+    const ws2 = path.join(root, 'ws2');
+    mkdirSync(ws, { recursive: true });
+    mkdirSync(ws2, { recursive: true });
+
+    const db = new Database(path.join(root, 'chat.sqlite3'));
+    for (const m of chatMigrations) {
+      for (const s of m.statements) db.exec(s);
+    }
+    dbs.push(db);
+
+    const ROLE_2_ID = '33333333-3333-4333-8333-333333333333';
+    let holdCompact = false;
+    let compactStartedResolve: (() => void) | undefined;
+    let releaseCompactResolve: (() => void) | undefined;
+    let compactMode: 'completed' | 'unconfirmed' = 'completed';
+    let compactCallCount = 0;
+
+    const runtime: ChatRuntimePort = {
+      async start(req: RuntimeExecutionRequest) {
+        return {
+          contractVersion: 'workbench.v1',
+          operationId: req.operationId,
+          status: 'accepted',
+          executionId: randomUUID(),
+          nativeSessionRef: { runtimeId: RUNTIME_ID, sessionId: SESSION_ID }
+        };
+      },
+      async getOperation(opId: string) {
+        return { contractVersion: 'workbench.v1', operationId: opId, status: 'rejected' };
+      },
+      async observe(executionId: string) {
+        return {
+          contractVersion: 'workbench.v1',
+          executionId,
+          runtimeId: RUNTIME_ID,
+          state: 'succeeded',
+          requestedModel: { providerId: 'openai', modelId: 'gpt-5.2' },
+          nativeSessionRef: { runtimeId: RUNTIME_ID, sessionId: SESSION_ID },
+          lastEventSequence: 1,
+          reasonCode: 'completed'
+        };
+      },
+      async events(executionId: string, afterSequence: number) {
+        if (afterSequence >= 1) {
+          return {
+            contractVersion: 'workbench.v1',
+            events: [],
+            hasMore: false,
+            nextSequence: afterSequence
+          };
+        }
+        return {
+          contractVersion: 'workbench.v1',
+          events: [
+            {
+              contractVersion: 'workbench.v1',
+              executionId,
+              sequence: 1,
+              kind: 'terminal',
+              occurredAt: '2026-12-05T00:00:01.000Z',
+              data: { outcome: 'succeeded', text: 'done' }
+            }
+          ],
+          hasMore: false,
+          nextSequence: 1
+        };
+      },
+      async interrupt(_execId: string, opId: string) {
+        return { contractVersion: 'workbench.v1', operationId: opId, chatId: '0', executionId: '0', status: 'stopped' } as never;
+      },
+      async replyApproval() {},
+      async reconcile(executionId: string) {
+        return this.observe(executionId);
+      },
+      async moveSessionForAttempt() {
+        return { status: 'confirmed', attemptId: 'a', reservationId: 'r', directory: ws2 } as never;
+      },
+      async verifySessionMove() {
+        return { status: 'confirmed' } as never;
+      },
+      async compactSession(req: RuntimeCompactionRequest) {
+        compactCallCount += 1;
+        if (holdCompact) {
+          compactStartedResolve?.();
+          await new Promise<void>((resolve) => {
+            releaseCompactResolve = resolve;
+          });
+        }
+        if (compactMode === 'unconfirmed') {
+          return {
+            contractVersion: 'workbench.v1',
+            operationId: req.operationId,
+            status: 'unconfirmed',
+            reasonCode: 'compaction_unconfirmed',
+            nativeSessionRef: req.nativeSessionRef
+          };
+        }
+        return {
+          contractVersion: 'workbench.v1',
+          operationId: req.operationId,
+          status: 'completed',
+          nativeSessionRef: req.nativeSessionRef,
+          contextUsage: { contextTokens: 2000, contextWindow: 200000 }
+        };
+      }
+    };
+
+    const catalog: ChatCatalogPort = {
+      async getRole(req) {
+        return {
+          roleId: req.roleId,
+          name: 'Role',
+          description: '',
+          instructions: '',
+          revision: 1,
+          createdAt: '2026-12-05T00:00:00.000Z',
+          updatedAt: '2026-12-05T00:00:00.000Z',
+          archived: false,
+          resources: [],
+          missing: [],
+          runnable: true
+        };
+      },
+      async resolveExecution(req) {
+        return {
+          role: { roleId: req.roleRef.roleId, revision: 1 },
+          runtimeId: RUNTIME_ID,
+          scopeId: req.roleRef.roleId,
+          settings: {
+            roleRevision: 1,
+            scopeId: req.roleRef.roleId,
+            authSource: 'native_current',
+            model: { providerId: 'openai', modelId: 'gpt-5.2' },
+            instructions: [],
+            skills: [],
+            mcp: []
+          },
+          configHash: 'h',
+          fieldSources: { model: 'role' },
+          runnable: true,
+          missing: []
+        };
+      }
+    };
+
+    const mod1 = createChatModule({
+      database: db as unknown as ChatDatabase,
+      catalog,
+      runtime,
+      defaultWorkspaceDirectory: ws,
+      projectRoots: [ws, ws2],
+      pollIntervalMs: 10
+    });
+    modules.push(mod1);
+
+    const chat = await mod1.service.create({ roleId: ROLE_ID, title: 'Lifecycle Chat', directory: ws });
+    await mod1.service.submit(chat.chatId, { inputId: randomUUID(), kind: 'message', text: 'turn 1' });
+    await waitFor(
+      () => mod1.service.read(chat.chatId),
+      (s) => s.currentExecutionId === undefined && s.nativeSessionRef !== undefined
+    );
+
+    // 1. Live unconfirmed preserves chat_controls row ('unknown') and replays without second runtime call
+    compactMode = 'unconfirmed';
+    const unconfirmedOp = randomUUID();
+    const unconfirmedRes = await mod1.service.compact(chat.chatId, { operationId: unconfirmedOp });
+    expect(unconfirmedRes).toMatchObject({
+      operationId: unconfirmedOp,
+      chatId: chat.chatId,
+      status: 'unconfirmed',
+      reasonCode: 'compaction_unconfirmed'
+    });
+    const controlRow = db
+      .prepare('SELECT status FROM chat_controls WHERE operation_id = ?')
+      .get(unconfirmedOp) as { status: string } | undefined;
+    expect(controlRow?.status).toBe('unknown');
+
+    const replayUnconfirmed = await mod1.service.compact(chat.chatId, { operationId: unconfirmedOp });
+    expect(replayUnconfirmed).toEqual(unconfirmedRes);
+    expect(compactCallCount).toBe(1);
+
+    // 2. While compaction is in flight: archive & role switch & queue dispatch wait/reject cleanly, and post-await native_session_ref mutation rejects stale commit
+    compactMode = 'completed';
+    holdCompact = true;
+    const compactStarted = new Promise<void>((resolve) => {
+      compactStartedResolve = resolve;
+    });
+    const inflightOp = randomUUID();
+    const inflightPromise = mod1.service.compact(chat.chatId, { operationId: inflightOp });
+    await compactStarted;
+
+    const currentSnap = await mod1.service.read(chat.chatId);
+    await expect(
+      mod1.service.archive(chat.chatId, { expectedRevision: currentSnap.revision })
+    ).rejects.toMatchObject({ code: 'chat_busy' });
+
+    await expect(
+      mod1.service.switchRole(chat.chatId, {
+        operationId: randomUUID(),
+        expectedRevision: currentSnap.revision,
+        roleId: ROLE_2_ID
+      })
+    ).rejects.toMatchObject({ code: 'chat_busy', reasonCode: 'control_pending' });
+
+    // Mutate nativeSessionRef out-of-band while compaction was running -> completeCompact rejects stale write!
+    db.prepare('UPDATE chat_chats SET native_session_ref_json = ? WHERE chat_id = ?').run(
+      JSON.stringify({ runtimeId: RUNTIME_ID, sessionId: 'session-generation-2' }),
+      chat.chatId
+    );
+    holdCompact = false;
+    releaseCompactResolve!();
+    await expect(inflightPromise).rejects.toMatchObject({ reasonCode: 'context_evidence_stale' });
+    const recordsAfterStale = await mod1.service.records(chat.chatId);
+    expect(recordsAfterStale.records.some((r) => r.kind === 'chat.compacted')).toBe(false);
+
+    // 3. Simulate crashed 'preparing' compact lock in SQLite -> constructor recovery settles to 'unknown' and avoids chat deadlock
+    const crashedCompactOp = randomUUID();
+    db.prepare(
+      `INSERT INTO chat_controls (operation_id, chat_id, kind, request_hash, status, receipt_json, created_at, updated_at)
+       VALUES (?, ?, 'compact', 'h', 'preparing', ?, '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:00.000Z')`
+    ).run(
+      crashedCompactOp,
+      chat.chatId,
+      JSON.stringify({
+        operationId: crashedCompactOp,
+        chatId: chat.chatId,
+        status: 'preparing',
+        nativeSessionRef: { runtimeId: RUNTIME_ID, sessionId: 'session-generation-2' }
+      })
+    );
+    await mod1.close();
+
+    const mod2 = createChatModule({
+      database: db as unknown as ChatDatabase,
+      catalog,
+      runtime,
+      defaultWorkspaceDirectory: ws,
+      projectRoots: [ws, ws2],
+      pollIntervalMs: 10
+    });
+    modules.push(mod2);
+
+    const recoveredRow = db
+      .prepare('SELECT status FROM chat_controls WHERE operation_id = ?')
+      .get(crashedCompactOp) as { status: string };
+    expect(recoveredRow.status).toBe('unknown');
+
+    // Chat is unlocked for a fresh compaction with new operationId
+    const freshCompact = await mod2.service.compact(chat.chatId, { operationId: randomUUID() });
+    expect(freshCompact.status).toBe('completed');
+    expect(freshCompact.nativeSessionRef.sessionId).toBe('session-generation-2');
+  });
 });

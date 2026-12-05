@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, mkdirSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, copyFileSync, lstatSync, mkdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -15,7 +15,28 @@ export const TURN_SNAPSHOT_MAX_FILES = 100;
 export const TURN_SNAPSHOT_MAX_PATCH_BYTES = 16 * 1024;
 export const TURN_SNAPSHOT_MAX_BUFFER_BYTES = 8 * 1024 * 1024;
 const MIN_GIT_MAJOR = 2;
-const MIN_GIT_MINOR = 20;
+const MIN_GIT_MINOR = 38;
+
+const SAFE_GIT_ENV_KEYS = [
+  'PATH',
+  'HOME',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'SYSTEMROOT',
+  'WINDIR'
+] as const;
+
+const SAFE_GIT_CONFIG_ARGS = [
+  '-c',
+  'core.fsmonitor=false',
+  '-c',
+  'core.hooksPath=/dev/null',
+  '-c',
+  'diff.external=',
+  '-c',
+  'protocol.allow=never'
+] as const;
 
 export interface ObservedToolFileChange {
   readonly path: string;
@@ -205,13 +226,14 @@ function runGit(
   return new Promise((resolve, reject) => {
     execFile(
       'git',
-      [...args],
+      [...SAFE_GIT_CONFIG_ARGS, ...args],
       {
         cwd: options.cwd,
         env: options.env,
         timeout: options.timeoutMs,
         maxBuffer: options.maxBuffer ?? TURN_SNAPSHOT_MAX_BUFFER_BYTES,
         encoding: 'utf8',
+        windowsHide: true,
         ...(options.signal === undefined ? {} : { signal: options.signal })
       },
       (error, stdout, stderr) => {
@@ -223,6 +245,141 @@ function runGit(
       }
     );
   });
+}
+
+function buildSanitizedBaseGitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    LC_ALL: 'C',
+    LANG: 'C',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_OPTIONAL_LOCKS: '0',
+    GIT_NO_LAZY_FETCH: '1',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_ATTR_NOSYSTEM: '1'
+  };
+  for (const key of SAFE_GIT_ENV_KEYS) {
+    const value = process.env[key];
+    if (value !== undefined) {
+      env[key] = value;
+    }
+  }
+  return env;
+}
+
+function isNonSymlinkRegularFile(filePath: string): boolean | 'missing' {
+  try {
+    const ls = lstatSync(filePath);
+    if (ls.isSymbolicLink() || !ls.isFile()) return false;
+    return statSync(filePath).isFile();
+  } catch (error) {
+    if (typeof error === 'object' && error !== null && (error as { code?: string }).code === 'ENOENT') {
+      return 'missing';
+    }
+    return false;
+  }
+}
+
+function isSafeGitConfigListStdout(stdout: string): boolean {
+  for (const entry of stdout.split('\0')) {
+    if (entry.length === 0) continue;
+    const newlineIndex = entry.indexOf('\n');
+    if (newlineIndex < 0) continue;
+    const keyLower = entry.slice(0, newlineIndex).toLowerCase();
+    const value = entry.slice(newlineIndex + 1);
+    const trimmedLower = value.trim().toLowerCase();
+
+    if (keyLower === 'include.path' || keyLower.startsWith('includeif.')) {
+      return false;
+    }
+    if (keyLower === 'core.repositoryformatversion') {
+      const trimmed = value.trim();
+      if (trimmed !== '0' && trimmed !== '1') return false;
+      continue;
+    }
+    if (keyLower.startsWith('extensions.')) {
+      const extName = keyLower.slice('extensions.'.length);
+      if (extName === 'objectformat') {
+        if (trimmedLower !== 'sha1' && trimmedLower !== 'sha256') return false;
+        continue;
+      }
+      if (extName === 'refstorage') {
+        if (trimmedLower !== 'files') return false;
+        continue;
+      }
+      if (extName === 'worktreeconfig') {
+        continue;
+      }
+      return false;
+    }
+    if (keyLower === 'core.fsmonitor') {
+      if (
+        trimmedLower !== '' &&
+        trimmedLower !== 'false' &&
+        trimmedLower !== '0' &&
+        trimmedLower !== 'no' &&
+        trimmedLower !== 'off'
+      ) {
+        return false;
+      }
+      continue;
+    }
+    if (
+      keyLower === 'core.sshcommand' ||
+      keyLower === 'core.pager' ||
+      keyLower === 'core.editor' ||
+      keyLower === 'core.hookspath' ||
+      keyLower === 'core.askpass' ||
+      keyLower === 'diff.external' ||
+      keyLower === 'credential.helper' ||
+      keyLower === 'uploadpack.packobjectshook' ||
+      keyLower === 'gpg.program' ||
+      keyLower === 'sequence.editor' ||
+      /^gpg\..+\.program$/u.test(keyLower) ||
+      /^(diff|filter)\..+\.(command|textconv|clean|smudge|process)$/u.test(keyLower) ||
+      (keyLower.startsWith('filter.') && keyLower.endsWith('.required'))
+    ) {
+      if (trimmedLower !== '') return false;
+    }
+  }
+  return true;
+}
+
+async function isRepoGitConfigSafe(
+  realGitDir: string,
+  realGitCommonDir: string,
+  baseEnv: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<boolean> {
+  const candidates = [path.join(realGitCommonDir, 'config')];
+  const worktreeConfigPath = path.join(realGitDir, 'config.worktree');
+  const worktreeKind = isNonSymlinkRegularFile(worktreeConfigPath);
+  if (worktreeKind === false) return false;
+  if (worktreeKind === true) {
+    candidates.push(worktreeConfigPath);
+  }
+
+  const mainKind = isNonSymlinkRegularFile(candidates[0]!);
+  if (mainKind !== true) return false;
+
+  for (const configPath of candidates) {
+    try {
+      const res = await runGit(
+        ['config', '--file', configPath, '--no-includes', '--list', '-z'],
+        {
+          cwd: path.dirname(configPath),
+          env: baseEnv,
+          timeoutMs,
+          signal
+        }
+      );
+      if (!isSafeGitConfigListStdout(res.stdout)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 function parseGitVersionOk(versionOutput: string): boolean {
@@ -311,6 +468,136 @@ function parseNumstatZ(raw: string): readonly ParsedNumstatEntry[] {
   return result;
 }
 
+function unquoteGitPath(raw: string): string {
+  if (raw.length < 2 || !raw.startsWith('"') || !raw.endsWith('"')) {
+    return raw;
+  }
+  const inner = raw.slice(1, -1);
+  const chunks: Buffer[] = [];
+  let i = 0;
+  while (i < inner.length) {
+    const ch = inner[i]!;
+    if (ch !== '\\') {
+      chunks.push(Buffer.from(ch, 'utf8'));
+      i += 1;
+      continue;
+    }
+    const next = inner[i + 1];
+    if (next === undefined) {
+      chunks.push(Buffer.from('\\', 'utf8'));
+      break;
+    }
+    if (next >= '0' && next <= '7') {
+      let octal = next;
+      let j = i + 2;
+      while (j < inner.length && octal.length < 3 && inner[j]! >= '0' && inner[j]! <= '7') {
+        octal += inner[j]!;
+        j += 1;
+      }
+      if (octal.length === 3) {
+        chunks.push(Buffer.from([Number.parseInt(octal, 8)]));
+        i = j;
+        continue;
+      }
+    }
+    const simpleEscapes: Record<string, number> = {
+      a: 0x07,
+      b: 0x08,
+      t: 0x09,
+      n: 0x0a,
+      v: 0x0b,
+      f: 0x0c,
+      r: 0x0d,
+      '"': 0x22,
+      '\\': 0x5c
+    };
+    const mapped = simpleEscapes[next];
+    if (mapped !== undefined) {
+      chunks.push(Buffer.from([mapped]));
+    } else {
+      chunks.push(Buffer.from(next, 'utf8'));
+    }
+    i += 2;
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+function stripDiffSidePrefix(unquoted: string, prefix: 'a/' | 'b/'): string {
+  return unquoted.startsWith(prefix) ? unquoted.slice(prefix.length) : unquoted;
+}
+
+function parseDiffGitHeaderTargetPath(line: string): string | undefined {
+  const rest = line.slice('diff --git '.length);
+  if (rest.length === 0) return undefined;
+  let pos = 0;
+  const parseToken = (): string | undefined => {
+    if (pos >= rest.length) return undefined;
+    if (rest[pos] === '"') {
+      let end = pos + 1;
+      while (end < rest.length) {
+        if (rest[end] === '\\') {
+          end += 2;
+          continue;
+        }
+        if (rest[end] === '"') {
+          const token = rest.slice(pos, end + 1);
+          pos = end + 1;
+          return unquoteGitPath(token);
+        }
+        end += 1;
+      }
+      return undefined;
+    }
+    const spaceIdx = rest.indexOf(' ', pos);
+    if (spaceIdx === -1) {
+      const token = rest.slice(pos);
+      pos = rest.length;
+      return token;
+    }
+    const token = rest.slice(pos, spaceIdx);
+    pos = spaceIdx;
+    return token;
+  };
+
+  if (rest.startsWith('"')) {
+    const first = parseToken();
+    if (first === undefined || rest[pos] !== ' ') return undefined;
+    pos += 1;
+    const second = parseToken();
+    return second === undefined ? undefined : stripDiffSidePrefix(second, 'b/');
+  }
+
+  // When first path is unquoted but might contain spaces and second token may be quoted:
+  const lastQuotedIdx = rest.lastIndexOf(' "b/');
+  if (lastQuotedIdx > 0 && rest.endsWith('"')) {
+    return stripDiffSidePrefix(unquoteGitPath(rest.slice(lastQuotedIdx + 1)), 'b/');
+  }
+  const marker = ' b/';
+  const idx = rest.lastIndexOf(marker);
+  if (idx > 1) {
+    return rest.slice(idx + marker.length);
+  }
+  return undefined;
+}
+
+function parseDiffHeaderPathValue(raw: string): string {
+  if (raw.startsWith('"')) {
+    let i = 1;
+    while (i < raw.length) {
+      if (raw[i] === '\\') {
+        i += 2;
+        continue;
+      }
+      if (raw[i] === '"') {
+        return unquoteGitPath(raw.slice(0, i + 1));
+      }
+      i += 1;
+    }
+    return unquoteGitPath(raw);
+  }
+  return unquoteGitPath(raw.endsWith('\t') ? raw.slice(0, -1) : raw);
+}
+
 function parseDiffChunkTargetPath(chunk: string): string | undefined {
   const lines = chunk.split('\n');
   let plusPath: string | undefined;
@@ -319,21 +606,23 @@ function parseDiffChunkTargetPath(chunk: string): string | undefined {
   for (const line of lines) {
     if (line.startsWith('@@ ')) break;
     if (line.startsWith('rename to ')) {
-      return line.slice('rename to '.length);
+      return parseDiffHeaderPathValue(line.slice('rename to '.length));
     }
     if (line.startsWith('copy to ')) {
-      return line.slice('copy to '.length);
+      return parseDiffHeaderPathValue(line.slice('copy to '.length));
     }
-    if (line.startsWith('+++ b/')) {
-      plusPath = line.slice('+++ b/'.length);
-    } else if (line.startsWith('--- a/')) {
-      minusPath = line.slice('--- a/'.length);
-    } else if (line.startsWith('diff --git a/')) {
-      const marker = ' b/';
-      const idx = line.lastIndexOf(marker);
-      if (idx > 'diff --git a/'.length) {
-        headerPath = line.slice(idx + marker.length);
+    if (line.startsWith('+++ ')) {
+      const raw = line.slice('+++ '.length);
+      if (raw !== '/dev/null') {
+        plusPath = stripDiffSidePrefix(parseDiffHeaderPathValue(raw), 'b/');
       }
+    } else if (line.startsWith('--- ')) {
+      const raw = line.slice('--- '.length);
+      if (raw !== '/dev/null') {
+        minusPath = stripDiffSidePrefix(parseDiffHeaderPathValue(raw), 'a/');
+      }
+    } else if (line.startsWith('diff --git ')) {
+      headerPath = parseDiffGitHeaderTargetPath(line);
     }
   }
   return plusPath ?? minusPath ?? headerPath;
@@ -397,6 +686,7 @@ interface GitSnapshotEnv {
   readonly realWorkspace: string;
   readonly realTopLevel: string;
   readonly realGitDir: string;
+  readonly realCommonDir: string;
   readonly commonObjectsDir: string;
   readonly relativePrefix: string;
   readonly tmpRoot: string;
@@ -409,16 +699,45 @@ function buildIsolatedGitEnv(
   info: Pick<GitSnapshotEnv, 'realTopLevel' | 'realGitDir' | 'commonObjectsDir' | 'indexFile' | 'objectsDir'>
 ): NodeJS.ProcessEnv {
   return {
-    ...process.env,
+    ...buildSanitizedBaseGitEnv(),
     GIT_INDEX_FILE: info.indexFile,
     GIT_OBJECT_DIRECTORY: info.objectsDir,
     GIT_ALTERNATE_OBJECT_DIRECTORIES: info.commonObjectsDir,
     GIT_WORK_TREE: info.realTopLevel,
-    GIT_DIR: info.realGitDir,
-    GIT_OPTIONAL_LOCKS: '0',
-    GIT_TERMINAL_PROMPT: '0',
-    GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM ?? '1'
+    GIT_DIR: info.realGitDir
   };
+}
+
+async function seedSnapshotIndex(
+  realGitDir: string,
+  indexFile: string,
+  cwd: string,
+  isolatedEnv: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<void> {
+  rmSync(indexFile, { force: true });
+  const realIndexPath = path.join(realGitDir, 'index');
+  if (isNonSymlinkRegularFile(realIndexPath) === true) {
+    copyFileSync(realIndexPath, indexFile);
+    return;
+  }
+  try {
+    await runGit(['rev-parse', '--verify', '--quiet', 'HEAD'], {
+      cwd,
+      env: isolatedEnv,
+      timeoutMs,
+      signal
+    });
+    await runGit(['read-tree', 'HEAD'], {
+      cwd,
+      env: isolatedEnv,
+      timeoutMs,
+      signal
+    });
+  } catch {
+    // Unborn HEAD with no existing index cleanly starts from an empty index.
+  }
 }
 
 function cleanupTmpDir(tmpRoot: string): void {
@@ -453,13 +772,9 @@ export async function prepareTurnSnapshot(options: {
 
   let tmpRoot: string | undefined;
   try {
-    const baseProbeEnv: NodeJS.ProcessEnv = {
-      ...process.env,
-      GIT_OPTIONAL_LOCKS: '0',
-      GIT_TERMINAL_PROMPT: '0'
-    };
+    const baseProbeEnv = buildSanitizedBaseGitEnv();
     const versionRes = await runGit(['--version'], {
-      cwd: realWorkspace,
+      cwd: os.tmpdir(),
       env: baseProbeEnv,
       timeoutMs,
       signal: options.signal
@@ -470,8 +785,6 @@ export async function prepareTurnSnapshot(options: {
 
     const revParse = await runGit(
       [
-        '-c',
-        'core.fsmonitor=false',
         'rev-parse',
         '--is-inside-work-tree',
         '--show-toplevel',
@@ -504,6 +817,17 @@ export async function prepareTurnSnapshot(options: {
       return createFallbackSession(realWorkspace);
     }
 
+    const configSafe = await isRepoGitConfigSafe(
+      realGitDir,
+      realCommonDir,
+      baseProbeEnv,
+      timeoutMs,
+      options.signal
+    );
+    if (!configSafe) {
+      return createFallbackSession(realWorkspace);
+    }
+
     const workspaceRelToTop = path.relative(realTopLevel, realWorkspace);
     if (
       workspaceRelToTop === '..' ||
@@ -530,10 +854,17 @@ export async function prepareTurnSnapshot(options: {
       objectsDir
     });
 
+    await seedSnapshotIndex(
+      realGitDir,
+      indexFile,
+      realWorkspace,
+      isolatedEnv,
+      timeoutMs,
+      options.signal
+    );
+
     await runGit(
       [
-        '-c',
-        'core.fsmonitor=false',
         '-c',
         'gc.auto=0',
         '-c',
@@ -553,7 +884,7 @@ export async function prepareTurnSnapshot(options: {
       }
     );
 
-    const beforeWrite = await runGit(['-c', 'core.fsmonitor=false', 'write-tree'], {
+    const beforeWrite = await runGit(['write-tree'], {
       cwd: realWorkspace,
       env: isolatedEnv,
       timeoutMs,
@@ -569,6 +900,7 @@ export async function prepareTurnSnapshot(options: {
       realWorkspace,
       realTopLevel,
       realGitDir,
+      realCommonDir,
       commonObjectsDir,
       relativePrefix,
       tmpRoot,
@@ -615,12 +947,28 @@ export async function prepareTurnSnapshot(options: {
             };
           }
 
-          rmSync(snapshotEnv.indexFile, { force: true });
+          const afterSafe = await isRepoGitConfigSafe(
+            snapshotEnv.realGitDir,
+            snapshotEnv.realCommonDir,
+            buildSanitizedBaseGitEnv(),
+            timeoutMs,
+            options.signal
+          );
+          if (!afterSafe) {
+            return snapshotFromCollectedFileChanges(realWorkspace, collectedFileChanges);
+          }
+
           const env = buildIsolatedGitEnv(snapshotEnv);
+          await seedSnapshotIndex(
+            snapshotEnv.realGitDir,
+            snapshotEnv.indexFile,
+            snapshotEnv.realWorkspace,
+            env,
+            timeoutMs,
+            options.signal
+          );
           await runGit(
             [
-              '-c',
-              'core.fsmonitor=false',
               '-c',
               'gc.auto=0',
               '-c',
@@ -639,7 +987,7 @@ export async function prepareTurnSnapshot(options: {
               signal: options.signal
             }
           );
-          const afterWrite = await runGit(['-c', 'core.fsmonitor=false', 'write-tree'], {
+          const afterWrite = await runGit(['write-tree'], {
             cwd: snapshotEnv.realWorkspace,
             env,
             timeoutMs,

@@ -734,6 +734,7 @@ export function runtimeErrorStatus(error: RuntimeModuleError): number {
     case 'builder_turn_busy':
     case 'builder_readonly_unsupported':
     case 'builder_readonly_resources_disallowed':
+    case 'builder_readonly_compaction_disallowed':
     case 'permission_mode_unsupported':
     case 'compaction_unsupported':
     case 'compaction_rejected':

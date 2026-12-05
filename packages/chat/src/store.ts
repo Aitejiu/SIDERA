@@ -9,6 +9,7 @@ import type {
   ChatLocalCommandReceipt,
   ChatLocalCommandRecordData,
   ChatLocalCommandResult,
+  ChatModuleErrorCode,
   ChatPriorityState,
   ChatRecord,
   ChatRecordsPage,
@@ -676,10 +677,60 @@ export class ChatStore {
       .prepare(
         `UPDATE chat_chats
          SET status = 'archived', queue_paused = 1, revision = revision + 1, updated_at = ?
-         WHERE chat_id = ? AND revision = ? AND current_input_id IS NULL`
+         WHERE chat_id = ? AND revision = ? AND current_input_id IS NULL AND current_execution_id IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM chat_controls c
+             WHERE c.chat_id = chat_chats.chat_id AND c.kind = 'compact' AND c.status = 'preparing'
+           )`
       )
       .run(now, chatId, expectedRevision);
     return result.changes === 1 ? this.getChat(chatId) : undefined;
+  }
+
+  hasActiveCompactControl(chatId: string): boolean {
+    const row = this.#db
+      .prepare(
+        `SELECT 1 AS present FROM chat_controls
+         WHERE chat_id = ? AND kind = 'compact' AND status = 'preparing' LIMIT 1`
+      )
+      .get(chatId);
+    return row !== undefined;
+  }
+
+  recoverInterruptedCompacts(): void {
+    this.#db.transaction(() => {
+      const pending = this.#db
+        .prepare(
+          `SELECT operation_id, chat_id, receipt_json
+           FROM chat_controls
+           WHERE kind = 'compact' AND status = 'preparing'`
+        )
+        .all();
+      const now = this.#now();
+      const update = this.#db.prepare(
+        `UPDATE chat_controls
+         SET status = 'unknown', receipt_json = ?, updated_at = ?
+         WHERE operation_id = ? AND kind = 'compact' AND status = 'preparing'`
+      );
+      for (const raw of pending) {
+        const row = record(raw);
+        const operationId = string(row.operation_id);
+        const chatId = string(row.chat_id);
+        const existingReceipt = parseJson(optionalString(row.receipt_json)) as
+          | { readonly nativeSessionRef?: { readonly runtimeId: string; readonly sessionId: string } }
+          | null;
+        const chat = this.getChat(chatId);
+        const nativeSessionRef = existingReceipt?.nativeSessionRef ?? chat?.nativeSessionRef;
+        const receipt: Record<string, unknown> = {
+          operationId,
+          chatId,
+          status: 'unconfirmed',
+          reasonCode: 'compaction_unconfirmed',
+          ...(nativeSessionRef === undefined ? {} : { nativeSessionRef })
+        };
+        update.run(JSON.stringify(receipt), now, operationId);
+      }
+    })();
   }
 
   updateSettings(
@@ -1485,7 +1536,8 @@ export class ChatStore {
         !chat ||
         chat.status !== 'active' ||
         chat.queuePaused ||
-        chat.currentInputId !== undefined
+        chat.currentInputId !== undefined ||
+        this.hasActiveCompactControl(chatId)
       ) {
         return undefined;
       }
@@ -1901,6 +1953,9 @@ export class ChatStore {
     const now = this.#now();
     return this.#db.transaction(() => {
       if (!this.#admissionMatches(input.chatId, input.inputId, input.operationId)) {
+        return undefined;
+      }
+      if (this.hasActiveCompactControl(input.chatId)) {
         return undefined;
       }
       this.#db
@@ -2800,6 +2855,7 @@ export class ChatStore {
            WHERE chat_id = ? AND (
              (kind = 'stop' AND status IN ('accepted','unknown'))
              OR (kind = 'approval' AND status = 'unknown')
+             OR (kind = 'compact' AND status = 'preparing')
            )
            LIMIT 1`
         )
@@ -3265,8 +3321,10 @@ export class ChatStore {
       const openControl = this.#db
         .prepare(
           `SELECT 1 AS present FROM chat_controls
-           WHERE chat_id = ? AND kind IN ('stop','approval')
-             AND status IN ('accepted','unknown')
+           WHERE chat_id = ? AND (
+             (kind IN ('stop','approval') AND status IN ('accepted','unknown'))
+             OR (kind = 'compact' AND status = 'preparing')
+           )
            LIMIT 1`
         )
         .get(input.chatId);
@@ -3540,23 +3598,54 @@ export class ChatStore {
       const chat = this.getChat(input.chatId);
       if (chat === undefined) return { status: 'missing' } as const;
       if (chat.status === 'archived') return { status: 'archived' } as const;
-      if (chat.currentInputId !== undefined || chat.currentExecutionId !== undefined) {
+      if (
+        chat.currentInputId !== undefined ||
+        chat.currentExecutionId !== undefined ||
+        chat.currentExecutionState !== undefined
+      ) {
         return { status: 'busy' } as const;
       }
-      if (chat.nativeSessionRef === undefined) return { status: 'no_session' } as const;
-      const inFlight = this.#db
+      const openInput = this.#db
         .prepare(
-          `SELECT 1 AS present FROM chat_controls
-           WHERE chat_id = ? AND kind = 'compact' AND status = 'preparing' LIMIT 1`
+          `SELECT 1 AS present FROM chat_inputs
+           WHERE chat_id = ?
+             AND status IN ('preparing','accepted','waiting','running','unknown')
+           LIMIT 1`
         )
         .get(input.chatId);
-      if (inFlight !== undefined) return { status: 'busy' } as const;
+      if (openInput !== undefined) return { status: 'busy' } as const;
+      const openDirectory = this.#db
+        .prepare(
+          `SELECT 1 AS present FROM chat_directory_commands
+           WHERE chat_id = ? AND status NOT IN ('succeeded','rejected') LIMIT 1`
+        )
+        .get(input.chatId);
+      if (openDirectory !== undefined) return { status: 'busy' } as const;
+      const openControl = this.#db
+        .prepare(
+          `SELECT 1 AS present FROM chat_controls
+           WHERE chat_id = ? AND (
+             (kind = 'compact' AND status = 'preparing')
+             OR (kind IN ('stop','context_restart','role_switch') AND status IN ('accepted','unknown'))
+             OR (kind = 'approval' AND status = 'unknown')
+           )
+           LIMIT 1`
+        )
+        .get(input.chatId);
+      if (openControl !== undefined) return { status: 'busy' } as const;
+      if (chat.nativeSessionRef === undefined) return { status: 'no_session' } as const;
       this.insertControl({
         operationId: input.operationId,
         chatId: input.chatId,
         kind: 'compact',
         requestHash: input.requestHash,
-        status: 'preparing'
+        status: 'preparing',
+        receipt: {
+          operationId: input.operationId,
+          chatId: input.chatId,
+          status: 'preparing',
+          nativeSessionRef: chat.nativeSessionRef
+        }
       });
       return { status: 'acquired', chat } as const;
     })();
@@ -3565,17 +3654,47 @@ export class ChatStore {
   completeCompact(input: {
     readonly operationId: string;
     readonly chatId: string;
+    readonly expectedNativeSessionRef: { readonly runtimeId: string; readonly sessionId: string };
     readonly receipt: ChatCompactReceipt;
     readonly contextUsage?: RuntimeCompactionReceipt['contextUsage'];
-  }): ChatRecord | undefined {
+  }):
+    | { readonly status: 'completed'; readonly record?: ChatRecord }
+    | { readonly status: 'stale' } {
     return this.#db.transaction(() => {
+      const control = this.getControl(input.operationId);
+      const chat = this.getChat(input.chatId);
+      if (
+        control === undefined ||
+        control.kind !== 'compact' ||
+        control.status !== 'preparing' ||
+        chat === undefined ||
+        chat.status !== 'active' ||
+        chat.nativeSessionRef === undefined ||
+        chat.nativeSessionRef.runtimeId !== input.expectedNativeSessionRef.runtimeId ||
+        chat.nativeSessionRef.sessionId !== input.expectedNativeSessionRef.sessionId
+      ) {
+        const fallbackReceipt: ChatCompactReceipt = {
+          operationId: input.operationId,
+          chatId: input.chatId,
+          status: 'unconfirmed',
+          reasonCode: 'context_evidence_stale',
+          nativeSessionRef: input.expectedNativeSessionRef
+        };
+        this.#db
+          .prepare(
+            `UPDATE chat_controls SET status = 'unknown', receipt_json = ?, updated_at = ?
+             WHERE operation_id = ? AND kind = 'compact' AND status = 'preparing'`
+          )
+          .run(JSON.stringify(fallbackReceipt), this.#now(), input.operationId);
+        return { status: 'stale' } as const;
+      }
       this.#db
         .prepare(
           `UPDATE chat_controls SET status = 'completed', receipt_json = ?, updated_at = ?
-           WHERE operation_id = ? AND kind = 'compact'`
+           WHERE operation_id = ? AND kind = 'compact' AND status = 'preparing'`
         )
         .run(JSON.stringify(input.receipt), this.#now(), input.operationId);
-      return this.#appendRecordRow({
+      const appended = this.#appendRecordRow({
         chatId: input.chatId,
         kind: 'chat.compacted',
         data: {
@@ -3584,7 +3703,46 @@ export class ChatStore {
           ...(input.contextUsage === undefined ? {} : { contextUsage: input.contextUsage })
         }
       });
+      return {
+        status: 'completed',
+        ...(appended === undefined ? {} : { record: appended })
+      } as const;
     })();
+  }
+
+  markCompactUnknown(input: {
+    readonly operationId: string;
+    readonly receipt: ChatCompactReceipt;
+  }): void {
+    this.#db
+      .prepare(
+        `UPDATE chat_controls SET status = 'unknown', receipt_json = ?, updated_at = ?
+         WHERE operation_id = ? AND kind = 'compact' AND status = 'preparing'`
+      )
+      .run(JSON.stringify(input.receipt), this.#now(), input.operationId);
+  }
+
+  markCompactRejected(input: {
+    readonly operationId: string;
+    readonly code: ChatModuleErrorCode;
+    readonly reasonCode: string;
+    readonly message: string;
+  }): void {
+    this.#db
+      .prepare(
+        `UPDATE chat_controls SET status = 'rejected', receipt_json = ?, updated_at = ?
+         WHERE operation_id = ? AND kind = 'compact' AND status = 'preparing'`
+      )
+      .run(
+        JSON.stringify({
+          status: 'rejected',
+          code: input.code,
+          reasonCode: input.reasonCode,
+          message: input.message
+        }),
+        this.#now(),
+        input.operationId
+      );
   }
 
   abortCompact(operationId: string): void {

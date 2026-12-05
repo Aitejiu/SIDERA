@@ -177,7 +177,7 @@ describe('runtime move reservation store transitions', () => {
   });
 
   it('backfills reservation identity for a pre-0003 pending move without losing it', () => {
-    expect(RUNTIME_SCHEMA_VERSION).toBe(15);
+    expect(RUNTIME_SCHEMA_VERSION).toBe(16);
     const db = databaseThrough(2);
     insertSession(db, '/d0');
     db.prepare(

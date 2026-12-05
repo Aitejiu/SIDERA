@@ -316,7 +316,9 @@ export interface RuntimeCompactionRequest {
 export interface RuntimeCompactionReceipt {
   readonly contractVersion: WorkbenchContractVersion;
   readonly operationId: Uuid;
-  readonly status: 'completed';
+  readonly status: 'completed' | 'unconfirmed';
+  readonly reasonCode?: string;
+  readonly message?: string;
   readonly nativeSessionRef: NativeSessionRef;
   readonly contextUsage?: {
     readonly contextTokens?: number;

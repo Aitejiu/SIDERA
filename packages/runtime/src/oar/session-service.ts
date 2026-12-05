@@ -383,6 +383,7 @@ export interface OarLiveSessionHandle {
   readonly runtimeId: string;
   readonly scopeId: string;
   readonly preparationId: string;
+  readonly permissionProfile: ExecutionPermissionProfile;
   readonly permissionMode: ExecutionPermissionMode;
   readonly kind: OarRuntimeKind;
   readonly directory: string;
@@ -657,6 +658,8 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         this.#openLiveSession(nativeSessionId, preparationId, openOptions),
       getExistingLiveSession: (nativeSessionId) => this.#getExistingLiveSession(nativeSessionId),
       getLiveSessionByHandleId: (handleId) => this.#getLiveSessionByHandleId(handleId),
+      authorizeCompaction: (request) => this.#authorizeOwnedCompaction(request),
+      executeCompaction: (request) => this.#executeCompaction(request),
       beginClose: () => {
         this.#closing = true;
         this.#closeController.abort();
@@ -1796,6 +1799,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         runtimeId: ctx.runtimeId,
         scopeId: ctx.scopeId,
         preparationId: ctx.preparationId,
+        permissionProfile: ctx.permissionProfile,
         permissionMode: ctx.permissionMode,
         kind: ctx.kind,
         directory: options.cwdOverride ?? ctx.workspaceDirectory,
@@ -2123,8 +2127,10 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       const installation = upgradeTransitionalOarCapabilities(rawInstallation);
       assertExecutionSupported(installation);
 
+      const expectedPermissionProfile: ExecutionPermissionProfile =
+        preparation.resourceSnapshot?.permissionProfile ?? 'standard';
       const expectedPermissionMode: ExecutionPermissionMode =
-        preparation.resourceSnapshot?.permissionProfile === 'builder_readonly'
+        expectedPermissionProfile === 'builder_readonly'
           ? 'full-access'
           : (preparation.resourceSnapshot?.permissionMode ?? 'full-access');
       const existing = this.#liveSessions.get(nativeSessionId);
@@ -2133,6 +2139,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         !existing.disposed &&
         !existing.exited &&
         existing.preparationId === preparation.preparationId &&
+        existing.permissionProfile === expectedPermissionProfile &&
         existing.permissionMode === expectedPermissionMode &&
         existing.directory === preparation.workspaceDirectory
       ) {
@@ -2772,7 +2779,10 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     return row;
   }
 
-  async compactSession(request: RuntimeCompactionRequest): Promise<RuntimeCompactionReceipt> {
+  #authorizeOwnedCompaction(request: RuntimeCompactionRequest): {
+    readonly row: RuntimeSessionRow;
+    readonly workspaceDirectory: string;
+  } {
     this.#assertOpen();
     assertUuid(request.runtimeId, 'runtimeId');
     assertUuid(request.operationId, 'operationId');
@@ -2784,27 +2794,199 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         'session_runtime_mismatch'
       );
     }
-    const scopeId = request.settings.scopeId ?? '00000000-0000-4000-8000-000000000000';
-    this.#authorizer.authorize('execution.compact', {
-      actor: 'local-owner',
-      scopeId,
-      runtimeId: request.runtimeId,
-      operationId: request.operationId,
-      workspaceDirectory: request.workspaceDirectory
-    });
-    if (request.nativeSessionRef.sessionId.trim() === '') {
+    if (
+      typeof request.nativeSessionRef.sessionId !== 'string' ||
+      request.nativeSessionRef.sessionId.trim() === ''
+    ) {
       throw new RuntimeModuleError(
         'runtime_not_found',
         'The owned native Session was not found.',
         'session_not_found'
       );
     }
+    const row = this.#sessionRow(request.nativeSessionRef);
+    if (request.settings.scopeId === undefined) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Resolved execution settings must include a UUID scopeId.',
+        'missing_scope'
+      );
+    }
+    if (request.settings.scopeId !== row.scopeId) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The compaction scope does not match the native Session scope.',
+        'session_scope_mismatch'
+      );
+    }
+    const workspaceDirectory = accessibleWorkspace(request.workspaceDirectory);
+    if (workspaceDirectory !== row.directory) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The workspace directory does not match the native Session directory.',
+        'session_directory_mismatch'
+      );
+    }
 
-    const rawInstallation = this.#store.getInstallation(request.runtimeId);
+    this.#authorizer.authorize('execution.compact', {
+      actor: 'local-owner',
+      scopeId: row.scopeId,
+      runtimeId: row.runtimeId,
+      nativeSessionId: row.nativeSessionId,
+      operationId: request.operationId,
+      workspaceDirectory: row.directory
+    });
+
+    const persistedPrep = this.#store.getPreparation(row.preparationId);
+    const existingLive = this.#getExistingLiveSession(row.nativeSessionId);
+    if (
+      request.settings.permissionProfile === 'builder_readonly' ||
+      persistedPrep?.resourceSnapshot?.permissionProfile === 'builder_readonly' ||
+      existingLive?.permissionProfile === 'builder_readonly'
+    ) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Read-only builder sessions cannot be compacted.',
+        'builder_readonly_compaction_disallowed'
+      );
+    }
+    return { row, workspaceDirectory };
+  }
+
+  #matchesPreparationIdentityForCompaction(
+    handle: OarLiveSessionHandle,
+    row: RuntimeSessionRow,
+    workspaceDirectory: string,
+    expectedPermissionMode: ExecutionPermissionMode,
+    settings: RuntimeCompactionRequest['settings']
+  ): boolean {
+    if (handle.disposed || handle.exited) return false;
+    if (
+      handle.runtimeId !== row.runtimeId ||
+      handle.scopeId !== row.scopeId ||
+      handle.directory !== workspaceDirectory ||
+      handle.permissionProfile !== 'standard' ||
+      handle.permissionMode !== expectedPermissionMode
+    ) {
+      return false;
+    }
+    const prep = this.#store.getPreparation(handle.preparationId);
+    if (
+      prep === undefined ||
+      prep.runtimeId !== row.runtimeId ||
+      prep.scopeId !== row.scopeId ||
+      prep.workspaceDirectory !== workspaceDirectory
+    ) {
+      return false;
+    }
+    const snapshotProfile = prep.resourceSnapshot?.permissionProfile ?? 'standard';
+    const snapshotMode =
+      snapshotProfile === 'builder_readonly'
+        ? 'full-access'
+        : (prep.resourceSnapshot?.permissionMode ?? 'full-access');
+    if (snapshotProfile !== 'standard' || snapshotMode !== expectedPermissionMode) {
+      return false;
+    }
+    const expectedAuthSource: RuntimeAuthSource =
+      settings.authSource === 'native_current' ? 'native_current' : 'workbench_credential';
+    if ((prep.authSource ?? 'workbench_credential') !== expectedAuthSource) {
+      return false;
+    }
+    const credentialIds = settings.credentialIds ?? [];
+    if (expectedAuthSource === 'native_current') {
+      if (credentialIds.length > 0 || prep.resourceSnapshot?.modelCredential !== undefined) {
+        return false;
+      }
+    } else if (
+      credentialIds.length !== 1 ||
+      prep.resourceSnapshot?.modelCredential?.credentialId !== credentialIds[0]
+    ) {
+      return false;
+    }
+    if (settings.model !== undefined) {
+      const expectedVariant = settings.thinking?.variant ?? settings.model.variant;
+      if (
+        prep.model.providerId !== settings.model.providerId ||
+        prep.model.modelId !== settings.model.modelId ||
+        prep.model.variant !== expectedVariant
+      ) {
+        return false;
+      }
+    }
+    const expectedInstructions = settings.instructions ?? [];
+    const prepInstructions = prep.resourceSnapshot?.instructions ?? [];
+    if (
+      expectedInstructions.length !== prepInstructions.length ||
+      expectedInstructions.some((line, idx) => line !== prepInstructions[idx])
+    ) {
+      return false;
+    }
+    const prepResources = prep.resourceSnapshot?.resources ?? [];
+    const prepSkills = prepResources.filter((r) => r.kind === 'skill');
+    const prepMcps = prepResources.filter((r) => r.kind === 'mcp');
+    if (prepSkills.length !== settings.skills.length || prepMcps.length !== settings.mcp.length) {
+      return false;
+    }
+    if (
+      settings.skills.some(
+        (pin, idx) =>
+          prepSkills[idx]?.resourceId !== pin.resourceId ||
+          prepSkills[idx]?.revision !== pin.revision ||
+          prepSkills[idx]?.name !== pin.name
+      )
+    ) {
+      return false;
+    }
+    if (
+      settings.mcp.some(
+        (pin, idx) =>
+          prepMcps[idx]?.resourceId !== pin.resourceId ||
+          prepMcps[idx]?.revision !== pin.revision ||
+          prepMcps[idx]?.name !== pin.name
+      )
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  async #executeCompaction(request: RuntimeCompactionRequest): Promise<RuntimeCompactionReceipt> {
+    this.#assertOpen();
+    const row = this.#sessionRow(request.nativeSessionRef);
+    const workspaceDirectory = accessibleWorkspace(request.workspaceDirectory);
+    if (row.runtimeId !== request.runtimeId || row.scopeId !== request.settings.scopeId || row.directory !== workspaceDirectory) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Compaction request does not match persisted native Session ownership.',
+        row.runtimeId !== request.runtimeId
+          ? 'session_runtime_mismatch'
+          : row.scopeId !== request.settings.scopeId
+            ? 'session_scope_mismatch'
+            : 'session_directory_mismatch'
+      );
+    }
+
+    const rawProfile = request.settings.permissionProfile;
+    if (rawProfile !== undefined && rawProfile !== 'standard' && rawProfile !== 'builder_readonly') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Invalid execution permission profile '${String(rawProfile)}'.`,
+        'invalid_request'
+      );
+    }
+    if (rawProfile === 'builder_readonly') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Read-only builder sessions cannot be compacted.',
+        'builder_readonly_compaction_disallowed'
+      );
+    }
+
+    const rawInstallation = this.#store.getInstallation(row.runtimeId);
     if (!rawInstallation) {
       throw new RuntimeModuleError(
         'runtime_not_found',
-        `Runtime installation '${request.runtimeId}' is not registered.`,
+        `Runtime installation '${row.runtimeId}' is not registered.`,
         'runtime_not_registered'
       );
     }
@@ -2829,36 +3011,51 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       );
     }
 
-    const workspaceDirectory = accessibleWorkspace(request.workspaceDirectory);
-    const row = this.#sessionRow(request.nativeSessionRef);
-    const permissionProfile: ExecutionPermissionProfile =
-      request.settings.permissionProfile ?? 'standard';
     const expectedPermissionMode: ExecutionPermissionMode =
-      permissionProfile === 'builder_readonly'
+      request.settings.permissionMode === undefined
         ? 'full-access'
         : isExecutionPermissionMode(request.settings.permissionMode)
           ? request.settings.permissionMode
-          : 'full-access';
+          : (() => {
+              throw new RuntimeModuleError(
+                'runtime_unavailable',
+                `Permission mode '${String(request.settings.permissionMode)}' is not supported.`,
+                'permission_mode_unsupported'
+              );
+            })();
+    const refused: RefusedSessionOptions =
+      this.#oarAdapter.refusedSessionOptions !== undefined
+        ? await this.#oarAdapter.refusedSessionOptions(kind, availableInst)
+        : (sessionCaps.refusedSessionOptions ?? {});
+    const supportedModesCap = permissionModesForOar(kind, {
+      ...sessionCaps,
+      refusedSessionOptions: refused
+    });
+    const supportedModes = Array.isArray(supportedModesCap.constraints.supportedModes)
+      ? (supportedModesCap.constraints.supportedModes as readonly string[])
+      : ['full-access'];
+    if (!supportedModes.includes(expectedPermissionMode)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Runtime '${kind}' does not support permission mode '${expectedPermissionMode}'.`,
+        'permission_mode_unsupported'
+      );
+    }
 
     let handle = this.#getExistingLiveSession(row.nativeSessionId);
-    const matchesModel =
-      request.settings.model === undefined ||
-      (row.model.providerId === request.settings.model.providerId &&
-        row.model.modelId === request.settings.model.modelId &&
-        row.model.variant === request.settings.model.variant);
     const reusableExisting =
       handle !== undefined &&
-      !handle.disposed &&
-      !handle.exited &&
-      handle.runtimeId === request.runtimeId &&
-      handle.directory === workspaceDirectory &&
-      handle.permissionMode === expectedPermissionMode &&
-      row.directory === workspaceDirectory &&
-      matchesModel;
+      this.#matchesPreparationIdentityForCompaction(
+        handle,
+        row,
+        workspaceDirectory,
+        expectedPermissionMode,
+        request.settings
+      );
 
     if (!reusableExisting) {
       const preparation = await this.prepare({
-        runtimeId: request.runtimeId,
+        runtimeId: row.runtimeId,
         scopeId: row.scopeId,
         workspaceDirectory,
         settings: {
@@ -2881,14 +3078,38 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     }
 
     const outcome = await session.compact({ signal: this.#closeController.signal });
+    const nativeSessionRef: NativeSessionRef = {
+      runtimeId: row.runtimeId,
+      sessionId: handle!.nativeSessionId
+    };
     if (outcome.kind === 'completed') {
       const usage = readSessionContextUsage(session);
       return {
         contractVersion: WORKBENCH_CONTRACT_VERSION,
         operationId: request.operationId,
         status: 'completed',
-        nativeSessionRef: { runtimeId: request.runtimeId, sessionId: handle!.nativeSessionId },
+        nativeSessionRef,
         ...(usage === undefined ? {} : { contextUsage: usage })
+      };
+    }
+    if (outcome.kind === 'unconfirmed') {
+      return {
+        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        operationId: request.operationId,
+        status: 'unconfirmed',
+        reasonCode: outcome.code === 'timeout' ? 'compaction_timeout' : 'compaction_unconfirmed',
+        message: outcome.reason,
+        nativeSessionRef
+      };
+    }
+    if (outcome.kind === 'aborted') {
+      return {
+        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        operationId: request.operationId,
+        status: 'unconfirmed',
+        reasonCode: 'compaction_aborted',
+        message: 'Manual context compaction was aborted.',
+        nativeSessionRef
       };
     }
     if (outcome.kind === 'rejected') {
@@ -2900,21 +3121,14 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       }
       throw new RuntimeModuleError('runtime_unavailable', outcome.reason, 'compaction_rejected');
     }
-    if (outcome.kind === 'aborted') {
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        'Manual context compaction was aborted.',
-        'compaction_aborted'
-      );
-    }
-    if (outcome.kind === 'failed') {
-      throw new RuntimeModuleError('runtime_unavailable', outcome.reason, 'compaction_failed');
-    }
-    throw new RuntimeModuleError(
-      'runtime_unavailable',
-      outcome.reason,
-      outcome.code === 'timeout' ? 'compaction_timeout' : 'compaction_unconfirmed'
-    );
+    throw new RuntimeModuleError('runtime_unavailable', outcome.reason, 'compaction_failed');
+  }
+
+  async compactSession(request: RuntimeCompactionRequest): Promise<RuntimeCompactionReceipt> {
+    return this.#track(async () => {
+      this.#authorizeOwnedCompaction(request);
+      return this.#executeCompaction(request);
+    });
   }
 }
 

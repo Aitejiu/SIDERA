@@ -403,6 +403,7 @@ export class ChatServiceImpl implements ChatService {
       this.#closeResolve = resolve;
     });
     this.#store.resetRecoveryAttempts();
+    this.#store.recoverInterruptedCompacts();
     for (const chatId of this.#store.activeChatIds()) {
       const chat = this.#store.getChat(chatId);
       if (
@@ -476,11 +477,32 @@ export class ChatServiceImpl implements ChatService {
   async archive(chatId: string, request: { readonly expectedRevision: number }): Promise<ChatSummary> {
     this.#assertOpen();
     const chat = this.#chat(chatId);
-    if (chat.currentInputId !== undefined) {
-      throw new ChatModuleError('chat_busy', 'Stop or finish the current input before archiving.', 'chat_busy');
+    if (
+      chat.currentInputId !== undefined ||
+      this.#compactingChats.has(chatId) ||
+      this.#store.hasActiveCompactControl(chatId)
+    ) {
+      throw new ChatModuleError(
+        'chat_busy',
+        'Stop or finish the current input or context compaction before archiving.',
+        'chat_busy'
+      );
     }
     const row = this.#store.archiveChat(chatId, request.expectedRevision);
     if (!row) {
+      const latest = this.#store.getChat(chatId);
+      if (
+        latest?.currentInputId !== undefined ||
+        latest?.currentExecutionId !== undefined ||
+        this.#compactingChats.has(chatId) ||
+        this.#store.hasActiveCompactControl(chatId)
+      ) {
+        throw new ChatModuleError(
+          'chat_busy',
+          'Stop or finish the current input or context compaction before archiving.',
+          'chat_busy'
+        );
+      }
       throw new ChatModuleError(
         'revision_conflict',
         'Chat revision changed or the chat still has an active input.',
@@ -534,6 +556,9 @@ export class ChatServiceImpl implements ChatService {
     }
     if (chat.queuePaused) {
       throw new ChatModuleError('queue_paused', 'Resume the queue before switching roles.', 'queue_paused');
+    }
+    if (this.#compactingChats.has(chatId) || this.#store.hasActiveCompactControl(chatId)) {
+      throw new ChatModuleError('chat_busy', 'The chat is currently compacting.', 'control_pending');
     }
     if (chat.roleId === request.roleId) {
       throw new ChatModuleError('same_role', 'The chat already uses this role.', 'same_role');
@@ -856,6 +881,9 @@ export class ChatServiceImpl implements ChatService {
     }
     if ((chat.directory ?? this.#defaultWorkspaceDirectory) !== expectedDirectory) {
       refuse('chat_busy', 'The chat directory changed.', 'context_evidence_stale');
+    }
+    if (this.#compactingChats.has(chatId) || this.#store.hasActiveCompactControl(chatId)) {
+      refuse('chat_busy', 'Cannot restart context while compaction is in progress.', 'control_pending');
     }
     if (
       chat.currentInputId !== undefined ||
@@ -2829,8 +2857,23 @@ export class ChatServiceImpl implements ChatService {
           'operation_conflict'
         );
       }
-      if (begin.control.status === 'completed' && begin.control.receiptJson !== undefined) {
+      if (
+        (begin.control.status === 'completed' || begin.control.status === 'unknown') &&
+        begin.control.receiptJson !== undefined
+      ) {
         return JSON.parse(begin.control.receiptJson) as ChatCompactReceipt;
+      }
+      if (begin.control.status === 'rejected' && begin.control.receiptJson !== undefined) {
+        const stored = JSON.parse(begin.control.receiptJson) as {
+          readonly code?: ChatModuleErrorCode;
+          readonly reasonCode?: string;
+          readonly message?: string;
+        };
+        throw new ChatModuleError(
+          stored.code ?? 'chat_not_runnable',
+          stored.message ?? 'Manual context compaction was rejected.',
+          stored.reasonCode ?? 'compaction_rejected'
+        );
       }
       throw new ChatModuleError(
         'chat_busy',
@@ -2860,7 +2903,9 @@ export class ChatServiceImpl implements ChatService {
     }
 
     const chat = begin.chat;
+    const nativeSessionRef = chat.nativeSessionRef!;
     this.#compactingChats.add(chatId);
+    let crossedRuntimeBoundary = false;
     try {
       if (typeof this.#runtime.compactSession !== 'function') {
         throw new ChatModuleError(
@@ -2883,7 +2928,6 @@ export class ChatServiceImpl implements ChatService {
           'chat_not_runnable'
         );
       }
-      const nativeSessionRef = chat.nativeSessionRef!;
       if (assignment.runtimeId !== nativeSessionRef.runtimeId) {
         throw new ChatModuleError(
           'runtime_incompatible',
@@ -2892,6 +2936,7 @@ export class ChatServiceImpl implements ChatService {
         );
       }
       const workspaceDirectory = chat.directory ?? this.#defaultWorkspaceDirectory;
+      crossedRuntimeBoundary = true;
       const runtimeReceipt = await this.#runtime.compactSession({
         runtimeId: assignment.runtimeId,
         workspaceDirectory,
@@ -2900,6 +2945,20 @@ export class ChatServiceImpl implements ChatService {
         operationId: request.operationId
       });
       this.#assertOpen();
+      if (runtimeReceipt.status === 'unconfirmed') {
+        const unconfirmedReceipt: ChatCompactReceipt = {
+          operationId: request.operationId,
+          chatId,
+          status: 'unconfirmed',
+          reasonCode: runtimeReceipt.reasonCode ?? 'compaction_unconfirmed',
+          nativeSessionRef: runtimeReceipt.nativeSessionRef
+        };
+        this.#store.markCompactUnknown({
+          operationId: request.operationId,
+          receipt: unconfirmedReceipt
+        });
+        return unconfirmedReceipt;
+      }
       const receipt: ChatCompactReceipt = {
         operationId: request.operationId,
         chatId,
@@ -2909,33 +2968,98 @@ export class ChatServiceImpl implements ChatService {
           ? {}
           : { contextUsage: runtimeReceipt.contextUsage })
       };
-      const record = this.#store.completeCompact({
+      const completed = this.#store.completeCompact({
         operationId: request.operationId,
         chatId,
+        expectedNativeSessionRef: nativeSessionRef,
         receipt,
         ...(runtimeReceipt.contextUsage === undefined
           ? {}
           : { contextUsage: runtimeReceipt.contextUsage })
       });
-      if (record !== undefined) {
-        this.#publishRecord(record);
+      if (completed.status === 'stale') {
+        throw new ChatModuleError(
+          'chat_busy',
+          'Chat state or native session changed before compaction could commit.',
+          'context_evidence_stale'
+        );
+      }
+      if (completed.record !== undefined) {
+        this.#publishRecord(completed.record);
       }
       return receipt;
     } catch (error) {
-      try {
-        this.#store.abortCompact(request.operationId);
-      } catch {
-        // Ignore cleanup failures if DB already closed.
-      }
-      if (error instanceof ChatModuleError) throw error;
-      const reason = errorReason(error, 'compaction_failed');
+      const reason = error instanceof ChatModuleError
+        ? error.reasonCode ?? error.code
+        : errorReason(error, 'compaction_failed');
       const message =
         error instanceof Error ? error.message : 'Manual context compaction failed.';
-      if (reason === 'compaction_unsupported') {
-        throw new ChatModuleError('runtime_incompatible', message, 'compaction_unsupported');
-      }
       if (reason === 'session_busy') {
-        throw new ChatModuleError('chat_busy', message, 'session_busy');
+        try {
+          this.#store.abortCompact(request.operationId);
+        } catch {
+          // Ignore cleanup errors on shutdown.
+        }
+        throw error instanceof ChatModuleError
+          ? error
+          : new ChatModuleError('chat_busy', message, 'session_busy');
+      }
+      if (
+        error instanceof ChatModuleError ||
+        reason === 'compaction_unsupported' ||
+        reason === 'permission_mode_unsupported' ||
+        reason === 'builder_readonly_compaction_disallowed' ||
+        reason === 'builder_readonly_unsupported' ||
+        reason === 'compaction_rejected' ||
+        reason === 'compaction_failed' ||
+        reason === 'session_runtime_mismatch' ||
+        reason === 'session_scope_mismatch' ||
+        reason === 'session_directory_mismatch'
+      ) {
+        const mappedError =
+          error instanceof ChatModuleError
+            ? error
+            : reason === 'compaction_unsupported'
+              ? new ChatModuleError('runtime_incompatible', message, 'compaction_unsupported')
+              : new ChatModuleError('chat_not_runnable', message, reason);
+        if (mappedError.reasonCode !== 'context_evidence_stale' && !this.#closed) {
+          try {
+            this.#store.markCompactRejected({
+              operationId: request.operationId,
+              code: mappedError.code,
+              reasonCode: mappedError.reasonCode ?? mappedError.code,
+              message: mappedError.message
+            });
+          } catch {
+            // Ignore cleanup errors on shutdown.
+          }
+        }
+        throw mappedError;
+      }
+      const fallbackUnconfirmed: ChatCompactReceipt = {
+        operationId: request.operationId,
+        chatId,
+        status: 'unconfirmed',
+        reasonCode: 'compaction_unconfirmed',
+        nativeSessionRef
+      };
+      try {
+        if (crossedRuntimeBoundary) {
+          this.#store.markCompactUnknown({
+            operationId: request.operationId,
+            receipt: fallbackUnconfirmed
+          });
+        } else {
+          this.#store.abortCompact(request.operationId);
+        }
+      } catch {
+        // Ignore cleanup errors on shutdown.
+      }
+      if (this.#closed) {
+        throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
+      }
+      if (crossedRuntimeBoundary) {
+        return fallbackUnconfirmed;
       }
       throw new ChatModuleError('chat_not_runnable', message, reason);
     } finally {

@@ -49,7 +49,8 @@ export interface ChatCompactRequest {
 export interface ChatCompactReceipt {
   readonly operationId: Uuid;
   readonly chatId: Uuid;
-  readonly status: 'completed';
+  readonly status: 'completed' | 'unconfirmed';
+  readonly reasonCode?: string;
   readonly nativeSessionRef: NativeSessionRef;
   readonly contextUsage?: RuntimeCompactionReceipt['contextUsage'];
 }

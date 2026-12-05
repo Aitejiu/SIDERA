@@ -587,5 +587,166 @@ describe('DSX-1 workspace browse, local apps, open-local, file-preview, and comp
         new RuntimeModuleError('runtime_unavailable', 'unsupported', 'compaction_unsupported')
       )
     ).toBe(409);
+    expect(
+      runtimeErrorStatus(
+        new RuntimeModuleError(
+          'runtime_unavailable',
+          'unsupported',
+          'builder_readonly_compaction_disallowed'
+        )
+      )
+    ).toBe(409);
+  });
+
+  it('DSX1-R1-05 & DSX1-R1-03: enforces parent-pinned symlink confinement on file-preview & returns HTTP 409 on unconfirmed compact', async () => {
+    const root = makeTempDir('wb-dsx1-r2-srv-');
+    const ws = path.join(root, 'ws');
+    const nested = path.join(ws, 'nested');
+    const outsideDir = path.join(root, 'outside');
+    mkdirSync(nested, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(path.join(outsideDir, 'secret.txt'), 'secret-value');
+    symlinkSync(outsideDir, path.join(nested, 'escape-dir'));
+
+    const dbHandle = openDatabase({
+      dataDir: path.join(root, 'db'),
+      migrations: [{ module: 'chat', migrations: chatMigrations }]
+    });
+    const chatDb = dbHandle.db;
+    closers.push(() => dbHandle.close());
+
+    const roleId = randomUUID();
+    const runtimeId = randomUUID();
+    const chatId = randomUUID();
+    const unconfirmedOp = randomUUID();
+    let compactCalls = 0;
+
+    const chatMod = createChatModule({
+      database: chatDb as unknown as ChatDatabase,
+      catalog: {
+        async getRole() {
+          return {
+            roleId,
+            name: 'Role',
+            description: '',
+            instructions: '',
+            revision: 1,
+            createdAt: '2026-12-05T00:00:00.000Z',
+            updatedAt: '2026-12-05T00:00:00.000Z',
+            archived: false,
+            resources: [],
+            missing: [],
+            runnable: true
+          };
+        },
+        async resolveExecution(req) {
+          return {
+            role: { roleId: req.roleRef.roleId, revision: 1 },
+            runtimeId,
+            scopeId: req.roleRef.roleId,
+            settings: {
+              roleRevision: 1,
+              scopeId: req.roleRef.roleId,
+              authSource: 'native_current',
+              model: { providerId: 'openai', modelId: 'gpt-5.2' },
+              instructions: [],
+              skills: [],
+              mcp: []
+            },
+            configHash: 'h',
+            fieldSources: { model: 'role' },
+            runnable: true,
+            missing: []
+          };
+        }
+      },
+      runtime: {
+        async start() {
+          throw new Error('unused');
+        },
+        async getOperation() {
+          throw new Error('unused');
+        },
+        async observe() {
+          throw new Error('unused');
+        },
+        async events() {
+          throw new Error('unused');
+        },
+        async interrupt() {
+          throw new Error('unused');
+        },
+        async replyApproval() {},
+        async reconcile() {
+          throw new Error('unused');
+        },
+        async moveSessionForAttempt() {
+          throw new Error('unused');
+        },
+        async verifySessionMove() {
+          throw new Error('unused');
+        },
+        async compactSession(req) {
+          compactCalls += 1;
+          return {
+            contractVersion: 'workbench.v1',
+            operationId: req.operationId,
+            status: 'unconfirmed',
+            reasonCode: 'compaction_unconfirmed',
+            nativeSessionRef: req.nativeSessionRef
+          };
+        }
+      },
+      defaultWorkspaceDirectory: ws,
+      projectRoots: [ws],
+      idFactory: () => chatId
+    });
+    closers.push(() => chatMod.close());
+
+    await chatMod.service.create({ roleId, directory: ws, title: 'R2 Server Check' });
+    chatDb
+      .prepare('UPDATE chat_chats SET native_session_ref_json = ? WHERE chat_id = ?')
+      .run(JSON.stringify({ runtimeId, sessionId: 'sess-unconfirmed-1' }), chatId);
+
+    const server = Fastify();
+    closers.push(() => server.close());
+    server.setErrorHandler((err, _req, reply) => {
+      if (err && typeof err === 'object' && 'code' in err && err.name === 'ChatModuleError') {
+        return sendChatError(reply, err as never);
+      }
+      throw err;
+    });
+    registerChatRoutes(server, chatMod);
+    registerChatWorkspaceRoutes(server, chatMod, { projectRoots: [ws] });
+
+    // Parent symlink escape blocked across nested traversal on file-preview & open-local
+    const previewSym = await server.inject({
+      method: 'GET',
+      url: `/api/chats/${chatId}/workspace/file-preview?path=${encodeURIComponent('nested/escape-dir/secret.txt')}`
+    });
+    expect(previewSym.statusCode).toBe(403);
+    expect(previewSym.json().error).toBe('workspace_symlink_refused');
+
+    // HTTP POST /compact with unconfirmed outcome returns 409 + error: 'compaction_unconfirmed' + idempotent replay
+    const unconf1 = await server.inject({
+      method: 'POST',
+      url: `/api/chats/${chatId}/compact`,
+      payload: { operationId: unconfirmedOp }
+    });
+    expect(unconf1.statusCode).toBe(409);
+    expect(unconf1.json()).toMatchObject({
+      error: 'compaction_unconfirmed',
+      data: { operationId: unconfirmedOp, chatId, status: 'unconfirmed' }
+    });
+    expect(compactCalls).toBe(1);
+
+    const unconfReplay = await server.inject({
+      method: 'POST',
+      url: `/api/chats/${chatId}/compact`,
+      payload: { operationId: unconfirmedOp }
+    });
+    expect(unconfReplay.statusCode).toBe(409);
+    expect(unconfReplay.json()).toEqual(unconf1.json());
+    expect(compactCalls).toBe(1);
   });
 });

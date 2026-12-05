@@ -6,7 +6,6 @@ import {
   lstatSync,
   openSync,
   readdirSync,
-  readSync,
   realpathSync,
   statSync
 } from 'node:fs';
@@ -22,7 +21,7 @@ const MAX_IMAGE_PREVIEW_BYTES = 5 * 1024 * 1024;
 const MAX_SVG_PREVIEW_BYTES = 512 * 1024;
 const MAX_TEXT_PREVIEW_BYTES = 256 * 1024;
 const WORKER_TIMEOUT_MS = 10_000;
-const WORKER_MAX_STDOUT_BYTES = 8 * 1024 * 1024;
+const WORKER_MAX_STDOUT_BYTES = 10 * 1024 * 1024;
 const WORKER_MAX_STDERR_BYTES = 512 * 1024;
 
 const WORKER_ALLOWED_ENV_KEYS = [
@@ -2076,9 +2075,341 @@ function handleTree(payload) {
   };
 }
 
+const PREVIEW_IMAGE_SPECS = {
+  '.png': { mime: 'image/png', maxBytes: ${MAX_IMAGE_PREVIEW_BYTES} },
+  '.jpg': { mime: 'image/jpeg', maxBytes: ${MAX_IMAGE_PREVIEW_BYTES} },
+  '.jpeg': { mime: 'image/jpeg', maxBytes: ${MAX_IMAGE_PREVIEW_BYTES} },
+  '.webp': { mime: 'image/webp', maxBytes: ${MAX_IMAGE_PREVIEW_BYTES} },
+  '.gif': { mime: 'image/gif', maxBytes: ${MAX_IMAGE_PREVIEW_BYTES} },
+  '.svg': { mime: 'image/svg+xml', maxBytes: ${MAX_SVG_PREVIEW_BYTES} }
+};
+
+function trimIncompleteUtf8TailWorker(buffer) {
+  let end = buffer.length;
+  for (let back = 1; back <= 3 && back <= end; back += 1) {
+    const b = buffer[end - back];
+    if ((b & 0xc0) !== 0x80) {
+      let seqLen = 1;
+      if ((b & 0xe0) === 0xc0) seqLen = 2;
+      else if ((b & 0xf0) === 0xe0) seqLen = 3;
+      else if ((b & 0xf8) === 0xf0) seqLen = 4;
+      if (back < seqLen) {
+        end -= back;
+      }
+      break;
+    }
+  }
+  return buffer.subarray(0, end);
+}
+
+function handleFilePreview(payload) {
+  let rootLstat;
+  try {
+    rootLstat = fs.lstatSync(payload.directory);
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === 'ENOENT') {
+      throw new WorkerInspectorError(409, 'directory_missing', 'Chat workspace directory does not exist.');
+    }
+    if (code === 'ENOTDIR' || code === 'ELOOP') {
+      throw new WorkerInspectorError(409, 'not_a_directory', 'Chat workspace path is not a directory.');
+    }
+    throw error;
+  }
+  if (rootLstat.isSymbolicLink()) {
+    throw new WorkerInspectorError(
+      403,
+      'workspace_symlink_refused',
+      'Chat workspace root cannot be a symbolic link.'
+    );
+  }
+
+  const rootPin = resolveAndPinWorkspaceRootWithAuthorization(
+    payload.directory,
+    payload.authorizedRoots
+  );
+  if (!rootPin.ok) {
+    throw new WorkerInspectorError(409, rootPin.reasonCode, rootPin.message);
+  }
+  if (rootPin.matchedRoot === undefined) {
+    const anyWithin = (payload.authorizedRoots.pinnedRoots || []).some((pinned) =>
+      isWithinDirectory(pinned.canonicalPath, rootPin.canonicalRoot)
+    );
+    if (anyWithin) {
+      throw new WorkerInspectorError(
+        403,
+        'workspace_symlink_refused',
+        'Symbolic links cannot be traversed or opened in workspace access.'
+      );
+    }
+    throw new WorkerInspectorError(
+      403,
+      'project_not_authorized',
+      'Chat workspace directory is outside authorized roots.'
+    );
+  }
+
+  if (!isSafeProjectRefRelativePath(payload.relativePath)) {
+    throw new WorkerInspectorError(
+      400,
+      'workspace_path_invalid',
+      "'path' must be a valid non-empty relative POSIX path within the workspace."
+    );
+  }
+
+  const segments = payload.relativePath.split('/');
+  if (segments.some((seg) => seg.toLowerCase() === '.git')) {
+    throw new WorkerInspectorError(
+      400,
+      'workspace_path_invalid',
+      'Git internal directories cannot be inspected.'
+    );
+  }
+
+  const parentSegments = segments.slice(0, -1);
+  const fileName = segments[segments.length - 1];
+  const gitInternalDirs = readGitInternalDirsFailClosed();
+
+  for (const segment of parentSegments) {
+    const step = stepIntoDirectorySegmentNoFollow(segment);
+    if (!step.ok) {
+      if (step.reason === 'missing') {
+        throw new WorkerInspectorError(
+          404,
+          'workspace_path_not_found',
+          'Target path does not exist inside the chat workspace.'
+        );
+      }
+      if (step.reason === 'symlink' || step.reason === 'identity_changed') {
+        throw new WorkerInspectorError(
+          403,
+          'workspace_symlink_refused',
+          'Symbolic links cannot be traversed or opened in workspace access.'
+        );
+      }
+      throw new WorkerInspectorError(
+        400,
+        'workspace_path_invalid',
+        'Parent segment is not a directory.'
+      );
+    }
+    const cwdReal = fs.realpathSync('.');
+    if (
+      !isWithinDirectory(rootPin.canonicalRoot, cwdReal) ||
+      hasCaseInsensitiveGitSegment(rootPin.canonicalRoot, cwdReal) ||
+      isInsideAnyDirectory(cwdReal, gitInternalDirs)
+    ) {
+      throw new WorkerInspectorError(
+        403,
+        'workspace_symlink_refused',
+        'Target resolves outside the chat workspace.'
+      );
+    }
+  }
+
+  const parentReal = parentSegments.length === 0 ? rootPin.canonicalRoot : fs.realpathSync('.');
+  if (
+    !isWithinDirectory(rootPin.canonicalRoot, parentReal) ||
+    hasCaseInsensitiveGitSegment(rootPin.canonicalRoot, parentReal) ||
+    isInsideAnyDirectory(parentReal, gitInternalDirs) ||
+    isGitInternalChildEntryName(parentReal, fileName, gitInternalDirs)
+  ) {
+    throw new WorkerInspectorError(
+      403,
+      'workspace_symlink_refused',
+      'Target resolves outside the authorized workspace.'
+    );
+  }
+
+  const parentStatBefore = fs.statSync('.');
+  let fileLstat;
+  try {
+    fileLstat = fs.lstatSync(fileName);
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === 'ENOENT') {
+      throw new WorkerInspectorError(
+        404,
+        'workspace_path_not_found',
+        'Target path does not exist inside the chat workspace.'
+      );
+    }
+    throw new WorkerInspectorError(
+      400,
+      'workspace_path_invalid',
+      'Unable to inspect the target workspace path.'
+    );
+  }
+
+  if (fileLstat.isSymbolicLink()) {
+    throw new WorkerInspectorError(
+      403,
+      'workspace_symlink_refused',
+      'Symbolic links cannot be accessed inside the chat workspace.'
+    );
+  }
+  if (fileLstat.isDirectory()) {
+    throw new WorkerInspectorError(
+      400,
+      'workspace_not_a_file',
+      'Preview target must be a regular file, not a directory.'
+    );
+  }
+  if (!fileLstat.isFile()) {
+    throw new WorkerInspectorError(
+      403,
+      'workspace_unsupported_file_type',
+      'Only regular files can be previewed.'
+    );
+  }
+
+  let fd;
+  try {
+    try {
+      fd = fs.openSync(fileName, fileOpenNoFollowReadFlags());
+    } catch (error) {
+      const code = errorCode(error);
+      if (code === 'ELOOP') {
+        throw new WorkerInspectorError(
+          403,
+          'workspace_symlink_refused',
+          'Symbolic links cannot be accessed inside the chat workspace.'
+        );
+      }
+      if (code === 'ENOENT') {
+        throw new WorkerInspectorError(
+          404,
+          'workspace_path_not_found',
+          'Target path does not exist inside the chat workspace.'
+        );
+      }
+      throw error;
+    }
+
+    const fdStat = fs.fstatSync(fd);
+    if (!fdStat.isFile()) {
+      throw new WorkerInspectorError(
+        403,
+        'workspace_unsupported_file_type',
+        'Only regular files can be previewed.'
+      );
+    }
+    if (!sameFileIdentity(fdStat, fileLstat)) {
+      throw new WorkerInspectorError(
+        403,
+        'workspace_symlink_refused',
+        'Target file identity changed before opening.'
+      );
+    }
+
+    const ext = path.extname(fileName).toLowerCase();
+    const imageSpec = PREVIEW_IMAGE_SPECS[ext];
+    let result;
+
+    if (imageSpec !== undefined) {
+      if (fdStat.size > imageSpec.maxBytes) {
+        throw new WorkerInspectorError(
+          413,
+          'workspace_preview_too_large',
+          'Image preview exceeds maximum allowed size (' + imageSpec.maxBytes + ' bytes).'
+        );
+      }
+      const buffer = Buffer.allocUnsafe(fdStat.size);
+      let offset = 0;
+      while (offset < fdStat.size) {
+        const bytesRead = fs.readSync(fd, buffer, offset, fdStat.size - offset, offset);
+        if (bytesRead === 0) break;
+        offset += bytesRead;
+      }
+      const bounded = offset === buffer.length ? buffer : buffer.subarray(0, offset);
+      result = {
+        kind: 'image',
+        path: payload.relativePath,
+        contentType: imageSpec.mime,
+        sizeBytes: offset,
+        base64: bounded.toString('base64')
+      };
+    } else {
+      const probeCap = ${MAX_TEXT_PREVIEW_BYTES} + 1;
+      const rawBuffer = Buffer.allocUnsafe(Math.min(probeCap, Math.max(1, fdStat.size)));
+      let totalRead = 0;
+      while (totalRead < probeCap) {
+        const remaining = Math.min(rawBuffer.length - totalRead, probeCap - totalRead);
+        if (remaining <= 0) break;
+        const chunk = fs.readSync(fd, rawBuffer, totalRead, remaining, totalRead);
+        if (chunk === 0) break;
+        totalRead += chunk;
+      }
+      const truncated =
+        totalRead > ${MAX_TEXT_PREVIEW_BYTES} || fdStat.size > ${MAX_TEXT_PREVIEW_BYTES};
+      const bounded = rawBuffer.subarray(0, Math.min(totalRead, ${MAX_TEXT_PREVIEW_BYTES}));
+      if (bounded.includes(0)) {
+        throw new WorkerInspectorError(
+          415,
+          'workspace_binary_file_unsupported',
+          'Binary files cannot be previewed as text.'
+        );
+      }
+      const decodeCandidate = truncated ? trimIncompleteUtf8TailWorker(bounded) : bounded;
+      let content;
+      try {
+        content = strictUtf8Decoder.decode(decodeCandidate);
+      } catch {
+        throw new WorkerInspectorError(
+          415,
+          'workspace_binary_file_unsupported',
+          'File is not valid UTF-8 text.'
+        );
+      }
+      result = {
+        kind: 'text',
+        path: payload.relativePath,
+        sizeBytes: fdStat.size,
+        truncated,
+        content
+      };
+    }
+
+    const parentStatAfter = fs.statSync('.');
+    const fileLstatAfter = fs.lstatSync(fileName);
+    const rootValidity = verifyWorkspaceRootIdentity(
+      payload.directory,
+      rootPin.canonicalRoot,
+      rootPin.rootStat,
+      rootPin.matchedRoot
+    );
+    if (
+      rootValidity !== 'ok' ||
+      !sameFileIdentity(parentStatAfter, parentStatBefore) ||
+      fileLstatAfter.isSymbolicLink() ||
+      !fileLstatAfter.isFile() ||
+      !sameFileIdentity(fileLstatAfter, fdStat)
+    ) {
+      throw new WorkerInspectorError(
+        403,
+        'workspace_symlink_refused',
+        'Workspace file or parent directory identity changed during preview.'
+      );
+    }
+
+    return result;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
 try {
   const payload = JSON.parse(fs.readFileSync(0, 'utf8'));
-  const data = payload.mode === 'summary' ? handleSummary(payload) : handleTree(payload);
+  const data =
+    payload.mode === 'summary'
+      ? handleSummary(payload)
+      : payload.mode === 'file-preview'
+        ? handleFilePreview(payload)
+        : handleTree(payload);
   process.stdout.write(JSON.stringify({ ok: true, data }));
 } catch (error) {
   if (error instanceof WorkerInspectorError) {
@@ -2119,6 +2450,29 @@ interface WorkerTreePayload {
   readonly relativePath: string;
   readonly authorizedRoots: WorkspaceAuthorizedRoots;
 }
+
+interface WorkerFilePreviewPayload {
+  readonly mode: 'file-preview';
+  readonly directory: string;
+  readonly relativePath: string;
+  readonly authorizedRoots: WorkspaceAuthorizedRoots;
+}
+
+type WorkerFilePreviewResponse =
+  | {
+      readonly kind: 'image';
+      readonly path: string;
+      readonly contentType: string;
+      readonly sizeBytes: number;
+      readonly base64: string;
+    }
+  | {
+      readonly kind: 'text';
+      readonly path: string;
+      readonly sizeBytes: number;
+      readonly truncated: boolean;
+      readonly content: string;
+    };
 
 type WorkerSummaryResponse =
   | {
@@ -2164,7 +2518,7 @@ function buildWorkerEnv(): NodeJS.ProcessEnv {
 }
 
 async function runPinnedInspectorWorker<T>(
-  payload: WorkerSummaryPayload | WorkerTreePayload
+  payload: WorkerSummaryPayload | WorkerTreePayload | WorkerFilePreviewPayload
 ): Promise<T> {
   const workerScratchDir = realpathSync(await mkdtemp(path.join(os.tmpdir(), 'cwux-worker-')));
   await chmod(workerScratchDir, 0o700);
@@ -2465,39 +2819,134 @@ function isPinnedRootHealthy(pinned: PinnedAuthorizedRoot): boolean {
   }
 }
 
-function assertNoSymlinkSegmentsBelowRoot(rootCanonical: string, targetPath: string): void {
-  const rel = path.relative(rootCanonical, targetPath);
-  if (rel === '') return;
-  const segments = rel.split(path.sep).filter(Boolean);
-  let cursor = rootCanonical;
-  for (const segment of segments) {
-    cursor = path.join(cursor, segment);
-    let info;
+const HOST_DARWIN_O_NOFOLLOW_ANY = 0x20000000;
+
+function hostDirectoryOpenNoFollowFlags(): number {
+  return (
+    fsConstants.O_RDONLY |
+    fsConstants.O_DIRECTORY |
+    (process.platform === 'darwin' ? HOST_DARWIN_O_NOFOLLOW_ANY : fsConstants.O_NOFOLLOW)
+  );
+}
+
+/**
+ * Walks and pins each segment from `rootCanonical` using non-following directory FDs
+ * without mutating the main server process's cwd, and re-verifies all ancestor FD
+ * identities around `fn()` to prevent TOCTOU symlink swaps.
+ */
+function withPinnedNoFollowChainSync<T>(
+  rootCanonical: string,
+  rootStatExpected: { readonly dev: number; readonly ino: number } | undefined,
+  directorySegments: readonly string[],
+  fn: (leafCanonical: string) => T
+): T {
+  const openFlags = hostDirectoryOpenNoFollowFlags();
+  const held: Array<{ readonly dirPath: string; readonly fd: number; readonly dev: number; readonly ino: number }> = [];
+
+  const openPinnedDir = (dirPath: string, expectedId?: { readonly dev: number; readonly ino: number }) => {
+    let dirLstat;
     try {
-      info = lstatSync(cursor);
+      dirLstat = lstatSync(dirPath);
     } catch (error) {
       const code = (error as { code?: string }).code;
       if (code === 'ENOENT') {
-        throw new WorkspaceInspectorError(
-          404,
-          'workspace_path_not_found',
-          'Requested workspace path does not exist.'
-        );
+        throw new WorkspaceInspectorError(404, 'workspace_path_not_found', 'Requested workspace path does not exist.');
       }
-      throw new WorkspaceInspectorError(
-        400,
-        'workspace_path_invalid',
-        'Unable to access the requested workspace path.'
-      );
+      if (code === 'ENOTDIR' || code === 'ELOOP') {
+        throw new WorkspaceInspectorError(400, 'workspace_not_a_directory', 'Requested path is not a directory.');
+      }
+      throw error;
     }
-    if (info.isSymbolicLink()) {
-      throw new WorkspaceInspectorError(
-        403,
-        'workspace_symlink_refused',
-        'Symbolic links cannot be traversed or opened in workspace access.'
-      );
+    if (dirLstat.isSymbolicLink()) {
+      throw new WorkspaceInspectorError(403, 'workspace_symlink_refused', 'Symbolic links cannot be traversed or opened in workspace access.');
+    }
+    if (!dirLstat.isDirectory()) {
+      throw new WorkspaceInspectorError(400, 'workspace_not_a_directory', 'Requested path is not a directory.');
+    }
+    let fd: number;
+    try {
+      fd = openSync(dirPath, openFlags);
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      if (code === 'ELOOP') {
+        throw new WorkspaceInspectorError(403, 'workspace_symlink_refused', 'Symbolic links cannot be traversed or opened in workspace access.');
+      }
+      if (code === 'ENOENT') {
+        throw new WorkspaceInspectorError(404, 'workspace_path_not_found', 'Requested workspace path does not exist.');
+      }
+      if (code === 'ENOTDIR') {
+        try {
+          if (lstatSync(dirPath).isSymbolicLink()) {
+            throw new WorkspaceInspectorError(403, 'workspace_symlink_refused', 'Symbolic links cannot be traversed or opened in workspace access.');
+          }
+        } catch (nested) {
+          if (nested instanceof WorkspaceInspectorError) throw nested;
+        }
+        throw new WorkspaceInspectorError(400, 'workspace_not_a_directory', 'Requested path is not a directory.');
+      }
+      throw error;
+    }
+    try {
+      const st = fstatSync(fd);
+      if (!st.isDirectory()) {
+        throw new WorkspaceInspectorError(400, 'workspace_not_a_directory', 'Requested path is not a directory.');
+      }
+      if (expectedId !== undefined && (st.dev !== expectedId.dev || st.ino !== expectedId.ino)) {
+        throw new WorkspaceInspectorError(403, 'workspace_symlink_refused', 'Authorized root identity changed during inspection.');
+      }
+      const postLstat = lstatSync(dirPath);
+      if (postLstat.isSymbolicLink() || postLstat.dev !== st.dev || postLstat.ino !== st.ino) {
+        throw new WorkspaceInspectorError(403, 'workspace_symlink_refused', 'Symbolic links cannot be traversed or opened in workspace access.');
+      }
+      held.push({ dirPath, fd, dev: st.dev, ino: st.ino });
+    } catch (error) {
+      try {
+        closeSync(fd);
+      } catch {}
+      throw error;
+    }
+  };
+
+  try {
+    openPinnedDir(rootCanonical, rootStatExpected);
+    let cursor = rootCanonical;
+    for (const seg of directorySegments) {
+      cursor = path.join(cursor, seg);
+      openPinnedDir(cursor);
+    }
+    const result = fn(cursor);
+    for (const item of held) {
+      const curFdStat = fstatSync(item.fd);
+      const curPathLstat = lstatSync(item.dirPath);
+      if (
+        !curFdStat.isDirectory() ||
+        curPathLstat.isSymbolicLink() ||
+        curFdStat.dev !== item.dev ||
+        curFdStat.ino !== item.ino ||
+        curPathLstat.dev !== item.dev ||
+        curPathLstat.ino !== item.ino
+      ) {
+        throw new WorkspaceInspectorError(403, 'workspace_symlink_refused', 'Directory chain identity changed during inspection.');
+      }
+    }
+    return result;
+  } finally {
+    for (const item of held) {
+      try {
+        closeSync(item.fd);
+      } catch {}
     }
   }
+}
+
+function assertNoSymlinkSegmentsBelowRoot(
+  rootCanonical: string,
+  targetPath: string,
+  rootStat?: { readonly dev: number; readonly ino: number }
+): void {
+  const rel = path.relative(rootCanonical, targetPath);
+  const segments = rel === '' ? [] : rel.split(path.sep).filter(Boolean);
+  withPinnedNoFollowChainSync(rootCanonical, rootStat, segments, () => undefined);
 }
 
 function validateSafeRelativeTargetPath(rawPath: string): string {
@@ -2620,33 +3069,33 @@ export function browseWorkspaceDirectories(
     );
   }
 
-  assertNoSymlinkSegmentsBelowRoot(matchedRoot.canonicalPath, canonicalTarget);
-
-  if (!statSync(canonicalTarget).isDirectory()) {
-    throw new WorkspaceInspectorError(
-      400,
-      'workspace_not_a_directory',
-      'Requested path is not a directory.'
-    );
-  }
-
+  const relFromRoot = path.relative(matchedRoot.canonicalPath, canonicalTarget);
+  const rootToTargetSegments = relFromRoot === '' ? [] : relFromRoot.split(path.sep).filter(Boolean);
   const parentPath =
     canonicalTarget === matchedRoot.canonicalPath ? null : path.dirname(canonicalTarget);
 
-  const dirents = readdirSync(canonicalTarget, { withFileTypes: true });
-  const directories: WorkspaceDirectoryItem[] = [];
-  for (const dirent of dirents) {
-    if (dirent.name.startsWith('.')) continue;
-    const childPath = path.join(canonicalTarget, dirent.name);
-    try {
-      const childLstat = lstatSync(childPath);
-      if (childLstat.isSymbolicLink() || !childLstat.isDirectory()) continue;
-      directories.push({ name: dirent.name, path: childPath });
-    } catch {
-      continue;
+  const directories = withPinnedNoFollowChainSync(
+    matchedRoot.canonicalPath,
+    matchedRoot,
+    rootToTargetSegments,
+    (pinnedDir) => {
+      const dirents = readdirSync(pinnedDir, { withFileTypes: true });
+      const items: WorkspaceDirectoryItem[] = [];
+      for (const dirent of dirents) {
+        if (dirent.name.startsWith('.')) continue;
+        const childPath = path.join(pinnedDir, dirent.name);
+        try {
+          const childLstat = lstatSync(childPath);
+          if (childLstat.isSymbolicLink() || !childLstat.isDirectory()) continue;
+          items.push({ name: dirent.name, path: childPath });
+        } catch {
+          continue;
+        }
+      }
+      items.sort((left, right) => left.name.localeCompare(right.name));
+      return items;
     }
-  }
-  directories.sort((left, right) => left.name.localeCompare(right.name));
+  );
 
   return {
     authorized: true,
@@ -2715,7 +3164,7 @@ export async function resolveChatAuthorizedTarget(
       'Chat workspace directory is outside authorized roots.'
     );
   }
-  assertNoSymlinkSegmentsBelowRoot(matchedRoot.canonicalPath, canonicalWorkspaceRoot);
+  assertNoSymlinkSegmentsBelowRoot(matchedRoot.canonicalPath, canonicalWorkspaceRoot, matchedRoot);
 
   if (relativePath === undefined) {
     if (options.requireFile) {
@@ -2735,119 +3184,111 @@ export async function resolveChatAuthorizedTarget(
 
   const safeRelative = validateSafeRelativeTargetPath(relativePath);
   const segments = safeRelative.split('/');
+  const parentSegments = segments.slice(0, -1);
+  const leafName = segments[segments.length - 1]!;
   const lexicalCandidate = path.join(canonicalWorkspaceRoot, ...segments);
 
-  let targetLstat;
-  try {
-    targetLstat = lstatSync(lexicalCandidate);
-  } catch (error) {
-    const code = (error as { code?: string }).code;
-    if (code === 'ENOENT') {
-      throw new WorkspaceInspectorError(
-        404,
-        'workspace_path_not_found',
-        'Target path does not exist inside the chat workspace.'
-      );
-    }
-    throw new WorkspaceInspectorError(
-      400,
-      'workspace_path_invalid',
-      'Unable to inspect the target workspace path.'
-    );
-  }
-
-  if (targetLstat.isSymbolicLink()) {
-    throw new WorkspaceInspectorError(
-      403,
-      'workspace_symlink_refused',
-      'Symbolic links cannot be accessed inside the chat workspace.'
-    );
-  }
-
-  assertNoSymlinkSegmentsBelowRoot(canonicalWorkspaceRoot, lexicalCandidate);
-
-  let canonicalTarget: string;
-  try {
-    canonicalTarget = realpathSync(lexicalCandidate);
-  } catch {
-    throw new WorkspaceInspectorError(
-      404,
-      'workspace_path_not_found',
-      'Target path does not exist inside the chat workspace.'
-    );
-  }
-
-  if (!isWithinCanonicalDir(canonicalWorkspaceRoot, canonicalTarget)) {
-    throw new WorkspaceInspectorError(
-      403,
-      'workspace_symlink_refused',
-      'Target resolves outside the chat workspace.'
-    );
-  }
-
-  const targetStat = statSync(canonicalTarget);
-  if (options.requireFile) {
-    if (targetStat.isDirectory()) {
-      throw new WorkspaceInspectorError(
-        400,
-        'workspace_not_a_file',
-        'Preview target must be a regular file, not a directory.'
-      );
-    }
-    if (!targetStat.isFile()) {
-      throw new WorkspaceInspectorError(
-        403,
-        'workspace_unsupported_file_type',
-        'Only regular files can be previewed.'
-      );
-    }
-  } else if (!targetStat.isDirectory() && !targetStat.isFile()) {
-    throw new WorkspaceInspectorError(
-      403,
-      'workspace_unsupported_file_type',
-      'Only regular files or directories can be opened locally.'
-    );
-  }
-
-  return {
-    targetPath: canonicalTarget,
-    isDirectory: targetStat.isDirectory(),
-    relativePath: safeRelative,
-    sizeBytes: targetStat.size
-  };
-}
-
-const IMAGE_PREVIEW_CONTENT_TYPES: Readonly<Record<string, { readonly mime: string; readonly maxBytes: number }>> = {
-  '.png': { mime: 'image/png', maxBytes: MAX_IMAGE_PREVIEW_BYTES },
-  '.jpg': { mime: 'image/jpeg', maxBytes: MAX_IMAGE_PREVIEW_BYTES },
-  '.jpeg': { mime: 'image/jpeg', maxBytes: MAX_IMAGE_PREVIEW_BYTES },
-  '.webp': { mime: 'image/webp', maxBytes: MAX_IMAGE_PREVIEW_BYTES },
-  '.gif': { mime: 'image/gif', maxBytes: MAX_IMAGE_PREVIEW_BYTES },
-  '.svg': { mime: 'image/svg+xml', maxBytes: MAX_SVG_PREVIEW_BYTES }
-};
-
-function trimIncompleteUtf8Tail(buffer: Buffer): Buffer {
-  // Walk back at most 3 trailing bytes if a multi-byte UTF-8 sequence was cut at the preview cap.
-  let end = buffer.length;
-  for (let back = 1; back <= 3 && back <= end; back += 1) {
-    const b = buffer[end - back]!;
-    if ((b & 0xc0) !== 0x80) {
-      // Found a leading byte. Compute expected sequence length.
-      let seqLen = 1;
-      if ((b & 0xe0) === 0xc0) seqLen = 2;
-      else if ((b & 0xf0) === 0xe0) seqLen = 3;
-      else if ((b & 0xf8) === 0xf0) seqLen = 4;
-      if (back < seqLen) {
-        end -= back;
+  const rootStatForChain = statSync(canonicalWorkspaceRoot);
+  return withPinnedNoFollowChainSync(
+    canonicalWorkspaceRoot,
+    rootStatForChain,
+    parentSegments,
+    (pinnedParentDir) => {
+      const targetAtLeaf = path.join(pinnedParentDir, leafName);
+      let targetLstat;
+      try {
+        targetLstat = lstatSync(targetAtLeaf);
+      } catch (error) {
+        const code = (error as { code?: string }).code;
+        if (code === 'ENOENT') {
+          throw new WorkspaceInspectorError(
+            404,
+            'workspace_path_not_found',
+            'Target path does not exist inside the chat workspace.'
+          );
+        }
+        throw new WorkspaceInspectorError(
+          400,
+          'workspace_path_invalid',
+          'Unable to inspect the target workspace path.'
+        );
       }
-      break;
+
+      if (targetLstat.isSymbolicLink()) {
+        throw new WorkspaceInspectorError(
+          403,
+          'workspace_symlink_refused',
+          'Symbolic links cannot be accessed inside the chat workspace.'
+        );
+      }
+
+      let canonicalTarget: string;
+      try {
+        canonicalTarget = realpathSync(lexicalCandidate);
+      } catch {
+        throw new WorkspaceInspectorError(
+          404,
+          'workspace_path_not_found',
+          'Target path does not exist inside the chat workspace.'
+        );
+      }
+
+      if (!isWithinCanonicalDir(canonicalWorkspaceRoot, canonicalTarget)) {
+        throw new WorkspaceInspectorError(
+          403,
+          'workspace_symlink_refused',
+          'Target resolves outside the chat workspace.'
+        );
+      }
+
+      if (targetLstat.isDirectory()) {
+        return withPinnedNoFollowChainSync(
+          canonicalWorkspaceRoot,
+          rootStatForChain,
+          segments,
+          (pinnedDirTarget) => {
+            const dirStat = statSync(pinnedDirTarget);
+            if (options.requireFile) {
+              throw new WorkspaceInspectorError(
+                400,
+                'workspace_not_a_file',
+                'Preview target must be a regular file, not a directory.'
+              );
+            }
+            return {
+              targetPath: canonicalTarget,
+              isDirectory: true,
+              relativePath: safeRelative,
+              sizeBytes: dirStat.size
+            };
+          }
+        );
+      }
+
+      if (!targetLstat.isFile()) {
+        throw new WorkspaceInspectorError(
+          403,
+          'workspace_unsupported_file_type',
+          options.requireFile
+            ? 'Only regular files can be previewed.'
+            : 'Only regular files or directories can be opened locally.'
+        );
+      }
+
+      return {
+        targetPath: canonicalTarget,
+        isDirectory: false,
+        relativePath: safeRelative,
+        sizeBytes: targetLstat.size
+      };
     }
-  }
-  return buffer.subarray(0, end);
+  );
 }
 
 /**
  * Controlled read-only preview of regular files inside an authorized chat workspace.
+ * Runs inside the short-lived pinned inspector worker so every parent directory
+ * segment is traversed via `stepIntoDirectorySegmentNoFollow` before `O_NOFOLLOW` open.
  */
 export async function inspectWorkspaceFilePreview(
   chat: ChatWorkspaceServicePort,
@@ -2855,130 +3296,29 @@ export async function inspectWorkspaceFilePreview(
   relativePath: string,
   authorizedRoots: WorkspaceAuthorizedRoots
 ): Promise<WorkspaceFilePreviewResult> {
-  const resolved = await resolveChatAuthorizedTarget(
-    chat,
-    chatId,
-    relativePath,
-    authorizedRoots,
-    { requireFile: true }
-  );
-
-  const ext = path.extname(resolved.targetPath).toLowerCase();
-  const imageSpec = IMAGE_PREVIEW_CONTENT_TYPES[ext];
-  const openFlags =
-    fsConstants.O_RDONLY |
-    fsConstants.O_NOFOLLOW |
-    (fsConstants.O_NONBLOCK ?? 0);
-
-  if (imageSpec !== undefined) {
-    if (resolved.sizeBytes > imageSpec.maxBytes) {
-      throw new WorkspaceInspectorError(
-        413,
-        'workspace_preview_too_large',
-        `Image preview exceeds maximum allowed size (${imageSpec.maxBytes} bytes).`
-      );
-    }
-    let fd: number | undefined;
-    try {
-      fd = openSync(resolved.targetPath, openFlags);
-      const fdStat = fstatSync(fd);
-      if (!fdStat.isFile()) {
-        throw new WorkspaceInspectorError(
-          403,
-          'workspace_unsupported_file_type',
-          'Only regular files can be previewed.'
-        );
-      }
-      if (fdStat.size > imageSpec.maxBytes) {
-        throw new WorkspaceInspectorError(
-          413,
-          'workspace_preview_too_large',
-          `Image preview exceeds maximum allowed size (${imageSpec.maxBytes} bytes).`
-        );
-      }
-      const buffer = Buffer.allocUnsafe(fdStat.size);
-      let offset = 0;
-      while (offset < fdStat.size) {
-        const read = readSync(fd, buffer, offset, fdStat.size - offset, offset);
-        if (read === 0) break;
-        offset += read;
-      }
-      return {
-        kind: 'image',
-        path: resolved.relativePath,
-        contentType: imageSpec.mime,
-        sizeBytes: offset,
-        content: offset === buffer.length ? buffer : buffer.subarray(0, offset)
-      };
-    } finally {
-      if (fd !== undefined) {
-        try {
-          closeSync(fd);
-        } catch {
-          // Ignore close error.
-        }
-      }
-    }
+  const summary = await chat.read(chatId);
+  if (summary.directory === undefined) {
+    throw new WorkspaceInspectorError(
+      409,
+      'workspace_no_directory',
+      'This chat does not have an associated workspace directory.'
+    );
   }
-
-  let fd: number | undefined;
-  try {
-    fd = openSync(resolved.targetPath, openFlags);
-    const fdStat = fstatSync(fd);
-    if (!fdStat.isFile()) {
-      throw new WorkspaceInspectorError(
-        403,
-        'workspace_unsupported_file_type',
-        'Only regular files can be previewed.'
-      );
-    }
-    const probeCap = MAX_TEXT_PREVIEW_BYTES + 1;
-    const rawBuffer = Buffer.allocUnsafe(Math.min(probeCap, Math.max(1, fdStat.size)));
-    let totalRead = 0;
-    while (totalRead < probeCap) {
-      const remaining = Math.min(rawBuffer.length - totalRead, probeCap - totalRead);
-      if (remaining <= 0) break;
-      const chunk = readSync(fd, rawBuffer, totalRead, remaining, totalRead);
-      if (chunk === 0) break;
-      totalRead += chunk;
-    }
-
-    const truncated = totalRead > MAX_TEXT_PREVIEW_BYTES || fdStat.size > MAX_TEXT_PREVIEW_BYTES;
-    const bounded = rawBuffer.subarray(0, Math.min(totalRead, MAX_TEXT_PREVIEW_BYTES));
-    if (bounded.includes(0)) {
-      throw new WorkspaceInspectorError(
-        415,
-        'workspace_binary_file_unsupported',
-        'Binary files cannot be previewed as text.'
-      );
-    }
-
-    const decodeCandidate = truncated ? trimIncompleteUtf8Tail(bounded) : bounded;
-    let content: string;
-    try {
-      content = new TextDecoder('utf-8', { fatal: true }).decode(decodeCandidate);
-    } catch {
-      throw new WorkspaceInspectorError(
-        415,
-        'workspace_binary_file_unsupported',
-        'File is not valid UTF-8 text.'
-      );
-    }
-
+  const safeRelative = validateSafeRelativeTargetPath(relativePath);
+  const workerRes = await runPinnedInspectorWorker<WorkerFilePreviewResponse>({
+    mode: 'file-preview',
+    directory: summary.directory,
+    relativePath: safeRelative,
+    authorizedRoots
+  });
+  if (workerRes.kind === 'image') {
     return {
-      kind: 'text',
-      path: resolved.relativePath,
-      sizeBytes: fdStat.size,
-      truncated,
-      content
+      kind: 'image',
+      path: workerRes.path,
+      contentType: workerRes.contentType,
+      sizeBytes: workerRes.sizeBytes,
+      content: Buffer.from(workerRes.base64, 'base64')
     };
-  } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {
-        // Ignore close error.
-      }
-    }
   }
+  return workerRes;
 }

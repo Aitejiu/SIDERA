@@ -553,15 +553,22 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
     };
   });
 
-  app.post('/api/chats/:chatId/compact', async (request) => {
+  app.post('/api/chats/:chatId/compact', async (request, reply) => {
     const body = bodyObject(request.body);
     assertKeys(body, ['operationId']);
-    return {
-      data: await service.compact(
-        uuid((request.params as { chatId?: string }).chatId, 'chatId'),
-        { operationId: uuid(body.operationId, 'operationId') }
-      )
-    };
+    const receipt = await service.compact(
+      uuid((request.params as { chatId?: string }).chatId, 'chatId'),
+      { operationId: uuid(body.operationId, 'operationId') }
+    );
+    if (receipt.status === 'unconfirmed') {
+      reply.code(409);
+      return {
+        error: receipt.reasonCode ?? 'compaction_unconfirmed',
+        message: 'Manual context compaction outcome is unconfirmed.',
+        data: receipt
+      };
+    }
+    return { data: receipt };
   });
 
   app.get(

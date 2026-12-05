@@ -62,7 +62,7 @@ All write routes use the existing loopback peer/Host/Origin/JSON guard and map e
 | POST | `/api/chats/:chatId/approvals/:requestId/reply` | Chat-scoped approval reply for the exact current input/execution; body `{operationId, executionId, expectedCurrentInputId, decision: once\|reject}`; 202 accepted/unknown receipt |
 | POST | `/api/chats/:chatId/resume` | allow queue dispatch again; cancels pending priority |
 | GET/PUT | `/api/chats/:chatId/settings` | read/update overrides (`model`, `thinking`, `permissionMode`) |
-| POST | `/api/chats/:chatId/compact` | manually compact session context (`{operationId}` idempotent; requires active idle chat with bound session; `409 compaction_unsupported` if unsupported) |
+| POST | `/api/chats/:chatId/compact` | manually compact session context (`{operationId}` idempotent; mutually exclusive with active turns/archive/context-restart/role-switch/directory-moves; `409 compaction_unconfirmed` / `compaction_unsupported` if unconfirmed or unsupported) |
 | GET | `/api/chats/:chatId/records` | cursor history |
 | GET | `/api/chats/:chatId/executions/:executionId/turn-snapshot` | Chat-scoped read-only native turn snapshot; no-store, loopback boundary, no query override, implicit HEAD disabled; 400/404/409 before Runtime |
 | GET | `/api/workspace-directories` | browse configured authorized workspace directories (`?path=<abs>`, single level, non-hidden, max 200; `{authorized:false}` when unconfigured) |

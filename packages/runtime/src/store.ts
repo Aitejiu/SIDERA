@@ -3,6 +3,7 @@ import {
   type ExecutionTurnSnapshotFile,
   type ExecutionTurnSnapshotReason,
   type ModelSelection,
+  type RuntimeCompactionReceipt,
   type RuntimeInstallation,
   type RuntimeNativeHistoricalUsageInfo,
   type RuntimePreparationResourceSnapshot,
@@ -3378,31 +3379,227 @@ export class RuntimeStore {
     };
   }
 
-  tryAcquireCompactionClaim(nativeSessionId: string, operationId: string, now: string): boolean {
+  beginCompactionOperation(input: {
+    readonly runtimeId: string;
+    readonly nativeSessionId: string;
+    readonly operationId: string;
+    readonly requestHash: string;
+    readonly now: string;
+  }):
+    | { readonly status: 'acquired' }
+    | { readonly status: 'conflict' | 'busy' | 'in_progress' }
+    | { readonly status: 'replay_receipt'; readonly receipt: RuntimeCompactionReceipt }
+    | {
+        readonly status: 'replay_rejected';
+        readonly code: 'runtime_unavailable';
+        readonly reasonCode: string;
+        readonly message: string;
+      } {
     return this.#db.transaction(() => {
-      if (this.#hasActiveExecutionForSession(nativeSessionId)) return false;
-      if (this.#hasPendingMove(nativeSessionId)) return false;
-      const existing = this.#db
+      if (this.#tableExists('runtime_compaction_operations')) {
+        const existing = this.#db
+          .prepare('SELECT * FROM runtime_compaction_operations WHERE operation_id = ?')
+          .get(input.operationId);
+        if (existing !== undefined) {
+          const row = record(existing);
+          if (string(row.request_hash) !== input.requestHash) {
+            return { status: 'conflict' } as const;
+          }
+          const status = string(row.status);
+          if (status === 'completed' || status === 'unconfirmed') {
+            const parsed = row.receipt_json
+              ? (JSON.parse(string(row.receipt_json)) as RuntimeCompactionReceipt)
+              : undefined;
+            if (parsed !== undefined) {
+              return { status: 'replay_receipt', receipt: parsed } as const;
+            }
+          }
+          if (status === 'rejected') {
+            const parsed = row.receipt_json
+              ? (JSON.parse(string(row.receipt_json)) as {
+                  readonly reasonCode?: string;
+                  readonly message?: string;
+                })
+              : undefined;
+            return {
+              status: 'replay_rejected',
+              code: 'runtime_unavailable',
+              reasonCode:
+                parsed?.reasonCode ??
+                (typeof row.reason_code === 'string' && row.reason_code !== ''
+                  ? row.reason_code
+                  : 'compaction_rejected'),
+              message: parsed?.message ?? 'Manual context compaction was rejected.'
+            } as const;
+          }
+          return { status: 'in_progress' } as const;
+        }
+      }
+
+      if (this.#hasActiveExecutionForSession(input.nativeSessionId)) {
+        return { status: 'busy' } as const;
+      }
+      if (this.#hasPendingMove(input.nativeSessionId)) {
+        return { status: 'busy' } as const;
+      }
+      const existingClaim = this.#db
         .prepare('SELECT claim_id FROM runtime_session_claims WHERE native_session_id = ?')
-        .get(nativeSessionId);
-      if (existing !== undefined) return false;
+        .get(input.nativeSessionId);
+      if (existingClaim !== undefined) {
+        return { status: 'busy' } as const;
+      }
+
       this.#db
         .prepare(
           `INSERT INTO runtime_session_claims
            (native_session_id, claim_id, kind, created_at) VALUES (?, ?, 'compaction', ?)`
         )
-        .run(nativeSessionId, operationId, now);
-      return true;
+        .run(input.nativeSessionId, input.operationId, input.now);
+
+      if (this.#tableExists('runtime_compaction_operations')) {
+        this.#db
+          .prepare(
+            `INSERT INTO runtime_compaction_operations
+             (operation_id, runtime_id, native_session_id, request_hash, status, reason_code, receipt_json, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 'preparing', NULL, NULL, ?, ?)`
+          )
+          .run(
+            input.operationId,
+            input.runtimeId,
+            input.nativeSessionId,
+            input.requestHash,
+            input.now,
+            input.now
+          );
+      }
+      return { status: 'acquired' } as const;
     })();
   }
 
-  releaseCompactionClaim(nativeSessionId: string, operationId: string): void {
+  finishCompactionCompleted(
+    nativeSessionId: string,
+    operationId: string,
+    receiptJson: string,
+    now: string
+  ): void {
+    this.#db.transaction(() => {
+      if (this.#tableExists('runtime_compaction_operations')) {
+        this.#db
+          .prepare(
+            `UPDATE runtime_compaction_operations
+             SET status = 'completed', reason_code = NULL, receipt_json = ?, updated_at = ?
+             WHERE operation_id = ?`
+          )
+          .run(receiptJson, now, operationId);
+      }
+      this.#db
+        .prepare(
+          `DELETE FROM runtime_session_claims
+           WHERE native_session_id = ? AND claim_id = ? AND kind = 'compaction'`
+        )
+        .run(nativeSessionId, operationId);
+    })();
+  }
+
+  finishCompactionUnconfirmed(
+    operationId: string,
+    reasonCode: string,
+    receiptJson: string,
+    now: string
+  ): void {
+    if (!this.#tableExists('runtime_compaction_operations')) return;
     this.#db
       .prepare(
-        `DELETE FROM runtime_session_claims
-         WHERE native_session_id = ? AND claim_id = ? AND kind = 'compaction'`
+        `UPDATE runtime_compaction_operations
+         SET status = 'unconfirmed', reason_code = ?, receipt_json = ?, updated_at = ?
+         WHERE operation_id = ?`
       )
-      .run(nativeSessionId, operationId);
+      .run(reasonCode, receiptJson, now, operationId);
+  }
+
+  finishCompactionRejected(
+    nativeSessionId: string,
+    operationId: string,
+    reasonCode: string,
+    errorPayloadJson: string,
+    now: string
+  ): void {
+    this.#db.transaction(() => {
+      if (this.#tableExists('runtime_compaction_operations')) {
+        this.#db
+          .prepare(
+            `UPDATE runtime_compaction_operations
+             SET status = 'rejected', reason_code = ?, receipt_json = ?, updated_at = ?
+             WHERE operation_id = ?`
+          )
+          .run(reasonCode, errorPayloadJson, now, operationId);
+      }
+      this.#db
+        .prepare(
+          `DELETE FROM runtime_session_claims
+           WHERE native_session_id = ? AND claim_id = ? AND kind = 'compaction'`
+        )
+        .run(nativeSessionId, operationId);
+    })();
+  }
+
+  abortCompactionBusy(nativeSessionId: string, operationId: string): void {
+    this.#db.transaction(() => {
+      if (this.#tableExists('runtime_compaction_operations')) {
+        this.#db
+          .prepare(
+            `DELETE FROM runtime_compaction_operations
+             WHERE operation_id = ? AND status = 'preparing'`
+          )
+          .run(operationId);
+      }
+      this.#db
+        .prepare(
+          `DELETE FROM runtime_session_claims
+           WHERE native_session_id = ? AND claim_id = ? AND kind = 'compaction'`
+        )
+        .run(nativeSessionId, operationId);
+    })();
+  }
+
+  recoverInterruptedCompactions(now: string): void {
+    this.#db.transaction(() => {
+      if (this.#tableExists('runtime_compaction_operations')) {
+        const pendingRows = this.#db
+          .prepare(
+            `SELECT operation_id, runtime_id, native_session_id
+             FROM runtime_compaction_operations
+             WHERE status = 'preparing'`
+          )
+          .all();
+        const update = this.#db.prepare(
+          `UPDATE runtime_compaction_operations
+           SET status = 'unconfirmed', reason_code = 'compaction_unconfirmed',
+               receipt_json = ?, updated_at = ?
+           WHERE operation_id = ? AND status = 'preparing'`
+        );
+        for (const rawRow of pendingRows) {
+          const row = record(rawRow);
+          const operationId = string(row.operation_id);
+          const runtimeId = string(row.runtime_id);
+          const nativeSessionId = string(row.native_session_id);
+          const receipt: RuntimeCompactionReceipt = {
+            contractVersion: WORKBENCH_CONTRACT_VERSION,
+            operationId,
+            status: 'unconfirmed',
+            reasonCode: 'compaction_unconfirmed',
+            message: 'Manual context compaction was interrupted before confirmation.',
+            nativeSessionRef: { runtimeId, sessionId: nativeSessionId }
+          };
+          update.run(JSON.stringify(receipt), now, operationId);
+        }
+      }
+      if (this.#tableExists('runtime_session_claims')) {
+        this.#db
+          .prepare(`DELETE FROM runtime_session_claims WHERE kind = 'compaction'`)
+          .run();
+      }
+    })();
   }
 }
 

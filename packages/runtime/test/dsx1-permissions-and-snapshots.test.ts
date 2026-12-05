@@ -25,6 +25,7 @@ import {
   runtimeMigrations,
   type OarRuntimeKind,
   type ResolvedExecutionSettings,
+  type RuntimeAuthorizer,
   type RuntimeDatabase,
   type RuntimeDiscoveryService,
   type RuntimeModule,
@@ -590,7 +591,7 @@ rl.on('line', (line) => {
 
 describe('DSX-1 zero-pollution Git snapshots, fallback, contextUsage, and compactSession', () => {
   it('captures added/modified/renamed/deleted/truncated diffs in real Git repo with ZERO mutation to .git and zero temp residue', async () => {
-    expect(RUNTIME_SCHEMA_VERSION).toBe(15);
+    expect(RUNTIME_SCHEMA_VERSION).toBe(16);
     const root = trackedDir('workbench-dsx1-git-');
     const repo = workspace(root, 'repo');
 
@@ -986,12 +987,23 @@ describe('DSX-1 zero-pollution Git snapshots, fallback, contextUsage, and compac
       (snap) => snap.state === 'succeeded'
     );
 
-    // 3. Unsupported runtime fails closed with compaction_unsupported
+    // 3. Unsupported runtime fails closed with compaction_unsupported on an owned session
+    const opencodeStart = await mod.executions.start({
+      operationId: randomUUID(),
+      runtimeId: opencodeInst.runtimeId,
+      workspaceDirectory: ws,
+      settings: baseSettings(),
+      input: { kind: 'message', text: 'seed opencode session' }
+    });
+    await waitFor(
+      () => mod.executions.observe(opencodeStart.executionId!),
+      (snap) => snap.state === 'succeeded'
+    );
     await expect(
       mod.executions.compactSession!({
         runtimeId: opencodeInst.runtimeId,
         workspaceDirectory: ws,
-        nativeSessionRef: { runtimeId: opencodeInst.runtimeId, sessionId: 'sess-opencode' },
+        nativeSessionRef: opencodeStart.nativeSessionRef!,
         settings: baseSettings(),
         operationId: randomUUID()
       })
@@ -1016,5 +1028,452 @@ describe('DSX-1 zero-pollution Git snapshots, fallback, contextUsage, and compac
     expect(harness.openedSessions[harness.openedSessions.length - 1]?.options.resume).toBe(
       start1.nativeSessionRef!.sessionId
     );
+  });
+
+  it('DSX1-R1-01 & DSX1-R1-06: safely downgrades dangerous repo git configs / old git / strips inherited GIT_*, and preserves tracked .gitignore files and C-quoted diff paths', async () => {
+    const root = trackedDir('workbench-dsx1-git-r2-');
+
+    // 1. Dangerous .git/config keys (`core.fsmonitor` & `filter.*.clean`) must NEVER run; fall back cleanly to OAR fileChanges
+    const dangerRepo = path.join(root, 'danger-repo');
+    mkdirSync(dangerRepo, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: dangerRepo });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dangerRepo });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dangerRepo });
+    writeFileSync(path.join(dangerRepo, 'app.ts'), 'export const a = 1;\n');
+    execFileSync('git', ['add', 'app.ts'], { cwd: dangerRepo });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dangerRepo });
+
+    const markerFsmon = path.join(root, 'fsmonitor-executed');
+    const markerFilter = path.join(root, 'filter-executed');
+    execFileSync('git', ['config', 'core.fsmonitor', `touch ${JSON.stringify(markerFsmon)}`], { cwd: dangerRepo });
+    execFileSync('git', ['config', 'filter.evil.clean', `touch ${JSON.stringify(markerFilter)}`], { cwd: dangerRepo });
+    writeFileSync(path.join(dangerRepo, '.gitattributes'), '*.ts filter=evil\n');
+
+    const dangerSnap = await prepareTurnSnapshot({ workspaceDirectory: dangerRepo });
+    expect(dangerSnap.isGit).toBe(false);
+    expect(existsSync(markerFsmon)).toBe(false);
+    expect(existsSync(markerFilter)).toBe(false);
+    const dangerFinal = await dangerSnap.finalize([{ path: 'app.ts', kind: 'modified' }]);
+    expect(dangerFinal.files[0]).toMatchObject({ file: 'app.ts', patchStatus: 'omitted' });
+
+    // 2. Git < 2.38 on PATH safely downgrades to fallback without executing snapshot git commands
+    const oldGitBin = path.join(root, 'old-git-bin');
+    mkdirSync(oldGitBin, { recursive: true });
+    writeFileSync(
+      path.join(oldGitBin, 'git'),
+      '#!/bin/sh\nif [ "$1" = "--version" ] || [ "$*" != "${*#--version}" ]; then echo "git version 2.37.9"; exit 0; fi\nexit 99\n',
+      { mode: 0o755 }
+    );
+    const oldPath = process.env.PATH;
+    process.env.PATH = `${oldGitBin}:${oldPath ?? ''}`;
+    try {
+      const oldRepo = path.join(root, 'old-git-repo');
+      mkdirSync(oldRepo, { recursive: true });
+      const oldSnap = await prepareTurnSnapshot({ workspaceDirectory: oldRepo });
+      expect(oldSnap.isGit).toBe(false);
+    } finally {
+      if (oldPath === undefined) delete process.env.PATH;
+      else process.env.PATH = oldPath;
+    }
+
+    // 3. Tracked file matching `.gitignore`, C-quoted paths (quotes / spaces / non-ASCII), and polluted inherited `GIT_*` env
+    const realRepo = path.join(root, 'clean-repo');
+    mkdirSync(path.join(realRepo, 'docs'), { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: realRepo });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: realRepo });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: realRepo });
+    writeFileSync(path.join(realRepo, '.gitignore'), '*.ignored\n');
+    writeFileSync(path.join(realRepo, 'secret.ignored'), 'v1\n');
+    const quotedRel = 'docs/你好 "world".txt';
+    writeFileSync(path.join(realRepo, quotedRel), 'line 1\n');
+    execFileSync('git', ['add', '-f', '.gitignore', 'secret.ignored', quotedRel], { cwd: realRepo });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: realRepo });
+
+    const prevGitIndex = process.env.GIT_INDEX_FILE;
+    const prevGitConfigParams = process.env.GIT_CONFIG_PARAMETERS;
+    process.env.GIT_INDEX_FILE = path.join(root, 'poisoned-index');
+    process.env.GIT_CONFIG_PARAMETERS = "'core.fsmonitor=/bin/false'";
+    try {
+      const snap = await prepareTurnSnapshot({ workspaceDirectory: realRepo });
+      expect(snap.isGit).toBe(true);
+      writeFileSync(path.join(realRepo, 'secret.ignored'), 'v1\nv2\n');
+      writeFileSync(path.join(realRepo, quotedRel), 'line 1\nline 2\n');
+      const result = await snap.finalize([]);
+      expect(existsSync(path.join(root, 'poisoned-index'))).toBe(false);
+      expect(result.status).toBe('ready');
+      const ignoredFile = result.files.find((f) => f.file === 'secret.ignored');
+      const quotedFile = result.files.find((f) => f.file === quotedRel);
+      expect(ignoredFile).toMatchObject({ status: 'modified', additions: 1, deletions: 0, patchStatus: 'available' });
+      expect(ignoredFile?.patch).toContain('+v2');
+      expect(quotedFile).toMatchObject({ status: 'modified', additions: 1, deletions: 0, patchStatus: 'available' });
+      expect(quotedFile?.patch).toContain('+line 2');
+    } finally {
+      if (prevGitIndex === undefined) delete process.env.GIT_INDEX_FILE;
+      else process.env.GIT_INDEX_FILE = prevGitIndex;
+      if (prevGitConfigParams === undefined) delete process.env.GIT_CONFIG_PARAMETERS;
+      else process.env.GIT_CONFIG_PARAMETERS = prevGitConfigParams;
+    }
+  });
+
+  it('DSX1-R1-02 & DSX1-R1-03: enforces single persisted ownership auth, refuses builder_readonly compaction, replays opId, holds claim on live unconfirmed, and recovers on startup', async () => {
+    const root = trackedDir('workbench-dsx1-comp-r2-');
+    const ws = workspace(root, 'ws');
+    const wsOther = workspace(root, 'ws-other');
+    const dbPath = path.join(root, 'runtime-r2.sqlite3');
+    const db = new Database(dbPath);
+    for (const migration of runtimeMigrations) {
+      for (const statement of migration.statements) db.exec(statement);
+    }
+    dbsToClose.push(db);
+
+    const authCalls: Array<{ action: string; scopeId?: string; workspaceDirectory?: string }> = [];
+    const spyingAuthorizer: RuntimeAuthorizer = {
+      authorize(action, context) {
+        authCalls.push({
+          action,
+          ...(context.scopeId === undefined ? {} : { scopeId: context.scopeId }),
+          ...(context.workspaceDirectory === undefined
+            ? {}
+            : { workspaceDirectory: context.workspaceDirectory })
+        });
+      }
+    };
+
+    let compactInvocations = 0;
+    let nextCompactOutcome: 'completed' | 'unconfirmed' = 'completed';
+
+    const harness = createScriptedOarAdapter({
+      sessionCapabilities: async () => ({
+        mcpTransports: ['stdio', 'http'],
+        manualCompaction: { kind: 'supported', activeTurn: 'reject' }
+      }),
+      wrapSession: (session) =>
+        ({
+          ...session,
+          compact: async () => {
+            compactInvocations += 1;
+            if (nextCompactOutcome === 'unconfirmed') {
+              return {
+                kind: 'unconfirmed',
+                code: 'timeout',
+                reason: 'Native compact frame timed out'
+              } as unknown as Awaited<ReturnType<NonNullable<Session['compact']>>>;
+            }
+            return {
+              kind: 'completed',
+              request: { kind: 'request', seq: 1 },
+              frame: { kind: 'frame', seq: 2 }
+            } as unknown as Awaited<ReturnType<NonNullable<Session['compact']>>>;
+          }
+        }) as Session
+    });
+
+    const codexBin = path.join(root, 'codex');
+    writeFileSync(codexBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+    const mod1 = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'data'),
+      discovery: createEmptyDiscovery(),
+      authorizer: spyingAuthorizer,
+      secretReader: nullSecrets,
+      oarAdapter: harness.adapter
+    });
+    modulesToClose.push(mod1);
+
+    const codexInst = await mod1.installations.register({ kind: 'codex', executablePath: codexBin });
+    const startStd = await mod1.executions.start({
+      operationId: randomUUID(),
+      runtimeId: codexInst.runtimeId,
+      workspaceDirectory: ws,
+      settings: baseSettings(),
+      input: { kind: 'message', text: 'seed std session' }
+    });
+    await waitFor(() => mod1.executions.observe(startStd.executionId!), (s) => s.state === 'succeeded');
+
+    const startBuilder = await mod1.executions.start({
+      operationId: randomUUID(),
+      runtimeId: codexInst.runtimeId,
+      workspaceDirectory: ws,
+      settings: baseSettings({ permissionProfile: 'builder_readonly', permissionMode: 'full-access' }),
+      input: { kind: 'message', text: 'seed readonly session' }
+    });
+    await waitFor(() => mod1.executions.observe(startBuilder.executionId!), (s) => s.state === 'succeeded');
+
+    // Cross-scope & cross-directory compact requests rejected before session.compact()
+    await expect(
+      mod1.executions.compactSession!({
+        runtimeId: codexInst.runtimeId,
+        workspaceDirectory: ws,
+        nativeSessionRef: startStd.nativeSessionRef!,
+        settings: baseSettings({ scopeId: randomUUID() }),
+        operationId: randomUUID()
+      })
+    ).rejects.toMatchObject({ reasonCode: 'session_scope_mismatch' });
+
+    await expect(
+      mod1.executions.compactSession!({
+        runtimeId: codexInst.runtimeId,
+        workspaceDirectory: wsOther,
+        nativeSessionRef: startStd.nativeSessionRef!,
+        settings: baseSettings(),
+        operationId: randomUUID()
+      })
+    ).rejects.toMatchObject({ reasonCode: 'session_directory_mismatch' });
+
+    // Refuses builder_readonly session compaction (both via settings and persisted handle/prep)
+    await expect(
+      mod1.executions.compactSession!({
+        runtimeId: codexInst.runtimeId,
+        workspaceDirectory: ws,
+        nativeSessionRef: startBuilder.nativeSessionRef!,
+        settings: baseSettings({ permissionProfile: 'standard' }),
+        operationId: randomUUID()
+      })
+    ).rejects.toMatchObject({ reasonCode: 'builder_readonly_compaction_disallowed' });
+    expect(compactInvocations).toBe(0);
+
+    // Single authorizer check on successful compaction & idempotent replay without second session.compact()
+    authCalls.length = 0;
+    const completedOpId = randomUUID();
+    const firstCompact = await mod1.executions.compactSession!({
+      runtimeId: codexInst.runtimeId,
+      workspaceDirectory: ws,
+      nativeSessionRef: startStd.nativeSessionRef!,
+      settings: baseSettings(),
+      operationId: completedOpId
+    });
+    expect(firstCompact.status).toBe('completed');
+    expect(compactInvocations).toBe(1);
+    expect(authCalls.filter((c) => c.action === 'execution.compact')).toHaveLength(1);
+
+    const replayCompact = await mod1.executions.compactSession!({
+      runtimeId: codexInst.runtimeId,
+      workspaceDirectory: ws,
+      nativeSessionRef: startStd.nativeSessionRef!,
+      settings: baseSettings(),
+      operationId: completedOpId
+    });
+    expect(replayCompact).toEqual(firstCompact);
+    expect(compactInvocations).toBe(1);
+
+    // Live unconfirmed retains operation record AND claim (blocks new turn/compaction until restart recovery)
+    nextCompactOutcome = 'unconfirmed';
+    const unconfirmedOpId = randomUUID();
+    const unconfirmedReceipt = await mod1.executions.compactSession!({
+      runtimeId: codexInst.runtimeId,
+      workspaceDirectory: ws,
+      nativeSessionRef: startStd.nativeSessionRef!,
+      settings: baseSettings(),
+      operationId: unconfirmedOpId
+    });
+    expect(unconfirmedReceipt).toMatchObject({
+      operationId: unconfirmedOpId,
+      status: 'unconfirmed',
+      reasonCode: 'compaction_timeout'
+    });
+    expect(compactInvocations).toBe(2);
+
+    // Claim kept alive while unconfirmed in same process -> new opId compactSession gets session_busy
+    await expect(
+      mod1.executions.compactSession!({
+        runtimeId: codexInst.runtimeId,
+        workspaceDirectory: ws,
+        nativeSessionRef: startStd.nativeSessionRef!,
+        settings: baseSettings(),
+        operationId: randomUUID()
+      })
+    ).rejects.toMatchObject({ reasonCode: 'session_busy' });
+
+    // Same operationId replays stored unconfirmed receipt WITHOUT calling session.compact() again
+    const replayUnconfirmed = await mod1.executions.compactSession!({
+      runtimeId: codexInst.runtimeId,
+      workspaceDirectory: ws,
+      nativeSessionRef: startStd.nativeSessionRef!,
+      settings: baseSettings(),
+      operationId: unconfirmedOpId
+    });
+    expect(replayUnconfirmed).toEqual(unconfirmedReceipt);
+    expect(compactInvocations).toBe(2);
+
+    // Simulate abrupt mid-flight crash: insert orphan 'preparing' op + reclaim row directly before restarting RuntimeModule
+    const crashedOpId = randomUUID();
+    db.prepare(
+      `INSERT INTO runtime_compaction_operations
+       (operation_id, runtime_id, native_session_id, request_hash, status, reason_code, receipt_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'preparing', NULL, NULL, '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:00.000Z')`
+    ).run(crashedOpId, codexInst.runtimeId, startStd.nativeSessionRef!.sessionId, 'hash-placeholder');
+
+    await mod1.close();
+    nextCompactOutcome = 'completed';
+
+    const mod2 = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'data'),
+      discovery: createEmptyDiscovery(),
+      authorizer: spyingAuthorizer,
+      secretReader: nullSecrets,
+      oarAdapter: harness.adapter
+    });
+    modulesToClose.push(mod2);
+
+    // After restart recovery: stale claim released so new compaction runs cleanly!
+    const afterRestart = await mod2.executions.compactSession!({
+      runtimeId: codexInst.runtimeId,
+      workspaceDirectory: ws,
+      nativeSessionRef: startStd.nativeSessionRef!,
+      settings: baseSettings(),
+      operationId: randomUUID()
+    });
+    expect(afterRestart.status).toBe('completed');
+    expect(compactInvocations).toBe(3);
+
+    // Crashed operation row was settled to 'unconfirmed' and never deleted
+    const crashedRow = db
+      .prepare('SELECT status, reason_code FROM runtime_compaction_operations WHERE operation_id = ?')
+      .get(crashedOpId) as { status: string; reason_code: string };
+    expect(crashedRow).toEqual({ status: 'unconfirmed', reason_code: 'compaction_unconfirmed' });
+  });
+
+  it('DSX1-R1-07 & DSX1-R1-08: reports waiting state as pending in executionTurnSnapshot and projects contextUsage independently of token deltas', async () => {
+    const root = trackedDir('workbench-dsx1-wait-usage-');
+    const ws = workspace(root, 'ws');
+    const db = createRuntimeDb();
+
+    let ctxTokens = 1_200;
+    const ctxWindow = 200_000;
+    let currentTotals = {
+      input: 100,
+      output: 20,
+      reasoning: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      total: 120
+    };
+    let finishTurn: (() => void) | undefined;
+    let turnStartedResolve: (() => void) | undefined;
+    const turnStarted = new Promise<void>((resolve) => {
+      turnStartedResolve = resolve;
+    });
+    let capturedObserver: ((event: Event) => void) | undefined;
+
+    const harness = createScriptedOarAdapter({
+      turn: async (turn) => {
+        turnStartedResolve?.();
+        await new Promise<void>((resolve) => {
+          finishTurn = resolve;
+        });
+        ctxTokens = 18_900;
+        turn.say('done');
+      },
+      wrapSession: (session) =>
+        ({
+          ...session,
+          events(observer, eventOpts) {
+            capturedObserver = observer;
+            return session.events(observer, eventOpts);
+          },
+          usage: () => ({
+            seq: 1,
+            value: { total: currentTotals }
+          }),
+          contextUsage: () => ({
+            seq: 1,
+            value: { tokens: ctxTokens, contextWindow: ctxWindow, percent: 1 }
+          })
+        }) as Session
+    });
+
+    const mod = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'data'),
+      discovery: createEmptyDiscovery(),
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      secretReader: nullSecrets,
+      oarAdapter: harness.adapter
+    });
+    modulesToClose.push(mod);
+
+    const codexBin = path.join(root, 'codex');
+    writeFileSync(codexBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const inst = await mod.installations.register({ kind: 'codex', executablePath: codexBin });
+
+    const start = await mod.executions.start({
+      operationId: randomUUID(),
+      runtimeId: inst.runtimeId,
+      workspaceDirectory: ws,
+      settings: baseSettings(),
+      input: { kind: 'message', text: 'check usage + waiting' }
+    });
+    await turnStarted;
+    await waitFor(
+      () => mod.executions.observe(start.executionId!),
+      (s) => s.state === 'running'
+    );
+    await waitFor(
+      () => capturedObserver,
+      (obs): obs is (event: Event) => void => typeof obs === 'function'
+    );
+
+    // Emit initial usage WITH token delta
+    capturedObserver!({
+      kind: 'usage',
+      seq: 100,
+      sessionId: start.nativeSessionRef!.sessionId,
+      agentPath: [],
+      usage: { tokens: currentTotals, total: currentTotals }
+    } as unknown as Event);
+
+    await waitFor(
+      () => mod.executions.events(start.executionId!, 0, 50),
+      (page) => page.events.some((e) => e.kind === 'usage' && e.data.contextTokens === 1_200)
+    );
+    db.prepare(`UPDATE runtime_executions SET state = 'waiting' WHERE execution_id = ?`).run(
+      start.executionId!
+    );
+    const waitingSnap = await mod.executions.executionTurnSnapshot!(start.executionId!);
+    expect(waitingSnap).toEqual({
+      executionId: start.executionId!,
+      source: 'native-turn-snapshot',
+      status: 'pending',
+      reasonCode: 'turn_in_progress'
+    });
+
+    // Zero-delta usage event (totals unchanged) must still project updated contextTokens!
+    ctxTokens = 15_400;
+    capturedObserver!({
+      kind: 'usage',
+      seq: 101,
+      sessionId: start.nativeSessionRef!.sessionId,
+      agentPath: [],
+      usage: {
+        tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        total: currentTotals
+      }
+    } as unknown as Event);
+
+    await waitFor(
+      () => mod.executions.events(start.executionId!, 0, 50),
+      (page) => page.events.some((e) => e.kind === 'usage' && e.data.contextTokens === 15_400)
+    );
+
+    // Restore running before turn completes and let turn_ended sample final ctxTokens = 18_900
+    db.prepare(`UPDATE runtime_executions SET state = 'running' WHERE execution_id = ?`).run(
+      start.executionId!
+    );
+    await waitFor(
+      () => finishTurn,
+      (fn): fn is () => void => typeof fn === 'function'
+    );
+    finishTurn!();
+    await waitFor(
+      () => mod.executions.observe(start.executionId!),
+      (s) => s.state === 'succeeded'
+    );
+    const allEvents = await mod.executions.events(start.executionId!, 0, 50);
+    const contextTokenSeries = allEvents.events
+      .filter((e) => e.kind === 'usage')
+      .map((e) => e.data.contextTokens);
+    expect(contextTokenSeries).toEqual([1_200, 15_400, 18_900]);
   });
 });
