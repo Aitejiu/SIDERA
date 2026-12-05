@@ -108,6 +108,9 @@ const { App } = await import('../src/App.js');
 const CHAT_ID_1 = '11111111-1111-4111-8111-111111111111';
 const CHAT_ID_2 = '22222222-2222-4222-8222-222222222222';
 const CHAT_ID_LEGACY = '33333333-3333-4333-8333-333333333333';
+const CHAT_ID_R3_SKILL = '44444444-4444-4444-8444-444444444444';
+const CHAT_ID_R3_REFRESH = '55555555-5555-4555-8555-555555555555';
+const CHAT_ID_R3_NOSKILL = '66666666-6666-4666-8666-666666666666';
 
 const SAFE_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>';
@@ -487,6 +490,7 @@ beforeEach(() => {
   clearPendingSubmissions();
   clearChatDraft(CHAT_ID_1);
   clearChatDraft(CHAT_ID_2);
+  clearChatDraft(CHAT_ID_R3_REFRESH);
   setupViewportMatchMedia(1440);
   vi.stubGlobal('EventSource', FakeEventSource as unknown as typeof EventSource);
   Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
@@ -1461,12 +1465,14 @@ describe('WBX-2 R2 blocker closures (WBX2-R1-01..05, U1, U2)', () => {
       name: '调整右侧终端分屏高度'
     });
 
-    // U2: Keyboard ArrowUp step updates ratio and persists to localStorage
+    // U2: Keyboard ArrowUp step increases ratio and persists to localStorage
     splitter.focus();
     fireEvent.keyDown(splitter, { key: 'ArrowUp' });
+    let afterArrowUpRatio = 0.42;
     await waitFor(() => {
       const prefs = JSON.parse(localStorage.getItem(WORKBENCH_LAYOUT_PREFS_STORAGE_KEY) ?? '{}');
-      expect(prefs.rightTerminalRatio).not.toBe(0.42);
+      expect(prefs.rightTerminalRatio).toBeGreaterThan(0.42);
+      afterArrowUpRatio = prefs.rightTerminalRatio;
     });
 
     // U2: Double-click resets back to default 0.42
@@ -1480,9 +1486,22 @@ describe('WBX-2 R2 blocker closures (WBX2-R1-01..05, U1, U2)', () => {
     fireEvent.pointerDown(splitter, { pointerId: 1, button: 0, clientY: 400 });
     fireEvent.pointerMove(splitter, { pointerId: 1, clientY: 320 });
     fireEvent.pointerUp(splitter, { pointerId: 1, clientY: 320 });
+    let afterDragRatio = afterArrowUpRatio;
     await waitFor(() => {
       const prefs = JSON.parse(localStorage.getItem(WORKBENCH_LAYOUT_PREFS_STORAGE_KEY) ?? '{}');
       expect(prefs.rightTerminalRatio).toBeGreaterThan(0.42);
+      expect(document.documentElement.style.getPropertyValue('--right-terminal-ratio')).toBe(
+        String(prefs.rightTerminalRatio)
+      );
+      afterDragRatio = prefs.rightTerminalRatio;
+    });
+
+    // U2: Keyboard ArrowDown step decreases ratio from dragged position and persists to localStorage
+    splitter.focus();
+    fireEvent.keyDown(splitter, { key: 'ArrowDown' });
+    await waitFor(() => {
+      const prefs = JSON.parse(localStorage.getItem(WORKBENCH_LAYOUT_PREFS_STORAGE_KEY) ?? '{}');
+      expect(prefs.rightTerminalRatio).toBeLessThan(afterDragRatio);
       expect(document.documentElement.style.getPropertyValue('--right-terminal-ratio')).toBe(
         String(prefs.rightTerminalRatio)
       );
@@ -1597,5 +1616,225 @@ describe('WBX-2 R2 blocker closures (WBX2-R1-01..05, U1, U2)', () => {
     fireEvent(filesTrigger, new PointerEvent('pointerdown', { bubbles: true }));
     expect(screen.queryByRole('dialog', { name: '选择工作区目录' })).toBeNull();
     expect(document.activeElement).toBe(filesTrigger);
+  });
+});
+
+describe('WBX-2 R3 final blocker closures (WBX2-R2-01, WBX2-R2-02)', () => {
+  it('WBX2-R2-01: blocks persisted activeSkill submission before skill verification settles and safely prunes unavailable skills without losing draft text', async () => {
+    const skillChat = makeChat({ chatId: CHAT_ID_R3_SKILL });
+    setupDefaultChatMocks(skillChat);
+    sessionStorage.setItem(
+      `workbench.chat-draft.v1:${CHAT_ID_R3_SKILL}`,
+      JSON.stringify({
+        text: '请审查',
+        activeSkill: 'code-review',
+        revision: 1,
+        projectRefs: [],
+        attachments: []
+      })
+    );
+
+    let resolveSkillPackage!: (pkg: {
+      manifest: {
+        format: string;
+        root: string;
+        files: Array<{ path: string; size: number; sha256: string }>;
+        totalBytes: number;
+        packageHash: string;
+      };
+      files: Array<{ path: string; encoding: string; content: string }>;
+    }) => void;
+    chatApiMock.getSkillPackage.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSkillPackage = resolve;
+        })
+    );
+
+    const { rerender } = render(
+      <ChatWorkspace
+        chat={skillChat}
+        role={BASE_ROLE}
+        roles={[BASE_ROLE]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        resources={[SKILL_RESOURCE]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+
+    await waitFor(() => expect(resolveSkillPackage).toBeDefined());
+    const textarea = screen.getByLabelText('给 核心工程师 发消息') as HTMLTextAreaElement;
+    expect(textarea.value).toBe('请审查');
+    expect(screen.getByRole('button', { name: '移除技能 code-review' })).toBeVisible();
+    expect(screen.getByText('正在核验已选技能可用性…')).toBeVisible();
+
+    // Send button disabled & Enter blocked while skill package verification is in-flight
+    const sendBtn = screen.getByRole('button', { name: '发送消息' });
+    expect(sendBtn).toBeDisabled();
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    expect(chatApiMock.submitInput).not.toHaveBeenCalled();
+
+    // Local command (/help) and manual chip removal are NOT blocked by pending skill verification,
+    // wait first verify settlement when package resolves with renamed/unavailable skill!
+    resolveSkillPackage({
+      manifest: {
+        format: 'workbench-skill-v1',
+        root: 'SKILL.md',
+        files: [{ path: 'SKILL.md', size: 64, sha256: 'def' }],
+        totalBytes: 64,
+        packageHash: 'pkg-renamed'
+      },
+      files: [
+        {
+          path: 'SKILL.md',
+          encoding: 'utf8',
+          content: '---\nname: other-renamed-skill\ndescription: "已改名"\n---\n'
+        }
+      ]
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: '移除技能 code-review' })).toBeNull();
+      expect(loadChatDraft(CHAT_ID_R3_SKILL).activeSkill).toBeUndefined();
+      expect(screen.getByText(/已移除不可用技能 \/code-review/)).toBeVisible();
+    });
+    expect(textarea.value).toBe('请审查');
+    expect(chatApiMock.submitInput).not.toHaveBeenCalled();
+
+    // Also verify runtime-without-skills still cleans up persisted activeSkill once runtime metadata resolves
+    sessionStorage.setItem(
+      `workbench.chat-draft.v1:${CHAT_ID_R3_NOSKILL}`,
+      JSON.stringify({
+        text: '保留正文无技能运行时',
+        activeSkill: 'code-review',
+        revision: 2,
+        projectRefs: [],
+        attachments: []
+      })
+    );
+    const noSkillsRuntime: RuntimeInstallation = {
+      ...CODEX_RUNTIME,
+      capabilities: {
+        ...CODEX_RUNTIME.capabilities,
+        resources: { status: 'unsupported', reasonCode: 'not_supported' }
+      }
+    };
+    const noSkillChat = makeChat({ chatId: CHAT_ID_R3_NOSKILL });
+    setupDefaultChatMocks(noSkillChat);
+    rerender(
+      <ChatWorkspace
+        key="no-skills-case"
+        chat={noSkillChat}
+        role={BASE_ROLE}
+        roles={[BASE_ROLE]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[noSkillsRuntime]}
+        resources={[SKILL_RESOURCE]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: '移除技能 code-review' })).toBeNull();
+      expect(loadChatDraft(CHAT_ID_R3_NOSKILL).activeSkill).toBeUndefined();
+    });
+    expect((screen.getByLabelText('给 核心工程师 发消息') as HTMLTextAreaElement).value).toBe(
+      '保留正文无技能运行时'
+    );
+    expect(chatApiMock.submitInput).not.toHaveBeenCalled();
+  });
+
+  it('WBX2-R2-02: keeps @ failure suppression across turn completion while explicit workspace refresh re-indexes an open @ menu', async () => {
+    const runningChat = makeChat({
+      chatId: CHAT_ID_R3_REFRESH,
+      currentInputId: 'in-1',
+      currentExecutionId: 'exec-1',
+      currentExecutionState: 'running'
+    });
+    setupDefaultChatMocks(runningChat);
+    chatApiMock.getChatWorkspaceTree.mockRejectedValueOnce(new ApiError(500, 'tree_down', 'tree failed'));
+
+    const { rerender } = render(
+      <ChatWorkspace
+        chat={runningChat}
+        role={BASE_ROLE}
+        roles={[BASE_ROLE]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        resources={[SKILL_RESOURCE]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+
+    const textarea = screen.getByLabelText('给 核心工程师 发消息') as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: '@app', selectionStart: 4, selectionEnd: 4 } });
+
+    await waitFor(() => {
+      expect(chatApiMock.getChatWorkspaceTree).toHaveBeenCalledTimes(1);
+    });
+    // Degraded open listbox shows Git changed file only, without tree-only file yet
+    expect(screen.getByRole('listbox', { name: '工作区文件候选' })).toBeVisible();
+    expect(screen.getByRole('option', { name: /App\.tsx/ })).toBeVisible();
+    expect(screen.queryByRole('option', { name: /app-fresh-tree-only\.ts/ })).toBeNull();
+
+    // Open Git tab in drawer so Refresh button is mounted without drawer file-tree crawling root
+    fireEvent.click(screen.getByRole('button', { name: '3 项变更' }));
+    const drawer = await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
+
+    // Turn settles (running: true -> false): must refresh summary, MUST NOT reset/retry @ index
+    const settledChat = makeChat({
+      chatId: CHAT_ID_R3_REFRESH,
+      currentInputId: 'in-1',
+      currentExecutionId: 'exec-1',
+      currentExecutionState: 'succeeded'
+    });
+    setupDefaultChatMocks(settledChat);
+    chatApiMock.getChatWorkspaceTree.mockImplementation(async (id: string, relPath: string) => {
+      if (relPath === '') {
+        return makeTreeResult(
+          '',
+          [
+            {
+              name: 'app-fresh-tree-only.ts',
+              path: 'app-fresh-tree-only.ts',
+              kind: 'file',
+              sizeBytes: 312,
+              expandable: false,
+              ignoredOrHeavy: false,
+              referenceable: true
+            }
+          ],
+          id
+        );
+      }
+      return makeTreeResult(relPath, [], id);
+    });
+
+    rerender(
+      <ChatWorkspace
+        chat={settledChat}
+        role={BASE_ROLE}
+        roles={[BASE_ROLE]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        resources={[SKILL_RESOURCE]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    expect(chatApiMock.getChatWorkspaceTree).toHaveBeenCalledTimes(1);
+
+    // Explicitly clicking Refresh while @app menu is open MUST immediately re-index and display tree-only file!
+    expect(screen.getByRole('listbox', { name: '工作区文件候选' })).toBeVisible();
+    fireEvent.click(within(drawer).getByRole('button', { name: '刷新工作区' }));
+
+    await waitFor(() => {
+      expect(chatApiMock.getChatWorkspaceTree).toHaveBeenCalledTimes(2);
+      expect(screen.getByRole('option', { name: /app-fresh-tree-only\.ts/ })).toBeVisible();
+    });
   });
 });

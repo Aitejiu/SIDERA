@@ -60,6 +60,7 @@ interface ChatComposerProps {
   readonly onProjectRefsChange: (refs: readonly ChatProjectRef[]) => void;
   readonly projectContext: ChatProjectContext | null;
   readonly mountedSkills?: readonly MountedSkillOption[];
+  readonly mountedSkillsReady?: boolean;
   readonly activeSkill?: string | null;
   readonly onActiveSkillChange?: (skillName: string | null) => void;
   readonly mentionCandidates?: readonly WorkspaceMentionCandidate[];
@@ -184,6 +185,7 @@ export function ChatComposer({
   onProjectRefsChange,
   projectContext,
   mountedSkills = [],
+  mountedSkillsReady = true,
   activeSkill: activeSkillProp,
   onActiveSkillChange,
   mentionCandidates,
@@ -323,6 +325,10 @@ export function ChatComposer({
   const localCommandConflict = localCommand !== null && selectionConflict;
   const canReference = projectContext?.authorized !== false;
   const attachmentsReady = attachments.every((attachment) => attachment.status === 'ready');
+  const activeSkillVerified =
+    activeSkill === null ||
+    (mountedSkillsReady && mountedSkills.some((skill) => skill.name === activeSkill));
+  const skillBlocked = activeSkill !== null && !activeSkillVerified;
   const baseSendable =
     !disabled && !sending && blockedReason === null && attachmentsReady;
   const canSendLocal =
@@ -340,6 +346,7 @@ export function ChatComposer({
     localCommand !== null
       ? canSendLocal
       : baseSendable &&
+        !skillBlocked &&
         (directoryIntent.kind === 'invalid'
           ? false
           : validDirectoryCommand
@@ -638,7 +645,7 @@ export function ChatComposer({
   };
 
   const submit = async () => {
-    if (!canSend) return;
+    if (!canSend || (localCommand === null && skillBlocked)) return;
     const outgoing = resolveOutgoingText();
     try {
       const ok = await onSend(outgoing, projectRefs);
@@ -656,7 +663,7 @@ export function ChatComposer({
   };
 
   const interruptAndSend = async () => {
-    if (!canInterrupt || onInterruptAndSend === undefined) return;
+    if (!canInterrupt || skillBlocked || onInterruptAndSend === undefined) return;
     const outgoing = resolveOutgoingText();
     try {
       const ok = await onInterruptAndSend(outgoing, projectRefs);
@@ -901,6 +908,13 @@ export function ChatComposer({
             作为普通消息发送
           </button>
         </div>
+      ) : null}
+      {skillBlocked ? (
+        <p className="composer-hint" role="status">
+          {!mountedSkillsReady
+            ? '正在核验已选技能可用性…'
+            : `当前技能 /${activeSkill} 未挂载或不可用，请移除后再发送。`}
+        </p>
       ) : null}
       {draftUnsaved ? (
         <p className="composer-hint" role="status">
@@ -1519,14 +1533,18 @@ export function ChatComposer({
                 disabled
                   ? '聊天已归档'
                   : blockedReason ??
-                    (directoryIntent.kind === 'invalid'
-                      ? directoryIntent.message
-                      : validDirectoryCommand
-                        ? '提交目录命令'
-                        : localCommandConflict
-                          ? '请先移除项目引用或附件'
-                          : localCommand !== null
-                            ? '提交本机命令'
+                    (localCommand !== null
+                      ? localCommandConflict
+                        ? '请先移除项目引用或附件'
+                        : '提交本机命令'
+                      : skillBlocked
+                        ? !mountedSkillsReady
+                          ? '正在核验已选技能可用性…'
+                          : `当前技能 /${activeSkill} 未挂载或不可用`
+                        : directoryIntent.kind === 'invalid'
+                          ? directoryIntent.message
+                          : validDirectoryCommand
+                            ? '提交目录命令'
                             : commandLike
                               ? '请使用“作为普通消息发送”'
                               : '发送消息')

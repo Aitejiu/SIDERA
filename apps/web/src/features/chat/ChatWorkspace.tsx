@@ -2075,6 +2075,7 @@ function ChatWorkspaceSession({
   );
   const [splitTerminalOpen, setSplitTerminalOpen] = useState(true);
   const [workspaceRefreshToken, setWorkspaceRefreshToken] = useState(0);
+  const [mentionRefreshToken, setMentionRefreshToken] = useState(0);
   const workspaceToggleRef = useRef<HTMLButtonElement | null>(null);
   const pendingFocusRestoreRef = useRef<'workspace' | 'terminal' | null>(null);
   const openedByTerminalTriggerRef = useRef(false);
@@ -2600,13 +2601,14 @@ function ChatWorkspaceSession({
       (role?.roleId === data.chat.roleId ? role : undefined),
     [data.chat.roleId, role, roles]
   );
+  const authoritativeRuntimeConfig = useMemo(
+    () => configs.find((item) => item.runtimeConfigId === authoritativeRole?.runtimeConfigId),
+    [authoritativeRole?.runtimeConfigId, configs]
+  );
   const authoritativeActiveRuntime = useMemo(() => {
-    const config = configs.find(
-      (item) => item.runtimeConfigId === authoritativeRole?.runtimeConfigId
-    );
-    if (!config?.runtimeId) return undefined;
-    return runtimes.find((item) => item.runtimeId === config.runtimeId);
-  }, [authoritativeRole?.runtimeConfigId, configs, runtimes]);
+    if (!authoritativeRuntimeConfig?.runtimeId) return undefined;
+    return runtimes.find((item) => item.runtimeId === authoritativeRuntimeConfig.runtimeId);
+  }, [authoritativeRuntimeConfig?.runtimeId, runtimes]);
 
   const runtimeSupportsMountedSkills = useMemo(() => {
     if (
@@ -2784,15 +2786,21 @@ function ChatWorkspaceSession({
     mountedSkillsRecord.contextKey === skillContextKey
       ? mountedSkillsRecord.skills
       : [];
-  const mountedSkillsSettled =
-    skillContextKey === null ||
-    (mountedSkillsRecord !== null && mountedSkillsRecord.contextKey === skillContextKey);
+  const skillNullConfirmed =
+    authoritativeRole !== undefined &&
+    (authoritativeRole.resources.length === 0 ||
+      authoritativeRole.archived ||
+      !authoritativeRole.runnable ||
+      (authoritativeRuntimeConfig !== undefined && authoritativeActiveRuntime !== undefined));
+  const skillsVerificationReady =
+    authoritativeRole !== undefined &&
+    (skillContextKey === null
+      ? skillNullConfirmed
+      : mountedSkillsRecord !== null && mountedSkillsRecord.contextKey === skillContextKey);
 
   useEffect(() => {
     if (
-      authoritativeRole === undefined ||
-      authoritativeActiveRuntime === undefined ||
-      !mountedSkillsSettled ||
+      !skillsVerificationReady ||
       pendingSubmission !== null ||
       sending ||
       localCommandBusy ||
@@ -2818,15 +2826,13 @@ function ChatWorkspaceSession({
       setSendError(`已移除不可用技能 /${removedSkill}：当前智能体或运行时未挂载该技能。`);
     }
   }, [
-    authoritativeActiveRuntime,
     authoritativeMountedSkills,
-    authoritativeRole,
     chat.chatId,
     draftActiveSkill,
     localCommandBusy,
-    mountedSkillsSettled,
     pendingSubmission,
-    sending
+    sending,
+    skillsVerificationReady
   ]);
 
   const fetchWorkspaceSummary = useCallback(async () => {
@@ -2926,7 +2932,8 @@ function ChatWorkspaceSession({
     }
   }, [data.chat.directory, fetchWorkspaceSummary, running]);
 
-  const mentionContextKey = `${data.chat.chatId}\u0000${data.chat.directory ?? ''}`;
+  const mentionBaseContextKey = `${data.chat.chatId}\u0000${data.chat.directory ?? ''}`;
+  const mentionContextKey = `${mentionBaseContextKey}\u0000${mentionRefreshToken}`;
   const [mentionTreeState, setMentionTreeState] = useState<{
     readonly contextKey: string;
     readonly map: ReadonlyMap<string, readonly ChatWorkspaceTreeEntry[]>;
@@ -2939,23 +2946,15 @@ function ChatWorkspaceSession({
     readonly ctxKey: string;
     readonly controller: AbortController;
   } | null>(null);
+  const mentionBaseContextLatestRef = useRef('');
+  const mentionRefreshTokenLatestRef = useRef(mentionRefreshToken);
   const mentionContextLatestRef = useRef('');
   const mentionCrawledContextRef = useRef<string | null>(null);
-  const prevMentionRefreshTokenRef = useRef(workspaceRefreshToken);
+  mentionBaseContextLatestRef.current = mentionBaseContextKey;
+  mentionRefreshTokenLatestRef.current = mentionRefreshToken;
   mentionContextLatestRef.current = mentionContextKey;
 
   useEffect(() => {
-    const refreshChanged = prevMentionRefreshTokenRef.current !== workspaceRefreshToken;
-    prevMentionRefreshTokenRef.current = workspaceRefreshToken;
-    if (refreshChanged) {
-      mentionSeqRef.current += 1;
-      mentionAbortRef.current?.controller.abort();
-      mentionAbortRef.current = null;
-      mentionCrawledContextRef.current = null;
-      setMentionTreeState({ contextKey: mentionContextKey, map: EMPTY_MENTION_TREE_MAP });
-      setMentionLoading(false);
-      return;
-    }
     const active = mentionAbortRef.current;
     if (active !== null && active.ctxKey !== mentionContextKey) {
       mentionSeqRef.current += 1;
@@ -2973,7 +2972,7 @@ function ChatWorkspaceSession({
         ? prev
         : { contextKey: mentionContextKey, map: EMPTY_MENTION_TREE_MAP }
     );
-  }, [mentionContextKey, workspaceRefreshToken]);
+  }, [mentionContextKey]);
 
   useEffect(() => {
     return () => {
@@ -2988,13 +2987,14 @@ function ChatWorkspaceSession({
       relativePath: string,
       entries: readonly ChatWorkspaceTreeEntry[]
     ) => {
-      const key = `${loadedChatId}\u0000${loadedDirectory ?? ''}`;
-      if (key !== mentionContextLatestRef.current) return;
+      const baseKey = `${loadedChatId}\u0000${loadedDirectory ?? ''}`;
+      if (baseKey !== mentionBaseContextLatestRef.current) return;
+      const effectiveKey = `${baseKey}\u0000${mentionRefreshTokenLatestRef.current}`;
       setMentionTreeState((prev) => {
-        const base = prev.contextKey === key ? prev.map : EMPTY_MENTION_TREE_MAP;
+        const base = prev.contextKey === effectiveKey ? prev.map : EMPTY_MENTION_TREE_MAP;
         const next = new Map(base);
         next.set(relativePath, entries);
-        return { contextKey: key, map: next };
+        return { contextKey: effectiveKey, map: next };
       });
     },
     []
@@ -3004,12 +3004,12 @@ function ChatWorkspaceSession({
     const targetChatId = data.chat.chatId;
     const targetDirectory = data.chat.directory;
     if (targetDirectory === undefined || !isWorkspaceUuid(targetChatId)) return;
-    const ctxKey = `${targetChatId}\u0000${targetDirectory}`;
+    const ctxKey = `${targetChatId}\u0000${targetDirectory}\u0000${mentionRefreshToken}`;
     if (mentionCrawledContextRef.current === ctxKey) return;
     const active = mentionAbortRef.current;
     if (active !== null) {
       if (active.ctxKey === ctxKey) return;
-      // Child ChatComposer effects run before parent effects on /cd; abort stale context immediately.
+      // Child ChatComposer effects run before parent effects on /cd or refresh; abort stale context immediately.
       active.controller.abort();
       mentionAbortRef.current = null;
       mentionCrawledContextRef.current = null;
@@ -3111,7 +3111,6 @@ function ChatWorkspaceSession({
       if (
         !controller.signal.aborted &&
         seq === mentionSeqRef.current &&
-        ctxKey !== '' &&
         ctxKey === mentionContextLatestRef.current
       ) {
         mentionCrawledContextRef.current = ctxKey;
@@ -3124,7 +3123,7 @@ function ChatWorkspaceSession({
         setMentionLoading(false);
       }
     }
-  }, [data.chat.chatId, data.chat.directory]);
+  }, [data.chat.chatId, data.chat.directory, mentionRefreshToken]);
 
   const mentionCandidates: readonly WorkspaceMentionCandidate[] | undefined = useMemo(() => {
     if (data.chat.directory === undefined) return undefined;
@@ -3147,6 +3146,7 @@ function ChatWorkspaceSession({
     mentionCrawledContextRef.current = null;
     void fetchWorkspaceSummary();
     setWorkspaceRefreshToken((count) => count + 1);
+    setMentionRefreshToken((count) => count + 1);
   }, [fetchWorkspaceSummary]);
 
   const closeWorkspaceDrawer = useCallback((restoreFocus = false) => {
@@ -7452,6 +7452,7 @@ function ChatWorkspaceSession({
             onProjectRefsChange={updateProjectRefs}
             projectContext={projectContext}
             mountedSkills={authoritativeMountedSkills}
+            mountedSkillsReady={skillsVerificationReady}
             activeSkill={draftActiveSkill}
             onActiveSkillChange={updateActiveSkill}
             mentionCandidates={mentionCandidates}
