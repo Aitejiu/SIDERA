@@ -12,34 +12,44 @@ import type {
   SessionOptions
 } from '@botiverse/oar';
 
-import type {
-  ExecutionPermissionProfile,
-  McpPin,
-  ModelSelection,
-  NativeSessionRef,
-  RuntimeAuthSource,
-  RuntimeAuthorizer,
-  RuntimeInstallation,
-  RuntimeNativeSession,
-  RuntimeNativeSessionService,
-  RuntimePreparation,
-  RuntimePreparationRequest,
-  RuntimePreparationResource,
-  RuntimePreparationResourceSnapshot,
-  RuntimePreparationResources,
-  RuntimeResourceReader,
-  RuntimeSecretReader,
-  RuntimeSessionMoveSubmission,
-  RuntimeSessionMoveVerification,
-  RuntimeSessionMoveVerificationRequest,
-  RuntimeSessionPermissionPolicy,
-  RuntimeSessionPermissionReceipt,
-  RuntimeSessionPermissionUpdate,
-  SkillPin
+import {
+  WORKBENCH_CONTRACT_VERSION,
+  isExecutionPermissionMode,
+  type ExecutionPermissionMode,
+  type ExecutionPermissionProfile,
+  type McpPin,
+  type ModelSelection,
+  type NativeSessionRef,
+  type RuntimeAuthSource,
+  type RuntimeAuthorizer,
+  type RuntimeCompactionReceipt,
+  type RuntimeCompactionRequest,
+  type RuntimeInstallation,
+  type RuntimeNativeSession,
+  type RuntimeNativeSessionService,
+  type RuntimePreparation,
+  type RuntimePreparationRequest,
+  type RuntimePreparationResource,
+  type RuntimePreparationResourceSnapshot,
+  type RuntimePreparationResources,
+  type RuntimeResourceReader,
+  type RuntimeSecretReader,
+  type RuntimeSessionMoveSubmission,
+  type RuntimeSessionMoveVerification,
+  type RuntimeSessionMoveVerificationRequest,
+  type RuntimeSessionPermissionPolicy,
+  type RuntimeSessionPermissionReceipt,
+  type RuntimeSessionPermissionUpdate,
+  type SkillPin
 } from '../contracts.js';
 import { RuntimeModuleError } from '../errors.js';
 import type { OarExecutionPortProvider } from '../execution-port.js';
-import { upgradeTransitionalOarCapabilities } from '../installations.js';
+import {
+  manualCompactionForOar,
+  permissionModesForOar,
+  readSessionContextUsage,
+  upgradeTransitionalOarCapabilities
+} from '../installations.js';
 import {
   validateMcpDefinition,
   validateSkillPackage,
@@ -259,6 +269,82 @@ const BUILDER_READONLY_DISALLOWED_CLAUDE_TOOLS: readonly string[] = [
   'TodoWrite'
 ];
 
+interface PermissionModeSessionConfig {
+  readonly codexSandboxMode?: 'read-only' | 'workspace-write';
+  readonly nativePermissions?: 'inherit';
+  readonly userConfiguration?: 'exclude';
+  readonly launchArgs?: readonly string[];
+  readonly disallowedTools?: readonly string[];
+  readonly env?: Readonly<Record<string, string | null>>;
+}
+
+function resolvePermissionModeSessionConfig(
+  kind: OarRuntimeKind,
+  permissionMode: ExecutionPermissionMode,
+  isBuilderReadOnly: boolean
+): PermissionModeSessionConfig {
+  if (isBuilderReadOnly) {
+    if (kind === 'claude') {
+      return {
+        userConfiguration: 'exclude',
+        launchArgs: ['--permission-mode', 'plan'],
+        disallowedTools: [...BUILDER_READONLY_DISALLOWED_CLAUDE_TOOLS]
+      };
+    }
+    return {};
+  }
+  if (kind === 'codex') {
+    switch (permissionMode) {
+      case 'full-access':
+        return {};
+      case 'auto':
+        return {
+          nativePermissions: 'inherit',
+          launchArgs: [
+            '-c',
+            'sandbox_mode="workspace-write"',
+            '-c',
+            'approval_policy="on-request"',
+            '-c',
+            'approvals_reviewer="guardian_subagent"'
+          ],
+          env: { OAR_CODEX_SANDBOX: 'workspace-write' }
+        };
+      case 'accept-edits':
+        return {
+          codexSandboxMode: 'workspace-write',
+          env: { OAR_CODEX_SANDBOX: 'workspace-write' }
+        };
+      case 'plan':
+        return {
+          codexSandboxMode: 'read-only',
+          env: { OAR_CODEX_SANDBOX: 'read-only' }
+        };
+      case 'inherit':
+        return {
+          nativePermissions: 'inherit'
+        };
+    }
+  }
+  if (kind === 'claude') {
+    switch (permissionMode) {
+      case 'full-access':
+      case 'inherit':
+        return {};
+      case 'auto':
+        return { launchArgs: ['--permission-mode', 'dontAsk'] };
+      case 'accept-edits':
+        return { launchArgs: ['--permission-mode', 'acceptEdits'] };
+      case 'plan':
+        return {
+          launchArgs: ['--permission-mode', 'plan'],
+          disallowedTools: [...BUILDER_READONLY_DISALLOWED_CLAUDE_TOOLS]
+        };
+    }
+  }
+  return {};
+}
+
 interface PreparedOarContext {
   readonly preparationId: string;
   readonly runtimeId: string;
@@ -268,6 +354,7 @@ interface PreparedOarContext {
   readonly version: string;
   readonly workspaceDirectory: string;
   readonly permissionProfile: ExecutionPermissionProfile;
+  readonly permissionMode: ExecutionPermissionMode;
   readonly authSource: RuntimeAuthSource;
   readonly storeFingerprint: string;
   readonly model: ModelSelection;
@@ -296,6 +383,7 @@ export interface OarLiveSessionHandle {
   readonly runtimeId: string;
   readonly scopeId: string;
   readonly preparationId: string;
+  readonly permissionMode: ExecutionPermissionMode;
   readonly kind: OarRuntimeKind;
   readonly directory: string;
   readonly session: Session;
@@ -714,6 +802,22 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       }
     }
 
+    // Iron lock: builder_readonly ignores any requested permissionMode and locks read-only behavior.
+    const permissionMode: ExecutionPermissionMode =
+      permissionProfile === 'builder_readonly'
+        ? 'full-access'
+        : request.settings.permissionMode === undefined
+          ? 'full-access'
+          : isExecutionPermissionMode(request.settings.permissionMode)
+            ? request.settings.permissionMode
+            : (() => {
+                throw new RuntimeModuleError(
+                  'runtime_unavailable',
+                  `Permission mode '${String(request.settings.permissionMode)}' is not supported.`,
+                  'permission_mode_unsupported'
+                );
+              })();
+
     const model = request.settings.model;
     if (!model) {
       throw new RuntimeModuleError(
@@ -783,6 +887,22 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         `Runtime '${kind}' does not support read-only builder execution (${refused.userConfiguration}).`,
         'builder_readonly_unsupported'
       );
+    }
+    if (permissionProfile === 'standard') {
+      const supportedModesCap = permissionModesForOar(kind, {
+        ...sessionCaps,
+        refusedSessionOptions: refused
+      });
+      const supportedModes = Array.isArray(supportedModesCap.constraints.supportedModes)
+        ? (supportedModesCap.constraints.supportedModes as readonly string[])
+        : ['full-access'];
+      if (!supportedModes.includes(permissionMode)) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          `Runtime '${kind}' does not support permission mode '${permissionMode}'.`,
+          'permission_mode_unsupported'
+        );
+      }
     }
     const mcpTransports = new Set(sessionCaps.mcpTransports ?? []);
 
@@ -1215,6 +1335,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       scopeId: request.scopeId,
       workspaceDirectory,
       ...(permissionProfile === 'standard' ? {} : { permissionProfile }),
+      ...(permissionMode === 'full-access' ? {} : { permissionMode }),
       authSource,
       storeFingerprint,
       model: selectedModel,
@@ -1238,7 +1359,10 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     });
 
     const persistResourceSnapshot =
-      hasResources || permissionProfile !== 'standard' || request.settings.instructions.length > 0;
+      hasResources ||
+      permissionProfile !== 'standard' ||
+      permissionMode !== 'full-access' ||
+      request.settings.instructions.length > 0;
     const resourceSnapshot: RuntimePreparationResourceSnapshot | undefined = persistResourceSnapshot
       ? {
           schema: 'workbench.runtime-preparation-resources-v1',
@@ -1246,6 +1370,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
           workspaceDirectory,
           authSource,
           permissionProfile,
+          ...(permissionMode === 'full-access' ? {} : { permissionMode }),
           ...(request.settings.instructions.length === 0
             ? {}
             : { instructions: [...request.settings.instructions] }),
@@ -1301,6 +1426,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       version: installation.version,
       workspaceDirectory,
       permissionProfile,
+      permissionMode,
       authSource,
       storeFingerprint,
       model: selectedModel,
@@ -1396,6 +1522,16 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         'builder_readonly_unsupported'
       );
     }
+    const rawPersistedMode = preparation.resourceSnapshot?.permissionMode;
+    if (rawPersistedMode !== undefined && !isExecutionPermissionMode(rawPersistedMode)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Persisted preparation context cannot be reconstructed verbatim; re-prepare before opening.',
+        'preparation_context_unavailable'
+      );
+    }
+    const permissionMode: ExecutionPermissionMode =
+      permissionProfile === 'builder_readonly' ? 'full-access' : (rawPersistedMode ?? 'full-access');
     const rawInstructions = preparation.resourceSnapshot?.instructions;
     if (
       rawInstructions !== undefined &&
@@ -1415,6 +1551,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       scopeId: preparation.scopeId,
       workspaceDirectory: preparation.workspaceDirectory,
       ...(permissionProfile === 'standard' ? {} : { permissionProfile }),
+      ...(permissionMode === 'full-access' ? {} : { permissionMode }),
       authSource: 'native_current',
       storeFingerprint,
       model: preparation.model,
@@ -1441,6 +1578,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       version: installation.version,
       workspaceDirectory: preparation.workspaceDirectory,
       permissionProfile,
+      permissionMode,
       authSource: 'native_current',
       storeFingerprint,
       model: preparation.model,
@@ -1493,22 +1631,20 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         ...ctx.mcpServers,
         ...(skillServer === undefined ? [] : [skillServer.server])
       ];
-      const includeEnv =
-        ctx.refusedSessionOptions.env === undefined && Object.keys(ctx.env).length > 0;
       const includeName =
         options.title !== undefined &&
         options.title.trim() !== '' &&
         ctx.refusedSessionOptions.name === undefined;
 
+      const availableInst = toAvailableInstallation(installation);
+      const liveCaps = await this.#oarAdapter.sessionCapabilities(ctx.kind, availableInst);
+      const liveRefused: RefusedSessionOptions =
+        this.#oarAdapter.refusedSessionOptions !== undefined
+          ? await this.#oarAdapter.refusedSessionOptions(ctx.kind, availableInst)
+          : (liveCaps.refusedSessionOptions ?? {});
       const isBuilderReadOnly = ctx.permissionProfile === 'builder_readonly';
       if (isBuilderReadOnly) {
         if (ctx.kind === 'claude') {
-          const availableInst = toAvailableInstallation(installation);
-          const liveRefused =
-            this.#oarAdapter.refusedSessionOptions !== undefined
-              ? await this.#oarAdapter.refusedSessionOptions(ctx.kind, availableInst)
-              : (await this.#oarAdapter.sessionCapabilities(ctx.kind, availableInst))
-                  .refusedSessionOptions ?? {};
           if (liveRefused.userConfiguration !== undefined) {
             throw new RuntimeModuleError(
               'runtime_unavailable',
@@ -1523,7 +1659,34 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
             'builder_readonly_unsupported'
           );
         }
+      } else {
+        const supportedModesCap = permissionModesForOar(ctx.kind, {
+          ...liveCaps,
+          refusedSessionOptions: liveRefused
+        });
+        const supportedModes = Array.isArray(supportedModesCap.constraints.supportedModes)
+          ? (supportedModesCap.constraints.supportedModes as readonly string[])
+          : ['full-access'];
+        if (!supportedModes.includes(ctx.permissionMode)) {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            `Runtime '${ctx.kind}' does not support permission mode '${ctx.permissionMode}'.`,
+            'permission_mode_unsupported'
+          );
+        }
       }
+
+      const modeConfig = resolvePermissionModeSessionConfig(
+        ctx.kind,
+        isBuilderReadOnly ? 'full-access' : ctx.permissionMode,
+        isBuilderReadOnly
+      );
+      const mergedEnv: Readonly<Record<string, string | null>> = {
+        ...ctx.env,
+        ...modeConfig.env
+      };
+      const effectiveIncludeEnv =
+        ctx.refusedSessionOptions.env === undefined && Object.keys(mergedEnv).length > 0;
 
       const sessionOptions: SessionOptions = {
         cwd: options.cwdOverride ?? ctx.workspaceDirectory,
@@ -1534,15 +1697,18 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         ...(ctx.appendSystemPrompt === undefined
           ? {}
           : { appendSystemPrompt: ctx.appendSystemPrompt }),
-        ...(includeEnv ? { env: ctx.env } : {}),
+        ...(effectiveIncludeEnv ? { env: mergedEnv } : {}),
         ...(allMcpServers.length === 0 ? {} : { mcpServers: allMcpServers }),
-        ...(isBuilderReadOnly && ctx.kind === 'claude'
-          ? {
-              userConfiguration: 'exclude' as const,
-              launchArgs: ['--permission-mode', 'plan'],
-              disallowedTools: [...BUILDER_READONLY_DISALLOWED_CLAUDE_TOOLS]
-            }
-          : {})
+        ...(modeConfig.nativePermissions === undefined
+          ? {}
+          : { nativePermissions: modeConfig.nativePermissions }),
+        ...(modeConfig.userConfiguration === undefined
+          ? {}
+          : { userConfiguration: modeConfig.userConfiguration }),
+        ...(modeConfig.launchArgs === undefined ? {} : { launchArgs: modeConfig.launchArgs }),
+        ...(modeConfig.disallowedTools === undefined
+          ? {}
+          : { disallowedTools: modeConfig.disallowedTools })
       };
 
       const signal = combineAbortSignals(this.#closeController.signal, options.signal);
@@ -1559,10 +1725,13 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
           : undefined;
       const session = await this.#oarAdapter.openSession(
         ctx.kind,
-        toAvailableInstallation(installation),
+        availableInst,
         sessionOptions,
         {
           signal,
+          ...(modeConfig.codexSandboxMode === undefined
+            ? {}
+            : { codexSandboxMode: modeConfig.codexSandboxMode }),
           ...(isBuilderReadOnly
             ? {
                 builderReadOnly: true,
@@ -1627,6 +1796,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         runtimeId: ctx.runtimeId,
         scopeId: ctx.scopeId,
         preparationId: ctx.preparationId,
+        permissionMode: ctx.permissionMode,
         kind: ctx.kind,
         directory: options.cwdOverride ?? ctx.workspaceDirectory,
         session,
@@ -1953,12 +2123,17 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       const installation = upgradeTransitionalOarCapabilities(rawInstallation);
       assertExecutionSupported(installation);
 
+      const expectedPermissionMode: ExecutionPermissionMode =
+        preparation.resourceSnapshot?.permissionProfile === 'builder_readonly'
+          ? 'full-access'
+          : (preparation.resourceSnapshot?.permissionMode ?? 'full-access');
       const existing = this.#liveSessions.get(nativeSessionId);
       if (
         existing !== undefined &&
         !existing.disposed &&
         !existing.exited &&
         existing.preparationId === preparation.preparationId &&
+        existing.permissionMode === expectedPermissionMode &&
         existing.directory === preparation.workspaceDirectory
       ) {
         return existing;
@@ -2595,6 +2770,151 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       );
     }
     return row;
+  }
+
+  async compactSession(request: RuntimeCompactionRequest): Promise<RuntimeCompactionReceipt> {
+    this.#assertOpen();
+    assertUuid(request.runtimeId, 'runtimeId');
+    assertUuid(request.operationId, 'operationId');
+    assertUuid(request.nativeSessionRef.runtimeId, 'nativeSessionRef.runtimeId');
+    if (request.nativeSessionRef.runtimeId !== request.runtimeId) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native Session reference belongs to a different runtime installation.',
+        'session_runtime_mismatch'
+      );
+    }
+    const scopeId = request.settings.scopeId ?? '00000000-0000-4000-8000-000000000000';
+    this.#authorizer.authorize('execution.compact', {
+      actor: 'local-owner',
+      scopeId,
+      runtimeId: request.runtimeId,
+      operationId: request.operationId,
+      workspaceDirectory: request.workspaceDirectory
+    });
+    if (request.nativeSessionRef.sessionId.trim() === '') {
+      throw new RuntimeModuleError(
+        'runtime_not_found',
+        'The owned native Session was not found.',
+        'session_not_found'
+      );
+    }
+
+    const rawInstallation = this.#store.getInstallation(request.runtimeId);
+    if (!rawInstallation) {
+      throw new RuntimeModuleError(
+        'runtime_not_found',
+        `Runtime installation '${request.runtimeId}' is not registered.`,
+        'runtime_not_registered'
+      );
+    }
+    const installation = upgradeTransitionalOarCapabilities(rawInstallation);
+    assertExecutionSupported(installation);
+    const kind = installation.kind;
+    if (!isOarRuntimeKind(kind)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Runtime kind '${installation.kind}' is not supported for manual compaction.`,
+        'compaction_unsupported'
+      );
+    }
+
+    const availableInst = toAvailableInstallation(installation);
+    const sessionCaps = await this.#oarAdapter.sessionCapabilities(kind, availableInst);
+    if (manualCompactionForOar(sessionCaps).status !== 'supported') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Runtime '${kind}' does not support manual context compaction.`,
+        'compaction_unsupported'
+      );
+    }
+
+    const workspaceDirectory = accessibleWorkspace(request.workspaceDirectory);
+    const row = this.#sessionRow(request.nativeSessionRef);
+    const permissionProfile: ExecutionPermissionProfile =
+      request.settings.permissionProfile ?? 'standard';
+    const expectedPermissionMode: ExecutionPermissionMode =
+      permissionProfile === 'builder_readonly'
+        ? 'full-access'
+        : isExecutionPermissionMode(request.settings.permissionMode)
+          ? request.settings.permissionMode
+          : 'full-access';
+
+    let handle = this.#getExistingLiveSession(row.nativeSessionId);
+    const matchesModel =
+      request.settings.model === undefined ||
+      (row.model.providerId === request.settings.model.providerId &&
+        row.model.modelId === request.settings.model.modelId &&
+        row.model.variant === request.settings.model.variant);
+    const reusableExisting =
+      handle !== undefined &&
+      !handle.disposed &&
+      !handle.exited &&
+      handle.runtimeId === request.runtimeId &&
+      handle.directory === workspaceDirectory &&
+      handle.permissionMode === expectedPermissionMode &&
+      row.directory === workspaceDirectory &&
+      matchesModel;
+
+    if (!reusableExisting) {
+      const preparation = await this.prepare({
+        runtimeId: request.runtimeId,
+        scopeId: row.scopeId,
+        workspaceDirectory,
+        settings: {
+          ...request.settings,
+          scopeId: row.scopeId
+        }
+      });
+      handle = await this.#openLiveSession(row.nativeSessionId, preparation.preparationId, {
+        signal: this.#closeController.signal
+      });
+    }
+
+    const session = handle!.session;
+    if (typeof session.compact !== 'function') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Runtime '${kind}' session does not support manual context compaction.`,
+        'compaction_unsupported'
+      );
+    }
+
+    const outcome = await session.compact({ signal: this.#closeController.signal });
+    if (outcome.kind === 'completed') {
+      const usage = readSessionContextUsage(session);
+      return {
+        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        operationId: request.operationId,
+        status: 'completed',
+        nativeSessionRef: { runtimeId: request.runtimeId, sessionId: handle!.nativeSessionId },
+        ...(usage === undefined ? {} : { contextUsage: usage })
+      };
+    }
+    if (outcome.kind === 'rejected') {
+      if (outcome.code === 'unsupported') {
+        throw new RuntimeModuleError('runtime_unavailable', outcome.reason, 'compaction_unsupported');
+      }
+      if (outcome.code === 'busy') {
+        throw new RuntimeModuleError('runtime_unavailable', outcome.reason, 'session_busy');
+      }
+      throw new RuntimeModuleError('runtime_unavailable', outcome.reason, 'compaction_rejected');
+    }
+    if (outcome.kind === 'aborted') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Manual context compaction was aborted.',
+        'compaction_aborted'
+      );
+    }
+    if (outcome.kind === 'failed') {
+      throw new RuntimeModuleError('runtime_unavailable', outcome.reason, 'compaction_failed');
+    }
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      outcome.reason,
+      outcome.code === 'timeout' ? 'compaction_timeout' : 'compaction_unconfirmed'
+    );
   }
 }
 

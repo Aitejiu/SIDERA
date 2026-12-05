@@ -68,6 +68,8 @@ export interface OarSessionOpenContext extends Partial<SessionOpenContext> {
   readonly verificationReadOnly?: boolean;
   /** True for read-only AI Builder sessions (uses isolated Codex home + read-only sandbox / Claude plan exclusion). */
   readonly builderReadOnly?: boolean;
+  /** Explicit per-session Codex sandbox override (lower precedence than `verificationReadOnly` / `builderReadOnly`). */
+  readonly codexSandboxMode?: 'read-only' | 'workspace-write';
   /** Explicit per-scope isolated CODEX_HOME directory for Codex builder sessions. */
   readonly builderCodexHome?: string;
   /** Whether Codex builder isolation may copy host native `auth.json` and whitelisted provider routing (`false` for `workbench_credential`). */
@@ -711,18 +713,22 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
         ? { requested: context.requested, placement: context.placement }
         : undefined;
 
+    const effectiveCodexSandbox: 'read-only' | 'workspace-write' | undefined =
+      kind === 'codex'
+        ? context?.verificationReadOnly === true || context?.builderReadOnly === true
+          ? 'read-only'
+          : context?.codexSandboxMode
+        : undefined;
+
     // R2-01 / R3-02: OAR's Codex session adapter synchronously reads `process.env.OAR_CODEX_SANDBOX`
     // before its first `await` to compute both CLI overrides and `thread/resume` RPC `sandbox`.
     // Bracket only the synchronous invocation so host env is restored in the exact same tick.
     let openPromise: Promise<Session>;
     try {
-      if (
-        kind === 'codex' &&
-        (context?.verificationReadOnly === true || context?.builderReadOnly === true)
-      ) {
+      if (effectiveCodexSandbox !== undefined) {
         const hadSandbox = Object.prototype.hasOwnProperty.call(process.env, 'OAR_CODEX_SANDBOX');
         const prevSandbox = process.env.OAR_CODEX_SANDBOX;
-        process.env.OAR_CODEX_SANDBOX = 'read-only';
+        process.env.OAR_CODEX_SANDBOX = effectiveCodexSandbox;
         try {
           openPromise = runtime.session(installation, effectiveOptions, nativeContext);
         } finally {

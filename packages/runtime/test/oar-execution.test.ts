@@ -835,8 +835,8 @@ describe('OAR-2 error classification, W13-C1 missing-session durability, concurr
       expect(turnSnap).toEqual({
         executionId: started.executionId!,
         source: 'native-turn-snapshot',
-        status: 'unsupported',
-        reasonCode: 'native_adapter_unsupported'
+        status: 'pending',
+        reasonCode: 'turn_in_progress'
       });
 
       releaseFirst();
@@ -844,6 +844,16 @@ describe('OAR-2 error classification, W13-C1 missing-session durability, concurr
         () => runtime.executions.observe(started.executionId!),
         (snap) => snap.state === 'succeeded'
       );
+
+      const settledSnap = await runtime.executions.executionTurnSnapshot!(started.executionId!);
+      expect(settledSnap).toMatchObject({
+        executionId: started.executionId!,
+        source: 'native-turn-snapshot',
+        status: 'ready',
+        files: [],
+        more: false,
+        truncated: false
+      });
     } finally {
       await runtime.close();
       db.close();

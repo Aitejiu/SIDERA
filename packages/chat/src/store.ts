@@ -1,6 +1,8 @@
+import type { RuntimeCompactionReceipt } from '@workbench/runtime';
 import type {
   ChatDatabase,
   ChatApprovalReplyReceipt,
+  ChatCompactReceipt,
   ChatContextRestartReceipt,
   ChatInputStatus,
   ChatLocalCommandName,
@@ -3520,5 +3522,77 @@ export class ChatStore {
         this.#now(),
         operationId
       );
+  }
+
+  tryBeginCompact(input: {
+    readonly chatId: string;
+    readonly operationId: string;
+    readonly requestHash: string;
+  }):
+    | { readonly status: 'acquired'; readonly chat: ChatRow }
+    | { readonly status: 'existing'; readonly control: ChatControlRow }
+    | { readonly status: 'missing' | 'archived' | 'busy' | 'no_session' } {
+    return this.#db.transaction(() => {
+      const existing = this.getControl(input.operationId);
+      if (existing !== undefined) {
+        return { status: 'existing', control: existing } as const;
+      }
+      const chat = this.getChat(input.chatId);
+      if (chat === undefined) return { status: 'missing' } as const;
+      if (chat.status === 'archived') return { status: 'archived' } as const;
+      if (chat.currentInputId !== undefined || chat.currentExecutionId !== undefined) {
+        return { status: 'busy' } as const;
+      }
+      if (chat.nativeSessionRef === undefined) return { status: 'no_session' } as const;
+      const inFlight = this.#db
+        .prepare(
+          `SELECT 1 AS present FROM chat_controls
+           WHERE chat_id = ? AND kind = 'compact' AND status = 'preparing' LIMIT 1`
+        )
+        .get(input.chatId);
+      if (inFlight !== undefined) return { status: 'busy' } as const;
+      this.insertControl({
+        operationId: input.operationId,
+        chatId: input.chatId,
+        kind: 'compact',
+        requestHash: input.requestHash,
+        status: 'preparing'
+      });
+      return { status: 'acquired', chat } as const;
+    })();
+  }
+
+  completeCompact(input: {
+    readonly operationId: string;
+    readonly chatId: string;
+    readonly receipt: ChatCompactReceipt;
+    readonly contextUsage?: RuntimeCompactionReceipt['contextUsage'];
+  }): ChatRecord | undefined {
+    return this.#db.transaction(() => {
+      this.#db
+        .prepare(
+          `UPDATE chat_controls SET status = 'completed', receipt_json = ?, updated_at = ?
+           WHERE operation_id = ? AND kind = 'compact'`
+        )
+        .run(JSON.stringify(input.receipt), this.#now(), input.operationId);
+      return this.#appendRecordRow({
+        chatId: input.chatId,
+        kind: 'chat.compacted',
+        data: {
+          operationId: input.operationId,
+          nativeSessionRef: input.receipt.nativeSessionRef,
+          ...(input.contextUsage === undefined ? {} : { contextUsage: input.contextUsage })
+        }
+      });
+    })();
+  }
+
+  abortCompact(operationId: string): void {
+    this.#db
+      .prepare(
+        `DELETE FROM chat_controls
+         WHERE operation_id = ? AND kind = 'compact' AND status = 'preparing'`
+      )
+      .run(operationId);
   }
 }

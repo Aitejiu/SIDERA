@@ -13,6 +13,8 @@ import {
   type RuntimeAuthorizer,
   type RuntimeAuthorizedAction,
   type RuntimeAuthorizeContext,
+  type RuntimeCompactionReceipt,
+  type RuntimeCompactionRequest,
   type RuntimeDescriptor,
   type RuntimeDiscoveryService,
   type RuntimeExecutionRequest,
@@ -101,6 +103,8 @@ export interface RuntimeExecutionGateway {
   events(executionId: Uuid, afterSequence: number, limit?: number): Promise<ExecutionEventPage>;
   /** Read-only native turn snapshot; old injected gateways may omit it. */
   executionTurnSnapshot?(executionId: Uuid): Promise<ExecutionTurnSnapshot>;
+  /** Compact a session's native context window; old injected gateways may omit it. */
+  compactSession?(request: RuntimeCompactionRequest): Promise<RuntimeCompactionReceipt>;
   /**
    * Strict original-context reconcile for a local host. It may use only an
    * existing owned Native process and must never spawn, log in, prompt, stop or
@@ -300,6 +304,10 @@ class UnavailableExecutionGateway implements RuntimeExecutionGateway {
   }
 
   async summarizeKindUsage(_request: RuntimeKindUsageSummaryRequest): Promise<RuntimeUsageSummary> {
+    throw this.#unavailable();
+  }
+
+  async compactSession(_request: RuntimeCompactionRequest): Promise<RuntimeCompactionReceipt> {
     throw this.#unavailable();
   }
 

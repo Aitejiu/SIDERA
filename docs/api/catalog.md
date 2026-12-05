@@ -87,3 +87,7 @@ A host such as SIDERA can map its Profile/Resource references to these explicit 
 Managed rows have `kind: 'mcp'` and the fixed marker `configuration.workbenchPreset: 'memory-connection-v1'`. The marker is reserved for this host-only path: generic resource create/update cannot set or remove it, generic update and package PUT on a managed row are rejected, and generic manage package GET does not return its command/environment. Execute-context package reads remain available under the existing exact role/resource/authorization checks. `resolveExecution` emits an ordinary `McpPin`, so ordinary W08 Runtime delivery is reused; there is no memory-specific Runtime branch.
 
 The legacy `kind: 'memory'` remains metadata-only: it has no supported package body and is omitted from effective Skill/MCP pins. It is not the managed memory connection type. Archive follows the existing resource rules and never deletes the host data directory.
+
+## Role permission mode defaults
+
+Migration `0005-role-permission-mode` (`CATALOG_SCHEMA_VERSION = 5`) adds nullable `permission_mode` on `catalog_role_revisions`. `RoleSummary` and `RoleDraft` expose optional `permissionMode?: ExecutionPermissionMode` (`null` in `RoleDraft` clears it back to omitted), and `resolveExecution` resolves effective `permissionMode` using `control.permissionMode ?? overrides.permissionMode ?? role.permissionMode` into `ResolvedExecutionSettings.permissionMode`.

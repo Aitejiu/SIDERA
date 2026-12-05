@@ -1,4 +1,5 @@
 import type {
+  ExecutionPermissionMode,
   McpDefinition,
   McpDefinitionRead,
   ModelSelection,
@@ -70,6 +71,7 @@ export interface RoleSummary {
   readonly runtimeConfigId?: Uuid;
   readonly model?: ModelSelection;
   readonly thinking?: ThinkingSelection;
+  readonly permissionMode?: ExecutionPermissionMode;
   readonly resources: readonly ResourceRef[];
   readonly missing: readonly string[];
   readonly runnable: boolean;
@@ -83,6 +85,7 @@ export interface RoleDraft {
   readonly runtimeConfigId?: Uuid | null;
   readonly model?: ModelSelection | null;
   readonly thinking?: ThinkingSelection | null;
+  readonly permissionMode?: ExecutionPermissionMode | null;
   readonly resources?: readonly ResourceRef[];
 }
 
@@ -274,11 +277,13 @@ export interface ResolveExecutionRequest {
   readonly control?: {
     readonly model?: ModelSelection;
     readonly thinking?: ThinkingSelection;
+    readonly permissionMode?: ExecutionPermissionMode;
   };
-  /** Chat-level overrides. Only model/thinking fields are overridable in v1. */
+  /** Chat-level overrides. */
   readonly overrides?: {
     readonly model?: ModelSelection;
     readonly thinking?: ThinkingSelection;
+    readonly permissionMode?: ExecutionPermissionMode;
   };
   /**
    * Opt-in admission check for a caller that must use the current role head.

@@ -144,7 +144,7 @@ afterEach(() => {
 
 describe('RUX-1 syncDiscovered, preferences, and native historical usage', () => {
   it('syncDiscovered bounds concurrency, isolates broken candidates into warnings, coalesces concurrent calls, enforces auth, and drains safely on close', async () => {
-    expect(RUNTIME_SCHEMA_VERSION).toBe(14);
+    expect(RUNTIME_SCHEMA_VERSION).toBe(15);
     const root = trackedDir('workbench-rux1-sync-');
     const db = createRuntimeDb();
 

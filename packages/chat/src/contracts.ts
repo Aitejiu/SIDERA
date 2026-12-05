@@ -1,9 +1,11 @@
 import type { CatalogService } from '@workbench/catalog';
 import type {
+  ExecutionPermissionMode,
   ExecutionState,
   ExecutionTurnSnapshot,
   ModelSelection,
   NativeSessionRef,
+  RuntimeCompactionReceipt,
   RuntimeExecutionGateway,
   ThinkingSelection,
   Uuid
@@ -27,6 +29,7 @@ export type ChatInputStatus =
 export interface ChatSettingsOverrides {
   readonly model?: ModelSelection;
   readonly thinking?: ThinkingSelection;
+  readonly permissionMode?: ExecutionPermissionMode;
 }
 
 export interface ChatSettingsUpdate {
@@ -35,6 +38,20 @@ export interface ChatSettingsUpdate {
   readonly model?: ModelSelection | null;
   /** Omit to preserve, null to follow the role again. */
   readonly thinking?: ThinkingSelection | null;
+  /** Omit to preserve, null to follow the role again. */
+  readonly permissionMode?: ExecutionPermissionMode | null;
+}
+
+export interface ChatCompactRequest {
+  readonly operationId: Uuid;
+}
+
+export interface ChatCompactReceipt {
+  readonly operationId: Uuid;
+  readonly chatId: Uuid;
+  readonly status: 'completed';
+  readonly nativeSessionRef: NativeSessionRef;
+  readonly contextUsage?: RuntimeCompactionReceipt['contextUsage'];
 }
 
 /** Chat-owned switch to another responsible role before any native dispatch. */
@@ -114,6 +131,7 @@ export interface ChatCreateRequest {
   readonly roleId: Uuid;
   readonly directory?: string;
   readonly title?: string;
+  readonly permissionMode?: ExecutionPermissionMode;
 }
 
 export interface ChatRenameRequest {
@@ -420,6 +438,7 @@ export interface ChatService {
   ): Promise<ChatApprovalReplyReceipt>;
   resumeQueue(chatId: Uuid): Promise<ChatResumeReceipt>;
   updateSettings(chatId: Uuid, request: ChatSettingsUpdate): Promise<ChatSummary>;
+  compact(chatId: Uuid, request: ChatCompactRequest): Promise<ChatCompactReceipt>;
 
   records(chatId: Uuid, afterSequence?: number, limit?: number): Promise<ChatRecordsPage>;
   reconcile(chatId: Uuid): Promise<ChatSummary>;
@@ -498,6 +517,7 @@ export type ChatRuntimePort = Pick<
   | 'moveSessionForAttempt'
   | 'verifySessionMove'
   | 'executionTurnSnapshot'
+  | 'compactSession'
 >;
 
 export interface ChatModuleOptions {

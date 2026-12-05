@@ -25,6 +25,7 @@ import { qwenRuntime } from '@botiverse/oar/runtimes/qwen';
 
 import type {
   CapabilitySupport,
+  ExecutionPermissionMode,
   RegisterInstallationRequest,
   RuntimeAuthorizer,
   RuntimeDiscoveryService,
@@ -245,6 +246,44 @@ function withBuilderReadOnlyConstraint(
   };
 }
 
+function withMissingDsxCapabilities(
+  kind: string,
+  executablePath: string,
+  version: string,
+  capabilities: RuntimeInstallation['capabilities']
+): RuntimeInstallation['capabilities'] {
+  if (
+    (capabilities.permissionModes !== undefined && capabilities.manualCompaction !== undefined) ||
+    (!isOarRuntimeKind(kind) && kind !== 'cursor')
+  ) {
+    return capabilities;
+  }
+  const execution = capabilities.execution;
+  if (execution?.status !== 'supported') {
+    const reasonCode = execution?.reasonCode ?? 'runtime_unavailable';
+    const constraints = execution?.constraints ?? {};
+    return {
+      ...capabilities,
+      ...(capabilities.permissionModes === undefined
+        ? { permissionModes: capability('unsupported', reasonCode, constraints) }
+        : {}),
+      ...(capabilities.manualCompaction === undefined
+        ? { manualCompaction: capability('unsupported', reasonCode, constraints) }
+        : {})
+    };
+  }
+  const staticCaps = staticSessionCapabilitiesForInstallation(kind, executablePath, version);
+  return {
+    ...capabilities,
+    ...(capabilities.permissionModes === undefined
+      ? { permissionModes: permissionModesForOar(kind, staticCaps) }
+      : {}),
+    ...(capabilities.manualCompaction === undefined
+      ? { manualCompaction: manualCompactionForOar(staticCaps) }
+      : {})
+  };
+}
+
 export function projectInteractiveTerminalCapability(
   installation: RuntimeInstallation,
   backendAvailable: boolean,
@@ -252,13 +291,15 @@ export function projectInteractiveTerminalCapability(
 ): RuntimeInstallation {
   const normalized = upgradeTransitionalOarCapabilities(installation);
   const catalog = getOarRuntimeCatalogEntry(normalized.kind);
-  const capabilities = withBuilderReadOnlyConstraint(
+  const withTerminal = {
+    ...normalized.capabilities,
+    interactiveTerminal: interactiveTerminalCapabilityFor(normalized.kind, backendAvailable)
+  };
+  const capabilities = withMissingDsxCapabilities(
     normalized.kind,
-    {
-      ...normalized.capabilities,
-      interactiveTerminal: interactiveTerminalCapabilityFor(normalized.kind, backendAvailable)
-    },
-    options
+    normalized.executablePath,
+    normalized.version,
+    withBuilderReadOnlyConstraint(normalized.kind, withTerminal, options)
   );
   return {
     ...normalized,
@@ -381,6 +422,86 @@ export function resolvePreferredRuntimeInstallation(
   return sorted[0];
 }
 
+export function permissionModesForOar(
+  kind: OarRuntimeKind | 'cursor',
+  sessionCaps: SessionCapabilityDeclaration
+): CapabilitySupport {
+  const refused = sessionCaps.refusedSessionOptions ?? {};
+  let supportedModes: readonly ExecutionPermissionMode[];
+  if (kind === 'codex') {
+    supportedModes = [
+      'full-access',
+      ...(refused.nativePermissions === undefined && refused.launchArgs === undefined
+        ? (['auto'] as const)
+        : []),
+      'accept-edits',
+      'plan',
+      ...(refused.nativePermissions === undefined ? (['inherit'] as const) : [])
+    ];
+  } else if (kind === 'claude') {
+    supportedModes = [
+      'full-access',
+      ...(refused.launchArgs === undefined
+        ? ([
+            'auto',
+            'accept-edits',
+            ...(refused.disallowedTools === undefined ? (['plan'] as const) : [])
+          ] as const)
+        : [])
+    ];
+  } else {
+    supportedModes = ['full-access'];
+  }
+  return capability('supported', 'oar-permission-modes', {
+    supportedModes,
+    defaultMode: 'full-access'
+  });
+}
+
+export function manualCompactionForOar(
+  sessionCaps: SessionCapabilityDeclaration
+): CapabilitySupport {
+  const manual = sessionCaps.manualCompaction;
+  if (manual?.kind === 'supported') {
+    return capability('supported', 'oar-manual-compaction', { activeTurn: manual.activeTurn });
+  }
+  if (manual?.kind === 'unsupported') {
+    return capability('unsupported', 'compaction_unsupported', { reason: manual.reason });
+  }
+  return capability('unsupported', 'compaction_unsupported');
+}
+
+export function readSessionContextUsage(session: {
+  readonly contextUsage?: () => {
+    readonly value: {
+      readonly tokens: number | null;
+      readonly contextWindow: number | null;
+    } | null;
+  };
+}): {
+  readonly contextTokens?: number;
+  readonly contextWindow?: number;
+} | undefined {
+  if (typeof session.contextUsage !== 'function') return undefined;
+  try {
+    const value = session.contextUsage()?.value;
+    if (!value) return undefined;
+    const contextTokens =
+      typeof value.tokens === 'number' && Number.isFinite(value.tokens) ? value.tokens : undefined;
+    const contextWindow =
+      typeof value.contextWindow === 'number' && Number.isFinite(value.contextWindow)
+        ? value.contextWindow
+        : undefined;
+    if (contextTokens === undefined && contextWindow === undefined) return undefined;
+    return {
+      ...(contextTokens === undefined ? {} : { contextTokens }),
+      ...(contextWindow === undefined ? {} : { contextWindow })
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 function capabilitiesFromOar(
   kind: OarRuntimeKind | 'cursor',
   sessionCaps: SessionCapabilityDeclaration,
@@ -396,7 +517,9 @@ function capabilitiesFromOar(
       move: capability('unsupported', versionFailure.reasonCode, constraints),
       execution: capability('unsupported', versionFailure.reasonCode, constraints),
       approvals: capability('unsupported', 'oar_noninteractive_permissions'),
-      resources: capability('unsupported', versionFailure.reasonCode, constraints)
+      resources: capability('unsupported', versionFailure.reasonCode, constraints),
+      permissionModes: capability('unsupported', versionFailure.reasonCode, constraints),
+      manualCompaction: capability('unsupported', versionFailure.reasonCode, constraints)
     };
   }
 
@@ -408,7 +531,9 @@ function capabilitiesFromOar(
       move: capability('unsupported', 'pi_sdk_dependency_missing'),
       execution: capability('unsupported', 'pi_sdk_dependency_missing'),
       approvals: capability('unsupported', 'oar_noninteractive_permissions'),
-      resources: capability('unsupported', 'pi_sdk_dependency_missing')
+      resources: capability('unsupported', 'pi_sdk_dependency_missing'),
+      permissionModes: capability('unsupported', 'pi_sdk_dependency_missing'),
+      manualCompaction: capability('unsupported', 'pi_sdk_dependency_missing')
     };
   }
 
@@ -446,7 +571,9 @@ function capabilitiesFromOar(
     approvals: capability('unsupported', 'oar_noninteractive_permissions'),
     resources: hasMcpTransports
       ? capability('supported', 'oar_mcp_transports', resourceConstraints)
-      : capability('unsupported', 'oar_mcp_transports_unsupported')
+      : capability('unsupported', 'oar_mcp_transports_unsupported'),
+    permissionModes: permissionModesForOar(kind, sessionCaps),
+    manualCompaction: manualCompactionForOar(sessionCaps)
   };
 }
 

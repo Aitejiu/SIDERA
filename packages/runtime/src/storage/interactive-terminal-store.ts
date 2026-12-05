@@ -9,7 +9,7 @@ import type {
 } from '../contracts.js';
 import type { RuntimeDatabase } from '../store.js';
 
-export const RUNTIME_SCHEMA_VERSION = 14;
+export const RUNTIME_SCHEMA_VERSION = 15;
 
 export const interactiveTerminalMigrations: readonly ModuleMigration[] = [
   {
@@ -91,11 +91,29 @@ export const runtimeKindPreferenceMigrations: readonly ModuleMigration[] = [
   }
 ];
 
+export const runtimeTurnSnapshotMigrations: readonly ModuleMigration[] = [
+  {
+    id: '0015-runtime-turn-snapshots',
+    statements: [
+      `CREATE TABLE runtime_turn_snapshots (
+        execution_id TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        reason_code TEXT,
+        observed_at TEXT NOT NULL,
+        files_json TEXT NOT NULL,
+        more INTEGER NOT NULL DEFAULT 0,
+        truncated INTEGER NOT NULL DEFAULT 0
+      );`
+    ]
+  }
+];
+
 export const runtimeMigrations: readonly ModuleMigration[] = [
   ...baseRuntimeMigrations,
   ...interactiveTerminalMigrations,
   ...runtimeInterruptOperationMigrations,
-  ...runtimeKindPreferenceMigrations
+  ...runtimeKindPreferenceMigrations,
+  ...runtimeTurnSnapshotMigrations
 ];
 
 export type InteractiveTerminalOperationStatus = 'pending' | 'completed' | 'ambiguous';

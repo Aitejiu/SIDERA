@@ -2,12 +2,22 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
 import type { ChatModule } from '@workbench/chat';
 
-import { localRequestBoundaryError } from '../config.js';
+import { isLoopbackPeer, localRequestBoundaryError } from '../config.js';
+import {
+  LocalAppError,
+  discoverLocalApps,
+  openLocalTarget,
+  type DiscoverLocalAppsOptions,
+  type LocalAppExecutor
+} from '../local-apps.js';
 import {
   WorkspaceInspectorError,
+  browseWorkspaceDirectories,
   createWorkspaceAuthorizedRoots,
   inspectChatWorkspace,
-  readChatWorkspaceTree
+  inspectWorkspaceFilePreview,
+  readChatWorkspaceTree,
+  resolveChatAuthorizedTarget
 } from '../workspace-inspector.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -15,9 +25,11 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 export interface RegisterChatWorkspaceRoutesOptions {
   readonly projectRoots?: readonly string[];
   readonly defaultWorkspaceDirectory?: string;
+  readonly discoverLocalAppsOptions?: DiscoverLocalAppsOptions;
+  readonly localAppExecutor?: LocalAppExecutor;
 }
 
-function beginWorkspaceRequest(request: FastifyRequest, reply: FastifyReply): string | null {
+function assertLoopbackBoundary(request: FastifyRequest, reply: FastifyReply): boolean {
   const boundary = localRequestBoundaryError({
     hostname: request.hostname,
     origin: request.headers.origin,
@@ -25,11 +37,22 @@ function beginWorkspaceRequest(request: FastifyRequest, reply: FastifyReply): st
   });
   if (boundary !== null) {
     reply.code(403).send({ error: boundary.code, message: boundary.message });
-    return null;
+    return false;
   }
-
+  if (!isLoopbackPeer(request.ip)) {
+    reply.code(403).send({
+      error: 'forbidden_peer',
+      message: 'Requests are limited to a loopback client address.'
+    });
+    return false;
+  }
   reply.header('cache-control', 'no-store');
   reply.header('pragma', 'no-cache');
+  return true;
+}
+
+function beginWorkspaceRequest(request: FastifyRequest, reply: FastifyReply): string | null {
+  if (!assertLoopbackBoundary(request, reply)) return null;
 
   const chatId = (request.params as { chatId?: unknown }).chatId;
   if (typeof chatId !== 'string' || !UUID.test(chatId)) {
@@ -52,6 +75,64 @@ export function registerChatWorkspaceRoutes(
     projectRoots: options.projectRoots,
     defaultWorkspaceDirectory: options.defaultWorkspaceDirectory
   });
+
+  app.get(
+    '/api/workspace-directories',
+    { exposeHeadRoute: false },
+    async (request, reply) => {
+      if (!assertLoopbackBoundary(request, reply)) return;
+
+      const query = (request.query ?? {}) as Record<string, unknown>;
+      for (const key of Object.keys(query)) {
+        if (key !== 'path') {
+          return reply.code(400).send({
+            error: 'invalid_request',
+            message: `Query contains unknown parameter '${key}'.`
+          });
+        }
+      }
+      if (query.path !== undefined && typeof query.path !== 'string') {
+        return reply.code(400).send({
+          error: 'invalid_request',
+          message: "'path' must be a string."
+        });
+      }
+
+      try {
+        return {
+          data: browseWorkspaceDirectories(query.path, authorizedRoots)
+        };
+      } catch (error) {
+        if (error instanceof WorkspaceInspectorError) {
+          return reply.code(error.status).send({
+            error: error.code,
+            message: error.message
+          });
+        }
+        throw error;
+      }
+    }
+  );
+
+  app.get(
+    '/api/local-apps',
+    { exposeHeadRoute: false },
+    async (request, reply) => {
+      if (!assertLoopbackBoundary(request, reply)) return;
+      const query = (request.query ?? {}) as Record<string, unknown>;
+      if (Object.keys(query).length > 0) {
+        return reply.code(400).send({
+          error: 'invalid_request',
+          message: 'Local apps discovery does not accept query parameters.'
+        });
+      }
+      return {
+        data: {
+          apps: discoverLocalApps(options.discoverLocalAppsOptions)
+        }
+      };
+    }
+  );
 
   app.get(
     '/api/chats/:chatId/workspace',
@@ -102,6 +183,147 @@ export function registerChatWorkspaceRoutes(
         return {
           data: await readChatWorkspaceTree(chat.service, chatId, rawPath, authorizedRoots)
         };
+      } catch (error) {
+        if (error instanceof WorkspaceInspectorError) {
+          return reply.code(error.status).send({
+            error: error.code,
+            message: error.message
+          });
+        }
+        throw error;
+      }
+    }
+  );
+
+  app.post(
+    '/api/chats/:chatId/workspace/open-local',
+    async (request, reply) => {
+      const chatId = beginWorkspaceRequest(request, reply);
+      if (chatId === null) return;
+
+      const body = request.body;
+      if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+        return reply.code(400).send({
+          error: 'invalid_request',
+          message: 'Request body must be a JSON object.'
+        });
+      }
+      const record = body as Record<string, unknown>;
+      for (const key of Object.keys(record)) {
+        if (key !== 'relativePath' && key !== 'line' && key !== 'appId') {
+          return reply.code(400).send({
+            error: 'invalid_request',
+            message: `Request contains unknown field '${key}'.`
+          });
+        }
+      }
+      if (record.relativePath !== undefined && typeof record.relativePath !== 'string') {
+        return reply.code(400).send({
+          error: 'invalid_request',
+          message: "'relativePath' must be a string."
+        });
+      }
+      if (
+        record.line !== undefined &&
+        (typeof record.line !== 'number' || !Number.isInteger(record.line) || record.line < 1)
+      ) {
+        return reply.code(400).send({
+          error: 'invalid_request',
+          message: "'line' must be a positive integer."
+        });
+      }
+      if (
+        record.appId !== undefined &&
+        (typeof record.appId !== 'string' || record.appId.trim() === '')
+      ) {
+        return reply.code(400).send({
+          error: 'invalid_request',
+          message: "'appId' must be a non-empty string."
+        });
+      }
+
+      try {
+        const target = await resolveChatAuthorizedTarget(
+          chat.service,
+          chatId,
+          record.relativePath as string | undefined,
+          authorizedRoots,
+          { requireFile: false }
+        );
+        const result = await openLocalTarget({
+          targetPath: target.targetPath,
+          isDirectory: target.isDirectory,
+          ...(record.appId === undefined ? {} : { appId: record.appId as string }),
+          ...(record.line === undefined ? {} : { line: record.line as number }),
+          ...(options.discoverLocalAppsOptions === undefined
+            ? {}
+            : { discoverOptions: options.discoverLocalAppsOptions }),
+          ...(options.localAppExecutor === undefined ? {} : { executor: options.localAppExecutor })
+        });
+        return { data: result };
+      } catch (error) {
+        if (error instanceof WorkspaceInspectorError || error instanceof LocalAppError) {
+          return reply.code(error.status).send({
+            error: error.code,
+            message: error.message
+          });
+        }
+        throw error;
+      }
+    }
+  );
+
+  app.get(
+    '/api/chats/:chatId/workspace/file-preview',
+    { exposeHeadRoute: false },
+    async (request, reply) => {
+      const chatId = beginWorkspaceRequest(request, reply);
+      if (chatId === null) return;
+
+      const query = (request.query ?? {}) as Record<string, unknown>;
+      for (const key of Object.keys(query)) {
+        if (key !== 'path') {
+          return reply.code(400).send({
+            error: 'invalid_request',
+            message: `Query contains unknown parameter '${key}'.`
+          });
+        }
+      }
+      if (typeof query.path !== 'string' || query.path === '') {
+        return reply.code(400).send({
+          error: 'workspace_path_invalid',
+          message: "'path' query parameter is required."
+        });
+      }
+
+      try {
+        const preview = await inspectWorkspaceFilePreview(
+          chat.service,
+          chatId,
+          query.path,
+          authorizedRoots
+        );
+        reply.header('x-content-type-options', 'nosniff');
+        if (preview.kind === 'image') {
+          reply.header(
+            'content-security-policy',
+            "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+          );
+          reply.type(preview.contentType);
+          return reply.send(preview.content);
+        }
+
+        const accept =
+          typeof request.headers.accept === 'string' ? request.headers.accept.toLowerCase() : '';
+        if (accept.includes('text/plain') && !accept.includes('application/json')) {
+          reply.header(
+            'content-security-policy',
+            "default-src 'none'; sandbox"
+          );
+          reply.type('text/plain; charset=utf-8');
+          return reply.send(preview.content);
+        }
+        return { data: preview };
       } catch (error) {
         if (error instanceof WorkspaceInspectorError) {
           return reply.code(error.status).send({

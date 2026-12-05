@@ -137,11 +137,34 @@ export interface McpPin {
  */
 export type RuntimeAuthSource = 'native_current' | 'workbench_credential';
 export type ExecutionPermissionProfile = 'standard' | 'builder_readonly';
+export type ExecutionPermissionMode =
+  | 'full-access'
+  | 'auto'
+  | 'accept-edits'
+  | 'plan'
+  | 'inherit';
+
+export const EXECUTION_PERMISSION_MODES: readonly ExecutionPermissionMode[] = [
+  'full-access',
+  'auto',
+  'accept-edits',
+  'plan',
+  'inherit'
+];
+
+export function isExecutionPermissionMode(value: unknown): value is ExecutionPermissionMode {
+  return (
+    typeof value === 'string' &&
+    (EXECUTION_PERMISSION_MODES as readonly string[]).includes(value)
+  );
+}
 
 export interface ResolvedExecutionSettings {
   readonly roleRevision: number;
   /** Explicit execution permission profile; omitted equates to 'standard'. */
   readonly permissionProfile?: ExecutionPermissionProfile;
+  /** Explicit execution permission mode; omitted equates to 'full-access'. */
+  readonly permissionMode?: ExecutionPermissionMode;
   /** New explicit discriminator; omitted keeps legacy credentialIds semantics. */
   readonly authSource?: RuntimeAuthSource;
   readonly runtimeConfigRevision?: number;
@@ -265,6 +288,41 @@ export type ExecutionTurnSnapshot =
       readonly status: 'pending' | 'unavailable' | 'unsupported';
       readonly reasonCode: ExecutionTurnSnapshotReason;
     };
+
+export interface ExecutionTurnChangesSummaryFile {
+  readonly file: string;
+  readonly status: ExecutionTurnSnapshotFileStatus;
+  readonly additions: number;
+  readonly deletions: number;
+}
+
+export interface ExecutionTurnChangesSummary {
+  readonly fileCount: number;
+  readonly additions: number;
+  readonly deletions: number;
+  readonly more: boolean;
+  readonly truncated: boolean;
+  readonly files: readonly ExecutionTurnChangesSummaryFile[];
+}
+
+export interface RuntimeCompactionRequest {
+  readonly runtimeId: Uuid;
+  readonly workspaceDirectory: string;
+  readonly nativeSessionRef: NativeSessionRef;
+  readonly settings: ResolvedExecutionSettings;
+  readonly operationId: Uuid;
+}
+
+export interface RuntimeCompactionReceipt {
+  readonly contractVersion: WorkbenchContractVersion;
+  readonly operationId: Uuid;
+  readonly status: 'completed';
+  readonly nativeSessionRef: NativeSessionRef;
+  readonly contextUsage?: {
+    readonly contextTokens?: number;
+    readonly contextWindow?: number;
+  };
+}
 
 export type ExecutionEventKind =
   | 'status'
@@ -646,6 +704,7 @@ export type RuntimeAuthorizedAction =
   | 'execution.move'
   | 'execution.recover'
   | 'execution.turn-snapshot'
+  | 'execution.compact'
   | 'session.permissions.get'
   | 'session.permissions.update'
   | 'model.inspect'
@@ -803,6 +862,7 @@ export interface RuntimePreparationResourceSnapshot {
   readonly workspaceDirectory?: string;
   readonly authSource?: RuntimeAuthSource;
   readonly permissionProfile?: ExecutionPermissionProfile;
+  readonly permissionMode?: ExecutionPermissionMode;
   readonly instructions?: readonly string[];
   readonly modelCredential?: {
     readonly credentialId: Uuid;
@@ -872,6 +932,7 @@ export interface RuntimeNativeSessionService {
     request: RuntimeSessionPermissionUpdate
   ): Promise<RuntimeSessionPermissionReceipt>;
   getPreparationResources(preparationId: Uuid): Promise<RuntimePreparationResources>;
+  compactSession?(request: RuntimeCompactionRequest): Promise<RuntimeCompactionReceipt>;
   dispose(): Promise<void>;
 }
 

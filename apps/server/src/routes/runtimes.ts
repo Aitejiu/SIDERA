@@ -734,6 +734,14 @@ export function runtimeErrorStatus(error: RuntimeModuleError): number {
     case 'builder_turn_busy':
     case 'builder_readonly_unsupported':
     case 'builder_readonly_resources_disallowed':
+    case 'permission_mode_unsupported':
+    case 'compaction_unsupported':
+    case 'compaction_rejected':
+    case 'compaction_aborted':
+    case 'compaction_failed':
+    case 'compaction_timeout':
+    case 'compaction_unconfirmed':
+    case 'session_runtime_mismatch':
       return 409;
     default:
       return 503;

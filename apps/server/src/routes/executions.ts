@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 
 import {
   RuntimeModuleError,
+  isExecutionPermissionMode,
   type ResolvedExecutionSettings,
   type RuntimeExecutionRequest,
   type RuntimeModule
@@ -84,6 +85,16 @@ function settingsFrom(value: unknown): ResolvedExecutionSettings {
     throw new RuntimeModuleError(
       'runtime_unavailable',
       "'settings.permissionProfile' must be 'standard' or 'builder_readonly'.",
+      'invalid_request'
+    );
+  }
+  if (
+    settings.permissionMode !== undefined &&
+    !isExecutionPermissionMode(settings.permissionMode)
+  ) {
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      "'settings.permissionMode' must be one of 'full-access', 'auto', 'accept-edits', 'plan', or 'inherit'.",
       'invalid_request'
     );
   }

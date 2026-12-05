@@ -10,7 +10,12 @@ import {
   MAX_ATTACHMENT_BYTES,
   contentTypeForFilename
 } from '@workbench/chat';
-import type { ModelSelection, ThinkingSelection } from '@workbench/runtime';
+import {
+  isExecutionPermissionMode,
+  type ExecutionPermissionMode,
+  type ModelSelection,
+  type ThinkingSelection
+} from '@workbench/runtime';
 
 import { localRequestBoundaryError } from '../config.js';
 
@@ -90,6 +95,28 @@ function thinking(value: unknown): ThinkingSelection | null | undefined {
   assertKeys(raw, ['variant']);
   return { variant: string(raw.variant, 'thinking.variant') };
 }
+function permissionMode(
+  value: unknown,
+  allowNull: false
+): ExecutionPermissionMode | undefined;
+function permissionMode(
+  value: unknown,
+  allowNull: true
+): ExecutionPermissionMode | null | undefined;
+function permissionMode(
+  value: unknown,
+  allowNull: boolean
+): ExecutionPermissionMode | null | undefined {
+  if (value === undefined) return undefined;
+  if (allowNull && value === null) return null;
+  if (!isExecutionPermissionMode(value)) {
+    throw new ChatModuleError(
+      'invalid_request',
+      "'permissionMode' must be one of 'full-access', 'auto', 'accept-edits', 'plan', or 'inherit'."
+    );
+  }
+  return value;
+}
 
 export function chatErrorStatus(error: ChatModuleError): number {
   if (error.reasonCode === 'attachment_too_large') return 413;
@@ -146,13 +173,15 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
 
   app.post('/api/chats', async (request, reply) => {
     const body = bodyObject(request.body);
-    assertKeys(body, ['roleId', 'directory', 'title']);
+    assertKeys(body, ['roleId', 'directory', 'title', 'permissionMode']);
+    const initialPermissionMode = permissionMode(body.permissionMode, false);
     const created = await service.create({
       roleId: string(body.roleId, 'roleId'),
       ...(body.directory === undefined
         ? {}
         : { directory: string(body.directory, 'directory') }),
-      ...(body.title === undefined ? {} : { title: string(body.title, 'title') })
+      ...(body.title === undefined ? {} : { title: string(body.title, 'title') }),
+      ...(initialPermissionMode === undefined ? {} : { permissionMode: initialPermissionMode })
     });
     reply.code(201);
     return { data: created };
@@ -507,16 +536,30 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
 
   app.put('/api/chats/:chatId/settings', async (request) => {
     const body = bodyObject(request.body);
-    assertKeys(body, ['expectedRevision', 'model', 'thinking']);
+    assertKeys(body, ['expectedRevision', 'model', 'thinking', 'permissionMode']);
     const update: ChatSettingsUpdate = {
       expectedRevision: revision(body.expectedRevision),
       ...(body.model === undefined ? {} : { model: model(body.model) }),
-      ...(body.thinking === undefined ? {} : { thinking: thinking(body.thinking) })
+      ...(body.thinking === undefined ? {} : { thinking: thinking(body.thinking) }),
+      ...(body.permissionMode === undefined
+        ? {}
+        : { permissionMode: permissionMode(body.permissionMode, true) })
     };
     return {
       data: await service.updateSettings(
         string((request.params as { chatId?: string }).chatId, 'chatId'),
         update
+      )
+    };
+  });
+
+  app.post('/api/chats/:chatId/compact', async (request) => {
+    const body = bodyObject(request.body);
+    assertKeys(body, ['operationId']);
+    return {
+      data: await service.compact(
+        uuid((request.params as { chatId?: string }).chatId, 'chatId'),
+        { operationId: uuid(body.operationId, 'operationId') }
       )
     };
   });

@@ -1,5 +1,6 @@
 import {
   ChatModuleError,
+  type ChatCompactReceipt,
   type ChatCreateRequest,
   type ChatInputReceipt,
   type ChatInputRequest,
@@ -90,6 +91,9 @@ class UnavailableChatService implements ChatService {
     throw this.#unavailable();
   }
   async updateSettings(): Promise<ChatSummary> {
+    throw this.#unavailable();
+  }
+  async compact(): Promise<ChatCompactReceipt> {
     throw this.#unavailable();
   }
   async records(): Promise<ChatRecordsPage> {

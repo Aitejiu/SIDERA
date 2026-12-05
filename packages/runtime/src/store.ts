@@ -1,5 +1,7 @@
 import {
   WORKBENCH_CONTRACT_VERSION,
+  type ExecutionTurnSnapshotFile,
+  type ExecutionTurnSnapshotReason,
   type ModelSelection,
   type RuntimeInstallation,
   type RuntimeNativeHistoricalUsageInfo,
@@ -3302,6 +3304,105 @@ export class RuntimeStore {
       createdAt: string(row.created_at),
       updatedAt: string(row.updated_at)
     };
+  }
+
+  saveTurnSnapshot(input: {
+    readonly executionId: string;
+    readonly status: 'ready' | 'unavailable';
+    readonly reasonCode?: ExecutionTurnSnapshotReason;
+    readonly observedAt: string;
+    readonly files: readonly ExecutionTurnSnapshotFile[];
+    readonly more: boolean;
+    readonly truncated: boolean;
+  }): void {
+    if (!this.#tableExists('runtime_turn_snapshots')) return;
+    this.#db
+      .prepare(
+        `INSERT INTO runtime_turn_snapshots
+         (execution_id, status, reason_code, observed_at, files_json, more, truncated)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(execution_id) DO UPDATE SET
+           status = excluded.status,
+           reason_code = excluded.reason_code,
+           observed_at = excluded.observed_at,
+           files_json = excluded.files_json,
+           more = excluded.more,
+           truncated = excluded.truncated`
+      )
+      .run(
+        input.executionId,
+        input.status,
+        input.reasonCode ?? null,
+        input.observedAt,
+        JSON.stringify(input.files),
+        input.more ? 1 : 0,
+        input.truncated ? 1 : 0
+      );
+  }
+
+  getTurnSnapshot(executionId: string): {
+    readonly executionId: string;
+    readonly status: 'ready' | 'unavailable';
+    readonly reasonCode?: ExecutionTurnSnapshotReason;
+    readonly observedAt: string;
+    readonly files: readonly ExecutionTurnSnapshotFile[];
+    readonly more: boolean;
+    readonly truncated: boolean;
+  } | undefined {
+    if (!this.#tableExists('runtime_turn_snapshots')) return undefined;
+    const row = this.#db
+      .prepare('SELECT * FROM runtime_turn_snapshots WHERE execution_id = ?')
+      .get(executionId);
+    if (!row) return undefined;
+    const value = record(row);
+    const status = value.status === 'unavailable' ? 'unavailable' : 'ready';
+    let files: ExecutionTurnSnapshotFile[] = [];
+    try {
+      const parsed: unknown = JSON.parse(string(value.files_json));
+      if (Array.isArray(parsed)) {
+        files = parsed as ExecutionTurnSnapshotFile[];
+      }
+    } catch {
+      files = [];
+    }
+    return {
+      executionId: string(value.execution_id),
+      status,
+      ...(value.reason_code === null || value.reason_code === undefined
+        ? {}
+        : { reasonCode: string(value.reason_code) as ExecutionTurnSnapshotReason }),
+      observedAt: string(value.observed_at),
+      files,
+      more: number(value.more) === 1,
+      truncated: number(value.truncated) === 1
+    };
+  }
+
+  tryAcquireCompactionClaim(nativeSessionId: string, operationId: string, now: string): boolean {
+    return this.#db.transaction(() => {
+      if (this.#hasActiveExecutionForSession(nativeSessionId)) return false;
+      if (this.#hasPendingMove(nativeSessionId)) return false;
+      const existing = this.#db
+        .prepare('SELECT claim_id FROM runtime_session_claims WHERE native_session_id = ?')
+        .get(nativeSessionId);
+      if (existing !== undefined) return false;
+      this.#db
+        .prepare(
+          `INSERT INTO runtime_session_claims
+           (native_session_id, claim_id, kind, created_at) VALUES (?, ?, 'compaction', ?)`
+        )
+        .run(nativeSessionId, operationId, now);
+      return true;
+    })();
+  }
+
+  releaseCompactionClaim(nativeSessionId: string, operationId: string): void {
+    this.#db
+      .prepare(
+        `DELETE FROM runtime_session_claims
+         WHERE native_session_id = ? AND claim_id = ? AND kind = 'compaction'`
+      )
+      .run(nativeSessionId, operationId);
   }
 }
 

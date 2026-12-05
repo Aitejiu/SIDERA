@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
 import type {
+  ExecutionPermissionMode,
   McpDefinitionRead,
   McpPin,
   ModelSelection,
@@ -9,7 +10,11 @@ import type {
   SkillPackageManifest,
   ThinkingSelection
 } from '@workbench/runtime';
-import { validateMcpDefinition, validateSkillPackage } from '@workbench/runtime';
+import {
+  isExecutionPermissionMode,
+  validateMcpDefinition,
+  validateSkillPackage
+} from '@workbench/runtime';
 
 import {
   CatalogModuleError,
@@ -84,6 +89,7 @@ const ROLE_DRAFT_KEYS = [
   'runtimeConfigId',
   'model',
   'thinking',
+  'permissionMode',
   'resources'
 ] as const;
 const RUNTIME_CONFIG_DRAFT_KEYS = [
@@ -102,12 +108,22 @@ const CREDENTIAL_PROVIDER_ID_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
 
 const RESOURCE_KINDS = new Set<ResourceKind>(['skill', 'mcp', 'integration', 'memory']);
 
+function readPermissionMode(value: unknown, field: string): ExecutionPermissionMode {
+  if (isExecutionPermissionMode(value)) return value;
+  invalid(
+    `'${field}' must be one of 'full-access', 'auto', 'accept-edits', 'plan', or 'inherit'.`,
+    { field }
+  );
+}
+
 interface EffectiveRole {
   readonly runtimeConfig?: RuntimeConfigRecord;
   readonly model?: ModelSelection;
   readonly thinking?: ThinkingSelection;
+  readonly permissionMode?: ExecutionPermissionMode;
   readonly modelSource: string;
   readonly thinkingSource: string;
+  readonly permissionModeSource?: string;
   readonly skills: readonly SkillPin[];
   readonly mcp: readonly McpPin[];
   readonly missing: readonly string[];
@@ -255,6 +271,7 @@ export class SqliteCatalogService implements CatalogService {
     runtimeConfigId?: string;
     model?: ModelSelection;
     thinking?: ThinkingSelection;
+    permissionMode?: ExecutionPermissionMode;
     resources: readonly ResourceRef[];
   } {
     const record = readObject(draft, 'role', ROLE_DRAFT_KEYS);
@@ -299,6 +316,11 @@ export class SqliteCatalogService implements CatalogService {
         ? undefined
         : readThinking(record.thinking, 'thinking')
       : current?.thinking;
+    const permissionMode = has(record, 'permissionMode')
+      ? record.permissionMode === null
+        ? undefined
+        : readPermissionMode(record.permissionMode, 'permissionMode')
+      : current?.permissionMode;
 
     let resources = current?.resources ?? [];
     if (has(record, 'resources')) {
@@ -334,6 +356,7 @@ export class SqliteCatalogService implements CatalogService {
       ...(runtimeConfigId === undefined ? {} : { runtimeConfigId }),
       ...(model === undefined ? {} : { model }),
       ...(thinking === undefined ? {} : { thinking }),
+      ...(permissionMode === undefined ? {} : { permissionMode }),
       resources
     };
   }
@@ -352,6 +375,7 @@ export class SqliteCatalogService implements CatalogService {
       ...(role.runtimeConfigId === undefined ? {} : { runtimeConfigId: role.runtimeConfigId }),
       ...(role.model === undefined ? {} : { model: role.model }),
       ...(role.thinking === undefined ? {} : { thinking: role.thinking }),
+      ...(role.permissionMode === undefined ? {} : { permissionMode: role.permissionMode }),
       resources: role.resources,
       missing: effective.missing,
       runnable: effective.missing.length === 0
@@ -360,8 +384,16 @@ export class SqliteCatalogService implements CatalogService {
 
   #effectiveRole(
     role: RoleRecord,
-    control?: { model?: ModelSelection; thinking?: ThinkingSelection },
-    overrides?: { model?: ModelSelection; thinking?: ThinkingSelection }
+    control?: {
+      model?: ModelSelection;
+      thinking?: ThinkingSelection;
+      permissionMode?: ExecutionPermissionMode;
+    },
+    overrides?: {
+      model?: ModelSelection;
+      thinking?: ThinkingSelection;
+      permissionMode?: ExecutionPermissionMode;
+    }
   ): EffectiveRole {
     const missing: string[] = [];
     if (role.name.trim() === '') missing.push('name');
@@ -392,6 +424,13 @@ export class SqliteCatalogService implements CatalogService {
       role.thinking,
       runtimeConfig?.thinking,
       nativeDefaults?.thinking
+    );
+    const permissionModeChoice = this.#pick(
+      control?.permissionMode,
+      overrides?.permissionMode,
+      role.permissionMode,
+      undefined,
+      undefined
     );
 
     if (runtimeConfig?.runtimeId === undefined) {
@@ -461,6 +500,12 @@ export class SqliteCatalogService implements CatalogService {
       ...(runtimeConfig === undefined ? {} : { runtimeConfig }),
       ...(model === undefined ? {} : { model }),
       ...(thinkingChoice.value === undefined ? {} : { thinking: thinkingChoice.value }),
+      ...(permissionModeChoice.value === undefined
+        ? {}
+        : {
+            permissionMode: permissionModeChoice.value,
+            permissionModeSource: permissionModeChoice.source
+          }),
       modelSource: modelChoice.source,
       thinkingSource: thinkingChoice.source,
       skills,
@@ -1287,6 +1332,9 @@ export class SqliteCatalogService implements CatalogService {
       scopeId: roleId,
       ...(effective.model === undefined ? {} : { model: effective.model }),
       ...(effective.thinking === undefined ? {} : { thinking: effective.thinking }),
+      ...(effective.permissionMode === undefined
+        ? {}
+        : { permissionMode: effective.permissionMode }),
       instructions: role.instructions.trim() === '' ? [] : [role.instructions],
       skills: effective.skills,
       mcp: effective.mcp,
@@ -1308,7 +1356,10 @@ export class SqliteCatalogService implements CatalogService {
       settings,
       fieldSources: {
         model: effective.modelSource,
-        thinking: effective.thinkingSource
+        thinking: effective.thinkingSource,
+        ...(effective.permissionModeSource === undefined
+          ? {}
+          : { permissionMode: effective.permissionModeSource })
       }
     });
 
@@ -1331,6 +1382,9 @@ export class SqliteCatalogService implements CatalogService {
       fieldSources: {
         model: effective.modelSource,
         thinking: effective.thinkingSource,
+        ...(effective.permissionModeSource === undefined
+          ? {}
+          : { permissionMode: effective.permissionModeSource }),
         instructions: 'role',
         skills: 'role',
         mcp: 'role'
@@ -1343,10 +1397,14 @@ export class SqliteCatalogService implements CatalogService {
   #readSelection(
     value: unknown,
     field: string
-  ): { model?: ModelSelection; thinking?: ThinkingSelection } {
+  ): {
+    model?: ModelSelection;
+    thinking?: ThinkingSelection;
+    permissionMode?: ExecutionPermissionMode;
+  } {
     if (!isRecord(value)) invalid(`'${field}' must be an object.`, { field });
     for (const key of Object.keys(value)) {
-      if (key !== 'model' && key !== 'thinking') {
+      if (key !== 'model' && key !== 'thinking' && key !== 'permissionMode') {
         invalid(`'${field}' contains unknown field '${key}'.`, { field });
       }
     }
@@ -1354,7 +1412,10 @@ export class SqliteCatalogService implements CatalogService {
       ...(value.model === undefined ? {} : { model: readModel(value.model, `${field}.model`) }),
       ...(value.thinking === undefined
         ? {}
-        : { thinking: readThinking(value.thinking, `${field}.thinking`) })
+        : { thinking: readThinking(value.thinking, `${field}.thinking`) }),
+      ...(value.permissionMode === undefined
+        ? {}
+        : { permissionMode: readPermissionMode(value.permissionMode, `${field}.permissionMode`) })
     };
   }
 

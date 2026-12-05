@@ -1,7 +1,9 @@
-import type {
-  RuntimeAuthSource,
-  ModelSelection,
-  ThinkingSelection
+import {
+  isExecutionPermissionMode,
+  type ExecutionPermissionMode,
+  type RuntimeAuthSource,
+  type ModelSelection,
+  type ThinkingSelection
 } from '@workbench/runtime';
 
 import type {
@@ -33,6 +35,7 @@ export interface RoleFields {
   readonly runtimeConfigId?: string;
   readonly model?: ModelSelection;
   readonly thinking?: ThinkingSelection;
+  readonly permissionMode?: ExecutionPermissionMode;
   readonly resources: readonly ResourceRef[];
 }
 
@@ -150,6 +153,9 @@ function roleFromRow(row: JoinedRow): RoleRecord {
     ...(row.thinking_json === null || row.thinking_json === undefined
       ? {}
       : { thinking: parseJson<ThinkingSelection | undefined>(row.thinking_json, undefined) }),
+    ...(isExecutionPermissionMode(row.permission_mode)
+      ? { permissionMode: row.permission_mode }
+      : {}),
     resources: parseJson<ResourceRef[]>(row.resources_json, []),
     createdAt: String(row.head_created_at),
     updatedAt: String(row.head_updated_at),
@@ -313,8 +319,8 @@ export class CatalogStore {
         .prepare(
           `INSERT INTO catalog_role_revisions
            (role_id, revision, name, description, instructions, runtime_config_id,
-            model_json, thinking_json, resources_json, created_at)
-           VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`
+            model_json, thinking_json, permission_mode, resources_json, created_at)
+           VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           roleId,
@@ -324,6 +330,7 @@ export class CatalogStore {
           fields.runtimeConfigId ?? null,
           fields.model === undefined ? null : JSON.stringify(fields.model),
           fields.thinking === undefined ? null : JSON.stringify(fields.thinking),
+          fields.permissionMode ?? null,
           JSON.stringify(fields.resources),
           now
         );
@@ -347,8 +354,8 @@ export class CatalogStore {
         .prepare(
           `INSERT INTO catalog_role_revisions
            (role_id, revision, name, description, instructions, runtime_config_id,
-            model_json, thinking_json, resources_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            model_json, thinking_json, permission_mode, resources_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           roleId,
@@ -359,6 +366,7 @@ export class CatalogStore {
           fields.runtimeConfigId ?? null,
           fields.model === undefined ? null : JSON.stringify(fields.model),
           fields.thinking === undefined ? null : JSON.stringify(fields.thinking),
+          fields.permissionMode ?? null,
           JSON.stringify(fields.resources),
           now
         );

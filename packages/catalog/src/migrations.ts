@@ -1,6 +1,6 @@
 import type { ModuleMigration } from './contracts.js';
 
-export const CATALOG_SCHEMA_VERSION = 4;
+export const CATALOG_SCHEMA_VERSION = 5;
 
 export const catalogMigrations: readonly ModuleMigration[] = [
   {
@@ -118,5 +118,9 @@ export const catalogMigrations: readonly ModuleMigration[] = [
       `ALTER TABLE catalog_credentials ADD COLUMN provider_id TEXT;`,
       `ALTER TABLE catalog_credential_revisions ADD COLUMN provider_id TEXT;`
     ]
+  },
+  {
+    id: '0005-role-permission-mode',
+    statements: [`ALTER TABLE catalog_role_revisions ADD COLUMN permission_mode TEXT;`]
   }
 ];

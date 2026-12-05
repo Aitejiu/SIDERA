@@ -3,12 +3,16 @@ import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
+import { isExecutionPermissionMode } from '@workbench/runtime';
+
 import type {
   ChatCatalogPort,
   ChatApprovalReplyReceipt,
   ChatApprovalReplyRequest,
   ChatAttachmentUpload,
   ChatAttachmentView,
+  ChatCompactReceipt,
+  ChatCompactRequest,
   ChatContextRestartReceipt,
   ChatContextRestartRequest,
   ChatCreateRequest,
@@ -266,14 +270,32 @@ function mergeSettings(
   current: ChatSettingsOverrides,
   update: ChatSettingsUpdate
 ): ChatSettingsOverrides {
-  const next: { model?: ChatSettingsOverrides['model']; thinking?: ChatSettingsOverrides['thinking'] } = {
+  const next: {
+    model?: ChatSettingsOverrides['model'];
+    thinking?: ChatSettingsOverrides['thinking'];
+    permissionMode?: ChatSettingsOverrides['permissionMode'];
+  } = {
     ...current
   };
   if (update.model === null) delete next.model;
   else if (update.model !== undefined) next.model = update.model;
   if (update.thinking === null) delete next.thinking;
   else if (update.thinking !== undefined) next.thinking = update.thinking;
+  if (update.permissionMode === null) delete next.permissionMode;
+  else if (update.permissionMode !== undefined) next.permissionMode = update.permissionMode;
   return next;
+}
+
+function assertValidPermissionMode(value: unknown, allowNull = false): void {
+  if (value === undefined) return;
+  if (allowNull && value === null) return;
+  if (!isExecutionPermissionMode(value)) {
+    throw new ChatModuleError(
+      'invalid_request',
+      "'permissionMode' must be one of 'full-access', 'auto', 'accept-edits', 'plan', or 'inherit'.",
+      'invalid_request'
+    );
+  }
 }
 /** A root is eligible only if it can be inserted as one literal `/cd` argument. */
 function directorySuggestionText(value: string): string | undefined {
@@ -340,6 +362,7 @@ export class ChatServiceImpl implements ChatService {
   readonly #tasks = new Set<Promise<unknown>>();
   readonly #advancing = new Set<string>();
   readonly #interrupting = new Set<string>();
+  readonly #compactingChats = new Set<string>();
   /** Original turns present at service construction; consumed at most once. */
   readonly #startupReconcile = new Map<
     string,
@@ -403,9 +426,12 @@ export class ChatServiceImpl implements ChatService {
   async create(request: ChatCreateRequest): Promise<ChatSummary> {
     this.#assertOpen();
     assertUuid(request.roleId, 'roleId');
+    assertValidPermissionMode(request.permissionMode, false);
     const role = await this.#catalog.getRole({ roleId: request.roleId });
     this.#assertOpen();
     const directory = request.directory === undefined ? undefined : assertDirectory(request.directory);
+    const initialSettings: ChatSettingsOverrides =
+      request.permissionMode === undefined ? {} : { permissionMode: request.permissionMode };
     const now = this.#now();
     const chatId = this.#idFactory();
     const row = this.#store.createChat({
@@ -413,7 +439,7 @@ export class ChatServiceImpl implements ChatService {
       roleId: role.roleId,
       title: request.title?.trim() || role.name || 'Untitled chat',
       ...(directory === undefined ? {} : { directory }),
-      settings: {},
+      settings: initialSettings,
       now
     });
     await this.#appendRecord(chatId, 'chat.created', {
@@ -2768,6 +2794,8 @@ export class ChatServiceImpl implements ChatService {
 
   async updateSettings(chatId: string, request: ChatSettingsUpdate): Promise<ChatSummary> {
     this.#assertOpen();
+    assertUuid(chatId, 'chatId');
+    assertValidPermissionMode(request.permissionMode, true);
     const chat = this.#chat(chatId);
     if (chat.status === 'archived') {
       throw new ChatModuleError('chat_archived', 'Archived chats are read-only.', 'chat_archived');
@@ -2777,6 +2805,148 @@ export class ChatServiceImpl implements ChatService {
     if (!row) throw new ChatModuleError('revision_conflict', 'Chat revision changed.', 'revision_conflict');
     await this.#appendRecord(chatId, 'chat.settings', { settings, revision: row.revision });
     return toChatSummary(row);
+  }
+
+  async compact(chatId: string, request: ChatCompactRequest): Promise<ChatCompactReceipt> {
+    this.#assertOpen();
+    assertUuid(chatId, 'chatId');
+    assertUuid(request.operationId, 'operationId');
+    const requestHash = hash({ action: 'compact', chatId });
+    const begin = this.#store.tryBeginCompact({
+      chatId,
+      operationId: request.operationId,
+      requestHash
+    });
+    if (begin.status === 'existing') {
+      if (
+        begin.control.chatId !== chatId ||
+        begin.control.kind !== 'compact' ||
+        begin.control.requestHash !== requestHash
+      ) {
+        throw new ChatModuleError(
+          'operation_conflict',
+          'The compact operation id was already used.',
+          'operation_conflict'
+        );
+      }
+      if (begin.control.status === 'completed' && begin.control.receiptJson !== undefined) {
+        return JSON.parse(begin.control.receiptJson) as ChatCompactReceipt;
+      }
+      throw new ChatModuleError(
+        'chat_busy',
+        'A context compaction is already in progress for this chat.',
+        'chat_busy'
+      );
+    }
+    if (begin.status !== 'acquired') {
+      switch (begin.status) {
+        case 'missing':
+          throw new ChatModuleError('chat_not_found', 'The chat was not found.', 'chat_not_found');
+        case 'archived':
+          throw new ChatModuleError('chat_archived', 'Archived chats are read-only.', 'chat_archived');
+        case 'busy':
+          throw new ChatModuleError(
+            'chat_busy',
+            'Wait for the active turn or compaction to finish before compacting.',
+            'chat_busy'
+          );
+        case 'no_session':
+          throw new ChatModuleError(
+            'chat_not_runnable',
+            'Start a turn before compacting the session context.',
+            'native_session_missing'
+          );
+      }
+    }
+
+    const chat = begin.chat;
+    this.#compactingChats.add(chatId);
+    try {
+      if (typeof this.#runtime.compactSession !== 'function') {
+        throw new ChatModuleError(
+          'runtime_incompatible',
+          'The configured runtime gateway does not support manual context compaction.',
+          'compaction_unsupported'
+        );
+      }
+      const role = await this.#catalog.getRole({ roleId: chat.roleId });
+      this.#assertOpen();
+      const assignment = await this.#catalog.resolveExecution({
+        roleRef: { roleId: role.roleId, revision: role.revision },
+        ...(Object.keys(chat.settings).length === 0 ? {} : { overrides: chat.settings })
+      });
+      this.#assertOpen();
+      if (!assignment.runnable || assignment.runtimeId === undefined) {
+        throw new ChatModuleError(
+          'chat_not_runnable',
+          'The chat role is not currently runnable.',
+          'chat_not_runnable'
+        );
+      }
+      const nativeSessionRef = chat.nativeSessionRef!;
+      if (assignment.runtimeId !== nativeSessionRef.runtimeId) {
+        throw new ChatModuleError(
+          'runtime_incompatible',
+          'The role runtime does not match this chat session.',
+          'session_runtime_mismatch'
+        );
+      }
+      const workspaceDirectory = chat.directory ?? this.#defaultWorkspaceDirectory;
+      const runtimeReceipt = await this.#runtime.compactSession({
+        runtimeId: assignment.runtimeId,
+        workspaceDirectory,
+        nativeSessionRef,
+        settings: assignment.settings,
+        operationId: request.operationId
+      });
+      this.#assertOpen();
+      const receipt: ChatCompactReceipt = {
+        operationId: request.operationId,
+        chatId,
+        status: 'completed',
+        nativeSessionRef: runtimeReceipt.nativeSessionRef,
+        ...(runtimeReceipt.contextUsage === undefined
+          ? {}
+          : { contextUsage: runtimeReceipt.contextUsage })
+      };
+      const record = this.#store.completeCompact({
+        operationId: request.operationId,
+        chatId,
+        receipt,
+        ...(runtimeReceipt.contextUsage === undefined
+          ? {}
+          : { contextUsage: runtimeReceipt.contextUsage })
+      });
+      if (record !== undefined) {
+        this.#publishRecord(record);
+      }
+      return receipt;
+    } catch (error) {
+      try {
+        this.#store.abortCompact(request.operationId);
+      } catch {
+        // Ignore cleanup failures if DB already closed.
+      }
+      if (error instanceof ChatModuleError) throw error;
+      const reason = errorReason(error, 'compaction_failed');
+      const message =
+        error instanceof Error ? error.message : 'Manual context compaction failed.';
+      if (reason === 'compaction_unsupported') {
+        throw new ChatModuleError('runtime_incompatible', message, 'compaction_unsupported');
+      }
+      if (reason === 'session_busy') {
+        throw new ChatModuleError('chat_busy', message, 'session_busy');
+      }
+      throw new ChatModuleError('chat_not_runnable', message, reason);
+    } finally {
+      this.#compactingChats.delete(chatId);
+      if (!this.#closed) {
+        const latest = this.#store.getChat(chatId);
+        if (latest !== undefined && !latest.queuePaused && this.#store.countPendingInputs(chatId) > 0) {
+          this.#kick(chatId);
+        }
+      }
+    }
   }
 
   async records(chatId: string, afterSequence = 0, limit = 200): Promise<ChatRecordsPage> {
@@ -3759,6 +3929,7 @@ export class ChatServiceImpl implements ChatService {
 
   async #dispatch(chat: ChatRow): Promise<void> {
     if (this.#closed || chat.status === 'archived' || chat.queuePaused) return;
+    if (this.#compactingChats.has(chat.chatId)) return;
     if (chat.currentInputId !== undefined || chat.currentExecutionId !== undefined) return;
     const operationId = this.#idFactory();
     const input = this.#store.claimHead(

@@ -27,6 +27,8 @@ import {
   type NativeSessionRef,
   type RuntimeAuthSource,
   type RuntimeAuthorizer,
+  type RuntimeCompactionReceipt,
+  type RuntimeCompactionRequest,
   type RuntimeExecutionRequest,
   type RuntimeInputImage,
   type RuntimeKindUsageSummaryRequest,
@@ -50,7 +52,16 @@ import {
 } from './event-projection.js';
 import { redactProxyUrlUserinfo } from './oar/fifo-mcp-handoff.js';
 import type { OarExecutionPortProvider } from './execution-port.js';
-import { resolvePreferredRuntimeInstallation } from './installations.js';
+import {
+  readSessionContextUsage,
+  resolvePreferredRuntimeInstallation
+} from './installations.js';
+import {
+  prepareTurnSnapshot,
+  snapshotFromCollectedFileChanges,
+  type ObservedToolFileChange,
+  type TurnSnapshotSession
+} from './turn-snapshot-git.js';
 import { getOarRuntimeCatalogEntry, isOarRuntimeKind } from './oar/catalog.js';
 import {
   DEFAULT_NATIVE_USAGE_CACHE_WINDOW_DAYS,
@@ -216,17 +227,32 @@ function computeTokenDelta(
   };
 }
 
-function usageDeltaKey(delta: TurnTokenDelta): string {
+function usageDeltaKey(
+  delta: TurnTokenDelta,
+  contextUsage?: { readonly contextTokens?: number; readonly contextWindow?: number }
+): string {
   return JSON.stringify([
     delta.input,
     delta.output,
     delta.reasoning ?? null,
     delta.cacheRead ?? null,
-    delta.cacheWrite ?? null
+    delta.cacheWrite ?? null,
+    contextUsage?.contextTokens ?? null,
+    contextUsage?.contextWindow ?? null
   ]);
 }
 
-function formatUsageEventData(delta: TurnTokenDelta): Record<string, unknown> {
+function usageContextOnlyKey(contextUsage: {
+  readonly contextTokens?: number;
+  readonly contextWindow?: number;
+}): string {
+  return JSON.stringify(['context', contextUsage.contextTokens ?? null, contextUsage.contextWindow ?? null]);
+}
+
+function formatUsageEventData(
+  delta: TurnTokenDelta,
+  contextUsage?: { readonly contextTokens?: number; readonly contextWindow?: number }
+): Record<string, unknown> {
   const tokens: Record<string, number> = {
     input: delta.input,
     output: delta.output,
@@ -236,7 +262,13 @@ function formatUsageEventData(delta: TurnTokenDelta): Record<string, unknown> {
   };
   return {
     usage: { tokens },
-    ...tokens
+    ...tokens,
+    ...(contextUsage?.contextTokens === undefined
+      ? {}
+      : { contextTokens: contextUsage.contextTokens }),
+    ...(contextUsage?.contextWindow === undefined
+      ? {}
+      : { contextWindow: contextUsage.contextWindow })
   };
 }
 
@@ -311,6 +343,7 @@ interface ActiveExecutionRun {
   readonly executionId: string;
   readonly operationId: string;
   readonly runtimeId: string;
+  readonly workspaceDirectory: string;
   readonly nativeSessionId: string;
   readonly nativeInputId: string;
   readonly delivery: 'prompt' | 'steer' | 'queue';
@@ -319,6 +352,8 @@ interface ActiveExecutionRun {
   readonly baselineUsage: TokenTotals | null;
   readonly unsubscribe: () => void;
   readonly cleanupImages: () => Promise<void>;
+  readonly snapshotSession: TurnSnapshotSession;
+  readonly collectedFileChanges: ObservedToolFileChange[];
   readonly settledPromise: Promise<void>;
   readonly resolveSettled: () => void;
   settled: boolean;
@@ -329,6 +364,7 @@ interface ActiveExecutionRun {
   accumulatedText: string;
   eventCounter: number;
   lastUsageKey: string | undefined;
+  emittedUsage: boolean;
   reportedModel: ModelSelection | undefined;
   reportedVariant: string | undefined;
 }
@@ -536,6 +572,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
   readonly #pendingPreDispatchInterrupts = new Set<string>();
   readonly #ownedExecutions = new Set<string>();
   readonly #inFlightDispatches = new Set<InFlightDispatchEntry>();
+  readonly #inFlightSettlements = new Set<Promise<void>>();
   readonly #inFlightUsageSummaries = new Set<Promise<unknown>>();
   readonly #nativeUsageCache = new NativeHistoricalUsageCache();
   readonly #closeController = new AbortController();
@@ -1266,6 +1303,34 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       );
     }
 
+    const snapshotSession = await prepareTurnSnapshot({
+      workspaceDirectory: request.workspaceDirectory,
+      signal: this.#closeController.signal
+    });
+    const cleanupPrePromptWithSnapshot = async (): Promise<void> => {
+      snapshotSession.cleanup();
+      await cleanupPrePrompt();
+    };
+
+    await this.#assertNotInterruptedBeforeDispatch(
+      executionId,
+      request,
+      cleanupPrePromptWithSnapshot
+    );
+
+    if (
+      live.disposed ||
+      live.exited ||
+      live.session.records().some((rec) => rec.kind === 'response' && rec.body.kind === 'exited')
+    ) {
+      await cleanupPrePromptWithSnapshot();
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native session exited before input dispatch.',
+        'runtime_exited'
+      );
+    }
+
     const nativeInputId = this.#idFactory();
     const intentRecorded =
       !this.#closing &&
@@ -1279,8 +1344,12 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       });
 
     if (!intentRecorded) {
-      await this.#assertNotInterruptedBeforeDispatch(executionId, request, cleanupPrePrompt);
-      await cleanupPrePrompt();
+      await this.#assertNotInterruptedBeforeDispatch(
+        executionId,
+        request,
+        cleanupPrePromptWithSnapshot
+      );
+      await cleanupPrePromptWithSnapshot();
       throw new RuntimeModuleError(
         'runtime_unavailable',
         'Execution lost ownership before native dispatch.',
@@ -1312,10 +1381,16 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       resolveSettled = resolve;
     });
 
+    const cleanupImagesAndSnapshot = async (): Promise<void> => {
+      snapshotSession.cleanup();
+      await cleanupImages();
+    };
+
     const activeRun: ActiveExecutionRun = {
       executionId,
       operationId: request.operationId,
       runtimeId: request.runtimeId,
+      workspaceDirectory: request.workspaceDirectory,
       nativeSessionId: live.nativeSessionId,
       nativeInputId,
       delivery,
@@ -1323,7 +1398,9 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       live,
       baselineUsage,
       unsubscribe: () => undefined,
-      cleanupImages,
+      cleanupImages: cleanupImagesAndSnapshot,
+      snapshotSession,
+      collectedFileChanges: [],
       settledPromise,
       resolveSettled,
       settled: false,
@@ -1333,6 +1410,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       accumulatedText: '',
       eventCounter: 0,
       lastUsageKey: undefined,
+      emittedUsage: false,
       reportedModel: undefined,
       reportedVariant: undefined
     };
@@ -1555,20 +1633,41 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     }
   }
 
-  #emitUsageIfChanged(run: ActiveExecutionRun, explicitTotals?: TokenTotals): void {
+  #emitUsageIfChanged(
+    run: ActiveExecutionRun,
+    explicitTotals?: TokenTotals,
+    forceContextUsage?: boolean
+  ): void {
+    const contextUsage = readSessionContextUsage(run.live.session);
     const totals = run.live.session.usage().value.total ?? explicitTotals;
     const delta = computeTokenDelta(totals, run.baselineUsage);
-    if (delta === undefined) return;
-    const key = usageDeltaKey(delta);
-    if (run.lastUsageKey === key) return;
-    run.lastUsageKey = key;
-    this.#store.appendExecutionEvent({
-      executionId: run.executionId,
-      kind: 'usage',
-      data: formatUsageEventData(delta),
-      occurredAt: this.#now(),
-      nativeEventId: `oar:${run.executionId}:usage:${key}`
-    });
+    if (delta !== undefined) {
+      const key = usageDeltaKey(delta, contextUsage);
+      if (run.lastUsageKey === key) return;
+      run.lastUsageKey = key;
+      run.emittedUsage = true;
+      this.#store.appendExecutionEvent({
+        executionId: run.executionId,
+        kind: 'usage',
+        data: formatUsageEventData(delta, contextUsage),
+        occurredAt: this.#now(),
+        nativeEventId: `oar:${run.executionId}:usage:${key}`
+      });
+      return;
+    }
+    if (forceContextUsage && !run.emittedUsage && contextUsage !== undefined) {
+      const key = usageContextOnlyKey(contextUsage);
+      if (run.lastUsageKey === key) return;
+      run.lastUsageKey = key;
+      run.emittedUsage = true;
+      this.#store.appendExecutionEvent({
+        executionId: run.executionId,
+        kind: 'usage',
+        data: { ...contextUsage },
+        occurredAt: this.#now(),
+        nativeEventId: `oar:${run.executionId}:usage:${key}`
+      });
+    }
   }
 
   #onOarEvent(run: ActiveExecutionRun, event: Event): void {
@@ -1729,6 +1828,17 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         if (run.startedWhileSessionRunning && !run.observedOwnTurnActive && !run.observedPriorTurnEnded) {
           return;
         }
+        if (Array.isArray(event.fileChanges)) {
+          for (const fc of event.fileChanges) {
+            if (typeof fc?.path === 'string' && fc.path !== '') {
+              run.collectedFileChanges.push({
+                path: fc.path,
+                kind: fc.kind,
+                ...(typeof fc.moveTo === 'string' ? { moveTo: fc.moveTo } : {})
+              });
+            }
+          }
+        }
         const ok = event.result === 'ok' ? true : event.result === 'failed' ? false : null;
         const projectedContent =
           event.content === undefined ? undefined : projectValue(event.content);
@@ -1785,7 +1895,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
           run.live.session.model().value,
           run.live.session.effort().value
         );
-        this.#emitUsageIfChanged(run);
+        this.#emitUsageIfChanged(run, undefined, true);
         if (event.outcome.kind === 'completed') {
           this.#settleRun(run, 'succeeded', 'completed', {
             outcome: 'succeeded',
@@ -1867,29 +1977,94 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     if (run.settled) return;
     run.settled = true;
     run.unsubscribe();
-    this.#activeRuns.delete(run.executionId);
-    this.#executionHandles.delete(run.executionId);
-    this.#ownedExecutions.delete(run.executionId);
     if (this.#disposed) {
+      this.#activeRuns.delete(run.executionId);
+      this.#executionHandles.delete(run.executionId);
+      this.#ownedExecutions.delete(run.executionId);
       void run.cleanupImages().finally(() => {
         run.resolveSettled();
       });
       return;
     }
-    const now = this.#now();
-    const won = this.#store.finishExecution(run.executionId, state, reasonCode, now);
-    if (won) {
-      this.#store.appendExecutionEvent({
-        executionId: run.executionId,
-        kind: 'terminal',
-        data: terminalData,
-        occurredAt: now,
-        nativeEventId: `oar:${run.executionId}:terminal:${state}`
+
+    if (!run.snapshotSession.isGit) {
+      this.#activeRuns.delete(run.executionId);
+      this.#executionHandles.delete(run.executionId);
+      this.#ownedExecutions.delete(run.executionId);
+      const now = this.#now();
+      const captured = snapshotFromCollectedFileChanges(
+        run.workspaceDirectory,
+        run.collectedFileChanges
+      );
+      const won = this.#store.finishExecution(run.executionId, state, reasonCode, now);
+      if (won) {
+        this.#store.saveTurnSnapshot({
+          executionId: run.executionId,
+          status: captured.status,
+          ...(captured.reasonCode === undefined ? {} : { reasonCode: captured.reasonCode }),
+          observedAt: now,
+          files: captured.files,
+          more: captured.more,
+          truncated: captured.truncated
+        });
+        const enrichedData =
+          captured.summary === undefined
+            ? terminalData
+            : { ...terminalData, turnChangesSummary: captured.summary };
+        this.#store.appendExecutionEvent({
+          executionId: run.executionId,
+          kind: 'terminal',
+          data: enrichedData,
+          occurredAt: now,
+          nativeEventId: `oar:${run.executionId}:terminal:${state}`
+        });
+      }
+      void run.cleanupImages().finally(() => {
+        run.resolveSettled();
       });
+      return;
     }
-    void run.cleanupImages().finally(() => {
+
+    const settlementPromise: Promise<void> = (async () => {
+      try {
+        if (this.#disposed || this.#closing) return;
+        const captured = await run.snapshotSession.finalize(run.collectedFileChanges);
+        if (this.#disposed || this.#closing) return;
+        const settledNow = this.#now();
+        const won = this.#store.finishExecution(run.executionId, state, reasonCode, settledNow);
+        if (won) {
+          this.#store.saveTurnSnapshot({
+            executionId: run.executionId,
+            status: captured.status,
+            ...(captured.reasonCode === undefined ? {} : { reasonCode: captured.reasonCode }),
+            observedAt: settledNow,
+            files: captured.files,
+            more: captured.more,
+            truncated: captured.truncated
+          });
+          const enrichedData =
+            captured.summary === undefined
+              ? terminalData
+              : { ...terminalData, turnChangesSummary: captured.summary };
+          this.#store.appendExecutionEvent({
+            executionId: run.executionId,
+            kind: 'terminal',
+            data: enrichedData,
+            occurredAt: settledNow,
+            nativeEventId: `oar:${run.executionId}:terminal:${state}`
+          });
+        }
+      } finally {
+        this.#activeRuns.delete(run.executionId);
+        this.#executionHandles.delete(run.executionId);
+        this.#ownedExecutions.delete(run.executionId);
+        await run.cleanupImages().catch(() => undefined);
+      }
+    })().finally(() => {
+      this.#inFlightSettlements.delete(settlementPromise);
       run.resolveSettled();
     });
+    this.#inFlightSettlements.add(settlementPromise);
   }
 
   async getOperation(operationId: Uuid): Promise<ExecutionStartReceipt> {
@@ -2693,6 +2868,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
   }
 
   async executionTurnSnapshot(executionId: Uuid): Promise<ExecutionTurnSnapshot> {
+    this.#assertOpen();
     assertUuid(executionId, 'executionId');
     const execution = this.#execution(executionId);
     this.#authorizer.authorize('execution.turn-snapshot', {
@@ -2701,12 +2877,98 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       runtimeId: execution.runtimeId,
       executionId: execution.executionId
     });
+    if (
+      execution.state === 'preparing' ||
+      execution.state === 'running' ||
+      execution.state === 'waiting_approval'
+    ) {
+      return {
+        executionId,
+        source: 'native-turn-snapshot',
+        status: 'pending',
+        reasonCode: 'turn_in_progress'
+      };
+    }
+    if (execution.state === 'unknown') {
+      return {
+        executionId,
+        source: 'native-turn-snapshot',
+        status: 'unavailable',
+        reasonCode: 'execution_state_unverified'
+      };
+    }
+    const stored = this.#store.getTurnSnapshot(executionId);
+    if (stored === undefined) {
+      return {
+        executionId,
+        source: 'native-turn-snapshot',
+        status: 'unavailable',
+        reasonCode: 'native_unavailable'
+      };
+    }
+    if (stored.status === 'unavailable') {
+      return {
+        executionId,
+        source: 'native-turn-snapshot',
+        status: 'unavailable',
+        reasonCode: stored.reasonCode ?? 'native_unavailable'
+      };
+    }
     return {
       executionId,
       source: 'native-turn-snapshot',
-      status: 'unsupported',
-      reasonCode: 'native_adapter_unsupported'
+      status: 'ready',
+      observedAt: stored.observedAt,
+      files: stored.files,
+      more: stored.more,
+      truncated: stored.truncated
     };
+  }
+
+  async compactSession(request: RuntimeCompactionRequest): Promise<RuntimeCompactionReceipt> {
+    this.#assertOpen();
+    assertUuid(request.runtimeId, 'runtimeId');
+    assertUuid(request.operationId, 'operationId');
+    assertUuid(request.nativeSessionRef.runtimeId, 'nativeSessionRef.runtimeId');
+    if (request.nativeSessionRef.runtimeId !== request.runtimeId) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The native Session reference belongs to a different runtime installation.',
+        'session_runtime_mismatch'
+      );
+    }
+    const scopeId = request.settings.scopeId ?? '00000000-0000-4000-8000-000000000000';
+    this.#authorizer.authorize('execution.compact', {
+      actor: 'local-owner',
+      scopeId,
+      runtimeId: request.runtimeId,
+      operationId: request.operationId,
+      workspaceDirectory: request.workspaceDirectory
+    });
+    if (typeof this.#nativeSessions.compactSession !== 'function') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'The configured native session service does not support manual compaction.',
+        'compaction_unsupported'
+      );
+    }
+    const claimed = this.#store.tryAcquireCompactionClaim(
+      request.nativeSessionRef.sessionId,
+      request.operationId,
+      this.#now()
+    );
+    if (!claimed) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Cannot compact while another execution, move, permission update, or compaction owns the session.',
+        'session_busy'
+      );
+    }
+    try {
+      return await this.#nativeSessions.compactSession(request);
+    } finally {
+      this.#store.releaseCompactionClaim(request.nativeSessionRef.sessionId, request.operationId);
+    }
   }
 
   async dispose(): Promise<void> {
@@ -2720,7 +2982,8 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     const now = this.#now();
     await Promise.allSettled(
       runs.map(async (run) => {
-        if (!run.settled) {
+        const current = this.#store.getExecution(run.executionId);
+        if (!run.settled || (current !== undefined && !isTerminal(current.state))) {
           run.settled = true;
           run.unsubscribe();
           this.#store.updateExecutionState(run.executionId, 'unknown', 'runtime_closed', now);
@@ -2746,6 +3009,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       await Promise.race([
         Promise.allSettled([
           ...[...this.#inFlightDispatches].map((item) => item.promise),
+          ...this.#inFlightSettlements,
           ...this.#inFlightUsageSummaries
         ]),
         new Promise<void>((resolve) => {
