@@ -157,18 +157,10 @@ export function filterWorkspaceMentionCandidates(
   query: string,
   limit = 12
 ): readonly WorkspaceMentionCandidate[] {
-  const deduped = new Map<string, WorkspaceMentionCandidate>();
-  for (const candidate of candidates) {
-    const existing = deduped.get(candidate.path);
-    if (!existing || candidate.source === 'git') {
-      deduped.set(candidate.path, candidate);
-    }
-  }
-  const unique = [...deduped.values()];
   const normalized = query.trim().toLowerCase();
 
   if (normalized === '') {
-    return unique
+    return [...candidates]
       .sort((left, right) => {
         const leftGit = left.gitStatus !== undefined ? 0 : 1;
         const rightGit = right.gitStatus !== undefined ? 0 : 1;
@@ -181,7 +173,7 @@ export function filterWorkspaceMentionCandidates(
       .slice(0, limit);
   }
 
-  return unique
+  return candidates
     .map((candidate) => ({ candidate, score: scoreCandidate(candidate, normalized) }))
     .filter((entry) => entry.score > 0)
     .sort((left, right) => {

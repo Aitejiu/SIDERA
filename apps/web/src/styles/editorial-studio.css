@@ -3101,7 +3101,7 @@
 
 /* Slash command & mounted skill popup */
 .composer-slash-menu .composer-suggestions__list {
-  max-height: min(296px, 44dvh);
+  max-height: 100%;
 }
 
 .composer-slash__group-label {

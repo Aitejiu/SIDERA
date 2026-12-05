@@ -201,6 +201,7 @@ import type { InteractiveTerminalSnapshot } from '../terminals/types.js';
 import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
 import { describeRuntimeImageCapability, runtimeDisplayName } from '../runtimes/runtimeCatalog.js';
 
+const EMPTY_MENTION_TREE_MAP: ReadonlyMap<string, readonly ChatWorkspaceTreeEntry[]> = new Map();
 
 function isRetryableAttachment(
   attachment: ChatDraftAttachment | undefined
@@ -1451,7 +1452,7 @@ function ChatMessages({
                 onClick={onTriggerAtMention}
               >
                 <AtSign size={13} aria-hidden="true" />
-                <span>@ 引用文件</span>
+                <span>引用工作区文件</span>
               </button>
               <button
                 type="button"
@@ -2228,6 +2229,9 @@ function ChatWorkspaceSession({
   const [draftAttachments, setDraftAttachments] = useState<readonly ChatDraftAttachment[]>(
     () => loadChatDraft(chat.chatId).attachments
   );
+  const [draftActiveSkill, setDraftActiveSkill] = useState<string | null>(
+    () => loadChatDraft(chat.chatId).activeSkill ?? null
+  );
   const [draftUnsaved, setDraftUnsaved] = useState(false);
   const [projectContext, setProjectContext] = useState<ChatProjectContext | null>(null);
   const [directorySuggestions, setDirectorySuggestions] = useState<
@@ -2780,6 +2784,50 @@ function ChatWorkspaceSession({
     mountedSkillsRecord.contextKey === skillContextKey
       ? mountedSkillsRecord.skills
       : [];
+  const mountedSkillsSettled =
+    skillContextKey === null ||
+    (mountedSkillsRecord !== null && mountedSkillsRecord.contextKey === skillContextKey);
+
+  useEffect(() => {
+    if (
+      authoritativeRole === undefined ||
+      authoritativeActiveRuntime === undefined ||
+      !mountedSkillsSettled ||
+      pendingSubmission !== null ||
+      sending ||
+      localCommandBusy ||
+      draftActiveSkill === null
+    ) {
+      return;
+    }
+    if (!authoritativeMountedSkills.some((skill) => skill.name === draftActiveSkill)) {
+      const removedSkill = draftActiveSkill;
+      const floor = getPendingSubmission(chat.chatId)?.draftRevision ?? 0;
+      const current = loadChatDraft(chat.chatId);
+      const stored = updateChatDraft(
+        chat.chatId,
+        current.text,
+        undefined,
+        floor,
+        undefined,
+        null
+      );
+      draftRevisionRef.current = stored.revision;
+      setDraftActiveSkill(null);
+      setDraftUnsaved(!isChatDraftPersisted(chat.chatId));
+      setSendError(`已移除不可用技能 /${removedSkill}：当前智能体或运行时未挂载该技能。`);
+    }
+  }, [
+    authoritativeActiveRuntime,
+    authoritativeMountedSkills,
+    authoritativeRole,
+    chat.chatId,
+    draftActiveSkill,
+    localCommandBusy,
+    mountedSkillsSettled,
+    pendingSubmission,
+    sending
+  ]);
 
   const fetchWorkspaceSummary = useCallback(async () => {
     const targetChatId = data.chat.chatId;
@@ -2878,31 +2926,58 @@ function ChatWorkspaceSession({
     }
   }, [data.chat.directory, fetchWorkspaceSummary, running]);
 
-  const [mentionTreeMap, setMentionTreeMap] = useState<
-    ReadonlyMap<string, readonly ChatWorkspaceTreeEntry[]>
-  >(() => new Map());
-  const mentionTreeMapRef = useRef(mentionTreeMap);
-  mentionTreeMapRef.current = mentionTreeMap;
+  const mentionContextKey = `${data.chat.chatId}\u0000${data.chat.directory ?? ''}`;
+  const [mentionTreeState, setMentionTreeState] = useState<{
+    readonly contextKey: string;
+    readonly map: ReadonlyMap<string, readonly ChatWorkspaceTreeEntry[]>;
+  }>(() => ({ contextKey: mentionContextKey, map: EMPTY_MENTION_TREE_MAP }));
+  const mentionTreeStateRef = useRef(mentionTreeState);
+  mentionTreeStateRef.current = mentionTreeState;
   const [mentionLoading, setMentionLoading] = useState(false);
   const mentionSeqRef = useRef(0);
-  const mentionAbortRef = useRef<AbortController | null>(null);
+  const mentionAbortRef = useRef<{
+    readonly ctxKey: string;
+    readonly controller: AbortController;
+  } | null>(null);
   const mentionContextLatestRef = useRef('');
   const mentionCrawledContextRef = useRef<string | null>(null);
-  const mentionContextKey = `${data.chat.chatId}\u0000${data.chat.directory ?? ''}`;
+  const prevMentionRefreshTokenRef = useRef(workspaceRefreshToken);
   mentionContextLatestRef.current = mentionContextKey;
 
   useEffect(() => {
-    mentionSeqRef.current += 1;
-    mentionAbortRef.current?.abort();
-    mentionAbortRef.current = null;
-    mentionCrawledContextRef.current = null;
-    setMentionTreeMap(new Map());
-    setMentionLoading(false);
+    const refreshChanged = prevMentionRefreshTokenRef.current !== workspaceRefreshToken;
+    prevMentionRefreshTokenRef.current = workspaceRefreshToken;
+    if (refreshChanged) {
+      mentionSeqRef.current += 1;
+      mentionAbortRef.current?.controller.abort();
+      mentionAbortRef.current = null;
+      mentionCrawledContextRef.current = null;
+      setMentionTreeState({ contextKey: mentionContextKey, map: EMPTY_MENTION_TREE_MAP });
+      setMentionLoading(false);
+      return;
+    }
+    const active = mentionAbortRef.current;
+    if (active !== null && active.ctxKey !== mentionContextKey) {
+      mentionSeqRef.current += 1;
+      active.controller.abort();
+      mentionAbortRef.current = null;
+      setMentionLoading(false);
+    } else if (active === null) {
+      setMentionLoading(false);
+    }
+    if (mentionCrawledContextRef.current !== mentionContextKey) {
+      mentionCrawledContextRef.current = null;
+    }
+    setMentionTreeState((prev) =>
+      prev.contextKey === mentionContextKey
+        ? prev
+        : { contextKey: mentionContextKey, map: EMPTY_MENTION_TREE_MAP }
+    );
   }, [mentionContextKey, workspaceRefreshToken]);
 
   useEffect(() => {
     return () => {
-      mentionAbortRef.current?.abort();
+      mentionAbortRef.current?.controller.abort();
     };
   }, []);
 
@@ -2915,10 +2990,11 @@ function ChatWorkspaceSession({
     ) => {
       const key = `${loadedChatId}\u0000${loadedDirectory ?? ''}`;
       if (key !== mentionContextLatestRef.current) return;
-      setMentionTreeMap((prev) => {
-        const next = new Map(prev);
+      setMentionTreeState((prev) => {
+        const base = prev.contextKey === key ? prev.map : EMPTY_MENTION_TREE_MAP;
+        const next = new Map(base);
         next.set(relativePath, entries);
-        return next;
+        return { contextKey: key, map: next };
       });
     },
     []
@@ -2930,15 +3006,26 @@ function ChatWorkspaceSession({
     if (targetDirectory === undefined || !isWorkspaceUuid(targetChatId)) return;
     const ctxKey = `${targetChatId}\u0000${targetDirectory}`;
     if (mentionCrawledContextRef.current === ctxKey) return;
-    if (mentionAbortRef.current !== null) return;
+    const active = mentionAbortRef.current;
+    if (active !== null) {
+      if (active.ctxKey === ctxKey) return;
+      // Child ChatComposer effects run before parent effects on /cd; abort stale context immediately.
+      active.controller.abort();
+      mentionAbortRef.current = null;
+      mentionCrawledContextRef.current = null;
+    }
 
     const seq = ++mentionSeqRef.current;
     const controller = new AbortController();
-    mentionAbortRef.current = controller;
+    mentionAbortRef.current = { ctxKey, controller };
     setMentionLoading(true);
 
     try {
-      const existingRoot = mentionTreeMapRef.current.get('');
+      const currentTreeMap =
+        mentionTreeStateRef.current.contextKey === ctxKey
+          ? mentionTreeStateRef.current.map
+          : EMPTY_MENTION_TREE_MAP;
+      const existingRoot = currentTreeMap.get('');
       let rootEntries = existingRoot;
       if (rootEntries === undefined) {
         const rootResult = await chatApi.getChatWorkspaceTree(
@@ -2956,10 +3043,11 @@ function ChatWorkspaceSession({
         }
         rootEntries = rootResult.status === 'ready' ? rootResult.entries : [];
         const capturedRoot = rootEntries;
-        setMentionTreeMap((prev) => {
-          const next = new Map(prev);
+        setMentionTreeState((prev) => {
+          const base = prev.contextKey === ctxKey ? prev.map : EMPTY_MENTION_TREE_MAP;
+          const next = new Map(base);
           next.set('', capturedRoot);
-          return next;
+          return { contextKey: ctxKey, map: next };
         });
       }
 
@@ -2969,7 +3057,7 @@ function ChatWorkspaceSession({
             entry.kind === 'directory' &&
             entry.expandable &&
             !entry.ignoredOrHeavy &&
-            mentionTreeMapRef.current.get(entry.path) === undefined
+            currentTreeMap.get(entry.path) === undefined
         )
         .slice(0, 6);
 
@@ -3000,12 +3088,13 @@ function ChatWorkspaceSession({
           }
         }
         if (loadedDirs.length > 0) {
-          setMentionTreeMap((prev) => {
-            const next = new Map(prev);
+          setMentionTreeState((prev) => {
+            const base = prev.contextKey === ctxKey ? prev.map : EMPTY_MENTION_TREE_MAP;
+            const next = new Map(base);
             for (const [dirPath, entries] of loadedDirs) {
               next.set(dirPath, entries);
             }
-            return next;
+            return { contextKey: ctxKey, map: next };
           });
         }
       }
@@ -3017,9 +3106,18 @@ function ChatWorkspaceSession({
         mentionCrawledContextRef.current = ctxKey;
       }
     } catch {
-      // Fail silently on mention pre-index: Git changed files or fallback text remain usable.
+      // Fail silently on mention pre-index, and mark this context cycle attempted so
+      // tree errors cannot re-trigger an unbounded retry loop.
+      if (
+        !controller.signal.aborted &&
+        seq === mentionSeqRef.current &&
+        ctxKey !== '' &&
+        ctxKey === mentionContextLatestRef.current
+      ) {
+        mentionCrawledContextRef.current = ctxKey;
+      }
     } finally {
-      if (mentionAbortRef.current === controller) {
+      if (mentionAbortRef.current?.controller === controller) {
         mentionAbortRef.current = null;
       }
       if (seq === mentionSeqRef.current && ctxKey === mentionContextLatestRef.current) {
@@ -3030,13 +3128,23 @@ function ChatWorkspaceSession({
 
   const mentionCandidates: readonly WorkspaceMentionCandidate[] | undefined = useMemo(() => {
     if (data.chat.directory === undefined) return undefined;
+    const activeMap =
+      mentionTreeState.contextKey === mentionContextKey
+        ? mentionTreeState.map
+        : EMPTY_MENTION_TREE_MAP;
     return mergeWorkspaceMentionCandidates(
       effectiveWorkspaceSummary?.git?.changedFiles ?? [],
-      mentionTreeMap
+      activeMap
     );
-  }, [data.chat.directory, effectiveWorkspaceSummary?.git?.changedFiles, mentionTreeMap]);
+  }, [
+    data.chat.directory,
+    effectiveWorkspaceSummary?.git?.changedFiles,
+    mentionContextKey,
+    mentionTreeState
+  ]);
 
   const handleRefreshWorkspace = useCallback(() => {
+    mentionCrawledContextRef.current = null;
     void fetchWorkspaceSummary();
     setWorkspaceRefreshToken((count) => count + 1);
   }, [fetchWorkspaceSummary]);
@@ -3056,9 +3164,12 @@ function ChatWorkspaceSession({
     (tab: 'tree' | 'git') => {
       openedByTerminalTriggerRef.current = false;
       setWorkspaceTab(tab);
+      if (!workspaceDrawerOpen && effectiveRightPanelLayout === 'split-terminal') {
+        setSplitTerminalOpen(true);
+      }
       setWorkspaceDrawerOpen(true);
     },
-    []
+    [effectiveRightPanelLayout, workspaceDrawerOpen]
   );
 
   const closeTerminalFromDrawer = useCallback(() => {
@@ -3458,6 +3569,7 @@ function ChatWorkspaceSession({
     setDraft(current.text);
     setDraftRefs(current.projectRefs);
     setDraftAttachments(current.attachments);
+    setDraftActiveSkill(current.activeSkill ?? null);
     setDraftUnsaved(
       isChatDraftEdited(chat.chatId) && !isChatDraftPersisted(chat.chatId)
     );
@@ -3631,6 +3743,7 @@ function ChatWorkspaceSession({
       setDraft(stored.text);
       setDraftRefs(stored.projectRefs);
       setDraftAttachments(stored.attachments);
+      setDraftActiveSkill(stored.activeSkill ?? null);
       setDraftUnsaved(
         isChatDraftEdited(changedChatId) && !isChatDraftPersisted(changedChatId)
       );
@@ -3646,6 +3759,7 @@ function ChatWorkspaceSession({
     setDraft(stored.text);
     setDraftRefs(stored.projectRefs);
     setDraftAttachments(stored.attachments);
+    setDraftActiveSkill(stored.activeSkill ?? null);
     void data.refresh().catch(() => undefined);
   }, [chat.chatId, data.refresh, pendingSubmission]);
 
@@ -3654,6 +3768,23 @@ function ChatWorkspaceSession({
     const stored = updateChatDraft(chat.chatId, value, undefined, floor);
     draftRevisionRef.current = stored.revision;
     setDraft(value);
+    setDraftUnsaved(!isChatDraftPersisted(chat.chatId));
+    if (sendError) setSendError(null);
+  };
+
+  const updateActiveSkill = (nextSkill: string | null) => {
+    const floor = getPendingSubmission(chat.chatId)?.draftRevision ?? 0;
+    const current = loadChatDraft(chat.chatId);
+    const stored = updateChatDraft(
+      chat.chatId,
+      current.text,
+      undefined,
+      floor,
+      undefined,
+      nextSkill
+    );
+    draftRevisionRef.current = stored.revision;
+    setDraftActiveSkill(stored.activeSkill ?? null);
     setDraftUnsaved(!isChatDraftPersisted(chat.chatId));
     if (sendError) setSendError(null);
   };
@@ -4095,12 +4226,24 @@ function ChatWorkspaceSession({
       return false;
     }
 
+    if (owner.preserveDraft === true) {
+      if (!settlePendingSubmission(chat.chatId, inputId)) {
+        markPendingSubmissionUnknown(chat.chatId, inputId);
+        setSendError(
+          '服务结果已确认，但本页未能移除原提交身份；请恢复浏览器存储后再次核对。'
+        );
+        return false;
+      }
+      return true;
+    }
+
     const current = loadChatDraft(chat.chatId);
     const liveEdit = isChatDraftEdited(chat.chatId);
     const sameGeneration =
       owner.draftEditId !== undefined
         ? current.editId === owner.draftEditId
         : current.editId === undefined &&
+          current.activeSkill === owner.activeSkill &&
           draftIsSubmittedSnapshot(
             current.text,
             snapshot,
@@ -4122,6 +4265,7 @@ function ChatWorkspaceSession({
       draftRevisionRef.current = loadChatDraft(chat.chatId).revision;
       setDraft('');
       setDraftRefs([]);
+      setDraftActiveSkill(null);
       setDraftUnsaved(false);
     } else if (liveEdit || availability === 'present') {
       if (!persistChatDraft(chat.chatId)) {
@@ -4134,11 +4278,19 @@ function ChatWorkspaceSession({
       }
       setDraftUnsaved(false);
     } else if (!clearDraft) {
+      const parsedSkillSnapshot =
+        owner.activeSkill !== undefined ? parseFormattedSkillMessage(snapshot) : null;
+      const restoredText =
+        owner.activeSkill !== undefined &&
+        parsedSkillSnapshot?.skillName === owner.activeSkill
+          ? parsedSkillSnapshot.body
+          : snapshot;
       const restored = restoreChatDraft(
         chat.chatId,
-        snapshot,
+        restoredText,
         refs,
-        owner.draftAttachments ?? []
+        owner.draftAttachments ?? [],
+        owner.activeSkill
       );
       if (restored === undefined) {
         markPendingSubmissionUnknown(chat.chatId, inputId);
@@ -4151,6 +4303,7 @@ function ChatWorkspaceSession({
       draftRevisionRef.current = restored.revision;
       setDraft(restored.text);
       setDraftRefs(restored.projectRefs);
+      setDraftActiveSkill(restored.activeSkill ?? null);
       setDraftUnsaved(false);
     } else {
       // Accepted with a confirmed missing key and no later edit: the sent text
@@ -4212,6 +4365,7 @@ function ChatWorkspaceSession({
         setDraft('');
         setDraftRefs([]);
         setDraftAttachments([]);
+        setDraftActiveSkill(null);
         setDraftUnsaved(false);
       }
     } else if (availability === 'present' && !persistChatDraft(intent.chatId)) {
@@ -4880,6 +5034,9 @@ function ChatWorkspaceSession({
     }
     const snapshot = text;
     const submittedRevision = draftRevisionRef.current;
+    const submittedActiveSkill = options.preserveDraft
+      ? undefined
+      : currentDraft.activeSkill;
     const inputId = crypto.randomUUID();
     const pendingPriorityIntent =
       interruptExpected === undefined
@@ -4893,6 +5050,10 @@ function ChatWorkspaceSession({
         phase: 'submitting',
         draftRevision: submittedRevision,
         ...(draftEditId === undefined ? {} : { draftEditId }),
+        ...(options.preserveDraft === true ? { preserveDraft: true } : {}),
+        ...(submittedActiveSkill === undefined
+          ? {}
+          : { activeSkill: submittedActiveSkill }),
         ...(refs.length === 0 ? {} : { projectRefs: refs }),
         ...(refs.length === 0 && currentDraft.attachments.length === 0
           ? {}
@@ -6379,7 +6540,27 @@ function ChatWorkspaceSession({
       ) {
         return;
       }
+      const hadFocusInside = Boolean(
+        dirPopoverRef.current?.contains(document.activeElement)
+      );
+      const interactiveSelector =
+        'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+      const clickedInteractive =
+        target instanceof Element && target.closest(interactiveSelector) !== null;
       setDirPopoverOpen(false);
+      if (hadFocusInside && !clickedInteractive) {
+        dirTriggerRef.current?.focus();
+        window.requestAnimationFrame(() => {
+          if (
+            dirTriggerRef.current?.isConnected &&
+            !dirPopoverRef.current &&
+            (document.activeElement === null ||
+              document.activeElement === document.body)
+          ) {
+            dirTriggerRef.current.focus();
+          }
+        });
+      }
     };
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
@@ -6431,6 +6612,9 @@ function ChatWorkspaceSession({
       openedByTerminalTriggerRef.current = false;
       if (effectiveRightPanelLayout === 'tabs' && workspaceTab === 'terminal') {
         setWorkspaceTab('tree');
+      }
+      if (effectiveRightPanelLayout === 'split-terminal') {
+        setSplitTerminalOpen(true);
       }
       setWorkspaceDrawerOpen(true);
       return;
@@ -7268,9 +7452,11 @@ function ChatWorkspaceSession({
             onProjectRefsChange={updateProjectRefs}
             projectContext={projectContext}
             mountedSkills={authoritativeMountedSkills}
+            activeSkill={draftActiveSkill}
+            onActiveSkillChange={updateActiveSkill}
             mentionCandidates={mentionCandidates}
             mentionLoading={mentionLoading}
-            onRequestMentionCandidates={() => void ensureMentionCandidates()}
+            onRequestMentionCandidates={ensureMentionCandidates}
             modelSummaryLabel={`${modelLabel(data.chat, role, configs)} · ${thinkingLabel(data.chat, role, configs)}`}
             onOpenSettings={
               roleSwitchIntent === null && !roleSwitchBusy

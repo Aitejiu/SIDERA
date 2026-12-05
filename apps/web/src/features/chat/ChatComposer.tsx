@@ -1,4 +1,12 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type RefObject
+} from 'react';
 import {
   ArrowUp,
   Check,
@@ -52,9 +60,11 @@ interface ChatComposerProps {
   readonly onProjectRefsChange: (refs: readonly ChatProjectRef[]) => void;
   readonly projectContext: ChatProjectContext | null;
   readonly mountedSkills?: readonly MountedSkillOption[];
+  readonly activeSkill?: string | null;
+  readonly onActiveSkillChange?: (skillName: string | null) => void;
   readonly mentionCandidates?: readonly WorkspaceMentionCandidate[];
   readonly mentionLoading?: boolean;
-  readonly onRequestMentionCandidates?: () => void;
+  readonly onRequestMentionCandidates?: () => void | Promise<void>;
   readonly modelSummaryLabel?: string;
   readonly onOpenSettings?: () => void;
   readonly onStartNewChat?: () => void;
@@ -174,6 +184,8 @@ export function ChatComposer({
   onProjectRefsChange,
   projectContext,
   mountedSkills = [],
+  activeSkill: activeSkillProp,
+  onActiveSkillChange,
   mentionCandidates,
   mentionLoading = false,
   onRequestMentionCandidates,
@@ -225,7 +237,20 @@ export function ChatComposer({
   const [activeSuggestion, setActiveSuggestion] = useState(-1);
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [activeSlashIndex, setActiveSlashIndex] = useState(0);
-  const [activeSkill, setActiveSkill] = useState<string | null>(null);
+  const [internalActiveSkill, setInternalActiveSkill] = useState<string | null>(null);
+  const isControlledActiveSkill = activeSkillProp !== undefined;
+  const activeSkill = isControlledActiveSkill ? activeSkillProp : internalActiveSkill;
+  const setActiveSkill = useCallback(
+    (nextSkill: string | null) => {
+      if (onActiveSkillChange) {
+        onActiveSkillChange(nextSkill);
+      }
+      if (!isControlledActiveSkill) {
+        setInternalActiveSkill(nextSkill);
+      }
+    },
+    [isControlledActiveSkill, onActiveSkillChange]
+  );
   const [cursorOffset, setCursorOffset] = useState(value.length);
   const [atDismissed, setAtDismissed] = useState(false);
   const [activeAtIndex, setActiveAtIndex] = useState(0);
@@ -336,19 +361,24 @@ export function ChatComposer({
     onInterruptAndSend !== undefined;
 
   useEffect(() => {
-    setActiveSkill(null);
+    if (!isControlledActiveSkill) {
+      setInternalActiveSkill(null);
+    }
     setAtDismissed(false);
     setActiveAtIndex(0);
-  }, [chatId]);
+  }, [chatId, isControlledActiveSkill]);
 
   useEffect(() => {
     if (
-      activeSkill !== null &&
-      !mountedSkills.some((skill) => skill.name === activeSkill)
+      !isControlledActiveSkill &&
+      !sending &&
+      blockedReason === null &&
+      internalActiveSkill !== null &&
+      !mountedSkills.some((skill) => skill.name === internalActiveSkill)
     ) {
-      setActiveSkill(null);
+      setInternalActiveSkill(null);
     }
-  }, [activeSkill, mountedSkills]);
+  }, [blockedReason, internalActiveSkill, isControlledActiveSkill, mountedSkills, sending]);
 
   useEffect(() => {
     if (suggestionsContextRef.current === directorySuggestionContext) return;
@@ -400,14 +430,19 @@ export function ChatComposer({
     option?.scrollIntoView?.({ block: 'nearest' });
   }, [activeSlashIndex, slashOptions.length]);
 
+  const hasAtQuery = atQuery !== null;
+
   useEffect(() => {
-    if (atQuery === null) {
+    if (hasAtQuery && !atDismissed) {
+      void onRequestMentionCandidates?.();
+    }
+  }, [atDismissed, hasAtQuery, onRequestMentionCandidates]);
+
+  useEffect(() => {
+    if (!hasAtQuery) {
       setAtDismissed(false);
       setActiveAtIndex(0);
       return;
-    }
-    if (!atDismissed) {
-      onRequestMentionCandidates?.();
     }
     if (atOptions.length === 0) {
       setActiveAtIndex(-1);
@@ -416,7 +451,7 @@ export function ChatComposer({
     setActiveAtIndex((current) =>
       current < 0 || current >= atOptions.length ? 0 : current
     );
-  }, [atDismissed, atOptions.length, atQuery, onRequestMentionCandidates]);
+  }, [atOptions.length, hasAtQuery]);
 
   useEffect(() => {
     if (activeAtIndex < 0) return;
@@ -607,8 +642,8 @@ export function ChatComposer({
     const outgoing = resolveOutgoingText();
     try {
       const ok = await onSend(outgoing, projectRefs);
-      if (ok !== false && activeSkill !== null) {
-        setActiveSkill(null);
+      if (!isControlledActiveSkill && ok !== false && activeSkill !== null) {
+        setInternalActiveSkill(null);
       }
     } catch {
       // Preserve mounted skill pill if submission fails.
@@ -625,8 +660,8 @@ export function ChatComposer({
     const outgoing = resolveOutgoingText();
     try {
       const ok = await onInterruptAndSend(outgoing, projectRefs);
-      if (ok !== false && activeSkill !== null) {
-        setActiveSkill(null);
+      if (!isControlledActiveSkill && ok !== false && activeSkill !== null) {
+        setInternalActiveSkill(null);
       }
     } catch {
       // Preserve mounted skill pill if interrupt-and-send fails.

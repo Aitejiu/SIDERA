@@ -23,6 +23,12 @@ import {
   type MountedSkillOption
 } from '../src/features/chat/slashCommands.js';
 import type { ExecutionTrace, TraceTool } from '../src/features/chat/trace.js';
+import {
+  clearChatDraft,
+  loadChatDraft
+} from '../src/features/chat/draft.js';
+import { clearPendingSubmissions } from '../src/features/chat/pendingSubmissions.js';
+import { ApiError } from '../src/shared/api/client.js';
 import { WORKBENCH_LAYOUT_PREFS_STORAGE_KEY } from '../src/app/workbenchLayoutPrefs.js';
 import type {
   ChatInput,
@@ -51,6 +57,7 @@ const chatApiMock = vi.hoisted(() => ({
   createChat: vi.fn(),
   getChat: vi.fn(),
   listInputs: vi.fn(),
+  getInput: vi.fn(),
   getRecords: vi.fn(),
   getProjectContext: vi.fn(),
   getDirectorySuggestions: vi.fn(),
@@ -99,6 +106,8 @@ const { TurnActivityTimeline } = await import('../src/features/chat/TurnActivity
 const { App } = await import('../src/App.js');
 
 const CHAT_ID_1 = '11111111-1111-4111-8111-111111111111';
+const CHAT_ID_2 = '22222222-2222-4222-8222-222222222222';
+const CHAT_ID_LEGACY = '33333333-3333-4333-8333-333333333333';
 
 const SAFE_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>';
@@ -475,6 +484,9 @@ beforeEach(() => {
   vi.resetAllMocks();
   localStorage.clear();
   sessionStorage.clear();
+  clearPendingSubmissions();
+  clearChatDraft(CHAT_ID_1);
+  clearChatDraft(CHAT_ID_2);
   setupViewportMatchMedia(1440);
   vi.stubGlobal('EventSource', FakeEventSource as unknown as typeof EventSource);
   Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
@@ -936,10 +948,12 @@ describe('WBX-2 ChatWorkspace topbar, popover, stream, @ lazy crawl & unified ri
       />
     );
 
-    // Empty chat shows brand + meta + 3 quick triggers
+    // Empty chat shows brand + meta + 3 quick triggers (without duplicate @)
     const welcome = screen.getByText(/和 核心工程师 开始/).closest('.chat-welcome') as HTMLElement;
     expect(within(welcome).getByText('Codex CLI')).toBeVisible();
     expect(within(welcome).getByText(/gpt-6\.2-sol/)).toBeVisible();
+    expect(within(welcome).getByRole('button', { name: '引用工作区文件' })).toBeVisible();
+    expect(within(welcome).queryByText(/@\s+引用文件/)).toBeNull();
     await user.click(screen.getByRole('button', { name: '/ 命令与技能' }));
     expect(screen.getByRole('listbox', { name: '斜杠命令与技能' })).toBeVisible();
 
@@ -1084,5 +1098,504 @@ describe('WBX-2 ChatWorkspace topbar, popover, stream, @ lazy crawl & unified ri
     await user.click(trigger);
     expect(trigger).toHaveAttribute('aria-expanded', 'true');
     expect(screen.getByText('apps/web/src/App.tsx')).toBeVisible();
+  });
+});
+
+describe('WBX-2 R2 blocker closures (WBX2-R1-01..05, U1, U2)', () => {
+  it('WBX2-R1-01: binds activeSkill to ChatDraftRecord & PendingSubmission so checkPending clears orphan chip and late ACKs never clobber newly switched chips', async () => {
+    const user = userEvent.setup();
+    const skillTddResource: ResourceSummary = {
+      ...SKILL_RESOURCE,
+      resourceId: 'skill-tdd',
+      name: 'TDD Discipline',
+      description: '测试驱动'
+    };
+    const twoSkillRole: RoleSummary = {
+      ...BASE_ROLE,
+      revision: 5,
+      resources: [
+        { resourceId: SKILL_RESOURCE.resourceId, revision: 2 },
+        { resourceId: skillTddResource.resourceId, revision: 1 }
+      ]
+    };
+    const chat = makeChat({ roleId: twoSkillRole.roleId });
+    setupDefaultChatMocks(chat);
+    chatApiMock.getResource.mockImplementation(async (id: string) =>
+      id === 'skill-tdd' ? skillTddResource : SKILL_RESOURCE
+    );
+    chatApiMock.getSkillPackage.mockImplementation(async (id: string) => ({
+      manifest: {
+        format: 'workbench-skill-v1',
+        root: 'SKILL.md',
+        files: [{ path: 'SKILL.md', size: 64, sha256: 'abc' }],
+        totalBytes: 64,
+        packageHash: `pkg-${id}`
+      },
+      files: [
+        {
+          path: 'SKILL.md',
+          encoding: 'utf8',
+          content:
+            id === 'skill-tdd'
+              ? '---\nname: tdd\ndescription: "测试驱动"\n---\n'
+              : '---\nname: code-review\ndescription: "代码审查"\n---\n'
+        }
+      ]
+    }));
+
+    const { rerender } = render(
+      <ChatWorkspace
+        chat={chat}
+        role={twoSkillRole}
+        roles={[twoSkillRole]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        resources={[SKILL_RESOURCE, skillTddResource]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+
+    // Wait for mounted skills resolution, select /code-review, type prompt
+    await user.click(screen.getByRole('button', { name: '斜杠命令' }));
+    await waitFor(() => {
+      expect(screen.getByRole('option', { name: /\/code-review/ })).toBeVisible();
+    });
+    await user.click(screen.getByRole('option', { name: /\/code-review/ }));
+    expect(screen.getByRole('button', { name: '移除技能 code-review' })).toBeVisible();
+
+    const textarea = screen.getByLabelText('给 核心工程师 发消息') as HTMLTextAreaElement;
+    await user.type(textarea, '检查未决清除');
+
+    // Part (a): unknown submission -> checkPending returns accepted -> clears BOTH draft text and activeSkill chip
+    chatApiMock.submitInput.mockRejectedValueOnce(new ApiError(500, 'upstream_timeout', 'timeout'));
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+
+    const checkBtn = await screen.findByRole('button', { name: '核对原提交' });
+    const submittedId = (chatApiMock.submitInput.mock.calls[0]?.[1] as { inputId: string }).inputId;
+    expect(loadChatDraft(CHAT_ID_1).activeSkill).toBe('code-review');
+
+    chatApiMock.getInput.mockResolvedValueOnce({
+      inputId: submittedId,
+      chatId: CHAT_ID_1,
+      kind: 'message',
+      text: '[Skill: code-review] 检查未决清除',
+      status: 'accepted',
+      queueOrder: 1,
+      revision: 1,
+      createdAt: '2026-12-05T00:02:00.000Z',
+      updatedAt: '2026-12-05T00:02:00.000Z'
+    });
+    await user.click(checkBtn);
+
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: '移除技能 code-review' })).toBeNull();
+      expect(textarea.value).toBe('');
+      expect(loadChatDraft(CHAT_ID_1).activeSkill).toBeUndefined();
+    });
+
+    // Part (b): Select /code-review, send fails -> unknown -> user switches chip to /tdd -> checkPending accepts old inputId -> /tdd chip preserved!
+    await user.click(screen.getByRole('button', { name: '斜杠命令' }));
+    await user.click(screen.getByRole('option', { name: /\/code-review/ }));
+    await user.type(textarea, '旧世代草稿');
+    chatApiMock.submitInput.mockRejectedValueOnce(new ApiError(500, 'network_glitch', 'glitch'));
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+
+    const checkBtn2 = await screen.findByRole('button', { name: '核对原提交' });
+    const secondId = (chatApiMock.submitInput.mock.calls[1]?.[1] as { inputId: string }).inputId;
+
+    // Switch pill to /tdd while previous submission is pending verification
+    await user.click(screen.getByRole('button', { name: '移除技能 code-review' }));
+    await user.clear(textarea);
+    await user.click(screen.getByRole('button', { name: '斜杠命令' }));
+    await user.click(screen.getByRole('option', { name: /\/tdd/ }));
+    await user.type(textarea, '新世代草稿');
+    expect(screen.getByRole('button', { name: '移除技能 tdd' })).toBeVisible();
+    expect(loadChatDraft(CHAT_ID_1).activeSkill).toBe('tdd');
+
+    chatApiMock.getInput.mockResolvedValueOnce({
+      inputId: secondId,
+      chatId: CHAT_ID_1,
+      kind: 'message',
+      text: '[Skill: code-review] 旧世代草稿',
+      status: 'accepted',
+      queueOrder: 2,
+      revision: 1,
+      createdAt: '2026-12-05T00:03:00.000Z',
+      updatedAt: '2026-12-05T00:03:00.000Z'
+    });
+    await user.click(checkBtn2);
+
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: '核对原提交' })).toBeNull();
+    });
+    // Newer skill generation & draft text MUST remain intact!
+    expect(textarea.value).toBe('新世代草稿');
+    expect(screen.getByRole('button', { name: '移除技能 tdd' })).toBeVisible();
+    expect(loadChatDraft(CHAT_ID_1).activeSkill).toBe('tdd');
+
+    // Keep rerender unused check happy
+    rerender(
+      <ChatWorkspace
+        chat={chat}
+        role={twoSkillRole}
+        roles={[twoSkillRole]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        resources={[SKILL_RESOURCE, skillTddResource]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+  });
+
+  it('WBX2-R1-02 & U1: stops @ tree retry loop on error and isolates delayed @ tree responses across chat and directory switches', async () => {
+    const chat1 = makeChat({ chatId: CHAT_ID_1, directory: '/repo/one' });
+    const chat2 = makeChat({ chatId: CHAT_ID_2, directory: '/repo/two' });
+    setupDefaultChatMocks(chat1);
+    chatApiMock.getChatWorkspaceTree.mockRejectedValue(new Error('Tree RPC offline'));
+
+    const { rerender } = render(
+      <ChatWorkspace
+        chat={chat1}
+        role={BASE_ROLE}
+        roles={[BASE_ROLE]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        resources={[SKILL_RESOURCE]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+
+    const textarea = screen.getByLabelText('给 核心工程师 发消息') as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: '@app', selectionStart: 4, selectionEnd: 4 } });
+
+    await waitFor(() => {
+      expect(chatApiMock.getChatWorkspaceTree).toHaveBeenCalledTimes(1);
+    });
+    // Wait briefly and verify NO retry storm on continued typing in the same context
+    fireEvent.change(textarea, { target: { value: '@app.tsx', selectionStart: 8, selectionEnd: 8 } });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(chatApiMock.getChatWorkspaceTree).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('.notice.notice-error')).toBeNull();
+
+    // U1: Late @ crawl from pre-/cd directory OR previous chat must NEVER leak into post-/cd dir or chat2
+    fireEvent.change(textarea, { target: { value: '', selectionStart: 0, selectionEnd: 0 } });
+    const dirOneUpdated = { ...chat1, directory: '/repo/one-b' };
+    setupDefaultChatMocks(dirOneUpdated);
+    let resolveDir1B!: (result: ChatWorkspaceTreeResult) => void;
+    chatApiMock.getChatWorkspaceTree.mockImplementationOnce(
+      () =>
+        new Promise<ChatWorkspaceTreeResult>((resolve) => {
+          resolveDir1B = resolve;
+        })
+    );
+    rerender(
+      <ChatWorkspace
+        chat={dirOneUpdated}
+        role={BASE_ROLE}
+        roles={[BASE_ROLE]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        resources={[SKILL_RESOURCE]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+    const boxDir1 = screen.getByLabelText('给 核心工程师 发消息') as HTMLTextAreaElement;
+    fireEvent.change(boxDir1, { target: { value: '@secret', selectionStart: 7, selectionEnd: 7 } });
+    await waitFor(() => expect(resolveDir1B).toBeDefined());
+
+    // Post-/cd directory switch within the SAME chatId while dirOneUpdated crawl is still pending
+    const dirOneCd = { ...chat1, directory: '/repo/one-c' };
+    setupDefaultChatMocks(dirOneCd);
+    let resolveDir1C!: (result: ChatWorkspaceTreeResult) => void;
+    chatApiMock.getChatWorkspaceTree.mockImplementationOnce(
+      () =>
+        new Promise<ChatWorkspaceTreeResult>((resolve) => {
+          resolveDir1C = resolve;
+        })
+    );
+    rerender(
+      <ChatWorkspace
+        chat={dirOneCd}
+        role={BASE_ROLE}
+        roles={[BASE_ROLE]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        resources={[SKILL_RESOURCE]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(resolveDir1C).toBeDefined());
+    // Stale pre-/cd response resolves after switching to /repo/one-c -> must be dropped
+    resolveDir1B(
+      makeTreeResult(
+        '',
+        [
+          {
+            name: 'pre-cd-secret.ts',
+            path: 'pre-cd-secret.ts',
+            kind: 'file',
+            sizeBytes: 120,
+            expandable: false,
+            ignoredOrHeavy: false,
+            referenceable: true
+          }
+        ],
+        CHAT_ID_1
+      )
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByRole('option', { name: /pre-cd-secret\.ts/ })).toBeNull();
+
+    // Switch to chat2 while dirOneCd crawl is still pending
+    setupDefaultChatMocks(chat2);
+    chatApiMock.getChatWorkspace.mockResolvedValueOnce(
+      makeWorkspaceSummary({ chatId: CHAT_ID_2, workspaceDirectory: '/repo/two', git: null, isGitRepo: false })
+    );
+    chatApiMock.getChatWorkspaceTree.mockResolvedValueOnce(
+      makeTreeResult(
+        '',
+        [
+          {
+            name: 'chat2-safe.ts',
+            path: 'chat2-safe.ts',
+            kind: 'file',
+            sizeBytes: 120,
+            expandable: false,
+            ignoredOrHeavy: false,
+            referenceable: true
+          }
+        ],
+        CHAT_ID_2
+      )
+    );
+    rerender(
+      <ChatWorkspace
+        chat={chat2}
+        role={BASE_ROLE}
+        roles={[BASE_ROLE]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        resources={[SKILL_RESOURCE]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+
+    // Late resolution from previous chat carries stale chat1 entries -> must be dropped
+    resolveDir1C(
+      makeTreeResult(
+        '',
+        [
+          {
+            name: 'old-secret.ts',
+            path: 'old-secret.ts',
+            kind: 'file',
+            sizeBytes: 120,
+            expandable: false,
+            ignoredOrHeavy: false,
+            referenceable: true
+          }
+        ],
+        CHAT_ID_1
+      )
+    );
+
+    const boxChat2 = screen.getByLabelText('给 核心工程师 发消息') as HTMLTextAreaElement;
+    fireEvent.change(boxChat2, { target: { value: '@', selectionStart: 1, selectionEnd: 1 } });
+    await waitFor(() => {
+      expect(screen.getByRole('option', { name: /chat2-safe\.ts/ })).toBeVisible();
+    });
+    expect(screen.queryByRole('option', { name: /old-secret\.ts/ })).toBeNull();
+    expect(screen.queryByRole('option', { name: /pre-cd-secret\.ts/ })).toBeNull();
+  });
+
+  it('WBX2-R1-03 & U2: reopens split-terminal pane automatically in split-terminal mode and drags/keyboards/resets horizontal splitter', async () => {
+    const user = userEvent.setup();
+    const chat = makeChat();
+    setupDefaultChatMocks(chat);
+    chatApiMock.listChats.mockResolvedValue([chat]);
+    chatApiMock.listRoles.mockResolvedValue([BASE_ROLE]);
+    chatApiMock.listRuntimeConfigs.mockResolvedValue([CODEX_CONFIG]);
+    chatApiMock.listRuntimesWithPreferences.mockResolvedValue({
+      installations: [CODEX_RUNTIME],
+      preferences: {}
+    });
+    chatApiMock.listRuntimes.mockResolvedValue([CODEX_RUNTIME]);
+    chatApiMock.listCredentials.mockResolvedValue([]);
+    chatApiMock.listResources.mockResolvedValue([SKILL_RESOURCE]);
+    chatApiMock.getRole.mockResolvedValue(BASE_ROLE);
+    chatApiMock.resolveRole.mockResolvedValue({
+      role: { roleId: BASE_ROLE.roleId, revision: BASE_ROLE.revision },
+      scopeId: BASE_ROLE.roleId,
+      runtimeConfig: CODEX_CONFIG,
+      runtime: CODEX_RUNTIME
+    });
+    localStorage.setItem(
+      WORKBENCH_LAYOUT_PREFS_STORAGE_KEY,
+      JSON.stringify({ rightPanelLayout: 'split-terminal', rightTerminalRatio: 0.42 })
+    );
+    window.history.replaceState({}, '', `/chats/${CHAT_ID_1}`);
+
+    render(<App />);
+
+    const workspaceToggle = await screen.findByRole('button', { name: '工作区文件' });
+    await user.click(workspaceToggle);
+    const drawer = await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
+    expect(within(drawer).getByRole('region', { name: '项目终端抽屉' })).toBeVisible();
+
+    // Collapse embedded terminal while drawer remains open
+    await user.click(within(drawer).getByRole('button', { name: '收起项目终端抽屉' }));
+    expect(within(drawer).queryByRole('region', { name: '项目终端抽屉' })).toBeNull();
+
+    // Close right panel completely, then reopen -> split-terminal MUST automatically restore!
+    await user.click(within(drawer).getByRole('button', { name: '关闭工作区抽屉' }));
+    await user.click(workspaceToggle);
+    const reopenedDrawer = await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
+    expect(within(reopenedDrawer).getByRole('region', { name: '项目终端抽屉' })).toBeVisible();
+    const splitter = within(reopenedDrawer).getByRole('separator', {
+      name: '调整右侧终端分屏高度'
+    });
+
+    // U2: Keyboard ArrowUp step updates ratio and persists to localStorage
+    splitter.focus();
+    fireEvent.keyDown(splitter, { key: 'ArrowUp' });
+    await waitFor(() => {
+      const prefs = JSON.parse(localStorage.getItem(WORKBENCH_LAYOUT_PREFS_STORAGE_KEY) ?? '{}');
+      expect(prefs.rightTerminalRatio).not.toBe(0.42);
+    });
+
+    // U2: Double-click resets back to default 0.42
+    fireEvent.doubleClick(splitter);
+    await waitFor(() => {
+      const prefs = JSON.parse(localStorage.getItem(WORKBENCH_LAYOUT_PREFS_STORAGE_KEY) ?? '{}');
+      expect(prefs.rightTerminalRatio).toBe(0.42);
+    });
+
+    // U2: Pointer drag upward increases terminal split ratio
+    fireEvent.pointerDown(splitter, { pointerId: 1, button: 0, clientY: 400 });
+    fireEvent.pointerMove(splitter, { pointerId: 1, clientY: 320 });
+    fireEvent.pointerUp(splitter, { pointerId: 1, clientY: 320 });
+    await waitFor(() => {
+      const prefs = JSON.parse(localStorage.getItem(WORKBENCH_LAYOUT_PREFS_STORAGE_KEY) ?? '{}');
+      expect(prefs.rightTerminalRatio).toBeGreaterThan(0.42);
+      expect(document.documentElement.style.getPropertyValue('--right-terminal-ratio')).toBe(
+        String(prefs.rightTerminalRatio)
+      );
+    });
+  });
+
+  it('WBX2-R1-04: preserves legacy editId-less /cd draft when switching directory from topbar popover', async () => {
+    const user = userEvent.setup();
+    const legacyChat = makeChat({ chatId: CHAT_ID_LEGACY });
+    setupDefaultChatMocks(legacyChat);
+    sessionStorage.setItem(
+      `workbench.chat-draft.v1:${CHAT_ID_LEGACY}`,
+      JSON.stringify({
+        text: '/cd /repo/other',
+        revision: 1,
+        projectRefs: [],
+        attachments: []
+      })
+    );
+    chatApiMock.submitInput.mockImplementation(
+      async (id: string, body: { inputId: string; kind: 'message' | 'directory_command'; text: string }) => ({
+        inputId: body.inputId,
+        chatId: id,
+        status: 'accepted',
+        input: {
+          inputId: body.inputId,
+          chatId: id,
+          kind: body.kind,
+          text: body.text,
+          status: 'accepted',
+          queueOrder: 1,
+          revision: 2,
+          createdAt: '2026-12-05T00:05:00.000Z',
+          updatedAt: '2026-12-05T00:05:00.000Z'
+        }
+      })
+    );
+
+    render(
+      <ChatWorkspace
+        chat={legacyChat}
+        role={BASE_ROLE}
+        roles={[BASE_ROLE]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        resources={[SKILL_RESOURCE]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+
+    const textarea = screen.getByLabelText('给 核心工程师 发消息') as HTMLTextAreaElement;
+    expect(textarea.value).toBe('/cd /repo/other');
+
+    await user.click(screen.getByRole('button', { name: '切换工作区目录' }));
+    const dialog = await screen.findByRole('dialog', { name: '选择工作区目录' });
+    await user.click(within(dialog).getByRole('button', { name: /sideline-repo/ }));
+
+    await waitFor(() => {
+      expect(chatApiMock.submitInput).toHaveBeenCalledWith(
+        CHAT_ID_LEGACY,
+        expect.objectContaining({
+          kind: 'directory_command',
+          text: '/cd /repo/other'
+        })
+      );
+      expect(screen.queryByRole('dialog', { name: '选择工作区目录' })).toBeNull();
+    });
+    // Legacy draft without editId MUST NOT be wiped!
+    expect(textarea.value).toBe('/cd /repo/other');
+  });
+
+  it('WBX2-R1-05: restores focus to dir trigger when clicking non-interactive outside area from inside popover, without stealing focus from interactive targets', async () => {
+    const user = userEvent.setup();
+    const chat = makeChat();
+    setupDefaultChatMocks(chat);
+
+    render(
+      <ChatWorkspace
+        chat={chat}
+        role={BASE_ROLE}
+        roles={[BASE_ROLE]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        resources={[SKILL_RESOURCE]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+
+    const dirTrigger = screen.getByRole('button', { name: '切换工作区目录' });
+    await user.click(dirTrigger);
+    await screen.findByRole('dialog', { name: '选择工作区目录' });
+
+    const customInput = screen.getByLabelText('自定义工作区绝对路径');
+    customInput.focus();
+    expect(document.activeElement).toBe(customInput);
+
+    // Click non-interactive blank container -> closes and restores focus to dirTrigger
+    const nonInteractive = document.querySelector('.chat-notices') as HTMLElement;
+    fireEvent(nonInteractive, new PointerEvent('pointerdown', { bubbles: true }));
+    expect(screen.queryByRole('dialog', { name: '选择工作区目录' })).toBeNull();
+    expect(document.activeElement).toBe(dirTrigger);
+
+    // Open again, focus input, click another interactive button -> does NOT steal focus from that button
+    await user.click(dirTrigger);
+    await screen.findByRole('dialog', { name: '选择工作区目录' });
+    screen.getByLabelText('自定义工作区绝对路径').focus();
+
+    const filesTrigger = screen.getByRole('button', { name: '工作区文件' });
+    filesTrigger.focus();
+    fireEvent(filesTrigger, new PointerEvent('pointerdown', { bubbles: true }));
+    expect(screen.queryByRole('dialog', { name: '选择工作区目录' })).toBeNull();
+    expect(document.activeElement).toBe(filesTrigger);
   });
 });

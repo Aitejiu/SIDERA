@@ -1259,6 +1259,8 @@
 }
 
 .composer {
+  position: relative;
+  overflow: visible;
   width: 100%;
   max-width: min(var(--chat-measure-max, 768px), 100%);
   margin: 0;
@@ -2118,14 +2120,22 @@
 }
 
 .composer-suggestions {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 30;
   display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
   gap: 4px;
-  margin: 2px 0 6px;
+  margin: 0;
   padding: 6px;
+  max-height: min(320px, 48dvh);
   border: 1px solid var(--control-border);
   border-radius: var(--radius-md);
   background: var(--surface-raised);
   box-shadow: var(--shadow-menu);
+  overflow: hidden;
 }
 
 .composer-suggestions__header {
@@ -2198,7 +2208,8 @@
 }
 
 .composer-suggestions__list {
-  max-height: 244px;
+  min-height: 0;
+  max-height: 100%;
   overflow-y: auto;
   overscroll-behavior: contain;
 }

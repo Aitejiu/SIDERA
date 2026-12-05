@@ -20,6 +20,8 @@ export interface ChatDraftRecord {
   readonly projectRefs: readonly ChatProjectRef[];
   /** Ordered attachment selection; bytes live in browser storage, not here. */
   readonly attachments: readonly ChatDraftAttachment[];
+  /** Mounted `/` skill slug belonging to this exact draft generation. */
+  readonly activeSkill?: string;
   /** Private identity of this exact edit generation; absent on legacy records. */
   readonly editId?: string;
 }
@@ -107,6 +109,12 @@ function attachments(value: unknown): readonly ChatDraftAttachment[] {
   });
 }
 
+function parseActiveSkill(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed === '' ? undefined : trimmed;
+}
+
 function parse(value: string | null): ChatDraftRecord | undefined {
   if (value === null) return undefined;
   try {
@@ -114,13 +122,16 @@ function parse(value: string | null): ChatDraftRecord | undefined {
       text?: unknown;
       revision?: unknown;
       projectRefs?: unknown;
+      activeSkill?: unknown;
     };
     if (typeof record.text !== 'string' || typeof record.revision !== 'number') return undefined;
+    const activeSkill = parseActiveSkill(record.activeSkill);
     return {
       text: record.text,
       revision: Math.max(0, record.revision),
       projectRefs: projectRefs(record.projectRefs),
       attachments: attachments((record as { attachments?: unknown }).attachments),
+      ...(activeSkill === undefined ? {} : { activeSkill }),
       ...(typeof (record as { editId?: unknown }).editId === 'string' &&
       (record as { editId: string }).editId !== ''
         ? { editId: (record as { editId: string }).editId }
@@ -283,9 +294,14 @@ export function updateChatDraft(
   text: string,
   projectRefsValue?: readonly ChatProjectRef[],
   minimumRevision = 0,
-  attachmentsValue?: readonly ChatDraftAttachment[]
+  attachmentsValue?: readonly ChatDraftAttachment[],
+  activeSkillValue?: string | null
 ): ChatDraftRecord {
   const previous = loadChatDraft(chatId);
+  const nextActiveSkill =
+    activeSkillValue === undefined
+      ? previous.activeSkill
+      : parseActiveSkill(activeSkillValue);
   return store(chatId, {
     text,
     // A missing key resets the cached revision to 0. While an original pending
@@ -294,6 +310,7 @@ export function updateChatDraft(
     revision: Math.max(previous.revision, minimumRevision) + 1,
     projectRefs: projectRefsValue ?? previous.projectRefs,
     attachments: attachmentsValue ?? previous.attachments,
+    ...(nextActiveSkill === undefined ? {} : { activeSkill: nextActiveSkill }),
     editId: newEditId()
   });
 }
@@ -323,13 +340,16 @@ export function restoreChatDraft(
   chatId: string,
   text: string,
   refs: readonly ChatProjectRef[],
-  restoredAttachments: readonly ChatDraftAttachment[] = []
+  restoredAttachments: readonly ChatDraftAttachment[] = [],
+  restoredActiveSkill?: string
 ): ChatDraftRecord | undefined {
+  const normalizedSkill = parseActiveSkill(restoredActiveSkill);
   const record: ChatDraftRecord = {
     text,
     revision: loadChatDraft(chatId).revision + 1,
     projectRefs: refs,
     attachments: restoredAttachments,
+    ...(normalizedSkill === undefined ? {} : { activeSkill: normalizedSkill }),
     editId: newEditId()
   };
   if (!write(chatId, record)) return undefined;

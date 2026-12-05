@@ -15,6 +15,10 @@ export interface PendingSubmission {
   readonly projectRefs?: readonly ChatProjectRef[];
   /** Lightweight attachment selection; bytes remain in browser storage. */
   readonly draftAttachments?: readonly ChatDraftAttachment[];
+  /** Mounted `/` skill slug bound to this submission generation. */
+  readonly activeSkill?: string;
+  /** Explicit flag preserving live/legacy drafts (e.g. topbar directory switcher `/cd`). */
+  readonly preserveDraft?: boolean;
 }
 
 const STORAGE_PREFIX = 'workbench.chat-pending.v1:';
@@ -103,6 +107,10 @@ function parsePending(value: string | null): PendingSubmission | undefined {
     }
     const refs = parseProjectRefs(parsed.projectRefs);
     const draftAttachments = parseDraftAttachments(parsed.draftAttachments);
+    const activeSkill =
+      typeof parsed.activeSkill === 'string' && parsed.activeSkill.trim() !== ''
+        ? parsed.activeSkill.trim()
+        : undefined;
     return {
       inputId: parsed.inputId,
       snapshot: parsed.snapshot,
@@ -114,7 +122,9 @@ function parsePending(value: string | null): PendingSubmission | undefined {
         ? { draftEditId: parsed.draftEditId }
         : {}),
       ...(refs === undefined ? {} : { projectRefs: refs }),
-      ...(draftAttachments === undefined ? {} : { draftAttachments })
+      ...(draftAttachments === undefined ? {} : { draftAttachments }),
+      ...(activeSkill === undefined ? {} : { activeSkill }),
+      ...(parsed.preserveDraft === true ? { preserveDraft: true } : {})
     };
   } catch {
     return undefined;
