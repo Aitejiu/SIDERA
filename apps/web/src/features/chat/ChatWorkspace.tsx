@@ -8,7 +8,8 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
-  type KeyboardEvent as ReactKeyboardEvent
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode
 } from 'react';
 import {
   AlertCircle,
@@ -39,6 +40,12 @@ import {
 import { ChatComposer } from './ChatComposer.js';
 import { ChatProjectTerminalDrawer } from './ChatProjectTerminalDrawer.js';
 import { ChatWorkspaceDrawer } from './ChatWorkspaceDrawer.js';
+import { PaneResizeHandle } from '../../app/PaneResizeHandle.js';
+import {
+  RIGHT_PANEL_WIDTH_DEFAULT,
+  RIGHT_PANEL_WIDTH_MAX,
+  RIGHT_PANEL_WIDTH_MIN
+} from '../../app/workbenchLayoutPrefs.js';
 import {
   appendWorkspacePathToDraft,
   extractSkillFrontmatterMetadata,
@@ -398,6 +405,12 @@ interface ChatWorkspaceProps {
   readonly runtimes?: readonly RuntimeInstallation[];
   readonly runtimePreferences?: Readonly<Record<string, string>>;
   readonly resources?: readonly ResourceSummary[];
+  readonly tabsSlot?: ReactNode;
+  readonly rightPanelWidth?: number;
+  readonly rightPanelMaxWidth?: number;
+  readonly onRightPanelWidthChange?: (next: number) => void;
+  readonly onRightPanelWidthReset?: () => void;
+  readonly onRightDrawerDockedChange?: (docked: boolean) => void;
   readonly onChatChanged: (chat: ChatSummary) => void;
   readonly onArchive: (chat: ChatSummary) => Promise<void>;
   readonly onStartNewChat?: () => void;
@@ -1918,6 +1931,12 @@ export function ChatWorkspace({
   runtimes = EMPTY_RUNTIMES,
   runtimePreferences = EMPTY_RUNTIME_PREFS,
   resources = EMPTY_RESOURCES,
+  tabsSlot,
+  rightPanelWidth,
+  rightPanelMaxWidth,
+  onRightPanelWidthChange,
+  onRightPanelWidthReset,
+  onRightDrawerDockedChange,
   onChatChanged,
   onArchive,
   onStartNewChat,
@@ -1928,6 +1947,7 @@ export function ChatWorkspace({
   const [terminalDrawerOpen, setTerminalDrawerOpen] = useState(false);
   const terminalToggleRef = useRef<HTMLButtonElement | null>(null);
   const [workspaceDrawerOpen, setWorkspaceDrawerOpen] = useState(false);
+  const [fallbackRightWidth, setFallbackRightWidth] = useState(RIGHT_PANEL_WIDTH_DEFAULT);
   const [workspaceTab, setWorkspaceTab] = useState<'tree' | 'git'>('tree');
   const [workspaceRefreshToken, setWorkspaceRefreshToken] = useState(0);
   const workspaceToggleRef = useRef<HTMLButtonElement | null>(null);
@@ -1961,6 +1981,13 @@ export function ChatWorkspace({
       window.removeEventListener('resize', update);
     };
   }, []);
+
+  useLayoutEffect(() => {
+    onRightDrawerDockedChange?.(workspaceDrawerOpen && !isOverlayViewport);
+    return () => {
+      onRightDrawerDockedChange?.(false);
+    };
+  }, [isOverlayViewport, onRightDrawerDockedChange, workspaceDrawerOpen]);
 
   useEffect(() => {
     setTerminalDrawerOpen(false);
@@ -5945,9 +5972,22 @@ export function ChatWorkspace({
     }
   };
 
+  const activeRightWidth = rightPanelWidth ?? fallbackRightWidth;
+  const activeRightMaxWidth = rightPanelMaxWidth ?? RIGHT_PANEL_WIDTH_MAX;
+  const handleRightResize = onRightPanelWidthChange ?? setFallbackRightWidth;
+  const handleRightResizeReset =
+    onRightPanelWidthReset ?? (() => setFallbackRightWidth(RIGHT_PANEL_WIDTH_DEFAULT));
+
   return (
     <section ref={workspaceRef} className="chat-workspace" aria-label={data.chat.title}>
-      <header className="chat-header">
+      <div
+        className={`chat-workspace-body${
+          workspaceDrawerOpen ? ' chat-workspace-body--drawer-open' : ''
+        }`}
+      >
+        <div className="chat-workspace-stage">
+          {tabsSlot}
+          <header className="chat-header">
         <span className="chat-header__avatar" aria-hidden="true">
           {role?.name.trim().charAt(0) || 'A'}
         </span>
@@ -6501,18 +6541,13 @@ export function ChatWorkspace({
             {actionError}
           </p>
         ) : null}
-      </div>
+          </div>
 
-      <div
-        className={`chat-workspace-body${
-          workspaceDrawerOpen ? ' chat-workspace-body--drawer-open' : ''
-        }`}
-      >
-        <div
-          className="chat-workspace-main"
-          inert={workspaceDrawerOpen && isOverlayViewport ? true : undefined}
-        >
-          <ChatMessages
+          <div
+            className="chat-workspace-main"
+            inert={workspaceDrawerOpen && isOverlayViewport ? true : undefined}
+          >
+            <ChatMessages
             chat={data.chat}
             records={visibleRecords}
             turns={timeline.turns}
@@ -6607,7 +6642,22 @@ export function ChatWorkspace({
               pendingSubmission === null
             }
           />
+          </div>
         </div>
+
+        {workspaceDrawerOpen && !isOverlayViewport ? (
+          <PaneResizeHandle
+            orientation="vertical"
+            invertDelta
+            value={activeRightWidth}
+            min={RIGHT_PANEL_WIDTH_MIN}
+            max={activeRightMaxWidth}
+            defaultValue={RIGHT_PANEL_WIDTH_DEFAULT}
+            label="调整右侧工作区面板宽度"
+            onChange={handleRightResize}
+            onReset={handleRightResizeReset}
+          />
+        ) : null}
 
         <ChatWorkspaceDrawer
           chatId={data.chat.chatId}

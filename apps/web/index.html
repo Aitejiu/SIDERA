@@ -3,7 +3,35 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="light" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      (() => {
+        try {
+          const raw = window.localStorage.getItem('workbench.layout-prefs.v1');
+          let theme = 'light';
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.theme === 'string') {
+              theme = parsed.theme;
+            }
+          }
+          const dark =
+            theme === 'dark' ||
+            (theme === 'system' &&
+              typeof window.matchMedia === 'function' &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches);
+          const resolved = dark ? 'dark' : 'light';
+          const root = document.documentElement;
+          root.dataset.theme = resolved;
+          root.style.colorScheme = resolved;
+          root.style.backgroundColor = resolved === 'dark' ? '#0d0d10' : '#f4f4f5';
+          const meta = document.querySelector('meta[name="color-scheme"]');
+          if (meta) meta.setAttribute('content', resolved);
+        } catch {
+          document.documentElement.dataset.theme = 'light';
+        }
+      })();
+    </script>
     <title>Agent Workbench</title>
   </head>
   <body>

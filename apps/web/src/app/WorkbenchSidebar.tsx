@@ -36,6 +36,8 @@ export interface WorkbenchSidebarProps {
   readonly runtimes?: readonly RuntimeInstallation[];
   readonly loadingChats?: boolean;
   readonly chatError?: string | null;
+  readonly loadingRoles?: boolean;
+  readonly roleError?: string | null;
   readonly grouping?: WorkbenchSidebarGrouping;
   readonly onGroupingChange?: (next: WorkbenchSidebarGrouping) => void;
   readonly onNewChat?: () => void;
@@ -48,6 +50,7 @@ export interface WorkbenchSidebarProps {
   readonly onChatWithRole?: (roleId: string) => void;
   readonly onOpenRoleSettings?: (roleId: string) => void;
   readonly onRetryChats?: () => void;
+  readonly onRetryRoles?: () => void;
   readonly onCollapse?: () => void;
   readonly onToggleAppearance?: () => void;
   readonly appearanceOpen?: boolean;
@@ -78,6 +81,16 @@ function navButtonClass(active: boolean): string {
   return `workbench-nav__item${active ? ' is-active' : ''}`;
 }
 
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  const candidates = container.querySelectorAll<HTMLElement>(
+    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+  );
+  return [...candidates].filter((el) => {
+    const style = window.getComputedStyle(el);
+    return style.display !== 'none' && style.visibility !== 'hidden';
+  });
+}
+
 export function WorkbenchSidebar({
   active,
   chats = [],
@@ -87,6 +100,8 @@ export function WorkbenchSidebar({
   runtimes = [],
   loadingChats = false,
   chatError = null,
+  loadingRoles = false,
+  roleError = null,
   grouping = 'by-agent',
   onGroupingChange,
   onNewChat,
@@ -99,6 +114,7 @@ export function WorkbenchSidebar({
   onChatWithRole,
   onOpenRoleSettings,
   onRetryChats,
+  onRetryRoles,
   onCollapse,
   onToggleAppearance,
   appearanceOpen = false,
@@ -115,10 +131,18 @@ export function WorkbenchSidebar({
     if (!isDrawer) return;
     const container = asideRef.current;
     if (!container) return;
-    const first = container.querySelector<HTMLElement>(
-      'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'
-    );
-    (first ?? container).focus();
+    const focusable = getFocusableElements(container);
+    (focusable[0] ?? container).focus();
+
+    const handleFocusIn = (event: FocusEvent) => {
+      const target = event.target as Node | null;
+      if (!target || container.contains(target)) return;
+      if (target instanceof HTMLElement && target.closest('[role="dialog"]')) return;
+      const elements = getFocusableElements(container);
+      (elements[0] ?? container).focus();
+    };
+    document.addEventListener('focusin', handleFocusIn);
+    return () => document.removeEventListener('focusin', handleFocusIn);
   }, [isDrawer]);
 
   const chatsActive = active === 'chats' || active === 'terminals';
@@ -221,10 +245,32 @@ export function WorkbenchSidebar({
   };
 
   const handleAsideKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (isDrawer && event.key === 'Escape') {
+    if (!isDrawer) return;
+    if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
       onCollapse?.();
+      return;
+    }
+    if (event.key === 'Tab' && asideRef.current) {
+      const focusable = getFocusableElements(asideRef.current);
+      if (focusable.length === 0) {
+        event.preventDefault();
+        asideRef.current.focus();
+        return;
+      }
+      const first = focusable[0]!;
+      const last = focusable[focusable.length - 1]!;
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (event.shiftKey) {
+        if (!activeEl || !asideRef.current.contains(activeEl) || activeEl === first) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (!activeEl || !asideRef.current.contains(activeEl) || activeEl === last) {
+        event.preventDefault();
+        first.focus();
+      }
     }
   };
 
@@ -344,6 +390,7 @@ export function WorkbenchSidebar({
             <button
               ref={appearanceButtonRef}
               type="button"
+              data-appearance-trigger="true"
               className={`workbench-sidebar__icon-btn${appearanceOpen ? ' is-open' : ''}`}
               aria-label="外观与布局"
               aria-expanded={appearanceOpen}
@@ -372,51 +419,61 @@ export function WorkbenchSidebar({
         <button
           type="button"
           className={navButtonClass(chatsActive)}
+          aria-label="对话"
           aria-current={chatsActive ? 'page' : undefined}
+          title="对话"
           onClick={onOpenChats}
         >
-          <MessageSquare size={14} aria-hidden="true" />
+          <MessageSquare size={13} aria-hidden="true" />
           <span>对话</span>
         </button>
 
         <button
           type="button"
           className={navButtonClass(active === 'roles')}
+          aria-label="智能体"
           aria-current={active === 'roles' ? 'page' : undefined}
+          title="智能体"
           onClick={onOpenRoles}
         >
-          <Bot size={14} aria-hidden="true" />
+          <Bot size={13} aria-hidden="true" />
           <span>智能体</span>
         </button>
 
         <button
           type="button"
           className={navButtonClass(runtimesActive)}
+          aria-label="运行时"
           aria-current={runtimesActive ? 'page' : undefined}
+          title="运行时"
           onClick={onOpenRuntimes}
         >
-          <Cpu size={14} aria-hidden="true" />
-          <span>运行时</span>
+          <Cpu size={13} aria-hidden="true" />
+          <span>运行</span>
         </button>
 
         <button
           type="button"
           className={navButtonClass(active === 'connections')}
+          aria-label="连接与凭据"
           aria-current={active === 'connections' ? 'page' : undefined}
+          title="连接与凭据"
           onClick={onOpenConnections}
         >
-          <KeyRound size={14} aria-hidden="true" />
-          <span>连接与凭据</span>
+          <KeyRound size={13} aria-hidden="true" />
+          <span>凭据</span>
         </button>
 
         <button
           type="button"
           className={navButtonClass(active === 'skills')}
+          aria-label="技能库"
           aria-current={active === 'skills' ? 'page' : undefined}
+          title="技能库"
           onClick={onOpenSkills}
         >
-          <Boxes size={14} aria-hidden="true" />
-          <span>技能库</span>
+          <Boxes size={13} aria-hidden="true" />
+          <span>技能</span>
         </button>
       </nav>
 
@@ -472,14 +529,28 @@ export function WorkbenchSidebar({
           </div>
 
           <div className="workbench-sidebar__scroll">
-            {loadingChats && chats.length === 0 ? (
-              <p className="workbench-sidebar__state">正在读取对话…</p>
+            {!loadingRoles && roleError ? (
+              <div className="workbench-sidebar__alert" role="alert">
+                <AlertCircle size={14} aria-hidden="true" />
+                <div className="workbench-sidebar__alert-body">
+                  <strong>智能体列表读取失败</strong>
+                  <span>{roleError}</span>
+                </div>
+                {onRetryRoles ? (
+                  <button type="button" className="quiet-button" onClick={onRetryRoles}>
+                    重试
+                  </button>
+                ) : null}
+              </div>
             ) : null}
 
             {!loadingChats && chatError ? (
-              <div className="workbench-sidebar__state workbench-sidebar__state--error" role="alert">
-                <AlertCircle size={15} aria-hidden="true" />
-                <p>{chatError}</p>
+              <div className="workbench-sidebar__alert" role="alert">
+                <AlertCircle size={14} aria-hidden="true" />
+                <div className="workbench-sidebar__alert-body">
+                  <strong>会话列表读取失败</strong>
+                  <span>{chatError}</span>
+                </div>
                 {onRetryChats ? (
                   <button type="button" className="quiet-button" onClick={onRetryChats}>
                     重试
@@ -488,16 +559,22 @@ export function WorkbenchSidebar({
               </div>
             ) : null}
 
-            {!loadingChats && !chatError && grouping === 'by-agent' ? (
+            {loadingChats && chats.length === 0 && activeRoles.length === 0 && !roleError && !chatError ? (
+              <p className="workbench-sidebar__state">正在读取对话…</p>
+            ) : null}
+
+            {grouping === 'by-agent' ? (
               agentGroups.groups.length === 0 && agentGroups.otherChats.length === 0 ? (
-                <div className="workbench-sidebar__state">
-                  <p>{normalizedQuery !== '' ? '未找到匹配的智能体或对话。' : '还没有活跃智能体或对话。'}</p>
-                  {normalizedQuery === '' && onNewChat ? (
-                    <button type="button" className="quiet-button" onClick={onNewChat}>
-                      新建对话
-                    </button>
-                  ) : null}
-                </div>
+                !loadingRoles && !loadingChats && !roleError && !chatError ? (
+                  <div className="workbench-sidebar__state">
+                    <p>{normalizedQuery !== '' ? '未找到匹配的智能体或对话。' : '还没有活跃智能体或对话。'}</p>
+                    {normalizedQuery === '' && onNewChat ? (
+                      <button type="button" className="quiet-button" onClick={onNewChat}>
+                        新建对话
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null
               ) : (
                 <div className="workbench-agent-tree">
                   {agentGroups.groups.map(({ role, chats: roleChats }) => {
@@ -603,16 +680,18 @@ export function WorkbenchSidebar({
               )
             ) : null}
 
-            {!loadingChats && !chatError && grouping === 'recent' ? (
+            {grouping === 'recent' ? (
               recentChats.length === 0 ? (
-                <div className="workbench-sidebar__state">
-                  <p>{normalizedQuery !== '' ? '未找到匹配的对话。' : '还没有对话。'}</p>
-                  {normalizedQuery === '' && onNewChat ? (
-                    <button type="button" className="quiet-button" onClick={onNewChat}>
-                      新建对话
-                    </button>
-                  ) : null}
-                </div>
+                !loadingChats && !chatError ? (
+                  <div className="workbench-sidebar__state">
+                    <p>{normalizedQuery !== '' ? '未找到匹配的对话。' : '还没有对话。'}</p>
+                    {normalizedQuery === '' && onNewChat ? (
+                      <button type="button" className="quiet-button" onClick={onNewChat}>
+                        新建对话
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null
               ) : (
                 <div className="workbench-recent-list">
                   {recentChats.map((chat) =>

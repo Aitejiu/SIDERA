@@ -30,6 +30,35 @@ interface PopoverCoords {
 const POPOVER_WIDTH = 316;
 const POPOVER_MARGIN = 12;
 
+function findFallbackAppearanceTrigger(): HTMLElement | null {
+  const candidates = document.querySelectorAll<HTMLElement>('[data-appearance-trigger="true"]');
+  for (const candidate of candidates) {
+    if (candidate.closest('[inert]')) continue;
+    const style = window.getComputedStyle(candidate);
+    if (style.display !== 'none' && style.visibility !== 'hidden') {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function restoreTriggerFocus(anchor: HTMLElement | null): void {
+  if (anchor && anchor.isConnected && !anchor.closest('[inert]')) {
+    anchor.focus();
+    return;
+  }
+  findFallbackAppearanceTrigger()?.focus();
+}
+
+function isFocusableInteractiveTarget(target: Node): boolean {
+  if (!(target instanceof Element)) return false;
+  return (
+    target.closest(
+      'button:not([disabled]), a[href], input:not([disabled]), textarea:not([disabled]), select:not([disabled]), summary, [role="button"], [role="tab"], [tabindex]:not([tabindex="-1"])'
+    ) !== null
+  );
+}
+
 export function WorkbenchAppearancePopover({
   open,
   prefs,
@@ -40,11 +69,25 @@ export function WorkbenchAppearancePopover({
 }: WorkbenchAppearancePopoverProps) {
   const titleId = useId();
   const panelRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const anchorElementRef = useRef(anchorRef);
+  anchorElementRef.current = anchorRef;
+  const mountedRef = useRef(true);
   const [coords, setCoords] = useState<PopoverCoords>({ top: 52, left: 16 });
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useLayoutEffect(() => {
     if (!open) return;
-    const anchor = anchorRef.current;
+    const rawAnchor = anchorRef.current;
+    const anchor =
+      rawAnchor && rawAnchor.isConnected ? rawAnchor : findFallbackAppearanceTrigger();
     if (!anchor) return;
     const rect = anchor.getBoundingClientRect();
     if (rect.width === 0 && rect.height === 0) {
@@ -56,22 +99,42 @@ export function WorkbenchAppearancePopover({
     const maxTop = Math.max(POPOVER_MARGIN, window.innerHeight - 380);
     const top = Math.min(maxTop, rect.bottom + 6);
     setCoords({ top, left });
-  }, [anchorRef, open]);
+  }, [anchorRef, open, prefs.leftSidebarOpen]);
 
   useEffect(() => {
     if (!open) return;
     const panel = panelRef.current;
-    if (panel) {
-      const firstControl = panel.querySelector<HTMLElement>('button:not([disabled]), input:not([disabled])');
-      (firstControl ?? panel).focus();
-    }
+    if (!panel) return;
+    const firstControl = panel.querySelector<HTMLElement>(
+      'button:not([disabled]), input:not([disabled])'
+    );
+    (firstControl ?? panel).focus();
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+
+    const closeAndMaybeRestoreFocus = (shouldRestoreFocus: boolean) => {
+      onCloseRef.current();
+      if (!shouldRestoreFocus) return;
+      const anchor = anchorElementRef.current.current;
+      restoreTriggerFocus(anchor);
+      // Do not cancel this fallback when `open` flips to false: real browsers fire mousedown
+      // blur immediately after React processes pointerdown.
+      window.requestAnimationFrame(() => {
+        if (!mountedRef.current) return;
+        const active = document.activeElement;
+        if (!active || active === document.body || active === document.documentElement) {
+          restoreTriggerFocus(anchorElementRef.current.current);
+        }
+      });
+    };
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        onClose();
-        anchorRef.current?.focus();
+        closeAndMaybeRestoreFocus(true);
       }
     };
 
@@ -79,8 +142,8 @@ export function WorkbenchAppearancePopover({
       const target = event.target as Node | null;
       if (!target) return;
       if (panelRef.current?.contains(target)) return;
-      if (anchorRef.current?.contains(target)) return;
-      onClose();
+      if (anchorElementRef.current.current?.contains(target)) return;
+      closeAndMaybeRestoreFocus(!isFocusableInteractiveTarget(target));
     };
 
     document.addEventListener('keydown', handleKeyDown, true);
@@ -89,7 +152,7 @@ export function WorkbenchAppearancePopover({
       document.removeEventListener('keydown', handleKeyDown, true);
       document.removeEventListener('pointerdown', handlePointerDown, true);
     };
-  }, [anchorRef, onClose, open]);
+  }, [open]);
 
   if (!open) return null;
 
@@ -140,8 +203,8 @@ export function WorkbenchAppearancePopover({
           className="icon-button"
           aria-label="关闭外观与布局"
           onClick={() => {
-            onClose();
-            anchorRef.current?.focus();
+            onCloseRef.current();
+            restoreTriggerFocus(anchorElementRef.current.current);
           }}
         >
           <X size={14} aria-hidden="true" />

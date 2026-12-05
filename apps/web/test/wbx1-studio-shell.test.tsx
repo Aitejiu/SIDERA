@@ -21,9 +21,10 @@ import {
   RIGHT_PANEL_WIDTH_MIN,
   WORKBENCH_LAYOUT_PREFS_STORAGE_KEY,
   applyWorkbenchLayoutPrefsToDocument,
-  clampLeftSidebarWidth,
   loadWorkbenchLayoutPrefs,
-  normalizeWorkbenchLayoutPrefs
+  normalizeWorkbenchLayoutPrefs,
+  resolveEffectiveWorkbenchWidths,
+  saveWorkbenchLayoutPrefs
 } from '../src/app/workbenchLayoutPrefs.js';
 import { PaneResizeHandle } from '../src/app/PaneResizeHandle.js';
 
@@ -185,35 +186,48 @@ const chatLegacy: ChatSummary = {
   updatedAt: '2026-12-03T10:00:00.000Z'
 };
 
-function stubMatchMedia(options: { dark?: boolean; narrow?: boolean } = {}) {
+function stubMatchMedia(options: { dark?: boolean; narrow?: boolean; overlay?: boolean } = {}) {
   const listeners = new Map<string, Set<(e: MediaQueryListEvent) => void>>();
+  const state = {
+    dark: Boolean(options.dark),
+    narrow: Boolean(options.narrow),
+    overlay: Boolean(options.overlay ?? options.narrow)
+  };
   vi.stubGlobal(
     'matchMedia',
-    vi.fn((query: string) => {
-      const matches =
-        query === '(prefers-color-scheme: dark)'
-          ? Boolean(options.dark)
-          : query === '(max-width: 959px)'
-            ? Boolean(options.narrow)
-            : false;
-      return {
-        matches,
-        media: query,
-        onchange: null,
-        addEventListener: (_type: string, cb: (e: MediaQueryListEvent) => void) => {
-          const set = listeners.get(query) ?? new Set();
-          set.add(cb);
-          listeners.set(query, set);
-        },
-        removeEventListener: (_type: string, cb: (e: MediaQueryListEvent) => void) => {
-          listeners.get(query)?.delete(cb);
-        },
-        addListener: vi.fn(),
-        removeListener: vi.fn(),
-        dispatchEvent: vi.fn()
-      };
-    })
+    vi.fn((query: string) => ({
+      get matches() {
+        if (query === '(prefers-color-scheme: dark)') return state.dark;
+        if (query === '(max-width: 959px)') return state.narrow;
+        if (query === '(max-width: 1119px)') return state.overlay;
+        return false;
+      },
+      media: query,
+      onchange: null,
+      addEventListener: (_type: string, cb: (e: MediaQueryListEvent) => void) => {
+        const set = listeners.get(query) ?? new Set();
+        set.add(cb);
+        listeners.set(query, set);
+      },
+      removeEventListener: (_type: string, cb: (e: MediaQueryListEvent) => void) => {
+        listeners.get(query)?.delete(cb);
+      },
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn()
+    }))
   );
+  return {
+    emit(query: string, matches: boolean) {
+      if (query === '(prefers-color-scheme: dark)') state.dark = matches;
+      if (query === '(max-width: 959px)') state.narrow = matches;
+      if (query === '(max-width: 1119px)') state.overlay = matches;
+      const event = { matches, media: query } as MediaQueryListEvent;
+      for (const cb of listeners.get(query) ?? []) {
+        cb(event);
+      }
+    }
+  };
 }
 
 beforeEach(() => {
@@ -306,13 +320,61 @@ describe('workbenchLayoutPrefs', () => {
       rightTerminalRatio: 0.75
     });
 
-    // Preserves minimum 380px center stage on narrower desktop viewports
-    expect(clampLeftSidebarWidth(380, 960)).toBe(380);
-    expect(clampLeftSidebarWidth(380, 650)).toBe(380); // below 960 uses drawer mode
-    expect(clampLeftSidebarWidth(380, 700)).toBe(380);
-    // At 760? Wait: 960 - 380 - 16 = 564 >= 380; at 960 with hypothetical min-center 380, max is capped at 380.
-    // Let's also verify a tighter viewport if passed >= 960 doesn't shrink below 210:
-    expect(clampLeftSidebarWidth(100, 1280)).toBe(LEFT_SIDEBAR_WIDTH_MIN);
+    // Unified dual-column clamp guarantees >=380px center stage across docked combinations
+    expect(
+      resolveEffectiveWorkbenchWidths({
+        viewportWidth: 1120,
+        leftDocked: true,
+        rightDocked: true,
+        preferredLeft: 380,
+        preferredRight: 560,
+        frameStyle: 'flush'
+      })
+    ).toEqual({
+      leftWidth: 380,
+      rightWidth: 352,
+      maxLeft: 380,
+      maxRight: 352
+    });
+
+    expect(
+      resolveEffectiveWorkbenchWidths({
+        viewportWidth: 1120,
+        leftDocked: true,
+        rightDocked: true,
+        preferredLeft: 380,
+        preferredRight: 560,
+        frameStyle: 'islands'
+      })
+    ).toEqual({
+      leftWidth: 380,
+      rightWidth: 332,
+      maxLeft: 380,
+      maxRight: 332
+    });
+
+    expect(
+      resolveEffectiveWorkbenchWidths({
+        viewportWidth: 1280,
+        leftDocked: true,
+        rightDocked: false,
+        preferredLeft: 100,
+        preferredRight: 500,
+        frameStyle: 'flush'
+      })
+    ).toEqual({
+      leftWidth: LEFT_SIDEBAR_WIDTH_MIN,
+      rightWidth: 500,
+      maxLeft: LEFT_SIDEBAR_WIDTH_MAX,
+      maxRight: RIGHT_PANEL_WIDTH_MAX
+    });
+
+    // Single write-path validation returns normalized prefs cleanly
+    const persisted = saveWorkbenchLayoutPrefs({
+      ...DEFAULT_WORKBENCH_LAYOUT_PREFS,
+      leftSidebarWidth: 999
+    });
+    expect(persisted.leftSidebarWidth).toBe(LEFT_SIDEBAR_WIDTH_MAX);
   });
 
   it('syncs data-theme, system preference, frameStyle, chatWidth and CSS variables to document', () => {
@@ -437,7 +499,7 @@ describe('WBX-1 three-column shell & unified agent sidebar', () => {
     await waitFor(() => expect(document.querySelector('.workbench-sidebar')).toBeNull());
   });
 
-  it('opens slide-out drawer on narrow (<960px) viewports and closes on Escape restoring focus', async () => {
+  it('opens slide-out drawer on narrow (<960px) viewports, traps focus with Tab loop & focusin pull-back, and restores focus after Escape', async () => {
     stubMatchMedia({ narrow: true });
     const user = userEvent.setup();
     render(<App />);
@@ -449,9 +511,105 @@ describe('WBX-1 three-column shell & unified agent sidebar', () => {
     const drawer = await screen.findByRole('dialog', { name: '工作台导航与会话' });
     expect(drawer).toHaveAttribute('aria-modal', 'true');
 
+    const focusables = [...drawer.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled])')];
+    expect(focusables.length).toBeGreaterThan(3);
+    const first = focusables[0]!;
+    const last = focusables[focusables.length - 1]!;
+
+    first.focus();
+    fireEvent.keyDown(drawer, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(last);
+
+    fireEvent.keyDown(drawer, { key: 'Tab' });
+    expect(document.activeElement).toBe(first);
+
+    // Focus escaping to background gets pulled back inside modal drawer
+    fireEvent.focusIn(menuBtn);
+    expect(drawer.contains(document.activeElement)).toBe(true);
+
     await user.keyboard('{Escape}');
     expect(screen.queryByRole('dialog', { name: '工作台导航与会话' })).not.toBeInTheDocument();
+    expect(document.querySelector('.workspace-shell')?.hasAttribute('inert')).toBe(false);
     expect(document.activeElement).toBe(menuBtn);
+  });
+
+  it('mounts center-right PaneResizeHandle on desktop drawer open and clamps dual widths dynamically at 1120px', async () => {
+    window.innerWidth = 1440;
+    stubMatchMedia({ dark: false, narrow: false, overlay: false });
+    saveWorkbenchLayoutPrefs({
+      ...DEFAULT_WORKBENCH_LAYOUT_PREFS,
+      leftSidebarWidth: 380,
+      rightPanelWidth: 560
+    });
+    window.history.replaceState({}, '', `/chats/${chatAlpha.chatId}`);
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await screen.findByRole('button', { name: '工作区文件' });
+    await user.click(screen.getByRole('button', { name: '工作区文件' }));
+
+    const rightSep = await screen.findByRole('separator', { name: '调整右侧工作区面板宽度' });
+    expect(rightSep).toHaveAttribute('aria-valuenow', '560');
+    expect(document.documentElement.style.getPropertyValue('--right-panel-width')).toBe('560px');
+
+    // Keyboard stepping (inverted delta: ArrowLeft increases, ArrowRight decreases)
+    rightSep.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(document.documentElement.style.getPropertyValue('--right-panel-width')).toBe('544px');
+
+    // Double-click resets right panel back to 324px default
+    await user.dblClick(rightSep);
+    expect(document.documentElement.style.getPropertyValue('--right-panel-width')).toBe('324px');
+
+    // Increase back to max preference, then shrink viewport to 1120px -> clamped to 352px (center >= 380px)
+    rightSep.focus();
+    await user.keyboard('{End}');
+    expect(document.documentElement.style.getPropertyValue('--right-panel-width')).toBe('560px');
+
+    window.innerWidth = 1120;
+    fireEvent(window, new Event('resize'));
+    await waitFor(() =>
+      expect(document.documentElement.style.getPropertyValue('--right-panel-width')).toBe('352px')
+    );
+    expect(rightSep).toHaveAttribute('aria-valuemax', '352');
+  });
+
+  it('reacts live to prefers-color-scheme changes when theme is system', async () => {
+    const media = stubMatchMedia({ dark: false, narrow: false });
+    saveWorkbenchLayoutPrefs({ ...DEFAULT_WORKBENCH_LAYOUT_PREFS, theme: 'system' });
+    render(<App />);
+
+    await screen.findByText('重构三列工作台');
+    expect(document.documentElement.dataset.theme).toBe('light');
+
+    media.emit('(prefers-color-scheme: dark)', true);
+    await waitFor(() => expect(document.documentElement.dataset.theme).toBe('dark'));
+
+    media.emit('(prefers-color-scheme: dark)', false);
+    await waitFor(() => expect(document.documentElement.dataset.theme).toBe('light'));
+  });
+
+  it('isolates chatError and roleError cleanly in WorkbenchSidebar', async () => {
+    api.listChats.mockRejectedValueOnce(new Error('chat list offline'));
+    const user = userEvent.setup();
+    render(<App />);
+
+    await screen.findByText('会话列表读取失败');
+    expect(screen.getByText('架构设计师')).toBeVisible();
+    expect(screen.getByRole('button', { name: '使用 代码审查员 新建对话' })).toBeVisible();
+    expect(screen.getByRole('button', { name: '配置 架构设计师' })).toBeVisible();
+
+    cleanup();
+    api.listChats.mockResolvedValue([chatAlpha]);
+    api.listRoles.mockRejectedValueOnce(new Error('role list offline'));
+    render(<App />);
+
+    await screen.findByText('智能体列表读取失败');
+    expect(screen.queryByText('还没有活跃智能体或对话。')).not.toBeInTheDocument();
+    expect(screen.getByText('重构三列工作台')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '重试' }));
+    await waitFor(() => expect(screen.getByText('架构设计师')).toBeVisible());
   });
 });
 
@@ -570,5 +728,39 @@ describe('WorkbenchAppearancePopover', () => {
     await user.keyboard('{Escape}');
     expect(screen.queryByRole('dialog', { name: '外观与布局' })).not.toBeInTheDocument();
     expect(document.activeElement).toBe(trigger);
+  });
+
+  it('keeps focus on popover setting buttons during keyboard updates, handles outside blank clicks, and recovers focus after trigger unmount', async () => {
+    saveWorkbenchLayoutPrefs({ ...DEFAULT_WORKBENCH_LAYOUT_PREFS, leftSidebarOpen: false });
+    const user = userEvent.setup();
+    render(<App />);
+
+    const utilityTrigger = await screen.findByRole('button', { name: '外观与布局' });
+    await user.click(utilityTrigger);
+
+    const dialog = await screen.findByRole('dialog', { name: '外观与布局' });
+    const darkBtn = within(dialog).getByRole('button', { name: '深色' });
+    darkBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(document.documentElement.dataset.theme).toBe('dark');
+    expect(document.activeElement).toBe(darkBtn);
+
+    // Clicking reset re-expands the left sidebar, unmounting the original utility bar trigger
+    await user.click(within(dialog).getByRole('button', { name: '恢复默认设置' }));
+    await waitFor(() => expect(document.querySelector('.workbench-sidebar')).toBeInTheDocument());
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: '外观与布局' })).not.toBeInTheDocument();
+    const sidebarTrigger = screen.getByRole('button', { name: '外观与布局' });
+    expect(sidebarTrigger).toHaveAttribute('data-appearance-trigger', 'true');
+    expect(document.activeElement).toBe(sidebarTrigger);
+
+    // Re-open and click blank outside area -> closes & restores focus to visible trigger
+    await user.click(sidebarTrigger);
+    await screen.findByRole('dialog', { name: '外观与布局' });
+    const blankArea = document.querySelector('.chat-neutral') as HTMLElement;
+    fireEvent.pointerDown(blankArea);
+    expect(screen.queryByRole('dialog', { name: '外观与布局' })).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(sidebarTrigger);
   });
 });

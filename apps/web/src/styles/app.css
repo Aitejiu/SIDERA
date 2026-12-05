@@ -96,7 +96,7 @@
 }
 
 .nav-row:disabled {
-  color: var(--faint);
+  color: var(--muted);
 }
 
 .nav-row .lucide {
@@ -105,14 +105,14 @@
 
 .nav-soon {
   margin-left: auto;
-  color: var(--faint);
+  color: var(--muted);
   font-size: 11px;
   line-height: 15px;
 }
 
 .nav-group-label {
   margin: 16px 8px 4px;
-  color: var(--faint);
+  color: var(--muted);
   font-size: 11px;
   line-height: 15px;
 }
@@ -126,7 +126,7 @@
 
 .sidebar-note {
   margin: 4px 8px 0;
-  color: var(--faint);
+  color: var(--muted);
   font-size: 11px;
   line-height: 15px;
 }
@@ -234,7 +234,7 @@
 
 .chat-list__title-line time {
   flex: 0 0 auto;
-  color: var(--faint);
+  color: var(--muted);
   font-size: 11px;
   line-height: 15px;
   font-variant-numeric: tabular-nums;
@@ -356,7 +356,7 @@
   border: 0;
   border-radius: 4px;
   background: transparent;
-  color: var(--faint);
+  color: var(--muted);
   font-size: 16px;
   line-height: 20px;
   cursor: pointer;
@@ -632,7 +632,7 @@
 
 .chat-welcome p.muted {
   margin-top: 10px;
-  color: var(--faint);
+  color: var(--muted);
   font-size: 12px;
   line-height: 18px;
 }
@@ -680,14 +680,14 @@
   padding: 0 4px;
   border: 1px solid var(--line);
   border-radius: 3px;
-  color: var(--faint);
+  color: var(--muted);
   font-size: 10px;
   line-height: 14px;
 }
 
 .local-command__header time {
   margin-left: auto;
-  color: var(--faint);
+  color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
 
@@ -707,7 +707,7 @@
 }
 
 .local-command__facts dt {
-  color: var(--faint);
+  color: var(--muted);
 }
 
 .local-command__facts dd {
@@ -757,7 +757,7 @@
   justify-content: flex-end;
   gap: 5px;
   margin-top: 4px;
-  color: var(--faint);
+  color: var(--muted);
   font-size: 11px;
   line-height: 15px;
 }
@@ -861,7 +861,7 @@
 
 .assistant-role {
   margin: 0 0 5px;
-  color: var(--faint);
+  color: var(--muted);
   font-size: 10px;
   line-height: 14px;
 }
@@ -916,7 +916,7 @@
 
 .role-switch-options legend {
   margin-bottom: 2px;
-  color: var(--faint);
+  color: var(--muted);
   font-size: 10px;
   line-height: 15px;
 }
@@ -1048,7 +1048,7 @@
 }
 
 .tool-list small {
-  color: var(--faint);
+  color: var(--muted);
 }
 
 .approval-card {
@@ -1119,7 +1119,7 @@
   align-items: center;
   gap: 8px;
   margin-top: 6px;
-  color: var(--faint);
+  color: var(--muted);
   font-size: 11px;
   line-height: 16px;
 }
@@ -1217,7 +1217,7 @@
 }
 
 .composer textarea::placeholder {
-  color: var(--faint);
+  color: var(--muted);
 }
 
 .composer__footer {
@@ -1231,7 +1231,7 @@
 .composer__hint {
   min-width: 0;
   overflow: hidden;
-  color: var(--faint);
+  color: var(--muted);
   font-size: 11px;
   line-height: 15px;
   text-overflow: ellipsis;
@@ -1260,7 +1260,7 @@
 
 .composer__send:disabled {
   background: var(--selected);
-  color: var(--faint);
+  color: var(--muted);
 }
 
 .composer__stop {
@@ -1305,7 +1305,7 @@
 .composer__priority:disabled {
   border-color: var(--line);
   background: var(--inset);
-  color: var(--faint);
+  color: var(--muted);
   cursor: default;
 }
 
@@ -1395,7 +1395,7 @@
 
 .overline {
   margin: 0;
-  color: var(--faint);
+  color: var(--muted);
   font-size: 11px;
   line-height: 15px;
   letter-spacing: 0.04em;
@@ -1460,7 +1460,7 @@
 }
 
 .role-option__body small {
-  color: var(--faint);
+  color: var(--muted);
   font-size: 11px;
   line-height: 15px;
 }
@@ -1490,7 +1490,7 @@
 }
 
 .field small {
-  color: var(--faint);
+  color: var(--muted);
   font-size: 11px;
   line-height: 15px;
 }
@@ -1647,7 +1647,7 @@
 }
 
 .settings-facts dt {
-  color: var(--faint);
+  color: var(--muted);
   font-size: 10px;
   line-height: 15px;
 }
@@ -1707,7 +1707,7 @@
 }
 
 .execution-facts dt {
-  color: var(--faint);
+  color: var(--muted);
   font-size: 10px;
   line-height: 14px;
 }
@@ -1751,9 +1751,10 @@
 
 .composer__left {
   display: flex;
+  flex-wrap: wrap;
   min-width: 0;
   align-items: center;
-  gap: 8px;
+  gap: 4px 8px;
 }
 
 .composer__ref-toggle {
@@ -1777,7 +1778,7 @@
 }
 
 .composer__ref-toggle:disabled {
-  color: var(--faint);
+  color: var(--muted);
   cursor: not-allowed;
 }
 
@@ -1804,7 +1805,7 @@
 }
 
 .composer-ref__tag {
-  color: var(--faint);
+  color: var(--muted);
   font-size: 10px;
 }
 
@@ -1817,7 +1818,7 @@
   border: 0;
   border-radius: 50%;
   background: transparent;
-  color: var(--faint);
+  color: var(--muted);
   cursor: pointer;
 }
 
@@ -1888,7 +1889,7 @@
 }
 
 .turn-ref__source {
-  color: var(--faint);
+  color: var(--muted);
   font-size: 10px;
 }
 
@@ -2137,7 +2138,7 @@
 }
 
 .trace-event__heading small {
-  color: var(--faint);
+  color: var(--muted);
   font-size: 10px;
 }
 
@@ -2178,7 +2179,7 @@
 }
 
 .trace-tool__identity {
-  color: var(--faint);
+  color: var(--muted);
   font-size: 10px;
 }
 
@@ -2207,7 +2208,7 @@
 
 .trace-preview__state,
 .trace-preview__format {
-  color: var(--faint);
+  color: var(--muted);
   font-size: 10px;
 }
 
@@ -2229,7 +2230,7 @@
 
 .trace-preview__empty {
   margin: 5px 0 0;
-  color: var(--faint);
+  color: var(--muted);
   font-size: 11px;
 }
 
@@ -2238,7 +2239,7 @@
   align-items: center;
   gap: 6px;
   margin-top: 5px;
-  color: var(--faint);
+  color: var(--muted);
   font-size: 10px;
 }
 
@@ -2286,7 +2287,7 @@
 }
 
 .trace-usage__list dt {
-  color: var(--faint);
+  color: var(--muted);
 }
 
 .trace-usage__list dd {
@@ -2315,7 +2316,7 @@
 }
 
 .tool-list__more {
-  color: var(--faint);
+  color: var(--muted);
   font-size: 11px;
 }
 
@@ -2336,7 +2337,7 @@
   margin: 5px 0 0;
   padding: 0;
   list-style: none;
-  color: var(--faint);
+  color: var(--muted);
   font-size: 11px;
 }
 

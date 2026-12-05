@@ -216,7 +216,7 @@
 .skills-tree-row > small {
   flex: 0 0 auto;
   margin-left: auto;
-  color: var(--faint);
+  color: var(--muted);
   font-size: 10px;
 }
 

@@ -18,12 +18,11 @@ import { WorkbenchAppearancePopover } from './app/WorkbenchAppearancePopover.js'
 import {
   DEFAULT_WORKBENCH_LAYOUT_PREFS,
   LEFT_SIDEBAR_WIDTH_DEFAULT,
-  LEFT_SIDEBAR_WIDTH_MAX,
   LEFT_SIDEBAR_WIDTH_MIN,
+  RIGHT_PANEL_WIDTH_DEFAULT,
   applyWorkbenchLayoutPrefsToDocument,
-  clampLeftSidebarWidth,
   loadWorkbenchLayoutPrefs,
-  normalizeWorkbenchLayoutPrefs,
+  resolveEffectiveWorkbenchWidths,
   saveWorkbenchLayoutPrefs,
   type WorkbenchLayoutPrefs
 } from './app/workbenchLayoutPrefs.js';
@@ -214,6 +213,10 @@ function matchesMediaQuery(query: string): boolean {
 
 export function App() {
   const [layoutPrefs, setLayoutPrefs] = useState<WorkbenchLayoutPrefs>(() => loadWorkbenchLayoutPrefs());
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1440
+  );
+  const [chatRightDrawerDocked, setChatRightDrawerDocked] = useState(false);
   const [systemDark, setSystemDark] = useState<boolean>(() =>
     matchesMediaQuery('(prefers-color-scheme: dark)')
   );
@@ -226,43 +229,84 @@ export function App() {
   const sidebarAppearanceBtnRef = useRef<HTMLButtonElement | null>(null);
   const utilityAppearanceBtnRef = useRef<HTMLButtonElement | null>(null);
   const mobileMenuBtnRef = useRef<HTMLButtonElement | null>(null);
+  const restoreMobileMenuFocusRef = useRef(false);
   const activeAppearanceAnchorRef = useRef<HTMLButtonElement | null>(null);
 
+  const closeMobileDrawer = useCallback((restoreFocus = false) => {
+    if (restoreFocus) {
+      restoreMobileMenuFocusRef.current = true;
+    }
+    setMobileSidebarOpen(false);
+  }, []);
+
   const updateLayoutPrefs = useCallback((patch: Partial<WorkbenchLayoutPrefs>) => {
-    setLayoutPrefs((current) => {
-      const next = normalizeWorkbenchLayoutPrefs({ ...current, ...patch });
-      saveWorkbenchLayoutPrefs(next);
-      return next;
-    });
+    setLayoutPrefs((current) => saveWorkbenchLayoutPrefs({ ...current, ...patch }));
   }, []);
 
   const resetLayoutPrefs = useCallback(() => {
-    saveWorkbenchLayoutPrefs(DEFAULT_WORKBENCH_LAYOUT_PREFS);
-    setLayoutPrefs(DEFAULT_WORKBENCH_LAYOUT_PREFS);
+    setLayoutPrefs(saveWorkbenchLayoutPrefs(DEFAULT_WORKBENCH_LAYOUT_PREFS));
   }, []);
 
-  useLayoutEffect(() => {
-    applyWorkbenchLayoutPrefsToDocument(layoutPrefs, document, systemDark);
-  }, [layoutPrefs, systemDark]);
-
   useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    if (typeof window === 'undefined') return;
+    const syncWidth = () => {
+      if (window.innerWidth > 0) {
+        setViewportWidth(window.innerWidth);
+      }
+    };
+    syncWidth();
+    window.addEventListener('resize', syncWidth);
+
+    if (typeof window.matchMedia !== 'function') {
+      return () => window.removeEventListener('resize', syncWidth);
+    }
     const darkMql = window.matchMedia('(prefers-color-scheme: dark)');
     const narrowMql = window.matchMedia('(max-width: 959px)');
-    const onDarkChange = (event: MediaQueryListEvent) => setSystemDark(event.matches);
-    const onNarrowChange = (event: MediaQueryListEvent) => {
-      setIsNarrowViewport(event.matches);
-      if (!event.matches) setMobileSidebarOpen(false);
+    const onDarkChange = (event?: MediaQueryListEvent) =>
+      setSystemDark(event?.matches ?? darkMql.matches);
+    const onNarrowChange = (event?: MediaQueryListEvent) => {
+      const matches = event?.matches ?? narrowMql.matches;
+      setIsNarrowViewport(matches);
+      if (!matches) {
+        restoreMobileMenuFocusRef.current = false;
+        setMobileSidebarOpen(false);
+      }
     };
     setSystemDark(darkMql.matches);
     setIsNarrowViewport(narrowMql.matches);
-    darkMql.addEventListener?.('change', onDarkChange);
-    narrowMql.addEventListener?.('change', onNarrowChange);
+    if (typeof darkMql.addEventListener === 'function') {
+      darkMql.addEventListener('change', onDarkChange);
+    } else {
+      darkMql.addListener?.(onDarkChange);
+    }
+    if (typeof narrowMql.addEventListener === 'function') {
+      narrowMql.addEventListener('change', onNarrowChange);
+    } else {
+      narrowMql.addListener?.(onNarrowChange);
+    }
     return () => {
-      darkMql.removeEventListener?.('change', onDarkChange);
-      narrowMql.removeEventListener?.('change', onNarrowChange);
+      window.removeEventListener('resize', syncWidth);
+      if (typeof darkMql.removeEventListener === 'function') {
+        darkMql.removeEventListener('change', onDarkChange);
+      } else {
+        darkMql.removeListener?.(onDarkChange);
+      }
+      if (typeof narrowMql.removeEventListener === 'function') {
+        narrowMql.removeEventListener('change', onNarrowChange);
+      } else {
+        narrowMql.removeListener?.(onNarrowChange);
+      }
     };
   }, []);
+
+  useEffect(() => {
+    if (!mobileSidebarOpen && restoreMobileMenuFocusRef.current) {
+      restoreMobileMenuFocusRef.current = false;
+      if (isNarrowViewport) {
+        mobileMenuBtnRef.current?.focus();
+      }
+    }
+  }, [isNarrowViewport, mobileSidebarOpen]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -277,7 +321,11 @@ export function App() {
         if (target?.closest?.('[role="dialog"][aria-modal="true"]')) return;
         event.preventDefault();
         if (isNarrowViewport) {
-          setMobileSidebarOpen((open) => !open);
+          if (mobileSidebarOpen) {
+            closeMobileDrawer(true);
+          } else {
+            setMobileSidebarOpen(true);
+          }
         } else {
           updateLayoutPrefs({ leftSidebarOpen: !layoutPrefs.leftSidebarOpen });
         }
@@ -285,7 +333,13 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isNarrowViewport, layoutPrefs.leftSidebarOpen, updateLayoutPrefs]);
+  }, [
+    closeMobileDrawer,
+    isNarrowViewport,
+    layoutPrefs.leftSidebarOpen,
+    mobileSidebarOpen,
+    updateLayoutPrefs
+  ]);
 
   const toggleAppearance = useCallback((trigger: HTMLButtonElement | null) => {
     activeAppearanceAnchorRef.current = trigger;
@@ -1206,15 +1260,99 @@ export function App() {
                   : 'none';
 
   const isChatSection = route.kind === 'chat-list' || route.kind === 'chat';
+  const showDesktopSidebar = !isNarrowViewport && layoutPrefs.leftSidebarOpen;
+  const showUtilityBar = isNarrowViewport || !layoutPrefs.leftSidebarOpen;
+  const rightDocked =
+    isChatSection && !newChatOpen && activeChat !== undefined && chatRightDrawerDocked;
+
+  const effectiveWidths = useMemo(
+    () =>
+      resolveEffectiveWorkbenchWidths({
+        viewportWidth,
+        leftDocked: showDesktopSidebar,
+        rightDocked,
+        preferredLeft: layoutPrefs.leftSidebarWidth,
+        preferredRight: layoutPrefs.rightPanelWidth,
+        frameStyle: layoutPrefs.frameStyle
+      }),
+    [
+      layoutPrefs.frameStyle,
+      layoutPrefs.leftSidebarWidth,
+      layoutPrefs.rightPanelWidth,
+      rightDocked,
+      showDesktopSidebar,
+      viewportWidth
+    ]
+  );
+
+  useLayoutEffect(() => {
+    applyWorkbenchLayoutPrefsToDocument(layoutPrefs, document, systemDark, effectiveWidths);
+  }, [effectiveWidths, layoutPrefs, systemDark]);
+
+  const handleLeftWidthChange = useCallback(
+    (nextWidth: number) => {
+      const resolved = resolveEffectiveWorkbenchWidths({
+        viewportWidth,
+        leftDocked: true,
+        rightDocked,
+        preferredLeft: Math.min(nextWidth, effectiveWidths.maxLeft),
+        preferredRight: layoutPrefs.rightPanelWidth,
+        frameStyle: layoutPrefs.frameStyle
+      });
+      updateLayoutPrefs({ leftSidebarWidth: resolved.leftWidth });
+    },
+    [
+      effectiveWidths.maxLeft,
+      layoutPrefs.frameStyle,
+      layoutPrefs.rightPanelWidth,
+      rightDocked,
+      updateLayoutPrefs,
+      viewportWidth
+    ]
+  );
+
+  const handleLeftWidthReset = useCallback(() => {
+    updateLayoutPrefs({ leftSidebarWidth: LEFT_SIDEBAR_WIDTH_DEFAULT });
+  }, [updateLayoutPrefs]);
+
+  const handleRightWidthChange = useCallback(
+    (nextWidth: number) => {
+      const resolved = resolveEffectiveWorkbenchWidths({
+        viewportWidth,
+        leftDocked: showDesktopSidebar,
+        rightDocked: true,
+        preferredLeft: layoutPrefs.leftSidebarWidth,
+        preferredRight: Math.min(nextWidth, effectiveWidths.maxRight),
+        frameStyle: layoutPrefs.frameStyle
+      });
+      updateLayoutPrefs({ rightPanelWidth: resolved.rightWidth });
+    },
+    [
+      effectiveWidths.maxRight,
+      layoutPrefs.frameStyle,
+      layoutPrefs.leftSidebarWidth,
+      showDesktopSidebar,
+      updateLayoutPrefs,
+      viewportWidth
+    ]
+  );
+
+  const handleRightWidthReset = useCallback(() => {
+    updateLayoutPrefs({ rightPanelWidth: RIGHT_PANEL_WIDTH_DEFAULT });
+  }, [updateLayoutPrefs]);
+
+  const objectTabsBar = (
+    <ObjectTabs
+      state={tabs}
+      activeKey={activeKey}
+      onActivate={handleActivateTab}
+      onClose={handleCloseTab}
+    />
+  );
 
   const chatPanel = (
     <>
-      <ObjectTabs
-        state={tabs}
-        activeKey={activeKey}
-        onActivate={handleActivateTab}
-        onClose={handleCloseTab}
-      />
+      {newChatOpen || !activeChat ? objectTabsBar : null}
       {newChatOpen ? (
         <NewChat
           roles={roles}
@@ -1242,6 +1380,12 @@ export function App() {
           runtimes={runtimes}
           runtimePreferences={runtimePreferences}
           resources={resources}
+          tabsSlot={objectTabsBar}
+          rightPanelWidth={effectiveWidths.rightWidth}
+          rightPanelMaxWidth={effectiveWidths.maxRight}
+          onRightPanelWidthChange={handleRightWidthChange}
+          onRightPanelWidthReset={handleRightWidthReset}
+          onRightDrawerDockedChange={setChatRightDrawerDocked}
           onChatChanged={handleChatChanged}
           onArchive={handleArchive}
           onStartNewChat={
@@ -1569,8 +1713,6 @@ export function App() {
     </Dialog>
   ) : null;
 
-  const showDesktopSidebar = !isNarrowViewport && layoutPrefs.leftSidebarOpen;
-  const showUtilityBar = isNarrowViewport || !layoutPrefs.leftSidebarOpen;
   const sectionTitle =
     sidebarActive === 'chats'
       ? '对话'
@@ -1586,18 +1728,6 @@ export function App() {
                 ? '交互终端'
                 : 'Agent Workbench';
 
-  const handleLeftWidthChange = useCallback(
-    (nextWidth: number) => {
-      const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : undefined;
-      updateLayoutPrefs({ leftSidebarWidth: clampLeftSidebarWidth(nextWidth, viewportWidth) });
-    },
-    [updateLayoutPrefs]
-  );
-
-  const handleLeftWidthReset = useCallback(() => {
-    updateLayoutPrefs({ leftSidebarWidth: LEFT_SIDEBAR_WIDTH_DEFAULT });
-  }, [updateLayoutPrefs]);
-
   const sidebarNode = (isDrawer: boolean) => (
     <WorkbenchSidebar
       active={sidebarActive}
@@ -1608,6 +1738,8 @@ export function App() {
       runtimes={runtimes}
       loadingChats={loadingChats}
       chatError={chatError}
+      loadingRoles={loadingRoles}
+      roleError={roleError}
       grouping={layoutPrefs.sidebarGrouping}
       onGroupingChange={(next) => updateLayoutPrefs({ sidebarGrouping: next })}
       onNewChat={handleNewChat}
@@ -1620,10 +1752,10 @@ export function App() {
       onChatWithRole={handleChatWithRole}
       onOpenRoleSettings={handleOpenRoleSettings}
       onRetryChats={() => void refreshChats()}
+      onRetryRoles={() => void refreshRoles()}
       onCollapse={() => {
         if (isDrawer) {
-          setMobileSidebarOpen(false);
-          mobileMenuBtnRef.current?.focus();
+          closeMobileDrawer(true);
         } else {
           updateLayoutPrefs({ leftSidebarOpen: false });
         }
@@ -1646,9 +1778,9 @@ export function App() {
           {sidebarNode(false)}
           <PaneResizeHandle
             orientation="vertical"
-            value={layoutPrefs.leftSidebarWidth}
+            value={effectiveWidths.leftWidth}
             min={LEFT_SIDEBAR_WIDTH_MIN}
-            max={LEFT_SIDEBAR_WIDTH_MAX}
+            max={effectiveWidths.maxLeft}
             defaultValue={LEFT_SIDEBAR_WIDTH_DEFAULT}
             label="调整左侧栏宽度"
             controlsId="workbench-sidebar"
@@ -1663,10 +1795,7 @@ export function App() {
           <div
             className="workbench-sidebar-backdrop"
             aria-hidden="true"
-            onClick={() => {
-              setMobileSidebarOpen(false);
-              mobileMenuBtnRef.current?.focus();
-            }}
+            onClick={() => closeMobileDrawer(true)}
           />
           {sidebarNode(true)}
         </>
@@ -1716,6 +1845,7 @@ export function App() {
               <button
                 ref={utilityAppearanceBtnRef}
                 type="button"
+                data-appearance-trigger="true"
                 className={`workbench-sidebar__icon-btn${appearanceOpen ? ' is-open' : ''}`}
                 aria-label="外观与布局"
                 aria-expanded={appearanceOpen}

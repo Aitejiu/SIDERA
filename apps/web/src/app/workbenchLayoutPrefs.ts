@@ -61,26 +61,133 @@ function clampRatio(value: unknown, min: number, max: number, fallback: number):
   return Math.round(clamped * 100) / 100;
 }
 
-export function clampLeftSidebarWidth(width: number, viewportWidth?: number): number {
-  const safeMax =
-    viewportWidth !== undefined && Number.isFinite(viewportWidth) && viewportWidth >= 960
-      ? Math.max(
-          LEFT_SIDEBAR_WIDTH_MIN,
-          Math.min(LEFT_SIDEBAR_WIDTH_MAX, Math.floor(viewportWidth - MIN_CENTER_STAGE_WIDTH - 16))
-        )
-      : LEFT_SIDEBAR_WIDTH_MAX;
-  return clampInteger(width, LEFT_SIDEBAR_WIDTH_MIN, safeMax, LEFT_SIDEBAR_WIDTH_DEFAULT);
+export interface ResolveWorkbenchWidthsInput {
+  readonly viewportWidth: number;
+  readonly leftDocked: boolean;
+  readonly rightDocked: boolean;
+  readonly preferredLeft: number;
+  readonly preferredRight: number;
+  readonly frameStyle: WorkbenchFrameStyle;
 }
 
-export function clampRightPanelWidth(width: number, viewportWidth?: number): number {
-  const safeMax =
-    viewportWidth !== undefined && Number.isFinite(viewportWidth) && viewportWidth >= 1120
-      ? Math.max(
-          RIGHT_PANEL_WIDTH_MIN,
-          Math.min(RIGHT_PANEL_WIDTH_MAX, Math.floor(viewportWidth - MIN_CENTER_STAGE_WIDTH - 240))
-        )
-      : RIGHT_PANEL_WIDTH_MAX;
-  return clampInteger(width, RIGHT_PANEL_WIDTH_MIN, safeMax, RIGHT_PANEL_WIDTH_DEFAULT);
+export interface EffectiveWorkbenchWidths {
+  readonly leftWidth: number;
+  readonly rightWidth: number;
+  readonly maxLeft: number;
+  readonly maxRight: number;
+}
+
+export function resolveEffectiveWorkbenchWidths(
+  input: ResolveWorkbenchWidthsInput
+): EffectiveWorkbenchWidths {
+  const preferredLeft = clampInteger(
+    input.preferredLeft,
+    LEFT_SIDEBAR_WIDTH_MIN,
+    LEFT_SIDEBAR_WIDTH_MAX,
+    LEFT_SIDEBAR_WIDTH_DEFAULT
+  );
+  const preferredRight = clampInteger(
+    input.preferredRight,
+    RIGHT_PANEL_WIDTH_MIN,
+    RIGHT_PANEL_WIDTH_MAX,
+    RIGHT_PANEL_WIDTH_DEFAULT
+  );
+
+  if (!Number.isFinite(input.viewportWidth) || input.viewportWidth <= 0) {
+    return {
+      leftWidth: preferredLeft,
+      rightWidth: preferredRight,
+      maxLeft: LEFT_SIDEBAR_WIDTH_MAX,
+      maxRight: RIGHT_PANEL_WIDTH_MAX
+    };
+  }
+
+  const chromeAllowance = input.frameStyle === 'islands' ? 28 : 8;
+  const sideBudget = Math.max(
+    0,
+    Math.floor(input.viewportWidth) - MIN_CENTER_STAGE_WIDTH - chromeAllowance
+  );
+
+  if (input.leftDocked && input.rightDocked) {
+    let leftWidth = preferredLeft;
+    let rightWidth = preferredRight;
+    if (leftWidth + rightWidth > sideBudget) {
+      const leftUpperWhenDual = Math.max(
+        LEFT_SIDEBAR_WIDTH_MIN,
+        Math.min(LEFT_SIDEBAR_WIDTH_MAX, sideBudget - RIGHT_PANEL_WIDTH_MIN)
+      );
+      leftWidth = clampInteger(
+        preferredLeft,
+        LEFT_SIDEBAR_WIDTH_MIN,
+        leftUpperWhenDual,
+        LEFT_SIDEBAR_WIDTH_MIN
+      );
+      const rightUpperWhenDual = Math.max(
+        RIGHT_PANEL_WIDTH_MIN,
+        Math.min(RIGHT_PANEL_WIDTH_MAX, sideBudget - leftWidth)
+      );
+      rightWidth = clampInteger(
+        preferredRight,
+        RIGHT_PANEL_WIDTH_MIN,
+        rightUpperWhenDual,
+        RIGHT_PANEL_WIDTH_MIN
+      );
+    }
+    const maxLeft = Math.max(
+      LEFT_SIDEBAR_WIDTH_MIN,
+      Math.min(LEFT_SIDEBAR_WIDTH_MAX, sideBudget - rightWidth)
+    );
+    const maxRight = Math.max(
+      RIGHT_PANEL_WIDTH_MIN,
+      Math.min(RIGHT_PANEL_WIDTH_MAX, sideBudget - leftWidth)
+    );
+    return { leftWidth, rightWidth, maxLeft, maxRight };
+  }
+
+  if (input.leftDocked) {
+    const maxLeft = Math.max(
+      LEFT_SIDEBAR_WIDTH_MIN,
+      Math.min(LEFT_SIDEBAR_WIDTH_MAX, sideBudget)
+    );
+    const leftWidth = clampInteger(
+      preferredLeft,
+      LEFT_SIDEBAR_WIDTH_MIN,
+      maxLeft,
+      LEFT_SIDEBAR_WIDTH_MIN
+    );
+    return {
+      leftWidth,
+      rightWidth: preferredRight,
+      maxLeft,
+      maxRight: RIGHT_PANEL_WIDTH_MAX
+    };
+  }
+
+  if (input.rightDocked) {
+    const maxRight = Math.max(
+      RIGHT_PANEL_WIDTH_MIN,
+      Math.min(RIGHT_PANEL_WIDTH_MAX, sideBudget)
+    );
+    const rightWidth = clampInteger(
+      preferredRight,
+      RIGHT_PANEL_WIDTH_MIN,
+      maxRight,
+      RIGHT_PANEL_WIDTH_MIN
+    );
+    return {
+      leftWidth: preferredLeft,
+      rightWidth,
+      maxLeft: LEFT_SIDEBAR_WIDTH_MAX,
+      maxRight
+    };
+  }
+
+  return {
+    leftWidth: preferredLeft,
+    rightWidth: preferredRight,
+    maxLeft: LEFT_SIDEBAR_WIDTH_MAX,
+    maxRight: RIGHT_PANEL_WIDTH_MAX
+  };
 }
 
 export function normalizeWorkbenchLayoutPrefs(raw: unknown): WorkbenchLayoutPrefs {
@@ -161,14 +268,16 @@ export function loadWorkbenchLayoutPrefs(
 export function saveWorkbenchLayoutPrefs(
   prefs: WorkbenchLayoutPrefs,
   storage?: Pick<Storage, 'setItem'> | null
-): void {
+): WorkbenchLayoutPrefs {
+  const normalized = normalizeWorkbenchLayoutPrefs(prefs);
   try {
     const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : null);
-    if (!store) return;
-    store.setItem(WORKBENCH_LAYOUT_PREFS_STORAGE_KEY, JSON.stringify(normalizeWorkbenchLayoutPrefs(prefs)));
+    if (!store) return normalized;
+    store.setItem(WORKBENCH_LAYOUT_PREFS_STORAGE_KEY, JSON.stringify(normalized));
   } catch {
     // Storage may be unavailable in restricted or private browser profiles.
   }
+  return normalized;
 }
 
 export function resolveWorkbenchTheme(
@@ -197,7 +306,8 @@ export function resolveChatMeasureMax(chatWidth: WorkbenchChatWidth): string {
 export function applyWorkbenchLayoutPrefsToDocument(
   prefs: WorkbenchLayoutPrefs,
   doc?: Document | null,
-  prefersDark?: boolean
+  prefersDark?: boolean,
+  effectiveWidths?: Pick<EffectiveWorkbenchWidths, 'leftWidth' | 'rightWidth'>
 ): 'light' | 'dark' {
   const resolvedTheme = resolveWorkbenchTheme(prefs.theme, prefersDark);
   const targetDoc = doc ?? (typeof document !== 'undefined' ? document : null);
@@ -208,8 +318,15 @@ export function applyWorkbenchLayoutPrefsToDocument(
   root.dataset.frameStyle = prefs.frameStyle;
   root.dataset.chatWidth = prefs.chatWidth;
   root.style.colorScheme = resolvedTheme;
-  root.style.setProperty('--left-sidebar-width', `${prefs.leftSidebarWidth}px`);
-  root.style.setProperty('--right-panel-width', `${prefs.rightPanelWidth}px`);
+  root.style.removeProperty('background-color');
+  root.style.setProperty(
+    '--left-sidebar-width',
+    `${effectiveWidths?.leftWidth ?? prefs.leftSidebarWidth}px`
+  );
+  root.style.setProperty(
+    '--right-panel-width',
+    `${effectiveWidths?.rightWidth ?? prefs.rightPanelWidth}px`
+  );
   root.style.setProperty('--chat-measure-max', resolveChatMeasureMax(prefs.chatWidth));
   root.style.setProperty('--right-terminal-ratio', `${prefs.rightTerminalRatio}`);
 
