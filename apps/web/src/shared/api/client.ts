@@ -39,17 +39,21 @@ import type {
   ChatSummary,
   ChatTurnSnapshot,
   ChatWorkspaceSummary,
+  ChatWorkspaceTextPreview,
   ChatWorkspaceTreeResult,
   CredentialSummary,
   CredentialUsage,
   ExecutionPermissionMode,
   ExecutionSnapshot,
+  LocalAppsResult,
   McpDefinition,
   McpDefinitionRead,
   MemoryConnectionDraft,
   MemoryConnectionSummary,
   ModelInspectionRequest,
   ModelSelection,
+  OpenLocalWorkspaceTargetReceipt,
+  OpenLocalWorkspaceTargetRequest,
   ResolvedExecutionAssignment,
   PreparationResources,
   ResourceDraftInput,
@@ -571,6 +575,26 @@ export const chatApi = {
       { signal }
     );
   },
+  getLocalApps: (signal?: AbortSignal) =>
+    request<LocalAppsResult>('/api/local-apps', { signal }),
+  openLocalWorkspaceTarget: (
+    chatId: string,
+    input: OpenLocalWorkspaceTargetRequest
+  ) =>
+    request<OpenLocalWorkspaceTargetReceipt>(
+      `/api/chats/${encodeURIComponent(chatId)}/workspace/open-local`,
+      { method: 'POST' },
+      input
+    ),
+  getChatWorkspaceFilePreviewText: (
+    chatId: string,
+    relativePath: string,
+    signal?: AbortSignal
+  ) =>
+    request<ChatWorkspaceTextPreview>(
+      `/api/chats/${encodeURIComponent(chatId)}/workspace/file-preview?path=${encodeURIComponent(relativePath)}`,
+      { signal }
+    ),
   uploadAttachment: (
     chatId: string,
     input: { clientUploadId: string; filename: string; blob: Blob }
@@ -1098,6 +1122,13 @@ export const chatApi = {
       {}
     )
 };
+
+export function chatWorkspaceFilePreviewUrl(
+  chatId: string,
+  relativePath: string
+): string {
+  return `/api/chats/${encodeURIComponent(chatId)}/workspace/file-preview?path=${encodeURIComponent(relativePath)}`;
+}
 
 export async function listAllInputs(
   chatId: string,

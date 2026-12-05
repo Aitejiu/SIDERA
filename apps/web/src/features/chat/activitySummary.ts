@@ -235,7 +235,7 @@ function stripNamespacePrefix(rawName: string): string {
   return cut >= 0 && cut < rawName.length - 1 ? rawName.slice(cut + 1) : rawName;
 }
 
-function classifySingleTool(tool: TraceTool): SemanticToolStep {
+export function classifySingleTool(tool: TraceTool): SemanticToolStep {
   const rawName = tool.name.trim() || 'tool';
   const lower = rawName.toLowerCase();
   const shortLower = stripNamespacePrefix(rawName).toLowerCase();

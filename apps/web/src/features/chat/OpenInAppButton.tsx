@@ -1,0 +1,373 @@
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore
+} from 'react';
+import { createPortal } from 'react-dom';
+import { Check, ChevronDown, ExternalLink, FolderOpen } from 'lucide-react';
+
+import { ApiError, chatApi } from '../../shared/api/client.js';
+import { useContainedPopoverStyle } from './useContainedPopoverStyle.js';
+import type { LocalAppDescriptor, OpenLocalWorkspaceTargetReceipt } from './types.js';
+
+export const OPEN_IN_APP_CHOICE_STORAGE_KEY = 'workbench.open-in-app.choice';
+
+const FALLBACK_SYSTEM_APPS: readonly LocalAppDescriptor[] = [
+  {
+    id: 'reveal',
+    name: '在访达中显示',
+    kind: 'system',
+    available: true,
+    supportsLine: false
+  },
+  {
+    id: 'system-default',
+    name: '默认应用打开',
+    kind: 'system',
+    available: true,
+    supportsLine: false
+  }
+];
+
+let cachedApps: readonly LocalAppDescriptor[] | null = null;
+let inflightApps: Promise<readonly LocalAppDescriptor[]> | null = null;
+const appListListeners = new Set<() => void>();
+const choiceListeners = new Set<() => void>();
+
+function notifyAppList() {
+  for (const listener of appListListeners) listener();
+}
+
+function notifyChoice() {
+  for (const listener of choiceListeners) listener();
+}
+
+function readStoredAppChoice(): string | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const raw = window.localStorage.getItem(OPEN_IN_APP_CHOICE_STORAGE_KEY);
+    return typeof raw === 'string' && raw.trim() !== '' ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredAppChoice(appId: string): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(OPEN_IN_APP_CHOICE_STORAGE_KEY, appId);
+    }
+  } catch {
+    // Ignore storage denial in locked-down contexts.
+  }
+  notifyChoice();
+}
+
+function loadLocalAppsOnce(): Promise<readonly LocalAppDescriptor[]> {
+  if (cachedApps !== null) return Promise.resolve(cachedApps);
+  if (inflightApps !== null) return inflightApps;
+  inflightApps = chatApi
+    .getLocalApps()
+    .then((result) => {
+      const list = Array.isArray(result.apps) && result.apps.length > 0
+        ? result.apps
+        : FALLBACK_SYSTEM_APPS;
+      cachedApps = list;
+      notifyAppList();
+      return list;
+    })
+    .catch(() => {
+      cachedApps = FALLBACK_SYSTEM_APPS;
+      notifyAppList();
+      return FALLBACK_SYSTEM_APPS;
+    })
+    .finally(() => {
+      inflightApps = null;
+    });
+  return inflightApps;
+}
+
+/** Reset cached local apps list cleanly between isolated test suites. */
+export function clearLocalAppsCacheForTest(): void {
+  cachedApps = null;
+  inflightApps = null;
+}
+
+function useLocalAppsCatalog(): readonly LocalAppDescriptor[] {
+  const apps = useSyncExternalStore(
+    (listener) => {
+      appListListeners.add(listener);
+      return () => appListListeners.delete(listener);
+    },
+    () => cachedApps ?? FALLBACK_SYSTEM_APPS,
+    () => FALLBACK_SYSTEM_APPS
+  );
+
+  useEffect(() => {
+    if (cachedApps === null) {
+      void loadLocalAppsOnce();
+    }
+  }, []);
+
+  return apps;
+}
+
+function usePreferredLocalAppId(): string | null {
+  return useSyncExternalStore(
+    (listener) => {
+      choiceListeners.add(listener);
+      return () => choiceListeners.delete(listener);
+    },
+    readStoredAppChoice,
+    () => null
+  );
+}
+
+function resolvePreferredApp(
+  apps: readonly LocalAppDescriptor[],
+  storedId: string | null
+): LocalAppDescriptor {
+  if (storedId !== null) {
+    const matched = apps.find((item) => item.id === storedId && item.available);
+    if (matched) return matched;
+  }
+  const firstEditor = apps.find((item) => item.kind === 'editor' && item.available);
+  if (firstEditor) return firstEditor;
+  const reveal = apps.find((item) => item.id === 'reveal' && item.available);
+  if (reveal) return reveal;
+  return apps.find((item) => item.available) ?? FALLBACK_SYSTEM_APPS[0]!;
+}
+
+export interface OpenInAppButtonProps {
+  readonly chatId: string;
+  readonly relativePath?: string;
+  readonly line?: number;
+  readonly compact?: boolean;
+  readonly disabled?: boolean;
+  readonly className?: string;
+  readonly onOpened?: (receipt: OpenLocalWorkspaceTargetReceipt) => void;
+  readonly onError?: (message: string) => void;
+}
+
+function openLocalErrorLabel(error: unknown): string {
+  if (error instanceof ApiError) {
+    switch (error.reasonCode) {
+      case 'workspace_no_directory':
+        return '尚未关联工作区目录';
+      case 'workspace_not_authorized':
+        return '工作区不在允许范围内';
+      case 'workspace_path_invalid':
+        return '路径无效或不存在';
+      case 'local_app_unavailable':
+        return '所选本机应用不可用';
+      case 'local_open_failed':
+        return `本机打开失败：${error.message}`;
+      default:
+        return error.message;
+    }
+  }
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function OpenInAppButton({
+  chatId,
+  relativePath,
+  line,
+  compact = false,
+  disabled = false,
+  className,
+  onOpened,
+  onError
+}: OpenInAppButtonProps) {
+  const apps = useLocalAppsCatalog();
+  const storedId = usePreferredLocalAppId();
+  const preferred = resolvePreferredApp(apps, storedId);
+
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [opening, setOpening] = useState(false);
+  const [inlineError, setInlineError] = useState<string | null>(null);
+  const openingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const caretBtnRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const popoverStyle = useContainedPopoverStyle(
+    caretBtnRef,
+    menuOpen,
+    224,
+    'end',
+    'auto',
+    'fixed'
+  );
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setInlineError(null);
+    setMenuOpen(false);
+  }, [chatId, relativePath]);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (target === null) return;
+      if (menuRef.current?.contains(target) || caretBtnRef.current?.contains(target)) {
+        return;
+      }
+      setMenuOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setMenuOpen(false);
+      caretBtnRef.current?.focus();
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [menuOpen]);
+
+  const executeOpen = useCallback(
+    async (app: LocalAppDescriptor) => {
+      if (openingRef.current || disabled) return;
+      openingRef.current = true;
+      setOpening(true);
+      setInlineError(null);
+      try {
+        const lineArg =
+          relativePath !== undefined &&
+          app.supportsLine &&
+          line !== undefined &&
+          Number.isInteger(line) &&
+          line >= 1
+            ? line
+            : undefined;
+        const receipt = await chatApi.openLocalWorkspaceTarget(chatId, {
+          ...(relativePath === undefined ? {} : { relativePath }),
+          ...(lineArg === undefined ? {} : { line: lineArg }),
+          appId: app.id
+        });
+        if (!mountedRef.current) return;
+        onOpened?.(receipt);
+      } catch (error) {
+        if (!mountedRef.current) return;
+        const msg = openLocalErrorLabel(error);
+        setInlineError(msg);
+        onError?.(msg);
+      } finally {
+        if (mountedRef.current) {
+          openingRef.current = false;
+          setOpening(false);
+        }
+      }
+    },
+    [chatId, disabled, line, onError, onOpened, relativePath]
+  );
+
+  const targetLabel = relativePath ? ` ${relativePath}` : '';
+  const openActionLabel =
+    preferred.kind === 'system'
+      ? `${preferred.name}${targetLabel}`
+      : `在 ${preferred.name} 打开${targetLabel}`;
+  const primaryTitle = `${
+    preferred.kind === 'system'
+      ? `${preferred.name}${relativePath ? `：${relativePath}` : ''}`
+      : `在 ${preferred.name} 打开${relativePath ? `文件 ${relativePath}` : '工作区目录'}`
+  }${inlineError ? `（${inlineError}）` : ''}`;
+  const PrimaryIcon = preferred.id === 'reveal' ? FolderOpen : ExternalLink;
+
+  return (
+    <span
+      className={`open-in-app${compact ? ' is-compact' : ''}${inlineError ? ' has-error' : ''}${
+        className ? ` ${className}` : ''
+      }`}
+      onClick={(event) => event.stopPropagation()}
+    >
+      <button
+        type="button"
+        className="open-in-app__primary"
+        aria-label={openActionLabel}
+        title={primaryTitle}
+        disabled={disabled || opening || !preferred.available}
+        onClick={() => void executeOpen(preferred)}
+      >
+        <PrimaryIcon size={compact ? 12 : 13} aria-hidden="true" />
+        {compact ? null : <span className="open-in-app__label">{preferred.name}</span>}
+      </button>
+      <button
+        ref={caretBtnRef}
+        type="button"
+        className={`open-in-app__caret${menuOpen ? ' is-open' : ''}`}
+        aria-label="选择打开方式"
+        aria-haspopup="menu"
+        aria-expanded={menuOpen}
+        title="选择本机编辑器或系统打开方式"
+        disabled={disabled || opening}
+        onClick={() => setMenuOpen((open) => !open)}
+      >
+        <ChevronDown size={11} aria-hidden="true" />
+      </button>
+
+      {menuOpen && typeof document !== 'undefined' ? createPortal(
+        <div
+          ref={menuRef}
+          className="composer-popover open-in-app__menu"
+          role="menu"
+          aria-label="打开方式列表"
+          style={popoverStyle}
+        >
+          {apps.map((app) => {
+            const isSelected = app.id === preferred.id;
+            return (
+              <button
+                key={app.id}
+                type="button"
+                role="menuitemradio"
+                aria-checked={isSelected}
+                disabled={!app.available || opening}
+                className={`open-in-app__option${isSelected ? ' is-selected' : ''}`}
+                onClick={() => {
+                  if (!app.available || opening) return;
+                  writeStoredAppChoice(app.id);
+                  setMenuOpen(false);
+                  void executeOpen(app);
+                }}
+              >
+                <span className="open-in-app__option-main">
+                  <span>{app.name}</span>
+                  {app.supportsLine && relativePath !== undefined && line !== undefined ? (
+                    <span className="open-in-app__line-tag">L{line}</span>
+                  ) : null}
+                </span>
+                {isSelected ? <Check size={12} aria-hidden="true" /> : null}
+              </button>
+            );
+          })}
+          {inlineError ? (
+            <p className="composer-popover__error" role="status">
+              {inlineError}
+            </p>
+          ) : null}
+        </div>,
+        document.body
+      ) : null}
+
+      {inlineError && !menuOpen && !compact ? (
+        <span className="open-in-app__error" role="status" title={inlineError}>
+          {inlineError}
+        </span>
+      ) : null}
+    </span>
+  );
+}

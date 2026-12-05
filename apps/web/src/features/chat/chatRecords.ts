@@ -4,11 +4,13 @@ import type {
   ChatLocalCommandHelpCommand,
   ChatLocalCommandResult,
   ChatRecord,
+  ChatTurnChangesSummary,
   ExecutionContextUsage,
   ExecutionState,
   NativeSessionRef
 } from './types.js';
 import type { ActiveContextUsage } from './ContextUsageRing.js';
+import { extractTurnChangesSummary } from './diffUtils.js';
 import { buildExecutionTrace } from './trace.js';
 import type { ExecutionTrace } from './trace.js';
 
@@ -40,6 +42,7 @@ export interface AssistantTurn {
   readonly terminalOutcome: string | null;
   readonly trace: ExecutionTrace;
   readonly isRunning: boolean;
+  readonly turnChangesSummary: ChatTurnChangesSummary | null;
 }
 
 export interface ChatTurn {
@@ -873,6 +876,8 @@ function buildAssistant(input: ChatInput, records: readonly ChatRecord[]): Assis
   const isRunning =
     terminalOutcome === null &&
     ['accepted', 'preparing', 'waiting', 'running'].includes(input.status);
+  const turnChangesSummary =
+    terminalOutcome !== null ? extractTurnChangesSummary(executionRecords) : null;
 
   return {
     executionId: input.executionId,
@@ -884,7 +889,8 @@ function buildAssistant(input: ChatInput, records: readonly ChatRecord[]): Assis
     approvalRecord,
     terminalOutcome,
     trace,
-    isRunning
+    isRunning,
+    turnChangesSummary
   };
 }
 

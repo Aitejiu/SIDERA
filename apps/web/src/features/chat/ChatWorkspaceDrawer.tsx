@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronRight,
   Columns2,
+  FileDiff,
   FileText,
   Folder,
   FolderGit2,
@@ -29,6 +30,9 @@ import {
 import { chatApi } from '../../shared/api/client.js';
 import { ChatCopyButton } from './ChatCopyButton.js';
 import { ChatProjectTerminalDrawer } from './ChatProjectTerminalDrawer.js';
+import { OpenInAppButton } from './OpenInAppButton.js';
+import type { TurnDiffReviewRequest } from './TurnChangesCard.js';
+import { WorkspaceDiffReviewPane } from './WorkspaceDiffReviewPane.js';
 import type { InteractiveTerminalSnapshot } from '../terminals/types.js';
 import type {
   ChatProjectRef,
@@ -39,7 +43,7 @@ import type {
   RuntimeInstallation
 } from './types.js';
 
-export type WorkspaceDrawerTab = 'tree' | 'git' | 'terminal';
+export type WorkspaceDrawerTab = 'tree' | 'git' | 'terminal' | 'diff';
 
 interface ChatWorkspaceDrawerProps {
   readonly chatId: string;
@@ -75,6 +79,8 @@ interface ChatWorkspaceDrawerProps {
   readonly onInsertPath: (relativePath: string) => void;
   readonly onAddProjectRef: (relativePath: string) => void;
   readonly onClose: (restoreFocus?: boolean) => void;
+  readonly turnDiffReview?: TurnDiffReviewRequest | null;
+  readonly onClearTurnDiffReview?: () => void;
 }
 
 function getFocusableElements(container: HTMLElement): HTMLElement[] {
@@ -200,7 +206,9 @@ export function ChatWorkspaceDrawer({
   projectRefs,
   onInsertPath,
   onAddProjectRef,
-  onClose
+  onClose,
+  turnDiffReview = null,
+  onClearTurnDiffReview
 }: ChatWorkspaceDrawerProps) {
   const drawerRef = useRef<HTMLElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
@@ -220,11 +228,14 @@ export function ChatWorkspaceDrawer({
   const treeControllersRef = useRef<Map<string, AbortController>>(new Map());
   const treeGenerationRef = useRef(0);
   const contextKeyRef = useRef('');
-  const topTab: 'tree' | 'git' = activeTab === 'git' ? 'git' : 'tree';
+  const topTab: 'tree' | 'git' | 'diff' =
+    activeTab === 'git' ? 'git' : activeTab === 'diff' ? 'diff' : 'tree';
   const showFileTree =
     layoutMode === 'split-terminal' ? topTab === 'tree' : activeTab === 'tree';
   const showGitTab =
     layoutMode === 'split-terminal' ? topTab === 'git' : activeTab === 'git';
+  const showDiffTab =
+    layoutMode === 'split-terminal' ? topTab === 'diff' : activeTab === 'diff';
   const showTerminalTab = layoutMode === 'tabs' && activeTab === 'terminal';
   const showSplitTerminal = layoutMode === 'split-terminal' && splitTerminalOpen;
 
@@ -615,6 +626,7 @@ export function ChatWorkspaceDrawer({
                         ) : null}
                         {entry.kind === 'file' ? (
                           <span className="workspace-tree__actions">
+                            <OpenInAppButton chatId={chatId} relativePath={entry.path} compact />
                             <ChatCopyButton source={entry.path} kind="code" />
                             {canInsert ? (
                               <button
@@ -1080,8 +1092,10 @@ export function ChatWorkspaceDrawer({
         >
           <div className="workspace-drawer__upper">
             <div
-              className={`workspace-drawer__tabs${
-                layoutMode === 'tabs' ? ' workspace-drawer__tabs--three' : ''
+              className={`workspace-drawer__tabs ${
+                layoutMode === 'tabs'
+                  ? 'workspace-drawer__tabs--four'
+                  : 'workspace-drawer__tabs--three'
               }`}
               role="tablist"
               aria-label="工作区视图"
@@ -1109,6 +1123,16 @@ export function ChatWorkspaceDrawer({
                   </span>
                 ) : null}
               </button>
+              <button
+                type="button"
+                role="tab"
+                className={`workspace-drawer__tab${showDiffTab ? ' is-active' : ''}`}
+                aria-selected={showDiffTab}
+                onClick={() => onTabChange('diff')}
+              >
+                <FileDiff size={12} aria-hidden="true" />
+                <span>变更对比</span>
+              </button>
               {layoutMode === 'tabs' ? (
                 <button
                   type="button"
@@ -1123,7 +1147,7 @@ export function ChatWorkspaceDrawer({
               ) : null}
             </div>
 
-            {!showTerminalTab ? (
+            {!showTerminalTab && !showDiffTab ? (
               <div className="workspace-drawer__filter">
                 <Search size={13} aria-hidden="true" />
                 <input
@@ -1150,7 +1174,7 @@ export function ChatWorkspaceDrawer({
             <div
               className={`workspace-drawer__body${
                 showTerminalTab ? ' workspace-drawer__body--terminal' : ''
-              }`}
+              }${showDiffTab ? ' workspace-drawer__body--diff' : ''}`}
               role="tabpanel"
             >
               {showTerminalTab ? (
@@ -1169,6 +1193,15 @@ export function ChatWorkspaceDrawer({
                   {...(onOpenTerminalFull === undefined ? {} : { onOpenTerminalFull })}
                   {...(onOpenRuntimes === undefined ? {} : { onOpenRuntimes })}
                   {...(onActiveTerminalsChange === undefined ? {} : { onActiveTerminalsChange })}
+                />
+              ) : showDiffTab ? (
+                <WorkspaceDiffReviewPane
+                  chatId={chatId}
+                  chatDirectory={chatDirectory}
+                  workspaceSummary={workspaceSummary}
+                  workspaceSummaryState={summaryState}
+                  turnReview={turnDiffReview}
+                  onClearTurnReview={onClearTurnDiffReview ?? (() => {})}
                 />
               ) : (
                 renderTreeOrGitContent()

@@ -1051,3 +1051,55 @@ export interface ChatWorkspaceTreeResult {
   readonly totalEntries: number;
   readonly truncated: boolean;
 }
+
+export interface LocalAppDescriptor {
+  readonly id: string;
+  readonly name: string;
+  readonly kind: 'system' | 'editor';
+  readonly available: boolean;
+  readonly supportsLine: boolean;
+  readonly bundlePath?: string;
+  readonly cliPath?: string;
+}
+
+export interface LocalAppsResult {
+  readonly apps: readonly LocalAppDescriptor[];
+}
+
+export interface OpenLocalWorkspaceTargetRequest {
+  readonly relativePath?: string;
+  readonly line?: number;
+  readonly appId?: string;
+}
+
+export interface OpenLocalWorkspaceTargetReceipt {
+  readonly opened: true;
+  readonly appId: string;
+  readonly targetPath: string;
+  readonly command: string;
+  readonly args: readonly string[];
+}
+
+export interface ChatWorkspaceTextPreview {
+  readonly kind: 'text';
+  readonly path: string;
+  readonly sizeBytes: number;
+  readonly truncated: boolean;
+  readonly content: string;
+}
+
+export interface ChatTurnChangesSummaryFile {
+  readonly file: string;
+  readonly status: ChatTurnSnapshotFileStatus;
+  readonly additions: number;
+  readonly deletions: number;
+}
+
+export interface ChatTurnChangesSummary {
+  readonly fileCount: number;
+  readonly additions: number;
+  readonly deletions: number;
+  readonly more: boolean;
+  readonly truncated: boolean;
+  readonly files: readonly ChatTurnChangesSummaryFile[];
+}

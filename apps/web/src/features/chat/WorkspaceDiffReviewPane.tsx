@@ -1,0 +1,371 @@
+import { useEffect, useRef, useState } from 'react';
+import { Check, Copy, FileDiff, RotateCcw } from 'lucide-react';
+
+import { chatApi, chatWorkspaceFilePreviewUrl } from '../../shared/api/client.js';
+import { firstChangedNewLine, isPreviewableImagePath } from './diffUtils.js';
+import { OpenInAppButton } from './OpenInAppButton.js';
+import type { TurnDiffReviewRequest } from './TurnChangesCard.js';
+import { UnifiedDiffView, type DiffViewLayout } from './UnifiedDiffView.js';
+import type {
+  ChatTurnSnapshot,
+  ChatWorkspaceChangedFile,
+  ChatWorkspaceSummary,
+  ChatWorkspaceTextPreview
+} from './types.js';
+
+export interface WorkspaceDiffReviewPaneProps {
+  readonly chatId: string;
+  readonly chatDirectory: string | undefined;
+  readonly workspaceSummary: ChatWorkspaceSummary | null;
+  readonly workspaceSummaryState?: 'idle' | 'loading' | 'ready' | 'error';
+  readonly turnReview: TurnDiffReviewRequest | null;
+  readonly onClearTurnReview: () => void;
+}
+
+type TurnSnapState =
+  | { readonly kind: 'idle' }
+  | { readonly kind: 'loading' }
+  | { readonly kind: 'ready'; readonly snapshot: ChatTurnSnapshot }
+  | { readonly kind: 'error'; readonly message: string };
+
+type LivePreviewState =
+  | { readonly kind: 'idle' }
+  | { readonly kind: 'loading'; readonly path: string }
+  | { readonly kind: 'ready'; readonly path: string; readonly preview: ChatWorkspaceTextPreview }
+  | { readonly kind: 'error'; readonly path: string; readonly message: string };
+
+export function WorkspaceDiffReviewPane({
+  chatId,
+  chatDirectory,
+  workspaceSummary,
+  workspaceSummaryState = 'ready',
+  turnReview,
+  onClearTurnReview
+}: WorkspaceDiffReviewPaneProps) {
+  const [layout, setLayout] = useState<DiffViewLayout>('unified');
+  const [selectedPath, setSelectedPath] = useState<string>('');
+  const [turnSnapState, setTurnSnapState] = useState<TurnSnapState>({ kind: 'idle' });
+  const [livePreview, setLivePreview] = useState<LivePreviewState>({ kind: 'idle' });
+  const [copied, setCopied] = useState(false);
+
+  const ownerRef = useRef(chatId);
+  ownerRef.current = chatId;
+
+  const gitFiles: readonly ChatWorkspaceChangedFile[] =
+    workspaceSummary?.git?.changedFiles ?? [];
+
+  useEffect(() => {
+    setCopied(false);
+    if (turnReview !== null) {
+      const target =
+        turnReview.initialFilePath ?? turnReview.summary.files[0]?.file ?? '';
+      setSelectedPath(target);
+      return;
+    }
+    setSelectedPath((current) =>
+      gitFiles.some((item) => item.path === current)
+        ? current
+        : gitFiles[0]?.path ?? ''
+    );
+  }, [chatId, gitFiles, turnReview]);
+
+  useEffect(() => {
+    if (turnReview === null) {
+      setTurnSnapState({ kind: 'idle' });
+      return;
+    }
+    if (turnReview.snapshot !== undefined) {
+      setTurnSnapState({ kind: 'ready', snapshot: turnReview.snapshot });
+      return;
+    }
+    const controller = new AbortController();
+    const expectedKey = `${turnReview.chatId}\u0000${turnReview.executionId}`;
+    setTurnSnapState({ kind: 'loading' });
+    chatApi
+      .getChatTurnSnapshot(turnReview.chatId, turnReview.executionId, controller.signal)
+      .then((snapshot) => {
+        if (
+          controller.signal.aborted ||
+          `${turnReview.chatId}\u0000${turnReview.executionId}` !== expectedKey ||
+          ownerRef.current !== chatId
+        ) {
+          return;
+        }
+        setTurnSnapState({ kind: 'ready', snapshot });
+      })
+      .catch(() => {
+        if (controller.signal.aborted || ownerRef.current !== chatId) return;
+        setTurnSnapState({ kind: 'error', message: '本轮快照读取失败。' });
+      });
+    return () => controller.abort();
+  }, [chatId, turnReview]);
+
+  const activeGitFile =
+    turnReview === null
+      ? gitFiles.find((item) => item.path === selectedPath) ?? gitFiles[0]
+      : undefined;
+
+  useEffect(() => {
+    if (turnReview !== null || activeGitFile === undefined) {
+      setLivePreview({ kind: 'idle' });
+      return;
+    }
+    if (activeGitFile.status === 'deleted' || isPreviewableImagePath(activeGitFile.path)) {
+      setLivePreview({ kind: 'idle' });
+      return;
+    }
+    const controller = new AbortController();
+    const targetPath = activeGitFile.path;
+    setLivePreview({ kind: 'loading', path: targetPath });
+    chatApi
+      .getChatWorkspaceFilePreviewText(chatId, targetPath, controller.signal)
+      .then((preview) => {
+        if (controller.signal.aborted || ownerRef.current !== chatId) return;
+        setLivePreview({ kind: 'ready', path: targetPath, preview });
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted || ownerRef.current !== chatId) return;
+        setLivePreview({
+          kind: 'error',
+          path: targetPath,
+          message: error instanceof Error ? error.message : '无法读取文件预览。'
+        });
+      });
+    return () => controller.abort();
+  }, [activeGitFile, chatId, turnReview]);
+
+  if (chatDirectory === undefined) {
+    return (
+      <p className="workspace-drawer__empty">
+        当前对话未关联项目目录；关联工作区后可在右侧直接进行变更对比与跳转本地编辑器。
+      </p>
+    );
+  }
+
+  if (turnReview === null && workspaceSummary === null) {
+    return (
+      <p className="workspace-drawer__empty">
+        {workspaceSummaryState === 'error'
+          ? '当前工作区变更读取失败。'
+          : workspaceSummaryState === 'ready'
+            ? '当前工作区变更信息不可用。'
+            : '正在读取当前工作区变更…'}
+      </p>
+    );
+  }
+
+  const readySnapshot =
+    turnSnapState.kind === 'ready' && turnSnapState.snapshot.status === 'ready'
+      ? turnSnapState.snapshot
+      : null;
+
+  const turnFiles =
+    readySnapshot !== null && readySnapshot.files.length > 0
+      ? readySnapshot.files
+      : (turnReview?.summary.files.map((item) => ({
+          file: item.file,
+          status: item.status,
+          additions: item.additions,
+          deletions: item.deletions,
+          patchStatus: 'omitted' as const,
+          more: false,
+          patch: undefined as string | undefined
+        })) ?? []);
+
+  const selectedTurnFile =
+    turnReview !== null
+      ? turnFiles.find((item) => item.file === selectedPath) ?? turnFiles[0]
+      : undefined;
+
+  const fileChoices =
+    turnReview !== null
+      ? turnFiles.map((item) => ({ path: item.file, label: `${item.file} (+${item.additions} -${item.deletions})` }))
+      : gitFiles.map((item) => ({ path: item.path, label: `${item.path} (${item.status})` }));
+
+  const activePath =
+    turnReview !== null ? selectedTurnFile?.file : activeGitFile?.path;
+  const activeStatus =
+    turnReview !== null ? selectedTurnFile?.status : activeGitFile?.status;
+  const activePatch = selectedTurnFile?.patch;
+  const copySource =
+    turnReview !== null
+      ? activePatch
+      : livePreview.kind === 'ready' && livePreview.path === activePath
+        ? livePreview.preview.content
+        : undefined;
+  const jumpLine = firstChangedNewLine(activePatch);
+
+  return (
+    <div className="diff-review-pane" role="region" aria-label="工作区变更对比">
+      <div className="diff-review-pane__source">
+        <span className="diff-review-pane__source-label">
+          <FileDiff size={13} aria-hidden="true" />
+          <span>
+            {turnReview !== null
+              ? turnReview.turnNumber !== undefined
+                ? `第 ${turnReview.turnNumber} 轮改动快照`
+                : '本轮改动快照'
+              : '当前工作区未提交变更'}
+          </span>
+        </span>
+        {turnReview !== null ? (
+          <button
+            type="button"
+            className="quiet-button diff-review-pane__switch-live"
+            onClick={onClearTurnReview}
+          >
+            <RotateCcw size={12} aria-hidden="true" />
+            <span>切回工作区变更</span>
+          </button>
+        ) : null}
+      </div>
+
+      {fileChoices.length === 0 ? (
+        <p className="workspace-drawer__empty">
+          {turnReview !== null
+            ? '当前轮快照无文件差异条目。'
+            : workspaceSummary?.isGitRepo
+              ? '当前工作区干净，暂无未提交变更；也可以从助手卡片点击「在侧边栏对比」。'
+              : '当前目录非 Git 仓库；运行含文件改动的轮次后可从改动卡片直接对比。'}
+        </p>
+      ) : (
+        <>
+          <div className="diff-review-pane__toolbar">
+            <select
+              className="diff-review-pane__select"
+              aria-label="选择对比文件"
+              value={activePath ?? ''}
+              onChange={(event) => {
+                setSelectedPath(event.target.value);
+                setCopied(false);
+              }}
+            >
+              {fileChoices.map((choice) => (
+                <option key={choice.path} value={choice.path}>
+                  {choice.label}
+                </option>
+              ))}
+            </select>
+
+            <div className="diff-review-pane__controls">
+              {turnReview !== null ? (
+                <div className="diff-review-pane__mode" role="group" aria-label="对比视图格式">
+                  <button
+                    type="button"
+                    className={`diff-review-pane__mode-btn${layout === 'unified' ? ' is-active' : ''}`}
+                    aria-pressed={layout === 'unified'}
+                    onClick={() => setLayout('unified')}
+                  >
+                    Unified
+                  </button>
+                  <button
+                    type="button"
+                    className={`diff-review-pane__mode-btn${layout === 'split' ? ' is-active' : ''}`}
+                    aria-pressed={layout === 'split'}
+                    onClick={() => setLayout('split')}
+                  >
+                    Split
+                  </button>
+                </div>
+              ) : null}
+
+              {copySource ? (
+                <button
+                  type="button"
+                  className="workspace-tree__action-btn"
+                  aria-label={turnReview !== null ? '复制差异内容' : '复制文件内容'}
+                  title={turnReview !== null ? '复制补丁' : '复制文件内容'}
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(copySource);
+                      setCopied(true);
+                    } catch {
+                      setCopied(false);
+                    }
+                  }}
+                >
+                  {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
+                </button>
+              ) : null}
+
+              {activePath !== undefined && activeStatus !== 'deleted' ? (
+                <OpenInAppButton
+                  chatId={chatId}
+                  relativePath={activePath}
+                  {...(jumpLine === undefined ? {} : { line: jumpLine })}
+                  compact
+                />
+              ) : null}
+            </div>
+          </div>
+
+          <div className="diff-review-pane__body">
+            {turnReview !== null ? (
+              <>
+                {turnSnapState.kind === 'loading' ? (
+                  <p className="workspace-drawer__status">正在加载快照差异…</p>
+                ) : null}
+                {turnSnapState.kind === 'error' ? (
+                  <p className="workspace-drawer__status">{turnSnapState.message}</p>
+                ) : null}
+                {turnSnapState.kind === 'ready' && turnSnapState.snapshot.status !== 'ready' ? (
+                  <p className="workspace-drawer__status">
+                    当前执行快照不可用（{turnSnapState.snapshot.reasonCode}）。
+                  </p>
+                ) : null}
+                {activePath !== undefined &&
+                activeStatus !== 'deleted' &&
+                isPreviewableImagePath(activePath) ? (
+                  <div className="diff-review-pane__image-preview">
+                    <img
+                      src={chatWorkspaceFilePreviewUrl(chatId, activePath)}
+                      alt={activePath}
+                      loading="lazy"
+                    />
+                  </div>
+                ) : null}
+                {activePatch ? (
+                  <UnifiedDiffView
+                    patch={activePatch}
+                    layout={layout}
+                    filePath={activePath}
+                  />
+                ) : turnSnapState.kind !== 'loading' ? (
+                  <p className="workspace-drawer__empty">
+                    该文件在此轮快照中未返回文本补丁正文。
+                  </p>
+                ) : null}
+              </>
+            ) : activeGitFile !== undefined ? (
+              activeGitFile.status === 'deleted' ? (
+                <p className="workspace-drawer__empty">
+                  <code>{activeGitFile.path}</code> 已从工作区删除。
+                </p>
+              ) : isPreviewableImagePath(activeGitFile.path) ? (
+                <div className="diff-review-pane__image-preview">
+                  <img
+                    src={chatWorkspaceFilePreviewUrl(chatId, activeGitFile.path)}
+                    alt={activeGitFile.path}
+                    loading="lazy"
+                  />
+                </div>
+              ) : livePreview.kind === 'loading' ? (
+                <p className="workspace-drawer__status">正在读取只读文件内容…</p>
+              ) : livePreview.kind === 'error' ? (
+                <p className="workspace-drawer__status">{livePreview.message}</p>
+              ) : livePreview.kind === 'ready' ? (
+                <div className="diff-review-pane__live-file">
+                  <p className="diff-review-pane__live-note">
+                    实时工作区只读内容（{activeGitFile.status}
+                    {livePreview.preview.truncated ? ' · 已按 256 KiB 上限截断' : ''}）
+                  </p>
+                  <pre className="diff-review-pane__pre">{livePreview.preview.content}</pre>
+                </div>
+              ) : null
+            ) : null}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}

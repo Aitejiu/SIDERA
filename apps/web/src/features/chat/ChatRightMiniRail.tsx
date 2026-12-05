@@ -1,4 +1,4 @@
-import { FolderTree, GitBranch, PanelRightOpen, TerminalSquare } from 'lucide-react';
+import { FileDiff, FolderTree, GitBranch, PanelRightOpen, TerminalSquare } from 'lucide-react';
 
 import type { WorkspaceDrawerTab } from './ChatWorkspaceDrawer.js';
 
@@ -73,6 +73,15 @@ export function ChatRightMiniRail({
           {hasActiveTerminals ? (
             <span className="chat-right-mini-rail__dot" aria-hidden="true" />
           ) : null}
+        </button>
+        <button
+          type="button"
+          className={`chat-mini-rail__btn${activeTab === 'diff' ? ' is-remembered' : ''}`}
+          aria-label="打开变更对比面板"
+          title="变更对比"
+          onClick={() => onOpenTab('diff')}
+        >
+          <FileDiff size={15} aria-hidden="true" />
         </button>
       </div>
     </aside>

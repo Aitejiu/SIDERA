@@ -46,7 +46,16 @@ import {
 } from './attachmentStorage.js';
 import { ChatComposer } from './ChatComposer.js';
 import { ChatRightMiniRail } from './ChatRightMiniRail.js';
-import { ChatWorkspaceDrawer } from './ChatWorkspaceDrawer.js';
+import {
+  ChatWorkspaceDrawer,
+  type WorkspaceDrawerTab
+} from './ChatWorkspaceDrawer.js';
+import { ChatTrajectoryView } from './ChatTrajectoryView.js';
+import { OpenInAppButton } from './OpenInAppButton.js';
+import {
+  TurnChangesCard,
+  type TurnDiffReviewRequest
+} from './TurnChangesCard.js';
 import { PaneResizeHandle } from '../../app/PaneResizeHandle.js';
 import {
   RIGHT_PANEL_WIDTH_DEFAULT,
@@ -1319,6 +1328,7 @@ function ChatMessages({
   onTriggerSlash,
   onTriggerAtMention,
   onOpenWorkspaceFiles,
+  onOpenDiffInDrawer,
   onApprove,
   onCheckApproval,
   onEditPending,
@@ -1342,6 +1352,7 @@ function ChatMessages({
   readonly onTriggerSlash: () => void;
   readonly onTriggerAtMention: () => void;
   readonly onOpenWorkspaceFiles: () => void;
+  readonly onOpenDiffInDrawer?: (request: TurnDiffReviewRequest) => void;
   readonly onApprove: (
     turn: ChatTurn,
     decision: 'once' | 'reject',
@@ -1518,7 +1529,7 @@ function ChatMessages({
           </div>
         ) : null}
 
-        {turns.map((turn) => {
+        {turns.map((turn, turnIndex) => {
           const assistant = turn.assistant;
           const traceView =
             assistant === null
@@ -1999,6 +2010,21 @@ function ChatMessages({
                       </p>
                     ) : null}
 
+                    {assistant.terminalOutcome !== null &&
+                    assistant.turnChangesSummary !== null &&
+                    assistant.turnChangesSummary.fileCount > 0 ? (
+                      <TurnChangesCard
+                        chatId={chat.chatId}
+                        executionId={assistant.executionId}
+                        turnNumber={turnIndex + 1}
+                        summary={assistant.turnChangesSummary}
+                        hasWorkspaceDirectory={chat.directory !== undefined}
+                        {...(onOpenDiffInDrawer === undefined
+                          ? {}
+                          : { onOpenDiffInDrawer })}
+                      />
+                    ) : null}
+
                     <div className="assistant-footer">
                       {assistant.text ? (
                         <ChatCopyButton source={assistant.text} kind="reply" />
@@ -2136,7 +2162,9 @@ function ChatWorkspaceSession({
   const workspaceRef = useRef<HTMLDivElement | null>(null);
   const terminalToggleRef = useRef<HTMLButtonElement | null>(null);
   const [workspaceDrawerOpen, setWorkspaceDrawerOpen] = useState(false);
-  const [workspaceTab, setWorkspaceTab] = useState<'tree' | 'git' | 'terminal'>('tree');
+  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceDrawerTab>('tree');
+  const [viewMode, setViewMode] = useState<'conversation' | 'trajectory'>('conversation');
+  const [turnDiffReview, setTurnDiffReview] = useState<TurnDiffReviewRequest | null>(null);
   const [localRightPanelLayout, setLocalRightPanelLayout] =
     useState<WorkbenchRightPanelLayout>('tabs');
   const [localTerminalRatio, setLocalTerminalRatio] = useState(
@@ -2244,6 +2272,8 @@ function ChatWorkspaceSession({
   useEffect(() => {
     setWorkspaceDrawerOpen(false);
     setWorkspaceTab('tree');
+    setViewMode('conversation');
+    setTurnDiffReview(null);
     setSplitTerminalOpen(true);
     setHasActiveTerminals(false);
     setDirPopoverOpen(false);
@@ -3239,7 +3269,7 @@ function ChatWorkspaceSession({
   }, [workspaceTab]);
 
   const openWorkspacePanelTab = useCallback(
-    (tab: 'tree' | 'git' | 'terminal') => {
+    (tab: WorkspaceDrawerTab) => {
       openedByTerminalTriggerRef.current = tab === 'terminal';
       if (tab === 'terminal' && effectiveRightPanelLayout === 'split-terminal') {
         setSplitTerminalOpen(true);
@@ -3252,6 +3282,14 @@ function ChatWorkspaceSession({
       setWorkspaceDrawerOpen(true);
     },
     [effectiveRightPanelLayout, workspaceDrawerOpen]
+  );
+
+  const openTurnDiffInDrawer = useCallback(
+    (request: TurnDiffReviewRequest) => {
+      setTurnDiffReview(request);
+      openWorkspacePanelTab('diff');
+    },
+    [openWorkspacePanelTab]
   );
 
   const closeTerminalFromDrawer = useCallback(() => {
@@ -7057,6 +7095,10 @@ function ChatWorkspaceSession({
               <ChevronDown size={12} aria-hidden="true" />
             </button>
 
+            {data.chat.directory !== undefined ? (
+              <OpenInAppButton chatId={data.chat.chatId} />
+            ) : null}
+
             {dirPopoverOpen ? (
               <div
                 ref={dirPopoverRef}
@@ -7222,6 +7264,30 @@ function ChatWorkspaceSession({
         </div>
 
         <div className="chat-header__actions">
+          <div className="chat-view-switcher" role="tablist" aria-label="对话视图模式">
+            <button
+              type="button"
+              role="tab"
+              className={`chat-view-switcher__tab${
+                viewMode === 'conversation' ? ' is-active' : ''
+              }`}
+              aria-selected={viewMode === 'conversation'}
+              onClick={() => setViewMode('conversation')}
+            >
+              对话
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className={`chat-view-switcher__tab${
+                viewMode === 'trajectory' ? ' is-active' : ''
+              }`}
+              aria-selected={viewMode === 'trajectory'}
+              onClick={() => setViewMode('trajectory')}
+            >
+              轨迹
+            </button>
+          </div>
           <button
             ref={workspaceToggleRef}
             type="button"
@@ -7683,6 +7749,20 @@ function ChatWorkspaceSession({
             className="chat-workspace-main"
             inert={workspaceDrawerOpen && isOverlayViewport ? true : undefined}
           >
+            {viewMode === 'trajectory' ? (
+              <ChatTrajectoryView
+                chatId={data.chat.chatId}
+                roleName={role?.name ?? '助手'}
+                directory={data.chat.directory}
+                hasWorkspaceDirectory={data.chat.directory !== undefined}
+                turns={timeline.turns}
+                records={visibleRecords}
+                executionModels={executionModels}
+                isStreaming={running}
+                onOpenDiffInDrawer={openTurnDiffInDrawer}
+              />
+            ) : (
+              <>
             <ChatMessages
             chat={data.chat}
             records={visibleRecords}
@@ -7695,6 +7775,7 @@ function ChatWorkspaceSession({
             onTriggerSlash={triggerSlashFromWelcome}
             onTriggerAtMention={triggerAtMentionFromWelcome}
             onOpenWorkspaceFiles={() => openWorkspacePanelTab('tree')}
+            onOpenDiffInDrawer={openTurnDiffInDrawer}
             onApprove={approve}
             onCheckApproval={checkApproval}
             onEditPending={editPending}
@@ -7813,6 +7894,8 @@ function ChatWorkspaceSession({
               !permissionBusy
             }
           />
+              </>
+            )}
           </div>
       </div>
 
@@ -7872,6 +7955,8 @@ function ChatWorkspaceSession({
                 onOpenRuntimes={onOpenRuntimes}
                 onCloseTerminal={closeTerminalFromDrawer}
                 onActiveTerminalsChange={setHasActiveTerminals}
+                turnDiffReview={turnDiffReview}
+                onClearTurnDiffReview={() => setTurnDiffReview(null)}
               />
             </>,
             rightDockHost
