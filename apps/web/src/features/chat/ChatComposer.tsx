@@ -621,28 +621,26 @@ export function ChatComposer({
     }
 
     if (item.commandId === 'permission') {
+      if (permissionDisabledReason !== null) {
+        setCommandFeedback(permissionDisabledReason);
+        return;
+      }
       onChange('');
       setCursorOffset(0);
       setCommandFeedback(null);
-      if (permissionDisabledReason !== null) {
-        setCommandFeedback(permissionDisabledReason);
-      } else {
-        setPermissionOpenSignal((n) => n + 1);
-      }
+      setPermissionOpenSignal((n) => n + 1);
       return;
     }
 
     if (item.commandId === 'compact') {
+      if (effectiveCompactDisabledReason !== null) {
+        setCommandFeedback(effectiveCompactDisabledReason);
+        return;
+      }
       onChange('');
       setCursorOffset(0);
       setCommandFeedback(null);
-      if (!manualCompactionSupported) {
-        setCommandFeedback('当前运行时不支持手动压缩上下文。');
-      } else if (manualCompactionDisabledReason !== null) {
-        setCommandFeedback(manualCompactionDisabledReason);
-      } else {
-        void onCompactContext?.();
-      }
+      void onCompactContext?.();
       textareaRef.current?.focus();
       return;
     }

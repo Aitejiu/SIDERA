@@ -6811,6 +6811,16 @@ function ChatWorkspaceSession({
     }
   };
 
+  const hasOpenServerInput = data.inputs.some((input) =>
+    ['pending', 'preparing', 'accepted', 'waiting', 'running', 'unknown'].includes(
+      input.status
+    )
+  );
+  const hasServerChatOccupancy =
+    data.chat.currentInputId !== undefined ||
+    data.chat.currentExecutionId !== undefined ||
+    data.chat.currentExecutionState !== undefined ||
+    hasOpenServerInput;
   const manualCompactionCap = headerRuntime?.capabilities?.manualCompaction;
   const manualCompactionSupported = manualCompactionCap?.status === 'supported';
   const manualCompactionDisabledReason = archived
@@ -6819,15 +6829,19 @@ function ChatWorkspaceSession({
       ? '当前运行时不支持手动压缩'
       : data.chat.nativeSessionRef === undefined
         ? '发送首轮消息后可压缩上下文'
-        : running
-          ? '当前轮仍在执行，请等待结束后再压缩上下文。'
-          : compacting
-            ? '正在压缩上下文…'
-            : permissionBusy
-              ? '正在更新权限模式，请稍候再压缩。'
-              : hasChatWriteInFlight()
-                ? '当前有控制或消息提交在进行，请稍后再压缩。'
-                : null;
+        : compacting
+          ? '正在压缩上下文…'
+          : permissionBusy
+            ? '正在更新权限模式，请稍候再压缩。'
+            : contextRestartBusy || contextRestartIntent !== null
+              ? '重新开始上下文待核对，暂不能压缩上下文。'
+              : roleSwitchBusy || roleSwitchIntent !== null
+                ? '更换智能体待核对，暂不能压缩上下文。'
+                : running || turnBusyForDirSwitch || hasServerChatOccupancy
+                  ? '当前轮或排队控制尚未完成，请等待结束后再压缩上下文。'
+                  : hasChatWriteInFlight()
+                    ? '当前有控制或消息提交在进行，请稍后再压缩。'
+                    : null;
 
   const handleCompactContext = async (): Promise<void> => {
     if (compactingRef.current || manualCompactionDisabledReason !== null) return;

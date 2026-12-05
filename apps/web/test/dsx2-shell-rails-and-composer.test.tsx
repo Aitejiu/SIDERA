@@ -13,6 +13,10 @@ import {
   compactedEntries
 } from '../src/features/chat/chatRecords.js';
 import { clearChatDraft } from '../src/features/chat/draft.js';
+import {
+  clearContextRestartIntents,
+  setContextRestartIntent
+} from '../src/features/chat/contextRestartIntent.js';
 import type {
   ChatRecord,
   ChatSummary,
@@ -252,6 +256,7 @@ beforeEach(() => {
   localStorage.clear();
   sessionStorage.clear();
   clearChatDraft(CHAT_ID_1);
+  clearContextRestartIntents();
   window.history.replaceState({}, '', '/chats');
   stubViewport(1440);
   vi.stubGlobal(
@@ -1109,5 +1114,165 @@ describe('DSX-2 WorkspaceDirectoryPicker, PermissionModeMenu, ContextUsageRing &
       window.innerWidth = origInnerWidth;
       window.innerHeight = origInnerHeight;
     }
+  });
+
+  it('DSX2-R3: blocks /compact in slash menu & context ring during preparing turn (currentInputId without executionId), queued inputs, and pending context restart without clearing draft', async () => {
+    const busyReason = '当前轮或排队控制尚未完成，请等待结束后再压缩上下文。';
+    const preparingChat = makeChat({
+      currentInputId: 'in-prep-1',
+      currentExecutionId: undefined,
+      currentExecutionState: undefined
+    });
+    api.getChat.mockResolvedValue(preparingChat);
+    api.getRecords.mockResolvedValue({
+      records: [
+        {
+          chatId: CHAT_ID_1,
+          sequence: 1,
+          kind: 'usage',
+          data: { contextTokens: 40000, contextWindow: 200000 },
+          createdAt: '2026-12-05T01:01:00.000Z'
+        }
+      ],
+      hasMore: false,
+      nextSequence: 1
+    });
+
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <ChatWorkspace
+        chat={preparingChat}
+        role={CODEX_ROLE}
+        roles={[CODEX_ROLE]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+
+    const input = (await screen.findByLabelText('给 全栈架构师 发消息')) as HTMLTextAreaElement;
+    await user.type(input, '/com');
+    const prepCompactOption = await screen.findByRole('option', { name: /\/compact/ });
+    expect(prepCompactOption).toHaveAttribute('aria-disabled', 'true');
+    expect(within(prepCompactOption).getByText(busyReason)).toBeVisible();
+
+    await user.click(prepCompactOption);
+    await user.keyboard('{Enter}');
+    expect(input.value).toBe('/com');
+    expect(api.compactChat).not.toHaveBeenCalled();
+
+    // ContextUsageRing compact button must also be disabled with the same reason
+    await user.keyboard('{Escape}');
+    await user.click(screen.getByRole('button', { name: '上下文占用与压缩' }));
+    const ctxDlg = await screen.findByRole('dialog', { name: '上下文占用' });
+    expect(within(ctxDlg).getByRole('button', { name: /立即压缩上下文/ })).toBeDisabled();
+    expect(within(ctxDlg).getByText(busyReason)).toBeVisible();
+
+    // Queued / open input (pending) with null chat pointers must still disable /compact
+    const queuedChatId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    clearChatDraft(queuedChatId);
+    const queuedChat = makeChat({ chatId: queuedChatId });
+    api.getChat.mockResolvedValue(queuedChat);
+    api.listInputs.mockResolvedValue([
+      {
+        inputId: 'in-queued-1',
+        chatId: queuedChatId,
+        kind: 'message',
+        text: 'queued msg',
+        status: 'pending',
+        queueOrder: 1,
+        revision: 1,
+        createdAt: '2026-12-05T01:02:00.000Z',
+        updatedAt: '2026-12-05T01:02:00.000Z'
+      }
+    ]);
+    api.getRecords.mockResolvedValue({
+      records: [
+        {
+          chatId: queuedChatId,
+          sequence: 1,
+          kind: 'usage',
+          data: { contextTokens: 40000, contextWindow: 200000 },
+          createdAt: '2026-12-05T01:01:00.000Z'
+        }
+      ],
+      hasMore: false,
+      nextSequence: 1
+    });
+    rerender(
+      <ChatWorkspace
+        chat={queuedChat}
+        role={CODEX_ROLE}
+        roles={[CODEX_ROLE]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+
+    const queuedInput = (await screen.findByLabelText('给 全栈架构师 发消息')) as HTMLTextAreaElement;
+    await user.type(queuedInput, '/com');
+    const queuedCompactOption = await screen.findByRole('option', { name: /\/compact/ });
+    expect(queuedCompactOption).toHaveAttribute('aria-disabled', 'true');
+    expect(within(queuedCompactOption).getByText(busyReason)).toBeVisible();
+    await user.keyboard('{Enter}');
+    expect(queuedInput.value).toBe('/com');
+    expect(api.compactChat).not.toHaveBeenCalled();
+
+    // Pending contextRestartIntent on an otherwise idle chat also blocks /compact
+    const restartChatId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    clearChatDraft(restartChatId);
+    const savedRestart = setContextRestartIntent({
+      chatId: restartChatId,
+      operationId: '00000000-0000-4000-8000-000000000011',
+      expectedRevision: 3,
+      expectedNativeSessionRef: { runtimeId: CODEX_RUNTIME.runtimeId, sessionId: 'sess-dsx2' },
+      expectedDirectory: '/repos/workbench',
+      unavailableInputId: '00000000-0000-4000-8000-000000000012',
+      unavailableOperationId: '00000000-0000-4000-8000-000000000013',
+      roleId: CODEX_ROLE.roleId,
+      phase: 'unknown'
+    });
+    expect(savedRestart).toBe(true);
+    const restartChat = makeChat({ chatId: restartChatId });
+    api.getChat.mockResolvedValue(restartChat);
+    api.listInputs.mockResolvedValue([]);
+    api.getRecords.mockResolvedValue({
+      records: [
+        {
+          chatId: restartChatId,
+          sequence: 1,
+          kind: 'usage',
+          data: { contextTokens: 40000, contextWindow: 200000 },
+          createdAt: '2026-12-05T01:01:00.000Z'
+        }
+      ],
+      hasMore: false,
+      nextSequence: 1
+    });
+    rerender(
+      <ChatWorkspace
+        chat={restartChat}
+        role={CODEX_ROLE}
+        roles={[CODEX_ROLE]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+
+    const restartInput = (await screen.findByLabelText('给 全栈架构师 发消息')) as HTMLTextAreaElement;
+    await user.type(restartInput, '/com');
+    const restartCompactOption = await screen.findByRole('option', { name: /\/compact/ });
+    expect(restartCompactOption).toHaveAttribute('aria-disabled', 'true');
+    expect(
+      within(restartCompactOption).getByText('重新开始上下文待核对，暂不能压缩上下文。')
+    ).toBeVisible();
+    await user.keyboard('{Enter}');
+    expect(restartInput.value).toBe('/com');
+    expect(api.compactChat).not.toHaveBeenCalled();
   });
 });
