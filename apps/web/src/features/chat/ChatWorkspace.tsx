@@ -9,8 +9,10 @@ import {
   useState,
   useSyncExternalStore,
   type KeyboardEvent as ReactKeyboardEvent,
-  type ReactNode
+  type ReactNode,
+  type RefObject
 } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertCircle,
   Check,
@@ -1923,7 +1925,41 @@ const EMPTY_RUNTIMES: readonly RuntimeInstallation[] = [];
 const EMPTY_RUNTIME_PREFS: Readonly<Record<string, string>> = {};
 const EMPTY_RESOURCES: readonly ResourceSummary[] = [];
 
-export function ChatWorkspace({
+export function ChatWorkspace(props: ChatWorkspaceProps) {
+  const [drawerOpenForShell, setDrawerOpenForShell] = useState(false);
+  const [rightDockHost, setRightDockHost] = useState<HTMLDivElement | null>(null);
+  const workspaceRef = useRef<HTMLElement | null>(null);
+
+  return (
+    <section ref={workspaceRef} className="chat-workspace" aria-label={props.chat.title}>
+      <div
+        className={`chat-workspace-body${
+          drawerOpenForShell ? ' chat-workspace-body--drawer-open' : ''
+        }`}
+      >
+        <div className="chat-workspace-stage">
+          {props.tabsSlot}
+          <ChatWorkspaceSession
+            key={props.chat.chatId}
+            {...props}
+            workspaceRef={workspaceRef}
+            rightDockHost={rightDockHost}
+            onDrawerOpenChange={setDrawerOpenForShell}
+          />
+        </div>
+        <div ref={setRightDockHost} className="chat-workspace-right-slot" />
+      </div>
+    </section>
+  );
+}
+
+interface ChatWorkspaceSessionProps extends Omit<ChatWorkspaceProps, 'tabsSlot'> {
+  readonly workspaceRef: RefObject<HTMLElement | null>;
+  readonly rightDockHost: HTMLDivElement | null;
+  readonly onDrawerOpenChange: (open: boolean) => void;
+}
+
+function ChatWorkspaceSession({
   chat,
   role,
   roles = EMPTY_ROLES,
@@ -1931,23 +1967,24 @@ export function ChatWorkspace({
   runtimes = EMPTY_RUNTIMES,
   runtimePreferences = EMPTY_RUNTIME_PREFS,
   resources = EMPTY_RESOURCES,
-  tabsSlot,
   rightPanelWidth,
   rightPanelMaxWidth,
   onRightPanelWidthChange,
   onRightPanelWidthReset,
   onRightDrawerDockedChange,
+  workspaceRef,
+  rightDockHost,
+  onDrawerOpenChange,
   onChatChanged,
   onArchive,
   onStartNewChat,
   onOpenTerminal,
   onOpenRuntimes,
   onOpenRoleSettings
-}: ChatWorkspaceProps) {
+}: ChatWorkspaceSessionProps) {
   const [terminalDrawerOpen, setTerminalDrawerOpen] = useState(false);
   const terminalToggleRef = useRef<HTMLButtonElement | null>(null);
   const [workspaceDrawerOpen, setWorkspaceDrawerOpen] = useState(false);
-  const [fallbackRightWidth, setFallbackRightWidth] = useState(RIGHT_PANEL_WIDTH_DEFAULT);
   const [workspaceTab, setWorkspaceTab] = useState<'tree' | 'git'>('tree');
   const [workspaceRefreshToken, setWorkspaceRefreshToken] = useState(0);
   const workspaceToggleRef = useRef<HTMLButtonElement | null>(null);
@@ -1983,11 +2020,12 @@ export function ChatWorkspace({
   }, []);
 
   useLayoutEffect(() => {
+    onDrawerOpenChange(workspaceDrawerOpen);
     onRightDrawerDockedChange?.(workspaceDrawerOpen && !isOverlayViewport);
     return () => {
       onRightDrawerDockedChange?.(false);
     };
-  }, [isOverlayViewport, onRightDrawerDockedChange, workspaceDrawerOpen]);
+  }, [isOverlayViewport, onDrawerOpenChange, onRightDrawerDockedChange, workspaceDrawerOpen]);
 
   useEffect(() => {
     setTerminalDrawerOpen(false);
@@ -2298,7 +2336,6 @@ export function ChatWorkspace({
   } | null>(null);
   const [priorityError, setPriorityError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const workspaceRef = useRef<HTMLElement>(null);
   const focusOwnerRef = useRef<{
     readonly operationId: string;
     readonly element: HTMLElement;
@@ -5972,22 +6009,15 @@ export function ChatWorkspace({
     }
   };
 
-  const activeRightWidth = rightPanelWidth ?? fallbackRightWidth;
-  const activeRightMaxWidth = rightPanelMaxWidth ?? RIGHT_PANEL_WIDTH_MAX;
-  const handleRightResize = onRightPanelWidthChange ?? setFallbackRightWidth;
-  const handleRightResizeReset =
-    onRightPanelWidthReset ?? (() => setFallbackRightWidth(RIGHT_PANEL_WIDTH_DEFAULT));
+  const showControlledRightHandle =
+    workspaceDrawerOpen &&
+    !isOverlayViewport &&
+    rightPanelWidth !== undefined &&
+    onRightPanelWidthChange !== undefined;
 
   return (
-    <section ref={workspaceRef} className="chat-workspace" aria-label={data.chat.title}>
-      <div
-        className={`chat-workspace-body${
-          workspaceDrawerOpen ? ' chat-workspace-body--drawer-open' : ''
-        }`}
-      >
-        <div className="chat-workspace-stage">
-          {tabsSlot}
-          <header className="chat-header">
+    <>
+      <header className="chat-header">
         <span className="chat-header__avatar" aria-hidden="true">
           {role?.name.trim().charAt(0) || 'A'}
         </span>
@@ -6643,40 +6673,45 @@ export function ChatWorkspace({
             }
           />
           </div>
-        </div>
 
-        {workspaceDrawerOpen && !isOverlayViewport ? (
-          <PaneResizeHandle
-            orientation="vertical"
-            invertDelta
-            value={activeRightWidth}
-            min={RIGHT_PANEL_WIDTH_MIN}
-            max={activeRightMaxWidth}
-            defaultValue={RIGHT_PANEL_WIDTH_DEFAULT}
-            label="调整右侧工作区面板宽度"
-            onChange={handleRightResize}
-            onReset={handleRightResizeReset}
-          />
-        ) : null}
+      {rightDockHost
+        ? createPortal(
+            <>
+              {showControlledRightHandle ? (
+                <PaneResizeHandle
+                  orientation="vertical"
+                  invertDelta
+                  value={rightPanelWidth}
+                  min={RIGHT_PANEL_WIDTH_MIN}
+                  max={rightPanelMaxWidth ?? RIGHT_PANEL_WIDTH_MAX}
+                  defaultValue={RIGHT_PANEL_WIDTH_DEFAULT}
+                  label="调整右侧工作区面板宽度"
+                  onChange={onRightPanelWidthChange}
+                  onReset={onRightPanelWidthReset}
+                />
+              ) : null}
 
-        <ChatWorkspaceDrawer
-          chatId={data.chat.chatId}
-          chatDirectory={data.chat.directory}
-          workspaceSummary={effectiveWorkspaceSummary}
-          summaryState={workspaceSummaryState}
-          summaryError={workspaceSummaryError}
-          open={workspaceDrawerOpen}
-          isOverlay={isOverlayViewport}
-          activeTab={workspaceTab}
-          onTabChange={setWorkspaceTab}
-          onRefresh={handleRefreshWorkspace}
-          refreshToken={workspaceRefreshToken}
-          projectRefs={draftRefs}
-          onInsertPath={insertPathFromDrawer}
-          onAddProjectRef={addProjectRefFromDrawer}
-          onClose={closeWorkspaceDrawer}
-        />
-      </div>
+              <ChatWorkspaceDrawer
+                chatId={data.chat.chatId}
+                chatDirectory={data.chat.directory}
+                workspaceSummary={effectiveWorkspaceSummary}
+                summaryState={workspaceSummaryState}
+                summaryError={workspaceSummaryError}
+                open={workspaceDrawerOpen}
+                isOverlay={isOverlayViewport}
+                activeTab={workspaceTab}
+                onTabChange={setWorkspaceTab}
+                onRefresh={handleRefreshWorkspace}
+                refreshToken={workspaceRefreshToken}
+                projectRefs={draftRefs}
+                onInsertPath={insertPathFromDrawer}
+                onAddProjectRef={addProjectRefFromDrawer}
+                onClose={closeWorkspaceDrawer}
+              />
+            </>,
+            rightDockHost
+          )
+        : null}
 
       {rolePickerOpen ? (
         <ChatRolePicker
@@ -6759,6 +6794,6 @@ export function ChatWorkspace({
           </p>
         </Dialog>
       ) : null}
-    </section>
+    </>
   );
 }

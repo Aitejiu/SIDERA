@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
+import { StrictMode } from 'react';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -27,6 +28,7 @@ import {
   saveWorkbenchLayoutPrefs
 } from '../src/app/workbenchLayoutPrefs.js';
 import { PaneResizeHandle } from '../src/app/PaneResizeHandle.js';
+import { ChatWorkspace } from '../src/features/chat/ChatWorkspace.js';
 
 const api = vi.hoisted(() => ({
   listChats: vi.fn(),
@@ -762,5 +764,134 @@ describe('WorkbenchAppearancePopover', () => {
     fireEvent.pointerDown(blankArea);
     expect(screen.queryByRole('dialog', { name: '外观与布局' })).not.toBeInTheDocument();
     expect(document.activeElement).toBe(sidebarTrigger);
+  });
+});
+
+describe('WBX-1 R3 regression closures', () => {
+  it('keeps ObjectTabs mounted and preserves focus on the newly activated chat tab (WBX1-R2-01)', async () => {
+    const chatBeta: ChatSummary = {
+      ...chatAlpha,
+      chatId: 'chat-beta',
+      roleId: reviewerRole.roleId,
+      title: '标签焦点保持会话'
+    };
+    api.listChats.mockResolvedValue([chatAlpha, chatBeta]);
+    api.getChat.mockImplementation(async (chatId: string) =>
+      chatId === chatBeta.chatId ? chatBeta : chatAlpha
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    const alphaSidebarBtn = await screen.findByRole('button', { name: /重构三列工作台/ });
+    const betaSidebarBtn = screen.getByRole('button', { name: /标签焦点保持会话/ });
+
+    // Open both chat tabs, keeping Chat A open and Chat B in the tab strip
+    await user.click(alphaSidebarBtn);
+    await screen.findByRole('tab', { name: chatAlpha.title });
+    await user.click(betaSidebarBtn);
+    await screen.findByRole('tab', { name: chatBeta.title });
+    await user.click(screen.getByRole('tab', { name: chatAlpha.title }));
+
+    const tabBBefore = screen.getByRole('tab', { name: chatBeta.title });
+    expect(tabBBefore).toHaveAttribute('aria-selected', 'false');
+
+    tabBBefore.focus();
+    await user.keyboard('{Enter}');
+
+    await waitFor(() =>
+      expect(window.location.pathname).toBe(`/chats/${chatBeta.chatId}`)
+    );
+    expect(tabBBefore.isConnected).toBe(true);
+    expect(tabBBefore).toHaveAttribute('aria-selected', 'true');
+    expect(document.activeElement).toBe(tabBBefore);
+  });
+
+  it('persists layout preferences to localStorage strictly once per committed update under React.StrictMode (WBX1-R2-02)', async () => {
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+    try {
+      const user = userEvent.setup();
+      render(
+        <StrictMode>
+          <App />
+        </StrictMode>
+      );
+
+      await screen.findByText('重构三列工作台');
+      const initialWrites = setItemSpy.mock.calls.filter(
+        ([key]) => key === WORKBENCH_LAYOUT_PREFS_STORAGE_KEY
+      );
+      expect(initialWrites).toHaveLength(0);
+
+      setItemSpy.mockClear();
+      await user.click(screen.getByRole('button', { name: '外观与布局' }));
+      const dialog = await screen.findByRole('dialog', { name: '外观与布局' });
+      await user.click(within(dialog).getByRole('button', { name: '深色' }));
+
+      await waitFor(() => {
+        const prefWrites = setItemSpy.mock.calls.filter(
+          ([key]) => key === WORKBENCH_LAYOUT_PREFS_STORAGE_KEY
+        );
+        expect(prefWrites).toHaveLength(1);
+      });
+      const prefWrites = setItemSpy.mock.calls.filter(
+        ([key]) => key === WORKBENCH_LAYOUT_PREFS_STORAGE_KEY
+      );
+      expect(JSON.parse(prefWrites[0]![1])).toMatchObject({ theme: 'dark' });
+    } finally {
+      setItemSpy.mockRestore();
+    }
+  });
+
+  it('closes open narrow mobile drawer on Ctrl+B / Meta+B and restores focus to menu button (WBX1-R2-03)', async () => {
+    stubMatchMedia({ narrow: true });
+    const user = userEvent.setup();
+    render(<App />);
+
+    const menuBtn = await screen.findByRole('button', { name: '打开工作台侧栏' });
+    await user.click(menuBtn);
+
+    const drawer = await screen.findByRole('dialog', { name: '工作台导航与会话' });
+    expect(drawer.contains(document.activeElement)).toBe(true);
+
+    fireEvent.keyDown(document.activeElement!, { key: 'b', ctrlKey: true });
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '工作台导航与会话' })).not.toBeInTheDocument()
+    );
+    expect(document.activeElement).toBe(menuBtn);
+
+    await user.click(menuBtn);
+    await screen.findByRole('dialog', { name: '工作台导航与会话' });
+    fireEvent.keyDown(document.activeElement!, { key: 'b', metaKey: true });
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '工作台导航与会话' })).not.toBeInTheDocument()
+    );
+    expect(document.activeElement).toBe(menuBtn);
+  });
+
+  it('omits uncontrolled right resize separator when ChatWorkspace is rendered without controlled width props (WBX1-R2-04)', async () => {
+    window.innerWidth = 1440;
+    stubMatchMedia({ dark: false, narrow: false, overlay: false });
+    const user = userEvent.setup();
+
+    render(
+      <ChatWorkspace
+        chat={chatAlpha}
+        role={architectRole}
+        roles={[architectRole]}
+        configs={[codexConfig]}
+        runtimes={[codexRuntime]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+
+    const drawerToggle = await screen.findByRole('button', { name: '工作区文件' });
+    await user.click(drawerToggle);
+    await screen.findByRole('heading', { name: /文件树/ }).catch(() => null);
+
+    expect(
+      screen.queryByRole('separator', { name: '调整右侧工作区面板宽度' })
+    ).not.toBeInTheDocument();
   });
 });

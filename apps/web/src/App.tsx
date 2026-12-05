@@ -22,6 +22,7 @@ import {
   RIGHT_PANEL_WIDTH_DEFAULT,
   applyWorkbenchLayoutPrefsToDocument,
   loadWorkbenchLayoutPrefs,
+  normalizeWorkbenchLayoutPrefs,
   resolveEffectiveWorkbenchWidths,
   saveWorkbenchLayoutPrefs,
   type WorkbenchLayoutPrefs
@@ -230,6 +231,7 @@ export function App() {
   const utilityAppearanceBtnRef = useRef<HTMLButtonElement | null>(null);
   const mobileMenuBtnRef = useRef<HTMLButtonElement | null>(null);
   const restoreMobileMenuFocusRef = useRef(false);
+  const lastSavedPrefsRef = useRef<WorkbenchLayoutPrefs>(layoutPrefs);
   const activeAppearanceAnchorRef = useRef<HTMLButtonElement | null>(null);
 
   const closeMobileDrawer = useCallback((restoreFocus = false) => {
@@ -240,12 +242,18 @@ export function App() {
   }, []);
 
   const updateLayoutPrefs = useCallback((patch: Partial<WorkbenchLayoutPrefs>) => {
-    setLayoutPrefs((current) => saveWorkbenchLayoutPrefs({ ...current, ...patch }));
+    setLayoutPrefs((current) => normalizeWorkbenchLayoutPrefs({ ...current, ...patch }));
   }, []);
 
   const resetLayoutPrefs = useCallback(() => {
-    setLayoutPrefs(saveWorkbenchLayoutPrefs(DEFAULT_WORKBENCH_LAYOUT_PREFS));
+    setLayoutPrefs({ ...DEFAULT_WORKBENCH_LAYOUT_PREFS });
   }, []);
+
+  useEffect(() => {
+    if (lastSavedPrefsRef.current === layoutPrefs) return;
+    lastSavedPrefsRef.current = layoutPrefs;
+    saveWorkbenchLayoutPrefs(layoutPrefs);
+  }, [layoutPrefs]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -318,7 +326,18 @@ export function App() {
         event.key.toLowerCase() === 'b'
       ) {
         const target = event.target as HTMLElement | null;
-        if (target?.closest?.('[role="dialog"][aria-modal="true"]')) return;
+        const modalDialog = target?.closest?.('[role="dialog"][aria-modal="true"]');
+        if (modalDialog) {
+          if (
+            isNarrowViewport &&
+            mobileSidebarOpen &&
+            modalDialog.classList.contains('workbench-sidebar--drawer')
+          ) {
+            event.preventDefault();
+            closeMobileDrawer(true);
+          }
+          return;
+        }
         event.preventDefault();
         if (isNarrowViewport) {
           if (mobileSidebarOpen) {
@@ -1372,7 +1391,6 @@ export function App() {
         />
       ) : activeChat ? (
         <ChatWorkspace
-          key={activeChat.chatId}
           chat={activeChat}
           role={activeRole}
           roles={roles}

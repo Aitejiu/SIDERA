@@ -236,7 +236,7 @@
 }
 
 .terminal-screen-card__note {
-  color: var(--terminal-faint);
+  color: var(--terminal-muted);
 }
 
 .terminal-screen {
