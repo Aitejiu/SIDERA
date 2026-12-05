@@ -62,17 +62,17 @@ All write routes use the existing loopback peer/Host/Origin/JSON guard and map e
 | POST | `/api/chats/:chatId/approvals/:requestId/reply` | Chat-scoped approval reply for the exact current input/execution; body `{operationId, executionId, expectedCurrentInputId, decision: once\|reject}`; 202 accepted/unknown receipt |
 | POST | `/api/chats/:chatId/resume` | allow queue dispatch again; cancels pending priority |
 | GET/PUT | `/api/chats/:chatId/settings` | read/update overrides (`model`, `thinking`, `permissionMode`) |
-| POST | `/api/chats/:chatId/compact` | manually compact session context (`{operationId}` idempotent; mutually exclusive with active turns/archive/context-restart/role-switch/directory-moves; `409 compaction_unconfirmed` / `compaction_unsupported` if unconfirmed or unsupported) |
+| POST | `/api/chats/:chatId/compact` | manually compact session context (`{operationId}` idempotent; mutually exclusive with active turns/new `/inputs` admission `409 compaction_in_progress`/archive/context-restart/role-switch/directory-moves; `409 compaction_unconfirmed` / `compaction_unsupported` if unconfirmed or unsupported) |
 | GET | `/api/chats/:chatId/records` | cursor history |
 | GET | `/api/chats/:chatId/executions/:executionId/turn-snapshot` | Chat-scoped read-only native turn snapshot; no-store, loopback boundary, no query override, implicit HEAD disabled; 400/404/409 before Runtime |
-| GET | `/api/workspace-directories` | browse configured authorized workspace directories (`?path=<abs>`, single level, non-hidden, max 200; `{authorized:false}` when unconfigured) |
+| GET | `/api/workspace-directories` | browse configured authorized workspace directories inside the pinned worker (`?path=<abs>`, per-segment `O_NOFOLLOW`, single level, non-hidden, max 200; `{authorized:false}` when unconfigured) |
 | GET | `/api/local-apps` | passive filesystem probe of available local editors plus `reveal` and `system-default` |
-| POST | `/api/chats/:chatId/workspace/open-local` | loopback-only argv execution (zero shell) to reveal or open authorized workspace/file target (`{relativePath?, line?, appId?}`) |
-| GET | `/api/chats/:chatId/workspace/file-preview` | read-only preview of regular workspace files (`?path=<rel>`; image CSP `sandbox` + `nosniff`, UTF-8 text capped at 256 KiB) |
+| POST | `/api/chats/:chatId/workspace/open-local` | loopback-only argv execution (zero shell) after worker per-segment `O_NOFOLLOW` resolution and pre-launch `dev:ino` + `realpath` re-verification across the platform pathname-only handoff boundary (`{relativePath?, line?, appId?}`) |
+| GET | `/api/chats/:chatId/workspace/file-preview` | read-only preview of regular workspace files (`?path=<rel>`; worker per-segment `O_NOFOLLOW`, image CSP `sandbox` + `nosniff`, UTF-8 text capped at 256 KiB) |
 | POST | `/api/chats/:chatId/reconcile` | reconcile current execution |
 | GET | `/api/chats/:chatId/events` | SSE records, supports `after`/`Last-Event-ID` |
 
-SSE subscribes before reading history, buffers records that arrive while history pages are being read, then flushes them in sequence order with dedupe; disconnect only removes the observer. Chat close cancels observers and releases Chat-owned HTTP waits before Runtime/DB shutdown, and late callbacks perform no Chat DB access.
+SSE subscribes before reading history, buffers records that arrive while history pages are being read, then flushes them in sequence order with dedupe; disconnect only removes the observer. Chat close cancels observers and releases Chat-owned HTTP waits before Runtime/DB shutdown, and late callbacks perform no Chat DB access. New `POST /api/chats/:chatId/inputs` submissions are rejected with HTTP `409` (`compaction_in_progress`) while context compaction is active, while idempotent replay of an already-persisted `inputId` remains allowed. External desktop editors and LaunchServices (`open` / CLI binaries) only accept pathname arguments rather than open file descriptors; `open-local` enforces the loopback boundary, resolves the target inside the pinned `O_NOFOLLOW` worker, and synchronously re-verifies every ancestor/leaf `dev:ino` and `realpath` identity immediately prior to `shell: false` launch.
 
 
 ### Directory root suggestions

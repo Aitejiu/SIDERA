@@ -339,6 +339,14 @@ interface InFlightDispatchEntry {
   };
 }
 
+interface InFlightCompactionEntry {
+  readonly operationId: string;
+  readonly runtimeId: string;
+  readonly nativeSessionId: string;
+  readonly promise: Promise<void>;
+  readonly resolve: () => void;
+}
+
 interface ActiveExecutionRun {
   readonly executionId: string;
   readonly operationId: string;
@@ -365,7 +373,7 @@ interface ActiveExecutionRun {
   eventCounter: number;
   lastUsageKey: string | undefined;
   lastContextUsageKey: string | undefined;
-  contextUsageSeq: number;
+  usageEmitSeq: number;
   emittedUsage: boolean;
   reportedModel: ModelSelection | undefined;
   reportedVariant: string | undefined;
@@ -576,6 +584,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
   readonly #inFlightDispatches = new Set<InFlightDispatchEntry>();
   readonly #inFlightSettlements = new Set<Promise<void>>();
   readonly #inFlightUsageSummaries = new Set<Promise<unknown>>();
+  readonly #inFlightCompactions = new Set<InFlightCompactionEntry>();
   readonly #nativeUsageCache = new NativeHistoricalUsageCache();
   readonly #closeController = new AbortController();
   #closing = false;
@@ -1414,7 +1423,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       eventCounter: 0,
       lastUsageKey: undefined,
       lastContextUsageKey: undefined,
-      contextUsageSeq: 0,
+      usageEmitSeq: 0,
       emittedUsage: false,
       reportedModel: undefined,
       reportedVariant: undefined
@@ -1650,31 +1659,31 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     const delta = computeTokenDelta(totals, run.baselineUsage);
     if (delta !== undefined) {
       const key = usageDeltaKey(delta, contextUsage);
-      if (run.lastUsageKey !== key) {
+      if (run.lastUsageKey !== key || contextChanged) {
         run.lastUsageKey = key;
         if (contextKey !== undefined) run.lastContextUsageKey = contextKey;
+        run.usageEmitSeq += 1;
         run.emittedUsage = true;
         this.#store.appendExecutionEvent({
           executionId: run.executionId,
           kind: 'usage',
           data: formatUsageEventData(delta, contextUsage),
           occurredAt: this.#now(),
-          nativeEventId: `oar:${run.executionId}:usage:${key}`
+          nativeEventId: `oar:${run.executionId}:usage:${run.usageEmitSeq}`
         });
-        return;
       }
-      if (!contextChanged) return;
+      return;
     }
     if (contextChanged) {
       run.lastContextUsageKey = contextKey;
-      run.contextUsageSeq += 1;
+      run.usageEmitSeq += 1;
       run.emittedUsage = true;
       this.#store.appendExecutionEvent({
         executionId: run.executionId,
         kind: 'usage',
         data: { ...contextUsage },
         occurredAt: this.#now(),
-        nativeEventId: `oar:${run.executionId}:usage:context:${run.contextUsageSeq}:${contextKey}`
+        nativeEventId: `oar:${run.executionId}:usage:${run.usageEmitSeq}`
       });
     }
   }
@@ -2933,7 +2942,10 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         'session_runtime_mismatch'
       );
     }
-    if (typeof this.#nativeSessions.compactSession !== 'function') {
+    if (
+      typeof this.#ports.authorizeCompaction !== 'function' ||
+      typeof this.#ports.executeCompaction !== 'function'
+    ) {
       throw new RuntimeModuleError(
         'runtime_unavailable',
         'The configured native session service does not support manual compaction.',
@@ -2941,43 +2953,10 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       );
     }
 
-    let verifiedWorkspace: string;
-    let verifiedRuntimeId: string;
-    let verifiedSessionId: string;
-    if (typeof this.#ports.authorizeCompaction === 'function') {
-      const verified = this.#ports.authorizeCompaction(request);
-      verifiedWorkspace = verified.workspaceDirectory;
-      verifiedRuntimeId = verified.row.runtimeId;
-      verifiedSessionId = verified.row.nativeSessionId;
-    } else {
-      const row = this.#store.getSession(request.nativeSessionRef.sessionId);
-      if (!row) {
-        throw new RuntimeModuleError('runtime_not_found', 'The owned native Session was not found.', 'session_not_found');
-      }
-      if (row.runtimeId !== request.runtimeId) {
-        throw new RuntimeModuleError('runtime_unavailable', 'The native Session reference belongs to a different runtime installation.', 'session_runtime_mismatch');
-      }
-      if (request.settings.scopeId === undefined) {
-        throw new RuntimeModuleError('runtime_unavailable', 'Resolved execution settings must include a UUID scopeId.', 'missing_scope');
-      }
-      if (request.settings.scopeId !== row.scopeId) {
-        throw new RuntimeModuleError('runtime_unavailable', 'The compaction scope does not match the native Session scope.', 'session_scope_mismatch');
-      }
-      verifiedWorkspace = accessibleWorkspace(request.workspaceDirectory);
-      if (verifiedWorkspace !== row.directory) {
-        throw new RuntimeModuleError('runtime_unavailable', 'The workspace directory does not match the native Session directory.', 'session_directory_mismatch');
-      }
-      this.#authorizer.authorize('execution.compact', {
-        actor: 'local-owner',
-        scopeId: row.scopeId,
-        runtimeId: row.runtimeId,
-        nativeSessionId: row.nativeSessionId,
-        operationId: request.operationId,
-        workspaceDirectory: row.directory
-      });
-      verifiedRuntimeId = row.runtimeId;
-      verifiedSessionId = row.nativeSessionId;
-    }
+    const verified = this.#ports.authorizeCompaction(request);
+    const verifiedWorkspace = verified.workspaceDirectory;
+    const verifiedRuntimeId = verified.row.runtimeId;
+    const verifiedSessionId = verified.row.nativeSessionId;
 
     const requestHash = stableHash({
       action: 'compactSession',
@@ -3014,10 +2993,28 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       );
     }
 
+    let resolveCompaction!: () => void;
+    const compactionPromise = new Promise<void>((res) => {
+      resolveCompaction = res;
+    });
+    const compactionEntry: InFlightCompactionEntry = {
+      operationId: request.operationId,
+      runtimeId: verifiedRuntimeId,
+      nativeSessionId: verifiedSessionId,
+      promise: compactionPromise,
+      resolve: resolveCompaction
+    };
+    this.#inFlightCompactions.add(compactionEntry);
+
     try {
-      const receipt = await (typeof this.#ports.executeCompaction === 'function'
-        ? this.#ports.executeCompaction(request)
-        : this.#nativeSessions.compactSession(request));
+      const receipt = await this.#ports.executeCompaction(request);
+      if (this.#disposed) {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The runtime execution service is closed.',
+          'runtime_closed'
+        );
+      }
       if (receipt.status === 'completed') {
         this.#store.finishCompactionCompleted(
           verifiedSessionId,
@@ -3027,14 +3024,29 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         );
         return receipt;
       }
+      const unconfirmedReceipt: RuntimeCompactionReceipt = this.#closing
+        ? {
+            ...receipt,
+            reasonCode: 'runtime_closed',
+            message: receipt.message ?? 'Manual context compaction was aborted during shutdown.'
+          }
+        : receipt;
       this.#store.finishCompactionUnconfirmed(
         request.operationId,
-        receipt.reasonCode ?? 'compaction_unconfirmed',
-        JSON.stringify(receipt),
+        unconfirmedReceipt.reasonCode ?? 'compaction_unconfirmed',
+        JSON.stringify(unconfirmedReceipt),
         this.#now()
       );
-      return receipt;
+      return unconfirmedReceipt;
     } catch (error) {
+      if (this.#disposed) {
+        if (error instanceof RuntimeModuleError) throw error;
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          'The runtime execution service is closed.',
+          'runtime_closed'
+        );
+      }
       if (error instanceof RuntimeModuleError) {
         if (error.reasonCode === 'session_busy') {
           this.#store.abortCompactionBusy(verifiedSessionId, request.operationId);
@@ -3060,28 +3072,28 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
           throw error;
         }
       }
+      const reasonCode = this.#closing ? 'runtime_closed' : 'compaction_unconfirmed';
       const unconfirmedReceipt: RuntimeCompactionReceipt = {
         contractVersion: WORKBENCH_CONTRACT_VERSION,
         operationId: request.operationId,
         status: 'unconfirmed',
-        reasonCode: 'compaction_unconfirmed',
+        reasonCode,
         message: error instanceof Error ? error.message : 'Manual context compaction ended without confirmation.',
         nativeSessionRef: { runtimeId: verifiedRuntimeId, sessionId: verifiedSessionId }
       };
-      try {
-        this.#store.finishCompactionUnconfirmed(
-          request.operationId,
-          'compaction_unconfirmed',
-          JSON.stringify(unconfirmedReceipt),
-          this.#now()
-        );
-      } catch {
-        // DB may already be closing.
-      }
-      if (this.#closing || this.#disposed) {
+      this.#store.finishCompactionUnconfirmed(
+        request.operationId,
+        reasonCode,
+        JSON.stringify(unconfirmedReceipt),
+        this.#now()
+      );
+      if (this.#closing) {
         throw error;
       }
       return unconfirmedReceipt;
+    } finally {
+      this.#inFlightCompactions.delete(compactionEntry);
+      compactionEntry.resolve();
     }
   }
 
@@ -3124,7 +3136,8 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         Promise.allSettled([
           ...[...this.#inFlightDispatches].map((item) => item.promise),
           ...this.#inFlightSettlements,
-          ...this.#inFlightUsageSummaries
+          ...this.#inFlightUsageSummaries,
+          ...[...this.#inFlightCompactions].map((item) => item.promise)
         ]),
         new Promise<void>((resolve) => {
           timer = setTimeout(resolve, this.#terminationTimeoutMs);
@@ -3133,6 +3146,29 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       ]);
     } finally {
       if (timer !== undefined) clearTimeout(timer);
+    }
+
+    if (this.#inFlightCompactions.size > 0) {
+      const closeNow = this.#now();
+      for (const entry of this.#inFlightCompactions) {
+        const unconfirmedReceipt: RuntimeCompactionReceipt = {
+          contractVersion: WORKBENCH_CONTRACT_VERSION,
+          operationId: entry.operationId,
+          status: 'unconfirmed',
+          reasonCode: 'runtime_closed',
+          message: 'Manual context compaction did not complete before shutdown timeout.',
+          nativeSessionRef: {
+            runtimeId: entry.runtimeId,
+            sessionId: entry.nativeSessionId
+          }
+        };
+        this.#store.finishCompactionUnconfirmed(
+          entry.operationId,
+          'runtime_closed',
+          JSON.stringify(unconfirmedReceipt),
+          closeNow
+        );
+      }
     }
 
     const unsettledDispatches = this.#inFlightDispatches.size > 0;

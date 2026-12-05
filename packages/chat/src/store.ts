@@ -959,8 +959,11 @@ export class ChatStore {
     projectRefs: readonly ChatProjectRefRow[] = [],
     attachments: readonly ChatInputAttachmentRow[] = [],
     guard?: { readonly roleId: string; readonly roleSwitchCount: number }
-  ): ChatInputRow | 'role_changed' {
-    return this.#db.transaction((): ChatInputRow | 'role_changed' => {
+  ): ChatInputRow | 'role_changed' | 'compaction_in_progress' {
+    return this.#db.transaction((): ChatInputRow | 'role_changed' | 'compaction_in_progress' => {
+      if (this.hasActiveCompactControl(input.chatId)) {
+        return 'compaction_in_progress';
+      }
       if (guard !== undefined) {
         const chat = this.getChat(input.chatId);
         if (

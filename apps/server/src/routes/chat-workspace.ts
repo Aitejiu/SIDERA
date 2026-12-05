@@ -5,6 +5,7 @@ import type { ChatModule } from '@workbench/chat';
 import { isLoopbackPeer, localRequestBoundaryError } from '../config.js';
 import {
   LocalAppError,
+  defaultLocalAppExecutor,
   discoverLocalApps,
   openLocalTarget,
   type DiscoverLocalAppsOptions,
@@ -17,7 +18,8 @@ import {
   inspectChatWorkspace,
   inspectWorkspaceFilePreview,
   readChatWorkspaceTree,
-  resolveChatAuthorizedTarget
+  resolveChatAuthorizedTarget,
+  verifyResolvedChatTargetIdentity
 } from '../workspace-inspector.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -100,7 +102,7 @@ export function registerChatWorkspaceRoutes(
 
       try {
         return {
-          data: browseWorkspaceDirectories(query.path, authorizedRoots)
+          data: await browseWorkspaceDirectories(query.path, authorizedRoots)
         };
       } catch (error) {
         if (error instanceof WorkspaceInspectorError) {
@@ -250,6 +252,7 @@ export function registerChatWorkspaceRoutes(
           authorizedRoots,
           { requireFile: false }
         );
+        const baseExecutor = options.localAppExecutor ?? defaultLocalAppExecutor;
         const result = await openLocalTarget({
           targetPath: target.targetPath,
           isDirectory: target.isDirectory,
@@ -258,7 +261,10 @@ export function registerChatWorkspaceRoutes(
           ...(options.discoverLocalAppsOptions === undefined
             ? {}
             : { discoverOptions: options.discoverLocalAppsOptions }),
-          ...(options.localAppExecutor === undefined ? {} : { executor: options.localAppExecutor })
+          executor: async (command, args, execOptions) => {
+            verifyResolvedChatTargetIdentity(target);
+            return baseExecutor(command, args, execOptions);
+          }
         });
         return { data: result };
       } catch (error) {

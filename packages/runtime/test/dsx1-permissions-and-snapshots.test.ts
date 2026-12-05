@@ -1009,7 +1009,7 @@ describe('DSX-1 zero-pollution Git snapshots, fallback, contextUsage, and compac
       })
     ).rejects.toMatchObject({ reasonCode: 'compaction_unsupported' });
 
-    // 4. Cold-open resume path on OarNativeSessionService.compactSession after disposing live handle
+    // 4. Cold-open resume path on RuntimeExecutionService.compactSession after disposing live handle
     const store = new RuntimeStore(db as unknown as RuntimeDatabase);
     const liveRow = store.getSession(start1.nativeSessionRef!.sessionId);
     expect(liveRow).toBeDefined();
@@ -1439,7 +1439,8 @@ describe('DSX-1 zero-pollution Git snapshots, fallback, contextUsage, and compac
       reasonCode: 'turn_in_progress'
     });
 
-    // Zero-delta usage event (totals unchanged) must still project updated contextTokens!
+    // Zero-delta usage event (totals unchanged) moving A (1_200) -> B (15_400) -> A (1_200),
+    // plus an unchanged duplicate frame in between and non-zero delta return.
     ctxTokens = 15_400;
     capturedObserver!({
       kind: 'usage',
@@ -1455,6 +1456,36 @@ describe('DSX-1 zero-pollution Git snapshots, fallback, contextUsage, and compac
     await waitFor(
       () => mod.executions.events(start.executionId!, 0, 50),
       (page) => page.events.some((e) => e.kind === 'usage' && e.data.contextTokens === 15_400)
+    );
+
+    // Identical repeated usage update (both totals and contextTokens unchanged) is skipped
+    capturedObserver!({
+      kind: 'usage',
+      seq: 102,
+      sessionId: start.nativeSessionRef!.sessionId,
+      agentPath: [],
+      usage: { tokens: currentTotals, total: currentTotals }
+    } as unknown as Event);
+
+    // Return contextTokens back to A (1_200) WITH non-zero delta AND verify it is NOT swallowed by UNIQUE(native_event_id)!
+    ctxTokens = 1_200;
+    currentTotals = {
+      ...currentTotals,
+      output: 35,
+      total: 135
+    };
+    capturedObserver!({
+      kind: 'usage',
+      seq: 103,
+      sessionId: start.nativeSessionRef!.sessionId,
+      agentPath: [],
+      usage: { tokens: currentTotals, total: currentTotals }
+    } as unknown as Event);
+
+    await waitFor(
+      () => mod.executions.events(start.executionId!, 0, 50),
+      (page) =>
+        page.events.filter((e) => e.kind === 'usage' && e.data.contextTokens === 1_200).length === 2
     );
 
     // Restore running before turn completes and let turn_ended sample final ctxTokens = 18_900
@@ -1474,6 +1505,236 @@ describe('DSX-1 zero-pollution Git snapshots, fallback, contextUsage, and compac
     const contextTokenSeries = allEvents.events
       .filter((e) => e.kind === 'usage')
       .map((e) => e.data.contextTokens);
-    expect(contextTokenSeries).toEqual([1_200, 15_400, 18_900]);
+    expect(contextTokenSeries).toEqual([1_200, 15_400, 1_200, 18_900]);
+  });
+
+  it('DSX1-R1-01 (R3): synthetic GIT_DIR ignores malicious .git/config edits written mid-turn and falls back on objectFormat=sha256 without running repo hooks', async () => {
+    const root = trackedDir('workbench-dsx1-r3-git-');
+    const repo = path.join(root, 'repo');
+    mkdirSync(repo, { recursive: true });
+    execFileSync('git', ['init'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'dev@example.com'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Dev'], { cwd: repo, stdio: 'pipe' });
+    writeFileSync(path.join(repo, 'app.txt'), 'line 1\n');
+    execFileSync('git', ['add', 'app.txt'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'pipe' });
+
+    const marker1 = path.join(root, 'midturn-fsmonitor.txt');
+    const marker2 = path.join(root, 'midturn-diff.txt');
+    const snap = await prepareTurnSnapshot({ workspaceDirectory: repo });
+    expect(snap.isGit).toBe(true);
+
+    try {
+      // Simulate malicious or agent writes to real .git/config DURING the turn
+      writeFileSync(
+        path.join(repo, '.git', 'config'),
+        `[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tfsmonitor = !touch ${marker1}\n[diff]\n\texternal = !touch ${marker2}\n`,
+        'utf8'
+      );
+      writeFileSync(path.join(repo, 'app.txt'), 'line 1\nline 2\n');
+
+      const result = await snap.finalize([]);
+      expect(result.status).toBe('ready');
+      expect(existsSync(marker1)).toBe(false);
+      expect(existsSync(marker2)).toBe(false);
+      expect(result.files.map((f) => f.file)).toEqual(['app.txt']);
+      expect(result.files[0]).toMatchObject({ status: 'modified', additions: 1, deletions: 0 });
+    } finally {
+      snap.cleanup();
+    }
+
+    // Unsupported objectFormat=sha256 in real .git/config degrades cleanly without running hooks
+    const sha256Repo = path.join(root, 'sha256-repo');
+    mkdirSync(path.join(sha256Repo, '.git', 'objects'), { recursive: true });
+    mkdirSync(path.join(sha256Repo, '.git', 'refs'), { recursive: true });
+    writeFileSync(path.join(sha256Repo, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    const preMarker = path.join(root, 'sha256-hook-marker.txt');
+    writeFileSync(
+      path.join(sha256Repo, '.git', 'config'),
+      `[core]\n\trepositoryformatversion = 1\n\tfsmonitor = !touch ${preMarker}\n[extensions]\n\tobjectFormat = sha256\n`
+    );
+    const sha256Snap = await prepareTurnSnapshot({ workspaceDirectory: sha256Repo });
+    expect(sha256Snap.isGit).toBe(false);
+    expect(existsSync(preMarker)).toBe(false);
+    const sha256Fallback = await sha256Snap.finalize([{ path: 'notes.md', kind: 'added' }]);
+    expect(sha256Fallback.files.map((f) => f.file)).toEqual(['notes.md']);
+  });
+
+  it('DSX1-R1-03 (R3): removes public NativeSessionService.compactSession, drains/settles timed-out compactions on dispose(), and forbids late DB writes', async () => {
+    const root = trackedDir('workbench-dsx1-r3-dispose-');
+    const ws = workspace(root, 'ws');
+    const codexBin = path.join(root, 'codex');
+    writeFileSync(codexBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+    const createLocalDb = () => {
+      const db = new Database(':memory:');
+      for (const migration of runtimeMigrations) {
+        for (const statement of migration.statements) {
+          db.exec(statement);
+        }
+      }
+      return db;
+    };
+
+    // 1. dispose() waits boundedly for an in-flight compaction finishing within terminationTimeoutMs
+    const db1 = createLocalDb();
+    let releaseQuick: (() => void) | undefined;
+    let quickEnteredResolve: (() => void) | undefined;
+    const quickEntered = new Promise<void>((resolve) => {
+      quickEnteredResolve = resolve;
+    });
+    const harness1 = createScriptedOarAdapter({
+      sessionCapabilities: async () => ({
+        mcpTransports: ['stdio', 'http'],
+        manualCompaction: { kind: 'supported', activeTurn: 'reject' }
+      }),
+      turn: async (turn) => {
+        turn.say('seeded-1');
+      },
+      wrapSession: (session) =>
+        ({
+          ...session,
+          async compact() {
+            quickEnteredResolve?.();
+            await new Promise<void>((resolve) => {
+              releaseQuick = resolve;
+            });
+            return {
+              kind: 'completed',
+              request: { kind: 'request', seq: 1 },
+              frame: { kind: 'frame', seq: 2 }
+            } as unknown as Awaited<ReturnType<NonNullable<Session['compact']>>>;
+          }
+        }) as Session
+    });
+    const mod1 = createRuntimeModule({
+      database: db1 as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'data1'),
+      discovery: createEmptyDiscovery(),
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      secretReader: nullSecrets,
+      oarAdapter: harness1.adapter,
+      terminationTimeoutMs: 500
+    });
+    expect((mod1.nativeSessions as { compactSession?: unknown }).compactSession).toBeUndefined();
+    const inst1 = await mod1.installations.register({ kind: 'codex', executablePath: codexBin });
+    const start1 = await mod1.executions.start({
+      operationId: randomUUID(),
+      runtimeId: inst1.runtimeId,
+      workspaceDirectory: ws,
+      settings: baseSettings(),
+      input: { kind: 'message', text: 'seed session 1' }
+    });
+    await waitFor(
+      () => mod1.executions.observe(start1.executionId!),
+      (s) => s.state === 'succeeded'
+    );
+    const quickOpId = randomUUID();
+    const quickOutcome = mod1.executions
+      .compactSession!({
+        runtimeId: inst1.runtimeId,
+        workspaceDirectory: ws,
+        nativeSessionRef: start1.nativeSessionRef!,
+        settings: baseSettings(),
+        operationId: quickOpId
+      })
+      .then(
+        (receipt) => ({ settled: 'resolved' as const, receipt }),
+        (error) => ({ settled: 'rejected' as const, error })
+      );
+    await quickEntered;
+    setTimeout(() => releaseQuick?.(), 25);
+    await mod1.close();
+    const quickSettled = await quickOutcome;
+    expect(quickSettled.settled).toBe('resolved');
+    const rowQuick = db1
+      .prepare('SELECT status FROM runtime_compaction_operations WHERE operation_id = ?')
+      .get(quickOpId) as { status: string } | undefined;
+    expect(rowQuick?.status).toBe('completed');
+    db1.close();
+
+    // 2. Hung compaction exceeding terminationTimeoutMs converges to 'unconfirmed'/'runtime_closed' before close,
+    //    and resolving late after DB closure performs zero late DB writes.
+    const db2 = createLocalDb();
+    let releaseHung: (() => void) | undefined;
+    let hungEnteredResolve: (() => void) | undefined;
+    const hungEntered = new Promise<void>((resolve) => {
+      hungEnteredResolve = resolve;
+    });
+    const harness2 = createScriptedOarAdapter({
+      sessionCapabilities: async () => ({
+        mcpTransports: ['stdio', 'http'],
+        manualCompaction: { kind: 'supported', activeTurn: 'reject' }
+      }),
+      turn: async (turn) => {
+        turn.say('seeded-2');
+      },
+      wrapSession: (session) =>
+        ({
+          ...session,
+          async compact() {
+            hungEnteredResolve?.();
+            await new Promise<void>((resolve) => {
+              releaseHung = resolve;
+            });
+            return {
+              kind: 'completed',
+              request: { kind: 'request', seq: 1 },
+              frame: { kind: 'frame', seq: 2 }
+            } as unknown as Awaited<ReturnType<NonNullable<Session['compact']>>>;
+          }
+        }) as Session
+    });
+    const mod2 = createRuntimeModule({
+      database: db2 as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'data2'),
+      discovery: createEmptyDiscovery(),
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      secretReader: nullSecrets,
+      oarAdapter: harness2.adapter,
+      terminationTimeoutMs: 60
+    });
+    const inst2 = await mod2.installations.register({ kind: 'codex', executablePath: codexBin });
+    const start2 = await mod2.executions.start({
+      operationId: randomUUID(),
+      runtimeId: inst2.runtimeId,
+      workspaceDirectory: ws,
+      settings: baseSettings(),
+      input: { kind: 'message', text: 'seed session 2' }
+    });
+    await waitFor(
+      () => mod2.executions.observe(start2.executionId!),
+      (s) => s.state === 'succeeded'
+    );
+
+    const hungOpId = randomUUID();
+    const compactOutcome = mod2.executions
+      .compactSession!({
+        runtimeId: inst2.runtimeId,
+        workspaceDirectory: ws,
+        nativeSessionRef: start2.nativeSessionRef!,
+        settings: baseSettings(),
+        operationId: hungOpId
+      })
+      .then(
+        (receipt) => ({ settled: 'resolved' as const, receipt }),
+        (error) => ({ settled: 'rejected' as const, error })
+      );
+    await hungEntered;
+
+    await mod2.close();
+    const rowAtClose = db2
+      .prepare('SELECT status, reason_code FROM runtime_compaction_operations WHERE operation_id = ?')
+      .get(hungOpId) as { status: string; reason_code: string | null } | undefined;
+    expect(rowAtClose).toEqual({ status: 'unconfirmed', reason_code: 'runtime_closed' });
+
+    // Close DB now BEFORE releasing the hung compact promise so any late write would crash!
+    db2.close();
+    releaseHung!();
+    const finalOutcome = await compactOutcome;
+    expect(finalOutcome.settled).toBe('rejected');
+    expect((finalOutcome as { settled: 'rejected'; error: { reasonCode?: string } }).error.reasonCode).toBe(
+      'runtime_closed'
+    );
   });
 });

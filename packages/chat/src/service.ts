@@ -1366,6 +1366,13 @@ export class ChatServiceImpl implements ChatService {
         'input_in_flight'
       );
     }
+    if (this.#compactingChats.has(chatId) || this.#store.hasActiveCompactControl(chatId)) {
+      throw new ChatModuleError(
+        'chat_busy',
+        'Cannot submit inputs while context compaction is in progress.',
+        'compaction_in_progress'
+      );
+    }
     if (input.kind === 'directory_command') {
       const parsed = parseDirectoryCommand(input.text);
       if (!parsed.ok) {
@@ -1507,6 +1514,13 @@ export class ChatServiceImpl implements ChatService {
         attachments,
         admissionRole
       );
+      if (inserted === 'compaction_in_progress') {
+        throw new ChatModuleError(
+          'chat_busy',
+          'Cannot submit inputs while context compaction is in progress.',
+          'compaction_in_progress'
+        );
+      }
       if (inserted === 'role_changed') {
         throw new ChatModuleError(
           'chat_busy',
@@ -2130,6 +2144,13 @@ export class ChatServiceImpl implements ChatService {
       original.projectRefs,
       original.attachments
     );
+    if (row === 'compaction_in_progress') {
+      throw new ChatModuleError(
+        'chat_busy',
+        'Cannot submit inputs while context compaction is in progress.',
+        'compaction_in_progress'
+      );
+    }
     if (row === 'role_changed') {
       throw new ChatModuleError(
         'chat_busy',
@@ -2840,6 +2861,17 @@ export class ChatServiceImpl implements ChatService {
     assertUuid(chatId, 'chatId');
     assertUuid(request.operationId, 'operationId');
     const requestHash = hash({ action: 'compact', chatId });
+    if (this.#store.getControl(request.operationId) === undefined) {
+      for (const entry of this.#preparingInputs.values()) {
+        if (entry.chatId === chatId) {
+          throw new ChatModuleError(
+            'chat_busy',
+            'Wait for the active input submission to finish before compacting.',
+            'chat_busy'
+          );
+        }
+      }
+    }
     const begin = this.#store.tryBeginCompact({
       chatId,
       operationId: request.operationId,

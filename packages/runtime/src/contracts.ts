@@ -934,7 +934,6 @@ export interface RuntimeNativeSessionService {
     request: RuntimeSessionPermissionUpdate
   ): Promise<RuntimeSessionPermissionReceipt>;
   getPreparationResources(preparationId: Uuid): Promise<RuntimePreparationResources>;
-  compactSession?(request: RuntimeCompactionRequest): Promise<RuntimeCompactionReceipt>;
   dispose(): Promise<void>;
 }
 

@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -16,6 +16,12 @@ import { registerChatWorkspaceRoutes } from '../src/routes/chat-workspace.js';
 import { registerChatRoutes, sendChatError } from '../src/routes/chats.js';
 import { runtimeErrorStatus } from '../src/routes/runtimes.js';
 import { openDatabase } from '../src/storage/database.js';
+import {
+  WorkspaceInspectorError,
+  createWorkspaceAuthorizedRoots,
+  resolveChatAuthorizedTarget,
+  verifyResolvedChatTargetIdentity
+} from '../src/workspace-inspector.js';
 import { PNG_1X1 } from '../../../packages/runtime/test/oar-test-helpers.js';
 
 const tempDirs: string[] = [];
@@ -748,5 +754,266 @@ describe('DSX-1 workspace browse, local apps, open-local, file-preview, and comp
     expect(unconfReplay.statusCode).toBe(409);
     expect(unconfReplay.json()).toEqual(unconf1.json());
     expect(compactCalls).toBe(1);
+  });
+
+  it('DSX1-R1-04 & DSX1-R1-05 (R3): returns HTTP 409 compaction_in_progress on new /inputs while preserving inputId replay, and binds per-segment O_NOFOLLOW identities for browse and open-local', async () => {
+    const root = makeTempDir('wb-dsx1-r3-srv-');
+    const ws = path.join(root, 'ws');
+    const nested = path.join(ws, 'nested');
+    const deep = path.join(nested, 'deep');
+    const outsideDir = path.join(root, 'outside');
+    mkdirSync(deep, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(path.join(outsideDir, 'secret.txt'), 'secret-value');
+    writeFileSync(path.join(deep, 'app.ts'), 'export const x = 1;\n');
+    symlinkSync(outsideDir, path.join(nested, 'escape-dir'));
+
+    const dbHandle = openDatabase({
+      dataDir: path.join(root, 'db'),
+      migrations: [{ module: 'chat', migrations: chatMigrations }]
+    });
+    const chatDb = dbHandle.db;
+    closers.push(() => dbHandle.close());
+
+    const roleId = randomUUID();
+    const runtimeId = randomUUID();
+    const chatId = randomUUID();
+    const existingInputId = randomUUID();
+    let holdCompact = false;
+    let compactStartedResolve: (() => void) | undefined;
+    let releaseCompact: (() => void) | undefined;
+
+    const chatMod = createChatModule({
+      database: chatDb as unknown as ChatDatabase,
+      catalog: {
+        async getRole() {
+          return {
+            roleId,
+            name: 'Role',
+            description: '',
+            instructions: '',
+            revision: 1,
+            createdAt: '2026-12-05T00:00:00.000Z',
+            updatedAt: '2026-12-05T00:00:00.000Z',
+            archived: false,
+            resources: [],
+            missing: [],
+            runnable: true
+          };
+        },
+        async resolveExecution(req) {
+          return {
+            role: { roleId: req.roleRef.roleId, revision: 1 },
+            runtimeId,
+            scopeId: req.roleRef.roleId,
+            settings: {
+              roleRevision: 1,
+              scopeId: req.roleRef.roleId,
+              authSource: 'native_current',
+              model: { providerId: 'openai', modelId: 'gpt-5.2' },
+              instructions: [],
+              skills: [],
+              mcp: []
+            },
+            configHash: 'h',
+            fieldSources: { model: 'role' },
+            runnable: true,
+            missing: []
+          };
+        }
+      },
+      runtime: {
+        async start() {
+          return {
+            contractVersion: 'workbench.v1',
+            operationId: randomUUID(),
+            executionId: randomUUID(),
+            status: 'accepted',
+            state: 'running',
+            nativeSessionRef: { runtimeId, sessionId: 'sess-r3' }
+          };
+        },
+        async getOperation() {
+          throw new Error('unused');
+        },
+        async observe(executionId) {
+          return {
+            contractVersion: 'workbench.v1',
+            executionId,
+            runtimeId,
+            workspaceDirectory: ws,
+            state: 'succeeded',
+            nativeSessionRef: { runtimeId, sessionId: 'sess-r3' },
+            startedAt: '2026-12-05T00:00:00.000Z',
+            updatedAt: '2026-12-05T00:00:01.000Z'
+          } as never;
+        },
+        async events(_executionId, afterSequence) {
+          return {
+            contractVersion: 'workbench.v1',
+            events: afterSequence < 1
+              ? [
+                  {
+                    contractVersion: 'workbench.v1',
+                    executionId: 'exec',
+                    sequence: 1,
+                    kind: 'terminal',
+                    occurredAt: '2026-12-05T00:00:01.000Z',
+                    data: { outcome: 'succeeded', text: 'done' }
+                  }
+                ]
+              : [],
+            hasMore: false,
+            nextSequence: 1
+          };
+        },
+        async interrupt() {
+          throw new Error('unused');
+        },
+        async replyApproval() {},
+        async reconcile(executionId) {
+          return this.observe(executionId);
+        },
+        async moveSessionForAttempt() {
+          throw new Error('unused');
+        },
+        async verifySessionMove() {
+          throw new Error('unused');
+        },
+        async compactSession(req) {
+          if (holdCompact) {
+            compactStartedResolve?.();
+            await new Promise<void>((resolve) => {
+              releaseCompact = resolve;
+            });
+          }
+          return {
+            contractVersion: 'workbench.v1',
+            operationId: req.operationId,
+            status: 'completed',
+            nativeSessionRef: req.nativeSessionRef
+          };
+        }
+      },
+      defaultWorkspaceDirectory: ws,
+      projectRoots: [ws],
+      pollIntervalMs: 10,
+      idFactory: () => chatId
+    });
+    closers.push(() => chatMod.close());
+
+    await chatMod.service.create({ roleId, directory: ws, title: 'R3 Server Check' });
+
+    const server = Fastify();
+    closers.push(() => server.close());
+    server.setErrorHandler((err, _req, reply) => {
+      if (err && typeof err === 'object' && 'code' in err && err.name === 'ChatModuleError') {
+        return sendChatError(reply, err as never);
+      }
+      throw err;
+    });
+    registerChatRoutes(server, chatMod);
+    const localExecCalls: string[] = [];
+    registerChatWorkspaceRoutes(server, chatMod, {
+      projectRoots: [ws],
+      localAppExecutor: async (_cmd, args) => {
+        localExecCalls.push(args.join(' '));
+      }
+    });
+
+    // Seed an initial input & let turn 1 finish cleanly
+    const seedRes = await server.inject({
+      method: 'POST',
+      url: `/api/chats/${chatId}/inputs`,
+      payload: { inputId: existingInputId, kind: 'message', text: 'turn 1' }
+    });
+    expect(seedRes.statusCode).toBe(202);
+    for (let i = 0; i < 60; i += 1) {
+      const snap = await chatMod.service.read(chatId);
+      if (snap.currentExecutionId === undefined && snap.nativeSessionRef !== undefined) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    // Hold compaction open via POST /compact
+    holdCompact = true;
+    const compactStarted = new Promise<void>((resolve) => {
+      compactStartedResolve = resolve;
+    });
+    const compactReqPromise = server.inject({
+      method: 'POST',
+      url: `/api/chats/${chatId}/compact`,
+      payload: { operationId: randomUUID() }
+    });
+    await compactStarted;
+
+    // 1. Existing inputId idempotent replay succeeds even while compaction is in progress
+    const replayRes = await server.inject({
+      method: 'POST',
+      url: `/api/chats/${chatId}/inputs`,
+      payload: { inputId: existingInputId, kind: 'message', text: 'turn 1' }
+    });
+    expect(replayRes.statusCode).toBe(202);
+    expect(replayRes.json().data.status).toBe('duplicate');
+
+    // 2. New inputId during compaction returns HTTP 409 compaction_in_progress
+    const blockedRes = await server.inject({
+      method: 'POST',
+      url: `/api/chats/${chatId}/inputs`,
+      payload: { inputId: randomUUID(), kind: 'message', text: 'new message while compacting' }
+    });
+    expect(blockedRes.statusCode).toBe(409);
+    expect(blockedRes.json().error).toBe('compaction_in_progress');
+
+    holdCompact = false;
+    releaseCompact!();
+    const compactDone = await compactReqPromise;
+    expect(compactDone.statusCode).toBe(200);
+
+    // After compaction settles, new input is admitted normally
+    const afterRes = await server.inject({
+      method: 'POST',
+      url: `/api/chats/${chatId}/inputs`,
+      payload: { inputId: randomUUID(), kind: 'message', text: 'after compact' }
+    });
+    expect(afterRes.statusCode).toBe(202);
+
+    // 3. browse & open-local worker per-segment pinning rejects intermediate & target symlinks
+    const browseEscape = await server.inject({
+      method: 'GET',
+      url: `/api/workspace-directories?path=${encodeURIComponent(path.join(nested, 'escape-dir'))}`
+    });
+    expect(browseEscape.statusCode).toBe(403);
+    expect(browseEscape.json().error).toBe('workspace_symlink_refused');
+
+    const browseNested = await server.inject({
+      method: 'GET',
+      url: `/api/workspace-directories?path=${encodeURIComponent(nested)}`
+    });
+    expect(browseNested.statusCode).toBe(200);
+    expect(browseNested.json().data.directories.map((d: { name: string }) => d.name)).toEqual(['deep']);
+
+    const openSym = await server.inject({
+      method: 'POST',
+      url: `/api/chats/${chatId}/workspace/open-local`,
+      payload: { relativePath: 'nested/escape-dir/secret.txt', appId: 'reveal' }
+    });
+    expect(openSym.statusCode).toBe(403);
+    expect(openSym.json().error).toBe('workspace_symlink_refused');
+    expect(localExecCalls).toHaveLength(0);
+
+    // 4. Pre-launch verifyResolvedChatTargetIdentity catches symlink swap between resolution and execFile
+    const authRoots = createWorkspaceAuthorizedRoots({ projectRoots: [ws] });
+    const resolvedTarget = await resolveChatAuthorizedTarget(
+      chatMod.service,
+      chatId,
+      'nested/deep/app.ts',
+      authRoots
+    );
+    expect(resolvedTarget.pinnedChain?.length).toBeGreaterThanOrEqual(4);
+    unlinkSync(path.join(deep, 'app.ts'));
+    symlinkSync(path.join(outsideDir, 'secret.txt'), path.join(deep, 'app.ts'));
+    expect(() => verifyResolvedChatTargetIdentity(resolvedTarget)).toThrowError(
+      WorkspaceInspectorError
+    );
   });
 });

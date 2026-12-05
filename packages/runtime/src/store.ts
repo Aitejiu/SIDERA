@@ -3484,13 +3484,14 @@ export class RuntimeStore {
   ): void {
     this.#db.transaction(() => {
       if (this.#tableExists('runtime_compaction_operations')) {
-        this.#db
+        const updated = this.#db
           .prepare(
             `UPDATE runtime_compaction_operations
              SET status = 'completed', reason_code = NULL, receipt_json = ?, updated_at = ?
-             WHERE operation_id = ?`
+             WHERE operation_id = ? AND status = 'preparing'`
           )
           .run(receiptJson, now, operationId);
+        if (updated.changes !== 1) return;
       }
       this.#db
         .prepare(
@@ -3512,7 +3513,7 @@ export class RuntimeStore {
       .prepare(
         `UPDATE runtime_compaction_operations
          SET status = 'unconfirmed', reason_code = ?, receipt_json = ?, updated_at = ?
-         WHERE operation_id = ?`
+         WHERE operation_id = ? AND status = 'preparing'`
       )
       .run(reasonCode, receiptJson, now, operationId);
   }
@@ -3526,13 +3527,14 @@ export class RuntimeStore {
   ): void {
     this.#db.transaction(() => {
       if (this.#tableExists('runtime_compaction_operations')) {
-        this.#db
+        const updated = this.#db
           .prepare(
             `UPDATE runtime_compaction_operations
              SET status = 'rejected', reason_code = ?, receipt_json = ?, updated_at = ?
-             WHERE operation_id = ?`
+             WHERE operation_id = ? AND status = 'preparing'`
           )
           .run(reasonCode, errorPayloadJson, now, operationId);
+        if (updated.changes !== 1) return;
       }
       this.#db
         .prepare(

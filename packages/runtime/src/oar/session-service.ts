@@ -3123,13 +3123,6 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     }
     throw new RuntimeModuleError('runtime_unavailable', outcome.reason, 'compaction_failed');
   }
-
-  async compactSession(request: RuntimeCompactionRequest): Promise<RuntimeCompactionReceipt> {
-    return this.#track(async () => {
-      this.#authorizeOwnedCompaction(request);
-      return this.#executeCompaction(request);
-    });
-  }
 }
 
 /**

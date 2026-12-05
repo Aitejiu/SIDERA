@@ -19,12 +19,12 @@ export interface OarExecutionPortProvider {
   getExistingLiveSession(nativeSessionId: string): OarLiveSessionHandle | undefined;
   getLiveSessionByHandleId(handleId: string): OarLiveSessionHandle | undefined;
   /** Single persisted-session ownership & authorizer check for compaction (`DSX1-R1-02`). */
-  authorizeCompaction?(request: RuntimeCompactionRequest): {
+  authorizeCompaction(request: RuntimeCompactionRequest): {
     readonly row: RuntimeSessionRow;
     readonly workspaceDirectory: string;
   };
   /** Executes compaction after durable operation/claim reservation (`DSX1-R1-02`). */
-  executeCompaction?(request: RuntimeCompactionRequest): Promise<RuntimeCompactionReceipt>;
+  executeCompaction(request: RuntimeCompactionRequest): Promise<RuntimeCompactionReceipt>;
   /** Synchronously marks the session service closing and aborts pending session opens (`R2-09`). */
   beginClose(): void;
 }

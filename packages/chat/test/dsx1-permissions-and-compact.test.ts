@@ -487,7 +487,8 @@ describe('DSX-1 Chat permissionMode precedence & manual compaction', () => {
     modules.push(mod1);
 
     const chat = await mod1.service.create({ roleId: ROLE_ID, title: 'Lifecycle Chat', directory: ws });
-    await mod1.service.submit(chat.chatId, { inputId: randomUUID(), kind: 'message', text: 'turn 1' });
+    const seedInputId = randomUUID();
+    await mod1.service.submit(chat.chatId, { inputId: seedInputId, kind: 'message', text: 'turn 1' });
     await waitFor(
       () => mod1.service.read(chat.chatId),
       (s) => s.currentExecutionId === undefined && s.nativeSessionRef !== undefined
@@ -512,7 +513,8 @@ describe('DSX-1 Chat permissionMode precedence & manual compaction', () => {
     expect(replayUnconfirmed).toEqual(unconfirmedRes);
     expect(compactCallCount).toBe(1);
 
-    // 2. While compaction is in flight: archive & role switch & queue dispatch wait/reject cleanly, and post-await native_session_ref mutation rejects stale commit
+    // 2. While compaction is in flight: new submit returns 409 compaction_in_progress while existing inputId replays,
+    // archive & role switch reject cleanly, and post-await native_session_ref mutation rejects stale commit
     compactMode = 'completed';
     holdCompact = true;
     const compactStarted = new Promise<void>((resolve) => {
@@ -521,6 +523,23 @@ describe('DSX-1 Chat permissionMode precedence & manual compaction', () => {
     const inflightOp = randomUUID();
     const inflightPromise = mod1.service.compact(chat.chatId, { operationId: inflightOp });
     await compactStarted;
+
+    // Existing inputId idempotent replay still returns duplicate while compact is in flight
+    const replayExistingInput = await mod1.service.submit(chat.chatId, {
+      inputId: seedInputId,
+      kind: 'message',
+      text: 'turn 1'
+    });
+    expect(replayExistingInput.status).toBe('duplicate');
+
+    // Brand-new inputId during active compaction is rejected at durable admission
+    await expect(
+      mod1.service.submit(chat.chatId, {
+        inputId: randomUUID(),
+        kind: 'message',
+        text: 'blocked during compact'
+      })
+    ).rejects.toMatchObject({ code: 'chat_busy', reasonCode: 'compaction_in_progress' });
 
     const currentSnap = await mod1.service.read(chat.chatId);
     await expect(

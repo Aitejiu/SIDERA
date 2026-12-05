@@ -307,10 +307,6 @@ class UnavailableExecutionGateway implements RuntimeExecutionGateway {
     throw this.#unavailable();
   }
 
-  async compactSession(_request: RuntimeCompactionRequest): Promise<RuntimeCompactionReceipt> {
-    throw this.#unavailable();
-  }
-
   #unavailable(): RuntimeModuleError {
     return new RuntimeModuleError(
       'runtime_unavailable',
