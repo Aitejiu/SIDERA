@@ -132,6 +132,12 @@ export function TurnChangesCard({
   const canOpenWorkspaceTargets = hasWorkspaceDirectory && !workspaceDirectoryChanged;
 
   useEffect(() => {
+    if (!canOpenWorkspaceTargets) {
+      setLightboxPath(null);
+    }
+  }, [canOpenWorkspaceTargets]);
+
+  useEffect(() => {
     ownerRef.current = `${chatId}\u0000${executionId}`;
     controllerRef.current?.abort();
     controllerRef.current = null;
@@ -535,7 +541,7 @@ export function TurnChangesCard({
         </div>
       ) : null}
 
-      {lightboxPath !== null ? (
+      {lightboxPath !== null && canOpenWorkspaceTargets ? (
         <div
           className="image-lightbox-backdrop"
           role="dialog"

@@ -257,6 +257,7 @@ export function OpenInAppButton({
       if (openingRef.current || disabled) return;
       const requestTargetKey = targetKey;
       openingRef.current = true;
+      setMenuOpen(false);
       setOpening(true);
       setInlineError(null);
       try {
@@ -284,12 +285,23 @@ export function OpenInAppButton({
         if (mountedRef.current) {
           openingRef.current = false;
           setOpening(false);
+          window.requestAnimationFrame(() => {
+            if (
+              mountedRef.current &&
+              targetKeyRef.current === requestTargetKey &&
+              primaryBtnRef.current !== null &&
+              !primaryBtnRef.current.disabled
+            ) {
+              primaryBtnRef.current.focus();
+            }
+          });
         }
       }
     },
     [chatId, disabled, line, onError, onOpened, relativePath, targetKey]
   );
 
+  const primaryDisabled = disabled || !preferred.available;
   const targetLabel = relativePath ? ` ${relativePath}` : '';
   const openActionLabel =
     preferred.kind === 'system'
@@ -315,8 +327,13 @@ export function OpenInAppButton({
         className="open-in-app__primary"
         aria-label={openActionLabel}
         title={primaryTitle}
-        disabled={disabled || opening || !preferred.available}
-        onClick={() => void executeOpen(preferred)}
+        disabled={primaryDisabled}
+        aria-disabled={primaryDisabled || opening}
+        aria-busy={opening}
+        onClick={() => {
+          if (primaryDisabled || opening) return;
+          void executeOpen(preferred);
+        }}
       >
         <PrimaryIcon size={compact ? 12 : 13} aria-hidden="true" />
         {compact ? null : <span className="open-in-app__label">{preferred.name}</span>}
@@ -329,8 +346,12 @@ export function OpenInAppButton({
         aria-haspopup="menu"
         aria-expanded={menuOpen}
         title="选择本机编辑器或系统打开方式"
-        disabled={disabled || opening}
-        onClick={() => setMenuOpen((open) => !open)}
+        disabled={disabled}
+        aria-disabled={disabled || opening}
+        onClick={() => {
+          if (disabled || opening) return;
+          setMenuOpen((open) => !open);
+        }}
       >
         <ChevronDown size={11} aria-hidden="true" />
       </button>
@@ -344,13 +365,27 @@ export function OpenInAppButton({
           aria-label="打开方式列表"
           style={{ ...popoverStyle, zIndex: 150 }}
           onKeyDown={(event) => {
-            if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
             const options = [
               ...(menuRef.current?.querySelectorAll<HTMLButtonElement>(
                 '[role="menuitemradio"]:not([disabled])'
               ) ?? [])
             ];
             if (options.length === 0) return;
+            if (event.key === 'Tab') {
+              event.preventDefault();
+              const active = document.activeElement as HTMLButtonElement | null;
+              const index = active === null ? -1 : options.indexOf(active);
+              const nextIndex = event.shiftKey
+                ? index <= 0
+                  ? options.length - 1
+                  : index - 1
+                : index < 0 || index >= options.length - 1
+                  ? 0
+                  : index + 1;
+              options[nextIndex]?.focus();
+              return;
+            }
+            if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
             event.preventDefault();
             const active = document.activeElement as HTMLButtonElement | null;
             const index = active === null ? -1 : options.indexOf(active);

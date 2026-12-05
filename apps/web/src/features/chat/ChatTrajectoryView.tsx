@@ -32,6 +32,7 @@ import { chatApi } from '../../shared/api/client.js';
 import { classifySingleTool } from './activitySummary.js';
 import { ChatCopyButton } from './ChatCopyButton.js';
 import { leafFileName, parseObservedToolFileChanges } from './diffUtils.js';
+import { hasLaterSuccessfulDirectoryChange } from './directoryChange.js';
 import { OpenInAppButton } from './OpenInAppButton.js';
 import type { TurnDiffReviewRequest } from './TurnChangesCard.js';
 import { UnifiedDiffView } from './UnifiedDiffView.js';
@@ -319,10 +320,29 @@ function terminalStateFromRecords(records: readonly ChatRecord[]): string | null
     const record = records[index]!;
     if (record.kind !== 'terminal') continue;
     const data = asRecord(record.data);
-    const state = data?.state ?? data?.outcome;
-    return typeof state === 'string' ? state : null;
+    if (typeof data?.state === 'string' && data.state.trim() !== '') {
+      return data.state;
+    }
+    if (typeof data?.outcome === 'string' && data.outcome.trim() !== '') {
+      return data.outcome;
+    }
+    return null;
   }
   return null;
+}
+
+const TERMINAL_SNAPSHOT_STATES: ReadonlySet<string> = new Set([
+  'succeeded',
+  'failed',
+  'interrupted',
+  'unknown'
+]);
+
+function terminalStateFromSnapshot(
+  snapshot: ExecutionSnapshot | undefined
+): string | null {
+  if (snapshot === undefined) return null;
+  return TERMINAL_SNAPSHOT_STATES.has(snapshot.state) ? snapshot.state : null;
 }
 
 function usageContextFromRecords(
@@ -483,20 +503,14 @@ export function ChatTrajectoryView({
       const execRecords = assistant ? (recordsByExecution.get(assistant.executionId) ?? []) : [];
       const terminalOutcome =
         terminalStateFromRecords(execRecords) ??
+        terminalStateFromSnapshot(snapshot) ??
         traceView?.terminalOutcome ??
         assistant?.terminalOutcome ??
         null;
       const turnOutcome = mapTurnOutcomeStatus(terminalOutcome, turn.input.status);
       const events: TrajectoryEventItem[] = [];
       const workspaceDirectoryChanged =
-        directory === undefined ||
-        turns
-          .slice(index + 1)
-          .some(
-            (later) =>
-              later.input.kind === 'directory_command' &&
-              later.input.status === 'succeeded'
-          );
+        directory === undefined || hasLaterSuccessfulDirectoryChange(turns, index);
 
       const turnSpan = executionSpanForRecords(execRecords);
       const firstExecutionRecord = execRecords[0];
@@ -580,9 +594,7 @@ export function ChatTrajectoryView({
           const reasoningRecords = execRecords.filter((r) => r.kind === 'reasoning.delta');
           const reasoningSpan = verifiedSpanForRecords(reasoningRecords);
           const reasoningStartIso =
-            reasoningSpan?.startIso ??
-            recordTimeIso(reasoningRecords[0]) ??
-            turnStartIso;
+            reasoningSpan?.startIso ?? recordTimeIso(reasoningRecords[0]);
           const reasoningDurationMs = reasoningSpan?.durationMs ?? null;
           events.push({
             id: `${turn.input.inputId}:reasoning`,
@@ -723,7 +735,7 @@ export function ChatTrajectoryView({
               event.kind === 'terminal'
                 ? mapTurnOutcomeStatus(rawState, '')
                 : { status: 'completed' as const, label: '已记录' };
-            const systemStartIso = recordTimeIso(rawRecord) ?? turnStartIso;
+            const systemStartIso = recordTimeIso(rawRecord);
             events.push({
               id: `${turn.input.inputId}:event:${event.key}`,
               turnNumber,
@@ -763,7 +775,7 @@ export function ChatTrajectoryView({
           const summary = assistant.turnChangesSummary;
           const fileNames = summary.files.map((file) => leafFileName(file.file)).join('、');
           const summaryRecord = execRecords.find((r) => r.kind === 'terminal');
-          const summaryStartIso = recordTimeIso(summaryRecord) ?? turnStartIso;
+          const summaryStartIso = recordTimeIso(summaryRecord);
           events.push({
             id: `${turn.input.inputId}:file_change`,
             turnNumber,
@@ -806,18 +818,22 @@ export function ChatTrajectoryView({
         }
 
         // Assistant output event
-        if (assistant.text.trim().length > 0 || terminalOutcome !== null) {
-          const assistantRecords = execRecords.filter(
-            (record) =>
-              record.kind === 'reply.delta' ||
-              (record.kind === 'status' &&
-                typeof asRecord(record.data)?.finalText === 'string')
-          );
+        const assistantRecords = execRecords.filter(
+          (record) =>
+            record.kind === 'reply.delta' ||
+            (record.kind === 'status' &&
+              typeof asRecord(record.data)?.finalText === 'string' &&
+              asRecord(record.data)!.finalText !== '')
+        );
+        const hasReplyDelta = assistantRecords.some(
+          (record) => record.kind === 'reply.delta'
+        );
+        if (assistant.text.trim().length > 0 || hasReplyDelta) {
           const assistantSpan = verifiedSpanForRecords(assistantRecords);
           const assistantStartIso =
             assistantSpan?.startIso ??
             recordTimeIso(assistantRecords[assistantRecords.length - 1]) ??
-            turnStartIso;
+            null;
           const assistantDurationMs = assistantSpan?.durationMs ?? null;
           events.push({
             id: `${turn.input.inputId}:assistant_output`,
@@ -1108,8 +1124,6 @@ export function ChatTrajectoryView({
     let toolCompleted = 0;
     let toolFailed = 0;
     let toolActive = 0;
-    const touchedFiles = new Set<string>();
-    let authoritativeExtras = 0;
     let inputTokensTotal = 0;
     let outputTokensTotal = 0;
     let hasKnownUsage = false;
@@ -1121,16 +1135,68 @@ export function ChatTrajectoryView({
         else if (event.status === 'failed') toolFailed += 1;
         else if (event.status === 'in_progress') toolActive += 1;
       }
-      if (event.fileSummary) {
-        for (const f of event.fileSummary.files) {
-          touchedFiles.add(f.file);
+    }
+
+    // Aggregate files per turn. An authoritative summary (or a loaded ready
+    // snapshot) owns that turn's file set; observed tool paths are only used
+    // when the turn has no authoritative source. This prevents the same path
+    // from being counted both as a known sample and as an authoritative extra.
+    const knownFiles = new Set<string>();
+    const turnFileStats: {
+      readonly authoritativeCount: number | null;
+      readonly hasUnlisted: boolean;
+    }[] = [];
+    for (const group of turnGroups) {
+      const loadedSnapshot = group.executionId
+        ? snapshotsByExecution[group.executionId]
+        : undefined;
+      const authoritativeSummary =
+        group.events.find(
+          (event) => event.fileSummary?.source === 'authoritative'
+        )?.fileSummary ?? null;
+      const authoritativeSnapshot =
+        loadedSnapshot !== undefined && loadedSnapshot.status === 'ready'
+          ? loadedSnapshot
+          : null;
+      const turnKnown = new Set<string>();
+      let authoritativeCount: number | null = null;
+      let hasUnlisted = false;
+      if (authoritativeSummary !== null) {
+        for (const file of authoritativeSummary.files) turnKnown.add(file.file);
+        authoritativeCount = authoritativeSummary.fileCount;
+        hasUnlisted =
+          authoritativeSummary.fileCount > authoritativeSummary.files.length;
+      } else if (authoritativeSnapshot !== null) {
+        for (const file of authoritativeSnapshot.files) turnKnown.add(file.file);
+        authoritativeCount = authoritativeSnapshot.files.length;
+        hasUnlisted = authoritativeSnapshot.more || authoritativeSnapshot.truncated;
+      } else {
+        for (const event of group.events) {
+          if (event.fileSummary?.source !== 'observed_tools') continue;
+          for (const file of event.fileSummary.files) turnKnown.add(file.file);
         }
-        if (event.fileSummary.source === 'authoritative') {
-          authoritativeExtras += Math.max(
-            0,
-            event.fileSummary.fileCount - event.fileSummary.files.length
-          );
-        }
+      }
+      const hasChanges =
+        turnKnown.size > 0 ||
+        (authoritativeCount !== null && authoritativeCount > 0);
+      if (!hasChanges) continue;
+      for (const file of turnKnown) knownFiles.add(file);
+      turnFileStats.push({ authoritativeCount, hasUnlisted });
+    }
+
+    const authoritativeCounts = turnFileStats
+      .map((stat) => stat.authoritativeCount)
+      .filter((count): count is number => count !== null);
+    let changedFilesCount = 0;
+    let changedFilesApproximate = false;
+    if (turnFileStats.length === 1) {
+      changedFilesCount = turnFileStats[0]!.authoritativeCount ?? knownFiles.size;
+    } else if (turnFileStats.length > 1) {
+      if (turnFileStats.some((stat) => stat.hasUnlisted)) {
+        changedFilesCount = Math.max(knownFiles.size, ...authoritativeCounts);
+        changedFilesApproximate = true;
+      } else {
+        changedFilesCount = knownFiles.size;
       }
     }
 
@@ -1160,42 +1226,65 @@ export function ChatTrajectoryView({
       toolCompleted,
       toolFailed,
       toolActive,
-      changedFilesCount: touchedFiles.size + authoritativeExtras,
-      changedFilesApproximate: authoritativeExtras > 0,
+      changedFilesCount,
+      changedFilesApproximate,
       compactionCount: compactionRecords.filter((r) => r.kind === 'chat.compacted').length,
       hasKnownUsage,
       inputTokensTotal,
       outputTokensTotal
     };
-  }, [allEvents, turns, executionModels, compactionRecords]);
+  }, [
+    allEvents,
+    turnGroups,
+    turns,
+    executionModels,
+    snapshotsByExecution,
+    compactionRecords
+  ]);
 
-  // Timeline swimlane spans
+  // Timeline overview: turn-level verified spans on the upper lane, event
+  // record times / event-level spans on the lower lane.
   const swimlaneData = useMemo(() => {
-    let minMs = Infinity;
-    let maxMs = -Infinity;
     const positionedEvents = visibleEvents.filter((event) => {
       const startMs = parseTimeMs(event.startIso);
       const endMs = parseTimeMs(event.endIso);
       return startMs !== null || endMs !== null;
     });
+    const turnSpans = filteredTurnGroups.filter(
+      (group) =>
+        group.timeKind === 'verified_span' &&
+        group.durationMs !== null &&
+        group.startIso !== null &&
+        group.endIso !== null &&
+        parseTimeMs(group.startIso) !== null &&
+        parseTimeMs(group.endIso) !== null
+    );
+    let minMs = Infinity;
+    let maxMs = -Infinity;
+    const includeTime = (iso: string | null) => {
+      const ms = parseTimeMs(iso);
+      if (ms === null) return;
+      minMs = Math.min(minMs, ms);
+      maxMs = Math.max(maxMs, ms);
+    };
     for (const event of positionedEvents) {
-      const s = parseTimeMs(event.startIso);
-      const e = parseTimeMs(event.endIso);
-      if (s !== null) {
-        minMs = Math.min(minMs, s);
-        maxMs = Math.max(maxMs, s);
-      }
-      if (e !== null) {
-        minMs = Math.min(minMs, e);
-        maxMs = Math.max(maxMs, e);
-      }
+      includeTime(event.startIso);
+      includeTime(event.endIso);
     }
-    const hasTimeWindow = Number.isFinite(minMs) && Number.isFinite(maxMs) && maxMs > minMs;
+    for (const group of turnSpans) {
+      includeTime(group.startIso);
+      includeTime(group.endIso);
+    }
+    const hasTimeWindow =
+      Number.isFinite(minMs) && Number.isFinite(maxMs) && maxMs > minMs;
     const spanMs = hasTimeWindow ? maxMs - minMs : 1;
-
-    const nodes = positionedEvents.map((event) => {
-      const startMs = parseTimeMs(event.startIso);
-      const endMs = parseTimeMs(event.endIso);
+    const position = (
+      startIso: string | null,
+      endIso: string | null,
+      durationMs: number | null
+    ): { readonly leftPct: number; readonly widthPct: number | null } => {
+      const startMs = parseTimeMs(startIso);
+      const endMs = parseTimeMs(endIso);
       const markerMs = startMs ?? endMs;
       const leftPct =
         hasTimeWindow && markerMs !== null
@@ -1205,24 +1294,31 @@ export function ChatTrajectoryView({
         hasTimeWindow &&
         startMs !== null &&
         endMs !== null &&
-        event.durationMs !== null &&
-        event.durationMs > 0
+        durationMs !== null &&
+        durationMs > 0
           ? Math.max(2, Math.min(98 - leftPct, ((endMs - startMs) / spanMs) * 96))
           : null;
-      return {
-        event,
-        leftPct,
-        widthPct
-      };
-    });
+      return { leftPct, widthPct };
+    };
 
     return {
-      nodes,
+      eventNodes: positionedEvents.map((event) => ({
+        event,
+        ...position(event.startIso, event.endIso, event.durationMs)
+      })),
+      turnNodes: turnSpans.map((group) => ({
+        group,
+        ...position(group.startIso, group.endIso, group.durationMs)
+      })),
       hasTimeWindow,
-      startLabel: Number.isFinite(minMs) ? formatClockTime(new Date(minMs).toISOString()) : null,
-      endLabel: Number.isFinite(maxMs) ? formatClockTime(new Date(maxMs).toISOString()) : null
+      startLabel: Number.isFinite(minMs)
+        ? formatClockTime(new Date(minMs).toISOString())
+        : null,
+      endLabel: Number.isFinite(maxMs)
+        ? formatClockTime(new Date(maxMs).toISOString())
+        : null
     };
-  }, [visibleEvents]);
+  }, [filteredTurnGroups, visibleEvents]);
 
   const handleSelectEvent = useCallback(
     (eventId: string) => {
@@ -1393,10 +1489,13 @@ export function ChatTrajectoryView({
         <div className="trajectory-swimlane" role="region" aria-label="时间轴总览">
           <div className="trajectory-swimlane__head">
             <span className="trajectory-swimlane__title">
-              时间轴总览 · {swimlaneData.nodes.length} 个事件（可信起止显示条状耗时；单点显示记录时刻）
+              时间轴总览 · {swimlaneData.eventNodes.length} 个事件
+              {swimlaneData.turnNodes.length > 0
+                ? ` · ${swimlaneData.turnNodes.length} 个轮次跨度`
+                : ''}
             </span>
             <span className="trajectory-swimlane__legend">
-              条 = 可信起止 · 点 = 记录时刻
+              上轨 = 轮次实测跨度 · 下轨 = 事件记录时刻/起止
             </span>
             {swimlaneData.startLabel && swimlaneData.endLabel ? (
               <span className="trajectory-swimlane__range tabular-nums">
@@ -1404,32 +1503,69 @@ export function ChatTrajectoryView({
               </span>
             ) : null}
           </div>
-          <div className="trajectory-swimlane__track">
-            {swimlaneData.nodes.map(({ event, leftPct, widthPct }) => {
-              const isSelected = selectedEvent?.id === event.id;
-              return (
-                <button
-                  key={event.id}
-                  type="button"
-                  className={`trajectory-swimlane__marker trajectory-swimlane__marker--cat-${event.category} trajectory-swimlane__marker--${event.status}${
+          <div className="trajectory-swimlane__lane">
+            <span className="trajectory-swimlane__lane-label">轮次跨度</span>
+            <div
+              className="trajectory-swimlane__track trajectory-swimlane__track--turns"
+              role="group"
+              aria-label="轮次实测跨度轨道"
+            >
+              {swimlaneData.turnNodes.map(({ group, leftPct, widthPct }) => (
+                <div
+                  key={`turn:${group.inputId}`}
+                  className={`trajectory-swimlane__marker trajectory-swimlane__marker--turn trajectory-swimlane__marker--${group.status}${
                     widthPct !== null ? ' is-span' : ' is-point'
-                  }${isSelected ? ' is-selected' : ''}`}
+                  }`}
                   style={{
                     left: `${leftPct}%`,
                     ...(widthPct !== null ? { width: `${widthPct}%` } : {})
                   }}
-                  title={`${event.categoryLabel} · ${event.title} (${
-                    event.durationMs !== null
-                      ? formatVerifiedDuration(event.durationMs)
-                      : event.startIso !== null
-                        ? `记录于 ${formatClockTime(event.startIso)}`
-                        : '时间未知'
-                  })`}
-                  aria-label={`定位事件 ${event.title}`}
-                  onClick={() => handleSelectEvent(event.id)}
+                  title={`第 ${group.turnNumber} 轮 · 实测跨度 ${formatVerifiedDuration(group.durationMs)}`}
+                  aria-label={`轮次实测跨度 第 ${group.turnNumber} 轮`}
+                  role="img"
                 />
-              );
-            })}
+              ))}
+              {swimlaneData.turnNodes.length === 0 ? (
+                <span className="trajectory-swimlane__lane-empty">无可信轮次起止</span>
+              ) : null}
+            </div>
+          </div>
+          <div className="trajectory-swimlane__lane">
+            <span className="trajectory-swimlane__lane-label">事件时刻</span>
+            <div
+              className="trajectory-swimlane__track"
+              role="group"
+              aria-label="事件记录时刻轨道"
+            >
+              {swimlaneData.eventNodes.map(({ event, leftPct, widthPct }) => {
+                const isSelected = selectedEvent?.id === event.id;
+                return (
+                  <button
+                    key={event.id}
+                    type="button"
+                    className={`trajectory-swimlane__marker trajectory-swimlane__marker--cat-${event.category} trajectory-swimlane__marker--${event.status}${
+                      widthPct !== null ? ' is-span' : ' is-point'
+                    }${isSelected ? ' is-selected' : ''}`}
+                    style={{
+                      left: `${leftPct}%`,
+                      ...(widthPct !== null ? { width: `${widthPct}%` } : {})
+                    }}
+                    title={`${event.categoryLabel} · ${event.title} (${
+                      event.durationMs !== null
+                        ? formatVerifiedDuration(event.durationMs)
+                        : event.startIso !== null
+                          ? `记录于 ${formatClockTime(event.startIso)}`
+                          : '时间未知'
+                    })`}
+                    aria-label={`定位事件 ${event.title}`}
+                    onClick={() => handleSelectEvent(event.id)}
+                  />
+                );
+              })}
+              {swimlaneData.eventNodes.length === 0 ? (
+                <span className="trajectory-swimlane__lane-empty">暂无事件时间</span>
+              ) : null}
+            </div>
           </div>
         </div>
       </div>

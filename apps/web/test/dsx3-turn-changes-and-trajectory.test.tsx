@@ -8,6 +8,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { clearChatDraft } from '../src/features/chat/draft.js';
 import { buildChatTimeline } from '../src/features/chat/chatRecords.js';
 import {
+  hasLaterSuccessfulDirectoryChange,
+  resolveLiveWorkspaceDirectoryChanged
+} from '../src/features/chat/directoryChange.js';
+import {
   buildSplitDiffRows,
   extractTurnChangesSummary,
   firstChangedNewLine,
@@ -23,6 +27,7 @@ import type {
   ChatWorkspaceSummary,
   ExecutionSnapshot,
   LocalAppDescriptor,
+  OpenLocalWorkspaceTargetReceipt,
   RoleSummary,
   RuntimeConfigSummary,
   RuntimeInstallation
@@ -1113,7 +1118,7 @@ describe('DSX-3 R2 regression closures', () => {
         onOpenDiffInDrawer={vi.fn()}
       />
     );
-    expect(screen.getByText('25+')).toBeVisible();
+    expect(screen.getByText('25')).toBeVisible();
     unmount();
 
     const failedInputs: ChatInput[] = [
@@ -1257,6 +1262,679 @@ describe('DSX-3 ChatTrajectoryView honest timing, filters, search & inspector', 
     expect(within(ledger).getByText('编辑 app.ts')).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: '全部展开' }));
     expect(within(ledger).getByText('运行 npm test')).toBeVisible();
+  });
+});
+
+describe('DSX-3 R3 final closures', () => {
+  it('DSX3-05 re-derives the /cd gate live for the diff pane and closes the lightbox', async () => {
+    const inputsFor = (directoryStatus: ChatInput['status']): ChatInput[] => [
+      {
+        inputId: 'in-live-1',
+        chatId: CHAT_ID,
+        kind: 'message',
+        text: '修改 src/app.ts',
+        status: 'succeeded',
+        queueOrder: 1,
+        revision: 1,
+        executionId: EXEC_1,
+        createdAt: '2026-12-05T11:00:00.000Z',
+        updatedAt: '2026-12-05T11:00:01.000Z'
+      },
+      {
+        inputId: 'in-live-cd',
+        chatId: CHAT_ID,
+        kind: 'directory_command',
+        text: '/cd /tmp/dsx3-repo-next',
+        status: directoryStatus,
+        queueOrder: 2,
+        revision: 1,
+        createdAt: '2026-12-05T11:00:02.000Z',
+        updatedAt: '2026-12-05T11:00:03.000Z'
+      }
+    ];
+
+    const runningTurns = buildChatTimeline(inputsFor('running'), []).turns;
+    expect(
+      resolveLiveWorkspaceDirectoryChanged(runningTurns, '/tmp/dsx3-repo', {
+        turnNumber: 1,
+        executionId: EXEC_1
+      })
+    ).toBe(false);
+    const changedTurns = buildChatTimeline(inputsFor('succeeded'), []).turns;
+    expect(hasLaterSuccessfulDirectoryChange(changedTurns, 0)).toBe(true);
+    expect(
+      resolveLiveWorkspaceDirectoryChanged(changedTurns, '/tmp/dsx3-repo', {
+        turnNumber: 1,
+        executionId: EXEC_1
+      })
+    ).toBe(true);
+
+    const loadSnapshot = vi.fn(async () => SNAPSHOT_READY);
+    const { rerender } = render(
+      <TurnChangesCard
+        chatId={CHAT_ID}
+        executionId={EXEC_1}
+        turnNumber={1}
+        summary={TURN_SUMMARY}
+        hasWorkspaceDirectory
+        workspaceDirectoryChanged={false}
+        loadSnapshot={loadSnapshot}
+        onOpenDiffInDrawer={vi.fn()}
+      />
+    );
+    fireEvent.click(screen.getByRole('button', { name: /已编辑 2 个文件/ }));
+    fireEvent.click(
+      await screen.findByRole('button', {
+        name: '放大预览图片 assets/preview.png'
+      })
+    );
+    expect(
+      await screen.findByRole('dialog', { name: '图片预览 assets/preview.png' })
+    ).toBeVisible();
+
+    rerender(
+      <TurnChangesCard
+        chatId={CHAT_ID}
+        executionId={EXEC_1}
+        turnNumber={1}
+        summary={TURN_SUMMARY}
+        hasWorkspaceDirectory
+        workspaceDirectoryChanged
+        loadSnapshot={loadSnapshot}
+        onOpenDiffInDrawer={vi.fn()}
+      />
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('dialog', { name: '图片预览 assets/preview.png' })
+      ).not.toBeInTheDocument()
+    );
+
+    const turnReview = {
+      chatId: CHAT_ID,
+      executionId: EXEC_1,
+      turnNumber: 1,
+      summary: TURN_SUMMARY,
+      snapshot: SNAPSHOT_READY
+    };
+    const pane = render(
+      <WorkspaceDiffReviewPane
+        chatId={CHAT_ID}
+        chatDirectory="/tmp/dsx3-repo"
+        workspaceSummary={WORKSPACE_SUMMARY}
+        turnReview={turnReview}
+        workspaceDirectoryChanged={false}
+        onClearTurnReview={vi.fn()}
+      />
+    );
+    expect(
+      screen.getAllByRole('button', { name: /在 Cursor 打开/ }).length
+    ).toBeGreaterThan(0);
+
+    pane.rerender(
+      <WorkspaceDiffReviewPane
+        chatId={CHAT_ID}
+        chatDirectory="/tmp/dsx3-repo"
+        workspaceSummary={WORKSPACE_SUMMARY}
+        turnReview={turnReview}
+        workspaceDirectoryChanged
+        onClearTurnReview={vi.fn()}
+      />
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryAllByRole('button', { name: /在 Cursor 打开/ })
+      ).toHaveLength(0);
+      expect(screen.getAllByText(/工作区目录已变更/).length).toBeGreaterThan(0);
+    });
+  });
+
+  it('DSX3-02 reads terminal state without empty-string short-circuit and honors snapshot terminal state', () => {
+    const snapshot = (
+      executionId: string,
+      state: ExecutionSnapshot['state']
+    ): ExecutionSnapshot => ({
+      contractVersion: 'v1',
+      executionId,
+      runtimeId: RUNTIME_ID,
+      state,
+      requestedModel: { providerId: 'openai', modelId: 'gpt-5' },
+      lastEventSequence: 1
+    });
+    const inputs: ChatInput[] = [
+      {
+        inputId: 'in-state-failed',
+        chatId: CHAT_ID,
+        kind: 'message',
+        text: 'terminal state failed',
+        status: 'succeeded',
+        queueOrder: 1,
+        revision: 1,
+        executionId: 'exec-state-failed',
+        createdAt: '2026-12-05T09:00:00.000Z',
+        updatedAt: '2026-12-05T09:00:01.000Z'
+      },
+      {
+        inputId: 'in-snapshot-failed',
+        chatId: CHAT_ID,
+        kind: 'message',
+        text: 'snapshot state failed',
+        status: 'running',
+        queueOrder: 2,
+        revision: 1,
+        executionId: 'exec-snapshot-failed',
+        createdAt: '2026-12-05T09:00:02.000Z',
+        updatedAt: '2026-12-05T09:00:03.000Z'
+      }
+    ];
+    const records: ChatRecord[] = [
+      {
+        chatId: CHAT_ID,
+        sequence: 1,
+        kind: 'input.submitted',
+        data: { inputId: 'in-state-failed', kind: 'message' },
+        createdAt: '2026-12-05T09:00:00.000Z'
+      },
+      {
+        chatId: CHAT_ID,
+        sequence: 2,
+        kind: 'execution.started',
+        executionId: 'exec-state-failed',
+        data: { inputId: 'in-state-failed', executionId: 'exec-state-failed' },
+        createdAt: '2026-12-05T09:00:00.500Z'
+      },
+      {
+        chatId: CHAT_ID,
+        sequence: 3,
+        kind: 'terminal',
+        executionId: 'exec-state-failed',
+        data: { inputId: 'in-state-failed', state: 'failed' },
+        createdAt: '2026-12-05T09:00:01.000Z'
+      },
+      {
+        chatId: CHAT_ID,
+        sequence: 4,
+        kind: 'input.submitted',
+        data: { inputId: 'in-snapshot-failed', kind: 'message' },
+        createdAt: '2026-12-05T09:00:02.000Z'
+      },
+      {
+        chatId: CHAT_ID,
+        sequence: 5,
+        kind: 'execution.started',
+        executionId: 'exec-snapshot-failed',
+        data: { inputId: 'in-snapshot-failed', executionId: 'exec-snapshot-failed' },
+        createdAt: '2026-12-05T09:00:02.500Z'
+      }
+    ];
+    const executionModels = {
+      'exec-state-failed': snapshot('exec-state-failed', 'failed'),
+      'exec-snapshot-failed': snapshot('exec-snapshot-failed', 'failed')
+    };
+    const timeline = buildChatTimeline(inputs, records);
+    expect(timeline.turns[0]?.assistant?.terminalOutcome).toBe('failed');
+    expect(timeline.turns[1]?.assistant?.terminalOutcome).toBeNull();
+
+    render(
+      <ChatTrajectoryView
+        chatId={CHAT_ID}
+        roleName="前端架构师"
+        directory="/tmp/dsx3-repo"
+        hasWorkspaceDirectory
+        turns={timeline.turns}
+        records={records}
+        executionModels={executionModels}
+        onOpenDiffInDrawer={vi.fn()}
+      />
+    );
+    const ledger = screen.getByRole('region', { name: '分轮次事件台账' });
+    expect(
+      within(ledger).getByRole('button', { name: /第 1 轮/ })
+    ).toHaveTextContent('失败');
+    const snapshotTurn = within(ledger).getByRole('button', { name: /第 2 轮/ });
+    expect(snapshotTurn).toHaveTextContent('失败');
+    expect(snapshotTurn).not.toHaveTextContent('进行中');
+  });
+
+  it('DSX3-01 keeps missing record times unknown and separates turn spans from event points', () => {
+    const snapshot: ExecutionSnapshot = {
+      contractVersion: 'v1',
+      executionId: 'exec-terminal-only',
+      runtimeId: RUNTIME_ID,
+      state: 'failed',
+      requestedModel: { providerId: 'openai', modelId: 'gpt-5' },
+      lastEventSequence: 3
+    };
+    const input: ChatInput = {
+      inputId: 'in-terminal-only',
+      chatId: CHAT_ID,
+      kind: 'message',
+      text: '终态无回复',
+      status: 'succeeded',
+      queueOrder: 1,
+      revision: 1,
+      executionId: 'exec-terminal-only',
+      createdAt: '2026-12-05T10:00:00.000Z',
+      updatedAt: '2026-12-05T10:00:05.000Z'
+    };
+    const records: ChatRecord[] = [
+      {
+        chatId: CHAT_ID,
+        sequence: 1,
+        kind: 'input.submitted',
+        data: { inputId: 'in-terminal-only', kind: 'message' },
+        createdAt: '2026-12-05T10:00:00.000Z'
+      },
+      {
+        chatId: CHAT_ID,
+        sequence: 2,
+        kind: 'execution.started',
+        executionId: 'exec-terminal-only',
+        data: {
+          inputId: 'in-terminal-only',
+          executionId: 'exec-terminal-only',
+          startedAt: '2026-12-05T10:00:00.500Z'
+        },
+        createdAt: '2026-12-05T10:00:00.500Z'
+      },
+      {
+        chatId: CHAT_ID,
+        sequence: 3,
+        kind: 'terminal',
+        executionId: 'exec-terminal-only',
+        data: {
+          inputId: 'in-terminal-only',
+          state: 'failed',
+          finishedAt: '2026-12-05T10:00:05.000Z'
+        },
+        createdAt: ''
+      }
+    ];
+    const timeline = buildChatTimeline([input], records);
+    render(
+      <ChatTrajectoryView
+        chatId={CHAT_ID}
+        roleName="前端架构师"
+        directory="/tmp/dsx3-repo"
+        hasWorkspaceDirectory
+        turns={timeline.turns}
+        records={records}
+        executionModels={{ 'exec-terminal-only': snapshot }}
+        onOpenDiffInDrawer={vi.fn()}
+      />
+    );
+
+    const ledger = screen.getByRole('region', { name: '分轮次事件台账' });
+    expect(
+      within(ledger).getByRole('button', { name: /第 1 轮/ })
+    ).toHaveTextContent('4.50s');
+    const turnTrack = screen.getByRole('group', { name: '轮次实测跨度轨道' });
+    expect(
+      within(turnTrack).getByRole('img', {
+        name: '轮次实测跨度 第 1 轮'
+      })
+    ).toBeVisible();
+    const eventTrack = screen.getByRole('group', { name: '事件记录时刻轨道' });
+    expect(
+      within(eventTrack).queryByRole('button', {
+        name: '定位事件 执行终止：failed'
+      })
+    ).toBeNull();
+    const terminalRow = within(ledger).getByRole('button', {
+      name: /执行终止：failed/
+    });
+    expect(terminalRow).toHaveTextContent('时间未知');
+    expect(within(ledger).queryByText(/执行结束（失败）/)).toBeNull();
+  });
+
+  it('DSX3-08/09 cycles menu focus and keeps focus on the trigger during a slow open', async () => {
+    const standalone = render(
+      <OpenInAppButton chatId={CHAT_ID} relativePath="src/app.ts" />
+    );
+    fireEvent.click(
+      await screen.findByRole('button', { name: '选择打开方式' })
+    );
+    const menu = await screen.findByRole('menu', { name: '打开方式列表' });
+    const options = within(menu).getAllByRole('menuitemradio');
+    expect(options.length).toBeGreaterThan(1);
+    options[options.length - 1]!.focus();
+    fireEvent.keyDown(menu, { key: 'Tab' });
+    expect(document.activeElement).toBe(options[0]);
+    options[0]!.focus();
+    fireEvent.keyDown(menu, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(options[options.length - 1]);
+    standalone.unmount();
+
+    const card = render(
+      <TurnChangesCard
+        chatId={CHAT_ID}
+        executionId={EXEC_1}
+        turnNumber={1}
+        summary={TURN_SUMMARY}
+        hasWorkspaceDirectory
+        loadSnapshot={vi.fn(async () => SNAPSHOT_READY)}
+        onOpenDiffInDrawer={vi.fn()}
+      />
+    );
+    fireEvent.click(screen.getByRole('button', { name: /已编辑 2 个文件/ }));
+    fireEvent.click(
+      await screen.findByRole('button', {
+        name: '放大预览图片 assets/preview.png'
+      })
+    );
+    const lightboxDialog = await screen.findByRole('dialog', {
+      name: '图片预览 assets/preview.png'
+    });
+    fireEvent.click(
+      within(lightboxDialog).getByRole('button', { name: '选择打开方式' })
+    );
+    const lightboxMenu = await screen.findByRole('menu', {
+      name: '打开方式列表'
+    });
+    const lightboxOptions = within(lightboxMenu).getAllByRole('menuitemradio');
+    lightboxOptions[lightboxOptions.length - 1]!.focus();
+    fireEvent.keyDown(lightboxMenu, { key: 'Tab' });
+    expect(document.activeElement).toBe(lightboxOptions[0]);
+    card.unmount();
+
+    let resolveOpen:
+      | ((value: OpenLocalWorkspaceTargetReceipt) => void)
+      | undefined;
+    api.openLocalWorkspaceTarget.mockImplementationOnce(
+      () =>
+        new Promise<OpenLocalWorkspaceTargetReceipt>((resolve) => {
+          resolveOpen = resolve;
+        })
+    );
+    render(<OpenInAppButton chatId={CHAT_ID} relativePath="src/app.ts" />);
+    const primary = await screen.findByRole('button', {
+      name: /在 Cursor 打开/
+    });
+    fireEvent.click(screen.getByRole('button', { name: '选择打开方式' }));
+    const slowMenu = await screen.findByRole('menu', { name: '打开方式列表' });
+    fireEvent.click(
+      within(slowMenu).getByRole('menuitemradio', { name: /Cursor/ })
+    );
+    await waitFor(() =>
+      expect(api.openLocalWorkspaceTarget).toHaveBeenCalledTimes(1)
+    );
+    expect(document.activeElement).toBe(primary);
+    expect(primary).toHaveAttribute('aria-disabled', 'true');
+    expect(primary).not.toHaveAttribute('disabled');
+    resolveOpen?.({
+      opened: true,
+      appId: 'cursor',
+      targetPath: '/tmp/dsx3-repo/src/app.ts',
+      command: 'cursor',
+      args: ['-g', '/tmp/dsx3-repo/src/app.ts']
+    });
+    await waitFor(() =>
+      expect(primary).toHaveAttribute('aria-disabled', 'false')
+    );
+    expect(document.activeElement).toBe(primary);
+  });
+
+  it('DSX3-04 labels observed tool fallback in the diff pane until a ready snapshot arrives', async () => {
+    const observedSummary: ChatTurnChangesSummary = {
+      ...TURN_SUMMARY,
+      source: 'observed_tools',
+      fileCount: 1,
+      files: [
+        {
+          file: 'src/observed.ts',
+          status: 'modified',
+          additions: 1,
+          deletions: 0
+        }
+      ]
+    };
+    api.getChatTurnSnapshot.mockResolvedValueOnce({
+      executionId: EXEC_1,
+      source: 'native-turn-snapshot',
+      status: 'pending',
+      reasonCode: 'turn_in_progress'
+    });
+    const review = {
+      chatId: CHAT_ID,
+      executionId: EXEC_1,
+      turnNumber: 1,
+      summary: observedSummary
+    };
+    const { rerender } = render(
+      <WorkspaceDiffReviewPane
+        chatId={CHAT_ID}
+        chatDirectory="/tmp/dsx3-repo"
+        workspaceSummary={WORKSPACE_SUMMARY}
+        turnReview={review}
+        onClearTurnReview={vi.fn()}
+      />
+    );
+    expect(
+      await screen.findByText('第 1 轮已观测文件操作')
+    ).toBeVisible();
+    expect(
+      screen.getByText(/非最终工作区权威快照/)
+    ).toBeVisible();
+    expect(screen.queryByText('第 1 轮改动快照')).toBeNull();
+
+    rerender(
+      <WorkspaceDiffReviewPane
+        chatId={CHAT_ID}
+        chatDirectory="/tmp/dsx3-repo"
+        workspaceSummary={WORKSPACE_SUMMARY}
+        turnReview={{ ...review, snapshot: SNAPSHOT_READY }}
+        onClearTurnReview={vi.fn()}
+      />
+    );
+    expect(await screen.findByText('第 1 轮改动快照')).toBeVisible();
+    expect(screen.queryByText(/非最终工作区权威快照/)).toBeNull();
+  });
+
+  it('DSX3-10 counts authoritative files per turn without double-counting observed paths', () => {
+    const sampleFiles = Array.from({ length: 20 }, (_, index) => ({
+      file: `src/sample-${index + 1}.ts`,
+      status: 'modified' as const,
+      additions: 1,
+      deletions: 0
+    }));
+    const extraPaths = Array.from(
+      { length: 5 },
+      (_, index) => `src/extra-${index + 21}.ts`
+    );
+    const bigSummary: ChatTurnChangesSummary = {
+      source: 'authoritative',
+      fileCount: 25,
+      additions: 20,
+      deletions: 0,
+      more: true,
+      truncated: true,
+      files: sampleFiles
+    };
+    const bigInput: ChatInput = {
+      inputId: 'in-big',
+      chatId: CHAT_ID,
+      kind: 'message',
+      text: '大面积改动',
+      status: 'succeeded',
+      queueOrder: 1,
+      revision: 1,
+      executionId: 'exec-big',
+      createdAt: '2026-12-05T12:00:00.000Z',
+      updatedAt: '2026-12-05T12:00:05.000Z'
+    };
+    const bigRecords: ChatRecord[] = [
+      {
+        chatId: CHAT_ID,
+        sequence: 1,
+        kind: 'input.submitted',
+        data: { inputId: 'in-big', kind: 'message' },
+        createdAt: '2026-12-05T12:00:00.000Z'
+      },
+      {
+        chatId: CHAT_ID,
+        sequence: 2,
+        kind: 'execution.started',
+        executionId: 'exec-big',
+        data: { inputId: 'in-big', executionId: 'exec-big' },
+        createdAt: '2026-12-05T12:00:00.500Z'
+      },
+      {
+        chatId: CHAT_ID,
+        sequence: 3,
+        kind: 'tool.start',
+        executionId: 'exec-big',
+        data: {
+          inputId: 'in-big',
+          toolCallId: 'call-big',
+          name: 'edit_file',
+          tool: 'edit_file',
+          input: { path: 'src/sample-1.ts' }
+        },
+        createdAt: '2026-12-05T12:00:01.000Z'
+      },
+      {
+        chatId: CHAT_ID,
+        sequence: 4,
+        kind: 'tool.result',
+        executionId: 'exec-big',
+        data: {
+          inputId: 'in-big',
+          toolCallId: 'call-big',
+          ok: true,
+          fileChanges: [...sampleFiles.map((file) => file.file), ...extraPaths].map(
+            (path) => ({ path, kind: 'modified' })
+          )
+        },
+        createdAt: '2026-12-05T12:00:02.000Z'
+      },
+      {
+        chatId: CHAT_ID,
+        sequence: 5,
+        kind: 'terminal',
+        executionId: 'exec-big',
+        data: {
+          inputId: 'in-big',
+          outcome: 'succeeded',
+          turnChangesSummary: bigSummary
+        },
+        createdAt: '2026-12-05T12:00:05.000Z'
+      }
+    ];
+    const bigSnapshot: ExecutionSnapshot = {
+      contractVersion: 'v1',
+      executionId: 'exec-big',
+      runtimeId: RUNTIME_ID,
+      state: 'succeeded',
+      requestedModel: { providerId: 'openai', modelId: 'gpt-5' },
+      lastEventSequence: 5
+    };
+    const fileMetricText = (): string | null => {
+      const overview = screen.getByRole('region', { name: '执行统计概览' });
+      const label = within(overview).getByText('涉及文件');
+      return (
+        label.closest('.trajectory-metric')?.querySelector(
+          '.trajectory-metric__value'
+        )?.textContent ?? null
+      );
+    };
+
+    const single = render(
+      <ChatTrajectoryView
+        chatId={CHAT_ID}
+        roleName="前端架构师"
+        directory="/tmp/dsx3-repo"
+        hasWorkspaceDirectory
+        turns={buildChatTimeline([bigInput], bigRecords).turns}
+        records={bigRecords}
+        executionModels={{ 'exec-big': bigSnapshot }}
+        onOpenDiffInDrawer={vi.fn()}
+      />
+    );
+    expect(fileMetricText()).toBe('25');
+    single.unmount();
+
+    const extraInput: ChatInput = {
+      inputId: 'in-extra',
+      chatId: CHAT_ID,
+      kind: 'message',
+      text: '额外改动',
+      status: 'running',
+      queueOrder: 2,
+      revision: 1,
+      executionId: 'exec-extra',
+      createdAt: '2026-12-05T12:00:06.000Z',
+      updatedAt: '2026-12-05T12:00:07.000Z'
+    };
+    const extraRecords: ChatRecord[] = [
+      {
+        chatId: CHAT_ID,
+        sequence: 6,
+        kind: 'input.submitted',
+        data: { inputId: 'in-extra', kind: 'message' },
+        createdAt: '2026-12-05T12:00:06.000Z'
+      },
+      {
+        chatId: CHAT_ID,
+        sequence: 7,
+        kind: 'execution.started',
+        executionId: 'exec-extra',
+        data: { inputId: 'in-extra', executionId: 'exec-extra' },
+        createdAt: '2026-12-05T12:00:06.500Z'
+      },
+      {
+        chatId: CHAT_ID,
+        sequence: 8,
+        kind: 'tool.start',
+        executionId: 'exec-extra',
+        data: {
+          inputId: 'in-extra',
+          toolCallId: 'call-extra',
+          name: 'edit_file',
+          tool: 'edit_file',
+          input: { path: 'src/extra-extra.ts' }
+        },
+        createdAt: '2026-12-05T12:00:07.000Z'
+      },
+      {
+        chatId: CHAT_ID,
+        sequence: 9,
+        kind: 'tool.result',
+        executionId: 'exec-extra',
+        data: {
+          inputId: 'in-extra',
+          toolCallId: 'call-extra',
+          ok: true,
+          fileChanges: [{ path: 'src/extra-extra.ts', kind: 'modified' }]
+        },
+        createdAt: '2026-12-05T12:00:08.000Z'
+      }
+    ];
+    const extraSnapshot: ExecutionSnapshot = {
+      contractVersion: 'v1',
+      executionId: 'exec-extra',
+      runtimeId: RUNTIME_ID,
+      state: 'running',
+      requestedModel: { providerId: 'openai', modelId: 'gpt-5' },
+      lastEventSequence: 9
+    };
+    const combinedRecords = [...bigRecords, ...extraRecords];
+    render(
+      <ChatTrajectoryView
+        chatId={CHAT_ID}
+        roleName="前端架构师"
+        directory="/tmp/dsx3-repo"
+        hasWorkspaceDirectory
+        turns={buildChatTimeline([bigInput, extraInput], combinedRecords).turns}
+        records={combinedRecords}
+        executionModels={{
+          'exec-big': bigSnapshot,
+          'exec-extra': extraSnapshot
+        }}
+        onOpenDiffInDrawer={vi.fn()}
+      />
+    );
+    expect(fileMetricText()).toBe('25+');
+    expect(fileMetricText()).not.toBe('30+');
   });
 });
 

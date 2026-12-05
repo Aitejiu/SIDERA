@@ -140,6 +140,10 @@ import {
   type ContextBoundaryEntry,
   type LocalCommandEntry
 } from './chatRecords.js';
+import {
+  hasLaterSuccessfulDirectoryChange,
+  resolveLiveWorkspaceDirectoryChanged
+} from './directoryChange.js';
 import { resolveSupportedPermissionModes } from './PermissionModeMenu.js';
 import {
   clearApprovalReplyIntent,
@@ -2021,13 +2025,7 @@ function ChatMessages({
                         hasWorkspaceDirectory={chat.directory !== undefined}
                         workspaceDirectoryChanged={
                           chat.directory === undefined ||
-                          turns
-                            .slice(turnIndex + 1)
-                            .some(
-                              (later) =>
-                                later.input.kind === 'directory_command' &&
-                                later.input.status === 'succeeded'
-                            )
+                          hasLaterSuccessfulDirectoryChange(turns, turnIndex)
                         }
                         {...(onOpenDiffInDrawer === undefined
                           ? {}
@@ -2629,6 +2627,17 @@ function ChatWorkspaceSession({
   const timeline = useMemo(
     () => buildChatTimeline(data.inputs, data.records),
     [data.inputs, data.records]
+  );
+  const liveTurnDiffDirectoryChanged = useMemo(
+    () =>
+      turnDiffReview === null
+        ? false
+        : resolveLiveWorkspaceDirectoryChanged(
+            timeline.turns,
+            data.chat.directory,
+            turnDiffReview
+          ),
+    [turnDiffReview, timeline.turns, data.chat.directory]
   );
   const executionIds = useMemo(
     () => modelReadExecutionIds(timeline.turns),
@@ -7966,6 +7975,7 @@ function ChatWorkspaceSession({
                 onCloseTerminal={closeTerminalFromDrawer}
                 onActiveTerminalsChange={setHasActiveTerminals}
                 turnDiffReview={turnDiffReview}
+                turnDiffReviewDirectoryChanged={liveTurnDiffDirectoryChanged}
                 onClearTurnDiffReview={() => setTurnDiffReview(null)}
               />
             </>,

@@ -73,6 +73,10 @@ function text(value: unknown): string {
   return typeof value === 'string' ? value : '';
 }
 
+function nonEmptyText(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() !== '' ? value : null;
+}
+
 function recordData(record: ChatRecord): Readonly<Record<string, unknown>> {
   return record.data && typeof record.data === 'object' ? record.data : {};
 }
@@ -872,7 +876,9 @@ function buildAssistant(input: ChatInput, records: readonly ChatRecord[]): Assis
     .reverse()
     .find((record) => record.kind === 'terminal');
   const terminalOutcome = terminal
-    ? text(recordData(terminal).outcome) ?? text(recordData(terminal).state) ?? null
+    ? nonEmptyText(recordData(terminal).outcome) ??
+      nonEmptyText(recordData(terminal).state) ??
+      null
     : null;
 
   const isRunning =

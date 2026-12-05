@@ -19,6 +19,7 @@ export interface WorkspaceDiffReviewPaneProps {
   readonly workspaceSummary: ChatWorkspaceSummary | null;
   readonly workspaceSummaryState?: 'idle' | 'loading' | 'ready' | 'error';
   readonly turnReview: TurnDiffReviewRequest | null;
+  readonly workspaceDirectoryChanged?: boolean;
   readonly onClearTurnReview: () => void;
 }
 
@@ -40,6 +41,7 @@ export function WorkspaceDiffReviewPane({
   workspaceSummary,
   workspaceSummaryState = 'ready',
   turnReview,
+  workspaceDirectoryChanged,
   onClearTurnReview
 }: WorkspaceDiffReviewPaneProps) {
   const [layout, setLayout] = useState<DiffViewLayout>('unified');
@@ -151,8 +153,11 @@ export function WorkspaceDiffReviewPane({
     turnSnapState.kind === 'ready' && turnSnapState.snapshot.status === 'ready'
       ? turnSnapState.snapshot
       : null;
-  const turnDirectoryChanged = turnReview?.workspaceDirectoryChanged === true;
+  const turnDirectoryChanged =
+    workspaceDirectoryChanged ?? (turnReview?.workspaceDirectoryChanged === true);
   const canOpenTurnTargets = chatDirectory !== undefined && !turnDirectoryChanged;
+  const turnSourceIsAuthoritative =
+    readySnapshot !== null || turnReview?.summary.source === 'authoritative';
 
   const turnFiles =
     readySnapshot !== null
@@ -198,8 +203,12 @@ export function WorkspaceDiffReviewPane({
           <span>
             {turnReview !== null
               ? turnReview.turnNumber !== undefined
-                ? `第 ${turnReview.turnNumber} 轮改动快照`
-                : '本轮改动快照'
+                ? turnSourceIsAuthoritative
+                  ? `第 ${turnReview.turnNumber} 轮改动快照`
+                  : `第 ${turnReview.turnNumber} 轮已观测文件操作`
+                : turnSourceIsAuthoritative
+                  ? '本轮改动快照'
+                  : '本轮已观测文件操作'
               : '当前工作区未提交变更'}
           </span>
         </span>
@@ -303,6 +312,11 @@ export function WorkspaceDiffReviewPane({
           <div className="diff-review-pane__body">
             {turnReview !== null ? (
               <>
+                {!turnSourceIsAuthoritative ? (
+                  <p className="workspace-drawer__status">
+                    以下为本轮工具观测到的文件操作，非最终工作区权威快照。
+                  </p>
+                ) : null}
                 {turnSnapState.kind === 'loading' ? (
                   <p className="workspace-drawer__status">正在加载快照差异…</p>
                 ) : null}

@@ -80,6 +80,7 @@ interface ChatWorkspaceDrawerProps {
   readonly onAddProjectRef: (relativePath: string) => void;
   readonly onClose: (restoreFocus?: boolean) => void;
   readonly turnDiffReview?: TurnDiffReviewRequest | null;
+  readonly turnDiffReviewDirectoryChanged?: boolean;
   readonly onClearTurnDiffReview?: () => void;
 }
 
@@ -208,6 +209,7 @@ export function ChatWorkspaceDrawer({
   onAddProjectRef,
   onClose,
   turnDiffReview = null,
+  turnDiffReviewDirectoryChanged,
   onClearTurnDiffReview
 }: ChatWorkspaceDrawerProps) {
   const drawerRef = useRef<HTMLElement>(null);
@@ -1202,6 +1204,9 @@ export function ChatWorkspaceDrawer({
                   workspaceSummary={workspaceSummary}
                   workspaceSummaryState={summaryState}
                   turnReview={turnDiffReview}
+                  {...(turnDiffReviewDirectoryChanged === undefined
+                    ? {}
+                    : { workspaceDirectoryChanged: turnDiffReviewDirectoryChanged })}
                   onClearTurnReview={onClearTurnDiffReview ?? (() => {})}
                 />
               ) : (

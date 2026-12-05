@@ -6035,6 +6035,20 @@
 .trajectory-swimlane__legend {
   color: var(--faint);
   font-size: 10.5px;
+  white-space: normal;
+}
+
+.trajectory-swimlane__lane {
+  display: grid;
+  grid-template-columns: 62px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+
+.trajectory-swimlane__lane-label {
+  color: var(--faint);
+  font-size: 10px;
+  text-align: right;
   white-space: nowrap;
 }
 
@@ -6044,6 +6058,31 @@
   border-radius: var(--radius-sm);
   background: var(--inset);
   overflow: hidden;
+}
+
+.trajectory-swimlane__track--turns {
+  background: var(--surface-subtle);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+.trajectory-swimlane__lane-empty {
+  position: absolute;
+  left: 8px;
+  top: 3px;
+  color: var(--faint);
+  font-size: 10px;
+}
+
+.trajectory-swimlane__marker--turn {
+  top: 4px;
+  height: 14px;
+  background: var(--ink);
+  opacity: 0.42;
+}
+
+.trajectory-swimlane__marker--turn.is-point {
+  width: 10px;
+  border-radius: 50%;
 }
 
 .trajectory-swimlane__marker {
@@ -6620,6 +6659,15 @@
 
   .trajectory-metrics {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .trajectory-swimlane__lane {
+    grid-template-columns: 52px minmax(0, 1fr);
+    gap: 6px;
+  }
+
+  .trajectory-swimlane__lane-label {
+    font-size: 9.5px;
   }
 
   .trajectory-workspace {
