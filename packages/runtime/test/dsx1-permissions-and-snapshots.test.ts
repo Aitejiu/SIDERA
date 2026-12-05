@@ -1737,4 +1737,200 @@ describe('DSX-1 zero-pollution Git snapshots, fallback, contextUsage, and compac
       'runtime_closed'
     );
   });
+
+  it('DSX1-R1-08 (Post-R3): preserves A -> B -> A contextUsage oscillations under constant non-zero token delta and zero-delta usage frames', async () => {
+    const root = trackedDir('workbench-dsx1-postr3-usage-');
+    const ws = workspace(root, 'ws');
+    const db = createRuntimeDb();
+
+    let ctxTokens = 1_200;
+    const ctxWindow = 200_000;
+    let currentTotals = {
+      input: 0,
+      output: 0,
+      reasoning: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      total: 0
+    };
+    let finishTurn: (() => void) | undefined;
+    let turnStartedResolve: (() => void) | undefined;
+    const turnStarted = new Promise<void>((resolve) => {
+      turnStartedResolve = resolve;
+    });
+    let capturedObserver: ((event: Event) => void) | undefined;
+
+    const harness = createScriptedOarAdapter({
+      turn: async (turn) => {
+        turnStartedResolve?.();
+        await new Promise<void>((resolve) => {
+          finishTurn = resolve;
+        });
+        turn.say('done');
+      },
+      wrapSession: (session) =>
+        ({
+          ...session,
+          events(observer, eventOpts) {
+            capturedObserver = observer;
+            return session.events(observer, eventOpts);
+          },
+          usage: () => ({
+            seq: 1,
+            value: { total: currentTotals }
+          }),
+          contextUsage: () => ({
+            seq: 1,
+            value: { tokens: ctxTokens, contextWindow: ctxWindow, percent: 1 }
+          })
+        }) as Session
+    });
+
+    const mod = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'data'),
+      discovery: createEmptyDiscovery(),
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      secretReader: nullSecrets,
+      oarAdapter: harness.adapter
+    });
+    modulesToClose.push(mod);
+
+    const codexBin = path.join(root, 'codex');
+    writeFileSync(codexBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const inst = await mod.installations.register({ kind: 'codex', executablePath: codexBin });
+
+    // Turn 1: constant non-zero token delta (input: 100, output: 20 above 0 baseline) while contextUsage oscillates A (1_200) -> B (15_400) -> A (1_200)
+    const start1 = await mod.executions.start({
+      operationId: randomUUID(),
+      runtimeId: inst.runtimeId,
+      workspaceDirectory: ws,
+      settings: baseSettings(),
+      input: { kind: 'message', text: 'constant-delta oscillation' }
+    });
+    await turnStarted;
+    await waitFor(
+      () => capturedObserver,
+      (obs): obs is (event: Event) => void => typeof obs === 'function'
+    );
+
+    currentTotals = {
+      input: 100,
+      output: 20,
+      reasoning: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      total: 120
+    };
+    const emitConstantUsage = (seq: number) => {
+      capturedObserver!({
+        kind: 'usage',
+        seq,
+        sessionId: start1.nativeSessionRef!.sessionId,
+        agentPath: [],
+        usage: { tokens: currentTotals, total: currentTotals }
+      } as unknown as Event);
+    };
+
+    emitConstantUsage(200); // A (1_200)
+    await waitFor(
+      () => mod.executions.events(start1.executionId!, 0, 50),
+      (page) => page.events.filter((e) => e.kind === 'usage').length === 1
+    );
+
+    ctxTokens = 15_400;
+    emitConstantUsage(201); // B (15_400)
+    await waitFor(
+      () => mod.executions.events(start1.executionId!, 0, 50),
+      (page) => page.events.filter((e) => e.kind === 'usage').length === 2
+    );
+
+    // Return back to A (1_200) with IDENTICAL fixedTotals! Must NOT be swallowed by UNIQUE(native_event_id)!
+    ctxTokens = 1_200;
+    emitConstantUsage(202); // A (1_200)
+    await waitFor(
+      () => mod.executions.events(start1.executionId!, 0, 50),
+      (page) => page.events.filter((e) => e.kind === 'usage').length === 3
+    );
+
+    finishTurn!();
+    await waitFor(
+      () => mod.executions.observe(start1.executionId!),
+      (s) => s.state === 'succeeded'
+    );
+    const events1 = await mod.executions.events(start1.executionId!, 0, 50);
+    const series1 = events1.events
+      .filter((e) => e.kind === 'usage')
+      .map((e) => ({
+        contextTokens: e.data.contextTokens,
+        output: (e.data as { output?: number }).output
+      }));
+    expect(series1).toEqual([
+      { contextTokens: 1_200, output: 20 },
+      { contextTokens: 15_400, output: 20 },
+      { contextTokens: 1_200, output: 20 }
+    ]);
+
+    // Turn 2: genuine zero-delta oscillation A (800) -> B (4_000) -> A (800)
+    // (session totals remain equal to baselineUsage from start1 across the entire turn)
+    ctxTokens = 800;
+    capturedObserver = undefined;
+    finishTurn = undefined;
+    const turn2Started = new Promise<void>((resolve) => {
+      turnStartedResolve = resolve;
+    });
+    const start2 = await mod.executions.start({
+      operationId: randomUUID(),
+      runtimeId: inst.runtimeId,
+      workspaceDirectory: ws,
+      nativeSessionRef: start1.nativeSessionRef!,
+      settings: baseSettings(),
+      input: { kind: 'message', text: 'zero-delta oscillation' }
+    });
+    await turn2Started;
+    await waitFor(
+      () => capturedObserver,
+      (obs): obs is (event: Event) => void => typeof obs === 'function'
+    );
+
+    const emitZeroUsage = (seq: number) => {
+      capturedObserver!({
+        kind: 'usage',
+        seq,
+        sessionId: start2.nativeSessionRef!.sessionId,
+        agentPath: [],
+        usage: { tokens: { input: 0, output: 0 } }
+      } as unknown as Event);
+    };
+
+    emitZeroUsage(300);
+    await waitFor(
+      () => mod.executions.events(start2.executionId!, 0, 50),
+      (page) => page.events.filter((e) => e.kind === 'usage').length === 1
+    );
+    ctxTokens = 4_000;
+    emitZeroUsage(301);
+    await waitFor(
+      () => mod.executions.events(start2.executionId!, 0, 50),
+      (page) => page.events.filter((e) => e.kind === 'usage').length === 2
+    );
+    ctxTokens = 800;
+    emitZeroUsage(302);
+    await waitFor(
+      () => mod.executions.events(start2.executionId!, 0, 50),
+      (page) => page.events.filter((e) => e.kind === 'usage').length === 3
+    );
+
+    finishTurn!();
+    await waitFor(
+      () => mod.executions.observe(start2.executionId!),
+      (s) => s.state === 'succeeded'
+    );
+    const events2 = await mod.executions.events(start2.executionId!, 0, 50);
+    expect(events2.events.filter((e) => e.kind === 'usage').map((e) => e.data.contextTokens)).toEqual([
+      800,
+      4_000,
+      800
+    ]);
+  });
 });

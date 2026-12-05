@@ -136,6 +136,7 @@ export type ChatWorkspaceServicePort = Pick<ChatService, 'read'>;
 
 export interface PinnedAuthorizedRoot {
   readonly canonicalPath: string;
+  readonly resolvedPath?: string;
   readonly dev: number;
   readonly ino: number;
 }
@@ -148,13 +149,15 @@ export interface WorkspaceAuthorizedRoots {
 
 function pinDirectoryIdentitySync(rawPath: string): PinnedAuthorizedRoot | undefined {
   try {
-    const canonicalPath = realpathSync(rawPath);
+    const resolvedPath = path.resolve(rawPath);
+    const canonicalPath = realpathSync(resolvedPath);
     const lstatInfo = lstatSync(canonicalPath);
     if (lstatInfo.isSymbolicLink() || !lstatInfo.isDirectory()) return undefined;
     const statInfo = statSync(canonicalPath);
     if (!statInfo.isDirectory()) return undefined;
     return {
       canonicalPath,
+      ...(resolvedPath === canonicalPath ? {} : { resolvedPath }),
       dev: statInfo.dev,
       ino: statInfo.ino
     };
@@ -2498,56 +2501,42 @@ function handleBrowse(payload) {
   }
 
   const rawPath = payload.rawPath;
-  if (rawPath.trim() === '' || rawPath.includes(String.fromCharCode(0)) || !path.isAbsolute(rawPath)) {
+  if (
+    rawPath.trim() === '' ||
+    rawPath.includes(String.fromCharCode(0)) ||
+    rawPath.includes(path.win32.sep) ||
+    !path.isAbsolute(rawPath)
+  ) {
     throw new WorkerInspectorError(
       400,
       'workspace_path_invalid',
       "'path' must be an absolute directory path inside an authorized root."
     );
   }
-
-  let rawLstat;
-  try {
-    rawLstat = fs.lstatSync(rawPath);
-  } catch (error) {
-    const code = errorCode(error);
-    if (code === 'ENOENT') {
-      throw new WorkerInspectorError(
-        404,
-        'workspace_path_not_found',
-        'Requested directory does not exist.'
-      );
-    }
-    if (code === 'ENOTDIR' || code === 'ELOOP') {
-      throw new WorkerInspectorError(
-        400,
-        'workspace_not_a_directory',
-        'Requested path is not a directory.'
-      );
-    }
-    throw error;
-  }
-
-  if (rawLstat.isSymbolicLink()) {
+  const trimmedRaw = rawPath.length > 1 && rawPath.endsWith('/') ? rawPath.slice(0, -1) : rawPath;
+  if (
+    trimmedRaw.split('/').slice(1).some((seg) => seg === '' || seg === '.' || seg === '..')
+  ) {
     throw new WorkerInspectorError(
-      403,
-      'workspace_symlink_refused',
-      'Symbolic links cannot be browsed directly.'
+      400,
+      'workspace_path_invalid',
+      "'path' must not contain empty, '.' or '..' traversal segments."
     );
   }
 
-  let canonicalTarget;
-  try {
-    canonicalTarget = fs.realpathSync(rawPath);
-  } catch {
-    throw new WorkerInspectorError(
-      404,
-      'workspace_path_not_found',
-      'Requested directory does not exist.'
-    );
+  const resolvedRaw = path.resolve(rawPath);
+  let matchedRoot;
+  let matchedPrefix = '';
+  for (const root of validRoots) {
+    const prefixes =
+      root.resolvedPath === undefined ? [root.canonicalPath] : [root.canonicalPath, root.resolvedPath];
+    for (const prefix of prefixes) {
+      if (isWithinDirectory(prefix, resolvedRaw) && prefix.length > matchedPrefix.length) {
+        matchedRoot = root;
+        matchedPrefix = prefix;
+      }
+    }
   }
-
-  const matchedRoot = validRoots.find((root) => isWithinDirectory(root.canonicalPath, canonicalTarget));
   if (matchedRoot === undefined) {
     throw new WorkerInspectorError(
       403,
@@ -2556,14 +2545,37 @@ function handleBrowse(payload) {
     );
   }
 
+  const relFromRoot = path.relative(matchedPrefix, resolvedRaw);
+  const rootToTargetSegments = relFromRoot === '' ? [] : relFromRoot.split(path.sep).filter(Boolean);
+  if (
+    path.isAbsolute(relFromRoot) ||
+    relFromRoot === '..' ||
+    relFromRoot.startsWith('..' + path.sep) ||
+    rootToTargetSegments.some((seg) => seg === '' || seg === '.' || seg === '..')
+  ) {
+    throw new WorkerInspectorError(
+      400,
+      'workspace_path_invalid',
+      "'path' must remain cleanly within an authorized root without traversal segments."
+    );
+  }
+
   const rootPin = pinDirectCanonicalDirectory(matchedRoot.canonicalPath, matchedRoot, undefined);
   if (!rootPin.ok) {
     throw new WorkerInspectorError(403, 'workspace_symlink_refused', rootPin.message);
   }
+  if (
+    matchedPrefix !== matchedRoot.canonicalPath &&
+    fs.realpathSync(matchedPrefix) !== matchedRoot.canonicalPath
+  ) {
+    throw new WorkerInspectorError(
+      403,
+      'workspace_symlink_refused',
+      'Configured root alias resolved to an unexpected directory.'
+    );
+  }
 
   let lastStat = rootPin.stat;
-  const relFromRoot = path.relative(matchedRoot.canonicalPath, canonicalTarget);
-  const rootToTargetSegments = relFromRoot === '' ? [] : relFromRoot.split(path.sep).filter(Boolean);
   let cursor = matchedRoot.canonicalPath;
   for (const segment of rootToTargetSegments) {
     const step = stepIntoDirectorySegmentNoFollow(segment);
@@ -2599,6 +2611,7 @@ function handleBrowse(payload) {
     lastStat = step.stat;
   }
 
+  const canonicalTarget = cursor;
   if (fs.realpathSync('.') !== canonicalTarget) {
     throw new WorkerInspectorError(
       403,
@@ -3251,7 +3264,7 @@ export interface ResolvedChatTarget {
   readonly isDirectory: boolean;
   readonly relativePath: string;
   readonly sizeBytes: number;
-  readonly pinnedChain?: readonly PinnedTargetIdentityNode[];
+  readonly pinnedChain: readonly PinnedTargetIdentityNode[];
 }
 
 export type WorkspaceFilePreviewResult =
@@ -3295,33 +3308,12 @@ function hostFileOpenNoFollowFlags(): number {
  */
 export function verifyResolvedChatTargetIdentity(target: ResolvedChatTarget): void {
   const chain = target.pinnedChain;
-  if (chain === undefined || chain.length === 0) {
-    let ls;
-    try {
-      ls = lstatSync(target.targetPath);
-    } catch (error) {
-      const code = (error as { code?: string }).code;
-      if (code === 'ENOENT') {
-        throw new WorkspaceInspectorError(
-          404,
-          'workspace_path_not_found',
-          'Target path does not exist inside the chat workspace.'
-        );
-      }
-      throw new WorkspaceInspectorError(
-        403,
-        'workspace_symlink_refused',
-        'Unable to verify target identity before opening.'
-      );
-    }
-    if (ls.isSymbolicLink() || realpathSync(target.targetPath) !== target.targetPath) {
-      throw new WorkspaceInspectorError(
-        403,
-        'workspace_symlink_refused',
-        'Target path changed or became a symbolic link before opening.'
-      );
-    }
-    return;
+  if (chain.length === 0) {
+    throw new WorkspaceInspectorError(
+      403,
+      'workspace_symlink_refused',
+      'Pinned identity chain is required.'
+    );
   }
 
   const held: Array<{

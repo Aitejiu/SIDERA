@@ -1001,7 +1001,7 @@ describe('DSX-1 workspace browse, local apps, open-local, file-preview, and comp
     expect(openSym.json().error).toBe('workspace_symlink_refused');
     expect(localExecCalls).toHaveLength(0);
 
-    // 4. Pre-launch verifyResolvedChatTargetIdentity catches symlink swap between resolution and execFile
+    // 4. Pre-launch verifyResolvedChatTargetIdentity requires pinnedChain and catches symlink swap between resolution and execFile
     const authRoots = createWorkspaceAuthorizedRoots({ projectRoots: [ws] });
     const resolvedTarget = await resolveChatAuthorizedTarget(
       chatMod.service,
@@ -1009,11 +1009,34 @@ describe('DSX-1 workspace browse, local apps, open-local, file-preview, and comp
       'nested/deep/app.ts',
       authRoots
     );
-    expect(resolvedTarget.pinnedChain?.length).toBeGreaterThanOrEqual(4);
+    expect(resolvedTarget.pinnedChain.length).toBeGreaterThanOrEqual(4);
+    expect(() =>
+      verifyResolvedChatTargetIdentity({ ...resolvedTarget, pinnedChain: [] })
+    ).toThrowError(WorkspaceInspectorError);
     unlinkSync(path.join(deep, 'app.ts'));
     symlinkSync(path.join(outsideDir, 'secret.txt'), path.join(deep, 'app.ts'));
     expect(() => verifyResolvedChatTargetIdentity(resolvedTarget)).toThrowError(
       WorkspaceInspectorError
     );
+
+    // 5. Post-R3: browse rejects intermediate raw symlink segments even when target stays inside the SAME authorized root
+    const realMid = path.join(ws, 'real-mid');
+    const realLeaf = path.join(realMid, 'leaf');
+    mkdirSync(realLeaf, { recursive: true });
+    symlinkSync(realMid, path.join(ws, 'sym-mid'));
+
+    const browseSymMidLeaf = await server.inject({
+      method: 'GET',
+      url: `/api/workspace-directories?path=${encodeURIComponent(path.join(ws, 'sym-mid', 'leaf'))}`
+    });
+    expect(browseSymMidLeaf.statusCode).toBe(403);
+    expect(browseSymMidLeaf.json().error).toBe('workspace_symlink_refused');
+
+    const browseRealMidLeaf = await server.inject({
+      method: 'GET',
+      url: `/api/workspace-directories?path=${encodeURIComponent(realLeaf)}`
+    });
+    expect(browseRealMidLeaf.statusCode).toBe(200);
+    expect(browseRealMidLeaf.json().data.currentPath).toBe(realLeaf);
   });
 });
