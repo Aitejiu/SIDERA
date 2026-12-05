@@ -254,9 +254,6 @@ export function Sidebar({
               >
                 <Icon size={16} aria-hidden="true" />
                 {!collapsed ? <span>{item.label}</span> : null}
-                {badge && !collapsed ? (
-                  <span className={`global-sidebar__activity-tone is-${tone}`} aria-hidden="true" />
-                ) : null}
               </button>
               {badge ? (
                 <button

@@ -873,8 +873,8 @@
   border-radius: 3px;
   background: var(--inset);
   color: var(--muted);
-  font-size: 10px;
-  line-height: 15px;
+  font-size: 12px;
+  line-height: 17px;
 }
 
 .status-succeeded {
@@ -1367,20 +1367,28 @@
   align-items: center;
   gap: 5px;
   min-width: 0;
-  max-width: 240px;
+  max-width: 280px;
   min-height: 26px;
   padding: 0 9px;
   border: 1px solid var(--control-border);
   border-radius: 999px;
   background: var(--inset);
   color: var(--secondary);
-  font-size: 11px;
+  font-size: 13px;
   font-weight: 500;
   line-height: 16px;
   cursor: pointer;
+}
+
+.composer-model-trigger__text {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.composer-model-trigger__caret {
+  flex: 0 0 auto;
 }
 
 .composer__model-pill:hover:not(:disabled),
@@ -1777,8 +1785,8 @@
 
 .settings-dialog__heading h2 {
   margin: 1px 0 0;
-  font-size: 16px;
-  line-height: 24px;
+  font-size: 20px;
+  line-height: 28px;
 }
 
 .settings-dialog__note {

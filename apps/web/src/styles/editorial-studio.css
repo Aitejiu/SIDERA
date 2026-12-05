@@ -1049,7 +1049,7 @@
 }
 
 .composer-image-hint {
-  max-width: min(var(--chat-measure-max, 768px), 100%);
+  max-width: min(var(--chat-measure-max, 800px), 100%);
   margin: 0 0 6px;
   color: var(--muted);
   font-size: 11px;
@@ -2693,13 +2693,13 @@
   gap: 4px;
   max-width: 140px;
   min-width: 0;
-  padding: 1px 7px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--inset);
-  color: var(--secondary);
-  font-size: 11px;
-  line-height: 17px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 18px;
   font-family: var(--font-mono);
   white-space: nowrap;
   overflow: hidden;
@@ -2709,34 +2709,23 @@
 .chat-git-pill--btn {
   font: inherit;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
+  color: var(--muted);
   cursor: pointer;
 }
 
 .chat-git-pill--btn:hover,
 .chat-git-pill--btn:focus-visible {
-  border-color: var(--focus);
+  color: var(--ink);
 }
 
 .chat-git-pill--worktree {
-  border-color: var(--primary-line);
-  background: var(--primary-soft);
-  color: var(--primary);
-  font-weight: 600;
+  color: var(--secondary);
+  font-weight: 500;
 }
 
-.chat-git-pill--dirty {
-  border-color: var(--attention-line);
-  background: var(--attention-bg);
-  color: var(--attention);
-}
-
-.chat-git-pill--clean {
-  border-color: var(--complete-line);
-  background: var(--complete-bg);
-  color: var(--complete);
-}
-
+.chat-git-pill--dirty,
+.chat-git-pill--clean,
 .chat-git-pill--muted {
   color: var(--muted);
 }
@@ -2753,13 +2742,13 @@
 .assistant-role__model {
   display: inline-flex;
   align-items: center;
-  padding: 0 6px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--surface-subtle);
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
   color: var(--muted);
-  font-size: 11px;
-  line-height: 16px;
+  font-size: 12px;
+  line-height: 17px;
   font-family: var(--font-mono);
 }
 
@@ -5510,13 +5499,13 @@
 
 .composer-permission-menu__unsupported {
   color: var(--muted);
-  font-size: 10.5px;
+  font-size: 12px;
 }
 
 .composer-permission-menu__desc {
   color: var(--muted);
-  font-size: 11px;
-  line-height: 15px;
+  font-size: 12px;
+  line-height: 17px;
 }
 
 .composer-permission-menu__footer {
@@ -6731,24 +6720,6 @@
   flex: 1 1 auto;
 }
 
-.global-sidebar__activity-tone {
-  flex: 0 0 auto;
-  width: 6px;
-  height: 6px;
-  margin-left: auto;
-  border-radius: 50%;
-  background: var(--complete);
-}
-
-.global-sidebar__activity-tone.is-attention {
-  background: var(--attention);
-}
-
-.global-sidebar__activity-tone.is-completed {
-  background: var(--muted);
-  opacity: 0.55;
-}
-
 .global-sidebar__activity {
   position: absolute;
   top: 50%;
@@ -6799,7 +6770,7 @@
 
 .global-sidebar__activity-count {
   margin-left: 4px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
 }
 
@@ -7146,24 +7117,22 @@
   overflow: hidden;
   color: var(--secondary);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 12px;
   text-overflow: ellipsis;
 }
 
 .workbench-project-row__worktree {
   flex: 0 0 auto;
-  padding: 0 3px;
-  border-radius: 3px;
-  background: var(--inset);
+  padding: 0;
   color: var(--muted);
   font-family: var(--font-ui);
-  font-size: 10.5px;
+  font-size: 12px;
 }
 
 .workbench-project-row__time {
   flex: 0 0 auto;
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .workbench-sidebar__segment button {
@@ -7198,7 +7167,7 @@
 }
 
 .composer__model-pill.composer-ghost-pill {
-  max-width: 230px;
+  max-width: 280px;
 }
 
 .chat-header__mobile-menu {
@@ -7440,17 +7409,23 @@
 }
 
 .settings-effort-row {
-  display: flex;
+  display: inline-flex;
+  width: fit-content;
+  max-width: 100%;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--inset);
 }
 
 .settings-effort {
-  min-height: 26px;
+  min-height: 24px;
   padding: 0 9px;
-  border: 1px solid var(--control-border);
-  border-radius: var(--radius-md);
-  background: var(--surface);
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
   color: var(--secondary);
   font-size: 12px;
   cursor: pointer;
@@ -7462,9 +7437,9 @@
 }
 
 .settings-effort.is-selected {
-  border-color: var(--primary);
-  background: var(--primary);
-  color: var(--primary-foreground);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-sm);
 }
 
 .settings-dialog__status {
@@ -7653,7 +7628,7 @@
 
   .composer-pill,
   .composer__model-pill.composer-ghost-pill {
-    max-width: 132px;
+    max-width: 160px;
     min-height: 28px;
     padding: 0 6px;
     font-size: 12px;

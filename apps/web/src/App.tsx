@@ -63,6 +63,7 @@ import type {
 import {
   chatProjectPath,
   chatStatusLabel,
+  chatWorkspaceKey,
   deriveChatTaskTitle,
   isChatAttention,
   isChatRunning,
@@ -432,8 +433,14 @@ export function App() {
   const previousAttentionIdsRef = useRef<ReadonlySet<string>>(new Set());
   const chatActivityBaselineReadyRef = useRef(false);
   const viewedChatIdRef = useRef<string | null>(null);
+  const completionChecksRef = useRef<Map<string, symbol>>(new Map());
   const firstMessageRequestedRef = useRef<Set<string>>(new Set());
+  const firstMessageInFlightRef = useRef<Set<string>>(new Set());
   const workspaceSummaryRequestedRef = useRef<Set<string>>(new Set());
+  const workspaceSummaryInFlightRef = useRef<Set<string>>(new Set());
+  const workspacePrefetchRunningRef = useRef(false);
+  const chatsByIdRef = useRef(new Map<string, ChatSummary>());
+  chatsByIdRef.current = new Map(chats.map((chat) => [chat.chatId, chat]));
   const runtimesRef = useRef(runtimes);
   runtimesRef.current = runtimes;
   const runtimeStatusesRef = useRef(runtimeStatuses);
@@ -521,10 +528,68 @@ export function App() {
     [applyRuntimeStatusUpdate]
   );
 
+  const rememberChatActivity = useCallback((chat: ChatSummary) => {
+    const running = isChatRunning(chat);
+    const attention = isChatAttention(chat);
+    const runningIds = new Set(previousRunningIdsRef.current);
+    const attentionIds = new Set(previousAttentionIdsRef.current);
+    if (running) runningIds.add(chat.chatId);
+    else runningIds.delete(chat.chatId);
+    if (attention) attentionIds.add(chat.chatId);
+    else attentionIds.delete(chat.chatId);
+    previousRunningIdsRef.current = runningIds;
+    previousAttentionIdsRef.current = attentionIds;
+  }, []);
+
+  const confirmBackgroundCompletion = useCallback(async (chatId: string) => {
+    if (completionChecksRef.current.has(chatId)) return;
+    const token = Symbol(chatId);
+    completionChecksRef.current.set(chatId, token);
+    try {
+      const inputs = await chatApi.listInputs(chatId, 0, 200);
+      if (!mountedRef.current || completionChecksRef.current.get(chatId) !== token) return;
+      const current = chatsByIdRef.current.get(chatId);
+      if (
+        current === undefined ||
+        viewedChatIdRef.current === chatId ||
+        isChatRunning(current) ||
+        isChatAttention(current)
+      ) {
+        return;
+      }
+      let latest: (typeof inputs)[number] | undefined;
+      for (const input of inputs) {
+        if (latest === undefined || input.queueOrder > latest.queueOrder) {
+          latest = input;
+        }
+      }
+      if (
+        latest === undefined ||
+        latest.kind !== 'message' ||
+        latest.status !== 'succeeded'
+      ) {
+        return;
+      }
+      setRecentlyCompletedIds((currentCompleted) => {
+        if (currentCompleted.has(chatId)) return currentCompleted;
+        const next = new Set(currentCompleted);
+        next.add(chatId);
+        return next;
+      });
+    } catch {
+      // The next chat-list refresh may retry this exact completion check.
+    } finally {
+      if (completionChecksRef.current.get(chatId) === token) {
+        completionChecksRef.current.delete(chatId);
+      }
+    }
+  }, []);
+
   const applyChatList = useCallback((incoming: readonly ChatSummary[]) => {
     const sorted = [...incoming].sort((left, right) =>
       right.updatedAt.localeCompare(left.updatedAt)
     );
+    chatsByIdRef.current = new Map(sorted.map((chat) => [chat.chatId, chat]));
     const runningNow = new Set(
       sorted.filter((chat) => isChatRunning(chat)).map((chat) => chat.chatId)
     );
@@ -533,13 +598,15 @@ export function App() {
     );
 
     if (chatActivityBaselineReadyRef.current) {
-      const completed = new Set<string>();
       const toastCandidates: ChatSummary[] = [];
       for (const chat of sorted) {
         if (viewedChatIdRef.current === chat.chatId) continue;
         if (!previousRunningIdsRef.current.has(chat.chatId)) continue;
-        if (!runningNow.has(chat.chatId) && chat.currentExecutionState === 'succeeded') {
-          completed.add(chat.chatId);
+        if (
+          !runningNow.has(chat.chatId) &&
+          !attentionNow.has(chat.chatId)
+        ) {
+          void confirmBackgroundCompletion(chat.chatId);
         }
         if (
           !previousAttentionIdsRef.current.has(chat.chatId) &&
@@ -547,13 +614,6 @@ export function App() {
         ) {
           toastCandidates.push(chat);
         }
-      }
-      if (completed.size > 0) {
-        setRecentlyCompletedIds((current) => {
-          const next = new Set(current);
-          for (const chatId of completed) next.add(chatId);
-          return next;
-        });
       }
       const toast = toastCandidates[0];
       if (toast !== undefined) {
@@ -571,7 +631,7 @@ export function App() {
     previousAttentionIdsRef.current = attentionNow;
     chatActivityBaselineReadyRef.current = true;
     setChats(sorted);
-  }, []);
+  }, [confirmBackgroundCompletion]);
 
   const refreshChats = useCallback(async () => {
     try {
@@ -820,11 +880,11 @@ export function App() {
 
   useEffect(() => {
     if (loadingRoles && roles.length === 0) return;
-    const candidates = chats
-      .filter((chat) => chat.status === 'active')
-      .slice(0, 10);
-    for (const chat of candidates) {
+    const candidates: ChatSummary[] = [];
+    for (const chat of chats) {
+      if (chat.status !== 'active') continue;
       if (firstMessageRequestedRef.current.has(chat.chatId)) continue;
+      if (firstMessageInFlightRef.current.has(chat.chatId)) continue;
       const roleName = roles.find((role) => role.roleId === chat.roleId)?.name;
       const currentTitle = chat.title.trim();
       const looksDefault =
@@ -832,43 +892,98 @@ export function App() {
         currentTitle === roleName ||
         currentTitle === 'Untitled chat' ||
         currentTitle === '未命名聊天';
-      firstMessageRequestedRef.current.add(chat.chatId);
-      if (!looksDefault) continue;
-      void chatApi
-        .listInputs(chat.chatId, 0, 20)
-        .then((inputs) => {
+      if (!looksDefault) {
+        firstMessageRequestedRef.current.add(chat.chatId);
+        continue;
+      }
+      candidates.push(chat);
+    }
+    if (candidates.length === 0) return;
+
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < candidates.length) {
+        const chat = candidates[cursor];
+        cursor += 1;
+        if (chat === undefined) return;
+        if (firstMessageInFlightRef.current.has(chat.chatId)) continue;
+        firstMessageInFlightRef.current.add(chat.chatId);
+        try {
+          const inputs = await chatApi.listInputs(chat.chatId, 0, 20);
           if (!mountedRef.current) return;
           const first = inputs.find(
             (input) => input.kind === 'message' && input.text.trim() !== ''
           );
-          if (first === undefined) return;
+          firstMessageRequestedRef.current.add(chat.chatId);
+          if (first === undefined) continue;
           setFirstMessageByChatId((current) =>
             current[chat.chatId] === undefined
               ? { ...current, [chat.chatId]: first.text }
               : current
           );
-        })
-        .catch(() => undefined);
-    }
+        } catch {
+          // Keep the chat unrequested so the next refresh can retry.
+        } finally {
+          firstMessageInFlightRef.current.delete(chat.chatId);
+        }
+      }
+    };
+    void Promise.all(
+      Array.from({ length: Math.min(4, candidates.length) }, () => worker())
+    );
   }, [chats, loadingRoles, roles]);
 
   useEffect(() => {
     if (route.kind !== 'chat' && route.kind !== 'chat-list') return;
-    const candidates = chats
-      .filter((chat) => chat.status === 'active' && chat.directory !== undefined)
-      .slice(0, 6);
-    for (const chat of candidates) {
-      if (workspaceSummaryRequestedRef.current.has(chat.chatId)) continue;
-      workspaceSummaryRequestedRef.current.add(chat.chatId);
-      void chatApi
-        .getChatWorkspace(chat.chatId)
-        .then((result) => {
-          if (!mountedRef.current || result === undefined || result === null) return;
-          if (result.chatId !== chat.chatId) return;
-          setWorkspaceByChatId((current) => ({ ...current, [chat.chatId]: result }));
-        })
-        .catch(() => undefined);
+    if (workspacePrefetchRunningRef.current) return;
+    const candidates: Array<{ chat: ChatSummary; key: string }> = [];
+    for (const chat of chats) {
+      if (chat.status !== 'active') continue;
+      const key = chatWorkspaceKey(chat);
+      if (key === null) continue;
+      if (workspaceSummaryRequestedRef.current.has(key)) continue;
+      if (workspaceSummaryInFlightRef.current.has(key)) continue;
+      candidates.push({ chat, key });
     }
+    if (candidates.length === 0) return;
+
+    workspacePrefetchRunningRef.current = true;
+    void (async () => {
+      try {
+        for (let index = 0; index < candidates.length; index += 4) {
+          const batch = candidates.slice(index, index + 4);
+          await Promise.allSettled(
+            batch.map(async ({ chat, key }) => {
+              workspaceSummaryInFlightRef.current.add(key);
+              try {
+                const result = await chatApi.getChatWorkspace(chat.chatId);
+                if (!mountedRef.current || result === undefined || result === null) return;
+                const current = chatsByIdRef.current.get(chat.chatId);
+                if (
+                  current === undefined ||
+                  current.directory !== chat.directory ||
+                  result.chatId !== chat.chatId ||
+                  result.workspaceDirectory !== chat.directory
+                ) {
+                  return;
+                }
+                workspaceSummaryRequestedRef.current.add(key);
+                setWorkspaceByChatId((currentSummaries) => ({
+                  ...currentSummaries,
+                  [chat.chatId]: result
+                }));
+              } catch {
+                // Keep the key unrequested so the next refresh can retry.
+              } finally {
+                workspaceSummaryInFlightRef.current.delete(key);
+              }
+            })
+          );
+        }
+      } finally {
+        workspacePrefetchRunningRef.current = false;
+      }
+    })();
   }, [chats, route.kind]);
 
   // Silent non-blocking prefetch & stale-while-revalidate of preferred supported runtimes.
@@ -1081,8 +1196,14 @@ export function App() {
   }, []);
 
   const handleOpenChats = useCallback(() => {
-    const remembered =
+    const openChatTab =
       lastActiveChatId === null
+        ? undefined
+        : tabs.tabs.find(
+            (tab) => tab.kind === 'chat' && tab.id === lastActiveChatId
+          );
+    const remembered =
+      openChatTab === undefined
         ? undefined
         : chats.find(
             (chat) => chat.chatId === lastActiveChatId && chat.status === 'active'
@@ -1102,7 +1223,7 @@ export function App() {
       return;
     }
     go('/chats', { kind: 'chat-list' });
-  }, [chats, go, lastActiveChatId]);
+  }, [chats, go, lastActiveChatId, tabs.tabs]);
   const handleOpenRoles = useCallback(() => go('/roles', { kind: 'roles' }), [go]);
   const handleOpenRuntimes = useCallback(() => go('/runtimes', { kind: 'runtimes' }), [go]);
   const handleOpenRuntimeConfigs = useCallback(
@@ -1344,6 +1465,13 @@ export function App() {
       const key = objectTabKey(tab.kind, tab.id);
       const next = closeObjectTab(tabs, key);
       setTabs(next);
+      if (tab.kind === 'chat' && tab.id === lastActiveChatId) {
+        const remainingChatTabs = next.tabs.filter((item) => item.kind === 'chat');
+        const activeChatTab = remainingChatTabs.find(
+          (item) => objectTabKey('chat', item.id) === next.activeKey
+        );
+        setLastActiveChatId(activeChatTab?.id ?? remainingChatTabs[0]?.id ?? null);
+      }
       if (activeKey !== key) return;
       if (next.activeKey === null) {
         go(objectNeutralPath(tab.kind), routeForNeutral(tab.kind));
@@ -1359,7 +1487,7 @@ export function App() {
         );
       }
     },
-    [activeKey, go, tabs]
+    [activeKey, go, lastActiveChatId, tabs]
   );
 
   const handleCloseTab = useCallback(
@@ -1381,16 +1509,31 @@ export function App() {
     [go]
   );
 
-  const handleChatChanged = useCallback((chat: ChatSummary) => {
-    setChats((current) => {
-      const existing = current.some((item) => item.chatId === chat.chatId);
-      const next = existing
-        ? current.map((item) => (item.chatId === chat.chatId ? chat : item))
-        : [chat, ...current];
-      return [...next].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
-    });
-    setTabs((current) => renameObjectTab(current, 'chat', chat.chatId, chat.title));
-  }, []);
+  const handleChatChanged = useCallback(
+    (chat: ChatSummary) => {
+      rememberChatActivity(chat);
+      chatsByIdRef.current.set(chat.chatId, chat);
+      setChats((current) => {
+        const existing = current.some((item) => item.chatId === chat.chatId);
+        const next = existing
+          ? current.map((item) => (item.chatId === chat.chatId ? chat : item))
+          : [chat, ...current];
+        return [...next].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+      });
+      setWorkspaceByChatId((current) => {
+        const summary = current[chat.chatId];
+        if (summary === undefined) return current;
+        if (chat.directory !== undefined && summary.workspaceDirectory === chat.directory) {
+          return current;
+        }
+        const next = { ...current };
+        delete next[chat.chatId];
+        return next;
+      });
+      setTabs((current) => renameObjectTab(current, 'chat', chat.chatId, chat.title));
+    },
+    [rememberChatActivity]
+  );
 
   const handleCreate = useCallback(
     async (
@@ -1530,7 +1673,7 @@ export function App() {
         project: projectNameFromPath(
           chatProjectPath(chat, workspaceByChatId[chat.chatId])
         ),
-        status: chatStatusLabel(chat),
+        status: kind === 'completed' ? '已完成' : chatStatusLabel(chat),
         kind
       };
     };
@@ -1760,9 +1903,21 @@ export function App() {
               current[chatId] === undefined ? { ...current, [chatId]: text } : current
             )
           }
-          onWorkspaceSummary={(chatId, summary) =>
-            setWorkspaceByChatId((current) => ({ ...current, [chatId]: summary }))
-          }
+          onWorkspaceSummary={(chatId, summary) => {
+            const current = chatsByIdRef.current.get(chatId);
+            if (
+              current === undefined ||
+              current.directory === undefined ||
+              summary.workspaceDirectory !== current.directory
+            ) {
+              return;
+            }
+            workspaceSummaryRequestedRef.current.add(`${chatId}\0${current.directory}`);
+            setWorkspaceByChatId((currentSummaries) => ({
+              ...currentSummaries,
+              [chatId]: summary
+            }));
+          }}
           tabsSlot={objectTabsBar}
           mobileMenuButtonRef={mobileMenuBtnRef}
           onOpenMobileSidebar={() => setMobileSidebarOpen(true)}

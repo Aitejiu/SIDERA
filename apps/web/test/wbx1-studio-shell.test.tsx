@@ -764,7 +764,7 @@ describe('WorkbenchAppearancePopover', () => {
     await user.click(within(dialog).getByRole('button', { name: '恢复默认设置' }));
     expect(document.documentElement.dataset.theme).toBe('light');
     expect(document.documentElement.dataset.frameStyle).toBe('flush');
-    expect(document.documentElement.style.getPropertyValue('--chat-measure-max')).toBe('768px');
+    expect(document.documentElement.style.getPropertyValue('--chat-measure-max')).toBe('800px');
     expect(document.documentElement.style.getPropertyValue('--right-panel-width')).toBe('324px');
 
     await user.keyboard('{Escape}');

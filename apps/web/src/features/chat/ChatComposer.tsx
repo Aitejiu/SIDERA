@@ -80,9 +80,6 @@ interface ChatComposerProps {
   readonly modelSummaryTitle?: string;
   readonly onOpenSettings?: () => void;
   readonly onStartNewChat?: () => void;
-  readonly workspaceDirectory?: string;
-  readonly directorySwitchBlockedReason?: string | null;
-  readonly onSelectDirectory?: (directory: string) => Promise<boolean | void> | boolean | void;
   readonly permissionMode?: ExecutionPermissionMode;
   readonly permissionModeIsOverride?: boolean;
   readonly permissionSupportedModes?: ReadonlySet<ExecutionPermissionMode> | null;
@@ -335,7 +332,6 @@ export function ChatComposer({
     const next = value === '' || /\s$/.test(value) ? `${value}@` : `${value} @`;
     onChange(next);
     setPlusOpen(false);
-    void onRequestMentionCandidates?.();
     window.requestAnimationFrame(() => {
       const box = textareaRef.current;
       if (box === null) return;
@@ -1234,7 +1230,19 @@ export function ChatComposer({
           </ul>
         ) : null}
         {refsOpen ? (
-          <div className="composer-refs-form" role="group" aria-label="添加项目引用">
+          <div
+            className="composer-refs-form"
+            role="group"
+            aria-label="添加项目引用"
+            onKeyDown={(event) => {
+              if (event.key !== 'Escape' || event.defaultPrevented) return;
+              event.preventDefault();
+              event.stopPropagation();
+              setRefsOpen(false);
+              setRefsError(null);
+              textareaRef.current?.focus();
+            }}
+          >
             <input
               value={refPath}
               aria-label="项目相对路径"
@@ -1267,6 +1275,17 @@ export function ChatComposer({
             />
             <button type="button" className="quiet-button" onClick={addRef}>
               添加引用
+            </button>
+            <button
+              type="button"
+              className="quiet-button"
+              onClick={() => {
+                setRefsOpen(false);
+                setRefsError(null);
+                textareaRef.current?.focus();
+              }}
+            >
+              取消
             </button>
           </div>
         ) : null}
@@ -1662,8 +1681,16 @@ export function ChatComposer({
                     title={canReference ? undefined : '项目文件读取未授权'}
                     onClick={() => {
                       setPlusOpen(false);
-                      setRefsOpen(true);
                       setRefsError(null);
+                      setRefsOpen((open) => {
+                        const next = !open;
+                        if (!next) {
+                          window.requestAnimationFrame(() =>
+                            textareaRef.current?.focus()
+                          );
+                        }
+                        return next;
+                      });
                     }}
                   >
                     <FileText size={15} aria-hidden="true" />
@@ -1709,8 +1736,14 @@ export function ChatComposer({
                 title={modelSummaryTitle ?? '调整当前对话的模型与思考强度'}
                 onClick={onOpenSettings}
               >
-                <span>{modelSummaryLabel ?? '模型与思考'}</span>
-                <ChevronDown size={12} aria-hidden="true" />
+                <span className="composer-model-trigger__text">
+                  {modelSummaryLabel ?? '模型与思考'}
+                </span>
+                <ChevronDown
+                  size={14}
+                  className="composer-model-trigger__caret"
+                  aria-hidden="true"
+                />
               </button>
             ) : null}
           </div>

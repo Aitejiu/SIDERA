@@ -466,7 +466,12 @@ export function WorkbenchSidebar({
         return { ...group, chats: filtered };
       })
       .filter((group) => normalizedQuery === '' || group.chats.length > 0)
-      .sort((left, right) => right.latestAt.localeCompare(left.latestAt));
+      .sort((left, right) => {
+        const leftTemporary = left.path === null;
+        const rightTemporary = right.path === null;
+        if (leftTemporary !== rightTemporary) return leftTemporary ? 1 : -1;
+        return right.latestAt.localeCompare(left.latestAt);
+      });
   }, [
     chats,
     firstMessageByChatId,
@@ -531,8 +536,8 @@ export function WorkbenchSidebar({
 
   const renderTaskMeta = (chat: ChatSummary, role: RoleSummary | undefined) => {
     const workspace = workspaceByChatId[chat.chatId];
-    const branch = chatBranchLabel(workspace);
-    const isWorktree = chatIsWorktree(workspace);
+    const branch = chatBranchLabel(chat, workspace);
+    const isWorktree = chatIsWorktree(chat, workspace);
     return (
       <span className="workbench-project-row__sub">
         {chat.currentExecutionState === 'running' ? (

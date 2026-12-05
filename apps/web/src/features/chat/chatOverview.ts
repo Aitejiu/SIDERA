@@ -28,14 +28,30 @@ export function isChatAttention(chat: ChatSummary): boolean {
   );
 }
 
+export function workspaceForChat(
+  chat: ChatSummary,
+  workspace: ChatWorkspaceSummary | undefined
+): ChatWorkspaceSummary | undefined {
+  if (workspace === undefined) return undefined;
+  if (workspace.chatId !== chat.chatId) return undefined;
+  if (chat.directory === undefined) return undefined;
+  if (workspace.workspaceDirectory !== chat.directory) return undefined;
+  return workspace;
+}
+
+export function chatWorkspaceKey(chat: ChatSummary): string | null {
+  return chat.directory === undefined ? null : `${chat.chatId}\0${chat.directory}`;
+}
+
 export function chatProjectPath(
   chat: ChatSummary,
   workspace?: ChatWorkspaceSummary
 ): string | null {
-  const repoRoot = workspace?.git?.repoRoot;
+  const matched = workspaceForChat(chat, workspace);
+  const repoRoot = matched?.git?.repoRoot;
   if (typeof repoRoot === 'string' && repoRoot !== '') return repoRoot;
-  if (typeof workspace?.workspaceDirectory === 'string' && workspace.workspaceDirectory !== '') {
-    return workspace.workspaceDirectory;
+  if (typeof matched?.workspaceDirectory === 'string' && matched.workspaceDirectory !== '') {
+    return matched.workspaceDirectory;
   }
   return chat.directory !== undefined && chat.directory !== '' ? chat.directory : null;
 }
@@ -76,17 +92,22 @@ export function chatStatusLabel(chat: ChatSummary): string {
 }
 
 export function chatBranchLabel(
+  chat: ChatSummary,
   workspace: ChatWorkspaceSummary | undefined
 ): string | null {
-  if (workspace?.git === null || workspace?.git === undefined) return null;
-  const branch = workspace.git.branch;
+  const matched = workspaceForChat(chat, workspace);
+  if (matched?.git === null || matched?.git === undefined) return null;
+  const branch = matched.git.branch;
   if (branch !== null && branch !== '') return branch;
-  if (workspace.git.detached && workspace.git.headShortSha !== null) {
-    return `HEAD@${workspace.git.headShortSha}`;
+  if (matched.git.detached && matched.git.headShortSha !== null) {
+    return `HEAD@${matched.git.headShortSha}`;
   }
   return null;
 }
 
-export function chatIsWorktree(workspace: ChatWorkspaceSummary | undefined): boolean {
-  return workspace?.git?.isWorktree === true;
+export function chatIsWorktree(
+  chat: ChatSummary,
+  workspace: ChatWorkspaceSummary | undefined
+): boolean {
+  return workspaceForChat(chat, workspace)?.git?.isWorktree === true;
 }

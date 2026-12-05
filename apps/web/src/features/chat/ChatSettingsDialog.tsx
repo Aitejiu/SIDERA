@@ -124,12 +124,18 @@ export function ChatSettingsDialog({
     if (busy) dialogRef.current?.focus();
   }, [busy]);
 
+  const effectiveProviderId = modelFollow
+    ? roleModel?.providerId ?? ''
+    : providerId;
+  const effectiveModelId = modelFollow ? roleModel?.modelId ?? '' : modelId;
   const selectedNativeModel = useMemo(
     () =>
       nativeModels.find(
-        (model) => model.providerId === providerId && model.modelId === modelId
+        (model) =>
+          model.providerId === effectiveProviderId &&
+          model.modelId === effectiveModelId
       ),
-    [modelId, nativeModels, providerId]
+    [effectiveModelId, effectiveProviderId, nativeModels]
   );
 
   const thinkingOptions = useMemo(() => {
@@ -140,10 +146,8 @@ export function ChatSettingsDialog({
     if (selectedNativeModel?.defaultEffort !== undefined) {
       options.add(selectedNativeModel.defaultEffort);
     }
-    if (thinkingVariant.trim() !== '') options.add(thinkingVariant.trim());
-    if (roleThinking?.variant !== undefined) options.add(roleThinking.variant);
     return [...options];
-  }, [roleThinking?.variant, selectedNativeModel, thinkingVariant]);
+  }, [selectedNativeModel]);
 
   const filteredModels = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -173,11 +177,40 @@ export function ChatSettingsDialog({
       thinkingVariant.trim() !==
         (initialThinking?.variant ?? roleThinking?.variant ?? ''));
 
+  const legalThinkingFor = (model: RuntimeNativeModel | undefined): string | undefined => {
+    if (model === undefined) return undefined;
+    const supported = new Set(model.efforts ?? []);
+    if (model.defaultEffort !== undefined) supported.add(model.defaultEffort);
+    const current = thinkingFollow ? roleThinking?.variant ?? '' : thinkingVariant;
+    if (current === '' || supported.has(current)) return undefined;
+    return model.defaultEffort ?? model.efforts?.[0];
+  };
+
   const chooseModel = (model: RuntimeNativeModel) => {
     setModelFollow(false);
     setProviderId(model.providerId);
     setModelId(model.modelId);
     setVariant('');
+    const replacement = legalThinkingFor(model);
+    if (replacement !== undefined) {
+      setThinkingFollow(false);
+      setThinkingVariant(replacement);
+    }
+    setError(null);
+  };
+
+  const chooseFollowModel = () => {
+    setModelFollow(true);
+    const roleNative = nativeModels.find(
+      (model) =>
+        model.providerId === roleModel?.providerId &&
+        model.modelId === roleModel?.modelId
+    );
+    const replacement = legalThinkingFor(roleNative);
+    if (replacement !== undefined) {
+      setThinkingFollow(false);
+      setThinkingVariant(replacement);
+    }
     setError(null);
   };
 
@@ -318,7 +351,7 @@ export function ChatSettingsDialog({
                 className={`settings-model-follow${modelFollow ? ' is-selected' : ''}`}
                 aria-pressed={modelFollow}
                 disabled={busy}
-                onClick={() => setModelFollow(true)}
+                onClick={chooseFollowModel}
               >
                 <span>
                   <strong>跟随角色 / 运行配置</strong>

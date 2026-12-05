@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { serializeObjectTabs } from '../src/app/workspaceObjectTabs.js';
 
 import type {
   ChatSummary,
@@ -14,6 +16,7 @@ import type {
   RuntimeNativeModel
 } from '../src/features/chat/types.js';
 import {
+  chatBranchLabel,
   chatProjectPath,
   deriveChatTaskTitle,
   isChatAttention,
@@ -135,6 +138,16 @@ function makeWorkspace(chatId: string, directory: string): ChatWorkspaceSummary 
   };
 }
 
+function seedOpenRoleTab() {
+  window.sessionStorage.setItem(
+    'workbench.workspace-tabs.v2',
+    serializeObjectTabs({
+      tabs: [{ kind: 'role', id: ROLE_ID, title: '产品工程师' }],
+      activeKey: null
+    })
+  );
+}
+
 function makeComposer(overrides: { onChange?: (value: string) => void } = {}) {
   return (
     <ChatComposer
@@ -217,6 +230,12 @@ describe('UXR1-M1 chat overview helpers', () => {
   it('groups by repoRoot, derives task titles from the first user message, and distinguishes activity', () => {
     const chat = makeChat();
     expect(chatProjectPath(chat, makeWorkspace(CHAT_ID, WORKTREE))).toBe(REPO);
+    expect(
+      chatProjectPath(chat, { ...makeWorkspace(CHAT_ID, '/stale/directory') })
+    ).toBe(WORKTREE);
+    expect(
+      chatBranchLabel(chat, { ...makeWorkspace(CHAT_ID, '/stale/directory') })
+    ).toBeNull();
     expect(projectNameFromPath(REPO)).toBe('workbench');
     expect(
       deriveChatTaskTitle(chat, role.name, '实现项目分组的自动任务标题并展示真实分支与 worktree 标记')
@@ -238,6 +257,12 @@ describe('UXR1-M1 project tasks and background activity', () => {
         title: '明确保留的任务名',
         directory: '/Users/local/repos/second',
         updatedAt: '2026-12-04T00:00:00.000Z'
+      }),
+      makeChat({
+        chatId: '44444444-4444-4444-8444-444444444444',
+        title: '最新临时讨论',
+        directory: undefined,
+        updatedAt: '2026-12-06T00:00:00.000Z'
       })
     ];
     render(
@@ -272,6 +297,10 @@ describe('UXR1-M1 project tasks and background activity', () => {
     expect(screen.getByText('feat/ux-demolab-r1')).toBeVisible();
     expect(screen.getByText('worktree')).toBeVisible();
     expect(screen.getByText('明确保留的任务名')).toBeVisible();
+    const groupNames = [
+      ...document.querySelectorAll('.workbench-project-group__name')
+    ].map((element) => element.textContent);
+    expect(groupNames.at(-1)).toBe('临时对话');
 
     await user.click(screen.getByRole('button', { name: '在 workbench 新建对话' }));
     expect(onNewChatInProject).toHaveBeenCalledWith(REPO);
@@ -326,6 +355,77 @@ describe('UXR1-M1 project tasks and background activity', () => {
   });
 });
 
+describe('UXR1-M1 background polling transitions', () => {
+  it('marks a non-viewed backend run complete only after the authoritative latest input succeeds', async () => {
+    seedOpenRoleTab();
+    api.listChats.mockResolvedValue([
+      makeChat({ currentExecutionState: 'running' })
+    ]);
+    api.listInputs.mockResolvedValue([
+      {
+        inputId: '55555555-5555-4555-8555-555555555555',
+        chatId: CHAT_ID,
+        kind: 'message',
+        text: '检查后台完成状态',
+        status: 'succeeded',
+        reasonCode: 'completed',
+        queueOrder: 1,
+        revision: 1,
+        createdAt: '2026-12-05T00:00:00.000Z',
+        updatedAt: '2026-12-05T00:01:00.000Z'
+      }
+    ]);
+    const user = userEvent.setup();
+    render(<App />);
+
+    await screen.findAllByText('产品工程师');
+    await waitFor(() =>
+      expect(document.querySelector('.global-sidebar__activity.is-running')).toBeInTheDocument()
+    );
+
+    api.listChats.mockResolvedValue([makeChat({ currentExecutionState: undefined })]);
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() =>
+      expect(document.querySelector('.global-sidebar__activity.is-completed')).toBeInTheDocument()
+    );
+    await user.click(
+      screen.getByRole('button', { name: /查看后台对话活动/ })
+    );
+    const peek = await screen.findByRole('dialog', { name: '活跃对话速览' });
+    expect(within(peek).getByText(/已完成/)).toBeVisible();
+  });
+
+  it('shows the bottom-right compact notice only when a background run transitions to failure', async () => {
+    seedOpenRoleTab();
+    api.listChats.mockResolvedValue([
+      makeChat({ currentExecutionState: 'running' })
+    ]);
+    render(<App />);
+
+    await screen.findAllByText('产品工程师');
+    await waitFor(() =>
+      expect(document.querySelector('.global-sidebar__activity.is-running')).toBeInTheDocument()
+    );
+
+    api.listChats.mockResolvedValue([
+      makeChat({ currentExecutionState: 'failed' })
+    ]);
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText('执行失败，等待查看')).toBeVisible();
+    expect(screen.getByRole('button', { name: '查看' })).toBeVisible();
+  });
+});
+
 describe('UXR1-M1 single-line composer and model picker', () => {
   it('merges attachment, file reference and @ mention into one plus menu', async () => {
     const user = userEvent.setup();
@@ -339,6 +439,25 @@ describe('UXR1-M1 single-line composer and model picker', () => {
     expect(within(menu).getByRole('menuitem', { name: /引用工作区文件/ })).toBeVisible();
     await user.click(within(menu).getByRole('menuitem', { name: /提及工作区文件/ }));
     expect(onChange).toHaveBeenCalledWith('@');
+  });
+
+  it('closes the precise reference form with Escape or cancel while preserving the draft', async () => {
+    const user = userEvent.setup();
+    render(makeComposer({ value: '保留正文' }));
+    const textarea = screen.getByLabelText('给 产品工程师 发消息') as HTMLTextAreaElement;
+
+    await user.click(screen.getByRole('button', { name: '添加附件或引用' }));
+    await user.click(screen.getByRole('menuitem', { name: /引用工作区文件/ }));
+    await user.type(screen.getByLabelText('项目相对路径'), 'src/app.ts');
+    await user.keyboard('{Escape}');
+    expect(screen.queryByLabelText('项目相对路径')).toBeNull();
+    expect(textarea.value).toBe('保留正文');
+
+    await user.click(screen.getByRole('button', { name: '添加附件或引用' }));
+    await user.click(screen.getByRole('menuitem', { name: /引用工作区文件/ }));
+    await user.click(screen.getByRole('button', { name: '取消' }));
+    expect(screen.queryByLabelText('项目相对路径')).toBeNull();
+    expect(textarea.value).toBe('保留正文');
   });
 
   it('searches the real model list, selects a model and thinking effort, and supports restoring agent defaults', async () => {
@@ -405,6 +524,77 @@ describe('UXR1-M1 single-line composer and model picker', () => {
     await waitFor(() => expect(onSaved).toHaveBeenCalled());
   });
 
+  it('does not offer a thinking level that the newly selected model does not declare', async () => {
+    const user = userEvent.setup();
+    const chat = makeChat({ settings: {} });
+    render(
+      <ChatSettingsDialog
+        chat={chat}
+        role={role}
+        configs={[]}
+        nativeModels={[
+          {
+            providerId: 'opencode-go',
+            modelId: 'model-a',
+            displayName: 'Model A',
+            efforts: ['low', 'high'],
+            defaultEffort: 'low'
+          },
+          {
+            providerId: 'openai',
+            modelId: 'model-b',
+            displayName: 'Model B',
+            efforts: ['medium'],
+            defaultEffort: 'medium'
+          }
+        ]}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />
+    );
+
+    await user.click(screen.getByRole('option', { name: /Model A/ }));
+    await user.click(screen.getByRole('button', { name: 'high' }));
+    await user.click(screen.getByRole('option', { name: /Model B/ }));
+
+    expect(screen.queryByRole('button', { name: 'high' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'medium' })).toHaveAttribute(
+      'aria-pressed',
+      'true'
+    );
+  });
+
+  it('restores agent defaults and saves explicit null overrides', async () => {
+    const user = userEvent.setup();
+    const chat = makeChat({
+      settings: {
+        model: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash', variant: 'max' },
+        thinking: { variant: 'max' }
+      }
+    });
+    api.updateSettings.mockResolvedValue({ ...chat, settings: {}, revision: 2 });
+    render(
+      <ChatSettingsDialog
+        chat={chat}
+        role={role}
+        configs={[]}
+        nativeModels={[]}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: '恢复跟随智能体默认' }));
+    await user.click(screen.getByRole('button', { name: '保存设置' }));
+    await waitFor(() =>
+      expect(api.updateSettings).toHaveBeenCalledWith(CHAT_ID, {
+        expectedRevision: 1,
+        model: null,
+        thinking: null
+      })
+    );
+  });
+
   it('disables unsupported permission presets for an OpenCode-style full-access runtime', async () => {
     const user = userEvent.setup();
     render(
@@ -458,8 +648,62 @@ describe('UXR1-M1 succeeded turn and chat shell', () => {
     expect(screen.getByText('已完成')).toBeVisible();
   });
 
+  it('closes the active chat tab, shifts the remembered chat to the neighbour, and returns to neutral after the last tab', async () => {
+    const user = userEvent.setup();
+    const secondDirectory = '/Users/local/repos/second';
+    const second = makeChat({
+      chatId: OTHER_CHAT_ID,
+      title: '第二个任务',
+      directory: secondDirectory,
+      updatedAt: '2026-12-04T00:00:00.000Z'
+    });
+    api.listChats.mockResolvedValue([makeChat(), second]);
+    api.getChat.mockImplementation(async (chatId: string) =>
+      chatId === OTHER_CHAT_ID ? second : makeChat()
+    );
+    api.getChatWorkspace.mockImplementation(async (chatId: string) =>
+      chatId === OTHER_CHAT_ID
+        ? makeWorkspace(OTHER_CHAT_ID, secondDirectory)
+        : makeWorkspace(CHAT_ID, WORKTREE)
+    );
+    api.getProjectContext.mockImplementation(async (chatId: string) => ({
+      chatId,
+      authorized: true,
+      workspaceDirectory: chatId === OTHER_CHAT_ID ? secondDirectory : WORKTREE
+    }));
+    window.history.replaceState({}, '', `/chats/${CHAT_ID}`);
+    window.sessionStorage.setItem(
+      'workbench.workspace-tabs.v2',
+      serializeObjectTabs({
+        tabs: [
+          { kind: 'chat', id: CHAT_ID, title: '产品工程师' },
+          { kind: 'chat', id: OTHER_CHAT_ID, title: '第二个任务' }
+        ],
+        activeKey: `chat:${CHAT_ID}`
+      })
+    );
+    render(<App />);
+
+    await screen.findByLabelText('给 产品工程师 发消息');
+    await user.click(screen.getByRole('button', { name: '关闭 产品工程师' }));
+    await waitFor(() => expect(window.location.pathname).toBe(`/chats/${OTHER_CHAT_ID}`));
+    await user.click(await screen.findByRole('button', { name: '关闭 第二个任务' }));
+    await waitFor(() => expect(window.location.pathname).toBe('/chats'));
+
+    const primaryNav = screen.getByRole('navigation', { name: '主导航' });
+    await user.click(within(primaryNav).getByRole('button', { name: '对话' }));
+    expect(window.location.pathname).toBe('/chats');
+  });
+
   it('removes ObjectTabs on non-chat pages and returns to the remembered chat from the global sidebar', async () => {
     sessionStorage.setItem('workbench.last-active-chat.v1', CHAT_ID);
+    sessionStorage.setItem(
+      'workbench.workspace-tabs.v2',
+      serializeObjectTabs({
+        tabs: [{ kind: 'chat', id: CHAT_ID, title: '产品工程师' }],
+        activeKey: null
+      })
+    );
     const user = userEvent.setup();
     render(<App />);
 

@@ -506,7 +506,7 @@ function resolvedModelLabel(
     : '模型未核验';
 }
 
-function modelLabel(
+function modelSummaryLabel(
   chat: ChatSummary,
   role: RoleSummary | undefined,
   configs: readonly RuntimeConfigSummary[]
@@ -515,9 +515,18 @@ function modelLabel(
     (item) => item.runtimeConfigId === role?.runtimeConfigId
   );
   const model = chat.settings.model ?? role?.model ?? inherited?.model;
-  return model
-    ? `${model.modelId}${model.variant ? ` · ${model.variant}` : ''}`
-    : '模型未核验';
+  const thinking = chat.settings.thinking ?? role?.thinking ?? inherited?.thinking;
+  if (model === undefined) return '模型未核验';
+  const parts = [model.modelId];
+  if (thinking?.variant !== undefined) {
+    if (model.variant !== undefined && model.variant !== thinking.variant) {
+      parts.push(model.variant);
+    }
+    parts.push(thinking.variant);
+  } else if (model.variant !== undefined) {
+    parts.push(model.variant);
+  }
+  return parts.join(' · ');
 }
 
 function thinkingLabel(
@@ -1521,7 +1530,7 @@ function ChatMessages({
               {activeRuntime ? (
                 <span>{runtimeDisplayName(activeRuntime.kind, activeRuntime.brand)}</span>
               ) : null}
-              <span>{modelLabel(chat, role, configs)}</span>
+              <span>{modelSummaryLabel(chat, role, configs)}</span>
               <span>{thinkingLabel(chat, role, configs)}</span>
             </div>
             <p className="muted">第一条消息发送前不会启动模型。</p>
@@ -6829,30 +6838,6 @@ function ChatWorkspaceSession({
     }
   };
 
-  const selectComposerDirectory = async (rawPath: string): Promise<boolean> => {
-    if (dirSwitchBlockedReason !== null || compactingRef.current) return false;
-    const trimmed = rawPath.trim();
-    if (!trimmed.startsWith('/')) {
-      setActionError('请输入以 / 开头的本机绝对路径。');
-      return false;
-    }
-    if (data.chat.directory === trimmed) {
-      return true;
-    }
-    const cmd = formatDirectoryCommand(trimmed);
-    const parsed =
-      cmd === null
-        ? ({ kind: 'invalid', message: '路径包含非法换行或引号组合。' } as const)
-        : parseDirectoryCommandInput(cmd);
-    if (cmd === null || parsed.kind !== 'valid') {
-      setActionError(
-        parsed.kind === 'invalid' ? parsed.message : '请输入有效的本机绝对路径。'
-      );
-      return false;
-    }
-    return await send(cmd, [], { preserveDraft: true });
-  };
-
   const activeContextUsage = useMemo(
     () => activeContextUsageFromRecords(visibleRecords, data.chat.chatId),
     [visibleRecords, data.chat.chatId]
@@ -7903,7 +7888,7 @@ function ChatWorkspaceSession({
             mentionCandidates={mentionCandidates}
             mentionLoading={mentionLoading}
             onRequestMentionCandidates={ensureMentionCandidates}
-            modelSummaryLabel={`${modelLabel(data.chat, role, configs)} · ${thinkingLabel(data.chat, role, configs)}`}
+            modelSummaryLabel={modelSummaryLabel(data.chat, role, configs)}
             modelSummaryTitle={`${resolvedModelLabel(data.chat, role, configs)} · ${thinkingLabel(data.chat, role, configs)}`}
             onOpenSettings={
               roleSwitchIntent === null && !roleSwitchBusy
@@ -7911,9 +7896,6 @@ function ChatWorkspaceSession({
                 : undefined
             }
             onStartNewChat={onStartNewChat}
-            workspaceDirectory={data.chat.directory}
-            directorySwitchBlockedReason={dirSwitchBlockedReason}
-            onSelectDirectory={selectComposerDirectory}
             permissionMode={effectivePermissionMode}
             permissionModeIsOverride={permissionModeIsOverride}
             permissionSupportedModes={permissionSupportedModes}

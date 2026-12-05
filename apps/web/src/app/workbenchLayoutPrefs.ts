@@ -317,7 +317,7 @@ export function resolveWorkbenchTheme(
 export function resolveChatMeasureMax(chatWidth: WorkbenchChatWidth): string {
   switch (chatWidth) {
     case 'standard':
-      return '768px';
+      return '800px';
     case 'wide':
       return '960px';
     case 'full':
