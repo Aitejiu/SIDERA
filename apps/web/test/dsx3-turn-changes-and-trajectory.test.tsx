@@ -1938,6 +1938,184 @@ describe('DSX-3 R3 final closures', () => {
   });
 });
 
+describe('DSX-3 Post-R3 closures', () => {
+  it('POST-R3 keeps drawer menu focus cycling inside the portal and Escape closes only the submenu', async () => {
+    const onClose = vi.fn();
+    render(
+      <ChatWorkspaceDrawer
+        chatId={CHAT_ID}
+        chatDirectory="/tmp/dsx3-repo"
+        workspaceSummary={WORKSPACE_SUMMARY}
+        summaryState="ready"
+        summaryError={null}
+        open
+        isOverlay
+        activeTab="tree"
+        onTabChange={vi.fn()}
+        onRefresh={vi.fn()}
+        refreshToken={0}
+        projectRefs={[]}
+        onInsertPath={vi.fn()}
+        onAddProjectRef={vi.fn()}
+        onClose={onClose}
+      />
+    );
+    const drawer = screen.getByRole('dialog', {
+      name: '工作区文件与 Git 变更'
+    });
+    await within(drawer).findByText('src/app.ts');
+    const caret = within(drawer).getByRole('button', {
+      name: '选择打开方式'
+    });
+    fireEvent.click(caret);
+    const menu = await screen.findByRole('menu', { name: '打开方式列表' });
+    const options = within(menu).getAllByRole('menuitemradio');
+    expect(options.length).toBeGreaterThan(1);
+    await waitFor(() => expect(menu.contains(document.activeElement)).toBe(true));
+
+    options[options.length - 1]!.focus();
+    fireEvent.keyDown(options[options.length - 1]!, { key: 'Tab' });
+    expect(document.activeElement).toBe(options[0]);
+    expect(document.activeElement).not.toBe(
+      within(drawer).getByRole('button', { name: '收起工作区面板' })
+    );
+
+    options[0]!.focus();
+    fireEvent.keyDown(options[0]!, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(options[options.length - 1]);
+
+    fireEvent.keyDown(menu, { key: 'Escape' });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('menu', { name: '打开方式列表' })
+      ).not.toBeInTheDocument()
+    );
+    expect(
+      screen.getByRole('dialog', { name: '工作区文件与 Git 变更' })
+    ).toBeVisible();
+    expect(document.activeElement).toBe(caret);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('POST-R3 resolves empty terminal state/outcome consistently in trace labels and rows', () => {
+    const snapshot = (
+      executionId: string
+    ): ExecutionSnapshot => ({
+      contractVersion: 'v1',
+      executionId,
+      runtimeId: RUNTIME_ID,
+      state: 'failed',
+      requestedModel: { providerId: 'openai', modelId: 'gpt-5' },
+      lastEventSequence: 3
+    });
+    const inputs: ChatInput[] = [
+      {
+        inputId: 'in-empty-state',
+        chatId: CHAT_ID,
+        kind: 'message',
+        text: 'empty state',
+        status: 'succeeded',
+        queueOrder: 1,
+        revision: 1,
+        executionId: 'exec-empty-state',
+        createdAt: '2026-12-05T13:00:00.000Z',
+        updatedAt: '2026-12-05T13:00:01.000Z'
+      },
+      {
+        inputId: 'in-empty-outcome',
+        chatId: CHAT_ID,
+        kind: 'message',
+        text: 'empty outcome',
+        status: 'succeeded',
+        queueOrder: 2,
+        revision: 1,
+        executionId: 'exec-empty-outcome',
+        createdAt: '2026-12-05T13:00:02.000Z',
+        updatedAt: '2026-12-05T13:00:03.000Z'
+      }
+    ];
+    const records: ChatRecord[] = [
+      {
+        chatId: CHAT_ID,
+        sequence: 1,
+        kind: 'input.submitted',
+        data: { inputId: 'in-empty-state', kind: 'message' },
+        createdAt: '2026-12-05T13:00:00.000Z'
+      },
+      {
+        chatId: CHAT_ID,
+        sequence: 2,
+        kind: 'execution.started',
+        executionId: 'exec-empty-state',
+        data: { inputId: 'in-empty-state', executionId: 'exec-empty-state' },
+        createdAt: '2026-12-05T13:00:00.500Z'
+      },
+      {
+        chatId: CHAT_ID,
+        sequence: 3,
+        kind: 'terminal',
+        executionId: 'exec-empty-state',
+        data: { inputId: 'in-empty-state', state: '', outcome: 'failed' },
+        createdAt: '2026-12-05T13:00:01.000Z'
+      },
+      {
+        chatId: CHAT_ID,
+        sequence: 4,
+        kind: 'input.submitted',
+        data: { inputId: 'in-empty-outcome', kind: 'message' },
+        createdAt: '2026-12-05T13:00:02.000Z'
+      },
+      {
+        chatId: CHAT_ID,
+        sequence: 5,
+        kind: 'execution.started',
+        executionId: 'exec-empty-outcome',
+        data: { inputId: 'in-empty-outcome', executionId: 'exec-empty-outcome' },
+        createdAt: '2026-12-05T13:00:02.500Z'
+      },
+      {
+        chatId: CHAT_ID,
+        sequence: 6,
+        kind: 'terminal',
+        executionId: 'exec-empty-outcome',
+        data: { inputId: 'in-empty-outcome', state: 'failed', outcome: '' },
+        createdAt: '2026-12-05T13:00:03.000Z'
+      }
+    ];
+    const timeline = buildChatTimeline(inputs, records);
+    render(
+      <ChatTrajectoryView
+        chatId={CHAT_ID}
+        roleName="前端架构师"
+        directory="/tmp/dsx3-repo"
+        hasWorkspaceDirectory
+        turns={timeline.turns}
+        records={records}
+        executionModels={{
+          'exec-empty-state': snapshot('exec-empty-state'),
+          'exec-empty-outcome': snapshot('exec-empty-outcome')
+        }}
+        onOpenDiffInDrawer={vi.fn()}
+      />
+    );
+    const ledger = screen.getByRole('region', { name: '分轮次事件台账' });
+    const terminalRows = within(ledger).getAllByRole('button', {
+      name: /执行终止：failed/
+    });
+    expect(terminalRows).toHaveLength(2);
+    for (const row of terminalRows) {
+      expect(row).toHaveTextContent('失败');
+      expect(row).not.toHaveTextContent('进行中');
+    }
+    expect(
+      within(ledger).getByRole('button', { name: /第 1 轮/ })
+    ).toHaveTextContent('失败');
+    expect(
+      within(ledger).getByRole('button', { name: /第 2 轮/ })
+    ).toHaveTextContent('失败');
+  });
+});
+
 describe('DSX-3 ChatWorkspace end-to-end integration (zero extra fetches on 对话 | 轨迹)', () => {
   it('mounts collapsed TurnChangesCard, switches 对话 | 轨迹 with zero model re-fetches, preserves draft, and opens drawer diff tab', async () => {
     const { inputs, records, executionModels } = makeSampleRecords();

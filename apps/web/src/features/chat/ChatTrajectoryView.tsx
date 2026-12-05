@@ -239,6 +239,10 @@ function asRecord(value: unknown): Readonly<Record<string, unknown>> | null {
     : null;
 }
 
+function nonEmptyText(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
+}
+
 function isoTimestamp(value: unknown): string | null {
   if (typeof value !== 'string' || value.trim() === '') return null;
   return Number.isFinite(Date.parse(value)) ? value : null;
@@ -320,13 +324,7 @@ function terminalStateFromRecords(records: readonly ChatRecord[]): string | null
     const record = records[index]!;
     if (record.kind !== 'terminal') continue;
     const data = asRecord(record.data);
-    if (typeof data?.state === 'string' && data.state.trim() !== '') {
-      return data.state;
-    }
-    if (typeof data?.outcome === 'string' && data.outcome.trim() !== '') {
-      return data.outcome;
-    }
-    return null;
+    return nonEmptyText(data?.outcome) ?? nonEmptyText(data?.state) ?? null;
   }
   return null;
 }
@@ -726,11 +724,9 @@ export function ChatTrajectoryView({
             const rawRecord = recordBySequence.get(event.order);
             const rawData = asRecord(rawRecord?.data);
             const rawState =
-              typeof rawData?.state === 'string'
-                ? rawData.state
-                : typeof rawData?.outcome === 'string'
-                  ? rawData.outcome
-                  : terminalOutcome;
+              nonEmptyText(rawData?.outcome) ??
+              nonEmptyText(rawData?.state) ??
+              terminalOutcome;
             const systemStatus =
               event.kind === 'terminal'
                 ? mapTurnOutcomeStatus(rawState, '')

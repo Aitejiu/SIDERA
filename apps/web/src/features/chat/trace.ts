@@ -120,6 +120,10 @@ function text(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
+function nonEmptyText(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
+}
+
 function finiteNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
@@ -555,7 +559,8 @@ function buildEvents(executionId: string, records: readonly ChatRecord[]): {
     if (record.kind.startsWith('tool.')) continue;
     if (record.kind === 'usage') continue;
     if (record.kind === 'terminal') {
-      const outcome = text(data.outcome) ?? text(data.state) ?? null;
+      const outcome =
+        nonEmptyText(data.outcome) ?? nonEmptyText(data.state) ?? null;
       terminalOutcome = outcome;
       events.push({
         key: `event:${executionId}:${order}:terminal`,

@@ -955,6 +955,9 @@ export function ChatWorkspaceDrawer({
         {...(isOverlay ? { role: 'dialog', 'aria-modal': true } : {})}
         tabIndex={-1}
         onKeyDown={(event) => {
+          if (event.defaultPrevented) return;
+          const activeInMenu = document.activeElement as HTMLElement | null;
+          if (activeInMenu?.closest?.('[data-open-in-app-menu="true"]')) return;
           if (event.key === 'Escape') {
             event.preventDefault();
             event.stopPropagation();

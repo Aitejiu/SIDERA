@@ -365,6 +365,13 @@ export function OpenInAppButton({
           aria-label="打开方式列表"
           style={{ ...popoverStyle, zIndex: 150 }}
           onKeyDown={(event) => {
+            if (event.key === 'Escape') {
+              event.preventDefault();
+              event.stopPropagation();
+              setMenuOpen(false);
+              caretBtnRef.current?.focus();
+              return;
+            }
             const options = [
               ...(menuRef.current?.querySelectorAll<HTMLButtonElement>(
                 '[role="menuitemradio"]:not([disabled])'
@@ -373,6 +380,7 @@ export function OpenInAppButton({
             if (options.length === 0) return;
             if (event.key === 'Tab') {
               event.preventDefault();
+              event.stopPropagation();
               const active = document.activeElement as HTMLButtonElement | null;
               const index = active === null ? -1 : options.indexOf(active);
               const nextIndex = event.shiftKey
@@ -387,6 +395,7 @@ export function OpenInAppButton({
             }
             if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
             event.preventDefault();
+            event.stopPropagation();
             const active = document.activeElement as HTMLButtonElement | null;
             const index = active === null ? -1 : options.indexOf(active);
             const nextIndex =
@@ -413,7 +422,6 @@ export function OpenInAppButton({
                 onClick={() => {
                   if (!app.available || opening) return;
                   writeStoredAppChoice(app.id);
-                  setMenuOpen(false);
                   primaryBtnRef.current?.focus();
                   void executeOpen(app);
                 }}
