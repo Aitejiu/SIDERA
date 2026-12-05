@@ -356,6 +356,7 @@ export function ChatComposer({
               : hasSendPayload);
   const canSendOrdinary =
     baseSendable &&
+    !skillBlocked &&
     commandLike &&
     onSendOrdinary !== undefined;
   const canInterrupt =
@@ -658,7 +659,7 @@ export function ChatComposer({
   };
 
   const submitOrdinary = async () => {
-    if (!canSendOrdinary || onSendOrdinary === undefined) return;
+    if (!canSendOrdinary || skillBlocked || onSendOrdinary === undefined) return;
     await onSendOrdinary(value, projectRefs);
   };
 

@@ -111,6 +111,7 @@ const CHAT_ID_LEGACY = '33333333-3333-4333-8333-333333333333';
 const CHAT_ID_R3_SKILL = '44444444-4444-4444-8444-444444444444';
 const CHAT_ID_R3_REFRESH = '55555555-5555-4555-8555-555555555555';
 const CHAT_ID_R3_NOSKILL = '66666666-6666-4666-8666-666666666666';
+const CHAT_ID_R3_ORDINARY = '77777777-7777-4777-8777-777777777777';
 
 const SAFE_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>';
@@ -1836,5 +1837,89 @@ describe('WBX-2 R3 final blocker closures (WBX2-R2-01, WBX2-R2-02)', () => {
       expect(chatApiMock.getChatWorkspaceTree).toHaveBeenCalledTimes(2);
       expect(screen.getByRole('option', { name: /app-fresh-tree-only\.ts/ })).toBeVisible();
     });
+  });
+});
+
+describe('WBX-2 Post-R3 single-point closure (WBX2-R3-01)', () => {
+  it('WBX2-R3-01: disables "作为普通消息发送" and blocks submitOrdinary while persisted activeSkill verification is pending, then enables after verification succeeds', async () => {
+    const ordinaryChat = makeChat({ chatId: CHAT_ID_R3_ORDINARY });
+    setupDefaultChatMocks(ordinaryChat);
+    sessionStorage.setItem(
+      `workbench.chat-draft.v1:${CHAT_ID_R3_ORDINARY}`,
+      JSON.stringify({
+        text: '/unknowncmd',
+        activeSkill: 'code-review',
+        revision: 1,
+        projectRefs: [],
+        attachments: []
+      })
+    );
+
+    let resolveSkillPackage!: (pkg: {
+      manifest: {
+        format: string;
+        root: string;
+        files: Array<{ path: string; size: number; sha256: string }>;
+        totalBytes: number;
+        packageHash: string;
+      };
+      files: Array<{ path: string; encoding: string; content: string }>;
+    }) => void;
+    chatApiMock.getSkillPackage.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSkillPackage = resolve;
+        })
+    );
+
+    render(
+      <ChatWorkspace
+        chat={ordinaryChat}
+        role={BASE_ROLE}
+        roles={[BASE_ROLE]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        resources={[SKILL_RESOURCE]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+
+    await waitFor(() => expect(resolveSkillPackage).toBeDefined());
+    const textarea = screen.getByLabelText('给 核心工程师 发消息') as HTMLTextAreaElement;
+    expect(textarea.value).toBe('/unknowncmd');
+    expect(screen.getByRole('button', { name: '移除技能 code-review' })).toBeVisible();
+
+    // Ordinary send button for unknown '/' command MUST stay disabled while skillBlocked
+    const ordinaryBtn = screen.getByRole('button', { name: '作为普通消息发送' });
+    expect(ordinaryBtn).toBeDisabled();
+    fireEvent.click(ordinaryBtn);
+    expect(chatApiMock.submitInput).not.toHaveBeenCalled();
+    expect(textarea.value).toBe('/unknowncmd');
+    expect(screen.getByRole('button', { name: '移除技能 code-review' })).toBeVisible();
+    expect(loadChatDraft(CHAT_ID_R3_ORDINARY).activeSkill).toBe('code-review');
+
+    // Once mounted skill verification completes cleanly, ordinary fallback becomes enabled again
+    resolveSkillPackage({
+      manifest: {
+        format: 'workbench-skill-v1',
+        root: 'SKILL.md',
+        files: [{ path: 'SKILL.md', size: 64, sha256: 'abc' }],
+        totalBytes: 64,
+        packageHash: 'pkg-wbx2'
+      },
+      files: [
+        {
+          path: 'SKILL.md',
+          encoding: 'utf8',
+          content: '---\nname: code-review\ndescription: "只读代码与规范审查"\n---\n'
+        }
+      ]
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '作为普通消息发送' })).toBeEnabled();
+    });
+    expect(chatApiMock.submitInput).not.toHaveBeenCalled();
   });
 });
