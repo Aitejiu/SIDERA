@@ -293,7 +293,7 @@
 }
 
 .chat-table-dialog::backdrop {
-  background: rgb(9 9 11 / 22%);
+  background: var(--backdrop);
 }
 
 .chat-table-dialog__heading {
@@ -458,8 +458,8 @@
   display: grid;
   gap: 8px;
   width: 100%;
-  max-width: 896px;
-  margin: 0 auto 20px;
+  max-width: min(var(--chat-measure-max, 768px), 100%);
+  margin: 0 0 20px;
 }
 
 .context-boundary {

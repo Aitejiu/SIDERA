@@ -1,0 +1,633 @@
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
+import {
+  AlertCircle,
+  Bot,
+  Boxes,
+  ChevronDown,
+  ChevronRight,
+  Cpu,
+  KeyRound,
+  MessageSquare,
+  PanelLeftClose,
+  Pause,
+  Plus,
+  Search,
+  Settings,
+  SlidersHorizontal,
+  X
+} from 'lucide-react';
+
+import type { SidebarSection } from './Sidebar.js';
+import type { WorkbenchSidebarGrouping } from './workbenchLayoutPrefs.js';
+import type {
+  ChatSummary,
+  RoleSummary,
+  RuntimeConfigSummary,
+  RuntimeInstallation
+} from '../features/chat/types.js';
+import { RuntimeBrandIcon } from '../features/runtimes/RuntimeBrandIcon.js';
+
+export interface WorkbenchSidebarProps {
+  readonly active: SidebarSection;
+  readonly chats?: readonly ChatSummary[];
+  readonly activeChatId?: string | null;
+  readonly roles?: readonly RoleSummary[];
+  readonly configs?: readonly RuntimeConfigSummary[];
+  readonly runtimes?: readonly RuntimeInstallation[];
+  readonly loadingChats?: boolean;
+  readonly chatError?: string | null;
+  readonly grouping?: WorkbenchSidebarGrouping;
+  readonly onGroupingChange?: (next: WorkbenchSidebarGrouping) => void;
+  readonly onNewChat?: () => void;
+  readonly onOpenChats: () => void;
+  readonly onOpenRoles: () => void;
+  readonly onOpenSkills: () => void;
+  readonly onOpenRuntimes: () => void;
+  readonly onOpenConnections: () => void;
+  readonly onSelectChat?: (chat: ChatSummary) => void;
+  readonly onChatWithRole?: (roleId: string) => void;
+  readonly onOpenRoleSettings?: (roleId: string) => void;
+  readonly onRetryChats?: () => void;
+  readonly onCollapse?: () => void;
+  readonly onToggleAppearance?: () => void;
+  readonly appearanceOpen?: boolean;
+  readonly appearanceButtonRef?: RefObject<HTMLButtonElement | null>;
+  readonly isDrawer?: boolean;
+  readonly showSessionTree?: boolean;
+}
+
+function updatedLabel(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  const now = new Date();
+  if (date.toDateString() === now.toDateString()) {
+    return new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' }).format(date);
+  }
+  return new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' }).format(date);
+}
+
+function shortDirectoryName(directory: string | undefined): string | null {
+  if (!directory) return null;
+  const trimmed = directory.replace(/[\\/]+$/, '');
+  if (trimmed === '') return '/';
+  const sepIndex = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  return sepIndex >= 0 ? trimmed.slice(sepIndex + 1) : trimmed;
+}
+
+function navButtonClass(active: boolean): string {
+  return `workbench-nav__item${active ? ' is-active' : ''}`;
+}
+
+export function WorkbenchSidebar({
+  active,
+  chats = [],
+  activeChatId = null,
+  roles = [],
+  configs = [],
+  runtimes = [],
+  loadingChats = false,
+  chatError = null,
+  grouping = 'by-agent',
+  onGroupingChange,
+  onNewChat,
+  onOpenChats,
+  onOpenRoles,
+  onOpenSkills,
+  onOpenRuntimes,
+  onOpenConnections,
+  onSelectChat,
+  onChatWithRole,
+  onOpenRoleSettings,
+  onRetryChats,
+  onCollapse,
+  onToggleAppearance,
+  appearanceOpen = false,
+  appearanceButtonRef,
+  isDrawer = false,
+  showSessionTree = true
+}: WorkbenchSidebarProps) {
+  const asideRef = useRef<HTMLElement>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [collapsedRoleIds, setCollapsedRoleIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [otherCollapsed, setOtherCollapsed] = useState(false);
+
+  useEffect(() => {
+    if (!isDrawer) return;
+    const container = asideRef.current;
+    if (!container) return;
+    const first = container.querySelector<HTMLElement>(
+      'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    );
+    (first ?? container).focus();
+  }, [isDrawer]);
+
+  const chatsActive = active === 'chats' || active === 'terminals';
+  const runtimesActive = active === 'runtimes' || active === 'runtime-configs';
+
+  const roleById = useMemo(
+    () => new Map(roles.map((role) => [role.roleId, role])),
+    [roles]
+  );
+
+  const configById = useMemo(
+    () => new Map(configs.map((config) => [config.runtimeConfigId, config])),
+    [configs]
+  );
+
+  const runtimeById = useMemo(
+    () => new Map(runtimes.map((runtime) => [runtime.runtimeId, runtime])),
+    [runtimes]
+  );
+
+  const resolveRuntimeForRole = (role: RoleSummary | undefined): RuntimeInstallation | undefined => {
+    if (!role?.runtimeConfigId) return undefined;
+    const config = configById.get(role.runtimeConfigId);
+    if (!config?.runtimeId) return undefined;
+    return runtimeById.get(config.runtimeId);
+  };
+
+  const activeRoles = useMemo(
+    () => roles.filter((role) => !role.archived),
+    [roles]
+  );
+
+  const activeRoleIdSet = useMemo(
+    () => new Set(activeRoles.map((role) => role.roleId)),
+    [activeRoles]
+  );
+
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+
+  const matchesChat = (chat: ChatSummary, role: RoleSummary | undefined): boolean => {
+    if (normalizedQuery === '') return true;
+    if ((chat.title || '未命名聊天').toLowerCase().includes(normalizedQuery)) return true;
+    if ((chat.directory ?? '').toLowerCase().includes(normalizedQuery)) return true;
+    if ((role?.name ?? '').toLowerCase().includes(normalizedQuery)) return true;
+    return false;
+  };
+
+  const agentGroups = useMemo(() => {
+    const byRole = new Map<string, ChatSummary[]>();
+    const other: ChatSummary[] = [];
+    for (const chat of chats) {
+      if (activeRoleIdSet.has(chat.roleId)) {
+        const list = byRole.get(chat.roleId);
+        if (list) list.push(chat);
+        else byRole.set(chat.roleId, [chat]);
+      } else {
+        other.push(chat);
+      }
+    }
+
+    const groups = activeRoles
+      .map((role) => {
+        const allChats = byRole.get(role.roleId) ?? [];
+        const roleMatches =
+          normalizedQuery === '' ||
+          role.name.toLowerCase().includes(normalizedQuery) ||
+          role.description.toLowerCase().includes(normalizedQuery);
+        const filteredChats =
+          normalizedQuery === ''
+            ? allChats
+            : allChats.filter((chat) => matchesChat(chat, role));
+        return {
+          role,
+          chats: roleMatches && filteredChats.length === 0 && normalizedQuery !== '' ? allChats : filteredChats,
+          visible: roleMatches || filteredChats.length > 0
+        };
+      })
+      .filter((group) => group.visible);
+
+    const filteredOther =
+      normalizedQuery === ''
+        ? other
+        : other.filter((chat) => matchesChat(chat, roleById.get(chat.roleId)));
+
+    return { groups, otherChats: filteredOther };
+  }, [activeRoleIdSet, activeRoles, chats, normalizedQuery, roleById]);
+
+  const recentChats = useMemo(() => {
+    if (normalizedQuery === '') return chats;
+    return chats.filter((chat) => matchesChat(chat, roleById.get(chat.roleId)));
+  }, [chats, normalizedQuery, roleById]);
+
+  const toggleRoleCollapse = (roleId: string) => {
+    setCollapsedRoleIds((current) => {
+      const next = new Set(current);
+      if (next.has(roleId)) next.delete(roleId);
+      else next.add(roleId);
+      return next;
+    });
+  };
+
+  const handleAsideKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (isDrawer && event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      onCollapse?.();
+    }
+  };
+
+  const renderRuntimeAvatar = (role: RoleSummary | undefined, size: number) => {
+    const runtime = resolveRuntimeForRole(role);
+    if (runtime) {
+      return <RuntimeBrandIcon kind={runtime.kind} brand={runtime.brand} size={size} />;
+    }
+    return (
+      <span
+        className="workbench-agent-fallback-icon"
+        style={{ width: size + 8, height: size + 8 }}
+        aria-hidden="true"
+      >
+        <Bot size={Math.max(12, size - 1)} />
+      </span>
+    );
+  };
+
+  const renderChatRow = (chat: ChatSummary, role: RoleSummary | undefined, variant: 'tree' | 'recent') => {
+    const isActive = chat.chatId === activeChatId;
+    const dirLabel = shortDirectoryName(chat.directory);
+    const title = chat.title || '未命名聊天';
+
+    if (variant === 'tree') {
+      return (
+        <button
+          key={chat.chatId}
+          type="button"
+          className={`workbench-session-row${isActive ? ' is-active' : ''}`}
+          aria-current={isActive ? 'page' : undefined}
+          onClick={() => onSelectChat?.(chat)}
+          title={chat.directory ? `${title} · ${chat.directory}` : title}
+        >
+          <span className="workbench-session-row__status">
+            {chat.currentExecutionState === 'running' ? (
+              <span className="workbench-session-dot" aria-label="生成中" />
+            ) : chat.queuePaused ? (
+              <Pause size={11} aria-label="队列已暂停" />
+            ) : null}
+          </span>
+          <span className="workbench-session-row__title">{title}</span>
+          {dirLabel ? (
+            <span className="workbench-session-row__dir">{dirLabel}</span>
+          ) : null}
+          <time className="workbench-session-row__time tabular-nums" dateTime={chat.updatedAt}>
+            {updatedLabel(chat.updatedAt)}
+          </time>
+        </button>
+      );
+    }
+
+    return (
+      <button
+        key={chat.chatId}
+        type="button"
+        className={`workbench-recent-row${isActive ? ' is-active' : ''}`}
+        aria-current={isActive ? 'page' : undefined}
+        onClick={() => onSelectChat?.(chat)}
+        title={chat.directory ? `${title} · ${chat.directory}` : title}
+      >
+        {renderRuntimeAvatar(role, 14)}
+        <span className="workbench-recent-row__body">
+          <span className="workbench-recent-row__top">
+            <strong>{title}</strong>
+            <time className="tabular-nums" dateTime={chat.updatedAt}>
+              {updatedLabel(chat.updatedAt)}
+            </time>
+          </span>
+          <span className="workbench-recent-row__sub">
+            {chat.currentExecutionState === 'running' ? (
+              <span className="workbench-session-dot" aria-label="生成中" />
+            ) : chat.queuePaused ? (
+              <Pause size={11} aria-label="队列已暂停" />
+            ) : null}
+            <span>{role?.name ?? '未识别智能体'}</span>
+            {dirLabel ? <span className="workbench-recent-row__dir">{dirLabel}</span> : null}
+          </span>
+        </span>
+      </button>
+    );
+  };
+
+  return (
+    <aside
+      ref={asideRef}
+      id="workbench-sidebar"
+      tabIndex={isDrawer ? -1 : undefined}
+      className={`workbench-sidebar${isDrawer ? ' workbench-sidebar--drawer' : ''}`}
+      aria-label={isDrawer ? '工作台导航与会话' : '主导航'}
+      {...(isDrawer ? { role: 'dialog', 'aria-modal': true } : {})}
+      onKeyDown={handleAsideKeyDown}
+    >
+      <div className="workbench-sidebar__header">
+        <div className="workbench-sidebar__brand">
+          <span className="workbench-sidebar__mark" aria-hidden="true">
+            AW
+          </span>
+          <div className="workbench-sidebar__brand-text">
+            <strong className="workbench-sidebar__name">Agent Workbench</strong>
+            <span className="workbench-sidebar__status">本地工作台</span>
+          </div>
+        </div>
+        <div className="workbench-sidebar__header-actions">
+          {onNewChat ? (
+            <button
+              type="button"
+              className="workbench-sidebar__icon-btn workbench-sidebar__icon-btn--primary"
+              aria-label="新建对话"
+              title="新建对话"
+              onClick={onNewChat}
+            >
+              <Plus size={14} aria-hidden="true" />
+            </button>
+          ) : null}
+          {onToggleAppearance ? (
+            <button
+              ref={appearanceButtonRef}
+              type="button"
+              className={`workbench-sidebar__icon-btn${appearanceOpen ? ' is-open' : ''}`}
+              aria-label="外观与布局"
+              aria-expanded={appearanceOpen}
+              aria-haspopup="dialog"
+              title="外观与布局"
+              onClick={onToggleAppearance}
+            >
+              <SlidersHorizontal size={14} aria-hidden="true" />
+            </button>
+          ) : null}
+          {onCollapse ? (
+            <button
+              type="button"
+              className="workbench-sidebar__icon-btn"
+              aria-label="折叠左侧栏"
+              title="折叠左侧栏 (⌘B)"
+              onClick={onCollapse}
+            >
+              <PanelLeftClose size={14} aria-hidden="true" />
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      <nav className="workbench-nav" aria-label="工作台导航">
+        <button
+          type="button"
+          className={navButtonClass(chatsActive)}
+          aria-current={chatsActive ? 'page' : undefined}
+          onClick={onOpenChats}
+        >
+          <MessageSquare size={14} aria-hidden="true" />
+          <span>对话</span>
+        </button>
+
+        <button
+          type="button"
+          className={navButtonClass(active === 'roles')}
+          aria-current={active === 'roles' ? 'page' : undefined}
+          onClick={onOpenRoles}
+        >
+          <Bot size={14} aria-hidden="true" />
+          <span>智能体</span>
+        </button>
+
+        <button
+          type="button"
+          className={navButtonClass(runtimesActive)}
+          aria-current={runtimesActive ? 'page' : undefined}
+          onClick={onOpenRuntimes}
+        >
+          <Cpu size={14} aria-hidden="true" />
+          <span>运行时</span>
+        </button>
+
+        <button
+          type="button"
+          className={navButtonClass(active === 'connections')}
+          aria-current={active === 'connections' ? 'page' : undefined}
+          onClick={onOpenConnections}
+        >
+          <KeyRound size={14} aria-hidden="true" />
+          <span>连接与凭据</span>
+        </button>
+
+        <button
+          type="button"
+          className={navButtonClass(active === 'skills')}
+          aria-current={active === 'skills' ? 'page' : undefined}
+          onClick={onOpenSkills}
+        >
+          <Boxes size={14} aria-hidden="true" />
+          <span>技能库</span>
+        </button>
+      </nav>
+
+      {showSessionTree ? (
+        <>
+          <div className="workbench-sidebar__controls">
+            <label className="workbench-sidebar__search">
+              <Search size={13} aria-hidden="true" />
+              <input
+                type="search"
+                aria-label="搜索智能体或对话"
+                placeholder="搜索智能体或对话…"
+                value={searchQuery}
+                onChange={(event) => setSearchQuery(event.target.value)}
+              />
+              {searchQuery !== '' ? (
+                <button
+                  type="button"
+                  className="workbench-sidebar__clear-search"
+                  aria-label="清空搜索"
+                  onClick={() => setSearchQuery('')}
+                >
+                  <X size={12} aria-hidden="true" />
+                </button>
+              ) : null}
+            </label>
+
+            <div className="workbench-sidebar__grouping-bar">
+              <div
+                className="workbench-sidebar__segment"
+                role="group"
+                aria-label="会话分组方式"
+              >
+                <button
+                  type="button"
+                  aria-pressed={grouping === 'by-agent'}
+                  onClick={() => onGroupingChange?.('by-agent')}
+                >
+                  按智能体
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={grouping === 'recent'}
+                  onClick={() => onGroupingChange?.('recent')}
+                >
+                  按最近
+                </button>
+              </div>
+              <span className="workbench-sidebar__counts tabular-nums">
+                {activeRoles.length} · {chats.length}
+              </span>
+            </div>
+          </div>
+
+          <div className="workbench-sidebar__scroll">
+            {loadingChats && chats.length === 0 ? (
+              <p className="workbench-sidebar__state">正在读取对话…</p>
+            ) : null}
+
+            {!loadingChats && chatError ? (
+              <div className="workbench-sidebar__state workbench-sidebar__state--error" role="alert">
+                <AlertCircle size={15} aria-hidden="true" />
+                <p>{chatError}</p>
+                {onRetryChats ? (
+                  <button type="button" className="quiet-button" onClick={onRetryChats}>
+                    重试
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+
+            {!loadingChats && !chatError && grouping === 'by-agent' ? (
+              agentGroups.groups.length === 0 && agentGroups.otherChats.length === 0 ? (
+                <div className="workbench-sidebar__state">
+                  <p>{normalizedQuery !== '' ? '未找到匹配的智能体或对话。' : '还没有活跃智能体或对话。'}</p>
+                  {normalizedQuery === '' && onNewChat ? (
+                    <button type="button" className="quiet-button" onClick={onNewChat}>
+                      新建对话
+                    </button>
+                  ) : null}
+                </div>
+              ) : (
+                <div className="workbench-agent-tree">
+                  {agentGroups.groups.map(({ role, chats: roleChats }) => {
+                    const expanded = normalizedQuery !== '' || !collapsedRoleIds.has(role.roleId);
+                    return (
+                      <section key={role.roleId} className="workbench-agent-group">
+                        <div className="workbench-agent-group__header">
+                          <button
+                            type="button"
+                            className="workbench-agent-group__toggle"
+                            aria-expanded={expanded}
+                            onClick={() => toggleRoleCollapse(role.roleId)}
+                          >
+                            {expanded ? (
+                              <ChevronDown size={13} aria-hidden="true" />
+                            ) : (
+                              <ChevronRight size={13} aria-hidden="true" />
+                            )}
+                            {renderRuntimeAvatar(role, 15)}
+                            <span className="workbench-agent-group__name" title={role.name}>
+                              {role.name || '未命名智能体'}
+                            </span>
+                            <span className="workbench-agent-group__count tabular-nums">
+                              {roleChats.length}
+                            </span>
+                          </button>
+
+                          <div className="workbench-agent-group__actions">
+                            {onChatWithRole ? (
+                              <button
+                                type="button"
+                                className="workbench-agent-group__action-btn"
+                                aria-label={`使用 ${role.name} 新建对话`}
+                                title={`使用 ${role.name} 新建对话`}
+                                onClick={() => onChatWithRole(role.roleId)}
+                              >
+                                <Plus size={12} aria-hidden="true" />
+                              </button>
+                            ) : null}
+                            {onOpenRoleSettings ? (
+                              <button
+                                type="button"
+                                className="workbench-agent-group__action-btn"
+                                aria-label={`配置 ${role.name}`}
+                                title={`配置 ${role.name}`}
+                                onClick={() => onOpenRoleSettings(role.roleId)}
+                              >
+                                <Settings size={12} aria-hidden="true" />
+                              </button>
+                            ) : null}
+                          </div>
+                        </div>
+
+                        {expanded ? (
+                          <div className="workbench-agent-group__sessions">
+                            {roleChats.length > 0 ? (
+                              roleChats.map((chat) => renderChatRow(chat, role, 'tree'))
+                            ) : onChatWithRole ? (
+                              <button
+                                type="button"
+                                className="workbench-agent-empty-action"
+                                onClick={() => onChatWithRole(role.roleId)}
+                              >
+                                点击发起新对话
+                              </button>
+                            ) : null}
+                          </div>
+                        ) : null}
+                      </section>
+                    );
+                  })}
+
+                  {agentGroups.otherChats.length > 0 ? (
+                    <section className="workbench-agent-group">
+                      <div className="workbench-agent-group__header">
+                        <button
+                          type="button"
+                          className="workbench-agent-group__toggle"
+                          aria-expanded={normalizedQuery !== '' || !otherCollapsed}
+                          onClick={() => setOtherCollapsed((prev) => !prev)}
+                        >
+                          {normalizedQuery !== '' || !otherCollapsed ? (
+                            <ChevronDown size={13} aria-hidden="true" />
+                          ) : (
+                            <ChevronRight size={13} aria-hidden="true" />
+                          )}
+                          <span className="workbench-agent-group__name">其他会话</span>
+                          <span className="workbench-agent-group__count tabular-nums">
+                            {agentGroups.otherChats.length}
+                          </span>
+                        </button>
+                      </div>
+                      {normalizedQuery !== '' || !otherCollapsed ? (
+                        <div className="workbench-agent-group__sessions">
+                          {agentGroups.otherChats.map((chat) =>
+                            renderChatRow(chat, roleById.get(chat.roleId), 'tree')
+                          )}
+                        </div>
+                      ) : null}
+                    </section>
+                  ) : null}
+                </div>
+              )
+            ) : null}
+
+            {!loadingChats && !chatError && grouping === 'recent' ? (
+              recentChats.length === 0 ? (
+                <div className="workbench-sidebar__state">
+                  <p>{normalizedQuery !== '' ? '未找到匹配的对话。' : '还没有对话。'}</p>
+                  {normalizedQuery === '' && onNewChat ? (
+                    <button type="button" className="quiet-button" onClick={onNewChat}>
+                      新建对话
+                    </button>
+                  ) : null}
+                </div>
+              ) : (
+                <div className="workbench-recent-list">
+                  {recentChats.map((chat) =>
+                    renderChatRow(chat, roleById.get(chat.roleId), 'recent')
+                  )}
+                </div>
+              )
+            ) : null}
+          </div>
+        </>
+      ) : null}
+
+      <footer className="workbench-sidebar__footer">
+        <span>仅监听本机回环地址</span>
+      </footer>
+    </aside>
+  );
+}

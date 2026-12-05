@@ -1,6 +1,6 @@
 # 产品界面 apps/web
 
-更新：2026-12-04（OAR-4 Warm Editorial Studio 界面与跨屏幕一致壳体布局规范落地）。Vite + React。
+更新：2026-12-05（WBX-1 Precision Zinc Studio 浅/深双主题与可定制三列智能体工作台壳层落地）。Vite + React。
 
 ## 所有权
 
@@ -26,13 +26,14 @@
 - `src/features/runtimes/`：Runtime 目录/详情、运行配置列表/详情；登记是显式 POST 版本探测，详情读取不探测/不启动；模型检查卡只显式点击后 POST A1 inspection。
 - `src/features/connections/`：凭据 alias/source/usage/status/version 与运行配置引用；新建时显式选择 `model-provider`/`mcp`（默认模型提供方），轮换/撤销不改用途；Secret 仅在当前提交生命周期存在并在成功/失败/关闭后清空。
 - `src/features/config/`：共享格式、SettingsCard/Row 版式、显式 ModelInspectionCard。
-- `src/app/ObjectTabs.tsx`、`Sidebar.tsx`：通用对象 tabs 与 W07 导航。
-- `src/features/chat/ChatWorkspace.tsx`、`ChatList.tsx`、`ChatComposer.tsx`、`ChatSettingsDialog.tsx`：目录根建议只来自显式 opt-in 的 Chat GET；菜单/键盘/IME/焦点在 composer，选根只改草稿；聊天主列、列表、输入、覆盖设置和操作；项目上下文授权在权威 Chat 目录变化时重取，不按输入路径推断。
+- `src/app/ObjectTabs.tsx`、`WorkbenchSidebar.tsx`、`PaneResizeHandle.tsx`、`WorkbenchAppearancePopover.tsx`、`workbenchLayoutPrefs.ts`、`Sidebar.tsx`：三列可定制工作台壳层、统一左侧智能体与会话树、无障碍分隔条与外观偏好持久化（`localStorage` 键 `workbench.layout-prefs.v1`，支持 `light`/`dark`/`system` 主题、`flush`/`islands` 分栏风格、阅读宽度、分组方式、右侧布局与一键恢复默认）；`Sidebar.tsx` 委托给 `WorkbenchSidebar` 保持既有导航测试契约兼容。
+- `src/features/chat/ChatWorkspace.tsx`、`ChatList.tsx`、`ChatComposer.tsx`、`ChatSettingsDialog.tsx`：目录根建议只来自显式 opt-in 的 Chat GET；菜单/键盘/IME/焦点在 composer，选根只改草稿；聊天主列、输入、覆盖设置和操作；项目上下文授权在权威 Chat 目录变化时重取，不按输入路径推断。`App.tsx` 已不再双挂 `.chat-list` 列，统一由 `WorkbenchSidebar` 承担会话与智能体树。
 - `src/features/chat/useChatData.ts`：公开 HTTP 历史分页、SSE 去重/断线补缺、记录与输入刷新；`directory.changed`/`directory.reconciled`（含首屏/刷新分页发现）也旋发现有权威 GET；Chat 读取先比较 revision/updatedAt，同版本再按请求顺序拒绝较早结果；不创建执行。
 - `src/features/chat/localCommandIntent.ts`：每 chat 每标签页一条最小本机命令身份，POST 前持久化；重载只读核对，不自动重发或换 ID。
 - `src/features/chat/chatRecords.ts`：记录到用户/助手时间线的纯投影；首次核对回复从 `status.gap=stream_gap` 的 `finalText` 展示一次，正常轮从 `reply.delta` 拼接且 reasoning 分离；`local_command` 行按 sequence 投影为独立紧凑条目，不从输入或助手轮伪造。
 - `src/features/chat/ChatMarkdown.tsx`、`ChatTable.tsx`、`ChatCopyButton.tsx`：从 SIDERA 固定来源迁入的 Markdown/表格/复制组件（保留原组件行为与对应回归测试，零跨仓运行时依赖）。
-- `src/styles/`：浅色 Multica 固定基线的本地 token、外壳、消息与迁移组件样式；`skills.css` 只作用 Skills 目录/文件树/编辑器（目录 48 头、36 表头、48 行、文件树 208、工具栏 40），`role-resources.css` 只作用角色资源/MCP/快照区块；Inter 字体在 `public/fonts/inter/`。
+- `src/styles/`：Precision Zinc Studio 浅/深双主题本地 token 与 7 套去硬编码样式表（`tokens.css`、`app.css`、`editorial-studio.css`、`config.css`、`chat-message.css`、`skills.css`、`terminals.css`、`role-resources.css`），采用纯本地系统无衬线字体栈（零外部字体/CDN 请求）与自定义细滚动条/选区/焦点环；`skills.css` 只作用 Skills 目录/文件树/编辑器（目录 48 头、36 表头、48 行、文件树 208、工具栏 40），`role-resources.css` 只作用角色资源/MCP/快照区块。
+- `DESIGN.md`：记录 Precision Zinc Studio 双主题色阶、三列可定制壳体与布局偏好规范。
 - `apps/server/src/app.ts`：仅对 GET chats、roles、runtimes、runtime-configs、skills 及其单 id 深链和 `/connections` 做已批准 SPA fallback；`/api`、缺失资源、未批准路径和非 GET 仍 JSON/404。测试在 `apps/server/test/web-static.test.ts`。
 
 ## 验证边界

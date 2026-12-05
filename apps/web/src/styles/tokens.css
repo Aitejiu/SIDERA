@@ -1,70 +1,176 @@
-@font-face {
-  font-family: "Inter";
-  src: url("/fonts/inter/inter-latin-wght-normal.woff2") format("woff2-variations");
-  font-weight: 100 900;
-  font-style: normal;
-  font-display: swap;
-}
-
-@font-face {
-  font-family: "Inter";
-  src: url("/fonts/inter/inter-latin-wght-italic.woff2") format("woff2-variations");
-  font-weight: 100 900;
-  font-style: italic;
-  font-display: swap;
-}
-
-:root {
+:root,
+[data-theme="light"] {
   color-scheme: light;
-  --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
-    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-  --font-mono: "SFMono-Regular", "Cascadia Code", "Roboto Mono", ui-monospace, monospace;
-  /* Warm Editorial Studio · Original Style C */
-  --app-shell: #f5f2eb;
-  --canvas: #fcf9f3;
+  --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono",
+    monospace;
+
+  /* Precision Zinc Studio · Light */
+  --app-shell: #f4f4f5;
+  --canvas: #ffffff;
   --surface: #ffffff;
-  --inset: #f5f2eb;
-  --hover: #efeae0;
-  --selected: #eae3d5;
-  --ink: #1c1c18;
-  --secondary: #5c5a53;
-  --muted: #665750;
-  --faint: #8a8378;
-  --line: #e6e1d6;
-  --control-border: #dcd5c7;
-  --focus: #9a401b;
-  --primary: #9a401b;
-  --primary-hover: #7f3314;
-  --primary-soft: #f7ebe4;
-  --primary-line: #e2c5b6;
-  --primary-foreground: #ffffff;
-  --complete: #2d6444;
-  --complete-bg: #edf5ef;
-  --complete-line: #c9dfd0;
-  --attention: #c26d33;
-  --attention-bg: #fcf4ea;
-  --attention-line: #edd5b9;
-  --blocked: #b42318;
-  --blocked-bg: #fdf2f0;
-  --blocked-line: #efc8c3;
-  --dispatch: #9a401b;
+  --surface-subtle: #fafafa;
+  --surface-raised: #ffffff;
+  --inset: #f4f4f5;
+  --hover: #eaeaef;
+  --selected: #e4e4e7;
+
+  --ink: #09090b;
+  --secondary: #3f3f46;
+  --muted: #52525b;
+  --faint: #71717a;
+
+  --line: #e4e4e7;
+  --control-border: #d4d4d8;
+
+  --primary: #18181b;
+  --primary-hover: #27272a;
+  --primary-foreground: #fafafa;
+  --primary-soft: #f4f4f5;
+  --primary-line: #d4d4d8;
+
+  --focus: #2563eb;
+  --focus-ring: rgba(37, 99, 235, 0.18);
+  --dispatch: #2563eb;
+
+  --complete: #15803d;
+  --complete-bg: #f0fdf4;
+  --complete-line: #bbf7d0;
+  --attention: #b45309;
+  --attention-bg: #fffbeb;
+  --attention-line: #fde68a;
+  --blocked: #dc2626;
+  --blocked-bg: #fef2f2;
+  --blocked-line: #fecaca;
+  --danger-solid: #dc2626;
+  --danger-solid-fg: #ffffff;
+
+  --selection-bg: rgba(37, 99, 235, 0.16);
+  --backdrop: rgba(9, 9, 11, 0.28);
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-menu: 0 8px 24px rgba(15, 23, 42, 0.10), 0 2px 6px rgba(15, 23, 42, 0.05);
+  --shadow-dialog: 0 18px 48px rgba(9, 9, 11, 0.16);
+  --scrollbar-thumb: rgba(9, 9, 11, 0.18);
+  --scrollbar-thumb-hover: rgba(9, 9, 11, 0.30);
+  --scrollbar-track: transparent;
+  --chart-secondary: #52525b;
+  --brand-icon-bg: #ffffff;
+
+  --terminal-surface: #14161a;
+  --terminal-bar: #1b1e24;
+  --terminal-line: #262a33;
+  --terminal-ink: #f4f4f5;
+  --terminal-muted: #b4bac6;
+  --terminal-faint: #8f96a3;
+
   --radius-sm: 4px;
   --radius-md: 6px;
   --radius-lg: 8px;
   --radius-xl: 12px;
-  /* Cross-viewport Shell & Stage Layout Tokens */
-  --sidebar-width: clamp(216px, 16vw, 252px);
+
+  /* Customizable Three-Column Workbench Tokens */
+  --left-sidebar-width: 264px;
+  --right-panel-width: 324px;
+  --chat-measure-max: 768px;
+  --right-terminal-ratio: 0.42;
+  --sidebar-width: var(--left-sidebar-width);
   --rail-width: clamp(244px, 19vw, 280px);
   --stage-pad-x: clamp(18px, 2.2vw, 32px);
-  --stage-pad-y: clamp(16px, 1.8vw, 22px);
+  --stage-pad-y: clamp(14px, 1.6vw, 20px);
   --stage-max-width: 1280px;
+  --island-gap: 6px;
+  --island-radius: 10px;
+
   font-family: var(--font-ui);
   font-synthesis: none;
   text-rendering: optimizeLegibility;
 }
 
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Precision Zinc Studio · Dark */
+  --app-shell: #0d0d10;
+  --canvas: #141417;
+  --surface: #1b1b20;
+  --surface-subtle: #17171b;
+  --surface-raised: #202026;
+  --inset: #222228;
+  --hover: #232329;
+  --selected: #2b2b33;
+
+  --ink: #f4f4f5;
+  --secondary: #d4d4d8;
+  --muted: #a1a1aa;
+  --faint: #71717a;
+
+  --line: #26262c;
+  --control-border: #363640;
+
+  --primary: #f4f4f5;
+  --primary-hover: #e4e4e7;
+  --primary-foreground: #09090b;
+  --primary-soft: #24242b;
+  --primary-line: #3f3f49;
+
+  --focus: #60a5fa;
+  --focus-ring: rgba(96, 165, 250, 0.24);
+  --dispatch: #60a5fa;
+
+  --complete: #4ade80;
+  --complete-bg: rgba(34, 197, 94, 0.12);
+  --complete-line: rgba(34, 197, 94, 0.28);
+  --attention: #fbbf24;
+  --attention-bg: rgba(245, 158, 11, 0.12);
+  --attention-line: rgba(245, 158, 11, 0.28);
+  --blocked: #f87171;
+  --blocked-bg: rgba(239, 68, 68, 0.12);
+  --blocked-line: rgba(239, 68, 68, 0.28);
+  --danger-solid: #dc2626;
+  --danger-solid-fg: #ffffff;
+
+  --selection-bg: rgba(96, 165, 250, 0.26);
+  --backdrop: rgba(0, 0, 0, 0.58);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.30);
+  --shadow-menu: 0 10px 28px rgba(0, 0, 0, 0.44), 0 2px 8px rgba(0, 0, 0, 0.24);
+  --shadow-dialog: 0 24px 64px rgba(0, 0, 0, 0.68);
+  --scrollbar-thumb: rgba(244, 244, 245, 0.20);
+  --scrollbar-thumb-hover: rgba(244, 244, 245, 0.34);
+  --scrollbar-track: transparent;
+  --chart-secondary: #71717a;
+  --brand-icon-bg: #f4f4f5;
+
+  --terminal-surface: #0d0d10;
+  --terminal-bar: #17171b;
+  --terminal-line: #26262c;
+  --terminal-ink: #f4f4f5;
+  --terminal-muted: #a1a1aa;
+  --terminal-faint: #71717a;
+}
+
 * {
   box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: var(--scrollbar-track);
+}
+
+*::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: var(--scrollbar-thumb);
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
 }
 
 html,
@@ -78,6 +184,7 @@ body {
   overflow: hidden;
   background: var(--app-shell);
   color: var(--ink);
+  caret-color: var(--ink);
   font-family: var(--font-ui);
   font-size: 14px;
   line-height: 20px;
@@ -111,7 +218,7 @@ button:disabled {
 }
 
 ::selection {
-  background: #f2ddd1;
+  background: var(--selection-bg);
   color: var(--ink);
 }
 
