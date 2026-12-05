@@ -79,18 +79,11 @@ export function WorkspaceDiffReviewPane({
       return;
     }
     const controller = new AbortController();
-    const expectedKey = `${turnReview.chatId}\u0000${turnReview.executionId}`;
     setTurnSnapState({ kind: 'loading' });
     chatApi
       .getChatTurnSnapshot(turnReview.chatId, turnReview.executionId, controller.signal)
       .then((snapshot) => {
-        if (
-          controller.signal.aborted ||
-          `${turnReview.chatId}\u0000${turnReview.executionId}` !== expectedKey ||
-          ownerRef.current !== chatId
-        ) {
-          return;
-        }
+        if (controller.signal.aborted || ownerRef.current !== chatId) return;
         setTurnSnapState({ kind: 'ready', snapshot });
       })
       .catch(() => {
@@ -158,9 +151,11 @@ export function WorkspaceDiffReviewPane({
     turnSnapState.kind === 'ready' && turnSnapState.snapshot.status === 'ready'
       ? turnSnapState.snapshot
       : null;
+  const turnDirectoryChanged = turnReview?.workspaceDirectoryChanged === true;
+  const canOpenTurnTargets = chatDirectory !== undefined && !turnDirectoryChanged;
 
   const turnFiles =
-    readySnapshot !== null && readySnapshot.files.length > 0
+    readySnapshot !== null
       ? readySnapshot.files
       : (turnReview?.summary.files.map((item) => ({
           file: item.file,
@@ -223,7 +218,9 @@ export function WorkspaceDiffReviewPane({
       {fileChoices.length === 0 ? (
         <p className="workspace-drawer__empty">
           {turnReview !== null
-            ? '当前轮快照无文件差异条目。'
+            ? readySnapshot !== null
+              ? '本轮最终无净文件变更。'
+              : '当前轮快照无文件差异条目。'
             : workspaceSummary?.isGitRepo
               ? '当前工作区干净，暂无未提交变更；也可以从助手卡片点击「在侧边栏对比」。'
               : '当前目录非 Git 仓库；运行含文件改动的轮次后可从改动卡片直接对比。'}
@@ -288,13 +285,17 @@ export function WorkspaceDiffReviewPane({
                 </button>
               ) : null}
 
-              {activePath !== undefined && activeStatus !== 'deleted' ? (
+              {activePath !== undefined &&
+              activeStatus !== 'deleted' &&
+              (turnReview === null || canOpenTurnTargets) ? (
                 <OpenInAppButton
                   chatId={chatId}
                   relativePath={activePath}
                   {...(jumpLine === undefined ? {} : { line: jumpLine })}
                   compact
                 />
+              ) : turnDirectoryChanged ? (
+                <span className="diff-review-pane__dir-note">目录已变更</span>
               ) : null}
             </div>
           </div>
@@ -310,11 +311,22 @@ export function WorkspaceDiffReviewPane({
                 ) : null}
                 {turnSnapState.kind === 'ready' && turnSnapState.snapshot.status !== 'ready' ? (
                   <p className="workspace-drawer__status">
-                    当前执行快照不可用（{turnSnapState.snapshot.reasonCode}）。
+                    当前执行快照暂不可用（{turnSnapState.snapshot.reasonCode}）。
+                  </p>
+                ) : null}
+                {turnDirectoryChanged ? (
+                  <p className="workspace-drawer__status">
+                    工作区目录已变更，无法在当前目录打开历史轮次文件；仅展示本轮历史快照补丁。
+                  </p>
+                ) : null}
+                {selectedTurnFile?.patchStatus === 'truncated' || readySnapshot?.truncated ? (
+                  <p className="workspace-drawer__status">
+                    补丁内容过长已截断，完整变更请在本地编辑器查看。
                   </p>
                 ) : null}
                 {activePath !== undefined &&
                 activeStatus !== 'deleted' &&
+                canOpenTurnTargets &&
                 isPreviewableImagePath(activePath) ? (
                   <div className="diff-review-pane__image-preview">
                     <img
@@ -332,7 +344,9 @@ export function WorkspaceDiffReviewPane({
                   />
                 ) : turnSnapState.kind !== 'loading' ? (
                   <p className="workspace-drawer__empty">
-                    该文件在此轮快照中未返回文本补丁正文。
+                    {selectedTurnFile?.patchStatus === 'omitted'
+                      ? '补丁正文已省略（二进制文件或超过单轮快照上限）。'
+                      : '该文件在此轮快照中未返回文本补丁正文。'}
                   </p>
                 ) : null}
               </>

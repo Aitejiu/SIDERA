@@ -1096,6 +1096,7 @@ export interface ChatTurnChangesSummaryFile {
 }
 
 export interface ChatTurnChangesSummary {
+  readonly source: 'authoritative' | 'observed_tools';
   readonly fileCount: number;
   readonly additions: number;
   readonly deletions: number;

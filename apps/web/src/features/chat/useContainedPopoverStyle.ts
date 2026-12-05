@@ -4,7 +4,6 @@ const STAGE_BOUNDARY_SELECTOR =
   '.chat-workspace-stage, .chat-panel, .new-chat__card, .chat-workspace-drawer, .messages, .workspace-drawer__body, .trajectory-inspector';
 const COMPOSER_BOUNDARY_SELECTOR = '.composer, .new-chat__options';
 const SAFE_STAGE_INSET_PX = 8;
-const POPOVER_VERTICAL_MARGIN_PX = 16;
 
 /**
  * Measures the surrounding composer, drawer, or chat stage bounds when an anchored
@@ -86,19 +85,14 @@ export function useContainedPopoverStyle(
             )
           : viewportHeight - SAFE_STAGE_INSET_PX;
 
-      const spaceAbove =
-        anchorRect.top > topFloor + 40
-          ? Math.round(anchorRect.top - topFloor - 8)
-          : viewportHeight > 120
-            ? viewportHeight - POPOVER_VERTICAL_MARGIN_PX * 2
-            : 440;
-      const spaceBelow =
-        bottomCeil > anchorRect.bottom + 40
-          ? Math.round(bottomCeil - anchorRect.bottom - 8)
-          : 0;
+      const spaceAbove = Math.max(0, Math.round(anchorRect.top - topFloor - 8));
+      const spaceBelow = Math.max(0, Math.round(bottomCeil - anchorRect.bottom - 8));
 
       const openDown =
-        placement === 'auto' && (spaceBelow >= 220 || spaceBelow > spaceAbove);
+        placement === 'auto' &&
+        ((spaceAbove < 140 && spaceBelow > spaceAbove) ||
+          spaceBelow >= 220 ||
+          spaceBelow > spaceAbove);
       const availableHeight = openDown ? spaceBelow : spaceAbove;
 
       const anchorStyle: CSSProperties =
@@ -126,7 +120,7 @@ export function useContainedPopoverStyle(
         ...anchorStyle,
         width: `${Math.round(finalWidth)}px`,
         maxWidth: `${Math.round(finalWidth)}px`,
-        maxHeight: `${Math.max(0, Math.min(460, availableHeight))}px`
+        maxHeight: `${Math.max(0, Math.min(460, availableHeight - 8))}px`
       });
     };
 

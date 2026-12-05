@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
+import { useRef } from 'react';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -78,6 +79,13 @@ const { OpenInAppButton, clearLocalAppsCacheForTest } = await import(
   '../src/features/chat/OpenInAppButton.js'
 );
 const { TurnChangesCard } = await import('../src/features/chat/TurnChangesCard.js');
+const { WorkspaceDiffReviewPane } = await import(
+  '../src/features/chat/WorkspaceDiffReviewPane.js'
+);
+const { ChatWorkspaceDrawer } = await import('../src/features/chat/ChatWorkspaceDrawer.js');
+const { useContainedPopoverStyle } = await import(
+  '../src/features/chat/useContainedPopoverStyle.js'
+);
 
 const CHAT_ID = '11111111-1111-4111-8111-111111111111';
 const OTHER_CHAT_ID = '22222222-2222-4222-8222-222222222222';
@@ -106,6 +114,7 @@ const LOCAL_APPS: readonly LocalAppDescriptor[] = [
 ];
 
 const TURN_SUMMARY: ChatTurnChangesSummary = {
+  source: 'authoritative',
   fileCount: 2,
   additions: 3,
   deletions: 1,
@@ -154,6 +163,36 @@ const SNAPSHOT_READY: ChatTurnSnapshot = {
   ],
   more: false,
   truncated: false
+};
+
+const SNAPSHOT_EMPTY: ChatTurnSnapshot = {
+  executionId: EXEC_1,
+  source: 'native-turn-snapshot',
+  status: 'ready',
+  observedAt: '2026-12-05T08:00:05.000Z',
+  files: [],
+  more: false,
+  truncated: false
+};
+
+const SNAPSHOT_TRUNCATED: ChatTurnSnapshot = {
+  executionId: EXEC_1,
+  source: 'native-turn-snapshot',
+  status: 'ready',
+  observedAt: '2026-12-05T08:00:05.000Z',
+  files: [
+    {
+      file: 'src/app.ts',
+      status: 'modified',
+      additions: 3,
+      deletions: 1,
+      patchStatus: 'truncated',
+      patch: SNAPSHOT_READY.files[0]!.patch!,
+      more: true
+    }
+  ],
+  more: false,
+  truncated: true
 };
 
 const WORKSPACE_SUMMARY: ChatWorkspaceSummary = {
@@ -290,6 +329,28 @@ function makeSampleRecords(): {
       executionId: EXEC_2,
       createdAt: '2026-12-05T08:00:06.000Z',
       updatedAt: '2026-12-05T08:00:06.000Z'
+    },
+    {
+      inputId: 'in-3',
+      chatId: CHAT_ID,
+      kind: 'directory_command',
+      text: '/cd /tmp/dsx3-repo-next',
+      status: 'succeeded',
+      queueOrder: 3,
+      revision: 1,
+      createdAt: '2026-12-05T08:00:08.000Z',
+      updatedAt: '2026-12-05T08:00:09.000Z'
+    },
+    {
+      inputId: 'in-4',
+      chatId: CHAT_ID,
+      kind: 'message',
+      text: '这条消息被拒绝',
+      status: 'rejected',
+      queueOrder: 4,
+      revision: 1,
+      createdAt: '2026-12-05T08:00:10.000Z',
+      updatedAt: '2026-12-05T08:00:11.000Z'
     }
   ];
 
@@ -327,6 +388,7 @@ function makeSampleRecords(): {
         toolCallId: 'call_edit_1',
         name: 'edit_file',
         tool: 'edit_file',
+        startedAt: '2026-12-05T08:00:01.500Z',
         input: { path: 'src/app.ts', line: 12 }
       },
       createdAt: '2026-12-05T08:00:01.500Z'
@@ -340,7 +402,9 @@ function makeSampleRecords(): {
         inputId: 'in-1',
         toolCallId: 'call_edit_1',
         ok: true,
-        content: 'Updated src/app.ts'
+        finishedAt: '2026-12-05T08:00:03.200Z',
+        content: 'Updated src/app.ts',
+        fileChanges: [{ path: 'src/app.ts', kind: 'modified' }]
       },
       createdAt: '2026-12-05T08:00:03.200Z'
     },
@@ -361,7 +425,9 @@ function makeSampleRecords(): {
         inputId: 'in-1',
         usage: {
           tokens: { input: 1200, output: 340, reasoning: 90, cacheRead: 400 }
-        }
+        },
+        contextTokens: 142000,
+        contextWindow: 200000
       },
       createdAt: '2026-12-05T08:00:04.500Z'
     },
@@ -405,6 +471,62 @@ function makeSampleRecords(): {
         input: { command: 'npm test' }
       },
       createdAt: '2026-12-05T08:00:07.000Z'
+    },
+    {
+      chatId: CHAT_ID,
+      sequence: 12,
+      kind: 'input.submitted',
+      data: {
+        inputId: 'in-3',
+        kind: 'directory_command',
+        text: '/cd /tmp/dsx3-repo-next'
+      },
+      createdAt: '2026-12-05T08:00:08.000Z'
+    },
+    {
+      chatId: CHAT_ID,
+      sequence: 13,
+      kind: 'local_command',
+      data: {
+        schema: 'workbench.chat-local-command.v1',
+        commandId: '99999999-9999-4999-8999-999999999999',
+        command: 'status',
+        result: {
+          command: 'status',
+          directory: '/tmp/dsx3-repo',
+          queuePaused: false,
+          pendingCount: 0,
+          current: null,
+          nativeSession: 'none',
+          modelOverride: false,
+          thinkingOverride: false
+        }
+      },
+      createdAt: '2026-12-05T08:00:08.500Z'
+    },
+    {
+      chatId: CHAT_ID,
+      sequence: 14,
+      kind: 'chat.role_switched',
+      data: {
+        fromRoleId: 'role-a',
+        toRoleId: 'role-b',
+        fromRevision: 1,
+        revision: 2,
+        runtimeId: RUNTIME_ID
+      },
+      createdAt: '2026-12-05T08:00:09.000Z'
+    },
+    {
+      chatId: CHAT_ID,
+      sequence: 15,
+      kind: 'input.submitted',
+      data: {
+        inputId: 'in-4',
+        kind: 'message',
+        text: '这条消息被拒绝'
+      },
+      createdAt: '2026-12-05T08:00:10.000Z'
     }
   ];
 
@@ -502,6 +624,7 @@ describe('DSX-3 diff utils & chatRecords projection', () => {
   it('parses canonical turn_changes_summary only for terminal turns and computes diff rows/firstChangedNewLine', () => {
     const parsed = parseTurnChangesSummary(TURN_SUMMARY);
     expect(parsed).not.toBeNull();
+    expect(parsed?.source).toBe('authoritative');
     expect(parsed?.fileCount).toBe(2);
     expect(parsed?.files[0]?.file).toBe('src/app.ts');
 
@@ -513,6 +636,19 @@ describe('DSX-3 diff utils & chatRecords projection', () => {
       extractTurnChangesSummary(records.filter((record) => record.executionId === EXEC_2))
     ).toBeNull();
 
+    const observed = extractTurnChangesSummary([
+      {
+        chatId: CHAT_ID,
+        sequence: 1,
+        kind: 'tool.result',
+        data: { fileChanges: [{ path: 'src/observed.ts', kind: 'added' }] },
+        createdAt: '2026-12-05T08:00:00.000Z'
+      }
+    ]);
+    expect(observed?.source).toBe('observed_tools');
+    expect(observed?.files[0]?.file).toBe('src/observed.ts');
+    expect(observed?.files[0]?.status).toBe('added');
+
     const patch = SNAPSHOT_READY.files[0]!.patch!;
     const lines = parseUnifiedDiffLines(patch);
     expect(lines.some((l) => l.kind === 'add' && l.content.includes('count = 42'))).toBe(true);
@@ -520,6 +656,38 @@ describe('DSX-3 diff utils & chatRecords projection', () => {
     expect(firstChangedNewLine(patch)).toBe(11);
     const split = buildSplitDiffRows(lines);
     expect(split.some((row) => row.rightText.includes('count = 42'))).toBe(true);
+  });
+
+  it('parses +++ / --- content lines inside hunks and resets at the next file', () => {
+    const patch = [
+      'diff --git a/src/flags.ts b/src/flags.ts',
+      'index 1111111..2222222 100644',
+      '--- a/src/flags.ts',
+      '+++ b/src/flags.ts',
+      '@@ -1,2 +1,2 @@',
+      ' base',
+      '--- flag',
+      '+++ counter',
+      'diff --git a/src/other.ts b/src/other.ts',
+      '--- a/src/other.ts',
+      '+++ b/src/other.ts',
+      '@@ -1 +1 @@',
+      '-old',
+      '+new'
+    ].join('\n');
+    const lines = parseUnifiedDiffLines(patch);
+    expect(lines.find((line) => line.kind === 'del')?.content).toBe('-- flag');
+    expect(lines.find((line) => line.kind === 'add')?.content).toBe('++ counter');
+    expect(lines.filter((line) => line.content.startsWith('--- a/src/')).length).toBe(2);
+    const split = buildSplitDiffRows(lines);
+    const pair = split.find((row) => row.leftText === '-- flag');
+    expect(pair).toMatchObject({
+      leftLine: 2,
+      leftKind: 'del',
+      rightLine: 2,
+      rightKind: 'add',
+      rightText: '++ counter'
+    });
   });
 });
 
@@ -569,10 +737,32 @@ describe('DSX-3 TurnChangesCard lazy snapshot, image preview & lightbox', () => 
 
     const dialog = await screen.findByRole('dialog', { name: '图片预览 assets/preview.png' });
     expect(dialog).toBeVisible();
+    const closeButton = screen.getByRole('button', { name: '关闭图片预览' });
+    expect(document.activeElement).toBe(closeButton);
+    fireEvent.keyDown(document, { key: 'Tab' });
+    expect(document.activeElement).toHaveClass('open-in-app__primary');
+    const lightboxCaret = within(dialog).getByRole('button', { name: '选择打开方式' });
+    fireEvent.click(lightboxCaret);
+    const lightboxMenu = await screen.findByRole('menu', { name: '打开方式列表' });
+    expect(lightboxMenu).toHaveStyle('z-index: 150');
+    await waitFor(() =>
+      expect(document.activeElement).toHaveAttribute('role', 'menuitemradio')
+    );
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() =>
+      expect(screen.queryByRole('menu', { name: '打开方式列表' })).not.toBeInTheDocument()
+    );
+    expect(screen.getByRole('dialog', { name: '图片预览 assets/preview.png' })).toBeVisible();
+    expect(document.activeElement).toBe(lightboxCaret);
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(
       screen.queryByRole('dialog', { name: '图片预览 assets/preview.png' })
     ).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole('button', { name: '放大预览图片 assets/preview.png' })
+      )
+    );
 
     // Jump to drawer diff from the src/app.ts file row
     const rowDiffButtons = screen.getAllByRole('button', { name: '在侧边栏对比' });
@@ -651,6 +841,9 @@ describe('DSX-3 OpenInAppButton local apps cache & preference persistence', () =
     });
     fireEvent.click(vscodeOption);
     expect(localStorage.getItem('workbench.open-in-app.choice')).toBe('vscode');
+    expect(document.activeElement).toBe(
+      screen.getAllByRole('button', { name: /Visual Studio Code/ })[0]
+    );
     await waitFor(() =>
       expect(
         screen.getAllByRole('button', { name: /Visual Studio Code/ })[0]
@@ -663,6 +856,323 @@ describe('DSX-3 OpenInAppButton local apps cache & preference persistence', () =
       screen.getAllByRole('button', { name: /Visual Studio Code/ })[0]!
     );
     expect(await screen.findByText('目标应用不可用')).toBeVisible();
+  });
+});
+
+describe('DSX-3 R2 regression closures', () => {
+  it('DSX3-04 treats an authoritative empty snapshot as final and labels observed fallback', async () => {
+    const observed = { ...TURN_SUMMARY, source: 'observed_tools' as const };
+    const loadSnapshot = vi.fn(async () => SNAPSHOT_EMPTY);
+    render(
+      <TurnChangesCard
+        chatId={CHAT_ID}
+        executionId={EXEC_1}
+        summary={observed}
+        hasWorkspaceDirectory
+        loadSnapshot={loadSnapshot}
+      />
+    );
+    expect(screen.getByText('已观测文件操作 2 项')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: /已观测文件操作 2 项/ }));
+    expect(
+      await screen.findByText('本轮最终无净文件变更（权威快照）。')
+    ).toBeVisible();
+    expect(screen.getByText('本轮最终无净文件变更', { exact: true })).toBeVisible();
+    expect(screen.queryByText('src/app.ts')).not.toBeInTheDocument();
+    expect(loadSnapshot).toHaveBeenCalledTimes(1);
+  });
+
+  it('DSX3-07 retries failed snapshots and shows truncated/omitted states', async () => {
+    const loadSnapshot = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('boom'))
+      .mockResolvedValueOnce(SNAPSHOT_READY);
+    render(
+      <TurnChangesCard
+        chatId={CHAT_ID}
+        executionId={EXEC_1}
+        summary={TURN_SUMMARY}
+        hasWorkspaceDirectory
+        loadSnapshot={loadSnapshot}
+      />
+    );
+    fireEvent.click(screen.getByRole('button', { name: /已编辑 2 个文件/ }));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('本轮详细差异读取失败');
+    fireEvent.click(within(alert).getByRole('button', { name: '重试' }));
+    expect(await screen.findByText('src/app.ts')).toBeVisible();
+    expect(loadSnapshot).toHaveBeenCalledTimes(2);
+
+    const truncatedReview = {
+      chatId: CHAT_ID,
+      executionId: EXEC_1,
+      turnNumber: 1,
+      summary: TURN_SUMMARY,
+      snapshot: SNAPSHOT_TRUNCATED
+    };
+    const { rerender } = render(
+      <WorkspaceDiffReviewPane
+        chatId={CHAT_ID}
+        chatDirectory="/tmp/dsx3-repo"
+        workspaceSummary={WORKSPACE_SUMMARY}
+        turnReview={truncatedReview}
+        onClearTurnReview={vi.fn()}
+      />
+    );
+    expect(
+      await screen.findByText('补丁内容过长已截断，完整变更请在本地编辑器查看。')
+    ).toBeVisible();
+
+    const omittedSnapshot: ChatTurnSnapshot = {
+      ...SNAPSHOT_READY,
+      files: [
+        {
+          ...SNAPSHOT_READY.files[0]!,
+          patchStatus: 'omitted',
+          patch: undefined
+        }
+      ],
+      truncated: false
+    };
+    rerender(
+      <WorkspaceDiffReviewPane
+        chatId={CHAT_ID}
+        chatDirectory="/tmp/dsx3-repo"
+        workspaceSummary={WORKSPACE_SUMMARY}
+        turnReview={{ ...truncatedReview, snapshot: omittedSnapshot }}
+        onClearTurnReview={vi.fn()}
+      />
+    );
+    expect(
+      await screen.findByText('补丁正文已省略（二进制文件或超过单轮快照上限）。')
+    ).toBeVisible();
+  });
+
+  it('DSX3-07 shows a truncated snapshot in the trajectory inspector too', async () => {
+    const { inputs, records, executionModels } = makeSampleRecords();
+    const timeline = buildChatTimeline(inputs, records);
+    render(
+      <ChatTrajectoryView
+        chatId={CHAT_ID}
+        roleName="前端架构师"
+        directory="/tmp/dsx3-repo"
+        hasWorkspaceDirectory
+        turns={timeline.turns}
+        records={records}
+        executionModels={executionModels}
+        onOpenDiffInDrawer={vi.fn()}
+      />
+    );
+    const ledger = screen.getByRole('region', { name: '分轮次事件台账' });
+    fireEvent.click(screen.getByRole('button', { name: /文件变更/ }));
+    fireEvent.click(
+      within(ledger).getByRole('button', { name: /本轮改动 2 个文件/ })
+    );
+    api.getChatTurnSnapshot.mockResolvedValueOnce(SNAPSHOT_TRUNCATED);
+    fireEvent.click(screen.getByRole('button', { name: '加载本轮补丁' }));
+    expect(
+      await screen.findByText('补丁内容过长已截断，完整变更请在本地编辑器查看。')
+    ).toBeVisible();
+  });
+
+  it('DSX3-06 flips top-anchored menus downward and keeps modal menu focus', async () => {
+    const originalRect = Element.prototype.getBoundingClientRect;
+    const rect = (left: number, top: number, right: number, bottom: number): DOMRect =>
+      ({
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+        top,
+        right,
+        bottom,
+        left,
+        toJSON: () => ({})
+      }) as DOMRect;
+    Element.prototype.getBoundingClientRect = function () {
+      if (this instanceof HTMLElement && this.classList.contains('messages')) {
+        return rect(0, 0, 1024, 768);
+      }
+      if (this instanceof HTMLButtonElement) {
+        return rect(100, 10, 130, 30);
+      }
+      return rect(0, 0, 0, 0);
+    };
+    try {
+      function PopoverHarness() {
+        const ref = useRef<HTMLButtonElement>(null);
+        const style = useContainedPopoverStyle(ref, true, 224, 'start', 'auto', 'fixed');
+        return (
+          <div className="messages">
+            <button ref={ref}>打开</button>
+            <div role="menu" style={style}>
+              菜单
+            </div>
+          </div>
+        );
+      }
+      render(<PopoverHarness />);
+      const menu = await screen.findByRole('menu');
+      expect(menu).toHaveStyle('position: fixed');
+      expect(menu).toHaveStyle('top: 36px');
+      expect(menu).toHaveStyle('bottom: auto');
+      expect(Number.parseFloat(menu.style.maxHeight)).toBeLessThanOrEqual(460);
+    } finally {
+      Element.prototype.getBoundingClientRect = originalRect;
+    }
+
+    const drawerOnClose = vi.fn();
+    render(
+      <ChatWorkspaceDrawer
+        chatId={CHAT_ID}
+        chatDirectory="/tmp/dsx3-repo"
+        workspaceSummary={WORKSPACE_SUMMARY}
+        summaryState="ready"
+        summaryError={null}
+        open
+        isOverlay
+        activeTab="tree"
+        onTabChange={vi.fn()}
+        onRefresh={vi.fn()}
+        refreshToken={0}
+        projectRefs={[]}
+        onInsertPath={vi.fn()}
+        onAddProjectRef={vi.fn()}
+        onClose={drawerOnClose}
+      />
+    );
+    const drawer = screen.getByRole('dialog', { name: '工作区文件与 Git 变更' });
+    await within(drawer).findByText('src/app.ts');
+    fireEvent.click(within(drawer).getByRole('button', { name: '选择打开方式' }));
+    const drawerMenu = await screen.findByRole('menu', { name: '打开方式列表' });
+    await waitFor(() => expect(drawerMenu.contains(document.activeElement)).toBe(true));
+    fireEvent.keyDown(drawerMenu, { key: 'ArrowDown' });
+    expect(drawerMenu.contains(document.activeElement)).toBe(true);
+  });
+
+  it('DSX3-09 retries discovery after a transient failure and scopes old target errors', async () => {
+    clearLocalAppsCacheForTest();
+    api.getLocalApps.mockReset();
+    api.getLocalApps
+      .mockRejectedValueOnce(new Error('discovery down'))
+      .mockResolvedValueOnce({ apps: LOCAL_APPS });
+    const first = render(<OpenInAppButton chatId={CHAT_ID} />);
+    await waitFor(() => expect(api.getLocalApps).toHaveBeenCalledTimes(1));
+    expect(await screen.findByRole('button', { name: '在访达中显示' })).toBeVisible();
+    first.unmount();
+    const second = render(<OpenInAppButton chatId={CHAT_ID} />);
+    await waitFor(() => expect(api.getLocalApps).toHaveBeenCalledTimes(2));
+    expect(await screen.findByRole('button', { name: /Cursor/ })).toBeVisible();
+    second.unmount();
+
+    let rejectOpen: ((error: Error) => void) | undefined;
+    api.openLocalWorkspaceTarget.mockReset();
+    api.openLocalWorkspaceTarget.mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          rejectOpen = reject;
+        })
+    );
+    const { rerender } = render(
+      <OpenInAppButton chatId={CHAT_ID} relativePath="a.ts" />
+    );
+    const primary = await screen.findByRole('button', { name: /在 Cursor 打开 a\.ts/ });
+    fireEvent.click(primary);
+    await waitFor(() => expect(api.openLocalWorkspaceTarget).toHaveBeenCalledTimes(1));
+    rerender(<OpenInAppButton chatId={CHAT_ID} relativePath="b.ts" />);
+    rejectOpen?.(new Error('旧目标失败'));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /在 Cursor 打开 b\.ts/ })).not.toBeDisabled()
+    );
+    expect(screen.queryByText('旧目标失败')).not.toBeInTheDocument();
+  });
+
+  it('DSX3-10 uses authoritative fileCount beyond the sample and renders a failed terminal state', () => {
+    const { inputs, records, executionModels } = makeSampleRecords();
+    const largeSummary = {
+      ...TURN_SUMMARY,
+      source: 'authoritative' as const,
+      fileCount: 25,
+      more: true
+    };
+    const largeRecords = records.map((record) =>
+      record.kind === 'terminal'
+        ? { ...record, data: { ...record.data, turnChangesSummary: largeSummary } }
+        : record
+    );
+    const timeline = buildChatTimeline(inputs, largeRecords);
+    const { unmount } = render(
+      <ChatTrajectoryView
+        chatId={CHAT_ID}
+        roleName="前端架构师"
+        directory="/tmp/dsx3-repo"
+        hasWorkspaceDirectory
+        turns={timeline.turns}
+        records={largeRecords}
+        executionModels={executionModels}
+        onOpenDiffInDrawer={vi.fn()}
+      />
+    );
+    expect(screen.getByText('25+')).toBeVisible();
+    unmount();
+
+    const failedInputs: ChatInput[] = [
+      {
+        inputId: 'in-failed',
+        chatId: CHAT_ID,
+        kind: 'message',
+        text: '失败轮次',
+        status: 'succeeded',
+        queueOrder: 1,
+        revision: 1,
+        executionId: 'exec-failed',
+        createdAt: '2026-12-05T09:00:00.000Z',
+        updatedAt: '2026-12-05T09:00:01.000Z'
+      }
+    ];
+    const failedRecords: ChatRecord[] = [
+      {
+        chatId: CHAT_ID,
+        sequence: 1,
+        kind: 'input.submitted',
+        data: { inputId: 'in-failed' },
+        createdAt: '2026-12-05T09:00:00.000Z'
+      },
+      {
+        chatId: CHAT_ID,
+        sequence: 2,
+        kind: 'execution.started',
+        executionId: 'exec-failed',
+        data: { inputId: 'in-failed', executionId: 'exec-failed' },
+        createdAt: '2026-12-05T09:00:00.500Z'
+      },
+      {
+        chatId: CHAT_ID,
+        sequence: 3,
+        kind: 'terminal',
+        executionId: 'exec-failed',
+        data: { state: 'failed' },
+        createdAt: '2026-12-05T09:00:01.000Z'
+      }
+    ];
+    render(
+      <ChatTrajectoryView
+        chatId={CHAT_ID}
+        roleName="前端架构师"
+        directory="/tmp/dsx3-repo"
+        hasWorkspaceDirectory
+        turns={buildChatTimeline(failedInputs, failedRecords).turns}
+        records={failedRecords}
+        executionModels={{}}
+        onOpenDiffInDrawer={vi.fn()}
+      />
+    );
+    const failedLedger = screen.getByRole('region', { name: '分轮次事件台账' });
+    const terminalRow = within(failedLedger).getByRole('button', {
+      name: /执行终止：failed/
+    });
+    expect(terminalRow).toHaveTextContent('失败');
+    expect(terminalRow).toHaveTextContent('记录于');
   });
 });
 
@@ -686,13 +1196,27 @@ describe('DSX-3 ChatTrajectoryView honest timing, filters, search & inspector', 
       />
     );
 
-    // Verified tool timing vs active tool honest indicator
-    expect(screen.getByText('1.70s')).toBeVisible();
+    // Verified tool timing vs record-only timestamps
+    expect(screen.getAllByText('1.70s').length).toBeGreaterThan(0);
     expect(screen.getAllByText('进行中').length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText(/1,200 \/ 340/)).toBeVisible();
+    expect(
+      screen.getByText('openai/gpt-5 · 入 1,200 / 出 340 · 上下文 71%')
+    ).toBeVisible();
+    expect(screen.getAllByText(/记录于 \d{2}:\d{2}:\d{2}/).length).toBeGreaterThan(0);
+
+    // System / local control / directory command / rejected input projection
+    const ledger = screen.getByRole('region', { name: '分轮次事件台账' });
+    expect(within(ledger).getByText('本机命令 /status')).toBeVisible();
+    expect(within(ledger).getByText(/切换智能体 role-a → role-b/)).toBeVisible();
+    expect(
+      within(ledger).getByText('目录切换 /cd /tmp/dsx3-repo-next')
+    ).toBeVisible();
+    expect(
+      within(ledger).getByRole('button', { name: /第 4 轮.*这条消息被拒绝/ })
+    ).toHaveTextContent('已拒绝');
 
     // Filter to file_change only
-    const ledger = screen.getByRole('region', { name: '分轮次事件台账' });
     fireEvent.click(screen.getByRole('button', { name: /文件变更/ }));
     expect(
       within(ledger).getByText('本轮改动 2 个文件 (+3 / -1)')
@@ -705,12 +1229,26 @@ describe('DSX-3 ChatTrajectoryView honest timing, filters, search & inspector', 
     fireEvent.change(search, { target: { value: 'call_bash_2' } });
     expect(within(ledger).getByText('运行 npm test')).toBeVisible();
 
-    // Select edit_file after clearing search & inspect JSON
+    // Select edit_file after clearing search & inspect raw record/file changes
     fireEvent.change(search, { target: { value: '' } });
     fireEvent.click(within(ledger).getByRole('button', { name: /编辑.*app\.ts/ }));
-    fireEvent.click(screen.getByRole('button', { name: '原始 JSON' }));
     const inspector = screen.getByRole('complementary', { name: '事件详情检查器' });
+    expect(within(inspector).getByText('工具观测文件操作')).toBeVisible();
+    expect(within(inspector).getAllByText('src/app.ts').length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole('button', { name: '原始 JSON' }));
     expect(within(inspector).getByText(/"toolCallId": "call_edit_1"/)).toBeVisible();
+    expect(within(inspector).getByText(/"kind": "tool.start"/)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: '结构化视图' }));
+
+    // Ledger ArrowDown / ArrowUp selection
+    fireEvent.keyDown(ledger, { key: 'ArrowDown' });
+    expect(
+      within(ledger).getByRole('button', { name: /执行终止：succeeded/ })
+    ).toHaveAttribute('aria-current', 'true');
+    fireEvent.keyDown(ledger, { key: 'ArrowUp' });
+    expect(
+      within(ledger).getByRole('button', { name: /编辑 app\.ts/ })
+    ).toHaveAttribute('aria-current', 'true');
 
     // Collapse all & expand all turns
     fireEvent.click(screen.getByRole('button', { name: '全部折叠' }));
@@ -732,7 +1270,7 @@ describe('DSX-3 ChatWorkspace end-to-end integration (zero extra fetches on 对�
 
     api.getChat.mockResolvedValue(chat);
     api.listInputs.mockResolvedValue(inputs);
-    api.getRecords.mockResolvedValue({ records, hasMore: false, nextAfterSequence: 12 });
+    api.getRecords.mockResolvedValue({ records, hasMore: false, nextAfterSequence: 15 });
     api.getExecution.mockImplementation(async (id: string) => executionModels[id]!);
 
     render(
@@ -755,6 +1293,9 @@ describe('DSX-3 ChatWorkspace end-to-end integration (zero extra fetches on 对�
     const cardBtn = await screen.findByRole('button', { name: /已编辑 2 个文件/ });
     expect(cardBtn).toHaveAttribute('aria-expanded', 'false');
     expect(screen.getAllByRole('region', { name: '本轮文件改动摘要' })).toHaveLength(1);
+    const card = screen.getByRole('region', { name: '本轮文件改动摘要' });
+    expect(within(card).getByText('目录已变更')).toBeVisible();
+    expect(within(card).queryByRole('button', { name: /在 Cursor 打开/ })).toBeNull();
     expect(api.getChatTurnSnapshot).not.toHaveBeenCalled();
 
     // Type draft text before switching to Trajectory view
@@ -777,17 +1318,24 @@ describe('DSX-3 ChatWorkspace end-to-end integration (zero extra fetches on 对�
     ).toHaveValue('保留未发送草稿');
 
     // Open right drawer diff tab from Card's "在侧边栏对比"
-    const cardBtnAfterReturn = screen.getByRole('button', { name: /已编辑 2 个文件/ });
+    const cardAfterReturn = screen.getByRole('region', { name: '本轮文件改动摘要' });
+    const cardBtnAfterReturn = within(cardAfterReturn).getByRole('button', {
+      name: /已编辑 2 个文件/
+    });
     fireEvent.click(cardBtnAfterReturn);
-    const appPathLabel = await screen.findByText('src/app.ts');
+    const appPathLabel = await within(cardAfterReturn).findByText('src/app.ts');
     fireEvent.click(appPathLabel.closest('button')!);
     expect(await screen.findByText(/const count = 42/)).toBeVisible();
+    expect(within(cardAfterReturn).getByText(/工作区目录已变更/)).toBeVisible();
     fireEvent.click(screen.getAllByRole('button', { name: '在侧边栏对比' })[0]!);
     expect(await screen.findByRole('tab', { name: '变更对比' })).toHaveAttribute(
       'aria-selected',
       'true'
     );
     expect(screen.getByText(/第 1 轮改动快照/)).toBeVisible();
+    expect(
+      screen.getAllByText(/工作区目录已变更，无法在当前目录打开历史轮次文件/).length
+    ).toBeGreaterThan(0);
     fireEvent.click(screen.getByRole('button', { name: 'Split' }));
     expect(
       screen.getByRole('region', { name: 'src/app.ts 双栏对比' })

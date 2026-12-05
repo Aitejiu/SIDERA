@@ -620,6 +620,20 @@
   white-space: nowrap;
 }
 
+.turn-changes-card__dir-note,
+.diff-review-pane__dir-note {
+  color: var(--muted);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.turn-changes-card__retry {
+  margin-left: 6px;
+  min-height: 22px;
+  padding: 0 8px;
+  font-size: 10.5px;
+}
+
 .turn-changes-card__body {
   border-top: 1px solid var(--line);
   background: var(--canvas);

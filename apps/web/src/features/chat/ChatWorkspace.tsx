@@ -2019,6 +2019,16 @@ function ChatMessages({
                         turnNumber={turnIndex + 1}
                         summary={assistant.turnChangesSummary}
                         hasWorkspaceDirectory={chat.directory !== undefined}
+                        workspaceDirectoryChanged={
+                          chat.directory === undefined ||
+                          turns
+                            .slice(turnIndex + 1)
+                            .some(
+                              (later) =>
+                                later.input.kind === 'directory_command' &&
+                                later.input.status === 'succeeded'
+                            )
+                        }
                         {...(onOpenDiffInDrawer === undefined
                           ? {}
                           : { onOpenDiffInDrawer })}

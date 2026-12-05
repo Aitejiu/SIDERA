@@ -871,7 +871,9 @@ function buildAssistant(input: ChatInput, records: readonly ChatRecord[]): Assis
   const terminal = [...executionRecords]
     .reverse()
     .find((record) => record.kind === 'terminal');
-  const terminalOutcome = terminal ? text(recordData(terminal).outcome) || null : null;
+  const terminalOutcome = terminal
+    ? text(recordData(terminal).outcome) ?? text(recordData(terminal).state) ?? null
+    : null;
 
   const isRunning =
     terminalOutcome === null &&

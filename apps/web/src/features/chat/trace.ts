@@ -555,7 +555,7 @@ function buildEvents(executionId: string, records: readonly ChatRecord[]): {
     if (record.kind.startsWith('tool.')) continue;
     if (record.kind === 'usage') continue;
     if (record.kind === 'terminal') {
-      const outcome = text(data.outcome) ?? null;
+      const outcome = text(data.outcome) ?? text(data.state) ?? null;
       terminalOutcome = outcome;
       events.push({
         key: `event:${executionId}:${order}:terminal`,

@@ -35,6 +35,7 @@ export interface TurnDiffReviewRequest {
   readonly summary: ChatTurnChangesSummary;
   readonly snapshot?: ChatTurnSnapshot;
   readonly initialFilePath?: string;
+  readonly workspaceDirectoryChanged?: boolean;
 }
 
 export interface TurnChangesCardProps {
@@ -43,6 +44,7 @@ export interface TurnChangesCardProps {
   readonly turnNumber?: number;
   readonly summary: ChatTurnChangesSummary;
   readonly hasWorkspaceDirectory?: boolean;
+  readonly workspaceDirectoryChanged?: boolean;
   readonly loadSnapshot?: (
     chatId: string,
     executionId: string,
@@ -58,6 +60,9 @@ type SnapshotLoadState =
   | { readonly kind: 'error'; readonly message: string };
 
 function summaryHeadline(summary: ChatTurnChangesSummary): string {
+  if (summary.source === 'observed_tools') {
+    return `已观测文件操作 ${summary.fileCount} 项`;
+  }
   const first = summary.files[0];
   if (summary.fileCount === 1 && first !== undefined) {
     const name = leafFileName(first.file);
@@ -66,6 +71,36 @@ function summaryHeadline(summary: ChatTurnChangesSummary): string {
     return `已编辑 ${name}`;
   }
   return `已编辑 ${summary.fileCount}${summary.more ? '+' : ''} 个文件`;
+}
+
+function summaryFromSnapshot(snapshot: ChatTurnSnapshot): ChatTurnChangesSummary {
+  const files = snapshot.status === 'ready' ? snapshot.files : [];
+  return {
+    source: 'authoritative',
+    fileCount: files.length,
+    additions: files.reduce((sum, item) => sum + item.additions, 0),
+    deletions: files.reduce((sum, item) => sum + item.deletions, 0),
+    more: snapshot.status === 'ready' ? snapshot.more : false,
+    truncated: snapshot.status === 'ready' ? snapshot.truncated : false,
+    files: files.map((item) => ({
+      file: item.file,
+      status: item.status,
+      additions: item.additions,
+      deletions: item.deletions
+    }))
+  };
+}
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  const selector =
+    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  return [...container.querySelectorAll<HTMLElement>(selector)].filter((element) => {
+    if (element.hasAttribute('hidden') || element.getAttribute('aria-hidden') === 'true') {
+      return false;
+    }
+    const style = window.getComputedStyle(element);
+    return style.display !== 'none' && style.visibility !== 'hidden';
+  });
 }
 
 function statusBadgeCode(status: ChatTurnSnapshotFileStatus): string {
@@ -78,6 +113,7 @@ export function TurnChangesCard({
   turnNumber,
   summary,
   hasWorkspaceDirectory = true,
+  workspaceDirectoryChanged = false,
   loadSnapshot,
   onOpenDiffInDrawer
 }: TurnChangesCardProps) {
@@ -91,6 +127,9 @@ export function TurnChangesCard({
   const ownerRef = useRef(`${chatId}\u0000${executionId}`);
   const controllerRef = useRef<AbortController | null>(null);
   const lightboxTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const lightboxRef = useRef<HTMLDivElement | null>(null);
+  const lightboxCloseRef = useRef<HTMLButtonElement | null>(null);
+  const canOpenWorkspaceTargets = hasWorkspaceDirectory && !workspaceDirectoryChanged;
 
   useEffect(() => {
     ownerRef.current = `${chatId}\u0000${executionId}`;
@@ -110,20 +149,54 @@ export function TurnChangesCard({
 
   useEffect(() => {
     if (lightboxPath === null) return;
+    const dialog = lightboxRef.current;
+    lightboxCloseRef.current?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        const menu = document.querySelector('[data-open-in-app-menu]');
+        if (menu !== null) return;
         event.preventDefault();
         event.stopPropagation();
         setLightboxPath(null);
-        lightboxTriggerRef.current?.focus();
+        window.requestAnimationFrame(() => lightboxTriggerRef.current?.focus());
+        return;
+      }
+      if (event.key !== 'Tab' || dialog === null) return;
+      const active = document.activeElement as HTMLElement | null;
+      if (active?.closest('[data-open-in-app-menu]')) return;
+      const focusables = getFocusableElements(dialog);
+      if (focusables.length === 0) {
+        event.preventDefault();
+        dialog.focus();
+        return;
+      }
+      const first = focusables[0]!;
+      const last = focusables[focusables.length - 1]!;
+      if (event.shiftKey && (active === first || active === null || !dialog.contains(active))) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (active === last || active === null || !dialog.contains(active))) {
+        event.preventDefault();
+        first.focus();
       }
     };
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target === null || dialog === null) return;
+      if (dialog.contains(target) || target.closest('[data-open-in-app-menu]')) return;
+      (lightboxCloseRef.current ?? dialog).focus();
+    };
     document.addEventListener('keydown', onKeyDown, true);
-    return () => document.removeEventListener('keydown', onKeyDown, true);
+    document.addEventListener('focusin', onFocusIn);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('focusin', onFocusIn);
+    };
   }, [lightboxPath]);
 
   const fetchSnapshot = useCallback(async () => {
-    if (snapshotState.kind === 'ready' || snapshotState.kind === 'loading') return;
+    if (snapshotState.kind === 'loading') return;
+    if (snapshotState.kind === 'ready' && snapshotState.snapshot.status === 'ready') return;
     const owner = `${chatId}\u0000${executionId}`;
     controllerRef.current?.abort();
     const controller = new AbortController();
@@ -144,12 +217,17 @@ export function TurnChangesCard({
       if (controller.signal.aborted || ownerRef.current !== owner) return;
       setSnapshotState({ kind: 'error', message: '本轮详细差异读取失败。' });
     }
-  }, [chatId, executionId, loadSnapshot, snapshotState.kind]);
+  }, [chatId, executionId, loadSnapshot, snapshotState]);
+
+  const snapshotNeedsReload =
+    snapshotState.kind === 'idle' ||
+    snapshotState.kind === 'error' ||
+    (snapshotState.kind === 'ready' && snapshotState.snapshot.status !== 'ready');
 
   const toggleCard = () => {
     const next = !expanded;
     setExpanded(next);
-    if (next && snapshotState.kind === 'idle') {
+    if (next && snapshotNeedsReload) {
       void fetchSnapshot();
     }
   };
@@ -168,9 +246,10 @@ export function TurnChangesCard({
       chatId,
       executionId,
       ...(turnNumber === undefined ? {} : { turnNumber }),
-      summary,
+      summary: displaySummary,
       ...(snapshotState.kind === 'ready' ? { snapshot: snapshotState.snapshot } : {}),
-      ...(initialFilePath === undefined ? {} : { initialFilePath })
+      ...(initialFilePath === undefined ? {} : { initialFilePath }),
+      ...(workspaceDirectoryChanged ? { workspaceDirectoryChanged: true } : {})
     });
   };
 
@@ -187,14 +266,22 @@ export function TurnChangesCard({
     snapshotState.kind === 'ready' && snapshotState.snapshot.status === 'ready'
       ? snapshotState.snapshot
       : null;
+  const authoritativeEmpty = readySnapshot !== null && readySnapshot.files.length === 0;
+  const displaySummary =
+    readySnapshot !== null
+      ? summary.source === 'authoritative' && summary.fileCount > 0
+        ? summary
+        : summaryFromSnapshot(readySnapshot)
+      : summary;
   const rows: readonly {
     readonly file: string;
     readonly status: ChatTurnSnapshotFileStatus;
     readonly additions: number;
     readonly deletions: number;
     readonly detail?: ChatTurnSnapshotFile;
-  }[] =
-    readySnapshot !== null && readySnapshot.files.length > 0
+  }[] = authoritativeEmpty
+    ? []
+    : readySnapshot !== null && readySnapshot.files.length > 0
       ? readySnapshot.files.map((item) => ({
           file: item.file,
           status: item.status,
@@ -210,10 +297,10 @@ export function TurnChangesCard({
         }));
 
   const headerOpenTarget =
-    summary.fileCount === 1 &&
-    summary.files[0] !== undefined &&
-    summary.files[0].status !== 'deleted'
-      ? summary.files[0].file
+    displaySummary.fileCount === 1 &&
+    displaySummary.files[0] !== undefined &&
+    displaySummary.files[0].status !== 'deleted'
+      ? displaySummary.files[0].file
       : undefined;
 
   return (
@@ -230,11 +317,15 @@ export function TurnChangesCard({
           ) : (
             <ChevronRight size={14} aria-hidden="true" />
           )}
-          <span className="turn-changes-card__title">{summaryHeadline(summary)}</span>
-          <span className="turn-changes-card__stats tabular-nums">
-            <span className="turn-changes__add">+{summary.additions}</span>
-            <span className="turn-changes__del">-{summary.deletions}</span>
+          <span className="turn-changes-card__title">
+            {authoritativeEmpty ? '本轮最终无净文件变更' : summaryHeadline(displaySummary)}
           </span>
+          {!authoritativeEmpty && displaySummary.source === 'authoritative' ? (
+            <span className="turn-changes-card__stats tabular-nums">
+              <span className="turn-changes__add">+{displaySummary.additions}</span>
+              <span className="turn-changes__del">-{displaySummary.deletions}</span>
+            </span>
+          ) : null}
         </button>
 
         <div className="turn-changes-card__actions">
@@ -248,7 +339,14 @@ export function TurnChangesCard({
               <span>在侧边栏对比</span>
             </button>
           ) : null}
-          {hasWorkspaceDirectory ? (
+          {workspaceDirectoryChanged ? (
+            <span
+              className="turn-changes-card__dir-note"
+              title="工作区目录已变更，无法在当前目录打开历史轮次文件"
+            >
+              目录已变更
+            </span>
+          ) : canOpenWorkspaceTargets ? (
             <OpenInAppButton
               chatId={chatId}
               {...(headerOpenTarget === undefined ? {} : { relativePath: headerOpenTarget })}
@@ -264,14 +362,38 @@ export function TurnChangesCard({
               正在按需加载完整差异快照…
             </p>
           ) : null}
+          {workspaceDirectoryChanged ? (
+            <p className="turn-changes-card__status" role="status">
+              工作区目录已变更，仅展示本轮历史快照补丁；无法在当前目录打开历史轮次文件。
+            </p>
+          ) : null}
+          {authoritativeEmpty ? (
+            <p className="turn-changes-card__status" role="status">
+              本轮最终无净文件变更（权威快照）。
+            </p>
+          ) : null}
           {snapshotState.kind === 'error' ? (
             <p className="turn-changes-card__status" role="alert">
               {snapshotState.message}（仅展示终态摘要计数）
+              <button
+                type="button"
+                className="quiet-button turn-changes-card__retry"
+                onClick={() => void fetchSnapshot()}
+              >
+                重试
+              </button>
             </p>
           ) : null}
           {snapshotState.kind === 'ready' && snapshotState.snapshot.status !== 'ready' ? (
             <p className="turn-changes-card__status" role="status">
-              详细文本补丁不可用（{snapshotState.snapshot.reasonCode}），以下为改动文件摘要。
+              详细文本补丁暂不可用（{snapshotState.snapshot.reasonCode}），以下为改动文件摘要。
+              <button
+                type="button"
+                className="quiet-button turn-changes-card__retry"
+                onClick={() => void fetchSnapshot()}
+              >
+                重试
+              </button>
             </p>
           ) : null}
 
@@ -331,7 +453,7 @@ export function TurnChangesCard({
                           在侧边栏对比
                         </button>
                       ) : null}
-                      {hasWorkspaceDirectory && row.status !== 'deleted' ? (
+                      {canOpenWorkspaceTargets && row.status !== 'deleted' ? (
                         <OpenInAppButton
                           chatId={chatId}
                           relativePath={row.file}
@@ -342,7 +464,7 @@ export function TurnChangesCard({
                     </div>
                   </div>
 
-                  {isImage && hasWorkspaceDirectory ? (
+                  {isImage && canOpenWorkspaceTargets ? (
                     <div className="turn-changes-card__image-box">
                       {!previewBroken ? (
                         <button
@@ -421,21 +543,27 @@ export function TurnChangesCard({
           aria-label={`图片预览 ${lightboxPath}`}
           onClick={() => {
             setLightboxPath(null);
-            lightboxTriggerRef.current?.focus();
+            window.requestAnimationFrame(() => lightboxTriggerRef.current?.focus());
           }}
         >
-          <div className="image-lightbox" onClick={(event) => event.stopPropagation()}>
+          <div
+            ref={lightboxRef}
+            className="image-lightbox"
+            tabIndex={-1}
+            onClick={(event) => event.stopPropagation()}
+          >
             <header className="image-lightbox__head">
               <code>{lightboxPath}</code>
               <div className="image-lightbox__actions">
                 <OpenInAppButton chatId={chatId} relativePath={lightboxPath} />
                 <button
+                  ref={lightboxCloseRef}
                   type="button"
                   className="quiet-button"
                   aria-label="关闭图片预览"
                   onClick={() => {
                     setLightboxPath(null);
-                    lightboxTriggerRef.current?.focus();
+                    window.requestAnimationFrame(() => lightboxTriggerRef.current?.focus());
                   }}
                 >
                   <X size={14} aria-hidden="true" />

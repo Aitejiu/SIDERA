@@ -6024,11 +6024,18 @@
 
 .trajectory-swimlane__head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   color: var(--muted);
   font-size: 11px;
+}
+
+.trajectory-swimlane__legend {
+  color: var(--faint);
+  font-size: 10.5px;
+  white-space: nowrap;
 }
 
 .trajectory-swimlane__track {
@@ -6229,6 +6236,7 @@
 
 .trajectory-turn__header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   width: 100%;
@@ -6254,6 +6262,16 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   font-weight: 500;
+}
+
+.trajectory-turn__telemetry {
+  flex: 1 0 100%;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--faint);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .trajectory-turn__meta {

@@ -79,8 +79,8 @@ function loadLocalAppsOnce(): Promise<readonly LocalAppDescriptor[]> {
       return list;
     })
     .catch(() => {
-      cachedApps = FALLBACK_SYSTEM_APPS;
-      notifyAppList();
+      // A transient discovery failure must not become a permanent catalog fact.
+      // Keep the cache empty so a later mount/retry can discover real editors.
       return FALLBACK_SYSTEM_APPS;
     })
     .finally(() => {
@@ -190,8 +190,12 @@ export function OpenInAppButton({
   const [inlineError, setInlineError] = useState<string | null>(null);
   const openingRef = useRef(false);
   const mountedRef = useRef(true);
+  const primaryBtnRef = useRef<HTMLButtonElement | null>(null);
   const caretBtnRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const targetKey = `${chatId}\u0000${relativePath ?? ''}\u0000${line ?? ''}`;
+  const targetKeyRef = useRef(targetKey);
+  targetKeyRef.current = targetKey;
   const popoverStyle = useContainedPopoverStyle(
     caretBtnRef,
     menuOpen,
@@ -211,7 +215,17 @@ export function OpenInAppButton({
   useEffect(() => {
     setInlineError(null);
     setMenuOpen(false);
-  }, [chatId, relativePath]);
+  }, [chatId, line, relativePath]);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const focusFrame = window.requestAnimationFrame(() => {
+      menuRef.current
+        ?.querySelector<HTMLButtonElement>('[role="menuitemradio"]:not([disabled])')
+        ?.focus();
+    });
+    return () => window.cancelAnimationFrame(focusFrame);
+  }, [menuOpen]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -241,6 +255,7 @@ export function OpenInAppButton({
   const executeOpen = useCallback(
     async (app: LocalAppDescriptor) => {
       if (openingRef.current || disabled) return;
+      const requestTargetKey = targetKey;
       openingRef.current = true;
       setOpening(true);
       setInlineError(null);
@@ -258,10 +273,10 @@ export function OpenInAppButton({
           ...(lineArg === undefined ? {} : { line: lineArg }),
           appId: app.id
         });
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || targetKeyRef.current !== requestTargetKey) return;
         onOpened?.(receipt);
       } catch (error) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || targetKeyRef.current !== requestTargetKey) return;
         const msg = openLocalErrorLabel(error);
         setInlineError(msg);
         onError?.(msg);
@@ -272,7 +287,7 @@ export function OpenInAppButton({
         }
       }
     },
-    [chatId, disabled, line, onError, onOpened, relativePath]
+    [chatId, disabled, line, onError, onOpened, relativePath, targetKey]
   );
 
   const targetLabel = relativePath ? ` ${relativePath}` : '';
@@ -295,6 +310,7 @@ export function OpenInAppButton({
       onClick={(event) => event.stopPropagation()}
     >
       <button
+        ref={primaryBtnRef}
         type="button"
         className="open-in-app__primary"
         aria-label={openActionLabel}
@@ -323,9 +339,31 @@ export function OpenInAppButton({
         <div
           ref={menuRef}
           className="composer-popover open-in-app__menu"
+          data-open-in-app-menu="true"
           role="menu"
           aria-label="打开方式列表"
-          style={popoverStyle}
+          style={{ ...popoverStyle, zIndex: 150 }}
+          onKeyDown={(event) => {
+            if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+            const options = [
+              ...(menuRef.current?.querySelectorAll<HTMLButtonElement>(
+                '[role="menuitemradio"]:not([disabled])'
+              ) ?? [])
+            ];
+            if (options.length === 0) return;
+            event.preventDefault();
+            const active = document.activeElement as HTMLButtonElement | null;
+            const index = active === null ? -1 : options.indexOf(active);
+            const nextIndex =
+              event.key === 'Home'
+                ? 0
+                : event.key === 'End'
+                  ? options.length - 1
+                  : event.key === 'ArrowDown'
+                    ? (index + 1 + options.length) % options.length
+                    : (index - 1 + options.length) % options.length;
+            options[nextIndex]?.focus();
+          }}
         >
           {apps.map((app) => {
             const isSelected = app.id === preferred.id;
@@ -341,6 +379,7 @@ export function OpenInAppButton({
                   if (!app.available || opening) return;
                   writeStoredAppChoice(app.id);
                   setMenuOpen(false);
+                  primaryBtnRef.current?.focus();
                   void executeOpen(app);
                 }}
               >

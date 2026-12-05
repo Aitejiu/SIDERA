@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent
+} from 'react';
 import {
   Activity,
   AlertCircle,
@@ -24,7 +31,7 @@ import {
 import { chatApi } from '../../shared/api/client.js';
 import { classifySingleTool } from './activitySummary.js';
 import { ChatCopyButton } from './ChatCopyButton.js';
-import { leafFileName } from './diffUtils.js';
+import { leafFileName, parseObservedToolFileChanges } from './diffUtils.js';
 import { OpenInAppButton } from './OpenInAppButton.js';
 import type { TurnDiffReviewRequest } from './TurnChangesCard.js';
 import { UnifiedDiffView } from './UnifiedDiffView.js';
@@ -55,6 +62,8 @@ export type TrajectoryEventStatus =
   | 'interrupted'
   | 'unknown';
 
+type TrajectoryTimeKind = 'verified_span' | 'recorded_at' | 'unknown';
+
 interface TrajectoryEventItem {
   readonly id: string;
   readonly turnNumber: number;
@@ -69,7 +78,9 @@ interface TrajectoryEventItem {
   readonly startIso: string | null;
   readonly endIso: string | null;
   readonly durationMs: number | null;
+  readonly timeKind: TrajectoryTimeKind;
   readonly isSingleTimestamp: boolean;
+  readonly workspaceDirectoryChanged: boolean;
   readonly targetPath: string | null;
   readonly inputPreview: TracePreview | null;
   readonly outputPreview: TracePreview | null;
@@ -82,7 +93,7 @@ interface TrajectoryEventItem {
   readonly snapshot: ExecutionSnapshot | undefined;
   readonly usage: ReturnType<typeof applyExecutionSnapshot>['usage'];
   readonly searchText: string;
-  readonly rawPayload: unknown;
+  readonly rawRecords: readonly ChatRecord[];
 }
 
 interface TrajectoryTurnGroup {
@@ -95,6 +106,10 @@ interface TrajectoryTurnGroup {
   readonly startIso: string | null;
   readonly endIso: string | null;
   readonly durationMs: number | null;
+  readonly timeKind: TrajectoryTimeKind;
+  readonly modelLabel: string;
+  readonly tokenLabel: string;
+  readonly contextLabel: string;
   readonly snapshot: ExecutionSnapshot | undefined;
   readonly events: readonly TrajectoryEventItem[];
 }
@@ -142,6 +157,23 @@ function formatClockTime(iso: string | null | undefined): string {
   }
 }
 
+function eventTimeLabel(event: {
+  readonly durationMs: number | null;
+  readonly status: TrajectoryEventStatus;
+  readonly startIso: string | null;
+  readonly timeKind: TrajectoryTimeKind;
+}): string {
+  if (event.durationMs !== null) return formatVerifiedDuration(event.durationMs);
+  if (event.startIso === null) return '时间未知';
+  if (event.status === 'in_progress') {
+    return `进行中 · 记录于 ${formatClockTime(event.startIso)}`;
+  }
+  if (event.timeKind === 'recorded_at') {
+    return `记录于 ${formatClockTime(event.startIso)}`;
+  }
+  return formatClockTime(event.startIso);
+}
+
 function formatVerifiedDuration(durationMs: number | null): string {
   if (durationMs === null || !Number.isFinite(durationMs) || durationMs < 0) {
     return '未测得耗时';
@@ -183,13 +215,142 @@ function mapTurnOutcomeStatus(
   outcome: string | null,
   inputStatus: string
 ): { readonly status: TrajectoryEventStatus; readonly label: string } {
-  if (outcome === 'succeeded') return { status: 'completed', label: '已完成' };
+  if (outcome === 'succeeded' || outcome === 'completed') {
+    return { status: 'completed', label: '已完成' };
+  }
   if (outcome === 'failed') return { status: 'failed', label: '失败' };
   if (outcome === 'interrupted') return { status: 'interrupted', label: '已中断' };
   if (outcome === 'unknown') return { status: 'unknown', label: '未确认' };
-  if (inputStatus === 'withdrawn') return { status: 'interrupted', label: '已撤回' };
-  if (inputStatus === 'rejected') return { status: 'failed', label: '已拒绝' };
+  if (inputStatus === 'succeeded') return { status: 'completed', label: '已完成' };
+  if (inputStatus === 'failed' || inputStatus === 'rejected') {
+    return { status: 'failed', label: inputStatus === 'rejected' ? '已拒绝' : '失败' };
+  }
+  if (inputStatus === 'interrupted' || inputStatus === 'withdrawn') {
+    return { status: 'interrupted', label: inputStatus === 'withdrawn' ? '已撤回' : '已中断' };
+  }
+  if (inputStatus === 'unknown') return { status: 'unknown', label: '未确认' };
   return { status: 'in_progress', label: '进行中' };
+}
+
+function asRecord(value: unknown): Readonly<Record<string, unknown>> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Readonly<Record<string, unknown>>)
+    : null;
+}
+
+function isoTimestamp(value: unknown): string | null {
+  if (typeof value !== 'string' || value.trim() === '') return null;
+  return Number.isFinite(Date.parse(value)) ? value : null;
+}
+
+interface VerifiedSpan {
+  readonly startIso: string;
+  readonly endIso: string;
+  readonly durationMs: number;
+}
+
+function verifiedSpanFrom(value: unknown): VerifiedSpan | null {
+  const record = asRecord(value);
+  if (record === null) return null;
+  const startIso = isoTimestamp(record.startedAt);
+  const endIso = isoTimestamp(record.finishedAt ?? record.completedAt);
+  if (startIso === null || endIso === null) return null;
+  const startMs = Date.parse(startIso);
+  const endMs = Date.parse(endIso);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) return null;
+  return { startIso, endIso, durationMs: endMs - startMs };
+}
+
+function verifiedSpanForRecords(
+  records: readonly ChatRecord[]
+): VerifiedSpan | null {
+  let startIso: string | null = null;
+  let endIso: string | null = null;
+  for (const record of records) {
+    const span = verifiedSpanFrom(record.data);
+    if (span !== null) return span;
+    const data = asRecord(record.data);
+    if (data === null) continue;
+    startIso ??= isoTimestamp(data.startedAt);
+    endIso ??= isoTimestamp(data.finishedAt ?? data.completedAt);
+  }
+  if (startIso === null || endIso === null) return null;
+  const startMs = Date.parse(startIso);
+  const endMs = Date.parse(endIso);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) return null;
+  return { startIso, endIso, durationMs: endMs - startMs };
+}
+
+function executionSpanForRecords(
+  records: readonly ChatRecord[]
+): VerifiedSpan | null {
+  let startIso: string | null = null;
+  let endIso: string | null = null;
+  for (const record of records) {
+    if (record.kind !== 'execution.started' && record.kind !== 'terminal') continue;
+    const span = verifiedSpanFrom(record.data);
+    if (span !== null) return span;
+    const data = asRecord(record.data);
+    if (data === null) continue;
+    startIso ??= isoTimestamp(data.startedAt);
+    endIso ??= isoTimestamp(data.finishedAt ?? data.completedAt);
+  }
+  if (startIso === null || endIso === null) return null;
+  const startMs = Date.parse(startIso);
+  const endMs = Date.parse(endIso);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) return null;
+  return { startIso, endIso, durationMs: endMs - startMs };
+}
+
+function recordTimeIso(record: ChatRecord | undefined): string | null {
+  return record === undefined ? null : isoTimestamp(record.createdAt);
+}
+
+function timeKindFor(
+  durationMs: number | null,
+  startIso: string | null
+): TrajectoryTimeKind {
+  if (durationMs !== null) return 'verified_span';
+  return startIso === null ? 'unknown' : 'recorded_at';
+}
+
+function terminalStateFromRecords(records: readonly ChatRecord[]): string | null {
+  for (let index = records.length - 1; index >= 0; index -= 1) {
+    const record = records[index]!;
+    if (record.kind !== 'terminal') continue;
+    const data = asRecord(record.data);
+    const state = data?.state ?? data?.outcome;
+    return typeof state === 'string' ? state : null;
+  }
+  return null;
+}
+
+function usageContextFromRecords(
+  records: readonly ChatRecord[]
+): { readonly tokens: number; readonly window: number } | null {
+  for (let index = records.length - 1; index >= 0; index -= 1) {
+    const record = records[index]!;
+    if (record.kind !== 'usage') continue;
+    const data = asRecord(record.data);
+    const tokens = data?.contextTokens;
+    const window = data?.contextWindow;
+    if (
+      typeof tokens === 'number' &&
+      Number.isFinite(tokens) &&
+      typeof window === 'number' &&
+      Number.isFinite(window) &&
+      window > 0
+    ) {
+      return { tokens, window };
+    }
+  }
+  return null;
+}
+
+function formatModelLabel(
+  model: ExecutionSnapshot['requestedModel'] | undefined
+): string {
+  return model === undefined ? '模型未核验' : `${model.providerId}/${model.modelId}`;
 }
 
 function looksLikeRelativeWorkspacePath(candidate: string | null): candidate is string {
@@ -320,46 +481,84 @@ export function ChatTrajectoryView({
       const snapshot = assistant ? executionModels[assistant.executionId] : undefined;
       const traceView = assistant ? applyExecutionSnapshot(assistant.trace, snapshot) : null;
       const execRecords = assistant ? (recordsByExecution.get(assistant.executionId) ?? []) : [];
-      const terminalOutcome = traceView?.terminalOutcome ?? assistant?.terminalOutcome ?? null;
+      const terminalOutcome =
+        terminalStateFromRecords(execRecords) ??
+        traceView?.terminalOutcome ??
+        assistant?.terminalOutcome ??
+        null;
       const turnOutcome = mapTurnOutcomeStatus(terminalOutcome, turn.input.status);
       const events: TrajectoryEventItem[] = [];
+      const workspaceDirectoryChanged =
+        directory === undefined ||
+        turns
+          .slice(index + 1)
+          .some(
+            (later) =>
+              later.input.kind === 'directory_command' &&
+              later.input.status === 'succeeded'
+          );
 
-      const turnStartIso = execRecords[0]?.createdAt ?? turn.input.createdAt ?? null;
-      const terminalRecord =
-        terminalOutcome !== null
-          ? [...execRecords].reverse().find((r) => r.kind === 'terminal')
-          : undefined;
-      const turnEndIso =
-        terminalOutcome !== null && terminalRecord ? terminalRecord.createdAt : null;
-      const startMs = parseTimeMs(turnStartIso);
-      const endMs = parseTimeMs(turnEndIso);
-      const turnDurationMs =
-        startMs !== null && endMs !== null && endMs >= startMs && execRecords.length >= 2
-          ? endMs - startMs
-          : null;
+      const turnSpan = executionSpanForRecords(execRecords);
+      const firstExecutionRecord = execRecords[0];
+      const turnStartIso =
+        turnSpan?.startIso ??
+        recordTimeIso(firstExecutionRecord) ??
+        isoTimestamp(turn.input.createdAt);
+      const turnEndIso = turnSpan?.endIso ?? null;
+      const turnDurationMs = turnSpan?.durationMs ?? null;
+      const turnTimeKind = timeKindFor(turnDurationMs, turnStartIso);
+      const terminalRecord = [...execRecords].reverse().find((r) => r.kind === 'terminal');
+      const usage = traceView?.usage;
+      const model =
+        snapshot?.reportedModel ??
+        snapshot?.requestedModel ??
+        traceView?.reportedModel ??
+        traceView?.requestedModel;
+      const modelLabel = formatModelLabel(model);
+      const tokenLabel = usage?.tokens
+        ? `入 ${formatUsageNumber(usage.tokens.input)} / 出 ${formatUsageNumber(usage.tokens.output)}`
+        : 'Token 未提供';
+      const contextUsage = usageContextFromRecords(execRecords);
+      const contextLabel = contextUsage
+        ? `${Math.round((contextUsage.tokens / contextUsage.window) * 100)}%`
+        : '未知';
 
-      // User input event
       const trimmedInput = turn.input.text.trim();
+      const inputRecords = records.filter((record) => {
+        if (record.kind !== 'input.submitted') return false;
+        const data = asRecord(record.data);
+        return data?.inputId === turn.input.inputId;
+      });
+      const inputTimeIso =
+        recordTimeIso(inputRecords[0]) ?? isoTimestamp(turn.input.createdAt);
+      const isDirectoryCommand = turn.input.kind === 'directory_command';
+      const inputStatusInfo = isDirectoryCommand
+        ? mapTurnOutcomeStatus(null, turn.input.status)
+        : { status: 'completed' as const, label: '已发送' };
       events.push({
         id: `${turn.input.inputId}:user_input`,
         turnNumber,
         inputId: turn.input.inputId,
         executionId: assistant?.executionId ?? null,
-        category: 'user_input',
-        categoryLabel: '用户输入',
-        title: trimmedInput
-          ? trimmedInput.split('\n')[0]!.slice(0, 72)
-          : '(空输入)',
+        category: isDirectoryCommand ? 'system_compaction' : 'user_input',
+        categoryLabel: isDirectoryCommand ? '本机命令' : '用户输入',
+        title: isDirectoryCommand
+          ? `目录切换 ${trimmedInput || '(空命令)'}`
+          : trimmedInput
+            ? trimmedInput.split('\n')[0]!.slice(0, 72)
+            : '(空输入)',
         subtitle:
           (turn.input.projectRefs?.length ?? 0) > 0 || (turn.input.attachments?.length ?? 0) > 0
             ? `@引用 ${turn.input.projectRefs?.length ?? 0} · 附件 ${turn.input.attachments?.length ?? 0}`
             : null,
-        status: 'completed',
-        statusLabel: turn.input.kind === 'directory_command' ? '目录切换' : '已发送',
-        startIso: turn.input.createdAt,
+        status: inputStatusInfo.status,
+        statusLabel: inputStatusInfo.label,
+        startIso: inputTimeIso,
         endIso: null,
         durationMs: null,
+        timeKind: timeKindFor(null, inputTimeIso),
         isSingleTimestamp: true,
+        workspaceDirectoryChanged,
         targetPath: null,
         inputPreview: null,
         outputPreview: null,
@@ -371,14 +570,20 @@ export function ChatTrajectoryView({
         filePathForDiff: null,
         snapshot,
         usage: null,
-        searchText: `${turn.input.inputId} ${turn.input.text}`.toLowerCase(),
-        rawPayload: turn.input
+        searchText: `${turn.input.inputId} ${turn.input.kind} ${turn.input.text}`.toLowerCase(),
+        rawRecords: inputRecords
       });
 
       if (assistant && traceView) {
         // Reasoning event
         if (assistant.reasoning.trim().length > 0) {
-          const reasoningRecord = execRecords.find((r) => r.kind === 'reasoning.delta');
+          const reasoningRecords = execRecords.filter((r) => r.kind === 'reasoning.delta');
+          const reasoningSpan = verifiedSpanForRecords(reasoningRecords);
+          const reasoningStartIso =
+            reasoningSpan?.startIso ??
+            recordTimeIso(reasoningRecords[0]) ??
+            turnStartIso;
+          const reasoningDurationMs = reasoningSpan?.durationMs ?? null;
           events.push({
             id: `${turn.input.inputId}:reasoning`,
             turnNumber,
@@ -388,12 +593,14 @@ export function ChatTrajectoryView({
             categoryLabel: '思考过程',
             title: `${roleName} 思考链 (${assistant.reasoning.length} 字符)`,
             subtitle: assistant.reasoning.trim().split('\n')[0]?.slice(0, 68) ?? null,
-            status: terminalOutcome === null ? 'in_progress' : 'completed',
-            statusLabel: terminalOutcome === null ? '进行中' : '已记录',
-            startIso: reasoningRecord?.createdAt ?? turnStartIso,
-            endIso: null,
-            durationMs: null,
-            isSingleTimestamp: true,
+            status: turnOutcome.status === 'in_progress' ? 'in_progress' : 'completed',
+            statusLabel: turnOutcome.status === 'in_progress' ? '进行中' : '已记录',
+            startIso: reasoningStartIso,
+            endIso: reasoningSpan?.endIso ?? null,
+            durationMs: reasoningDurationMs,
+            timeKind: timeKindFor(reasoningDurationMs, reasoningStartIso),
+            isSingleTimestamp: reasoningDurationMs === null,
+            workspaceDirectoryChanged,
             targetPath: null,
             inputPreview: null,
             outputPreview: null,
@@ -406,11 +613,7 @@ export function ChatTrajectoryView({
             snapshot,
             usage: traceView.usage,
             searchText: `reasoning thinking ${assistant.reasoning}`.toLowerCase(),
-            rawPayload: {
-              executionId: assistant.executionId,
-              reasoningLength: assistant.reasoning.length,
-              reasoning: assistant.reasoning
-            }
+            rawRecords: reasoningRecords
           });
         }
 
@@ -420,32 +623,35 @@ export function ChatTrajectoryView({
             const tool = item.tool;
             const classified = classifySingleTool(tool);
             const toolStatus = mapToolStatus(tool.status);
-            const firstFragRecord = tool.fragments[0]
-              ? recordBySequence.get(tool.fragments[0].sequence)
-              : undefined;
-            const lastFragRecord =
-              tool.fragments.length > 0
-                ? recordBySequence.get(tool.fragments[tool.fragments.length - 1]!.sequence)
-                : undefined;
-
-            const hasVerifiedStart = !tool.startMissing && firstFragRecord !== undefined;
-            const hasVerifiedEnd =
-              !tool.resultMissing &&
-              (tool.status === 'completed' || tool.status === 'failed') &&
-              tool.fragments.length >= 2 &&
-              lastFragRecord !== undefined;
-            const toolStartIso = hasVerifiedStart ? firstFragRecord.createdAt : lastFragRecord?.createdAt ?? null;
-            const toolEndIso = hasVerifiedStart && hasVerifiedEnd ? lastFragRecord.createdAt : null;
-            const toolStartMs = parseTimeMs(toolStartIso);
-            const toolEndMs = parseTimeMs(toolEndIso);
-            const toolDurationMs =
-              hasVerifiedStart &&
-              hasVerifiedEnd &&
-              toolStartMs !== null &&
-              toolEndMs !== null &&
-              toolEndMs >= toolStartMs
-                ? toolEndMs - toolStartMs
-                : null;
+            const toolRecords = tool.fragments
+              .map((fragment) => recordBySequence.get(fragment.sequence))
+              .filter((record): record is ChatRecord => record !== undefined);
+            const toolSpan = verifiedSpanForRecords(toolRecords);
+            const toolStartIso = toolSpan?.startIso ?? recordTimeIso(toolRecords[0]);
+            const toolEndIso = toolSpan?.endIso ?? null;
+            const toolDurationMs = toolSpan?.durationMs ?? null;
+            const observedByFile = new Map<string, ChatTurnChangesSummary['files'][number]>();
+            for (const record of toolRecords) {
+              if (record.kind !== 'tool.result') continue;
+              for (const parsed of parseObservedToolFileChanges(
+                asRecord(record.data)?.fileChanges
+              )) {
+                observedByFile.set(parsed.file, parsed);
+              }
+            }
+            const observedFiles = [...observedByFile.values()];
+            const toolFileSummary: ChatTurnChangesSummary | null =
+              observedFiles.length === 0
+                ? null
+                : {
+                    source: 'observed_tools',
+                    fileCount: observedFiles.length,
+                    additions: observedFiles.reduce((sum, file) => sum + file.additions, 0),
+                    deletions: observedFiles.reduce((sum, file) => sum + file.deletions, 0),
+                    more: false,
+                    truncated: false,
+                    files: observedFiles
+                  };
 
             const identityNotes: string[] = [];
             if (tool.identity === 'missing') identityNotes.push('无真实 toolCallId，未跨片段合并');
@@ -465,13 +671,17 @@ export function ChatTrajectoryView({
               category: 'tool_call',
               categoryLabel: `工具 · ${classified.categoryLabel}`,
               title: classified.headline,
-              subtitle: classified.detailTarget ?? tool.name,
+              subtitle: observedFiles.length
+                ? `${classified.detailTarget ?? tool.name} · 观测文件 ${observedFiles.length} 项`
+                : (classified.detailTarget ?? tool.name),
               status: toolStatus.status,
               statusLabel: toolStatus.label,
               startIso: toolStartIso,
               endIso: toolEndIso,
               durationMs: toolDurationMs,
+              timeKind: timeKindFor(toolDurationMs, toolStartIso),
               isSingleTimestamp: toolDurationMs === null,
+              workspaceDirectoryChanged,
               targetPath: validTarget,
               inputPreview: tool.input,
               outputPreview: tool.output,
@@ -479,7 +689,7 @@ export function ChatTrajectoryView({
               textBody: null,
               toolCallId: tool.toolCallId,
               toolIdentityNote: identityNotes.length > 0 ? identityNotes.join('；') : null,
-              fileSummary: null,
+              fileSummary: toolFileSummary,
               filePathForDiff: validTarget,
               snapshot,
               usage: traceView.usage,
@@ -489,19 +699,31 @@ export function ChatTrajectoryView({
                 tool.toolCallId ?? '',
                 classified.headline,
                 classified.detailTarget ?? '',
+                ...observedFiles.map((file) => file.file),
                 previewToSearchString(tool.input),
                 previewToSearchString(tool.output),
                 previewToSearchString(tool.error)
               ]
                 .join(' ')
                 .toLowerCase(),
-              rawPayload: tool
+              rawRecords: toolRecords
             });
           } else {
             const event = item.event;
             if (event.kind === 'reasoning' || event.kind === 'reply') continue;
-            const isSystemError =
-              event.kind === 'terminal' && event.label.includes('失败');
+            const rawRecord = recordBySequence.get(event.order);
+            const rawData = asRecord(rawRecord?.data);
+            const rawState =
+              typeof rawData?.state === 'string'
+                ? rawData.state
+                : typeof rawData?.outcome === 'string'
+                  ? rawData.outcome
+                  : terminalOutcome;
+            const systemStatus =
+              event.kind === 'terminal'
+                ? mapTurnOutcomeStatus(rawState, '')
+                : { status: 'completed' as const, label: '已记录' };
+            const systemStartIso = recordTimeIso(rawRecord) ?? turnStartIso;
             events.push({
               id: `${turn.input.inputId}:event:${event.key}`,
               turnNumber,
@@ -511,12 +733,14 @@ export function ChatTrajectoryView({
               categoryLabel: '系统事件',
               title: event.label,
               subtitle: event.recordCount > 1 ? `${event.recordCount} 条记录` : null,
-              status: isSystemError ? 'failed' : 'completed',
-              statusLabel: isSystemError ? '异常' : '已记录',
-              startIso: null,
+              status: systemStatus.status,
+              statusLabel: systemStatus.label,
+              startIso: systemStartIso,
               endIso: null,
               durationMs: null,
+              timeKind: timeKindFor(null, systemStartIso),
               isSingleTimestamp: true,
+              workspaceDirectoryChanged,
               targetPath: null,
               inputPreview: null,
               outputPreview: event.preview,
@@ -528,8 +752,8 @@ export function ChatTrajectoryView({
               filePathForDiff: null,
               snapshot,
               usage: traceView.usage,
-              searchText: `${event.label} ${event.kind} ${previewToSearchString(event.preview)}`.toLowerCase(),
-              rawPayload: event
+              searchText: `${event.label} ${event.kind} ${rawState ?? ''} ${previewToSearchString(event.preview)}`.toLowerCase(),
+              rawRecords: rawRecord === undefined ? [] : [rawRecord]
             });
           }
         }
@@ -539,6 +763,7 @@ export function ChatTrajectoryView({
           const summary = assistant.turnChangesSummary;
           const fileNames = summary.files.map((file) => leafFileName(file.file)).join('、');
           const summaryRecord = execRecords.find((r) => r.kind === 'terminal');
+          const summaryStartIso = recordTimeIso(summaryRecord) ?? turnStartIso;
           events.push({
             id: `${turn.input.inputId}:file_change`,
             turnNumber,
@@ -546,14 +771,22 @@ export function ChatTrajectoryView({
             executionId: assistant.executionId,
             category: 'file_change',
             categoryLabel: '文件变更',
-            title: `本轮改动 ${summary.fileCount} 个文件 (+${summary.additions} / -${summary.deletions})`,
+            title:
+              summary.source === 'observed_tools'
+                ? `已观测文件操作 ${summary.fileCount} 项`
+                : `本轮改动 ${summary.fileCount} 个文件 (+${summary.additions} / -${summary.deletions})`,
             subtitle: fileNames,
             status: 'completed',
-            statusLabel: `+${summary.additions} -${summary.deletions}`,
-            startIso: summaryRecord?.createdAt ?? turnEndIso,
+            statusLabel:
+              summary.source === 'observed_tools'
+                ? '观测记录'
+                : `+${summary.additions} -${summary.deletions}`,
+            startIso: summaryStartIso,
             endIso: null,
             durationMs: null,
+            timeKind: timeKindFor(null, summaryStartIso),
             isSingleTimestamp: true,
+            workspaceDirectoryChanged,
             targetPath: summary.files[0]?.file ?? null,
             inputPreview: null,
             outputPreview: null,
@@ -568,12 +801,24 @@ export function ChatTrajectoryView({
             searchText: `file diff changes ${summary.files
               .map((f) => `${f.file} ${f.status}`)
               .join(' ')}`.toLowerCase(),
-            rawPayload: summary
+            rawRecords: summaryRecord === undefined ? [] : [summaryRecord]
           });
         }
 
         // Assistant output event
         if (assistant.text.trim().length > 0 || terminalOutcome !== null) {
+          const assistantRecords = execRecords.filter(
+            (record) =>
+              record.kind === 'reply.delta' ||
+              (record.kind === 'status' &&
+                typeof asRecord(record.data)?.finalText === 'string')
+          );
+          const assistantSpan = verifiedSpanForRecords(assistantRecords);
+          const assistantStartIso =
+            assistantSpan?.startIso ??
+            recordTimeIso(assistantRecords[assistantRecords.length - 1]) ??
+            turnStartIso;
+          const assistantDurationMs = assistantSpan?.durationMs ?? null;
           events.push({
             id: `${turn.input.inputId}:assistant_output`,
             turnNumber,
@@ -588,10 +833,12 @@ export function ChatTrajectoryView({
             subtitle: `${assistant.text.length} 字符`,
             status: turnOutcome.status,
             statusLabel: turnOutcome.label,
-            startIso: turnEndIso ?? turnStartIso,
-            endIso: null,
-            durationMs: turnDurationMs,
-            isSingleTimestamp: turnDurationMs === null,
+            startIso: assistantStartIso,
+            endIso: assistantSpan?.endIso ?? null,
+            durationMs: assistantDurationMs,
+            timeKind: timeKindFor(assistantDurationMs, assistantStartIso),
+            isSingleTimestamp: assistantDurationMs === null,
+            workspaceDirectoryChanged,
             targetPath: null,
             inputPreview: null,
             outputPreview: null,
@@ -604,24 +851,20 @@ export function ChatTrajectoryView({
             snapshot,
             usage: traceView.usage,
             searchText: `assistant reply ${assistant.text}`.toLowerCase(),
-            rawPayload: {
-              executionId: assistant.executionId,
-              terminalOutcome,
-              usage: traceView.usage,
-              text: assistant.text
-            }
+            rawRecords: assistantRecords
           });
         }
       }
 
       // Attach any compaction/boundary records scoped to this turn's time window
+      const turnStartMs = parseTimeMs(turnStartIso);
       for (const comp of compactionRecords) {
         if (placedCompactionSeqs.has(comp.sequence)) continue;
         const compMs = parseTimeMs(comp.createdAt);
         const inTurnWindow =
-          startMs !== null &&
+          turnStartMs !== null &&
           compMs !== null &&
-          compMs >= startMs &&
+          compMs >= turnStartMs &&
           (index === turns.length - 1 ||
             (turns[index + 1] && compMs < (parseTimeMs(turns[index + 1]!.input.createdAt) ?? Infinity)));
         if (inTurnWindow) {
@@ -641,7 +884,9 @@ export function ChatTrajectoryView({
             startIso: comp.createdAt,
             endIso: null,
             durationMs: null,
+            timeKind: timeKindFor(null, comp.createdAt),
             isSingleTimestamp: true,
+            workspaceDirectoryChanged,
             targetPath: null,
             inputPreview: null,
             outputPreview: null,
@@ -654,7 +899,7 @@ export function ChatTrajectoryView({
             snapshot,
             usage: null,
             searchText: `${comp.kind} compaction boundary ${JSON.stringify(comp.data)}`.toLowerCase(),
-            rawPayload: comp
+            rawRecords: [comp]
           });
         }
       }
@@ -669,6 +914,10 @@ export function ChatTrajectoryView({
         startIso: turnStartIso,
         endIso: turnEndIso,
         durationMs: turnDurationMs,
+        timeKind: turnTimeKind,
+        modelLabel,
+        tokenLabel,
+        contextLabel,
         snapshot,
         events
       });
@@ -687,6 +936,10 @@ export function ChatTrajectoryView({
         startIso: unplaced[0]?.createdAt ?? null,
         endIso: null,
         durationMs: null,
+        timeKind: 'recorded_at',
+        modelLabel: '模型未核验',
+        tokenLabel: 'Token 未提供',
+        contextLabel: '上下文未知',
         snapshot: undefined,
         events: unplaced.map((comp) => ({
           id: `record:${comp.sequence}:${comp.kind}`,
@@ -703,7 +956,9 @@ export function ChatTrajectoryView({
           startIso: comp.createdAt,
           endIso: null,
           durationMs: null,
+          timeKind: timeKindFor(null, comp.createdAt),
           isSingleTimestamp: true,
+          workspaceDirectoryChanged: directory === undefined,
           targetPath: null,
           inputPreview: null,
           outputPreview: null,
@@ -716,13 +971,87 @@ export function ChatTrajectoryView({
           snapshot: undefined,
           usage: null,
           searchText: `${comp.kind} ${JSON.stringify(comp.data)}`.toLowerCase(),
-          rawPayload: comp
+          rawRecords: [comp]
         }))
       });
     }
 
+    const controlRecords = records.filter(
+      (record) => record.kind === 'local_command' || record.kind === 'chat.role_switched'
+    );
+    if (controlRecords.length > 0) {
+      const groupNumber = groups.length + 1;
+      groups.push({
+        turnNumber: groupNumber,
+        inputId: 'standalone-system-records',
+        executionId: null,
+        title: '会话级命令与控制事件',
+        status: 'completed',
+        statusLabel: '系统事件',
+        startIso: recordTimeIso(controlRecords[0]),
+        endIso: null,
+        durationMs: null,
+        timeKind: 'recorded_at',
+        modelLabel: '模型未核验',
+        tokenLabel: 'Token 未提供',
+        contextLabel: '上下文未知',
+        snapshot: undefined,
+        events: controlRecords.map((record) => {
+          const data = asRecord(record.data);
+          const isLocalCommand = record.kind === 'local_command';
+          const command = typeof data?.command === 'string' ? data.command : 'unknown';
+          const fromRoleId = typeof data?.fromRoleId === 'string' ? data.fromRoleId : null;
+          const toRoleId = typeof data?.toRoleId === 'string' ? data.toRoleId : null;
+          const title = isLocalCommand
+            ? `本机命令 /${command}`
+            : `切换智能体${fromRoleId !== null && toRoleId !== null ? ` ${fromRoleId} → ${toRoleId}` : ''}`;
+          const startIso = recordTimeIso(record);
+          return {
+            id: `record:${record.sequence}:${record.kind}`,
+            turnNumber: groupNumber,
+            inputId: 'standalone-system-records',
+            executionId: null,
+            category: 'system_compaction',
+            categoryLabel: isLocalCommand ? '本机命令' : '角色切换',
+            title,
+            subtitle: `#${record.sequence}`,
+            status: 'completed',
+            statusLabel: '已记录',
+            startIso,
+            endIso: null,
+            durationMs: null,
+            timeKind: timeKindFor(null, startIso),
+            isSingleTimestamp: true,
+            workspaceDirectoryChanged: directory === undefined,
+            targetPath: null,
+            inputPreview: null,
+            outputPreview: null,
+            errorPreview: null,
+            textBody: null,
+            toolCallId: null,
+            toolIdentityNote: null,
+            fileSummary: null,
+            filePathForDiff: null,
+            snapshot: undefined,
+            usage: null,
+            searchText: `${record.kind} ${title} ${JSON.stringify(record.data)}`.toLowerCase(),
+            rawRecords: [record]
+          };
+        })
+      });
+    }
+
     return groups;
-  }, [turns, executionModels, recordsByExecution, recordBySequence, compactionRecords, roleName]);
+  }, [
+    turns,
+    executionModels,
+    recordsByExecution,
+    recordBySequence,
+    compactionRecords,
+    roleName,
+    directory,
+    records
+  ]);
 
   const allEvents = useMemo(
     () => turnGroups.flatMap((group) => group.events),
@@ -780,6 +1109,7 @@ export function ChatTrajectoryView({
     let toolFailed = 0;
     let toolActive = 0;
     const touchedFiles = new Set<string>();
+    let authoritativeExtras = 0;
     let inputTokensTotal = 0;
     let outputTokensTotal = 0;
     let hasKnownUsage = false;
@@ -794,6 +1124,12 @@ export function ChatTrajectoryView({
       if (event.fileSummary) {
         for (const f of event.fileSummary.files) {
           touchedFiles.add(f.file);
+        }
+        if (event.fileSummary.source === 'authoritative') {
+          authoritativeExtras += Math.max(
+            0,
+            event.fileSummary.fileCount - event.fileSummary.files.length
+          );
         }
       }
     }
@@ -824,7 +1160,8 @@ export function ChatTrajectoryView({
       toolCompleted,
       toolFailed,
       toolActive,
-      changedFilesCount: touchedFiles.size,
+      changedFilesCount: touchedFiles.size + authoritativeExtras,
+      changedFilesApproximate: authoritativeExtras > 0,
       compactionCount: compactionRecords.filter((r) => r.kind === 'chat.compacted').length,
       hasKnownUsage,
       inputTokensTotal,
@@ -836,7 +1173,12 @@ export function ChatTrajectoryView({
   const swimlaneData = useMemo(() => {
     let minMs = Infinity;
     let maxMs = -Infinity;
-    for (const event of visibleEvents) {
+    const positionedEvents = visibleEvents.filter((event) => {
+      const startMs = parseTimeMs(event.startIso);
+      const endMs = parseTimeMs(event.endIso);
+      return startMs !== null || endMs !== null;
+    });
+    for (const event of positionedEvents) {
       const s = parseTimeMs(event.startIso);
       const e = parseTimeMs(event.endIso);
       if (s !== null) {
@@ -851,15 +1193,14 @@ export function ChatTrajectoryView({
     const hasTimeWindow = Number.isFinite(minMs) && Number.isFinite(maxMs) && maxMs > minMs;
     const spanMs = hasTimeWindow ? maxMs - minMs : 1;
 
-    const nodes = visibleEvents.map((event, idx) => {
+    const nodes = positionedEvents.map((event) => {
       const startMs = parseTimeMs(event.startIso);
       const endMs = parseTimeMs(event.endIso);
+      const markerMs = startMs ?? endMs;
       const leftPct =
-        hasTimeWindow && startMs !== null
-          ? Math.max(0, Math.min(96, ((startMs - minMs) / spanMs) * 96))
-          : visibleEvents.length <= 1
-            ? 4
-            : (idx / Math.max(1, visibleEvents.length - 1)) * 92 + 2;
+        hasTimeWindow && markerMs !== null
+          ? Math.max(0, Math.min(96, ((markerMs - minMs) / spanMs) * 96))
+          : 4;
       const widthPct =
         hasTimeWindow &&
         startMs !== null &&
@@ -902,15 +1243,52 @@ export function ChatTrajectoryView({
     [allEvents]
   );
 
+  const handleLedgerKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+      if (visibleEvents.length === 0) return;
+      event.preventDefault();
+      const currentIndex =
+        selectedEvent === null
+          ? -1
+          : visibleEvents.findIndex((item) => item.id === selectedEvent.id);
+      const nextIndex =
+        event.key === 'Home'
+          ? 0
+          : event.key === 'End'
+            ? visibleEvents.length - 1
+            : event.key === 'ArrowDown'
+              ? (currentIndex + 1 + visibleEvents.length) % visibleEvents.length
+              : (currentIndex - 1 + visibleEvents.length) % visibleEvents.length;
+      const next = visibleEvents[nextIndex];
+      if (next === undefined) return;
+      handleSelectEvent(next.id);
+      window.requestAnimationFrame(() => eventRefs.current.get(next.id)?.focus());
+    },
+    [selectedEvent, visibleEvents, handleSelectEvent]
+  );
+
   const expandAll = () => setCollapsedTurns(new Set());
   const collapseAll = () =>
     setCollapsedTurns(new Set(filteredTurnGroups.map((group) => group.inputId)));
 
   const loadSnapshotForExecution = useCallback(
-    async (executionId: string) => {
-      if (snapshotsByExecution[executionId] || snapshotLoadingId === executionId) return;
+    async (executionId: string, force = false) => {
+      if (
+        (!force && snapshotsByExecution[executionId]) ||
+        snapshotLoadingId === executionId
+      ) {
+        return;
+      }
       const expectedChatId = chatId;
       setSnapshotLoadingId(executionId);
+      if (force) {
+        setSnapshotsByExecution((prev) => {
+          const next = { ...prev };
+          delete next[executionId];
+          return next;
+        });
+      }
       setSnapshotErrors((prev) => {
         const next = { ...prev };
         delete next[executionId];
@@ -938,7 +1316,10 @@ export function ChatTrajectoryView({
     [chatId, snapshotLoadingId, snapshotsByExecution]
   );
 
-  if (turns.length === 0 && compactionRecords.length === 0) {
+  const hasControlRecords = records.some(
+    (record) => record.kind === 'local_command' || record.kind === 'chat.role_switched'
+  );
+  if (turns.length === 0 && compactionRecords.length === 0 && !hasControlRecords) {
     return (
       <section className="trajectory-view" aria-label="执行轨迹视图">
         <div className="trajectory-empty">
@@ -958,6 +1339,11 @@ export function ChatTrajectoryView({
       ? selectedSnapshot.files.find((f) => f.file === selectedEvent.filePathForDiff) ??
         selectedSnapshot.files[0]
       : undefined;
+  const selectedRawPayload = selectedEvent
+    ? selectedEvent.rawRecords.length === 1
+      ? selectedEvent.rawRecords[0]
+      : selectedEvent.rawRecords
+    : null;
 
   return (
     <section className="trajectory-view" aria-label="执行轨迹视图">
@@ -985,6 +1371,7 @@ export function ChatTrajectoryView({
             <span className="trajectory-metric__label">涉及文件</span>
             <strong className="trajectory-metric__value tabular-nums">
               {metrics.changedFilesCount}
+              {metrics.changedFilesApproximate ? '+' : ''}
             </strong>
           </div>
           <div className="trajectory-metric">
@@ -1006,7 +1393,10 @@ export function ChatTrajectoryView({
         <div className="trajectory-swimlane" role="region" aria-label="时间轴总览">
           <div className="trajectory-swimlane__head">
             <span className="trajectory-swimlane__title">
-              时间轴总览 · {swimlaneData.nodes.length} 个事件（实测起止显示条状耗时，单点/进行中仅显示时间点）
+              时间轴总览 · {swimlaneData.nodes.length} 个事件（可信起止显示条状耗时；单点显示记录时刻）
+            </span>
+            <span className="trajectory-swimlane__legend">
+              条 = 可信起止 · 点 = 记录时刻
             </span>
             {swimlaneData.startLabel && swimlaneData.endLabel ? (
               <span className="trajectory-swimlane__range tabular-nums">
@@ -1028,13 +1418,13 @@ export function ChatTrajectoryView({
                     left: `${leftPct}%`,
                     ...(widthPct !== null ? { width: `${widthPct}%` } : {})
                   }}
-                  title={`${event.categoryLabel} · ${event.title}${
+                  title={`${event.categoryLabel} · ${event.title} (${
                     event.durationMs !== null
-                      ? ` (${formatVerifiedDuration(event.durationMs)})`
-                      : event.status === 'in_progress'
-                        ? ' (进行中)'
-                        : ` (${formatClockTime(event.startIso)})`
-                  }`}
+                      ? formatVerifiedDuration(event.durationMs)
+                      : event.startIso !== null
+                        ? `记录于 ${formatClockTime(event.startIso)}`
+                        : '时间未知'
+                  })`}
                   aria-label={`定位事件 ${event.title}`}
                   onClick={() => handleSelectEvent(event.id)}
                 />
@@ -1111,7 +1501,12 @@ export function ChatTrajectoryView({
 
       {/* Module C: Master-Detail Event Ledger + Inspector */}
       <div className="trajectory-workspace">
-        <div className="trajectory-ledger" role="region" aria-label="分轮次事件台账">
+        <div
+          className="trajectory-ledger"
+          role="region"
+          aria-label="分轮次事件台账"
+          onKeyDown={handleLedgerKeyDown}
+        >
           {filteredTurnGroups.length === 0 ? (
             <div className="trajectory-ledger__empty">
               <p>当前筛选或搜索条件下没有匹配的轨迹事件。</p>
@@ -1147,9 +1542,19 @@ export function ChatTrajectoryView({
                         {group.durationMs !== null
                           ? formatVerifiedDuration(group.durationMs)
                           : group.status === 'in_progress'
-                            ? '进行中'
-                            : formatClockTime(group.startIso)}
+                            ? group.startIso !== null
+                              ? `进行中 · 记录于 ${formatClockTime(group.startIso)}`
+                              : '进行中'
+                            : group.timeKind === 'recorded_at'
+                              ? `记录于 ${formatClockTime(group.startIso)}`
+                              : '时间未知'}
                       </span>
+                    </span>
+                    <span className="trajectory-turn__telemetry">
+                      {group.modelLabel} · {group.tokenLabel} ·{' '}
+                      {group.contextLabel === '未知'
+                        ? '上下文未知'
+                        : `上下文 ${group.contextLabel}`}
                     </span>
                   </button>
 
@@ -1191,11 +1596,7 @@ export function ChatTrajectoryView({
                                   {event.statusLabel}
                                 </span>
                                 <span className="trajectory-event-row__time">
-                                  {event.durationMs !== null
-                                    ? formatVerifiedDuration(event.durationMs)
-                                    : event.status === 'in_progress'
-                                      ? '进行中'
-                                      : formatClockTime(event.startIso)}
+                                  {eventTimeLabel(event)}
                                 </span>
                               </span>
                             </button>
@@ -1233,20 +1634,31 @@ export function ChatTrajectoryView({
                   </div>
                   <h3>{selectedEvent.title}</h3>
                   <p className="trajectory-inspector__timing tabular-nums">
-                    <span>开始：{formatClockTime(selectedEvent.startIso)}</span>
-                    <span> · </span>
-                    <span>
-                      {selectedEvent.durationMs !== null
-                        ? `耗时：${formatVerifiedDuration(selectedEvent.durationMs)}`
-                        : selectedEvent.status === 'in_progress'
-                          ? '状态：进行中（未完成，不计算耗时）'
-                          : '单点记录（无独立结束时间戳）'}
-                    </span>
+                    {selectedEvent.durationMs !== null ? (
+                      <>
+                        <span>开始：{formatClockTime(selectedEvent.startIso)}</span>
+                        <span> · </span>
+                        <span>
+                          耗时：{formatVerifiedDuration(selectedEvent.durationMs)}
+                        </span>
+                      </>
+                    ) : (
+                      <span>
+                        {selectedEvent.startIso !== null
+                          ? `记录于：${formatClockTime(selectedEvent.startIso)}（落库时刻）`
+                          : '时间未知'}
+                        {selectedEvent.status === 'in_progress'
+                          ? ' · 进行中（未完成，不计算耗时）'
+                          : ''}
+                      </span>
+                    )}
                   </p>
                 </div>
 
                 <div className="trajectory-inspector__actions">
-                  {selectedEvent.targetPath && hasWorkspaceDirectory ? (
+                  {selectedEvent.targetPath &&
+                  hasWorkspaceDirectory &&
+                  !selectedEvent.workspaceDirectoryChanged ? (
                     <OpenInAppButton
                       chatId={chatId}
                       relativePath={selectedEvent.targetPath}
@@ -1284,14 +1696,14 @@ export function ChatTrajectoryView({
               {inspectorMode === 'json' ? (
                 <div className="trajectory-inspector__json-wrap">
                   <div className="trajectory-inspector__section-head">
-                    <span>已加载公开负载 JSON</span>
+                    <span>原始公开 ChatRecord JSON</span>
                     <ChatCopyButton
-                      source={JSON.stringify(selectedEvent.rawPayload, null, 2)}
+                      source={JSON.stringify(selectedRawPayload, null, 2)}
                       kind="code"
                     />
                   </div>
                   <pre className="trajectory-inspector__json">
-                    {JSON.stringify(selectedEvent.rawPayload, null, 2)}
+                    {JSON.stringify(selectedRawPayload, null, 2)}
                   </pre>
                 </div>
               ) : (
@@ -1313,6 +1725,15 @@ export function ChatTrajectoryView({
                         </code>
                       ) : null}
                     </div>
+                  ) : null}
+
+                  {selectedEvent.workspaceDirectoryChanged ? (
+                    <p className="trajectory-inspector__notice" role="status">
+                      <AlertCircle size={13} aria-hidden="true" />
+                      <span>
+                        工作区目录已变更，无法在当前目录打开历史轮次文件；仅展示历史快照补丁。
+                      </span>
+                    </p>
                   ) : null}
 
                   {selectedEvent.textBody !== null ? (
@@ -1384,22 +1805,36 @@ export function ChatTrajectoryView({
                   {selectedEvent.fileSummary ? (
                     <section className="trajectory-inspector__section">
                       <div className="trajectory-inspector__section-head">
-                        <span>本轮变更文件列表</span>
-                        {selectedEvent.executionId ? (
+                        <span>
+                          {selectedEvent.fileSummary.source === 'observed_tools'
+                            ? '工具观测文件操作'
+                            : '本轮变更文件列表'}
+                        </span>
+                        {selectedEvent.executionId &&
+                        selectedEvent.fileSummary.source === 'authoritative' ? (
                           <div className="trajectory-inspector__diff-actions">
                             <button
                               type="button"
                               className="quiet-button"
                               onClick={() =>
-                                void loadSnapshotForExecution(selectedEvent.executionId!)
+                                void loadSnapshotForExecution(
+                                  selectedEvent.executionId!,
+                                  selectedSnapshot !== undefined &&
+                                    selectedSnapshot.status !== 'ready'
+                                )
                               }
-                              disabled={snapshotLoadingId === selectedEvent.executionId}
+                              disabled={
+                                snapshotLoadingId === selectedEvent.executionId ||
+                                selectedSnapshot?.status === 'ready'
+                              }
                             >
                               {snapshotLoadingId === selectedEvent.executionId
                                 ? '加载补丁中…'
-                                : selectedSnapshot
+                                : selectedSnapshot?.status === 'ready'
                                   ? '已加载补丁'
-                                  : '加载本轮补丁'}
+                                  : selectedSnapshot
+                                    ? '重试读取补丁'
+                                    : '加载本轮补丁'}
                             </button>
                             <button
                               type="button"
@@ -1413,6 +1848,9 @@ export function ChatTrajectoryView({
                                   ...(selectedSnapshot ? { snapshot: selectedSnapshot } : {}),
                                   ...(selectedEvent.filePathForDiff
                                     ? { initialFilePath: selectedEvent.filePathForDiff }
+                                    : {}),
+                                  ...(selectedEvent.workspaceDirectoryChanged
+                                    ? { workspaceDirectoryChanged: true }
                                     : {})
                                 })
                               }
@@ -1424,6 +1862,14 @@ export function ChatTrajectoryView({
                         ) : null}
                       </div>
 
+                      {selectedEvent.fileSummary.source === 'observed_tools' ? (
+                        <p className="trajectory-inspector__notice" role="status">
+                          <AlertCircle size={13} aria-hidden="true" />
+                          <span>
+                            工具观测到的文件操作；最终工作区快照以本轮改动卡片为准。
+                          </span>
+                        </p>
+                      ) : null}
                       <ul className="trajectory-inspector__file-list">
                         {selectedEvent.fileSummary.files.map((file) => (
                           <li key={file.file} className="trajectory-inspector__file-item">
@@ -1431,7 +1877,8 @@ export function ChatTrajectoryView({
                             <span className="trajectory-inspector__file-stats tabular-nums">
                               +{file.additions} -{file.deletions}
                             </span>
-                            {hasWorkspaceDirectory ? (
+                            {hasWorkspaceDirectory &&
+                            !selectedEvent.workspaceDirectoryChanged ? (
                               <OpenInAppButton chatId={chatId} relativePath={file.file} compact />
                             ) : null}
                           </li>
@@ -1443,8 +1890,27 @@ export function ChatTrajectoryView({
                           {snapshotErrors[selectedEvent.executionId]}
                         </p>
                       ) : null}
+                      {selectedSnapshot && selectedSnapshot.status !== 'ready' ? (
+                        <p className="trace-note" role="status">
+                          当前执行快照暂不可用（{selectedSnapshot.reasonCode}）。
+                        </p>
+                      ) : null}
+                      {selectedSnapshot?.status === 'ready' &&
+                      (selectedSnapshot.truncated ||
+                        selectedSnapshotFile?.patchStatus === 'truncated') ? (
+                        <p className="trace-note" role="status">
+                          补丁内容过长已截断，完整变更请在本地编辑器查看。
+                        </p>
+                      ) : null}
+                      {selectedSnapshot?.status === 'ready' &&
+                      selectedSnapshotFile?.patchStatus === 'omitted' ? (
+                        <p className="trace-note" role="status">
+                          补丁正文已省略（二进制文件或超过单轮快照上限）。
+                        </p>
+                      ) : null}
 
-                      {selectedSnapshotFile?.patch ? (
+                      {selectedEvent.fileSummary.source === 'authoritative' &&
+                      selectedSnapshotFile?.patch ? (
                         <UnifiedDiffView
                           patch={selectedSnapshotFile.patch}
                           filePath={selectedSnapshotFile.file}

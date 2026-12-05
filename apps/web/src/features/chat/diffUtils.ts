@@ -56,6 +56,12 @@ export function parseUnifiedDiffLines(patch: string): readonly DiffRenderedLine[
   let inHunk = false;
 
   for (const raw of lines) {
+    if (raw.startsWith('diff --git ')) {
+      inHunk = false;
+      result.push({ kind: 'meta', oldLine: null, newLine: null, content: raw });
+      continue;
+    }
+
     const hunkMatch = HUNK_HEADER_RE.exec(raw);
     if (hunkMatch) {
       oldCursor = Number(hunkMatch[1]);
@@ -67,7 +73,6 @@ export function parseUnifiedDiffLines(patch: string): readonly DiffRenderedLine[
 
     if (!inHunk) {
       if (
-        raw.startsWith('diff --git ') ||
         raw.startsWith('index ') ||
         raw.startsWith('--- ') ||
         raw.startsWith('+++ ') ||
@@ -81,14 +86,14 @@ export function parseUnifiedDiffLines(patch: string): readonly DiffRenderedLine[
       }
     }
 
-    if (raw.startsWith('+') && !raw.startsWith('+++ ')) {
+    if (raw.startsWith('+')) {
       result.push({
         kind: 'add',
         oldLine: null,
         newLine: inHunk ? newCursor++ : null,
         content: raw.slice(1)
       });
-    } else if (raw.startsWith('-') && !raw.startsWith('--- ')) {
+    } else if (raw.startsWith('-')) {
       result.push({
         kind: 'del',
         oldLine: inHunk ? oldCursor++ : null,
@@ -205,9 +210,11 @@ function parseSummaryFile(raw: unknown): ChatTurnChangesSummaryFile | null {
   const file =
     typeof entry.file === 'string' && entry.file !== ''
       ? entry.file
-      : typeof entry.path === 'string' && entry.path !== ''
-        ? entry.path
-        : null;
+      : typeof entry.moveTo === 'string' && entry.moveTo !== ''
+        ? entry.moveTo
+        : typeof entry.path === 'string' && entry.path !== ''
+          ? entry.path
+          : null;
   const rawStatus =
     typeof entry.status === 'string'
       ? entry.status
@@ -240,6 +247,7 @@ export function parseTurnChangesSummary(value: unknown): ChatTurnChangesSummary 
   const deletions =
     nonNegInt(obj.deletions) ?? files.reduce((sum, item) => sum + item.deletions, 0);
   return {
+    source: 'authoritative',
     fileCount,
     additions,
     deletions,
@@ -247,6 +255,18 @@ export function parseTurnChangesSummary(value: unknown): ChatTurnChangesSummary 
     truncated: obj.truncated === true,
     files
   };
+}
+
+export function parseObservedToolFileChanges(
+  value: unknown
+): readonly ChatTurnChangesSummaryFile[] {
+  if (!Array.isArray(value)) return [];
+  const byFile = new Map<string, ChatTurnChangesSummaryFile>();
+  for (const rawItem of value) {
+    const parsed = parseSummaryFile(rawItem);
+    if (parsed !== null) byFile.set(parsed.file, parsed);
+  }
+  return [...byFile.values()];
 }
 
 /**
@@ -268,19 +288,15 @@ export function extractTurnChangesSummary(
   const byFile = new Map<string, ChatTurnChangesSummaryFile>();
   for (const record of executionRecords) {
     if (record.kind !== 'tool.result') continue;
-    const data = asRecord(record.data);
-    const changesRaw = data?.fileChanges;
-    if (!Array.isArray(changesRaw)) continue;
-    for (const rawItem of changesRaw) {
-      const parsed = parseSummaryFile(rawItem);
-      if (parsed !== null) {
-        byFile.set(parsed.file, parsed);
-      }
+    const changesRaw = asRecord(record.data)?.fileChanges;
+    for (const parsed of parseObservedToolFileChanges(changesRaw)) {
+      byFile.set(parsed.file, parsed);
     }
   }
   if (byFile.size === 0) return null;
   const files = [...byFile.values()];
   return {
+    source: 'observed_tools',
     fileCount: files.length,
     additions: files.reduce((sum, item) => sum + item.additions, 0),
     deletions: files.reduce((sum, item) => sum + item.deletions, 0),
