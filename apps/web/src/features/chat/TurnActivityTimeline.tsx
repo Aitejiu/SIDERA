@@ -120,20 +120,11 @@ function StepRow({ step }: { readonly step: SemanticToolStep }) {
   const [stepOpen, setStepOpen] = useState(false);
   const detailId = useId();
   const { tool } = step;
+  const compactTarget =
+    step.detailTarget && step.detailTarget !== step.headline ? step.detailTarget : step.rawName;
 
   return (
     <li className={`turn-activity__step turn-activity__step--${step.status}`}>
-      <div className="turn-activity__step-node" aria-hidden="true">
-        {step.status === 'in_progress' || step.status === 'pending' ? (
-          <LoaderCircle size={12} className="spin" />
-        ) : step.status === 'failed' ? (
-          <AlertTriangle size={12} />
-        ) : step.status === 'completed' ? (
-          <Check size={12} />
-        ) : (
-          <CategoryIcon category={step.category} />
-        )}
-      </div>
       <div className="turn-activity__step-main">
         <button
           type="button"
@@ -143,19 +134,30 @@ function StepRow({ step }: { readonly step: SemanticToolStep }) {
           onClick={() => setStepOpen((open) => !open)}
         >
           <span className="turn-activity__step-cat" aria-hidden="true">
-            <CategoryIcon category={step.category} />
+            {step.status === 'in_progress' || step.status === 'pending' ? (
+              <LoaderCircle size={13} className="spin" />
+            ) : step.status === 'failed' ? (
+              <AlertTriangle size={13} />
+            ) : (
+              <CategoryIcon category={step.category} />
+            )}
           </span>
           <span className="turn-activity__step-headline" title={step.detailTarget ?? step.headline}>
             {step.headline}
           </span>
-          <code className="turn-activity__step-raw">{step.rawName}</code>
+          <code className="turn-activity__step-raw" title={compactTarget}>
+            {compactTarget}
+          </code>
           <span className={`turn-activity__step-status turn-activity__step-status--${step.status}`}>
-            {stepStatusLabel(step.status)}
+            {step.status === 'completed' ? (
+              <Check size={11} aria-hidden="true" />
+            ) : null}
+            <span>{stepStatusLabel(step.status)}</span>
           </span>
           {stepOpen ? (
-            <ChevronDown size={13} aria-hidden="true" />
+            <ChevronDown size={12} className="turn-activity__step-chevron" aria-hidden="true" />
           ) : (
-            <ChevronRight size={13} aria-hidden="true" />
+            <ChevronRight size={12} className="turn-activity__step-chevron" aria-hidden="true" />
           )}
         </button>
         {stepOpen ? (
@@ -214,12 +216,8 @@ export function TurnActivityTimeline({
       >
         <span className="turn-activity__lead">
           {isRunning ? (
-            <LoaderCircle size={14} className="spin" aria-hidden="true" />
-          ) : expanded ? (
-            <ChevronDown size={14} aria-hidden="true" />
-          ) : (
-            <ChevronRight size={14} aria-hidden="true" />
-          )}
+            <span className="turn-activity__pulse" aria-hidden="true" />
+          ) : null}
           <span className="turn-activity__summary-text">
             {isRunning
               ? (summary.activeHeadline ?? '正在生成回复…')
@@ -227,14 +225,16 @@ export function TurnActivityTimeline({
           </span>
         </span>
         <span className="turn-activity__badges">
-          {isRunning && summary.steps.length > 0 ? (
-            <span className="turn-activity__badge">
-              {summary.completedCount}/{summary.steps.length} 步
+          {summary.steps.length > 0 ? (
+            <span className="turn-activity__badge tabular-nums">
+              {isRunning
+                ? `${summary.completedCount}/${summary.steps.length} 步`
+                : `${summary.steps.length} 步`}
             </span>
           ) : null}
           {summary.failedCount > 0 ? (
             <span className="turn-activity__badge turn-activity__badge--failed">
-              <AlertTriangle size={12} aria-hidden="true" />
+              <AlertTriangle size={11} aria-hidden="true" />
               含 {summary.failedCount} 项失败
             </span>
           ) : null}
@@ -243,6 +243,11 @@ export function TurnActivityTimeline({
               含 {summary.unknownCount} 项状态未知
             </span>
           ) : null}
+          {expanded ? (
+            <ChevronDown size={13} className="turn-activity__chevron" aria-hidden="true" />
+          ) : (
+            <ChevronRight size={13} className="turn-activity__chevron" aria-hidden="true" />
+          )}
         </span>
       </button>
 

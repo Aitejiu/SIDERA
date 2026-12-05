@@ -1,7 +1,10 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AtSign,
+  Check,
   ChevronDown,
   ChevronRight,
+  Columns2,
   FileText,
   Folder,
   FolderGit2,
@@ -9,17 +12,30 @@ import {
   Link2,
   Plus,
   RefreshCw,
+  Rows2,
+  Search,
+  TerminalSquare,
   X
 } from 'lucide-react';
 
+import { PaneResizeHandle } from '../../app/PaneResizeHandle.js';
+import {
+  RIGHT_TERMINAL_RATIO_DEFAULT,
+  RIGHT_TERMINAL_RATIO_MAX,
+  RIGHT_TERMINAL_RATIO_MIN,
+  type WorkbenchRightPanelLayout
+} from '../../app/workbenchLayoutPrefs.js';
 import { chatApi } from '../../shared/api/client.js';
 import { ChatCopyButton } from './ChatCopyButton.js';
+import { ChatProjectTerminalDrawer } from './ChatProjectTerminalDrawer.js';
+import type { InteractiveTerminalSnapshot } from '../terminals/types.js';
 import type {
   ChatProjectRef,
   ChatWorkspaceChangedFile,
   ChatWorkspaceGitFileStatus,
   ChatWorkspaceSummary,
-  ChatWorkspaceTreeEntry
+  ChatWorkspaceTreeEntry,
+  RuntimeInstallation
 } from './types.js';
 
 interface ChatWorkspaceDrawerProps {
@@ -30,8 +46,25 @@ interface ChatWorkspaceDrawerProps {
   readonly summaryError: string | null;
   readonly open: boolean;
   readonly isOverlay?: boolean;
-  readonly activeTab: 'tree' | 'git';
-  readonly onTabChange: (tab: 'tree' | 'git') => void;
+  readonly activeTab: 'tree' | 'git' | 'terminal';
+  readonly onTabChange: (tab: 'tree' | 'git' | 'terminal') => void;
+  readonly layoutMode?: WorkbenchRightPanelLayout;
+  readonly onLayoutModeChange?: (next: WorkbenchRightPanelLayout) => void;
+  readonly splitTerminalOpen?: boolean;
+  readonly terminalRatio?: number;
+  readonly onTerminalRatioChange?: (next: number) => void;
+  readonly onTerminalRatioReset?: () => void;
+  readonly runtimes?: readonly RuntimeInstallation[];
+  readonly runtimePreferences?: Readonly<Record<string, string>>;
+  readonly onOpenTerminalFull?: (terminal: InteractiveTerminalSnapshot) => void;
+  readonly onOpenRuntimes?: () => void;
+  readonly onCloseTerminal?: () => void;
+  readonly onTreeEntriesLoaded?: (
+    chatId: string,
+    directory: string | undefined,
+    relativePath: string,
+    entries: readonly ChatWorkspaceTreeEntry[]
+  ) => void;
   readonly onRefresh: () => void;
   readonly refreshToken: number;
   readonly projectRefs: readonly ChatProjectRef[];
@@ -123,6 +156,18 @@ function pruneLoadingDirStates(
   return changed ? next : prev;
 }
 
+const EMPTY_RUNTIMES: readonly RuntimeInstallation[] = [];
+const EMPTY_RUNTIME_PREFS: Readonly<Record<string, string>> = {};
+
+function clampTerminalRatio(value: number | undefined): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return RIGHT_TERMINAL_RATIO_DEFAULT;
+  }
+  return Math.round(
+    Math.min(RIGHT_TERMINAL_RATIO_MAX, Math.max(RIGHT_TERMINAL_RATIO_MIN, value)) * 100
+  ) / 100;
+}
+
 export function ChatWorkspaceDrawer({
   chatId,
   chatDirectory,
@@ -133,6 +178,18 @@ export function ChatWorkspaceDrawer({
   isOverlay = false,
   activeTab,
   onTabChange,
+  layoutMode = 'tabs',
+  onLayoutModeChange,
+  splitTerminalOpen = true,
+  terminalRatio = RIGHT_TERMINAL_RATIO_DEFAULT,
+  onTerminalRatioChange,
+  onTerminalRatioReset,
+  runtimes = EMPTY_RUNTIMES,
+  runtimePreferences = EMPTY_RUNTIME_PREFS,
+  onOpenTerminalFull,
+  onOpenRuntimes,
+  onCloseTerminal,
+  onTreeEntriesLoaded,
   onRefresh,
   refreshToken,
   projectRefs,
@@ -142,7 +199,10 @@ export function ChatWorkspaceDrawer({
 }: ChatWorkspaceDrawerProps) {
   const drawerRef = useRef<HTMLElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
+  const splitContainerRef = useRef<HTMLDivElement>(null);
   const closingRef = useRef(false);
+  const [filterText, setFilterText] = useState('');
+  const [splitHeight, setSplitHeight] = useState(500);
   const requestClose = useCallback(
     (restoreFocus = false) => {
       closingRef.current = true;
@@ -155,6 +215,13 @@ export function ChatWorkspaceDrawer({
   const treeControllersRef = useRef<Map<string, AbortController>>(new Map());
   const treeGenerationRef = useRef(0);
   const contextKeyRef = useRef('');
+  const topTab: 'tree' | 'git' = activeTab === 'git' ? 'git' : 'tree';
+  const showFileTree =
+    layoutMode === 'split-terminal' ? topTab === 'tree' : activeTab === 'tree';
+  const showGitTab =
+    layoutMode === 'split-terminal' ? topTab === 'git' : activeTab === 'git';
+  const showTerminalTab = layoutMode === 'tabs' && activeTab === 'terminal';
+  const showSplitTerminal = layoutMode === 'split-terminal' && splitTerminalOpen;
 
   const abortAllTreeRequests = useCallback(() => {
     for (const controller of treeControllersRef.current.values()) {
@@ -204,11 +271,15 @@ export function ChatWorkspaceDrawer({
           }
           return;
         }
+        const entries = result.status === 'ready' ? result.entries : [];
+        if (result.status === 'ready') {
+          onTreeEntriesLoaded?.(chatId, chatDirectory, relativePath, entries);
+        }
         setDirStates((prev) => ({
           ...prev,
           [relativePath]: {
             status: 'ready',
-            entries: result.status === 'ready' ? result.entries : [],
+            entries,
             totalEntries: result.status === 'ready' ? result.totalEntries : 0,
             truncated: result.status === 'ready' ? result.truncated : false
           }
@@ -242,10 +313,10 @@ export function ChatWorkspaceDrawer({
         }
       }
     },
-    [chatDirectory, chatId]
+    [chatDirectory, chatId, onTreeEntriesLoaded]
   );
 
-  // Reset tree cache on chatId / directory / manual refresh changes
+  // Reset tree cache & filter on chatId / directory / manual refresh changes
   useEffect(() => {
     const nextKey = `${chatId}\u0000${chatDirectory ?? ''}\u0000${refreshToken}`;
     if (contextKeyRef.current === nextKey) return;
@@ -254,11 +325,34 @@ export function ChatWorkspaceDrawer({
     abortAllTreeRequests();
     setExpandedDirs(new Set());
     setDirStates({});
+    setFilterText('');
   }, [abortAllTreeRequests, chatDirectory, chatId, refreshToken]);
+
+  // Measure vertical split container height for pixel-accurate horizontal PaneResizeHandle
+  useEffect(() => {
+    if (!open || !showSplitTerminal) return;
+    const node = splitContainerRef.current;
+    if (!node) return;
+    const updateHeight = () => {
+      const measured = Math.round(node.getBoundingClientRect().height);
+      if (measured > 0) setSplitHeight(measured);
+    };
+    updateHeight();
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver === 'function') {
+      observer = new ResizeObserver(updateHeight);
+      observer.observe(node);
+    }
+    window.addEventListener('resize', updateHeight);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', updateHeight);
+    };
+  }, [open, showSplitTerminal]);
 
   // Lazy load root and recover any aborted expanded dirs ONLY when drawer is open AND tree tab is active AND directory is ready
   useEffect(() => {
-    if (!open || activeTab !== 'tree') {
+    if (!open || !showFileTree) {
       abortAllTreeRequests();
       return;
     }
@@ -276,12 +370,12 @@ export function ChatWorkspaceDrawer({
     }
   }, [
     abortAllTreeRequests,
-    activeTab,
     chatDirectory,
     dirStates,
     expandedDirs,
     fetchTreeDir,
     open,
+    showFileTree,
     workspaceSummary?.status
   ]);
 
@@ -352,6 +446,8 @@ export function ChatWorkspaceDrawer({
   const git = workspaceSummary?.git ?? null;
   const projectAuthorized = workspaceSummary?.projectContextAuthorized === true;
   const refLimitReached = projectRefs.length >= 20;
+  const normalizedFilter = filterText.trim().toLowerCase();
+  const clampedRatio = clampTerminalRatio(terminalRatio);
 
   const toggleDirectory = (dirPath: string) => {
     setExpandedDirs((current) => {
@@ -366,6 +462,27 @@ export function ChatWorkspaceDrawer({
     if (dirStates[dirPath] === undefined) {
       void fetchTreeDir(dirPath, treeGenerationRef.current);
     }
+  };
+
+  const entryMatchesFilter = (entry: ChatWorkspaceTreeEntry, query: string): boolean => {
+    if (query === '') return true;
+    if (
+      entry.name.toLowerCase().includes(query) ||
+      entry.path.toLowerCase().includes(query)
+    ) {
+      return true;
+    }
+    if (entry.kind !== 'directory') return false;
+    const childState = dirStates[entry.path];
+    if (!childState || childState.status !== 'ready') return false;
+    return childState.entries.some((child) => entryMatchesFilter(child, query));
+  };
+
+  const hasFilteredDescendant = (dirPath: string, query: string): boolean => {
+    if (query === '') return false;
+    const childState = dirStates[dirPath];
+    if (!childState || childState.status !== 'ready') return false;
+    return childState.entries.some((child) => entryMatchesFilter(child, query));
   };
 
   const renderTreeRows = (relativePath: string, depth: number) => {
@@ -402,11 +519,27 @@ export function ChatWorkspaceDrawer({
       );
     }
 
+    const visibleEntries =
+      normalizedFilter === ''
+        ? state.entries
+        : state.entries.filter((entry) => entryMatchesFilter(entry, normalizedFilter));
+
+    if (visibleEntries.length === 0 && depth === 0) {
+      return (
+        <p className="workspace-drawer__empty" role="status">
+          没有匹配筛选条件的工作区文件。
+        </p>
+      );
+    }
+
     return (
       <>
         <ul className="workspace-tree__list">
-          {state.entries.map((entry) => {
-            const isExpanded = entry.kind === 'directory' && expandedDirs.has(entry.path);
+          {visibleEntries.map((entry) => {
+            const isExpanded =
+              entry.kind === 'directory' &&
+              (expandedDirs.has(entry.path) ||
+                (normalizedFilter !== '' && hasFilteredDescendant(entry.path, normalizedFilter)));
             const gitChange = gitChangedByPath.get(entry.path);
             const alreadyReferenced = referencedPaths.has(entry.path);
             const canInsert = entry.kind === 'file' && canInsertWorkspacePath(entry.path);
@@ -461,10 +594,12 @@ export function ChatWorkspaceDrawer({
                         ) : entry.kind === 'other' ? (
                           <span className="workspace-tree__tag">特殊项</span>
                         ) : entry.sizeBytes !== null ? (
-                          <span className="workspace-tree__size">
+                          <span className="workspace-tree__size tabular-nums">
                             {formatByteSize(entry.sizeBytes)}
                           </span>
                         ) : null}
+                      </span>
+                      <div className="workspace-tree__row-right">
                         {gitChange !== undefined ? (
                           <span
                             className={`workspace-git-badge workspace-git-badge--${gitChange.status}`}
@@ -473,38 +608,45 @@ export function ChatWorkspaceDrawer({
                             {gitStatusCodeLabel(gitChange.status)}
                           </span>
                         ) : null}
-                      </span>
-                      {entry.kind === 'file' ? (
-                        <span className="workspace-tree__actions">
-                          {canInsert ? (
-                            <button
-                              type="button"
-                              className="workspace-tree__action-btn"
-                              onClick={() => onInsertPath(entry.path)}
-                              title={`插入路径 \`${entry.path}\``}
-                            >
-                              插入路径
-                            </button>
-                          ) : null}
-                          {entry.referenceable ? (
-                            <button
-                              type="button"
-                              className="workspace-tree__action-btn"
-                              disabled={alreadyReferenced || refLimitReached}
-                              title={
-                                alreadyReferenced
-                                  ? '已添加到当前输入引用'
-                                  : refLimitReached
-                                    ? '项目引用已达 20 项上限'
-                                    : `添加 @ 引用：${entry.path}`
-                              }
-                              onClick={() => onAddProjectRef(entry.path)}
-                            >
-                              {alreadyReferenced ? '已引用' : '@ 引用'}
-                            </button>
-                          ) : null}
-                        </span>
-                      ) : null}
+                        {entry.kind === 'file' ? (
+                          <span className="workspace-tree__actions">
+                            <ChatCopyButton source={entry.path} kind="code" />
+                            {canInsert ? (
+                              <button
+                                type="button"
+                                className="workspace-tree__action-btn"
+                                aria-label="插入路径"
+                                onClick={() => onInsertPath(entry.path)}
+                                title={`插入路径 \`${entry.path}\``}
+                              >
+                                <Plus size={12} aria-hidden="true" />
+                              </button>
+                            ) : null}
+                            {entry.referenceable ? (
+                              <button
+                                type="button"
+                                className="workspace-tree__action-btn"
+                                aria-label={alreadyReferenced ? '已引用' : '@ 引用'}
+                                disabled={alreadyReferenced || refLimitReached}
+                                title={
+                                  alreadyReferenced
+                                    ? '已添加到当前输入引用'
+                                    : refLimitReached
+                                      ? '项目引用已达 20 项上限'
+                                      : `添加 @ 引用：${entry.path}`
+                                }
+                                onClick={() => onAddProjectRef(entry.path)}
+                              >
+                                {alreadyReferenced ? (
+                                  <Check size={12} aria-hidden="true" />
+                                ) : (
+                                  <AtSign size={12} aria-hidden="true" />
+                                )}
+                              </button>
+                            ) : null}
+                          </span>
+                        ) : null}
+                      </div>
                     </div>
                   )}
                 </li>
@@ -520,6 +662,263 @@ export function ChatWorkspaceDrawer({
         ) : null}
       </>
     );
+  };
+
+  const renderGitFileRow = (file: ChatWorkspaceChangedFile) => {
+    const alreadyReferenced = referencedPaths.has(file.path);
+    const canInsert = canInsertWorkspacePath(file.path);
+    return (
+      <li key={file.path} className="workspace-git__file workspace-tree__file-row">
+        <div className="workspace-git__file-info">
+          <FileText size={13} aria-hidden="true" />
+          <span className="workspace-tree__name" title={file.path}>
+            {file.path}
+          </span>
+          {file.originalPath ? (
+            <span className="workspace-git__orig" title={file.originalPath}>
+              ← {file.originalPath}
+            </span>
+          ) : null}
+        </div>
+        <div className="workspace-tree__row-right">
+          {file.staged && file.unstaged ? (
+            <span className="workspace-git__scope-tag" title="暂存且工作区存在继续修改">
+              S+U
+            </span>
+          ) : null}
+          <span
+            className={`workspace-git-badge workspace-git-badge--${file.status}`}
+            title={file.status}
+          >
+            {gitStatusCodeLabel(file.status)}
+          </span>
+          <span className="workspace-tree__actions">
+            <ChatCopyButton source={file.path} kind="code" />
+            {canInsert ? (
+              <button
+                type="button"
+                className="workspace-tree__action-btn"
+                aria-label="插入路径"
+                title={`插入路径 \`${file.path}\``}
+                onClick={() => onInsertPath(file.path)}
+              >
+                <Plus size={12} aria-hidden="true" />
+              </button>
+            ) : null}
+            {file.referenceable ? (
+              <button
+                type="button"
+                className="workspace-tree__action-btn"
+                aria-label={alreadyReferenced ? '已引用' : '@ 引用'}
+                disabled={alreadyReferenced || refLimitReached}
+                title={
+                  alreadyReferenced
+                    ? '已添加到当前输入引用'
+                    : refLimitReached
+                      ? '项目引用已达 20 项上限'
+                      : `添加 @ 引用：${file.path}`
+                }
+                onClick={() => onAddProjectRef(file.path)}
+              >
+                {alreadyReferenced ? (
+                  <Check size={12} aria-hidden="true" />
+                ) : (
+                  <AtSign size={12} aria-hidden="true" />
+                )}
+              </button>
+            ) : null}
+          </span>
+        </div>
+      </li>
+    );
+  };
+
+  const renderTreeOrGitContent = () => {
+    if (showFileTree) {
+      if (chatDirectory === undefined || workspaceSummary?.status === 'no_directory') {
+        return (
+          <p className="workspace-drawer__empty">
+            当前对话未关联项目目录；可使用顶部「切换工作区目录」或 <code>/cd &lt;绝对路径&gt;</code> 关联目录。
+          </p>
+        );
+      }
+      if (summaryState === 'error') {
+        return (
+          <div className="workspace-drawer__empty">
+            <p>无法读取工作区信息：{summaryError ?? '请求失败'}</p>
+            <button type="button" className="quiet-button" onClick={onRefresh}>
+              重试
+            </button>
+          </div>
+        );
+      }
+      if (workspaceSummary?.status === 'unauthorized') {
+        return (
+          <p className="workspace-drawer__empty">
+            当前项目目录未在 <code>WORKBENCH_PROJECT_ROOT</code> 授权范围内，无法枚举文件树。
+          </p>
+        );
+      }
+      if (workspaceSummary?.status === 'unavailable') {
+        return (
+          <p className="workspace-drawer__empty">
+            当前工作区目录不可用（{workspaceSummary.reasonCode ?? 'unavailable'}），无法枚举文件树。
+          </p>
+        );
+      }
+      if (workspaceSummary === null) {
+        return <p className="workspace-drawer__status">正在加载工作区状态…</p>;
+      }
+      return (
+        <>
+          {renderTreeRows('', 0)}
+          {!projectAuthorized ? (
+            <p className="workspace-drawer__hint">
+              当前可使用「插入路径」；如需服务端文件切片引用，可在启动服务时配置{' '}
+              <code>WORKBENCH_PROJECT_ROOT</code>。
+            </p>
+          ) : null}
+        </>
+      );
+    }
+
+    if (showGitTab) {
+      if (chatDirectory === undefined || workspaceSummary?.status === 'no_directory') {
+        return (
+          <p className="workspace-drawer__empty">
+            当前对话未关联项目目录；关联项目目录后即可查看 Git 变更。
+          </p>
+        );
+      }
+      if (summaryState === 'error') {
+        return (
+          <div className="workspace-drawer__empty">
+            <p>无法读取 Git 变更状态：{summaryError ?? '请求失败'}</p>
+            <button type="button" className="quiet-button" onClick={onRefresh}>
+              重试
+            </button>
+          </div>
+        );
+      }
+      if (workspaceSummary?.status === 'unauthorized') {
+        return (
+          <p className="workspace-drawer__empty">
+            当前目录未在 <code>WORKBENCH_PROJECT_ROOT</code> 授权范围内，无法检测 Git 状态。
+          </p>
+        );
+      }
+      if (workspaceSummary?.status === 'unavailable') {
+        return (
+          <p className="workspace-drawer__empty">
+            当前目录不可用（{workspaceSummary.reasonCode ?? 'unavailable'}）。
+          </p>
+        );
+      }
+      if (!workspaceSummary?.isGitRepo || git === null) {
+        return (
+          <p className="workspace-drawer__empty">
+            当前目录不是 Git 仓库，可切换回「文件」浏览目录文件。
+          </p>
+        );
+      }
+      if (!git.statusAvailable) {
+        return (
+          <div className="workspace-drawer__empty">
+            <p>
+              工作区变更状态暂不可用（原因：
+              <code>{git.statusReasonCode ?? 'git_status_failed'}</code>）。
+            </p>
+            <p className="workspace-drawer__sub">
+              已识别分支 <code>{gitBranchLabel(workspaceSummary)}</code>
+              {git.headShortSha ? ` (${git.headShortSha})` : ''}。
+            </p>
+          </div>
+        );
+      }
+
+      const filteredChangedFiles =
+        normalizedFilter === ''
+          ? git.changedFiles
+          : git.changedFiles.filter(
+              (file) =>
+                file.path.toLowerCase().includes(normalizedFilter) ||
+                (file.originalPath?.toLowerCase().includes(normalizedFilter) ?? false)
+            );
+      const stagedFiles = filteredChangedFiles.filter((file) => file.staged);
+      const changesFiles = filteredChangedFiles.filter((file) => !file.staged);
+
+      return (
+        <div className="workspace-git__panel">
+          <div className="workspace-git__summary">
+            {git.dirtySummary.total === 0 ? (
+              <span className="workspace-git__clean">工作区干净，暂无未提交变更</span>
+            ) : (
+              <>
+                {git.dirtySummary.modified > 0 ? (
+                  <span className="workspace-git__stat">修改 {git.dirtySummary.modified}</span>
+                ) : null}
+                {git.dirtySummary.added > 0 ? (
+                  <span className="workspace-git__stat">新增 {git.dirtySummary.added}</span>
+                ) : null}
+                {git.dirtySummary.deleted > 0 ? (
+                  <span className="workspace-git__stat">删除 {git.dirtySummary.deleted}</span>
+                ) : null}
+                {git.dirtySummary.renamed > 0 ? (
+                  <span className="workspace-git__stat">重命名 {git.dirtySummary.renamed}</span>
+                ) : null}
+                {git.dirtySummary.untracked > 0 ? (
+                  <span className="workspace-git__stat">未跟踪 {git.dirtySummary.untracked}</span>
+                ) : null}
+                {git.dirtySummary.conflicted > 0 ? (
+                  <span className="workspace-git__stat workspace-git__stat--conflict">
+                    冲突 {git.dirtySummary.conflicted}
+                  </span>
+                ) : null}
+              </>
+            )}
+          </div>
+
+          {git.changedFiles.length > 0 && filteredChangedFiles.length === 0 ? (
+            <p className="workspace-drawer__empty" role="status">
+              没有匹配筛选条件的 Git 变更文件。
+            </p>
+          ) : (
+            <>
+              {stagedFiles.length > 0 ? (
+                <section className="workspace-git__group" aria-label="暂存的变更">
+                  <div className="workspace-git__group-head">
+                    <span>暂存的变更 (Staged)</span>
+                    <span className="workspace-git__group-count tabular-nums">
+                      {stagedFiles.length}
+                    </span>
+                  </div>
+                  <ul className="workspace-git__files">{stagedFiles.map(renderGitFileRow)}</ul>
+                </section>
+              ) : null}
+              {changesFiles.length > 0 ? (
+                <section className="workspace-git__group" aria-label="工作区变更">
+                  <div className="workspace-git__group-head">
+                    <span>工作区变更 (Changes)</span>
+                    <span className="workspace-git__group-count tabular-nums">
+                      {changesFiles.length}
+                    </span>
+                  </div>
+                  <ul className="workspace-git__files">{changesFiles.map(renderGitFileRow)}</ul>
+                </section>
+              ) : null}
+            </>
+          )}
+
+          {git.changedFilesTruncated ? (
+            <p className="workspace-drawer__truncated">
+              变更文件列表最多展示 200 条（总计 {git.dirtySummary.total} 条）。
+            </p>
+          ) : null}
+        </div>
+      );
+    }
+
+    return null;
   };
 
   return (
@@ -567,10 +966,36 @@ export function ChatWorkspaceDrawer({
         <div className="workspace-drawer__header">
           <div className="workspace-drawer__title-row">
             <div className="workspace-drawer__title-group">
-              <FolderGit2 size={15} aria-hidden="true" />
-              <strong>{workspaceSummary?.directoryName ?? '工作区文件'}</strong>
+              <FolderGit2 size={14} aria-hidden="true" />
+              <strong>{workspaceSummary?.directoryName ?? '工作区'}</strong>
             </div>
             <div className="workspace-drawer__controls">
+              {onLayoutModeChange ? (
+                <button
+                  type="button"
+                  className={`workspace-drawer__icon-btn${
+                    layoutMode === 'split-terminal' ? ' is-active' : ''
+                  }`}
+                  aria-label="切换右侧面板分屏模式"
+                  aria-pressed={layoutMode === 'split-terminal'}
+                  title={
+                    layoutMode === 'split-terminal'
+                      ? '切换为单栏页签模式（文件 · Git 变更 · 终端）'
+                      : '切换为上下分屏模式（上方文件/Git · 下方终端）'
+                  }
+                  onClick={() =>
+                    onLayoutModeChange(
+                      layoutMode === 'split-terminal' ? 'tabs' : 'split-terminal'
+                    )
+                  }
+                >
+                  {layoutMode === 'split-terminal' ? (
+                    <Columns2 size={14} aria-hidden="true" />
+                  ) : (
+                    <Rows2 size={14} aria-hidden="true" />
+                  )}
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="workspace-drawer__icon-btn"
@@ -590,7 +1015,7 @@ export function ChatWorkspaceDrawer({
                 type="button"
                 className="workspace-drawer__icon-btn"
                 aria-label="关闭工作区抽屉"
-                title="关闭工作区抽屉"
+                title="关闭右侧工作区面板"
                 onClick={() => requestClose(true)}
               >
                 <X size={14} aria-hidden="true" />
@@ -603,14 +1028,14 @@ export function ChatWorkspaceDrawer({
               <code className="workspace-drawer__path" title={chatDirectory}>
                 {chatDirectory}
               </code>
-              <ChatCopyButton source={chatDirectory} kind="code" label="复制路径" />
+              <ChatCopyButton source={chatDirectory} kind="code" />
             </div>
           ) : null}
 
           {workspaceSummary?.isGitRepo && git !== null ? (
             <div className="workspace-drawer__git-meta">
               <span className="chat-git-pill">
-                <GitBranch size={12} aria-hidden="true" />
+                <GitBranch size={11} aria-hidden="true" />
                 {gitBranchLabel(workspaceSummary)}
               </span>
               {git.headShortSha ? (
@@ -625,7 +1050,7 @@ export function ChatWorkspaceDrawer({
                 </span>
               ) : null}
               {git.ahead > 0 || git.behind > 0 ? (
-                <span className="workspace-drawer__ab">
+                <span className="workspace-drawer__ab tabular-nums">
                   {git.ahead > 0 ? `+${git.ahead}` : ''}
                   {git.ahead > 0 && git.behind > 0 ? ' / ' : ''}
                   {git.behind > 0 ? `-${git.behind}` : ''}
@@ -635,198 +1060,161 @@ export function ChatWorkspaceDrawer({
           ) : null}
         </div>
 
-        <div className="workspace-drawer__tabs" role="tablist" aria-label="工作区视图">
-          <button
-            type="button"
-            role="tab"
-            className={`workspace-drawer__tab${activeTab === 'tree' ? ' is-active' : ''}`}
-            aria-selected={activeTab === 'tree'}
-            onClick={() => onTabChange('tree')}
-          >
-            文件树
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className={`workspace-drawer__tab${activeTab === 'git' ? ' is-active' : ''}`}
-            aria-selected={activeTab === 'git'}
-            onClick={() => onTabChange('git')}
-          >
-            <span>Git 变更</span>
-            {git && git.statusAvailable ? (
-              <span className="workspace-drawer__tab-count">{git.dirtySummary.total}</span>
-            ) : null}
-          </button>
-        </div>
-
-        <div className="workspace-drawer__body" role="tabpanel">
-          {activeTab === 'tree' ? (
-            chatDirectory === undefined || workspaceSummary?.status === 'no_directory' ? (
-              <p className="workspace-drawer__empty">
-                当前对话未关联项目目录；可使用 <code>/cd &lt;绝对路径&gt;</code>{' '}
-                或在新建对话时选择项目文件夹。
-              </p>
-            ) : summaryState === 'error' ? (
-              <div className="workspace-drawer__empty">
-                <p>无法读取工作区信息：{summaryError ?? '请求失败'}</p>
-                <button type="button" className="quiet-button" onClick={onRefresh}>
-                  重试
-                </button>
-              </div>
-            ) : workspaceSummary?.status === 'unauthorized' ? (
-              <p className="workspace-drawer__empty">
-                当前项目目录未在 <code>WORKBENCH_PROJECT_ROOT</code> 授权范围内，无法枚举文件树。
-              </p>
-            ) : workspaceSummary?.status === 'unavailable' ? (
-              <p className="workspace-drawer__empty">
-                当前工作区目录不可用（{workspaceSummary.reasonCode ?? 'unavailable'}），无法枚举文件树。
-              </p>
-            ) : workspaceSummary === null ? (
-              <p className="workspace-drawer__status">正在加载工作区状态…</p>
-            ) : (
-              <>
-                {renderTreeRows('', 0)}
-                {!projectAuthorized ? (
-                  <p className="workspace-drawer__hint">
-                    当前可使用「插入路径」；如需服务端文件切片引用，可在启动服务时配置{' '}
-                    <code>WORKBENCH_PROJECT_ROOT</code>。
-                  </p>
-                ) : null}
-              </>
-            )
-          ) : chatDirectory === undefined || workspaceSummary?.status === 'no_directory' ? (
-            <p className="workspace-drawer__empty">
-              当前对话未关联项目目录；可使用 <code>/cd &lt;绝对路径&gt;</code> 关联项目目录后查看 Git 变更。
-            </p>
-          ) : summaryState === 'error' ? (
-            <div className="workspace-drawer__empty">
-              <p>无法读取 Git 变更状态：{summaryError ?? '请求失败'}</p>
-              <button type="button" className="quiet-button" onClick={onRefresh}>
-                重试
+        <div
+          ref={splitContainerRef}
+          className={`workspace-drawer__split${showSplitTerminal ? ' is-split' : ''}`}
+          style={
+            showSplitTerminal
+              ? {
+                  gridTemplateRows: `minmax(0, ${Math.round(
+                    (1 - clampedRatio) * 1000
+                  )}fr) auto minmax(0, ${Math.round(clampedRatio * 1000)}fr)`
+                }
+              : undefined
+          }
+        >
+          <div className="workspace-drawer__upper">
+            <div
+              className={`workspace-drawer__tabs${
+                layoutMode === 'tabs' ? ' workspace-drawer__tabs--three' : ''
+              }`}
+              role="tablist"
+              aria-label="工作区视图"
+            >
+              <button
+                type="button"
+                role="tab"
+                className={`workspace-drawer__tab${showFileTree ? ' is-active' : ''}`}
+                aria-selected={showFileTree}
+                onClick={() => onTabChange('tree')}
+              >
+                文件
               </button>
+              <button
+                type="button"
+                role="tab"
+                className={`workspace-drawer__tab${showGitTab ? ' is-active' : ''}`}
+                aria-selected={showGitTab}
+                onClick={() => onTabChange('git')}
+              >
+                <span>Git 变更</span>
+                {git && git.statusAvailable ? (
+                  <span className="workspace-drawer__tab-count tabular-nums">
+                    {git.dirtySummary.total}
+                  </span>
+                ) : null}
+              </button>
+              {layoutMode === 'tabs' ? (
+                <button
+                  type="button"
+                  role="tab"
+                  className={`workspace-drawer__tab${showTerminalTab ? ' is-active' : ''}`}
+                  aria-selected={showTerminalTab}
+                  onClick={() => onTabChange('terminal')}
+                >
+                  <TerminalSquare size={12} aria-hidden="true" />
+                  <span>终端</span>
+                </button>
+              ) : null}
             </div>
-          ) : workspaceSummary?.status === 'unauthorized' ? (
-            <p className="workspace-drawer__empty">
-              当前目录未在 <code>WORKBENCH_PROJECT_ROOT</code> 授权范围内，无法检测 Git 状态。
-            </p>
-          ) : workspaceSummary?.status === 'unavailable' ? (
-            <p className="workspace-drawer__empty">
-              当前目录不可用（{workspaceSummary.reasonCode ?? 'unavailable'}）。
-            </p>
-          ) : !workspaceSummary?.isGitRepo || git === null ? (
-            <p className="workspace-drawer__empty">
-              当前目录不是 Git 仓库，可切换回「文件树」浏览目录文件。
-            </p>
-          ) : !git.statusAvailable ? (
-            <div className="workspace-drawer__empty">
-              <p>
-                工作区变更状态暂不可用（原因：
-                <code>{git.statusReasonCode ?? 'git_status_failed'}</code>）。
-              </p>
-              <p className="workspace-drawer__sub">
-                已识别分支 <code>{gitBranchLabel(workspaceSummary)}</code>
-                {git.headShortSha ? ` (${git.headShortSha})` : ''}。
-              </p>
-            </div>
-          ) : (
-            <div className="workspace-git__panel">
-              <div className="workspace-git__summary">
-                {git.dirtySummary.total === 0 ? (
-                  <span className="workspace-git__clean">工作区干净，暂无未提交变更</span>
-                ) : (
-                  <>
-                    {git.dirtySummary.modified > 0 ? (
-                      <span className="workspace-git__stat">修改 {git.dirtySummary.modified}</span>
-                    ) : null}
-                    {git.dirtySummary.added > 0 ? (
-                      <span className="workspace-git__stat">新增 {git.dirtySummary.added}</span>
-                    ) : null}
-                    {git.dirtySummary.deleted > 0 ? (
-                      <span className="workspace-git__stat">删除 {git.dirtySummary.deleted}</span>
-                    ) : null}
-                    {git.dirtySummary.renamed > 0 ? (
-                      <span className="workspace-git__stat">重命名 {git.dirtySummary.renamed}</span>
-                    ) : null}
-                    {git.dirtySummary.untracked > 0 ? (
-                      <span className="workspace-git__stat">未跟踪 {git.dirtySummary.untracked}</span>
-                    ) : null}
-                    {git.dirtySummary.conflicted > 0 ? (
-                      <span className="workspace-git__stat workspace-git__stat--conflict">
-                        冲突 {git.dirtySummary.conflicted}
-                      </span>
-                    ) : null}
-                  </>
-                )}
+
+            {!showTerminalTab ? (
+              <div className="workspace-drawer__filter">
+                <Search size={13} aria-hidden="true" />
+                <input
+                  type="search"
+                  aria-label="筛选工作区文件"
+                  placeholder="筛选文件…"
+                  value={filterText}
+                  spellCheck={false}
+                  onChange={(event) => setFilterText(event.target.value)}
+                />
+                {filterText !== '' ? (
+                  <button
+                    type="button"
+                    className="workspace-drawer__filter-clear"
+                    aria-label="清空文件筛选"
+                    onClick={() => setFilterText('')}
+                  >
+                    <X size={12} aria-hidden="true" />
+                  </button>
+                ) : null}
               </div>
+            ) : null}
 
-              {git.changedFiles.length > 0 ? (
-                <ul className="workspace-git__files">
-                  {git.changedFiles.map((file) => {
-                    const alreadyReferenced = referencedPaths.has(file.path);
-                    const canInsert = canInsertWorkspacePath(file.path);
-                    return (
-                      <li key={file.path} className="workspace-git__file">
-                        <div className="workspace-git__file-info">
-                          <span
-                            className={`workspace-git-badge workspace-git-badge--${file.status}`}
-                          >
-                            {gitStatusCodeLabel(file.status)}
-                          </span>
-                          <span className="workspace-tree__name" title={file.path}>
-                            {file.path}
-                          </span>
-                          {file.originalPath ? (
-                            <span className="workspace-git__orig" title={file.originalPath}>
-                              ← {file.originalPath}
-                            </span>
-                          ) : null}
-                        </div>
-                        <div className="workspace-git__file-meta">
-                          <span className="workspace-git__scope">
-                            {file.staged && file.unstaged
-                              ? '暂存 + 工作区'
-                              : file.staged
-                                ? '暂存'
-                                : file.unstaged
-                                  ? '工作区'
-                                  : '未跟踪'}
-                          </span>
-                          <span className="workspace-tree__actions">
-                            {canInsert ? (
-                              <button
-                                type="button"
-                                className="workspace-tree__action-btn"
-                                onClick={() => onInsertPath(file.path)}
-                              >
-                                插入路径
-                              </button>
-                            ) : null}
-                            {file.referenceable ? (
-                              <button
-                                type="button"
-                                className="workspace-tree__action-btn"
-                                disabled={alreadyReferenced || refLimitReached}
-                                onClick={() => onAddProjectRef(file.path)}
-                              >
-                                <Plus size={11} aria-hidden="true" />
-                                {alreadyReferenced ? '已引用' : '@ 引用'}
-                              </button>
-                            ) : null}
-                          </span>
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
-              ) : null}
-
-              {git.changedFilesTruncated ? (
-                <p className="workspace-drawer__truncated">
-                  变更文件列表最多展示 200 条（总计 {git.dirtySummary.total} 条）。
-                </p>
-              ) : null}
+            <div
+              className={`workspace-drawer__body${
+                showTerminalTab ? ' workspace-drawer__body--terminal' : ''
+              }`}
+              role="tabpanel"
+            >
+              {showTerminalTab ? (
+                <ChatProjectTerminalDrawer
+                  chatId={chatId}
+                  chatDirectory={chatDirectory}
+                  runtimes={runtimes}
+                  runtimePreferences={runtimePreferences}
+                  onClose={() => {
+                    if (onCloseTerminal) {
+                      onCloseTerminal();
+                    } else {
+                      requestClose(true);
+                    }
+                  }}
+                  {...(onOpenTerminalFull === undefined ? {} : { onOpenTerminalFull })}
+                  {...(onOpenRuntimes === undefined ? {} : { onOpenRuntimes })}
+                />
+              ) : (
+                renderTreeOrGitContent()
+              )}
             </div>
-          )}
+          </div>
+
+          {showSplitTerminal ? (
+            <>
+              <PaneResizeHandle
+                orientation="horizontal"
+                invertDelta
+                value={Math.round(splitHeight * clampedRatio)}
+                min={Math.round(splitHeight * RIGHT_TERMINAL_RATIO_MIN)}
+                max={Math.round(splitHeight * RIGHT_TERMINAL_RATIO_MAX)}
+                defaultValue={Math.round(splitHeight * RIGHT_TERMINAL_RATIO_DEFAULT)}
+                step={16}
+                label="调整右侧终端分屏高度"
+                onChange={(nextPx) => {
+                  const ratio =
+                    Math.round(
+                      Math.min(
+                        RIGHT_TERMINAL_RATIO_MAX,
+                        Math.max(
+                          RIGHT_TERMINAL_RATIO_MIN,
+                          nextPx / Math.max(1, splitHeight)
+                        )
+                      ) * 100
+                    ) / 100;
+                  onTerminalRatioChange?.(ratio);
+                }}
+                onReset={onTerminalRatioReset}
+              />
+              <div className="workspace-drawer__terminal-pane">
+                <ChatProjectTerminalDrawer
+                  chatId={chatId}
+                  chatDirectory={chatDirectory}
+                  runtimes={runtimes}
+                  runtimePreferences={runtimePreferences}
+                  onClose={() => {
+                    if (onCloseTerminal) {
+                      onCloseTerminal();
+                    } else {
+                      requestClose(true);
+                    }
+                  }}
+                  {...(onOpenTerminalFull === undefined ? {} : { onOpenTerminalFull })}
+                  {...(onOpenRuntimes === undefined ? {} : { onOpenRuntimes })}
+                />
+              </div>
+            </>
+          ) : null}
         </div>
       </aside>
     </>

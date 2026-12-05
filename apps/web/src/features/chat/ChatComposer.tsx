@@ -1,7 +1,27 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
-import { ArrowUp, Check, FileText, Folder, Paperclip, Plus, Sparkles, Square, Terminal, X, Zap } from 'lucide-react';
+import {
+  ArrowUp,
+  Check,
+  ChevronDown,
+  FileText,
+  Folder,
+  Paperclip,
+  Plus,
+  Sparkles,
+  Square,
+  Terminal,
+  X,
+  Zap
+} from 'lucide-react';
 
 import { isComposingKey } from '../../shared/ui/imeGuard.js';
+import {
+  extractAtMentionQuery,
+  filterWorkspaceMentionCandidates,
+  replaceAtMentionWithBacktickPath,
+  stripAtMentionToken,
+  type WorkspaceMentionCandidate
+} from './atMentions.js';
 import {
   directorySuggestionPrefix,
   filterDirectorySuggestions,
@@ -13,6 +33,8 @@ import {
   buildSlashCommandItems,
   extractSlashMenuQuery,
   filterSlashCommands,
+  formatSkillInvocationMessage,
+  parseMountedSkillInvocation,
   type MountedSkillOption,
   type SlashCommandItem
 } from './slashCommands.js';
@@ -23,12 +45,17 @@ import type {
 } from './types.js';
 
 interface ChatComposerProps {
+  readonly chatId?: string;
   readonly value: string;
   readonly onChange: (value: string) => void;
   readonly projectRefs: readonly ChatProjectRef[];
   readonly onProjectRefsChange: (refs: readonly ChatProjectRef[]) => void;
   readonly projectContext: ChatProjectContext | null;
   readonly mountedSkills?: readonly MountedSkillOption[];
+  readonly mentionCandidates?: readonly WorkspaceMentionCandidate[];
+  readonly mentionLoading?: boolean;
+  readonly onRequestMentionCandidates?: () => void;
+  readonly modelSummaryLabel?: string;
   readonly onOpenSettings?: () => void;
   readonly onStartNewChat?: () => void;
   readonly externalTextareaRef?: RefObject<HTMLTextAreaElement | null>;
@@ -43,12 +70,18 @@ interface ChatComposerProps {
   readonly onRemoveAttachment: (clientUploadId: string) => void;
   readonly onCheckAttachment: (attachment: ChatDraftAttachment) => void | Promise<void>;
   readonly onRetryAttachment: (attachment: ChatDraftAttachment) => void | Promise<void>;
-  readonly onSend: (text: string, refs: readonly ChatProjectRef[]) => Promise<void>;
-  readonly onSendOrdinary?: (text: string, refs: readonly ChatProjectRef[]) => Promise<void>;
-  readonly onInterruptAndSend?: (
+  readonly onSend: (
+    text: string,
+    refs: readonly ChatProjectRef[]
+  ) => Promise<boolean | void>;
+  readonly onSendOrdinary?: (
     text: string,
     refs: readonly ChatProjectRef[]
   ) => Promise<void>;
+  readonly onInterruptAndSend?: (
+    text: string,
+    refs: readonly ChatProjectRef[]
+  ) => Promise<boolean | void>;
   readonly onStop: () => Promise<void>;
   readonly sending: boolean;
   readonly interrupting?: boolean;
@@ -114,13 +147,37 @@ function selection(
   return { relativePath: trimmed, lineStart, lineEnd };
 }
 
+function gitStatusShortCode(status: WorkspaceMentionCandidate['gitStatus']): string {
+  switch (status) {
+    case 'modified':
+      return 'M';
+    case 'added':
+      return 'A';
+    case 'deleted':
+      return 'D';
+    case 'renamed':
+      return 'R';
+    case 'untracked':
+      return '?';
+    case 'conflicted':
+      return '!';
+    default:
+      return '';
+  }
+}
+
 export function ChatComposer({
+  chatId,
   value,
   onChange,
   projectRefs,
   onProjectRefsChange,
   projectContext,
   mountedSkills = [],
+  mentionCandidates,
+  mentionLoading = false,
+  onRequestMentionCandidates,
+  modelSummaryLabel,
   onOpenSettings,
   onStartNewChat,
   externalTextareaRef,
@@ -159,13 +216,19 @@ export function ChatComposer({
   const suggestionOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const slashMenuRef = useRef<HTMLDivElement>(null);
   const slashOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const atMenuRef = useRef<HTMLDivElement>(null);
+  const atOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const suggestionsContextRef = useRef(directorySuggestionContext);
   const enterSelectionGuardRef = useRef(false);
   const [suggestionsOpen, setSuggestionsOpen] = useState(false);
   const [suggestionsDismissed, setSuggestionsDismissed] = useState(false);
   const [activeSuggestion, setActiveSuggestion] = useState(-1);
   const [slashDismissed, setSlashDismissed] = useState(false);
-  const [activeSlashIndex, setActiveSlashIndex] = useState(-1);
+  const [activeSlashIndex, setActiveSlashIndex] = useState(0);
+  const [activeSkill, setActiveSkill] = useState<string | null>(null);
+  const [cursorOffset, setCursorOffset] = useState(value.length);
+  const [atDismissed, setAtDismissed] = useState(false);
+  const [activeAtIndex, setActiveAtIndex] = useState(0);
   const [refsOpen, setRefsOpen] = useState(false);
   const [refPath, setRefPath] = useState('');
   const [refStart, setRefStart] = useState('');
@@ -175,7 +238,14 @@ export function ChatComposer({
   const directoryIntent = parseDirectoryCommandInput(value);
   const localIntent = parseLocalCommandInput(value);
   const localCommand = localIntent.kind === 'local' ? localIntent.command : null;
-  const commandLike = localIntent.kind === 'unknown';
+  const typedSkillInvocation = useMemo(
+    () =>
+      activeSkill === null
+        ? parseMountedSkillInvocation(value, mountedSkills)
+        : null,
+    [activeSkill, mountedSkills, value]
+  );
+  const commandLike = localIntent.kind === 'unknown' && typedSkillInvocation === null;
   const suggestionPrefix = directorySuggestionPrefix(value);
   const slashQuery = disabled ? null : extractSlashMenuQuery(value);
   const allSlashItems = useMemo(
@@ -195,6 +265,25 @@ export function ChatComposer({
     !disabled && slashQuery !== null && slashOptions.length > 0 && !slashDismissed;
   const suggestionsContextCurrent =
     suggestionsContextRef.current === directorySuggestionContext;
+  const dirMenuVisible =
+    suggestionsOpen && suggestionPrefix !== null && suggestionsContextCurrent;
+  const clampedCursor = Math.min(cursorOffset, value.length);
+  const atQuery =
+    !disabled &&
+    !slashMenuOpen &&
+    !dirMenuVisible &&
+    mentionCandidates !== undefined
+      ? extractAtMentionQuery(value, clampedCursor)
+      : null;
+  const atOptions = useMemo(
+    () =>
+      atQuery === null || mentionCandidates === undefined
+        ? []
+        : filterWorkspaceMentionCandidates(mentionCandidates, atQuery.query, 12),
+    [atQuery, mentionCandidates]
+  );
+  const atMenuOpen =
+    !disabled && atQuery !== null && !atDismissed && mentionCandidates !== undefined;
   const suggestionOptions = useMemo<readonly DirectoryOption[]>(() => {
     return filterDirectorySuggestions(directorySuggestions, suggestionPrefix)
       .map((suggestion) => {
@@ -217,6 +306,11 @@ export function ChatComposer({
     attachmentsReady &&
     !localCommandConflict &&
     (blockedReason === null || allowLocalCommandsWhileBlocked);
+  const hasSendPayload =
+    trimmed !== '' ||
+    selectionConflict ||
+    activeSkill !== null ||
+    typedSkillInvocation !== null;
   const canSend =
     localCommand !== null
       ? canSendLocal
@@ -227,7 +321,7 @@ export function ChatComposer({
             ? !directoryConflict
             : commandLike
               ? false
-              : trimmed !== '' || selectionConflict);
+              : hasSendPayload);
   const canSendOrdinary =
     baseSendable &&
     commandLike &&
@@ -240,6 +334,21 @@ export function ChatComposer({
     localCommand === null &&
     !commandLike &&
     onInterruptAndSend !== undefined;
+
+  useEffect(() => {
+    setActiveSkill(null);
+    setAtDismissed(false);
+    setActiveAtIndex(0);
+  }, [chatId]);
+
+  useEffect(() => {
+    if (
+      activeSkill !== null &&
+      !mountedSkills.some((skill) => skill.name === activeSkill)
+    ) {
+      setActiveSkill(null);
+    }
+  }, [activeSkill, mountedSkills]);
 
   useEffect(() => {
     if (suggestionsContextRef.current === directorySuggestionContext) return;
@@ -271,10 +380,19 @@ export function ChatComposer({
   }, [activeSuggestion, suggestionOptions.length]);
 
   useEffect(() => {
+    if (slashQuery === null) {
+      setSlashDismissed(false);
+      setActiveSlashIndex(0);
+      return;
+    }
+    if (slashOptions.length === 0) {
+      setActiveSlashIndex(-1);
+      return;
+    }
     setActiveSlashIndex((current) =>
-      current >= slashOptions.length ? -1 : current
+      current < 0 || current >= slashOptions.length ? 0 : current
     );
-  }, [slashOptions.length]);
+  }, [slashOptions.length, slashQuery]);
 
   useEffect(() => {
     if (activeSlashIndex < 0) return;
@@ -283,11 +401,28 @@ export function ChatComposer({
   }, [activeSlashIndex, slashOptions.length]);
 
   useEffect(() => {
-    if (slashQuery === null) {
-      setSlashDismissed(false);
-      setActiveSlashIndex(-1);
+    if (atQuery === null) {
+      setAtDismissed(false);
+      setActiveAtIndex(0);
+      return;
     }
-  }, [slashQuery]);
+    if (!atDismissed) {
+      onRequestMentionCandidates?.();
+    }
+    if (atOptions.length === 0) {
+      setActiveAtIndex(-1);
+      return;
+    }
+    setActiveAtIndex((current) =>
+      current < 0 || current >= atOptions.length ? 0 : current
+    );
+  }, [atDismissed, atOptions.length, atQuery, onRequestMentionCandidates]);
+
+  useEffect(() => {
+    if (activeAtIndex < 0) return;
+    const option = atOptionRefs.current[activeAtIndex];
+    option?.scrollIntoView?.({ block: 'nearest' });
+  }, [activeAtIndex, atOptions.length]);
 
   const openSuggestions = (nextPrefix: string | null) => {
     if (
@@ -303,11 +438,14 @@ export function ChatComposer({
     }
   };
 
-  const handleValueChange = (next: string) => {
+  const handleValueChange = (next: string, nextCursor = next.length) => {
     onChange(next);
+    setCursorOffset(nextCursor);
     setActiveSuggestion(-1);
-    setActiveSlashIndex(-1);
+    setActiveSlashIndex(0);
     setSlashDismissed(false);
+    setAtDismissed(false);
+    setActiveAtIndex(0);
     const nextPrefix = directorySuggestionPrefix(next);
     if (nextPrefix === null) {
       if (suggestionsOpen) onCloseDirectorySuggestions();
@@ -326,16 +464,22 @@ export function ChatComposer({
 
   const selectSlashItem = (item: SlashCommandItem) => {
     setSlashDismissed(true);
-    setActiveSlashIndex(-1);
+    setActiveSlashIndex(0);
 
     if (item.group === 'skill') {
-      onChange(item.insertText);
+      setActiveSkill(item.skillName);
+      onChange('');
+      setCursorOffset(0);
+      window.requestAnimationFrame(() => {
+        textareaRef.current?.focus();
+      });
       textareaRef.current?.focus();
       return;
     }
 
     if (item.commandId === 'cd') {
       onChange('/cd ');
+      setCursorOffset(4);
       setSuggestionsDismissed(false);
       setSuggestionsOpen(true);
       if (directorySuggestionsState === 'idle' || directorySuggestionsState === 'error') {
@@ -347,12 +491,14 @@ export function ChatComposer({
 
     if (item.commandId === 'model') {
       onChange('');
+      setCursorOffset(0);
       onOpenSettings?.();
       return;
     }
 
     if (item.commandId === 'new') {
       onChange('');
+      setCursorOffset(0);
       onStartNewChat?.();
       return;
     }
@@ -366,8 +512,60 @@ export function ChatComposer({
       attachments.length === 0 &&
       (blockedReason === null || allowLocalCommandsWhileBlocked);
     onChange(cmdText);
+    setCursorOffset(cmdText.length);
     if (canExecuteNow) {
       void onSend(cmdText, projectRefs);
+    }
+    textareaRef.current?.focus();
+  };
+
+  const selectAtCandidate = (candidate: WorkspaceMentionCandidate) => {
+    if (atQuery === null) return;
+    setAtDismissed(true);
+    setActiveAtIndex(0);
+    const canAttachAsRef =
+      candidate.referenceable &&
+      canReference &&
+      projectRefs.length < 20;
+
+    if (canAttachAsRef) {
+      const nextText = stripAtMentionToken(value, atQuery);
+      onChange(nextText);
+      const alreadyExists = projectRefs.some(
+        (ref) =>
+          ref.relativePath === candidate.path &&
+          ref.lineStart === undefined &&
+          ref.lineEnd === undefined
+      );
+      if (!alreadyExists) {
+        onProjectRefsChange([...projectRefs, { relativePath: candidate.path }]);
+      }
+      const caret = Math.min(atQuery.tokenStart, nextText.length);
+      setCursorOffset(caret);
+      window.requestAnimationFrame(() => {
+        const box = textareaRef.current;
+        if (!box) return;
+        box.focus();
+        box.setSelectionRange?.(caret, caret);
+      });
+    } else {
+      const nextText = replaceAtMentionWithBacktickPath(
+        value,
+        atQuery,
+        candidate.path
+      );
+      onChange(nextText);
+      const caret = Math.min(
+        atQuery.tokenStart + candidate.path.length + 3,
+        nextText.length
+      );
+      setCursorOffset(caret);
+      window.requestAnimationFrame(() => {
+        const box = textareaRef.current;
+        if (!box) return;
+        box.focus();
+        box.setSelectionRange?.(caret, caret);
+      });
     }
     textareaRef.current?.focus();
   };
@@ -380,6 +578,7 @@ export function ChatComposer({
       return;
     }
     onChange(option.insertText);
+    setCursorOffset(option.insertText.length);
     setSuggestionsOpen(false);
     setSuggestionsDismissed(true);
     setActiveSuggestion(-1);
@@ -387,9 +586,33 @@ export function ChatComposer({
     textareaRef.current?.focus();
   };
 
+  const resolveOutgoingText = (): string => {
+    if (localCommand !== null || directoryIntent.kind !== 'none' || commandLike) {
+      return value;
+    }
+    if (activeSkill !== null) {
+      return formatSkillInvocationMessage(activeSkill, value);
+    }
+    if (typedSkillInvocation !== null) {
+      return formatSkillInvocationMessage(
+        typedSkillInvocation.skillName,
+        typedSkillInvocation.promptBody
+      );
+    }
+    return value;
+  };
+
   const submit = async () => {
     if (!canSend) return;
-    await onSend(value, projectRefs);
+    const outgoing = resolveOutgoingText();
+    try {
+      const ok = await onSend(outgoing, projectRefs);
+      if (ok !== false && activeSkill !== null) {
+        setActiveSkill(null);
+      }
+    } catch {
+      // Preserve mounted skill pill if submission fails.
+    }
   };
 
   const submitOrdinary = async () => {
@@ -399,7 +622,15 @@ export function ChatComposer({
 
   const interruptAndSend = async () => {
     if (!canInterrupt || onInterruptAndSend === undefined) return;
-    await onInterruptAndSend(value, projectRefs);
+    const outgoing = resolveOutgoingText();
+    try {
+      const ok = await onInterruptAndSend(outgoing, projectRefs);
+      if (ok !== false && activeSkill !== null) {
+        setActiveSkill(null);
+      }
+    } catch {
+      // Preserve mounted skill pill if interrupt-and-send fails.
+    }
   };
 
   const addRef = () => {
@@ -424,6 +655,19 @@ export function ChatComposer({
     setRefsOpen(false);
   };
 
+  const syncCursorFromInput = (input: HTMLTextAreaElement, prevValue?: string) => {
+    const raw = input.selectionStart;
+    if (
+      typeof raw === 'number' &&
+      !(prevValue !== undefined && raw === 0 && input.value.length > prevValue.length && input.value.startsWith(prevValue))
+    ) {
+      setCursorOffset(raw);
+      return raw;
+    }
+    setCursorOffset(input.value.length);
+    return input.value.length;
+  };
+
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     const composing = composingRef.current || isComposingKey(event);
     if (event.key === 'Enter' && enterSelectionGuardRef.current) {
@@ -434,11 +678,16 @@ export function ChatComposer({
       enterSelectionGuardRef.current = false;
     }
     if (
-      suggestionsOpen &&
-      suggestionPrefix !== null &&
-      suggestionsContextCurrent &&
-      !composing
+      event.key === 'Backspace' &&
+      !composing &&
+      activeSkill !== null &&
+      value === ''
     ) {
+      event.preventDefault();
+      setActiveSkill(null);
+      return;
+    }
+    if (dirMenuVisible && !composing) {
       if (event.key === 'Escape') {
         event.preventDefault();
         setSuggestionsOpen(false);
@@ -486,7 +735,6 @@ export function ChatComposer({
       if (event.key === 'Escape') {
         event.preventDefault();
         setSlashDismissed(true);
-        setActiveSlashIndex(-1);
         return;
       }
       if (event.key === 'ArrowDown') {
@@ -504,24 +752,62 @@ export function ChatComposer({
         return;
       }
       if (event.key === 'Tab') {
-        const tabOption =
-          activeSlashIndex >= 0
-            ? slashOptions[activeSlashIndex]
-            : slashOptions.length === 1
-              ? slashOptions[0]
-              : undefined;
+        const idx = activeSlashIndex >= 0 ? activeSlashIndex : 0;
+        const tabOption = slashOptions[idx];
         if (tabOption) {
           event.preventDefault();
           selectSlashItem(tabOption);
           return;
         }
       }
-      if (event.key === 'Enter' && !event.shiftKey && activeSlashIndex >= 0) {
-        const enterOption = slashOptions[activeSlashIndex];
+      if (event.key === 'Enter' && !event.shiftKey) {
+        const idx = activeSlashIndex >= 0 ? activeSlashIndex : 0;
+        const enterOption = slashOptions[idx];
         if (enterOption) {
           event.preventDefault();
           enterSelectionGuardRef.current = true;
           selectSlashItem(enterOption);
+          return;
+        }
+      }
+    }
+    if (atMenuOpen && !composing) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setAtDismissed(true);
+        setActiveAtIndex(0);
+        return;
+      }
+      if (event.key === 'ArrowDown' && atOptions.length > 0) {
+        event.preventDefault();
+        setActiveAtIndex((current) =>
+          current < 0 ? 0 : (current + 1) % atOptions.length
+        );
+        return;
+      }
+      if (event.key === 'ArrowUp' && atOptions.length > 0) {
+        event.preventDefault();
+        setActiveAtIndex((current) =>
+          current <= 0 ? atOptions.length - 1 : current - 1
+        );
+        return;
+      }
+      if (event.key === 'Tab' && atOptions.length > 0) {
+        const idx = activeAtIndex >= 0 ? activeAtIndex : 0;
+        const tabOption = atOptions[idx];
+        if (tabOption) {
+          event.preventDefault();
+          selectAtCandidate(tabOption);
+          return;
+        }
+      }
+      if (event.key === 'Enter' && !event.shiftKey && atOptions.length > 0) {
+        const idx = activeAtIndex >= 0 ? activeAtIndex : 0;
+        const enterOption = atOptions[idx];
+        if (enterOption) {
+          event.preventDefault();
+          enterSelectionGuardRef.current = true;
+          selectAtCandidate(enterOption);
           return;
         }
       }
@@ -602,6 +888,25 @@ export function ChatComposer({
           if (files.length > 0) void onFiles(files);
         }}
       >
+        {activeSkill !== null ? (
+          <div className="composer-active-skill" role="group" aria-label="已选技能">
+            <span className="composer-skill-chip">
+              <span>✦ {activeSkill}</span>
+              <button
+                type="button"
+                className="composer-skill-chip__remove"
+                aria-label={`移除技能 ${activeSkill}`}
+                title={`移除技能 /${activeSkill}`}
+                onClick={() => {
+                  setActiveSkill(null);
+                  textareaRef.current?.focus();
+                }}
+              >
+                <X size={11} aria-hidden="true" />
+              </button>
+            </span>
+          </div>
+        ) : null}
         {attachments.length > 0 ? (
           <ul className="composer-attachments" aria-label="待发送附件">
             {attachments.map((attachment) => (
@@ -864,43 +1169,124 @@ export function ChatComposer({
             </div>
           </div>
         ) : null}
+        {atMenuOpen ? (
+          <div
+            className="composer-suggestions composer-at-menu"
+            id="composer-at-menu"
+            ref={atMenuRef}
+          >
+            <div className="composer-suggestions__header">
+              <span>工作区文件引用</span>
+              <span>↑↓ 选择 · Enter / Tab 插入 · Esc 关闭</span>
+            </div>
+            {mentionLoading && atOptions.length === 0 ? (
+              <p className="composer-suggestions__status" role="status">
+                正在索引工作区文件…
+              </p>
+            ) : atOptions.length === 0 ? (
+              <p className="composer-suggestions__status" role="status">
+                没有匹配的工作区文件；继续输入或按 Esc 关闭。
+              </p>
+            ) : (
+              <div
+                className="composer-suggestions__list"
+                role="listbox"
+                aria-label="工作区文件候选"
+              >
+                {atOptions.map((candidate, index) => {
+                  const isActive = index === activeAtIndex;
+                  const attachAsRef =
+                    candidate.referenceable && canReference && projectRefs.length < 20;
+                  return (
+                    <button
+                      key={candidate.path}
+                      ref={(node) => {
+                        atOptionRefs.current[index] = node;
+                      }}
+                      id={`composer-at-option-${index}`}
+                      type="button"
+                      role="option"
+                      aria-selected={isActive}
+                      className={`composer-suggestion composer-at__option${
+                        isActive ? ' is-active' : ''
+                      }`}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => selectAtCandidate(candidate)}
+                    >
+                      <FileText size={14} aria-hidden="true" />
+                      <span className="composer-suggestion__text">
+                        <span className="composer-suggestion__label">
+                          {candidate.name}
+                          {candidate.gitStatus ? (
+                            <span
+                              className={`composer-at__git composer-at__git--${candidate.gitStatus}`}
+                            >
+                              {gitStatusShortCode(candidate.gitStatus)}
+                            </span>
+                          ) : null}
+                        </span>
+                        <span className="composer-suggestion__path" title={candidate.path}>
+                          {candidate.path}
+                        </span>
+                      </span>
+                      <span className="composer-at__mode">
+                        {attachAsRef ? '@ 引用' : '插入路径'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        ) : null}
         <textarea
           ref={textareaRef}
           value={value}
           aria-label={`给 ${roleName} 发消息`}
           aria-autocomplete="list"
           aria-expanded={
-            (suggestionsOpen &&
-              suggestionPrefix !== null &&
-              suggestionsContextCurrent) ||
-            slashMenuOpen
+            dirMenuVisible || slashMenuOpen || (atMenuOpen && atOptions.length > 0)
           }
           aria-controls={
-            suggestionsOpen &&
-            suggestionPrefix !== null &&
-            suggestionsContextCurrent
+            dirMenuVisible
               ? 'composer-directory-suggestions'
               : slashMenuOpen
                 ? 'composer-slash-menu'
-                : undefined
+                : atMenuOpen && atOptions.length > 0
+                  ? 'composer-at-menu'
+                  : undefined
           }
           aria-activedescendant={
-            activeSuggestion >= 0 &&
-            suggestionsOpen &&
-            suggestionsContextCurrent
+            activeSuggestion >= 0 && dirMenuVisible
               ? `composer-directory-option-${activeSuggestion}`
               : activeSlashIndex >= 0 && slashMenuOpen
                 ? `composer-slash-option-${activeSlashIndex}`
-                : undefined
+                : activeAtIndex >= 0 && atMenuOpen && atOptions.length > 0
+                  ? `composer-at-option-${activeAtIndex}`
+                  : undefined
           }
-          placeholder={disabled ? '此聊天已归档，不能继续发送。' : `给 ${roleName} 发消息…`}
+          placeholder={
+            disabled
+              ? '此聊天已归档，不能继续发送。'
+              : activeSkill !== null
+                ? `使用 /${activeSkill} 描述任务，或直接回车执行…`
+                : `给 ${roleName} 发消息…`
+          }
           rows={1}
           spellCheck={false}
           disabled={disabled}
           onChange={(event) => {
-            handleValueChange(event.target.value);
+            const nextCursor = syncCursorFromInput(event.target, value);
+            handleValueChange(event.target.value, nextCursor);
           }}
-          onFocus={() => {
+          onClick={(event) => {
+            syncCursorFromInput(event.currentTarget);
+          }}
+          onSelect={(event) => {
+            syncCursorFromInput(event.currentTarget);
+          }}
+          onFocus={(event) => {
+            syncCursorFromInput(event.currentTarget);
             if (
               !suggestionsOpen &&
               !suggestionsDismissed &&
@@ -910,7 +1296,7 @@ export function ChatComposer({
             }
           }}
           onBlur={() => {
-            if (!suggestionsOpen && !slashMenuOpen) return;
+            if (!suggestionsOpen && !slashMenuOpen && !atMenuOpen) return;
             window.setTimeout(() => {
               if (
                 suggestionsOpen &&
@@ -927,7 +1313,13 @@ export function ChatComposer({
                 document.activeElement !== textareaRef.current
               ) {
                 setSlashDismissed(true);
-                setActiveSlashIndex(-1);
+              }
+              if (
+                atMenuOpen &&
+                !atMenuRef.current?.contains(document.activeElement) &&
+                document.activeElement !== textareaRef.current
+              ) {
+                setAtDismissed(true);
               }
             }, 0);
           }}
@@ -941,12 +1333,16 @@ export function ChatComposer({
           onCompositionStart={() => {
             composingRef.current = true;
           }}
-          onCompositionEnd={() => {
+          onCompositionEnd={(event) => {
             composingRef.current = false;
+            syncCursorFromInput(event.currentTarget);
           }}
           onKeyDown={handleKeyDown}
           onKeyUp={(event) => {
             if (event.key === 'Enter') enterSelectionGuardRef.current = false;
+            if (!isComposingKey(event)) {
+              syncCursorFromInput(event.currentTarget);
+            }
           }}
         />
         <div className="composer__footer">
@@ -1001,9 +1397,9 @@ export function ChatComposer({
                   setSlashDismissed(false);
                 } else if (slashMenuOpen) {
                   setSlashDismissed(true);
-                  setActiveSlashIndex(-1);
                 } else {
                   setSlashDismissed(false);
+                  setActiveSlashIndex(0);
                 }
                 textareaRef.current?.focus();
               }}
@@ -1029,14 +1425,28 @@ export function ChatComposer({
               <Plus size={13} aria-hidden="true" />
               <span>项目引用</span>
             </button>
+            {onOpenSettings ? (
+              <button
+                type="button"
+                className="composer__model-pill"
+                aria-label="模型与思考设置"
+                title="调整当前对话的模型与思考强度"
+                onClick={onOpenSettings}
+              >
+                <span>{modelSummaryLabel ?? '模型与思考'}</span>
+                <ChevronDown size={12} aria-hidden="true" />
+              </button>
+            ) : null}
             <span className="composer__hint">
               {running
                 ? '当前轮进行中；发送会进入真实队列。'
                 : !attachmentsReady
                   ? '附件尚未暂存完成；可先停止当前轮，不会阻止 Stop。'
-                  : trimmed === '' && (projectRefs.length > 0 || attachments.length > 0)
-                    ? '仅发送所选内容，不附加消息正文。'
-                    : 'Enter 发送 · Shift+Enter 换行'}
+                  : activeSkill !== null && trimmed === ''
+                    ? `直接 Enter 执行 /${activeSkill}，或补充任务说明`
+                    : trimmed === '' && (projectRefs.length > 0 || attachments.length > 0)
+                      ? '仅发送所选内容，不附加消息正文。'
+                      : 'Enter 发送 · Shift+Enter 换行'}
             </span>
           </div>
           <div className="composer__actions">

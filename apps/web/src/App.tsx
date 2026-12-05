@@ -20,6 +20,9 @@ import {
   LEFT_SIDEBAR_WIDTH_DEFAULT,
   LEFT_SIDEBAR_WIDTH_MIN,
   RIGHT_PANEL_WIDTH_DEFAULT,
+  RIGHT_TERMINAL_RATIO_DEFAULT,
+  RIGHT_TERMINAL_RATIO_MAX,
+  RIGHT_TERMINAL_RATIO_MIN,
   applyWorkbenchLayoutPrefsToDocument,
   loadWorkbenchLayoutPrefs,
   normalizeWorkbenchLayoutPrefs,
@@ -1401,8 +1404,25 @@ export function App() {
           tabsSlot={objectTabsBar}
           rightPanelWidth={effectiveWidths.rightWidth}
           rightPanelMaxWidth={effectiveWidths.maxRight}
+          rightPanelLayout={layoutPrefs.rightPanelLayout}
+          rightTerminalRatio={layoutPrefs.rightTerminalRatio}
           onRightPanelWidthChange={handleRightWidthChange}
           onRightPanelWidthReset={handleRightWidthReset}
+          onRightPanelLayoutChange={(next) => updateLayoutPrefs({ rightPanelLayout: next })}
+          onRightTerminalRatioChange={(next) =>
+            updateLayoutPrefs({
+              rightTerminalRatio:
+                Math.round(
+                  Math.min(
+                    RIGHT_TERMINAL_RATIO_MAX,
+                    Math.max(RIGHT_TERMINAL_RATIO_MIN, next)
+                  ) * 100
+                ) / 100
+            })
+          }
+          onRightTerminalRatioReset={() =>
+            updateLayoutPrefs({ rightTerminalRatio: RIGHT_TERMINAL_RATIO_DEFAULT })
+          }
           onRightDrawerDockedChange={setChatRightDrawerDocked}
           onChatChanged={handleChatChanged}
           onArchive={handleArchive}

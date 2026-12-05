@@ -624,12 +624,12 @@ describe('CWUX-2 slashCommands & ChatComposer integration', () => {
       mountedSkills: [{ resourceId: 's1', name: 'tdd', description: 'Test-driven dev' }]
     });
     expect(filterSlashCommands(items, 'foo')).toEqual([]);
-    expect(filterSlashCommands(items, 'skill:tdd').map((i) => i.label)).toEqual(['/skill:tdd']);
+    expect(filterSlashCommands(items, 'skill:tdd').map((i) => i.label)).toEqual(['/tdd']);
     expect(appendWorkspacePathToDraft('', 'src/App.tsx')).toBe('`src/App.tsx`');
     expect(appendWorkspacePathToDraft('请查看', 'src/App.tsx')).toBe('请查看 `src/App.tsx`');
   });
 
-  it('opens slash menu, selects /skill:<name> & commands cleanly, hands off /cd to 授权目录根, keeps /foo & direct /help Enter intact, and blocks during IME composing', async () => {
+  it('opens slash menu, selects /<skill> & commands cleanly, hands off /cd to 授权目录根, keeps /foo & direct /help Enter intact, and blocks during IME composing', async () => {
     const user = userEvent.setup();
     const onSend = vi.fn().mockResolvedValue(undefined);
     const onOpenSettings = vi.fn();
@@ -649,14 +649,14 @@ describe('CWUX-2 slashCommands & ChatComposer integration', () => {
     await user.click(screen.getByRole('button', { name: '斜杠命令' }));
     const listbox = screen.getByRole('listbox', { name: '斜杠命令与技能' });
     expect(listbox).toBeVisible();
-    expect(within(listbox).getByRole('option', { name: /\/skill:code-review/ })).toBeVisible();
+    expect(within(listbox).getByRole('option', { name: /\/code-review/ })).toBeVisible();
 
     // 2. Typing '/foo' hides menu and keeps '作为普通消息发送'
     fireEvent.change(textarea, { target: { value: '/foo' } });
     expect(screen.queryByRole('listbox', { name: '斜杠命令与技能' })).toBeNull();
     expect(screen.getByRole('button', { name: '作为普通消息发送' })).toBeVisible();
 
-    // 3. Default activeSlashIndex = -1 -> pressing Enter directly on '/help' submits immediately without menu interception
+    // 3. Default activeSlashIndex = 0 -> pressing Enter directly on '/help' activates option 0 (/help) and submits '/help'
     fireEvent.change(textarea, { target: { value: '/help' } });
     expect(screen.getByRole('listbox', { name: '斜杠命令与技能' })).toBeVisible();
     fireEvent.keyDown(textarea, { key: 'Enter' });
@@ -672,17 +672,21 @@ describe('CWUX-2 slashCommands & ChatComposer integration', () => {
     expect(textarea.value).toBe('/skill');
     fireEvent.compositionEnd(textarea);
 
-    // 5. After composition ends, ArrowDown + Enter selects /skill:code-review and inserts non-slash natural language prefix
+    // 5. After composition ends, ArrowDown + Enter selects /code-review and mounts skill pill with clean textarea
     fireEvent.keyDown(textarea, { key: 'ArrowDown' });
     fireEvent.keyDown(textarea, { key: 'Enter' });
-    expect(textarea.value).toBe('请使用已挂载技能「code-review」处理：');
+    expect(textarea.value).toBe('');
+    expect(screen.getByRole('button', { name: '移除技能 code-review' })).toBeVisible();
 
-    // User adds instruction and sends normal message
+    // User adds instruction and sends skill-prefixed message
     fireEvent.change(textarea, {
-      target: { value: `${textarea.value}检查 App.tsx` }
+      target: { value: '检查 App.tsx' }
     });
     fireEvent.keyDown(textarea, { key: 'Enter' });
-    expect(onSend).toHaveBeenCalledWith('请使用已挂载技能「code-review」处理：检查 App.tsx', []);
+    expect(onSend).toHaveBeenCalledWith('[Skill: code-review] 检查 App.tsx', []);
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: '移除技能 code-review' })).toBeNull();
+    });
 
     // 6. Selecting /cd hands over to '授权目录根' listbox
     fireEvent.change(textarea, { target: { value: '/cd' } });
@@ -912,12 +916,12 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     // Zero tree fetch while drawer is closed
     expect(chatApiMock.getChatWorkspaceTree).not.toHaveBeenCalled();
 
-    // Runtime gate: Codex supports skill -> /skill:code-review visible once pinned package resolves
+    // Runtime gate: Codex supports skill -> /code-review visible once pinned package resolves
     await user.click(screen.getByRole('button', { name: '斜杠命令' }));
     await waitFor(() => {
-      expect(screen.getByRole('option', { name: /\/skill:code-review/ })).toBeVisible();
+      expect(screen.getByRole('option', { name: /\/code-review/ })).toBeVisible();
     });
-    expect(screen.queryByRole('option', { name: /\/skill:old-archived-skill/ })).toBeNull();
+    expect(screen.queryByRole('option', { name: /\/old-archived-skill/ })).toBeNull();
     fireEvent.change(screen.getByLabelText('给 前端工程师 发消息'), { target: { value: '' } });
 
     // Open workspace drawer -> triggers root tree fetch
@@ -979,7 +983,7 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
 
     // Antigravity mcpCredentialsRefused=true suppresses mounted skills in slash menu
     await user.click(screen.getByRole('button', { name: '斜杠命令' }));
-    expect(screen.queryByRole('option', { name: /\/skill:code-review/ })).toBeNull();
+    expect(screen.queryByRole('option', { name: /\/code-review/ })).toBeNull();
   });
 
   it('silently isolates workspace API failures from main notice bar, hides @ 引用 when unauthorized, and drops stale responses across chat switches', async () => {
@@ -1433,8 +1437,8 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     expect(within(symRow).queryByRole('button', { name: /@ 引用/ })).toBeNull();
     expect(within(okRow).getByRole('button', { name: '@ 引用' })).toBeVisible();
 
-    // Switch back to 文件树 -> must NOT remain stuck on loading; auto-retries and renders `src`
-    await user.click(within(drawer).getByRole('tab', { name: '文件树' }));
+    // Switch back to 文件 -> must NOT remain stuck on loading; auto-retries and renders `src`
+    await user.click(within(drawer).getByRole('tab', { name: '文件' }));
     await waitFor(() => {
       expect(within(drawer).getByText('src')).toBeVisible();
     });
@@ -1501,7 +1505,8 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     );
     await user.click(screen.getByRole('button', { name: '斜杠命令' }));
     await waitFor(() => {
-      expect(screen.queryByRole('option', { name: /\/skill:/ })).toBeNull();
+      expect(screen.queryByRole('option', { name: /\/cwux2-registered-slug/ })).toBeNull();
+      expect(screen.queryByRole('option', { name: /\/Display Name Differs/ })).toBeNull();
     });
     fireEvent.change(screen.getByLabelText('给 前端工程师 发消息'), { target: { value: '' } });
 
@@ -1519,13 +1524,14 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     );
     await user.click(screen.getByRole('button', { name: '斜杠命令' }));
     await waitFor(() => {
-      expect(screen.getByRole('option', { name: /\/skill:cwux2-registered-slug/ })).toBeVisible();
+      expect(screen.getByRole('option', { name: /\/cwux2-registered-slug/ })).toBeVisible();
     });
-    expect(screen.queryByRole('option', { name: /\/skill:Display Name Differs/ })).toBeNull();
-    await user.click(screen.getByRole('option', { name: /\/skill:cwux2-registered-slug/ }));
-    expect((screen.getByLabelText('给 前端工程师 发消息') as HTMLTextAreaElement).value).toBe(
-      '请使用已挂载技能「cwux2-registered-slug」处理：'
-    );
+    expect(screen.queryByRole('option', { name: /\/Display Name Differs/ })).toBeNull();
+    await user.click(screen.getByRole('option', { name: /\/cwux2-registered-slug/ }));
+    expect((screen.getByLabelText('给 前端工程师 发消息') as HTMLTextAreaElement).value).toBe('');
+    const removeSlugSkill = screen.getByRole('button', { name: '移除技能 cwux2-registered-slug' });
+    expect(removeSlugSkill).toBeVisible();
+    await user.click(removeSlugSkill);
     fireEvent.change(screen.getByLabelText('给 前端工程师 发消息'), { target: { value: '' } });
 
     // 3. Duplicate frontmatter skill name across two pins -> fail closed ([])
@@ -1572,7 +1578,7 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     });
     await user.click(screen.getByRole('button', { name: '斜杠命令' }));
     await waitFor(() => {
-      expect(screen.queryByRole('option', { name: /\/skill:/ })).toBeNull();
+      expect(screen.queryByRole('option', { name: /\/cwux2-registered-slug/ })).toBeNull();
     });
   });
 
@@ -1929,8 +1935,8 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     expect(within(drawer).getByText(/工作区目录已变更，请刷新重试。/)).toBeVisible();
     expect(within(drawer).getByRole('button', { name: '重试' })).toBeVisible();
 
-    // File tree tab also stays cleared behind drawer error without polluting main notice banner
-    await user.click(within(drawer).getByRole('tab', { name: '文件树' }));
+    // File tab also stays cleared behind drawer error without polluting main notice banner
+    await user.click(within(drawer).getByRole('tab', { name: '文件' }));
     expect(within(drawer).queryByText('a-only.ts')).toBeNull();
     expect(within(drawer).getByText(/工作区目录已变更，请刷新重试。/)).toBeVisible();
     expect(container.querySelector('.notice.notice-error')).toBeNull();
@@ -2038,7 +2044,7 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     });
     await user.click(screen.getByRole('button', { name: '斜杠命令' }));
     await waitFor(() => {
-      expect(screen.getByRole('option', { name: /\/skill:v1-pinned-skill/ })).toBeVisible();
+      expect(screen.getByRole('option', { name: /\/v1-pinned-skill/ })).toBeVisible();
     });
 
     fireEvent.change(screen.getByLabelText('给 前端工程师 发消息'), { target: { value: '' } });
@@ -2073,7 +2079,7 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     });
     await user.click(screen.getByRole('button', { name: '斜杠命令' }));
     await waitFor(() => {
-      expect(screen.queryByRole('option', { name: /\/skill:/ })).toBeNull();
+      expect(screen.queryByRole('option', { name: /\/v1-pinned-skill/ })).toBeNull();
     });
   });
 });

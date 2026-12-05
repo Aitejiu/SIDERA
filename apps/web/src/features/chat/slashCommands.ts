@@ -72,7 +72,6 @@ export type SlashCommandItem =
       readonly skillName: string;
       readonly label: string;
       readonly description: string;
-      readonly insertText: string;
       readonly filterText: string;
     };
 
@@ -141,7 +140,7 @@ export function buildSlashCommandItems(options: {
   }
 
   for (const skill of options.mountedSkills) {
-    const label = `/skill:${skill.name}`;
+    const label = `/${skill.name}`;
     const displaySuffix =
       skill.displayName !== undefined && skill.displayName !== skill.name
         ? `显示名：${skill.displayName}`
@@ -157,8 +156,7 @@ export function buildSlashCommandItems(options: {
       skillName: skill.name,
       label,
       description,
-      insertText: `请使用已挂载技能「${skill.name}」处理：`,
-      filterText: `skill:${skill.name} ${skill.displayName ?? ''} ${skill.description}`.toLowerCase()
+      filterText: `${skill.name} skill:${skill.name} ${skill.displayName ?? ''} ${skill.description}`.toLowerCase()
     });
   }
 
@@ -173,6 +171,53 @@ export function filterSlashCommands(
   const normalized = query.trim().toLowerCase();
   if (normalized === '') return items;
   return items.filter((item) => item.filterText.includes(normalized));
+}
+
+/**
+ * Matches a user-typed leading `/<skillName>` or `/skill:<skillName>` invocation
+ * (with optional task prompt body) against the currently mounted skills.
+ */
+export function parseMountedSkillInvocation(
+  value: string,
+  mountedSkills: readonly MountedSkillOption[]
+): { readonly skillName: string; readonly promptBody: string } | null {
+  if (mountedSkills.length === 0 || value.includes('\0')) return null;
+  const match = /^[ \t]*\/(?:skill:)?([^\s\r\n\0]+)(?:[ \t]+([\s\S]*)|([\r\n][\s\S]*))?$/.exec(
+    value
+  );
+  if (!match) return null;
+  const candidateName = match[1] ?? '';
+  if (candidateName === '' || !mountedSkills.some((skill) => skill.name === candidateName)) {
+    return null;
+  }
+  const bodyRaw = match[2] ?? match[3] ?? '';
+  return {
+    skillName: candidateName,
+    promptBody: bodyRaw.trim()
+  };
+}
+
+/**
+ * Formats a mounted skill invocation as a structured non-slash message so it never
+ * collides with client `/command` guards or Runtime built-in slash commands.
+ */
+export function formatSkillInvocationMessage(skillName: string, body: string): string {
+  const trimmedBody = body.trim();
+  return trimmedBody === '' ? `[Skill: ${skillName}]` : `[Skill: ${skillName}] ${trimmedBody}`;
+}
+
+export function parseFormattedSkillMessage(text: string): {
+  readonly skillName: string;
+  readonly body: string;
+} | null {
+  const match = /^\[Skill:\s*([^\]]+)\]\s*([\s\S]*)$/.exec(text);
+  if (!match) return null;
+  const skillName = (match[1] ?? '').trim();
+  if (skillName === '') return null;
+  return {
+    skillName,
+    body: (match[2] ?? '').trim()
+  };
 }
 
 export function appendWorkspacePathToDraft(draft: string, relativePath: string): string {

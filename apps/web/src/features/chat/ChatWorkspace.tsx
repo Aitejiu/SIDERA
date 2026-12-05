@@ -14,8 +14,11 @@ import {
 import { createPortal } from 'react-dom';
 import {
   AlertCircle,
+  AtSign,
+  Bot,
   Check,
   ChevronDown,
+  Folder,
   FolderTree,
   GitBranch,
   LoaderCircle,
@@ -23,10 +26,12 @@ import {
   Pause,
   RotateCcw,
   Settings2,
+  Sparkles,
   SquarePen,
   Terminal,
   Trash2,
   Users,
+  X,
   Zap
 } from 'lucide-react';
 
@@ -39,17 +44,24 @@ import {
   putAttachmentBlob
 } from './attachmentStorage.js';
 import { ChatComposer } from './ChatComposer.js';
-import { ChatProjectTerminalDrawer } from './ChatProjectTerminalDrawer.js';
 import { ChatWorkspaceDrawer } from './ChatWorkspaceDrawer.js';
 import { PaneResizeHandle } from '../../app/PaneResizeHandle.js';
 import {
   RIGHT_PANEL_WIDTH_DEFAULT,
   RIGHT_PANEL_WIDTH_MAX,
-  RIGHT_PANEL_WIDTH_MIN
+  RIGHT_PANEL_WIDTH_MIN,
+  RIGHT_TERMINAL_RATIO_DEFAULT,
+  type WorkbenchRightPanelLayout
 } from '../../app/workbenchLayoutPrefs.js';
+import { formatDirectoryCommand } from './directorySuggestions.js';
+import {
+  mergeWorkspaceMentionCandidates,
+  type WorkspaceMentionCandidate
+} from './atMentions.js';
 import {
   appendWorkspacePathToDraft,
   extractSkillFrontmatterMetadata,
+  parseFormattedSkillMessage,
   type MountedSkillOption
 } from './slashCommands.js';
 import { TurnActivityTimeline } from './TurnActivityTimeline.js';
@@ -178,6 +190,7 @@ import type {
   ChatRoleSwitchReceipt,
   ChatSummary,
   ChatWorkspaceSummary,
+  ChatWorkspaceTreeEntry,
   ExecutionSnapshot,
   ResourceSummary,
   RoleSummary,
@@ -186,7 +199,7 @@ import type {
 } from './types.js';
 import type { InteractiveTerminalSnapshot } from '../terminals/types.js';
 import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
-import { describeRuntimeImageCapability } from '../runtimes/runtimeCatalog.js';
+import { describeRuntimeImageCapability, runtimeDisplayName } from '../runtimes/runtimeCatalog.js';
 
 
 function isRetryableAttachment(
@@ -398,6 +411,12 @@ function headerGitBranchLabel(git: NonNullable<ChatWorkspaceSummary['git']>): st
   return '初始分支';
 }
 
+function directoryBaseName(directory: string | undefined): string {
+  if (!directory) return '';
+  const parts = directory.split(/[/\\]+/).filter(Boolean);
+  return parts.at(-1) ?? directory;
+}
+
 interface ChatWorkspaceProps {
   readonly chat: ChatSummary;
   readonly role: RoleSummary | undefined;
@@ -409,8 +428,13 @@ interface ChatWorkspaceProps {
   readonly tabsSlot?: ReactNode;
   readonly rightPanelWidth?: number;
   readonly rightPanelMaxWidth?: number;
+  readonly rightPanelLayout?: WorkbenchRightPanelLayout;
+  readonly rightTerminalRatio?: number;
   readonly onRightPanelWidthChange?: (next: number) => void;
   readonly onRightPanelWidthReset?: () => void;
+  readonly onRightPanelLayoutChange?: (next: WorkbenchRightPanelLayout) => void;
+  readonly onRightTerminalRatioChange?: (next: number) => void;
+  readonly onRightTerminalRatioReset?: () => void;
   readonly onRightDrawerDockedChange?: (docked: boolean) => void;
   readonly onChatChanged: (chat: ChatSummary) => void;
   readonly onArchive: (chat: ChatSummary) => Promise<void>;
@@ -1243,6 +1267,10 @@ function ChatMessages({
   roles = [],
   configs = [],
   runtimes = [],
+  activeRuntime,
+  onTriggerSlash,
+  onTriggerAtMention,
+  onOpenWorkspaceFiles,
   onApprove,
   onCheckApproval,
   onEditPending,
@@ -1262,6 +1290,10 @@ function ChatMessages({
   readonly roles?: readonly RoleSummary[];
   readonly configs?: readonly RuntimeConfigSummary[];
   readonly runtimes?: readonly RuntimeInstallation[];
+  readonly activeRuntime?: RuntimeInstallation;
+  readonly onTriggerSlash: () => void;
+  readonly onTriggerAtMention: () => void;
+  readonly onOpenWorkspaceFiles: () => void;
   readonly onApprove: (
     turn: ChatTurn,
     decision: 'once' | 'reject',
@@ -1381,12 +1413,55 @@ function ChatMessages({
         localCommandCount === 0 &&
         contextBoundaryPlacement.count === 0 ? (
           <div className="chat-welcome">
-            <span className="chat-welcome__avatar" aria-hidden="true">
-              {role?.name.trim().charAt(0) || 'A'}
-            </span>
+            <div className="chat-welcome__brand" aria-hidden="true">
+              {activeRuntime ? (
+                <RuntimeBrandIcon
+                  kind={activeRuntime.kind}
+                  brand={activeRuntime.brand}
+                  size={28}
+                />
+              ) : (
+                <Bot size={24} />
+              )}
+            </div>
             <h2>和 {role?.name ?? '这个角色'} 开始</h2>
             <p>{role?.description || '在这个聊天中发送第一条消息。'}</p>
+            <div className="chat-welcome__meta">
+              {activeRuntime ? (
+                <span>{runtimeDisplayName(activeRuntime.kind, activeRuntime.brand)}</span>
+              ) : null}
+              <span>{modelLabel(chat, role, configs)}</span>
+              <span>{thinkingLabel(chat, role, configs)}</span>
+            </div>
             <p className="muted">第一条消息发送前不会启动模型。</p>
+            <div className="chat-welcome__guides" role="group" aria-label="快捷入口">
+              <button
+                type="button"
+                className="chat-welcome__guide"
+                disabled={chat.status === 'archived'}
+                onClick={onTriggerSlash}
+              >
+                <Sparkles size={13} aria-hidden="true" />
+                <span>/ 命令与技能</span>
+              </button>
+              <button
+                type="button"
+                className="chat-welcome__guide"
+                disabled={chat.status === 'archived'}
+                onClick={onTriggerAtMention}
+              >
+                <AtSign size={13} aria-hidden="true" />
+                <span>@ 引用文件</span>
+              </button>
+              <button
+                type="button"
+                className="chat-welcome__guide"
+                onClick={onOpenWorkspaceFiles}
+              >
+                <FolderTree size={13} aria-hidden="true" />
+                <span>工作区文件树</span>
+              </button>
+            </div>
           </div>
         ) : null}
 
@@ -1540,9 +1615,22 @@ function ChatMessages({
                         </p>
                       ) : null}
                     </div>
-                  ) : (
-                    <p className="user-text">{turn.input.text}</p>
-                  )}
+                  ) : (() => {
+                    const parsedSkill = parseFormattedSkillMessage(turn.input.text);
+                    if (parsedSkill === null) {
+                      return <p className="user-text">{turn.input.text}</p>;
+                    }
+                    return (
+                      <div className="user-skill-message">
+                        <span className="user-skill-badge">
+                          <span>✦ {parsedSkill.skillName}</span>
+                        </span>
+                        {parsedSkill.body !== '' ? (
+                          <p className="user-text">{parsedSkill.body}</p>
+                        ) : null}
+                      </div>
+                    );
+                  })()}
                   {turn.input.attachments && turn.input.attachments.length > 0 ? (
                     <ul className="turn-attachments" aria-label="本次输入的附件">
                       {turn.input.attachments.map((attachment) => (
@@ -1648,17 +1736,6 @@ function ChatMessages({
                 const displayModel = verifiedModel ?? fallbackRequestedModel;
                 return (
                 <article className="turn turn--assistant" aria-label="助手回复">
-                  <span
-                    className="assistant-avatar"
-                    aria-hidden="true"
-                    title={
-                      responsible === undefined
-                        ? '历史未记录负责智能体'
-                        : `${turnRole?.name ?? '已记录智能体'} · r${responsible.roleRevision}`
-                    }
-                  >
-                    {turnRole?.name.trim().charAt(0) || 'A'}
-                  </span>
                   <div className="assistant-body">
                     <p className="assistant-role">
                       {turnRuntime ? (
@@ -1667,7 +1744,9 @@ function ChatMessages({
                           brand={turnRuntime.brand}
                           size={14}
                         />
-                      ) : null}
+                      ) : (
+                        <Bot size={14} className="assistant-role__fallback-icon" aria-hidden="true" />
+                      )}
                       <span>
                         {responsible === undefined
                           ? '助手 · 历史未记录负责智能体'
@@ -1862,14 +1941,16 @@ function ChatMessages({
                       {assistant.text ? (
                         <ChatCopyButton source={assistant.text} kind="reply" />
                       ) : null}
+                      <ExecutionTracePanel
+                        trace={assistant.trace}
+                        snapshot={executionModels[assistant.executionId]}
+                        chatId={chat.chatId}
+                      />
                       <ExecutionFacts snapshot={executionModels[assistant.executionId]} />
-                      <span>{formatTime(turn.input.updatedAt)}</span>
+                      <time dateTime={turn.input.updatedAt}>
+                        {formatTime(turn.input.updatedAt)}
+                      </time>
                     </div>
-                    <ExecutionTracePanel
-                      trace={assistant.trace}
-                      snapshot={executionModels[assistant.executionId]}
-                      chatId={chat.chatId}
-                    />
                   </div>
                 </article>
                 );
@@ -1965,8 +2046,13 @@ function ChatWorkspaceSession({
   resources = EMPTY_RESOURCES,
   rightPanelWidth,
   rightPanelMaxWidth,
+  rightPanelLayout,
+  rightTerminalRatio,
   onRightPanelWidthChange,
   onRightPanelWidthReset,
+  onRightPanelLayoutChange,
+  onRightTerminalRatioChange,
+  onRightTerminalRatioReset,
   onRightDrawerDockedChange,
   rightDockHost,
   onDrawerOpenChange,
@@ -1978,13 +2064,61 @@ function ChatWorkspaceSession({
   onOpenRoleSettings
 }: ChatWorkspaceSessionProps) {
   const workspaceRef = useRef<HTMLDivElement | null>(null);
-  const [terminalDrawerOpen, setTerminalDrawerOpen] = useState(false);
   const terminalToggleRef = useRef<HTMLButtonElement | null>(null);
   const [workspaceDrawerOpen, setWorkspaceDrawerOpen] = useState(false);
-  const [workspaceTab, setWorkspaceTab] = useState<'tree' | 'git'>('tree');
+  const [workspaceTab, setWorkspaceTab] = useState<'tree' | 'git' | 'terminal'>('tree');
+  const [localRightPanelLayout, setLocalRightPanelLayout] =
+    useState<WorkbenchRightPanelLayout>('tabs');
+  const [localTerminalRatio, setLocalTerminalRatio] = useState(
+    RIGHT_TERMINAL_RATIO_DEFAULT
+  );
+  const [splitTerminalOpen, setSplitTerminalOpen] = useState(true);
   const [workspaceRefreshToken, setWorkspaceRefreshToken] = useState(0);
   const workspaceToggleRef = useRef<HTMLButtonElement | null>(null);
+  const pendingFocusRestoreRef = useRef<'workspace' | 'terminal' | null>(null);
+  const openedByTerminalTriggerRef = useRef(false);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const dirTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const dirPopoverRef = useRef<HTMLDivElement | null>(null);
+  const dirInputRef = useRef<HTMLInputElement | null>(null);
+  const [dirPopoverOpen, setDirPopoverOpen] = useState(false);
+  const [customDirInput, setCustomDirInput] = useState('');
+  const [dirPopoverError, setDirPopoverError] = useState<string | null>(null);
+  const effectiveRightPanelLayout = rightPanelLayout ?? localRightPanelLayout;
+  const effectiveRightTerminalRatio = rightTerminalRatio ?? localTerminalRatio;
+  const handleRightPanelLayoutChange = useCallback(
+    (next: WorkbenchRightPanelLayout) => {
+      if (onRightPanelLayoutChange) {
+        onRightPanelLayoutChange(next);
+      } else {
+        setLocalRightPanelLayout(next);
+      }
+      if (next === 'split-terminal') {
+        setSplitTerminalOpen(true);
+        if (workspaceTab === 'terminal') {
+          setWorkspaceTab('tree');
+        }
+      }
+    },
+    [onRightPanelLayoutChange, workspaceTab]
+  );
+  const handleRightTerminalRatioChange = useCallback(
+    (next: number) => {
+      if (onRightTerminalRatioChange) {
+        onRightTerminalRatioChange(next);
+      } else {
+        setLocalTerminalRatio(next);
+      }
+    },
+    [onRightTerminalRatioChange]
+  );
+  const handleRightTerminalRatioReset = useCallback(() => {
+    if (onRightTerminalRatioReset) {
+      onRightTerminalRatioReset();
+    } else {
+      setLocalTerminalRatio(RIGHT_TERMINAL_RATIO_DEFAULT);
+    }
+  }, [onRightTerminalRatioReset]);
   const [isOverlayViewport, setIsOverlayViewport] = useState(() => {
     if (typeof window === 'undefined') return false;
     if (typeof window.matchMedia === 'function') {
@@ -2023,10 +2157,25 @@ function ChatWorkspaceSession({
     };
   }, [isOverlayViewport, onDrawerOpenChange, onRightDrawerDockedChange, workspaceDrawerOpen]);
 
+  useLayoutEffect(() => {
+    if (workspaceDrawerOpen) return;
+    const restoreTarget = pendingFocusRestoreRef.current;
+    if (restoreTarget === null) return;
+    pendingFocusRestoreRef.current = null;
+    if (restoreTarget === 'terminal') {
+      terminalToggleRef.current?.focus();
+    } else {
+      workspaceToggleRef.current?.focus();
+    }
+  }, [workspaceDrawerOpen]);
+
   useEffect(() => {
-    setTerminalDrawerOpen(false);
     setWorkspaceDrawerOpen(false);
     setWorkspaceTab('tree');
+    setSplitTerminalOpen(true);
+    setDirPopoverOpen(false);
+    setDirPopoverError(null);
+    openedByTerminalTriggerRef.current = false;
   }, [chat.chatId]);
   const activeRuntime = useMemo(() => {
     const config = configs.find((item) => item.runtimeConfigId === role?.runtimeConfigId);
@@ -2729,17 +2878,206 @@ function ChatWorkspaceSession({
     }
   }, [data.chat.directory, fetchWorkspaceSummary, running]);
 
+  const [mentionTreeMap, setMentionTreeMap] = useState<
+    ReadonlyMap<string, readonly ChatWorkspaceTreeEntry[]>
+  >(() => new Map());
+  const mentionTreeMapRef = useRef(mentionTreeMap);
+  mentionTreeMapRef.current = mentionTreeMap;
+  const [mentionLoading, setMentionLoading] = useState(false);
+  const mentionSeqRef = useRef(0);
+  const mentionAbortRef = useRef<AbortController | null>(null);
+  const mentionContextLatestRef = useRef('');
+  const mentionCrawledContextRef = useRef<string | null>(null);
+  const mentionContextKey = `${data.chat.chatId}\u0000${data.chat.directory ?? ''}`;
+  mentionContextLatestRef.current = mentionContextKey;
+
+  useEffect(() => {
+    mentionSeqRef.current += 1;
+    mentionAbortRef.current?.abort();
+    mentionAbortRef.current = null;
+    mentionCrawledContextRef.current = null;
+    setMentionTreeMap(new Map());
+    setMentionLoading(false);
+  }, [mentionContextKey, workspaceRefreshToken]);
+
+  useEffect(() => {
+    return () => {
+      mentionAbortRef.current?.abort();
+    };
+  }, []);
+
+  const handleTreeEntriesLoaded = useCallback(
+    (
+      loadedChatId: string,
+      loadedDirectory: string | undefined,
+      relativePath: string,
+      entries: readonly ChatWorkspaceTreeEntry[]
+    ) => {
+      const key = `${loadedChatId}\u0000${loadedDirectory ?? ''}`;
+      if (key !== mentionContextLatestRef.current) return;
+      setMentionTreeMap((prev) => {
+        const next = new Map(prev);
+        next.set(relativePath, entries);
+        return next;
+      });
+    },
+    []
+  );
+
+  const ensureMentionCandidates = useCallback(async () => {
+    const targetChatId = data.chat.chatId;
+    const targetDirectory = data.chat.directory;
+    if (targetDirectory === undefined || !isWorkspaceUuid(targetChatId)) return;
+    const ctxKey = `${targetChatId}\u0000${targetDirectory}`;
+    if (mentionCrawledContextRef.current === ctxKey) return;
+    if (mentionAbortRef.current !== null) return;
+
+    const seq = ++mentionSeqRef.current;
+    const controller = new AbortController();
+    mentionAbortRef.current = controller;
+    setMentionLoading(true);
+
+    try {
+      const existingRoot = mentionTreeMapRef.current.get('');
+      let rootEntries = existingRoot;
+      if (rootEntries === undefined) {
+        const rootResult = await chatApi.getChatWorkspaceTree(
+          targetChatId,
+          '',
+          controller.signal
+        );
+        if (
+          controller.signal.aborted ||
+          seq !== mentionSeqRef.current ||
+          ctxKey !== mentionContextLatestRef.current ||
+          rootResult.chatId !== targetChatId
+        ) {
+          return;
+        }
+        rootEntries = rootResult.status === 'ready' ? rootResult.entries : [];
+        const capturedRoot = rootEntries;
+        setMentionTreeMap((prev) => {
+          const next = new Map(prev);
+          next.set('', capturedRoot);
+          return next;
+        });
+      }
+
+      const subdirs = rootEntries
+        .filter(
+          (entry) =>
+            entry.kind === 'directory' &&
+            entry.expandable &&
+            !entry.ignoredOrHeavy &&
+            mentionTreeMapRef.current.get(entry.path) === undefined
+        )
+        .slice(0, 6);
+
+      if (subdirs.length > 0) {
+        const results = await Promise.allSettled(
+          subdirs.map((dir) =>
+            chatApi.getChatWorkspaceTree(targetChatId, dir.path, controller.signal)
+          )
+        );
+        if (
+          controller.signal.aborted ||
+          seq !== mentionSeqRef.current ||
+          ctxKey !== mentionContextLatestRef.current
+        ) {
+          return;
+        }
+        const loadedDirs: Array<readonly [string, readonly ChatWorkspaceTreeEntry[]]> = [];
+        for (let i = 0; i < subdirs.length; i += 1) {
+          const outcome = results[i];
+          const dir = subdirs[i];
+          if (
+            outcome?.status === 'fulfilled' &&
+            dir !== undefined &&
+            outcome.value.chatId === targetChatId &&
+            outcome.value.status === 'ready'
+          ) {
+            loadedDirs.push([dir.path, outcome.value.entries]);
+          }
+        }
+        if (loadedDirs.length > 0) {
+          setMentionTreeMap((prev) => {
+            const next = new Map(prev);
+            for (const [dirPath, entries] of loadedDirs) {
+              next.set(dirPath, entries);
+            }
+            return next;
+          });
+        }
+      }
+      if (
+        !controller.signal.aborted &&
+        seq === mentionSeqRef.current &&
+        ctxKey === mentionContextLatestRef.current
+      ) {
+        mentionCrawledContextRef.current = ctxKey;
+      }
+    } catch {
+      // Fail silently on mention pre-index: Git changed files or fallback text remain usable.
+    } finally {
+      if (mentionAbortRef.current === controller) {
+        mentionAbortRef.current = null;
+      }
+      if (seq === mentionSeqRef.current && ctxKey === mentionContextLatestRef.current) {
+        setMentionLoading(false);
+      }
+    }
+  }, [data.chat.chatId, data.chat.directory]);
+
+  const mentionCandidates: readonly WorkspaceMentionCandidate[] | undefined = useMemo(() => {
+    if (data.chat.directory === undefined) return undefined;
+    return mergeWorkspaceMentionCandidates(
+      effectiveWorkspaceSummary?.git?.changedFiles ?? [],
+      mentionTreeMap
+    );
+  }, [data.chat.directory, effectiveWorkspaceSummary?.git?.changedFiles, mentionTreeMap]);
+
   const handleRefreshWorkspace = useCallback(() => {
     void fetchWorkspaceSummary();
     setWorkspaceRefreshToken((count) => count + 1);
   }, [fetchWorkspaceSummary]);
 
   const closeWorkspaceDrawer = useCallback((restoreFocus = false) => {
-    setWorkspaceDrawerOpen(false);
     if (restoreFocus) {
-      workspaceToggleRef.current?.focus();
+      pendingFocusRestoreRef.current =
+        openedByTerminalTriggerRef.current || workspaceTab === 'terminal'
+          ? 'terminal'
+          : 'workspace';
     }
-  }, []);
+    openedByTerminalTriggerRef.current = false;
+    setWorkspaceDrawerOpen(false);
+  }, [workspaceTab]);
+
+  const openWorkspacePanelTab = useCallback(
+    (tab: 'tree' | 'git') => {
+      openedByTerminalTriggerRef.current = false;
+      setWorkspaceTab(tab);
+      setWorkspaceDrawerOpen(true);
+    },
+    []
+  );
+
+  const closeTerminalFromDrawer = useCallback(() => {
+    if (
+      effectiveRightPanelLayout === 'tabs' ||
+      openedByTerminalTriggerRef.current ||
+      isOverlayViewport
+    ) {
+      pendingFocusRestoreRef.current = 'terminal';
+      openedByTerminalTriggerRef.current = false;
+      setWorkspaceDrawerOpen(false);
+      if (effectiveRightPanelLayout === 'split-terminal') {
+        setSplitTerminalOpen(false);
+      }
+      return;
+    }
+    setSplitTerminalOpen(false);
+    terminalToggleRef.current?.focus();
+  }, [effectiveRightPanelLayout, isOverlayViewport]);
 
   const insertPathFromDrawer = useCallback(
     (relativePath: string) => {
@@ -3322,7 +3660,8 @@ function ChatWorkspaceSession({
 
   const updateProjectRefs = (refs: readonly ChatProjectRef[]) => {
     const floor = getPendingSubmission(chat.chatId)?.draftRevision ?? 0;
-    const stored = updateChatDraft(chat.chatId, draft, refs, floor);
+    const current = loadChatDraft(chat.chatId);
+    const stored = updateChatDraft(chat.chatId, current.text, refs, floor);
     draftRevisionRef.current = stored.revision;
     setDraftRefs(refs);
     setDraftUnsaved(!isChatDraftPersisted(chat.chatId));
@@ -4406,19 +4745,20 @@ function ChatWorkspaceSession({
       readonly ordinary?: boolean;
       readonly authorizedEditId?: string;
       readonly focusOwner?: HTMLElement | null;
+      readonly preserveDraft?: boolean;
     } = {}
-  ) => {
+  ): Promise<boolean> => {
     if (pendingSubmission) {
       setSendError(
         pendingSubmission.phase === 'submitting'
           ? '原提交仍在处理中，请等待结果，不会生成新的 inputId。'
           : '上次发送结果未确认，请先核对原提交，不会自动生成新的 inputId。'
       );
-      return;
+      return false;
     }
     if (localCommandBusy || getLocalCommandIntent(chat.chatId)?.phase === 'submitting') {
       setSendError('本机命令仍在处理中，请等待结果，不会生成新的操作。');
-      return;
+      return false;
     }
     const currentDraft = loadChatDraft(chat.chatId);
     const localDraftIntent = options.ordinary
@@ -4426,7 +4766,7 @@ function ChatWorkspaceSession({
       : parseLocalCommandInput(text);
     if (options.interrupt !== undefined && localDraftIntent.kind !== 'none') {
       setPriorityError('本机命令不能中断并发送；请作为普通本机命令提交。');
-      return;
+      return false;
     }
     if (localDraftIntent.kind === 'local') {
       if (
@@ -4435,14 +4775,14 @@ function ChatWorkspaceSession({
         currentDraft.attachments.length > 0
       ) {
         setSendError('本机命令不能附带项目引用或附件；请移除后再发送。');
-        return;
+        return false;
       }
       await sendLocalCommand(text, localDraftIntent.command);
-      return;
+      return true;
     }
     if (localDraftIntent.kind === 'unknown') {
       setSendError('这是命令样式的输入；请使用“作为普通消息发送”。');
-      return;
+      return false;
     }
     if (
       contextRestartBusyRef.current ||
@@ -4451,14 +4791,14 @@ function ChatWorkspaceSession({
       setSendError(
         '重新开始上下文待核对；普通消息和目录命令暂不能提交。草稿、本机命令和只读核对仍可用。'
       );
-      return;
+      return false;
     }
     const commandIntent = options.ordinary
       ? ({ kind: 'none' } as const)
       : parseDirectoryCommandInput(text);
     if (commandIntent.kind === 'invalid') {
       setSendError(commandIntent.message);
-      return;
+      return false;
     }
     const sendKind =
       commandIntent.kind === 'valid' ? 'directory_command' : 'message';
@@ -4466,7 +4806,7 @@ function ChatWorkspaceSession({
     if (interruptExpected !== undefined) {
       if (sendKind !== 'message') {
         setPriorityError('目录命令不能中断并发送；请作为普通目录命令提交。');
-        return;
+        return false;
       }
       if (
         archived ||
@@ -4479,7 +4819,7 @@ function ChatWorkspaceSession({
         setPriorityError(
           '当前轮已变化、已有优先消息或已有未结算请求；未发送，也不会改投到后继轮。'
         );
-        return;
+        return false;
       }
       setPriorityError(null);
       setPriorityNotice(null);
@@ -4489,11 +4829,11 @@ function ChatWorkspaceSession({
       (refs.length > 0 || currentDraft.attachments.length > 0)
     ) {
       setSendError('目录命令不能附带项目引用或附件；请移除后再发送。');
-      return;
+      return false;
     }
     if (currentDraft.attachments.some((attachment) => attachment.status !== 'ready')) {
       setSendError('附件尚未完成暂存或核对；不会发送缺少内容的输入。');
-      return;
+      return false;
     }
     if (
       currentDraft.attachments.some(
@@ -4501,7 +4841,7 @@ function ChatWorkspaceSession({
       )
     ) {
       setSendError('附件身份尚未确认；请核对或移除后再发送。');
-      return;
+      return false;
     }
     const attachmentIds = currentDraft.attachments.flatMap((attachment) =>
       attachment.attachmentId === undefined ? [] : [attachment.attachmentId]
@@ -4511,30 +4851,32 @@ function ChatWorkspaceSession({
       setSendError(
         '发现本标签页仍有未结算的原提交；请先核对原提交，不会用新 inputId 覆盖。'
       );
-      return;
+      return false;
     }
     if (!persistChatDraft(chat.chatId)) {
       setDraftUnsaved(true);
       setSendError(
         '本页未能保存当前草稿；未发送。请恢复浏览器存储后显式重试。'
       );
-      return;
+      return false;
     }
     setDraftUnsaved(false);
-    const draftEditId = ensureChatDraftEditId(chat.chatId);
-    if (draftEditId === undefined) {
+    const draftEditId = options.preserveDraft
+      ? undefined
+      : ensureChatDraftEditId(chat.chatId);
+    if (!options.preserveDraft && draftEditId === undefined) {
       setDraftUnsaved(true);
       setSendError(
         '本页未能保存当前草稿版本；未发送。请恢复浏览器存储后显式重试。'
       );
-      return;
+      return false;
     }
     if (
       options.authorizedEditId !== undefined &&
       draftEditId !== options.authorizedEditId
     ) {
       setSendError('草稿已变化；请重新选择“作为普通消息发送”。');
-      return;
+      return false;
     }
     const snapshot = text;
     const submittedRevision = draftRevisionRef.current;
@@ -4543,14 +4885,14 @@ function ChatWorkspaceSession({
       interruptExpected === undefined
         ? null
         : beginPriorityIntent(inputId, interruptExpected, 'submitting');
-    if (interruptExpected !== undefined && pendingPriorityIntent === null) return;
+    if (interruptExpected !== undefined && pendingPriorityIntent === null) return false;
     if (
       !setPendingSubmission(chat.chatId, {
         inputId,
         snapshot,
         phase: 'submitting',
         draftRevision: submittedRevision,
-        draftEditId,
+        ...(draftEditId === undefined ? {} : { draftEditId }),
         ...(refs.length === 0 ? {} : { projectRefs: refs }),
         ...(refs.length === 0 && currentDraft.attachments.length === 0
           ? {}
@@ -4561,7 +4903,7 @@ function ChatWorkspaceSession({
         clearPriorityControl(chat.chatId, pendingPriorityIntent.operationId);
       }
       setSendError('本页未能保存原提交身份；未发送。请恢复浏览器存储后显式重试。');
-      return;
+      return false;
     }
     sendingRef.current = true;
     setSending(true);
@@ -4592,7 +4934,7 @@ function ChatWorkspaceSession({
           updatePriorityControl(chat.chatId, pendingPriorityIntent.operationId, 'submit_unknown');
         }
         setSendError('服务回执不属于原提交身份；已保留原 inputId，请核对原提交。');
-        return;
+        return false;
       }
       if (receipt.status === 'accepted' || receipt.status === 'duplicate') {
         if (pendingPriorityIntent !== null) {
@@ -4607,7 +4949,7 @@ function ChatWorkspaceSession({
             setPriorityError(
               '原消息已受理，但本页未能保存中断并发送的继续状态；已保留原提交身份，请恢复浏览器存储后核对。'
             );
-            return;
+            return false;
           }
           settleAcknowledgedInput(inputId, snapshot, submittedRevision, true, refs);
           await deliverPriorityControl({
@@ -4620,18 +4962,20 @@ function ChatWorkspaceSession({
             void data.refresh().catch(() => undefined);
           }
         }
+        return true;
       } else {
         if (pendingPriorityIntent !== null) {
           clearPriorityControl(chat.chatId, pendingPriorityIntent.operationId);
         }
         if (!settleAcknowledgedInput(inputId, snapshot, submittedRevision, false, refs)) {
-          return;
+          return false;
         }
         setSendError(
           receipt.reasonCode
             ? `${sendKind === 'directory_command' ? '目录命令未受理' : '消息未受理'}：${reasonLabel(receipt.reasonCode)}`
             : `${sendKind === 'directory_command' ? '目录命令未受理' : '消息未受理'}，输入已保留。`
         );
+        return false;
       }
     } catch (error) {
       if (error instanceof ApiError && error.status === 400) {
@@ -4639,12 +4983,12 @@ function ChatWorkspaceSession({
           clearPriorityControl(chat.chatId, pendingPriorityIntent.operationId);
         }
         if (!settleAcknowledgedInput(inputId, snapshot, submittedRevision, false, refs)) {
-          return;
+          return false;
         }
         setSendError(
           `未发送：${reasonLabel(error.reasonCode) ?? '项目引用或输入未通过校验'}。草稿已保留。`
         );
-        return;
+        return false;
       }
       markPendingSubmissionUnknown(chat.chatId, inputId);
       if (pendingPriorityIntent !== null) {
@@ -4652,6 +4996,7 @@ function ChatWorkspaceSession({
       }
       setSendError('发送结果未确认：已保留原 input 身份和文本，请先核对原提交。');
       await data.refresh().catch(() => undefined);
+      return false;
     } finally {
       sendingRef.current = false;
       setSending(false);
@@ -4692,13 +5037,16 @@ function ChatWorkspaceSession({
     });
   };
 
-  const interruptDraft = async (text: string, refs: readonly ChatProjectRef[]) => {
+  const interruptDraft = async (
+    text: string,
+    refs: readonly ChatProjectRef[]
+  ): Promise<boolean> => {
     const expected = data.chat.currentInputId;
     if (expected === undefined || !activeTurn) {
       setPriorityError('当前没有可中断的轮次；未发送。');
-      return;
+      return false;
     }
-    await send(text, refs, { interrupt: { expectedCurrentInputId: expected } });
+    return await send(text, refs, { interrupt: { expectedCurrentInputId: expected } });
   };
 
   const interruptPending = async (input: ChatInput) => {
@@ -6005,6 +6353,162 @@ function ChatWorkspaceSession({
     }
   };
 
+  const dirSwitchBlockedReason = archived
+    ? '归档聊天不能切换工作区目录。'
+    : draftRefs.length > 0 || draftAttachments.length > 0
+      ? '草稿中包含未清空的 @ 引用或附件，请先发送或移除后再切换目录。'
+      : contextRestartBusy || contextRestartIntent !== null
+        ? '重新开始上下文待核对，暂不能切换工作区目录。'
+        : roleSwitchBusy || roleSwitchIntent !== null
+          ? '更换智能体待核对，暂不能切换工作区目录。'
+          : pendingSubmission !== null
+            ? '仍有待确认的输入提交，请先核对原提交后再切换目录。'
+            : sending || localCommandBusy
+              ? '当前有输入正在发送，请稍候再切换目录。'
+              : null;
+
+  useEffect(() => {
+    if (!dirPopoverOpen) return;
+    void requestDirectorySuggestions();
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (target === null) return;
+      if (
+        dirPopoverRef.current?.contains(target) ||
+        dirTriggerRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setDirPopoverOpen(false);
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const activeDialog = activeEl?.closest?.('[role="dialog"]');
+      if (activeDialog && activeDialog !== dirPopoverRef.current) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setDirPopoverOpen(false);
+      dirTriggerRef.current?.focus();
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [dirPopoverOpen, requestDirectorySuggestions]);
+
+  const submitDirectorySwitch = async (rawPath: string): Promise<void> => {
+    if (dirSwitchBlockedReason !== null) return;
+    const path = rawPath.trim();
+    if (!path.startsWith('/')) {
+      setDirPopoverError('请输入以 / 开头的本机绝对路径。');
+      dirInputRef.current?.focus();
+      return;
+    }
+    const cmd = formatDirectoryCommand(path);
+    const parsed =
+      cmd === null ? ({ kind: 'invalid', message: '路径包含非法换行或引号组合。' } as const) : parseDirectoryCommandInput(cmd);
+    if (cmd === null || parsed.kind !== 'valid') {
+      setDirPopoverError(
+        parsed.kind === 'invalid' ? parsed.message : '请输入有效的本机绝对路径。'
+      );
+      dirInputRef.current?.focus();
+      return;
+    }
+    setDirPopoverError(null);
+    const ok = await send(cmd, [], { preserveDraft: true });
+    if (ok) {
+      setCustomDirInput('');
+      setDirPopoverOpen(false);
+      dirTriggerRef.current?.focus();
+    }
+  };
+
+  const toggleWorkspaceFilesPanel = () => {
+    if (!workspaceDrawerOpen) {
+      openedByTerminalTriggerRef.current = false;
+      if (effectiveRightPanelLayout === 'tabs' && workspaceTab === 'terminal') {
+        setWorkspaceTab('tree');
+      }
+      setWorkspaceDrawerOpen(true);
+      return;
+    }
+    if (effectiveRightPanelLayout === 'tabs' && workspaceTab === 'terminal') {
+      openedByTerminalTriggerRef.current = false;
+      setWorkspaceTab('tree');
+      return;
+    }
+    closeWorkspaceDrawer(false);
+  };
+
+  const toggleProjectTerminalPanel = () => {
+    if (effectiveRightPanelLayout === 'split-terminal') {
+      if (!workspaceDrawerOpen) {
+        openedByTerminalTriggerRef.current = true;
+        setSplitTerminalOpen(true);
+        setWorkspaceDrawerOpen(true);
+      } else if (!splitTerminalOpen) {
+        openedByTerminalTriggerRef.current = true;
+        setSplitTerminalOpen(true);
+      } else {
+        setSplitTerminalOpen(false);
+        if (openedByTerminalTriggerRef.current || isOverlayViewport) {
+          openedByTerminalTriggerRef.current = false;
+          setWorkspaceDrawerOpen(false);
+        }
+      }
+      return;
+    }
+
+    if (!workspaceDrawerOpen || workspaceTab !== 'terminal') {
+      openedByTerminalTriggerRef.current = true;
+      setWorkspaceTab('terminal');
+      setWorkspaceDrawerOpen(true);
+    } else {
+      pendingFocusRestoreRef.current = 'terminal';
+      openedByTerminalTriggerRef.current = false;
+      setWorkspaceDrawerOpen(false);
+    }
+  };
+
+  const triggerSlashFromWelcome = () => {
+    if (archived) return;
+    if (draft === '' || draft.trimStart().startsWith('/')) {
+      updateDraft('/');
+    }
+    composerTextareaRef.current?.focus();
+  };
+
+  const triggerAtMentionFromWelcome = () => {
+    if (archived) return;
+    const next = draft === '' ? '@' : /\s$/.test(draft) ? `${draft}@` : `${draft} @`;
+    updateDraft(next);
+    void ensureMentionCandidates();
+    window.requestAnimationFrame(() => {
+      const box = composerTextareaRef.current;
+      if (!box) return;
+      box.focus();
+      box.setSelectionRange?.(next.length, next.length);
+    });
+  };
+
+  const headerRuntime = authoritativeActiveRuntime ?? activeRuntime;
+  const headerDirectoryLabel =
+    data.chat.directory === undefined
+      ? '关联项目目录…'
+      : effectiveWorkspaceSummary?.directoryName ?? directoryBaseName(data.chat.directory);
+
+  const workspaceBtnExpanded =
+    workspaceDrawerOpen &&
+    (effectiveRightPanelLayout === 'split-terminal' || workspaceTab !== 'terminal');
+  const terminalBtnExpanded =
+    workspaceDrawerOpen &&
+    (effectiveRightPanelLayout === 'split-terminal'
+      ? splitTerminalOpen
+      : workspaceTab === 'terminal');
+
   const showControlledRightHandle =
     workspaceDrawerOpen &&
     !isOverlayViewport &&
@@ -6015,66 +6519,214 @@ function ChatWorkspaceSession({
     <>
       <div ref={workspaceRef} className="chat-workspace-session" style={{ display: 'contents' }}>
       <header className="chat-header">
-        <span className="chat-header__avatar" aria-hidden="true">
-          {role?.name.trim().charAt(0) || 'A'}
-        </span>
-        <div className="chat-header__identity">
-          {renaming ? (
-            <input
-              ref={renameRef}
-              className="rename-input"
-              aria-label="聊天标题"
-              value={renameDraft}
-              maxLength={200}
-              onChange={(event) => {
-                setRenameDraft(event.target.value);
-                setRenameError(null);
-              }}
-              onKeyDown={(event) => {
-                if (isComposingKey(event)) return;
-                if (event.key === 'Enter') {
-                  event.preventDefault();
-                  renameCancelRef.current = false;
-                  void commitRename();
-                } else if (event.key === 'Escape') {
-                  event.preventDefault();
-                  renameCancelRef.current = true;
-                  setRenameDraft(data.chat.title);
+        <div className="chat-header__left">
+          <span className="chat-header__brand" aria-hidden="true">
+            {headerRuntime ? (
+              <RuntimeBrandIcon
+                kind={headerRuntime.kind}
+                brand={headerRuntime.brand}
+                size={16}
+              />
+            ) : (
+              <Bot size={15} />
+            )}
+          </span>
+          <div className="chat-header__breadcrumb">
+            <span className="chat-header__role">{role?.name ?? '未识别角色'}</span>
+            <span className="chat-header__sep" aria-hidden="true">/</span>
+            {renaming ? (
+              <input
+                ref={renameRef}
+                className="rename-input"
+                aria-label="聊天标题"
+                value={renameDraft}
+                maxLength={200}
+                onChange={(event) => {
+                  setRenameDraft(event.target.value);
                   setRenameError(null);
-                  setRenaming(false);
-                }
-              }}
-              onBlur={() => {
-                if (renameCancelRef.current) {
-                  renameCancelRef.current = false;
-                  return;
-                }
-                if (!renameError) void commitRename();
-              }}
-            />
-          ) : (
+                }}
+                onKeyDown={(event) => {
+                  if (isComposingKey(event)) return;
+                  if (event.key === 'Enter') {
+                    event.preventDefault();
+                    renameCancelRef.current = false;
+                    void commitRename();
+                  } else if (event.key === 'Escape') {
+                    event.preventDefault();
+                    renameCancelRef.current = true;
+                    setRenameDraft(data.chat.title);
+                    setRenameError(null);
+                    setRenaming(false);
+                  }
+                }}
+                onBlur={() => {
+                  if (renameCancelRef.current) {
+                    renameCancelRef.current = false;
+                    return;
+                  }
+                  if (!renameError) void commitRename();
+                }}
+              />
+            ) : (
+              <button
+                type="button"
+                className="chat-header__title"
+                title="重命名聊天"
+                onClick={() => {
+                  setRenaming(true);
+                  setRenameDraft(data.chat.title);
+                }}
+              >
+                {data.chat.title}
+              </button>
+            )}
+          </div>
+
+          <div className="chat-header__dir-anchor">
             <button
+              ref={dirTriggerRef}
               type="button"
-              className="chat-header__title"
-              title="重命名聊天"
+              className={`chat-header__dir-btn${dirPopoverOpen ? ' is-open' : ''}`}
+              aria-label="切换工作区目录"
+              aria-haspopup="dialog"
+              aria-expanded={dirPopoverOpen}
+              title={data.chat.directory ?? '选择或切换工作区目录'}
               onClick={() => {
-                setRenaming(true);
-                setRenameDraft(data.chat.title);
+                setDirPopoverOpen((open) => !open);
+                setDirPopoverError(null);
               }}
             >
-              {data.chat.title}
+              <Folder size={13} aria-hidden="true" />
+              <span>{headerDirectoryLabel}</span>
+              <ChevronDown size={12} aria-hidden="true" />
             </button>
-          )}
-          <p className="chat-header__meta">
-            <span>{role?.name ?? '未识别角色'}</span>
-            <span>{modelLabel(data.chat, role, configs)}</span>
-            <span>{thinkingLabel(data.chat, role, configs)}</span>
-            <span>当前目录：{data.chat.directory ?? '未关联项目目录'}</span>
-          </p>
+
+            {dirPopoverOpen ? (
+              <div
+                ref={dirPopoverRef}
+                className="chat-dir-popover"
+                role="dialog"
+                aria-label="选择工作区目录"
+              >
+                <div className="chat-dir-popover__head">
+                  <strong>选择工作区目录</strong>
+                  <button
+                    type="button"
+                    className="chat-dir-popover__close"
+                    aria-label="关闭目录选择"
+                    onClick={() => {
+                      setDirPopoverOpen(false);
+                      dirTriggerRef.current?.focus();
+                    }}
+                  >
+                    <X size={13} aria-hidden="true" />
+                  </button>
+                </div>
+
+                {dirSwitchBlockedReason ? (
+                  <p className="chat-dir-popover__blocked" role="status">
+                    {dirSwitchBlockedReason}
+                  </p>
+                ) : null}
+
+                <div className="chat-dir-popover__section-label">已授权工作区根目录</div>
+                {directorySuggestionsState === 'loading' ||
+                directorySuggestionsState === 'idle' ? (
+                  <p className="chat-dir-popover__status" role="status">
+                    正在读取授权目录根…
+                  </p>
+                ) : directorySuggestionsState === 'error' ? (
+                  <p className="chat-dir-popover__status" role="status">
+                    目录根建议暂不可用；可在下方输入绝对路径。
+                  </p>
+                ) : directorySuggestions.length === 0 ? (
+                  <p className="chat-dir-popover__status" role="status">
+                    暂无预设授权根目录；可在下方输入绝对路径。
+                  </p>
+                ) : (
+                  <ul className="chat-dir-popover__list" aria-label="授权工作区目录列表">
+                    {directorySuggestions.map((suggestion) => {
+                      const isCurrent = data.chat.directory === suggestion.path;
+                      return (
+                        <li key={suggestion.path}>
+                          <button
+                            type="button"
+                            className={`chat-dir-popover__option${
+                              isCurrent ? ' is-current' : ''
+                            }`}
+                            disabled={dirSwitchBlockedReason !== null || sending}
+                            onClick={() => void submitDirectorySwitch(suggestion.path)}
+                          >
+                            <Folder size={13} aria-hidden="true" />
+                            <span className="chat-dir-popover__option-text">
+                              <span className="chat-dir-popover__option-label">
+                                {suggestion.label}
+                              </span>
+                              <code
+                                className="chat-dir-popover__option-path"
+                                title={suggestion.path}
+                              >
+                                {suggestion.path}
+                              </code>
+                            </span>
+                            {isCurrent ? (
+                              <Check size={13} className="chat-dir-popover__check" aria-hidden="true" />
+                            ) : null}
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+
+                <div className="chat-dir-popover__custom">
+                  <input
+                    ref={dirInputRef}
+                    type="text"
+                    className="chat-dir-popover__input"
+                    aria-label="自定义工作区绝对路径"
+                    placeholder="/绝对路径/项目目录"
+                    value={customDirInput}
+                    spellCheck={false}
+                    disabled={dirSwitchBlockedReason !== null || sending}
+                    onChange={(event) => {
+                      setCustomDirInput(event.target.value);
+                      setDirPopoverError(null);
+                    }}
+                    onKeyDown={(event) => {
+                      if (isComposingKey(event)) return;
+                      if (event.key === 'Enter') {
+                        event.preventDefault();
+                        void submitDirectorySwitch(customDirInput);
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="primary-button"
+                    disabled={
+                      dirSwitchBlockedReason !== null ||
+                      sending ||
+                      customDirInput.trim() === ''
+                    }
+                    onClick={() => void submitDirectorySwitch(customDirInput)}
+                  >
+                    切换目录
+                  </button>
+                </div>
+                {dirPopoverError ? (
+                  <p className="chat-dir-popover__error" role="alert">
+                    {dirPopoverError}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+
           {effectiveWorkspaceSummary?.isGitRepo && effectiveWorkspaceSummary.git ? (
             <div className="chat-header__git" aria-label="Git 仓库状态">
               <span className="chat-git-pill">
-                <GitBranch size={12} aria-hidden="true" />
+                <GitBranch size={11} aria-hidden="true" />
                 {headerGitBranchLabel(effectiveWorkspaceSummary.git)}
               </span>
               {effectiveWorkspaceSummary.git.isWorktree ? (
@@ -6088,29 +6740,40 @@ function ChatWorkspaceSession({
               {!effectiveWorkspaceSummary.git.statusAvailable ? (
                 <span className="chat-git-pill chat-git-pill--muted">状态暂不可用</span>
               ) : effectiveWorkspaceSummary.git.dirtySummary.total > 0 ? (
-                <span className="chat-git-pill chat-git-pill--dirty">
+                <button
+                  type="button"
+                  className="chat-git-pill chat-git-pill--dirty chat-git-pill--btn"
+                  title="打开右侧面板查看 Git 变更"
+                  onClick={() => openWorkspacePanelTab('git')}
+                >
                   {effectiveWorkspaceSummary.git.dirtySummary.total} 项变更
-                </span>
+                </button>
               ) : (
-                <span className="chat-git-pill chat-git-pill--clean">工作区干净</span>
+                <button
+                  type="button"
+                  className="chat-git-pill chat-git-pill--clean chat-git-pill--btn"
+                  title="打开右侧 Git 变更页签"
+                  onClick={() => openWorkspacePanelTab('git')}
+                >
+                  工作区干净
+                </button>
               )}
             </div>
           ) : null}
-          {renameError ? (
-            <p className="chat-header__error" role="alert">
-              {renameError}
-            </p>
-          ) : null}
+          <span className="chat-header__meta sr-only">
+            当前目录：{data.chat.directory ?? '未关联项目目录'}
+          </span>
         </div>
+
         <div className="chat-header__actions">
           <button
             ref={workspaceToggleRef}
             type="button"
-            className={`chat-terminal-trigger${workspaceDrawerOpen ? ' is-open' : ''}`}
-            aria-expanded={workspaceDrawerOpen}
+            className={`chat-terminal-trigger${workspaceBtnExpanded ? ' is-open' : ''}`}
+            aria-expanded={workspaceBtnExpanded}
             aria-label="工作区文件"
-            title="打开或收起工作区文件树与 Git 变更抽屉"
-            onClick={() => setWorkspaceDrawerOpen((open) => !open)}
+            title="打开或收起工作区文件树与 Git 变更面板"
+            onClick={toggleWorkspaceFilesPanel}
           >
             <FolderTree size={14} aria-hidden="true" />
             <span>工作区文件</span>
@@ -6118,11 +6781,11 @@ function ChatWorkspaceSession({
           <button
             ref={terminalToggleRef}
             type="button"
-            className={`chat-terminal-trigger${terminalDrawerOpen ? ' is-open' : ''}`}
-            aria-expanded={terminalDrawerOpen}
+            className={`chat-terminal-trigger${terminalBtnExpanded ? ' is-open' : ''}`}
+            aria-expanded={terminalBtnExpanded}
             aria-label="项目终端"
-            title="打开或收起项目受管终端抽屉（关闭不会终止后台进程）"
-            onClick={() => setTerminalDrawerOpen((open) => !open)}
+            title="打开或收起项目受管终端面板（关闭不会终止后台进程）"
+            onClick={toggleProjectTerminalPanel}
           >
             <span className="chat-terminal-trigger__code" aria-hidden="true">
               &gt;_
@@ -6137,7 +6800,7 @@ function ChatWorkspaceSession({
             aria-label="聊天菜单"
             aria-haspopup="menu"
             aria-expanded={menuOpen}
-            title="聊天菜单"
+            title="更多操作（重命名、更换智能体、本轮设置、归档）"
             onClick={() => setMenuOpen((open) => !open)}
           >
             <MoreHorizontal size={18} aria-hidden="true" />
@@ -6230,22 +6893,12 @@ function ChatWorkspaceSession({
         </div>
       </header>
 
-      {terminalDrawerOpen ? (
-        <ChatProjectTerminalDrawer
-          chatId={data.chat.chatId}
-          chatDirectory={data.chat.directory}
-          runtimes={runtimes}
-          runtimePreferences={runtimePreferences}
-          onClose={() => {
-            setTerminalDrawerOpen(false);
-            terminalToggleRef.current?.focus();
-          }}
-          {...(onOpenTerminal === undefined ? {} : { onOpenTerminalFull: onOpenTerminal })}
-          {...(onOpenRuntimes === undefined ? {} : { onOpenRuntimes })}
-        />
-      ) : null}
-
       <div className="chat-notices">
+        {renameError ? (
+          <p className="chat-header__error" role="alert">
+            {renameError}
+          </p>
+        ) : null}
         {data.error ? (
           <div className="notice notice-error" role="alert">
             <AlertCircle size={15} aria-hidden="true" />
@@ -6582,6 +7235,10 @@ function ChatWorkspaceSession({
             roles={roles}
             configs={configs}
             runtimes={runtimes}
+            activeRuntime={headerRuntime}
+            onTriggerSlash={triggerSlashFromWelcome}
+            onTriggerAtMention={triggerAtMentionFromWelcome}
+            onOpenWorkspaceFiles={() => openWorkspacePanelTab('tree')}
             onApprove={approve}
             onCheckApproval={checkApproval}
             onEditPending={editPending}
@@ -6604,12 +7261,17 @@ function ChatWorkspaceSession({
           />
 
           <ChatComposer
+            chatId={data.chat.chatId}
             value={draft}
             onChange={updateDraft}
             projectRefs={draftRefs}
             onProjectRefsChange={updateProjectRefs}
             projectContext={projectContext}
             mountedSkills={authoritativeMountedSkills}
+            mentionCandidates={mentionCandidates}
+            mentionLoading={mentionLoading}
+            onRequestMentionCandidates={() => void ensureMentionCandidates()}
+            modelSummaryLabel={`${modelLabel(data.chat, role, configs)} · ${thinkingLabel(data.chat, role, configs)}`}
             onOpenSettings={
               roleSwitchIntent === null && !roleSwitchBusy
                 ? () => setSettingsOpen(true)
@@ -6704,7 +7366,19 @@ function ChatWorkspaceSession({
                 projectRefs={draftRefs}
                 onInsertPath={insertPathFromDrawer}
                 onAddProjectRef={addProjectRefFromDrawer}
+                onTreeEntriesLoaded={handleTreeEntriesLoaded}
                 onClose={closeWorkspaceDrawer}
+                layoutMode={effectiveRightPanelLayout}
+                onLayoutModeChange={handleRightPanelLayoutChange}
+                splitTerminalOpen={splitTerminalOpen}
+                terminalRatio={effectiveRightTerminalRatio}
+                onTerminalRatioChange={handleRightTerminalRatioChange}
+                onTerminalRatioReset={handleRightTerminalRatioReset}
+                runtimes={runtimes}
+                runtimePreferences={runtimePreferences}
+                onOpenTerminalFull={onOpenTerminal}
+                onOpenRuntimes={onOpenRuntimes}
+                onCloseTerminal={closeTerminalFromDrawer}
               />
             </>,
             rightDockHost
