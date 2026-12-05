@@ -22,6 +22,7 @@ import {
   FolderTree,
   GitBranch,
   LoaderCircle,
+  Minimize2,
   MoreHorizontal,
   Pause,
   RotateCcw,
@@ -44,6 +45,7 @@ import {
   putAttachmentBlob
 } from './attachmentStorage.js';
 import { ChatComposer } from './ChatComposer.js';
+import { ChatRightMiniRail } from './ChatRightMiniRail.js';
 import { ChatWorkspaceDrawer } from './ChatWorkspaceDrawer.js';
 import { PaneResizeHandle } from '../../app/PaneResizeHandle.js';
 import {
@@ -113,6 +115,7 @@ import {
   type PriorityControlPhase
 } from './priorityControl.js';
 import {
+  activeContextUsageFromRecords,
   approvalRecordFor,
   approvalStatusFor,
   buildChatTimeline,
@@ -120,12 +123,15 @@ import {
   findRoleSwitchRecord,
   localCommandEntries,
   mergeRecords,
+  placeCompactedEntries,
   placeContextBoundaries,
   placeLocalCommands,
   type ChatTurn,
+  type CompactedEntry,
   type ContextBoundaryEntry,
   type LocalCommandEntry
 } from './chatRecords.js';
+import { resolveSupportedPermissionModes } from './PermissionModeMenu.js';
 import {
   clearApprovalReplyIntent,
   getApprovalReplyIntent,
@@ -191,6 +197,7 @@ import type {
   ChatSummary,
   ChatWorkspaceSummary,
   ChatWorkspaceTreeEntry,
+  ExecutionPermissionMode,
   ExecutionSnapshot,
   ResourceSummary,
   RoleSummary,
@@ -661,7 +668,18 @@ function reasonLabel(reason: string | undefined): string | null {
     directory_session_missing: '原会话关联缺失，不能切换目录',
     session_move_rejected: '运行时拒绝了目录切换',
     session_move_unsupported: '所选运行时不支持目录切换',
-    session_move_unconfirmed: '等待核对原目录切换'
+    session_move_unconfirmed: '等待核对原目录切换',
+    permission_mode_unsupported: '当前运行时不支持所选权限模式',
+    compaction_unsupported: '当前运行时不支持手动压缩上下文',
+    compaction_in_progress: '上下文正在压缩，请稍后再试',
+    compaction_unconfirmed: '上下文压缩结果未确认，历史记录已完整保留',
+    compaction_timeout: '上下文压缩超时，请确认原生会话状态后再试',
+    compaction_rejected: '运行时拒绝了本次压缩请求',
+    compaction_failed: '上下文压缩执行失败',
+    builder_readonly_compaction_disallowed: '只读规划模式下暂不支持压缩会话',
+    session_scope_mismatch: '原生会话作用域不一致，无法执行该操作',
+    session_directory_mismatch: '原生会话工作目录不一致',
+    session_runtime_mismatch: '原生会话绑定运行时已发生变化'
   };
   return map[reason] ?? '执行未完成（原因未分类）';
 }
@@ -789,6 +807,35 @@ function ContextBoundaryCard({ entry }: { readonly entry: ContextBoundaryEntry }
       <p>旧消息、附件和记录保留；发送新消息并显式继续队列后才会创建新上下文。</p>
       <small>原因：原会话已不可恢复 · 重开时队列保持暂停</small>
     </section>
+  );
+}
+
+const COMPACT_TOKEN_FORMATTER = new Intl.NumberFormat('en-US');
+
+function CompactedDivider({ entry }: { readonly entry: CompactedEntry }) {
+  const usageLabel =
+    entry.contextUsage?.contextTokens !== undefined &&
+    entry.contextUsage?.contextWindow !== undefined
+      ? `上下文 ${COMPACT_TOKEN_FORMATTER.format(entry.contextUsage.contextTokens)} / ${COMPACT_TOKEN_FORMATTER.format(entry.contextUsage.contextWindow)} tokens`
+      : entry.contextUsage?.contextTokens !== undefined
+        ? `压缩后 ${COMPACT_TOKEN_FORMATTER.format(entry.contextUsage.contextTokens)} tokens`
+        : null;
+  return (
+    <div
+      className="chat-compacted-divider"
+      role="status"
+      aria-label="上下文已压缩"
+      data-compacted-op={entry.operationId}
+    >
+      <span className="chat-compacted-divider__line" aria-hidden="true" />
+      <span className="chat-compacted-divider__pill">
+        <Minimize2 size={12} aria-hidden="true" />
+        <span>已压缩上下文</span>
+        {usageLabel ? <span className="tabular-nums">· {usageLabel}</span> : null}
+        <time dateTime={entry.createdAt}>{formatTime(entry.createdAt)}</time>
+      </span>
+      <span className="chat-compacted-divider__line" aria-hidden="true" />
+    </div>
   );
 }
 
@@ -1328,6 +1375,10 @@ function ChatMessages({
     () => placeContextBoundaries(turns, records, chatId),
     [turns, records, chatId]
   );
+  const compactedPlacement = useMemo(
+    () => placeCompactedEntries(turns, records, chatId),
+    [turns, records, chatId]
+  );
   const localCommandCount = useMemo(
     () =>
       localPlacement.trailing.length +
@@ -1412,7 +1463,8 @@ function ChatMessages({
       <div className="messages" ref={scrollRef} onScroll={updateJump}>
         {turns.length === 0 &&
         localCommandCount === 0 &&
-        contextBoundaryPlacement.count === 0 ? (
+        contextBoundaryPlacement.count === 0 &&
+        compactedPlacement.count === 0 ? (
           <div className="chat-welcome">
             <div className="chat-welcome__brand" aria-hidden="true">
               {activeRuntime ? (
@@ -1536,6 +1588,8 @@ function ChatMessages({
             localPlacement.beforeInput.get(turn.input.inputId) ?? [];
           const beforeBoundaries =
             contextBoundaryPlacement.beforeInput.get(turn.input.inputId) ?? [];
+          const beforeCompacted =
+            compactedPlacement.beforeInput.get(turn.input.inputId) ?? [];
           const beforeRows = [
             ...beforeCommands.map((entry) => ({
               kind: 'local' as const,
@@ -1544,6 +1598,11 @@ function ChatMessages({
             })),
             ...beforeBoundaries.map((entry) => ({
               kind: 'boundary' as const,
+              sequence: entry.sequence,
+              entry
+            })),
+            ...beforeCompacted.map((entry) => ({
+              kind: 'compacted' as const,
               sequence: entry.sequence,
               entry
             }))
@@ -1559,8 +1618,10 @@ function ChatMessages({
                   {beforeRows.map((row) =>
                     row.kind === 'local' ? (
                       <LocalCommandCard entry={row.entry} key={row.sequence} />
-                    ) : (
+                    ) : row.kind === 'boundary' ? (
                       <ContextBoundaryCard entry={row.entry} key={row.sequence} />
+                    ) : (
+                      <CompactedDivider entry={row.entry} key={row.sequence} />
                     )
                   )}
                 </div>
@@ -1962,7 +2023,8 @@ function ChatMessages({
         })}
 
         {localPlacement.trailing.length > 0 ||
-        contextBoundaryPlacement.trailing.length > 0 ? (
+        contextBoundaryPlacement.trailing.length > 0 ||
+        compactedPlacement.trailing.length > 0 ? (
           <div
             className="chat-interstitials"
             role="group"
@@ -1978,14 +2040,21 @@ function ChatMessages({
                 kind: 'boundary' as const,
                 sequence: entry.sequence,
                 entry
+              })),
+              ...compactedPlacement.trailing.map((entry) => ({
+                kind: 'compacted' as const,
+                sequence: entry.sequence,
+                entry
               }))
             ]
               .sort((left, right) => left.sequence - right.sequence)
               .map((row) =>
                 row.kind === 'local' ? (
                   <LocalCommandCard entry={row.entry} key={row.sequence} />
-                ) : (
+                ) : row.kind === 'boundary' ? (
                   <ContextBoundaryCard entry={row.entry} key={row.sequence} />
+                ) : (
+                  <CompactedDivider entry={row.entry} key={row.sequence} />
                 )
               )}
           </div>
@@ -2074,6 +2143,7 @@ function ChatWorkspaceSession({
     RIGHT_TERMINAL_RATIO_DEFAULT
   );
   const [splitTerminalOpen, setSplitTerminalOpen] = useState(true);
+  const [hasActiveTerminals, setHasActiveTerminals] = useState(false);
   const [workspaceRefreshToken, setWorkspaceRefreshToken] = useState(0);
   const [mentionRefreshToken, setMentionRefreshToken] = useState(0);
   const workspaceToggleRef = useRef<HTMLButtonElement | null>(null);
@@ -2175,6 +2245,7 @@ function ChatWorkspaceSession({
     setWorkspaceDrawerOpen(false);
     setWorkspaceTab('tree');
     setSplitTerminalOpen(true);
+    setHasActiveTerminals(false);
     setDirPopoverOpen(false);
     setDirPopoverError(null);
     openedByTerminalTriggerRef.current = false;
@@ -2486,6 +2557,11 @@ function ChatWorkspaceSession({
   } | null>(null);
   const [priorityError, setPriorityError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [permissionBusy, setPermissionBusy] = useState(false);
+  const permissionBusyRef = useRef(false);
+  const [compacting, setCompacting] = useState(false);
+  const compactingRef = useRef(false);
+  const [compactionError, setCompactionError] = useState<string | null>(null);
   const focusOwnerRef = useRef<{
     readonly operationId: string;
     readonly element: HTMLElement;
@@ -2532,7 +2608,8 @@ function ChatWorkspaceSession({
           record.chatId === data.chat.chatId &&
           record.kind !== 'local_command' &&
           record.kind !== 'chat.role_switched' &&
-          record.kind !== 'chat.context_boundary'
+          record.kind !== 'chat.context_boundary' &&
+          record.kind !== 'chat.compacted'
       )
       .map(
         (record) =>
@@ -3161,11 +3238,15 @@ function ChatWorkspaceSession({
   }, [workspaceTab]);
 
   const openWorkspacePanelTab = useCallback(
-    (tab: 'tree' | 'git') => {
-      openedByTerminalTriggerRef.current = false;
-      setWorkspaceTab(tab);
-      if (!workspaceDrawerOpen && effectiveRightPanelLayout === 'split-terminal') {
+    (tab: 'tree' | 'git' | 'terminal') => {
+      openedByTerminalTriggerRef.current = tab === 'terminal';
+      if (tab === 'terminal' && effectiveRightPanelLayout === 'split-terminal') {
         setSplitTerminalOpen(true);
+      } else {
+        setWorkspaceTab(tab);
+        if (!workspaceDrawerOpen && effectiveRightPanelLayout === 'split-terminal') {
+          setSplitTerminalOpen(true);
+        }
       }
       setWorkspaceDrawerOpen(true);
     },
@@ -3576,6 +3657,11 @@ function ChatWorkspaceSession({
     setSendError(null);
     setStopNotice(null);
     setActionError(null);
+    setCompactionError(null);
+    permissionBusyRef.current = false;
+    setPermissionBusy(false);
+    compactingRef.current = false;
+    setCompacting(false);
     setPriorityNotice(null);
     setPriorityNoticeFor(null);
     setPriorityError(null);
@@ -4947,6 +5033,10 @@ function ChatWorkspaceSession({
       );
       return false;
     }
+    if (compactingRef.current) {
+      setSendError('正在压缩上下文，请等待压缩完成后再发送。');
+      return false;
+    }
     const commandIntent = options.ordinary
       ? ({ kind: 'none' } as const)
       : parseDirectoryCommandInput(text);
@@ -5071,6 +5161,11 @@ function ChatWorkspaceSession({
     setSendError(null);
     setStopNotice(null);
     setActionError(null);
+    setCompactionError(null);
+    permissionBusyRef.current = false;
+    setPermissionBusy(false);
+    compactingRef.current = false;
+    setCompacting(false);
     try {
       const receipt = await chatApi.submitInput(chat.chatId, {
         inputId,
@@ -5980,6 +6075,7 @@ function ChatWorkspaceSession({
     priorityBusy ||
     priorityIntent !== null ||
     stopping ||
+    compacting ||
     contextRestartBusy ||
     contextRestartIntent !== null;
 
@@ -6607,6 +6703,137 @@ function ChatWorkspaceSession({
     }
   };
 
+  const selectComposerDirectory = async (rawPath: string): Promise<boolean> => {
+    if (dirSwitchBlockedReason !== null || compactingRef.current) return false;
+    const trimmed = rawPath.trim();
+    if (!trimmed.startsWith('/')) {
+      setActionError('请输入以 / 开头的本机绝对路径。');
+      return false;
+    }
+    if (data.chat.directory === trimmed) {
+      return true;
+    }
+    const cmd = formatDirectoryCommand(trimmed);
+    const parsed =
+      cmd === null
+        ? ({ kind: 'invalid', message: '路径包含非法换行或引号组合。' } as const)
+        : parseDirectoryCommandInput(cmd);
+    if (cmd === null || parsed.kind !== 'valid') {
+      setActionError(
+        parsed.kind === 'invalid' ? parsed.message : '请输入有效的本机绝对路径。'
+      );
+      return false;
+    }
+    return await send(cmd, [], { preserveDraft: true });
+  };
+
+  const activeContextUsage = useMemo(
+    () => activeContextUsageFromRecords(visibleRecords, data.chat.chatId),
+    [visibleRecords, data.chat.chatId]
+  );
+  const headerRuntime = authoritativeActiveRuntime ?? activeRuntime;
+  const effectivePermissionMode: ExecutionPermissionMode =
+    data.chat.settings.permissionMode ?? role?.permissionMode ?? 'full-access';
+  const permissionModeIsOverride = data.chat.settings.permissionMode !== undefined;
+  const permissionSupportedModes = useMemo(
+    () => resolveSupportedPermissionModes(headerRuntime),
+    [headerRuntime]
+  );
+  const permissionDisabledReason = archived
+    ? '归档聊天不能修改权限模式。'
+    : compacting
+      ? '正在压缩上下文，暂不能修改权限模式。'
+      : contextRestartBusy || contextRestartIntent !== null
+        ? '重新开始上下文待核对，暂不能修改权限模式。'
+        : roleSwitchBusy || roleSwitchIntent !== null
+          ? '更换智能体待核对，暂不能修改权限模式。'
+          : null;
+
+  const handlePermissionModeChange = async (
+    mode: ExecutionPermissionMode | null
+  ): Promise<void> => {
+    if (permissionBusyRef.current || permissionDisabledReason !== null) return;
+    permissionBusyRef.current = true;
+    setPermissionBusy(true);
+    setActionError(null);
+    const targetChatId = data.chat.chatId;
+    try {
+      const updated = await chatApi.updateSettings(targetChatId, {
+        expectedRevision: data.chat.revision,
+        permissionMode: mode
+      });
+      if (mountedRef.current && activeChatIdRef.current === targetChatId) {
+        data.applyAuthoritativeChat(updated);
+      }
+    } catch (error) {
+      if (mountedRef.current && activeChatIdRef.current === targetChatId) {
+        if (error instanceof ApiError) {
+          setActionError(reasonLabel(error.reasonCode) ?? error.message);
+        } else {
+          setActionError(`权限模式更新失败：${errorMessage(error)}`);
+        }
+      }
+    } finally {
+      if (mountedRef.current && activeChatIdRef.current === targetChatId) {
+        permissionBusyRef.current = false;
+        setPermissionBusy(false);
+      }
+    }
+  };
+
+  const manualCompactionCap = headerRuntime?.capabilities?.manualCompaction;
+  const manualCompactionSupported = manualCompactionCap?.status === 'supported';
+  const manualCompactionDisabledReason = archived
+    ? '归档聊天不能压缩上下文。'
+    : !manualCompactionSupported
+      ? '当前运行时不支持手动压缩上下文。'
+      : data.chat.nativeSessionRef === undefined
+        ? '尚未建立原生会话，发送第一条消息后可压缩。'
+        : running
+          ? '当前轮仍在执行，请等待结束后再压缩上下文。'
+          : compacting
+            ? '正在压缩上下文…'
+            : hasChatWriteInFlight()
+              ? '当前有控制或消息提交在进行，请稍后再压缩。'
+              : null;
+
+  const handleCompactContext = async (): Promise<void> => {
+    if (compactingRef.current || manualCompactionDisabledReason !== null) return;
+    if (typeof globalThis.crypto?.randomUUID !== 'function') {
+      setCompactionError('浏览器不支持加密随机标识，未发起上下文压缩。');
+      return;
+    }
+    const targetChatId = data.chat.chatId;
+    const operationId = globalThis.crypto.randomUUID();
+    compactingRef.current = true;
+    setCompacting(true);
+    setCompactionError(null);
+    try {
+      const receipt = await chatApi.compactChat(targetChatId, operationId);
+      if (!mountedRef.current || activeChatIdRef.current !== targetChatId) return;
+      if (receipt.status === 'unconfirmed') {
+        setCompactionError(
+          reasonLabel(receipt.reasonCode) ??
+            `上下文压缩结果未确认（${receipt.reasonCode ?? 'compaction_unconfirmed'}），历史消息已完整保留。`
+        );
+      }
+      await data.refresh().catch(() => undefined);
+    } catch (error) {
+      if (!mountedRef.current || activeChatIdRef.current !== targetChatId) return;
+      if (error instanceof ApiError) {
+        setCompactionError(reasonLabel(error.reasonCode) ?? error.message);
+      } else {
+        setCompactionError(`上下文压缩失败：${errorMessage(error)}`);
+      }
+      await data.refresh().catch(() => undefined);
+    } finally {
+      if (mountedRef.current && activeChatIdRef.current === targetChatId) {
+        compactingRef.current = false;
+        setCompacting(false);
+      }
+    }
+  };
+
   const toggleWorkspaceFilesPanel = () => {
     if (!workspaceDrawerOpen) {
       openedByTerminalTriggerRef.current = false;
@@ -6678,7 +6905,6 @@ function ChatWorkspaceSession({
     });
   };
 
-  const headerRuntime = authoritativeActiveRuntime ?? activeRuntime;
   const headerDirectoryLabel =
     data.chat.directory === undefined
       ? '关联项目目录…'
@@ -7465,6 +7691,23 @@ function ChatWorkspaceSession({
                 : undefined
             }
             onStartNewChat={onStartNewChat}
+            workspaceDirectory={data.chat.directory}
+            directorySwitchBlockedReason={
+              compacting ? '正在压缩上下文，暂不能切换工作区目录。' : dirSwitchBlockedReason
+            }
+            onSelectDirectory={selectComposerDirectory}
+            permissionMode={effectivePermissionMode}
+            permissionModeIsOverride={permissionModeIsOverride}
+            permissionSupportedModes={permissionSupportedModes}
+            permissionBusy={permissionBusy}
+            permissionDisabledReason={permissionDisabledReason}
+            onChangePermissionMode={handlePermissionModeChange}
+            contextUsage={activeContextUsage}
+            manualCompactionSupported={manualCompactionSupported}
+            manualCompactionDisabledReason={manualCompactionDisabledReason}
+            compacting={compacting}
+            compactionError={compactionError}
+            onCompactContext={handleCompactContext}
             externalTextareaRef={composerTextareaRef}
             directorySuggestions={directorySuggestions}
             directorySuggestionsState={directorySuggestionsState}
@@ -7487,6 +7730,7 @@ function ChatWorkspaceSession({
             running={running}
             interruptEligible={
               activeTurn &&
+              !compacting &&
               pendingSubmission === null &&
               priorityIntent === null &&
               !archived &&
@@ -7497,19 +7741,21 @@ function ChatWorkspaceSession({
             disabled={archived}
             error={sendError}
             blockedReason={
-              contextRestartBusy || contextRestartIntent
-                ? contextRestartIntent?.phase === 'submitting'
-                  ? '正在重新开始上下文，普通消息和继续队列暂不可用；草稿、本机命令和只读核对仍可用'
-                  : '重新开始上下文待核对，普通消息和继续队列暂不可用；草稿、本机命令和只读核对仍可用'
-                : roleSwitchIntent
-                  ? roleSwitchIntent.phase === 'submitting' && roleSwitchBusy
-                    ? '正在更换智能体，普通消息暂不能发送；草稿和本机命令仍可用'
-                    : '更换智能体待核对，普通消息和模型/思考设置暂不可用；草稿和本机命令仍可用'
-                  : pendingSubmission
-                    ? pendingSubmission.phase === 'submitting'
-                      ? '原提交仍在处理中，请等待结果'
-                      : '上次发送结果未确认，请先核对原提交'
-                    : null
+              compacting
+                ? '正在压缩上下文，压缩完成前暂不可发送新消息'
+                : contextRestartBusy || contextRestartIntent
+                  ? contextRestartIntent?.phase === 'submitting'
+                    ? '正在重新开始上下文，普通消息和继续队列暂不可用；草稿、本机命令和只读核对仍可用'
+                    : '重新开始上下文待核对，普通消息和继续队列暂不可用；草稿、本机命令和只读核对仍可用'
+                  : roleSwitchIntent
+                    ? roleSwitchIntent.phase === 'submitting' && roleSwitchBusy
+                      ? '正在更换智能体，普通消息暂不能发送；草稿和本机命令仍可用'
+                      : '更换智能体待核对，普通消息和模型/思考设置暂不可用；草稿和本机命令仍可用'
+                    : pendingSubmission
+                      ? pendingSubmission.phase === 'submitting'
+                        ? '原提交仍在处理中，请等待结果'
+                        : '上次发送结果未确认，请先核对原提交'
+                      : null
             }
             roleName={role?.name ?? '这个角色'}
             imageHint={imageCapabilityHint}
@@ -7535,6 +7781,16 @@ function ChatWorkspaceSession({
                   label="调整右侧工作区面板宽度"
                   onChange={onRightPanelWidthChange}
                   onReset={onRightPanelWidthReset}
+                />
+              ) : null}
+
+              {!workspaceDrawerOpen && !isOverlayViewport ? (
+                <ChatRightMiniRail
+                  activeTab={workspaceTab}
+                  changedFilesCount={effectiveWorkspaceSummary?.git?.dirtySummary.total ?? 0}
+                  hasActiveTerminals={hasActiveTerminals}
+                  onExpand={() => openWorkspacePanelTab(workspaceTab)}
+                  onOpenTab={(tab) => openWorkspacePanelTab(tab)}
                 />
               ) : null}
 
@@ -7566,6 +7822,7 @@ function ChatWorkspaceSession({
                 onOpenTerminalFull={onOpenTerminal}
                 onOpenRuntimes={onOpenRuntimes}
                 onCloseTerminal={closeTerminalFromDrawer}
+                onActiveTerminalsChange={setHasActiveTerminals}
               />
             </>,
             rightDockHost

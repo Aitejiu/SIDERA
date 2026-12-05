@@ -9,6 +9,7 @@ export interface WorkbenchLayoutPrefs {
   readonly frameStyle: WorkbenchFrameStyle;
   readonly chatWidth: WorkbenchChatWidth;
   readonly sidebarGrouping: WorkbenchSidebarGrouping;
+  readonly globalSidebarCollapsed: boolean;
   readonly leftSidebarOpen: boolean;
   readonly leftSidebarWidth: number;
   readonly rightPanelWidth: number;
@@ -18,9 +19,14 @@ export interface WorkbenchLayoutPrefs {
 
 export const WORKBENCH_LAYOUT_PREFS_STORAGE_KEY = 'workbench.layout-prefs.v1';
 
+export const GLOBAL_SIDEBAR_EXPANDED_WIDTH = 188;
+export const GLOBAL_SIDEBAR_COLLAPSED_WIDTH = 52;
+export const CHAT_LEFT_MINI_RAIL_WIDTH = 44;
+export const CHAT_RIGHT_MINI_RAIL_WIDTH = 40;
+
 export const LEFT_SIDEBAR_WIDTH_MIN = 210;
-export const LEFT_SIDEBAR_WIDTH_MAX = 380;
-export const LEFT_SIDEBAR_WIDTH_DEFAULT = 264;
+export const LEFT_SIDEBAR_WIDTH_MAX = 360;
+export const LEFT_SIDEBAR_WIDTH_DEFAULT = 256;
 
 export const RIGHT_PANEL_WIDTH_MIN = 260;
 export const RIGHT_PANEL_WIDTH_MAX = 560;
@@ -37,6 +43,7 @@ export const DEFAULT_WORKBENCH_LAYOUT_PREFS: WorkbenchLayoutPrefs = Object.freez
   frameStyle: 'flush',
   chatWidth: 'standard',
   sidebarGrouping: 'by-agent',
+  globalSidebarCollapsed: false,
   leftSidebarOpen: true,
   leftSidebarWidth: LEFT_SIDEBAR_WIDTH_DEFAULT,
   rightPanelWidth: RIGHT_PANEL_WIDTH_DEFAULT,
@@ -63,6 +70,8 @@ function clampRatio(value: unknown, min: number, max: number, fallback: number):
 
 export interface ResolveWorkbenchWidthsInput {
   readonly viewportWidth: number;
+  readonly globalRailWidth?: number;
+  readonly miniRailAllowance?: number;
   readonly leftDocked: boolean;
   readonly rightDocked: boolean;
   readonly preferredLeft: number;
@@ -105,7 +114,11 @@ export function resolveEffectiveWorkbenchWidths(
   const chromeAllowance = input.frameStyle === 'islands' ? 28 : 8;
   const sideBudget = Math.max(
     0,
-    Math.floor(input.viewportWidth) - MIN_CENTER_STAGE_WIDTH - chromeAllowance
+    Math.floor(input.viewportWidth) -
+      (input.globalRailWidth ?? 0) -
+      (input.miniRailAllowance ?? 0) -
+      MIN_CENTER_STAGE_WIDTH -
+      chromeAllowance
   );
 
   if (input.leftDocked && input.rightDocked) {
@@ -211,6 +224,10 @@ export function normalizeWorkbenchLayoutPrefs(raw: unknown): WorkbenchLayoutPref
     typeof record.sidebarGrouping === 'string' && SIDEBAR_GROUPINGS.has(record.sidebarGrouping)
       ? (record.sidebarGrouping as WorkbenchSidebarGrouping)
       : DEFAULT_WORKBENCH_LAYOUT_PREFS.sidebarGrouping;
+  const globalSidebarCollapsed =
+    typeof record.globalSidebarCollapsed === 'boolean'
+      ? record.globalSidebarCollapsed
+      : DEFAULT_WORKBENCH_LAYOUT_PREFS.globalSidebarCollapsed;
   const leftSidebarOpen =
     typeof record.leftSidebarOpen === 'boolean'
       ? record.leftSidebarOpen
@@ -243,6 +260,7 @@ export function normalizeWorkbenchLayoutPrefs(raw: unknown): WorkbenchLayoutPref
     frameStyle,
     chatWidth,
     sidebarGrouping,
+    globalSidebarCollapsed,
     leftSidebarOpen,
     leftSidebarWidth,
     rightPanelWidth,
@@ -317,8 +335,13 @@ export function applyWorkbenchLayoutPrefsToDocument(
   root.dataset.theme = resolvedTheme;
   root.dataset.frameStyle = prefs.frameStyle;
   root.dataset.chatWidth = prefs.chatWidth;
+  root.dataset.globalSidebarCollapsed = prefs.globalSidebarCollapsed ? 'true' : 'false';
   root.style.colorScheme = resolvedTheme;
   root.style.removeProperty('background-color');
+  root.style.setProperty(
+    '--global-sidebar-width',
+    `${prefs.globalSidebarCollapsed ? GLOBAL_SIDEBAR_COLLAPSED_WIDTH : GLOBAL_SIDEBAR_EXPANDED_WIDTH}px`
+  );
   root.style.setProperty(
     '--left-sidebar-width',
     `${effectiveWidths?.leftWidth ?? prefs.leftSidebarWidth}px`

@@ -1048,7 +1048,7 @@ describe('WBX-2 ChatWorkspace topbar, popover, stream, @ lazy crawl & unified ri
     expect(within(drawer).getByRole('region', { name: '项目终端抽屉' })).toBeVisible();
 
     // Closing drawer never calls POST /close
-    await user.click(within(drawer).getByRole('button', { name: '关闭工作区抽屉' }));
+    await user.click(within(drawer).getByRole('button', { name: '收起工作区面板' }));
     expect(chatApiMock.closeInteractiveTerminal).not.toHaveBeenCalled();
   });
 
@@ -1161,15 +1161,19 @@ describe('WBX-2 R2 blocker closures (WBX2-R1-01..05, U1, U2)', () => {
       />
     );
 
-    // Wait for mounted skills resolution, select /code-review, type prompt
-    await user.click(screen.getByRole('button', { name: '斜杠命令' }));
+    // Wait for mounted skills resolution, open / via keyboard, select /code-review, type prompt
+    const textarea = screen.getByLabelText('给 核心工程师 发消息') as HTMLTextAreaElement;
+    expect(screen.queryByRole('button', { name: '斜杠命令' })).toBeNull();
+    await waitFor(() => {
+      expect(chatApiMock.getSkillPackage).toHaveBeenCalled();
+    });
+    await user.type(textarea, '/');
     await waitFor(() => {
       expect(screen.getByRole('option', { name: /\/code-review/ })).toBeVisible();
     });
     await user.click(screen.getByRole('option', { name: /\/code-review/ }));
     expect(screen.getByRole('button', { name: '移除技能 code-review' })).toBeVisible();
 
-    const textarea = screen.getByLabelText('给 核心工程师 发消息') as HTMLTextAreaElement;
     await user.type(textarea, '检查未决清除');
 
     // Part (a): unknown submission -> checkPending returns accepted -> clears BOTH draft text and activeSkill chip
@@ -1200,7 +1204,7 @@ describe('WBX-2 R2 blocker closures (WBX2-R1-01..05, U1, U2)', () => {
     });
 
     // Part (b): Select /code-review, send fails -> unknown -> user switches chip to /tdd -> checkPending accepts old inputId -> /tdd chip preserved!
-    await user.click(screen.getByRole('button', { name: '斜杠命令' }));
+    await user.type(textarea, '/');
     await user.click(screen.getByRole('option', { name: /\/code-review/ }));
     await user.type(textarea, '旧世代草稿');
     chatApiMock.submitInput.mockRejectedValueOnce(new ApiError(500, 'network_glitch', 'glitch'));
@@ -1212,7 +1216,7 @@ describe('WBX-2 R2 blocker closures (WBX2-R1-01..05, U1, U2)', () => {
     // Switch pill to /tdd while previous submission is pending verification
     await user.click(screen.getByRole('button', { name: '移除技能 code-review' }));
     await user.clear(textarea);
-    await user.click(screen.getByRole('button', { name: '斜杠命令' }));
+    await user.type(textarea, '/');
     await user.click(screen.getByRole('option', { name: /\/tdd/ }));
     await user.type(textarea, '新世代草稿');
     expect(screen.getByRole('button', { name: '移除技能 tdd' })).toBeVisible();
@@ -1458,7 +1462,7 @@ describe('WBX-2 R2 blocker closures (WBX2-R1-01..05, U1, U2)', () => {
     expect(within(drawer).queryByRole('region', { name: '项目终端抽屉' })).toBeNull();
 
     // Close right panel completely, then reopen -> split-terminal MUST automatically restore!
-    await user.click(within(drawer).getByRole('button', { name: '关闭工作区抽屉' }));
+    await user.click(within(drawer).getByRole('button', { name: '收起工作区面板' }));
     await user.click(workspaceToggle);
     const reopenedDrawer = await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
     expect(within(reopenedDrawer).getByRole('region', { name: '项目终端抽屉' })).toBeVisible();

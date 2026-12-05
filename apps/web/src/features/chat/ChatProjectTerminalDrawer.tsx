@@ -138,6 +138,7 @@ interface ChatProjectTerminalDrawerProps {
   readonly onClose: () => void;
   readonly onOpenTerminalFull?: (terminal: InteractiveTerminalSnapshot) => void;
   readonly onOpenRuntimes?: () => void;
+  readonly onActiveTerminalsChange?: (hasActive: boolean) => void;
 }
 
 function isInteractiveSupported(runtime: RuntimeInstallation): boolean {
@@ -159,7 +160,8 @@ export function ChatProjectTerminalDrawer({
   runtimePreferences = {},
   onClose,
   onOpenTerminalFull,
-  onOpenRuntimes
+  onOpenRuntimes,
+  onActiveTerminalsChange
 }: ChatProjectTerminalDrawerProps) {
   const pendingKey = pendingCreateKey(chatId, chatDirectory);
   const [terminals, setTerminals] = useState<readonly InteractiveTerminalSnapshot[]>([]);
@@ -328,6 +330,12 @@ export function ChatProjectTerminalDrawer({
   }, [chatDirectory, terminals]);
 
   const visibleTerminals = showAllDirs || !chatDirectory ? terminals : matchingTerminals;
+
+  useEffect(() => {
+    if (loading || error !== null || onActiveTerminalsChange === undefined) return;
+    const relevant = chatDirectory ? matchingTerminals : terminals;
+    onActiveTerminalsChange(relevant.some((item) => item.state === 'live'));
+  }, [chatDirectory, error, loading, matchingTerminals, onActiveTerminalsChange, terminals]);
   const activeTerminal =
     activeTerminalId === null
       ? null

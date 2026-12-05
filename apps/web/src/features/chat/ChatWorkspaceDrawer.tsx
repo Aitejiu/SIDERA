@@ -10,6 +10,7 @@ import {
   FolderGit2,
   GitBranch,
   Link2,
+  PanelRightClose,
   Plus,
   RefreshCw,
   Rows2,
@@ -38,6 +39,8 @@ import type {
   RuntimeInstallation
 } from './types.js';
 
+export type WorkspaceDrawerTab = 'tree' | 'git' | 'terminal';
+
 interface ChatWorkspaceDrawerProps {
   readonly chatId: string;
   readonly chatDirectory: string | undefined;
@@ -46,8 +49,8 @@ interface ChatWorkspaceDrawerProps {
   readonly summaryError: string | null;
   readonly open: boolean;
   readonly isOverlay?: boolean;
-  readonly activeTab: 'tree' | 'git' | 'terminal';
-  readonly onTabChange: (tab: 'tree' | 'git' | 'terminal') => void;
+  readonly activeTab: WorkspaceDrawerTab;
+  readonly onTabChange: (tab: WorkspaceDrawerTab) => void;
   readonly layoutMode?: WorkbenchRightPanelLayout;
   readonly onLayoutModeChange?: (next: WorkbenchRightPanelLayout) => void;
   readonly splitTerminalOpen?: boolean;
@@ -59,6 +62,7 @@ interface ChatWorkspaceDrawerProps {
   readonly onOpenTerminalFull?: (terminal: InteractiveTerminalSnapshot) => void;
   readonly onOpenRuntimes?: () => void;
   readonly onCloseTerminal?: () => void;
+  readonly onActiveTerminalsChange?: (hasActive: boolean) => void;
   readonly onTreeEntriesLoaded?: (
     chatId: string,
     directory: string | undefined,
@@ -189,6 +193,7 @@ export function ChatWorkspaceDrawer({
   onOpenTerminalFull,
   onOpenRuntimes,
   onCloseTerminal,
+  onActiveTerminalsChange,
   onTreeEntriesLoaded,
   onRefresh,
   refreshToken,
@@ -1014,11 +1019,11 @@ export function ChatWorkspaceDrawer({
                 ref={closeBtnRef}
                 type="button"
                 className="workspace-drawer__icon-btn"
-                aria-label="关闭工作区抽屉"
-                title="关闭右侧工作区面板"
+                aria-label="收起工作区面板"
+                title="收起工作区面板"
                 onClick={() => requestClose(true)}
               >
-                <X size={14} aria-hidden="true" />
+                <PanelRightClose size={14} aria-hidden="true" />
               </button>
             </div>
           </div>
@@ -1163,6 +1168,7 @@ export function ChatWorkspaceDrawer({
                   }}
                   {...(onOpenTerminalFull === undefined ? {} : { onOpenTerminalFull })}
                   {...(onOpenRuntimes === undefined ? {} : { onOpenRuntimes })}
+                  {...(onActiveTerminalsChange === undefined ? {} : { onActiveTerminalsChange })}
                 />
               ) : (
                 renderTreeOrGitContent()
@@ -1211,6 +1217,7 @@ export function ChatWorkspaceDrawer({
                   }}
                   {...(onOpenTerminalFull === undefined ? {} : { onOpenTerminalFull })}
                   {...(onOpenRuntimes === undefined ? {} : { onOpenRuntimes })}
+                  {...(onActiveTerminalsChange === undefined ? {} : { onActiveTerminalsChange })}
                 />
               </div>
             </>

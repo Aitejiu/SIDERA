@@ -174,7 +174,7 @@ describe('OAR-4 5-item sidebar, chat project terminal drawer & dynamic image gui
         onOpenConnections={() => undefined}
       />
     );
-    const navButtons = screen.getByRole('navigation', { name: '工作台导航' }).querySelectorAll('button');
+    const navButtons = screen.getByRole('navigation', { name: '主导航' }).querySelectorAll('button');
     expect(navButtons).toHaveLength(5);
     expect(screen.getByRole('button', { name: '对话' })).toBeVisible();
     expect(screen.getByRole('button', { name: '智能体' })).toBeVisible();

@@ -61,7 +61,7 @@ export type SlashCommandItem =
   | {
       readonly key: string;
       readonly group: 'command';
-      readonly commandId: 'help' | 'status' | 'cd' | 'model' | 'new';
+      readonly commandId: 'help' | 'status' | 'cd' | 'model' | 'new' | 'permission' | 'compact';
       readonly label: string;
       readonly description: string;
       readonly filterText: string;
@@ -88,6 +88,8 @@ export function extractSlashMenuQuery(value: string): string | null {
 export function buildSlashCommandItems(options: {
   readonly hasSettings: boolean;
   readonly hasNewChat: boolean;
+  readonly hasPermission?: boolean;
+  readonly hasCompact?: boolean;
   readonly mountedSkills: readonly MountedSkillOption[];
 }): readonly SlashCommandItem[] {
   const items: SlashCommandItem[] = [
@@ -125,6 +127,28 @@ export function buildSlashCommandItems(options: {
       label: '/model',
       description: '打开本轮模型与思考强度覆盖设置',
       filterText: 'model'
+    });
+  }
+
+  if (options.hasPermission) {
+    items.push({
+      key: 'cmd:permission',
+      group: 'command',
+      commandId: 'permission',
+      label: '/permission',
+      description: '切换当前对话安全权限模式（或 /permission auto）',
+      filterText: 'permission mode'
+    });
+  }
+
+  if (options.hasCompact) {
+    items.push({
+      key: 'cmd:compact',
+      group: 'command',
+      commandId: 'compact',
+      label: '/compact',
+      description: '压缩当前对话上下文，释放上下文窗口',
+      filterText: 'compact'
     });
   }
 

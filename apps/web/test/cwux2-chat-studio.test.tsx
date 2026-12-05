@@ -645,8 +645,9 @@ describe('CWUX-2 slashCommands & ChatComposer integration', () => {
 
     const textarea = screen.getByLabelText('给 代码助手 发消息') as HTMLTextAreaElement;
 
-    // 1. Footer '/ 命令' toggle opens menu with mounted skill
-    await user.click(screen.getByRole('button', { name: '斜杠命令' }));
+    // 1. No redundant '/ 命令' button in composer chrome; typing '/' opens menu with mounted skill
+    expect(screen.queryByRole('button', { name: '斜杠命令' })).toBeNull();
+    await user.type(textarea, '/');
     const listbox = screen.getByRole('listbox', { name: '斜杠命令与技能' });
     expect(listbox).toBeVisible();
     expect(within(listbox).getByRole('option', { name: /\/code-review/ })).toBeVisible();
@@ -917,12 +918,13 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     expect(chatApiMock.getChatWorkspaceTree).not.toHaveBeenCalled();
 
     // Runtime gate: Codex supports skill -> /code-review visible once pinned package resolves
-    await user.click(screen.getByRole('button', { name: '斜杠命令' }));
+    const textarea = screen.getByLabelText('给 前端工程师 发消息') as HTMLTextAreaElement;
+    await user.type(textarea, '/');
     await waitFor(() => {
       expect(screen.getByRole('option', { name: /\/code-review/ })).toBeVisible();
     });
     expect(screen.queryByRole('option', { name: /\/old-archived-skill/ })).toBeNull();
-    fireEvent.change(screen.getByLabelText('给 前端工程师 发消息'), { target: { value: '' } });
+    fireEvent.change(textarea, { target: { value: '' } });
 
     // Open workspace drawer -> triggers root tree fetch
     await user.click(screen.getByRole('button', { name: '工作区文件' }));
@@ -982,7 +984,7 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     });
 
     // Antigravity mcpCredentialsRefused=true suppresses mounted skills in slash menu
-    await user.click(screen.getByRole('button', { name: '斜杠命令' }));
+    await user.type(textarea, '/');
     expect(screen.queryByRole('option', { name: /\/code-review/ })).toBeNull();
   });
 
@@ -1132,9 +1134,8 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
         roleName="代码助手"
       />
     );
-    const slashBtn = screen.getByRole('button', { name: '斜杠命令' });
-    expect(slashBtn).toBeDisabled();
-    await user.click(slashBtn);
+    expect(screen.queryByRole('button', { name: '斜杠命令' })).toBeNull();
+    expect(screen.queryByRole('listbox', { name: '斜杠命令与技能' })).toBeNull();
     expect((screen.getByLabelText('给 代码助手 发消息') as HTMLTextAreaElement).value).toBe('请保留这段已编辑正文');
 
     cleanup();
@@ -1179,10 +1180,8 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     expect(screen.getByRole('listbox', { name: '斜杠命令与技能' })).toBeVisible();
     fireEvent.keyDown(ta, { key: 'Escape' });
     expect(screen.queryByRole('listbox', { name: '斜杠命令与技能' })).toBeNull();
-    const slashToggle = screen.getByRole('button', { name: '斜杠命令' });
-    expect(slashToggle).toBeEnabled();
-    await user.click(slashToggle);
-    expect(ta.value).toBe('/he');
+    await user.type(ta, 'l');
+    expect(ta.value).toBe('/hel');
     expect(screen.getByRole('listbox', { name: '斜杠命令与技能' })).toBeVisible();
 
     cleanup();
@@ -1220,13 +1219,12 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     }
     render(<SpaceSlashHarness />);
     const taSpace = screen.getByLabelText('给 代码助手 发消息') as HTMLTextAreaElement;
-    const spaceBtn = screen.getByRole('button', { name: '斜杠命令' });
     expect(screen.getByRole('listbox', { name: '斜杠命令与技能' })).toBeVisible();
-    await user.click(spaceBtn);
+    fireEvent.keyDown(taSpace, { key: 'Escape' });
     expect(taSpace.value).toBe('  /');
     expect(screen.queryByRole('listbox', { name: '斜杠命令与技能' })).toBeNull();
-    await user.click(spaceBtn);
-    expect(taSpace.value).toBe('  /');
+    await user.type(taSpace, 's');
+    expect(taSpace.value).toBe('  /s');
     expect(screen.getByRole('listbox', { name: '斜杠命令与技能' })).toBeVisible();
   });
 
@@ -1503,12 +1501,13 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
         onArchive={vi.fn()}
       />
     );
-    await user.click(screen.getByRole('button', { name: '斜杠命令' }));
+    const composer = screen.getByLabelText('给 前端工程师 发消息');
+    await user.type(composer, '/');
     await waitFor(() => {
       expect(screen.queryByRole('option', { name: /\/cwux2-registered-slug/ })).toBeNull();
       expect(screen.queryByRole('option', { name: /\/Display Name Differs/ })).toBeNull();
     });
-    fireEvent.change(screen.getByLabelText('给 前端工程师 发消息'), { target: { value: '' } });
+    await user.clear(composer);
 
     // 2. Supported runtime -> advertises frontmatter name (`cwux2-registered-slug`), not display name
     rerender(
@@ -1522,7 +1521,15 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
         onArchive={vi.fn()}
       />
     );
-    await user.click(screen.getByRole('button', { name: '斜杠命令' }));
+    await waitFor(() => {
+      expect(chatApiMock.getSkillPackage).toHaveBeenCalledWith(
+        'skill-review',
+        4,
+        roleWithRenamedSkill.roleId,
+        expect.anything()
+      );
+    });
+    await user.type(composer, '/');
     await waitFor(() => {
       expect(screen.getByRole('option', { name: /\/cwux2-registered-slug/ })).toBeVisible();
     });
@@ -1532,7 +1539,7 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     const removeSlugSkill = screen.getByRole('button', { name: '移除技能 cwux2-registered-slug' });
     expect(removeSlugSkill).toBeVisible();
     await user.click(removeSlugSkill);
-    fireEvent.change(screen.getByLabelText('给 前端工程师 发消息'), { target: { value: '' } });
+    await user.clear(composer);
 
     // 3. Duplicate frontmatter skill name across two pins -> fail closed ([])
     const roleDuplicateSkills: RoleSummary = {
@@ -1576,7 +1583,7 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
         expect.anything()
       );
     });
-    await user.click(screen.getByRole('button', { name: '斜杠命令' }));
+    await user.type(composer, '/');
     await waitFor(() => {
       expect(screen.queryByRole('option', { name: /\/cwux2-registered-slug/ })).toBeNull();
     });
@@ -1620,7 +1627,7 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     await user.click(toggleBtn);
     const dialog = await screen.findByRole('dialog', { name: '工作区文件与 Git 变更' });
     expect(dialog).toHaveAttribute('aria-modal', 'true');
-    const closeBtn = within(dialog).getByRole('button', { name: '关闭工作区抽屉' });
+    const closeBtn = within(dialog).getByRole('button', { name: '收起工作区面板' });
     expect(closeBtn).toHaveFocus();
     const mainColumn = document.querySelector('.chat-workspace-main') as HTMLElement;
     expect(mainColumn.hasAttribute('inert')).toBe(true);
@@ -2034,7 +2041,6 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     );
 
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: '斜杠命令' })).toBeEnabled();
       expect(chatApiMock.getSkillPackage).toHaveBeenCalledWith(
         'skill-versioned',
         1,
@@ -2042,12 +2048,13 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
         expect.anything()
       );
     });
-    await user.click(screen.getByRole('button', { name: '斜杠命令' }));
+    const composer = screen.getByLabelText('给 前端工程师 发消息');
+    await user.type(composer, '/');
     await waitFor(() => {
       expect(screen.getByRole('option', { name: /\/v1-pinned-skill/ })).toBeVisible();
     });
 
-    fireEvent.change(screen.getByLabelText('给 前端工程师 发消息'), { target: { value: '' } });
+    fireEvent.change(composer, { target: { value: '' } });
 
     const dupPinnedRole: RoleSummary = {
       ...pinnedRole,
@@ -2077,7 +2084,7 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
         expect.anything()
       );
     });
-    await user.click(screen.getByRole('button', { name: '斜杠命令' }));
+    await user.type(composer, '/');
     await waitFor(() => {
       expect(screen.queryByRole('option', { name: /\/v1-pinned-skill/ })).toBeNull();
     });

@@ -24,6 +24,7 @@ import type {
   AgentBuilderTurnStartRequest,
   ChatApprovalReplyReceipt,
   ChatAttachment,
+  ChatCompactReceipt,
   ChatContextRestartReceipt,
   ChatContextRestartRequest,
   ChatDirectorySuggestions,
@@ -41,6 +42,7 @@ import type {
   ChatWorkspaceTreeResult,
   CredentialSummary,
   CredentialUsage,
+  ExecutionPermissionMode,
   ExecutionSnapshot,
   McpDefinition,
   McpDefinitionRead,
@@ -68,7 +70,8 @@ import type {
   RuntimeUsageSummaryWithRoles,
   SkillPackageInput,
   SkillPackageRead,
-  ThinkingSelection
+  ThinkingSelection,
+  WorkspaceDirectoriesBrowseResult
 } from '../../features/chat/types.js';
 
 export class ApiError extends Error {
@@ -456,8 +459,73 @@ export const chatApi = {
   listChats: (includeArchived = false) =>
     request<readonly ChatSummary[]>(`/api/chats${includeArchived ? '?includeArchived=1' : ''}`),
   getChat: (chatId: string) => request<ChatSummary>(`/api/chats/${chatId}`),
-  createChat: (input: { roleId: string; directory?: string }) =>
-    request<ChatSummary>('/api/chats', { method: 'POST' }, input),
+  createChat: (input: {
+    roleId: string;
+    directory?: string;
+    permissionMode?: ExecutionPermissionMode;
+  }) => request<ChatSummary>('/api/chats', { method: 'POST' }, input),
+  browseWorkspaceDirectories: (dirPath?: string, signal?: AbortSignal) => {
+    const query =
+      dirPath === undefined || dirPath === ''
+        ? ''
+        : `?path=${encodeURIComponent(dirPath)}`;
+    return request<WorkspaceDirectoriesBrowseResult>(
+      `/api/workspace-directories${query}`,
+      { signal }
+    );
+  },
+  compactChat: async (chatId: string, operationId: string): Promise<ChatCompactReceipt> => {
+    const { response, parsed } = await send(
+      `/api/chats/${encodeURIComponent(chatId)}/compact`,
+      { method: 'POST' },
+      { operationId }
+    );
+    if (
+      response.status === 409 &&
+      parsed !== null &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      'data' in parsed
+    ) {
+      const envelope = parsed as { error?: unknown; data?: unknown };
+      const data = envelope.data;
+      if (
+        data !== null &&
+        typeof data === 'object' &&
+        !Array.isArray(data) &&
+        (data as { status?: unknown }).status === 'unconfirmed' &&
+        (data as { operationId?: unknown }).operationId === operationId &&
+        (data as { chatId?: unknown }).chatId === chatId &&
+        typeof (data as { nativeSessionRef?: unknown }).nativeSessionRef === 'object' &&
+        (data as { nativeSessionRef?: unknown }).nativeSessionRef !== null
+      ) {
+        const receipt = data as ChatCompactReceipt;
+        const topReason =
+          typeof envelope.error === 'string' && envelope.error !== ''
+            ? envelope.error
+            : undefined;
+        return receipt.reasonCode === undefined && topReason !== undefined
+          ? { ...receipt, reasonCode: topReason }
+          : receipt;
+      }
+    }
+    if (!response.ok) throw responseError(response, parsed);
+    if (
+      parsed === null ||
+      typeof parsed !== 'object' ||
+      Array.isArray(parsed) ||
+      !('data' in parsed) ||
+      typeof (parsed as { data?: unknown }).data !== 'object' ||
+      (parsed as { data?: unknown }).data === null
+    ) {
+      throw new ApiError(
+        response.status,
+        'compaction_response_invalid',
+        '上下文压缩响应缺少完整的 data 回执。'
+      );
+    }
+    return (parsed as { data: ChatCompactReceipt }).data;
+  },
   renameChat: (chatId: string, input: { expectedRevision: number; title: string }) =>
     request<ChatSummary>(`/api/chats/${chatId}`, { method: 'PATCH' }, input),
   archiveChat: (chatId: string, expectedRevision: number) =>
@@ -599,6 +667,7 @@ export const chatApi = {
       expectedRevision: number;
       model?: ModelSelection | null;
       thinking?: ThinkingSelection | null;
+      permissionMode?: ExecutionPermissionMode | null;
     }
   ) => request<ChatSummary>(`/api/chats/${chatId}/settings`, { method: 'PUT' }, input),
   reconcile: (chatId: string) =>

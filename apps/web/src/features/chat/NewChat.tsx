@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { AlertCircle } from 'lucide-react';
 
 import type {
+  ExecutionPermissionMode,
   RoleSummary,
   RuntimeConfigSummary,
   RuntimeInstallation
@@ -10,6 +11,11 @@ import { missingLabel } from '../config/format.js';
 import { formatEffortLabel } from '../roles/RuntimeModelSelectors.js';
 import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
 import { runtimeDisplayName } from '../runtimes/runtimeCatalog.js';
+import {
+  PermissionModeMenu,
+  resolveSupportedPermissionModes
+} from './PermissionModeMenu.js';
+import { WorkspaceDirectoryPicker } from './WorkspaceDirectoryPicker.js';
 
 interface NewChatProps {
   readonly roles: readonly RoleSummary[];
@@ -20,7 +26,11 @@ interface NewChatProps {
   readonly error: string | null;
   readonly busy: boolean;
   readonly submitError: string | null;
-  readonly onCreate: (roleId: string, directory: string | undefined) => Promise<void>;
+  readonly onCreate: (
+    roleId: string,
+    directory: string | undefined,
+    permissionMode?: ExecutionPermissionMode
+  ) => Promise<void>;
   readonly onCancel: () => void;
 }
 
@@ -49,7 +59,38 @@ export function NewChat({
   const [roleId, setRoleId] = useState(
     initialBlocked ? '' : available[0]?.roleId ?? ''
   );
-  const [directory, setDirectory] = useState('');
+  const [directory, setDirectory] = useState<string | undefined>(undefined);
+  const [permissionOverride, setPermissionOverride] = useState<ExecutionPermissionMode | null>(
+    null
+  );
+
+  useEffect(() => {
+    setPermissionOverride(null);
+  }, [roleId]);
+
+  const selectedRole = useMemo(
+    () => available.find((role) => role.roleId === roleId),
+    [available, roleId]
+  );
+  const selectedConfig = useMemo(
+    () => configs.find((item) => item.runtimeConfigId === selectedRole?.runtimeConfigId),
+    [configs, selectedRole?.runtimeConfigId]
+  );
+  const selectedRuntime = useMemo(
+    () =>
+      selectedConfig?.runtimeId
+        ? runtimes.find((item) => item.runtimeId === selectedConfig.runtimeId)
+        : undefined,
+    [runtimes, selectedConfig?.runtimeId]
+  );
+  const supportedModes = useMemo(
+    () => resolveSupportedPermissionModes(selectedRuntime),
+    [selectedRuntime]
+  );
+  const roleDefaultPermissionMode: ExecutionPermissionMode =
+    selectedRole?.permissionMode ?? 'full-access';
+  const effectivePermissionMode: ExecutionPermissionMode =
+    permissionOverride ?? roleDefaultPermissionMode;
 
   useEffect(() => {
     if (initialRoleId !== undefined && available.some((role) => role.roleId === initialRoleId)) {
@@ -157,16 +198,39 @@ export function NewChat({
           </div>
         ) : null}
 
-        <label className="field">
-          <span>初始项目目录（可选）</span>
-          <input
-            value={directory}
-            onChange={(event) => setDirectory(event.target.value)}
-            placeholder="留空则不关联项目目录"
-            spellCheck={false}
-          />
-          <small>只用于本聊天的项目上下文；已有聊天可在输入框提交 `/cd &lt;路径&gt;` 有序切换，执行前不会改变目录。</small>
-        </label>
+        <div className="new-chat__options" role="group" aria-label="初始工作区与权限设置">
+          <div className="new-chat__option-pills">
+            <WorkspaceDirectoryPicker
+              value={directory}
+              allowClear
+              disabled={busy || roleId === '' || available.length === 0}
+              busy={busy}
+              onSelect={(nextDir) => {
+                setDirectory(nextDir);
+              }}
+              onClear={() => setDirectory(undefined)}
+            />
+            <PermissionModeMenu
+              value={effectivePermissionMode}
+              isOverride={
+                permissionOverride !== null && permissionOverride !== roleDefaultPermissionMode
+              }
+              supportedModes={supportedModes}
+              disabled={busy || roleId === '' || available.length === 0}
+              busy={busy}
+              onSelect={(mode) => {
+                if (mode === null || mode === roleDefaultPermissionMode) {
+                  setPermissionOverride(null);
+                } else {
+                  setPermissionOverride(mode);
+                }
+              }}
+            />
+          </div>
+          <small className="new-chat__hint">
+            工作区目录与权限模式只作用于当前新建对话；创建后也可在输入框随时调整或输入 `/cd`、`/permission`。
+          </small>
+        </div>
 
         {submitError ? (
           <p className="form-error" role="alert">
@@ -182,7 +246,13 @@ export function NewChat({
             type="button"
             className="primary-button"
             disabled={busy || roleId === '' || available.length === 0}
-            onClick={() => void onCreate(roleId, directory.trim() || undefined)}
+            onClick={() =>
+              void onCreate(
+                roleId,
+                directory?.trim() || undefined,
+                permissionOverride !== null ? permissionOverride : undefined
+              )
+            }
           >
             {busy ? '正在创建…' : '创建聊天'}
           </button>

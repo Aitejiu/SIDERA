@@ -316,6 +316,7 @@ describe('workbenchLayoutPrefs', () => {
       frameStyle: 'islands',
       chatWidth: 'wide',
       sidebarGrouping: 'recent',
+      globalSidebarCollapsed: false,
       leftSidebarOpen: false,
       leftSidebarWidth: LEFT_SIDEBAR_WIDTH_MAX,
       rightPanelWidth: RIGHT_PANEL_WIDTH_MIN,
@@ -329,15 +330,15 @@ describe('workbenchLayoutPrefs', () => {
         viewportWidth: 1120,
         leftDocked: true,
         rightDocked: true,
-        preferredLeft: 380,
+        preferredLeft: 360,
         preferredRight: 560,
         frameStyle: 'flush'
       })
     ).toEqual({
-      leftWidth: 380,
-      rightWidth: 352,
-      maxLeft: 380,
-      maxRight: 352
+      leftWidth: 360,
+      rightWidth: 372,
+      maxLeft: 360,
+      maxRight: 372
     });
 
     expect(
@@ -345,15 +346,32 @@ describe('workbenchLayoutPrefs', () => {
         viewportWidth: 1120,
         leftDocked: true,
         rightDocked: true,
-        preferredLeft: 380,
+        preferredLeft: 360,
         preferredRight: 560,
         frameStyle: 'islands'
       })
     ).toEqual({
-      leftWidth: 380,
-      rightWidth: 332,
-      maxLeft: 380,
-      maxRight: 332
+      leftWidth: 360,
+      rightWidth: 352,
+      maxLeft: 360,
+      maxRight: 352
+    });
+
+    expect(
+      resolveEffectiveWorkbenchWidths({
+        viewportWidth: 1280,
+        globalRailWidth: 188,
+        leftDocked: true,
+        rightDocked: true,
+        preferredLeft: 360,
+        preferredRight: 560,
+        frameStyle: 'flush'
+      })
+    ).toEqual({
+      leftWidth: 360,
+      rightWidth: 344,
+      maxLeft: 360,
+      maxRight: 344
     });
 
     expect(
@@ -414,16 +432,17 @@ describe('workbenchLayoutPrefs', () => {
 });
 
 describe('WBX-1 three-column shell & unified agent sidebar', () => {
-  it('merges double-left sidebars into one unified WorkbenchSidebar while preserving 5-item nav semantics', async () => {
+  it('mounts dedicated global Sidebar alongside Chat-only WorkbenchSidebar with 5-item primary nav', async () => {
     render(<App />);
 
     await screen.findByText('重构三列工作台');
 
     expect(document.querySelector('.app-sidebar')).toBeNull();
     expect(document.querySelector('.chat-list')).toBeNull();
+    expect(document.querySelector('.global-sidebar')).toBeInTheDocument();
     expect(document.querySelector('.workbench-sidebar')).toBeInTheDocument();
 
-    const nav = screen.getByRole('navigation', { name: '工作台导航' });
+    const nav = screen.getByRole('navigation', { name: '主导航' });
     const navButtons = nav.querySelectorAll('button');
     expect(navButtons).toHaveLength(5);
     expect(within(nav).getByRole('button', { name: '对话' })).toHaveAttribute('aria-current', 'page');
@@ -455,15 +474,18 @@ describe('WBX-1 three-column shell & unified agent sidebar', () => {
       expect(api.createChat).toHaveBeenCalledWith({ roleId: reviewerRole.roleId })
     );
 
-    // Quick open role settings
+    // Quick open role settings -> non-chat page unmounts Chat-only WorkbenchSidebar cleanly
     await user.click(screen.getByRole('button', { name: '配置 架构设计师' }));
     await waitFor(() =>
       expect(window.location.pathname).toBe(`/roles/${architectRole.roleId}`)
     );
     expect(window.location.search).toBe('?view=settings');
+    expect(document.querySelector('.workbench-sidebar')).toBeNull();
+    expect(document.querySelector('.chat-left-mini-rail')).toBeNull();
 
-    // Search filter and clear
-    const search = screen.getByRole('searchbox', { name: '搜索智能体或对话' });
+    // Return to Chat tab before filtering sessions
+    await user.click(screen.getByRole('button', { name: '对话' }));
+    const search = await screen.findByRole('searchbox', { name: '搜索智能体或对话' });
     await user.type(search, '重构');
     expect(screen.getByText('重构三列工作台')).toBeVisible();
     expect(screen.queryByText('历史归档会话')).not.toBeInTheDocument();
@@ -478,7 +500,7 @@ describe('WBX-1 three-column shell & unified agent sidebar', () => {
     expect(screen.getByText('历史归档会话')).toBeVisible();
   });
 
-  it('triggers createChat from empty agent prompt row and supports collapse/expand via button & Cmd/Ctrl+B', async () => {
+  it('triggers createChat from empty agent prompt row and supports collapse/expand via mini-rail & Cmd/Ctrl+B', async () => {
     const user = userEvent.setup();
     render(<App />);
 
@@ -488,18 +510,22 @@ describe('WBX-1 three-column shell & unified agent sidebar', () => {
       expect(api.createChat).toHaveBeenCalledWith({ roleId: reviewerRole.roleId })
     );
 
-    // Collapse via button
-    await user.click(screen.getByRole('button', { name: '折叠左侧栏' }));
+    // Collapse Chat left rail via button -> swaps to 44px mini-rail
+    await user.click(screen.getByRole('button', { name: '收起会话侧栏' }));
     expect(document.querySelector('.workbench-sidebar')).toBeNull();
-    expect(screen.getByRole('button', { name: '展开左侧栏' })).toBeVisible();
+    expect(document.querySelector('.chat-left-mini-rail')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '展开会话侧栏' })).toBeVisible();
 
     // Expand via Ctrl+B
     fireEvent.keyDown(window, { key: 'b', ctrlKey: true });
     await waitFor(() => expect(document.querySelector('.workbench-sidebar')).toBeInTheDocument());
 
-    // Collapse via Meta+B
+    // Collapse via Meta+B -> mini-rail returns
     fireEvent.keyDown(window, { key: 'b', metaKey: true });
-    await waitFor(() => expect(document.querySelector('.workbench-sidebar')).toBeNull());
+    await waitFor(() => {
+      expect(document.querySelector('.workbench-sidebar')).toBeNull();
+      expect(document.querySelector('.chat-left-mini-rail')).toBeInTheDocument();
+    });
   });
 
   it('opens slide-out drawer on narrow (<960px) viewports, traps focus with Tab loop & focusin pull-back, and restores focus after Escape', async () => {
@@ -541,7 +567,7 @@ describe('WBX-1 three-column shell & unified agent sidebar', () => {
     stubMatchMedia({ dark: false, narrow: false, overlay: false });
     saveWorkbenchLayoutPrefs({
       ...DEFAULT_WORKBENCH_LAYOUT_PREFS,
-      leftSidebarWidth: 380,
+      leftSidebarWidth: 360,
       rightPanelWidth: 560
     });
     window.history.replaceState({}, '', `/chats/${chatAlpha.chatId}`);
@@ -552,30 +578,31 @@ describe('WBX-1 three-column shell & unified agent sidebar', () => {
     await screen.findByRole('button', { name: '工作区文件' });
     await user.click(screen.getByRole('button', { name: '工作区文件' }));
 
+    // 1440 - 188(global) - 8(chrome) - 360(left) - 380(center) = 504
     const rightSep = await screen.findByRole('separator', { name: '调整右侧工作区面板宽度' });
-    expect(rightSep).toHaveAttribute('aria-valuenow', '560');
-    expect(document.documentElement.style.getPropertyValue('--right-panel-width')).toBe('560px');
+    expect(rightSep).toHaveAttribute('aria-valuenow', '504');
+    expect(document.documentElement.style.getPropertyValue('--right-panel-width')).toBe('504px');
 
     // Keyboard stepping (inverted delta: ArrowLeft increases, ArrowRight decreases)
     rightSep.focus();
     await user.keyboard('{ArrowRight}');
-    expect(document.documentElement.style.getPropertyValue('--right-panel-width')).toBe('544px');
+    expect(document.documentElement.style.getPropertyValue('--right-panel-width')).toBe('488px');
 
     // Double-click resets right panel back to 324px default
     await user.dblClick(rightSep);
     expect(document.documentElement.style.getPropertyValue('--right-panel-width')).toBe('324px');
 
-    // Increase back to max preference, then shrink viewport to 1120px -> clamped to 352px (center >= 380px)
+    // Increase back to max preference at 1440px, then shrink viewport to 1120px -> clamps to 260px
     rightSep.focus();
     await user.keyboard('{End}');
-    expect(document.documentElement.style.getPropertyValue('--right-panel-width')).toBe('560px');
+    expect(document.documentElement.style.getPropertyValue('--right-panel-width')).toBe('504px');
 
     window.innerWidth = 1120;
     fireEvent(window, new Event('resize'));
     await waitFor(() =>
-      expect(document.documentElement.style.getPropertyValue('--right-panel-width')).toBe('352px')
+      expect(document.documentElement.style.getPropertyValue('--right-panel-width')).toBe('260px')
     );
-    expect(rightSep).toHaveAttribute('aria-valuemax', '352');
+    expect(rightSep).toHaveAttribute('aria-valuemax', '260');
   });
 
   it('reacts live to prefers-color-scheme changes when theme is system', async () => {

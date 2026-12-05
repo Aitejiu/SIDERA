@@ -9,6 +9,7 @@ import {
   KeyRound,
   MessageSquare,
   PanelLeftClose,
+  PanelLeftOpen,
   Pause,
   Plus,
   Search,
@@ -79,6 +80,170 @@ function shortDirectoryName(directory: string | undefined): string | null {
 
 function navButtonClass(active: boolean): string {
   return `workbench-nav__item${active ? ' is-active' : ''}`;
+}
+
+function resolveRoleRuntime(
+  role: RoleSummary | undefined,
+  configById: ReadonlyMap<string, RuntimeConfigSummary>,
+  runtimeById: ReadonlyMap<string, RuntimeInstallation>
+): RuntimeInstallation | undefined {
+  if (!role?.runtimeConfigId) return undefined;
+  const config = configById.get(role.runtimeConfigId);
+  if (!config?.runtimeId) return undefined;
+  return runtimeById.get(config.runtimeId);
+}
+
+function renderRoleRuntimeAvatar(
+  runtime: RuntimeInstallation | undefined,
+  size: number,
+  fallbackBoxSize?: number
+) {
+  if (runtime) {
+    return <RuntimeBrandIcon kind={runtime.kind} brand={runtime.brand} size={size} />;
+  }
+  const boxSize = fallbackBoxSize ?? size + 8;
+  return (
+    <span
+      className="workbench-agent-fallback-icon"
+      style={{ width: boxSize, height: boxSize }}
+      aria-hidden="true"
+    >
+      <Bot size={Math.max(12, size - 1)} />
+    </span>
+  );
+}
+
+export interface ChatLeftMiniRailProps {
+  readonly chats?: readonly ChatSummary[];
+  readonly activeChatId?: string | null;
+  readonly activeRoleId?: string | null;
+  readonly roles?: readonly RoleSummary[];
+  readonly configs?: readonly RuntimeConfigSummary[];
+  readonly runtimes?: readonly RuntimeInstallation[];
+  readonly onExpand: () => void;
+  readonly onNewChat?: () => void;
+  readonly onSelectChat?: (chat: ChatSummary) => void;
+  readonly onOpenRoleNewChat?: (roleId: string) => void;
+}
+
+export function ChatLeftMiniRail({
+  chats = [],
+  activeChatId = null,
+  activeRoleId = null,
+  roles = [],
+  configs = [],
+  runtimes = [],
+  onExpand,
+  onNewChat,
+  onSelectChat,
+  onOpenRoleNewChat
+}: ChatLeftMiniRailProps) {
+  const configById = useMemo(
+    () => new Map(configs.map((config) => [config.runtimeConfigId, config])),
+    [configs]
+  );
+  const runtimeById = useMemo(
+    () => new Map(runtimes.map((runtime) => [runtime.runtimeId, runtime])),
+    [runtimes]
+  );
+  const activeRoles = useMemo(() => roles.filter((role) => !role.archived), [roles]);
+
+  const roleChatStats = useMemo(() => {
+    const map = new Map<
+      string,
+      { readonly latestActive?: ChatSummary; readonly activeCount: number; readonly running: boolean }
+    >();
+    for (const chat of chats) {
+      if (chat.status === 'archived') continue;
+      const existing = map.get(chat.roleId);
+      const isRunning =
+        chat.currentExecutionState === 'running' ||
+        chat.currentExecutionState === 'waiting' ||
+        chat.currentExecutionState === 'preparing';
+      const newer =
+        existing?.latestActive === undefined ||
+        chat.updatedAt.localeCompare(existing.latestActive.updatedAt) > 0
+          ? chat
+          : existing.latestActive;
+      map.set(chat.roleId, {
+        latestActive: newer,
+        activeCount: (existing?.activeCount ?? 0) + 1,
+        running: Boolean(existing?.running || isRunning)
+      });
+    }
+    return map;
+  }, [chats]);
+
+  const activeChat = activeChatId ? chats.find((item) => item.chatId === activeChatId) : undefined;
+  const resolvedActiveRoleId = activeChat?.roleId ?? activeRoleId ?? null;
+
+  return (
+    <aside
+      id="chat-left-mini-rail"
+      className="chat-left-mini-rail"
+      aria-label="对话与智能体缩略栏"
+    >
+      <div className="chat-left-mini-rail__top">
+        <button
+          type="button"
+          className="chat-mini-rail__btn"
+          aria-label="展开会话侧栏"
+          title="展开会话侧栏 (⌘B)"
+          onClick={onExpand}
+        >
+          <PanelLeftOpen size={15} aria-hidden="true" />
+        </button>
+        {onNewChat ? (
+          <button
+            type="button"
+            className="chat-mini-rail__btn chat-mini-rail__btn--primary"
+            aria-label="新建对话"
+            title="新建对话"
+            onClick={onNewChat}
+          >
+            <Plus size={15} aria-hidden="true" />
+          </button>
+        ) : null}
+      </div>
+
+      {activeRoles.length > 0 ? (
+        <>
+          <div className="chat-mini-rail__divider" aria-hidden="true" />
+          <div className="chat-left-mini-rail__agents" role="group" aria-label="智能体快捷入口">
+            {activeRoles.map((role) => {
+              const stats = roleChatStats.get(role.roleId);
+              const activeCount = stats?.activeCount ?? 0;
+              const isSelected = resolvedActiveRoleId === role.roleId;
+              const runtime = resolveRoleRuntime(role, configById, runtimeById);
+              const label = `${role.name}（${activeCount} 个对话）`;
+              return (
+                <button
+                  key={role.roleId}
+                  type="button"
+                  className={`chat-mini-rail__agent${isSelected ? ' is-active' : ''}`}
+                  aria-label={label}
+                  aria-current={isSelected ? 'true' : undefined}
+                  title={label}
+                  onClick={() => {
+                    if (stats?.latestActive) {
+                      onSelectChat?.(stats.latestActive);
+                    } else {
+                      onOpenRoleNewChat?.(role.roleId);
+                    }
+                  }}
+                >
+                  {renderRoleRuntimeAvatar(runtime, 18, 22)}
+                  {stats?.running ? (
+                    <span className="chat-left-mini-rail__dot" aria-hidden="true" />
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
+        </>
+      ) : null}
+    </aside>
+  );
 }
 
 function getFocusableElements(container: HTMLElement): HTMLElement[] {
@@ -163,12 +328,8 @@ export function WorkbenchSidebar({
     [runtimes]
   );
 
-  const resolveRuntimeForRole = (role: RoleSummary | undefined): RuntimeInstallation | undefined => {
-    if (!role?.runtimeConfigId) return undefined;
-    const config = configById.get(role.runtimeConfigId);
-    if (!config?.runtimeId) return undefined;
-    return runtimeById.get(config.runtimeId);
-  };
+  const resolveRuntimeForRole = (role: RoleSummary | undefined): RuntimeInstallation | undefined =>
+    resolveRoleRuntime(role, configById, runtimeById);
 
   const activeRoles = useMemo(
     () => roles.filter((role) => !role.archived),
@@ -274,21 +435,8 @@ export function WorkbenchSidebar({
     }
   };
 
-  const renderRuntimeAvatar = (role: RoleSummary | undefined, size: number) => {
-    const runtime = resolveRuntimeForRole(role);
-    if (runtime) {
-      return <RuntimeBrandIcon kind={runtime.kind} brand={runtime.brand} size={size} />;
-    }
-    return (
-      <span
-        className="workbench-agent-fallback-icon"
-        style={{ width: size + 8, height: size + 8 }}
-        aria-hidden="true"
-      >
-        <Bot size={Math.max(12, size - 1)} />
-      </span>
-    );
-  };
+  const renderRuntimeAvatar = (role: RoleSummary | undefined, size: number) =>
+    renderRoleRuntimeAvatar(resolveRuntimeForRole(role), size);
 
   const renderChatRow = (chat: ChatSummary, role: RoleSummary | undefined, variant: 'tree' | 'recent') => {
     const isActive = chat.chatId === activeChatId;
@@ -360,20 +508,26 @@ export function WorkbenchSidebar({
       id="workbench-sidebar"
       tabIndex={isDrawer ? -1 : undefined}
       className={`workbench-sidebar${isDrawer ? ' workbench-sidebar--drawer' : ''}`}
-      aria-label={isDrawer ? '工作台导航与会话' : '主导航'}
+      aria-label={isDrawer ? '工作台导航与会话' : '对话与智能体列表'}
       {...(isDrawer ? { role: 'dialog', 'aria-modal': true } : {})}
       onKeyDown={handleAsideKeyDown}
     >
       <div className="workbench-sidebar__header">
-        <div className="workbench-sidebar__brand">
-          <span className="workbench-sidebar__mark" aria-hidden="true">
-            AW
-          </span>
-          <div className="workbench-sidebar__brand-text">
-            <strong className="workbench-sidebar__name">Agent Workbench</strong>
-            <span className="workbench-sidebar__status">本地工作台</span>
+        {isDrawer ? (
+          <div className="workbench-sidebar__brand">
+            <span className="workbench-sidebar__mark" aria-hidden="true">
+              AW
+            </span>
+            <div className="workbench-sidebar__brand-text">
+              <strong className="workbench-sidebar__name">Agent Workbench</strong>
+              <span className="workbench-sidebar__status">本地工作台</span>
+            </div>
           </div>
-        </div>
+        ) : (
+          <div className="workbench-sidebar__session-head">
+            <strong className="workbench-sidebar__section-title">对话</strong>
+          </div>
+        )}
         <div className="workbench-sidebar__header-actions">
           {onNewChat ? (
             <button
@@ -386,7 +540,7 @@ export function WorkbenchSidebar({
               <Plus size={14} aria-hidden="true" />
             </button>
           ) : null}
-          {onToggleAppearance ? (
+          {isDrawer && onToggleAppearance ? (
             <button
               ref={appearanceButtonRef}
               type="button"
@@ -405,8 +559,8 @@ export function WorkbenchSidebar({
             <button
               type="button"
               className="workbench-sidebar__icon-btn"
-              aria-label="折叠左侧栏"
-              title="折叠左侧栏 (⌘B)"
+              aria-label="收起会话侧栏"
+              title="收起会话侧栏 (⌘B)"
               onClick={onCollapse}
             >
               <PanelLeftClose size={14} aria-hidden="true" />
@@ -415,67 +569,69 @@ export function WorkbenchSidebar({
         </div>
       </div>
 
-      <nav className="workbench-nav" aria-label="工作台导航">
-        <button
-          type="button"
-          className={navButtonClass(chatsActive)}
-          aria-label="对话"
-          aria-current={chatsActive ? 'page' : undefined}
-          title="对话"
-          onClick={onOpenChats}
-        >
-          <MessageSquare size={13} aria-hidden="true" />
-          <span>对话</span>
-        </button>
+      {isDrawer ? (
+        <nav className="workbench-nav" aria-label="主导航">
+          <button
+            type="button"
+            className={navButtonClass(chatsActive)}
+            aria-label="对话"
+            aria-current={chatsActive ? 'page' : undefined}
+            title="对话"
+            onClick={onOpenChats}
+          >
+            <MessageSquare size={13} aria-hidden="true" />
+            <span>对话</span>
+          </button>
 
-        <button
-          type="button"
-          className={navButtonClass(active === 'roles')}
-          aria-label="智能体"
-          aria-current={active === 'roles' ? 'page' : undefined}
-          title="智能体"
-          onClick={onOpenRoles}
-        >
-          <Bot size={13} aria-hidden="true" />
-          <span>智能体</span>
-        </button>
+          <button
+            type="button"
+            className={navButtonClass(active === 'roles')}
+            aria-label="智能体"
+            aria-current={active === 'roles' ? 'page' : undefined}
+            title="智能体"
+            onClick={onOpenRoles}
+          >
+            <Bot size={13} aria-hidden="true" />
+            <span>智能体</span>
+          </button>
 
-        <button
-          type="button"
-          className={navButtonClass(runtimesActive)}
-          aria-label="运行时"
-          aria-current={runtimesActive ? 'page' : undefined}
-          title="运行时"
-          onClick={onOpenRuntimes}
-        >
-          <Cpu size={13} aria-hidden="true" />
-          <span>运行</span>
-        </button>
+          <button
+            type="button"
+            className={navButtonClass(runtimesActive)}
+            aria-label="运行时"
+            aria-current={runtimesActive ? 'page' : undefined}
+            title="运行时"
+            onClick={onOpenRuntimes}
+          >
+            <Cpu size={13} aria-hidden="true" />
+            <span>运行时</span>
+          </button>
 
-        <button
-          type="button"
-          className={navButtonClass(active === 'connections')}
-          aria-label="连接与凭据"
-          aria-current={active === 'connections' ? 'page' : undefined}
-          title="连接与凭据"
-          onClick={onOpenConnections}
-        >
-          <KeyRound size={13} aria-hidden="true" />
-          <span>凭据</span>
-        </button>
+          <button
+            type="button"
+            className={navButtonClass(active === 'connections')}
+            aria-label="连接与凭据"
+            aria-current={active === 'connections' ? 'page' : undefined}
+            title="连接与凭据"
+            onClick={onOpenConnections}
+          >
+            <KeyRound size={13} aria-hidden="true" />
+            <span>连接与凭据</span>
+          </button>
 
-        <button
-          type="button"
-          className={navButtonClass(active === 'skills')}
-          aria-label="技能库"
-          aria-current={active === 'skills' ? 'page' : undefined}
-          title="技能库"
-          onClick={onOpenSkills}
-        >
-          <Boxes size={13} aria-hidden="true" />
-          <span>技能</span>
-        </button>
-      </nav>
+          <button
+            type="button"
+            className={navButtonClass(active === 'skills')}
+            aria-label="技能库"
+            aria-current={active === 'skills' ? 'page' : undefined}
+            title="技能库"
+            onClick={onOpenSkills}
+          >
+            <Boxes size={13} aria-hidden="true" />
+            <span>技能库</span>
+          </button>
+        </nav>
+      ) : null}
 
       {showSessionTree ? (
         <>
@@ -704,9 +860,11 @@ export function WorkbenchSidebar({
         </>
       ) : null}
 
-      <footer className="workbench-sidebar__footer">
-        <span>仅监听本机回环地址</span>
-      </footer>
+      {isDrawer ? (
+        <footer className="workbench-sidebar__footer">
+          <span>仅监听本机回环地址</span>
+        </footer>
+      ) : null}
     </aside>
   );
 }

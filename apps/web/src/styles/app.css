@@ -1,10 +1,30 @@
 .app-shell {
   display: grid;
-  grid-template-columns: var(--left-sidebar-width, 264px) auto minmax(0, 1fr);
+  grid-template-columns: var(--global-sidebar-width, 188px) minmax(0, 1fr);
   height: 100dvh;
   min-height: 0;
   overflow: hidden;
   background: var(--app-shell);
+}
+
+.app-shell[data-global-sidebar="true"][data-chat-rail="expanded"] {
+  grid-template-columns:
+    var(--global-sidebar-width, 188px)
+    var(--left-sidebar-width, 256px)
+    auto
+    minmax(0, 1fr);
+}
+
+.app-shell[data-global-sidebar="true"][data-chat-rail="collapsed"] {
+  grid-template-columns: var(--global-sidebar-width, 188px) 44px minmax(0, 1fr);
+}
+
+.app-shell[data-global-sidebar="true"][data-chat-rail="none"] {
+  grid-template-columns: var(--global-sidebar-width, 188px) minmax(0, 1fr);
+}
+
+.app-shell[data-global-sidebar="false"] {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .app-sidebar {

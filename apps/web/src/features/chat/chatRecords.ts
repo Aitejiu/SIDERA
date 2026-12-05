@@ -4,9 +4,11 @@ import type {
   ChatLocalCommandHelpCommand,
   ChatLocalCommandResult,
   ChatRecord,
+  ExecutionContextUsage,
   ExecutionState,
   NativeSessionRef
 } from './types.js';
+import type { ActiveContextUsage } from './ContextUsageRing.js';
 import { buildExecutionTrace } from './trace.js';
 import type { ExecutionTrace } from './trace.js';
 
@@ -528,17 +530,119 @@ export function isValidContextBoundaryRecord(record: ChatRecord): boolean {
   return contextBoundaryEntry(record, record.chatId) !== undefined;
 }
 
-/**
- * Place only valid boundary rows against authoritative input.submitted
- * anchors. Missing anchors use a deterministic trailing fallback; turns are
- * never sorted or rewritten.
- */
-export function placeContextBoundaries(
-  turns: readonly { readonly input: ChatInput }[],
+export interface CompactedEntry {
+  readonly sequence: number;
+  readonly operationId: string;
+  readonly contextUsage?: ExecutionContextUsage;
+  readonly createdAt: string;
+}
+
+export interface CompactedPlacement {
+  readonly beforeInput: ReadonlyMap<string, readonly CompactedEntry[]>;
+  readonly trailing: readonly CompactedEntry[];
+  readonly count: number;
+}
+
+function readFiniteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function readContextUsage(value: unknown): ExecutionContextUsage | undefined {
+  const obj = plainObject(value);
+  if (obj === undefined) return undefined;
+  const rawTokens = readFiniteNumber(obj.contextTokens);
+  const rawWindow = readFiniteNumber(obj.contextWindow);
+  const contextTokens = rawTokens !== undefined && rawTokens >= 0 ? rawTokens : undefined;
+  const contextWindow = rawWindow !== undefined && rawWindow > 0 ? rawWindow : undefined;
+  if (contextTokens === undefined && contextWindow === undefined) return undefined;
+  return {
+    ...(contextTokens === undefined ? {} : { contextTokens }),
+    ...(contextWindow === undefined ? {} : { contextWindow })
+  };
+}
+
+export function compactedEntries(
   records: readonly ChatRecord[],
   chatId: string
-): ContextBoundaryPlacement {
-  const entries = contextBoundaryEntries(records, chatId);
+): readonly CompactedEntry[] {
+  const byOp = new Set<string>();
+  const out: CompactedEntry[] = [];
+  const ordered = [...records]
+    .filter((record) => record.chatId === chatId && record.kind === 'chat.compacted')
+    .sort((left, right) => left.sequence - right.sequence);
+  for (const record of ordered) {
+    const data = recordData(record);
+    const operationId = text(data.operationId);
+    if (operationId === '' || byOp.has(operationId)) continue;
+    byOp.add(operationId);
+    const usage = readContextUsage(data.contextUsage);
+    out.push({
+      sequence: record.sequence,
+      operationId,
+      ...(usage === undefined ? {} : { contextUsage: usage }),
+      createdAt: record.createdAt
+    });
+  }
+  return out;
+}
+
+/**
+ * Derive latest valid context window fill ratio for the active context generation.
+ * Resets after `chat.context_boundary`, and prefers `chat.compacted` telemetry over
+ * older usage rows within the same generation.
+ */
+export function activeContextUsageFromRecords(
+  records: readonly ChatRecord[],
+  chatId: string
+): ActiveContextUsage | null {
+  const ordered = [...records]
+    .filter((record) => record.chatId === chatId)
+    .sort((left, right) => left.sequence - right.sequence);
+  let knownWindow: number | undefined;
+  let activeUsage: ActiveContextUsage | null = null;
+  for (const record of ordered) {
+    if (record.kind === 'chat.context_boundary') {
+      knownWindow = undefined;
+      activeUsage = null;
+      continue;
+    }
+    const data = recordData(record);
+    if (record.kind === 'chat.compacted') {
+      const cu = readContextUsage(data.contextUsage);
+      const nextWindow = cu?.contextWindow ?? knownWindow;
+      if (cu?.contextWindow !== undefined) knownWindow = cu.contextWindow;
+      if (cu?.contextTokens !== undefined && nextWindow !== undefined && nextWindow > 0) {
+        activeUsage = { contextTokens: cu.contextTokens, contextWindow: nextWindow };
+      } else {
+        activeUsage = null;
+      }
+      continue;
+    }
+    if (record.kind === 'usage' || (record.kind === 'status' && data.usage !== undefined)) {
+      const direct = readContextUsage(data);
+      const nested = readContextUsage(data.usage);
+      const nextWindow = direct?.contextWindow ?? nested?.contextWindow ?? knownWindow;
+      if (direct?.contextWindow !== undefined || nested?.contextWindow !== undefined) {
+        knownWindow = direct?.contextWindow ?? nested?.contextWindow;
+      }
+      const nextTokens = direct?.contextTokens ?? nested?.contextTokens;
+      if (nextTokens !== undefined && nextWindow !== undefined && nextWindow > 0) {
+        activeUsage = { contextTokens: nextTokens, contextWindow: nextWindow };
+      }
+    }
+  }
+  return activeUsage;
+}
+
+function anchorInterstitialEntries<T extends { readonly sequence: number }>(
+  turns: readonly { readonly input: ChatInput }[],
+  records: readonly ChatRecord[],
+  chatId: string,
+  entries: readonly T[]
+): {
+  readonly beforeInput: ReadonlyMap<string, readonly T[]>;
+  readonly trailing: readonly T[];
+} {
   const anchors = new Map<string, number>();
   for (const record of records) {
     if (record.chatId !== chatId || record.kind !== 'input.submitted') continue;
@@ -550,13 +654,13 @@ export function placeContextBoundaries(
     }
   }
   if (!turns.every((turn) => anchors.has(turn.input.inputId))) {
-    return { beforeInput: new Map(), trailing: entries, count: entries.length };
+    return { beforeInput: new Map(), trailing: entries };
   }
-  const beforeInput = new Map<string, ContextBoundaryEntry[]>();
+  const beforeInput = new Map<string, T[]>();
   let cursor = 0;
   for (const turn of turns) {
     const anchor = anchors.get(turn.input.inputId)!;
-    const rows: ContextBoundaryEntry[] = [];
+    const rows: T[] = [];
     while (cursor < entries.length && entries[cursor]!.sequence < anchor) {
       rows.push(entries[cursor]!);
       cursor += 1;
@@ -565,9 +669,33 @@ export function placeContextBoundaries(
   }
   return {
     beforeInput,
-    trailing: entries.slice(cursor),
-    count: entries.length
+    trailing: entries.slice(cursor)
   };
+}
+
+/**
+ * Place only valid boundary rows against authoritative input.submitted
+ * anchors. Missing anchors use a deterministic trailing fallback; turns are
+ * never sorted or rewritten.
+ */
+export function placeContextBoundaries(
+  turns: readonly { readonly input: ChatInput }[],
+  records: readonly ChatRecord[],
+  chatId: string
+): ContextBoundaryPlacement {
+  const entries = contextBoundaryEntries(records, chatId);
+  const placed = anchorInterstitialEntries(turns, records, chatId, entries);
+  return { ...placed, count: entries.length };
+}
+
+export function placeCompactedEntries(
+  turns: readonly { readonly input: ChatInput }[],
+  records: readonly ChatRecord[],
+  chatId: string
+): CompactedPlacement {
+  const entries = compactedEntries(records, chatId);
+  const placed = anchorInterstitialEntries(turns, records, chatId, entries);
+  return { ...placed, count: entries.length };
 }
 
 /**
@@ -581,31 +709,7 @@ export function placeLocalCommands(
   chatId: string
 ): LocalCommandPlacement {
   const localCommands = localCommandEntries(records, chatId);
-  const anchors = new Map<string, number>();
-  for (const record of records) {
-    if (record.chatId !== chatId || record.kind !== 'input.submitted') continue;
-    const inputId = text(recordData(record).inputId);
-    if (inputId === '') continue;
-    const current = anchors.get(inputId);
-    if (current === undefined || record.sequence < current) {
-      anchors.set(inputId, record.sequence);
-    }
-  }
-  if (!turns.every((turn) => anchors.has(turn.input.inputId))) {
-    return { beforeInput: new Map(), trailing: localCommands };
-  }
-  const beforeInput = new Map<string, LocalCommandEntry[]>();
-  let cursor = 0;
-  for (const turn of turns) {
-    const anchor = anchors.get(turn.input.inputId)!;
-    const entries: LocalCommandEntry[] = [];
-    while (cursor < localCommands.length && localCommands[cursor]!.sequence < anchor) {
-      entries.push(localCommands[cursor]!);
-      cursor += 1;
-    }
-    if (entries.length > 0) beforeInput.set(turn.input.inputId, entries);
-  }
-  return { beforeInput, trailing: localCommands.slice(cursor) };
+  return anchorInterstitialEntries(turns, records, chatId, localCommands);
 }
 
 function byRuntimeOrder(left: ChatRecord, right: ChatRecord): number {

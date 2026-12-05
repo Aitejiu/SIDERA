@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Menu, MessageSquare, PanelLeftOpen, Plus, SlidersHorizontal } from 'lucide-react';
+import { Menu, MessageSquare, Plus, SlidersHorizontal } from 'lucide-react';
 
 import {
   RUNTIME_STATUS_CACHE_TTL_MS,
@@ -11,12 +11,16 @@ import {
 import { ChatWorkspace } from './features/chat/ChatWorkspace.js';
 import { NewChat } from './features/chat/NewChat.js';
 import { ObjectTabs } from './app/ObjectTabs.js';
-import { type SidebarSection } from './app/Sidebar.js';
-import { WorkbenchSidebar } from './app/WorkbenchSidebar.js';
+import { Sidebar, type SidebarSection } from './app/Sidebar.js';
+import { ChatLeftMiniRail, WorkbenchSidebar } from './app/WorkbenchSidebar.js';
 import { PaneResizeHandle } from './app/PaneResizeHandle.js';
 import { WorkbenchAppearancePopover } from './app/WorkbenchAppearancePopover.js';
 import {
+  CHAT_LEFT_MINI_RAIL_WIDTH,
+  CHAT_RIGHT_MINI_RAIL_WIDTH,
   DEFAULT_WORKBENCH_LAYOUT_PREFS,
+  GLOBAL_SIDEBAR_COLLAPSED_WIDTH,
+  GLOBAL_SIDEBAR_EXPANDED_WIDTH,
   LEFT_SIDEBAR_WIDTH_DEFAULT,
   LEFT_SIDEBAR_WIDTH_MIN,
   RIGHT_PANEL_WIDTH_DEFAULT,
@@ -47,6 +51,7 @@ import { clearObjectDrafts, hasAnyDrafts, hasObjectDrafts } from './app/objectDr
 import type {
   ChatSummary,
   CredentialSummary,
+  ExecutionPermissionMode,
   ResourceSummary,
   RoleSummary,
   RuntimeConfigSummary,
@@ -315,51 +320,21 @@ export function App() {
         mobileMenuBtnRef.current?.focus();
       }
     }
-  }, [isNarrowViewport, mobileSidebarOpen]);
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing) return;
-      if (
-        (event.metaKey || event.ctrlKey) &&
-        !event.altKey &&
-        !event.shiftKey &&
-        event.key.toLowerCase() === 'b'
-      ) {
-        const target = event.target as HTMLElement | null;
-        const modalDialog = target?.closest?.('[role="dialog"][aria-modal="true"]');
-        if (modalDialog) {
-          if (
-            isNarrowViewport &&
-            mobileSidebarOpen &&
-            modalDialog.classList.contains('workbench-sidebar--drawer')
-          ) {
-            event.preventDefault();
-            closeMobileDrawer(true);
-          }
-          return;
-        }
-        event.preventDefault();
-        if (isNarrowViewport) {
-          if (mobileSidebarOpen) {
-            closeMobileDrawer(true);
-          } else {
-            setMobileSidebarOpen(true);
-          }
-        } else {
-          updateLayoutPrefs({ leftSidebarOpen: !layoutPrefs.leftSidebarOpen });
-        }
+    return () => {
+      if (restoreMobileMenuFocusRef.current) {
+        restoreMobileMenuFocusRef.current = false;
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    closeMobileDrawer,
-    isNarrowViewport,
-    layoutPrefs.leftSidebarOpen,
-    mobileSidebarOpen,
-    updateLayoutPrefs
-  ]);
+  }, []);
+
+  useEffect(() => {
+    if (!mobileSidebarOpen && restoreMobileMenuFocusRef.current) {
+      restoreMobileMenuFocusRef.current = false;
+      if (isNarrowViewport) {
+        mobileMenuBtnRef.current?.focus();
+      }
+    }
+  }, [isNarrowViewport, mobileSidebarOpen]);
 
   const toggleAppearance = useCallback((trigger: HTMLButtonElement | null) => {
     activeAppearanceAnchorRef.current = trigger;
@@ -977,6 +952,17 @@ export function App() {
     setNewChatOpen(true);
   }, [go]);
 
+  const handleOpenRoleNewChat = useCallback(
+    (roleId: string) => {
+      setCreateError(null);
+      go('/chats', { kind: 'chat-list' });
+      setTabs((current) => ({ ...current, activeKey: null }));
+      setNewChatRoleId(roleId);
+      setNewChatOpen(true);
+    },
+    [go]
+  );
+
   const commitCreatedChat = useCallback(
     (chat: ChatSummary) => {
       setChats((current) => [
@@ -1174,11 +1160,19 @@ export function App() {
   }, []);
 
   const handleCreate = useCallback(
-    async (roleId: string, directory: string | undefined) => {
+    async (
+      roleId: string,
+      directory: string | undefined,
+      permissionMode?: ExecutionPermissionMode
+    ) => {
       setCreateBusy(true);
       setCreateError(null);
       try {
-        const chat = await chatApi.createChat({ roleId, ...(directory ? { directory } : {}) });
+        const chat = await chatApi.createChat({
+          roleId,
+          ...(directory ? { directory } : {}),
+          ...(permissionMode ? { permissionMode } : {})
+        });
         commitCreatedChat(chat);
       } catch (error) {
         setCreateError(error instanceof Error ? error.message : String(error));
@@ -1280,27 +1274,98 @@ export function App() {
                   : 'none';
 
   const isChatSection = route.kind === 'chat-list' || route.kind === 'chat';
-  const showDesktopSidebar = !isNarrowViewport && layoutPrefs.leftSidebarOpen;
-  const showUtilityBar = isNarrowViewport || !layoutPrefs.leftSidebarOpen;
+  const showGlobalSidebar = !isNarrowViewport;
+  const globalRailWidth = showGlobalSidebar
+    ? layoutPrefs.globalSidebarCollapsed
+      ? GLOBAL_SIDEBAR_COLLAPSED_WIDTH
+      : GLOBAL_SIDEBAR_EXPANDED_WIDTH
+    : 0;
+  const showDesktopChatSidebar =
+    !isNarrowViewport && isChatSection && layoutPrefs.leftSidebarOpen;
+  const showChatLeftMiniRail =
+    !isNarrowViewport && isChatSection && !layoutPrefs.leftSidebarOpen;
+  const showUtilityBar = isNarrowViewport;
   const rightDocked =
     isChatSection && !newChatOpen && activeChat !== undefined && chatRightDrawerDocked;
+  const rightMiniRailVisible =
+    !isNarrowViewport &&
+    isChatSection &&
+    !newChatOpen &&
+    activeChat !== undefined &&
+    !chatRightDrawerDocked &&
+    viewportWidth >= 1120;
+  const miniRailAllowance =
+    (showChatLeftMiniRail ? CHAT_LEFT_MINI_RAIL_WIDTH : 0) +
+    (rightMiniRailVisible ? CHAT_RIGHT_MINI_RAIL_WIDTH : 0);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) return;
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === 'b'
+      ) {
+        const target = event.target as HTMLElement | null;
+        const modalDialog = target?.closest?.('[role="dialog"][aria-modal="true"]');
+        if (modalDialog) {
+          if (
+            isNarrowViewport &&
+            mobileSidebarOpen &&
+            modalDialog.classList.contains('workbench-sidebar--drawer')
+          ) {
+            event.preventDefault();
+            closeMobileDrawer(true);
+          }
+          return;
+        }
+        event.preventDefault();
+        if (isNarrowViewport) {
+          if (mobileSidebarOpen) {
+            closeMobileDrawer(true);
+          } else {
+            setMobileSidebarOpen(true);
+          }
+        } else if (isChatSection) {
+          updateLayoutPrefs({ leftSidebarOpen: !layoutPrefs.leftSidebarOpen });
+        } else {
+          updateLayoutPrefs({ globalSidebarCollapsed: !layoutPrefs.globalSidebarCollapsed });
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    closeMobileDrawer,
+    isChatSection,
+    isNarrowViewport,
+    layoutPrefs.globalSidebarCollapsed,
+    layoutPrefs.leftSidebarOpen,
+    mobileSidebarOpen,
+    updateLayoutPrefs
+  ]);
 
   const effectiveWidths = useMemo(
     () =>
       resolveEffectiveWorkbenchWidths({
         viewportWidth,
-        leftDocked: showDesktopSidebar,
+        globalRailWidth,
+        miniRailAllowance,
+        leftDocked: showDesktopChatSidebar,
         rightDocked,
         preferredLeft: layoutPrefs.leftSidebarWidth,
         preferredRight: layoutPrefs.rightPanelWidth,
         frameStyle: layoutPrefs.frameStyle
       }),
     [
+      globalRailWidth,
       layoutPrefs.frameStyle,
       layoutPrefs.leftSidebarWidth,
       layoutPrefs.rightPanelWidth,
+      miniRailAllowance,
       rightDocked,
-      showDesktopSidebar,
+      showDesktopChatSidebar,
       viewportWidth
     ]
   );
@@ -1313,6 +1378,8 @@ export function App() {
     (nextWidth: number) => {
       const resolved = resolveEffectiveWorkbenchWidths({
         viewportWidth,
+        globalRailWidth,
+        miniRailAllowance,
         leftDocked: true,
         rightDocked,
         preferredLeft: Math.min(nextWidth, effectiveWidths.maxLeft),
@@ -1323,8 +1390,10 @@ export function App() {
     },
     [
       effectiveWidths.maxLeft,
+      globalRailWidth,
       layoutPrefs.frameStyle,
       layoutPrefs.rightPanelWidth,
+      miniRailAllowance,
       rightDocked,
       updateLayoutPrefs,
       viewportWidth
@@ -1339,7 +1408,9 @@ export function App() {
     (nextWidth: number) => {
       const resolved = resolveEffectiveWorkbenchWidths({
         viewportWidth,
-        leftDocked: showDesktopSidebar,
+        globalRailWidth,
+        miniRailAllowance,
+        leftDocked: showDesktopChatSidebar,
         rightDocked: true,
         preferredLeft: layoutPrefs.leftSidebarWidth,
         preferredRight: Math.min(nextWidth, effectiveWidths.maxRight),
@@ -1349,9 +1420,11 @@ export function App() {
     },
     [
       effectiveWidths.maxRight,
+      globalRailWidth,
       layoutPrefs.frameStyle,
       layoutPrefs.leftSidebarWidth,
-      showDesktopSidebar,
+      miniRailAllowance,
+      showDesktopChatSidebar,
       updateLayoutPrefs,
       viewportWidth
     ]
@@ -1754,7 +1827,7 @@ export function App() {
                 ? '交互终端'
                 : 'Agent Workbench';
 
-  const sidebarNode = (isDrawer: boolean) => (
+  const chatSidebarNode = (isDrawer: boolean) => (
     <WorkbenchSidebar
       active={sidebarActive}
       chats={chats}
@@ -1790,30 +1863,73 @@ export function App() {
       appearanceOpen={appearanceOpen}
       appearanceButtonRef={sidebarAppearanceBtnRef}
       isDrawer={isDrawer}
+      showSessionTree={isChatSection}
     />
   );
+
+  const chatRailMode = !showGlobalSidebar || !isChatSection
+    ? 'none'
+    : showDesktopChatSidebar
+      ? 'expanded'
+      : 'collapsed';
 
   return (
     <div
       className="app-shell"
-      data-sidebar-open={showDesktopSidebar ? 'true' : 'false'}
+      data-global-sidebar={showGlobalSidebar ? 'true' : 'false'}
+      data-global-collapsed={layoutPrefs.globalSidebarCollapsed ? 'true' : 'false'}
+      data-chat-rail={chatRailMode}
+      data-sidebar-open={showDesktopChatSidebar ? 'true' : 'false'}
       data-frame-style={layoutPrefs.frameStyle}
     >
-      {showDesktopSidebar ? (
+      {showGlobalSidebar ? (
+        <Sidebar
+          active={sidebarActive}
+          collapsed={layoutPrefs.globalSidebarCollapsed}
+          onToggleCollapsed={() =>
+            updateLayoutPrefs({
+              globalSidebarCollapsed: !layoutPrefs.globalSidebarCollapsed
+            })
+          }
+          onOpenChats={handleOpenChats}
+          onOpenRoles={handleOpenRoles}
+          onOpenSkills={handleOpenSkills}
+          onOpenRuntimes={handleOpenRuntimes}
+          onOpenConnections={handleOpenConnections}
+          onToggleAppearance={() => toggleAppearance(sidebarAppearanceBtnRef.current)}
+          appearanceOpen={appearanceOpen}
+          appearanceButtonRef={sidebarAppearanceBtnRef}
+        />
+      ) : null}
+
+      {showDesktopChatSidebar ? (
         <>
-          {sidebarNode(false)}
+          {chatSidebarNode(false)}
           <PaneResizeHandle
             orientation="vertical"
             value={effectiveWidths.leftWidth}
             min={LEFT_SIDEBAR_WIDTH_MIN}
             max={effectiveWidths.maxLeft}
             defaultValue={LEFT_SIDEBAR_WIDTH_DEFAULT}
-            label="调整左侧栏宽度"
+            label="调整会话侧栏宽度"
             controlsId="workbench-sidebar"
             onChange={handleLeftWidthChange}
             onReset={handleLeftWidthReset}
           />
         </>
+      ) : showChatLeftMiniRail ? (
+        <ChatLeftMiniRail
+          chats={chats}
+          activeChatId={route.kind === 'chat' ? route.id : null}
+          activeRoleId={newChatOpen ? (newChatRoleId ?? null) : (activeChat?.roleId ?? null)}
+          roles={roles}
+          configs={configs}
+          runtimes={runtimes}
+          onExpand={() => updateLayoutPrefs({ leftSidebarOpen: true })}
+          onNewChat={handleNewChat}
+          onSelectChat={handleSelectChat}
+          onOpenRoleNewChat={handleOpenRoleNewChat}
+        />
       ) : null}
 
       {isNarrowViewport && mobileSidebarOpen ? (
@@ -1823,7 +1939,7 @@ export function App() {
             aria-hidden="true"
             onClick={() => closeMobileDrawer(true)}
           />
-          {sidebarNode(true)}
+          {chatSidebarNode(true)}
         </>
       ) : null}
 
@@ -1834,28 +1950,16 @@ export function App() {
         {showUtilityBar ? (
           <div className="workspace-utility-bar">
             <div className="workspace-utility-bar__left">
-              {isNarrowViewport ? (
-                <button
-                  ref={mobileMenuBtnRef}
-                  type="button"
-                  className="workbench-sidebar__icon-btn"
-                  aria-label="打开工作台侧栏"
-                  aria-expanded={mobileSidebarOpen}
-                  onClick={() => setMobileSidebarOpen(true)}
-                >
-                  <Menu size={15} aria-hidden="true" />
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="workbench-sidebar__icon-btn"
-                  aria-label="展开左侧栏"
-                  title="展开左侧栏 (⌘B)"
-                  onClick={() => updateLayoutPrefs({ leftSidebarOpen: true })}
-                >
-                  <PanelLeftOpen size={15} aria-hidden="true" />
-                </button>
-              )}
+              <button
+                ref={mobileMenuBtnRef}
+                type="button"
+                className="workbench-sidebar__icon-btn"
+                aria-label="打开工作台侧栏"
+                aria-expanded={mobileSidebarOpen}
+                onClick={() => setMobileSidebarOpen(true)}
+              >
+                <Menu size={15} aria-hidden="true" />
+              </button>
               <span className="workspace-utility-bar__title">{sectionTitle}</span>
             </div>
             <div className="workspace-utility-bar__right">

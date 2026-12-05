@@ -8,6 +8,18 @@ export interface ThinkingSelection {
   readonly variant: string;
 }
 
+export type ExecutionPermissionMode =
+  | 'full-access'
+  | 'auto'
+  | 'accept-edits'
+  | 'plan'
+  | 'inherit';
+
+export interface ExecutionContextUsage {
+  readonly contextTokens?: number;
+  readonly contextWindow?: number;
+}
+
 export type ExecutionState =
   | 'preparing'
   | 'waiting'
@@ -70,6 +82,7 @@ export interface ChatSummary {
   readonly settings: {
     readonly model?: ModelSelection;
     readonly thinking?: ThinkingSelection;
+    readonly permissionMode?: ExecutionPermissionMode;
   };
   readonly revision: number;
   readonly currentInputId?: string;
@@ -78,6 +91,21 @@ export interface ChatSummary {
   readonly nativeSessionRef?: NativeSessionRef;
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+export interface ChatCompactReceipt {
+  readonly operationId: string;
+  readonly chatId: string;
+  readonly status: 'completed' | 'unconfirmed';
+  readonly reasonCode?: string;
+  readonly nativeSessionRef: NativeSessionRef;
+  readonly contextUsage?: ExecutionContextUsage;
+}
+
+export interface ChatCompactedRecordData {
+  readonly operationId: string;
+  readonly nativeSessionRef: NativeSessionRef;
+  readonly contextUsage?: ExecutionContextUsage;
 }
 
 export type ChatTurnSnapshotFileStatus = 'added' | 'deleted' | 'modified';
@@ -178,6 +206,19 @@ export interface ChatDirectorySuggestions {
   readonly scope: 'authorized-roots';
   readonly suggestions: readonly ChatDirectorySuggestion[];
   readonly truncated: boolean;
+}
+
+export interface WorkspaceDirectoryItem {
+  readonly name: string;
+  readonly path: string;
+}
+
+export interface WorkspaceDirectoriesBrowseResult {
+  readonly authorized: boolean;
+  readonly currentPath: string | null;
+  readonly parentPath: string | null;
+  readonly roots: readonly WorkspaceDirectoryItem[];
+  readonly directories: readonly WorkspaceDirectoryItem[];
 }
 
 export interface ChatInput {
@@ -328,6 +369,7 @@ export interface RoleSummary {
   readonly runtimeConfigId?: string;
   readonly model?: ModelSelection;
   readonly thinking?: ThinkingSelection;
+  readonly permissionMode?: ExecutionPermissionMode;
   readonly resources: readonly ResourceRef[];
   readonly missing: readonly string[];
   readonly runnable: boolean;
@@ -340,6 +382,7 @@ export interface RoleDraft {
   readonly runtimeConfigId?: string | null;
   readonly model?: ModelSelection | null;
   readonly thinking?: ThinkingSelection | null;
+  readonly permissionMode?: ExecutionPermissionMode | null;
   readonly resources?: readonly ResourceRef[];
 }
 
@@ -385,6 +428,7 @@ export interface ResolvedExecutionAssignment {
   readonly settings: {
     readonly model?: ModelSelection;
     readonly thinking?: ThinkingSelection;
+    readonly permissionMode?: ExecutionPermissionMode;
     readonly authSource?: 'native_current' | 'workbench_credential';
     readonly credentialIds?: readonly string[];
   };

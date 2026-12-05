@@ -49,8 +49,16 @@ import {
 import type {
   ChatDirectorySuggestion,
   ChatProjectContext,
-  ChatProjectRef
+  ChatProjectRef,
+  ExecutionPermissionMode
 } from './types.js';
+import { ContextUsageRing, type ActiveContextUsage } from './ContextUsageRing.js';
+import {
+  PermissionModeMenu,
+  parsePermissionSlashCommand,
+  permissionModeLabel
+} from './PermissionModeMenu.js';
+import { WorkspaceDirectoryPicker } from './WorkspaceDirectoryPicker.js';
 
 interface ChatComposerProps {
   readonly chatId?: string;
@@ -69,6 +77,21 @@ interface ChatComposerProps {
   readonly modelSummaryLabel?: string;
   readonly onOpenSettings?: () => void;
   readonly onStartNewChat?: () => void;
+  readonly workspaceDirectory?: string;
+  readonly directorySwitchBlockedReason?: string | null;
+  readonly onSelectDirectory?: (directory: string) => Promise<boolean | void> | boolean | void;
+  readonly permissionMode?: ExecutionPermissionMode;
+  readonly permissionModeIsOverride?: boolean;
+  readonly permissionSupportedModes?: ReadonlySet<ExecutionPermissionMode> | null;
+  readonly permissionBusy?: boolean;
+  readonly permissionDisabledReason?: string | null;
+  readonly onChangePermissionMode?: (mode: ExecutionPermissionMode | null) => Promise<void> | void;
+  readonly contextUsage?: ActiveContextUsage | null;
+  readonly manualCompactionSupported?: boolean;
+  readonly manualCompactionDisabledReason?: string | null;
+  readonly compacting?: boolean;
+  readonly compactionError?: string | null;
+  readonly onCompactContext?: () => Promise<void> | void;
   readonly externalTextareaRef?: RefObject<HTMLTextAreaElement | null>;
   readonly directorySuggestions?: readonly ChatDirectorySuggestion[];
   readonly directorySuggestionsState?: 'idle' | 'loading' | 'ready' | 'error';
@@ -194,6 +217,21 @@ export function ChatComposer({
   modelSummaryLabel,
   onOpenSettings,
   onStartNewChat,
+  workspaceDirectory,
+  directorySwitchBlockedReason = null,
+  onSelectDirectory,
+  permissionMode,
+  permissionModeIsOverride = false,
+  permissionSupportedModes = null,
+  permissionBusy = false,
+  permissionDisabledReason = null,
+  onChangePermissionMode,
+  contextUsage = null,
+  manualCompactionSupported = false,
+  manualCompactionDisabledReason = null,
+  compacting = false,
+  compactionError = null,
+  onCompactContext,
   externalTextareaRef,
   directorySuggestions = [],
   directorySuggestionsState = 'idle',
@@ -261,10 +299,18 @@ export function ChatComposer({
   const [refStart, setRefStart] = useState('');
   const [refEnd, setRefEnd] = useState('');
   const [refsError, setRefsError] = useState<string | null>(null);
+  const [permissionOpenSignal, setPermissionOpenSignal] = useState(0);
+  const [commandFeedback, setCommandFeedback] = useState<string | null>(null);
   const trimmed = value.trim();
   const directoryIntent = parseDirectoryCommandInput(value);
   const localIntent = parseLocalCommandInput(value);
   const localCommand = localIntent.kind === 'local' ? localIntent.command : null;
+  const permissionSlash = useMemo(
+    () => (disabled ? null : parsePermissionSlashCommand(value)),
+    [disabled, value]
+  );
+  const isCompactSlash = !disabled && trimmed.toLowerCase() === '/compact';
+  const specialSlash = permissionSlash !== null || isCompactSlash;
   const typedSkillInvocation = useMemo(
     () =>
       activeSkill === null
@@ -272,7 +318,8 @@ export function ChatComposer({
         : null,
     [activeSkill, mountedSkills, value]
   );
-  const commandLike = localIntent.kind === 'unknown' && typedSkillInvocation === null;
+  const commandLike =
+    localIntent.kind === 'unknown' && typedSkillInvocation === null && !specialSlash;
   const suggestionPrefix = directorySuggestionPrefix(value);
   const slashQuery = disabled ? null : extractSlashMenuQuery(value);
   const allSlashItems = useMemo(
@@ -280,9 +327,11 @@ export function ChatComposer({
       buildSlashCommandItems({
         hasSettings: onOpenSettings !== undefined,
         hasNewChat: onStartNewChat !== undefined,
+        hasPermission: onChangePermissionMode !== undefined,
+        hasCompact: onCompactContext !== undefined,
         mountedSkills
       }),
-    [mountedSkills, onOpenSettings, onStartNewChat]
+    [mountedSkills, onChangePermissionMode, onCompactContext, onOpenSettings, onStartNewChat]
   );
   const slashOptions = useMemo(
     () => filterSlashCommands(allSlashItems, slashQuery),
@@ -345,15 +394,17 @@ export function ChatComposer({
   const canSend =
     localCommand !== null
       ? canSendLocal
-      : baseSendable &&
-        !skillBlocked &&
-        (directoryIntent.kind === 'invalid'
-          ? false
-          : validDirectoryCommand
-            ? !directoryConflict
-            : commandLike
-              ? false
-              : hasSendPayload);
+      : specialSlash
+        ? !disabled && !sending && !compacting && blockedReason === null
+        : baseSendable &&
+          !skillBlocked &&
+          (directoryIntent.kind === 'invalid'
+            ? false
+            : validDirectoryCommand
+              ? !directoryConflict
+              : commandLike
+                ? false
+                : hasSendPayload);
   const canSendOrdinary =
     baseSendable &&
     !skillBlocked &&
@@ -484,6 +535,7 @@ export function ChatComposer({
   const handleValueChange = (next: string, nextCursor = next.length) => {
     onChange(next);
     setCursorOffset(nextCursor);
+    setCommandFeedback(null);
     setActiveSuggestion(-1);
     setActiveSlashIndex(0);
     setSlashDismissed(false);
@@ -536,6 +588,33 @@ export function ChatComposer({
       onChange('');
       setCursorOffset(0);
       onOpenSettings?.();
+      return;
+    }
+
+    if (item.commandId === 'permission') {
+      onChange('');
+      setCursorOffset(0);
+      setCommandFeedback(null);
+      if (permissionDisabledReason !== null) {
+        setCommandFeedback(permissionDisabledReason);
+      } else {
+        setPermissionOpenSignal((n) => n + 1);
+      }
+      return;
+    }
+
+    if (item.commandId === 'compact') {
+      onChange('');
+      setCursorOffset(0);
+      setCommandFeedback(null);
+      if (!manualCompactionSupported) {
+        setCommandFeedback('当前运行时不支持手动压缩上下文。');
+      } else if (manualCompactionDisabledReason !== null) {
+        setCommandFeedback(manualCompactionDisabledReason);
+      } else {
+        void onCompactContext?.();
+      }
+      textareaRef.current?.focus();
       return;
     }
 
@@ -646,7 +725,61 @@ export function ChatComposer({
   };
 
   const submit = async () => {
-    if (!canSend || (localCommand === null && skillBlocked)) return;
+    if (!canSend || (localCommand === null && !specialSlash && skillBlocked)) return;
+    if (isCompactSlash) {
+      if (!manualCompactionSupported) {
+        setCommandFeedback('当前运行时不支持手动压缩上下文。');
+        return;
+      }
+      if (manualCompactionDisabledReason !== null) {
+        setCommandFeedback(manualCompactionDisabledReason);
+        return;
+      }
+      onChange('');
+      setCursorOffset(0);
+      setCommandFeedback(null);
+      await onCompactContext?.();
+      textareaRef.current?.focus();
+      return;
+    }
+    if (permissionSlash !== null) {
+      if (permissionSlash.kind === 'menu') {
+        onChange('');
+        setCursorOffset(0);
+        setCommandFeedback(null);
+        if (permissionDisabledReason !== null) {
+          setCommandFeedback(permissionDisabledReason);
+        } else {
+          setPermissionOpenSignal((n) => n + 1);
+        }
+        return;
+      }
+      if (permissionSlash.kind === 'invalid') {
+        setCommandFeedback(
+          `未知权限模式「${permissionSlash.raw}」，可选：full-access、auto、accept-edits、plan、inherit。`
+        );
+        return;
+      }
+      if (permissionDisabledReason !== null) {
+        setCommandFeedback(permissionDisabledReason);
+        return;
+      }
+      if (
+        permissionSupportedModes !== null &&
+        !permissionSupportedModes.has(permissionSlash.mode)
+      ) {
+        setCommandFeedback(
+          `当前运行时不支持「${permissionModeLabel(permissionSlash.mode)}」权限模式。`
+        );
+        return;
+      }
+      onChange('');
+      setCursorOffset(0);
+      setCommandFeedback(null);
+      await onChangePermissionMode?.(permissionSlash.mode);
+      textareaRef.current?.focus();
+      return;
+    }
     const outgoing = resolveOutgoingText();
     try {
       const ok = await onSend(outgoing, projectRefs);
@@ -865,9 +998,9 @@ export function ChatComposer({
 
   return (
     <div className="composer-region">
-      {error ? (
+      {error || compactionError || commandFeedback ? (
         <p className="composer-error" role="alert">
-          {error}
+          {commandFeedback ?? compactionError ?? error}
         </p>
       ) : null}
       {blockedReason ? (
@@ -1320,7 +1453,7 @@ export function ChatComposer({
               ? '此聊天已归档，不能继续发送。'
               : activeSkill !== null
                 ? `使用 /${activeSkill} 描述任务，或直接回车执行…`
-                : `给 ${roleName} 发消息…`
+                : `给 ${roleName} 发消息（/ 调用命令或技能，@ 引用工作区文件）`
           }
           rows={1}
           spellCheck={false}
@@ -1426,38 +1559,6 @@ export function ChatComposer({
             </button>
             <button
               type="button"
-              className={`composer__ref-toggle${slashMenuOpen ? ' is-active' : ''}`}
-              aria-label="斜杠命令"
-              aria-expanded={slashMenuOpen}
-              title={
-                value !== '' && slashQuery === null
-                  ? '草稿为空时可快捷打开斜杠命令；也可在空行首输入 /'
-                  : '打开 / 斜杠命令与已挂载技能菜单'
-              }
-              disabled={disabled || (value !== '' && slashQuery === null)}
-              onClick={() => {
-                if (value !== '' && slashQuery === null) {
-                  return;
-                }
-                if (value === '') {
-                  handleValueChange('/');
-                  setSlashDismissed(false);
-                } else if (value === '/') {
-                  handleValueChange('');
-                  setSlashDismissed(false);
-                } else if (slashMenuOpen) {
-                  setSlashDismissed(true);
-                } else {
-                  setSlashDismissed(false);
-                  setActiveSlashIndex(0);
-                }
-                textareaRef.current?.focus();
-              }}
-            >
-              <span>/ 命令</span>
-            </button>
-            <button
-              type="button"
               className="composer__ref-toggle"
               aria-expanded={refsOpen}
               aria-label="引用项目文件"
@@ -1475,6 +1576,28 @@ export function ChatComposer({
               <Plus size={13} aria-hidden="true" />
               <span>项目引用</span>
             </button>
+            {onSelectDirectory !== undefined ? (
+              <WorkspaceDirectoryPicker
+                value={workspaceDirectory}
+                disabled={disabled}
+                blockedReason={directorySwitchBlockedReason}
+                busy={sending || compacting}
+                onSelect={onSelectDirectory}
+              />
+            ) : null}
+            {onChangePermissionMode !== undefined && permissionMode !== undefined ? (
+              <PermissionModeMenu
+                value={permissionMode}
+                isOverride={permissionModeIsOverride}
+                supportedModes={permissionSupportedModes}
+                disabled={disabled}
+                disabledReason={permissionDisabledReason}
+                busy={permissionBusy || compacting}
+                externalOpenSignal={permissionOpenSignal}
+                onSelect={onChangePermissionMode}
+                onReturnFocus={() => textareaRef.current?.focus()}
+              />
+            ) : null}
             {onOpenSettings ? (
               <button
                 type="button"
@@ -1488,18 +1611,30 @@ export function ChatComposer({
               </button>
             ) : null}
             <span className="composer__hint">
-              {running
-                ? '当前轮进行中；发送会进入真实队列。'
-                : !attachmentsReady
-                  ? '附件尚未暂存完成；可先停止当前轮，不会阻止 Stop。'
-                  : activeSkill !== null && trimmed === ''
-                    ? `直接 Enter 执行 /${activeSkill}，或补充任务说明`
-                    : trimmed === '' && (projectRefs.length > 0 || attachments.length > 0)
-                      ? '仅发送所选内容，不附加消息正文。'
-                      : 'Enter 发送 · Shift+Enter 换行'}
+              {compacting
+                ? '正在压缩上下文…'
+                : running
+                  ? '当前轮进行中；发送会进入真实队列。'
+                  : !attachmentsReady
+                    ? '附件尚未暂存完成；可先停止当前轮，不会阻止 Stop。'
+                    : activeSkill !== null && trimmed === ''
+                      ? `直接 Enter 执行 /${activeSkill}，或补充任务说明`
+                      : trimmed === '' && (projectRefs.length > 0 || attachments.length > 0)
+                        ? '仅发送所选内容，不附加消息正文。'
+                        : 'Enter 发送 · Shift+Enter 换行'}
             </span>
           </div>
           <div className="composer__actions">
+            {onCompactContext !== undefined ? (
+              <ContextUsageRing
+                contextUsage={contextUsage}
+                manualCompactionSupported={manualCompactionSupported}
+                manualCompactionDisabledReason={manualCompactionDisabledReason}
+                compacting={compacting}
+                error={compactionError}
+                onCompact={onCompactContext}
+              />
+            ) : null}
             {interruptEligible ? (
               <button
                 type="button"

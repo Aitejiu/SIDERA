@@ -95,11 +95,17 @@ export function WorkbenchAppearancePopover({
       return;
     }
     const maxLeft = Math.max(POPOVER_MARGIN, window.innerWidth - POPOVER_WIDTH - POPOVER_MARGIN);
-    const left = Math.min(maxLeft, Math.max(POPOVER_MARGIN, rect.left));
+    const anchorNearBottom = rect.bottom + 360 > window.innerHeight;
+    const left =
+      anchorNearBottom && rect.right + POPOVER_WIDTH + POPOVER_MARGIN <= window.innerWidth
+        ? Math.min(maxLeft, Math.max(POPOVER_MARGIN, rect.right + 8))
+        : Math.min(maxLeft, Math.max(POPOVER_MARGIN, rect.left));
     const maxTop = Math.max(POPOVER_MARGIN, window.innerHeight - 380);
-    const top = Math.min(maxTop, rect.bottom + 6);
+    const top = anchorNearBottom
+      ? Math.max(POPOVER_MARGIN, window.innerHeight - 380)
+      : Math.min(maxTop, rect.bottom + 6);
     setCoords({ top, left });
-  }, [anchorRef, open, prefs.leftSidebarOpen]);
+  }, [anchorRef, open, prefs.globalSidebarCollapsed, prefs.leftSidebarOpen]);
 
   useEffect(() => {
     if (!open) return;
