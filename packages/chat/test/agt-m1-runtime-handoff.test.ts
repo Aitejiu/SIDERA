@@ -430,7 +430,7 @@ describe('AGT-M1 cross-runtime handoff, retry ledger and self-heal', () => {
     await f.send('first question');
     f.setRoleARuntime(RUNTIME_B);
 
-    await f.send('second question');
+    const second = await f.send('second question');
     const handoffCall = f.calls[1]!;
     expect(handoffCall.runtimeId).toBe(RUNTIME_B);
     expect(handoffCall.nativeSessionRef).toBeUndefined();
@@ -448,7 +448,8 @@ describe('AGT-M1 cross-runtime handoff, retry ledger and self-heal', () => {
     expect(handoffRecord?.data).toMatchObject({
       reason: 'runtime_switched',
       fromRuntimeId: RUNTIME_A,
-      toRuntimeId: RUNTIME_B
+      toRuntimeId: RUNTIME_B,
+      inputId: second.input.inputId
     });
 
     await f.send('third question');
@@ -507,6 +508,8 @@ describe('AGT-M1 cross-runtime handoff, retry ledger and self-heal', () => {
   });
 
   it.each([
+    'session_not_found',
+    'session_directory_mismatch',
     'session_resume_not_found',
     'session_unavailable',
     'oar_resume_cwd_unsupported',
@@ -544,7 +547,11 @@ describe('AGT-M1 cross-runtime handoff, retry ledger and self-heal', () => {
     const records = await f.service.records(f.chat.chatId);
     expect(
       records.records.find((record) => record.kind === 'chat.runtime_handoff')?.data
-    ).toMatchObject({ reason: 'session_lost', originalReasonCode: reasonCode });
+    ).toMatchObject({
+      reason: 'session_lost',
+      originalReasonCode: reasonCode,
+      inputId: second.input.inputId
+    });
   });
 
   it('consumes a pending handoff exactly once when an unknown start later succeeds', async () => {

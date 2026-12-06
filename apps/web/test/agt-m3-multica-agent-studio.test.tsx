@@ -6,6 +6,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiError } from '../src/shared/api/client.js';
+import { placeRuntimeHandoffs } from '../src/features/chat/chatRecords.js';
 import type {
   ChatRecord,
   ResourceSummary,
@@ -957,6 +958,7 @@ describe('RoleMcpTab memory ownership', () => {
 describe('UX-R2 polish regressions', () => {
   it('keeps NewAgentDialog open when Escape closes only the avatar picker', async () => {
     const user = userEvent.setup();
+    const onClose = vi.fn();
     render(
       <NewAgentDialog
         runtimes={[openCodeRuntime]}
@@ -965,7 +967,7 @@ describe('UX-R2 polish regressions', () => {
         discoveryLoading={false}
         discoveryError={null}
         credentials={[]}
-        onClose={() => undefined}
+        onClose={onClose}
         onCreated={() => undefined}
         onRefreshDiscovery={() => undefined}
         onRuntimeRegistered={() => undefined}
@@ -978,6 +980,7 @@ describe('UX-R2 polish regressions', () => {
     await user.click(screen.getByRole('button', { name: '选择头像' }));
     expect(screen.getByRole('dialog', { name: '选择智能体头像' })).toBeVisible();
     await user.keyboard('{Escape}');
+    expect(onClose).not.toHaveBeenCalled();
     expect(screen.queryByRole('dialog', { name: '选择智能体头像' })).not.toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '新建智能体' })).toBeVisible();
     expect(screen.getByRole('button', { name: '选择头像' })).toHaveFocus();
@@ -1013,9 +1016,9 @@ describe('UX-R2 polish regressions', () => {
     render(
       <HostSkillsImportDialog onClose={() => undefined} onImported={() => undefined} />
     );
-    expect(await screen.findByText(/缺少 SKILL\.md 文件/)).toBeVisible();
+    expect(await screen.findByText(/缺少 SKILL\.md 入口文件/)).toBeVisible();
     expect(
-      screen.getByText(/包含外部符号链接，出于安全限制未导入/)
+      screen.getByText(/技能目录内含软链接/)
     ).toBeVisible();
     expect(screen.queryByText('missing_skill_md')).not.toBeInTheDocument();
   });
@@ -1054,11 +1057,66 @@ describe('ChatTrajectoryView runtime handoff divider', () => {
   });
 
   it('explains a lost native session without an alarm box', async () => {
-    renderTrajectory([handoffRecord('native_session_lost')]);
+    renderTrajectory([handoffRecord('session_lost')]);
     expect(
       await screen.findByText(
         '原 CLI 会话缓存已过期，已从工作台历史自动恢复上下文'
       )
     ).toBeVisible();
+  });
+
+  it('anchors a handoff appended after Turn 2 by inputId before Turn 2', () => {
+    const input = (
+      inputId: string,
+      queueOrder: number
+    ) => ({
+      inputId,
+      chatId: 'chat-1',
+      kind: 'message' as const,
+      text: inputId,
+      status: 'succeeded' as const,
+      queueOrder,
+      revision: 1,
+      createdAt: at,
+      updatedAt: at
+    });
+    const turns = [
+      { input: input('turn-1', 1) },
+      { input: input('turn-2', 2) }
+    ];
+    const records: ChatRecord[] = [
+      {
+        chatId: 'chat-1',
+        sequence: 10,
+        kind: 'input.submitted',
+        data: { inputId: 'turn-1' },
+        createdAt: at
+      },
+      {
+        chatId: 'chat-1',
+        sequence: 20,
+        kind: 'input.submitted',
+        data: { inputId: 'turn-2' },
+        createdAt: at
+      },
+      {
+        chatId: 'chat-1',
+        sequence: 30,
+        kind: 'chat.runtime_handoff',
+        data: {
+          reason: 'runtime_switched',
+          inputId: 'turn-2',
+          coveredThroughInputId: 'turn-1',
+          fromRuntimeId: openCodeRuntime.runtimeId,
+          toRuntimeId: codexRuntime.runtimeId
+        },
+        createdAt: at
+      }
+    ];
+    const placed = placeRuntimeHandoffs(turns, records, 'chat-1');
+    expect(placed.beforeInput.get('turn-2')).toHaveLength(1);
+    expect(placed.beforeInput.get('turn-2')?.[0]?.inputId).toBe('turn-2');
+    expect(placed.beforeInput.get('turn-1')).toBeUndefined();
+    expect(placed.trailing).toHaveLength(0);
   });
 });

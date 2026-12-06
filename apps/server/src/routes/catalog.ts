@@ -234,7 +234,7 @@ export function registerCatalogRoutes(app: FastifyInstance, catalog: CatalogModu
 
   app.put(
     '/api/resources/:resourceId/package',
-    { bodyLimit: 4 * 1024 * 1024 },
+    { bodyLimit: 12 * 1024 * 1024 },
     async (request) => {
       const body = bodyObject(request.body);
       checkKeys(body, ['expectedRevision', 'roleId', 'package']);

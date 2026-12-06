@@ -34,7 +34,7 @@ import { OpenInAppButton } from './OpenInAppButton.js';
 import type { TurnDiffReviewRequest } from './TurnChangesCard.js';
 import { UnifiedDiffView } from './UnifiedDiffView.js';
 import type { ChatTurn } from './chatRecords.js';
-import { collectRuntimeHandoffs } from './chatRecords.js';
+import { collectRuntimeHandoffs, isSessionLostHandoffReason } from './chatRecords.js';
 import { applyExecutionSnapshot, type TracePreview } from './trace.js';
 import { runtimeDisplayName } from '../runtimes/runtimeCatalog.js';
 import type {
@@ -1082,7 +1082,7 @@ export function ChatTrajectoryView({
       });
     }
 
-    for (const handoff of collectRuntimeHandoffs(records, chatId)) {
+    const handoffGroups = collectRuntimeHandoffs(records, chatId).map((handoff) => {
       const targetRuntime =
         handoff.toRuntimeId === undefined
           ? undefined
@@ -1091,27 +1091,29 @@ export function ChatTrajectoryView({
         targetRuntime === undefined
           ? '新的运行环境'
           : runtimeDisplayName(targetRuntime.kind, targetRuntime.brand);
-      const title =
-        handoff.reason === 'native_session_lost'
-          ? '原 CLI 会话缓存已过期，已从工作台历史自动恢复上下文'
-          : `已切换至 ${targetLabel} · 已自动衔接前序对话`;
-      groups.push({
-        turnNumber: groups.length + 1,
-        inputId: `handoff:${handoff.sequence}`,
-        executionId: null,
-        title,
-        status: 'completed',
-        statusLabel: '已衔接',
-        startIso: handoff.createdAt,
-        endIso: null,
-        durationMs: null,
-        timeKind: 'recorded_at',
-        modelLabel: '',
-        snapshot: undefined,
-        events: [],
-        groupKind: 'handoff'
-      });
-    }
+      const title = isSessionLostHandoffReason(handoff.reason)
+        ? '原 CLI 会话缓存已过期，已从工作台历史自动恢复上下文'
+        : `已切换至 ${targetLabel} · 已自动衔接前序对话`;
+      return {
+        handoff,
+        group: {
+          turnNumber: groups.length + 1,
+          inputId: `handoff:${handoff.sequence}`,
+          executionId: null,
+          title,
+          status: 'completed' as const,
+          statusLabel: '已衔接',
+          startIso: handoff.createdAt,
+          endIso: null,
+          durationMs: null,
+          timeKind: 'recorded_at' as const,
+          modelLabel: '',
+          snapshot: undefined,
+          events: [] as TrajectoryEventItem[],
+          groupKind: 'handoff' as const
+        }
+      };
+    });
 
     groups.sort((left, right) => {
       const leftMs = parseTimeMs(left.startIso);
@@ -1121,6 +1123,27 @@ export function ChatTrajectoryView({
       if (rightMs === null) return -1;
       return leftMs - rightMs;
     });
+
+    for (const { group, handoff } of handoffGroups) {
+      let index = -1;
+      if (handoff.inputId !== undefined) {
+        index = groups.findIndex((candidate) => candidate.inputId === handoff.inputId);
+      }
+      if (index < 0 && handoff.coveredThroughInputId !== undefined) {
+        const coveredIndex = groups.findIndex(
+          (candidate) => candidate.inputId === handoff.coveredThroughInputId
+        );
+        if (coveredIndex >= 0) index = coveredIndex + 1;
+      }
+      if (index < 0) {
+        const handoffMs = parseTimeMs(group.startIso);
+        index = groups.findIndex((candidate) => {
+          const candidateMs = parseTimeMs(candidate.startIso);
+          return handoffMs !== null && candidateMs !== null && candidateMs > handoffMs;
+        });
+      }
+      groups.splice(index < 0 ? groups.length : index, 0, group);
+    }
 
     return groups;
   }, [

@@ -1035,6 +1035,15 @@
   color: var(--ink);
   font-size: 12px;
 }
+.ai-builder__model select {
+  max-width: 190px;
+  padding: 3px 6px;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+}
 .ai-builder__messages {
   flex: 1;
   min-height: 220px;

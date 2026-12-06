@@ -16,10 +16,16 @@ function sourceLabel(source: string): string {
 
 function skipReasonLabel(reason: string | undefined): string {
   switch (reason) {
+    case 'skill_package_invalid':
+      return 'SKILL.md 格式或字段不兼容';
+    case 'skill_package_too_large':
+      return '技能包体积超过 8 MB 或单文件超过 2 MB 上限';
+    case 'skill_directory_unreadable':
+      return '技能目录无法读取';
     case 'missing_skill_md':
-      return '缺少 SKILL.md 文件';
+      return '缺少 SKILL.md 入口文件';
     case 'symlink_inside_skill_not_allowed':
-      return '包含外部符号链接，出于安全限制未导入';
+      return '技能目录内含软链接';
     case 'skill_too_large':
     case 'package_too_large':
       return '技能包超过大小限制';

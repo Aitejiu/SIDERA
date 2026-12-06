@@ -22,6 +22,7 @@ import {
 import {
   SKILL_LIMITS,
   extractSkillFrontmatterMetadata,
+  rewriteSkillFrontmatterName,
   validateSkillPackage,
   type ResourceSourceFile,
   type SkillPackageInput
@@ -29,7 +30,8 @@ import {
 
 const UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const SKILL_NAME =
+  /^[a-z0-9]+(?:-[a-z0-9]+)*(?:::[a-z0-9]+(?:-[a-z0-9]+)*)*$/;
 const SKIPPED_NAMES = new Set([
   '.git',
   'node_modules',
@@ -110,15 +112,7 @@ function slugify(value: string): string {
 const MISSING_FRONTMATTER_NAME = '__workbench_missing_skill_frontmatter_name__';
 
 function rewriteFrontmatterName(content: string, name: string): string {
-  const normalized = content.replace(/\r\n/g, '\n');
-  if (!normalized.startsWith('---\n')) return content;
-  const end = normalized.indexOf('\n---', 4);
-  if (end < 0) return content;
-  const frontmatter = normalized.slice(4, end);
-  const replacement = /^name\s*:.*$/m.test(frontmatter)
-    ? frontmatter.replace(/^name\s*:.*$/m, `name: ${name}`)
-    : `name: ${name}\n${frontmatter}`;
-  return `---\n${replacement}\n${normalized.slice(end + 1)}`;
+  return rewriteSkillFrontmatterName(content, name);
 }
 
 function insideRoot(root: string, candidate: string): boolean {

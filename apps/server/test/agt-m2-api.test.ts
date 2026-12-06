@@ -206,6 +206,71 @@ describe('AGT-M2 host skill discovery and import', () => {
       importedData.imported[0]!.revision + 1
     );
   });
+
+  it('accepts real-world array allowed-tools, nested metadata and large skill packages', async () => {
+    const root = temporaryDirectory('workbench-agt-qa-skills-');
+    const richDir = path.join(root, 'rich-skill');
+    mkdirSync(richDir, { recursive: true });
+    writeFileSync(
+      path.join(richDir, 'SKILL.md'),
+      [
+        '---',
+        'name: stitch::rich-skill',
+        'description: A host skill with standard frontmatter.',
+        'allowed-tools:',
+        '  - Read',
+        '  - Write',
+        'metadata:',
+        '  requires:',
+        '    bins:',
+        '      - lark-cli',
+        '  limits:',
+        '    files: 88',
+        '    enabled: true',
+        '---',
+        '',
+        'Body.'
+      ].join('\n')
+    );
+    const largeDir = path.join(root, 'large-skill');
+    mkdirSync(path.join(largeDir, 'references'), { recursive: true });
+    writeFileSync(
+      path.join(largeDir, 'SKILL.md'),
+      '---\nname: large-skill\ndescription: Large host skill.\n---\n\nBody.\n'
+    );
+    writeFileSync(path.join(largeDir, 'references', 'big.txt'), 'a'.repeat(351 * 1024));
+    writeFileSync(
+      path.join(largeDir, 'references', 'chunk-1.txt'),
+      'b'.repeat(Math.floor(1.6 * 1024 * 1024))
+    );
+    writeFileSync(
+      path.join(largeDir, 'references', 'chunk-2.txt'),
+      'c'.repeat(Math.floor(1.6 * 1024 * 1024))
+    );
+    const workbench = await app([root]);
+    const discovered = await injectJson(workbench, 'GET', '/api/skills/host-discovered');
+    expect(discovered.statusCode).toBe(200);
+    const list = discovered.json().data as Array<Record<string, unknown>>;
+    expect(list.find((item) => item.name === 'stitch::rich-skill')).toMatchObject({
+      importable: true,
+      skillSlug: 'stitch-rich-skill',
+      status: 'new'
+    });
+    expect(list.find((item) => item.name === 'large-skill')).toMatchObject({
+      importable: true,
+      status: 'new'
+    });
+    const richKey = list.find((item) => item.name === 'stitch::rich-skill')!.key;
+    const largeKey = list.find((item) => item.name === 'large-skill')!.key;
+    const imported = await injectJson(workbench, 'POST', '/api/skills/import-host', {
+      keys: [richKey, largeKey]
+    });
+    expect(imported.statusCode).toBe(200);
+    expect(imported.json().data.imported).toHaveLength(2);
+    expect(readFileSync(path.join(richDir, 'SKILL.md'), 'utf8')).toContain(
+      'name: stitch::rich-skill'
+    );
+  });
 });
 
 describe('AGT-M2 MCP JSON, probing and runtime brands HTTP APIs', () => {

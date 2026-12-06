@@ -114,7 +114,8 @@ const openCodeStatus = status(runtime.runtimeId, runtime.version, [
   }
 ]);
 const codexStatus = status(builderRuntime.runtimeId, builderRuntime.version, [
-  { providerId: 'openai', modelId: 'gpt-6.2-sol', displayName: 'GPT 6.2 Sol', isDefault: true }
+  { providerId: 'openai', modelId: 'gpt-6.2-sol', displayName: 'GPT 6.2 Sol', isDefault: true },
+  { providerId: 'workbuddy-ai', modelId: 'deepseek-v4.1-flash', displayName: 'DeepSeek V4.1 Flash' }
 ]);
 
 const skill: ResourceSummary = {
@@ -487,8 +488,26 @@ describe('NewAgentDialog AI builder', () => {
     );
   });
 
-  it('reports supportsSkills=false when the target runtime refuses appended prompts', async () => {
+  it('lets the user choose a non-default builder model for the turn', async () => {
     const user = userEvent.setup();
+    renderDialog();
+    await user.click(screen.getByRole('tab', { name: /AI 帮我创建/ }));
+    const modelSelect = await screen.findByRole('combobox', {
+      name: 'AI 构建助手模型'
+    });
+    await user.selectOptions(modelSelect, 'workbuddy-ai/deepseek-v4.1-flash');
+    await user.click(screen.getByRole('button', { name: /代码审查专家/ }));
+    expect(api.startAgentBuilderTurn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        model: { providerId: 'workbuddy-ai', modelId: 'deepseek-v4.1-flash' }
+      })
+    );
+    expect(
+      api.startAgentBuilderTurn.mock.calls[0]![0].nativeSessionRef
+    ).toBeUndefined();
+  });
+
+  it('reports supportsSkills=false when the target runtime refuses appended prompts', async () => {    const user = userEvent.setup();
     renderDialog({
       runtimes: [unsupportedRuntime, builderRuntime],
       runtimeStatuses: {

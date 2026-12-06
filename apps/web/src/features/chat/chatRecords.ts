@@ -947,6 +947,12 @@ export interface RuntimeHandoffInfo {
   readonly fromRuntimeId?: string;
   readonly toRuntimeId?: string;
   readonly handoffId?: string;
+  readonly inputId?: string;
+  readonly coveredThroughInputId?: string;
+}
+
+export function isSessionLostHandoffReason(reason: string): boolean {
+  return reason === 'session_lost' || reason === 'native_session_lost';
 }
 
 /**
@@ -966,7 +972,11 @@ export function parseRuntimeHandoff(record: ChatRecord): RuntimeHandoffInfo | un
     reason,
     ...(typeof data.fromRuntimeId === 'string' ? { fromRuntimeId: data.fromRuntimeId } : {}),
     ...(typeof data.toRuntimeId === 'string' ? { toRuntimeId: data.toRuntimeId } : {}),
-    ...(typeof data.handoffId === 'string' ? { handoffId: data.handoffId } : {})
+    ...(typeof data.handoffId === 'string' ? { handoffId: data.handoffId } : {}),
+    ...(typeof data.inputId === 'string' ? { inputId: data.inputId } : {}),
+    ...(typeof data.coveredThroughInputId === 'string'
+      ? { coveredThroughInputId: data.coveredThroughInputId }
+      : {})
   };
 }
 
@@ -995,8 +1005,59 @@ export function placeRuntimeHandoffs(
   chatId: string
 ): RuntimeHandoffPlacement {
   const entries = collectRuntimeHandoffs(records, chatId);
-  const placed = anchorInterstitialEntries(turns, records, chatId, entries);
-  return { ...placed, count: entries.length };
+  const indexByInputId = new Map<string, number>();
+  turns.forEach((turn, index) => {
+    if (!indexByInputId.has(turn.input.inputId)) {
+      indexByInputId.set(turn.input.inputId, index);
+    }
+  });
+  const beforeInput = new Map<string, RuntimeHandoffInfo[]>();
+  const trailing: RuntimeHandoffInfo[] = [];
+  const fallback: RuntimeHandoffInfo[] = [];
+  for (const entry of entries) {
+    const directIndex =
+      entry.inputId === undefined ? undefined : indexByInputId.get(entry.inputId);
+    if (directIndex !== undefined) {
+      const target = turns[directIndex]!.input.inputId;
+      const rows = beforeInput.get(target) ?? [];
+      rows.push(entry);
+      beforeInput.set(target, rows);
+      continue;
+    }
+    const coveredIndex =
+      entry.coveredThroughInputId === undefined
+        ? undefined
+        : indexByInputId.get(entry.coveredThroughInputId);
+    if (coveredIndex !== undefined) {
+      const next = turns[coveredIndex + 1];
+      if (next === undefined) {
+        trailing.push(entry);
+      } else {
+        const rows = beforeInput.get(next.input.inputId) ?? [];
+        rows.push(entry);
+        beforeInput.set(next.input.inputId, rows);
+      }
+      continue;
+    }
+    fallback.push(entry);
+  }
+  if (fallback.length > 0) {
+    const placed = anchorInterstitialEntries(turns, records, chatId, fallback);
+    for (const [inputId, rows] of placed.beforeInput) {
+      const existing = beforeInput.get(inputId) ?? [];
+      beforeInput.set(
+        inputId,
+        [...existing, ...rows].sort((left, right) => left.sequence - right.sequence)
+      );
+    }
+    trailing.push(...placed.trailing);
+  }
+  for (const [inputId, rows] of beforeInput) {
+    rows.sort((left, right) => left.sequence - right.sequence);
+    beforeInput.set(inputId, rows);
+  }
+  trailing.sort((left, right) => left.sequence - right.sequence);
+  return { beforeInput, trailing, count: entries.length };
 }
 
 /**

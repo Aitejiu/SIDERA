@@ -134,9 +134,12 @@ function hash(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 const SESSION_LOST_REASONS: ReadonlySet<string> = new Set([
+  'session_not_found',
   'session_resume_not_found',
   'session_unavailable',
+  'oar_session_unavailable',
   'oar_resume_cwd_unsupported',
+  'session_directory_mismatch',
   'exact_native_session_missing'
 ]);
 /**
@@ -3472,6 +3475,7 @@ export class ChatServiceImpl implements ChatService {
       if (consumedHandoff !== undefined && receipt.nativeSessionRef !== undefined) {
         await this.#appendRecord(chat.chatId, 'chat.runtime_handoff', {
           handoffId: consumedHandoff.handoffId,
+          inputId: input.inputId,
           reason: consumedHandoff.reason,
           ...(consumedHandoff.fromRuntimeId === undefined
             ? {}
@@ -3724,6 +3728,7 @@ export class ChatServiceImpl implements ChatService {
           });
           await this.#appendRecord(chat.chatId, 'chat.runtime_handoff', {
             handoffId: settled.consumedHandoff.handoffId,
+            inputId,
             reason: settled.consumedHandoff.reason,
             ...(settled.consumedHandoff.fromRuntimeId === undefined
               ? {}
@@ -4295,6 +4300,7 @@ export class ChatServiceImpl implements ChatService {
     if (consumedHandoff !== undefined && input.receipt.nativeSessionRef !== undefined) {
       await this.#appendRecord(input.chatId, 'chat.runtime_handoff', {
         handoffId: consumedHandoff.handoffId,
+        inputId: input.inputId,
         reason: consumedHandoff.reason,
         ...(consumedHandoff.fromRuntimeId === undefined
           ? {}

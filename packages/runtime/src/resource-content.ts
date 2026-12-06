@@ -11,9 +11,9 @@ import {
 export const SKILL_PACKAGE_FORMAT = 'workbench-skill-v1' as const;
 export const MCP_DEFINITION_FORMAT = 'workbench-mcp-v1' as const;
 export const SKILL_LIMITS = Object.freeze({
-  maxFiles: 128,
-  maxFileBytes: 256 * 1024,
-  maxTotalBytes: 2 * 1024 * 1024,
+  maxFiles: 256,
+  maxFileBytes: 2 * 1024 * 1024,
+  maxTotalBytes: 8 * 1024 * 1024,
   maxPathBytes: 512,
   maxPathSegmentBytes: 255,
   maxFrontmatterBytes: 16 * 1024,
@@ -107,7 +107,8 @@ const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const SKILL_NAME =
+  /^[a-z0-9]+(?:-[a-z0-9]+)*(?:::[a-z0-9]+(?:-[a-z0-9]+)*)*$/;
 const INTERNAL_ENV = /^(?:WORKBENCH_MCP_SECRET_|WORKBENCH_MCP_SLOT_)/;
 
 const INTERPOLATION = /\{(?:env|file):/i;
@@ -332,8 +333,15 @@ function parseFrontmatter(source: string): Record<string, unknown> {
   if (value.compatibility !== undefined && typeof value.compatibility !== 'string') {
     invalid('compatibility must be a string');
   }
-  if (value['allowed-tools'] !== undefined && typeof value['allowed-tools'] !== 'string') {
-    invalid('allowed-tools must be a string');
+  if (
+    value['allowed-tools'] !== undefined &&
+    typeof value['allowed-tools'] !== 'string' &&
+    !(
+      Array.isArray(value['allowed-tools']) &&
+      value['allowed-tools'].every((item) => typeof item === 'string')
+    )
+  ) {
+    invalid('allowed-tools must be a string or string array');
   }
   if (
     value.version !== undefined &&
@@ -367,11 +375,57 @@ function parseFrontmatter(source: string): Record<string, unknown> {
   }
   if (value.metadata !== undefined) {
     if (!isRecord(value.metadata)) invalid('metadata must be a mapping');
-    for (const [key, item] of Object.entries(value.metadata)) {
-      if (typeof key !== 'string' || typeof item !== 'string') invalid('metadata values must be strings');
+    if (!isJsonCompatibleMetadata(value.metadata, 0)) {
+      invalid('metadata values must be JSON-compatible');
     }
   }
   return value;
+}
+
+function isJsonCompatibleMetadata(value: unknown, depth: number): boolean {
+  if (depth > SKILL_LIMITS.maxYamlDepth) return false;
+  if (value === null) return true;
+  const type = typeof value;
+  if (type === 'string' || type === 'number' || type === 'boolean') return true;
+  if (Array.isArray(value)) {
+    return value.every((item) => isJsonCompatibleMetadata(item, depth + 1));
+  }
+  if (isRecord(value)) {
+    return Object.values(value).every((item) =>
+      isJsonCompatibleMetadata(item, depth + 1)
+    );
+  }
+  return false;
+}
+
+/**
+ * Rewrites the `name` field of an imported SKILL.md copy without ever touching
+ * the host file. Prefer a real YAML document round-trip so multi-line or quoted
+ * names stay valid; fall back to a JSON-quoted scalar replacement.
+ */
+export function rewriteSkillFrontmatterName(content: string, name: string): string {
+  const normalized = content.replace(/\r\n/g, '\n');
+  if (!normalized.startsWith('---\n')) return content;
+  const end = normalized.indexOf('\n---', 4);
+  if (end < 0) return content;
+  const frontmatter = normalized.slice(4, end);
+  try {
+    const doc = parseDocument(frontmatter);
+    if (doc.errors.length === 0) {
+      doc.set('name', name);
+      const serialized = doc.toString({ lineWidth: 0 }).replace(/\n+$/, '');
+      if (serialized.trim() !== '') {
+        return `---\n${serialized}\n${normalized.slice(end + 1)}`;
+      }
+    }
+  } catch {
+    // Fall through to the quoted scalar rewrite.
+  }
+  const quoted = JSON.stringify(name);
+  const replacement = /^name\s*:.*$/m.test(frontmatter)
+    ? frontmatter.replace(/^name\s*:.*$/m, `name: ${quoted}`)
+    : `name: ${quoted}\n${frontmatter}`;
+  return `---\n${replacement}\n${normalized.slice(end + 1)}`;
 }
 
 export function validateSkillPackage(input: unknown): ValidatedSkillPackage {

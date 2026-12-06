@@ -32,7 +32,7 @@ W01 默认 gateway 明确返回 `runtime_unavailable` / `not_implemented`，不�
 ## W08 A1/A2 共享资源 ABI 与原生交付
 
 - `SkillPin`/`McpPin` 新增 `resourceId`、`revision`、`digest`；MCP pin 另带非秘密 `credentialIds`/`enabled`。旧 `path`/`packageHash`/`configurationHash` 只作兼容，不作为新可信身份。
-- Skill ABI 固定 `workbench-skill-v1`、根 `SKILL.md`、128 files/256KiB/2MiB/路径与 frontmatter 限额；支持 utf8 与严格 base64 辅助资产，manifest 按规范路径排序并由实际 bytes 计算 sha256/packageHash。
+- Skill ABI 固定 `workbench-skill-v1`、根 `SKILL.md`、256 files/2 MiB 单文件/8 MiB 总量/路径与 frontmatter 限额；`allowed-tools` 兼容字符串或字符串数组，`metadata` 接受受 YAML 深度/事件数保护的 JSON-compatible 嵌套值，`name` 允许 `::` 命名空间段；支持 utf8 与严格 base64 辅助资产，manifest 按规范路径排序并由实际 bytes 计算 sha256/packageHash。
 - MCP ABI 固定 `workbench-mcp-v1` 严格 stdio/http union；literal/secret refs 显式，拒绝未知字段和 Runtime source/模型环境名（`WORKBENCH_MCP_SECRET_*`、`WORKBENCH_MCP_SLOT_*`、`WORKBENCH_OPENCODE_MODEL_KEY`）。stdio `command[0]` 可为 PATH 名或显式路径（`shell=false`）；target 可显式声明自己的 PATH/HOME/XDG/NODE_OPTIONS/LD_PRELOAD 等 literal/secret，只进入 descriptor→target env，不继承未声明父变量。stdio literal 原样传递（含 `{env:...}`）；只有 HTTP URL/header 等由 Native 解释的 literal 继续拒绝插值。digest 由服务器对定义计算。
 - `RuntimeResourceReader` 接收 runtimeId/scopeId/roleRevision 与精确 pins；Catalog composition 注入闭包 adapter，Runtime 不 import Catalog 表或文件布局。
 - A2 的 prepare 在资源 pin 非空时先一次 authorize（captured roleRevision/refs），再经 reader 精确读取并按同一 ABI 重算 digest；模型/MCP secret 只为实际启用且选中的项读取，actual version 进入 snapshot。非空 snapshot 还含 workspaceDirectory、delivery ABI、refs/digests；空资源保持旧 identity，无 reader 也可 prepare。

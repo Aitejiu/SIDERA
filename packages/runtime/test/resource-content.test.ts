@@ -271,3 +271,71 @@ describe('MCP definition ABI', () => {
     ).toThrow();
   });
 });
+
+describe('AGT-QA host skill compatibility', () => {
+  it('accepts string-array allowed-tools, nested metadata and namespaced names', () => {
+    const content = [
+      '---',
+      'name: stitch::code-to-design',
+      'description: Convert a real codebase to a design.',
+      'allowed-tools:',
+      '  - Read',
+      '  - Write',
+      'metadata:',
+      '  requires:',
+      '    bins:',
+      '      - lark-cli',
+      '  limits:',
+      '    files: 88',
+      '    enabled: true',
+      '---',
+      '',
+      'Body.'
+    ].join('\n');
+    const validated = validateSkillPackage({
+      format: SKILL_PACKAGE_FORMAT,
+      files: [{ path: 'SKILL.md', encoding: 'utf8', content }]
+    });
+    expect(validated.manifest.files).toHaveLength(1);
+  });
+
+  it('accepts a 3.5 MiB package with a 351 KiB file under the raised limits', () => {
+    const big = 'a'.repeat(351 * 1024);
+    const chunk = 'b'.repeat(1024 * 1024);
+    const validated = validateSkillPackage(
+      skill([
+        { path: 'references/big.txt', encoding: 'utf8', content: big },
+        { path: 'references/chunk-1.txt', encoding: 'utf8', content: chunk },
+        { path: 'references/chunk-2.txt', encoding: 'utf8', content: chunk },
+        { path: 'references/chunk-3.txt', encoding: 'utf8', content: chunk }
+      ])
+    );
+    expect(validated.manifest.totalBytes).toBeGreaterThan(3 * 1024 * 1024);
+    expect(validated.manifest.files).toHaveLength(5);
+  });
+
+  it('still rejects files above 2 MiB and totals above 8 MiB', () => {
+    expect(() =>
+      validateSkillPackage(
+        skill([
+          {
+            path: 'references/too-big.bin',
+            encoding: 'utf8',
+            content: 'x'.repeat(2 * 1024 * 1024 + 1)
+          }
+        ])
+      )
+    ).toThrow();
+    expect(() =>
+      validateSkillPackage(
+        skill([
+          { path: 'references/a.txt', encoding: 'utf8', content: 'x'.repeat(2 * 1024 * 1024) },
+          { path: 'references/b.txt', encoding: 'utf8', content: 'x'.repeat(2 * 1024 * 1024) },
+          { path: 'references/c.txt', encoding: 'utf8', content: 'x'.repeat(2 * 1024 * 1024) },
+          { path: 'references/d.txt', encoding: 'utf8', content: 'x'.repeat(2 * 1024 * 1024) },
+          { path: 'references/e.txt', encoding: 'utf8', content: 'x'.repeat(1024 * 1024) }
+        ])
+      )
+    ).toThrow();
+  });
+});

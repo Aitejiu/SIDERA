@@ -132,6 +132,7 @@ import {
   buildChatTimeline,
   modelReadExecutionIds,
   findRoleSwitchRecord,
+  isSessionLostHandoffReason,
   localCommandEntries,
   mergeRecords,
   placeCompactedEntries,
@@ -897,14 +898,13 @@ function RuntimeHandoffDivider({
     entry.toRuntimeId === undefined
       ? undefined
       : runtimes.find((runtime) => runtime.runtimeId === entry.toRuntimeId);
-  const label =
-    entry.reason === 'native_session_lost'
-      ? '原 CLI 会话缓存已过期，已从工作台历史自动恢复上下文'
-      : `已切换至 ${
-          target === undefined
-            ? '新的运行环境'
-            : runtimeDisplayName(target.kind, target.brand)
-        } · 已自动衔接前序对话`;
+  const label = isSessionLostHandoffReason(entry.reason)
+    ? '原 CLI 会话缓存已过期，已从工作台历史自动恢复上下文'
+    : `已切换至 ${
+        target === undefined
+          ? '新的运行环境'
+          : runtimeDisplayName(target.kind, target.brand)
+      } · 已自动衔接前序对话`;
   return (
     <div className="chat-runtime-handoff" role="separator" aria-label={label}>
       <span>{label}</span>

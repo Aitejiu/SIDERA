@@ -101,10 +101,26 @@ export function AiBuilderAgentPane({
     [resources]
   );
 
-  const selectedModel = useMemo(() => {
-    if (status === undefined || status.models.length === 0) return undefined;
-    return status.models.find((model) => model.isDefault === true) ?? status.models[0];
-  }, [status]);
+  const [selectedModelKey, setSelectedModelKey] = useState('');
+  const builderModels = status?.models ?? [];
+  const defaultModel =
+    builderModels.find((model) => model.isDefault === true) ?? builderModels[0];
+  const selectedModel =
+    builderModels.find(
+      (model) => `${model.providerId}/${model.modelId}` === selectedModelKey
+    ) ?? defaultModel;
+  const selectedModelKeyValue =
+    selectedModel === undefined
+      ? ''
+      : `${selectedModel.providerId}/${selectedModel.modelId}`;
+
+  useEffect(() => {
+    if (selectedModelKey === '') return;
+    if (builderModels.some((model) => `${model.providerId}/${model.modelId}` === selectedModelKey)) {
+      return;
+    }
+    setSelectedModelKey('');
+  }, [builderModels, selectedModelKey]);
 
   const pushMessage = (message: Omit<BuilderMessage, 'id'>): string => {
     const id = `builder-${++messageCounter.current}`;
@@ -309,6 +325,7 @@ export function AiBuilderAgentPane({
               disabled={busy || builders.length === 0}
               onChange={(event) => {
                 setBuilderRuntimeId(event.target.value);
+                setSelectedModelKey('');
                 nativeSessionRef.current = null;
                 setError(null);
               }}
@@ -321,6 +338,29 @@ export function AiBuilderAgentPane({
               ))}
             </select>
           </label>
+          {status !== undefined && status.models.length > 0 ? (
+            <label className="ai-builder__model">
+              <span className="sr-only">AI 构建助手模型</span>
+              <select
+                aria-label="AI 构建助手模型"
+                value={selectedModelKeyValue}
+                disabled={busy}
+                onChange={(event) => {
+                  setSelectedModelKey(event.target.value);
+                  nativeSessionRef.current = null;
+                }}
+              >
+                {status.models.map((model) => {
+                  const key = `${model.providerId}/${model.modelId}`;
+                  return (
+                    <option key={key} value={key}>
+                      {model.displayName ?? model.modelId}
+                    </option>
+                  );
+                })}
+              </select>
+            </label>
+          ) : null}
           <span className="config-subline">
             {status?.auth?.status === 'present' ? '已登录' : '账号未确认'}
           </span>
