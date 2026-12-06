@@ -468,4 +468,38 @@ rl.on('line', (line) => {
       await new Promise<void>((resolve) => largeServer.close(() => resolve()));
     }
   });
+
+  it('parses Content-Type + Content-Length frames split across stdio chunks', async () => {
+    const script = `
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin });
+const frame = (id, result) => {
+  const body = JSON.stringify({ jsonrpc: '2.0', id, result });
+  process.stdout.write('Content-Type: application/vscode-jsonrpc; charset=utf-8\\r\\n');
+  process.stdout.write('Content-Len');
+  setTimeout(() => {
+    process.stdout.write('gth: ' + Buffer.byteLength(body) + '\\r\\n\\r\\n' + body);
+  }, 10);
+};
+rl.on('line', (line) => {
+  const message = JSON.parse(line);
+  if (message.method === 'initialize') {
+    frame(message.id, { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'framed' } });
+  } else if (message.method === 'tools/list') {
+    frame(message.id, { tools: [{ name: 'framed_tool', description: 'framed' }] });
+  }
+});
+`;
+    const result = await probeMcpServer({
+      definition: {
+        format: 'workbench-mcp-v1',
+        transport: 'stdio',
+        enabled: true,
+        command: [process.execPath, '-e', script]
+      },
+      timeoutMs: 2_000
+    });
+    expect(result.ok).toBe(true);
+    expect(result.tools.map((tool) => tool.name)).toContain('framed_tool');
+  });
 });

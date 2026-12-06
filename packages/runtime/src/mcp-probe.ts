@@ -118,12 +118,16 @@ function framePayloads(buffer: Buffer): { readonly rest: Buffer; readonly payloa
     if (prefix.startsWith('content-length:')) {
       const crlfEnd = rest.indexOf('\r\n\r\n');
       const lfEnd = rest.indexOf('\n\n');
-      const headerEnd = crlfEnd >= 0 ? crlfEnd : lfEnd;
-      const separatorLength = crlfEnd >= 0 ? 4 : 2;
+      const useCrlf = crlfEnd >= 0 && (lfEnd < 0 || crlfEnd <= lfEnd);
+      const headerEnd = useCrlf ? crlfEnd : lfEnd;
+      const separatorLength = useCrlf ? 4 : 2;
       if (headerEnd < 0) break;
       const header = rest.subarray(0, headerEnd).toString('utf8');
       const match = /^content-length:\s*(\d+)$/im.exec(header);
-      if (match === null) break;
+      if (match === null) {
+        rest = rest.subarray(headerEnd + separatorLength);
+        continue;
+      }
       const length = Number(match[1]);
       const bodyStart = headerEnd + separatorLength;
       if (rest.length < bodyStart + length) break;
@@ -131,7 +135,6 @@ function framePayloads(buffer: Buffer): { readonly rest: Buffer; readonly payloa
       rest = rest.subarray(bodyStart + length);
       continue;
     }
-    if (prefix.startsWith('content-')) break;
     const newline = rest.indexOf('\n');
     if (newline < 0) break;
     const line = rest.subarray(0, newline).toString('utf8').trim();
@@ -397,7 +400,7 @@ async function probeStdio(
   } catch (error) {
     const tail = session.stderrTail().trim();
     const message = `${error instanceof Error ? error.message : String(error)}${
-      tail === '' ? '' : `\nstderr: ${tail.slice(-MAX_STDERR_BYTES)}`
+      tail === '' ? '' : `\nstderr: ${tail}`
     }`;
     return {
       ...errorResult(

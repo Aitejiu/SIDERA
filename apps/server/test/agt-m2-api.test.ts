@@ -345,6 +345,24 @@ describe('AGT-M2 MCP JSON, probing and runtime brands HTTP APIs', () => {
     });
     expect(removedField.statusCode).toBe(400);
     expect(removedField.json().error).toBe('invalid_request');
+    for (const invalidDefinition of [
+      {
+        format: 'workbench-mcp-v1',
+        transport: 'http',
+        enabled: true,
+        url: 'not-a-valid-url'
+      },
+      {}
+    ]) {
+      const invalidDraft = await injectJson(workbench, 'POST', '/api/mcp/probe', {
+        definition: invalidDefinition
+      });
+      expect(invalidDraft.statusCode).toBe(400);
+      expect(invalidDraft.json()).toMatchObject({
+        error: 'invalid_request',
+        reasonCode: 'invalid_mcp_definition'
+      });
+    }
   });
 
   it('validates the target role before creating any imported skill resources', async () => {

@@ -9,7 +9,8 @@ import {
   parseMcpServersJson,
   probeMcpServer,
   validateMcpDefinition,
-  type McpDefinition
+  type McpDefinition,
+  type ValidatedMcpDefinition
 } from '@workbench/runtime';
 
 function bodyObject(body: unknown): Record<string, unknown> {
@@ -46,9 +47,9 @@ function timeoutValue(value: unknown): number | undefined {
   return value;
 }
 
-function validatedMcpDefinition(value: unknown): McpDefinition {
+function validatedMcpDefinition(value: unknown): ValidatedMcpDefinition {
   try {
-    return validateMcpDefinition(value).definition;
+    return validateMcpDefinition(value);
   } catch {
     throw new CatalogModuleError(
       'invalid_request',
@@ -96,7 +97,7 @@ export function registerMcpProbeRoutes(app: FastifyInstance, catalog: CatalogMod
       assertKeys(record, ['name', 'definition']);
       return {
         name: stringValue(record.name, `servers[${index}].name`),
-        definition: validatedMcpDefinition(record.definition)
+        definition: validatedMcpDefinition(record.definition).definition
       };
     });
     return {
@@ -160,7 +161,7 @@ export function registerMcpProbeRoutes(app: FastifyInstance, catalog: CatalogMod
       declaredCredentialIds = read.credentialIds;
       resourceRef = { resourceId: summary.resourceId, revision: summary.revision };
     } else {
-      const validated = validateMcpDefinition(body.definition);
+      const validated = validatedMcpDefinition(body.definition);
       definition = validated.definition;
       declaredCredentialIds = validated.credentialIds;
     }
