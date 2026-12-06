@@ -252,6 +252,9 @@ function QueueHarness({ initial }: { readonly initial: RoleSummary }) {
       <button type="button" onClick={() => queue.patch({ name: '新名字' })}>
         rename
       </button>
+      <button type="button" onClick={() => queue.patch({ name: '最新名字' })}>
+        renameV2
+      </button>
       <button type="button" onClick={() => queue.patch({ description: '新简介' })}>
         describe
       </button>
@@ -402,6 +405,39 @@ describe('useRoleAutoSaveQueue', () => {
     await waitFor(() =>
       expect(screen.getByTestId('status')).toHaveTextContent('saved')
     );
+  });
+
+  it('retries with the newest edit after two consecutive save failures', async () => {
+    const user = userEvent.setup();
+    let rejectFirst: (error: unknown) => void = () => undefined;
+    api.updateRole
+      .mockImplementationOnce(
+        () =>
+          new Promise<RoleSummary>((_resolve, reject) => {
+            rejectFirst = reject;
+          })
+      )
+      .mockRejectedValueOnce(new Error('第二次保存失败'))
+      .mockResolvedValueOnce(role({ name: '最新名字', revision: 3 }));
+    render(<QueueHarness initial={role()} />);
+    await user.click(screen.getByRole('button', { name: 'rename' }));
+    await user.click(screen.getByRole('button', { name: 'toggle' }));
+    await waitFor(() => expect(api.updateRole).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByRole('button', { name: 'renameV2' }));
+    rejectFirst(new Error('第一次保存失败'));
+    await waitFor(() => expect(api.updateRole).toHaveBeenCalledTimes(2), {
+      timeout: 3_000
+    });
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('error'));
+    await user.click(screen.getByRole('button', { name: 'retry' }));
+    await waitFor(() => expect(api.updateRole).toHaveBeenCalledTimes(3));
+    expect(api.updateRole.mock.calls[2]![2]).toEqual(
+      expect.objectContaining({ name: '最新名字' })
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId('status')).toHaveTextContent('saved')
+    );
+    expect(screen.getByTestId('name')).toHaveTextContent('最新名字');
   });
 });
 
@@ -651,6 +687,143 @@ describe('McpServerDialog form/JSON duality', () => {
     await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
   });
 
+  it('reuses the updated MCP revision after a failed definition save without re-sending the old name revision', async () => {
+    const user = userEvent.setup();
+    const onSaved = vi.fn();
+    const existing: ResourceSummary = {
+      ...skill,
+      resourceId: '88888888-8888-4888-8888-888888888889',
+      kind: 'mcp',
+      name: 'Old Name',
+      revision: 3,
+      package: {
+        format: 'workbench-mcp-v1',
+        transport: 'stdio',
+        enabled: true,
+        digest: 'sha256:old',
+        credentialIds: []
+      }
+    };
+    const renamed = { ...existing, name: 'Renamed', revision: 4 };
+    api.getMcpDefinition.mockResolvedValue({
+      definition: {
+        format: 'workbench-mcp-v1',
+        transport: 'stdio',
+        enabled: true,
+        command: ['npx', '-y', 'server']
+      },
+      digest: 'sha256:old',
+      credentialIds: []
+    });
+    api.updateResource.mockResolvedValue(renamed);
+    api.saveMcpDefinition
+      .mockRejectedValueOnce(new Error('definition write failed'))
+      .mockResolvedValueOnce({ ...renamed, revision: 5 });
+    render(
+      <McpServerDialog
+        role={role()}
+        resource={existing}
+        credentials={[]}
+        onClose={() => undefined}
+        onSaved={onSaved}
+      />
+    );
+    const nameInput = await screen.findByRole('textbox', { name: '服务名称' });
+    await waitFor(() => expect(nameInput).toHaveValue('Old Name'));
+    await user.clear(nameInput);
+    await user.type(nameInput, 'Renamed');
+    await user.click(screen.getByRole('button', { name: '保存并挂载' }));
+    await waitFor(() =>
+      expect(screen.getByText(/definition write failed/)).toBeVisible()
+    );
+    expect(api.updateResource).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole('button', { name: '保存并挂载' }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
+    expect(api.updateResource).toHaveBeenCalledTimes(1);
+    expect(api.saveMcpDefinition).toHaveBeenLastCalledWith(
+      existing.resourceId,
+      4,
+      expect.objectContaining({
+        definition: expect.objectContaining({ transport: 'stdio' })
+      })
+    );
+  });
+
+  it('persists a server key rename made directly in the JSON tab', async () => {
+    const user = userEvent.setup();
+    const existing: ResourceSummary = {
+      ...skill,
+      resourceId: '88888888-8888-4888-8888-888888888890',
+      kind: 'mcp',
+      name: 'Old Name',
+      revision: 3,
+      package: {
+        format: 'workbench-mcp-v1',
+        transport: 'stdio',
+        enabled: true,
+        digest: 'sha256:old',
+        credentialIds: []
+      }
+    };
+    api.getMcpDefinition.mockResolvedValue({
+      definition: {
+        format: 'workbench-mcp-v1',
+        transport: 'stdio',
+        enabled: true,
+        command: ['npx', '-y', 'server']
+      },
+      digest: 'sha256:old',
+      credentialIds: []
+    });
+    api.parseMcpJson.mockResolvedValue({
+      servers: [
+        {
+          name: 'JSON Renamed',
+          definition: {
+            format: 'workbench-mcp-v1',
+            transport: 'stdio',
+            enabled: true,
+            command: ['npx', '-y', 'server']
+          },
+          formattedJson: '{}'
+        }
+      ]
+    });
+    api.updateResource.mockResolvedValue({ ...existing, name: 'JSON Renamed', revision: 4 });
+    api.saveMcpDefinition.mockResolvedValue({ ...existing, name: 'JSON Renamed', revision: 5 });
+    render(
+      <McpServerDialog
+        role={role()}
+        resource={existing}
+        credentials={[]}
+        onClose={() => undefined}
+        onSaved={() => undefined}
+      />
+    );
+    await waitFor(() =>
+      expect(screen.getByRole('textbox', { name: '服务名称' })).toHaveValue('Old Name')
+    );
+    await user.click(screen.getByRole('tab', { name: 'JSON 配置' }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'MCP JSON 配置' }), {
+      target: {
+        value: '{"mcpServers":{"JSON Renamed":{"command":"npx","args":["-y","server"]}}}'
+      }
+    });
+    await user.click(screen.getByRole('button', { name: '保存并挂载' }));
+    await waitFor(() =>
+      expect(api.updateResource).toHaveBeenCalledWith(
+        existing.resourceId,
+        3,
+        { name: 'JSON Renamed' }
+      )
+    );
+    expect(api.saveMcpDefinition).toHaveBeenCalledWith(
+      existing.resourceId,
+      4,
+      expect.any(Object)
+    );
+  });
+
   it('parses pasted JSON, probes the draft and saves then mounts the server', async () => {
     const user = userEvent.setup();
     const onSaved = vi.fn();
@@ -769,7 +942,6 @@ describe('RoleMcpTab memory ownership', () => {
         resources={[]}
         resourcesError={null}
         credentials={[]}
-        onRoleChanged={() => undefined}
         setResourceEnabled={() => undefined}
       />
     );

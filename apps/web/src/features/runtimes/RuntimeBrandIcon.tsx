@@ -21,12 +21,11 @@ export function RuntimeBrandIcon({
   size = 20,
   className = ''
 }: RuntimeBrandIconProps) {
-  useSyncExternalStore(
+  const { theme } = useSyncExternalStore(
     subscribeRuntimeBrandStore,
     getRuntimeBrandStoreSnapshot,
     getRuntimeBrandStoreSnapshot
   );
-  const theme = getRuntimeBrandStoreSnapshot().theme;
   const uri = brandIconDataUri(brand, theme, kind);
   if (uri !== null) {
     return (

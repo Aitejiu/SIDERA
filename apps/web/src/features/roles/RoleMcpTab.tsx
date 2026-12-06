@@ -158,6 +158,14 @@ export function RoleMcpTab({
 
   const boundByResource = new Map<string, ResourceRef>();
   for (const ref of role.resources) boundByResource.set(ref.resourceId, ref);
+  const visibleMemoryConnections = memoryConnections.filter((connection) => {
+    if (boundByResource.has(connection.connectionId)) return true;
+    if (connection.archived) return false;
+    return (
+      connection.ownership.kind === 'shared' ||
+      connection.ownership.roleId === role.roleId
+    );
+  });
 
   const probe = async (resource: ResourceSummary) => {
     if (probes.get(resource.resourceId)?.busy === true) return;
@@ -388,21 +396,11 @@ export function RoleMcpTab({
         </header>
         {memoryError ? (
           <ErrorNotice message={`记忆连接不可用：${memoryError}`} />
-        ) : memoryConnections.length === 0 ? (
+        ) : visibleMemoryConnections.length === 0 ? (
           <p className="config-muted-block">还没有托管记忆连接。</p>
         ) : (
           <ul className="mcp-switch-list">
-            {memoryConnections
-              .filter((connection) => {
-                const bound = boundByResource.has(connection.connectionId);
-                if (bound) return true;
-                if (connection.archived) return false;
-                return (
-                  connection.ownership.kind === 'shared' ||
-                  connection.ownership.roleId === role.roleId
-                );
-              })
-              .map((connection) => {
+            {visibleMemoryConnections.map((connection) => {
                 const bound = boundByResource.get(connection.connectionId);
                 const enabled = bound !== undefined;
                 const ready = connection.status === 'ready';

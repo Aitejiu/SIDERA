@@ -6476,15 +6476,6 @@ function ChatWorkspaceSession({
         setRoleSwitchNotice('该聊天已归档，不能更换智能体。');
         return;
       }
-      const currentRole =
-        roles.find((candidate) => candidate.roleId === current.roleId) ?? role;
-      const eligibility = roleSwitchEligibility(
-        current,
-        currentRole,
-        roles,
-        configs,
-        data.inputs
-      );
       roleSwitchOpenSnapshotRef.current = {
         chatId: current.chatId,
         revision: current.revision,

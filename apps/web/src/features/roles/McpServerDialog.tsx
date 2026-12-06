@@ -282,6 +282,19 @@ export function McpServerDialog({
   const [probe, setProbe] = useState<McpProbeResult | null>(null);
   const request = useRef(0);
   const probeAbortRef = useRef<AbortController | null>(null);
+  const latestResourceRef = useRef<ResourceSummary | null>(resource ?? null);
+
+  useEffect(() => {
+    if (resource === undefined) return;
+    const current = latestResourceRef.current;
+    if (
+      current === null ||
+      current.resourceId !== resource.resourceId ||
+      resource.revision > current.revision
+    ) {
+      latestResourceRef.current = resource;
+    }
+  }, [resource]);
 
   useEffect(
     () => () => {
@@ -419,15 +432,35 @@ export function McpServerDialog({
     try {
       const entries = await buildEntries();
       if (entries.length === 0) throw new Error('没有可保存的 MCP 配置。');
+      const firstEntry = entries[0]!;
+      const nextName = firstEntry.name.trim();
+      if (nextName !== name.trim()) setName(nextName);
       const saved: ResourceSummary[] = [];
-      if (editing && resource !== undefined) {
-        let target = resource;
-        if (name.trim() !== '' && name.trim() !== resource.name) {
-          target = await chatApi.updateResource(resource.resourceId, resource.revision, {
-            name: name.trim()
-          });
+      if (editing && latestResourceRef.current !== null) {
+        let target = latestResourceRef.current;
+        if (nextName !== '' && nextName !== target.name) {
+          try {
+            target = await chatApi.updateResource(target.resourceId, target.revision, {
+              name: nextName
+            });
+          } catch (renameError) {
+            if (
+              renameError instanceof ApiError &&
+              renameError.reasonCode === 'revision_conflict'
+            ) {
+              const latest = await chatApi.getResource(target.resourceId);
+              target = await chatApi.updateResource(latest.resourceId, latest.revision, {
+                name: nextName
+              });
+            } else {
+              throw renameError;
+            }
+          }
+          latestResourceRef.current = target;
         }
-        saved.push(await saveResourceDefinition(target, entries[0]!.definition));
+        const savedResource = await saveResourceDefinition(target, firstEntry.definition);
+        latestResourceRef.current = savedResource;
+        saved.push(savedResource);
       } else {
         for (const entry of entries) {
           const ownership: ResourceOwnership = { kind: 'shared' };

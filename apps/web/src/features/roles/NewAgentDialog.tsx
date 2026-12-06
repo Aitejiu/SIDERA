@@ -78,11 +78,12 @@ function draftFromTemplate(
   for (const ref of template.resources) {
     const resource = resources.find((item) => item.resourceId === ref.resourceId);
     if (resource === undefined) continue;
+    if (resource.archived) continue;
     // Never clone another role's private resource: ownership must be shared.
     if (resource.ownership?.kind === 'role') continue;
     if (resource.kind === 'skill') {
       skillIds.push(resource.resourceId);
-    } else if (!resource.archived) {
+    } else {
       nonSkillRefs.push({ resourceId: ref.resourceId, revision: ref.revision });
     }
   }
@@ -162,7 +163,12 @@ export function NewAgentDialog({
     void chatApi
       .getRuntimeConfig(savedConfigId)
       .then((config) => {
-        if (mountedRef.current) createdConfigRef.current = config;
+        if (
+          mountedRef.current &&
+          readCreateAgentSave()?.createdConfigId === savedConfigId
+        ) {
+          createdConfigRef.current = config;
+        }
       })
       .catch(() => undefined);
   }, []);

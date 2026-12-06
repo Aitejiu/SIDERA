@@ -230,8 +230,8 @@ export function useRoleAutoSaveQueue({
                 failed = true;
                 inFlightOpRef.current = EMPTY_OPERATION;
                 failedOpRef.current = mergeOperations(
-                  operation,
-                  failedOpRef.current
+                  failedOpRef.current,
+                  operation
                 );
                 settleStatus(
                   'error',
@@ -244,7 +244,7 @@ export function useRoleAutoSaveQueue({
             }
             failed = true;
             inFlightOpRef.current = EMPTY_OPERATION;
-            failedOpRef.current = mergeOperations(operation, failedOpRef.current);
+            failedOpRef.current = mergeOperations(failedOpRef.current, operation);
             settleStatus(
               'error',
               error instanceof Error ? error.message : String(error)
