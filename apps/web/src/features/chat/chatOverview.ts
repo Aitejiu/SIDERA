@@ -39,10 +39,6 @@ export function workspaceForChat(
   return workspace;
 }
 
-export function chatWorkspaceKey(chat: ChatSummary): string | null {
-  return chat.directory === undefined ? null : `${chat.chatId}\0${chat.directory}`;
-}
-
 export function chatProjectPath(
   chat: ChatSummary,
   workspace?: ChatWorkspaceSummary
@@ -89,6 +85,17 @@ export function chatStatusLabel(chat: ChatSummary): string {
   if (chat.currentExecutionState === 'succeeded') return '已完成';
   if (chat.currentExecutionState === 'interrupted') return '已停止';
   return '空闲';
+}
+
+export function chatNeedsWorkspaceSummary(
+  chat: ChatSummary,
+  summary: ChatWorkspaceSummary | undefined,
+  inFlightDirectory?: string
+): boolean {
+  if (chat.status !== 'active' || chat.directory === undefined) return false;
+  if (summary?.workspaceDirectory === chat.directory) return false;
+  if (inFlightDirectory === chat.directory) return false;
+  return true;
 }
 
 export function chatBranchLabel(

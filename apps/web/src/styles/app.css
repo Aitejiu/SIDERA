@@ -1831,8 +1831,8 @@
 
 .settings-facts dt {
   color: var(--muted);
-  font-size: 10px;
-  line-height: 15px;
+  font-size: 12px;
+  line-height: 17px;
 }
 
 .settings-facts dd {

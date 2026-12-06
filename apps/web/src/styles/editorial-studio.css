@@ -2706,6 +2706,11 @@
   text-overflow: ellipsis;
 }
 
+.chat-git-pill > svg {
+  flex-shrink: 0;
+  margin-left: 2px;
+}
+
 .chat-git-pill--btn {
   font: inherit;
   font-family: var(--font-mono);
@@ -5249,7 +5254,7 @@
 
 .composer-popover__sub {
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .composer-popover__close {
@@ -6775,17 +6780,22 @@
 }
 
 .global-sidebar.is-collapsed .global-sidebar__activity {
-  top: 5px;
-  right: 2px;
-  min-width: 13px;
-  height: 13px;
-  padding: 0;
+  top: 2px;
+  right: 0;
+  min-width: 20px;
+  height: 16px;
+  padding: 0 4px;
+  gap: 3px;
   transform: none;
+  border: 1px solid var(--line);
   background: var(--app-shell);
 }
 
 .global-sidebar.is-collapsed .global-sidebar__activity-count {
-  display: none;
+  display: inline;
+  margin-left: 2px;
+  font-size: 12px;
+  line-height: 16px;
 }
 
 .global-sidebar.is-collapsed .global-sidebar__activity::before {

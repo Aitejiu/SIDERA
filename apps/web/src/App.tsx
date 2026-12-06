@@ -6,6 +6,7 @@ import {
   chatApi,
   isCachedRuntimeStatusExpired,
   isMatchingCachedRuntimeStatus,
+  listAllInputs,
   subscribeRuntimeNativeStatus
 } from './shared/api/client.js';
 import { ChatWorkspace } from './features/chat/ChatWorkspace.js';
@@ -61,9 +62,9 @@ import type {
   RuntimeNativeStatus
 } from './features/chat/types.js';
 import {
+  chatNeedsWorkspaceSummary,
   chatProjectPath,
   chatStatusLabel,
-  chatWorkspaceKey,
   deriveChatTaskTitle,
   isChatAttention,
   isChatRunning,
@@ -433,11 +434,13 @@ export function App() {
   const previousAttentionIdsRef = useRef<ReadonlySet<string>>(new Set());
   const chatActivityBaselineReadyRef = useRef(false);
   const viewedChatIdRef = useRef<string | null>(null);
-  const completionChecksRef = useRef<Map<string, symbol>>(new Map());
-  const firstMessageRequestedRef = useRef<Set<string>>(new Set());
+  const completionChecksRef = useRef<Set<string>>(new Set());
+  const unconfirmedCompletionIdsRef = useRef<Set<string>>(new Set());
+  const firstMessageRequestedRef = useRef<Map<string, number>>(new Map());
   const firstMessageInFlightRef = useRef<Set<string>>(new Set());
-  const workspaceSummaryRequestedRef = useRef<Set<string>>(new Set());
-  const workspaceSummaryInFlightRef = useRef<Set<string>>(new Set());
+  const firstMessageQueueRef = useRef<ChatSummary[]>([]);
+  const firstMessageActiveCountRef = useRef(0);
+  const workspaceSummaryInFlightRef = useRef<Map<string, string>>(new Map());
   const workspacePrefetchRunningRef = useRef(false);
   const chatsByIdRef = useRef(new Map<string, ChatSummary>());
   chatsByIdRef.current = new Map(chats.map((chat) => [chat.chatId, chat]));
@@ -543,11 +546,10 @@ export function App() {
 
   const confirmBackgroundCompletion = useCallback(async (chatId: string) => {
     if (completionChecksRef.current.has(chatId)) return;
-    const token = Symbol(chatId);
-    completionChecksRef.current.set(chatId, token);
+    completionChecksRef.current.add(chatId);
     try {
-      const inputs = await chatApi.listInputs(chatId, 0, 200);
-      if (!mountedRef.current || completionChecksRef.current.get(chatId) !== token) return;
+      const inputs = await listAllInputs(chatId);
+      if (!mountedRef.current) return;
       const current = chatsByIdRef.current.get(chatId);
       if (
         current === undefined ||
@@ -555,6 +557,7 @@ export function App() {
         isChatRunning(current) ||
         isChatAttention(current)
       ) {
+        unconfirmedCompletionIdsRef.current.delete(chatId);
         return;
       }
       let latest: (typeof inputs)[number] | undefined;
@@ -563,25 +566,31 @@ export function App() {
           latest = input;
         }
       }
-      if (
-        latest === undefined ||
-        latest.kind !== 'message' ||
-        latest.status !== 'succeeded'
-      ) {
+      if (latest === undefined) {
+        unconfirmedCompletionIdsRef.current.delete(chatId);
         return;
       }
-      setRecentlyCompletedIds((currentCompleted) => {
-        if (currentCompleted.has(chatId)) return currentCompleted;
-        const next = new Set(currentCompleted);
-        next.add(chatId);
-        return next;
-      });
-    } catch {
-      // The next chat-list refresh may retry this exact completion check.
-    } finally {
-      if (completionChecksRef.current.get(chatId) === token) {
-        completionChecksRef.current.delete(chatId);
+      if (latest.kind === 'message' && latest.status === 'succeeded') {
+        unconfirmedCompletionIdsRef.current.delete(chatId);
+        setRecentlyCompletedIds((currentCompleted) => {
+          if (currentCompleted.has(chatId)) return currentCompleted;
+          const next = new Set(currentCompleted);
+          next.add(chatId);
+          return next;
+        });
+        return;
       }
+      const stillInFlight =
+        latest.status === 'pending' ||
+        latest.status === 'preparing' ||
+        latest.status === 'accepted' ||
+        latest.status === 'waiting' ||
+        latest.status === 'running';
+      if (!stillInFlight) unconfirmedCompletionIdsRef.current.delete(chatId);
+    } catch {
+      // Keep the chat's running baseline so the next chat-list refresh retries.
+    } finally {
+      completionChecksRef.current.delete(chatId);
     }
   }, []);
 
@@ -596,21 +605,35 @@ export function App() {
     const attentionNow = new Set(
       sorted.filter((chat) => isChatAttention(chat)).map((chat) => chat.chatId)
     );
+    const visibleIds = new Set(sorted.map((chat) => chat.chatId));
+    for (const pendingId of [...unconfirmedCompletionIdsRef.current]) {
+      if (!visibleIds.has(pendingId)) {
+        unconfirmedCompletionIdsRef.current.delete(pendingId);
+      }
+    }
 
     if (chatActivityBaselineReadyRef.current) {
       const toastCandidates: ChatSummary[] = [];
       for (const chat of sorted) {
-        if (viewedChatIdRef.current === chat.chatId) continue;
-        if (!previousRunningIdsRef.current.has(chat.chatId)) continue;
+        const viewed = viewedChatIdRef.current === chat.chatId;
+        const running = runningNow.has(chat.chatId);
+        const attention = attentionNow.has(chat.chatId);
+        if (viewed || running || attention) {
+          unconfirmedCompletionIdsRef.current.delete(chat.chatId);
+        }
         if (
-          !runningNow.has(chat.chatId) &&
-          !attentionNow.has(chat.chatId)
+          !viewed &&
+          !running &&
+          !attention &&
+          (previousRunningIdsRef.current.has(chat.chatId) ||
+            unconfirmedCompletionIdsRef.current.has(chat.chatId))
         ) {
+          unconfirmedCompletionIdsRef.current.add(chat.chatId);
           void confirmBackgroundCompletion(chat.chatId);
         }
         if (
           !previousAttentionIdsRef.current.has(chat.chatId) &&
-          attentionNow.has(chat.chatId)
+          attention
         ) {
           toastCandidates.push(chat);
         }
@@ -627,7 +650,10 @@ export function App() {
       }
     }
 
-    previousRunningIdsRef.current = runningNow;
+    previousRunningIdsRef.current = new Set([
+      ...runningNow,
+      ...unconfirmedCompletionIdsRef.current
+    ]);
     previousAttentionIdsRef.current = attentionNow;
     chatActivityBaselineReadyRef.current = true;
     setChats(sorted);
@@ -878,13 +904,66 @@ export function App() {
     };
   }, [applyChatList, route.kind, tabs.tabs.length]);
 
+  const pumpFirstMessageQueue = useCallback(() => {
+    while (
+      firstMessageActiveCountRef.current < 4 &&
+      firstMessageQueueRef.current.length > 0
+    ) {
+      const chat = firstMessageQueueRef.current.shift();
+      if (chat === undefined) break;
+      if (firstMessageInFlightRef.current.has(chat.chatId)) continue;
+      firstMessageInFlightRef.current.add(chat.chatId);
+      firstMessageActiveCountRef.current += 1;
+      void chatApi
+        .listInputs(chat.chatId, 0, 20)
+        .then((inputs) => {
+          if (!mountedRef.current) return;
+          const first = inputs.find(
+            (input) => input.kind === 'message' && input.text.trim() !== ''
+          );
+          const current = chatsByIdRef.current.get(chat.chatId);
+          if (first !== undefined) {
+            setFirstMessageByChatId((existing) =>
+              existing[chat.chatId] === undefined
+                ? { ...existing, [chat.chatId]: first.text }
+                : existing
+            );
+            firstMessageRequestedRef.current.set(
+              chat.chatId,
+              current?.revision ?? chat.revision
+            );
+          } else if (current?.revision === chat.revision) {
+            firstMessageRequestedRef.current.set(chat.chatId, chat.revision);
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          firstMessageActiveCountRef.current -= 1;
+          firstMessageInFlightRef.current.delete(chat.chatId);
+          pumpFirstMessageQueue();
+        });
+    }
+  }, []);
+
   useEffect(() => {
     if (loadingRoles && roles.length === 0) return;
-    const candidates: ChatSummary[] = [];
     for (const chat of chats) {
       if (chat.status !== 'active') continue;
-      if (firstMessageRequestedRef.current.has(chat.chatId)) continue;
+      if (firstMessageByChatId[chat.chatId] !== undefined) {
+        firstMessageRequestedRef.current.set(chat.chatId, chat.revision);
+        continue;
+      }
+      if (firstMessageRequestedRef.current.get(chat.chatId) === chat.revision) {
+        continue;
+      }
       if (firstMessageInFlightRef.current.has(chat.chatId)) continue;
+      if (
+        firstMessageQueueRef.current.some(
+          (queued) => queued.chatId === chat.chatId && queued.revision === chat.revision
+        )
+      ) {
+        continue;
+      }
       const roleName = roles.find((role) => role.roleId === chat.roleId)?.name;
       const currentTitle = chat.title.trim();
       const looksDefault =
@@ -893,57 +972,48 @@ export function App() {
         currentTitle === 'Untitled chat' ||
         currentTitle === '未命名聊天';
       if (!looksDefault) {
-        firstMessageRequestedRef.current.add(chat.chatId);
+        firstMessageRequestedRef.current.set(chat.chatId, chat.revision);
         continue;
       }
-      candidates.push(chat);
+      firstMessageQueueRef.current.push(chat);
     }
-    if (candidates.length === 0) return;
+    pumpFirstMessageQueue();
+  }, [chats, firstMessageByChatId, loadingRoles, pumpFirstMessageQueue, roles]);
 
-    let cursor = 0;
-    const worker = async () => {
-      while (cursor < candidates.length) {
-        const chat = candidates[cursor];
-        cursor += 1;
-        if (chat === undefined) return;
-        if (firstMessageInFlightRef.current.has(chat.chatId)) continue;
-        firstMessageInFlightRef.current.add(chat.chatId);
-        try {
-          const inputs = await chatApi.listInputs(chat.chatId, 0, 20);
-          if (!mountedRef.current) return;
-          const first = inputs.find(
-            (input) => input.kind === 'message' && input.text.trim() !== ''
-          );
-          firstMessageRequestedRef.current.add(chat.chatId);
-          if (first === undefined) continue;
-          setFirstMessageByChatId((current) =>
-            current[chat.chatId] === undefined
-              ? { ...current, [chat.chatId]: first.text }
-              : current
-          );
-        } catch {
-          // Keep the chat unrequested so the next refresh can retry.
-        } finally {
-          firstMessageInFlightRef.current.delete(chat.chatId);
+  useEffect(() => {
+    setWorkspaceByChatId((current) => {
+      let changed = false;
+      const next = { ...current };
+      for (const [chatId, summary] of Object.entries(current)) {
+        const chat = chatsByIdRef.current.get(chatId);
+        if (
+          chat === undefined ||
+          chat.directory === undefined ||
+          chat.directory !== summary.workspaceDirectory
+        ) {
+          delete next[chatId];
+          changed = true;
         }
       }
-    };
-    void Promise.all(
-      Array.from({ length: Math.min(4, candidates.length) }, () => worker())
-    );
-  }, [chats, loadingRoles, roles]);
+      return changed ? next : current;
+    });
+  }, [chats]);
 
   useEffect(() => {
     if (route.kind !== 'chat' && route.kind !== 'chat-list') return;
     if (workspacePrefetchRunningRef.current) return;
-    const candidates: Array<{ chat: ChatSummary; key: string }> = [];
+    const candidates: ChatSummary[] = [];
     for (const chat of chats) {
-      if (chat.status !== 'active') continue;
-      const key = chatWorkspaceKey(chat);
-      if (key === null) continue;
-      if (workspaceSummaryRequestedRef.current.has(key)) continue;
-      if (workspaceSummaryInFlightRef.current.has(key)) continue;
-      candidates.push({ chat, key });
+      if (
+        !chatNeedsWorkspaceSummary(
+          chat,
+          workspaceByChatId[chat.chatId],
+          workspaceSummaryInFlightRef.current.get(chat.chatId)
+        )
+      ) {
+        continue;
+      }
+      candidates.push(chat);
     }
     if (candidates.length === 0) return;
 
@@ -953,29 +1023,32 @@ export function App() {
         for (let index = 0; index < candidates.length; index += 4) {
           const batch = candidates.slice(index, index + 4);
           await Promise.allSettled(
-            batch.map(async ({ chat, key }) => {
-              workspaceSummaryInFlightRef.current.add(key);
+            batch.map(async (chat) => {
+              const directory = chat.directory;
+              if (directory === undefined) return;
+              workspaceSummaryInFlightRef.current.set(chat.chatId, directory);
               try {
                 const result = await chatApi.getChatWorkspace(chat.chatId);
                 if (!mountedRef.current || result === undefined || result === null) return;
                 const current = chatsByIdRef.current.get(chat.chatId);
                 if (
                   current === undefined ||
-                  current.directory !== chat.directory ||
+                  current.directory !== directory ||
                   result.chatId !== chat.chatId ||
-                  result.workspaceDirectory !== chat.directory
+                  result.workspaceDirectory !== directory
                 ) {
                   return;
                 }
-                workspaceSummaryRequestedRef.current.add(key);
                 setWorkspaceByChatId((currentSummaries) => ({
                   ...currentSummaries,
                   [chat.chatId]: result
                 }));
               } catch {
-                // Keep the key unrequested so the next refresh can retry.
+                // The next chat-list refresh may retry this exact directory.
               } finally {
-                workspaceSummaryInFlightRef.current.delete(key);
+                if (workspaceSummaryInFlightRef.current.get(chat.chatId) === directory) {
+                  workspaceSummaryInFlightRef.current.delete(chat.chatId);
+                }
               }
             })
           );
@@ -984,7 +1057,7 @@ export function App() {
         workspacePrefetchRunningRef.current = false;
       }
     })();
-  }, [chats, route.kind]);
+  }, [chats, route.kind, workspaceByChatId]);
 
   // Silent non-blocking prefetch & stale-while-revalidate of preferred supported runtimes.
   useEffect(() => {
@@ -1898,11 +1971,15 @@ export function App() {
           runtimePreferences={runtimePreferences}
           runtimeStatuses={runtimeStatuses}
           resources={resources}
-          onFirstUserMessage={(chatId, text) =>
-            setFirstMessageByChatId((current) =>
-              current[chatId] === undefined ? { ...current, [chatId]: text } : current
-            )
-          }
+          onFirstUserMessage={(chatId, text) => {
+            const current = chatsByIdRef.current.get(chatId);
+            if (current !== undefined) {
+              firstMessageRequestedRef.current.set(chatId, current.revision);
+            }
+            setFirstMessageByChatId((existing) =>
+              existing[chatId] === undefined ? { ...existing, [chatId]: text } : existing
+            );
+          }}
           onWorkspaceSummary={(chatId, summary) => {
             const current = chatsByIdRef.current.get(chatId);
             if (
@@ -1912,7 +1989,6 @@ export function App() {
             ) {
               return;
             }
-            workspaceSummaryRequestedRef.current.add(`${chatId}\0${current.directory}`);
             setWorkspaceByChatId((currentSummaries) => ({
               ...currentSummaries,
               [chatId]: summary

@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { serializeObjectTabs } from '../src/app/workspaceObjectTabs.js';
 
 import type {
+  ChatInput,
   ChatSummary,
   ChatWorkspaceSummary,
   RoleSummary,
@@ -17,6 +18,7 @@ import type {
 } from '../src/features/chat/types.js';
 import {
   chatBranchLabel,
+  chatNeedsWorkspaceSummary,
   chatProjectPath,
   deriveChatTaskTitle,
   isChatAttention,
@@ -35,6 +37,7 @@ const api = vi.hoisted(() => ({
   discoverRuntimes: vi.fn(),
   getMatches: vi.fn(),
   getChat: vi.fn(),
+  getRole: vi.fn(),
   listInputs: vi.fn(),
   getRecords: vi.fn(),
   getProjectContext: vi.fn(),
@@ -50,8 +53,20 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
   return {
     ...actual,
     chatApi: { ...actual.chatApi, ...api },
-    listAllInputs: (chatId: string, signal?: AbortSignal) =>
-      api.listInputs(chatId, 0, 200, signal),
+    listAllInputs: async (chatId: string, signal?: AbortSignal) => {
+      const all: ChatInput[] = [];
+      let cursor = 0;
+      for (;;) {
+        const rows = await api.listInputs(chatId, cursor, 200, signal);
+        all.push(...rows);
+        if (rows.length < 200) return all;
+        const next = Math.max(...rows.map((row) => row.queueOrder));
+        if (!Number.isInteger(next) || next <= cursor) {
+          throw new Error('输入分页没有前进。');
+        }
+        cursor = next;
+      }
+    },
     listAllRecords: async (chatId: string, signal?: AbortSignal) => {
       const page = await api.getRecords(chatId, 0, 200, signal);
       return page.records;
@@ -194,6 +209,7 @@ beforeEach(() => {
     candidates: []
   });
   api.getChat.mockResolvedValue(makeChat());
+  api.getRole.mockResolvedValue(role);
   api.listInputs.mockResolvedValue([]);
   api.getRecords.mockResolvedValue({ records: [], hasMore: false, nextSequence: 0 });
   api.getProjectContext.mockResolvedValue({
@@ -237,6 +253,27 @@ describe('UXR1-M1 chat overview helpers', () => {
       chatBranchLabel(chat, { ...makeWorkspace(CHAT_ID, '/stale/directory') })
     ).toBeNull();
     expect(projectNameFromPath(REPO)).toBe('workbench');
+    expect(chatNeedsWorkspaceSummary(chat, undefined)).toBe(true);
+    expect(
+      chatNeedsWorkspaceSummary(chat, makeWorkspace(CHAT_ID, WORKTREE))
+    ).toBe(false);
+    expect(
+      chatNeedsWorkspaceSummary(chat, makeWorkspace(CHAT_ID, '/stale/directory'))
+    ).toBe(true);
+    expect(
+      chatNeedsWorkspaceSummary(
+        { ...chat, directory: '/Users/local/repos/other' },
+        makeWorkspace(CHAT_ID, WORKTREE)
+      )
+    ).toBe(true);
+    expect(chatNeedsWorkspaceSummary(chat, undefined, WORKTREE)).toBe(false);
+    const otherDirectoryChat = { ...chat, directory: '/Users/local/repos/other' };
+    expect(
+      chatNeedsWorkspaceSummary(otherDirectoryChat, makeWorkspace(CHAT_ID, WORKTREE))
+    ).toBe(true);
+    expect(
+      chatNeedsWorkspaceSummary(chat, makeWorkspace(CHAT_ID, '/Users/local/repos/other'))
+    ).toBe(true);
     expect(
       deriveChatTaskTitle(chat, role.name, '实现项目分组的自动任务标题并展示真实分支与 worktree 标记')
     ).toBe('实现项目分组的自动任务标题并展示真实分支与 worktr');
@@ -424,6 +461,179 @@ describe('UXR1-M1 background polling transitions', () => {
     expect(await screen.findByText('执行失败，等待查看')).toBeVisible();
     expect(screen.getByRole('button', { name: '查看' })).toBeVisible();
   });
+
+  it('uses the true latest input beyond the first 200 rows and retries until that latest input succeeds', async () => {
+    seedOpenRoleTab();
+    api.listChats.mockResolvedValue([
+      makeChat({ currentExecutionState: 'running' })
+    ]);
+    const firstPage = Array.from({ length: 200 }, (_, index) => ({
+      inputId: `old-${index}`,
+      chatId: CHAT_ID,
+      kind: 'message' as const,
+      text: `old ${index}`,
+      status: 'succeeded' as const,
+      queueOrder: index + 1,
+      revision: 1,
+      createdAt: '2026-12-05T00:00:00.000Z',
+      updatedAt: '2026-12-05T00:00:00.000Z'
+    }));
+    let latestStatus: 'running' | 'succeeded' = 'running';
+    api.listInputs.mockImplementation(
+      async (_chatId: string, cursor = 0, limit = 200) => {
+        if (limit === 20) return [];
+        if (cursor === 0) return firstPage;
+        return [
+          {
+            inputId: 'latest-201',
+            chatId: CHAT_ID,
+            kind: 'message' as const,
+            text: 'latest 201',
+            status: latestStatus,
+            queueOrder: 201,
+            revision: 1,
+            createdAt: '2026-12-05T00:00:00.000Z',
+            updatedAt: '2026-12-05T00:00:00.000Z'
+          }
+        ];
+      }
+    );
+    render(<App />);
+
+    await screen.findAllByText('产品工程师');
+    await waitFor(() =>
+      expect(document.querySelector('.global-sidebar__activity.is-running')).toBeInTheDocument()
+    );
+
+    api.listChats.mockResolvedValue([makeChat({ currentExecutionState: undefined })]);
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(
+        api.listInputs.mock.calls.filter((call) => call[2] === 200).length
+      ).toBeGreaterThanOrEqual(2)
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(document.querySelector('.global-sidebar__activity.is-completed')).toBeNull();
+
+    latestStatus = 'succeeded';
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(document.querySelector('.global-sidebar__activity.is-completed')).toBeInTheDocument()
+    );
+  });
+
+  it('re-reads an initially empty first message after the chat revision advances', async () => {
+    seedOpenRoleTab();
+    const initial = makeChat({
+      currentExecutionState: 'running',
+      revision: 1
+    });
+    api.listChats.mockResolvedValue([initial]);
+    let firstMessageReads = 0;
+    api.listInputs.mockImplementation(
+      async (_chatId: string, _cursor = 0, limit = 200) => {
+        if (limit !== 20) return [];
+        firstMessageReads += 1;
+        if (firstMessageReads === 1) return [];
+        return [
+          {
+            inputId: 'first-message-after-empty',
+            chatId: CHAT_ID,
+            kind: 'message' as const,
+            text: '首条消息驱动的新任务标题',
+            status: 'running' as const,
+            queueOrder: 1,
+            revision: 1,
+            createdAt: '2026-12-05T00:00:00.000Z',
+            updatedAt: '2026-12-05T00:00:00.000Z'
+          }
+        ];
+      }
+    );
+    render(<App />);
+
+    await screen.findAllByText('产品工程师');
+    await waitFor(() => expect(firstMessageReads).toBe(1));
+
+    api.listChats.mockResolvedValue([
+      { ...initial, revision: 2, updatedAt: '2026-12-05T00:05:00.000Z' }
+    ]);
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(firstMessageReads).toBe(2));
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: /查看后台对话活动/ }));
+    const peek = await screen.findByRole('dialog', { name: '活跃对话速览' });
+    expect(within(peek).getByText(/首条消息驱动的新任务标题/)).toBeVisible();
+  });
+
+  it('retries a failed completion lookup on the next refresh instead of dropping the running baseline', async () => {
+    seedOpenRoleTab();
+    api.listChats.mockResolvedValue([
+      makeChat({ currentExecutionState: 'running' })
+    ]);
+    let completionAttempts = 0;
+    api.listInputs.mockImplementation(
+      async (_chatId: string, _cursor = 0, limit = 200) => {
+        if (limit === 20) return [];
+        completionAttempts += 1;
+        if (completionAttempts === 1) throw new Error('completion lookup failed');
+        return [
+          {
+            inputId: 'succeeded-after-retry',
+            chatId: CHAT_ID,
+            kind: 'message' as const,
+            text: 'succeeded after retry',
+            status: 'succeeded' as const,
+            reasonCode: 'completed',
+            queueOrder: 1,
+            revision: 1,
+            createdAt: '2026-12-05T00:00:00.000Z',
+            updatedAt: '2026-12-05T00:01:00.000Z'
+          }
+        ];
+      }
+    );
+    render(<App />);
+
+    await screen.findAllByText('产品工程师');
+    await waitFor(() =>
+      expect(document.querySelector('.global-sidebar__activity.is-running')).toBeInTheDocument()
+    );
+
+    api.listChats.mockResolvedValue([makeChat({ currentExecutionState: undefined })]);
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(completionAttempts).toBe(1));
+    expect(document.querySelector('.global-sidebar__activity.is-completed')).toBeNull();
+
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(document.querySelector('.global-sidebar__activity.is-completed')).toBeInTheDocument()
+    );
+  });
 });
 
 describe('UXR1-M1 single-line composer and model picker', () => {
@@ -458,6 +668,14 @@ describe('UXR1-M1 single-line composer and model picker', () => {
     await user.click(screen.getByRole('button', { name: '取消' }));
     expect(screen.queryByLabelText('项目相对路径')).toBeNull();
     expect(textarea.value).toBe('保留正文');
+
+    await user.click(screen.getByRole('button', { name: '添加附件或引用' }));
+    await user.click(screen.getByRole('menuitem', { name: /引用工作区文件/ }));
+    expect(screen.getByLabelText('项目相对路径')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '添加附件或引用' }));
+    await user.click(screen.getByRole('menuitem', { name: /引用工作区文件/ }));
+    expect(screen.queryByLabelText('项目相对路径')).toBeNull();
+    await waitFor(() => expect(textarea).toHaveFocus());
   });
 
   it('searches the real model list, selects a model and thinking effort, and supports restoring agent defaults', async () => {
@@ -561,6 +779,53 @@ describe('UXR1-M1 single-line composer and model picker', () => {
     expect(screen.getByRole('button', { name: 'medium' })).toHaveAttribute(
       'aria-pressed',
       'true'
+    );
+  });
+
+  it('clears an old thinking override when switching to a model with no declared thinking levels', async () => {
+    const user = userEvent.setup();
+    const chat = makeChat({
+      settings: {
+        model: { providerId: 'opencode-go', modelId: 'model-a' },
+        thinking: { variant: 'high' }
+      }
+    });
+    api.updateSettings.mockResolvedValue({
+      ...chat,
+      revision: 2,
+      settings: { model: { providerId: 'openai', modelId: 'model-b' } }
+    });
+    render(
+      <ChatSettingsDialog
+        chat={chat}
+        role={role}
+        configs={[]}
+        nativeModels={[
+          {
+            providerId: 'opencode-go',
+            modelId: 'model-a',
+            displayName: 'Model A',
+            efforts: ['high']
+          },
+          {
+            providerId: 'openai',
+            modelId: 'model-b',
+            displayName: 'Model B'
+          }
+        ]}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />
+    );
+
+    await user.click(screen.getByRole('option', { name: /Model B/ }));
+    await user.click(screen.getByRole('button', { name: '保存设置' }));
+    await waitFor(() =>
+      expect(api.updateSettings).toHaveBeenCalledWith(CHAT_ID, {
+        expectedRevision: 1,
+        model: { providerId: 'openai', modelId: 'model-b' },
+        thinking: null
+      })
     );
   });
 
@@ -693,6 +958,52 @@ describe('UXR1-M1 succeeded turn and chat shell', () => {
     const primaryNav = screen.getByRole('navigation', { name: '主导航' });
     await user.click(within(primaryNav).getByRole('button', { name: '对话' }));
     expect(window.location.pathname).toBe('/chats');
+  });
+
+  it('closes a middle mixed tab to its right neighbour and keeps the remaining chat remembered', async () => {
+    const user = userEvent.setup();
+    const secondDirectory = '/Users/local/repos/second';
+    const second = makeChat({
+      chatId: OTHER_CHAT_ID,
+      title: '第二个任务',
+      directory: secondDirectory,
+      updatedAt: '2026-12-04T00:00:00.000Z'
+    });
+    api.listChats.mockResolvedValue([makeChat(), second]);
+    api.getChat.mockImplementation(async (chatId: string) =>
+      chatId === OTHER_CHAT_ID ? second : makeChat()
+    );
+    api.getChatWorkspace.mockImplementation(async (chatId: string) =>
+      chatId === OTHER_CHAT_ID
+        ? makeWorkspace(OTHER_CHAT_ID, secondDirectory)
+        : makeWorkspace(CHAT_ID, WORKTREE)
+    );
+    api.getProjectContext.mockImplementation(async (chatId: string) => ({
+      chatId,
+      authorized: true,
+      workspaceDirectory: chatId === OTHER_CHAT_ID ? secondDirectory : WORKTREE
+    }));
+    window.history.replaceState({}, '', `/chats/${OTHER_CHAT_ID}`);
+    window.sessionStorage.setItem(
+      'workbench.workspace-tabs.v2',
+      serializeObjectTabs({
+        tabs: [
+          { kind: 'chat', id: CHAT_ID, title: '产品工程师' },
+          { kind: 'chat', id: OTHER_CHAT_ID, title: '第二个任务' },
+          { kind: 'role', id: ROLE_ID, title: '产品工程师' }
+        ],
+        activeKey: `chat:${OTHER_CHAT_ID}`
+      })
+    );
+    render(<App />);
+
+    await screen.findByLabelText('给 产品工程师 发消息');
+    await user.click(screen.getByRole('button', { name: '关闭 第二个任务' }));
+    await waitFor(() => expect(window.location.pathname).toBe(`/roles/${ROLE_ID}`));
+
+    const primaryNav = screen.getByRole('navigation', { name: '主导航' });
+    await user.click(within(primaryNav).getByRole('button', { name: '对话' }));
+    await waitFor(() => expect(window.location.pathname).toBe(`/chats/${CHAT_ID}`));
   });
 
   it('removes ObjectTabs on non-chat pages and returns to the remembered chat from the global sidebar', async () => {

@@ -197,7 +197,7 @@ While read-only (`isController === false`), zero write or resize requests are se
 
 ## UXR1-M1 shell activity, project tasks and single-line chat studio
 
-- **Global shell activity (2026-12-05)**：非 `/chats` 路由不再渲染顶部 `ObjectTabs`；已打开页面与草稿状态仍保留在 `workspaceObjectTabs`/`objectDrafts` 中。全局导航「对话」记忆最近活跃且仍在开放标签内的有效聊天，并从服务器摘要派生后台运行、失败/暂停与刚完成状态，提供克制的活动微标、活跃对话速览和右下角失败/暂停提示；无活动时不显示多余徽标。后台完成不以已清空的展示字段猜测，只有权威输入终态为 `succeeded` 才标记未读完成，失败保留为失败/暂停。
-- **Conversation stage**：聊天左栏默认按 `项目 | 智能体 | 最近` 分组。项目键优先使用 `/api/chats/:chatId/workspace` 返回的 Git `repoRoot`，其次为工作区目录；无目录会话归入临时对话并固定置底。项目行展示派生任务标题、真实分支与 `worktree` 标记、智能体缩略标和状态；分组计数右对齐。侧栏按需读取的工作区摘要与首条消息摘要按目录身份校验，迟到回包不得覆盖当前目录；请求采用有限并发且失败可在后续刷新重试。侧栏摘要只作为显示事实，不持久化或替代权威 Chat/Git 读取。
+- **Global shell activity (2026-12-05)**：非 `/chats` 路由不再渲染顶部 `ObjectTabs`；已打开页面与草稿状态仍保留在 `workspaceObjectTabs`/`objectDrafts` 中。全局导航「对话」记忆最近活跃且仍在开放标签内的有效聊天，并从服务器摘要派生后台运行、失败/暂停与刚完成状态，提供克制的活动微标、活跃对话速览和右下角失败/暂停提示；无活动时不显示多余徽标。后台完成不以已清空的展示字段猜测，而是按完整分页读取权威输入并取 `queueOrder` 最大项，只有最新 message input 为 `succeeded` 才标记未读完成；查询失败保留运行基线并在后续刷新重试，失败/暂停保持真实失败语义。
+- **Conversation stage**：聊天左栏默认按 `项目 | 智能体 | 最近` 分组。项目键优先使用 `/api/chats/:chatId/workspace` 返回的 Git `repoRoot`，其次为工作区目录；无目录会话归入临时对话并固定置底。项目行展示派生任务标题、真实分支与 `worktree` 标记、智能体缩略标和状态；分组计数右对齐。侧栏按需读取的工作区摘要与首条消息摘要按目录身份校验，迟到回包不得覆盖当前目录；工作区缓存只保留当前目录的 `ready` 状态，目录变化/回切自然重取；首条消息按 `(chatId, revision)` 命中，空结果在新 revision 重取。两类预取共用最多 4 个在途请求的跨渲染并发池，失败可在后续刷新重试。侧栏摘要只作为显示事实，不持久化或替代权威 Chat/Git 读取。
 - **Composer & model picker**：附件、项目引用和 `@` 提及合并为单一 `+` 菜单；权限、模型与思考控制保持单行幽灵态，模型文本独立 ellipsis 且保留固定下拉箭头；精确引用表单支持取消、Escape 和再次点击菜单项关闭，正文草稿与焦点保留。模型设置弹窗优先使用已加载的 Runtime 原生模型目录，支持搜索、模型点选、思考强度分段和恢复跟随角色；普通点选只展示当前有效模型声明的思考档位，切换模型会重置不支持的历史档位，CLI 未返回目录时保留折叠的手动输入。`PermissionModeMenu` 继续按 `capabilities.permissionModes` 置灰不支持档位。
 - **Responsive chrome**：`<=640px` 对话页顶栏收敛为单行，工作区/终端标签转为图标，Composer 保持紧凑双层且无横向溢出；ObjectTab 条在窄屏隐藏。主题继续使用本地 Crisp Gallery Light / Cool Zinc 深浅 token，正常完成状态为中性灰，语义绿/琥珀/红只表示真实运行、失败或等待处理。

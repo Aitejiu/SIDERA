@@ -191,10 +191,17 @@ export function ChatSettingsDialog({
     setProviderId(model.providerId);
     setModelId(model.modelId);
     setVariant('');
-    const replacement = legalThinkingFor(model);
-    if (replacement !== undefined) {
-      setThinkingFollow(false);
-      setThinkingVariant(replacement);
+    const hasThinkingLevels =
+      (model.efforts?.length ?? 0) > 0 || model.defaultEffort !== undefined;
+    if (!hasThinkingLevels) {
+      setThinkingFollow(true);
+      setThinkingVariant('');
+    } else {
+      const replacement = legalThinkingFor(model);
+      if (replacement !== undefined) {
+        setThinkingFollow(false);
+        setThinkingVariant(replacement);
+      }
     }
     setError(null);
   };
