@@ -127,6 +127,7 @@ export function SkillsPage({
             aria-label="搜索技能"
             placeholder="搜索技能名称或说明…"
             value={search}
+            autoComplete="off"
             onChange={(event) => setSearch(event.target.value)}
           />
         </label>
@@ -162,7 +163,7 @@ export function SkillsPage({
             }
           />
         ) : scope === 'archived' ? (
-          <EmptyState title="还没有已归档 Skill" description="归档后的 Skill 会出现在这里。" />
+          <EmptyState title="还没有已归档技能" description="归档后的技能会出现在这里。" />
         ) : (
           <EmptyState
             title="还没有技能"

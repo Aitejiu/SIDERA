@@ -1258,6 +1258,7 @@ export function NewAgentDialog({
           setBuilderObserveError(null);
 
           if (snap.state === 'succeeded') {
+            setBuilderStopError(null);
             if (
               snap.nativeSessionRef !== undefined &&
               snap.nativeSessionRef.runtimeId === turn.carrierRuntimeId
@@ -1326,6 +1327,7 @@ export function NewAgentDialog({
           }
 
           if (snap.state === 'interrupted') {
+            setBuilderStopError(null);
             setBuilderMessages((prev) =>
               prev.map((msg) =>
                 msg.id === turn.assistantMessageId
@@ -1343,6 +1345,7 @@ export function NewAgentDialog({
           }
 
           if (snap.state === 'failed') {
+            setBuilderStopError(null);
             const msgText = snap.errorMessage ?? terminalBuilderErrorFallback(snap.state);
             setBuilderError(msgText);
             setBuilderInput((current) =>
@@ -1382,6 +1385,7 @@ export function NewAgentDialog({
             pollError.reasonCode === 'builder_turn_not_found'
           ) {
             setBuilderError(message);
+            setBuilderStopError(null);
             setBuilderInput((current) =>
               current.trim() === '' ? lastBuilderPromptRef.current : current
             );
@@ -2093,6 +2097,7 @@ export function NewAgentDialog({
                     value={builderInput}
                     rows={3}
                     maxLength={16000}
+                    autoComplete="off"
                     disabled={!canSendBuilder || busy}
                     onChange={(event) => {
                       setBuilderInput(event.target.value);
@@ -2126,7 +2131,11 @@ export function NewAgentDialog({
                   ) : (
                     <button
                       type="button"
-                      className="secondary-button"
+                      className={
+                        builderError !== null && builderActiveTurn === null
+                          ? 'quiet-button'
+                          : 'secondary-button'
+                      }
                       disabled={
                         !canSendBuilder ||
                         builderInput.trim() === '' ||
@@ -2186,6 +2195,7 @@ export function NewAgentDialog({
                         aria-label="名称"
                         placeholder="例如：代码审查专家、架构顾问"
                         value={name}
+                        autoComplete="off"
                         disabled={busy || writeUncertain !== null}
                         maxLength={200}
                         onChange={(event) => setName(event.target.value)}
@@ -2197,6 +2207,7 @@ export function NewAgentDialog({
                         aria-label="简介（可选）"
                         placeholder="一句话说明它擅长什么…"
                         value={description}
+                        autoComplete="off"
                         disabled={busy || writeUncertain !== null}
                         maxLength={4000}
                         onChange={(event) => setDescription(event.target.value)}
@@ -2232,6 +2243,8 @@ export function NewAgentDialog({
                         aria-label="系统指令（可选）"
                         placeholder="可选：定义智能体的工作风格、规范或默认约束，创建后也可随时调整…"
                         value={instructions}
+                        autoComplete="off"
+                        spellCheck={false}
                         disabled={busy || writeUncertain !== null}
                         rows={4}
                         onChange={(event) => setInstructions(event.target.value)}

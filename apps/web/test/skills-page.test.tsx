@@ -143,7 +143,7 @@ describe('Skills directory', () => {
     expect(screen.getByText('共享技能')).toBeVisible();
   });
 
-  it('separates loading, failure and genuinely empty library states', () => {
+  it('separates loading, failure and genuinely empty library states', async () => {
     const onRetry = vi.fn();
     const base = {
       resources: [],
@@ -159,6 +159,9 @@ describe('Skills directory', () => {
     expect(screen.getByRole('button', { name: '重试读取' })).toBeVisible();
     rerender(<SkillsPage {...base} loading={false} error={null} />);
     expect(screen.getByText('还没有技能')).toBeVisible();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: /已归档/ }));
+    expect(screen.getByText('还没有已归档技能')).toBeVisible();
   });
 
   it('creates the resource once and saves the complete SKILL.md snapshot through the package PUT', async () => {

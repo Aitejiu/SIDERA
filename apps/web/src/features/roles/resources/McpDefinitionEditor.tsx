@@ -180,6 +180,8 @@ function ValueRows({
                 aria-label={`${label}名称 ${index + 1}`}
                 placeholder="名称"
                 value={row.key}
+                autoComplete="off"
+                spellCheck={false}
                 onChange={(event) => update(index, { key: event.target.value })}
               />
               <select
@@ -197,6 +199,8 @@ function ValueRows({
                   aria-label={`${label}值 ${index + 1}`}
                   placeholder="值"
                   value={row.value}
+                  autoComplete="off"
+                  spellCheck={false}
                   onChange={(event) => update(index, { value: event.target.value })}
                 />
               ) : (
@@ -369,7 +373,7 @@ export function McpDefinitionEditor({
       setBase(updated);
       setDirty(false);
       onDefinitionSaved?.(updated);
-      if (mode === 'bind' && base === undefined && onSaveAndBind !== undefined) {
+      if (mode === 'bind' && onSaveAndBind !== undefined) {
         try {
           await onSaveAndBind(updated);
           onSaved(updated, true);
@@ -457,11 +461,17 @@ export function McpDefinitionEditor({
             <button
               type="button"
               className="primary-button"
-              onClick={() => void retryBind()}
-              disabled={busy}
+              onClick={() => void (dirty ? save('bind') : retryBind())}
+              disabled={busy || loading}
             >
               <Save size={14} aria-hidden="true" />
-              {busy ? '正在绑定…' : '重试绑定到当前智能体'}
+              {busy
+                ? dirty
+                  ? '正在保存…'
+                  : '正在绑定…'
+                : dirty
+                  ? '保存新修订并绑定'
+                  : '重试绑定到当前智能体'}
             </button>
           ) : (
             <button
@@ -484,6 +494,7 @@ export function McpDefinitionEditor({
               <span>显示名称</span>
               <input
                 value={name}
+                autoComplete="off"
                 onChange={(event) => {
                   setName(event.target.value);
                   setDirty(true);
@@ -496,6 +507,7 @@ export function McpDefinitionEditor({
               <span>说明（可选）</span>
               <textarea
                 value={description}
+                autoComplete="off"
                 onChange={(event) => {
                   setDescription(event.target.value);
                   setDirty(true);
@@ -570,6 +582,8 @@ export function McpDefinitionEditor({
                   <input
                     aria-label={`命令参数 ${index + 1}`}
                     value={arg}
+                    autoComplete="off"
+                    spellCheck={false}
                     onChange={(event) =>
                       update({
                         command: state.command.map((value, commandIndex) =>
@@ -596,7 +610,12 @@ export function McpDefinitionEditor({
             </div>
             <label className="field">
               <span>cwd（可选，绝对路径）</span>
-              <input value={state.cwd} onChange={(event) => update({ cwd: event.target.value })} />
+              <input
+                value={state.cwd}
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(event) => update({ cwd: event.target.value })}
+              />
             </label>
             <ValueRows
               label="环境变量"
@@ -611,6 +630,8 @@ export function McpDefinitionEditor({
               <span>URL</span>
               <input
                 value={state.url}
+                autoComplete="off"
+                spellCheck={false}
                 onChange={(event) => update({ url: event.target.value })}
                 placeholder="http(s)://…"
               />

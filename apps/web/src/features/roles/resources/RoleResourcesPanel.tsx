@@ -205,7 +205,37 @@ export function RoleResourcesPanel({
     }
   };
 
+  const applyLatestRole = (
+    latest: RoleSummary,
+    options: { readonly markConflict: boolean }
+  ): ReturnType<typeof mergeRoleResources> => {
+    const merged = mergeRoleResources(baseline, refs, latest.resources);
+    const nextDirty =
+      merged.conflicts.length > 0 || !refsEqual(merged.refs, latest.resources);
+    setBaseline(latest.resources);
+    setBaseRevision(latest.revision);
+    setRefs(merged.refs);
+    setDirty(nextDirty);
+    setConflicts(merged.conflicts);
+    setConflict(options.markConflict && merged.conflicts.length > 0);
+    if (nextDirty) {
+      writeDraft(key, {
+        refs: merged.refs,
+        dirty: true,
+        baseRefs: latest.resources,
+        baseRevision: latest.revision,
+        ...(merged.conflicts.length === 0 ? {} : { conflicts: merged.conflicts })
+      } satisfies RoleResourcesDraft);
+    } else {
+      clearDraft(key);
+    }
+    return merged;
+  };
+
   const saveAndBindMcp = async (resource: ResourceSummary) => {
+    if (conflicts.length > 0) {
+      throw new Error('请先在能力页处理未解决的资源冲突后再绑定。');
+    }
     if (busy) {
       throw new Error('资源绑定保存正在进行中，请稍候再重试绑定。');
     }
@@ -225,6 +255,7 @@ export function RoleResourcesPanel({
     ];
     setLocalBusy(true);
     setError(null);
+    setNotice(null);
     try {
       const next = await chatApi.updateRole(role.roleId, baseRevision, {
         resources: nextRefs
@@ -243,6 +274,37 @@ export function RoleResourcesPanel({
       setNotice('MCP 定义已保存并绑定到当前智能体。');
     } catch (bindError) {
       completeObjectSave(token);
+      if (
+        bindError instanceof ApiError &&
+        bindError.reasonCode === 'revision_conflict'
+      ) {
+        setConflict(true);
+        let latest: RoleSummary;
+        try {
+          latest = await chatApi.getRole(role.roleId);
+        } catch (readError) {
+          const message =
+            readError instanceof Error ? readError.message : String(readError);
+          setError(`角色修订冲突；读取最新角色失败：${message}`);
+          throw readError;
+        }
+        if (latest.roleId !== role.roleId) {
+          const message = '角色修订冲突；读取到的不是同一角色，请关闭弹窗后重试。';
+          setError(message);
+          throw new Error(message);
+        }
+        void Promise.resolve(onReloadRole()).catch(() => undefined);
+        const merged = applyLatestRole(latest, { markConflict: true });
+        if (merged.conflicts.length > 0) {
+          const message = `角色修订冲突已刷新到 ${latest.revision}；仍有资源冲突，请关闭弹窗后在能力页解决。`;
+          setError(message);
+          throw new Error(message);
+        }
+        setConflict(false);
+        const message = `角色修订冲突已刷新到 ${latest.revision}；MCP 定义已保存为修订 ${resource.revision}，请点击「重试绑定到当前智能体」。`;
+        setNotice(message);
+        throw new Error(message);
+      }
       const message = bindError instanceof Error ? bindError.message : String(bindError);
       setError(message);
       throw bindError;
@@ -334,26 +396,7 @@ export function RoleResourcesPanel({
         setError('未能读取同一角色的最新修订；保留当前草稿，未自动写入。');
         return;
       }
-      const merged = mergeRoleResources(baseline, refs, latest.resources);
-      const nextDirty =
-        merged.conflicts.length > 0 || !refsEqual(merged.refs, latest.resources);
-      setBaseline(latest.resources);
-      setBaseRevision(latest.revision);
-      setConflicts(merged.conflicts);
-      setRefs(merged.refs);
-      setDirty(nextDirty);
-      setConflict(false);
-      if (nextDirty) {
-        writeDraft(key, {
-          refs: merged.refs,
-          dirty: true,
-          baseRefs: latest.resources,
-          baseRevision: latest.revision,
-          ...(merged.conflicts.length === 0 ? {} : { conflicts: merged.conflicts })
-        } satisfies RoleResourcesDraft);
-      } else {
-        clearDraft(key);
-      }
+      const merged = applyLatestRole(latest, { markConflict: false });
       if (merged.conflicts.length > 0) {
         setError(`资源冲突：${merged.conflicts.map((item) => item.resourceId.slice(0, 8)).join('、')}；已保留本地冲突意图，未自动写入。`);
       } else {

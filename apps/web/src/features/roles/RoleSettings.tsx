@@ -386,8 +386,15 @@ function hasUnlandedIdentityOrOverrideDiff(
     return true;
   }
   // R3-01: preferred_switch preserves existing role.model/thinking overrides; only save clears overrides.
-  if (source === 'save' && (liveSelf.model !== undefined || liveSelf.thinking !== undefined)) {
-    return true;
+  if (source === 'save') {
+    const expectedModel = submittedDirty.has('model')
+      ? modelOf(submittedValues)
+      : undefined;
+    const expectedThinking = submittedDirty.has('thinking')
+      ? thinkingOf(submittedValues)
+      : undefined;
+    if (!sameModelSelection(liveSelf.model, expectedModel)) return true;
+    if (!sameThinkingSelection(liveSelf.thinking, expectedThinking)) return true;
   }
   return false;
 }
@@ -598,6 +605,26 @@ function thinkingOf(form: {
   if (!form.thinkingOverride) return undefined;
   const variant = form.thinkingVariant.trim();
   return variant === '' ? undefined : { variant };
+}
+
+function sameModelSelection(
+  left: ModelSelection | undefined,
+  right: ModelSelection | undefined
+): boolean {
+  if (left === undefined || right === undefined) return left === right;
+  return (
+    left.providerId === right.providerId &&
+    left.modelId === right.modelId &&
+    (left.variant ?? '') === (right.variant ?? '')
+  );
+}
+
+function sameThinkingSelection(
+  left: ThinkingSelection | undefined,
+  right: ThinkingSelection | undefined
+): boolean {
+  if (left === undefined || right === undefined) return left === right;
+  return left.variant === right.variant;
 }
 
 function nativeAuthBadge(status: RuntimeNativeStatus | null): {
@@ -1314,6 +1341,11 @@ export function RoleSettings({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [role.roleId, role.revision]);
 
+  useEffect(() => {
+    setLoginNotice(null);
+    setLoginError(null);
+  }, [role.roleId]);
+
   const selectedModelEntry = useMemo(
     () =>
       (nativeStatus?.models ?? []).find(
@@ -1447,6 +1479,8 @@ export function RoleSettings({
     setNativeLoading(true);
     setManualFallbackOpen(false);
     setManualFallbackDirtyForRuntimeId(null);
+    setLoginNotice(null);
+    setLoginError(null);
     setError(null);
     setNotice(null);
     const nextDirty = new Set(dirty);
@@ -2401,12 +2435,8 @@ export function RoleSettings({
       }
 
       const primaryDirty: Set<Field> = new Set(
-        [...snapshotDirty].filter(
-          (field) => field !== 'runtimeConfigId' && field !== 'model' && field !== 'thinking'
-        )
+        [...snapshotDirty].filter((field) => field !== 'runtimeConfigId')
       );
-      if (snapshotDirty.has('model')) primaryDirty.add('model');
-      if (snapshotDirty.has('thinking')) primaryDirty.add('thinking');
 
       const token = beginObjectSave(key);
       if (token === null) {
@@ -2675,6 +2705,7 @@ export function RoleSettings({
             <input
               aria-label="名称"
               value={name}
+              autoComplete="off"
               maxLength={200}
               onChange={(event) => {
                 bumpObjectEditVersion(key);
@@ -2689,6 +2720,7 @@ export function RoleSettings({
             <textarea
               aria-label="说明"
               value={description}
+              autoComplete="off"
               maxLength={4000}
               rows={2}
               onChange={(event) => {
@@ -2859,6 +2891,7 @@ export function RoleSettings({
                         <input
                           aria-label="手动 Provider"
                           value={selectedProviderId}
+                          autoComplete="off"
                           disabled={busy}
                           spellCheck={false}
                           onChange={(event) => {
@@ -2880,6 +2913,7 @@ export function RoleSettings({
                         <input
                           aria-label="手动 Model"
                           value={selectedModelId}
+                          autoComplete="off"
                           disabled={busy}
                           spellCheck={false}
                           onChange={(event) => {
@@ -2901,6 +2935,7 @@ export function RoleSettings({
                         <input
                           aria-label="手动思考档位"
                           value={selectedEffort}
+                          autoComplete="off"
                           disabled={busy}
                           spellCheck={false}
                           onChange={(event) => {
@@ -3232,6 +3267,7 @@ export function RoleSettings({
                     <span>Provider</span>
                     <input
                       value={providerId}
+                      autoComplete="off"
                       onChange={(event) => {
                         bumpObjectEditVersion(key);
                         setProviderId(event.target.value);
@@ -3247,6 +3283,7 @@ export function RoleSettings({
                     <span>Model</span>
                     <input
                       value={modelId}
+                      autoComplete="off"
                       onChange={(event) => {
                         bumpObjectEditVersion(key);
                         setModelId(event.target.value);
@@ -3262,6 +3299,7 @@ export function RoleSettings({
                     <span>Variant（可选）</span>
                     <input
                       value={variant}
+                      autoComplete="off"
                       onChange={(event) => {
                         bumpObjectEditVersion(key);
                         setVariant(event.target.value);
@@ -3298,6 +3336,7 @@ export function RoleSettings({
                     <span>Thinking variant</span>
                     <input
                       value={thinkingVariant}
+                      autoComplete="off"
                       onChange={(event) => {
                         bumpObjectEditVersion(key);
                         setThinkingVariant(event.target.value);

@@ -1778,6 +1778,7 @@
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .config-notice code {
@@ -2194,7 +2195,6 @@
   line-height: 20px;
 }
 
-.role-overview__aside,
 .settings-layout__aside,
 .runtime-detail__aside {
   padding: 20px;

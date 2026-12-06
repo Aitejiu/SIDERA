@@ -15,7 +15,7 @@ import type {
   RuntimeNativeStatus
 } from '../src/features/chat/types.js';
 import { clearAllDrafts, draftKey, writeDraft } from '../src/app/objectDrafts.js';
-import { clearAllObjectSaves } from '../src/app/objectSave.js';
+import { beginObjectSave, clearAllObjectSaves } from '../src/app/objectSave.js';
 
 const api = vi.hoisted(() => ({
   nativeStatus: vi.fn(),
@@ -510,6 +510,9 @@ describe('UXR1-M3 agents and pages redesign', () => {
     expect(
       document.querySelectorAll('.create-builder-msg--assistant .create-builder-msg__bubble')
     ).toHaveLength(0);
+    expect(
+      screen.getByRole('button', { name: '生成草稿' })
+    ).toHaveClass('quiet-button');
   });
 
   it('keeps the saved definition revision and allows retrying a failed MCP bind', async () => {
@@ -630,6 +633,246 @@ describe('UXR1-M3 agents and pages redesign', () => {
         })
       )
     );
+  });
+
+  it('recovers a real role 409 through RoleResourcesPanel and retries the bind with the latest revision', async () => {
+    const user = userEvent.setup();
+    const created: ResourceSummary = {
+      resourceId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+      kind: 'mcp',
+      name: '409 恢复 MCP',
+      description: '',
+      revision: 1,
+      archived: false,
+      missing: [],
+      runnable: true,
+      ownership: { kind: 'shared' },
+      configuration: {},
+      createdAt: '2026-12-06T00:00:00.000Z',
+      updatedAt: '2026-12-06T00:00:00.000Z'
+    };
+    const saved = { ...created, revision: 2 };
+    const latestRole = { ...baseRole, revision: 2 };
+    const finalRole = {
+      ...baseRole,
+      revision: 3,
+      resources: [{ resourceId: created.resourceId, revision: 2 }]
+    };
+    const { ApiError } = await import('../src/shared/api/client.js');
+    const onRoleChanged = vi.fn();
+    const onReloadRole = vi.fn(async () => latestRole);
+    api.getRole.mockResolvedValueOnce(latestRole);
+    api.createResource.mockResolvedValueOnce(created);
+    api.saveMcpDefinition.mockResolvedValueOnce(saved);
+    api.updateRole
+      .mockRejectedValueOnce(new ApiError(409, 'revision_conflict', '角色修订冲突'))
+      .mockResolvedValueOnce(finalRole);
+
+    render(
+      <RoleResourcesPanel
+        view="mcp"
+        role={baseRole}
+        resources={[]}
+        resourcesError={null}
+        credentials={[]}
+        onRoleChanged={onRoleChanged}
+        onReloadRole={onReloadRole}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: '新建 MCP' }));
+    await user.type(screen.getByLabelText('显示名称'), '409 恢复 MCP');
+    await user.type(screen.getByLabelText('命令参数 1'), '/usr/bin/env');
+    await user.click(
+      screen.getByRole('button', { name: '保存并绑定到当前智能体' })
+    );
+
+    expect(
+      await screen.findByText('重试绑定到当前智能体')
+    ).toBeVisible();
+    expect(api.getRole).toHaveBeenCalledWith(baseRole.roleId);
+    expect(onReloadRole).toHaveBeenCalledTimes(1);
+    expect(
+      (await screen.findAllByText(/角色修订冲突已刷新到 2/)).length
+    ).toBeGreaterThan(0);
+
+    await user.click(screen.getByRole('button', { name: '重试绑定到当前智能体' }));
+    await waitFor(() => expect(api.updateRole).toHaveBeenCalledTimes(2));
+    expect(api.updateRole.mock.calls[1]?.[1]).toBe(2);
+    expect(api.updateRole.mock.calls[1]?.[2]).toEqual({
+      resources: [{ resourceId: created.resourceId, revision: 2 }]
+    });
+    await waitFor(() => expect(onRoleChanged).toHaveBeenCalledWith(finalRole));
+  });
+
+  it('rejects save-and-bind while another object save owns the resources fence', async () => {
+    const user = userEvent.setup();
+    const created: ResourceSummary = {
+      resourceId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      kind: 'mcp',
+      name: '忙碌 MCP',
+      description: '',
+      revision: 1,
+      archived: false,
+      missing: [],
+      runnable: true,
+      ownership: { kind: 'shared' },
+      configuration: {},
+      createdAt: '2026-12-06T00:00:00.000Z',
+      updatedAt: '2026-12-06T00:00:00.000Z'
+    };
+    api.createResource.mockResolvedValueOnce(created);
+    api.saveMcpDefinition.mockResolvedValueOnce({ ...created, revision: 2 });
+    beginObjectSave(draftKey('role', baseRole.roleId, 'resources'));
+
+    render(
+      <RoleResourcesPanel
+        view="mcp"
+        role={baseRole}
+        resources={[]}
+        resourcesError={null}
+        credentials={[]}
+        onRoleChanged={vi.fn()}
+        onReloadRole={vi.fn(async () => baseRole)}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: '新建 MCP' }));
+    await user.type(screen.getByLabelText('显示名称'), '忙碌 MCP');
+    await user.type(screen.getByLabelText('命令参数 1'), '/usr/bin/env');
+    await user.click(
+      screen.getByRole('button', { name: '保存并绑定到当前智能体' })
+    );
+
+    expect(
+      await screen.findByText(/资源绑定保存正在进行中/)
+    ).toBeVisible();
+    expect(api.updateRole).not.toHaveBeenCalled();
+  });
+
+  it('blocks save-and-bind while unresolved resource conflicts remain', async () => {
+    const user = userEvent.setup();
+    const existingRef = {
+      resourceId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+      revision: 1
+    };
+    const created: ResourceSummary = {
+      resourceId: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+      kind: 'mcp',
+      name: '冲突中的 MCP',
+      description: '',
+      revision: 1,
+      archived: false,
+      missing: [],
+      runnable: true,
+      ownership: { kind: 'shared' },
+      configuration: {},
+      createdAt: '2026-12-06T00:00:00.000Z',
+      updatedAt: '2026-12-06T00:00:00.000Z'
+    };
+    api.createResource.mockResolvedValueOnce(created);
+    api.saveMcpDefinition.mockResolvedValueOnce({ ...created, revision: 2 });
+    writeDraft(draftKey('role', baseRole.roleId, 'resources'), {
+      refs: [existingRef],
+      dirty: true,
+      baseRefs: [existingRef],
+      baseRevision: 1,
+      conflicts: [
+        {
+          resourceId: existingRef.resourceId,
+          base: existingRef,
+          local: { ...existingRef, revision: 2 },
+          latest: { ...existingRef, revision: 3 }
+        }
+      ]
+    });
+
+    render(
+      <RoleResourcesPanel
+        view="mcp"
+        role={{ ...baseRole, resources: [existingRef] }}
+        resources={[]}
+        resourcesError={null}
+        credentials={[]}
+        onRoleChanged={vi.fn()}
+        onReloadRole={vi.fn(async () => baseRole)}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: '新建 MCP' }));
+    await user.type(screen.getByLabelText('显示名称'), '冲突中的 MCP');
+    await user.type(screen.getByLabelText('命令参数 1'), '/usr/bin/env');
+    await user.click(
+      screen.getByRole('button', { name: '保存并绑定到当前智能体' })
+    );
+
+    expect(
+      await screen.findByText(/请先在能力页处理未解决的资源冲突后再绑定/)
+    ).toBeVisible();
+    expect(api.updateRole).not.toHaveBeenCalled();
+  });
+
+  it('saves a new definition revision before binding after a failed bind', async () => {
+    const user = userEvent.setup();
+    const created: ResourceSummary = {
+      resourceId: '12121212-1212-4212-8212-121212121212',
+      kind: 'mcp',
+      name: '二次编辑 MCP',
+      description: '',
+      revision: 1,
+      archived: false,
+      missing: [],
+      runnable: true,
+      ownership: { kind: 'shared' },
+      configuration: {},
+      createdAt: '2026-12-06T00:00:00.000Z',
+      updatedAt: '2026-12-06T00:00:00.000Z'
+    };
+    const saved = { ...created, revision: 2 };
+    const savedAgain = { ...created, revision: 3 };
+    const onSaved = vi.fn();
+    const onSaveAndBind = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('role revision conflict'))
+      .mockResolvedValueOnce(undefined);
+    api.createResource.mockResolvedValueOnce(created);
+    api.saveMcpDefinition
+      .mockResolvedValueOnce(saved)
+      .mockResolvedValueOnce(savedAgain);
+
+    render(
+      <McpDefinitionEditor
+        role={baseRole}
+        credentials={[]}
+        onClose={vi.fn()}
+        onSaved={onSaved}
+        onSaveAndBind={onSaveAndBind}
+      />
+    );
+    await user.type(screen.getByLabelText('显示名称'), '二次编辑 MCP');
+    await user.type(screen.getByLabelText('命令参数 1'), '/usr/bin/env');
+    await user.click(
+      screen.getByRole('button', { name: '保存并绑定到当前智能体' })
+    );
+    expect(
+      await screen.findByText('重试绑定到当前智能体')
+    ).toBeVisible();
+
+    const command = screen.getByLabelText('命令参数 1');
+    await user.clear(command);
+    await user.type(command, '/usr/bin/env node');
+    const saveAndBind = screen.getByRole('button', {
+      name: '保存新修订并绑定'
+    });
+    await user.click(saveAndBind);
+
+    await waitFor(() => expect(api.saveMcpDefinition).toHaveBeenCalledTimes(2));
+    expect(api.saveMcpDefinition.mock.calls[1]?.[0]).toBe(created.resourceId);
+    expect(api.saveMcpDefinition.mock.calls[1]?.[1]).toBe(2);
+    expect(api.saveMcpDefinition.mock.calls[1]?.[2]).toEqual(
+      expect.objectContaining({
+        definition: expect.objectContaining({ command: ['/usr/bin/env node'] })
+      })
+    );
+    await waitFor(() => expect(onSaveAndBind).toHaveBeenCalledWith(savedAgain));
+    expect(onSaved).toHaveBeenCalledWith(savedAgain, true);
   });
 });
 
