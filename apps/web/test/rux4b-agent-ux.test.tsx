@@ -1175,7 +1175,7 @@ describe('RUX-4B Agent UX Redesign', () => {
     );
   });
 
-  it('R1-06: blocks mixed edits across primary model and advanced override until user discards one side', async () => {
+  it('R1-06: keeps primary model and advanced override unblocked, saving the primary change first', async () => {
     const user = userEvent.setup();
     const createdCfg: RuntimeConfigSummary = {
       ...baseConfig,
@@ -1204,12 +1204,11 @@ describe('RUX-4B Agent UX Redesign', () => {
     await user.click(screen.getByRole('option', { name: /GLM-5/ }));
     await user.click(screen.getByRole('checkbox', { name: /显式覆盖思考 variant/ }));
 
-    expect(screen.getByRole('alert')).toHaveTextContent(/主表单.*高级选项.*同时存在未保存修改/);
-    expect(screen.getByRole('button', { name: '保存角色设置' })).toBeDisabled();
-
-    // Discard advanced side -> primary model change stays intact and saves cleanly
-    await user.click(screen.getByRole('button', { name: '放弃高级项修改' }));
+    expect(
+      screen.queryByText(/主表单.*高级选项.*同时存在未保存修改/)
+    ).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '保存角色设置' })).toBeEnabled();
+
     await user.click(screen.getByRole('button', { name: '保存角色设置' }));
 
     await waitFor(() =>

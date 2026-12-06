@@ -242,13 +242,15 @@ export function McpDefinitionEditor({
   resource,
   credentials,
   onClose,
-  onSaved
+  onSaved,
+  onSaveAndBind
 }: {
   readonly role: RoleSummary;
   readonly resource?: ResourceSummary;
   readonly credentials: readonly CredentialSummary[];
   readonly onClose: () => void;
-  readonly onSaved: (resource: ResourceSummary) => void;
+  readonly onSaved: (resource: ResourceSummary, bound?: boolean) => void;
+  readonly onSaveAndBind?: (resource: ResourceSummary) => void | Promise<void>;
 }) {
   const [base, setBase] = useState<ResourceSummary | undefined>(resource);
   const [name, setName] = useState(resource?.name ?? '');
@@ -323,7 +325,7 @@ export function McpDefinitionEditor({
     }
   };
 
-  const save = async () => {
+  const save = async (mode: 'save' | 'bind' = 'save') => {
     if (busy) return;
     const built = definitionFromEditor(state);
     if (built.definition === undefined) {
@@ -356,7 +358,12 @@ export function McpDefinitionEditor({
           : {}),
         definition: built.definition
       });
-      onSaved(updated);
+      if (mode === 'bind' && base === undefined && onSaveAndBind !== undefined) {
+        await onSaveAndBind(updated);
+        onSaved(updated, true);
+      } else {
+        onSaved(updated);
+      }
     } catch (saveError) {
       const message = saveError instanceof Error ? saveError.message : String(saveError);
       setError(message);
@@ -376,7 +383,7 @@ export function McpDefinitionEditor({
   return (
     <Dialog
       title={base === undefined ? '新建 MCP' : '编辑 MCP 定义'}
-      description="定义只在打开编辑时读取；保存完整定义不会改变角色绑定，也不会启动、连接或测试 MCP。"
+      description="保存定义只写入 MCP 内容；仅在你选择「保存并绑定」时更新当前智能体的资源绑定。"
       onClose={busy ? () => undefined : onClose}
       busy={busy}
       className="mcp-definition-dialog"
@@ -390,15 +397,37 @@ export function McpDefinitionEditor({
               核对最新修订
             </button>
           ) : null}
-          <button
-            type="button"
-            className="primary-button"
-            onClick={() => void save()}
-            disabled={busy || loading || (base === undefined && name.trim() === '') || !dirty}
-          >
-            <Save size={14} aria-hidden="true" />
-            {busy ? '正在保存…' : '保存定义'}
-          </button>
+          {base === undefined && onSaveAndBind !== undefined ? (
+            <>
+              <button
+                type="button"
+                className="quiet-button"
+                onClick={() => void save('save')}
+                disabled={busy || loading || name.trim() === '' || !dirty}
+              >
+                仅保存到库
+              </button>
+              <button
+                type="button"
+                className="primary-button"
+                onClick={() => void save('bind')}
+                disabled={busy || loading || name.trim() === '' || !dirty}
+              >
+                <Save size={14} aria-hidden="true" />
+                {busy ? '正在保存…' : '保存并绑定到当前智能体'}
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="primary-button"
+              onClick={() => void save('save')}
+              disabled={busy || loading || (base === undefined && name.trim() === '') || !dirty}
+            >
+              <Save size={14} aria-hidden="true" />
+              {busy ? '正在保存…' : '保存定义'}
+            </button>
+          )}
         </>
       }
     >
@@ -452,7 +481,7 @@ export function McpDefinitionEditor({
           </div>
         )}
         {loading ? <p className="config-loading" role="status">正在读取 MCP 定义…</p> : null}
-        <div className="segmented" role="group" aria-label="MCP 传输">
+        <div className="segmented mcp-transport-switch" role="group" aria-label="MCP 传输">
           <button
             type="button"
             aria-pressed={state.transport === 'stdio'}
@@ -549,7 +578,7 @@ export function McpDefinitionEditor({
           </>
         )}
         <p className="config-footnote">
-          ABI 当前不支持自定义 timeout、OAuth 或工具清单；这里没有这些入口。秘密只以凭据引用保存，不进入普通配置或页面回显。
+          目前仅支持命令、环境变量、URL 与 Headers；秘密只以凭据引用保存，不进入普通配置或页面回显。
         </p>
         {error ? <p className="form-error" role="alert">{error}</p> : null}
         {notice ? <p className="config-success" role="status">{notice}</p> : null}

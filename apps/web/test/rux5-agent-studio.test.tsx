@@ -524,16 +524,22 @@ describe('RUX-5 Agent Studio', () => {
     expect(screen.getByRole('textbox', { name: '系统指令（可选）' })).toHaveValue('## 检查列表\n- 测试覆盖');
     expect(screen.getByRole('button', { name: /Release Audit/ })).toHaveAttribute('aria-pressed', 'true');
 
-    // Switching target runtime to Claude Code keeps Codex carrier by default (with 1-click switch to Claude direct)
+    // Switching target runtime to Claude Code keeps the explicit Codex carrier by default;
+    // the 生成助手 selector can switch to Claude direct.
     await user.click(screen.getByRole('radio', { name: /Claude Code/ }));
     expect(
       screen.getByText(
         /空白隔离目录 · Codex 只读沙箱（已禁用宿主继承 MCP 与写入修改） · 生成配置将绑定至 Claude Code/
       )
     ).toBeVisible();
-    await user.click(screen.getByRole('button', { name: '改用 Claude Code' }));
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: '生成助手' }),
+      claudeRuntime.runtimeId
+    );
     expect(
-      screen.getByText(/^空白隔离目录 · Claude Plan 受限模式（已禁用读写、命令与宿主配置）$/)
+      screen.getByText(
+        /^空白隔离目录 · Claude Plan 受限模式（已禁用读写、命令与宿主配置） · 生成配置将绑定至 Claude Code$/
+      )
     ).toBeVisible();
     await user.clear(screen.getByRole('textbox', { name: '名称' }));
     await user.type(screen.getByRole('textbox', { name: '名称' }), '人工微调审查员');
@@ -1238,6 +1244,7 @@ describe('RUX-5 Agent Studio', () => {
     );
 
     await user.click(screen.getByRole('button', { name: '停止生成' }));
+    await user.click(await screen.findByText('查看原始错误'));
     await waitFor(() => expect(screen.getByText('停止通道暂时不可用')).toBeVisible());
     expect(screen.getByText(/观察生成状态暂时中断：proxy 404/)).toBeVisible();
 

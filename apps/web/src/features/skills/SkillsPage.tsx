@@ -104,7 +104,7 @@ export function SkillsPage({
       <PageHeader
         title="技能库"
         count={scoped.length}
-        description="本地完整技能包（SKILL.md、references、scripts）；目录只显示 kind=skill 的公开元数据和归属、缺包、归档状态。"
+        description="管理可挂载给智能体的本地技能包（含 SKILL.md、参考资料与脚本），支持直接新建或从目录导入。"
         actions={
           <>
             <button type="button" className="quiet-button" onClick={onRetry} disabled={loading}>
@@ -113,7 +113,7 @@ export function SkillsPage({
             </button>
             <button type="button" className="primary-button" onClick={() => setCreateOpen(true)}>
               <Plus size={14} aria-hidden="true" />
-              新建 Skill
+              新建技能
             </button>
           </>
         }
@@ -166,13 +166,7 @@ export function SkillsPage({
         ) : (
           <EmptyState
             title="还没有 Skill"
-            description="新建一个手工 SKILL.md 草稿，或从本机目录导入完整文件包。保存不会执行脚本。"
-            action={
-              <button type="button" className="primary-button" onClick={() => setCreateOpen(true)}>
-                <Plus size={14} aria-hidden="true" />
-                新建 Skill
-              </button>
-            }
+            description="使用上方的「新建技能」手工创建 SKILL.md 草稿，或从本机目录导入完整文件包。保存不会执行脚本。"
           />
         )
       ) : (

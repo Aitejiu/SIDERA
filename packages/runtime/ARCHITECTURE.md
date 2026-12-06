@@ -37,7 +37,7 @@ W01 默认 gateway 明确返回 `runtime_unavailable` / `not_implemented`，不�
 - `RuntimeResourceReader` 接收 runtimeId/scopeId/roleRevision 与精确 pins；Catalog composition 注入闭包 adapter，Runtime 不 import Catalog 表或文件布局。
 - A2 的 prepare 在资源 pin 非空时先一次 authorize（captured roleRevision/refs），再经 reader 精确读取并按同一 ABI 重算 digest；模型/MCP secret 只为实际启用且选中的项读取，actual version 进入 snapshot。非空 snapshot 还含 workspaceDirectory、delivery ABI、refs/digests；空资源保持旧 identity，无 reader 也可 prepare。
 - **资源交付已于 OAR-2 统一迁至 `@botiverse/oar`**：早期 W08 独立的 `mcp-stdio-launcher`（`dist/mcp-stdio-launcher.js`）与本地只读 Skill 目录树交付已随 OAR-2 彻底退役删除，**不再随 `@workbench/runtime` `.tgz` 包发布**（当前打包产物仅含 `dist/**` 与 macOS 下的 `dist/macos-process-observer`）。现行交付路径：
-  - 角色 MCP（`workbench-mcp-v1`）通过 OAR `SessionOptions.mcpServers` 直接交付，凭据仅在内存中解析注入（对 `claude`/`qoder` 带凭据 MCP 强制走零普通文件回退的严格 POSIX FIFO `--mcp-config`，并覆盖事件/记录/返回值的精确秘密脱敏）；disabled MCP 跳过且零 secret 读取。
+  - 角色 MCP（`workbench-mcp-v1`）通过 OAR `SessionOptions.mcpServers` 直接交付，凭据仅在内存中解析注入（对 `claude`/`qoder` 带凭据 MCP 强制走零普通文件回退的严格 POSIX FIFO `--mcp-config`，并覆盖事件/记录/返回值的精确秘密脱敏）；disabled MCP 跳过且零 secret 读取。交付 CLI 前，已匹配 `[A-Za-z0-9_-]+` 且不冲突的展示名保持原样；含空格、中文等字符的展示名会确定性映射为 `mcp_<slug>_<hash8>` 唯一安全 key，并避开保留名、Workbench Skill server key 与同会话其它 MCP key。
   - 角色 Skill（`workbench-skill-v1`）通过 `appendSystemPrompt` 仅注入 `{ name, description }` 目录索引，并懒加载 OAR `serveMcpTools` 本地回环 HTTP MCP（Bearer 鉴权）按需响应 `read_role_skill` / `read_role_skill_file`；完整正文绝不预填进首屏提示词。
 - `RuntimePreparation.resources` 与 `nativeSessions.getPreparationResources` 结合持久非秘密 `resource_snapshot_json`（migration `0009`）与当前活跃 OAR 会话句柄的实时观测状态（含启动期 `mcp_server_startup` 回放与按 `handleId` 隔离的 `observedAt`）：不 reader/vault/spawn/reconnect；每个资源用 `observed` 区分真实观测与静态声明，句柄退出/释放后即转 `unavailable / preparation_process_unavailable`。
 

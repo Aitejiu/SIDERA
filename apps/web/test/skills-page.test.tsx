@@ -181,7 +181,7 @@ describe('Skills directory', () => {
     api.saveSkillPackage.mockResolvedValue(saved);
     const { onOpenSkill, onChanged } = renderPage();
 
-    await user.click(screen.getByRole('button', { name: '新建 Skill' }));
+    await user.click(screen.getByRole('button', { name: '新建技能' }));
     await user.type(screen.getByRole('textbox', { name: 'Skill 显示名称' }), '新建技能');
     await user.click(screen.getByRole('button', { name: '创建并保存包' }));
 
@@ -232,7 +232,7 @@ describe('Skills directory', () => {
       runnable: true
     });
     renderPage();
-    await user.click(screen.getByRole('button', { name: '新建 Skill' }));
+    await user.click(screen.getByRole('button', { name: '新建技能' }));
     await user.type(screen.getByRole('textbox', { name: 'Skill 显示名称' }), '角色专属');
     await user.selectOptions(screen.getByRole('combobox', { name: 'Skill 归属' }), roleId);
     await user.click(screen.getByRole('button', { name: '创建并保存包' }));
@@ -261,7 +261,7 @@ describe('Skills directory', () => {
     );
     const { onOpenSkill } = renderPage();
 
-    await user.click(screen.getByRole('button', { name: '新建 Skill' }));
+    await user.click(screen.getByRole('button', { name: '新建技能' }));
     await user.type(screen.getByRole('textbox', { name: 'Skill 显示名称' }), '保留草稿');
     await user.click(screen.getByRole('button', { name: '创建并保存包' }));
     await screen.findByRole('dialog', { name: '已创建 Skill，包尚未保存' });

@@ -66,14 +66,16 @@ function renderPage(onRetry: () => void = () => undefined) {
 }
 
 describe('connections secret lifecycle', () => {
-  it('shows only metadata, real usage, and the unsupported Native import explanation', () => {
+  it('shows only metadata, real usage, and a quiet native-login explanation', () => {
     renderPage();
     expect(screen.getByText('fixture-key')).toBeVisible();
     expect(screen.getByText('Linux Secret Service')).toBeVisible();
     expect(screen.getByText('1 个运行配置')).toBeVisible();
     expect(screen.queryByText(credential.credentialId)).not.toBeInTheDocument();
-    expect(screen.getByText(/当前 Runtime 2.2.7 只提供 integration 级/)).toBeVisible();
-    expect(screen.getByText('当前版本不支持选中账号导入')).toBeVisible();
+    expect(
+      screen.getByText(/已在终端完成登录的本机 CLI 可在智能体中直接沿用账号/)
+    ).toBeVisible();
+    expect(screen.queryByText('当前版本不支持选中账号导入')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Native.*导入/ })).not.toBeInTheDocument();
     expect(screen.queryByDisplayValue(/secret/i)).not.toBeInTheDocument();
   });

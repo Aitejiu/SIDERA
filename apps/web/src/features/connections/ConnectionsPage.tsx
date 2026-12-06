@@ -22,8 +22,7 @@ import { sourceLabel, statusLabel } from '../config/format.js';
 import { MemoryConnectionsPanel } from './MemoryConnectionsPanel.js';
 import {
   STANDARD_CREDENTIAL_PROVIDERS,
-  compatibleRuntimeBrandsForProvider,
-  groupRuntimesByKind
+  compatibleRuntimeBrandsForProvider
 } from '../runtimes/runtimeCatalog.js';
 import {
   EmptyState,
@@ -167,10 +166,6 @@ export function ConnectionsPage({
     }
   };
 
-  const installedBrands = useMemo(
-    () => groupRuntimesByKind(runtimes, runtimePreferences),
-    [runtimePreferences, runtimes]
-  );
   const current = useMemo(() => credentials.filter((item) => item.status !== 'revoked'), [credentials]);
   const revoked = useMemo(() => credentials.filter((item) => item.status === 'revoked'), [credentials]);
   const scoped = scope === 'revoked' ? revoked : current;
@@ -186,8 +181,6 @@ export function ConnectionsPage({
           ),
     [query, scoped]
   );
-  const activeCount = credentials.filter((item) => item.status === 'active').length;
-  const failedCount = credentials.filter((item) => item.status === 'failed').length;
 
   return (
     <section className="config-page connections-sheet-wrap" aria-labelledby="connections-title">
@@ -196,9 +189,14 @@ export function ConnectionsPage({
         {...(view === 'credentials' ? { count: credentials.length } : {})}
         description={view === 'memory'
           ? '托管记忆连接与角色绑定入口；此页只读取/创建/归档连接，不启动引擎或读取正文。'
-          : '本机 API 密钥引用与运行配置的使用关系。页面不会显示 Secret、可恢复 Key 片段或假 Native 账号。'}
+          : '已在终端完成登录的本机 CLI 可在智能体中直接沿用账号，无需重复录入密钥；仅在需要独立供应商 API Key、MCP 凭据或托管记忆连接时在此管理。'}
         actions={view === 'credentials' ? (
           <>
+            {onOpenRuntimes ? (
+              <button type="button" className="quiet-button" onClick={onOpenRuntimes}>
+                运行时目录
+              </button>
+            ) : null}
             <button type="button" className="quiet-button" onClick={onRetry} disabled={loading}>
               <RefreshCw size={14} aria-hidden="true" />
               刷新
@@ -244,37 +242,6 @@ export function ConnectionsPage({
         />
       ) : (
         <>
-        <section className="native-import-note connections-auth-banner" aria-label="认证方式协同说明">
-          <div>
-            <h2>本机 CLI 登录 vs 工作台 API 密钥</h2>
-            <p>
-              {installedBrands.length > 0
-                ? `当前已登记 ${installedBrands.length} 个本机 CLI 品牌（${installedBrands
-                    .slice(0, 4)
-                    .map((brand) => brand.displayName)
-                    .join('、')}${installedBrands.length > 4 ? ' 等' : ''}）。已在终端完成本机登录的 CLI 可在智能体中直接沿用账号，无需在此重复填写 API Key；仅当需要为指定模型供应商注入独立密钥或配置 MCP 凭据时，才需在此处管理。`
-                : '已在终端完成本机登录的 CLI（如 OpenCode / Codex / Claude Code）可在智能体中直接沿用账号，无需在此重复填写 API Key；仅当需要为特定模型供应商注入自定义 API Key 或配置 MCP 密钥时，才需在此处录入工作台凭据。'}
-            </p>
-          </div>
-          <div className="connections-auth-banner__actions">
-            <StatusBadge tone="neutral">
-              已登记 {installedBrands.length} 个本机 CLI 品牌
-            </StatusBadge>
-            {onOpenRuntimes ? (
-              <button type="button" className="quiet-button" onClick={onOpenRuntimes}>
-                前往运行时
-              </button>
-            ) : null}
-          </div>
-        </section>
-
-        <div className="connection-summary">
-          <span><KeyRound size={14} aria-hidden="true" />可用 {activeCount}</span>
-          <span>待处理/失败 {current.length - activeCount}</span>
-          <span>已撤销 {revoked.length}</span>
-          <span>失败记录 {failedCount}</span>
-        </div>
-
         <div className="config-toolbar">
           <label className="config-search">
             <Search size={14} aria-hidden="true" />
@@ -315,13 +282,7 @@ export function ConnectionsPage({
           ) : (
             <EmptyState
               title="还没有凭据"
-              description="手工录入一个本机凭据；这不会读取 Native 账号，也不会调用模型。"
-              action={
-                <button type="button" className="primary-button" onClick={() => setDialog({ kind: 'create' })}>
-                  <Plus size={14} aria-hidden="true" />
-                  新建凭据
-                </button>
-              }
+              description="使用上方的「新建凭据」手工录入一个本机凭据；这不会读取 Native 账号，也不会调用模型。"
             />
           )
         ) : (
@@ -443,18 +404,6 @@ export function ConnectionsPage({
             </table>
           </div>
         )}
-
-        <section className="native-import-note" aria-labelledby="native-import-title">
-          <div>
-            <h2 id="native-import-title">Native 账号导入</h2>
-            <p>
-              当前 Runtime 2.2.7 只提供 integration 级的 standalone list/export，无法只读取选中的
-              Native 账号，也不能把整个 integration 秘密当作单个凭据。因此这里不提供导入按钮，
-              也不会列出虚构的 Native 账号；请使用“新建凭据”手工录入。
-            </p>
-          </div>
-          <StatusBadge tone="attention">当前版本不支持选中账号导入</StatusBadge>
-        </section>
 
         <p className="config-footnote">
           <KeyRound size={13} aria-hidden="true" />

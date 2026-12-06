@@ -308,9 +308,13 @@ export function RoleDetailPage({
         <div className="role-detail-identity">
           <div className="role-detail-titleline">
             <h1 id="role-title">{role.name || '未命名智能体'}</h1>
-            <StatusBadge tone={role.archived ? 'neutral' : role.runnable ? 'complete' : 'attention'}>
-              {role.archived ? '已归档' : role.runnable ? '已就绪' : '待补配置'}
-            </StatusBadge>
+            {role.archived ? (
+              <StatusBadge tone="neutral">已归档</StatusBadge>
+            ) : role.runnable ? (
+              <span className="role-status-text">已就绪</span>
+            ) : (
+              <StatusBadge tone="attention">待补全配置</StatusBadge>
+            )}
           </div>
           {role.description ? (
             <p className="role-detail-desc">{role.description}</p>
@@ -360,6 +364,7 @@ export function RoleDetailPage({
             type="button"
             className="quiet-button"
             onClick={() => selectView('settings')}
+            hidden={view === 'settings'}
           >
             <SlidersHorizontal size={14} aria-hidden="true" />
             编辑设置

@@ -205,9 +205,37 @@ export function RoleResourcesPanel({
     }
   };
 
+  const saveAndBindMcp = async (resource: ResourceSummary) => {
+    if (busy) return;
+    const nextRefs = [
+      ...role.resources.filter((ref) => ref.resourceId !== resource.resourceId),
+      { resourceId: resource.resourceId, revision: resource.revision }
+    ];
+    setLocalBusy(true);
+    setError(null);
+    try {
+      const next = await chatApi.updateRole(role.roleId, role.revision, {
+        resources: nextRefs
+      } as never);
+      setRefs(next.resources);
+      setBaseline(next.resources);
+      setBaseRevision(next.revision);
+      setConflicts([]);
+      setDirty(false);
+      clearDraft(key);
+      onRoleChanged(next);
+      onReloadResources?.();
+    } catch (bindError) {
+      const message = bindError instanceof Error ? bindError.message : String(bindError);
+      setError(message);
+      throw bindError;
+    } finally {
+      setLocalBusy(false);
+    }
+  };
+
   const save = async () => {
-    if (busy || !dirty) return;
-    if (conflicts.length > 0) {
+    if (busy || !dirty) return;    if (conflicts.length > 0) {
       setError('存在同一资源的外部修订冲突；请先放弃冲突项并采用最新角色事实，保存已暂停。');
       return;
     }
@@ -726,7 +754,10 @@ export function RoleResourcesPanel({
         </div>
       ) : null}
 
-      <PreparationStatusCard role={role} />
+      <details className="preparation-diagnostic">
+        <summary>底层运行快照诊断（高级）</summary>
+        <PreparationStatusCard role={role} />
+      </details>
 
       {mcpEditor !== null ? (
         <McpDefinitionEditor
@@ -734,9 +765,14 @@ export function RoleResourcesPanel({
           {...(mcpEditor.resource === undefined ? {} : { resource: mcpEditor.resource })}
           credentials={credentials}
           onClose={() => setMcpEditor(null)}
-          onSaved={() => {
+          onSaveAndBind={saveAndBindMcp}
+          onSaved={(_resource, bound) => {
             setMcpEditor(null);
-            setNotice('MCP 定义已保存；角色绑定未改变。');
+            setNotice(
+              bound
+                ? 'MCP 定义已保存并绑定到当前智能体。'
+                : 'MCP 定义已保存；角色绑定未改变。'
+            );
             onReloadResources?.();
           }}
         />

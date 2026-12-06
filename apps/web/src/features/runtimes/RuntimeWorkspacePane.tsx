@@ -381,8 +381,10 @@ export function RuntimeWorkspacePane({
                   <Heading id={headingLevel === 'h1' ? 'runtime-title' : undefined}>
                     {titleText}
                   </Heading>
-                  <StatusBadge tone="neutral">{origin.label}</StatusBadge>
-                  {isPreferred ? <StatusBadge tone="complete">首选</StatusBadge> : null}
+                  <span className="runtime-hero__origin">{origin.label}</span>
+                  {isPreferred ? (
+                    <span className="runtime-hero__origin">首选版本</span>
+                  ) : null}
                   {runtime.suggestedMinVersion ? (
                     <span className="config-badge tabular-nums">
                       建议 ≥ {runtime.suggestedMinVersion}

@@ -433,10 +433,15 @@ describe('RUX-2 /connections Provider alignment, NewAgentDialog filtering & Role
       />
     );
 
-    expect(screen.getByText('本机 CLI 登录 vs 工作台 API 密钥')).toBeVisible();
-    expect(screen.getByText('已登记 2 个本机 CLI 品牌')).toBeVisible();
-    await user.click(screen.getByRole('button', { name: '前往运行时' }));
-    expect(onOpenRuntimes).toHaveBeenCalledTimes(1);
+    expect(
+      screen.getByText(/已在终端完成登录的本机 CLI 可在智能体中直接沿用账号/)
+    ).toBeVisible();
+    expect(
+      screen.queryByText('本机 CLI 登录 vs 工作台 API 密钥')
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: '前往运行时' })
+    ).not.toBeInTheDocument();
 
     // Table shows Provider badge + compatible CLI hint + legacy fallback badge
     expect(screen.getByText('openai')).toBeVisible();

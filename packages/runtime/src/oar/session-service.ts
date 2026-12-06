@@ -128,6 +128,69 @@ const RESERVED_MCP_NAMES = new Set([
   'propertyIsEnumerable',
   'toLocaleString'
 ]);
+const MCP_SERVER_KEY_PATTERN = /^[A-Za-z0-9_-]+$/;
+
+function mcpServerKeySlug(name: string): string {
+  return name
+    .normalize('NFKD')
+    .replace(/[^\x00-\x7F]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+}
+
+function safeMcpServerKeys(
+  items: readonly { readonly pin: McpPin }[],
+  reserveSkillsName: boolean
+): ReadonlyMap<string, string> {
+  const ordered = [...items].sort((left, right) =>
+    `${left.pin.resourceId ?? ''}@${left.pin.revision ?? ''}`.localeCompare(
+      `${right.pin.resourceId ?? ''}@${right.pin.revision ?? ''}`
+    )
+  );
+  const keys = new Map<string, string>();
+  const used = new Set<string>();
+  const forbidden = (key: string): boolean =>
+    RESERVED_MCP_NAMES.has(key) ||
+    (reserveSkillsName && key === WORKBENCH_SKILLS_MCP_SERVER_NAME);
+  const keyOf = (pin: McpPin): string => `${pin.resourceId ?? ''}@${pin.revision ?? ''}`;
+
+  // Keep every already-safe original name verbatim so existing sessions and
+  // tests remain byte-for-byte compatible.
+  for (const item of ordered) {
+    const original = item.pin.name.trim();
+    if (
+      MCP_SERVER_KEY_PATTERN.test(original) &&
+      !forbidden(original) &&
+      !used.has(original)
+    ) {
+      keys.set(keyOf(item.pin), original);
+      used.add(original);
+    }
+  }
+
+  for (const item of ordered) {
+    const key = keyOf(item.pin);
+    if (keys.has(key)) continue;
+    const original = item.pin.name.trim();
+    const base = mcpServerKeySlug(original);
+    const hash = createHash('sha256')
+      .update(item.pin.resourceId ?? original)
+      .digest('hex')
+      .slice(0, 8);
+    let candidate = `mcp_${base === '' ? 'server' : base}_${hash}`;
+    let suffix = 2;
+    while (used.has(candidate) || forbidden(candidate)) {
+      candidate = `mcp_${base === '' ? 'server' : base}_${hash}_${suffix}`;
+      suffix += 1;
+    }
+    keys.set(key, candidate);
+    used.add(candidate);
+  }
+
+  return keys;
+}
 
 const INTERNAL_PORTS_SYMBOL = Symbol('workbench.oar.internalPorts');
 
@@ -1097,6 +1160,8 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       }
     }
 
+    const mcpServerKeys = safeMcpServerKeys(validatedMcps, preparedSkills.length > 0);
+
     // Fail-closed capability checks for enabled MCPs and mounted Skills BEFORE reading secrets.
     const enabledMcps = validatedMcps.filter((item) => item.validated.definition.enabled);
     for (const item of enabledMcps) {
@@ -1206,6 +1271,9 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     for (const item of enabledMcps) {
       const def = item.validated.definition;
       const resourceRef = { resourceId: item.pin.resourceId!, revision: item.pin.revision! };
+      const serverKey =
+        mcpServerKeys.get(`${resourceRef.resourceId}@${resourceRef.revision}`) ??
+        item.pin.name.trim();
       if (def.transport === 'stdio') {
         const envEntries: Record<string, string> = {};
         for (const [key, val] of Object.entries(def.environment ?? {})) {
@@ -1244,7 +1312,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         }
         const [command, ...args] = def.command;
         mcpServers.push({
-          name: item.pin.name.trim(),
+          name: serverKey,
           command: command!,
           ...(args.length === 0 ? {} : { args }),
           ...(Object.keys(envEntries).length === 0 ? {} : { env: envEntries })
@@ -1286,7 +1354,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
           }
         }
         mcpServers.push({
-          name: item.pin.name.trim(),
+          name: serverKey,
           type: 'http',
           url: def.url,
           ...(Object.keys(headers).length === 0 ? {} : { headers })

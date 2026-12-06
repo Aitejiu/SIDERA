@@ -73,8 +73,8 @@ type Resolution = { readonly value?: ResolvedExecutionAssignment; readonly error
 
 function readiness(role: RoleSummary): { label: string; tone: StatusTone } {
   if (role.archived) return { label: '已归档', tone: 'neutral' };
-  if (role.runnable) return { label: '已就绪', tone: 'complete' };
-  return { label: '待补配置', tone: 'attention' };
+  if (role.runnable) return { label: '已就绪', tone: 'neutral' };
+  return { label: '待补全配置', tone: 'attention' };
 }
 
 export function RolesPage({
@@ -447,7 +447,11 @@ export function RolesPage({
                         </div>
                       </td>
                       <td>
-                        <StatusBadge tone={state.tone}>{state.label}</StatusBadge>
+                        {role.runnable && !role.archived ? (
+                          <span className="role-status-text">已就绪</span>
+                        ) : (
+                          <StatusBadge tone={state.tone}>{state.label}</StatusBadge>
+                        )}
                         {role.missing.length > 0 ? (
                           <span className="config-subline">
                             {role.missing.map(missingLabel).join('、')}

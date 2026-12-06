@@ -27,6 +27,13 @@
 
 .resource-binding-toolbar select {
   width: 100%;
+  min-height: 32px;
+  padding: 5px 9px;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
 }
 
 .resource-binding-list {
@@ -97,6 +104,31 @@
   width: min(680px, 100%);
 }
 
+.mcp-definition-dialog .field select {
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 9px;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.mcp-transport-switch {
+  width: fit-content;
+}
+
+.mcp-value-row select {
+  min-height: 32px;
+  padding: 5px 8px;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+}
+
 .mcp-enabled {
   display: flex;
   grid-template-columns: none;
@@ -140,6 +172,34 @@
 .mcp-value-row input,
 .mcp-value-row select {
   min-width: 0;
+}
+
+.preparation-diagnostic {
+  margin-top: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.preparation-diagnostic > summary {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 18px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.preparation-diagnostic > summary::-webkit-details-marker {
+  display: none;
+}
+
+.preparation-diagnostic[open] > summary {
+  margin-bottom: 10px;
+  color: var(--secondary);
+}
+
+.preparation-diagnostic .preparation-status {
+  padding-top: 0;
+  border-top: 0;
 }
 
 .preparation-status {

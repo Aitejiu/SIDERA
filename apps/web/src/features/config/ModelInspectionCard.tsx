@@ -87,11 +87,10 @@ export function ModelInspectionCard({
     <section className="config-card config-inspection" aria-labelledby="model-inspection-heading">
       <div className="config-card__heading">
         <div>
-          <p className="overline">显式操作</p>
           <h3 id="model-inspection-heading">检查模型元数据</h3>
         </div>
         <span className={`config-status config-status--${result?.status ?? 'idle'}`}>
-          {result ? statusText(result.status) : '未检查'}
+          {result ? statusText(result.status) : '尚未检查'}
         </span>
       </div>
       <p className="config-card__note">

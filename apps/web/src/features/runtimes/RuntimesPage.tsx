@@ -228,12 +228,7 @@ export function RuntimesPage({
                         <span className="runtimes-rail__count-badge tabular-nums">
                           {multiCount} 个版本
                         </span>
-                      ) : (
-                        <span
-                          className="runtimes-rail__status-dot runtimes-rail__status-dot--registered"
-                          aria-label="已就绪"
-                        />
-                      )}
+                      ) : null}
                     </button>
                   </li>
                 );

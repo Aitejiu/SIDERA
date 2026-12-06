@@ -332,8 +332,8 @@
 
 .config-mono {
   font-family: var(--font-mono);
-  font-size: 11px;
-  line-height: 17px;
+  font-size: 12px;
+  line-height: 18px;
   overflow-wrap: anywhere;
 }
 
@@ -420,35 +420,28 @@
 }
 
 .config-badge {
-  display: inline-flex;
-  align-items: center;
-  min-height: 20px;
-  padding: 1px 7px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--inset);
-  color: var(--secondary);
-  font-size: 10px;
+  display: inline;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
   font-weight: 500;
-  line-height: 16px;
+  line-height: 18px;
   white-space: nowrap;
 }
 
 .config-badge--complete {
-  border-color: var(--line);
-  background: var(--surface-subtle);
-  color: var(--secondary);
+  color: var(--muted);
 }
 
 .config-badge--attention {
-  border-color: var(--attention-line);
-  background: var(--attention-bg);
   color: var(--attention);
 }
 
 .config-badge--blocked {
-  border-color: var(--blocked-line);
-  background: var(--blocked-bg);
   color: var(--blocked);
 }
 
@@ -595,8 +588,8 @@
 .config-section__header p {
   margin: 2px 0 0;
   color: var(--muted);
-  font-size: 11px;
-  line-height: 16px;
+  font-size: 12px;
+  line-height: 18px;
 }
 
 .config-section__title {
@@ -609,8 +602,8 @@
 
 .config-section__hint {
   color: var(--muted);
-  font-size: 11px;
-  line-height: 16px;
+  font-size: 12px;
+  line-height: 18px;
 }
 
 .config-detail-header {
@@ -722,18 +715,16 @@
 }
 
 .config-subtab-count {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: var(--inset);
+  display: inline;
+  min-width: 0;
+  height: auto;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
-  line-height: 1;
+  line-height: 18px;
 }
 
 .config-subtabs > button[aria-current="page"] {
@@ -758,10 +749,11 @@
 
 .role-overview__aside {
   min-width: 0;
-  padding: 16px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
+  padding: 0 0 0 24px;
+  border: 0;
+  border-left: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
 }
 
 .config-work-card {
@@ -1175,7 +1167,7 @@
 
 .config-char-count {
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -1245,16 +1237,20 @@
 }
 
 .config-actions--sticky {
+  position: sticky;
+  z-index: 10;
+  bottom: 0;
   margin-top: 20px;
-  padding: 10px 0;
+  padding: 12px 0;
   border-top: 1px solid var(--line);
+  background: var(--canvas);
 }
 
 .config-dirty-note {
   margin-right: auto;
   color: var(--muted);
-  font-size: 11px;
-  line-height: 16px;
+  font-size: 12px;
+  line-height: 18px;
 }
 
 .resource-list {
@@ -1572,30 +1568,24 @@
 .config-status {
   display: inline-flex;
   align-items: center;
-  padding: 1px 7px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
+  padding: 0;
+  border: 0;
+  background: transparent;
   color: var(--muted);
-  font-size: 10px;
-  line-height: 16px;
+  font-size: 12px;
+  line-height: 18px;
   white-space: nowrap;
 }
 
 .config-status--observed {
-  border-color: var(--complete-line);
-  background: var(--complete-bg);
-  color: var(--complete);
+  color: var(--muted);
 }
 
 .config-status--unconfirmed {
-  border-color: var(--attention-line);
-  background: var(--attention-bg);
   color: var(--attention);
 }
 
 .config-status--unsupported {
-  border-color: var(--blocked-line);
-  background: var(--blocked-bg);
   color: var(--blocked);
 }
 
@@ -2047,6 +2037,12 @@
     order: -1;
   }
 
+  .role-overview__aside {
+    padding: 16px 0 0;
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+
   .capabilities-layout {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -2247,6 +2243,60 @@
   height: 36px;
 }
 
+.role-status-text {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+@media (max-width: 959px) {
+  .roles-directory .config-table-wrap {
+    overflow: visible;
+  }
+
+  .roles-directory__table {
+    display: block;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .roles-directory__table thead {
+    display: none;
+  }
+
+  .roles-directory__table tbody {
+    display: grid;
+    gap: 8px;
+  }
+
+  .roles-directory__table tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    padding: 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+  }
+
+  .roles-directory__table td {
+    display: block;
+    height: auto;
+    padding: 0;
+    border: 0;
+  }
+
+  .roles-directory__table td:last-child {
+    display: flex;
+    justify-content: flex-end;
+  }
+
+  .roles-directory__table .config-truncate {
+    max-width: 100%;
+  }
+}
+
 .connections-view-tabs {
   margin: 0 0 16px;
   width: max-content;
@@ -2291,5 +2341,17 @@
 @media (max-width: 1320px) {
   .memory-connection-location {
     max-width: 210px;
+  }
+}
+
+.role-overview > .role-overview__aside {
+  padding: 0 0 0 24px;
+}
+
+@media (max-width: 1180px) {
+  .role-overview > .role-overview__aside {
+    padding: 16px 0 0;
+    border-left: 0;
+    border-top: 1px solid var(--line);
   }
 }

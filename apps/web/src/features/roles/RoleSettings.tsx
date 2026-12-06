@@ -1334,7 +1334,6 @@ export function RoleSettings({
   const hasPrimaryCatalogDirty =
     dirty.has('runtime') || dirty.has('primaryModel') || dirty.has('primaryThinking');
   const hasAdvancedConfigDirty = ADVANCED_FIELDS.some((field) => dirty.has(field));
-  const hasPrimaryAdvancedConflict = hasPrimaryRuntimeModelDirty && hasAdvancedConfigDirty;
 
   const changeConfig = (next: string) => {
     bumpObjectEditVersion(key);
@@ -1343,65 +1342,6 @@ export function RoleSettings({
     const nextDirty = new Set(dirty).add('runtimeConfigId');
     setDirty(nextDirty);
     saveDraft(nextDirty, { ...form, configSelection: next });
-  };
-
-  const discardAdvancedChanges = () => {
-    bumpObjectEditVersion(key);
-    const baseline = formFromRoleAndConfig(role, savedConfig);
-    setConfigSelection(baseline.configSelection);
-    setModelOverride(baseline.modelOverride);
-    setProviderId(baseline.providerId);
-    setModelId(baseline.modelId);
-    setVariant(baseline.variant);
-    setThinkingOverride(baseline.thinkingOverride);
-    setThinkingVariant(baseline.thinkingVariant);
-    setConfigNoticeFor(null);
-    const nextDirty = new Set(dirty);
-    for (const field of ADVANCED_FIELDS) nextDirty.delete(field);
-    setDirty(nextDirty);
-    setError(null);
-    saveDraft(nextDirty, {
-      ...form,
-      configSelection: baseline.configSelection,
-      modelOverride: baseline.modelOverride,
-      providerId: baseline.providerId,
-      modelId: baseline.modelId,
-      variant: baseline.variant,
-      thinkingOverride: baseline.thinkingOverride,
-      thinkingVariant: baseline.thinkingVariant
-    });
-  };
-
-  const discardPrimaryChanges = () => {
-    bumpObjectEditVersion(key);
-    const baseline = formFromRoleAndConfig(role, effectiveSavedConfig);
-    pendingAutoSelectRef.current = null;
-    setSelectedRuntimeId(baseline.selectedRuntimeId);
-    setSelectedProviderId(baseline.selectedProviderId);
-    setSelectedModelId(baseline.selectedModelId);
-    setSelectedEffort(baseline.selectedEffort);
-    setSelectedAuthSource(baseline.selectedAuthSource);
-    setSelectedCredentialId(baseline.selectedCredentialId);
-    setManualFallbackOpen(false);
-    setManualFallbackDirtyForRuntimeId(null);
-    clearPendingReceipt(role.roleId);
-    const nextDirty = new Set(dirty);
-    for (const field of PRIMARY_FIELDS) nextDirty.delete(field);
-    setDirty(nextDirty);
-    setError(null);
-    saveDraft(
-      nextDirty,
-      {
-        ...form,
-        selectedRuntimeId: baseline.selectedRuntimeId,
-        selectedProviderId: baseline.selectedProviderId,
-        selectedModelId: baseline.selectedModelId,
-        selectedEffort: baseline.selectedEffort,
-        selectedAuthSource: baseline.selectedAuthSource,
-        selectedCredentialId: baseline.selectedCredentialId
-      },
-      { manualFallbackDirtyForRuntimeId: null }
-    );
   };
 
   const handleSelectRuntimeBrand = (nextRuntimeId: string, nextKind: string) => {
@@ -2221,12 +2161,6 @@ export function RoleSettings({
 
     if (latestReceipt?.invalidatedReason != null) {
       setError(latestReceipt.invalidatedReason);
-      return;
-    }
-
-    // R1-06: Block ambiguous mixed edits across primary Runtime/Model form and advanced overrides.
-    if (hasPrimaryAdvancedConflict) {
-      setError('主表单（运行时与模型）与高级选项同时存在未保存修改，请先放弃其中一侧修改后再保存。');
       return;
     }
 
@@ -3184,33 +3118,7 @@ export function RoleSettings({
           </div>
         </details>
 
-        {hasPrimaryAdvancedConflict ? (
-          <div className="config-notice config-notice--attention" role="alert">
-            <AlertTriangle size={15} aria-hidden="true" />
-            <span>
-              主表单（运行时与模型）与高级选项（共享运行配置或覆写）同时存在未保存修改，无法混合提交。请先放弃其中一侧修改后再保存。
-            </span>
-            <button
-              type="button"
-              className="quiet-button"
-              disabled={busy}
-              onClick={discardAdvancedChanges}
-            >
-              放弃高级项修改
-            </button>
-            <button
-              type="button"
-              className="quiet-button"
-              disabled={busy}
-              onClick={discardPrimaryChanges}
-            >
-              放弃主表单修改
-            </button>
-          </div>
-        ) : null}
-
-        {!hasPrimaryAdvancedConflict &&
-        !primarySelectionValidation.valid &&
+        {!primarySelectionValidation.valid &&
         primarySelectionValidation.reason ? (
           <p className="config-notice config-notice--attention" role="status">
             <AlertTriangle size={15} aria-hidden="true" />
@@ -3242,7 +3150,6 @@ export function RoleSettings({
               busy ||
               (dirty.size === 0 && pendingCreatedConfig === null) ||
               role.archived ||
-              hasPrimaryAdvancedConflict ||
               pendingCreatedConfig?.invalidatedReason != null ||
               !primarySelectionValidation.valid
             }
