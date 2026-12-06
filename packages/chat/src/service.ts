@@ -3677,6 +3677,7 @@ export class ChatServiceImpl implements ChatService {
           state: snapshot.state,
           reasonCode: snapshot.reasonCode
         });
+        if (this.#closed) return 'done';
         if (
           settled.consumedHandoff !== undefined &&
           snapshot.nativeSessionRef !== undefined

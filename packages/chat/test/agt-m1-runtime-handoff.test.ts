@@ -750,7 +750,7 @@ describe('AGT-M1 cross-runtime handoff, retry ledger and self-heal', () => {
         `INSERT INTO chat_attachments
          (attachment_id, chat_id, client_upload_id, filename, content_type,
           size_bytes, sha256, created_at, updated_at)
-         VALUES (?, ?, ?, 'notes.txt', 'text/plain', ?, ?, ?, ?)`
+         VALUES (?, ?, ?, 'notes.txt', 'text/plain; charset=utf-8', ?, ?, ?, ?)`
       )
       .run(
         attachmentId,
@@ -792,7 +792,9 @@ describe('AGT-M1 cross-runtime handoff, retry ledger and self-heal', () => {
     const call = f.calls.at(-1)!;
     expect(call.input.text).toContain('<workbench_conversation_handoff>');
     expect(call.input.text).toContain('first question');
-    expect(call.input.text.endsWith('new question with text attachment')).toBe(true);
+    expect(call.input.text).toContain('new question with text attachment');
+    expect(call.input.text).toContain(attachmentText);
+    expect(call.input.text.trimEnd().endsWith('[/attachment]')).toBe(true);
   });
 
   it('switches role after a first turn, clears incompatible overrides and hands history to the new runtime', async () => {

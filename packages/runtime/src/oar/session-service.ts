@@ -1804,19 +1804,6 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         ...ctx.mcpServers,
         ...(skillServer === undefined ? [] : [skillServer.server])
       ];
-      if (
-        skillServer !== undefined &&
-        ctx.mcpServers.some(
-          (server) => server.name === skillServer!.server.name
-        )
-      ) {
-        await skillServer.close().catch(() => undefined);
-        throw new RuntimeModuleError(
-          'runtime_unavailable',
-          `A configured MCP server uses the reserved '${skillServer.server.name}' name.`,
-          'mcp_server_name_conflict'
-        );
-      }
 
       const modeConfig = resolvePermissionModeSessionConfig(
         ctx.kind,
