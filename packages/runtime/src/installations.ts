@@ -193,7 +193,7 @@ export function upgradeTransitionalOarCapabilities(
   };
 }
 
-const BUILDER_READONLY_KINDS: ReadonlySet<string> = new Set([
+export const BUILDER_READONLY_KINDS: ReadonlySet<string> = new Set([
   'claude',
   'codex',
   'opencode',

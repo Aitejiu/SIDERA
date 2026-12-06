@@ -46,6 +46,7 @@ import {
 import { RuntimeModuleError } from '../errors.js';
 import type { OarExecutionPortProvider } from '../execution-port.js';
 import {
+  BUILDER_READONLY_KINDS,
   manualCompactionForOar,
   permissionModesForOar,
   readSessionContextUsage,
@@ -315,15 +316,6 @@ export function assertExecutionSupported(rawInstallation: RuntimeInstallation): 
 export async function defaultProbeFifoAvailable(): Promise<boolean> {
   return probeStrictFifoAvailable();
 }
-
-const BUILDER_READONLY_KINDS: ReadonlySet<string> = new Set([
-  'claude',
-  'codex',
-  'opencode',
-  'antigravity',
-  'pi',
-  'dsh'
-]);
 
 const BUILDER_READONLY_DISALLOWED_CLAUDE_TOOLS: readonly string[] = [
   'Bash',
@@ -1194,7 +1186,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       }
     }
 
-    const mcpServerKeys = safeMcpServerKeys(validatedMcps, preparedSkills.length > 0);
+    const mcpServerKeys = safeMcpServerKeys(validatedMcps, true);
 
     // Fail-closed capability checks for enabled MCPs and mounted Skills BEFORE reading secrets.
     const enabledMcps = validatedMcps.filter((item) => item.validated.definition.enabled);
@@ -1777,10 +1769,11 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         }
       }
 
-      // `serveMcpTools` binds a random Bearer token via HTTP headers. Some CLIs
-      // refuse credentialed MCP servers (or any MCP at all); silently skip the
-      // local read-only server for them so the first-turn inline handoff still
-      // works and the session does not fail to open.
+      // `serveMcpTools` binds a random Bearer token via HTTP headers. Mounted
+      // role skills are a committed capability: if the live CLI cannot serve
+      // them over loopback HTTP MCP, fail closed instead of silently losing
+      // the tools. A pure handoff-history server is optional and is skipped
+      // silently so a restricted CLI can still open its first turn.
       const supportsHttpMcp =
         liveCaps.mcpTransports === undefined || liveCaps.mcpTransports.includes('http');
       const localMcpRefused =
@@ -1788,13 +1781,22 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         ctx.refusedSessionOptions.mcpServerCredentials !== undefined ||
         liveRefused.mcpServers !== undefined ||
         liveRefused.mcpServerCredentials !== undefined;
-      const wantsLocalMcp =
-        ctx.skills.length > 0 || (options.handoffHistory?.length ?? 0) > 0;
-      if (wantsLocalMcp && supportsHttpMcp && !localMcpRefused) {
+      if (ctx.skills.length > 0) {
+        if (!supportsHttpMcp || localMcpRefused) {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            `Runtime '${ctx.kind}' cannot serve mounted role skills over loopback HTTP MCP.`,
+            'skills_unsupported'
+          );
+        }
         skillServer = await startRoleSkillMcpServer(ctx.skills, {
           ...(options.handoffHistory === undefined
             ? {}
             : { handoffHistory: options.handoffHistory })
+        });
+      } else if ((options.handoffHistory?.length ?? 0) > 0 && supportsHttpMcp && !localMcpRefused) {
+        skillServer = await startRoleSkillMcpServer([], {
+          handoffHistory: options.handoffHistory
         });
       }
       this.#assertOpen();
@@ -1802,6 +1804,19 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         ...ctx.mcpServers,
         ...(skillServer === undefined ? [] : [skillServer.server])
       ];
+      if (
+        skillServer !== undefined &&
+        ctx.mcpServers.some(
+          (server) => server.name === skillServer!.server.name
+        )
+      ) {
+        await skillServer.close().catch(() => undefined);
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          `A configured MCP server uses the reserved '${skillServer.server.name}' name.`,
+          'mcp_server_name_conflict'
+        );
+      }
 
       const modeConfig = resolvePermissionModeSessionConfig(
         ctx.kind,

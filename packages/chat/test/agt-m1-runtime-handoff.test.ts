@@ -123,6 +123,14 @@ async function fixture(options: FixtureOptions = {}) {
     string,
     { readonly runtimeId: string; readonly sessionId: string; readonly reply: string }
   >();
+  const executionSnapshots = new Map<
+    string,
+    {
+      readonly state: 'running' | 'waiting' | 'succeeded' | 'failed' | 'interrupted' | 'unknown';
+      readonly nativeSessionRef?: { readonly runtimeId: string; readonly sessionId: string };
+      readonly reasonCode?: string;
+    }
+  >();
 
   const runtime: ChatRuntimePort = {
     async start(request) {
@@ -157,6 +165,21 @@ async function fixture(options: FixtureOptions = {}) {
       };
     },
     async observe(executionId) {
+      const override = executionSnapshots.get(executionId);
+      if (override !== undefined) {
+        return {
+          contractVersion: 'workbench.v1',
+          executionId,
+          runtimeId: override.nativeSessionRef?.runtimeId ?? RUNTIME_A,
+          state: override.state,
+          requestedModel: { providerId: 'openai', modelId: 'gpt-5.2' },
+          ...(override.nativeSessionRef === undefined
+            ? {}
+            : { nativeSessionRef: override.nativeSessionRef }),
+          lastEventSequence: 0,
+          ...(override.reasonCode === undefined ? {} : { reasonCode: override.reasonCode })
+        };
+      }
       const info = executionInfo.get(executionId);
       const runtimeId = info?.runtimeId ?? RUNTIME_A;
       return {
@@ -257,6 +280,16 @@ async function fixture(options: FixtureOptions = {}) {
     dbChat,
     setRoleARuntime(runtimeId: string) {
       roleARuntime = runtimeId;
+    },
+    setExecutionSnapshot(
+      executionId: string,
+      snapshot: {
+        readonly state: 'running' | 'waiting' | 'succeeded' | 'failed' | 'interrupted' | 'unknown';
+        readonly nativeSessionRef?: { readonly runtimeId: string; readonly sessionId: string };
+        readonly reasonCode?: string;
+      }
+    ) {
+      executionSnapshots.set(executionId, snapshot);
     },
     archiveRoleA() {
       roleAArchived = true;
@@ -512,6 +545,254 @@ describe('AGT-M1 cross-runtime handoff, retry ledger and self-heal', () => {
     expect(
       records.records.find((record) => record.kind === 'chat.runtime_handoff')?.data
     ).toMatchObject({ reason: 'session_lost', originalReasonCode: reasonCode });
+  });
+
+  it('consumes a pending handoff exactly once when an unknown start later succeeds', async () => {
+    const unknownExecutionId = randomUUID();
+    const recoveredRef = { runtimeId: RUNTIME_B, sessionId: 'ses_recovered_b' };
+    const f = await fixture({
+      startOverride: (request, callIndex) =>
+        callIndex === 1
+          ? {
+              contractVersion: 'workbench.v1',
+              operationId: request.operationId,
+              status: 'unknown',
+              executionId: unknownExecutionId,
+              nativeSessionRef: recoveredRef,
+              reasonCode: 'dispatch_outcome_unknown'
+            }
+          : undefined
+    });
+    await f.send('first question');
+    f.setRoleARuntime(RUNTIME_B);
+    const second = await f.send('second question');
+    expect(second.input.status).toBe('unknown');
+    expect(JSON.parse(String(f.dbChat().pending_handoff_json))).toMatchObject({
+      reason: 'runtime_switched'
+    });
+    f.setExecutionSnapshot(unknownExecutionId, {
+      state: 'succeeded',
+      nativeSessionRef: recoveredRef
+    });
+    await f.service.reconcile(f.chat.chatId);
+    const settled = await f.service.read(f.chat.chatId);
+    expect(settled.currentExecutionId).toBeUndefined();
+    expect(settled.nativeSessionRef).toEqual(recoveredRef);
+    expect(f.dbChat().pending_handoff_json).toBeNull();
+    const records = await f.service.records(f.chat.chatId);
+    const handoffRecords = records.records.filter(
+      (record) => record.kind === 'chat.runtime_handoff'
+    );
+    expect(handoffRecords).toHaveLength(1);
+    expect(handoffRecords[0]?.data).toMatchObject({
+      reason: 'runtime_switched',
+      toRuntimeId: RUNTIME_B
+    });
+
+    await f.service.resumeQueue(f.chat.chatId);
+    await f.send('third question');
+    const resumeCall = f.calls.at(-1)!;
+    expect(resumeCall.nativeSessionRef).toEqual(recoveredRef);
+    expect(resumeCall.input.text).toBe('third question');
+  });
+
+  it('consumes a pending handoff when an accepted start omits the native ref until terminal', async () => {
+    const executionId = randomUUID();
+    const recoveredRef = { runtimeId: RUNTIME_B, sessionId: 'ses_late_ref_b' };
+    const f = await fixture({
+      startOverride: (request, callIndex) =>
+        callIndex === 1
+          ? {
+              contractVersion: 'workbench.v1',
+              operationId: request.operationId,
+              status: 'accepted',
+              executionId
+            }
+          : undefined
+    });
+    await f.send('first question');
+    f.setRoleARuntime(RUNTIME_B);
+    f.setExecutionSnapshot(executionId, { state: 'running' });
+    const inputId = randomUUID();
+    const submitted = await f.service.submit(f.chat.chatId, {
+      inputId,
+      kind: 'message',
+      text: 'second question'
+    });
+    expect(submitted.status).toBe('accepted');
+    await waitFor(
+      () => f.service.read(f.chat.chatId),
+      (chat) => chat.currentExecutionId === executionId
+    );
+    const second = await f.service.readInput(f.chat.chatId, inputId);
+    expect(second.status).toBe('accepted');
+    expect(f.dbChat().native_session_ref_json).toBeNull();
+    expect(f.dbChat().pending_handoff_json).not.toBeNull();
+    const beforeReconcile = await f.service.records(f.chat.chatId);
+    expect(
+      beforeReconcile.records.filter((record) => record.kind === 'chat.runtime_handoff')
+    ).toHaveLength(0);
+
+    f.setExecutionSnapshot(executionId, {
+      state: 'succeeded',
+      nativeSessionRef: recoveredRef
+    });
+    await f.service.reconcile(f.chat.chatId);
+    expect(f.dbChat().native_session_ref_json).toBe(JSON.stringify(recoveredRef));
+    expect(f.dbChat().pending_handoff_json).toBeNull();
+    const afterReconcile = await f.service.records(f.chat.chatId);
+    const handoffRecords = afterReconcile.records.filter(
+      (record) => record.kind === 'chat.runtime_handoff'
+    );
+    expect(handoffRecords).toHaveLength(1);
+    expect(handoffRecords[0]?.data).toMatchObject({
+      reason: 'runtime_switched',
+      toRuntimeId: RUNTIME_B
+    });
+  });
+
+  it('keeps a doubtful pointer out and the ledger pending when an unknown handoff later fails', async () => {
+    const unknownExecutionId = randomUUID();
+    const doubtfulRef = { runtimeId: RUNTIME_B, sessionId: 'ses_doubtful_b' };
+    const f = await fixture({
+      startOverride: (request, callIndex) =>
+        callIndex === 1
+          ? {
+              contractVersion: 'workbench.v1',
+              operationId: request.operationId,
+              status: 'unknown',
+              executionId: unknownExecutionId,
+              nativeSessionRef: doubtfulRef,
+              reasonCode: 'dispatch_outcome_unknown'
+            }
+          : undefined
+    });
+    await f.send('first question');
+    f.setRoleARuntime(RUNTIME_B);
+    const second = await f.send('second question');
+    expect(second.input.status).toBe('unknown');
+    f.setExecutionSnapshot(unknownExecutionId, {
+      state: 'failed',
+      nativeSessionRef: doubtfulRef,
+      reasonCode: 'dispatch_failed'
+    });
+    await f.service.reconcile(f.chat.chatId);
+    const settled = await f.service.read(f.chat.chatId);
+    expect(settled.currentExecutionId).toBeUndefined();
+    expect(f.dbChat().native_session_ref_json).toBeNull();
+    expect(JSON.parse(String(f.dbChat().pending_handoff_json))).toMatchObject({
+      reason: 'runtime_switched'
+    });
+    const records = await f.service.records(f.chat.chatId);
+    expect(
+      records.records.filter((record) => record.kind === 'chat.runtime_handoff')
+    ).toHaveLength(0);
+  });
+
+  it('caps handoffHistory to the Runtime 500-turn contract while preserving turn numbers', async () => {
+    const f = await fixture({
+      replies: (request) => `assistant:${request.input.text.slice(0, 12)}`
+    });
+    // Seed 520 persisted completed turns directly; the point is the Chat ->
+    // Runtime boundary, not dispatch speed.
+    for (let index = 1; index <= 520; index += 1) {
+      const inputId = randomUUID();
+      f.db
+        .prepare(
+          `INSERT INTO chat_inputs
+           (input_id, chat_id, kind, text, status, queue_order, revision,
+            operation_id, execution_id, request_hash, created_at, updated_at)
+           VALUES (?, ?, 'message', ?, 'succeeded', ?, 1, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          inputId,
+          f.chat.chatId,
+          `historical question ${index}`,
+          index,
+          randomUUID(),
+          index,
+          `hash-${index}`,
+          '2026-12-05T00:00:00.000Z',
+          '2026-12-05T00:00:00.000Z'
+        );
+    }
+    f.db
+      .prepare('UPDATE chat_chats SET native_session_ref_json = ? WHERE chat_id = ?')
+      .run(
+        JSON.stringify({ runtimeId: RUNTIME_A, sessionId: 'ses-long-history' }),
+        f.chat.chatId
+      );
+    f.setRoleARuntime(RUNTIME_B);
+    const inputId = randomUUID();
+    const receipt = await f.service.submit(f.chat.chatId, {
+      inputId,
+      kind: 'message',
+      text: 'new question'
+    });
+    expect(receipt.status).toBe('accepted');
+    await waitFor(() => f.calls.length, (count) => count === 1);
+    const call = f.calls[0]!;
+    expect(call.handoffHistory?.length).toBe(500);
+    expect(call.handoffHistory?.[0]?.turnNumber).toBe(21);
+    expect(call.handoffHistory?.at(-1)?.turnNumber).toBe(520);
+  });
+
+  it('does not double-charge text attachment bytes in the handoff budget', async () => {
+    const f = await fixture({
+      replies: (request) => `assistant:${request.input.text.slice(0, 12)}`
+    });
+    await f.send('first question');
+    f.setRoleARuntime(RUNTIME_B);
+    const attachmentId = randomUUID();
+    const attachmentText = 'x'.repeat(48 * 1024);
+    f.db
+      .prepare(
+        `INSERT INTO chat_attachments
+         (attachment_id, chat_id, client_upload_id, filename, content_type,
+          size_bytes, sha256, created_at, updated_at)
+         VALUES (?, ?, ?, 'notes.txt', 'text/plain', ?, ?, ?, ?)`
+      )
+      .run(
+        attachmentId,
+        f.chat.chatId,
+        randomUUID(),
+        attachmentText.length,
+        'a'.repeat(64),
+        '2026-12-05T00:00:00.000Z',
+        '2026-12-05T00:00:00.000Z'
+      );
+    const inputId = randomUUID();
+    f.db
+      .prepare(
+        `INSERT INTO chat_inputs
+         (input_id, chat_id, kind, text, status, queue_order, revision,
+          request_hash, created_at, updated_at)
+         VALUES (?, ?, 'message', 'new question with text attachment', 'pending', 3, 1, ?, ?, ?)`
+      )
+      .run(
+        inputId,
+        f.chat.chatId,
+        'attachment-hash',
+        '2026-12-05T00:00:00.000Z',
+        '2026-12-05T00:00:00.000Z'
+      );
+    f.db
+      .prepare(
+        `INSERT INTO chat_input_attachments
+         (input_id, ordinal, attachment_id, snapshot_text)
+         VALUES (?, 0, ?, ?)`
+      )
+      .run(inputId, attachmentId, attachmentText);
+    await f.service.resumeQueue(f.chat.chatId);
+    await waitFor(
+      async () =>
+        (await f.service.inputs(f.chat.chatId)).find((item) => item.inputId === inputId),
+      (item) => item !== undefined && item.status === 'succeeded'
+    );
+    const call = f.calls.at(-1)!;
+    expect(call.input.text).toContain('<workbench_conversation_handoff>');
+    expect(call.input.text).toContain('first question');
+    expect(call.input.text.endsWith('new question with text attachment')).toBe(true);
   });
 
   it('switches role after a first turn, clears incompatible overrides and hands history to the new runtime', async () => {

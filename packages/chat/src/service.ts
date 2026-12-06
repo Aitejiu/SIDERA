@@ -97,6 +97,7 @@ import {
   toInputView
 } from './store.js';
 import {
+  capHandoffHistoryForRuntime,
   computeHandoffByteBudget,
   extractCompletedChatTurns,
   formatConversationHandoffPrompt,
@@ -3416,6 +3417,22 @@ export class ChatServiceImpl implements ChatService {
     if (this.#closed) return;
     if (receipt.status === 'accepted' && receipt.executionId !== undefined) {
       const pendingHandoff = this.#store.getChat(chat.chatId)?.pendingHandoff;
+      const textAttachments = input.attachments.filter((attachment) =>
+        isTextAttachment(attachment)
+      );
+      const currentComposedPrompt = composeInputPrompt(
+        input.text,
+        input.projectRefs,
+        textAttachments
+      );
+      const basePromptBytes = Buffer.byteLength(
+        composeInputPrompt(input.text, input.projectRefs, []),
+        'utf8'
+      );
+      const textAttachmentBytes = textAttachments.reduce(
+        (sum, attachment) => sum + Buffer.byteLength(attachment.snapshotText, 'utf8'),
+        0
+      );
       const recoveredHandoff =
         pendingHandoff === undefined
           ? undefined
@@ -3425,9 +3442,12 @@ export class ChatServiceImpl implements ChatService {
               ...(pendingHandoff.coveredThroughInputId === undefined
                 ? {}
                 : { coveredThroughInputId: pendingHandoff.coveredThroughInputId }),
-              currentComposedPrompt: input.text,
-              imageCount: 0,
-              textAttachmentBytes: 0
+              currentComposedPrompt,
+              basePromptBytes,
+              imageCount: input.attachments.filter((attachment) =>
+                isImageAttachment(attachment)
+              ).length,
+              textAttachmentBytes
             });
       const applied = this.#store.markStartAccepted(
         chat.chatId,
@@ -3448,22 +3468,23 @@ export class ChatServiceImpl implements ChatService {
         operationId: input.operationId,
         executionId: receipt.executionId
       });
-      if (pendingHandoff !== undefined && recoveredHandoff !== undefined) {
+      const consumedHandoff = applied.consumedHandoff;
+      if (consumedHandoff !== undefined && receipt.nativeSessionRef !== undefined) {
         await this.#appendRecord(chat.chatId, 'chat.runtime_handoff', {
-          handoffId: pendingHandoff.handoffId,
-          reason: pendingHandoff.reason,
-          ...(pendingHandoff.fromRuntimeId === undefined
+          handoffId: consumedHandoff.handoffId,
+          reason: consumedHandoff.reason,
+          ...(consumedHandoff.fromRuntimeId === undefined
             ? {}
-            : { fromRuntimeId: pendingHandoff.fromRuntimeId }),
-          ...(pendingHandoff.coveredThroughInputId === undefined
+            : { fromRuntimeId: consumedHandoff.fromRuntimeId }),
+          ...(consumedHandoff.coveredThroughInputId === undefined
             ? {}
-            : { coveredThroughInputId: pendingHandoff.coveredThroughInputId }),
-          ...(pendingHandoff.originalReasonCode === undefined
+            : { coveredThroughInputId: consumedHandoff.coveredThroughInputId }),
+          ...(consumedHandoff.originalReasonCode === undefined
             ? {}
-            : { originalReasonCode: pendingHandoff.originalReasonCode }),
-          toRuntimeId: receipt.nativeSessionRef?.runtimeId,
-          selectedTurnCount: recoveredHandoff.selectedTurns.length,
-          omittedTurnCount: recoveredHandoff.omittedTurnCount
+            : { originalReasonCode: consumedHandoff.originalReasonCode }),
+          toRuntimeId: receipt.nativeSessionRef.runtimeId,
+          selectedTurnCount: recoveredHandoff?.selectedTurns.length ?? 0,
+          omittedTurnCount: recoveredHandoff?.omittedTurnCount ?? 0
         });
       }
       if (this.#closed) return;
@@ -3656,6 +3677,70 @@ export class ChatServiceImpl implements ChatService {
           state: snapshot.state,
           reasonCode: snapshot.reasonCode
         });
+        if (
+          settled.consumedHandoff !== undefined &&
+          snapshot.nativeSessionRef !== undefined
+        ) {
+          const finishedInput = this.#store.getInput(inputId);
+          const textAttachments =
+            finishedInput?.attachments.filter((attachment) =>
+              isTextAttachment(attachment)
+            ) ?? [];
+          const currentComposedPrompt =
+            finishedInput === undefined
+              ? ''
+              : composeInputPrompt(
+                  finishedInput.text,
+                  finishedInput.projectRefs,
+                  textAttachments
+                );
+          const basePromptBytes = Buffer.byteLength(
+            finishedInput === undefined
+              ? ''
+              : composeInputPrompt(finishedInput.text, finishedInput.projectRefs, []),
+            'utf8'
+          );
+          const counts = this.#buildHandoffSelection({
+            chatId: chat.chatId,
+            currentInputId: inputId,
+            ...(settled.consumedHandoff.coveredThroughInputId === undefined
+              ? {}
+              : {
+                  coveredThroughInputId:
+                    settled.consumedHandoff.coveredThroughInputId
+                }),
+            currentComposedPrompt,
+            basePromptBytes,
+            imageCount:
+              finishedInput?.attachments.filter((attachment) =>
+                isImageAttachment(attachment)
+              ).length ?? 0,
+            textAttachmentBytes: textAttachments.reduce(
+              (sum, attachment) =>
+                sum + Buffer.byteLength(attachment.snapshotText, 'utf8'),
+              0
+            )
+          });
+          await this.#appendRecord(chat.chatId, 'chat.runtime_handoff', {
+            handoffId: settled.consumedHandoff.handoffId,
+            reason: settled.consumedHandoff.reason,
+            ...(settled.consumedHandoff.fromRuntimeId === undefined
+              ? {}
+              : { fromRuntimeId: settled.consumedHandoff.fromRuntimeId }),
+            ...(settled.consumedHandoff.coveredThroughInputId === undefined
+              ? {}
+              : {
+                  coveredThroughInputId:
+                    settled.consumedHandoff.coveredThroughInputId
+                }),
+            ...(settled.consumedHandoff.originalReasonCode === undefined
+              ? {}
+              : { originalReasonCode: settled.consumedHandoff.originalReasonCode }),
+            toRuntimeId: snapshot.nativeSessionRef.runtimeId,
+            selectedTurnCount: counts.selectedTurns.length,
+            omittedTurnCount: counts.omittedTurnCount
+          });
+        }
         if (settled.priority !== undefined) {
           await this.#appendRecord(
             chat.chatId,
@@ -4133,6 +4218,7 @@ export class ChatServiceImpl implements ChatService {
     readonly currentInputId: string;
     readonly coveredThroughInputId?: string;
     readonly currentComposedPrompt: string;
+    readonly basePromptBytes?: number;
     readonly imageCount: number;
     readonly textAttachmentBytes: number;
   }): {
@@ -4153,7 +4239,8 @@ export class ChatServiceImpl implements ChatService {
     );
     const contextWindow = this.#store.latestKnownContextWindow(input.chatId);
     const budgetBytes = computeHandoffByteBudget({
-      currentInputBytes: Buffer.byteLength(input.currentComposedPrompt, 'utf8'),
+      currentInputBytes:
+        input.basePromptBytes ?? Buffer.byteLength(input.currentComposedPrompt, 'utf8'),
       imageCount: input.imageCount,
       textAttachmentBytes: input.textAttachmentBytes,
       ...(contextWindow === undefined ? {} : { modelWindowBytes: contextWindow * 4 })
@@ -4203,23 +4290,23 @@ export class ChatServiceImpl implements ChatService {
       operationId: input.operationId,
       executionId: input.receipt.executionId
     });
-    if (input.handoff !== undefined) {
-      const ledger = input.handoff.ledger;
+    const consumedHandoff = applied.consumedHandoff;
+    if (consumedHandoff !== undefined && input.receipt.nativeSessionRef !== undefined) {
       await this.#appendRecord(input.chatId, 'chat.runtime_handoff', {
-        handoffId: ledger.handoffId,
-        reason: ledger.reason,
-        ...(ledger.fromRuntimeId === undefined
+        handoffId: consumedHandoff.handoffId,
+        reason: consumedHandoff.reason,
+        ...(consumedHandoff.fromRuntimeId === undefined
           ? {}
-          : { fromRuntimeId: ledger.fromRuntimeId }),
-        ...(ledger.coveredThroughInputId === undefined
+          : { fromRuntimeId: consumedHandoff.fromRuntimeId }),
+        ...(consumedHandoff.coveredThroughInputId === undefined
           ? {}
-          : { coveredThroughInputId: ledger.coveredThroughInputId }),
-        ...(ledger.originalReasonCode === undefined
+          : { coveredThroughInputId: consumedHandoff.coveredThroughInputId }),
+        ...(consumedHandoff.originalReasonCode === undefined
           ? {}
-          : { originalReasonCode: ledger.originalReasonCode }),
-        toRuntimeId: input.receipt.nativeSessionRef?.runtimeId,
-        selectedTurnCount: input.handoff.selectedTurns.length,
-        omittedTurnCount: input.handoff.omittedTurnCount
+          : { originalReasonCode: consumedHandoff.originalReasonCode }),
+        toRuntimeId: input.receipt.nativeSessionRef.runtimeId,
+        selectedTurnCount: input.handoff?.selectedTurns.length ?? 0,
+        omittedTurnCount: input.handoff?.omittedTurnCount ?? 0
       });
     }
     if (this.#closed) return true;
@@ -4276,6 +4363,7 @@ export class ChatServiceImpl implements ChatService {
     readonly operationId: string;
     readonly receipt: import('@workbench/runtime').ExecutionStartReceipt;
     readonly currentComposedPrompt: string;
+    readonly basePromptBytes: number;
     readonly textAttachmentBytes: number;
     readonly imageCount: number;
     readonly images: readonly import('@workbench/runtime').RuntimeInputImage[];
@@ -4294,6 +4382,14 @@ export class ChatServiceImpl implements ChatService {
       input.input.queueOrder
     );
     if (coveredThroughInputId === undefined) return false;
+    const latestChat = this.#store.getChat(input.chat.chatId);
+    if (
+      latestChat === undefined ||
+      latestChat.queuePaused ||
+      this.#store.acceptedStopControls(input.chat.chatId).length > 0
+    ) {
+      return false;
+    }
     const ledger: ChatPendingHandoff = {
       handoffId: this.#idFactory(),
       reason: 'session_lost',
@@ -4313,6 +4409,7 @@ export class ChatServiceImpl implements ChatService {
       currentInputId: input.input.inputId,
       coveredThroughInputId,
       currentComposedPrompt: input.currentComposedPrompt,
+      basePromptBytes: input.basePromptBytes,
       imageCount: input.imageCount,
       textAttachmentBytes: input.textAttachmentBytes
     });
@@ -4340,7 +4437,9 @@ export class ChatServiceImpl implements ChatService {
           ...(input.images.length === 0 ? {} : { images: input.images })
         },
         settings: input.assignment.settings,
-        ...(handoff.omittedTurnCount > 0 ? { handoffHistory: handoff.allTurns } : {})
+        ...(handoff.omittedTurnCount > 0
+          ? { handoffHistory: capHandoffHistoryForRuntime(handoff.allTurns) }
+          : {})
       });
     } catch (error) {
       if (this.#closed) return true;
@@ -4605,6 +4704,10 @@ export class ChatServiceImpl implements ChatService {
         input.projectRefs,
         textAttachments
       );
+      const basePromptBytes = Buffer.byteLength(
+        composeInputPrompt(input.text, input.projectRefs, []),
+        'utf8'
+      );
       const textAttachmentBytes = textAttachments.reduce(
         (sum, attachment) => sum + Buffer.byteLength(attachment.snapshotText, 'utf8'),
         0
@@ -4624,6 +4727,7 @@ export class ChatServiceImpl implements ChatService {
                         currentChat.pendingHandoff.coveredThroughInputId
                     }),
                 currentComposedPrompt,
+                basePromptBytes,
                 imageCount: imageAttachments.length,
                 textAttachmentBytes
               })
@@ -4641,7 +4745,7 @@ export class ChatServiceImpl implements ChatService {
           ? {}
           : { nativeSessionRef: currentChat.nativeSessionRef }),
         ...(handoff !== undefined && handoff.omittedTurnCount > 0
-          ? { handoffHistory: handoff.allTurns }
+          ? { handoffHistory: capHandoffHistoryForRuntime(handoff.allTurns) }
           : {})
       });
       if (this.#closed) return;
@@ -4669,6 +4773,7 @@ export class ChatServiceImpl implements ChatService {
             operationId,
             receipt,
             currentComposedPrompt,
+            basePromptBytes,
             textAttachmentBytes,
             imageCount: imageAttachments.length,
             images

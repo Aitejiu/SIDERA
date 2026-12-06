@@ -9,8 +9,11 @@ import {
   LocalOwnerRuntimeAuthorizer,
   createRuntimeModule,
   runtimeMigrations,
+  validateMcpDefinition,
+  validateSkillPackage,
   type RuntimeDatabase,
   type RuntimeHandoffTurn,
+  type RuntimeResourceReader,
   type RuntimeSecretReader
 } from '../src/index.js';
 import { WORKBENCH_SKILLS_MCP_SERVER_NAME } from '../src/oar/skill-mcp-server.js';
@@ -313,6 +316,175 @@ describe('AGT-M1 runtime handoff history MCP and full-CLI builder_readonly', () 
           (server) => server.name === WORKBENCH_SKILLS_MCP_SERVER_NAME
         ) ?? false
       ).toBe(false);
+    } finally {
+      await runtime.close();
+      db.close();
+    }
+  });
+
+  it('fails closed when mounted role skills cannot use loopback HTTP MCP', async () => {
+    const root = temporaryDirectory('workbench-agt-m1-skill-failclosed-');
+    dirs.push(root);
+    const ws = workspace(root, 'workspace');
+    const db = createDb();
+    const harness = createScriptedOarAdapter();
+    let refuseCredentials = false;
+    const adapter = {
+      ...harness.adapter,
+      refusedSessionOptions: async () =>
+        refuseCredentials
+          ? { mcpServerCredentials: 'live CLI refuses credentialed MCP' }
+          : {}
+    };
+    const skillBody = [
+      '---',
+      'name: release-checklist',
+      'description: "Verify the release."',
+      '---',
+      '',
+      'body'
+    ].join('\n');
+    const validatedSkill = validateSkillPackage({
+      format: 'workbench-skill-v1',
+      files: [{ path: 'SKILL.md', encoding: 'utf8', content: skillBody }]
+    });
+    const resourceReader: RuntimeResourceReader = {
+      async read(_ctx, selection) {
+        return {
+          skills: selection.skills.map((pin) => ({
+            pin,
+            package: {
+              format: 'workbench-skill-v1',
+              files: validatedSkill.files.map((file) => ({
+                path: file.path,
+                encoding: 'utf8' as const,
+                content: file.content
+              }))
+            }
+          })),
+          mcp: []
+        };
+      }
+    };
+    const runtime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'runtime'),
+      secretReader: secretReader(),
+      resourceReader,
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      oarAdapter: adapter
+    });
+    try {
+      const codex = await runtime.installations.register({
+        executablePath: '/opt/codex',
+        kind: 'codex'
+      });
+      const prepared = await runtime.nativeSessions.prepare({
+        runtimeId: codex.runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: ws,
+        settings: {
+          roleRevision: 1,
+          scopeId: SCOPE_ID,
+          authSource: 'native_current',
+          model: { providerId: 'synthetic', modelId: 'model-1' },
+          instructions: [],
+          skills: [
+            {
+              name: 'release-checklist',
+              resourceId: randomUUID(),
+              revision: 1,
+              digest: validatedSkill.manifest.packageHash
+            }
+          ],
+          mcp: []
+        }
+      });
+      refuseCredentials = true;
+      await expect(
+        runtime.nativeSessions.createSession({ preparationId: prepared.preparationId })
+      ).rejects.toMatchObject({ reasonCode: 'skills_unsupported' });
+      expect(harness.openedSessions).toHaveLength(0);
+    } finally {
+      await runtime.close();
+      db.close();
+    }
+  });
+
+  it('reserves the workbench-skills MCP name even when the role has no skills', async () => {
+    const root = temporaryDirectory('workbench-agt-m1-mcp-name-');
+    dirs.push(root);
+    const ws = workspace(root, 'workspace');
+    const db = createDb();
+    const harness = createScriptedOarAdapter();
+    const validatedMcp = validateMcpDefinition({
+      format: 'workbench-mcp-v1',
+      transport: 'stdio',
+      enabled: true,
+      command: ['/bin/echo']
+    });
+    const resourceReader: RuntimeResourceReader = {
+      async read(_ctx, selection) {
+        return {
+          skills: [],
+          mcp: selection.mcp.map((pin) => ({
+            pin,
+            definition: {
+              definition: validatedMcp.definition,
+              digest: validatedMcp.digest,
+              credentialIds: []
+            }
+          }))
+        };
+      }
+    };
+    const runtime = createRuntimeModule({
+      database: db as unknown as RuntimeDatabase,
+      dataRoot: path.join(root, 'runtime'),
+      secretReader: secretReader(),
+      resourceReader,
+      authorizer: new LocalOwnerRuntimeAuthorizer(),
+      oarAdapter: harness.adapter
+    });
+    try {
+      const codex = await runtime.installations.register({
+        executablePath: '/opt/codex',
+        kind: 'codex'
+      });
+      const prepared = await runtime.nativeSessions.prepare({
+        runtimeId: codex.runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: ws,
+        settings: {
+          roleRevision: 1,
+          scopeId: SCOPE_ID,
+          authSource: 'native_current',
+          model: { providerId: 'synthetic', modelId: 'model-1' },
+          instructions: [],
+          skills: [],
+          mcp: [
+            {
+              name: WORKBENCH_SKILLS_MCP_SERVER_NAME,
+              transport: 'stdio',
+              resourceId: randomUUID(),
+              revision: 1,
+              digest: validatedMcp.digest,
+              enabled: true
+            }
+          ]
+        }
+      });
+      await runtime.nativeSessions.createSession({
+        preparationId: prepared.preparationId,
+        handoffHistory: handoffTurns(3)
+      });
+      const opened = harness.openedSessions.at(-1)!;
+      const names = opened.options.mcpServers?.map((server) => server.name) ?? [];
+      expect(names).toContain(WORKBENCH_SKILLS_MCP_SERVER_NAME);
+      expect(names).toEqual(
+        expect.arrayContaining([expect.stringMatching(/^mcp_workbench-skills_[0-9a-f]{8}$/)])
+      );
+      expect(new Set(names).size).toBe(names.length);
     } finally {
       await runtime.close();
       db.close();

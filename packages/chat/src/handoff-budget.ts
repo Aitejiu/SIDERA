@@ -6,9 +6,13 @@
  * the selection and is always appended verbatim by
  * `formatConversationHandoffPrompt`.
  */
+import type { RuntimeHandoffTurn } from '@workbench/runtime';
 
 export const DEFAULT_HANDOFF_MAX_BYTES = 32_000;
 export const DEFAULT_MODEL_WINDOW_BYTES = 128_000;
+export const MAX_RUNTIME_HANDOFF_TURNS = 500;
+export const MAX_RUNTIME_HANDOFF_TEXT_CHARS = 1_000_000;
+export const MAX_RUNTIME_HANDOFF_FILE_SUMMARY_CHARS = 4_000;
 
 const COMPLETED_STATUSES: ReadonlySet<string> = new Set([
   'succeeded',
@@ -197,6 +201,35 @@ export interface SelectedHandoffTurns {
   readonly selectedTurns: readonly ExtractedChatTurn[];
   readonly omittedTurnCount: number;
   readonly allTurns: readonly ExtractedChatTurn[];
+}
+
+/**
+ * Applies the Runtime gateway's public handoff limits without renumbering the
+ * remaining turns (the original `turnNumber` is the tool pagination identity).
+ */
+export function capHandoffHistoryForRuntime(
+  turns: readonly RuntimeHandoffTurn[],
+  maxTurns = MAX_RUNTIME_HANDOFF_TURNS,
+  maxTextChars = MAX_RUNTIME_HANDOFF_TEXT_CHARS
+): readonly RuntimeHandoffTurn[] {
+  const boundedCount = Math.max(0, Math.floor(maxTurns));
+  const boundedChars = Math.max(0, Math.floor(maxTextChars));
+  const boundedSummaryChars = Math.min(
+    MAX_RUNTIME_HANDOFF_FILE_SUMMARY_CHARS,
+    boundedChars
+  );
+  const capped =
+    turns.length > boundedCount ? turns.slice(turns.length - boundedCount) : turns;
+  return capped.map((turn) => ({
+    turnNumber: turn.turnNumber,
+    inputId: turn.inputId,
+    userText: turn.userText.slice(0, boundedChars),
+    assistantText: turn.assistantText.slice(0, boundedChars),
+    ...(turn.fileChangesSummary === undefined
+      ? {}
+      : { fileChangesSummary: turn.fileChangesSummary.slice(0, boundedSummaryChars) }),
+    createdAt: turn.createdAt
+  }));
 }
 
 /**

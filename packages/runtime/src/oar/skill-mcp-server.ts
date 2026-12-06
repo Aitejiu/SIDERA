@@ -355,7 +355,7 @@ export async function startRoleSkillMcpServer(
             `Assistant: ${turn.assistantText}`
           ];
           if (turn.fileChangesSummary !== undefined && turn.fileChangesSummary !== '') {
-            lines.push(`Changed files: ${turn.fileChangesSummary}`);
+            lines.push(turn.fileChangesSummary);
           }
           return lines.join('\n');
         });

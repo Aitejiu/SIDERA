@@ -1001,30 +1001,6 @@ export class ChatStore {
     return number(record(row).count);
   }
 
-  latestRoleSwitch(chatId: string): { readonly roleId: string; readonly runtimeId: string } | undefined {
-    const row = this.#db
-      .prepare(
-        `SELECT operation_id, chat_id, receipt_json FROM chat_controls
-         WHERE chat_id = ? AND kind = 'role_switch'
-         ORDER BY rowid DESC LIMIT 1`
-      )
-      .get(chatId);
-    if (row === undefined) return undefined;
-    const control = record(row);
-    const receipt = parseRoleSwitchReceipt(optionalString(control.receipt_json));
-    // A stored switch that cannot be bound to its control row is not proof of
-    // the current installation; reject the first dispatch rather than
-    // crossing Runtime.
-    if (
-      receipt === undefined ||
-      receipt.operationId !== string(control.operation_id) ||
-      receipt.chatId !== string(control.chat_id)
-    ) {
-      return { roleId: '', runtimeId: '' };
-    }
-    return { roleId: receipt.toRoleId, runtimeId: receipt.runtimeId };
-  }
-
   insertInput(
     input: {
       inputId: string;
@@ -1701,7 +1677,7 @@ export class ChatStore {
       readonly consumeHandoffId?: string;
       readonly replaceNativeSessionRef?: boolean;
     } = {}
-  ): ChatInputRow | undefined {
+  ): { readonly input: ChatInputRow; readonly consumedHandoff?: ChatPendingHandoff } | undefined {
     const now = this.#now();
     const applied = this.#db.transaction(() => {
       if (!this.#admissionMatches(chatId, inputId, operationId)) return false;
@@ -1731,14 +1707,17 @@ export class ChatStore {
           now,
           chatId
         );
+      let consumedHandoff: ChatPendingHandoff | undefined;
+      const pendingHandoff = this.getChat(chatId)?.pendingHandoff;
       if (
         options.consumeHandoffId !== undefined &&
         nativeSessionRef !== undefined &&
-        this.getChat(chatId)?.pendingHandoff?.handoffId === options.consumeHandoffId
+        pendingHandoff?.handoffId === options.consumeHandoffId
       ) {
         this.#db
           .prepare('UPDATE chat_chats SET pending_handoff_json = NULL, updated_at = ? WHERE chat_id = ?')
           .run(now, chatId);
+        consumedHandoff = pendingHandoff;
       }
       const admitted = this.getInput(inputId);
       if (admitted?.priorityOperationId !== undefined) {
@@ -1766,9 +1745,17 @@ export class ChatStore {
           });
         }
       }
-      return true;
+      return consumedHandoff === undefined ? {} : { consumedHandoff };
     })();
-    return applied ? this.getInput(inputId) : undefined;
+    if (applied === false) return undefined;
+    const input = this.getInput(inputId);
+    if (input === undefined) return undefined;
+    return {
+      input,
+      ...(applied.consumedHandoff === undefined
+        ? {}
+        : { consumedHandoff: applied.consumedHandoff })
+    };
   }
 
   #clearStopOperationIfCurrent(chatId: string, operationId: string, now: string): void {
@@ -2112,22 +2099,6 @@ export class ChatStore {
     return result.changes === 1;
   }
 
-  hasMessageDispatchEvidence(chatId: string): boolean {
-    return (
-      this.#db
-        .prepare(
-          `SELECT 1 AS present FROM chat_inputs
-           WHERE chat_id = ? AND kind = 'message'
-             AND (
-               execution_id IS NOT NULL
-               OR (operation_id IS NOT NULL AND status <> 'withdrawn')
-             )
-           LIMIT 1`
-        )
-        .get(chatId) !== undefined
-    );
-  }
-
   beginDirectoryCommand(input: {
     readonly inputId: string;
     readonly chatId: string;
@@ -2411,6 +2382,7 @@ export class ChatStore {
     | {
         readonly status: 'applied';
         readonly pause: boolean;
+        readonly consumedHandoff?: ChatPendingHandoff;
         readonly priority?:
           | {
               readonly action: 'released' | 'cancelled';
@@ -2434,6 +2406,18 @@ export class ChatStore {
       const pause =
         input.state === 'failed' ||
         (input.state === 'interrupted' && !chat.resumeCurrentExecution);
+      const pendingHandoff = chat.pendingHandoff;
+      const consumeHandoff =
+        pendingHandoff !== undefined &&
+        input.state === 'succeeded' &&
+        input.nativeSessionRef !== undefined;
+      const clearPendingHandoff = consumeHandoff;
+      const inputNativeJson =
+        input.nativeSessionRef === undefined
+          ? null
+          : JSON.stringify(input.nativeSessionRef);
+      const nativeJson =
+        pendingHandoff !== undefined && !consumeHandoff ? null : inputNativeJson;
       this.#db
         .prepare(
           `UPDATE chat_inputs
@@ -2447,16 +2431,19 @@ export class ChatStore {
           `UPDATE chat_chats
            SET current_input_id = NULL, current_execution_id = NULL,
                current_execution_state = NULL,
-               native_session_ref_json = COALESCE(?, native_session_ref_json),
+               native_session_ref_json = CASE WHEN ? = 1 THEN ?
+                 ELSE COALESCE(?, native_session_ref_json) END,
+               pending_handoff_json = CASE WHEN ? = 1 THEN NULL ELSE pending_handoff_json END,
                runtime_cursor = 0, resume_current_execution = 0,
                queue_paused = CASE WHEN ? = 1 THEN 1 ELSE queue_paused END,
                updated_at = ?
            WHERE chat_id = ? AND current_input_id = ? AND current_execution_id = ?`
         )
         .run(
-          input.nativeSessionRef === undefined
-            ? null
-            : JSON.stringify(input.nativeSessionRef),
+          pendingHandoff === undefined ? 0 : 1,
+          nativeJson,
+          nativeJson,
+          clearPendingHandoff ? 1 : 0,
           pause ? 1 : 0,
           now,
           input.chatId,
@@ -2575,6 +2562,9 @@ export class ChatStore {
       return {
         status: 'applied' as const,
         pause,
+        ...(consumeHandoff && pendingHandoff !== undefined
+          ? { consumedHandoff: pendingHandoff }
+          : {}),
         ...(priority === undefined ? {} : { priority })
       };
     })();
