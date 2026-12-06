@@ -50,6 +50,17 @@ function redactSecrets(text: string, secrets: ReadonlyMap<string, string>): stri
   return redacted;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+class ProbeResponseTooLarge extends Error {
+  constructor() {
+    super('response_too_large');
+    this.name = 'ProbeResponseTooLarge';
+  }
+}
+
 function errorResult(
   transport: 'stdio' | 'http',
   latencyMs: number,
@@ -103,19 +114,24 @@ function framePayloads(buffer: Buffer): { readonly rest: Buffer; readonly payloa
   let rest = buffer;
   for (;;) {
     if (rest.length === 0) break;
-    const headerEnd = rest.indexOf('\r\n\r\n');
-    const asText = rest.subarray(0, Math.min(rest.length, 64)).toString('utf8');
-    if (headerEnd >= 0 && /^content-length:/i.test(asText)) {
+    const prefix = rest.subarray(0, Math.min(rest.length, 15)).toString('utf8').toLowerCase();
+    if (prefix.startsWith('content-length:')) {
+      const crlfEnd = rest.indexOf('\r\n\r\n');
+      const lfEnd = rest.indexOf('\n\n');
+      const headerEnd = crlfEnd >= 0 ? crlfEnd : lfEnd;
+      const separatorLength = crlfEnd >= 0 ? 4 : 2;
+      if (headerEnd < 0) break;
       const header = rest.subarray(0, headerEnd).toString('utf8');
       const match = /^content-length:\s*(\d+)$/im.exec(header);
       if (match === null) break;
       const length = Number(match[1]);
-      const bodyStart = headerEnd + 4;
+      const bodyStart = headerEnd + separatorLength;
       if (rest.length < bodyStart + length) break;
       payloads.push(rest.subarray(bodyStart, bodyStart + length).toString('utf8'));
       rest = rest.subarray(bodyStart + length);
       continue;
     }
+    if (prefix.startsWith('content-')) break;
     const newline = rest.indexOf('\n');
     if (newline < 0) break;
     const line = rest.subarray(0, newline).toString('utf8').trim();
@@ -140,6 +156,7 @@ interface StdioSession {
   readonly request: (id: number, method: string, params?: unknown) => Promise<unknown>;
   readonly notify: (method: string, params?: unknown) => void;
   readonly failure: Promise<never>;
+  readonly stderrTail: () => string;
   readonly close: () => Promise<void>;
 }
 
@@ -180,6 +197,12 @@ function startStdioSession(
   const onAbort = () => fail(new Error('aborted'));
   if (signal.aborted) onAbort();
   else signal.addEventListener('abort', onAbort, { once: true });
+  const onStreamError = (error: Error) => {
+    if (!closed) fail(error);
+  };
+  child.stdin.on('error', onStreamError);
+  child.stdout.on('error', onStreamError);
+  child.stderr.on('error', onStreamError);
   child.once('error', (error) => fail(error));
   child.once('close', () => {
     closed = true;
@@ -218,6 +241,19 @@ function startStdioSession(
     stderr = (stderr + chunk.toString('utf8')).slice(-MAX_STDERR_BYTES);
   });
 
+  const send = (payload: string): void => {
+    if (closed || !child.stdin.writable || child.stdin.destroyed) {
+      fail(new Error('process_exit'));
+      return;
+    }
+    try {
+      child.stdin.write(payload, (error) => {
+        if (error !== null && error !== undefined) fail(error);
+      });
+    } catch (error) {
+      fail(error instanceof Error ? error : new Error(String(error)));
+    }
+  };
   const request = (id: number, method: string, params?: unknown): Promise<unknown> => {
     if (closed) return Promise.reject(new Error('process_exit'));
     const payload = JSON.stringify({
@@ -229,12 +265,12 @@ function startStdioSession(
     const promise = new Promise<unknown>((resolve, reject) => {
       pending.set(id, { resolve, reject });
     });
-    child.stdin.write(`${payload}\n`);
+    send(`${payload}\n`);
     return Promise.race([promise, failure]);
   };
   const notify = (method: string, params?: unknown): void => {
     if (closed) return;
-    child.stdin.write(
+    send(
       `${JSON.stringify({
         jsonrpc: '2.0',
         method,
@@ -255,7 +291,14 @@ function startStdioSession(
     } catch {
       // Ignore already-destroyed streams.
     }
-    if (process.platform !== 'win32' && child.pid !== undefined) {
+    if (
+      child.pid === undefined ||
+      child.exitCode !== null ||
+      child.signalCode !== null
+    ) {
+      return;
+    }
+    if (process.platform !== 'win32') {
       try {
         process.kill(-child.pid, 'SIGKILL');
       } catch {
@@ -273,7 +316,14 @@ function startStdioSession(
     ]);
   };
 
-  return { child, request, notify, failure, close };
+  return {
+    child,
+    request,
+    notify,
+    failure,
+    stderrTail: () => stderr,
+    close
+  };
 }
 
 function projectTools(value: unknown, secrets: ReadonlyMap<string, string>): McpProbedTool[] {
@@ -323,7 +373,7 @@ async function probeStdio(
     }
     const protocolVersion =
       typeof initialized?.protocolVersion === 'string'
-        ? initialized.protocolVersion
+        ? redactSecrets(initialized.protocolVersion, secrets)
         : undefined;
     const serverInfo = (() => {
       const info = initialized?.serverInfo;
@@ -345,12 +395,16 @@ async function probeStdio(
       tools: tools.slice(0, MAX_TOOLS)
     };
   } catch (error) {
+    const tail = session.stderrTail().trim();
+    const message = `${error instanceof Error ? error.message : String(error)}${
+      tail === '' ? '' : `\nstderr: ${tail.slice(-MAX_STDERR_BYTES)}`
+    }`;
     return {
       ...errorResult(
         'stdio',
         0,
         signal.aborted ? 'aborted' : 'probe_failed',
-        error instanceof Error ? error.message : String(error),
+        message,
         secrets
       ),
       latencyMs: 0
@@ -361,8 +415,26 @@ async function probeStdio(
 }
 
 async function readBoundedBody(response: Response, limit = MAX_STDOUT_BYTES): Promise<string> {
-  const buffer = Buffer.from(await response.arrayBuffer());
-  return buffer.subarray(0, Math.min(buffer.length, limit)).toString('utf8');
+  const reader = response.body?.getReader();
+  if (reader === undefined) return '';
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value === undefined) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > limit) {
+        await reader.cancel().catch(() => undefined);
+        throw new ProbeResponseTooLarge();
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks).toString('utf8');
 }
 
 function responsePayloads(text: string): string[] {
@@ -467,6 +539,18 @@ async function probeHttp(
         latencyMs: 0
       } as Omit<McpProbeResult, 'latencyMs'>;
     }
+    if (!isRecord(initialized?.result)) {
+      return {
+        ...errorResult(
+          'http',
+          0,
+          'invalid_response',
+          'Target endpoint did not return a valid MCP initialize JSON-RPC response.',
+          secrets
+        ),
+        latencyMs: 0
+      } as Omit<McpProbeResult, 'latencyMs'>;
+    }
     const notifyResponse = await fetch(definition.url, {
       method: 'POST',
       headers: headersFor(definition, secrets, sessionId),
@@ -531,8 +615,20 @@ async function probeHttp(
           latencyMs: 0
         } as Omit<McpProbeResult, 'latencyMs'>;
       }
-      tools.push(...projectTools(response?.result, secrets));
-      const next = (response?.result as { nextCursor?: unknown } | undefined)?.nextCursor;
+      if (!isRecord(response?.result) || !Array.isArray(response.result.tools)) {
+        return {
+          ...errorResult(
+            'http',
+            0,
+            'invalid_response',
+            'Target endpoint did not return a valid MCP tools/list JSON-RPC response.',
+            secrets
+          ),
+          latencyMs: 0
+        } as Omit<McpProbeResult, 'latencyMs'>;
+      }
+      tools.push(...projectTools(response.result, secrets));
+      const next = (response.result as { nextCursor?: unknown }).nextCursor;
       if (typeof next !== 'string' || next === '') break;
       cursor = next;
     }
@@ -540,7 +636,9 @@ async function probeHttp(
       | { protocolVersion?: unknown; serverInfo?: unknown }
       | undefined;
     const protocolVersion =
-      typeof result?.protocolVersion === 'string' ? result.protocolVersion : undefined;
+      typeof result?.protocolVersion === 'string'
+        ? redactSecrets(result.protocolVersion, secrets)
+        : undefined;
     const serverInfoRecord =
       typeof result?.serverInfo === 'object' && result.serverInfo !== null
         ? (result.serverInfo as Record<string, unknown>)
@@ -562,12 +660,17 @@ async function probeHttp(
       tools: tools.slice(0, MAX_TOOLS)
     };
   } catch (error) {
+    const tooLarge = error instanceof ProbeResponseTooLarge;
     return {
       ...errorResult(
         'http',
         0,
-        signal.aborted ? 'aborted' : 'probe_failed',
-        error instanceof Error ? error.message : String(error),
+        tooLarge ? 'response_too_large' : signal.aborted ? 'aborted' : 'probe_failed',
+        tooLarge
+          ? 'MCP response exceeded the 2 MiB probe limit.'
+          : error instanceof Error
+            ? error.message
+            : String(error),
         secrets
       ),
       latencyMs: 0

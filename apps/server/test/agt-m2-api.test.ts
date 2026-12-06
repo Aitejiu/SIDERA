@@ -1,5 +1,13 @@
-import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -80,6 +88,25 @@ async function app(
   return workbench;
 }
 
+async function waitFor<T>(read: () => T | Promise<T>, predicate: (value: T) => boolean): Promise<T> {
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    const value = await read();
+    if (predicate(value)) return value;
+    if (Date.now() > deadline) throw new Error('waitFor timed out');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+function dead(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 afterEach(async () => {
   while (openApps.length > 0) await openApps.pop()!.close();
   while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
@@ -99,7 +126,7 @@ describe('AGT-M2 host skill discovery and import', () => {
       'A long description '.repeat(100)
     );
     const badDir = writeSkill(rootOne, 'bad-symlink', 'bad-symlink', 'bad');
-    symlinkSync('/etc/passwd', path.join(badDir, 'escape'));
+    symlinkSync('/etc/passwd', path.join(badDir, '.escape'));
     const skillLink = path.join(rootTwo, 'skill-a');
     symlinkSync(skillDir, skillLink);
     const workbench = await app([rootOne, rootTwo]);
@@ -300,5 +327,78 @@ describe('AGT-M2 MCP JSON, probing and runtime brands HTTP APIs', () => {
     expect(malformed.json().error).toBe('invalid_mcp_json');
     const ambiguous = await injectJson(workbench, 'POST', '/api/mcp/probe', {});
     expect(ambiguous.statusCode).toBe(400);
+    const definition = {
+      format: 'workbench-mcp-v1',
+      transport: 'http',
+      enabled: true,
+      url: 'https://example.test/mcp'
+    };
+    const revisionOnDraft = await injectJson(workbench, 'POST', '/api/mcp/probe', {
+      definition,
+      revision: 1
+    });
+    expect(revisionOnDraft.statusCode).toBe(400);
+    expect(revisionOnDraft.json().error).toBe('invalid_request');
+    const removedField = await injectJson(workbench, 'POST', '/api/mcp/probe', {
+      definition,
+      credentialIds: ['66666666-6666-4666-8666-666666666666']
+    });
+    expect(removedField.statusCode).toBe(400);
+    expect(removedField.json().error).toBe('invalid_request');
+  });
+
+  it('validates the target role before creating any imported skill resources', async () => {
+    const root = temporaryDirectory('workbench-agt-m2-orphan-');
+    writeSkill(root, 'orphan-check', 'orphan-check', 'orphan');
+    const workbench = await app([root]);
+    const discovered = await injectJson(workbench, 'GET', '/api/skills/host-discovered');
+    const key = (discovered.json().data as Array<{ key: string }>)[0]!.key;
+    const response = await injectJson(workbench, 'POST', '/api/skills/import-host', {
+      keys: [key],
+      roleId: randomUUID()
+    });
+    expect(response.statusCode).toBe(404);
+    expect(await workbench.modules.catalog.service.listResources({ includeArchived: true })).toEqual(
+      []
+    );
+  });
+
+  it('aborts a slow probe over a real TCP connection and reaps the child promptly', async () => {
+    const pidFile = path.join(temporaryDirectory('workbench-agt-m2-abort-'), 'pid');
+    const workbench = await app([]);
+    const address = await workbench.app.listen({ host: '127.0.0.1', port: 0 });
+    const controller = new AbortController();
+    const request = fetch(`${address}/api/mcp/probe`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        definition: {
+          format: 'workbench-mcp-v1',
+          transport: 'stdio',
+          enabled: true,
+          command: [
+            process.execPath,
+            '-e',
+            `require('node:fs').writeFileSync(process.env.PID_FILE, String(process.pid)); setInterval(() => {}, 1000);`
+          ],
+          environment: { PID_FILE: { kind: 'literal', value: pidFile } }
+        },
+        timeoutMs: 10_000
+      }),
+      signal: controller.signal
+    }).catch(() => undefined);
+    const pid = await waitFor(
+      () => {
+        if (!existsSync(pidFile)) return undefined;
+        const value = Number(readFileSync(pidFile, 'utf8'));
+        return Number.isInteger(value) && value > 0 ? value : undefined;
+      },
+      (value) => value !== undefined
+    );
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    controller.abort();
+    await request;
+    await waitFor(() => dead(pid), (value) => value === true);
+    expect(dead(pid)).toBe(true);
   });
 });

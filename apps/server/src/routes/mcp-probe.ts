@@ -12,9 +12,6 @@ import {
   type McpDefinition
 } from '@workbench/runtime';
 
-const UUID =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-
 function bodyObject(body: unknown): Record<string, unknown> {
   if (typeof body !== 'object' || body === null || Array.isArray(body)) {
     throw new CatalogModuleError('invalid_request', 'Request body must be a JSON object.');
@@ -47,25 +44,6 @@ function timeoutValue(value: unknown): number | undefined {
     );
   }
   return value;
-}
-
-function credentialIdsValue(value: unknown): readonly string[] | undefined {
-  if (value === undefined) return undefined;
-  if (!Array.isArray(value) || value.length === 0 || value.length > 32) {
-    throw new CatalogModuleError(
-      'invalid_request',
-      "'credentialIds' must contain 1-32 credential ids."
-    );
-  }
-  const ids: string[] = [];
-  for (const raw of value) {
-    const id = stringValue(raw, 'credentialIds[]');
-    if (!UUID.test(id)) {
-      throw new CatalogModuleError('invalid_request', "'credentialIds[]' must be a UUID.");
-    }
-    if (!ids.includes(id)) ids.push(id);
-  }
-  return ids;
 }
 
 function validatedMcpDefinition(value: unknown): McpDefinition {
@@ -128,19 +106,22 @@ export function registerMcpProbeRoutes(app: FastifyInstance, catalog: CatalogMod
     };
   });
 
-  app.post('/api/mcp/probe', async (request) => {
+  app.post('/api/mcp/probe', async (request, reply) => {
     const body = bodyObject(request.body);
-    assertKeys(body, ['resourceId', 'revision', 'definition', 'timeoutMs', 'credentialIds']);
-    const hasResource = body.resourceId !== undefined;
-    const hasDefinition = body.definition !== undefined;
+    const hasResource = Object.prototype.hasOwnProperty.call(body, 'resourceId');
+    const hasDefinition = Object.prototype.hasOwnProperty.call(body, 'definition');
     if (hasResource === hasDefinition) {
       throw new CatalogModuleError(
         'invalid_request',
         "Provide exactly one of 'resourceId' or 'definition'."
       );
     }
+    if (hasResource) {
+      assertKeys(body, ['resourceId', 'revision', 'timeoutMs']);
+    } else {
+      assertKeys(body, ['definition', 'timeoutMs']);
+    }
     const timeoutMs = timeoutValue(body.timeoutMs);
-    const requestedCredentials = credentialIdsValue(body.credentialIds);
 
     let definition: McpDefinition;
     let resourceRef: { readonly resourceId: string; readonly revision: number } | undefined;
@@ -179,22 +160,13 @@ export function registerMcpProbeRoutes(app: FastifyInstance, catalog: CatalogMod
       declaredCredentialIds = read.credentialIds;
       resourceRef = { resourceId: summary.resourceId, revision: summary.revision };
     } else {
-      definition = validatedMcpDefinition(body.definition);
-      declaredCredentialIds = validateMcpDefinition(definition).credentialIds;
+      const validated = validateMcpDefinition(body.definition);
+      definition = validated.definition;
+      declaredCredentialIds = validated.credentialIds;
     }
 
-    const credentialIds = requestedCredentials ?? declaredCredentialIds;
-    for (const credentialId of credentialIds) {
-      if (!declaredCredentialIds.includes(credentialId)) {
-        throw new CatalogModuleError(
-          'forbidden',
-          'The MCP definition does not reference this credential.',
-          'mcp_secret_not_bound'
-        );
-      }
-    }
     const secrets = new Map<string, string>();
-    for (const credentialId of credentialIds) {
+    for (const credentialId of declaredCredentialIds) {
       const secret = await catalog.secrets.read(
         {
           actor: 'local-owner',
@@ -207,8 +179,15 @@ export function registerMcpProbeRoutes(app: FastifyInstance, catalog: CatalogMod
     }
 
     const controller = new AbortController();
-    const abort = () => controller.abort();
-    request.raw.once('close', abort);
+    const onClose = () => {
+      if (!reply.raw.writableEnded) {
+        controller.abort();
+      }
+    };
+    reply.raw.once('close', onClose);
+    if (reply.raw.destroyed && !reply.raw.writableEnded) {
+      controller.abort();
+    }
     try {
       const result = await probeMcpServer({
         definition,
@@ -218,7 +197,7 @@ export function registerMcpProbeRoutes(app: FastifyInstance, catalog: CatalogMod
       });
       return { data: result };
     } finally {
-      request.raw.removeListener('close', abort);
+      reply.raw.removeListener('close', onClose);
     }
   });
 }

@@ -316,7 +316,7 @@ All four fenced write methods share `InteractiveTerminalWriteFence`: `{ generati
 
 Mounted role skills normally use the on-demand HTTP MCP directory. When a runtime supports `appendSystemPrompt` but not loopback HTTP/credentialed MCP, the Runtime may inline the complete `SKILL.md` and bundled UTF-8 files as `<workbench_mounted_skill>` blocks. Only all-UTF-8 packages totalling at most 24,000 characters are eligible; binary `base64` packages, over-budget packages, or a runtime that refuses `appendSystemPrompt` fail closed with `skills_unsupported`.
 
-The product maps these to `GET /api/runtime-brands`, `POST /api/mcp/parse-json` (`{json,fallbackName?}`), `POST /api/mcp/format-json` (`{servers}`), and `POST /api/mcp/probe` (exactly one of saved `{resourceId, revision?, timeoutMs?, credentialIds?}` or draft `{definition, timeoutMs?, credentialIds?}`). Saved disabled/unbound resources and draft definitions use the controlled `mcp-probe` secret-read purpose; the response does not echo secrets.
+The product maps these to `GET /api/runtime-brands`, `POST /api/mcp/parse-json` (`{json,fallbackName?}`), `POST /api/mcp/format-json` (`{servers}`), and `POST /api/mcp/probe` (exactly one of saved `{resourceId, revision?, timeoutMs?}` or draft `{definition, timeoutMs?}`). Saved disabled/unbound resources and draft definitions use the controlled `mcp-probe` secret-read purpose; the response does not echo secrets.
 
 ## Limits and non-goals
 

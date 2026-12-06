@@ -1,4 +1,5 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -345,6 +346,126 @@ setInterval(() => {}, 1000);
       expect(result.tools.map((tool) => tool.name)).toContain('http_tool');
     } finally {
       await served.close();
+    }
+  });
+
+  it('returns a clean failure for ENOENT and early-exit stdio commands', async () => {
+    const missing = await probeMcpServer({
+      definition: {
+        format: 'workbench-mcp-v1',
+        transport: 'stdio',
+        enabled: true,
+        command: ['/nonexistent/workbench-mcp-probe-xyz']
+      },
+      timeoutMs: 1_000
+    });
+    expect(missing.ok).toBe(false);
+    expect(missing.error?.code).toBe('probe_failed');
+
+    const secret = 'sk-stderr-secret-token';
+    const credentialId = '44444444-4444-4444-8444-444444444444';
+    const script = `
+process.stderr.write('fatal token=' + process.env.SECRET_KEY + '\\n');
+setTimeout(() => process.exit(2), 50);
+`;
+    const early = await probeMcpServer({
+      definition: {
+        format: 'workbench-mcp-v1',
+        transport: 'stdio',
+        enabled: true,
+        command: [process.execPath, '-e', script],
+        environment: { SECRET_KEY: { kind: 'secret', credentialId } }
+      },
+      secrets: new Map([[credentialId, secret]]),
+      timeoutMs: 2_000
+    });
+    expect(early.ok).toBe(false);
+    expect(early.error?.message).toContain('fatal token=[REDACTED]');
+    expect(early.error?.message).not.toContain(secret);
+  });
+
+  it('redacts a secret echoed through protocolVersion', async () => {
+    const secret = 'sk-protocol-version-secret';
+    const credentialId = '55555555-5555-4555-8555-555555555555';
+    const script = `
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const message = JSON.parse(line);
+  if (message.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: {
+      protocolVersion: '2025-03-26-' + process.env.SECRET_KEY,
+      capabilities: { tools: {} },
+      serverInfo: { name: 'probe' }
+    } }) + '\\n');
+  } else if (message.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { tools: [] } }) + '\\n');
+  }
+});
+`;
+    const result = await probeMcpServer({
+      definition: {
+        format: 'workbench-mcp-v1',
+        transport: 'stdio',
+        enabled: true,
+        command: [process.execPath, '-e', script],
+        environment: { SECRET_KEY: { kind: 'secret', credentialId } }
+      },
+      secrets: new Map([[credentialId, secret]]),
+      timeoutMs: 2_000
+    });
+    expect(result.ok).toBe(true);
+    expect(result.protocolVersion).toContain('[REDACTED]');
+    expect(result.protocolVersion).not.toContain(secret);
+  });
+
+  it('rejects HTTP 200 non-JSON-RPC responses and oversized response bodies', async () => {
+    const invalidServer = createServer((_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end('{"hello":"world"}');
+    });
+    await new Promise<void>((resolve) => invalidServer.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = invalidServer.address();
+      if (address === null || typeof address === 'string') throw new Error('missing address');
+      const result = await probeMcpServer({
+        definition: {
+          format: 'workbench-mcp-v1',
+          transport: 'http',
+          enabled: true,
+          url: `http://127.0.0.1:${address.port}/mcp`
+        },
+        timeoutMs: 2_000
+      });
+      expect(result.ok).toBe(false);
+      expect(result.error?.code).toBe('invalid_response');
+    } finally {
+      await new Promise<void>((resolve) => invalidServer.close(() => resolve()));
+    }
+
+    const largeServer = createServer((_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      const chunk = Buffer.alloc(256 * 1024, 0x78);
+      for (let index = 0; index < 12; index += 1) response.write(chunk);
+      response.end();
+    });
+    await new Promise<void>((resolve) => largeServer.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = largeServer.address();
+      if (address === null || typeof address === 'string') throw new Error('missing address');
+      const result = await probeMcpServer({
+        definition: {
+          format: 'workbench-mcp-v1',
+          transport: 'http',
+          enabled: true,
+          url: `http://127.0.0.1:${address.port}/mcp`
+        },
+        timeoutMs: 3_000
+      });
+      expect(result.ok).toBe(false);
+      expect(result.error?.code).toBe('response_too_large');
+    } finally {
+      await new Promise<void>((resolve) => largeServer.close(() => resolve()));
     }
   });
 });

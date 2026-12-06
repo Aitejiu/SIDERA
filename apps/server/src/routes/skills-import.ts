@@ -94,7 +94,7 @@ function normalizeHostDirectories(
 }
 
 function skipName(name: string): boolean {
-  return name.startsWith('.') || SKIPPED_NAMES.has(name);
+  return SKIPPED_NAMES.has(name);
 }
 
 function slugify(value: string): string {
@@ -107,23 +107,7 @@ function slugify(value: string): string {
     .replace(/-+$/g, '');
 }
 
-function frontmatterName(content: string): string | undefined {
-  const normalized = content.replace(/\r\n/g, '\n');
-  if (!normalized.startsWith('---\n')) return undefined;
-  const end = normalized.indexOf('\n---', 4);
-  if (end < 0) return undefined;
-  const frontmatter = normalized.slice(4, end);
-  const match = /^name\s*:\s*(.*)$/m.exec(frontmatter);
-  if (match === null) return undefined;
-  let value = match[1]!.trim();
-  if (
-    (value.startsWith('"') && value.endsWith('"')) ||
-    (value.startsWith("'") && value.endsWith("'"))
-  ) {
-    value = value.slice(1, -1);
-  }
-  return value.trim() === '' ? undefined : value.trim();
-}
+const MISSING_FRONTMATTER_NAME = '__workbench_missing_skill_frontmatter_name__';
 
 function rewriteFrontmatterName(content: string, name: string): string {
   const normalized = content.replace(/\r\n/g, '\n');
@@ -302,12 +286,16 @@ async function discoverHostSkills(
       });
       continue;
     }
-    const rawName = frontmatterName(rootFile.content);
+    const rawMetadata = extractSkillFrontmatterMetadata(
+      rootFile.content,
+      MISSING_FRONTMATTER_NAME
+    );
+    const rawName =
+      rawMetadata.name === MISSING_FRONTMATTER_NAME ? undefined : rawMetadata.name;
     const displayName = rawName ?? directoryName;
     const skillSlug =
       slugify(displayName) || slugify(directoryName) || `skill-${key.slice(0, 6)}`;
-    const metadata = extractSkillFrontmatterMetadata(rootFile.content, directoryName);
-    const description = metadata.description.trim().slice(0, 4_000);
+    const description = rawMetadata.description.trim().slice(0, 4_000);
     const needsRewrite = rawName === undefined || !SKILL_NAME.test(rawName);
     const packageFiles = files.map((file) =>
       needsRewrite && file.path === 'SKILL.md'
@@ -447,10 +435,21 @@ export function registerSkillImportRoutes(
     if (roleId !== undefined && !UUID.test(roleId)) {
       throw new CatalogModuleError('invalid_request', "'roleId' must be a UUID.");
     }
+    let targetRole: RoleSummary | undefined;
+    if (roleId !== undefined) {
+      targetRole = await catalog.service.getRole({ roleId });
+      if (targetRole.archived) {
+        throw new CatalogModuleError(
+          'forbidden',
+          'The target role is archived.',
+          'role_archived'
+        );
+      }
+    }
 
     const discovered = await discoverHostSkills(catalog, directories);
     const byKey = new Map(discovered.map((skill) => [skill.key, skill]));
-    const selected: DiscoveredHostSkill[] = [];
+    const selected: Array<DiscoveredHostSkill & { readonly packageInput: SkillPackageInput }> = [];
     for (const key of keys) {
       const skill = byKey.get(key);
       if (skill === undefined) {
@@ -462,15 +461,12 @@ export function registerSkillImportRoutes(
           `Host skill '${skill.name}' cannot be imported (${skill.skipReason ?? 'invalid'}).`
         );
       }
-      selected.push(skill);
+      selected.push(skill as DiscoveredHostSkill & { readonly packageInput: SkillPackageInput });
     }
 
     const imported: ResourceSummary[] = [];
     for (const skill of selected) {
       const packageInput = skill.packageInput;
-      if (packageInput === undefined) {
-        throw new CatalogModuleError('invalid_request', 'The selected host skill is not importable.');
-      }
       let summary: ResourceSummary;
       if (skill.status === 'already_up_to_date' && skill.existingResourceId !== undefined) {
         summary = await catalog.service.getResource({
@@ -518,10 +514,9 @@ export function registerSkillImportRoutes(
     }
 
     let updatedRole: RoleSummary | undefined;
-    if (roleId !== undefined) {
-      const role = await catalog.service.getRole({ roleId });
+    if (roleId !== undefined && targetRole !== undefined) {
       const byResourceId = new Map<string, { readonly resourceId: string; readonly revision: number }>();
-      for (const ref of role.resources) {
+      for (const ref of targetRole.resources) {
         const previous = byResourceId.get(ref.resourceId);
         if (previous === undefined || ref.revision > previous.revision) {
           byResourceId.set(ref.resourceId, ref);
@@ -536,7 +531,7 @@ export function registerSkillImportRoutes(
           });
         }
       }
-      updatedRole = await catalog.service.updateRole(roleId, role.revision, {
+      updatedRole = await catalog.service.updateRole(roleId, targetRole.revision, {
         resources: [...byResourceId.values()]
       });
     }

@@ -1000,6 +1000,11 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       }
     }
     const mcpTransports = new Set(sessionCaps.mcpTransports ?? []);
+    const onDemandMcpSkills =
+      refused.appendSystemPrompt === undefined &&
+      mcpTransports.has('http') &&
+      refused.mcpServerCredentials === undefined &&
+      refused.mcpServers === undefined;
 
     // Validate and bind returned resources strictly to authorized request pins BEFORE reading secrets (`R1-04`).
     const preparedSkills: PreparedRoleSkill[] = [];
@@ -1212,10 +1217,6 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     }
 
     if (preparedSkills.length > 0) {
-      const onDemandMcpSkills =
-        refused.appendSystemPrompt === undefined &&
-        mcpTransports.has('http') &&
-        refused.mcpServerCredentials === undefined;
       const inlinePromptSkills =
         refused.appendSystemPrompt === undefined && canInlineRoleSkills(preparedSkills);
       if (!onDemandMcpSkills && !inlinePromptSkills) {
@@ -1234,12 +1235,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       const hasSecretUserMcp = enabledMcps.some((item) =>
         mcpHasCredentials(item.validated.definition)
       );
-      const onDemandMcpSkills =
-        preparedSkills.length > 0 &&
-        refused.appendSystemPrompt === undefined &&
-        mcpTransports.has('http') &&
-        refused.mcpServerCredentials === undefined;
-      if (hasSecretUserMcp || onDemandMcpSkills) {
+      if (hasSecretUserMcp || (preparedSkills.length > 0 && onDemandMcpSkills)) {
         const fifoAvailable = await this.#probeFifoAvailable();
         if (!fifoAvailable) {
           throw new RuntimeModuleError(
@@ -1428,10 +1424,6 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     };
     const agentId = agentIdFor(request.scopeId);
     const sessionEnv = buildControlledSessionEnv(resolvedEnv.env, modelSecretEntry);
-    const onDemandMcpSkills =
-      refused.appendSystemPrompt === undefined &&
-      mcpTransports.has('http') &&
-      refused.mcpServerCredentials === undefined;
     const appendSystemPrompt =
       preparedSkills.length > 0 && !onDemandMcpSkills
         ? buildInlineRoleSkillSystemPrompt(

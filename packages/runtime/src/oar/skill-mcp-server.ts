@@ -70,10 +70,7 @@ export function buildRoleSkillSystemPrompt(
   skills: readonly PreparedRoleSkill[]
 ): string | undefined {
   const sections: string[] = [];
-  const instructionText = instructions
-    .map((line) => line.trim())
-    .filter((line) => line !== '')
-    .join('\n\n');
+  const instructionText = instructionTextOf(instructions);
   if (instructionText !== '') {
     sections.push(instructionText);
   }
