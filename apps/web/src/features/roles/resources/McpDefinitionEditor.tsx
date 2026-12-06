@@ -345,7 +345,6 @@ export function McpDefinitionEditor({
     }
     setBusy(true);
     setError(null);
-    setBindingError(null);
     setNotice(null);
     let target = base;
     try {
@@ -372,6 +371,7 @@ export function McpDefinitionEditor({
       );
       setBase(updated);
       setDirty(false);
+      setBindingError(null);
       onDefinitionSaved?.(updated);
       if (mode === 'bind' && onSaveAndBind !== undefined) {
         try {

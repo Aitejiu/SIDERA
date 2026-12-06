@@ -293,14 +293,13 @@ export function RoleResourcesPanel({
           setError(message);
           throw new Error(message);
         }
-        void Promise.resolve(onReloadRole()).catch(() => undefined);
         const merged = applyLatestRole(latest, { markConflict: true });
+        onRoleChanged(latest);
         if (merged.conflicts.length > 0) {
           const message = `角色修订冲突已刷新到 ${latest.revision}；仍有资源冲突，请关闭弹窗后在能力页解决。`;
           setError(message);
           throw new Error(message);
         }
-        setConflict(false);
         const message = `角色修订冲突已刷新到 ${latest.revision}；MCP 定义已保存为修订 ${resource.revision}，请点击「重试绑定到当前智能体」。`;
         setNotice(message);
         throw new Error(message);
