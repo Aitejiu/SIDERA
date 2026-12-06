@@ -389,7 +389,7 @@ export function RoleMcpTab({
             </p>
           </div>
           {onOpenMemoryConnections !== undefined ? (
-            <button type="button" className="config-link" onClick={onOpenMemoryConnections}>
+            <button type="button" className="role-secondary-link" onClick={onOpenMemoryConnections}>
               管理记忆连接
             </button>
           ) : null}
@@ -445,7 +445,7 @@ export function RoleMcpTab({
       </section>
 
       {onOpenConnections !== undefined ? (
-        <button type="button" className="config-link role-mcp__connections" onClick={onOpenConnections}>
+        <button type="button" className="role-secondary-link role-mcp__connections" onClick={onOpenConnections}>
           在「连接」页管理全部 MCP 与凭据
         </button>
       ) : null}

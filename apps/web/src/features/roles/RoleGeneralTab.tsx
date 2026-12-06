@@ -157,7 +157,7 @@ export function RoleGeneralTab({
     <div className="role-tab role-general">
       <SettingsCard
         title="基本信息"
-        description="名称与简介即时保存，不需要底部的保存按钮。"
+        description="设置智能体在目录与对话中展示的名称和职责简介。"
       >
         <div className="role-general__identity">
           <label className="field">
@@ -188,7 +188,7 @@ export function RoleGeneralTab({
 
       <SettingsCard
         title="运行环境与模型"
-        description="选择本机 CLI。切换运行环境会自动准备底层配置并重置不兼容的模型。"
+        description="随时切换智能体使用的本机 CLI，已有对话会自动衔接前序上下文。"
       >
         {runtimeGroups.length === 0 ? (
           <p className="config-muted-block">

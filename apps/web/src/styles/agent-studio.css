@@ -872,9 +872,22 @@
 .quick-create {
   display: grid;
   gap: 18px;
-  max-height: min(620px, calc(100vh - 260px));
-  overflow: auto;
   padding-right: 4px;
+}
+.agent-create-management {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  margin-top: 10px;
+  font-size: 12px;
+}
+.agent-create-management .config-link {
+  color: var(--muted);
+  font-weight: 400;
+}
+.agent-create-management .config-link:hover {
+  color: var(--ink);
 }
 .quick-create__identity {
   display: flex;
@@ -1295,6 +1308,10 @@
   color: var(--ink);
   resize: vertical;
 }
+.mcp-server-dialog .config-form,
+.mcp-server-dialog .config-loading {
+  margin-top: 12px;
+}
 
 /* ---------- Focus & motion ---------- */
 .role-tabs button:focus-visible,
@@ -1319,6 +1336,63 @@
 }
 
 @media (max-width: 760px) {
+  .roles-directory .roles-list-wrap {
+    overflow-x: hidden;
+    max-width: 100%;
+  }
+  .roles-list {
+    display: block;
+    width: 100%;
+    min-width: 0;
+    border: 0;
+    background: transparent;
+    table-layout: auto;
+  }
+  .roles-list thead {
+    display: none;
+  }
+  .roles-list tbody {
+    display: grid;
+    gap: 10px;
+  }
+  .roles-list tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    padding: 12px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--surface);
+  }
+  .roles-list td {
+    display: block;
+    min-height: 0;
+    height: auto;
+    padding: 0;
+    border: 0;
+  }
+  .roles-list td:last-child {
+    display: flex;
+    justify-content: flex-end;
+  }
+  .roles-list .role-list-identity {
+    width: 100%;
+  }
+  .roles-list .role-list-identity > div {
+    flex: 1;
+    min-width: 0;
+  }
+  .roles-list .config-link {
+    white-space: normal;
+    text-align: left;
+  }
+  .roles-list .config-subline,
+  .roles-list .config-truncate {
+    max-width: 100%;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+  }
   .role-detail-header {
     flex-wrap: wrap;
     align-items: flex-start;
@@ -1337,15 +1411,12 @@
     min-height: 0;
   }
   .ai-builder__preview {
-    order: -1;
+    padding: 10px;
   }
   .agent-create-dialog,
   .agent-create-dialog--ai {
     width: calc(100vw - 20px);
     max-height: calc(100vh - 20px);
-  }
-  .quick-create {
-    max-height: calc(100vh - 250px);
   }
   .quick-create__identity {
     flex-wrap: wrap;
@@ -1377,4 +1448,21 @@
   .avatar-picker__panel {
     width: min(268px, calc(100vw - 32px));
   }
+}
+
+.role-secondary-link {
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+  cursor: pointer;
+}
+.role-secondary-link:hover {
+  color: var(--ink);
+}
+.role-secondary-link:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }

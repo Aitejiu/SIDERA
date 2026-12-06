@@ -141,7 +141,7 @@
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
-  border: 1px solid var(--line);
+  border: 1px solid var(--brand-icon-border, var(--line));
   border-radius: var(--radius-md);
   background: var(--brand-icon-bg);
   color: var(--ink);
@@ -4073,6 +4073,7 @@
 }
 
 [data-theme="dark"] .segmented > button[aria-pressed="true"],
+[data-theme="dark"] .segmented > button[aria-selected="true"],
 [data-theme="dark"] .usage-pill-group button[aria-pressed="true"],
 [data-theme="dark"] .settings-auth-row .segmented > button[aria-checked="true"],
 [data-theme="dark"] .workbench-sidebar__segment button[aria-pressed="true"] {

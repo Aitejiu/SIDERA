@@ -420,7 +420,7 @@ export function AiBuilderAgentPane({
       <aside className="ai-builder__preview" aria-label="智能体预览">
         <header className="ai-builder__preview-header">
           <span className="config-subline">实时预览</span>
-          <button type="button" className="config-link" onClick={onSwitchToForm}>
+          <button type="button" className="role-secondary-link" onClick={onSwitchToForm}>
             切换到表单微调
           </button>
         </header>

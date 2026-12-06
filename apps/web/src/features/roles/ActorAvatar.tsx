@@ -137,6 +137,8 @@ export function AvatarPickerPopover({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
       event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
       setOpen(false);
       triggerRef.current?.focus();
     };
@@ -144,10 +146,10 @@ export function AvatarPickerPopover({
       if (rootRef.current?.contains(event.target as Node)) return;
       setOpen(false);
     };
-    document.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
     document.addEventListener('mousedown', onPointerDown);
     return () => {
-      document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, true);
       document.removeEventListener('mousedown', onPointerDown);
     };
   }, [open]);

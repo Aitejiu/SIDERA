@@ -479,8 +479,8 @@ export function NewAgentDialog({
           disabled={modeDisabled}
           onClick={() => setMode('ai')}
         >
-          <Wand2 size={13} aria-hidden="true" />
-          ✦ AI 帮我创建
+          <Wand2 size={14} aria-hidden="true" />
+          AI 帮我创建
         </button>
         <span className="agent-create-mode__hint">
           {mode === 'quick' ? '约 10 秒即可开聊' : '左对话 · 右实时预览'}

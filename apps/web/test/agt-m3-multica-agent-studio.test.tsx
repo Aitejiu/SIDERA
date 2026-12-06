@@ -50,6 +50,10 @@ const { useRoleAutoSaveQueue } = await import(
 const { RoleDetailPage } = await import('../src/features/roles/RoleDetailPage.js');
 const { RoleSkillsTab } = await import('../src/features/roles/RoleSkillsTab.js');
 const { RoleMcpTab } = await import('../src/features/roles/RoleMcpTab.js');
+const { NewAgentDialog } = await import('../src/features/roles/NewAgentDialog.js');
+const { HostSkillsImportDialog } = await import(
+  '../src/features/roles/HostSkillsImportDialog.js'
+);
 const { McpServerDialog } = await import('../src/features/roles/McpServerDialog.js');
 const { RuntimeBrandIcon } = await import('../src/features/runtimes/RuntimeBrandIcon.js');
 const { setGlobalRuntimeBrands, setGlobalRuntimeTheme } = await import(
@@ -947,6 +951,73 @@ describe('RoleMcpTab memory ownership', () => {
     );
     expect(await screen.findByText('Shared Memory')).toBeVisible();
     expect(screen.queryByText('Private Memory')).not.toBeInTheDocument();
+  });
+});
+
+describe('UX-R2 polish regressions', () => {
+  it('keeps NewAgentDialog open when Escape closes only the avatar picker', async () => {
+    const user = userEvent.setup();
+    render(
+      <NewAgentDialog
+        runtimes={[openCodeRuntime]}
+        runtimeStatuses={{ [openCodeRuntime.runtimeId]: status(openCodeRuntime.runtimeId) }}
+        discovery={null}
+        discoveryLoading={false}
+        discoveryError={null}
+        credentials={[]}
+        onClose={() => undefined}
+        onCreated={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onRuntimeRegistered={() => undefined}
+        onOpenConnections={() => undefined}
+        onOpenRuntimes={() => undefined}
+        onOpenRuntimeConfigs={() => undefined}
+      />
+    );
+    expect(screen.getByRole('heading', { name: '新建智能体' })).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '选择头像' }));
+    expect(screen.getByRole('dialog', { name: '选择智能体头像' })).toBeVisible();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: '选择智能体头像' })).not.toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '新建智能体' })).toBeVisible();
+    expect(screen.getByRole('button', { name: '选择头像' })).toHaveFocus();
+  });
+
+  it('shows readable Chinese reasons for unimportable host skills', async () => {
+    api.listHostDiscoveredSkills.mockResolvedValue([
+      {
+        key: 'missing-md',
+        name: 'Broken Skill',
+        skillSlug: 'broken-skill',
+        description: '',
+        sources: ['/Users/test/.agents/skills/broken'],
+        fileCount: 1,
+        totalBytes: 12,
+        importable: false,
+        skipReason: 'missing_skill_md',
+        status: 'new'
+      },
+      {
+        key: 'symlink',
+        name: 'Linked Skill',
+        skillSlug: 'linked-skill',
+        description: '',
+        sources: ['/Users/test/.claude/skills/linked'],
+        fileCount: 2,
+        totalBytes: 24,
+        importable: false,
+        skipReason: 'symlink_inside_skill_not_allowed',
+        status: 'new'
+      }
+    ]);
+    render(
+      <HostSkillsImportDialog onClose={() => undefined} onImported={() => undefined} />
+    );
+    expect(await screen.findByText(/缺少 SKILL\.md 文件/)).toBeVisible();
+    expect(
+      screen.getByText(/包含外部符号链接，出于安全限制未导入/)
+    ).toBeVisible();
+    expect(screen.queryByText('missing_skill_md')).not.toBeInTheDocument();
   });
 });
 

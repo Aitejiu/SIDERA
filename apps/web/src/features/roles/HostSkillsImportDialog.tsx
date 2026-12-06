@@ -14,6 +14,25 @@ function sourceLabel(source: string): string {
   return source.split('/').slice(-2, -1)[0] ?? source;
 }
 
+function skipReasonLabel(reason: string | undefined): string {
+  switch (reason) {
+    case 'missing_skill_md':
+      return '缺少 SKILL.md 文件';
+    case 'symlink_inside_skill_not_allowed':
+      return '包含外部符号链接，出于安全限制未导入';
+    case 'skill_too_large':
+    case 'package_too_large':
+      return '技能包超过大小限制';
+    case 'no_files':
+    case 'empty_skill':
+      return '技能包没有可导入文件';
+    case undefined:
+      return '未知原因';
+    default:
+      return reason.replace(/_/g, ' ');
+  }
+}
+
 function statusBadge(skill: DiscoveredHostSkill) {
   if (!skill.importable) {
     return <StatusBadge tone="neutral">不可导入</StatusBadge>;
@@ -219,7 +238,7 @@ export function HostSkillsImportDialog({
                     </span>
                     {!skill.importable ? (
                       <span className="host-skills-row__warn">
-                        不可导入：{skill.skipReason ?? '未知原因'}
+                        不可导入：{skipReasonLabel(skill.skipReason)}
                       </span>
                     ) : null}
                   </span>

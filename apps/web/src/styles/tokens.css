@@ -56,6 +56,7 @@
   --scrollbar-track: transparent;
   --chart-secondary: #52525b;
   --brand-icon-bg: #ffffff;
+  --brand-icon-border: #e4e4e7;
 
   --terminal-surface: #14161a;
   --terminal-bar: #1b1e24;
@@ -139,7 +140,8 @@
   --scrollbar-thumb-hover: rgba(244, 244, 245, 0.34);
   --scrollbar-track: transparent;
   --chart-secondary: #71717a;
-  --brand-icon-bg: #f4f4f5;
+  --brand-icon-bg: #222226;
+  --brand-icon-border: rgba(255, 255, 255, 0.1);
 
   --terminal-surface: #0d0d10;
   --terminal-bar: #17171b;

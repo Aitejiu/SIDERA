@@ -1660,7 +1660,8 @@
   line-height: 16px;
 }
 
-.field input {
+.field input,
+.field textarea {
   width: 100%;
   min-height: 34px;
   padding: 6px 9px;
@@ -1670,6 +1671,20 @@
   color: var(--ink);
   font-size: 14px;
   line-height: 20px;
+}
+
+.field textarea {
+  min-height: 68px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.field input:focus-visible,
+.field textarea:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
 }
 
 .field small {
